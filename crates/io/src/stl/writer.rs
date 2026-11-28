@@ -41,10 +41,63 @@ pub fn write_stl(
     deflection: f64,
     format: StlFormat,
 ) -> Result<Vec<u8>, crate::IoError> {
+    write_stl_with_tolerance(
+        topo,
+        solids,
+        deflection,
+        remus_math::chord::DEFAULT_ANGULAR_TOL,
+        format,
+    )
+}
+
+/// [`write_stl`] with an explicit angular tolerance.
+///
+/// `angular_tol` caps, in radians, how far the tangent may turn along one
+/// segment of a curved edge or surface, on top of the chord-height cap that
+/// `deflection` sets. It must lie in `(0, π/2]`. [`write_stl`] passes
+/// [`remus_math::chord::DEFAULT_ANGULAR_TOL`].
+///
+/// # Errors
+///
+/// As [`write_stl`], and [`OperationsError::InvalidInput`] for an angle that
+/// is not finite or lies outside `(0, π/2]`.
+///
+/// [`OperationsError::InvalidInput`]: remus_operations::OperationsError::InvalidInput
+pub fn write_stl_with_tolerance(
+    topo: &Topology,
+    solids: &[SolidId],
+    deflection: f64,
+    angular_tol: f64,
+    format: StlFormat,
+) -> Result<Vec<u8>, crate::IoError> {
+    validate_angular_tol(angular_tol)?;
     match format {
-        StlFormat::Binary => write_binary_stl_streaming(topo, solids, deflection),
-        StlFormat::Ascii => write_ascii_stl_streaming(topo, solids, deflection),
+        StlFormat::Binary => write_binary_stl_streaming(topo, solids, deflection, angular_tol),
+        StlFormat::Ascii => write_ascii_stl_streaming(topo, solids, deflection, angular_tol),
     }
+}
+
+/// The largest angular tolerance a writer takes, in radians. A coarser cap
+/// would let a quarter circle become one segment.
+pub const MAX_ANGULAR_TOL: f64 = std::f64::consts::FRAC_PI_2;
+
+/// Refuse an angular tolerance that is not finite or lies outside
+/// `(0, MAX_ANGULAR_TOL]`. Zero would switch the cap off, and a negative or
+/// NaN angle would reach the tessellator's internal checks.
+///
+/// # Errors
+///
+/// [`remus_operations::OperationsError::InvalidInput`] naming the angle.
+pub fn validate_angular_tol(angular_tol: f64) -> Result<(), crate::IoError> {
+    if angular_tol.is_finite() && angular_tol > 0.0 && angular_tol <= MAX_ANGULAR_TOL {
+        return Ok(());
+    }
+    Err(remus_operations::OperationsError::InvalidInput {
+        reason: format!(
+            "angular tolerance must be a finite angle in (0, {MAX_ANGULAR_TOL}] radians, got {angular_tol}"
+        ),
+    }
+    .into())
 }
 
 /// Write one already-tessellated mesh to STL format as bytes.
@@ -185,26 +238,19 @@ fn write_binary_stl_streaming(
     topo: &Topology,
     solids: &[SolidId],
     deflection: f64,
+    angular_tol: f64,
 ) -> Result<Vec<u8>, crate::IoError> {
     if let [solid_id] = solids {
-        let mut mesh = tessellate::tessellate_solid_for_analysis(
-            topo,
-            *solid_id,
-            deflection,
-            remus_math::chord::DEFAULT_ANGULAR_TOL,
-        )?;
+        let mut mesh =
+            tessellate::tessellate_solid_for_analysis(topo, *solid_id, deflection, angular_tol)?;
         crate::retain_nondegenerate_triangles(&mut mesh);
         return write_binary_stl(&mesh);
     }
 
     let mut total = 0;
     for &solid_id in solids {
-        let mut mesh = tessellate::tessellate_solid_for_analysis(
-            topo,
-            solid_id,
-            deflection,
-            remus_math::chord::DEFAULT_ANGULAR_TOL,
-        )?;
+        let mut mesh =
+            tessellate::tessellate_solid_for_analysis(topo, solid_id, deflection, angular_tol)?;
         crate::retain_nondegenerate_triangles(&mut mesh);
         total = checked_add_triangle_count(total, mesh.indices.len() / 3)?;
     }
@@ -219,12 +265,8 @@ fn write_binary_stl_streaming(
 
     let mut written = 0;
     for &solid_id in solids {
-        let mut mesh = tessellate::tessellate_solid_for_analysis(
-            topo,
-            solid_id,
-            deflection,
-            remus_math::chord::DEFAULT_ANGULAR_TOL,
-        )?;
+        let mut mesh =
+            tessellate::tessellate_solid_for_analysis(topo, solid_id, deflection, angular_tol)?;
         crate::retain_nondegenerate_triangles(&mut mesh);
         written = checked_add_triangle_count(written, mesh.indices.len() / 3)?;
         if written > total {
@@ -253,17 +295,14 @@ fn write_ascii_stl_streaming(
     topo: &Topology,
     solids: &[SolidId],
     deflection: f64,
+    angular_tol: f64,
 ) -> Result<Vec<u8>, crate::IoError> {
     let mut buf = Vec::new();
     writeln!(buf, "solid remus").map_err(crate::IoError::Io)?;
 
     for &solid_id in solids {
-        let mut mesh = tessellate::tessellate_solid_for_analysis(
-            topo,
-            solid_id,
-            deflection,
-            remus_math::chord::DEFAULT_ANGULAR_TOL,
-        )?;
+        let mut mesh =
+            tessellate::tessellate_solid_for_analysis(topo, solid_id, deflection, angular_tol)?;
         crate::retain_nondegenerate_triangles(&mut mesh);
         append_mesh_ascii(&mut buf, &mesh)?;
     }
@@ -520,6 +559,158 @@ mod tests {
             .sum();
         assert_eq!(count, single_total);
         assert_eq!(bytes.len(), 84 + count * 50);
+    }
+
+    #[test]
+    fn write_stl_angular_tolerance_caps_curved_segments() {
+        // At a 1 mm deflection the chord-height cap allows coarse segments on a
+        // 2 mm radius, so the angular cap is what sets the segment count.
+        let mut topo = Topology::new();
+        let cylinder = remus_operations::primitives::make_cylinder(&mut topo, 2.0, 1.0).unwrap();
+        let count = |angular: f64, format: StlFormat| {
+            let bytes = write_stl_with_tolerance(&topo, &[cylinder], 1.0, angular, format).unwrap();
+            crate::stl::read_stl(&bytes).unwrap().indices.len() / 3
+        };
+
+        let default = write_stl(&topo, &[cylinder], 1.0, StlFormat::Binary).unwrap();
+        assert_eq!(
+            default,
+            write_stl_with_tolerance(
+                &topo,
+                &[cylinder],
+                1.0,
+                remus_math::chord::DEFAULT_ANGULAR_TOL,
+                StlFormat::Binary,
+            )
+            .unwrap(),
+            "write_stl is the default angular tolerance"
+        );
+
+        let coarse = count(remus_math::chord::DEFAULT_ANGULAR_TOL, StlFormat::Binary);
+        let fine = count(5f64.to_radians(), StlFormat::Binary);
+        assert!(
+            fine >= coarse * 3,
+            "a 5 degree cap should need at least three times the triangles of a 20 degree cap, got {fine} against {coarse}"
+        );
+        assert_eq!(fine, count(5f64.to_radians(), StlFormat::Ascii));
+    }
+
+    #[test]
+    fn write_stl_with_tolerance_refuses_invalid_angles() {
+        let mut topo = Topology::new();
+        let cylinder = remus_operations::primitives::make_cylinder(&mut topo, 2.0, 1.0).unwrap();
+        for angle in [
+            0.0,
+            -0.1,
+            f64::NAN,
+            f64::INFINITY,
+            MAX_ANGULAR_TOL * 1.01,
+            1e9,
+        ] {
+            for format in [StlFormat::Binary, StlFormat::Ascii] {
+                let result = write_stl_with_tolerance(&topo, &[cylinder], 0.1, angle, format);
+                assert!(
+                    matches!(
+                        result,
+                        Err(crate::IoError::Operations(
+                            remus_operations::OperationsError::InvalidInput { .. }
+                        ))
+                    ),
+                    "{angle} ({format:?}) should be refused"
+                );
+            }
+        }
+        assert!(
+            write_stl_with_tolerance(&topo, &[cylinder], 0.1, MAX_ANGULAR_TOL, StlFormat::Binary)
+                .is_ok()
+        );
+    }
+
+    /// The default-angle STL writer as main had it before `angular_tol`
+    /// became a parameter: each solid tessellated at
+    /// [`remus_math::chord::DEFAULT_ANGULAR_TOL`], filtered, and serialized
+    /// with the same helpers. Built at run time on the machine running the
+    /// test, so it pins the default path without pinning platform bytes.
+    fn main_default_stl(
+        topo: &Topology,
+        solids: &[SolidId],
+        deflection: f64,
+        format: StlFormat,
+    ) -> Vec<u8> {
+        let meshes: Vec<TriangleMesh> = solids
+            .iter()
+            .map(|&solid_id| {
+                let mut mesh = tessellate::tessellate_solid_for_analysis(
+                    topo,
+                    solid_id,
+                    deflection,
+                    remus_math::chord::DEFAULT_ANGULAR_TOL,
+                )
+                .unwrap();
+                crate::retain_nondegenerate_triangles(&mut mesh);
+                mesh
+            })
+            .collect();
+        match format {
+            StlFormat::Binary => {
+                if let [mesh] = meshes.as_slice() {
+                    return write_binary_stl(mesh).unwrap();
+                }
+                let total: usize = meshes.iter().map(|mesh| mesh.indices.len() / 3).sum();
+                let mut buf = Vec::new();
+                buf.extend_from_slice(b"remus STL export");
+                buf.resize(80, 0);
+                buf.extend_from_slice(&u32::try_from(total).unwrap().to_le_bytes());
+                for mesh in &meshes {
+                    append_mesh_binary(&mut buf, mesh);
+                }
+                buf
+            }
+            StlFormat::Ascii => {
+                let mut buf = Vec::new();
+                writeln!(buf, "solid remus").unwrap();
+                for mesh in &meshes {
+                    append_mesh_ascii(&mut buf, mesh).unwrap();
+                }
+                writeln!(buf, "endsolid remus").unwrap();
+                buf
+            }
+        }
+    }
+
+    #[test]
+    fn default_stl_bytes_are_unchanged() {
+        // write_stl and an explicit default angle give the bytes main's
+        // writer gives for the same solids, for one solid and for several.
+        let mut topo = Topology::new();
+        let cylinder = remus_operations::primitives::make_cylinder(&mut topo, 1.0, 5.0).unwrap();
+        let sphere = remus_operations::primitives::make_sphere(&mut topo, 1.0, 12).unwrap();
+        let torus = remus_operations::primitives::make_torus(&mut topo, 3.0, 1.0, 12).unwrap();
+        for solids in [vec![cylinder], vec![cylinder, sphere, torus]] {
+            for format in [StlFormat::Binary, StlFormat::Ascii] {
+                let expected = main_default_stl(&topo, &solids, 0.05, format);
+                assert!(!expected.is_empty());
+                assert_eq!(
+                    write_stl(&topo, &solids, 0.05, format).unwrap(),
+                    expected,
+                    "write_stl, {} solid(s), {format:?}",
+                    solids.len()
+                );
+                assert_eq!(
+                    write_stl_with_tolerance(
+                        &topo,
+                        &solids,
+                        0.05,
+                        remus_math::chord::DEFAULT_ANGULAR_TOL,
+                        format,
+                    )
+                    .unwrap(),
+                    expected,
+                    "explicit default angle, {} solid(s), {format:?}",
+                    solids.len()
+                );
+            }
+        }
     }
 
     #[test]
