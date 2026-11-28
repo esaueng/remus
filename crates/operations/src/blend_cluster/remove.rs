@@ -31,8 +31,11 @@
 //!
 //! A moved endpoint's sharp image must be unique: the predicted vertices of
 //! the members at that point, lying on every retained face there and on
-//! every retained edge's carrier. Zero or several candidates, a retained edge
-//! that would reverse or collapse, or a loop that does not close is an
+//! every retained edge's carrier. A retained edge whose two ends land on one
+//! sharp vertex (a boundary face's short seam piece a band's end lifted above
+//! the sharp corner) has no image in the sharp body and is dropped from every
+//! loop; its history reports it consumed. Zero or several candidates, a
+//! retained edge that would reverse, or a loop that does not close is an
 //! [`AmbiguousSharp`](BlendClusterError::AmbiguousSharp) refusal.
 //!
 //! The rebuild runs on a private copy of the solid. The result is validated
@@ -624,6 +627,7 @@ impl<'a> Rebuild<'a> {
             };
             vertex_image.insert(vertex, target);
         }
+        let collapsed = collapse_retained_edges(work, &kept, &mut vertex_image)?;
 
         // Sharp edges of the removed bands.
         let mut sharp_edges: Vec<Vec<EdgeId>> = vec![Vec::new(); self.cluster.sharp_edges.len()];
@@ -699,6 +703,9 @@ impl<'a> Rebuild<'a> {
         // Re-cut retained edges with a moved endpoint.
         let mut edge_image: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
         for &edge in &kept {
+            if collapsed.contains(&edge) {
+                continue;
+            }
             let data = work.edge(edge)?.clone();
             let (start, end) = (data.start(), data.end());
             if !vertex_image.contains_key(&start) && !vertex_image.contains_key(&end) {
@@ -725,15 +732,17 @@ impl<'a> Rebuild<'a> {
             let mut changed = false;
             for wire in wires {
                 let old: Vec<OrientedEdge> = work.wire(wire)?.edges().to_vec();
-                if old
-                    .iter()
-                    .all(|oe| self.is_kept(oe.edge()) && !edge_image.contains_key(&oe.edge()))
-                {
+                if old.iter().all(|oe| {
+                    self.is_kept(oe.edge())
+                        && !edge_image.contains_key(&oe.edge())
+                        && !collapsed.contains(&oe.edge())
+                }) {
                     rebuilt.push(wire);
                     continue;
                 }
                 changed = true;
-                let edges = self.rebuild_loop(work, face, &old, &edge_image, &sharp_edges)?;
+                let edges =
+                    self.rebuild_loop(work, face, &old, &edge_image, &collapsed, &sharp_edges)?;
                 rebuilt.push(work.add_wire(Wire::new(edges, true)?));
             }
             if changed {
@@ -924,11 +933,15 @@ impl<'a> Rebuild<'a> {
         face: FaceId,
         old: &[OrientedEdge],
         edge_image: &BTreeMap<EdgeId, EdgeId>,
+        collapsed: &BTreeSet<EdgeId>,
         sharp_edges: &[Vec<EdgeId>],
     ) -> Result<Vec<OrientedEdge>, OperationsError> {
         let source = self.work_to_source[&face];
         let mut items: Vec<Item> = Vec::new();
         for &oe in old {
+            if collapsed.contains(&oe.edge()) {
+                continue;
+            }
             if self.is_kept(oe.edge()) {
                 let edge = edge_image
                     .get(&oe.edge())
@@ -1228,6 +1241,61 @@ fn closed_pieces(
         pieces.push(work.add_edge(edge));
     }
     Ok(pieces)
+}
+
+/// Retained edges the sharp body shrinks to a point, removed from every loop.
+///
+/// A band whose end runs over the top of a boundary face lifts that face's
+/// boundary off the sharp vertex: the round on a boss's seam with a block top
+/// ends on the block's side face as a quarter arc whose foot stands on the
+/// side's straight seam with the boss, one ball radius above the block top.
+/// The short piece of that seam between the arc's foot and the block top is
+/// a retained edge whose ends both have the sharp vertex as image (one moved
+/// there, the other already standing on it), so the sharp body has no such
+/// edge: it is dropped, and an end that had not moved is identified with the
+/// sharp vertex so the edges beyond it run into it. Iterates until no
+/// further edge collapses.
+fn collapse_retained_edges(
+    work: &Topology,
+    kept: &[EdgeId],
+    vertex_image: &mut BTreeMap<VertexId, VertexId>,
+) -> Result<BTreeSet<EdgeId>, OperationsError> {
+    let mut collapsed = BTreeSet::new();
+    loop {
+        let mut changed = false;
+        for &edge in kept {
+            if collapsed.contains(&edge) {
+                continue;
+            }
+            let data = work.edge(edge)?;
+            let (start, end) = (data.start(), data.end());
+            match (
+                vertex_image.get(&start).copied(),
+                vertex_image.get(&end).copied(),
+            ) {
+                (Some(a), Some(b)) if a == b => {}
+                (Some(image), None) | (None, Some(image)) => {
+                    let still = if vertex_image.contains_key(&start) {
+                        end
+                    } else {
+                        start
+                    };
+                    let target = work.vertex(image)?.point();
+                    let standing = work.vertex(still)?.point();
+                    if (target - standing).length() > tolerance_at(target) {
+                        continue;
+                    }
+                    vertex_image.insert(still, image);
+                }
+                _ => continue,
+            }
+            collapsed.insert(edge);
+            changed = true;
+        }
+        if !changed {
+            return Ok(collapsed);
+        }
+    }
 }
 
 /// Distance from `point` to the closed-form carrier of retained `edge`.

@@ -1494,11 +1494,62 @@ pub(crate) fn move_planar_faces_with_blends(
     });
     match translated {
         Ok(result) => Ok(Some(result)),
-        Err(translation_error) => Err(blend_move_refusal(
-            &remove_rebuild_error,
-            &translation_error,
-        )),
+        Err(translation_error) => {
+            let through_group = if reaches_non_invariant_support(&translation_error.to_string()) {
+                move_through_group(topo, solid, faces, distance)
+            } else {
+                None
+            };
+            through_group.map_or_else(
+                || {
+                    Err(blend_move_refusal(
+                        &remove_rebuild_error,
+                        &translation_error,
+                    ))
+                },
+                |result| Ok(Some(result)),
+            )
+        }
     }
+}
+
+/// The third way through a blended face move, once the per-band
+/// remove/rebuild has refused and the rigid translation has refused because
+/// its blend chain reaches a support the move does not carry: the whole
+/// dependent blend group removed to sharp, the sharp face moved, and the
+/// group re-filleted ([`crate::blend_cluster::move_faces_through_group`]).
+/// `None` when the route does not apply or refuses for any reason: the
+/// earlier routes' refusal is then the answer, exactly as before this route
+/// existed, so the route only ever turns a refusal into an exact result.
+fn move_through_group(
+    topo: &mut Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    distance: f64,
+) -> Option<BlendMoveEntities> {
+    let edit = crate::performance::timed("move_faces.blend.group", || {
+        crate::blend_cluster::move_faces_through_group(topo, solid, faces, distance)
+    })
+    .ok()??;
+    Some(BlendMoveEntities {
+        solid: edit.solid,
+        evolution: edit.evolution,
+        // The group's face history is inferred from support incidence, not
+        // constructed; it claims no edge or vertex correspondence.
+        boundary_pairs: Vec::new(),
+    })
+}
+
+/// The words of the translation's refusal when its blend chain reaches a
+/// support the move does not carry (a boss wall the rounds roll on): the one
+/// refusal the group route exists to answer.
+const NON_INVARIANT_SUPPORT: &str = "reaches non-invariant";
+
+/// Whether a translation refusal is [`NON_INVARIANT_SUPPORT`]. Every other
+/// refusal (a collision, a sweep reaching another face, a rim mixing a
+/// chamfer and a draft) is the move's answer as it stands.
+fn reaches_non_invariant_support(refusal: &str) -> bool {
+    refusal.contains(NON_INVARIANT_SUPPORT) && refusal.contains("support face")
 }
 
 fn blend_move_refusal(
@@ -1592,9 +1643,25 @@ impl PreparedBlendMove {
                 Err(refusal) => Err(refusal.clone()),
             }
         });
-        translated.map_err(|translation_error| {
-            blend_move_refusal(&remove_rebuild_error, &translation_error)
-        })
+        match translated {
+            Ok(result) => Ok(result),
+            Err(translation_error) => {
+                let through_group = if reaches_non_invariant_support(&translation_error) {
+                    move_through_group(topo, solid, faces, distance)
+                } else {
+                    None
+                };
+                through_group.map_or_else(
+                    || {
+                        Err(blend_move_refusal(
+                            &remove_rebuild_error,
+                            &translation_error,
+                        ))
+                    },
+                    Ok,
+                )
+            }
+        }
     }
 }
 
@@ -2248,6 +2315,13 @@ fn is_local_blend_face(
     if blend_surface(topo.face(face)?.surface()).is_none() {
         return Ok(false);
     }
+    // A boss or bore wall is tangent to the rounds on its seams along
+    // rulings too, but it subtends a half turn or more: it is their support,
+    // and translating it with them would carry the boss with the face
+    // (esaueng/remus#2018).
+    if crate::blend_cluster::subtends_half_turn(topo, adjacency, face)? {
+        return Ok(false);
+    }
     let mut tangent_neighbors = HashSet::new();
     for edge in face_edges(topo, face)? {
         for adjacent in distinct_faces(adjacency.faces_for_edge(edge)) {
@@ -2431,7 +2505,7 @@ fn translation_invariant_blend_region(
                     translated_nurbs_supports.insert(adjacent);
                 } else if !surface_translation_invariant(surface, direction) {
                     return Err(reconstruction(format!(
-                        "blend face {} reaches non-invariant {} support face {} across edge {}",
+                        "blend face {} {NON_INVARIANT_SUPPORT} {} support face {} across edge {}",
                         blend_face.index(),
                         topo.face(adjacent)?.surface().type_tag(),
                         adjacent.index(),
@@ -6652,6 +6726,9 @@ mod translation_oracle_tests;
 
 #[cfg(test)]
 mod endpoint_certificate_tests;
+
+#[cfg(test)]
+mod boss_support_tests;
 
 #[cfg(test)]
 mod tests {

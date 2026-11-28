@@ -34,7 +34,7 @@ TIERS: dict[str, list[str]] = {
         "ROOT", "performance", "winding", "evolution", "boundary_evolution",
         "polygon", "error_payloads", "test_utils", "cache",
     ],
-    "remus-transform": ["transform", "copy", "mirror"],
+    "remus-transform": ["transform", "copy", "mirror", "seam_relocation"],
     "remus-tessellate": ["tessellate"],
     "remus-measure": [
         "measure", "distance", "classify", "validate", "query",

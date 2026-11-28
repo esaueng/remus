@@ -72,7 +72,7 @@ use remus_topology::solid::SolidId;
 
 use super::edit::{
     Built, SharpGroup, band_group, build_band, build_cylinder, check_band_radius, copy_out,
-    cylinder_group,
+    support_group,
 };
 use super::reblend::Gate;
 use super::{BlendCluster, BlendClusterError, GroupEdit, recognize_blend_cluster};
@@ -211,7 +211,7 @@ impl PreparedGroupEdit {
             return Err(not_prepared("the face is not cylindrical"));
         };
         let radius = cylinder.radius();
-        let Some((group, wall)) = cylinder_group(topo, solid, face)? else {
+        let Some((group, wall)) = support_group(topo, solid, face)? else {
             return Err(not_prepared(
                 "the face carries no recognized blend group that removes to sharp",
             ));

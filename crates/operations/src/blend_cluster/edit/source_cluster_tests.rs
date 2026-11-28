@@ -13,7 +13,7 @@ use remus_topology::explorer::{solid_entity_counts, solid_faces};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
-use super::{RECOGNIZE_IN_COPY_OUT, cylinder_group, source_cluster};
+use super::{RECOGNIZE_IN_COPY_OUT, source_cluster, support_group};
 use crate::blend_cluster::{BlendCluster, recognize_blend_cluster};
 use crate::journal_ops::resize_cylindrical_face_journaled;
 
@@ -106,7 +106,7 @@ impl Drop for Recognize {
 fn the_carried_group_is_the_group_recognized_on_the_caller_solid() {
     let (topo, solid) = gecko();
     let boss = boss_of(&topo, solid);
-    let (group, _) = cylinder_group(&topo, solid, boss).unwrap().unwrap();
+    let (group, _) = support_group(&topo, solid, boss).unwrap().unwrap();
     let carried = source_cluster(&topo, &group).expect("no lifted cap on this part");
     let recognized = recognize_blend_cluster(&topo, solid, boss).unwrap();
     assert_eq!(read_as_sets(&carried), read_as_sets(&recognized));

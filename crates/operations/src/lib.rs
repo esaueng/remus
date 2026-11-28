@@ -73,6 +73,7 @@ pub mod draft;
 pub mod fill_face;
 pub mod imprint;
 pub mod project_curve;
+pub(crate) mod seam_relocation;
 pub mod section;
 pub mod shell_op;
 pub mod split;

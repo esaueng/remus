@@ -325,9 +325,13 @@ pub(crate) fn move_faces_with_entity_evolution(
             }
         } else {
             let swept = prepare_offset_sweep(topo, solid, faces)?;
-            let moved = offset_faces_checked(topo, solid, faces, distance, swept.as_ref())?;
+            let (moved, split_edges) =
+                offset_faces_checked(topo, solid, faces, distance, swept.as_ref())?;
 
-            boundary_pairs = boundary_entity_pairs(&moved);
+            boundary_pairs = boundary_entity_pairs(&moved)
+                .into_iter()
+                .chain(split_edge_pairs(&split_edges))
+                .collect();
             if !crate::blend_ops::display_only_blends() && move_is_prismatic(topo, solid, faces)? {
                 let _volume = crate::performance::span("move_faces.prismatic_volume");
                 let deflection = verify_deflection(topo, solid);
@@ -526,9 +530,12 @@ impl PreparedPlanarMove {
                     evolution: moved.evolution,
                 }
             } else {
-                let moved =
+                let (moved, split_edges) =
                     offset_faces_checked(topo, solid, faces, distance, self.swept.as_ref())?;
-                boundary_pairs = boundary_entity_pairs(&moved);
+                boundary_pairs = boundary_entity_pairs(&moved)
+                    .into_iter()
+                    .chain(split_edge_pairs(&split_edges))
+                    .collect();
                 if let Some((before, area)) = self.prismatic
                     && !crate::blend_ops::display_only_blends()
                 {
@@ -853,17 +860,110 @@ fn offset_faces_checked(
     faces: &[FaceId],
     distance: f64,
     swept: Option<&SweptRegionCheck>,
-) -> Result<remus_offset::MoveFacesEntityResult, crate::OperationsError> {
+) -> Result<(remus_offset::MoveFacesEntityResult, SplitEdges), crate::OperationsError> {
     if let Some(swept) = swept {
         swept.check_offset_before_rebuild(topo, distance)?;
     }
     let moved = crate::performance::timed("move_faces.offset_engine", || {
         remus_offset::move_faces_with_entity_map(topo, solid, faces, distance)
-    })?;
+    });
+    let (moved, split_edges) = match moved {
+        Ok(moved) => (moved, Vec::new()),
+        Err(error) => match move_with_relocated_seams(topo, solid, faces, distance) {
+            Some(moved) => moved,
+            None => return Err(error.into()),
+        },
+    };
     if let Some(swept) = swept {
         swept.check_rebuilt_offset(topo, &moved, distance)?;
     }
-    Ok(moved)
+    Ok((moved, split_edges))
+}
+
+/// Source edges a planar move cut in two, each with one of its pieces in
+/// the result (one entry per piece), beside the move's one-to-one edge map.
+pub(crate) type SplitEdges = Vec<(usize, remus_topology::EdgeId)>;
+
+/// `(source edge, result piece)` pairs of `splits` as edge history.
+fn split_edge_pairs(splits: &SplitEdges) -> impl Iterator<Item = (EntityKey, EntityKey)> + '_ {
+    splits
+        .iter()
+        .map(|&(source, piece)| (EntityKey::edge(source), EntityKey::edge(piece.index())))
+}
+
+/// The planar move of `faces` on a copy of `solid` whose cylinder seams the
+/// move would tear are moved clear first ([`crate::seam_relocation`]), with
+/// every map read from `solid`. A rim arc the relocation cut in two has no
+/// one-to-one image; it is reported with both pieces. `None` when no seam is
+/// torn, or the move still refuses with them moved: the caller keeps its own
+/// refusal.
+fn move_with_relocated_seams(
+    topo: &mut Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    distance: f64,
+) -> Option<(remus_offset::MoveFacesEntityResult, SplitEdges)> {
+    let snapshot = remus_topology::transaction::RollbackSnapshot::capture(topo);
+    let attempt = (|| -> Result<Option<(remus_offset::MoveFacesEntityResult, SplitEdges)>, crate::OperationsError> {
+        let Some(relocated) = crate::seam_relocation::relocate_torn_seams(topo, solid, faces)?
+        else {
+            return Ok(None);
+        };
+        let copy = relocated.copy;
+        let on_copy: Vec<FaceId> = faces
+            .iter()
+            .filter_map(|face| copy.face_map.get(&face.index()).copied())
+            .collect();
+        if on_copy.len() != faces.len() {
+            return Ok(None);
+        }
+        let Ok(moved) = crate::performance::timed("move_faces.offset_engine", || {
+            remus_offset::move_faces_with_entity_map(topo, copy.solid, &on_copy, distance)
+        }) else {
+            return Ok(None);
+        };
+        let mut split_edges = Vec::new();
+        for (source, copied) in &copy.edge_map {
+            if let Some((_, pieces)) = relocated.splits.iter().find(|(arc, _)| arc == copied) {
+                for piece in pieces {
+                    let Some(&result) = moved.edge_map.get(&piece.index()) else {
+                        return Ok(None);
+                    };
+                    split_edges.push((*source, result));
+                }
+            }
+        }
+        split_edges.compact_sort_unstable_by_key(|&(source, piece)| (source, piece.index()));
+        Ok(Some((
+            remus_offset::MoveFacesEntityResult {
+                solid: moved.solid,
+                face_map: through_copy(&copy.face_map, &moved.face_map, |face| face.index()),
+                edge_map: through_copy(&copy.edge_map, &moved.edge_map, |edge| edge.index()),
+                vertex_map: through_copy(&copy.vertex_map, &moved.vertex_map, |vertex| {
+                    vertex.index()
+                }),
+            },
+            split_edges,
+        )))
+    })();
+    if let Ok(Some(moved)) = attempt {
+        snapshot.commit(topo);
+        Some(moved)
+    } else {
+        snapshot.restore(topo);
+        None
+    }
+}
+
+/// `source index -> copy entity` followed by `copy index -> result entity`.
+fn through_copy<A, B: Copy>(
+    copy: &std::collections::HashMap<usize, A>,
+    moved: &std::collections::HashMap<usize, B>,
+    index: impl Fn(&A) -> usize,
+) -> std::collections::HashMap<usize, B> {
+    copy.iter()
+        .filter_map(|(&source, copied)| moved.get(&index(copied)).map(|&result| (source, result)))
+        .collect()
 }
 
 #[cfg(test)]
