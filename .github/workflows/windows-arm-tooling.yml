@@ -47,7 +47,7 @@ jobs:
           targets: wasm32-unknown-unknown
       # These pinned helpers use x64 Windows assets. Emulation is disclosed
       # separately from the actual native Node/compiler/program PE identities.
-      - uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
+      - uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
         with:
           tool: wasm-pack@0.15.0,wasm-bindgen@0.2.126
           checksum: true
