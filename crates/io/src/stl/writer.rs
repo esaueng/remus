@@ -626,32 +626,90 @@ mod tests {
         );
     }
 
-    // From d69ed9c6's writer: `write_stl` at 0.05 mm, binary.
-    const GOLDEN_CYLINDER: (usize, u64) = (3484, 0x9ed8_9caa_4689_294f);
-    const GOLDEN_THREE: (usize, u64) = (217_584, 0x8a5b_0d4d_5f74_3bea);
-
-    /// FNV-1a, enough to pin the bytes of an export in a test.
-    fn fnv1a(bytes: &[u8]) -> u64 {
-        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        })
+    /// The default-angle STL writer as main had it before `angular_tol`
+    /// became a parameter: each solid tessellated at
+    /// [`remus_math::chord::DEFAULT_ANGULAR_TOL`], filtered, and serialized
+    /// with the same helpers. Built at run time on the machine running the
+    /// test, so it pins the default path without pinning platform bytes.
+    fn main_default_stl(
+        topo: &Topology,
+        solids: &[SolidId],
+        deflection: f64,
+        format: StlFormat,
+    ) -> Vec<u8> {
+        let meshes: Vec<TriangleMesh> = solids
+            .iter()
+            .map(|&solid_id| {
+                let mut mesh = tessellate::tessellate_solid_for_analysis(
+                    topo,
+                    solid_id,
+                    deflection,
+                    remus_math::chord::DEFAULT_ANGULAR_TOL,
+                )
+                .unwrap();
+                crate::retain_nondegenerate_triangles(&mut mesh);
+                mesh
+            })
+            .collect();
+        match format {
+            StlFormat::Binary => {
+                if let [mesh] = meshes.as_slice() {
+                    return write_binary_stl(mesh).unwrap();
+                }
+                let total: usize = meshes.iter().map(|mesh| mesh.indices.len() / 3).sum();
+                let mut buf = Vec::new();
+                buf.extend_from_slice(b"remus STL export");
+                buf.resize(80, 0);
+                buf.extend_from_slice(&u32::try_from(total).unwrap().to_le_bytes());
+                for mesh in &meshes {
+                    append_mesh_binary(&mut buf, mesh);
+                }
+                buf
+            }
+            StlFormat::Ascii => {
+                let mut buf = Vec::new();
+                writeln!(buf, "solid remus").unwrap();
+                for mesh in &meshes {
+                    append_mesh_ascii(&mut buf, mesh).unwrap();
+                }
+                writeln!(buf, "endsolid remus").unwrap();
+                buf
+            }
+        }
     }
 
     #[test]
-    fn default_binary_stl_bytes_are_unchanged() {
-        // The digests of the writer on main before the angular tolerance and
-        // the f32 check, for the same solids.
+    fn default_stl_bytes_are_unchanged() {
+        // write_stl and an explicit default angle give the bytes main's
+        // writer gives for the same solids, for one solid and for several.
         let mut topo = Topology::new();
         let cylinder = remus_operations::primitives::make_cylinder(&mut topo, 1.0, 5.0).unwrap();
         let sphere = remus_operations::primitives::make_sphere(&mut topo, 1.0, 12).unwrap();
         let torus = remus_operations::primitives::make_torus(&mut topo, 3.0, 1.0, 12).unwrap();
-        let cases = [
-            (vec![cylinder], GOLDEN_CYLINDER),
-            (vec![cylinder, sphere, torus], GOLDEN_THREE),
-        ];
-        for (solids, golden) in cases {
-            let bytes = write_stl(&topo, &solids, 0.05, StlFormat::Binary).unwrap();
-            assert_eq!((bytes.len(), fnv1a(&bytes)), golden);
+        for solids in [vec![cylinder], vec![cylinder, sphere, torus]] {
+            for format in [StlFormat::Binary, StlFormat::Ascii] {
+                let expected = main_default_stl(&topo, &solids, 0.05, format);
+                assert!(!expected.is_empty());
+                assert_eq!(
+                    write_stl(&topo, &solids, 0.05, format).unwrap(),
+                    expected,
+                    "write_stl, {} solid(s), {format:?}",
+                    solids.len()
+                );
+                assert_eq!(
+                    write_stl_with_tolerance(
+                        &topo,
+                        &solids,
+                        0.05,
+                        remus_math::chord::DEFAULT_ANGULAR_TOL,
+                        format,
+                    )
+                    .unwrap(),
+                    expected,
+                    "explicit default angle, {} solid(s), {format:?}",
+                    solids.len()
+                );
+            }
         }
     }
 
