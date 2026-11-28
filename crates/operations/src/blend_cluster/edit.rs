@@ -597,7 +597,8 @@ pub fn resize_cylinder_through_group(
 /// where it now cuts the wall, and the rounds are rebuilt there.
 ///
 /// Returns `Ok(None)` when the selection is not one planar face, no blend
-/// group is recognized on it, the group cannot be removed to its sharp
+/// group is recognized on it as it stands (a cap lowered into its shoulder
+/// is the sampled cap join's), the group cannot be removed to its sharp
 /// parent, or a group move is already running on this thread (the caller
 /// keeps its own refusal).
 ///
@@ -622,9 +623,17 @@ pub fn move_faces_through_group(
     {
         return Ok(None);
     }
+    // Held for the whole route: lifting a joined cap and re-filleting run
+    // face moves of their own, which must not route back in here.
+    let _guard = MoveGuard::enter();
     let Some((mut group, sharp_face)) = support_group(topo, solid, *face)? else {
         return Ok(None);
     };
+    // A cap lowered into its shoulder with sampled permission is moved by
+    // the sampled cap join, which owns that body's quality and refusals.
+    if group.lift.is_some() {
+        return Ok(None);
+    }
     let work = std::mem::take(&mut group.work);
     let (work, built) = build_move(&group, work, sharp_face, distance, Gate::current())?;
     let before = source_cluster(topo, &group);
@@ -670,9 +679,9 @@ pub(super) fn build_move(
 }
 
 thread_local! {
-    /// Set while [`move_faces_through_group`] moves a sharp face: that move
-    /// runs the ordinary face move, which must not route back into another
-    /// group removal.
+    /// Set while [`move_faces_through_group`] runs: its sharp move, cap lift
+    /// and re-fillet run ordinary face moves, which must not route back into
+    /// another group removal.
     static MOVING_THROUGH_GROUP: Cell<bool> = const { Cell::new(false) };
 }
 
