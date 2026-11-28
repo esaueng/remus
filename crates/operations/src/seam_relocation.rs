@@ -626,7 +626,12 @@ fn chain(
                 let begin = cylinder.project_point(circle.evaluate(first)).0;
                 arcs.push((oe.edge(), begin, sweep.min(TAU)));
             }
-            _ => return Ok(None),
+            // A seam face's chains read only rulings and rim arcs; any other
+            // boundary curve declines the relocation, a future variant too.
+            EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => return Ok(None),
         }
     }
     Ok(Some(Chain {
