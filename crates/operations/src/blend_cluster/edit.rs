@@ -328,12 +328,13 @@ pub(super) fn check_band_radius(new_radius: f64) -> Result<(), OperationsError> 
     Ok(())
 }
 
-/// The group the cylindrical support `face` carries, removed to sharp on a
-/// private copy, with the wall's image on the sharp body.
+/// The group the support `face` carries (a cylinder wall, or a planar face
+/// being moved), removed to sharp on a private copy, with the face's image
+/// on the sharp body.
 ///
 /// `Ok(None)` when no group is recognized on `face`, `face` is itself a
 /// blend, or the group cannot be removed to sharp.
-pub(super) fn cylinder_group(
+pub(super) fn support_group(
     topo: &Topology,
     solid: SolidId,
     face: FaceId,
@@ -442,35 +443,65 @@ fn resize_and_reblend(
             new_radius,
         )
     })?;
-    let edge_images: BTreeMap<usize, usize> = pairs
-        .iter()
-        .filter(|(source, target)| {
-            source.kind == EntityKind::Edge && target.kind == EntityKind::Edge
-        })
-        .map(|(source, target)| (source.index, target.index))
-        .collect();
+    reblend_edited(
+        group,
+        work,
+        restoration,
+        edited.solid,
+        &edited.evolution,
+        &pairs,
+        gate,
+    )
+}
+
+/// Re-fillet `group` at its recorded radii on `edited`, the sharp body of
+/// `restoration` after an exact edit whose edge history is `pairs`: every
+/// restored sharp edge is carried through that history first.
+fn reblend_edited(
+    group: &SharpGroup,
+    work: &mut Topology,
+    restoration: &SharpRestoration,
+    edited: SolidId,
+    edit_evolution: &EvolutionMap,
+    pairs: &[(EntityKey, EntityKey)],
+    gate: Gate,
+) -> Result<Built, OperationsError> {
+    // An edge the edit cut in two (a rim arc split to move a cylinder's
+    // seam clear of a face move) has one pair per piece.
+    let mut edge_images: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (source, target) in pairs {
+        if source.kind == EntityKind::Edge && target.kind == EntityKind::Edge {
+            edge_images
+                .entry(source.index)
+                .or_default()
+                .push(target.index);
+        }
+    }
     let mut sharp_edges: Vec<Vec<EdgeId>> = Vec::with_capacity(restoration.sharp_edges.len());
     for edges in &restoration.sharp_edges {
         let mut carried = Vec::with_capacity(edges.len());
         for edge in edges {
-            let image = edge_images
-                .get(&edge.index())
-                .and_then(|&index| work.edge_id_from_index(index))
-                .ok_or_else(|| {
+            let images = edge_images.get(&edge.index()).ok_or_else(|| {
+                lost(format!(
+                    "restored sharp edge {} has no image through the sharp edit",
+                    edge.index()
+                ))
+            })?;
+            for &index in images {
+                carried.push(work.edge_id_from_index(index).ok_or_else(|| {
                     lost(format!(
-                        "restored sharp edge {} has no image through the resize",
+                        "restored sharp edge {}'s image {index} is not in the arena",
                         edge.index()
                     ))
-                })?;
-            carried.push(image);
+                })?);
+            }
         }
         sharp_edges.push(carried);
     }
     let plans = plan_reblend(&group.cluster, &restoration.removed, &BTreeMap::new())?;
     let retry_plans = gate == Gate::Full && plans.len() > 1;
     let rebuilt = repeated_refusal::during(retry_plans, || {
-        let mut rebuild =
-            || reblend_restoration_gated(work, edited.solid, &sharp_edges, &plans, gate);
+        let mut rebuild = || reblend_restoration_gated(work, edited, &sharp_edges, &plans, gate);
         if retry_plans {
             remus_check::properties::face_integrator::with_fitted_edge_readings(rebuild)
         } else {
@@ -481,7 +512,7 @@ fn resize_and_reblend(
         solid: rebuilt.solid,
         seed: group.seed,
         evolution: compose_evolution(
-            &compose_evolution(&restoration.evolution, &edited.evolution),
+            &compose_evolution(&restoration.evolution, edit_evolution),
             &rebuilt.evolution,
         ),
         stages: rebuilt.stages,
@@ -543,13 +574,131 @@ pub fn resize_cylinder_through_group(
     face: FaceId,
     new_radius: f64,
 ) -> Result<Option<GroupEdit>, OperationsError> {
-    let Some((mut group, wall)) = cylinder_group(topo, solid, face)? else {
+    let Some((mut group, wall)) = support_group(topo, solid, face)? else {
         return Ok(None);
     };
     let work = std::mem::take(&mut group.work);
     let (work, built) = build_cylinder(&group, work, wall, new_radius, Gate::current())?;
     let before = source_cluster(topo, &group);
     copy_out(topo, solid, &work, &group.inputs, &built, before.as_ref()).map(Some)
+}
+
+/// Move planar `faces` by `distance` through the blend group they support.
+///
+/// The group is removed to sharp, the sharp face is moved exactly, and the
+/// group is re-filleted at its recorded radii.
+///
+/// This is the move that re-solves a round where the face meets a separate
+/// support: a block face rounded into a boss whose seam round runs into the
+/// boss's round on the block top. The blend-aware move's per-band
+/// remove/rebuild cannot take that band off (it ends on another band), and
+/// translating the tangent chain would carry the boss with the face
+/// (esaueng/remus#2018). Here the boss keeps its axis, the face meets it
+/// where it now cuts the wall, and the rounds are rebuilt there.
+///
+/// Returns `Ok(None)` when the selection is not one planar face, no blend
+/// group is recognized on it, the group cannot be removed to its sharp
+/// parent, or a group move is already running on this thread (the caller
+/// keeps its own refusal).
+///
+/// # Errors
+///
+/// The exact sharp move's refusals (a face that would collapse or collide is
+/// a typed topology change), and [`BlendClusterError::ReblendFailed`] when
+/// the group does not build on the moved body. The topology is unchanged on
+/// every error.
+pub fn move_faces_through_group(
+    topo: &mut Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    distance: f64,
+) -> Result<Option<GroupEdit>, OperationsError> {
+    let [face] = faces else {
+        return Ok(None);
+    };
+    if moving_through_group()
+        || !distance.is_finite()
+        || !matches!(topo.face(*face)?.surface(), FaceSurface::Plane { .. })
+    {
+        return Ok(None);
+    }
+    let Some((mut group, sharp_face)) = support_group(topo, solid, *face)? else {
+        return Ok(None);
+    };
+    let work = std::mem::take(&mut group.work);
+    let (work, built) = build_move(&group, work, sharp_face, distance, Gate::current())?;
+    let before = source_cluster(topo, &group);
+    copy_out(topo, solid, &work, &group.inputs, &built, before.as_ref()).map(Some)
+}
+
+/// Move the sharp `face` of `group` on `work` (its arena, or a clone of it)
+/// by `distance` and re-fillet the group at its recorded radii.
+pub(super) fn build_move(
+    group: &SharpGroup,
+    mut work: Topology,
+    face: FaceId,
+    distance: f64,
+    gate: Gate,
+) -> Result<(Topology, Built), OperationsError> {
+    let built = with_cut_arcs(group, &mut work, |work, restoration| {
+        let face = if restoration.solid == group.restoration.solid {
+            face
+        } else {
+            group.seed_on(restoration)?
+        };
+        let (edited, pairs) = crate::performance::timed("blend_group.sharp_edit", || {
+            let _guard = MoveGuard::enter();
+            crate::push_pull::move_faces_with_entity_evolution(
+                work,
+                restoration.solid,
+                &[face],
+                distance,
+            )
+        })?;
+        reblend_edited(
+            group,
+            work,
+            restoration,
+            edited.solid,
+            &edited.evolution,
+            &pairs,
+            gate,
+        )
+    })?;
+    let built = finish(group, &mut work, built)?;
+    Ok((work, built))
+}
+
+thread_local! {
+    /// Set while [`move_faces_through_group`] moves a sharp face: that move
+    /// runs the ordinary face move, which must not route back into another
+    /// group removal.
+    static MOVING_THROUGH_GROUP: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Holds [`MOVING_THROUGH_GROUP`] for the sharp move, however it ends.
+struct MoveGuard {
+    outer: bool,
+}
+
+impl MoveGuard {
+    fn enter() -> Self {
+        Self {
+            outer: MOVING_THROUGH_GROUP.with(|flag| flag.replace(true)),
+        }
+    }
+}
+
+impl Drop for MoveGuard {
+    fn drop(&mut self) {
+        let outer = self.outer;
+        MOVING_THROUGH_GROUP.with(|flag| flag.set(outer));
+    }
+}
+
+/// Whether a group move is already running on this thread.
+fn moving_through_group() -> bool {
+    MOVING_THROUGH_GROUP.with(Cell::get)
 }
 
 thread_local! {

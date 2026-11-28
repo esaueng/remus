@@ -106,7 +106,8 @@ pub use crate::error_payloads::{BlendClusterError, DiameterRefusalCause};
 pub(crate) use draft_route::draft_through_blend_groups;
 pub(crate) use edit::group_fillet_result;
 pub use edit::{
-    GroupEdit, fillet_through_blend_group, resize_band_through_group, resize_cylinder_through_group,
+    GroupEdit, fillet_through_blend_group, move_faces_through_group, resize_band_through_group,
+    resize_cylinder_through_group,
 };
 pub use prepared::{GroupEditKind, PreparedGroupEdit};
 pub use reblend::{
@@ -385,6 +386,41 @@ impl BlendCluster {
             .iter()
             .position(|member| member.faces.contains(&face))
     }
+}
+
+/// Whether cylinder or torus `face` subtends at least a half turn in its
+/// rolling cross-section, as no fillet between two supports does: it is a
+/// support (a boss or bore wall, a ring), never a blend, whatever its radius
+/// and however many faces it is tangent to. Other surfaces read `false`.
+///
+/// # Errors
+///
+/// Topology read errors.
+pub(crate) fn subtends_half_turn(
+    topo: &Topology,
+    adjacency: &AdjacencyIndex,
+    face: FaceId,
+) -> Result<bool, OperationsError> {
+    let form = match topo.face(face)?.surface() {
+        FaceSurface::Cylinder(cylinder) => Form::Cylinder {
+            origin: cylinder.origin(),
+            axis: cylinder.axis(),
+            radius: cylinder.radius(),
+        },
+        FaceSurface::Torus(torus) => Form::Torus {
+            center: torus.center(),
+            axis: torus.z_axis(),
+            major: torus.major_radius(),
+            minor: torus.minor_radius(),
+        },
+        // Only cylinders and tori both roll a ball and wrap a support;
+        // a future variant declines explicitly.
+        FaceSurface::Plane { .. }
+        | FaceSurface::Nurbs(_)
+        | FaceSurface::Cone(_)
+        | FaceSurface::Sphere(_) => return Ok(false),
+    };
+    Recognizer::new(topo, adjacency).half_turn_or_more(face, &form)
 }
 
 /// Recognize the dependent blend group of `seed`.

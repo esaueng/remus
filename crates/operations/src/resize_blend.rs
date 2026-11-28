@@ -1494,11 +1494,45 @@ pub(crate) fn move_planar_faces_with_blends(
     });
     match translated {
         Ok(result) => Ok(Some(result)),
-        Err(translation_error) => Err(blend_move_refusal(
-            &remove_rebuild_error,
-            &translation_error,
-        )),
+        Err(translation_error) => match move_through_group(topo, solid, faces, distance)? {
+            Some(result) => Ok(Some(result)),
+            None => Err(blend_move_refusal(
+                &remove_rebuild_error,
+                &translation_error,
+            )),
+        },
     }
+}
+
+/// The third way through a blended face move, once the per-band
+/// remove/rebuild and the rigid translation have both refused: the whole
+/// dependent blend group removed to sharp, the sharp face moved, and the
+/// group re-filleted ([`crate::blend_cluster::move_faces_through_group`]).
+/// `None` when the route does not apply or cannot rebuild the group (a
+/// blend-cluster refusal): the earlier routes' refusal is then the answer,
+/// as it was before this route existed. The exact sharp move's own typed
+/// refusal (the face would collapse or run into the body at that distance)
+/// is the real limit, and is returned.
+fn move_through_group(
+    topo: &mut Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    distance: f64,
+) -> Result<Option<BlendMoveEntities>, OperationsError> {
+    let edit = match crate::performance::timed("move_faces.blend.group", || {
+        crate::blend_cluster::move_faces_through_group(topo, solid, faces, distance)
+    }) {
+        Ok(edit) => edit,
+        Err(OperationsError::BlendCluster(_)) => None,
+        Err(error) => return Err(error),
+    };
+    Ok(edit.map(|edit| BlendMoveEntities {
+        solid: edit.solid,
+        evolution: edit.evolution,
+        // The group's face history is inferred from support incidence, not
+        // constructed; it claims no edge or vertex correspondence.
+        boundary_pairs: Vec::new(),
+    }))
 }
 
 fn blend_move_refusal(
@@ -1592,9 +1626,16 @@ impl PreparedBlendMove {
                 Err(refusal) => Err(refusal.clone()),
             }
         });
-        translated.map_err(|translation_error| {
-            blend_move_refusal(&remove_rebuild_error, &translation_error)
-        })
+        match translated {
+            Ok(result) => Ok(result),
+            Err(translation_error) => match move_through_group(topo, solid, faces, distance)? {
+                Some(result) => Ok(result),
+                None => Err(blend_move_refusal(
+                    &remove_rebuild_error,
+                    &translation_error,
+                )),
+            },
+        }
     }
 }
 
@@ -2246,6 +2287,13 @@ fn is_local_blend_face(
     face: FaceId,
 ) -> Result<bool, OperationsError> {
     if blend_surface(topo.face(face)?.surface()).is_none() {
+        return Ok(false);
+    }
+    // A boss or bore wall is tangent to the rounds on its seams along
+    // rulings too, but it subtends a half turn or more: it is their support,
+    // and translating it with them would carry the boss with the face
+    // (esaueng/remus#2018).
+    if crate::blend_cluster::subtends_half_turn(topo, adjacency, face)? {
         return Ok(false);
     }
     let mut tangent_neighbors = HashSet::new();
@@ -6652,6 +6700,9 @@ mod translation_oracle_tests;
 
 #[cfg(test)]
 mod endpoint_certificate_tests;
+
+#[cfg(test)]
+mod boss_support_tests;
 
 #[cfg(test)]
 mod tests {
