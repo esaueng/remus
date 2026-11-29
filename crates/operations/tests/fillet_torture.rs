@@ -349,6 +349,7 @@ fn cliff_after_supported_side(
         face,
         requested_radius,
         available_radius,
+        ..
     }) = error
     else {
         panic!("{name}: expected CliffEncountered, got {error}");

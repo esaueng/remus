@@ -417,7 +417,7 @@ impl StructuredWasmError {
     }
 
     /// Fill in the verdict for binding-level validation, work limits and runtime failures.
-    fn with_edit_context(mut self, operation: &str) -> Self {
+    pub(crate) fn with_edit_context(mut self, operation: &str) -> Self {
         if is_direct_edit(operation) && !self.details.contains_key("refusalKind") {
             let kind = match self.category {
                 "invalid_input" => RefusalKind::InvalidInput,
@@ -514,6 +514,7 @@ fn is_direct_edit(operation: &str) -> bool {
             operation,
             "pushPullFace"
                 | "resizeBlendJournaled"
+                | "removeBlendsJournaled"
                 | "replaceSurfaceJournaled"
                 | "fillet"
                 | "filletV2"

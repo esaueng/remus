@@ -1248,13 +1248,13 @@ fn operations_diagnostic(error: &OperationsError) -> DiagnosticRecord {
             "exact_only_unattainable",
             error.to_string(),
         ),
-        OperationsError::InvalidInput { .. } | OperationsError::EmptyResult { .. } => {
-            DiagnosticRecord::error(
-                FailureCategory::InvalidInput,
-                "operation_invalid_input",
-                error.to_string(),
-            )
-        }
+        OperationsError::InvalidInput { .. }
+        | OperationsError::EditRefused { .. }
+        | OperationsError::EmptyResult { .. } => DiagnosticRecord::error(
+            FailureCategory::InvalidInput,
+            "operation_invalid_input",
+            error.to_string(),
+        ),
         OperationsError::NonManifoldResult | OperationsError::Topology(_) => {
             DiagnosticRecord::error(
                 FailureCategory::InvalidTopology,
@@ -1307,6 +1307,7 @@ fn operations_diagnostic(error: &OperationsError) -> DiagnosticRecord {
             error.to_string(),
         ),
         OperationsError::Unsupported { .. }
+        | OperationsError::UnsupportedEdit { .. }
         | OperationsError::PatternInstancesOverlap { .. }
         | OperationsError::ChamferTangentChainRequired { .. } => DiagnosticRecord::error(
             FailureCategory::Unsupported,

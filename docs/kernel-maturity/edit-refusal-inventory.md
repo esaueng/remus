@@ -24,13 +24,13 @@ the evidence behind `wall_meets_face`.
 
 | Classification | Sites |
 | --- | ---: |
-| `limit` | 12 |
-| `unproven` | 401 |
-| `unsupported` | 97 |
-| `invalid_input` | 95 |
-| Evidence-dependent | 6 |
+| `limit` | 9 |
+| `unproven` | 400 |
+| `unsupported` | 96 |
+| `invalid_input` | 96 |
+| Evidence-dependent | 11 |
 | Inherited | 4 |
-| **Total** | **615** |
+| **Total** | **616** |
 
 ## [offset/src/move_faces/multi.rs](../../crates/offset/src/move_faces/multi.rs)
 
@@ -106,7 +106,7 @@ the evidence behind `wall_meets_face`.
 | 303 | `OffsetError::MoveGroupMismatch` | selected faces are parallel but not coplanar | `unsupported` | This single-group route requires one support plane. |
 | 470 | `OffsetError::TopologyChange` | first support surface is unavailable | `unproven` | The required entity or support could not be recovered. |
 | 478 | `OffsetError::TopologyChange` | second support surface is unavailable | `unproven` | The required entity or support could not be recovered. |
-| 518 | `OffsetError::TopologyChange` | conical cap reaches or crosses its support apex | `limit` | The section has reached or passed the apex of its cone. |
+| 518 | `OffsetError::TopologyChange` | conical cap reaches or crosses its support apex | `limit / unproven` | An apex hit or a change of nappe proves the limit. A positive same-nappe section inside the radius tolerance leaves clearance unproven. |
 | 538 | `OffsetError::TopologyChange` | source conical rim has no parameter authority: {error} | `invalid_input` | The source or arguments fail a request precondition. |
 | 604 | `OffsetError::TopologyChange` | source edge has no valid parameter authority: {error} | `invalid_input` | The source or arguments fail a request precondition. |
 | 695 | `OffsetError::TopologyChange` | support intersection or parameter authority did not certify the rebuilt boundary | `unproven` | The attempted construction failed to establish a valid result. |
@@ -151,15 +151,15 @@ the evidence behind `wall_meets_face`.
 | 1972 | `OffsetError::TopologyChange` | source edge {edge_index} is unavailable | `invalid_input` | The required entity or support could not be recovered. |
 | 1979 | `OffsetError::TopologyChange` | source edge has {} face uses, expected 2 | `invalid_input` | The source or arguments fail a request precondition. |
 | 2014 | `OffsetError::UnsupportedMoveFace` (`unsupported_neighbor`) | face is adjacent to selected move boundary edge {} | `unsupported` | This geometry or selection is outside the implemented route. |
-| 2054 | `OffsetError::TopologyChange` | conical cap lost its source edge | `invalid_input` | The source or arguments fail a request precondition. |
-| 2066 | `OffsetError::TopologyChange` | conical cap reaches or crosses its support apex | `limit` | The section has reached or passed the apex of its cone. |
-| 2089 | `OffsetError::TopologyChange` | source edge {edge_index} is unavailable | `invalid_input` | The required entity or support could not be recovered. |
-| 2105 | `OffsetError::TopologyChange` | support-surface intersection produced {} records and {} replacement edges | `unproven` | The attempted construction failed to establish a valid result. |
-| 2126 | `OffsetError::TopologyChange` | intersection curve changed from {source_kind} to {replacement_kind} | `unproven` | The attempted construction failed to establish a valid result. |
-| 2146 | `OffsetError::TopologyChange` | support-surface intersections did not form a closed face | `unproven` | The reconstructed intersections failed to close a loop. |
-| 2159 | `OffsetError::TopologyChange` | wire edge counts changed from {expected:?} to {actual:?} | `unproven` | Loop census rejected the attempted reconstruction. |
-| 2178 | `OffsetError::TopologyChange` | entity counts changed from {source_counts:?} to {result_counts:?} (F, E, V) | `unproven` | The reconstructed result failed the expected topology census. |
-| 2189 | `OffsetError::TopologyChange` | shell face counts changed from {source_shell_sizes:?} to {result_shell_sizes:?} | `unproven` | The attempted construction failed to establish a valid result. |
+| 2063 | `OffsetError::TopologyChange` | conical cap lost its source edge | `invalid_input` | The source or arguments fail a request precondition. |
+| 2075 | `OffsetError::TopologyChange` | conical cap reaches or crosses its support apex | `limit / unproven` | Zero signed height or reversal of its sign proves the apex limit. A positive cap radius inside the clearance margin remains unproven. |
+| 2098 | `OffsetError::TopologyChange` | source edge {edge_index} is unavailable | `invalid_input` | The required entity or support could not be recovered. |
+| 2114 | `OffsetError::TopologyChange` | support-surface intersection produced {} records and {} replacement edges | `unproven` | The attempted construction failed to establish a valid result. |
+| 2135 | `OffsetError::TopologyChange` | intersection curve changed from {source_kind} to {replacement_kind} | `unproven` | The attempted construction failed to establish a valid result. |
+| 2155 | `OffsetError::TopologyChange` | support-surface intersections did not form a closed face | `unproven` | The reconstructed intersections failed to close a loop. |
+| 2168 | `OffsetError::TopologyChange` | wire edge counts changed from {expected:?} to {actual:?} | `unproven` | Loop census rejected the attempted reconstruction. |
+| 2187 | `OffsetError::TopologyChange` | entity counts changed from {source_counts:?} to {result_counts:?} (F, E, V) | `unproven` | The reconstructed result failed the expected topology census. |
+| 2198 | `OffsetError::TopologyChange` | shell face counts changed from {source_shell_sizes:?} to {result_shell_sizes:?} | `unproven` | The attempted construction failed to establish a valid result. |
 
 ## [operations/src/blend_cluster/draft_route.rs](../../crates/operations/src/blend_cluster/draft_route.rs)
 
@@ -346,21 +346,21 @@ the evidence behind `wall_meets_face`.
 | 165 | `OffsetError::TopologyChange` | sphere-rimmed resize validation failed with {} error(s) | `unproven` | The attempted construction failed to establish a valid result. |
 | 459 | `OffsetError::TopologyChange` | resized wall would reach the sphere support's silhouette | `limit / unproven` | An analytic sphere bound with a safety margin may reject a valid radius. |
 | 480 | `OffsetError::TopologyChange` | swept region leaves a sphere support | `limit` | The sampled generator has no valid sphere intersection. |
-| 498 | `OffsetError::TopologyChange` | resized wall collapses between its rims | `unproven` | The sampled station check refuses when it cannot guarantee rim separation or a stable order. |
-| 524 | `OffsetError::TopologyChange` | resized wall sweeps across a source edge outside its boundary | `unproven` | A sample and its widened spacing margin enter the swept enclosure. |
-| 565 | `OperationsError::EditRefused` | swept sleeve leaves a sphere support | `limit` | The guard detects the limit directly. |
-| 590 | `OffsetError::TopologyChange` | copied solid lost a wall boundary edge | `unproven` | The attempted construction failed to establish a valid result. |
-| 600 | `OffsetError::TopologyChange` | copied solid lost a wall boundary vertex | `unproven` | The attempted construction failed to establish a valid result. |
-| 609 | `OffsetError::TopologyChange` | copied solid lost the selected wall | `unproven` | The attempted construction failed to establish a valid result. |
-| 653 | `OffsetError::TopologyChange` | wall vertex is unavailable | `unproven` | The required entity or support could not be recovered. |
-| 667 | `OffsetError::TopologyChange` | rim vertex leaves its sphere support | `limit` | The selected cylinder generator no longer intersects the supporting sphere. |
-| 686 | `OffsetError::TopologyChange` | disk rim is not a circle | `unsupported` | This geometry or selection is outside the implemented route. |
-| 712 | `OffsetError::TopologyChange` | coaxial rim is not a circle | `unsupported` | This geometry or selection is outside the implemented route. |
-| 722 | `OffsetError::TopologyChange` | rim leaves its sphere support | `limit` | The selected cylinder generator no longer intersects the supporting sphere. |
-| 780 | `OffsetError::TopologyChange` | copied solid lost a rim support | `unproven` | The attempted construction failed to establish a valid result. |
-| 821 | `OffsetError::TopologyChange` | rebuilt rim is off its carriers by {:.3e} | `unproven` | The reconstructed curve exceeds the incidence residual allowed on its carriers. |
-| 854 | `OffsetError::TopologyChange` | rim leaves its sphere support | `limit` | The selected cylinder generator no longer intersects the supporting sphere. |
-| 886 | `OffsetError::TopologyChange` | re-intersected rim fit deviates by {worst:.3e} | `unproven` | The attempted construction failed to establish a valid result. |
+| 500 | `OffsetError::TopologyChange` | resized wall collapses between its rims | `limit / unproven` | A strict reversal of the two rim heights at one azimuth proves contact during the sweep. A margin-only refusal leaves clearance unproven. |
+| 530 | `OffsetError::TopologyChange` | resized wall sweeps across a source edge outside its boundary | `unproven` | A sample and its widened spacing margin enter the swept enclosure. |
+| 571 | `OperationsError::EditRefused` | swept sleeve leaves a sphere support | `limit` | The guard detects the limit directly. |
+| 596 | `OffsetError::TopologyChange` | copied solid lost a wall boundary edge | `unproven` | The attempted construction failed to establish a valid result. |
+| 606 | `OffsetError::TopologyChange` | copied solid lost a wall boundary vertex | `unproven` | The attempted construction failed to establish a valid result. |
+| 615 | `OffsetError::TopologyChange` | copied solid lost the selected wall | `unproven` | The attempted construction failed to establish a valid result. |
+| 659 | `OffsetError::TopologyChange` | wall vertex is unavailable | `unproven` | The required entity or support could not be recovered. |
+| 673 | `OffsetError::TopologyChange` | rim vertex leaves its sphere support | `limit` | The selected cylinder generator no longer intersects the supporting sphere. |
+| 692 | `OffsetError::TopologyChange` | disk rim is not a circle | `unsupported` | This geometry or selection is outside the implemented route. |
+| 718 | `OffsetError::TopologyChange` | coaxial rim is not a circle | `unsupported` | This geometry or selection is outside the implemented route. |
+| 728 | `OffsetError::TopologyChange` | rim leaves its sphere support | `limit` | The selected cylinder generator no longer intersects the supporting sphere. |
+| 786 | `OffsetError::TopologyChange` | copied solid lost a rim support | `unproven` | The attempted construction failed to establish a valid result. |
+| 827 | `OffsetError::TopologyChange` | rebuilt rim is off its carriers by {:.3e} | `unproven` | The reconstructed curve exceeds the incidence residual allowed on its carriers. |
+| 860 | `OffsetError::TopologyChange` | rim leaves its sphere support | `limit` | The selected cylinder generator no longer intersects the supporting sphere. |
+| 892 | `OffsetError::TopologyChange` | re-intersected rim fit deviates by {worst:.3e} | `unproven` | The attempted construction failed to establish a valid result. |
 
 ## [operations/src/push_pull.rs](../../crates/operations/src/push_pull.rs)
 
@@ -430,6 +430,12 @@ the evidence behind `wall_meets_face`.
 | 3396 | `OperationsError::EditRefused` | {what} left an open shell: {} / ; | `unproven` | The attempted result failed shell closure. |
 | 3432 | `OperationsError::InvalidInput` | cylindrical face {} has no vertices | `invalid_input` | The source or arguments fail a request precondition. |
 | 3465 | `OperationsError::EditRefused` | cylindrical face {} has no seam direction | `unproven` | The attempted construction failed to establish a valid result. |
+
+## [operations/src/remove_blends.rs](../../crates/operations/src/remove_blends.rs)
+
+| Line | Error variant | Message or payload | Kind | Evidence |
+| ---: | --- | --- | --- | --- |
+| 161 | `ResizeBlendError::InvalidInput` | at least one blend seed is required | `invalid_input` | An empty selection fails the native remove-blend precondition. The journaled batch result carries that verdict. |
 
 ## [operations/src/replace_surface.rs](../../crates/operations/src/replace_surface.rs)
 
@@ -564,217 +570,217 @@ the evidence behind `wall_meets_face`.
 
 | Line | Error variant | Message or payload | Kind | Evidence |
 | ---: | --- | --- | --- | --- |
-| 224 | `ResizeBlendError::ReconstructionFailed` | journaled resize requires one cylindrical band, two planar supports and a zero or supported positive radius | `unsupported` | The reconstruction has no route for this input pattern. |
-| 256 | `ResizeBlendError::ReconstructionFailed` | resized band has no unique construction successor | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 272 | `ResizeBlendError::ReconstructionFailed` | resized band does not have total one-to-one face history | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 287 | `ResizeBlendError::ReconstructionFailed` | resized band has ambiguous face history | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 290 | `ResizeBlendError::ReconstructionFailed` | resized band has ambiguous boundary history | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 312 | `ResizeBlendError::InvalidInput` | expected_radius must be finite and positive | `invalid_input` | The source or arguments fail a request precondition. |
-| 315 | `ResizeBlendError::InvalidInput` | blend face is not part of the input solid | `invalid_input` | The source or arguments fail a request precondition. |
-| 318 | `ResizeBlendError::RadiusMismatch` | expected radius {expected} mm, but the exact band radius is {actual} mm | `invalid_input` | The source or arguments fail a request precondition. |
-| 331 | `ResizeBlendError::ReconstructionFailed` | blend removal has no construction boundary history | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 344 | `ResizeBlendError::ReconstructionFailed` | blend removal has incomplete surviving face history | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 374 | `ResizeBlendError::ReconstructionFailed` | blend removal has incomplete or ambiguous boundary history | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 395 | `ResizeBlendError::InvalidInput` | expected_radius must be finite and positive | `invalid_input` | The source or arguments fail a request precondition. |
-| 398 | `ResizeBlendError::InvalidInput` | new_radius must be finite and non-negative | `invalid_input` | The source or arguments fail a request precondition. |
-| 401 | `ResizeBlendError::InvalidInput` | face {} is not part of solid {} | `invalid_input` | The source or arguments fail a request precondition. |
-| 411 | `ResizeBlendError::RadiusMismatch` | expected radius {expected} mm, but the exact band radius is {actual} mm | `invalid_input` | The source or arguments fail a request precondition. |
-| 489 | `ResizeBlendError::ReconstructionFailed` | delete-face selection must contain exactly the complete analytic blend band | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 523 | `ResizeBlendError::ReconstructionFailed` | delete-face selection must contain exactly the complete analytic blend band | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 558 | `ResizeBlendError::UnsupportedSupportPair` | unsupported analytic support pair {first} x {second} | `unsupported` | This geometry or selection is outside the implemented route. |
-| 564 | `ResizeBlendError::ReconstructionFailed` | blend region has unsupported support surfaces {support_types:?}; expected all planes or one supported analytic pair | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 585 | `OperationsError::PartialResult` | resize blend | `unproven` | The attempted construction failed to establish a valid result. |
-| 598 | `ResizeBlendError::RadiusTooLarge` | radius {radius} mm does not fit on the recovered sharp feature | `limit` | The guard detects the limit directly. |
-| 606 | `ResizeBlendError::RadiusTooLarge` | radius {radius} mm does not fit on the recovered sharp feature | `unproven` | The attempted construction failed to establish a valid result. |
-| 612 | `ResizeBlendError::ReconstructionFailed` | fillet reconstruction at {new_radius} mm failed: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 664 | `ResizeBlendError::ReconstructionFailed` | cylinder/cone torus major radius {major} does not prove either reconstruction branch around cylinder radius {cylinder} and blend radius {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 671 | `ResizeBlendError::InvalidInput` | underlying invalid input diagnostic | `invalid_input` | The source or arguments fail a request precondition. |
-| 678 | `ResizeBlendError::ReconstructionFailed` | exact reconstruction refused with the underlying explanation | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 686 | `ResizeBlendError::ReconstructionFailed` | exact reconstruction refused with the underlying explanation | `unsupported` | The reconstruction has no route for this input pattern. |
-| 879 | `ResizeBlendError::InvalidInput` | face {} is not part of solid {} | `invalid_input` | The source or arguments fail a request precondition. |
-| 887 | `ResizeBlendError::BandNotAnalytic` | selected face is not an analytic torus/cylinder/sphere blend | `unsupported` | This geometry or selection is outside the implemented route. |
-| 923 | `ResizeBlendError::ReconstructionFailed` | blend region has {} tangent support faces; at least two are required | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 950 | `ResizeBlendError::BandTouchesFreeform` | blend band touches a freeform face | `unsupported` | This geometry or selection is outside the implemented route. |
-| 1170 | `ResizeBlendError::ReconstructionFailed` | a resized wall's rim blend stopped qualifying after a removal | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 1188 | `ResizeBlendError::ReconstructionFailed` | removed {} rim blends from the resized wall; {band_count} were recognized | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 1206 | `ResizeBlendError::ReconstructionFailed` | resized wall meets its cap along {} sharp edges; expected {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 1231 | `ResizeBlendError::ReconstructionFailed` | blend-aware cylindrical resize changed (faces, edges, vertices) from {source_counts:?} to {final_counts:?} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 1323 | `ResizeBlendError::ReconstructionFailed` | resized wall has a degenerate axis | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 1342 | `ResizeBlendError::ReconstructionFailed` | resized solid has {} walls at radius {radius}; exactly one is required | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 1377 | `ResizeBlendError::ReconstructionFailed` | resized wall meets {} faces on its rim blend's cap plane; exactly one is required | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 1408 | `ResizeBlendError::InvalidInput` | recognized blend removal requires at least one face | `invalid_input` | The source or arguments fail a request precondition. |
-| 1419 | `ResizeBlendError::InvalidInput` | recognized blend removal contains a face outside the input solid | `invalid_input` | The source or arguments fail a request precondition. |
-| 1426 | `ResizeBlendError::ReconstructionFailed` | face {} is not constant-radius analytic blend geometry | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 1435 | `ResizeBlendError::ReconstructionFailed` | recognized blend union has {} tangent supports; at least two are required | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 1442 | `ResizeBlendError::ReconstructionFailed` | mixed-radius recognized blend groups are not qualified | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 1455 | `ResizeBlendError::ReconstructionFailed` | recognized blend union has no construction boundary history | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 1504 | `ResizeBlendError::ReconstructionFailed` | remove/rebuild could not derive a removable incident blend region | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 1522 | `ResizeBlendError::ReconstructionFailed` | exact reconstruction refused with the underlying explanation | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 1576 | `ResizeBlendError::ReconstructionFailed` | remove/rebuild failed ({remove_rebuild}); exact prismatic blend translation failed ({translation}) | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 1632 | `ResizeBlendError::ReconstructionFailed` | remove/rebuild could not derive a removable incident blend region | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 1673 | `ResizeBlendError::ReconstructionFailed` | exact reconstruction refused with the underlying explanation | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 1796 | `ResizeBlendError::ReconstructionFailed` | blend-aware planar move requires a prismatic sharp support neighborhood | `unsupported` | The reconstruction has no route for this input pattern. |
-| 1886 | `ResizeBlendError::ReconstructionFailed` | blend reconstruction did not report construction face origins | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 1907 | `ResizeBlendError::ReconstructionFailed` | blend-aware planar move changed (faces, edges, vertices) from {source_counts:?} to {final_counts:?} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 2110 | `ResizeBlendError::ReconstructionFailed` | boundary correspondence omitted a wire edge | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 2300 | `OperationsError::AmbiguousRimChamfer` | rim can be read as either chamfer or draft | `unproven` | The attempted construction failed to establish a valid result. |
-| 2301 | `OperationsError::Unsupported` | move_faces_multi | `unsupported` | This geometry or selection is outside the implemented route. |
-| 2474 | `ResizeBlendError::ReconstructionFailed` | the cap's rim mixes a chamfer with sloped face {} that is not one ({reason}); the move cannot carry one and re-limit the other | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 2491 | `ResizeBlendError::ReconstructionFailed` | no translation-dependent analytic blend region bounds the selected plane | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 2524 | `ResizeBlendError::ReconstructionFailed` | blend face {} {NON_INVARIANT_SUPPORT} {} support face {} across edge {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 2631 | `ResizeBlendError::ReconstructionFailed` | translated face {} has no image | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 2854 | `ResizeBlendError::ReconstructionFailed` | face {} has an empty outer wire | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 2872 | `OffsetError::InvalidInput` | move-face distance must be non-zero and finite | `invalid_input` | The source or arguments fail a request precondition. |
-| 2929 | `OffsetError::TopologyChange` | line edge {} with one moving end would {reason}: a move of {distance} against a fixed-to-moving extent of {} | `limit` | The signed motion consumes or reverses the measured straight edge. |
-| 2952 | `OffsetError::InvalidInput` | move-face requires at least one selected face | `invalid_input` | The source or arguments fail a request precondition. |
-| 2960 | `OffsetError::FaceNotInSolid` | face {face:?} is not part of solid {solid:?} | `invalid_input` | The source or arguments fail a request precondition. |
-| 2975 | `ResizeBlendError::ReconstructionFailed` | selected planar face has no effective normal | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 2983 | `OffsetError::UnsupportedMoveFace` (`non_planar_selection`) | blend-aware translation requires planar selected faces | `unsupported` | This geometry or selection is outside the implemented route. |
-| 2994 | `OffsetError::UnsupportedMoveFace` (`non_planar_selection`) | blend-aware translation requires planar selected faces | `unsupported` | This geometry or selection is outside the implemented route. |
-| 3005 | `ResizeBlendError::ReconstructionFailed` | selected planar face has no effective normal | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 3011 | `OffsetError::MoveGroupMismatch` | selected faces are not coplanar with the same outward normal | `unsupported` | This geometry or selection is outside the implemented route. |
-| 3205 | `ResizeBlendError::ReconstructionFailed` | blend translation copy has no image of edge {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 3235 | `ResizeBlendError::ReconstructionFailed` | exact reconstruction refused with the underlying explanation | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 3272 | `ResizeBlendError::ReconstructionFailed` | blend translation changed (faces, edges, vertices) from {source_counts:?} to {result_counts:?} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 3370 | `ResizeBlendError::ReconstructionFailed` | blend-aware move changed volume by {volume_change}, inconsistent with distance {distance} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 3395 | `ResizeBlendError::ReconstructionFailed` | translation-invariant blend move does not close: its mesh at deflection {deflection} has {} boundary and {} non-manifold edges | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 3410 | `ResizeBlendError::ReconstructionFailed` | {label} face {} did not survive exact reconstruction | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 3482 | `ResizeBlendError::ReconstructionFailed` | face {} disappeared without a construction record | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 3586 | `ResizeBlendError::ReconstructionFailed` | blend support face {} did not survive exact reconstruction | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 3592 | `ResizeBlendError::ReconstructionFailed` | blend support face {} did not survive exact reconstruction | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 3616 | `ResizeBlendError::ReconstructionFailed` | sharp blend edge {} has {} adjacent faces; exactly two are required | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 3623 | `ResizeBlendError::ReconstructionFailed` | sharp blend edge {} is not bounded by the recognized supports | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 3659 | `ResizeBlendError::ReconstructionFailed` | moved blend supports {} and {} share {} sharp edges; expected {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 3683 | `ResizeBlendError::ReconstructionFailed` | {label} volume is {actual}, expected {expected} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 3727 | `ResizeBlendError::ReconstructionFailed` | invalid plane normal: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 3730 | `ResizeBlendError::ReconstructionFailed` | degenerate plane normal | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 3740 | `ResizeBlendError::ReconstructionFailed` | support face lost its plane | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 3772 | `ResizeBlendError::ReconstructionFailed` | edge {} does not span the requested corners | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 3871 | `ResizeBlendError::ReconstructionFailed` | split spring chain contains a non-line edge | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 3881 | `ResizeBlendError::ReconstructionFailed` | exact reconstruction refused with the underlying explanation | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 3945 | `ResizeBlendError::ReconstructionFailed` | degenerate spring chain: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 3949 | `ResizeBlendError::ReconstructionFailed` | spring-chain proof lost its cylindrical band | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 3956 | `ResizeBlendError::ReconstructionFailed` | invalid blend cylinder axis: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4114 | `ResizeBlendError::ReconstructionFailed` | accepted surgical face did not survive exact copy | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4135 | `ResizeBlendError::ReconstructionFailed` | surgical boundary history lost its result | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4170 | `ResizeBlendError::ReconstructionFailed` | face {} was not copied | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4239 | `ResizeBlendError::ReconstructionFailed` | split spring chain terminals do not meet exactly one end contact | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4269 | `OperationsError::Unsupported` | unsupported configuration for the stated operation | `unsupported` | This geometry or selection is outside the implemented route. |
-| 4315 | `OperationsError::Unsupported` | unsupported configuration for the stated operation | `unsupported` | This geometry or selection is outside the implemented route. |
-| 4320 | `OperationsError::Unsupported` | unsupported configuration for the stated operation | `unsupported` | This geometry or selection is outside the implemented route. |
-| 4335 | `ResizeBlendError::ReconstructionFailed` | compound R8 end needs exactly one R8 contact edge, found {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4343 | `ResizeBlendError::ReconstructionFailed` | compound R8 contact edge is a closed loop | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4367 | `ResizeBlendError::ReconstructionFailed` | compound R8 end needs exactly one oblique contact edge, found {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4375 | `ResizeBlendError::ReconstructionFailed` | compound oblique contact edge is a closed loop | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4383 | `ResizeBlendError::ReconstructionFailed` | compound contacts share no band vertex | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4387 | `ResizeBlendError::ReconstructionFailed` | compound R8 contact is degenerate | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4391 | `ResizeBlendError::ReconstructionFailed` | compound oblique contact is degenerate | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4393 | `ResizeBlendError::ReconstructionFailed` | compound end contacts share both band vertices | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4412 | `ResizeBlendError::ReconstructionFailed` | compound end spring incidence is not one spring at A, none at B | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4417 | `ResizeBlendError::ReconstructionFailed` | compound end spring incidence is not one spring at D | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4476 | `ResizeBlendError::ReconstructionFailed` | compound end needs exactly one kept R8/support generatrix at A, found {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4487 | `ResizeBlendError::ReconstructionFailed` | kept generatrix lost its support | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4505 | `ResizeBlendError::ReconstructionFailed` | compound end needs exactly one kept R8/oblique generatrix at B, found {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4523 | `ResizeBlendError::ReconstructionFailed` | compound end needs exactly one kept oblique/support line at D, found {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4534 | `ResizeBlendError::ReconstructionFailed` | compound end supports coincide | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4538 | `ResizeBlendError::ReconstructionFailed` | compound R8 face lost its cylinder | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4545 | `ResizeBlendError::ReconstructionFailed` | invalid R8 axis: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4550 | `ResizeBlendError::ReconstructionFailed` | degenerate {label}: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4552 | `ResizeBlendError::ReconstructionFailed` | {label} is not an R8 generatrix; the compound end is not transverse | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4561 | `ResizeBlendError::ReconstructionFailed` | {label} leaves the R8 carrier; the compound end is not exact | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4575 | `ResizeBlendError::ReconstructionFailed` | compound supports are parallel: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4581 | `ResizeBlendError::ReconstructionFailed` | degenerate kept generatrix: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4583 | `ResizeBlendError::ReconstructionFailed` | sharp line runs parallel to the kept generatrix | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4596 | `ResizeBlendError::ReconstructionFailed` | compound strip needs exactly one plane-capped end | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4602 | `ResizeBlendError::ReconstructionFailed` | compound west cap is parallel to the supports | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4607 | `ResizeBlendError::ReconstructionFailed` | sharp line misses the kept generatrix | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4614 | `ResizeBlendError::ReconstructionFailed` | sharp/generatrix solve is skewed; no exact piercing | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4623 | `ResizeBlendError::ReconstructionFailed` | sharp/R8 piercing misses the R8 carrier by {r8_residual:.3e} mm | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4634 | `ResizeBlendError::ReconstructionFailed` | degenerate oblique generatrix: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4636 | `ResizeBlendError::ReconstructionFailed` | kept R8/oblique generatrix runs parallel to the support plane | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4641 | `ResizeBlendError::ReconstructionFailed` | generatrix misses the support plane | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4654 | `ResizeBlendError::ReconstructionFailed` | recovered Q* misses {label} by {residual:.3e} mm | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4660 | `ResizeBlendError::ReconstructionFailed` | compound end corners coincide; the strip has no R8 boundary | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4667 | `ResizeBlendError::ReconstructionFailed` | support plane is not transverse to the R8 axis | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4685 | `ResizeBlendError::ReconstructionFailed` | kept line at D joins faces {:?}, not the oblique/support pair | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4735 | `ResizeBlendError::ReconstructionFailed` | compound end disappeared | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4803 | `ResizeBlendError::ReconstructionFailed` | compound end vertex {} maps to two corners | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4902 | `OperationsError::Unsupported` | wound-neighbor face {} is a {} surface; extending the shell to close the gap is only implemented for planar wound neighbors | `unsupported` | This geometry or selection is outside the implemented route. |
-| 4940 | `ResizeBlendError::ReconstructionFailed` | wound vertex {} has no recovered corner | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4950 | `ResizeBlendError::ReconstructionFailed` | recovered corner has no vertex | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4958 | `ResizeBlendError::ReconstructionFailed` | recovered corner matches no end face | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4976 | `ResizeBlendError::ReconstructionFailed` | compound R8 face lost its cylinder | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4984 | `ResizeBlendError::ReconstructionFailed` | invalid R8 axis: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4987 | `ResizeBlendError::ReconstructionFailed` | support plane is parallel to the R8 axis | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 4997 | `ResizeBlendError::ReconstructionFailed` | R8 piercing coincides with the circle center | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5002 | `ResizeBlendError::ReconstructionFailed` | sharp circle failed: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5009 | `ResizeBlendError::ReconstructionFailed` | R8 boundary arc is antipodal; the minor arc is ambiguous | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 225 | `ResizeBlendError::ReconstructionFailed` | journaled resize requires one cylindrical band, two planar supports and a zero or supported positive radius | `invalid_input / unsupported` | A negative or nonfinite target radius is malformed. The remaining cases are outside the scope of journaled reconstruction. |
+| 263 | `ResizeBlendError::ReconstructionFailed` | resized band has no unique construction successor | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 279 | `ResizeBlendError::ReconstructionFailed` | resized band does not have total one-to-one face history | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 294 | `ResizeBlendError::ReconstructionFailed` | resized band has ambiguous face history | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 297 | `ResizeBlendError::ReconstructionFailed` | resized band has ambiguous boundary history | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 319 | `ResizeBlendError::InvalidInput` | expected_radius must be finite and positive | `invalid_input` | The source or arguments fail a request precondition. |
+| 322 | `ResizeBlendError::InvalidInput` | blend face is not part of the input solid | `invalid_input` | The source or arguments fail a request precondition. |
+| 325 | `ResizeBlendError::RadiusMismatch` | expected radius {expected} mm, but the exact band radius is {actual} mm | `invalid_input` | The source or arguments fail a request precondition. |
+| 338 | `ResizeBlendError::ReconstructionFailed` | blend removal has no construction boundary history | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 351 | `ResizeBlendError::ReconstructionFailed` | blend removal has incomplete surviving face history | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 381 | `ResizeBlendError::ReconstructionFailed` | blend removal has incomplete or ambiguous boundary history | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 402 | `ResizeBlendError::InvalidInput` | expected_radius must be finite and positive | `invalid_input` | The source or arguments fail a request precondition. |
+| 405 | `ResizeBlendError::InvalidInput` | new_radius must be finite and non-negative | `invalid_input` | The source or arguments fail a request precondition. |
+| 408 | `ResizeBlendError::InvalidInput` | face {} is not part of solid {} | `invalid_input` | The source or arguments fail a request precondition. |
+| 418 | `ResizeBlendError::RadiusMismatch` | expected radius {expected} mm, but the exact band radius is {actual} mm | `invalid_input` | The source or arguments fail a request precondition. |
+| 496 | `ResizeBlendError::ReconstructionFailed` | delete-face selection must contain exactly the complete analytic blend band | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 530 | `ResizeBlendError::ReconstructionFailed` | delete-face selection must contain exactly the complete analytic blend band | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 565 | `ResizeBlendError::UnsupportedSupportPair` | unsupported analytic support pair {first} x {second} | `unsupported` | This geometry or selection is outside the implemented route. |
+| 571 | `ResizeBlendError::ReconstructionFailed` | blend region has unsupported support surfaces {support_types:?}; expected all planes or one supported analytic pair | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 592 | `OperationsError::PartialResult` | resize blend | `unproven` | The attempted construction failed to establish a valid result. |
+| 607 | `ResizeBlendError::RadiusTooLarge` | radius {radius} mm does not fit on the recovered sharp feature | `limit / unproven` | Carry the fillet verdict through the legacy radius code. A cap radius still positive inside the clearance margin is unproven. |
+| 615 | `ResizeBlendError::RadiusTooLarge` | radius {radius} mm does not fit on the recovered sharp feature | `unproven` | The attempted construction failed to establish a valid result. |
+| 621 | `ResizeBlendError::ReconstructionFailed` | fillet reconstruction at {new_radius} mm failed: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 673 | `ResizeBlendError::ReconstructionFailed` | cylinder/cone torus major radius {major} does not prove either reconstruction branch around cylinder radius {cylinder} and blend radius {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 680 | `ResizeBlendError::InvalidInput` | underlying invalid input diagnostic | `invalid_input` | The source or arguments fail a request precondition. |
+| 687 | `ResizeBlendError::ReconstructionFailed` | exact reconstruction refused with the underlying explanation | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 695 | `ResizeBlendError::ReconstructionFailed` | exact reconstruction refused with the underlying explanation | `unsupported` | The reconstruction has no route for this input pattern. |
+| 888 | `ResizeBlendError::InvalidInput` | face {} is not part of solid {} | `invalid_input` | The source or arguments fail a request precondition. |
+| 896 | `ResizeBlendError::BandNotAnalytic` | selected face is not an analytic torus/cylinder/sphere blend | `unsupported` | This geometry or selection is outside the implemented route. |
+| 932 | `ResizeBlendError::ReconstructionFailed` | blend region has {} tangent support faces; at least two are required | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 959 | `ResizeBlendError::BandTouchesFreeform` | blend band touches a freeform face | `unsupported` | This geometry or selection is outside the implemented route. |
+| 1179 | `ResizeBlendError::ReconstructionFailed` | a resized wall's rim blend stopped qualifying after a removal | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 1197 | `ResizeBlendError::ReconstructionFailed` | removed {} rim blends from the resized wall; {band_count} were recognized | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 1215 | `ResizeBlendError::ReconstructionFailed` | resized wall meets its cap along {} sharp edges; expected {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 1240 | `ResizeBlendError::ReconstructionFailed` | blend-aware cylindrical resize changed (faces, edges, vertices) from {source_counts:?} to {final_counts:?} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 1332 | `ResizeBlendError::ReconstructionFailed` | resized wall has a degenerate axis | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 1351 | `ResizeBlendError::ReconstructionFailed` | resized solid has {} walls at radius {radius}; exactly one is required | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 1386 | `ResizeBlendError::ReconstructionFailed` | resized wall meets {} faces on its rim blend's cap plane; exactly one is required | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 1417 | `ResizeBlendError::InvalidInput` | recognized blend removal requires at least one face | `invalid_input` | The source or arguments fail a request precondition. |
+| 1428 | `ResizeBlendError::InvalidInput` | recognized blend removal contains a face outside the input solid | `invalid_input` | The source or arguments fail a request precondition. |
+| 1435 | `ResizeBlendError::ReconstructionFailed` | face {} is not constant-radius analytic blend geometry | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 1444 | `ResizeBlendError::ReconstructionFailed` | recognized blend union has {} tangent supports; at least two are required | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 1451 | `ResizeBlendError::ReconstructionFailed` | mixed-radius recognized blend groups are not qualified | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 1464 | `ResizeBlendError::ReconstructionFailed` | recognized blend union has no construction boundary history | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 1513 | `ResizeBlendError::ReconstructionFailed` | remove/rebuild could not derive a removable incident blend region | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 1531 | `ResizeBlendError::ReconstructionFailed` | exact reconstruction refused with the underlying explanation | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 1585 | `ResizeBlendError::ReconstructionFailed` | remove/rebuild failed ({remove_rebuild}); exact prismatic blend translation failed ({translation}) | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 1641 | `ResizeBlendError::ReconstructionFailed` | remove/rebuild could not derive a removable incident blend region | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 1682 | `ResizeBlendError::ReconstructionFailed` | exact reconstruction refused with the underlying explanation | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 1805 | `ResizeBlendError::ReconstructionFailed` | blend-aware planar move requires a prismatic sharp support neighborhood | `unsupported` | The reconstruction has no route for this input pattern. |
+| 1895 | `ResizeBlendError::ReconstructionFailed` | blend reconstruction did not report construction face origins | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 1916 | `ResizeBlendError::ReconstructionFailed` | blend-aware planar move changed (faces, edges, vertices) from {source_counts:?} to {final_counts:?} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 2119 | `ResizeBlendError::ReconstructionFailed` | boundary correspondence omitted a wire edge | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 2309 | `OperationsError::AmbiguousRimChamfer` | rim can be read as either chamfer or draft | `unproven` | The attempted construction failed to establish a valid result. |
+| 2310 | `OperationsError::Unsupported` | move_faces_multi | `unsupported` | This geometry or selection is outside the implemented route. |
+| 2483 | `ResizeBlendError::ReconstructionFailed` | the cap's rim mixes a chamfer with sloped face {} that is not one ({reason}); the move cannot carry one and re-limit the other | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 2500 | `ResizeBlendError::ReconstructionFailed` | no translation-dependent analytic blend region bounds the selected plane | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 2533 | `ResizeBlendError::ReconstructionFailed` | blend face {} {NON_INVARIANT_SUPPORT} {} support face {} across edge {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 2640 | `ResizeBlendError::ReconstructionFailed` | translated face {} has no image | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 2863 | `ResizeBlendError::ReconstructionFailed` | face {} has an empty outer wire | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 2881 | `OffsetError::InvalidInput` | move-face distance must be non-zero and finite | `invalid_input` | The source or arguments fail a request precondition. |
+| 2938 | `OffsetError::TopologyChange` | line edge {} with one moving end would {reason}: a move of {distance} against a fixed-to-moving extent of {} | `limit` | The signed motion consumes or reverses the measured straight edge. |
+| 2961 | `OffsetError::InvalidInput` | move-face requires at least one selected face | `invalid_input` | The source or arguments fail a request precondition. |
+| 2969 | `OffsetError::FaceNotInSolid` | face {face:?} is not part of solid {solid:?} | `invalid_input` | The source or arguments fail a request precondition. |
+| 2984 | `ResizeBlendError::ReconstructionFailed` | selected planar face has no effective normal | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 2992 | `OffsetError::UnsupportedMoveFace` (`non_planar_selection`) | blend-aware translation requires planar selected faces | `unsupported` | This geometry or selection is outside the implemented route. |
+| 3003 | `OffsetError::UnsupportedMoveFace` (`non_planar_selection`) | blend-aware translation requires planar selected faces | `unsupported` | This geometry or selection is outside the implemented route. |
+| 3014 | `ResizeBlendError::ReconstructionFailed` | selected planar face has no effective normal | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 3020 | `OffsetError::MoveGroupMismatch` | selected faces are not coplanar with the same outward normal | `unsupported` | This geometry or selection is outside the implemented route. |
+| 3214 | `ResizeBlendError::ReconstructionFailed` | blend translation copy has no image of edge {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 3244 | `ResizeBlendError::ReconstructionFailed` | exact reconstruction refused with the underlying explanation | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 3281 | `ResizeBlendError::ReconstructionFailed` | blend translation changed (faces, edges, vertices) from {source_counts:?} to {result_counts:?} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 3379 | `ResizeBlendError::ReconstructionFailed` | blend-aware move changed volume by {volume_change}, inconsistent with distance {distance} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 3404 | `ResizeBlendError::ReconstructionFailed` | translation-invariant blend move does not close: its mesh at deflection {deflection} has {} boundary and {} non-manifold edges | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 3419 | `ResizeBlendError::ReconstructionFailed` | {label} face {} did not survive exact reconstruction | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 3491 | `ResizeBlendError::ReconstructionFailed` | face {} disappeared without a construction record | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 3595 | `ResizeBlendError::ReconstructionFailed` | blend support face {} did not survive exact reconstruction | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 3601 | `ResizeBlendError::ReconstructionFailed` | blend support face {} did not survive exact reconstruction | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 3625 | `ResizeBlendError::ReconstructionFailed` | sharp blend edge {} has {} adjacent faces; exactly two are required | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 3632 | `ResizeBlendError::ReconstructionFailed` | sharp blend edge {} is not bounded by the recognized supports | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 3668 | `ResizeBlendError::ReconstructionFailed` | moved blend supports {} and {} share {} sharp edges; expected {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 3692 | `ResizeBlendError::ReconstructionFailed` | {label} volume is {actual}, expected {expected} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 3736 | `ResizeBlendError::ReconstructionFailed` | invalid plane normal: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 3739 | `ResizeBlendError::ReconstructionFailed` | degenerate plane normal | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 3749 | `ResizeBlendError::ReconstructionFailed` | support face lost its plane | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 3781 | `ResizeBlendError::ReconstructionFailed` | edge {} does not span the requested corners | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 3880 | `ResizeBlendError::ReconstructionFailed` | split spring chain contains a non-line edge | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 3890 | `ResizeBlendError::ReconstructionFailed` | exact reconstruction refused with the underlying explanation | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 3954 | `ResizeBlendError::ReconstructionFailed` | degenerate spring chain: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 3958 | `ResizeBlendError::ReconstructionFailed` | spring-chain proof lost its cylindrical band | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 3965 | `ResizeBlendError::ReconstructionFailed` | invalid blend cylinder axis: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4123 | `ResizeBlendError::ReconstructionFailed` | accepted surgical face did not survive exact copy | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4144 | `ResizeBlendError::ReconstructionFailed` | surgical boundary history lost its result | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4179 | `ResizeBlendError::ReconstructionFailed` | face {} was not copied | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4248 | `ResizeBlendError::ReconstructionFailed` | split spring chain terminals do not meet exactly one end contact | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4278 | `OperationsError::Unsupported` | unsupported configuration for the stated operation | `unsupported` | This geometry or selection is outside the implemented route. |
+| 4324 | `OperationsError::Unsupported` | unsupported configuration for the stated operation | `unsupported` | This geometry or selection is outside the implemented route. |
+| 4329 | `OperationsError::Unsupported` | unsupported configuration for the stated operation | `unsupported` | This geometry or selection is outside the implemented route. |
+| 4344 | `ResizeBlendError::ReconstructionFailed` | compound R8 end needs exactly one R8 contact edge, found {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4352 | `ResizeBlendError::ReconstructionFailed` | compound R8 contact edge is a closed loop | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4376 | `ResizeBlendError::ReconstructionFailed` | compound R8 end needs exactly one oblique contact edge, found {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4384 | `ResizeBlendError::ReconstructionFailed` | compound oblique contact edge is a closed loop | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4392 | `ResizeBlendError::ReconstructionFailed` | compound contacts share no band vertex | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4396 | `ResizeBlendError::ReconstructionFailed` | compound R8 contact is degenerate | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4400 | `ResizeBlendError::ReconstructionFailed` | compound oblique contact is degenerate | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4402 | `ResizeBlendError::ReconstructionFailed` | compound end contacts share both band vertices | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4421 | `ResizeBlendError::ReconstructionFailed` | compound end spring incidence is not one spring at A, none at B | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4426 | `ResizeBlendError::ReconstructionFailed` | compound end spring incidence is not one spring at D | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4485 | `ResizeBlendError::ReconstructionFailed` | compound end needs exactly one kept R8/support generatrix at A, found {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4496 | `ResizeBlendError::ReconstructionFailed` | kept generatrix lost its support | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4514 | `ResizeBlendError::ReconstructionFailed` | compound end needs exactly one kept R8/oblique generatrix at B, found {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4532 | `ResizeBlendError::ReconstructionFailed` | compound end needs exactly one kept oblique/support line at D, found {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4543 | `ResizeBlendError::ReconstructionFailed` | compound end supports coincide | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4547 | `ResizeBlendError::ReconstructionFailed` | compound R8 face lost its cylinder | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4554 | `ResizeBlendError::ReconstructionFailed` | invalid R8 axis: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4559 | `ResizeBlendError::ReconstructionFailed` | degenerate {label}: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4561 | `ResizeBlendError::ReconstructionFailed` | {label} is not an R8 generatrix; the compound end is not transverse | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4570 | `ResizeBlendError::ReconstructionFailed` | {label} leaves the R8 carrier; the compound end is not exact | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4584 | `ResizeBlendError::ReconstructionFailed` | compound supports are parallel: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4590 | `ResizeBlendError::ReconstructionFailed` | degenerate kept generatrix: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4592 | `ResizeBlendError::ReconstructionFailed` | sharp line runs parallel to the kept generatrix | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4605 | `ResizeBlendError::ReconstructionFailed` | compound strip needs exactly one plane-capped end | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4611 | `ResizeBlendError::ReconstructionFailed` | compound west cap is parallel to the supports | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4616 | `ResizeBlendError::ReconstructionFailed` | sharp line misses the kept generatrix | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4623 | `ResizeBlendError::ReconstructionFailed` | sharp/generatrix solve is skewed; no exact piercing | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4632 | `ResizeBlendError::ReconstructionFailed` | sharp/R8 piercing misses the R8 carrier by {r8_residual:.3e} mm | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4643 | `ResizeBlendError::ReconstructionFailed` | degenerate oblique generatrix: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4645 | `ResizeBlendError::ReconstructionFailed` | kept R8/oblique generatrix runs parallel to the support plane | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4650 | `ResizeBlendError::ReconstructionFailed` | generatrix misses the support plane | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4663 | `ResizeBlendError::ReconstructionFailed` | recovered Q* misses {label} by {residual:.3e} mm | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4669 | `ResizeBlendError::ReconstructionFailed` | compound end corners coincide; the strip has no R8 boundary | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4676 | `ResizeBlendError::ReconstructionFailed` | support plane is not transverse to the R8 axis | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4694 | `ResizeBlendError::ReconstructionFailed` | kept line at D joins faces {:?}, not the oblique/support pair | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4744 | `ResizeBlendError::ReconstructionFailed` | compound end disappeared | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4812 | `ResizeBlendError::ReconstructionFailed` | compound end vertex {} maps to two corners | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4911 | `OperationsError::Unsupported` | wound-neighbor face {} is a {} surface; extending the shell to close the gap is only implemented for planar wound neighbors | `unsupported` | This geometry or selection is outside the implemented route. |
+| 4949 | `ResizeBlendError::ReconstructionFailed` | wound vertex {} has no recovered corner | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4959 | `ResizeBlendError::ReconstructionFailed` | recovered corner has no vertex | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4967 | `ResizeBlendError::ReconstructionFailed` | recovered corner matches no end face | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4985 | `ResizeBlendError::ReconstructionFailed` | compound R8 face lost its cylinder | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4993 | `ResizeBlendError::ReconstructionFailed` | invalid R8 axis: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 4996 | `ResizeBlendError::ReconstructionFailed` | support plane is parallel to the R8 axis | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5006 | `ResizeBlendError::ReconstructionFailed` | R8 piercing coincides with the circle center | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5011 | `ResizeBlendError::ReconstructionFailed` | sharp circle failed: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
 | 5018 | `ResizeBlendError::ReconstructionFailed` | R8 boundary arc is antipodal; the minor arc is ambiguous | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5032 | `ResizeBlendError::ReconstructionFailed` | R8 boundary arc has no exportable domain: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5109 | `ResizeBlendError::ReconstructionFailed` | compound R8 arc missing | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5116 | `ResizeBlendError::ReconstructionFailed` | sharp chain has no far corner | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5154 | `ResizeBlendError::ReconstructionFailed` | compound R8 arc missing | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5170 | `ResizeBlendError::ReconstructionFailed` | compound R8 contact does not span P2 to Q* | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5247 | `ResizeBlendError::ReconstructionFailed` | invalid cylinder axis: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5294 | `ResizeBlendError::ReconstructionFailed` | rebuilt wires still reference superseded vertex {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5360 | `ResizeBlendError::ReconstructionFailed` | split spring lost compound end | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5399 | `ResizeBlendError::ReconstructionFailed` | rebuilt wires still reference superseded vertex {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5430 | `OperationsError::Unsupported` | blend end face {} is a {surface} surface; exact removal of a band ending on curved geometry needs a curved-carrier sharp termination (line-surface piercing plus curved wire re-cut), which is not implemented | `unsupported` | This geometry or selection is outside the implemented route. |
-| 5487 | `ResizeBlendError::ReconstructionFailed` | planar support heal failed: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5498 | `ResizeBlendError::ReconstructionFailed` | support face {} was consumed by planar heal | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5531 | `ResizeBlendError::ReconstructionFailed` | healed planar region produced {} sharp edges for {expected_edges} edge-band faces | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5542 | `ResizeBlendError::ReconstructionFailed` | setback cap face {} survived the planar support heal | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5663 | `ResizeBlendError::ReconstructionFailed` | face {} lost contact edge {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5687 | `ResizeBlendError::ReconstructionFailed` | face {} lost wire {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5746 | `ResizeBlendError::ReconstructionFailed` | sharp circle seam has invalid tolerance {vertex_tolerance} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5761 | `ResizeBlendError::ReconstructionFailed` | sharp circle {label} misses its exact oracle by {residual} mm (tolerance {tolerance} mm) | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5776 | `ResizeBlendError::ReconstructionFailed` | sharp circle does not have an exportable full-turn domain: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5790 | `ResizeBlendError::ReconstructionFailed` | plane/cylinder reconstruction requires one closed analytic band face | `unsupported` | The reconstruction has no route for this input pattern. |
-| 5795 | `ResizeBlendError::ReconstructionFailed` | plane/cylinder reconstruction does not edit cavity shells | `unsupported` | The reconstruction has no route for this input pattern. |
-| 5838 | `ResizeBlendError::ReconstructionFailed` | support classification changed during heal | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5852 | `ResizeBlendError::ReconstructionFailed` | face {} was not copied | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5863 | `ResizeBlendError::ReconstructionFailed` | closed rim needs one contact on each support; found {} and {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5870 | `ResizeBlendError::ReconstructionFailed` | plane/cylinder support contacts are not full closed loops | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5877 | `ResizeBlendError::ReconstructionFailed` | plane contact loop contains more than the analytic rim edge | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5894 | `ResizeBlendError::ReconstructionFailed` | plane support lost its surface | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5906 | `ResizeBlendError::ReconstructionFailed` | cylinder support lost its surface | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5912 | `ResizeBlendError::ReconstructionFailed` | invalid cylinder axis: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5915 | `ResizeBlendError::ReconstructionFailed` | invalid plane normal: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5918 | `ResizeBlendError::UnsupportedSupportPair` | oblique-plane / cylinder | `unsupported` | This geometry or selection is outside the implemented route. |
-| 5933 | `ResizeBlendError::ReconstructionFailed` | invalid cylinder seam: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5948 | `ResizeBlendError::ReconstructionFailed` | plane contact is not an exact circle | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5957 | `ResizeBlendError::ReconstructionFailed` | sharp circle construction failed: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5984 | `ResizeBlendError::ReconstructionFailed` | closed cylinder support has {} seam edges on the band contact; exactly one is required | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 5995 | `ResizeBlendError::ReconstructionFailed` | cylinder seam does not terminate on the band contact | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6099 | `ResizeBlendError::ReconstructionFailed` | support face {} has band contacts on {} wires; exactly one is required | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6112 | `ResizeBlendError::ReconstructionFailed` | support face {} does not carry every band contact edge | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6137 | `ResizeBlendError::ReconstructionFailed` | periodic support has no opposite circular boundary | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6162 | `ResizeBlendError::ReconstructionFailed` | invalid periodic rim: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6200 | `ResizeBlendError::ReconstructionFailed` | support seams have no common analytic radial direction | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6225 | `ResizeBlendError::ReconstructionFailed` | opposite circular boundary cannot be ordered from the selected seam | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6234 | `ResizeBlendError::ReconstructionFailed` | opposite circular boundary is not one closed analytic cycle | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6248 | `ResizeBlendError::ReconstructionFailed` | support contact is empty | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6252 | `ResizeBlendError::ReconstructionFailed` | support contact is not circular | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6325 | `ResizeBlendError::ReconstructionFailed` | cylinder/cone reconstruction requires one closed analytic band face | `unsupported` | The reconstruction has no route for this input pattern. |
-| 6330 | `ResizeBlendError::ReconstructionFailed` | cylinder/cone reconstruction does not edit cavity shells | `unsupported` | The reconstruction has no route for this input pattern. |
-| 6366 | `ResizeBlendError::ReconstructionFailed` | support classification changed during heal | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6380 | `ResizeBlendError::ReconstructionFailed` | face {} was not copied | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6392 | `ResizeBlendError::ReconstructionFailed` | cylinder/cone band has no exact contact on one support | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6406 | `ResizeBlendError::ReconstructionFailed` | cylinder support lost its surface | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6417 | `ResizeBlendError::ReconstructionFailed` | cone support lost its surface | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6423 | `ResizeBlendError::ReconstructionFailed` | invalid cylinder axis: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6427 | `ResizeBlendError::ReconstructionFailed` | invalid cone axis: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6429 | `ResizeBlendError::UnsupportedSupportPair` | non-coaxial-cylinder / cone | `unsupported` | This geometry or selection is outside the implemented route. |
-| 6443 | `ResizeBlendError::UnsupportedSupportPair` | non-coaxial-cylinder / cone | `unsupported` | This geometry or selection is outside the implemented route. |
-| 6453 | `ResizeBlendError::ReconstructionFailed` | cone contact disappeared | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6457 | `ResizeBlendError::ReconstructionFailed` | cone contact lies at the cone apex | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6461 | `ResizeBlendError::ReconstructionFailed` | cone support has no radial slope | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6477 | `ResizeBlendError::ReconstructionFailed` | sharp circle failed: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6589 | `ResizeBlendError::ReconstructionFailed` | {label} failed validation with {} error(s): {detail} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6603 | `ResizeBlendError::ReconstructionFailed` | resized blend encloses no positive volume | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6612 | `ResizeBlendError::ReconstructionFailed` | resized blend moved material to the opposite side of the sharp feature | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6622 | `ResizeBlendError::ReconstructionFailed` | shrinking the radius from {old_radius} to {new_radius} mm increased the blend's volume effect from {old_magnitude} to {new_magnitude} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
-| 6630 | `ResizeBlendError::ReconstructionFailed` | growing the radius from {old_radius} to {new_radius} mm decreased the blend's volume effect from {old_magnitude} to {new_magnitude} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5027 | `ResizeBlendError::ReconstructionFailed` | R8 boundary arc is antipodal; the minor arc is ambiguous | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5041 | `ResizeBlendError::ReconstructionFailed` | R8 boundary arc has no exportable domain: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5118 | `ResizeBlendError::ReconstructionFailed` | compound R8 arc missing | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5125 | `ResizeBlendError::ReconstructionFailed` | sharp chain has no far corner | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5163 | `ResizeBlendError::ReconstructionFailed` | compound R8 arc missing | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5179 | `ResizeBlendError::ReconstructionFailed` | compound R8 contact does not span P2 to Q* | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5256 | `ResizeBlendError::ReconstructionFailed` | invalid cylinder axis: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5303 | `ResizeBlendError::ReconstructionFailed` | rebuilt wires still reference superseded vertex {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5369 | `ResizeBlendError::ReconstructionFailed` | split spring lost compound end | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5408 | `ResizeBlendError::ReconstructionFailed` | rebuilt wires still reference superseded vertex {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5439 | `OperationsError::Unsupported` | blend end face {} is a {surface} surface; exact removal of a band ending on curved geometry needs a curved-carrier sharp termination (line-surface piercing plus curved wire re-cut), which is not implemented | `unsupported` | This geometry or selection is outside the implemented route. |
+| 5496 | `ResizeBlendError::ReconstructionFailed` | planar support heal failed: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5507 | `ResizeBlendError::ReconstructionFailed` | support face {} was consumed by planar heal | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5540 | `ResizeBlendError::ReconstructionFailed` | healed planar region produced {} sharp edges for {expected_edges} edge-band faces | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5551 | `ResizeBlendError::ReconstructionFailed` | setback cap face {} survived the planar support heal | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5672 | `ResizeBlendError::ReconstructionFailed` | face {} lost contact edge {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5696 | `ResizeBlendError::ReconstructionFailed` | face {} lost wire {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5755 | `ResizeBlendError::ReconstructionFailed` | sharp circle seam has invalid tolerance {vertex_tolerance} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5770 | `ResizeBlendError::ReconstructionFailed` | sharp circle {label} misses its exact oracle by {residual} mm (tolerance {tolerance} mm) | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5785 | `ResizeBlendError::ReconstructionFailed` | sharp circle does not have an exportable full-turn domain: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5799 | `ResizeBlendError::ReconstructionFailed` | plane/cylinder reconstruction requires one closed analytic band face | `unsupported` | The reconstruction has no route for this input pattern. |
+| 5804 | `ResizeBlendError::ReconstructionFailed` | plane/cylinder reconstruction does not edit cavity shells | `unsupported` | The reconstruction has no route for this input pattern. |
+| 5847 | `ResizeBlendError::ReconstructionFailed` | support classification changed during heal | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5861 | `ResizeBlendError::ReconstructionFailed` | face {} was not copied | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5872 | `ResizeBlendError::ReconstructionFailed` | closed rim needs one contact on each support; found {} and {} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5879 | `ResizeBlendError::ReconstructionFailed` | plane/cylinder support contacts are not full closed loops | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5886 | `ResizeBlendError::ReconstructionFailed` | plane contact loop contains more than the analytic rim edge | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5903 | `ResizeBlendError::ReconstructionFailed` | plane support lost its surface | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5915 | `ResizeBlendError::ReconstructionFailed` | cylinder support lost its surface | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5921 | `ResizeBlendError::ReconstructionFailed` | invalid cylinder axis: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5924 | `ResizeBlendError::ReconstructionFailed` | invalid plane normal: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5927 | `ResizeBlendError::UnsupportedSupportPair` | oblique-plane / cylinder | `unsupported` | This geometry or selection is outside the implemented route. |
+| 5942 | `ResizeBlendError::ReconstructionFailed` | invalid cylinder seam: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5957 | `ResizeBlendError::ReconstructionFailed` | plane contact is not an exact circle | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5966 | `ResizeBlendError::ReconstructionFailed` | sharp circle construction failed: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 5993 | `ResizeBlendError::ReconstructionFailed` | closed cylinder support has {} seam edges on the band contact; exactly one is required | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6004 | `ResizeBlendError::ReconstructionFailed` | cylinder seam does not terminate on the band contact | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6108 | `ResizeBlendError::ReconstructionFailed` | support face {} has band contacts on {} wires; exactly one is required | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6121 | `ResizeBlendError::ReconstructionFailed` | support face {} does not carry every band contact edge | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6146 | `ResizeBlendError::ReconstructionFailed` | periodic support has no opposite circular boundary | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6171 | `ResizeBlendError::ReconstructionFailed` | invalid periodic rim: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6209 | `ResizeBlendError::ReconstructionFailed` | support seams have no common analytic radial direction | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6234 | `ResizeBlendError::ReconstructionFailed` | opposite circular boundary cannot be ordered from the selected seam | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6243 | `ResizeBlendError::ReconstructionFailed` | opposite circular boundary is not one closed analytic cycle | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6257 | `ResizeBlendError::ReconstructionFailed` | support contact is empty | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6261 | `ResizeBlendError::ReconstructionFailed` | support contact is not circular | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6334 | `ResizeBlendError::ReconstructionFailed` | cylinder/cone reconstruction requires one closed analytic band face | `unsupported` | The reconstruction has no route for this input pattern. |
+| 6339 | `ResizeBlendError::ReconstructionFailed` | cylinder/cone reconstruction does not edit cavity shells | `unsupported` | The reconstruction has no route for this input pattern. |
+| 6375 | `ResizeBlendError::ReconstructionFailed` | support classification changed during heal | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6389 | `ResizeBlendError::ReconstructionFailed` | face {} was not copied | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6401 | `ResizeBlendError::ReconstructionFailed` | cylinder/cone band has no exact contact on one support | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6415 | `ResizeBlendError::ReconstructionFailed` | cylinder support lost its surface | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6426 | `ResizeBlendError::ReconstructionFailed` | cone support lost its surface | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6432 | `ResizeBlendError::ReconstructionFailed` | invalid cylinder axis: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6436 | `ResizeBlendError::ReconstructionFailed` | invalid cone axis: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6438 | `ResizeBlendError::UnsupportedSupportPair` | non-coaxial-cylinder / cone | `unsupported` | This geometry or selection is outside the implemented route. |
+| 6452 | `ResizeBlendError::UnsupportedSupportPair` | non-coaxial-cylinder / cone | `unsupported` | This geometry or selection is outside the implemented route. |
+| 6462 | `ResizeBlendError::ReconstructionFailed` | cone contact disappeared | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6466 | `ResizeBlendError::ReconstructionFailed` | cone contact lies at the cone apex | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6470 | `ResizeBlendError::ReconstructionFailed` | cone support has no radial slope | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6486 | `ResizeBlendError::ReconstructionFailed` | sharp circle failed: {error} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6598 | `ResizeBlendError::ReconstructionFailed` | {label} failed validation with {} error(s): {detail} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6612 | `ResizeBlendError::ReconstructionFailed` | resized blend encloses no positive volume | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6621 | `ResizeBlendError::ReconstructionFailed` | resized blend moved material to the opposite side of the sharp feature | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6631 | `ResizeBlendError::ReconstructionFailed` | shrinking the radius from {old_radius} to {new_radius} mm increased the blend's volume effect from {old_magnitude} to {new_magnitude} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
+| 6639 | `ResizeBlendError::ReconstructionFailed` | growing the radius from {old_radius} to {new_radius} mm decreased the blend's volume effect from {old_magnitude} to {new_magnitude} | `unproven` | The local reconstruction or its postcondition could not certify the result. |
 
 ## [operations/src/seam_relocation.rs](../../crates/operations/src/seam_relocation.rs)
 

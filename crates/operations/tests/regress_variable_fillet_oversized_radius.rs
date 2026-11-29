@@ -88,6 +88,7 @@ fn variable_fillet_refuses_a_radius_wider_than_its_support_faces() {
             face,
             requested_radius,
             available_radius,
+            ..
         }) = error
         else {
             panic!("radius {radius}: expected CliffEncountered, got {error}");

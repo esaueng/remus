@@ -485,18 +485,24 @@ fn prove_clearance(
                     )
                 })?;
             }
-            let height = (stations[0] - stations[1]).abs();
-            if height <= 1e3 * plan.linear || {
-                // The two rims must keep their axial order across the sweep.
-                let original = plan.chains[0]
-                    .support
-                    .station(plan.old_radius, theta)
-                    .zip(plan.chains[1].support.station(plan.old_radius, theta))
-                    .map(|(a, b)| a > b);
-                original != Some(stations[0] > stations[1])
-            } {
+            let [first, second] = stations;
+            let original = plan.chains[0]
+                .support
+                .station(plan.old_radius, theta)
+                .zip(plan.chains[1].support.station(plan.old_radius, theta));
+            if (first - second).abs() <= 1e3 * plan.linear
+                || original.map(|(a, b)| a > b) != Some(first > second)
+            {
+                // Both branches stay continuous inside the silhouette. Opposite
+                // strict orders at one azimuth witness contact during the sweep.
+                let crosses = original
+                    .is_some_and(|(a, b)| (a < b && first > second) || (a > b && first < second));
                 return Err(refusal(
-                    remus_offset::RefusalKind::Unproven,
+                    if crosses {
+                        crate::RefusalKind::Limit
+                    } else {
+                        crate::RefusalKind::Unproven
+                    },
                     face,
                     None,
                     "resized wall collapses between its rims",

@@ -516,7 +516,7 @@ fn restore_exact_plane_cylinder_edges<const REPLACEMENT: bool>(
             let after_height = (circle.center() - cone.apex()).dot(cone.axis());
             if circle.radius() <= tolerance.linear || before_height * after_height <= 0.0 {
                 return Err(OffsetError::TopologyChange {
-                    kind: crate::RefusalKind::Limit,
+                    kind: conical_cap_refusal_kind(before_height, after_height),
                     face: Some(intersection.face_a),
                     edge: Some(intersection.original_edge),
                     reason: "conical cap reaches or crosses its support apex".into(),
@@ -2029,6 +2029,15 @@ fn validate_source_edges<V: std::ops::Deref<Target = [FaceId]>>(
     Ok(())
 }
 
+/// Distinguish apex contact or a nappe change from the radius clearance margin.
+fn conical_cap_refusal_kind(before: f64, after: f64) -> crate::RefusalKind {
+    if after == 0.0 || (before < 0.0 && after > 0.0) || (before > 0.0 && after < 0.0) {
+        crate::RefusalKind::Limit
+    } else {
+        crate::RefusalKind::Unproven
+    }
+}
+
 /// Check the cone's supported nappe before intersection and vertex projection.
 /// Otherwise a cap past the tip can fail later with an unrelated projection
 /// residual instead of reporting its actual travel limit.
@@ -2064,7 +2073,7 @@ fn validate_conical_cap_displacement<V: std::ops::Deref<Target = [FaceId]>>(
         let after = before + shifts.face(face).dot(cone.axis());
         if before * after <= 0.0 || after.abs() * cone.half_angle().tan() <= tolerance.linear {
             return Err(OffsetError::TopologyChange {
-                kind: crate::RefusalKind::Limit,
+                kind: conical_cap_refusal_kind(before, after),
                 face: Some(face),
                 edge: Some(edge),
                 reason: "conical cap reaches or crosses its support apex".into(),

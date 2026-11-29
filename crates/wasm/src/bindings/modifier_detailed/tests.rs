@@ -1889,3 +1889,100 @@ fn direct_edit_refusal_taxonomy_reports_unsupported_and_invalid_input() {
     assert_eq!(invalid["category"], "invalid_input", "{output}");
     assert_eq!(invalid["details"]["refusalKind"], "invalid_input");
 }
+
+#[test]
+fn sphere_bore_rim_crossing_reports_a_limit() {
+    let mut kernel = RemusKernel::new();
+    let (solid, face) = sphere_with_cylinder(&mut kernel, "cut");
+    let before = kernel.serialize_solids(&[solid]).unwrap();
+    let response = batch_v2(
+        &mut kernel,
+        &json!([{
+            "op": "resizeCylindricalFaceDetailed",
+            "args": {"solid": solid, "face": face, "radius": 40.0}
+        }]),
+    );
+    let result = &response[0]["ok"];
+    assert_eq!(result["code"], "topology_change", "{response}");
+    assert_eq!(result["details"]["refusalKind"], "limit", "{response}");
+    assert!(
+        result["details"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("resized wall collapses between its rims")
+    );
+    assert_eq!(kernel.serialize_solids(&[solid]).unwrap(), before);
+}
+
+#[test]
+fn conical_cap_apex_margin_and_crossing_have_distinct_kinds() {
+    let mut kernel = RemusKernel::new();
+    let solid = remus_operations::primitives::make_cone(kernel.topo_mut(), 10.0, 5.0, 5.0).unwrap();
+    let face = remus_topology::explorer::solid_faces(kernel.topo(), solid)
+        .unwrap()
+        .into_iter()
+        .find(|&face| {
+            kernel
+                .topo()
+                .face(face)
+                .unwrap()
+                .effective_plane_normal()
+                .is_some_and(|n| n.z() > 0.99)
+        })
+        .unwrap();
+    let (solid, face) = (solid_id_to_u32(solid), face_id_to_u32(face));
+    let before = kernel.serialize_solids(&[solid]).unwrap();
+    for (distance, kind) in [(5.0 - 5e-8, "unproven"), (5.01, "limit")] {
+        let response = batch_v2(
+            &mut kernel,
+            &json!([{
+                "op": "moveFacesDetailed",
+                "args": {"solid": solid, "faces": [face], "distance": distance}
+            }]),
+        );
+        let result = &response[0]["ok"];
+        assert_eq!(result["code"], "topology_change", "{response}");
+        assert_eq!(result["details"]["refusalKind"], kind, "{response}");
+        assert_eq!(kernel.serialize_solids(&[solid]).unwrap(), before);
+    }
+}
+
+#[test]
+fn cap_rim_fillet_margin_and_exhaustion_have_distinct_structured_kinds() {
+    use remus_topology::explorer::solid_edges;
+
+    let mut kernel = RemusKernel::new();
+    let solid = remus_operations::primitives::make_cylinder(kernel.topo_mut(), 10.0, 20.0).unwrap();
+    let rim = solid_edges(kernel.topo(), solid)
+        .unwrap()
+        .into_iter()
+        .find(|&edge| {
+            matches!(
+                kernel.topo().edge(edge).unwrap().curve(),
+                EdgeCurve::Circle(_)
+            )
+        })
+        .unwrap();
+    let (solid, rim) = (solid_id_to_u32(solid), edge_id_to_u32(rim));
+    let before = kernel.serialize_solids(&[solid]).unwrap();
+    for (radius, kind) in [(10.0 - 5e-8, "unproven"), (10.0, "limit")] {
+        let response = batch_v2(
+            &mut kernel,
+            &json!([{
+                "op": "filletV2",
+                "args": {"solid": solid, "edges": [rim], "radius": radius}
+            }]),
+        );
+        let error = &response[0]["error"];
+        assert_eq!(
+            error["details"]["kernelCode"], "cliff-encountered",
+            "{response}"
+        );
+        assert_eq!(error["details"]["refusalKind"], kind, "{response}");
+        assert!(
+            error["details"]["availableRadius"].as_f64().unwrap() < 10.0,
+            "{response}"
+        );
+        assert_eq!(kernel.serialize_solids(&[solid]).unwrap(), before);
+    }
+}

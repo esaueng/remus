@@ -660,7 +660,7 @@ impl RemusKernel {
             .collect::<Result<Vec<_>, _>>()
             .map_err(StructuredWasmError::from)?;
         let result = journal_ops::remove_blends_journaled(self.topo_mut(), solid_id, &faces)
-            .map_err(StructuredWasmError::from)?;
+            .map_err(StructuredWasmError::from_edit)?;
         Ok(serde_json::json!({
             "solid": crate::handles::solid_id_to_u32(result.solid),
             "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),
@@ -697,25 +697,32 @@ impl RemusKernel {
         face: u32,
         replacement: &serde_json::Value,
     ) -> Result<serde_json::Value, StructuredWasmError> {
-        let solid_id = self
-            .resolve_solid(solid)
-            .map_err(StructuredWasmError::from)?;
-        let face_id = self.resolve_face(face).map_err(StructuredWasmError::from)?;
-        let source = self
-            .topo()
-            .face(face_id)
-            .map_err(StructuredWasmError::from)?
-            .surface();
-        let replacement = parse_replacement_surface(replacement, source)?;
-        super::operations::validate_move_faces_topology_work(self.topo(), solid_id, &[face_id])
-            .map_err(StructuredWasmError::from)?;
-        let result =
-            journal_ops::replace_surface_journaled(self.topo_mut(), solid_id, face_id, replacement)
-                .map_err(StructuredWasmError::from_edit)?;
-        Ok(serde_json::json!({
-            "solid": crate::handles::solid_id_to_u32(result.solid),
-            "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),
-        }))
+        (|| {
+            let solid_id = self
+                .resolve_solid(solid)
+                .map_err(StructuredWasmError::from)?;
+            let face_id = self.resolve_face(face).map_err(StructuredWasmError::from)?;
+            let source = self
+                .topo()
+                .face(face_id)
+                .map_err(StructuredWasmError::from)?
+                .surface();
+            let replacement = parse_replacement_surface(replacement, source)?;
+            super::operations::validate_move_faces_topology_work(self.topo(), solid_id, &[face_id])
+                .map_err(StructuredWasmError::from)?;
+            let result = journal_ops::replace_surface_journaled(
+                self.topo_mut(),
+                solid_id,
+                face_id,
+                replacement,
+            )
+            .map_err(StructuredWasmError::from_edit)?;
+            Ok(serde_json::json!({
+                "solid": crate::handles::solid_id_to_u32(result.solid),
+                "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),
+            }))
+        })()
+        .map_err(|error: StructuredWasmError| error.with_edit_context("replaceSurfaceJournaled"))
     }
 
     pub(crate) fn move_faces_journaled_json(
@@ -1453,7 +1460,9 @@ impl RemusKernel {
         face: u32,
         replacement: &str,
     ) -> Result<String, JsError> {
-        let replacement = parse_replacement_json(replacement).map_err(structured_to_js)?;
+        let replacement = parse_replacement_json(replacement).map_err(|error| {
+            structured_to_js(error.with_edit_context("replaceSurfaceJournaled"))
+        })?;
         self.replace_surface_journaled_json(solid, face, &replacement)
             .map(|value| value.to_string())
             .map_err(structured_to_js)
@@ -2750,6 +2759,7 @@ mod evolution_contract_tests {
                 Some(serde_json::json!("replaceSurfaceJournaled"))
             );
             assert_eq!(details.remove("operationIndex"), Some(serde_json::json!(0)));
+            assert!(details["refusalKind"].is_string());
             assert_eq!(batch, direct);
             assert_eq!(kernel.topo().journal().snapshot(), before);
             assert_eq!(
@@ -3037,7 +3047,19 @@ mod evolution_contract_tests {
             let failed: serde_json::Value = serde_json::from_str(&kernel.execute_batch_v2(
                 &serde_json::json!([{"op":"removeBlendsJournaled", "args":{"solid":source,"seeds":[]}}]).to_string()
             )).unwrap();
-            assert!(failed[0]["error"].is_object());
+            let error = &failed[0]["error"];
+            assert_eq!(error["code"], "operation_failed", "{error}");
+            assert_eq!(error["details"]["refusalKind"], "invalid_input", "{error}");
+            let native = remus_operations::journal_ops::remove_blends_journaled(
+                kernel.topo_mut(),
+                solid,
+                &[],
+            )
+            .unwrap_err();
+            assert_eq!(
+                native.refusal_kind(),
+                remus_operations::RefusalKind::InvalidInput
+            );
             assert_eq!(kernel.topo().journal().snapshot(), before);
             assert_eq!(kernel.topo().allocated_slot_count(), slots);
             let output: serde_json::Value = if batch {
@@ -3138,6 +3160,15 @@ mod evolution_contract_tests {
                     .unwrap();
                 let source = super::index_u32(solid.index());
                 let face = super::index_u32(face.index());
+                let malformed: serde_json::Value = serde_json::from_str(&kernel.execute_batch_v2(
+                    &serde_json::json!([{"op": "resizeBlendJournaled", "args": {
+                        "solid": source, "face": face, "expectedRadius": radius, "newRadius": -1.0
+                    }}]).to_string()
+                )).unwrap();
+                let error = &malformed[0]["error"];
+                assert_eq!(error["code"], "operation_failed", "{error}");
+                assert_eq!(error["category"], "internal", "{error}");
+                assert_eq!(error["details"]["refusalKind"], "invalid_input", "{error}");
                 let output: serde_json::Value = if batch {
                     run(&mut kernel, serde_json::json!([{"op":"resizeBlendJournaled","args":{"solid":source,"face":face,"expectedRadius":radius,"newRadius":next}}])).remove(0)
                 } else {

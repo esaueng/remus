@@ -20,7 +20,6 @@ use std::f64::consts::{PI, TAU};
 
 use remus_math::mat::Mat4;
 use remus_offset::{OffsetError, UnsupportedMoveCause};
-use remus_operations::OperationsError;
 use remus_operations::blend_ops::fillet_v2;
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::journal_ops::resize_cylindrical_face_journaled;
@@ -30,6 +29,7 @@ use remus_operations::push_pull::resize_cylindrical_face;
 use remus_operations::tessellate::{is_watertight, tessellate_solid_with_tolerance};
 use remus_operations::transform::transform_solid;
 use remus_operations::validate::validate_solid;
+use remus_operations::{OperationsError, RefusalKind};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
 use remus_topology::explorer::{edge_to_face_map, solid_entity_counts, solid_faces};
@@ -364,6 +364,36 @@ fn sphere_rim_resize_refusals_are_typed_and_transactional() {
             assert_eq!(solid_entity_counts(&topo, solid).unwrap(), counts);
             assert!((solid_volume(&topo, solid, 0.01).unwrap() - volume).abs() < 1e-9);
         }
+    }
+}
+
+#[test]
+fn sphere_bore_rim_crossing_is_distinct_from_the_clearance_margin() {
+    let mut topo = Topology::new();
+    let (source, wall) = body(&mut topo, BooleanOp::Cut, 1.0);
+    let counts = solid_entity_counts(&topo, source).unwrap();
+    let offset = (AXIS.0 - SPHERE_CENTER.0).hypot(AXIS.1 - SPHERE_CENTER.1);
+    let contact_radius = (SPHERE_RADIUS.powi(2) - BASE.powi(2)).sqrt() - offset;
+    // At the outward azimuth, the upper sphere branch falls through the
+    // floor as the radius grows. Even r40 is inside the silhouette.
+    assert!(RADIUS < contact_radius && contact_radius < 40.0 && 40.0 + offset < SPHERE_RADIUS);
+    for (radius, kind) in [
+        (40.0, RefusalKind::Limit),
+        (contact_radius - 1e-6, RefusalKind::Unproven),
+    ] {
+        for error in [
+            resize_cylindrical_face(&mut topo, source, wall, radius).unwrap_err(),
+            resize_cylindrical_face_journaled(&mut topo, source, wall, radius).unwrap_err(),
+        ] {
+            assert!(
+                error
+                    .to_string()
+                    .contains("resized wall collapses between its rims"),
+                "{error}"
+            );
+            assert_eq!(error.refusal_kind(), kind, "r{radius}: {error}");
+        }
+        assert_eq!(solid_entity_counts(&topo, source).unwrap(), counts);
     }
 }
 

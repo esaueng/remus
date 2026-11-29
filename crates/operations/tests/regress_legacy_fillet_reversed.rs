@@ -273,6 +273,7 @@ fn variable_fillet_still_refuses_reversed_support_cliffs_without_mutation() {
                 face,
                 requested_radius,
                 available_radius,
+                ..
             }) = error
             else {
                 panic!("expected reversed-support cliff, got {error}");

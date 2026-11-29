@@ -90,6 +90,50 @@ fn cylinder_fixture(radius: f64) -> (Topology, SolidId, FaceId) {
 }
 
 #[test]
+fn cap_rim_resize_distinguishes_clearance_margin_from_support_exhaustion() {
+    use remus_operations::RefusalKind;
+
+    let (mut topo, input, band) = cylinder_fixture(1.0);
+    let counts = solid_entity_counts(&topo, input).unwrap();
+    for (radius, kind) in [
+        (10.0 - 5e-8, RefusalKind::Unproven),
+        (10.0, RefusalKind::Limit),
+        (10.01, RefusalKind::Limit),
+    ] {
+        let error = resize_blend(&mut topo, input, band, 1.0, radius).unwrap_err();
+        assert_eq!(
+            resize_blend_failure_code(&error),
+            "radius-too-large",
+            "{error}"
+        );
+        assert_eq!(error.refusal_kind(), kind, "r{radius}: {error}");
+        assert_eq!(solid_entity_counts(&topo, input).unwrap(), counts);
+    }
+}
+
+#[test]
+fn malformed_journaled_blend_radius_has_the_same_kind_as_plain_resize() {
+    use remus_operations::{RefusalKind, journal_ops::resize_blend_journaled};
+
+    let (mut topo, input, band) = box_fixture(1.0);
+    let before = topo.journal().snapshot();
+    for radius in [-1.0, f64::NAN, f64::INFINITY] {
+        let plain = resize_blend(&mut topo, input, band, 1.0, radius).unwrap_err();
+        let journaled = resize_blend_journaled(&mut topo, input, band, 1.0, radius).unwrap_err();
+        assert_eq!(plain.refusal_kind(), RefusalKind::InvalidInput, "{plain}");
+        assert_eq!(
+            journaled.refusal_kind(),
+            RefusalKind::InvalidInput,
+            "{journaled}"
+        );
+        if radius.is_finite() {
+            assert_eq!(resize_blend_failure_code(&journaled), "resize-blend-failed");
+        }
+        assert_eq!(topo.journal().snapshot(), before);
+    }
+}
+
+#[test]
 fn delete_curved_band_restores_cylinder_with_exact_history() {
     let (mut topo, input, band) = cylinder_fixture(1.0);
     let source_faces = solid_faces(&topo, input).unwrap();

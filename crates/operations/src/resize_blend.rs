@@ -209,6 +209,7 @@ pub(crate) fn resize_blend_with_entity_evolution(
     new_radius: f64,
 ) -> Result<(ResizeBlendResult, BlendBoundaryHistory), OperationsError> {
     let band = describe_band(topo, solid, face)?;
+    let malformed_radius = !new_radius.is_finite() || new_radius < 0.0;
     if band.faces != [face]
         || !matches!(topo.face(face)?.surface(), FaceSurface::Cylinder(_))
         || band.supports.len() != 2
@@ -217,13 +218,19 @@ pub(crate) fn resize_blend_with_entity_evolution(
                 .face(support)
                 .is_ok_and(|data| data.surface().is_planar())
         })
-        || !new_radius.is_finite()
-        || new_radius < 0.0
+        || malformed_radius
         || (new_radius > 0.0 && new_radius <= Tolerance::new().linear)
     {
-        return Err(unsupported_reconstruction(
-            "journaled resize requires one cylindrical band, two planar supports and a zero or supported positive radius",
-        ));
+        // Preserve the legacy diagnostic and the journaled fallback gate.
+        return Err(ResizeBlendError::ReconstructionFailed {
+            kind: if malformed_radius {
+                crate::RefusalKind::InvalidInput
+            } else {
+                crate::RefusalKind::Unsupported
+            },
+            reason: "journaled resize requires one cylindrical band, two planar supports and a zero or supported positive radius".into(),
+        }
+        .into());
     }
     if new_radius <= 0.0 {
         return remove_blend_with_entity_evolution(topo, solid, face, expected_radius, &band);
@@ -592,11 +599,13 @@ fn rebuild_blend_edges(
     }
     match fillet_v2(topo, solid, edges, new_radius) {
         Ok(result) => Ok(result),
-        Err(OperationsError::Blend(
-            remus_blend::BlendError::RadiusTooLarge { .. }
-            | remus_blend::BlendError::CliffEncountered { .. },
-        )) => Err(ResizeBlendError::RadiusTooLarge {
-            kind: crate::RefusalKind::Limit,
+        Err(
+            error @ OperationsError::Blend(
+                remus_blend::BlendError::RadiusTooLarge { .. }
+                | remus_blend::BlendError::CliffEncountered { .. },
+            ),
+        ) => Err(ResizeBlendError::RadiusTooLarge {
+            kind: error.refusal_kind(),
             radius: new_radius,
         }
         .into()),

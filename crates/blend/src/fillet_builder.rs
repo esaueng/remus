@@ -1697,6 +1697,7 @@ fn closed_rim_info(topo: &Topology, stripe: &Stripe) -> Result<Option<ClosedRimI
                 face: wall_face,
                 requested_radius: radius,
                 available_radius: (radius * scale).max(0.0),
+                margin_only: false,
             });
         }
     }
@@ -1747,6 +1748,7 @@ fn closed_rim_info(topo: &Topology, stripe: &Stripe) -> Result<Option<ClosedRimI
                     face: plane_face,
                     requested_radius,
                     available_radius: (clearance - wall_radius).max(0.0),
+                    margin_only: false,
                 });
             }
             // The shrinking-disc direction keeps its established behaviour:
@@ -1846,6 +1848,7 @@ fn assemble_closed_rim(
                 face: rim.wall_face,
                 requested_radius: torus.minor_radius(),
                 available_radius: (torus.minor_radius() * scale).max(0.0),
+                margin_only: false,
             });
         }
     }

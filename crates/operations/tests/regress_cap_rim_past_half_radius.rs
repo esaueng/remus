@@ -391,6 +391,7 @@ fn a_radius_past_the_cylinder_radius_is_refused_by_name() {
                 face,
                 requested_radius,
                 available_radius,
+                ..
             }) => {
                 assert_eq!(*edge, rim, "f = {f}: refusal must name the rim edge");
                 assert!(solid_faces(&topo, cyl).unwrap().contains(face));
@@ -428,6 +429,7 @@ fn the_height_limit_still_reports_itself_separately() {
         face,
         requested_radius,
         available_radius,
+        ..
     }) = err
     else {
         panic!("expected the wall cliff metadata");

@@ -1039,6 +1039,7 @@ fn fillet_support_cliff_rejected() {
         face,
         requested_radius,
         available_radius,
+        ..
     })) = result
     {
         assert_eq!(edge, edges[0]);

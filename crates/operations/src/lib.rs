@@ -772,8 +772,13 @@ impl OperationsError {
                 BlendError::InvalidInput { .. } | BlendError::SetbackMismatch { .. } => {
                     RefusalKind::InvalidInput
                 }
-                BlendError::RadiusTooLarge { .. } | BlendError::CliffEncountered { .. } => {
-                    RefusalKind::Limit
+                BlendError::RadiusTooLarge { .. } => RefusalKind::Limit,
+                BlendError::CliffEncountered { margin_only, .. } => {
+                    if *margin_only {
+                        RefusalKind::Unproven
+                    } else {
+                        RefusalKind::Limit
+                    }
                 }
                 BlendError::UnsupportedFaceFaceBlend { .. }
                 | BlendError::UnsupportedVertexBlend { .. }

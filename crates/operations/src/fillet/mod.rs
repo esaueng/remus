@@ -1195,6 +1195,7 @@ fn reject_variable_support_cliffs(
                         face: face_id,
                         requested_radius,
                         available_radius,
+                        margin_only: requested_radius < available_radius,
                     },
                 ));
             }
