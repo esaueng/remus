@@ -183,7 +183,16 @@ pub fn run_all(
                     let Some(spec) = specs.get(index) else {
                         return;
                     };
-                    let row = run_isolated(executable, spec, timeout);
+                    // A case that ran out of time gets one more try at three
+                    // times the budget, so a slow runner does not turn a
+                    // finished case into a timeout; a real hang stays one.
+                    let row = run_isolated(executable, spec, timeout).and_then(|row| {
+                        if row.is_timeout() {
+                            run_isolated(executable, spec, timeout * 3)
+                        } else {
+                            Some(row)
+                        }
+                    });
                     if sender.send((index, row)).is_err() {
                         return;
                     }

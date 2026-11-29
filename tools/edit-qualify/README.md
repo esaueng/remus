@@ -69,14 +69,17 @@ direct-edit operation and lives on its own arena.
 | `pass` | The edit builds and matches the twin |
 | `gap` | The twin builds and the edit refuses |
 | `mislabelled_limit` | The edit refuses typed `limit`, the twin builds and its topology census does not change across the step |
-| `limit` | The edit refuses and the twin proves the result impossible (collapsed block, detached or touching boss, a blend's typed limit), or the refusal is typed `limit` and the twin's topology does change |
-| `wrong` | The edit builds a body that fails validation, or differs from a verified twin. P0 |
+| `limit` | The edit refuses and the twin proves the result impossible (a block or boss with no extent, a boss detached from or touching the block, each within 1e-9; a blend's typed limit), or the refusal is typed `limit` and the twin's topology does change. A thin but positive block is not impossible: the twin builds it, or the case is `inconclusive` |
+| `wrong` | The edit builds a body that fails validation, differs from a verified twin, or exists where the parameters provably admit no single solid. P0 |
 | `inconclusive` | The twin failed or did not verify, the case timed out, a comparison was undecided, or an allowance applied |
 | `skipped` | The construction before the first direct edit failed (a blend the kernel cannot build), or a selector found nothing. Not counted |
 
-A ledger class is `verdict|step|kind|code|cause`, where `kind` is the
-refusal's `RefusalKind`, `code` follows `replay_edit`, and `cause` is the
-named `UnsupportedMoveCause` or the reason text with numbers replaced by `#`.
+Every verdict but `pass` has a ledger class. A refusal's class is
+`verdict|step|kind|code|cause`, where `kind` is the refusal's `RefusalKind`,
+`code` follows `replay_edit`, and `cause` is the named `UnsupportedMoveCause`
+or the reason text with numbers replaced by `#`. Every other class is
+`verdict|step|reason`; all timeouts share the reason `timeout` and all
+worker failures `crash`.
 
 ## Comparison
 
@@ -88,16 +91,34 @@ fault).
 
 | Check | Agrees | Differs (decisive) | Otherwise |
 | --- | --- | --- | --- |
-| Volume (`solid_volume`) | ≤ 1e-7 relative | > 1e-5 relative + 10 × drift | undecided |
+| Surface distance (exact, both ways) | ≤ 1e-7 diagonal + 2 × entity tolerance | > 1e-6 diagonal + 4 × entity tolerance | undecided |
+| Volume (`solid_volume`) | ≤ 1e-12 relative, or ≤ 1e-10 relative + drift | > 1e-5 relative + 10 × drift | undecided |
 | Bounding box (mesh) | ≤ one deflection | > 3 deflections + 1e-7 diagonal | undecided |
 | Material probes | no mismatch | any mismatch | — |
 | Face census by surface type | reported | never decisive | — |
 
+*Surface distance.* Every B-rep vertex of each body, and its mesh vertices
+at a fixed stride (up to 4,000 points), is measured by exact point-to-solid
+distance (`remus_check::distance`, prepared) against the other body's
+boundary. Mesh vertices lie on the exact surface, so equal bodies read zero
+up to their tolerances whatever their face splits or meshes; a missing or
+extra piece of material leaves a vertex of one body off the other. The
+entity tolerance is the largest vertex or edge tolerance of either body. A
+point on an edge of the other body can make a trim test undecidable; it is
+re-read from points nudged by a tenth of the agreement band and the nudge is
+added back, so a reading stays an upper bound. A point that cannot be read
+even nudged leaves the comparison undecided. The narrowest sliver the
+generator can open, a block corner just outside a boss circle on the 1/4
+grid, is about 1/(8r) ≥ 1.1e-3 thick, several times the decided band on
+these parts (diagonals up to about 200) (a test pins a 1.1e-3 corner notch, which changes the volume by
+only 1e-9).
+
 *Volume.* Most of these bodies have an exact `solid_volume` path. When the
-first readings disagree by more than 1e-7, both are re-measured at a quarter
-of the deflection; the drift between the two readings bounds the measuring
-error, and a difference counts only above 1e-5 of the volume plus ten times
-that drift. A missing R1 round on one edge of a 40 mm block is about 1e-4.
+first readings differ by more than 1e-12 of the volume, both are re-measured
+at a quarter of the deflection. The drift between the two readings bounds
+the measuring error: the volumes agree within 1e-10 of the volume plus that
+drift, and differ above 1e-5 of the volume plus ten times it. A missing R1
+round on one edge of a 40 mm block is about 1e-4.
 
 *Box.* Mesh vertices lie on the surface, so each mesh box lies inside the
 exact box and at most one deflection short of it.
@@ -123,7 +144,8 @@ Each turns a difference into `inconclusive`, never into `pass`:
   setbacks change. Both are correct. A difference is not decisive when every
   mismatched probe lies within two blend sizes of a blend face, the volume
   difference is within a two-blend-size slab over the blend faces' area, and
-  the box difference within two blend sizes.
+  the box difference within two blend sizes. Surface points off the other
+  body count as mismatched probes here.
 - **Tangent face moves.** Moving a block face the boss wall is tangent to
   either trims the boss with the plane (the B-rep face move) or leaves the
   boss whole (the twin's reading of the recipe). Both are defensible, so no
@@ -147,15 +169,28 @@ cargo run --profile ci-test -p remus-io --example replay_edit -- body.arena edit
 ```
 
 and `repro_test.rs`, an ignored test skeleton with the twin's volume as its
-acceptance target.
+acceptance target. Selections are made on the body as it loads from
+`body.arena`: a block face the boss split into coplanar pieces is moved
+whole (`"all": true`), and one band of a multi-band blend is named by a
+vertex of it alone (`"near"`). `tests/replay.rs` replays emitted bundles
+through `replay_edit`'s own code and requires the qualifier's outcome. A
+blend radius change is one `resize_blend` call per band; a bundle replays the
+first.
 
 ## The gate
 
 `.github/workflows/edit-qualify.yml` runs seeds `0..1000` nightly and on
-dispatch, uploads the ledger, rows and repros, and fails when any case is
-`wrong` or any `gap`/`mislabelled_limit` class has more cases than
-`baseline/block-boss.json` allows (a new class counts as above a baseline of
-zero). `limit`, `inconclusive` and `skipped` are reported but not gated.
-Timeouts only produce `inconclusive`, so a slower runner cannot raise a gap
-count. Raising the baseline is a reviewed change to that file; lower it when
-the run reports classes below baseline.
+dispatch, uploads the ledger, rows and repros, and fails when:
+
+- any case is `wrong`, or any worker crashed;
+- the ledger is missing rows for the seed range;
+- any non-passing class (`gap`, `mislabelled_limit`, `limit`,
+  `inconclusive`, `skipped`, timeouts included) has more cases than
+  `baseline/block-boss.json` allows; a new class counts against zero.
+
+So a case can only move to `pass` without a baseline change: a regression
+that refuses, hangs or crashes on a case shows up as a class above its
+count. A case that runs out of time gets one retry at three times the
+budget before it counts as a timeout, so a slower runner does not turn a
+finished case into one. Raising the baseline is a reviewed change to that
+file; lower it when the run reports classes below baseline.

@@ -46,26 +46,28 @@ CI, and preview and commit latency.
 
 The generator and oracle live in `tools/edit-qualify` ([README](../../tools/edit-qualify/README.md)).
 `.github/workflows/edit-qualify.yml` runs seeds `0..1000` of the
-block-and-corner-boss family nightly (six ladder rungs each, 6,000 cases) and
-fails on any `wrong` case or on a gap class above
-`tools/edit-qualify/baseline/block-boss.json`.
+block-and-corner-boss family nightly (six ladder rungs each, 6,000 cases). It
+fails on any `wrong` case or crash, or on any non-passing class (timeouts
+included) above `tools/edit-qualify/baseline/block-boss.json`, so a case can
+leave `pass` only through a reviewed baseline change.
 
-First baseline, 2026-11-29, kernel `949c8a86`, `ci-test` profile: 248 s wall
-on 16 local workers (2,371 CPU-seconds; about 15 minutes on a 4-core
-runner).
+Baseline, 2026-11-29, kernel `949c8a86`, `ci-test` profile: 269 s wall on 16
+local workers (about 2,600 CPU-seconds; an estimated 15–20 minutes on a
+4-core runner). It was taken after an independent review tightened the oracle
+with an exact bidirectional surface-distance check.
 
 | Verdict | Cases |
 | --- | ---: |
-| `pass` | 1,561 |
+| `pass` | 1,498 |
 | `gap` | 1,853 |
 | `mislabelled_limit` | 39 |
 | `limit` | 304 |
-| `wrong` | 25 |
-| `inconclusive` | 802 |
+| `wrong` | 31 |
+| `inconclusive` | 859 |
 | `skipped` | 1,416 |
 
-The gap rate is 50.0 %: 1,892 gaps and mislabelled limits out of 3,782
-decided cases. The edit under test takes 12 ms at the median and 129 ms at
+The gap rate is 50.8 %: 1,892 gaps and mislabelled limits out of 3,725
+decided cases. The edit under test takes 12 ms at the median and 127 ms at
 p95. The top gap classes:
 
 | Cases | Edit | Kind | Code / cause |
@@ -81,19 +83,22 @@ wall no longer cuts its side plane` refusals, plus 1 `wall_meets_face`
 diameter refusal, are typed `limit` where the twin builds with unchanged
 topology.
 
-**P0.** All 25 `wrong` cases fall into two defects.
+**P0.** The 31 `wrong` cases fall into two defects (21 and 10 cases).
 
 - **A dropped block corner.** Shrinking the boss, or moving a block face, so
   that a block corner the boss used to cover now lies outside the boss disc
   returns the old topology with that corner's material missing. The minimal
   case is a 64 × 36 × 21 block at the origin with an r8.5 boss of height 34
   at (59.75, 3.25), shrunk to r5. The result is 45 mm³ short of the closed
-  form.
+  form. The narrowest case found (seed 549) leaves a corner sliver 0.0045
+  thick that changes the volume by only 1e-8.
 - **A detached boss built.** A block face moved far enough to detach the
   boss, or to leave it only touching, still builds. With a seam chamfer, the
   chamfer plane is stretched into a bridge to the boss.
 
-Of the inconclusive cases, 592 are twins whose display mesh is open. A boss
+Of the inconclusive cases, 592 are twins whose display mesh is open, and 72
+have surface points that neither the exact distance query nor the
+classifier's boundary test can read. A boss
 taller than the block, with its axis outside the footprint, tessellates its
 wall to zero triangles without an error. Of the 1,416 skipped cases, 1,242
 are construction blends the blend engine refuses on the fresh part (on both

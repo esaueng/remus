@@ -11,7 +11,7 @@ use crate::oracle::{CaseRow, Verdict, normalize_reason};
 /// Ledger schema tag.
 pub const LEDGER_SCHEMA: &str = "remus-edit-qualify-ledger-v1";
 /// Baseline schema tag.
-pub const BASELINE_SCHEMA: &str = "remus-edit-qualify-baseline-v1";
+pub const BASELINE_SCHEMA: &str = "remus-edit-qualify-baseline-v2";
 
 /// An inclusive-exclusive seed range `start..end`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,7 +63,7 @@ pub struct Ledger {
     pub verdicts: BTreeMap<String, usize>,
     /// Count per edit kind and verdict.
     pub by_edit: BTreeMap<String, BTreeMap<String, usize>>,
-    /// Refusal verdicts (gap, mislabelled limit, limit) by class.
+    /// Every verdict but `pass`, by class (see [`CaseRow::class`]).
     pub classes: BTreeMap<String, usize>,
     /// Gap and mislabelled-limit classes, most frequent first.
     pub top_gap_classes: Vec<ClassEntry>,
@@ -75,6 +75,11 @@ pub struct Ledger {
     pub wrong_cases: Vec<String>,
     /// Passing cases whose face census differs from the twin's.
     pub pass_census_differs: usize,
+    /// Cases that ran out of time, even on their retry at three times the
+    /// budget.
+    pub timeouts: usize,
+    /// Cases whose worker crashed, could not start or wrote no valid row.
+    pub crashes: usize,
     /// `(gap + mislabelled_limit) / (pass + gap + mislabelled_limit + limit + wrong)`.
     pub gap_rate: Option<f64>,
     /// Edit-under-test timing.
@@ -127,6 +132,8 @@ pub fn aggregate(
     let mut skipped_reasons = BTreeMap::new();
     let mut wrong_cases = Vec::new();
     let mut pass_census_differs = 0;
+    let mut timeouts = 0;
+    let mut crashes = 0;
     let mut times = Vec::new();
     for row in rows {
         *verdicts.entry(row.verdict.name().to_owned()).or_insert(0) += 1;
@@ -160,6 +167,8 @@ pub fn aggregate(
             }
             _ => {}
         }
+        timeouts += usize::from(row.is_timeout());
+        crashes += usize::from(row.is_crash());
         if let Some(ms) = row.edit_ms {
             times.push(ms);
         }
@@ -194,6 +203,8 @@ pub fn aggregate(
         skipped_reasons,
         wrong_cases,
         pass_census_differs,
+        timeouts,
+        crashes,
         gap_rate,
         edit_timing: Timing {
             count: times.len(),
@@ -249,8 +260,8 @@ pub fn markdown(ledger: &Ledger) -> String {
     }
     let _ = writeln!(
         out,
-        "Passing cases with a differing face census: {}.\n",
-        ledger.pass_census_differs
+        "Passing cases with a differing face census: {}. Timeouts: {}. Crashes: {}.\n",
+        ledger.pass_census_differs, ledger.timeouts, ledger.crashes
     );
     let _ = writeln!(out, "## By edit\n\n| Edit | Verdicts |\n| --- | --- |");
     for (edit, counts) in &ledger.by_edit {
@@ -311,7 +322,12 @@ pub fn markdown(ledger: &Ledger) -> String {
     out
 }
 
-/// The committed baseline: the most cases each gap class may have.
+/// The committed baseline: the most cases each non-passing class may have.
+///
+/// Every class but `wrong` is held to its count, so a case can only move
+/// from any verdict to `pass` without a reviewed baseline change: a pass
+/// that turns into a gap, a limit, an inconclusive comparison, a timeout
+/// or a skip raises some class above its count.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Baseline {
@@ -323,13 +339,14 @@ pub struct Baseline {
     pub seeds: SeedRange,
     /// Ladder rungs per seed.
     pub cases_per_seed: usize,
-    /// Gap and mislabelled-limit classes and their allowed counts.
+    /// Non-passing classes (all verdicts but `pass` and `wrong`) and their
+    /// allowed counts.
     pub classes: BTreeMap<String, usize>,
 }
 
 impl Baseline {
-    /// The baseline a ledger would commit: its gap and mislabelled-limit
-    /// classes at their current counts.
+    /// The baseline a ledger would commit: its non-passing classes at their
+    /// current counts (`wrong` is never allowed).
     #[must_use]
     pub fn from_ledger(ledger: &Ledger) -> Self {
         Self {
@@ -348,7 +365,7 @@ impl Baseline {
 }
 
 fn gated(class: &str) -> bool {
-    class.starts_with("gap|") || class.starts_with("mislabelled_limit|")
+    !class.starts_with("wrong|")
 }
 
 /// The gate's findings.
@@ -360,7 +377,8 @@ pub struct GateReport {
     pub improvements: Vec<String>,
 }
 
-/// Fail on any wrong case, or any gap class above its baseline count.
+/// Fail on any wrong case, any crash, a missing row, or any non-passing
+/// class (timeouts included) above its baseline count.
 #[must_use]
 pub fn gate(ledger: &Ledger, baseline: &Baseline) -> GateReport {
     let mut report = GateReport::default();
@@ -379,6 +397,20 @@ pub fn gate(ledger: &Ledger, baseline: &Baseline) -> GateReport {
             baseline.seeds.end,
             baseline.cases_per_seed
         ));
+    }
+    let expected = usize::try_from(ledger.seeds.end.saturating_sub(ledger.seeds.start))
+        .unwrap_or(usize::MAX)
+        .saturating_mul(ledger.cases_per_seed);
+    if ledger.cases != expected {
+        report.failures.push(format!(
+            "ledger has {} rows, the seed range has {expected} cases",
+            ledger.cases
+        ));
+    }
+    if ledger.crashes > 0 {
+        report
+            .failures
+            .push(format!("{} worker crash(es)", ledger.crashes));
     }
     let wrong = ledger.verdicts.get("wrong").copied().unwrap_or(0);
     if wrong > 0 {
@@ -410,24 +442,51 @@ pub fn gate(ledger: &Ledger, baseline: &Baseline) -> GateReport {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
+    use crate::oracle::TwinStatus;
+    use crate::recipe::generate;
 
     fn ledger(classes: &[(&str, usize)], wrong: usize) -> Ledger {
         let mut ledger = aggregate(&[], "block-boss", SeedRange { start: 0, end: 4 }, 6, 0.0);
+        ledger.cases = 24;
         ledger.classes = classes.iter().map(|(c, n)| ((*c).to_owned(), *n)).collect();
         ledger.verdicts.insert("wrong".into(), wrong);
         ledger
     }
 
+    fn row(seed: u64, verdict: Verdict, reason: Option<&str>) -> CaseRow {
+        let recipe = generate(seed, 0);
+        CaseRow {
+            family: recipe.family.clone(),
+            seed: Some(seed),
+            case: Some(0),
+            edit: recipe.edit.name().to_owned(),
+            verdict,
+            reason: reason.map(str::to_owned),
+            step: Some(0),
+            step_op: Some(recipe.edit.name().to_owned()),
+            refusal: None,
+            twin: TwinStatus::Built,
+            twin_reason: None,
+            topology_change: None,
+            comparison: None,
+            edit_ms: Some(1.0),
+            prior_edit_ms: 0.0,
+            total_ms: 1.0,
+            recipe,
+        }
+    }
+
     #[test]
-    fn the_gate_holds_gap_classes_to_the_baseline() {
+    fn the_gate_holds_every_non_passing_class_to_the_baseline() {
         let base = Baseline::from_ledger(&ledger(
             &[
                 ("gap|boss_radius|unproven|x|y", 3),
                 ("limit|move_face|limit|a|b", 9),
+                ("wrong|move_face|differs: volume", 2),
             ],
-            0,
+            2,
         ));
-        assert_eq!(base.classes.len(), 1, "limits are not gated");
+        assert_eq!(base.classes.len(), 2, "wrong is never baselined");
         assert!(
             gate(&ledger(&[("gap|boss_radius|unproven|x|y", 3)], 0), &base)
                 .failures
@@ -435,12 +494,19 @@ mod tests {
         );
         let fewer = gate(&ledger(&[("gap|boss_radius|unproven|x|y", 1)], 0), &base);
         assert!(fewer.failures.is_empty());
-        assert_eq!(fewer.improvements.len(), 1);
+        assert_eq!(fewer.improvements.len(), 2);
         assert_eq!(
             gate(&ledger(&[("gap|boss_radius|unproven|x|y", 4)], 0), &base)
                 .failures
                 .len(),
             1
+        );
+        assert_eq!(
+            gate(&ledger(&[("limit|move_face|limit|a|b", 10)], 0), &base)
+                .failures
+                .len(),
+            1,
+            "limits are held too"
         );
         assert_eq!(
             gate(
@@ -461,6 +527,84 @@ mod tests {
         assert!(
             !gate(&other, &base).failures.is_empty(),
             "seed range must match"
+        );
+        let mut short = ledger(&[], 0);
+        short.cases = 23;
+        assert!(
+            !gate(&short, &base).failures.is_empty(),
+            "a missing row fails"
+        );
+    }
+
+    /// Review finding: a regression that hangs (or crashes) on a case that
+    /// used to fail must not turn the gate green.
+    #[test]
+    fn timeouts_and_crashes_cannot_hide_a_failing_case() {
+        let seeds = SeedRange { start: 0, end: 3 };
+        let before = [
+            row(0, Verdict::Pass, None),
+            row(1, Verdict::Wrong, Some("differs: surface")),
+            row(2, Verdict::Gap, Some("twin_builds")),
+        ];
+        let failing = aggregate(&before, "block-boss", seeds, 1, 0.0);
+        let base = Baseline::from_ledger(&failing);
+        assert!(!gate(&failing, &base).failures.is_empty(), "wrong fails");
+
+        let timed_out = [
+            row(0, Verdict::Pass, None),
+            row(
+                1,
+                Verdict::Inconclusive,
+                Some("timeout: 60000 ms budget, in compare"),
+            ),
+            row(2, Verdict::Gap, Some("twin_builds")),
+        ];
+        let ledger = aggregate(&timed_out, "block-boss", seeds, 1, 0.0);
+        assert_eq!(ledger.timeouts, 1);
+        assert!(
+            gate(&ledger, &base)
+                .failures
+                .iter()
+                .any(|failure| failure.contains("timeout")),
+            "{:?}",
+            gate(&ledger, &base)
+        );
+
+        let crashed = [
+            row(0, Verdict::Pass, None),
+            row(
+                1,
+                Verdict::Inconclusive,
+                Some("worker_crashed: signal 6, in edit side"),
+            ),
+            row(2, Verdict::Gap, Some("twin_builds")),
+        ];
+        let ledger = aggregate(&crashed, "block-boss", seeds, 1, 0.0);
+        assert_eq!(ledger.crashes, 1);
+        let mut lenient = base.clone();
+        lenient
+            .classes
+            .insert("inconclusive|boss_radius|crash".into(), 5);
+        lenient
+            .classes
+            .insert("inconclusive|move_face|crash".into(), 5);
+        lenient
+            .classes
+            .insert("inconclusive|blend_radius|crash".into(), 5);
+        assert!(
+            !gate(&ledger, &lenient).failures.is_empty(),
+            "any crash fails, whatever the baseline"
+        );
+
+        let fixed = [
+            row(0, Verdict::Pass, None),
+            row(1, Verdict::Pass, None),
+            row(2, Verdict::Gap, Some("twin_builds")),
+        ];
+        assert!(
+            gate(&aggregate(&fixed, "block-boss", seeds, 1, 0.0), &base)
+                .failures
+                .is_empty()
         );
     }
 

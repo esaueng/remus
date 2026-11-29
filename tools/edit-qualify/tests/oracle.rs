@@ -158,9 +158,88 @@ fn generated_cases_run_end_to_end() {
         assert_ne!(row.verdict, Verdict::Wrong, "{row:?}");
         rows.push(row);
     }
-    let ledger = aggregate(&rows, BLOCK_BOSS, SeedRange { start: 0, end: 1 }, 6, 0.0);
+    let ledger = aggregate(&rows, BLOCK_BOSS, SeedRange { start: 0, end: 3 }, 1, 0.0);
     assert_eq!(ledger.cases, 3);
     let baseline = Baseline::from_ledger(&ledger);
     assert!(gate(&ledger, &baseline).failures.is_empty());
     assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+}
+
+/// The narrowest sliver the generator can open: a block corner just
+/// outside a boss circle on the 1/4 grid is at least about 1/(8r) ≈ 1.1e-3
+/// beyond it (r ≤ 28). Review finding: such a sliver, missing from a body,
+/// changes the volume by about 1e-9 and is missed by sparse probes, so it
+/// used to pass. The exact surface-distance check sees it either way round.
+#[test]
+fn a_missing_corner_sliver_at_the_generator_floor_is_wrong() {
+    use remus_math::mat::Mat4;
+    use remus_operations::boolean::{BooleanOp, boolean};
+    use remus_operations::primitives::make_box;
+    use remus_operations::transform::transform_solid;
+
+    const SLIVER: f64 = 1.1e-3;
+    let build = |topo: &mut Topology, notch: bool| {
+        let block = make_box(topo, 30.0, 30.0, 10.0).unwrap();
+        if !notch {
+            return block;
+        }
+        let tool = make_box(topo, 1.0 + SLIVER, 1.0 + SLIVER, 12.0).unwrap();
+        transform_solid(
+            topo,
+            tool,
+            &Mat4::translation(30.0 - SLIVER, 30.0 - SLIVER, -1.0),
+        )
+        .unwrap();
+        boolean(topo, BooleanOp::Cut, block, tool).unwrap()
+    };
+    let mut whole = Topology::new();
+    let mut notched = Topology::new();
+    let a = build(&mut whole, false);
+    let b = build(&mut notched, true);
+    let deflection = 30.0_f64.hypot(30.0).hypot(10.0) * MESH_DEFLECTION_REL;
+    for (edit_topo, edit, twin_topo, twin) in [(&notched, b, &whole, a), (&whole, a, &notched, b)] {
+        let (verdict, reason, comparison) = compare_solids(
+            edit_topo,
+            edit,
+            twin_topo,
+            twin,
+            deflection,
+            5,
+            &Allowances::default(),
+        );
+        assert_eq!(verdict, Verdict::Wrong, "{reason:?} {comparison:?}");
+        assert!(
+            reason.as_deref().is_some_and(|r| r.contains("surface")),
+            "{reason:?}"
+        );
+        // The volume alone is within the old 1e-7 agreement band.
+        assert!(comparison.volume_rel_diff.unwrap() < 1e-7, "{comparison:?}");
+    }
+}
+
+/// Review finding: a block moved down to 0.2 thick is a valid box, not an
+/// impossible one; the twin builds it and the edit passes.
+#[test]
+fn a_thin_but_valid_block_is_not_impossible() {
+    let case = Recipe {
+        family: BLOCK_BOSS.to_owned(),
+        block: Block {
+            min: [0.0, 0.0],
+            size: [30.0, 30.0, 10.0],
+        },
+        boss: Boss {
+            center: [12.0, 12.0],
+            radius: 6.0,
+            height: 10.0,
+        },
+        history: false,
+        features: Vec::new(),
+        edit: Edit::MoveFace {
+            face: BlockFace::ZMax,
+            distance: -9.8,
+        },
+    };
+    let row = evaluate(&case, None, None);
+    assert_ne!(row.verdict, Verdict::Wrong, "{row:?}");
+    assert_eq!(row.verdict, Verdict::Pass, "{row:?}");
 }

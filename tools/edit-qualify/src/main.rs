@@ -192,13 +192,7 @@ fn shrink_group(row: &CaseRow) -> Option<String> {
     if !row.verdict.shrinks() {
         return None;
     }
-    row.class().or_else(|| {
-        Some(format!(
-            "wrong|{}|{}",
-            row.step_op.as_deref().unwrap_or("-"),
-            row.reason.as_deref().unwrap_or("-")
-        ))
-    })
+    row.class()
 }
 
 #[allow(clippy::too_many_lines)]

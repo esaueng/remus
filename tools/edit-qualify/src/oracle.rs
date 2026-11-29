@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use remus_check::classify::{ClassifyOptions, PointClassification, prepared::PreparedSolid};
+use remus_check::distance::prepared::{DistanceScratch, PreparedDistanceSolid};
 use remus_math::vec::Point3;
 use remus_operations::OperationsError;
 use remus_operations::measure::solid_volume;
@@ -19,7 +20,7 @@ use remus_operations::tessellate::{
 };
 use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
-use remus_topology::explorer::{solid_entity_counts, solid_faces};
+use remus_topology::explorer::{solid_edges, solid_entity_counts, solid_faces, solid_vertices};
 use remus_topology::solid::SolidId;
 use serde::{Deserialize, Serialize};
 
@@ -41,13 +42,29 @@ pub const PROBE_CLEARANCE_DEFLECTIONS: f64 = 2.5;
 pub const SURFACE_SAMPLES: usize = 48;
 /// Uniform volume probes in the union bounding box.
 pub const VOLUME_PROBES: usize = 32;
-/// Relative volume difference below which the bodies agree outright.
-pub const VOLUME_AGREE_REL: f64 = 1e-7;
+/// Relative volume difference below which the bodies agree without a
+/// second reading (rounding of one exact reading).
+pub const VOLUME_EXACT_REL: f64 = 1e-12;
+/// Relative floor of the agreement band after refinement: the measured
+/// drift between two deflections plus this, for quadrature rounding.
+pub const VOLUME_AGREE_REL: f64 = 1e-10;
 /// Relative floor of a decided volume difference.
 pub const VOLUME_DIFFER_REL: f64 = 1e-5;
 /// Multiple of the measured refinement drift that a decided volume
 /// difference must also exceed.
 pub const VOLUME_DRIFT_FACTOR: f64 = 10.0;
+/// Most surface points of one body measured against the other (every B-rep
+/// vertex, then mesh vertices at a fixed stride).
+pub const SURFACE_POINTS: usize = 4000;
+/// Surface agreement band relative to the part diagonal (plus twice the
+/// largest vertex or edge tolerance of either body).
+pub const SURFACE_AGREE_REL: f64 = 1e-7;
+/// Decided surface difference relative to the part diagonal.
+///
+/// Four times the largest entity tolerance is added. The smallest feature
+/// the generator can open (a corner 1/(8r) beyond a circle on the 1/4 grid)
+/// is above it.
+pub const SURFACE_DIFFER_REL: f64 = 1e-6;
 
 /// A case verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -154,6 +171,18 @@ pub struct Comparison {
     pub probe_mismatch: usize,
     /// Probes skipped: too near a boundary or classifiers disagreed.
     pub probe_skipped: usize,
+    /// Largest exact distance from a surface point of the edited body to the
+    /// twin's boundary.
+    pub surface_gap_edit: Option<f64>,
+    /// Largest exact distance from a surface point of the twin to the edited
+    /// body's boundary.
+    pub surface_gap_twin: Option<f64>,
+    /// Surface points measured, both directions.
+    pub surface_points: usize,
+    /// Surface points the distance query could not measure.
+    pub surface_unmeasured: usize,
+    /// The surface agreement and difference bands used.
+    pub surface_bands: Option<[f64; 2]>,
     /// Face census of the edited body by surface type.
     pub census_edit: BTreeMap<String, usize>,
     /// Face census of the twin.
@@ -207,27 +236,72 @@ pub struct CaseRow {
 }
 
 impl CaseRow {
-    /// The ledger class of a refusal verdict:
-    /// `verdict|step_op|kind|code|cause`.
+    /// The ledger class of every verdict but `pass`. Refusal verdicts are
+    /// `verdict|step_op|kind|code|cause`; the others are
+    /// `verdict|step_op|reason`, with every timeout one `timeout` class and
+    /// every worker failure one `crash` class.
     #[must_use]
     pub fn class(&self) -> Option<String> {
-        if !matches!(
-            self.verdict,
-            Verdict::Gap | Verdict::MislabelledLimit | Verdict::Limit
-        ) {
-            return None;
+        let step = self.step_op.as_deref().unwrap_or("-");
+        match (self.verdict, &self.refusal) {
+            (Verdict::Pass, _) => None,
+            (Verdict::Gap | Verdict::MislabelledLimit | Verdict::Limit, Some(refusal)) => {
+                Some(format!(
+                    "{}|{step}|{}|{}|{}",
+                    self.verdict.name(),
+                    refusal.kind,
+                    refusal.code,
+                    refusal.cause.as_deref().unwrap_or("-")
+                ))
+            }
+            _ => Some(format!(
+                "{}|{step}|{}",
+                self.verdict.name(),
+                self.failure_label()
+            )),
         }
-        let refusal = self.refusal.as_ref()?;
-        Some(format!(
-            "{}|{}|{}|{}|{}",
-            self.verdict.name(),
-            self.step_op.as_deref().unwrap_or("-"),
-            refusal.kind,
-            refusal.code,
-            refusal.cause.as_deref().unwrap_or("-")
-        ))
+    }
+
+    /// Whether the worker ran out of time.
+    #[must_use]
+    pub fn is_timeout(&self) -> bool {
+        self.reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with(TIMEOUT_REASON))
+    }
+
+    /// Whether the worker crashed, could not start or wrote no valid row.
+    #[must_use]
+    pub fn is_crash(&self) -> bool {
+        self.reason.as_deref().is_some_and(|reason| {
+            CRASH_REASONS
+                .iter()
+                .any(|prefix| reason.starts_with(prefix))
+        })
+    }
+
+    fn failure_label(&self) -> String {
+        if self.is_timeout() {
+            "timeout".to_owned()
+        } else if self.is_crash() {
+            "crash".to_owned()
+        } else {
+            self.reason
+                .as_deref()
+                .map_or_else(|| "-".to_owned(), normalize_reason)
+        }
     }
 }
+
+/// Reason prefix of a case that ran out of time.
+pub const TIMEOUT_REASON: &str = "timeout";
+/// Reason prefixes of a worker that crashed, could not start or wrote no
+/// valid row.
+pub const CRASH_REASONS: [&str; 3] = [
+    "worker_crashed",
+    "worker_output_invalid",
+    "worker_spawn_failed",
+];
 
 /// Collapse a free-text reason to a stable class label: numbers and
 /// entity ids become `#`, whitespace collapses, length is bounded.
@@ -862,7 +936,7 @@ fn compare(
     comparison.volume_rel_diff = Some(diff / mean.max(f64::MIN_POSITIVE));
     let mut volume_differs = false;
     let mut volume_undecided = false;
-    if diff > VOLUME_AGREE_REL * mean {
+    if diff > VOLUME_EXACT_REL * mean {
         // Refine both readings; the drift bounds how far either can move.
         let fine = deflection * 0.25;
         match (
@@ -928,7 +1002,71 @@ fn compare(
         }
     };
 
+    crate::phase("surface distance");
+    let entity_tol = max_entity_tolerance(edit_topo, edit_solid)
+        .max(max_entity_tolerance(twin_topo, twin_solid))
+        .max(1e-7);
+    let agree_band = SURFACE_AGREE_REL.mul_add(diagonal, 2.0 * entity_tol);
+    let differ_band = SURFACE_DIFFER_REL.mul_add(diagonal, 4.0 * entity_tol);
+    comparison.surface_bands = Some([agree_band, differ_band]);
+    // A nudge well inside the agreement band.
+    let nudge = 0.1 * agree_band;
+    let gaps = surface_gap(
+        edit_topo, edit_solid, &edit.soup, twin_topo, twin_solid, agree_band, nudge,
+    )
+    .and_then(|forward| {
+        surface_gap(
+            twin_topo, twin_solid, &twin.soup, edit_topo, edit_solid, agree_band, nudge,
+        )
+        .map(|backward| (forward, backward))
+    });
+    let (forward, backward) = match gaps {
+        Ok(gaps) => gaps,
+        Err(error) => {
+            return (
+                Verdict::Inconclusive,
+                Some(format!(
+                    "surface_distance_failed: {}",
+                    normalize_reason(&error.to_string())
+                )),
+                comparison,
+            );
+        }
+    };
+    comparison.surface_gap_edit = Some(forward.worst);
+    comparison.surface_gap_twin = Some(backward.worst);
+    comparison.surface_points = forward.points + backward.points;
+    comparison.surface_unmeasured = forward.unmeasured.len() + backward.unmeasured.len();
+    let surface_off: Vec<[f64; 3]> = forward
+        .over
+        .iter()
+        .chain(&backward.over)
+        .filter(|(_, d)| *d > differ_band)
+        .map(|(p, _)| *p)
+        .collect();
+    let surface_differs = !surface_off.is_empty();
+    let surface_undecided = !surface_differs
+        && (forward.worst.max(backward.worst) > agree_band
+            || !forward.unmeasured.is_empty()
+            || !backward.unmeasured.is_empty());
+    // Two surfaces within `g` of each other bound a volume between them of
+    // at most `area × g`: a volume difference that small is what exact
+    // readings of such surfaces may differ by (blend faces integrated by
+    // different routes), not evidence of different material. Only applied
+    // once the surface check itself agrees.
+    if volume_undecided && !surface_differs && !surface_undecided {
+        let gap = forward.worst.max(backward.worst);
+        let area = edit.soup.area().max(twin.soup.area());
+        let drift = comparison.volume_drift.unwrap_or(0.0);
+        if diff <= area.mul_add(gap, VOLUME_AGREE_REL.mul_add(mean, drift)) {
+            volume_undecided = false;
+        }
+    }
+
     let mut differences = Vec::new();
+    if surface_differs {
+        differences.push("surface");
+    }
     if volume_differs {
         differences.push("volume");
     }
@@ -957,7 +1095,7 @@ fn compare(
         let twin_blends = blend_faces(twin_topo, twin_solid, &twin_params, deflection);
         let in_band =
             |p: [f64; 3]| edit_blends.0.distance(p) <= band || twin_blends.0.distance(p) <= band;
-        let explained_material = mismatched.iter().all(|&p| in_band(p));
+        let explained_material = mismatched.iter().chain(&surface_off).all(|&p| in_band(p));
         let explained_volume =
             !volume_differs || diff <= 2.0 * size * edit_blends.1.max(twin_blends.1);
         let explained_bbox = !bbox_differs
@@ -982,17 +1120,21 @@ fn compare(
             comparison,
         );
     }
-    if volume_undecided || bbox_undecided {
+    if volume_undecided || bbox_undecided || surface_undecided {
         return (
             Verdict::Inconclusive,
             Some(format!(
                 "undecided: {}",
-                [("volume", volume_undecided), ("bbox", bbox_undecided)]
-                    .iter()
-                    .filter(|(_, undecided)| *undecided)
-                    .map(|(name, _)| *name)
-                    .collect::<Vec<_>>()
-                    .join(",")
+                [
+                    ("surface", surface_undecided),
+                    ("volume", volume_undecided),
+                    ("bbox", bbox_undecided),
+                ]
+                .iter()
+                .filter(|(_, undecided)| *undecided)
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>()
+                .join(",")
             )),
             comparison,
         );
@@ -1006,6 +1148,157 @@ fn compare(
     }
     let reason = (!comparison.census_match).then(|| "census_differs".to_owned());
     (Verdict::Pass, reason, comparison)
+}
+
+/// Largest vertex or edge tolerance of a body.
+fn max_entity_tolerance(topo: &Topology, solid: SolidId) -> f64 {
+    let mut worst = 0.0_f64;
+    if let Ok(vertices) = solid_vertices(topo, solid) {
+        for vertex in vertices {
+            if let Ok(data) = topo.vertex(vertex) {
+                worst = worst.max(data.tolerance());
+            }
+        }
+    }
+    if let Ok(edges) = solid_edges(topo, solid) {
+        for edge in edges {
+            if let Ok(Some(tolerance)) = topo.edge(edge).map(remus_topology::edge::Edge::tolerance)
+            {
+                worst = worst.max(tolerance);
+            }
+        }
+    }
+    worst
+}
+
+/// Nudge directions for surface points a query cannot read: none, then
+/// three fixed unit vectors.
+const NUDGES: [[f64; 3]; 4] = [
+    [0.0, 0.0, 0.0],
+    [
+        0.577_350_269_189_625_8,
+        0.577_350_269_189_625_8,
+        0.577_350_269_189_625_8,
+    ],
+    [
+        -0.267_261_241_912_424_4,
+        0.534_522_483_824_848_8,
+        0.801_783_725_737_273_2,
+    ],
+    [
+        0.872_871_560_943_969_6,
+        -0.218_217_890_235_992_4,
+        0.436_435_780_471_984_8,
+    ],
+];
+
+/// How far one body's surface strays from another's boundary.
+struct SurfaceGap {
+    /// Largest distance found.
+    worst: f64,
+    /// Points measured.
+    points: usize,
+    /// Points farther than the agreement band, with their distances.
+    over: Vec<([f64; 3], f64)>,
+    /// Points the distance query could not measure, even nudged.
+    unmeasured: Vec<[f64; 3]>,
+}
+
+/// Distance from `p` to the prepared body's boundary. A point on an edge or
+/// vertex of that body can make a trim test undecidable; it is then re-read
+/// from points nudged by `nudge` along fixed directions, which moves the
+/// distance by at most `nudge` (added back, so the reading stays an upper
+/// bound of the true distance).
+fn point_distance(
+    prepared: &PreparedDistanceSolid<'_>,
+    scratch: &mut DistanceScratch,
+    p: [f64; 3],
+    nudge: f64,
+) -> Option<f64> {
+    NUDGES.iter().enumerate().find_map(|(index, direction)| {
+        let q = offset(p, *direction, nudge);
+        let moved = if index == 0 { 0.0 } else { nudge };
+        prepared
+            .query(Point3::new(q[0], q[1], q[2]), scratch)
+            .ok()
+            .map(|result| result.distance + moved)
+    })
+}
+
+/// Measure every B-rep vertex of `from`, and its mesh vertices at a fixed
+/// stride, by exact point-to-solid distance against `to`'s boundary. Mesh
+/// vertices lie on the exact surface, so equal bodies read zero up to their
+/// tolerances whatever their face splits or meshes.
+fn surface_gap(
+    from_topo: &Topology,
+    from_solid: SolidId,
+    from_soup: &Soup,
+    to_topo: &Topology,
+    to_solid: SolidId,
+    band: f64,
+    nudge: f64,
+) -> Result<SurfaceGap, remus_check::CheckError> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut points = Vec::new();
+    for vertex in solid_vertices(from_topo, from_solid)? {
+        let p = from_topo.vertex(vertex)?.point().0;
+        if seen.insert(p.map(f64::to_bits)) {
+            points.push(p);
+        }
+    }
+    let mut mesh: Vec<[f64; 3]> = Vec::new();
+    for triangle in &from_soup.triangles {
+        for &p in triangle {
+            if seen.insert(p.map(f64::to_bits)) {
+                mesh.push(p);
+            }
+        }
+    }
+    let room = SURFACE_POINTS.saturating_sub(points.len()).max(1);
+    let stride = mesh.len().div_ceil(room).max(1);
+    points.extend(mesh.into_iter().step_by(stride));
+    let prepared = PreparedDistanceSolid::prepare(to_topo, to_solid)?;
+    let mut scratch = DistanceScratch::new();
+    let mut gap = SurfaceGap {
+        worst: 0.0,
+        points: points.len(),
+        over: Vec::new(),
+        unmeasured: Vec::new(),
+    };
+    // The classifier's boundary test confirms points the distance query
+    // cannot read; only a positive answer is used, since its curved trims
+    // are sampled and a negative one could be wrong.
+    let mut boundary: Option<PreparedSolid<'_>> = None;
+    for p in points {
+        let d = if let Some(d) = point_distance(&prepared, &mut scratch, p, nudge) {
+            d
+        } else {
+            if boundary.is_none() {
+                boundary = Some(PreparedSolid::prepare(to_topo, to_solid)?);
+            }
+            let on_boundary = boundary.as_ref().is_some_and(|solid| {
+                NUDGES.iter().enumerate().any(|(index, direction)| {
+                    // A nudged point within `band − nudge` puts `p`
+                    // within `band`.
+                    let q = offset(p, *direction, nudge);
+                    let within = if index == 0 { band } else { band - nudge };
+                    solid
+                        .is_point_on_boundary(Point3::new(q[0], q[1], q[2]), within)
+                        .unwrap_or(false)
+                })
+            });
+            if !on_boundary {
+                gap.unmeasured.push(p);
+                continue;
+            }
+            band
+        };
+        gap.worst = gap.worst.max(d);
+        if d > band {
+            gap.over.push((p, d));
+        }
+    }
+    Ok(gap)
 }
 
 /// Faces that are not part of the block-and-boss construction (blend

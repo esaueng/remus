@@ -316,29 +316,40 @@ impl Params {
         dx.hypot(dy)
     }
 
-    /// Why no valid single solid has these parameters, if none does: a
-    /// collapsed block, a boss detached from or only touching the block, or
-    /// a boss whose top meets the block top or bottom within a sliver.
+    /// Why no valid single solid has these parameters, if none does: a block
+    /// or boss with no extent, or a boss detached from or only touching the
+    /// block.
+    ///
+    /// Only proven impossibilities count, at [`IMPOSSIBLE_TOL`] (generated
+    /// values sit on a 1/8 grid, so this separates rounding from geometry). A
+    /// thin but positive block or a boss joined by a narrow neck is a valid
+    /// solid: the twin tries to build it, and if the construction fails the
+    /// case is inconclusive, never a proven limit.
     #[must_use]
     pub fn impossible(&self) -> Option<&'static str> {
-        const MIN_SIZE: f64 = 0.25;
-        const CONTACT: f64 = 1e-3;
-        if self.x1 - self.x0 < MIN_SIZE || self.y1 - self.y0 < MIN_SIZE || self.top < MIN_SIZE {
+        if self.x1 - self.x0 <= IMPOSSIBLE_TOL
+            || self.y1 - self.y0 <= IMPOSSIBLE_TOL
+            || self.top <= IMPOSSIBLE_TOL
+        {
             return Some("block_collapsed");
         }
-        if self.r < MIN_SIZE || self.h < MIN_SIZE {
+        if self.r <= IMPOSSIBLE_TOL || self.h <= IMPOSSIBLE_TOL {
             return Some("boss_collapsed");
         }
         let gap = self.axis_to_footprint();
-        if gap > self.r + CONTACT {
+        if gap > self.r + IMPOSSIBLE_TOL {
             return Some("boss_detached");
         }
-        if gap > self.r - CONTACT {
+        if gap >= self.r - IMPOSSIBLE_TOL {
             return Some("boss_touches_block");
         }
         None
     }
 }
+
+/// Tolerance of [`Params::impossible`]: far below the generator's 1/8 grid,
+/// far above the rounding of its sums and square roots.
+pub const IMPOSSIBLE_TOL: f64 = 1e-9;
 
 /// One step of a recipe's evaluation order.
 #[derive(Debug, Clone, Copy, PartialEq)]

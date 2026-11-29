@@ -11,13 +11,18 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use remus_io::arena_io::serialize_solid;
+use remus_io::arena_io::{deserialize_solid, serialize_solid};
+use remus_math::tolerance::Tolerance;
 use remus_operations::measure::solid_volume;
 use remus_topology::Topology;
-use remus_topology::explorer::face_vertices;
+use remus_topology::explorer::{face_vertices, solid_faces};
+use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::solid::SolidId;
 use serde_json::{Value, json};
 
-use crate::build::{Body, apply_step, build_twin, construct, select_blend_faces};
+use crate::build::{
+    Body, apply_step, build_twin, construct, select_blend_faces, select_block_faces,
+};
 use crate::oracle::{CaseRow, Verdict};
 use crate::recipe::{BlockFace, Edit, Feature, Recipe, Step, Target, same};
 use crate::runner::{CaseSpec, run_isolated};
@@ -265,21 +270,31 @@ pub fn emit(row: &CaseRow, dir: &Path) -> Result<(), String> {
             radii.insert(feature, (target, value));
         }
     }
-    write(
-        "body.arena",
-        &serialize_solid(&topo, body.solid).map_err(|error| error.to_string())?,
-    )?;
+    let bytes = serialize_solid(&topo, body.solid).map_err(|error| error.to_string())?;
+    write("body.arena", &bytes)?;
+    // Select on the body as `replay_edit` and the skeleton load it, so the
+    // bundle names the faces the qualifier acted on.
+    let mut replay_topo = Topology::new();
+    let replay_solid =
+        deserialize_solid(&bytes, &mut replay_topo).map_err(|error| error.to_string())?;
 
     // The edit in replay_edit's spec, and the same selection as Rust.
     let step = steps[decisive];
+    let mut pick = Some(0);
     let (edit, call, selector, uses) = match step {
         Step::Offset { face, distance, .. } | Step::Edit(Edit::MoveFace { face, distance }) => {
             let offset = body.params.face_offset(face);
+            let faces = select_block_faces(&replay_topo, replay_solid, &body.params, face)
+                .map_err(|failure| format!("{failure:?}"))?;
+            let mut edit = json!({"op": "move-faces", "face": plane_selector(face, offset), "value": distance});
+            if faces.len() > 1 {
+                // The qualifier moves every coplanar piece of the face.
+                edit["all"] = json!(true);
+            }
+            pick = None;
             (
-                Some(
-                    json!({"op": "move-faces", "face": plane_selector(face, offset), "value": distance}),
-                ),
-                format!("move_faces(&mut topo, solid, &[face], {distance:?})"),
+                Some(edit),
+                format!("move_faces(&mut topo, solid, &faces, {distance:?})"),
                 format!(
                     "matches!(surface, FaceSurface::Plane {{ normal, d }} if {{\n            let sign = if reversed {{ -1.0 }} else {{ 1.0 }};\n            let n = *normal * (sign / normal.length());\n            n.dot(Vec3::new({:?}, {:?}, {:?})) > 1.0 - 1e-9 && (sign * d / normal.length() - {offset:?}).abs() < 1e-6\n        }})",
                     face.normal()[0],
@@ -307,22 +322,39 @@ pub fn emit(row: &CaseRow, dir: &Path) -> Result<(), String> {
                 .get(&feature)
                 .copied()
                 .ok_or_else(|| "edited feature was not applied".to_owned())?;
-            let faces = select_blend_faces(&topo, body.solid, &body.params, target, radius)
-                .map_err(|failure| format!("{failure:?}"))?;
-            let near = faces
+            // The band the qualifier resized first, found again on the loaded
+            // body among every face `replay_edit`'s selector matches.
+            let seed = select_blend_faces(&topo, body.solid, &body.params, target, radius)
+                .map_err(|failure| format!("{failure:?}"))?
                 .first()
-                .and_then(|&face| face_vertices(&topo, face).ok())
-                .and_then(|vertices| vertices.first().copied())
-                .and_then(|vertex| topo.vertex(vertex).ok().map(|v| v.point().0));
+                .map(|&face| face_signature(&topo, face))
+                .ok_or_else(|| "no blend face to resize".to_owned())?;
             let kind = match target {
                 Target::BossTopRim | Target::BossFootRing => "torus",
                 _ => "cylinder",
             };
+            let matches = replay_matches(&replay_topo, replay_solid, kind, radius)?;
+            let index = matches
+                .iter()
+                .position(|&face| face_signature(&replay_topo, face) == seed)
+                .ok_or_else(|| "resized band not found on the loaded body".to_owned())?;
+            pick = Some(index);
             let mut edit = json!({"op": "resize-blend", "face": {"type": kind, "radius": radius}, "value": value});
-            if faces.len() > 1
-                && let Some(near) = near
-            {
-                edit["near"] = json!(near);
+            if matches.len() > 1 {
+                // A vertex of this band and of no other matching face, so the
+                // nearest-vertex choice is unambiguous.
+                let others: std::collections::BTreeSet<[u64; 3]> = matches
+                    .iter()
+                    .filter(|&&face| face != matches[index])
+                    .flat_map(|&face| face_signature(&replay_topo, face))
+                    .collect();
+                let near = seed
+                    .iter()
+                    .find(|key| !others.contains(*key))
+                    .ok_or_else(|| {
+                        "resized band shares every vertex with another band".to_owned()
+                    })?;
+                edit["near"] = json!(near.map(f64::from_bits));
             }
             let predicate = if kind == "torus" {
                 format!(
@@ -376,6 +408,9 @@ pub fn emit(row: &CaseRow, dir: &Path) -> Result<(), String> {
             row.reason.as_deref().unwrap_or("-")
         )
     });
+    let pick_line = pick.map_or_else(String::new, |index| {
+        format!("    let face = faces[{index}];\n")
+    });
     let bind = if selector.contains("reversed") {
         "let (surface, reversed) = (data.surface(), data.is_reversed());"
     } else {
@@ -394,7 +429,7 @@ pub fn emit(row: &CaseRow, dir: &Path) -> Result<(), String> {
     }
     let _ = writeln!(
         test,
-        "//! ```\n//!\n//! Copy `body.arena` to `crates/io/tests/data/{name}.arena` and this file to\n//! `crates/io/tests/{name}.rs`.\n\n#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]\n\nuse remus_io::arena_io::deserialize_solid;\n{uses}use remus_operations::measure::solid_volume;\nuse remus_operations::validate::validate_solid;\nuse remus_topology::Topology;\nuse remus_topology::explorer::solid_faces;\nuse remus_topology::face::FaceSurface;\n\n#[test]\n#[ignore = \"open: {}\"]\nfn {name}() {{\n    let mut topo = Topology::new();\n    let solid =\n        deserialize_solid(include_bytes!(\"data/{name}.arena\"), &mut topo).unwrap();\n    let face = solid_faces(&topo, solid)\n        .unwrap()\n        .into_iter()\n        .find(|&face| {{\n            let data = topo.face(face).unwrap();\n            {bind}\n            {selector}\n        }})\n        .expect(\"edited face\");\n    let edited = {call}\n        .unwrap_or_else(|error| panic!(\"refused: {{error}}\"));\n    assert_eq!(validate_solid(&topo, edited).unwrap().error_count(), 0);\n    let volume = solid_volume(&topo, edited, 0.01).unwrap();",
+        "//! ```\n//!\n//! Copy `body.arena` to `crates/io/tests/data/{name}.arena` and this file to\n//! `crates/io/tests/{name}.rs`.\n\n#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]\n\nuse remus_io::arena_io::deserialize_solid;\n{uses}use remus_operations::measure::solid_volume;\nuse remus_operations::validate::validate_solid;\nuse remus_topology::Topology;\nuse remus_topology::explorer::solid_faces;\nuse remus_topology::face::FaceSurface;\n\n#[test]\n#[ignore = \"open: {}\"]\nfn {name}() {{\n    let mut topo = Topology::new();\n    let solid =\n        deserialize_solid(include_bytes!(\"data/{name}.arena\"), &mut topo).unwrap();\n    let faces: Vec<_> = solid_faces(&topo, solid)\n        .unwrap()\n        .into_iter()\n        .filter(|&face| {{\n            let data = topo.face(face).unwrap();\n            {bind}\n            {selector}\n        }})\n        .collect();\n    assert!(!faces.is_empty(), \"edited face\");\n{pick_line}    let edited = {call}\n        .unwrap_or_else(|error| panic!(\"refused: {{error}}\"));\n    assert_eq!(validate_solid(&topo, edited).unwrap().error_count(), 0);\n    let volume = solid_volume(&topo, edited, 0.01).unwrap();",
         class.replace('"', "'")
     );
     match twin_volume {
@@ -410,6 +445,50 @@ pub fn emit(row: &CaseRow, dir: &Path) -> Result<(), String> {
     }
     write("repro_test.rs", test.as_bytes())?;
     Ok(())
+}
+
+/// A face's vertex positions, bit for bit and sorted: the same face on an
+/// arena and on its serialized copy.
+fn face_signature(topo: &Topology, face: FaceId) -> Vec<[u64; 3]> {
+    let mut keys: Vec<[u64; 3]> = face_vertices(topo, face)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|vertex| topo.vertex(vertex).ok())
+        .map(|vertex| vertex.point().0.map(f64::to_bits))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+/// The faces `replay_edit`'s cylinder or torus selector matches.
+fn replay_matches(
+    topo: &Topology,
+    solid: SolidId,
+    kind: &str,
+    radius: f64,
+) -> Result<Vec<FaceId>, String> {
+    let tolerance = Tolerance::new();
+    let mut matches = Vec::new();
+    for face in solid_faces(topo, solid).map_err(|error| error.to_string())? {
+        let surface = topo
+            .face(face)
+            .map_err(|error| error.to_string())?
+            .surface();
+        let hit = match (kind, surface) {
+            ("torus", FaceSurface::Torus(torus)) => {
+                tolerance.approx_eq(radius, torus.minor_radius())
+            }
+            ("cylinder", FaceSurface::Cylinder(cylinder)) => {
+                tolerance.approx_eq(radius, cylinder.radius())
+            }
+            _ => false,
+        };
+        if hit {
+            matches.push(face);
+        }
+    }
+    Ok(matches)
 }
 
 #[cfg(test)]
