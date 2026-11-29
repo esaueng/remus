@@ -11009,16 +11009,34 @@ fn placement_slots<'a>(attrs: &'a str, is_complex: bool, leaf: &str) -> Vec<Attr
 /// — `REPRESENTATION_ITEM('PLACEMENT(#99)')` names a leaf that is not there.
 /// Quoted strings inside the group are skipped too, so an apostrophe or a
 /// paren in a `name` cannot unbalance the scan.
+///
+/// Only the instance's own partial entities count: a leaf is a name at
+/// nesting depth zero, so `!VENDOR( MANIFOLD_SOLID_BREP(#1) )` has no
+/// `MANIFOLD_SOLID_BREP` leaf. `!` belongs to the name (ISO 10303-21 user
+/// keywords are `!NAME`), so `!MANIFOLD_SOLID_BREP` is not the standard
+/// entity either. Whitespace may sit between a name and its `(`.
+///
+/// The scan is one forward pass over `text` and stops at the first `)` that
+/// closes the instance: a group that never closes ends the search rather
+/// than restarting it at the next candidate name, so hostile input cannot
+/// make it quadratic.
 fn complex_leaf_params<'a>(text: &'a str, leaf: &str) -> Option<&'a str> {
     let bytes = text.as_bytes();
     let leaf_bytes = leaf.as_bytes();
     let mut in_string = false;
+    let mut depth = 0usize;
+    // The identifier most recently seen at depth zero, as a byte range, kept
+    // across whitespace so `NAME (` still names its group.
+    let mut name: Option<(usize, usize)> = None;
+    // The byte after the `(` of the matching leaf, once found.
+    let mut open: Option<usize> = None;
     let mut i = 0usize;
 
     while i < bytes.len() {
+        let byte = bytes[i];
         if in_string {
             // Two quotes in a row are STEP's escape for one apostrophe.
-            if bytes[i] == b'\'' {
+            if byte == b'\'' {
                 if bytes.get(i + 1) == Some(&b'\'') {
                     i += 2;
                     continue;
@@ -11028,69 +11046,49 @@ fn complex_leaf_params<'a>(text: &'a str, leaf: &str) -> Option<&'a str> {
             i += 1;
             continue;
         }
-        if bytes[i] == b'\'' {
-            in_string = true;
-            i += 1;
-            continue;
-        }
-        // A preceding identifier byte means this is the tail of a longer type
-        // name; a following one means it is the head of one, and is caught by
-        // requiring `(` next.
-        if !bytes[i..].starts_with(leaf_bytes) || (i > 0 && is_step_identifier_byte(bytes[i - 1])) {
-            i += 1;
-            continue;
-        }
-
-        // `leaf` is ASCII, so matching it byte-wise lands on a char boundary.
-        let after = i + leaf_bytes.len();
-        if let Some(open) = text[after..]
-            .find(|c: char| !c.is_whitespace())
-            .map(|offset| after + offset)
-            && bytes[open] == b'('
-            && let Some(close) = balanced_close(text, open)
-        {
-            return Some(&text[open + 1..close]);
-        }
-        i = after;
-    }
-    None
-}
-
-/// Whether `byte` can occur inside a STEP entity type name.
-const fn is_step_identifier_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-/// The index of the `)` closing the group that opens at `open`, or `None`
-/// when the text runs out first.
-fn balanced_close(text: &str, open: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut i = open;
-    while i < bytes.len() {
-        match bytes[i] {
-            // Two quotes in a row are STEP's escape for one apostrophe.
-            b'\'' if in_string => {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    i += 1;
-                } else {
-                    in_string = false;
-                }
+        match byte {
+            b'\'' => {
+                in_string = true;
+                name = None;
             }
-            b'\'' => in_string = true,
-            b'(' if !in_string => depth += 1,
-            b')' if !in_string => {
+            b'(' => {
+                if depth == 0 && name.is_some_and(|(start, end)| &bytes[start..end] == leaf_bytes) {
+                    open = Some(i + 1);
+                }
+                name = None;
+                depth += 1;
+            }
+            b')' => {
+                // A `)` at depth zero closes the instance itself.
                 depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(i);
+                if depth == 0
+                    && let Some(start) = open
+                {
+                    #[cfg(test)]
+                    tests::record_leaf_scan_bytes(i + 1);
+                    return Some(&text[start..i]);
                 }
             }
-            _ => {}
+            _ if depth == 0 && is_step_identifier_byte(byte) => {
+                name = Some(match name {
+                    Some((start, end)) if end == i => (start, i + 1),
+                    _ => (i, i + 1),
+                });
+            }
+            _ if byte.is_ascii_whitespace() => {}
+            _ => name = None,
         }
         i += 1;
     }
+    #[cfg(test)]
+    tests::record_leaf_scan_bytes(bytes.len());
     None
+}
+
+/// Whether `byte` can occur inside a STEP entity type name, counting the
+/// `!` that opens a user-defined keyword.
+const fn is_step_identifier_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'!'
 }
 
 /// `candidate` with its component along `axis` removed and the remainder
@@ -13693,6 +13691,22 @@ mod tests {
 
     use super::*;
     use crate::step::writer;
+
+    thread_local! {
+        static LEAF_SCAN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Bytes [`complex_leaf_params`] walked, summed over the calls since the
+    /// last [`counted_leaf_scan`].
+    pub(super) fn record_leaf_scan_bytes(bytes: usize) {
+        LEAF_SCAN_BYTES.with(|count| count.set(count.get() + bytes));
+    }
+
+    fn counted_leaf_scan<'a>(text: &'a str, leaf: &str) -> (Option<&'a str>, usize) {
+        LEAF_SCAN_BYTES.with(|count| count.set(0));
+        let found = complex_leaf_params(text, leaf);
+        (found, LEAF_SCAN_BYTES.with(std::cell::Cell::get))
+    }
 
     #[test]
     fn part21_string_directives_decode_and_malformed_ones_stay_verbatim() {
@@ -17945,6 +17959,62 @@ mod tests {
                 "{weights}: {error}"
             );
         }
+    }
+
+    /// The leaf scan is one pass: its work grows with the record, not with
+    /// the record times its candidate names.
+    #[test]
+    fn complex_leaf_scan_work_is_linear_in_unclosed_groups() {
+        // Thousands of candidate leaves whose groups never close: each one
+        // used to restart a balanced scan over the rest of the record.
+        for (prefix, tail) in [("", ""), ("REPRESENTATION_ITEM ( '' ) ", " )")] {
+            let small = format!("{prefix}{}{tail}", "MANIFOLD_SOLID_BREP ( ".repeat(256));
+            let large = format!("{prefix}{}{tail}", "MANIFOLD_SOLID_BREP ( ".repeat(2048));
+            let (small_found, small_work) = counted_leaf_scan(&small, "MANIFOLD_SOLID_BREP");
+            let (large_found, large_work) = counted_leaf_scan(&large, "MANIFOLD_SOLID_BREP");
+            assert_eq!(small_found, None);
+            assert_eq!(large_found, None);
+            assert!(small_work > 0);
+            assert!(large_work <= large.len(), "{large_work} > {}", large.len());
+            assert!(
+                large_work <= 9 * small_work,
+                "8x input: {small_work} -> {large_work} scanned bytes"
+            );
+        }
+    }
+
+    /// Leaves are the instance's own partial entities: names at depth zero.
+    /// A `!` user keyword is a different name, and a name nested in another
+    /// leaf's parameters is not a leaf.
+    #[test]
+    fn complex_leaves_are_top_level_standard_names_only() {
+        for text in [
+            "!VENDOR_PACKET ( !MANIFOLD_SOLID_BREP ( #114 ) ) )",
+            "!VENDOR_PACKET(!MANIFOLD_SOLID_BREP(#114)))",
+            "!MANIFOLD_SOLID_BREP ( 'x', #114 ) REPRESENTATION_ITEM ( 'x' ) )",
+            "!VENDOR_PACKET ( MANIFOLD_SOLID_BREP ( 'x', #114 ) ) )",
+            "REPRESENTATION_ITEM ( 'x' ) ) MANIFOLD_SOLID_BREP ( 'x', #114 )",
+        ] {
+            assert_eq!(
+                find_exact_composite_component(text, "MANIFOLD_SOLID_BREP"),
+                None,
+                "{text}"
+            );
+        }
+        assert_eq!(
+            find_exact_composite_component(
+                "!VENDOR_PACKET ( #1 ) MANIFOLD_SOLID_BREP ( 'x', #114 ) )",
+                "MANIFOLD_SOLID_BREP"
+            ),
+            Some(" 'x', #114 ")
+        );
+        assert_eq!(
+            find_exact_composite_component(
+                "!VENDOR_PACKET ( #1 ) MANIFOLD_SOLID_BREP ( 'x', #114 ) )",
+                "!VENDOR_PACKET"
+            ),
+            Some(" #1 ")
+        );
     }
 
     /// Part 21 allows whitespace (and the line breaks long statements wrap

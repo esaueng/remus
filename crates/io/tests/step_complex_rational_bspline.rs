@@ -278,3 +278,49 @@ fn compact_and_spaced_spellings_read_the_same_geometry() {
         assert_eq!(a.control_points(), b.control_points());
     }
 }
+
+/// Insert extra records just before the end of the fixture's data section.
+fn with_records(text: &str, records: &str) -> String {
+    let end = text
+        .rfind("ENDSEC;")
+        .expect("the fixture has a data section");
+    format!("{}{records}\n{}", &text[..end], &text[end..])
+}
+
+/// A user-defined entity (`!NAME`, ISO 10303-21 §6.3) is not a standard
+/// one, and a partial entity nested inside another partial entity's
+/// parameters is not a component of the complex instance. Neither
+/// `!MANIFOLD_SOLID_BREP` nor a nested `MANIFOLD_SOLID_BREP` makes the
+/// record a solid root, in either spelling.
+#[test]
+fn user_defined_and_nested_components_are_not_solid_roots() {
+    for base in [FIXTURE.to_string(), compact_spelling(FIXTURE)] {
+        for record in [
+            "#10001=( !VENDOR_PACKET ( !MANIFOLD_SOLID_BREP ( #114 ) ) );",
+            "#10001=(!VENDOR_PACKET(!MANIFOLD_SOLID_BREP(#114)));",
+            "#10001=( !MANIFOLD_SOLID_BREP ( 'x', #114 ) REPRESENTATION_ITEM ( 'x' ) );",
+            "#10001=( !VENDOR_PACKET ( MANIFOLD_SOLID_BREP ( 'x', #114 ) ) );",
+        ] {
+            let text = with_records(&base, record);
+            let mut topo = Topology::new();
+            let solids =
+                read_step(&text, &mut topo).unwrap_or_else(|error| panic!("{record}: {error}"));
+            assert_eq!(solids.len(), 1, "{record}: only #115 is a solid root");
+        }
+    }
+}
+
+/// An unreferenced malformed complex record whose groups never close, with
+/// thousands of would-be components, leaves the import's answer unchanged.
+/// (Its scan cost is pinned by the reader's linear-work unit test.)
+#[test]
+fn unclosed_component_groups_leave_the_import_unchanged() {
+    let hostile = format!(
+        "#10002=( REPRESENTATION_ITEM ( '' ) {} );",
+        "MANIFOLD_SOLID_BREP ( ".repeat(4096)
+    );
+    let text = with_records(&compact_spelling(FIXTURE), &hostile);
+    let mut topo = Topology::new();
+    let solids = read_step(&text, &mut topo).unwrap();
+    assert_eq!(solids.len(), 1);
+}
