@@ -430,7 +430,10 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
     // one: radially, or along its plane. Radial strips at different angles
     // never meet, but strips along planes off the axis can cross inside the
     // old wall as it shrinks (two thin attachments at right angles), where
-    // no source face or edge stands for the checks below to find.
+    // no source face or edge stands for the checks below to find. Strips
+    // whose heights only touch meet there too (one attachment's top on the
+    // other's bottom); only the pieces of one support's own side, stacked
+    // along it, may share their ends.
     let mut strips = Vec::with_capacity(sides.len());
     for &(start, end, support) in &sides {
         let from = [start[0], start[1]];
@@ -475,7 +478,8 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
         for second in &strips[index + 1..] {
             let shared_height = first.3.min(second.3) - first.2.max(second.2);
             if (first.4 || second.4)
-                && shared_height > tolerance.linear
+                && first.5 != second.5
+                && shared_height >= -tolerance.linear
                 && segment_distance(first.0, first.1, second.0, second.1) <= tolerance.linear
             {
                 return Err(contact(
