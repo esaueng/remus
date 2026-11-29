@@ -88,9 +88,13 @@ fn rail_points_of_an_uneven_band_project_onto_it() {
 }
 
 #[test]
-fn points_off_an_uneven_band_reach_their_foot() {
+fn points_off_an_uneven_band_get_no_false_foot() {
+    // Off the surface the retry cannot reach the point, so it never answers:
+    // plain Newton's results stand, its failures stay failures for the
+    // caller's reseed, and no answer is a least distance in another basin.
     let surface = uneven_band();
     let h = 0.05;
+    let mut failed = 0;
     for i in 1..400 {
         let v = f64::from(i) / 400.0;
         for u in [0.25, 0.5, 0.75] {
@@ -98,17 +102,25 @@ fn points_off_an_uneven_band_reach_their_foot() {
             // the foot is (u, v), at distance `h`.
             let foot = surface.evaluate(u, v);
             let n = surface.normal(u, v).unwrap();
-            for (point, side) in [(foot + n * h, "plus"), (foot - n * h, "minus")] {
-                let found = project_point_to_surface(&surface, point, 1e-9)
-                    .unwrap_or_else(|e| panic!("({u}, {v}) {side}: {e:?}"));
-                assert!(
-                    (found.distance - h).abs() < 1e-7,
-                    "({u}, {v}) {side}: distance {}",
-                    found.distance
-                );
+            for point in [foot + n * h, foot - n * h] {
+                let seed = surface.seed_grid().nearest(point);
+                let plain = refine_from(&surface, point, 1e-9, seed, MAX_ITERATIONS);
+                let found = project_point_to_surface(&surface, point, 1e-9);
+                match (&plain, &found) {
+                    (Ok(plain), Ok(found)) => assert_eq!(
+                        (found.u.to_bits(), found.v.to_bits()),
+                        (plain.u.to_bits(), plain.v.to_bits())
+                    ),
+                    (Err(plain), Err(found)) => {
+                        assert_eq!(format!("{found:?}"), format!("{plain:?}"), "({u}, {v})");
+                        failed += 1;
+                    }
+                    _ => panic!("({u}, {v}): {plain:?} became {found:?}"),
+                }
             }
         }
     }
+    assert!(failed > 500, "plain Newton failed on only {failed} points");
 }
 
 #[test]
@@ -144,4 +156,101 @@ fn converged_projections_are_unchanged_bit_for_bit() {
         compared > 1000,
         "only {compared} converged projections compared"
     );
+}
+
+/// A bilinear-in-`u`, piecewise-linear-in-`v` patch `S(u, v) = rail(v) +
+/// u·offset` on `[0, 1]²`, unit weights, with the rail's control points at
+/// the given parameters (degree one along `v`, so the parameters are the
+/// knots).
+fn ruled_patch(params: &[f64], rail: &[(f64, f64)], offset: Vec3) -> NurbsSurface {
+    let mut knots_v = vec![params[0]];
+    knots_v.extend_from_slice(params);
+    knots_v.push(params[params.len() - 1]);
+    let row = |shift: Vec3| {
+        rail.iter()
+            .map(|&(x, y)| Point3::new(x, y, 0.0) + shift)
+            .collect::<Vec<_>>()
+    };
+    NurbsSurface::new(
+        1,
+        1,
+        vec![0.0, 0.0, 1.0, 1.0],
+        knots_v,
+        vec![row(Vec3::new(0.0, 0.0, 0.0)), row(offset)],
+        vec![vec![1.0; rail.len()]; 2],
+    )
+    .unwrap()
+}
+
+/// A failed projection must stay a failure, or reach the point: a caller's
+/// own fallback runs only on `Err`.
+fn assert_no_false_success(surface: &NurbsSurface, point: Point3, foot: (f64, f64)) {
+    let tolerance = 1e-6;
+    let seed = surface.seed_grid().nearest(point);
+    assert!(
+        refine_from(surface, point, tolerance, seed, MAX_ITERATIONS).is_err(),
+        "the witness no longer makes plain Newton cycle"
+    );
+    let at_foot = surface.evaluate(foot.0, foot.1);
+    assert!((at_foot - point).length() < 1e-8, "the witness's foot");
+    match project_point_to_surface(surface, point, tolerance) {
+        Ok(found) => assert!(
+            found.distance < tolerance
+                && (surface.evaluate(found.u, found.v) - point).length() < tolerance,
+            "Ok at ({}, {}) with distance {}",
+            found.u,
+            found.v,
+            found.distance
+        ),
+        Err(error) => assert!(
+            matches!(error, MathError::ConvergenceFailure { .. }),
+            "{error:?}"
+        ),
+    }
+}
+
+/// Review witness: plain Newton cycles between (0, 0.125) and (0, 0.875);
+/// clamping took the retry step's `u` component away, the rest of the step
+/// rose, and the retry stopped at (0, 0.125) 1.002 off and called it a foot,
+/// though decreasing `v` along the same edge descends. Holding `u` on its
+/// edge, the descent reaches (0, 0.075) at distance 1: a least distance on
+/// that edge, but not the foot, (0, 0.5625), so the call must still fail.
+#[test]
+fn a_stalled_search_on_a_clamped_edge_is_not_a_foot() {
+    let surface = ruled_patch(
+        &[0.0, 0.25, 0.5, 0.5625, 0.625, 0.75, 1.0],
+        &[
+            (-0.09375, 0.0),
+            (0.21875, 0.0),
+            (0.875, 0.0),
+            (0.0, -1.0),
+            (1.390_625, 0.0),
+            (1.78125, 0.0),
+            (2.09375, 0.0),
+        ],
+        Vec3::new(1.0, 1.0, 0.0),
+    );
+    assert_no_false_success(&surface, Point3::new(0.0, -1.0, 0.0), (0.0, 0.5625));
+}
+
+/// Review witness: plain Newton cycles between (0.5, 0.125) and
+/// (0.5, 0.875); the retry crossed a knot into a span 2⁻²⁴ wide on a step
+/// the pre-crossing partial sized at 8.9e-8 while the surface moved 0.875,
+/// and returned the far side 0.125 off as a foot. The span-aligned grid,
+/// the fallback callers run on a failure, reaches it.
+#[test]
+fn a_step_across_a_knot_is_not_trusted_as_negligible() {
+    let h = 2.0_f64.powi(-24);
+    let surface = ruled_patch(
+        &[0.0, 0.125 + h, 0.125 + 2.0 * h, 0.75, 1.0],
+        &[(-0.125, 0.0), (h, 0.0), (1.75, 0.0), (2.0, 0.0), (2.5, 0.0)],
+        Vec3::new(0.0, 1.0, 0.0),
+    );
+    let point = Point3::new(0.75, 0.5, 0.0);
+    // x runs from h to 1.75 across the narrow span: 0.75 lies 0.75 − h along.
+    let foot_v = (0.125 + h) + h * (0.75 - h) / (1.75 - h);
+    assert_no_false_success(&surface, point, (0.5, foot_v));
+    let spans = SurfaceSeedGrid::for_surface_spans(&surface);
+    let found = project_point_to_surface_with_grid(&surface, point, 1e-6, &spans).unwrap();
+    assert!(found.distance < 1e-6, "span grid: {}", found.distance);
 }

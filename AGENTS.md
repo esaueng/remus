@@ -171,7 +171,7 @@ Quick reference — find the right file for any task:
 | Bit-identity oracle for the cached-basis LSPIA loop against the verbatim old loop (tests) | `nurbs/fitting/lspia_oracle_tests.rs` |
 | Bit-identity oracle for surface LSPIA's best-iterate result against every iterate of the verbatim old loop (tests) | `nurbs/surface_fitting/lspia_oracle_tests.rs` |
 | Point projection onto curves | `nurbs/projection.rs` |
-| Surface projection on a band whose parameter speed jumps between knot spans (a walked blend band): rail points and off-band feet where undamped Newton cycles, reached by the backtracking descent fallback; converged projections unchanged bit for bit (tests) | `nurbs/projection/descent_tests.rs` |
+| Surface projection on a band whose parameter speed jumps between knot spans (a walked blend band): rail points where undamped Newton cycles reached by the descent retry, which answers only on reaching the point (off-band points and the review witnesses, a stall on a clamped edge and a step across a 2⁻²⁴ span, stay failures for the caller's reseed); converged projections unchanged bit for bit (tests) | `nurbs/projection/descent_tests.rs` |
 | Self-intersection detection | `nurbs/self_intersection.rs` |
 | 3D curves (Line, Circle, Ellipse, Parabola, Hyperbola) | `curves.rs` |
 | 2D curves (Line2D, Circle2D, Ellipse2D) | `curves2d.rs` |

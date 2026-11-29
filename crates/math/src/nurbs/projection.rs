@@ -566,7 +566,9 @@ pub fn project_point_to_surface_seeded(
 /// fails to converge, [`descend_from`] from the same seed.
 ///
 /// Only the failure path changes: a projection plain Newton settles keeps its
-/// result bit for bit.
+/// result bit for bit. Where the descent does not reach the point either, the
+/// call fails with plain Newton's own error, so every caller's fallback for a
+/// failed projection (a span-aligned reseed, a mesh reading) still runs.
 fn refine_or_descend_from(
     surface: &NurbsSurface,
     point: Point3,
@@ -574,15 +576,17 @@ fn refine_or_descend_from(
     seed: (f64, f64),
 ) -> Result<SurfaceProjection, MathError> {
     match refine_from(surface, point, tolerance, seed, MAX_ITERATIONS) {
-        Err(MathError::ConvergenceFailure { .. }) => {
-            descend_from(surface, point, tolerance, seed, MAX_ITERATIONS)
+        Err(error @ MathError::ConvergenceFailure { .. }) => {
+            descend_from(surface, point, tolerance, seed, MAX_ITERATIONS).ok_or(error)
         }
         settled => settled,
     }
 }
 
-/// Gauss–Newton from `seed` with a backtracking line search: each step is
-/// halved until it brings the surface strictly closer to `point`.
+/// Projected Gauss–Newton from `seed` with a backtracking line search, for
+/// projections plain Newton fails to converge on. Succeeds only on reaching
+/// the point itself — the surface within `tolerance` of it, read afresh at
+/// the final parameters — and is `None` otherwise.
 ///
 /// The undamped iteration of [`surface_newton_refine`] linearises the surface
 /// at its current iterate and takes the whole step. Where the parameter speed
@@ -590,14 +594,20 @@ fn refine_or_descend_from(
 /// rail, its stations unevenly spaced — that step, sized by one span's
 /// partial, lands spans past the foot, and the next one lands as far back: a
 /// point lying on the band's rail was read as a cycle of three iterates
-/// 5e-3 to 0.12 away, never converging. Requiring descent makes every
-/// iterate closer than the last, so the walk cannot cycle.
+/// 5e-3 to 0.12 away, never converging.
 ///
-/// The exits match the undamped iteration's — coincidence, perpendicularity,
-/// a negligible step — plus one: a step that no halving makes descend, which
-/// leaves the iterate at a least distance along its direction (a foot to
-/// rounding, a foot clamped onto the domain's edge, a crease at a knot).
-/// Every exit reports the distance where the iterate is.
+/// Here a step is halved until the surface comes no farther from `point`,
+/// to within the evaluation's rounding at its coordinates. A parameter on a
+/// clamped domain edge whose step would leave the domain is held there and
+/// the other solved alone, so clamping never turns the step away from
+/// descent.
+///
+/// Why coincidence and nothing weaker: a descent from a seed in the wrong
+/// basin settles on a least distance that is not the foot — perpendicular,
+/// or held by a domain edge — and reporting it would replace the failure a
+/// caller reseeds on with a wrong answer. On a strip swept many turns, 184
+/// of 2005 points lying on it did exactly that. A point within `tolerance`
+/// of the surface is its own foot, whatever basin the walk came through.
 #[allow(clippy::many_single_char_names)]
 fn descend_from(
     surface: &NurbsSurface,
@@ -605,43 +615,36 @@ fn descend_from(
     tolerance: f64,
     seed: (f64, f64),
     max_iterations: usize,
-) -> Result<SurfaceProjection, MathError> {
+) -> Option<SurfaceProjection> {
     /// Halvings of a step before it counts as unable to descend.
     const MAX_HALVINGS: usize = 40;
     let (u_min, u_max, v_min, v_max) = surface_domain(surface);
-    let (closed_u, closed_v) = (surface.is_periodic_u(), surface.is_periodic_v());
+    let closed = (surface.is_periodic_u(), surface.is_periodic_v());
     let mut u = seed.0.clamp(u_min, u_max);
     let mut v = seed.1.clamp(v_min, v_max);
     let mut scratch = DerivativeScratch::new();
-    for _ in 0..max_iterations {
+    // The last pass only reads the final iterate.
+    for pass in 0..=max_iterations {
         let (position, deriv_u, deriv_v) = scratch.point_and_partials_from(surface, u, v);
         let s_pt = Point3::new(position.x(), position.y(), position.z());
         let r = s_pt - point;
         let dist = r.length();
-        let found = SurfaceProjection {
-            u,
-            v,
-            point: s_pt,
-            distance: dist,
-        };
         if dist < tolerance {
-            return Ok(found);
+            return Some(SurfaceProjection {
+                u,
+                v,
+                point: s_pt,
+                distance: dist,
+            });
         }
-        let du_len = deriv_u.length();
-        let dv_len = deriv_v.length();
-        let dot_du_r = deriv_u.dot(r);
-        let dot_dv_r = deriv_v.dot(r);
-        if du_len > 0.0
-            && dv_len > 0.0
-            && dot_du_r.abs() / (du_len * dist) < tolerance
-            && dot_dv_r.abs() / (dv_len * dist) < tolerance
-        {
-            return Ok(found);
+        if pass == max_iterations {
+            break;
         }
-        // The undamped iteration's regularised normal equations.
+        let (g_u, g_v) = (deriv_u.dot(r), deriv_v.dot(r));
         let j00 = deriv_u.dot(deriv_u);
         let j01 = deriv_u.dot(deriv_v);
         let j11 = deriv_v.dot(deriv_v);
+        // The undamped iteration's regularised normal equations.
         let lambda = if j00.fma(j11, -(j01 * j01)).abs() < (j00 + j11).max(1e-30) * 1e-12 {
             (j00 + j11).max(1e-10) * 1e-4
         } else {
@@ -650,46 +653,48 @@ fn descend_from(
         let (a, c) = (j00 + lambda, j11 + lambda);
         let det = a.fma(c, -(j01 * j01));
         if det.is_nan() || det.abs() < 1e-30 {
-            return Err(MathError::ConvergenceFailure {
-                iterations: max_iterations,
-            });
+            return None;
         }
-        let delta_u = (-dot_du_r).fma(c, dot_dv_r * j01) / det;
-        let delta_v = a.fma(-dot_dv_r, j01 * dot_du_r) / det;
+        let mut delta_u = (-g_u).fma(c, g_v * j01) / det;
+        let mut delta_v = a.fma(-g_v, j01 * g_u) / det;
+        // Hold a parameter on its clamped edge when the step would leave the
+        // domain there, and solve for the other alone.
+        let leaves = |t: f64, delta: f64, lo: f64, hi: f64, closed: bool| {
+            !closed && ((t <= lo && delta < 0.0) || (t >= hi && delta > 0.0))
+        };
+        match (
+            leaves(u, delta_u, u_min, u_max, closed.0),
+            leaves(v, delta_v, v_min, v_max, closed.1),
+        ) {
+            (true, true) => return None,
+            (true, false) if c > 0.0 => (delta_u, delta_v) = (0.0, -g_v / c),
+            (false, true) if a > 0.0 => (delta_u, delta_v) = (-g_u / a, 0.0),
+            (true, false) | (false, true) => return None,
+            (false, false) => {}
+        }
+        // Distances within the evaluation's rounding of each other are a
+        // tie: near the point a step moves the distance by less than the
+        // surface's evaluation error at these coordinates, and refusing a tie
+        // would stop the walk short of it. Candidates are read on the same
+        // evaluator as `dist`.
+        let magnitude = point.x().abs().max(point.y().abs()).max(point.z().abs()) + dist;
+        let ceiling = (64.0 * f64::EPSILON).mul_add(magnitude, dist);
         let mut scale = 1.0;
         let mut accepted = None;
         for _ in 0..MAX_HALVINGS {
-            let u_new = advance_parameter(u, delta_u * scale, u_min, u_max, closed_u);
-            let v_new = advance_parameter(v, delta_v * scale, v_min, v_max, closed_v);
-            let candidate = surface.evaluate(u_new, v_new);
-            if (candidate - point).length() < dist {
-                accepted = Some((u_new, v_new, candidate));
+            let u_new = advance_parameter(u, delta_u * scale, u_min, u_max, closed.0);
+            let v_new = advance_parameter(v, delta_v * scale, v_min, v_max, closed.1);
+            let (candidate, _, _) = scratch.point_and_partials_from(surface, u_new, v_new);
+            let candidate = Point3::new(candidate.x(), candidate.y(), candidate.z());
+            if (candidate - point).length() <= ceiling {
+                accepted = Some((u_new, v_new));
                 break;
             }
             scale *= 0.5;
         }
-        // No halving descends: the iterate is a least distance along the
-        // step's direction to rounding — a foot, a foot clamped onto the
-        // domain's edge, or a crease at a knot — and `distance` is measured
-        // where it is.
-        let Some((u_new, v_new, candidate)) = accepted else {
-            return Ok(found);
-        };
-        let step = (deriv_u * (u_new - u) + deriv_v * (v_new - v)).length();
-        u = u_new;
-        v = v_new;
-        if step < tolerance {
-            return Ok(SurfaceProjection {
-                u,
-                v,
-                point: candidate,
-                distance: (candidate - point).length(),
-            });
-        }
+        (u, v) = accepted?;
     }
-    Err(MathError::ConvergenceFailure {
-        iterations: max_iterations,
-    })
+    None
 }
 
 /// Newton-refine from `seed` — clamped into the knot domain — and package the
