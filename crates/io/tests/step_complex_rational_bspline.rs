@@ -324,3 +324,56 @@ fn unclosed_component_groups_leave_the_import_unchanged() {
     let solids = read_step(&text, &mut topo).unwrap();
     assert_eq!(solids.len(), 1);
 }
+
+/// Part 21 readers ignore line breaks and other control characters outside
+/// strings. A `!` followed by a line break still prefixes its name, so
+/// `!<LF>MANIFOLD_SOLID_BREP` is a user keyword, not a solid root.
+#[test]
+fn a_line_break_does_not_detach_a_user_keyword_prefix() {
+    for base in [FIXTURE.to_string(), compact_spelling(FIXTURE)] {
+        for record in [
+            "#10001=( !\nMANIFOLD_SOLID_BREP ( #114 ) );",
+            "#10001=(!\r\nMANIFOLD_SOLID_BREP(#114));",
+            "#10001=( !\x0BMANIFOLD_SOLID_BREP ( 'x', #114 ) REPRESENTATION_ITEM ( 'x' ) );",
+        ] {
+            let text = with_records(&base, record);
+            let mut topo = Topology::new();
+            let solids =
+                read_step(&text, &mut topo).unwrap_or_else(|error| panic!("{record:?}: {error}"));
+            assert_eq!(solids.len(), 1, "{record:?}: only #115 is a solid root");
+        }
+    }
+}
+
+/// A vertical tab, form feed or other ignored control character between a
+/// partial entity's name and its `(` leaves the component readable, with
+/// its weights.
+#[test]
+fn ignored_control_characters_before_the_paren_keep_components_readable() {
+    for separator in ["\x0B", "\x0C", "\x01", "\r\n"] {
+        let spaced = FIXTURE
+            .replace("B_SPLINE_CURVE (", &format!("B_SPLINE_CURVE{separator}("))
+            .replace(
+                "RATIONAL_B_SPLINE_SURFACE (",
+                &format!("RATIONAL_B_SPLINE_SURFACE{separator}("),
+            );
+        let compact = compact_spelling(FIXTURE)
+            .replace("B_SPLINE_CURVE(", &format!("B_SPLINE_CURVE{separator}("))
+            .replace(
+                "RATIONAL_B_SPLINE_SURFACE(",
+                &format!("RATIONAL_B_SPLINE_SURFACE{separator}("),
+            );
+        for text in [spaced, compact] {
+            assert!(text.contains(&format!("B_SPLINE_CURVE{separator}(")));
+            let (topo, solid) = import(&text);
+            let arcs = nurbs_edges(&topo, solid);
+            assert_eq!(arcs.len(), 2, "{separator:?}");
+            for arc in &arcs {
+                assert_weights(arc.weights(), "arc");
+            }
+            for row in nurbs_wall(&topo, solid).weights() {
+                assert_weights(row, "wall row");
+            }
+        }
+    }
+}

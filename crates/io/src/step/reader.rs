@@ -11016,6 +11016,13 @@ fn placement_slots<'a>(attrs: &'a str, is_complex: bool, leaf: &str) -> Vec<Attr
 /// keywords are `!NAME`), so `!MANIFOLD_SOLID_BREP` is not the standard
 /// entity either. Whitespace may sit between a name and its `(`.
 ///
+/// Outside strings, the characters Part 21 tells readers to ignore — CR, LF
+/// and every other control character — are insignificant even inside a
+/// name: `B_SPLINE_CURVE\x0B(` names its group and `!\nNAME` is `!NAME`.
+/// A `!` separated from its name by spaces (or a comment, which statement
+/// normalization turns into a space) still prefixes that name, so a user
+/// keyword can never pass for the standard entity it spells.
+///
 /// The scan is one forward pass over `text` and stops at the first `)` that
 /// closes the instance: a group that never closes ends the search rather
 /// than restarting it at the next candidate name, so hostile input cannot
@@ -11025,9 +11032,14 @@ fn complex_leaf_params<'a>(text: &'a str, leaf: &str) -> Option<&'a str> {
     let leaf_bytes = leaf.as_bytes();
     let mut in_string = false;
     let mut depth = 0usize;
-    // The identifier most recently seen at depth zero, as a byte range, kept
-    // across whitespace so `NAME (` still names its group.
+    // The identifier most recently seen at depth zero, as a byte range that
+    // may contain ignored control characters, kept across spaces so `NAME (`
+    // still names its group.
     let mut name: Option<(usize, usize)> = None;
+    // Whether a space has come since the last byte of `name`.
+    let mut spaced = false;
+    // Whether `name` is a lone `!`, still waiting for the name it prefixes.
+    let mut bare_bang = false;
     // The byte after the `(` of the matching leaf, once found.
     let mut open: Option<usize> = None;
     let mut i = 0usize;
@@ -11046,13 +11058,24 @@ fn complex_leaf_params<'a>(text: &'a str, leaf: &str) -> Option<&'a str> {
             i += 1;
             continue;
         }
+        if is_step_ignored_byte(byte) {
+            i += 1;
+            continue;
+        }
         match byte {
             b'\'' => {
                 in_string = true;
                 name = None;
             }
             b'(' => {
-                if depth == 0 && name.is_some_and(|(start, end)| &bytes[start..end] == leaf_bytes) {
+                if depth == 0
+                    && name.is_some_and(|(start, end)| {
+                        bytes[start..end]
+                            .iter()
+                            .filter(|&&b| !is_step_ignored_byte(b) && b != b' ')
+                            .eq(leaf_bytes)
+                    })
+                {
                     open = Some(i + 1);
                 }
                 name = None;
@@ -11071,11 +11094,20 @@ fn complex_leaf_params<'a>(text: &'a str, leaf: &str) -> Option<&'a str> {
             }
             _ if depth == 0 && is_step_identifier_byte(byte) => {
                 name = Some(match name {
-                    Some((start, end)) if end == i => (start, i + 1),
-                    _ => (i, i + 1),
+                    // Contiguous up to ignored characters, or a bare `!`
+                    // whose name follows a space.
+                    Some((start, _)) if !spaced || bare_bang => {
+                        bare_bang = false;
+                        (start, i + 1)
+                    }
+                    _ => {
+                        bare_bang = byte == b'!';
+                        (i, i + 1)
+                    }
                 });
+                spaced = false;
             }
-            _ if byte.is_ascii_whitespace() => {}
+            b' ' => spaced = true,
             _ => name = None,
         }
         i += 1;
@@ -11083,6 +11115,12 @@ fn complex_leaf_params<'a>(text: &'a str, leaf: &str) -> Option<&'a str> {
     #[cfg(test)]
     tests::record_leaf_scan_bytes(bytes.len());
     None
+}
+
+/// A character ISO 10303-21 readers ignore outside string literals: CR, LF
+/// and the other control characters (and DEL).
+const fn is_step_ignored_byte(byte: u8) -> bool {
+    byte < 0x20 || byte == 0x7F
 }
 
 /// Whether `byte` can occur inside a STEP entity type name, counting the
@@ -18015,6 +18053,44 @@ mod tests {
             ),
             Some(" #1 ")
         );
+    }
+
+    /// Characters Part 21 readers ignore outside strings — line breaks and
+    /// the other control characters — never split a name or detach `!`
+    /// from it, and a `!` keeps its name across spaces and comments.
+    #[test]
+    fn ignored_characters_neither_split_names_nor_detach_user_prefixes() {
+        for text in [
+            "!\nMANIFOLD_SOLID_BREP ( #114 ) )",
+            "!\r\nMANIFOLD_SOLID_BREP(#114))",
+            "!\x0BMANIFOLD_SOLID_BREP(#114))",
+            "! MANIFOLD_SOLID_BREP ( #114 ) )",
+            "!  \n MANIFOLD_SOLID_BREP ( #114 ) )",
+        ] {
+            assert_eq!(
+                find_exact_composite_component(text, "MANIFOLD_SOLID_BREP"),
+                None,
+                "{text:?}"
+            );
+            assert!(
+                find_exact_composite_component(text, "!MANIFOLD_SOLID_BREP").is_some(),
+                "{text:?} names the user keyword !MANIFOLD_SOLID_BREP"
+            );
+        }
+        for separator in ["\x0B", "\x0C", "\x01", "\x7F", "\r\n", " \t\x0B "] {
+            for text in [
+                format!(
+                    "B_SPLINE_CURVE{separator}( 2, ( #1 ) ) RATIONAL_B_SPLINE_CURVE ( ( 1. ) ) )"
+                ),
+                format!("B_SPLINE_\nCURVE{separator}(2,(#1)) RATIONAL_B_SPLINE_CURVE((1.)))"),
+            ] {
+                let found = find_exact_composite_component(&text, "B_SPLINE_CURVE");
+                assert!(
+                    found.is_some_and(|params| params.contains("#1")),
+                    "{text:?}: {found:?}"
+                );
+            }
+        }
     }
 
     /// Part 21 allows whitespace (and the line breaks long statements wrap
