@@ -1442,6 +1442,16 @@ fn solid_within_constraints(
 /// room to spare.
 const ROUNDING: f64 = 64.0 * f64::EPSILON;
 
+/// An absolute allowance for underflow, added to every rounding allowance.
+/// Below `1.5e-154` a square leaves the normal range and keeps only an
+/// absolute accuracy of `2⁻¹⁰⁷⁴`, so a norm or a product of such values can
+/// lose all its relative accuracy (a radius of `5e-163` squares to zero).
+/// The absolute error that leaves in any quantity here stays below `1e-160`;
+/// `1e-150` bounds it with room to spare and is far below any slack a
+/// modelling tolerance gives, so it changes no decision at ordinary scales
+/// and refuses every one a slack below it cannot support.
+const UNDERFLOW: f64 = 1e-150;
+
 /// A round constraint's allowed radius at a point `q` relative to its origin:
 /// `r_min + slope · (axis · q − z_min)` (a cylinder's `(R, 0, 0)`).
 #[derive(Clone, Copy)]
@@ -1543,7 +1553,8 @@ impl EdgeSpan {
             Self::Hull(points) => points.iter().all(|&p| {
                 let q = local(p, origin);
                 let value = direction.dot(q) - offset;
-                ROUNDING.mul_add(scale.mul_add(q.length(), offset.abs()), value) <= slack
+                ROUNDING.mul_add(scale.mul_add(q.length(), offset.abs()), value) + UNDERFLOW
+                    <= slack
             }),
             Self::Conic {
                 center,
@@ -1563,7 +1574,7 @@ impl EdgeSpan {
                     *t1,
                 );
                 let magnitude = scale.mul_add(q0.length() + a + b, offset.abs());
-                ROUNDING.mul_add(magnitude, peak) <= slack
+                ROUNDING.mul_add(magnitude, peak) + UNDERFLOW <= slack
             }
         }
     }
@@ -1583,7 +1594,7 @@ impl EdgeSpan {
                 let q = local(p, origin);
                 let (radial, axial) = radial_and_axial(q, axis);
                 let reach = q.length();
-                let error = ROUNDING * (reach + law.magnitude(reach));
+                let error = ROUNDING.mul_add(reach + law.magnitude(reach), UNDERFLOW);
                 radial - law.at(axial) + error <= slack
             }),
             Self::Conic { .. } => conic_within_round(self, origin, axis, law, slack),
@@ -1591,13 +1602,25 @@ impl EdgeSpan {
     }
 }
 
-/// The largest value of `base + alpha·cos t + beta·sin t` over `[t0, t1]`.
+/// An upper bound of `base + alpha·cos t + beta·sin t` over `[t0, t1]`:
+/// the amplitude's peak when a peak may lie in the span, else the larger
+/// end.
+///
+/// The first peak at or after `t0` is placed in floating point, off by up
+/// to a few roundings of `|t0| + |peak| + 2π` (and by `TAU`'s own error per
+/// turn counted), and the turn count can round to its neighbour. So the
+/// ends alone are read only when the placed peak lies clear of the span by
+/// a margin over that error on both sides: past `t1`, and its previous turn
+/// before `t0`. On an ordinary trim the margin is a few `1e-15`; on a trim
+/// stored a quadrillion radians out it exceeds a turn, and the peak is
+/// always taken (`2⁻⁵²·1.4e16 ≈ 3`: there the parameter cannot place it).
 fn trig_affine_max(base: f64, alpha: f64, beta: f64, t0: f64, t1: f64) -> f64 {
     let at = |t: f64| base + alpha.mul_add(t.cos(), beta * t.sin());
     let peak = beta.atan2(alpha);
     let turn = std::f64::consts::TAU;
     let reached = peak + turn * ((t0 - peak) / turn).ceil();
-    if reached <= t1 {
+    let margin = 16.0 * f64::EPSILON * (t0.abs() + t1.abs() + peak.abs() + turn);
+    if reached <= t1 + margin || reached - turn >= t0 - margin {
         base + alpha.hypot(beta)
     } else {
         at(t0).max(at(t1))
@@ -1654,7 +1677,7 @@ fn conic_within_round(
     let perp = |w: Vec3| w - axis * w.dot(axis);
     let q0 = local(center, origin);
     let reach = q0.length() + a + b;
-    let error = ROUNDING * (reach + law.magnitude(reach));
+    let error = ROUNDING.mul_add(reach + law.magnitude(reach), UNDERFLOW);
     let (pc, x, y) = (perp(q0), perp(u) * a, perp(v) * b);
     let (xx, yy, xy) = (x.dot(x), y.dot(y), x.dot(y));
     let sigma = (0.5 * (xx + yy) + (0.5 * (xx - yy)).hypot(xy)).sqrt();
@@ -1680,7 +1703,7 @@ fn conic_within_round(
     let bound = ROUNDING.mul_add(
         masses + reach * reach,
         c1.abs() + s1.abs() + 4.0 * (c2.abs() + s2.abs()),
-    );
+    ) + UNDERFLOW;
     // The excess at a sample, from the point itself, and an upper bound of
     // `g` there; `None` when the sample is certainly out.
     let sample = |t: f64| -> Option<f64> {
@@ -2153,6 +2176,53 @@ mod round_bound_tests {
             TAU,
         );
         assert!(!high.affine_within(apex, z_axis, 2000.0, SLACK));
+    }
+
+    /// Re-check reproducer: against a cylinder of radius `5e-162` about the
+    /// z axis with a slack of `1e-164`, a whole circle of radius `5e-163`
+    /// about `(5e-162, 0, 0)` reaches radius `5.5e-162`. Its semi-axes square
+    /// to zero, so the closed-form bound read `σ = 0`; the underflow
+    /// allowance refuses it. A slack below what `f64` can resolve there
+    /// proves nothing, and the ordinary slack still passes the same circle
+    /// against a cylinder wider by more than its reach.
+    #[test]
+    fn underflowing_circle_is_never_passed() {
+        let arc = circle(
+            Point3::new(5e-162, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            5e-163,
+            0.0,
+            TAU,
+        );
+        assert!(!arc.within_round(origin(), z(), cylinder(5e-162), 1e-164));
+        let point = EdgeSpan::Hull(vec![Point3::new(5.05e-162, 0.0, 0.0)]);
+        assert!(!point.within_round(origin(), z(), cylinder(5e-162), 1e-164));
+        assert!(arc.within_round(origin(), z(), cylinder(5e-162), SLACK));
+    }
+
+    /// Re-check reproducer: a unit circle about `(99999999995, 99999999995,
+    /// 0)` stored on the trim `[-14087362844119284, -14087362844119282]`
+    /// (two radians, at parameters whose spacing is 2). Along `(cos −1,
+    /// sin −1, 0)` from `(1e11, 1e11, 0)` it reaches `1.5059 + 1`, past the
+    /// limit `2.5043987278866253` by `0.00144`, at a peak inside the trim
+    /// that floating point places past it. The bound must take the peak.
+    #[test]
+    fn far_trim_keeps_its_interior_peak() {
+        let arc = circle(
+            Point3::new(99_999_999_995.0, 99_999_999_995.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            1.0,
+            -14_087_362_844_119_284.0,
+            -14_087_362_844_119_282.0,
+        );
+        let direction = Vec3::new((-1.0_f64).cos(), (-1.0_f64).sin(), 0.0);
+        let from = Point3::new(1e11, 1e11, 0.0);
+        assert!(!arc.affine_within(from, direction, 2.504_398_727_886_625_3, SLACK));
+        // On an ordinary trim clear of the peak the ends are still read:
+        // `cos t` over `[π/2, 3π/2]` is at most `cos(π/2) ≈ 0`, not the peak 1.
+        assert!(trig_affine_max(0.0, 1.0, 0.0, FRAC_PI_2, 3.0 * FRAC_PI_2) < 1e-15);
     }
 }
 
