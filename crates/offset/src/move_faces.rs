@@ -3,6 +3,7 @@
 mod multi;
 mod partial_cylinder;
 mod quarter_cylinder;
+mod wall_corners;
 
 pub use multi::{
     MAX_MULTI_MOVE_FACES, coplanar_group_distance, move_faces_multi,
@@ -211,6 +212,28 @@ fn replace_surface_impl(
         &source_edge_faces,
         options.tolerance,
     )?;
+    // Read from the untouched source; refuse only once every other check
+    // has passed, so their refusals keep their reasons.
+    let mut moved_plane = std::collections::BTreeMap::new();
+    let wall_corners = wall_corners::certify(
+        topo,
+        &source_edge_faces,
+        &match &replacement {
+            FaceSurface::Cylinder(cylinder) => wall_corners::Motion::Resize {
+                wall: face,
+                radius: cylinder.radius(),
+            },
+            FaceSurface::Plane { normal, d } => {
+                moved_plane.insert(face.index(), (*normal, *d));
+                wall_corners::Motion::Planes(&moved_plane)
+            }
+            FaceSurface::Nurbs(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => wall_corners::Motion::Planes(&moved_plane),
+        },
+        options.tolerance,
+    );
 
     let marker = displacement.max(2.0 * options.tolerance.linear);
     let mut data = OffsetData::new(marker, options, Vec::new());
@@ -245,6 +268,7 @@ fn replace_surface_impl(
         source_counts,
         source_shell_sizes.as_slice(),
     )?;
+    wall_corners?;
     Ok(MoveFacesEntityResult {
         solid: result.solid,
         face_map: result.face_map,
@@ -392,6 +416,27 @@ fn rebuild_planar_moves(
         .collect::<Result<HashMap<_, _>, OffsetError>>()?;
     let source_edge_faces = edge_to_face_map(topo, solid)?;
     validate_source_edges(topo, &source_edge_faces, selected)?;
+    // Read from the untouched source; refuse only once every other check
+    // has passed, so their refusals keep their reasons.
+    let mut moved_planes = std::collections::BTreeMap::new();
+    for &index in selected {
+        let Some(face) = source_faces
+            .iter()
+            .copied()
+            .find(|face| face.index() == index)
+        else {
+            continue;
+        };
+        if let FaceSurface::Plane { normal, d } = topo.face(face)?.surface() {
+            moved_planes.insert(index, (*normal, d + normal.dot(shifts.face(face))));
+        }
+    }
+    let wall_corners = wall_corners::certify(
+        topo,
+        &source_edge_faces,
+        &wall_corners::Motion::Planes(&moved_planes),
+        options.tolerance,
+    );
 
     validate_conical_cap_displacement(
         topo,
@@ -438,6 +483,7 @@ fn rebuild_planar_moves(
         source_counts,
         source_shell_sizes.as_slice(),
     )?;
+    wall_corners?;
     Ok(MoveFacesEntityResult {
         solid: result.solid,
         face_map: result.face_map,
