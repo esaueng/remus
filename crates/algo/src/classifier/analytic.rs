@@ -1344,7 +1344,7 @@ fn coord_p(p: Point3, axis: usize) -> f64 {
 
 /// Whether every face of `faces` lies inside every constraint of a
 /// [`AnalyticClassifier::ConvexAnalytic`] model, within ten linear
-/// tolerances. `None` when an edge cannot be bounded.
+/// tolerances. `None` when an edge cannot be read.
 ///
 /// Each constraint's excess (a plane's signed distance, a cylinder's or
 /// cone's axial and radial excess) is a convex function of the point. Every
@@ -1354,6 +1354,14 @@ fn coord_p(p: Point3, axis: usize) -> f64 {
 /// along that segment is largest at an end. So each excess is largest over
 /// the solid on an edge, and bounding it over every edge, inner wires
 /// included, proves the solid inside the model.
+///
+/// Every bound is an upper bound in real arithmetic: a cylinder's or cone's
+/// constraint is read in coordinates relative to its own origin, as the
+/// classifier reads it (never through world-level sums such as `axis ·
+/// origin + z_max`, which lose a far constraint's precision), and each
+/// computed excess carries an explicit rounding allowance ([`ROUNDING`]).
+/// A constraint is passed only when that bound stays within the slack; the
+/// model is declined otherwise, and the ray caster decides.
 fn solid_within_constraints(
     topo: &Topology,
     faces: &[remus_topology::face::FaceId],
@@ -1363,6 +1371,7 @@ fn solid_within_constraints(
     tol: Tolerance,
 ) -> Option<bool> {
     let slack = 10.0 * tol.linear;
+    let world = Point3::new(0.0, 0.0, 0.0);
     let mut seen = std::collections::BTreeSet::new();
     for &fid in faces {
         let face = topo.face(fid).ok()?;
@@ -1374,28 +1383,26 @@ fn solid_within_constraints(
                 let edge = topo.edge(oe.edge()).ok()?;
                 let span = EdgeSpan::read(topo, edge)?;
                 for &(normal, d) in planes {
-                    if span.support(normal) > d + slack {
+                    if !span.affine_within(world, normal, d, slack) {
                         return Some(false);
                     }
                 }
                 for &(origin, axis, radius, z_min, z_max) in cylinders {
-                    let level = axis.dot(Vec3::new(origin.x(), origin.y(), origin.z()));
-                    if span.support(axis) > level + z_max + slack
-                        || span.support(-axis) > -(level + z_min) + slack
-                        || !span.within_round(
-                            origin,
-                            axis,
-                            (radius, Vec3::new(0.0, 0.0, 0.0)),
-                            slack,
-                        )
+                    let law = RoundLaw {
+                        r_min: radius,
+                        slope: 0.0,
+                        z_min: 0.0,
+                    };
+                    if !span.affine_within(origin, axis, z_max, slack)
+                        || !span.affine_within(origin, -axis, -z_min, slack)
+                        || !span.within_round(origin, axis, law, slack)
                     {
                         return Some(false);
                     }
                 }
                 for &(origin, axis, z_min, z_max, r_min, r_max) in cones {
-                    let level = axis.dot(Vec3::new(origin.x(), origin.y(), origin.z()));
-                    if span.support(axis) > level + z_max + slack
-                        || span.support(-axis) > -(level + z_min) + slack
+                    if !span.affine_within(origin, axis, z_max, slack)
+                        || !span.affine_within(origin, -axis, -z_min, slack)
                     {
                         return Some(false);
                     }
@@ -1405,14 +1412,19 @@ fn solid_within_constraints(
                     } else {
                         0.0
                     };
-                    // The cone's radius at a point is `r_min + slope ·
-                    // (axis · p − level − z_min)`, affine in the point; the
-                    // excess is read against it point by point, never as
-                    // the edge's largest radius less its least allowed one,
-                    // which a generator running from one rim to the other
-                    // would fail although it lies on the cone.
-                    let affine = (r_min - slope * (level + z_min), axis * slope);
-                    if !span.within_round(origin, axis, affine, slack) {
+                    // The cone's radius at a point `q` relative to its apex
+                    // is `r_min + slope · (axis · q − z_min)`, affine in the
+                    // point, as the classifier interpolates it. The excess
+                    // is read against it point by point, never as the edge's
+                    // largest radius less its least allowed one, which a
+                    // generator running from one rim to the other would fail
+                    // although it lies on the cone.
+                    let law = RoundLaw {
+                        r_min,
+                        slope,
+                        z_min,
+                    };
+                    if !span.within_round(origin, axis, law, slack) {
                         return Some(false);
                     }
                 }
@@ -1420,6 +1432,48 @@ fn solid_within_constraints(
         }
     }
     Some(true)
+}
+
+/// The rounding allowance of every computed excess, relative to the
+/// magnitudes it is computed from. Each excess is a chain of a few dozen
+/// correctly rounded operations (differences, dot products, a square root,
+/// `sin` and `cos` within an ulp or two), each of relative error at most
+/// `ε / 2`, so `64 ε` of the sum of the magnitudes involved bounds it with
+/// room to spare.
+const ROUNDING: f64 = 64.0 * f64::EPSILON;
+
+/// A round constraint's allowed radius at a point `q` relative to its origin:
+/// `r_min + slope · (axis · q − z_min)` (a cylinder's `(R, 0, 0)`).
+#[derive(Clone, Copy)]
+struct RoundLaw {
+    r_min: f64,
+    slope: f64,
+    z_min: f64,
+}
+
+impl RoundLaw {
+    fn at(self, axial: f64) -> f64 {
+        self.slope.mul_add(axial - self.z_min, self.r_min)
+    }
+
+    /// The magnitudes `at(axial)` is computed from, for `|axial| ≤ reach`.
+    fn magnitude(self, reach: f64) -> f64 {
+        self.slope
+            .abs()
+            .mul_add(reach + self.z_min.abs(), self.r_min.abs())
+    }
+}
+
+/// The distance of `q` from the line through the origin along `axis`, as
+/// the classifier computes it, with the axial coordinate.
+fn radial_and_axial(q: Vec3, axis: Vec3) -> (f64, f64) {
+    let axial = q.dot(axis);
+    ((q - axis * axial).length(), axial)
+}
+
+fn local(p: Point3, origin: Point3) -> Vec3 {
+    let d = p - origin;
+    Vec3::new(d.x(), d.y(), d.z())
 }
 
 /// An edge read for upper bounds of convex functions over it.
@@ -1479,13 +1533,18 @@ impl EdgeSpan {
         })
     }
 
-    /// The largest value of `direction · p` over the edge.
-    fn support(&self, direction: Vec3) -> f64 {
+    /// Whether `direction · (p − origin) − offset ≤ slack` over the edge,
+    /// rounding included. A segment is read at its ends, a control polygon
+    /// at its points (an upper bound: the excess is affine), a conic arc by
+    /// the trigonometric maximum over its span.
+    fn affine_within(&self, origin: Point3, direction: Vec3, offset: f64, slack: f64) -> bool {
+        let scale = direction.length();
         match self {
-            Self::Hull(points) => points
-                .iter()
-                .map(|p| direction.dot(Vec3::new(p.x(), p.y(), p.z())))
-                .fold(f64::NEG_INFINITY, f64::max),
+            Self::Hull(points) => points.iter().all(|&p| {
+                let q = local(p, origin);
+                let value = direction.dot(q) - offset;
+                ROUNDING.mul_add(scale.mul_add(q.length(), offset.abs()), value) <= slack
+            }),
             Self::Conic {
                 center,
                 u,
@@ -1494,34 +1553,40 @@ impl EdgeSpan {
                 b,
                 t0,
                 t1,
-            } => trig_affine_max(
-                direction.dot(Vec3::new(center.x(), center.y(), center.z())),
-                a * direction.dot(*u),
-                b * direction.dot(*v),
-                *t0,
-                *t1,
-            ),
+            } => {
+                let q0 = local(*center, origin);
+                let peak = trig_affine_max(
+                    direction.dot(q0) - offset,
+                    a * direction.dot(*u),
+                    b * direction.dot(*v),
+                    *t0,
+                    *t1,
+                );
+                let magnitude = scale.mul_add(q0.length() + a + b, offset.abs());
+                ROUNDING.mul_add(magnitude, peak) <= slack
+            }
         }
     }
 
     /// Whether every point `p` of the edge lies within `slack` of the round
-    /// constraint about the axis through `origin` along the unit `axis`:
-    /// `|p − axis line| ≤ k + w · p + slack`, the allowed radius `(k, w)`
-    /// affine in the point (a cylinder's `(R, 0)`, a cone's linear law).
-    /// `false` when that is not proven.
+    /// constraint `law` about the axis through `origin` along the unit
+    /// `axis`, rounding included: `|q − axis line| ≤ law(axis · q) + slack`
+    /// for `q = p − origin`. `false` when that is not proven.
     ///
-    /// The excess `|p − axis line| − (k + w · p)` is convex in `p`. On a hull
-    /// it is largest at a hull point (exact for a segment, an upper bound for
-    /// a control polygon). On a conic it is read exactly enough: see
+    /// The excess `|q − axis line| − law(axis · q)` is convex in `q`. On a
+    /// hull it is largest at a hull point (exact for a segment, an upper
+    /// bound for a control polygon). On a conic it is read by
     /// [`conic_within_round`].
-    fn within_round(&self, origin: Point3, axis: Vec3, (k, w): (f64, Vec3), slack: f64) -> bool {
+    fn within_round(&self, origin: Point3, axis: Vec3, law: RoundLaw, slack: f64) -> bool {
         match self {
             Self::Hull(points) => points.iter().all(|&p| {
-                let diff = p - origin;
-                let off_axis = (diff - axis * diff.dot(axis)).length();
-                off_axis - (k + w.dot(Vec3::new(p.x(), p.y(), p.z()))) <= slack
+                let q = local(p, origin);
+                let (radial, axial) = radial_and_axial(q, axis);
+                let reach = q.length();
+                let error = ROUNDING * (reach + law.magnitude(reach));
+                radial - law.at(axial) + error <= slack
             }),
-            Self::Conic { .. } => conic_within_round(self, origin, axis, (k, w), slack),
+            Self::Conic { .. } => conic_within_round(self, origin, axis, law, slack),
         }
     }
 }
@@ -1544,27 +1609,34 @@ fn trig_affine_max(base: f64, alpha: f64, beta: f64, t0: f64, t1: f64) -> f64 {
 /// test unproven.
 const ROUND_GRID: (usize, usize) = (16, 4096);
 
-/// [`EdgeSpan::within_round`] on the conic arc `p(t) = c + a·cos t·u +
-/// b·sin t·v`, `t ∈ [t0, t1]`.
+/// [`EdgeSpan::within_round`] on the conic arc `q(t) = q0 + a·cos t·u +
+/// b·sin t·v` (`q0 = c − origin`), `t ∈ [t0, t1]`.
 ///
-/// With `r(t) = k + w · p(t) + slack`, affine in `cos t` and `sin t`, the
-/// test is `g(t) = |p(t) − axis line|² − r(t)² ≤ 0` together with
-/// `r(t) ≥ 0`. Both squares are trigonometric polynomials of degree two, so
-/// `g = C0 + C1 cos t + S1 sin t + C2 cos 2t + S2 sin 2t` and
-/// `|g''| ≤ M = |C1| + |S1| + 4(|C2| + |S2|)`. Between grid samples `h` apart
-/// `g` exceeds the chord through its samples by at most `M h² / 8`, so
-/// an interval whose larger end sample plus `M h² / 8` is at most zero
-/// is proven. A conic on the constraint's own surface cancels to
-/// `g ≈ −2 r · slack` with `M` near zero, and the first grid decides. A
-/// sample above zero refuses; an interval that cannot be decided is
+/// First a closed-form bound: with `x = a·⊥u` and `y = b·⊥v` (`⊥` the part
+/// across the axis), `|⊥q(t)| ≤ |⊥q0| + σ`, `σ` the largest singular value
+/// of `[x y]`, and the allowed radius is at least its value at `q0` less the
+/// amplitude of its `cos t`, `sin t` part. An arc on its own constraint (a
+/// rim on its cylinder, coaxial or oblique, or a circle normal to a cone's
+/// axis) passes here.
+///
+/// Otherwise the arc is sampled. Each sample computes the excess
+/// `f(t) = |⊥q(t)| − r(t)` from the point itself (never from an expanded
+/// polynomial, whose coefficients cancel), within a rounding allowance `E`;
+/// a sample with `f − E > slack` refuses outright. Between samples the test
+/// reads `g(t) = |⊥q(t)|² − (r(t) + slack)²`, a trigonometric polynomial of
+/// degree two, so `|g''| ≤ M = |C1| + |S1| + 4(|C2| + |S2|)`, the
+/// coefficients' own rounding allowances added to `M`. An interval `h` wide
+/// whose end samples bound `g` from above by `G` is proven when
+/// `G + M h² / 8 ≤ 0` (linear interpolation's error); an undecided one is
 /// bisected, within the sample budget of [`ROUND_GRID`], and the test is
-/// refused when the budget runs out (a touch is refined only around the
-/// touch).
+/// refused when the budget runs out. `r + slack ≥ 0` is checked over the
+/// arc first, so `g ≤ 0` is the excess test.
+#[allow(clippy::many_single_char_names, clippy::too_many_lines)]
 fn conic_within_round(
     span: &EdgeSpan,
     origin: Point3,
     axis: Vec3,
-    (k, w): (f64, Vec3),
+    law: RoundLaw,
     slack: f64,
 ) -> bool {
     let EdgeSpan::Conic {
@@ -1579,41 +1651,64 @@ fn conic_within_round(
     else {
         return false;
     };
-    let perp = |x: Vec3| x - axis * x.dot(axis);
-    let offset = perp(center - origin);
-    let (pu, pv) = (perp(u) * a, perp(v) * b);
-    // |p − axis line|² = |offset + pu cos t + pv sin t|².
-    let (q0, qc, qs) = (
-        offset.dot(offset),
-        2.0 * offset.dot(pu),
-        2.0 * offset.dot(pv),
-    );
-    let (quu, qvv, quv) = (pu.dot(pu), pv.dot(pv), 2.0 * pu.dot(pv));
-    // r(t) = k0 + k1 cos t + k2 sin t.
-    let k0 = k + w.dot(Vec3::new(center.x(), center.y(), center.z())) + slack;
-    let (k1, k2) = (a * w.dot(u), b * w.dot(v));
-    if -trig_affine_max(-k0, -k1, -k2, t0, t1) < 0.0 {
+    let perp = |w: Vec3| w - axis * w.dot(axis);
+    let q0 = local(center, origin);
+    let reach = q0.length() + a + b;
+    let error = ROUNDING * (reach + law.magnitude(reach));
+    let (pc, x, y) = (perp(q0), perp(u) * a, perp(v) * b);
+    let (xx, yy, xy) = (x.dot(x), y.dot(y), x.dot(y));
+    let sigma = (0.5 * (xx + yy) + (0.5 * (xx - yy)).hypot(xy)).sqrt();
+    // r(t) = r0 + k1 cos t + k2 sin t.
+    let r0 = law.at(q0.dot(axis));
+    let (k1, k2) = (law.slope * a * u.dot(axis), law.slope * b * v.dot(axis));
+    if pc.length() + sigma - (r0 - k1.hypot(k2)) + error <= slack {
+        return true;
+    }
+    // The allowed radius plus slack is non-negative over the arc.
+    if -trig_affine_max(-r0, -k1, -k2, t0, t1) + slack - error < 0.0 {
         return false;
     }
-    let c0 = q0 + 0.5 * (quu + qvv) - (k0 * k0 + 0.5 * (k1 * k1 + k2 * k2));
-    let c1 = qc - 2.0 * k0 * k1;
-    let s1 = qs - 2.0 * k0 * k2;
-    let c2 = 0.5 * (quu - qvv) - 0.5 * (k1 * k1 - k2 * k2);
-    let s2 = 0.5 * quv - k1 * k2;
-    let g = |t: f64| {
+    let big_r = r0 + slack;
+    let c1 = 2.0 * (pc.dot(x) - big_r * k1);
+    let s1 = 2.0 * (pc.dot(y) - big_r * k2);
+    let c2 = 0.5 * ((xx - yy) - (k1 * k1 - k2 * k2));
+    let s2 = xy - k1 * k2;
+    let (pl, xl, yl) = (pc.length(), xx.sqrt(), yy.sqrt());
+    let masses = 2.0 * (pl * xl + big_r.abs() * k1.abs())
+        + 2.0 * (pl * yl + big_r.abs() * k2.abs())
+        + 4.0 * (0.5 * (xx + yy + k1 * k1 + k2 * k2) + xl * yl + (k1 * k2).abs());
+    let bound = ROUNDING.mul_add(
+        masses + reach * reach,
+        c1.abs() + s1.abs() + 4.0 * (c2.abs() + s2.abs()),
+    );
+    // The excess at a sample, from the point itself, and an upper bound of
+    // `g` there; `None` when the sample is certainly out.
+    let sample = |t: f64| -> Option<f64> {
         let (sin, cos) = t.sin_cos();
-        let (sin2, cos2) = (2.0 * t).sin_cos();
-        c0 + c1 * cos + s1 * sin + c2 * cos2 + s2 * sin2
+        let q = q0 + u * (a * cos) + v * (b * sin);
+        let (radial, axial) = radial_and_axial(q, axis);
+        let r = law.at(axial);
+        let excess = radial - r;
+        if excess - error > slack {
+            return None;
+        }
+        let over = excess + error - slack;
+        let sum = radial + r + slack;
+        let g = if over <= 0.0 {
+            over * (sum - error).max(0.0)
+        } else {
+            over * (sum + error)
+        };
+        Some(4.0f64.mul_add(f64::EPSILON * g.abs(), g))
     };
-    let bound = c1.abs() + s1.abs() + 4.0 * (c2.abs() + s2.abs());
     let (first, cap) = ROUND_GRID;
     #[allow(clippy::cast_precision_loss)]
     let h = (t1 - t0) / first as f64;
     let mut pending: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(first);
-    let mut previous = (t0, g(t0));
-    if previous.1 > 0.0 {
+    let Some(g0) = sample(t0) else {
         return false;
-    }
+    };
+    let mut previous = (t0, g0);
     for step in 1..=first {
         #[allow(clippy::cast_precision_loss)]
         let t = if step == first {
@@ -1621,28 +1716,27 @@ fn conic_within_round(
         } else {
             h.mul_add(step as f64, t0)
         };
-        let value = g(t);
-        if value > 0.0 {
+        let Some(value) = sample(t) else {
             return false;
-        }
+        };
         pending.push((previous.0, previous.1, t, value));
         previous = (t, value);
     }
     let mut evaluations = first + 1;
     while let Some((ta, ga, tb, gb)) = pending.pop() {
         let width = tb - ta;
-        if ga.max(gb) + bound * width * width / 8.0 <= 0.0 {
+        let curvature = bound * width * width / 8.0;
+        if ga.max(gb) + 4.0f64.mul_add(f64::EPSILON * curvature, curvature) <= 0.0 {
             continue;
         }
         if evaluations >= cap {
             return false;
         }
         let tm = 0.5 * (ta + tb);
-        let gm = g(tm);
-        evaluations += 1;
-        if gm > 0.0 {
+        let Some(gm) = sample(tm) else {
             return false;
-        }
+        };
+        evaluations += 1;
         pending.push((ta, ga, tm, gm));
         pending.push((tm, gm, tb, gb));
     }
@@ -1858,9 +1952,12 @@ mod pipe_guard_tests {
 
 #[cfg(test)]
 mod round_bound_tests {
-    //! The round constraints' edge bounds against closed-form edges: a
-    //! cone's seam generator running rim to rim, an oblique ellipse rim on a
-    //! cylinder, and circle arcs bulging past a cylinder, at three scales.
+    //! The constraints' edge bounds against closed-form edges: a cone's seam
+    //! generator running rim to rim, an oblique ellipse rim on a cylinder,
+    //! circle arcs bulging past a cylinder (also between samples), at three
+    //! scales; and the review's reproducers, which must never be accepted: a
+    //! huge circle whose arc leaves the cylinder by more than the slack, and
+    //! a cone far along its axis.
 
     use super::*;
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -1872,30 +1969,52 @@ mod round_bound_tests {
         Vec3::new(0.0, 0.0, 1.0)
     }
 
-    /// The generator of the cone `|p − z axis| = z / 4` from `z = 4` to
+    fn origin() -> Point3 {
+        Point3::new(0.0, 0.0, 0.0)
+    }
+
+    fn cylinder(radius: f64) -> RoundLaw {
+        RoundLaw {
+            r_min: radius,
+            slope: 0.0,
+            z_min: 0.0,
+        }
+    }
+
+    fn circle(center: Point3, u: Vec3, v: Vec3, radius: f64, t0: f64, t1: f64) -> EdgeSpan {
+        EdgeSpan::Conic {
+            center,
+            u,
+            v,
+            a: radius,
+            b: radius,
+            t0,
+            t1,
+        }
+    }
+
+    /// The generator of the cone `|q − z axis| = z / 4` from `z = 4` to
     /// `z = 8` lies on the cone: it passes, though its largest radius (2)
     /// exceeds the cone's least radius along it (1). Pushed out by a
     /// hundredth of its radius it fails.
     #[test]
     fn cone_seam_generator_passes_and_a_pushed_one_fails() {
+        let cone = RoundLaw {
+            r_min: 0.0,
+            slope: 0.25,
+            z_min: 0.0,
+        };
         for s in SCALES {
-            let cone = (0.0, z() * 0.25);
             let on = EdgeSpan::Hull(vec![
                 Point3::new(s, 0.0, 4.0 * s),
                 Point3::new(2.0 * s, 0.0, 8.0 * s),
             ]);
-            assert!(
-                on.within_round(Point3::new(0.0, 0.0, 0.0), z(), cone, SLACK),
-                "scale {s}"
-            );
+            assert!(on.within_round(origin(), z(), cone, SLACK), "scale {s}");
             let off = EdgeSpan::Hull(vec![
                 Point3::new(1.01 * s, 0.0, 4.0 * s),
                 Point3::new(2.02 * s, 0.0, 8.0 * s),
             ]);
-            assert!(
-                !off.within_round(Point3::new(0.0, 0.0, 0.0), z(), cone, SLACK),
-                "scale {s}"
-            );
+            assert!(!off.within_round(origin(), z(), cone, SLACK), "scale {s}");
         }
     }
 
@@ -1914,14 +2033,12 @@ mod round_bound_tests {
                 t0: 0.0,
                 t1: TAU,
             };
-            let origin = Point3::new(0.0, 0.0, 0.0);
-            let zero = Vec3::new(0.0, 0.0, 0.0);
             assert!(
-                rim.within_round(origin, z(), (2.0 * s, zero), SLACK),
+                rim.within_round(origin(), z(), cylinder(2.0 * s), SLACK),
                 "scale {s}"
             );
             assert!(
-                !rim.within_round(origin, z(), (1.9 * s, zero), SLACK),
+                !rim.within_round(origin(), z(), cylinder(1.9 * s), SLACK),
                 "scale {s}"
             );
         }
@@ -1929,36 +2046,113 @@ mod round_bound_tests {
 
     /// The circle of radius 1 about `(3, 0, 0)`: whole, it reaches radius 4
     /// from the z axis; its far half `t ∈ [π/2, 3π/2]` reaches only √10.
+    /// Trimmed to `[−1/32, 31/32]`, its first grid samples all stay within
+    /// radius 3.99964 while the arc reaches 4 at `t = 0`, between them: the
+    /// interval bound must refuse it at 3.9998.
     #[test]
     fn circle_arcs_read_over_their_own_span() {
         for s in SCALES {
-            let arc = |t0: f64, t1: f64| EdgeSpan::Conic {
-                center: Point3::new(3.0 * s, 0.0, 0.0),
-                u: Vec3::new(1.0, 0.0, 0.0),
-                v: Vec3::new(0.0, 1.0, 0.0),
-                a: s,
-                b: s,
-                t0,
-                t1,
+            let arc = |t0: f64, t1: f64| {
+                circle(
+                    Point3::new(3.0 * s, 0.0, 0.0),
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                    s,
+                    t0,
+                    t1,
+                )
             };
-            let origin = Point3::new(0.0, 0.0, 0.0);
-            let zero = Vec3::new(0.0, 0.0, 0.0);
             let within = |span: &EdgeSpan, radius: f64| {
-                span.within_round(origin, z(), (radius * s, zero), SLACK)
+                span.within_round(origin(), z(), cylinder(radius * s), SLACK)
             };
             assert!(within(&arc(0.0, TAU), 4.0), "scale {s}");
             assert!(!within(&arc(0.0, TAU), 3.99), "scale {s}");
             let far = arc(FRAC_PI_2, 3.0 * FRAC_PI_2);
             assert!(within(&far, 10.0_f64.sqrt() + 1e-4), "scale {s}");
             assert!(!within(&far, 10.0_f64.sqrt() - 0.01), "scale {s}");
-            // The plane support reads the same span: the far half reaches
-            // x = 3 at its ends, the whole circle x = 4.
-            assert!((far.support(Vec3::new(1.0, 0.0, 0.0)) - 3.0 * s).abs() < 1e-12 * s.max(1.0));
+            // At 1e-3 the arc's excess over 3.9998 is within the slack.
+            let between = arc(-1.0 / 32.0, 31.0 / 32.0);
+            assert_eq!(within(&between, 3.9998), s < 1.0, "scale {s}");
+            assert!(within(&between, 4.0 + 1e-5), "scale {s}");
+            // The plane bound reads the same spans: the far half reaches
+            // x = 3 at its ends, the half through t = 0 reaches x = 4.
+            let x = Vec3::new(1.0, 0.0, 0.0);
+            assert!(far.affine_within(origin(), x, 3.0 * s, SLACK), "scale {s}");
             assert!(
-                (arc(0.0, PI).support(Vec3::new(1.0, 0.0, 0.0)) - 4.0 * s).abs()
-                    < 1e-12 * s.max(1.0)
+                !far.affine_within(origin(), x, 2.999 * s, SLACK),
+                "scale {s}"
+            );
+            assert!(!arc(-FRAC_PI_2, FRAC_PI_2).affine_within(origin(), x, 3.999 * s, SLACK));
+            assert!(
+                arc(0.0, PI).affine_within(origin(), x, 4.0 * s, SLACK),
+                "scale {s}"
             );
         }
+    }
+
+    /// Review reproducer: a circle of radius `1e10` in the XZ plane about
+    /// `(9999998999.99999, 0, 0)`, trimmed to `π ± 5e-8`. Its ends lie at
+    /// radius 999.999998093 from the z axis and its middle at 1000.000009537,
+    /// past a radius-1000 cylinder by ten slacks. It must never pass.
+    #[test]
+    fn huge_circle_leaving_its_cylinder_is_never_passed() {
+        let arc = circle(
+            Point3::new(9_999_998_999.999_99, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1e10,
+            PI - 5e-8,
+            PI + 5e-8,
+        );
+        assert!(!arc.within_round(origin(), z(), cylinder(1000.0), SLACK));
+    }
+
+    /// Review reproducer: a cone along the z axis with its apex at
+    /// `z = 1e12`, axial limits 1000 and 2000 from it and radii 200 and 400
+    /// there. At 1251 from the apex its radius is 250.2: a coaxial circle
+    /// there of radius 250.20001 is out by ten slacks, as a circle and as a
+    /// segment, and must not pass; one of radius 250.2 passes.
+    #[test]
+    fn far_cone_reads_its_radius_from_its_apex() {
+        let apex = Point3::new(0.0, 0.0, 1e12);
+        let cone = RoundLaw {
+            r_min: 200.0,
+            slope: 0.2,
+            z_min: 1000.0,
+        };
+        let level = 1e12 + 1251.0;
+        let ring = |radius: f64| {
+            circle(
+                Point3::new(0.0, 0.0, level),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                radius,
+                0.0,
+                TAU,
+            )
+        };
+        assert!(!ring(250.200_01).within_round(apex, z(), cone, SLACK));
+        assert!(ring(250.2).within_round(apex, z(), cone, SLACK));
+        let chord = EdgeSpan::Hull(vec![
+            Point3::new(250.200_01, 0.0, level),
+            Point3::new(0.0, 250.200_01, level),
+        ]);
+        assert!(!chord.within_round(apex, z(), cone, SLACK));
+        // Its axial limits are read from the apex too: the ring at 1251 is
+        // inside [1000, 2000], and a ring 1e-3 past 2000 (as near as `f64`
+        // places one 1e12 out, its spacing there being 1.2e-4) is not.
+        let z_axis = z();
+        assert!(ring(250.2).affine_within(apex, z_axis, 2000.0, SLACK));
+        assert!(ring(250.2).affine_within(apex, -z_axis, -1000.0, SLACK));
+        let high = circle(
+            Point3::new(0.0, 0.0, 1e12 + 2000.001),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            400.0,
+            0.0,
+            TAU,
+        );
+        assert!(!high.affine_within(apex, z_axis, 2000.0, SLACK));
     }
 }
 

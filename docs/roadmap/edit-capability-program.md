@@ -310,15 +310,22 @@ rebuild.
   proves the solid inside every constraint before it answers: each
   constraint's excess is a convex function, every admitted face is ruled,
   so its largest value over the solid lies on an edge, and each edge is
-  read point by point. A segment is exact at its ends, a positive-weight
-  NURBS is bounded by its control polygon, and a circle or ellipse arc is
-  read as a degree-two trigonometric polynomial bounded by samples and its
-  second derivative, bisected near a touch. A cone's seam generator, whose
-  radius runs from one rim's to the other's, and an oblique rim on a
-  cylinder lie on their constraint and pass. The first version of this
-  proof read a round constraint as the edge's largest radius less its
-  least allowed one. That declined the model for every seamed cone and
-  every oblique rim (found in review of #2055).
+  read point by point in the constraint's own coordinates (relative to its
+  origin, as the classifier reads it). A segment is exact at its ends, and
+  a positive-weight NURBS is bounded by its control polygon. A circle or
+  ellipse arc passes in closed form when it lies on its own constraint;
+  otherwise it is sampled from the point itself, and bounded between
+  samples by the second derivative of a degree-two trigonometric
+  polynomial, bisected near a touch. Every computed excess carries an
+  explicit rounding allowance, and a bound that cannot clear the slack
+  declines the model rather than accepting it. Review of #2055 found three
+  faults in earlier versions of this proof:
+  - It read a round constraint as the edge's largest radius less its
+    least allowed one, which declined every seamed cone and every oblique
+    rim.
+  - It sampled an expanded polynomial that cancellation could make
+    certify a huge arc leaving its cylinder.
+  - It formed world-level sums that inflated a far cone's radius.
 
 Regression tests for the classifier cover cones between oblique planes,
 built from exact topology since the engine cannot yet cut a cone along an
