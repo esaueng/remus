@@ -4640,6 +4640,7 @@ pub fn fillet_rolling_ball_with_origins(
 
             // Snapshot the edge curve before further borrows.
             let edge_curve = edge.curve().clone();
+            let edge_domain = edge.strict_domain().ok();
 
             // Edge direction at the start (used for cross-section geometry).
             let edge_tan = sample_edge_tangent(&edge_curve, p_start, p_end, 0.0);
@@ -5103,10 +5104,27 @@ pub fn fillet_rolling_ball_with_origins(
             {
                 let pushed = analytic_boundary_curves.len();
                 let mut seams_ok = true;
-                for (circle, start, end) in &arc.seams {
-                    let Some((circle, trim)) =
-                        crate::fillet::notch_torus::oriented_seam(circle, *start, *end)
-                    else {
+                // The spine's own midpoint says which way round the arc runs:
+                // the two contact seams are coaxial with it, so the seam point
+                // at its angle lies on each, and an arc of half a turn or more
+                // (a boss foot's round) keeps its span instead of its short
+                // complement. The section seams are quarter turns.
+                let spine_mid = edge_domain.map(|(lo, hi)| {
+                    edge_curve.evaluate_with_endpoints(0.5 * (lo + hi), p_start, p_end)
+                });
+                for (index, (circle, start, end)) in arc.seams.iter().enumerate() {
+                    let oriented = match spine_mid {
+                        Some(mid) if index < 2 => {
+                            crate::fillet::notch_torus::oriented_seam_through(
+                                circle,
+                                *start,
+                                *end,
+                                circle.evaluate(circle.project(mid)),
+                            )
+                        }
+                        _ => crate::fillet::notch_torus::oriented_seam(circle, *start, *end),
+                    };
+                    let Some((circle, trim)) = oriented else {
                         seams_ok = false;
                         break;
                     };
@@ -5132,8 +5150,13 @@ pub fn fillet_rolling_ball_with_origins(
                     let parametric_normal = arc.torus.normal(u, v);
                     // Wound counter-clockwise about the torus's own normal, as
                     // the cylinder branch above does for its radial normal.
-                    let grid_normal =
-                        (contact2_start - contact1_start).cross(contact1_end - contact1_start);
+                    // The way along the stripe is read toward the spine's
+                    // midpoint, not its end: past half a turn the chord to the
+                    // end points back against the travel and would wind the
+                    // face inside out. Under half a turn both agree.
+                    let along =
+                        spine_mid.map_or(contact1_end - contact1_start, |mid| mid - p_start);
+                    let grid_normal = (contact2_start - contact1_start).cross(along);
                     let vertices = if grid_normal.dot(parametric_normal) >= 0.0 {
                         strip_wire
                     } else {

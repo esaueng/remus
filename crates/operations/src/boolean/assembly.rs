@@ -224,9 +224,12 @@ fn cylindrical_boundary_spans(
         });
         if chord > tol.linear && (v_diff <= tol.linear || has_override) {
             short.push(Some(du));
-        } else if chord <= tol.linear {
+        } else if chord <= tol.linear || (chord <= 16.0 * tol.linear && v_diff > 1e3 * chord) {
             // Axial edges have a non-zero v span. Consecutive duplicate
             // vertices also land here and are skipped during wire assembly.
+            // A trimmed contact may sit a few linear tolerances round the
+            // axis from its ruling; a step that long along the axis and that
+            // short around it is that ruling, not a diagonal.
             short.push(None);
         } else {
             return Err(crate::OperationsError::Unsupported {
@@ -240,8 +243,13 @@ fn cylindrical_boundary_spans(
     let has_positive_closed_uv_area = |spans: &[Option<f64>]| {
         let total_du: f64 = spans.iter().flatten().sum();
         let total_abs_du: f64 = spans.iter().flatten().map(|du| du.abs()).sum();
+        // Vertices are placed to the linear tolerance, so each one may sit
+        // that far round the axis from its exact station: a trimmed fillet
+        // contact a few 1e-8 off its circle leaves a closed loop's steps
+        // summing to that much, not to zero.
         let closure_band =
-            64.0 * f64::EPSILON * (verts.len() as f64) * total_abs_du.max(std::f64::consts::TAU);
+            (64.0 * f64::EPSILON * (verts.len() as f64) * total_abs_du.max(std::f64::consts::TAU))
+                .max(16.0 * tol.linear / cylinder.radius());
         if total_du.abs() > closure_band {
             return false;
         }
@@ -291,10 +299,72 @@ fn cylindrical_boundary_spans(
         }
     }
 
+    // A boundary with several arcs, one of them a half turn or more (a boss
+    // wall's foot circling the block it stands on, beside its rim's arcs),
+    // has no all-minor reading, and the all-major one above only pairs two
+    // arcs. An arc published as an override carries its own trim, which
+    // states its span exactly; read those, and the rest as before.
+    if let Some(stated) = stated_override_spans(cylinder, verts, boundary_curves, tol, &short)
+        && has_positive_closed_uv_area(&stated)
+    {
+        return Ok(stated);
+    }
+
     Err(crate::OperationsError::Unsupported {
         operation: "assemble_solid_mixed",
         reason: "cylindrical face boundary winding does not select a unique periodic span".into(),
     })
+}
+
+/// `short` with every boundary step that an override circle coaxial with
+/// `cylinder` joins replaced by that arc's own signed span about the axis,
+/// read from its trim in the direction the boundary walks it. `None` when no
+/// step is such an arc, or an arc's trim does not reach its endpoints.
+fn stated_override_spans(
+    cylinder: &remus_math::surfaces::CylindricalSurface,
+    verts: &[Point3],
+    boundary_curves: &[BoundaryCurveOverride],
+    tol: Tolerance,
+    short: &[Option<f64>],
+) -> Option<Vec<Option<f64>>> {
+    let axis = cylinder.axis();
+    let mut stated = short.to_vec();
+    let mut any = false;
+    for i in 0..verts.len() {
+        let j = (i + 1) % verts.len();
+        let Some(candidate) = boundary_curves.iter().find(|candidate| {
+            ((candidate.start - verts[i]).length() <= tol.linear
+                && (candidate.end - verts[j]).length() <= tol.linear)
+                || ((candidate.start - verts[j]).length() <= tol.linear
+                    && (candidate.end - verts[i]).length() <= tol.linear)
+        }) else {
+            continue;
+        };
+        let EdgeCurve::Circle(circle) = &candidate.curve else {
+            continue;
+        };
+        let turn = circle.normal().dot(axis);
+        if turn.abs() < 1.0 - tol.angular {
+            continue;
+        }
+        let (t0, t1) = candidate.trim;
+        // A span read from a trim that does not reach the override's own
+        // endpoints would be a guess.
+        if (circle.evaluate(t0) - candidate.start).length() > tol.linear * 10.0
+            || (circle.evaluate(t1) - candidate.end).length() > tol.linear * 10.0
+        {
+            return None;
+        }
+        // Counter-clockwise about the circle's normal from start to end,
+        // turned onto the cylinder's axis, then onto the walk's direction.
+        let mut du = (t1 - t0) * turn.signum();
+        if (candidate.start - verts[i]).length() > tol.linear {
+            du = -du;
+        }
+        stated[i] = Some(du);
+        any = true;
+    }
+    any.then_some(stated)
 }
 
 /// Quantize a coordinate to a spatial hash key.
