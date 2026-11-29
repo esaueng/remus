@@ -352,7 +352,7 @@ pub fn project_point_to_surface(
     tolerance: f64,
 ) -> Result<SurfaceProjection, MathError> {
     let seed = surface.seed_grid().nearest(point);
-    refine_from(surface, point, tolerance, seed, MAX_ITERATIONS)
+    refine_or_descend_from(surface, point, tolerance, seed)
 }
 
 /// The coarse grid [`project_point_to_surface`] searches to find a Newton
@@ -499,13 +499,7 @@ pub fn project_point_to_surface_with_grid(
     tolerance: f64,
     grid: &SurfaceSeedGrid,
 ) -> Result<SurfaceProjection, MathError> {
-    refine_from(
-        surface,
-        point,
-        tolerance,
-        grid.nearest(point),
-        MAX_ITERATIONS,
-    )
+    refine_or_descend_from(surface, point, tolerance, grid.nearest(point))
 }
 
 /// Find the closest point on a NURBS surface to `point`, starting Newton from
@@ -566,6 +560,198 @@ pub fn project_point_to_surface_seeded(
         });
     }
     refine_from(surface, point, tolerance, seed, SEEDED_MAX_ITERATIONS)
+}
+
+/// [`refine_from`] with the full iteration budget, and where plain Newton
+/// fails to converge, [`descend_from`] from the same seed.
+///
+/// Only the failure path changes: a projection plain Newton settles keeps its
+/// result bit for bit. Where the descent does not reach the point either, the
+/// call fails with plain Newton's own error, so every caller's fallback for a
+/// failed projection (a span-aligned reseed, a mesh reading) still runs.
+fn refine_or_descend_from(
+    surface: &NurbsSurface,
+    point: Point3,
+    tolerance: f64,
+    seed: (f64, f64),
+) -> Result<SurfaceProjection, MathError> {
+    match refine_from(surface, point, tolerance, seed, MAX_ITERATIONS) {
+        Err(error @ MathError::ConvergenceFailure { .. }) => {
+            descend_from(surface, point, tolerance, seed, MAX_ITERATIONS).ok_or(error)
+        }
+        settled => settled,
+    }
+}
+
+/// Projected Gauss–Newton from `seed` with a backtracking line search, for
+/// projections plain Newton fails to converge on. Succeeds only on reaching
+/// the point itself — [`NurbsSurface::evaluate`] within `tolerance` of it at
+/// the final parameters — and is `None` otherwise. Trial steps where the
+/// rational denominator may not resolve ([`weights_resolve`]) are halved
+/// again rather than evaluated.
+///
+/// The undamped iteration of [`surface_newton_refine`] linearises the surface
+/// at its current iterate and takes the whole step. Where the parameter speed
+/// jumps between knot spans — a walked blend band is degree one along its
+/// rail, its stations unevenly spaced — that step, sized by one span's
+/// partial, lands spans past the foot, and the next one lands as far back: a
+/// point lying on the band's rail was read as a cycle of three iterates
+/// 5e-3 to 0.12 away, never converging.
+///
+/// Here a step is halved until the surface comes no farther from `point`,
+/// to within the evaluation's rounding at its coordinates. A parameter on a
+/// clamped domain edge whose step would leave the domain is held there and
+/// the other solved alone, so clamping never turns the step away from
+/// descent.
+///
+/// Why coincidence and nothing weaker: a descent from a seed in the wrong
+/// basin settles on a least distance that is not the foot — perpendicular,
+/// or held by a domain edge — and reporting it would replace the failure a
+/// caller reseeds on with a wrong answer. On a strip swept many turns, 184
+/// of 2005 points lying on it did exactly that. A point within `tolerance`
+/// of the surface is its own foot, whatever basin the walk came through.
+#[allow(clippy::many_single_char_names)]
+fn descend_from(
+    surface: &NurbsSurface,
+    point: Point3,
+    tolerance: f64,
+    seed: (f64, f64),
+    max_iterations: usize,
+) -> Option<SurfaceProjection> {
+    /// Halvings of a step before it counts as unable to descend.
+    const MAX_HALVINGS: usize = 40;
+    let (u_min, u_max, v_min, v_max) = surface_domain(surface);
+    let closed = (surface.is_periodic_u(), surface.is_periodic_v());
+    let mut u = seed.0.clamp(u_min, u_max);
+    let mut v = seed.1.clamp(v_min, v_max);
+    let mut scratch = DerivativeScratch::new();
+    // The last pass only reads the final iterate.
+    for pass in 0..=max_iterations {
+        // Success is read on the public evaluator every caller measures with:
+        // the derivative solve rounds differently, and far from the origin
+        // its point can land on the query while `evaluate` does not.
+        let reached = surface.evaluate(u, v);
+        let reached_distance = (reached - point).length();
+        if reached_distance < tolerance {
+            return Some(SurfaceProjection {
+                u,
+                v,
+                point: reached,
+                distance: reached_distance,
+            });
+        }
+        if pass == max_iterations {
+            break;
+        }
+        let (position, deriv_u, deriv_v) = scratch.point_and_partials_from(surface, u, v);
+        let r = Point3::new(position.x(), position.y(), position.z()) - point;
+        let dist = r.length();
+        let (g_u, g_v) = (deriv_u.dot(r), deriv_v.dot(r));
+        let j00 = deriv_u.dot(deriv_u);
+        let j01 = deriv_u.dot(deriv_v);
+        let j11 = deriv_v.dot(deriv_v);
+        // The undamped iteration's regularised normal equations.
+        let lambda = if j00.fma(j11, -(j01 * j01)).abs() < (j00 + j11).max(1e-30) * 1e-12 {
+            (j00 + j11).max(1e-10) * 1e-4
+        } else {
+            0.0
+        };
+        let (a, c) = (j00 + lambda, j11 + lambda);
+        let det = a.fma(c, -(j01 * j01));
+        if det.is_nan() || det.abs() < 1e-30 {
+            return None;
+        }
+        let mut delta_u = (-g_u).fma(c, g_v * j01) / det;
+        let mut delta_v = a.fma(-g_v, j01 * g_u) / det;
+        // Hold a parameter on its clamped edge when the step would leave the
+        // domain there, and solve for the other alone.
+        let leaves = |t: f64, delta: f64, lo: f64, hi: f64, closed: bool| {
+            !closed && ((t <= lo && delta < 0.0) || (t >= hi && delta > 0.0))
+        };
+        match (
+            leaves(u, delta_u, u_min, u_max, closed.0),
+            leaves(v, delta_v, v_min, v_max, closed.1),
+        ) {
+            (true, true) => return None,
+            (true, false) if c > 0.0 => (delta_u, delta_v) = (0.0, -g_v / c),
+            (false, true) if a > 0.0 => (delta_u, delta_v) = (-g_u / a, 0.0),
+            (true, false) | (false, true) => return None,
+            (false, false) => {}
+        }
+        // Distances within the evaluation's rounding of each other are a
+        // tie: near the point a step moves the distance by less than the
+        // surface's evaluation error at these coordinates, and refusing a tie
+        // would stop the walk short of it. Candidates are read on the same
+        // evaluator as `dist`.
+        let magnitude = point.x().abs().max(point.y().abs()).max(point.z().abs()) + dist;
+        let ceiling = (64.0 * f64::EPSILON).mul_add(magnitude, dist);
+        let mut scale = 1.0;
+        let mut accepted = None;
+        for _ in 0..MAX_HALVINGS {
+            let u_new = advance_parameter(u, delta_u * scale, u_min, u_max, closed.0);
+            let v_new = advance_parameter(v, delta_v * scale, v_min, v_max, closed.1);
+            // A trial where the rational denominator can vanish is rejected
+            // before any evaluator reads it.
+            if !weights_resolve(surface, u_new, v_new) {
+                scale *= 0.5;
+                continue;
+            }
+            let (candidate, _, _) = scratch.point_and_partials_from(surface, u_new, v_new);
+            let candidate = Point3::new(candidate.x(), candidate.y(), candidate.z());
+            if (candidate - point).length() <= ceiling {
+                accepted = Some((u_new, v_new));
+                break;
+            }
+            scale *= 0.5;
+        }
+        (u, v) = accepted?;
+    }
+    None
+}
+
+/// Smallest weighted basis term at which [`weights_resolve`] trusts a
+/// rational denominator.
+const RESOLVED_WEIGHT_TERM: f64 = 1e-200;
+
+/// Whether every evaluator of `surface` reads a finite, positive rational
+/// denominator at `(u, v)`.
+///
+/// Each evaluator sums terms `N_i(u) · N_j(v) · w_ij / max_weight` over the
+/// active control points, multiplying and dividing in its own order. Every
+/// factor lies in `[0, 1]` once divided by the largest weight, so whatever
+/// the order, every intermediate of a term is at least the term itself: a
+/// term of at least [`RESOLVED_WEIGHT_TERM`] reaches the sum unrounded to
+/// zero, and the sum of at most a few hundred terms no larger than one is
+/// finite. Where every term is smaller, weights spanning hundreds of decades
+/// can underflow to a zero denominator that the evaluators assert against.
+fn weights_resolve(surface: &NurbsSurface, u: f64, v: f64) -> bool {
+    let scale = surface.max_weight();
+    if !(scale.is_finite() && scale > 0.0) {
+        return false;
+    }
+    let (pu, pv) = (surface.degree_u(), surface.degree_v());
+    let weights = surface.weights();
+    let (rows, cols) = (weights.len(), weights[0].len());
+    let (knots_u, knots_v) = (surface.knots_u(), surface.knots_v());
+    let u = u.clamp(knots_u[pu], knots_u[rows]);
+    let v = v.clamp(knots_v[pv], knots_v[cols]);
+    let span_u = crate::nurbs::basis::find_span(rows, pu, u, knots_u);
+    let span_v = crate::nurbs::basis::find_span(cols, pv, v, knots_v);
+    let nu = crate::nurbs::basis::basis_funs(span_u, u, pu, knots_u);
+    let nv = crate::nurbs::basis::basis_funs(span_v, v, pv, knots_v);
+    // A non-finite basis value (knot spans near the f64 range) would read as
+    // zero through `max(0.0)` below and leave the evaluators' denominators NaN.
+    if !nu.iter().chain(nv.iter()).all(|value| value.is_finite()) {
+        return false;
+    }
+    let mut largest = 0.0_f64;
+    for (i, &n_i) in nu.iter().enumerate() {
+        for (j, &n_j) in nv.iter().enumerate() {
+            let w = weights[span_u - pu + i][span_v - pv + j] / scale;
+            largest = largest.max(n_i.max(0.0) * n_j.max(0.0) * w);
+        }
+    }
+    largest >= RESOLVED_WEIGHT_TERM
 }
 
 /// Newton-refine from `seed` — clamped into the knot domain — and package the
@@ -697,19 +883,7 @@ fn surface_newton_refine(
     tolerance: f64,
     max_iterations: usize,
 ) -> Result<(f64, f64, Point3), MathError> {
-    // On a closed (periodic) direction the domain bound is a seam, not a
-    // boundary: clamping there pins Newton on the wrong side of the seam and
-    // the small-step exit then returns the clamped point as a silent wrong
-    // answer (a near-seam query projects up to half a period off). Wrap the
-    // parameter across the seam instead so the walk reaches the true foot.
-    let advance = |t: f64, delta: f64, lo: f64, hi: f64, closed: bool| {
-        let t_new = t + delta;
-        if closed && hi > lo {
-            lo + (t_new - lo).rem_euclid(hi - lo)
-        } else {
-            t_new.clamp(lo, hi)
-        }
-    };
+    let advance = advance_parameter;
     let mut u = u_init;
     let mut v = v_init;
     let mut scratch = DerivativeScratch::new();
@@ -833,6 +1007,22 @@ fn surface_newton_refine(
     Err(MathError::ConvergenceFailure {
         iterations: max_iterations,
     })
+}
+
+/// `t` moved by `delta` within `[lo, hi]`.
+///
+/// On a closed (periodic) direction the domain bound is a seam, not a
+/// boundary: clamping there pins Newton on the wrong side of the seam and
+/// the small-step exit then returns the clamped point as a silent wrong
+/// answer (a near-seam query projects up to half a period off). Wrap the
+/// parameter across the seam instead so the walk reaches the true foot.
+fn advance_parameter(t: f64, delta: f64, lo: f64, hi: f64, closed: bool) -> f64 {
+    let t_new = t + delta;
+    if closed && hi > lo {
+        lo + (t_new - lo).rem_euclid(hi - lo)
+    } else {
+        t_new.clamp(lo, hi)
+    }
 }
 
 /// Largest `|S_t| / |S_s|` at which the partial along `t` counts as
@@ -2125,3 +2315,6 @@ mod surface_newton_scratch_oracle_tests {
         compare(&collapsed);
     }
 }
+
+#[cfg(test)]
+mod descent_tests;
