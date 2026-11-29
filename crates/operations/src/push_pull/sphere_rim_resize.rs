@@ -661,7 +661,11 @@ impl ReversalLabeller {
                     let n_a = dot3(n, axes[2]);
                     let n_xy_err = gamma(3.0) * (abs_dot3(n, axes[0]) + abs_dot3(n, axes[1]));
                     let n_a_err = gamma(3.0) * abs_dot3(n, axes[2]);
+                    // A disk's floor plane crosses the axis (|n·a| near 1). One
+                    // nearly along it, down to a subnormal `n·a` whose error
+                    // term underflows to zero, is left unproven.
                     if !(n_a.is_finite() && n_a_err.is_finite() && k.is_finite())
+                        || n_a.abs() < 1e-3
                         || n_a.abs() <= 2.0 * n_a_err
                     {
                         return None;
@@ -1232,9 +1236,12 @@ mod labeller_tests {
     }
 
     /// The plane station's bound is a relative quantity: scaling the plane
-    /// by 9e159 (re-check reproducer) gives the same station and must not
-    /// shrink its bound. Before, `|num|·err/(|n·a|·floor)` overflowed its
-    /// denominator to infinity and the term vanished.
+    /// by 9e159 gives the same station and must keep its bound. The old
+    /// `|num|·err/(|n·a|·floor)` overflowed both products here (a `NaN` the
+    /// label predicate rejects); with a finite numerator product the same
+    /// infinite denominator dropped the term to zero, the re-check's
+    /// reproducer. `station` is called directly, so this pins the
+    /// rearranged term, not the unit-normal gate in `ReversalLabeller::new`.
     #[test]
     fn a_scaled_plane_keeps_its_station_bound() {
         let unit = ReversalLabeller::station(plane(1.0), 10.0, 0.0, -1.0, 0.0).unwrap();
