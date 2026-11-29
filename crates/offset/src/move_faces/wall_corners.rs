@@ -35,13 +35,24 @@
 //!
 //! The planes read are those of the planar faces that border the wall or
 //! border a face that does (a seam chamfer stands between the block face and
-//! the wall), at heights the wall shares, except planes across the axis (the
-//! wall's rims). A plane parallel to the axis is one line of the section. A
-//! plane that is not (a drafted face, however slightly) cuts each height in
-//! a line of its own; it is read at the middle of the shared heights, and
-//! every reading is widened by how far the other heights' lines lie from
-//! that one, so it refuses unless every height keeps its side, and is a
-//! limit only when every height crosses. For a corner moving along a
+//! the wall), at heights the wall shares, except rims: planes so nearly
+//! across the axis that over the region they can meet (twice the reach of
+//! their face or the wall from the axis) their height changes by no more
+//! than the linear tolerance. Every other plane, however steep, is a side. A
+//! plane parallel to the axis is one line of the section. A plane that is
+//! not (a drafted face) cuts each height in a line of its own; it is read at
+//! the middle of the shared heights, and every reading is widened by how far
+//! the other heights' lines lie from that one, so it refuses unless every
+//! height keeps its side, and is a limit only when every height crosses.
+//!
+//! Each reading is taken in the wall's frame and carries a forward bound on
+//! its rounding (`γₖ` times the magnitudes each product adds, so a plane far
+//! from the origin, or nearly across the axis, carries the bound it
+//! deserves), and every decision is widened by it too. A plane that cannot
+//! be told a rim or a side within its bound refuses as unproven whenever
+//! the edit changes anything beside the wall. A plane counts as moved when
+//! the edit changes its coefficients at all, never by its middle line
+//! alone. For a corner moving along a
 //! straight path the distance from the axis is convex, so the test is exact
 //! on the path's segment; a resize keeps every corner fixed and sweeps the
 //! radius.
@@ -98,22 +109,39 @@ pub(super) enum Motion<'a> {
 /// parallel to the axis (a drafted face) cuts each height in a parallel
 /// line of its own: `offset` is read at one height and `slope` is how far
 /// the line moves per unit height.
+///
+/// Each reading carries forward bounds on its rounding: `error` on
+/// `offset`, `slope_error` on `slope`, and `turn` on the direction of
+/// `normal` (in radians), so every decision can be widened by them.
 #[derive(Clone, Copy)]
 struct Line {
     normal: [f64; 2],
     offset: f64,
     slope: f64,
+    error: f64,
+    slope_error: f64,
+    turn: f64,
 }
 
 impl Line {
     /// The line at height `w`.
     fn at(self, w: f64) -> Self {
+        let rise = self.slope * w;
         Self {
-            offset: self.slope.mul_add(-w, self.offset),
-            slope: 0.0,
+            offset: self.offset - rise,
+            error: self.slope_error.mul_add(
+                w.abs(),
+                gamma(2.0).mul_add(self.offset.abs() + rise.abs(), self.error),
+            ),
             ..self
         }
     }
+}
+
+/// `γₖ = k·u / (1 − k·u)`, the relative bound on `k` rounded operations.
+fn gamma(k: f64) -> f64 {
+    let unit = 0.5 * f64::EPSILON;
+    k * unit / k.mul_add(-unit, 1.0)
 }
 
 struct SectionPlane {
@@ -124,6 +152,13 @@ struct SectionPlane {
     /// How far, at most, the plane's line at any of those heights lies from
     /// the middle one (zero for a plane parallel to the axis).
     drift: f64,
+    /// Bound on the rounding in the middle lines' offsets, over the shared
+    /// heights, before and after.
+    error: f64,
+    /// Bound on the rounding in the lines' directions (radians).
+    turn: f64,
+    /// The edit moves or replaces the face's plane.
+    moved: bool,
     heights: [f64; 2],
     /// `-1` when the face's material lies on the side `normal` points to.
     outward: f64,
@@ -139,44 +174,113 @@ struct Frame {
     w: Vec3,
 }
 
+impl Frame {
+    /// Bound on how far the computed frame is from orthonormal: zero for a
+    /// frame of coordinate axes, which is exact.
+    // Exact comparisons: only exact coordinate axes are exact.
+    #[allow(clippy::float_cmp)]
+    fn error(&self) -> f64 {
+        let exact = [self.u, self.v, self.w]
+            .iter()
+            .all(|axis| axis.0.iter().all(|&c| c == 0.0 || c.abs() == 1.0));
+        if exact { 0.0 } else { gamma(16.0) }
+    }
+
+    /// The point's coordinates `[u, v, w]` about the wall's origin.
+    fn local(&self, point: remus_math::vec::Point3) -> [f64; 3] {
+        let delta = point - self.origin;
+        [delta.dot(self.u), delta.dot(self.v), delta.dot(self.w)]
+    }
+}
+
+/// A face's plane as the certificate reads it.
+enum Reading {
+    /// Not a side plane (not planar, or a rim).
+    Skip,
+    /// A side plane, before and after, with its face's outward sign and
+    /// whether the edit changes it.
+    Plane(Line, Line, f64, bool),
+    /// A source plane that cannot be read.
+    Unread,
+}
+
 /// How a plane cuts a wall's section.
 enum Section {
-    /// Across the axis within the angular tolerance (`|n × axis| ≤` it): a
-    /// rim or cap plane, which only bounds the heights.
+    /// Across the axis so nearly that over the region it can meet (its
+    /// face's reach from the axis, and the wall's) its height changes by no
+    /// more than the linear tolerance: a rim or cap plane, which only bounds
+    /// the heights.
     Rim,
-    /// Every other plane, however steep: a line at each height.
+    /// A plane certainly not across the axis, however steep: a line at each
+    /// height.
     Side(Line),
-    /// A plane that cannot be read (not finite).
+    /// A plane that cannot be read: not finite, or too close to across the
+    /// axis to tell a rim from a side within the rounding bounds.
     Unreadable,
 }
 
 impl Frame {
-    /// The plane `normal · p = d` in the section.
-    fn line(&self, normal: Vec3, d: f64, tolerance: Tolerance) -> Section {
+    /// The plane `normal · p = d` in the section, read over a region within
+    /// `reach` of the axis.
+    ///
+    /// Every product is taken in the wall's frame, and the rounding of each
+    /// is bounded (`γₖ` times the sum of the magnitudes it adds), so a plane
+    /// far from the origin, or nearly across the axis, carries the bound its
+    /// reading deserves.
+    fn line(&self, normal: Vec3, d: f64, tolerance: Tolerance, reach: f64) -> Section {
         let length = normal.length();
-        if !(length > f64::EPSILON && length.is_finite() && d.is_finite()) {
+        if !(length > f64::EPSILON && length.is_finite() && d.is_finite() && reach.is_finite()) {
             return Section::Unreadable;
         }
-        let normal = normal * (1.0 / length);
-        let along = normal.dot(self.w);
-        // `|normal × axis|`: a test on `|normal · axis|` against `1 − tol`
-        // would let a face within `tol²/2` of the axis pass as a rim.
-        let planar = [normal.dot(self.u), normal.dot(self.v)];
-        let scale = planar[0].hypot(planar[1]);
-        if scale <= tolerance.angular {
+        let unit = normal * (1.0 / length);
+        let frame = self.error();
+        let component = |axis: Vec3| {
+            let magnitude: f64 = unit.0.iter().zip(axis.0).map(|(n, a)| (n * a).abs()).sum();
+            (unit.dot(axis), gamma(10.0).mul_add(magnitude, frame))
+        };
+        let (pu, pu_error) = component(self.u);
+        let (pv, pv_error) = component(self.v);
+        let (along, along_error) = component(self.w);
+        let scale = pu.hypot(pv);
+        let scale_error = gamma(2.0).mul_add(scale, pu_error + pv_error + frame);
+        // A rim: its height changes by at most the linear tolerance over the
+        // region (`|n × axis| · reach`), whatever the rounding.
+        if (scale + scale_error) * reach <= tolerance.linear {
             return Section::Rim;
         }
-        // `normal · p = d` at `p = origin + q + w·axis` reads
-        // `scale · (n̂ · q) = d − normal · origin − along · w`.
-        let offset = (d / length
-            - normal.dot(self.origin - remus_math::vec::Point3::new(0.0, 0.0, 0.0)))
-            / scale;
+        let low = scale - scale_error;
+        if low <= 0.0 {
+            return Section::Unreadable;
+        }
+        // `n̂ · p = d / |n|` at `p = origin + q + w·axis` reads
+        // `scale · (direction · q) = d / |n| − n̂ · origin − along · w`.
+        let origin = self.origin.0;
+        let at_origin: f64 = unit.0.iter().zip(origin).map(|(n, o)| n * o).sum();
+        let at_origin_size: f64 = unit.0.iter().zip(origin).map(|(n, o)| (n * o).abs()).sum();
+        let local = d / length - at_origin;
+        let local_error = gamma(12.0) * ((d / length).abs() + at_origin_size);
+        let offset = local / scale;
+        let slope = along / scale;
         let line = Line {
-            normal: [planar[0] / scale, planar[1] / scale],
+            normal: [pu / scale, pv / scale],
             offset,
-            slope: along / scale,
+            slope,
+            error: offset.abs().mul_add(scale_error, local_error) / low
+                + gamma(2.0).mul_add(offset.abs(), frame * reach),
+            slope_error: slope.abs().mul_add(scale_error, along_error) / low
+                + gamma(2.0) * slope.abs(),
+            turn: 2.0f64.mul_add(scale_error, pu_error + pv_error) / low,
         };
-        if line.offset.is_finite() && line.slope.is_finite() {
+        if [
+            line.offset,
+            line.slope,
+            line.error,
+            line.slope_error,
+            line.turn,
+        ]
+        .iter()
+        .all(|value| value.is_finite())
+        {
             Section::Side(line)
         } else {
             Section::Unreadable
@@ -388,13 +492,25 @@ fn corner_event(
     let margin = 4.0 * tolerance.linear;
     let (from, sine_before) = corner(first.before, second.before, tolerance)?;
     let (to, sine_after) = corner(first.after, second.after, tolerance)?;
-    // Drafted planes move the crossing with the height.
-    let drift = (first.drift + second.drift) / sine_before.min(sine_after);
+    let sine = sine_before.min(sine_after);
+    let radius = radii.before.max(radii.after);
+    let reach = from[0].hypot(from[1]).max(to[0].hypot(to[1]));
+    // Drafted planes move the crossing with the height; rounding in either
+    // line's offset or direction moves it too, by at most these.
+    let drift = (first.drift + second.drift) / sine;
+    let offsets = first.before.offset.abs()
+        + first.after.offset.abs()
+        + second.before.offset.abs()
+        + second.after.offset.abs();
+    let error = (first.turn + second.turn).mul_add(reach, first.error + second.error) / sine
+        + gamma(16.0) * (offsets / sine + reach + radius);
+    let exact = drift == 0.0 && error <= 0.25 * margin;
+    let widen = if exact { 0.0 } else { drift + error };
     let start = from[0].hypot(from[1]) - radii.before;
     let end = to[0].hypot(to[1]) - radii.after;
-    let least = segment_reach(from, to) - radii.before.max(radii.after);
-    let mut kind = crossing(start, end, least, margin, drift)?;
-    if start > margin + drift {
+    let least = segment_reach(from, to) - radius;
+    let mut kind = crossing(start, end, least, margin, widen)?;
+    if start > margin + widen {
         // Outside the wall the lines bound material only where the faces
         // meet: where they do not, the crossing (of two seam chamfers'
         // planes, say) is no corner of the body. Where they do, the edge
@@ -488,26 +604,45 @@ pub(super) fn certify<V: std::ops::Deref<Target = [FaceId]>>(
             continue;
         };
 
-        // The planar faces parallel to the axis that border the wall or a
-        // face that does.
-        let parallel = |face: FaceId| -> Result<Option<(Line, Line, f64)>, OffsetError> {
+        let radius_most = radius_before.max(radius_after);
+        // How far from the axis a face reaches, with the wall: the region a
+        // plane is read over.
+        let reach = |face: FaceId| -> Result<f64, OffsetError> {
+            let mut far = radius_most;
+            for vertex in remus_topology::explorer::face_vertices(topo, face)? {
+                let [x, y, _] = frame.local(topo.vertex(vertex)?.point());
+                far = far.max(x.hypot(y));
+            }
+            // Two points of the region lie within `2·far` of each other.
+            Ok(2.0 * far * (1.0 + gamma(4.0)))
+        };
+        // How a face's plane reads in the section, before and after.
+        let read = |face: FaceId| -> Result<Reading, OffsetError> {
             let data = topo.face(face)?;
             let FaceSurface::Plane { normal, d } = data.surface() else {
-                return Ok(None);
+                return Ok(Reading::Skip);
             };
             let outward = if data.is_reversed() { -1.0 } else { 1.0 };
-            let before = frame.line(*normal, *d, tolerance);
-            let after = moved(face).map(|(normal, d)| frame.line(normal, d, tolerance));
+            let reach = reach(face)?;
+            let replaced = moved(face);
+            // Any change to the plane at all, not only to its middle line.
+            #[allow(clippy::float_cmp)]
+            let moves = replaced.is_some_and(|(n, e)| n != *normal || e != *d);
+            let before = frame.line(*normal, *d, tolerance, reach);
+            let after = replaced.map(|(normal, d)| frame.line(normal, d, tolerance, reach));
             match (before, after) {
-                (Section::Rim, None | Some(Section::Rim)) => Ok(None),
-                (Section::Side(before), None) => Ok(Some((before, before, outward))),
+                // A cap in the source (its height within the linear
+                // tolerance over its whole region) is no side support: a
+                // tilt re-limits only the heights the faces span (a bored
+                // cap replaced by a tilted plane, its rim an ellipse), which
+                // the rebuild's own checks read. No hidden corner moves.
+                (Section::Rim, _) => Ok(Reading::Skip),
+                (Section::Side(before), None) => Ok(Reading::Plane(before, before, outward, false)),
                 (Section::Side(before), Some(Section::Side(after))) => {
-                    Ok(Some((before, after, outward)))
+                    Ok(Reading::Plane(before, after, outward, moves))
                 }
-                // A source plane that cannot be read bounds nothing the
-                // certificate relies on, unless it moves.
-                (Section::Unreadable, None) => Ok(None),
-                // A moved plane turning onto or off the axis, or one that
+                (Section::Unreadable, None) => Ok(Reading::Unread),
+                // A side plane turning across the axis, or a moved plane that
                 // cannot be read, is never skipped.
                 _ => Err(refusal(
                     RefusalKind::Unproven,
@@ -525,7 +660,7 @@ pub(super) fn certify<V: std::ops::Deref<Target = [FaceId]>>(
             let Some(&face) = faces.get(&index) else {
                 continue;
             };
-            if parallel(face)?.is_none() {
+            if matches!(read(face)?, Reading::Skip) {
                 continue;
             }
             ring.insert(index);
@@ -545,19 +680,28 @@ pub(super) fn certify<V: std::ops::Deref<Target = [FaceId]>>(
                 continue;
             };
             if let FaceSurface::Plane { normal, d } = topo.face(face)?.surface()
-                && matches!(frame.line(*normal, *d, tolerance), Section::Rim)
+                && matches!(
+                    frame.line(*normal, *d, tolerance, reach(face)?),
+                    Section::Rim
+                )
             {
                 caps.insert(index);
             }
         }
         let mut planes = Vec::new();
         let mut span_points = Vec::new();
+        let mut unread = None;
         for index in ring {
             let Some(&face) = faces.get(&index) else {
                 continue;
             };
-            let Some((before, after, outward)) = parallel(face)? else {
-                continue;
+            let (before, after, outward, moves) = match read(face)? {
+                Reading::Skip => continue,
+                Reading::Unread => {
+                    unread.get_or_insert(face);
+                    continue;
+                }
+                Reading::Plane(before, after, outward, moves) => (before, after, outward, moves),
             };
             // An edge of unknown reach: the face may span any height.
             let face_heights =
@@ -572,18 +716,29 @@ pub(super) fn certify<V: std::ops::Deref<Target = [FaceId]>>(
             let middle = 0.5 * (lo + hi);
             let half = 0.5 * (hi - lo).max(0.0);
             let drift = before.slope.abs().max(after.slope.abs()) * half;
+            let (before, after) = (before.at(middle), after.at(middle));
+            let error = before
+                .slope_error
+                .max(after.slope_error)
+                .mul_add(half, before.error.max(after.error));
+            let finite = |value: f64| {
+                if value.is_finite() {
+                    value
+                } else {
+                    f64::INFINITY
+                }
+            };
             let mut points = Vec::new();
             section_points(topo, face, &frame, &mut points)?;
             span_points.extend_from_slice(&points);
             planes.push(SectionPlane {
                 face,
-                before: before.at(middle),
-                after: after.at(middle),
-                drift: if drift.is_finite() {
-                    drift
-                } else {
-                    f64::INFINITY
-                },
+                before,
+                after,
+                drift: finite(drift),
+                error: finite(error),
+                turn: before.turn.max(after.turn),
+                moved: moves,
                 heights: face_heights,
                 outward,
                 points,
@@ -591,11 +746,19 @@ pub(super) fn certify<V: std::ops::Deref<Target = [FaceId]>>(
         }
         // Exact comparisons: any change at all moves the plane or the wall.
         #[allow(clippy::float_cmp)]
-        let changes = |line: &SectionPlane| {
-            radius_after != radius_before
-                || line.before.offset != line.after.offset
-                || line.before.normal != line.after.normal
-        };
+        let resized = radius_after != radius_before;
+        let changes = |plane: &SectionPlane| resized || plane.moved;
+        // A plane that cannot be read decides nothing: refuse whenever the
+        // edit could move anything it bounds.
+        if let Some(face) = unread
+            && (resized || planes.iter().any(|plane| plane.moved))
+        {
+            return Err(refusal(
+                RefusalKind::Unproven,
+                face,
+                "a face beside a cylinder wall cannot be read against it within the rounding bounds",
+            ));
+        }
         let shared = |planes: &[&SectionPlane]| {
             let lo = planes
                 .iter()
@@ -607,25 +770,29 @@ pub(super) fn certify<V: std::ops::Deref<Target = [FaceId]>>(
                 .fold(wall_heights[1], f64::min);
             hi - lo
         };
-        let radius_most = radius_before.max(radius_after);
-
         // A plane that stops cutting the wall, starts to, or only touches.
         for plane in planes.iter().filter(|plane| changes(plane)) {
             let start = plane.before.offset.abs() - radius_before;
             let end = plane.after.offset.abs() - radius_after;
+            let error = gamma(4.0).mul_add(
+                plane.before.offset.abs().max(plane.after.offset.abs()) + radius_most,
+                plane.error,
+            );
+            let exact = plane.drift == 0.0 && error <= 0.25 * margin;
+            let widen = if exact { 0.0 } else { plane.drift + error };
             // A plane tangent to the wall hides no chord: it is a blend
             // band's support, or the wall only touches the block.
-            if plane.drift == 0.0 && start.abs() <= margin {
+            if exact && start.abs() <= margin {
                 continue;
             }
             let least = if plane.before.offset.signum() == plane.after.offset.signum()
-                && plane.before.offset.abs().min(plane.after.offset.abs()) > plane.drift
+                && plane.before.offset.abs().min(plane.after.offset.abs()) > widen
             {
                 start.min(end)
             } else {
                 -radius_most
             };
-            let Some(mut kind) = crossing(start, end, least, margin, plane.drift) else {
+            let Some(mut kind) = crossing(start, end, least, margin, widen) else {
                 continue;
             };
             // Only a chord inside the material around the wall is hidden
@@ -633,7 +800,7 @@ pub(super) fn certify<V: std::ops::Deref<Target = [FaceId]>>(
             let chord_in_span = [(plane.before, radius_before), (plane.after, radius_after)]
                 .into_iter()
                 .any(|(line, radius)| {
-                    let near = (line.offset.abs() - plane.drift).max(0.0);
+                    let near = (line.offset.abs() - widen).max(0.0);
                     let half = radius.mul_add(radius, -(near * near));
                     if half < 0.0 {
                         return false;
@@ -719,6 +886,9 @@ mod tests {
             normal,
             offset,
             slope: 0.0,
+            error: 0.0,
+            slope_error: 0.0,
+            turn: 0.0,
         };
         let mut topo = Topology::new();
         SectionPlane {
@@ -726,6 +896,9 @@ mod tests {
             before: line,
             after: line,
             drift: 0.0,
+            error: 0.0,
+            turn: 0.0,
+            moved: false,
             heights: [0.0, 10.0],
             outward: 1.0,
             points: points.to_vec(),
@@ -796,6 +969,190 @@ mod tests {
         // Without the cap it is no proven corner.
         assert_eq!(
             corner_event(&right, &front, corner_shrink, apart, tolerance).map(|(kind, _)| kind),
+            Some(RefusalKind::Unproven)
+        );
+    }
+
+    use remus_math::surfaces::CylindricalSurface;
+    use remus_math::vec::Point3;
+    use remus_topology::edge::Edge;
+    use remus_topology::face::Face;
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::{OrientedEdge, Wire};
+
+    /// A face bounded by the polygon `points`, on `surface`.
+    fn polygon(topo: &mut Topology, points: &[[f64; 3]], surface: FaceSurface) -> FaceId {
+        let vertices: Vec<_> = points
+            .iter()
+            .map(|&[x, y, z]| topo.add_vertex(Vertex::new(Point3::new(x, y, z), 1e-7)))
+            .collect();
+        let edges = (0..vertices.len())
+            .map(|index| {
+                let edge = Edge::new(
+                    vertices[index],
+                    vertices[(index + 1) % vertices.len()],
+                    EdgeCurve::Line,
+                );
+                OrientedEdge::new(topo.add_edge(edge), true)
+            })
+            .collect();
+        let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+        topo.add_face(Face::new(wire, vec![], surface))
+    }
+
+    /// A quarter of a vertical wall of `radius` about `center`, over
+    /// `heights`, beside the plane faces `sides`: what the certificate reads.
+    fn wall_beside(
+        topo: &mut Topology,
+        center: [f64; 3],
+        radius: f64,
+        heights: [f64; 2],
+        sides: &[FaceId],
+    ) -> (FaceId, BTreeMap<usize, Vec<FaceId>>) {
+        let [x, y, z] = center;
+        let carrier = CylindricalSurface::with_ref_dir(
+            Point3::new(x, y, z),
+            Vec3::new(0.0, 0.0, 1.0),
+            radius,
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let wall = polygon(
+            topo,
+            &[
+                [x + radius, y, heights[0]],
+                [x, y + radius, heights[0]],
+                [x, y + radius, heights[1]],
+                [x + radius, y, heights[1]],
+            ],
+            FaceSurface::Cylinder(carrier),
+        );
+        let edge_faces = sides
+            .iter()
+            .enumerate()
+            .map(|(index, &side)| (index, vec![wall, side]))
+            .collect();
+        (wall, edge_faces)
+    }
+
+    fn refuses(
+        topo: &Topology,
+        edge_faces: &BTreeMap<usize, Vec<FaceId>>,
+        moved: FaceId,
+        plane: (Vec3, f64),
+    ) -> Option<RefusalKind> {
+        let planes = BTreeMap::from([(moved.index(), plane)]);
+        match certify(topo, edge_faces, &Motion::Planes(&planes), Tolerance::new()) {
+            Ok(()) => None,
+            Err(OffsetError::TopologyChange { kind, .. }) => Some(kind),
+            Err(other) => panic!("unexpected {other}"),
+        }
+    }
+
+    /// Review re-check 3, finding 1: the steep-draft regression with its
+    /// widths and slope scaled by 2²⁰. The plane's tilt, 9.54e-13, is below
+    /// the angular tolerance, but over a region a billion wide its height
+    /// changes by far more than the linear one: a side plane, moved to start
+    /// at x = 734 003 200, past the boss's edge at 629 145 600.
+    #[test]
+    fn a_tilt_below_the_angular_tolerance_is_no_rim_over_a_wide_region() {
+        let scale = 1_048_576.0;
+        let slope = 1e6 * scale;
+        let top = 1e-4;
+        let mut topo = Topology::new();
+        let left = polygon(
+            &mut topo,
+            &[
+                [0.0, 200.0 * scale, 0.0],
+                [0.0, 3400.0 * scale, 0.0],
+                [slope * top, 3400.0 * scale, top],
+                [slope * top, 200.0 * scale, top],
+            ],
+            FaceSurface::Plane {
+                normal: Vec3::new(1.0, 0.0, -slope),
+                d: 0.0,
+            },
+        );
+        let (_, edge_faces) = wall_beside(
+            &mut topo,
+            [-400.0 * scale, 1000.0 * scale, 0.0],
+            1000.0 * scale,
+            [0.0, top],
+            &[left],
+        );
+        let moved = (Vec3::new(1.0, 0.0, -slope), 700.0 * scale);
+        assert!(refuses(&topo, &edge_faces, left, moved).is_some());
+    }
+
+    /// Finding 2: `x = 2²⁰ z` replaced by `x = 2²² z` beside an r1700 boss
+    /// at x = −1000, over z ∈ [−2⁻¹², 2⁻¹²]. The middle line is the same,
+    /// but the drift grows from 256 to 1024 and near the top the plane no
+    /// longer cuts the boss: the replacement is a change.
+    #[test]
+    fn a_replacement_with_the_same_middle_line_is_a_change() {
+        let height = 2f64.powi(-12);
+        let mut topo = Topology::new();
+        let left = polygon(
+            &mut topo,
+            &[
+                [-256.0, -2000.0, -height],
+                [-256.0, 2000.0, -height],
+                [256.0, 2000.0, height],
+                [256.0, -2000.0, height],
+            ],
+            FaceSurface::Plane {
+                normal: Vec3::new(1.0, 0.0, -1_048_576.0),
+                d: 0.0,
+            },
+        );
+        let (_, edge_faces) = wall_beside(
+            &mut topo,
+            [-1000.0, 0.0, 0.0],
+            1700.0,
+            [-height, height],
+            &[left],
+        );
+        let replaced = (Vec3::new(1.0, 0.0, -4_194_304.0), 0.0);
+        assert_eq!(
+            refuses(&topo, &edge_faces, left, replaced),
+            Some(RefusalKind::Unproven)
+        );
+    }
+
+    /// Finding 3: a wall about (−32768, 0, 2³⁰), r280000, over a height of
+    /// 2⁻²², beside the plane −2⁻³⁹ x + z = 2³⁰ moved to d = 2³⁰ − 2⁻²².
+    /// Exactly, the moved plane reaches 294 912 from the axis at the top,
+    /// past the wall; read with `normal · origin` rounded, the plane seems to
+    /// stop at 262 144. The rounding bound makes the reading undecided.
+    #[test]
+    fn rounding_far_from_the_origin_widens_the_reading() {
+        let base = 2f64.powi(30);
+        let height = 2f64.powi(-22);
+        let tilt = 2f64.powi(-39);
+        let mut topo = Topology::new();
+        let side = polygon(
+            &mut topo,
+            &[
+                [0.0, -300_000.0, base],
+                [0.0, 300_000.0, base],
+                [131_072.0, 300_000.0, base + height],
+                [131_072.0, -300_000.0, base + height],
+            ],
+            FaceSurface::Plane {
+                normal: Vec3::new(-tilt, 0.0, 1.0),
+                d: base,
+            },
+        );
+        let (_, edge_faces) = wall_beside(
+            &mut topo,
+            [-32768.0, 0.0, base],
+            280_000.0,
+            [base, base + height],
+            &[side],
+        );
+        let moved = (Vec3::new(-tilt, 0.0, 1.0), base - height);
+        assert_eq!(
+            refuses(&topo, &edge_faces, side, moved),
             Some(RefusalKind::Unproven)
         );
     }
@@ -887,7 +1244,8 @@ mod tests {
         };
         let tolerance = Tolerance::new();
         // x − z/10000 = 7: the line x = 7 + z/10000.
-        let Section::Side(line) = frame.line(Vec3::new(1.0, 0.0, -1e-4), 7.0, tolerance) else {
+        let Section::Side(line) = frame.line(Vec3::new(1.0, 0.0, -1e-4), 7.0, tolerance, 100.0)
+        else {
             panic!("a drafted plane is a side")
         };
         for z in [0.0, 9.0, 18.0] {
@@ -896,14 +1254,20 @@ mod tests {
                 "z {z}"
             );
         }
+        // The same tilt over a region a billion wide is no rim.
+        assert!(matches!(
+            frame.line(Vec3::new(1e-13, 0.0, 1.0), 3.0, tolerance, 1e9),
+            Section::Side(_)
+        ));
         // A rim plane is no line of the section; a face within 5e-13 of
         // across the axis (`x = 10⁶ · z`) still is one.
-        assert!(matches!(frame.line(w, 3.0, tolerance), Section::Rim));
+        assert!(matches!(frame.line(w, 3.0, tolerance, 100.0), Section::Rim));
         assert!(matches!(
-            frame.line(Vec3::new(1e-13, 0.0, 1.0), 3.0, tolerance),
+            frame.line(Vec3::new(1e-13, 0.0, 1.0), 3.0, tolerance, 100.0),
             Section::Rim
         ));
-        let Section::Side(steep) = frame.line(Vec3::new(1.0, 0.0, -1e6), 0.0, tolerance) else {
+        let Section::Side(steep) = frame.line(Vec3::new(1.0, 0.0, -1e6), 0.0, tolerance, 100.0)
+        else {
             panic!("a steep plane is a side")
         };
         assert!(
@@ -920,11 +1284,17 @@ mod tests {
             normal: [1.0, 0.0],
             offset: 4.25,
             slope: 0.0,
+            error: 0.0,
+            slope_error: 0.0,
+            turn: 0.0,
         };
         let y = Line {
             normal: [0.0, -1.0],
             offset: 3.25,
             slope: 0.0,
+            error: 0.0,
+            slope_error: 0.0,
+            turn: 0.0,
         };
         let (point, sine) = corner(x, y, tolerance).unwrap();
         assert!((sine - 1.0).abs() < 1e-15);
