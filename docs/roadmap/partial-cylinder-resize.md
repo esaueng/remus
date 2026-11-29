@@ -8,17 +8,25 @@ and in the packaged WASM. General partial walls remain open under P-Class 6.5;
 consumer deployment is tracked by the committed-package channel, not here.
 
 Outward partial walls of any angular footprint are now qualified natively when
-every side lies on a plane through the axis and every rim on a plane
+every side lies on a plane parallel to the axis and every rim on a plane
 perpendicular to it: for example the Gentle-Gecko boss, a three-quarter turn
-below a block top and a full seamed turn above it, and a half-turn boss on a
-block face. Volume is checked against `½ (r₁² − r₀²) · A`, where `A` is the
-exact (angle, height) footprint area from the wall's rims. Clearance
+below a block top and a full seamed turn above it, a half-turn boss on a
+block face, and a corner boss whose block face has been moved off its axis.
+A side on a plane through the axis slides radially; a side on a plane at
+distance `d` off the axis slides along that plane, which must cut the wall at
+both radii (`d < r`), so shrinking past it is a typed `TopologyChange`.
+Volume is checked by the divergence theorem with `F = ½ρ`: the wall changes
+by `½ (r₁² A₁ − r₀² A₀)`, where `A` is the exact (angle, height) footprint
+area from the wall's rims (unchanged for radial sides), and each side off the
+axis adds `½ d h (s₀ − s₁)` for its slide along the plane. Clearance
 over-approximates the sweep by the full annular slab over the wall's height
-(`crates/offset/src/move_faces/partial_cylinder.rs`), so a contact with any
-other face, or a vertex that cannot slide along an outward radial edge, is a
-typed `TopologyChange` refusal. Evidence:
-`crates/io/tests/gecko_boss_diameter_resize.rs`. Reversed (concave) partial
-walls, non-radial side planes and four-edge half walls remain open.
+(`crates/offset/src/move_faces/partial_cylinder.rs`), bounded both by a box
+in the wall's frame and by each edge's distance from the axis, so a contact
+with any other face, or a vertex that cannot slide outward along its own
+line, is a typed `TopologyChange` refusal. Evidence:
+`crates/io/tests/gecko_boss_diameter_resize.rs`,
+`crates/operations/tests/resize_boss_off_axis_side.rs`. Reversed (concave)
+partial walls and four-edge half walls remain open.
 
 ## Intended behavior
 
