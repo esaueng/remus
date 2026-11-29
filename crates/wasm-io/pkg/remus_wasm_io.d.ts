@@ -82,12 +82,19 @@ export class RemusIo {
     exportStepWithOptions(bodies: Uint8Array, options?: string | null): Uint8Array;
     /**
      * Tessellate the solids of an arena document into one binary STL.
+     *
+     * `deflection` caps the chord height and the optional
+     * `angularTolerance` caps, in radians, the tangent turn along one
+     * segment, within `(0, π/2]`. Without it the default cap of 0.35 rad
+     * applies. Rust callers keep [`export_stl`](Self::export_stl).
      */
-    exportStl(bodies: Uint8Array, deflection: number): Uint8Array;
+    exportStl(bodies: Uint8Array, deflection: number, angular_tolerance?: number | null): Uint8Array;
     /**
-     * Tessellate the solids of an arena document into one ASCII STL.
+     * Tessellate the solids of an arena document into one ASCII STL, with
+     * the tolerances of [`export_stl_with_tolerance`](Self::export_stl_with_tolerance).
+     * Rust callers keep [`export_stl_ascii`](Self::export_stl_ascii).
      */
-    exportStlAscii(bodies: Uint8Array, deflection: number): Uint8Array;
+    exportStlAscii(bodies: Uint8Array, deflection: number, angular_tolerance?: number | null): Uint8Array;
     /**
      * Restate an IGES file's 186 solids as ISO 10303-21 text in millimetres
      * (UTF-8 bytes): exactly what `importIgesBrep` builds its solids from.

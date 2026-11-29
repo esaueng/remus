@@ -226,14 +226,20 @@ export class RemusIo {
     }
     /**
      * Tessellate the solids of an arena document into one binary STL.
+     *
+     * `deflection` caps the chord height and the optional
+     * `angularTolerance` caps, in radians, the tangent turn along one
+     * segment, within `(0, π/2]`. Without it the default cap of 0.35 rad
+     * applies. Rust callers keep [`export_stl`](Self::export_stl).
      * @param {Uint8Array} bodies
      * @param {number} deflection
+     * @param {number | null} [angular_tolerance]
      * @returns {Uint8Array}
      */
-    exportStl(bodies, deflection) {
+    exportStl(bodies, deflection, angular_tolerance) {
         const ptr0 = passArray8ToWasm0(bodies, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.remusio_exportStl(this.__wbg_ptr, ptr0, len0, deflection);
+        const ret = wasm.remusio_exportStl(this.__wbg_ptr, ptr0, len0, deflection, !isLikeNone(angular_tolerance), isLikeNone(angular_tolerance) ? 0 : angular_tolerance);
         if (ret[3]) {
             throw takeFromExternrefTable0(ret[2]);
         }
@@ -242,15 +248,18 @@ export class RemusIo {
         return v2;
     }
     /**
-     * Tessellate the solids of an arena document into one ASCII STL.
+     * Tessellate the solids of an arena document into one ASCII STL, with
+     * the tolerances of [`export_stl_with_tolerance`](Self::export_stl_with_tolerance).
+     * Rust callers keep [`export_stl_ascii`](Self::export_stl_ascii).
      * @param {Uint8Array} bodies
      * @param {number} deflection
+     * @param {number | null} [angular_tolerance]
      * @returns {Uint8Array}
      */
-    exportStlAscii(bodies, deflection) {
+    exportStlAscii(bodies, deflection, angular_tolerance) {
         const ptr0 = passArray8ToWasm0(bodies, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.remusio_exportStlAscii(this.__wbg_ptr, ptr0, len0, deflection);
+        const ret = wasm.remusio_exportStlAscii(this.__wbg_ptr, ptr0, len0, deflection, !isLikeNone(angular_tolerance), isLikeNone(angular_tolerance) ? 0 : angular_tolerance);
         if (ret[3]) {
             throw takeFromExternrefTable0(ret[2]);
         }
