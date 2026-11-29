@@ -277,6 +277,27 @@ impl AnalyticClassifier {
 }
 
 /// Classify against combined plane + cylinder + cone constraints.
+/// The radius the convex model allows a cone constraint `axial` from its
+/// apex: interpolated between its rims, or their midpoint on a cone shorter
+/// than the linear tolerance. The containment proof reads the same law
+/// ([`cone_round_law`]).
+fn cone_expected_radius(
+    axial: f64,
+    z_min: f64,
+    z_max: f64,
+    r_min: f64,
+    r_max: f64,
+    tol: Tolerance,
+) -> f64 {
+    let dz = z_max - z_min;
+    let t = if dz.abs() > tol.linear {
+        (axial - z_min) / dz
+    } else {
+        0.5
+    };
+    r_min + t * (r_max - r_min)
+}
+
 fn classify_convex_analytic(
     centroid: Point3,
     tol: Tolerance,
@@ -315,13 +336,7 @@ fn classify_convex_analytic(
         if axial < z_min - tl || axial > z_max + tl {
             return FaceClass::Outside;
         }
-        let dz = z_max - z_min;
-        let t = if dz.abs() > tol.linear {
-            (axial - z_min) / dz
-        } else {
-            0.5
-        };
-        let expected_r = r_min + t * (r_max - r_min);
+        let expected_r = cone_expected_radius(axial, z_min, z_max, r_min, r_max, tol);
         let projected = axis * axial;
         let radial_vec = diff_v - projected;
         let radial_dist = radial_vec.length();
@@ -1406,12 +1421,6 @@ fn solid_within_constraints(
                     {
                         return Some(false);
                     }
-                    let dz = z_max - z_min;
-                    let slope = if dz.abs() > tol.linear {
-                        (r_max - r_min) / dz
-                    } else {
-                        0.0
-                    };
                     // The cone's radius at a point `q` relative to its apex
                     // is `r_min + slope · (axis · q − z_min)`, affine in the
                     // point, as the classifier interpolates it. The excess
@@ -1419,11 +1428,7 @@ fn solid_within_constraints(
                     // largest radius less its least allowed one, which a
                     // generator running from one rim to the other would fail
                     // although it lies on the cone.
-                    let law = RoundLaw {
-                        r_min,
-                        slope,
-                        z_min,
-                    };
+                    let law = cone_round_law(z_min, z_max, r_min, r_max, tol);
                     if !span.within_round(origin, axis, law, slack) {
                         return Some(false);
                     }
@@ -1496,6 +1501,28 @@ struct RoundLaw {
     z_min: f64,
 }
 
+/// The law the containment proof reads a cone constraint by: the model's
+/// own radius ([`cone_expected_radius`]) as an affine function of the axial
+/// coordinate. A cone shorter than the linear tolerance is read at its rims'
+/// midpoint, as the model reads it, not at `r_min`; a non-finite rim radius
+/// leaves the law outside [`DOMAIN`].
+fn cone_round_law(z_min: f64, z_max: f64, r_min: f64, r_max: f64, tol: Tolerance) -> RoundLaw {
+    let dz = z_max - z_min;
+    if dz.abs() > tol.linear {
+        RoundLaw {
+            r_min,
+            slope: (r_max - r_min) / dz,
+            z_min,
+        }
+    } else {
+        RoundLaw {
+            r_min: r_min + 0.5 * (r_max - r_min),
+            slope: 0.0,
+            z_min,
+        }
+    }
+}
+
 impl RoundLaw {
     /// Whether the law lies in the domain [`DOMAIN`] proves the bounds for.
     fn in_domain(self) -> bool {
@@ -1551,10 +1578,11 @@ impl EdgeSpan {
         let start = topo.vertex(edge.start()).ok()?.point();
         let end = topo.vertex(edge.end()).ok()?.point();
         let (t0, t1) = edge.domain_with_endpoints(start, end);
-        let (t0, t1) = (t0.min(t1), t0.max(t1));
+        // Checked before ordering: `min` and `max` drop a NaN.
         if !(t0.is_finite() && t1.is_finite()) {
             return None;
         }
+        let (t0, t1) = (t0.min(t1), t0.max(t1));
         Some(match edge.curve() {
             EdgeCurve::Line => Self::Hull(vec![start, end]),
             EdgeCurve::Circle(c) => Self::Conic {
@@ -2320,6 +2348,39 @@ mod round_bound_tests {
         // Within the domain the same point reads as it should.
         assert!(point.within_round(origin(), axis, steep(1.0, 1.0), SLACK));
         assert!(!point.within_round(origin(), axis, steep(-1.0, 1.0), SLACK));
+    }
+
+    /// Re-check reproducer: a cone 2⁻¹² long, under a linear tolerance of
+    /// 2⁻¹⁰, with rims of radius 256 and 128. The model reads a cone shorter
+    /// than the tolerance at its rims' midpoint, 192; the proof read it at
+    /// `r_min`, 256, and passed the generator from `(256, 0, −2⁻¹¹)` to
+    /// `(128, 0, −2⁻¹²)`, 64 past the model's radius. The proof's law is the
+    /// model's radius, on short cones bit for bit and on others to rounding.
+    #[test]
+    fn short_cone_is_read_at_the_models_radius() {
+        let tol = Tolerance {
+            linear: 2.0_f64.powi(-10),
+            ..Tolerance::new()
+        };
+        let (z_min, z_max) = (-(2.0_f64.powi(-11)), -(2.0_f64.powi(-12)));
+        let law = cone_round_law(z_min, z_max, 256.0, 128.0, tol);
+        for axial in [z_min, 0.5 * (z_min + z_max), z_max] {
+            let model = cone_expected_radius(axial, z_min, z_max, 256.0, 128.0, tol);
+            assert!((law.at(axial) - model).abs() == 0.0, "axial {axial}");
+        }
+        let generator = EdgeSpan::Hull(vec![
+            Point3::new(256.0, 0.0, z_min),
+            Point3::new(128.0, 0.0, z_max),
+        ]);
+        assert!(!generator.within_round(origin(), z(), law, 10.0 * tol.linear));
+        let tol = Tolerance::new();
+        let law = cone_round_law(1000.0, 2000.0, 200.0, 400.0, tol);
+        for axial in [1000.0, 1251.0, 2000.0] {
+            let model = cone_expected_radius(axial, 1000.0, 2000.0, 200.0, 400.0, tol);
+            assert!((law.at(axial) - model).abs() <= 1e-12, "axial {axial}");
+        }
+        assert!(!cone_round_law(0.0, 1.0, 1.0, f64::NAN, tol).in_domain());
+        assert!(!cone_round_law(0.0, 1e-9, 1.0, f64::INFINITY, tol).in_domain());
     }
 
     /// Re-check reproducer: a unit circle about `(99999999995, 99999999995,
