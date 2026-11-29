@@ -96,7 +96,7 @@ fn legacy_move_translation_invariant_blend_region(
             return Err(remus_offset::OffsetError::UnsupportedMoveFace {
                 face: reference,
                 surface_type: surface.type_tag(),
-                cause: remus_offset::UnsupportedMoveCause::Unclassified,
+                cause: remus_offset::UnsupportedMoveCause::NonPlanarSelection,
                 reason: "blend-aware translation requires planar selected faces".into(),
             }
             .into());
@@ -107,7 +107,7 @@ fn legacy_move_translation_invariant_blend_region(
             return Err(remus_offset::OffsetError::UnsupportedMoveFace {
                 face,
                 surface_type: topo.face(face)?.surface().type_tag(),
-                cause: remus_offset::UnsupportedMoveCause::Unclassified,
+                cause: remus_offset::UnsupportedMoveCause::NonPlanarSelection,
                 reason: "blend-aware translation requires planar selected faces".into(),
             }
             .into());

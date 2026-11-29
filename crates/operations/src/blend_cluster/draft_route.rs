@@ -58,10 +58,10 @@ use super::{
     BlendCluster, BlendClusterError, Convexity, StageBlend, recognize_blend_cluster,
     remove_blend_cluster,
 };
-use crate::OperationsError;
 use crate::copy::copy_solid_between_with_entity_map;
 use crate::draft::{Taper, draft_sharp};
 use crate::evolution::EvolutionMap;
+use crate::{OperationsError, RefusalKind};
 
 fn unsupported(reason: impl Into<String>) -> OperationsError {
     OperationsError::Unsupported {
@@ -70,11 +70,20 @@ fn unsupported(reason: impl Into<String>) -> OperationsError {
     }
 }
 
+fn construction_refused(kind: RefusalKind, reason: impl Into<String>) -> OperationsError {
+    OperationsError::UnsupportedEdit {
+        operation: "draft",
+        kind,
+        reason: reason.into(),
+    }
+}
+
 /// A refusal's own reason, without the operation prefix a nested
 /// [`OperationsError::Unsupported`] would repeat.
 fn reason_of(error: &OperationsError) -> String {
     match error {
-        OperationsError::Unsupported { reason, .. } => reason.clone(),
+        OperationsError::Unsupported { reason, .. }
+        | OperationsError::UnsupportedEdit { reason, .. } => reason.clone(),
         other => other.to_string(),
     }
 }
@@ -171,10 +180,13 @@ impl SharpBody {
         let restoration = match remove_blend_cluster(work, self.solid, &cluster) {
             Ok(restoration) => restoration,
             Err(OperationsError::BlendCluster(error)) => {
-                return Err(unsupported(format!(
-                    "a blend on a face the draft re-trims has to be removed and \
+                return Err(construction_refused(
+                    error.refusal_kind(),
+                    format!(
+                        "a blend on a face the draft re-trims has to be removed and \
                      re-applied, and it does not remove to its sharp edges: {error}"
-                )));
+                    ),
+                ));
             }
             Err(error) => return Err(error),
         };
@@ -269,12 +281,15 @@ fn build(
             if body.groups.is_empty() {
                 return Ok(None);
             }
-            return Err(unsupported(format!(
-                "with the blends in the way removed to their sharp edges the body \
+            return Err(construction_refused(
+                refusal.error.refusal_kind(),
+                format!(
+                    "with the blends in the way removed to their sharp edges the body \
                  still does not draft (faces and corners are those of the sharp \
                  body): {}",
-                reason_of(&refusal.error)
-            )));
+                    reason_of(&refusal.error)
+                ),
+            ));
         };
         body.remove(work, cluster)?;
     };
@@ -366,7 +381,7 @@ fn drafted_edge(
         ends[0] + span * 0.5
     } else {
         midpoint(data, was[0], was[1]).ok_or_else(|| {
-            unsupported(
+            construction_refused(RefusalKind::Unproven,
                 "a sharp edge restored for the draft has no parameter range to find                  it again by on the drafted body",
             )
         })?
@@ -385,14 +400,16 @@ fn drafted_edge(
             continue;
         }
         if found.replace(candidate).is_some() {
-            return Err(unsupported(
+            return Err(construction_refused(
+                RefusalKind::Unproven,
                 "a sharp edge restored for the draft has more than one image on the \
                  drafted body",
             ));
         }
     }
     found.ok_or_else(|| {
-        unsupported(
+        construction_refused(
+            RefusalKind::Unproven,
             "a sharp edge a blend was removed from does not survive the draft, so \
              the blend has nothing to be re-applied to",
         )
@@ -560,10 +577,13 @@ fn reblend_refusal(refusal: ReblendRefusal) -> OperationsError {
              stripes meet there (unsupported vertex blend; {reason})"
         ))
     } else {
-        unsupported(format!(
-            "the sharp body drafts, but the blends removed for it cannot be \
+        construction_refused(
+            RefusalKind::Unproven,
+            format!(
+                "the sharp body drafts, but the blends removed for it cannot be \
              re-applied at their recorded radii: {reason}"
-        ))
+            ),
+        )
     }
 }
 
@@ -580,6 +600,11 @@ mod tests {
             OperationsError::Unsupported {
                 operation: "draft",
                 reason,
+            }
+            | OperationsError::UnsupportedEdit {
+                operation: "draft",
+                reason,
+                ..
             } => reason,
             other => panic!("expected a typed draft refusal, got {other:?}"),
         }

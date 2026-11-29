@@ -64,6 +64,7 @@ pub(crate) fn replace_surface_with_entity_map(
         let report = crate::validate::validate_solid(topo, result.solid)?;
         if !report.is_valid() {
             return Err(remus_offset::OffsetError::TopologyChange {
+                kind: remus_offset::RefusalKind::Unproven,
                 face: Some(face),
                 edge: None,
                 reason: format!(
@@ -215,6 +216,7 @@ pub(crate) fn register_fresh_pcurves_where(
                 let oriented_start = if oriented.is_forward() { start } else { end };
                 let domain = edge.strict_domain().map_err(|error| {
                     remus_offset::OffsetError::TopologyChange {
+                        kind: remus_offset::RefusalKind::Unproven,
                         face: Some(face_id),
                         edge: Some(edge_id),
                         reason: format!("result edge has no trim authority: {error}"),

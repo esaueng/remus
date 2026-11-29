@@ -1161,9 +1161,14 @@ mod tests {
                     assert_watertight_at(&topo, result, 0.002_878_027_577_040_323);
                     assert_watertight_at(&topo, result, 0.1);
                 }
-                Err(OperationsError::Unsupported {
-                    operation: "draft", ..
-                }) => refused += 1,
+                Err(
+                    OperationsError::Unsupported {
+                        operation: "draft", ..
+                    }
+                    | OperationsError::UnsupportedEdit {
+                        operation: "draft", ..
+                    },
+                ) => refused += 1,
                 Err(err) => assert!(
                     matches!(err, OperationsError::InvalidInput { .. }),
                     "face {}: unexpected error {err:?}",

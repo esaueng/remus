@@ -1044,10 +1044,9 @@ pub fn plane_cylinder_fillet(
         if !inward {
             return Ok(None);
         }
-        // No engine below can fit a ball that does not fit, so this is a
-        // verdict on the radius rather than on this path. Name it, instead of
-        // declining to the walker and letting the caller read a bare partial
-        // result that reads exactly like an internal failure.
+        // Keep the qualified clearance bound in the diagnostic and record
+        // whether the contact circle actually collapses or only gets too small
+        // for the current construction.
         let Some(&edge) = spine.edges().first() else {
             return Ok(None);
         };
@@ -1056,6 +1055,7 @@ pub fn plane_cylinder_fillet(
             face: face_plane,
             requested_radius: radius,
             available_radius: max_radius,
+            margin_only: radius < r_c,
         });
     }
 

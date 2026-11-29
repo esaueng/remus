@@ -20,7 +20,6 @@ use remus_math::mat::Mat4;
 use remus_math::surfaces::CylindricalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_offset::OffsetError;
-use remus_operations::OperationsError;
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::extrude::extrude;
 use remus_operations::measure::{face_area, solid_volume};
@@ -29,6 +28,7 @@ use remus_operations::push_pull::move_faces;
 use remus_operations::tessellate::{is_watertight, tessellate_solid_with_tolerance};
 use remus_operations::transform::transform_solid;
 use remus_operations::validate::validate_solid;
+use remus_operations::{OperationsError, RefusalKind};
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
 use remus_topology::explorer::{face_vertices, solid_entity_counts, solid_faces};
@@ -1046,5 +1046,38 @@ fn a_widening_cap_refuses_to_sweep_into_a_fixed_post() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn conical_cap_apex_limit_excludes_the_positive_radius_margin() {
+    let mut topo = Topology::new();
+    let solid = make_cone(&mut topo, 10.0, 5.0, 5.0).unwrap();
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let cap = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&face| {
+            topo.face(face)
+                .unwrap()
+                .effective_plane_normal()
+                .is_some_and(|n| n.dot(up) > 0.99)
+        })
+        .unwrap();
+    let counts = solid_entity_counts(&topo, solid).unwrap();
+    for (distance, kind) in [
+        (5.0 - 5e-8, RefusalKind::Unproven),
+        (5.0, RefusalKind::Limit),
+        (5.01, RefusalKind::Limit),
+    ] {
+        let error = move_faces(&mut topo, solid, &[cap], distance).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("conical cap reaches or crosses its support apex"),
+            "{error}"
+        );
+        assert_eq!(error.refusal_kind(), kind, "distance {distance}: {error}");
+        assert_eq!(solid_entity_counts(&topo, solid).unwrap(), counts);
     }
 }

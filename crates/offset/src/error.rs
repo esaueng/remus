@@ -4,6 +4,32 @@ use remus_topology::edge::EdgeId;
 use remus_topology::face::FaceId;
 use remus_topology::solid::SolidId;
 
+/// Evidence behind a refused direct edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalKind {
+    /// The requested geometry hits a proven geometric limit.
+    Limit,
+    /// The available construction or certificate did not establish a valid result.
+    Unproven,
+    /// No construction or certificate is implemented for this configuration.
+    Unsupported,
+    /// The arguments or source do not define a valid request.
+    InvalidInput,
+}
+
+impl RefusalKind {
+    /// Stable diagnostic name.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Limit => "limit",
+            Self::Unproven => "unproven",
+            Self::Unsupported => "unsupported",
+            Self::InvalidInput => "invalid_input",
+        }
+    }
+}
+
 /// Errors from solid offset operations.
 #[derive(Debug, thiserror::Error)]
 pub enum OffsetError {
@@ -59,9 +85,11 @@ pub enum OffsetError {
         reason: String,
     },
 
-    /// The requested move would alter the source adjacency graph.
+    /// The move failed a check for preserving source adjacency.
     #[error("move-face would change topology at face {face:?}, edge {edge:?}: {reason}")]
     TopologyChange {
+        /// Evidence available at the refusal site.
+        kind: RefusalKind,
         /// Source face nearest the detected change, when applicable.
         face: Option<FaceId>,
         /// Source edge nearest the detected change, when applicable.
@@ -114,6 +142,26 @@ pub enum OffsetError {
     CollapsedSolid,
 }
 
+impl OffsetError {
+    /// Evidence behind this refusal.
+    #[must_use]
+    pub const fn refusal_kind(&self) -> RefusalKind {
+        match self {
+            Self::TopologyChange { kind, .. } => *kind,
+            Self::UnsupportedMoveFace { cause, .. } => cause.refusal_kind(),
+            Self::MoveGroupMismatch { .. } => RefusalKind::Unsupported,
+            Self::InvalidInput { .. } | Self::FaceNotInSolid { .. } => RefusalKind::InvalidInput,
+            Self::CollapsedSolid | Self::SelfIntersection { .. } => RefusalKind::Limit,
+            Self::ShellInterference(interference) => interference.kind.refusal_kind(),
+            Self::Topology(_)
+            | Self::Math(_)
+            | Self::AnalysisFailed { .. }
+            | Self::IntersectionFailed { .. }
+            | Self::AssemblyFailed { .. } => RefusalKind::Unproven,
+        }
+    }
+}
+
 /// Typed cause of an [`OffsetError::UnsupportedMoveFace`] refusal.
 ///
 /// [`code`](Self::code) is the stable machine-readable name of each cause.
@@ -124,6 +172,68 @@ pub enum UnsupportedMoveCause {
     /// No finer typed cause is recorded for this refusal yet; the
     /// human-readable `reason` describes it.
     Unclassified,
+    /// The replacement vertex projector supports only planes and cylinders.
+    VertexProjectionSurface,
+    /// A moved vertex is constrained by a surface this solver cannot project onto.
+    VertexSupportSurface,
+    /// This move route requires planar selected faces.
+    NonPlanarSelection,
+    /// The replacement plane is outside the admitted range of orientations.
+    ReplacementPlaneOrientation,
+    /// The cylinder replacement changes axis direction.
+    ReplacementCylinderAxisDirection,
+    /// The replacement cylinder is not coaxial with the source.
+    ReplacementCylinderAxisOffset,
+    /// The source and replacement surface types have no qualified re-limitation.
+    ReplacementSurfacePair,
+    /// The selected carrier no longer matches the cylindrical move plan.
+    CylindricalMoveClassificationChanged,
+    /// The radial move route admits only inward-facing bore walls.
+    RadialMoveOutwardWall,
+    /// A moved bore wall has inner trim wires.
+    BoreInnerTrim,
+    /// A bore support plane is not perpendicular to the bore axis.
+    BoreSupportAlignment,
+    /// A bore rim does not have the required circular carrier.
+    BoreRimCurve,
+    /// The bore does not have two qualified circular rims.
+    BoreRimCount,
+    /// The partial-wall certificate was given a noncylindrical source.
+    WallSourceSurface,
+    /// A cylinder side is not an axial line.
+    WallSideCurve,
+    /// A partial wall rim is not a coaxial circle on the wall.
+    PartialWallRimAlignment,
+    /// The cylinder wall certificate supports only line and circle boundaries.
+    WallBoundaryCurve,
+    /// A cylinder boundary edge has no adjacency record.
+    WallEdgeAdjacency,
+    /// The wall has no measurable axial extent.
+    WallAxialSpan,
+    /// A wall has no supports or lacks the distinct supports its route requires.
+    WallSupportCount,
+    /// The wall certificate requires planar supports.
+    WallSupportSurface,
+    /// The wall supports do not have the required orientation to its axis.
+    WallSupportAlignment,
+    /// A side plane does not cut the source wall clear of the tangency margin.
+    PartialWallSideTangency,
+    /// The quarter-wall wire does not have the required side and rim layout.
+    QuarterWallBoundaryLayout,
+    /// A quarter-wall rim lacks authoritative trim parameters.
+    QuarterWallRimTrim,
+    /// A rim is not a coaxial quarter circle or is missing.
+    QuarterWallRimShape,
+    /// The two quarter-wall rims bound different sectors.
+    QuarterWallRimSector,
+    /// The supports are not those of one quarter-sector prism.
+    QuarterWallSupportLayout,
+    /// The quarter-wall sweep certificate only covers planar obstacles.
+    QuarterWallObstacleSurface,
+    /// The obstacle has no boundary or uses curved edges outside the quarter-wall certificate.
+    QuarterWallObstacleBoundary,
+    /// An obstacle has non-finite coordinates in the clearance chart.
+    QuarterWallObstacleCoordinates,
     /// A partial (not full-turn) cylindrical wall facing into the material,
     /// such as a blind bore segment: partial-wall resize supports outward
     /// quarter walls with radial planar sides only.
@@ -142,11 +252,83 @@ pub enum UnsupportedMoveCause {
 }
 
 impl UnsupportedMoveCause {
+    /// Refusal class for this cause, independent of its historical wire category.
+    #[must_use]
+    pub const fn refusal_kind(self) -> RefusalKind {
+        match self {
+            Self::CylindricalMoveClassificationChanged
+            | Self::PartialWallSideTangency
+            | Self::QuarterWallRimTrim
+            | Self::QuarterWallRimSector => RefusalKind::Unproven,
+            Self::WallEdgeAdjacency
+            | Self::WallAxialSpan
+            | Self::QuarterWallObstacleCoordinates => RefusalKind::InvalidInput,
+            Self::Unclassified
+            | Self::PartialReversedWall
+            | Self::UnsupportedNeighbor { .. }
+            | Self::VertexProjectionSurface
+            | Self::VertexSupportSurface
+            | Self::NonPlanarSelection
+            | Self::ReplacementPlaneOrientation
+            | Self::ReplacementCylinderAxisDirection
+            | Self::ReplacementCylinderAxisOffset
+            | Self::ReplacementSurfacePair
+            | Self::RadialMoveOutwardWall
+            | Self::BoreInnerTrim
+            | Self::BoreSupportAlignment
+            | Self::BoreRimCurve
+            | Self::BoreRimCount
+            | Self::WallSourceSurface
+            | Self::WallSideCurve
+            | Self::PartialWallRimAlignment
+            | Self::WallBoundaryCurve
+            | Self::WallSupportCount
+            | Self::WallSupportSurface
+            | Self::WallSupportAlignment
+            | Self::QuarterWallBoundaryLayout
+            | Self::QuarterWallRimShape
+            | Self::QuarterWallSupportLayout
+            | Self::QuarterWallObstacleSurface
+            | Self::QuarterWallObstacleBoundary => RefusalKind::Unsupported,
+        }
+    }
+
     /// Stable lowercase snake-case code of this cause.
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
             Self::Unclassified => "unclassified",
+            Self::VertexProjectionSurface => "vertex_projection_surface",
+            Self::VertexSupportSurface => "vertex_support_surface",
+            Self::NonPlanarSelection => "non_planar_selection",
+            Self::ReplacementPlaneOrientation => "replacement_plane_orientation",
+            Self::ReplacementCylinderAxisDirection => "replacement_cylinder_axis_direction",
+            Self::ReplacementCylinderAxisOffset => "replacement_cylinder_axis_offset",
+            Self::ReplacementSurfacePair => "replacement_surface_pair",
+            Self::CylindricalMoveClassificationChanged => "cylindrical_move_classification_changed",
+            Self::RadialMoveOutwardWall => "radial_move_outward_wall",
+            Self::BoreInnerTrim => "bore_inner_trim",
+            Self::BoreSupportAlignment => "bore_support_alignment",
+            Self::BoreRimCurve => "bore_rim_curve",
+            Self::BoreRimCount => "bore_rim_count",
+            Self::WallSourceSurface => "wall_source_surface",
+            Self::WallSideCurve => "wall_side_curve",
+            Self::PartialWallRimAlignment => "partial_wall_rim_alignment",
+            Self::WallBoundaryCurve => "wall_boundary_curve",
+            Self::WallEdgeAdjacency => "wall_edge_adjacency",
+            Self::WallAxialSpan => "wall_axial_span",
+            Self::WallSupportCount => "wall_support_count",
+            Self::WallSupportSurface => "wall_support_surface",
+            Self::WallSupportAlignment => "wall_support_alignment",
+            Self::PartialWallSideTangency => "partial_wall_side_tangency",
+            Self::QuarterWallBoundaryLayout => "quarter_wall_boundary_layout",
+            Self::QuarterWallRimTrim => "quarter_wall_rim_trim",
+            Self::QuarterWallRimShape => "quarter_wall_rim_shape",
+            Self::QuarterWallRimSector => "quarter_wall_rim_sector",
+            Self::QuarterWallSupportLayout => "quarter_wall_support_layout",
+            Self::QuarterWallObstacleSurface => "quarter_wall_obstacle_surface",
+            Self::QuarterWallObstacleBoundary => "quarter_wall_obstacle_boundary",
+            Self::QuarterWallObstacleCoordinates => "quarter_wall_obstacle_coordinates",
             Self::PartialReversedWall => "partial_reversed_wall",
             Self::UnsupportedNeighbor { .. } => "unsupported_neighbor",
         }
@@ -168,6 +350,116 @@ mod tests {
             UnsupportedMoveCause::PartialReversedWall.code(),
             "partial_reversed_wall"
         );
+        for (cause, code) in [
+            (
+                UnsupportedMoveCause::VertexProjectionSurface,
+                "vertex_projection_surface",
+            ),
+            (
+                UnsupportedMoveCause::VertexSupportSurface,
+                "vertex_support_surface",
+            ),
+            (
+                UnsupportedMoveCause::NonPlanarSelection,
+                "non_planar_selection",
+            ),
+            (
+                UnsupportedMoveCause::ReplacementPlaneOrientation,
+                "replacement_plane_orientation",
+            ),
+            (
+                UnsupportedMoveCause::ReplacementCylinderAxisDirection,
+                "replacement_cylinder_axis_direction",
+            ),
+            (
+                UnsupportedMoveCause::ReplacementCylinderAxisOffset,
+                "replacement_cylinder_axis_offset",
+            ),
+            (
+                UnsupportedMoveCause::ReplacementSurfacePair,
+                "replacement_surface_pair",
+            ),
+            (
+                UnsupportedMoveCause::CylindricalMoveClassificationChanged,
+                "cylindrical_move_classification_changed",
+            ),
+            (
+                UnsupportedMoveCause::RadialMoveOutwardWall,
+                "radial_move_outward_wall",
+            ),
+            (UnsupportedMoveCause::BoreInnerTrim, "bore_inner_trim"),
+            (
+                UnsupportedMoveCause::BoreSupportAlignment,
+                "bore_support_alignment",
+            ),
+            (UnsupportedMoveCause::BoreRimCurve, "bore_rim_curve"),
+            (UnsupportedMoveCause::BoreRimCount, "bore_rim_count"),
+            (
+                UnsupportedMoveCause::WallSourceSurface,
+                "wall_source_surface",
+            ),
+            (UnsupportedMoveCause::WallSideCurve, "wall_side_curve"),
+            (
+                UnsupportedMoveCause::PartialWallRimAlignment,
+                "partial_wall_rim_alignment",
+            ),
+            (
+                UnsupportedMoveCause::WallBoundaryCurve,
+                "wall_boundary_curve",
+            ),
+            (
+                UnsupportedMoveCause::WallEdgeAdjacency,
+                "wall_edge_adjacency",
+            ),
+            (UnsupportedMoveCause::WallAxialSpan, "wall_axial_span"),
+            (UnsupportedMoveCause::WallSupportCount, "wall_support_count"),
+            (
+                UnsupportedMoveCause::WallSupportSurface,
+                "wall_support_surface",
+            ),
+            (
+                UnsupportedMoveCause::WallSupportAlignment,
+                "wall_support_alignment",
+            ),
+            (
+                UnsupportedMoveCause::PartialWallSideTangency,
+                "partial_wall_side_tangency",
+            ),
+            (
+                UnsupportedMoveCause::QuarterWallBoundaryLayout,
+                "quarter_wall_boundary_layout",
+            ),
+            (
+                UnsupportedMoveCause::QuarterWallRimTrim,
+                "quarter_wall_rim_trim",
+            ),
+            (
+                UnsupportedMoveCause::QuarterWallRimShape,
+                "quarter_wall_rim_shape",
+            ),
+            (
+                UnsupportedMoveCause::QuarterWallRimSector,
+                "quarter_wall_rim_sector",
+            ),
+            (
+                UnsupportedMoveCause::QuarterWallSupportLayout,
+                "quarter_wall_support_layout",
+            ),
+            (
+                UnsupportedMoveCause::QuarterWallObstacleSurface,
+                "quarter_wall_obstacle_surface",
+            ),
+            (
+                UnsupportedMoveCause::QuarterWallObstacleBoundary,
+                "quarter_wall_obstacle_boundary",
+            ),
+            (
+                UnsupportedMoveCause::QuarterWallObstacleCoordinates,
+                "quarter_wall_obstacle_coordinates",
+            ),
+        ] {
+            assert_eq!(cause.code(), code);
+        }
         let mut topo = remus_topology::Topology::new();
         let solid = remus_operations::primitives::make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
         let face = remus_topology::explorer::solid_faces(&topo, solid).unwrap()[0];

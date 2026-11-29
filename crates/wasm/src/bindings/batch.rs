@@ -1736,7 +1736,7 @@ impl RemusKernel {
                 let solid_id = self.resolve_solid(s).map_err(StructuredWasmError::from)?;
                 let face_id = self.resolve_face(f).map_err(StructuredWasmError::from)?;
                 let result = push_pull_face(self.topo_mut(), solid_id, face_id, distance)
-                    .map_err(StructuredWasmError::from)?;
+                    .map_err(StructuredWasmError::from_edit)?;
                 Ok(serde_json::json!(solid_id_to_u32(result)))
             }
             "moveFaces" => {
@@ -1753,7 +1753,7 @@ impl RemusKernel {
                 validate_move_faces_topology_work(self.topo(), solid_id, &face_ids)
                     .map_err(StructuredWasmError::from)?;
                 let result = move_faces(self.topo_mut(), solid_id, &face_ids, distance)
-                    .map_err(StructuredWasmError::from)?;
+                    .map_err(StructuredWasmError::from_edit)?;
                 Ok(serde_json::json!(solid_id_to_u32(result)))
             }
             "moveFacesDetailed" => {
@@ -1861,7 +1861,10 @@ impl RemusKernel {
                 let distance = get_f64(args, "distance")?;
                 let solid = self
                     .move_faces_prepared_impl(prepared, distance)
-                    .map_err(StructuredWasmError::from)?;
+                    .map_err(|error| match error {
+                        WasmError::Operations(source) => StructuredWasmError::from_edit(source),
+                        error => StructuredWasmError::from(error),
+                    })?;
                 Ok(serde_json::json!(solid))
             }
             "moveFacesPreparedJournaled" => {
@@ -1872,17 +1875,13 @@ impl RemusKernel {
             "previewPreparedGroupEdit" => {
                 let prepared = get_u32(args, "prepared")?;
                 let value = get_f64(args, "value")?;
-                let solid = self
-                    .preview_prepared_group_edit_impl(prepared, value)
-                    .map_err(StructuredWasmError::operation_failed)?;
+                let solid = self.preview_prepared_group_edit_impl(prepared, value)?;
                 Ok(serde_json::json!(solid))
             }
             "commitPreparedGroupEdit" => {
                 let prepared = get_u32(args, "prepared")?;
                 let value = get_f64(args, "value")?;
-                let solid = self
-                    .commit_prepared_group_edit_impl(prepared, value)
-                    .map_err(StructuredWasmError::operation_failed)?;
+                let solid = self.commit_prepared_group_edit_impl(prepared, value)?;
                 Ok(serde_json::json!(solid))
             }
             "commitPreparedGroupEditJournaled" => {
@@ -1897,7 +1896,7 @@ impl RemusKernel {
                 let solid_id = self.resolve_solid(s).map_err(StructuredWasmError::from)?;
                 let face_id = self.resolve_face(f).map_err(StructuredWasmError::from)?;
                 let result = resize_cylindrical_face(self.topo_mut(), solid_id, face_id, radius)
-                    .map_err(StructuredWasmError::from)?;
+                    .map_err(StructuredWasmError::from_edit)?;
                 Ok(serde_json::json!(solid_id_to_u32(result)))
             }
             "resizeCylindricalFaceDetailed" => {

@@ -113,6 +113,9 @@ pub enum BlendError {
         /// Local support-radius limit at the point where the cliff was
         /// detected. The boundary itself may be exclusive.
         available_radius: f64,
+        /// The guard fired inside its clearance margin while the radius
+        /// was still below the geometric support limit.
+        margin_only: bool,
     },
 
     /// The requested face-face blend is outside the qualified exact subset.

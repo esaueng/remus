@@ -1155,6 +1155,7 @@ fn reject_blend_into_hole(
                         face: face_id,
                         requested_radius: radius,
                         available_radius,
+                        margin_only: false,
                     }));
                 }
             }

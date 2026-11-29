@@ -523,6 +523,7 @@ fn plane_cylinder_fillet_inward_is_bounded_by_the_cylinder_radius() {
                 face,
                 requested_radius,
                 available_radius,
+                ..
             } => {
                 assert_eq!(edge, spine.edges()[0]);
                 assert_eq!(face, fp);

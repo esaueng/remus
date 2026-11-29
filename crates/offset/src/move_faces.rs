@@ -468,6 +468,7 @@ fn restore_exact_plane_cylinder_edges<const REPLACEMENT: bool>(
         let intersection = &data.intersections[index];
         let face_a = data.offset_faces.get(&intersection.face_a).ok_or_else(|| {
             OffsetError::TopologyChange {
+                kind: crate::RefusalKind::Unproven,
                 face: Some(intersection.face_a),
                 edge: Some(intersection.original_edge),
                 reason: "first support surface is unavailable".into(),
@@ -475,6 +476,7 @@ fn restore_exact_plane_cylinder_edges<const REPLACEMENT: bool>(
         })?;
         let face_b = data.offset_faces.get(&intersection.face_b).ok_or_else(|| {
             OffsetError::TopologyChange {
+                kind: crate::RefusalKind::Unproven,
                 face: Some(intersection.face_b),
                 edge: Some(intersection.original_edge),
                 reason: "second support surface is unavailable".into(),
@@ -514,6 +516,7 @@ fn restore_exact_plane_cylinder_edges<const REPLACEMENT: bool>(
             let after_height = (circle.center() - cone.apex()).dot(cone.axis());
             if circle.radius() <= tolerance.linear || before_height * after_height <= 0.0 {
                 return Err(OffsetError::TopologyChange {
+                    kind: conical_cap_refusal_kind(before_height, after_height),
                     face: Some(intersection.face_a),
                     edge: Some(intersection.original_edge),
                     reason: "conical cap reaches or crosses its support apex".into(),
@@ -533,6 +536,7 @@ fn restore_exact_plane_cylinder_edges<const REPLACEMENT: bool>(
             let range = source
                 .strict_domain()
                 .map_err(|error| OffsetError::TopologyChange {
+                    kind: crate::RefusalKind::InvalidInput,
                     face: Some(intersection.face_a),
                     edge: Some(intersection.original_edge),
                     reason: format!("source conical rim has no parameter authority: {error}"),
@@ -598,6 +602,7 @@ fn exact_plane_cylinder_edge<const REPLACEMENT: bool>(
     let source_range = source
         .strict_domain()
         .map_err(|error| OffsetError::TopologyChange {
+            kind: crate::RefusalKind::InvalidInput,
             face: None,
             edge: Some(source_edge),
             reason: format!("source edge has no valid parameter authority: {error}"),
@@ -688,6 +693,7 @@ fn add_reparameterized_curve_edge(
     let vertex_tolerance =
         replacement_vertex_tolerance(start_tolerance, end_tolerance, edge_tolerance, tolerance)
             .map_err(|reason| OffsetError::TopologyChange {
+                kind: crate::RefusalKind::Unproven,
                 face: None,
                 edge: Some(source_edge),
                 reason,
@@ -699,6 +705,7 @@ fn add_reparameterized_curve_edge(
         _ => None,
     };
     let start_parameter = project(start_point).ok_or_else(|| OffsetError::TopologyChange {
+        kind: crate::RefusalKind::Unsupported,
         face: None,
         edge: Some(source_edge),
         reason: "changed intersection curve has no exact parameter projector".into(),
@@ -708,6 +715,7 @@ fn add_reparameterized_curve_edge(
         start_parameter + source_span.signum() * std::f64::consts::TAU
     } else {
         let raw_end = project(end_point).ok_or_else(|| OffsetError::TopologyChange {
+            kind: crate::RefusalKind::Unsupported,
             face: None,
             edge: Some(source_edge),
             reason: "changed intersection curve end has no exact parameter projector".into(),
@@ -724,6 +732,7 @@ fn add_reparameterized_curve_edge(
         || (end_parameter - start_parameter).abs() <= f64::EPSILON
     {
         return Err(OffsetError::TopologyChange {
+            kind: crate::RefusalKind::Unproven,
             face: None,
             edge: Some(source_edge),
             reason: "changed intersection curve has no finite non-zero trim".into(),
@@ -742,6 +751,7 @@ fn add_reparameterized_curve_edge(
     edge.set_trim(Some((start_parameter, end_parameter)));
     edge.strict_domain()
         .map_err(|error| OffsetError::TopologyChange {
+            kind: crate::RefusalKind::Unproven,
             face: None,
             edge: Some(source_edge),
             reason: format!("changed intersection curve has invalid trim authority: {error}"),
@@ -805,6 +815,7 @@ fn parallel_plane_cylinder_edge(
         tolerance,
     )
     .map_err(|reason| OffsetError::TopologyChange {
+        kind: crate::RefusalKind::Unproven,
         face: None,
         edge: None,
         reason,
@@ -817,6 +828,7 @@ fn parallel_plane_cylinder_edge(
                 .total_cmp(&distance_to_line(midpoint, *second, axis))
         })
         .ok_or_else(|| OffsetError::TopologyChange {
+            kind: crate::RefusalKind::Unproven,
             face: None,
             edge: None,
             reason: "plane-cylinder intersection has no line branch".into(),
@@ -856,6 +868,7 @@ fn add_projected_curve_edge(
         tolerance,
     )
     .map_err(|reason| OffsetError::TopologyChange {
+        kind: crate::RefusalKind::Unproven,
         face: None,
         edge: Some(source_edge),
         reason,
@@ -864,6 +877,7 @@ fn add_projected_curve_edge(
     let midpoint_parameter = (source_range.1 - source_range.0).mul_add(0.5, source_range.0);
     if !midpoint_parameter.is_finite() {
         return Err(OffsetError::TopologyChange {
+            kind: crate::RefusalKind::InvalidInput,
             face: None,
             edge: Some(source_edge),
             reason: "source analytic edge midpoint parameter is not finite".into(),
@@ -878,6 +892,7 @@ fn add_projected_curve_edge(
         let residual = (actual - expected).length();
         if !residual.is_finite() || residual > vertex_tolerance {
             return Err(OffsetError::TopologyChange {
+                kind: crate::RefusalKind::InvalidInput,
                 face: None,
                 edge: Some(source_edge),
                 reason: format!(
@@ -909,6 +924,7 @@ fn add_projected_curve_edge(
     ] {
         if point.0.iter().any(|coordinate| !coordinate.is_finite()) {
             return Err(OffsetError::TopologyChange {
+                kind: crate::RefusalKind::Unproven,
                 face: None,
                 edge: Some(source_edge),
                 reason: format!("projected analytic edge {label} is not finite"),
@@ -922,6 +938,7 @@ fn add_projected_curve_edge(
     authority_probe
         .strict_domain()
         .map_err(|error| OffsetError::TopologyChange {
+            kind: crate::RefusalKind::Unproven,
             face: None,
             edge: Some(source_edge),
             reason: format!("projected analytic edge has invalid parameter authority: {error}"),
@@ -982,6 +999,7 @@ fn build_topology_preserving_wires<
     for intersection in &data.intersections {
         let [replacement] = intersection.new_edges.as_slice() else {
             return Err(OffsetError::TopologyChange {
+                kind: crate::RefusalKind::Unproven,
                 face: Some(intersection.face_a),
                 edge: Some(intersection.original_edge),
                 reason: format!(
@@ -1077,6 +1095,7 @@ fn build_topology_preserving_wires<
                 <= data.options.tolerance.linear
         {
             return Err(OffsetError::TopologyChange {
+                kind: crate::RefusalKind::Limit,
                 face: source_edge_faces
                     .get(&source_edge.index())
                     .and_then(|faces| multi::named_face(faces, data, shifts.is_per_face())),
@@ -1195,6 +1214,7 @@ fn reanchor_rebuilt_curve_trim(
         return Ok(());
     };
     let end_parameter = project(end).ok_or_else(|| OffsetError::TopologyChange {
+        kind: crate::RefusalKind::Unsupported,
         face: None,
         edge: Some(source_edge),
         reason: "rebuilt analytic edge has no endpoint projector".into(),
@@ -1211,6 +1231,7 @@ fn reanchor_rebuilt_curve_trim(
     };
     if !first.is_finite() || !last.is_finite() || (last - first) * (range.1 - range.0) <= 0.0 {
         return Err(OffsetError::TopologyChange {
+            kind: crate::RefusalKind::Unproven,
             face: None,
             edge: Some(source_edge),
             reason: "rebuilt analytic edge lost its source trim branch".into(),
@@ -1223,6 +1244,7 @@ fn reanchor_rebuilt_curve_trim(
         tolerance,
     )
     .map_err(|reason| OffsetError::TopologyChange {
+        kind: crate::RefusalKind::Unproven,
         face: None,
         edge: Some(source_edge),
         reason,
@@ -1232,6 +1254,7 @@ fn reanchor_rebuilt_curve_trim(
             (edge.curve().evaluate_with_endpoints(parameter, start, end) - expected).length();
         if !residual.is_finite() || residual > endpoint_tolerance {
             return Err(OffsetError::TopologyChange {
+                kind: crate::RefusalKind::Unproven,
                 face: None,
                 edge: Some(source_edge),
                 reason: "rebuilt analytic edge endpoint misses its carrier".into(),
@@ -1241,6 +1264,7 @@ fn reanchor_rebuilt_curve_trim(
     edge.set_trim(Some((first, last)));
     edge.strict_domain()
         .map_err(|error| OffsetError::TopologyChange {
+            kind: crate::RefusalKind::Unproven,
             face: None,
             edge: Some(source_edge),
             reason: format!("rebuilt analytic edge has invalid trim authority: {error}"),
@@ -1292,7 +1316,7 @@ fn project_point_to_surface(
         other => Err(OffsetError::UnsupportedMoveFace {
             face,
             surface_type: other.type_tag(),
-            cause: UnsupportedMoveCause::Unclassified,
+            cause: UnsupportedMoveCause::VertexProjectionSurface,
             reason: "replacement vertex projection supports planes and cylinders only".into(),
         }),
     }
@@ -1373,6 +1397,7 @@ fn rebuild_vertex_point<const REPLACEMENT: bool, V: std::ops::Deref<Target = [Fa
             .flat_map(|faces| faces.iter().copied())
             .collect();
         return Err(OffsetError::TopologyChange {
+            kind: crate::RefusalKind::Unproven,
             face: multi::named_face(&vertex_faces, data, true),
             edge: incident_edges.first().copied(),
             reason: format!(
@@ -1505,6 +1530,7 @@ fn project_to_edge(topo: &Topology, edge_id: EdgeId, point: Point3) -> Result<Po
         EdgeCurve::Hyperbola(hyperbola) => Ok(hyperbola.evaluate(hyperbola.project(point))),
         EdgeCurve::Parabola(parabola) => Ok(parabola.evaluate(parabola.project(point))),
         EdgeCurve::NurbsCurve(_) => Err(OffsetError::TopologyChange {
+            kind: crate::RefusalKind::Unsupported,
             face: None,
             edge: Some(edge_id),
             reason: "move-face vertex reconstruction does not approximate NURBS edges".into(),
@@ -1548,7 +1574,7 @@ fn validate_vertex_supports<V: std::ops::Deref<Target = [FaceId]>>(
                 return Err(OffsetError::UnsupportedMoveFace {
                     face,
                     surface_type: other.type_tag(),
-                    cause: UnsupportedMoveCause::Unclassified,
+                    cause: UnsupportedMoveCause::VertexSupportSurface,
                     reason: format!(
                         "surface constrains moved source vertex {}",
                         source_vertex.index()
@@ -1561,6 +1587,7 @@ fn validate_vertex_supports<V: std::ops::Deref<Target = [FaceId]>>(
             .fold(1.0_f64, f64::max);
         if residual > tolerance.linear.max(tolerance.relative * scale) {
             return Err(OffsetError::TopologyChange {
+                kind: crate::RefusalKind::Unproven,
                 face: Some(face),
                 edge: incident_edges.first().copied(),
                 reason: format!(
@@ -1584,7 +1611,7 @@ fn effective_plane(topo: &Topology, face: FaceId) -> Result<(Vec3, f64), OffsetE
         return Err(OffsetError::UnsupportedMoveFace {
             face,
             surface_type: face_data.surface().type_tag(),
-            cause: UnsupportedMoveCause::Unclassified,
+            cause: UnsupportedMoveCause::NonPlanarSelection,
             reason: "phase 4.1 moves planar faces only".into(),
         });
     };
@@ -1627,7 +1654,7 @@ fn validate_replacement(
                 return Err(OffsetError::UnsupportedMoveFace {
                     face,
                     surface_type: "plane",
-                    cause: UnsupportedMoveCause::Unclassified,
+                    cause: UnsupportedMoveCause::ReplacementPlaneOrientation,
                     reason: "replacement plane reverses or turns through the source face".into(),
                 });
             }
@@ -1654,7 +1681,7 @@ fn validate_replacement(
                 return Err(OffsetError::UnsupportedMoveFace {
                     face,
                     surface_type: "cylinder",
-                    cause: UnsupportedMoveCause::Unclassified,
+                    cause: UnsupportedMoveCause::ReplacementCylinderAxisDirection,
                     reason: "qualified replacement cylinders preserve the source axis direction"
                         .into(),
                 });
@@ -1665,7 +1692,7 @@ fn validate_replacement(
                 return Err(OffsetError::UnsupportedMoveFace {
                     face,
                     surface_type: "cylinder",
-                    cause: UnsupportedMoveCause::Unclassified,
+                    cause: UnsupportedMoveCause::ReplacementCylinderAxisOffset,
                     reason: "qualified replacement cylinders are coaxial with the source".into(),
                 });
             }
@@ -1674,7 +1701,7 @@ fn validate_replacement(
         (source, replacement) => Err(OffsetError::UnsupportedMoveFace {
             face,
             surface_type: replacement.type_tag(),
-            cause: UnsupportedMoveCause::Unclassified,
+            cause: UnsupportedMoveCause::ReplacementSurfacePair,
             reason: format!(
                 "qualified replace-surface does not change {} to {}",
                 source.type_tag(),
@@ -1692,6 +1719,7 @@ fn replacement_displacement(
     let vertices = remus_topology::explorer::face_vertices(topo, face)?;
     if vertices.is_empty() {
         return Err(OffsetError::TopologyChange {
+            kind: crate::RefusalKind::InvalidInput,
             face: Some(face),
             edge: None,
             reason: "replacement face has no boundary vertices".into(),
@@ -1737,6 +1765,7 @@ fn validate_replacement_clearance<V: std::ops::Deref<Target = [FaceId]>>(
         let edge_id =
             topo.edge_id_from_index(edge_index)
                 .ok_or_else(|| OffsetError::TopologyChange {
+                    kind: crate::RefusalKind::InvalidInput,
                     face: Some(selected),
                     edge: None,
                     reason: format!("source edge {edge_index} is unavailable"),
@@ -1791,6 +1820,7 @@ fn validate_replacement_clearance<V: std::ops::Deref<Target = [FaceId]>>(
                     }
                     other => {
                         return Err(OffsetError::TopologyChange {
+                            kind: crate::RefusalKind::Unproven,
                             face: Some(selected),
                             edge: Some(edge_id),
                             reason: format!(
@@ -1810,6 +1840,7 @@ fn validate_replacement_clearance<V: std::ops::Deref<Target = [FaceId]>>(
                 }
                 other => {
                     return Err(OffsetError::TopologyChange {
+                        kind: crate::RefusalKind::Unproven,
                         face: Some(selected),
                         edge: Some(edge_id),
                         reason: format!(
@@ -1823,6 +1854,7 @@ fn validate_replacement_clearance<V: std::ops::Deref<Target = [FaceId]>>(
         };
         if !clear {
             return Err(OffsetError::TopologyChange {
+                kind: crate::RefusalKind::Unproven,
                 face: Some(selected),
                 edge: Some(edge_id),
                 reason: "replacement surface crosses a nonadjacent source boundary".into(),
@@ -1901,7 +1933,7 @@ fn populate_surfaces(
                     return Err(OffsetError::UnsupportedMoveFace {
                         face: face_id,
                         surface_type: face.surface().type_tag(),
-                        cause: UnsupportedMoveCause::Unclassified,
+                        cause: UnsupportedMoveCause::NonPlanarSelection,
                         reason: "phase 4.1 moves planar faces only".into(),
                     });
                 };
@@ -1938,12 +1970,14 @@ fn validate_source_edges<V: std::ops::Deref<Target = [FaceId]>>(
         let edge =
             topo.edge_id_from_index(edge_index)
                 .ok_or_else(|| OffsetError::TopologyChange {
+                    kind: crate::RefusalKind::InvalidInput,
                     face: None,
                     edge: None,
                     reason: format!("source edge {edge_index} is unavailable"),
                 })?;
         if faces.len() != 2 {
             return Err(OffsetError::TopologyChange {
+                kind: crate::RefusalKind::InvalidInput,
                 face: faces.first().copied(),
                 edge: Some(edge),
                 reason: format!("source edge has {} face uses, expected 2", faces.len()),
@@ -1995,6 +2029,15 @@ fn validate_source_edges<V: std::ops::Deref<Target = [FaceId]>>(
     Ok(())
 }
 
+/// Distinguish apex contact or a nappe change from the radius clearance margin.
+fn conical_cap_refusal_kind(before: f64, after: f64) -> crate::RefusalKind {
+    if after == 0.0 || (before < 0.0 && after > 0.0) || (before > 0.0 && after < 0.0) {
+        crate::RefusalKind::Limit
+    } else {
+        crate::RefusalKind::Unproven
+    }
+}
+
 /// Check the cone's supported nappe before intersection and vertex projection.
 /// Otherwise a cap past the tip can fail later with an unrelated projection
 /// residual instead of reporting its actual travel limit.
@@ -2018,6 +2061,7 @@ fn validate_conical_cap_displacement<V: std::ops::Deref<Target = [FaceId]>>(
         let edge = topo
             .edge_id_from_index(index)
             .ok_or_else(|| OffsetError::TopologyChange {
+                kind: crate::RefusalKind::InvalidInput,
                 face: Some(face),
                 edge: None,
                 reason: "conical cap lost its source edge".into(),
@@ -2029,6 +2073,7 @@ fn validate_conical_cap_displacement<V: std::ops::Deref<Target = [FaceId]>>(
         let after = before + shifts.face(face).dot(cone.axis());
         if before * after <= 0.0 || after.abs() * cone.half_angle().tan() <= tolerance.linear {
             return Err(OffsetError::TopologyChange {
+                kind: conical_cap_refusal_kind(before, after),
                 face: Some(face),
                 edge: Some(edge),
                 reason: "conical cap reaches or crosses its support apex".into(),
@@ -2051,6 +2096,7 @@ fn validate_rebuilt_edges<const ALLOW_CONIC_CHANGE: bool, V: std::ops::Deref<Tar
         let edge =
             topo.edge_id_from_index(edge_index)
                 .ok_or_else(|| OffsetError::TopologyChange {
+                    kind: crate::RefusalKind::InvalidInput,
                     face: faces.first().copied(),
                     edge: None,
                     reason: format!("source edge {edge_index} is unavailable"),
@@ -2066,6 +2112,7 @@ fn validate_rebuilt_edges<const ALLOW_CONIC_CHANGE: bool, V: std::ops::Deref<Tar
         }
         if matches.len() != 1 || matches[0].new_edges.len() != 1 {
             return Err(OffsetError::TopologyChange {
+                kind: crate::RefusalKind::Unproven,
                 face: faces.first().copied(),
                 edge: Some(edge),
                 reason: format!(
@@ -2086,6 +2133,7 @@ fn validate_rebuilt_edges<const ALLOW_CONIC_CHANGE: bool, V: std::ops::Deref<Tar
         );
         if source_kind != replacement_kind && !(ALLOW_CONIC_CHANGE && qualified_conic_change) {
             return Err(OffsetError::TopologyChange {
+                kind: crate::RefusalKind::Unproven,
                 face: faces.first().copied(),
                 edge: Some(edge),
                 reason: format!(
@@ -2105,6 +2153,7 @@ fn validate_rebuilt_wires(
     for (&face, expected) in source_wire_shapes {
         let Some(wires) = data.face_wires.get(&face) else {
             return Err(OffsetError::TopologyChange {
+                kind: crate::RefusalKind::Unproven,
                 face: Some(face),
                 edge: None,
                 reason: "support-surface intersections did not form a closed face".into(),
@@ -2117,6 +2166,7 @@ fn validate_rebuilt_wires(
         actual.compact_sort_unstable();
         if &actual != expected {
             return Err(OffsetError::TopologyChange {
+                kind: crate::RefusalKind::Unproven,
                 face: Some(face),
                 edge: None,
                 reason: format!("wire edge counts changed from {expected:?} to {actual:?}"),
@@ -2135,6 +2185,7 @@ fn validate_result_topology(
     let result_counts = solid_entity_counts(topo, result)?;
     if result_counts != source_counts {
         return Err(OffsetError::TopologyChange {
+            kind: crate::RefusalKind::Unproven,
             face: None,
             edge: None,
             reason: format!(
@@ -2145,6 +2196,7 @@ fn validate_result_topology(
     let result_shell_sizes = shell_face_counts(topo, result)?;
     if result_shell_sizes != source_shell_sizes {
         return Err(OffsetError::TopologyChange {
+            kind: crate::RefusalKind::Unproven,
             face: None,
             edge: None,
             reason: format!(

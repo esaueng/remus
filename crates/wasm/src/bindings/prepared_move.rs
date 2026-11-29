@@ -217,7 +217,7 @@ impl RemusKernel {
                 move_.move_faces_journaled(topo, distance)
             })
             .map_err(StructuredWasmError::from)?
-            .map_err(StructuredWasmError::from)?;
+            .map_err(StructuredWasmError::from_edit)?;
         Ok(serde_json::json!({
             "solid": solid_id_to_u32(result.solid),
             "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),
@@ -237,7 +237,7 @@ impl RemusKernel {
                 move_.move_faces_journaled_with_quality(topo, distance, permission)
             })
             .map_err(StructuredWasmError::from)?
-            .map_err(StructuredWasmError::from)?;
+            .map_err(StructuredWasmError::from_edit)?;
         let mut value = super::modifier_detailed::face_move_quality_json(quality);
         value["faceEvolution"] = super::modifier_detailed::face_move_evolution_json(&result.map);
         value["solid"] = serde_json::json!(solid_id_to_u32(result.solid));

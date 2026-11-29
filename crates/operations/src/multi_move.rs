@@ -353,6 +353,7 @@ impl MultiChecks {
 
 fn region_refusal(face: FaceId, reason: String) -> OperationsError {
     remus_offset::OffsetError::TopologyChange {
+        kind: crate::RefusalKind::Unproven,
         face: Some(face),
         edge: None,
         reason,

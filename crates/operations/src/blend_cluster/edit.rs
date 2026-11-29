@@ -1444,6 +1444,7 @@ fn diameter_refusal(error: OperationsError, radius: f64) -> OperationsError {
         _ => return error,
     };
     BlendClusterError::DiameterUnbuildable {
+        kind: error.refusal_kind(),
         diameter: 2.0 * radius,
         reason: error.to_string(),
         cause,

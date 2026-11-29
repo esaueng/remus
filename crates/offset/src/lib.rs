@@ -76,7 +76,7 @@ pub(crate) mod offset;
 pub(crate) mod self_int;
 
 pub use data::{JointType, OffsetOptions};
-pub use error::{OffsetError, UnsupportedMoveCause};
+pub use error::{OffsetError, RefusalKind, UnsupportedMoveCause};
 pub use interference::{
     ShellInterference, ShellInterferenceKind, predict_shell_interference, shell_slab_thickness,
     verify_cavities_inside_outer,

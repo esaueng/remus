@@ -516,6 +516,7 @@ mod tests {
             face,
             requested_radius: 2.0,
             available_radius: 1.0,
+            margin_only: false,
         });
 
         assert!(matches!(

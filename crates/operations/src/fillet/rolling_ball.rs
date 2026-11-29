@@ -2598,6 +2598,7 @@ pub fn fillet_rolling_ball_with_origins(
                                 edge: edge_id,
                                 face: fid,
                                 requested_radius: radius,
+                                margin_only: false,
                                 // The setback scales with the radius.
                                 available_radius: if need > 0.0 {
                                     radius * have / need

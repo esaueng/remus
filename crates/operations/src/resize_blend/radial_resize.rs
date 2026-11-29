@@ -234,7 +234,7 @@ fn replace_circle(
     let EdgeCurve::Circle(circle) = source.curve() else {
         // A periodic band's duplicated seam is circular. A noncircular
         // boundary has not established the meridian transport contract.
-        return Err(reconstruction(
+        return Err(crate::resize_blend::unsupported_reconstruction(
             "radial band requires circular rims and meridian seam",
         ));
     };

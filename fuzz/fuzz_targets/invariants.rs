@@ -1138,6 +1138,8 @@ pub fn exact_boolean_outcome(
                     "OffsetInterference"
                 }
                 remus_operations::OperationsError::PartialResult { .. } => "PartialResult",
+                remus_operations::OperationsError::EditRefused { .. } => "EditRefused",
+                remus_operations::OperationsError::UnsupportedEdit { .. } => "UnsupportedEdit",
             };
             NudgeOutcome::Refused { variant, reason }
         }

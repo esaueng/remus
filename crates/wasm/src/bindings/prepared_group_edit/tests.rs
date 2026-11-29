@@ -149,12 +149,15 @@ fn prepared_full_turn_sleeve_refusals_preserve_the_live_arena() {
             }
             .unwrap_err();
             assert!(
-                error.contains(if radius.to_bits() == 25.0_f64.to_bits() {
-                    "exact-only"
-                } else {
-                    "cylindrical resize produced volume"
-                }),
-                "{error}"
+                error
+                    .message()
+                    .contains(if radius.to_bits() == 25.0_f64.to_bits() {
+                        "exact-only"
+                    } else {
+                        "cylindrical resize produced volume"
+                    }),
+                "{}",
+                error.message()
             );
             assert_eq!(
                 crate::bindings::transaction_tests::live_state(k.topo()),
@@ -322,8 +325,11 @@ fn band_drag_and_refusals() {
         .unwrap();
     let error = k.preview_prepared_group_edit_impl(wall, 20.0).unwrap_err();
     assert!(
-        error.starts_with("cylinder-diameter-unbuildable:"),
-        "{error}"
+        error
+            .message()
+            .starts_with("cylinder-diameter-unbuildable:"),
+        "{}",
+        error.message()
     );
     assert_eq!(k.serialize_solids(&[solid]).unwrap(), source);
 

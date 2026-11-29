@@ -315,7 +315,7 @@ fn original_plan(
         .collect();
     let reached: Vec<_> = reached.into_iter().collect();
     let [rim] = reached.as_slice() else {
-        return Err(reconstruction(
+        return Err(crate::resize_blend::unsupported_reconstruction(
             "cap reconstruction requires one reached fixed rim",
         ));
     };
@@ -338,7 +338,7 @@ fn original_plan(
         .collect();
     let caps: Vec<_> = caps.into_iter().collect();
     let [cap] = caps.as_slice() else {
-        return Err(reconstruction(
+        return Err(crate::resize_blend::unsupported_reconstruction(
             "fixed rim does not have one parallel planar cap",
         ));
     };
@@ -733,7 +733,7 @@ fn descending_plan(
     distance: f64,
 ) -> Result<CapJoinPlan, OperationsError> {
     let [cap] = faces else {
-        return Err(reconstruction(
+        return Err(crate::resize_blend::unsupported_reconstruction(
             "descending cap reconstruction requires one planar cap",
         ));
     };
@@ -801,7 +801,7 @@ fn descending_plan(
                 .iter()
                 .any(|limit| limit.fixed_is_full_rim() || limit.moving() != *rim)
         {
-            return Err(reconstruction(
+            return Err(crate::resize_blend::unsupported_reconstruction(
                 "descending cap reconstruction requires its rim to reach fixed partial blends",
             ));
         }

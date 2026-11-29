@@ -581,7 +581,7 @@ fn travel_sense(topo: &Topology, frame: Frame, edge: EdgeId) -> Result<f64, Oper
         total += step;
     }
     if total.abs() < 0.5 * TAU {
-        return Err(reconstruction(
+        return Err(crate::resize_blend::unsupported_reconstruction(
             "seam band contact does not run once around the wall axis",
         ));
     }
@@ -604,12 +604,12 @@ pub(super) fn heal_cylinder_sphere_band(
     band: &BandDescription,
 ) -> Result<SharpResult, OperationsError> {
     if !topo.solid(solid)?.inner_shells().is_empty() {
-        return Err(reconstruction(
+        return Err(crate::resize_blend::unsupported_reconstruction(
             "cylinder/sphere reconstruction does not edit cavity shells",
         ));
     }
     let [first, second] = band.supports.as_slice() else {
-        return Err(reconstruction(
+        return Err(crate::resize_blend::unsupported_reconstruction(
             "cylinder/sphere reconstruction requires exactly two supports",
         ));
     };

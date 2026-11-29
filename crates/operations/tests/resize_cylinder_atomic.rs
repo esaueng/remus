@@ -2,13 +2,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use remus_math::mat::Mat4;
-use remus_operations::OperationsError;
 use remus_operations::blend_cluster::PreparedGroupEdit;
 use remus_operations::blend_ops::fillet_v2;
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::primitives::{make_box, make_cylinder};
 use remus_operations::push_pull::resize_cylindrical_face;
 use remus_operations::transform::transform_solid;
+use remus_operations::{OperationsError, RefusalKind};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
 use remus_topology::explorer::{solid_edges, solid_faces};
@@ -78,8 +78,10 @@ fn assert_refusal(error: &OperationsError, radius: f64) {
             "{error}"
         );
     } else {
+        // The volume postcondition could not verify the result: an
+        // unproven refusal, still reported under the invalid-input code.
         assert!(
-            matches!(error, OperationsError::InvalidInput { reason }
+            matches!(error, OperationsError::EditRefused { kind: RefusalKind::Unproven, reason }
             if reason.starts_with("cylindrical resize produced volume")),
             "{error}"
         );
