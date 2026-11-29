@@ -23,9 +23,15 @@ over-approximates the sweep by the full annular slab over the wall's height
 (`crates/offset/src/move_faces/partial_cylinder.rs`), bounded both by a box
 in the wall's frame and by each edge's distance from the axis, so a contact
 with any other face, or a vertex that cannot slide outward along its own
-line, is a typed `TopologyChange` refusal. Evidence:
-`crates/io/tests/gecko_boss_diameter_resize.rs`,
-`crates/operations/tests/resize_boss_off_axis_side.rs`. Reversed (concave)
+line, is a typed `TopologyChange` refusal. The block corner where two side
+planes meet lies inside the boss and has no edge; a resize that carries it
+across the wall (a shrink below its distance from the axis) needs that edge
+back, so it refuses as a `limit` rather than cutting the corner away
+(`crates/offset/src/move_faces/wall_corners.rs`, which also guards planar face
+moves that carry a hidden corner or a face's hidden chord out of a boss).
+Evidence: `crates/io/tests/gecko_boss_diameter_resize.rs`,
+`crates/operations/tests/resize_boss_off_axis_side.rs`,
+`crates/operations/tests/regress_direct_edit_wall_corners.rs`. Reversed (concave)
 partial walls and four-edge half walls remain open.
 
 ## Intended behavior
