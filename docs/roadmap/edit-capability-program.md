@@ -115,3 +115,150 @@ are construction blends the blend engine refuses on the fresh part (on both
 sides), 84 are prior offsets that detach the boss and 90 are top-edge
 selections an offset left empty. All are reported in the ledger and none is a
 direct-edit verdict.
+
+## Phase 2: verify-after fallback
+
+Tier: core. The accepted result edits live handles and journal history
+through the edit that runs the fallback.
+
+A certificate stays the fast path. When it refuses `unproven` (it could not
+prove the edit clear, which does not prove the edit invalid), the edit may
+climb one shared ladder of rungs. Each rung builds the result another way
+and is accepted only when an independent construction rebuilds the same
+body. The shared pieces live in `crates/operations/src/verify_after.rs`:
+
+- `Ladder`: started only after an `unproven` refusal. A `limit`, an
+  `unsupported` or an `invalid_input` refusal is returned as is. Each rung
+  runs in its own transaction. When no rung is accepted, the certificate's
+  refusal is returned unchanged, so a case the fallback cannot verify keeps
+  its kind, code and reason on the wire.
+- `bodies_agree`: the acceptance check. A rung is accepted only when the
+  candidate and the witness are both strictly valid and both mesh closed and
+  manifold. Their face census by surface type, face, edge and vertex counts
+  (with an edge chain split at a vertex between the same two faces counted as
+  one edge) and shell sizes must match. Their volumes must agree within
+  `1e-12` relative, or within `1e-10` plus the drift of a reading refined
+  four times, and that drift must stay below `1e-9`, so only an exact reading
+  can accept. Every B-rep vertex, three points on every edge and up to 4,000
+  mesh vertices from a seeded start on each body must lie within `1e-7` of
+  the part diagonal plus `2e-7` of the other body's boundary, by exact
+  point-to-solid distance.
+
+### First slice: partial boss-wall resizes
+
+`push_pull::resize_cylindrical_face` on a partial wall
+(`resize_partial_cylindrical_face`, the plain path) and
+`resize_cylindrical_face_with_entity_evolution` (the journaled path, also
+the sharp edit inside blend-group edits and prepared group commits) both go
+through `replace_partial_wall`. Its one rung does this:
+
+1. `remus_offset::replace_surface_deferring_clearance` runs the
+   topology-preserving rebuild without the refusing
+   `partial_cylinder::validate_clearance` check. Only that certificate's
+   `unproven` refusals are deferred. Every other check and postcondition
+   still runs: the hidden-corner and detachment limits in `wall_corners.rs`,
+   the rebuilt edge and wire censuses, strict validation, the divergence
+   volume and the resized-wall checks. A rebuild any of them refuses returns
+   the certificate's refusal unchanged.
+2. `push_pull/wall_witness.rs` builds the witness on a private arena from
+   the untouched source with the boolean engine, the way a fresh part is
+   built. It cuts the old boss away (the cylinder just outside the old
+   radius over the wall's span, less the prism behind the wall's side
+   planes), then fuses the cylinder at the new radius over the wall's exact
+   span, and unifies.
+3. `bodies_agree` compares the rebuild with the witness.
+
+The trial rebuild and the witness run on private arenas, so a declined rung
+leaves the live arena's handle slots where the certificate's refusal left
+them. Once they agree, the rebuild runs again on the live arena and must
+repeat the verified trial (census, vertex positions, exact volume). The rung
+keeps that rebuild, so face, edge and vertex history are the rebuild's own,
+by construction. The witness is discarded.
+
+**Why acceptance is sound.** The two constructions share only the edit's
+reading, and nothing either one computes. The rebuild assumes that the
+moving wall meets nothing but its own neighbours, which is the claim the
+certificate could not prove, and it re-intersects only those neighbours.
+The boolean assumes nothing about contacts and computes every intersection
+of the new cylinder with the whole body. When the sweep reaches a face or
+edge the rebuild did not re-intersect, the two differ in census, volume or
+surface, and the edit keeps its refusal. The shared reading is that material
+behind the wall's side planes (the block it stands against) stays and
+everything else within the wall is the boss. Where that reading fails, a
+hidden block corner crosses the wall, which `wall_corners` proves and
+refuses as a `limit` before any comparison. Any other material the witness's
+cut removes and does not put back makes the two disagree. The independence
+of the comparison is what #2051 lacked: the rebuild's own divergence volume
+reads the same topology-preserving model, so it agrees with a wrong body by
+construction. Seed 470, rung 5 is the case in point. Without its
+certificate the rebuild builds a body 1e-3 off the fresh part, and the
+witness refuses it.
+
+**Drag path.** Preview frames (display-only blends) skip the ladder and
+keep the certificate's refusal. A rung costs two rebuilds, three booleans, a
+unify, two meshes and up to about 10,000 exact distance queries. On the
+generator's parts that is 163 ms at the median and 564 ms at p95, too slow
+for a frame. The commit runs the ladder, so a frame can refuse a value its
+commit builds.
+
+**What the engine limits.** The witness avoids two boolean-engine failures
+it hit. First, a tool whose cap plane meets the old partial wall along its
+rim keeps the section circle whole across the wall's angular gap, and shell
+assembly then refuses an endless cylinder face. That is why the witness cuts
+the boss away before it fuses. Second, a cylinder whose seam the hidden
+prism cuts away comes out non-manifold, so the witness turns its cylinders'
+seam to the direction clearest of the prism. The remaining witness failures
+are mostly cuts whose faces lie on the block's side planes, many of them on
+a boss tangent to a block face. They are boolean-engine follow-ups, not
+fallback work.
+
+### First-slice results
+
+Measured with the generator (`tools/edit-qualify`), seeds `0..1000`, 6,000
+cases, `ci-test` profile, 20 local workers. The main column is the committed
+baseline before this change. The committed baseline
+(`tools/edit-qualify/baseline/block-boss.json`) now records the 430 new
+passes and the lowered class.
+
+| Verdict | Main | With the fallback |
+| --- | ---: | ---: |
+| `pass` | 1,495 | 1,925 |
+| `gap` | 1,848 | 1,418 |
+| `mislabelled_limit` | 39 | 39 |
+| `limit` | 345 | 345 |
+| `wrong` | 0 | 0 |
+| `inconclusive` | 857 | 857 |
+| `skipped` | 1,416 | 1,416 |
+
+The only verdicts that change are 430 `boss_radius` cases, from `gap` to
+`pass`. The gap rate falls from 50.6 % to 39.1 %. No case that passes on main
+changes.
+
+| Target class (`boss_radius`, `unproven`) | Main | With the fallback |
+| --- | ---: | ---: |
+| partial-wall vertex does not slide along an outward edge that clears the sweep | 741 | 311 |
+| partial-wall sweep may contact a source edge | 121 | 121 |
+| `partial_wall_side_tangency` | 140 | 140 |
+
+Why the 572 target cases that still refuse do (read from a traced run):
+
+- In 274, the rebuild itself fails without the certificate. These are
+  topology changes the rebuild cannot express. In 94 of them a block corner
+  would cross the wall, and `wall_corners` refuses it: in 88 an exposed corner
+  the growing wall reaches (`unproven`), and in 6 an absorbed corner the
+  shrinking wall uncovers.
+- In 278, a witness boolean fails, mostly with cutter faces on the block's
+  side planes, and often on a boss tangent to a block face.
+- In 10, the witness disagrees with the rebuild.
+- In 10, the rebuild's own divergence-volume postcondition declines.
+
+Closing the other two classes needs a second rung, a construction other
+than the topology-preserving rebuild, with its own independent check. It
+does not need a looser check.
+
+| `boss_radius` edit time | Main median / p95 | With the fallback |
+| --- | ---: | ---: |
+| All 2,454 decided or inconclusive cases | 17.6 / 145 ms | 56.7 / 257 ms |
+| Cases passing on main (path unchanged) | 58.5 / 158 ms | 60.1 / 160 ms |
+| Newly built cases | 0.5 / 35 ms (refused) | 163 / 564 ms |
+| Target cases still refused | 0.5 / 47 ms | 17.4 / 90 ms |

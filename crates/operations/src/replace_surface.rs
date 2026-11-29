@@ -58,24 +58,56 @@ pub(crate) fn replace_surface_with_entity_map(
 ) -> Result<remus_offset::MoveFacesEntityResult, OperationsError> {
     remus_topology::transaction::run_transacted(topo, |topo| {
         let result = remus_offset::replace_surface_with_entity_map(topo, solid, face, replacement)?;
-        let result_faces = solid_faces(topo, result.solid)?;
-        register_fresh_pcurves(topo, &result_faces)?;
-
-        let report = crate::validate::validate_solid(topo, result.solid)?;
-        if !report.is_valid() {
-            return Err(remus_offset::OffsetError::TopologyChange {
-                kind: remus_offset::RefusalKind::Unproven,
-                face: Some(face),
-                edge: None,
-                reason: format!(
-                    "replace-surface validation failed with {} error(s)",
-                    report.error_count()
-                ),
-            }
-            .into());
-        }
+        finish_replacement(topo, face, result.solid)?;
         Ok(result)
     })
+}
+
+/// [`replace_surface_with_entity_map`] with a partial boss wall's
+/// sweep-clearance certificate deferred
+/// ([`remus_offset::replace_surface_deferring_clearance`]): when
+/// `unverified` is set, the rebuild passed every other check, this layer's
+/// p-curves and strict validation included, and the caller must verify it
+/// independently before keeping it. A rebuild that this layer refuses
+/// returns the certificate's refusal unchanged.
+pub(crate) fn replace_surface_deferring_clearance(
+    topo: &mut Topology,
+    solid: SolidId,
+    face: FaceId,
+    replacement: FaceSurface,
+) -> Result<remus_offset::DeferredReplacement, OperationsError> {
+    remus_topology::transaction::run_transacted(topo, |topo| {
+        let deferred =
+            remus_offset::replace_surface_deferring_clearance(topo, solid, face, replacement)?;
+        if let Err(error) = finish_replacement(topo, face, deferred.result.solid) {
+            return Err(deferred.unverified.map_or(error, Into::into));
+        }
+        Ok(deferred)
+    })
+}
+
+/// Fresh p-curves on every face of a replacement, then strict validation.
+fn finish_replacement(
+    topo: &mut Topology,
+    face: FaceId,
+    result: SolidId,
+) -> Result<(), OperationsError> {
+    let result_faces = solid_faces(topo, result)?;
+    register_fresh_pcurves(topo, &result_faces)?;
+    let report = crate::validate::validate_solid(topo, result)?;
+    if !report.is_valid() {
+        return Err(remus_offset::OffsetError::TopologyChange {
+            kind: remus_offset::RefusalKind::Unproven,
+            face: Some(face),
+            edge: None,
+            reason: format!(
+                "replace-surface validation failed with {} error(s)",
+                report.error_count()
+            ),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 /// Shift a straight p-curve on a `u`-periodic cylinder or cone onto the

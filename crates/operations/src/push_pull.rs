@@ -12,6 +12,7 @@
 mod companion_sweep;
 mod radial_clearance;
 pub(crate) mod sphere_rim_resize;
+mod wall_witness;
 use radial_clearance::coaxial_sweep_is_radially_disjoint;
 
 use remus_math::compact_sort::CompactSort;
@@ -1860,47 +1861,40 @@ pub(crate) fn resize_cylindrical_face_with_entity_evolution(
     if !full_turn || (reversed && replacement_carriers) {
         let (base, height) = axial_extent(topo, face, &cylinder)?;
         let before = oracle_volume(topo, solid)?;
-        let replacement = CylindricalSurface::with_ref_dir(
-            cylinder.origin(),
-            cylinder.axis(),
-            new_radius,
-            cylinder.x_axis(),
-        )?;
-        let result = crate::replace_surface::replace_surface_with_entity_map(
-            topo,
-            solid,
-            face,
-            FaceSurface::Cylinder(replacement),
-        )?;
-        // A full turn sweeps a whole annulus; a partial wall sweeps one over
-        // its exact (angle, height) footprint, read from the untouched source,
-        // and slides the sides that lie off its axis along their planes.
-        let expected = match before {
-            Some(before) => {
-                let sleeve = if full_turn {
-                    PI * (new_radius * new_radius - cylinder.radius() * cylinder.radius()) * height
-                } else {
-                    partial_wall_volume_change(topo, solid, face, &cylinder, new_radius)?
+        let result =
+            replace_partial_wall(topo, solid, face, &cylinder, new_radius, |topo, result| {
+                // A full turn sweeps a whole annulus; a partial wall sweeps one
+                // over its exact (angle, height) footprint, read from the
+                // untouched source, and slides the sides that lie off its axis
+                // along their planes.
+                let expected = match before {
+                    Some(before) => {
+                        let sleeve = if full_turn {
+                            PI * (new_radius * new_radius - cylinder.radius() * cylinder.radius())
+                                * height
+                        } else {
+                            partial_wall_volume_change(topo, solid, face, &cylinder, new_radius)?
+                        };
+                        Some(if reversed {
+                            before - sleeve
+                        } else {
+                            before + sleeve
+                        })
+                    }
+                    None => None,
                 };
-                Some(if reversed {
-                    before - sleeve
-                } else {
-                    before + sleeve
-                })
-            }
-            None => None,
-        };
-        ensure_closed_shell(topo, result.solid, "journaled cylindrical resize")?;
-        ensure_volume(topo, result.solid, expected, "journaled cylindrical resize")?;
-        ensure_resized_cylinder(
-            topo,
-            result.solid,
-            base,
-            cylinder.axis(),
-            height,
-            cylinder.radius(),
-            new_radius,
-        )?;
+                ensure_closed_shell(topo, result.solid, "journaled cylindrical resize")?;
+                ensure_volume(topo, result.solid, expected, "journaled cylindrical resize")?;
+                ensure_resized_cylinder(
+                    topo,
+                    result.solid,
+                    base,
+                    cylinder.axis(),
+                    height,
+                    cylinder.radius(),
+                    new_radius,
+                )
+            })?;
         let pairs = boundary_entity_pairs(&result);
         return Ok((
             MoveFacesResult {
@@ -2258,43 +2252,127 @@ fn resize_partial_cylindrical_face(
     }
     let (base, height) = axial_extent(topo, face, cylinder)?;
     let before = oracle_volume(topo, solid)?;
-    let replacement = remus_math::surfaces::CylindricalSurface::with_ref_dir(
+    remus_topology::transaction::run_transacted(topo, |topo| -> Result<_, crate::OperationsError> {
+        // The replacement layer certifies the wall's planar supports and
+        // clearance before rebuilding their shared edges and cap boundaries.
+        let result =
+            replace_partial_wall(topo, solid, face, cylinder, new_radius, |topo, result| {
+                let result = result.solid;
+                // The wall sweeps an annular prism over its exact (angle, height)
+                // footprint; sides off the axis also slide along their planes.
+                let expected = match before {
+                    Some(before) => Some(
+                        before
+                            + partial_wall_volume_change(topo, solid, face, cylinder, new_radius)?,
+                    ),
+                    None => None,
+                };
+                ensure_closed_shell(topo, result, "partial cylindrical resize")?;
+                ensure_volume(topo, result, expected, "partial cylindrical resize")?;
+                ensure_resized_cylinder(
+                    topo,
+                    result,
+                    base,
+                    cylinder.axis(),
+                    height,
+                    cylinder.radius(),
+                    new_radius,
+                )
+            })?;
+        Ok(result.solid)
+    })
+}
+
+/// Coaxially resize the wall `face` of `solid` to `new_radius` by its
+/// topology-preserving rebuild, and check `post` on the result.
+///
+/// The rebuild's sweep-clearance certificate is the fast path. When a
+/// partial wall's certificate refuses `unproven`, the verify-after ladder
+/// ([`crate::verify_after`]) runs one rung: the rebuild without that
+/// certificate, kept only when the boolean witness of the same resize
+/// ([`wall_witness`]) agrees with it exactly and `post` passes. Otherwise
+/// the certificate's refusal is returned unchanged. Drag-preview frames skip
+/// the rung.
+fn replace_partial_wall(
+    topo: &mut Topology,
+    solid: SolidId,
+    face: FaceId,
+    cylinder: &CylindricalSurface,
+    new_radius: f64,
+    post: impl Fn(
+        &mut Topology,
+        &remus_offset::MoveFacesEntityResult,
+    ) -> Result<(), crate::OperationsError>,
+) -> Result<remus_offset::MoveFacesEntityResult, crate::OperationsError> {
+    let replacement = FaceSurface::Cylinder(CylindricalSurface::with_ref_dir(
         cylinder.origin(),
         cylinder.axis(),
         new_radius,
         cylinder.x_axis(),
-    )?;
-    remus_topology::transaction::run_transacted(topo, |topo| -> Result<_, crate::OperationsError> {
-        // The replacement layer certifies the wall's planar supports and
-        // clearance before rebuilding their shared edges and cap boundaries.
-        let result = crate::replace_surface::replace_surface(
+    )?);
+    let refusal = match crate::replace_surface::replace_surface_with_entity_map(
+        topo,
+        solid,
+        face,
+        replacement.clone(),
+    ) {
+        Ok(result) => {
+            post(topo, &result)?;
+            return Ok(result);
+        }
+        Err(refusal) => refusal,
+    };
+    let mut ladder = crate::verify_after::Ladder::after(refusal)?;
+    let seed = new_radius.to_bits() ^ (face.index() as u64);
+    let accepted = ladder.rung(topo, "partial-wall rebuild", |topo| {
+        // Everything that can decline runs on private arenas, so a declined
+        // rung leaves the live arena's handle slots where the certificate's
+        // refusal left them: the trial rebuild on a copy of the source, and
+        // the witness.
+        let mut trial_topo = Topology::new();
+        let copied = crate::copy::copy_solid_between_with_entity_map(topo, &mut trial_topo, solid)?;
+        let trial_face = *copied.face_map.get(&face.index()).ok_or_else(|| {
+            crate::verify_after::Disagreement("the copied source lost its wall".into())
+        })?;
+        let trial = crate::replace_surface::replace_surface_deferring_clearance(
+            &mut trial_topo,
+            copied.solid,
+            trial_face,
+            replacement.clone(),
+        )?;
+        if trial.unverified.is_none() {
+            // The certificate passed, so the refusal came after it.
+            return Err(crate::verify_after::Disagreement(
+                "the refusal is not the clearance certificate's".into(),
+            ));
+        }
+        let (witness_topo, witness) =
+            wall_witness::partial_wall_witness(topo, solid, face, cylinder, new_radius)?;
+        crate::verify_after::bodies_agree(
+            &trial_topo,
+            trial.result.solid,
+            &witness_topo,
+            witness,
+            seed,
+        )?;
+        // Accepted: build it on the live arena, where it carries the
+        // source's handles and history, and hold it to the verified trial.
+        let live = crate::replace_surface::replace_surface_deferring_clearance(
             topo,
             solid,
             face,
-            FaceSurface::Cylinder(replacement),
-        )?
-        .solid;
-        // The wall sweeps an annular prism over its exact (angle, height)
-        // footprint; sides off the axis also slide along their planes.
-        let expected = match before {
-            Some(before) => {
-                Some(before + partial_wall_volume_change(topo, solid, face, cylinder, new_radius)?)
-            }
-            None => None,
-        };
-        ensure_closed_shell(topo, result, "partial cylindrical resize")?;
-        ensure_volume(topo, result, expected, "partial cylindrical resize")?;
-        ensure_resized_cylinder(
-            topo,
-            result,
-            base,
-            cylinder.axis(),
-            height,
-            cylinder.radius(),
-            new_radius,
+            replacement,
         )?;
-        Ok(result)
-    })
+        crate::verify_after::same_construction(
+            &trial_topo,
+            trial.result.solid,
+            topo,
+            live.result.solid,
+        )?;
+        post(topo, &live.result)?;
+        Ok(live.result)
+    });
+    accepted.ok_or_else(|| ladder.refuse())
 }
 
 /// [`resize_cylindrical_face`] after any required rigid normalization has put
