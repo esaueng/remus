@@ -1577,8 +1577,10 @@ impl EdgeSpan {
         use remus_topology::edge::EdgeCurve;
         let start = topo.vertex(edge.start()).ok()?.point();
         let end = topo.vertex(edge.end()).ok()?.point();
-        let (t0, t1) = edge.domain_with_endpoints(start, end);
-        // Checked before ordering: `min` and `max` drop a NaN.
+        // The stored trim is the edge's parameter authority (RFC 0002); an
+        // edge without one declines the model. Checked before ordering:
+        // `min` and `max` drop a NaN.
+        let (t0, t1) = edge.strict_domain().ok()?;
         if !(t0.is_finite() && t1.is_finite()) {
             return None;
         }
@@ -2449,8 +2451,16 @@ mod oblique_cone_tests {
         .unwrap();
         let top = topo.add_vertex(Vertex::new(ellipse.evaluate(0.0), 1e-7));
         let low = topo.add_vertex(Vertex::new(ellipse.evaluate(std::f64::consts::PI), 1e-7));
-        let first = topo.add_edge(Edge::new(top, low, EdgeCurve::Ellipse(ellipse.clone())));
-        let second = topo.add_edge(Edge::new(low, top, EdgeCurve::Ellipse(ellipse)));
+        // Each half carries its trim, the parameter authority the proof
+        // reads (RFC 0002).
+        let half = |start, end, t0: f64, t1: f64, curve: Ellipse3D| {
+            let mut edge = Edge::new(start, end, EdgeCurve::Ellipse(curve));
+            edge.set_trim(Some((t0, t1)));
+            edge
+        };
+        let pi = std::f64::consts::PI;
+        let first = topo.add_edge(half(top, low, 0.0, pi, ellipse.clone()));
+        let second = topo.add_edge(half(low, top, pi, 2.0 * pi, ellipse));
         (top, [first, second])
     }
 
