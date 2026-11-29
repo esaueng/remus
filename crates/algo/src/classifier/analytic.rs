@@ -1452,6 +1452,41 @@ const ROUNDING: f64 = 64.0 * f64::EPSILON;
 /// and refuses every one a slack below it cannot support.
 const UNDERFLOW: f64 = 1e-150;
 
+/// The largest magnitude of any coordinate, radius, axial limit, offset or
+/// semi-axis the containment bounds accept, and the inverse of the least
+/// slack. Outside it a bound is not proven and the model is declined.
+///
+/// [`ROUNDING`] and [`UNDERFLOW`] are proven over this domain only. With
+/// every magnitude at most `1e100`, a cone's slope at most [`MAX_SLOPE`] and
+/// the slack at least `1e-100`, no product the bounds form overflows (none
+/// exceeds `1e213`). An underflowed operation's absolute error,
+/// `2⁻¹⁰⁷⁵`, is amplified at most by a slope and an allowed radius
+/// (`1e6 · 1e107`), and by a square root to `1e-160`, so it stays below
+/// `UNDERFLOW` and far below any slack the domain admits. A model never
+/// comes near the edges: the default slack is `1e-6`, parts are smaller
+/// than `1e9`, and a cone's half-angle is below 89.9999°.
+const DOMAIN: f64 = 1e100;
+
+/// The steepest cone slope (`tan` of the half-angle) the containment bounds
+/// accept: about 89.99994°, beyond which a cone is a plane to every model.
+const MAX_SLOPE: f64 = 1e6;
+
+fn magnitude_in_domain(x: f64) -> bool {
+    x.abs() <= DOMAIN
+}
+
+fn point_in_domain(p: Point3) -> bool {
+    magnitude_in_domain(p.x()) && magnitude_in_domain(p.y()) && magnitude_in_domain(p.z())
+}
+
+fn vector_in_domain(v: Vec3) -> bool {
+    magnitude_in_domain(v.x()) && magnitude_in_domain(v.y()) && magnitude_in_domain(v.z())
+}
+
+fn slack_in_domain(slack: f64) -> bool {
+    (1.0 / DOMAIN..=DOMAIN).contains(&slack)
+}
+
 /// A round constraint's allowed radius at a point `q` relative to its origin:
 /// `r_min + slope · (axis · q − z_min)` (a cylinder's `(R, 0, 0)`).
 #[derive(Clone, Copy)]
@@ -1462,6 +1497,13 @@ struct RoundLaw {
 }
 
 impl RoundLaw {
+    /// Whether the law lies in the domain [`DOMAIN`] proves the bounds for.
+    fn in_domain(self) -> bool {
+        magnitude_in_domain(self.r_min)
+            && magnitude_in_domain(self.z_min)
+            && self.slope.abs() <= MAX_SLOPE
+    }
+
     fn at(self, axial: f64) -> f64 {
         self.slope.mul_add(axial - self.z_min, self.r_min)
     }
@@ -1543,11 +1585,43 @@ impl EdgeSpan {
         })
     }
 
+    /// Whether the edge lies in the domain [`DOMAIN`] proves the bounds for.
+    fn in_domain(&self) -> bool {
+        match self {
+            Self::Hull(points) => points.iter().all(|&p| point_in_domain(p)),
+            Self::Conic {
+                center,
+                u,
+                v,
+                a,
+                b,
+                t0,
+                t1,
+            } => {
+                point_in_domain(*center)
+                    && vector_in_domain(*u)
+                    && vector_in_domain(*v)
+                    && magnitude_in_domain(*a)
+                    && magnitude_in_domain(*b)
+                    && t0.is_finite()
+                    && t1.is_finite()
+            }
+        }
+    }
+
     /// Whether `direction · (p − origin) − offset ≤ slack` over the edge,
     /// rounding included. A segment is read at its ends, a control polygon
     /// at its points (an upper bound: the excess is affine), a conic arc by
     /// the trigonometric maximum over its span.
     fn affine_within(&self, origin: Point3, direction: Vec3, offset: f64, slack: f64) -> bool {
+        if !(slack_in_domain(slack)
+            && point_in_domain(origin)
+            && vector_in_domain(direction)
+            && magnitude_in_domain(offset)
+            && self.in_domain())
+        {
+            return false;
+        }
         let scale = direction.length();
         match self {
             Self::Hull(points) => points.iter().all(|&p| {
@@ -1589,6 +1663,14 @@ impl EdgeSpan {
     /// bound for a control polygon). On a conic it is read by
     /// [`conic_within_round`].
     fn within_round(&self, origin: Point3, axis: Vec3, law: RoundLaw, slack: f64) -> bool {
+        if !(slack_in_domain(slack)
+            && point_in_domain(origin)
+            && vector_in_domain(axis)
+            && law.in_domain()
+            && self.in_domain())
+        {
+            return false;
+        }
         match self {
             Self::Hull(points) => points.iter().all(|&p| {
                 let q = local(p, origin);
@@ -2199,6 +2281,45 @@ mod round_bound_tests {
         let point = EdgeSpan::Hull(vec![Point3::new(5.05e-162, 0.0, 0.0)]);
         assert!(!point.within_round(origin(), z(), cylinder(5e-162), 1e-164));
         assert!(arc.within_round(origin(), z(), cylinder(5e-162), SLACK));
+    }
+
+    /// Re-check reproducer: against a cone about `(0, 0.5, √3/2)` with
+    /// `r_min = 1e-97`, `slope = 1e228` and a slack of `1e-98`, the point
+    /// `(0, −2d, d)` (`d = 2⁻¹⁰⁷⁴`) reads axial 0 and radius `1e-97`, though
+    /// its exact axial coordinate gives a radius of `−5.6e-97`: the slope
+    /// amplifies the axial dot's underflow past every allowance. The bounds
+    /// are proven only over [`DOMAIN`] (slopes to [`MAX_SLOPE`], slacks from
+    /// `1e-100`), so the point, a circle of radius `d` about it and the same
+    /// circle against a `1e308` slope are declined; the domain's own cone
+    /// still reads the point.
+    #[test]
+    fn amplified_underflow_is_outside_the_domain() {
+        let d = f64::from_bits(1);
+        let axis = Vec3::new(0.0, 0.5, 3.0_f64.sqrt() / 2.0);
+        let steep = |r_min: f64, slope: f64| RoundLaw {
+            r_min,
+            slope,
+            z_min: 0.0,
+        };
+        let point = EdgeSpan::Hull(vec![Point3::new(0.0, -2.0 * d, d)]);
+        assert!(!point.within_round(origin(), axis, steep(1e-97, 1e228), 1e-98));
+        let ring = |center: Point3, t0: f64, t1: f64| EdgeSpan::Conic {
+            center,
+            u: Vec3::new(1.0, 0.0, 0.0),
+            v: axis,
+            a: d,
+            b: d,
+            t0,
+            t1,
+        };
+        let tiny = ring(Point3::new(0.0, -2.0 * d, d), 0.0, 1e-24);
+        assert!(!tiny.within_round(origin(), axis, steep(1e-97, 1e228), 1e-98));
+        let mirrored = ring(Point3::new(0.0, 2.0 * d, -d), 1.5, 1.6);
+        assert!(!mirrored.within_round(origin(), axis, steep(1e-17, 1e308), 1e-18));
+        assert!(!tiny.affine_within(origin(), axis, 0.0, 1e-101));
+        // Within the domain the same point reads as it should.
+        assert!(point.within_round(origin(), axis, steep(1.0, 1.0), SLACK));
+        assert!(!point.within_round(origin(), axis, steep(-1.0, 1.0), SLACK));
     }
 
     /// Re-check reproducer: a unit circle about `(99999999995, 99999999995,
