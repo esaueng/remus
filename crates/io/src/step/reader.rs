@@ -13250,32 +13250,13 @@ fn canonical_composite_bspline_attrs(attrs: &str, base_name: &str) -> Option<Str
 
 /// Find one exact partial-entity component without matching the same name as
 /// a suffix of `RATIONAL_B_SPLINE_*`.
+///
+/// Part 21 allows whitespace between a partial entity's name and its `(`.
+/// SolidWorks writes `B_SPLINE_CURVE ( 2, ... )` in its complex rational
+/// B-spline instances; requiring `NAME(` read every such component as
+/// absent, so the curve failed to parse and the weights went unread.
 fn find_exact_composite_component<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
-    let needle = format!("{name}(");
-    let bytes = attrs.as_bytes();
-    let needle_bytes = needle.as_bytes();
-    let mut index = 0usize;
-    let mut in_string = false;
-    while index < bytes.len() {
-        if bytes[index] == b'\'' {
-            if in_string && bytes.get(index + 1) == Some(&b'\'') {
-                index += 2;
-                continue;
-            }
-            in_string = !in_string;
-            index += 1;
-            continue;
-        }
-        if !in_string
-            && bytes[index..].starts_with(needle_bytes)
-            && (index == 0
-                || (!bytes[index - 1].is_ascii_alphanumeric() && bytes[index - 1] != b'_'))
-        {
-            return balanced_group_after(&attrs[index..], name);
-        }
-        index += 1;
-    }
-    None
+    complex_leaf_params(attrs, name)
 }
 
 /// Parse a knot-multiplicity aggregate like `(4, 4)`.
@@ -17964,6 +17945,100 @@ mod tests {
                 "{weights}: {error}"
             );
         }
+    }
+
+    /// Part 21 allows whitespace (and the line breaks long statements wrap
+    /// at) between a partial entity's name and its `(`. The lookup still
+    /// matches whole names outside strings only.
+    #[test]
+    fn complex_component_lookup_accepts_whitespace_before_the_paren() {
+        let attrs = "BOUNDED_CURVE ( )  B_SPLINE_CURVE ( 2, ( #1, #2, #3 ), .F. )\n \
+                     B_SPLINE_CURVE_WITH_KNOTS\n( ( 3, 3 ), ( 0., 1. ), .UNSPECIFIED. )\n \
+                     RATIONAL_B_SPLINE_CURVE\t( ( 1., 0.5, 1. ) )  REPRESENTATION_ITEM ( '' ) )";
+        assert_eq!(
+            find_exact_composite_component(attrs, "B_SPLINE_CURVE"),
+            Some(" 2, ( #1, #2, #3 ), .F. ")
+        );
+        assert_eq!(
+            find_exact_composite_component(attrs, "B_SPLINE_CURVE_WITH_KNOTS"),
+            Some(" ( 3, 3 ), ( 0., 1. ), .UNSPECIFIED. ")
+        );
+        assert_eq!(
+            find_exact_composite_component(attrs, "RATIONAL_B_SPLINE_CURVE"),
+            Some(" ( 1., 0.5, 1. ) ")
+        );
+        // Neither a longer name's tail nor a name spelt inside a string is a
+        // component.
+        let only_rational = "RATIONAL_B_SPLINE_CURVE ( ( 1. ) ) \
+                             REPRESENTATION_ITEM ( 'B_SPLINE_CURVE (#9)' ) )";
+        assert_eq!(
+            find_exact_composite_component(only_rational, "B_SPLINE_CURVE"),
+            None
+        );
+    }
+
+    /// The SolidWorks spelling of a complex rational curve, `NAME ( ... )`
+    /// throughout: an exact quarter of the unit circle (weights `1, cos 45°,
+    /// 1`). It used to be refused as unparseable, and its rational marker
+    /// was invisible to the same lookup.
+    #[test]
+    fn spaced_complex_rational_curve_reads_its_weights() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let body = format!(
+            "#1 = CARTESIAN_POINT ( 'NONE',  ( 1.0, 0.0, 0.0 ) ) ;\n\
+             #2 = CARTESIAN_POINT ( 'NONE',  ( 1.0, 1.0, 0.0 ) ) ;\n\
+             #3 = CARTESIAN_POINT ( 'NONE',  ( 0.0, 1.0, 0.0 ) ) ;\n\
+             #4 =( BOUNDED_CURVE ( )  B_SPLINE_CURVE ( 2, ( #1, #2, #3 ),\n \
+             .UNSPECIFIED., .F., .F. )\n \
+             B_SPLINE_CURVE_WITH_KNOTS ( ( 3, 3 ),\n ( 0.0, 1.0 ),\n .UNSPECIFIED. )\n \
+             CURVE ( )  GEOMETRIC_REPRESENTATION_ITEM ( )  \
+             RATIONAL_B_SPLINE_CURVE ( ( 1.0, {w:?}, 1.0 ) )\n \
+             REPRESENTATION_ITEM ( '' )  );"
+        );
+        let EdgeCurve::NurbsCurve(curve) = curve_geometry(&body, 4).unwrap() else {
+            panic!("expected a rational NURBS curve");
+        };
+        assert_eq!(curve.degree(), 2);
+        assert_eq!(curve.knots(), [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        assert_eq!(curve.weights(), [1.0, w, 1.0]);
+        for i in 0..=100 {
+            let p = curve.evaluate(f64::from(i) / 100.0);
+            assert!((p.x().hypot(p.y()) - 1.0).abs() < 1e-14, "{p:?}");
+        }
+    }
+
+    /// The same for a complex rational surface spelt with spaces: its weight
+    /// grid is read, not replaced by unit weights.
+    #[test]
+    fn spaced_complex_rational_surface_reads_its_weight_grid() {
+        let compact = rational_surface_fixture("((1.,1.),(0.5,1.))");
+        let spaced = compact
+            .replace("BOUNDED_SURFACE()", "BOUNDED_SURFACE ( )")
+            .replace("B_SPLINE_SURFACE(", "B_SPLINE_SURFACE ( ")
+            .replace(
+                "B_SPLINE_SURFACE_WITH_KNOTS(",
+                "B_SPLINE_SURFACE_WITH_KNOTS (\n ",
+            )
+            .replace(
+                "GEOMETRIC_REPRESENTATION_ITEM()",
+                "GEOMETRIC_REPRESENTATION_ITEM ( )",
+            )
+            .replace("RATIONAL_B_SPLINE_SURFACE(", "RATIONAL_B_SPLINE_SURFACE ( ")
+            .replace("REPRESENTATION_ITEM('')", "REPRESENTATION_ITEM ( '' )")
+            .replace("SURFACE())", "SURFACE ( ) )");
+        assert!(!spaced.contains("_SURFACE("), "{spaced}");
+        let FaceSurface::Nurbs(surface) = surface_geometry(&spaced, 5).unwrap() else {
+            panic!("expected a rational NURBS surface");
+        };
+        let FaceSurface::Nurbs(reference) = surface_geometry(&compact, 5).unwrap() else {
+            panic!("expected a rational NURBS surface");
+        };
+        assert!(surface.is_rational());
+        assert_eq!(surface.weights(), [vec![1.0, 1.0], vec![0.5, 1.0]]);
+        assert_eq!(surface.weights(), reference.weights());
+        assert_eq!(surface.knots_u(), reference.knots_u());
+        assert_eq!(surface.knots_v(), reference.knots_v());
+        assert_eq!(surface.control_points(), reference.control_points());
     }
 
     // ── SURFACE_CURVE family ───────────────────────────────────────
