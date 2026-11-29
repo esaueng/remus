@@ -1,0 +1,82 @@
+name: Direct-Edit Qualification
+
+on:
+  schedule:
+    # Nightly, clear of the corpus gauntlet (03:17) and the benchmarks.
+    - cron: "11 4 * * *"
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: Seed range A..B (the gate only applies to the baseline's range)
+        required: true
+        default: "0..1000"
+        type: string
+
+# Generated parts only: no corpus, no write token.
+permissions: {}
+
+concurrency:
+  group: edit-qualify
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Must match tools/edit-qualify/baseline/block-boss.json.
+  NIGHTLY_SEEDS: "0..1000"
+
+jobs:
+  run:
+    name: Block-and-boss edit ledger
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build
+        run: cargo build -p remus-edit-qualify --profile ci-test
+      - name: Run seeded cases, shrink failures and apply the gate
+        env:
+          SEEDS: ${{ inputs.seeds || env.NIGHTLY_SEEDS }}
+        run: |
+          [[ "$SEEDS" =~ ^[0-9]+\.\.[0-9]+$ ]] || { echo "bad seed range $SEEDS" >&2; exit 2; }
+          # Compare as integers, so "00..01000" is the baseline range too.
+          SEEDS="$((10#${SEEDS%%..*}))..$((10#${SEEDS##*..}))"
+          gate=()
+          if [ "$SEEDS" = "$NIGHTLY_SEEDS" ]; then
+            gate=(--baseline tools/edit-qualify/baseline/block-boss.json)
+          fi
+          set +e
+          target/ci-test/remus-edit-qualify run \
+            --family block-boss \
+            --seeds "$SEEDS" \
+            --output "$RUNNER_TEMP/edit-qualify" \
+            --jobs "$(nproc)" \
+            --timeout-ms 60000 \
+            --shrink-per-class 1 \
+            --shrink-evaluations 24 \
+            --shrink-budget-s 600 \
+            "${gate[@]}" 2> "$RUNNER_TEMP/edit-qualify.log"
+          status=$?
+          set -e
+          tail -n 40 "$RUNNER_TEMP/edit-qualify.log"
+          cat "$RUNNER_TEMP/edit-qualify/ledger.md" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - name: Upload ledger and repros
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: edit-qualify-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/edit-qualify/ledger.json
+            ${{ runner.temp }}/edit-qualify/ledger.md
+            ${{ runner.temp }}/edit-qualify/cases.jsonl
+            ${{ runner.temp }}/edit-qualify/repros
+            ${{ runner.temp }}/edit-qualify.log
+          if-no-files-found: warn
+          retention-days: 30

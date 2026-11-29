@@ -87,6 +87,7 @@ All times UTC; scheduled runs use `main`.
 | Workflow | When | What |
 | --- | --- | --- |
 | `gauntlet.yml` | daily 03:17, Sunday 03:47 | CAD corpus gauntlet: the daily smoke tier, and the weekly `abc-1k` tier on Sunday |
+| `edit-qualify.yml` | daily 04:11 | direct-edit qualification: seeds `0..1000` of the block-and-corner-boss generator against independently rebuilt twins; fails on any `wrong` case or crash, or any non-passing class (timeouts included) above `tools/edit-qualify/baseline/block-boss.json` (see `tools/edit-qualify/README.md`) |
 | `parity.yml` | daily 05:43 | native/WASM parity (also on PRs that touch its paths) |
 | `benchmark.yml` | daily 06:29 | baseline kernel benchmarks |
 | `daily-validation.yml` | daily 06:43 | Daily dependency validation: Cargo Deny, the advisory audit and MSRV against the committed lockfile; a secrets scan of the whole history |

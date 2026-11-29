@@ -11,12 +11,16 @@
 //! Plane selectors use the outward equation `normal · point = d`. Cylinder
 //! and sphere selectors use surface radius; a torus uses its minor radius.
 //! Selectors must identify exactly one entity at the kernel's default
-//! tolerance. Edge endpoint order is immaterial. Volume uses the kernel
+//! tolerance, unless the face edit carries `"near": [x, y, z]`: then, among
+//! several matching faces, the one with a vertex nearest that point is used
+//! (a blend feature with several bands of one radius). A `move-faces` edit
+//! with `"all": true` moves every matching face together (a block face the
+//! boss split into coplanar pieces). Edge endpoint order is immaterial. Volume uses the kernel
 //! volume query with 0.01 model-unit deflection where tessellation is needed.
 //! The output is one JSON record, even for input errors. A refused edit
 //! reports the source face and validation counts and a null after-volume.
 
-use std::{env, fs, process::ExitCode, time::Instant};
+use std::{env, fs, path::Path, process::ExitCode, time::Instant};
 
 use remus_io::arena_io::deserialize_solid;
 use remus_math::{tolerance::Tolerance, vec::Vec3};
@@ -31,7 +35,7 @@ use remus_operations::{
 use remus_topology::{
     Topology,
     edge::EdgeId,
-    explorer::{solid_edges, solid_faces},
+    explorer::{face_vertices, solid_edges, solid_faces},
     face::{FaceId, FaceSurface},
     solid::SolidId,
 };
@@ -41,10 +45,30 @@ use serde_json::{Value, json};
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
 enum Request {
-    ResizeCylinder { face: FaceSelector, value: f64 },
-    MoveFaces { face: FaceSelector, value: f64 },
-    ResizeBlend { face: FaceSelector, value: f64 },
-    Fillet { edge: EdgeSelector, value: f64 },
+    ResizeCylinder {
+        face: FaceSelector,
+        value: f64,
+        #[serde(default)]
+        near: Option<[f64; 3]>,
+    },
+    MoveFaces {
+        face: FaceSelector,
+        value: f64,
+        #[serde(default)]
+        near: Option<[f64; 3]>,
+        #[serde(default)]
+        all: bool,
+    },
+    ResizeBlend {
+        face: FaceSelector,
+        value: f64,
+        #[serde(default)]
+        near: Option<[f64; 3]>,
+    },
+    Fillet {
+        edge: EdgeSelector,
+        value: f64,
+    },
 }
 
 #[derive(Deserialize)]
@@ -88,13 +112,46 @@ impl FaceSelector {
         }
     }
 
-    fn select(&self, topo: &Topology, solid: SolidId) -> Result<FaceId, String> {
+    fn select_all(&self, topo: &Topology, solid: SolidId) -> Result<Vec<FaceId>, String> {
         let mut matches = Vec::new();
         for face in solid_faces(topo, solid).map_err(|error| error.to_string())? {
             let data = topo.face(face).map_err(|error| error.to_string())?;
             if self.matches(data.surface(), data.is_reversed(), Tolerance::new()) {
                 matches.push(face);
             }
+        }
+        Ok(matches)
+    }
+
+    fn select(
+        &self,
+        topo: &Topology,
+        solid: SolidId,
+        near: Option<[f64; 3]>,
+    ) -> Result<FaceId, String> {
+        let matches = self.select_all(topo, solid)?;
+        if let (Some(point), [_, _, ..]) = (near, matches.as_slice()) {
+            let target = Vec3::new(point[0], point[1], point[2]);
+            let distance = |face: FaceId| -> Result<f64, String> {
+                let mut best = f64::INFINITY;
+                for vertex in face_vertices(topo, face).map_err(|error| error.to_string())? {
+                    let p = topo
+                        .vertex(vertex)
+                        .map_err(|error| error.to_string())?
+                        .point()
+                        .0;
+                    best = best.min((Vec3::new(p[0], p[1], p[2]) - target).length());
+                }
+                Ok(best)
+            };
+            let mut nearest = (f64::INFINITY, matches[0]);
+            for &face in &matches {
+                let d = distance(face)?;
+                if d < nearest.0 {
+                    nearest = (d, face);
+                }
+            }
+            return Ok(nearest.1);
         }
         unique(&matches, "face")
     }
@@ -147,19 +204,32 @@ struct Edit {
 impl Request {
     fn run(&self, topo: &mut Topology, solid: SolidId) -> Result<Edit, String> {
         let (start, result) = match self {
-            Self::ResizeCylinder { face, value } => {
-                let face = face.select(topo, solid)?;
+            Self::ResizeCylinder { face, value, near } => {
+                let face = face.select(topo, solid, *near)?;
                 (
                     Instant::now(),
                     resize_cylindrical_face(topo, solid, face, *value),
                 )
             }
-            Self::MoveFaces { face, value } => {
-                let face = face.select(topo, solid)?;
-                (Instant::now(), move_faces(topo, solid, &[face], *value))
+            Self::MoveFaces {
+                face,
+                value,
+                near,
+                all,
+            } => {
+                let faces = if *all {
+                    let faces = face.select_all(topo, solid)?;
+                    if faces.is_empty() {
+                        return Err("face selector matched no entities".into());
+                    }
+                    faces
+                } else {
+                    vec![face.select(topo, solid, *near)?]
+                };
+                (Instant::now(), move_faces(topo, solid, &faces, *value))
             }
-            Self::ResizeBlend { face, value } => {
-                let id = face.select(topo, solid)?;
+            Self::ResizeBlend { face, value, near } => {
+                let id = face.select(topo, solid, *near)?;
                 let (FaceSelector::Cylinder { radius }
                 | FaceSelector::Sphere { radius }
                 | FaceSelector::Torus { radius }) = *face
@@ -226,6 +296,15 @@ fn replay() -> Result<Value, Box<dyn std::error::Error>> {
     let [arena, edit] = args.as_slice() else {
         return Err("usage: replay_edit <body.arena> <edit.json>".into());
     };
+    replay_files(Path::new(arena), Path::new(edit))
+}
+
+/// Replay `edit` on the solid in `arena` and return the JSON record.
+///
+/// # Errors
+///
+/// Unreadable input or a selector that does not resolve.
+pub fn replay_files(arena: &Path, edit: &Path) -> Result<Value, Box<dyn std::error::Error>> {
     let mut topo = Topology::new();
     let source = deserialize_solid(&fs::read(arena)?, &mut topo)?;
     let request: Request = serde_json::from_slice(&fs::read(edit)?)?;
