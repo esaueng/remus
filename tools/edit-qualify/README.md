@@ -91,7 +91,7 @@ fault).
 
 | Check | Agrees | Differs (decisive) | Otherwise |
 | --- | --- | --- | --- |
-| Surface distance (exact, both ways) | ≤ 1e-7 diagonal + 2 × entity tolerance | > 1e-6 diagonal + 4 × entity tolerance | undecided |
+| Surface distance (exact, both ways) | ≤ 1e-7 diagonal + 2e-7 | > 1e-6 diagonal + 4 × the loosest entity tolerance (at least 1e-7) | undecided |
 | Volume (`solid_volume`) | ≤ 1e-12 relative, or ≤ 1e-10 relative + drift | > 1e-5 relative + 10 × drift | undecided |
 | Bounding box (mesh) | ≤ one deflection | > 3 deflections + 1e-7 diagonal | undecided |
 | Material probes | no mismatch | any mismatch | — |
@@ -103,15 +103,18 @@ distance (`remus_check::distance`, prepared) against the other body's
 boundary. Mesh vertices lie on the exact surface, so equal bodies read zero
 up to their tolerances whatever their face splits or meshes; a missing or
 extra piece of material leaves a vertex of one body off the other. The
-entity tolerance is the largest vertex or edge tolerance of either body. A
+bands use the kernel's linear tolerance (1e-7), never an entity's: a loose
+vertex or edge tolerance only widens the *decided* band, so a gap it could
+explain is undecided rather than agreeing (a test pins one vertex at 0.01
+beside the 1.1e-3 notch). A
 point on an edge of the other body can make a trim test undecidable; it is
 re-read from points nudged by a tenth of the agreement band and the nudge is
 added back, so a reading stays an upper bound. A point that cannot be read
 even nudged leaves the comparison undecided. The narrowest sliver the
 generator can open, a block corner just outside a boss circle on the 1/4
 grid, is about 1/(8r) ≥ 1.1e-3 thick, several times the decided band on
-these parts (diagonals up to about 200) (a test pins a 1.1e-3 corner notch, which changes the volume by
-only 1e-9).
+these parts (diagonals up to about 200). A test pins a 1.1e-3 corner notch,
+which changes the volume by only 1e-9.
 
 *Volume.* Most of these bodies have an exact `solid_volume` path. When the
 first readings differ by more than 1e-12 of the volume, both are re-measured
@@ -168,8 +171,13 @@ step acted on (`body.arena`), `edit.json` for
 cargo run --profile ci-test -p remus-io --example replay_edit -- body.arena edit.json
 ```
 
-and `repro_test.rs`, an ignored test skeleton with the twin's volume as its
-acceptance target. Selections are made on the body as it loads from
+and `repro_test.rs`, a test skeleton (run `cargo fmt` after pasting). Its
+ignored acceptance test asserts what made the case fail: the twin's volume,
+the surface witnesses (the twin's points the edited body missed must lie on
+it, the edited body's points off the twin must move away), or for geometry
+no single solid has, a refusal typed `limit`. A refused case also gets a
+live `_still_refuses` test pinning the refusal's kind and code, which fails
+once the edit builds and goes with the ignore. Selections are made on the body as it loads from
 `body.arena`: a block face the boss split into coplanar pieces is moved
 whole (`"all": true`), and one band of a multi-band blend is named by a
 vertex of it alone (`"near"`). `tests/replay.rs` replays emitted bundles
@@ -184,13 +192,17 @@ dispatch, uploads the ledger, rows and repros, and fails when:
 
 - any case is `wrong`, or any worker crashed;
 - the ledger is missing rows for the seed range;
+- any case that passes in `baseline/block-boss.json` no longer passes
+  (the baseline lists passing cases as index ranges of
+  `(seed − start) × 6 + rung`, a few kilobytes);
 - any non-passing class (`gap`, `mislabelled_limit`, `limit`,
-  `inconclusive`, `skipped`, timeouts included) has more cases than
-  `baseline/block-boss.json` allows; a new class counts against zero.
+  `inconclusive`, `skipped`, timeouts included) has more cases than the
+  baseline allows; a new class counts against zero.
 
-So a case can only move to `pass` without a baseline change: a regression
-that refuses, hangs or crashes on a case shows up as a class above its
-count. A case that runs out of time gets one retry at three times the
+The per-case check is what holds `pass`: class counts alone cannot see one
+case leaving `pass` while another enters it from the same class. The class
+counts hold the rest, so a regression that refuses, hangs or crashes shows
+up either way. A case that runs out of time gets one retry at three times the
 budget before it counts as a timeout, so a slower runner does not turn a
 finished case into one. Raising the baseline is a reviewed change to that
 file; lower it when the run reports classes below baseline.

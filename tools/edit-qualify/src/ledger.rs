@@ -11,7 +11,7 @@ use crate::oracle::{CaseRow, Verdict, normalize_reason};
 /// Ledger schema tag.
 pub const LEDGER_SCHEMA: &str = "remus-edit-qualify-ledger-v1";
 /// Baseline schema tag.
-pub const BASELINE_SCHEMA: &str = "remus-edit-qualify-baseline-v2";
+pub const BASELINE_SCHEMA: &str = "remus-edit-qualify-baseline-v3";
 
 /// An inclusive-exclusive seed range `start..end`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +86,9 @@ pub struct Ledger {
     pub edit_timing: Timing,
     /// Wall time of the run (cases plus shrinking), seconds.
     pub wall_seconds: f64,
+    /// The passing cases, as ranges of case indices
+    /// `(seed − start) × cases_per_seed + rung` (see [`encode_cases`]).
+    pub passing: String,
 }
 
 fn reason_label(reason: Option<&str>) -> String {
@@ -135,7 +138,13 @@ pub fn aggregate(
     let mut timeouts = 0;
     let mut crashes = 0;
     let mut times = Vec::new();
+    let mut passing = Vec::new();
     for row in rows {
+        if row.verdict == Verdict::Pass
+            && let (Some(seed), Some(case)) = (row.seed, row.case)
+        {
+            passing.push(case_index(seeds, cases_per_seed, seed, case));
+        }
         *verdicts.entry(row.verdict.name().to_owned()).or_insert(0) += 1;
         *by_edit
             .entry(row.edit.clone())
@@ -213,6 +222,7 @@ pub fn aggregate(
             max_ms: times.last().copied(),
         },
         wall_seconds,
+        passing: encode_cases(&passing),
     }
 }
 
@@ -342,6 +352,10 @@ pub struct Baseline {
     /// Non-passing classes (all verdicts but `pass` and `wrong`) and their
     /// allowed counts.
     pub classes: BTreeMap<String, usize>,
+    /// Every case that passes, as index ranges ([`encode_cases`]): each must
+    /// still pass. Class counts alone cannot see one case leaving `pass`
+    /// while another enters it from the same class.
+    pub passing: String,
 }
 
 impl Baseline {
@@ -360,8 +374,68 @@ impl Baseline {
                 .filter(|(class, _)| gated(class))
                 .map(|(class, &count)| (class.clone(), count))
                 .collect(),
+            passing: ledger.passing.clone(),
         }
     }
+}
+
+/// The index of a case in a run: `(seed − start) × cases_per_seed + rung`.
+#[must_use]
+pub fn case_index(seeds: SeedRange, cases_per_seed: usize, seed: u64, case: usize) -> u64 {
+    seed.saturating_sub(seeds.start)
+        .saturating_mul(cases_per_seed as u64)
+        .saturating_add(case as u64)
+}
+
+/// Encode case indices as sorted, merged ranges: `0-5,7,9-12`.
+#[must_use]
+pub fn encode_cases(indices: &[u64]) -> String {
+    let mut sorted = indices.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut out = String::new();
+    let mut iter = sorted.into_iter().peekable();
+    while let Some(start) = iter.next() {
+        let mut end = start;
+        while iter.peek() == Some(&(end + 1)) {
+            end += 1;
+            iter.next();
+        }
+        if !out.is_empty() {
+            out.push(',');
+        }
+        if end == start {
+            let _ = write!(out, "{start}");
+        } else {
+            let _ = write!(out, "{start}-{end}");
+        }
+    }
+    out
+}
+
+/// Decode [`encode_cases`] ranges; `None` on malformed text.
+#[must_use]
+pub fn decode_cases(text: &str) -> Option<Vec<u64>> {
+    let mut out = Vec::new();
+    for part in text.split(',').filter(|part| !part.is_empty()) {
+        let (start, end): (u64, u64) = if let Some((a, b)) = part.split_once('-') {
+            (a.parse().ok()?, b.parse().ok()?)
+        } else {
+            let n: u64 = part.parse().ok()?;
+            (n, n)
+        };
+        if end < start || end - start > 1 << 24 {
+            return None;
+        }
+        out.extend(start..=end);
+    }
+    Some(out)
+}
+
+/// `seed/rung` of a case index.
+fn case_label(index: u64, seeds: SeedRange, cases_per_seed: usize) -> String {
+    let per = (cases_per_seed as u64).max(1);
+    format!("{}/{}", seeds.start + index / per, index % per)
 }
 
 fn gated(class: &str) -> bool {
@@ -434,6 +508,47 @@ pub fn gate(ledger: &Ledger, baseline: &Baseline) -> GateReport {
                 .improvements
                 .push(format!("{class}: {count} case(s), baseline {allowed}"));
         }
+    }
+    // Per case: everything that passed in the baseline must still pass.
+    match (
+        decode_cases(&baseline.passing),
+        decode_cases(&ledger.passing),
+    ) {
+        (Some(expected), Some(now)) => {
+            let now: std::collections::BTreeSet<u64> = now.into_iter().collect();
+            let lost: Vec<u64> = expected
+                .iter()
+                .copied()
+                .filter(|index| !now.contains(index))
+                .collect();
+            if !lost.is_empty() {
+                let shown: Vec<String> = lost
+                    .iter()
+                    .take(20)
+                    .map(|&index| case_label(index, ledger.seeds, ledger.cases_per_seed))
+                    .collect();
+                report.failures.push(format!(
+                    "{} case(s) passed in the baseline and no longer pass: {}{}",
+                    lost.len(),
+                    shown.join(", "),
+                    if lost.len() > shown.len() {
+                        ", …"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            let expected: std::collections::BTreeSet<u64> = expected.into_iter().collect();
+            let gained = now.iter().filter(|index| !expected.contains(index)).count();
+            if gained > 0 {
+                report.improvements.push(format!(
+                    "{gained} case(s) pass that did not in the baseline"
+                ));
+            }
+        }
+        _ => report
+            .failures
+            .push("passing-case ranges in the ledger or baseline are malformed".to_owned()),
     }
     report
 }
@@ -605,6 +720,53 @@ mod tests {
             gate(&aggregate(&fixed, "block-boss", seeds, 1, 0.0), &base)
                 .failures
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn case_ranges_round_trip() {
+        let indices = [9, 0, 1, 2, 5, 7, 8, 2];
+        let text = encode_cases(&indices);
+        assert_eq!(text, "0-2,5,7-9");
+        assert_eq!(decode_cases(&text).unwrap(), vec![0, 1, 2, 5, 7, 8, 9]);
+        assert_eq!(decode_cases(""), Some(Vec::new()));
+        assert_eq!(decode_cases("3-1"), None);
+        assert_eq!(decode_cases("x"), None);
+    }
+
+    /// Review round 2: a case can leave `pass` while another enters `pass`
+    /// from the same class, leaving every class count unchanged. The gate
+    /// holds each passing case.
+    #[test]
+    fn a_passing_case_cannot_be_swapped_for_another() {
+        let seeds = SeedRange { start: 0, end: 2 };
+        let undecided = Some("undecided: surface");
+        let boss = |seed, verdict, reason| {
+            let mut row = row(seed, verdict, reason);
+            row.step_op = Some("boss_radius".to_owned());
+            row
+        };
+        let before = [
+            boss(0, Verdict::Pass, None),
+            boss(1, Verdict::Inconclusive, undecided),
+        ];
+        let base = Baseline::from_ledger(&aggregate(&before, "block-boss", seeds, 1, 0.0));
+        let swapped = [
+            boss(0, Verdict::Inconclusive, undecided),
+            boss(1, Verdict::Pass, None),
+        ];
+        let ledger = aggregate(&swapped, "block-boss", seeds, 1, 0.0);
+        assert_eq!(
+            ledger.classes,
+            aggregate(&before, "block-boss", seeds, 1, 0.0).classes
+        );
+        let report = gate(&ledger, &base);
+        assert!(
+            report
+                .failures
+                .iter()
+                .any(|f| f.contains("no longer pass") && f.contains("0/0")),
+            "{report:?}"
         );
     }
 

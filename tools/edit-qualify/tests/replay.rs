@@ -15,9 +15,14 @@ use remus_edit_qualify::recipe::generate;
 use remus_edit_qualify::shrink::emit;
 
 fn bundle(seed: u64, case: usize) -> (CaseRow, PathBuf) {
+    bundle_in(seed, case, "replay")
+}
+
+/// Each test writes its own directory: tests in one binary run in parallel.
+fn bundle_in(seed: u64, case: usize, tag: &str) -> (CaseRow, PathBuf) {
     let row = evaluate(&generate(seed, case), Some(seed), Some(case));
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("edit-qualify-replay-{seed}-{case}"));
+        .join(format!("edit-qualify-{tag}-{seed}-{case}"));
     let _ = std::fs::remove_dir_all(&dir);
     emit(&row, &dir).unwrap();
     (row, dir)
@@ -73,4 +78,48 @@ fn a_passing_resize_replays_to_its_volume() {
     let ours = row.comparison.as_ref().unwrap().volume_edit.unwrap();
     let theirs = record["volumeAfter"].as_f64().unwrap();
     assert!((ours - theirs).abs() <= 1e-9 * ours, "{ours} vs {theirs}");
+}
+
+/// Review round 2: the generated test must assert what made the case fail.
+/// A wrong body's skeleton checks the surface witnesses (549/4's sliver
+/// passed validation and fit the 1e-6 volume allowance), and a refusal's
+/// skeleton pins its kind and code.
+#[test]
+fn skeletons_assert_the_failure() {
+    let (mut row, _) = bundle_in(1, 2, "skeleton-source");
+    row.verdict = Verdict::Wrong;
+    row.reason = Some("differs: surface".to_owned());
+    let comparison = row.comparison.as_mut().unwrap();
+    comparison.surface_witnesses_twin = vec![[1.5, 2.5, 3.5, 0.0045]];
+    comparison.surface_witnesses_edit = vec![[4.5, 5.5, 6.5, 0.002]];
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("edit-qualify-skeleton-wrong");
+    let _ = std::fs::remove_dir_all(&dir);
+    emit(&row, &dir).unwrap();
+    let test = std::fs::read_to_string(dir.join("repro_test.rs")).unwrap();
+    assert!(
+        test.contains("gap(&topo, edited, [1.5, 2.5, 3.5]"),
+        "{test}"
+    );
+    assert!(test.contains("assert!(d <= "), "{test}");
+    assert!(
+        test.contains("gap(&topo, edited, [4.5, 5.5, 6.5]"),
+        "{test}"
+    );
+    assert!(test.contains("assert!(d >= 1e-3"), "{test}");
+
+    let (row, dir) = bundle_in(42, 0, "skeleton-refused");
+    let test = std::fs::read_to_string(dir.join("repro_test.rs")).unwrap();
+    assert!(
+        test.contains("fn edit_qualify_block_boss_42_0_still_refuses()"),
+        "{test}"
+    );
+    assert!(
+        test.contains("assert_eq!(error.refusal_kind().code(), \"unsupported\""),
+        "{test}"
+    );
+    let cause = row.refusal.as_ref().unwrap().cause.clone().unwrap();
+    assert!(
+        test.contains(&format!("cause.code() == {cause:?}")),
+        "{test}"
+    );
 }

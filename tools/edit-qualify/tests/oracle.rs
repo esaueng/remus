@@ -243,3 +243,80 @@ fn a_thin_but_valid_block_is_not_impossible() {
     assert_ne!(row.verdict, Verdict::Wrong, "{row:?}");
     assert_eq!(row.verdict, Verdict::Pass, "{row:?}");
 }
+
+/// Review round 2: one loose entity tolerance must not widen the surface
+/// band for the whole body. The 1.1e-3 corner notch with a single vertex
+/// loosened to 0.01 used to read as agreeing surfaces, and the volume
+/// allowance then passed it.
+#[test]
+fn a_loose_vertex_tolerance_cannot_hide_a_sliver() {
+    use remus_math::mat::Mat4;
+    use remus_operations::boolean::{BooleanOp, boolean};
+    use remus_operations::primitives::make_box;
+    use remus_operations::transform::transform_solid;
+    use remus_topology::explorer::solid_vertices;
+
+    const SLIVER: f64 = 1.1e-3;
+    let mut whole = Topology::new();
+    let a = make_box(&mut whole, 30.0, 30.0, 10.0).unwrap();
+    let mut notched = Topology::new();
+    let block = make_box(&mut notched, 30.0, 30.0, 10.0).unwrap();
+    let tool = make_box(&mut notched, 1.0 + SLIVER, 1.0 + SLIVER, 12.0).unwrap();
+    transform_solid(
+        &mut notched,
+        tool,
+        &Mat4::translation(30.0 - SLIVER, 30.0 - SLIVER, -1.0),
+    )
+    .unwrap();
+    let b = boolean(&mut notched, BooleanOp::Cut, block, tool).unwrap();
+    // A vertex far from the notch.
+    let far = solid_vertices(&notched, b)
+        .unwrap()
+        .into_iter()
+        .find(|&v| {
+            let p = notched.vertex(v).unwrap().point().0;
+            p[0] < 1.0 && p[1] < 1.0
+        })
+        .unwrap();
+    notched
+        .vertex_mut(far)
+        .unwrap()
+        .set_tolerance(0.01)
+        .unwrap();
+    let deflection = 30.0_f64.hypot(30.0).hypot(10.0) * MESH_DEFLECTION_REL;
+    for (edit_topo, edit, twin_topo, twin) in [(&notched, b, &whole, a), (&whole, a, &notched, b)] {
+        let (verdict, reason, comparison) = compare_solids(
+            edit_topo,
+            edit,
+            twin_topo,
+            twin,
+            deflection,
+            6,
+            &Allowances::default(),
+        );
+        assert_ne!(verdict, Verdict::Pass, "{reason:?} {comparison:?}");
+        assert!(
+            matches!(verdict, Verdict::Inconclusive | Verdict::Wrong),
+            "{verdict:?} {reason:?}"
+        );
+    }
+}
+
+/// Review round 2 (from the kernel-fix branch): seed 549, rung 1 moves
+/// `y_min` inward until the block corner sits 0.004 outside the boss circle.
+/// The twin gains a 0.008-wide piece of `y_min` face whose corners all lie
+/// on the edited body, so vertex and mesh samples read zero; only points
+/// inside its edges are off. The edit must not pass: on kernel main it is
+/// `wrong`, and with the kernel fix it refuses as a limit.
+#[test]
+fn a_sliver_face_with_every_corner_on_the_other_body_is_not_passed() {
+    let row = evaluate(&generate(549, 1), Some(549), Some(1));
+    assert_ne!(row.verdict, Verdict::Pass, "{row:?}");
+    if row.verdict == Verdict::Wrong {
+        let comparison = row.comparison.as_ref().unwrap();
+        assert!(
+            comparison.surface_gap_twin.unwrap() > 1e-3,
+            "{comparison:?}"
+        );
+    }
+}

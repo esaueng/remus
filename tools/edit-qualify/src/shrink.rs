@@ -416,35 +416,215 @@ pub fn emit(row: &CaseRow, dir: &Path) -> Result<(), String> {
     } else {
         "let surface = data.surface();"
     };
-    let mut test = String::new();
-    let _ = writeln!(
-        test,
-        "//! Direct-edit qualification repro: {class}.\n//!\n//! Shrunk recipe (`remus-edit-qualify case --recipe recipe.json`):\n//!\n//! ```json"
-    );
-    for line in serde_json::to_string_pretty(recipe)
-        .map_err(|error| error.to_string())?
-        .lines()
-    {
-        let _ = writeln!(test, "//! {line}");
-    }
-    let _ = writeln!(
-        test,
-        "//! ```\n//!\n//! Copy `body.arena` to `crates/io/tests/data/{name}.arena` and this file to\n//! `crates/io/tests/{name}.rs`.\n\n#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]\n\nuse remus_io::arena_io::deserialize_solid;\n{uses}use remus_operations::measure::solid_volume;\nuse remus_operations::validate::validate_solid;\nuse remus_topology::Topology;\nuse remus_topology::explorer::solid_faces;\nuse remus_topology::face::FaceSurface;\n\n#[test]\n#[ignore = \"open: {}\"]\nfn {name}() {{\n    let mut topo = Topology::new();\n    let solid =\n        deserialize_solid(include_bytes!(\"data/{name}.arena\"), &mut topo).unwrap();\n    let faces: Vec<_> = solid_faces(&topo, solid)\n        .unwrap()\n        .into_iter()\n        .filter(|&face| {{\n            let data = topo.face(face).unwrap();\n            {bind}\n            {selector}\n        }})\n        .collect();\n    assert!(!faces.is_empty(), \"edited face\");\n{pick_line}    let edited = {call}\n        .unwrap_or_else(|error| panic!(\"refused: {{error}}\"));\n    assert_eq!(validate_solid(&topo, edited).unwrap().error_count(), 0);\n    let volume = solid_volume(&topo, edited, 0.01).unwrap();",
-        class.replace('"', "'")
-    );
-    match twin_volume {
-        Some(expected) => {
-            let _ = writeln!(
-                test,
-                "    // The twin rebuilt from scratch at the edited parameters.\n    let expected = {expected:?};\n    assert!(\n        (volume - expected).abs() <= 1e-6 * expected,\n        \"volume {{volume}}, twin {{expected}}\"\n    );\n}}"
-            );
-        }
-        None => {
-            let _ = writeln!(test, "    let _ = volume; // the twin did not build\n}}");
-        }
-    }
+    let skeleton = Skeleton {
+        name: &name,
+        class: &class,
+        recipe: &serde_json::to_string_pretty(recipe).map_err(|error| error.to_string())?,
+        uses,
+        bind,
+        selector: &selector,
+        pick_line: &pick_line,
+        call: &call,
+        twin_volume,
+        row,
+    };
+    let test = skeleton.render();
     write("repro_test.rs", test.as_bytes())?;
     Ok(())
+}
+
+/// The pieces of a repro test skeleton.
+struct Skeleton<'a> {
+    name: &'a str,
+    class: &'a str,
+    recipe: &'a str,
+    uses: &'a str,
+    bind: &'a str,
+    selector: &'a str,
+    pick_line: &'a str,
+    call: &'a str,
+    twin_volume: Option<f64>,
+    row: &'a CaseRow,
+}
+
+/// Nudge directions the skeleton's distance helper tries (none first).
+const SKELETON_NUDGES: &str = "[[0.0, 0.0, 0.0], [0.577_350_269_189_625_8, 0.577_350_269_189_625_8, 0.577_350_269_189_625_8], [-0.267_261_241_912_424_4, 0.534_522_483_824_848_8, 0.801_783_725_737_273_2], [0.872_871_560_943_969_6, -0.218_217_890_235_992_4, 0.436_435_780_471_984_8]]";
+
+impl Skeleton<'_> {
+    /// The ignored acceptance test asserts what made the case fail: the
+    /// twin's surface points the edited body missed and the edited body's
+    /// points off the twin (surface witnesses), the twin's volume, and for an
+    /// edit that built impossible geometry, a typed limit. A refused case
+    /// also gets a live test pinning the refusal's kind and code, which fails
+    /// once the edit builds and goes with the ignore.
+    #[allow(clippy::too_many_lines)]
+    fn render(&self) -> String {
+        let row = self.row;
+        let comparison = row.comparison.as_ref();
+        let witnesses = comparison.is_some_and(|c| {
+            !c.surface_witnesses_edit.is_empty() || !c.surface_witnesses_twin.is_empty()
+        });
+        let impossible = row
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("edit_built_impossible_geometry"));
+        let refused = row
+            .refusal
+            .as_ref()
+            .filter(|_| row.verdict != Verdict::Wrong);
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "//! Direct-edit qualification repro: {}.\n//!\n//! Shrunk recipe (`remus-edit-qualify case --recipe recipe.json`):\n//!\n//! ```json",
+            self.class
+        );
+        for line in self.recipe.lines() {
+            let _ = writeln!(out, "//! {line}");
+        }
+        let _ = writeln!(
+            out,
+            "//! ```\n//!\n//! Copy `body.arena` to `crates/io/tests/data/{name}.arena` and this file to\n//! `crates/io/tests/{name}.rs`.\n\n#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreadable_literal)]\n",
+            name = self.name
+        );
+        let mut uses = String::from("use remus_io::arena_io::deserialize_solid;\n");
+        uses.push_str(self.uses);
+        if witnesses {
+            uses.push_str("use remus_math::vec::Point3;\n");
+        }
+        match refused.map(|refusal| refusal.code.as_str()) {
+            Some("unsupported_move_face" | "topology_change") => {
+                uses.push_str("use remus_operations::{OffsetError, OperationsError};\n");
+            }
+            Some(_) => uses.push_str("use remus_operations::OperationsError;\n"),
+            None => {}
+        }
+        if !impossible {
+            uses.push_str("use remus_operations::measure::solid_volume;\nuse remus_operations::validate::validate_solid;\n");
+        }
+        uses.push_str("use remus_topology::Topology;\nuse remus_topology::explorer::solid_faces;\nuse remus_topology::face::{FaceId, FaceSurface};\nuse remus_topology::solid::SolidId;\n");
+        let _ = writeln!(out, "{uses}");
+        let _ = writeln!(
+            out,
+            "/// The body the decisive step acted on, and the faces it edits.\nfn load() -> (Topology, SolidId, Vec<FaceId>) {{\n    let mut topo = Topology::new();\n    let solid =\n        deserialize_solid(include_bytes!(\"data/{name}.arena\"), &mut topo).unwrap();\n    let faces: Vec<_> = solid_faces(&topo, solid)\n        .unwrap()\n        .into_iter()\n        .filter(|&face| {{\n            let data = topo.face(face).unwrap();\n            {bind}\n            {selector}\n        }})\n        .collect();\n    assert!(!faces.is_empty(), \"edited face\");\n    (topo, solid, faces)\n}}\n",
+            name = self.name,
+            bind = self.bind,
+            selector = self.selector
+        );
+        if witnesses {
+            let _ = writeln!(
+                out,
+                "/// Exact distance from `p` to the body's boundary, re-read from points\n/// nudged by `nudge` when a trim test cannot decide (the nudge is added\n/// back, so the reading stays an upper bound).\nfn gap(topo: &Topology, solid: SolidId, p: [f64; 3], nudge: f64) -> f64 {{\n    let nudges: [[f64; 3]; 4] = {SKELETON_NUDGES};\n    for (index, d) in nudges.iter().enumerate() {{\n        let q = Point3::new(\n            d[0].mul_add(nudge, p[0]),\n            d[1].mul_add(nudge, p[1]),\n            d[2].mul_add(nudge, p[2]),\n        );\n        if let Ok(result) = remus_check::distance::point_to_solid(topo, q, solid) {{\n            return result.distance + if index == 0 {{ 0.0 }} else {{ nudge }};\n        }}\n    }}\n    f64::NAN\n}}\n"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "#[test]\n#[ignore = \"open: {}\"]\nfn {}() {{\n    let (mut topo, solid, faces) = load();\n    let _ = &faces;\n{}",
+            self.class.replace('"', "'"),
+            self.name,
+            self.pick_line
+        );
+        if impossible {
+            let _ = writeln!(
+                out,
+                "    // No single solid has these parameters ({}): the edit must refuse,\n    // typed as a limit.\n    let error = {}.expect_err(\"the edit built impossible geometry\");\n    assert_eq!(error.refusal_kind().code(), \"limit\", \"{{error}}\");\n}}",
+                row.twin_reason.as_deref().unwrap_or("-"),
+                self.call
+            );
+            return out;
+        }
+        let _ = writeln!(
+            out,
+            "    let edited = {}\n        .unwrap_or_else(|error| panic!(\"refused: {{error}}\"));\n    assert_eq!(validate_solid(&topo, edited).unwrap().error_count(), 0);\n    let volume = solid_volume(&topo, edited, 0.01).unwrap();",
+            self.call
+        );
+        match self.twin_volume {
+            Some(expected) => {
+                let _ = writeln!(
+                    out,
+                    "    // The twin rebuilt from scratch at the edited parameters.\n    let expected = {expected:?};\n    assert!(\n        (volume - expected).abs() <= 1e-6 * expected,\n        \"volume {{volume}}, twin {{expected}}\"\n    );"
+                );
+            }
+            None => {
+                let _ = writeln!(out, "    let _ = volume; // the twin did not build");
+            }
+        }
+        if let Some(c) = comparison.filter(|_| witnesses) {
+            let [agree, differ] = c.surface_bands.unwrap_or([1e-5, 1e-4]);
+            let nudge = 0.1 * agree;
+            for w in &c.surface_witnesses_twin {
+                let _ = writeln!(
+                    out,
+                    "    // The twin's surface passes here; the edited body missed it by {gap:e}.\n    let d = gap(&topo, edited, [{x:?}, {y:?}, {z:?}], {nudge:e});\n    assert!(d <= {differ:e}, \"twin surface point is {{d}} off the edited body\");",
+                    gap = w[3],
+                    x = w[0],
+                    y = w[1],
+                    z = w[2]
+                );
+            }
+            for w in &c.surface_witnesses_edit {
+                let _ = writeln!(
+                    out,
+                    "    // The edited body's surface passed here, {gap:e} off the twin's.\n    let d = gap(&topo, edited, [{x:?}, {y:?}, {z:?}], {nudge:e});\n    assert!(d >= {half:e}, \"the edited surface still passes {{d}} from this point\");",
+                    gap = w[3],
+                    x = w[0],
+                    y = w[1],
+                    z = w[2],
+                    half = 0.5 * w[3]
+                );
+            }
+        }
+        let _ = writeln!(out, "}}");
+        if let Some(refusal) = refused {
+            let check = match refusal.code.as_str() {
+                "unsupported_move_face" => format!(
+                    "    assert!(\n        matches!(&error, OperationsError::Offset(OffsetError::UnsupportedMoveFace {{ cause, .. }}) if cause.code() == {:?}),\n        \"{{error}}\"\n    );",
+                    refusal.cause.as_deref().unwrap_or("")
+                ),
+                "topology_change" => format!(
+                    "    assert!(\n        matches!(&error, OperationsError::Offset(OffsetError::TopologyChange {{ reason, .. }}) if reason.contains({:?})),\n        \"{{error}}\"\n    );",
+                    fragment(refusal.cause.as_deref())
+                ),
+                "invalid_argument" => format!(
+                    "    assert!(\n        matches!(&error, OperationsError::InvalidInput {{ reason }} | OperationsError::EditRefused {{ reason, .. }} if reason.contains({:?})),\n        \"{{error}}\"\n    );",
+                    fragment(refusal.cause.as_deref())
+                ),
+                "ambiguous_rim_chamfer" => "    assert!(matches!(&error, OperationsError::AmbiguousRimChamfer(_)), \"{error}\");".to_owned(),
+                "exact_only_unattainable" => "    assert!(matches!(&error, OperationsError::ExactOnlyUnattainable), \"{error}\");".to_owned(),
+                code => {
+                    let fallback = if row.step_op.as_deref() == Some("blend_radius") {
+                        "remus_operations::resize_blend::resize_blend_failure_code(other)"
+                    } else {
+                        "remus_operations::blend_ops::blend_failure_code(other)"
+                    };
+                    format!(
+                        "    let code = match &error {{\n        OperationsError::BlendCluster(inner) => inner.code(),\n        OperationsError::ResizeBlend(inner) => inner.code(),\n        other => {fallback},\n    }};\n    assert_eq!(code, {code:?}, \"{{error}}\");"
+                    )
+                }
+            };
+            let _ = writeln!(
+                out,
+                "\n/// The refusal the qualifier recorded ({kind}, {code}). This fails once the\n/// edit builds: then delete it with the `ignore` above.\n#[test]\nfn {name}_still_refuses() {{\n    let (mut topo, solid, faces) = load();\n    let _ = &faces;\n{pick}    let error = {call}\n        .expect_err(\"the edit builds now: delete this test and the ignore above\");\n    assert_eq!(error.refusal_kind().code(), {kind:?}, \"{{error}}\");\n{check}\n}}",
+                kind = refusal.kind,
+                code = refusal.code,
+                name = self.name,
+                pick = self.pick_line,
+                call = self.call
+            );
+        }
+        out
+    }
+}
+
+/// The fixed text of a normalized reason before its first number.
+fn fragment(cause: Option<&str>) -> String {
+    let cause = cause.unwrap_or("");
+    cause
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('~')
+        .trim()
+        .to_owned()
 }
 
 /// A face's vertex positions, bit for bit and sorted: the same face on an

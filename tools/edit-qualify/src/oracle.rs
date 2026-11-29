@@ -181,8 +181,20 @@ pub struct Comparison {
     pub surface_points: usize,
     /// Surface points the distance query could not measure.
     pub surface_unmeasured: usize,
-    /// The surface agreement and difference bands used.
+    /// The surface agreement and difference bands used (from the kernel's
+    /// linear tolerance, never an entity's).
     pub surface_bands: Option<[f64; 2]>,
+    /// The difference band widened by the loosest entity tolerance of either
+    /// body: a gap between the difference band and this is undecided.
+    #[serde(default)]
+    pub surface_loose_band: Option<f64>,
+    /// Points on the edited body farthest from the twin's boundary
+    /// (`[x, y, z, gap]`, largest first, at most three).
+    #[serde(default)]
+    pub surface_witnesses_edit: Vec<[f64; 4]>,
+    /// Points on the twin farthest from the edited body's boundary.
+    #[serde(default)]
+    pub surface_witnesses_twin: Vec<[f64; 4]>,
     /// Face census of the edited body by surface type.
     pub census_edit: BTreeMap<String, usize>,
     /// Face census of the twin.
@@ -1003,12 +1015,18 @@ fn compare(
     };
 
     crate::phase("surface distance");
-    let entity_tol = max_entity_tolerance(edit_topo, edit_solid)
+    // The bands use the kernel's linear tolerance, never an entity's own: one
+    // loose vertex or edge must not widen the band for every point (review:
+    // a single 0.01 vertex tolerance let a 0.0045 sliver pass). A gap that
+    // only a loose entity tolerance could explain is undecided, not passing.
+    let agree_band = SURFACE_AGREE_REL.mul_add(diagonal, 2.0 * BASE_TOLERANCE);
+    let differ_band = SURFACE_DIFFER_REL.mul_add(diagonal, 4.0 * BASE_TOLERANCE);
+    let loose_tol = max_entity_tolerance(edit_topo, edit_solid)
         .max(max_entity_tolerance(twin_topo, twin_solid))
-        .max(1e-7);
-    let agree_band = SURFACE_AGREE_REL.mul_add(diagonal, 2.0 * entity_tol);
-    let differ_band = SURFACE_DIFFER_REL.mul_add(diagonal, 4.0 * entity_tol);
+        .max(BASE_TOLERANCE);
+    let loose_band = SURFACE_DIFFER_REL.mul_add(diagonal, 4.0 * loose_tol);
     comparison.surface_bands = Some([agree_band, differ_band]);
+    comparison.surface_loose_band = Some(loose_band);
     // A nudge well inside the agreement band.
     let nudge = 0.1 * agree_band;
     let gaps = surface_gap(
@@ -1037,11 +1055,12 @@ fn compare(
     comparison.surface_gap_twin = Some(backward.worst);
     comparison.surface_points = forward.points + backward.points;
     comparison.surface_unmeasured = forward.unmeasured.len() + backward.unmeasured.len();
+    // Decided only beyond what any entity's tolerance could explain.
     let surface_off: Vec<[f64; 3]> = forward
         .over
         .iter()
         .chain(&backward.over)
-        .filter(|(_, d)| *d > differ_band)
+        .filter(|(_, d)| *d > loose_band.max(differ_band))
         .map(|(p, _)| *p)
         .collect();
     let surface_differs = !surface_off.is_empty();
@@ -1049,6 +1068,8 @@ fn compare(
         && (forward.worst.max(backward.worst) > agree_band
             || !forward.unmeasured.is_empty()
             || !backward.unmeasured.is_empty());
+    comparison.surface_witnesses_edit = witnesses(&forward.over);
+    comparison.surface_witnesses_twin = witnesses(&backward.over);
     // Two surfaces within `g` of each other bound a volume between them of
     // at most `area × g`: a volume difference that small is what exact
     // readings of such surfaces may differ by (blend faces integrated by
@@ -1150,6 +1171,20 @@ fn compare(
     (Verdict::Pass, reason, comparison)
 }
 
+/// Where along each edge's parameter range the surface check samples it.
+const EDGE_FRACTIONS: [f64; 3] = [0.25, 0.5, 0.75];
+
+/// The kernel's default linear tolerance, the floor of every surface band.
+pub const BASE_TOLERANCE: f64 = 1e-7;
+
+/// The three points farthest off the other body, largest first.
+fn witnesses(over: &[([f64; 3], f64)]) -> Vec<[f64; 4]> {
+    let mut sorted: Vec<[f64; 4]> = over.iter().map(|(p, d)| [p[0], p[1], p[2], *d]).collect();
+    sorted.sort_by(|a, b| b[3].total_cmp(&a[3]));
+    sorted.truncate(3);
+    sorted
+}
+
 /// Largest vertex or edge tolerance of a body.
 fn max_entity_tolerance(topo: &Topology, solid: SolidId) -> f64 {
     let mut worst = 0.0_f64;
@@ -1225,8 +1260,9 @@ fn point_distance(
     })
 }
 
-/// Measure every B-rep vertex of `from`, and its mesh vertices at a fixed
-/// stride, by exact point-to-solid distance against `to`'s boundary. Mesh
+/// Measure every B-rep vertex of `from`, three exact points on each of its
+/// edges, and its mesh vertices at a fixed stride, by exact point-to-solid
+/// distance against `to`'s boundary. Mesh
 /// vertices lie on the exact surface, so equal bodies read zero up to their
 /// tolerances whatever their face splits or meshes.
 fn surface_gap(
@@ -1244,6 +1280,25 @@ fn surface_gap(
         let p = from_topo.vertex(vertex)?.point().0;
         if seen.insert(p.map(f64::to_bits)) {
             points.push(p);
+        }
+    }
+    // Exact points along every edge. A sliver face whose corners all lie on
+    // the other body is meshed with only those corners, so its vertices read
+    // zero; its edges' interiors do not (review: seed 549, rung 1).
+    for edge in solid_edges(from_topo, from_solid)? {
+        let data = from_topo.edge(edge)?;
+        let start = from_topo.vertex(data.start())?.point();
+        let end = from_topo.vertex(data.end())?.point();
+        let (t0, t1) = data.domain_with_endpoints(start, end);
+        if !(t0.is_finite() && t1.is_finite()) {
+            continue;
+        }
+        for fraction in EDGE_FRACTIONS {
+            let t = (t1 - t0).mul_add(fraction, t0);
+            let p = data.curve().evaluate_with_endpoints(t, start, end).0;
+            if p.iter().all(|x| x.is_finite()) && seen.insert(p.map(f64::to_bits)) {
+                points.push(p);
+            }
         }
     }
     let mut mesh: Vec<[f64; 3]> = Vec::new();
