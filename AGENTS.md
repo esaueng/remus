@@ -1014,6 +1014,20 @@ New capabilities pick a module first: see [WASM module tiers](#wasm-module-tiers
 |------|---------|
 | Owned native modeling session and curated front-door API | `model.rs` |
 
+### Native tool: edit-qualify (`tools/edit-qualify/src/`)
+| Task | File(s) |
+|------|---------|
+| Direct-edit qualification CLI: `run` (seed range, isolated cases, shrinking, ledger, `--baseline` gate), `case`, `recipe`, `gate`, `baseline`, and the `worker`/`emit` subprocess entry points | `edit-qualify/src/main.rs` |
+| Recipe model (block, corner boss, prior offsets/fillets/chamfers, one edit) and the seeded block-and-corner-boss generator with its six-rung edit ladders; `Params::impossible` says when no single valid solid exists | `edit-qualify/src/recipe.rs` |
+| `SplitMix64`, keyed by explicit seeds, so every case reproduces from (family, seed, case index) | `edit-qualify/src/rng.rs` |
+| Shared construction (box + cylinder, fuse, unify), geometric edge/face selectors, blends through the editor's routes, the direct-edit steps (`move_faces`, `resize_cylindrical_face`, `resize_blend` per band) and the twin built from scratch | `edit-qualify/src/build.rs` |
+| The independent oracle: edit side and twin on separate arenas, verdicts (`pass`, `gap`, `mislabelled_limit`, `limit`, `wrong`, `inconclusive`, `skipped`), three-band volume/box comparison, seeded material probes confirmed by ray casting and mesh winding, the blend and tangent-move allowances, refusal classification | `edit-qualify/src/oracle.rs` |
+| Point–triangle distance, generalized winding number and surface sampling for the probes | `edit-qualify/src/probe.rs` |
+| One bounded worker subprocess per case (timeout reports the phase it stopped in) and the parallel driver | `edit-qualify/src/runner.rs` |
+| Ledger (verdicts by refusal class, edit timing, gap rate), Markdown, the committed baseline and the gate | `edit-qualify/src/ledger.rs` |
+| Greedy recipe shrinking that keeps the verdict and gap class, and the repro bundle (`recipe.json`, `body.arena`, `edit.json` for `replay_edit`, a test skeleton) | `edit-qualify/src/shrink.rs` |
+| Oracle qualification: identical bodies pass, a 0.25 larger boss and a missing R1 round are wrong, the off-axis-side resize passes, a detached boss is a limit, a few generated cases end to end (tests) | `edit-qualify/tests/oracle.rs` |
+
 ## Ripple-Effect Checklists
 
 **These enums appear in `match` arms across many files. Adding a variant requires updating

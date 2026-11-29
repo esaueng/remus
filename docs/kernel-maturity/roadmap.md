@@ -593,7 +593,7 @@ serial rebuild from the combined source.
 <details>
 <summary>M6 — Direct modeling · 6 registered items</summary>
 
-See the [direct-edit capability program](../roadmap/edit-capability-program.md) for refusal classification, replay, and family-level qualification.
+See the [direct-edit capability program](../roadmap/edit-capability-program.md) for refusal classification, replay, and family-level qualification. Phase 1 (`tools/edit-qualify`, nightly `edit-qualify.yml`): on the block-and-corner-boss baseline, 1,561 of 6,000 cases pass and 50.0 % of decided cases are gaps. The run also found two P0 defects: a block corner uncovered by a boss shrink or a face move is dropped, and a face move that detaches the boss still builds.
 
 | Issue | State and remaining scope | Evidence |
 | --- | --- | --- |
