@@ -382,6 +382,39 @@ pub fn oriented_seam(
     let flipped = Circle3D::new(circle.center(), -circle.normal(), circle.radius()).ok()?;
     normalize_ccw(&flipped).map(|trim| (flipped, trim))
 }
+/// [`oriented_seam`] for an arc known to pass through `through`: the arc
+/// from `start` to `end`, counter-clockwise about whichever orientation of
+/// `circle` carries `through` strictly inside it, so a span of half a turn
+/// or more (a fillet round a boss foot that circles the boss) is the arc it
+/// is, not its short complement. An arc under half a turn through
+/// `through` is exactly [`oriented_seam`]'s.
+///
+/// `None` when the ends coincide or `through` is on neither arc.
+pub fn oriented_seam_through(
+    circle: &Circle3D,
+    start: Point3,
+    end: Point3,
+    through: Point3,
+) -> Option<(Circle3D, (f64, f64))> {
+    if let Some((short, trim)) = oriented_seam(circle, start, end) {
+        let at = (short.project(through) - trim.0).rem_euclid(std::f64::consts::TAU);
+        if at > 0.0 && at < trim.1 - trim.0 {
+            return Some((short, trim));
+        }
+    }
+    let span_through = |circle: &Circle3D| -> Option<(f64, f64)> {
+        let a0 = circle.project(start);
+        let span = (circle.project(end) - a0).rem_euclid(std::f64::consts::TAU);
+        let at = (circle.project(through) - a0).rem_euclid(std::f64::consts::TAU);
+        (span > 0.0 && at > 0.0 && at < span).then_some((a0, a0 + span))
+    };
+    if let Some(trim) = span_through(circle) {
+        return Some((circle.clone(), trim));
+    }
+    let flipped = Circle3D::new(circle.center(), -circle.normal(), circle.radius()).ok()?;
+    span_through(&flipped).map(|trim| (flipped, trim))
+}
+
 /// Split points where a cap-tangency arc must break at coplanar seams.
 ///
 /// `circle`/`trim` is the tangency arc (`trim` a CCW span under pi, as
@@ -636,6 +669,34 @@ mod tests {
             n.dot(frame.cap_outward).abs() > 1.0 - 1e-9,
             "torus normal at B1 must match the cap: {n:?}"
         );
+    }
+
+    /// A seam of three quarters of a turn through its far side keeps that
+    /// span, either way round the circle's own normal, and a short arc
+    /// through its middle is exactly the one `oriented_seam` picks.
+    #[test]
+    fn a_seam_through_its_far_side_keeps_three_quarters() {
+        let centre = Point3::new(0.0, 0.0, -11.0);
+        let at = |angle: f64| Point3::new(21.5 * angle.cos(), 21.5 * angle.sin(), -11.0);
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let (start, end, far) = (at(quarter), at(0.0), at(5.0 * quarter / 2.0));
+        for normal in [Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, -1.0)] {
+            let circle = Circle3D::new(centre, normal, 21.5).unwrap();
+            let (oriented, (t0, t1)) = oriented_seam_through(&circle, start, end, far).unwrap();
+            assert!((t1 - t0 - 3.0 * quarter).abs() < 1e-9, "span {}", t1 - t0);
+            assert!((oriented.evaluate(t0) - start).length() < 1e-9);
+            assert!((oriented.evaluate(t1) - end).length() < 1e-9);
+            let middle = oriented.evaluate(0.5 * (t0 + t1));
+            assert!(
+                (middle - at(5.0 * quarter / 2.0)).length() < 1e-9,
+                "{middle:?}"
+            );
+
+            let short = oriented_seam(&circle, start, end).unwrap();
+            let through = oriented_seam_through(&circle, start, end, at(quarter / 2.0)).unwrap();
+            assert_eq!(through.1, short.1);
+            assert_eq!(through.0.normal(), short.0.normal());
+        }
     }
 
     #[test]
