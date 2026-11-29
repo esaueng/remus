@@ -159,3 +159,58 @@ fn a_thin_wall_drifting_within_tolerance_still_closes() {
     ];
     assert!(cylindrical_boundary_spans(&cylinder, &verts, &[], Tolerance::new()).is_ok());
 }
+
+/// A circle a little off the axis and a little larger than the wall can
+/// meet it at its ends and its middle yet leave it between: the whole arc
+/// is bounded, so it states no span.
+#[test]
+fn a_circle_off_the_wall_between_its_samples_states_no_span() {
+    let radius = 0.02;
+    let cylinder = z_cylinder(radius);
+    let circle = Circle3D::new(
+        Point3::new(8e-8, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        radius + 8e-8,
+    )
+    .unwrap();
+    let degrees = f64::to_radians;
+    let (t0, t1) = (degrees(-80.0), degrees(250.0));
+    let (start, end) = (circle.evaluate(t0), circle.evaluate(t1));
+    let override_arc = BoundaryCurveOverride {
+        start,
+        end,
+        trim: (t0, t1),
+        curve: EdgeCurve::Circle(circle),
+    };
+    let verts = [
+        start,
+        end,
+        Point3::new(end.x(), end.y(), 1.0),
+        Point3::new(start.x(), start.y(), 1.0),
+    ];
+    let short = [Some(degrees(-30.0)), None, Some(degrees(30.0)), None];
+    assert!(
+        stated_override_spans(&cylinder, &verts, &[override_arc], Tolerance::new(), &short)
+            .is_none()
+    );
+}
+
+/// Two near rulings crossed inside the placing allowance close a bow-tie
+/// with no width: refused from every starting vertex.
+#[test]
+fn a_crossed_sliver_is_refused_from_every_start() {
+    let cylinder = z_cylinder(1e-3);
+    let corners = [(0.0, 0.0), (2e-4, 0.0), (0.0, 1.0), (2e-4, 1.0)];
+    for start in 0..corners.len() {
+        let verts: Vec<_> = (0..corners.len())
+            .map(|k| {
+                let (u, v) = corners[(start + k) % corners.len()];
+                cylinder.evaluate(u, v)
+            })
+            .collect();
+        assert!(
+            cylindrical_boundary_spans(&cylinder, &verts, &[], Tolerance::new()).is_err(),
+            "start {start}"
+        );
+    }
+}

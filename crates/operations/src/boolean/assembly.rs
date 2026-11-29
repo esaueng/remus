@@ -206,6 +206,9 @@ fn cylindrical_boundary_spans(
         .map(|point| cylinder.project_point(*point))
         .collect();
     let mut short = Vec::with_capacity(verts.len());
+    // Whether some step was read as a ruling only by the placing allowance
+    // below; such a boundary must then be wider than that allowance.
+    let mut leans_on_tolerance = false;
     for i in 0..verts.len() {
         let j = (i + 1) % verts.len();
         let mut du = params[j].0 - params[i].0;
@@ -227,6 +230,7 @@ fn cylindrical_boundary_spans(
         } else if chord <= tol.linear
             || (chord <= (16.0 * tol.linear).min(1e-3 * cylinder.radius()) && v_diff > 1e3 * chord)
         {
+            leans_on_tolerance |= chord > tol.linear;
             // Axial edges have a non-zero v span. Consecutive duplicate
             // vertices also land here and are skipped during wire assembly.
             // A trimmed contact may sit a few linear tolerances round the
@@ -249,14 +253,15 @@ fn cylindrical_boundary_spans(
         // that far round the axis from its exact station: a trimmed fillet
         // contact a few 1e-8 off its circle leaves a closed loop's steps
         // summing to that much, not to zero.
-        let closure_band =
-            (64.0 * f64::EPSILON * (verts.len() as f64) * total_abs_du.max(std::f64::consts::TAU))
-                // Well under a turn, however thin the cylinder: a band that
-                // admits a revolution is no closure.
-                .max((16.0 * tol.linear / cylinder.radius()).min(0.5));
-        if total_du.abs() > closure_band {
+        let roundoff_band =
+            64.0 * f64::EPSILON * (verts.len() as f64) * total_abs_du.max(std::f64::consts::TAU);
+        // Well under a turn, however thin the cylinder: a band that admits a
+        // revolution is no closure.
+        let placing_band = (16.0 * tol.linear / cylinder.radius()).min(0.5);
+        if total_du.abs() > roundoff_band.max(placing_band) {
             return false;
         }
+        let leans = leans_on_tolerance || total_du.abs() > roundoff_band;
 
         // Translate the axial parameter before the shoelace sum. Absolute v
         // can be arbitrarily large on the same infinite cylinder and must not
@@ -277,7 +282,19 @@ fn cylindrical_boundary_spans(
             u = next_u;
         }
         let area_roundoff_band = 64.0 * f64::EPSILON * term_magnitude;
-        area2 > area_roundoff_band
+        // A boundary closed or ruled only within the placing allowance is a
+        // face only if it is wider than that allowance over its height: a
+        // sliver crossed inside the allowance (a bow-tie of two near
+        // rulings) has no area to speak of, whichever vertex it starts from.
+        let (v_low, v_high) = params.iter().fold((f64::MAX, f64::MIN), |(low, high), p| {
+            (low.min(p.1), high.max(p.1))
+        });
+        let sliver = if leans {
+            2.0 * placing_band * (v_high - v_low)
+        } else {
+            0.0
+        };
+        area2 > area_roundoff_band.max(sliver)
     };
     // Face reversal changes only the effective face normal; curved FaceSpec
     // producers retain the surface's positive UV wire winding.
@@ -356,15 +373,13 @@ fn stated_override_spans(
         // runs off the wall between them.
         let offset = circle.center() - cylinder.origin();
         let off_axis = (offset - axis * offset.dot(axis)).length();
-        if off_axis > tol.linear || (circle.radius() - cylinder.radius()).abs() > tol.linear {
+        // Every point of the circle is within its centre's offset from the
+        // axis plus its radius's difference of the wall, so this bounds the
+        // whole arc, not just the points it is sampled at.
+        if off_axis + (circle.radius() - cylinder.radius()).abs() > tol.linear {
             return None;
         }
         let (t0, t1) = candidate.trim;
-        // And the arc itself stays on the wall between its ends.
-        let middle = circle.evaluate(0.5 * (t0 + t1)) - cylinder.origin();
-        if ((middle - axis * middle.dot(axis)).length() - cylinder.radius()).abs() > tol.linear {
-            return None;
-        }
         // A span read from a trim that does not reach the override's own
         // endpoints would be a guess.
         if (circle.evaluate(t0) - candidate.start).length() > tol.linear * 10.0
