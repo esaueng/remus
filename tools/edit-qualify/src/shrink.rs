@@ -532,10 +532,24 @@ impl Skeleton<'_> {
             );
             return out;
         }
+        if row.verdict == Verdict::Wrong && row.topology_change == Some(true) {
+            // The twin's topology changes across this step, so refusing it
+            // as a limit is as correct as building the twin.
+            let _ = writeln!(
+                out,
+                "    // The twin's topology changes across this step, so a typed limit\n    // refusal is a correct answer too.\n    let edited = match {} {{\n        Ok(edited) => edited,\n        Err(error) if error.refusal_kind().code() == \"limit\" => return,\n        Err(error) => panic!(\"refused: {{error}}\"),\n    }};",
+                self.call
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "    let edited = {}\n        .unwrap_or_else(|error| panic!(\"refused: {{error}}\"));",
+                self.call
+            );
+        }
         let _ = writeln!(
             out,
-            "    let edited = {}\n        .unwrap_or_else(|error| panic!(\"refused: {{error}}\"));\n    assert_eq!(validate_solid(&topo, edited).unwrap().error_count(), 0);\n    let volume = solid_volume(&topo, edited, 0.01).unwrap();",
-            self.call
+            "    assert_eq!(validate_solid(&topo, edited).unwrap().error_count(), 0);\n    let volume = solid_volume(&topo, edited, 0.01).unwrap();"
         );
         match self.twin_volume {
             Some(expected) => {

@@ -828,6 +828,12 @@ pub fn evaluate(recipe: &Recipe, seed: Option<u64>, case: Option<usize>) -> Case
             row.verdict = verdict;
             row.reason = reason;
             row.comparison = Some(comparison);
+            if row.verdict == Verdict::Wrong {
+                // A typed limit is also a correct answer when the twin's
+                // topology changes across the step; the repro test needs it.
+                crate::phase("topology twin");
+                row.topology_change = topology_changes(recipe, edit_step);
+            }
             finish(row)
         }
     }

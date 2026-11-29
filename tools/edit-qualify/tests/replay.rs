@@ -123,3 +123,48 @@ fn skeletons_assert_the_failure() {
         "{test}"
     );
 }
+
+/// Review round 3: a wrong body whose twin changes topology across the step
+/// may be fixed either way, by building the twin or by refusing as a limit
+/// (esaueng/remus#2051 refuses 549/4). Its skeleton accepts both; a wrong
+/// body whose twin keeps its topology must still build.
+#[test]
+fn a_wrong_skeleton_accepts_a_limit_only_when_the_topology_changes() {
+    let row = evaluate(&generate(549, 4), Some(549), Some(4));
+    assert!(
+        matches!(row.verdict, Verdict::Wrong | Verdict::Limit),
+        "{row:?}"
+    );
+    assert_eq!(row.topology_change, Some(true), "{row:?}");
+
+    let limit_arm = "Err(error) if error.refusal_kind().code() == \"limit\" => return,";
+    let (mut row, _) = bundle_in(1, 2, "skeleton-limit-source");
+    row.verdict = Verdict::Wrong;
+    row.reason = Some("differs: surface".to_owned());
+    for (changed, tag) in [
+        (Some(true), "changed"),
+        (Some(false), "same"),
+        (None, "unknown"),
+    ] {
+        row.topology_change = changed;
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("edit-qualify-skeleton-limit-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        emit(&row, &dir).unwrap();
+        let test = std::fs::read_to_string(dir.join("repro_test.rs")).unwrap();
+        assert_eq!(
+            test.contains(limit_arm),
+            changed == Some(true),
+            "{tag}: {test}"
+        );
+        assert_eq!(
+            test.contains(".unwrap_or_else(|error| panic!(\"refused: {error}\"));"),
+            changed != Some(true),
+            "{tag}: {test}"
+        );
+        assert!(
+            test.contains("validate_solid(&topo, edited)"),
+            "{tag}: {test}"
+        );
+    }
+}
