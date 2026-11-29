@@ -5,6 +5,7 @@
 //! any `WasmError` can be converted to `JsError` automatically via `?`.
 
 use remus_math::diagnostic::{FailureCategory, ToDiagnostic};
+use remus_operations::{OperationsError, RefusalKind};
 use serde_json::{Map, Value};
 
 /// Maximum JS-controlled work count accepted by scalar WASM parameters.
@@ -209,6 +210,7 @@ impl StructuredWasmError {
     /// bindings prefix onto the message, so batch consumers can branch on the
     /// cause without matching prose.
     pub(crate) fn blend_failure(error: remus_operations::OperationsError) -> Self {
+        let kind = error.refusal_kind();
         let code = remus_operations::blend_ops::blend_failure_code(&error);
         let chain: Option<Vec<u32>> =
             if let remus_operations::OperationsError::ChamferTangentChainRequired {
@@ -264,7 +266,11 @@ impl StructuredWasmError {
                 .details
                 .insert("availableRadius".to_string(), Value::from(available));
         }
-        structured
+        structured.with_refusal_kind(if boundary_unproved {
+            RefusalKind::Unproven
+        } else {
+            kind
+        })
     }
 
     /// Classify the declared linked-sketch boundary before adding reference
@@ -400,6 +406,29 @@ impl StructuredWasmError {
         self.details.get("kernelCode")?.as_str()
     }
 
+    /// Carry the native verdict alongside the existing batch and detailed codes.
+    pub(crate) fn from_edit(error: OperationsError) -> Self {
+        let kind = error.refusal_kind();
+        Self::from(error).with_refusal_kind(kind)
+    }
+
+    pub(crate) fn with_refusal_kind(self, kind: RefusalKind) -> Self {
+        self.with_detail("refusalKind", kind.code())
+    }
+
+    /// Fill in the verdict for binding-level validation, work limits and runtime failures.
+    fn with_edit_context(mut self, operation: &str) -> Self {
+        if is_direct_edit(operation) && !self.details.contains_key("refusalKind") {
+            let kind = match self.category {
+                "invalid_input" => RefusalKind::InvalidInput,
+                "unsupported" | "quality_refused" => RefusalKind::Unsupported,
+                _ => RefusalKind::Unproven,
+            };
+            self = self.with_refusal_kind(kind);
+        }
+        self
+    }
+
     /// Attach one structured detail field.
     pub(crate) fn with_detail(mut self, key: &str, value: impl Into<Value>) -> Self {
         self.details.insert(key.to_string(), value.into());
@@ -445,14 +474,14 @@ impl StructuredWasmError {
             .insert("operationIndex".to_string(), Value::from(operation_index));
         self.details
             .insert("operation".to_string(), Value::from(operation));
-        self
+        self.with_edit_context(operation)
     }
 
     /// Attach operation context for a direct method, which has no batch index.
     pub(crate) fn with_direct_operation(mut self, operation: &'static str) -> Self {
         self.details
             .insert("operation".to_string(), Value::from(operation));
-        self
+        self.with_edit_context(operation)
     }
 
     /// Project this batch-compatible error into an O4.7 direct-method result.
@@ -475,6 +504,43 @@ impl StructuredWasmError {
     pub(crate) fn message(&self) -> &str {
         &self.message
     }
+}
+
+/// Operations for which the binding publishes direct-edit refusal evidence.
+fn is_direct_edit(operation: &str) -> bool {
+    operation.starts_with("moveFaces")
+        || operation.starts_with("resizeCylindricalFace")
+        || matches!(
+            operation,
+            "pushPullFace"
+                | "resizeBlendJournaled"
+                | "replaceSurfaceJournaled"
+                | "fillet"
+                | "filletV2"
+                | "filletDetailed"
+                | "filletV2Detailed"
+                | "filletJournaled"
+                | "draftJournaled"
+                | "previewPreparedGroupEdit"
+                | "commitPreparedGroupEdit"
+                | "commitPreparedGroupEditJournaled"
+        )
+}
+
+/// Radius validation for a new cylindrical carrier. Keep the argument
+/// diagnostic while distinguishing a finite nonpositive radius from malformed data.
+pub(crate) fn validate_resize_radius(
+    radius: f64,
+    argument: &str,
+) -> Result<(), StructuredWasmError> {
+    validate_positive(radius, argument).map_err(|error| {
+        let kind = if radius.is_finite() {
+            RefusalKind::Limit
+        } else {
+            RefusalKind::InvalidInput
+        };
+        StructuredWasmError::from(error).with_refusal_kind(kind)
+    })
 }
 
 impl From<String> for StructuredWasmError {
@@ -685,7 +751,8 @@ impl From<remus_operations::OperationsError> for StructuredWasmError {
                 }
                 structured
             }
-            remus_operations::OperationsError::InvalidInput { .. } => {
+            remus_operations::OperationsError::InvalidInput { .. }
+            | remus_operations::OperationsError::EditRefused { .. } => {
                 Self::invalid_argument(message, None)
             }
             // The engine built a result that failed its own validation: an

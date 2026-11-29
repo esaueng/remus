@@ -233,11 +233,12 @@ impl MoveInput {
             }
         ) {
             return StructuredWasmError::unsupported(error.to_string())
-                .with_detail("kernelCode", "rim_chamfer_not_carried");
+                .with_detail("kernelCode", "rim_chamfer_not_carried")
+                .with_refusal_kind(error.refusal_kind());
         }
         if let OperationsError::AmbiguousRimChamfer(band) = &error {
             let band = *band;
-            let mut structured = StructuredWasmError::from(error);
+            let mut structured = StructuredWasmError::from_edit(error);
             for (key, face) in [("face", band.face), ("wall", band.wall), ("cap", band.cap)] {
                 if self.faces.contains(&face) {
                     structured = structured.with_detail(key, face_id_to_u32(face));
@@ -259,7 +260,7 @@ impl MoveInput {
             )),
             _ => None,
         };
-        let mut structured = StructuredWasmError::from(error);
+        let mut structured = StructuredWasmError::from_edit(error);
         if let Some((face, edge)) = named {
             if let Some(face) = face {
                 structured = structured.with_detail("face", face_id_to_u32(face));

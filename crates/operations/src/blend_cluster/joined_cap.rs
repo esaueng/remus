@@ -277,7 +277,8 @@ fn joined_at(
         .first()
         .map(|&vertex| topo.vertex(vertex).map(|data| height(data.point())))
         .transpose()?
-        .ok_or_else(|| OperationsError::InvalidInput {
+        .ok_or_else(|| OperationsError::EditRefused {
+            kind: crate::RefusalKind::Unproven,
             reason: "joined cap has no vertex".into(),
         })?;
     let mut top = f64::NEG_INFINITY;

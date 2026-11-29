@@ -1774,3 +1774,118 @@ fn chamfer_v2_twin_names_the_cylinder_seam_it_skips() {
     assert_eq!(batch_v2(&mut RemusKernel::new(), &ops)[1]["ok"], direct);
     assert_eq!(batch_legacy(&mut RemusKernel::new(), &ops)[1]["ok"], direct);
 }
+
+/// A block whose front face misses the tall boss's axis. The optional post
+/// puts a source edge inside the full annular sweep enclosure.
+fn refusal_taxonomy_boss(kernel: &mut RemusKernel, post: bool) -> (u32, u32) {
+    use remus_math::mat::Mat4;
+    use remus_operations::compound_ops::fuse_solids;
+    use remus_operations::heal::unify_faces_checked;
+    use remus_operations::primitives::{make_box, make_cylinder};
+    use remus_operations::transform::transform_solid;
+    use remus_topology::explorer::solid_faces;
+
+    let topo = kernel.topo_mut();
+    let boss = make_cylinder(topo, 31.0, 56.0).unwrap();
+    transform_solid(topo, boss, &Mat4::translation(0.0, 0.0, -12.0)).unwrap();
+    let block = make_box(topo, 62.0, 56.0, 34.5).unwrap();
+    transform_solid(topo, block, &Mat4::translation(0.0, -10.0, -12.0)).unwrap();
+    let mut parts = vec![boss, block];
+    if post {
+        let post = make_box(topo, 2.0, 2.0, 8.0).unwrap();
+        transform_solid(topo, post, &Mat4::translation(32.0, 3.0, 22.5)).unwrap();
+        parts.push(post);
+    }
+    let solid = fuse_solids(topo, &parts).unwrap();
+    unify_faces_checked(topo, solid).unwrap();
+    let wall = solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cylinder(_)))
+        .unwrap();
+    (solid_id_to_u32(solid), face_id_to_u32(wall))
+}
+
+#[test]
+fn direct_edit_refusal_taxonomy_distinguishes_limit_from_possible_contact() {
+    for (post, radius, kind, message) in [
+        (
+            false,
+            9.0,
+            "limit",
+            "resized partial wall no longer cuts its side plane",
+        ),
+        (
+            false,
+            10.000_000_1,
+            "unproven",
+            "resized partial wall no longer cuts its side plane",
+        ),
+        (
+            true,
+            35.0,
+            "unproven",
+            "partial-wall sweep may contact a source edge",
+        ),
+    ] {
+        let mut kernel = RemusKernel::new();
+        let (solid, face) = refusal_taxonomy_boss(&mut kernel, post);
+        let before = kernel.serialize_solids(&[solid]).unwrap();
+        let args = json!({"solid": solid, "face": face, "radius": radius});
+        let batch = json!([
+            {"op": "resizeCylindricalFaceDetailed", "args": args},
+            {"op": "resizeCylindricalFace", "args": args},
+            {"op": "resizeCylindricalFaceJournaled", "args": args}
+        ]);
+        let output: Value =
+            serde_json::from_str(&kernel.execute_batch_v2(&batch.to_string())).unwrap();
+        let detailed = &output[0]["ok"];
+        assert_eq!(detailed["category"], "unsupported", "{output}");
+        assert_eq!(detailed["code"], "topology_change", "{output}");
+        assert_eq!(detailed["details"]["refusalKind"], kind, "{output}");
+        assert!(
+            detailed["details"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(message),
+            "{output}"
+        );
+        assert!(detailed["details"].get("reason").is_none(), "{output}");
+        for refusal in [&output[1]["error"], &output[2]["error"]] {
+            assert_eq!(refusal["code"], "operation_failed", "{output}");
+            assert_eq!(refusal["category"], "unsupported", "{output}");
+            assert_eq!(
+                refusal["details"]["kernelCode"], "topology_change",
+                "{output}"
+            );
+            assert_eq!(refusal["details"]["refusalKind"], kind, "{output}");
+        }
+        assert_eq!(kernel.serialize_solids(&[solid]).unwrap(), before);
+    }
+}
+
+#[test]
+fn direct_edit_refusal_taxonomy_reports_unsupported_and_invalid_input() {
+    use remus_operations::primitives::make_sphere;
+    use remus_topology::explorer::solid_faces;
+
+    let mut kernel = RemusKernel::new();
+    let topo = kernel.topo_mut();
+    let solid = make_sphere(topo, 5.0, 8).unwrap();
+    let face = solid_faces(topo, solid).unwrap()[0];
+    let args =
+        json!({"solid": solid_id_to_u32(solid), "faces": [face_id_to_u32(face)], "distance": 1.0});
+    let batch = json!([
+        {"op": "moveFacesDetailed", "args": args},
+        {"op": "moveFacesDetailed", "args": {"solid": solid_id_to_u32(solid), "distance": 1.0}}
+    ]);
+    let output: Value = serde_json::from_str(&kernel.execute_batch(&batch.to_string())).unwrap();
+    let unsupported = &output[0]["ok"];
+    assert_eq!(unsupported["code"], "unsupported_move_face", "{output}");
+    assert_eq!(unsupported["category"], "unsupported");
+    assert_eq!(unsupported["details"]["reason"], "non_planar_selection");
+    assert_eq!(unsupported["details"]["refusalKind"], "unsupported");
+    let invalid = &output[1]["ok"];
+    assert_eq!(invalid["category"], "invalid_input", "{output}");
+    assert_eq!(invalid["details"]["refusalKind"], "invalid_input");
+}

@@ -167,10 +167,14 @@ impl PreparedGroupEdit {
         let _span = crate::performance::span("blend_group.prepare");
         let source = content_key(topo, solid)?;
         if !expected_radius.is_finite() || expected_radius <= 0.0 {
-            return Err(not_prepared("expected_radius must be finite and positive"));
+            return Err(not_prepared(
+                crate::RefusalKind::InvalidInput,
+                "expected_radius must be finite and positive",
+            ));
         }
         let Some((group, member)) = band_group(topo, solid, face, expected_radius, None)? else {
             return Err(not_prepared(
+                crate::RefusalKind::Unsupported,
                 "the face is not a band of a recognized blend group that removes to sharp",
             ));
         };
@@ -208,11 +212,15 @@ impl PreparedGroupEdit {
         let _span = crate::performance::span("blend_group.prepare");
         let source = content_key(topo, solid)?;
         let FaceSurface::Cylinder(cylinder) = topo.face(face)?.surface() else {
-            return Err(not_prepared("the face is not cylindrical"));
+            return Err(not_prepared(
+                crate::RefusalKind::InvalidInput,
+                "the face is not cylindrical",
+            ));
         };
         let radius = cylinder.radius();
         let Some((group, wall)) = support_group(topo, solid, face)? else {
             return Err(not_prepared(
+                crate::RefusalKind::Unsupported,
                 "the face carries no recognized blend group that removes to sharp",
             ));
         };
@@ -521,8 +529,9 @@ fn content_key(topo: &Topology, solid: SolidId) -> Result<ContentKey, Operations
     })
 }
 
-fn not_prepared(reason: impl Into<String>) -> OperationsError {
+fn not_prepared(kind: crate::RefusalKind, reason: impl Into<String>) -> OperationsError {
     BlendClusterError::NotPrepared {
+        kind,
         reason: reason.into(),
     }
     .into()

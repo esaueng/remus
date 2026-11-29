@@ -221,7 +221,7 @@ pub(crate) fn resize_blend_with_entity_evolution(
         || new_radius < 0.0
         || (new_radius > 0.0 && new_radius <= Tolerance::new().linear)
     {
-        return Err(reconstruction(
+        return Err(unsupported_reconstruction(
             "journaled resize requires one cylindrical band, two planar supports and a zero or supported positive radius",
         ));
     }
@@ -595,11 +595,19 @@ fn rebuild_blend_edges(
         Err(OperationsError::Blend(
             remus_blend::BlendError::RadiusTooLarge { .. }
             | remus_blend::BlendError::CliffEncountered { .. },
-        )) => Err(ResizeBlendError::RadiusTooLarge { radius: new_radius }.into()),
+        )) => Err(ResizeBlendError::RadiusTooLarge {
+            kind: crate::RefusalKind::Limit,
+            radius: new_radius,
+        }
+        .into()),
         Err(OperationsError::Blend(remus_blend::BlendError::TrimmingFailure { .. }))
             if new_radius > old_radius =>
         {
-            Err(ResizeBlendError::RadiusTooLarge { radius: new_radius }.into())
+            Err(ResizeBlendError::RadiusTooLarge {
+                kind: crate::RefusalKind::Unproven,
+                radius: new_radius,
+            }
+            .into())
         }
         Err(error) => Err(reconstruction(format!(
             "fillet reconstruction at {new_radius} mm failed: {error}"
@@ -668,6 +676,15 @@ fn invalid(reason: impl Into<String>) -> OperationsError {
 
 fn reconstruction(reason: impl Into<String>) -> OperationsError {
     ResizeBlendError::ReconstructionFailed {
+        kind: crate::RefusalKind::Unproven,
+        reason: reason.into(),
+    }
+    .into()
+}
+
+fn unsupported_reconstruction(reason: impl Into<String>) -> OperationsError {
+    ResizeBlendError::ReconstructionFailed {
+        kind: crate::RefusalKind::Unsupported,
         reason: reason.into(),
     }
     .into()
@@ -1776,7 +1793,7 @@ pub(crate) fn remove_rebuild_prefix(
     }
 
     if !crate::push_pull::move_is_prismatic(topo, current_solid, &selected_faces)? {
-        return Err(reconstruction(
+        return Err(unsupported_reconstruction(
             "blend-aware planar move requires a prismatic sharp support neighborhood",
         ));
     }
@@ -2910,6 +2927,7 @@ impl StretchedLine {
             return Ok(());
         };
         Err(remus_offset::OffsetError::TopologyChange {
+            kind: remus_offset::RefusalKind::Limit,
             face: None,
             edge: Some(self.edge),
             reason: format!(
@@ -2965,7 +2983,7 @@ pub(crate) fn analyze_translation(
             return Err(remus_offset::OffsetError::UnsupportedMoveFace {
                 face: reference,
                 surface_type: surface.type_tag(),
-                cause: remus_offset::UnsupportedMoveCause::Unclassified,
+                cause: remus_offset::UnsupportedMoveCause::NonPlanarSelection,
                 reason: "blend-aware translation requires planar selected faces".into(),
             }
             .into());
@@ -2976,7 +2994,7 @@ pub(crate) fn analyze_translation(
             return Err(remus_offset::OffsetError::UnsupportedMoveFace {
                 face,
                 surface_type: topo.face(face)?.surface().type_tag(),
-                cause: remus_offset::UnsupportedMoveCause::Unclassified,
+                cause: remus_offset::UnsupportedMoveCause::NonPlanarSelection,
                 reason: "blend-aware translation requires planar selected faces".into(),
             }
             .into());
@@ -5769,12 +5787,12 @@ fn heal_plane_cylinder_band(
     band: &BandDescription,
 ) -> Result<SharpResult, OperationsError> {
     if band.faces.len() != 1 {
-        return Err(reconstruction(
+        return Err(unsupported_reconstruction(
             "plane/cylinder reconstruction requires one closed analytic band face",
         ));
     }
     if !topo.solid(solid)?.inner_shells().is_empty() {
-        return Err(reconstruction(
+        return Err(unsupported_reconstruction(
             "plane/cylinder reconstruction does not edit cavity shells",
         ));
     }
@@ -6304,12 +6322,12 @@ fn heal_cylinder_cone_band(
     band: &BandDescription,
 ) -> Result<SharpResult, OperationsError> {
     if band.faces.len() != 1 {
-        return Err(reconstruction(
+        return Err(unsupported_reconstruction(
             "cylinder/cone reconstruction requires one closed analytic band face",
         ));
     }
     if !topo.solid(solid)?.inner_shells().is_empty() {
-        return Err(reconstruction(
+        return Err(unsupported_reconstruction(
             "cylinder/cone reconstruction does not edit cavity shells",
         ));
     }
@@ -6687,9 +6705,11 @@ pub fn resize_blend_failure_code(error: &OperationsError) -> &'static str {
         // rather than an inherited string.
         OperationsError::ExactOnlyUnattainable
         | OperationsError::InvalidInput { .. }
+        | OperationsError::EditRefused { .. }
         | OperationsError::NonManifoldResult
         | OperationsError::EmptyResult { .. }
         | OperationsError::Unsupported { .. }
+        | OperationsError::UnsupportedEdit { .. }
         | OperationsError::BodyClassMeasureMismatch { .. }
         | OperationsError::BodyClassOperationUnsupported { .. }
         | OperationsError::BodyValidationFailed { .. }
@@ -7798,11 +7818,15 @@ mod tests {
                 "unsupported-support-pair",
             ),
             (
-                ResizeBlendError::RadiusTooLarge { radius: 100.0 },
+                ResizeBlendError::RadiusTooLarge {
+                    kind: crate::RefusalKind::Limit,
+                    radius: 100.0,
+                },
                 "radius-too-large",
             ),
             (
                 ResizeBlendError::ReconstructionFailed {
+                    kind: crate::RefusalKind::Unproven,
                     reason: String::new(),
                 },
                 "resize-blend-failed",

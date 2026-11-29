@@ -275,7 +275,7 @@ pub(crate) fn move_faces_with_entity_evolution(
                     return Err(remus_offset::OffsetError::UnsupportedMoveFace {
                         face,
                         surface_type: surface.type_tag(),
-                        cause: remus_offset::UnsupportedMoveCause::Unclassified,
+                        cause: remus_offset::UnsupportedMoveCause::CylindricalMoveClassificationChanged,
                         reason: "cylindrical move classification changed before replacement".into(),
                     }
                     .into());
@@ -298,6 +298,7 @@ pub(crate) fn move_faces_with_entity_evolution(
                 remus_topology::explorer::solid_entity_counts(topo, replaced.solid)?;
             if result_counts != source_counts {
                 return Err(remus_offset::OffsetError::TopologyChange {
+                    kind: remus_offset::RefusalKind::Unproven,
                     face: Some(face),
                     edge: None,
                     reason: format!(
@@ -370,6 +371,7 @@ pub(crate) fn validate_moved_solid(
     if crate::blend_ops::display_only_blends() {
         return require_closed_shells(topo, result, "display-only face move").map_err(|error| {
             remus_offset::OffsetError::TopologyChange {
+                kind: remus_offset::RefusalKind::Unproven,
                 face: faces.first().copied(),
                 edge: None,
                 reason: error.to_string(),
@@ -390,6 +392,7 @@ pub(crate) fn validate_moved_solid(
             .collect::<Vec<_>>()
             .join("; ");
         return Err(remus_offset::OffsetError::TopologyChange {
+            kind: remus_offset::RefusalKind::Unproven,
             face: faces.first().copied(),
             edge: None,
             reason: format!(
@@ -416,7 +419,8 @@ pub(crate) fn require_closed_shells(
     for shell in std::iter::once(data.outer_shell()).chain(data.inner_shells().iter().copied()) {
         let shell = topo.shell(shell)?;
         if let Err(error) = remus_topology::validation::validate_shell_closed(shell, topo) {
-            return Err(crate::OperationsError::InvalidInput {
+            return Err(crate::OperationsError::EditRefused {
+                kind: crate::RefusalKind::Unproven,
                 reason: format!("{what} left an open shell: {error}"),
             });
         }
@@ -577,6 +581,7 @@ fn check_prismatic_volume(
     let slack = expected.abs().mul_add(2e-3, 1e-6);
     if (actual - expected).abs() > slack {
         return Err(remus_offset::OffsetError::TopologyChange {
+            kind: remus_offset::RefusalKind::Unproven,
             face: faces.first().copied(),
             edge: None,
             reason: format!("volume is {actual}, expected {expected}"),
@@ -621,6 +626,7 @@ pub(crate) fn exact_face_evolution(
         || map.len() != result_faces.len()
     {
         return Err(remus_offset::OffsetError::TopologyChange {
+            kind: remus_offset::RefusalKind::Unproven,
             face: source_faces.first().copied(),
             edge: None,
             reason: "move-face construction map is not total and one-to-one".into(),
@@ -701,7 +707,7 @@ fn cylindrical_bore_move_request(
         return Err(remus_offset::OffsetError::UnsupportedMoveFace {
             face: reference,
             surface_type: reference_data.surface().type_tag(),
-            cause: remus_offset::UnsupportedMoveCause::Unclassified,
+            cause: remus_offset::UnsupportedMoveCause::RadialMoveOutwardWall,
             reason: "radial move supports inward-facing bore walls only".into(),
         }
         .into());
@@ -710,7 +716,7 @@ fn cylindrical_bore_move_request(
         return Err(remus_offset::OffsetError::UnsupportedMoveFace {
             face: reference,
             surface_type: reference_data.surface().type_tag(),
-            cause: remus_offset::UnsupportedMoveCause::Unclassified,
+            cause: remus_offset::UnsupportedMoveCause::BoreInnerTrim,
             reason: "a moved bore wall cannot carry inner trim wires".into(),
         }
         .into());
@@ -720,6 +726,11 @@ fn cylindrical_bore_move_request(
     let new_radius = cylinder.radius() - distance;
     if new_radius <= tolerance.linear {
         return Err(remus_offset::OffsetError::TopologyChange {
+            kind: if new_radius <= 0.0 {
+                crate::RefusalKind::Limit
+            } else {
+                crate::RefusalKind::Unproven
+            },
             face: Some(reference),
             edge: None,
             reason: format!(
@@ -752,6 +763,7 @@ fn validate_cylindrical_bore_boundary(
         }
         let adjacent = edge_faces.get(&edge.index()).ok_or_else(|| {
             remus_offset::OffsetError::TopologyChange {
+                kind: remus_offset::RefusalKind::InvalidInput,
                 face: Some(face),
                 edge: Some(edge),
                 reason: "bore boundary edge has no solid adjacency record".into(),
@@ -759,6 +771,7 @@ fn validate_cylindrical_bore_boundary(
         })?;
         if adjacent.len() != 2 {
             return Err(remus_offset::OffsetError::TopologyChange {
+                kind: remus_offset::RefusalKind::InvalidInput,
                 face: Some(face),
                 edge: Some(edge),
                 reason: format!(
@@ -777,6 +790,7 @@ fn validate_cylindrical_bore_boundary(
             .copied()
             .find(|candidate| *candidate != face)
             .ok_or_else(|| remus_offset::OffsetError::TopologyChange {
+                kind: remus_offset::RefusalKind::InvalidInput,
                 face: Some(face),
                 edge: Some(edge),
                 reason: "bore rim does not identify a distinct support face".into(),
@@ -799,7 +813,7 @@ fn validate_cylindrical_bore_boundary(
             return Err(remus_offset::OffsetError::UnsupportedMoveFace {
                 face: neighbor,
                 surface_type: neighbor_data.surface().type_tag(),
-                cause: remus_offset::UnsupportedMoveCause::Unclassified,
+                cause: remus_offset::UnsupportedMoveCause::BoreSupportAlignment,
                 reason: "bore support plane is not perpendicular to the cylinder axis".into(),
             }
             .into());
@@ -811,7 +825,7 @@ fn validate_cylindrical_bore_boundary(
             return Err(remus_offset::OffsetError::UnsupportedMoveFace {
                 face,
                 surface_type: face_data.surface().type_tag(),
-                cause: remus_offset::UnsupportedMoveCause::Unclassified,
+                cause: remus_offset::UnsupportedMoveCause::BoreRimCurve,
                 reason: format!("bore rim edge {} is not an exact circle", edge.index()),
             }
             .into());
@@ -823,7 +837,7 @@ fn validate_cylindrical_bore_boundary(
         return Err(remus_offset::OffsetError::UnsupportedMoveFace {
             face,
             surface_type: face_data.surface().type_tag(),
-            cause: remus_offset::UnsupportedMoveCause::Unclassified,
+            cause: remus_offset::UnsupportedMoveCause::BoreRimCount,
             reason: format!("bore wall has {rim_count} supported circular rims, expected 2"),
         }
         .into());
@@ -1238,6 +1252,7 @@ impl SweptRegionCheck {
             };
             let rebuilt = moved.face_map.get(&swept.face.index()).ok_or_else(|| {
                 remus_offset::OffsetError::TopologyChange {
+                    kind: remus_offset::RefusalKind::Unproven,
                     face: Some(swept.face),
                     edge: None,
                     reason: "no rebuilt face to check for offset clearance".into(),
@@ -1257,6 +1272,7 @@ impl SweptRegionCheck {
             for candidate in &swept.candidates {
                 if !sweep.clears_fixed_face(topo, candidate.face)? {
                     return Err(remus_offset::OffsetError::TopologyChange {
+                        kind: remus_offset::RefusalKind::Unproven,
                         face: Some(swept.face),
                         edge: None,
                         reason: format!(
@@ -1333,6 +1349,7 @@ impl SweptRegionCheck {
                             )))
             }) {
                 return Err(remus_offset::OffsetError::TopologyChange {
+                    kind: remus_offset::RefusalKind::Unproven,
                     face: Some(*moved_face),
                     edge: None,
                     reason: format!(
@@ -1347,6 +1364,7 @@ impl SweptRegionCheck {
             for companion in &self.companions {
                 if let Some(candidate) = companion.blocking(delta) {
                     return Err(remus_offset::OffsetError::TopologyChange {
+                        kind: remus_offset::RefusalKind::Unproven,
                         face: Some(companion.face()),
                         edge: None,
                         reason: format!(
@@ -1556,7 +1574,12 @@ fn push_pull_simple_cylinder_cap(
 
     let new_height = height + distance;
     if new_height <= tolerance.linear {
-        return Err(crate::OperationsError::InvalidInput {
+        return Err(crate::OperationsError::EditRefused {
+            kind: if new_height <= 0.0 {
+                crate::RefusalKind::Limit
+            } else {
+                crate::RefusalKind::Unproven
+            },
             reason: format!(
                 "push/pull distance {distance} would collapse cylinder height {height}"
             ),
@@ -1734,12 +1757,14 @@ pub(crate) fn resize_cylindrical_face_with(
         let to_local = inverse_rigid_frame(&to_world);
         let (local_solid, face_map) = copy_solid_with_face_map(topo, solid)?;
         let local_face_index = face_map.get(&face.index()).copied().ok_or_else(|| {
-            crate::OperationsError::InvalidInput {
+            crate::OperationsError::EditRefused {
+                kind: crate::RefusalKind::Unproven,
                 reason: format!("copied solid lost cylindrical face {}", face.index()),
             }
         })?;
         let local_face = topo.face_id_from_index(local_face_index).ok_or_else(|| {
-            crate::OperationsError::InvalidInput {
+            crate::OperationsError::EditRefused {
+                kind: crate::RefusalKind::Unproven,
                 reason: format!("copied cylindrical face {local_face_index} is unavailable"),
             }
         })?;
@@ -1753,6 +1778,25 @@ pub(crate) fn resize_cylindrical_face_with(
     })
 }
 
+fn check_resize_radius(radius: f64, tol: Tolerance) -> Result<(), crate::OperationsError> {
+    if !radius.is_finite() {
+        return Err(crate::OperationsError::InvalidInput {
+            reason: format!("cylinder radius must be positive, got {radius}"),
+        });
+    }
+    if radius <= tol.linear {
+        return Err(crate::OperationsError::EditRefused {
+            kind: if radius <= 0.0 {
+                crate::RefusalKind::Limit
+            } else {
+                crate::RefusalKind::Unproven
+            },
+            reason: format!("cylinder radius must be positive, got {radius}"),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_cylindrical_resize(
     topo: &Topology,
     solid: SolidId,
@@ -1760,11 +1804,7 @@ pub(crate) fn validate_cylindrical_resize(
     new_radius: f64,
 ) -> Result<CylindricalSurface, crate::OperationsError> {
     let tol = Tolerance::new();
-    if !new_radius.is_finite() || new_radius <= tol.linear {
-        return Err(crate::OperationsError::InvalidInput {
-            reason: format!("cylinder radius must be positive, got {new_radius}"),
-        });
-    }
+    check_resize_radius(new_radius, tol)?;
     ensure_face_in_solid(topo, solid, face)?;
     let face_data = topo.face(face)?;
     let FaceSurface::Cylinder(cyl) = face_data.surface() else {
@@ -1888,11 +1928,14 @@ pub(crate) fn resize_cylindrical_face_with_entity_evolution(
     let to_world = frame_matrix(base, axis, seam)?;
     let snapshot = topo.clone();
     let copied = crate::copy::copy_solid_between_with_entity_map(&snapshot, topo, solid)?;
-    let local_face = *copied.face_map.get(&face.index()).ok_or_else(|| {
-        crate::OperationsError::InvalidInput {
-            reason: "cylindrical resize copy lost its selected face".into(),
-        }
-    })?;
+    let local_face =
+        *copied
+            .face_map
+            .get(&face.index())
+            .ok_or_else(|| crate::OperationsError::EditRefused {
+                kind: crate::RefusalKind::Unproven,
+                reason: "cylindrical resize copy lost its selected face".into(),
+            })?;
     transform_solid(topo, copied.solid, &inverse_rigid_frame(&to_world))?;
     let (mut result, pairs) =
         resize_cylindrical_face_aligned(topo, copied.solid, local_face, new_radius, true)?;
@@ -1919,7 +1962,8 @@ pub(crate) fn resize_cylindrical_face_with_entity_evolution(
                 .get(&local)
                 .copied()
                 .map(|source| (source, target))
-                .ok_or_else(|| crate::OperationsError::InvalidInput {
+                .ok_or_else(|| crate::OperationsError::EditRefused {
+                    kind: crate::RefusalKind::Unproven,
                     reason: "cylindrical resize history names a boundary outside its copied source"
                         .into(),
                 })
@@ -1936,7 +1980,8 @@ fn remap_radius_history_sources(
         sources
             .get(&source)
             .copied()
-            .ok_or_else(|| crate::OperationsError::InvalidInput {
+            .ok_or_else(|| crate::OperationsError::EditRefused {
+                kind: crate::RefusalKind::Unproven,
                 reason: "cylindrical resize history names a face outside its copied source".into(),
             })
     };
@@ -2085,7 +2130,8 @@ fn partial_wall_volume_change(
                 continue;
             };
             let Some(normal) = topo.face(side)?.effective_plane_normal() else {
-                return Err(crate::OperationsError::InvalidInput {
+                return Err(crate::OperationsError::EditRefused {
+                    kind: crate::RefusalKind::Unsupported,
                     reason: "partial-cylinder side supports must be planar".into(),
                 });
             };
@@ -2099,7 +2145,8 @@ fn partial_wall_volume_change(
             if normal.dot(axis).abs() > tolerance.angular
                 || distance.abs() >= radius.min(new_radius)
             {
-                return Err(crate::OperationsError::InvalidInput {
+                return Err(crate::OperationsError::EditRefused {
+                    kind: crate::RefusalKind::Unproven,
                     reason: "partial-cylinder side plane must be parallel to the axis and cut the wall at both radii".into(),
                 });
             }
@@ -2107,7 +2154,8 @@ fn partial_wall_volume_change(
             let along = before - normal * distance;
             let slide = along.length();
             if slide <= tolerance.linear {
-                return Err(crate::OperationsError::InvalidInput {
+                return Err(crate::OperationsError::EditRefused {
+                    kind: crate::RefusalKind::Unproven,
                     reason: "partial-cylinder side plane is tangent to the wall".into(),
                 });
             }
@@ -2136,7 +2184,8 @@ fn partial_wall_volume_change(
                     let direction =
                         topo.vertex(edge.end())?.point() - topo.vertex(edge.start())?.point();
                     if direction.cross(axis).length() > tolerance.linear {
-                        return Err(crate::OperationsError::InvalidInput {
+                        return Err(crate::OperationsError::EditRefused {
+                            kind: crate::RefusalKind::Unsupported,
                             reason: "partial-cylinder footprint requires axial side lines".into(),
                         });
                     }
@@ -2147,7 +2196,8 @@ fn partial_wall_volume_change(
                     } else if edge.start() == edge.end() {
                         std::f64::consts::TAU
                     } else {
-                        return Err(crate::OperationsError::InvalidInput {
+                        return Err(crate::OperationsError::EditRefused {
+                            kind: crate::RefusalKind::Unproven,
                             reason: "partial-cylinder footprint requires trimmed rims".into(),
                         });
                     };
@@ -2167,7 +2217,8 @@ fn partial_wall_volume_change(
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
                 | EdgeCurve::Parabola(_) => {
-                    return Err(crate::OperationsError::InvalidInput {
+                    return Err(crate::OperationsError::EditRefused {
+                        kind: crate::RefusalKind::Unsupported,
                         reason: "partial-cylinder footprint requires line and circle edges".into(),
                     });
                 }
@@ -2181,7 +2232,8 @@ fn partial_wall_volume_change(
         || resized.abs() <= tolerance.linear
         || footprint.signum() != resized.signum()
     {
-        return Err(crate::OperationsError::InvalidInput {
+        return Err(crate::OperationsError::EditRefused {
+            kind: crate::RefusalKind::Unproven,
             reason: "partial-cylinder wall has no footprint".into(),
         });
     }
@@ -2260,11 +2312,7 @@ fn resize_cylindrical_face_aligned(
 ) -> Result<DirectEditEvolution, crate::OperationsError> {
     let tol = Tolerance::new();
 
-    if !new_radius.is_finite() || new_radius <= tol.linear {
-        return Err(crate::OperationsError::InvalidInput {
-            reason: format!("cylinder radius must be positive, got {new_radius}"),
-        });
-    }
+    check_resize_radius(new_radius, tol)?;
 
     ensure_face_in_solid(topo, solid, face)?;
 
@@ -2986,7 +3034,8 @@ fn ensure_resized_cylinder(
         }
 
         if tol.approx_eq(candidate.radius(), old_radius) {
-            return Err(crate::OperationsError::InvalidInput {
+            return Err(crate::OperationsError::EditRefused {
+                kind: crate::RefusalKind::Unproven,
                 reason: format!(
                     "cylindrical resize left the old radius {old_radius} over the edited span"
                 ),
@@ -3009,7 +3058,8 @@ fn ensure_resized_cylinder(
         }
     }
 
-    Err(crate::OperationsError::InvalidInput {
+    Err(crate::OperationsError::EditRefused {
+        kind: crate::RefusalKind::Unproven,
         reason: format!(
             "cylindrical resize did not preserve an analytic radius {new_radius} wall over height {height}; coaxial spans: {requested:?}; cylinders: {seen:?}"
         ),
@@ -3155,7 +3205,8 @@ fn repair_resized_cylinder_rim_orientation(
             [candidate] if topo.edge(edge_id)?.is_closed() => repairs.push(*candidate),
             [] => {}
             _ => {
-                return Err(crate::OperationsError::InvalidInput {
+                return Err(crate::OperationsError::EditRefused {
+                    kind: crate::RefusalKind::Unproven,
                     reason: "cylindrical resize produced an ambiguous shell orientation defect"
                         .into(),
                 });
@@ -3167,7 +3218,8 @@ fn repair_resized_cylinder_rim_orientation(
         let wire = topo.wire(repair.wire)?;
         let mut edges = wire.edges().to_vec();
         let Some(oriented) = edges.get_mut(repair.position) else {
-            return Err(crate::OperationsError::InvalidInput {
+            return Err(crate::OperationsError::EditRefused {
+                kind: crate::RefusalKind::Unproven,
                 reason: "cylindrical resize lost a rim during orientation repair".into(),
             });
         };
@@ -3179,7 +3231,8 @@ fn repair_resized_cylinder_rim_orientation(
 
     let remaining = remus_check::validate::shell::check_shell_orientation(topo, shell_id)?;
     if !remaining.is_empty() {
-        return Err(crate::OperationsError::InvalidInput {
+        return Err(crate::OperationsError::EditRefused {
+            kind: crate::RefusalKind::Unproven,
             reason: format!(
                 "cylindrical resize left {} shell orientation issue(s)",
                 remaining.len()
@@ -3228,7 +3281,8 @@ fn ensure_volume(
     if (actual - expected).abs() <= slack {
         return Ok(());
     }
-    Err(crate::OperationsError::InvalidInput {
+    Err(crate::OperationsError::EditRefused {
+        kind: crate::RefusalKind::Unproven,
         reason: format!("{what} produced volume {actual}, expected {expected}"),
     })
 }
@@ -3339,7 +3393,8 @@ fn ensure_closed_shell(
     if open.is_empty() {
         return Ok(());
     }
-    Err(crate::OperationsError::InvalidInput {
+    Err(crate::OperationsError::EditRefused {
+        kind: crate::RefusalKind::Unproven,
         reason: format!("{what} left an open shell: {}", open.join("; ")),
     })
 }
@@ -3407,7 +3462,8 @@ fn cylinder_seam_direction(
             }
         }
     }
-    Err(crate::OperationsError::InvalidInput {
+    Err(crate::OperationsError::EditRefused {
+        kind: crate::RefusalKind::Unproven,
         reason: format!("cylindrical face {} has no seam direction", face.index()),
     })
 }
@@ -3653,15 +3709,25 @@ mod tests {
 
     #[test]
     fn simple_cylinder_cap_move_refuses_height_collapse_boundary() {
-        for distance in [-30.0, -31.0] {
+        for (distance, kind) in [
+            (-30.0, crate::RefusalKind::Limit),
+            (-31.0, crate::RefusalKind::Limit),
+            (
+                -30.0 + 0.5 * Tolerance::new().linear,
+                crate::RefusalKind::Unproven,
+            ),
+        ] {
             let mut topo = Topology::new();
             let cylinder = make_cylinder(&mut topo, 10.0, 30.0).unwrap();
             let top = face_facing(&topo, cylinder, Vec3::new(0.0, 0.0, 1.0));
             let error = push_pull_face(&mut topo, cylinder, top, distance).unwrap_err();
             assert!(
-                matches!(error, crate::OperationsError::InvalidInput { .. }),
+                error
+                    .to_string()
+                    .starts_with("invalid input: push/pull distance"),
                 "distance {distance}: {error}"
             );
+            assert_eq!(error.refusal_kind(), kind, "distance {distance}");
         }
 
         let mut topo = Topology::new();

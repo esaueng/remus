@@ -614,7 +614,7 @@ impl RemusKernel {
             remus_math::vec::Point3::new(nx, ny, nz),
             angle_radians,
         )
-        .map_err(StructuredWasmError::from)?;
+        .map_err(StructuredWasmError::from_edit)?;
         Ok(serde_json::json!({
             "solid": crate::handles::solid_id_to_u32(result.solid),
             "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),
@@ -639,7 +639,7 @@ impl RemusKernel {
             expected_radius,
             new_radius,
         )
-        .map_err(StructuredWasmError::from)?;
+        .map_err(StructuredWasmError::from_edit)?;
         Ok(serde_json::json!({
             "solid": crate::handles::solid_id_to_u32(result.solid),
             "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),
@@ -673,7 +673,7 @@ impl RemusKernel {
         face: u32,
         radius: f64,
     ) -> Result<serde_json::Value, StructuredWasmError> {
-        crate::error::validate_positive(radius, "new_radius").map_err(StructuredWasmError::from)?;
+        crate::error::validate_resize_radius(radius, "new_radius")?;
         let solid_id = self
             .resolve_solid(solid)
             .map_err(StructuredWasmError::from)?;
@@ -684,7 +684,7 @@ impl RemusKernel {
             face_id,
             radius,
         )
-        .map_err(StructuredWasmError::from)?;
+        .map_err(StructuredWasmError::from_edit)?;
         Ok(serde_json::json!({
             "solid": crate::handles::solid_id_to_u32(result.solid),
             "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),
@@ -711,7 +711,7 @@ impl RemusKernel {
             .map_err(StructuredWasmError::from)?;
         let result =
             journal_ops::replace_surface_journaled(self.topo_mut(), solid_id, face_id, replacement)
-                .map_err(StructuredWasmError::from)?;
+                .map_err(StructuredWasmError::from_edit)?;
         Ok(serde_json::json!({
             "solid": crate::handles::solid_id_to_u32(result.solid),
             "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),
@@ -739,7 +739,7 @@ impl RemusKernel {
             .map_err(StructuredWasmError::from)?;
         let result =
             journal_ops::move_faces_journaled(self.topo_mut(), solid_id, &face_ids, distance)
-                .map_err(StructuredWasmError::from)?;
+                .map_err(StructuredWasmError::from_edit)?;
         Ok(serde_json::json!({
             "solid": crate::handles::solid_id_to_u32(result.solid),
             "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),
@@ -774,7 +774,7 @@ impl RemusKernel {
             distance,
             permission,
         )
-        .map_err(StructuredWasmError::from)?;
+        .map_err(StructuredWasmError::from_edit)?;
         let mut value = super::modifier_detailed::face_move_quality_json(quality);
         value["faceEvolution"] = super::modifier_detailed::face_move_evolution_json(&result.map);
         value["solid"] = serde_json::json!(crate::handles::solid_id_to_u32(result.solid));

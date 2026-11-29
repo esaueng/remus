@@ -122,8 +122,14 @@ struct Plan {
     linear: f64,
 }
 
-fn refusal(face: FaceId, edge: Option<EdgeId>, reason: impl Into<String>) -> OperationsError {
+fn refusal(
+    kind: remus_offset::RefusalKind,
+    face: FaceId,
+    edge: Option<EdgeId>,
+    reason: impl Into<String>,
+) -> OperationsError {
     remus_offset::OffsetError::TopologyChange {
+        kind,
         face: Some(face),
         edge,
         reason: reason.into(),
@@ -157,6 +163,7 @@ pub(super) fn resize_sphere_rimmed_wall(
         let report = crate::validate::validate_solid(topo, result)?;
         if !report.is_valid() {
             return Err(refusal(
+                remus_offset::RefusalKind::Unproven,
                 face,
                 None,
                 format!(
@@ -450,6 +457,11 @@ fn prove_clearance(
             && c_x.hypot(c_y) + hi >= radius - 1e3 * plan.linear
         {
             return Err(refusal(
+                if c_x.hypot(c_y) + hi >= radius {
+                    crate::RefusalKind::Limit
+                } else {
+                    crate::RefusalKind::Unproven
+                },
                 face,
                 chain.edges.first().copied(),
                 "resized wall would reach the sphere support's silhouette",
@@ -464,10 +476,14 @@ fn prove_clearance(
             let theta = TAU * f64::from(index) / 256.0;
             let mut stations = [0.0; 2];
             for (slot, chain) in stations.iter_mut().zip(&plan.chains) {
-                *slot = chain
-                    .support
-                    .station(rho, theta)
-                    .ok_or_else(|| refusal(face, None, "swept region leaves a sphere support"))?;
+                *slot = chain.support.station(rho, theta).ok_or_else(|| {
+                    refusal(
+                        remus_offset::RefusalKind::Limit,
+                        face,
+                        None,
+                        "swept region leaves a sphere support",
+                    )
+                })?;
             }
             let height = (stations[0] - stations[1]).abs();
             if height <= 1e3 * plan.linear || {
@@ -480,6 +496,7 @@ fn prove_clearance(
                 original != Some(stations[0] > stations[1])
             } {
                 return Err(refusal(
+                    remus_offset::RefusalKind::Unproven,
                     face,
                     None,
                     "resized wall collapses between its rims",
@@ -505,6 +522,7 @@ fn prove_clearance(
             let (rho, _, t) = plan.frame.local(point);
             if rho > lo - margin && rho < hi + margin && t > t_min - margin && t < t_max + margin {
                 return Err(refusal(
+                    remus_offset::RefusalKind::Unproven,
                     face,
                     Some(edge),
                     "resized wall sweeps across a source edge outside its boundary",
@@ -544,7 +562,8 @@ fn swept_volume(plan: &Plan, new_radius: f64) -> Result<f64, OperationsError> {
                 let a = plan.chains[0].support.station(rho, theta);
                 let b = plan.chains[1].support.station(rho, theta);
                 let (Some(a), Some(b)) = (a, b) else {
-                    return Err(OperationsError::InvalidInput {
+                    return Err(OperationsError::EditRefused {
+                        kind: crate::RefusalKind::Limit,
                         reason: "swept sleeve leaves a sphere support".into(),
                     });
                 };
@@ -567,24 +586,33 @@ fn rebuild(
     copied: &crate::copy::CopiedSolidEntities,
 ) -> Result<(), OperationsError> {
     let edge = |index: usize| {
-        copied
-            .edge_map
-            .get(&index)
-            .copied()
-            .ok_or_else(|| refusal(face, None, "copied solid lost a wall boundary edge"))
+        copied.edge_map.get(&index).copied().ok_or_else(|| {
+            refusal(
+                remus_offset::RefusalKind::Unproven,
+                face,
+                None,
+                "copied solid lost a wall boundary edge",
+            )
+        })
     };
     let vertex = |index: usize| -> Result<VertexId, OperationsError> {
-        copied
-            .vertex_map
-            .get(&index)
-            .copied()
-            .ok_or_else(|| refusal(face, None, "copied solid lost a wall boundary vertex"))
+        copied.vertex_map.get(&index).copied().ok_or_else(|| {
+            refusal(
+                remus_offset::RefusalKind::Unproven,
+                face,
+                None,
+                "copied solid lost a wall boundary vertex",
+            )
+        })
     };
-    let wall = copied
-        .face_map
-        .get(&face.index())
-        .copied()
-        .ok_or_else(|| refusal(face, None, "copied solid lost the selected wall"))?;
+    let wall = copied.face_map.get(&face.index()).copied().ok_or_else(|| {
+        refusal(
+            remus_offset::RefusalKind::Unproven,
+            face,
+            None,
+            "copied solid lost the selected wall",
+        )
+    })?;
 
     // Source rim directions are read before any vertex moves.
     let mut sweeps = DetHashMap::default();
@@ -621,17 +649,28 @@ fn rebuild(
     // Slide every rim vertex along its azimuth onto the new rim.
     for &source in &plan.wall_vertices {
         let point = topo
-            .vertex(
-                topo.vertex_id_from_index(source)
-                    .ok_or_else(|| refusal(face, None, "wall vertex is unavailable"))?,
-            )?
+            .vertex(topo.vertex_id_from_index(source).ok_or_else(|| {
+                refusal(
+                    remus_offset::RefusalKind::Unproven,
+                    face,
+                    None,
+                    "wall vertex is unavailable",
+                )
+            })?)?
             .point();
         let theta = plan.frame.local(point).1;
         let chain = plan.vertex_chain[&source];
         let t = plan.chains[chain]
             .support
             .station(new_radius, theta)
-            .ok_or_else(|| refusal(face, None, "rim vertex leaves its sphere support"))?;
+            .ok_or_else(|| {
+                refusal(
+                    remus_offset::RefusalKind::Limit,
+                    face,
+                    None,
+                    "rim vertex leaves its sphere support",
+                )
+            })?;
         let target = vertex(source)?;
         topo.vertex_mut(target)?
             .set_point(plan.frame.point(new_radius, theta, t));
@@ -644,7 +683,12 @@ fn rebuild(
                 Support::Disk { .. } => {
                     let data = topo.edge(target)?;
                     let EdgeCurve::Circle(circle) = data.curve() else {
-                        return Err(refusal(face, Some(source), "disk rim is not a circle"));
+                        return Err(refusal(
+                            remus_offset::RefusalKind::Unsupported,
+                            face,
+                            Some(source),
+                            "disk rim is not a circle",
+                        ));
                     };
                     let trim = data.trim();
                     let circle = Circle3D::with_axes(
@@ -665,12 +709,22 @@ fn rebuild(
                     // A coaxial rim is the latitude circle at the new station.
                     let data = topo.edge(target)?;
                     let EdgeCurve::Circle(circle) = data.curve() else {
-                        return Err(refusal(face, Some(source), "coaxial rim is not a circle"));
+                        return Err(refusal(
+                            remus_offset::RefusalKind::Unsupported,
+                            face,
+                            Some(source),
+                            "coaxial rim is not a circle",
+                        ));
                     };
                     let trim = data.trim();
                     let (_, theta, _) = plan.frame.local(circle.center() + circle.u_axis());
                     let t = chain.support.station(new_radius, theta).ok_or_else(|| {
-                        refusal(face, Some(source), "rim leaves its sphere support")
+                        refusal(
+                            remus_offset::RefusalKind::Limit,
+                            face,
+                            Some(source),
+                            "rim leaves its sphere support",
+                        )
                     })?;
                     let circle = Circle3D::with_axes(
                         plan.frame.point(0.0, 0.0, t),
@@ -722,7 +776,14 @@ fn rebuild(
                 .face_map
                 .get(&chain.neighbor.index())
                 .copied()
-                .ok_or_else(|| refusal(face, None, "copied solid lost a rim support"))?,
+                .ok_or_else(|| {
+                    refusal(
+                        remus_offset::RefusalKind::Unproven,
+                        face,
+                        None,
+                        "copied solid lost a rim support",
+                    )
+                })?,
         );
     }
     // Only the rebuilt boundary changes, and only coedges that carried a
@@ -758,6 +819,7 @@ fn rebuild(
                 if (rho - new_radius).abs() > 10.0 * plan.linear || on_support > 10.0 * plan.linear
                 {
                     return Err(refusal(
+                        remus_offset::RefusalKind::Unproven,
                         face,
                         Some(source),
                         format!(
@@ -788,9 +850,14 @@ pub fn fit_rim(
 ) -> Result<remus_math::nurbs::curve::NurbsCurve, OperationsError> {
     let rim = |fraction: f64| -> Result<Point3, OperationsError> {
         let theta = sweep.mul_add(fraction, theta_a);
-        let t = support
-            .station(radius, theta)
-            .ok_or_else(|| refusal(face, Some(source), "rim leaves its sphere support"))?;
+        let t = support.station(radius, theta).ok_or_else(|| {
+            refusal(
+                remus_offset::RefusalKind::Limit,
+                face,
+                Some(source),
+                "rim leaves its sphere support",
+            )
+        })?;
         Ok(frame.point(radius, theta, t))
     };
     // At least 64 spans: a coarser rim is sampled so sparsely by the
@@ -817,6 +884,7 @@ pub fn fit_rim(
         segments *= 2;
     }
     Err(refusal(
+        remus_offset::RefusalKind::Unproven,
         face,
         Some(source),
         format!("re-intersected rim fit deviates by {worst:.3e}"),

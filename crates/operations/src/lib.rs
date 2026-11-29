@@ -104,6 +104,7 @@ pub use cap::nonplanar_ring_surface;
 pub mod boundary_evolution;
 pub mod compound_ops;
 pub(crate) mod error_payloads;
+pub use remus_offset::{OffsetError, RefusalKind};
 pub mod evolution;
 pub mod journal_ops;
 pub(crate) mod polygon;
@@ -325,6 +326,15 @@ pub enum OperationsError {
         reason: String,
     },
 
+    /// A direct-edit refusal historically reported under the invalid-input code.
+    #[error("invalid input: {reason}")]
+    EditRefused {
+        /// Evidence available at the refusal site.
+        kind: RefusalKind,
+        /// Description of the refusal.
+        reason: String,
+    },
+
     /// The operation produced a non-manifold result.
     #[error("non-manifold result")]
     NonManifoldResult,
@@ -359,6 +369,17 @@ pub enum OperationsError {
         /// Name of the operation that declined.
         operation: &'static str,
         /// Why this configuration has no exact construction.
+        reason: String,
+    },
+
+    /// A direct-edit construction that refused under the legacy unsupported diagnostic.
+    #[error("{operation}: unsupported configuration: {reason}")]
+    UnsupportedEdit {
+        /// Operation that declined.
+        operation: &'static str,
+        /// Evidence from the attempted construction.
+        kind: RefusalKind,
+        /// Explanation carried by the legacy diagnostic.
         reason: String,
     },
 
@@ -722,5 +743,69 @@ mod edge_domain_authority_tests {
                 topo.allocated_slot_count(),
             )
         );
+    }
+}
+
+impl OperationsError {
+    /// Evidence behind a direct-edit refusal, independent of the legacy diagnostic code.
+    #[must_use]
+    pub const fn refusal_kind(&self) -> RefusalKind {
+        use remus_blend::BlendError;
+
+        match self {
+            Self::EditRefused { kind, .. } | Self::UnsupportedEdit { kind, .. } => *kind,
+            Self::Offset(error) => error.refusal_kind(),
+            Self::ResizeBlend(error) => error.refusal_kind(),
+            Self::BlendCluster(error) => error.refusal_kind(),
+            Self::OffsetInterference { interference, .. } => interference.kind.refusal_kind(),
+            Self::InvalidInput { .. } | Self::BodyClassMeasureMismatch { .. } => {
+                RefusalKind::InvalidInput
+            }
+            Self::OffsetCollapsed { .. }
+            | Self::EmptyResult { .. }
+            | Self::PatternInstancesOverlap { .. } => RefusalKind::Limit,
+            Self::Unsupported { .. }
+            | Self::BodyClassOperationUnsupported { .. }
+            | Self::ChamferTangentChainRequired { .. }
+            | Self::ExactOnlyUnattainable => RefusalKind::Unsupported,
+            Self::Blend(error) => match error {
+                BlendError::InvalidInput { .. } | BlendError::SetbackMismatch { .. } => {
+                    RefusalKind::InvalidInput
+                }
+                BlendError::RadiusTooLarge { .. } | BlendError::CliffEncountered { .. } => {
+                    RefusalKind::Limit
+                }
+                BlendError::UnsupportedFaceFaceBlend { .. }
+                | BlendError::UnsupportedVertexBlend { .. }
+                | BlendError::UnsupportedSetbackCorner { .. }
+                | BlendError::UnsupportedSeamCrossing { .. }
+                | BlendError::UnsupportedVariableSupport { .. }
+                | BlendError::UnsupportedSurface { .. } => RefusalKind::Unsupported,
+                BlendError::StartSolutionFailure { .. }
+                | BlendError::WalkingFailure { .. }
+                | BlendError::TwistedSurface { .. }
+                | BlendError::TrimmingFailure { .. }
+                | BlendError::CornerFailure { .. }
+                | BlendError::EdgesNotBlended { .. }
+                | BlendError::Topology(_)
+                | BlendError::Math(_) => RefusalKind::Unproven,
+            },
+            Self::AmbiguousRimChamfer(_)
+            | Self::NonManifoldResult
+            | Self::BodyValidationFailed { .. }
+            | Self::PostconditionFailed { .. }
+            | Self::HealingValidationFailed { .. }
+            | Self::HealingVerificationUnavailable { .. }
+            | Self::HealingRepairRefused { .. }
+            | Self::ConfiguredHealingValidationFailed { .. }
+            | Self::ConfiguredHealingVerificationUnavailable { .. }
+            | Self::Topology(_)
+            | Self::Math(_)
+            | Self::Algo(_)
+            | Self::Check(_)
+            | Self::Geometry(_)
+            | Self::Heal(_)
+            | Self::PartialResult { .. } => RefusalKind::Unproven,
+        }
     }
 }

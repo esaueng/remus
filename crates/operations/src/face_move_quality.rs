@@ -141,11 +141,12 @@ pub(crate) fn boundary_outputs(
     use remus_topology::explorer::{face_edges, face_vertices, solid_faces};
     use remus_topology::journal::{EntityKey, EntityKind, EventDraft};
     use std::collections::{BTreeMap, BTreeSet};
-    let invalid = || OperationsError::InvalidInput {
+    let incomplete = || OperationsError::EditRefused {
+        kind: crate::RefusalKind::Unproven,
         reason: "cap reconstruction has incomplete construction ancestry".into(),
     };
     if !result.evolution.origin.is_exact() || !result.evolution.unresolved.is_empty() {
-        return Err(invalid());
+        return Err(incomplete());
     }
     let mut parents = BTreeMap::<usize, BTreeSet<usize>>::new();
     for map in [&result.evolution.modified, &result.evolution.generated] {
@@ -167,7 +168,7 @@ pub(crate) fn boundary_outputs(
         let origins = parents
             .get(&face.index())
             .filter(|set| !set.is_empty())
-            .ok_or_else(invalid)?;
+            .ok_or_else(incomplete)?;
         for key in face_edges(topo, face)?
             .into_iter()
             .map(|edge| EntityKey::edge(edge.index()))

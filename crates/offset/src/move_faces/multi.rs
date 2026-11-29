@@ -387,6 +387,7 @@ pub(super) fn validate_edge_directions<V: std::ops::Deref<Target = [FaceId]>>(
                 .or_else(|| faces.first())
                 .copied();
             return Err(OffsetError::TopologyChange {
+                kind: crate::RefusalKind::Limit,
                 face,
                 edge: Some(source_edge),
                 reason: format!(

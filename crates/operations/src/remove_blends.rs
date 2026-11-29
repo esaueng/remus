@@ -80,6 +80,7 @@ fn invalid(reason: impl Into<String>) -> OperationsError {
 
 fn reconstruction(reason: impl Into<String>) -> OperationsError {
     ResizeBlendError::ReconstructionFailed {
+        kind: crate::RefusalKind::Unproven,
         reason: reason.into(),
     }
     .into()

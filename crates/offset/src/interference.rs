@@ -82,6 +82,17 @@ pub enum ShellInterferenceKind {
 }
 
 impl ShellInterferenceKind {
+    /// Evidence behind this interference finding.
+    #[must_use]
+    pub const fn refusal_kind(self) -> crate::RefusalKind {
+        match self {
+            Self::CavityCollapse | Self::CavityCavity | Self::CavityOuter => {
+                crate::RefusalKind::Limit
+            }
+            Self::SeparationUnproven => crate::RefusalKind::Unproven,
+        }
+    }
+
     /// Stable lowercase snake-case code of this kind.
     #[must_use]
     pub const fn code(self) -> &'static str {

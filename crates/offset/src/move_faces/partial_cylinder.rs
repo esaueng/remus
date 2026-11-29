@@ -32,17 +32,23 @@ use remus_topology::{
 
 use crate::{OffsetError, UnsupportedMoveCause};
 
-fn unsupported(face: FaceId, reason: &str) -> OffsetError {
+fn unsupported(face: FaceId, cause: UnsupportedMoveCause, reason: &str) -> OffsetError {
     OffsetError::UnsupportedMoveFace {
         face,
         surface_type: "cylinder",
-        cause: UnsupportedMoveCause::Unclassified,
+        cause,
         reason: reason.into(),
     }
 }
 
-fn contact(face: Option<FaceId>, edge: Option<EdgeId>, reason: &str) -> OffsetError {
+fn contact(
+    kind: crate::RefusalKind,
+    face: Option<FaceId>,
+    edge: Option<EdgeId>,
+    reason: &str,
+) -> OffsetError {
     OffsetError::TopologyChange {
+        kind,
         face,
         edge,
         reason: reason.into(),
@@ -273,6 +279,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
     let FaceSurface::Cylinder(source) = face.surface() else {
         return Err(unsupported(
             selected,
+            UnsupportedMoveCause::WallSourceSurface,
             "partial-wall source is not cylindrical",
         ));
     };
@@ -308,6 +315,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
                     if (end - start).cross(axis).length() > tolerance.linear {
                         return Err(unsupported(
                             selected,
+                            UnsupportedMoveCause::WallSideCurve,
                             "partial-wall side edges must be axial lines",
                         ));
                     }
@@ -322,6 +330,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
                     {
                         return Err(unsupported(
                             selected,
+                            UnsupportedMoveCause::PartialWallRimAlignment,
                             "partial-wall rims must be coaxial circles on the wall",
                         ));
                     }
@@ -333,6 +342,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
                 | EdgeCurve::Parabola(_) => {
                     return Err(unsupported(
                         selected,
+                        UnsupportedMoveCause::WallBoundaryCurve,
                         "partial-wall boundaries must be lines and circles",
                     ));
                 }
@@ -345,9 +355,13 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
             wall_edges.insert(edge_id.index());
             wall_vertices.insert(edge.start().index());
             wall_vertices.insert(edge.end().index());
-            let adjacent = edge_faces
-                .get(&edge_id.index())
-                .ok_or_else(|| unsupported(selected, "partial-wall edge has no adjacency"))?;
+            let adjacent = edge_faces.get(&edge_id.index()).ok_or_else(|| {
+                unsupported(
+                    selected,
+                    UnsupportedMoveCause::WallEdgeAdjacency,
+                    "partial-wall edge has no adjacency",
+                )
+            })?;
             for &neighbor in adjacent.iter() {
                 if neighbor != selected {
                     let entry = neighbors
@@ -368,11 +382,16 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
         }
     }
     if !w_lo.is_finite() || !w_hi.is_finite() || w_hi - w_lo <= tolerance.linear {
-        return Err(unsupported(selected, "partial-wall has no axial span"));
+        return Err(unsupported(
+            selected,
+            UnsupportedMoveCause::WallAxialSpan,
+            "partial-wall has no axial span",
+        ));
     }
     if neighbors.is_empty() {
         return Err(unsupported(
             selected,
+            UnsupportedMoveCause::WallSupportCount,
             "partial-wall has no supporting faces",
         ));
     }
@@ -388,6 +407,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
         let FaceSurface::Plane { normal, d } = topo.face(neighbor)?.surface() else {
             return Err(unsupported(
                 selected,
+                UnsupportedMoveCause::WallSupportSurface,
                 "partial-wall supports must be planar",
             ));
         };
@@ -401,6 +421,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
         if (along_side && !parallel) || (along_rim && !perpendicular) {
             return Err(unsupported(
                 selected,
+                UnsupportedMoveCause::WallSupportAlignment,
                 "partial-wall sides must lie on planes parallel to its axis and rims on planes perpendicular to it",
             ));
         }
@@ -409,11 +430,17 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
             if axis_offset + margin >= source.radius() {
                 return Err(unsupported(
                     selected,
+                    UnsupportedMoveCause::PartialWallSideTangency,
                     "partial-wall side plane does not cut the wall clear of tangency",
                 ));
             }
             if axis_offset + margin >= replacement.radius() {
                 return Err(contact(
+                    if axis_offset >= replacement.radius() {
+                        crate::RefusalKind::Limit
+                    } else {
+                        crate::RefusalKind::Unproven
+                    },
                     Some(neighbor),
                     None,
                     "resized partial wall no longer cuts its side plane",
@@ -453,6 +480,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
             if slide <= tolerance.linear {
                 return Err(unsupported(
                     selected,
+                    UnsupportedMoveCause::PartialWallSideTangency,
                     "partial-wall side plane does not cut the wall clear of tangency",
                 ));
             }
@@ -483,6 +511,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
                 && segment_distance(first.0, first.1, second.0, second.1) <= tolerance.linear
             {
                 return Err(contact(
+                    crate::RefusalKind::Unproven,
                     Some(first.5),
                     None,
                     "partial-wall sides off the axis would cross as they slide",
@@ -501,9 +530,14 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
         if wall_edges.contains(&edge_index) {
             continue;
         }
-        let edge_id = topo
-            .edge_id_from_index(edge_index)
-            .ok_or_else(|| contact(Some(selected), None, "source edge is unavailable"))?;
+        let edge_id = topo.edge_id_from_index(edge_index).ok_or_else(|| {
+            contact(
+                crate::RefusalKind::InvalidInput,
+                Some(selected),
+                None,
+                "source edge is unavailable",
+            )
+        })?;
         let edge = topo.edge(edge_id)?;
         let start_on_wall = wall_vertices.contains(&edge.start().index());
         let end_on_wall = wall_vertices.contains(&edge.end().index());
@@ -549,6 +583,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
                 && frame.radius(far) > radius_hi + linear;
             if !guides {
                 return Err(contact(
+                    crate::RefusalKind::Unproven,
                     faces.first().copied(),
                     Some(edge_id),
                     "partial-wall vertex does not slide along an outward edge that clears the sweep",
@@ -558,6 +593,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
         }
         let Some(bounds) = bounds else {
             return Err(contact(
+                crate::RefusalKind::Unsupported,
                 faces.first().copied(),
                 Some(edge_id),
                 "partial-wall clearance requires line and circle edges",
@@ -565,6 +601,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
         };
         if slab(&bounds) {
             return Err(contact(
+                crate::RefusalKind::Unproven,
                 faces.first().copied(),
                 Some(edge_id),
                 "partial-wall sweep may contact a source edge",
@@ -581,6 +618,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
         }
         let FaceSurface::Plane { normal, .. } = topo.face(other)?.surface() else {
             return Err(contact(
+                crate::RefusalKind::Unsupported,
                 Some(other),
                 None,
                 "partial-wall clearance currently requires planar nonadjacent faces",
@@ -589,6 +627,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
         bounds.cover_planar_face(normal.normalize()?, axis);
         if !bounds.is_finite() || slab(&bounds) {
             return Err(contact(
+                crate::RefusalKind::Unproven,
                 Some(other),
                 None,
                 "partial-wall sweep may contact a nonadjacent source face",

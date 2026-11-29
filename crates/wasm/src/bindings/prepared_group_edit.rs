@@ -112,7 +112,7 @@ impl RemusKernel {
     ) -> Result<u32, JsError> {
         validate_finite(value, "value")?;
         self.preview_prepared_group_edit_impl(prepared, value)
-            .map_err(|error| JsError::new(&error))
+            .map_err(|error| JsError::new(error.message()))
     }
 
     /// Keep a prepared group edit at `value`: returns what `resizeBlend` or
@@ -130,7 +130,7 @@ impl RemusKernel {
     ) -> Result<u32, JsError> {
         validate_finite(value, "value")?;
         self.commit_prepared_group_edit_impl(prepared, value)
-            .map_err(|error| JsError::new(&error))
+            .map_err(|error| JsError::new(error.message()))
     }
 
     /// Keep a prepared group edit at `value` with its evolution entry: the
@@ -164,6 +164,11 @@ impl RemusKernel {
 /// `"{code}: {message}"`, as `resizeBlend` reports its refusals.
 fn coded(error: &OperationsError) -> String {
     format!("{}: {error}", resize_blend_failure_code(error))
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn coded_refusal(error: OperationsError) -> StructuredWasmError {
+    StructuredWasmError::operation_failed(coded(&error)).with_refusal_kind(error.refusal_kind())
 }
 
 /// Natively testable bodies of the bindings above. Refusals are the
@@ -207,20 +212,28 @@ impl RemusKernel {
         &mut self,
         prepared: u32,
         value: f64,
-    ) -> Result<u32, String> {
-        self.with_prepared_group_edit(prepared, |topo, edit| edit.preview(topo, value))?
+    ) -> Result<u32, StructuredWasmError> {
+        self.with_prepared_group_edit(prepared, |topo, edit| edit.preview(topo, value))
+            .map_err(|reason| {
+                StructuredWasmError::operation_failed(reason)
+                    .with_refusal_kind(remus_operations::RefusalKind::InvalidInput)
+            })?
             .map(solid_id_to_u32)
-            .map_err(|error| coded(&error))
+            .map_err(coded_refusal)
     }
 
     pub(crate) fn commit_prepared_group_edit_impl(
         &mut self,
         prepared: u32,
         value: f64,
-    ) -> Result<u32, String> {
-        self.with_prepared_group_edit(prepared, |topo, edit| edit.commit(topo, value))?
+    ) -> Result<u32, StructuredWasmError> {
+        self.with_prepared_group_edit(prepared, |topo, edit| edit.commit(topo, value))
+            .map_err(|reason| {
+                StructuredWasmError::operation_failed(reason)
+                    .with_refusal_kind(remus_operations::RefusalKind::InvalidInput)
+            })?
             .map(solid_id_to_u32)
-            .map_err(|error| coded(&error))
+            .map_err(coded_refusal)
     }
 
     pub(crate) fn commit_prepared_group_edit_journaled_json(
@@ -235,7 +248,7 @@ impl RemusKernel {
                 )
             })
             .map_err(|reason| StructuredWasmError::from(WasmError::InvalidInput { reason }))?
-            .map_err(StructuredWasmError::from)?;
+            .map_err(StructuredWasmError::from_edit)?;
         Ok(serde_json::json!({
             "solid": solid_id_to_u32(result.solid),
             "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),

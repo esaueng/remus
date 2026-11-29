@@ -1639,8 +1639,9 @@ struct Draft {
     deviation: f64,
 }
 
-fn no_sharp(face: FaceId, reason: impl Into<String>) -> OperationsError {
+fn no_sharp(kind: crate::RefusalKind, face: FaceId, reason: impl Into<String>) -> OperationsError {
     BlendClusterError::NoSharpForm {
+        kind,
         face: face.index(),
         reason: reason.into(),
     }
@@ -1822,7 +1823,11 @@ fn assemble(
         for face in &group {
             let fact = &facts[face];
             if fact.convex != draft.convex {
-                return Err(no_sharp(*face, "faces of one band round opposite sides"));
+                return Err(no_sharp(
+                    crate::RefusalKind::Unproven,
+                    *face,
+                    "faces of one band round opposite sides",
+                ));
             }
             draft.deviation = draft.deviation.max(fact.deviation);
             for link in &fact.links {
@@ -1924,6 +1929,7 @@ fn assemble(
             0 | 1 => continue,
             count => {
                 return Err(no_sharp(
+                    crate::RefusalKind::Unsupported,
                     face,
                     format!("the band rolls on {count} non-blend supports"),
                 ));
@@ -1933,6 +1939,7 @@ fn assemble(
         let carrier = |support: FaceId| -> Result<Carrier, OperationsError> {
             Carrier::of(topo.face(support)?.surface()).ok_or_else(|| {
                 no_sharp(
+                    crate::RefusalKind::Unsupported,
                     face,
                     format!("support {} has no closed-form carrier", support.index()),
                 )
@@ -1940,11 +1947,15 @@ fn assemble(
         };
         let (first, second) = (carrier(pair[0])?, carrier(pair[1])?);
         let reference = band_reference(recognizer, &draft.faces, &facts)?;
-        let section =
-            sharp::section(first, second, reference).map_err(|reason| no_sharp(face, reason))?;
-        let midpoint = section
-            .project(reference)
-            .ok_or_else(|| no_sharp(face, "the band lies on its section's axis"))?;
+        let section = sharp::section(first, second, reference)
+            .map_err(|reason| no_sharp(crate::RefusalKind::Unproven, face, reason))?;
+        let midpoint = section.project(reference).ok_or_else(|| {
+            no_sharp(
+                crate::RefusalKind::Unproven,
+                face,
+                "the band lies on its section's axis",
+            )
+        })?;
         // Ends: every neighbour that is not one of the two roots names the
         // third face(s) the sharp edge runs into.
         let mut ends: Vec<(Point3, Option<usize>, BTreeSet<FaceId>)> = Vec::new();
@@ -1972,13 +1983,14 @@ fn assemble(
             let near = shared_reference(recognizer, &draft.faces, *neighbour)?;
             for third in thirds {
                 let third_carrier = carrier(third)?;
-                let points =
-                    sharp::meet(section, third_carrier).map_err(|reason| no_sharp(face, reason))?;
+                let points = sharp::meet(section, third_carrier)
+                    .map_err(|reason| no_sharp(crate::RefusalKind::Unproven, face, reason))?;
                 let Some(point) = points
                     .into_iter()
                     .min_by(|a, b| (*a - near).length().total_cmp(&(*b - near).length()))
                 else {
                     return Err(no_sharp(
+                        crate::RefusalKind::Unproven,
                         face,
                         format!("its sharp edge misses face {}", third.index()),
                     ));
@@ -1996,6 +2008,7 @@ fn assemble(
                 match corner_vertex.get(corner) {
                     Some(existing) if *existing != vertex => {
                         return Err(no_sharp(
+                            crate::RefusalKind::Unproven,
                             drafts[*corner].faces[0],
                             "the corner collapses to two different sharp vertices",
                         ));
@@ -2014,8 +2027,13 @@ fn assemble(
             ([a, b], Section::Line { .. }) => *a + (*b - *a) * 0.5,
             ([a, b], Section::Circle { .. }) => {
                 let samples = band_samples(recognizer, &draft.faces, &facts)?;
-                arc_midpoint(section, *a, *b, &samples)
-                    .ok_or_else(|| no_sharp(face, "its sharp arc's ends coincide"))?
+                arc_midpoint(section, *a, *b, &samples).ok_or_else(|| {
+                    no_sharp(
+                        crate::RefusalKind::Unproven,
+                        face,
+                        "its sharp arc's ends coincide",
+                    )
+                })?
             }
             _ => midpoint,
         };
@@ -2024,6 +2042,7 @@ fn assemble(
             ([], Section::Circle { .. }) => None,
             (found, _) => {
                 return Err(no_sharp(
+                    crate::RefusalKind::Unproven,
                     face,
                     format!("its sharp edge has {} predicted ends", found.len()),
                 ));
@@ -2058,6 +2077,7 @@ fn assemble(
         }
         let Some(&vertex) = corner_vertex.get(&index) else {
             return Err(no_sharp(
+                crate::RefusalKind::Unproven,
                 draft.faces[0],
                 "no band ends at the corner, so its sharp vertex is unknown",
             ));
@@ -2066,12 +2086,14 @@ fn assemble(
         for support in expanded(index) {
             let Some(carrier) = Carrier::of(topo.face(support)?.surface()) else {
                 return Err(no_sharp(
+                    crate::RefusalKind::Unsupported,
                     draft.faces[0],
                     format!("support {} has no closed-form carrier", support.index()),
                 ));
             };
             if carrier.distance(point) > 1e-6 * draft.form.radius().max(1.0) {
                 return Err(no_sharp(
+                    crate::RefusalKind::Unproven,
                     draft.faces[0],
                     format!(
                         "the corner's sharp vertex is off its support {}",
@@ -2125,6 +2147,7 @@ fn assemble(
                 .any(|section| (section.radius - canal.radius).abs() > 1e-6 * canal.radius)
         {
             return Err(no_sharp(
+                crate::RefusalKind::Unsupported,
                 drafts[*index].faces[0],
                 "a band whose ball radius varies has no one radius to re-fillet at",
             ));
@@ -2212,7 +2235,11 @@ fn band_reference(
             return Ok(points[points.len() / 2]);
         }
     }
-    Err(no_sharp(faces[0], "the band has no contact edge"))
+    Err(no_sharp(
+        crate::RefusalKind::Unproven,
+        faces[0],
+        "the band has no contact edge",
+    ))
 }
 
 /// Samples of every contact edge of a band.
@@ -2284,6 +2311,7 @@ fn shared_reference(
         }
     }
     Err(no_sharp(
+        crate::RefusalKind::Unproven,
         faces[0],
         "the member shares no edge with its neighbour",
     ))

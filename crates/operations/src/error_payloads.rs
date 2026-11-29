@@ -5,6 +5,7 @@
 //! `heal::HealingReport`, `resize_blend::ResizeBlendError`,
 //! `blend_cluster::BlendClusterError`, `push_pull::AmbiguousRimBand`.
 
+use crate::RefusalKind;
 use remus_topology::edge::EdgeId;
 use remus_topology::face::FaceId;
 
@@ -169,18 +170,35 @@ pub enum ResizeBlendError {
     /// The requested radius cannot fit on the recovered sharp feature.
     #[error("radius {radius} mm does not fit on the recovered sharp feature")]
     RadiusTooLarge {
+        /// Whether support exhaustion was measured or inferred from a failed trim.
+        kind: RefusalKind,
         /// Requested radius.
         radius: f64,
     },
     /// Exact topology analysis or reconstruction could not produce one answer.
     #[error("exact reconstruction refused: {reason}")]
     ReconstructionFailed {
+        /// Whether a construction is missing or its result could not be certified.
+        kind: RefusalKind,
         /// Refusal detail.
         reason: String,
     },
 }
 
 impl ResizeBlendError {
+    /// Evidence behind this refusal.
+    #[must_use]
+    pub const fn refusal_kind(&self) -> RefusalKind {
+        match self {
+            Self::InvalidInput { .. } | Self::RadiusMismatch { .. } => RefusalKind::InvalidInput,
+            Self::BandNotAnalytic { .. }
+            | Self::BandTouchesFreeform
+            | Self::UnsupportedSupportPair { .. } => RefusalKind::Unsupported,
+            Self::RadiusTooLarge { kind, .. } => *kind,
+            Self::ReconstructionFailed { kind, .. } => *kind,
+        }
+    }
+
     /// Stable code used across the WASM boundary.
     #[must_use]
     pub const fn code(&self) -> &'static str {
@@ -235,12 +253,14 @@ fn diameter_refusal_message(diameter: f64, cause: DiameterRefusalCause, reason: 
 pub enum BlendClusterError {
     /// A cylindrical support cannot reach this diameter while retaining its blends.
     ///
-    /// Only [`DiameterRefusalCause::WallMeetsFace`] is a statement about the
-    /// size. A [`DiameterRefusalCause::GroupReblendFailed`] refusal says the
+    /// [`DiameterRefusalCause::WallMeetsFace`] identifies the sharp-wall step.
+    /// A [`DiameterRefusalCause::GroupReblendFailed`] refusal says the
     /// group did not re-fillet on the resized body, which can hold at every
     /// diameter, so its message does not advise a smaller one.
     #[error("{}", diameter_refusal_message(*diameter, *cause, reason))]
     DiameterUnbuildable {
+        /// Evidence from the sharp-wall or group-reblend attempt.
+        kind: RefusalKind,
         /// Requested diameter, in model units.
         diameter: f64,
         /// Sharp-wall or re-fillet refusal.
@@ -272,6 +292,8 @@ pub enum BlendClusterError {
     /// A recognized member's sharp edge or vertex has no closed form here.
     #[error("blend member face {face} has no closed-form sharp feature: {reason}")]
     NoSharpForm {
+        /// Whether a sharp carrier is outside scope or could not be established.
+        kind: RefusalKind,
         /// Arena index of one face of the member.
         face: usize,
         /// Refusal detail.
@@ -339,12 +361,35 @@ pub enum BlendClusterError {
     /// answers it.
     #[error("no blend-group edit can be prepared here: {reason}")]
     NotPrepared {
+        /// Evidence available at the preparation refusal.
+        kind: RefusalKind,
         /// Refusal detail.
         reason: String,
     },
 }
 
 impl BlendClusterError {
+    /// Evidence behind this refusal.
+    #[must_use]
+    pub const fn refusal_kind(&self) -> RefusalKind {
+        match self {
+            Self::DiameterUnbuildable { kind, .. }
+            | Self::NotPrepared { kind, .. }
+            | Self::NoSharpForm { kind, .. } => *kind,
+            Self::InvalidSeed { .. }
+            | Self::InvalidRemoval { .. }
+            | Self::InvalidReblend { .. } => RefusalKind::InvalidInput,
+            Self::NoDependentBlends { .. } | Self::UnsupportedSupport { .. } => {
+                RefusalKind::Unsupported
+            }
+            Self::DependentMembers { .. } => RefusalKind::Limit,
+            Self::UnrecognizedMember { .. }
+            | Self::AmbiguousSharp { .. }
+            | Self::SharpRebuildFailed { .. }
+            | Self::ReblendFailed { .. } => RefusalKind::Unproven,
+        }
+    }
+
     /// Stable code used across the WASM boundary.
     #[must_use]
     pub const fn code(&self) -> &'static str {

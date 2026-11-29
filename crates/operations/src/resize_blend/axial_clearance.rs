@@ -17,6 +17,7 @@ pub(super) struct AxialBlendClearance {
     moving: FaceId,
     fixed: FaceId,
     gap: f64,
+    gap_is_exact: bool,
     /// Whether the fixed blend's contact is the carrier's full circle.
     fixed_is_full: bool,
 }
@@ -43,6 +44,11 @@ impl AxialBlendClearance {
     pub(super) fn check(&self, distance: f64) -> Result<(), OperationsError> {
         if self.reached(distance) {
             return Err(remus_offset::OffsetError::TopologyChange {
+                kind: if self.gap_is_exact && distance.abs() >= self.gap.abs() {
+                    crate::RefusalKind::Limit
+                } else {
+                    crate::RefusalKind::Unproven
+                },
                 face: Some(self.moving),
                 edge: None,
                 reason: format!(
@@ -206,7 +212,8 @@ pub(super) fn axial_blend_clearances(
             };
             let fixed = distinct_neighbour(adjacency, edge, carrier);
             for spring in &full {
-                match level_limit(spring, fixed, low, high) {
+                let gap_is_exact = matches!(data.curve(), EdgeCurve::Line);
+                match level_limit(spring, fixed, low, high, gap_is_exact) {
                     Some(limit) => limits.push(limit),
                     None => proven = false,
                 }
@@ -381,7 +388,13 @@ pub(super) fn separated_boundary_travel(
 
 /// The bound a fixed edge spanning `[low, high]` puts on a full spring, or
 /// `None` when the edge straddles the spring's level.
-fn level_limit(spring: &Spring, fixed: FaceId, low: f64, high: f64) -> Option<AxialBlendClearance> {
+fn level_limit(
+    spring: &Spring,
+    fixed: FaceId,
+    low: f64,
+    high: f64,
+    gap_is_exact: bool,
+) -> Option<AxialBlendClearance> {
     let linear = Tolerance::new().linear;
     let gap = if high < spring.level - linear {
         high - spring.level
@@ -394,6 +407,7 @@ fn level_limit(spring: &Spring, fixed: FaceId, low: f64, high: f64) -> Option<Ax
         moving: spring.face,
         fixed,
         gap,
+        gap_is_exact,
         fixed_is_full: false,
     })
 }
@@ -416,6 +430,7 @@ fn pair_limits(moving: &[Spring], fixed: &[Spring]) -> Vec<AxialBlendClearance> 
                     moving: from.face,
                     fixed: to.face,
                     gap: to.level - from.level,
+                    gap_is_exact: true,
                     fixed_is_full: to.full,
                 });
             }
@@ -567,19 +582,19 @@ mod tests {
         let (rim, patch) = faces();
         let full = spring(rim, 35.0, true);
         // A corner-patch contact reaching z=28 below the rim.
-        let below = level_limit(&full, patch, 20.0, 28.0).unwrap();
+        let below = level_limit(&full, patch, 20.0, 28.0, true).unwrap();
         assert_eq!(below.fixed(), patch);
         assert!(!below.fixed_is_full_rim());
         assert!(!below.reached(-6.9));
         assert!(below.reached(-7.0));
         assert!(!below.reached(25.2));
         // An edge above the rim bounds an upward move instead.
-        let above = level_limit(&full, patch, 40.0, 41.0).unwrap();
+        let above = level_limit(&full, patch, 40.0, 41.0, true).unwrap();
         assert!(above.reached(5.0));
         assert!(!above.reached(-30.0));
         // An edge straddling the rim's level cannot be bounded.
-        assert!(level_limit(&full, patch, 30.0, 35.0).is_none());
-        assert!(level_limit(&full, patch, 35.0, 36.0).is_none());
+        assert!(level_limit(&full, patch, 30.0, 35.0, true).is_none());
+        assert!(level_limit(&full, patch, 35.0, 36.0, true).is_none());
     }
 
     #[test]

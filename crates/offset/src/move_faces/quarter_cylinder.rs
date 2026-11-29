@@ -11,11 +11,11 @@ use remus_topology::{
 
 use crate::{OffsetError, UnsupportedMoveCause};
 
-fn unsupported(face: FaceId, reason: &str) -> OffsetError {
+fn unsupported(face: FaceId, cause: UnsupportedMoveCause, reason: &str) -> OffsetError {
     OffsetError::UnsupportedMoveFace {
         face,
         surface_type: "cylinder",
-        cause: UnsupportedMoveCause::Unclassified,
+        cause,
         reason: reason.into(),
     }
 }
@@ -31,6 +31,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
     let FaceSurface::Cylinder(source) = face.surface() else {
         return Err(unsupported(
             selected,
+            UnsupportedMoveCause::WallSourceSurface,
             "quarter-wall source is not cylindrical",
         ));
     };
@@ -38,6 +39,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
     if !face.inner_wires().is_empty() || wire.edges().len() != 4 {
         return Err(unsupported(
             selected,
+            UnsupportedMoveCause::QuarterWallBoundaryLayout,
             "quarter-wall replacement requires two circular rims and two axial sides",
         ));
     }
@@ -52,6 +54,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
                 let Some((lo, hi)) = edge.trim() else {
                     return Err(unsupported(
                         selected,
+                        UnsupportedMoveCause::QuarterWallRimTrim,
                         "quarter-wall rims require authoritative trims",
                     ));
                 };
@@ -64,13 +67,18 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
                 {
                     return Err(unsupported(
                         selected,
+                        UnsupportedMoveCause::QuarterWallRimShape,
                         "quarter-wall rims must be coaxial quarter circles",
                     ));
                 }
                 let radial = circle.evaluate(f64::midpoint(lo, hi)) - circle.center();
                 if let Some(previous) = middle {
                     if (radial - previous).length() > tolerance.linear {
-                        return Err(unsupported(selected, "quarter-wall rim sectors disagree"));
+                        return Err(unsupported(
+                            selected,
+                            UnsupportedMoveCause::QuarterWallRimSector,
+                            "quarter-wall rim sectors disagree",
+                        ));
                     }
                 } else {
                     middle = Some(radial);
@@ -83,6 +91,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
                 if direction.cross(source.axis()).length() > tolerance.linear {
                     return Err(unsupported(
                         selected,
+                        UnsupportedMoveCause::WallSideCurve,
                         "quarter-wall side edges must be axial",
                     ));
                 }
@@ -90,13 +99,18 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
             _ => {
                 return Err(unsupported(
                     selected,
+                    UnsupportedMoveCause::WallBoundaryCurve,
                     "quarter-wall boundaries must be lines and circles",
                 ));
             }
         }
-        let adjacent = edge_faces
-            .get(&edge_id.index())
-            .ok_or_else(|| unsupported(selected, "quarter-wall edge has no adjacency"))?;
+        let adjacent = edge_faces.get(&edge_id.index()).ok_or_else(|| {
+            unsupported(
+                selected,
+                UnsupportedMoveCause::WallEdgeAdjacency,
+                "quarter-wall edge has no adjacency",
+            )
+        })?;
         for &neighbor in adjacent.iter() {
             if neighbor != selected {
                 neighbors.insert(neighbor.index(), neighbor);
@@ -104,17 +118,26 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
         }
     }
     let Some(middle) = middle else {
-        return Err(unsupported(selected, "quarter-wall has no circular rims"));
+        return Err(unsupported(
+            selected,
+            UnsupportedMoveCause::QuarterWallRimShape,
+            "quarter-wall has no circular rims",
+        ));
     };
     if levels.len() != 2 || neighbors.len() != 4 {
         return Err(unsupported(
             selected,
+            UnsupportedMoveCause::WallSupportCount,
             "quarter-wall requires four distinct planar supports",
         ));
     }
     levels.compact_sort_by(f64::total_cmp);
     if levels[1] - levels[0] <= tolerance.linear {
-        return Err(unsupported(selected, "quarter-wall has no axial span"));
+        return Err(unsupported(
+            selected,
+            UnsupportedMoveCause::WallAxialSpan,
+            "quarter-wall has no axial span",
+        ));
     }
     let mut radial_normals: Vec<Vec3> = Vec::new();
     let mut caps = Vec::new();
@@ -122,6 +145,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
         let FaceSurface::Plane { normal, d } = topo.face(neighbor)?.surface() else {
             return Err(unsupported(
                 selected,
+                UnsupportedMoveCause::WallSupportSurface,
                 "quarter-wall supports must be planar",
             ));
         };
@@ -139,6 +163,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
         } else {
             return Err(unsupported(
                 selected,
+                UnsupportedMoveCause::WallSupportAlignment,
                 "quarter-wall sides must be radial planes and caps must be perpendicular to its axis",
             ));
         }
@@ -152,6 +177,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
     {
         return Err(unsupported(
             selected,
+            UnsupportedMoveCause::QuarterWallSupportLayout,
             "quarter-wall supports do not bound one quarter-sector prism",
         ));
     }
@@ -172,6 +198,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
         if !matches!(data.surface(), FaceSurface::Plane { .. }) {
             return Err(unsupported(
                 selected,
+                UnsupportedMoveCause::QuarterWallObstacleSurface,
                 "quarter-wall clearance currently requires planar nonadjacent faces",
             ));
         }
@@ -184,6 +211,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
                 if !matches!(edge.curve(), EdgeCurve::Line) {
                     return Err(unsupported(
                         selected,
+                        UnsupportedMoveCause::QuarterWallObstacleBoundary,
                         "quarter-wall clearance requires straight boundaries on nonadjacent planar faces",
                     ));
                 }
@@ -197,6 +225,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
                     if coordinates.iter().any(|value| !value.is_finite()) {
                         return Err(unsupported(
                             selected,
+                            UnsupportedMoveCause::QuarterWallObstacleCoordinates,
                             "quarter-wall clearance requires finite geometry",
                         ));
                     }
@@ -210,6 +239,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
         if lo.iter().chain(hi.iter()).any(|value| !value.is_finite()) {
             return Err(unsupported(
                 selected,
+                UnsupportedMoveCause::QuarterWallObstacleBoundary,
                 "quarter-wall clearance requires nonempty face boundaries",
             ));
         }
@@ -226,6 +256,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
         // so clearance covers face interiors as well as their boundary edges.
         if nearest <= radius_max + tolerance.linear && farthest >= radius_min - tolerance.linear {
             return Err(OffsetError::TopologyChange {
+                kind: crate::RefusalKind::Unproven,
                 face: Some(other),
                 edge: None,
                 reason: "quarter-wall sweep may contact a nonadjacent source face".into(),
