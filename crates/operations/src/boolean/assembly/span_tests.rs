@@ -1,0 +1,111 @@
+//! Closed-form cases for the cylindrical boundary span reading: what the
+//! tolerance allowances admit, and what they must not.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use remus_math::curves::Circle3D;
+use remus_math::surfaces::CylindricalSurface;
+use remus_math::tolerance::Tolerance;
+use remus_math::vec::{Point3, Vec3};
+use remus_topology::edge::EdgeCurve;
+
+use super::{BoundaryCurveOverride, cylindrical_boundary_spans, stated_override_spans};
+
+fn z_cylinder(radius: f64) -> CylindricalSurface {
+    CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), radius).unwrap()
+}
+
+/// A round's quarter wall whose trimmed contact sits 2.2e-7 off its circle
+/// (inside the placing tolerance): its long sides are rulings and the loop
+/// closes. Measured on a block face moved 20 mm into a boss (#2018).
+#[test]
+fn a_contact_a_few_tolerances_off_its_circle_still_closes() {
+    let cylinder = CylindricalSurface::new(
+        Point3::new(0.0, -18.0, 20.5),
+        Vec3::new(-1.0, 0.0, 0.0),
+        2.0,
+    )
+    .unwrap();
+    let verts = [
+        Point3::new(61.0, -18.0, 22.5),
+        Point3::new(16.620_770_376_426_05, -17.999_999_780_392_17, 22.5),
+        Point3::new(16.620_770_376_426_05, -20.0, 20.5),
+        Point3::new(61.0, -20.0, 20.5),
+    ];
+    let spans = cylindrical_boundary_spans(&cylinder, &verts, &[], Tolerance::new()).unwrap();
+    assert!(spans[0].is_none() && spans[2].is_none(), "{spans:?}");
+}
+
+/// On a cylinder a few tolerances thick, a step that crosses a sixth of a
+/// turn is a diagonal, however short its chord: it is not read as a ruling.
+#[test]
+fn a_thin_cylinder_reads_no_diagonal_as_a_ruling() {
+    let cylinder = z_cylinder(1e-6);
+    let degrees = f64::to_radians;
+    let verts = [
+        cylinder.evaluate(degrees(0.0), 0.0),
+        cylinder.evaluate(degrees(60.0), 0.0),
+        cylinder.evaluate(degrees(150.0), 0.01),
+        cylinder.evaluate(degrees(90.0), 0.01),
+    ];
+    assert!(cylindrical_boundary_spans(&cylinder, &verts, &[], Tolerance::new()).is_err());
+}
+
+/// On a cylinder thinner than the tolerance allowance, a loop a whole turn
+/// open is not closed, whichever vertex it starts from.
+#[test]
+fn a_thin_cylinder_admits_no_open_turn() {
+    let cylinder = z_cylinder(2e-7);
+    let degrees = f64::to_radians;
+    let loop_from = |start: usize| {
+        let points = [
+            (270.0, 0.01),
+            (0.0, 0.01),
+            (0.0, 0.0),
+            (135.0, 0.0),
+            (270.0, 0.0),
+        ];
+        (0..points.len())
+            .map(|k| {
+                let (u, v) = points[(start + k) % points.len()];
+                cylinder.evaluate(degrees(u), v)
+            })
+            .collect::<Vec<_>>()
+    };
+    for start in 0..5 {
+        assert!(
+            cylindrical_boundary_spans(&cylinder, &loop_from(start), &[], Tolerance::new())
+                .is_err(),
+            "start {start}"
+        );
+    }
+}
+
+/// A circle through a step's endpoints that is not a rim of the cylinder
+/// (off its axis, at another radius) runs off the wall between them and
+/// states no span on it.
+#[test]
+fn an_off_axis_circle_states_no_span() {
+    let cylinder = z_cylinder(1.0);
+    let (start, end) = (Point3::new(1.0, 0.0, 0.0), Point3::new(0.0, 1.0, 0.0));
+    let centre = Point3::new(-0.5, -0.5, 0.0);
+    let circle =
+        Circle3D::new(centre, Vec3::new(0.0, 0.0, 1.0), (start - centre).length()).unwrap();
+    let override_arc = BoundaryCurveOverride {
+        start,
+        end,
+        trim: (circle.project(start), circle.project(end)),
+        curve: EdgeCurve::Circle(circle),
+    };
+    let verts = [
+        start,
+        end,
+        Point3::new(0.0, 1.0, 1.0),
+        Point3::new(1.0, 0.0, 1.0),
+    ];
+    let short = [Some(1.0), None, Some(-1.0), None];
+    assert!(
+        stated_override_spans(&cylinder, &verts, &[override_arc], Tolerance::new(), &short)
+            .is_none()
+    );
+}

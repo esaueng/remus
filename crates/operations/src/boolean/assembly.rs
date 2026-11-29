@@ -224,7 +224,9 @@ fn cylindrical_boundary_spans(
         });
         if chord > tol.linear && (v_diff <= tol.linear || has_override) {
             short.push(Some(du));
-        } else if chord <= tol.linear || (chord <= 16.0 * tol.linear && v_diff > 1e3 * chord) {
+        } else if chord <= tol.linear
+            || (chord <= (16.0 * tol.linear).min(1e-3 * cylinder.radius()) && v_diff > 1e3 * chord)
+        {
             // Axial edges have a non-zero v span. Consecutive duplicate
             // vertices also land here and are skipped during wire assembly.
             // A trimmed contact may sit a few linear tolerances round the
@@ -249,7 +251,9 @@ fn cylindrical_boundary_spans(
         // summing to that much, not to zero.
         let closure_band =
             (64.0 * f64::EPSILON * (verts.len() as f64) * total_abs_du.max(std::f64::consts::TAU))
-                .max(16.0 * tol.linear / cylinder.radius());
+                // Never more than a sliver of a turn, however thin the
+                // cylinder: a band that admits a revolution is no closure.
+                .max((16.0 * tol.linear / cylinder.radius()).min(1e-4));
         if total_du.abs() > closure_band {
             return false;
         }
@@ -346,6 +350,16 @@ fn stated_override_spans(
         let turn = circle.normal().dot(axis);
         if turn.abs() < 1.0 - tol.angular {
             continue;
+        }
+        // Only a rim of this cylinder states a span on it: centred on its
+        // axis, at its radius. Any other circle through the same endpoints
+        // runs off the wall between them.
+        let offset = circle.center() - cylinder.origin();
+        let off_axis = (offset - axis * offset.dot(axis)).length();
+        if off_axis > tol.linear * 10.0
+            || (circle.radius() - cylinder.radius()).abs() > tol.linear * 10.0
+        {
+            return None;
         }
         let (t0, t1) = candidate.trim;
         // A span read from a trim that does not reach the override's own
@@ -3679,3 +3693,6 @@ fn pcurve_binormal(
     }
     perp * (1.0 / perp_len)
 }
+
+#[cfg(test)]
+mod span_tests;
