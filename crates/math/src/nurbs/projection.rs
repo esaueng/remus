@@ -352,7 +352,7 @@ pub fn project_point_to_surface(
     tolerance: f64,
 ) -> Result<SurfaceProjection, MathError> {
     let seed = surface.seed_grid().nearest(point);
-    refine_from(surface, point, tolerance, seed, MAX_ITERATIONS)
+    refine_or_descend_from(surface, point, tolerance, seed)
 }
 
 /// The coarse grid [`project_point_to_surface`] searches to find a Newton
@@ -499,13 +499,7 @@ pub fn project_point_to_surface_with_grid(
     tolerance: f64,
     grid: &SurfaceSeedGrid,
 ) -> Result<SurfaceProjection, MathError> {
-    refine_from(
-        surface,
-        point,
-        tolerance,
-        grid.nearest(point),
-        MAX_ITERATIONS,
-    )
+    refine_or_descend_from(surface, point, tolerance, grid.nearest(point))
 }
 
 /// Find the closest point on a NURBS surface to `point`, starting Newton from
@@ -566,6 +560,136 @@ pub fn project_point_to_surface_seeded(
         });
     }
     refine_from(surface, point, tolerance, seed, SEEDED_MAX_ITERATIONS)
+}
+
+/// [`refine_from`] with the full iteration budget, and where plain Newton
+/// fails to converge, [`descend_from`] from the same seed.
+///
+/// Only the failure path changes: a projection plain Newton settles keeps its
+/// result bit for bit.
+fn refine_or_descend_from(
+    surface: &NurbsSurface,
+    point: Point3,
+    tolerance: f64,
+    seed: (f64, f64),
+) -> Result<SurfaceProjection, MathError> {
+    match refine_from(surface, point, tolerance, seed, MAX_ITERATIONS) {
+        Err(MathError::ConvergenceFailure { .. }) => {
+            descend_from(surface, point, tolerance, seed, MAX_ITERATIONS)
+        }
+        settled => settled,
+    }
+}
+
+/// Gauss–Newton from `seed` with a backtracking line search: each step is
+/// halved until it brings the surface strictly closer to `point`.
+///
+/// The undamped iteration of [`surface_newton_refine`] linearises the surface
+/// at its current iterate and takes the whole step. Where the parameter speed
+/// jumps between knot spans — a walked blend band is degree one along its
+/// rail, its stations unevenly spaced — that step, sized by one span's
+/// partial, lands spans past the foot, and the next one lands as far back: a
+/// point lying on the band's rail was read as a cycle of three iterates
+/// 5e-3 to 0.12 away, never converging. Requiring descent makes every
+/// iterate closer than the last, so the walk cannot cycle.
+///
+/// The exits match the undamped iteration's — coincidence, perpendicularity,
+/// a negligible step — plus one: a step that no halving makes descend, which
+/// leaves the iterate at a least distance along its direction (a foot to
+/// rounding, a foot clamped onto the domain's edge, a crease at a knot).
+/// Every exit reports the distance where the iterate is.
+#[allow(clippy::many_single_char_names)]
+fn descend_from(
+    surface: &NurbsSurface,
+    point: Point3,
+    tolerance: f64,
+    seed: (f64, f64),
+    max_iterations: usize,
+) -> Result<SurfaceProjection, MathError> {
+    /// Halvings of a step before it counts as unable to descend.
+    const MAX_HALVINGS: usize = 40;
+    let (u_min, u_max, v_min, v_max) = surface_domain(surface);
+    let (closed_u, closed_v) = (surface.is_periodic_u(), surface.is_periodic_v());
+    let mut u = seed.0.clamp(u_min, u_max);
+    let mut v = seed.1.clamp(v_min, v_max);
+    let mut scratch = DerivativeScratch::new();
+    for _ in 0..max_iterations {
+        let (position, deriv_u, deriv_v) = scratch.point_and_partials_from(surface, u, v);
+        let s_pt = Point3::new(position.x(), position.y(), position.z());
+        let r = s_pt - point;
+        let dist = r.length();
+        let found = SurfaceProjection {
+            u,
+            v,
+            point: s_pt,
+            distance: dist,
+        };
+        if dist < tolerance {
+            return Ok(found);
+        }
+        let du_len = deriv_u.length();
+        let dv_len = deriv_v.length();
+        let dot_du_r = deriv_u.dot(r);
+        let dot_dv_r = deriv_v.dot(r);
+        if du_len > 0.0
+            && dv_len > 0.0
+            && dot_du_r.abs() / (du_len * dist) < tolerance
+            && dot_dv_r.abs() / (dv_len * dist) < tolerance
+        {
+            return Ok(found);
+        }
+        // The undamped iteration's regularised normal equations.
+        let j00 = deriv_u.dot(deriv_u);
+        let j01 = deriv_u.dot(deriv_v);
+        let j11 = deriv_v.dot(deriv_v);
+        let lambda = if j00.fma(j11, -(j01 * j01)).abs() < (j00 + j11).max(1e-30) * 1e-12 {
+            (j00 + j11).max(1e-10) * 1e-4
+        } else {
+            0.0
+        };
+        let (a, c) = (j00 + lambda, j11 + lambda);
+        let det = a.fma(c, -(j01 * j01));
+        if det.is_nan() || det.abs() < 1e-30 {
+            return Err(MathError::ConvergenceFailure {
+                iterations: max_iterations,
+            });
+        }
+        let delta_u = (-dot_du_r).fma(c, dot_dv_r * j01) / det;
+        let delta_v = a.fma(-dot_dv_r, j01 * dot_du_r) / det;
+        let mut scale = 1.0;
+        let mut accepted = None;
+        for _ in 0..MAX_HALVINGS {
+            let u_new = advance_parameter(u, delta_u * scale, u_min, u_max, closed_u);
+            let v_new = advance_parameter(v, delta_v * scale, v_min, v_max, closed_v);
+            let candidate = surface.evaluate(u_new, v_new);
+            if (candidate - point).length() < dist {
+                accepted = Some((u_new, v_new, candidate));
+                break;
+            }
+            scale *= 0.5;
+        }
+        // No halving descends: the iterate is a least distance along the
+        // step's direction to rounding — a foot, a foot clamped onto the
+        // domain's edge, or a crease at a knot — and `distance` is measured
+        // where it is.
+        let Some((u_new, v_new, candidate)) = accepted else {
+            return Ok(found);
+        };
+        let step = (deriv_u * (u_new - u) + deriv_v * (v_new - v)).length();
+        u = u_new;
+        v = v_new;
+        if step < tolerance {
+            return Ok(SurfaceProjection {
+                u,
+                v,
+                point: candidate,
+                distance: (candidate - point).length(),
+            });
+        }
+    }
+    Err(MathError::ConvergenceFailure {
+        iterations: max_iterations,
+    })
 }
 
 /// Newton-refine from `seed` — clamped into the knot domain — and package the
@@ -697,19 +821,7 @@ fn surface_newton_refine(
     tolerance: f64,
     max_iterations: usize,
 ) -> Result<(f64, f64, Point3), MathError> {
-    // On a closed (periodic) direction the domain bound is a seam, not a
-    // boundary: clamping there pins Newton on the wrong side of the seam and
-    // the small-step exit then returns the clamped point as a silent wrong
-    // answer (a near-seam query projects up to half a period off). Wrap the
-    // parameter across the seam instead so the walk reaches the true foot.
-    let advance = |t: f64, delta: f64, lo: f64, hi: f64, closed: bool| {
-        let t_new = t + delta;
-        if closed && hi > lo {
-            lo + (t_new - lo).rem_euclid(hi - lo)
-        } else {
-            t_new.clamp(lo, hi)
-        }
-    };
+    let advance = advance_parameter;
     let mut u = u_init;
     let mut v = v_init;
     let mut scratch = DerivativeScratch::new();
@@ -833,6 +945,22 @@ fn surface_newton_refine(
     Err(MathError::ConvergenceFailure {
         iterations: max_iterations,
     })
+}
+
+/// `t` moved by `delta` within `[lo, hi]`.
+///
+/// On a closed (periodic) direction the domain bound is a seam, not a
+/// boundary: clamping there pins Newton on the wrong side of the seam and
+/// the small-step exit then returns the clamped point as a silent wrong
+/// answer (a near-seam query projects up to half a period off). Wrap the
+/// parameter across the seam instead so the walk reaches the true foot.
+fn advance_parameter(t: f64, delta: f64, lo: f64, hi: f64, closed: bool) -> f64 {
+    let t_new = t + delta;
+    if closed && hi > lo {
+        lo + (t_new - lo).rem_euclid(hi - lo)
+    } else {
+        t_new.clamp(lo, hi)
+    }
 }
 
 /// Largest `|S_t| / |S_s|` at which the partial along `t` counts as
@@ -2125,3 +2253,6 @@ mod surface_newton_scratch_oracle_tests {
         compare(&collapsed);
     }
 }
+
+#[cfg(test)]
+mod descent_tests;
