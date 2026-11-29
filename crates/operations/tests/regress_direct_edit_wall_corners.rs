@@ -656,17 +656,22 @@ fn moving_a_tangent_corner_into_the_boss_is_exact() {
 /// the certificate must read a face whose normal is not exactly across the
 /// axis rather than skip it.
 fn drafted_overhang(topo: &mut Topology) -> (SolidId, FaceId) {
-    let mut solid = OVERHANG_BOSS.build(topo);
-    solid = chamfer_seams(topo, solid, OVERHANG_BOSS, 1.0);
-    let left = block_faces(topo, solid, OVERHANG_BOSS, Side::XMin);
+    drafted(topo, OVERHANG_BOSS, 1.0, 1e-4)
+}
+
+/// `part` with its seams chamfered by `chamfer` and its left face re-limited
+/// to the plane `x = slope · z`, every other face kept.
+fn drafted(topo: &mut Topology, part: Part, chamfer: f64, slope: f64) -> (SolidId, FaceId) {
+    let mut solid = part.build(topo);
+    solid = chamfer_seams(topo, solid, part, chamfer);
+    let left = block_faces(topo, solid, part, Side::XMin);
     assert_eq!(left.len(), 1, "one left face");
     let face = left[0];
-    let slope = 1e-4;
-    let top = OVERHANG_BOSS.top;
+    let top = part.top;
     // Each top vertex slides along the line where its other two faces meet.
     for vertex in remus_topology::explorer::face_vertices(topo, face).unwrap() {
         let point = topo.vertex(vertex).unwrap().point();
-        if (point.z() - top).abs() > 1e-9 {
+        if (point.z() - top).abs() > 1e-9 * top {
             continue;
         }
         let x = slope * top;
@@ -719,6 +724,44 @@ fn a_slightly_drafted_face_moved_until_the_boss_detaches_refuses() {
             &format!("drafted x_min by {distance}"),
         );
     }
+}
+
+/// The chamfered overhang boss scaled by 100 across the axis and only
+/// 0.0001 tall, its left face on the plane `x = 10⁶ · z` (review re-check):
+/// the face's unit normal is within `5e-13` of the axis, but it is no rim.
+/// Moved in by 0.0007 it lies at `x ≥ 700`, past the boss's right extreme
+/// `x = 600`, so the boss detaches.
+#[test]
+fn a_steeply_drafted_face_moved_until_the_boss_detaches_refuses() {
+    let part = Part {
+        x0: 0.0,
+        x1: 4300.0,
+        y0: 200.0,
+        y1: 3400.0,
+        top: 1e-4,
+        center: [-400.0, 1000.0],
+        radius: 1000.0,
+        height: 1e-4,
+    };
+    let mut topo = Topology::new();
+    let (solid, face) = drafted(&mut topo, part, 100.0, 1e6);
+    let FaceSurface::Plane { normal, .. } = *topo.face(face).unwrap().surface() else {
+        unreachable!()
+    };
+    let axial = normal.normalize().unwrap().z().abs();
+    assert!(
+        axial > 1.0 - 1e-12 && axial < 1.0,
+        "the face's normal is within the angular tolerance of the axis: {axial}"
+    );
+    assert_refuses_unchanged(
+        &mut topo,
+        solid,
+        |topo| move_faces(topo, solid, &[face], -7e-4),
+        // Read as a side plane its line drifts by 100 over the height, and
+        // at every height (`x ∈ [700, 800]`) it is past the boss: a limit.
+        RefusalKind::Limit,
+        "steeply drafted x_min by -0.0007",
+    );
 }
 
 /// An r6 boss over `z ∈ [0, 10]` fused with two plates whose ends are buried

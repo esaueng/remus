@@ -139,23 +139,32 @@ struct Frame {
     w: Vec3,
 }
 
+/// How a plane cuts a wall's section.
+enum Section {
+    /// Across the axis within the angular tolerance (`|n × axis| ≤` it): a
+    /// rim or cap plane, which only bounds the heights.
+    Rim,
+    /// Every other plane, however steep: a line at each height.
+    Side(Line),
+    /// A plane that cannot be read (not finite).
+    Unreadable,
+}
+
 impl Frame {
-    /// The plane `normal · p = d` as lines of the section, unless it lies
-    /// across the axis (a rim plane).
-    fn line(&self, normal: Vec3, d: f64, tolerance: Tolerance) -> Option<Line> {
+    /// The plane `normal · p = d` in the section.
+    fn line(&self, normal: Vec3, d: f64, tolerance: Tolerance) -> Section {
         let length = normal.length();
-        if length <= f64::EPSILON || !d.is_finite() {
-            return None;
+        if !(length > f64::EPSILON && length.is_finite() && d.is_finite()) {
+            return Section::Unreadable;
         }
         let normal = normal * (1.0 / length);
         let along = normal.dot(self.w);
-        if along.abs() >= 1.0 - tolerance.angular {
-            return None;
-        }
+        // `|normal × axis|`: a test on `|normal · axis|` against `1 − tol`
+        // would let a face within `tol²/2` of the axis pass as a rim.
         let planar = [normal.dot(self.u), normal.dot(self.v)];
         let scale = planar[0].hypot(planar[1]);
-        if scale <= f64::EPSILON {
-            return None;
+        if scale <= tolerance.angular {
+            return Section::Rim;
         }
         // `normal · p = d` at `p = origin + q + w·axis` reads
         // `scale · (n̂ · q) = d − normal · origin − along · w`.
@@ -167,7 +176,11 @@ impl Frame {
             offset,
             slope: along / scale,
         };
-        (line.offset.is_finite() && line.slope.is_finite()).then_some(line)
+        if line.offset.is_finite() && line.slope.is_finite() {
+            Section::Side(line)
+        } else {
+            Section::Unreadable
+        }
     }
 }
 
@@ -483,17 +496,25 @@ pub(super) fn certify<V: std::ops::Deref<Target = [FaceId]>>(
                 return Ok(None);
             };
             let outward = if data.is_reversed() { -1.0 } else { 1.0 };
-            let Some(before) = frame.line(*normal, *d, tolerance) else {
-                return Ok(None);
-            };
-            let after = match moved(face) {
-                Some((normal, d)) => match frame.line(normal, d, tolerance) {
-                    Some(after) => after,
-                    None => return Ok(None),
-                },
-                None => before,
-            };
-            Ok(Some((before, after, outward)))
+            let before = frame.line(*normal, *d, tolerance);
+            let after = moved(face).map(|(normal, d)| frame.line(normal, d, tolerance));
+            match (before, after) {
+                (Section::Rim, None | Some(Section::Rim)) => Ok(None),
+                (Section::Side(before), None) => Ok(Some((before, before, outward))),
+                (Section::Side(before), Some(Section::Side(after))) => {
+                    Ok(Some((before, after, outward)))
+                }
+                // A source plane that cannot be read bounds nothing the
+                // certificate relies on, unless it moves.
+                (Section::Unreadable, None) => Ok(None),
+                // A moved plane turning onto or off the axis, or one that
+                // cannot be read, is never skipped.
+                _ => Err(refusal(
+                    RefusalKind::Unproven,
+                    face,
+                    "a moved face cannot be read against the cylinder wall beside it",
+                )),
+            }
         };
         let mut ring: BTreeSet<usize> = BTreeSet::new();
         let first: Vec<usize> = neighbors
@@ -523,10 +544,8 @@ pub(super) fn certify<V: std::ops::Deref<Target = [FaceId]>>(
             let Some(&face) = faces.get(&index) else {
                 continue;
             };
-            if let FaceSurface::Plane { normal, .. } = topo.face(face)?.surface()
-                && normal
-                    .normalize()
-                    .is_ok_and(|normal| normal.dot(w).abs() >= 1.0 - tolerance.angular)
+            if let FaceSurface::Plane { normal, d } = topo.face(face)?.surface()
+                && matches!(frame.line(*normal, *d, tolerance), Section::Rim)
             {
                 caps.insert(index);
             }
@@ -690,7 +709,7 @@ pub(super) fn certify<V: std::ops::Deref<Target = [FaceId]>>(
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
 
     /// A face on `normal · q = offset` (material on the side `normal`
@@ -868,17 +887,30 @@ mod tests {
         };
         let tolerance = Tolerance::new();
         // x − z/10000 = 7: the line x = 7 + z/10000.
-        let line = frame
-            .line(Vec3::new(1.0, 0.0, -1e-4), 7.0, tolerance)
-            .unwrap();
+        let Section::Side(line) = frame.line(Vec3::new(1.0, 0.0, -1e-4), 7.0, tolerance) else {
+            panic!("a drafted plane is a side")
+        };
         for z in [0.0, 9.0, 18.0] {
             assert!(
                 (line.at(z).offset - 1e-4f64.mul_add(z, 7.0)).abs() < 1e-12,
                 "z {z}"
             );
         }
-        // A rim plane is no line of the section.
-        assert!(frame.line(w, 3.0, tolerance).is_none());
+        // A rim plane is no line of the section; a face within 5e-13 of
+        // across the axis (`x = 10⁶ · z`) still is one.
+        assert!(matches!(frame.line(w, 3.0, tolerance), Section::Rim));
+        assert!(matches!(
+            frame.line(Vec3::new(1e-13, 0.0, 1.0), 3.0, tolerance),
+            Section::Rim
+        ));
+        let Section::Side(steep) = frame.line(Vec3::new(1.0, 0.0, -1e6), 0.0, tolerance) else {
+            panic!("a steep plane is a side")
+        };
+        assert!(
+            (steep.at(1e-4).offset - 100.0).abs() < 1e-6,
+            "{}",
+            steep.at(1e-4).offset
+        );
     }
 
     #[test]
