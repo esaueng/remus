@@ -182,6 +182,41 @@ fn a_boss_shrunk_past_its_side_plane_refuses() {
     assert_eq!(validate_solid(&topo, solid).unwrap().error_count(), 0);
 }
 
+/// An r6 boss of height 10 with two thin plates at right angles: A along
+/// `x` at `y ∈ [4, 4.2]`, `z ∈ [0, 5]`, and B along `y` at `x ∈ [3, 3.2]`,
+/// `z ∈ [4, 10]`. Where their heights overlap they cross at about r5.1,
+/// inside the boss, so the plates' faces stop at its wall.
+fn crossing_plates(topo: &mut Topology, radius: f64) -> SolidId {
+    let boss = make_cylinder(topo, radius, 10.0).unwrap();
+    let along_x = make_box(topo, 12.0, 0.2, 5.0).unwrap();
+    transform_solid(topo, along_x, &Mat4::translation(0.0, 4.0, 0.0)).unwrap();
+    let along_y = make_box(topo, 0.2, 12.0, 6.0).unwrap();
+    transform_solid(topo, along_y, &Mat4::translation(3.0, 0.0, 4.0)).unwrap();
+    let fused = fuse_solids(topo, &[boss, along_x, along_y]).unwrap();
+    unify_faces_checked(topo, fused).unwrap();
+    fused
+}
+
+/// Shrinking the boss below where the plates cross would bring them out
+/// of the wall into each other: the plates' faces slide along their own
+/// planes and their swept strips cross. The resize refuses and the part is
+/// unchanged. Review reproducer.
+#[test]
+fn attachments_that_would_cross_as_the_wall_shrinks_refuse() {
+    let mut topo = Topology::new();
+    let solid = crossing_plates(&mut topo, 6.0);
+    let before = solid_volume(&topo, solid, 0.01).unwrap();
+    let wall = boss_wall(&topo, solid, 6.0);
+    let error = resize_cylindrical_face(&mut topo, solid, wall, 4.8)
+        .expect_err("plates that would cross outside the wall");
+    assert!(
+        error.to_string().contains("would cross as they slide"),
+        "{error}"
+    );
+    assert!((solid_volume(&topo, solid, 0.01).unwrap() - before).abs() <= 1e-9 * before);
+    assert_eq!(validate_solid(&topo, solid).unwrap().error_count(), 0);
+}
+
 fn edges_where(
     topo: &Topology,
     solid: SolidId,

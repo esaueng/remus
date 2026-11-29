@@ -103,15 +103,27 @@ impl FrameBox {
         self.radius[1] = self.radius[1].max(hi);
     }
 
-    /// Drop the least-distance bound to the axis itself.
+    /// Widen boundary bounds to cover a planar face with unit `normal`.
     ///
     /// A planar face's distance from the axis is convex over it, so its
-    /// greatest value lies on the boundary, but its least only does when the
-    /// plane is parallel to the axis: such a face projects, across the axis,
-    /// onto its outer boundary's projection on one line. Any other face may
-    /// pass nearer the axis than its boundary does.
-    fn reach_axis(&mut self) {
-        self.radius[0] = 0.0;
+    /// greatest value lies on its boundary; its least need not. Across the
+    /// axis, the face's slice at each height is a line of one direction,
+    /// offset from the others by `|n·w| / |n × w|` per unit height, so the
+    /// whole face projects within `drift`, that offset over the face's
+    /// height, of any one of them. The face lies in its outer boundary's
+    /// convex hull, and the boundary's projection along that line is
+    /// connected, so every point of the face is within `2 · drift` of the
+    /// axis distance of some boundary point. A plane parallel to the axis
+    /// has no drift and keeps its boundary's bound; one across it has no
+    /// least-distance bound at all.
+    fn cover_planar_face(&mut self, normal: Vec3, axis: Vec3) {
+        let across = normal.cross(axis).length();
+        let drift = normal.dot(axis).abs() * (self.hi[2] - self.lo[2]) / across;
+        self.radius[0] = if across > 0.0 && drift.is_finite() {
+            (self.radius[0] - 2.0 * drift).max(0.0)
+        } else {
+            0.0
+        };
     }
 
     fn include(&mut self, coordinates: [f64; 3], margin: [f64; 3]) {
@@ -222,6 +234,31 @@ fn edge_box(
     Ok(bounds.is_finite().then_some(bounds))
 }
 
+/// Distance between the plane segments `a0 a1` and `b0 b1`.
+fn segment_distance(a0: [f64; 2], a1: [f64; 2], b0: [f64; 2], b1: [f64; 2]) -> f64 {
+    let turn = |o: [f64; 2], p: [f64; 2], q: [f64; 2]| {
+        (p[0] - o[0]).mul_add(q[1] - o[1], -((p[1] - o[1]) * (q[0] - o[0])))
+    };
+    if turn(a0, a1, b0) * turn(a0, a1, b1) < 0.0 && turn(b0, b1, a0) * turn(b0, b1, a1) < 0.0 {
+        return 0.0;
+    }
+    let to_segment = |point: [f64; 2], from: [f64; 2], to: [f64; 2]| {
+        let (du, dv) = (to[0] - from[0], to[1] - from[1]);
+        let length_squared = du.mul_add(du, dv * dv);
+        let t = if length_squared > 0.0 {
+            ((point[0] - from[0]).mul_add(du, (point[1] - from[1]) * dv) / length_squared)
+                .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (point[0] - t.mul_add(du, from[0])).hypot(point[1] - t.mul_add(dv, from[1]))
+    };
+    to_segment(b0, a0, a1)
+        .min(to_segment(b1, a0, a1))
+        .min(to_segment(a0, b0, b1))
+        .min(to_segment(a1, b0, b1))
+}
+
 /// Certify that coaxially resizing the outward partial wall `selected` to
 /// `replacement` keeps the source adjacency graph and meets no other face.
 #[allow(clippy::too_many_lines)]
@@ -258,6 +295,8 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
     let mut neighbors: BTreeMap<usize, (FaceId, bool, bool)> = BTreeMap::new();
     // The wall vertices on each side support, by the support's face index.
     let mut side_vertices: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    // Each side edge's ends in frame coordinates, with its support.
+    let mut sides: Vec<([f64; 3], [f64; 3], FaceId)> = Vec::new();
     for wire_id in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
         for oriented in topo.wire(wire_id)?.edges() {
             let edge_id = oriented.edge();
@@ -316,6 +355,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
                         .or_insert((neighbor, false, false));
                     if axial {
                         entry.1 = true;
+                        sides.push((frame.coordinates(start), frame.coordinates(end), neighbor));
                         side_vertices
                             .entry(neighbor.index())
                             .or_default()
@@ -343,6 +383,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
     // radii: within the linear tolerance of either the rebuilt seam would be
     // read as tangent and lose its branch.
     let mut slide_normals: BTreeMap<usize, Vec<Vec3>> = BTreeMap::new();
+    let mut off_axis_sides: BTreeMap<usize, Vec3> = BTreeMap::new();
     for &(neighbor, along_side, along_rim) in neighbors.values() {
         let FaceSurface::Plane { normal, d } = topo.face(neighbor)?.surface() else {
             return Err(unsupported(
@@ -380,6 +421,68 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
             }
             for &vertex in side_vertices.get(&neighbor.index()).into_iter().flatten() {
                 slide_normals.entry(vertex).or_default().push(normal);
+            }
+            off_axis_sides.insert(neighbor.index(), normal);
+        }
+    }
+
+    // Each side's contact crosses the sweep from the old radius to the new
+    // one: radially, or along its plane. Radial strips at different angles
+    // never meet, but strips along planes off the axis can cross inside the
+    // old wall as it shrinks (two thin attachments at right angles), where
+    // no source face or edge stands for the checks below to find.
+    let mut strips = Vec::with_capacity(sides.len());
+    for &(start, end, support) in &sides {
+        let from = [start[0], start[1]];
+        let to = if let Some(normal) = off_axis_sides.get(&support.index()) {
+            let normal = [normal.dot(frame.u), normal.dot(frame.v)];
+            let offset = from[0].mul_add(normal[0], from[1] * normal[1]);
+            let along = [
+                offset.mul_add(-normal[0], from[0]),
+                offset.mul_add(-normal[1], from[1]),
+            ];
+            let slide = along[0].hypot(along[1]);
+            let slid = replacement
+                .radius()
+                .mul_add(replacement.radius(), -(offset * offset))
+                .max(0.0)
+                .sqrt();
+            if slide <= tolerance.linear {
+                return Err(unsupported(
+                    selected,
+                    "partial-wall side plane does not cut the wall clear of tangency",
+                ));
+            }
+            [
+                offset.mul_add(normal[0], along[0] * slid / slide),
+                offset.mul_add(normal[1], along[1] * slid / slide),
+            ]
+        } else {
+            let scale = replacement.radius() / from[0].hypot(from[1]);
+            [from[0] * scale, from[1] * scale]
+        };
+        let off_axis = off_axis_sides.contains_key(&support.index());
+        strips.push((
+            from,
+            to,
+            start[2].min(end[2]),
+            start[2].max(end[2]),
+            off_axis,
+            support,
+        ));
+    }
+    for (index, first) in strips.iter().enumerate() {
+        for second in &strips[index + 1..] {
+            let shared_height = first.3.min(second.3) - first.2.max(second.2);
+            if (first.4 || second.4)
+                && shared_height > tolerance.linear
+                && segment_distance(first.0, first.1, second.0, second.1) <= tolerance.linear
+            {
+                return Err(contact(
+                    Some(first.5),
+                    None,
+                    "partial-wall sides off the axis would cross as they slide",
+                ));
             }
         }
     }
@@ -479,9 +582,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
                 "partial-wall clearance currently requires planar nonadjacent faces",
             ));
         };
-        if normal.normalize()?.dot(axis).abs() > tolerance.angular {
-            bounds.reach_axis();
-        }
+        bounds.cover_planar_face(normal.normalize()?, axis);
         if !bounds.is_finite() || slab(&bounds) {
             return Err(contact(
                 Some(other),
@@ -559,6 +660,70 @@ mod tests {
             box_alone.may_meet_slab(27.0, 31.0, -12.0, 44.0, 1e-7),
             "the turned box alone reaches the sweep"
         );
+    }
+
+    /// Bounds of a planar face, the boxes of its rectangle's four edges
+    /// covered for its plane.
+    fn rectangle_bounds(corners: [[f64; 3]; 4], normal: Vec3, turn: f64) -> FrameBox {
+        let mut topo = Topology::new();
+        let mut bounds = FrameBox::EMPTY;
+        for index in 0..4 {
+            let edge = line(&mut topo, corners[index], corners[(index + 1) % 4]);
+            bounds.merge(edge_box(&topo, &frame(turn), edge).unwrap().unwrap());
+        }
+        bounds.cover_planar_face(normal.normalize().unwrap(), Vec3::new(0.0, 0.0, 1.0));
+        bounds
+    }
+
+    /// A face tilted off the axis within the angular tolerance but tall
+    /// enough to drift across the sweep: its boundary stays 70 from the axis
+    /// while its interior passes through `(30, 0, 0)` inside the r27..r31
+    /// sweep. Review reproducer; an exactly parallel face 46 out clears.
+    #[test]
+    fn a_tall_face_tilted_within_tolerance_reaches_the_sweep() {
+        let tilt: f64 = 5e-13;
+        let height: f64 = 2e14;
+        let x = |z: f64| tilt.mul_add(z, 30.0);
+        let tilted = [
+            [x(-height), -100.0, -height],
+            [x(-height), 100.0, -height],
+            [x(height), 100.0, height],
+            [x(height), -100.0, height],
+        ];
+        let parallel = [
+            [46.0, -100.0, -50.0],
+            [46.0, 100.0, -50.0],
+            [46.0, 100.0, 50.0],
+            [46.0, -100.0, 50.0],
+        ];
+        for step in 0..12 {
+            let turn = f64::from(step) * std::f64::consts::TAU / 12.0;
+            let tilted = rectangle_bounds(tilted, Vec3::new(1.0, 0.0, -tilt), turn);
+            assert!(
+                tilted.may_meet_slab(27.0, 31.0, -12.0, 44.0, 1e-7),
+                "turn {turn}"
+            );
+            let parallel = rectangle_bounds(parallel, Vec3::new(1.0, 0.0, 0.0), turn);
+            assert!(
+                !parallel.may_meet_slab(27.0, 31.0, -12.0, 44.0, 1e-7),
+                "turn {turn}"
+            );
+        }
+    }
+
+    #[test]
+    fn segment_distance_reads_crossings_touches_and_gaps() {
+        assert!(segment_distance([0.0, 0.0], [2.0, 2.0], [0.0, 2.0], [2.0, 0.0]).abs() < 1e-15);
+        assert!(segment_distance([0.0, 0.0], [2.0, 0.0], [1.0, 0.0], [1.0, 3.0]).abs() < 1e-15);
+        assert!(
+            (segment_distance([0.0, 0.0], [2.0, 0.0], [3.0, 1.0], [3.0, 4.0]) - 2.0_f64.sqrt())
+                .abs()
+                < 1e-15
+        );
+        assert!(
+            (segment_distance([0.0, 0.0], [2.0, 0.0], [0.5, 1.0], [1.5, 1.0]) - 1.0).abs() < 1e-15
+        );
+        assert!(segment_distance([0.0, 0.0], [2.0, 0.0], [1.0, 0.0], [3.0, 0.0]).abs() < 1e-15);
     }
 
     /// Edges that do reach the sweep are still caught in every frame: a
