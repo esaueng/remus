@@ -470,47 +470,64 @@ fn prove_clearance(
     }
     // Axial bounds of the swept region over a dense azimuth/radius grid.
     let (mut t_min, mut t_max) = (f64::INFINITY, f64::NEG_INFINITY);
-    for step in 0..=8 {
+    let rim_margin = 1e3 * plan.linear;
+    let mut rim_refusal = None;
+    'sweep: for step in 0..=8 {
         let rho = lo + (hi - lo) * f64::from(step) / 8.0;
-        for index in 0..256 {
+        'azimuth: for index in 0..256 {
             let theta = TAU * f64::from(index) / 256.0;
             let mut stations = [0.0; 2];
             for (slot, chain) in stations.iter_mut().zip(&plan.chains) {
-                *slot = chain.support.station(rho, theta).ok_or_else(|| {
-                    refusal(
+                let Some(t) = chain.support.station(rho, theta) else {
+                    if rim_refusal.is_some() {
+                        // A later missing station cannot replace the first refusal.
+                        continue 'azimuth;
+                    }
+                    return Err(refusal(
                         remus_offset::RefusalKind::Limit,
                         face,
                         None,
                         "swept region leaves a sphere support",
-                    )
-                })?;
+                    ));
+                };
+                *slot = t;
             }
             let [first, second] = stations;
+            let gap = first - second;
             let original = plan.chains[0]
                 .support
                 .station(plan.old_radius, theta)
                 .zip(plan.chains[1].support.station(plan.old_radius, theta));
-            if (first - second).abs() <= 1e3 * plan.linear
-                || original.map(|(a, b)| a > b) != Some(first > second)
-            {
-                // Both branches stay continuous inside the silhouette. Opposite
-                // strict orders at one azimuth witness contact during the sweep.
-                let crosses = original
-                    .is_some_and(|(a, b)| (a < b && first > second) || (a > b && first < second));
-                return Err(refusal(
-                    if crosses {
-                        crate::RefusalKind::Limit
-                    } else {
-                        crate::RefusalKind::Unproven
-                    },
-                    face,
-                    None,
-                    "resized wall collapses between its rims",
-                ));
+            if gap.abs() <= rim_margin || original.map(|(a, b)| a > b) != Some(first > second) {
+                // The silhouette check keeps each rim continuous over the
+                // sweep. Require opposite orders clear of the model-scale
+                // margin before concluding they meet at this azimuth.
+                let crosses = original.is_some_and(|(a, b)| {
+                    let old_gap = a - b;
+                    old_gap.is_finite()
+                        && gap.is_finite()
+                        && ((old_gap > rim_margin && gap < -rim_margin)
+                            || (old_gap < -rim_margin && gap > rim_margin))
+                });
+                if crosses {
+                    rim_refusal = Some(crate::RefusalKind::Limit);
+                    break 'sweep;
+                }
+                // The result is already refused. Scan the remaining stations
+                // for a proven reversal to label this same refusal.
+                rim_refusal = Some(crate::RefusalKind::Unproven);
             }
-            t_min = t_min.min(stations[0].min(stations[1]));
-            t_max = t_max.max(stations[0].max(stations[1]));
+            t_min = t_min.min(first.min(second));
+            t_max = t_max.max(first.max(second));
         }
+    }
+    if let Some(kind) = rim_refusal {
+        return Err(refusal(
+            kind,
+            face,
+            None,
+            "resized wall collapses between its rims",
+        ));
     }
     for edge in solid_edges(topo, solid)? {
         if plan.wall_edges.contains(&edge.index()) {

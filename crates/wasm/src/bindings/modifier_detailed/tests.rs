@@ -986,21 +986,32 @@ fn variable_fillet_spec_refusals_match_legacy_batch_v2() {
 /// `fuse` leaves a protruding boss, `cut` a blind bore. Returns the solid and
 /// its cylindrical wall.
 fn sphere_with_cylinder(kernel: &mut RemusKernel, op: &str) -> (u32, u32) {
+    sphere_with_cylinder_at(kernel, op, 73.5, [25.5, -1.5], [35.5, 3.5, 58.0], 64.1)
+}
+
+fn sphere_with_cylinder_at(
+    kernel: &mut RemusKernel,
+    op: &str,
+    sphere_radius: f64,
+    sphere_center: [f64; 2],
+    cylinder_base: [f64; 3],
+    cylinder_height: f64,
+) -> (u32, u32) {
     let response = batch_v2(
         kernel,
         &json!([
-            {"op": "makeSphere", "args": {"radius": 73.5}},
+            {"op": "makeSphere", "args": {"radius": sphere_radius}},
             {"op": "transform", "args": {"solid": 0, "matrix": [
-                1, 0, 0, 25.5,
-                0, 1, 0, -1.5,
+                1, 0, 0, sphere_center[0],
+                0, 1, 0, sphere_center[1],
                 0, 0, 1, 0,
                 0, 0, 0, 1
             ]}},
-            {"op": "makeCylinder", "args": {"radius": 6, "height": 64.1}},
+            {"op": "makeCylinder", "args": {"radius": 6, "height": cylinder_height}},
             {"op": "transform", "args": {"solid": 1, "matrix": [
-                1, 0, 0, 35.5,
-                0, 1, 0, 3.5,
-                0, 0, 1, 58,
+                1, 0, 0, cylinder_base[0],
+                0, 1, 0, cylinder_base[1],
+                0, 0, 1, cylinder_base[2],
                 0, 0, 0, 1
             ]}},
             {"op": op, "args": {"solidA": 0, "solidB": 1}},
@@ -1894,22 +1905,56 @@ fn direct_edit_refusal_taxonomy_reports_unsupported_and_invalid_input() {
 fn sphere_bore_rim_crossing_reports_a_limit() {
     let mut kernel = RemusKernel::new();
     let (solid, face) = sphere_with_cylinder(&mut kernel, "cut");
+    for radius in [40.0, 37.961_865_780_812_3] {
+        assert_sphere_rim_refusal(&mut kernel, solid, face, radius, "limit");
+    }
+}
+
+#[test]
+fn sphere_bore_rim_roundoff_and_exact_contact_are_unproven() {
+    for (sphere_radius, floor, radius, kind) in [
+        (30.0, 15.0, 15.980_762_113_533_158, "unproven"),
+        (30.0, 15.0, 16.0, "limit"),
+        (65.0, 56.0, 23.0, "unproven"),
+    ] {
+        let mut kernel = RemusKernel::new();
+        let (solid, face) = sphere_with_cylinder_at(
+            &mut kernel,
+            "cut",
+            sphere_radius,
+            [0.0, 0.0],
+            [10.0, 0.0, floor],
+            sphere_radius,
+        );
+        assert_sphere_rim_refusal(&mut kernel, solid, face, radius, kind);
+    }
+}
+
+fn assert_sphere_rim_refusal(
+    kernel: &mut RemusKernel,
+    solid: u32,
+    face: u32,
+    radius: f64,
+    kind: &str,
+) {
     let before = kernel.serialize_solids(&[solid]).unwrap();
     let response = batch_v2(
-        &mut kernel,
+        kernel,
         &json!([{
             "op": "resizeCylindricalFaceDetailed",
-            "args": {"solid": solid, "face": face, "radius": 40.0}
+            "args": {"solid": solid, "face": face, "radius": radius}
         }]),
     );
     let result = &response[0]["ok"];
+    assert_eq!(result["category"], "unsupported", "{response}");
     assert_eq!(result["code"], "topology_change", "{response}");
-    assert_eq!(result["details"]["refusalKind"], "limit", "{response}");
+    assert_eq!(result["details"]["refusalKind"], kind, "{response}");
+    assert!(result["details"].get("reason").is_none(), "{response}");
     assert!(
         result["details"]["message"]
             .as_str()
             .unwrap()
-            .contains("resized wall collapses between its rims")
+            .ends_with("resized wall collapses between its rims")
     );
     assert_eq!(kernel.serialize_solids(&[solid]).unwrap(), before);
 }

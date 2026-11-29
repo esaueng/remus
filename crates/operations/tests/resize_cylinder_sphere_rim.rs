@@ -371,7 +371,6 @@ fn sphere_rim_resize_refusals_are_typed_and_transactional() {
 fn sphere_bore_rim_crossing_is_distinct_from_the_clearance_margin() {
     let mut topo = Topology::new();
     let (source, wall) = body(&mut topo, BooleanOp::Cut, 1.0);
-    let counts = solid_entity_counts(&topo, source).unwrap();
     let offset = (AXIS.0 - SPHERE_CENTER.0).hypot(AXIS.1 - SPHERE_CENTER.1);
     let contact_radius = (SPHERE_RADIUS.powi(2) - BASE.powi(2)).sqrt() - offset;
     // At the outward azimuth, the upper sphere branch falls through the
@@ -381,20 +380,78 @@ fn sphere_bore_rim_crossing_is_distinct_from_the_clearance_margin() {
         (40.0, RefusalKind::Limit),
         (contact_radius - 1e-6, RefusalKind::Unproven),
     ] {
-        for error in [
-            resize_cylindrical_face(&mut topo, source, wall, radius).unwrap_err(),
-            resize_cylindrical_face_journaled(&mut topo, source, wall, radius).unwrap_err(),
-        ] {
-            assert!(
-                error
-                    .to_string()
-                    .contains("resized wall collapses between its rims"),
-                "{error}"
-            );
-            assert_eq!(error.refusal_kind(), kind, "r{radius}: {error}");
-        }
-        assert_eq!(solid_entity_counts(&topo, source).unwrap(), counts);
+        assert_rim_refusal(&mut topo, source, wall, radius, kind);
     }
+}
+
+fn assert_rim_refusal(
+    topo: &mut Topology,
+    solid: SolidId,
+    wall: FaceId,
+    radius: f64,
+    kind: RefusalKind,
+) {
+    let counts = solid_entity_counts(topo, solid).unwrap();
+    for error in [
+        resize_cylindrical_face(topo, solid, wall, radius).unwrap_err(),
+        resize_cylindrical_face_journaled(topo, solid, wall, radius).unwrap_err(),
+    ] {
+        assert!(
+            matches!(&error, OperationsError::Offset(OffsetError::TopologyChange {
+                face: Some(face), edge: None, reason, ..
+            }) if *face == wall && reason == "resized wall collapses between its rims"),
+            "r{radius}: {error}"
+        );
+        assert_eq!(error.refusal_kind(), kind, "r{radius}: {error}");
+    }
+    assert_eq!(solid_entity_counts(topo, solid).unwrap(), counts);
+}
+
+/// Upper sphere branch over a blind floor, with the axis offset along +X.
+fn offset_bore(sphere_radius: f64, floor: f64) -> (Topology, SolidId, FaceId) {
+    let mut topo = Topology::new();
+    let sphere = make_sphere(&mut topo, sphere_radius, 16).unwrap();
+    let bore = make_cylinder(&mut topo, RADIUS, sphere_radius).unwrap();
+    transform_solid(&mut topo, bore, &Mat4::translation(10.0, 0.0, floor)).unwrap();
+    let solid = boolean(&mut topo, BooleanOp::Cut, sphere, bore).unwrap();
+    let wall = only_wall(&topo, solid);
+    (topo, solid, wall)
+}
+
+#[test]
+fn sphere_bore_rim_station_roundoff_does_not_prove_crossing() {
+    let (mut topo, solid, wall) = offset_bore(30.0, 15.0);
+    // The exact minimum gap at the first radius is about +1.84e-15 for
+    // these f64 inputs. Forming the station rounds it to about -1.78e-15.
+    assert_rim_refusal(
+        &mut topo,
+        solid,
+        wall,
+        15.980_762_113_533_158,
+        RefusalKind::Unproven,
+    );
+    // r16 has a negative gap of about -0.0334 at the same azimuth.
+    assert_rim_refusal(&mut topo, solid, wall, 16.0, RefusalKind::Limit);
+}
+
+#[test]
+fn sphere_bore_rim_crossing_after_a_margin_sample_is_a_limit() {
+    let mut topo = Topology::new();
+    let (solid, wall) = body(&mut topo, BooleanOp::Cut, 1.0);
+    let radius = 37.961_865_780_812_3;
+    let (sin, cos) = (TAU * 19.0 / 256.0).sin_cos();
+    let gap = |rho: f64| sphere_top(AXIS.0 + rho * cos, AXIS.1 + rho * sin) - BASE;
+    let step_seven = RADIUS + (radius - RADIUS) * 7.0 / 8.0;
+    assert!((3e-5..4e-5).contains(&gap(step_seven)));
+    assert!(gap(radius) < -3.3);
+    assert_rim_refusal(&mut topo, solid, wall, radius, RefusalKind::Limit);
+}
+
+#[test]
+fn sphere_bore_rim_exact_contact_without_a_reversal_is_unproven() {
+    let (mut topo, solid, wall) = offset_bore(65.0, 56.0);
+    // At r23 and the outward azimuth, 65² - (23 + 10)² = 56².
+    assert_rim_refusal(&mut topo, solid, wall, 23.0, RefusalKind::Unproven);
 }
 
 fn shared_edges(topo: &Topology, solid: SolidId, kinds: [&str; 2]) -> Vec<remus_topology::EdgeId> {

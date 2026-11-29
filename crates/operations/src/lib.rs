@@ -659,6 +659,75 @@ pub enum OperationsError {
     },
 }
 
+impl OperationsError {
+    /// Evidence behind a direct-edit refusal, independent of the legacy diagnostic code.
+    #[must_use]
+    pub const fn refusal_kind(&self) -> RefusalKind {
+        use remus_blend::BlendError;
+
+        match self {
+            Self::EditRefused { kind, .. } | Self::UnsupportedEdit { kind, .. } => *kind,
+            Self::Offset(error) => error.refusal_kind(),
+            Self::ResizeBlend(error) => error.refusal_kind(),
+            Self::BlendCluster(error) => error.refusal_kind(),
+            Self::OffsetInterference { interference, .. } => interference.kind.refusal_kind(),
+            Self::InvalidInput { .. } | Self::BodyClassMeasureMismatch { .. } => {
+                RefusalKind::InvalidInput
+            }
+            Self::OffsetCollapsed { .. }
+            | Self::EmptyResult { .. }
+            | Self::PatternInstancesOverlap { .. } => RefusalKind::Limit,
+            Self::Unsupported { .. }
+            | Self::BodyClassOperationUnsupported { .. }
+            | Self::ChamferTangentChainRequired { .. }
+            | Self::ExactOnlyUnattainable => RefusalKind::Unsupported,
+            Self::Blend(error) => match error {
+                BlendError::InvalidInput { .. } | BlendError::SetbackMismatch { .. } => {
+                    RefusalKind::InvalidInput
+                }
+                BlendError::RadiusTooLarge { .. } => RefusalKind::Limit,
+                BlendError::CliffEncountered { margin_only, .. } => {
+                    if *margin_only {
+                        RefusalKind::Unproven
+                    } else {
+                        RefusalKind::Limit
+                    }
+                }
+                BlendError::UnsupportedFaceFaceBlend { .. }
+                | BlendError::UnsupportedVertexBlend { .. }
+                | BlendError::UnsupportedSetbackCorner { .. }
+                | BlendError::UnsupportedSeamCrossing { .. }
+                | BlendError::UnsupportedVariableSupport { .. }
+                | BlendError::UnsupportedSurface { .. } => RefusalKind::Unsupported,
+                BlendError::StartSolutionFailure { .. }
+                | BlendError::WalkingFailure { .. }
+                | BlendError::TwistedSurface { .. }
+                | BlendError::TrimmingFailure { .. }
+                | BlendError::CornerFailure { .. }
+                | BlendError::EdgesNotBlended { .. }
+                | BlendError::Topology(_)
+                | BlendError::Math(_) => RefusalKind::Unproven,
+            },
+            Self::AmbiguousRimChamfer(_)
+            | Self::NonManifoldResult
+            | Self::BodyValidationFailed { .. }
+            | Self::PostconditionFailed { .. }
+            | Self::HealingValidationFailed { .. }
+            | Self::HealingVerificationUnavailable { .. }
+            | Self::HealingRepairRefused { .. }
+            | Self::ConfiguredHealingValidationFailed { .. }
+            | Self::ConfiguredHealingVerificationUnavailable { .. }
+            | Self::Topology(_)
+            | Self::Math(_)
+            | Self::Algo(_)
+            | Self::Check(_)
+            | Self::Geometry(_)
+            | Self::Heal(_)
+            | Self::PartialResult { .. } => RefusalKind::Unproven,
+        }
+    }
+}
+
 #[cfg(test)]
 mod edge_domain_authority_tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -743,74 +812,5 @@ mod edge_domain_authority_tests {
                 topo.allocated_slot_count(),
             )
         );
-    }
-}
-
-impl OperationsError {
-    /// Evidence behind a direct-edit refusal, independent of the legacy diagnostic code.
-    #[must_use]
-    pub const fn refusal_kind(&self) -> RefusalKind {
-        use remus_blend::BlendError;
-
-        match self {
-            Self::EditRefused { kind, .. } | Self::UnsupportedEdit { kind, .. } => *kind,
-            Self::Offset(error) => error.refusal_kind(),
-            Self::ResizeBlend(error) => error.refusal_kind(),
-            Self::BlendCluster(error) => error.refusal_kind(),
-            Self::OffsetInterference { interference, .. } => interference.kind.refusal_kind(),
-            Self::InvalidInput { .. } | Self::BodyClassMeasureMismatch { .. } => {
-                RefusalKind::InvalidInput
-            }
-            Self::OffsetCollapsed { .. }
-            | Self::EmptyResult { .. }
-            | Self::PatternInstancesOverlap { .. } => RefusalKind::Limit,
-            Self::Unsupported { .. }
-            | Self::BodyClassOperationUnsupported { .. }
-            | Self::ChamferTangentChainRequired { .. }
-            | Self::ExactOnlyUnattainable => RefusalKind::Unsupported,
-            Self::Blend(error) => match error {
-                BlendError::InvalidInput { .. } | BlendError::SetbackMismatch { .. } => {
-                    RefusalKind::InvalidInput
-                }
-                BlendError::RadiusTooLarge { .. } => RefusalKind::Limit,
-                BlendError::CliffEncountered { margin_only, .. } => {
-                    if *margin_only {
-                        RefusalKind::Unproven
-                    } else {
-                        RefusalKind::Limit
-                    }
-                }
-                BlendError::UnsupportedFaceFaceBlend { .. }
-                | BlendError::UnsupportedVertexBlend { .. }
-                | BlendError::UnsupportedSetbackCorner { .. }
-                | BlendError::UnsupportedSeamCrossing { .. }
-                | BlendError::UnsupportedVariableSupport { .. }
-                | BlendError::UnsupportedSurface { .. } => RefusalKind::Unsupported,
-                BlendError::StartSolutionFailure { .. }
-                | BlendError::WalkingFailure { .. }
-                | BlendError::TwistedSurface { .. }
-                | BlendError::TrimmingFailure { .. }
-                | BlendError::CornerFailure { .. }
-                | BlendError::EdgesNotBlended { .. }
-                | BlendError::Topology(_)
-                | BlendError::Math(_) => RefusalKind::Unproven,
-            },
-            Self::AmbiguousRimChamfer(_)
-            | Self::NonManifoldResult
-            | Self::BodyValidationFailed { .. }
-            | Self::PostconditionFailed { .. }
-            | Self::HealingValidationFailed { .. }
-            | Self::HealingVerificationUnavailable { .. }
-            | Self::HealingRepairRefused { .. }
-            | Self::ConfiguredHealingValidationFailed { .. }
-            | Self::ConfiguredHealingVerificationUnavailable { .. }
-            | Self::Topology(_)
-            | Self::Math(_)
-            | Self::Algo(_)
-            | Self::Check(_)
-            | Self::Geometry(_)
-            | Self::Heal(_)
-            | Self::PartialResult { .. } => RefusalKind::Unproven,
-        }
     }
 }
