@@ -1779,18 +1779,14 @@ pub(crate) fn resize_cylindrical_face_with(
 }
 
 fn check_resize_radius(radius: f64, tol: Tolerance) -> Result<(), crate::OperationsError> {
-    if !radius.is_finite() {
+    if !radius.is_finite() || radius <= 0.0 {
         return Err(crate::OperationsError::InvalidInput {
             reason: format!("cylinder radius must be positive, got {radius}"),
         });
     }
     if radius <= tol.linear {
         return Err(crate::OperationsError::EditRefused {
-            kind: if radius <= 0.0 {
-                crate::RefusalKind::Limit
-            } else {
-                crate::RefusalKind::Unproven
-            },
+            kind: crate::RefusalKind::Unproven,
             reason: format!("cylinder radius must be positive, got {radius}"),
         });
     }

@@ -25,10 +25,10 @@ the evidence behind `wall_meets_face`.
 | Classification | Sites |
 | --- | ---: |
 | `limit` | 9 |
-| `unproven` | 400 |
+| `unproven` | 401 |
 | `unsupported` | 96 |
 | `invalid_input` | 96 |
-| Evidence-dependent | 11 |
+| Evidence-dependent | 10 |
 | Inherited | 4 |
 | **Total** | **616** |
 
@@ -401,8 +401,8 @@ the evidence behind `wall_meets_face`.
 | 1709 | `OperationsError::ExactOnlyUnattainable` | exact-only policy rejects the approximate result | `unsupported` | This geometry or selection is outside the implemented route. |
 | 1760 | `OperationsError::EditRefused` | copied solid lost cylindrical face {} | `unproven` | The attempted construction failed to establish a valid result. |
 | 1766 | `OperationsError::EditRefused` | copied cylindrical face {local_face_index} is unavailable | `unproven` | The required entity or support could not be recovered. |
-| 1783 | `OperationsError::InvalidInput` | cylinder radius must be positive, got {radius} | `invalid_input` | A nonpositive finite radius is a size limit. Nonfinite input is malformed, and a small positive radius is below the qualification tolerance. |
-| 1788 | `OperationsError::EditRefused` | cylinder radius must be positive, got {radius} | `limit / unproven` | A nonpositive finite radius is a size limit. Nonfinite input is malformed, and a small positive radius is below the qualification tolerance. |
+| 1783 | `OperationsError::InvalidInput` | cylinder radius must be positive, got {radius} | `invalid_input` | A nonfinite or nonpositive radius is malformed input, on the variant native callers already match. |
+| 1788 | `OperationsError::EditRefused` | cylinder radius must be positive, got {radius} | `unproven` | A positive radius inside the linear tolerance is below the qualification tolerance. |
 | 1811 | `OperationsError::InvalidInput` | resize requires a cylindrical face, face {} is {} | `invalid_input` | The source or arguments fail a request precondition. |
 | 1821 | `OperationsError::InvalidInput` | cylinder radius is already {} | `invalid_input` | The source or arguments fail a request precondition. |
 | 1850 | `OffsetError::UnsupportedMoveFace` (`partial_reversed_wall`) | cylinder / partial-cylinder resize currently requires an outward wall with radial planar sides | `unsupported` | This geometry or selection is outside the implemented route. |
