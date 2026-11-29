@@ -645,6 +645,13 @@ impl ReversalLabeller {
             *slot = match (chain.support, topo.face(chain.neighbor).ok()?.surface()) {
                 (Support::Disk { .. }, FaceSurface::Plane { normal, d }) => {
                     let n = normal.0;
+                    // The bounds below take the stored normal at unit length;
+                    // any other scaling (a carrier written with a huge or tiny
+                    // normal) is left unproven rather than reasoned about.
+                    let length = dot3(n, n).sqrt();
+                    if !(length.is_finite() && (length - 1.0).abs() <= 1e-12) {
+                        return None;
+                    }
                     let n_o = dot3(n, origin);
                     let k = *d - n_o;
                     // γ_3 for the dot product, one more rounding for `d − n·O`.
@@ -821,9 +828,11 @@ impl ReversalLabeller {
                 let numerator_err = g1.mul_add(numerator.abs(), k_err + lateral_err);
                 let floor = n_a.abs() - n_a_err;
                 let t = numerator / n_a;
+                // `|num|/|n·a|` first, so a large `|n·a|·floor` cannot
+                // overflow and drop the term to zero.
                 let err = g1.mul_add(
                     t.abs(),
-                    numerator_err / floor + numerator.abs() * n_a_err / (n_a.abs() * floor),
+                    (numerator.abs() / n_a.abs()).mul_add(n_a_err / floor, numerator_err / floor),
                 );
                 Some((t, err))
             }
@@ -1197,4 +1206,46 @@ pub fn fit_rim(
         Some(source),
         format!("re-intersected rim fit deviates by {worst:.3e}"),
     ))
+}
+
+#[cfg(test)]
+mod labeller_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    fn plane(scale: f64) -> SoundSupport {
+        // A floor plane read in the wall frame, scaled as a whole: the same
+        // geometric plane whatever `scale` is.
+        let (n_x, n_y, n_a) = (0.0, -0.7071, 0.7071);
+        let k = 20.0;
+        SoundSupport::Plane {
+            k: k * scale,
+            k_err: gamma(4.0) * (k * scale).abs(),
+            n_x: n_x * scale,
+            n_y: n_y * scale,
+            n_xy_err: gamma(3.0) * (n_x.abs() + n_y.abs()) * scale,
+            n_a: n_a * scale,
+            // A frame defect makes `n·a` uncertain well past rounding, so
+            // the division's relative term dominates the bound.
+            n_a_err: 1e-6 * n_a * scale,
+        }
+    }
+
+    /// The plane station's bound is a relative quantity: scaling the plane
+    /// by 9e159 (re-check reproducer) gives the same station and must not
+    /// shrink its bound. Before, `|num|·err/(|n·a|·floor)` overflowed its
+    /// denominator to infinity and the term vanished.
+    #[test]
+    fn a_scaled_plane_keeps_its_station_bound() {
+        let unit = ReversalLabeller::station(plane(1.0), 10.0, 0.0, -1.0, 0.0).unwrap();
+        let huge = ReversalLabeller::station(plane(9e159), 10.0, 0.0, -1.0, 0.0).unwrap();
+        assert!((unit.0 - huge.0).abs() <= 1e-12 * unit.0.abs().max(1.0));
+        assert!(huge.1.is_finite());
+        assert!(
+            huge.1 >= 0.5 * unit.1,
+            "bound {} at scale 9e159 against {} at unit scale",
+            huge.1,
+            unit.1
+        );
+    }
 }
