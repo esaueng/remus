@@ -722,7 +722,24 @@ impl ReversalLabeller {
                         defect,
                     }
                 }
-                _ => return None,
+                // A support whose stored carrier is not the kind it was
+                // planned from is not re-read: the collapse stays unproven.
+                (
+                    Support::Disk { .. },
+                    FaceSurface::Nurbs(_)
+                    | FaceSurface::Cylinder(_)
+                    | FaceSurface::Cone(_)
+                    | FaceSurface::Sphere(_)
+                    | FaceSurface::Torus(_),
+                )
+                | (
+                    Support::Sphere { .. },
+                    FaceSurface::Plane { .. }
+                    | FaceSurface::Nurbs(_)
+                    | FaceSurface::Cylinder(_)
+                    | FaceSurface::Cone(_)
+                    | FaceSurface::Torus(_),
+                ) => return None,
             };
         }
         Some(Self {
@@ -1220,7 +1237,8 @@ mod labeller_tests {
     fn plane(scale: f64) -> SoundSupport {
         // A floor plane read in the wall frame, scaled as a whole: the same
         // geometric plane whatever `scale` is.
-        let (n_x, n_y, n_a) = (0.0, -0.7071, 0.7071);
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let (n_x, n_y, n_a) = (0.0, -half, half);
         let k = 20.0;
         SoundSupport::Plane {
             k: k * scale,
