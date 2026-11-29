@@ -309,10 +309,23 @@ rebuild.
   so the cutter's face inside the boss was dropped. The builder now
   proves the solid inside every constraint before it answers: each
   constraint's excess is a convex function, every admitted face is ruled,
-  so its largest value over the solid lies on an edge, and every edge is
-  bounded exactly (lines, arcs and ellipse arcs in closed form, NURBS by
-  their control hulls).
+  so its largest value over the solid lies on an edge, and each edge is
+  read point by point. A segment is exact at its ends, a positive-weight
+  NURBS is bounded by its control polygon, and a circle or ellipse arc is
+  read as a degree-two trigonometric polynomial bounded by samples and its
+  second derivative, bisected near a touch. A cone's seam generator, whose
+  radius runs from one rim's to the other's, and an oblique rim on a
+  cylinder lie on their constraint and pass. The first version of this
+  proof read a round constraint as the edge's largest radius less its
+  least allowed one. That declined the model for every seamed cone and
+  every oblique rim (found in review of #2055).
 
+Regression tests for the classifier cover cones between oblique planes,
+built from exact topology since the engine cannot yet cut a cone along an
+ellipse (`oblique_cone_tests` in `crates/algo/src/classifier/analytic.rs`,
+with the edge bounds in `round_bound_tests`), and a cylinder under an
+oblique cap through the public split
+(`crates/operations/tests/regress_convex_analytic_classifier.rs`).
 Regression tests through the public boolean API
 (`crates/operations/tests/regress_boss_witness_booleans.rs`) check closed-form
 volumes, strict validation, watertight meshes and ray-cast probes at scales

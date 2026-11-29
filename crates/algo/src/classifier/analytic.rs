@@ -1382,7 +1382,12 @@ fn solid_within_constraints(
                     let level = axis.dot(Vec3::new(origin.x(), origin.y(), origin.z()));
                     if span.support(axis) > level + z_max + slack
                         || span.support(-axis) > -(level + z_min) + slack
-                        || span.radial(origin, axis) > radius + slack
+                        || !span.within_round(
+                            origin,
+                            axis,
+                            (radius, Vec3::new(0.0, 0.0, 0.0)),
+                            slack,
+                        )
                     {
                         return Some(false);
                     }
@@ -1401,10 +1406,13 @@ fn solid_within_constraints(
                         0.0
                     };
                     // The cone's radius at a point is `r_min + slope ·
-                    // (axis · p − level − z_min)`; its least value over the
-                    // edge bounds the excess from above.
-                    let least = r_min - slope * (level + z_min) - span.support(-(axis * slope));
-                    if span.radial(origin, axis) - least > slack {
+                    // (axis · p − level − z_min)`, affine in the point; the
+                    // excess is read against it point by point, never as
+                    // the edge's largest radius less its least allowed one,
+                    // which a generator running from one rim to the other
+                    // would fail although it lies on the cone.
+                    let affine = (r_min - slope * (level + z_min), axis * slope);
+                    if !span.within_round(origin, axis, affine, slack) {
                         return Some(false);
                     }
                 }
@@ -1486,37 +1494,159 @@ impl EdgeSpan {
                 b,
                 t0,
                 t1,
-            } => {
-                let base = direction.dot(Vec3::new(center.x(), center.y(), center.z()));
-                let (alpha, beta) = (a * direction.dot(*u), b * direction.dot(*v));
-                let at = |t: f64| base + alpha.mul_add(t.cos(), beta * t.sin());
-                let peak = beta.atan2(alpha);
-                let turn = std::f64::consts::TAU;
-                let reached = peak + turn * ((t0 - peak) / turn).ceil();
-                if reached <= *t1 {
-                    base + alpha.hypot(beta)
-                } else {
-                    at(*t0).max(at(*t1))
-                }
-            }
+            } => trig_affine_max(
+                direction.dot(Vec3::new(center.x(), center.y(), center.z())),
+                a * direction.dot(*u),
+                b * direction.dot(*v),
+                *t0,
+                *t1,
+            ),
         }
     }
 
-    /// An upper bound of the distance from the axis through `origin` along
-    /// the unit `axis` over the edge.
-    fn radial(&self, origin: Point3, axis: Vec3) -> f64 {
-        let off_axis = |p: Point3| {
-            let diff = p - origin;
-            (diff - axis * diff.dot(axis)).length()
-        };
+    /// Whether every point `p` of the edge lies within `slack` of the round
+    /// constraint about the axis through `origin` along the unit `axis`:
+    /// `|p − axis line| ≤ k + w · p + slack`, the allowed radius `(k, w)`
+    /// affine in the point (a cylinder's `(R, 0)`, a cone's linear law).
+    /// `false` when that is not proven.
+    ///
+    /// The excess `|p − axis line| − (k + w · p)` is convex in `p`. On a hull
+    /// it is largest at a hull point (exact for a segment, an upper bound for
+    /// a control polygon). On a conic it is read exactly enough: see
+    /// [`conic_within_round`].
+    fn within_round(&self, origin: Point3, axis: Vec3, (k, w): (f64, Vec3), slack: f64) -> bool {
         match self {
-            Self::Hull(points) => points
-                .iter()
-                .map(|&p| off_axis(p))
-                .fold(f64::NEG_INFINITY, f64::max),
-            Self::Conic { center, a, b, .. } => off_axis(*center) + a.max(*b),
+            Self::Hull(points) => points.iter().all(|&p| {
+                let diff = p - origin;
+                let off_axis = (diff - axis * diff.dot(axis)).length();
+                off_axis - (k + w.dot(Vec3::new(p.x(), p.y(), p.z()))) <= slack
+            }),
+            Self::Conic { .. } => conic_within_round(self, origin, axis, (k, w), slack),
         }
     }
+}
+
+/// The largest value of `base + alpha·cos t + beta·sin t` over `[t0, t1]`.
+fn trig_affine_max(base: f64, alpha: f64, beta: f64, t0: f64, t1: f64) -> f64 {
+    let at = |t: f64| base + alpha.mul_add(t.cos(), beta * t.sin());
+    let peak = beta.atan2(alpha);
+    let turn = std::f64::consts::TAU;
+    let reached = peak + turn * ((t0 - peak) / turn).ceil();
+    if reached <= t1 {
+        base + alpha.hypot(beta)
+    } else {
+        at(t0).max(at(t1))
+    }
+}
+
+/// Grid intervals a conic's round test starts from, and the most samples it
+/// takes, bisecting the intervals it cannot decide, before it leaves the
+/// test unproven.
+const ROUND_GRID: (usize, usize) = (16, 4096);
+
+/// [`EdgeSpan::within_round`] on the conic arc `p(t) = c + a·cos t·u +
+/// b·sin t·v`, `t ∈ [t0, t1]`.
+///
+/// With `r(t) = k + w · p(t) + slack`, affine in `cos t` and `sin t`, the
+/// test is `g(t) = |p(t) − axis line|² − r(t)² ≤ 0` together with
+/// `r(t) ≥ 0`. Both squares are trigonometric polynomials of degree two, so
+/// `g = C0 + C1 cos t + S1 sin t + C2 cos 2t + S2 sin 2t` and
+/// `|g''| ≤ M = |C1| + |S1| + 4(|C2| + |S2|)`. Between grid samples `h` apart
+/// `g` exceeds the chord through its samples by at most `M h² / 8`, so
+/// an interval whose larger end sample plus `M h² / 8` is at most zero
+/// is proven. A conic on the constraint's own surface cancels to
+/// `g ≈ −2 r · slack` with `M` near zero, and the first grid decides. A
+/// sample above zero refuses; an interval that cannot be decided is
+/// bisected, within the sample budget of [`ROUND_GRID`], and the test is
+/// refused when the budget runs out (a touch is refined only around the
+/// touch).
+fn conic_within_round(
+    span: &EdgeSpan,
+    origin: Point3,
+    axis: Vec3,
+    (k, w): (f64, Vec3),
+    slack: f64,
+) -> bool {
+    let EdgeSpan::Conic {
+        center,
+        u,
+        v,
+        a,
+        b,
+        t0,
+        t1,
+    } = *span
+    else {
+        return false;
+    };
+    let perp = |x: Vec3| x - axis * x.dot(axis);
+    let offset = perp(center - origin);
+    let (pu, pv) = (perp(u) * a, perp(v) * b);
+    // |p − axis line|² = |offset + pu cos t + pv sin t|².
+    let (q0, qc, qs) = (
+        offset.dot(offset),
+        2.0 * offset.dot(pu),
+        2.0 * offset.dot(pv),
+    );
+    let (quu, qvv, quv) = (pu.dot(pu), pv.dot(pv), 2.0 * pu.dot(pv));
+    // r(t) = k0 + k1 cos t + k2 sin t.
+    let k0 = k + w.dot(Vec3::new(center.x(), center.y(), center.z())) + slack;
+    let (k1, k2) = (a * w.dot(u), b * w.dot(v));
+    if -trig_affine_max(-k0, -k1, -k2, t0, t1) < 0.0 {
+        return false;
+    }
+    let c0 = q0 + 0.5 * (quu + qvv) - (k0 * k0 + 0.5 * (k1 * k1 + k2 * k2));
+    let c1 = qc - 2.0 * k0 * k1;
+    let s1 = qs - 2.0 * k0 * k2;
+    let c2 = 0.5 * (quu - qvv) - 0.5 * (k1 * k1 - k2 * k2);
+    let s2 = 0.5 * quv - k1 * k2;
+    let g = |t: f64| {
+        let (sin, cos) = t.sin_cos();
+        let (sin2, cos2) = (2.0 * t).sin_cos();
+        c0 + c1 * cos + s1 * sin + c2 * cos2 + s2 * sin2
+    };
+    let bound = c1.abs() + s1.abs() + 4.0 * (c2.abs() + s2.abs());
+    let (first, cap) = ROUND_GRID;
+    #[allow(clippy::cast_precision_loss)]
+    let h = (t1 - t0) / first as f64;
+    let mut pending: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(first);
+    let mut previous = (t0, g(t0));
+    if previous.1 > 0.0 {
+        return false;
+    }
+    for step in 1..=first {
+        #[allow(clippy::cast_precision_loss)]
+        let t = if step == first {
+            t1
+        } else {
+            h.mul_add(step as f64, t0)
+        };
+        let value = g(t);
+        if value > 0.0 {
+            return false;
+        }
+        pending.push((previous.0, previous.1, t, value));
+        previous = (t, value);
+    }
+    let mut evaluations = first + 1;
+    while let Some((ta, ga, tb, gb)) = pending.pop() {
+        let width = tb - ta;
+        if ga.max(gb) + bound * width * width / 8.0 <= 0.0 {
+            continue;
+        }
+        if evaluations >= cap {
+            return false;
+        }
+        let tm = 0.5 * (ta + tb);
+        let gm = g(tm);
+        evaluations += 1;
+        if gm > 0.0 {
+            return false;
+        }
+        pending.push((ta, ga, tm, gm));
+        pending.push((tm, gm, tb, gb));
+    }
+    true
 }
 
 /// Compute axial extent (z_min, z_max) of a wire's vertices along an axis.
@@ -1723,5 +1853,345 @@ mod pipe_guard_tests {
             "a genuine within-radius pillar should still build a Cylinder classifier; got {:?}",
             c.map(|_| "non-cylinder")
         );
+    }
+}
+
+#[cfg(test)]
+mod round_bound_tests {
+    //! The round constraints' edge bounds against closed-form edges: a
+    //! cone's seam generator running rim to rim, an oblique ellipse rim on a
+    //! cylinder, and circle arcs bulging past a cylinder, at three scales.
+
+    use super::*;
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+    const SLACK: f64 = 1e-6;
+    const SCALES: [f64; 3] = [1e-3, 1.0, 1e3];
+
+    fn z() -> Vec3 {
+        Vec3::new(0.0, 0.0, 1.0)
+    }
+
+    /// The generator of the cone `|p − z axis| = z / 4` from `z = 4` to
+    /// `z = 8` lies on the cone: it passes, though its largest radius (2)
+    /// exceeds the cone's least radius along it (1). Pushed out by a
+    /// hundredth of its radius it fails.
+    #[test]
+    fn cone_seam_generator_passes_and_a_pushed_one_fails() {
+        for s in SCALES {
+            let cone = (0.0, z() * 0.25);
+            let on = EdgeSpan::Hull(vec![
+                Point3::new(s, 0.0, 4.0 * s),
+                Point3::new(2.0 * s, 0.0, 8.0 * s),
+            ]);
+            assert!(
+                on.within_round(Point3::new(0.0, 0.0, 0.0), z(), cone, SLACK),
+                "scale {s}"
+            );
+            let off = EdgeSpan::Hull(vec![
+                Point3::new(1.01 * s, 0.0, 4.0 * s),
+                Point3::new(2.02 * s, 0.0, 8.0 * s),
+            ]);
+            assert!(
+                !off.within_round(Point3::new(0.0, 0.0, 0.0), z(), cone, SLACK),
+                "scale {s}"
+            );
+        }
+    }
+
+    /// The rim the plane `z = 10 + 2x` cuts from the cylinder of radius 2
+    /// about the z axis: semi-axes `2√5` (tilted) and 2. It lies on the
+    /// cylinder, so it passes at radius 2 and fails at 1.9.
+    #[test]
+    fn oblique_ellipse_rim_on_its_cylinder() {
+        for s in SCALES {
+            let rim = EdgeSpan::Conic {
+                center: Point3::new(0.0, 0.0, 10.0 * s),
+                u: Vec3::new(1.0, 0.0, 2.0) * (1.0 / 5.0_f64.sqrt()),
+                v: Vec3::new(0.0, 1.0, 0.0),
+                a: 2.0 * 5.0_f64.sqrt() * s,
+                b: 2.0 * s,
+                t0: 0.0,
+                t1: TAU,
+            };
+            let origin = Point3::new(0.0, 0.0, 0.0);
+            let zero = Vec3::new(0.0, 0.0, 0.0);
+            assert!(
+                rim.within_round(origin, z(), (2.0 * s, zero), SLACK),
+                "scale {s}"
+            );
+            assert!(
+                !rim.within_round(origin, z(), (1.9 * s, zero), SLACK),
+                "scale {s}"
+            );
+        }
+    }
+
+    /// The circle of radius 1 about `(3, 0, 0)`: whole, it reaches radius 4
+    /// from the z axis; its far half `t ∈ [π/2, 3π/2]` reaches only √10.
+    #[test]
+    fn circle_arcs_read_over_their_own_span() {
+        for s in SCALES {
+            let arc = |t0: f64, t1: f64| EdgeSpan::Conic {
+                center: Point3::new(3.0 * s, 0.0, 0.0),
+                u: Vec3::new(1.0, 0.0, 0.0),
+                v: Vec3::new(0.0, 1.0, 0.0),
+                a: s,
+                b: s,
+                t0,
+                t1,
+            };
+            let origin = Point3::new(0.0, 0.0, 0.0);
+            let zero = Vec3::new(0.0, 0.0, 0.0);
+            let within = |span: &EdgeSpan, radius: f64| {
+                span.within_round(origin, z(), (radius * s, zero), SLACK)
+            };
+            assert!(within(&arc(0.0, TAU), 4.0), "scale {s}");
+            assert!(!within(&arc(0.0, TAU), 3.99), "scale {s}");
+            let far = arc(FRAC_PI_2, 3.0 * FRAC_PI_2);
+            assert!(within(&far, 10.0_f64.sqrt() + 1e-4), "scale {s}");
+            assert!(!within(&far, 10.0_f64.sqrt() - 0.01), "scale {s}");
+            // The plane support reads the same span: the far half reaches
+            // x = 3 at its ends, the whole circle x = 4.
+            assert!((far.support(Vec3::new(1.0, 0.0, 0.0)) - 3.0 * s).abs() < 1e-12 * s.max(1.0));
+            assert!(
+                (arc(0.0, PI).support(Vec3::new(1.0, 0.0, 0.0)) - 4.0 * s).abs()
+                    < 1e-12 * s.max(1.0)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod oblique_cone_tests {
+    //! The convex model on cones between oblique planes, built from exact
+    //! topology (the boolean engine and the plane split cannot yet cut a
+    //! cone along an ellipse): the cone `|p − z axis| ≤ z / 4`, with each
+    //! elliptical rim split at its axial extrema and a seam generator at
+    //! `+x` running from rim to rim (or from the apex). The seam's radius
+    //! runs from one rim's to the other's; it lies on the cone, and the model
+    //! must be built. At three scales.
+
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use remus_math::curves::Ellipse3D;
+    use remus_math::surfaces::ConicalSurface;
+    use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
+    use remus_topology::face::Face;
+    use remus_topology::shell::Shell;
+    use remus_topology::solid::Solid;
+    use remus_topology::vertex::{Vertex, VertexId};
+    use remus_topology::wire::{OrientedEdge, Wire};
+
+    const SCALES: [f64; 3] = [1e-3, 1.0, 1e3];
+
+    fn root5() -> f64 {
+        5.0_f64.sqrt()
+    }
+
+    /// The rim the plane `z − 2x = c` cuts from the cone, as its two halves
+    /// between `t = 0` (`(c/2, 0, 2c)`, on the seam) and `t = π`.
+    fn rim(topo: &mut Topology, s: f64, c: f64) -> (VertexId, [EdgeId; 2]) {
+        let ellipse = Ellipse3D::new_with_ref(
+            Point3::new(c / 6.0 * s, 0.0, 4.0 * c / 3.0 * s),
+            Vec3::new(-2.0, 0.0, 1.0),
+            c * root5() / 3.0 * s,
+            c / (2.0 * 3.0_f64.sqrt()) * s,
+            Vec3::new(1.0, 0.0, 2.0),
+        )
+        .unwrap();
+        let top = topo.add_vertex(Vertex::new(ellipse.evaluate(0.0), 1e-7));
+        let low = topo.add_vertex(Vertex::new(ellipse.evaluate(std::f64::consts::PI), 1e-7));
+        let first = topo.add_edge(Edge::new(top, low, EdgeCurve::Ellipse(ellipse.clone())));
+        let second = topo.add_edge(Edge::new(low, top, EdgeCurve::Ellipse(ellipse)));
+        (top, [first, second])
+    }
+
+    fn wire(topo: &mut Topology, edges: &[(EdgeId, bool)]) -> remus_topology::wire::WireId {
+        topo.add_wire(
+            Wire::new(
+                edges
+                    .iter()
+                    .map(|&(edge, forward)| OrientedEdge::new(edge, forward))
+                    .collect(),
+                true,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn cone_surface() -> FaceSurface {
+        FaceSurface::Cone(
+            ConicalSurface::new(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                4.0_f64.atan(),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// The cap on `z − 2x = c`, outward along `−(−2, 0, 1)` when `lower`.
+    fn cap(
+        topo: &mut Topology,
+        s: f64,
+        c: f64,
+        lower: bool,
+        edges: [EdgeId; 2],
+    ) -> remus_topology::face::FaceId {
+        let sign = if lower { -1.0 } else { 1.0 };
+        let normal = Vec3::new(-2.0, 0.0, 1.0) * (sign / root5());
+        let outer = wire(topo, &[(edges[0], true), (edges[1], true)]);
+        topo.add_face(Face::new(
+            outer,
+            vec![],
+            FaceSurface::Plane {
+                normal,
+                d: sign * c * s / root5(),
+            },
+        ))
+    }
+
+    /// Between the planes `z − 2x = 2` and `z − 2x = 4` (the review's solid).
+    fn frustum(topo: &mut Topology, s: f64) -> SolidId {
+        let (low_top, low) = rim(topo, s, 2.0);
+        let (high_top, high) = rim(topo, s, 4.0);
+        let seam = topo.add_edge(Edge::new(low_top, high_top, EdgeCurve::Line));
+        let side = wire(
+            topo,
+            &[
+                (low[0], true),
+                (low[1], true),
+                (seam, true),
+                (high[0], true),
+                (high[1], true),
+                (seam, false),
+            ],
+        );
+        let side = topo.add_face(Face::new(side, vec![], cone_surface()));
+        let bottom = cap(topo, s, 2.0, true, low);
+        let top = cap(topo, s, 4.0, false, high);
+        let shell = topo.add_shell(Shell::new(vec![side, bottom, top]).unwrap());
+        topo.add_solid(Solid::new(shell, vec![]))
+    }
+
+    /// From the apex up to the plane `z − 2x = 4`.
+    fn pointed(topo: &mut Topology, s: f64) -> SolidId {
+        let apex = topo.add_vertex(Vertex::new(Point3::new(0.0, 0.0, 0.0), 1e-7));
+        let (high_top, high) = rim(topo, s, 4.0);
+        let seam = topo.add_edge(Edge::new(apex, high_top, EdgeCurve::Line));
+        let side = wire(
+            topo,
+            &[
+                (seam, true),
+                (high[0], true),
+                (high[1], true),
+                (seam, false),
+            ],
+        );
+        let side = topo.add_face(Face::new(side, vec![], cone_surface()));
+        let top = cap(topo, s, 4.0, false, high);
+        let shell = topo.add_shell(Shell::new(vec![side, top]).unwrap());
+        topo.add_solid(Solid::new(shell, vec![]))
+    }
+
+    fn check(
+        topo: &Topology,
+        solid: SolidId,
+        s: f64,
+        probes: &[([f64; 3], FaceClass)],
+        label: &str,
+    ) {
+        let model = try_build_analytic_classifier(topo, solid);
+        assert!(
+            matches!(model, Some(AnalyticClassifier::ConvexAnalytic { .. })),
+            "{label} at scale {s}: the convex model must be built"
+        );
+        for &(p, want) in probes {
+            let point = Point3::new(p[0] * s, p[1] * s, p[2] * s);
+            assert_eq!(
+                classify_analytic(topo, solid, point),
+                Some(want),
+                "{label} at scale {s}: {p:?}"
+            );
+        }
+    }
+
+    /// `(0.6, 0.05, 3)` is inside the cone but below the lower cap
+    /// (`z − 2x = 1.8`): Outside, as on main.
+    #[test]
+    fn frustum_between_oblique_planes() {
+        for s in SCALES {
+            let mut topo = Topology::new();
+            let solid = frustum(&mut topo, s);
+            check(
+                &topo,
+                solid,
+                s,
+                &[
+                    ([0.6, 0.05, 3.0], FaceClass::Outside),
+                    ([0.5, 0.0, 4.0], FaceClass::Inside),
+                    ([1.5, 0.0, 6.5], FaceClass::Inside),
+                    ([0.0, 0.0, 1.0], FaceClass::Outside),
+                    ([1.2, 0.0, 4.0], FaceClass::Outside),
+                    ([0.0, 0.0, 5.0], FaceClass::Outside),
+                ],
+                "frustum",
+            );
+        }
+    }
+
+    #[test]
+    fn pointed_cone_under_an_oblique_plane() {
+        for s in SCALES {
+            let mut topo = Topology::new();
+            let solid = pointed(&mut topo, s);
+            check(
+                &topo,
+                solid,
+                s,
+                &[
+                    ([0.0, 0.0, 1.0], FaceClass::Inside),
+                    ([1.5, 0.0, 6.8], FaceClass::Inside),
+                    ([0.3, 0.0, 1.0], FaceClass::Outside),
+                    ([0.0, 0.0, 5.0], FaceClass::Outside),
+                    ([1.2, 0.0, 7.0], FaceClass::Outside),
+                    ([0.0, 0.0, -0.5], FaceClass::Outside),
+                ],
+                "pointed cone",
+            );
+        }
+    }
+
+    /// A seam pushed off the cone by a hundredth of its radius declines the
+    /// model: the solid is then not the model's intersection.
+    #[test]
+    fn frustum_with_a_seam_off_the_cone_is_declined() {
+        let mut topo = Topology::new();
+        let (low_top, low) = rim(&mut topo, 1.0, 2.0);
+        let (high_top, high) = rim(&mut topo, 1.0, 4.0);
+        let bulge = topo.add_vertex(Vertex::new(Point3::new(1.53, 0.0, 6.0), 1e-7));
+        let seam_a = topo.add_edge(Edge::new(low_top, bulge, EdgeCurve::Line));
+        let seam_b = topo.add_edge(Edge::new(bulge, high_top, EdgeCurve::Line));
+        let side = wire(
+            &mut topo,
+            &[
+                (low[0], true),
+                (low[1], true),
+                (seam_a, true),
+                (seam_b, true),
+                (high[0], true),
+                (high[1], true),
+                (seam_b, false),
+                (seam_a, false),
+            ],
+        );
+        let side = topo.add_face(Face::new(side, vec![], cone_surface()));
+        let bottom = cap(&mut topo, 1.0, 2.0, true, low);
+        let top = cap(&mut topo, 1.0, 4.0, false, high);
+        let shell = topo.add_shell(Shell::new(vec![side, bottom, top]).unwrap());
+        let solid = topo.add_solid(Solid::new(shell, vec![]));
+        assert!(try_build_analytic_classifier(&topo, solid).is_none());
     }
 }
