@@ -739,6 +739,11 @@ fn weights_resolve(surface: &NurbsSurface, u: f64, v: f64) -> bool {
     let span_v = crate::nurbs::basis::find_span(cols, pv, v, knots_v);
     let nu = crate::nurbs::basis::basis_funs(span_u, u, pu, knots_u);
     let nv = crate::nurbs::basis::basis_funs(span_v, v, pv, knots_v);
+    // A non-finite basis value (knot spans near the f64 range) would read as
+    // zero through `max(0.0)` below and leave the evaluators' denominators NaN.
+    if !nu.iter().chain(nv.iter()).all(|value| value.is_finite()) {
+        return false;
+    }
     let mut largest = 0.0_f64;
     for (i, &n_i) in nu.iter().enumerate() {
         for (j, &n_j) in nv.iter().enumerate() {
