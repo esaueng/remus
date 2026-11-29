@@ -254,3 +254,97 @@ fn a_step_across_a_knot_is_not_trusted_as_negligible() {
     let found = project_point_to_surface_with_grid(&surface, point, 1e-6, &spans).unwrap();
     assert!(found.distance < 1e-6, "span grid: {}", found.distance);
 }
+
+/// A degree-(1, 1) patch with rows `(x, 0, z)` and `(x, 1, z)` over clamped
+/// `v` breakpoints, each row weighted alike.
+fn strip_patch(params: &[f64], xs: &[f64], z: f64, weights: &[f64]) -> NurbsSurface {
+    let mut knots_v = vec![params[0]];
+    knots_v.extend_from_slice(params);
+    knots_v.push(params[params.len() - 1]);
+    let row = |y: f64| xs.iter().map(|&x| Point3::new(x, y, z)).collect::<Vec<_>>();
+    NurbsSurface::new(
+        1,
+        1,
+        vec![0.0, 0.0, 1.0, 1.0],
+        knots_v,
+        vec![row(0.0), row(1.0)],
+        vec![weights.to_vec(), weights.to_vec()],
+    )
+    .unwrap()
+}
+
+/// Review witness: weights spanning 408 decades. Plain Newton cycles from
+/// (0.5, 0.125); the first halved trial of the retry reached v = 0.5, where
+/// both active weights underflow to zero once divided by the largest, and
+/// the derivative solve's denominator assertion fired (a panic in debug
+/// builds). The trial must be rejected unread; the call fails as on `main`
+/// or reaches the point.
+#[test]
+fn a_trial_whose_weights_underflow_is_never_evaluated() {
+    let surface = strip_patch(
+        &[0.0, 0.1875, 0.25, 0.375, 0.625, 0.75, 1.0],
+        &[-0.875, -0.6875, -1.0, 2.0, 3.0, 1.25, 1.75],
+        0.0,
+        &[1e308, 1e308, 1e308, 1e-100, 1e-100, 1e308, 1e308],
+    );
+    let point = Point3::new(0.0, 0.5, 0.0);
+    assert!(
+        refine_from(&surface, point, 1e-6, (0.5, 0.125), MAX_ITERATIONS).is_err(),
+        "the witness no longer makes plain Newton cycle"
+    );
+    assert!(!weights_resolve(&surface, 0.5, 0.5), "the witness's trial");
+    let answers = [
+        descend_from(&surface, point, 1e-6, (0.5, 0.125), MAX_ITERATIONS),
+        project_point_to_surface(&surface, point, 1e-6).ok(),
+    ];
+    for found in answers.into_iter().flatten() {
+        assert!(
+            (surface.evaluate(found.u, found.v) - point).length() < 1e-6,
+            "Ok at ({}, {}) with distance {}",
+            found.u,
+            found.v,
+            found.distance
+        );
+    }
+}
+
+/// Review witness: far from the origin the derivative solve rounded the
+/// height `1e9` up to the query's `1e9.next_up()`, and the retry reported a
+/// foot 1.15e-15 off where the public `evaluate` at the same parameters is
+/// 1.19e-7 off, past the 1e-8 tolerance. Success is read on `evaluate`.
+#[test]
+fn a_foot_is_measured_on_the_public_evaluator() {
+    let surface = strip_patch(
+        &[
+            0.0,
+            0.1875,
+            0.25,
+            0.5,
+            0.507_812_5,
+            0.523_437_5,
+            0.625,
+            0.75,
+            1.0,
+        ],
+        &[-0.875, -0.6875, -1.0, -1.0, -1.0, 1.0625, 2.0, 1.25, 1.75],
+        1e9,
+        &[1.0; 9],
+    );
+    let point = Point3::new(0.020_04, 0.1875, 1e9_f64.next_up());
+    let tolerance = 1e-8;
+    let answers = [
+        descend_from(&surface, point, tolerance, (0.25, 0.125), MAX_ITERATIONS),
+        project_point_to_surface(&surface, point, tolerance).ok(),
+    ];
+    for found in answers.into_iter().flatten() {
+        let at = surface.evaluate(found.u, found.v);
+        assert!(
+            (at - point).length() < tolerance && found.point == at,
+            "Ok at ({}, {}) reporting {} where evaluate is {} off",
+            found.u,
+            found.v,
+            found.distance,
+            (at - point).length()
+        );
+    }
+}

@@ -585,8 +585,10 @@ fn refine_or_descend_from(
 
 /// Projected Gauss–Newton from `seed` with a backtracking line search, for
 /// projections plain Newton fails to converge on. Succeeds only on reaching
-/// the point itself — the surface within `tolerance` of it, read afresh at
-/// the final parameters — and is `None` otherwise.
+/// the point itself — [`NurbsSurface::evaluate`] within `tolerance` of it at
+/// the final parameters — and is `None` otherwise. Trial steps where the
+/// rational denominator may not resolve ([`weights_resolve`]) are halved
+/// again rather than evaluated.
 ///
 /// The undamped iteration of [`surface_newton_refine`] linearises the surface
 /// at its current iterate and takes the whole step. Where the parameter speed
@@ -625,21 +627,25 @@ fn descend_from(
     let mut scratch = DerivativeScratch::new();
     // The last pass only reads the final iterate.
     for pass in 0..=max_iterations {
-        let (position, deriv_u, deriv_v) = scratch.point_and_partials_from(surface, u, v);
-        let s_pt = Point3::new(position.x(), position.y(), position.z());
-        let r = s_pt - point;
-        let dist = r.length();
-        if dist < tolerance {
+        // Success is read on the public evaluator every caller measures with:
+        // the derivative solve rounds differently, and far from the origin
+        // its point can land on the query while `evaluate` does not.
+        let reached = surface.evaluate(u, v);
+        let reached_distance = (reached - point).length();
+        if reached_distance < tolerance {
             return Some(SurfaceProjection {
                 u,
                 v,
-                point: s_pt,
-                distance: dist,
+                point: reached,
+                distance: reached_distance,
             });
         }
         if pass == max_iterations {
             break;
         }
+        let (position, deriv_u, deriv_v) = scratch.point_and_partials_from(surface, u, v);
+        let r = Point3::new(position.x(), position.y(), position.z()) - point;
+        let dist = r.length();
         let (g_u, g_v) = (deriv_u.dot(r), deriv_v.dot(r));
         let j00 = deriv_u.dot(deriv_u);
         let j01 = deriv_u.dot(deriv_v);
@@ -684,6 +690,12 @@ fn descend_from(
         for _ in 0..MAX_HALVINGS {
             let u_new = advance_parameter(u, delta_u * scale, u_min, u_max, closed.0);
             let v_new = advance_parameter(v, delta_v * scale, v_min, v_max, closed.1);
+            // A trial where the rational denominator can vanish is rejected
+            // before any evaluator reads it.
+            if !weights_resolve(surface, u_new, v_new) {
+                scale *= 0.5;
+                continue;
+            }
             let (candidate, _, _) = scratch.point_and_partials_from(surface, u_new, v_new);
             let candidate = Point3::new(candidate.x(), candidate.y(), candidate.z());
             if (candidate - point).length() <= ceiling {
@@ -695,6 +707,46 @@ fn descend_from(
         (u, v) = accepted?;
     }
     None
+}
+
+/// Smallest weighted basis term at which [`weights_resolve`] trusts a
+/// rational denominator.
+const RESOLVED_WEIGHT_TERM: f64 = 1e-200;
+
+/// Whether every evaluator of `surface` reads a finite, positive rational
+/// denominator at `(u, v)`.
+///
+/// Each evaluator sums terms `N_i(u) · N_j(v) · w_ij / max_weight` over the
+/// active control points, multiplying and dividing in its own order. Every
+/// factor lies in `[0, 1]` once divided by the largest weight, so whatever
+/// the order, every intermediate of a term is at least the term itself: a
+/// term of at least [`RESOLVED_WEIGHT_TERM`] reaches the sum unrounded to
+/// zero, and the sum of at most a few hundred terms no larger than one is
+/// finite. Where every term is smaller, weights spanning hundreds of decades
+/// can underflow to a zero denominator that the evaluators assert against.
+fn weights_resolve(surface: &NurbsSurface, u: f64, v: f64) -> bool {
+    let scale = surface.max_weight();
+    if !(scale.is_finite() && scale > 0.0) {
+        return false;
+    }
+    let (pu, pv) = (surface.degree_u(), surface.degree_v());
+    let weights = surface.weights();
+    let (rows, cols) = (weights.len(), weights[0].len());
+    let (knots_u, knots_v) = (surface.knots_u(), surface.knots_v());
+    let u = u.clamp(knots_u[pu], knots_u[rows]);
+    let v = v.clamp(knots_v[pv], knots_v[cols]);
+    let span_u = crate::nurbs::basis::find_span(rows, pu, u, knots_u);
+    let span_v = crate::nurbs::basis::find_span(cols, pv, v, knots_v);
+    let nu = crate::nurbs::basis::basis_funs(span_u, u, pu, knots_u);
+    let nv = crate::nurbs::basis::basis_funs(span_v, v, pv, knots_v);
+    let mut largest = 0.0_f64;
+    for (i, &n_i) in nu.iter().enumerate() {
+        for (j, &n_j) in nv.iter().enumerate() {
+            let w = weights[span_u - pu + i][span_v - pv + j] / scale;
+            largest = largest.max(n_i.max(0.0) * n_j.max(0.0) * w);
+        }
+    }
+    largest >= RESOLVED_WEIGHT_TERM
 }
 
 /// Newton-refine from `seed` — clamped into the knot domain — and package the
