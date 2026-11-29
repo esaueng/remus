@@ -1837,14 +1837,14 @@ pub(crate) fn resize_cylindrical_face_with_entity_evolution(
             FaceSurface::Cylinder(replacement),
         )?;
         // A full turn sweeps a whole annulus; a partial wall sweeps one over
-        // its exact (angle, height) footprint, read from the untouched source.
-        let radius_change = new_radius * new_radius - cylinder.radius() * cylinder.radius();
+        // its exact (angle, height) footprint, read from the untouched source,
+        // and slides the sides that lie off its axis along their planes.
         let expected = match before {
             Some(before) => {
                 let sleeve = if full_turn {
-                    PI * radius_change * height
+                    PI * (new_radius * new_radius - cylinder.radius() * cylinder.radius()) * height
                 } else {
-                    0.5 * radius_change * cylinder_wall_footprint(topo, face, &cylinder)?
+                    partial_wall_volume_change(topo, solid, face, &cylinder, new_radius)?
                 };
                 Some(if reversed {
                     before - sleeve
@@ -2031,25 +2031,104 @@ fn cylindrical_face_is_full_turn(
         }))
 }
 
-/// Exact area of a cylinder face's footprint in (angle, axial height).
+/// Exact volume change of resizing the outward partial wall `face` of
+/// `solid` to `new_radius`, read from the untouched source.
 ///
-/// The boundary of a wall bounded by axial lines and coaxial circles only
-/// changes angle along its circles, so Green's theorem gives the area as
-/// `|Σ level · signed sweep|` over those circles. Seam lines contribute
-/// nothing, so the sum is the same for a seamed or a seamless full band.
-fn cylinder_wall_footprint(
+/// By the divergence theorem with `F = ½ρ` (`ρ` the offset from the axis,
+/// `div F = 1`): a face normal to the axis carries no flux, the wall carries
+/// `½R²` times its exact `(angle, height)` footprint, and a plane parallel to
+/// the axis at distance `d` along its outward normal carries `½d` times its
+/// area. A side on a plane through the axis keeps its angle, so only the wall
+/// term changes: `½(R'² − R²)·footprint`. A side on a plane off the axis
+/// slides along it, from `s₀ = √(R² − d²)` to `s₁ = √(R'² − d²)` beside the
+/// plane's foot on the axis: that plane gains the strip `h·(s₀ − s₁)` and the
+/// rims ending on the side turn through the angle between the two contacts,
+/// which changes the footprint by `∮ w dθ` over the rims.
+fn partial_wall_volume_change(
     topo: &Topology,
+    solid: SolidId,
     face: FaceId,
-    cylinder: &remus_math::surfaces::CylindricalSurface,
+    cylinder: &CylindricalSurface,
+    new_radius: f64,
 ) -> Result<f64, crate::OperationsError> {
     use remus_topology::edge::EdgeCurve;
     let tolerance = Tolerance::new();
+    let radius = cylinder.radius();
     let axis = unit(cylinder.axis())?;
+    let origin = cylinder.origin();
+    let radial = |point: Point3| {
+        let offset = point - origin;
+        offset - axis * offset.dot(axis)
+    };
+    let adjacency = topo.build_adjacency(solid)?;
     let face_data = topo.face(face)?;
-    let mut area = 0.0;
-    for wire_id in
-        std::iter::once(face_data.outer_wire()).chain(face_data.inner_wires().iter().copied())
-    {
+    let wires: Vec<_> = std::iter::once(face_data.outer_wire())
+        .chain(face_data.inner_wires().iter().copied())
+        .collect();
+
+    // The angle each wall vertex on a side off the axis turns through, and
+    // the strips those sides' planes gain.
+    let mut turns: BTreeMap<usize, f64> = BTreeMap::new();
+    let mut strips = 0.0;
+    for &wire_id in &wires {
+        for oriented in topo.wire(wire_id)?.edges() {
+            let edge = topo.edge(oriented.edge())?;
+            if !matches!(edge.curve(), EdgeCurve::Line) {
+                continue;
+            }
+            // The wall's own seam borders the wall on both sides.
+            let Some(&side) = adjacency
+                .faces_for_edge(oriented.edge())
+                .iter()
+                .find(|&&neighbor| neighbor != face)
+            else {
+                continue;
+            };
+            let Some(normal) = topo.face(side)?.effective_plane_normal() else {
+                return Err(crate::OperationsError::InvalidInput {
+                    reason: "partial-cylinder side supports must be planar".into(),
+                });
+            };
+            let start = topo.vertex(edge.start())?.point();
+            let end = topo.vertex(edge.end())?.point();
+            let normal = unit(normal)?;
+            let distance = normal.dot(start - origin);
+            if distance.abs() <= tolerance.linear {
+                continue;
+            }
+            if normal.dot(axis).abs() > tolerance.angular
+                || distance.abs() >= radius.min(new_radius)
+            {
+                return Err(crate::OperationsError::InvalidInput {
+                    reason: "partial-cylinder side plane must be parallel to the axis and cut the wall at both radii".into(),
+                });
+            }
+            let before = radial(start);
+            let along = before - normal * distance;
+            let slide = along.length();
+            if slide <= tolerance.linear {
+                return Err(crate::OperationsError::InvalidInput {
+                    reason: "partial-cylinder side plane is tangent to the wall".into(),
+                });
+            }
+            let slid = new_radius
+                .mul_add(new_radius, -(distance * distance))
+                .sqrt();
+            let after = normal * distance + along * (slid / slide);
+            let turn = axis.dot(before.cross(after)).atan2(before.dot(after));
+            turns.insert(edge.start().index(), turn);
+            turns.insert(edge.end().index(), turn);
+            strips += 0.5 * distance * (end - start).length() * (slide - slid);
+        }
+    }
+
+    // The footprint by Green's theorem: the boundary only changes angle along
+    // its circles, so the area is `|Σ level · signed sweep|` over them (seam
+    // lines contribute nothing, so a seamed or seamless full band reads the
+    // same). Its change is the same sum over the turns of the sliding rim ends.
+    let mut footprint = 0.0;
+    let mut turned = 0.0;
+    for &wire_id in &wires {
         for oriented in topo.wire(wire_id)?.edges() {
             let edge = topo.edge(oriented.edge())?;
             match edge.curve() {
@@ -2072,10 +2151,17 @@ fn cylinder_wall_footprint(
                             reason: "partial-cylinder footprint requires trimmed rims".into(),
                         });
                     };
-                    let sense = circle.u_axis().cross(circle.v_axis()).dot(axis).signum()
-                        * if oriented.is_forward() { 1.0 } else { -1.0 };
-                    let level = (circle.center() - cylinder.origin()).dot(axis);
-                    area += level * span * sense;
+                    let forward = if oriented.is_forward() { 1.0 } else { -1.0 };
+                    let sense = circle.u_axis().cross(circle.v_axis()).dot(axis).signum() * forward;
+                    let level = (circle.center() - origin).dot(axis);
+                    footprint += level * span * sense;
+                    // A trim runs from the start vertex to the end vertex, and
+                    // the circle's parameter turns with the angle about its own
+                    // normal, so the span's sign and the sense's cancel.
+                    let turn = |vertex: remus_topology::vertex::VertexId| {
+                        turns.get(&vertex.index()).copied().unwrap_or(0.0)
+                    };
+                    turned += level * forward * (turn(edge.end()) - turn(edge.start()));
                 }
                 EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Ellipse(_)
@@ -2088,13 +2174,23 @@ fn cylinder_wall_footprint(
             }
         }
     }
-    let area = area.abs();
-    if !area.is_finite() || area <= tolerance.linear {
+    let resized = footprint + turned;
+    if !footprint.is_finite()
+        || !resized.is_finite()
+        || footprint.abs() <= tolerance.linear
+        || resized.abs() <= tolerance.linear
+        || footprint.signum() != resized.signum()
+    {
         return Err(crate::OperationsError::InvalidInput {
             reason: "partial-cylinder wall has no footprint".into(),
         });
     }
-    Ok(area)
+    Ok(0.5
+        * new_radius.mul_add(
+            new_radius * resized.abs(),
+            -(radius * radius * footprint.abs()),
+        )
+        + strips)
 }
 
 fn resize_partial_cylindrical_face(
@@ -2121,7 +2217,7 @@ fn resize_partial_cylindrical_face(
         cylinder.x_axis(),
     )?;
     remus_topology::transaction::run_transacted(topo, |topo| -> Result<_, crate::OperationsError> {
-        // The replacement layer certifies radial quarter-sector supports and
+        // The replacement layer certifies the wall's planar supports and
         // clearance before rebuilding their shared edges and cap boundaries.
         let result = crate::replace_surface::replace_surface(
             topo,
@@ -2131,17 +2227,10 @@ fn resize_partial_cylindrical_face(
         )?
         .solid;
         // The wall sweeps an annular prism over its exact (angle, height)
-        // footprint, so the volume changes by half the radius-squared change
-        // times that footprint's area.
+        // footprint; sides off the axis also slide along their planes.
         let expected = match before {
             Some(before) => {
-                let footprint = cylinder_wall_footprint(topo, face, cylinder)?;
-                Some(
-                    before
-                        + 0.5
-                            * (new_radius * new_radius - cylinder.radius() * cylinder.radius())
-                            * footprint,
-                )
+                Some(before + partial_wall_volume_change(topo, solid, face, cylinder, new_radius)?)
             }
             None => None,
         };
