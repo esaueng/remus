@@ -645,3 +645,153 @@ fn moving_a_tangent_corner_into_the_boss_is_exact() {
         );
     }
 }
+
+// ---- Review reproducers ------------------------------------------------
+
+/// The chamfered overhang boss with its left face re-limited to the drafted
+/// plane `x = z/10000` (review finding 1), its chamfer supports and every
+/// other face kept: the face's top edge moves `0.0018` along the top and
+/// the chamfer plane, its bottom edge stays. Moved in by 7 the face lies at
+/// `x ≥ 7`, past the boss's right extreme `x = 6`, so the boss detaches;
+/// the certificate must read a face whose normal is not exactly across the
+/// axis rather than skip it.
+fn drafted_overhang(topo: &mut Topology) -> (SolidId, FaceId) {
+    let mut solid = OVERHANG_BOSS.build(topo);
+    solid = chamfer_seams(topo, solid, OVERHANG_BOSS, 1.0);
+    let left = block_faces(topo, solid, OVERHANG_BOSS, Side::XMin);
+    assert_eq!(left.len(), 1, "one left face");
+    let face = left[0];
+    let slope = 1e-4;
+    let top = OVERHANG_BOSS.top;
+    // Each top vertex slides along the line where its other two faces meet.
+    for vertex in remus_topology::explorer::face_vertices(topo, face).unwrap() {
+        let point = topo.vertex(vertex).unwrap().point();
+        if (point.z() - top).abs() > 1e-9 {
+            continue;
+        }
+        let x = slope * top;
+        let other = solid_faces(topo, solid)
+            .unwrap()
+            .into_iter()
+            .find(|&candidate| {
+                candidate != face
+                    && remus_topology::explorer::face_vertices(topo, candidate)
+                        .unwrap()
+                        .contains(&vertex)
+                    && matches!(topo.face(candidate).unwrap().surface(),
+                        FaceSurface::Plane { normal, .. } if normal.z().abs() < 1e-9)
+            })
+            .expect("the vertex's vertical neighbour");
+        let FaceSurface::Plane { normal, d } = *topo.face(other).unwrap().surface() else {
+            unreachable!()
+        };
+        // normal · (x, y, top) = d.
+        let y = normal.z().mul_add(-top, normal.x().mul_add(-x, d)) / normal.y();
+        topo.vertex_mut(vertex)
+            .unwrap()
+            .set_point(Point3::new(x, y, top));
+    }
+    let FaceSurface::Plane { normal, .. } = *topo.face(face).unwrap().surface() else {
+        unreachable!()
+    };
+    let sign = normal.x().signum();
+    topo.face_mut(face)
+        .unwrap()
+        .set_surface(FaceSurface::Plane {
+            normal: remus_math::vec::Vec3::new(sign, 0.0, -sign * slope),
+            d: 0.0,
+        });
+    let report = validate_solid(topo, solid).unwrap();
+    assert_eq!(report.error_count(), 0, "drafted source: {report:?}");
+    (solid, face)
+}
+
+#[test]
+fn a_slightly_drafted_face_moved_until_the_boss_detaches_refuses() {
+    for distance in [-7.0, -4.0] {
+        let mut topo = Topology::new();
+        let (solid, face) = drafted_overhang(&mut topo);
+        assert_refuses_unchanged(
+            &mut topo,
+            solid,
+            |topo| move_faces(topo, solid, &[face], distance),
+            RefusalKind::Limit,
+            &format!("drafted x_min by {distance}"),
+        );
+    }
+}
+
+/// An r6 boss over `z ∈ [0, 10]` fused with two plates whose ends are buried
+/// in it: `[0, 12] × [4, 4.2] × [0, 5]` and `[−3.2, −3] × [0, 12] × [4, 10]`
+/// (review finding 3), shrunk to r4.8 with both ends still buried.
+fn two_plates(topo: &mut Topology, first_from: f64) -> SolidId {
+    let boss = make_cylinder(topo, 6.0, 10.0).unwrap();
+    let first = make_box(topo, 12.0 - first_from, 0.2, 5.0).unwrap();
+    transform_solid(topo, first, &Mat4::translation(first_from, 4.0, 0.0)).unwrap();
+    let second = make_box(topo, 0.2, 12.0, 6.0).unwrap();
+    transform_solid(topo, second, &Mat4::translation(-3.2, 0.0, 4.0)).unwrap();
+    let fused = fuse_solids(topo, &[boss, first, second]).unwrap();
+    unify_faces_checked(topo, fused).unwrap();
+    fused
+}
+
+/// The planes `x = −3.2` and `y = 4.2` cross 5.28 from the axis, inside the
+/// swept band, but no cap joins the plates beside the wall: the crossing is
+/// no proven block corner. Nor is it proven absent, since the same B-rep is
+/// an L-shaped body whose first arm runs on to `x = −3.2` inside the boss,
+/// and that body's corner would come out: the two sources match face for
+/// face and in volume while their shrunk bodies differ. So the shrink may
+/// only refuse as unproven, never as a limit (the certificate's own reading
+/// of these planes is pinned by `only_a_convex_block_corner_is_a_limit` in
+/// `remus-offset`). Through this route the rebuild's trim-branch guard
+/// refuses first, as it does on `main`.
+#[test]
+fn plates_whose_planes_cross_inside_the_boss_refuse_as_unproven() {
+    let mut topo = Topology::new();
+    let solid = two_plates(&mut topo, 0.0);
+    let part = Part {
+        x0: 0.0,
+        x1: 0.0,
+        y0: 0.0,
+        y1: 0.0,
+        top: 0.0,
+        center: [0.0, 0.0],
+        radius: 6.0,
+        height: 10.0,
+    };
+    let wall = boss_wall(&topo, solid, part);
+    assert_refuses_unchanged(
+        &mut topo,
+        solid,
+        |topo| resize_cylindrical_face(topo, solid, wall, 4.8),
+        RefusalKind::Unproven,
+        "two plates, r6 -> r4.8",
+    );
+
+    // The L-shaped body: the same source, a different answer.
+    let mut other = Topology::new();
+    let l_shaped = two_plates(&mut other, -3.2);
+    let (volume, counts) = fingerprint(&topo, solid);
+    let (l_volume, l_counts) = fingerprint(&other, l_shaped);
+    assert_eq!(counts, l_counts, "the two sources share their topology");
+    assert!(
+        (volume - l_volume).abs() <= 1e-9 * volume,
+        "the two sources share their volume: {volume} and {l_volume}"
+    );
+    let shrunk = |topo: &mut Topology, first_from: f64| {
+        let boss = make_cylinder(topo, 4.8, 10.0).unwrap();
+        let first = make_box(topo, 12.0 - first_from, 0.2, 5.0).unwrap();
+        transform_solid(topo, first, &Mat4::translation(first_from, 4.0, 0.0)).unwrap();
+        let second = make_box(topo, 0.2, 12.0, 6.0).unwrap();
+        transform_solid(topo, second, &Mat4::translation(-3.2, 0.0, 4.0)).unwrap();
+        let fused = fuse_solids(topo, &[boss, first, second]).unwrap();
+        solid_volume(topo, fused, 1e-3).unwrap()
+    };
+    let mut twins = Topology::new();
+    let plates_twin = shrunk(&mut twins, 0.0);
+    let l_twin = shrunk(&mut twins, -3.2);
+    assert!(
+        l_twin - plates_twin > 1e-3,
+        "the shrunk bodies differ: plates {plates_twin}, L {l_twin}"
+    );
+}
