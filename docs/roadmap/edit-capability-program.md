@@ -269,3 +269,126 @@ does not need a looser check.
 | Cases passing on main (path unchanged) | 58.5 / 158 ms | 60.1 / 160 ms |
 | Newly built cases | 0.5 / 35 ms (refused) | 163 / 564 ms |
 | Target cases still refused | 0.5 / 47 ms | 17.4 / 90 ms |
+
+### Second slice: the witness booleans
+
+Of the 572 target cases the first slice left refused, 278 were declined
+because a witness boolean failed: 270 in the cut that strips the boss, 6 in
+the fuse at the new radius and 2 in the cut that builds the cutter. Traced
+on minimal reproducers built from primitives through the public boolean
+API, the strip failures came from two engine defects. Neither is
+specific to the witness, and both are fixed in the engine. The witness
+construction is unchanged (its declines now name the boolean that failed),
+so the first slice's independence argument stands as written: the witness
+shares only the edit's reading (axis, radius, span, side planes) with the
+rebuild.
+
+- **A chord left as a slit (planar face splitter).** The cutter's flat
+  face on the block's side plane meets the block's bottom along the chord
+  where that plane crosses the boss foot. The chord joins the two corners
+  where the bottom's straight edges meet the foot's arc and continues those
+  edges straight on at both ends. The wire walker ranks a straight
+  continuation last, so it ran round the arc and left the chord out and
+  back as a two-edge loop of its own. The bottom stayed whole and the cut
+  came out open. The existing DCEL repair for a spur (#1246) did not count a
+  two-edge slit as one, read its loops through pcurves that fold on reversed
+  boundary arcs, and ran for one section only. It now counts slits,
+  samples loops through the plane frame and counts only loops that enclose
+  area as regions. When the established partition of a planar face fails
+  its checks, `split_face_2d` retries once with the repair admitted for any
+  number of sections (a boss over a block corner leaves two chords meeting
+  inside its foot). The retry starts from the split registry as it stood
+  before the first attempt, and its result is kept only when it passes the
+  same partition checks. Otherwise the registry and the result are the
+  first attempt's, as before.
+- **A non-convex body read as convex (analytic classifier).**
+  `try_build_convex_analytic` accepted a body as the intersection of its
+  faces' half-planes and the boss cylinder when the vertex centroid lay
+  inside them. A block with a boss standing on its face passes that test,
+  and the block face's half-plane then voted the boss's interior Outside,
+  so the cutter's face inside the boss was dropped. The builder now
+  proves the solid inside every constraint before it answers: each
+  constraint's excess is a convex function, every admitted face is ruled,
+  so its largest value over the solid lies on an edge, and every edge is
+  bounded exactly (lines, arcs and ellipse arcs in closed form, NURBS by
+  their control hulls).
+
+Regression tests through the public boolean API
+(`crates/operations/tests/regress_boss_witness_booleans.rs`) check closed-form
+volumes, strict validation, watertight meshes and ray-cast probes at scales
+0.01, 1 and 100. They cover a boss centred on a block face (strip and
+regrow), the generator's seed 161 (a boss over a block corner, where it
+stands: from the origin the same cut built before), and the sliver a cutter
+0.1 off the face leaves. Each fails on main.
+
+| Verdict | First slice (committed baseline) | With the engine fixes |
+| --- | ---: | ---: |
+| `pass` | 1,925 | 2,156 |
+| `gap` | 1,418 | 1,214 |
+| `mislabelled_limit` | 39 | 39 |
+| `limit` | 345 | 345 |
+| `wrong` | 0 | 0 |
+| `inconclusive` | 857 | 854 |
+| `skipped` | 1,416 | 1,392 |
+
+The gap rate falls from 39.1 % to 33.4 %. No case that passes on main
+changes, and no new class appears. The 231 new passes are all `boss_radius`
+cases whose witness strip failed. The engine fixes also let construction
+chamfers and twins build that failed before: 24 skipped cases and 3
+inconclusive ones are now decided, all as gaps in existing typed classes,
+and 6 skipped cases move from a chamfer skip to the blend-cliff skip. That
+raises six classes: `quarter_wall_rim_shape`, `wall_boundary_curve`, the
+swept-face move gap and the blend-cliff skip by 6 each, and
+`unsupported_neighbor` and `ambiguous_rim_chamfer` by one each. Every case
+behind a rise was undecided before, and the committed baseline records the
+new counts.
+
+| Target class (`boss_radius`, `unproven`) | First slice | With the engine fixes |
+| --- | ---: | ---: |
+| partial-wall vertex does not slide along an outward edge that clears the sweep | 311 | 93 |
+| partial-wall sweep may contact a source edge | 121 | 115 |
+| `partial_wall_side_tangency` | 140 | 140 |
+
+The vertex class gives 219 cases to `pass` and takes one newly decided case;
+the sweep-contact class gives 12 and takes 6. Why the 278 now go (from traced runs):
+
+| Root cause | Cases |
+| --- | ---: |
+| Pass: the splitter fix alone | 212 |
+| Pass: the classifier fix alone (6) or both fixes together (13) | 19 |
+| Now refused by a correct comparison: the rebuild differs from the twin (−1e-4 to −4e-2 of the volume, witness equal to it to 1e-15): volume (14) or census (6) | 20 |
+| Still a witness boolean failure: a boss taller than its block on a side plane, whose wall face the strip leaves unsplit; and a fuse onto a filleted or chamfered top (seeds 537, 665) | 14 |
+| The comparison cannot measure a surface point (seeds 162 and 347, with blends; the rebuild matches the twin to 1e-13) | 7 |
+| The witness volume reads 1e-8 off a rebuild equal to the twin (seed 50, filleted top) | 3 |
+| The divergence-volume postcondition declines a rebuild equal to the twin | 3 |
+
+**The first slice's other declines.** Of the 10 cases where the witness
+disagreed, 470-5 is the correct refusal the first slice describes. The
+other 9 (seeds 543 and 655, filleted tops) have a rebuild equal to the twin
+exactly while the witness's volume reads 2e-9 to 1.5e-8 off, so the
+witness is at fault, not the rebuild. Of the 10 divergence-volume
+declines, 8 (seeds 232, 470 rungs 3–4, 478) have a rebuild equal to the
+twin: `partial_wall_volume_change` refuses a side plane that does not cut
+the wall at both radii, though the rebuild is right. In the other two
+(seed 852, a seam chamfer) the witness agrees with the rebuild. The twin
+re-solves the chamfer at the new radius while both keep its plane as a side
+(the qualifier's blend-semantics allowance), so this is not a wrong result.
+
+| `boss_radius` edit time | First slice median / p95 | With the engine fixes |
+| --- | ---: | ---: |
+| All 2,310 decided or inconclusive cases | 60.2 / 262 ms | 90.5 / 298 ms |
+| Cases passing on main (path unchanged) | 119.7 / 265 ms | 121.4 / 264 ms |
+| Newly built cases | 22.5 / 45 ms (refused) | 108 / 232 ms |
+| Target cases still refused | 1.0 / 109 ms | 1.0 / 293 ms |
+
+Both columns were measured on one machine with 24 workers, so they differ
+from the first slice's table. Refused target cases cost more at p95 because
+more of them now run the whole witness and decline at the comparison.
+
+**Found, not fixed.** `try_build_cylinder_classifier` is used for a solid
+with cone faces too. On a cylinder chamfered by a coaxial cone at its top,
+its pipe model ignores the cone and votes points between the chamfer and
+the cylinder's radius Inside (`(4.9, 0, 11.5)` on an r5 cylinder of height
+10 with a cone to r3 at height 12), on main as well. Every GFA sub-face that
+classifier decides on such a body is at risk. The fix is to send solids
+with cone faces past it, measured on its own.

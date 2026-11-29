@@ -910,62 +910,15 @@ fn try_build_convex_analytic(
         return None;
     }
 
-    // Convexity check: vertex centroid must be inside all constraints.
-    let mut centroid = Vec3::new(0.0, 0.0, 0.0);
-    let mut vert_count = 0u32;
-    for &fid in shell.faces() {
-        let face = topo.face(fid).ok()?;
-        let wire = topo.wire(face.outer_wire()).ok()?;
-        for oe in wire.edges() {
-            let edge = topo.edge(oe.edge()).ok()?;
-            let v = topo.vertex(edge.start()).ok()?;
-            let p = v.point();
-            centroid += Vec3::new(p.x(), p.y(), p.z());
-            vert_count += 1;
-        }
-    }
-    if vert_count == 0 {
+    // The constraints model the solid only when the solid lies inside every
+    // one of them: its faces then lie on the boundary of their intersection,
+    // which makes the intersection the solid itself. A reference point inside
+    // them proves nothing: a block with a boss standing on one of its faces
+    // has its vertex centroid inside both the block's half-planes and the
+    // boss cylinder, and the block face's half-plane would then vote the
+    // boss's interior Outside.
+    if !solid_within_constraints(topo, shell.faces(), &planes, &cylinders, &cones, tol)? {
         return None;
-    }
-    #[allow(clippy::cast_precision_loss)]
-    let centroid = centroid * (1.0 / vert_count as f64);
-    let centroid_pt = Point3::new(centroid.x(), centroid.y(), centroid.z());
-
-    for &(normal, d) in &planes {
-        if normal.dot(centroid) - d > tol.linear {
-            return None;
-        }
-    }
-    for &(origin, axis, radius, z_min, z_max) in &cylinders {
-        let diff = centroid_pt - origin;
-        let diff_v = Vec3::new(diff.x(), diff.y(), diff.z());
-        let axial = diff_v.dot(axis);
-        if axial < z_min - tol.linear || axial > z_max + tol.linear {
-            return None;
-        }
-        let projected = axis * axial;
-        if (diff_v - projected).length() > radius + tol.linear {
-            return None;
-        }
-    }
-    for &(origin, axis, z_min, z_max, r_min, r_max) in &cones {
-        let diff = centroid_pt - origin;
-        let diff_v = Vec3::new(diff.x(), diff.y(), diff.z());
-        let axial = diff_v.dot(axis);
-        if axial < z_min - tol.linear || axial > z_max + tol.linear {
-            return None;
-        }
-        let dz = z_max - z_min;
-        let t = if dz.abs() > tol.linear {
-            (axial - z_min) / dz
-        } else {
-            0.5
-        };
-        let expected_r = r_min + t * (r_max - r_min);
-        let projected = axis * axial;
-        if (diff_v - projected).length() > expected_r + tol.linear {
-            return None;
-        }
     }
 
     Some(AnalyticClassifier::ConvexAnalytic {
@@ -1388,6 +1341,183 @@ fn coord_p(p: Point3, axis: usize) -> f64 {
 // ---------------------------------------------------------------------------
 // Wire geometry helpers
 // ---------------------------------------------------------------------------
+
+/// Whether every face of `faces` lies inside every constraint of a
+/// [`AnalyticClassifier::ConvexAnalytic`] model, within ten linear
+/// tolerances. `None` when an edge cannot be bounded.
+///
+/// Each constraint's excess (a plane's signed distance, a cylinder's or
+/// cone's axial and radial excess) is a convex function of the point. Every
+/// face the model admits is a plane, cylinder or cone, so every point of a
+/// face lies on a straight segment of that face (a ruling, or a chord of a
+/// planar face) whose ends are on the face's boundary, and a convex function
+/// along that segment is largest at an end. So each excess is largest over
+/// the solid on an edge, and bounding it over every edge, inner wires
+/// included, proves the solid inside the model.
+fn solid_within_constraints(
+    topo: &Topology,
+    faces: &[remus_topology::face::FaceId],
+    planes: &[(Vec3, f64)],
+    cylinders: &[(Point3, Vec3, f64, f64, f64)],
+    cones: &[(Point3, Vec3, f64, f64, f64, f64)],
+    tol: Tolerance,
+) -> Option<bool> {
+    let slack = 10.0 * tol.linear;
+    let mut seen = std::collections::BTreeSet::new();
+    for &fid in faces {
+        let face = topo.face(fid).ok()?;
+        for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            for oe in topo.wire(wid).ok()?.edges() {
+                if !seen.insert(oe.edge().index()) {
+                    continue;
+                }
+                let edge = topo.edge(oe.edge()).ok()?;
+                let span = EdgeSpan::read(topo, edge)?;
+                for &(normal, d) in planes {
+                    if span.support(normal) > d + slack {
+                        return Some(false);
+                    }
+                }
+                for &(origin, axis, radius, z_min, z_max) in cylinders {
+                    let level = axis.dot(Vec3::new(origin.x(), origin.y(), origin.z()));
+                    if span.support(axis) > level + z_max + slack
+                        || span.support(-axis) > -(level + z_min) + slack
+                        || span.radial(origin, axis) > radius + slack
+                    {
+                        return Some(false);
+                    }
+                }
+                for &(origin, axis, z_min, z_max, r_min, r_max) in cones {
+                    let level = axis.dot(Vec3::new(origin.x(), origin.y(), origin.z()));
+                    if span.support(axis) > level + z_max + slack
+                        || span.support(-axis) > -(level + z_min) + slack
+                    {
+                        return Some(false);
+                    }
+                    let dz = z_max - z_min;
+                    let slope = if dz.abs() > tol.linear {
+                        (r_max - r_min) / dz
+                    } else {
+                        0.0
+                    };
+                    // The cone's radius at a point is `r_min + slope ·
+                    // (axis · p − level − z_min)`; its least value over the
+                    // edge bounds the excess from above.
+                    let least = r_min - slope * (level + z_min) - span.support(-(axis * slope));
+                    if span.radial(origin, axis) - least > slack {
+                        return Some(false);
+                    }
+                }
+            }
+        }
+    }
+    Some(true)
+}
+
+/// An edge read for upper bounds of convex functions over it.
+enum EdgeSpan {
+    /// A segment, or a polygon whose convex hull holds the curve (a NURBS
+    /// curve's control points with positive weights).
+    Hull(Vec<Point3>),
+    /// The arc `center + a·cos t·u + b·sin t·v` over `t ∈ [t0, t1]`.
+    Conic {
+        center: Point3,
+        u: Vec3,
+        v: Vec3,
+        a: f64,
+        b: f64,
+        t0: f64,
+        t1: f64,
+    },
+}
+
+impl EdgeSpan {
+    fn read(topo: &Topology, edge: &remus_topology::edge::Edge) -> Option<Self> {
+        use remus_topology::edge::EdgeCurve;
+        let start = topo.vertex(edge.start()).ok()?.point();
+        let end = topo.vertex(edge.end()).ok()?.point();
+        let (t0, t1) = edge.domain_with_endpoints(start, end);
+        let (t0, t1) = (t0.min(t1), t0.max(t1));
+        if !(t0.is_finite() && t1.is_finite()) {
+            return None;
+        }
+        Some(match edge.curve() {
+            EdgeCurve::Line => Self::Hull(vec![start, end]),
+            EdgeCurve::Circle(c) => Self::Conic {
+                center: c.center(),
+                u: c.u_axis(),
+                v: c.v_axis(),
+                a: c.radius(),
+                b: c.radius(),
+                t0,
+                t1,
+            },
+            EdgeCurve::Ellipse(e) => Self::Conic {
+                center: e.center(),
+                u: e.u_axis(),
+                v: e.v_axis(),
+                a: e.semi_major(),
+                b: e.semi_minor(),
+                t0,
+                t1,
+            },
+            EdgeCurve::NurbsCurve(nurbs) => {
+                if !nurbs.weights().iter().all(|&w| w > 0.0) {
+                    return None;
+                }
+                Self::Hull(nurbs.control_points().to_vec())
+            }
+            EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => return None,
+        })
+    }
+
+    /// The largest value of `direction · p` over the edge.
+    fn support(&self, direction: Vec3) -> f64 {
+        match self {
+            Self::Hull(points) => points
+                .iter()
+                .map(|p| direction.dot(Vec3::new(p.x(), p.y(), p.z())))
+                .fold(f64::NEG_INFINITY, f64::max),
+            Self::Conic {
+                center,
+                u,
+                v,
+                a,
+                b,
+                t0,
+                t1,
+            } => {
+                let base = direction.dot(Vec3::new(center.x(), center.y(), center.z()));
+                let (alpha, beta) = (a * direction.dot(*u), b * direction.dot(*v));
+                let at = |t: f64| base + alpha.mul_add(t.cos(), beta * t.sin());
+                let peak = beta.atan2(alpha);
+                let turn = std::f64::consts::TAU;
+                let reached = peak + turn * ((t0 - peak) / turn).ceil();
+                if reached <= *t1 {
+                    base + alpha.hypot(beta)
+                } else {
+                    at(*t0).max(at(*t1))
+                }
+            }
+        }
+    }
+
+    /// An upper bound of the distance from the axis through `origin` along
+    /// the unit `axis` over the edge.
+    fn radial(&self, origin: Point3, axis: Vec3) -> f64 {
+        let off_axis = |p: Point3| {
+            let diff = p - origin;
+            (diff - axis * diff.dot(axis)).length()
+        };
+        match self {
+            Self::Hull(points) => points
+                .iter()
+                .map(|&p| off_axis(p))
+                .fold(f64::NEG_INFINITY, f64::max),
+            Self::Conic { center, a, b, .. } => off_axis(*center) + a.max(*b),
+        }
+    }
+}
 
 /// Compute axial extent (z_min, z_max) of a wire's vertices along an axis.
 fn wire_axial_extent(
