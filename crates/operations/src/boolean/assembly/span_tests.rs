@@ -109,3 +109,53 @@ fn an_off_axis_circle_states_no_span() {
             .is_none()
     );
 }
+
+/// A circle through a step's endpoints with its centre a few tolerances off
+/// the axis of a small cylinder bulges off the wall between them by more
+/// than the tolerance, and states no span.
+#[test]
+fn a_nearly_coaxial_circle_off_the_wall_states_no_span() {
+    let radius = 0.02;
+    let cylinder = z_cylinder(radius);
+    let degrees = f64::to_radians;
+    let start = cylinder.evaluate(degrees(30.0), 0.0);
+    let end = cylinder.evaluate(degrees(-30.0), 0.0);
+    // Shifted 8e-7 toward azimuth 0, and re-sized to pass both ends.
+    let centre = Point3::new(8e-7, 0.0, 0.0);
+    let circle =
+        Circle3D::new(centre, Vec3::new(0.0, 0.0, 1.0), (start - centre).length()).unwrap();
+    let (a0, a1) = (circle.project(start), circle.project(end));
+    let override_arc = BoundaryCurveOverride {
+        start,
+        end,
+        // The long way round, through azimuth 180.
+        trim: (a0, a0 + (a1 - a0).rem_euclid(std::f64::consts::TAU)),
+        curve: EdgeCurve::Circle(circle),
+    };
+    let verts = [
+        start,
+        end,
+        cylinder.evaluate(degrees(-30.0), 1.0),
+        cylinder.evaluate(degrees(30.0), 1.0),
+    ];
+    let short = [Some(degrees(-60.0)), None, Some(degrees(60.0)), None];
+    assert!(
+        stated_override_spans(&cylinder, &verts, &[override_arc], Tolerance::new(), &short)
+            .is_none()
+    );
+}
+
+/// A wall on a cylinder 1e-4 thick whose side drifts 5e-8 round the axis
+/// (inside the linear tolerance) is still closed.
+#[test]
+fn a_thin_wall_drifting_within_tolerance_still_closes() {
+    let cylinder = z_cylinder(1e-4);
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let verts = [
+        cylinder.evaluate(0.0, 0.0),
+        cylinder.evaluate(quarter, 0.0),
+        cylinder.evaluate(quarter + 5e-4, 1.0),
+        cylinder.evaluate(0.0, 1.0),
+    ];
+    assert!(cylindrical_boundary_spans(&cylinder, &verts, &[], Tolerance::new()).is_ok());
+}

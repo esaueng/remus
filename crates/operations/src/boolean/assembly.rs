@@ -251,9 +251,9 @@ fn cylindrical_boundary_spans(
         // summing to that much, not to zero.
         let closure_band =
             (64.0 * f64::EPSILON * (verts.len() as f64) * total_abs_du.max(std::f64::consts::TAU))
-                // Never more than a sliver of a turn, however thin the
-                // cylinder: a band that admits a revolution is no closure.
-                .max((16.0 * tol.linear / cylinder.radius()).min(1e-4));
+                // Well under a turn, however thin the cylinder: a band that
+                // admits a revolution is no closure.
+                .max((16.0 * tol.linear / cylinder.radius()).min(0.5));
         if total_du.abs() > closure_band {
             return false;
         }
@@ -356,12 +356,15 @@ fn stated_override_spans(
         // runs off the wall between them.
         let offset = circle.center() - cylinder.origin();
         let off_axis = (offset - axis * offset.dot(axis)).length();
-        if off_axis > tol.linear * 10.0
-            || (circle.radius() - cylinder.radius()).abs() > tol.linear * 10.0
-        {
+        if off_axis > tol.linear || (circle.radius() - cylinder.radius()).abs() > tol.linear {
             return None;
         }
         let (t0, t1) = candidate.trim;
+        // And the arc itself stays on the wall between its ends.
+        let middle = circle.evaluate(0.5 * (t0 + t1)) - cylinder.origin();
+        if ((middle - axis * middle.dot(axis)).length() - cylinder.radius()).abs() > tol.linear {
+            return None;
+        }
         // A span read from a trim that does not reach the override's own
         // endpoints would be a guess.
         if (circle.evaluate(t0) - candidate.start).length() > tol.linear * 10.0
