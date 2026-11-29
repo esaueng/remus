@@ -168,12 +168,19 @@ through `replace_partial_wall`. Its one rung does this:
    span, and unifies.
 3. `bodies_agree` compares the rebuild with the witness.
 
-The trial rebuild and the witness run on private arenas, so a declined rung
-leaves the live arena's handle slots where the certificate's refusal left
-them. Once they agree, the rebuild runs again on the live arena and must
-repeat the verified trial (census, vertex positions, exact volume). The rung
-keeps that rebuild, so face, edge and vertex history are the rebuild's own,
-by construction. The witness is discarded.
+Every check that can decline runs on private arenas: the trial rebuild on a
+copy of the source, the witness, and the caller's postconditions (the
+divergence volume, closed shell and resized-wall checks) on the trial. A
+declined rung therefore leaves the live arena exactly as the certificate's
+refusal left it, handle slots included: a rollback restores live entities
+but keeps allocation high-water marks, so declining after a live write would
+shift every later handle. Once the trial is accepted, it is copied into the
+live arena exactly, with its face, edge and vertex maps carried through the
+copies to the source's indices, so history is the rebuild's own. Nothing on
+that path declines; an error there is an internal error. The witness is
+discarded. Test-only hooks force a decline at the rung's last decline point
+on the plain, journaled and blend-group routes
+(`push_pull/verify_after_tests.rs`).
 
 **Why acceptance is sound.** The two constructions share only the edit's
 reading, and nothing either one computes. The rebuild assumes that the
@@ -195,7 +202,7 @@ certificate the rebuild builds a body 1e-3 off the fresh part, and the
 witness refuses it.
 
 **Drag path.** Preview frames (display-only blends) skip the ladder and
-keep the certificate's refusal. A rung costs two rebuilds, three booleans, a
+keep the certificate's refusal. A rung costs a rebuild and a copy, three booleans, a
 unify, two meshes and up to about 10,000 exact distance queries. On the
 generator's parts that is 163 ms at the median and 564 ms at p95, too slow
 for a frame. The commit runs the ladder, so a frame can refuse a value its

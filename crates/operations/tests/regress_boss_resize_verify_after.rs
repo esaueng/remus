@@ -222,7 +222,7 @@ fn assert_wall_material(topo: &Topology, solid: SolidId, part: Part, radius: f64
 
 /// The certificate's own refusal for resizing `face` to `radius`, read on
 /// a copy: the fast path the fallback stands behind.
-fn certificate_refusal(topo: &Topology, solid: SolidId, face: FaceId, radius: f64) -> String {
+fn clearance_refusal(topo: &Topology, solid: SolidId, face: FaceId, radius: f64) -> String {
     let mut copy = topo.clone();
     let FaceSurface::Cylinder(cylinder) = copy.face(face).unwrap().surface().clone() else {
         unreachable!()
@@ -258,7 +258,7 @@ fn resize_and_compare(
     let mut topo = Topology::new();
     let solid = source_body(&mut topo);
     let face = wall(&topo, solid, part.boss[2]);
-    let refusal = certificate_refusal(&topo, solid, face, radius);
+    let refusal = clearance_refusal(&topo, solid, face, radius);
     assert!(
         refusal.contains("partial-wall vertex does not slide along an outward edge"),
         "{refusal}"
@@ -396,7 +396,7 @@ fn assert_refuses_unchanged(
     let mut topo = Topology::new();
     let solid = part.build(&mut topo);
     let face = wall(&topo, solid, part.boss[2]);
-    let expected = certificate_refusal(&topo, solid, face, radius);
+    let expected = clearance_refusal(&topo, solid, face, radius);
     let (counts, volume) = (
         solid_entity_counts(&topo, solid).unwrap(),
         solid_volume(&topo, solid, 1e-3).unwrap(),
@@ -537,7 +537,7 @@ fn the_offset_layer_defers_only_unproven_clearance() {
     let mut topo = Topology::new();
     let solid = SEED_2.build(&mut topo);
     let face = wall(&topo, solid, 11.25);
-    let expected = certificate_refusal(&topo, solid, face, 9.5);
+    let expected = clearance_refusal(&topo, solid, face, 9.5);
     let FaceSurface::Cylinder(cylinder) = topo.face(face).unwrap().surface().clone() else {
         unreachable!()
     };

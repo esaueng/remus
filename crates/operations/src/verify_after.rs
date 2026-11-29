@@ -412,60 +412,6 @@ pub fn bodies_agree(
     Ok(())
 }
 
-/// Whether `again` is the same body as `verified`, built by the same
-/// deterministic construction on another arena: the same census, the same
-/// vertex positions to `1e-9` of the part diagonal, and the same exact
-/// volume to `1e-12`. A rung verifies a construction on a private arena and
-/// then repeats it where it is kept; this holds the repeat to the verified
-/// run.
-///
-/// # Errors
-///
-/// A [`Disagreement`] when they differ.
-pub fn same_construction(
-    verified_topo: &Topology,
-    verified: SolidId,
-    again_topo: &Topology,
-    again: SolidId,
-) -> Result<(), Disagreement> {
-    if census(verified_topo, verified)? != census(again_topo, again)? {
-        return disagree("the repeated construction's census differs");
-    }
-    let points = |topo: &Topology, solid: SolidId| -> Result<Vec<[f64; 3]>, Disagreement> {
-        let mut points = solid_vertices(topo, solid)?
-            .into_iter()
-            .map(|vertex| Ok(topo.vertex(vertex)?.point().0))
-            .collect::<Result<Vec<_>, Disagreement>>()?;
-        points.compact_sort_unstable_by(|a, b| {
-            a.iter()
-                .zip(b)
-                .map(|(x, y)| x.total_cmp(y))
-                .find(|order| order.is_ne())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        Ok(points)
-    };
-    let band = 1e-9 * diagonal(verified_topo, verified)?;
-    let (first, second) = (points(verified_topo, verified)?, points(again_topo, again)?);
-    if first.len() != second.len()
-        || first
-            .iter()
-            .zip(&second)
-            .any(|(a, b)| a.iter().zip(b).any(|(x, y)| (x - y).abs() > band))
-    {
-        return disagree("the repeated construction's vertices differ");
-    }
-    let deflection = DEFLECTION_REL * diagonal(verified_topo, verified)?;
-    let (a, b) = (
-        solid_volume(verified_topo, verified, deflection)?,
-        solid_volume(again_topo, again, deflection)?,
-    );
-    if (a - b).abs() > VOLUME_EXACT_REL * a.abs().max(b.abs()) {
-        return disagree("the repeated construction's volume differs");
-    }
-    Ok(())
-}
-
 /// One shared fallback ladder for an edit whose certificate refused
 /// `unproven`. See the module docs.
 pub struct Ladder {
