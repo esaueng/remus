@@ -161,8 +161,69 @@ pub fn replace_surface_with_entity_map(
     face: FaceId,
     replacement: FaceSurface,
 ) -> Result<MoveFacesEntityResult, OffsetError> {
+    replace_surface_transacted(topo, solid, face, replacement, Clearance::Certify)
+        .map(|deferred| deferred.result)
+}
+
+/// A replacement built with its sweep-clearance certificate deferred.
+///
+/// See [`replace_surface_deferring_clearance`].
+#[derive(Debug)]
+pub struct DeferredReplacement {
+    /// The topology-preserving rebuild.
+    pub result: MoveFacesEntityResult,
+    /// `None` when the clearance certificate passed, so `result` is what
+    /// [`replace_surface_with_entity_map`] returns. Otherwise the
+    /// certificate's `unproven` refusal, exactly as that call returns it:
+    /// `result` was rebuilt without the clearance check (every other check
+    /// and postcondition, the hidden-corner limits included, still passed)
+    /// and is unverified. The caller must verify it independently, and
+    /// discard it and return this refusal when the verification fails.
+    pub unverified: Option<OffsetError>,
+}
+
+/// [`replace_surface_with_entity_map`] with a partial-wall resize's sweep
+/// clearance certificate deferred to the caller (the verify-after fallback
+/// of the direct-edit program).
+///
+/// When the certificate passes, or refuses with any kind but
+/// [`crate::RefusalKind::Unproven`], this returns exactly what
+/// [`replace_surface_with_entity_map`] returns. When it refuses `unproven`,
+/// the rebuild runs without it, and a rebuild that every other check accepts
+/// comes back with the refusal in [`DeferredReplacement::unverified`]. A
+/// rebuild that any later check refuses returns the certificate's refusal
+/// unchanged, so no refusal changes on the wire. Every error restores the
+/// exact pre-call topology.
+///
+/// # Errors
+///
+/// The same typed refusals as [`replace_surface_with_entity_map`].
+pub fn replace_surface_deferring_clearance(
+    topo: &mut Topology,
+    solid: SolidId,
+    face: FaceId,
+    replacement: FaceSurface,
+) -> Result<DeferredReplacement, OffsetError> {
+    replace_surface_transacted(topo, solid, face, replacement, Clearance::Defer)
+}
+
+/// Whether [`replace_surface_impl`] enforces the partial-wall sweep
+/// clearance certificate or defers its `unproven` refusals to the caller.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Clearance {
+    Certify,
+    Defer,
+}
+
+fn replace_surface_transacted(
+    topo: &mut Topology,
+    solid: SolidId,
+    face: FaceId,
+    replacement: FaceSurface,
+    clearance: Clearance,
+) -> Result<DeferredReplacement, OffsetError> {
     let snapshot = remus_topology::transaction::RollbackSnapshot::capture(topo);
-    let result = replace_surface_impl(topo, solid, face, replacement);
+    let result = replace_surface_impl(topo, solid, face, replacement, clearance);
     if result.is_err() {
         // Lands where the full-copy restore this replaced did: the rewind
         // leaves the attempt's own slots as that restore left them, and the
@@ -182,7 +243,8 @@ fn replace_surface_impl(
     solid: SolidId,
     face: FaceId,
     replacement: FaceSurface,
-) -> Result<MoveFacesEntityResult, OffsetError> {
+    clearance: Clearance,
+) -> Result<DeferredReplacement, OffsetError> {
     let options = OffsetOptions::default();
     let source_faces = solid_faces(topo, solid)?;
     if !source_faces.contains(&face) {
@@ -205,19 +267,86 @@ fn replace_surface_impl(
         .collect::<Result<HashMap<_, _>, OffsetError>>()?;
     let source_edge_faces = edge_to_face_map(topo, solid)?;
     validate_source_edges(topo, &source_edge_faces, &selected)?;
-    validate_replacement_clearance(
+    // Only a partial wall's sweep certificate is deferred: its `unproven`
+    // refusals say the over-approximated sweep could not be cleared, not
+    // that the rebuild is invalid. Every other refusal stands.
+    let deferred = match validate_replacement_clearance(
         topo,
         face,
         &replacement,
         &source_edge_faces,
         options.tolerance,
-    )?;
+    ) {
+        Ok(()) => None,
+        Err(refusal)
+            if clearance == Clearance::Defer
+                && refusal.refusal_kind() == crate::RefusalKind::Unproven
+                && partial_wall_resize(topo, face, &replacement)? =>
+        {
+            Some(refusal)
+        }
+        Err(refusal) => return Err(refusal),
+    };
+    let rebuilt = replace_surface_rebuild(
+        topo,
+        solid,
+        face,
+        replacement,
+        &selected,
+        displacement,
+        source_counts,
+        &source_shell_sizes,
+        &source_wire_shapes,
+        &source_edge_faces,
+    );
+    match (rebuilt, deferred) {
+        (Ok(result), unverified) => Ok(DeferredReplacement { result, unverified }),
+        // A rebuild the deferred certificate would have stopped keeps the
+        // certificate's refusal, whatever stopped it later.
+        (Err(_), Some(refusal)) => Err(refusal),
+        (Err(error), None) => Err(error),
+    }
+}
+
+/// Whether replacing `face` by `replacement` resizes an outward wall that
+/// takes the general partial-turn clearance certificate
+/// ([`partial_cylinder::validate_clearance`]).
+fn partial_wall_resize(
+    topo: &Topology,
+    face: FaceId,
+    replacement: &FaceSurface,
+) -> Result<bool, OffsetError> {
+    let data = topo.face(face)?;
+    if !matches!(replacement, FaceSurface::Cylinder(_)) || data.is_reversed() {
+        return Ok(false);
+    }
+    let quarter_shaped =
+        data.inner_wires().is_empty() && topo.wire(data.outer_wire())?.edges().len() == 4;
+    Ok(!quarter_shaped)
+}
+
+/// [`replace_surface_impl`] after the clearance certificate: the rebuild and
+/// its postconditions.
+#[allow(clippy::too_many_arguments)]
+fn replace_surface_rebuild<V: std::ops::Deref<Target = [FaceId]>>(
+    topo: &mut Topology,
+    solid: SolidId,
+    face: FaceId,
+    replacement: FaceSurface,
+    selected: &HashSet<usize>,
+    displacement: f64,
+    source_counts: (usize, usize, usize),
+    source_shell_sizes: &[usize],
+    source_wire_shapes: &HashMap<FaceId, Vec<usize>>,
+    source_edge_faces: &std::collections::BTreeMap<usize, V>,
+) -> Result<MoveFacesEntityResult, OffsetError> {
+    let options = OffsetOptions::default();
     // Read from the untouched source; refuse only once every other check
     // has passed, so their refusals keep their reasons.
     let mut moved_plane = std::collections::BTreeMap::new();
     let wall_corners = wall_corners::certify(
         topo,
-        &source_edge_faces,
+        source_edge_faces,
         &match &replacement {
             FaceSurface::Cylinder(cylinder) => wall_corners::Motion::Resize {
                 wall: face,
@@ -239,7 +368,7 @@ fn replace_surface_impl(
     let mut data = OffsetData::new(marker, options, Vec::new());
     populate_replacement_surfaces(topo, solid, face, replacement, marker, &mut data)?;
     let all_surfaces = data.offset_faces.clone();
-    let relevant_faces = move_neighborhood(&source_edge_faces, &selected);
+    let relevant_faces = move_neighborhood(source_edge_faces, selected);
     data.offset_faces
         .retain(|candidate, _| relevant_faces.contains(&candidate.index()));
     crate::inter3d::intersect_faces_3d(topo, solid, &mut data)?;
@@ -250,24 +379,19 @@ fn replace_surface_impl(
         &MoveShifts::uniform(Vec3::new(0.0, 0.0, 0.0)),
         &mut data,
     )?;
-    validate_rebuilt_edges::<true, _>(topo, &source_edge_faces, &selected, &data)?;
+    validate_rebuilt_edges::<true, _>(topo, source_edge_faces, selected, &data)?;
     let boundary_maps = build_topology_preserving_wires::<true, _>(
         topo,
         solid,
         &MoveShifts::uniform(Vec3::new(0.0, 0.0, 0.0)),
-        &source_edge_faces,
+        source_edge_faces,
         &mut data,
     )?;
-    validate_rebuilt_wires(topo, &source_wire_shapes, &data)?;
+    validate_rebuilt_wires(topo, source_wire_shapes, &data)?;
 
     let result = crate::assemble::assemble_solid_with_face_map(topo, &data)?;
     super::validate_offset_result(topo, result.solid)?;
-    validate_result_topology(
-        topo,
-        result.solid,
-        source_counts,
-        source_shell_sizes.as_slice(),
-    )?;
+    validate_result_topology(topo, result.solid, source_counts, source_shell_sizes)?;
     wall_corners?;
     Ok(MoveFacesEntityResult {
         solid: result.solid,
@@ -2284,7 +2408,8 @@ mod tests {
         replacement: FaceSurface,
     ) -> Result<MoveFacesEntityResult, OffsetError> {
         let snapshot = topo.clone();
-        let result = replace_surface_impl(topo, solid, face, replacement);
+        let result = replace_surface_impl(topo, solid, face, replacement, Clearance::Certify)
+            .map(|deferred| deferred.result);
         if result.is_err() {
             topo.restore_preserving_handle_slots(&snapshot);
         }
@@ -2317,14 +2442,20 @@ mod tests {
         };
         if legacy {
             let snapshot = topo.clone();
-            let result = fault(replace_surface_impl(topo, solid, face, replacement));
+            let result = fault(
+                replace_surface_impl(topo, solid, face, replacement, Clearance::Certify)
+                    .map(|deferred| deferred.result),
+            );
             if result.is_err() {
                 topo.restore_preserving_handle_slots(&snapshot);
             }
             result
         } else {
             let snapshot = remus_topology::transaction::RollbackSnapshot::capture(topo);
-            let result = fault(replace_surface_impl(topo, solid, face, replacement));
+            let result = fault(
+                replace_surface_impl(topo, solid, face, replacement, Clearance::Certify)
+                    .map(|deferred| deferred.result),
+            );
             if result.is_err() {
                 snapshot.restore_like_copy(topo);
                 topo.normalize_as_restored();

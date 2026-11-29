@@ -12,6 +12,9 @@
 mod companion_sweep;
 mod radial_clearance;
 pub(crate) mod sphere_rim_resize;
+#[cfg(test)]
+mod verify_after_tests;
+mod wall_witness;
 use radial_clearance::coaxial_sweep_is_radially_disjoint;
 
 use remus_math::compact_sort::CompactSort;
@@ -1860,46 +1863,45 @@ pub(crate) fn resize_cylindrical_face_with_entity_evolution(
     if !full_turn || (reversed && replacement_carriers) {
         let (base, height) = axial_extent(topo, face, &cylinder)?;
         let before = oracle_volume(topo, solid)?;
-        let replacement = CylindricalSurface::with_ref_dir(
-            cylinder.origin(),
-            cylinder.axis(),
-            new_radius,
-            cylinder.x_axis(),
-        )?;
-        let result = crate::replace_surface::replace_surface_with_entity_map(
+        let result = replace_partial_wall(
             topo,
             solid,
             face,
-            FaceSurface::Cylinder(replacement),
-        )?;
-        // A full turn sweeps a whole annulus; a partial wall sweeps one over
-        // its exact (angle, height) footprint, read from the untouched source,
-        // and slides the sides that lie off its axis along their planes.
-        let expected = match before {
-            Some(before) => {
-                let sleeve = if full_turn {
-                    PI * (new_radius * new_radius - cylinder.radius() * cylinder.radius()) * height
-                } else {
-                    partial_wall_volume_change(topo, solid, face, &cylinder, new_radius)?
-                };
-                Some(if reversed {
-                    before - sleeve
-                } else {
-                    before + sleeve
-                })
-            }
-            None => None,
-        };
-        ensure_closed_shell(topo, result.solid, "journaled cylindrical resize")?;
-        ensure_volume(topo, result.solid, expected, "journaled cylindrical resize")?;
-        ensure_resized_cylinder(
-            topo,
-            result.solid,
-            base,
-            cylinder.axis(),
-            height,
-            cylinder.radius(),
+            &cylinder,
             new_radius,
+            |topo, solid, face, result| {
+                // A full turn sweeps a whole annulus; a partial wall sweeps one
+                // over its exact (angle, height) footprint, read from the
+                // untouched source, and slides the sides that lie off its axis
+                // along their planes.
+                let expected = match before {
+                    Some(before) => {
+                        let sleeve = if full_turn {
+                            PI * (new_radius * new_radius - cylinder.radius() * cylinder.radius())
+                                * height
+                        } else {
+                            partial_wall_volume_change(topo, solid, face, &cylinder, new_radius)?
+                        };
+                        Some(if reversed {
+                            before - sleeve
+                        } else {
+                            before + sleeve
+                        })
+                    }
+                    None => None,
+                };
+                ensure_closed_shell(topo, result.solid, "journaled cylindrical resize")?;
+                ensure_volume(topo, result.solid, expected, "journaled cylindrical resize")?;
+                ensure_resized_cylinder(
+                    topo,
+                    result.solid,
+                    base,
+                    cylinder.axis(),
+                    height,
+                    cylinder.radius(),
+                    new_radius,
+                )
+            },
         )?;
         let pairs = boundary_entity_pairs(&result);
         return Ok((
@@ -2258,42 +2260,225 @@ fn resize_partial_cylindrical_face(
     }
     let (base, height) = axial_extent(topo, face, cylinder)?;
     let before = oracle_volume(topo, solid)?;
-    let replacement = remus_math::surfaces::CylindricalSurface::with_ref_dir(
+    remus_topology::transaction::run_transacted(topo, |topo| -> Result<_, crate::OperationsError> {
+        // The replacement layer certifies the wall's planar supports and
+        // clearance before rebuilding their shared edges and cap boundaries.
+        let result = replace_partial_wall(
+            topo,
+            solid,
+            face,
+            cylinder,
+            new_radius,
+            |topo, solid, face, result| {
+                let result = result.solid;
+                // The wall sweeps an annular prism over its exact (angle, height)
+                // footprint; sides off the axis also slide along their planes.
+                let expected = match before {
+                    Some(before) => Some(
+                        before
+                            + partial_wall_volume_change(topo, solid, face, cylinder, new_radius)?,
+                    ),
+                    None => None,
+                };
+                ensure_closed_shell(topo, result, "partial cylindrical resize")?;
+                ensure_volume(topo, result, expected, "partial cylindrical resize")?;
+                ensure_resized_cylinder(
+                    topo,
+                    result,
+                    base,
+                    cylinder.axis(),
+                    height,
+                    cylinder.radius(),
+                    new_radius,
+                )
+            },
+        )?;
+        Ok(result.solid)
+    })
+}
+
+/// Coaxially resize the wall `face` of `solid` to `new_radius` by its
+/// topology-preserving rebuild, and check `post` on the result. `post` is
+/// handed the source solid and wall it reads, which are the caller's own on
+/// the certified path and their private copies on the fallback's.
+///
+/// The rebuild's sweep-clearance certificate is the fast path. When a
+/// partial wall's certificate refuses `unproven`, the verify-after ladder
+/// ([`crate::verify_after`]) runs one rung on private arenas: the rebuild
+/// without that certificate on a copy of the source, kept only when the
+/// boolean witness of the same resize ([`wall_witness`]) agrees with it
+/// exactly and `post` passes on it. Otherwise the certificate's refusal is
+/// returned unchanged, and the live arena is as that refusal left it, its
+/// handle slots included. Drag-preview frames skip the rung.
+///
+/// An accepted trial is then copied into the live arena exactly, with its
+/// face, edge and vertex maps carried to the source's indices. Nothing on
+/// that path declines: an error there is an internal error, not a refusal.
+fn replace_partial_wall(
+    topo: &mut Topology,
+    solid: SolidId,
+    face: FaceId,
+    cylinder: &CylindricalSurface,
+    new_radius: f64,
+    post: impl Fn(
+        &mut Topology,
+        SolidId,
+        FaceId,
+        &remus_offset::MoveFacesEntityResult,
+    ) -> Result<(), crate::OperationsError>,
+) -> Result<remus_offset::MoveFacesEntityResult, crate::OperationsError> {
+    let replacement = FaceSurface::Cylinder(CylindricalSurface::with_ref_dir(
         cylinder.origin(),
         cylinder.axis(),
         new_radius,
         cylinder.x_axis(),
-    )?;
-    remus_topology::transaction::run_transacted(topo, |topo| -> Result<_, crate::OperationsError> {
-        // The replacement layer certifies the wall's planar supports and
-        // clearance before rebuilding their shared edges and cap boundaries.
-        let result = crate::replace_surface::replace_surface(
+    )?);
+    #[cfg(test)]
+    let forced_uncertified = verify_after_tests::uncertified();
+    #[cfg(not(test))]
+    let forced_uncertified = false;
+    let refusal = if forced_uncertified {
+        crate::OperationsError::EditRefused {
+            kind: crate::RefusalKind::Unproven,
+            reason: "forced uncertified (test)".into(),
+        }
+    } else {
+        match crate::replace_surface::replace_surface_with_entity_map(
             topo,
             solid,
             face,
-            FaceSurface::Cylinder(replacement),
-        )?
-        .solid;
-        // The wall sweeps an annular prism over its exact (angle, height)
-        // footprint; sides off the axis also slide along their planes.
-        let expected = match before {
-            Some(before) => {
-                Some(before + partial_wall_volume_change(topo, solid, face, cylinder, new_radius)?)
+            replacement.clone(),
+        ) {
+            Ok(result) => {
+                post(topo, solid, face, &result)?;
+                return Ok(result);
             }
-            None => None,
-        };
-        ensure_closed_shell(topo, result, "partial cylindrical resize")?;
-        ensure_volume(topo, result, expected, "partial cylindrical resize")?;
-        ensure_resized_cylinder(
-            topo,
-            result,
-            base,
-            cylinder.axis(),
-            height,
-            cylinder.radius(),
-            new_radius,
+            Err(refusal) => refusal,
+        }
+    };
+    let mut ladder = crate::verify_after::Ladder::after(refusal)?;
+    let seed = new_radius.to_bits() ^ (face.index() as u64);
+    let accepted = ladder.rung(topo, "partial-wall rebuild", |topo| {
+        // Everything that can decline runs on private arenas, so a declined
+        // rung leaves the live arena's handle slots where the certificate's
+        // refusal left them: the trial rebuild on a copy of the source, its
+        // postconditions, and the witness.
+        let mut trial_topo = Topology::new();
+        let copied = crate::copy::copy_solid_between_with_entity_map(topo, &mut trial_topo, solid)?;
+        let trial_face = *copied.face_map.get(&face.index()).ok_or_else(|| {
+            crate::verify_after::Disagreement("the copied source lost its wall".into())
+        })?;
+        let trial = crate::replace_surface::replace_surface_deferring_clearance(
+            &mut trial_topo,
+            copied.solid,
+            trial_face,
+            replacement.clone(),
         )?;
-        Ok(result)
+        if trial.unverified.is_none() && !forced_uncertified {
+            // The certificate passed, so the refusal came after it.
+            return Err(crate::verify_after::Disagreement(
+                "the refusal is not the clearance certificate's".into(),
+            ));
+        }
+        #[cfg(test)]
+        let skip_witness = verify_after_tests::skip_witness();
+        #[cfg(not(test))]
+        let skip_witness = false;
+        if !skip_witness {
+            let (witness_topo, witness) =
+                wall_witness::partial_wall_witness(topo, solid, face, cylinder, new_radius)?;
+            crate::verify_after::bodies_agree(
+                &trial_topo,
+                trial.result.solid,
+                &witness_topo,
+                witness,
+                seed,
+            )?;
+        }
+        post(&mut trial_topo, copied.solid, trial_face, &trial.result)?;
+        let result = rekey_to_source(&copied, trial.result)?;
+        #[cfg(test)]
+        verify_after_tests::late_decline()?;
+        Ok((trial_topo, result))
+    });
+    let Some((trial_topo, trial)) = accepted else {
+        return Err(ladder.refuse());
+    };
+    install_trial(topo, &trial_topo, trial)
+}
+
+/// The trial rebuild's maps, keyed by the copied source's entities, keyed
+/// by the caller's source entities instead.
+fn rekey_to_source(
+    copied: &crate::copy::CopiedSolidEntities,
+    trial: remus_offset::MoveFacesEntityResult,
+) -> Result<remus_offset::MoveFacesEntityResult, crate::verify_after::Disagreement> {
+    fn rekey<T>(
+        sources: &HashMap<usize, remus_topology::arena::Id<T>>,
+        images: HashMap<usize, remus_topology::arena::Id<T>>,
+        what: &str,
+    ) -> Result<HashMap<usize, remus_topology::arena::Id<T>>, crate::verify_after::Disagreement>
+    {
+        let source_of: HashMap<usize, usize> = sources
+            .iter()
+            .map(|(&source, copy)| (copy.index(), source))
+            .collect();
+        images
+            .into_iter()
+            .map(|(copy, image)| {
+                source_of
+                    .get(&copy)
+                    .map(|&source| (source, image))
+                    .ok_or_else(|| {
+                        crate::verify_after::Disagreement(format!(
+                            "the trial rebuild maps a {what} outside its copied source"
+                        ))
+                    })
+            })
+            .collect()
+    }
+    Ok(remus_offset::MoveFacesEntityResult {
+        solid: trial.solid,
+        face_map: rekey(&copied.face_map, trial.face_map, "face")?,
+        edge_map: rekey(&copied.edge_map, trial.edge_map, "edge")?,
+        vertex_map: rekey(&copied.vertex_map, trial.vertex_map, "vertex")?,
+    })
+}
+
+/// Copy a verified trial result into the live arena exactly, its maps
+/// carried to the copied entities.
+///
+/// # Errors
+///
+/// Only an internal error: the copy of a valid solid, and the maps of its
+/// own entities, do not fail.
+fn install_trial(
+    topo: &mut Topology,
+    trial_topo: &Topology,
+    trial: remus_offset::MoveFacesEntityResult,
+) -> Result<remus_offset::MoveFacesEntityResult, crate::OperationsError> {
+    fn carry<T>(
+        images: HashMap<usize, remus_topology::arena::Id<T>>,
+        live: &HashMap<usize, remus_topology::arena::Id<T>>,
+    ) -> Result<HashMap<usize, remus_topology::arena::Id<T>>, crate::OperationsError> {
+        images
+            .into_iter()
+            .map(|(source, image)| {
+                live.get(&image.index())
+                    .map(|&copy| (source, copy))
+                    .ok_or_else(|| crate::OperationsError::EditRefused {
+                        kind: crate::RefusalKind::Unproven,
+                        reason: "internal: the installed trial lost an entity of its result".into(),
+                    })
+            })
+            .collect()
+    }
+    let live = crate::copy::copy_solid_between_with_entity_map(trial_topo, topo, trial.solid)?;
+    Ok(remus_offset::MoveFacesEntityResult {
+        solid: live.solid,
+        face_map: carry(trial.face_map, &live.face_map)?,
+        edge_map: carry(trial.edge_map, &live.edge_map)?,
+        vertex_map: carry(trial.vertex_map, &live.vertex_map)?,
     })
 }
 

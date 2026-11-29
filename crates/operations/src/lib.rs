@@ -68,6 +68,7 @@ pub mod offset_wire;
 pub mod prepared_move;
 pub mod push_pull;
 pub mod replace_surface;
+pub(crate) mod verify_after;
 
 pub mod draft;
 pub mod fill_face;
