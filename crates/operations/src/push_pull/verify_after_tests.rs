@@ -288,7 +288,9 @@ fn a_late_decline_on_the_blend_group_route_allocates_nothing() {
             rounded_wall,
             true,
             |topo, solid, face| super::resize_cylindrical_face(topo, solid, face, radius),
-            None,
+            // The certificate's own (forced) refusal comes back through the
+            // group route, never the rung's late decline.
+            Some("invalid input: forced uncertified (test)".to_owned()),
         );
     }
 }
