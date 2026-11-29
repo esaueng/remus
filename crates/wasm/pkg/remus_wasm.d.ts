@@ -4520,7 +4520,7 @@ export class RemusKernel {
      * `partial_reversed_wall` (a partial inward wall, such as a blind bore
      * segment), `unsupported_neighbor` (the wall borders a face the move
      * cannot re-intersect: `details.neighborSurfaceType` names its surface
-     * type and `details.neighborFace` its handle) or `unclassified`, and
+     * type and `details.neighborFace` its handle) or a more specific cause, and
      * `details.surfaceType` is the selected face's surface type.
      *
      * A full-turn wall whose seam with a sphere carries a rolling-ball
@@ -4542,8 +4542,8 @@ export class RemusKernel {
      * removed to sharp, the sharp wall resized, the group re-filleted) that
      * cannot reach the diameter refuses with `details.kernelCode:
      * "cylinder-diameter-unbuildable"` and `details.requestedDiameter`.
-     * `details.reason` names the step: `wall_meets_face` when the sharp wall
-     * would meet another face at that size (a size limit), or
+     * `details.reason` names the step: `wall_meets_face` when the sharp-wall
+     * step refused (see `details.refusalKind` for the evidence), or
      * `group_reblend_failed` when the group's blends do not re-fillet on the
      * resized body, which can hold at every diameter.
      */
