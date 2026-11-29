@@ -472,6 +472,8 @@ fn prove_clearance(
     let (mut t_min, mut t_max) = (f64::INFINITY, f64::NEG_INFINITY);
     let rim_margin = 1e3 * plan.linear;
     let mut rim_refusal = None;
+    // Built on the first refused station only: the accepted path never reads it.
+    let mut labeller: Option<Option<ReversalLabeller>> = None;
     'sweep: for step in 0..=8 {
         let rho = lo + (hi - lo) * f64::from(step) / 8.0;
         'azimuth: for index in 0..256 {
@@ -499,16 +501,13 @@ fn prove_clearance(
                 .station(plan.old_radius, theta)
                 .zip(plan.chains[1].support.station(plan.old_radius, theta));
             if gap.abs() <= rim_margin || original.map(|(a, b)| a > b) != Some(first > second) {
-                // The silhouette check keeps each rim continuous over the
-                // sweep. Require opposite orders clear of the model-scale
-                // margin before concluding they meet at this azimuth.
-                let crosses = original.is_some_and(|(a, b)| {
-                    let old_gap = a - b;
-                    old_gap.is_finite()
-                        && gap.is_finite()
-                        && ((old_gap > rim_margin && gap < -rim_margin)
-                            || (old_gap < -rim_margin && gap > rim_margin))
-                });
+                // The refusal is decided. Its label needs a reversal proven
+                // against a rigorous rounding bound of the station
+                // arithmetic, evaluated in the wall's own frame.
+                let crosses = labeller
+                    .get_or_insert_with(|| ReversalLabeller::new(topo, plan, hi))
+                    .as_ref()
+                    .is_some_and(|labeller| labeller.proves_reversal(rho.clamp(lo, hi), theta));
                 if crosses {
                     rim_refusal = Some(crate::RefusalKind::Limit);
                     break 'sweep;
@@ -554,6 +553,292 @@ fn prove_clearance(
         }
     }
     Ok(())
+}
+
+/// Unit roundoff of `f64`.
+const UNIT_ROUNDOFF: f64 = f64::EPSILON / 2.0;
+
+/// Higham's `γ_n = n·u / (1 − n·u)`: the relative error of `n` chained
+/// roundings.
+fn gamma(n: f64) -> f64 {
+    n * UNIT_ROUNDOFF / n.mul_add(-UNIT_ROUNDOFF, 1.0)
+}
+
+/// A rim support re-read for labelling a collapse refusal: the stored world
+/// carrier, translated to the wall origin before anything is computed, with
+/// rigorous bounds on what that translation and projection round away.
+#[derive(Clone, Copy)]
+enum SoundSupport {
+    /// The floor plane `n·P = d`: `k = d − n·O` and the normal's frame
+    /// components, each with its forward error bound.
+    Plane {
+        k: f64,
+        k_err: f64,
+        n_x: f64,
+        n_y: f64,
+        n_xy_err: f64,
+        n_a: f64,
+        n_a_err: f64,
+    },
+    /// A sphere: centre coefficients in the wall frame (`c_x`, `c_y`
+    /// within `perp_err` together, `c_t` within `axial_err`), radius, root
+    /// branch and the frame's orthonormality defect.
+    Sphere {
+        c_x: f64,
+        c_y: f64,
+        c_t: f64,
+        perp_err: f64,
+        axial_err: f64,
+        radius: f64,
+        branch: f64,
+        defect: f64,
+    },
+}
+
+/// Labels a refused inter-rim station `limit` only when the gap provably
+/// changes sign between the old radius and the sampled one at one azimuth.
+///
+/// The gap is recomputed in the wall frame from the stored carriers (never
+/// from world-magnitude coordinates) in the cancellation-free form
+/// `t = c_t ± sqrt((R − s)(R + s))`, `s = |ρ·e − c⊥|`, and carries a forward
+/// bound `E` (see [`Self::station`]). A reversal counts only when both gaps
+/// clear `2E + linear`: the factor 2 covers the rounding of `E`'s own
+/// evaluation. Every sphere is certified to contain the whole swept annulus
+/// of the ray (so each station is continuous in the radius), which makes a
+/// proven sign change a zero of the gap inside the sweep.
+struct ReversalLabeller {
+    supports: [SoundSupport; 2],
+    old_radius: f64,
+    linear: f64,
+}
+
+impl ReversalLabeller {
+    /// `None` when a support cannot be re-read or a sphere does not provably
+    /// contain the swept annulus: every collapse is then unproven.
+    fn new(topo: &Topology, plan: &Plan, hi: f64) -> Option<Self> {
+        let frame = plan.frame;
+        let axes = [frame.x.0, frame.y.0, frame.axis.0];
+        let mut defect = 0.0_f64;
+        for (i, u) in axes.iter().enumerate() {
+            for (j, v) in axes.iter().enumerate().skip(i) {
+                let dot = dot3(*u, *v);
+                let target = if i == j { 1.0 } else { 0.0 };
+                defect = defect.max((dot - target).abs());
+            }
+        }
+        // Rounding of the Gram entries: γ_3·Σ|u_k||v_k| ≤ γ_3·|u||v| ≤ 1.1·γ_3.
+        let defect = 1.1f64.mul_add(gamma(3.0), defect);
+        if defect.is_nan() || defect > 1e-6 || plan.chains.len() != 2 {
+            return None;
+        }
+        let origin = frame.origin.0;
+        let mut supports = [SoundSupport::Plane {
+            k: 0.0,
+            k_err: 0.0,
+            n_x: 0.0,
+            n_y: 0.0,
+            n_xy_err: 0.0,
+            n_a: 1.0,
+            n_a_err: 0.0,
+        }; 2];
+        for (slot, chain) in supports.iter_mut().zip(&plan.chains) {
+            *slot = match (chain.support, topo.face(chain.neighbor).ok()?.surface()) {
+                (Support::Disk { .. }, FaceSurface::Plane { normal, d }) => {
+                    let n = normal.0;
+                    let n_o = dot3(n, origin);
+                    let k = *d - n_o;
+                    // γ_3 for the dot product, one more rounding for `d − n·O`.
+                    let k_err = gamma(4.0) * (d.abs() + abs_dot3(n, origin));
+                    let n_x = dot3(n, axes[0]);
+                    let n_y = dot3(n, axes[1]);
+                    let n_a = dot3(n, axes[2]);
+                    let n_xy_err = gamma(3.0) * (abs_dot3(n, axes[0]) + abs_dot3(n, axes[1]));
+                    let n_a_err = gamma(3.0) * abs_dot3(n, axes[2]);
+                    if !(n_a.is_finite() && n_a_err.is_finite() && k.is_finite())
+                        || n_a.abs() <= 2.0 * n_a_err
+                    {
+                        return None;
+                    }
+                    SoundSupport::Plane {
+                        k,
+                        k_err,
+                        n_x,
+                        n_y,
+                        n_xy_err,
+                        n_a,
+                        n_a_err,
+                    }
+                }
+                (Support::Sphere { branch, .. }, FaceSurface::Sphere(sphere)) => {
+                    let world = sphere.center().0;
+                    // Translate first: Δ = W − O rounds by u·|Δ_k|, so no
+                    // world-magnitude term enters the frame coordinates.
+                    let delta = [
+                        world[0] - origin[0],
+                        world[1] - origin[1],
+                        world[2] - origin[2],
+                    ];
+                    let coordinate_err = |axis: [f64; 3]| {
+                        // γ_3 for the dot product plus u for each Δ_k.
+                        gamma(4.0) * abs_dot3(delta, axis)
+                    };
+                    // The exact frame coefficients solve G·c = b for the Gram
+                    // matrix G = I + E (|E|_∞ ≤ 3η), so |c − b|_∞ ≤ 4η·|Δ|.
+                    let gram = 4.0 * defect * (delta[0].abs() + delta[1].abs() + delta[2].abs());
+                    let radius = sphere.radius();
+                    let c_x = dot3(delta, axes[0]);
+                    let c_y = dot3(delta, axes[1]);
+                    let c_t = dot3(delta, axes[2]);
+                    let perp_err = coordinate_err(axes[0]) + coordinate_err(axes[1]) + 2.0 * gram;
+                    let axial_err = coordinate_err(axes[2]) + gram;
+                    // The whole swept annulus stays strictly inside the
+                    // sphere, so every station along the ray is continuous.
+                    let centre = c_x.mul_add(c_x, c_y * c_y).sqrt() * (1.0 + gamma(3.0));
+                    let reach =
+                        (hi.mul_add(1.0 + gamma(3.0), centre) + perp_err) * (1.0 + gamma(3.0));
+                    let room = (radius - reach) * (radius + reach) * (1.0 - gamma(3.0));
+                    if !(radius > reach && room > 4.0 * defect * radius * radius) {
+                        return None;
+                    }
+                    SoundSupport::Sphere {
+                        c_x,
+                        c_y,
+                        c_t,
+                        perp_err,
+                        axial_err,
+                        radius,
+                        branch,
+                        defect,
+                    }
+                }
+                _ => return None,
+            };
+        }
+        Some(Self {
+            supports,
+            old_radius: plan.old_radius,
+            linear: plan.linear,
+        })
+    }
+
+    /// Whether the gap at azimuth `theta` provably has opposite signs at
+    /// the old radius and at `rho`, each beyond its bound and the linear
+    /// tolerance.
+    fn proves_reversal(&self, rho: f64, theta: f64) -> bool {
+        let (sin, cos) = theta.sin_cos();
+        // The direction is (cos, sin)/|(cos, sin)|; `unit_err` bounds
+        // |1 − |(cos, sin)||, which is at most |1 − cos² − sin²|.
+        let norm = cos.mul_add(cos, sin * sin);
+        let unit_err = gamma(3.0).mul_add(norm, (norm - 1.0).abs());
+        let clear = |radius: f64| -> Option<f64> {
+            let (first, first_err) = Self::station(self.supports[0], radius, cos, sin, unit_err)?;
+            let (second, second_err) = Self::station(self.supports[1], radius, cos, sin, unit_err)?;
+            let gap = first - second;
+            let err = gamma(1.0).mul_add(gap.abs(), first_err + second_err);
+            let bound = 2.0f64.mul_add(err, self.linear);
+            (gap.is_finite() && bound.is_finite() && gap.abs() > bound).then_some(gap)
+        };
+        let Some(old) = clear(self.old_radius) else {
+            return false;
+        };
+        clear(rho).is_some_and(|new| (old > 0.0) != (new > 0.0))
+    }
+
+    /// Computed axial station at `rho` along `(cos, sin)` and a forward bound
+    /// on its distance from the exact station of the stored carrier on the
+    /// wall ray `rho·(cos, sin)/|(cos, sin)|`.
+    ///
+    /// Sphere, with `γ_n = n·u/(1 − n·u)`: `ŝ = fl(√(d̂_x² + d̂_y²))`,
+    /// `d̂ = fl(ρ·e − ĉ⊥)` by one fused rounding each, is within
+    /// `E_s = ρ·|1 − |e|| + E_c⊥ + γ_6·ŝ` of `s`; `m = fl(R − ŝ)` and
+    /// `q = fl(R + ŝ)` within `E_m = E_s + γ_1|m|`, `E_q = E_s + γ_1|q|`; the
+    /// discriminant `D̂ = fl(m·q)` within
+    /// `E_D = E_m(|q| + E_q) + |m|E_q + γ_1|D̂| + 3.2η·R²` (η the frame's
+    /// orthonormality defect); `√` moves it by at most
+    /// `min(E_D/√D̂, √E_D)`; and the root and the fused `c_t ± ĥ` round once
+    /// each: `E_t = E_ct + E_h + γ_1(ĥ + |t̂|)`. The plane station
+    /// `(k − ρ(e·n⊥))/(n·a)` divides by `n·a` bounded away from zero.
+    fn station(
+        support: SoundSupport,
+        rho: f64,
+        cos: f64,
+        sin: f64,
+        unit_err: f64,
+    ) -> Option<(f64, f64)> {
+        let g1 = gamma(1.0);
+        match support {
+            SoundSupport::Sphere {
+                c_x,
+                c_y,
+                c_t,
+                perp_err,
+                axial_err,
+                radius,
+                branch,
+                defect,
+            } => {
+                let dx = rho.mul_add(cos, -c_x);
+                let dy = rho.mul_add(sin, -c_y);
+                let s = dx.mul_add(dx, dy * dy).sqrt();
+                let s_err = gamma(6.0).mul_add(s, rho.mul_add(unit_err, perp_err));
+                let m = radius - s;
+                let q = radius + s;
+                let m_err = g1.mul_add(m.abs(), s_err);
+                let q_err = g1.mul_add(q.abs(), s_err);
+                let disc = m * q;
+                let disc_err = m_err
+                    .mul_add(q.abs() + q_err, m.abs().mul_add(q_err, g1 * disc.abs()))
+                    + 3.2 * defect * radius * radius;
+                if !disc.is_finite() || disc <= 0.0 {
+                    return None;
+                }
+                let root = disc.sqrt();
+                let root_err = (disc_err / root).min(disc_err.sqrt());
+                let t = branch.mul_add(root, c_t);
+                let err = g1.mul_add(root + t.abs(), axial_err + root_err);
+                Some((t, err))
+            }
+            SoundSupport::Plane {
+                k,
+                k_err,
+                n_x,
+                n_y,
+                n_xy_err,
+                n_a,
+                n_a_err,
+            } => {
+                let inner = cos.mul_add(n_x, sin * n_y);
+                let lateral = rho * inner;
+                // Inner products round twice, the scaling once; the normal's
+                // frame components carry `n_xy_err`, and the direction's
+                // normalisation `unit_err`.
+                let lateral_err = rho
+                    * (gamma(3.0).mul_add(
+                        cos.abs().mul_add(n_x.abs(), sin.abs() * n_y.abs()),
+                        (cos.abs() + sin.abs()) * n_xy_err,
+                    ) + unit_err * 1.1 * (n_x.abs() + n_y.abs() + n_xy_err));
+                let numerator = k - lateral;
+                let numerator_err = g1.mul_add(numerator.abs(), k_err + lateral_err);
+                let floor = n_a.abs() - n_a_err;
+                let t = numerator / n_a;
+                let err = g1.mul_add(
+                    t.abs(),
+                    numerator_err / floor + numerator.abs() * n_a_err / (n_a.abs() * floor),
+                );
+                Some((t, err))
+            }
+        }
+    }
+}
+
+/// `a·b` evaluated left to right (the error model above assumes it).
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[2].mul_add(b[2], a[0].mul_add(b[0], a[1] * b[1]))
+}
+
+/// `Σ|a_k||b_k|`, the magnitude a dot product's rounding scales with.
+fn abs_dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0].abs() * b[0].abs() + a[1].abs() * b[1].abs() + a[2].abs() * b[2].abs()
 }
 
 /// Gauss–Legendre nodes and weights on `[-1, 1]` (16 points).

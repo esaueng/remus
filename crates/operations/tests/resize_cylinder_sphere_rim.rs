@@ -19,6 +19,8 @@
 use std::f64::consts::{PI, TAU};
 
 use remus_math::mat::Mat4;
+use remus_math::surfaces::SphericalSurface;
+use remus_math::vec::Point3;
 use remus_offset::{OffsetError, UnsupportedMoveCause};
 use remus_operations::blend_ops::fillet_v2;
 use remus_operations::boolean::{BooleanOp, boolean};
@@ -452,6 +454,68 @@ fn sphere_bore_rim_exact_contact_without_a_reversal_is_unproven() {
     let (mut topo, solid, wall) = offset_bore(65.0, 56.0);
     // At r23 and the outward azimuth, 65² - (23 + 10)² = 56².
     assert_rim_refusal(&mut topo, solid, wall, 23.0, RefusalKind::Unproven);
+}
+
+#[test]
+fn sphere_bore_rim_roundoff_at_a_huge_radius_does_not_prove_crossing() {
+    // A blind bore on the Z axis, floor z = 0, under the R = 1e8 sphere
+    // centred at (-99_999_990, 0, -316.2267482) (the boolean refuses that
+    // scale, so the rim's sphere carrier is swapped onto a bore built at
+    // model scale; the collapse refusal reads only the carriers). At
+    // r9.9995 the exact minimum gap is about +0.0010178 at the outward
+    // azimuth, but the station's `R² − ρ²` rounds it to about -0.0010178;
+    // the old gap there is +27_968.04. The station's rounding bound
+    // (about 1e-2 at this radius) covers the reversal.
+    let (mut topo, solid, wall) = placed_bore(30.0, [-20.0, 0.0, -10.0], [0.0, 0.0, 0.0], 40.0);
+    let huge = SphericalSurface::new(Point3::new(-99_999_990.0, 0.0, -316.226_748_2), 1e8).unwrap();
+    for face in solid_faces(&topo, solid).unwrap() {
+        if matches!(topo.face(face).unwrap().surface(), FaceSurface::Sphere(_)) {
+            topo.face_mut(face)
+                .unwrap()
+                .set_surface(FaceSurface::Sphere(huge.clone()));
+        }
+    }
+    assert_rim_refusal(&mut topo, solid, wall, 9.9995, RefusalKind::Unproven);
+}
+
+#[test]
+fn sphere_bore_rim_crossing_far_from_the_origin_is_a_limit() {
+    // `offset_bore(30, 15)` carried 1e7 along X: the outward sample at r16.3
+    // reverses from +10.377 to -0.567. Read in the wall frame, the label
+    // does not depend on where the body sits.
+    for offset in [0.0, 10_000_000.0] {
+        let (mut topo, solid, wall) = offset_bore(30.0, 15.0);
+        transform_solid(&mut topo, solid, &Mat4::translation(offset, 0.0, 0.0)).unwrap();
+        assert_rim_refusal(&mut topo, solid, wall, 16.3, RefusalKind::Limit);
+    }
+}
+
+/// A blind bore of radius 6 under the upper branch of a sphere, both placed
+/// anywhere.
+fn placed_bore(
+    sphere_radius: f64,
+    center: [f64; 3],
+    base: [f64; 3],
+    height: f64,
+) -> (Topology, SolidId, FaceId) {
+    let mut topo = Topology::new();
+    let sphere = make_sphere(&mut topo, sphere_radius, 16).unwrap();
+    transform_solid(
+        &mut topo,
+        sphere,
+        &Mat4::translation(center[0], center[1], center[2]),
+    )
+    .unwrap();
+    let bore = make_cylinder(&mut topo, RADIUS, height).unwrap();
+    transform_solid(
+        &mut topo,
+        bore,
+        &Mat4::translation(base[0], base[1], base[2]),
+    )
+    .unwrap();
+    let solid = boolean(&mut topo, BooleanOp::Cut, sphere, bore).unwrap();
+    let wall = only_wall(&topo, solid);
+    (topo, solid, wall)
 }
 
 fn shared_edges(topo: &Topology, solid: SolidId, kinds: [&str; 2]) -> Vec<remus_topology::EdgeId> {

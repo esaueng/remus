@@ -1930,6 +1930,64 @@ fn sphere_bore_rim_roundoff_and_exact_contact_are_unproven() {
     }
 }
 
+#[test]
+fn sphere_bore_rim_labels_read_the_wall_frame() {
+    use remus_math::mat::Mat4;
+    use remus_math::surfaces::SphericalSurface;
+    use remus_operations::transform::transform_solid;
+
+    // The r30 sphere over an r6 bore, carried 1e7 along X: the outward
+    // sample at r16.3 reverses from +10.377 to -0.567 wherever it sits.
+    for offset in [0.0, 10_000_000.0] {
+        let mut kernel = RemusKernel::new();
+        let (solid, face) = sphere_with_cylinder_at(
+            &mut kernel,
+            "cut",
+            30.0,
+            [0.0, 0.0],
+            [10.0, 0.0, 15.0],
+            30.0,
+        );
+        let solid_id = kernel.resolve_solid(solid).unwrap();
+        transform_solid(
+            kernel.topo_mut(),
+            solid_id,
+            &Mat4::translation(offset, 0.0, 0.0),
+        )
+        .unwrap();
+        assert_sphere_rim_refusal(&mut kernel, solid, face, 16.3, "limit");
+    }
+
+    // The R = 1e8 sphere at (-99_999_990, 0, -316.2267482) over a blind bore
+    // on the Z axis with its floor at z = 0 (carrier swapped onto a bore
+    // built at model scale): the station rounds a +0.0010178 gap at r9.9995
+    // to -0.0010178, inside its rounding bound.
+    let mut kernel = RemusKernel::new();
+    let (solid, face) = sphere_with_cylinder_at(
+        &mut kernel,
+        "cut",
+        30.0,
+        [-20.0, 0.0],
+        [0.0, 0.0, 10.0],
+        40.0,
+    );
+    let solid_id = kernel.resolve_solid(solid).unwrap();
+    let topo = kernel.topo_mut();
+    transform_solid(topo, solid_id, &Mat4::translation(0.0, 0.0, -10.0)).unwrap();
+    let huge = SphericalSurface::new(Point3::new(-99_999_990.0, 0.0, -316.226_748_2), 1e8).unwrap();
+    for sphere_face in remus_topology::explorer::solid_faces(topo, solid_id).unwrap() {
+        if matches!(
+            topo.face(sphere_face).unwrap().surface(),
+            FaceSurface::Sphere(_)
+        ) {
+            topo.face_mut(sphere_face)
+                .unwrap()
+                .set_surface(FaceSurface::Sphere(huge.clone()));
+        }
+    }
+    assert_sphere_rim_refusal(&mut kernel, solid, face, 9.9995, "unproven");
+}
+
 fn assert_sphere_rim_refusal(
     kernel: &mut RemusKernel,
     solid: u32,

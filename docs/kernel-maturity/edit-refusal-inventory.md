@@ -345,22 +345,22 @@ the evidence behind `wall_meets_face`.
 | ---: | --- | --- | --- | --- |
 | 165 | `OffsetError::TopologyChange` | sphere-rimmed resize validation failed with {} error(s) | `unproven` | The attempted construction failed to establish a valid result. |
 | 459 | `OffsetError::TopologyChange` | resized wall would reach the sphere support's silhouette | `limit / unproven` | An analytic sphere bound with a safety margin may reject a valid radius. |
-| 486 | `OffsetError::TopologyChange` | swept region leaves a sphere support | `limit` | The sampled generator has no valid sphere intersection. |
-| 525 | `OffsetError::TopologyChange` | resized wall collapses between its rims | `limit / unproven` | The first inter-rim refusal keeps its diagnostic. Any sampled azimuth that reverses order beyond the model-scale band (`1e3 * plan.linear`) at both radii proves contact. Roundoff, clearance-margin overlap, and exact contact within the band without such a reversal stay unproven. |
-| 547 | `OffsetError::TopologyChange` | resized wall sweeps across a source edge outside its boundary | `unproven` | A sample and its widened spacing margin enter the swept enclosure. |
-| 588 | `OperationsError::EditRefused` | swept sleeve leaves a sphere support | `limit` | The guard detects the limit directly. |
-| 613 | `OffsetError::TopologyChange` | copied solid lost a wall boundary edge | `unproven` | The attempted construction failed to establish a valid result. |
-| 623 | `OffsetError::TopologyChange` | copied solid lost a wall boundary vertex | `unproven` | The attempted construction failed to establish a valid result. |
-| 632 | `OffsetError::TopologyChange` | copied solid lost the selected wall | `unproven` | The attempted construction failed to establish a valid result. |
-| 676 | `OffsetError::TopologyChange` | wall vertex is unavailable | `unproven` | The required entity or support could not be recovered. |
-| 690 | `OffsetError::TopologyChange` | rim vertex leaves its sphere support | `limit` | The selected cylinder generator no longer intersects the supporting sphere. |
-| 709 | `OffsetError::TopologyChange` | disk rim is not a circle | `unsupported` | This geometry or selection is outside the implemented route. |
-| 735 | `OffsetError::TopologyChange` | coaxial rim is not a circle | `unsupported` | This geometry or selection is outside the implemented route. |
-| 745 | `OffsetError::TopologyChange` | rim leaves its sphere support | `limit` | The selected cylinder generator no longer intersects the supporting sphere. |
-| 803 | `OffsetError::TopologyChange` | copied solid lost a rim support | `unproven` | The attempted construction failed to establish a valid result. |
-| 844 | `OffsetError::TopologyChange` | rebuilt rim is off its carriers by {:.3e} | `unproven` | The reconstructed curve exceeds the incidence residual allowed on its carriers. |
-| 877 | `OffsetError::TopologyChange` | rim leaves its sphere support | `limit` | The selected cylinder generator no longer intersects the supporting sphere. |
-| 909 | `OffsetError::TopologyChange` | re-intersected rim fit deviates by {worst:.3e} | `unproven` | The attempted construction failed to establish a valid result. |
+| 488 | `OffsetError::TopologyChange` | swept region leaves a sphere support | `limit` | The sampled generator has no valid sphere intersection. |
+| 524 | `OffsetError::TopologyChange` | resized wall collapses between its rims | `limit / unproven` | The first inter-rim refusal keeps its diagnostic; it is `limit` only when a refused azimuth's gap, recomputed in the wall frame (carrier translated to the wall origin first) as `c_t ± sqrt((R − s)(R + s))`, has opposite signs at the old and sampled radii, each clearing `2E + linear`, inside spheres certified to contain the swept annulus. `E` is the forward rounding bound of that arithmetic (`γ_n = nu/(1 − nu)` per chained rounding; `E_D = E_m(|q| + E_q) + |m|E_q + γ_1|D̂| + 3.2η·R²` on `D̂ = fl(m·q)`, `m = R − ŝ`, `q = R + ŝ`, η the frame's orthonormality defect; `min(E_D/√D̂, √E_D)` through the root; floor stations divide by `n·a` bounded from zero), so roundoff such as the `R² − ρ²` cancellation on large spheres, clearance-margin overlap and exact contact stay `unproven`. |
+| 546 | `OffsetError::TopologyChange` | resized wall sweeps across a source edge outside its boundary | `unproven` | A sample and its widened spacing margin enter the swept enclosure. |
+| 873 | `OperationsError::EditRefused` | swept sleeve leaves a sphere support | `limit` | The guard detects the limit directly. |
+| 898 | `OffsetError::TopologyChange` | copied solid lost a wall boundary edge | `unproven` | The attempted construction failed to establish a valid result. |
+| 908 | `OffsetError::TopologyChange` | copied solid lost a wall boundary vertex | `unproven` | The attempted construction failed to establish a valid result. |
+| 917 | `OffsetError::TopologyChange` | copied solid lost the selected wall | `unproven` | The attempted construction failed to establish a valid result. |
+| 961 | `OffsetError::TopologyChange` | wall vertex is unavailable | `unproven` | The required entity or support could not be recovered. |
+| 975 | `OffsetError::TopologyChange` | rim vertex leaves its sphere support | `limit` | The selected cylinder generator no longer intersects the supporting sphere. |
+| 994 | `OffsetError::TopologyChange` | disk rim is not a circle | `unsupported` | This geometry or selection is outside the implemented route. |
+| 1020 | `OffsetError::TopologyChange` | coaxial rim is not a circle | `unsupported` | This geometry or selection is outside the implemented route. |
+| 1030 | `OffsetError::TopologyChange` | rim leaves its sphere support | `limit` | The selected cylinder generator no longer intersects the supporting sphere. |
+| 1088 | `OffsetError::TopologyChange` | copied solid lost a rim support | `unproven` | The attempted construction failed to establish a valid result. |
+| 1129 | `OffsetError::TopologyChange` | rebuilt rim is off its carriers by {:.3e} | `unproven` | The reconstructed curve exceeds the incidence residual allowed on its carriers. |
+| 1162 | `OffsetError::TopologyChange` | rim leaves its sphere support | `limit` | The selected cylinder generator no longer intersects the supporting sphere. |
+| 1194 | `OffsetError::TopologyChange` | re-intersected rim fit deviates by {worst:.3e} | `unproven` | The attempted construction failed to establish a valid result. |
 
 ## [operations/src/push_pull.rs](../../crates/operations/src/push_pull.rs)
 
