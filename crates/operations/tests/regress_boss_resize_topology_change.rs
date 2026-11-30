@@ -341,3 +341,122 @@ fn disc_quadrant_matches_quadrature() {
         );
     }
 }
+
+/// A 1 × 1 box feature of `height` with its base centred at `(x, y, z)`,
+/// cut from (a pocket) or fused onto (a pad) `body`, and unified.
+fn with_feature(
+    topo: &mut Topology,
+    body: SolidId,
+    [x, y, z]: [f64; 3],
+    height: f64,
+    op: remus_operations::boolean::BooleanOp,
+) -> SolidId {
+    let feature = make_box(topo, 1.0, 1.0, height).unwrap();
+    transform_solid(topo, feature, &Mat4::translation(x - 0.5, y - 0.5, z)).unwrap();
+    let result = remus_operations::boolean::boolean(topo, op, body, feature).unwrap();
+    remus_operations::heal::unify_faces_checked(topo, result).unwrap();
+    result
+}
+
+/// Seed 246's part (a boss centred on the block's `x_max` side and tangent
+/// to its `y_min` side, lower than the block) with a feature, and its boss
+/// wall.
+fn seed_246_with(
+    topo: &mut Topology,
+    base: [f64; 3],
+    height: f64,
+    op: remus_operations::boolean::BooleanOp,
+) -> (SolidId, FaceId) {
+    let body = block_with_boss(
+        topo,
+        [-34.0, -8.5],
+        [66.5, 35.0, 21.5],
+        [32.5, -4.25],
+        4.25,
+        17.0,
+    );
+    let body = with_feature(topo, body, base, height, op);
+    let wall = boss_wall(topo, body, 4.25);
+    (body, wall)
+}
+
+/// Seed 246 grown to r5 with a feature on the boss cap refuses `unproven`
+/// and leaves the source as it was: the boolean construction would fill a
+/// pocket or strip a pad there, so the rung does not run (review of #2076).
+fn feature_on_the_cap_refuses(height: f64, op: remus_operations::boolean::BooleanOp, label: &str) {
+    let mut topo = Topology::new();
+    let base = if matches!(op, remus_operations::boolean::BooleanOp::Cut) {
+        [34.5, -4.25, 17.0 - height]
+    } else {
+        [34.5, -4.25, 17.0]
+    };
+    let (body, wall) = seed_246_with(&mut topo, base, height, op);
+    let counts = explorer::solid_entity_counts(&topo, body).unwrap();
+    let volume = remus_operations::measure::solid_volume(&topo, body, 1e-4).unwrap();
+    let error = resize_cylindrical_face(&mut topo, body, wall, 5.0)
+        .expect_err(&format!("{label}: the resize must refuse"));
+    assert_eq!(
+        error.refusal_kind(),
+        remus_operations::RefusalKind::Unproven,
+        "{label}: {error}"
+    );
+    assert_eq!(
+        explorer::solid_entity_counts(&topo, body).unwrap(),
+        counts,
+        "{label}"
+    );
+    let after = remus_operations::measure::solid_volume(&topo, body, 1e-4).unwrap();
+    assert!(
+        (after - volume).abs() <= 1e-12 * volume,
+        "{label}: {after} vs {volume}"
+    );
+}
+
+#[test]
+fn a_pocket_in_the_boss_cap_refuses() {
+    feature_on_the_cap_refuses(0.5, remus_operations::boolean::BooleanOp::Cut, "pocket");
+}
+
+#[test]
+fn a_shallow_pad_on_the_boss_cap_refuses() {
+    feature_on_the_cap_refuses(1e-4, remus_operations::boolean::BooleanOp::Fuse, "pad");
+}
+
+/// The same pocket and pad on the block's top, well clear of the boss, keep
+/// the resize: the result is seed 246's at r5 less the pocket, or with the
+/// pad.
+#[test]
+fn a_pocket_or_pad_clear_of_the_boss_keeps_the_resize() {
+    use remus_operations::boolean::BooleanOp;
+    let (centre, r, h): ([f64; 2], f64, f64) = ([32.5, -4.25], 5.0, 17.0);
+    let footprint = disc_quadrant(r, 0.0, -8.5 - centre[1]);
+    let base_volume = h.mul_add(PI * r * r - footprint, 66.5 * 35.0 * 21.5);
+    for (base, height, op, change, label) in [
+        (
+            [0.0, 10.0, 21.0],
+            0.5,
+            BooleanOp::Cut,
+            -0.5,
+            "pocket clear of the boss",
+        ),
+        (
+            [0.0, 10.0, 21.5],
+            1e-4,
+            BooleanOp::Fuse,
+            1e-4,
+            "pad clear of the boss",
+        ),
+    ] {
+        let mut topo = Topology::new();
+        let (body, wall) = seed_246_with(&mut topo, base, height, op);
+        let resized = resize_cylindrical_face(&mut topo, body, wall, r)
+            .unwrap_or_else(|error| panic!("{label}: resize refused: {error}"));
+        assert_solid(
+            &topo,
+            resized,
+            base_volume + change,
+            &[([32.5, -9.0, 8.0], Inside), ([37.75, -4.25, 8.0], Outside)],
+            label,
+        );
+    }
+}

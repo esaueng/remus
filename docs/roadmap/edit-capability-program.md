@@ -584,6 +584,23 @@ neighbours are not all sharp planes along the axis (sides) or across it
 (caps): a seam chamfer, a chamfer's end cap or a blend run into the wall
 would be re-solved by a fresh part, and the boolean would keep it.
 
+**What the construction understands.** Before the candidate is compared,
+every source face that meets a region the construction strips or fuses must
+be one it understands, decided from conservative face boxes and exact
+topology rather than surface samples (review of #2076, below):
+
+- caps across the axis at the wall's end levels may have inner loops only
+  around the wall;
+- a wall with side planes bounds a prism with them;
+- every other face lies clear of the strip's region: its box misses the
+  strip's levels or reach, or lies wholly behind the side planes;
+- every face that is not a wall neighbour and whose box meets the new
+  cylinder's region is a plane along or across the axis with no inner loop,
+  no concave edge, and only convex or tangent edges near the new wall.
+
+A pocket, a pad or any other feature on or near the old or new boss
+declines there.
+
 The candidate is accepted only when it matches the reading's set,
 `E = (S \ X) ∪ N` (`S` the source, `X` the old boss less the prism, `N`
 the new cylinder), point by point. Nothing in the check runs the boolean
@@ -625,28 +642,26 @@ this change, which a run of main reproduced exactly.
 
 | Verdict | Main | With the boolean rung |
 | --- | ---: | ---: |
-| `pass` | 2,156 | 2,376 |
-| `gap` | 1,255 | 1,035 |
+| `pass` | 2,156 | 2,375 |
+| `gap` | 1,255 | 1,036 |
 | `mislabelled_limit` | 0 | 0 |
-| `limit` | 343 | 342 |
+| `limit` | 343 | 343 |
 | `wrong` | 0 | 0 |
-| `inconclusive` | 854 | 855 |
+| `inconclusive` | 854 | 854 |
 | `skipped` | 1,392 | 1,392 |
 
-The gap rate falls from 33.4 % to 27.6 %. No case that passes on main
-changes. 220 `boss_radius` gaps pass. One limit becomes inconclusive (seed
-449, rung 4): the edit grows the boss of a block with filleted top edges
-and keeps the fillets, while the twin's re-fillet meets a blend cliff, so
-the oracle has nothing to compare with. The committed baseline records the
-220 passes, the lowered classes and that inconclusive case.
+The gap rate falls from 33.4 % to 27.6 %. The only verdicts that change
+are 219 `boss_radius` cases, from `gap` to `pass`; no case that passes on
+main changes. The committed baseline records the 219 passes and the
+lowered classes.
 
 | Target class (`boss_radius`, `unproven`) | Main | With the boolean rung |
 | --- | ---: | ---: |
-| partial-wall vertex does not slide along an outward edge that clears the sweep | 93 | 24 |
+| partial-wall vertex does not slide along an outward edge that clears the sweep | 93 | 25 |
 | partial-wall sweep may contact a source edge | 115 | 78 |
 | `partial_wall_side_tangency` | 140 | 26 |
 
-Of the 311 rebuild failures, 177 pass. The 43 other new passes are cases
+Of the 311 rebuild failures, 177 pass. The 42 other new passes are cases
 whose first rung declined, among them seed 470, rung 5, whose uncertified
 rebuild is 1e-3 off the part while the boolean construction is right. Why
 the remaining 134 rebuild failures still refuse:
@@ -662,11 +677,11 @@ the remaining 134 rebuild failures still refuse:
 
 | `boss_radius` edit time | Main median / p95 | With the boolean rung |
 | --- | ---: | ---: |
-| All 2,328 decided or inconclusive cases | 80.6 / 256 ms | 98.5 / 277 ms |
-| Cases passing on main (path unchanged) | 100.3 / 248 ms | 102.7 / 237 ms |
-| Newly built cases | 0.7 / 356 ms (refused) | 156 / 729 ms |
-| Target cases still refused | 29.9 / 137 ms | 32.0 / 369 ms |
-| Other edits | 10.4 / 155 ms | 10.7 / 164 ms |
+| All 2,328 decided or inconclusive cases | 80.6 / 256 ms | 99.1 / 286 ms |
+| Cases passing on main (path unchanged) | 100.3 / 248 ms | 103.7 / 235 ms |
+| Newly built cases | 0.6 / 329 ms (refused) | 154 / 748 ms |
+| Target cases still refused | 29.9 / 160 ms | 31.4 / 368 ms |
+| Other edits | 10.4 / 155 ms | 11.2 / 159 ms |
 
 Edits that passed before take their old path at their old cost. Refused
 cases cost more at p95 because the rung now runs its witness, which in
@@ -677,11 +692,32 @@ frames skip the ladder, as before.
 Regression tests: `crates/operations/tests/regress_boss_resize_topology_change.rs`
 (seeds 232, 77, 246 and 470 at the generator's placements against
 closed-form volumes, census, validation, watertight meshes and ray-cast
-probes, each failing on main; the detaching shrink of seed 299 still
-refuses with the source unchanged), the check's unit tests in
+probes, each failing on main; the detaching shrink of seed 299, and a
+pocket and a pad on seed 246's boss cap, still refuse with the source
+unchanged, while the same pocket and pad on the block top clear of the
+boss build), the gate's and the check's unit tests in
 `wall_boolean.rs`, and `regress_boss_resize_verify_after.rs`, whose seed 470
 and 11 refusals now hold on the journaled route while the plain route
 builds the fresh part.
+
+**Review (Sol 6.2, high).** The first version gated only the wall's
+neighbours and trusted the sampled check for everything else. Two
+reproducers through `resize_cylindrical_face` on seed 246 (r4.25 to r5)
+built wrong bodies:
+
+- a 1 × 1 × 0.5 pocket in the boss cap came back filled, 0.5 above the
+  fresh part with the pocket;
+- a 1 × 1 × 1e-4 pad there was stripped. Its points lay within the
+  check's 16-band margin and between its probes, so nothing read it.
+
+Neither feature shares an edge with the wall. The allow-list gate above
+stops both by itself (unit-tested on the gate alone), with the same pocket
+and pad clear of the boss as building controls. It costs one pass against
+the first version (seed 449, rung 5: a filleted-top block whose blend face
+the new wall reaches). The suggestion to reuse the first rung's witness in
+the second was declined: the first rung builds it only when the rebuild
+succeeds, which is the minority of second-rung cases, and sharing it would
+thread state through the journaled path's shared function.
 
 Follow-ups: the witness strip and cutter failures, mostly a boss tangent to
 a block side and taller than the block (esaueng/remus#2072); history for a

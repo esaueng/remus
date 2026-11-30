@@ -56,7 +56,7 @@ use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::adjacency::AdjacencyIndex;
-use remus_topology::explorer::face_edges;
+use remus_topology::explorer::{face_edges, solid_faces};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
@@ -100,6 +100,7 @@ pub(super) fn boolean_rung(
 ) -> Result<(Topology, SolidId), Disagreement> {
     sharp_sides_and_caps(source, solid, face, cylinder)?;
     let (topo, result, reading) = build_witness(source, solid, face, cylinder, new_radius)?;
+    construction_understands(source, solid, face, &reading)?;
     connected_like_source(source, solid, &topo, result)?;
     matches_reading(source, solid, &topo, result, &reading, seed)?;
     Ok((topo, result))
@@ -138,6 +139,319 @@ fn sharp_sides_and_caps(
         }
     }
     Ok(())
+}
+
+/// Every source face that meets a region the construction strips or fuses
+/// is one it understands, decided from conservative face boxes and exact
+/// topology, never from surface samples (review of #2076: a pocket or a
+/// 1e-4 pad on the boss cap was filled or stripped, and a sampled check
+/// passed over it).
+///
+/// - The wall's neighbours across its rims (caps at the wall's own end
+///   levels) may have inner loops only around the wall itself.
+/// - A wall with side planes bounds a prism with them (the strip spares
+///   it); sides that bound none (a slot through the wall) decline.
+/// - Every other face, neighbours included, lies clear of the strip's
+///   region: its box misses the strip's levels or its reach about the axis,
+///   or lies wholly behind the side planes over those levels.
+/// - Every face that is not a neighbour and whose box meets the new
+///   cylinder's region (which the fuse fills) is a plane along or across the
+///   axis with no inner loop and only convex or tangent edges, as a block's
+///   faces are (a tangent edge meets a blend elsewhere on the block, held to
+///   this rule itself where the wall reaches it): a pocket, a pad or any
+///   other feature there has a concave edge and declines.
+fn construction_understands(
+    topo: &Topology,
+    solid: SolidId,
+    face: FaceId,
+    reading: &Reading,
+) -> Result<(), Disagreement> {
+    let angular = Tolerance::new().angular;
+    let adjacency = AdjacencyIndex::build(topo, solid)?;
+    let wall_edge_ids = face_edges(topo, face)?;
+    let wall_edges: std::collections::BTreeSet<usize> =
+        wall_edge_ids.iter().map(|edge| edge.index()).collect();
+    let neighbours: std::collections::BTreeSet<usize> = wall_edge_ids
+        .iter()
+        .flat_map(|&edge| {
+            adjacency
+                .faces_for_edge(edge)
+                .iter()
+                .map(|face| face.index())
+        })
+        .filter(|&index| index != face.index())
+        .collect();
+    let regions = Regions { reading };
+    let [lo, hi] = reading.levels;
+    // Margins: the regions grow by them, so a face near a region counts as
+    // meeting it; a face on a prism plane counts as behind it within `on`.
+    let scale = reading.reach.max(reading.new_radius);
+    let margin = scale.mul_add(1e-4, 1e-6);
+    let origin_scale = reading.origin.0.iter().fold(scale, |a, b| a.max(b.abs()));
+    let on = origin_scale.mul_add(1e-12, 1e-7);
+    let strip_levels = [lo - reading.over - margin, hi + reading.over + margin];
+    let fill_levels = [lo - margin, hi + margin];
+    let level_on = |level: f64, at: f64| (level - at).abs() <= on;
+
+    let mut sides = 0_usize;
+    for source_face in solid_faces(topo, solid)? {
+        if source_face == face {
+            continue;
+        }
+        let data = topo.face(source_face)?;
+        let neighbour = neighbours.contains(&source_face.index());
+        let normal = if matches!(data.surface(), FaceSurface::Plane { .. }) {
+            data.effective_plane_normal()
+        } else {
+            None
+        };
+        let plane = if let Some(normal) = normal {
+            let along = super::unit(normal)?.dot(reading.axis).abs();
+            if along <= angular {
+                Some(Plane::Along)
+            } else if along >= 1.0 - angular {
+                Some(Plane::Across)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let bounds = crate::measure::face_bounding_box(topo, source_face)?;
+        let corners: Vec<[f64; 3]> = (0..8)
+            .map(|corner| {
+                let pick = |bit: usize, low: f64, high: f64| {
+                    if corner & bit == 0 { low } else { high }
+                };
+                regions.local(Point3::new(
+                    pick(1, bounds.min.x(), bounds.max.x()),
+                    pick(2, bounds.min.y(), bounds.max.y()),
+                    pick(4, bounds.min.z(), bounds.max.z()),
+                ))
+            })
+            .collect();
+        let (w_min, w_max) = corners
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), c| {
+                (a.min(c[2]), b.max(c[2]))
+            });
+        let radial = hull_distance_from_axis(&corners);
+        let rim_cap = neighbour
+            && plane == Some(Plane::Across)
+            && (level_on(w_min, lo) && level_on(w_max, lo)
+                || level_on(w_min, hi) && level_on(w_max, hi));
+        if neighbour {
+            // Inner loops only around the wall.
+            for &wire in data.inner_wires() {
+                let around_wall = topo
+                    .wire(wire)?
+                    .edges()
+                    .iter()
+                    .any(|oriented| wall_edges.contains(&oriented.edge().index()));
+                if !around_wall {
+                    return disagree("a wall neighbour has a loop the construction does not read");
+                }
+            }
+            if plane == Some(Plane::Along)
+                && face_edges(topo, source_face)?.iter().any(|edge| {
+                    wall_edges.contains(&edge.index())
+                        && topo.edge(*edge).is_ok_and(|data| {
+                            matches!(data.curve(), remus_topology::edge::EdgeCurve::Line)
+                        })
+                })
+            {
+                sides += 1;
+            }
+        }
+        if rim_cap {
+            continue;
+        }
+        // Clear of the strip's region.
+        let misses_levels = w_max < strip_levels[0] || w_min > strip_levels[1];
+        let beyond_reach = radial >= reading.reach + margin;
+        let behind_sides = reading.prism.as_ref().is_some_and(|prism| {
+            let (clip_lo, clip_hi) = (w_min.max(strip_levels[0]), w_max.min(strip_levels[1]));
+            clip_lo >= prism.levels[0] - on
+                && clip_hi <= prism.levels[1] + on
+                && corners.iter().all(|&[x, y, _]| {
+                    prism
+                        .planes
+                        .iter()
+                        .all(|&[nu, nv, offset]| nu.mul_add(x, nv * y) - offset <= on)
+                })
+        });
+        if !(misses_levels || beyond_reach || behind_sides) {
+            return disagree("a source face meets the region the strip cuts");
+        }
+        // Fused over only by the new cylinder: a block's face.
+        let meets_fill = !(w_max < fill_levels[0] || w_min > fill_levels[1])
+            && radial < reading.new_radius + margin;
+        if meets_fill && !neighbour {
+            if plane.is_none() || !data.inner_wires().is_empty() {
+                return disagree("a face the new wall reaches is not a block face");
+            }
+            let probe = 1e-4 * scale;
+            for edge in face_edges(topo, source_face)? {
+                if wall_edges.contains(&edge.index()) {
+                    continue;
+                }
+                // A concave edge anywhere on the face is a recess or a raised
+                // feature. Near the new wall every edge must also be read: a
+                // tangent edge joins the face to a blend elsewhere on the
+                // block (a rounded top edge above the boss), which is held to
+                // this rule itself wherever the new wall reaches it.
+                let relation = crate::query::edge_concavity(topo, solid, edge, probe)?;
+                let read = matches!(
+                    relation,
+                    crate::query::EdgeConcavity::Convex | crate::query::EdgeConcavity::Tangent
+                );
+                if relation == crate::query::EdgeConcavity::Concave
+                    || (!read
+                        && edge_meets(
+                            topo,
+                            edge,
+                            &regions,
+                            fill_levels,
+                            reading.new_radius + margin,
+                        )?)
+                {
+                    return disagree("a face the new wall reaches has an edge that is not convex");
+                }
+            }
+        }
+    }
+    if sides > 0 && reading.prism.is_none() {
+        return disagree("the wall's sides bound no prism");
+    }
+    Ok(())
+}
+
+/// Whether a conservative box of `edge` (a line's endpoints, a circle's
+/// whole disc; any other curve counts as meeting) meets the region within
+/// `radius` of the axis between `levels`.
+fn edge_meets(
+    topo: &Topology,
+    edge: remus_topology::edge::EdgeId,
+    regions: &Regions<'_>,
+    levels: [f64; 2],
+    radius: f64,
+) -> Result<bool, Disagreement> {
+    use remus_topology::edge::EdgeCurve;
+    let data = topo.edge(edge)?;
+    let (start, end) = (
+        topo.vertex(data.start())?.point(),
+        topo.vertex(data.end())?.point(),
+    );
+    let (min, max) = match data.curve() {
+        EdgeCurve::Line => (
+            Point3::new(
+                start.x().min(end.x()),
+                start.y().min(end.y()),
+                start.z().min(end.z()),
+            ),
+            Point3::new(
+                start.x().max(end.x()),
+                start.y().max(end.y()),
+                start.z().max(end.z()),
+            ),
+        ),
+        EdgeCurve::Circle(circle) => {
+            let r = circle.radius();
+            let c = circle.center();
+            (
+                Point3::new(c.x() - r, c.y() - r, c.z() - r),
+                Point3::new(c.x() + r, c.y() + r, c.z() + r),
+            )
+        }
+        EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_) => return Ok(true),
+    };
+    let corners: Vec<[f64; 3]> = (0..8)
+        .map(|corner| {
+            let pick = |bit: usize, low: f64, high: f64| if corner & bit == 0 { low } else { high };
+            regions.local(Point3::new(
+                pick(1, min.x(), max.x()),
+                pick(2, min.y(), max.y()),
+                pick(4, min.z(), max.z()),
+            ))
+        })
+        .collect();
+    let (w_min, w_max) = corners
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), c| {
+            (a.min(c[2]), b.max(c[2]))
+        });
+    Ok(!(w_max < levels[0] || w_min > levels[1]) && hull_distance_from_axis(&corners) < radius)
+}
+
+/// How a planar source face lies to the wall's axis.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Plane {
+    /// Parallel to the axis: a side.
+    Along,
+    /// Normal to it: a cap.
+    Across,
+}
+
+/// A lower bound on the distance from the axis to a box with these corners
+/// (in the wall's frame): the distance from the origin to the convex hull of
+/// their projections across the axis, zero when the hull holds it.
+fn hull_distance_from_axis(corners: &[[f64; 3]]) -> f64 {
+    let points: Vec<[f64; 2]> = corners.iter().map(|&[x, y, _]| [x, y]).collect();
+    // Gift wrapping: at most eight points.
+    let Some(start) = (0..points.len()).min_by(|&a, &b| {
+        points[a][0]
+            .total_cmp(&points[b][0])
+            .then(points[a][1].total_cmp(&points[b][1]))
+    }) else {
+        return 0.0;
+    };
+    let cross = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| {
+        (a[0] - o[0]).mul_add(b[1] - o[1], -((a[1] - o[1]) * (b[0] - o[0])))
+    };
+    let mut hull = vec![start];
+    let mut current = start;
+    for _ in 0..=points.len() {
+        let mut next = (current + 1) % points.len();
+        for candidate in 0..points.len() {
+            let turn = cross(points[current], points[next], points[candidate]);
+            let farther = {
+                let d = |i: usize| {
+                    (points[i][0] - points[current][0]).hypot(points[i][1] - points[current][1])
+                };
+                d(candidate) > d(next)
+            };
+            if turn < 0.0 || (turn == 0.0 && farther) {
+                next = candidate;
+            }
+        }
+        if next == start {
+            break;
+        }
+        hull.push(next);
+        current = next;
+    }
+    let segment = |a: [f64; 2], b: [f64; 2]| {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let length = dx.mul_add(dx, dy * dy);
+        let t = if length > 0.0 {
+            (-(a[0].mul_add(dx, a[1] * dy)) / length).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        t.mul_add(dx, a[0]).hypot(t.mul_add(dy, a[1]))
+    };
+    let ring: Vec<[f64; 2]> = hull.iter().map(|&index| points[index]).collect();
+    if ring.len() >= 3
+        && (0..ring.len()).all(|i| cross(ring[i], ring[(i + 1) % ring.len()], [0.0, 0.0]) >= 0.0)
+    {
+        return 0.0;
+    }
+    (0..ring.len())
+        .map(|i| segment(ring[i], ring[(i + 1) % ring.len()]))
+        .fold(f64::INFINITY, f64::min)
 }
 
 /// The candidate has as many shells as the source, and each is one
@@ -543,7 +857,10 @@ fn matches_reading(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use super::{Side, build_witness, matches_reading, reading_side, side};
+    use super::{
+        Side, build_witness, construction_understands, hull_distance_from_axis, matches_reading,
+        reading_side, side,
+    };
     use crate::boolean::{BooleanOp, boolean};
     use crate::primitives::{make_box, make_cylinder};
     use crate::transform::transform_solid;
@@ -568,6 +885,85 @@ mod tests {
             .find(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cylinder(_)))
             .unwrap();
         (body, wall)
+    }
+
+    /// The generator's seed 246 (a boss centred on the block's `x_max` side
+    /// and tangent to its `y_min` side, lower than the block), with a 1 × 1
+    /// box of `height` based at `base` cut from or fused onto it.
+    fn seed_246_with(
+        topo: &mut Topology,
+        feature: Option<([f64; 3], f64, BooleanOp)>,
+    ) -> (SolidId, FaceId) {
+        let block = make_box(topo, 66.5, 35.0, 21.5).unwrap();
+        transform_solid(topo, block, &Mat4::translation(-34.0, -8.5, 0.0)).unwrap();
+        let boss = make_cylinder(topo, 4.25, 17.0).unwrap();
+        transform_solid(topo, boss, &Mat4::translation(32.5, -4.25, 0.0)).unwrap();
+        let mut body = crate::compound_ops::fuse_solids(topo, &[block, boss]).unwrap();
+        crate::heal::unify_faces_checked(topo, body).unwrap();
+        if let Some(([x, y, z], height, op)) = feature {
+            let tool = make_box(topo, 1.0, 1.0, height).unwrap();
+            transform_solid(topo, tool, &Mat4::translation(x - 0.5, y - 0.5, z)).unwrap();
+            body = boolean(topo, op, body, tool).unwrap();
+            crate::heal::unify_faces_checked(topo, body).unwrap();
+        }
+        let wall = solid_faces(topo, body)
+            .unwrap()
+            .into_iter()
+            .find(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cylinder(_)))
+            .unwrap();
+        (body, wall)
+    }
+
+    /// The gate alone stops the review's repros of #2076 (a 0.5 deep pocket
+    /// and a 1e-4 pad on the boss cap, which the construction filled or
+    /// stripped while a sampled check passed), before any comparison, and
+    /// lets the plain part and the same features clear of the boss through.
+    #[test]
+    fn the_gate_stops_features_on_the_cap_by_itself() {
+        let gate = |feature| {
+            let mut topo = Topology::new();
+            let (body, wall) = seed_246_with(&mut topo, feature);
+            let FaceSurface::Cylinder(cylinder) = topo.face(wall).unwrap().surface().clone() else {
+                unreachable!()
+            };
+            let (_, _, reading) = build_witness(&topo, body, wall, &cylinder, 5.0).unwrap();
+            construction_understands(&topo, body, wall, &reading)
+        };
+        let pocket = gate(Some(([34.5, -4.25, 16.5], 0.5, BooleanOp::Cut)));
+        let pad = gate(Some(([34.5, -4.25, 17.0], 1e-4, BooleanOp::Fuse)));
+        for declined in [pocket, pad] {
+            let error = declined.expect_err("the gate declines");
+            assert!(
+                error.0.contains("loop") || error.0.contains("region"),
+                "{error:?}"
+            );
+        }
+        gate(None).unwrap();
+        gate(Some(([0.0, 10.0, 21.0], 0.5, BooleanOp::Cut))).unwrap();
+        gate(Some(([0.0, 10.0, 21.5], 1e-4, BooleanOp::Fuse))).unwrap();
+    }
+
+    /// The box's distance from the axis: zero when its projection holds the
+    /// axis, the distance to its nearest side or corner otherwise.
+    #[test]
+    fn hull_distance_from_axis_is_the_distance_to_the_projection() {
+        let boxed = |[x0, y0]: [f64; 2], [x1, y1]: [f64; 2]| -> Vec<[f64; 3]> {
+            (0..8)
+                .map(|c| {
+                    [
+                        if c & 1 == 0 { x0 } else { x1 },
+                        if c & 2 == 0 { y0 } else { y1 },
+                        if c & 4 == 0 { 0.0 } else { 1.0 },
+                    ]
+                })
+                .collect()
+        };
+        assert!(
+            hull_distance_from_axis(&boxed([-1.0, -1.0], [1.0, 1.0])).abs() < f64::MIN_POSITIVE
+        );
+        assert!((hull_distance_from_axis(&boxed([2.0, -1.0], [3.0, 1.0])) - 2.0).abs() < 1e-15);
+        let corner = hull_distance_from_axis(&boxed([3.0, 4.0], [5.0, 6.0]));
+        assert!((corner - 5.0).abs() < 1e-15, "{corner}");
     }
 
     /// The check accepts the boolean construction of the edit it reads, and

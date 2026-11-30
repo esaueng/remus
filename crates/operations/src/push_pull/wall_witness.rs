@@ -83,6 +83,10 @@ pub(super) struct Reading {
     pub new_radius: f64,
     /// The wall's levels, low then high.
     pub levels: [f64; 2],
+    /// The radius the witness's strip reaches to.
+    pub reach: f64,
+    /// How far past each of the wall's levels the strip reaches.
+    pub over: f64,
     /// The prism behind the wall's side planes, when it has sides.
     pub prism: Option<Prism>,
 }
@@ -164,6 +168,8 @@ pub(super) fn build_witness(
         radius,
         new_radius,
         levels: [level(base), level(base + axis * height)],
+        reach,
+        over,
         prism,
     };
     Ok((scratch, result, reading))
