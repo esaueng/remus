@@ -1614,9 +1614,9 @@ fn visit_step_statements<'a>(
     // per statement below so the common comment-free path never allocates.
     while i < len {
         if in_comment {
-            if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+            if let Some(after) = delimiter_end(bytes, i, b'*', b'/') {
                 in_comment = false;
-                i += 2;
+                i = after;
             } else {
                 i += 1;
             }
@@ -1633,12 +1633,17 @@ fn visit_step_statements<'a>(
             i += 1;
             continue;
         }
+        if let Some(after) = delimiter_end(bytes, i, b'/', b'*') {
+            in_comment = true;
+            stmt_has_comment = true;
+            i = after;
+            continue;
+        }
+        if let Some(after) = uri_token_end(bytes, i) {
+            i = after;
+            continue;
+        }
         match bytes[i] {
-            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
-                in_comment = true;
-                stmt_has_comment = true;
-                i += 2;
-            }
             b'\'' => {
                 in_string = true;
                 i += 1;
@@ -1689,6 +1694,58 @@ fn visit_step_statements<'a>(
     Ok(())
 }
 
+/// The index just past a two-character delimiter (`/*` or `*/`) that starts
+/// at `at`, or `None` when none does.
+///
+/// ISO 10303-21 readers ignore CR, LF and the other control characters
+/// outside string literals, so they may sit between the delimiter's two
+/// characters: `/`, a line break, `*` still opens a comment. The statement
+/// splitter, the comment normalizer and the complex-component scanner all
+/// drop exactly the [`is_step_ignored_byte`] set, so a comment one of them
+/// sees is a comment to all of them. Only the bytes after a `first` are
+/// looked ahead over, and each run of ignored bytes follows at most one
+/// such byte, so scans built on this stay linear.
+fn delimiter_end(bytes: &[u8], at: usize, first: u8, second: u8) -> Option<usize> {
+    if bytes.get(at) != Some(&first) {
+        return None;
+    }
+    let offset = bytes
+        .get(at + 1..)?
+        .iter()
+        .position(|&byte| !is_step_ignored_byte(byte))?;
+    let second_at = at + 1 + offset;
+    (bytes[second_at] == second).then_some(second_at + 1)
+}
+
+/// The index just past a Part 21 edition 3 URI or anchor token (`<...>`)
+/// that starts at `at`, or `None` when no such token starts there.
+///
+/// Edition 3 writes anchor names and resource references between angle
+/// brackets, in the ANCHOR and REFERENCE sections and as references in
+/// DATA. Like a string literal, the token is opaque: a `/*`, `*/`, `;`,
+/// `(` or quote inside it is part of the URI, so `<…/<LF>*photo.jpg>` never
+/// opens a comment. Edition 2 has no `<` outside strings and comments.
+///
+/// A `<` opens a token only when a `>` closes it before anything a URI
+/// cannot contain: a space, another `<`, or a `"`. Ignored control
+/// characters (a wrapped line) may sit inside. A stray `<` therefore stops
+/// at the next space and is read as an ordinary character, so it can never
+/// hide content past that point. The lookahead stops at the next `<`, so
+/// each byte is looked at by at most one candidate and scans stay linear.
+fn uri_token_end(bytes: &[u8], at: usize) -> Option<usize> {
+    if bytes.get(at) != Some(&b'<') {
+        return None;
+    }
+    for (offset, &byte) in bytes.get(at + 1..)?.iter().enumerate() {
+        match byte {
+            b'>' => return Some(at + offset + 2),
+            b' ' | b'<' | b'"' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Replace every block comment in a single statement with one space,
 /// preserving string literals (where `/*` is text, not syntax) and the STEP
 /// `''` escape. Newlines are preserved as-is; callers trim. Only used for the
@@ -1726,14 +1783,20 @@ fn normalize_statement_comments(raw: &str) -> Result<String, IoError> {
             i += 1;
             continue;
         }
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+        if let Some(after) = uri_token_end(bytes, i) {
+            // `<` and `>` are ASCII, so both ends are char boundaries.
+            out.push_str(&raw[i..after]);
+            i = after;
+            continue;
+        }
+        if let Some(body) = delimiter_end(bytes, i, b'/', b'*') {
             // Skip to the closing `*/`; unterminated is a file error.
-            let mut j = i + 2;
+            let mut j = body;
             let mut closed = false;
             while j < bytes.len() {
-                if bytes[j] == b'*' && j + 1 < bytes.len() && bytes[j + 1] == b'/' {
+                if let Some(after) = delimiter_end(bytes, j, b'*', b'/') {
                     closed = true;
-                    j += 2;
+                    j = after;
                     break;
                 }
                 j += 1;
@@ -11009,16 +11072,46 @@ fn placement_slots<'a>(attrs: &'a str, is_complex: bool, leaf: &str) -> Vec<Attr
 /// — `REPRESENTATION_ITEM('PLACEMENT(#99)')` names a leaf that is not there.
 /// Quoted strings inside the group are skipped too, so an apostrophe or a
 /// paren in a `name` cannot unbalance the scan.
+///
+/// Only the instance's own partial entities count: a leaf is a name at
+/// nesting depth zero, so `!VENDOR( MANIFOLD_SOLID_BREP(#1) )` has no
+/// `MANIFOLD_SOLID_BREP` leaf. `!` belongs to the name (ISO 10303-21 user
+/// keywords are `!NAME`), so `!MANIFOLD_SOLID_BREP` is not the standard
+/// entity either. Whitespace may sit between a name and its `(`.
+///
+/// Outside strings, the characters Part 21 tells readers to ignore — CR, LF
+/// and every other control character — are insignificant even inside a
+/// name: `B_SPLINE_CURVE\x0B(` names its group and `!\nNAME` is `!NAME`.
+/// A `!` separated from its name by spaces (or a comment, which statement
+/// normalization turns into a space) still prefixes that name, so a user
+/// keyword can never pass for the standard entity it spells.
+///
+/// The scan is one forward pass over `text` and stops at the first `)` that
+/// closes the instance: a group that never closes ends the search rather
+/// than restarting it at the next candidate name, so hostile input cannot
+/// make it quadratic.
 fn complex_leaf_params<'a>(text: &'a str, leaf: &str) -> Option<&'a str> {
     let bytes = text.as_bytes();
     let leaf_bytes = leaf.as_bytes();
     let mut in_string = false;
+    let mut depth = 0usize;
+    // The identifier most recently seen at depth zero, as a byte range that
+    // may contain ignored control characters, kept across spaces so `NAME (`
+    // still names its group.
+    let mut name: Option<(usize, usize)> = None;
+    // Whether a space has come since the last byte of `name`.
+    let mut spaced = false;
+    // Whether `name` is a lone `!`, still waiting for the name it prefixes.
+    let mut bare_bang = false;
+    // The byte after the `(` of the matching leaf, once found.
+    let mut open: Option<usize> = None;
     let mut i = 0usize;
 
     while i < bytes.len() {
+        let byte = bytes[i];
         if in_string {
             // Two quotes in a row are STEP's escape for one apostrophe.
-            if bytes[i] == b'\'' {
+            if byte == b'\'' {
                 if bytes.get(i + 1) == Some(&b'\'') {
                     i += 2;
                     continue;
@@ -11028,69 +11121,81 @@ fn complex_leaf_params<'a>(text: &'a str, leaf: &str) -> Option<&'a str> {
             i += 1;
             continue;
         }
-        if bytes[i] == b'\'' {
-            in_string = true;
+        if is_step_ignored_byte(byte) {
             i += 1;
             continue;
         }
-        // A preceding identifier byte means this is the tail of a longer type
-        // name; a following one means it is the head of one, and is caught by
-        // requiring `(` next.
-        if !bytes[i..].starts_with(leaf_bytes) || (i > 0 && is_step_identifier_byte(bytes[i - 1])) {
-            i += 1;
+        if let Some(after) = uri_token_end(bytes, i) {
+            // A URI token is opaque, like a string.
+            name = None;
+            i = after;
             continue;
         }
-
-        // `leaf` is ASCII, so matching it byte-wise lands on a char boundary.
-        let after = i + leaf_bytes.len();
-        if let Some(open) = text[after..]
-            .find(|c: char| !c.is_whitespace())
-            .map(|offset| after + offset)
-            && bytes[open] == b'('
-            && let Some(close) = balanced_close(text, open)
-        {
-            return Some(&text[open + 1..close]);
-        }
-        i = after;
-    }
-    None
-}
-
-/// Whether `byte` can occur inside a STEP entity type name.
-const fn is_step_identifier_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-/// The index of the `)` closing the group that opens at `open`, or `None`
-/// when the text runs out first.
-fn balanced_close(text: &str, open: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut i = open;
-    while i < bytes.len() {
-        match bytes[i] {
-            // Two quotes in a row are STEP's escape for one apostrophe.
-            b'\'' if in_string => {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    i += 1;
-                } else {
-                    in_string = false;
-                }
+        match byte {
+            b'\'' => {
+                in_string = true;
+                name = None;
             }
-            b'\'' => in_string = true,
-            b'(' if !in_string => depth += 1,
-            b')' if !in_string => {
+            b'(' => {
+                if depth == 0
+                    && name.is_some_and(|(start, end)| {
+                        bytes[start..end]
+                            .iter()
+                            .filter(|&&b| !is_step_ignored_byte(b) && b != b' ')
+                            .eq(leaf_bytes)
+                    })
+                {
+                    open = Some(i + 1);
+                }
+                name = None;
+                depth += 1;
+            }
+            b')' => {
+                // A `)` at depth zero closes the instance itself.
                 depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(i);
+                if depth == 0
+                    && let Some(start) = open
+                {
+                    #[cfg(test)]
+                    tests::record_leaf_scan_bytes(i + 1);
+                    return Some(&text[start..i]);
                 }
             }
-            _ => {}
+            _ if depth == 0 && is_step_identifier_byte(byte) => {
+                name = Some(match name {
+                    // Contiguous up to ignored characters, or a bare `!`
+                    // whose name follows a space.
+                    Some((start, _)) if !spaced || bare_bang => {
+                        bare_bang = false;
+                        (start, i + 1)
+                    }
+                    _ => {
+                        bare_bang = byte == b'!';
+                        (i, i + 1)
+                    }
+                });
+                spaced = false;
+            }
+            b' ' => spaced = true,
+            _ => name = None,
         }
         i += 1;
     }
+    #[cfg(test)]
+    tests::record_leaf_scan_bytes(bytes.len());
     None
+}
+
+/// A character ISO 10303-21 readers ignore outside string literals: CR, LF
+/// and the other control characters (and DEL).
+const fn is_step_ignored_byte(byte: u8) -> bool {
+    byte < 0x20 || byte == 0x7F
+}
+
+/// Whether `byte` can occur inside a STEP entity type name, counting the
+/// `!` that opens a user-defined keyword.
+const fn is_step_identifier_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'!'
 }
 
 /// `candidate` with its component along `axis` removed and the remainder
@@ -13250,32 +13355,13 @@ fn canonical_composite_bspline_attrs(attrs: &str, base_name: &str) -> Option<Str
 
 /// Find one exact partial-entity component without matching the same name as
 /// a suffix of `RATIONAL_B_SPLINE_*`.
+///
+/// Part 21 allows whitespace between a partial entity's name and its `(`.
+/// SolidWorks writes `B_SPLINE_CURVE ( 2, ... )` in its complex rational
+/// B-spline instances; requiring `NAME(` read every such component as
+/// absent, so the curve failed to parse and the weights went unread.
 fn find_exact_composite_component<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
-    let needle = format!("{name}(");
-    let bytes = attrs.as_bytes();
-    let needle_bytes = needle.as_bytes();
-    let mut index = 0usize;
-    let mut in_string = false;
-    while index < bytes.len() {
-        if bytes[index] == b'\'' {
-            if in_string && bytes.get(index + 1) == Some(&b'\'') {
-                index += 2;
-                continue;
-            }
-            in_string = !in_string;
-            index += 1;
-            continue;
-        }
-        if !in_string
-            && bytes[index..].starts_with(needle_bytes)
-            && (index == 0
-                || (!bytes[index - 1].is_ascii_alphanumeric() && bytes[index - 1] != b'_'))
-        {
-            return balanced_group_after(&attrs[index..], name);
-        }
-        index += 1;
-    }
-    None
+    complex_leaf_params(attrs, name)
 }
 
 /// Parse a knot-multiplicity aggregate like `(4, 4)`.
@@ -13712,6 +13798,22 @@ mod tests {
 
     use super::*;
     use crate::step::writer;
+
+    thread_local! {
+        static LEAF_SCAN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Bytes [`complex_leaf_params`] walked, summed over the calls since the
+    /// last [`counted_leaf_scan`].
+    pub(super) fn record_leaf_scan_bytes(bytes: usize) {
+        LEAF_SCAN_BYTES.with(|count| count.set(count.get() + bytes));
+    }
+
+    fn counted_leaf_scan<'a>(text: &'a str, leaf: &str) -> (Option<&'a str>, usize) {
+        LEAF_SCAN_BYTES.with(|count| count.set(0));
+        let found = complex_leaf_params(text, leaf);
+        (found, LEAF_SCAN_BYTES.with(std::cell::Cell::get))
+    }
 
     #[test]
     fn part21_string_directives_decode_and_malformed_ones_stay_verbatim() {
@@ -14693,6 +14795,94 @@ mod tests {
         let input_end = input_start + step.len();
         let attrs_ptr = entity.attrs.as_ref().as_ptr() as usize;
         assert!(attrs_ptr >= input_start && attrs_ptr < input_end);
+    }
+
+    /// Part 21 readers ignore line breaks and the other control characters
+    /// outside strings, so they may split a comment delimiter: `/`, LF, `*`
+    /// opens a comment and `*`, LF, `/` closes it. The statement splitter and
+    /// the comment normalizer agree, so the comment's text never reaches an
+    /// attribute scan.
+    #[test]
+    fn comment_delimiters_split_by_ignored_characters_still_delimit() {
+        for (open, close) in [
+            ("/\n*", "*/"),
+            ("/*", "*\n/"),
+            ("/\r\n*", "*\r\n/"),
+            ("/\x0B\x0C*", "*\x01\x7F/"),
+        ] {
+            let step = format!(
+                "ISO-10303-21;DATA;#8=CARTESIAN_POINT('',(1.,{open} ; ENDSEC; #9=X(); {close}2.,3.));\
+                 ENDSEC;END-ISO-10303-21;"
+            );
+            let entities = parse_step_entities(&step, ImportLimits::default())
+                .unwrap_or_else(|error| panic!("{open:?} {close:?}: {error}"));
+            assert_eq!(entities.len(), 1, "{open:?} {close:?}");
+            let attrs = &entities.get(&8).unwrap().attrs;
+            assert!(attrs.contains("1., 2.,3."), "{open:?} {close:?}: {attrs}");
+            assert!(!attrs.contains("ENDSEC"), "{attrs}");
+        }
+        // A slash and a star that a real character separates are not one.
+        assert_eq!(delimiter_end(b"/ *", 0, b'/', b'*'), None);
+        assert_eq!(delimiter_end(b"/\n\n*x", 0, b'/', b'*'), Some(4));
+        assert_eq!(delimiter_end(b"/\n\n", 0, b'/', b'*'), None);
+        assert!(
+            parse_step_entities(
+                "ISO-10303-21;DATA;/\n* unterminated *\n",
+                ImportLimits::default()
+            )
+            .is_err()
+        );
+    }
+
+    /// Part 21 edition 3 URI and anchor tokens are opaque like strings:
+    /// comment delimiters inside them are URI text. A stray `<` that no `>`
+    /// closes before a space is an ordinary character and hides nothing.
+    #[test]
+    fn uri_tokens_are_opaque_and_stray_angle_brackets_hide_nothing() {
+        assert_eq!(uri_token_end(b"<a/\n*b> x", 0), Some(7));
+        assert_eq!(uri_token_end(b"<a b>", 0), None);
+        assert_eq!(uri_token_end(b"<a<b>", 0), None);
+        assert_eq!(uri_token_end(b"<a", 0), None);
+        assert_eq!(uri_token_end(b"x<a>", 0), None);
+
+        // A URI holding `/<LF>*` and a later one holding `*<LF>/` would
+        // otherwise pair up as one comment and swallow the statement between.
+        let step = "ISO-10303-21;HEADER;ENDSEC;\
+                    ANCHOR;<a>=<https://e.org/x/\n*y>;<b>=<https://e.org/z*\n/w>;ENDSEC;\
+                    DATA;#1=CARTESIAN_POINT('',(1.,2.,3.));\
+                    #2=X(<https://e.org/p*\n/q>);ENDSEC;END-ISO-10303-21;";
+        let entities = parse_step_entities(step, ImportLimits::default()).unwrap();
+        assert_eq!(entities.len(), 2);
+        assert!(
+            entities
+                .get(&2)
+                .unwrap()
+                .attrs
+                .contains("<https://e.org/p*\n/q>")
+        );
+
+        // A URI next to a real comment: the comment still goes, the URI
+        // stays verbatim, and a `<` inside the comment is comment text.
+        let step = "ISO-10303-21;DATA;#3=X(<https://e.org/a;b>/* <c ; ENDSEC; */,1.);\
+                    ENDSEC;END-ISO-10303-21;";
+        let entities = parse_step_entities(step, ImportLimits::default()).unwrap();
+        let attrs = &entities.get(&3).unwrap().attrs;
+        assert!(attrs.contains("<https://e.org/a;b> ,1."), "{attrs}");
+        assert!(!attrs.contains("ENDSEC"), "{attrs}");
+
+        // Stray `<`s in edition 2 positions stop at the next space and do
+        // not hide the statements after them.
+        let step = "ISO-10303-21;DATA;#4=X(1 < 2);#5=X(<oops );#6=X(3);ENDSEC;END-ISO-10303-21;";
+        let entities = parse_step_entities(step, ImportLimits::default()).unwrap();
+        assert_eq!(entities.len(), 3);
+        // ...and inside a string a `<` is string text.
+        let step = "ISO-10303-21;DATA;#7=X('</*',1.);#8=X('*/>');ENDSEC;END-ISO-10303-21;";
+        assert_eq!(
+            parse_step_entities(step, ImportLimits::default())
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
@@ -17964,6 +18154,194 @@ mod tests {
                 "{weights}: {error}"
             );
         }
+    }
+
+    /// The leaf scan is one pass: its work grows with the record, not with
+    /// the record times its candidate names.
+    #[test]
+    fn complex_leaf_scan_work_is_linear_in_unclosed_groups() {
+        // Thousands of candidate leaves whose groups never close: each one
+        // used to restart a balanced scan over the rest of the record.
+        for (prefix, tail) in [("", ""), ("REPRESENTATION_ITEM ( '' ) ", " )")] {
+            let small = format!("{prefix}{}{tail}", "MANIFOLD_SOLID_BREP ( ".repeat(256));
+            let large = format!("{prefix}{}{tail}", "MANIFOLD_SOLID_BREP ( ".repeat(2048));
+            let (small_found, small_work) = counted_leaf_scan(&small, "MANIFOLD_SOLID_BREP");
+            let (large_found, large_work) = counted_leaf_scan(&large, "MANIFOLD_SOLID_BREP");
+            assert_eq!(small_found, None);
+            assert_eq!(large_found, None);
+            assert!(small_work > 0);
+            assert!(large_work <= large.len(), "{large_work} > {}", large.len());
+            assert!(
+                large_work <= 9 * small_work,
+                "8x input: {small_work} -> {large_work} scanned bytes"
+            );
+        }
+    }
+
+    /// Leaves are the instance's own partial entities: names at depth zero.
+    /// A `!` user keyword is a different name, and a name nested in another
+    /// leaf's parameters is not a leaf.
+    #[test]
+    fn complex_leaves_are_top_level_standard_names_only() {
+        for text in [
+            "!VENDOR_PACKET ( !MANIFOLD_SOLID_BREP ( #114 ) ) )",
+            "!VENDOR_PACKET(!MANIFOLD_SOLID_BREP(#114)))",
+            "!MANIFOLD_SOLID_BREP ( 'x', #114 ) REPRESENTATION_ITEM ( 'x' ) )",
+            "!VENDOR_PACKET ( MANIFOLD_SOLID_BREP ( 'x', #114 ) ) )",
+            "REPRESENTATION_ITEM ( 'x' ) ) MANIFOLD_SOLID_BREP ( 'x', #114 )",
+        ] {
+            assert_eq!(
+                find_exact_composite_component(text, "MANIFOLD_SOLID_BREP"),
+                None,
+                "{text}"
+            );
+        }
+        assert_eq!(
+            find_exact_composite_component(
+                "!VENDOR_PACKET ( #1 ) MANIFOLD_SOLID_BREP ( 'x', #114 ) )",
+                "MANIFOLD_SOLID_BREP"
+            ),
+            Some(" 'x', #114 ")
+        );
+        assert_eq!(
+            find_exact_composite_component(
+                "!VENDOR_PACKET ( #1 ) MANIFOLD_SOLID_BREP ( 'x', #114 ) )",
+                "!VENDOR_PACKET"
+            ),
+            Some(" #1 ")
+        );
+    }
+
+    /// Characters Part 21 readers ignore outside strings — line breaks and
+    /// the other control characters — never split a name or detach `!`
+    /// from it, and a `!` keeps its name across spaces and comments.
+    #[test]
+    fn ignored_characters_neither_split_names_nor_detach_user_prefixes() {
+        for text in [
+            "!\nMANIFOLD_SOLID_BREP ( #114 ) )",
+            "!\r\nMANIFOLD_SOLID_BREP(#114))",
+            "!\x0BMANIFOLD_SOLID_BREP(#114))",
+            "! MANIFOLD_SOLID_BREP ( #114 ) )",
+            "!  \n MANIFOLD_SOLID_BREP ( #114 ) )",
+        ] {
+            assert_eq!(
+                find_exact_composite_component(text, "MANIFOLD_SOLID_BREP"),
+                None,
+                "{text:?}"
+            );
+            assert!(
+                find_exact_composite_component(text, "!MANIFOLD_SOLID_BREP").is_some(),
+                "{text:?} names the user keyword !MANIFOLD_SOLID_BREP"
+            );
+        }
+        for separator in ["\x0B", "\x0C", "\x01", "\x7F", "\r\n", " \t\x0B "] {
+            for text in [
+                format!(
+                    "B_SPLINE_CURVE{separator}( 2, ( #1 ) ) RATIONAL_B_SPLINE_CURVE ( ( 1. ) ) )"
+                ),
+                format!("B_SPLINE_\nCURVE{separator}(2,(#1)) RATIONAL_B_SPLINE_CURVE((1.)))"),
+            ] {
+                let found = find_exact_composite_component(&text, "B_SPLINE_CURVE");
+                assert!(
+                    found.is_some_and(|params| params.contains("#1")),
+                    "{text:?}: {found:?}"
+                );
+            }
+        }
+    }
+
+    /// Part 21 allows whitespace (and the line breaks long statements wrap
+    /// at) between a partial entity's name and its `(`. The lookup still
+    /// matches whole names outside strings only.
+    #[test]
+    fn complex_component_lookup_accepts_whitespace_before_the_paren() {
+        let attrs = "BOUNDED_CURVE ( )  B_SPLINE_CURVE ( 2, ( #1, #2, #3 ), .F. )\n \
+                     B_SPLINE_CURVE_WITH_KNOTS\n( ( 3, 3 ), ( 0., 1. ), .UNSPECIFIED. )\n \
+                     RATIONAL_B_SPLINE_CURVE\t( ( 1., 0.5, 1. ) )  REPRESENTATION_ITEM ( '' ) )";
+        assert_eq!(
+            find_exact_composite_component(attrs, "B_SPLINE_CURVE"),
+            Some(" 2, ( #1, #2, #3 ), .F. ")
+        );
+        assert_eq!(
+            find_exact_composite_component(attrs, "B_SPLINE_CURVE_WITH_KNOTS"),
+            Some(" ( 3, 3 ), ( 0., 1. ), .UNSPECIFIED. ")
+        );
+        assert_eq!(
+            find_exact_composite_component(attrs, "RATIONAL_B_SPLINE_CURVE"),
+            Some(" ( 1., 0.5, 1. ) ")
+        );
+        // Neither a longer name's tail nor a name spelt inside a string is a
+        // component.
+        let only_rational = "RATIONAL_B_SPLINE_CURVE ( ( 1. ) ) \
+                             REPRESENTATION_ITEM ( 'B_SPLINE_CURVE (#9)' ) )";
+        assert_eq!(
+            find_exact_composite_component(only_rational, "B_SPLINE_CURVE"),
+            None
+        );
+    }
+
+    /// The SolidWorks spelling of a complex rational curve, `NAME ( ... )`
+    /// throughout: an exact quarter of the unit circle (weights `1, cos 45°,
+    /// 1`). It used to be refused as unparseable, and its rational marker
+    /// was invisible to the same lookup.
+    #[test]
+    fn spaced_complex_rational_curve_reads_its_weights() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let body = format!(
+            "#1 = CARTESIAN_POINT ( 'NONE',  ( 1.0, 0.0, 0.0 ) ) ;\n\
+             #2 = CARTESIAN_POINT ( 'NONE',  ( 1.0, 1.0, 0.0 ) ) ;\n\
+             #3 = CARTESIAN_POINT ( 'NONE',  ( 0.0, 1.0, 0.0 ) ) ;\n\
+             #4 =( BOUNDED_CURVE ( )  B_SPLINE_CURVE ( 2, ( #1, #2, #3 ),\n \
+             .UNSPECIFIED., .F., .F. )\n \
+             B_SPLINE_CURVE_WITH_KNOTS ( ( 3, 3 ),\n ( 0.0, 1.0 ),\n .UNSPECIFIED. )\n \
+             CURVE ( )  GEOMETRIC_REPRESENTATION_ITEM ( )  \
+             RATIONAL_B_SPLINE_CURVE ( ( 1.0, {w:?}, 1.0 ) )\n \
+             REPRESENTATION_ITEM ( '' )  );"
+        );
+        let EdgeCurve::NurbsCurve(curve) = curve_geometry(&body, 4).unwrap() else {
+            panic!("expected a rational NURBS curve");
+        };
+        assert_eq!(curve.degree(), 2);
+        assert_eq!(curve.knots(), [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        assert_eq!(curve.weights(), [1.0, w, 1.0]);
+        for i in 0..=100 {
+            let p = curve.evaluate(f64::from(i) / 100.0);
+            assert!((p.x().hypot(p.y()) - 1.0).abs() < 1e-14, "{p:?}");
+        }
+    }
+
+    /// The same for a complex rational surface spelt with spaces: its weight
+    /// grid is read, not replaced by unit weights.
+    #[test]
+    fn spaced_complex_rational_surface_reads_its_weight_grid() {
+        let compact = rational_surface_fixture("((1.,1.),(0.5,1.))");
+        let spaced = compact
+            .replace("BOUNDED_SURFACE()", "BOUNDED_SURFACE ( )")
+            .replace("B_SPLINE_SURFACE(", "B_SPLINE_SURFACE ( ")
+            .replace(
+                "B_SPLINE_SURFACE_WITH_KNOTS(",
+                "B_SPLINE_SURFACE_WITH_KNOTS (\n ",
+            )
+            .replace(
+                "GEOMETRIC_REPRESENTATION_ITEM()",
+                "GEOMETRIC_REPRESENTATION_ITEM ( )",
+            )
+            .replace("RATIONAL_B_SPLINE_SURFACE(", "RATIONAL_B_SPLINE_SURFACE ( ")
+            .replace("REPRESENTATION_ITEM('')", "REPRESENTATION_ITEM ( '' )")
+            .replace("SURFACE())", "SURFACE ( ) )");
+        assert!(!spaced.contains("_SURFACE("), "{spaced}");
+        let FaceSurface::Nurbs(surface) = surface_geometry(&spaced, 5).unwrap() else {
+            panic!("expected a rational NURBS surface");
+        };
+        let FaceSurface::Nurbs(reference) = surface_geometry(&compact, 5).unwrap() else {
+            panic!("expected a rational NURBS surface");
+        };
+        assert!(surface.is_rational());
+        assert_eq!(surface.weights(), [vec![1.0, 1.0], vec![0.5, 1.0]]);
+        assert_eq!(surface.weights(), reference.weights());
+        assert_eq!(surface.knots_u(), reference.knots_u());
+        assert_eq!(surface.knots_v(), reference.knots_v());
+        assert_eq!(surface.control_points(), reference.control_points());
     }
 
     // ── SURFACE_CURVE family ───────────────────────────────────────
