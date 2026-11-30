@@ -297,8 +297,50 @@ fn cylinder_under_a_barely_tilted_cap() {
     }
 }
 
+/// A cylinder of radius 2 standing at `x = 100` under the cap
+/// `z = 10 + 4·10⁻⁸ (x − 100)`. Its tilt rises only `8·10⁻⁸` across the
+/// cap, but the cap's height was read as `d / (n·axis)` less the axial part
+/// of the origin, which puts the cap where the plane crosses the line
+/// through the coordinate origin, at `z = 9.999996`: `(100, 0, 9.999998)`,
+/// below the cap, read Outside (re-check of #2062). A tilted cap no longer
+/// takes the pipe model at all, and the height is read where the plane
+/// crosses the cylinder's own axis.
+#[test]
+fn cylinder_far_off_the_origin_under_a_barely_tilted_cap() {
+    let mut topo = Topology::new();
+    let cylinder = make_cylinder(&mut topo, 2.0, 20.0).unwrap();
+    translate(&mut topo, cylinder, [100.0, 0.0, 0.0]);
+    let solid = split(
+        &mut topo,
+        cylinder,
+        Point3::new(100.0, 0.0, 10.0),
+        Vec3::new(-4e-8, 0.0, 1.0),
+    )
+    .unwrap()
+    .negative;
+    let name = check(
+        &topo,
+        solid,
+        1.0,
+        [0.0; 3],
+        &[
+            ([100.0, 0.0, 9.999_998], IN),
+            ([100.0, 0.0, 10.000_002], OUT),
+            ([101.5, 0.0, 5.0], IN),
+            ([100.0, 0.0, 10.5], OUT),
+        ],
+        "far tilted cap",
+    );
+    assert_ne!(name, "cylinder", "the pipe model was built");
+}
+
 /// Plain capped cylinders and frustums, upright and tilted, at three scales
-/// and off the origin, still take their pipe models.
+/// and off the origin, still take their pipe models: their caps' normals are
+/// the axis exactly, or within the few ulps a rigid transform leaves. The
+/// one exception is a solid both tilted and moved far off the origin (scale
+/// 1e3 here): the transform turns its stored axis by about 2500 ε against
+/// the caps' normals, past what the pipe models accept, and it takes the
+/// convex model instead (#2056).
 #[test]
 fn plain_cylinders_and_frustums_keep_their_pipe_models() {
     let tilt = Mat4::rotation_x(0.3) * Mat4::rotation_y(-0.7);
@@ -315,14 +357,19 @@ fn plain_cylinders_and_frustums_keep_their_pipe_models() {
                     translate(&mut topo, solid, offset.map(|c| c * s));
                 }
                 let label = format!("scale {s}, offset {offset:?}, tilted {tilted}");
+                let declined = tilted && s > 1.0 && offset.iter().any(|c| c.abs() > 0.0);
                 assert_eq!(
                     model_name(try_build_analytic_classifier(&topo, cylinder).as_ref()),
-                    "cylinder",
+                    if declined {
+                        "convex analytic"
+                    } else {
+                        "cylinder"
+                    },
                     "{label}"
                 );
                 assert_eq!(
                     model_name(try_build_analytic_classifier(&topo, cone).as_ref()),
-                    "cone",
+                    if declined { "convex analytic" } else { "cone" },
                     "{label}"
                 );
                 if !tilted {
