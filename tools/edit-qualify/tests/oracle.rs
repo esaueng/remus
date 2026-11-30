@@ -9,7 +9,8 @@ use std::time::Instant;
 use remus_edit_qualify::build::{apply_blend, build_twin, construct};
 use remus_edit_qualify::ledger::{Baseline, SeedRange, aggregate, gate};
 use remus_edit_qualify::oracle::{
-    Allowances, CaseRow, MESH_DEFLECTION_REL, Verdict, compare_solids, evaluate,
+    Allowances, CaseRow, MESH_DEFLECTION_REL, Verdict, adjacency_signature, compare_solids,
+    evaluate,
 };
 use remus_edit_qualify::recipe::{
     BLOCK_BOSS, Block, BlockFace, Boss, Edit, Feature, Params, Recipe, Target, generate,
@@ -319,4 +320,119 @@ fn a_sliver_face_with_every_corner_on_the_other_body_is_not_passed() {
             "{comparison:?}"
         );
     }
+}
+
+/// A block corner hidden in the boss wall that comes out of it rearranges
+/// the faces with unchanged counts: moving the block's `x_min` face in by
+/// 4.5 trades the wall's seam on `y_max` for a second seam on `x_min`, and
+/// the corner edge it covered for one it uncovers (seed 797, rung 1). The
+/// kernel's typed limit is correct; counts alone read it as mislabelled.
+#[test]
+fn a_hidden_corner_coming_out_of_the_wall_changes_the_twin_topology() {
+    let recipe = generate(797, 1);
+    assert_eq!(
+        recipe.edit,
+        Edit::MoveFace {
+            face: BlockFace::XMin,
+            distance: -4.5
+        }
+    );
+    let row = evaluate(&recipe, Some(797), Some(1));
+    assert_eq!(row.verdict, Verdict::Limit, "{row:?}");
+    assert_eq!(
+        row.reason.as_deref(),
+        Some("twin_topology_changes"),
+        "{row:?}"
+    );
+    assert_eq!(row.topology_change, Some(true), "{row:?}");
+
+    // The counts are equal across the step; only the adjacency differs.
+    let counts = |upto: usize| {
+        let mut topo = Topology::new();
+        let (params, blends) = recipe.twin_state(upto);
+        let solid = build_twin(&mut topo, &params, &blends).unwrap();
+        (
+            remus_topology::explorer::solid_entity_counts(&topo, solid).unwrap(),
+            adjacency_signature(&topo, solid).unwrap(),
+        )
+    };
+    let (before, after) = (counts(0), counts(1));
+    assert_eq!(before.0, after.0);
+    assert_ne!(before.1, after.1);
+}
+
+/// The signature does not see placement: the same part moved off the
+/// origin, or built with other dimensions of the same topology, reads the
+/// same.
+#[test]
+fn the_adjacency_signature_ignores_dimensions() {
+    let signature = |recipe: &Recipe| {
+        let mut topo = Topology::new();
+        let (params, blends) = recipe.twin_state(0);
+        let solid = build_twin(&mut topo, &params, &blends).unwrap();
+        adjacency_signature(&topo, solid).unwrap()
+    };
+    let base = recipe(Edit::BossRadius { value: 7.0 }, Vec::new());
+    let mut moved = base.clone();
+    moved.block.min = [5.0, -3.0];
+    moved.boss.center = [5.0, -3.0];
+    let mut wider = base.clone();
+    wider.block.size = [44.0, 31.0, 12.0];
+    wider.boss.radius = 8.5;
+    assert_eq!(signature(&base), signature(&moved));
+    assert_eq!(signature(&base), signature(&wider));
+}
+
+/// A rectangular plate extruded with a triangular and a pentagonal hole
+/// against one with two square holes (review of #2069): both are 14 faces,
+/// 36 edges and 24 vertices, every side face a four-sided plane, and the
+/// caps differ only in their loops (4, 3, 5 against 4, 4, 4). The signature
+/// tells them apart.
+#[test]
+fn the_adjacency_signature_reads_loop_sizes() {
+    use remus_math::vec::{Point3, Vec3};
+    use remus_operations::extrude::extrude;
+    use remus_topology::builder::{make_planar_face, make_polygon_wire};
+
+    fn plate(holes: &[Vec<[f64; 2]>]) -> (Topology, remus_topology::solid::SolidId) {
+        let mut topo = Topology::new();
+        let corners = [[0.0, 0.0], [20.0, 0.0], [20.0, 10.0], [0.0, 10.0]];
+        let points = |loop_: &[[f64; 2]]| -> Vec<Point3> {
+            loop_.iter().map(|&[x, y]| Point3::new(x, y, 0.0)).collect()
+        };
+        let face = make_planar_face(&mut topo, &points(&corners), 1e-7).unwrap();
+        let mut inner = Vec::new();
+        for hole in holes {
+            // Holes run clockwise.
+            let reversed: Vec<_> = hole.iter().rev().copied().collect();
+            inner.push(make_polygon_wire(&mut topo, &points(&reversed), 1e-7).unwrap());
+        }
+        let outer = topo.face(face).unwrap().outer_wire();
+        topo.set_face_boundary_wires(face, outer, inner).unwrap();
+        let solid = extrude(&mut topo, face, Vec3::new(0.0, 0.0, 1.0), 3.0).unwrap();
+        (topo, solid)
+    }
+    let odd = plate(&[
+        vec![[2.0, 2.0], [6.0, 2.0], [4.0, 6.0]],
+        vec![
+            [12.0, 2.0],
+            [15.0, 2.0],
+            [16.0, 5.0],
+            [13.5, 7.0],
+            [11.0, 5.0],
+        ],
+    ]);
+    let even = plate(&[
+        vec![[2.0, 2.0], [6.0, 2.0], [6.0, 6.0], [2.0, 6.0]],
+        vec![[12.0, 2.0], [16.0, 2.0], [16.0, 6.0], [12.0, 6.0]],
+    ]);
+    let counts = |(topo, solid): &(Topology, remus_topology::solid::SolidId)| {
+        remus_topology::explorer::solid_entity_counts(topo, *solid).unwrap()
+    };
+    assert_eq!(counts(&odd), (14, 36, 24));
+    assert_eq!(counts(&even), (14, 36, 24));
+    assert_ne!(
+        adjacency_signature(&odd.0, odd.1).unwrap(),
+        adjacency_signature(&even.0, even.1).unwrap()
+    );
 }

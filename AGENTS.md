@@ -797,6 +797,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | A cap's 45° chamfer carried into a coaxial collar or a tab below the cap's swept box refuses; clear controls return the oracle fuse (tests, #1949) | `tests/regress_issue_1949_carried_chamfer_clearance.rs` |
 | A block top wrapping a boss moved up past an internal thread in the boss whose flanks its box and its junction round's box cover: +1 and +10 build with closed-form volumes, valid and watertight; a cup lip moved down onto a threaded post refuses (tests) | `tests/regress_move_face_threaded_bore_clearance.rs` |
 | Coaxial resize of a full-turn cylindrical wall whose rims meet a sphere off-axis (re-intersected rims, sliding rim vertices) | `push_pull/sphere_rim_resize.rs` |
+| Fixed-support edit refusals retyped as unproven when the failing face is a blend, using journal lineage and geometric recognition | `push_pull/blend_support.rs` |
 | Face moves with explicit permission and quality disclosure for sampled cap reconstruction | `face_move_quality.rs` |
 | Prepared face moves: repeated moves of one source selection to new distances, distance-independent analysis read once (`PreparedFaceMove`) | `prepared_move.rs` |
 | Work-count guards for interactive face moves: writes independent of unrelated bodies, constant slots per drag tick (tests) | `prepared_move/tests/scaling.rs` |

@@ -9,6 +9,7 @@
 //! seams the boolean leaves behind, and refuse to return a result whose shell
 //! is not closed.
 
+mod blend_support;
 mod companion_sweep;
 mod radial_clearance;
 pub(crate) mod sphere_rim_resize;
@@ -888,7 +889,13 @@ fn offset_faces_checked(
         Ok(moved) => (moved, Vec::new()),
         Err(error) => match move_with_relocated_seams(topo, solid, faces, distance) {
             Some(moved) => moved,
-            None => return Err(error.into()),
+            None => {
+                return Err(blend_support::unproven_when_blend_support(
+                    topo,
+                    solid,
+                    error.into(),
+                ));
+            }
         },
     };
     if let Some(swept) = swept {
@@ -2356,6 +2363,9 @@ fn replace_partial_wall(
             Err(refusal) => refusal,
         }
     };
+    // A side plane the wall leaves may be a blend that a re-solved part
+    // keeps; that is not a proof of no result, so the ladder may try.
+    let refusal = blend_support::unproven_when_blend_support(topo, solid, refusal);
     let mut ladder = crate::verify_after::Ladder::after(refusal)?;
     let seed = new_radius.to_bits() ^ (face.index() as u64);
     let accepted = ladder.rung(topo, "partial-wall rebuild", |topo| {

@@ -839,16 +839,102 @@ pub fn evaluate(recipe: &Recipe, seed: Option<u64>, case: Option<usize>) -> Case
     }
 }
 
-/// Whether the twin's `(faces, edges, vertices)` differ across step `index`.
+/// Whether the twin's topology differs across step `index`: its
+/// `(faces, edges, vertices)` counts, or its face adjacency graph.
+///
+/// Counts alone miss a rearrangement: a block corner hidden in the boss
+/// wall that comes out of it (a block face moved past the wall, or the boss
+/// shrunk off the corner) trades the wall's seam on one side for a second
+/// seam on the other and a new corner edge for a lost one, with the same
+/// counts. The graph signature sees that the faces meet differently.
 fn topology_changes(recipe: &Recipe, index: usize) -> Option<bool> {
-    let counts = |upto: usize| {
+    let read = |upto: usize| {
         let (topo, result) = twin(recipe, upto);
         let solid = result.ok()?;
-        solid_entity_counts(&topo, solid).ok()
+        let counts = solid_entity_counts(&topo, solid).ok()?;
+        let graph = adjacency_signature(&topo, solid).ok()?;
+        Some((counts, graph))
     };
-    let before = counts(index)?;
-    let after = counts(index + 1)?;
+    let before = read(index)?;
+    let after = read(index + 1)?;
     Some(before != after)
+}
+
+/// An isomorphism-invariant signature of a solid's face adjacency graph.
+///
+/// It is the sorted colour multiset after Weisfeiler–Lehman refinement, from
+/// each face's surface type and loop sizes (the outer loop's edge count, then
+/// the inner loops' in order), along edges labelled by curve type (a seam is
+/// an edge from a face to itself). Equal topologies give
+/// equal signatures; different signatures prove different topologies.
+///
+/// # Errors
+///
+/// A topology lookup of the solid's faces, wires or edges failing.
+pub fn adjacency_signature(topo: &Topology, solid: SolidId) -> Result<Vec<u64>, OperationsError> {
+    use std::hash::{Hash, Hasher};
+    fn hash(value: &impl Hash) -> u64 {
+        // Fixed keys: the same signature in every process.
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    }
+    let faces = solid_faces(topo, solid)?;
+    let mut colours = Vec::with_capacity(faces.len());
+    let mut edge_faces: BTreeMap<usize, (&'static str, Vec<usize>)> = BTreeMap::new();
+    for (position, &face_id) in faces.iter().enumerate() {
+        let face = topo.face(face_id)?;
+        let wires: Vec<_> = std::iter::once(face.outer_wire())
+            .chain(face.inner_wires().iter().copied())
+            .collect();
+        // The outer loop's size and the inner loops' sizes, sorted: two
+        // plates with holes of three and five sides and of four and four
+        // meet the same faces the same number of times.
+        let mut sizes = Vec::with_capacity(wires.len());
+        for &wire in &wires {
+            sizes.push(topo.wire(wire)?.edges().len());
+        }
+        sizes[1..].sort_unstable();
+        colours.push(hash(&(face.surface().type_tag(), sizes)));
+        for wire in wires {
+            for oriented in topo.wire(wire)?.edges() {
+                let edge = topo.edge(oriented.edge())?;
+                edge_faces
+                    .entry(oriented.edge().index())
+                    .or_insert_with(|| (edge.curve().type_tag(), Vec::new()))
+                    .1
+                    .push(position);
+            }
+        }
+    }
+    let mut incident: Vec<Vec<(&'static str, usize)>> = vec![Vec::new(); faces.len()];
+    for (tag, uses) in edge_faces.values() {
+        for (at, &face) in uses.iter().enumerate() {
+            for (other_at, &other) in uses.iter().enumerate() {
+                if at != other_at {
+                    incident[face].push((tag, other));
+                }
+            }
+            if uses.len() == 1 {
+                // A free edge: count it, with no neighbour.
+                incident[face].push((tag, usize::MAX));
+            }
+        }
+    }
+    for _ in 0..4 {
+        colours = (0..faces.len())
+            .map(|face| {
+                let mut around: Vec<(u64, u64)> = incident[face]
+                    .iter()
+                    .map(|&(tag, other)| (hash(&tag), colours.get(other).copied().unwrap_or(0)))
+                    .collect();
+                around.sort_unstable();
+                hash(&(colours[face], around))
+            })
+            .collect();
+    }
+    colours.sort_unstable();
+    Ok(colours)
 }
 
 /// Where an edited body may legitimately differ from its twin.

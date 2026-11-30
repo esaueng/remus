@@ -412,3 +412,127 @@ the cylinder's radius Inside (`(4.9, 0, 11.5)` on an r5 cylinder of height
 10 with a cone to r3 at height 12), on main as well. Every GFA sub-face that
 classifier decides on such a body is at risk. The fix is to send solids
 with cone faces past it, measured on its own.
+
+## Mislabelled limits
+
+A `limit` tells the user the edit is impossible, so it must be a proof.
+The Phase 1 ledger had 39 `mislabelled_limit` cases: edits refused typed
+`limit` whose twin builds with the face/edge/vertex counts of the part
+before the step. They fell into three refusals:
+
+| Cases | Edit | Refusal | Site |
+| ---: | --- | --- | --- |
+| 22 | `move_face` | `topology_change`: move inverts source edge # | `validate_edge_directions` (`crates/offset/src/move_faces/multi.rs`) |
+| 16 | `boss_radius` | `topology_change`: resized partial wall no longer cuts its side plane | `partial_cylinder::validate_clearance` |
+| 1 | `boss_radius` | `cylinder-diameter-unbuildable` (`wall_meets_face`), wrapping the side-plane refusal | the blend-group resize's sharp step (`blend_cluster/edit.rs`) |
+
+Both kernel refusals are proofs only while every face the edit does not
+select keeps its carrier. Read with traced repros, the cases split two ways.
+
+**The oracle was wrong in 11 cases.** Counts miss a rearrangement. A block
+corner hidden in the boss wall that comes out of it, when the block face is
+moved past it (seed 797, rung 1) or the boss shrinks off a block side it
+crossed (seed 793, rung 0), trades the wall's seam on one side for a second
+seam on the other, and the block gains one corner edge for the one it hid:
+the twin's topology changes and the counts do not. The oracle now also
+compares the twin's face adjacency graph (`adjacency_signature` in
+`tools/edit-qualify/src/oracle.rs`: a Weisfeiler–Lehman signature over
+surface types, loop sizes and edge curve types, which is
+isomorphism-invariant, so a different signature proves a different
+topology). These 11 are correct limits.
+
+**The kernel was wrong in the other 28** (13 moves, 14 side-plane resizes
+and the diameter refusal; the oracle fix took 9 moves and 2 resizes). In
+each the face that fails is a chamfer that the twin re-solves at the edited
+parameters with its topology kept:
+
+- a seam chamfer between a block side and the boss wall, whose bottom edge
+  a block-face move turns around, or whose plane, one of the partial wall's
+  side planes, a shrinking wall leaves (the diameter refusal copies its
+  kind from that refusal on the sharp step);
+- the small planar cap a top-edge chamfer is closed with against the boss
+  wall, which is also one of the wall's side planes.
+
+Neither proves that no result exists, so both refusals are now typed
+`unproven` when the failing face is a blend, with code and reason
+unchanged. `OffsetError::limit_assumes_fixed_supports` names the two
+refusals. The operations layer
+(`crates/operations/src/push_pull/blend_support.rs`, called where the
+planar move and `replace_partial_wall` return them) retypes one when its
+named face, or a face of its named edge, is a recognized band or chamfer
+stripe, a stripe's end cap (a boundary face of the stripe's cluster lying
+within two blend sizes of one of its sharp vertices), or a seam chamfer.
+Blend recognition does not read plane-to-cylinder seam chamfers, so these
+are recognized geometrically: a plane strip parallel to the wall's axis
+and oblique to a second plane, with one axial line edge on the wall and one
+on that plane along the same stretch of the axis, set back from where the
+plane meets the wall by one distance `d`, along the plane and as an arc of
+length `d` round the wall (chord `2 r sin(d / 2r)`), as the chamfer engine
+cuts it. Review of #2069 found that a looser first version, which asked only
+that both edges lie within half the radius of that line, also read a sharp
+block side as a chamfer where a boss over the block's corner leaves it as a
+narrow strip between the corner and the seam (a 40 × 30 × 12 block, an r4.9
+boss at (4, 3) shrunk to r3.75); the strip meets its neighbour square and
+its setbacks differ, so it is a limit again. Sharp variants pin it: the
+review case, its mirror, another offset and radius, and an oblique sharp
+fill with unequal setbacks. The setbacks are compared relative to the
+part's scale (the larger of the radius and the axis's distance from the
+origin), so a part reads the same at any size.
+
+Geometry alone cannot tell a seam chamfer from a side sketched in its exact
+shape (the re-check of #2069: a block whose outline runs 0.5 short of the
+seam and out to a point 0.5 of arc round the wall). So the journal decides
+first, as it does for rim chamfers (#1957): a face a `fillet`, `chamfer` or
+`resize_blend` entry made is a blend; a face an `extrude`, `revolve`,
+boolean or `split` entry made, with no blend entry anywhere in its lineage
+since, is not, and its lost side plane stays a `limit`. The shape decides
+only when the record does not: on an imported or unjournaled body, or when
+a blend touched the face's lineage without making it (the chamfer engine
+records a seam chamfer's plane as modified from the block side it
+replaces). The qualifier builds without the journal, and its repro arenas
+carry none, so every case in the ledger and every repro-body test takes the
+shape path; the sketched-side test and the operations unit tests take the
+history path. A partial-wall refusal retyped `unproven` may now reach the
+verify-after ladder. No case in the run builds through it.
+
+On sharp bodies both refusals stay `limit`, and the hidden-corner and
+detachment limits in `wall_corners.rs` are unchanged.
+`crates/io/tests/edit_blend_support_refusals.rs` pins one case from each
+group on the qualifier's shrunk repro bodies (the four `unproven` tests fail
+on main), and two sharp limits (seeds 797 and 793) through the public move
+and resize. `tools/edit-qualify/tests/oracle.rs` pins the oracle's reading
+of seed 797, rung 1, and a pair the first signature confused (review of
+#2069): plates extruded with a triangular and a pentagonal hole and with two
+square holes, alike in counts and in which faces meet which, whose caps
+differ only in their loops. The signature now starts each face from its
+loop sizes.
+
+| Verdict | Before (main) | After |
+| --- | ---: | ---: |
+| `pass` | 2,156 | 2,156 |
+| `gap` | 1,214 | 1,255 |
+| `mislabelled_limit` | 39 | 0 |
+| `limit` | 345 | 343 |
+| `wrong` | 0 | 0 |
+| `inconclusive` | 854 | 854 |
+| `skipped` | 1,392 | 1,392 |
+
+Moves: 28 `mislabelled_limit` → `gap`, 11 `mislabelled_limit` → `limit`, and
+13 `limit` → `gap`. The 13 (seeds 12, 13, 99, 225, 288, 511, 721 and 857,
+the later rungs) involve the same chamfers, and their twins do change
+topology, so they are limits. But the kernel's only evidence was the
+chamfer's own fold, which the 28 show is no proof, so they are now
+`unproven`. For six of them `wall_corners` would refuse with a `limit` of
+its own (a hidden block corner crossing the wall, or a face that no longer
+cuts the wall its hidden part lies in) if the fold check did not stop the
+move first. Reporting that limit instead was tried and dropped: the same
+certificate fires on chamfered bodies where the twin keeps its topology
+(seed 511, rung 4, and 14 `boss_radius` cases), so on a chamfered body it
+is no proof either. Making `wall_corners` read seam chamfers as blends
+would restore those limits honestly; that is a follow-up
+(esaueng/remus#2068).
+
+No case that passes changes and no case is `wrong`. The committed baseline
+records the new counts: two new gap classes (24 fold refusals, 15 side-plane
+refusals) and two more `wall_meets_face` gaps, the 39 mislabelled limits
+gone, and the limit classes moved as above.

@@ -160,7 +160,33 @@ impl OffsetError {
             | Self::AssemblyFailed { .. } => RefusalKind::Unproven,
         }
     }
+
+    /// Whether this is a limit proved only for the reading in which every
+    /// face the edit does not select keeps its carrier: a straight edge the
+    /// move turns around, or a side plane a resized partial wall no longer
+    /// cuts.
+    ///
+    /// When that face is a blend (a seam chamfer, a chamfer's end cap), a
+    /// part with the blend re-solved may keep its topology, so the caller
+    /// that can tell blends apart may report the refusal as unproven. Other
+    /// limits (a block corner carried across a wall, a collapse) stand
+    /// whatever the blends do.
+    #[must_use]
+    pub fn limit_assumes_fixed_supports(&self) -> bool {
+        matches!(
+            self,
+            Self::TopologyChange { kind: RefusalKind::Limit, reason, .. }
+                if reason.starts_with(INVERTED_EDGE_REASON)
+                    || reason == SIDE_PLANE_LOST_REASON
+        )
+    }
 }
+
+/// Start of the reason of a move that turns a straight source edge around.
+pub(crate) const INVERTED_EDGE_REASON: &str = "move inverts source edge";
+/// Reason of a resize whose partial wall leaves a side plane.
+pub(crate) const SIDE_PLANE_LOST_REASON: &str =
+    "resized partial wall no longer cuts its side plane";
 
 /// Typed cause of an [`OffsetError::UnsupportedMoveFace`] refusal.
 ///
