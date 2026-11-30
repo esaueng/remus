@@ -167,12 +167,22 @@ fn is_stripe_end_cap(
     })
 }
 
-/// A plane strip parallel to a cylinder's axis that bridges the cylinder and
-/// a second plane near their sharp seam: one axial line edge on the
-/// cylinder, one on the plane, both within half the radius of the line
-/// where the plane meets the cylinder, along the same stretch of the axis.
-/// That is a chamfer of the seam (or what a move left of one); a block side
-/// is not that close to a seam on both of its sides over one height.
+/// Relative agreement of a seam chamfer's two setbacks.
+const SETBACK_TOLERANCE: f64 = 1e-9;
+/// How far from square or parallel to the plane it cuts off a seam chamfer's
+/// plane must be, as a cosine.
+const OBLIQUE_MARGIN: f64 = 1e-6;
+
+/// An equal-distance chamfer of the seam between a cylinder and a plane: a
+/// plane strip parallel to the cylinder's axis, oblique to the plane, with
+/// one axial line edge on the cylinder and one on the plane along the same
+/// stretch of the axis, both within half the radius of the line where the
+/// plane meets the cylinder, and set back from that line by one distance:
+/// the strip's edge on the plane lies that distance along it, and its edge
+/// on the cylinder an arc of that length round it (its chord
+/// `2 r sin(d / 2r)`), as the chamfer engine cuts it. A block side left as
+/// a narrow strip between its corner and the seam meets its neighbour
+/// square, and a sharp oblique side has no reason to share those setbacks.
 fn is_seam_chamfer(topo: &Topology, adjacency: &AdjacencyIndex, face: FaceId) -> bool {
     let Ok(data) = topo.face(face) else {
         return false;
@@ -240,9 +250,13 @@ fn is_seam_chamfer(topo: &Topology, adjacency: &AdjacencyIndex, face: FaceId) ->
         };
         let a = flat(a0);
         on_plane.iter().any(|&(b0, b1, plane_normal, d)| {
+            // A chamfer is oblique to the plane it cuts off: a block side
+            // meets its neighbour square, or continues it.
+            let cosine = plane_normal.dot(normal).abs();
             if !parallel(b1 - b0)
                 || plane_normal.dot(axis).abs() > 1e-9
-                || plane_normal.cross(normal).length() <= 1e-9
+                || cosine <= OBLIQUE_MARGIN
+                || cosine >= 1.0 - OBLIQUE_MARGIN
             {
                 return false;
             }
@@ -270,7 +284,14 @@ fn is_seam_chamfer(topo: &Topology, adjacency: &AdjacencyIndex, face: FaceId) ->
             let foot = plane_normal * foot_distance;
             let along = axis.cross(plane_normal) * half_chord_squared.sqrt();
             [foot + along, foot - along].into_iter().any(|seam| {
-                (seam - a).length() <= 0.5 * radius && (seam - b).length() <= 0.5 * radius
+                let on_wall = (seam - a).length();
+                let on_plane = (seam - b).length();
+                // An equal-distance chamfer of the seam: its setback along the
+                // plane and its setback along the wall (an arc) are one
+                // distance, so the wall contact is that arc's chord.
+                let chord = 2.0 * radius * (on_plane / (2.0 * radius)).sin();
+                let equal = (on_wall - chord).abs() <= SETBACK_TOLERANCE * radius.max(1.0);
+                on_plane > 0.0 && on_plane <= 0.5 * radius && on_wall <= 0.5 * radius && equal
             })
         })
     })

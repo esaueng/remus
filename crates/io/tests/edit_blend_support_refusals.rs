@@ -14,15 +14,18 @@
 
 use remus_io::arena_io::deserialize_solid;
 use remus_math::mat::Mat4;
-use remus_math::vec::Vec3;
+use remus_math::vec::{Point3, Vec3};
 use remus_operations::blend_cluster::BlendClusterError;
 use remus_operations::compound_ops::fuse_solids;
+use remus_operations::extrude::extrude;
 use remus_operations::heal::unify_faces_checked;
 use remus_operations::primitives::{make_box, make_cylinder};
 use remus_operations::push_pull::{move_faces, resize_cylindrical_face};
 use remus_operations::transform::transform_solid;
 use remus_operations::{OffsetError, OperationsError};
 use remus_topology::Topology;
+use remus_topology::builder::make_planar_face;
+use remus_topology::edge::EdgeCurve;
 use remus_topology::explorer::solid_faces;
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
@@ -181,5 +184,93 @@ fn a_resize_leaving_a_sharp_side_plane_is_still_a_limit() {
     let (mut topo, solid) = block_boss([0.0, 23.5], [41.5, 49.5, 32.0], [5.25, 77.0], 7.25, 12.5);
     let face = wall(&topo, solid, 7.25);
     let error = resize_cylindrical_face(&mut topo, solid, face, 4.25).expect_err("refuses");
+    assert_topology_change(&error, "limit", SIDE_PLANE_LOST);
+}
+
+/// A boss over a block corner whose wall crosses both block sides near the
+/// corner leaves a narrow strip of the sharp side between the corner and
+/// the seam (review of #2069: a 40 × 30 × 12 block, an r4.9 boss 11 tall at
+/// (4, 3), resized to r3.75). The strip meets the other side square and its
+/// setbacks differ, so it is no seam chamfer: the lost side plane is a
+/// limit.
+fn narrow_sharp_side_strip(center: [f64; 2], radius: f64, new_radius: f64, axis: usize) {
+    let (mut topo, solid) = block_boss([0.0, 0.0], [40.0, 30.0, 12.0], center, radius, 11.0);
+    let face = wall_on_plane(&topo, solid, radius, axis);
+    let error = resize_cylindrical_face(&mut topo, solid, face, new_radius).expect_err("refuses");
+    assert_topology_change(&error, "limit", SIDE_PLANE_LOST);
+}
+
+#[test]
+fn a_resize_leaving_a_narrow_sharp_side_strip_is_still_a_limit() {
+    narrow_sharp_side_strip([4.0, 3.0], 4.9, 3.75, 0);
+}
+
+/// The review case mirrored: the strip on `y = 0`.
+#[test]
+fn a_resize_leaving_a_mirrored_narrow_sharp_side_strip_is_still_a_limit() {
+    narrow_sharp_side_strip([3.0, 4.0], 4.9, 3.75, 1);
+}
+
+/// Another axis offset and radius: the strip 0.57 wide.
+#[test]
+fn a_resize_leaving_a_wider_narrow_sharp_side_strip_is_still_a_limit() {
+    narrow_sharp_side_strip([5.0, 2.0], 5.2, 4.5, 0);
+}
+
+/// The cylindrical face of `solid` of `radius` whose seams (its line edges)
+/// lie on the plane where coordinate `axis` is zero: the wall past that
+/// block side.
+fn wall_on_plane(topo: &Topology, solid: SolidId, radius: f64, axis: usize) -> FaceId {
+    solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&face| {
+            let data = topo.face(face).unwrap();
+            matches!(data.surface(), FaceSurface::Cylinder(c) if (c.radius() - radius).abs() < 1e-6)
+                && topo
+                    .wire(data.outer_wire())
+                    .unwrap()
+                    .edges()
+                    .iter()
+                    .all(|oriented| {
+                        let edge = topo.edge(oriented.edge()).unwrap();
+                        !matches!(edge.curve(), EdgeCurve::Line)
+                            || [edge.start(), edge.end()].into_iter().all(|vertex| {
+                                let point = topo.vertex(vertex).unwrap().point();
+                                [point.x(), point.y()][axis].abs() < 1e-6
+                            })
+                    })
+        })
+        .expect("wall past the block side")
+}
+
+/// A sharp oblique side that stands where a seam chamfer would, with
+/// unequal setbacks: an r3 boss 11 tall at (4, −2) out of the block's
+/// `y = 0` side, its seam there at x = 4 − √5 filled by a triangular prism
+/// that leaves the side 0.5 short of the seam and meets the wall at a chord
+/// of 0.8. Shrunk to r2.3, the wall leaves the fill's plane (2.57 from the
+/// axis) and still cuts `y = 0` (2 from it). The fill is no blend, so that
+/// is a limit.
+#[test]
+fn a_resize_leaving_an_oblique_sharp_side_is_still_a_limit() {
+    let (cx, cy, radius) = (4.0_f64, -2.0_f64, 3.0_f64);
+    let (mut topo, solid) = block_boss([0.0, 0.0], [40.0, 30.0, 12.0], [cx, cy], radius, 11.0);
+    let seam = Point3::new(cx - radius.mul_add(radius, -(cy * cy)).sqrt(), 0.0, 0.0);
+    let short = Point3::new(seam.x() - 0.5, 0.0, 0.0);
+    let start = (seam.y() - cy).atan2(seam.x() - cx);
+    let turn = 2.0 * (0.4 / radius).asin();
+    let on_wall = Point3::new(
+        radius.mul_add((start + turn).cos(), cx),
+        radius.mul_add((start + turn).sin(), cy),
+        0.0,
+    );
+    // A point inside both the block and the boss closes the fill.
+    let inside = Point3::new(2.2, 0.2, 0.0);
+    let profile = make_planar_face(&mut topo, &[short, on_wall, inside], 1e-7).unwrap();
+    let fill = extrude(&mut topo, profile, Vec3::new(0.0, 0.0, 1.0), 11.0).unwrap();
+    let solid = fuse_solids(&mut topo, &[solid, fill]).unwrap();
+    unify_faces_checked(&mut topo, solid).unwrap();
+    let face = wall(&topo, solid, radius);
+    let error = resize_cylindrical_face(&mut topo, solid, face, 2.3).expect_err("refuses");
     assert_topology_change(&error, "limit", SIDE_PLANE_LOST);
 }
