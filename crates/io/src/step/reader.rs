@@ -1614,9 +1614,9 @@ fn visit_step_statements<'a>(
     // per statement below so the common comment-free path never allocates.
     while i < len {
         if in_comment {
-            if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+            if let Some(after) = delimiter_end(bytes, i, b'*', b'/') {
                 in_comment = false;
-                i += 2;
+                i = after;
             } else {
                 i += 1;
             }
@@ -1633,12 +1633,13 @@ fn visit_step_statements<'a>(
             i += 1;
             continue;
         }
+        if let Some(after) = delimiter_end(bytes, i, b'/', b'*') {
+            in_comment = true;
+            stmt_has_comment = true;
+            i = after;
+            continue;
+        }
         match bytes[i] {
-            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
-                in_comment = true;
-                stmt_has_comment = true;
-                i += 2;
-            }
             b'\'' => {
                 in_string = true;
                 i += 1;
@@ -1689,6 +1690,29 @@ fn visit_step_statements<'a>(
     Ok(())
 }
 
+/// The index just past a two-character delimiter (`/*` or `*/`) that starts
+/// at `at`, or `None` when none does.
+///
+/// ISO 10303-21 readers ignore CR, LF and the other control characters
+/// outside string literals, so they may sit between the delimiter's two
+/// characters: `/`, a line break, `*` still opens a comment. The statement
+/// splitter, the comment normalizer and the complex-component scanner all
+/// drop exactly the [`is_step_ignored_byte`] set, so a comment one of them
+/// sees is a comment to all of them. Only the bytes after a `first` are
+/// looked ahead over, and each run of ignored bytes follows at most one
+/// such byte, so scans built on this stay linear.
+fn delimiter_end(bytes: &[u8], at: usize, first: u8, second: u8) -> Option<usize> {
+    if bytes.get(at) != Some(&first) {
+        return None;
+    }
+    let offset = bytes
+        .get(at + 1..)?
+        .iter()
+        .position(|&byte| !is_step_ignored_byte(byte))?;
+    let second_at = at + 1 + offset;
+    (bytes[second_at] == second).then_some(second_at + 1)
+}
+
 /// Replace every block comment in a single statement with one space,
 /// preserving string literals (where `/*` is text, not syntax) and the STEP
 /// `''` escape. Newlines are preserved as-is; callers trim. Only used for the
@@ -1726,14 +1750,14 @@ fn normalize_statement_comments(raw: &str) -> Result<String, IoError> {
             i += 1;
             continue;
         }
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+        if let Some(body) = delimiter_end(bytes, i, b'/', b'*') {
             // Skip to the closing `*/`; unterminated is a file error.
-            let mut j = i + 2;
+            let mut j = body;
             let mut closed = false;
             while j < bytes.len() {
-                if bytes[j] == b'*' && j + 1 < bytes.len() && bytes[j + 1] == b'/' {
+                if let Some(after) = delimiter_end(bytes, j, b'*', b'/') {
                     closed = true;
-                    j += 2;
+                    j = after;
                     break;
                 }
                 j += 1;
@@ -14726,6 +14750,43 @@ mod tests {
         let input_end = input_start + step.len();
         let attrs_ptr = entity.attrs.as_ref().as_ptr() as usize;
         assert!(attrs_ptr >= input_start && attrs_ptr < input_end);
+    }
+
+    /// Part 21 readers ignore line breaks and the other control characters
+    /// outside strings, so they may split a comment delimiter: `/`, LF, `*`
+    /// opens a comment and `*`, LF, `/` closes it. The statement splitter and
+    /// the comment normalizer agree, so the comment's text never reaches an
+    /// attribute scan.
+    #[test]
+    fn comment_delimiters_split_by_ignored_characters_still_delimit() {
+        for (open, close) in [
+            ("/\n*", "*/"),
+            ("/*", "*\n/"),
+            ("/\r\n*", "*\r\n/"),
+            ("/\x0B\x0C*", "*\x01\x7F/"),
+        ] {
+            let step = format!(
+                "ISO-10303-21;DATA;#8=CARTESIAN_POINT('',(1.,{open} ; ENDSEC; #9=X(); {close}2.,3.));\
+                 ENDSEC;END-ISO-10303-21;"
+            );
+            let entities = parse_step_entities(&step, ImportLimits::default())
+                .unwrap_or_else(|error| panic!("{open:?} {close:?}: {error}"));
+            assert_eq!(entities.len(), 1, "{open:?} {close:?}");
+            let attrs = &entities.get(&8).unwrap().attrs;
+            assert!(attrs.contains("1., 2.,3."), "{open:?} {close:?}: {attrs}");
+            assert!(!attrs.contains("ENDSEC"), "{attrs}");
+        }
+        // A slash and a star that a real character separates are not one.
+        assert_eq!(delimiter_end(b"/ *", 0, b'/', b'*'), None);
+        assert_eq!(delimiter_end(b"/\n\n*x", 0, b'/', b'*'), Some(4));
+        assert_eq!(delimiter_end(b"/\n\n", 0, b'/', b'*'), None);
+        assert!(
+            parse_step_entities(
+                "ISO-10303-21;DATA;/\n* unterminated *\n",
+                ImportLimits::default()
+            )
+            .is_err()
+        );
     }
 
     #[test]

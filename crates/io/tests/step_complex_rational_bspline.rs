@@ -377,3 +377,25 @@ fn ignored_control_characters_before_the_paren_keep_components_readable() {
         }
     }
 }
+
+/// A comment whose opener or closer a line break splits is still a
+/// comment: its text, here a wrapped `MANIFOLD_SOLID_BREP` record, is never
+/// read as a component of the instance it sits in.
+#[test]
+fn comments_with_split_delimiters_are_never_read_as_components() {
+    for (open, close) in [("/\n*", "*/"), ("/*", "*\n/"), ("/\n*", "*\n/")] {
+        let comment = format!("{open} MANIFOLD_\nSOLID_BREP ( 'x', #114 ) {close}");
+        for base in [FIXTURE.to_string(), compact_spelling(FIXTURE)] {
+            assert!(
+                base.contains("#23 = ("),
+                "the fixture's #23 is a complex arc"
+            );
+            let text = base.replacen("#23 = (", &format!("#23 = ({comment}"), 1);
+            let mut topo = Topology::new();
+            let solids =
+                read_step(&text, &mut topo).unwrap_or_else(|error| panic!("{comment:?}: {error}"));
+            assert_eq!(solids.len(), 1, "{comment:?}: only #115 is a solid root");
+            assert_eq!(nurbs_edges(&topo, solids[0]).len(), 2, "{comment:?}");
+        }
+    }
+}
