@@ -34,7 +34,7 @@ use crate::measure::solid_volume;
 use crate::tessellate::{TriangleMesh, tessellate_solid};
 
 /// Mesh deflection of the agreement check, relative to the part diagonal.
-const DEFLECTION_REL: f64 = 1e-4;
+pub const DEFLECTION_REL: f64 = 1e-4;
 /// Volumes agree outright within this relative difference.
 const VOLUME_EXACT_REL: f64 = 1e-12;
 /// After a refined reading, volumes agree within this relative difference
@@ -45,10 +45,10 @@ const VOLUME_AGREE_REL: f64 = 1e-10;
 const VOLUME_DRIFT_REL: f64 = 1e-9;
 /// Surface points of either body must lie within this fraction of the part
 /// diagonal (plus [`SURFACE_ABS`]) of the other body's boundary.
-const SURFACE_REL: f64 = 1e-7;
+pub const SURFACE_REL: f64 = 1e-7;
 /// The absolute part of the surface band: twice the kernel's linear
 /// tolerance.
-const SURFACE_ABS: f64 = 2e-7;
+pub const SURFACE_ABS: f64 = 2e-7;
 /// At most this many mesh vertices per body join its B-rep vertices and edge
 /// points in the surface check.
 const SURFACE_MESH_POINTS: usize = 4000;
@@ -72,7 +72,7 @@ impl From<remus_topology::TopologyError> for Disagreement {
     }
 }
 
-fn disagree<T>(reason: impl Into<String>) -> Result<T, Disagreement> {
+pub fn disagree<T>(reason: impl Into<String>) -> Result<T, Disagreement> {
     Err(Disagreement(reason.into()))
 }
 
@@ -158,7 +158,7 @@ fn chain_vertices(topo: &Topology, solid: SolidId) -> Result<usize, Disagreement
     Ok(joined)
 }
 
-fn diagonal(topo: &Topology, solid: SolidId) -> Result<f64, Disagreement> {
+pub fn diagonal(topo: &Topology, solid: SolidId) -> Result<f64, Disagreement> {
     let bounds = crate::measure::solid_bounding_box(topo, solid)?;
     let diagonal = (bounds.max - bounds.min).length();
     if diagonal.is_finite() && diagonal > 0.0 {
@@ -169,7 +169,7 @@ fn diagonal(topo: &Topology, solid: SolidId) -> Result<f64, Disagreement> {
 }
 
 /// Strictly valid, and meshed closed and manifold.
-fn sound(
+pub fn sound(
     topo: &Topology,
     solid: SolidId,
     deflection: f64,
@@ -213,6 +213,24 @@ fn surface_gap(
     band: f64,
     seed: u64,
 ) -> Result<f64, Disagreement> {
+    let points = surface_points(from_topo, from, mesh, seed)?;
+    let mut gauge = BoundaryGauge::new(to_topo, to, band)?;
+    let mut worst = 0.0_f64;
+    for point in points {
+        worst = worst.max(gauge.distance(point)?);
+    }
+    Ok(worst)
+}
+
+/// A body's surface points: every B-rep vertex, [`EDGE_FRACTIONS`] of every
+/// edge, and its mesh vertices at a stride from a seeded start (at most
+/// [`SURFACE_MESH_POINTS`]).
+pub fn surface_points(
+    from_topo: &Topology,
+    from: SolidId,
+    mesh: &TriangleMesh,
+    seed: u64,
+) -> Result<Vec<Point3>, Disagreement> {
     let mut points: Vec<Point3> = Vec::new();
     for vertex in solid_vertices(from_topo, from)? {
         points.push(from_topo.vertex(vertex)?.point());
@@ -239,49 +257,74 @@ fn surface_gap(
     #[allow(clippy::cast_possible_truncation)]
     let first = (mix(seed) % stride as u64) as usize;
     points.extend(mesh.positions.iter().skip(first).step_by(stride).copied());
+    Ok(points)
+}
 
-    let prepared = PreparedDistanceSolid::prepare(to_topo, to)
-        .map_err(|error| Disagreement(format!("distance preparation failed: {error}")))?;
-    let mut scratch = DistanceScratch::new();
-    // A point on an edge or vertex of `to` can leave a trim test undecided;
-    // it is re-read from points nudged a tenth of the band along fixed
-    // directions, and the nudge added back, so a reading stays an upper
-    // bound. A point no nudge can read counts only when the classifier's
-    // boundary test puts it within the band; otherwise the bodies are not
-    // accepted.
-    let nudge = 0.1 * band;
-    let nudged = |point: Point3, index: usize| {
-        let [x, y, z] = NUDGES[index];
-        Point3::new(
-            nudge.mul_add(x, point.x()),
-            nudge.mul_add(y, point.y()),
-            nudge.mul_add(z, point.z()),
-        )
-    };
-    let mut boundary: Option<remus_check::classify::PreparedSolid<'_>> = None;
-    let mut worst = 0.0_f64;
-    for point in points {
+/// Exact distances from points to one body's boundary, as an upper bound.
+///
+/// A point on an edge or vertex of the body can leave a trim test
+/// undecided; it is re-read from points nudged a tenth of the band along
+/// fixed directions, and the nudge added back, so a reading stays an upper
+/// bound. A point no nudge can read counts only when the classifier's
+/// boundary test puts it within the band (and then reads as the band);
+/// otherwise the reading fails.
+pub struct BoundaryGauge<'a> {
+    topo: &'a Topology,
+    solid: SolidId,
+    band: f64,
+    prepared: PreparedDistanceSolid<'a>,
+    scratch: DistanceScratch,
+    boundary: Option<remus_check::classify::PreparedSolid<'a>>,
+}
+
+impl<'a> BoundaryGauge<'a> {
+    pub fn new(topo: &'a Topology, solid: SolidId, band: f64) -> Result<Self, Disagreement> {
+        let prepared = PreparedDistanceSolid::prepare(topo, solid)
+            .map_err(|error| Disagreement(format!("distance preparation failed: {error}")))?;
+        Ok(Self {
+            topo,
+            solid,
+            band,
+            prepared,
+            scratch: DistanceScratch::new(),
+            boundary: None,
+        })
+    }
+
+    /// An upper bound on the distance from `point` to the body's boundary.
+    pub fn distance(&mut self, point: Point3) -> Result<f64, Disagreement> {
         if !point.0.iter().all(|value| value.is_finite()) {
             return disagree("a surface point is not finite");
         }
+        let nudge = 0.1 * self.band;
+        let nudged = |point: Point3, index: usize| {
+            let [x, y, z] = NUDGES[index];
+            Point3::new(
+                nudge.mul_add(x, point.x()),
+                nudge.mul_add(y, point.y()),
+                nudge.mul_add(z, point.z()),
+            )
+        };
+        let (prepared, scratch) = (&self.prepared, &mut self.scratch);
         let read = (0..NUDGES.len()).find_map(|index| {
             let moved = if index == 0 { 0.0 } else { nudge };
             prepared
-                .query(nudged(point, index), &mut scratch)
+                .query(nudged(point, index), scratch)
                 .ok()
                 .map(|result| result.distance + moved)
         });
         let distance = if let Some(distance) = read {
             distance
         } else {
-            if boundary.is_none() {
-                boundary = Some(
-                    remus_check::classify::PreparedSolid::prepare(to_topo, to).map_err(
+            if self.boundary.is_none() {
+                self.boundary = Some(
+                    remus_check::classify::PreparedSolid::prepare(self.topo, self.solid).map_err(
                         |error| Disagreement(format!("boundary preparation failed: {error}")),
                     )?,
                 );
             }
-            let on_boundary = boundary.as_ref().is_some_and(|solid| {
+            let band = self.band;
+            let on_boundary = self.boundary.as_ref().is_some_and(|solid| {
                 (0..NUDGES.len()).any(|index| {
                     let within = if index == 0 { band } else { band - nudge };
                     solid
@@ -297,9 +340,8 @@ fn surface_gap(
         if !distance.is_finite() {
             return disagree("a surface distance is not finite");
         }
-        worst = worst.max(distance);
+        Ok(distance)
     }
-    Ok(worst)
 }
 
 /// Nudge directions for surface points a distance query cannot read: none,

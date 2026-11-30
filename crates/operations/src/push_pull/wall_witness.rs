@@ -34,7 +34,7 @@
 
 use remus_math::surfaces::CylindricalSurface;
 use remus_math::tolerance::Tolerance;
-use remus_math::vec::Point3;
+use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
 use remus_topology::face::{FaceId, FaceSurface};
@@ -62,6 +62,39 @@ fn step(name: &'static str) -> impl Fn(crate::OperationsError) -> Disagreement {
     move |error| Disagreement(format!("witness {name}: {error}"))
 }
 
+/// The edit's reading that the witness builds, in the wall's frame: a point
+/// `p` has coordinates `x = (p − origin)·u`, `y = (p − origin)·v` and level
+/// `w = (p − origin)·axis`.
+///
+/// The resized body is `(S \ X) ∪ N`, where `S` is the source, `X` the old
+/// boss (the cylinder of the old radius over the wall's levels, less the
+/// prism) and `N` the cylinder of the new radius over the same levels. The
+/// witness cuts a slightly larger `X` (see [`OUTER_REACH`]); material of the
+/// source between the two makes the witness differ from the reading.
+#[derive(Debug, Clone)]
+pub(super) struct Reading {
+    pub origin: Point3,
+    pub axis: Vec3,
+    pub u: Vec3,
+    pub v: Vec3,
+    /// The old radius.
+    pub radius: f64,
+    /// The new radius.
+    pub new_radius: f64,
+    /// The wall's levels, low then high.
+    pub levels: [f64; 2],
+    /// The prism behind the wall's side planes, when it has sides.
+    pub prism: Option<Prism>,
+}
+
+/// The region behind a partial wall's side planes: `n_u x + n_v y ≤ offset`
+/// for every `[n_u, n_v, offset]` of `planes`, between `levels`.
+#[derive(Debug, Clone)]
+pub(super) struct Prism {
+    pub planes: Vec<[f64; 3]>,
+    pub levels: [f64; 2],
+}
+
 /// Build the witness of resizing the outward partial wall `face` of `solid`
 /// to `new_radius`, on a private arena.
 pub(super) fn partial_wall_witness(
@@ -71,6 +104,17 @@ pub(super) fn partial_wall_witness(
     cylinder: &CylindricalSurface,
     new_radius: f64,
 ) -> Result<(Topology, SolidId), Disagreement> {
+    build_witness(source, solid, face, cylinder, new_radius).map(|(topo, solid, _)| (topo, solid))
+}
+
+/// [`partial_wall_witness`], with the edit's reading it builds.
+pub(super) fn build_witness(
+    source: &Topology,
+    solid: SolidId,
+    face: FaceId,
+    cylinder: &CylindricalSurface,
+    new_radius: f64,
+) -> Result<(Topology, SolidId, Reading), Disagreement> {
     let radius = cylinder.radius();
     let axis = unit(cylinder.axis())?;
     let (base, height) = axial_extent(source, face, cylinder)?;
@@ -89,6 +133,10 @@ pub(super) fn partial_wall_witness(
         [new_radius.min(reach), reach],
         &mut scratch,
     )?;
+    let (hidden, prism) = match hidden {
+        Some((hidden, seam, prism)) => (Some((hidden, seam)), Some(prism)),
+        None => (None, None),
+    };
     let x_axis = hidden.map_or_else(|| cylinder.x_axis(), |(_, seam)| seam);
     let mut boss = place_cylinder(
         &mut scratch,
@@ -105,7 +153,30 @@ pub(super) fn partial_wall_witness(
     let wall = place_cylinder(&mut scratch, base, axis, x_axis, new_radius, height)?;
     let result = boolean(&mut scratch, BooleanOp::Fuse, stripped, wall).map_err(step("fuse"))?;
     crate::heal::unify_faces_checked(&mut scratch, result).map_err(step("unify"))?;
-    Ok((scratch, result))
+    let (u, v) = frame(cylinder)?;
+    let origin = cylinder.origin();
+    let level = |point: Point3| (point - origin).dot(axis);
+    let reading = Reading {
+        origin,
+        axis,
+        u,
+        v,
+        radius,
+        new_radius,
+        levels: [level(base), level(base + axis * height)],
+        prism,
+    };
+    Ok((scratch, result, reading))
+}
+
+/// The wall's frame across its axis: `u` along the cylinder's reference
+/// direction, `v = axis × u`.
+fn frame(
+    cylinder: &CylindricalSurface,
+) -> Result<(remus_math::vec::Vec3, remus_math::vec::Vec3), Disagreement> {
+    let axis = unit(cylinder.axis())?;
+    let u = unit(cylinder.x_axis() - axis * cylinder.x_axis().dot(axis))?;
+    Ok((u, axis.cross(u)))
 }
 
 /// The prism behind the wall's side planes, over the sides' heights, that
@@ -115,7 +186,8 @@ pub(super) fn partial_wall_witness(
 /// cylinders: the one of sixteen about the axis whose seams, at both of
 /// `radii`, stand farthest outside the prism (a cylinder whose seam the
 /// prism cuts away comes out of the engine with a non-manifold shell).
-/// `None` when the wall has no sides.
+/// `None` when the wall has no sides. With them, the prism as the reading
+/// states it.
 #[allow(clippy::too_many_arguments)]
 fn hidden_prism(
     source: &Topology,
@@ -126,12 +198,11 @@ fn hidden_prism(
     over: f64,
     radii: [f64; 2],
     scratch: &mut Topology,
-) -> Result<Option<(SolidId, remus_math::vec::Vec3)>, Disagreement> {
+) -> Result<Option<(SolidId, remus_math::vec::Vec3, Prism)>, Disagreement> {
     let reach = radii[1];
     let tolerance = Tolerance::new();
     let axis = unit(cylinder.axis())?;
-    let u = unit(cylinder.x_axis() - axis * cylinder.x_axis().dot(axis))?;
-    let v = axis.cross(u);
+    let (u, v) = frame(cylinder)?;
     let origin = cylinder.origin();
     let level = |point: Point3| (point - origin).dot(axis);
     let (w_lo, w_hi) = (level(bottom), level(top));
@@ -255,6 +326,10 @@ fn hidden_prism(
     Ok(Some((
         crate::extrude::extrude(scratch, profile, axis, hi - lo)?,
         seam,
+        Prism {
+            planes: supports.values().map(|&(plane, _)| plane).collect(),
+            levels: [lo, hi],
+        },
     )))
 }
 
