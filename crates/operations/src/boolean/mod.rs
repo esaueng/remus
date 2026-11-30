@@ -5450,7 +5450,20 @@ fn certified_containment(
                 && point.z().is_finite()
                 && match outer_classifier.classify(point, tol) {
                     Some(remus_algo::FaceClass::Inside) => true,
-                    None => !strict,
+                    // An undecided reading is not a containment witness: the
+                    // analytic models leave undecided both the tolerance band
+                    // and their own rounding band, which far from the origin
+                    // is wider than the tolerance (5.7e-5 at 1e9, 0.57 at
+                    // 1e13). A non-strict certificate takes such a point only
+                    // when an independent distance query puts it within the
+                    // tolerance of the outer solid's boundary; a projection
+                    // that misses the nearest point overstates the distance,
+                    // so that errs toward refusing (#2056).
+                    None => {
+                        !strict
+                            && remus_check::distance::point_to_solid(topo, point, outer)
+                                .is_ok_and(|hit| hit.distance <= tol.linear)
+                    }
                     Some(_) => false,
                 }
         })

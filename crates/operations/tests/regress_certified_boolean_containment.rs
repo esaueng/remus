@@ -1743,3 +1743,59 @@ fn canonical_opposite_axis_carriers_keep_exact_identity() {
         }
     }
 }
+
+/// A box standing `δ` out of a far cylinder's top cap (review of #2062): the
+/// cylinder `r = 10, h = 20` moved to `x = X`, the box `4 × 4 × (2 + δ)`
+/// from `z = 18`. The containment certificate took the box's top corners,
+/// which the pipe model leaves undecided within its rounding (`5.7e-5` at
+/// `1e9`), as contained: the fuse returned the bare cylinder, the common the
+/// whole box, and the cut of the box refused as fully contained. Each
+/// boolean must now give the right solid or refuse. The translation is
+/// along `x` only, so the results' heights are exact: the fuse reaches the
+/// box's top, the common stops at the cap, the cut is the slab above it.
+/// (At `1e13` the boolean then reaches the EE bucketing overflow of #2065,
+/// so the far case is checked at `1e9`.)
+#[test]
+fn box_out_of_a_far_cylinder_cap_is_not_certified_contained() {
+    use remus_operations::measure::solid_bounding_box;
+    use remus_operations::primitives::make_cylinder;
+    let context = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    for (x, delta) in [(1e9, 3e-5), (1e9, 3e-3)] {
+        let mut topo = Topology::new();
+        let cylinder = make_cylinder(&mut topo, 10.0, 20.0).unwrap();
+        shift(&mut topo, cylinder, x, 0.0, 0.0);
+        let tool = make_box(&mut topo, 4.0, 4.0, 2.0 + delta).unwrap();
+        shift(&mut topo, tool, x - 2.0, -2.0, 18.0);
+        let top = 20.0 + delta;
+        let heights = |topo: &Topology, solid| {
+            let bbox = solid_bounding_box(topo, solid).unwrap();
+            (bbox.min.z(), bbox.max.z())
+        };
+        let label = format!("x = {x}, δ = {delta}");
+        for (op, blank, other) in [
+            (BooleanOp::Fuse, cylinder, tool),
+            (BooleanOp::Intersect, cylinder, tool),
+            (BooleanOp::Cut, tool, cylinder),
+        ] {
+            let mut scratch = topo.clone();
+            match boolean_with_context(&mut scratch, op, blank, other, &context) {
+                Ok(outcome) => {
+                    let (low, high) = heights(&scratch, outcome.solid);
+                    let (want_low, want_high) = match op {
+                        BooleanOp::Fuse => (0.0, top),
+                        BooleanOp::Intersect => (18.0, 20.0),
+                        BooleanOp::Cut => (20.0, top),
+                    };
+                    assert!(
+                        (low - want_low).abs() < 1e-6 && (high - want_high).abs() < 1e-6,
+                        "{label}, {op:?}: heights {low}..{high}, expected {want_low}..{want_high}"
+                    );
+                }
+                Err(remus_operations::OperationsError::EmptyResult { reason }) => {
+                    panic!("{label}, {op:?}: refused as empty ({reason}), but it is not")
+                }
+                Err(_) => {}
+            }
+        }
+    }
+}

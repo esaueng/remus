@@ -325,25 +325,10 @@ fn classify_convex_analytic(
 ) -> Option<FaceClass> {
     let tl = tol.linear;
     let cv = Vec3::new(centroid.x(), centroid.y(), centroid.z());
-    // The reading's own rounding (#2056): each excess is a few correctly
-    // rounded operations on the point and one constraint, so [`ROUNDING`] of
-    // four times the point's and the largest constraint's magnitudes bounds
-    // it. A point decides only clear of the bands by that much: Inside or
-    // Outside past the tolerance plus it, On within the tolerance less it,
-    // undecided between.
-    let norm = |p: Point3| Vec3::new(p.x(), p.y(), p.z()).length();
-    let mut magnitude = 0.0_f64;
-    for &(_, d) in planes {
-        magnitude = magnitude.max(d.abs());
-    }
-    for &(origin, _, radius, z_min, z_max) in cylinders {
-        magnitude = magnitude.max(norm(origin) + radius.abs() + z_min.abs().max(z_max.abs()));
-    }
-    for &(origin, _, z_min, z_max, r_min, r_max) in cones {
-        magnitude = magnitude
-            .max(norm(origin) + r_min.abs().max(r_max.abs()) + z_min.abs().max(z_max.abs()));
-    }
-    let err = 4.0 * ROUNDING * (cv.length() + magnitude);
+    // A point decides only clear of the bands by the reading's own rounding:
+    // Inside or Outside past the tolerance plus it, On within the tolerance
+    // less it, undecided between (#2056).
+    let err = convex_rounding(centroid, planes, cylinders, cones, tol);
 
     let mut max_plane_dist = f64::NEG_INFINITY;
     for &(normal, d) in planes {
@@ -390,6 +375,37 @@ fn classify_convex_analytic(
     } else {
         None
     }
+}
+
+/// The rounding allowance of the convex model's reading of `point`. Each
+/// excess is a few correctly rounded operations on the point and one
+/// constraint, so [`ROUNDING`] of four times the point's and the largest
+/// constraint's magnitudes bounds the error of a distance. A cone's allowed
+/// radius is read at the point's axial position, so that position's error
+/// reaches the excess times the cone's slope (radius per height): the
+/// allowance carries `1 + slope` of the steepest cone.
+fn convex_rounding(
+    point: Point3,
+    planes: &[(Vec3, f64)],
+    cylinders: &[(Point3, Vec3, f64, f64, f64)],
+    cones: &[(Point3, Vec3, f64, f64, f64, f64)],
+    tol: Tolerance,
+) -> f64 {
+    let norm = |p: Point3| Vec3::new(p.x(), p.y(), p.z()).length();
+    let mut magnitude = 0.0_f64;
+    let mut slope = 0.0_f64;
+    for &(_, d) in planes {
+        magnitude = magnitude.max(d.abs());
+    }
+    for &(origin, _, radius, z_min, z_max) in cylinders {
+        magnitude = magnitude.max(norm(origin) + radius.abs() + z_min.abs().max(z_max.abs()));
+    }
+    for &(origin, _, z_min, z_max, r_min, r_max) in cones {
+        magnitude = magnitude
+            .max(norm(origin) + r_min.abs().max(r_max.abs()) + z_min.abs().max(z_max.abs()));
+        slope = slope.max(cone_round_law(z_min, z_max, r_min, r_max, tol).slope.abs());
+    }
+    4.0 * ROUNDING * (norm(point) + magnitude) * (1.0 + slope)
 }
 
 // ---------------------------------------------------------------------------
@@ -2882,6 +2898,39 @@ mod carrier_agreement_tests {
                 "scale {s}: one carrier must keep the frustum model"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod convex_rounding_tests {
+    //! The convex model's rounding allowance against the error a steep
+    //! cone's reading can carry (re-check of #2062): the allowed radius is
+    //! read at the point's axial position, so that position's rounding,
+    //! about `ε` of the point's distance, is multiplied by the slope.
+
+    use super::*;
+
+    /// A cone constraint of slope `10⁴` (radius 10 to 20 over a height of
+    /// `10⁻³`) read at a point `10³` out: the axial position rounds by up to
+    /// `ε · 10³`, the radius by `10⁴` times that, which the allowance must
+    /// cover. Without the slope factor it falls short. A shallow cone keeps
+    /// the plain allowance.
+    #[test]
+    fn steep_cone_reading_is_covered() {
+        let tol = Tolerance::default();
+        let origin = Point3::new(1e3, 0.0, 0.0);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let point = Point3::new(1e3 + 15.0, 0.0, 5e-4);
+        let norm = Vec3::new(point.x(), point.y(), point.z()).length();
+        let steep = [(origin, z, 0.0, 1e-3, 10.0, 20.0)];
+        let allowance = convex_rounding(point, &[], &[], &steep, tol);
+        let radius_error = 1e4 * f64::EPSILON * (norm + 1e3);
+        assert!(allowance >= radius_error, "{allowance} < {radius_error}");
+        let without_slope = 4.0 * ROUNDING * (norm + 1e3 + 20.0 + 1e-3);
+        assert!(without_slope < radius_error);
+        let shallow = [(origin, z, 0.0, 10.0, 10.0, 20.0)];
+        let plain = convex_rounding(point, &[], &[], &shallow, tol);
+        assert!(plain <= 2.0 * 4.0 * ROUNDING * (norm + 1e3 + 20.0 + 10.0));
     }
 }
 
