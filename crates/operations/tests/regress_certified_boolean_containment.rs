@@ -909,37 +909,48 @@ fn cropped_cylinder_copy_cannot_expand_to_complete_carrier() {
             classify_point(&topo, half.solid, absent, 0.01, 1e-7).unwrap(),
             PointClassification::Outside
         );
+        // The half cylinder once took the pipe model, which would have
+        // rebuilt the complete carrier, so these pairs were refused. It now
+        // takes the convex model (#2056) and every route returns the half
+        // itself, never the complete cylinder.
+        let check_half = |topo: &Topology, solid: remus_topology::SolidId, label: &str| {
+            assert!(
+                remus_operations::validate::validate_solid(topo, solid)
+                    .unwrap()
+                    .is_valid(),
+                "{label}"
+            );
+            let volume = solid_volume(topo, solid, 0.01).unwrap();
+            assert!((volume - expected).abs() < 1e-7, "{label}: {volume}");
+            assert_eq!(
+                classify_point(topo, solid, material, 0.01, 1e-7).unwrap(),
+                PointClassification::Inside,
+                "{label}"
+            );
+            assert_eq!(
+                classify_point(topo, solid, absent, 0.01, 1e-7).unwrap(),
+                PointClassification::Outside,
+                "{label}"
+            );
+        };
         for op in [BooleanOp::Fuse, BooleanOp::Intersect] {
-            let before = live_counts(&topo);
-            assert!(matches!(
-                boolean_with_context(&mut topo, op, half.solid, copied, &context),
-                Err(remus_operations::OperationsError::ExactOnlyUnattainable)
-            ));
-            assert_eq!(live_counts(&topo), before);
-            assert!(matches!(
-                boolean_with_evolution(&mut topo, op, half.solid, copied),
-                Err(remus_operations::OperationsError::ExactOnlyUnattainable)
-            ));
-            assert_eq!(live_counts(&topo), before);
-            assert!(matches!(
-                boolean_with_entity_evolution(&mut topo, op, half.solid, copied),
-                Err(remus_operations::OperationsError::ExactOnlyUnattainable)
-            ));
-            assert_eq!(live_counts(&topo), before);
-            assert!(matches!(
-                boolean_regions(&mut topo, op, half.solid, copied),
-                Err(remus_operations::OperationsError::ExactOnlyUnattainable)
-            ));
-            assert_eq!(live_counts(&topo), before);
-            let journal_before = topo.journal().snapshot();
-            assert!(matches!(
-                remus_operations::journal_ops::boolean_journaled_with_operation(
-                    &mut topo, op, half.solid, copied
-                ),
-                Err(remus_operations::OperationsError::ExactOnlyUnattainable)
-            ));
-            assert_eq!(live_counts(&topo), before);
-            assert_eq!(topo.journal().snapshot(), journal_before);
+            let outcome =
+                boolean_with_context(&mut topo, op, half.solid, copied, &context).unwrap();
+            assert_eq!(outcome.quality, BooleanQuality::Exact);
+            check_half(&topo, outcome.solid, &format!("{op:?} context"));
+            let (solid, _) = boolean_with_evolution(&mut topo, op, half.solid, copied).unwrap();
+            check_half(&topo, solid, &format!("{op:?} evolution"));
+            let (solid, _) =
+                boolean_with_entity_evolution(&mut topo, op, half.solid, copied).unwrap();
+            check_half(&topo, solid, &format!("{op:?} entity evolution"));
+            let regions = boolean_regions(&mut topo, op, half.solid, copied).unwrap();
+            assert_eq!(regions.regions.len(), 1);
+            check_half(&topo, regions.regions[0].solid, &format!("{op:?} regions"));
+            let outcome = remus_operations::journal_ops::boolean_journaled_with_operation(
+                &mut topo, op, half.solid, copied,
+            )
+            .unwrap();
+            check_half(&topo, outcome.solid, &format!("{op:?} journaled"));
         }
     }
 }
@@ -1034,10 +1045,21 @@ fn separated_noncanonical_coaxial_cylinders_preserve_exact_material_in_both_orde
                     .unwrap()
                     .is_valid()
             );
-            assert!(matches!(
-                remus_algo::classifier::try_build_analytic_classifier(&original, input),
-                Some(remus_algo::classifier::AnalyticClassifier::Cylinder { .. })
-            ));
+            // The complete cylinder with a split wall keeps the pipe model;
+            // the half cylinder is not a pipe and takes the convex model
+            // (#2056).
+            let model = remus_algo::classifier::try_build_analytic_classifier(&original, input);
+            if split_lateral {
+                assert!(matches!(
+                    model,
+                    Some(remus_algo::classifier::AnalyticClassifier::Cylinder { .. })
+                ));
+            } else {
+                assert!(matches!(
+                    model,
+                    Some(remus_algo::classifier::AnalyticClassifier::ConvexAnalytic { .. })
+                ));
+            }
         }
         let expected = if split_lateral { 8.0 } else { 4.0 } * std::f64::consts::PI;
         for (blank, tool, blank_z) in [(a, b, 1.0), (b, a, 5.0)] {
@@ -1191,6 +1213,56 @@ fn separated_noncanonical_coaxial_cylinders_preserve_exact_material_in_both_orde
     }
 }
 
+/// Checks a boolean of two half cylinders (radius 2, height 2, section
+/// `2π`) on one axis, the second `offset` higher, against its closed form:
+/// the fuse spans `2 + offset`, the cut `min(offset, 2)` and the common
+/// `2 − offset`. A gap no wider than the tolerance may be closed (the fuse
+/// then spans the gap too) or refused; returns whether it was refused, so
+/// the caller checks the refusal left the arena untouched.
+fn half_cylinder_outcome(
+    topo: &Topology,
+    op: BooleanOp,
+    offset: f64,
+    linear: f64,
+    outcome: Result<remus_operations::boolean::BooleanOutcome, remus_operations::OperationsError>,
+) -> bool {
+    let section = 2.0 * std::f64::consts::PI;
+    let overlap = (2.0 - offset).max(0.0);
+    let expected = section
+        * match op {
+            BooleanOp::Fuse => 4.0 - overlap,
+            BooleanOp::Cut => 2.0 - overlap,
+            BooleanOp::Intersect => overlap,
+        };
+    let gap = (offset - 2.0).max(0.0);
+    match outcome {
+        Ok(outcome) => {
+            assert_eq!(outcome.quality, BooleanQuality::Exact);
+            let volume = solid_volume(topo, outcome.solid, 0.01).unwrap();
+            assert!(
+                (volume - expected).abs() <= section * gap + 1e-7,
+                "{op:?} at offset {offset}: {volume} vs {expected}"
+            );
+            if op != BooleanOp::Intersect || overlap > 0.0 {
+                assert!(
+                    remus_operations::validate::validate_solid(topo, outcome.solid)
+                        .unwrap()
+                        .is_valid()
+                );
+            }
+            false
+        }
+        Err(remus_operations::OperationsError::ExactOnlyUnattainable) => {
+            assert!(
+                gap > 0.0 && gap <= linear,
+                "{op:?} at offset {offset} refused"
+            );
+            true
+        }
+        Err(error) => panic!("{op:?} at offset {offset}: {error:?}"),
+    }
+}
+
 #[test]
 fn noncanonical_carrier_overlap_touch_and_nonclear_gaps_still_refuse_atomically() {
     use remus_math::tolerance::Tolerance;
@@ -1224,14 +1296,24 @@ fn noncanonical_carrier_overlap_touch_and_nonclear_gaps_still_refuse_atomically(
                     let ticks = topo.mutation_ticks();
                     let cache = topo.cache_identity();
                     let journal = topo.journal().snapshot();
-                    assert!(
-                        matches!(
-                            boolean_with_context(&mut topo, op, blank, tool, &context),
-                            Err(OperationsError::ExactOnlyUnattainable)
-                        ),
-                        "split={split_lateral}, offset={offset}, tol={linear}, {op:?}"
-                    );
-                    if linear == Tolerance::new().linear {
+                    let outcome = boolean_with_context(&mut topo, op, blank, tool, &context);
+                    if split_lateral {
+                        assert!(
+                            matches!(outcome, Err(OperationsError::ExactOnlyUnattainable)),
+                            "split={split_lateral}, offset={offset}, tol={linear}, {op:?}"
+                        );
+                    } else if !half_cylinder_outcome(&topo, op, offset, linear, outcome) {
+                        // The half cylinder takes the convex model (#2056),
+                        // not the pipe model the carrier guard refuses, and
+                        // the GFA builds it exactly: a fuse, cut or common
+                        // of two half cylinders of section 2π along one
+                        // axis, `offset` apart. A gap below the tolerance
+                        // is closed or refused, never a wrong result; a
+                        // refusal is checked atomic below, as for the
+                        // split wall.
+                        continue;
+                    }
+                    if split_lateral && linear == Tolerance::new().linear {
                         assert!(matches!(
                             boolean_with_entity_evolution(&mut topo, op, blank, tool),
                             Err(OperationsError::ExactOnlyUnattainable)
@@ -1363,60 +1445,76 @@ fn separated_carriers_with_unknown_boundary_authority_still_refuse_before_mutati
     use remus_operations::journal_ops::boolean_journaled_with_operation;
     use remus_topology::edge::EdgeCurve;
 
-    let mut original = Topology::new();
-    let a = noncanonical_cylinder(&mut original, false);
-    let b = copy_solid(&mut original, a).unwrap();
-    shift(&mut original, b, 0.0, 0.0, 4.0);
-    // Stored vertices still imply the separated slabs, but an invalid stored
-    // NURBS trim has no authoritative whole-span bound. No sampled box or
-    // classifier may turn that uncertainty into a new disjoint certificate.
-    let edge = remus_topology::explorer::solid_edges(&original, a)
-        .unwrap()
-        .into_iter()
-        .find(|&id| matches!(original.edge(id).unwrap().curve(), EdgeCurve::Circle(_)))
-        .unwrap();
-    let stored = original.edge(edge).unwrap();
-    let (lo, hi) = stored.trim().unwrap();
-    let EdgeCurve::Circle(circle) = stored.curve() else {
-        unreachable!()
-    };
-    let curve = remus_geometry::convert::curve_to_nurbs::circle_to_nurbs(circle, lo, hi).unwrap();
-    let (lo, hi) = curve.domain();
-    let stored = original.edge_mut(edge).unwrap();
-    stored.set_curve(EdgeCurve::NurbsCurve(curve));
-    stored.set_trim(Some((lo, hi + 1.0)));
-    assert!(
-        !remus_check::distance::face_bounds::edge_span_bound(&original, edge)
+    // The complete cylinder with a split wall takes the pipe model, whose
+    // carrier relation must be certified clear; the half cylinder takes the
+    // convex model (#2056) and reaches the GFA, which refuses the trim
+    // itself. Either way nothing changes.
+    for split_lateral in [true, false] {
+        let mut original = Topology::new();
+        let a = noncanonical_cylinder(&mut original, split_lateral);
+        let b = copy_solid(&mut original, a).unwrap();
+        shift(&mut original, b, 0.0, 0.0, 4.0);
+        // Stored vertices still imply the separated slabs, but an invalid stored
+        // NURBS trim has no authoritative whole-span bound. No sampled box or
+        // classifier may turn that uncertainty into a new disjoint certificate.
+        let edge = remus_topology::explorer::solid_edges(&original, a)
             .unwrap()
-            .is_prunable()
-    );
-    let context = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
-    for (blank, tool) in [(a, b), (b, a)] {
-        for op in [BooleanOp::Fuse, BooleanOp::Cut, BooleanOp::Intersect] {
-            for route in 0..4 {
-                let mut topo = original.clone();
-                let counts = live_counts(&topo);
-                let slots = topo.allocated_slot_count();
-                let ticks = topo.mutation_ticks();
-                let journal = topo.journal().snapshot();
-                let error = match route {
-                    0 => boolean_with_context(&mut topo, op, blank, tool, &context).unwrap_err(),
-                    1 => boolean_with_entity_evolution(&mut topo, op, blank, tool).unwrap_err(),
-                    2 => boolean_regions(&mut topo, op, blank, tool).unwrap_err(),
-                    3 => boolean_journaled_with_operation(&mut topo, op, blank, tool).unwrap_err(),
-                    _ => unreachable!(),
-                };
-                assert!(
-                    matches!(
-                        error,
-                        remus_operations::OperationsError::ExactOnlyUnattainable
-                    ),
-                    "{op:?}/{route}: {error:?}"
-                );
-                assert_eq!(live_counts(&topo), counts);
-                assert_eq!(topo.allocated_slot_count(), slots);
-                assert_eq!(topo.mutation_ticks(), ticks);
-                assert_eq!(topo.journal().snapshot(), journal);
+            .into_iter()
+            .find(|&id| matches!(original.edge(id).unwrap().curve(), EdgeCurve::Circle(_)))
+            .unwrap();
+        let stored = original.edge(edge).unwrap();
+        let (lo, hi) = stored.trim().unwrap();
+        let EdgeCurve::Circle(circle) = stored.curve() else {
+            unreachable!()
+        };
+        let curve =
+            remus_geometry::convert::curve_to_nurbs::circle_to_nurbs(circle, lo, hi).unwrap();
+        let (lo, hi) = curve.domain();
+        let stored = original.edge_mut(edge).unwrap();
+        stored.set_curve(EdgeCurve::NurbsCurve(curve));
+        stored.set_trim(Some((lo, hi + 1.0)));
+        assert!(
+            !remus_check::distance::face_bounds::edge_span_bound(&original, edge)
+                .unwrap()
+                .is_prunable()
+        );
+        let context = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+        for (blank, tool) in [(a, b), (b, a)] {
+            for op in [BooleanOp::Fuse, BooleanOp::Cut, BooleanOp::Intersect] {
+                for route in 0..4 {
+                    let mut topo = original.clone();
+                    let counts = live_counts(&topo);
+                    let slots = topo.allocated_slot_count();
+                    let ticks = topo.mutation_ticks();
+                    let journal = topo.journal().snapshot();
+                    let error = match route {
+                        0 => {
+                            boolean_with_context(&mut topo, op, blank, tool, &context).unwrap_err()
+                        }
+                        1 => boolean_with_entity_evolution(&mut topo, op, blank, tool).unwrap_err(),
+                        2 => boolean_regions(&mut topo, op, blank, tool).unwrap_err(),
+                        3 => boolean_journaled_with_operation(&mut topo, op, blank, tool)
+                            .unwrap_err(),
+                        _ => unreachable!(),
+                    };
+                    let trim_refused = matches!(
+                        &error,
+                        remus_operations::OperationsError::Algo(
+                            remus_algo::error::AlgoError::IntersectionFailed(reason),
+                        ) if reason.contains("lacks authoritative parameter range")
+                    );
+                    assert!(
+                        matches!(
+                            error,
+                            remus_operations::OperationsError::ExactOnlyUnattainable
+                        ) || (!split_lateral && trim_refused),
+                        "split={split_lateral}, {op:?}/{route}: {error:?}"
+                    );
+                    assert_eq!(live_counts(&topo), counts);
+                    assert_eq!(topo.allocated_slot_count(), slots);
+                    assert_eq!(topo.mutation_ticks(), ticks);
+                    assert_eq!(topo.journal().snapshot(), journal);
+                }
             }
         }
     }
@@ -1428,8 +1526,11 @@ fn carrier_disjoint_certificate_covers_narrow_nurbs_trim_spans() {
     use remus_operations::copy::copy_solid;
     use remus_topology::edge::EdgeCurve;
 
+    // The complete cylinder with a split wall: it takes the pipe model, so
+    // the boolean consults the carrier-disjoint certificate. (The half
+    // cylinder takes the convex model since #2056 and never reaches it.)
     let mut topo = Topology::new();
-    let a = noncanonical_cylinder(&mut topo, false);
+    let a = noncanonical_cylinder(&mut topo, true);
     let b = copy_solid(&mut topo, a).unwrap();
     shift(&mut topo, b, 0.0, 0.0, 4.0);
     let edge = remus_topology::explorer::solid_edges(&topo, a)
@@ -1439,7 +1540,7 @@ fn carrier_disjoint_certificate_covers_narrow_nurbs_trim_spans() {
             let edge = topo.edge(id).unwrap();
             matches!(edge.curve(), EdgeCurve::Line)
                 && topo.vertex(edge.start()).unwrap().point().z() == 0.0
-                && topo.vertex(edge.end()).unwrap().point().z() == 2.0
+                && topo.vertex(edge.end()).unwrap().point().z() == 1.0
         })
         .unwrap();
     let start = topo
@@ -1456,7 +1557,7 @@ fn carrier_disjoint_certificate_covers_narrow_nurbs_trim_spans() {
         vec![
             start,
             start + delta * 0.002,
-            start + delta * 3.0,
+            start + delta * 6.0,
             start + delta * 0.004,
             start + delta,
         ],
@@ -1641,4 +1742,96 @@ fn canonical_opposite_axis_carriers_keep_exact_identity() {
             assert_eq!(live_counts(&topo), before);
         }
     }
+}
+
+/// A box standing `δ` out of a far cylinder's top cap (review of #2062): the
+/// cylinder `r = 10, h = 20` moved to `x = X`, the box `4 × 4 × (2 + δ)`
+/// from `z = 18`. The containment certificate took the box's top corners,
+/// which the pipe model leaves undecided within its rounding (`5.7e-5` at
+/// `1e9`), as contained: the fuse returned the bare cylinder, the common the
+/// whole box, and the cut of the box refused as fully contained. Each case's
+/// outcome is pinned. The translation is along `x` only, so the results'
+/// heights are exact: the fuse reaches the box's top, the common stops at
+/// the cap, the cut is the slab above it. (At `1e13` the boolean reaches the
+/// EE bucketing overflow of #2065, so the far case is checked at `1e9`.)
+#[test]
+fn box_out_of_a_far_cylinder_cap_is_not_certified_contained() {
+    use remus_operations::measure::solid_bounding_box;
+    use remus_operations::primitives::make_cylinder;
+    let context = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    // `true`: every boolean builds exactly. `false`: every boolean refuses
+    // with `ExactOnlyUnattainable`, which is right 1e9 out: the certificate
+    // no longer stands in for the exact pipeline, and that pipeline cannot
+    // build a step this thin against coordinates that far out.
+    for (x, delta, builds) in [(0.0, 3e-3, true), (1e9, 3e-5, false), (1e9, 3e-3, false)] {
+        let mut topo = Topology::new();
+        let cylinder = make_cylinder(&mut topo, 10.0, 20.0).unwrap();
+        shift(&mut topo, cylinder, x, 0.0, 0.0);
+        let tool = make_box(&mut topo, 4.0, 4.0, 2.0 + delta).unwrap();
+        shift(&mut topo, tool, x - 2.0, -2.0, 18.0);
+        let top = 20.0 + delta;
+        let label = format!("x = {x}, δ = {delta}");
+        for (op, blank, other) in [
+            (BooleanOp::Fuse, cylinder, tool),
+            (BooleanOp::Intersect, cylinder, tool),
+            (BooleanOp::Cut, tool, cylinder),
+        ] {
+            let mut scratch = topo.clone();
+            let outcome = boolean_with_context(&mut scratch, op, blank, other, &context);
+            if !builds {
+                assert!(
+                    matches!(
+                        outcome,
+                        Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+                    ),
+                    "{label}, {op:?}: {outcome:?}"
+                );
+                continue;
+            }
+            let outcome = outcome.unwrap_or_else(|error| panic!("{label}, {op:?}: {error:?}"));
+            assert_eq!(outcome.quality, BooleanQuality::Exact, "{label}, {op:?}");
+            let bbox = solid_bounding_box(&scratch, outcome.solid).unwrap();
+            let (low, high) = (bbox.min.z(), bbox.max.z());
+            let (want_low, want_high) = match op {
+                BooleanOp::Fuse => (0.0, top),
+                BooleanOp::Intersect => (18.0, 20.0),
+                BooleanOp::Cut => (20.0, top),
+            };
+            assert!(
+                (low - want_low).abs() < 1e-9 && (high - want_high).abs() < 1e-9,
+                "{label}, {op:?}: heights {low}..{high}, expected {want_low}..{want_high}"
+            );
+        }
+    }
+}
+
+/// A box standing `10⁻⁶` out of the top face of a box `10` on a side, both
+/// turned `0.4` about `x` and `π/6` about `y` and moved to
+/// `(10¹⁰, 3·10⁹, 0)` (review of #2062): the inner box must not be certified
+/// contained, so cutting it from the outer box is never refused as empty.
+/// (`10⁻⁶` is below a coordinate's spacing there, so the exact pipeline
+/// refuses the cut.) This holds before the distance gate's rounding
+/// allowance too, as the planar outer box reads these corners itself; the
+/// allowance guards the far points it leaves undecided.
+#[test]
+fn tilted_far_box_is_not_certified_contained() {
+    let context = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    let mut topo = Topology::new();
+    let outer = make_box(&mut topo, 10.0, 10.0, 10.0).unwrap();
+    let inner = make_box(&mut topo, 4.0, 4.0, 2.0 + 1e-6).unwrap();
+    shift(&mut topo, inner, 3.0, 3.0, 8.0);
+    let placement = Mat4::translation(1e10, 3e9, 0.0)
+        * Mat4::rotation_y(std::f64::consts::FRAC_PI_6)
+        * Mat4::rotation_x(0.4);
+    for solid in [outer, inner] {
+        transform_solid(&mut topo, solid, &placement).unwrap();
+    }
+    let outcome = boolean_with_context(&mut topo, BooleanOp::Cut, inner, outer, &context);
+    assert!(
+        matches!(
+            outcome,
+            Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+        ),
+        "{outcome:?}"
+    );
 }
