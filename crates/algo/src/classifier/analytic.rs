@@ -129,9 +129,13 @@ impl AnalyticClassifier {
                 z_min,
                 z_max,
             } => {
+                // Decided only clear of the boundary by the tolerance plus
+                // the reading's own rounding (#2056).
+                let band =
+                    tol.linear + pipe_rounding(centroid, *origin, *z_min, *z_max, *radius, 0.0);
                 let diff = centroid - *origin;
                 let axial = diff.dot(*axis);
-                if axial < *z_min - tol.linear || axial > *z_max + tol.linear {
+                if axial < *z_min - band || axial > *z_max + band {
                     return Some(FaceClass::Outside);
                 }
                 let projected = *axis * axial;
@@ -139,12 +143,11 @@ impl AnalyticClassifier {
                 let radial_dist_sq = radial_vec.x() * radial_vec.x()
                     + radial_vec.y() * radial_vec.y()
                     + radial_vec.z() * radial_vec.z();
-                if radial_dist_sq < (radius - tol.linear) * (radius - tol.linear)
-                    && axial > *z_min + tol.linear
-                    && axial < *z_max - tol.linear
+                let inner = (radius - band).max(0.0);
+                if radial_dist_sq < inner * inner && axial > *z_min + band && axial < *z_max - band
                 {
                     Some(FaceClass::Inside)
-                } else if radial_dist_sq > (radius + tol.linear) * (radius + tol.linear) {
+                } else if radial_dist_sq > (radius + band) * (radius + band) {
                     Some(FaceClass::Outside)
                 } else {
                     None
@@ -158,9 +161,27 @@ impl AnalyticClassifier {
                 r_at_z_min,
                 r_at_z_max,
             } => {
+                let dz = z_max - z_min;
+                let slope = if dz.abs() > tol.linear {
+                    (r_at_z_max - r_at_z_min) / dz
+                } else {
+                    0.0
+                };
+                // Decided only clear of the boundary by the tolerance plus
+                // the reading's own rounding, the radius's error included
+                // (#2056).
+                let band = tol.linear
+                    + pipe_rounding(
+                        centroid,
+                        *origin,
+                        *z_min,
+                        *z_max,
+                        r_at_z_min.abs().max(r_at_z_max.abs()),
+                        slope,
+                    );
                 let diff = centroid - *origin;
                 let axial = diff.dot(*axis);
-                if axial < *z_min - tol.linear || axial > *z_max + tol.linear {
+                if axial < *z_min - band || axial > *z_max + band {
                     return Some(FaceClass::Outside);
                 }
                 let projected = *axis * axial;
@@ -168,19 +189,18 @@ impl AnalyticClassifier {
                 let radial_dist_sq = radial_vec.x() * radial_vec.x()
                     + radial_vec.y() * radial_vec.y()
                     + radial_vec.z() * radial_vec.z();
-                let dz = z_max - z_min;
                 let t = if dz.abs() > tol.linear {
                     (axial - z_min) / dz
                 } else {
                     0.5
                 };
                 let expected_r = r_at_z_min + t * (r_at_z_max - r_at_z_min);
-                if radial_dist_sq < (expected_r - tol.linear).max(0.0).powi(2)
-                    && axial > *z_min + tol.linear
-                    && axial < *z_max - tol.linear
+                if radial_dist_sq < (expected_r - band).max(0.0).powi(2)
+                    && axial > *z_min + band
+                    && axial < *z_max - band
                 {
                     Some(FaceClass::Inside)
-                } else if radial_dist_sq > (expected_r + tol.linear) * (expected_r + tol.linear) {
+                } else if radial_dist_sq > (expected_r + band) * (expected_r + band) {
                     Some(FaceClass::Outside)
                 } else {
                     None
@@ -250,9 +270,7 @@ impl AnalyticClassifier {
                 planes,
                 cylinders,
                 cones,
-            } => Some(classify_convex_analytic(
-                centroid, tol, planes, cylinders, cones,
-            )),
+            } => classify_convex_analytic(centroid, tol, planes, cylinders, cones),
             Self::Composite { outer, inner } => {
                 let outer_class = outer.classify(centroid, tol);
                 match outer_class {
@@ -304,9 +322,28 @@ fn classify_convex_analytic(
     planes: &[(Vec3, f64)],
     cylinders: &[(Point3, Vec3, f64, f64, f64)],
     cones: &[(Point3, Vec3, f64, f64, f64, f64)],
-) -> FaceClass {
+) -> Option<FaceClass> {
     let tl = tol.linear;
     let cv = Vec3::new(centroid.x(), centroid.y(), centroid.z());
+    // The reading's own rounding (#2056): each excess is a few correctly
+    // rounded operations on the point and one constraint, so [`ROUNDING`] of
+    // four times the point's and the largest constraint's magnitudes bounds
+    // it. A point decides only clear of the bands by that much: Inside or
+    // Outside past the tolerance plus it, On within the tolerance less it,
+    // undecided between.
+    let norm = |p: Point3| Vec3::new(p.x(), p.y(), p.z()).length();
+    let mut magnitude = 0.0_f64;
+    for &(_, d) in planes {
+        magnitude = magnitude.max(d.abs());
+    }
+    for &(origin, _, radius, z_min, z_max) in cylinders {
+        magnitude = magnitude.max(norm(origin) + radius.abs() + z_min.abs().max(z_max.abs()));
+    }
+    for &(origin, _, z_min, z_max, r_min, r_max) in cones {
+        magnitude = magnitude
+            .max(norm(origin) + r_min.abs().max(r_max.abs()) + z_min.abs().max(z_max.abs()));
+    }
+    let err = 4.0 * ROUNDING * (cv.length() + magnitude);
 
     let mut max_plane_dist = f64::NEG_INFINITY;
     for &(normal, d) in planes {
@@ -319,8 +356,8 @@ fn classify_convex_analytic(
         let diff = centroid - origin;
         let diff_v = Vec3::new(diff.x(), diff.y(), diff.z());
         let axial = diff_v.dot(axis);
-        if axial < z_min - tl || axial > z_max + tl {
-            return FaceClass::Outside;
+        if axial < z_min - tl - err || axial > z_max + tl + err {
+            return Some(FaceClass::Outside);
         }
         let projected = axis * axial;
         let radial_vec = diff_v - projected;
@@ -333,8 +370,8 @@ fn classify_convex_analytic(
         let diff = centroid - origin;
         let diff_v = Vec3::new(diff.x(), diff.y(), diff.z());
         let axial = diff_v.dot(axis);
-        if axial < z_min - tl || axial > z_max + tl {
-            return FaceClass::Outside;
+        if axial < z_min - tl - err || axial > z_max + tl + err {
+            return Some(FaceClass::Outside);
         }
         let expected_r = cone_expected_radius(axial, z_min, z_max, r_min, r_max, tol);
         let projected = axis * axial;
@@ -344,12 +381,14 @@ fn classify_convex_analytic(
     }
 
     let max_excess = max_plane_dist.max(max_cyl_excess).max(max_cone_excess);
-    if max_excess < -tl {
-        FaceClass::Inside
-    } else if max_excess > tl {
-        FaceClass::Outside
+    if max_excess < -tl - err {
+        Some(FaceClass::Inside)
+    } else if max_excess > tl + err {
+        Some(FaceClass::Outside)
+    } else if max_excess.abs() <= tl - err {
+        Some(FaceClass::On)
     } else {
-        FaceClass::On
+        None
     }
 }
 
@@ -723,77 +762,54 @@ fn one_carrier(first: (Point3, Vec3, f64), carriers: &[(Point3, Vec3, f64)]) -> 
 /// rounding of the normalized cross product).
 const CAP_RESIDUE_ULPS: f64 = 24.0;
 
-/// The margin on a cap read off the exact-match path: such a cap is
-/// accepted only when `CAP_MARGIN_ULPS · ε · L · (1 + slope)` stays within
-/// the linear tolerance, `L` the solid's whole extent from the coordinate
-/// origin ([`pipe_model_extent`]). A tilt of at most `27 ε` rises at most
+/// The rounding allowance a pipe model's reading carries,
+/// `CAP_MARGIN_ULPS · ε · L · (1 + slope)` ([`pipe_rounding`]), `L` the
+/// magnitudes of the point and the model from the coordinate origin. A tilt of at most `27 ε` rises at most
 /// `27 ε · L` across the cap, the axis-crossing height `(d − n·o) / (n·a)`
 /// rounds by at most `4 ε · L` (its terms are at most `L` in size), and a
 /// model radius read at that height moves by `slope` times the height's
-/// error: at most `31 ε · L · (1 + slope)` in all, which 128 covers four
-/// times over, so the cap is within the tolerance wherever the solid
-/// reaches. A crude bound, deliberately: tight per-term bounds kept missing
-/// an amplification (#2056).
+/// error: at most `31 ε · L · (1 + slope)` in all. The classifier's own
+/// reading of a point (its offset from the origin, axial and radial parts)
+/// rounds by at most another `8 ε · L · (1 + slope)`. 128 covers their sum
+/// three times over, so the cap is within the tolerance wherever the solid
+/// reaches. It is charged on every reading, exactly aligned caps included. A
+/// crude bound, deliberately: tight per-term bounds kept missing an
+/// amplification (#2056).
 const CAP_MARGIN_ULPS: f64 = 128.0;
 
-/// A generous bound on how far the solid reaches from the coordinate
-/// origin: the farthest outer-wire vertex, plus the model's origin, plus
-/// twice `reach` (the model's radius), so every point of a cap or a rim is
-/// inside it whichever vertex its rim carries.
-fn pipe_model_extent(
-    topo: &Topology,
-    faces: &[remus_topology::face::FaceId],
+/// The rounding allowance of a pipe model's reading of the point `p`: the
+/// [`CAP_MARGIN_ULPS`] bound on the cap's tilt and height and the reading's
+/// own rounding, over the magnitudes involved (the point's and the origin's
+/// distances from the coordinate origin, the slab's farthest end and the
+/// radius), times `1 + slope` for a cone's radius. A point closer to the
+/// boundary than the tolerance plus this is left undecided: far from the
+/// origin the model still decides points clear of its boundary, and never
+/// misreads one near it (a cap `1.7e10` out reads `5e-7` off; re-check of
+/// #2062).
+fn pipe_rounding(
+    p: Point3,
     origin: Point3,
-    reach: f64,
-) -> Option<f64> {
-    let mut farthest = 0.0_f64;
-    for &fid in faces {
-        let face = topo.face(fid).ok()?;
-        for oe in topo.wire(face.outer_wire()).ok()?.edges() {
-            let edge = topo.edge(oe.edge()).ok()?;
-            for vid in [edge.start(), edge.end()] {
-                let p = topo.vertex(vid).ok()?.point();
-                farthest = farthest.max(Vec3::new(p.x(), p.y(), p.z()).length());
-            }
-        }
-    }
-    let origin = Vec3::new(origin.x(), origin.y(), origin.z()).length();
-    Some(farthest + origin + 2.0 * reach.abs())
-}
-
-/// The largest distance of an outer-wire vertex of `faces` from the axis
-/// through `origin`, or `None` when the topology cannot be read.
-fn largest_vertex_radius(
-    topo: &Topology,
-    faces: &[remus_topology::face::FaceId],
-    origin: Point3,
-    axis: Vec3,
-) -> Option<f64> {
-    let mut largest = 0.0_f64;
-    for &fid in faces {
-        let face = topo.face(fid).ok()?;
-        for oe in topo.wire(face.outer_wire()).ok()?.edges() {
-            let edge = topo.edge(oe.edge()).ok()?;
-            for vid in [edge.start(), edge.end()] {
-                let diff = topo.vertex(vid).ok()?.point() - origin;
-                largest = largest.max((diff - axis * diff.dot(axis)).length());
-            }
-        }
-    }
-    Some(largest)
+    z_min: f64,
+    z_max: f64,
+    radius: f64,
+    slope: f64,
+) -> f64 {
+    let norm = |q: Point3| Vec3::new(q.x(), q.y(), q.z()).length();
+    let magnitude = norm(p) + norm(origin) + z_min.abs().max(z_max.abs()) + radius.abs();
+    CAP_MARGIN_ULPS * f64::EPSILON * magnitude * (1.0 + slope.abs())
 }
 
 /// Whether the plane with `normal` is a cap normal to `axis`: its normal
 /// the axis or its opposite exactly, or (for transformed primitives) within
-/// [`CAP_RESIDUE_ULPS`] when the solid's `spread`, its extent times
-/// `1 + slope`, is small enough for [`CAP_MARGIN_ULPS`].
-fn is_axial_cap(normal: Vec3, axis: Vec3, spread: f64, tol: &Tolerance) -> bool {
-    if same_vector(normal, axis) || same_vector(normal, -axis) {
-        return true;
-    }
-    let residue = normal.cross(axis).length() / (normal.length() * axis.length());
-    residue <= CAP_RESIDUE_ULPS * f64::EPSILON
-        && CAP_MARGIN_ULPS * f64::EPSILON * spread <= tol.linear
+/// [`CAP_RESIDUE_ULPS`]. The tilt that leaves, and the rounding of the cap's
+/// height and of every reading, grow with the distance from the coordinate
+/// origin; the model leaves points within that rounding of its boundary
+/// undecided ([`pipe_rounding`]).
+fn is_axial_cap(normal: Vec3, axis: Vec3) -> bool {
+    same_vector(normal, axis)
+        || same_vector(normal, -axis)
+        || normal.cross(axis).length() / (normal.length() * axis.length())
+            <= CAP_RESIDUE_ULPS * f64::EPSILON
 }
 
 /// The carrier a single-carrier pipe model is built on.
@@ -822,11 +838,11 @@ enum PipeCarrier {
 ///
 /// A plane is a cap only when its normal is the axis or its opposite
 /// ([`is_axial_cap`]): any tilt rises across the cap by an amount that grows
-/// with its radius and distance from the origin, and its height read at the
-/// axis then differs from its height off it (#2056). `spread` is the solid's
-/// extent times `1 + slope` ([`pipe_model_extent`]). The height is read
-/// where the plane crosses the axis, `(d − n·origin) / (n·axis)`, so it holds
-/// however far the axis lies from the coordinate origin.
+/// with its radius, and its height read at the axis then differs from its
+/// height off it (#2056). The height is read where the plane crosses the
+/// model's own axis, `(d − n·origin) / (n·axis)`, so it holds however far
+/// the axis lies from the coordinate origin; the model leaves points within
+/// the rounding of that reading undecided ([`pipe_rounding`]).
 ///
 /// Each cap is returned as `(axial position, face)`, sorted by position.
 fn pipe_model_caps(
@@ -834,7 +850,6 @@ fn pipe_model_caps(
     faces: &[remus_topology::face::FaceId],
     origin: Point3,
     axis: Vec3,
-    spread: f64,
     carrier: PipeCarrier,
     tol: &Tolerance,
 ) -> Option<Vec<(f64, remus_topology::face::FaceId)>> {
@@ -844,7 +859,7 @@ fn pipe_model_caps(
         let face = topo.face(fid).ok()?;
         match face.surface() {
             FaceSurface::Plane { normal, d } => {
-                if !is_axial_cap(*normal, axis, spread, tol) {
+                if !is_axial_cap(*normal, axis) {
                     return None;
                 }
                 caps.push(((*d - normal.dot(origin_vec)) / normal.dot(axis), fid));
@@ -945,16 +960,7 @@ fn try_build_cylinder_classifier(
     if !one_carrier((origin, axis, radius), carriers) {
         return None;
     }
-    let spread = pipe_model_extent(topo, faces, origin, radius)?;
-    let caps = pipe_model_caps(
-        topo,
-        faces,
-        origin,
-        axis,
-        spread,
-        PipeCarrier::Cylinder,
-        tol,
-    )?;
+    let caps = pipe_model_caps(topo, faces, origin, axis, PipeCarrier::Cylinder, tol)?;
     let (z_min, z_max) = (caps.first()?.0, caps.last()?.0);
     if z_min < z_max {
         Some(AnalyticClassifier::Cylinder {
@@ -986,12 +992,7 @@ fn try_build_cone_classifier(
     if !one_carrier((apex, axis, half_angle), carriers) {
         return None;
     }
-    // The model's radius per unit height, `1 / tan(half-angle)` (the
-    // half-angle is measured from the radial plane).
-    let slope = half_angle.tan().recip();
-    let rim_reach = largest_vertex_radius(topo, faces, origin, axis)?;
-    let spread = pipe_model_extent(topo, faces, origin, rim_reach)? * (1.0 + slope.abs());
-    let cap_faces = pipe_model_caps(topo, faces, origin, axis, spread, PipeCarrier::Cone, tol)?;
+    let cap_faces = pipe_model_caps(topo, faces, origin, axis, PipeCarrier::Cone, tol)?;
     // The radius is linear in the axial position only on one nappe: caps
     // either side of the apex would read the waist at the apex as the rims'
     // interpolated radius.
@@ -1606,7 +1607,16 @@ fn solid_within_constraints(
     cones: &[(Point3, Vec3, f64, f64, f64, f64)],
     tol: Tolerance,
 ) -> Option<bool> {
-    let slack = 10.0 * tol.linear;
+    // The tolerance itself. The classifier reads Outside only an excess past
+    // the tolerance plus its own rounding ([`classify_convex_analytic`]), so
+    // a point of the solid, whose excess this proves at most the slack,
+    // never reads Outside. A solid whose faces stand farther off a
+    // constraint (two cylinder faces on carriers apart, a wall split by
+    // axial ranges that do not cover it) declines to ray casting instead of
+    // being read through the band (#2063). The slack was `10 · tol.linear`,
+    // carried over from the planar polyhedron's vertex check, and read points
+    // of the solid in that band Outside.
+    let slack = tol.linear;
     let world = Point3::new(0.0, 0.0, 0.0);
     let mut seen = std::collections::BTreeSet::new();
     for &fid in faces {
@@ -2542,17 +2552,197 @@ mod carrier_agreement_tests {
     /// (the steep slope amplifies it); the first fix's bound read the former,
     /// and the frustum model read `(15.0000002, 0, 1.5)`, inside the turned
     /// half, Outside. The frustum model now declines. The convex model then
-    /// takes the solid, its rims within its `10 · tol.linear` containment
-    /// slack of both carriers, and reads the point within that slack the same
-    /// way: tracked separately as #2063.
+    /// took the solid, its rims within its old `10 · tol.linear` containment
+    /// slack of both carriers, and read that point Outside (#2063) and the
+    /// opposite half's `(−14.9999998, 0, 1.5)` too, outside the turned cone's
+    /// constraint but inside the upright half. With the slack at the
+    /// tolerance the convex model declines as well, and the point
+    /// classifier's ray casting reads both Inside.
     #[test]
     fn steep_cone_halves_turned_apart_decline_the_frustum_model() {
         let mut topo = Topology::new();
         let solid = sloped_frustum(&mut topo, 3e-9, 10.0, (1.0, 2.0));
-        assert!(!matches!(
+        let model = try_build_analytic_classifier(&topo, solid);
+        assert!(model.is_none(), "neither the frustum nor the convex model");
+        for x in [15.000_000_2, -14.999_999_8] {
+            assert_eq!(
+                crate::classifier::classify_point(&topo, solid, Point3::new(x, 0.0, 1.5)).unwrap(),
+                FaceClass::Inside,
+                "x = {x}"
+            );
+        }
+    }
+
+    /// A cylinder of radius 2 from `z = 0` to `z = 8·10⁻⁷`, its wall split at
+    /// `z = 4·10⁻⁷` and the upper face's carrier origin `5·10⁻⁸` up its own
+    /// axis (review of #2062). The carriers differ, so the pipe model
+    /// declines; the convex model, whose old slack admitted both walls,
+    /// read each face's axial range as a constraint and so read
+    /// `(0, 0, 2·10⁻⁷)`, below the upper face's range, Outside. With the
+    /// slack at the tolerance it declines and ray casting reads it Inside.
+    #[test]
+    fn split_wall_on_shifted_carriers_declines_the_convex_model() {
+        let mut topo = Topology::new();
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let heights = [0.0, 4e-7, 8e-7];
+        let vertices: Vec<_> = heights
+            .iter()
+            .map(|&h| topo.add_vertex(Vertex::new(Point3::new(2.0, 0.0, h), 1e-9)))
+            .collect();
+        let rims: Vec<_> = heights
+            .iter()
+            .zip(&vertices)
+            .map(|(&h, &v)| {
+                let circle = Circle3D::new_with_ref(
+                    Point3::new(0.0, 0.0, h),
+                    z,
+                    2.0,
+                    Vec3::new(1.0, 0.0, 0.0),
+                )
+                .unwrap();
+                let mut edge = Edge::new(v, v, EdgeCurve::Circle(circle));
+                edge.set_trim(Some((0.0, std::f64::consts::TAU)));
+                topo.add_edge(edge)
+            })
+            .collect();
+        let seams = [
+            topo.add_edge(Edge::new(vertices[0], vertices[1], EdgeCurve::Line)),
+            topo.add_edge(Edge::new(vertices[1], vertices[2], EdgeCurve::Line)),
+        ];
+        let wire = |topo: &mut Topology, edges: &[(remus_topology::edge::EdgeId, bool)]| {
+            topo.add_wire(
+                Wire::new(
+                    edges
+                        .iter()
+                        .map(|&(edge, forward)| OrientedEdge::new(edge, forward))
+                        .collect(),
+                    true,
+                )
+                .unwrap(),
+            )
+        };
+        let mut faces = Vec::new();
+        for (k, origin_z) in [(0, 0.0), (1, 5e-8)] {
+            let w = wire(
+                &mut topo,
+                &[
+                    (rims[k], true),
+                    (seams[k], true),
+                    (rims[k + 1], false),
+                    (seams[k], false),
+                ],
+            );
+            let carrier = CylindricalSurface::new(Point3::new(0.0, 0.0, origin_z), z, 2.0).unwrap();
+            faces.push(topo.add_face(Face::new(w, vec![], FaceSurface::Cylinder(carrier))));
+        }
+        for (k, normal, d) in [(0, -1.0, 0.0), (2, 1.0, 8e-7)] {
+            let w = wire(&mut topo, &[(rims[k], true)]);
+            faces.push(topo.add_face(Face::new(
+                w,
+                vec![],
+                FaceSurface::Plane {
+                    normal: Vec3::new(0.0, 0.0, normal),
+                    d,
+                },
+            )));
+        }
+        let shell = topo.add_shell(Shell::new(faces).unwrap());
+        let solid = topo.add_solid(Solid::new(shell, vec![]));
+        assert!(try_build_analytic_classifier(&topo, solid).is_none());
+        assert_eq!(
+            crate::classifier::classify_point(&topo, solid, Point3::new(0.0, 0.0, 2e-7)).unwrap(),
+            FaceClass::Inside
+        );
+    }
+
+    /// A cylinder of radius 2 about the axis through `(17179869182, 0, 0)`
+    /// along `(1, 0, 1)`, capped exactly normal to it at `−1.5` and `+1`
+    /// times `(1, 0, 1)` (re-check of #2062). The cap is aligned exactly,
+    /// but its height read from world coordinates there rounds to
+    /// `1.4142131805`, `2·10⁻⁷` short, and the model read
+    /// `(17179869183, 0, 0.9999997)`, `2.12·10⁻⁷` inside the cap, Outside.
+    /// The model now leaves points within its readings' rounding of the
+    /// boundary undecided, and still decides points clear of it.
+    #[test]
+    fn far_exactly_aligned_cap_leaves_its_rounding_undecided() {
+        let mut topo = Topology::new();
+        let origin = Point3::new(17_179_869_182.0, 0.0, 0.0);
+        let carrier = CylindricalSurface::new(origin, Vec3::new(1.0, 0.0, 1.0), 2.0).unwrap();
+        let axis = carrier.axis();
+        let step = Vec3::new(1.0, 0.0, 1.0);
+        let up = Vec3::new(0.0, 1.0, 0.0);
+        let centres = [origin + step * -1.5, origin + step];
+        let vertices: Vec<_> = centres
+            .iter()
+            .map(|&c| topo.add_vertex(Vertex::new(c + up * 2.0, 1e-7)))
+            .collect();
+        let rims: Vec<_> = centres
+            .iter()
+            .zip(&vertices)
+            .map(|(&c, &v)| {
+                let circle = Circle3D::new_with_ref(c, axis, 2.0, up).unwrap();
+                let mut edge = Edge::new(v, v, EdgeCurve::Circle(circle));
+                edge.set_trim(Some((0.0, std::f64::consts::TAU)));
+                topo.add_edge(edge)
+            })
+            .collect();
+        let seam = topo.add_edge(Edge::new(vertices[0], vertices[1], EdgeCurve::Line));
+        let wire = |topo: &mut Topology, edges: &[(remus_topology::edge::EdgeId, bool)]| {
+            topo.add_wire(
+                Wire::new(
+                    edges
+                        .iter()
+                        .map(|&(edge, forward)| OrientedEdge::new(edge, forward))
+                        .collect(),
+                    true,
+                )
+                .unwrap(),
+            )
+        };
+        let wall = wire(
+            &mut topo,
+            &[
+                (rims[0], true),
+                (seam, true),
+                (rims[1], false),
+                (seam, false),
+            ],
+        );
+        let mut faces =
+            vec![topo.add_face(Face::new(wall, vec![], FaceSurface::Cylinder(carrier)))];
+        for (k, normal) in [(0, -axis), (1, axis)] {
+            let w = wire(&mut topo, &[(rims[k], true)]);
+            let c = centres[k];
+            let d = normal.dot(Vec3::new(c.x(), c.y(), c.z()));
+            faces.push(topo.add_face(Face::new(w, vec![], FaceSurface::Plane { normal, d })));
+        }
+        let shell = topo.add_shell(Shell::new(faces).unwrap());
+        let solid = topo.add_solid(Solid::new(shell, vec![]));
+        assert!(matches!(
             try_build_analytic_classifier(&topo, solid),
-            Some(AnalyticClassifier::Cone { .. })
+            Some(AnalyticClassifier::Cylinder { .. })
         ));
+        assert_ne!(
+            classify_analytic(
+                &topo,
+                solid,
+                Point3::new(17_179_869_183.0, 0.0, 0.999_999_7)
+            ),
+            Some(FaceClass::Outside)
+        );
+        // Clear of the boundary, far points still decide.
+        assert_eq!(
+            classify_analytic(&topo, solid, origin + step * -0.25),
+            Some(FaceClass::Inside)
+        );
+        assert_eq!(
+            classify_analytic(&topo, solid, origin + step * 2.0),
+            Some(FaceClass::Outside)
+        );
+        assert_eq!(
+            classify_analytic(&topo, solid, origin + up * 3.0),
+            Some(FaceClass::Outside)
+        );
     }
 
     /// The flat cone `r = 10⁶ z` between the cap `z = 10⁻⁷` and the oblique
