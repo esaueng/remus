@@ -399,3 +399,30 @@ fn comments_with_split_delimiters_are_never_read_as_components() {
         }
     }
 }
+
+/// Edition 3 (`'4;1'`) with an ANCHOR section whose URIs a line feed wraps
+/// between `/` and `*`, or between `*` and `/`: the URIs are opaque tokens,
+/// so neither opens or closes a comment, and the DATA section is read.
+#[test]
+fn edition_three_uris_never_open_or_close_comments() {
+    for anchors in [
+        "<reference_photo> = <https://example.org/assets/\n*photo.jpg>;",
+        "<reference_photo> = <https://example.org/assets*\n/photo.jpg>;",
+        "<a> = <https://example.org/x/\n*y>; <b> = <https://example.org/z*\n/w>;",
+        "<a> = <https://example.org/x>; /* a real comment ; ENDSEC; */ <b> = <https://example.org/y>;",
+    ] {
+        for base in [FIXTURE.to_string(), compact_spelling(FIXTURE)] {
+            assert!(base.contains("'2;1'") && base.contains("ENDSEC;\n\nDATA;"));
+            let text = base.replacen("'2;1'", "'4;1'", 1).replacen(
+                "ENDSEC;\n\nDATA;",
+                &format!("ENDSEC;\nANCHOR;\n{anchors}\nENDSEC;\n\nDATA;"),
+                1,
+            );
+            let mut topo = Topology::new();
+            let solids =
+                read_step(&text, &mut topo).unwrap_or_else(|error| panic!("{anchors:?}: {error}"));
+            assert_eq!(solids.len(), 1, "{anchors:?}");
+            assert_eq!(nurbs_edges(&topo, solids[0]).len(), 2, "{anchors:?}");
+        }
+    }
+}

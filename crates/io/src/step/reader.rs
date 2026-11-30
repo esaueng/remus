@@ -1639,6 +1639,10 @@ fn visit_step_statements<'a>(
             i = after;
             continue;
         }
+        if let Some(after) = uri_token_end(bytes, i) {
+            i = after;
+            continue;
+        }
         match bytes[i] {
             b'\'' => {
                 in_string = true;
@@ -1713,6 +1717,35 @@ fn delimiter_end(bytes: &[u8], at: usize, first: u8, second: u8) -> Option<usize
     (bytes[second_at] == second).then_some(second_at + 1)
 }
 
+/// The index just past a Part 21 edition 3 URI or anchor token (`<...>`)
+/// that starts at `at`, or `None` when no such token starts there.
+///
+/// Edition 3 writes anchor names and resource references between angle
+/// brackets, in the ANCHOR and REFERENCE sections and as references in
+/// DATA. Like a string literal, the token is opaque: a `/*`, `*/`, `;`,
+/// `(` or quote inside it is part of the URI, so `<…/<LF>*photo.jpg>` never
+/// opens a comment. Edition 2 has no `<` outside strings and comments.
+///
+/// A `<` opens a token only when a `>` closes it before anything a URI
+/// cannot contain: a space, another `<`, or a `"`. Ignored control
+/// characters (a wrapped line) may sit inside. A stray `<` therefore stops
+/// at the next space and is read as an ordinary character, so it can never
+/// hide content past that point. The lookahead stops at the next `<`, so
+/// each byte is looked at by at most one candidate and scans stay linear.
+fn uri_token_end(bytes: &[u8], at: usize) -> Option<usize> {
+    if bytes.get(at) != Some(&b'<') {
+        return None;
+    }
+    for (offset, &byte) in bytes.get(at + 1..)?.iter().enumerate() {
+        match byte {
+            b'>' => return Some(at + offset + 2),
+            b' ' | b'<' | b'"' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Replace every block comment in a single statement with one space,
 /// preserving string literals (where `/*` is text, not syntax) and the STEP
 /// `''` escape. Newlines are preserved as-is; callers trim. Only used for the
@@ -1748,6 +1781,12 @@ fn normalize_statement_comments(raw: &str) -> Result<String, IoError> {
             in_string = true;
             out.push('\'');
             i += 1;
+            continue;
+        }
+        if let Some(after) = uri_token_end(bytes, i) {
+            // `<` and `>` are ASCII, so both ends are char boundaries.
+            out.push_str(&raw[i..after]);
+            i = after;
             continue;
         }
         if let Some(body) = delimiter_end(bytes, i, b'/', b'*') {
@@ -11086,6 +11125,12 @@ fn complex_leaf_params<'a>(text: &'a str, leaf: &str) -> Option<&'a str> {
             i += 1;
             continue;
         }
+        if let Some(after) = uri_token_end(bytes, i) {
+            // A URI token is opaque, like a string.
+            name = None;
+            i = after;
+            continue;
+        }
         match byte {
             b'\'' => {
                 in_string = true;
@@ -14786,6 +14831,57 @@ mod tests {
                 ImportLimits::default()
             )
             .is_err()
+        );
+    }
+
+    /// Part 21 edition 3 URI and anchor tokens are opaque like strings:
+    /// comment delimiters inside them are URI text. A stray `<` that no `>`
+    /// closes before a space is an ordinary character and hides nothing.
+    #[test]
+    fn uri_tokens_are_opaque_and_stray_angle_brackets_hide_nothing() {
+        assert_eq!(uri_token_end(b"<a/\n*b> x", 0), Some(7));
+        assert_eq!(uri_token_end(b"<a b>", 0), None);
+        assert_eq!(uri_token_end(b"<a<b>", 0), None);
+        assert_eq!(uri_token_end(b"<a", 0), None);
+        assert_eq!(uri_token_end(b"x<a>", 0), None);
+
+        // A URI holding `/<LF>*` and a later one holding `*<LF>/` would
+        // otherwise pair up as one comment and swallow the statement between.
+        let step = "ISO-10303-21;HEADER;ENDSEC;\
+                    ANCHOR;<a>=<https://e.org/x/\n*y>;<b>=<https://e.org/z*\n/w>;ENDSEC;\
+                    DATA;#1=CARTESIAN_POINT('',(1.,2.,3.));\
+                    #2=X(<https://e.org/p*\n/q>);ENDSEC;END-ISO-10303-21;";
+        let entities = parse_step_entities(step, ImportLimits::default()).unwrap();
+        assert_eq!(entities.len(), 2);
+        assert!(
+            entities
+                .get(&2)
+                .unwrap()
+                .attrs
+                .contains("<https://e.org/p*\n/q>")
+        );
+
+        // A URI next to a real comment: the comment still goes, the URI
+        // stays verbatim, and a `<` inside the comment is comment text.
+        let step = "ISO-10303-21;DATA;#3=X(<https://e.org/a;b>/* <c ; ENDSEC; */,1.);\
+                    ENDSEC;END-ISO-10303-21;";
+        let entities = parse_step_entities(step, ImportLimits::default()).unwrap();
+        let attrs = &entities.get(&3).unwrap().attrs;
+        assert!(attrs.contains("<https://e.org/a;b> ,1."), "{attrs}");
+        assert!(!attrs.contains("ENDSEC"), "{attrs}");
+
+        // Stray `<`s in edition 2 positions stop at the next space and do
+        // not hide the statements after them.
+        let step = "ISO-10303-21;DATA;#4=X(1 < 2);#5=X(<oops );#6=X(3);ENDSEC;END-ISO-10303-21;";
+        let entities = parse_step_entities(step, ImportLimits::default()).unwrap();
+        assert_eq!(entities.len(), 3);
+        // ...and inside a string a `<` is string text.
+        let step = "ISO-10303-21;DATA;#7=X('</*',1.);#8=X('*/>');ENDSEC;END-ISO-10303-21;";
+        assert_eq!(
+            parse_step_entities(step, ImportLimits::default())
+                .unwrap()
+                .len(),
+            2
         );
     }
 
