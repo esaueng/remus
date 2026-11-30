@@ -382,3 +382,57 @@ fn the_adjacency_signature_ignores_dimensions() {
     assert_eq!(signature(&base), signature(&moved));
     assert_eq!(signature(&base), signature(&wider));
 }
+
+/// A rectangular plate extruded with a triangular and a pentagonal hole
+/// against one with two square holes (review of #2069): both are 14 faces,
+/// 36 edges and 24 vertices, every side face a four-sided plane, and the
+/// caps differ only in their loops (4, 3, 5 against 4, 4, 4). The signature
+/// tells them apart.
+#[test]
+fn the_adjacency_signature_reads_loop_sizes() {
+    use remus_math::vec::{Point3, Vec3};
+    use remus_operations::extrude::extrude;
+    use remus_topology::builder::{make_planar_face, make_polygon_wire};
+
+    fn plate(holes: &[Vec<[f64; 2]>]) -> (Topology, remus_topology::solid::SolidId) {
+        let mut topo = Topology::new();
+        let corners = [[0.0, 0.0], [20.0, 0.0], [20.0, 10.0], [0.0, 10.0]];
+        let points = |loop_: &[[f64; 2]]| -> Vec<Point3> {
+            loop_.iter().map(|&[x, y]| Point3::new(x, y, 0.0)).collect()
+        };
+        let face = make_planar_face(&mut topo, &points(&corners), 1e-7).unwrap();
+        let mut inner = Vec::new();
+        for hole in holes {
+            // Holes run clockwise.
+            let reversed: Vec<_> = hole.iter().rev().copied().collect();
+            inner.push(make_polygon_wire(&mut topo, &points(&reversed), 1e-7).unwrap());
+        }
+        let outer = topo.face(face).unwrap().outer_wire();
+        topo.set_face_boundary_wires(face, outer, inner).unwrap();
+        let solid = extrude(&mut topo, face, Vec3::new(0.0, 0.0, 1.0), 3.0).unwrap();
+        (topo, solid)
+    }
+    let odd = plate(&[
+        vec![[2.0, 2.0], [6.0, 2.0], [4.0, 6.0]],
+        vec![
+            [12.0, 2.0],
+            [15.0, 2.0],
+            [16.0, 5.0],
+            [13.5, 7.0],
+            [11.0, 5.0],
+        ],
+    ]);
+    let even = plate(&[
+        vec![[2.0, 2.0], [6.0, 2.0], [6.0, 6.0], [2.0, 6.0]],
+        vec![[12.0, 2.0], [16.0, 2.0], [16.0, 6.0], [12.0, 6.0]],
+    ]);
+    let counts = |(topo, solid): &(Topology, remus_topology::solid::SolidId)| {
+        remus_topology::explorer::solid_entity_counts(topo, *solid).unwrap()
+    };
+    assert_eq!(counts(&odd), (14, 36, 24));
+    assert_eq!(counts(&even), (14, 36, 24));
+    assert_ne!(
+        adjacency_signature(&odd.0, odd.1).unwrap(),
+        adjacency_signature(&even.0, even.1).unwrap()
+    );
+}

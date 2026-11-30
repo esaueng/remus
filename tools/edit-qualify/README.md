@@ -158,7 +158,7 @@ Each turns a difference into `inconclusive`, never into `pass`:
   topology by contract. The twin's topology changes when its face, edge or
   vertex counts change, or its face adjacency graph does (compared by an
   isomorphism-invariant Weisfeiler–Lehman signature over surface types,
-  loop counts and edge curve types). Counts alone miss a block corner coming
+  loop sizes and edge curve types). Counts alone miss a block corner coming
   out of the boss wall: the wall trades a seam on one block side for a
   second seam on the other, and the block gains one corner edge for the one
   it hid, with the same counts.

@@ -437,7 +437,7 @@ seam on the other, and the block gains one corner edge for the one it hid:
 the twin's topology changes and the counts do not. The oracle now also
 compares the twin's face adjacency graph (`adjacency_signature` in
 `tools/edit-qualify/src/oracle.rs`: a Weisfeiler–Lehman signature over
-surface types, loop counts and edge curve types, which is
+surface types, loop sizes and edge curve types, which is
 isomorphism-invariant, so a different signature proves a different
 topology). These 11 are correct limits.
 
@@ -464,9 +464,18 @@ stripe, a stripe's end cap (a boundary face of the stripe's cluster lying
 within two blend sizes of one of its sharp vertices), or a seam chamfer.
 Blend recognition does not read plane-to-cylinder seam chamfers, so these
 are recognized geometrically: a plane strip parallel to the wall's axis
-with one axial line edge on the wall and one on a second plane, both within
-half the radius of where that plane meets the wall, along the same stretch
-of the axis. A partial-wall refusal retyped `unproven` may now reach the
+and oblique to a second plane, with one axial line edge on the wall and one
+on that plane along the same stretch of the axis, set back from where the
+plane meets the wall by one distance `d`, along the plane and as an arc of
+length `d` round the wall (chord `2 r sin(d / 2r)`), as the chamfer engine
+cuts it. Review of #2069 found that a looser first version, which asked only
+that both edges lie within half the radius of that line, also read a sharp
+block side as a chamfer where a boss over the block's corner leaves it as a
+narrow strip between the corner and the seam (a 40 × 30 × 12 block, an r4.9
+boss at (4, 3) shrunk to r3.75); the strip meets its neighbour square and
+its setbacks differ, so it is a limit again. Sharp variants pin it: the
+review case, its mirror, another offset and radius, and an oblique sharp
+fill with unequal setbacks. A partial-wall refusal retyped `unproven` may now reach the
 verify-after ladder. No case in the run builds through it.
 
 On sharp bodies both refusals stay `limit`, and the hidden-corner and
@@ -475,7 +484,11 @@ detachment limits in `wall_corners.rs` are unchanged.
 group on the qualifier's shrunk repro bodies (the four `unproven` tests fail
 on main), and two sharp limits (seeds 797 and 793) through the public move
 and resize. `tools/edit-qualify/tests/oracle.rs` pins the oracle's reading
-of seed 797, rung 1.
+of seed 797, rung 1, and a pair the first signature confused (review of
+#2069): plates extruded with a triangular and a pentagonal hole and with two
+square holes, alike in counts and in which faces meet which, whose caps
+differ only in their loops. The signature now starts each face from its
+loop sizes.
 
 | Verdict | Before (main) | After |
 | --- | ---: | ---: |

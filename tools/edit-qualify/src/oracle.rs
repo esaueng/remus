@@ -863,8 +863,9 @@ fn topology_changes(recipe: &Recipe, index: usize) -> Option<bool> {
 /// An isomorphism-invariant signature of a solid's face adjacency graph.
 ///
 /// It is the sorted colour multiset after Weisfeiler–Lehman refinement, from
-/// each face's surface type and loop count, along edges labelled by curve
-/// type (a seam is an edge from a face to itself). Equal topologies give
+/// each face's surface type and loop sizes (the outer loop's edge count, then
+/// the inner loops' in order), along edges labelled by curve type (a seam is
+/// an edge from a face to itself). Equal topologies give
 /// equal signatures; different signatures prove different topologies.
 ///
 /// # Errors
@@ -886,7 +887,15 @@ pub fn adjacency_signature(topo: &Topology, solid: SolidId) -> Result<Vec<u64>, 
         let wires: Vec<_> = std::iter::once(face.outer_wire())
             .chain(face.inner_wires().iter().copied())
             .collect();
-        colours.push(hash(&(face.surface().type_tag(), wires.len())));
+        // The outer loop's size and the inner loops' sizes, sorted: two
+        // plates with holes of three and five sides and of four and four
+        // meet the same faces the same number of times.
+        let mut sizes = Vec::with_capacity(wires.len());
+        for &wire in &wires {
+            sizes.push(topo.wire(wire)?.edges().len());
+        }
+        sizes[1..].sort_unstable();
+        colours.push(hash(&(face.surface().type_tag(), sizes)));
         for wire in wires {
             for oriented in topo.wire(wire)?.edges() {
                 let edge = topo.edge(oriented.edge())?;
