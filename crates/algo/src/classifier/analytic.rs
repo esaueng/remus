@@ -531,6 +531,7 @@ pub fn try_build_analytic_classifier_with_tolerance(
     if has_cylinder
         && has_planar
         && !has_sphere
+        && !has_cone
         && let Some(c) = try_build_cylinder_classifier(topo, shell.faces(), cylinder_info?, &tol)
     {
         return Some(c);
@@ -670,6 +671,63 @@ fn try_build_box_classifier(
     })
 }
 
+/// The axial positions of the caps of a single-carrier pipe model about the
+/// axis through `origin`, or `None` when `faces` are not such a model's
+/// boundary.
+///
+/// The `Cylinder` and `Cone` models are a round carrier clipped to the slab
+/// between two planes normal to its axis, so they hold only for a solid
+/// bounded by faces of the one carrier (`is_carrier`; the caller has checked
+/// they share it) and planes normal to the axis lying at the two ends of the
+/// slab. A cone face on a cylinder (a chamfer), a plane along the axis (a
+/// flat, or a half-round bar's diameter), an oblique cap (read where it
+/// crosses the axis, wrong off it) or a plane between the ends (two pieces on
+/// one carrier) each makes the model read points the solid does not hold;
+/// those solids decline, and dispatch falls through to the proved convex
+/// model or ray casting. With every plane normal to the axis the wall covers
+/// the full turn: a partial wall's straight edges along the carrier could
+/// only be shared with another face of the same carrier.
+///
+/// Each cap is returned as `(axial position, face)`, sorted by position.
+fn pipe_model_caps(
+    topo: &Topology,
+    faces: &[remus_topology::face::FaceId],
+    origin: Point3,
+    axis: Vec3,
+    is_carrier: impl Fn(&FaceSurface) -> bool,
+    tol: &Tolerance,
+) -> Option<Vec<(f64, remus_topology::face::FaceId)>> {
+    let origin_vec = Vec3::new(origin.x(), origin.y(), origin.z());
+    let mut caps = Vec::new();
+    for &fid in faces {
+        let face = topo.face(fid).ok()?;
+        match face.surface() {
+            FaceSurface::Plane { normal, d } => {
+                let dot = normal.dot(axis);
+                let off_axis = 1.0 - dot.abs();
+                if off_axis.is_nan() || off_axis > tol.angular {
+                    return None;
+                }
+                caps.push((*d / dot - axis.dot(origin_vec), fid));
+            }
+            surface if is_carrier(surface) => {}
+            _ => return None,
+        }
+    }
+    caps.compact_sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let (z_min, z_max) = (caps.first()?.0, caps.last()?.0);
+    if !(z_min.is_finite() && z_max.is_finite()) {
+        return None;
+    }
+    if caps
+        .iter()
+        .any(|&(z, _)| (z - z_min).abs() > tol.linear && (z_max - z).abs() > tol.linear)
+    {
+        return None;
+    }
+    Some(caps)
+}
+
 /// Returns true if any outer-wire vertex of `faces` lies radially beyond the
 /// classifier's pipe envelope by more than `tol.linear`. For a constant-radius
 /// cylinder pass `r_lo == r_hi`. Radial distance is measured from the axis
@@ -731,20 +789,18 @@ fn try_build_cylinder_classifier(
         return None;
     }
 
-    let mut z_min = f64::INFINITY;
-    let mut z_max = f64::NEG_INFINITY;
-    for &fid in faces {
-        let face = topo.face(fid).ok()?;
-        if let FaceSurface::Plane { normal, d } = face.surface() {
-            let dot = normal.dot(axis);
-            if dot.abs() > 0.5 {
-                let origin_vec = Vec3::new(origin.x(), origin.y(), origin.z());
-                let z = *d / dot - axis.dot(origin_vec);
-                z_min = z_min.min(z);
-                z_max = z_max.max(z);
-            }
-        }
-    }
+    // Only the carrier and caps normal to its axis at the slab's two ends
+    // (#2056): a chamfer cone, a flat along the axis or an oblique cap is
+    // not modelled.
+    let caps = pipe_model_caps(
+        topo,
+        faces,
+        origin,
+        axis,
+        |surface| matches!(surface, FaceSurface::Cylinder(_)),
+        tol,
+    )?;
+    let (z_min, z_max) = (caps.first()?.0, caps.last()?.0);
     if z_min < z_max {
         Some(AnalyticClassifier::Cylinder {
             origin,
@@ -767,36 +823,43 @@ fn try_build_cone_classifier(
     tol: &Tolerance,
 ) -> Option<AnalyticClassifier> {
     let origin = apex;
-    let origin_vec = Vec3::new(origin.x(), origin.y(), origin.z());
 
-    let mut caps: Vec<(f64, f64)> = Vec::new();
-    for &fid in faces {
-        let face = topo.face(fid).ok()?;
-        if let FaceSurface::Plane { normal, d } = face.surface() {
-            let dot = normal.dot(axis);
-            if dot.abs() > 0.5 {
-                let z = *d / dot - axis.dot(origin_vec);
-                let wire = topo.wire(face.outer_wire()).ok()?;
-                let mut max_r_sq = 0.0_f64;
-                for oe in wire.edges() {
-                    let edge = topo.edge(oe.edge()).ok()?;
-                    for vid in [edge.start(), edge.end()] {
-                        let v = topo.vertex(vid).ok()?;
-                        let diff = v.point() - origin;
-                        let axial_comp = axis * diff.dot(axis);
-                        let radial = diff - axial_comp;
-                        let r_sq = radial.x() * radial.x()
-                            + radial.y() * radial.y()
-                            + radial.z() * radial.z();
-                        max_r_sq = max_r_sq.max(r_sq);
-                    }
-                }
-                caps.push((z, max_r_sq.sqrt()));
-            }
-        }
+    // Only the carrier and caps normal to its axis at the slab's two ends
+    // (#2056): a flat along the axis or an oblique cap is not modelled.
+    let cap_faces = pipe_model_caps(
+        topo,
+        faces,
+        origin,
+        axis,
+        |surface| matches!(surface, FaceSurface::Cone(_)),
+        tol,
+    )?;
+    // The radius is linear in the axial position only on one nappe: caps
+    // either side of the apex would read the waist at the apex as the rims'
+    // interpolated radius.
+    if cap_faces.first()?.0 < -tol.linear && cap_faces.last()?.0 > tol.linear {
+        return None;
     }
 
-    caps.compact_sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut caps: Vec<(f64, f64)> = Vec::with_capacity(cap_faces.len());
+    for &(z, fid) in &cap_faces {
+        let face = topo.face(fid).ok()?;
+        let wire = topo.wire(face.outer_wire()).ok()?;
+        let mut max_r_sq = 0.0_f64;
+        for oe in wire.edges() {
+            let edge = topo.edge(oe.edge()).ok()?;
+            for vid in [edge.start(), edge.end()] {
+                let v = topo.vertex(vid).ok()?;
+                let diff = v.point() - origin;
+                let axial_comp = axis * diff.dot(axis);
+                let radial = diff - axial_comp;
+                let r_sq =
+                    radial.x() * radial.x() + radial.y() * radial.y() + radial.z() * radial.z();
+                max_r_sq = max_r_sq.max(r_sq);
+            }
+        }
+        caps.push((z, max_r_sq.sqrt()));
+    }
 
     let (mut z_min, mut z_max) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut r_at_z_min, mut r_at_z_max) = (0.0, 0.0);
@@ -2434,19 +2497,25 @@ mod oblique_cone_tests {
 
     const SCALES: [f64; 3] = [1e-3, 1.0, 1e3];
 
-    fn root5() -> f64 {
-        5.0_f64.sqrt()
-    }
-
     /// The rim the plane `z − 2x = c` cuts from the cone, as its two halves
     /// between `t = 0` (`(c/2, 0, 2c)`, on the seam) and `t = π`.
     fn rim(topo: &mut Topology, s: f64, c: f64) -> (VertexId, [EdgeId; 2]) {
+        sloped_rim(topo, s, 2.0, c)
+    }
+
+    /// The rim the plane `z − m·x = c` (`0 ≤ m < 4`) cuts from the cone: the
+    /// ellipse between `(c/(4 − m), 0, 4c/(4 − m))` (`t = 0`, on the seam)
+    /// and `(−c/(4 + m), 0, 4c/(4 + m))`, centred at
+    /// `(cm, 0, 16c) / (16 − m²)`, with semi-axes `4c√(1 + m²) / (16 − m²)`
+    /// along `(1, 0, m)` and `c / √(16 − m²)` along `y`.
+    fn sloped_rim(topo: &mut Topology, s: f64, m: f64, c: f64) -> (VertexId, [EdgeId; 2]) {
+        let q = 16.0 - m * m;
         let ellipse = Ellipse3D::new_with_ref(
-            Point3::new(c / 6.0 * s, 0.0, 4.0 * c / 3.0 * s),
-            Vec3::new(-2.0, 0.0, 1.0),
-            c * root5() / 3.0 * s,
-            c / (2.0 * 3.0_f64.sqrt()) * s,
-            Vec3::new(1.0, 0.0, 2.0),
+            Point3::new(c * m / q * s, 0.0, 16.0 * c / q * s),
+            Vec3::new(-m, 0.0, 1.0),
+            4.0 * c * m.hypot(1.0) / q * s,
+            c / q.sqrt() * s,
+            Vec3::new(1.0, 0.0, m),
         )
         .unwrap();
         let top = topo.add_vertex(Vertex::new(ellipse.evaluate(0.0), 1e-7));
@@ -2496,23 +2565,41 @@ mod oblique_cone_tests {
         lower: bool,
         edges: [EdgeId; 2],
     ) -> remus_topology::face::FaceId {
+        sloped_cap(topo, s, 2.0, c, lower, edges)
+    }
+
+    /// The cap on `z − m·x = c`, outward along `−(−m, 0, 1)` when `lower`.
+    fn sloped_cap(
+        topo: &mut Topology,
+        s: f64,
+        m: f64,
+        c: f64,
+        lower: bool,
+        edges: [EdgeId; 2],
+    ) -> remus_topology::face::FaceId {
         let sign = if lower { -1.0 } else { 1.0 };
-        let normal = Vec3::new(-2.0, 0.0, 1.0) * (sign / root5());
+        let norm = m.hypot(1.0);
+        let normal = Vec3::new(-m, 0.0, 1.0) * (sign / norm);
         let outer = wire(topo, &[(edges[0], true), (edges[1], true)]);
         topo.add_face(Face::new(
             outer,
             vec![],
             FaceSurface::Plane {
                 normal,
-                d: sign * c * s / root5(),
+                d: sign * c * s / norm,
             },
         ))
     }
 
     /// Between the planes `z − 2x = 2` and `z − 2x = 4` (the review's solid).
     fn frustum(topo: &mut Topology, s: f64) -> SolidId {
-        let (low_top, low) = rim(topo, s, 2.0);
-        let (high_top, high) = rim(topo, s, 4.0);
+        sloped_frustum(topo, s, 2.0)
+    }
+
+    /// Between the planes `z − m·x = 2` and `z − m·x = 4`.
+    fn sloped_frustum(topo: &mut Topology, s: f64, m: f64) -> SolidId {
+        let (low_top, low) = sloped_rim(topo, s, m, 2.0);
+        let (high_top, high) = sloped_rim(topo, s, m, 4.0);
         let seam = topo.add_edge(Edge::new(low_top, high_top, EdgeCurve::Line));
         let side = wire(
             topo,
@@ -2526,8 +2613,8 @@ mod oblique_cone_tests {
             ],
         );
         let side = topo.add_face(Face::new(side, vec![], cone_surface()));
-        let bottom = cap(topo, s, 2.0, true, low);
-        let top = cap(topo, s, 4.0, false, high);
+        let bottom = sloped_cap(topo, s, m, 2.0, true, low);
+        let top = sloped_cap(topo, s, m, 4.0, false, high);
         let shell = topo.add_shell(Shell::new(vec![side, bottom, top]).unwrap());
         topo.add_solid(Solid::new(shell, vec![]))
     }
@@ -2594,6 +2681,115 @@ mod oblique_cone_tests {
                     ([0.0, 0.0, 5.0], FaceClass::Outside),
                 ],
                 "frustum",
+            );
+        }
+    }
+
+    /// Between the shallower planes `z − x/2 = 2` and `z − x/2 = 4`
+    /// (`|n·z| ≈ 0.89`), which the frustum model once read as caps normal to
+    /// the axis at `z = 2` and `z = 4`, with rim radii from their vertices
+    /// (#2056). It then read `(0.8, 0, 3)`, outside the cone (radius 0.75),
+    /// and `(−0.6, 0, 3.8)`, above the top cap, Inside, and `(1, 0, 4.2)`,
+    /// inside the cone below the top cap (`z = 4.5` there), Outside. The
+    /// convex model must take the solid.
+    #[test]
+    fn frustum_between_shallow_oblique_planes() {
+        for s in SCALES {
+            let mut topo = Topology::new();
+            let solid = sloped_frustum(&mut topo, s, 0.5);
+            check(
+                &topo,
+                solid,
+                s,
+                &[
+                    ([0.8, 0.0, 3.0], FaceClass::Outside),
+                    ([0.7, 0.0, 3.0], FaceClass::Inside),
+                    ([-0.6, 0.0, 3.8], FaceClass::Outside),
+                    ([-0.6, 0.0, 3.0], FaceClass::Inside),
+                    ([1.0, 0.0, 4.2], FaceClass::Inside),
+                    ([1.0, 0.0, 4.6], FaceClass::Outside),
+                    ([0.0, 0.0, 1.9], FaceClass::Outside),
+                ],
+                "shallow frustum",
+            );
+        }
+    }
+
+    /// A half frustum of the cone between `z = 4` and `z = 8` (radii 1 and
+    /// 2), kept on `x ≤ 0` by the plane `x = 0` through its axis: rims are
+    /// half circles from `(0, r, z)` round `−x` to `(0, −r, z)`, the flat is
+    /// bounded by two generators and the caps' diameters.
+    fn half_frustum(topo: &mut Topology, s: f64) -> SolidId {
+        use remus_math::curves::Circle3D;
+        let point = |topo: &mut Topology, x: f64, y: f64, z: f64| {
+            topo.add_vertex(Vertex::new(Point3::new(x * s, y * s, z * s), 1e-7))
+        };
+        let (a, b) = (point(topo, 0.0, -1.0, 4.0), point(topo, 0.0, 1.0, 4.0));
+        let (c, d) = (point(topo, 0.0, -2.0, 8.0), point(topo, 0.0, 2.0, 8.0));
+        let arc = |topo: &mut Topology, from, to, z: f64, r: f64| {
+            let circle = Circle3D::new_with_ref(
+                Point3::new(0.0, 0.0, z * s),
+                Vec3::new(0.0, 0.0, 1.0),
+                r * s,
+                Vec3::new(0.0, 1.0, 0.0),
+            )
+            .unwrap();
+            let mut edge = Edge::new(from, to, EdgeCurve::Circle(circle));
+            edge.set_trim(Some((0.0, std::f64::consts::PI)));
+            topo.add_edge(edge)
+        };
+        let low = arc(topo, b, a, 4.0, 1.0);
+        let high = arc(topo, d, c, 8.0, 2.0);
+        let line =
+            |topo: &mut Topology, from, to| topo.add_edge(Edge::new(from, to, EdgeCurve::Line));
+        let (ac, bd) = (line(topo, a, c), line(topo, b, d));
+        let (ab, cd) = (line(topo, a, b), line(topo, c, d));
+        let side = wire(topo, &[(low, true), (ac, true), (high, false), (bd, false)]);
+        let side = topo.add_face(Face::new(side, vec![], cone_surface()));
+        let flat = wire(topo, &[(ab, true), (bd, true), (cd, false), (ac, false)]);
+        let plane = |normal: Vec3, d: f64| FaceSurface::Plane { normal, d };
+        let flat = topo.add_face(Face::new(
+            flat,
+            vec![],
+            plane(Vec3::new(1.0, 0.0, 0.0), 0.0),
+        ));
+        let bottom = wire(topo, &[(low, true), (ab, true)]);
+        let bottom = topo.add_face(Face::new(
+            bottom,
+            vec![],
+            plane(Vec3::new(0.0, 0.0, -1.0), -4.0 * s),
+        ));
+        let top = wire(topo, &[(high, true), (cd, true)]);
+        let top = topo.add_face(Face::new(
+            top,
+            vec![],
+            plane(Vec3::new(0.0, 0.0, 1.0), 8.0 * s),
+        ));
+        let shell = topo.add_shell(Shell::new(vec![side, flat, bottom, top]).unwrap());
+        topo.add_solid(Solid::new(shell, vec![]))
+    }
+
+    /// The frustum model, an untrimmed frustum between the caps normal to its
+    /// axis, once took the half frustum (every vertex lies on its rims) and
+    /// read its missing half Inside (#2056). The convex model must take it.
+    #[test]
+    fn half_frustum_through_its_axis() {
+        for s in SCALES {
+            let mut topo = Topology::new();
+            let solid = half_frustum(&mut topo, s);
+            check(
+                &topo,
+                solid,
+                s,
+                &[
+                    ([0.3, 0.0, 6.0], FaceClass::Outside),
+                    ([0.2, 1.2, 7.0], FaceClass::Outside),
+                    ([-0.3, 0.0, 6.0], FaceClass::Inside),
+                    ([-1.4, 0.0, 6.0], FaceClass::Inside),
+                    ([-1.6, 0.0, 6.0], FaceClass::Outside),
+                    ([-0.5, 0.0, 8.5], FaceClass::Outside),
+                ],
+                "half frustum",
             );
         }
     }
