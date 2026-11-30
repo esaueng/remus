@@ -9,7 +9,8 @@ use std::time::Instant;
 use remus_edit_qualify::build::{apply_blend, build_twin, construct};
 use remus_edit_qualify::ledger::{Baseline, SeedRange, aggregate, gate};
 use remus_edit_qualify::oracle::{
-    Allowances, CaseRow, MESH_DEFLECTION_REL, Verdict, compare_solids, evaluate,
+    Allowances, CaseRow, MESH_DEFLECTION_REL, Verdict, adjacency_signature, compare_solids,
+    evaluate,
 };
 use remus_edit_qualify::recipe::{
     BLOCK_BOSS, Block, BlockFace, Boss, Edit, Feature, Params, Recipe, Target, generate,
@@ -319,4 +320,65 @@ fn a_sliver_face_with_every_corner_on_the_other_body_is_not_passed() {
             "{comparison:?}"
         );
     }
+}
+
+/// A block corner hidden in the boss wall that comes out of it rearranges
+/// the faces with unchanged counts: moving the block's `x_min` face in by
+/// 4.5 trades the wall's seam on `y_max` for a second seam on `x_min`, and
+/// the corner edge it covered for one it uncovers (seed 797, rung 1). The
+/// kernel's typed limit is correct; counts alone read it as mislabelled.
+#[test]
+fn a_hidden_corner_coming_out_of_the_wall_changes_the_twin_topology() {
+    let recipe = generate(797, 1);
+    assert_eq!(
+        recipe.edit,
+        Edit::MoveFace {
+            face: BlockFace::XMin,
+            distance: -4.5
+        }
+    );
+    let row = evaluate(&recipe, Some(797), Some(1));
+    assert_eq!(row.verdict, Verdict::Limit, "{row:?}");
+    assert_eq!(
+        row.reason.as_deref(),
+        Some("twin_topology_changes"),
+        "{row:?}"
+    );
+    assert_eq!(row.topology_change, Some(true), "{row:?}");
+
+    // The counts are equal across the step; only the adjacency differs.
+    let counts = |upto: usize| {
+        let mut topo = Topology::new();
+        let (params, blends) = recipe.twin_state(upto);
+        let solid = build_twin(&mut topo, &params, &blends).unwrap();
+        (
+            remus_topology::explorer::solid_entity_counts(&topo, solid).unwrap(),
+            adjacency_signature(&topo, solid).unwrap(),
+        )
+    };
+    let (before, after) = (counts(0), counts(1));
+    assert_eq!(before.0, after.0);
+    assert_ne!(before.1, after.1);
+}
+
+/// The signature does not see placement: the same part moved off the
+/// origin, or built with other dimensions of the same topology, reads the
+/// same.
+#[test]
+fn the_adjacency_signature_ignores_dimensions() {
+    let signature = |recipe: &Recipe| {
+        let mut topo = Topology::new();
+        let (params, blends) = recipe.twin_state(0);
+        let solid = build_twin(&mut topo, &params, &blends).unwrap();
+        adjacency_signature(&topo, solid).unwrap()
+    };
+    let base = recipe(Edit::BossRadius { value: 7.0 }, Vec::new());
+    let mut moved = base.clone();
+    moved.block.min = [5.0, -3.0];
+    moved.boss.center = [5.0, -3.0];
+    let mut wider = base.clone();
+    wider.block.size = [44.0, 31.0, 12.0];
+    wider.boss.radius = 8.5;
+    assert_eq!(signature(&base), signature(&moved));
+    assert_eq!(signature(&base), signature(&wider));
 }

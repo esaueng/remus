@@ -68,7 +68,7 @@ direct-edit operation and lives on its own arena.
 | --- | --- |
 | `pass` | The edit builds and matches the twin |
 | `gap` | The twin builds and the edit refuses |
-| `mislabelled_limit` | The edit refuses typed `limit`, the twin builds and its topology census does not change across the step |
+| `mislabelled_limit` | The edit refuses typed `limit`, the twin builds and its topology does not change across the step (same face, edge and vertex counts and the same face adjacency graph) |
 | `limit` | The edit refuses and the twin proves the result impossible (a block or boss with no extent, a boss detached from or touching the block, each within 1e-9; a blend's typed limit), or the refusal is typed `limit` and the twin's topology does change. A thin but positive block is not impossible: the twin builds it, or the case is `inconclusive` |
 | `wrong` | The edit builds a body that fails validation, differs from a verified twin, or exists where the parameters provably admit no single solid. P0 |
 | `inconclusive` | The twin failed or did not verify, the case timed out, a comparison was undecided, or an allowance applied |
@@ -154,8 +154,14 @@ Each turns a difference into `inconclusive`, never into `pass`:
   boss whole (the twin's reading of the recipe). Both are defensible, so no
   difference is decisive.
 - **Topology-changing limits.** A refusal typed `limit` is a correct limit
-  when the twin's face/edge/vertex counts change across the step: these edits
-  preserve topology by contract.
+  when the twin's topology changes across the step: these edits preserve
+  topology by contract. The twin's topology changes when its face, edge or
+  vertex counts change, or its face adjacency graph does (compared by an
+  isomorphism-invariant Weisfeiler–Lehman signature over surface types,
+  loop counts and edge curve types). Counts alone miss a block corner coming
+  out of the boss wall: the wall trades a seam on one block side for a
+  second seam on the other, and the block gains one corner edge for the one
+  it hid, with the same counts.
 
 ## Shrinking and repros
 
