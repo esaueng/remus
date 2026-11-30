@@ -475,7 +475,24 @@ narrow strip between the corner and the seam (a 40 × 30 × 12 block, an r4.9
 boss at (4, 3) shrunk to r3.75); the strip meets its neighbour square and
 its setbacks differ, so it is a limit again. Sharp variants pin it: the
 review case, its mirror, another offset and radius, and an oblique sharp
-fill with unequal setbacks. A partial-wall refusal retyped `unproven` may now reach the
+fill with unequal setbacks. The setbacks are compared relative to the
+part's scale (the larger of the radius and the axis's distance from the
+origin), so a part reads the same at any size.
+
+Geometry alone cannot tell a seam chamfer from a side sketched in its exact
+shape (the re-check of #2069: a block whose outline runs 0.5 short of the
+seam and out to a point 0.5 of arc round the wall). So the journal decides
+first, as it does for rim chamfers (#1957): a face a `fillet`, `chamfer` or
+`resize_blend` entry made is a blend; a face an `extrude`, `revolve`,
+boolean or `split` entry made, with no blend entry anywhere in its lineage
+since, is not, and its lost side plane stays a `limit`. The shape decides
+only when the record does not: on an imported or unjournaled body, or when
+a blend touched the face's lineage without making it (the chamfer engine
+records a seam chamfer's plane as modified from the block side it
+replaces). The qualifier builds without the journal, and its repro arenas
+carry none, so every case in the ledger and every repro-body test takes the
+shape path; the sketched-side test and the operations unit tests take the
+history path. A partial-wall refusal retyped `unproven` may now reach the
 verify-after ladder. No case in the run builds through it.
 
 On sharp bodies both refusals stay `limit`, and the hidden-corner and

@@ -622,6 +622,12 @@ fn cylinder_wall_setbacks(
     Ok(d_cap.zip(d_wall))
 }
 
+/// The kind of the journal entry that made `face` (see [`journal_origin`]),
+/// when the journal holds that record.
+pub fn journal_origin_kind(topo: &Topology, face: FaceId) -> Option<String> {
+    journal_origin(topo, face).map(|origin| origin.kind)
+}
+
 /// Where the journal says a face came from.
 struct Origin {
     /// Kind of the entry that made the face.

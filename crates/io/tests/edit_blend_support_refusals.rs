@@ -12,6 +12,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use remus_algo::bop::BooleanOp;
 use remus_io::arena_io::deserialize_solid;
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
@@ -19,6 +20,7 @@ use remus_operations::blend_cluster::BlendClusterError;
 use remus_operations::compound_ops::fuse_solids;
 use remus_operations::extrude::extrude;
 use remus_operations::heal::unify_faces_checked;
+use remus_operations::journal_ops::{boolean_journaled, chamfer_journaled, extrude_journaled};
 use remus_operations::primitives::{make_box, make_cylinder};
 use remus_operations::push_pull::{move_faces, resize_cylindrical_face};
 use remus_operations::transform::transform_solid;
@@ -273,4 +275,151 @@ fn a_resize_leaving_an_oblique_sharp_side_is_still_a_limit() {
     let face = wall(&topo, solid, radius);
     let error = resize_cylindrical_face(&mut topo, solid, face, 2.3).expect_err("refuses");
     assert_topology_change(&error, "limit", SIDE_PLANE_LOST);
+}
+
+/// A block sketched with a side shaped exactly like a seam chamfer (review
+/// of #2069): its outline runs along `y = 0` to P, 0.5 short of where an r3
+/// boss at (4, −2) leaves that side, then out to T, just past the point Q
+/// 0.5 of arc round the wall, and back to the axis. The side P–T has the
+/// chamfer's two equal setbacks. All of it is scaled by `scale`.
+///
+/// Built through the journal (`journaled`), the side's record says an
+/// extrusion made it; built without (as an imported body is), there is no
+/// record. The boss is made first, so no unjournaled edit falls between the
+/// journaled ones.
+fn sketched_chamfer_side(
+    scale: f64,
+    arc_setback: f64,
+    journaled: bool,
+) -> (Topology, SolidId, FaceId, f64) {
+    let (cx, cy, radius) = (4.0_f64, -2.0_f64, 3.0_f64);
+    let at = |x: f64, y: f64| Point3::new(x * scale, y * scale, 0.0);
+    let left = cx - radius.mul_add(radius, -(cy * cy)).sqrt();
+    let short = left - 0.5;
+    // Clockwise round the wall from (left, 0), into the block.
+    let angle = (0.0 - cy).atan2(left - cx) - arc_setback / radius;
+    let q = (
+        radius.mul_add(angle.cos(), cx),
+        radius.mul_add(angle.sin(), cy),
+    );
+    let t = (0.01f64.mul_add(q.0 - short, q.0), 1.01 * q.1);
+    let outline = [
+        at(0.0, 0.0),
+        at(short, 0.0),
+        at(t.0, t.1),
+        at(cx, t.1),
+        at(cx, 0.0),
+        at(40.0, 0.0),
+        at(40.0, 30.0),
+        at(0.0, 30.0),
+    ];
+    let mut topo = Topology::new();
+    let boss = make_cylinder(&mut topo, radius * scale, 11.0 * scale).unwrap();
+    transform_solid(
+        &mut topo,
+        boss,
+        &Mat4::translation(cx * scale, cy * scale, 0.0),
+    )
+    .unwrap();
+    let profile = make_planar_face(&mut topo, &outline, 1e-7 * scale.min(1.0)).unwrap();
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let solid = if journaled {
+        let block = extrude_journaled(&mut topo, profile, up, 11.0 * scale)
+            .unwrap()
+            .solid;
+        boolean_journaled(&mut topo, BooleanOp::Fuse, block, boss)
+            .unwrap()
+            .solid
+    } else {
+        let block = extrude(&mut topo, profile, up, 11.0 * scale).unwrap();
+        fuse_solids(&mut topo, &[block, boss]).unwrap()
+    };
+    // Join the wall the fuse split, as the qualifier builds its parts; the
+    // sketched side is not merged and keeps its record.
+    unify_faces_checked(&mut topo, solid).unwrap();
+    let face = wall(&topo, solid, radius * scale);
+    (topo, solid, face, radius * scale)
+}
+
+/// The sketched side on record as an extrusion's is no blend: the wall
+/// leaving its plane (2.87 from the axis) at r2.3 is a limit. Fails while
+/// a side shaped like a chamfer is read as one whatever its history.
+#[test]
+fn a_resize_leaving_a_sketched_chamfer_shaped_side_is_a_limit() {
+    let (mut topo, solid, face, radius) = sketched_chamfer_side(1.0, 0.5, true);
+    let error =
+        resize_cylindrical_face(&mut topo, solid, face, radius * 2.3 / 3.0).expect_err("refuses");
+    assert_topology_change(&error, "limit", SIDE_PLANE_LOST);
+}
+
+/// The same geometry with no history: a chamfer and a sketched side of
+/// that shape cannot be told apart, so impossibility is not proven.
+#[test]
+fn a_resize_leaving_a_chamfer_shaped_side_without_history_is_unproven() {
+    let (mut topo, solid, face, radius) = sketched_chamfer_side(1.0, 0.5, false);
+    let error =
+        resize_cylindrical_face(&mut topo, solid, face, radius * 2.3 / 3.0).expect_err("refuses");
+    assert_topology_change(&error, "unproven", SIDE_PLANE_LOST);
+}
+
+/// Setbacks 1e-8 of the radius apart are unequal at any scale: the side,
+/// without history, is no chamfer at full size and at a hundredth of it.
+#[test]
+fn unequal_setbacks_read_the_same_at_every_scale() {
+    for scale in [1.0, 0.01] {
+        let (mut topo, solid, face, radius) = sketched_chamfer_side(scale, 0.500_000_05, false);
+        let error = resize_cylindrical_face(&mut topo, solid, face, radius * 2.3 / 3.0)
+            .expect_err("refuses");
+        assert_topology_change(&error, "limit", SIDE_PLANE_LOST);
+    }
+}
+
+/// Equal setbacks read as a chamfer at full size and at a hundredth of it.
+#[test]
+fn equal_setbacks_read_the_same_at_every_scale() {
+    for scale in [1.0, 0.01] {
+        let (mut topo, solid, face, radius) = sketched_chamfer_side(scale, 0.5, false);
+        let error = resize_cylindrical_face(&mut topo, solid, face, radius * 2.3 / 3.0)
+            .expect_err("refuses");
+        assert_topology_change(&error, "unproven", SIDE_PLANE_LOST);
+    }
+}
+
+/// The generator's seed 860 part (a 64 × 62 × 23 block, an r8 boss 32 tall
+/// at (3, 60)) built without the journal, its seams chamfered 2 through
+/// it, the wall shrunk to r7. The chamfer records the plane the wall leaves
+/// as modified from the block side it replaced, whose own origin is not on
+/// record, so the record does not decide and the plane's shape does: a
+/// seam chamfer, `unproven`.
+#[test]
+fn a_resize_leaving_a_seam_chamfer_on_an_unrecorded_body_is_unproven() {
+    let (mut topo, solid) = block_boss([0.0, 0.0], [64.0, 62.0, 23.0], [3.0, 60.0], 8.0, 32.0);
+    let mut seams = Vec::new();
+    for face in solid_faces(&topo, solid).unwrap() {
+        let data = topo.face(face).unwrap();
+        if !matches!(data.surface(), FaceSurface::Cylinder(_)) {
+            continue;
+        }
+        for oriented in topo.wire(data.outer_wire()).unwrap().edges() {
+            let edge = topo.edge(oriented.edge()).unwrap();
+            let (start, end) = (
+                topo.vertex(edge.start()).unwrap().point(),
+                topo.vertex(edge.end()).unwrap().point(),
+            );
+            // The seams with the block's sides end on the block's top.
+            if matches!(edge.curve(), EdgeCurve::Line)
+                && (start.z().max(end.z()) - 23.0).abs() < 1e-9
+            {
+                seams.push(oriented.edge());
+            }
+        }
+    }
+    assert!(!seams.is_empty(), "boss seams");
+    let solid = chamfer_journaled(&mut topo, solid, &seams, 2.0, 2.0)
+        .unwrap()
+        .result
+        .solid;
+    let face = wall(&topo, solid, 8.0);
+    let error = resize_cylindrical_face(&mut topo, solid, face, 7.0).expect_err("refuses");
+    assert_topology_change(&error, "unproven", SIDE_PLANE_LOST);
 }

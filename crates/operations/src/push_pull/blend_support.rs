@@ -15,6 +15,16 @@
 //! topology. The kernel cannot build that here, and it has not proved that
 //! no result exists, so the refusal is `unproven`, not `limit`. The reason
 //! text and code are unchanged.
+//!
+//! Whether a face is a blend is read from the journal first, as for a rim
+//! chamfer (#1957), since geometry cannot tell a chamfer from a side
+//! sketched in its exact shape: a face a blend entry made is a blend, and
+//! one a construction that never makes blends made (an extrusion, a
+//! revolve, a boolean or split of those), with no blend entry in its
+//! lineage since, is not. Only when the record does not decide (an imported
+//! or unjournaled body, or a lineage a blend touched without making the
+//! face) does the face's shape decide, and then a face shaped like a blend
+//! counts, since impossibility cannot be proven there.
 
 use remus_math::vec::{Point3, Vec3};
 use remus_offset::{OffsetError, RefusalKind};
@@ -22,6 +32,7 @@ use remus_topology::Topology;
 use remus_topology::adjacency::AdjacencyIndex;
 use remus_topology::edge::EdgeCurve;
 use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::journal::{EntityEvent, EntityKey};
 use remus_topology::solid::SolidId;
 
 use crate::OperationsError;
@@ -80,8 +91,12 @@ pub(super) fn unproven_when_blend_support(
     }
 }
 
-/// Whether `face` is a blend: a recognized band or chamfer stripe, the end
-/// cap a recognized stripe was closed with, or a seam chamfer between a
+/// Whether `face` is a blend. Its journal record decides when it has one:
+/// made by a blend entry, it is; made by a construction that never makes
+/// blends, with no blend entry anywhere in its lineage since, it is not.
+/// Otherwise (an imported or unjournaled body, or a lineage a blend
+/// touched) it is a blend when shaped like one: a recognized band or chamfer stripe, the
+/// end cap a recognized stripe was closed with, or a seam chamfer between a
 /// plane and a cylinder (which recognition does not read).
 fn is_blend_support(
     topo: &Topology,
@@ -89,6 +104,18 @@ fn is_blend_support(
     adjacency: &AdjacencyIndex,
     face: FaceId,
 ) -> bool {
+    // History first, as for a rim chamfer (#1957): geometry cannot tell a
+    // chamfer from a side sketched in its shape.
+    match history(topo, face) {
+        History::Blend => return true,
+        History::Shaped => return false,
+        History::Unknown => {}
+    }
+    // No record, a lineage a blend touched without making the face (a
+    // chamfer records its plane as modified from the side it replaces), or a
+    // record from an entry that may rebuild blends (a direct edit through a
+    // blend group) or carries no construction (an import): impossibility
+    // cannot be proven, so a face shaped like a blend counts.
     if recognize_blend_cluster(topo, solid, face).is_ok_and(|cluster| cluster.seed_is_member) {
         return true;
     }
@@ -167,7 +194,82 @@ fn is_stripe_end_cap(
     })
 }
 
-/// Relative agreement of a seam chamfer's two setbacks.
+/// What a face's journal record says about it.
+enum History {
+    /// A blend entry made it.
+    Blend,
+    /// A construction that never makes blends made it, and no blend entry
+    /// touched it since.
+    Shaped,
+    /// No record decides.
+    Unknown,
+}
+
+/// How many journal links a face's lineage may be followed through.
+const MAX_LINEAGE_STEPS: usize = 4096;
+
+/// The record of `face`: the entry that made it (followed back through the
+/// entries that modified or preserved it, with no barrier after it), and
+/// every entry along that lineage.
+fn history(topo: &Topology, face: FaceId) -> History {
+    let Some(origin) = crate::resize_blend::rim_chamfer::journal_origin_kind(topo, face) else {
+        return History::Unknown;
+    };
+    if BLEND_ENTRIES.contains(&origin.as_str()) {
+        return History::Blend;
+    }
+    if !SHAPING_ENTRIES.contains(&origin.as_str()) {
+        return History::Unknown;
+    }
+    let journal = topo.journal();
+    let Some(mut ordinal) = journal.ordinal_of(EntityKey::face(face.index())) else {
+        return History::Unknown;
+    };
+    for _ in 0..MAX_LINEAGE_STEPS {
+        let events = journal.events_for(ordinal);
+        let touched_by_blend = events.iter().any(|(op, _)| {
+            journal
+                .entries()
+                .iter()
+                .find(|entry| entry.op() == *op)
+                .is_some_and(|entry| BLEND_ENTRIES.contains(&entry.kind()))
+        });
+        if touched_by_blend {
+            return History::Unknown;
+        }
+        let earlier = events.iter().find_map(|(_, event)| match event {
+            EntityEvent::Preserved { from } | EntityEvent::Modified { from }
+                if *from != ordinal =>
+            {
+                Some(*from)
+            }
+            _ => None,
+        });
+        match earlier {
+            Some(from) => ordinal = from,
+            None => return History::Shaped,
+        }
+    }
+    History::Unknown
+}
+
+/// Journal entries whose new faces are blends.
+const BLEND_ENTRIES: &[&str] = &["fillet", "chamfer", "resize_blend"];
+/// Journal entries whose new faces are never blends: sketched or primitive
+/// construction and booleans of it (a boolean's pieces of a blend trace back
+/// through it to the blend).
+const SHAPING_ENTRIES: &[&str] = &[
+    "extrude",
+    "revolve",
+    "boolean_fuse",
+    "boolean_cut",
+    "boolean_intersect",
+    "split",
+];
+
+/// Agreement of a seam chamfer's two setbacks, relative to the part's scale
+/// (the larger of the radius and the axis origin's distance from the world
+/// origin), so the reading does not change when the part is scaled.
 const SETBACK_TOLERANCE: f64 = 1e-9;
 /// How far from square or parallel to the plane it cuts off a seam chamfer's
 /// plane must be, as a cosine.
@@ -290,9 +392,135 @@ fn is_seam_chamfer(topo: &Topology, adjacency: &AdjacencyIndex, face: FaceId) ->
                 // plane and its setback along the wall (an arc) are one
                 // distance, so the wall contact is that arc's chord.
                 let chord = 2.0 * radius * (on_plane / (2.0 * radius)).sin();
-                let equal = (on_wall - chord).abs() <= SETBACK_TOLERANCE * radius.max(1.0);
+                let scale = radius.max((origin - Point3::new(0.0, 0.0, 0.0)).length());
+                let equal = (on_wall - chord).abs() <= SETBACK_TOLERANCE * scale;
                 on_plane > 0.0 && on_plane <= 0.5 * radius && on_wall <= 0.5 * radius && equal
             })
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use crate::journal_ops::{boolean_journaled, chamfer_journaled, extrude_journaled};
+    use remus_algo::bop::BooleanOp;
+    use remus_math::mat::Mat4;
+    use remus_topology::builder::make_planar_face;
+    use remus_topology::explorer::solid_faces;
+
+    /// A 64 × 62 × 23 block extruded through the journal, one top edge
+    /// chamfered 2 through the journal.
+    fn journaled_box_chamfer() -> (Topology, SolidId) {
+        let mut topo = Topology::new();
+        let outline = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(64.0, 0.0, 0.0),
+            Point3::new(64.0, 62.0, 0.0),
+            Point3::new(0.0, 62.0, 0.0),
+        ];
+        let profile = make_planar_face(&mut topo, &outline, 1e-7).unwrap();
+        let solid = extrude_journaled(&mut topo, profile, Vec3::new(0.0, 0.0, 1.0), 23.0)
+            .unwrap()
+            .solid;
+        // The top edge along y = 0.
+        let edge = remus_topology::explorer::solid_edges(&topo, solid)
+            .unwrap()
+            .into_iter()
+            .find(|&edge| {
+                let data = topo.edge(edge).unwrap();
+                [data.start(), data.end()].into_iter().all(|vertex| {
+                    let point = topo.vertex(vertex).unwrap().point();
+                    point.y().abs() < 1e-9 && (point.z() - 23.0).abs() < 1e-9
+                })
+            })
+            .expect("top edge");
+        let solid = chamfer_journaled(&mut topo, solid, &[edge], 2.0, 2.0)
+            .unwrap()
+            .result
+            .solid;
+        (topo, solid)
+    }
+
+    /// A chamfer's plane is a blend by its record. A seam chamfer records
+    /// its plane as modified from the block side it replaces, so that
+    /// lineage runs back to the extrusion: a lineage a chamfer touched never
+    /// reads as shaped by it (the box side it trimmed stands for that case).
+    #[test]
+    fn a_journaled_chamfer_traced_to_an_extrusion_is_a_blend() {
+        let (topo, solid) = journaled_box_chamfer();
+        let adjacency = AdjacencyIndex::build(&topo, solid).unwrap();
+        let mut chamfers = 0;
+        for face in solid_faces(&topo, solid).unwrap() {
+            let FaceSurface::Plane { normal, .. } = topo.face(face).unwrap().surface() else {
+                continue;
+            };
+            let unit = normal.normalize().unwrap();
+            // Block sides and caps are axis-aligned; the chamfers are not.
+            if [unit.x(), unit.y(), unit.z()]
+                .iter()
+                .any(|component| (component.abs() - 1.0).abs() < 1e-9)
+            {
+                continue;
+            }
+            chamfers += 1;
+            assert!(
+                !matches!(history(&topo, face), History::Shaped),
+                "face {} read as shaped",
+                face.index()
+            );
+            assert!(
+                is_blend_support(&topo, solid, &adjacency, face),
+                "face {}",
+                face.index()
+            );
+        }
+        assert!(chamfers > 0, "no chamfer plane");
+        // The `y = 0` side: made by the extrusion, modified by the chamfer
+        // (as a seam chamfer's own plane is recorded). Its record does not
+        // decide.
+        let side = solid_faces(&topo, solid)
+            .unwrap()
+            .into_iter()
+            .find(|&face| {
+                matches!(topo.face(face).unwrap().surface(),
+                    FaceSurface::Plane { normal, d } if normal.y().abs() > 0.5 && d.abs() < 1e-9)
+            })
+            .expect("y = 0 side");
+        assert!(matches!(history(&topo, side), History::Unknown));
+    }
+
+    /// A block side made by the extrusion and only carried by the fuse is
+    /// shaped by it: its history decides it is no blend.
+    #[test]
+    fn an_extruded_side_no_blend_touched_is_shaped() {
+        let mut topo = Topology::new();
+        let boss = crate::primitives::make_cylinder(&mut topo, 8.0, 32.0).unwrap();
+        crate::transform::transform_solid(&mut topo, boss, &Mat4::translation(3.0, 60.0, 0.0))
+            .unwrap();
+        let outline = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(64.0, 0.0, 0.0),
+            Point3::new(64.0, 62.0, 0.0),
+            Point3::new(0.0, 62.0, 0.0),
+        ];
+        let profile = make_planar_face(&mut topo, &outline, 1e-7).unwrap();
+        let block = extrude_journaled(&mut topo, profile, Vec3::new(0.0, 0.0, 1.0), 23.0)
+            .unwrap()
+            .solid;
+        let solid = boolean_journaled(&mut topo, BooleanOp::Fuse, block, boss)
+            .unwrap()
+            .solid;
+        let side = solid_faces(&topo, solid)
+            .unwrap()
+            .into_iter()
+            .find(|&face| {
+                matches!(topo.face(face).unwrap().surface(),
+                    FaceSurface::Plane { normal, d } if normal.x() > 0.5 && (*d - 64.0).abs() < 1e-9)
+            })
+            .expect("x = 64 side");
+        assert!(matches!(history(&topo, side), History::Shaped));
+    }
 }

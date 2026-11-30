@@ -11,7 +11,7 @@ mod cap_chamfer;
 mod planar_travel;
 mod radial_resize;
 mod riding_chamfer;
-mod rim_chamfer;
+pub(crate) mod rim_chamfer;
 pub(crate) use radial_resize::resize_cylindrical_strip;
 mod axial_rim_join;
 mod sphere_seam;
