@@ -63,6 +63,13 @@ use super::plane_frame::PlaneFrame;
 use super::split_types::{OrientedPCurveEdge, SectionEdge, SplitSubFace, SurfaceInfo};
 use super::wire_builder::{build_wire_loops, build_wire_loops_dcel, build_wire_loops_with_winding};
 
+thread_local! {
+    /// Set while [`split_face_2d`] retries a planar face whose established
+    /// partition failed: the DCEL trace may then replace a greedy result
+    /// with a spur or slit for any number of sections, not only one.
+    static DCEL_ON_SPURS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Quantized 3D endpoint pair key for loop-geometry equality tests.
 type QKey3 = ((i64, i64, i64), (i64, i64, i64));
 type IntegratedHoleEdges = (Vec<OrientedPCurveEdge>, Vec<usize>);
@@ -5703,6 +5710,26 @@ fn loops_have_out_and_back(loops: &[Vec<OrientedPCurveEdge>], tol: f64) -> bool 
     false
 }
 
+/// Whether a loop is a straight section run out and back on itself and
+/// nothing else: two line pcurves, each the other reversed. It encloses no
+/// area; [`loops_have_out_and_back`] reads only loops of three or more
+/// edges, and the walker leaves this one when the section continues a
+/// boundary edge straight on at both ends, where its turn rule ranks a
+/// straight continuation last (a chord across a planar face joining two
+/// corners of its outline, each where a straight boundary edge meets an arc).
+fn loops_have_line_slit(loops: &[Vec<OrientedPCurveEdge>], tol: f64) -> bool {
+    loops.iter().any(|lp| {
+        let [a, b] = lp.as_slice() else {
+            return false;
+        };
+        matches!(a.pcurve, remus_math::curves2d::Curve2D::Line(_))
+            && matches!(b.pcurve, remus_math::curves2d::Curve2D::Line(_))
+            && (a.start_uv - a.end_uv).length() > tol
+            && (a.start_uv - b.end_uv).length() < tol
+            && (a.end_uv - b.start_uv).length() < tol
+    })
+}
+
 /// Split a face by its section edges, producing sub-faces.
 ///
 /// If there are no section edges, returns a single sub-face covering
@@ -5740,8 +5767,19 @@ pub fn split_face_2d(
     info: Option<&SurfaceInfo>,
     edge_images: &DetHashMap<remus_topology::edge::EdgeId, Vec<remus_topology::edge::EdgeId>>,
     context: &OperationContext,
-    split_registry: Option<&mut remus_math::det_hash::DetHashMap<usize, Vec<Point3>>>,
+    mut split_registry: Option<&mut remus_math::det_hash::DetHashMap<usize, Vec<Point3>>>,
 ) -> Result<Vec<SplitSubFace>, AlgoError> {
+    // Kept to retry a planar face whose established partition fails (see
+    // [`retry_planar_partition`]): the split registry as it stood before.
+    let registry_before = if !sections.is_empty()
+        && topo
+            .face(face_id)
+            .is_ok_and(|face| matches!(face.surface(), FaceSurface::Plane { .. }))
+    {
+        split_registry.as_deref().cloned()
+    } else {
+        None
+    };
     let mut parts = split_face_2d_established(
         topo,
         face_id,
@@ -5752,7 +5790,7 @@ pub fn split_face_2d(
         info,
         edge_images,
         context,
-        split_registry,
+        split_registry.as_deref_mut(),
     )?;
     // A rim touching its face's outline is part of that outline, whichever
     // emitter wrote it as a hole.
@@ -5807,6 +5845,23 @@ pub fn split_face_2d(
     log::debug!(
         "split_face_2d: face {face_id:?} established partition fails (spur={spur}, left_out={left_out})"
     );
+    if matches!(surface, FaceSurface::Plane { .. })
+        && let Some(retry) = retry_planar_partition(
+            topo,
+            face_id,
+            sections,
+            registry_before,
+            rank,
+            tol,
+            frame,
+            info,
+            edge_images,
+            context,
+            split_registry,
+        )
+    {
+        return Ok(retry);
+    }
     let rescued = if let FaceSurface::Plane { .. } = &surface {
         plane_chart::split_plane_face_by_chart(topo, face_id, sections, rank, tol.linear)
     } else {
@@ -5900,6 +5955,90 @@ fn wire_edge_samples(e: &OrientedPCurveEdge, n: usize) -> Vec<Point3> {
                 .evaluate_with_endpoints(from + (to - from) * f, ns, ne)
         })
         .collect()
+}
+
+/// Retry the established split of a planar face whose first result failed
+/// [`established_partition_holds`], with the DCEL trace allowed to replace a
+/// greedy result that left a spur or a line slit whatever the number of
+/// sections (the established path admits it for one section only). The retry
+/// starts from the split registry as it stood before the first attempt
+/// (`before`), and its result is kept only when it is a partition. When it is
+/// not, the registry is left as the first attempt left it and `None` is
+/// returned, so the caller goes on exactly as before.
+#[allow(clippy::too_many_arguments)]
+fn retry_planar_partition(
+    topo: &Topology,
+    face_id: FaceId,
+    sections: &[SectionEdge],
+    before: Option<DetHashMap<usize, Vec<Point3>>>,
+    rank: Rank,
+    tol: &remus_math::tolerance::Tolerance,
+    frame: Option<&PlaneFrame>,
+    info: Option<&SurfaceInfo>,
+    edge_images: &DetHashMap<remus_topology::edge::EdgeId, Vec<remus_topology::edge::EdgeId>>,
+    context: &OperationContext,
+    mut split_registry: Option<&mut DetHashMap<usize, Vec<Point3>>>,
+) -> Option<Vec<SplitSubFace>> {
+    let after = split_registry.as_deref().cloned();
+    if let (Some(registry), Some(before)) = (split_registry.as_deref_mut(), before) {
+        *registry = before;
+    }
+    DCEL_ON_SPURS.set(true);
+    let parts = split_face_2d_established(
+        topo,
+        face_id,
+        sections,
+        rank,
+        tol,
+        frame,
+        info,
+        edge_images,
+        context,
+        split_registry.as_deref_mut(),
+    );
+    DCEL_ON_SPURS.set(false);
+    // A retry that errs is a retry that failed: the caller's first result
+    // stands, as it did before the retry existed.
+    if let Ok(mut parts) = parts {
+        outline_touch::join_touching_rims(topo, face_id, &mut parts, sections, tol.linear);
+        if established_partition_holds(topo, face_id, sections, &parts, tol.linear) {
+            log::debug!("split_face_2d: face {face_id:?} partitioned by the DCEL trace on retry");
+            return Some(parts);
+        }
+    }
+    if let (Some(registry), Some(after)) = (split_registry, after) {
+        *registry = after;
+    }
+    None
+}
+
+/// Whether `parts`, an established split of the planar face `face_id` by
+/// `sections`, is a partition of it: no out-and-back spur, no dividing
+/// section left out, and the parts tile the face (the checks
+/// [`split_face_2d`] puts its first result to).
+fn established_partition_holds(
+    topo: &Topology,
+    face_id: FaceId,
+    sections: &[SectionEdge],
+    parts: &[SplitSubFace],
+    tol: f64,
+) -> bool {
+    if subfaces_have_out_and_back(parts, tol) {
+        return false;
+    }
+    let dividing: Vec<&SectionEdge> = sections
+        .iter()
+        .filter(|s| {
+            !section_clear_of_face(topo, face_id, s, tol)
+                && !section_on_face_boundary(topo, face_id, s, tol)
+        })
+        .collect();
+    if dividing.is_empty() {
+        return parts.is_empty();
+    }
+    !parts.is_empty()
+        && !sections_left_out(dividing.iter().copied(), parts, tol)
+        && partition_tiles_face(topo, face_id, parts)
 }
 
 /// A wire of some sub-face traverses one edge both ways.
@@ -9105,21 +9244,32 @@ fn split_face_2d_impl(
         && !v_periodic
         && original_inner_wires.is_empty()
         && all_edges.len() > n_boundary_edges
-        && sections.len() < 2
-        && loops_have_out_and_back(&loops, tol.linear)
+        && (sections.len() < 2 || DCEL_ON_SPURS.get())
+        && (loops_have_out_and_back(&loops, tol.linear) || loops_have_line_slit(&loops, tol.linear))
     {
+        // Loops are sampled through the plane frame: stored pcurves fold on
+        // reversed boundary arcs. Only loops that enclose area are regions,
+        // so a spur the walker left as a loop of its own (a line slit) does
+        // not count against the trace.
+        let area_of =
+            |lp: &[OrientedPCurveEdge]| signed_area_2d(&sample_wire_loop_uv_via_frame(lp, frame));
         let boundary = &all_edges[..n_boundary_edges];
         let dcel = build_wire_loops_dcel(&all_edges, tol.linear, false, false);
         let min_area = tol.linear * tol.linear;
-        let boundary_area = signed_area_2d(&sample_wire_loop_uv(boundary));
+        let regions = loops
+            .iter()
+            .filter(|lp| area_of(lp).abs() > min_area)
+            .count();
+        let boundary_area = area_of(boundary);
         let wound_like_boundary = dcel.iter().all(|lp| {
-            let area = signed_area_2d(&sample_wire_loop_uv(lp));
+            let area = area_of(lp);
             area.abs() > min_area && (area > 0.0) == (boundary_area > 0.0)
         });
         if boundary_area.abs() > min_area
-            && dcel.len() > loops.len()
+            && dcel.len() > regions
             && wound_like_boundary
             && !loops_have_out_and_back(&dcel, tol.linear)
+            && !loops_have_line_slit(&dcel, tol.linear)
             && !loops_orphan_boundary_edges(&dcel, boundary, tol.linear)
             && !wire_loops_duplicate_cover(&dcel, tol.linear)
             && !wire_loops_have_degenerate_area(&dcel, tol.linear)

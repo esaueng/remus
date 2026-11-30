@@ -57,6 +57,11 @@ fn refuse<T>(reason: &str) -> Result<T, Disagreement> {
     Err(Disagreement(format!("witness: {reason}")))
 }
 
+/// The witness step that failed, named in the decline (diagnostics only).
+fn step(name: &'static str) -> impl Fn(crate::OperationsError) -> Disagreement {
+    move |error| Disagreement(format!("witness {name}: {error}"))
+}
+
 /// Build the witness of resizing the outward partial wall `face` of `solid`
 /// to `new_radius`, on a private arena.
 pub(super) fn partial_wall_witness(
@@ -94,12 +99,12 @@ pub(super) fn partial_wall_witness(
         over.mul_add(2.0, height),
     )?;
     if let Some((hidden, _)) = hidden {
-        boss = boolean(&mut scratch, BooleanOp::Cut, boss, hidden)?;
+        boss = boolean(&mut scratch, BooleanOp::Cut, boss, hidden).map_err(step("cutter"))?;
     }
-    let stripped = boolean(&mut scratch, BooleanOp::Cut, copied, boss)?;
+    let stripped = boolean(&mut scratch, BooleanOp::Cut, copied, boss).map_err(step("strip"))?;
     let wall = place_cylinder(&mut scratch, base, axis, x_axis, new_radius, height)?;
-    let result = boolean(&mut scratch, BooleanOp::Fuse, stripped, wall)?;
-    crate::heal::unify_faces_checked(&mut scratch, result)?;
+    let result = boolean(&mut scratch, BooleanOp::Fuse, stripped, wall).map_err(step("fuse"))?;
+    crate::heal::unify_faces_checked(&mut scratch, result).map_err(step("unify"))?;
     Ok((scratch, result))
 }
 
