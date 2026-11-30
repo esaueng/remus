@@ -5443,6 +5443,16 @@ fn certified_containment(
                 && a.max(b) + axial_radius <= outer_hi + tol.linear
         };
     }
+    // The outer solid's farthest vertex from the coordinate origin, for the
+    // distance query's rounding allowance below.
+    let outer_reach = remus_topology::explorer::solid_vertices(topo, outer)
+        .ok()
+        .and_then(|vertices| {
+            vertices.iter().try_fold(0.0_f64, |reach, &vid| {
+                let p = topo.vertex(vid).ok()?.point();
+                Some(reach.max(p.x().hypot(p.y()).hypot(p.z())))
+            })
+        });
     containment_hull(topo, inner).is_some_and(|points| {
         points.iter().all(|&point| {
             point.x().is_finite()
@@ -5456,13 +5466,22 @@ fn certified_containment(
                     // is wider than the tolerance (5.7e-5 at 1e9, 0.57 at
                     // 1e13). A non-strict certificate takes such a point only
                     // when an independent distance query puts it within the
-                    // tolerance of the outer solid's boundary; a projection
-                    // that misses the nearest point overstates the distance,
-                    // so that errs toward refusing (#2056).
+                    // tolerance of the outer solid's boundary, less the
+                    // query's own rounding (a tilted plane's `n·p − d` alone
+                    // carries about `ε |p|`), taken as `16 ε` of the point's
+                    // and the outer solid's magnitudes; when that allowance
+                    // reaches the tolerance the point is refused. A projection
+                    // that misses the nearest point only overstates the
+                    // distance, which also refuses (#2056).
                     None => {
+                        let magnitude = point.x().hypot(point.y()).hypot(point.z());
+                        let allowance = outer_reach.map_or(f64::INFINITY, |reach| {
+                            16.0 * f64::EPSILON * (magnitude + reach)
+                        });
                         !strict
+                            && allowance < tol.linear
                             && remus_check::distance::point_to_solid(topo, point, outer)
-                                .is_ok_and(|hit| hit.distance <= tol.linear)
+                                .is_ok_and(|hit| hit.distance <= tol.linear - allowance)
                     }
                     Some(_) => false,
                 }

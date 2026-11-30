@@ -1749,28 +1749,27 @@ fn canonical_opposite_axis_carriers_keep_exact_identity() {
 /// from `z = 18`. The containment certificate took the box's top corners,
 /// which the pipe model leaves undecided within its rounding (`5.7e-5` at
 /// `1e9`), as contained: the fuse returned the bare cylinder, the common the
-/// whole box, and the cut of the box refused as fully contained. Each
-/// boolean must now give the right solid or refuse. The translation is
-/// along `x` only, so the results' heights are exact: the fuse reaches the
-/// box's top, the common stops at the cap, the cut is the slab above it.
-/// (At `1e13` the boolean then reaches the EE bucketing overflow of #2065,
-/// so the far case is checked at `1e9`.)
+/// whole box, and the cut of the box refused as fully contained. Each case's
+/// outcome is pinned. The translation is along `x` only, so the results'
+/// heights are exact: the fuse reaches the box's top, the common stops at
+/// the cap, the cut is the slab above it. (At `1e13` the boolean reaches the
+/// EE bucketing overflow of #2065, so the far case is checked at `1e9`.)
 #[test]
 fn box_out_of_a_far_cylinder_cap_is_not_certified_contained() {
     use remus_operations::measure::solid_bounding_box;
     use remus_operations::primitives::make_cylinder;
     let context = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
-    for (x, delta) in [(1e9, 3e-5), (1e9, 3e-3)] {
+    // `true`: every boolean builds exactly. `false`: every boolean refuses
+    // with `ExactOnlyUnattainable`, which is right 1e9 out: the certificate
+    // no longer stands in for the exact pipeline, and that pipeline cannot
+    // build a step this thin against coordinates that far out.
+    for (x, delta, builds) in [(0.0, 3e-3, true), (1e9, 3e-5, false), (1e9, 3e-3, false)] {
         let mut topo = Topology::new();
         let cylinder = make_cylinder(&mut topo, 10.0, 20.0).unwrap();
         shift(&mut topo, cylinder, x, 0.0, 0.0);
         let tool = make_box(&mut topo, 4.0, 4.0, 2.0 + delta).unwrap();
         shift(&mut topo, tool, x - 2.0, -2.0, 18.0);
         let top = 20.0 + delta;
-        let heights = |topo: &Topology, solid| {
-            let bbox = solid_bounding_box(topo, solid).unwrap();
-            (bbox.min.z(), bbox.max.z())
-        };
         let label = format!("x = {x}, δ = {delta}");
         for (op, blank, other) in [
             (BooleanOp::Fuse, cylinder, tool),
@@ -1778,24 +1777,61 @@ fn box_out_of_a_far_cylinder_cap_is_not_certified_contained() {
             (BooleanOp::Cut, tool, cylinder),
         ] {
             let mut scratch = topo.clone();
-            match boolean_with_context(&mut scratch, op, blank, other, &context) {
-                Ok(outcome) => {
-                    let (low, high) = heights(&scratch, outcome.solid);
-                    let (want_low, want_high) = match op {
-                        BooleanOp::Fuse => (0.0, top),
-                        BooleanOp::Intersect => (18.0, 20.0),
-                        BooleanOp::Cut => (20.0, top),
-                    };
-                    assert!(
-                        (low - want_low).abs() < 1e-6 && (high - want_high).abs() < 1e-6,
-                        "{label}, {op:?}: heights {low}..{high}, expected {want_low}..{want_high}"
-                    );
-                }
-                Err(remus_operations::OperationsError::EmptyResult { reason }) => {
-                    panic!("{label}, {op:?}: refused as empty ({reason}), but it is not")
-                }
-                Err(_) => {}
+            let outcome = boolean_with_context(&mut scratch, op, blank, other, &context);
+            if !builds {
+                assert!(
+                    matches!(
+                        outcome,
+                        Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+                    ),
+                    "{label}, {op:?}: {outcome:?}"
+                );
+                continue;
             }
+            let outcome = outcome.unwrap_or_else(|error| panic!("{label}, {op:?}: {error:?}"));
+            assert_eq!(outcome.quality, BooleanQuality::Exact, "{label}, {op:?}");
+            let bbox = solid_bounding_box(&scratch, outcome.solid).unwrap();
+            let (low, high) = (bbox.min.z(), bbox.max.z());
+            let (want_low, want_high) = match op {
+                BooleanOp::Fuse => (0.0, top),
+                BooleanOp::Intersect => (18.0, 20.0),
+                BooleanOp::Cut => (20.0, top),
+            };
+            assert!(
+                (low - want_low).abs() < 1e-9 && (high - want_high).abs() < 1e-9,
+                "{label}, {op:?}: heights {low}..{high}, expected {want_low}..{want_high}"
+            );
         }
     }
+}
+
+/// A box standing `10⁻⁶` out of the top face of a box `10` on a side, both
+/// turned `0.4` about `x` and `π/6` about `y` and moved to
+/// `(10¹⁰, 3·10⁹, 0)` (review of #2062): the inner box must not be certified
+/// contained, so cutting it from the outer box is never refused as empty.
+/// (`10⁻⁶` is below a coordinate's spacing there, so the exact pipeline
+/// refuses the cut.) This holds before the distance gate's rounding
+/// allowance too, as the planar outer box reads these corners itself; the
+/// allowance guards the far points it leaves undecided.
+#[test]
+fn tilted_far_box_is_not_certified_contained() {
+    let context = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    let mut topo = Topology::new();
+    let outer = make_box(&mut topo, 10.0, 10.0, 10.0).unwrap();
+    let inner = make_box(&mut topo, 4.0, 4.0, 2.0 + 1e-6).unwrap();
+    shift(&mut topo, inner, 3.0, 3.0, 8.0);
+    let placement = Mat4::translation(1e10, 3e9, 0.0)
+        * Mat4::rotation_y(std::f64::consts::FRAC_PI_6)
+        * Mat4::rotation_x(0.4);
+    for solid in [outer, inner] {
+        transform_solid(&mut topo, solid, &placement).unwrap();
+    }
+    let outcome = boolean_with_context(&mut topo, BooleanOp::Cut, inner, outer, &context);
+    assert!(
+        matches!(
+            outcome,
+            Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+        ),
+        "{outcome:?}"
+    );
 }
