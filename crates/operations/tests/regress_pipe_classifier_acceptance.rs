@@ -257,6 +257,46 @@ fn cylinder_under_a_shallow_oblique_cap() {
     }
 }
 
+/// A cylinder of radius 2 and height 20 under the cap `z = 10 + 10⁻⁶ x`,
+/// tilted too little for `1 − |n·z|` (`5e-13`) to fail an angular
+/// tolerance, but rising `2·10⁻⁶` across the cap: the pipe model read it at
+/// `z = 10` and so read `(1.5, 0, 10.00000075)`, below the cap, Outside and
+/// `(−1.5, 0, 9.99999925)`, above it, Inside (review of #2062). Its rise
+/// grows with the radius, so it is checked at scales 1 and above (at
+/// `1e-3` it is below the linear tolerance).
+#[test]
+fn cylinder_under_a_barely_tilted_cap() {
+    for s in [1.0, 10.0, 1e3] {
+        for offset in OFFSETS {
+            let mut topo = Topology::new();
+            let cylinder = make_cylinder(&mut topo, 2.0 * s, 20.0 * s).unwrap();
+            let solid = split(
+                &mut topo,
+                cylinder,
+                Point3::new(0.0, 0.0, 10.0 * s),
+                Vec3::new(-1e-6, 0.0, 1.0),
+            )
+            .unwrap()
+            .negative;
+            translate(&mut topo, solid, offset.map(|c| c * s));
+            let name = check(
+                &topo,
+                solid,
+                s,
+                offset,
+                &[
+                    ([1.5, 0.0, 10.000_000_75], IN),
+                    ([-1.5, 0.0, 9.999_999_25], OUT),
+                    ([0.0, 0.0, 5.0], IN),
+                    ([0.0, 0.0, 10.5], OUT),
+                ],
+                "barely tilted cap",
+            );
+            assert_ne!(name, "cylinder", "scale {s}: the pipe model was built");
+        }
+    }
+}
+
 /// Plain capped cylinders and frustums, upright and tilted, at three scales
 /// and off the origin, still take their pipe models.
 #[test]

@@ -1217,15 +1217,15 @@ fn separated_noncanonical_coaxial_cylinders_preserve_exact_material_in_both_orde
 /// `2π`) on one axis, the second `offset` higher, against its closed form:
 /// the fuse spans `2 + offset`, the cut `min(offset, 2)` and the common
 /// `2 − offset`. A gap no wider than the tolerance may be closed (the fuse
-/// then spans the gap too) or refused with the arena untouched.
+/// then spans the gap too) or refused; returns whether it was refused, so
+/// the caller checks the refusal left the arena untouched.
 fn half_cylinder_outcome(
     topo: &Topology,
     op: BooleanOp,
     offset: f64,
     linear: f64,
     outcome: Result<remus_operations::boolean::BooleanOutcome, remus_operations::OperationsError>,
-    before: [usize; 6],
-) {
+) -> bool {
     let section = 2.0 * std::f64::consts::PI;
     let overlap = (2.0 - offset).max(0.0);
     let expected = section
@@ -1250,13 +1250,14 @@ fn half_cylinder_outcome(
                         .is_valid()
                 );
             }
+            false
         }
         Err(remus_operations::OperationsError::ExactOnlyUnattainable) => {
             assert!(
                 gap > 0.0 && gap <= linear,
                 "{op:?} at offset {offset} refused"
             );
-            assert_eq!(live_counts(topo), before);
+            true
         }
         Err(error) => panic!("{op:?} at offset {offset}: {error:?}"),
     }
@@ -1296,21 +1297,23 @@ fn noncanonical_carrier_overlap_touch_and_nonclear_gaps_still_refuse_atomically(
                     let cache = topo.cache_identity();
                     let journal = topo.journal().snapshot();
                     let outcome = boolean_with_context(&mut topo, op, blank, tool, &context);
-                    if !split_lateral {
+                    if split_lateral {
+                        assert!(
+                            matches!(outcome, Err(OperationsError::ExactOnlyUnattainable)),
+                            "split={split_lateral}, offset={offset}, tol={linear}, {op:?}"
+                        );
+                    } else if !half_cylinder_outcome(&topo, op, offset, linear, outcome) {
                         // The half cylinder takes the convex model (#2056),
                         // not the pipe model the carrier guard refuses, and
                         // the GFA builds it exactly: a fuse, cut or common
                         // of two half cylinders of section 2π along one
                         // axis, `offset` apart. A gap below the tolerance
-                        // is closed or refused, never a wrong result.
-                        half_cylinder_outcome(&topo, op, offset, linear, outcome, before);
+                        // is closed or refused, never a wrong result; a
+                        // refusal is checked atomic below, as for the
+                        // split wall.
                         continue;
                     }
-                    assert!(
-                        matches!(outcome, Err(OperationsError::ExactOnlyUnattainable)),
-                        "split={split_lateral}, offset={offset}, tol={linear}, {op:?}"
-                    );
-                    if linear == Tolerance::new().linear {
+                    if split_lateral && linear == Tolerance::new().linear {
                         assert!(matches!(
                             boolean_with_entity_evolution(&mut topo, op, blank, tool),
                             Err(OperationsError::ExactOnlyUnattainable)
