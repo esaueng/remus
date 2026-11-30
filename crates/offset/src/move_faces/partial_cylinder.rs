@@ -443,7 +443,7 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
                     },
                     Some(neighbor),
                     None,
-                    "resized partial wall no longer cuts its side plane",
+                    crate::error::SIDE_PLANE_LOST_REASON,
                 ));
             }
             for &vertex in side_vertices.get(&neighbor.index()).into_iter().flatten() {

@@ -1,0 +1,185 @@
+//! Direct edits refused because a blend cannot stay on its carrier report
+//! `unproven`, not `limit`.
+//!
+//! The direct-edit qualifier (`tools/edit-qualify`, seeds `0..1000`) found
+//! 39 edits typed `limit` whose twin, rebuilt from scratch with its blends
+//! re-solved, builds with the same topology. In each the failing support is
+//! a chamfer: a planar face move folds a seam chamfer's edge, or a resized
+//! boss wall leaves a seam chamfer's plane or a top-edge chamfer's end cap.
+//! The bodies here are the qualifier's shrunk repros (`body.arena`). Each
+//! refusal keeps its code and reason and now says `unproven`; the same edits
+//! on sharp bodies are still limits.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use remus_io::arena_io::deserialize_solid;
+use remus_math::mat::Mat4;
+use remus_math::vec::Vec3;
+use remus_operations::blend_cluster::BlendClusterError;
+use remus_operations::compound_ops::fuse_solids;
+use remus_operations::heal::unify_faces_checked;
+use remus_operations::primitives::{make_box, make_cylinder};
+use remus_operations::push_pull::{move_faces, resize_cylindrical_face};
+use remus_operations::transform::transform_solid;
+use remus_operations::{OffsetError, OperationsError};
+use remus_topology::Topology;
+use remus_topology::explorer::solid_faces;
+use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::solid::SolidId;
+
+const SIDE_PLANE_LOST: &str = "resized partial wall no longer cuts its side plane";
+const EDGE_INVERTED: &str = "move inverts source edge";
+
+fn load(bytes: &[u8]) -> (Topology, SolidId) {
+    let mut topo = Topology::new();
+    let solid = deserialize_solid(bytes, &mut topo).unwrap();
+    (topo, solid)
+}
+
+/// A block on `z = 0` from `min` of `size`, fused with a boss of `radius`
+/// and `height` standing at `center`, as the qualifier builds it.
+fn block_boss(
+    min: [f64; 2],
+    size: [f64; 3],
+    center: [f64; 2],
+    radius: f64,
+    height: f64,
+) -> (Topology, SolidId) {
+    let mut topo = Topology::new();
+    let block = make_box(&mut topo, size[0], size[1], size[2]).unwrap();
+    transform_solid(&mut topo, block, &Mat4::translation(min[0], min[1], 0.0)).unwrap();
+    let boss = make_cylinder(&mut topo, radius, height).unwrap();
+    transform_solid(
+        &mut topo,
+        boss,
+        &Mat4::translation(center[0], center[1], 0.0),
+    )
+    .unwrap();
+    let solid = fuse_solids(&mut topo, &[block, boss]).unwrap();
+    unify_faces_checked(&mut topo, solid).unwrap();
+    (topo, solid)
+}
+
+/// Every planar face of `solid` on the plane `outward · p = offset`, with
+/// `outward` its outward normal.
+fn plane_faces(topo: &Topology, solid: SolidId, outward: Vec3, offset: f64) -> Vec<FaceId> {
+    let faces: Vec<_> = solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&face| {
+            let data = topo.face(face).unwrap();
+            let FaceSurface::Plane { normal, d } = data.surface() else {
+                return false;
+            };
+            let sign = if data.is_reversed() { -1.0 } else { 1.0 };
+            let length = normal.length();
+            (*normal * (sign / length)).dot(outward) > 1.0 - 1e-9
+                && (sign * d / length - offset).abs() < 1e-6
+        })
+        .collect();
+    assert!(!faces.is_empty(), "no face on the plane");
+    faces
+}
+
+/// The cylindrical face of `solid` of `radius`.
+fn wall(topo: &Topology, solid: SolidId, radius: f64) -> FaceId {
+    solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&face| {
+            matches!(topo.face(face).unwrap().surface(),
+                FaceSurface::Cylinder(c) if (c.radius() - radius).abs() < 1e-6)
+        })
+        .expect("boss wall")
+}
+
+/// The topology-change reason, asserting `kind` and that it starts `reason`.
+fn assert_topology_change(error: &OperationsError, kind: &str, reason: &str) {
+    assert_eq!(error.refusal_kind().code(), kind, "{error}");
+    assert!(
+        matches!(error, OperationsError::Offset(OffsetError::TopologyChange { reason: text, .. })
+            if text.starts_with(reason)),
+        "{error}"
+    );
+}
+
+/// Qualifier seed 12, rung 3, shrunk: a 43 × 34 × 18 block (its `y_min` face
+/// moved in by 2) with an r10 boss at (−4, 10) and 1 mm seam chamfers. Moving
+/// `x_min` out by 1 turns the chamfer's bottom edge around; the twin
+/// re-chamfers the moved seam with the same topology.
+#[test]
+fn a_move_folding_a_seam_chamfer_is_unproven() {
+    let (mut topo, solid) = load(include_bytes!("data/edit_qualify_seam_chamfer_move.arena"));
+    let faces = plane_faces(&topo, solid, Vec3::new(-1.0, 0.0, 0.0), 0.0);
+    let error = move_faces(&mut topo, solid, &faces, 1.0).expect_err("refuses");
+    assert_topology_change(&error, "unproven", EDGE_INVERTED);
+}
+
+/// Qualifier seed 860, rung 1, shrunk: a 64 × 62 × 23 block with an r8 boss
+/// at (3, 60), 32 tall, and 2 mm seam chamfers. At r7 the wall no longer
+/// cuts the plane of the chamfer on its side; the twin re-chamfers.
+#[test]
+fn a_resize_leaving_a_seam_chamfer_plane_is_unproven() {
+    let (mut topo, solid) = load(include_bytes!(
+        "data/edit_qualify_seam_chamfer_resize.arena"
+    ));
+    let face = wall(&topo, solid, 8.0);
+    let error = resize_cylindrical_face(&mut topo, solid, face, 7.0).expect_err("refuses");
+    assert_topology_change(&error, "unproven", SIDE_PLANE_LOST);
+}
+
+/// Qualifier seed 13, rung 1, shrunk: a 47.5 × 55.5 × 19.5 block with an
+/// r15.5 boss level with its top at (41.5, 55.5), its `x_max` top edge
+/// chamfered 1 mm. The chamfer is closed against the wall by a small planar
+/// cap, which is one of the wall's side planes; at r14 the wall leaves it.
+/// The twin re-chamfers, ending the chamfer where the smaller wall meets it.
+#[test]
+fn a_resize_leaving_a_chamfer_end_cap_is_unproven() {
+    let (mut topo, solid) = load(include_bytes!(
+        "data/edit_qualify_chamfer_end_cap_resize.arena"
+    ));
+    let face = wall(&topo, solid, 15.5);
+    let error = resize_cylindrical_face(&mut topo, solid, face, 14.0).expect_err("refuses");
+    assert_topology_change(&error, "unproven", SIDE_PLANE_LOST);
+}
+
+/// Qualifier seed 99, rung 1, shrunk: a 31 × 46 × 14 block with an r7 boss
+/// at (3, 4), 24 tall, its top rim rounded R2 and its seams chamfered 2 mm.
+/// The resize runs through the rim round's blend group; the sharp wall's
+/// resize there leaves a seam chamfer's plane at r6.75. The diameter refusal
+/// takes its kind from that refusal.
+#[test]
+fn a_group_resize_leaving_a_seam_chamfer_plane_is_unproven() {
+    let (mut topo, solid) = load(include_bytes!(
+        "data/edit_qualify_seam_chamfer_group_resize.arena"
+    ));
+    let face = wall(&topo, solid, 7.0);
+    let error = resize_cylindrical_face(&mut topo, solid, face, 6.75).expect_err("refuses");
+    assert_eq!(error.refusal_kind().code(), "unproven", "{error}");
+    assert!(
+        matches!(&error, OperationsError::BlendCluster(BlendClusterError::DiameterUnbuildable { cause, reason, .. })
+            if cause.code() == "wall_meets_face" && reason.contains(SIDE_PLANE_LOST)),
+        "{error}"
+    );
+}
+
+/// The same refusal on a sharp body is still a limit. Qualifier seed 797,
+/// rung 1: moving the block's `x_min` face in by 4.5 brings the block corner
+/// hidden in the boss wall out of it (the twin's faces meet differently).
+#[test]
+fn a_move_folding_a_sharp_edge_is_still_a_limit() {
+    let (mut topo, solid) = block_boss([3.5, 30.0], [45.5, 69.5, 20.0], [2.25, 97.5], 6.0, 7.5);
+    let faces = plane_faces(&topo, solid, Vec3::new(-1.0, 0.0, 0.0), -3.5);
+    let error = move_faces(&mut topo, solid, &faces, -4.5).expect_err("refuses");
+    assert_topology_change(&error, "limit", EDGE_INVERTED);
+}
+
+/// Qualifier seed 793, rung 0: a boss shrunk from r7.25 to r4.25 no longer
+/// reaches the block side it crossed, and the hidden corner comes out.
+#[test]
+fn a_resize_leaving_a_sharp_side_plane_is_still_a_limit() {
+    let (mut topo, solid) = block_boss([0.0, 23.5], [41.5, 49.5, 32.0], [5.25, 77.0], 7.25, 12.5);
+    let face = wall(&topo, solid, 7.25);
+    let error = resize_cylindrical_face(&mut topo, solid, face, 4.25).expect_err("refuses");
+    assert_topology_change(&error, "limit", SIDE_PLANE_LOST);
+}

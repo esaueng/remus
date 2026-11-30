@@ -391,8 +391,8 @@ pub(super) fn validate_edge_directions<V: std::ops::Deref<Target = [FaceId]>>(
                 face,
                 edge: Some(source_edge),
                 reason: format!(
-                    "move inverts source edge {index}: its ends pass each other, so the faces \
-                     it bounds fold over"
+                    "{} {index}: its ends pass each other, so the faces it bounds fold over",
+                    crate::error::INVERTED_EDGE_REASON
                 ),
             });
         }
