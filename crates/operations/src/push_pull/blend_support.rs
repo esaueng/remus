@@ -18,12 +18,11 @@
 //!
 //! Whether a face is a blend is read from the journal first, as for a rim
 //! chamfer (#1957), since geometry cannot tell a chamfer from a side
-//! sketched in its exact shape: a face a blend entry made is a blend, and
-//! one a construction that never makes blends made (an extrusion, a
-//! revolve, a boolean or split of those), with only such entries in its
-//! lineage, is not. The face's shape decides when the journal has no record,
-//! contains an unrecognized kind, or records that a blend touched the face
-//! without making it.
+//! sketched in its exact shape. A recorded blend origin identifies a blend.
+//! A construction origin (extrusion, revolve, boolean or split) identifies a
+//! shaped face only when every entry in its lineage is a known construction.
+//! Geometry decides when the origin is unknown or the construction-origin
+//! lineage includes an unrecognized kind or a blend.
 
 use remus_math::vec::{Point3, Vec3};
 use remus_offset::{OffsetError, RefusalKind};
@@ -107,11 +106,8 @@ fn is_blend_support(
         History::Shaped => return false,
         History::Unknown => {}
     }
-    // No record, a lineage a blend touched without making the face (a
-    // chamfer records its plane as modified from the side it replaces), or a
-    // record from an entry that may rebuild blends (a direct edit through a
-    // blend group) or carries no construction (an import): impossibility
-    // cannot be proven, so a face shaped like a blend counts.
+    // Use geometry when the origin is unknown or a construction-origin
+    // lineage includes an unrecognized kind or a blend that touched the face.
     if recognize_blend_cluster(topo, solid, face).is_ok_and(|cluster| cluster.seed_is_member) {
         return true;
     }
@@ -203,15 +199,17 @@ enum History {
 /// How many journal links a face's lineage may be followed through.
 const MAX_LINEAGE_STEPS: usize = 4096;
 
-/// The record of `face`: the entry that made it (followed back through the
-/// entries that modified or preserved it, with no barrier after it), and
-/// every entry along that lineage.
+/// A blend origin decides as long as the journal can trace it through the
+/// later edits. A construction origin also requires every entry in the
+/// lineage to be a known construction.
 fn history(topo: &Topology, face: FaceId) -> History {
     let Some(origin) = crate::resize_blend::rim_chamfer::journal_origin_kind(topo, face) else {
         return History::Unknown;
     };
-    let blend_origin = BLEND_ENTRIES.contains(&origin.as_str());
-    if !blend_origin && !SHAPING_ENTRIES.contains(&origin.as_str()) {
+    if BLEND_ENTRIES.contains(&origin.as_str()) {
+        return History::Blend;
+    }
+    if !SHAPING_ENTRIES.contains(&origin.as_str()) {
         return History::Unknown;
     }
     let journal = topo.journal();
@@ -222,17 +220,14 @@ fn history(topo: &Topology, face: FaceId) -> History {
         let events = journal.events_for(ordinal);
         // An unrecognized entry may have rebuilt the face, even with a
         // known origin. A blend may also have reshaped a construction face.
-        let decisive = events.iter().all(|(op, _)| {
+        let construction_only = events.iter().all(|(op, _)| {
             journal
                 .entries()
                 .iter()
                 .find(|entry| entry.op() == *op)
-                .is_some_and(|entry| {
-                    SHAPING_ENTRIES.contains(&entry.kind())
-                        || (blend_origin && BLEND_ENTRIES.contains(&entry.kind()))
-                })
+                .is_some_and(|entry| SHAPING_ENTRIES.contains(&entry.kind()))
         });
-        if !decisive {
+        if !construction_only {
             return History::Unknown;
         }
         let earlier = events.iter().find_map(|(_, event)| match event {
@@ -245,7 +240,6 @@ fn history(topo: &Topology, face: FaceId) -> History {
         });
         match earlier {
             Some(from) => ordinal = from,
-            None if blend_origin => return History::Blend,
             None => return History::Shaped,
         }
     }

@@ -22,7 +22,8 @@ use remus_operations::compound_ops::fuse_solids;
 use remus_operations::extrude::extrude;
 use remus_operations::heal::unify_faces_checked;
 use remus_operations::journal_ops::{
-    begin_scoped, boolean_journaled, chamfer_journaled, extrude_journaled, record_face_evolution,
+    begin_scoped, boolean_journaled, chamfer_journaled, extrude_journaled, move_faces_journaled,
+    record_face_evolution,
 };
 use remus_operations::primitives::{make_box, make_cylinder};
 use remus_operations::push_pull::{move_faces, resize_cylindrical_face};
@@ -33,6 +34,7 @@ use remus_topology::builder::make_planar_face;
 use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::explorer::solid_faces;
 use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::journal::{EntityKey, EventDraft, EvolutionDraft};
 use remus_topology::solid::SolidId;
 
 const SIDE_PLANE_LOST: &str = "resized partial wall no longer cuts its side plane";
@@ -437,6 +439,36 @@ fn a_resize_leaving_a_custom_journaled_seam_chamfer_is_unproven() {
     record_face_evolution(&mut topo, pending, &map, &[chamfer.solid]).unwrap();
     let face = wall(&topo, chamfer.solid, 8.0);
     let error = resize_cylindrical_face(&mut topo, chamfer.solid, face, 7.0).expect_err("refuses");
+    assert_topology_change(&error, "unproven", SIDE_PLANE_LOST);
+}
+
+/// The unequal-setback seam is built directly as a planar strip. Record its
+/// generation by a chamfer, then move the block bottom through the journal.
+/// The later move must leave the chamfer's origin decisive.
+#[test]
+fn a_resize_leaving_an_unequal_journaled_chamfer_after_a_move_is_unproven() {
+    let (mut topo, solid, _, radius) = sketched_chamfer_side(1.0, 0.6, false);
+    let chamfer = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&face| {
+            matches!(topo.face(face).unwrap().surface(), FaceSurface::Plane { normal, .. }
+                if normal.x().abs() > 1e-6 && normal.y().abs() > 1e-6)
+        })
+        .expect("the oblique chamfer plane");
+    let pending = topo.journal_begin("chamfer");
+    let mut draft = EvolutionDraft::construction();
+    draft.push(
+        EntityKey::face(chamfer.index()),
+        EventDraft::Generated { sources: vec![] },
+    );
+    topo.journal_record_evolution(pending, draft).unwrap();
+    let bottom = plane_faces(&topo, solid, Vec3::new(0.0, 0.0, -1.0), 0.0);
+    let solid = move_faces_journaled(&mut topo, solid, &bottom, 1.0)
+        .unwrap()
+        .solid;
+    let face = wall(&topo, solid, radius);
+    let error = resize_cylindrical_face(&mut topo, solid, face, 2.3).expect_err("refuses");
     assert_topology_change(&error, "unproven", SIDE_PLANE_LOST);
 }
 
