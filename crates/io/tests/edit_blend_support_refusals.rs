@@ -17,17 +17,20 @@ use remus_io::arena_io::deserialize_solid;
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::blend_cluster::BlendClusterError;
+use remus_operations::blend_ops::chamfer_with_evolution;
 use remus_operations::compound_ops::fuse_solids;
 use remus_operations::extrude::extrude;
 use remus_operations::heal::unify_faces_checked;
-use remus_operations::journal_ops::{boolean_journaled, chamfer_journaled, extrude_journaled};
+use remus_operations::journal_ops::{
+    begin_scoped, boolean_journaled, chamfer_journaled, extrude_journaled, record_face_evolution,
+};
 use remus_operations::primitives::{make_box, make_cylinder};
 use remus_operations::push_pull::{move_faces, resize_cylindrical_face};
 use remus_operations::transform::transform_solid;
 use remus_operations::{OffsetError, OperationsError};
 use remus_topology::Topology;
 use remus_topology::builder::make_planar_face;
-use remus_topology::edge::EdgeCurve;
+use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::explorer::solid_faces;
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
@@ -394,8 +397,53 @@ fn equal_setbacks_read_the_same_at_every_scale() {
 #[test]
 fn a_resize_leaving_a_seam_chamfer_on_an_unrecorded_body_is_unproven() {
     let (mut topo, solid) = block_boss([0.0, 0.0], [64.0, 62.0, 23.0], [3.0, 60.0], 8.0, 32.0);
+    let seams = boss_seams_at_block_top(&topo, solid);
+    let solid = chamfer_journaled(&mut topo, solid, &seams, 2.0, 2.0)
+        .unwrap()
+        .result
+        .solid;
+    let face = wall(&topo, solid, 8.0);
+    let error = resize_cylindrical_face(&mut topo, solid, face, 7.0).expect_err("refuses");
+    assert_topology_change(&error, "unproven", SIDE_PLANE_LOST);
+}
+
+/// The seed 860 chamfer recorded by an application under a custom kind.
+/// Its plane traces back to an extruded block side through that entry, so
+/// the extrusion alone cannot decide whether the plane is a blend.
+#[test]
+fn a_resize_leaving_a_custom_journaled_seam_chamfer_is_unproven() {
+    let mut topo = Topology::new();
+    let boss = make_cylinder(&mut topo, 8.0, 32.0).unwrap();
+    transform_solid(&mut topo, boss, &Mat4::translation(3.0, 60.0, 0.0)).unwrap();
+    let outline = [
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(64.0, 0.0, 0.0),
+        Point3::new(64.0, 62.0, 0.0),
+        Point3::new(0.0, 62.0, 0.0),
+    ];
+    let profile = make_planar_face(&mut topo, &outline, 1e-7).unwrap();
+    let block = extrude_journaled(&mut topo, profile, Vec3::new(0.0, 0.0, 1.0), 23.0)
+        .unwrap()
+        .solid;
+    let solid = boolean_journaled(&mut topo, BooleanOp::Fuse, block, boss)
+        .unwrap()
+        .solid;
+    // Join the wall's split pieces within the app operation so the record
+    // has no unjournaled gap before the chamfer.
+    let pending = begin_scoped(&mut topo, "edge_break", &[solid]).unwrap();
+    unify_faces_checked(&mut topo, solid).unwrap();
+    let seams = boss_seams_at_block_top(&topo, solid);
+    let (chamfer, map) = chamfer_with_evolution(&mut topo, solid, &seams, 2.0, 2.0).unwrap();
+    record_face_evolution(&mut topo, pending, &map, &[chamfer.solid]).unwrap();
+    let face = wall(&topo, chamfer.solid, 8.0);
+    let error = resize_cylindrical_face(&mut topo, chamfer.solid, face, 7.0).expect_err("refuses");
+    assert_topology_change(&error, "unproven", SIDE_PLANE_LOST);
+}
+
+/// The axial edges where the seed 860 boss meets the block sides.
+fn boss_seams_at_block_top(topo: &Topology, solid: SolidId) -> Vec<EdgeId> {
     let mut seams = Vec::new();
-    for face in solid_faces(&topo, solid).unwrap() {
+    for face in solid_faces(topo, solid).unwrap() {
         let data = topo.face(face).unwrap();
         if !matches!(data.surface(), FaceSurface::Cylinder(_)) {
             continue;
@@ -415,11 +463,5 @@ fn a_resize_leaving_a_seam_chamfer_on_an_unrecorded_body_is_unproven() {
         }
     }
     assert!(!seams.is_empty(), "boss seams");
-    let solid = chamfer_journaled(&mut topo, solid, &seams, 2.0, 2.0)
-        .unwrap()
-        .result
-        .solid;
-    let face = wall(&topo, solid, 8.0);
-    let error = resize_cylindrical_face(&mut topo, solid, face, 7.0).expect_err("refuses");
-    assert_topology_change(&error, "unproven", SIDE_PLANE_LOST);
+    seams
 }

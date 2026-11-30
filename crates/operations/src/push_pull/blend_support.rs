@@ -20,11 +20,10 @@
 //! chamfer (#1957), since geometry cannot tell a chamfer from a side
 //! sketched in its exact shape: a face a blend entry made is a blend, and
 //! one a construction that never makes blends made (an extrusion, a
-//! revolve, a boolean or split of those), with no blend entry in its
-//! lineage since, is not. Only when the record does not decide (an imported
-//! or unjournaled body, or a lineage a blend touched without making the
-//! face) does the face's shape decide, and then a face shaped like a blend
-//! counts, since impossibility cannot be proven there.
+//! revolve, a boolean or split of those), with only such entries in its
+//! lineage, is not. The face's shape decides when the journal has no record,
+//! contains an unrecognized kind, or records that a blend touched the face
+//! without making it.
 
 use remus_math::vec::{Point3, Vec3};
 use remus_offset::{OffsetError, RefusalKind};
@@ -91,13 +90,10 @@ pub(super) fn unproven_when_blend_support(
     }
 }
 
-/// Whether `face` is a blend. Its journal record decides when it has one:
-/// made by a blend entry, it is; made by a construction that never makes
-/// blends, with no blend entry anywhere in its lineage since, it is not.
-/// Otherwise (an imported or unjournaled body, or a lineage a blend
-/// touched) it is a blend when shaped like one: a recognized band or chamfer stripe, the
+/// Whether `face` is a blend. When the journal does not decide, it is a
+/// blend when shaped like one: a recognized band or chamfer stripe, the
 /// end cap a recognized stripe was closed with, or a seam chamfer between a
-/// plane and a cylinder (which recognition does not read).
+/// plane and a cylinder (which cluster recognition does not read).
 fn is_blend_support(
     topo: &Topology,
     solid: SolidId,
@@ -198,8 +194,7 @@ fn is_stripe_end_cap(
 enum History {
     /// A blend entry made it.
     Blend,
-    /// A construction that never makes blends made it, and no blend entry
-    /// touched it since.
+    /// Only constructions that never make blends are in its lineage.
     Shaped,
     /// No record decides.
     Unknown,
@@ -215,10 +210,8 @@ fn history(topo: &Topology, face: FaceId) -> History {
     let Some(origin) = crate::resize_blend::rim_chamfer::journal_origin_kind(topo, face) else {
         return History::Unknown;
     };
-    if BLEND_ENTRIES.contains(&origin.as_str()) {
-        return History::Blend;
-    }
-    if !SHAPING_ENTRIES.contains(&origin.as_str()) {
+    let blend_origin = BLEND_ENTRIES.contains(&origin.as_str());
+    if !blend_origin && !SHAPING_ENTRIES.contains(&origin.as_str()) {
         return History::Unknown;
     }
     let journal = topo.journal();
@@ -227,14 +220,19 @@ fn history(topo: &Topology, face: FaceId) -> History {
     };
     for _ in 0..MAX_LINEAGE_STEPS {
         let events = journal.events_for(ordinal);
-        let touched_by_blend = events.iter().any(|(op, _)| {
+        // An unrecognized entry may have rebuilt the face, even with a
+        // known origin. A blend may also have reshaped a construction face.
+        let decisive = events.iter().all(|(op, _)| {
             journal
                 .entries()
                 .iter()
                 .find(|entry| entry.op() == *op)
-                .is_some_and(|entry| BLEND_ENTRIES.contains(&entry.kind()))
+                .is_some_and(|entry| {
+                    SHAPING_ENTRIES.contains(&entry.kind())
+                        || (blend_origin && BLEND_ENTRIES.contains(&entry.kind()))
+                })
         });
-        if touched_by_blend {
+        if !decisive {
             return History::Unknown;
         }
         let earlier = events.iter().find_map(|(_, event)| match event {
@@ -247,6 +245,7 @@ fn history(topo: &Topology, face: FaceId) -> History {
         });
         match earlier {
             Some(from) => ordinal = from,
+            None if blend_origin => return History::Blend,
             None => return History::Shaped,
         }
     }
