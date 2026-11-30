@@ -612,7 +612,7 @@ is declined by the check that should decline it.
 
 The journaled resize, and the sharp step inside blend-group edits, keep
 only the first rung: they report a one-to-one face map, which a topology
-change does not have (follow-up below). The rung reads the source and
+change does not have (esaueng/remus#2073). The rung reads the source and
 builds on private arenas; an accepted body is copied into the live arena,
 so a declined rung leaves its handle slots where the refusal left them.
 The late-decline hook now forces both rungs on the plain route.
@@ -682,3 +682,9 @@ refuses with the source unchanged), the check's unit tests in
 `wall_boolean.rs`, and `regress_boss_resize_verify_after.rs`, whose seed 470
 and 11 refusals now hold on the journaled route while the plain route
 builds the fresh part.
+
+Follow-ups: the witness strip and cutter failures, mostly a boss tangent to
+a block side and taller than the block (esaueng/remus#2072); history for a
+topology-changing result, so the journaled and blend-group routes can take
+the rung (esaueng/remus#2073); blends run into the wall (esaueng/remus#2074);
+unmeasurable surface points and open meshes (esaueng/remus#2075).
