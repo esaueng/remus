@@ -15,6 +15,7 @@ mod radial_clearance;
 pub(crate) mod sphere_rim_resize;
 #[cfg(test)]
 mod verify_after_tests;
+mod wall_boolean;
 mod wall_witness;
 use radial_clearance::coaxial_sweep_is_radially_disjoint;
 
@@ -2302,6 +2303,41 @@ fn resize_partial_cylindrical_face(
         )?;
         Ok(result.solid)
     })
+    .or_else(|refusal| {
+        resize_partial_wall_by_boolean(topo, solid, face, cylinder, new_radius, refusal)
+    })
+}
+
+/// The second rung of the verify-after ladder for a plain partial-wall
+/// resize the rebuild refused `unproven`: the boolean construction of the
+/// resized wall, kept only when it matches the edit's reading point by
+/// point ([`wall_boolean`]). It reaches results whose topology differs from
+/// the source's, which the topology-preserving rebuild cannot express.
+/// Otherwise `refusal` is returned unchanged.
+///
+/// The rung reads the source and builds on private arenas; only an accepted
+/// result is copied into the live arena, so a declined rung leaves its handle
+/// slots where the refusal left them.
+fn resize_partial_wall_by_boolean(
+    topo: &mut Topology,
+    solid: SolidId,
+    face: FaceId,
+    cylinder: &remus_math::surfaces::CylindricalSurface,
+    new_radius: f64,
+    refusal: crate::OperationsError,
+) -> Result<SolidId, crate::OperationsError> {
+    let mut ladder = crate::verify_after::Ladder::after(refusal)?;
+    let seed = new_radius.to_bits().rotate_left(7) ^ (face.index() as u64);
+    let accepted = ladder.rung(topo, "partial-wall boolean", |topo| {
+        let built = wall_boolean::boolean_rung(topo, solid, face, cylinder, new_radius, seed)?;
+        #[cfg(test)]
+        verify_after_tests::late_decline()?;
+        Ok(built)
+    });
+    let Some((trial_topo, trial)) = accepted else {
+        return Err(ladder.refuse());
+    };
+    crate::copy::copy_solid_between(&trial_topo, topo, trial)
 }
 
 /// Coaxially resize the wall `face` of `solid` to `new_radius` by its

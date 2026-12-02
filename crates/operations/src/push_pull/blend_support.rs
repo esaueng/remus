@@ -93,7 +93,7 @@ pub(super) fn unproven_when_blend_support(
 /// blend when shaped like one: a recognized band or chamfer stripe, the
 /// end cap a recognized stripe was closed with, or a seam chamfer between a
 /// plane and a cylinder (which cluster recognition does not read).
-fn is_blend_support(
+pub(super) fn is_blend_support(
     topo: &Topology,
     solid: SolidId,
     adjacency: &AdjacencyIndex,

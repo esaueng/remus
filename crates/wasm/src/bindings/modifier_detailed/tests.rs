@@ -1819,24 +1819,31 @@ fn refusal_taxonomy_boss(kernel: &mut RemusKernel, post: bool) -> (u32, u32) {
 
 #[test]
 fn direct_edit_refusal_taxonomy_distinguishes_limit_from_possible_contact() {
-    for (post, radius, kind, message) in [
+    // `plain_builds`: the plain resize's boolean rung builds the edit the
+    // certificate refused `unproven` (a wall still cutting its side plane by
+    // 1e-7, within tolerance of leaving it), while the journaled resize,
+    // which has no such rung, keeps the refusal.
+    for (post, radius, kind, message, plain_builds) in [
         (
             false,
             9.0,
             "limit",
             "resized partial wall no longer cuts its side plane",
+            false,
         ),
         (
             false,
             10.000_000_1,
             "unproven",
             "resized partial wall no longer cuts its side plane",
+            true,
         ),
         (
             true,
             35.0,
             "unproven",
             "partial-wall sweep may contact a source edge",
+            false,
         ),
     ] {
         let mut kernel = RemusKernel::new();
@@ -1851,18 +1858,29 @@ fn direct_edit_refusal_taxonomy_distinguishes_limit_from_possible_contact() {
         let output: Value =
             serde_json::from_str(&kernel.execute_batch_v2(&batch.to_string())).unwrap();
         let detailed = &output[0]["ok"];
-        assert_eq!(detailed["category"], "unsupported", "{output}");
-        assert_eq!(detailed["code"], "topology_change", "{output}");
-        assert_eq!(detailed["details"]["refusalKind"], kind, "{output}");
-        assert!(
-            detailed["details"]["message"]
-                .as_str()
-                .unwrap()
-                .contains(message),
-            "{output}"
-        );
-        assert!(detailed["details"].get("reason").is_none(), "{output}");
-        for refusal in [&output[1]["error"], &output[2]["error"]] {
+        if plain_builds {
+            assert_eq!(detailed["status"], "ok", "{output}");
+            assert_eq!(detailed["details"]["quality"], "exact", "{output}");
+            assert!(output[1]["ok"].is_u64(), "{output}");
+        } else {
+            assert_eq!(detailed["category"], "unsupported", "{output}");
+            assert_eq!(detailed["code"], "topology_change", "{output}");
+            assert_eq!(detailed["details"]["refusalKind"], kind, "{output}");
+            assert!(
+                detailed["details"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(message),
+                "{output}"
+            );
+            assert!(detailed["details"].get("reason").is_none(), "{output}");
+        }
+        let refusals: &[&Value] = if plain_builds {
+            &[&output[2]["error"]]
+        } else {
+            &[&output[1]["error"], &output[2]["error"]]
+        };
+        for &refusal in refusals {
             assert_eq!(refusal["code"], "operation_failed", "{output}");
             assert_eq!(refusal["category"], "unsupported", "{output}");
             assert_eq!(

@@ -12,11 +12,14 @@
 //! The oracle for a built case is the part built from scratch at the new
 //! radius (the generator's twin): same face census, volume to `1e-9`, every
 //! B-rep vertex and mesh vertex of each body on the other's boundary, and
-//! material probes beside the moved wall. The refusals pin cases the fallback
-//! must not build: a rebuild the witness contradicts (a boss tangent to a
-//! block face grown through it), rebuilds the corner guards stop (an exposed
-//! corner swept, an absorbed corner uncovered), a proven limit, and a
-//! drag-preview frame, which skips the fallback.
+//! material probes beside the moved wall. The refusals pin cases the
+//! rebuild must not build: a rebuild the witness contradicts (a boss tangent
+//! to a block face grown through it), rebuilds the corner guards stop (an
+//! exposed corner swept, an absorbed corner uncovered), a proven limit, and a
+//! drag-preview frame, which skips the fallback. Where the fresh part's
+//! topology changes, the plain resize's second rung (the boolean
+//! construction, `push_pull/wall_boolean.rs`) builds it; the journaled
+//! resize, which has no such rung, keeps the refusal.
 //!
 //! The cases are shrunk generator findings (seeds 2, 8, 11, 27, 57 and 470).
 
@@ -418,14 +421,47 @@ fn assert_refuses_unchanged(
     assert!(validate_solid(&topo, solid).unwrap().is_valid());
 }
 
+/// The plain resize of `part` to `radius` builds the part built fresh at
+/// that radius, though its topology differs from the source's: the boolean
+/// rung (`push_pull/wall_boolean.rs`), not the rebuild.
+fn builds_the_fresh_part_with_another_topology(part: Part, radius: f64) {
+    let mut topo = Topology::new();
+    let solid = part.build(&mut topo);
+    let face = wall(&topo, solid, part.boss[2]);
+    let resized = resize_cylindrical_face(&mut topo, solid, face, radius).unwrap();
+    let mut twin_topo = Topology::new();
+    let twin = part.with_radius(&mut twin_topo, radius);
+    assert_matches_twin(&topo, resized, &twin_topo, twin);
+    assert_ne!(
+        solid_entity_counts(&topo, resized).unwrap(),
+        solid_entity_counts(&topo, solid).unwrap(),
+        "the fresh part's topology changes"
+    );
+}
+
+/// The journaled resize, which reports a one-to-one face map and so has no
+/// boolean rung.
+fn journaled(
+    topo: &mut Topology,
+    solid: SolidId,
+    face: FaceId,
+    radius: f64,
+) -> Result<SolidId, OperationsError> {
+    remus_operations::journal_ops::resize_cylindrical_face_journaled(topo, solid, face, radius)
+        .map(|result| result.solid)
+}
+
 /// Grown through the block face its wall is tangent to, the boss's
 /// topology-preserving rebuild would keep sliding a side the fresh part no
-/// longer has: the witness disagrees, so the tangency refusal stands.
+/// longer has: the witness disagrees, so the rebuild is never accepted. The
+/// journaled resize keeps the tangency refusal; the plain one builds the
+/// fresh part with the boolean rung.
 #[test]
 fn a_rebuild_the_witness_contradicts_keeps_the_refusal() {
     assert_refuses_unchanged(SEED_470, 11.0, |topo, solid, face| {
-        resize_cylindrical_face(topo, solid, face, 11.0)
+        journaled(topo, solid, face, 11.0)
     });
+    builds_the_fresh_part_with_another_topology(SEED_470, 11.0);
 
     // Without its certificate the rebuild does build, and that body is not
     // the part: only the witness stands between it and the caller.
@@ -473,21 +509,16 @@ fn a_rebuild_the_corner_guard_stops_keeps_the_refusal() {
 
 /// Shrunk below the radius of the block corner it absorbs, the boss must
 /// uncover that corner, which needs an edge the source does not have: the
-/// part built fresh has another topology, the rebuild meets the
-/// hidden-corner limit, and the certificate's refusal stands unchanged.
+/// part built fresh has another topology and the rebuild meets the
+/// hidden-corner limit. The journaled resize keeps the certificate's
+/// refusal unchanged; the plain one builds the fresh part with the boolean
+/// rung.
 #[test]
 fn a_rebuild_the_hidden_corner_limit_stops_keeps_the_refusal() {
     assert_refuses_unchanged(SEED_11, 9.5, |topo, solid, face| {
-        resize_cylindrical_face(topo, solid, face, 9.5)
+        journaled(topo, solid, face, 9.5)
     });
-    let (mut source_topo, mut twin_topo) = (Topology::new(), Topology::new());
-    let source = SEED_11.build(&mut source_topo);
-    let twin = SEED_11.with_radius(&mut twin_topo, 9.5);
-    assert_ne!(
-        solid_entity_counts(&source_topo, source).unwrap(),
-        solid_entity_counts(&twin_topo, twin).unwrap(),
-        "the fresh part's topology changes"
-    );
+    builds_the_fresh_part_with_another_topology(SEED_11, 9.5);
 }
 
 /// A proven limit never reaches the fallback: shrunk below the planes its

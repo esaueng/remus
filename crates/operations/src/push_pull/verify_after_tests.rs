@@ -1,8 +1,9 @@
 //! A verify-after rung that declines at its last moment leaves the live
 //! arena as the certificate's refusal left it: no handle slot allocated, the
 //! source unchanged, the refusal unchanged. A test-only hook forces the
-//! decline at the rung's last decline point, after every check and before
-//! anything is written to the live arena: on the plain and journaled routes
+//! decline at each rung's last decline point, after every check and before
+//! anything is written to the live arena (the plain route's boolean rung
+//! included): on the plain and journaled routes
 //! of the generator's seed-2 part, and on the blend-group route of a rounded
 //! corner boss, whose certificate a second hook reads as refusing (review of
 //! #2053).
@@ -220,7 +221,7 @@ fn assert_declines_cleanly(
     uncertified: bool,
     resize: impl FnOnce(&mut Topology, SolidId, FaceId) -> Result<SolidId, OperationsError>,
     expected: Option<String>,
-) {
+) -> usize {
     let mut topo = Topology::new();
     let solid = build(&mut topo);
     let face = find_wall(&topo, solid);
@@ -241,6 +242,7 @@ fn assert_declines_cleanly(
         before,
         "a late decline leaves the source and the handle slots as they were"
     );
+    reached
 }
 
 #[test]
@@ -248,12 +250,16 @@ fn a_late_decline_on_the_plain_route_allocates_nothing() {
     let mut topo = Topology::new();
     let solid = seed_2(&mut topo);
     let expected = clearance_refusal(&topo, solid, 9.5);
-    assert_declines_cleanly(
+    let reached = assert_declines_cleanly(
         seed_2,
         wall,
         false,
         |topo, solid, face| super::resize_cylindrical_face(topo, solid, face, 9.5),
         Some(expected),
+    );
+    assert_eq!(
+        reached, 2,
+        "both the rebuild and the boolean rung declined late"
     );
 }
 

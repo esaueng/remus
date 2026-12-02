@@ -261,7 +261,7 @@ Why the 572 target cases that still refuse do (read from a traced run):
 
 Closing the other two classes needs a second rung, a construction other
 than the topology-preserving rebuild, with its own independent check. It
-does not need a looser check.
+does not need a looser check. The third slice below adds it.
 
 | `boss_radius` edit time | Main median / p95 | With the fallback |
 | --- | ---: | ---: |
@@ -536,3 +536,232 @@ No case that passes changes and no case is `wrong`. The committed baseline
 records the new counts: two new gap classes (24 fold refusals, 15 side-plane
 refusals) and two more `wall_meets_face` gaps, the 39 mislabelled limits
 gone, and the limit classes moved as above.
+
+## Third slice: resizes that change topology
+
+Tier: core, as for the first slice: the accepted result replaces the live
+body through the plain resize that runs the rung.
+
+The first slice found 274 target cases whose rebuild fails without its
+certificate. Traced again on the committed baseline (`boss_radius` gaps,
+seeds `0..1000`, each case rerun with the rebuild's own error and the
+rung's decline logged), 311 boss-resize gaps stop in the rebuild. The
+qualifier's twin changes topology in 278 of them, so a rebuild that keeps
+every face, edge and vertex cannot build any of those, whatever its checks:
+
+| Rebuild failure (all `boss_radius` gaps) | Cases | Twin topology changes |
+| --- | ---: | ---: |
+| moved source vertex does not lie on every rebuilt incident edge | 110 | 103 |
+| a block corner would cross a cylinder wall it stands outside | 89 | 83 |
+| support-surface intersection produced # records and # replacement edges | 70 | 70 |
+| face would cut into a cylinder wall it did not cut | 20 | 11 |
+| rebuilt analytic edge lost its source trim branch | 13 | 2 |
+| a block corner hidden in a cylinder wall would cross it | 6 | 6 |
+| move collapsed a non-degenerate source edge | 3 | 3 |
+| Total | 311 | 278 |
+
+Read from the generator's parts, three layouts make up most of it: a boss
+wall tangent to a block side, which pinches the block's top (and, for a
+boss lower than the block, its bottom) into two faces that meet at the
+tangent point, so any resize merges or splits them; a growing wall that
+swallows a block corner it stood just outside; and a boss centred on one
+block side and tangent to another, growing past it. The rest of the 677
+boss-resize gaps are 278 refusals typed `unsupported` or reached by
+another route (no rung runs after them) and 88 cases whose first rung
+declined (the witness failed or disagreed).
+
+### The boolean rung
+
+The plain partial-wall resize (`resize_cylindrical_face`, partial path)
+now climbs a second rung after the first declines
+(`crates/operations/src/push_pull/wall_boolean.rs`). Its candidate is the
+witness's own boolean construction: strip the old boss outside the prism
+behind its side planes, fuse the cylinder at the new radius over the wall's
+levels, unify. The first slice's argument for the witness's reading
+stands: material behind the side planes stays, everything else within the
+old wall is the boss. Before building, the rung declines a wall whose
+neighbours are not all sharp planes along the axis (sides) or across it
+(caps): a seam chamfer, a chamfer's end cap or a blend run into the wall
+would be re-solved by a fresh part, and the boolean would keep it.
+
+**What the construction understands.** Before the candidate is compared,
+every source face that meets a region the construction strips or fuses must
+be one it understands, decided from conservative face boxes and exact
+topology rather than surface samples (review of #2076, below):
+
+- caps across the axis at the wall's end levels may have inner loops only
+  around the wall;
+- a wall with side planes bounds a prism with them;
+- every other face lies clear of the strip's region: its box misses the
+  strip's levels or reach, or lies wholly behind the side planes;
+- every face that is not a wall neighbour and whose box meets the new
+  cylinder's region is a plane along or across the axis with no inner loop,
+  no concave edge, and only convex or tangent edges near the new wall;
+- the old boss is a full cylinder of material over the wall's levels (round
+  2 of the review, below).
+
+A pocket, a pad or any other feature on or near the old or new boss
+declines there.
+
+The candidate is accepted only when it matches the reading's set,
+`E = (S \ X) ∪ N` (`S` the source, `X` the old boss less the prism, `N`
+the new cylinder), point by point. Nothing in the check runs the boolean
+engine. Membership in `S` comes from the source's exact classifier and
+point-to-solid distance; `X` and `N` are closed forms whose signed
+distances never exceed the true distance; a point within 16 bands of a
+boundary decides nothing. The band is the first slice's (`1e-7` of the part
+diagonal plus `2e-7`). The candidate must:
+
+- be strictly valid, mesh closed and manifold, and have as many shells as
+  the source, each connected. A shrink that leaves the boss clear of its
+  block has two lumps; the unchecked construction built two such cases
+  (seeds 202 and 299, rung 0), which the qualifier read as `wrong`.
+- have every surface point (B-rep vertices, three points per edge,
+  strided mesh vertices) within the band of the boundary of `S`, `X` or
+  `N`, and decidedly neither inside nor outside `E`;
+- have on its boundary every source surface point decidedly clear of `X`
+  and `N`, and every sample of `N`'s wall and caps, and of the prism's
+  planes and caps inside the old wall, that bounds `E` there;
+- agree with `E` on material at probes ten mesh deflections to either side
+  of both bodies' meshes and of `N`'s wall, wherever both are decided.
+
+A unit test feeds the check the construction at a radius 0.05 off, the
+unchanged source and the construction less a 1 mm block corner, and each
+is declined by the check that should decline it.
+
+The journaled resize, and the sharp step inside blend-group edits, keep
+only the first rung: they report a one-to-one face map, which a topology
+change does not have (esaueng/remus#2073). The rung reads the source and
+builds on private arenas; an accepted body is copied into the live arena,
+so a declined rung leaves its handle slots where the refusal left them.
+The late-decline hook now forces both rungs on the plain route.
+
+### Third-slice results
+
+Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`
+profile, 20 local workers. The main column is the committed baseline before
+this change, which a run of main reproduced exactly.
+
+| Verdict | Main | With the boolean rung |
+| --- | ---: | ---: |
+| `pass` | 2,156 | 2,375 |
+| `gap` | 1,255 | 1,036 |
+| `mislabelled_limit` | 0 | 0 |
+| `limit` | 343 | 343 |
+| `wrong` | 0 | 0 |
+| `inconclusive` | 854 | 854 |
+| `skipped` | 1,392 | 1,392 |
+
+The gap rate falls from 33.4 % to 27.6 %. The only verdicts that change
+are 219 `boss_radius` cases, from `gap` to `pass`; no case that passes on
+main changes. The committed baseline records the 219 passes and the
+lowered classes.
+
+| Target class (`boss_radius`, `unproven`) | Main | With the boolean rung |
+| --- | ---: | ---: |
+| partial-wall vertex does not slide along an outward edge that clears the sweep | 93 | 25 |
+| partial-wall sweep may contact a source edge | 115 | 78 |
+| `partial_wall_side_tangency` | 140 | 26 |
+
+Of the 311 rebuild failures, 177 pass. The 42 other new passes are cases
+whose first rung declined, among them seed 470, rung 5, whose uncertified
+rebuild is 1e-3 off the part while the boolean construction is right. Why
+the remaining 134 rebuild failures still refuse:
+
+| Rung 2 outcome | Cases |
+| --- | ---: |
+| The witness strip fails (mostly a boss tangent to a block side and taller than the block, seed 31) | 61 |
+| A wall neighbour is a blend | 25 |
+| The journaled or blend-group route, which has no boolean rung | 23 |
+| The witness cutter fails | 13 |
+| A surface point cannot be measured | 8 |
+| The candidate does not mesh closed and manifold | 4 |
+
+| `boss_radius` edit time | Main median / p95 | With the boolean rung |
+| --- | ---: | ---: |
+| All 2,328 decided or inconclusive cases | 80.6 / 256 ms | 99.1 / 286 ms |
+| Cases passing on main (path unchanged) | 100.3 / 248 ms | 103.7 / 235 ms |
+| Newly built cases | 0.6 / 329 ms (refused) | 154 / 748 ms |
+| Target cases still refused | 29.9 / 160 ms | 31.4 / 368 ms |
+| Other edits | 10.4 / 155 ms | 11.2 / 159 ms |
+
+Edits that passed before take their old path at their old cost. Refused
+cases cost more at p95 because the rung now runs its witness, which in
+most of them fails inside the boolean engine. A newly built case costs
+about 35 ms of booleans and 150 ms of checks at the median; preview
+frames skip the ladder, as before.
+
+Regression tests: `crates/operations/tests/regress_boss_resize_topology_change.rs`
+(seeds 232, 77, 246 and 470 at the generator's placements against
+closed-form volumes, census, validation, watertight meshes and ray-cast
+probes, each failing on main; the detaching shrink of seed 299, and a
+pocket and a pad on seed 246's boss cap, still refuse with the source
+unchanged, while the same pocket and pad on the block top clear of the
+boss build), the gate's and the check's unit tests in
+`wall_boolean.rs`, and `regress_boss_resize_verify_after.rs`, whose seed 470
+and 11 refusals now hold on the journaled route while the plain route
+builds the fresh part.
+
+**Review (Sol 6.2, high).** The first version gated only the wall's
+neighbours and trusted the sampled check for everything else. Two
+reproducers through `resize_cylindrical_face` on seed 246 (r4.25 to r5)
+built wrong bodies:
+
+- a 1 × 1 × 0.5 pocket in the boss cap came back filled, 0.5 above the
+  fresh part with the pocket;
+- a 1 × 1 × 1e-4 pad there was stripped. Its points lay within the
+  check's 16-band margin and between its probes, so nothing read it.
+
+Neither feature shares an edge with the wall. The allow-list gate above
+stops both by itself (unit-tested on the gate alone), with the same pocket
+and pad clear of the boss as building controls. It costs one pass against
+the first version (seed 449, rung 5: a filleted-top block whose blend face
+the new wall reaches). The suggestion to reuse the first rung's witness in
+the second was declined: the first rung builds it only when the rebuild
+succeeds, which is the minority of second-rung cases, and sharing it would
+thread state through the journaled path's shared function.
+
+**Review round 2 (Sol 6.2, high; cut off by a content filter before it
+finished).** It reported a wrong result on the gated version: a
+half-cylinder boss whose milled flat runs its full height, grown, came back
+as a full cylinder, filling the flat that the topology-preserving rebuild
+keeps. Its exact geometry was not captured. The hole is a flat that is the
+wall's only side plane: the flat then bounds the side planes' prism itself,
+so it passed as a block side, and the fuse put a full turn back where the
+part has none. Reproduced as a half-cylinder boss standing in the block's
+footprint and taller than it. On the gated version the witness boolean
+happened to come out in two shells there, so the rung declined by chance,
+not by the gate.
+
+The rung now also proves the old boss is a full cylinder of material over
+the wall's levels (`old_boss_is_solid`), from exact topology:
+- no source edge but the wall's enters the open cylinder slab: lines in
+  closed form, circles across the axis over their whole circle, tilted
+  circle arcs by their exact box over their own angles, any other curve by
+  its faces' boxes;
+- no face covers a point of it: each plane cuts the slab in a convex section
+  that no edge reaches, so one exact boundary test there decides it, and
+  any other face whose box meets the slab declines;
+- one point of the slab classifies inside.
+
+A flat, a flat on part of the height, two flats, a keyway or a flat in a
+block side all leave boundary inside the old cylinder, and the check alone
+declines each (unit test on the check alone; the generator's plain parts,
+seed 31's tangent pinch among them, pass it). It costs no pass in the run.
+
+**Review round 3 (Opus 5.5, medium)** found no hole in the check and
+raised three items, all taken. A rung-level test now pins the check: the
+half-cylinder boss is refused by it at three radii, and with the call
+removed the test fails (the shrink to r5 is refused later, by the
+point-by-point comparison). A plane not along the axis that misses the axis
+between the levels, however near horizontal, and a circle not across the
+axis to rounding now go through their boxes, so a cap tilted by a hair
+cannot slip a sliver past the check. The check's documentation now says its
+face boxes are conservative bounds, not exact geometry. The run is
+unchanged.
+
+Follow-ups: the witness strip and cutter failures, mostly a boss tangent to
+a block side and taller than the block (esaueng/remus#2072); history for a
+topology-changing result, so the journaled and blend-group routes can take
+the rung (esaueng/remus#2073); blends run into the wall (esaueng/remus#2074);
+unmeasurable surface points and open meshes (esaueng/remus#2075).
