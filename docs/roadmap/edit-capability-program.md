@@ -596,7 +596,9 @@ topology rather than surface samples (review of #2076, below):
   strip's levels or reach, or lies wholly behind the side planes;
 - every face that is not a wall neighbour and whose box meets the new
   cylinder's region is a plane along or across the axis with no inner loop,
-  no concave edge, and only convex or tangent edges near the new wall.
+  no concave edge, and only convex or tangent edges near the new wall;
+- the old boss is a full cylinder of material over the wall's levels (round
+  2 of the review, below).
 
 A pocket, a pad or any other feature on or near the old or new boss
 declines there.
@@ -718,6 +720,34 @@ the new wall reaches). The suggestion to reuse the first rung's witness in
 the second was declined: the first rung builds it only when the rebuild
 succeeds, which is the minority of second-rung cases, and sharing it would
 thread state through the journaled path's shared function.
+
+**Review round 2 (Sol 6.2, high; cut off by a content filter before it
+finished).** It reported a wrong result on the gated version: a
+half-cylinder boss whose milled flat runs its full height, grown, came back
+as a full cylinder, filling the flat that the topology-preserving rebuild
+keeps. Its exact geometry was not captured. The hole is a flat that is the
+wall's only side plane: the flat then bounds the side planes' prism itself,
+so it passed as a block side, and the fuse put a full turn back where the
+part has none. Reproduced as a half-cylinder boss standing in the block's
+footprint and taller than it. On the gated version the witness boolean
+happened to come out in two shells there, so the rung declined by chance,
+not by the gate.
+
+The rung now also proves the old boss is a full cylinder of material over
+the wall's levels (`old_boss_is_solid`), from exact topology:
+- no source edge but the wall's enters the open cylinder slab: lines in
+  closed form, circles across the axis over their whole circle, tilted
+  circle arcs by their exact box over their own angles, any other curve by
+  its faces' boxes;
+- no face covers a point of it: each plane cuts the slab in a convex section
+  that no edge reaches, so one exact boundary test there decides it, and
+  any other face whose box meets the slab declines;
+- one point of the slab classifies inside.
+
+A flat, a flat on part of the height, two flats, a keyway or a flat in a
+block side all leave boundary inside the old cylinder, and the check alone
+declines each (unit test on the check alone; the generator's plain parts,
+seed 31's tangent pinch among them, pass it). It costs no pass in the run.
 
 Follow-ups: the witness strip and cutter failures, mostly a boss tangent to
 a block side and taller than the block (esaueng/remus#2072); history for a

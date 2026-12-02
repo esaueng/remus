@@ -101,6 +101,7 @@ pub(super) fn boolean_rung(
     sharp_sides_and_caps(source, solid, face, cylinder)?;
     let (topo, result, reading) = build_witness(source, solid, face, cylinder, new_radius)?;
     construction_understands(source, solid, face, &reading)?;
+    old_boss_is_solid(source, solid, face, &reading)?;
     connected_like_source(source, solid, &topo, result)?;
     matches_reading(source, solid, &topo, result, &reading, seed)?;
     Ok((topo, result))
@@ -384,6 +385,258 @@ fn edge_meets(
             (a.min(c[2]), b.max(c[2]))
         });
     Ok(!(w_max < levels[0] || w_min > levels[1]) && hull_distance_from_axis(&corners) < radius)
+}
+
+/// The old boss is a full cylinder of material over the wall's levels, so
+/// the cylinder the fuse puts back at the new radius is the part's own
+/// (re-check of #2076: a half-cylinder boss standing above its block, whose
+/// flat was the wall's only side plane, came back as a full cylinder).
+///
+/// Read from exact topology, not samples. Let `R` be the open region within
+/// the old radius, less a margin, between the wall's levels, less a margin.
+/// No edge of the source other than the wall's enters `R`: lines in closed
+/// form, circles across the axis over their whole circle, anything else by a
+/// box that holds it. Every plane cuts `R` in a convex section whose boundary
+/// no edge then reaches, so a face on that plane holds all of it or none: the
+/// source's boundary test at one point of the section decides it. Any other
+/// face whose box meets `R` declines. With no boundary inside `R`, one point
+/// of `R` classified inside the source puts all of `R` inside it.
+fn old_boss_is_solid(
+    topo: &Topology,
+    solid: SolidId,
+    face: FaceId,
+    reading: &Reading,
+) -> Result<(), Disagreement> {
+    use remus_topology::edge::EdgeCurve;
+    let regions = Regions { reading };
+    let radius = reading.radius;
+    let origin_scale = reading.origin.0.iter().fold(radius, |a, b| a.max(b.abs()));
+    let margin = radius.mul_add(1e-6, 10.0 * origin_scale.mul_add(1e-12, 1e-7));
+    let inner = radius - margin;
+    let [lo, hi] = reading.levels;
+    let levels = [lo + margin, hi - margin];
+    if inner <= 0.0 || levels[1] <= levels[0] {
+        return disagree("the old boss has no interior to read");
+    }
+    let mid = 0.5 * (levels[0] + levels[1]);
+    let wall_edges: std::collections::BTreeSet<usize> = face_edges(topo, face)?
+        .iter()
+        .map(|edge| edge.index())
+        .collect();
+    let adjacency = AdjacencyIndex::build(topo, solid)?;
+    let box_meets = |min: Point3, max: Point3| {
+        let corners: Vec<[f64; 3]> = (0..8)
+            .map(|corner| {
+                let pick = |bit: usize, low: f64, high: f64| {
+                    if corner & bit == 0 { low } else { high }
+                };
+                regions.local(Point3::new(
+                    pick(1, min.x(), max.x()),
+                    pick(2, min.y(), max.y()),
+                    pick(4, min.z(), max.z()),
+                ))
+            })
+            .collect();
+        let (w_min, w_max) = corners
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), c| {
+                (a.min(c[2]), b.max(c[2]))
+            });
+        w_max > levels[0] && w_min < levels[1] && hull_distance_from_axis(&corners) < inner
+    };
+    let inside = || disagree::<()>("the old boss is not a full cylinder of material");
+
+    for edge in remus_topology::explorer::solid_edges(topo, solid)? {
+        if wall_edges.contains(&edge.index()) {
+            continue;
+        }
+        let data = topo.edge(edge)?;
+        let start = topo.vertex(data.start())?.point();
+        let end = topo.vertex(data.end())?.point();
+        let enters = match data.curve() {
+            EdgeCurve::Line => {
+                let (a, b) = (regions.local(start), regions.local(end));
+                // The part of the segment between the levels, then its
+                // distance from the axis.
+                let dw = b[2] - a[2];
+                let (t0, t1) = if dw.abs() <= f64::EPSILON * (a[2].abs() + b[2].abs() + 1.0) {
+                    if a[2] > levels[0] && a[2] < levels[1] {
+                        (0.0, 1.0)
+                    } else {
+                        (1.0, 0.0)
+                    }
+                } else {
+                    let (ta, tb) = ((levels[0] - a[2]) / dw, (levels[1] - a[2]) / dw);
+                    (ta.min(tb).max(0.0), ta.max(tb).min(1.0))
+                };
+                t0 <= t1 && {
+                    let at = |t: f64| [t.mul_add(b[0] - a[0], a[0]), t.mul_add(b[1] - a[1], a[1])];
+                    let (p, q) = (at(t0), at(t1));
+                    let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+                    let length = dx.mul_add(dx, dy * dy);
+                    let t = if length > 0.0 {
+                        (-(p[0].mul_add(dx, p[1] * dy)) / length).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    t.mul_add(dx, p[0]).hypot(t.mul_add(dy, p[1])) < inner
+                }
+            }
+            EdgeCurve::Circle(circle) => {
+                let centre = regions.local(circle.center());
+                let along = super::unit(circle.normal())?.dot(reading.axis).abs();
+                if along >= 1.0 - 1e-9 {
+                    centre[2] > levels[0]
+                        && centre[2] < levels[1]
+                        && (centre[0].hypot(centre[1]) - circle.radius()).abs() < inner
+                } else {
+                    let (min, max) = arc_box(circle, data.strict_domain().ok());
+                    box_meets(min, max)
+                }
+            }
+            EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => {
+                // A box of the faces the edge bounds holds it.
+                let mut meets = false;
+                for &bounded in adjacency.faces_for_edge(edge) {
+                    let bounds = crate::measure::face_bounding_box(topo, bounded)?;
+                    meets |= box_meets(bounds.min, bounds.max);
+                }
+                meets
+            }
+        };
+        if enters {
+            return inside();
+        }
+    }
+
+    let classifier = PreparedSolid::prepare(topo, solid)
+        .map_err(|error| Disagreement(format!("classifier preparation failed: {error}")))?;
+    let part = diagonal(topo, solid)?;
+    let band = SURFACE_REL.mul_add(part, SURFACE_ABS);
+    for source_face in solid_faces(topo, solid)? {
+        if source_face == face {
+            continue;
+        }
+        let data = topo.face(source_face)?;
+        let normal = if matches!(data.surface(), FaceSurface::Plane { .. }) {
+            data.effective_plane_normal()
+        } else {
+            None
+        };
+        let Some(normal) = normal else {
+            let bounds = crate::measure::face_bounding_box(topo, source_face)?;
+            if box_meets(bounds.min, bounds.max) {
+                return inside();
+            }
+            continue;
+        };
+        let normal = super::unit(normal)?;
+        let Some(&first) = face_edges(topo, source_face)?.first() else {
+            continue;
+        };
+        let on_plane = regions.local(topo.vertex(topo.edge(first)?.start())?.point());
+        let (nu, nv, nw) = (
+            normal.dot(reading.u),
+            normal.dot(reading.v),
+            normal.dot(reading.axis),
+        );
+        let offset = nu.mul_add(on_plane[0], nv.mul_add(on_plane[1], nw * on_plane[2]));
+        // A point of the plane's section of R: on the axis where the plane
+        // crosses it between the levels, or, for a plane along the axis,
+        // its point nearest the axis at mid-level.
+        let section = if nw.abs() > 1e-9 {
+            let level = offset / nw;
+            (level > levels[0] && level < levels[1]).then_some([0.0, 0.0, level])
+        } else {
+            let across = nu.hypot(nv);
+            (offset.abs() < inner * across).then(|| {
+                [
+                    nu * offset / (across * across),
+                    nv * offset / (across * across),
+                    mid,
+                ]
+            })
+        };
+        let Some(section) = section else {
+            if nw.abs() > 1e-9 && nw.abs() < 1.0 - 1e-9 {
+                // An oblique plane may cut R off the axis.
+                let bounds = crate::measure::face_bounding_box(topo, source_face)?;
+                if box_meets(bounds.min, bounds.max) {
+                    return inside();
+                }
+            }
+            continue;
+        };
+        if classifier
+            .is_point_on_boundary(regions.world(section), band)
+            .map_err(|error| Disagreement(format!("boundary test failed: {error}")))?
+        {
+            return inside();
+        }
+    }
+    let options = ClassifyOptions {
+        tolerance: band,
+        ..ClassifyOptions::default()
+    };
+    if classifier
+        .classify_point(regions.world([0.0, 0.0, mid]), &options)
+        .map_err(|error| Disagreement(format!("classification failed: {error}")))?
+        != PointClassification::Inside
+    {
+        return inside();
+    }
+    Ok(())
+}
+
+/// The axis-aligned box of a circle's arc over `domain` (its angles; the
+/// whole circle without one): each coordinate is a sinusoid in the angle,
+/// so its extremes over the arc are at the arc's ends or where the
+/// sinusoid turns inside it. Grown by a rounding margin.
+fn arc_box(circle: &remus_math::curves::Circle3D, domain: Option<(f64, f64)>) -> (Point3, Point3) {
+    let (c, r, u, v) = (
+        circle.center(),
+        circle.radius(),
+        circle.u_axis(),
+        circle.v_axis(),
+    );
+    let (t0, t1) = domain
+        .filter(|(t0, t1)| {
+            t0.is_finite() && t1.is_finite() && t1 > t0 && t1 - t0 < std::f64::consts::TAU
+        })
+        .unwrap_or((0.0, std::f64::consts::TAU));
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for k in 0..3 {
+        let (a, b) = (u.0[k], v.0[k]);
+        let value = |t: f64| r.mul_add(a.mul_add(t.cos(), b * t.sin()), c.0[k]);
+        let mut take = |t: f64| {
+            let w = value(t);
+            min[k] = min[k].min(w);
+            max[k] = max[k].max(w);
+        };
+        take(t0);
+        take(t1);
+        let turn = b.atan2(a);
+        // Every turning angle `turn + n π` inside the arc.
+        let first = ((t0 - turn) / std::f64::consts::PI).ceil();
+        // A span of at most a full turn holds at most three of them.
+        for step in 0..3 {
+            let t = (first + f64::from(step)).mul_add(std::f64::consts::PI, turn);
+            if t <= t1 {
+                take(t);
+            }
+        }
+        let slack = 1e-12f64.mul_add(r + c.0[k].abs(), 1e-12);
+        min[k] -= slack;
+        max[k] += slack;
+    }
+    (
+        Point3::new(min[0], min[1], min[2]),
+        Point3::new(max[0], max[1], max[2]),
+    )
 }
 
 /// How a planar source face lies to the wall's axis.
@@ -858,8 +1111,8 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::{
-        Side, build_witness, construction_understands, hull_distance_from_axis, matches_reading,
-        reading_side, side,
+        Side, arc_box, build_witness, construction_understands, hull_distance_from_axis,
+        matches_reading, old_boss_is_solid, reading_side, side,
     };
     use crate::boolean::{BooleanOp, boolean};
     use crate::primitives::{make_box, make_cylinder};
@@ -943,6 +1196,45 @@ mod tests {
         gate(Some(([0.0, 10.0, 21.5], 1e-4, BooleanOp::Fuse))).unwrap();
     }
 
+    /// An arc's box holds every point of the arc and is tight at its
+    /// extremes: a tilted circle over a quarter turn, a span crossing angle
+    /// zero, and the whole circle.
+    #[test]
+    fn arc_box_holds_the_arc_and_no_more() {
+        use remus_math::vec::{Point3, Vec3};
+        let circle = remus_math::curves::Circle3D::new(
+            Point3::new(1.0, -2.0, 3.0),
+            Vec3::new(0.3, -0.4, 0.8),
+            2.5,
+        )
+        .unwrap();
+        for (t0, t1) in [
+            (0.2, 1.8),
+            (-0.7, 0.9),
+            (5.5, 7.0),
+            (0.0, std::f64::consts::TAU),
+        ] {
+            let (min, max) = arc_box(&circle, Some((t0, t1)));
+            let mut seen_min = [f64::INFINITY; 3];
+            let mut seen_max = [f64::NEG_INFINITY; 3];
+            for i in 0..=100_000 {
+                let t = (t1 - t0).mul_add(f64::from(i) / 100_000.0, t0);
+                let p = circle.evaluate(t);
+                for k in 0..3 {
+                    assert!(
+                        p.0[k] >= min.0[k] && p.0[k] <= max.0[k],
+                        "{t0}..{t1}: {p:?}"
+                    );
+                    seen_min[k] = seen_min[k].min(p.0[k]);
+                    seen_max[k] = seen_max[k].max(p.0[k]);
+                }
+            }
+            for k in 0..3 {
+                assert!(seen_min[k] - min.0[k] < 1e-8 && max.0[k] - seen_max[k] < 1e-8);
+            }
+        }
+    }
+
     /// The box's distance from the axis: zero when its projection holds the
     /// axis, the distance to its nearest side or corner otherwise.
     #[test]
@@ -964,6 +1256,157 @@ mod tests {
         assert!((hull_distance_from_axis(&boxed([2.0, -1.0], [3.0, 1.0])) - 2.0).abs() < 1e-15);
         let corner = hull_distance_from_axis(&boxed([3.0, 4.0], [5.0, 6.0]));
         assert!((corner - 5.0).abs() < 1e-15, "{corner}");
+    }
+
+    /// A block of `size` at `corner` with a boss of `radius` and `height`
+    /// about `centre` less the box `[min, max]` (none for a plain boss), cut
+    /// from the boss alone and fused on; and its wall of `radius`.
+    fn milled(
+        topo: &mut Topology,
+        (corner, size): ([f64; 2], [f64; 3]),
+        (centre, radius, height): ([f64; 2], f64, f64),
+        cut: Option<([f64; 3], [f64; 3])>,
+    ) -> (SolidId, FaceId) {
+        let block = make_box(topo, size[0], size[1], size[2]).unwrap();
+        transform_solid(topo, block, &Mat4::translation(corner[0], corner[1], 0.0)).unwrap();
+        let boss = make_cylinder(topo, radius, height).unwrap();
+        transform_solid(topo, boss, &Mat4::translation(centre[0], centre[1], 0.0)).unwrap();
+        let tool = cut.map(|(min, max)| {
+            let tool = make_box(topo, max[0] - min[0], max[1] - min[1], max[2] - min[2]).unwrap();
+            transform_solid(topo, tool, &Mat4::translation(min[0], min[1], min[2])).unwrap();
+            tool
+        });
+        // Cut from the boss alone, or (where the engine cannot fuse that)
+        // from the fused part.
+        let milled_first = tool.and_then(|tool| {
+            let copy = crate::copy::copy_solid(topo, boss).ok()?;
+            let boss = boolean(topo, BooleanOp::Cut, copy, tool).ok()?;
+            crate::compound_ops::fuse_solids(topo, &[block, boss]).ok()
+        });
+        let body = match (milled_first, tool) {
+            (Some(body), _) => body,
+            (None, Some(tool)) => {
+                let fused = crate::compound_ops::fuse_solids(topo, &[block, boss]).unwrap();
+                crate::heal::unify_faces_checked(topo, fused).unwrap();
+                boolean(topo, BooleanOp::Cut, fused, tool).unwrap()
+            }
+            (None, None) => crate::compound_ops::fuse_solids(topo, &[block, boss]).unwrap(),
+        };
+        crate::heal::unify_faces_checked(topo, body).unwrap();
+        let walls: Vec<FaceId> = solid_faces(topo, body)
+            .unwrap()
+            .into_iter()
+            .filter(|&face| {
+                matches!(topo.face(face).unwrap().surface(),
+                    FaceSurface::Cylinder(c) if (c.radius() - radius).abs() < 1e-9)
+            })
+            .collect();
+        assert_eq!(walls.len(), 1);
+        (body, walls[0])
+    }
+
+    /// The edit's reading of growing `wall` by one, from the wall alone (the
+    /// old-boss check reads only its frame, radius and levels).
+    fn reading_of(topo: &Topology, wall: FaceId) -> super::Reading {
+        let FaceSurface::Cylinder(cylinder) = topo.face(wall).unwrap().surface().clone() else {
+            unreachable!()
+        };
+        let axis = cylinder.axis().normalize().unwrap();
+        let u = (cylinder.x_axis() - axis * cylinder.x_axis().dot(axis))
+            .normalize()
+            .unwrap();
+        let (base, height) = super::super::axial_extent(topo, wall, &cylinder).unwrap();
+        let low = (base - cylinder.origin()).dot(axis);
+        super::Reading {
+            origin: cylinder.origin(),
+            axis,
+            u,
+            v: axis.cross(u),
+            radius: cylinder.radius(),
+            new_radius: cylinder.radius() + 1.0,
+            levels: [low, low + height],
+            reach: cylinder.radius() * 1.02,
+            over: height * 0.05,
+            prism: None,
+        }
+    }
+
+    /// The old-boss check alone declines every milled boss of the re-check
+    /// of #2076 (a half cylinder and a boss short of a half turn standing
+    /// above the block, seed 246's boss with a flat over its whole height or
+    /// its upper half, a keyway, a flat in the block's side plane), and
+    /// passes the generator's plain parts (seed 246, seed 77's corner, seed
+    /// 232's tangent boss, seed 31's pinch).
+    #[test]
+    fn the_old_boss_check_declines_milled_bosses() {
+        let seed_246 = ([-34.0, -8.5], [66.5, 35.0, 21.5]);
+        let boss_246 = ([32.5, -4.25], 4.25, 17.0);
+        let tall = ([0.0, 0.0], [40.0, 30.0, 10.0]);
+        let milled_cases = [
+            (
+                tall,
+                ([20.0, 15.0], 6.0, 20.0),
+                ([20.0, 5.0, -1.0], [30.0, 25.0, 21.0]),
+                "half cylinder",
+            ),
+            (
+                tall,
+                ([20.0, 15.0], 6.0, 20.0),
+                ([18.0, 5.0, -1.0], [30.0, 25.0, 21.0]),
+                "short of half",
+            ),
+            (
+                seed_246,
+                boss_246,
+                ([32.5, -1.5, -1.0], [40.0, 2.0, 18.0]),
+                "full-height flat",
+            ),
+            (
+                seed_246,
+                boss_246,
+                ([32.5, -1.5, 8.0], [40.0, 2.0, 18.0]),
+                "part-height flat",
+            ),
+            (
+                tall,
+                ([20.0, 32.0], 6.0, 20.0),
+                ([12.0, 31.5, -1.0], [15.0, 32.5, 21.0]),
+                "keyway",
+            ),
+            (
+                ([0.0, 0.0], [40.0, 30.0, 20.0]),
+                ([40.0, 30.0], 6.0, 20.0),
+                ([40.0, 24.0, -1.0], [50.0, 40.0, 21.0]),
+                "flat in a block side",
+            ),
+        ];
+        for (block, boss, cut, label) in milled_cases {
+            let mut topo = Topology::new();
+            let (body, wall) = milled(&mut topo, block, boss, Some(cut));
+            let error =
+                old_boss_is_solid(&topo, body, wall, &reading_of(&topo, wall)).expect_err(label);
+            assert!(error.0.contains("full cylinder"), "{label}: {error:?}");
+        }
+        let plain_cases = [
+            (seed_246, boss_246),
+            (
+                ([-37.0, 25.0], [66.5, 42.0, 30.0]),
+                ([-37.5, 30.25], 5.25, 30.0),
+            ),
+            (
+                ([25.5, -8.0], [63.5, 79.5, 16.5]),
+                ([89.0, 64.25], 7.25, 16.5),
+            ),
+            (
+                ([31.0, 25.0], [35.5, 45.5, 28.0]),
+                ([32.25, 61.5], 9.0, 40.0),
+            ),
+        ];
+        for (block, boss) in plain_cases {
+            let mut topo = Topology::new();
+            let (body, wall) = milled(&mut topo, block, boss, None);
+            old_boss_is_solid(&topo, body, wall, &reading_of(&topo, wall)).unwrap();
+        }
     }
 
     /// The check accepts the boolean construction of the edit it reads, and

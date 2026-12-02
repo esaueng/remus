@@ -460,3 +460,243 @@ fn a_pocket_or_pad_clear_of_the_boss_keeps_the_resize() {
         );
     }
 }
+
+/// Seed 246's part with the box `[min, max]` cut from it (a flat, a
+/// keyway or a corner of the boss), and its boss wall.
+fn seed_246_cut(topo: &mut Topology, cuts: &[([f64; 3], [f64; 3])]) -> (SolidId, FaceId) {
+    let mut body = block_with_boss(
+        topo,
+        [-34.0, -8.5],
+        [66.5, 35.0, 21.5],
+        [32.5, -4.25],
+        4.25,
+        17.0,
+    );
+    for &(min, max) in cuts {
+        let tool = make_box(topo, max[0] - min[0], max[1] - min[1], max[2] - min[2]).unwrap();
+        transform_solid(topo, tool, &Mat4::translation(min[0], min[1], min[2])).unwrap();
+        body = remus_operations::boolean::boolean(
+            topo,
+            remus_operations::boolean::BooleanOp::Cut,
+            body,
+            tool,
+        )
+        .unwrap();
+        remus_operations::heal::unify_faces_checked(topo, body).unwrap();
+    }
+    let wall = boss_wall(topo, body, 4.25);
+    (body, wall)
+}
+
+/// Growing a boss whose wall is not a full turn of material beyond the
+/// block refuses `unproven` with the source unchanged: the boolean rung
+/// would fuse a full cylinder where the part has a flat, a keyway or a
+/// second flat (re-check of #2076).
+fn milled_boss_refuses(cuts: &[([f64; 3], [f64; 3])], label: &str) {
+    let mut topo = Topology::new();
+    let (body, wall) = seed_246_cut(&mut topo, cuts);
+    let counts = explorer::solid_entity_counts(&topo, body).unwrap();
+    let volume = remus_operations::measure::solid_volume(&topo, body, 1e-4).unwrap();
+    let outcome = resize_cylindrical_face(&mut topo, body, wall, 5.0);
+    let error = match outcome {
+        Ok(resized) => {
+            let built = remus_operations::measure::solid_volume(&topo, resized, 1e-4).unwrap();
+            panic!("{label}: the resize built a body of volume {built} (source {volume})")
+        }
+        Err(error) => error,
+    };
+    assert_eq!(
+        error.refusal_kind(),
+        remus_operations::RefusalKind::Unproven,
+        "{label}: {error}"
+    );
+    assert_eq!(
+        explorer::solid_entity_counts(&topo, body).unwrap(),
+        counts,
+        "{label}"
+    );
+    let after = remus_operations::measure::solid_volume(&topo, body, 1e-4).unwrap();
+    assert!(
+        (after - volume).abs() <= 1e-12 * volume,
+        "{label}: {after} vs {volume}"
+    );
+}
+
+/// Seed 246's boss with a flat in the plane `y = −1.5` over its whole
+/// height (the wall stays one face, from the block corner round to the
+/// flat).
+#[test]
+fn a_boss_with_a_full_height_flat_refuses() {
+    milled_boss_refuses(
+        &[([32.5, -1.5, -1.0], [40.0, 2.0, 18.0])],
+        "full-height flat",
+    );
+}
+
+/// The same flat over the boss's upper half only.
+#[test]
+fn a_boss_with_a_flat_on_part_of_its_height_refuses() {
+    milled_boss_refuses(
+        &[([32.5, -1.5, 8.0], [40.0, 2.0, 18.0])],
+        "part-height flat",
+    );
+}
+
+/// That flat and a second one in the plane `x = 35.5`: the resize refuses
+/// (the wall's rims are no longer read as a quarter wall's) and leaves the
+/// source as it was.
+#[test]
+fn a_boss_with_two_flats_refuses() {
+    let mut topo = Topology::new();
+    let (body, wall) = seed_246_cut(
+        &mut topo,
+        &[
+            ([32.5, -1.5, -1.0], [40.0, 2.0, 18.0]),
+            ([35.5, -10.0, -1.0], [40.0, 2.0, 18.0]),
+        ],
+    );
+    let counts = explorer::solid_entity_counts(&topo, body).unwrap();
+    assert!(resize_cylindrical_face(&mut topo, body, wall, 5.0).is_err());
+    assert_eq!(explorer::solid_entity_counts(&topo, body).unwrap(), counts);
+}
+
+/// A block with a milled boss fused on: a cylinder of `radius` and
+/// `height` about `centre` less the box `[min, max]` (cut through the whole
+/// cylinder first), fused with the block and unified.
+fn block_with_milled_boss(
+    topo: &mut Topology,
+    block: ([f64; 2], [f64; 3]),
+    (centre, radius, height): ([f64; 2], f64, f64),
+    (min, max): ([f64; 3], [f64; 3]),
+) -> SolidId {
+    use remus_operations::boolean::{BooleanOp, boolean};
+    let (corner, size) = block;
+    let block = make_box(topo, size[0], size[1], size[2]).unwrap();
+    transform_solid(topo, block, &Mat4::translation(corner[0], corner[1], 0.0)).unwrap();
+    let boss = make_cylinder(topo, radius, height).unwrap();
+    transform_solid(topo, boss, &Mat4::translation(centre[0], centre[1], 0.0)).unwrap();
+    let tool = make_box(topo, max[0] - min[0], max[1] - min[1], max[2] - min[2]).unwrap();
+    transform_solid(topo, tool, &Mat4::translation(min[0], min[1], min[2])).unwrap();
+    let boss = boolean(topo, BooleanOp::Cut, boss, tool).unwrap();
+    let body = remus_operations::compound_ops::fuse_solids(topo, &[block, boss]).unwrap();
+    remus_operations::heal::unify_faces_checked(topo, body).unwrap();
+    body
+}
+
+/// A half-cylinder boss (a cylinder cut along a plane through its axis)
+/// standing in the block's footprint and taller than it, so above the block
+/// its flat is the wall's only side plane (the re-check of #2076), and a
+/// boss cut 2 short of its axis (less than half a turn). Grown, neither may come back as
+/// a full cylinder.
+#[test]
+fn a_half_cylinder_boss_above_the_block_refuses() {
+    use remus_operations::RefusalKind::{Unproven, Unsupported};
+    // Short of a half turn, the wall is refused as unsupported before any
+    // verify-after rung runs.
+    for (flat, kind, label) in [
+        (20.0, Unproven, "half cylinder"),
+        (18.0, Unsupported, "boss short of a half turn"),
+    ] {
+        let mut topo = Topology::new();
+        let body = block_with_milled_boss(
+            &mut topo,
+            ([0.0, 0.0], [40.0, 30.0, 10.0]),
+            ([20.0, 15.0], 6.0, 20.0),
+            ([flat, 5.0, -1.0], [30.0, 25.0, 21.0]),
+        );
+        assert_refuses_unchanged(&mut topo, body, 6.0, 7.0, kind, label);
+    }
+}
+
+/// A boss over the block's `y_max` side, taller than the block, with a
+/// keyway the length of its `−x` side: the wall stays one face.
+#[test]
+fn a_boss_with_a_keyway_refuses() {
+    let mut topo = Topology::new();
+    let body = block_with_milled_boss(
+        &mut topo,
+        ([0.0, 0.0], [40.0, 30.0, 10.0]),
+        ([20.0, 32.0], 6.0, 20.0),
+        ([12.0, 31.5, -1.0], [15.0, 32.5, 21.0]),
+    );
+    assert_refuses_unchanged(
+        &mut topo,
+        body,
+        6.0,
+        7.0,
+        remus_operations::RefusalKind::Unproven,
+        "keyway",
+    );
+}
+
+/// A boss over the block's corner whose flat lies in the block's `x_max`
+/// plane, so the flat and the block side are one face: the boss outside the
+/// block is a quarter cylinder. Grown to r7 it stays one (the block plus a
+/// quarter disc over the height), with no material past the flat.
+#[test]
+fn a_boss_with_a_flat_in_a_block_side_keeps_the_flat() {
+    let mut topo = Topology::new();
+    let mut body = block_with_boss(
+        &mut topo,
+        [0.0, 0.0],
+        [40.0, 30.0, 20.0],
+        [40.0, 30.0],
+        6.0,
+        20.0,
+    );
+    let tool = make_box(&mut topo, 10.0, 16.0, 22.0).unwrap();
+    transform_solid(&mut topo, tool, &Mat4::translation(40.0, 24.0, -1.0)).unwrap();
+    body = remus_operations::boolean::boolean(
+        &mut topo,
+        remus_operations::boolean::BooleanOp::Cut,
+        body,
+        tool,
+    )
+    .unwrap();
+    remus_operations::heal::unify_faces_checked(&mut topo, body).unwrap();
+    let wall = boss_wall(&topo, body, 6.0);
+    let resized = resize_cylindrical_face(&mut topo, body, wall, 7.0).unwrap();
+    assert_solid(
+        &topo,
+        resized,
+        20.0f64.mul_add(0.25 * PI * 49.0, 40.0 * 30.0 * 20.0),
+        &[
+            ([36.0, 35.5, 10.0], Inside),
+            ([41.0, 31.0, 10.0], Outside),
+            ([41.0, 29.0, 10.0], Outside),
+        ],
+        "flat in a block side",
+    );
+}
+
+/// Resizing `body`'s boss wall of `radius` to `new_radius` refuses with
+/// `kind` and leaves the source as it was.
+fn assert_refuses_unchanged(
+    topo: &mut Topology,
+    body: SolidId,
+    radius: f64,
+    new_radius: f64,
+    kind: remus_operations::RefusalKind,
+    label: &str,
+) {
+    let wall = boss_wall(topo, body, radius);
+    let counts = explorer::solid_entity_counts(topo, body).unwrap();
+    let volume = remus_operations::measure::solid_volume(topo, body, 1e-4).unwrap();
+    match resize_cylindrical_face(topo, body, wall, new_radius) {
+        Ok(resized) => panic!(
+            "{label}: built volume {} (source {volume})",
+            remus_operations::measure::solid_volume(topo, resized, 1e-4).unwrap()
+        ),
+        Err(error) => assert_eq!(error.refusal_kind(), kind, "{label}: {error}"),
+    }
+    assert_eq!(
+        explorer::solid_entity_counts(topo, body).unwrap(),
+        counts,
+        "{label}"
+    );
+    let after = remus_operations::measure::solid_volume(topo, body, 1e-4).unwrap();
+    assert!(
+        (after - volume).abs() <= 1e-12 * volume,
+        "{label}: {after} vs {volume}"
+    );
+}
