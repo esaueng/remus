@@ -749,6 +749,17 @@ block side all leave boundary inside the old cylinder, and the check alone
 declines each (unit test on the check alone; the generator's plain parts,
 seed 31's tangent pinch among them, pass it). It costs no pass in the run.
 
+**Review round 3 (Opus 5.5, medium)** found no hole in the check and
+raised three items, all taken. A rung-level test now pins the check: the
+half-cylinder boss is refused by it at three radii, and with the call
+removed the test fails (the shrink to r5 is refused later, by the
+point-by-point comparison). A plane not along the axis that misses the axis
+between the levels, however near horizontal, and a circle not across the
+axis to rounding now go through their boxes, so a cap tilted by a hair
+cannot slip a sliver past the check. The check's documentation now says its
+face boxes are conservative bounds, not exact geometry. The run is
+unchanged.
+
 Follow-ups: the witness strip and cutter failures, mostly a boss tangent to
 a block side and taller than the block (esaueng/remus#2072); history for a
 topology-changing result, so the journaled and blend-group routes can take

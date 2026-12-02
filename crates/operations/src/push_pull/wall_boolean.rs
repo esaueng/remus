@@ -392,15 +392,21 @@ fn edge_meets(
 /// (re-check of #2076: a half-cylinder boss standing above its block, whose
 /// flat was the wall's only side plane, came back as a full cylinder).
 ///
-/// Read from exact topology, not samples. Let `R` be the open region within
-/// the old radius, less a margin, between the wall's levels, less a margin.
-/// No edge of the source other than the wall's enters `R`: lines in closed
-/// form, circles across the axis over their whole circle, anything else by a
-/// box that holds it. Every plane cuts `R` in a convex section whose boundary
+/// Read from the topology and conservative bounds, not from sampled
+/// surface points. Let `R` be the open region within the old radius, less a
+/// margin, between the wall's levels, less a margin. No edge of the source
+/// other than the wall's enters `R`: lines in closed form, circles across
+/// the axis (to rounding) over their whole circle, other circles by their
+/// exact box over their own angles, and any other curve by the boxes of the
+/// faces it bounds. Every plane cuts `R` in a convex section whose boundary
 /// no edge then reaches, so a face on that plane holds all of it or none: the
-/// source's boundary test at one point of the section decides it. Any other
-/// face whose box meets `R` declines. With no boundary inside `R`, one point
-/// of `R` classified inside the source puts all of `R` inside it.
+/// source's boundary test at one point of the section decides it; a plane
+/// not along the axis that misses the axis between the levels, and any
+/// curved face, declines when its box meets `R`. Those face boxes come from
+/// [`crate::measure::face_bounding_box`], which starts from vertices and
+/// grows them for curvature; the check is sound only as far as those boxes
+/// hold their faces. With no boundary inside `R`, one point of `R`
+/// classified inside the source puts all of `R` inside it.
 fn old_boss_is_solid(
     topo: &Topology,
     solid: SolidId,
@@ -485,7 +491,9 @@ fn old_boss_is_solid(
             EdgeCurve::Circle(circle) => {
                 let centre = regions.local(circle.center());
                 let along = super::unit(circle.normal())?.dot(reading.axis).abs();
-                if along >= 1.0 - 1e-9 {
+                // The closed form only for a circle across the axis to
+                // rounding: a tilted one reaches above and below its centre.
+                if along >= 1.0 - 4.0 * f64::EPSILON {
                     centre[2] > levels[0]
                         && centre[2] < levels[1]
                         && (centre[0].hypot(centre[1]) - circle.radius()).abs() < inner
@@ -561,8 +569,10 @@ fn old_boss_is_solid(
             })
         };
         let Some(section) = section else {
-            if nw.abs() > 1e-9 && nw.abs() < 1.0 - 1e-9 {
-                // An oblique plane may cut R off the axis.
+            if nw.abs() > 1e-9 {
+                // A plane that is not along the axis and misses it between
+                // the levels may still cut R off the axis (a cap tilted by
+                // a hair, crossing the axis just past the wall's level).
                 let bounds = crate::measure::face_bounding_box(topo, source_face)?;
                 if box_meets(bounds.min, bounds.max) {
                     return inside();
@@ -1111,8 +1121,8 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::{
-        Side, arc_box, build_witness, construction_understands, hull_distance_from_axis,
-        matches_reading, old_boss_is_solid, reading_side, side,
+        Side, arc_box, boolean_rung, build_witness, construction_understands,
+        hull_distance_from_axis, matches_reading, old_boss_is_solid, reading_side, side,
     };
     use crate::boolean::{BooleanOp, boolean};
     use crate::primitives::{make_box, make_cylinder};
@@ -1194,6 +1204,34 @@ mod tests {
         gate(None).unwrap();
         gate(Some(([0.0, 10.0, 21.0], 0.5, BooleanOp::Cut))).unwrap();
         gate(Some(([0.0, 10.0, 21.5], 1e-4, BooleanOp::Fuse))).unwrap();
+    }
+
+    /// Through the whole rung, the half-cylinder boss standing above its
+    /// block (re-check of #2076) is refused by the old-boss check, before
+    /// any later check: its flat is the wall's only side plane, which every
+    /// earlier gate accepts as a block side. Without the check the rung
+    /// declines here only because the witness comes out in two shells.
+    #[test]
+    fn the_rung_refuses_a_half_cylinder_boss_by_the_old_boss_check() {
+        let mut topo = Topology::new();
+        let (body, wall) = milled(
+            &mut topo,
+            ([0.0, 0.0], [40.0, 30.0, 10.0]),
+            ([20.0, 15.0], 6.0, 20.0),
+            Some(([20.0, 5.0, -1.0], [30.0, 25.0, 21.0])),
+        );
+        let FaceSurface::Cylinder(cylinder) = topo.face(wall).unwrap().surface().clone() else {
+            unreachable!()
+        };
+        for radius in [5.0, 6.5, 7.0] {
+            let error = boolean_rung(&topo, body, wall, &cylinder, radius, 7)
+                .err()
+                .unwrap_or_else(|| panic!("r{radius}: the rung built the half cylinder"));
+            assert!(
+                error.0.contains("not a full cylinder of material"),
+                "r{radius}: {error:?}"
+            );
+        }
     }
 
     /// An arc's box holds every point of the arc and is tight at its
