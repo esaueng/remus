@@ -353,7 +353,10 @@ fn strip_and_regrow(
         let strip_label = format!("{label} strip at scale {s}");
         let stripped = match boolean(&mut topo, BooleanOp::Cut, body, tool) {
             Ok(stripped) => stripped,
-            Err(_) if refusable.contains(&s) => continue,
+            Err(_) if refusable.contains(&s) => {
+                assert_source_untouched(&topo, body, part, &strip_label);
+                continue;
+            }
             Err(error) => panic!("{strip_label}: {error}"),
         };
         assert_solid(
@@ -384,6 +387,107 @@ fn strip_and_regrow(
             &fuse_label,
         );
     }
+}
+
+/// After a refusal, `body` is still `part` as a fresh build makes it: the
+/// same face, edge and vertex counts, the same bounding box to 1e-12 of its
+/// size, the same validation report, and material where the part has it (in the block,
+/// in the boss above it and beside it) but not beyond the block or above the
+/// boss.
+fn assert_source_untouched(topo: &Topology, body: SolidId, part: Part, label: &str) {
+    let mut fresh_topo = Topology::new();
+    let fresh = build(&mut fresh_topo, part);
+    assert_eq!(
+        explorer::solid_entity_counts(topo, body).unwrap(),
+        explorer::solid_entity_counts(&fresh_topo, fresh).unwrap(),
+        "{label}: refusal changed the source's face, edge and vertex counts"
+    );
+    let got = remus_operations::measure::solid_bounding_box(topo, body).unwrap();
+    let want = remus_operations::measure::solid_bounding_box(&fresh_topo, fresh).unwrap();
+    let size = (want.max - want.min).length();
+    assert!(
+        (got.min - want.min).length() <= 1e-12 * size
+            && (got.max - want.max).length() <= 1e-12 * size,
+        "{label}: refusal moved the source's box: {got:?}, fresh {want:?}"
+    );
+    let issues = |topo: &Topology, solid: SolidId| {
+        remus_operations::validate::validate_solid(topo, solid)
+            .unwrap()
+            .issues
+            .iter()
+            .map(|issue| format!("{:?}: {}", issue.severity, issue.description))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        issues(topo, body),
+        issues(&fresh_topo, fresh),
+        "{label}: refusal changed the source's validation report"
+    );
+    let [x0, y0] = part.min;
+    let [sx, sy, top] = part.size;
+    let [cx, cy] = part.centre;
+    let (r, h) = (part.radius, part.height);
+    // The boss beside the block: along the line from the block's centre
+    // through the axis, most of a radius past the axis.
+    let (bx, by) = (0.5f64.mul_add(sx, x0), 0.5f64.mul_add(sy, y0));
+    let reach = (cx - bx).hypot(cy - by);
+    let (ux, uy) = ((cx - bx) / reach, (cy - by) / reach);
+    let probes = [
+        ([bx, by, 0.5 * top], Inside),
+        ([cx, cy, 0.5 * (top + h)], Inside),
+        (
+            [
+                (0.9 * r).mul_add(ux, cx),
+                (0.9 * r).mul_add(uy, cy),
+                0.5 * top,
+            ],
+            Inside,
+        ),
+        ([cx, cy, 0.1f64.mul_add(r, h)], Outside),
+        ([x0 + sx + r, by, 0.5 * top], Outside),
+        ([x0 - 2.5 * r, by, 0.5 * top], Outside),
+    ];
+    let options = ClassifyOptions::default();
+    for ([x, y, z], want) in probes {
+        let point = Point3::new(x, y, z);
+        assert_eq!(
+            classify_point(&fresh_topo, fresh, point, &options).unwrap(),
+            want,
+            "{label}: fresh part at ({x}, {y}, {z})"
+        );
+        assert_eq!(
+            classify_point(topo, body, point, &options).unwrap(),
+            want,
+            "{label}: source after the refusal at ({x}, {y}, {z})"
+        );
+    }
+}
+
+/// The refusal check is no weaker than the review asked: a source moved by
+/// a millionth of its size along `x` is told apart from the fresh part.
+#[test]
+#[should_panic(expected = "refusal moved the source's box")]
+fn a_translated_source_is_not_untouched() {
+    let part = SEED_31;
+    let mut moved = part;
+    moved.min[0] += 1e-6 * part.size[0];
+    moved.centre[0] += 1e-6 * part.size[0];
+    let mut topo = Topology::new();
+    let body = build(&mut topo, moved);
+    assert_source_untouched(&topo, body, part, "translated");
+}
+
+/// The same check tells a boss of another radius apart from the part, by
+/// its probes when its box does not move.
+#[test]
+#[should_panic(expected = "refusal")]
+fn a_resized_source_is_not_untouched() {
+    let part = SEED_514;
+    let mut resized = part;
+    resized.radius *= 0.5;
+    let mut topo = Topology::new();
+    let body = build(&mut topo, resized);
+    assert_source_untouched(&topo, body, part, "resized");
 }
 
 /// Seed 31: the strip, if built, leaves the block whole, the cusp at its
@@ -554,8 +658,8 @@ fn resize_case(
 }
 
 /// `part`'s boss resized to `new_radius` where the witness strip still
-/// refuses: the resize either refuses and leaves the source as it was, or
-/// builds the body [`resize_case`] checks.
+/// refuses: the resize either refuses and leaves the source as it was
+/// ([`assert_source_untouched`]), or builds the body [`resize_case`] checks.
 fn resize_case_or_refusal(
     part: Part,
     new_radius: f64,
@@ -565,7 +669,6 @@ fn resize_case_or_refusal(
 ) {
     let mut topo = Topology::new();
     let body = build(&mut topo, part);
-    let before = remus_operations::measure::solid_volume(&topo, body, 1e-4).unwrap();
     let wall = boss_wall(&topo, body, part.radius);
     if let Ok(resized) = resize_cylindrical_face(&mut topo, body, wall, new_radius) {
         boss_wall(&topo, resized, new_radius);
@@ -578,17 +681,7 @@ fn resize_case_or_refusal(
             label,
         );
     } else {
-        let after = remus_operations::measure::solid_volume(&topo, body, 1e-4).unwrap();
-        assert!(
-            (after - before).abs() <= 1e-12 * before,
-            "{label}: refusal changed the source volume {before} -> {after}"
-        );
-        assert!(
-            remus_operations::validate::validate_solid(&topo, body)
-                .unwrap()
-                .is_valid(),
-            "{label}: refusal left the source invalid"
-        );
+        assert_source_untouched(&topo, body, part, label);
     }
 }
 
