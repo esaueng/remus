@@ -2918,13 +2918,18 @@ pub(super) fn tessellate_nonplanar_cdt(
     use remus_math::vec::Point2;
     use remus_topology::edge::EdgeId;
 
-    // A torus face's cycles that touch its outer wire join it into one
-    // boundary walk (see `touching_cycles`); other carriers keep their
+    // A torus or cylinder face's cycles that touch its outer wire join it
+    // into one boundary walk (see `remus_topology::touching_cycles`): a
+    // unified torus band, or a cylinder wall whose lower part, seam slit and
+    // upper ring came out as separate cycles. Other carriers keep their
     // wires exactly as stored.
-    let chart_wires = touching_cycles::chart_wires(
+    let chart_wires = remus_topology::touching_cycles::chart_walks(
         topo,
         face_data,
-        matches!(face_data.surface(), FaceSurface::Torus(_)),
+        matches!(
+            face_data.surface(),
+            FaceSurface::Torus(_) | FaceSurface::Cylinder(_)
+        ),
     )?;
     let outer_edges: &[remus_topology::wire::OrientedEdge] = &chart_wires.outer;
     let tol_dup = 1e-10;
@@ -3293,8 +3298,8 @@ pub(super) fn tessellate_nonplanar_cdt(
 
     // A spliced walk is a chart polygon only if its lift closes: the step
     // back from the last sample to the first, read in the unwrapped chart,
-    // must be one boundary step, not a period. A spliced torus boundary that
-    // still winds a period bounds no cut-open chart region; refuse it as an
+    // must be one boundary step, not a period. A spliced boundary that still
+    // winds a period bounds no cut-open chart region; refuse it as an
     // unspliced winding hole is refused below.
     if chart_wires.spliced
         && let (Some(first), Some(last)) = (boundary_uv.first(), boundary_uv.last())
@@ -3302,7 +3307,10 @@ pub(super) fn tessellate_nonplanar_cdt(
             || (first.1 - last.1).abs() > std::f64::consts::PI)
     {
         return Err(crate::OperationsError::InvalidInput {
-            reason: "torus boundary winds a parameter period".into(),
+            reason: format!(
+                "{} boundary winds a parameter period",
+                face_data.surface().type_tag()
+            ),
         });
     }
 
@@ -3910,6 +3918,7 @@ pub(super) fn tessellate_nonplanar_cdt(
             && let Some(extra) = stepped_rim_interior_points(
                 topo,
                 face_data,
+                outer_edges,
                 (u_min, u_max, v_min, v_max),
                 &boundary_uv,
                 n_u,
@@ -4800,8 +4809,12 @@ fn eval_surface_point(surface: &FaceSurface, u: f64, v: f64) -> Point3 {
 /// Interior `(u, v)` samples supporting the bands around a rim step on a
 /// cylinder/cone wall.
 ///
+/// `outer` is the outer boundary walk the chart triangulates: the stored
+/// outer wire, or with touching cycles spliced in (a unified wall's upper
+/// ring carries the top level, see `remus_topology::touching_cycles`).
+///
 /// Returns `None` when the face is not a stepped-rim wall (fewer than three
-/// distinct axial rim-circle levels on the outer wire), so plain two-level
+/// distinct axial rim-circle levels on the outer walk), so plain two-level
 /// walls keep exactly their existing mid-v row. Otherwise returns samples on
 /// full-width subdivision rows between consecutive rim levels — each band no
 /// taller than the base grid's u-column spacing — plus, under every boundary
@@ -4813,6 +4826,7 @@ fn eval_surface_point(surface: &FaceSurface, u: f64, v: f64) -> Point3 {
 fn stepped_rim_interior_points(
     topo: &Topology,
     face_data: &remus_topology::face::Face,
+    outer: &[remus_topology::wire::OrientedEdge],
     uv_range: (f64, f64, f64, f64),
     boundary_uv: &[(f64, f64)],
     n_u: usize,
@@ -4820,8 +4834,6 @@ fn stepped_rim_interior_points(
     let (u_min, u_max, v_min, v_max) = uv_range;
     let du = u_max - u_min;
     let tolerance = remus_math::tolerance::Tolerance::default().linear;
-    let wire = topo.wire(face_data.outer_wire()).ok();
-    let Some(wire) = wire else { return Ok(None) };
     let level_of = |point: Point3| -> Option<f64> {
         match face_data.surface() {
             FaceSurface::Cylinder(cyl) => Some((point - cyl.origin()).dot(cyl.axis())),
@@ -4848,12 +4860,12 @@ fn stepped_rim_interior_points(
     // rule: its vertices are wherever the intersection happened to end, and
     // seeding rows there changes meshes that blend and classification checks
     // on cross-drilled bores depend on (`pclass_curved_blend`).
-    let rim_and_axial_only = wire.edges().iter().all(|oriented| {
+    let rim_and_axial_only = outer.iter().all(|oriented| {
         topo.edge(oriented.edge())
             .is_ok_and(|edge| matches!(edge.curve(), EdgeCurve::Line | EdgeCurve::Circle(_)))
     });
     let mut levels = Vec::<f64>::new();
-    for oriented in wire.edges() {
+    for oriented in outer {
         let Ok(edge) = topo.edge(oriented.edge()) else {
             return Ok(None);
         };
@@ -6177,7 +6189,6 @@ mod collapsed_boundary;
 pub(super) mod cone_fold_repair;
 mod cylinder_strip;
 mod sheared_chart;
-mod touching_cycles;
 
 /// Prefer the carrier's own chart, then test great-circle frames against the
 /// entire sampled boundary. A meridian's normal alone does not identify the

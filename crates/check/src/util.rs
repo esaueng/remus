@@ -92,6 +92,130 @@ pub fn face_polygon(topo: &Topology, face_id: FaceId) -> Result<Vec<Point3>, Che
     wire_polygon(topo, face.outer_wire())
 }
 
+/// Whether the trim readers ([`face_trim_polygons`]) read `surface`'s face
+/// as one boundary walk with its touching cycles spliced in.
+///
+/// A cylinder wall that face unification merged across its seam can hold
+/// its region as several closed wires that meet at the seam's vertices (a
+/// lower part, a seam slit and a full upper ring; see
+/// [`remus_topology::touching_cycles`]). Read as an outer loop and holes,
+/// the ring and the slit are subtracted from a loop they do not lie in, so
+/// points of the face read as off it. Joined, the walk crosses the seam
+/// once each way and closes in the `(u, v)` chart, as a primitive wall's
+/// does. The torus reads winding loops by orientation instead
+/// (`AnalyticUvTrim::wraps`) and keeps its stored wires; no other carrier
+/// has been seen with touching cycles, so each keeps its stored wires too.
+#[must_use]
+pub const fn trim_splices_touching_cycles(surface: &FaceSurface) -> bool {
+    matches!(surface, FaceSurface::Cylinder(_))
+}
+
+/// The outer and hole trim polygons of a face as the classifier, boundary
+/// test and distance query read them.
+///
+/// They are [`face_polygon`] and [`face_hole_polygons`], except that on a
+/// carrier where
+/// [`trim_splices_touching_cycles`] holds, inner cycles sharing a vertex
+/// with the outer walk are spliced into it first. On every other face, and
+/// on a cylinder face whose inner wires touch nothing, the polygons
+/// are exactly [`face_polygon`] and [`face_hole_polygons`].
+///
+/// # Errors
+///
+/// Returns an error if any topology entity referenced by the face is missing.
+pub fn face_trim_polygons(
+    topo: &Topology,
+    face_id: FaceId,
+) -> Result<(Vec<Point3>, Vec<Vec<Point3>>), CheckError> {
+    let Some(walks) = spliced_walks(topo, face_id)? else {
+        return Ok((
+            face_polygon(topo, face_id)?,
+            face_hole_polygons(topo, face_id)?,
+        ));
+    };
+    let outer = walk_polygon_curve_sampled_except(
+        topo,
+        &walks.outer,
+        CLOSED_CURVE_SAMPLES,
+        OPEN_CURVE_SAMPLES,
+        &[],
+    )?;
+    Ok((outer, walk_hole_polygons(topo, &walks.holes)?))
+}
+
+/// The outer polygon of [`face_trim_polygons`] alone.
+///
+/// # Errors
+///
+/// Returns an error if any topology entity referenced by the face is missing.
+pub fn face_trim_outer_polygon(
+    topo: &Topology,
+    face_id: FaceId,
+) -> Result<Vec<Point3>, CheckError> {
+    match spliced_walks(topo, face_id)? {
+        Some(walks) => walk_polygon_curve_sampled_except(
+            topo,
+            &walks.outer,
+            CLOSED_CURVE_SAMPLES,
+            OPEN_CURVE_SAMPLES,
+            &[],
+        ),
+        None => face_polygon(topo, face_id),
+    }
+}
+
+/// The hole polygons of [`face_trim_polygons`] alone.
+///
+/// # Errors
+///
+/// Returns an error if any topology entity referenced by the face is missing.
+pub fn face_trim_hole_polygons(
+    topo: &Topology,
+    face_id: FaceId,
+) -> Result<Vec<Vec<Point3>>, CheckError> {
+    match spliced_walks(topo, face_id)? {
+        Some(walks) => walk_hole_polygons(topo, &walks.holes),
+        None => face_hole_polygons(topo, face_id),
+    }
+}
+
+/// The face's boundary walks when [`trim_splices_touching_cycles`] holds
+/// and some inner cycle was spliced into the outer walk; `None` otherwise,
+/// so the stored wires are read exactly as before.
+fn spliced_walks(
+    topo: &Topology,
+    face_id: FaceId,
+) -> Result<Option<remus_topology::touching_cycles::ChartWalks>, CheckError> {
+    let face = topo.face(face_id)?;
+    if face.inner_wires().is_empty() || !trim_splices_touching_cycles(face.surface()) {
+        return Ok(None);
+    }
+    let walks = remus_topology::touching_cycles::chart_walks(topo, face, true)?;
+    Ok(walks.spliced.then_some(walks))
+}
+
+/// One polygon per hole walk, outlined as [`face_hole_polygons`] outlines
+/// the face's inner wires.
+fn walk_hole_polygons(
+    topo: &Topology,
+    holes: &[Vec<remus_topology::wire::OrientedEdge>],
+) -> Result<Vec<Vec<Point3>>, CheckError> {
+    let mut polygons = Vec::with_capacity(holes.len());
+    for hole in holes {
+        let poly = walk_polygon_curve_sampled_except(
+            topo,
+            hole,
+            CLOSED_CURVE_SAMPLES,
+            OPEN_CURVE_SAMPLES,
+            &[],
+        )?;
+        if poly.len() >= 3 {
+            polygons.push(poly);
+        }
+    }
+    Ok(polygons)
+}
+
 /// Build a polygon from a wire by sampling vertex positions plus closed and
 /// open curved edges.
 ///
@@ -175,11 +299,29 @@ pub(crate) fn wire_polygon_curve_sampled_except(
     open_samples: usize,
     chords: &[remus_topology::edge::EdgeId],
 ) -> Result<Vec<Point3>, CheckError> {
-    let wire = topo.wire(wire_id)?;
+    walk_polygon_curve_sampled_except(
+        topo,
+        topo.wire(wire_id)?.edges(),
+        closed_samples,
+        open_samples,
+        chords,
+    )
+}
+
+/// [`wire_polygon_curve_sampled_except`] over a closed walk of oriented
+/// edges rather than a stored wire (a face boundary with its touching
+/// cycles spliced in, see [`face_trim_polygons`]).
+fn walk_polygon_curve_sampled_except(
+    topo: &Topology,
+    walk: &[remus_topology::wire::OrientedEdge],
+    closed_samples: usize,
+    open_samples: usize,
+    chords: &[remus_topology::edge::EdgeId],
+) -> Result<Vec<Point3>, CheckError> {
     let mut pts: Vec<Point3> = Vec::new();
     let mut prev_end: Option<remus_topology::vertex::VertexId> = None;
 
-    for oe in wire.edges() {
+    for oe in walk {
         let edge = topo.edge(oe.edge())?;
         let curve = edge.curve();
         let start_vid = edge.start();
@@ -576,7 +718,8 @@ fn expand_aabb_for_curve(aabb: &mut Aabb3, curve: &EdgeCurve, start: Point3, end
 
 /// Compute the axis-aligned bounding box of a face.
 ///
-/// Starts from the wire vertex positions, expands for curved-edge extent,
+/// Starts from the outer and inner wires' vertex positions, expands for
+/// curved-edge extent,
 /// then expands for surface curvature (spheres, cylinders, tori, NURBS).
 ///
 /// # Errors
@@ -619,6 +762,25 @@ pub fn face_aabb(topo: &Topology, face_id: FaceId) -> Result<Aabb3, CheckError> 
             topo.vertex(edge.start())?.point(),
             topo.vertex(edge.end())?.point(),
         );
+    }
+    // Inner wires bound the face too. A hole inside the outer loop adds
+    // nothing, so its box is unchanged bit for bit; but a periodic face can
+    // hold part of its region in a cycle that only touches the outer wire
+    // (a unified cylinder wall's full upper ring, see
+    // `remus_topology::touching_cycles`), and a box of the outer wire alone
+    // then misses that part: the classifier's ray BVH pruned the face from
+    // rays crossing it.
+    for &inner in face.inner_wires() {
+        for oe in topo.wire(inner)?.edges() {
+            let edge = topo.edge(oe.edge())?;
+            let start = topo.vertex(edge.start())?.point();
+            let end = topo.vertex(edge.end())?.point();
+            include_vertex(&mut aabb, start);
+            include_vertex(&mut aabb, end);
+            if !matches!(edge.curve(), EdgeCurve::Line) {
+                expand_aabb_for_curve(&mut aabb, edge.curve(), start, end);
+            }
+        }
     }
     expand_aabb_for_surface(&mut aabb, face.surface());
     Ok(aabb)
