@@ -1479,14 +1479,25 @@ rounds but could not remove them to sharp.
   coplanar with the face the band continues. Removal reads that cap as a
   retained face that the band's sharp vertex does not lie on, so the group
   has no sharp parent. The cylinder group route now tries again once on a
-  copy whose coplanar and same-carrier faces are merged first
-  (`heal::unify_faces_with_history`). The merge moves no point of the body.
-  The retry runs only when the plain copy recognizes the group but cannot
-  remove it, and a group found only on the merged copy answers only when
-  it builds: otherwise the route declines and the caller keeps the refusal
-  it had on main. A body the plain copy answers is answered as before.
-  - Face history is carried back through the merge: a merged face is the
-    image of every face it absorbed.
+  copy where those caps, and only those, are merged into the faces they
+  continue (`heal::unify_faces_with_history_where`). The retry runs only
+  when the plain copy recognizes the group but cannot remove it for its
+  caps, and a group found only on the merged copy answers only when it
+  builds: otherwise the route declines and the caller keeps the refusal it
+  had on main. A body the plain copy answers is answered as before.
+  - Only a merge group made of the removal's caps and exactly one other
+    face is merged. That face must be a plane, and each cap must lie on it:
+    the same plane and orientation, and every vertex, circle centre and
+    NURBS control point of its wires on the plane, to within 16 ulps of the
+    coordinates' magnitude. The bound covers rounding, since the fillet engine
+    writes a cap's carrier up to rounding of the face's (a normal component
+    of 3.7e-16, a signed zero), and nothing else. No other face of the body
+    is merged: the general merge's tolerance would fold faces a few
+    micrometres off a plane into it (the review of #2132 flattened a 5e-5
+    pyramid that way).
+  - Face history keeps one source per face: the face a cap continues is
+    the image of that face alone, and the caps are recorded deleted, so
+    edges between unchanged faces keep their persistent references.
   - Reuse of the source's recognized cluster (`source_cluster`) is off for
     merged copies, whose faces are not images of the caller's.
   - The face-move and prepared routes keep the plain copy.
@@ -1507,7 +1518,7 @@ unchanged.
 
 Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`
 profile, 16 local workers, on main at `32d42950`. Both columns are fresh
-runs taken back to back; the baseline is regenerated from the second.
+runs; the baseline is regenerated from the second.
 
 | Verdict | Main | With the fix |
 | --- | ---: | ---: |
@@ -1536,19 +1547,22 @@ the sharp resize's own partial-wall certificate refuses there (a
 nonplanar nonadjacent face, a sweep that may contact a source edge). That is the group route's existing typed refusal in place of the
 certificate's. No other class changes.
 
-Latency (edit under test, the same machine and run pair):
+Latency (edit under test). The machine was shared, so the two binaries
+ran at the same time, 8 workers each, and saw the same load. Their verdicts
+match the 16-worker runs case for case.
 
 | Cases | Main median | With the fix median |
 | --- | ---: | ---: |
-| every decided case (4,596) | 43.3 ms | 45.8 ms |
-| passing in both (2,915) | 87.6 ms | 85.7 ms |
-| `boss_radius` refused in both (598) | 36.9 ms | 44.0 ms |
-| newly passing (53) | refused | 150 ms (max 478 ms) |
+| passing in both (2,915) | 84.8 ms | 84.4 ms |
+| `boss_radius` refused in both (490) | 32.8 ms | 35.3 ms |
+| newly passing (53) | refused | 149 ms (max 468 ms) |
+| every decided case (4,596) | 38.2 ms | 43.5 ms |
 
-The refusals pay for the merged retry where a group is recognized but
-does not remove (p95 of the refused boss cases falls, 511 to 454 ms);
-`move_face` and `blend_radius`, which this change does not touch, are
-within noise (9.4 and 41.9 ms against 9.1 and 41.9 ms).
+The refusals pay for the merged retry where a group is recognized but does
+not remove (2.5 ms at the median). The median over every decided case
+moves mostly because the 53 cases that now build are no longer quick
+refusals. `move_face` and `blend_radius`, which this change does not touch,
+are within noise (8.6 and 41.6 ms against 7.9 and 41.8 ms).
 
 ### Tests
 
@@ -1571,7 +1585,24 @@ The other cases in the file:
   serialization unchanged byte for byte.
 - **History.** The merged route reports the history of every source face.
   The boss and every cluster face are each modified into exactly one face,
-  and every horizontal planar face stays at its level.
+  the caps are deleted, no result face has two sources, and every
+  horizontal planar face stays at its level.
+- **A shallow pyramid on another face** (review of #2132). A 22 × 10
+  pyramid whose apex stands 5e-5 off the far side keeps its apex: the
+  resize matches the part built fresh with it, or refuses with the source
+  unchanged.
+- **A persistent reference to an untouched edge** (review of #2132). An
+  edge of the block bottom and its far side, recorded by a journaled face
+  move, still resolves to the same edge after a journaled resize through
+  the merged route. On the first version of this change it was unresolved,
+  because the bottom was the image of two faces.
+
+Unit tests in `blend_cluster/edit/cap_merge_tests.rs` run the merge filter
+on two fused boxes, whose top is several coplanar faces, with a pyramid
+5e-5 high over one side. The general merge flattens the pyramid. The
+filtered merge joins the top and leaves the pyramid. Pyramid faces named
+as caps of another are never merged, and a group with no cap stays as it
+stands.
 
 The four resize tests fail on main. A unit test in
 `blend_cluster/remove/tests.rs` runs `sharp_forward` with an ascending and

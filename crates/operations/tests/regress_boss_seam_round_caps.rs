@@ -37,10 +37,12 @@ use remus_offset::{OffsetError, UnsupportedMoveCause};
 use remus_operations::OperationsError;
 use remus_operations::blend_cluster::{recognize_blend_cluster, resize_cylinder_through_group};
 use remus_operations::blend_ops::fillet_cascade;
+use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::compound_ops::fuse_solids;
 use remus_operations::heal::unify_faces_checked;
+use remus_operations::journal_ops::{move_faces_journaled, resize_cylindrical_face_journaled};
 use remus_operations::measure::solid_volume;
-use remus_operations::primitives::{make_box, make_cylinder};
+use remus_operations::primitives::{make_box, make_convex_hull, make_cylinder};
 use remus_operations::push_pull::resize_cylindrical_face;
 use remus_operations::query::filter_filletable_edges;
 use remus_operations::tessellate::{
@@ -52,6 +54,8 @@ use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::explorer::{solid_edges, solid_faces, solid_vertices};
 use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::journal::EntityKind;
+use remus_topology::naming::{PersistentRef, Resolution, resolve};
 use remus_topology::solid::SolidId;
 
 /// A generator part: a block with its corner at `min` standing on `z = 0`,
@@ -308,9 +312,11 @@ fn a_resize_whose_rounds_do_not_rebuild_keeps_its_refusal_and_the_source() {
 }
 
 /// The merged copy's history is carried back to the caller's faces: every
-/// face of the result has an origin, the boss wall and its rounds keep
-/// theirs, and each round's end cap, merged into the block face it
-/// continues, is a source of that face's image.
+/// face of the result has an origin, every result face carries forward
+/// from at most one source face, the boss wall and its rounds keep their
+/// images, each round's end cap (merged into the block face it continues)
+/// is recorded deleted, and every other block top or bottom piece is
+/// modified into a face of its plane.
 #[test]
 fn the_merged_route_reports_the_history_of_every_source_face() {
     let mut topo = Topology::new();
@@ -318,6 +324,8 @@ fn the_merged_route_reports_the_history_of_every_source_face() {
     let boss = wall(&topo, body, TALL);
     let sources = solid_faces(&topo, body).unwrap();
     let cluster = recognize_blend_cluster(&topo, body, boss).unwrap();
+    let caps: Vec<usize> = cluster.boundary_faces.iter().map(|f| f.index()).collect();
+    assert!(!caps.is_empty(), "the rounds end in caps");
     let edit = resize_cylinder_through_group(&mut topo, body, boss, 2.75)
         .unwrap()
         .expect("the group route takes the rounded boss");
@@ -328,6 +336,15 @@ fn the_merged_route_reports_the_history_of_every_source_face() {
         .collect();
     let history = &edit.evolution;
     assert!(history.accounts_for_result(outputs.clone()), "{history:?}");
+    let mut sources_of: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (&input, images) in &history.modified {
+        for &image in images {
+            sources_of.entry(image).or_default().push(input);
+        }
+    }
+    for (image, inputs) in &sources_of {
+        assert_eq!(inputs.len(), 1, "face {image} has sources {inputs:?}");
+    }
     let new_boss = wall(
         &topo,
         edit.solid,
@@ -348,13 +365,15 @@ fn the_merged_route_reports_the_history_of_every_source_face() {
             face.index()
         );
     }
-    // Every planar source face on the block top or bottom (the block's
-    // pieces and the rounds' caps) is modified into a face of that plane.
+    for &cap in &caps {
+        assert!(history.deleted.contains(&cap), "cap {cap}: {history:?}");
+        assert!(!history.modified.contains_key(&cap), "cap {cap}");
+    }
     for &face in &sources {
         let FaceSurface::Plane { normal, d } = topo.face(face).unwrap().surface() else {
             continue;
         };
-        if normal.x().abs() > 1e-9 || normal.y().abs() > 1e-9 {
+        if normal.x().abs() > 1e-9 || normal.y().abs() > 1e-9 || caps.contains(&face.index()) {
             continue;
         }
         let level = d / normal.z();
@@ -370,5 +389,151 @@ fn the_merged_route_reports_the_history_of_every_source_face() {
             };
             assert!((d / normal.z() - level).abs() < 1e-9);
         }
+    }
+}
+
+/// The far `x = 62` side of `TALL` with a 22 × 10 pyramid on it whose apex
+/// stands 5e-5 off the side: its four faces are within the face merge's
+/// tolerance of the side, but not on it.
+fn tall_with_shallow_pyramid(topo: &mut Topology) -> SolidId {
+    with_shallow_pyramid(topo, TALL)
+}
+
+/// `part` rounded, with the pyramid fused onto its `x_max` side.
+fn with_shallow_pyramid(topo: &mut Topology, part: Part) -> SolidId {
+    let body = rounded(topo, part);
+    let x = part.min[0] + part.size[0];
+    let pyramid = make_convex_hull(
+        topo,
+        &[
+            Point3::new(x, 44.0, 4.5),
+            Point3::new(x, 66.0, 4.5),
+            Point3::new(x, 66.0, 14.5),
+            Point3::new(x, 44.0, 14.5),
+            Point3::new(x + 5e-5, 55.0, 9.5),
+        ],
+    )
+    .unwrap();
+    boolean(topo, BooleanOp::Fuse, body, pyramid).unwrap()
+}
+
+fn max_x(topo: &Topology, solid: SolidId) -> f64 {
+    solid_vertices(topo, solid)
+        .unwrap()
+        .into_iter()
+        .map(|vertex| topo.vertex(vertex).unwrap().point().x())
+        .fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// Review of #2132: the end-cap merge merges only the rounds' caps into the
+/// faces they continue, never another face of the body. The pyramid's faces
+/// lie within the general face merge's tolerance of the side they stand
+/// on; merging them would flatten the pyramid. The resize keeps the apex
+/// (and matches the part built fresh with it), or refuses and leaves the
+/// source as it was.
+#[test]
+fn the_cap_merge_leaves_a_shallow_pyramid_on_another_face() {
+    let mut topo = Topology::new();
+    let body = tall_with_shallow_pyramid(&mut topo);
+    let apex = TALL.min[0] + TALL.size[0] + 5e-5;
+    assert!((max_x(&topo, body) - apex).abs() < 1e-12);
+    let boss = wall(&topo, body, TALL);
+    let before = serialize_solid(&topo, body).unwrap();
+    match resize_cylindrical_face(&mut topo, body, boss, 2.75) {
+        Ok(result) => {
+            assert!(
+                (max_x(&topo, result) - apex).abs() < 1e-12,
+                "the pyramid's apex moved to x = {}",
+                max_x(&topo, result)
+            );
+            assert_sound(&topo, result, "pyramid");
+            let mut twin_topo = Topology::new();
+            let twin = with_shallow_pyramid(
+                &mut twin_topo,
+                Part {
+                    radius: 2.75,
+                    ..TALL
+                },
+            );
+            assert_eq!(census(&topo, result), census(&twin_topo, twin));
+            let (volume, expected) = (
+                solid_volume(&topo, result, 1e-3).unwrap(),
+                solid_volume(&twin_topo, twin, 1e-3).unwrap(),
+            );
+            assert!((volume - expected).abs() <= 1e-9 * expected);
+        }
+        Err(error) => {
+            assert_ne!(
+                error.refusal_kind(),
+                remus_operations::RefusalKind::Limit,
+                "{error:?}"
+            );
+            assert_eq!(serialize_solid(&topo, body).unwrap(), before);
+        }
+    }
+}
+
+/// The edge of the block's bottom and `x_max` side, as `(start, end)` in
+/// either order.
+fn find_bottom_x_max_edge(topo: &Topology, solid: SolidId, y_max: f64) -> Option<EdgeId> {
+    let x = TALL.min[0] + TALL.size[0];
+    let want = |p: Point3, y: f64| {
+        (p.x() - x).abs() < 1e-9 && (p.y() - y).abs() < 1e-9 && p.z().abs() < 1e-9
+    };
+    solid_edges(topo, solid).unwrap().into_iter().find(|&edge| {
+        let data = topo.edge(edge).unwrap();
+        let a = topo.vertex(data.start()).unwrap().point();
+        let b = topo.vertex(data.end()).unwrap().point();
+        (want(a, TALL.min[1]) && want(b, y_max)) || (want(b, TALL.min[1]) && want(a, y_max))
+    })
+}
+
+/// Review of #2132: a persistent reference to an edge the resize leaves as
+/// it was keeps resolving through the journaled resize. The block bottom
+/// takes the rounds' end caps into itself on the private copy; its history
+/// still comes from the one face it continues, so the edge it shares with
+/// the `x_max` side keeps its one pair of source faces.
+#[test]
+fn a_journaled_resize_keeps_a_reference_to_an_untouched_edge() {
+    let mut topo = Topology::new();
+    let body = rounded(&mut topo, TALL);
+    // Anchor: a journaled move of the block's `y_max` side, away from the
+    // boss, records every edge of the body.
+    let y_max = TALL.min[1] + TALL.size[1];
+    let side = solid_faces(&topo, body)
+        .unwrap()
+        .into_iter()
+        .find(|&face| {
+            matches!(topo.face(face).unwrap().surface(), FaceSurface::Plane { normal, d }
+                if (normal.y().abs() - 1.0).abs() < 1e-12 && (d.abs() - y_max).abs() < 1e-9)
+        })
+        .unwrap();
+    let moved = move_faces_journaled(&mut topo, body, &[side], 1.0).unwrap();
+    let edge = find_bottom_x_max_edge(&topo, moved.solid, y_max + 1.0).unwrap();
+    let reference = (0..usize::MAX)
+        .map(|index| PersistentRef::operation_output(moved.op, EntityKind::Edge, index))
+        .take_while(|reference| !matches!(resolve(&topo, reference), Resolution::NoMatch { .. }))
+        .find(|reference| {
+            matches!(resolve(&topo, reference), Resolution::Bound { entity, .. }
+                if entity.index == edge.index())
+        })
+        .expect("the move records the edge");
+    let (start, end) = {
+        let data = topo.edge(edge).unwrap();
+        (
+            topo.vertex(data.start()).unwrap().point(),
+            topo.vertex(data.end()).unwrap().point(),
+        )
+    };
+
+    let boss = wall(&topo, moved.solid, TALL);
+    let resized = resize_cylindrical_face_journaled(&mut topo, moved.solid, boss, 2.75).unwrap();
+    let after = find_bottom_x_max_edge(&topo, resized.solid, y_max + 1.0).unwrap();
+    let data = topo.edge(after).unwrap();
+    assert_eq!(topo.vertex(data.start()).unwrap().point(), start);
+    assert_eq!(topo.vertex(data.end()).unwrap().point(), end);
+    match resolve(&topo, &reference) {
+        Resolution::Bound { entity, .. } => assert_eq!(entity.index, after.index()),
+        other => panic!("the reference to the untouched edge: {other:?}"),
     }
 }
