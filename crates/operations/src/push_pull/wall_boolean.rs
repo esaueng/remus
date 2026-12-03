@@ -60,7 +60,7 @@ use remus_topology::explorer::{face_edges, solid_faces};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
-use super::wall_witness::{Reading, build_witness};
+use super::wall_witness::{BuiltWitness, Reading, construct_witness, plan_witness};
 use crate::tessellate::{TriangleMesh, tessellate_solid};
 use crate::verify_after::{
     BoundaryGauge, DEFLECTION_REL, Disagreement, SURFACE_ABS, SURFACE_REL, diagonal, disagree,
@@ -90,6 +90,11 @@ const PLANE_LEVELS: usize = 8;
 /// Build the resize of the outward partial wall `face` of `solid` to
 /// `new_radius` with the boolean engine, on a private arena, and accept it
 /// only when it matches the edit's reading. See the module docs.
+///
+/// `built` is the witness the rebuild rung already built for this edit, if
+/// it got that far: the same construction, taken instead of a second build.
+/// The checks that read only the source and the plan run first, so a part
+/// they decline never reaches the boolean engine.
 pub(super) fn boolean_rung(
     source: &Topology,
     solid: SolidId,
@@ -97,13 +102,24 @@ pub(super) fn boolean_rung(
     cylinder: &CylindricalSurface,
     new_radius: f64,
     seed: u64,
+    built: Option<BuiltWitness>,
 ) -> Result<(Topology, SolidId), Disagreement> {
     sharp_sides_and_caps(source, solid, face, cylinder)?;
-    let (topo, result, reading) = build_witness(source, solid, face, cylinder, new_radius)?;
-    construction_understands(source, solid, face, &reading)?;
-    old_boss_is_solid(source, solid, face, &reading)?;
+    let plan = plan_witness(source, solid, face, cylinder, new_radius)?;
+    let reading = &plan.reading;
+    old_boss_is_solid(source, solid, face, reading)?;
+    let (topo, result) = if let Some(built) = built {
+        built?
+    } else {
+        let _span = crate::performance::span("resize_cylinder.partial_wall.witness");
+        construct_witness(source, solid, &plan)?
+    };
+    // The allow-list gate reads the concavity of every edge near the new
+    // wall, and declines few of the parts the checks above pass, so it runs
+    // on a built witness only.
+    construction_understands(source, solid, face, reading)?;
     connected_like_source(source, solid, &topo, result)?;
-    matches_reading(source, solid, &topo, result, &reading, seed)?;
+    matches_reading(source, solid, &topo, result, reading, seed)?;
     Ok((topo, result))
 }
 
@@ -1120,9 +1136,10 @@ fn matches_reading(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+    use super::super::wall_witness::build_witness;
     use super::{
-        Side, arc_box, boolean_rung, build_witness, construction_understands,
-        hull_distance_from_axis, matches_reading, old_boss_is_solid, reading_side, side,
+        Side, arc_box, boolean_rung, construction_understands, hull_distance_from_axis,
+        matches_reading, old_boss_is_solid, reading_side, side,
     };
     use crate::boolean::{BooleanOp, boolean};
     use crate::primitives::{make_box, make_cylinder};
@@ -1206,11 +1223,30 @@ mod tests {
         gate(Some(([0.0, 10.0, 21.5], 1e-4, BooleanOp::Fuse))).unwrap();
     }
 
+    /// Run `f` with the phase trace on, returning its value, how many
+    /// witnesses it built and how many booleans it ran (every route the
+    /// boolean engine records).
+    fn boolean_work<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
+        crate::performance::configure(Some(|| 0.0));
+        let value = f();
+        let phases = crate::performance::drain();
+        crate::performance::configure(None);
+        let count =
+            |keep: &dyn Fn(&str) -> bool| phases.iter().filter(|phase| keep(phase.name)).count();
+        (
+            value,
+            count(&|name| name == "resize_cylinder.partial_wall.witness"),
+            count(&|name| name.starts_with("boolean.route.")),
+        )
+    }
+
     /// Through the whole rung, the half-cylinder boss standing above its
     /// block (re-check of #2076) is refused by the old-boss check, before
     /// any later check: its flat is the wall's only side plane, which every
     /// earlier gate accepts as a block side. Without the check the rung
-    /// declines here only because the witness comes out in two shells.
+    /// declines here only because the witness comes out in two shells. The
+    /// check reads only the source, so the refusal builds no witness and
+    /// runs no boolean.
     #[test]
     fn the_rung_refuses_a_half_cylinder_boss_by_the_old_boss_check() {
         let mut topo = Topology::new();
@@ -1224,14 +1260,58 @@ mod tests {
             unreachable!()
         };
         for radius in [5.0, 6.5, 7.0] {
-            let error = boolean_rung(&topo, body, wall, &cylinder, radius, 7)
+            let (outcome, witnesses, booleans) =
+                boolean_work(|| boolean_rung(&topo, body, wall, &cylinder, radius, 7, None));
+            let error = outcome
                 .err()
                 .unwrap_or_else(|| panic!("r{radius}: the rung built the half cylinder"));
             assert!(
                 error.0.contains("not a full cylinder of material"),
                 "r{radius}: {error:?}"
             );
+            assert_eq!((witnesses, booleans), (0, 0), "r{radius}: boolean work");
         }
+    }
+
+    /// The rung takes the witness the rebuild rung built for the same edit
+    /// instead of building it again: handed seed 77's witness at r5.5 it
+    /// accepts it with no boolean of its own, and handed a failed witness it
+    /// declines with that failure, again with no boolean. Left to itself it
+    /// builds the witness once.
+    #[test]
+    fn the_rung_takes_a_witness_already_built() {
+        let mut topo = Topology::new();
+        let (body, wall) = seed_77(&mut topo);
+        let FaceSurface::Cylinder(cylinder) = topo.face(wall).unwrap().surface().clone() else {
+            unreachable!()
+        };
+        let rung =
+            |built| boolean_work(|| boolean_rung(&topo, body, wall, &cylinder, 5.5, 7, built));
+
+        let (fresh, witnesses, booleans) = rung(None);
+        let (fresh_topo, fresh_body) = fresh.unwrap();
+        assert_eq!(witnesses, 1);
+        assert!(booleans >= 2, "the witness strips and fuses: {booleans}");
+
+        let built =
+            super::super::wall_witness::partial_wall_witness(&topo, body, wall, &cylinder, 5.5);
+        let (taken, witnesses, booleans) = rung(Some(built));
+        let (taken_topo, taken_body) = taken.unwrap();
+        assert_eq!((witnesses, booleans), (0, 0));
+        assert_eq!(
+            remus_topology::explorer::solid_entity_counts(&taken_topo, taken_body).unwrap(),
+            remus_topology::explorer::solid_entity_counts(&fresh_topo, fresh_body).unwrap(),
+        );
+
+        let failed = Err(super::Disagreement(
+            "witness strip: the engine refused".into(),
+        ));
+        let (declined, witnesses, booleans) = rung(Some(failed));
+        assert_eq!(
+            declined.err().unwrap().0,
+            "witness strip: the engine refused"
+        );
+        assert_eq!((witnesses, booleans), (0, 0));
     }
 
     /// An arc's box holds every point of the arc and is tight at its
