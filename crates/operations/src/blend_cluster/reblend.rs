@@ -531,7 +531,8 @@ fn is_two_stripe_corner(error: &OperationsError) -> bool {
 }
 
 /// The planned candidates again, each fillet stage taking from the next
-/// stage of the same radius the sharp edges that reach one of its vertices.
+/// stage of exactly the same radius the sharp edges that reach one of its
+/// vertices.
 ///
 /// The planned order rounds a group's concave runs first and the convex
 /// edges riding into their bands after, or everything in one call. Where a
@@ -549,7 +550,6 @@ fn corner_joined_plans(
     sharp_edges: &[Vec<EdgeId>],
     plans: &[Vec<ReblendStage>],
 ) -> Result<Vec<Vec<ReblendStage>>, OperationsError> {
-    let tolerance = Tolerance::new();
     let vertices_of = |sharp: usize| -> Result<Vec<usize>, OperationsError> {
         let mut out = Vec::new();
         for &edge in sharp_edges.get(sharp).map_or(&[][..], Vec::as_slice) {
@@ -571,7 +571,9 @@ fn corner_joined_plans(
                 || later.blend != StageBlend::Fillet
                 || !earlier.radii.is_empty()
                 || !later.radii.is_empty()
-                || !tolerance.approx_eq(earlier.radius, later.radius)
+                // Exactly one radius: an edge asked for at another radius,
+                // however close, is never rebuilt at the earlier stage's.
+                || earlier.radius.to_bits() != later.radius.to_bits()
             {
                 continue;
             }

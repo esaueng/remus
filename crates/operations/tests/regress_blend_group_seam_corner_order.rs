@@ -24,6 +24,7 @@
 
 use remus_math::mat::Mat4;
 use remus_math::vec::Point3;
+use remus_operations::blend_cluster::{ReblendStage, StageBlend, reblend_restoration};
 use remus_operations::blend_ops::fillet_cascade;
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::heal::unify_faces;
@@ -99,15 +100,12 @@ fn sharp(topo: &mut Topology, front: f64, boss: f64) -> SolidId {
     fused
 }
 
-/// [`sharp`] rounded in the user's order.
-fn rounded(topo: &mut Topology, front: f64, boss: f64) -> SolidId {
-    let mut solid = sharp(topo, front, boss);
-    // The seams with the boss (they lie on its wall) and the block top edges
-    // along x = 0 and y = front.
+/// The boss seams with the block's x = 0 and y = `front` faces, the arc
+/// where the boss leaves the block's top, and the two block top edges along
+/// x = 0 and y = `front`.
+fn seam_run(topo: &Topology, solid: SolidId, front: f64, boss: f64) -> Vec<EdgeId> {
     let on_boss = |p: Point3| near(p.x().hypot(p.y()), boss);
     let first = edges_where(topo, solid, |curve, a, b| {
-        // The vertical seams with the block's x = 0 and y = front faces, and
-        // the arc where the boss leaves the block's top.
         let seam = on_boss(a)
             && on_boss(b)
             && match curve {
@@ -136,11 +134,11 @@ fn rounded(topo: &mut Topology, front: f64, boss: f64) -> SolidId {
         lines, 4,
         "the two vertical seams and the two block top edges"
     );
-    // The top seam may come in more than one arc.
-    let count = first.len();
-    solid = round(topo, solid, &first, count);
-    // Then every other block edge round the top and down the free corners:
-    // the three free vertical edges and the x = X and y = Y top edges.
+    first
+}
+
+/// The block's three free vertical edges and its x = X and y = Y top edges.
+fn block_rest(topo: &Topology, solid: SolidId) -> Vec<EdgeId> {
     let rest = edges_where(topo, solid, |curve, a, b| {
         let line = matches!(curve, EdgeCurve::Line);
         let vertical =
@@ -150,6 +148,18 @@ fn rounded(topo: &mut Topology, front: f64, boss: f64) -> SolidId {
             && ((near(a.x(), X) && near(b.x(), X)) || (near(a.y(), Y) && near(b.y(), Y)));
         line && (vertical || top)
     });
+    assert_eq!(rest.len(), 5, "the block's other rounded edges");
+    rest
+}
+
+/// [`sharp`] rounded as the app's user built it: the seam run first (the
+/// top seam may come in more than one arc), then the rest of the block.
+fn rounded(topo: &mut Topology, front: f64, boss: f64) -> SolidId {
+    let mut solid = sharp(topo, front, boss);
+    let first = seam_run(topo, solid, front, boss);
+    let count = first.len();
+    solid = round(topo, solid, &first, count);
+    let rest = block_rest(topo, solid);
     round(topo, solid, &rest, 5)
 }
 
@@ -263,5 +273,59 @@ fn front_face_moves_and_the_boss_stays() {
             BOSS,
             &format!("move {distance}"),
         );
+    }
+}
+
+/// The corner-joined retry only joins stages of one exact radius: a convex
+/// edge asked for at a radius a hair off the seams' (within the linear
+/// tolerance) is never rebuilt at the seams' radius.
+#[test]
+fn joined_stages_keep_each_requested_radius() {
+    let mut topo = Topology::new();
+    let part = sharp(&mut topo, 0.0, BOSS);
+    let seams: Vec<EdgeId> = seam_run(&topo, part, 0.0, BOSS)
+        .into_iter()
+        .filter(|&edge| {
+            let (a, b) = ends(&topo, edge);
+            // The seams only: both ends on the boss.
+            near(a.x().hypot(a.y()), BOSS) && near(b.x().hypot(b.y()), BOSS)
+        })
+        .collect();
+    let convex: Vec<EdgeId> = seam_run(&topo, part, 0.0, BOSS)
+        .into_iter()
+        .filter(|edge| !seams.contains(edge))
+        .chain(block_rest(&topo, part))
+        .collect();
+    let sharp_edges: Vec<Vec<EdgeId>> = seams.iter().chain(&convex).map(|&e| vec![e]).collect();
+    let seam_indices: Vec<usize> = (0..seams.len()).collect();
+    let convex_indices: Vec<usize> = (seams.len()..sharp_edges.len()).collect();
+    let off = ROUND + 5e-8;
+    let plan = vec![
+        ReblendStage {
+            radius: ROUND,
+            blend: StageBlend::Fillet,
+            sharp_edges: seam_indices.clone(),
+            radii: Vec::new(),
+        },
+        ReblendStage {
+            radius: off,
+            blend: StageBlend::Fillet,
+            sharp_edges: convex_indices.clone(),
+            radii: Vec::new(),
+        },
+    ];
+    if let Ok(rebuilt) = reblend_restoration(&mut topo, part, &sharp_edges, &[plan]) {
+        for stage in &rebuilt.stages {
+            let wanted = if stage.sharp_edges.iter().all(|i| seam_indices.contains(i)) {
+                ROUND
+            } else {
+                assert!(
+                    stage.sharp_edges.iter().all(|i| convex_indices.contains(i)),
+                    "a stage mixed edges asked for at different radii: {stage:?}"
+                );
+                off
+            };
+            assert_eq!(stage.radius.to_bits(), wanted.to_bits(), "{stage:?}");
+        }
     }
 }
