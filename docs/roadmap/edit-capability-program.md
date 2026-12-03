@@ -1502,7 +1502,10 @@ rounds but could not remove them to sharp.
     vertices are the group's predicted sharp vertices. When any face
     bounding the group is not one, no cap is named and the route keeps
     main's refusal; a coplanar partition the caller made beside a round is
-    never merged.
+    never merged. Every distance in that reading is held to the model's
+    linear tolerance plus 16 ulps of the coordinates it was computed from,
+    an absolute bound, so a body decides the same wherever it stands (a
+    tilted circle counts as the distance its tilt moves its rim).
   - The merged face keeps the continued face's own plane, whatever the
     shell order: the merge takes its carrier from the face the caps
     continue, so a cap's rounding error never becomes the support plane.
@@ -1613,6 +1616,17 @@ The other cases in the file:
   them resolve, or it refuses with the source unchanged (it refuses, with
   main's `wall_boundary_curve`). On the second version of this change the
   partition was merged away and a reference to it was left dangling.
+- **A partition a hair off its support, far from the origin** (second
+  re-check of #2132). The same straight edge rerouted through
+  `(33.037128874149275, 35.003, 0)`, 0.003 off the block side, and the
+  cap's boss-foot arc replaced by the arc through the same ends whose
+  centre is 0.0007 off the boss axis along the chord's bisector (trimmed
+  like the original), each at the origin and moved 1e4 and 1e5 along z.
+  Every variant refuses with the source unchanged, or keeps both faces with
+  their references resolving. On the third version of this change the cap
+  test's tolerance was the linear tolerance times the largest coordinate,
+  so the arc read as a cap 1e4 out and the detour 1e5 out, and the resize
+  deleted the partition and left its reference dangling.
 
 Unit tests in `blend_cluster/edit/cap_merge_tests.rs` run the merge filter
 on two fused boxes, whose top is several coplanar faces, with a pyramid

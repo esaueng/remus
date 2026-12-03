@@ -29,8 +29,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
+use std::f64::consts::{PI, TAU};
 
 use remus_io::arena_io::serialize_solid;
+use remus_math::curves::Circle3D;
 use remus_math::mat::Mat4;
 use remus_math::vec::Point3;
 use remus_offset::{OffsetError, UnsupportedMoveCause};
@@ -540,33 +542,89 @@ fn a_journaled_resize_keeps_a_reference_to_an_untouched_edge() {
     }
 }
 
-/// `TALL` rounded, with the straight edge between the bottom round's end
-/// cap and the block bottom, from (33.031129, 35, 0) to (33.769696, 35, 0),
-/// replaced by two edges through `(38, 40, 0)`: a coplanar partition of the
-/// bottom that reaches well past the round. Returns the body and the
-/// detour vertex's position.
-fn tall_with_detoured_cap(topo: &mut Topology) -> (SolidId, Point3) {
-    let body = rounded(topo, TALL);
-    let near = |p: Point3, x: f64| {
-        (p.x() - x).abs() < 1e-5 && (p.y() - 35.0).abs() < 1e-9 && p.z().abs() < 1e-9
-    };
-    let edge = solid_edges(topo, body)
+/// How a test edits the bottom round's end cap on `TALL`.
+#[derive(Clone, Copy, Debug)]
+enum CapEdit {
+    /// The straight edge between the cap and the block bottom, from
+    /// (33.031129, 35, 0) to (33.769696, 35, 0), replaced by two edges
+    /// through this point: a coplanar partition of the bottom.
+    Detour(Point3),
+    /// The cap's arc of the boss foot (round (29, 33), r4.5), from
+    /// (33.292726, 34.35, 0) to (33.031129, 35, 0), replaced by the arc
+    /// through the same ends whose centre lies this far along the chord's
+    /// bisector, trimmed like it.
+    ShiftedArc(f64),
+}
+
+/// What marks the faces a [`CapEdit`] left: a vertex at a point, or a
+/// circle edge centred at one.
+#[derive(Clone, Copy, Debug)]
+enum Marker {
+    Vertex(Point3),
+    CircleCentre(Point3),
+}
+
+fn edge_between(
+    topo: &Topology,
+    solid: SolidId,
+    curve: impl Fn(&EdgeCurve) -> bool,
+    ends: [Point3; 2],
+) -> EdgeId {
+    let near = |p: Point3, q: Point3| (p - q).length() < 1e-5;
+    solid_edges(topo, solid)
         .unwrap()
         .into_iter()
         .find(|&edge| {
             let data = topo.edge(edge).unwrap();
             let a = topo.vertex(data.start()).unwrap().point();
             let b = topo.vertex(data.end()).unwrap().point();
-            matches!(data.curve(), EdgeCurve::Line)
-                && ((near(a, 33.031_129) && near(b, 33.769_696))
-                    || (near(b, 33.031_129) && near(a, 33.769_696)))
+            curve(data.curve())
+                && ((near(a, ends[0]) && near(b, ends[1]))
+                    || (near(b, ends[0]) && near(a, ends[1])))
         })
-        .expect("the cap's straight edge");
+        .expect("the cap's edge")
+}
+
+/// `TALL` rounded, its bottom cap edited by `edit` (the body still valid),
+/// then moved `dz` along z. Returns the body and the mark of the faces the
+/// edit left, where it stands.
+fn tall_with_edited_cap(topo: &mut Topology, edit: CapEdit, dz: f64) -> (SolidId, Marker) {
+    let body = rounded(topo, TALL);
+    let marker = match edit {
+        CapEdit::Detour(detour) => {
+            detour_cap(topo, body, detour);
+            Marker::Vertex(Point3::new(detour.x(), detour.y(), detour.z() + dz))
+        }
+        CapEdit::ShiftedArc(shift) => {
+            let centre = shift_cap_arc(topo, body, shift);
+            Marker::CircleCentre(Point3::new(centre.x(), centre.y(), centre.z() + dz))
+        }
+    };
+    assert!(validate_solid(topo, body).unwrap().is_valid(), "{edit:?}");
+    if dz != 0.0 {
+        transform_solid(topo, body, &Mat4::translation(0.0, 0.0, dz)).unwrap();
+        assert!(
+            validate_solid(topo, body).unwrap().is_valid(),
+            "{edit:?} at {dz}"
+        );
+    }
+    (body, marker)
+}
+
+fn detour_cap(topo: &mut Topology, body: SolidId, detour: Point3) {
+    let edge = edge_between(
+        topo,
+        body,
+        |curve| matches!(curve, EdgeCurve::Line),
+        [
+            Point3::new(33.031_129, 35.0, 0.0),
+            Point3::new(33.769_696, 35.0, 0.0),
+        ],
+    );
     let (start, end) = {
         let data = topo.edge(edge).unwrap();
         (data.start(), data.end())
     };
-    let detour = Point3::new(38.0, 40.0, 0.0);
     let via = topo.add_vertex(Vertex::new(detour, 1e-7));
     let first = topo.add_edge(Edge::new(start, via, EdgeCurve::Line));
     let second = topo.add_edge(Edge::new(via, end, EdgeCurve::Line));
@@ -601,12 +659,55 @@ fn tall_with_detoured_cap(topo: &mut Topology) -> (SolidId, Point3) {
         let holes = topo.face(face).unwrap().inner_wires().to_vec();
         topo.set_face_boundary_wires(face, wire, holes).unwrap();
     }
-    assert!(validate_solid(topo, body).unwrap().is_valid());
-    (body, detour)
 }
 
-/// Faces of `solid` with a vertex at `point`.
-fn faces_at(topo: &Topology, solid: SolidId, point: Point3) -> Vec<FaceId> {
+/// Replaces the cap's boss-foot arc in place; returns the new centre.
+fn shift_cap_arc(topo: &mut Topology, body: SolidId, shift: f64) -> Point3 {
+    let foot = Point3::new(TALL.centre[0], TALL.centre[1], 0.0);
+    let edge = edge_between(
+        topo,
+        body,
+        |curve| {
+            matches!(curve, EdgeCurve::Circle(circle)
+                if (circle.center() - foot).length() < 1e-9
+                    && (circle.radius() - TALL.radius).abs() < 1e-9)
+        },
+        [
+            Point3::new(33.292_726, 34.35, 0.0),
+            Point3::new(33.031_129, 35.0, 0.0),
+        ],
+    );
+    let data = topo.edge(edge).unwrap();
+    let EdgeCurve::Circle(circle) = data.curve().clone() else {
+        unreachable!("selected as a circle");
+    };
+    let trim = data.trim().expect("the cap's arc is trimmed");
+    let a = topo.vertex(data.start()).unwrap().point();
+    let b = topo.vertex(data.end()).unwrap().point();
+    let mid = Point3::new(
+        0.5 * (a.x() + b.x()),
+        0.5 * (a.y() + b.y()),
+        0.5 * (a.z() + b.z()),
+    );
+    let bisector = (mid - circle.center()).normalize().unwrap();
+    let centre = circle.center() + bisector * shift;
+    let radius = 0.5 * ((a - centre).length() + (b - centre).length());
+    let shifted = Circle3D::new_with_ref(centre, circle.normal(), radius, circle.u_axis()).unwrap();
+    // The new ends' angles, on the old trim's branch.
+    let near = |t: f64, to: f64| t + TAU * ((to - t) / TAU).round();
+    let (s, e) = if trim.0 <= trim.1 { (a, b) } else { (b, a) };
+    let lo = near(shifted.project(s), trim.0.min(trim.1));
+    let hi = near(shifted.project(e), trim.0.max(trim.1));
+    let (t0, t1) = if trim.0 <= trim.1 { (lo, hi) } else { (hi, lo) };
+    assert!((t1 - t0).abs() < PI && (t1 - t0).abs() > 0.0);
+    let edge = topo.edge_mut(edge).unwrap();
+    edge.set_curve(EdgeCurve::Circle(shifted));
+    edge.set_trim(Some((t0, t1)));
+    centre
+}
+
+/// Faces of `solid` the edit's `marker` names.
+fn faces_marked(topo: &Topology, solid: SolidId, marker: Marker) -> Vec<FaceId> {
     solid_faces(topo, solid)
         .unwrap()
         .into_iter()
@@ -617,23 +718,27 @@ fn faces_at(topo: &Topology, solid: SolidId, point: Point3) -> Vec<FaceId> {
                 .flat_map(|wire| topo.wire(wire).unwrap().edges().to_vec())
                 .any(|oe| {
                     let edge = topo.edge(oe.edge()).unwrap();
-                    [edge.start(), edge.end()]
-                        .iter()
-                        .any(|&v| (topo.vertex(v).unwrap().point() - point).length() < 1e-9)
+                    match marker {
+                        Marker::Vertex(point) => [edge.start(), edge.end()].iter().any(|&v| {
+                            (topo.vertex(v).unwrap().point() - point).length() < 1e-9
+                        }),
+                        Marker::CircleCentre(centre) => matches!(edge.curve(),
+                            EdgeCurve::Circle(circle) if (circle.center() - centre).length() < 1e-9),
+                    }
                 })
         })
         .collect()
 }
 
-/// Re-check of #2132: a coplanar face beside a round that is not the end
-/// cap the round left (the bottom cap's straight edge rerouted through a
-/// vertex 7 mm away) is never merged as one. The journaled resize keeps the
-/// partition and references to both faces of it still resolve, or it
-/// refuses with the source unchanged.
-#[test]
-fn a_coplanar_partition_past_the_round_is_not_merged_as_a_cap() {
+/// The journaled `y_max` move by 1 then the journaled resize to r2.75 on
+/// `TALL` with its bottom cap edited by `edit` and moved `dz`, with
+/// references to the faces the edit left anchored after the move: the
+/// resize keeps those faces and the references resolve into them, or it
+/// refuses (not as a limit) with the source unchanged.
+fn assert_edited_cap_kept_or_refused(edit: CapEdit, dz: f64) {
+    let label = format!("{edit:?} at dz {dz}");
     let mut topo = Topology::new();
-    let (body, detour) = tall_with_detoured_cap(&mut topo);
+    let (body, marker) = tall_with_edited_cap(&mut topo, edit, dz);
     let y_max = TALL.min[1] + TALL.size[1];
     let side = solid_faces(&topo, body)
         .unwrap()
@@ -644,9 +749,9 @@ fn a_coplanar_partition_past_the_round_is_not_merged_as_a_cap() {
         })
         .unwrap();
     let moved = move_faces_journaled(&mut topo, body, &[side], 1.0).unwrap();
-    let partition = faces_at(&topo, moved.solid, detour);
-    assert_eq!(partition.len(), 2);
-    let references: Vec<PersistentRef> = partition
+    let marked = faces_marked(&topo, moved.solid, marker);
+    assert_eq!(marked.len(), 2, "{label}");
+    let references: Vec<PersistentRef> = marked
         .iter()
         .map(|&face| {
             (0..usize::MAX)
@@ -665,26 +770,57 @@ fn a_coplanar_partition_past_the_round_is_not_merged_as_a_cap() {
     let before = serialize_solid(&topo, moved.solid).unwrap();
     match resize_cylindrical_face_journaled(&mut topo, moved.solid, boss, 2.75) {
         Ok(resized) => {
-            let kept = faces_at(&topo, resized.solid, detour);
-            assert_eq!(kept.len(), 2, "the partition's vertex is gone");
+            let kept = faces_marked(&topo, resized.solid, marker);
+            assert_eq!(kept.len(), 2, "{label}: the edited faces are gone");
             for reference in &references {
                 match resolve(&topo, reference) {
                     Resolution::Bound { entity, .. } => assert!(
                         kept.iter().any(|face| face.index() == entity.index),
-                        "{reference:?} moved off the partition"
+                        "{label}: {reference:?} moved off the edited faces"
                     ),
-                    other => panic!("{reference:?}: {other:?}"),
+                    other => panic!("{label}: {reference:?}: {other:?}"),
                 }
             }
-            assert_sound(&topo, resized.solid, "partition");
+            assert_sound(&topo, resized.solid, &label);
         }
         Err(error) => {
             assert_ne!(
                 error.refusal_kind(),
                 remus_operations::RefusalKind::Limit,
-                "{error:?}"
+                "{label}: {error:?}"
             );
-            assert_eq!(serialize_solid(&topo, moved.solid).unwrap(), before);
+            assert_eq!(
+                serialize_solid(&topo, moved.solid).unwrap(),
+                before,
+                "{label}"
+            );
         }
+    }
+}
+
+/// Re-check of #2132: a coplanar face beside a round that is not the end
+/// cap the round left (the bottom cap's straight edge rerouted through a
+/// vertex 7 mm away) is never merged as one. The journaled resize keeps the
+/// partition and references to both faces of it still resolve, or it
+/// refuses with the source unchanged.
+#[test]
+fn a_coplanar_partition_past_the_round_is_not_merged_as_a_cap() {
+    assert_edited_cap_kept_or_refused(CapEdit::Detour(Point3::new(38.0, 40.0, 0.0)), 0.0);
+}
+
+/// Second re-check of #2132: the cap test's tolerances are absolute, so a
+/// body far from the origin decides as it does at the origin. A detour
+/// 0.003 off the block side, and the cap's arc with its centre 0.0007 off
+/// the boss axis, are partitions, not caps, at z = 0, 1e4 and 1e5 (the
+/// tolerance scaled by coordinates read both as caps away from the origin,
+/// deleted the partition and left its face reference dangling).
+#[test]
+fn a_partition_a_hair_off_its_support_is_not_a_cap_anywhere() {
+    for dz in [0.0, 1e4, 1e5] {
+        assert_edited_cap_kept_or_refused(
+            CapEdit::Detour(Point3::new(33.037_128_874_149_275, 35.003, 0.0)),
+            dz,
+        );
+        assert_edited_cap_kept_or_refused(CapEdit::ShiftedArc(0.0007), dz);
     }
 }

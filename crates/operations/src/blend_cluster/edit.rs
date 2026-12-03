@@ -553,6 +553,8 @@ fn cap_on_plane(topo: &Topology, cap: FaceId, n: Vec3, d: f64, reversed: bool) -
 /// support cylinder), and whose every vertex ends a member's edge or is one
 /// of the group's predicted sharp vertices. A face the caller partitioned
 /// beside a band (a coplanar piece reaching past the round) is not one.
+/// Every distance is held to an absolute bound ([`within_linear`]), so moving
+/// the body does not change the answer.
 fn rounds_own_cap(topo: &Topology, cluster: &BlendCluster, cap: FaceId) -> bool {
     let Ok(face) = topo.face(cap) else {
         return false;
@@ -589,7 +591,6 @@ fn rounds_own_cap(topo: &Topology, cluster: &BlendCluster, cap: FaceId) -> bool 
     // Ends of the band's own sections, and every other vertex.
     let mut section_ends = BTreeSet::new();
     let mut others = Vec::new();
-    let mut scale = 1.0_f64;
     for wire in wires_of(cap) {
         let Ok(wire) = topo.wire(wire) else {
             return false;
@@ -602,58 +603,14 @@ fn rounds_own_cap(topo: &Topology, cluster: &BlendCluster, cap: FaceId) -> bool 
                 return false;
             };
             let (a, b) = (start.point(), end.point());
-            scale = [a.x(), a.y(), a.z(), b.x(), b.y(), b.z()]
-                .iter()
-                .fold(scale, |m, c| m.max(c.abs()));
             if member_edges.contains(&oriented.edge().index()) {
                 section_ends.extend([edge.start().index(), edge.end().index()]);
                 continue;
             }
             others.extend([(edge.start().index(), a), (edge.end().index(), b)]);
-            let tol = Tolerance::default().linear * scale;
             let on_support = supports
                 .iter()
-                .any(|surface| match (edge.curve(), surface) {
-                    (EdgeCurve::Line, FaceSurface::Plane { normal, d }) => [a, b]
-                        .iter()
-                        .all(|p| (normal.dot(Vec3::new(p.x(), p.y(), p.z())) - d).abs() <= tol),
-                    (EdgeCurve::Line, FaceSurface::Cylinder(cylinder)) => {
-                        let axis = cylinder.axis();
-                        let off = |p: Point3| {
-                            let r = p - cylinder.origin();
-                            (r - axis * r.dot(axis)).length()
-                        };
-                        (b - a).cross(axis).length() <= tol
-                            && [a, b]
-                                .iter()
-                                .all(|&p| (off(p) - cylinder.radius()).abs() <= tol)
-                    }
-                    (EdgeCurve::Circle(circle), FaceSurface::Plane { normal, d }) => {
-                        let c = circle.center();
-                        circle.normal().cross(*normal).length() <= tol
-                            && (normal.dot(Vec3::new(c.x(), c.y(), c.z())) - d).abs() <= tol
-                    }
-                    (EdgeCurve::Circle(circle), FaceSurface::Cylinder(cylinder)) => {
-                        let r = circle.center() - cylinder.origin();
-                        circle.normal().cross(cylinder.axis()).length() <= tol
-                            && r.cross(cylinder.axis()).length() <= tol
-                            && (circle.radius() - cylinder.radius()).abs() <= tol
-                    }
-                    (
-                        EdgeCurve::Line
-                        | EdgeCurve::Circle(_)
-                        | EdgeCurve::NurbsCurve(_)
-                        | EdgeCurve::Ellipse(_)
-                        | EdgeCurve::Hyperbola(_)
-                        | EdgeCurve::Parabola(_),
-                        FaceSurface::Plane { .. }
-                        | FaceSurface::Cylinder(_)
-                        | FaceSurface::Nurbs(_)
-                        | FaceSurface::Cone(_)
-                        | FaceSurface::Sphere(_)
-                        | FaceSurface::Torus(_),
-                    ) => false,
-                });
+                .any(|surface| edge_on_support(edge.curve(), a, b, surface));
             let short = match edge.curve() {
                 EdgeCurve::Circle(_) => edge
                     .strict_domain()
@@ -669,15 +626,97 @@ fn rounds_own_cap(topo: &Topology, cluster: &BlendCluster, cap: FaceId) -> bool 
             }
         }
     }
-    let tol = Tolerance::default().linear * scale;
     !section_ends.is_empty()
         && others.iter().all(|&(index, point)| {
             section_ends.contains(&index)
-                || cluster
-                    .sharp_vertices
-                    .iter()
-                    .any(|sharp| (sharp.point - point).length() <= tol)
+                || cluster.sharp_vertices.iter().any(|sharp| {
+                    within_linear(
+                        (sharp.point - point).length(),
+                        &[magnitude(sharp.point), magnitude(point)],
+                    )
+                })
         })
+}
+
+/// The largest coordinate magnitude of `p`.
+fn magnitude(p: Point3) -> f64 {
+    p.x().abs().max(p.y().abs()).max(p.z().abs())
+}
+
+/// Whether the computed `length` is within the model's linear tolerance,
+/// plus the rounding (16 ulps) of the largest of `magnitudes`, the
+/// coordinates it was computed from: an absolute bound, so a body decides the
+/// same wherever it stands.
+fn within_linear(length: f64, magnitudes: &[f64]) -> bool {
+    let scale = magnitudes.iter().copied().fold(0.0, f64::max);
+    length <= 16.0f64.mul_add(f64::EPSILON * scale, Tolerance::default().linear)
+}
+
+/// Whether the cap edge `curve` from `a` to `b` lies on `support`, every
+/// distance within [`within_linear`]: a line on a support plane or along a
+/// support cylinder's ruling, a circle on a support plane or round a support
+/// cylinder. A circle's tilt counts as the distance it moves its rim.
+fn edge_on_support(curve: &EdgeCurve, a: Point3, b: Point3, support: &FaceSurface) -> bool {
+    let ends = [magnitude(a), magnitude(b)];
+    match (curve, support) {
+        (EdgeCurve::Line, FaceSurface::Plane { normal, d }) => [a, b].iter().all(|&p| {
+            within_linear(
+                (normal.dot(Vec3::new(p.x(), p.y(), p.z())) - d).abs(),
+                &[magnitude(p), d.abs()],
+            )
+        }),
+        (EdgeCurve::Line, FaceSurface::Cylinder(cylinder)) => {
+            let axis = cylinder.axis();
+            let origin = magnitude(cylinder.origin());
+            let off = |p: Point3| {
+                let r = p - cylinder.origin();
+                (r - axis * r.dot(axis)).length()
+            };
+            within_linear((b - a).cross(axis).length(), &ends)
+                && [a, b].iter().all(|&p| {
+                    within_linear(
+                        (off(p) - cylinder.radius()).abs(),
+                        &[magnitude(p), origin, cylinder.radius()],
+                    )
+                })
+        }
+        (EdgeCurve::Circle(circle), FaceSurface::Plane { normal, d }) => {
+            let c = circle.center();
+            within_linear(
+                circle.normal().cross(*normal).length() * circle.radius(),
+                &[circle.radius()],
+            ) && within_linear(
+                (normal.dot(Vec3::new(c.x(), c.y(), c.z())) - d).abs(),
+                &[magnitude(c), d.abs()],
+            )
+        }
+        (EdgeCurve::Circle(circle), FaceSurface::Cylinder(cylinder)) => {
+            let r = circle.center() - cylinder.origin();
+            let centres = [magnitude(circle.center()), magnitude(cylinder.origin())];
+            within_linear(
+                circle.normal().cross(cylinder.axis()).length() * circle.radius(),
+                &[circle.radius()],
+            ) && within_linear(r.cross(cylinder.axis()).length(), &centres)
+                && within_linear(
+                    (circle.radius() - cylinder.radius()).abs(),
+                    &[circle.radius(), cylinder.radius()],
+                )
+        }
+        (
+            EdgeCurve::Line
+            | EdgeCurve::Circle(_)
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_),
+            FaceSurface::Plane { .. }
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Nurbs(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_),
+        ) => false,
+    }
 }
 
 /// Why [`support_group_on`] found no group to edit.
