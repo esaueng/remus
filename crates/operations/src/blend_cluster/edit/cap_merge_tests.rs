@@ -157,3 +157,50 @@ fn a_group_without_a_named_cap_is_not_merged() {
     assert_eq!(history.faces_merged, 0);
     assert_eq!(faces_on(&topo, solid, 2, 5.0).len(), top);
 }
+
+#[test]
+fn the_merged_face_keeps_the_continued_face_s_plane() {
+    // The caps' carriers are written a few roundings off the face they
+    // continue, and come before it in shell order: the merge must still
+    // keep the continued face's plane, not the first cap's.
+    let mut topo = Topology::new();
+    let solid = body(&mut topo);
+    let top = faces_on(&topo, solid, 2, 5.0);
+    assert!(top.len() >= 2);
+    let (continued, caps) = top.split_last().unwrap();
+    let FaceSurface::Plane { normal, d } = *topo.face(*continued).unwrap().surface() else {
+        panic!("the top is a plane");
+    };
+    for &cap in caps {
+        let tilted = remus_math::vec::Vec3::new(3e-16, normal.y(), normal.z());
+        topo.face_mut(cap).unwrap().set_surface(FaceSurface::Plane {
+            normal: tilted,
+            d: d + 4.0 * f64::EPSILON * d.abs(),
+        });
+    }
+    let caps: BTreeSet<usize> = caps.iter().map(|face| face.index()).collect();
+    let history = unify_faces_with_history_where(&mut topo, solid, |topo, faces| {
+        caps_and_continued_face(topo, faces, &caps)
+    })
+    .unwrap();
+    assert!(history.faces_merged >= 1);
+    let merged = faces_on(&topo, solid, 2, 5.0);
+    assert_eq!(merged.len(), 1, "the caps merged");
+    let FaceSurface::Plane {
+        normal: merged_normal,
+        d: merged_d,
+    } = *topo.face(merged[0]).unwrap().surface()
+    else {
+        panic!("the merged top is a plane");
+    };
+    assert_eq!(
+        (
+            merged_normal.x(),
+            merged_normal.y(),
+            merged_normal.z(),
+            merged_d
+        ),
+        (normal.x(), normal.y(), normal.z(), d),
+        "the merged top took a cap's carrier"
+    );
+}

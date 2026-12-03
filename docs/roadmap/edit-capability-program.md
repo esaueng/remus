@@ -1495,6 +1495,17 @@ rounds but could not remove them to sharp.
     is merged: the general merge's tolerance would fold faces a few
     micrometres off a plane into it (the review of #2132 flattened a 5e-5
     pyramid that way).
+  - Caps are the faces the bands left, read from what the fillet engine
+    builds (`rounds_own_cap`): a planar face bounded only by a band's end
+    section and by traces of the band's own supports on its plane (a line
+    or a half-turn arc on a support plane or cylinder), whose other
+    vertices are the group's predicted sharp vertices. When any face
+    bounding the group is not one, no cap is named and the route keeps
+    main's refusal; a coplanar partition the caller made beside a round is
+    never merged.
+  - The merged face keeps the continued face's own plane, whatever the
+    shell order: the merge takes its carrier from the face the caps
+    continue, so a cap's rounding error never becomes the support plane.
   - Face history keeps one source per face: the face a cap continues is
     the image of that face alone, and the caps are recorded deleted, so
     edges between unchanged faces keep their persistent references.
@@ -1596,13 +1607,21 @@ The other cases in the file:
   move, still resolves to the same edge after a journaled resize through
   the merged route. On the first version of this change it was unresolved,
   because the bottom was the image of two faces.
+- **A coplanar partition beside a round** (re-check of #2132). The bottom
+  cap's straight edge rerouted through a vertex at `(38, 40, 0)`: the
+  journaled resize keeps both faces of the partition and references to
+  them resolve, or it refuses with the source unchanged (it refuses, with
+  main's `wall_boundary_curve`). On the second version of this change the
+  partition was merged away and a reference to it was left dangling.
 
 Unit tests in `blend_cluster/edit/cap_merge_tests.rs` run the merge filter
 on two fused boxes, whose top is several coplanar faces, with a pyramid
 5e-5 high over one side. The general merge flattens the pyramid. The
 filtered merge joins the top and leaves the pyramid. Pyramid faces named
 as caps of another are never merged, and a group with no cap stays as it
-stands.
+stands. Caps whose carriers are a few roundings off the face they continue,
+and that come first in shell order, merge into a face on that face's plane
+bit for bit.
 
 The four resize tests fail on main. A unit test in
 `blend_cluster/remove/tests.rs` runs `sharp_forward` with an ascending and

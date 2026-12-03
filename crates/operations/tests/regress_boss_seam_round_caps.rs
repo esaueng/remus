@@ -51,12 +51,14 @@ use remus_operations::tessellate::{
 use remus_operations::transform::transform_solid;
 use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
-use remus_topology::edge::{EdgeCurve, EdgeId};
+use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
 use remus_topology::explorer::{solid_edges, solid_faces, solid_vertices};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::journal::EntityKind;
 use remus_topology::naming::{PersistentRef, Resolution, resolve};
 use remus_topology::solid::SolidId;
+use remus_topology::vertex::Vertex;
+use remus_topology::wire::{OrientedEdge, Wire};
 
 /// A generator part: a block with its corner at `min` standing on `z = 0`,
 /// and a boss on the same plane, its seams with the block rounded at
@@ -535,5 +537,154 @@ fn a_journaled_resize_keeps_a_reference_to_an_untouched_edge() {
     match resolve(&topo, &reference) {
         Resolution::Bound { entity, .. } => assert_eq!(entity.index, after.index()),
         other => panic!("the reference to the untouched edge: {other:?}"),
+    }
+}
+
+/// `TALL` rounded, with the straight edge between the bottom round's end
+/// cap and the block bottom, from (33.031129, 35, 0) to (33.769696, 35, 0),
+/// replaced by two edges through `(38, 40, 0)`: a coplanar partition of the
+/// bottom that reaches well past the round. Returns the body and the
+/// detour vertex's position.
+fn tall_with_detoured_cap(topo: &mut Topology) -> (SolidId, Point3) {
+    let body = rounded(topo, TALL);
+    let near = |p: Point3, x: f64| {
+        (p.x() - x).abs() < 1e-5 && (p.y() - 35.0).abs() < 1e-9 && p.z().abs() < 1e-9
+    };
+    let edge = solid_edges(topo, body)
+        .unwrap()
+        .into_iter()
+        .find(|&edge| {
+            let data = topo.edge(edge).unwrap();
+            let a = topo.vertex(data.start()).unwrap().point();
+            let b = topo.vertex(data.end()).unwrap().point();
+            matches!(data.curve(), EdgeCurve::Line)
+                && ((near(a, 33.031_129) && near(b, 33.769_696))
+                    || (near(b, 33.031_129) && near(a, 33.769_696)))
+        })
+        .expect("the cap's straight edge");
+    let (start, end) = {
+        let data = topo.edge(edge).unwrap();
+        (data.start(), data.end())
+    };
+    let detour = Point3::new(38.0, 40.0, 0.0);
+    let via = topo.add_vertex(Vertex::new(detour, 1e-7));
+    let first = topo.add_edge(Edge::new(start, via, EdgeCurve::Line));
+    let second = topo.add_edge(Edge::new(via, end, EdgeCurve::Line));
+    let faces: Vec<FaceId> = solid_faces(topo, body)
+        .unwrap()
+        .into_iter()
+        .filter(|&face| {
+            let wire = topo.face(face).unwrap().outer_wire();
+            topo.wire(wire)
+                .unwrap()
+                .edges()
+                .iter()
+                .any(|oe| oe.edge() == edge)
+        })
+        .collect();
+    assert_eq!(faces.len(), 2, "the edge bounds the cap and the bottom");
+    for face in faces {
+        let wire = topo.face(face).unwrap().outer_wire();
+        let mut edges = Vec::new();
+        for &oe in topo.wire(wire).unwrap().edges() {
+            if oe.edge() != edge {
+                edges.push(oe);
+            } else if oe.is_forward() {
+                edges.push(OrientedEdge::new(first, true));
+                edges.push(OrientedEdge::new(second, true));
+            } else {
+                edges.push(OrientedEdge::new(second, false));
+                edges.push(OrientedEdge::new(first, false));
+            }
+        }
+        let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+        let holes = topo.face(face).unwrap().inner_wires().to_vec();
+        topo.set_face_boundary_wires(face, wire, holes).unwrap();
+    }
+    assert!(validate_solid(topo, body).unwrap().is_valid());
+    (body, detour)
+}
+
+/// Faces of `solid` with a vertex at `point`.
+fn faces_at(topo: &Topology, solid: SolidId, point: Point3) -> Vec<FaceId> {
+    solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&face| {
+            let data = topo.face(face).unwrap();
+            std::iter::once(data.outer_wire())
+                .chain(data.inner_wires().iter().copied())
+                .flat_map(|wire| topo.wire(wire).unwrap().edges().to_vec())
+                .any(|oe| {
+                    let edge = topo.edge(oe.edge()).unwrap();
+                    [edge.start(), edge.end()]
+                        .iter()
+                        .any(|&v| (topo.vertex(v).unwrap().point() - point).length() < 1e-9)
+                })
+        })
+        .collect()
+}
+
+/// Re-check of #2132: a coplanar face beside a round that is not the end
+/// cap the round left (the bottom cap's straight edge rerouted through a
+/// vertex 7 mm away) is never merged as one. The journaled resize keeps the
+/// partition and references to both faces of it still resolve, or it
+/// refuses with the source unchanged.
+#[test]
+fn a_coplanar_partition_past_the_round_is_not_merged_as_a_cap() {
+    let mut topo = Topology::new();
+    let (body, detour) = tall_with_detoured_cap(&mut topo);
+    let y_max = TALL.min[1] + TALL.size[1];
+    let side = solid_faces(&topo, body)
+        .unwrap()
+        .into_iter()
+        .find(|&face| {
+            matches!(topo.face(face).unwrap().surface(), FaceSurface::Plane { normal, d }
+                if (normal.y().abs() - 1.0).abs() < 1e-12 && (d.abs() - y_max).abs() < 1e-9)
+        })
+        .unwrap();
+    let moved = move_faces_journaled(&mut topo, body, &[side], 1.0).unwrap();
+    let partition = faces_at(&topo, moved.solid, detour);
+    assert_eq!(partition.len(), 2);
+    let references: Vec<PersistentRef> = partition
+        .iter()
+        .map(|&face| {
+            (0..usize::MAX)
+                .map(|index| PersistentRef::operation_output(moved.op, EntityKind::Face, index))
+                .take_while(|reference| {
+                    !matches!(resolve(&topo, reference), Resolution::NoMatch { .. })
+                })
+                .find(|reference| {
+                    matches!(resolve(&topo, reference), Resolution::Bound { entity, .. }
+                        if entity.index == face.index())
+                })
+                .expect("the move records the face")
+        })
+        .collect();
+    let boss = wall(&topo, moved.solid, TALL);
+    let before = serialize_solid(&topo, moved.solid).unwrap();
+    match resize_cylindrical_face_journaled(&mut topo, moved.solid, boss, 2.75) {
+        Ok(resized) => {
+            let kept = faces_at(&topo, resized.solid, detour);
+            assert_eq!(kept.len(), 2, "the partition's vertex is gone");
+            for reference in &references {
+                match resolve(&topo, reference) {
+                    Resolution::Bound { entity, .. } => assert!(
+                        kept.iter().any(|face| face.index() == entity.index),
+                        "{reference:?} moved off the partition"
+                    ),
+                    other => panic!("{reference:?}: {other:?}"),
+                }
+            }
+            assert_sound(&topo, resized.solid, "partition");
+        }
+        Err(error) => {
+            assert_ne!(
+                error.refusal_kind(),
+                remus_operations::RefusalKind::Limit,
+                "{error:?}"
+            );
+            assert_eq!(serialize_solid(&topo, moved.solid).unwrap(), before);
+        }
     }
 }

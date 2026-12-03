@@ -62,7 +62,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use remus_blend::{BlendEngine, BlendResult};
 use remus_math::compact_sort::CompactSort;
 use remus_math::tolerance::Tolerance;
-use remus_math::vec::Vec3;
+use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::face::{FaceId, FaceSurface};
@@ -448,27 +448,31 @@ pub(super) fn support_group_merging(
     Ok(support_group_on(work, copied.solid, seed, merged_inputs, Some(absorbed))?.ok())
 }
 
-/// Whether `faces`, a group the unify plan would merge into one face, are a
-/// face and the end caps of the recognized group that continue it: every
-/// face but one among `caps`, each cap on that face's plane up to the
-/// rounding of its construction ([`cap_on_plane`]).
-fn caps_and_continued_face(topo: &Topology, faces: &[FaceId], caps: &BTreeSet<usize>) -> bool {
+/// The face `faces`, a group the unify plan would merge into one face,
+/// continues when the rest are end caps of the recognized group: every face
+/// but one among `caps`, each cap on that face's plane up to the rounding
+/// of its construction ([`cap_on_plane`]). The merged face keeps that
+/// face's carrier. `None` for any other group.
+fn caps_and_continued_face(
+    topo: &Topology,
+    faces: &[FaceId],
+    caps: &BTreeSet<usize>,
+) -> Option<FaceId> {
     let mut continued = faces.iter().filter(|face| !caps.contains(&face.index()));
     let (Some(&continued), None) = (continued.next(), continued.next()) else {
-        return false;
+        return None;
     };
-    let Ok(data) = topo.face(continued) else {
-        return false;
-    };
+    let data = topo.face(continued).ok()?;
     let FaceSurface::Plane { normal, d } = *data.surface() else {
-        return false;
+        return None;
     };
     let reversed = data.is_reversed();
-    faces.len() >= 2
+    (faces.len() >= 2
         && faces
             .iter()
             .filter(|&&face| face != continued)
-            .all(|&cap| cap_on_plane(topo, cap, normal, d, reversed))
+            .all(|&cap| cap_on_plane(topo, cap, normal, d, reversed)))
+    .then_some(continued)
 }
 
 /// Whether the planar face `cap` lies on the plane `n · p = d` and faces
@@ -540,6 +544,143 @@ fn cap_on_plane(topo: &Topology, cap: FaceId, n: Vec3, d: f64, reversed: bool) -
         && axes.iter().all(|axis| axis.cross(n).length() <= ULPS)
 }
 
+/// Whether boundary face `cap` of `cluster` is an end cap its bands left,
+/// as the fillet engine builds one where a band runs into a plane: a planar
+/// face whose every edge is either a member's (the band's end section) or
+/// lies on a support the band rolls on (the trace of that support on the
+/// cap's plane: a line on a support plane or along a support cylinder's
+/// ruling, an arc of at most a half turn on a support plane or round a
+/// support cylinder), and whose every vertex ends a member's edge or is one
+/// of the group's predicted sharp vertices. A face the caller partitioned
+/// beside a band (a coplanar piece reaching past the round) is not one.
+fn rounds_own_cap(topo: &Topology, cluster: &BlendCluster, cap: FaceId) -> bool {
+    let Ok(face) = topo.face(cap) else {
+        return false;
+    };
+    if !matches!(face.surface(), FaceSurface::Plane { .. }) {
+        return false;
+    }
+    let wires_of = |face: FaceId| {
+        topo.face(face)
+            .ok()
+            .map(|data| {
+                std::iter::once(data.outer_wire())
+                    .chain(data.inner_wires().iter().copied())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    let mut member_edges = BTreeSet::new();
+    for member in cluster.faces() {
+        for wire in wires_of(member) {
+            let Ok(wire) = topo.wire(wire) else {
+                return false;
+            };
+            member_edges.extend(wire.edges().iter().map(|oe| oe.edge().index()));
+        }
+    }
+    let mut supports = Vec::with_capacity(cluster.supports.len());
+    for &support in &cluster.supports {
+        let Ok(data) = topo.face(support) else {
+            return false;
+        };
+        supports.push(data.surface().clone());
+    }
+    // Ends of the band's own sections, and every other vertex.
+    let mut section_ends = BTreeSet::new();
+    let mut others = Vec::new();
+    let mut scale = 1.0_f64;
+    for wire in wires_of(cap) {
+        let Ok(wire) = topo.wire(wire) else {
+            return false;
+        };
+        for oriented in wire.edges() {
+            let Ok(edge) = topo.edge(oriented.edge()) else {
+                return false;
+            };
+            let (Ok(start), Ok(end)) = (topo.vertex(edge.start()), topo.vertex(edge.end())) else {
+                return false;
+            };
+            let (a, b) = (start.point(), end.point());
+            scale = [a.x(), a.y(), a.z(), b.x(), b.y(), b.z()]
+                .iter()
+                .fold(scale, |m, c| m.max(c.abs()));
+            if member_edges.contains(&oriented.edge().index()) {
+                section_ends.extend([edge.start().index(), edge.end().index()]);
+                continue;
+            }
+            others.extend([(edge.start().index(), a), (edge.end().index(), b)]);
+            let tol = Tolerance::default().linear * scale;
+            let on_support = supports
+                .iter()
+                .any(|surface| match (edge.curve(), surface) {
+                    (EdgeCurve::Line, FaceSurface::Plane { normal, d }) => [a, b]
+                        .iter()
+                        .all(|p| (normal.dot(Vec3::new(p.x(), p.y(), p.z())) - d).abs() <= tol),
+                    (EdgeCurve::Line, FaceSurface::Cylinder(cylinder)) => {
+                        let axis = cylinder.axis();
+                        let off = |p: Point3| {
+                            let r = p - cylinder.origin();
+                            (r - axis * r.dot(axis)).length()
+                        };
+                        (b - a).cross(axis).length() <= tol
+                            && [a, b]
+                                .iter()
+                                .all(|&p| (off(p) - cylinder.radius()).abs() <= tol)
+                    }
+                    (EdgeCurve::Circle(circle), FaceSurface::Plane { normal, d }) => {
+                        let c = circle.center();
+                        circle.normal().cross(*normal).length() <= tol
+                            && (normal.dot(Vec3::new(c.x(), c.y(), c.z())) - d).abs() <= tol
+                    }
+                    (EdgeCurve::Circle(circle), FaceSurface::Cylinder(cylinder)) => {
+                        let r = circle.center() - cylinder.origin();
+                        circle.normal().cross(cylinder.axis()).length() <= tol
+                            && r.cross(cylinder.axis()).length() <= tol
+                            && (circle.radius() - cylinder.radius()).abs() <= tol
+                    }
+                    (
+                        EdgeCurve::Line
+                        | EdgeCurve::Circle(_)
+                        | EdgeCurve::NurbsCurve(_)
+                        | EdgeCurve::Ellipse(_)
+                        | EdgeCurve::Hyperbola(_)
+                        | EdgeCurve::Parabola(_),
+                        FaceSurface::Plane { .. }
+                        | FaceSurface::Cylinder(_)
+                        | FaceSurface::Nurbs(_)
+                        | FaceSurface::Cone(_)
+                        | FaceSurface::Sphere(_)
+                        | FaceSurface::Torus(_),
+                    ) => false,
+                });
+            let short = match edge.curve() {
+                EdgeCurve::Circle(_) => {
+                    let (t0, t1) = edge.domain_with_endpoints(a, b);
+                    (t1 - t0).abs() <= std::f64::consts::PI
+                }
+                EdgeCurve::Line
+                | EdgeCurve::NurbsCurve(_)
+                | EdgeCurve::Ellipse(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_) => true,
+            };
+            if !on_support || !short {
+                return false;
+            }
+        }
+    }
+    let tol = Tolerance::default().linear * scale;
+    !section_ends.is_empty()
+        && others.iter().all(|&(index, point)| {
+            section_ends.contains(&index)
+                || cluster
+                    .sharp_vertices
+                    .iter()
+                    .any(|sharp| (sharp.point - point).length() <= tol)
+        })
+}
+
 /// Why [`support_group_on`] found no group to edit.
 enum Declined {
     /// The edited face is a member of the group.
@@ -548,7 +689,8 @@ enum Declined {
     Unrecognized,
     /// The group does not remove to sharp. `caps` are its end caps (the
     /// caller's face indices), empty when it was recognized on a lifted
-    /// cap.
+    /// cap or a boundary face is not a cap its bands left
+    /// ([`rounds_own_cap`]).
     NotRemovable { caps: Vec<usize> },
 }
 
@@ -569,14 +711,19 @@ fn support_group_on(
     if cluster.seed_is_member {
         return Ok(Err(Declined::SeedIsMember));
     }
+    // Caps are named only when every boundary face is one the bands left
+    // themselves; a face the caller partitioned beside them names none.
+    let caps_named = lift.is_none()
+        && cluster
+            .boundary_faces
+            .iter()
+            .all(|&cap| rounds_own_cap(&work, &cluster, cap));
     // A group that cannot be removed to sharp is not this route's to
     // answer: the caller keeps its own refusal.
     let Ok(restoration) =
         remove_freshly_recognized_cluster(&mut work, solid, &cluster, RestoredArcs::Predicted)
     else {
-        let caps = if lift.is_some() {
-            Vec::new()
-        } else {
+        let caps = if caps_named {
             cluster
                 .boundary_faces
                 .iter()
@@ -587,6 +734,8 @@ fn support_group_on(
                         .map(|at| inputs[at].1)
                 })
                 .collect()
+        } else {
+            Vec::new()
         };
         return Ok(Err(Declined::NotRemovable { caps }));
     };
