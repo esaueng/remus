@@ -24,27 +24,34 @@
 //! which the arc passes by, and the splitter's overlapping pieces cannot
 //! be assembled. Skipping such chords needs a proof that the sections
 //! cover the arc's stretch inside the target, and four review rounds found
-//! a hole in each proof offered, so seed 514 still refuses. And
+//! a hole in each proof offered. Seed 514's strip still refuses on it at
+//! scale 0.01; at scales 1 and 100 it builds, because the face splitter's
+//! chart rescue, which no longer reads sections along the face's own
+//! edges, partitions the block top (main refuses at every scale). And
 //! same-domain grouping joins the block's top and the cusp, two faces of
 //! one operand that meet only at the tangent point, through the cutter's
 //! coplanar face that overlaps both, and drops the cusp as a copy of the
 //! top, so the shell comes out open. Nothing proves two faces apart where
-//! they touch, so seeds 31 and 441 still refuse. Every refusal is a typed
-//! failure that leaves the source as a fresh build makes it (its counts,
-//! every vertex and carrier, and its material either side of every face);
-//! any result these cases return is checked like the others.
+//! they touch, so seeds 31 and 441 still refuse.
 //!
-//! Each result is checked against its closed-form volume, an exact plane and
-//! cylinder census, strict validation, a watertight mesh and ray-cast
-//! probes; the booleans at three scales.
+//! Every outcome is pinned: each scale of each strip and each resize
+//! either refuses with its typed error, leaving the source byte for byte
+//! as it was before the call and as a fresh build makes it, or builds a
+//! result checked against its closed-form volume, an exact plane and
+//! cylinder census, strict validation, watertight meshes at two
+//! deflections, ray-cast probes and its closed-form material either side
+//! of every face; the booleans at three scales.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
+use remus_io::arena_io::serialize_solid;
 use remus_math::mat::Mat4;
 use remus_math::vec::Point3;
+use remus_offset::{OffsetError, RefusalKind, UnsupportedMoveCause};
+use remus_operations::OperationsError;
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::primitives::{make_box, make_cylinder};
 use remus_operations::push_pull::resize_cylindrical_face;
@@ -219,7 +226,8 @@ fn prism_behind_y_min(part: Part) -> ([f64; 2], [f64; 2]) {
 }
 
 /// `solid` is exact (a handful of plane and cylinder faces), strictly valid,
-/// meshes watertight, has `volume`, and classifies `probes` as given.
+/// meshes watertight at two deflections, has `volume`, and classifies
+/// `probes` as given.
 fn assert_solid(
     topo: &Topology,
     solid: SolidId,
@@ -275,12 +283,14 @@ fn assert_body(
         "{label}: volume {measured}, expected {volume}"
     );
     let bounds = remus_operations::measure::solid_bounding_box(topo, solid).unwrap();
-    let deflection = 1e-3 * (bounds.max - bounds.min).length();
-    let mesh = remus_operations::tessellate::tessellate_solid(topo, solid, deflection).unwrap();
-    assert!(
-        remus_operations::tessellate::welded_mesh_quality(&mesh).is_watertight(),
-        "{label}: mesh is not watertight"
-    );
+    for relative in [1e-3, 1e-2] {
+        let deflection = relative * (bounds.max - bounds.min).length();
+        let mesh = remus_operations::tessellate::tessellate_solid(topo, solid, deflection).unwrap();
+        assert!(
+            remus_operations::tessellate::welded_mesh_quality(&mesh).is_watertight(),
+            "{label}: mesh at deflection {deflection} is not watertight"
+        );
+    }
     let options = ClassifyOptions::default();
     for &([x, y, z], want) in probes {
         let got = classify_point(topo, solid, Point3::new(x, y, z), &options).unwrap();
@@ -327,9 +337,15 @@ fn part_volume(part: Part, radius: f64, inside: f64) -> f64 {
     )
 }
 
-/// Strips `part`'s boss with the witness's cutter, checks the strip is the
-/// block, then fuses a wall of `new_radius` back and checks it against
-/// `inside` (the new disc's footprint inside the block).
+/// Strips `part`'s boss with the witness's cutter at every scale. At the
+/// scales in `refuses` the cut must refuse as exact-only unattainable and
+/// leave the source untouched ([`assert_source_untouched`]); at the others
+/// it must build, and the strip is checked as the block (closed-form
+/// volume, validation, watertight meshes, `strip_probes` and the block's
+/// [`material_probes`]). When `fuse_probes` is given, a wall of
+/// `new_radius` is fused back and checked against `inside` (the new disc's
+/// footprint inside the block), its probes and the material of the block
+/// joined with the new boss.
 #[allow(clippy::too_many_arguments)]
 fn strip_and_regrow(
     part: Part,
@@ -339,7 +355,7 @@ fn strip_and_regrow(
     new_radius: f64,
     inside: f64,
     fuse_probes: Option<&[([f64; 3], PointClassification)]>,
-    refusable: &[f64],
+    refuses: &[f64],
     label: &str,
 ) {
     for s in SCALES {
@@ -355,12 +371,14 @@ fn strip_and_regrow(
                 .collect::<Vec<_>>()
         };
         let strip_label = format!("{label} strip at scale {s}");
+        let before = serialize_solid(&topo, body).unwrap();
         let stripped = match boolean(&mut topo, BooleanOp::Cut, body, tool) {
-            Ok(stripped) => stripped,
-            Err(_) if refusable.contains(&s) => {
-                assert_source_untouched(&topo, body, part, &strip_label);
+            Err(OperationsError::ExactOnlyUnattainable) if refuses.contains(&s) => {
+                assert_source_untouched(&topo, body, part, &before, &strip_label);
                 continue;
             }
+            Ok(_) if refuses.contains(&s) => panic!("{strip_label}: built where pinned to refuse"),
+            Ok(stripped) => stripped,
             Err(error) => panic!("{strip_label}: {error}"),
         };
         assert_solid(
@@ -370,6 +388,10 @@ fn strip_and_regrow(
             &at(strip_probes),
             &strip_label,
         );
+        if let Err(message) = material_matches(&topo, stripped, &material_probes(part, false), None)
+        {
+            panic!("{strip_label}: {message}");
+        }
         let Some(fuse_probes) = fuse_probes else {
             continue;
         };
@@ -390,15 +412,26 @@ fn strip_and_regrow(
             &at(fuse_probes),
             &fuse_label,
         );
+        let grown = Part {
+            radius: new_radius * s,
+            ..part
+        };
+        if let Err(message) = material_matches(&topo, regrown, &material_probes(grown, true), None)
+        {
+            panic!("{fuse_label}: {message}");
+        }
     }
 }
 
-/// After a refusal, `body` is still `part` as a fresh build makes it
-/// ([`source_counts`], [`source_geometry`] and [`source_material`] all hold).
-fn assert_source_untouched(topo: &Topology, body: SolidId, part: Part, label: &str) {
+/// After a refusal, `body` is still `part` as it was just before the call
+/// (`before`, its serialization then) and as a fresh build makes it:
+/// [`source_serialized`], [`source_counts`], [`source_geometry`] and
+/// [`source_material`] all hold.
+fn assert_source_untouched(topo: &Topology, body: SolidId, part: Part, before: &[u8], label: &str) {
     let mut fresh_topo = Topology::new();
     let fresh = build(&mut fresh_topo, part);
     for check in [
+        source_serialized(topo, body, before, &fresh_topo, fresh),
         source_counts(topo, body, &fresh_topo, fresh),
         source_geometry(topo, body, &fresh_topo, fresh),
         source_material(topo, body, part),
@@ -407,6 +440,26 @@ fn assert_source_untouched(topo: &Topology, body: SolidId, part: Part, label: &s
             panic!("{label}: refusal {message}");
         }
     }
+}
+
+/// The source's exact arena serialization (every entity, curve, surface,
+/// pcurve and tolerance, bit for bit) is what it was just before the call,
+/// and what a fresh build of the part serializes to.
+fn source_serialized(
+    topo: &Topology,
+    body: SolidId,
+    before: &[u8],
+    fresh_topo: &Topology,
+    fresh: SolidId,
+) -> Result<(), String> {
+    let now = serialize_solid(topo, body).unwrap();
+    if now != before {
+        return Err("changed the source's serialization since the call".into());
+    }
+    if now != serialize_solid(fresh_topo, fresh).unwrap() {
+        return Err("left a source that serializes unlike a fresh build".into());
+    }
+    Ok(())
 }
 
 /// The source has the fresh build's face, edge and vertex counts.
@@ -429,10 +482,27 @@ fn source_counts(
     }
 }
 
-/// The source's geometry is the fresh build's to 1e-12 of the part's size:
-/// its bounding box, every vertex position, every face's orientation and
-/// carrier (a plane's normal and offset, a curved carrier at nine
-/// parameters), in traversal order, and its validation report.
+/// Points of `edge` at 17 parameters across its authoritative domain.
+fn edge_samples(topo: &Topology, edge: remus_topology::edge::EdgeId) -> Vec<Point3> {
+    let edge = topo.edge(edge).unwrap();
+    let start = topo.vertex(edge.start()).unwrap().point();
+    let end = topo.vertex(edge.end()).unwrap().point();
+    let (t0, t1) = edge.strict_domain().unwrap();
+    (0..17)
+        .map(|i| {
+            let t = (t1 - t0).mul_add(f64::from(i) / 16.0, t0);
+            edge.curve().evaluate_with_endpoints(t, start, end)
+        })
+        .collect()
+}
+
+/// The source's geometry is the fresh build's to 1e-12 of the part's size,
+/// in traversal order: its bounding box, every vertex position, every
+/// edge's curve type and points at 17 parameters, every face's orientation
+/// and carrier (a plane's normal and offset; a curved carrier on a 5 × 5
+/// grid over the parameter range its boundary covers), and its validation
+/// report.
+#[allow(clippy::too_many_lines)]
 fn source_geometry(
     topo: &Topology,
     body: SolidId,
@@ -466,6 +536,36 @@ fn source_geometry(
             return Err(format!("moved the source's vertex {i}: {p:?}, fresh {q:?}"));
         }
     }
+    let edges = |topo: &Topology, solid: SolidId| explorer::solid_edges(topo, solid).unwrap();
+    let (got, want) = (edges(topo, body), edges(fresh_topo, fresh));
+    if got.len() != want.len() {
+        return Err(format!(
+            "changed the source's edge count: {}, fresh {}",
+            got.len(),
+            want.len()
+        ));
+    }
+    for (i, (&a, &b)) in got.iter().zip(&want).enumerate() {
+        let (ta, tb) = (
+            topo.edge(a).unwrap().curve().type_tag(),
+            fresh_topo.edge(b).unwrap().curve().type_tag(),
+        );
+        if ta != tb {
+            return Err(format!(
+                "changed the source's edge {i}: a {ta}, fresh a {tb}"
+            ));
+        }
+        for (p, q) in edge_samples(topo, a)
+            .iter()
+            .zip(&edge_samples(fresh_topo, b))
+        {
+            if (*p - *q).length() > tol {
+                return Err(format!(
+                    "changed the source's edge {i} ({ta}): {p:?}, fresh {q:?}"
+                ));
+            }
+        }
+    }
     let faces = |topo: &Topology, solid: SolidId| explorer::solid_faces(topo, solid).unwrap();
     let (got, want) = (faces(topo, body), faces(fresh_topo, fresh));
     if got.len() != want.len() {
@@ -476,31 +576,44 @@ fn source_geometry(
         ));
     }
     for (i, (&a, &b)) in got.iter().zip(&want).enumerate() {
-        let (a, b) = (topo.face(a).unwrap(), fresh_topo.face(b).unwrap());
-        let same = a.is_reversed() == b.is_reversed()
-            && match (a.surface(), b.surface()) {
+        let (fa, fb) = (topo.face(a).unwrap(), fresh_topo.face(b).unwrap());
+        let same = fa.is_reversed() == fb.is_reversed()
+            && match (fa.surface(), fb.surface()) {
                 (FaceSurface::Plane { normal: n, d }, FaceSurface::Plane { normal: m, d: e }) => {
                     (*n - *m).length() <= 1e-12 && (d - e).abs() <= tol
                 }
                 (s, t) if s.type_tag() == t.type_tag() => {
-                    [0.0, 2.0 * PI / 3.0, 4.0 * PI / 3.0].iter().all(|&u| {
-                        [0.0, 0.5 * size, size].iter().all(|&v| {
-                            match (s.evaluate(u, v), t.evaluate(u, v)) {
-                                (Some(p), Some(q)) => (p - q).length() <= tol,
-                                _ => false,
+                    // The parameter range the fresh face's boundary covers.
+                    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+                    for edge in explorer::face_edges(fresh_topo, b).unwrap() {
+                        for p in edge_samples(fresh_topo, edge) {
+                            if let Some((u, v)) = t.project_point(p) {
+                                lo = [lo[0].min(u), lo[1].min(v)];
+                                hi = [hi[0].max(u), hi[1].max(v)];
                             }
+                        }
+                    }
+                    lo[0].is_finite()
+                        && (0..5).all(|j| {
+                            (0..5).all(|k| {
+                                let u = (hi[0] - lo[0]).mul_add(f64::from(j) / 4.0, lo[0]);
+                                let v = (hi[1] - lo[1]).mul_add(f64::from(k) / 4.0, lo[1]);
+                                match (s.evaluate(u, v), t.evaluate(u, v)) {
+                                    (Some(p), Some(q)) => (p - q).length() <= tol,
+                                    _ => false,
+                                }
+                            })
                         })
-                    })
                 }
                 _ => false,
             };
         if !same {
             return Err(format!(
                 "changed the source's face {i}: {:?} (reversed {}), fresh {:?} (reversed {})",
-                a.surface(),
-                a.is_reversed(),
-                b.surface(),
-                b.is_reversed()
+                fa.surface(),
+                fa.is_reversed(),
+                fb.surface(),
+                fb.is_reversed()
             ));
         }
     }
@@ -524,11 +637,11 @@ fn source_geometry(
 
 /// Probes a small step either side of every face of `part`'s block and
 /// boss: over a 3 × 3 grid on each block side, top and bottom, round the
-/// boss wall at eight angles and two heights, and over its cap. Each
-/// carries the part's closed-form material (the block's box or the boss's
-/// cylinder); probes nearer either one's boundary than a quarter step are
-/// left out.
-fn material_probes(part: Part) -> Vec<([f64; 3], PointClassification)> {
+/// boss wall at eight angles and two heights, and over its cap and bottom.
+/// Each carries the closed-form material of the block's box, joined with
+/// the boss's cylinder when `boss` holds; probes nearer either one's
+/// boundary than a quarter step are left out.
+fn material_probes(part: Part, boss: bool) -> Vec<([f64; 3], PointClassification)> {
     let [x0, y0] = part.min;
     let [sx, sy, top] = part.size;
     let [cx, cy] = part.centre;
@@ -566,7 +679,7 @@ fn material_probes(part: Part) -> Vec<([f64; 3], PointClassification)> {
         }
     }
     for k in 0..8 {
-        let angle = f64::from(k) * PI / 4.0 + PI / 8.0;
+        let angle = f64::from(k).mul_add(PI / 4.0, PI / 8.0);
         let (c, s) = (angle.cos(), angle.sin());
         for z in [0.25 * h, 0.75 * h] {
             for reach in [r - step, r + step] {
@@ -584,48 +697,56 @@ fn material_probes(part: Part) -> Vec<([f64; 3], PointClassification)> {
             if b.abs() < 0.25 * step || c.abs() < 0.25 * step {
                 return None;
             }
-            Some((p, if b < 0.0 || c < 0.0 { Inside } else { Outside }))
+            let inside = b < 0.0 || (boss && c < 0.0);
+            Some((p, if inside { Inside } else { Outside }))
         })
         .collect()
 }
 
-/// The source holds material where `part` does and none where it does not,
-/// at every one of its [`material_probes`] (checked first on a fresh build,
-/// so a wrong closed form cannot pass for a changed source).
-fn source_material(topo: &Topology, body: SolidId, part: Part) -> Result<(), String> {
-    source_material_at(topo, body, part, &material_probes(part))
-}
-
-fn source_material_at(
+/// `solid` holds material exactly where the probes say (checked first on a
+/// fresh build of `part` when `against` is given, so a wrong closed form
+/// cannot pass).
+fn material_matches(
     topo: &Topology,
-    body: SolidId,
-    part: Part,
+    solid: SolidId,
     probes: &[([f64; 3], PointClassification)],
+    against: Option<Part>,
 ) -> Result<(), String> {
-    let mut fresh_topo = Topology::new();
-    let fresh = build(&mut fresh_topo, part);
+    let fresh = against.map(|part| {
+        let mut fresh_topo = Topology::new();
+        let fresh = build(&mut fresh_topo, part);
+        (fresh_topo, fresh)
+    });
     let options = ClassifyOptions::default();
     for &([x, y, z], want) in probes {
         let point = Point3::new(x, y, z);
-        assert_eq!(
-            classify_point(&fresh_topo, fresh, point, &options).unwrap(),
-            want,
-            "fresh part at ({x}, {y}, {z})"
-        );
-        let got = classify_point(topo, body, point, &options).unwrap();
+        if let Some((fresh_topo, fresh)) = &fresh {
+            assert_eq!(
+                classify_point(fresh_topo, *fresh, point, &options).unwrap(),
+                want,
+                "fresh part at ({x}, {y}, {z})"
+            );
+        }
+        let got = classify_point(topo, solid, point, &options).unwrap();
         if got != want {
             return Err(format!(
-                "changed the source's material at ({x}, {y}, {z}): {got:?}, part {want:?}"
+                "changed the material at ({x}, {y}, {z}): {got:?}, closed form {want:?}"
             ));
         }
     }
     Ok(())
 }
 
+/// The source holds material where `part` does and none where it does not,
+/// at every one of its [`material_probes`].
+fn source_material(topo: &Topology, body: SolidId, part: Part) -> Result<(), String> {
+    material_matches(topo, body, &material_probes(part, true), Some(part))
+}
+
 /// The refusal check tells a source moved by a millionth of its size along
 /// `x` apart from the fresh part.
 #[test]
-#[should_panic(expected = "refusal moved the source's box")]
+#[should_panic(expected = "refusal left a source that serializes unlike a fresh build")]
 fn a_translated_source_is_not_untouched() {
     let part = SEED_31;
     let mut moved = part;
@@ -633,11 +754,12 @@ fn a_translated_source_is_not_untouched() {
     moved.centre[0] += 1e-6 * part.size[0];
     let mut topo = Topology::new();
     let body = build(&mut topo, moved);
-    assert_source_untouched(&topo, body, part, "translated");
+    let before = serialize_solid(&topo, body).unwrap();
+    assert_source_untouched(&topo, body, part, &before, "translated");
 }
 
-/// A boss of half the radius: the counts tell it apart, and so do the
-/// geometry and the material on their own.
+/// A boss of half the radius: the serialization, the counts, the geometry
+/// and the material each tell it apart.
 #[test]
 fn a_resized_source_is_not_untouched() {
     let part = SEED_514;
@@ -645,8 +767,10 @@ fn a_resized_source_is_not_untouched() {
     resized.radius *= 0.5;
     let mut topo = Topology::new();
     let body = build(&mut topo, resized);
+    let before = serialize_solid(&topo, body).unwrap();
     let mut fresh_topo = Topology::new();
     let fresh = build(&mut fresh_topo, part);
+    assert!(source_serialized(&topo, body, &before, &fresh_topo, fresh).is_err());
     assert!(source_counts(&topo, body, &fresh_topo, fresh).is_err());
     assert!(source_geometry(&topo, body, &fresh_topo, fresh).is_err());
     let material = source_material(&topo, body, part).unwrap_err();
@@ -663,9 +787,9 @@ fn x_min_moved_in(part: Part) -> Part {
     moved
 }
 
-/// The `x_min`-moved sources keep the part's counts, and the geometry and
-/// material checks each tell them apart, the material at the review's
-/// probes among others.
+/// The `x_min`-moved sources keep the part's counts, and the serialization,
+/// geometry and material checks each tell them apart, the material at the
+/// review's probes among others.
 #[test]
 fn an_x_min_moved_source_is_told_apart_by_geometry_and_material() {
     for (part, probe) in [
@@ -674,13 +798,15 @@ fn an_x_min_moved_source_is_told_apart_by_geometry_and_material() {
     ] {
         let mut topo = Topology::new();
         let body = build(&mut topo, x_min_moved_in(part));
+        let before = serialize_solid(&topo, body).unwrap();
         let mut fresh_topo = Topology::new();
         let fresh = build(&mut fresh_topo, part);
+        assert!(source_serialized(&topo, body, &before, &fresh_topo, fresh).is_err());
         assert_eq!(source_counts(&topo, body, &fresh_topo, fresh), Ok(()));
         let geometry = source_geometry(&topo, body, &fresh_topo, fresh).unwrap_err();
         assert!(geometry.contains("moved the source's vertex"), "{geometry}");
         assert!(source_material(&topo, body, part).is_err());
-        assert!(source_material_at(&topo, body, part, &[(probe, Inside)]).is_err());
+        assert!(material_matches(&topo, body, &[(probe, Inside)], Some(part)).is_err());
     }
 }
 
@@ -690,7 +816,8 @@ fn an_x_min_moved_source_is_told_apart_by_geometry_and_material() {
 fn seed_31_x_min_moved_source_is_not_untouched() {
     let mut topo = Topology::new();
     let body = build(&mut topo, x_min_moved_in(SEED_31));
-    assert_source_untouched(&topo, body, SEED_31, "seed 31, x_min moved in");
+    let before = serialize_solid(&topo, body).unwrap();
+    assert_source_untouched(&topo, body, SEED_31, &before, "seed 31, x_min moved in");
 }
 
 /// Seed 441 with its `x_min` side moved in fails the refusal check.
@@ -699,13 +826,90 @@ fn seed_31_x_min_moved_source_is_not_untouched() {
 fn seed_441_x_min_moved_source_is_not_untouched() {
     let mut topo = Topology::new();
     let body = build(&mut topo, x_min_moved_in(SEED_441));
-    assert_source_untouched(&topo, body, SEED_441, "seed 441, x_min moved in");
+    let before = serialize_solid(&topo, body).unwrap();
+    assert_source_untouched(&topo, body, SEED_441, &before, "seed 441, x_min moved in");
 }
 
-/// Seed 31: the strip, if built, leaves the block whole, the cusp at its
-/// `(x_min, y_max)` corner included, and an r5.5 wall fuses back over half a
-/// disc segment outside the block. Same-domain grouping still drops the
-/// cusp, so the cut refuses at every scale.
+/// Review of #2128 (re-check of round 4): seed 514 with its block's longest
+/// straight top-front edge (on `y = y_min`, `z = top`) replaced in place by
+/// a quadratic bowed `0.001` into the block, with the same end vertices and
+/// tolerances (and its whole `[0, 1]` domain as its trim). That takes
+/// material away, yet the counts, vertices, carriers and probes all match
+/// the part.
+fn bow_top_front_edge(topo: &mut Topology, body: SolidId, part: Part) {
+    use remus_math::nurbs::NurbsCurve;
+    use remus_topology::edge::EdgeCurve;
+    let [_, y0] = part.min;
+    let top = part.size[2];
+    let on = |p: Point3| (p.y() - y0).abs() < 1e-9 && (p.z() - top).abs() < 1e-9;
+    let (edge, start, end) = explorer::solid_edges(topo, body)
+        .unwrap()
+        .into_iter()
+        .filter_map(|id| {
+            let edge = topo.edge(id).unwrap();
+            let start = topo.vertex(edge.start()).unwrap().point();
+            let end = topo.vertex(edge.end()).unwrap().point();
+            (matches!(edge.curve(), EdgeCurve::Line) && on(start) && on(end))
+                .then_some((id, start, end))
+        })
+        .max_by(|a, b| (a.2 - a.1).length().total_cmp(&(b.2 - b.1).length()))
+        .expect("a straight top-front edge");
+    // A quadratic Bézier's middle control point twice the bow off the chord
+    // puts its midpoint the bow off it.
+    let middle = Point3::new(0.5 * (start.x() + end.x()), start.y() + 0.002, top);
+    let curve = NurbsCurve::new(
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        vec![start, middle, end],
+        vec![1.0; 3],
+    )
+    .unwrap();
+    let edge = topo.edge_mut(edge).unwrap();
+    edge.set_curve(EdgeCurve::NurbsCurve(curve));
+    edge.set_trim(Some((0.0, 1.0)));
+}
+
+/// The bowed edge keeps the part's counts, vertices and probed material, and
+/// loses volume, but fails the serialization and edge checks.
+#[test]
+fn a_bowed_edge_is_told_apart() {
+    let part = SEED_514;
+    let mut topo = Topology::new();
+    let body = build(&mut topo, part);
+    let before = serialize_solid(&topo, body).unwrap();
+    bow_top_front_edge(&mut topo, body, part);
+    let mut fresh_topo = Topology::new();
+    let fresh = build(&mut fresh_topo, part);
+    let serialized = source_serialized(&topo, body, &before, &fresh_topo, fresh).unwrap_err();
+    assert!(serialized.contains("since the call"), "{serialized}");
+    assert_eq!(source_counts(&topo, body, &fresh_topo, fresh), Ok(()));
+    let geometry = source_geometry(&topo, body, &fresh_topo, fresh).unwrap_err();
+    assert!(geometry.contains("changed the source's edge"), "{geometry}");
+    // The probes stand clear of the bow, and the solid has lost material.
+    assert_eq!(source_material(&topo, body, part), Ok(()));
+    let volume = |topo: &Topology, solid: SolidId| {
+        remus_operations::measure::solid_volume(topo, solid, 1e-4).unwrap()
+    };
+    let (bowed, whole) = (volume(&topo, body), volume(&fresh_topo, fresh));
+    assert!(whole - bowed > 0.05, "volume {bowed}, fresh {whole}");
+}
+
+/// Seed 514 with the bowed edge fails the refusal check.
+#[test]
+#[should_panic(expected = "refusal changed the source's serialization since the call")]
+fn seed_514_bowed_edge_source_is_not_untouched() {
+    let part = SEED_514;
+    let mut topo = Topology::new();
+    let body = build(&mut topo, part);
+    let before = serialize_solid(&topo, body).unwrap();
+    bow_top_front_edge(&mut topo, body, part);
+    assert_source_untouched(&topo, body, part, &before, "seed 514, bowed edge");
+}
+
+/// Seed 31: same-domain grouping still drops the cusp at the block's
+/// `(x_min, y_max)` corner, so the strip refuses at every scale. Were it to
+/// build, it would have to leave the block whole, the cusp included, and
+/// an r5.5 wall fuse back over half a disc segment outside the block.
 #[test]
 fn seed_31_strip_keeps_the_cusp_and_regrows() {
     let r = 5.5;
@@ -740,8 +944,8 @@ fn seed_31_strip_keeps_the_cusp_and_regrows() {
     );
 }
 
-/// Seed 441: the strip, if built, leaves the block whole (it comes apart
-/// into an open growth shell of four faces, so the cut refuses).
+/// Seed 441: the strip comes apart into an open growth shell of four faces,
+/// so it refuses at every scale.
 #[test]
 fn seed_441_strip_keeps_the_block() {
     strip_and_regrow(
@@ -764,10 +968,12 @@ fn seed_441_strip_keeps_the_block() {
     );
 }
 
-/// Seed 514: the strip, if built, leaves the block whole, the corner where
-/// the boss is tangent to the `x_max` side included, and an r5.5 wall fuses
-/// back over half a disc outside the block. The coplanar phase's chord
-/// across the corner still refuses the cut.
+/// Seed 514: at scales 1 and 100 the strip leaves the block whole, the
+/// corner where the boss is tangent to the `x_max` side included, and an
+/// r5.5 wall fuses back over half a disc outside the block (main refuses at
+/// every scale; the chart rescue without boundary sections partitions the
+/// block top). At scale 0.01 the coplanar phase's chord across the corner
+/// still refuses the cut.
 #[test]
 fn seed_514_strip_keeps_the_block_and_regrows() {
     let r = 5.5;
@@ -792,7 +998,7 @@ fn seed_514_strip_keeps_the_block_and_regrows() {
             ([51.25, -18.0, 35.0], Outside),
             ([60.4, -24.9, 25.9], Inside),
         ]),
-        &SCALES,
+        &[0.01],
         "seed 514",
     );
 }
@@ -868,111 +1074,73 @@ fn resize_case(
         Validation::NoErrors,
         label,
     );
-}
-
-/// `part`'s boss resized to `new_radius` where the witness strip still
-/// refuses: the resize either refuses and leaves the source as it was
-/// ([`assert_source_untouched`]), or builds the body [`resize_case`] checks.
-fn resize_case_or_refusal(
-    part: Part,
-    new_radius: f64,
-    inside: f64,
-    probes: &[([f64; 3], PointClassification)],
-    label: &str,
-) {
-    let mut topo = Topology::new();
-    let body = build(&mut topo, part);
-    let wall = boss_wall(&topo, body, part.radius);
-    if let Ok(resized) = resize_cylindrical_face(&mut topo, body, wall, new_radius) {
-        boss_wall(&topo, resized, new_radius);
-        assert_body(
-            &topo,
-            resized,
-            part_volume(part, new_radius, inside),
-            probes,
-            Validation::NoErrors,
-            label,
-        );
-    } else {
-        assert_source_untouched(&topo, body, part, label);
+    let grown = Part {
+        radius: new_radius,
+        ..part
+    };
+    if let Err(message) = material_matches(&topo, resized, &material_probes(grown, true), None) {
+        panic!("{label}: {message}");
     }
 }
 
-/// Seed 31, rung 3: the boss grows from r9 to r9.5, past the side it was
-/// tangent to. The witness strip still refuses here.
+/// `part`'s boss resized to `new_radius` must refuse with an error `refusal`
+/// accepts, leaving the source untouched ([`assert_source_untouched`]).
+fn resize_refuses(part: Part, new_radius: f64, refusal: fn(&OperationsError) -> bool, label: &str) {
+    let mut topo = Topology::new();
+    let body = build(&mut topo, part);
+    let wall = boss_wall(&topo, body, part.radius);
+    let before = serialize_solid(&topo, body).unwrap();
+    match resize_cylindrical_face(&mut topo, body, wall, new_radius) {
+        Ok(_) => panic!("{label}: built where pinned to refuse"),
+        Err(error) => assert!(refusal(&error), "{label}: refused with {error:?}"),
+    }
+    assert_source_untouched(&topo, body, part, &before, label);
+}
+
+/// The partial-wall sweep refusal seeds 31 and 441 give.
+fn sweep_may_contact(error: &OperationsError) -> bool {
+    matches!(
+        error,
+        OperationsError::Offset(OffsetError::TopologyChange {
+            kind: RefusalKind::Unproven,
+            reason,
+            ..
+        }) if reason == "partial-wall sweep may contact a source edge"
+    )
+}
+
+/// The side-tangency refusal seed 514 gives.
+fn side_tangency(error: &OperationsError) -> bool {
+    matches!(
+        error,
+        OperationsError::Offset(OffsetError::UnsupportedMoveFace {
+            cause: UnsupportedMoveCause::PartialWallSideTangency,
+            ..
+        })
+    )
+}
+
+/// Seed 31, rung 3: the boss grown from r9 to r9.5, past the side it was
+/// tangent to, refuses: the witness strip refuses here.
 #[test]
 fn seed_31_boss_grows_past_its_tangent_side() {
-    let r = 9.5;
-    resize_case_or_refusal(
-        SEED_31,
-        r,
-        // x ≥ 31 and y ≤ 70.5 about the centre (the second reflected).
-        disc_quadrant(r, 31.0 - 32.25, 61.5 - 70.5),
-        &[
-            ([32.25, 70.8, 14.0], Inside),
-            ([32.25, 71.2, 14.0], Outside),
-            ([23.0, 61.5, 14.0], Inside),
-            ([22.5, 61.5, 14.0], Outside),
-            ([32.25, 61.5, 35.0], Inside),
-        ],
-        "seed 31 rung 3",
-    );
+    resize_refuses(SEED_31, 9.5, sweep_may_contact, "seed 31 rung 3");
 }
 
-/// Seed 441, rung 0: the boss shrinks from r18.75 to r11.25, off the side it
-/// was tangent to. The witness strip still refuses here.
+/// Seed 441, rung 0: the boss shrunk from r18.75 to r11.25, off the side it
+/// was tangent to, refuses: the witness strip refuses here.
 #[test]
 fn seed_441_boss_shrinks_off_its_tangent_side() {
-    let r = 11.25;
-    resize_case_or_refusal(
-        SEED_441,
-        r,
-        disc_quadrant(r, 11.5 - 20.25, -r - 1.0),
-        &[
-            ([10.0, 87.25, 14.0], Inside),
-            ([5.0, 87.25, 14.0], Outside),
-            ([20.25, 87.25, 40.0], Inside),
-            ([20.25, 101.0, 40.0], Outside),
-            ([11.7, 105.9, 14.0], Inside),
-        ],
-        "seed 441 rung 0",
-    );
+    resize_refuses(SEED_441, 11.25, sweep_may_contact, "seed 441 rung 0");
 }
 
-/// Seed 514, rungs 0 and 4: the boss shrinks to r5.5, off the corner it was
-/// tangent to, and grows to r11, past the `x_max` side. The witness strip
-/// still refuses here.
+/// Seed 514, rungs 0 and 4: the boss shrunk to r5.5, off the corner it was
+/// tangent to, and grown to r11, past the `x_max` side, refuse on the side
+/// tangency: the witness strip refuses at the part's own scale.
 #[test]
 fn seed_514_boss_shrinks_and_grows_through_its_tangent_corner() {
-    let r = 5.5;
-    resize_case_or_refusal(
-        SEED_514,
-        r,
-        disc_quadrant(r, -r - 1.0, 0.0),
-        &[
-            ([51.25, -30.0, 13.0], Inside),
-            ([51.25, -31.0, 13.0], Outside),
-            ([51.25, -25.0, 35.0], Inside),
-            ([51.25, -18.0, 35.0], Outside),
-            ([60.4, -24.9, 13.0], Inside),
-        ],
-        "seed 514 rung 0",
-    );
-    let r = 11.0;
-    resize_case_or_refusal(
-        SEED_514,
-        r,
-        // y ≥ -25 and x ≤ 60.5 about the centre (the first reflected).
-        disc_quadrant(r, 51.25 - 60.5, 0.0),
-        &[
-            ([61.5, -24.0, 13.0], Inside),
-            ([62.4, -24.0, 13.0], Outside),
-            ([51.25, -35.5, 13.0], Inside),
-            ([51.25, -36.5, 13.0], Outside),
-            ([51.25, -25.0, 35.0], Inside),
-        ],
-        "seed 514 rung 4",
-    );
+    resize_refuses(SEED_514, 5.5, side_tangency, "seed 514 rung 0");
+    resize_refuses(SEED_514, 11.0, side_tangency, "seed 514 rung 4");
 }
 
 /// Seed 638, rungs 0 and 3: the boss shrinks to r6.5, off the side it was

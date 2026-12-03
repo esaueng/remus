@@ -1086,8 +1086,9 @@ second is dropped as a within-rank copy of the first, leaving its region of
 the result open. Keeping it needs a proof that the two faces do not
 overlap, and they touch at the pinch: a proof by a positive gap between
 their outlines (the only one that held up under review) never applies
-there, so the grouping is main's too. Seeds 31, 441 and 514 still refuse
-on these two.
+there, so the grouping is main's too. The generator's edits on seeds 31,
+441 and 514 still refuse on these two (seed 514's strip alone builds at
+scales 1 and 100, below).
 
 Separately, the face splitter's chart rescue no longer reads sections that
 lie along the face's own boundary edges: they coincide with an edge over
@@ -1188,20 +1189,26 @@ Seed 638 at scale 100 still refuses its strip: the tangent pinch is a typed
 refusal there, never a wrong solid.
 
 Regression tests: `crates/operations/tests/regress_boss_tangent_witness_booleans.rs`
-covers seed 638's strip at the generator's placement at three scales, with
-closed-form volumes, validation, watertight meshes and ray-cast probes, and
-its boss resizes through `resize_cylindrical_face` (shrunk off its tangent
-side and grown past it) against the closed-form block-and-disc volume,
-validation, a watertight mesh and ray-cast probes; they fail on main.
-Seeds 31, 441 and 514 are kept as refusals: any body they build is checked,
-and a refusal must leave the source as a fresh build of the same part makes
-it. That check compares the face, edge and vertex counts, the bounding box,
-every vertex position and every face's carrier to 1e-12 of the part's size,
-and the validation report, and probes the material a step either side of
-every block and boss face against the part's closed form. Tests show it
-tells a translated part, a half-radius boss and a block with its `x_min`
-side moved half a unit in (seeds 31 and 441) apart from the part. The
-orientation fix has a unit test in `fill_images_faces.rs`.
+pins every outcome. Seed 638's strip builds at scales 0.01 and 1 and
+refuses at 100; seed 514's builds at 1 and 100 (the chart rescue
+partitions the block top; main refuses at every scale) and refuses at
+0.01; seeds 31 and 441 refuse at every scale. A strip or fuse that builds
+is checked against its closed-form volume, validation, watertight meshes at
+two deflections, ray-cast probes and its closed-form material a step either
+side of every face. Seed 638's resizes through `resize_cylindrical_face`
+(shrunk off its tangent side and grown past it) build and are checked the
+same way against the block-and-disc volume; they fail on main. The resizes
+of seeds 31, 441 and 514 refuse with their typed errors (the partial-wall
+sweep and the side tangency). A refusal must leave the source byte for
+byte as its arena serialization was just before the call and as a fresh
+build serializes, and also match the fresh build's counts, bounding box,
+vertices, edges (curve type and 17 points each), face carriers (a 5 × 5
+grid over the range their boundary covers), validation report and
+material, all to 1e-12 of the part's size. Tests show the check tells a
+translated part, a half-radius boss, a block with its `x_min` side moved
+half a unit in (seeds 31 and 441) and seed 514 with a top edge bowed
+`0.001` into the block apart from the part. The orientation fix has a unit
+test in `fill_images_faces.rs`.
 
 Follow-ups: a proof that same-circle sections cover a boundary arc's
 stretch inside the target that survives far frames and large radii
