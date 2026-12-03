@@ -1548,6 +1548,12 @@ runs; the baseline is regenerated from the second.
 191, 205, 568, 584, 598, 741, 926 and 980 but one. No case that passes on
 main regresses.
 
+Rebased onto main at `0b607588` (after #2133), a fresh run on the rebased
+head passes 3,096 cases against main's 3,043, with `wrong` 0. The passing
+set is main's plus the same 53 cases, and none is lost. The class changes
+are the four in the table below. The committed baseline is regenerated from
+that run.
+
 | Class (`boss_radius`, `gap`) | Main | With the fix |
 | --- | ---: | ---: |
 | `unsupported` `wall_boundary_curve` | 97 | 44 |
