@@ -496,6 +496,29 @@ fn a_rebuild_the_witness_contradicts_keeps_the_refusal() {
     );
 }
 
+/// One plain resize builds the witness once though both rungs read it: the
+/// rebuild rung builds it to check its trial and declines (seed 470 at
+/// r11, where the witness contradicts the rebuild), and the boolean rung
+/// takes that witness and builds the part from it.
+#[test]
+fn both_rungs_share_one_witness() {
+    let mut topo = Topology::new();
+    let solid = SEED_470.build(&mut topo);
+    let face = wall(&topo, solid, 7.25);
+    remus_operations::performance::configure(Some(|| 0.0));
+    let resized = resize_cylindrical_face(&mut topo, solid, face, 11.0);
+    let phases = remus_operations::performance::drain();
+    remus_operations::performance::configure(None);
+    let resized = resized.unwrap();
+    let count = |name: &str| phases.iter().filter(|phase| phase.name == name).count();
+    assert_eq!(count("resize_cylinder.partial_wall.rebuild_rung"), 1);
+    assert_eq!(count("resize_cylinder.partial_wall.boolean_rung"), 1);
+    assert_eq!(count("resize_cylinder.partial_wall.witness"), 1);
+    let mut twin_topo = Topology::new();
+    let twin = SEED_470.with_radius(&mut twin_topo, 11.0);
+    assert_matches_twin(&topo, resized, &twin_topo, twin);
+}
+
 /// Grown over the block corner beside it, the rebuild meets the corner
 /// guard (a real edge reaching into the wall, which a fresh construction
 /// solves again): the fallback never bypasses it, and the certificate's

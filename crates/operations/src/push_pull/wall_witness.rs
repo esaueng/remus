@@ -108,10 +108,12 @@ pub(super) fn partial_wall_witness(
     cylinder: &CylindricalSurface,
     new_radius: f64,
 ) -> Result<(Topology, SolidId), Disagreement> {
-    build_witness(source, solid, face, cylinder, new_radius).map(|(topo, solid, _)| (topo, solid))
+    let plan = plan_witness(source, solid, face, cylinder, new_radius)?;
+    construct_witness(source, solid, &plan)
 }
 
 /// [`partial_wall_witness`], with the edit's reading it builds.
+#[cfg(test)]
 pub(super) fn build_witness(
     source: &Topology,
     solid: SolidId,
@@ -119,12 +121,51 @@ pub(super) fn build_witness(
     cylinder: &CylindricalSurface,
     new_radius: f64,
 ) -> Result<(Topology, SolidId, Reading), Disagreement> {
+    let plan = plan_witness(source, solid, face, cylinder, new_radius)?;
+    let (topo, result) = construct_witness(source, solid, &plan)?;
+    Ok((topo, result, plan.reading))
+}
+
+/// A witness one rung built, kept for the next rung of the same edit. The
+/// construction reads only the untouched source and the edit, and runs on a
+/// fresh arena, so a second build would repeat the first exactly, failure
+/// included (a failed strip can spend most of a second in the boolean
+/// engine).
+pub(super) type BuiltWitness = Result<(Topology, SolidId), Disagreement>;
+
+/// Everything the witness's construction reads from the source, decided
+/// before any of it is built: the edit's reading, the direction of its
+/// cylinders' seams and the footprint of the prism its strip spares. The
+/// boolean rung's cheap exact checks read the plan, so a part they decline
+/// never reaches the boolean engine.
+#[derive(Debug, Clone)]
+pub(super) struct WitnessPlan {
+    /// The edit's reading the witness builds.
+    pub reading: Reading,
+    /// The wall's base point and height along the axis.
+    base: Point3,
+    height: f64,
+    /// The seam direction of the witness's cylinders.
+    seam: Vec3,
+    /// The hidden prism's floor polygon (world points) and its height, when
+    /// the wall has sides.
+    hidden: Option<(Vec<Point3>, f64)>,
+}
+
+/// The witness's plan: its reading and the shapes its construction builds,
+/// read from the source alone. Declines what [`construct_witness`] would
+/// decline before its first boolean (sides that are not planes along the
+/// axis, sides of different heights, no seam direction clear of them).
+pub(super) fn plan_witness(
+    source: &Topology,
+    solid: SolidId,
+    face: FaceId,
+    cylinder: &CylindricalSurface,
+    new_radius: f64,
+) -> Result<WitnessPlan, Disagreement> {
     let radius = cylinder.radius();
     let axis = unit(cylinder.axis())?;
     let (base, height) = axial_extent(source, face, cylinder)?;
-    let mut scratch = Topology::new();
-    let copied =
-        crate::copy::copy_solid_between_with_entity_map(source, &mut scratch, solid)?.solid;
     let reach = radius * (1.0 + OUTER_REACH);
     let over = height * AXIAL_REACH;
     let hidden = hidden_prism(
@@ -135,44 +176,92 @@ pub(super) fn build_witness(
         [base, base + axis * height],
         over,
         [new_radius.min(reach), reach],
-        &mut scratch,
     )?;
-    let (hidden, prism) = match hidden {
-        Some((hidden, seam, prism)) => (Some((hidden, seam)), Some(prism)),
-        None => (None, None),
-    };
-    let x_axis = hidden.map_or_else(|| cylinder.x_axis(), |(_, seam)| seam);
-    let mut boss = place_cylinder(
-        &mut scratch,
-        base - axis * over,
-        axis,
-        x_axis,
-        reach,
-        over.mul_add(2.0, height),
-    )?;
-    if let Some((hidden, _)) = hidden {
-        boss = boolean(&mut scratch, BooleanOp::Cut, boss, hidden).map_err(step("cutter"))?;
-    }
-    let stripped = boolean(&mut scratch, BooleanOp::Cut, copied, boss).map_err(step("strip"))?;
-    let wall = place_cylinder(&mut scratch, base, axis, x_axis, new_radius, height)?;
-    let result = boolean(&mut scratch, BooleanOp::Fuse, stripped, wall).map_err(step("fuse"))?;
-    crate::heal::unify_faces_checked(&mut scratch, result).map_err(step("unify"))?;
     let (u, v) = frame(cylinder)?;
     let origin = cylinder.origin();
     let level = |point: Point3| (point - origin).dot(axis);
-    let reading = Reading {
-        origin,
-        axis,
-        u,
-        v,
-        radius,
-        new_radius,
-        levels: [level(base), level(base + axis * height)],
-        reach,
-        over,
-        prism,
+    let (seam, hidden, prism) = match hidden {
+        Some(HiddenPrism {
+            floor,
+            height,
+            seam,
+            prism,
+        }) => (seam, Some((floor, height)), Some(prism)),
+        None => (cylinder.x_axis(), None, None),
     };
-    Ok((scratch, result, reading))
+    Ok(WitnessPlan {
+        reading: Reading {
+            origin,
+            axis,
+            u,
+            v,
+            radius,
+            new_radius,
+            levels: [level(base), level(base + axis * height)],
+            reach,
+            over,
+            prism,
+        },
+        base,
+        height,
+        seam,
+        hidden,
+    })
+}
+
+/// Build the witness `plan` describes from the untouched `source`, on a
+/// private arena: strip the old boss with the boolean engine, fuse the
+/// cylinder at the new radius, unify.
+pub(super) fn construct_witness(
+    source: &Topology,
+    solid: SolidId,
+    plan: &WitnessPlan,
+) -> Result<(Topology, SolidId), Disagreement> {
+    let WitnessPlan {
+        reading,
+        base,
+        height,
+        seam,
+        hidden,
+    } = plan;
+    let (axis, over) = (reading.axis, reading.over);
+    let mut scratch = Topology::new();
+    let copied =
+        crate::copy::copy_solid_between_with_entity_map(source, &mut scratch, solid)?.solid;
+    let hidden = match hidden {
+        Some((floor, rise)) => {
+            let profile = remus_topology::builder::make_planar_face(
+                &mut scratch,
+                floor,
+                Tolerance::new().linear,
+            )?;
+            Some(crate::extrude::extrude(&mut scratch, profile, axis, *rise)?)
+        }
+        None => None,
+    };
+    let mut boss = place_cylinder(
+        &mut scratch,
+        *base - axis * over,
+        axis,
+        *seam,
+        reading.reach,
+        over.mul_add(2.0, *height),
+    )?;
+    if let Some(hidden) = hidden {
+        boss = boolean(&mut scratch, BooleanOp::Cut, boss, hidden).map_err(step("cutter"))?;
+    }
+    let stripped = boolean(&mut scratch, BooleanOp::Cut, copied, boss).map_err(step("strip"))?;
+    let wall = place_cylinder(
+        &mut scratch,
+        *base,
+        axis,
+        *seam,
+        reading.new_radius,
+        *height,
+    )?;
+    let result = boolean(&mut scratch, BooleanOp::Fuse, stripped, wall).map_err(step("fuse"))?;
+    crate::heal::unify_faces_checked(&mut scratch, result).map_err(step("unify"))?;
+    Ok((scratch, result))
 }
 
 /// The wall's frame across its axis: `u` along the cylinder's reference
@@ -186,7 +275,7 @@ fn frame(
 }
 
 /// The prism behind the wall's side planes, over the sides' heights, that
-/// stripping the boss must not cut: the intersection of the side planes' inner
+/// stripping the boss must not cut, read without building it: the intersection of the side planes' inner
 /// half-spaces with a square about the axis twice the cut's reach, across
 /// the axis. With it, the direction for the seams of the witness's
 /// cylinders: the one of sixteen about the axis whose seams, at both of
@@ -203,8 +292,7 @@ fn hidden_prism(
     [bottom, top]: [Point3; 2],
     over: f64,
     radii: [f64; 2],
-    scratch: &mut Topology,
-) -> Result<Option<(SolidId, remus_math::vec::Vec3, Prism)>, Disagreement> {
+) -> Result<Option<HiddenPrism>, Disagreement> {
     let reach = radii[1];
     let tolerance = Tolerance::new();
     let axis = unit(cylinder.axis())?;
@@ -324,19 +412,29 @@ fn hidden_prism(
         return refuse("the wall's sides have no height");
     }
     let floor = origin + axis * lo;
-    let points: Vec<Point3> = polygon
-        .iter()
-        .map(|&[x, y]| floor + u * x + v * y)
-        .collect();
-    let profile = remus_topology::builder::make_planar_face(scratch, &points, tolerance.linear)?;
-    Ok(Some((
-        crate::extrude::extrude(scratch, profile, axis, hi - lo)?,
+    Ok(Some(HiddenPrism {
+        floor: polygon
+            .iter()
+            .map(|&[x, y]| floor + u * x + v * y)
+            .collect(),
+        height: hi - lo,
         seam,
-        Prism {
+        prism: Prism {
             planes: supports.values().map(|&(plane, _)| plane).collect(),
             levels: [lo, hi],
         },
-    )))
+    }))
+}
+
+/// The prism behind a partial wall's side planes, as [`hidden_prism`] reads
+/// it: the floor polygon to extrude along the axis by `height`, the seam
+/// direction for the witness's cylinders, and the prism as the reading
+/// states it.
+struct HiddenPrism {
+    floor: Vec<Point3>,
+    height: f64,
+    seam: Vec3,
+    prism: Prism,
 }
 
 /// Clip a convex polygon to `normal · p ≤ offset` (Sutherland–Hodgman).

@@ -1877,6 +1877,7 @@ pub(crate) fn resize_cylindrical_face_with_entity_evolution(
             face,
             &cylinder,
             new_radius,
+            &mut None,
             |topo, solid, face, result| {
                 // A full turn sweeps a whole annulus; a partial wall sweeps one
                 // over its exact (angle, height) footprint, read from the
@@ -2268,6 +2269,9 @@ fn resize_partial_cylindrical_face(
     }
     let (base, height) = axial_extent(topo, face, cylinder)?;
     let before = oracle_volume(topo, solid)?;
+    // The witness the rebuild rung builds, if it gets that far, kept for the
+    // boolean rung (`resize_partial_wall_by_boolean`).
+    let mut witness = None;
     remus_topology::transaction::run_transacted(topo, |topo| -> Result<_, crate::OperationsError> {
         // The replacement layer certifies the wall's planar supports and
         // clearance before rebuilding their shared edges and cap boundaries.
@@ -2277,6 +2281,7 @@ fn resize_partial_cylindrical_face(
             face,
             cylinder,
             new_radius,
+            &mut witness,
             |topo, solid, face, result| {
                 let result = result.solid;
                 // The wall sweeps an annular prism over its exact (angle, height)
@@ -2304,7 +2309,7 @@ fn resize_partial_cylindrical_face(
         Ok(result.solid)
     })
     .or_else(|refusal| {
-        resize_partial_wall_by_boolean(topo, solid, face, cylinder, new_radius, refusal)
+        resize_partial_wall_by_boolean(topo, solid, face, cylinder, new_radius, refusal, witness)
     })
 }
 
@@ -2317,7 +2322,9 @@ fn resize_partial_cylindrical_face(
 ///
 /// The rung reads the source and builds on private arenas; only an accepted
 /// result is copied into the live arena, so a declined rung leaves its handle
-/// slots where the refusal left them.
+/// slots where the refusal left them. `witness` is the witness the rebuild
+/// rung built for this edit, when it built one; the rung takes it, or its
+/// failure, instead of building the same witness again.
 fn resize_partial_wall_by_boolean(
     topo: &mut Topology,
     solid: SolidId,
@@ -2325,11 +2332,14 @@ fn resize_partial_wall_by_boolean(
     cylinder: &remus_math::surfaces::CylindricalSurface,
     new_radius: f64,
     refusal: crate::OperationsError,
+    witness: Option<wall_witness::BuiltWitness>,
 ) -> Result<SolidId, crate::OperationsError> {
     let mut ladder = crate::verify_after::Ladder::after(refusal)?;
     let seed = new_radius.to_bits().rotate_left(7) ^ (face.index() as u64);
+    let _span = crate::performance::span("resize_cylinder.partial_wall.boolean_rung");
     let accepted = ladder.rung(topo, "partial-wall boolean", |topo| {
-        let built = wall_boolean::boolean_rung(topo, solid, face, cylinder, new_radius, seed)?;
+        let built =
+            wall_boolean::boolean_rung(topo, solid, face, cylinder, new_radius, seed, witness)?;
         #[cfg(test)]
         verify_after_tests::late_decline()?;
         Ok(built)
@@ -2357,12 +2367,16 @@ fn resize_partial_wall_by_boolean(
 /// An accepted trial is then copied into the live arena exactly, with its
 /// face, edge and vertex maps carried to the source's indices. Nothing on
 /// that path declines: an error there is an internal error, not a refusal.
+///
+/// The witness the rung builds, or its failure, is left in `witness_slot` for
+/// a later rung of the same edit to take.
 fn replace_partial_wall(
     topo: &mut Topology,
     solid: SolidId,
     face: FaceId,
     cylinder: &CylindricalSurface,
     new_radius: f64,
+    witness_slot: &mut Option<wall_witness::BuiltWitness>,
     post: impl Fn(
         &mut Topology,
         SolidId,
@@ -2404,6 +2418,7 @@ fn replace_partial_wall(
     let refusal = blend_support::unproven_when_blend_support(topo, solid, refusal);
     let mut ladder = crate::verify_after::Ladder::after(refusal)?;
     let seed = new_radius.to_bits() ^ (face.index() as u64);
+    let _span = crate::performance::span("resize_cylinder.partial_wall.rebuild_rung");
     let accepted = ladder.rung(topo, "partial-wall rebuild", |topo| {
         // Everything that can decline runs on private arenas, so a declined
         // rung leaves the live arena's handle slots where the certificate's
@@ -2431,12 +2446,20 @@ fn replace_partial_wall(
         #[cfg(not(test))]
         let skip_witness = false;
         if !skip_witness {
-            let (witness_topo, witness) =
-                wall_witness::partial_wall_witness(topo, solid, face, cylinder, new_radius)?;
+            let built = {
+                let _span = crate::performance::span("resize_cylinder.partial_wall.witness");
+                wall_witness::partial_wall_witness(topo, solid, face, cylinder, new_radius)
+            };
+            let (witness_topo, witness) = match witness_slot.insert(built) {
+                Ok((witness_topo, witness)) => (&*witness_topo, *witness),
+                Err(crate::verify_after::Disagreement(reason)) => {
+                    return Err(crate::verify_after::Disagreement(reason.clone()));
+                }
+            };
             crate::verify_after::bodies_agree(
                 &trial_topo,
                 trial.result.solid,
-                &witness_topo,
+                witness_topo,
                 witness,
                 seed,
             )?;
