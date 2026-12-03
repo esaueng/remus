@@ -649,7 +649,7 @@ pub fn resize_band_through_group(
 /// Returns `Ok(None)` when no blend group is recognized on `face`, when
 /// `face` is itself a blend, when the group cannot be removed to its
 /// sharp parent, or when the group is found only after merging the copy's
-/// coplanar faces ([`support_group_merging`]) and does not build (the
+/// coplanar faces (`support_group_merging`) and does not build (the
 /// caller keeps its own refusal).
 ///
 /// # Errors
