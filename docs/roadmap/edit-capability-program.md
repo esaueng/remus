@@ -1066,12 +1066,17 @@ fixed in `crates/algo`:
   partition. The chord is now skipped when same-circle sections cover the
   arc's whole stretch inside the target face, read on its exact loop: the
   circle is cut where it crosses the loop's segments (roots of the
-  line–circle quadratic, clipped to the segment) and arcs, and each piece
-  is classified at its midpoint. The proof abstains, and the chord is
-  sectioned as before, on a loop with another curve, a crossing within the
-  matching distance of an edge's end, a segment or arc tangent within that
-  distance wherever its foot falls, a probe within it of the loop, or a
-  stretch left uncovered.
+  line–circle quadratic, clipped to the segment) and arcs (in a frame on
+  the arc's centre, without squaring a radius), and each piece is either
+  covered by the sections or classified outside at its midpoint. The proof
+  abstains, and the chord is sectioned as before, on a loop with another
+  curve, a crossing within the matching distance of an edge's end, a
+  segment or arc tangent within that distance wherever its foot falls, two
+  crossings within it of each other along the circle (crossings are never
+  merged), a circle crossing that is ill-conditioned (a radius over 1e6
+  times the distance between the centres) or lands off either circle, a
+  radius over 1e7 (where its angles no longer resolve the distance), an
+  uncovered piece whose side is undecided, or an uncovered piece inside.
 - **Outer-wire orientation** (`builder/fill_images_faces.rs`). The winding
   of a planar wire was read from chord samples of its arcs. The crescent
   between the boss rim (four edges) and the cutter rim (one edge) is
@@ -1146,8 +1151,15 @@ crossing is lost, and the circle–circle crossing cancelling at radius 1e12.
 With the skip disabled over seeds `0..1000`, 12 of the 26 cases it was
 measured on still pass (seed 638 in full, cases 0 to 2 of seeds 105 and
 585); the other 14 need it (seeds 514, 435 and 734, cases 3 to 5 of seed
-105 and cases 3 and 4 of seed 585). It is kept as it is, unpatched, for a
-decision on esaueng/remus#2128.
+105 and cases 3 and 4 of seed 585). It was kept and patched once more,
+with abstentions only: crossings closer than the matching distance along
+the circle are no proof, circle crossings are computed without squaring a
+radius and refused when ill-conditioned or off either circle, and circles
+over 1e7 are not read. Each finding has a unit test that fails before the
+fix, and a sweep over radii `1e-3` to `1e12` and centres up to `1e6` from
+the origin checks that the skip never suppresses a chord unless an
+independent dense sampler finds every inside stretch of the arc covered.
+All 26 cases still pass, with verdicts identical case for case.
 
 ### Results
 
