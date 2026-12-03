@@ -371,7 +371,7 @@ fn strip_and_regrow(
                 .collect::<Vec<_>>()
         };
         let strip_label = format!("{label} strip at scale {s}");
-        let before = serialize_solid(&topo, body).unwrap();
+        let before = snapshot(&topo, body);
         let stripped = match boolean(&mut topo, BooleanOp::Cut, body, tool) {
             Err(OperationsError::ExactOnlyUnattainable) if refuses.contains(&s) => {
                 assert_source_untouched(&topo, body, part, &before, &strip_label);
@@ -388,10 +388,7 @@ fn strip_and_regrow(
             &at(strip_probes),
             &strip_label,
         );
-        if let Err(message) = material_matches(&topo, stripped, &material_probes(part, false), None)
-        {
-            panic!("{strip_label}: {message}");
-        }
+        assert_material(&topo, stripped, part, false, &strip_label);
         let Some(fuse_probes) = fuse_probes else {
             continue;
         };
@@ -416,22 +413,26 @@ fn strip_and_regrow(
             radius: new_radius * s,
             ..part
         };
-        if let Err(message) = material_matches(&topo, regrown, &material_probes(grown, true), None)
-        {
-            panic!("{fuse_label}: {message}");
-        }
+        assert_material(&topo, regrown, grown, true, &fuse_label);
     }
 }
 
 /// After a refusal, `body` is still `part` as it was just before the call
 /// (`before`, its serialization then) and as a fresh build makes it:
-/// [`source_serialized`], [`source_counts`], [`source_geometry`] and
-/// [`source_material`] all hold.
-fn assert_source_untouched(topo: &Topology, body: SolidId, part: Part, before: &[u8], label: &str) {
+/// [`source_handles`], [`source_serialized`], [`source_counts`],
+/// [`source_geometry`] and [`source_material`] all hold.
+fn assert_source_untouched(
+    topo: &Topology,
+    body: SolidId,
+    part: Part,
+    before: &Snapshot,
+    label: &str,
+) {
     let mut fresh_topo = Topology::new();
     let fresh = build(&mut fresh_topo, part);
     for check in [
-        source_serialized(topo, body, before, &fresh_topo, fresh),
+        source_handles(topo, body, &before.handles),
+        source_serialized(topo, body, &before.bytes, &fresh_topo, fresh),
         source_counts(topo, body, &fresh_topo, fresh),
         source_geometry(topo, body, &fresh_topo, fresh),
         source_material(topo, body, part),
@@ -439,6 +440,88 @@ fn assert_source_untouched(topo: &Topology, body: SolidId, part: Part, before: &
         if let Err(message) = check {
             panic!("{label}: refusal {message}");
         }
+    }
+}
+
+/// The source as it was just before a call: its exact serialization and
+/// the raw handles of everything it reaches.
+struct Snapshot {
+    bytes: Vec<u8>,
+    handles: Handles,
+}
+
+fn snapshot(topo: &Topology, body: SolidId) -> Snapshot {
+    Snapshot {
+        bytes: serialize_solid(topo, body).unwrap(),
+        handles: handles(topo, body),
+    }
+}
+
+/// The raw arena handles of a solid and everything it reaches, in
+/// traversal order. A serialization numbers entities locally, so it cannot
+/// see a handle retired and replaced by an identical entity.
+#[derive(Debug, PartialEq, Eq)]
+struct Handles {
+    solid: SolidId,
+    shells: Vec<remus_topology::shell::ShellId>,
+    faces: Vec<FaceId>,
+    loops: Vec<remus_topology::face_loop::LoopId>,
+    coedges: Vec<remus_topology::coedge::CoedgeId>,
+    wires: Vec<remus_topology::wire::WireId>,
+    edges: Vec<remus_topology::edge::EdgeId>,
+    vertices: Vec<remus_topology::vertex::VertexId>,
+}
+
+fn handles(topo: &Topology, solid: SolidId) -> Handles {
+    let data = topo.solid(solid).unwrap();
+    let mut shells = vec![data.outer_shell()];
+    shells.extend_from_slice(data.inner_shells());
+    let faces = explorer::solid_faces(topo, solid).unwrap();
+    let loops: Vec<_> = faces
+        .iter()
+        .flat_map(|&face| topo.loops_of_face(face).unwrap_or(&[]).to_vec())
+        .collect();
+    let coedges = loops
+        .iter()
+        .flat_map(|&id| topo.face_loop(id).unwrap().coedges().to_vec())
+        .collect();
+    let wires = faces
+        .iter()
+        .flat_map(|&face| explorer::face_wires(topo, face).unwrap())
+        .collect();
+    Handles {
+        solid,
+        shells,
+        faces,
+        loops,
+        coedges,
+        wires,
+        edges: explorer::solid_edges(topo, solid).unwrap(),
+        vertices: explorer::solid_vertices(topo, solid).unwrap(),
+    }
+}
+
+/// Every handle the source reached before the call still resolves, and the
+/// source reaches exactly those handles now.
+fn source_handles(topo: &Topology, body: SolidId, before: &Handles) -> Result<(), String> {
+    let stale = topo.solid(before.solid).is_err()
+        || before.shells.iter().any(|&id| topo.shell(id).is_err())
+        || before.faces.iter().any(|&id| topo.face(id).is_err())
+        || before.loops.iter().any(|&id| topo.face_loop(id).is_err())
+        || before.coedges.iter().any(|&id| topo.coedge(id).is_err())
+        || before.wires.iter().any(|&id| topo.wire(id).is_err())
+        || before.edges.iter().any(|&id| topo.edge(id).is_err())
+        || before.vertices.iter().any(|&id| topo.vertex(id).is_err());
+    if stale {
+        return Err("retired a handle the source reached before the call".into());
+    }
+    let now = handles(topo, body);
+    if &now == before {
+        Ok(())
+    } else {
+        Err(format!(
+            "changed the source's handles: {now:?}, before the call {before:?}"
+        ))
     }
 }
 
@@ -737,6 +820,66 @@ fn material_matches(
     Ok(())
 }
 
+/// A 24 × 24 × 24 lattice over the box of `part`'s block (joined with its
+/// boss when `boss` holds) grown by 2 % of its diagonal each way, each
+/// point with that solid's closed-form material. Points within 1e-6 of the
+/// diagonal of the block's or the boss's boundary are left out.
+fn lattice_probes(part: Part, boss: bool) -> Vec<([f64; 3], PointClassification)> {
+    let [x0, y0] = part.min;
+    let [sx, sy, top] = part.size;
+    let [cx, cy] = part.centre;
+    let (r, h) = (part.radius, part.height);
+    let (mut lo, mut hi) = ([x0, y0, 0.0], [x0 + sx, y0 + sy, top]);
+    if boss {
+        lo = [lo[0].min(cx - r), lo[1].min(cy - r), 0.0];
+        hi = [hi[0].max(cx + r), hi[1].max(cy + r), hi[2].max(h)];
+    }
+    let diagonal = (hi[0] - lo[0]).hypot(hi[1] - lo[1]).hypot(hi[2] - lo[2]);
+    let (grow, band) = (0.02 * diagonal, 1e-6 * diagonal);
+    let at = |k: usize, i: usize| {
+        #[allow(clippy::cast_precision_loss)]
+        let t = (i as f64 + 0.5) / 24.0;
+        (2.0f64.mul_add(grow, hi[k] - lo[k])).mul_add(t, lo[k] - grow)
+    };
+    let mut probes = Vec::new();
+    for i in 0..24 {
+        for j in 0..24 {
+            for k in 0..24 {
+                let [x, y, z] = [at(0, i), at(1, j), at(2, k)];
+                let block = [
+                    (x0 - x).max(x - x0 - sx),
+                    (y0 - y).max(y - y0 - sy),
+                    (-z).max(z - top),
+                ];
+                let wall = [(x - cx).hypot(y - cy) - r, (-z).max(z - h)];
+                // Within the band of a face's plane or surface over its extent.
+                let near_block =
+                    block.iter().any(|d| d.abs() < band) && block.iter().all(|d| *d < band);
+                let near_boss =
+                    wall.iter().any(|d| d.abs() < band) && wall.iter().all(|d| *d < band);
+                if near_block || near_boss {
+                    continue;
+                }
+                let inside =
+                    block.iter().all(|d| *d < 0.0) || (boss && wall.iter().all(|d| *d < 0.0));
+                probes.push(([x, y, z], if inside { Inside } else { Outside }));
+            }
+        }
+    }
+    probes
+}
+
+/// A built `solid` holds the closed-form material of `part`'s block (joined
+/// with its boss when `boss` holds) at every [`material_probes`] point and
+/// every [`lattice_probes`] point.
+fn assert_material(topo: &Topology, solid: SolidId, part: Part, boss: bool, label: &str) {
+    for probes in [material_probes(part, boss), lattice_probes(part, boss)] {
+        if let Err(message) = material_matches(topo, solid, &probes, None) {
+            panic!("{label}: {message}");
+        }
+    }
+}
+
 /// The source holds material where `part` does and none where it does not,
 /// at every one of its [`material_probes`].
 fn source_material(topo: &Topology, body: SolidId, part: Part) -> Result<(), String> {
@@ -754,7 +897,7 @@ fn a_translated_source_is_not_untouched() {
     moved.centre[0] += 1e-6 * part.size[0];
     let mut topo = Topology::new();
     let body = build(&mut topo, moved);
-    let before = serialize_solid(&topo, body).unwrap();
+    let before = snapshot(&topo, body);
     assert_source_untouched(&topo, body, part, &before, "translated");
 }
 
@@ -816,7 +959,7 @@ fn an_x_min_moved_source_is_told_apart_by_geometry_and_material() {
 fn seed_31_x_min_moved_source_is_not_untouched() {
     let mut topo = Topology::new();
     let body = build(&mut topo, x_min_moved_in(SEED_31));
-    let before = serialize_solid(&topo, body).unwrap();
+    let before = snapshot(&topo, body);
     assert_source_untouched(&topo, body, SEED_31, &before, "seed 31, x_min moved in");
 }
 
@@ -826,7 +969,7 @@ fn seed_31_x_min_moved_source_is_not_untouched() {
 fn seed_441_x_min_moved_source_is_not_untouched() {
     let mut topo = Topology::new();
     let body = build(&mut topo, x_min_moved_in(SEED_441));
-    let before = serialize_solid(&topo, body).unwrap();
+    let before = snapshot(&topo, body);
     assert_source_untouched(&topo, body, SEED_441, &before, "seed 441, x_min moved in");
 }
 
@@ -901,9 +1044,44 @@ fn seed_514_bowed_edge_source_is_not_untouched() {
     let part = SEED_514;
     let mut topo = Topology::new();
     let body = build(&mut topo, part);
-    let before = serialize_solid(&topo, body).unwrap();
+    let before = snapshot(&topo, body);
     bow_top_front_edge(&mut topo, body, part);
     assert_source_untouched(&topo, body, part, &before, "seed 514, bowed edge");
+}
+
+/// Review of #2128 (round 6): seed 514 with one face's boundary wires set
+/// again to the same wires. That retires its loop and coedge handles for
+/// new ones, which a serialization (numbering entities locally) cannot see.
+fn rewire_a_face(topo: &mut Topology, body: SolidId) {
+    let face = explorer::solid_faces(topo, body).unwrap()[0];
+    let data = topo.face(face).unwrap();
+    let (outer, inner) = (data.outer_wire(), data.inner_wires().to_vec());
+    topo.set_face_boundary_wires(face, outer, inner).unwrap();
+}
+
+/// The rewired face serializes as before, but the handle check fails.
+#[test]
+fn a_rewired_face_is_told_apart() {
+    let part = SEED_514;
+    let mut topo = Topology::new();
+    let body = build(&mut topo, part);
+    let before = snapshot(&topo, body);
+    rewire_a_face(&mut topo, body);
+    assert_eq!(serialize_solid(&topo, body).unwrap(), before.bytes);
+    let message = source_handles(&topo, body, &before.handles).unwrap_err();
+    assert!(message.contains("handle"), "{message}");
+}
+
+/// Seed 514 with a rewired face fails the refusal check.
+#[test]
+#[should_panic(expected = "refusal")]
+fn seed_514_rewired_face_source_is_not_untouched() {
+    let part = SEED_514;
+    let mut topo = Topology::new();
+    let body = build(&mut topo, part);
+    let before = snapshot(&topo, body);
+    rewire_a_face(&mut topo, body);
+    assert_source_untouched(&topo, body, part, &before, "seed 514, rewired face");
 }
 
 /// Seed 31: same-domain grouping still drops the cusp at the block's
@@ -988,6 +1166,10 @@ fn seed_514_strip_keeps_the_block_and_regrows() {
             ([51.25, -15.7, 25.9], Inside),
             ([51.25, -30.0, 13.0], Outside),
             ([51.25, -25.0, 35.0], Outside),
+            // Review of #2128 (round 6): a notch in the front face and an
+            // equal bump beside it keep the volume but flip these.
+            ([58.6, -24.75, 23.5], Inside),
+            ([57.5, -25.25, 23.5], Outside),
         ],
         r,
         disc_quadrant(r, -r - 1.0, 0.0),
@@ -1078,9 +1260,7 @@ fn resize_case(
         radius: new_radius,
         ..part
     };
-    if let Err(message) = material_matches(&topo, resized, &material_probes(grown, true), None) {
-        panic!("{label}: {message}");
-    }
+    assert_material(&topo, resized, grown, true, label);
 }
 
 /// `part`'s boss resized to `new_radius` must refuse with an error `refusal`
@@ -1089,7 +1269,7 @@ fn resize_refuses(part: Part, new_radius: f64, refusal: fn(&OperationsError) -> 
     let mut topo = Topology::new();
     let body = build(&mut topo, part);
     let wall = boss_wall(&topo, body, part.radius);
-    let before = serialize_solid(&topo, body).unwrap();
+    let before = snapshot(&topo, body);
     match resize_cylindrical_face(&mut topo, body, wall, new_radius) {
         Ok(_) => panic!("{label}: built where pinned to refuse"),
         Err(error) => assert!(refusal(&error), "{label}: refused with {error:?}"),
