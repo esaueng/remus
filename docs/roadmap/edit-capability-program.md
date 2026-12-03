@@ -914,3 +914,120 @@ trimming failures on the twin (esaueng/remus#2116); and splicing touching
 cycles in face unification itself, so that readers this change does not
 touch (the GFA classifier's polygons, healing) see one walk
 (esaueng/remus#2117).
+
+## Blend construction: split boss rims (#2116)
+
+On main after #2114, 1,488 of the 6,000 cases are `skipped` or
+`inconclusive`. The largest share of them is blend construction failing
+with a trimming failure, on the part or its twin. By refusing stage, and
+by whether the recipe rounds or bevels the boss's top rim:
+
+| Refusing stage | Recipe blends the boss top rim | Cases | Built now |
+| --- | --- | ---: | ---: |
+| trimming failure | no | 414 | 0 |
+| trimming failure | yes | 281 | 142 |
+| walker cliff (radius too large) | no / yes | 114 / 16 | 0 |
+| partial fillet or chamfer | no / yes | 38 / 49 | 0 |
+| corner solver | no / yes | 55 / 6 | 0 |
+| chamfer boundary rebuild | no | 24 | 0 |
+| other blend refusals | no / yes | 108 / 11 | 0 |
+| not a blend (comparison, edit twin) | no / yes | 339 / 33 | 0 |
+
+The 414 trims without a rim blend spread over the block's four top edges
+(130 cases with top-edge fillets alone), the boss seams and the foot ring,
+and do not share a cause. The rim trims have one. The fuse that builds the
+part splits the boss's top circle into arcs at the points where the
+block's seam lines reach it, and unify leaves them so (in an inner wire of
+the boss wall, behind a slit, when the boss stands over a block corner).
+The closed-rim rebuild, which makes the exact torus or cone band of a full
+rim, took only one closed circle edge, so a split rim fell to the per-face
+trimmer, which cannot cut that wall. (A rim in the wall's outer wire, the
+boss on a block face, was already blended: by the trimmer, one band per
+arc, or by the rolling-ball fallback, one torus bounded by two rings of
+arcs.)
+
+A rim is now a `RimRun` (`crates/blend/src/builder_utils.rs`): one closed
+circle, or arcs on one circle closing into one cycle over the full turn,
+contiguous in their wall wire and meeting the rest of it at one anchor.
+Every check runs before anything is allocated. The rebuild takes a run of
+arcs only from an inner wire of the wall (`RimRun::rebuilds_on`), where
+the trimmer fails, and gives it one closed contact circle each side at the
+anchor's angle and a band with an exact seam (a minor circle, a cone
+ruling). A rim in the wall's outer wire keeps the paths that blend it on
+main: taking it here changed the faces later blends of the same part see
+(the rolling-ball fallback merges the fuse's split planar faces as it
+rebuilds), and with them the face counts of the shoulder edits
+(`regress_move_face_shoulder_clearance.rs`, the packaged face-move
+fixture). The chamfer builder, which makes one stripe per arc, groups the
+stripes of such a rim on one cone first, and only stripes asked for the
+same setbacks, bit for bit, whose cones share their apex within the fixed
+linear tolerance (a tolerance growing with the distance from the origin
+grouped a rim asked for 1.50 and 1.55 a million units out onto one cone).
+
+A full-turn setback removes the whole band of wall between the rim and the
+contact circle, so the wall must have material there all the way round. The
+wall's overall axial extent cannot tell: a boss standing 1 above a block
+corner is exposed to its foot on three quarters of the turn and only to the
+block top on the last. Every setback check (the fillet's and chamfer's, at
+detection and again before the rebuild) now also refuses when a boundary of
+the wall other than the rim and its doubly used seams reaches into that band
+(`wall_band_obstruction`; lines, circles and ellipses read exactly, NURBS by
+their control hull, anything else as reaching the rim). Without it, a 1.5
+round or chamfer of that boss's rim came back complete and valid with an
+open mesh.
+
+Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`
+profile, 16 local workers, main (`6d3f09b3`, with #2114 and #2121) and this
+change run back to back. The main column reproduces the committed
+baseline exactly.
+
+| Verdict | Main | Split rims |
+| --- | ---: | ---: |
+| `pass` | 2,833 | 2,903 |
+| `gap` | 1,323 | 1,374 |
+| `mislabelled_limit` | 0 | 0 |
+| `limit` | 356 | 370 |
+| `wrong` | 0 | 0 |
+| `inconclusive` | 282 | 267 |
+| `skipped` | 1,206 | 1,086 |
+
+Transitions: 63 skipped → pass, 38 skipped → gap, 12 skipped → limit, 7
+skipped → inconclusive, 7 inconclusive → pass, 13 inconclusive → gap, 2
+inconclusive → limit. No case decided on main changes its verdict, and no
+case is `wrong`. The ledger's gap rate moves from 29.3 % to 29.6 % only
+through the 135 cases decided for the first time (70 pass, 51 gap, 14
+limit; the gaps in existing typed classes, mostly unsupported moves and
+`topology_change` refusals); over the 4,512 cases decided on main it stays
+at 29.32 %. Two refusal classes are new, both typed and both on parts that
+failed at the rim before and now fail at a later blend: 6 skipped cases
+whose second chamfer refuses ("non-manifold topology: cannot reverse
+wire"; seed 596's rim chamfer alone builds and its edit passes) and 5
+inconclusive cases whose twin's later fillet is partial.
+
+| Edit time on cases timed in both, median / p95 | Main | Split rims |
+| --- | ---: | ---: |
+| `move_face` (1,764) | 9.8 / 133 ms | 9.5 / 122 ms |
+| `boss_radius` (2,388) | 106.5 / 356 ms | 103.5 / 306 ms |
+| `blend_radius` (324) | 50.6 / 265 ms | 46.5 / 257 ms |
+
+The edits these cases run take the same path; the differences are
+run-to-run noise. The generator's wall time is 346 s against 358 s.
+
+Regression tests: `crates/operations/tests/regress_split_rim_blend.rs`
+(a fillet and a chamfer of the split rim on the back-face and corner
+layouts, against closed-form volumes, strict validation, closed manifold
+meshes at two deflections, the band's carrier and contact wires, and
+material probes across the split points; each fails on main with a
+trimming failure on the corner layout; the back-face layout is the control
+on main's paths; and the review's two reproducers, each failing on the
+first revision of this change: a 1.5 round and chamfer of a boss 1 above the
+block corner refused while 0.5 builds against its closed form, and mixed
+setbacks on a split rim 1e6 from the origin refused while equal ones build
+one cone).
+
+Review (Sol 6.2, high) found both of those; they changed no generator
+verdict: the 0..1000 run after the fixes matches the one before them case
+for case, and the baseline is unchanged.
+
+Follow-ups: the trimming failures of top-edge, boss-seam and foot-ring
+fillets, the walker's cliffs, and partial chamfers of boss seams.

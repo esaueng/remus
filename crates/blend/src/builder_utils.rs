@@ -638,8 +638,25 @@ pub fn refuse_non_line_rim_neighbors(
     old_rim_vertex: VertexId,
     wall_face: FaceId,
 ) -> Result<(), BlendError> {
+    refuse_non_line_rim_run_neighbors(topo, wall_oriented, &[rim_edge], old_rim_vertex, wall_face)
+}
+
+/// [`refuse_non_line_rim_neighbors`] for a rim made of several edges (see
+/// [`RimRun`]): every edge of the rim is skipped, and only the other edges
+/// touching `old_rim_vertex` are checked.
+///
+/// # Errors
+///
+/// As [`refuse_non_line_rim_neighbors`].
+pub fn refuse_non_line_rim_run_neighbors(
+    topo: &Topology,
+    wall_oriented: &[OrientedEdge],
+    rim_edges: &[EdgeId],
+    old_rim_vertex: VertexId,
+    wall_face: FaceId,
+) -> Result<(), BlendError> {
     for oriented in wall_oriented {
-        if oriented.edge() == rim_edge {
+        if rim_edges.contains(&oriented.edge()) {
             continue;
         }
         let edge = topo.edge(oriented.edge())?;
@@ -650,6 +667,608 @@ pub fn refuse_non_line_rim_neighbors(
         }
     }
     Ok(())
+}
+
+/// A full circular rim: one closed circle edge, or a closed run of arcs of
+/// one circle.
+///
+/// A boolean can leave a rim split into arcs where nothing meets it: fusing a
+/// block with a taller boss splits the boss's top circle into three arcs,
+/// although the block never reaches it. The arcs bound the same two faces and
+/// trace the same circle once round, so a rim rebuild that replaces the whole
+/// rim by one contact circle treats them as the one rim they are. Every other
+/// layout (arcs of different circles, a chain that does not close once round,
+/// an arc used twice) is not a rim run.
+#[derive(Debug, Clone)]
+pub struct RimRun {
+    /// The rim's edges, in the order given.
+    pub edges: Vec<EdgeId>,
+    /// The first edge's circle: the rim's carrier, whose normal fixes the
+    /// sense [`Self::wire_sense`] reports against.
+    pub circle: remus_math::curves::Circle3D,
+}
+
+impl RimRun {
+    /// The rim the edges form, or `None` when they are not one full circle.
+    ///
+    /// # Errors
+    ///
+    /// Topology lookups.
+    pub fn of(topo: &Topology, edges: &[EdgeId]) -> Result<Option<Self>, BlendError> {
+        let Some(&first) = edges.first() else {
+            return Ok(None);
+        };
+        let first_edge = topo.edge(first)?;
+        let EdgeCurve::Circle(circle) = first_edge.curve() else {
+            return Ok(None);
+        };
+        let circle = circle.clone();
+        if edges.len() == 1 {
+            return Ok((first_edge.start() == first_edge.end()).then(|| Self {
+                edges: edges.to_vec(),
+                circle,
+            }));
+        }
+        let linear = remus_math::tolerance::Tolerance::new().linear * circle.radius().max(1.0);
+        let mut ends: Vec<VertexId> = Vec::with_capacity(2 * edges.len());
+        let mut turn = 0.0;
+        for (index, &id) in edges.iter().enumerate() {
+            if edges[..index].contains(&id) {
+                return Ok(None);
+            }
+            let edge = topo.edge(id)?;
+            let EdgeCurve::Circle(arc) = edge.curve() else {
+                return Ok(None);
+            };
+            if edge.start() == edge.end()
+                || (arc.center() - circle.center()).length() > linear
+                || (arc.radius() - circle.radius()).abs() > linear
+                || arc.normal().cross(circle.normal()).length() > 1e-9
+            {
+                return Ok(None);
+            }
+            let Ok((t0, t1)) = edge.strict_domain() else {
+                return Ok(None);
+            };
+            let span = t1 - t0;
+            if !span.is_finite() || span <= 0.0 || span >= std::f64::consts::TAU {
+                return Ok(None);
+            }
+            turn += span;
+            ends.push(edge.start());
+            ends.push(edge.end());
+        }
+        // One cycle once round: every vertex ends exactly two arcs, the arcs
+        // connect into a single loop, and their spans add up to one turn.
+        let mut seen: Vec<VertexId> = Vec::with_capacity(edges.len());
+        for &vertex in &ends {
+            if seen.contains(&vertex) {
+                continue;
+            }
+            if ends.iter().filter(|&&v| v == vertex).count() != 2 {
+                return Ok(None);
+            }
+            seen.push(vertex);
+        }
+        if seen.len() != edges.len() {
+            return Ok(None);
+        }
+        let start = ends[0];
+        let mut at = ends[1];
+        let mut used = vec![false; edges.len()];
+        used[0] = true;
+        for _ in 1..edges.len() {
+            let Some(next) = (0..edges.len())
+                .find(|&k| !used[k] && (ends[2 * k] == at || ends[2 * k + 1] == at))
+            else {
+                return Ok(None);
+            };
+            used[next] = true;
+            at = if ends[2 * next] == at {
+                ends[2 * next + 1]
+            } else {
+                ends[2 * next]
+            };
+        }
+        if at != start || (turn - std::f64::consts::TAU).abs() > 1e-6 {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            edges: edges.to_vec(),
+            circle,
+        }))
+    }
+
+    /// Whether `edge` is one of the rim's.
+    #[must_use]
+    pub fn contains(&self, edge: EdgeId) -> bool {
+        self.edges.contains(&edge)
+    }
+
+    /// The first edge, which names the rim in diagnostics.
+    #[must_use]
+    pub fn first(&self) -> EdgeId {
+        self.edges[0]
+    }
+
+    /// The sense in which `uses` run round the rim (`true` along
+    /// [`Self::circle`]), or `None` unless they use every rim edge exactly
+    /// once, all in one sense.
+    ///
+    /// # Errors
+    ///
+    /// Topology lookups.
+    pub fn wire_sense(
+        &self,
+        topo: &Topology,
+        uses: &[OrientedEdge],
+    ) -> Result<Option<bool>, BlendError> {
+        let mut sense = None;
+        let mut count = 0;
+        for use_ in uses.iter().filter(|use_| self.contains(use_.edge())) {
+            let EdgeCurve::Circle(arc) = topo.edge(use_.edge())?.curve() else {
+                return Ok(None);
+            };
+            let along = (arc.normal().dot(self.circle.normal()) > 0.0) == use_.is_forward();
+            if sense.is_some_and(|s| s != along) {
+                return Ok(None);
+            }
+            sense = Some(along);
+            count += 1;
+        }
+        Ok(sense.filter(|_| count == self.edges.len()))
+    }
+
+    /// Whether `wire` is the rim and nothing else, each edge once.
+    ///
+    /// # Errors
+    ///
+    /// Topology lookups.
+    pub fn is_lone_loop(&self, topo: &Topology, wire: WireId) -> Result<bool, BlendError> {
+        let uses = topo.wire(wire)?.edges();
+        Ok(uses.len() == self.edges.len()
+            && uses.iter().all(|use_| self.contains(use_.edge()))
+            && self.wire_sense(topo, uses)?.is_some())
+    }
+
+    /// The rim vertex a wall's wire enters the rim at and leaves it from (the
+    /// vertex the wall's seam meets), or `None` when the wire does not carry
+    /// the rim as one contiguous run, in one sense, that leaves and re-enters
+    /// the rest of the wire at a single rim vertex.
+    ///
+    /// The rebuild replaces the run by one closed contact circle seamed at
+    /// that vertex and moves only the edges touching it, so an edge of the
+    /// wall meeting any other rim vertex would be left behind: refused.
+    ///
+    /// # Errors
+    ///
+    /// Topology lookups.
+    pub fn wall_block(
+        &self,
+        topo: &Topology,
+        uses: &[OrientedEdge],
+    ) -> Result<Option<VertexId>, BlendError> {
+        let n = uses.len();
+        let on_rim: Vec<bool> = uses.iter().map(|use_| self.contains(use_.edge())).collect();
+        if on_rim.iter().filter(|&&on| on).count() != self.edges.len() {
+            return Ok(None);
+        }
+        if self.wire_sense(topo, uses)?.is_none() {
+            return Ok(None);
+        }
+        // The run's first use: a rim use after a non-rim one (any rim use when
+        // the wire is nothing but the rim).
+        let first = (0..n)
+            .find(|&i| on_rim[i] && !on_rim[(i + n - 1) % n])
+            .or_else(|| on_rim.iter().position(|&on| on));
+        let Some(first) = first else {
+            return Ok(None);
+        };
+        if (0..self.edges.len()).any(|k| !on_rim[(first + k) % n]) {
+            return Ok(None);
+        }
+        let run_start = uses[first];
+        let run_end = uses[(first + self.edges.len() - 1) % n];
+        let anchor = run_start.oriented_start(topo.edge(run_start.edge())?);
+        if run_end.oriented_end(topo.edge(run_end.edge())?) != anchor {
+            return Ok(None);
+        }
+        for use_ in uses.iter().filter(|use_| !self.contains(use_.edge())) {
+            let edge = topo.edge(use_.edge())?;
+            for vertex in [edge.start(), edge.end()] {
+                if vertex == anchor {
+                    continue;
+                }
+                for &rim in &self.edges {
+                    let rim = topo.edge(rim)?;
+                    if rim.start() == vertex || rim.end() == vertex {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        Ok(Some(anchor))
+    }
+
+    /// Whether the closed-rim rebuild takes this run on `wall`: always for
+    /// one closed circle edge, and for a run of arcs only from an inner wire
+    /// of the wall (a unified boss wall carrying its top rim behind a slit),
+    /// which the per-face trimmer cannot cut. A run in the wall's outer wire
+    /// is left to the trim path and its rolling-ball fallback, which round
+    /// it already.
+    ///
+    /// # Errors
+    ///
+    /// Topology lookups.
+    pub fn rebuilds_on(&self, topo: &Topology, wall: FaceId) -> Result<bool, BlendError> {
+        if self.edges.len() == 1 {
+            return Ok(true);
+        }
+        Ok(rim_wire(topo, wall, self)?
+            .is_some_and(|wire| topo.face(wall).is_ok_and(|face| face.outer_wire() != wire)))
+    }
+
+    /// The rim's vertices in [`Self::circle`]'s sense, starting at `anchor`
+    /// (one per edge), or `None` for a single closed edge or an `anchor` off
+    /// the rim.
+    ///
+    /// # Errors
+    ///
+    /// Topology lookups.
+    pub fn vertices_from(
+        &self,
+        topo: &Topology,
+        anchor: VertexId,
+    ) -> Result<Option<Vec<VertexId>>, BlendError> {
+        if self.edges.len() < 2 {
+            return Ok(None);
+        }
+        // Each arc's end in the circle's sense: an arc whose own circle runs
+        // the other way is traversed end to start.
+        let mut arcs = Vec::with_capacity(self.edges.len());
+        for &id in &self.edges {
+            let edge = topo.edge(id)?;
+            let EdgeCurve::Circle(arc) = edge.curve() else {
+                return Ok(None);
+            };
+            arcs.push(if arc.normal().dot(self.circle.normal()) > 0.0 {
+                (edge.start(), edge.end())
+            } else {
+                (edge.end(), edge.start())
+            });
+        }
+        let mut order = Vec::with_capacity(arcs.len());
+        let mut at = anchor;
+        for _ in 0..arcs.len() {
+            let Some(&(_, next)) = arcs.iter().find(|(from, _)| *from == at) else {
+                return Ok(None);
+            };
+            order.push(at);
+            at = next;
+        }
+        Ok((at == anchor).then_some(order))
+    }
+}
+
+/// One closed contact circle on `circle` (coaxial with `run`) whose vertex
+/// stands at the angle of `anchor` about the axis, where the band's seam
+/// lands. The edge lies on a copy of `circle` turned to run in the rim
+/// circle's sense, so a use's flag is the sense it runs round the rim.
+/// Returns the edge and its vertex.
+///
+/// # Errors
+///
+/// Topology lookups and curve construction.
+pub fn add_contact_circle(
+    topo: &mut Topology,
+    run: &RimRun,
+    anchor: VertexId,
+    circle: &remus_math::curves::Circle3D,
+    tolerance: f64,
+) -> Result<(EdgeId, VertexId), BlendError> {
+    let normal = run.circle.normal();
+    let carrier = if circle.normal().dot(normal) > 0.0 {
+        circle.clone()
+    } else {
+        remus_math::curves::Circle3D::new(circle.center(), normal, circle.radius())?
+    };
+    let angle = carrier.project(topo.vertex(anchor)?.point());
+    let vertex = topo.add_vertex(Vertex::new(carrier.evaluate(angle), tolerance));
+    let edge = add_certified_curve_edge(
+        topo,
+        vertex,
+        vertex,
+        EdgeCurve::Circle(carrier),
+        (angle, angle + std::f64::consts::TAU),
+    )?;
+    Ok((edge, vertex))
+}
+
+/// The wire of `face` that carries the rim: its outer wire, or the inner
+/// wire a face unification left the rim in (a boss wall unified from pieces
+/// can carry its top rim, with the seam above the block, as an inner wire
+/// touching nothing else).
+///
+/// # Errors
+///
+/// Topology lookups.
+pub fn rim_wire(topo: &Topology, face: FaceId, run: &RimRun) -> Result<Option<WireId>, BlendError> {
+    let face = topo.face(face)?;
+    for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        if topo
+            .wire(wire)?
+            .edges()
+            .iter()
+            .any(|use_| use_.edge() == run.first())
+        {
+            return Ok(Some(wire));
+        }
+    }
+    Ok(None)
+}
+
+/// Rebuild a periodic wall around a rim: the rim's edges give way to the
+/// closed `contact` edge, and every edge of the wall touching
+/// `anchor` (the rim vertex the seam meets) is moved onto `contact_vertex`,
+/// in whichever of the wall's wires it lies. Wires with nothing to change
+/// keep their ids.
+///
+/// For a single closed rim edge every use of it takes the contact edge with
+/// its own flag, as the rim rebuilds always have; a run of arcs is replaced
+/// by one use of the contact, run in the sense the wall ran round the rim.
+///
+/// Returns the new wall face and the flag of its contact use. Nothing is
+/// allocated before every check has passed.
+///
+/// # Errors
+///
+/// [`BlendError::TrimmingFailure`] naming `report_face` when the wall does
+/// not carry the rim as [`RimRun::wall_block`] requires at `anchor`, or a
+/// non-Line edge touches `anchor`; topology lookups and wire construction.
+pub fn rebuild_rim_wall(
+    topo: &mut Topology,
+    wall: FaceId,
+    run: &RimRun,
+    anchor: VertexId,
+    contact: (EdgeId, VertexId),
+    report_face: FaceId,
+) -> Result<(FaceId, bool), BlendError> {
+    let (contact_edge, contact_vertex) = contact;
+    let failure = || BlendError::TrimmingFailure { face: report_face };
+    let face = topo.face(wall)?;
+    let surface = face.surface().clone();
+    let reversed = face.is_reversed();
+    let wires: Vec<WireId> = std::iter::once(face.outer_wire())
+        .chain(face.inner_wires().iter().copied())
+        .collect();
+    let target = rim_wire(topo, wall, run)?.ok_or_else(failure)?;
+    let sense = if run.edges.len() > 1 {
+        let uses = topo.wire(target)?.edges();
+        if run.wall_block(topo, uses)? != Some(anchor) {
+            return Err(failure());
+        }
+        run.wire_sense(topo, uses)?
+    } else {
+        None
+    };
+    for &wire in &wires {
+        let uses = topo.wire(wire)?.edges().to_vec();
+        refuse_non_line_rim_run_neighbors(topo, &uses, &run.edges, anchor, report_face)?;
+    }
+
+    let mut moved: remus_math::det_hash::DetHashMap<EdgeId, EdgeId> =
+        remus_math::det_hash::DetHashMap::default();
+    let mut contact_forward = None;
+    let mut new_wires = Vec::with_capacity(wires.len());
+    for &wire in &wires {
+        let uses = topo.wire(wire)?.edges().to_vec();
+        let mut changed = false;
+        let mut rebuilt = Vec::with_capacity(uses.len());
+        for use_ in uses {
+            if run.contains(use_.edge()) {
+                changed = true;
+                let forward = sense.unwrap_or_else(|| use_.is_forward());
+                if run.edges.len() == 1 || contact_forward.is_none() {
+                    rebuilt.push(OrientedEdge::new(contact_edge, forward));
+                }
+                contact_forward = Some(forward);
+                continue;
+            }
+            let edge = topo.edge(use_.edge())?;
+            let (start, end) = (edge.start(), edge.end());
+            if start != anchor && end != anchor {
+                rebuilt.push(use_);
+                continue;
+            }
+            changed = true;
+            let replacement = if let Some(&id) = moved.get(&use_.edge()) {
+                id
+            } else {
+                let start = if start == anchor {
+                    contact_vertex
+                } else {
+                    start
+                };
+                let end = if end == anchor { contact_vertex } else { end };
+                let id = topo.add_edge(Edge::new(start, end, EdgeCurve::Line));
+                moved.insert(use_.edge(), id);
+                id
+            };
+            rebuilt.push(OrientedEdge::new(replacement, use_.is_forward()));
+        }
+        new_wires.push(if changed {
+            topo.add_wire(Wire::new(rebuilt, true)?)
+        } else {
+            wire
+        });
+    }
+    let contact_forward = contact_forward.ok_or_else(failure)?;
+    let mut face = Face::new(new_wires[0], new_wires[1..].to_vec(), surface);
+    face.set_reversed(reversed);
+    Ok((topo.add_face(face), contact_forward))
+}
+
+/// The nearest wall boundary inside the band a rim setback removes.
+///
+/// Moving a full-circle rim's contact `setback` along the axis removes the
+/// whole band of wall between the rim (at `origin`) and the contact circle,
+/// all the way round. That is only real when the wall has material there
+/// over the whole turn: no boundary of the wall other than the rim itself
+/// may reach into the band. The wall's overall axial extent cannot tell:
+/// a boss over a block corner is exposed down to its foot on one side and
+/// only down to the block top on the other, so a contact below the block top
+/// lies within the wall's extent and off its material.
+///
+/// Every edge of the wall's wires is checked except the rim's own edges and
+/// edges the wall uses twice (a periodic seam or a seam slit, which run
+/// across the band inside the material). Edge reaches are exact for lines,
+/// circles and ellipses and taken from the control hull of a positive-weight
+/// NURBS, so they never understate; an edge whose reach cannot be bounded
+/// counts as reaching the rim.
+///
+/// Returns `None` when the band is clear, and otherwise the depth into the
+/// band (measured from the rim, along the setback) of the nearest boundary,
+/// which bounds the setback that fits.
+///
+/// # Errors
+///
+/// Returns [`BlendError`] if the wall's topology cannot be read.
+pub fn wall_band_obstruction(
+    topo: &Topology,
+    wall: FaceId,
+    rim: &[EdgeId],
+    origin: Point3,
+    axis: Vec3,
+    setback: f64,
+) -> Result<Option<f64>, BlendError> {
+    let face = topo.face(wall)?;
+    let mut uses: Vec<(EdgeId, usize)> = Vec::new();
+    for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
+        for oe in topo.wire(wire)?.edges() {
+            match uses.iter_mut().find(|(e, _)| *e == oe.edge()) {
+                Some((_, n)) => *n += 1,
+                None => uses.push((oe.edge(), 1)),
+            }
+        }
+    }
+    let depth = setback.abs();
+    let sign = if setback >= 0.0 { 1.0 } else { -1.0 };
+    let noise = remus_math::tolerance::Tolerance::new().linear * (1.0 + depth);
+    let mut nearest: Option<f64> = None;
+    for (edge, count) in uses {
+        if count > 1 || rim.contains(&edge) {
+            continue;
+        }
+        let (near, far) = match edge_axial_bounds(topo, edge, origin, axis)? {
+            Some((lo, hi)) if sign > 0.0 => (lo, hi),
+            Some((lo, hi)) => (-hi, -lo),
+            None => (0.0, f64::INFINITY),
+        };
+        // The far end of the band is the contact itself: an edge at or short
+        // of it obstructs, as the extent check refuses a setback that
+        // reaches the wall's end. Edges ending at the rim's own level only
+        // touch the band's near end.
+        if far > noise && near <= depth {
+            let reach = near.max(0.0);
+            nearest = Some(nearest.map_or(reach, |n: f64| n.min(reach)));
+        }
+    }
+    Ok(nearest)
+}
+
+/// The `(min, max)` signed axial reach of one edge from `origin`, never
+/// understated: exact for lines, circles and ellipses (endpoints and the
+/// arc's interior extremes), the control hull for a NURBS with positive
+/// weights, `None` for anything else.
+fn edge_axial_bounds(
+    topo: &Topology,
+    edge: EdgeId,
+    origin: Point3,
+    axis: Vec3,
+) -> Result<Option<(f64, f64)>, BlendError> {
+    let e = topo.edge(edge)?;
+    let s = |p: Point3| axis.dot(p - origin);
+    let ends = [
+        s(topo.vertex(e.start())?.point()),
+        s(topo.vertex(e.end())?.point()),
+    ];
+    let mut lo = ends[0].min(ends[1]);
+    let mut hi = ends[0].max(ends[1]);
+    let conic = match e.curve() {
+        EdgeCurve::Line => return Ok(Some((lo, hi))),
+        EdgeCurve::Circle(c) => {
+            Some((c.center(), c.u_axis() * c.radius(), c.v_axis() * c.radius()))
+        }
+        EdgeCurve::Ellipse(el) => Some((
+            el.center(),
+            el.u_axis() * el.semi_major(),
+            el.v_axis() * el.semi_minor(),
+        )),
+        EdgeCurve::NurbsCurve(n) => {
+            if n.weights().iter().any(|w| !(w.is_finite() && *w > 0.0)) {
+                return Ok(None);
+            }
+            for &p in n.control_points() {
+                lo = lo.min(s(p));
+                hi = hi.max(s(p));
+            }
+            None
+        }
+        EdgeCurve::Parabola(_) | EdgeCurve::Hyperbola(_) => return Ok(None),
+    };
+    if let Some((center, u, v)) = conic {
+        // s(t) = s(center) + a cos t + b sin t on the curve's own parameter.
+        let (a, b) = (axis.dot(u), axis.dot(v));
+        let amplitude = a.hypot(b);
+        let mid = s(center);
+        let (t0, t1) = e.strict_domain().map_err(crate::edge_domain_input)?;
+        let (t0, t1) = (t0.min(t1), t0.max(t1));
+        let peak = b.atan2(a);
+        // Rounding in the trigonometry: the endpoints are exact vertex levels.
+        // A circle whose level varies by no more than that rounding (one
+        // square to the axis, up to roundoff in its frame) is read at its
+        // endpoints alone.
+        let pad = 1e-12 * (1.0 + mid.abs() + amplitude);
+        for (angle, value) in [
+            (peak, mid + amplitude + pad),
+            (peak + std::f64::consts::PI, mid - amplitude - pad),
+        ] {
+            let inside = t1 - t0 >= std::f64::consts::TAU || {
+                let shifted =
+                    angle - ((angle - t0) / std::f64::consts::TAU).floor() * std::f64::consts::TAU;
+                shifted <= t1
+            };
+            if inside && amplitude > pad {
+                lo = lo.min(value);
+                hi = hi.max(value);
+            }
+        }
+    }
+    if !(lo.is_finite() && hi.is_finite()) {
+        return Ok(None);
+    }
+    Ok(Some((lo, hi)))
+}
+
+/// How far a face's boundary reaches along the axis, either side of
+/// `origin`: [`wire_axial_range`] over all of its wires.
+///
+/// # Errors
+///
+/// As [`wire_axial_range`].
+pub fn face_axial_range(
+    topo: &Topology,
+    face: FaceId,
+    origin: Point3,
+    axis: Vec3,
+) -> Result<(f64, f64), BlendError> {
+    let face = topo.face(face)?;
+    let mut range = wire_axial_range(topo, face.outer_wire(), origin, axis)?;
+    for &wire in face.inner_wires() {
+        let (lo, hi) = wire_axial_range(topo, wire, origin, axis)?;
+        range = (range.0.min(lo), range.1.max(hi));
+    }
+    Ok(range)
 }
 
 /// How far a wire reaches along the axis, either side of `origin`, as

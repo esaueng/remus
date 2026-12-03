@@ -23,9 +23,10 @@ use crate::analytic;
 use crate::blend_func::{BorrowedEvolRadBlend, ConstRadBlend};
 use crate::body_edit::{BodyEdit, EditScope};
 use crate::builder_utils::{
-    FlippedNormalSurface, add_certified_curve_edge, cylinder_of, plane_of, project_onto_axis,
-    radial_distance, refuse_non_line_rim_neighbors, surface_ref_or_adapter, wire_axial_range,
-    wire_radial_extremum,
+    FlippedNormalSurface, RimRun, add_certified_curve_edge, add_contact_circle, cylinder_of,
+    face_axial_range, plane_of, project_onto_axis, radial_distance, rebuild_rim_wall,
+    refuse_non_line_rim_neighbors, refuse_non_line_rim_run_neighbors, rim_wire,
+    surface_ref_or_adapter, wall_band_obstruction, wire_radial_extremum,
 };
 use crate::corner;
 use crate::g1_chain;
@@ -1378,9 +1379,12 @@ struct ClosedRimInfo {
     plane_face: FaceId,
     /// The axisymmetric wall face (`Cylinder` or `Cone`).
     wall_face: FaceId,
-    /// The original closed rim edge on the wall, to be replaced by the
-    /// wall-contact circle.
-    rim_edge: EdgeId,
+    /// The original rim on the wall, to be replaced by the wall-contact
+    /// circle: one closed circle edge, or a closed run of its arcs.
+    rim: RimRun,
+    /// The rim vertex the wall's seam meets, which the contact circles are
+    /// seamed on.
+    anchor: VertexId,
     /// Whether the rim is one of the cap's INNER loops (a hole drilled through
     /// a plate) rather than its outer boundary (a bounded disc cap).
     ///
@@ -1498,11 +1502,11 @@ fn closed_quadric_rim_info(
 
 /// Detect a full-revolution rim-fillet stripe and recover its annular geometry.
 ///
-/// Returns `Some` when the blend surface is a torus, the spine is a single
-/// closed circular edge (start vertex == end vertex), and the two adjacent
-/// faces are a plane (the disc cap) and a cylinder/cone (the wall). Returns
-/// `None` for every other configuration (so the caller uses the normal trim
-/// path).
+/// Returns `Some` when the blend surface is a torus, the spine is one full
+/// circle (a single closed circular edge, or a closed run of arcs of one
+/// circle, see [`RimRun`]), and the two adjacent faces are a plane (the disc
+/// cap) and a cylinder/cone (the wall). Returns `None` for every other
+/// configuration (so the caller uses the normal trim path).
 ///
 /// # Errors
 ///
@@ -1517,22 +1521,13 @@ fn closed_rim_info(topo: &Topology, stripe: &Stripe) -> Result<Option<ClosedRimI
         | FaceSurface::Sphere(_) => return Ok(None),
     };
 
-    // Spine must be a single closed circular edge.
-    let edges = stripe.spine.edges();
-    if edges.len() != 1 {
+    // The spine must be one full circle: a single closed circular edge, or
+    // the arcs a boolean split it into.
+    let Some(run) = RimRun::of(topo, stripe.spine.edges())? else {
         return Ok(None);
-    }
-    let rim_edge = edges[0];
-    let rim_normal = {
-        let e = topo.edge(rim_edge)?;
-        if e.start() != e.end() {
-            return Ok(None);
-        }
-        let EdgeCurve::Circle(circle) = e.curve() else {
-            return Ok(None);
-        };
-        circle.normal()
     };
+    let rim_edge = run.first();
+    let rim_normal = run.circle.normal();
 
     // One side is the plane (cap), the other the cylinder/cone wall.
     let s1 = topo.face(stripe.face1)?.surface().clone();
@@ -1569,6 +1564,9 @@ fn closed_rim_info(topo: &Topology, stripe: &Stripe) -> Result<Option<ClosedRimI
             | FaceSurface::Nurbs(_),
         ) => return Ok(None),
     };
+    if !run.rebuilds_on(topo, wall_face)? {
+        return Ok(None);
+    }
 
     // The annular rebuild replaces exactly one of the cap's loops with the
     // plate-contact circle, so it applies whenever some loop is precisely this
@@ -1585,10 +1583,7 @@ fn closed_rim_info(topo: &Topology, stripe: &Stripe) -> Result<Option<ClosedRimI
     // Anything else falls back to the normal trim path.
     let rim_is_inner = {
         let cap = topo.face(plane_face)?;
-        let is_lone_rim = |wid| -> Result<bool, BlendError> {
-            let edges = topo.wire(wid)?.edges();
-            Ok(edges.len() == 1 && edges[0].edge() == rim_edge)
-        };
+        let is_lone_rim = |wid| run.is_lone_loop(topo, wid);
         if is_lone_rim(cap.outer_wire())? {
             false
         } else if cap.inner_wires().iter().try_fold(false, |acc, &wid| {
@@ -1645,8 +1640,23 @@ fn closed_rim_info(topo: &Topology, stripe: &Stripe) -> Result<Option<ClosedRimI
     // but any consumer that reads the wire as the face's real boundary sees a
     // face a fraction of its true size. `mass_properties` does, and reported
     // half the volume of a rim-filleted cylinder.
+    //
+    // A rim split into arcs is seamed at the vertex the wall's seam meets, the
+    // one rim vertex any other wall edge touches; the rest disappear with the
+    // arcs.
+    let anchor = if run.edges.len() == 1 {
+        topo.edge(rim_edge)?.start()
+    } else {
+        let Some(wire) = rim_wire(topo, wall_face, &run)? else {
+            return Ok(None);
+        };
+        match run.wall_block(topo, topo.wire(wire)?.edges())? {
+            Some(anchor) => anchor,
+            None => return Ok(None),
+        }
+    };
     let seam_dir = {
-        let v = topo.vertex(topo.edge(rim_edge)?.start())?.point() - axis_origin;
+        let v = topo.vertex(anchor)?.point() - axis_origin;
         v - axis * axis.dot(v)
     };
     // Keep the source rim's parameter direction. The cap and wall retain the
@@ -1669,12 +1679,17 @@ fn closed_rim_info(topo: &Topology, stripe: &Stripe) -> Result<Option<ClosedRimI
     // having no extent at all in the setback direction, and is left alone.
     {
         let setback = axis.dot(wall_center - plate_center);
-        let wall_wire = topo.face(wall_face)?.outer_wire();
-        let (s_min, s_max) = wire_axial_range(topo, wall_wire, plate_center, axis)?;
+        let (s_min, s_max) = face_axial_range(topo, wall_face, plate_center, axis)?;
         // The rim sits at s = 0 (the cap's plane); `available` is how far the
         // wall reaches from there in the direction the contact moved.
-        let available = if setback >= 0.0 { s_max } else { -s_min };
-        let shortening = available > 1e-9 * (1.0 + setback.abs());
+        let extent = if setback >= 0.0 { s_max } else { -s_min };
+        // The extent alone admits a contact below where the wall is exposed
+        // on part of the turn; the band the setback removes must be wall all
+        // the way round.
+        let obstruction =
+            wall_band_obstruction(topo, wall_face, &run.edges, plate_center, axis, setback)?;
+        let shortening = obstruction.is_some() || extent > 1e-9 * (1.0 + setback.abs());
+        let available = obstruction.map_or(extent, |reach| extent.min(reach));
         if shortening && setback.abs() >= available {
             // Report the achievable fillet radius, not the axial setback: they
             // coincide for a cylinder and differ by the generator slope on a
@@ -1723,7 +1738,7 @@ fn closed_rim_info(topo: &Topology, stripe: &Stripe) -> Result<Option<ClosedRimI
                 .chain(cap.inner_wires().iter().copied())
                 .filter(|&wid| {
                     topo.wire(wid)
-                        .is_ok_and(|w| w.edges().first().is_none_or(|oe| oe.edge() != rim_edge))
+                        .is_ok_and(|w| w.edges().first().is_none_or(|oe| !run.contains(oe.edge())))
                 })
                 .collect()
         } else {
@@ -1771,12 +1786,51 @@ fn closed_rim_info(topo: &Topology, stripe: &Stripe) -> Result<Option<ClosedRimI
     Ok(Some(ClosedRimInfo {
         plane_face,
         wall_face,
-        rim_edge,
+        rim: run,
+        anchor,
         rim_is_inner,
         convex,
         plate_circle,
         wall_circle,
     }))
+}
+
+/// The exact minor-circle seam of a closed-rim torus band, from the plate
+/// contact to the wall contact. A straight chord is not on the torus and
+/// makes paired rim fillets lose volume during surface integration. The
+/// circle normal comes from the ordered contact vectors, so the edge follows
+/// the short blend arc from plate to wall.
+fn add_torus_seam(
+    topo: &mut Topology,
+    torus: &ToroidalSurface,
+    plate_v: VertexId,
+    wall_v: VertexId,
+    plate_point: Point3,
+    wall_point: Point3,
+) -> Result<EdgeId, BlendError> {
+    let axis = torus.z_axis();
+    let radial = wall_point - torus.center();
+    let radial = (radial - axis * axis.dot(radial)).normalize()?;
+    let seam_center = torus.center() + radial * torus.major_radius();
+    let seam_normal = (plate_point - seam_center)
+        .cross(wall_point - seam_center)
+        .normalize()?;
+    let seam_circle = Circle3D::new_with_ref(
+        seam_center,
+        seam_normal,
+        torus.minor_radius(),
+        plate_point - seam_center,
+    )?;
+    let seam_end = seam_circle
+        .project(wall_point)
+        .rem_euclid(std::f64::consts::TAU);
+    add_certified_curve_edge(
+        topo,
+        plate_v,
+        wall_v,
+        EdgeCurve::Circle(seam_circle),
+        (0.0, seam_end),
+    )
 }
 
 /// Assemble a full-revolution rim fillet: rebuild the disc cap bounded by the
@@ -1807,11 +1861,7 @@ fn assemble_closed_rim(
         .get(&rim.wall_face)
         .copied()
         .unwrap_or(rim.wall_face);
-    let wall_surf = topo.face(current_wall)?.surface().clone();
     let wall_reversed = topo.face(current_wall)?.is_reversed();
-    let wall_outer_wire = topo.face(current_wall)?.outer_wire();
-    let wall_inner = topo.face(current_wall)?.inner_wires().to_vec();
-    let wall_oriented: Vec<OrientedEdge> = topo.wire(wall_outer_wire)?.edges().to_vec();
 
     let torus = match &stripe.surface {
         FaceSurface::Torus(t) => t.clone(),
@@ -1833,10 +1883,18 @@ fn assemble_closed_rim(
     {
         let ax = torus.z_axis();
         let setback = ax.dot(rim.wall_circle.center() - rim.plate_circle.center());
-        let (s_min, s_max) =
-            wire_axial_range(topo, wall_outer_wire, rim.plate_circle.center(), ax)?;
-        let available = if setback >= 0.0 { s_max } else { -s_min };
-        let shortening = available > 1e-9 * (1.0 + setback.abs());
+        let (s_min, s_max) = face_axial_range(topo, current_wall, rim.plate_circle.center(), ax)?;
+        let extent = if setback >= 0.0 { s_max } else { -s_min };
+        let obstruction = wall_band_obstruction(
+            topo,
+            current_wall,
+            &rim.rim.edges,
+            rim.plate_circle.center(),
+            ax,
+            setback,
+        )?;
+        let shortening = obstruction.is_some() || extent > 1e-9 * (1.0 + setback.abs());
+        let available = obstruction.map_or(extent, |reach| extent.min(reach));
         if shortening && setback.abs() >= available {
             let scale = if setback.abs() > 0.0 {
                 available / setback.abs()
@@ -1844,7 +1902,7 @@ fn assemble_closed_rim(
                 0.0
             };
             return Err(BlendError::CliffEncountered {
-                edge: rim.rim_edge,
+                edge: rim.rim.first(),
                 face: rim.wall_face,
                 requested_radius: torus.minor_radius(),
                 available_radius: (torus.minor_radius() * scale).max(0.0),
@@ -1853,63 +1911,80 @@ fn assemble_closed_rim(
         }
     }
 
-    let old_rim_vertex = topo.edge(rim.rim_edge)?.start();
-    refuse_non_line_rim_neighbors(
-        topo,
-        &wall_oriented,
-        rim.rim_edge,
-        old_rim_vertex,
-        rim.wall_face,
-    )?;
+    // An earlier rim on the same wall rebuilds it, but carries this rim's
+    // edges and their seam vertex through: the wall must still carry the rim
+    // as `closed_rim_info` found it. Checked before anything is allocated.
+    let Some(rim_wall_wire) = rim_wire(topo, current_wall, &rim.rim)? else {
+        return Err(BlendError::TrimmingFailure {
+            face: rim.wall_face,
+        });
+    };
+    if rim.rim.edges.len() > 1
+        && rim
+            .rim
+            .wall_block(topo, topo.wire(rim_wall_wire)?.edges())?
+            != Some(rim.anchor)
+    {
+        return Err(BlendError::TrimmingFailure {
+            face: rim.wall_face,
+        });
+    }
+    {
+        let wall = topo.face(current_wall)?;
+        for wire in std::iter::once(wall.outer_wire()).chain(wall.inner_wires().iter().copied()) {
+            refuse_non_line_rim_run_neighbors(
+                topo,
+                topo.wire(wire)?.edges(),
+                &rim.rim.edges,
+                rim.anchor,
+                rim.wall_face,
+            )?;
+        }
+    }
 
-    // Vertices for the two closed contact circles (start == end → degenerate).
-    let plate_point = rim.plate_circle.evaluate(0.0);
-    let wall_point = rim.wall_circle.evaluate(0.0);
-    let plate_v = topo.add_vertex(Vertex::new(plate_point, TOL));
-    let wall_v = topo.add_vertex(Vertex::new(wall_point, TOL));
+    // The contacts: two closed contact circles (start == end → degenerate)
+    // and the minor-circle seam between them. A rim the fuse split into arcs
+    // (left in an inner wire of a unified wall, see `RimRun::rebuilds_on`)
+    // must run contiguously round the circle; its contact vertices stand at
+    // the anchor's angle, where the wall's seam lands.
+    let (plate_edge, wall_edge, wall_v, seam_edge) = if rim.rim.edges.len() > 1 {
+        if rim.rim.vertices_from(topo, rim.anchor)?.is_none() {
+            return Err(BlendError::TrimmingFailure {
+                face: rim.wall_face,
+            });
+        }
+        let (plate_edge, plate_v) =
+            add_contact_circle(topo, &rim.rim, rim.anchor, &rim.plate_circle, TOL)?;
+        let (wall_edge, wall_v) =
+            add_contact_circle(topo, &rim.rim, rim.anchor, &rim.wall_circle, TOL)?;
+        let plate_point = topo.vertex(plate_v)?.point();
+        let wall_point = topo.vertex(wall_v)?.point();
+        let seam = add_torus_seam(topo, &torus, plate_v, wall_v, plate_point, wall_point)?;
+        (plate_edge, wall_edge, wall_v, seam)
+    } else {
+        let plate_point = rim.plate_circle.evaluate(0.0);
+        let wall_point = rim.wall_circle.evaluate(0.0);
+        let plate_v = topo.add_vertex(Vertex::new(plate_point, TOL));
+        let wall_v = topo.add_vertex(Vertex::new(wall_point, TOL));
 
-    // Shared contact-circle edges.
-    let plate_edge = add_certified_curve_edge(
-        topo,
-        plate_v,
-        plate_v,
-        EdgeCurve::Circle(rim.plate_circle.clone()),
-        (0.0, std::f64::consts::TAU),
-    )?;
-    let wall_edge = add_certified_curve_edge(
-        topo,
-        wall_v,
-        wall_v,
-        EdgeCurve::Circle(rim.wall_circle.clone()),
-        (0.0, std::f64::consts::TAU),
-    )?;
-    // Exact minor-circle seam connecting the two contacts. A straight chord is
-    // not on the torus and makes paired rim fillets lose volume during surface
-    // integration. Choose the circle normal from the ordered contact vectors
-    // so the edge follows the short blend arc from plate to wall.
-    let axis = torus.z_axis();
-    let radial = wall_point - torus.center();
-    let radial = (radial - axis * axis.dot(radial)).normalize()?;
-    let seam_center = torus.center() + radial * torus.major_radius();
-    let seam_normal = (plate_point - seam_center)
-        .cross(wall_point - seam_center)
-        .normalize()?;
-    let seam_circle = Circle3D::new_with_ref(
-        seam_center,
-        seam_normal,
-        torus.minor_radius(),
-        plate_point - seam_center,
-    )?;
-    let seam_end = seam_circle
-        .project(wall_point)
-        .rem_euclid(std::f64::consts::TAU);
-    let seam_edge = add_certified_curve_edge(
-        topo,
-        plate_v,
-        wall_v,
-        EdgeCurve::Circle(seam_circle),
-        (0.0, seam_end),
-    )?;
+        // Shared contact-circle edges.
+        let plate_edge = add_certified_curve_edge(
+            topo,
+            plate_v,
+            plate_v,
+            EdgeCurve::Circle(rim.plate_circle.clone()),
+            (0.0, std::f64::consts::TAU),
+        )?;
+        let wall_edge = add_certified_curve_edge(
+            topo,
+            wall_v,
+            wall_v,
+            EdgeCurve::Circle(rim.wall_circle.clone()),
+            (0.0, std::f64::consts::TAU),
+        )?;
+        let seam = add_torus_seam(topo, &torus, plate_v, wall_v, plate_point, wall_point)?;
+        (plate_edge, wall_edge, wall_v, seam)
+    };
 
     // --- Rebuild the cap with the rim loop replaced by the plate contact. ---
     // Exactly one of the cap's loops is the rim; that loop becomes the
@@ -1931,7 +2006,7 @@ fn assemble_closed_rim(
             .iter()
             .find(|&&wid| {
                 topo.wire(wid)
-                    .is_ok_and(|w| w.edges().iter().any(|oe| oe.edge() == rim.rim_edge))
+                    .is_ok_and(|w| w.edges().iter().any(|oe| oe.edge() == rim.rim.first()))
             })
             .ok_or(BlendError::TrimmingFailure {
                 face: rim.plane_face,
@@ -1939,12 +2014,12 @@ fn assemble_closed_rim(
     } else {
         cap_orig_outer
     };
-    let cap_forward = topo
-        .wire(rim_loop)?
-        .edges()
-        .iter()
-        .find(|oe| oe.edge() == rim.rim_edge)
-        .is_some_and(OrientedEdge::is_forward);
+    // The sense the cap runs round the rim, against the rim circle the
+    // contacts were built on: for a single closed edge, its use flag.
+    let cap_forward = rim
+        .rim
+        .wire_sense(topo, topo.wire(rim_loop)?.edges())?
+        .unwrap_or(false);
     let contact_wire = Wire::new(vec![OrientedEdge::new(plate_edge, cap_forward)], true)?;
     let contact_wire_id = topo.add_wire(contact_wire);
     let (cap_wire_id, cap_inner) = if rim.rim_is_inner {
@@ -1968,73 +2043,31 @@ fn assemble_closed_rim(
     face_replacements.insert(rim.plane_face, cap_face_id);
 
     // --- Shorten the wall to the wall-contact circle. ---
-    // The wall's outer wire references the rim circle plus (for the cylinder /
-    // cone primitive) a degenerate seam line whose lower endpoint is the rim
-    // vertex. Replace the rim circle with the wall-contact circle, and rebuild
-    // any seam edge touching the old rim vertex so its lower endpoint becomes
-    // the new wall-circle vertex (otherwise the wire no longer closes — the
-    // seam would still start at the old rim height).
-    // A seam edge may appear twice in the wall wire (fwd + rev); rebuild each
-    // distinct edge once so both references share the new edge (otherwise the
-    // two copies each become a free edge).
-    let mut rebuilt: std::collections::HashMap<EdgeId, EdgeId> = std::collections::HashMap::new();
-    let mut new_wall_edges: Vec<OrientedEdge> = Vec::with_capacity(wall_oriented.len());
-    let mut wall_forward = None;
-    for oe in &wall_oriented {
-        if oe.edge() == rim.rim_edge {
-            new_wall_edges.push(OrientedEdge::new(wall_edge, oe.is_forward()));
-            wall_forward = Some(oe.is_forward());
-            continue;
-        }
-        let e = topo.edge(oe.edge())?;
-        let touches_rim = e.start() == old_rim_vertex || e.end() == old_rim_vertex;
-        if touches_rim {
-            let new_eid = if let Some(&id) = rebuilt.get(&oe.edge()) {
-                id
-            } else {
-                // Rebuild this edge with `wall_v` substituted for the old rim vertex.
-                if !matches!(e.curve(), EdgeCurve::Line) {
-                    return Err(BlendError::TrimmingFailure {
-                        face: rim.wall_face,
-                    });
-                }
-                let new_start = if e.start() == old_rim_vertex {
-                    wall_v
-                } else {
-                    e.start()
-                };
-                let new_end = if e.end() == old_rim_vertex {
-                    wall_v
-                } else {
-                    e.end()
-                };
-                let id = topo.add_edge(Edge::new(new_start, new_end, EdgeCurve::Line));
-                rebuilt.insert(oe.edge(), id);
-                id
-            };
-            new_wall_edges.push(OrientedEdge::new(new_eid, oe.is_forward()));
-        } else {
-            new_wall_edges.push(*oe);
-        }
-    }
-    let Some(wall_forward) = wall_forward else {
-        return Err(BlendError::TrimmingFailure {
-            face: rim.wall_face,
-        });
-    };
-    let new_wall_wire = Wire::new(new_wall_edges, true)?;
-    let new_wall_wire_id = topo.add_wire(new_wall_wire);
-    let mut new_wall_face = Face::new(new_wall_wire_id, wall_inner, wall_surf);
-    new_wall_face.set_reversed(wall_reversed);
-    let new_wall_face_id = topo.add_face(new_wall_face);
+    // The wall's wire references the rim circle (or the run of arcs it was
+    // split into) plus, for the cylinder / cone primitive, a degenerate seam
+    // line whose lower endpoint is the rim vertex. Replace the rim with the
+    // wall-contact circle, and rebuild any seam edge touching the old rim
+    // vertex so its lower endpoint becomes the new wall-circle vertex
+    // (otherwise the wire no longer closes — the seam would still start at the
+    // old rim height). A seam edge may appear twice in the wall wire (fwd +
+    // rev); each distinct edge is rebuilt once so both references share the
+    // new edge (otherwise the two copies each become a free edge).
+    let (new_wall_face_id, wall_forward) = rebuild_rim_wall(
+        topo,
+        current_wall,
+        &rim.rim,
+        rim.anchor,
+        (wall_edge, wall_v),
+        rim.wall_face,
+    )?;
     face_replacements.insert(rim.wall_face, new_wall_face_id);
 
-    // --- Toroidal band between the two contact circles. ---
-    // Degenerate-seam wire (plate circle, seam up, wall circle reversed, seam
-    // down). The seam runs plate_v → wall_v, so this fixed order always closes
-    // (plate_v → plate_v → wall_v → wall_v → plate_v). The shared circle edges
-    // are used opposite to the standard-wound cap and wall, keeping the shell
-    // manifold.
+    // --- Toroidal band between the two contacts. ---
+    // For a single closed rim edge, a degenerate-seam wire (plate circle,
+    // seam up, wall circle reversed, seam down): the seam runs plate_v →
+    // wall_v, so this fixed order always closes (plate_v → plate_v → wall_v →
+    // wall_v → plate_v). The shared contact edges are used opposite to the
+    // standard-wound cap and wall, keeping the shell manifold.
     let band_reversed = torus_band_needs_reversal(&torus, rim);
     let cap_effective_forward = cap_forward != plane_reversed;
     let wall_effective_forward = wall_forward != wall_reversed;
@@ -2049,8 +2082,7 @@ fn assemble_closed_rim(
         ],
         true,
     )?;
-    let band_wire_id = topo.add_wire(band_wire);
-    let mut band_face = Face::new(band_wire_id, Vec::new(), stripe.surface.clone());
+    let mut band_face = Face::new(topo.add_wire(band_wire), Vec::new(), stripe.surface.clone());
     // Orient the band so its outward normal points away from the solid. The
     // solid tessellator orients a torus band's triangles from the surface's
     // intrinsic (u, v) frame, then applies the face `reversed` flag; pick the
