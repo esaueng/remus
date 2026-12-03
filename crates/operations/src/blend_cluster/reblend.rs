@@ -33,8 +33,14 @@
 //! distance first; with several chamfer stages the same fillet candidates
 //! follow again with the chamfers in the reverse order (two chains that meet
 //! commute in exact geometry, but either may be the one whose end closes).
-//! Nothing else is tried: a radius set no candidate builds is a typed
-//! [`BlendClusterError::ReblendFailed`] naming every attempt.
+//! When one of those refuses at a corner where two of its stripes meet,
+//! the same candidates follow with each fillet stage joined by the next
+//! same-radius stage's edges at its corners (a boss seam run built together
+//! with the box edges it turns under, then the rest of the box edges): the
+//! order such a group is modelled in, which the planned split and the one
+//! call do not reproduce. Nothing else is tried: a radius set no candidate
+//! builds is a typed [`BlendClusterError::ReblendFailed`] naming every
+//! attempt.
 //!
 //! # Edge identity across stages
 //!
@@ -60,7 +66,7 @@
 
 use std::collections::BTreeMap;
 
-use remus_blend::BlendEngine;
+use remus_blend::{BlendEngine, BlendError};
 use remus_math::compact_sort::CompactSort;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::Vec3;
@@ -456,7 +462,28 @@ pub(super) fn reblend_restoration_attempts(
     }
     let mut refusals = Vec::with_capacity(plans.len());
     let mut attempts = Vec::with_capacity(plans.len());
-    for plan in plans {
+    // The planned candidates first. Should one of them refuse where two of
+    // its stripes meet at a corner no vertex patch qualifies for, the same
+    // plans with each stage joined by the next stage's edges at its corners
+    // follow ([`corner_joined_plans`]). A topology lookup failing while
+    // deriving them leaves only the planned refusals, as before.
+    let joined = std::cell::OnceCell::new();
+    let mut two_stripe_corner = false;
+    let mut index = 0;
+    loop {
+        let plan: &[ReblendStage] = if index < plans.len() {
+            &plans[index]
+        } else if two_stripe_corner {
+            let extra: &Vec<Vec<ReblendStage>> = joined
+                .get_or_init(|| corner_joined_plans(topo, sharp_edges, plans).unwrap_or_default());
+            match extra.get(index - plans.len()) {
+                Some(plan) => plan,
+                None => break,
+            }
+        } else {
+            break;
+        };
+        index += 1;
         for stage in plan {
             if stage
                 .sharp_edges
@@ -479,6 +506,7 @@ pub(super) fn reblend_restoration_attempts(
         }) {
             Ok(result) => return Ok(result),
             Err(error) => {
+                two_stripe_corner |= is_two_stripe_corner(&error);
                 refusals.push(format!("{}: {error}", describe(plan)));
                 attempts.push(error);
             }
@@ -491,6 +519,91 @@ pub(super) fn reblend_restoration_attempts(
         .into(),
         attempts,
     })
+}
+
+/// Whether a plan refused because two of its stripes meet at a vertex no
+/// qualified vertex patch closes.
+fn is_two_stripe_corner(error: &OperationsError) -> bool {
+    matches!(
+        error,
+        OperationsError::Blend(BlendError::UnsupportedVertexBlend { stripes: 2, .. })
+    )
+}
+
+/// The planned candidates again, each fillet stage taking from the next
+/// stage of exactly the same radius the sharp edges that reach one of its
+/// vertices.
+///
+/// The planned order rounds a group's concave runs first and the convex
+/// edges riding into their bands after, or everything in one call. Where a
+/// concave seam turns a corner under a convex edge (a boss seam meeting a
+/// box's top and side, the box edge between them also rounded), the one call
+/// meets a corner of two stripes no vertex patch qualifies, and the split
+/// order leaves the convex edge to end on a finished band it cannot trim
+/// into. Rounding the concave run together with the convex edges that meet
+/// it, then the remaining convex edges, is the order such a group is
+/// modelled in (the seam fillet takes its box edges, later fillets add the
+/// rest), and it builds. Plans where no stage gains an edge are left out;
+/// the results go through the same stages and postconditions as any plan.
+fn corner_joined_plans(
+    topo: &Topology,
+    sharp_edges: &[Vec<EdgeId>],
+    plans: &[Vec<ReblendStage>],
+) -> Result<Vec<Vec<ReblendStage>>, OperationsError> {
+    let vertices_of = |sharp: usize| -> Result<Vec<usize>, OperationsError> {
+        let mut out = Vec::new();
+        for &edge in sharp_edges.get(sharp).map_or(&[][..], Vec::as_slice) {
+            let data = topo.edge(edge)?;
+            out.push(data.start().index());
+            out.push(data.end().index());
+        }
+        Ok(out)
+    };
+    let mut out: Vec<Vec<ReblendStage>> = Vec::new();
+    for plan in plans {
+        let mut joined: Vec<ReblendStage> = plan.clone();
+        let mut changed = false;
+        for position in 0..joined.len().saturating_sub(1) {
+            let (head, tail) = joined.split_at_mut(position + 1);
+            let earlier = &mut head[position];
+            let later = &mut tail[0];
+            if earlier.blend != StageBlend::Fillet
+                || later.blend != StageBlend::Fillet
+                || !earlier.radii.is_empty()
+                || !later.radii.is_empty()
+                // Exactly one radius: an edge asked for at another radius,
+                // however close, is never rebuilt at the earlier stage's.
+                || earlier.radius.to_bits() != later.radius.to_bits()
+            {
+                continue;
+            }
+            let mut reached = Vec::new();
+            for &sharp in &earlier.sharp_edges {
+                reached.extend(vertices_of(sharp)?);
+            }
+            let mut moving = Vec::new();
+            for &sharp in &later.sharp_edges {
+                if vertices_of(sharp)?
+                    .iter()
+                    .any(|vertex| reached.contains(vertex))
+                {
+                    moving.push(sharp);
+                }
+            }
+            // Never empty the later stage: that is the merged candidate.
+            if moving.is_empty() || moving.len() == later.sharp_edges.len() {
+                continue;
+            }
+            later.sharp_edges.retain(|sharp| !moving.contains(sharp));
+            earlier.sharp_edges.extend(moving);
+            earlier.sharp_edges.compact_sort_unstable();
+            changed = true;
+        }
+        if changed && !plans.contains(&joined) && !out.contains(&joined) {
+            out.push(joined);
+        }
+    }
+    Ok(out)
 }
 
 fn invalid(reason: impl Into<String>) -> OperationsError {
