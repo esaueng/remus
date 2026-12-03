@@ -522,7 +522,9 @@ fn cap_on_plane(topo: &Topology, cap: FaceId, n: Vec3, d: f64, reversed: bool) -
                     }
                     points.extend_from_slice(curve.control_points());
                 }
-                _ => return false,
+                EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+                    return false;
+                }
             }
         }
     }

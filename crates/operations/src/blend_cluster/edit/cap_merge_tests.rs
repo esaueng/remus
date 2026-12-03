@@ -62,12 +62,13 @@ fn faces_on(topo: &Topology, solid: SolidId, axis: usize, d: f64) -> Vec<FaceId>
     solid_faces(topo, solid)
         .unwrap()
         .into_iter()
-        .filter(|&face| match topo.face(face).unwrap().surface() {
-            FaceSurface::Plane { normal, d: at } => {
+        .filter(|&face| {
+            if let FaceSurface::Plane { normal, d: at } = topo.face(face).unwrap().surface() {
                 let n = [normal.x(), normal.y(), normal.z()];
                 (n[axis] - 1.0).abs() < 1e-12 && (at - d).abs() < 1e-9
+            } else {
+                false
             }
-            _ => false,
         })
         .collect()
 }
