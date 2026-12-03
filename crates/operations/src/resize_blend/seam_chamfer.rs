@@ -25,6 +25,10 @@
 //!   caller reads it as a draft; then it is re-limited.
 //! - A legacy replay keeps the recorded behavior.
 //!
+//! A single-face move that refuses as a proven limit with the band re-limited
+//! (a boss that detaches, a hidden block corner crossing the wall) returns
+//! that limit instead: it holds however the band is read.
+//!
 //! # Criterion
 //!
 //! A face `F` next to the selected cap `C` (outward normal `n`, the move

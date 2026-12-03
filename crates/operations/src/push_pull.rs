@@ -269,8 +269,10 @@ pub(crate) fn move_faces_with_entity_evolution(
         if let Some(band) = crate::resize_blend::ambiguous_rim_band(topo, solid, faces)? {
             return Err(crate::OperationsError::AmbiguousRimChamfer(band));
         }
-        if let Some(refusal) = crate::resize_blend::seam_chamfer_refusal(topo, solid, faces)? {
-            return Err(refusal);
+        if !SEAM_PROBE.with(std::cell::Cell::get)
+            && let Some(refusal) = crate::resize_blend::seam_chamfer_refusal(topo, solid, faces)?
+        {
+            return Err(seam_limit_or(topo, solid, faces, distance, refusal));
         }
         let boundary_pairs;
         let result = if let Some((face, new_radius)) =
@@ -364,6 +366,44 @@ pub(crate) fn move_faces_with_entity_evolution(
         snapshot.restore(topo);
     }
     outcome
+}
+
+thread_local! {
+    /// Set while [`seam_limit_or`] runs its probe move.
+    static SEAM_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The refusal of a move over a seam chamfer band
+/// ([`crate::resize_blend::seam_chamfer_refusal`]), unless the move refuses
+/// as a proven limit with every band re-limited. A limit there (a boss that
+/// detaches, a hidden block corner crossing the wall) holds however the band
+/// is read, so it is the more precise answer. The probe's own edits are
+/// rolled back; the source is unchanged either way.
+fn seam_limit_or(
+    topo: &mut Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    distance: f64,
+    refusal: crate::OperationsError,
+) -> crate::OperationsError {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SEAM_PROBE.with(|cell| cell.set(false));
+        }
+    }
+    SEAM_PROBE.with(|cell| cell.set(true));
+    let _reset = Reset;
+    let snapshot = remus_topology::transaction::RollbackSnapshot::capture(topo);
+    let probe = with_move_options(
+        MoveFacesOptions::new().with_ambiguous_rim(AmbiguousRimResolution::TreatAsDraft),
+        || move_faces_with_entity_evolution(topo, solid, faces, distance),
+    );
+    snapshot.restore(topo);
+    match probe {
+        Err(error) if error.refusal_kind() == crate::RefusalKind::Limit => error,
+        _ => refusal,
+    }
 }
 
 /// The strict validation every face move's result must pass.
