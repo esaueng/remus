@@ -885,8 +885,9 @@ classifiers, and wall trim membership and distance. It also checks that seed
 21's concave boss seams read concave and fillet. The splice's unit tests are
 in `touching_cycles.rs`.
 
-Follow-ups: open meshes from boss-seam blends; surface points that cannot
-be measured (esaueng/remus#2075); blend-engine trimming failures on the
-twin; and splicing touching cycles in face unification itself, so that
-readers this change does not touch (the GFA classifier's polygons, healing)
-see one walk.
+Follow-ups: open meshes from boss-seam blends (esaueng/remus#2115);
+surface points that cannot be measured (esaueng/remus#2075); blend-engine
+trimming failures on the twin (esaueng/remus#2116); and splicing touching
+cycles in face unification itself, so that readers this change does not
+touch (the GFA classifier's polygons, healing) see one walk
+(esaueng/remus#2117).
