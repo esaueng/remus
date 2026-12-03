@@ -1350,8 +1350,8 @@ The 97 support-surface gaps left, by the rung's decline:
 | reached through a history step that now builds | 2 |
 
 Latency: edits that pass on main never reach the rung. The new passes take
-516 ms median (1.08 s at p90), mostly the fuse and the acceptance meshes.
-In the same run, the median over every edit is 69 ms.
+499 ms median (963 ms at p90), mostly the fuse and the acceptance meshes.
+In the same run, the median over every edit is 64 ms.
 
 Regression tests: `crates/operations/tests/regress_move_face_past_boss.rs`.
 Seeds 89 (a box results, closed-form volume), 148 (the seam merge) and 938's

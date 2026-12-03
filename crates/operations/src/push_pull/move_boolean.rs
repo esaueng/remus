@@ -377,7 +377,13 @@ fn read_slab(
                 EdgeCurve::Line => {}
                 EdgeCurve::Circle(circle)
                     if circle.normal().cross(axis).length() <= tolerance.angular => {}
-                _ => return disagree("a boss wall has an edge off its rulings and rims"),
+                EdgeCurve::Circle(_)
+                | EdgeCurve::Ellipse(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::NurbsCurve(_) => {
+                    return disagree("a boss wall has an edge off its rulings and rims");
+                }
             }
             for vertex in [data.start(), data.end()] {
                 let level = (topo.vertex(vertex)?.point() - cylinder.origin()).dot(axis);

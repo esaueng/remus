@@ -2938,7 +2938,9 @@ fn band_seam_ruling(
         let edge = topo.edge(id)?;
         let start = topo.vertex(edge.start())?.point();
         let end = topo.vertex(edge.end())?.point();
-        let (t0, t1) = edge.domain_with_endpoints(start, end);
+        let Ok((t0, t1)) = edge.strict_domain() else {
+            return Ok(None);
+        };
         let mut total = 0.0;
         let Some(mut previous) = u_of(start) else {
             return Ok(None);
