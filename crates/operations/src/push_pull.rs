@@ -11,6 +11,7 @@
 
 pub(crate) mod blend_support;
 mod companion_sweep;
+mod move_boolean;
 mod radial_clearance;
 pub(crate) mod sphere_rim_resize;
 #[cfg(test)]
@@ -94,7 +95,43 @@ pub fn move_faces(
     faces: &[FaceId],
     distance: f64,
 ) -> Result<SolidId, crate::OperationsError> {
-    Ok(move_faces_with_evolution(topo, solid, faces, distance)?.solid)
+    match move_faces_with_evolution(topo, solid, faces, distance) {
+        Ok(result) => Ok(result.solid),
+        Err(refusal) => move_faces_by_boolean(topo, solid, faces, distance, refusal),
+    }
+}
+
+/// The verify-after rung of a plain planar face move the topology-preserving
+/// rebuild refused `unproven`: the boolean construction of an outward move,
+/// kept only when it matches the edit's reading point by point
+/// ([`move_boolean`]). It reaches results whose topology differs from the
+/// source's (a face moved past a boss wall it used to cut), which the
+/// rebuild cannot express. Otherwise `refusal` is returned unchanged.
+///
+/// The rung reads the source and builds on a private arena; only an accepted
+/// result is copied into the live arena, so a declined rung leaves the arena
+/// as the refusal left it. Drag-preview frames skip the rung.
+fn move_faces_by_boolean(
+    topo: &mut Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    distance: f64,
+    refusal: crate::OperationsError,
+) -> Result<SolidId, crate::OperationsError> {
+    let mut ladder = crate::verify_after::Ladder::after(refusal)?;
+    let seed = faces
+        .iter()
+        .fold(distance.to_bits().rotate_left(11), |seed, face| {
+            seed ^ (face.index() as u64).rotate_left(23)
+        });
+    let _span = crate::performance::span("move_faces.boolean_rung");
+    let accepted = ladder.rung(topo, "outward move boolean", |topo| {
+        move_boolean::boolean_rung(topo, solid, faces, distance, seed)
+    });
+    let Some((trial_topo, trial)) = accepted else {
+        return Err(ladder.refuse());
+    };
+    crate::copy::copy_solid_between(&trial_topo, topo, trial)
 }
 
 pub use crate::error_payloads::AmbiguousRimBand;

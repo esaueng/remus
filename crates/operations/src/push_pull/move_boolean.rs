@@ -1,0 +1,1711 @@
+//! The verify-after rung of an outward planar face move: the boolean
+//! construction of the moved face, for moves whose result does not have the
+//! source's topology, accepted only when it matches the edit's reading point
+//! by point.
+//!
+//! The topology-preserving rebuild (`remus_offset`'s planar move) keeps every
+//! face, edge and vertex, so it cannot build a move that takes the face past
+//! a boss wall it used to cut: the plane no longer meets the cylinder, the
+//! edge between them has no replacement, and the rebuild refuses `unproven`
+//! ("support-surface intersection produced 1 records and 0 replacement
+//! edges"). A part built fresh with the face at its new place has a result
+//! (the block grows round the boss), so the refusal is a capability gap.
+//!
+//! **The reading.** Let the selected faces `F` lie on the plane `n·x = h₀`
+//! (`n` their common outward normal) and move by `d > 0`. Every face across
+//! an edge of `F` is a *side*, a plane along `n` whose inner half-space holds
+//! all of `F`; a *boss wall*, an outward cylinder whose axis is across `n`
+//! and which is not a blend; or another plane along `n` (a boss cap). The
+//! sides' inner half-spaces bound a prism `Q` along `n`, square to the
+//! plane: a side may lean off square only so far that, over the slab's
+//! depth and the selection's extent, it stays within a tenth of the linear
+//! tolerance of the prism's side. On the plane, `Q`'s section is `F` and a
+//! part `L` that `F` leaves out (the boss's chord, a cap's segment), and
+//! `L` is proven material of the source *on the plane*: the section and
+//! `F`'s edges cut the plane into trapezoids, each wholly in `F` or in `L`;
+//! over each trapezoid of `L` no source face meets the plane (a plane's or
+//! a cross-axis cylinder's trace on it misses the trapezoid; any other face
+//! lies on the plane's outer side), so the trapezoid is wholly inside or
+//! wholly outside the source, and its midpoint, classified exactly, must be
+//! inside. A notch or a gap between two bosses that the selection leaves
+//! out is not material, and the rung declines. The face moved outward then
+//! sweeps the whole section, and the slab
+//! `P = Q ∩ {h₀ ≤ n·x ≤ h₀ + d}` fills with material:
+//!
+//! `E = S ∪ P`.
+//!
+//! Where the topology-preserving rebuild builds, its result is this set
+//! too. A face across `F` that is anything else (a draft or chamfer leaning
+//! on the face, a bore, a round along the move, a side whose half-space
+//! cuts `F`, as an L-shaped face's has) has another reading, and the rung
+//! declines it. So does an edge between two selected faces: the faces are a
+//! partition of the moved plane the edit keeps, and `P` has one cap that
+//! would erase it. Selected faces that share no edge (a face the boss
+//! splits) leave no edge between them on the plane.
+//!
+//! **What the construction understands.** Before the boolean runs, every
+//! source face that meets the slab (decided from conservative face boxes) is
+//! one the union reads as material it keeps: a side, a boss wall, a plane
+//! along `n`, or an outward cylinder across `n`, with no inner loop, no
+//! concave edge unless it is a wall neighbour of `F`, and no blend (a blend
+//! there would be re-solved by a fresh part, which the union keeps as it
+//! is). A plane across `n` meeting the slab (a coplanar face left out of the
+//! selection, a face the move would land on) declines too, and so does a
+//! blend beside a face the move extends (the selection, a side or a boss
+//! wall): a round or chamfer along a block edge the move carries past the
+//! boss is re-solved along the longer edge by a fresh part.
+//!
+//! **The candidate.** The source fused with the prism `P` on a private
+//! arena, then finished in turn: unified as a fresh part would be (a boss
+//! wall the fuse split along two rulings merges back with one of them kept
+//! as its seam), with only its planar faces unified, and as fused. A merge
+//! never joins faces that come from two source faces: each fused face is
+//! traced to the one source face a point well inside it lies on, or to none
+//! (a face of the slab), and a group holding two source faces, or a face
+//! that cannot be traced, stays unmerged, so faces distinct in the source
+//! (an imprint) stay distinct.
+//!
+//! **Acceptance.** A candidate is accepted only when it matches `E` at
+//! every sampled point, read without the boolean engine, and agrees with an
+//! independently built witness:
+//!
+//! - **Soundness.** The candidate is strictly valid, meshes closed and
+//!   manifold, and has as many shells as the source, each connected.
+//! - **Its surface lies on `E`'s.** Every vertex, edge point, sampled mesh
+//!   vertex and point inside every face of the candidate lies within the
+//!   band of the boundary of `S` or `P`, and is not decidedly inside or
+//!   outside `E` (membership in `S` by the source's exact classifier and
+//!   point-to-solid distance, in `P` in closed form: the largest of its
+//!   half-space distances, exact inside and at most the distance outside).
+//! - **`E`'s surface lies on it.** Every source surface point decidedly
+//!   outside `P`, and every sample of `P`'s faces decidedly outside `S`, lies
+//!   within the band of the candidate's boundary.
+//! - **Material.** Points offset to either side of both bodies' meshes and
+//!   of `P`'s faces are in the candidate exactly when they are in `E`,
+//!   wherever both readings are decided.
+//! - **A witness agrees.** The edit is built again from the source another
+//!   way: with the slab's prism started behind the moved plane, inside the
+//!   source, so the operands overlap where the candidate's touch, or failing
+//!   that with the slab fused in two halves; finished as the candidate was,
+//!   it passes [`crate::verify_after::bodies_agree`] with the candidate
+//!   (census, volume, and exact distances from each body's vertices, edge
+//!   points and mesh vertices to the other's boundary).
+//!
+//! The rung runs only on the plain move ([`super::move_faces`]): the
+//! journaled move reports a one-to-one face map, which a topology change
+//! does not have.
+
+use remus_check::classify::{ClassifyOptions, PointClassification, PreparedSolid};
+use remus_math::tolerance::Tolerance;
+use remus_math::vec::{Point3, Vec3};
+use remus_topology::Topology;
+use remus_topology::adjacency::AdjacencyIndex;
+use remus_topology::edge::EdgeCurve;
+use remus_topology::explorer::{face_edges, solid_faces};
+use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::solid::SolidId;
+
+use super::wall_boolean::{Side, SourceReader, connected_like_source, side};
+use super::wall_witness::clip;
+use crate::boolean::{BooleanOp, boolean};
+use crate::tessellate::{TriangleMesh, tessellate_solid};
+use crate::verify_after::{
+    BoundaryGauge, DEFLECTION_REL, Disagreement, SURFACE_ABS, SURFACE_REL, bodies_agree, diagonal,
+    disagree, sound, surface_points,
+};
+
+/// A point is decidedly inside or outside a region only when it stands this
+/// many bands from its boundary.
+const DECIDE_BANDS: f64 = 16.0;
+/// Probes stand this many mesh deflections off a surface.
+const PROBE_DEFLECTIONS: f64 = 10.0;
+/// At most this many mesh vertices of each body are probed.
+const PROBES_PER_BODY: usize = 300;
+/// Samples of each face of the slab: along its two directions.
+const FACE_STEPS: usize = 16;
+/// Every this many samples of the slab's faces is probed.
+const PROBE_FACE_STRIDE: usize = 3;
+/// A side's plane may stand off the prism's square side by at most this
+/// fraction of the linear tolerance anywhere over the slab.
+const LEAN_TOLERANCE: f64 = 0.1;
+/// A face is told by a point at least this many mesh deflections inside it.
+const DESCENT_DEFLECTIONS: f64 = 10.0;
+/// At most this many interior points of each result face are read.
+const FACE_POINTS: usize = 8;
+
+/// The slab the move fills, in a frame on the moved plane: a point `p` has
+/// coordinates `s = (p − origin)·u`, `t = (p − origin)·v` and level
+/// `w = (p − origin)·n`, and lies in the slab when `a·s + b·t ≤ c` for every
+/// `[a, b, c]` of `sides` and `0 ≤ w ≤ distance`.
+#[derive(Debug, Clone)]
+struct Slab {
+    origin: Point3,
+    n: Vec3,
+    u: Vec3,
+    v: Vec3,
+    /// The sides' inner half-planes on the section, unit normals.
+    sides: Vec<[f64; 3]>,
+    /// The section: the sides' half-planes intersected, counter-clockwise.
+    section: Vec<[f64; 2]>,
+    distance: f64,
+    /// The source faces the sides lie on.
+    side_faces: Vec<usize>,
+    /// Points this close to the moved plane lie on it.
+    on: f64,
+}
+
+impl Slab {
+    fn local(&self, point: Point3) -> [f64; 3] {
+        let d = point - self.origin;
+        [d.dot(self.u), d.dot(self.v), d.dot(self.n)]
+    }
+
+    fn world(&self, [s, t, w]: [f64; 3]) -> Point3 {
+        self.origin + self.u * s + self.v * t + self.n * w
+    }
+
+    /// Signed distance bound to the slab: exact inside, at most the
+    /// distance outside (the largest of its half-space distances).
+    fn signed(&self, [s, t, w]: [f64; 3]) -> f64 {
+        self.sides
+            .iter()
+            .map(|&[a, b, c]| a.mul_add(s, b * t) - c)
+            .fold((-w).max(w - self.distance), f64::max)
+    }
+}
+
+/// Build the outward move of the coplanar planar `faces` of `solid` by
+/// `distance` with the boolean engine, on a private arena, and accept it
+/// only when it matches the edit's reading and an independently built
+/// witness. See the module docs.
+pub(super) fn boolean_rung(
+    source: &Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    distance: f64,
+    seed: u64,
+) -> Result<(Topology, SolidId), Disagreement> {
+    let slab = read_slab(source, solid, faces, distance)?;
+    construction_understands(source, solid, faces, &slab)?;
+    let depth = witness_depth(source, solid, faces, &slab)?;
+    let (fused_topo, fused) = construct(source, solid, &slab, &[(0.0, slab.distance)])?;
+    let part = diagonal(source, solid)?.max(diagonal(&fused_topo, fused)?);
+    let band = SURFACE_REL.mul_add(part, SURFACE_ABS);
+    let deflection = part * DEFLECTION_REL;
+    let fused_descents = descent(source, solid, &fused_topo, fused, band, deflection)?;
+    // The witnesses are built only as far as one is needed, and once.
+    let mut witnesses: Vec<Option<Result<Built, Disagreement>>> =
+        WITNESSES.iter().map(|_| None).collect();
+    let mut declines = Vec::new();
+    // In order, the fused body unified as a fresh part would be (a wall the
+    // fuse split along two rulings merges back with one of them kept as its
+    // seam), with only its planar faces unified, and as fused. Each is
+    // accepted only when it matches the edit's reading and a witness
+    // finished the same way; the first accepted is kept.
+    for finish in [Finish::Unified, Finish::PlanesUnified, Finish::Fused] {
+        let mut attempt = || -> Result<(Topology, SolidId), Disagreement> {
+            let (topo, candidate) = finish.apply(&fused_topo, fused, &fused_descents)?;
+            let finished = WITNESSES
+                .iter()
+                .zip(witnesses.iter_mut())
+                .map(|(&witness, cached)| {
+                    let built = cached.get_or_insert_with(|| {
+                        let (topo, body) = witness.build(source, solid, &slab, depth)?;
+                        let descents = descent(source, solid, &topo, body, band, deflection)?;
+                        Ok((topo, body, descents))
+                    });
+                    let finished = match built {
+                        Ok((witness_topo, body, descents)) => {
+                            finish.apply(witness_topo, *body, descents)
+                        }
+                        Err(Disagreement(reason)) => Err(Disagreement(reason.clone())),
+                    };
+                    (witness, finished)
+                });
+            accepted(source, solid, &slab, seed, &topo, candidate, finished)?;
+            Ok((topo, candidate))
+        };
+        match attempt() {
+            Ok(accepted) => return Ok(accepted),
+            Err(Disagreement(reason)) => declines.push(format!("{}: {reason}", finish.name())),
+        }
+    }
+    disagree(declines.join("; "))
+}
+
+/// A witness's fused body with the [`Descent`] of its faces.
+type Built = (
+    Topology,
+    SolidId,
+    std::collections::BTreeMap<usize, Descent>,
+);
+
+/// A finished witness, or why it could not be built.
+type Finished = (Witness, Result<(Topology, SolidId), Disagreement>);
+
+/// The candidate is accepted: it is sound and connected like the source,
+/// matches the edit's reading at every sampled point, and agrees with one
+/// of the `witnesses` (census, volume, and exact distances from each body's
+/// vertices, edge points and mesh vertices to the other's boundary).
+fn accepted(
+    source: &Topology,
+    solid: SolidId,
+    slab: &Slab,
+    seed: u64,
+    topo: &Topology,
+    candidate: SolidId,
+    witnesses: impl IntoIterator<Item = Finished>,
+) -> Result<(), Disagreement> {
+    connected_like_source(source, solid, topo, candidate)?;
+    matches_reading(source, solid, topo, candidate, slab, seed)?;
+    let mut disagreements = Vec::new();
+    for (witness, built) in witnesses {
+        let agreed = built.and_then(|(witness_topo, body)| {
+            bodies_agree(topo, candidate, &witness_topo, body, seed)
+        });
+        match agreed {
+            Ok(()) => return Ok(()),
+            Err(Disagreement(reason)) => {
+                disagreements.push(format!("witness {witness:?}: {reason}"));
+            }
+        }
+    }
+    disagree(disagreements.join("; "))
+}
+
+/// The selection's plane, its sides and the slab they bound, after checking
+/// every face across the selection is a side or a boss wall.
+#[allow(clippy::too_many_lines)]
+fn read_slab(
+    topo: &Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    distance: f64,
+) -> Result<Slab, Disagreement> {
+    let tolerance = Tolerance::new();
+    if !distance.is_finite() || distance <= tolerance.linear {
+        return disagree("the move is not outward");
+    }
+    let Some(&first) = faces.first() else {
+        return disagree("the move selects no face");
+    };
+    let normal = |face: FaceId| -> Result<Vec3, Disagreement> {
+        let data = topo.face(face)?;
+        let (FaceSurface::Plane { .. }, Some(normal)) =
+            (data.surface(), data.effective_plane_normal())
+        else {
+            return disagree("a selected face is not planar");
+        };
+        Ok(super::unit(normal)?)
+    };
+    let n = normal(first)?;
+    let selected: std::collections::BTreeSet<usize> =
+        faces.iter().map(|face| face.index()).collect();
+    let mut points: Vec<Point3> = Vec::new();
+    for &face in faces {
+        if normal(face)?.dot(n) < 1.0 - tolerance.angular {
+            return disagree("the selected faces do not share an outward normal");
+        }
+        let data = topo.face(face)?;
+        if !data.inner_wires().is_empty() {
+            return disagree("a selected face has an inner loop");
+        }
+        for edge in face_edges(topo, face)? {
+            let data = topo.edge(edge)?;
+            if !matches!(data.curve(), EdgeCurve::Line) {
+                return disagree("a selected face has an edge that is not a line");
+            }
+            points.push(topo.vertex(data.start())?.point());
+            points.push(topo.vertex(data.end())?.point());
+        }
+    }
+    let origin = points[0];
+    let scale = points
+        .iter()
+        .map(|point| (*point - origin).length())
+        .fold(distance, f64::max);
+    let origin_scale = origin.0.iter().fold(scale, |a, b| a.max(b.abs()));
+    let on = origin_scale.mul_add(1e-12, tolerance.linear);
+    if points
+        .iter()
+        .any(|point| (*point - origin).dot(n).abs() > on)
+    {
+        return disagree("the selected faces are not coplanar");
+    }
+    let u = {
+        let seed = if n.x().abs() < 0.9 {
+            Vec3::new(1.0, 0.0, 0.0)
+        } else {
+            Vec3::new(0.0, 1.0, 0.0)
+        };
+        super::unit(seed - n * seed.dot(n))?
+    };
+    let v = n.cross(u);
+
+    let adjacency = AdjacencyIndex::build(topo, solid)?;
+    // A plane along `n` as a half-plane `a s + b t ≤ c` on the section.
+    let half_plane = |face: FaceId| -> Result<Option<[f64; 3]>, Disagreement> {
+        let data = topo.face(face)?;
+        let (FaceSurface::Plane { normal, d }, Some(m)) =
+            (data.surface(), data.effective_plane_normal())
+        else {
+            return Ok(None);
+        };
+        let m = super::unit(m)?;
+        let lean = m.dot(n).abs();
+        if lean > tolerance.angular {
+            return Ok(None);
+        }
+        // The prism's side stands square to the moved plane; the face's own
+        // plane leans off it by `lean`, which over the slab's depth and the
+        // selection's extent moves it at most `lean × (distance + scale)`.
+        if lean * (distance + scale) > LEAN_TOLERANCE * tolerance.linear {
+            return disagree("a side leans off square to the move by more than the tolerance");
+        }
+        // `m · x = offset` on the plane, with `m` the outward normal.
+        let signed = if m.dot(*normal) >= 0.0 { *d } else { -*d };
+        let offset = signed / normal.length();
+        let (a, b) = (m.dot(u), m.dot(v));
+        let length = a.hypot(b);
+        Ok(Some([
+            a / length,
+            b / length,
+            (offset - m.dot(origin - Point3::new(0.0, 0.0, 0.0))) / length,
+        ]))
+    };
+    let holds_selection = |[a, b, c]: [f64; 3]| {
+        points.iter().all(|point| {
+            let d = *point - origin;
+            a.mul_add(d.dot(u), b * d.dot(v)) - c <= on
+        })
+    };
+
+    // Across each edge of the selection: a side, a plane along `n` that
+    // notches the selection (a boss cap below the face's top), or a boss
+    // wall. The selection's edges across a notch or a wall bound the part
+    // of the section the selection leaves out.
+    let mut sides: std::collections::BTreeMap<usize, [f64; 3]> = std::collections::BTreeMap::new();
+    let mut walls: Vec<FaceId> = Vec::new();
+    let mut boss: Option<remus_math::surfaces::CylindricalSurface> = None;
+    // The selection's edges in the section's frame, each face's own: an edge
+    // two selected faces share counts once for each.
+    let to_section = |point: Point3| {
+        let d = point - origin;
+        [d.dot(u), d.dot(v)]
+    };
+    let mut selection_edges: Vec<[[f64; 2]; 2]> = Vec::new();
+    for &face in faces {
+        for edge in face_edges(topo, face)? {
+            let data = topo.edge(edge)?;
+            selection_edges.push([
+                to_section(topo.vertex(data.start())?.point()),
+                to_section(topo.vertex(data.end())?.point()),
+            ]);
+            for &neighbour in adjacency.faces_for_edge(edge) {
+                if neighbour == face {
+                    continue;
+                }
+                // The slab's prism has one cap, so an edge between two
+                // selected faces (a partition of the moved plane) would not
+                // survive the fuse.
+                if selected.contains(&neighbour.index()) {
+                    return disagree("two selected faces share an edge the slab's cap would erase");
+                }
+                let data = topo.face(neighbour)?;
+                match data.surface() {
+                    // A plane along `n` that does not hold the selection (a
+                    // boss cap, a notch) bounds the part of the section the
+                    // selection leaves out, which is proven material below.
+                    FaceSurface::Plane { .. } => {
+                        let Some(plane) = half_plane(neighbour)? else {
+                            return disagree("a face across the selection leans on it");
+                        };
+                        if holds_selection(plane) {
+                            sides.insert(neighbour.index(), plane);
+                        }
+                    }
+                    FaceSurface::Cylinder(cylinder) => {
+                        if data.is_reversed() {
+                            return disagree("a face across the selection is a bore");
+                        }
+                        let axis = super::unit(cylinder.axis())?;
+                        if axis.dot(n).abs() > tolerance.angular {
+                            return disagree("a cylinder across the selection is not across it");
+                        }
+                        if let Some(known) = &boss {
+                            let offset = cylinder.origin() - known.origin();
+                            let off_axis = offset - known.axis() * offset.dot(known.axis());
+                            if axis.cross(known.axis()).length() > tolerance.angular
+                                || (cylinder.radius() - known.radius()).abs() > on
+                                || off_axis.length() > on
+                            {
+                                return disagree("the selection meets more than one boss wall");
+                            }
+                        } else {
+                            boss = Some(cylinder.clone());
+                        }
+                        if !walls.contains(&neighbour) {
+                            if super::blend_support::is_blend_support(
+                                topo, solid, &adjacency, neighbour,
+                            ) {
+                                return disagree("a cylinder across the selection is a blend");
+                            }
+                            walls.push(neighbour);
+                        }
+                    }
+                    FaceSurface::Cone(_)
+                    | FaceSurface::Sphere(_)
+                    | FaceSurface::Torus(_)
+                    | FaceSurface::Nurbs(_) => {
+                        return disagree("a face across the selection is not a plane or cylinder");
+                    }
+                }
+            }
+        }
+    }
+    // Past a boss wall the selection runs into, the block's sides are the
+    // planes along `n` beside the wall that hold the selection.
+    for &wall in &walls {
+        let Some(cylinder) = &boss else {
+            return disagree("a boss wall has no cylinder");
+        };
+        let axis = super::unit(cylinder.axis())?;
+        for edge in face_edges(topo, wall)? {
+            let data = topo.edge(edge)?;
+            match data.curve() {
+                EdgeCurve::Line => {}
+                EdgeCurve::Circle(circle)
+                    if circle.normal().cross(axis).length() <= tolerance.angular => {}
+                EdgeCurve::Circle(_)
+                | EdgeCurve::Ellipse(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::NurbsCurve(_) => {
+                    return disagree("a boss wall has an edge off its rulings and rims");
+                }
+            }
+            for &beside in adjacency.faces_for_edge(edge) {
+                if beside == wall || selected.contains(&beside.index()) {
+                    continue;
+                }
+                if let Some(plane) = half_plane(beside)?
+                    && holds_selection(plane)
+                {
+                    sides.insert(beside.index(), plane);
+                }
+            }
+        }
+    }
+    if sides.len() < 3 {
+        return disagree("the selection's sides bound no prism");
+    }
+    // A chamfer or round on a face the move extends, or across one, would
+    // be re-solved by a fresh part along the extended edges (a rounded top
+    // edge carried on past the boss), which the union does not do.
+    let mut extended: std::collections::BTreeSet<usize> = sides.keys().copied().collect();
+    extended.extend(walls.iter().map(|wall| wall.index()));
+    extended.extend(faces.iter().map(|face| face.index()));
+    let mut near = extended.clone();
+    for &index in &extended {
+        let Some(face) = topo.face_id_from_index(index) else {
+            return disagree("a face the move extends is not in the arena");
+        };
+        for edge in face_edges(topo, face)? {
+            near.extend(
+                adjacency
+                    .faces_for_edge(edge)
+                    .iter()
+                    .map(|face| face.index()),
+            );
+        }
+    }
+    for index in near {
+        if selected.contains(&index) || walls.iter().any(|wall| wall.index() == index) {
+            // The walls were read above; the selection is a plane the move
+            // replaces.
+            continue;
+        }
+        let Some(face) = topo.face_id_from_index(index) else {
+            return disagree("a face beside the move is not in the arena");
+        };
+        if super::blend_support::is_blend_support(topo, solid, &adjacency, face) {
+            return disagree("a face the move extends meets a blend");
+        }
+    }
+    // The sides' half-planes clipped from a square far round the selection;
+    // a section that reaches the square's edge is unbounded.
+    let half = 4.0 * scale;
+    let mut section = vec![[-half, -half], [half, -half], [half, half], [-half, half]];
+    for &[a, b, c] in sides.values() {
+        section = clip(&section, [a, b], c);
+        if section.len() < 3 {
+            return disagree("the selection's sides bound no section");
+        }
+    }
+    if section
+        .iter()
+        .any(|&[s, t]| s.abs().max(t.abs()) >= half * (1.0 - 1e-9))
+    {
+        return disagree("the selection's sides bound an open section");
+    }
+    // A side through a corner of the section leaves that corner twice.
+    let mut corners: Vec<[f64; 2]> = Vec::with_capacity(section.len());
+    for corner in section {
+        if corners
+            .last()
+            .is_none_or(|last| (corner[0] - last[0]).hypot(corner[1] - last[1]) > on)
+        {
+            corners.push(corner);
+        }
+    }
+    while corners.len() > 1 && {
+        let (a, b) = (corners[0], corners[corners.len() - 1]);
+        (a[0] - b[0]).hypot(a[1] - b[1]) <= on
+    } {
+        corners.pop();
+    }
+    if corners.len() < 3 {
+        return disagree("the selection's sides bound no section");
+    }
+    let slab = Slab {
+        origin,
+        n,
+        u,
+        v,
+        sides: sides.values().copied().collect(),
+        section: corners,
+        distance,
+        side_faces: sides.keys().copied().collect(),
+        on,
+    };
+    left_out_is_material(topo, solid, faces, &slab, &selection_edges)?;
+    Ok(slab)
+}
+
+/// A face's box in the slab's frame: `[s, t, w]` lows and highs, from the
+/// eight corners of its world box (exact for a frame along the world axes,
+/// larger otherwise).
+fn local_box(topo: &Topology, face: FaceId, slab: &Slab) -> Result<[[f64; 3]; 2], Disagreement> {
+    let bounds = crate::measure::face_bounding_box(topo, face)?;
+    let mut low = [f64::INFINITY; 3];
+    let mut high = [f64::NEG_INFINITY; 3];
+    for corner in 0..8 {
+        let pick = |bit: usize, a: f64, b: f64| if corner & bit == 0 { a } else { b };
+        let local = slab.local(Point3::new(
+            pick(1, bounds.min.x(), bounds.max.x()),
+            pick(2, bounds.min.y(), bounds.max.y()),
+            pick(4, bounds.min.z(), bounds.max.z()),
+        ));
+        for axis in 0..3 {
+            low[axis] = low[axis].min(local[axis]);
+            high[axis] = high[axis].max(local[axis]);
+        }
+    }
+    Ok([low, high])
+}
+
+/// Where a face's carrier meets the moved plane, in the section's frame.
+enum Trace {
+    /// The lines `a·s + b·t = c` (unit `(a, b)`), none if it misses.
+    Lines(Vec<[f64; 3]>),
+    /// The carrier is the moved plane.
+    Coplanar,
+    /// A carrier the rung does not trace: only its box is read.
+    Unread,
+}
+
+/// The [`Trace`] of `face`'s carrier: a plane meets the moved plane in one
+/// line unless parallel to it, a cylinder whose axis lies along the plane
+/// in the rulings at its height.
+fn trace(topo: &Topology, face: FaceId, slab: &Slab) -> Result<Trace, Disagreement> {
+    let angular = Tolerance::new().angular;
+    let from_origin = |point: Point3| point - slab.origin;
+    Ok(match topo.face(face)?.surface() {
+        FaceSurface::Plane { normal, d } => {
+            // `normal · x = d`.
+            let at_origin = d - normal.dot(slab.origin - Point3::new(0.0, 0.0, 0.0));
+            let (a, b) = (normal.dot(slab.u), normal.dot(slab.v));
+            let length = a.hypot(b);
+            if length <= angular * normal.length() {
+                let level = at_origin / normal.dot(slab.n);
+                if level.abs() <= slab.on {
+                    Trace::Coplanar
+                } else {
+                    Trace::Lines(Vec::new())
+                }
+            } else {
+                Trace::Lines(vec![[a / length, b / length, at_origin / length]])
+            }
+        }
+        FaceSurface::Cylinder(cylinder) => {
+            let axis = super::unit(cylinder.axis())?;
+            if axis.dot(slab.n).abs() > angular {
+                return Ok(Trace::Unread);
+            }
+            let offset = from_origin(cylinder.origin());
+            let height = offset.dot(slab.n);
+            let radius = cylinder.radius();
+            if height.abs() > radius + slab.on {
+                return Ok(Trace::Lines(Vec::new()));
+            }
+            let half = radius.mul_add(radius, -height * height).max(0.0).sqrt();
+            let (a, b) = (axis.dot(slab.u), axis.dot(slab.v));
+            let length = a.hypot(b);
+            let across = [-b / length, a / length];
+            let centre = across[0].mul_add(offset.dot(slab.u), across[1] * offset.dot(slab.v));
+            Trace::Lines(vec![
+                [across[0], across[1], centre + half],
+                [across[0], across[1], centre - half],
+            ])
+        }
+        FaceSurface::Cone(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_)
+        | FaceSurface::Nurbs(_) => Trace::Unread,
+    })
+}
+
+/// The part `L` of the section the selection leaves out (the boss's chord,
+/// a cap's segment) is material of the source on the moved plane, proven
+/// exactly; otherwise the slab is not what the move adds.
+///
+/// The section and the selection's edges cut the plane into trapezoids
+/// between consecutive vertex abscissae `s`, each wholly in the selection or
+/// wholly in `L` (the edges cross only at vertices); a trapezoid is in the
+/// selection when an odd number of its edges lie below it. Over each
+/// trapezoid of `L`, every source face whose box meets it at the plane must
+/// lie on the plane's outer side (a boss wall or cap beyond the face it
+/// used to cut): a face reaching behind the plane there (a notch's walls, a
+/// gap between two bosses) declines. No face then crosses the trapezoid's
+/// interior, so it is wholly inside or wholly outside the source, and its
+/// midpoint, classified exactly, decides; it must be inside.
+#[allow(clippy::too_many_lines)]
+fn left_out_is_material(
+    topo: &Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    slab: &Slab,
+    selection_edges: &[[[f64; 2]; 2]],
+) -> Result<(), Disagreement> {
+    use remus_math::compact_sort::CompactSort;
+    let on = slab.on;
+    let count = slab.section.len();
+    let mut segments: Vec<([[f64; 2]; 2], bool)> = selection_edges
+        .iter()
+        .map(|&segment| (segment, true))
+        .collect();
+    segments.extend((0..count).map(|index| {
+        (
+            [slab.section[index], slab.section[(index + 1) % count]],
+            false,
+        )
+    }));
+    let mut abscissae: Vec<f64> = segments
+        .iter()
+        .flat_map(|([a, b], _)| [a[0], b[0]])
+        .collect();
+    abscissae.compact_sort_by(f64::total_cmp);
+    let mut cuts: Vec<f64> = Vec::with_capacity(abscissae.len());
+    for value in abscissae {
+        if cuts.last().is_none_or(|&last| value - last > on) {
+            cuts.push(value);
+        }
+    }
+    // The faces that may reach `L`: everything but the selection and the
+    // sides, whose planes bound the section.
+    let mut skip: std::collections::BTreeSet<usize> =
+        faces.iter().map(|face| face.index()).collect();
+    skip.extend(slab.side_faces.iter().copied());
+    let mut boxes = Vec::new();
+    for face in solid_faces(topo, solid)? {
+        if !skip.contains(&face.index()) {
+            boxes.push((local_box(topo, face, slab)?, trace(topo, face, slab)?));
+        }
+    }
+    let classifier = prepare(topo, solid)?;
+    let options = ClassifyOptions::default();
+    // The ordinate of a segment spanning `[s0, s1]` at `s`.
+    let at = |[a, b]: [[f64; 2]; 2], s: f64| {
+        let fraction = ((s - a[0]) / (b[0] - a[0])).clamp(0.0, 1.0);
+        (b[1] - a[1]).mul_add(fraction, a[1])
+    };
+    for window in cuts.windows(2) {
+        let (s0, s1) = (window[0], window[1]);
+        let middle = 0.5 * (s0 + s1);
+        let mut spanning: Vec<(f64, f64, f64, bool)> = segments
+            .iter()
+            .filter(|([a, b], _)| a[0].min(b[0]) <= s0 + on && a[0].max(b[0]) >= s1 - on)
+            .filter(|([a, b], _)| (b[0] - a[0]).abs() > on)
+            .map(|&(segment, selection)| {
+                (
+                    at(segment, middle),
+                    at(segment, s0),
+                    at(segment, s1),
+                    selection,
+                )
+            })
+            .collect();
+        spanning.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
+        // The edges do not cross inside the slab: their order at its ends is
+        // their order at its middle.
+        for pair in spanning.windows(2) {
+            if pair[1].1 < pair[0].1 - on || pair[1].2 < pair[0].2 - on {
+                return disagree("the selection's edges cross inside the section");
+            }
+        }
+        let mut below = 0_usize;
+        for pair in spanning.windows(2) {
+            if pair[0].3 {
+                below += 1;
+            }
+            let (low, high) = (pair[0], pair[1]);
+            if high.0 - low.0 <= on {
+                continue;
+            }
+            let t = 0.5 * (low.0 + high.0);
+            let inside_section = slab
+                .sides
+                .iter()
+                .all(|&[a, b, c]| a.mul_add(middle, b * t) - c < -on);
+            if !inside_section || below % 2 == 1 {
+                continue;
+            }
+            // A trapezoid of `L`: no source face may meet its interior on
+            // the plane. A traced carrier meets the plane only on its lines,
+            // which must miss the trapezoid; any other face must lie on the
+            // plane's outer side.
+            let t_low = low.1.min(low.2);
+            let t_high = high.1.max(high.2);
+            let corners = [[s0, low.1], [s1, low.2], [s1, high.2], [s0, high.1]];
+            let misses = |&[a, b, c]: &[f64; 3]| {
+                let sides = corners.map(|[s, t]| a.mul_add(s, b * t) - c);
+                sides.iter().all(|&side| side >= -on) || sides.iter().all(|&side| side <= on)
+            };
+            for ([box_low, box_high], trace) in &boxes {
+                let meets = box_low[0] <= s1 + on
+                    && box_high[0] >= s0 - on
+                    && box_low[1] <= t_high + on
+                    && box_high[1] >= t_low - on
+                    && box_low[2] <= on
+                    && box_high[2] >= -on;
+                let crosses = meets
+                    && match trace {
+                        Trace::Lines(lines) => !lines.iter().all(misses),
+                        Trace::Coplanar => true,
+                        Trace::Unread => box_low[2] < -on,
+                    };
+                if crosses {
+                    return disagree(
+                        "a face meets the moved plane where the selection leaves the section out",
+                    );
+                }
+            }
+            let point = slab.world([middle, t, 0.0]);
+            match classifier
+                .classify_point(point, &options)
+                .map_err(|error| Disagreement(format!("classification failed: {error}")))?
+            {
+                PointClassification::Inside => {}
+                PointClassification::Outside | PointClassification::OnBoundary => {
+                    return disagree(
+                        "the part of the section the selection leaves out is not material",
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// How deep behind the moved plane the witness's prism starts: half the
+/// clearance to the nearest source face wholly behind the plane over the
+/// section, and at most half the move. The witness is a second construction
+/// of the edit, not part of its reading: where its prism reaches past the
+/// source's material the two bodies disagree and the rung declines.
+fn witness_depth(
+    topo: &Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    slab: &Slab,
+) -> Result<f64, Disagreement> {
+    let on = slab.on;
+    let mut skip: std::collections::BTreeSet<usize> =
+        faces.iter().map(|face| face.index()).collect();
+    skip.extend(slab.side_faces.iter().copied());
+    let mut clearance = slab.distance;
+    for face in solid_faces(topo, solid)? {
+        if skip.contains(&face.index()) {
+            continue;
+        }
+        let [low, high] = local_box(topo, face, slab)?;
+        let beside = slab.sides.iter().any(|&[a, b, c]| {
+            [low[0], high[0]].iter().all(|&s| {
+                [low[1], high[1]]
+                    .iter()
+                    .all(|&t| a.mul_add(s, b * t) - c > on)
+            })
+        });
+        if !beside && high[2] < -on {
+            clearance = clearance.min(-high[2]);
+        }
+    }
+    let depth = 0.5 * clearance;
+    if depth <= 1e3 * on {
+        return disagree("the witness's prism has no room behind the moved plane");
+    }
+    Ok(depth)
+}
+
+/// Where a face of a fused body comes from: one source face it lies on, the
+/// slab (no source face), or unknown (it lies on several, or is too small
+/// to tell).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Descent {
+    Source(usize),
+    Slab,
+    Unknown,
+}
+
+/// A mesh triangle's corners.
+type Triangle = [Point3; 3];
+
+/// Each face of `solid` with its triangles in the solid's closed mesh (the
+/// mesh [`sound`] checks; a face meshed on its own can differ from it).
+fn face_triangles(
+    topo: &Topology,
+    solid: SolidId,
+    deflection: f64,
+) -> Result<Vec<(FaceId, Vec<Triangle>)>, Disagreement> {
+    let faces = solid_faces(topo, solid)?;
+    let (mesh, offsets) = crate::tessellate::tessellate_solid_grouped_with_tolerance(
+        topo,
+        solid,
+        deflection,
+        remus_math::chord::DEFAULT_ANGULAR_TOL,
+    )?;
+    if offsets.len() != faces.len() + 1 {
+        return disagree("the solid's mesh does not group its faces");
+    }
+    Ok(faces
+        .into_iter()
+        .zip(offsets.windows(2))
+        .map(|(face, range)| {
+            let triangles = mesh.indices[range[0] as usize..range[1] as usize]
+                .chunks_exact(3)
+                .map(|triangle| {
+                    [triangle[0], triangle[1], triangle[2]]
+                        .map(|index| mesh.positions[index as usize])
+                })
+                .collect();
+            (face, triangles)
+        })
+        .collect())
+}
+
+/// The inscribed circle of the triangle with the largest one: its radius
+/// and centre.
+fn widest_triangle(triangles: &[[Point3; 3]]) -> Option<(f64, Point3)> {
+    let mut best: Option<(f64, Point3)> = None;
+    for &[a, b, c] in triangles {
+        let (ab, bc, ca) = ((b - a).length(), (c - b).length(), (a - c).length());
+        let perimeter = ab + bc + ca;
+        if perimeter <= 0.0 {
+            continue;
+        }
+        let inradius = (b - a).cross(c - a).length() / perimeter;
+        if best.is_none_or(|(radius, _)| inradius > radius) {
+            let centre = Point3::new(
+                (bc * a.x() + ca * b.x() + ab * c.x()) / perimeter,
+                (bc * a.y() + ca * b.y() + ab * c.y()) / perimeter,
+                (bc * a.z() + ca * b.z() + ab * c.z()) / perimeter,
+            );
+            best = Some((inradius, centre));
+        }
+    }
+    best
+}
+
+/// Points inside every face of `solid`, on the face: the centre of each of
+/// its mesh triangles projected onto its carrier (at most [`FACE_POINTS`] a
+/// face, spread over its triangles), so a face whose edges and mesh vertices
+/// all lie on another surface still has interior points read.
+fn face_interior_points(
+    topo: &Topology,
+    solid: SolidId,
+    deflection: f64,
+) -> Result<Vec<Point3>, Disagreement> {
+    let mut points = Vec::new();
+    for (face, triangles) in face_triangles(topo, solid, deflection)? {
+        let surface = topo.face(face)?.surface();
+        if triangles.is_empty() {
+            return disagree("a face of the result has no triangles");
+        }
+        let stride = triangles.len().div_ceil(FACE_POINTS).max(1);
+        for &[a, b, c] in triangles.iter().step_by(stride) {
+            let centre = Point3::new(
+                (a.x() + b.x() + c.x()) / 3.0,
+                (a.y() + b.y() + c.y()) / 3.0,
+                (a.z() + b.z() + c.z()) / 3.0,
+            );
+            match on_carrier(surface, centre) {
+                Some(foot) => points.push(foot),
+                None => return disagree("a face sample has no foot on its carrier"),
+            }
+        }
+    }
+    Ok(points)
+}
+
+/// The [`Descent`] of every face of `fused`, keyed by face index: a point
+/// well inside the face (the centre of its mesh triangle with the largest
+/// inscribed circle, projected onto it) lies within the band of exactly one
+/// source face, or of none.
+fn descent(
+    source: &Topology,
+    solid: SolidId,
+    topo: &Topology,
+    fused: SolidId,
+    band: f64,
+    deflection: f64,
+) -> Result<std::collections::BTreeMap<usize, Descent>, Disagreement> {
+    let mut source_faces = Vec::new();
+    for face in solid_faces(source, solid)? {
+        source_faces.push((face, crate::measure::face_bounding_box(source, face)?));
+    }
+    let mut descents = std::collections::BTreeMap::new();
+    for (face, triangles) in face_triangles(topo, fused, deflection)? {
+        let surface = topo.face(face)?.surface();
+        // A plane's mesh lies on it; a curved face's within the deflection.
+        let inside = if surface.is_planar() {
+            DECIDE_BANDS * band
+        } else {
+            DESCENT_DEFLECTIONS * deflection
+        };
+        let foot = widest_triangle(&triangles)
+            .filter(|&(radius, _)| radius > inside)
+            .and_then(|(_, centre)| on_carrier(surface, centre));
+        let read = match foot {
+            Some(foot) => {
+                let mut on: Vec<usize> = Vec::new();
+                let mut unread = false;
+                for (source_face, bounds) in &source_faces {
+                    let near = (0..3).all(|axis| {
+                        let [p, low, high] =
+                            [foot, bounds.min, bounds.max].map(|point| point.0[axis]);
+                        p >= low - band && p <= high + band
+                    });
+                    if !near {
+                        continue;
+                    }
+                    match remus_check::distance::point_to_face(source, foot, *source_face) {
+                        Ok(Some((distance, _))) if distance <= band => {
+                            on.push(source_face.index());
+                        }
+                        Ok(_) => {}
+                        Err(_) => unread = true,
+                    }
+                }
+                match (on.as_slice(), unread) {
+                    ([], false) => Descent::Slab,
+                    ([one], false) => Descent::Source(*one),
+                    _ => Descent::Unknown,
+                }
+            }
+            None => Descent::Unknown,
+        };
+        descents.insert(face.index(), read);
+    }
+    Ok(descents)
+}
+
+/// The foot of `point` on `surface`'s carrier (no trim).
+fn on_carrier(surface: &FaceSurface, point: Point3) -> Option<Point3> {
+    match surface {
+        FaceSurface::Plane { normal, d } => {
+            let length = normal.length_squared();
+            (length > 0.0).then(|| {
+                let origin = Point3::new(0.0, 0.0, 0.0);
+                point - *normal * ((normal.dot(point - origin) - d) / length)
+            })
+        }
+        FaceSurface::Cylinder(_)
+        | FaceSurface::Cone(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_)
+        | FaceSurface::Nurbs(_) => surface
+            .project_point(point)
+            .and_then(|(u, v)| surface.evaluate(u, v)),
+    }
+}
+
+/// One way of finishing a fused body: unified (keeping a full-turn band's
+/// seam), with only its planar faces unified, or as fused. A merge never
+/// joins faces that come from two source faces, or from an unknown one, so
+/// faces that were distinct in the source stay distinct.
+#[derive(Debug, Clone, Copy)]
+enum Finish {
+    Unified,
+    PlanesUnified,
+    Fused,
+}
+
+impl Finish {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Unified => "unified",
+            Self::PlanesUnified => "planes unified",
+            Self::Fused => "fused",
+        }
+    }
+
+    /// `fused` finished this way, on a private arena.
+    fn apply(
+        self,
+        fused_topo: &Topology,
+        fused: SolidId,
+        descents: &std::collections::BTreeMap<usize, Descent>,
+    ) -> Result<(Topology, SolidId), Disagreement> {
+        let mut topo = Topology::new();
+        let copied = crate::copy::copy_solid_between_with_entity_map(fused_topo, &mut topo, fused)?;
+        let (keep_band_seam, planar_only) = match self {
+            Self::Unified => (true, false),
+            Self::PlanesUnified => (false, true),
+            Self::Fused => return Ok((topo, copied.solid)),
+        };
+        // The copy's faces, keyed by index, to the fused body's descents.
+        let copied_descent: std::collections::BTreeMap<usize, Descent> = copied
+            .face_map
+            .iter()
+            .map(|(&from, to)| {
+                (
+                    to.index(),
+                    descents.get(&from).copied().unwrap_or(Descent::Unknown),
+                )
+            })
+            .collect();
+        let allow = |group: &[FaceId]| {
+            let mut origin = None;
+            for face in group {
+                match copied_descent.get(&face.index()) {
+                    Some(Descent::Slab) => {}
+                    Some(Descent::Source(from)) => {
+                        if origin.is_some_and(|known| known != *from) {
+                            return false;
+                        }
+                        origin = Some(*from);
+                    }
+                    Some(Descent::Unknown) | None => return false,
+                }
+            }
+            true
+        };
+        let scope = crate::heal::UnifyScope {
+            keep_band_seam,
+            planar_only,
+            allow: &allow,
+        };
+        let report = crate::heal::unify_faces_checked_scoped(&mut topo, copied.solid, &scope)
+            .map_err(|error| Disagreement(format!("move boolean unify: {error}")))?;
+        if report.reverted {
+            // A reverted merge leaves the fused body, which is a later
+            // finish in its own right.
+            return disagree("the merge failed strict validation");
+        }
+        Ok((topo, copied.solid))
+    }
+}
+
+/// Every source face whose box meets the slab is one the union reads as
+/// material it keeps. See the module docs.
+fn construction_understands(
+    topo: &Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    slab: &Slab,
+) -> Result<(), Disagreement> {
+    let angular = Tolerance::new().angular;
+    let selected: std::collections::BTreeSet<usize> =
+        faces.iter().map(|face| face.index()).collect();
+    let mut neighbours = std::collections::BTreeSet::new();
+    let adjacency = AdjacencyIndex::build(topo, solid)?;
+    for &face in faces {
+        for edge in face_edges(topo, face)? {
+            for &other in adjacency.faces_for_edge(edge) {
+                neighbours.insert(other.index());
+            }
+        }
+    }
+    let extent = slab
+        .section
+        .iter()
+        .fold(slab.distance, |a, &[s, t]| a.max(s.abs()).max(t.abs()));
+    let margin = extent.mul_add(1e-4, 1e-6);
+    let probe = 1e-4 * extent;
+    for face in solid_faces(topo, solid)? {
+        if selected.contains(&face.index()) || neighbours.contains(&face.index()) {
+            continue;
+        }
+        let bounds = crate::measure::face_bounding_box(topo, face)?;
+        let corners: Vec<[f64; 3]> = (0..8)
+            .map(|corner| {
+                let pick = |bit: usize, low: f64, high: f64| {
+                    if corner & bit == 0 { low } else { high }
+                };
+                slab.local(Point3::new(
+                    pick(1, bounds.min.x(), bounds.max.x()),
+                    pick(2, bounds.min.y(), bounds.max.y()),
+                    pick(4, bounds.min.z(), bounds.max.z()),
+                ))
+            })
+            .collect();
+        let below = corners.iter().all(|&[_, _, w]| w < -margin);
+        let above = corners.iter().all(|&[_, _, w]| w > slab.distance + margin);
+        let beside = slab.sides.iter().any(|&[a, b, c]| {
+            corners
+                .iter()
+                .all(|&[s, t, _]| a.mul_add(s, b * t) - c > margin)
+        });
+        if below || above || beside {
+            continue;
+        }
+        let data = topo.face(face)?;
+        let read = match data.surface() {
+            FaceSurface::Plane { .. } => data
+                .effective_plane_normal()
+                .is_some_and(|m| m.normalize().is_ok_and(|m| m.dot(slab.n).abs() <= angular)),
+            FaceSurface::Cylinder(cylinder) => {
+                !data.is_reversed()
+                    && cylinder
+                        .axis()
+                        .normalize()
+                        .is_ok_and(|axis| axis.dot(slab.n).abs() <= angular)
+            }
+            FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_)
+            | FaceSurface::Nurbs(_) => false,
+        };
+        if !read || !data.inner_wires().is_empty() {
+            return disagree("a face the slab reaches is not one the union reads");
+        }
+        if super::blend_support::is_blend_support(topo, solid, &adjacency, face) {
+            return disagree("a face the slab reaches is a blend");
+        }
+        for edge in face_edges(topo, face)? {
+            if adjacency
+                .faces_for_edge(edge)
+                .iter()
+                .all(|&other| other == face)
+            {
+                // The face's own seam.
+                continue;
+            }
+            let relation = crate::query::edge_concavity(topo, solid, edge, probe)?;
+            if !matches!(
+                relation,
+                crate::query::EdgeConcavity::Convex | crate::query::EdgeConcavity::Tangent
+            ) {
+                return disagree("a face the slab reaches has an edge that is not convex");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The source fused, in turn, with the prisms of the slab's section between
+/// the levels of each of `layers`, on a private arena. The candidate fuses
+/// the slab itself, `[(0, d)]`; the witnesses build the same body another
+/// way (see [`WITNESSES`]).
+fn construct(
+    source: &Topology,
+    solid: SolidId,
+    slab: &Slab,
+    layers: &[(f64, f64)],
+) -> Result<(Topology, SolidId), Disagreement> {
+    let mut scratch = Topology::new();
+    let mut result =
+        crate::copy::copy_solid_between_with_entity_map(source, &mut scratch, solid)?.solid;
+    for (index, &layer) in layers.iter().enumerate() {
+        if index > 0 {
+            // A layer is fused onto the last one unified, so the next fuse
+            // meets whole faces rather than the pieces the last one left.
+            let part = diagonal(source, solid)?.max(diagonal(&scratch, result)?);
+            let band = SURFACE_REL.mul_add(part, SURFACE_ABS);
+            let descents = descent(source, solid, &scratch, result, band, part * DEFLECTION_REL)?;
+            (scratch, result) = Finish::Unified.apply(&scratch, result, &descents)?;
+        }
+        let prism = prism(&mut scratch, slab, layer)?;
+        result = boolean(&mut scratch, BooleanOp::Fuse, result, prism)
+            .map_err(|error| Disagreement(format!("move boolean fuse: {error}")))?;
+    }
+    Ok((scratch, result))
+}
+
+/// The witnesses' constructions of the edit, tried in order, each from the
+/// source alone and another way than the candidate's: the slab's prism
+/// started behind the moved plane inside the source (the operands overlap
+/// where the candidate's touch), the slab fused in two layers one after the
+/// other (split at half its depth, or off centre in case the half lands on
+/// the boss's edge), and the slab fused with the operands swapped.
+const WITNESSES: [Witness; 4] = [
+    Witness::Overlapping,
+    Witness::Layers(0.5),
+    Witness::Layers(0.381_966_011_250_105_1),
+    Witness::Swapped,
+];
+
+#[derive(Debug, Clone, Copy)]
+enum Witness {
+    Overlapping,
+    /// Two layers, split at this fraction of the slab's depth.
+    Layers(f64),
+    Swapped,
+}
+
+impl Witness {
+    /// The witness's body, on a private arena; `depth` is the
+    /// [`witness_depth`].
+    fn build(
+        self,
+        source: &Topology,
+        solid: SolidId,
+        slab: &Slab,
+        depth: f64,
+    ) -> Result<(Topology, SolidId), Disagreement> {
+        let d = slab.distance;
+        match self {
+            Self::Overlapping => construct(source, solid, slab, &[(-depth, d)]),
+            Self::Layers(fraction) => construct(
+                source,
+                solid,
+                slab,
+                &[(0.0, fraction * d), (fraction * d, d)],
+            ),
+            Self::Swapped => construct_swapped(source, solid, slab),
+        }
+    }
+}
+
+/// The source fused with the slab as the second operand of the fuse: the
+/// slab's prism first, then the source.
+fn construct_swapped(
+    source: &Topology,
+    solid: SolidId,
+    slab: &Slab,
+) -> Result<(Topology, SolidId), Disagreement> {
+    let mut scratch = Topology::new();
+    let prism = prism(&mut scratch, slab, (0.0, slab.distance))?;
+    let copied =
+        crate::copy::copy_solid_between_with_entity_map(source, &mut scratch, solid)?.solid;
+    let result = boolean(&mut scratch, BooleanOp::Fuse, prism, copied)
+        .map_err(|error| Disagreement(format!("move boolean fuse: {error}")))?;
+    Ok((scratch, result))
+}
+
+/// The prism of the slab's section between the levels `from` and `to`.
+fn prism(
+    topo: &mut Topology,
+    slab: &Slab,
+    (from, to): (f64, f64),
+) -> Result<SolidId, Disagreement> {
+    let floor: Vec<Point3> = slab
+        .section
+        .iter()
+        .map(|&[s, t]| slab.world([s, t, from]))
+        .collect();
+    let profile = remus_topology::builder::make_planar_face(topo, &floor, Tolerance::new().linear)?;
+    crate::extrude::extrude(topo, profile, slab.n, to - from)
+        .map_err(|error| Disagreement(format!("move boolean prism: {error}")))
+}
+
+fn prepare(topo: &Topology, solid: SolidId) -> Result<PreparedSolid<'_>, Disagreement> {
+    PreparedSolid::prepare(topo, solid)
+        .map_err(|error| Disagreement(format!("classifier preparation failed: {error}")))
+}
+
+/// The side of `E = S ∪ P` from the sides of `S` and `P`.
+const fn reading_side(s: Side, p: Side) -> Side {
+    match (s, p) {
+        (Side::In, _) | (_, Side::In) => Side::In,
+        (Side::Out, Side::Out) => Side::Out,
+        _ => Side::Near,
+    }
+}
+
+/// The candidate's surface is the boundary of `E`, and its material is
+/// `E`'s, at every sampled point. See the module docs.
+#[allow(clippy::too_many_lines)]
+fn matches_reading(
+    source: &Topology,
+    solid: SolidId,
+    topo: &Topology,
+    result: SolidId,
+    slab: &Slab,
+    seed: u64,
+) -> Result<(), Disagreement> {
+    let part = diagonal(topo, result)?.max(diagonal(source, solid)?);
+    let deflection = part * DEFLECTION_REL;
+    let band = SURFACE_REL.mul_add(part, SURFACE_ABS);
+    let decide = DECIDE_BANDS * band;
+    let result_mesh = sound(topo, result, deflection, "the result")?;
+    let source_mesh = tessellate_solid(source, solid, deflection)?;
+    let options = ClassifyOptions {
+        tolerance: band,
+        ..ClassifyOptions::default()
+    };
+    let mut source_reader = SourceReader::new(
+        BoundaryGauge::new(source, solid, band)?,
+        prepare(source, solid)?,
+        options.clone(),
+        band,
+        decide,
+    );
+    let mut result_reader = SourceReader::new(
+        BoundaryGauge::new(topo, result, band)?,
+        prepare(topo, result)?,
+        options,
+        band,
+        decide,
+    );
+
+    // The candidate's surface lies on E's: its vertices, edge points, mesh
+    // vertices and points inside every face.
+    let mut result_points = surface_points(topo, result, &result_mesh, seed)?;
+    result_points.extend(face_interior_points(topo, result, deflection)?);
+    for point in result_points {
+        let p = slab.signed(slab.local(point));
+        let to_source = source_reader.gauge_distance(point)?;
+        if to_source > band && p.abs() > band {
+            return disagree(format!(
+                "a result surface point lies off the edit's boundary ({:e})",
+                to_source.min(p.abs())
+            ));
+        }
+        let s = source_reader.side_at(point, to_source)?;
+        match reading_side(s, side(p, decide)) {
+            Side::In => {
+                return disagree(format!(
+                    "a result surface point {point:?} lies inside the edit's body"
+                ));
+            }
+            Side::Out => {
+                return disagree(format!(
+                    "a result surface point {point:?} lies outside the edit's body"
+                ));
+            }
+            Side::Near => {}
+        }
+    }
+
+    // E's surface lies on the candidate's.
+    let mut covered = |point: Point3, what: &str| -> Result<(), Disagreement> {
+        let distance = result_reader.gauge_distance(point)?;
+        if distance > band {
+            return disagree(format!(
+                "a point of the edit's boundary on {what} lies off the result ({distance:e})"
+            ));
+        }
+        Ok(())
+    };
+    for point in surface_points(source, solid, &source_mesh, seed ^ 0x5EED)? {
+        if slab.signed(slab.local(point)) > decide {
+            covered(point, "the source")?;
+        }
+    }
+    let boundary = slab_boundary(slab, seed);
+    for &local in &boundary {
+        let point = slab.world(local);
+        if source_reader.side(point)? == Side::Out {
+            covered(point, "the slab")?;
+        }
+    }
+
+    // Material agrees on both sides of both surfaces.
+    let step = PROBE_DEFLECTIONS * deflection;
+    let mut probes: Vec<Point3> = Vec::new();
+    let mut offsets = |mesh: &TriangleMesh, seed: u64| {
+        let stride = mesh.positions.len().div_ceil(PROBES_PER_BODY).max(1);
+        #[allow(clippy::cast_possible_truncation)]
+        let first = (seed % stride as u64) as usize;
+        for (point, normal) in mesh
+            .positions
+            .iter()
+            .zip(&mesh.normals)
+            .skip(first)
+            .step_by(stride)
+        {
+            if let Ok(normal) = normal.normalize() {
+                probes.push(*point + normal * step);
+                probes.push(*point - normal * step);
+            }
+        }
+    };
+    offsets(&result_mesh, seed);
+    offsets(&source_mesh, seed.rotate_left(17));
+    for (local, normal) in slab_boundary_normals(slab, &boundary)
+        .into_iter()
+        .step_by(PROBE_FACE_STRIDE)
+    {
+        let point = slab.world(local);
+        probes.push(point + normal * step);
+        probes.push(point - normal * step);
+    }
+    for point in probes {
+        let p = side(slab.signed(slab.local(point)), decide);
+        // The source is read only where the slab leaves the side open.
+        let expected = if p == Side::In {
+            Side::In
+        } else {
+            reading_side(source_reader.side(point)?, p)
+        };
+        if expected == Side::Near {
+            continue;
+        }
+        let actual = result_reader.side(point)?;
+        if actual != Side::Near && actual != expected {
+            return disagree(format!(
+                "the result has {} material at a probe where the edit's reading has {}",
+                if actual == Side::In { "" } else { "no" },
+                if expected == Side::In { "some" } else { "none" },
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Samples of the slab's faces in its frame: a grid over each side's
+/// rectangle and over the far cap (the near cap lies on the selection and
+/// the material behind it). Sample points stand off the faces' edges.
+fn slab_boundary(slab: &Slab, seed: u64) -> Vec<[f64; 3]> {
+    #[allow(clippy::cast_precision_loss)]
+    let phase = (seed % 997) as f64 / 997.0;
+    #[allow(clippy::cast_precision_loss)]
+    let fraction = |index: usize| (index as f64 + 0.25 + 0.5 * phase) / FACE_STEPS as f64;
+    let mut points = Vec::new();
+    let count = slab.section.len();
+    for index in 0..count {
+        let [s0, t0] = slab.section[index];
+        let [s1, t1] = slab.section[(index + 1) % count];
+        for i in 0..FACE_STEPS {
+            let a = fraction(i);
+            for j in 0..FACE_STEPS {
+                let w = slab.distance * fraction(j);
+                points.push([(s1 - s0).mul_add(a, s0), (t1 - t0).mul_add(a, t0), w]);
+            }
+        }
+    }
+    // The far cap: a fan of rings about the section's vertex centroid.
+    #[allow(clippy::cast_precision_loss)]
+    let centre = slab.section.iter().fold([0.0, 0.0], |[a, b], &[s, t]| {
+        [a + s / count as f64, b + t / count as f64]
+    });
+    for index in 0..count {
+        let [s0, t0] = slab.section[index];
+        let [s1, t1] = slab.section[(index + 1) % count];
+        for i in 0..FACE_STEPS {
+            let along = fraction(i);
+            let edge = [(s1 - s0).mul_add(along, s0), (t1 - t0).mul_add(along, t0)];
+            for j in 0..FACE_STEPS {
+                let out = fraction(j);
+                points.push([
+                    (edge[0] - centre[0]).mul_add(out, centre[0]),
+                    (edge[1] - centre[1]).mul_add(out, centre[1]),
+                    slab.distance,
+                ]);
+            }
+        }
+    }
+    points
+}
+
+/// Each slab boundary sample with its face's outward normal in world
+/// coordinates (the order of [`slab_boundary`]).
+fn slab_boundary_normals(slab: &Slab, boundary: &[[f64; 3]]) -> Vec<([f64; 3], Vec3)> {
+    let count = slab.section.len();
+    let per_face = FACE_STEPS * FACE_STEPS;
+    boundary
+        .iter()
+        .enumerate()
+        .map(|(index, &local)| {
+            let face = index / per_face;
+            let normal = if face < count {
+                let [s0, t0] = slab.section[face];
+                let [s1, t1] = slab.section[(face + 1) % count];
+                // The section runs counter-clockwise: its outward normal is
+                // the edge direction turned clockwise.
+                let (ds, dt) = (s1 - s0, t1 - t0);
+                let length = ds.hypot(dt).max(f64::MIN_POSITIVE);
+                slab.u * (dt / length) - slab.v * (ds / length)
+            } else {
+                slab.n
+            };
+            (local, normal)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use crate::primitives::{make_box, make_cylinder};
+    use crate::transform::transform_solid;
+    use remus_math::mat::Mat4;
+
+    /// Seed 89, rung 4 of the edit-qualify generator: a block whose `x_max`
+    /// face at 46 cuts a boss (r8.25 at (42, 57.75), as tall as the block).
+    fn seed_89() -> (Topology, SolidId, Vec<FaceId>) {
+        let mut topo = Topology::new();
+        let block = make_box(&mut topo, 53.0, 69.0, 26.0).unwrap();
+        transform_solid(&mut topo, block, &Mat4::translation(-7.0, -3.0, 0.0)).unwrap();
+        let boss = make_cylinder(&mut topo, 8.25, 26.0).unwrap();
+        transform_solid(&mut topo, boss, &Mat4::translation(42.0, 57.75, 0.0)).unwrap();
+        let body = crate::compound_ops::fuse_solids(&mut topo, &[block, boss]).unwrap();
+        crate::heal::unify_faces_checked(&mut topo, body).unwrap();
+        let faces = solid_faces(&topo, body)
+            .unwrap()
+            .into_iter()
+            .filter(|&face| {
+                matches!(topo.face(face).unwrap().surface(),
+                    FaceSurface::Plane { normal, d }
+                        if normal.x().abs() > 0.5 && (d / normal.x() - 46.0).abs() < 1e-9)
+            })
+            .collect();
+        (topo, body, faces)
+    }
+
+    /// The reading's own construction is accepted; one built a little too
+    /// far, or not far enough, is not.
+    #[test]
+    fn acceptance_tells_the_slab_from_a_slightly_different_one() {
+        let (topo, solid, faces) = seed_89();
+        let slab = read_slab(&topo, solid, &faces, 5.25).unwrap();
+        construction_understands(&topo, solid, &faces, &slab).unwrap();
+        let (built, result) = construct(&topo, solid, &slab, &[(0.0, slab.distance)]).unwrap();
+        matches_reading(&topo, solid, &built, result, &slab, 7).unwrap();
+        for distance in [5.25 - 0.05, 5.25 + 0.05] {
+            let mut off = slab.clone();
+            off.distance = distance;
+            let (built, result) = construct(&topo, solid, &off, &[(0.0, off.distance)]).unwrap();
+            assert!(
+                matches_reading(&topo, solid, &built, result, &slab, 7).is_err(),
+                "a slab {distance} deep is accepted for one 5.25 deep"
+            );
+        }
+    }
+
+    /// The rung's own result for seed 89, finished as unified, and its
+    /// witnesses finished the same way.
+    fn seed_89_built() -> (Topology, SolidId, Slab, (Topology, SolidId), Vec<Finished>) {
+        let (topo, solid, faces) = seed_89();
+        let slab = read_slab(&topo, solid, &faces, 5.25).unwrap();
+        let depth = witness_depth(&topo, solid, &faces, &slab).unwrap();
+        let part = diagonal(&topo, solid).unwrap();
+        let (band, deflection) = (
+            SURFACE_REL.mul_add(part, SURFACE_ABS),
+            part * DEFLECTION_REL,
+        );
+        let finished = |layers: &[(f64, f64)]| {
+            let (built, body) = construct(&topo, solid, &slab, layers).unwrap();
+            let descents = descent(&topo, solid, &built, body, band, deflection).unwrap();
+            Finish::Unified.apply(&built, body, &descents)
+        };
+        let candidate = finished(&[(0.0, slab.distance)]).unwrap();
+        let witnesses = WITNESSES
+            .iter()
+            .map(|&witness| {
+                let (built, body) = witness.build(&topo, solid, &slab, depth).unwrap();
+                let descents = descent(&topo, solid, &built, body, band, deflection).unwrap();
+                (witness, Finish::Unified.apply(&built, body, &descents))
+            })
+            .collect();
+        (topo, solid, slab, candidate, witnesses)
+    }
+
+    /// Review of #2133: a candidate for seed 89's 5.25 move with a corner
+    /// cut 0.2 along each edge from (51.25, −3, 0) is not accepted. The cut
+    /// face's edges lie on the edit's boundary and the slab's sample grid
+    /// misses it; its interior points, the witness's census and the two-way
+    /// distances do not.
+    #[test]
+    fn a_candidate_with_a_corner_cut_is_declined() {
+        let (topo, solid, slab, (built, candidate), witnesses) = seed_89_built();
+        let again = |witnesses: &[Finished]| {
+            witnesses
+                .iter()
+                .map(|(witness, built)| {
+                    let (topo, body) = built.as_ref().unwrap();
+                    (*witness, Ok((topo.clone(), *body)))
+                })
+                .collect::<Vec<Finished>>()
+        };
+        accepted(&topo, solid, &slab, 7, &built, candidate, again(&witnesses)).unwrap();
+
+        let mut cut_topo = built.clone();
+        let halves = crate::split::split(
+            &mut cut_topo,
+            candidate,
+            Point3::new(51.05, -3.0, 0.0),
+            Vec3::new(-1.0, 1.0, 1.0),
+        )
+        .unwrap();
+        let cut = halves.positive;
+        let removed = crate::measure::solid_volume(&built, candidate, 1e-4).unwrap()
+            - crate::measure::solid_volume(&cut_topo, cut, 1e-4).unwrap();
+        assert!(
+            (removed - 0.2_f64.powi(3) / 6.0).abs() < 1e-6,
+            "the cut removes the corner tetrahedron ({removed})"
+        );
+        assert!(
+            matches_reading(&topo, solid, &cut_topo, cut, &slab, 7).is_err(),
+            "the reading reads the cut face's interior"
+        );
+        for (witness, built) in &witnesses {
+            let (witness_topo, body) = built.as_ref().unwrap();
+            assert!(
+                bodies_agree(&cut_topo, cut, witness_topo, *body, 7).is_err(),
+                "witness {witness:?} tells the cut candidate apart"
+            );
+        }
+        assert!(accepted(&topo, solid, &slab, 7, &cut_topo, cut, again(&witnesses)).is_err());
+    }
+
+    /// Review of #2133: seed 89's `y_min` side on the carrier
+    /// `y = −3 + 9e-13·(x + 7)`. Its lean moves it 2.7e-7 over a 300 000
+    /// move, past the tolerance the prism's square side may stand off it,
+    /// so the slab is declined; over the generator's 5.25 it stays inside.
+    #[test]
+    fn a_side_leaning_off_square_is_declined() {
+        let (mut topo, solid, faces) = seed_89();
+        let y_min = solid_faces(&topo, solid)
+            .unwrap()
+            .into_iter()
+            .find(|&face| {
+                matches!(topo.face(face).unwrap().surface(),
+                    FaceSurface::Plane { normal, d }
+                        if normal.y().abs() > 0.5 && (d / normal.y() + 3.0).abs() < 1e-9)
+            })
+            .unwrap();
+        let FaceSurface::Plane { normal, .. } = topo.face(y_min).unwrap().surface().clone() else {
+            unreachable!()
+        };
+        let ny = normal.y();
+        topo.face_mut(y_min)
+            .unwrap()
+            .set_surface(FaceSurface::Plane {
+                normal: Vec3::new(-ny * 9e-13, ny, 0.0),
+                d: ny * (-3.0 + 9e-13 * 7.0),
+            });
+        let Disagreement(reason) = read_slab(&topo, solid, &faces, 300_000.0).unwrap_err();
+        assert!(reason.contains("leans off square"), "{reason}");
+        read_slab(&topo, solid, &faces, 5.25).unwrap();
+    }
+
+    /// An inward move is not the rung's: it removes material.
+    #[test]
+    fn an_inward_move_is_declined() {
+        let (topo, solid, faces) = seed_89();
+        assert!(read_slab(&topo, solid, &faces, -5.25).is_err());
+    }
+}

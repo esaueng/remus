@@ -735,7 +735,7 @@ fn hull_distance_from_axis(corners: &[[f64; 3]]) -> f64 {
 
 /// The candidate has as many shells as the source, and each is one
 /// edge-connected piece.
-fn connected_like_source(
+pub(super) fn connected_like_source(
     source: &Topology,
     solid: SolidId,
     topo: &Topology,
@@ -788,7 +788,7 @@ fn root(parent: &mut [usize], mut index: usize) -> usize {
 
 /// Which side of a region a point is on, when that is decided.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Side {
+pub(super) enum Side {
     In,
     Out,
     Near,
@@ -796,7 +796,7 @@ enum Side {
 
 /// The side of a region from a signed-distance bound (negative inside) whose
 /// magnitude never exceeds the true distance to the region's boundary.
-fn side(signed: f64, decide: f64) -> Side {
+pub(super) fn side(signed: f64, decide: f64) -> Side {
     if signed < -decide {
         Side::In
     } else if signed > decide {
@@ -877,7 +877,7 @@ impl Regions<'_> {
 
 /// Reads of the source: an upper bound on the distance to its boundary, and
 /// its side where decided.
-struct SourceReader<'a> {
+pub(super) struct SourceReader<'a> {
     gauge: BoundaryGauge<'a>,
     classifier: PreparedSolid<'a>,
     options: ClassifyOptions,
@@ -885,14 +885,37 @@ struct SourceReader<'a> {
     decide: f64,
 }
 
-impl SourceReader<'_> {
-    fn side(&mut self, point: Point3) -> Result<Side, Disagreement> {
+impl<'a> SourceReader<'a> {
+    /// A reader over `gauge` and `classifier`, deciding sides `decide`
+    /// from the boundary within `band`.
+    pub(super) const fn new(
+        gauge: BoundaryGauge<'a>,
+        classifier: PreparedSolid<'a>,
+        options: ClassifyOptions,
+        band: f64,
+        decide: f64,
+    ) -> Self {
+        Self {
+            gauge,
+            classifier,
+            options,
+            band,
+            decide,
+        }
+    }
+
+    /// An upper bound on the distance from `point` to the boundary.
+    pub(super) fn gauge_distance(&mut self, point: Point3) -> Result<f64, Disagreement> {
+        self.gauge.distance(point)
+    }
+
+    pub(super) fn side(&mut self, point: Point3) -> Result<Side, Disagreement> {
         let distance = self.gauge.distance(point)?;
         self.side_at(point, distance)
     }
 
     /// [`Self::side`], with the gauge's `distance` for `point` already read.
-    fn side_at(&self, point: Point3, distance: f64) -> Result<Side, Disagreement> {
+    pub(super) fn side_at(&self, point: Point3, distance: f64) -> Result<Side, Disagreement> {
         // The gauge's reading may stand a nudge (a tenth of the band) above
         // the distance; take it off twice over before deciding.
         if distance - 0.2 * self.band <= self.decide {

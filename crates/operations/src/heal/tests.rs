@@ -2186,6 +2186,7 @@ fn unify_still_reverts_a_merge_that_breaks_a_valid_input() {
                 all_face_ids: faces.clone(),
                 edge_face_map,
                 merge_groups: vec![vec![a, b]],
+                keep_band_seam: false,
             };
             let mut topo = base.clone();
             let ((history, verdict), probes) =

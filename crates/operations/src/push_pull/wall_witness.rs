@@ -438,7 +438,7 @@ struct HiddenPrism {
 }
 
 /// Clip a convex polygon to `normal · p ≤ offset` (Sutherland–Hodgman).
-fn clip(polygon: &[[f64; 2]], normal: [f64; 2], offset: f64) -> Vec<[f64; 2]> {
+pub(super) fn clip(polygon: &[[f64; 2]], normal: [f64; 2], offset: f64) -> Vec<[f64; 2]> {
     let side = |p: [f64; 2]| normal[0].mul_add(p[0], normal[1] * p[1]) - offset;
     let mut clipped = Vec::with_capacity(polygon.len() + 1);
     for (index, &a) in polygon.iter().enumerate() {
