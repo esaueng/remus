@@ -34,7 +34,9 @@
 //! A face `F` next to the selected cap `C` (outward normal `n`, the move
 //! direction) is a **seam band** when all of these hold:
 //!
-//! 1. `F` is a plane. Every face it meets is one of three things:
+//! 1. `F` is a plane tilted to the move: neither parallel to `n` (a block
+//!    side the move slides along, which it lengthens or shortens) nor square
+//!    to it. Every face it meets is one of three things:
 //!    - the selection;
 //!    - a wall the move slides along (the band's ends);
 //!    - exactly one other face `W`, a cylinder whose axis `a` is square to
@@ -226,6 +228,12 @@ fn read_band(
     else {
         return Ok(None);
     };
+    // A plane parallel to the move is a wall it slides along; one square
+    // to it is another cap.
+    let along = face_normal.dot(direction).abs() / face_normal.length();
+    if !(along > angular && along < 1.0 - angular) {
+        return Ok(None);
+    }
     let mut cap_edges: Vec<(EdgeId, FaceId)> = Vec::new();
     let mut wall: Option<FaceId> = None;
     let mut wall_edges: Vec<EdgeId> = Vec::new();

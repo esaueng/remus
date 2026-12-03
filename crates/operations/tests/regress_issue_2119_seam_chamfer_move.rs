@@ -17,7 +17,8 @@
 //!
 //! Moves that meet no such band still build: `y_min`, and the block top,
 //! whose move runs along the boss axis, so the seam bands stand on walls it
-//! slides along.
+//! slides along. So does a block side parallel to the move between the
+//! moved face and a boss wall (seed 334, unchamfered).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -222,6 +223,41 @@ fn a_move_along_the_boss_axis_still_moves() {
         assert!(
             (grown - area).abs() <= 1e-6 * area,
             "grew {grown}, expected {area}"
+        );
+    }
+}
+
+/// A block `[x0, 115.5] × [−1, 45.5] × [0, 31]` fused with an r18 boss at
+/// (48.75, 30), 44.5 tall: the qualifier's seed 334 part, with no chamfer.
+/// The block's `y_max` side between `x_min` and the boss wall is a plane
+/// joining the two, but square to `x_min` and parallel to its move: a wall
+/// the move lengthens or shortens, not a band.
+fn seed_334(topo: &mut Topology, x0: f64) -> SolidId {
+    let block = make_box(topo, 115.5 - x0, 46.5, 31.0).unwrap();
+    transform_solid(topo, block, &Mat4::translation(x0, -1.0, 0.0)).unwrap();
+    let boss = make_cylinder(topo, 18.0, 44.5).unwrap();
+    transform_solid(topo, boss, &Mat4::translation(48.75, 30.0, 0.0)).unwrap();
+    let solid = fuse_solids(topo, &[block, boss]).unwrap();
+    unify_faces_checked(topo, solid).unwrap();
+    solid
+}
+
+#[test]
+fn a_block_side_parallel_to_the_move_is_no_band() {
+    for distance in [-1.5, 1.5] {
+        let mut topo = Topology::new();
+        let solid = seed_334(&mut topo, 45.5);
+        let face = face_on(&topo, solid, Vec3::new(-1.0, 0.0, 0.0), -45.5);
+        let moved = move_faces(&mut topo, solid, &[face], distance)
+            .unwrap_or_else(|error| panic!("x_min by {distance}: {error}"));
+        assert!(validate_solid(&topo, moved).unwrap().is_valid());
+        let volume = solid_volume(&topo, moved, DEFLECTION).unwrap();
+        let mut twin_topo = Topology::new();
+        let twin = seed_334(&mut twin_topo, 45.5 - distance);
+        let expected = solid_volume(&twin_topo, twin, DEFLECTION).unwrap();
+        assert!(
+            (volume - expected).abs() <= 1e-9 * expected,
+            "x_min by {distance}: volume {volume}, twin {expected}"
         );
     }
 }
