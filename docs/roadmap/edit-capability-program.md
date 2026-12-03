@@ -1060,9 +1060,12 @@ the boss, lies on both. Four things went wrong on that plane, each fixed in
 - **Same-domain grouping** (`builder/same_domain.rs`). The grouping is
   transitive, so the one cutter cap coincident with both pinched faces put
   them in one group, and the second was dropped as a within-rank copy of
-  the first, leaving its region of the result open. A same-rank member is
-  now residue only when the two faces actually overlap; curved members keep
-  the old rule.
+  the first, leaving its region of the result open. Two same-rank planar
+  members are now both kept only when they are proven apart: exact line and
+  arc loops, a witness point of each clear of every loop and inside its own
+  material but outside the other face, and outlines that share no more than
+  a tolerance band. Anything unproven (a holed copy, a curved member, a
+  sampled edge) is dropped as before.
 - **Coplanar sections** (`pave_filler/phase_ff_coplanar.rs`). The coplanar
   phase sections a circle edge of one face across the other by its chord
   clipped to the face's chord polygon. It did so even where the regular FF
@@ -1071,13 +1074,17 @@ the boss, lies on both. Four things went wrong on that plane, each fixed in
   and where the arc passes by a corner its chord cuts. Both left the
   splitter a lens of a chord and an arc that it cannot partition. A
   same-circle section sharing any stretch of the arc now suppresses the
-  chord, and so does an arc that stays outside the target face.
+  chord (intervals read in either direction, the wrap handled once), and so
+  does an arc proven, along the stretch the edge traverses, to stay outside
+  the target face; an unproven clearance keeps the chord.
 - **Outer-wire orientation** (`builder/fill_images_faces.rs`). The winding
   of a planar wire was read from chord samples of its arcs. The crescent
   between the boss rim (four edges) and the cutter rim (one edge) is
   narrower than the cutter arc's chord sagitta, so the chord polygon wound
-  it backwards and the face came out reversed. The exact segment area of
-  each circle and ellipse arc is now added to the chord polygon's.
+  it backwards and the face came out reversed. When every curved edge of
+  the wire is a circle or ellipse arc, their exact segment areas are now
+  added to the chord polygon's; a wire with any other curve keeps the chord
+  winding.
 - **Classification sample** (`builder/mod.rs`). A planar face's interior
   sample was tested against its vertex polygon, which for that crescent
   crosses the face, so the sample landed in the boss disc and the fuse
@@ -1088,6 +1095,15 @@ Separately, the face splitter's chart rescue no longer reads sections that
 lie along the face's own boundary edges: they coincide with an edge over
 its whole length, so the certificate bisected them until it ran out of
 spans (seed 638 spent about 740 ms there).
+
+A review of the first cut (Sol 6.2, high) found four places where these
+shortcuts were taken without proof: holed copies both kept, a mixed circle
+and spline wire reversed, a descending arc matched to a disjoint section,
+and a major arc taken as clear of a corner its traversed stretch crosses.
+Each is now gated on a proof, with a unit test of its repro; the generator
+counts below did not change. A planar sample can still fall outside a very
+thin crescent (`builder/mod.rs`); main does the same, and it is recorded on
+esaueng/remus#2072.
 
 ### Results
 

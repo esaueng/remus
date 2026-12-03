@@ -4968,8 +4968,12 @@ fn orient_planar_outer_wire(
     // The chord polygon alone can wind the wrong way round a loop narrower
     // than its arcs' sagitta (a crescent between two nearly concentric arcs:
     // a boss rim and a cutter's slightly larger rim on a block top), so the
-    // exact segment areas of circle and ellipse arcs are added to it.
+    // exact segment areas of circle and ellipse arcs are added to it, but
+    // only when every curved edge of the wire is one: correcting some arcs
+    // and not others (a circle beside a rational arc) can tip the balance
+    // the other way, so any other curve keeps the plain chord polygon.
     let mut segments = remus_math::vec::Vec3::new(0.0, 0.0, 0.0);
+    let mut every_arc_exact = true;
 
     for oriented in oriented_edges.iter() {
         let Ok(edge) = topo.edge(oriented.edge()) else {
@@ -5016,10 +5020,11 @@ fn orient_planar_outer_wire(
                 ellipse.u_axis().cross(ellipse.v_axis()),
                 ellipse.semi_major() * ellipse.semi_minor(),
             )),
-            EdgeCurve::Line
-            | EdgeCurve::NurbsCurve(_)
-            | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_) => None,
+            EdgeCurve::Line => None,
+            EdgeCurve::NurbsCurve(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+                every_arc_exact = false;
+                None
+            }
         };
         if let Some((turn, ab)) = conic {
             #[allow(clippy::cast_precision_loss)]
@@ -5028,7 +5033,11 @@ fn orient_planar_outer_wire(
         }
     }
 
-    let mut winding = segments;
+    let mut winding = if every_arc_exact {
+        segments
+    } else {
+        remus_math::vec::Vec3::new(0.0, 0.0, 0.0)
+    };
     for index in 0..points.len() {
         let current = points[index];
         let next = points[(index + 1) % points.len()];
@@ -5659,6 +5668,69 @@ mod tests {
             uses(&wire),
             uses(&counter_clockwise),
             "a clockwise crescent is reversed"
+        );
+    }
+
+    /// Review of #2128: a quarter annulus between a circle of radius 1 and
+    /// an exact rational quadratic arc of radius 1.005. Only the circle has
+    /// an exact segment area, and adding it alone outweighs the rational
+    /// arc's chords and reversed a counter-clockwise wire; the plain chord
+    /// polygon, as on main, keeps it.
+    #[test]
+    fn planar_outer_wire_orientation_keeps_chords_beside_a_rational_arc() {
+        let mut topo = Topology::new();
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let (r_in, r_out) = (1.0, 1.005);
+        // The quarter from the circle's own zero angle to a quarter turn on.
+        let circle = Circle3D::new(Point3::new(0.0, 0.0, 0.0), z, r_in).unwrap();
+        let (a, b) = (
+            circle.evaluate(0.0),
+            circle.evaluate(std::f64::consts::FRAC_PI_2),
+        );
+        let scaled = |p: Point3, s: f64| Point3::new(p.x() * s, p.y() * s, p.z() * s);
+        let vertex = |topo: &mut Topology, p: Point3| topo.add_vertex(Vertex::new(p, 1e-7));
+        let (o0, o1) = (
+            vertex(&mut topo, scaled(a, r_out)),
+            vertex(&mut topo, scaled(b, r_out)),
+        );
+        let (i0, i1) = (vertex(&mut topo, a), vertex(&mut topo, b));
+        let quarter = remus_math::nurbs::curve::NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                scaled(a, r_out),
+                Point3::new((a.x() + b.x()) * r_out, (a.y() + b.y()) * r_out, 0.0),
+                scaled(b, r_out),
+            ],
+            vec![1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0],
+        )
+        .unwrap();
+        let mut outer = Edge::new(o0, o1, EdgeCurve::NurbsCurve(quarter));
+        outer.set_trim(Some((0.0, 1.0)));
+        let outer_arc = topo.add_edge(outer);
+        let mut inner = Edge::new(i0, i1, EdgeCurve::Circle(circle));
+        inner.set_trim(Some((0.0, std::f64::consts::FRAC_PI_2)));
+        let inner_arc = topo.add_edge(inner);
+        let top = topo.add_edge(Edge::new(o1, i1, EdgeCurve::Line));
+        let bottom = topo.add_edge(Edge::new(i0, o0, EdgeCurve::Line));
+        let surface = FaceSurface::Plane { normal: z, d: 0.0 };
+        let counter_clockwise = vec![
+            OrientedEdge::new(outer_arc, true),
+            OrientedEdge::new(top, true),
+            OrientedEdge::new(inner_arc, false),
+            OrientedEdge::new(bottom, true),
+        ];
+        let uses = |wire: &[OrientedEdge]| {
+            wire.iter()
+                .map(|oe| (oe.edge(), oe.is_forward()))
+                .collect::<Vec<_>>()
+        };
+        let mut wire = counter_clockwise.clone();
+        orient_planar_outer_wire(&topo, &surface, &mut wire).unwrap();
+        assert_eq!(
+            uses(&wire),
+            uses(&counter_clockwise),
+            "a counter-clockwise quarter annulus stays"
         );
     }
 

@@ -1569,3 +1569,153 @@ fn chord_band_samples_follow_both_arcs_and_reject_an_off_edge_point() {
     uv.push(Point2::new(d + 0.001, -d));
     assert!(!contained(&uv));
 }
+
+/// A square frame face: an outer square of half-width 2 split `split` times
+/// per side, with a square hole of half-width 1, both about `(cx, cy)`, from
+/// its own source face and with no stored interior point.
+fn frame_sub_face(topo: &mut Topology, cx: f64, cy: f64, split: usize, rank: Rank) -> SubFace {
+    let square = |half: f64, split: usize, reverse: bool| {
+        let corners: [(f64, f64); 4] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+        let mut pts = Vec::new();
+        for k in 0..4 {
+            let (a, b) = (corners[k], corners[(k + 1) % 4]);
+            for s in 0..split {
+                #[allow(clippy::cast_precision_loss)]
+                let f = s as f64 / split as f64;
+                pts.push(Point3::new(
+                    half.mul_add((b.0 - a.0).mul_add(f, a.0), cx),
+                    half.mul_add((b.1 - a.1).mul_add(f, a.1), cy),
+                    0.0,
+                ));
+            }
+        }
+        if reverse {
+            pts.reverse();
+        }
+        pts
+    };
+    let outer = make_polygon_wire(topo, &square(2.0, split, false), 1e-7).unwrap();
+    let hole = make_polygon_wire(topo, &square(1.0, 1, true), 1e-7).unwrap();
+    let face_id = topo.add_face(remus_topology::face::Face::new(
+        outer,
+        vec![hole],
+        FaceSurface::Plane {
+            normal: Vec3::new(0.0, 0.0, 1.0),
+            d: 0.0,
+        },
+    ));
+    SubFace {
+        face_id,
+        source_face: face_id,
+        classification: FaceClass::Unknown,
+        rank,
+        interior_point: None,
+    }
+}
+
+/// Review of #2128: two copies of one holed frame from different source
+/// faces of one operand, grouped through a third coincident frame of the
+/// other, are copies, at the origin and 1e9 away and however the three
+/// outlines are split (frames split unlike the other operand's are not
+/// grouped across ranks at all, on main as here). The outer square's centre,
+/// the fallback sample, lies in the hole, so an overlap test read through it
+/// missed the copy and intersect kept both.
+#[test]
+fn holed_frame_copies_in_a_cross_rank_group_are_deduplicated() {
+    for offset in [0.0, 1e9] {
+        for (split_a, split_b) in [(1, 1), (2, 2), (3, 3)] {
+            let mut topo = Topology::new();
+            let faces = vec![
+                frame_sub_face(&mut topo, offset, offset, split_a, Rank::A),
+                frame_sub_face(&mut topo, offset, offset, split_b, Rank::B),
+                frame_sub_face(&mut topo, offset, offset, split_b, Rank::B),
+            ];
+            let result = detect_same_domain(
+                &topo,
+                &GfaArena::new(),
+                &faces,
+                &DetHashMap::default(),
+                Tolerance::new(),
+            );
+            let label = format!("offset {offset}, splits {split_a}/{split_b}");
+            assert_eq!(result.pairs.len(), 1, "{label}: one cross-rank pair");
+            assert_eq!(
+                result.within_rank_dups.len(),
+                1,
+                "{label}: the second copy is a duplicate"
+            );
+            let intersection = crate::bop::select_faces(
+                &faces,
+                crate::bop::BooleanOp::Intersect,
+                &result.pairs,
+                &result.within_rank_dups,
+            );
+            assert_eq!(intersection.len(), 1, "{label}: intersect keeps one frame");
+        }
+    }
+}
+
+/// Two same-rank faces of different sources that share only an edge, both
+/// coincident with one face of the other operand, are proven apart and both
+/// kept; so are two that overlap by less than the matching distance. A copy
+/// shifted by less than it is still a copy.
+#[test]
+fn same_rank_members_apart_along_an_edge_are_kept_and_copies_are_not() {
+    let cases: [(&str, f64, f64, bool); 3] = [
+        ("touching along x = 1", 1.0, 1.0, true),
+        ("overlapping by 1e-8", 1.0 + 1e-8, 1.0, true),
+        ("a copy shifted by 1e-8", 2.0, 1e-8, false),
+    ];
+    for (label, b1_max_x, b2_min_x, apart) in cases {
+        let mut topo = Topology::new();
+        let b2_max_x = if apart { 2.0 } else { 2.0 + 1e-8 };
+        let faces = vec![
+            rect_sub_face(
+                &mut topo,
+                0.0,
+                2.0,
+                0.0,
+                1.0,
+                Rank::A,
+                Point3::new(1.0, 0.5, 0.0),
+            ),
+            rect_sub_face(
+                &mut topo,
+                0.0,
+                b1_max_x,
+                0.0,
+                1.0,
+                Rank::B,
+                Point3::new(0.5 * b1_max_x, 0.5, 0.0),
+            ),
+            rect_sub_face(
+                &mut topo,
+                b2_min_x,
+                b2_max_x,
+                0.0,
+                1.0,
+                Rank::B,
+                Point3::new(0.5 * (b2_min_x + b2_max_x), 0.5, 0.0),
+            ),
+        ];
+        let tol = Tolerance::new();
+        assert_eq!(
+            planar_faces_proven_apart(&topo, &faces, 1, 2, tol),
+            apart,
+            "{label}: proven apart"
+        );
+        let result =
+            detect_same_domain(&topo, &GfaArena::new(), &faces, &DetHashMap::default(), tol);
+        if apart {
+            assert!(result.within_rank_dups.is_empty(), "{label}: both kept");
+        } else {
+            assert!(
+                result
+                    .within_rank_dups
+                    .iter()
+                    .any(|d| (d.representative, d.duplicate) == (1, 2)),
+                "{label}: dropped as a copy"
+            );
+        }
+    }
+}
