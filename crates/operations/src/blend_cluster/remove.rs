@@ -1422,7 +1422,10 @@ fn sharp_forward(
         .tangent_with_endpoints(middle, a, b)
         .normalize()
         .map_err(|_| ambiguous("a contact edge has no tangent"))?;
-    if !contact.is_forward() {
+    // The curve's tangent runs with its parameter, which may descend from
+    // the edge's start to its end (a reversed trim, as walked contacts
+    // carry); the edge runs from start to end.
+    if contact.is_forward() == (t1 < t0) {
         tangent = tangent * -1.0;
     }
     let forward = match *carrier {

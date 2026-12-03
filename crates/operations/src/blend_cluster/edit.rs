@@ -130,6 +130,10 @@ pub(super) struct SharpGroup {
     /// The body the group was recognized on (the copy, or the copy with its
     /// cap lifted), unchanged in [`Self::work`], and the seed's image there.
     pub(super) recognized: (SolidId, FaceId),
+    /// Whether the copy's coplanar and same-carrier faces were merged before
+    /// the group was recognized ([`support_group_merging`]): the group's
+    /// faces are then the merged copy's, not images of the caller's.
+    pub(super) merged: bool,
 }
 
 impl SharpGroup {
@@ -312,6 +316,7 @@ pub(super) fn band_group(
             restoration,
             lift,
             recognized: (solid, lifted_seed),
+            merged: false,
         },
         member,
     )))
@@ -339,24 +344,105 @@ pub(super) fn support_group(
     solid: SolidId,
     face: FaceId,
 ) -> Result<Option<(SharpGroup, FaceId)>, OperationsError> {
+    let (work, copied, inputs) = copy_in(topo, solid)?;
+    let Some(&seed) = copied.face_map.get(&face.index()) else {
+        return Ok(None);
+    };
+    Ok(support_group_on(work, copied.solid, seed, inputs, false)?.ok())
+}
+
+/// [`support_group`], and when the group is not recognized or does not
+/// remove to sharp on the copy as it stands, once more on a copy whose
+/// coplanar and same-carrier faces are merged first
+/// ([`crate::heal::unify_faces`]).
+///
+/// The fillet engine leaves a band's end cap as a face of its own where it
+/// meets a plane the band ends on (a boss seam round standing on the block
+/// top or bottom), coplanar with the face it continues. Removal reads the
+/// cap as a retained face the band's sharp vertex does not lie on, so the
+/// group has no sharp parent. Merging the cap into the face it continues is
+/// exact (it changes no point of the body) and leaves the sharp vertex on
+/// the faces that meet there. A body the plain copy answers is answered as
+/// before; the merged copy's face history is carried back to the caller's
+/// faces through the merge (a merged face is the image of every face it
+/// absorbed).
+pub(super) fn support_group_merging(
+    topo: &Topology,
+    solid: SolidId,
+    face: FaceId,
+) -> Result<Option<(SharpGroup, FaceId)>, OperationsError> {
+    let (work, copied, inputs) = copy_in(topo, solid)?;
+    let Some(&seed) = copied.face_map.get(&face.index()) else {
+        return Ok(None);
+    };
+    match support_group_on(work, copied.solid, seed, inputs, false)? {
+        Ok(found) => return Ok(Some(found)),
+        Err(Declined::SeedIsMember) => return Ok(None),
+        Err(Declined::Unrecognized | Declined::NotRemovable) => {}
+    }
+    let _span = crate::performance::span("blend_group.merged_copy");
     let (mut work, copied, inputs) = copy_in(topo, solid)?;
     let Some(&seed) = copied.face_map.get(&face.index()) else {
         return Ok(None);
     };
-    let Some((solid, lifted_seed, cluster, lift)) =
-        recognize_on_copy(&mut work, copied.solid, seed)?
-    else {
+    let Ok(history) = crate::heal::unify_faces_with_history(&mut work, copied.solid) else {
         return Ok(None);
     };
-    if cluster.seed_is_member {
+    if history.faces_merged == 0 {
         return Ok(None);
+    }
+    let merged_into: BTreeMap<usize, FaceId> = history
+        .modified
+        .iter()
+        .map(|&(before, after)| (before.index(), after))
+        .collect();
+    let Some(&seed) = merged_into.get(&seed.index()) else {
+        return Ok(None);
+    };
+    // A merged face keeps every face it absorbed as a source.
+    let mut merged_inputs = Vec::with_capacity(inputs.len());
+    for &(copy, source) in &inputs {
+        let Some(after) = merged_into.get(&copy) else {
+            return Ok(None);
+        };
+        merged_inputs.push((after.index(), source));
+    }
+    merged_inputs.compact_sort_unstable();
+    Ok(support_group_on(work, copied.solid, seed, merged_inputs, true)?.ok())
+}
+
+/// Why [`support_group_on`] found no group to edit.
+enum Declined {
+    /// The edited face is a member of the group.
+    SeedIsMember,
+    /// No group is recognized on the edited face.
+    Unrecognized,
+    /// The group does not remove to sharp.
+    NotRemovable,
+}
+
+/// The group the face `seed` of `solid` on the private `work` carries,
+/// removed to sharp there.
+fn support_group_on(
+    mut work: Topology,
+    solid: SolidId,
+    seed: FaceId,
+    inputs: Vec<(usize, usize)>,
+    merged: bool,
+) -> Result<Result<(SharpGroup, FaceId), Declined>, OperationsError> {
+    let Some((solid, lifted_seed, cluster, lift)) = recognize_on_copy(&mut work, solid, seed)?
+    else {
+        return Ok(Err(Declined::Unrecognized));
+    };
+    if cluster.seed_is_member {
+        return Ok(Err(Declined::SeedIsMember));
     }
     // A group that cannot be removed to sharp is not this route's to
     // answer: the caller keeps its own refusal.
     let Ok(restoration) =
         remove_freshly_recognized_cluster(&mut work, solid, &cluster, RestoredArcs::Predicted)
     else {
-        return Ok(None);
+        return Ok(Err(Declined::NotRemovable));
     };
     let group = SharpGroup {
         work,
@@ -366,9 +452,10 @@ pub(super) fn support_group(
         restoration,
         lift,
         recognized: (solid, lifted_seed),
+        merged,
     };
     let wall = group.seed_on(&group.restoration)?;
-    Ok(Some((group, wall)))
+    Ok(Ok((group, wall)))
 }
 
 /// Re-fillet `group` on `work` (its arena, or a clone of it) with band
@@ -574,7 +661,7 @@ pub fn resize_cylinder_through_group(
     face: FaceId,
     new_radius: f64,
 ) -> Result<Option<GroupEdit>, OperationsError> {
-    let Some((mut group, wall)) = support_group(topo, solid, face)? else {
+    let Some((mut group, wall)) = support_group_merging(topo, solid, face)? else {
         return Ok(None);
     };
     let work = std::mem::take(&mut group.work);
@@ -1029,7 +1116,7 @@ pub(super) fn source_cluster(topo: &Topology, group: &SharpGroup) -> Option<Blen
     if RECOGNIZE_IN_COPY_OUT.with(Cell::get) {
         return None;
     }
-    if group.lift.is_some() {
+    if group.lift.is_some() || group.merged {
         return None;
     }
     reindexed(&group.cluster, |face| {
@@ -1466,6 +1553,15 @@ pub(super) fn translate(
             .ok()
             .map(|at| pairs[at].1)
     };
+    // Every source of a copy face: one, or every face a merged copy face
+    // absorbed (`support_group_merging`).
+    let sources = |key: usize| {
+        let from = inputs.partition_point(|&(copy, _)| copy < key);
+        inputs[from..]
+            .iter()
+            .take_while(move |&&(copy, _)| copy == key)
+            .map(|&(_, source)| source)
+    };
     let mut out = if evolution.origin.is_exact() {
         EvolutionMap::exact()
     } else {
@@ -1473,17 +1569,16 @@ pub(super) fn translate(
     };
     let keyed = |entries: Vec<(usize, Vec<usize>)>, generated: bool, out: &mut EvolutionMap| {
         for (input, results) in entries {
-            let Some(input) = find(inputs, input) else {
-                continue;
-            };
-            for result in results {
-                let Some(result) = find(outputs, result) else {
-                    continue;
-                };
-                if generated {
-                    out.add_generated(input, result);
-                } else {
-                    out.add_modified(input, result);
+            for input in sources(input) {
+                for &result in &results {
+                    let Some(result) = find(outputs, result) else {
+                        continue;
+                    };
+                    if generated {
+                        out.add_generated(input, result);
+                    } else {
+                        out.add_modified(input, result);
+                    }
                 }
             }
         }
@@ -1518,7 +1613,7 @@ pub(super) fn translate(
     let mut deleted: Vec<usize> = evolution
         .deleted
         .iter()
-        .filter_map(|&input| find(inputs, input))
+        .flat_map(|&input| sources(input))
         .collect();
     deleted.compact_sort_unstable();
     for input in deleted {
@@ -1530,7 +1625,7 @@ pub(super) fn translate(
         };
         let mapped: Vec<usize> = candidates
             .iter()
-            .filter_map(|&candidate| find(inputs, candidate))
+            .flat_map(|&candidate| sources(candidate))
             .collect();
         out.add_unresolved(result, mapped);
     }

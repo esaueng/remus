@@ -263,3 +263,65 @@ fn a_lid_with_ledged_corners_removes_to_the_sharp_box() {
     // The lid is left as it was.
     assert_eq!(solid_entity_counts(&topo, lid).unwrap(), before);
 }
+
+/// A contact edge's direction is its curve's tangent only where its trim
+/// ascends: a walked contact stored with a descending trim (its curve runs
+/// from the edge's end to its start) runs against its tangent. Reading the
+/// tangent alone restored a boss seam round's sharp seam backwards on both
+/// faces that share it, so their loops did not close (the edit-qualify
+/// generator's corner boss with rounded seams, seed 741).
+#[test]
+fn a_contact_with_a_descending_trim_runs_from_its_start_to_its_end() {
+    use remus_math::nurbs::curve::NurbsCurve;
+    use remus_topology::edge::{Edge, EdgeCurve};
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::OrientedEdge;
+
+    let mut topo = Topology::new();
+    let low = Point3::new(1.0, 0.0, 0.0);
+    let high = Point3::new(1.0, 0.0, 5.0);
+    let (a, b) = (
+        topo.add_vertex(Vertex::new(low, 1e-7)),
+        topo.add_vertex(Vertex::new(high, 1e-7)),
+    );
+    let segment = |from: Point3, to: Point3| {
+        EdgeCurve::NurbsCurve(
+            NurbsCurve::new(1, vec![0.0, 0.0, 1.0, 1.0], vec![from, to], vec![1.0, 1.0]).unwrap(),
+        )
+    };
+    // Both run from `low` to `high`: one along its curve, one against it.
+    let mut ascending = Edge::new(a, b, segment(low, high));
+    ascending.set_trim(Some((0.0, 1.0)));
+    let ascending = topo.add_edge(ascending);
+    let mut descending = Edge::new(a, b, segment(high, low));
+    descending.set_trim(Some((1.0, 0.0)));
+    let descending = topo.add_edge(descending);
+    // The sharp line, built upwards.
+    let (c, d) = (
+        topo.add_vertex(Vertex::new(Point3::new(0.0, 0.0, 0.0), 1e-7)),
+        topo.add_vertex(Vertex::new(Point3::new(0.0, 0.0, 5.0), 1e-7)),
+    );
+    let sharp = topo.add_edge(Edge::new(c, d, EdgeCurve::Line));
+    let carrier = SharpCarrier::Line {
+        point: Point3::new(0.0, 0.0, 0.0),
+        direction: Vec3::new(0.0, 0.0, 1.0),
+    };
+    for contact in [ascending, descending] {
+        for forward in [true, false] {
+            let along = super::sharp_forward(
+                &topo,
+                OrientedEdge::new(contact, forward),
+                &[sharp],
+                &carrier,
+            )
+            .unwrap();
+            assert_eq!(
+                along,
+                forward,
+                "contact {} used {}",
+                contact.index(),
+                if forward { "forward" } else { "reversed" }
+            );
+        }
+    }
+}
