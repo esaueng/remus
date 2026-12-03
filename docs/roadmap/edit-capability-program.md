@@ -1253,12 +1253,24 @@ The plain move now climbs a verify-after rung after the rebuild refuses
 move and the multi-face moves keep only the rebuild, since they report a
 one-to-one face map. The reading: let the selected faces `F` lie on the plane
 `n·x = h₀` and move by `d > 0`. Every face across an edge of `F` must be one
-of two kinds:
+of three kinds:
 
 - a side: a plane along `n` whose inner half-space holds `F`;
-- a boss wall: an outward cylinder across `n`, not a blend.
+- a boss wall: an outward cylinder across `n`, not a blend;
+- another plane along `n` (a boss cap).
 
-The sides bound a prism `Q` along `n`, and the move fills the slab
+The sides bound a prism `Q` along `n`, square to the plane. On the plane,
+`Q`'s section is `F` and a part `L` that `F` leaves out (the boss's chord, a
+cap's segment). `L` must be proven material of the source on the plane. The
+section and `F`'s edges cut the plane into trapezoids, each wholly in `F` or
+in `L`. Over each trapezoid of `L`, no source face may meet the plane:
+
+- a plane's trace on the plane must miss the trapezoid;
+- so must a cross-axis cylinder's rulings;
+- any other face must lie on the plane's outer side.
+
+So each trapezoid is wholly inside or wholly outside the source, and its
+midpoint, classified exactly, must be inside. The move then fills the slab
 `P = Q ∩ {h₀ ≤ n·x ≤ h₀ + d}`, so the result is `E = S ∪ P`. The rung
 declines when any of these holds:
 
@@ -1266,8 +1278,11 @@ declines when any of these holds:
 - `F` has an inner loop or a curved edge;
 - a neighbour is anything else (draft, chamfer, bore, round, or a side
   whose half-space cuts `F`);
+- a side leans off square to the move by more than a tenth of the linear
+  tolerance over the slab's depth and the selection's extent;
 - the section is open;
-- part of the section outside `F` is not inside the boss;
+- the part `L` of the section outside `F` is not proven material (a notch,
+  a gap between two bosses);
 - a face the move extends (the selection, a side or a boss wall) meets a
   blend. A fresh part re-solves a round or chamfer over the longer edge;
   the union would leave a sharp corner (seed 221);
@@ -1276,23 +1291,39 @@ declines when any of these holds:
 
 The candidate is the source fused with the prism over `P`, unified. A boss
 wall the fuse splits along two rulings merges back with one ruling kept as
-its seam (`unify_faces_checked_keeping_seams`). Without the seam, unify
-leaves a full-turn band the tessellator meshes open. Every public unify
-entry point is unchanged. If the unified candidate is declined, the rung
-tries the candidate with only its planar faces unified, then the plain
+its seam. Without the seam, unify leaves a full-turn band the tessellator
+meshes open. A merge never joins faces that come from two source faces.
+Each fused face is traced to the one source face that a point well inside
+it lies on, or to none (a face of the slab). A group holding two source
+faces, or a face that cannot be traced, stays unmerged. Both rules go
+through one scoped entry point (`unify_faces_checked_scoped`); every public
+unify entry point is unchanged. If the unified candidate is declined, the
+rung tries the candidate with only its planar faces unified, then the plain
 fused body.
 
 A candidate is accepted only when it matches `E` point by point, with the
 partial-wall boolean rung's checks:
 
 - soundness;
-- its surface on `∂S ∪ ∂P` and not decided in or out of `E`;
+- its surface on `∂S ∪ ∂P` and not decided in or out of `E`, read at every
+  vertex, edge point and sampled mesh vertex, and at points inside every face;
 - `E`'s boundary on its surface;
 - material probes either side of both meshes and of `P`'s faces.
 
 None of these runs the boolean engine: `S` is read with its exact classifier
-and distance, `P` in closed form. A unit test confirms that a slab 0.05 too
-deep or too shallow is declined.
+and distance, `P` in closed form. It must also agree with a witness built
+from the source another way, finished the same way, under
+`verify_after::bodies_agree` (census, volume, two-way exact distances). The
+witnesses are tried in order, each built only if needed:
+
+1. the prism started behind the plane, inside the source, so the operands
+   overlap where the candidate's touch;
+2. the slab fused in two layers, split at half its depth or off centre,
+   with the first layer unified before the second;
+3. the slab fused with the operands swapped.
+
+Unit tests confirm that a slab 0.05 too deep or too shallow is declined, and
+so is a candidate with a 0.2 corner cut.
 
 ### Fourth-slice results
 
@@ -1310,8 +1341,10 @@ this change, which a run of main reproduced exactly.
 | `inconclusive` | 267 | 273 |
 | `skipped` | 1,086 | 1,086 |
 
-No case that passes on main changes, and every new pass matches its twin's
-census. The gap rate falls from 22.7 % to 20.4 %.
+No case that passes on main changes. The gap rate falls from 22.7 % to
+20.4 %. The review fixes below leave these counts unchanged. Seven new passes
+keep more faces than their twins: coplanar pieces the boss split in the
+source stay distinct (see below).
 
 | Change | Cases |
 | --- | ---: |
@@ -1350,8 +1383,9 @@ The 97 support-surface gaps left, by the rung's decline:
 | reached through a history step that now builds | 2 |
 
 Latency: edits that pass on main never reach the rung. The new passes take
-499 ms median (963 ms at p90), mostly the fuse and the acceptance meshes.
-In the same run, the median over every edit is 64 ms.
+591 ms median (1.87 s at p90), mostly the fuses, the witness and the
+acceptance meshes. Before the review fixes it was 414 ms (947 ms). In the
+same run, the median over every edit is 61 ms (88 ms on main).
 
 Regression tests: `crates/operations/tests/regress_move_face_past_boss.rs`.
 Seeds 89 (a box results, closed-form volume), 148 (the seam merge) and 938's
@@ -1366,6 +1400,32 @@ history move are checked against twins built fresh:
 Seed 221's move beside a chamfer refuses with the rebuild's own message and
 leaves the source's counts, faces and volume unchanged.
 
+### Review fixes
+
+An independent review of the first version found four blocking defects,
+each with a reproducer. Each is now a regression test that fails on the
+first version:
+
+| Defect | Fix | Test |
+| --- | --- | --- |
+| A notch between two coaxial bosses was filled: the left-out part was checked against the bosses' combined levels (+78.75 mm³) | `L` proven material on the plane, trapezoid by trapezoid | `move_over_a_notch_between_two_bosses_is_declined` |
+| A candidate with a 0.2 corner cut was accepted: its edges lie on `∂E` and the slab's grid missed the cut face | points inside every face read; a witness must agree under `bodies_agree` | `a_candidate_with_a_corner_cut_is_declined` (unit) |
+| Unify merged an imprint on the opposite wall into the wall | merges limited to faces from one source face | `move_keeps_an_imprint_on_the_opposite_wall` |
+| A side leaning 9e-13 was extruded square over a 300 000 move (+1.05 mm³) | the lean times the slab's depth and extent must stay within a tenth of the tolerance | `move_beside_a_side_leaning_off_square_is_declined`, `a_side_leaning_off_square_is_declined` (unit) |
+
+With the fixes, the generator's verdicts are unchanged: 3,043 passes,
+wrong 0, the same classes and counts. The baseline regenerated from the
+fresh run is identical to the one committed with the first version. Seven
+passing cases keep more faces than their twins (25 against 18): block-side
+pieces the boss split in the source, now joined across the slab. They were
+distinct faces in the source, so they stay distinct. Their geometry still
+matches the twin. The 97 support-surface declines keep their causes.
+
+The per-face mesher (`tessellate::tessellate`) meshes the complement of a
+cylinder wall that ends on its carrier's parametric seam: seed 693's wall
+spans 97° to 360°, and its own mesh covers 5° to 96°. The solid mesh is
+right, so the rung reads face samples from the solid's grouped mesh.
+
 Follow-ups:
 
 - **Foot-ring fillets.** A pass that collapses degree-2 vertices between
@@ -1377,3 +1437,8 @@ Follow-ups:
   rung asks for it.
 - **Blended parts.** A reading for moves past a blend, which has to
   re-solve the blend.
+- **Seam-ended walls.** The per-face mesher's lift for a cylinder face that
+  ends on its parametric seam.
+- **Source-split faces.** A reading of which source faces a fresh part would
+  have as one (pieces of one block side split only by the boss), so the
+  rung could merge them.

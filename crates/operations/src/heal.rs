@@ -1857,56 +1857,47 @@ pub fn unify_faces_checked(
     })
 }
 
-/// [`unify_faces_checked`] keeping one shared ruling as the seam of a
-/// cylinder or cone group whose merge would otherwise leave a full-turn band
-/// with no seam (two boss-wall pieces split along two rulings by a boolean).
-/// Every other merge is the same as [`unify_faces_checked`]'s.
-///
-/// # Errors
-/// Returns an error if a topology lookup fails.
-pub(crate) fn unify_faces_checked_keeping_seams(
-    topo: &mut Topology,
-    solid: SolidId,
-) -> Result<UnifyFacesReport, crate::OperationsError> {
-    let input_errors = crate::validate::validate_solid(topo, solid)?.error_count();
-    let mut plan = plan_unify(topo, solid)?;
-    plan.keep_band_seam = true;
-    let (history, verdict) = merge_planned(topo, solid, &plan, input_errors == 0)?;
-    let (result_errors, reverted) = match verdict {
-        MergedVerdict::Input { reverted } => (input_errors, reverted),
-        MergedVerdict::Candidate { error_count } => (error_count, false),
-    };
-    Ok(UnifyFacesReport {
-        faces_merged: history.faces_merged,
-        input_errors,
-        result_errors,
-        reverted,
-    })
+/// Which merges a scoped unification ([`unify_faces_checked_scoped`])
+/// carries out.
+pub(crate) struct UnifyScope<'a> {
+    /// Keep one shared ruling as the seam of a cylinder or cone group whose
+    /// merge would otherwise leave a full-turn band with no seam (two
+    /// boss-wall pieces split along two rulings by a boolean).
+    pub(crate) keep_band_seam: bool,
+    /// Merge only groups of planar faces: curved faces keep their pieces.
+    pub(crate) planar_only: bool,
+    /// Merge a group only when this accepts its faces.
+    pub(crate) allow: &'a dyn Fn(&[FaceId]) -> bool,
 }
 
-/// [`unify_faces_checked`] restricted to groups of planar faces: curved
-/// faces keep their pieces. For a caller that has to fall back when merging
-/// a curved wall leaves a face the tessellator cannot close (a full-turn
-/// cylinder band with no seam).
+/// [`unify_faces_checked`] restricted to the groups `scope` allows, and
+/// optionally keeping a full-turn band's seam. Every merge it carries out is
+/// the same as [`unify_faces_checked`]'s.
 ///
 /// # Errors
 /// Returns an error if a topology lookup fails.
-pub(crate) fn unify_planar_faces_checked(
+pub(crate) fn unify_faces_checked_scoped(
     topo: &mut Topology,
     solid: SolidId,
+    scope: &UnifyScope<'_>,
 ) -> Result<UnifyFacesReport, crate::OperationsError> {
     let input_errors = crate::validate::validate_solid(topo, solid)?.error_count();
     let mut plan = plan_unify(topo, solid)?;
-    let mut planar = Vec::with_capacity(plan.merge_groups.len());
+    plan.keep_band_seam = scope.keep_band_seam;
+    let mut kept = Vec::with_capacity(plan.merge_groups.len());
     for group in std::mem::take(&mut plan.merge_groups) {
-        let Some(&first) = group.first() else {
+        let faces: Vec<FaceId> = group.iter().map(|&at| plan.all_face_ids[at]).collect();
+        let Some(&first) = faces.first() else {
             continue;
         };
-        if topo.face(plan.all_face_ids[first])?.surface().is_planar() {
-            planar.push(group);
+        if scope.planar_only && !topo.face(first)?.surface().is_planar() {
+            continue;
+        }
+        if (scope.allow)(&faces) {
+            kept.push(group);
         }
     }
-    plan.merge_groups = planar;
+    plan.merge_groups = kept;
     let (history, verdict) = merge_planned(topo, solid, &plan, input_errors == 0)?;
     let (result_errors, reverted) = match verdict {
         MergedVerdict::Input { reverted } => (input_errors, reverted),

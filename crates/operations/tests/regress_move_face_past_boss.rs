@@ -302,3 +302,157 @@ fn move_beside_a_chamfer_it_extends_is_declined() {
         "the source is unchanged"
     );
 }
+
+/// The source's faces, entity counts and volume, to check a declined move
+/// left it unchanged.
+fn snapshot(topo: &Topology, solid: SolidId) -> (Vec<FaceId>, (usize, usize, usize), u64) {
+    (
+        explorer::solid_faces(topo, solid).unwrap(),
+        explorer::solid_entity_counts(topo, solid).unwrap(),
+        remus_operations::measure::solid_volume(topo, solid, 1e-4)
+            .unwrap()
+            .to_bits(),
+    )
+}
+
+/// Review of #2133: a block with two coaxial bosses (r8.25 at (42, 64),
+/// 8 tall, from z = 0 and from z = 18) and a 20×8×3 notch from
+/// (42, 61, 11) between them, its `x_max` face at 46 moved by 5.25. The
+/// selection leaves out the bosses' chords and the notch's mouth; the notch
+/// is no material, so the slab is not what the move adds (a fresh part has
+/// the notch through the grown block: (48, 64, 12) is outside it). The rung
+/// declines, the rebuild's refusal stands and the source is unchanged.
+#[test]
+fn move_over_a_notch_between_two_bosses_is_declined() {
+    let mut topo = Topology::new();
+    let block = make_box(&mut topo, 53.0, 69.0, 26.0).unwrap();
+    transform_solid(&mut topo, block, &Mat4::translation(-7.0, -3.0, 0.0)).unwrap();
+    let low = make_cylinder(&mut topo, 8.25, 8.0).unwrap();
+    transform_solid(&mut topo, low, &Mat4::translation(42.0, 64.0, 0.0)).unwrap();
+    let high = make_cylinder(&mut topo, 8.25, 8.0).unwrap();
+    transform_solid(&mut topo, high, &Mat4::translation(42.0, 64.0, 18.0)).unwrap();
+    let body = remus_operations::compound_ops::fuse_solids(&mut topo, &[block, low, high]).unwrap();
+    remus_operations::heal::unify_faces_checked(&mut topo, body).unwrap();
+    let notch = make_box(&mut topo, 20.0, 8.0, 3.0).unwrap();
+    transform_solid(&mut topo, notch, &Mat4::translation(42.0, 61.0, 11.0)).unwrap();
+    let body = remus_operations::boolean::boolean(
+        &mut topo,
+        remus_operations::boolean::BooleanOp::Cut,
+        body,
+        notch,
+    )
+    .unwrap();
+    remus_operations::heal::unify_faces_checked(&mut topo, body).unwrap();
+    let options = ClassifyOptions::default();
+    assert_eq!(
+        classify_point(&topo, body, Point3::new(45.0, 64.0, 12.0), &options).unwrap(),
+        Outside,
+        "the notch is open"
+    );
+
+    let faces = side_faces(&topo, body, 0, 46.0);
+    let before = snapshot(&topo, body);
+    match move_faces(&mut topo, body, &faces, 5.25) {
+        Err(error) => assert!(
+            error
+                .to_string()
+                .contains("support-surface intersection produced"),
+            "the rebuild's refusal stands: {error}"
+        ),
+        Ok(moved) => assert_eq!(
+            classify_point(&topo, moved, Point3::new(48.0, 64.0, 12.0), &options).unwrap(),
+            Outside,
+            "the notch runs on through the grown block"
+        ),
+    }
+    assert_eq!(snapshot(&topo, body), before, "the source is unchanged");
+}
+
+/// Review of #2133: seed 89 with a square y, z ∈ [10, 14] imprinted on its
+/// `x_min` wall at −7, the `x_max` face moved by 5.25. The fuse keeps the
+/// imprint's two faces; unifying the result merges only faces that come from
+/// one source face, so the imprint survives the move.
+#[test]
+fn move_keeps_an_imprint_on_the_opposite_wall() {
+    let mut topo = Topology::new();
+    let body = block_with_boss(
+        &mut topo,
+        [-7.0, -3.0],
+        [53.0, 69.0, 26.0],
+        [42.0, 57.75],
+        8.25,
+        26.0,
+    );
+    let wall = side_faces(&topo, body, 0, -7.0);
+    assert_eq!(wall.len(), 1);
+    let square = [[10.0, 10.0], [14.0, 10.0], [14.0, 14.0], [10.0, 14.0]]
+        .map(|[y, z]| Point3::new(-7.0, y, z));
+    let body = remus_operations::imprint::imprint_planar_polygon(&mut topo, body, wall[0], &square)
+        .unwrap()
+        .solid;
+    assert_eq!(side_faces(&topo, body, 0, -7.0).len(), 2, "the imprint");
+
+    let faces = side_faces(&topo, body, 0, 46.0);
+    let moved = move_faces(&mut topo, body, &faces, 5.25).unwrap();
+    let wall = side_faces(&topo, moved, 0, -7.0);
+    assert_eq!(wall.len(), 2, "the imprint survives the move");
+    let [a, b] = [wall[0], wall[1]]
+        .map(|face| remus_operations::measure::face_area(&topo, face, 1e-4).unwrap());
+    let areas = [a.min(b), a.max(b)];
+    assert!((areas[0] - 16.0).abs() < 1e-9, "imprint area {}", areas[0]);
+    assert!(
+        (areas[1] - (69.0 * 26.0 - 16.0)).abs() < 1e-9,
+        "wall area {}",
+        areas[1]
+    );
+    let volume = remus_operations::measure::solid_volume(&topo, moved, 1e-4).unwrap();
+    let exact = 58.25 * 69.0 * 26.0;
+    assert!((volume - exact).abs() <= 1e-9 * exact, "volume {volume}");
+    assert_sound(
+        &topo,
+        moved,
+        &[([48.0, 10.0, 13.0], Inside), ([51.5, 10.0, 13.0], Outside)],
+        "imprinted seed 89",
+    );
+}
+
+/// Review of #2133: seed 89's `y_min` side on the carrier
+/// `y = −3 + 9e-13·(x + 7)`, the `x_max` face moved out by 300 000. A prism
+/// with a square side would drop the slope (1.05 mm³ against the closed
+/// form); the side's lean over the move is past the tolerance, so the rung
+/// declines and the rebuild's refusal stands.
+#[test]
+fn move_beside_a_side_leaning_off_square_is_declined() {
+    let mut topo = Topology::new();
+    let body = block_with_boss(
+        &mut topo,
+        [-7.0, -3.0],
+        [53.0, 69.0, 26.0],
+        [42.0, 57.75],
+        8.25,
+        26.0,
+    );
+    let y_min = side_faces(&topo, body, 1, -3.0);
+    assert_eq!(y_min.len(), 1);
+    let FaceSurface::Plane { normal, .. } = topo.face(y_min[0]).unwrap().surface().clone() else {
+        panic!("y_min is a plane")
+    };
+    let ny = normal.y();
+    topo.face_mut(y_min[0])
+        .unwrap()
+        .set_surface(FaceSurface::Plane {
+            normal: remus_math::vec::Vec3::new(-ny * 9e-13, ny, 0.0),
+            d: ny * (-3.0 + 9e-13 * 7.0),
+        });
+    let faces = side_faces(&topo, body, 0, 46.0);
+    let before = snapshot(&topo, body);
+    let error = move_faces(&mut topo, body, &faces, 300_000.0)
+        .expect_err("the move beside the leaning side is declined");
+    assert!(
+        error
+            .to_string()
+            .contains("support-surface intersection produced"),
+        "the rebuild's refusal stands: {error}"
+    );
+    assert_eq!(snapshot(&topo, body), before, "the source is unchanged");
+}
