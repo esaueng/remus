@@ -890,6 +890,24 @@ impl RimRun {
         Ok(Some(anchor))
     }
 
+    /// Whether the closed-rim rebuild takes this run on `wall`: always for
+    /// one closed circle edge, and for a run of arcs only from an inner wire
+    /// of the wall (a unified boss wall carrying its top rim behind a slit),
+    /// which the per-face trimmer cannot cut. A run in the wall's outer wire
+    /// is left to the trim path and its rolling-ball fallback, which round
+    /// it already.
+    ///
+    /// # Errors
+    ///
+    /// Topology lookups.
+    pub fn rebuilds_on(&self, topo: &Topology, wall: FaceId) -> Result<bool, BlendError> {
+        if self.edges.len() == 1 {
+            return Ok(true);
+        }
+        Ok(rim_wire(topo, wall, self)?
+            .is_some_and(|wire| topo.face(wall).is_ok_and(|face| face.outer_wire() != wire)))
+    }
+
     /// The rim's vertices in [`Self::circle`]'s sense, starting at `anchor`
     /// (one per edge), or `None` for a single closed edge or an `anchor` off
     /// the rim.
@@ -932,83 +950,38 @@ impl RimRun {
     }
 }
 
-/// A contact circle split where a rim run is: one arc per rim arc, between
-/// the points at the rim vertices' angles about the axis, in the rim
-/// circle's sense from the anchor's angle.
-#[derive(Debug, Clone)]
-pub struct ContactRing {
-    /// The arcs, in the rim circle's sense from the anchor's angle.
-    pub edges: Vec<EdgeId>,
-    /// The vertex at the anchor's angle, where the wall's seam lands.
-    pub anchor: VertexId,
-}
-
-/// Build the [`ContactRing`] on `circle` (coaxial with `run`) for the rim
-/// vertices `order` (from [`RimRun::vertices_from`]); `order` holding the
-/// anchor alone gives one closed circle edge whose vertex stands at the
-/// anchor's angle. The arcs lie on a copy of `circle` turned to run in the
-/// rim circle's sense, so a use's flag is the sense it runs round the rim.
+/// One closed contact circle on `circle` (coaxial with `run`) whose vertex
+/// stands at the angle of `anchor` about the axis, where the band's seam
+/// lands. The edge lies on a copy of `circle` turned to run in the rim
+/// circle's sense, so a use's flag is the sense it runs round the rim.
+/// Returns the edge and its vertex.
 ///
 /// # Errors
 ///
 /// Topology lookups and curve construction.
-pub fn add_contact_ring(
+pub fn add_contact_circle(
     topo: &mut Topology,
     run: &RimRun,
-    order: &[VertexId],
+    anchor: VertexId,
     circle: &remus_math::curves::Circle3D,
     tolerance: f64,
-) -> Result<ContactRing, BlendError> {
-    use std::f64::consts::TAU;
+) -> Result<(EdgeId, VertexId), BlendError> {
     let normal = run.circle.normal();
     let carrier = if circle.normal().dot(normal) > 0.0 {
         circle.clone()
     } else {
         remus_math::curves::Circle3D::new(circle.center(), normal, circle.radius())?
     };
-    let mut angles = Vec::with_capacity(order.len());
-    for &vertex in order {
-        angles.push(carrier.project(topo.vertex(vertex)?.point()));
-    }
-    let vertices: Vec<VertexId> = angles
-        .iter()
-        .map(|&t| topo.add_vertex(Vertex::new(carrier.evaluate(t), tolerance)))
-        .collect();
-    let mut edges = Vec::with_capacity(order.len());
-    for k in 0..order.len() {
-        let next = (k + 1) % order.len();
-        let span = if order.len() == 1 {
-            TAU
-        } else {
-            (angles[next] - angles[k]).rem_euclid(TAU)
-        };
-        edges.push(add_certified_curve_edge(
-            topo,
-            vertices[k],
-            vertices[next],
-            EdgeCurve::Circle(carrier.clone()),
-            (angles[k], angles[k] + span),
-        )?);
-    }
-    Ok(ContactRing {
-        edges,
-        anchor: vertices[0],
-    })
-}
-
-/// The uses of a ring of edges, each ending where the next starts: in order
-/// and forward, or in reverse order and reversed.
-#[must_use]
-pub fn ring_uses(edges: &[EdgeId], forward: bool) -> Vec<OrientedEdge> {
-    if forward {
-        edges.iter().map(|&e| OrientedEdge::new(e, true)).collect()
-    } else {
-        edges
-            .iter()
-            .rev()
-            .map(|&e| OrientedEdge::new(e, false))
-            .collect()
-    }
+    let angle = carrier.project(topo.vertex(anchor)?.point());
+    let vertex = topo.add_vertex(Vertex::new(carrier.evaluate(angle), tolerance));
+    let edge = add_certified_curve_edge(
+        topo,
+        vertex,
+        vertex,
+        EdgeCurve::Circle(carrier),
+        (angle, angle + std::f64::consts::TAU),
+    )?;
+    Ok((edge, vertex))
 }
 
 /// The wire of `face` that carries the rim: its outer wire, or the inner
@@ -1035,15 +1008,14 @@ pub fn rim_wire(topo: &Topology, face: FaceId, run: &RimRun) -> Result<Option<Wi
 }
 
 /// Rebuild a periodic wall around a rim: the rim's edges give way to the
-/// `contact` edges (one closed edge for a single closed rim edge, a
-/// [`ContactRing`] for a run of arcs), and every edge of the wall touching
+/// closed `contact` edge, and every edge of the wall touching
 /// `anchor` (the rim vertex the seam meets) is moved onto `contact_vertex`,
 /// in whichever of the wall's wires it lies. Wires with nothing to change
 /// keep their ids.
 ///
 /// For a single closed rim edge every use of it takes the contact edge with
 /// its own flag, as the rim rebuilds always have; a run of arcs is replaced
-/// by the ring's arcs, run in the sense the wall ran round the rim.
+/// by one use of the contact, run in the sense the wall ran round the rim.
 ///
 /// Returns the new wall face and the flag of its contact use. Nothing is
 /// allocated before every check has passed.
@@ -1058,10 +1030,10 @@ pub fn rebuild_rim_wall(
     wall: FaceId,
     run: &RimRun,
     anchor: VertexId,
-    contact: (&[EdgeId], VertexId),
+    contact: (EdgeId, VertexId),
     report_face: FaceId,
 ) -> Result<(FaceId, bool), BlendError> {
-    let (contact_edges, contact_vertex) = contact;
+    let (contact_edge, contact_vertex) = contact;
     let failure = || BlendError::TrimmingFailure { face: report_face };
     let face = topo.face(wall)?;
     let surface = face.surface().clone();
@@ -1097,7 +1069,7 @@ pub fn rebuild_rim_wall(
                 changed = true;
                 let forward = sense.unwrap_or_else(|| use_.is_forward());
                 if run.edges.len() == 1 || contact_forward.is_none() {
-                    rebuilt.extend(ring_uses(contact_edges, forward));
+                    rebuilt.push(OrientedEdge::new(contact_edge, forward));
                 }
                 contact_forward = Some(forward);
                 continue;

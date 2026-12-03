@@ -9,16 +9,16 @@
 //! block's corner), the trimmer cannot cut the wall, and every fillet and
 //! chamfer of the rim refused with a trimming failure; on the edit-qualify
 //! generator that left about two hundred cases skipped or inconclusive.
-//! Where the rim is in the wall's outer wire (the boss on the block's back
-//! face) the trimmer built one band per arc.
 //!
-//! Both layouts now build one band round the whole rim. A round on the back
-//! face keeps the rim's split (one contact arc per rim arc, a torus bounded
-//! by its two rings); a round on the corner, and a chamfer on either, gets
-//! one closed contact circle and a seamed band. Each result is checked against the closed-form volume (the sharp
-//! part's volume less the solid of revolution of the round's or bevel's
-//! section), strict validation, a watertight mesh, its band's exact surface,
-//! the cap's boundary, and material probes round the whole rim, across the
+//! The rebuild now takes a rim in an inner wire whole: one closed contact
+//! circle each side and a seamed torus or cone band. A rim in the wall's
+//! outer wire (the boss on the block's back face) is left to the paths that
+//! already blend it, and stays here as the control: its round is one torus
+//! bounded by two rings of arcs, its chamfer one cone band per rim arc.
+//! Each result is checked against the closed-form volume (the sharp part's
+//! volume less the solid of revolution of the round's or bevel's section),
+//! strict validation, a watertight mesh, its band's exact surface, the
+//! cap's boundary, and material probes round the whole rim, across the
 //! arcs' split points.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -71,8 +71,8 @@ impl Layout {
     }
 
     /// The round's cap edges and its band's wire count for a rim of `arcs`
-    /// arcs: the split kept (rim in the wall's outer wire), or one closed
-    /// circle and a seamed band (rim in an inner wire).
+    /// arcs: the split kept (rim in the wall's outer wire, the rolling-ball
+    /// band), or one closed circle and a seamed band (rim in an inner wire).
     const fn contacts(self, arcs: usize) -> (usize, usize) {
         match self {
             Self::BackFace => (arcs, 2),
@@ -247,8 +247,8 @@ fn a_split_top_rim_rounds_as_one_torus() {
     }
 }
 
-/// A 1.5 chamfer of the split rim is one cone band: the part loses the solid
-/// of revolution of the bevel's triangle, `π d² (R − d/3)`.
+/// A 1.5 chamfer of the split rim is the 45° cone all round: the part loses
+/// the solid of revolution of the bevel's triangle, `π d² (R − d/3)`.
 #[test]
 fn a_split_top_rim_chamfers_as_one_cone() {
     const SETBACK: f64 = 1.5;
@@ -278,15 +278,27 @@ fn a_split_top_rim_chamfers_as_one_cone() {
                 _ => None,
             })
             .collect();
-        assert_eq!(cones.len(), 1, "{context}: one cone band");
-        assert!(
-            (cones[0].half_angle() - PI / 4.0).abs() < 1e-9,
-            "{context}: a 45° bevel"
-        );
-        // One closed contact circle and a seamed cone, on either layout.
+        // A rim in an inner wire of the unified wall: one closed contact
+        // circle and one seamed cone. In the wall's outer wire: one band per
+        // rim arc, all on one cone.
+        let bands = match layout {
+            Layout::BackCorner => 1,
+            Layout::BackFace => rim.len(),
+        };
+        assert_eq!(cones.len(), bands, "{context}: cone bands");
+        for cone in &cones {
+            assert!(
+                (cone.half_angle() - PI / 4.0).abs() < 1e-9
+                    && (cone.apex() - cones[0].apex()).length() < 1e-9
+                    && cone.axis().dot(cones[0].axis()) > 1.0 - 1e-12,
+                "{context}: one 45° bevel"
+            );
+        }
         let cap_edges = assert_cap_ring(&topo, solid, R - SETBACK, &context);
-        let band = band_wires(&topo, solid, FaceKind::Cone);
-        assert_eq!((cap_edges, band), (1, 1), "{context}");
+        if matches!(layout, Layout::BackCorner) {
+            let band = band_wires(&topo, solid, FaceKind::Cone);
+            assert_eq!((cap_edges, band), (1, 1), "{context}");
+        }
 
         // In from both faces by 0.2 + 0.2 < 1.5: bevelled away; by
         // 1.6 + 0.1 > 1.5: material.

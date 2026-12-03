@@ -22,7 +22,7 @@ use remus_topology::wire::{OrientedEdge, Wire};
 use crate::analytic;
 use crate::body_edit::EditScope;
 use crate::builder_utils::{
-    RimRun, add_certified_curve_edge, add_contact_ring, face_axial_range, project_onto_axis,
+    RimRun, add_certified_curve_edge, add_contact_circle, face_axial_range, project_onto_axis,
     radial_distance, rebuild_rim_wall, refuse_non_line_rim_run_neighbors, rim_wire,
     wire_radial_extremum,
 };
@@ -749,7 +749,23 @@ fn split_rim_groups(
                 edges.push(edge);
             }
         }
-        if group.len() > 1 && RimRun::of(topo, &edges)?.is_some() {
+        // Grouped only where the rim rebuild will take the run (see
+        // `RimRun::rebuilds_on`); other split rims keep one stripe per arc.
+        let wall = [stripes[lead].stripe.face1, stripes[lead].stripe.face2]
+            .into_iter()
+            .find(|&face| {
+                topo.face(face).is_ok_and(|f| {
+                    matches!(f.surface(), FaceSurface::Cylinder(_) | FaceSurface::Cone(_))
+                })
+            });
+        let rebuilt = match (group.len() > 1, wall) {
+            (true, Some(wall)) => match RimRun::of(topo, &edges)? {
+                Some(run) => run.rebuilds_on(topo, wall)?,
+                None => false,
+            },
+            _ => false,
+        };
+        if rebuilt {
             for &index in &group {
                 taken[index] = true;
             }
@@ -799,6 +815,9 @@ fn closed_rim_info(
         }
         _ => return Ok(None),
     };
+    if !run.rebuilds_on(topo, wall_face)? {
+        return Ok(None);
+    }
 
     // The annular rebuild swaps ONE cap boundary — whichever the rim edge forms
     // all by itself — for the plate contact, and carries the rest verbatim.
@@ -1215,21 +1234,21 @@ fn assemble_closed_rim(
     // seam is the straight generator between the two contacts — unlike the
     // fillet's minor-circle arc; `EdgeCurve::Line` takes its geometry from
     // the endpoints, so no explicit curve is needed. A rim the fuse split
-    // into arcs gets its contact vertices at the anchor's angle, where the
-    // wall's seam lands, and the same seamed band. (A cone band bounded by
-    // two rings of arcs, as the fillet builds on a wall's outer wire, is not
-    // one the point classifier reads.)
+    // into arcs (left in an inner wire of a unified wall, see
+    // `RimRun::rebuilds_on`) gets its contact vertices at the anchor's angle,
+    // where the wall's seam lands, and the same seamed band.
     let (plate_edge, wall_edge, wall_v, seam_edge) = if rim.rim.edges.len() > 1 {
         if rim.rim.vertices_from(topo, rim.anchor)?.is_none() {
             return Err(BlendError::TrimmingFailure {
                 face: rim.wall_face,
             });
         }
-        let at_anchor = [rim.anchor];
-        let plate = add_contact_ring(topo, &rim.rim, &at_anchor, &rim.plate_circle, TOL)?;
-        let wall = add_contact_ring(topo, &rim.rim, &at_anchor, &rim.wall_circle, TOL)?;
-        let seam = topo.add_edge(Edge::new(plate.anchor, wall.anchor, EdgeCurve::Line));
-        (plate.edges[0], wall.edges[0], wall.anchor, seam)
+        let (plate_edge, plate_v) =
+            add_contact_circle(topo, &rim.rim, rim.anchor, &rim.plate_circle, TOL)?;
+        let (wall_edge, wall_v) =
+            add_contact_circle(topo, &rim.rim, rim.anchor, &rim.wall_circle, TOL)?;
+        let seam = topo.add_edge(Edge::new(plate_v, wall_v, EdgeCurve::Line));
+        (plate_edge, wall_edge, wall_v, seam)
     } else {
         let plate_point = rim.plate_circle.evaluate(0.0);
         let wall_point = rim.wall_circle.evaluate(0.0);
@@ -1312,7 +1331,7 @@ fn assemble_closed_rim(
         current_wall,
         &rim.rim,
         rim.anchor,
-        (&[wall_edge], wall_v),
+        (wall_edge, wall_v),
         rim.wall_face,
     )?;
     face_replacements.insert(rim.wall_face, new_wall_face_id);

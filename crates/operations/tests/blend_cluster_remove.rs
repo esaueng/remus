@@ -23,7 +23,6 @@ use remus_operations::blend_cluster::{
 };
 use remus_operations::blend_ops::fillet_cascade;
 use remus_operations::boolean::{BooleanOp, boolean};
-use remus_operations::heal::unify_faces_checked;
 use remus_operations::measure::solid_volume;
 use remus_operations::primitives::{make_box, make_cylinder, make_sphere};
 use remus_operations::tessellate::{
@@ -95,9 +94,6 @@ fn shoulder_at(height: f64, cap_height: f64, radius: f64) -> Shoulder {
     let block = make_box(&mut topo, 30.0, 18.0, height).unwrap();
     let boss = make_cylinder(&mut topo, 6.0, cap_height).unwrap();
     let blank = boolean(&mut topo, BooleanOp::Fuse, boss, block).unwrap();
-    // The fuse leaves the bottom in three planes; the part is the unified
-    // blank, its seven planes and one cylinder.
-    unify_faces_checked(&mut topo, blank).unwrap();
     let cap = top_at(&topo, blank, cap_height);
     let rim = face_edges(&topo, cap).unwrap();
     let rounded = fillet_cascade(&mut topo, blank, &rim, 1.8).unwrap().solid;
