@@ -1054,29 +1054,9 @@ changes do not reach the boolean path):
 
 The block top of a boss tangent to a block side is pinched into two faces
 that meet at the tangent point, and the cutter's cap, a little wider than
-the boss, lies on both. Four things went wrong on that plane. Three are
+the boss, lies on both. Four things went wrong on that plane. Two are
 fixed in `crates/algo`:
 
-- **Coplanar sections** (`pave_filler/phase_ff_coplanar.rs`). The coplanar
-  phase sections a circle edge of one face across the other by its chord
-  clipped to the face's chord polygon. It did so even where the regular FF
-  phase had already sectioned the exact arc over part of the edge (split
-  at the face's boundary, so the pieces never matched the edge end to
-  end). That left the splitter a lens of a chord and an arc that it cannot
-  partition. The chord is now skipped when same-circle sections cover the
-  arc's whole stretch inside the target face, read on its exact loop: the
-  circle is cut where it crosses the loop's segments (roots of the
-  line–circle quadratic, clipped to the segment) and arcs (in a frame on
-  the arc's centre, without squaring a radius), and each piece is either
-  covered by the sections or classified outside at its midpoint. The proof
-  abstains, and the chord is sectioned as before, on a loop with another
-  curve, a crossing within the matching distance of an edge's end, a
-  segment or arc tangent within that distance wherever its foot falls, two
-  crossings within it of each other along the circle (crossings are never
-  merged), a circle crossing that is ill-conditioned (a radius over 1e6
-  times the distance between the centres) or lands off either circle, a
-  radius over 1e7 (where its angles no longer resolve the distance), an
-  uncovered piece whose side is undecided, or an uncovered piece inside.
 - **Outer-wire orientation** (`builder/fill_images_faces.rs`). The winding
   of a planar wire was read from chord samples of its arcs. The crescent
   between the boss rim (four edges) and the cutter rim (one edge) is
@@ -1091,15 +1071,23 @@ fixed in `crates/algo`:
   dropped the crescent. Curved edges now add points along their arcs to the
   test polygon.
 
-The fourth is not fixed. **Same-domain grouping** is transitive, so the one
-cutter cap coincident with both pinched faces puts them in one group, and
-the second is dropped as a within-rank copy of the first, leaving its region
-of the result open. Keeping it needs a proof that the two faces do not
+Two are not fixed. **Coplanar sections**
+(`pave_filler/phase_ff_coplanar.rs`): the coplanar phase sections a circle
+edge of one face across the other by its chord, clipped to the face's chord
+polygon, even where the regular FF phase has already sectioned the exact
+arc over part of the edge (split at the face's boundary, so the pieces
+never match the edge end to end). That leaves the splitter a lens of a
+chord and an arc that it cannot partition. Skipping the chord needs a proof
+that the sections cover the arc's whole stretch inside the target face;
+four review rounds found a hole in each proof offered (below), so the
+phase is main's. **Same-domain grouping** is transitive, so the one cutter
+cap coincident with both pinched faces puts them in one group, and the
+second is dropped as a within-rank copy of the first, leaving its region of
+the result open. Keeping it needs a proof that the two faces do not
 overlap, and they touch at the pinch: a proof by a positive gap between
 their outlines (the only one that held up under review) never applies
-there. With it in place the generator's verdicts were those of main's
-grouping case for case, so the grouping is main's. Seeds 31 and 441 are
-among the 42 cases that needed it.
+there, so the grouping is main's too. Seeds 31, 441 and 514 still refuse
+on these two.
 
 Separately, the face splitter's chart rescue no longer reads sections that
 lie along the face's own boundary edges: they coincide with an edge over
@@ -1107,25 +1095,39 @@ its whole length, so the certificate bisected them until it ran out of
 spans (seed 638 spent about 740 ms there). This is not only a latency
 change: where the certificate ran out of spans the rescue failed, and with
 those sections left out it now partitions the face. Seed 638's strip
-needs it, and three resizes that used to refuse now build through the
-plain resize's boolean rung: the Gentle-Gecko boss grown to r18, r20 and
-r40 past the block's faces, the half-turn boss grown to r22 past the block
-ends, and a boss grown over a block corner between its two bumps. Each
-matches the closed-form volume of the block fused with the new boss, and
-their tests now assert that instead of the refusal.
+needs it, and two resizes that used to refuse now build through the plain
+resize's boolean rung: the half-turn boss grown to r22 past the block ends,
+and a boss grown over a block corner between its two bumps. Each matches
+the closed-form volume of the block fused with the new boss, and their
+tests now assert that instead of the refusal. The Gentle-Gecko boss grown
+to r18, r20 and r40 past the block's faces built only with the coverage
+skip, and refuses as on main.
 
 ### Review
 
-Three rounds of review (Sol 6.2, high) found shortcuts taken without
-proof. Round 1: holed copies both kept, a mixed circle and spline wire
-reversed, a descending arc matched to a disjoint section, and a major arc
-taken as clear of a corner its traversed stretch crosses. Round 2:
-clearance read on the target's chord polygon, a section anywhere on the
-edge skipping the whole edge, overlap read on inscribed outlines, and copies
-kept when neither is the rank's representative. Round 3: overlapping discs
-proven apart by a perimeter-scaled area allowance, a missing grouping
-record read as evidence for dropping a member, and a near-tangent crossing
-missed because the perpendicular's foot fell off the segment.
+Four rounds of review (Sol 6.2, high) found shortcuts taken without
+proof, and each round dropped what it could not make exact.
+
+- Round 1: holed copies both kept, a mixed circle and spline wire
+  reversed, a descending arc matched to a disjoint section, and a major arc
+  taken as clear of a corner its traversed stretch crosses.
+- Round 2: clearance read on the target's chord polygon, a section anywhere
+  on the edge skipping the whole edge, overlap read on inscribed outlines,
+  and copies kept when neither is the rank's representative.
+- Round 3: overlapping discs proven apart by a perimeter-scaled area
+  allowance, a missing grouping record read as evidence for dropping a
+  member, and a near-tangent crossing missed because the perpendicular's
+  foot fell off the segment.
+- Re-check of round 3: crossings within a millionth of a radian of each
+  other merged so an exit crossing was lost, and the circle–circle crossing
+  cancelling at radius 1e12. A refused cut could also leave a source the
+  test's check would not tell from the part.
+- Round 4: on two circles of radius 9.9e6 centred 10 apart, the centres
+  were projected into the phase's frame (on a face's first vertex, 9.9e6
+  out) before being subtracted, which moved the exit crossing 1.73e-4
+  along the arc, so a section ending 1e-4 short of it counted as covering.
+  And the refusal check still passed a block whose `x_min` side had moved
+  half a unit in.
 
 After round 3 each shortcut was disabled in turn over seeds `0..1000` to
 see which of the 68 cases then gained needed it:
@@ -1139,97 +1141,74 @@ see which of the 68 cases then gained needed it:
 | Exact arc orientation | 52 | 4 (seeds 68 and 510) |
 | Dense planar classification samples | 49 | 4 (seeds 68 and 510) |
 
-The arc corner clearance was needed by no case and is gone. The others
-were made exact or abstaining, and only the same-domain keep lost every
-case it carried (above), so it is gone too. A planar sample can still fall
-outside a very thin crescent (`builder/mod.rs`); main does the same, and it
-is recorded on esaueng/remus#2072.
+The arc corner clearance was needed by no case and went. The same-domain
+keep lost every case it carried once made exact, so it went too. The
+section-coverage skip was patched with abstentions after the re-check of
+round 3 and removed after round 4: of the 26 cases it was measured on, the
+12 that pass without it (seed 638 in full, cases 0 to 2 of seeds 105 and
+585) are what this change keeps. A planar sample can still fall outside a
+very thin crescent (`builder/mod.rs`); main does the same, and it is
+recorded on esaueng/remus#2072.
 
-The re-check of round 3 found two more holes in the section-coverage skip:
-cuts within a millionth of a radian of each other merged so an exit
-crossing is lost, and the circle–circle crossing cancelling at radius 1e12.
-With the skip disabled over seeds `0..1000`, 12 of the 26 cases it was
-measured on still pass (seed 638 in full, cases 0 to 2 of seeds 105 and
-585); the other 14 need it (seeds 514, 435 and 734, cases 3 to 5 of seed
-105 and cases 3 and 4 of seed 585). It was kept and patched once more,
-with abstentions only: crossings closer than the matching distance along
-the circle are no proof, circle crossings are computed without squaring a
-radius and refused when ill-conditioned or off either circle, and circles
-over 1e7 are not read. Each finding has a unit test that fails before the
-fix, and a sweep over radii `1e-3` to `1e12` and centres up to `1e6` from
-the origin checks that the skip never suppresses a chord unless an
-independent dense sampler finds every inside stretch of the arc covered.
-All 26 cases still pass, with verdicts identical case for case.
+Every review repro of the coverage skip stays as a unit test in
+`phase_ff_coplanar.rs`, now asserting main's chord: the round-4 repro in a
+frame on either face's first vertex (it fails on the skip), and a sweep
+over radii `1e-3` to `1e12` and centres up to `1e6` from the origin in
+which same-circle sections over an independent dense sampler's inside
+stretches change no chord unless they share the arc's ends (main's
+matching-arc rule).
 
 ### Results
 
 Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`
-profile, 20 local workers, on main after #2126. The main column is the
-committed baseline before this change.
+profile, 20 local workers, on main at `dc4c386f` (after #2126 and the
+package refresh #2130). The main column is the committed baseline before
+this change.
 
 | Verdict | Main | With the fix |
 | --- | ---: | ---: |
-| `pass` | 2,903 | 2,929 |
-| `gap` | 1,374 | 1,348 |
+| `pass` | 2,903 | 2,915 |
+| `gap` | 1,374 | 1,362 |
 | `mislabelled_limit` | 0 | 0 |
 | `limit` | 370 | 370 |
 | `wrong` | 0 | 0 |
 | `inconclusive` | 267 | 267 |
 | `skipped` | 1,086 | 1,086 |
 
-The only change is 26 `boss_radius` cases moving from `gap` to `pass`
-(seeds 105, 514, 585 and 638, cases 4 and 5 of seed 435, and case 0 of
-seed 734). No case that passes on main regresses.
+The only change is 12 `boss_radius` cases moving from `gap` to `pass`:
+seed 638 (all six cases) and cases 0 to 2 of seeds 105 and 585. No case
+that passes on main regresses.
 
 | Class (`boss_radius`, `unproven`) | Main | With the fix |
 | --- | ---: | ---: |
 | partial-wall sweep may contact a source edge | 96 | 90 |
-| partial-wall vertex does not slide along an outward edge that clears the sweep | 30 | 28 |
-| rebuilt analytic edge lost its source trim branch | 9 | 8 |
-| `partial_wall_side_tangency` | 32 | 15 |
-
-The decline and timing tables below were measured before #2126, on main
-after #2114, and are not re-measured; #2126 moved some blended
-`boss_radius` cases, none of them among the 26.
-
-Why the boolean rung still declines, across the `boss_radius` gaps:
-
-| Rung 2 decline | Main | With the fix |
-| --- | ---: | ---: |
-| The witness strip fails | 90 | 65 |
-| A wall neighbour is a blend | 50 | 50 |
-| The witness cutter fails | 30 | 30 |
-| A surface point cannot be measured | 14 | 14 |
-| The witness fuse fails | 6 | 6 |
-| The candidate does not mesh closed and manifold | 1 | 0 |
-| A face the new wall reaches is not a block face | 1 | 1 |
-
-| `boss_radius` edit time, median / p95 | Main | With the fix |
-| --- | ---: | ---: |
-| Still refused (479 timed) | 40 / 213 ms | 39 / 217 ms |
-| Newly built (26) | 64 / 1,308 ms (refused) | 487 / 643 ms |
-| Passing on both (1,739) | 127 / 319 ms | 125 / 322 ms |
+| `partial_wall_side_tangency` | 32 | 26 |
 
 Seed 638 at scale 100 still refuses its strip: the tangent pinch is a typed
 refusal there, never a wrong solid.
 
 Regression tests: `crates/operations/tests/regress_boss_tangent_witness_booleans.rs`
-covers the strips of seeds 514 and 638 at the generator's placements at
-three scales, with closed-form volumes, validation, watertight meshes and
-ray-cast probes, plus their boss resizes through
-`resize_cylindrical_face` (each shrunk off its tangent side and grown past
-it) against the closed-form block-and-disc volume, validation, a watertight
-mesh and ray-cast probes. Each fails on main. Seeds 31 and 441 are kept as
-refusals: any body they build is checked, and a refusal must leave the
-source as a fresh build of the same part makes it (face, edge and vertex
-counts, bounding box to 1e-12 of its size, validation report, and material
-probes), a check two tests show tells a translated or resized part apart. The orientation fix has a unit test in
-`fill_images_faces.rs`; each coplanar proof has unit tests of the review's
-repros in `phase_ff_coplanar.rs`.
+covers seed 638's strip at the generator's placement at three scales, with
+closed-form volumes, validation, watertight meshes and ray-cast probes, and
+its boss resizes through `resize_cylindrical_face` (shrunk off its tangent
+side and grown past it) against the closed-form block-and-disc volume,
+validation, a watertight mesh and ray-cast probes; they fail on main.
+Seeds 31, 441 and 514 are kept as refusals: any body they build is checked,
+and a refusal must leave the source as a fresh build of the same part makes
+it. That check compares the face, edge and vertex counts, the bounding box,
+every vertex position and every face's carrier to 1e-12 of the part's size,
+and the validation report, and probes the material a step either side of
+every block and boss face against the part's closed form. Tests show it
+tells a translated part, a half-radius boss and a block with its `x_min`
+side moved half a unit in (seeds 31 and 441) apart from the part. The
+orientation fix has a unit test in `fill_images_faces.rs`.
 
-Follow-ups: a same-domain proof for faces that touch only at a vertex (the
-sectors the two faces occupy at the shared vertex, separated by an angle,
-and a positive gap away from it), which the 42 pinched cases need; the
-remaining strip failures (seeds 57, 125, 170, 383, 385, 526, 869 and 909,
-among them seed 170's chamfered strips); and the cutter failures (seeds
-78, 254, 830 and 903, among others).
+Follow-ups: a proof that same-circle sections cover a boundary arc's
+stretch inside the target that survives far frames and large radii
+(computed in a frame on the circles, with exact or certified crossings),
+which seeds 105, 435, 514, 585 and 734 need; a same-domain proof for faces
+that touch only at a vertex (the sectors the two faces occupy at the shared
+vertex, separated by an angle, and a positive gap away from it), which the
+42 pinched cases need; the remaining strip failures (seeds 57, 125, 170,
+383, 385, 526, 869 and 909, among them seed 170's chamfered strips); and the
+cutter failures (seeds 78, 254, 830 and 903, among others).
