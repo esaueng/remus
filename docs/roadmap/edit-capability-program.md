@@ -867,6 +867,29 @@ records the new passes and the class counts.
 The edit path does not change; these differences are run-to-run noise. The
 generator's wall time is 273 s against 276 s.
 
+Rebased on main after #2121 (review round 5), the committed baselines read:
+
+| Verdict | Main | With the splice |
+| --- | ---: | ---: |
+| `pass` | 2,375 | 2,833 |
+| `gap` | 1,048 | 1,323 |
+| `mislabelled_limit` | 0 | 0 |
+| `limit` | 341 | 356 |
+| `wrong` | 0 | 0 |
+| `inconclusive` | 844 | 282 |
+| `skipped` | 1,392 | 1,206 |
+
+No case that passes on main's baseline stops passing, and there are no
+timeouts or crashes. Round 5 makes the splice stricter. It admits only the
+exact boss-wall layout: at most one slit and one ring among the cycles
+connected to the outer wire, and every one of them must join. A failed
+attempt restores the shared pool exactly. Where the splice adds no mesh,
+the output is main's, with no new refusal. Trying the stored wires first
+was measured and rejected. The stored wires mesh some real boss walls to a
+nonempty but open mesh (seed 76's twin: 84 boundary edges), so
+stored-first lost 46 baseline passes. The splice therefore runs first and
+stands only when it meshes the wall.
+
 The 316 still inconclusive:
 
 | Stage | Cases |
