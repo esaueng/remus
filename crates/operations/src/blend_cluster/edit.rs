@@ -62,8 +62,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use remus_blend::{BlendEngine, BlendResult};
 use remus_math::compact_sort::CompactSort;
 use remus_math::tolerance::Tolerance;
+use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
-use remus_topology::edge::EdgeId;
+use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::journal::{EntityKey, EntityKind};
 use remus_topology::solid::SolidId;
@@ -130,6 +131,14 @@ pub(super) struct SharpGroup {
     /// The body the group was recognized on (the copy, or the copy with its
     /// cap lifted), unchanged in [`Self::work`], and the seed's image there.
     pub(super) recognized: (SolidId, FaceId),
+    /// Whether the group's end caps were merged into the faces they continue
+    /// before it was recognized ([`support_group_merging`]): the group's
+    /// faces are then the merged copy's, not images of the caller's.
+    pub(super) merged: bool,
+    /// The caller's end-cap faces the merge absorbed (source face indices).
+    /// Each merged face takes its history from the one face it continues;
+    /// the caps it absorbed are recorded deleted.
+    pub(super) absorbed: Vec<usize>,
 }
 
 impl SharpGroup {
@@ -312,6 +321,8 @@ pub(super) fn band_group(
             restoration,
             lift,
             recognized: (solid, lifted_seed),
+            merged: false,
+            absorbed: Vec::new(),
         },
         member,
     )))
@@ -339,24 +350,432 @@ pub(super) fn support_group(
     solid: SolidId,
     face: FaceId,
 ) -> Result<Option<(SharpGroup, FaceId)>, OperationsError> {
+    let (work, copied, inputs) = copy_in(topo, solid)?;
+    let Some(&seed) = copied.face_map.get(&face.index()) else {
+        return Ok(None);
+    };
+    Ok(support_group_on(work, copied.solid, seed, inputs, None)?.ok())
+}
+
+/// [`support_group`], and when the group is recognized but does not
+/// remove to sharp on the copy as it stands, once more on a copy whose
+/// end caps are merged into the faces they continue.
+///
+/// The fillet engine leaves a band's end cap as a face of its own where it
+/// meets a plane the band ends on (a boss seam round standing on the block
+/// top or bottom), coplanar with the face it continues. Removal reads the
+/// cap as a retained face the band's sharp vertex does not lie on, so the
+/// group has no sharp parent. Merging the cap into the face it continues
+/// changes no point of the body and leaves the sharp vertex on the faces
+/// that meet there.
+///
+/// Only such merges are made ([`caps_and_continued_face`]): a group of
+/// which all but one face are the recognized group's end caps, each on the
+/// plane of the one face it continues up to the rounding of its
+/// construction ([`cap_on_plane`]). Every other face of the copy is left as it
+/// stands, and with no such merge the route declines. A body the plain copy
+/// answers is answered as before. Each merged face takes its history from
+/// the face it continues; the caps it absorbed are recorded deleted
+/// ([`SharpGroup::absorbed`]).
+pub(super) fn support_group_merging(
+    topo: &Topology,
+    solid: SolidId,
+    face: FaceId,
+) -> Result<Option<(SharpGroup, FaceId)>, OperationsError> {
+    let (work, copied, inputs) = copy_in(topo, solid)?;
+    let Some(&seed) = copied.face_map.get(&face.index()) else {
+        return Ok(None);
+    };
+    let caps = match support_group_on(work, copied.solid, seed, inputs, None)? {
+        Ok(found) => return Ok(Some(found)),
+        Err(Declined::NotRemovable { caps }) if !caps.is_empty() => caps,
+        Err(_) => return Ok(None),
+    };
+    let _span = crate::performance::span("blend_group.merged_copy");
     let (mut work, copied, inputs) = copy_in(topo, solid)?;
     let Some(&seed) = copied.face_map.get(&face.index()) else {
         return Ok(None);
     };
-    let Some((solid, lifted_seed, cluster, lift)) =
-        recognize_on_copy(&mut work, copied.solid, seed)?
+    let mut caps_on_copy = BTreeSet::new();
+    for source in &caps {
+        let Some(cap) = copied.face_map.get(source) else {
+            return Ok(None);
+        };
+        caps_on_copy.insert(cap.index());
+    }
+    let Ok(history) =
+        crate::heal::unify_faces_with_history_where(&mut work, copied.solid, |topo, faces| {
+            caps_and_continued_face(topo, faces, &caps_on_copy)
+        })
     else {
         return Ok(None);
     };
-    if cluster.seed_is_member {
+    if history.faces_merged == 0 {
         return Ok(None);
     }
+    let merged_into: BTreeMap<usize, FaceId> = history
+        .modified
+        .iter()
+        .map(|&(before, after)| (before.index(), after))
+        .collect();
+    let mut absorbed_into: BTreeMap<usize, usize> = BTreeMap::new();
+    for after in merged_into.values() {
+        *absorbed_into.entry(after.index()).or_default() += 1;
+    }
+    let Some(&seed) = merged_into.get(&seed.index()) else {
+        return Ok(None);
+    };
+    // A merged face keeps the face it continues as its one source; the caps
+    // it absorbed are recorded apart.
+    let mut merged_inputs = Vec::with_capacity(inputs.len());
+    let mut absorbed = Vec::new();
+    for &(copy, source) in &inputs {
+        let Some(after) = merged_into.get(&copy) else {
+            return Ok(None);
+        };
+        if caps_on_copy.contains(&copy) && absorbed_into.get(&after.index()) > Some(&1) {
+            absorbed.push(source);
+        } else {
+            merged_inputs.push((after.index(), source));
+        }
+    }
+    merged_inputs.compact_sort_unstable();
+    // Every copy face has one source, as `translate` reads them.
+    if merged_inputs.windows(2).any(|pair| pair[0].0 == pair[1].0) || absorbed.is_empty() {
+        return Ok(None);
+    }
+    absorbed.compact_sort_unstable();
+    Ok(support_group_on(work, copied.solid, seed, merged_inputs, Some(absorbed))?.ok())
+}
+
+/// The face `faces`, a group the unify plan would merge into one face,
+/// continues when the rest are end caps of the recognized group: every face
+/// but one among `caps`, each cap on that face's plane up to the rounding
+/// of its construction ([`cap_on_plane`]). The merged face keeps that
+/// face's carrier. `None` for any other group.
+fn caps_and_continued_face(
+    topo: &Topology,
+    faces: &[FaceId],
+    caps: &BTreeSet<usize>,
+) -> Option<FaceId> {
+    let mut continued = faces.iter().filter(|face| !caps.contains(&face.index()));
+    let (Some(&continued), None) = (continued.next(), continued.next()) else {
+        return None;
+    };
+    let data = topo.face(continued).ok()?;
+    let FaceSurface::Plane { normal, d } = *data.surface() else {
+        return None;
+    };
+    let reversed = data.is_reversed();
+    (faces.len() >= 2
+        && faces
+            .iter()
+            .filter(|&&face| face != continued)
+            .all(|&cap| cap_on_plane(topo, cap, normal, d, reversed)))
+    .then_some(continued)
+}
+
+/// Whether the planar face `cap` lies on the plane `n · p = d` and faces
+/// the same way (`reversed`), up to the rounding the fillet engine makes
+/// building it: its carrier's normal within 16 ulps of `n`, and its
+/// carrier's offset, every vertex, every circle's centre and every NURBS
+/// control point within 16 ulps of the cap's coordinate scale of the
+/// plane, every circle's axis along `n` to 16 ulps. Merging such a cap
+/// moves no point of it further than that. Any other curve, or a
+/// non-positive NURBS weight, is not read.
+fn cap_on_plane(topo: &Topology, cap: FaceId, n: Vec3, d: f64, reversed: bool) -> bool {
+    const ULPS: f64 = 16.0 * f64::EPSILON;
+    let Ok(face) = topo.face(cap) else {
+        return false;
+    };
+    let FaceSurface::Plane {
+        normal: cap_n,
+        d: cap_d,
+    } = *face.surface()
+    else {
+        return false;
+    };
+    if face.is_reversed() != reversed || (cap_n - n).length() > ULPS {
+        return false;
+    }
+    let mut points = Vec::new();
+    let mut axes = Vec::new();
+    for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        let Ok(wire) = topo.wire(wire) else {
+            return false;
+        };
+        for oriented in wire.edges() {
+            let Ok(edge) = topo.edge(oriented.edge()) else {
+                return false;
+            };
+            for vertex in [edge.start(), edge.end()] {
+                let Ok(vertex) = topo.vertex(vertex) else {
+                    return false;
+                };
+                points.push(vertex.point());
+            }
+            match edge.curve() {
+                EdgeCurve::Line => {}
+                EdgeCurve::Circle(circle) => {
+                    points.push(circle.center());
+                    axes.push(circle.normal());
+                }
+                EdgeCurve::NurbsCurve(curve) => {
+                    if curve.weights().iter().any(|&weight| weight <= 0.0) {
+                        return false;
+                    }
+                    points.extend_from_slice(curve.control_points());
+                }
+                EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+                    return false;
+                }
+            }
+        }
+    }
+    let scale = points
+        .iter()
+        .flat_map(|p| [p.x().abs(), p.y().abs(), p.z().abs()])
+        .fold(d.abs().max(1.0), f64::max);
+    let bound = ULPS * scale;
+    (cap_d - d).abs() <= bound
+        && points
+            .iter()
+            .all(|p| (n.x().mul_add(p.x(), n.y().mul_add(p.y(), n.z() * p.z())) - d).abs() <= bound)
+        && axes.iter().all(|axis| axis.cross(n).length() <= ULPS)
+}
+
+/// Whether boundary face `cap` of `cluster` is an end cap its bands left,
+/// as the fillet engine builds one where a band runs into a plane: a planar
+/// face whose every edge is either a member's (the band's end section) or
+/// lies on a support the band rolls on (the trace of that support on the
+/// cap's plane: a line on a support plane or along a support cylinder's
+/// ruling, an arc of at most a half turn on a support plane or round a
+/// support cylinder), and whose every vertex ends a member's edge or is one
+/// of the group's predicted sharp vertices. A face the caller partitioned
+/// beside a band (a coplanar piece reaching past the round) is not one.
+/// Every distance is held to an absolute bound ([`within_linear`]), so moving
+/// the body does not change the answer.
+fn rounds_own_cap(topo: &Topology, cluster: &BlendCluster, cap: FaceId) -> bool {
+    let Ok(face) = topo.face(cap) else {
+        return false;
+    };
+    if !matches!(face.surface(), FaceSurface::Plane { .. }) {
+        return false;
+    }
+    let wires_of = |face: FaceId| {
+        topo.face(face)
+            .ok()
+            .map(|data| {
+                std::iter::once(data.outer_wire())
+                    .chain(data.inner_wires().iter().copied())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    let mut member_edges = BTreeSet::new();
+    for member in cluster.faces() {
+        for wire in wires_of(member) {
+            let Ok(wire) = topo.wire(wire) else {
+                return false;
+            };
+            member_edges.extend(wire.edges().iter().map(|oe| oe.edge().index()));
+        }
+    }
+    let mut supports = Vec::with_capacity(cluster.supports.len());
+    for &support in &cluster.supports {
+        let Ok(data) = topo.face(support) else {
+            return false;
+        };
+        supports.push(data.surface().clone());
+    }
+    // Ends of the band's own sections, and every other vertex.
+    let mut section_ends = BTreeSet::new();
+    let mut others = Vec::new();
+    for wire in wires_of(cap) {
+        let Ok(wire) = topo.wire(wire) else {
+            return false;
+        };
+        for oriented in wire.edges() {
+            let Ok(edge) = topo.edge(oriented.edge()) else {
+                return false;
+            };
+            let (Ok(start), Ok(end)) = (topo.vertex(edge.start()), topo.vertex(edge.end())) else {
+                return false;
+            };
+            let (a, b) = (start.point(), end.point());
+            if member_edges.contains(&oriented.edge().index()) {
+                section_ends.extend([edge.start().index(), edge.end().index()]);
+                continue;
+            }
+            others.extend([(edge.start().index(), a), (edge.end().index(), b)]);
+            let on_support = supports
+                .iter()
+                .any(|surface| edge_on_support(edge.curve(), a, b, surface));
+            let short = match edge.curve() {
+                EdgeCurve::Circle(_) => edge
+                    .strict_domain()
+                    .is_ok_and(|(t0, t1)| (t1 - t0).abs() <= std::f64::consts::PI),
+                EdgeCurve::Line
+                | EdgeCurve::NurbsCurve(_)
+                | EdgeCurve::Ellipse(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_) => true,
+            };
+            if !on_support || !short {
+                return false;
+            }
+        }
+    }
+    !section_ends.is_empty()
+        && others.iter().all(|&(index, point)| {
+            section_ends.contains(&index)
+                || cluster.sharp_vertices.iter().any(|sharp| {
+                    within_linear(
+                        (sharp.point - point).length(),
+                        &[magnitude(sharp.point), magnitude(point)],
+                    )
+                })
+        })
+}
+
+/// The largest coordinate magnitude of `p`.
+fn magnitude(p: Point3) -> f64 {
+    p.x().abs().max(p.y().abs()).max(p.z().abs())
+}
+
+/// Whether the computed `length` is within the model's linear tolerance,
+/// plus the rounding (16 ulps) of the largest of `magnitudes`, the
+/// coordinates it was computed from: an absolute bound, so a body decides the
+/// same wherever it stands.
+fn within_linear(length: f64, magnitudes: &[f64]) -> bool {
+    let scale = magnitudes.iter().copied().fold(0.0, f64::max);
+    length <= 16.0f64.mul_add(f64::EPSILON * scale, Tolerance::default().linear)
+}
+
+/// Whether the cap edge `curve` from `a` to `b` lies on `support`, every
+/// distance within [`within_linear`]: a line on a support plane or along a
+/// support cylinder's ruling, a circle on a support plane or round a support
+/// cylinder. A circle's tilt counts as the distance it moves its rim.
+fn edge_on_support(curve: &EdgeCurve, a: Point3, b: Point3, support: &FaceSurface) -> bool {
+    let ends = [magnitude(a), magnitude(b)];
+    match (curve, support) {
+        (EdgeCurve::Line, FaceSurface::Plane { normal, d }) => [a, b].iter().all(|&p| {
+            within_linear(
+                (normal.dot(Vec3::new(p.x(), p.y(), p.z())) - d).abs(),
+                &[magnitude(p), d.abs()],
+            )
+        }),
+        (EdgeCurve::Line, FaceSurface::Cylinder(cylinder)) => {
+            let axis = cylinder.axis();
+            let origin = magnitude(cylinder.origin());
+            let off = |p: Point3| {
+                let r = p - cylinder.origin();
+                (r - axis * r.dot(axis)).length()
+            };
+            within_linear((b - a).cross(axis).length(), &ends)
+                && [a, b].iter().all(|&p| {
+                    within_linear(
+                        (off(p) - cylinder.radius()).abs(),
+                        &[magnitude(p), origin, cylinder.radius()],
+                    )
+                })
+        }
+        (EdgeCurve::Circle(circle), FaceSurface::Plane { normal, d }) => {
+            let c = circle.center();
+            within_linear(
+                circle.normal().cross(*normal).length() * circle.radius(),
+                &[circle.radius()],
+            ) && within_linear(
+                (normal.dot(Vec3::new(c.x(), c.y(), c.z())) - d).abs(),
+                &[magnitude(c), d.abs()],
+            )
+        }
+        (EdgeCurve::Circle(circle), FaceSurface::Cylinder(cylinder)) => {
+            let r = circle.center() - cylinder.origin();
+            let centres = [magnitude(circle.center()), magnitude(cylinder.origin())];
+            within_linear(
+                circle.normal().cross(cylinder.axis()).length() * circle.radius(),
+                &[circle.radius()],
+            ) && within_linear(r.cross(cylinder.axis()).length(), &centres)
+                && within_linear(
+                    (circle.radius() - cylinder.radius()).abs(),
+                    &[circle.radius(), cylinder.radius()],
+                )
+        }
+        (
+            EdgeCurve::Line
+            | EdgeCurve::Circle(_)
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_),
+            FaceSurface::Plane { .. }
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Nurbs(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_),
+        ) => false,
+    }
+}
+
+/// Why [`support_group_on`] found no group to edit.
+enum Declined {
+    /// The edited face is a member of the group.
+    SeedIsMember,
+    /// No group is recognized on the edited face.
+    Unrecognized,
+    /// The group does not remove to sharp. `caps` are its end caps (the
+    /// caller's face indices), empty when it was recognized on a lifted
+    /// cap or a boundary face is not a cap its bands left
+    /// ([`rounds_own_cap`]).
+    NotRemovable { caps: Vec<usize> },
+}
+
+/// The group the face `seed` of `solid` on the private `work` carries,
+/// removed to sharp there. `absorbed` is `Some` on a copy whose end caps
+/// were merged ([`support_group_merging`]).
+fn support_group_on(
+    mut work: Topology,
+    solid: SolidId,
+    seed: FaceId,
+    inputs: Vec<(usize, usize)>,
+    absorbed: Option<Vec<usize>>,
+) -> Result<Result<(SharpGroup, FaceId), Declined>, OperationsError> {
+    let Some((solid, lifted_seed, cluster, lift)) = recognize_on_copy(&mut work, solid, seed)?
+    else {
+        return Ok(Err(Declined::Unrecognized));
+    };
+    if cluster.seed_is_member {
+        return Ok(Err(Declined::SeedIsMember));
+    }
+    // Caps are named only when every boundary face is one the bands left
+    // themselves; a face the caller partitioned beside them names none.
+    let caps_named = lift.is_none()
+        && cluster
+            .boundary_faces
+            .iter()
+            .all(|&cap| rounds_own_cap(&work, &cluster, cap));
     // A group that cannot be removed to sharp is not this route's to
     // answer: the caller keeps its own refusal.
     let Ok(restoration) =
         remove_freshly_recognized_cluster(&mut work, solid, &cluster, RestoredArcs::Predicted)
     else {
-        return Ok(None);
+        let caps = if caps_named {
+            cluster
+                .boundary_faces
+                .iter()
+                .filter_map(|cap| {
+                    inputs
+                        .binary_search_by_key(&cap.index(), |&(copy, _)| copy)
+                        .ok()
+                        .map(|at| inputs[at].1)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        return Ok(Err(Declined::NotRemovable { caps }));
     };
     let group = SharpGroup {
         work,
@@ -366,9 +785,11 @@ pub(super) fn support_group(
         restoration,
         lift,
         recognized: (solid, lifted_seed),
+        merged: absorbed.is_some(),
+        absorbed: absorbed.unwrap_or_default(),
     };
     let wall = group.seed_on(&group.restoration)?;
-    Ok(Some((group, wall)))
+    Ok(Ok((group, wall)))
 }
 
 /// Re-fillet `group` on `work` (its arena, or a clone of it) with band
@@ -560,8 +981,10 @@ pub fn resize_band_through_group(
 /// exactly, and re-fillet the group at its recorded radii.
 ///
 /// Returns `Ok(None)` when no blend group is recognized on `face`, when
-/// `face` is itself a blend, or when the group cannot be removed to its
-/// sharp parent (the caller keeps its own refusal).
+/// `face` is itself a blend, when the group cannot be removed to its
+/// sharp parent, or when the group is found only after merging the copy's
+/// coplanar faces (`support_group_merging`) and does not build (the
+/// caller keeps its own refusal).
 ///
 /// # Errors
 ///
@@ -574,13 +997,29 @@ pub fn resize_cylinder_through_group(
     face: FaceId,
     new_radius: f64,
 ) -> Result<Option<GroupEdit>, OperationsError> {
-    let Some((mut group, wall)) = support_group(topo, solid, face)? else {
+    let Some((mut group, wall)) = support_group_merging(topo, solid, face)? else {
         return Ok(None);
     };
+    let merged = group.merged;
     let work = std::mem::take(&mut group.work);
-    let (work, built) = build_cylinder(&group, work, wall, new_radius, Gate::current())?;
-    let before = source_cluster(topo, &group);
-    copy_out(topo, solid, &work, &group.inputs, &built, before.as_ref()).map(Some)
+    let edit = build_cylinder(&group, work, wall, new_radius, Gate::current()).and_then(
+        |(work, built)| {
+            let before = source_cluster(topo, &group);
+            copy_out(topo, solid, &work, &group.inputs, &built, before.as_ref())
+        },
+    );
+    match edit {
+        Ok(mut edit) => {
+            for &cap in &group.absorbed {
+                edit.evolution.add_deleted(cap);
+            }
+            Ok(Some(edit))
+        }
+        // A group found only on the merged copy answers only when it builds:
+        // otherwise the caller keeps the refusal it has without this route.
+        Err(_) if merged => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Move planar `faces` by `distance` through the blend group they support.
@@ -1029,7 +1468,7 @@ pub(super) fn source_cluster(topo: &Topology, group: &SharpGroup) -> Option<Blen
     if RECOGNIZE_IN_COPY_OUT.with(Cell::get) {
         return None;
     }
-    if group.lift.is_some() {
+    if group.lift.is_some() || group.merged {
         return None;
     }
     reindexed(&group.cluster, |face| {
@@ -1101,6 +1540,10 @@ mod source_cluster_tests;
 #[cfg(test)]
 #[path = "edit/identity_carry_tests.rs"]
 mod identity_carry_tests;
+
+#[cfg(test)]
+#[path = "edit/cap_merge_tests.rs"]
+mod cap_merge_tests;
 
 /// Copy `built` from `work` into `topo` (inside a transaction), translating
 /// its face evolution from copy indices to the caller's through `inputs`

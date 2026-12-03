@@ -1968,10 +1968,25 @@ impl From<crate::OperationsError> for UnifyTransactionError {
 /// # Errors
 ///
 /// Returns an error if topology lookups fail.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn unify_faces_with_history(
     topo: &mut Topology,
     solid: SolidId,
+) -> Result<FaceUnifyHistory, crate::OperationsError> {
+    unify_faces_with_history_where(topo, solid, |_, faces| faces.first().copied())
+}
+
+/// [`unify_faces_with_history`], merging only the planned groups `select`
+/// takes: it is shown each group's faces before anything is merged and
+/// names the group face whose carrier and orientation the merged face
+/// keeps, or `None` to leave the group as it stands.
+///
+/// # Errors
+///
+/// Returns an error if topology lookups fail.
+pub(crate) fn unify_faces_with_history_where(
+    topo: &mut Topology,
+    solid: SolidId,
+    select: impl Fn(&Topology, &[FaceId]) -> Option<FaceId>,
 ) -> Result<FaceUnifyHistory, crate::OperationsError> {
     // Only the revert rule reads the input verdict here, and only after a
     // merge, so the orientation probe (nearly all of a strict validation on
@@ -1987,7 +2002,21 @@ pub(crate) fn unify_faces_with_history(
             ..Default::default()
         },
     )?;
-    let plan = plan_unify(topo, solid)?;
+    let mut plan = plan_unify(topo, solid)?;
+    let faces = &plan.all_face_ids;
+    let mut group_faces = Vec::new();
+    plan.merge_groups.retain_mut(|group| {
+        group_faces.clear();
+        group_faces.extend(group.iter().map(|&at| faces[at]));
+        let Some(keep) = select(topo, &group_faces)
+            .and_then(|keep| group.iter().position(|&at| faces[at] == keep))
+        else {
+            return false;
+        };
+        // The merge takes its carrier from the group's first face.
+        group[..=keep].rotate_right(1);
+        true
+    });
     if plan.merge_groups.is_empty() {
         return Ok(plan.unchanged());
     }
@@ -2059,7 +2088,9 @@ struct UnifyPlan<V> {
     all_face_ids: Vec<FaceId>,
     edge_face_map: std::collections::BTreeMap<usize, V>,
     /// Positions in `all_face_ids`, each group sorted and the groups ordered
-    /// by their first position.
+    /// by their first position. The merged face takes the carrier of its
+    /// group's first face, so a caller choosing that carrier
+    /// ([`unify_faces_with_history_where`]) moves its face to the front.
     merge_groups: Vec<Vec<usize>>,
     /// Keep one shared ruling of a cylinder or cone group as the merged
     /// face's seam when dropping every shared edge would leave a full-turn

@@ -1443,3 +1443,223 @@ Follow-ups:
 - **Source-split faces.** A reading of which source faces a fresh part would
   have as one (pieces of one block side split only by the boss), so the
   rung could merge them.
+
+## Boss resizes through seam rounds that end in planar caps
+
+On main, 97 `boss_radius` gaps refused as `wall_boundary_curve` and 66 as
+`unsupported_neighbor`. Both refusals come from the partial boss-wall
+certificate (`move_faces/partial_cylinder.rs`), which reads only line and
+circle boundaries against planar neighbours. A refusal there goes on to the
+blend-group route (`blend_cluster::resize_cylinder_through_group`). For
+these cases that route returned `None`, so the certificate's refusal is
+what the caller saw.
+
+### Buckets
+
+The cases were bucketed by the curves bounding the boss wall and the face
+across each one. The table covers every case of the two classes on main,
+gaps and others:
+
+| Class | Wall boundary (curve on neighbour) | Cases | Body | With the fix |
+| --- | --- | ---: | --- | --- |
+| `wall_boundary_curve` | degree-1 NURBS line on a cylinder | 96 | a round on a boss seam (its walked contact) | 47 pass, 6 refuse as `wall_meets_face`, 43 unchanged |
+| `wall_boundary_curve` | ellipse on a plane | 18 | a chamfer on a block top edge the boss crosses | unchanged |
+| `wall_boundary_curve` | ellipse on a plane and NURBS on a cylinder | 6 | both of the above | unchanged |
+| `unsupported_neighbor` | circle on a cone | 60 | a chamfer on the boss's foot ring (a concave, filling bevel) | unchanged |
+| `unsupported_neighbor` | circle on a torus and NURBS on a cylinder | 6 | a round on the foot ring, seams rounded | unchanged |
+| `unsupported_neighbor` | circle on a cone and NURBS on a cylinder | 6 | a chamfered foot ring, seams rounded | 6 pass |
+
+The first bucket is the largest. The group route recognized its seam
+rounds but could not remove them to sharp.
+
+### Root causes
+
+- **End caps.** Where a boss seam round runs into the block top or bottom,
+  the fillet engine leaves the band's end as a small face of its own,
+  coplanar with the face the band continues. Removal reads that cap as a
+  retained face that the band's sharp vertex does not lie on, so the group
+  has no sharp parent. The cylinder group route now tries again once on a
+  copy where those caps, and only those, are merged into the faces they
+  continue (`heal::unify_faces_with_history_where`). The retry runs only
+  when the plain copy recognizes the group but cannot remove it for its
+  caps, and a group found only on the merged copy answers only when it
+  builds: otherwise the route declines and the caller keeps the refusal it
+  had on main. A body the plain copy answers is answered as before.
+  - Only a merge group made of the removal's caps and exactly one other
+    face is merged. That face must be a plane, and each cap must lie on it:
+    the same plane and orientation, and every vertex, circle centre and
+    NURBS control point of its wires on the plane, to within 16 ulps of the
+    coordinates' magnitude. The bound covers rounding, since the fillet engine
+    writes a cap's carrier up to rounding of the face's (a normal component
+    of 3.7e-16, a signed zero), and nothing else. No other face of the body
+    is merged: the general merge's tolerance would fold faces a few
+    micrometres off a plane into it (the review of #2132 flattened a 5e-5
+    pyramid that way).
+  - Caps are the faces the bands left, read from what the fillet engine
+    builds (`rounds_own_cap`): a planar face bounded only by a band's end
+    section and by traces of the band's own supports on its plane (a line
+    or a half-turn arc on a support plane or cylinder), whose other
+    vertices are the group's predicted sharp vertices. When any face
+    bounding the group is not one, no cap is named and the route keeps
+    main's refusal; a coplanar partition the caller made beside a round is
+    never merged. Every distance in that reading is held to the model's
+    linear tolerance plus 16 ulps of the coordinates it was computed from,
+    an absolute bound, so a body decides the same wherever it stands (a
+    tilted circle counts as the distance its tilt moves its rim).
+  - The merged face keeps the continued face's own plane, whatever the
+    shell order: the merge takes its carrier from the face the caps
+    continue, so a cap's rounding error never becomes the support plane.
+  - Face history keeps one source per face: the face a cap continues is
+    the image of that face alone, and the caps are recorded deleted, so
+    edges between unchanged faces keep their persistent references.
+  - Reuse of the source's recognized cluster (`source_cluster`) is off for
+    merged copies, whose faces are not images of the caller's.
+  - The face-move and prepared routes keep the plain copy.
+- **Reversed contacts.** Removal oriented a sharp edge rebuilt from a walked
+  contact by the contact curve's parameter direction alone. A contact whose
+  trim descends (the walker's contacts on one side of a band) gave a sharp
+  edge that ran backwards. The tangent now follows the edge from its start
+  to its end.
+
+The ellipse buckets need the partial-wall certificate to read an oblique
+planar neighbour. The witness rung cannot check those cases, because its
+boolean witness keeps the block corner unbevelled where the rebuild and the
+twin both bevel it. The foot-ring chamfer is a concave (filling) chamfer,
+which blend recognition does not read as a group. Both buckets are
+unchanged.
+
+### Results
+
+Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`
+profile, 16 local workers, on main at `32d42950`. Both columns are fresh
+runs; the baseline is regenerated from the second.
+
+| Verdict | Main | With the fix |
+| --- | ---: | ---: |
+| `pass` | 2,915 | 2,968 |
+| `gap` | 1,362 | 1,309 |
+| `mislabelled_limit` | 0 | 0 |
+| `limit` | 370 | 370 |
+| `wrong` | 0 | 0 |
+| `inconclusive` | 267 | 267 |
+| `skipped` | 1,086 | 1,086 |
+
+53 `boss_radius` cases move from `gap` to `pass`: every case of seeds 183,
+191, 205, 568, 584, 598, 741, 926 and 980 but one. No case that passes on
+main regresses.
+
+Rebased onto main at `0b607588` (after #2133), a fresh run on the rebased
+head passes 3,096 cases against main's 3,043, with `wrong` 0. The passing
+set is main's plus the same 53 cases, and none is lost. The class changes
+are the four in the table below. The committed baseline is regenerated from
+that run.
+
+| Class (`boss_radius`, `gap`) | Main | With the fix |
+| --- | ---: | ---: |
+| `unsupported` `wall_boundary_curve` | 97 | 44 |
+| `unsupported` `unsupported_neighbor` | 66 | 60 |
+| `unproven` `wall_meets_face` | 33 | 36 |
+| `unsupported` `wall_meets_face` | 11 | 14 |
+
+The two `wall_meets_face` rises are the six cases of seed 757. Its seam
+rounds now remove to sharp on the plain copy (their contacts descend), and
+the sharp resize's own partial-wall certificate refuses there (a
+nonplanar nonadjacent face, a sweep that may contact a source edge). That is the group route's existing typed refusal in place of the
+certificate's. No other class changes.
+
+Latency (edit under test). The machine was shared, so the two binaries
+ran at the same time, 8 workers each, and saw the same load. Their verdicts
+match the 16-worker runs case for case.
+
+| Cases | Main median | With the fix median |
+| --- | ---: | ---: |
+| passing in both (2,915) | 84.8 ms | 84.4 ms |
+| `boss_radius` refused in both (490) | 32.8 ms | 35.3 ms |
+| newly passing (53) | refused | 149 ms (max 468 ms) |
+| every decided case (4,596) | 38.2 ms | 43.5 ms |
+
+The refusals pay for the merged retry where a group is recognized but does
+not remove (2.5 ms at the median). The median over every decided case
+moves mostly because the 53 cases that now build are no longer quick
+refusals. `move_face` and `blend_radius`, which this change does not touch,
+are within noise (8.6 and 41.6 ms against 7.9 and 41.8 ms).
+
+### Tests
+
+`crates/operations/tests/regress_boss_seam_round_caps.rs` covers three
+generator bodies with rounded boss seams: seed 568, whose boss sits level
+with the block top; seed 205, whose boss is tall; and seed 741, whose boss
+stands on a block corner. Each is shrunk and grown through
+`resize_cylindrical_face`, and each result is checked against the part
+built fresh at the new radius:
+
+- validation, a closed manifold mesh, and the face census by surface type;
+- volume to 1e-9;
+- every vertex of each body on a face of the other.
+
+The other cases in the file:
+
+- **Refusal.** A resize whose rounds do not build on the merged copy
+  (seed 205 grown to r6.75) is declined by the route, so the resize keeps
+  main's `wall_boundary_curve` refusal, with the source's arena
+  serialization unchanged byte for byte.
+- **History.** The merged route reports the history of every source face.
+  The boss and every cluster face are each modified into exactly one face,
+  the caps are deleted, no result face has two sources, and every
+  horizontal planar face stays at its level.
+- **A shallow pyramid on another face** (review of #2132). A 22 × 10
+  pyramid whose apex stands 5e-5 off the far side keeps its apex: the
+  resize matches the part built fresh with it, or refuses with the source
+  unchanged.
+- **A persistent reference to an untouched edge** (review of #2132). An
+  edge of the block bottom and its far side, recorded by a journaled face
+  move, still resolves to the same edge after a journaled resize through
+  the merged route. On the first version of this change it was unresolved,
+  because the bottom was the image of two faces.
+- **A coplanar partition beside a round** (re-check of #2132). The bottom
+  cap's straight edge rerouted through a vertex at `(38, 40, 0)`: the
+  journaled resize keeps both faces of the partition and references to
+  them resolve, or it refuses with the source unchanged (it refuses, with
+  main's `wall_boundary_curve`). On the second version of this change the
+  partition was merged away and a reference to it was left dangling.
+- **A partition a hair off its support, far from the origin** (second
+  re-check of #2132). The same straight edge rerouted through
+  `(33.037128874149275, 35.003, 0)`, 0.003 off the block side, and the
+  cap's boss-foot arc replaced by the arc through the same ends whose
+  centre is 0.0007 off the boss axis along the chord's bisector (trimmed
+  like the original), each at the origin and moved 1e4 and 1e5 along z.
+  Every variant refuses with the source unchanged, or keeps both faces with
+  their references resolving. On the third version of this change the cap
+  test's tolerance was the linear tolerance times the largest coordinate,
+  so the arc read as a cap 1e4 out and the detour 1e5 out, and the resize
+  deleted the partition and left its reference dangling.
+
+Unit tests in `blend_cluster/edit/cap_merge_tests.rs` run the merge filter
+on two fused boxes, whose top is several coplanar faces, with a pyramid
+5e-5 high over one side. The general merge flattens the pyramid. The
+filtered merge joins the top and leaves the pyramid. Pyramid faces named
+as caps of another are never merged, and a group with no cap stays as it
+stands. Caps whose carriers are a few roundings off the face they continue,
+and that come first in shell order, merge into a face on that face's plane
+bit for bit.
+
+The four resize tests fail on main. A unit test in
+`blend_cluster/remove/tests.rs` runs `sharp_forward` with an ascending and
+a descending contact; the descending one fails on main.
+
+### Follow-ups
+
+- **Ellipse buckets (24 cases, seeds 281, 283, 472 and 752 among them).**
+  The partial-wall certificate needs to read an oblique planar neighbour.
+  The moved ellipse's axial range must be covered at both radii, and its
+  end vertices slide along the lines where the chamfer plane meets the side
+  and top planes.
+- **Concave foot-ring chamfers (66 cases).** Recognize filling chamfers as
+  a removable group.
+- **Seam rounds still refused (49 cases, seeds 123, 326, 361, 469, 485,
+  748, 757, 834, and seed 205's r6.75 rung).** Removal fails on seeds 123
+  (a boss tangent to a block side) and 361. On seed 834 the merged copy
+  removes, but the sharp body fails validation with a self-intersecting
+  wire. The sharp resize's own certificate refuses on seeds 748 and 757.
+  Seed 469 is a side tangency. The rounds do not rebuild on seeds 326 and
+  485, or on seed 205 grown to r6.75.
