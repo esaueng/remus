@@ -1060,23 +1060,27 @@ the boss, lies on both. Four things went wrong on that plane, each fixed in
 - **Same-domain grouping** (`builder/same_domain.rs`). The grouping is
   transitive, so the one cutter cap coincident with both pinched faces put
   them in one group, and the second was dropped as a within-rank copy of
-  the first, leaving its region of the result open. Two same-rank planar
-  members are now both kept only when they are proven apart: exact line and
-  arc loops, a witness point of each clear of every loop and inside its own
-  material but outside the other face, and outlines that share no more than
-  a tolerance band. Anything unproven (a holed copy, a curved member, a
-  sampled edge) is dropped as before.
+  the first, leaving its region of the result open. A same-rank planar
+  member is now kept only when it is proven apart from the representative
+  and from every other kept member of its rank: exact line and arc loops, a
+  witness point of each clear of every loop and inside its own material but
+  outside the other face, and outlines that share no more than a tolerance
+  band, read on polygons that contain each face (arcs circumscribed where
+  the face lies inside them). Anything unproven (a holed copy, a curved
+  member, a sampled edge) is dropped as before.
 - **Coplanar sections** (`pave_filler/phase_ff_coplanar.rs`). The coplanar
   phase sections a circle edge of one face across the other by its chord
   clipped to the face's chord polygon. It did so even where the regular FF
   phase had already sectioned the exact arc over part of the edge (split
   at the face's boundary, so the pieces never matched the edge end to end),
   and where the arc passes by a corner its chord cuts. Both left the
-  splitter a lens of a chord and an arc that it cannot partition. A
-  same-circle section sharing any stretch of the arc now suppresses the
-  chord (intervals read in either direction, the wrap handled once), and so
-  does an arc proven, along the stretch the edge traverses, to stay outside
-  the target face; an unproven clearance keeps the chord.
+  splitter a lens of a chord and an arc that it cannot partition. The
+  chord is now skipped when same-circle sections cover the arc's whole
+  stretch inside the target face, read on its exact loop (the circle cut at
+  its crossings with the loop's lines and arcs, each piece classified), and
+  suppressed when the arc the edge traverses is proven outside that loop.
+  A loop with another curve, a tangency or an uncovered stretch is no
+  proof, and the chord is sectioned as before.
 - **Outer-wire orientation** (`builder/fill_images_faces.rs`). The winding
   of a planar wire was read from chord samples of its arcs. The crescent
   between the boss rim (four edges) and the cutter rim (one edge) is
@@ -1100,8 +1104,11 @@ A review of the first cut (Sol 6.2, high) found four places where these
 shortcuts were taken without proof: holed copies both kept, a mixed circle
 and spline wire reversed, a descending arc matched to a disjoint section,
 and a major arc taken as clear of a corner its traversed stretch crosses.
-Each is now gated on a proof, with a unit test of its repro; the generator
-counts below did not change. A planar sample can still fall outside a very
+Its re-check found four more: clearance read on the target's chord
+polygon, a section anywhere on the edge skipping the whole edge, overlap
+read on inscribed outlines, and copies kept when neither is the rank's
+representative. Each is now exact or abstains, with a unit test of its
+repro; the generator counts below did not change. A planar sample can still fall outside a very
 thin crescent (`builder/mod.rs`); main does the same, and it is recorded on
 esaueng/remus#2072.
 

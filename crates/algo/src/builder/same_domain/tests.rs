@@ -1719,3 +1719,160 @@ fn same_rank_members_apart_along_an_edge_are_kept_and_copies_are_not() {
         }
     }
 }
+
+/// A planar disc face of radius 1 about `(cx, 0)`, its whole outer wire one
+/// closed circle edge seamed at angle `seam`.
+fn unit_disc_sub_face(topo: &mut Topology, cx: f64, seam: f64, rank: Rank) -> SubFace {
+    use remus_math::curves::Circle3D;
+    use remus_topology::edge::{Edge, EdgeCurve};
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::{OrientedEdge, Wire};
+    let circle = Circle3D::new_with_ref(
+        Point3::new(cx, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        1.0,
+        Vec3::new(seam.cos(), seam.sin(), 0.0),
+    )
+    .unwrap();
+    let v = topo.add_vertex(Vertex::new(circle.evaluate(0.0), 1e-7));
+    let mut edge = Edge::new(v, v, EdgeCurve::Circle(circle));
+    edge.set_trim(Some((0.0, std::f64::consts::TAU)));
+    let edge = topo.add_edge(edge);
+    let wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], true).unwrap());
+    let face_id = make_face_from_wire(topo, wire).unwrap();
+    SubFace {
+        face_id,
+        source_face: face_id,
+        classification: FaceClass::Unknown,
+        rank,
+        interior_point: Some(Point3::new(cx, 0.0, 0.0)),
+    }
+}
+
+/// Review of #2128: two unit discs 1.995 apart overlap by 0.005, but their
+/// 32-chord inscribed outlines, sampled half a chord out of step, do not;
+/// read on those outlines they were proven apart and both kept. The overlap
+/// bound is read on outlines that contain each face (circumscribed where
+/// the face lies inside its arc), so they are not proven apart, and one is
+/// dropped as before. Discs 2.01 apart are still proven apart.
+#[test]
+fn overlapping_discs_are_not_proven_apart_by_their_chords() {
+    use std::f64::consts::PI;
+    for (centre, apart) in [(1.995, false), (2.01, true)] {
+        let mut topo = Topology::new();
+        let faces = vec![
+            unit_disc_sub_face(&mut topo, 0.0, 0.0, Rank::A),
+            unit_disc_sub_face(&mut topo, centre, PI / 32.0, Rank::A),
+            rect_sub_face(
+                &mut topo,
+                -1.5,
+                4.5,
+                -1.5,
+                1.5,
+                Rank::B,
+                Point3::new(1.5, 1.25, 0.0),
+            ),
+        ];
+        let tol = Tolerance::new();
+        assert_eq!(
+            planar_faces_proven_apart(&topo, &faces, 0, 1, tol),
+            apart,
+            "centres {centre} apart: proven apart"
+        );
+        if !apart {
+            let result =
+                detect_same_domain(&topo, &GfaArena::new(), &faces, &DetHashMap::default(), tol);
+            assert!(
+                result
+                    .within_rank_dups
+                    .iter()
+                    .any(|d| (d.representative, d.duplicate) == (0, 1)),
+                "centres {centre} apart: the second disc is dropped, {:?}",
+                result
+                    .within_rank_dups
+                    .iter()
+                    .map(|d| (d.representative, d.duplicate))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+/// Review of #2128: a left tile and two copies of a right tile in one rank,
+/// all inside one face of the other. Each copy is proven apart from the
+/// left tile, the rank's representative, but not from the other copy, so
+/// only the first copy is kept; with the second copy's bottom edge split it
+/// pairs with the containing face on its own, and both copies were kept.
+#[test]
+fn copies_of_a_non_representative_tile_are_deduplicated() {
+    for split in [false, true] {
+        let mut topo = Topology::new();
+        let right_split = {
+            let mut pts = vec![Point3::new(1.0, 0.0, 0.0)];
+            if split {
+                pts.push(Point3::new(1.5, 0.0, 0.0));
+            }
+            pts.extend([
+                Point3::new(2.0, 0.0, 0.0),
+                Point3::new(2.0, 1.0, 0.0),
+                Point3::new(1.0, 1.0, 0.0),
+            ]);
+            let wire = make_polygon_wire(&mut topo, &pts, 1e-7).unwrap();
+            let face_id = make_face_from_wire(&mut topo, wire).unwrap();
+            SubFace {
+                face_id,
+                source_face: face_id,
+                classification: FaceClass::Unknown,
+                rank: Rank::A,
+                interior_point: Some(Point3::new(1.5, 0.5, 0.0)),
+            }
+        };
+        let faces = vec![
+            rect_sub_face(
+                &mut topo,
+                0.0,
+                1.0,
+                0.0,
+                1.0,
+                Rank::A,
+                Point3::new(0.5, 0.5, 0.0),
+            ),
+            rect_sub_face(
+                &mut topo,
+                1.0,
+                2.0,
+                0.0,
+                1.0,
+                Rank::A,
+                Point3::new(1.5, 0.5, 0.0),
+            ),
+            right_split,
+            rect_sub_face(
+                &mut topo,
+                0.0,
+                2.0,
+                0.0,
+                1.0,
+                Rank::B,
+                Point3::new(1.0, 0.5, 0.0),
+            ),
+        ];
+        let result = detect_same_domain(
+            &topo,
+            &GfaArena::new(),
+            &faces,
+            &DetHashMap::default(),
+            Tolerance::new(),
+        );
+        let dups: Vec<_> = result
+            .within_rank_dups
+            .iter()
+            .map(|d| (d.representative, d.duplicate))
+            .collect();
+        assert_eq!(
+            dups,
+            vec![(0, 2)],
+            "split {split}: the second copy is dropped"
+        );
+    }
+}

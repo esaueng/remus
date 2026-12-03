@@ -615,16 +615,45 @@ pub fn detect_same_domain_with_shells(
                 // The group may also contain additional same-rank members
                 // (rare — a 3+ member group spanning both ranks). Treat those
                 // as within-rank duplicates against the matching-rank repr.
+                //
+                // A member kept only because it is proven apart from the
+                // representative must be proven apart from every other kept
+                // member of its rank too (two copies of one tile, neither the
+                // representative, are each apart from it); one that is not is
+                // dropped as the representative's duplicate, as before. The
+                // members kept on the historic rule (not residue against the
+                // representative) are settled first, so the outcome does not
+                // depend on member order.
+                let rank_rep = |idx: usize| {
+                    if sub_faces[idx].rank == Rank::A {
+                        idx_a
+                    } else {
+                        idx_b
+                    }
+                };
+                let mut kept: Vec<usize> = members
+                    .iter()
+                    .copied()
+                    .filter(|&idx| idx == idx_a || idx == idx_b || !is_residue(idx, rank_rep(idx)))
+                    .collect();
                 for &idx in members {
                     if idx == idx_a || idx == idx_b {
                         continue;
                     }
-                    let rep = if sub_faces[idx].rank == Rank::A {
-                        idx_a
-                    } else {
-                        idx_b
-                    };
-                    if !is_residue(idx, rep) || !same_rank_copy(idx, rep) {
+                    let rep = rank_rep(idx);
+                    let keep = !is_residue(idx, rep)
+                        || (!same_rank_copy(idx, rep)
+                            && kept.iter().all(|&other| {
+                                other == idx
+                                    || other == rep
+                                    || sub_faces[other].rank != sub_faces[idx].rank
+                                    || !is_residue(idx, other)
+                                    || !same_rank_copy(idx, other)
+                            }));
+                    if keep {
+                        if !kept.contains(&idx) {
+                            kept.push(idx);
+                        }
                         // Complementary pieces are not duplicates, but each
                         // proven cross-rank overlap still needs SD selection.
                         let (a, b) = if sub_faces[idx].rank == Rank::A {
@@ -1549,6 +1578,12 @@ fn planar_faces_proven_apart(
     if !(apart(w_i, &loops_i, &loops_j) && apart(w_j, &loops_j, &loops_i)) {
         return false;
     }
+    let (Some(hull_i), Some(hull_j)) = (
+        outline_superset(&loops_i[0], eps),
+        outline_superset(&loops_j[0], eps),
+    ) else {
+        return false;
+    };
     let perimeter = |poly: &[Point2]| -> f64 {
         poly.iter()
             .zip(poly.iter().cycle().skip(1))
@@ -1556,14 +1591,143 @@ fn planar_faces_proven_apart(
             .sum()
     };
     let overlap = remus_math::polygon_boolean::polygon_boolean(
-        &poly_i,
-        &poly_j,
+        &hull_i,
+        &hull_j,
         remus_math::polygon_boolean::BooleanOp::Intersection,
         tol.linear,
     )
     .area()
     .abs();
-    overlap <= eps * (perimeter(&poly_i) + perimeter(&poly_j))
+    overlap <= eps * (perimeter(&hull_i) + perimeter(&hull_j))
+}
+
+/// Angular pieces per half turn of an arc in [`outline_superset`].
+const SUPERSET_PIECES_PER_HALF_TURN: f64 = 16.0;
+
+/// A polygon containing the region an exact outer loop bounds: segments as
+/// they are, and each arc replaced by a path on its far side from the
+/// region, circumscribed (tangent lines at the piece ends) where the region
+/// lies inside the arc's circle and inscribed (its chords) where it lies
+/// outside. The side is read from the loop's exact signed area (chords plus
+/// circular segments) and each arc's sense. `None` when that area is within
+/// `eps` of the perimeter of nothing (a degenerate loop).
+///
+/// The chord polygon is inscribed in a convex arc, so two faces whose arcs
+/// overlap by less than the sagitta read as apart on it; this one can only
+/// overstate the region, so an overlap bound read on it holds for the
+/// faces.
+fn outline_superset(
+    edges: &[super::classify_2d::PlanarLoopEdge],
+    eps: f64,
+) -> Option<Vec<remus_math::vec::Point2>> {
+    use super::classify_2d::PlanarLoopEdge;
+    use remus_math::vec::Point2;
+    use std::f64::consts::{PI, TAU};
+    let cross = |a: Point2, b: Point2| a.x().mul_add(b.y(), -(a.y() * b.x()));
+    let angle = |center: Point2, p: Point2| (p.y() - center.y()).atan2(p.x() - center.x());
+    // (sense, sweep) of an arc from its start through its midpoint.
+    let arc_turn = |center: Point2, start: Point2, mid: Point2| {
+        let half = (angle(center, mid) - angle(center, start) + PI).rem_euclid(TAU) - PI;
+        (half.signum(), 2.0 * half.abs())
+    };
+    let mut area = 0.0;
+    let mut length = 0.0;
+    for &edge in edges {
+        match edge {
+            PlanarLoopEdge::Segment(a, b) => {
+                area += 0.5 * cross(a, b);
+                length += (b - a).length();
+            }
+            PlanarLoopEdge::Arc {
+                center,
+                radius,
+                start,
+                mid,
+                end,
+            } => {
+                let (sense, sweep) = arc_turn(center, start, mid);
+                area +=
+                    0.5 * cross(start, end) + sense * 0.5 * radius * radius * (sweep - sweep.sin());
+                length += radius * sweep;
+            }
+            PlanarLoopEdge::Circle { radius, .. } => {
+                // A closed circle is a loop of its own: a disc.
+                area += PI * radius * radius;
+                length += TAU * radius;
+            }
+        }
+    }
+    if !area.is_finite() || area.abs() <= eps * length {
+        return None;
+    }
+    let loop_sense = area.signum();
+    let mut polygon = Vec::new();
+    let arc_path = |polygon: &mut Vec<Point2>,
+                    center: Point2,
+                    radius: f64,
+                    from: f64,
+                    sense: f64,
+                    sweep: f64,
+                    convex: bool| {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let pieces = ((sweep / PI) * SUPERSET_PIECES_PER_HALF_TURN)
+            .ceil()
+            .max(2.0) as usize;
+        #[allow(clippy::cast_precision_loss)]
+        let step = sweep / pieces as f64;
+        let at = |phi: f64, r: f64| {
+            Point2::new(
+                r.mul_add(phi.cos(), center.x()),
+                r.mul_add(phi.sin(), center.y()),
+            )
+        };
+        if convex {
+            let reach = radius / (0.5 * step).cos();
+            for k in 0..pieces {
+                #[allow(clippy::cast_precision_loss)]
+                let phi = (sense * step).mul_add(k as f64 + 0.5, from);
+                polygon.push(at(phi, reach));
+            }
+        } else {
+            for k in 1..pieces {
+                #[allow(clippy::cast_precision_loss)]
+                let phi = (sense * step).mul_add(k as f64, from);
+                polygon.push(at(phi, radius));
+            }
+        }
+    };
+    for &edge in edges {
+        match edge {
+            PlanarLoopEdge::Segment(a, _) => polygon.push(a),
+            PlanarLoopEdge::Arc {
+                center,
+                radius,
+                start,
+                mid,
+                ..
+            } => {
+                let (sense, sweep) = arc_turn(center, start, mid);
+                polygon.push(start);
+                arc_path(
+                    &mut polygon,
+                    center,
+                    radius,
+                    angle(center, start),
+                    sense,
+                    sweep,
+                    sense * loop_sense > 0.0,
+                );
+            }
+            PlanarLoopEdge::Circle { center, radius, .. } => {
+                arc_path(&mut polygon, center, radius, 0.0, 1.0, TAU, true);
+            }
+        }
+    }
+    (polygon.len() >= 3
+        && polygon
+            .iter()
+            .all(|p| p.x().is_finite() && p.y().is_finite()))
+    .then_some(polygon)
 }
 
 /// Whether two projected face polygons share a genuine 2D region.
