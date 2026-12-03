@@ -1569,3 +1569,162 @@ fn chord_band_samples_follow_both_arcs_and_reject_an_off_edge_point() {
     uv.push(Point2::new(d + 0.001, -d));
     assert!(!contained(&uv));
 }
+
+/// A square frame face: an outer square of half-width 2 split `split` times
+/// per side, with a square hole of half-width 1, both about `(cx, cy)`, from
+/// its own source face and with no stored interior point.
+fn frame_sub_face(topo: &mut Topology, cx: f64, cy: f64, split: usize, rank: Rank) -> SubFace {
+    let square = |half: f64, split: usize, reverse: bool| {
+        let corners: [(f64, f64); 4] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+        let mut pts = Vec::new();
+        for k in 0..4 {
+            let (a, b) = (corners[k], corners[(k + 1) % 4]);
+            for s in 0..split {
+                #[allow(clippy::cast_precision_loss)]
+                let f = s as f64 / split as f64;
+                pts.push(Point3::new(
+                    half.mul_add((b.0 - a.0).mul_add(f, a.0), cx),
+                    half.mul_add((b.1 - a.1).mul_add(f, a.1), cy),
+                    0.0,
+                ));
+            }
+        }
+        if reverse {
+            pts.reverse();
+        }
+        pts
+    };
+    let outer = make_polygon_wire(topo, &square(2.0, split, false), 1e-7).unwrap();
+    let hole = make_polygon_wire(topo, &square(1.0, 1, true), 1e-7).unwrap();
+    let face_id = topo.add_face(remus_topology::face::Face::new(
+        outer,
+        vec![hole],
+        FaceSurface::Plane {
+            normal: Vec3::new(0.0, 0.0, 1.0),
+            d: 0.0,
+        },
+    ));
+    SubFace {
+        face_id,
+        source_face: face_id,
+        classification: FaceClass::Unknown,
+        rank,
+        interior_point: None,
+    }
+}
+
+/// Review of #2128: two copies of one holed frame from different source
+/// faces of one operand, grouped through a third coincident frame of the
+/// other, are copies, at the origin and 1e9 away and however the three
+/// outlines are split (frames split unlike the other operand's are not
+/// grouped across ranks at all, on main as here). The outer square's centre,
+/// the fallback sample, lies in the hole, so an overlap test read through it
+/// missed the copy and intersect kept both.
+#[test]
+fn holed_frame_copies_in_a_cross_rank_group_are_deduplicated() {
+    for offset in [0.0, 1e9] {
+        for (split_a, split_b) in [(1, 1), (2, 2), (3, 3)] {
+            let mut topo = Topology::new();
+            let faces = vec![
+                frame_sub_face(&mut topo, offset, offset, split_a, Rank::A),
+                frame_sub_face(&mut topo, offset, offset, split_b, Rank::B),
+                frame_sub_face(&mut topo, offset, offset, split_b, Rank::B),
+            ];
+            let result = detect_same_domain(
+                &topo,
+                &GfaArena::new(),
+                &faces,
+                &DetHashMap::default(),
+                Tolerance::new(),
+            );
+            let label = format!("offset {offset}, splits {split_a}/{split_b}");
+            assert_eq!(result.pairs.len(), 1, "{label}: one cross-rank pair");
+            assert_eq!(
+                result.within_rank_dups.len(),
+                1,
+                "{label}: the second copy is a duplicate"
+            );
+            let intersection = crate::bop::select_faces(
+                &faces,
+                crate::bop::BooleanOp::Intersect,
+                &result.pairs,
+                &result.within_rank_dups,
+            );
+            assert_eq!(intersection.len(), 1, "{label}: intersect keeps one frame");
+        }
+    }
+}
+
+/// A planar disc face of radius 1 about `(cx, 0)`, its whole outer wire one
+/// closed circle edge seamed at angle `seam`.
+fn unit_disc_sub_face(topo: &mut Topology, cx: f64, seam: f64, rank: Rank) -> SubFace {
+    use remus_math::curves::Circle3D;
+    use remus_topology::edge::{Edge, EdgeCurve};
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::{OrientedEdge, Wire};
+    let circle = Circle3D::new_with_ref(
+        Point3::new(cx, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        1.0,
+        Vec3::new(seam.cos(), seam.sin(), 0.0),
+    )
+    .unwrap();
+    let v = topo.add_vertex(Vertex::new(circle.evaluate(0.0), 1e-7));
+    let mut edge = Edge::new(v, v, EdgeCurve::Circle(circle));
+    edge.set_trim(Some((0.0, std::f64::consts::TAU)));
+    let edge = topo.add_edge(edge);
+    let wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], true).unwrap());
+    let face_id = make_face_from_wire(topo, wire).unwrap();
+    SubFace {
+        face_id,
+        source_face: face_id,
+        classification: FaceClass::Unknown,
+        rank,
+        interior_point: Some(Point3::new(cx, 0.0, 0.0)),
+    }
+}
+
+/// Review of #2128: two coplanar unit discs of one operand that overlap
+/// (centres 1.995 and 1.99995 apart), both inside one face of the other,
+/// are copies as far as the grouping can tell, and the second is dropped.
+/// Earlier cuts of #2128 kept both: once on 32-chord inscribed outlines that
+/// do not overlap, once on an overlap allowance scaled by the perimeters.
+#[test]
+fn overlapping_discs_in_a_cross_rank_group_are_deduplicated() {
+    use std::f64::consts::PI;
+    for centre in [1.995, 1.999_95] {
+        let mut topo = Topology::new();
+        let faces = vec![
+            unit_disc_sub_face(&mut topo, 0.0, 0.0, Rank::A),
+            unit_disc_sub_face(&mut topo, centre, PI / 32.0, Rank::A),
+            rect_sub_face(
+                &mut topo,
+                -1.5,
+                4.5,
+                -1.5,
+                1.5,
+                Rank::B,
+                Point3::new(1.5, 1.25, 0.0),
+            ),
+        ];
+        let result = detect_same_domain(
+            &topo,
+            &GfaArena::new(),
+            &faces,
+            &DetHashMap::default(),
+            Tolerance::new(),
+        );
+        assert!(
+            result
+                .within_rank_dups
+                .iter()
+                .any(|d| (d.representative, d.duplicate) == (0, 1)),
+            "centres {centre} apart: the second disc is dropped, {:?}",
+            result
+                .within_rank_dups
+                .iter()
+                .map(|d| (d.representative, d.duplicate))
+                .collect::<Vec<_>>()
+        );
+    }
+}
