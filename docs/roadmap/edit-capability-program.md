@@ -1403,8 +1403,8 @@ leaves the source's counts, faces and volume unchanged.
 ### Review fixes
 
 An independent review of the first version found four blocking defects,
-each with a reproducer. Each is now a regression test that fails on the
-first version:
+and its re-check a fifth, each with a reproducer. Each is now a regression
+test that fails on the version it was found on:
 
 | Defect | Fix | Test |
 | --- | --- | --- |
@@ -1412,9 +1412,10 @@ first version:
 | A candidate with a 0.2 corner cut was accepted: its edges lie on `∂E` and the slab's grid missed the cut face | points inside every face read; a witness must agree under `bodies_agree` | `a_candidate_with_a_corner_cut_is_declined` (unit) |
 | Unify merged an imprint on the opposite wall into the wall | merges limited to faces from one source face | `move_keeps_an_imprint_on_the_opposite_wall` |
 | A side leaning 9e-13 was extruded square over a 300 000 move (+1.05 mm³) | the lean times the slab's depth and extent must stay within a tenth of the tolerance | `move_beside_a_side_leaning_off_square_is_declined`, `a_side_leaning_off_square_is_declined` (unit) |
+| Re-check: a partition of the selection (seed 89 split at `y = 20`, the halves fused) lost its edge: the slab's prism has one cap | an edge between two selected faces declines; selected faces that share no edge leave none to keep | `move_keeps_a_partition_of_the_selected_faces` |
 
-With the fixes, the generator's verdicts are unchanged: 3,043 passes,
-wrong 0, the same classes and counts. The baseline regenerated from the
+With the fixes (and again after the re-check's), the generator's verdicts
+are unchanged: 3,043 passes, wrong 0, the same classes and counts. The baseline regenerated from the
 fresh run is identical to the one committed with the first version. Seven
 passing cases keep more faces than their twins (25 against 18): block-side
 pieces the boss split in the source, now joined across the slab. They were

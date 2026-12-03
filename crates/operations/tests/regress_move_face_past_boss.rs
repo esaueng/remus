@@ -456,3 +456,75 @@ fn move_beside_a_side_leaning_off_square_is_declined() {
     );
     assert_eq!(snapshot(&topo, body), before, "the source is unchanged");
 }
+
+/// Whether a face of `solid` on `x = level` has an edge along `y = 20`
+/// (both ends there).
+fn has_seam_at_y_20(topo: &Topology, solid: SolidId, level: f64) -> bool {
+    side_faces(topo, solid, 0, level).into_iter().any(|face| {
+        explorer::face_edges(topo, face)
+            .unwrap()
+            .into_iter()
+            .any(|edge| {
+                let data = topo.edge(edge).unwrap();
+                [data.start(), data.end()]
+                    .into_iter()
+                    .all(|vertex| (topo.vertex(vertex).unwrap().point().y() - 20.0).abs() < 1e-9)
+            })
+    })
+}
+
+/// Re-check of #2133: seed 89 split at `y = 20` and its halves fused without
+/// unifying, so the `x_max` side at 46 is three faces with an edge between
+/// two of them along `y = 20`. Moving all three keeps that partition: a
+/// 0.25 move (the topology-preserving rebuild) keeps the edge, and the 5.25
+/// move past the boss, whose slab would have one cap, either keeps it or
+/// refuses with the source unchanged.
+#[test]
+fn move_keeps_a_partition_of_the_selected_faces() {
+    let mut topo = Topology::new();
+    let body = block_with_boss(
+        &mut topo,
+        [-7.0, -3.0],
+        [53.0, 69.0, 26.0],
+        [42.0, 57.75],
+        8.25,
+        26.0,
+    );
+    let halves = remus_operations::split::split(
+        &mut topo,
+        body,
+        Point3::new(0.0, 20.0, 0.0),
+        remus_math::vec::Vec3::new(0.0, 1.0, 0.0),
+    )
+    .unwrap();
+    let body =
+        remus_operations::compound_ops::fuse_solids(&mut topo, &[halves.negative, halves.positive])
+            .unwrap();
+    let faces = side_faces(&topo, body, 0, 46.0);
+    assert_eq!(faces.len(), 3, "the side in three faces");
+    assert!(has_seam_at_y_20(&topo, body, 46.0), "the partition");
+
+    let mut control = topo.clone();
+    let moved = move_faces(&mut control, body, &faces, 0.25).unwrap();
+    assert!(
+        has_seam_at_y_20(&control, moved, 46.25),
+        "the rebuild keeps the partition"
+    );
+
+    let before = snapshot(&topo, body);
+    match move_faces(&mut topo, body, &faces, 5.25) {
+        Ok(moved) => assert!(
+            has_seam_at_y_20(&topo, moved, 51.25),
+            "the move keeps the partition"
+        ),
+        Err(error) => {
+            assert!(
+                error
+                    .to_string()
+                    .contains("support-surface intersection produced"),
+                "the rebuild's refusal stands: {error}"
+            );
+            assert_eq!(snapshot(&topo, body), before, "the source is unchanged");
+        }
+    }
+}

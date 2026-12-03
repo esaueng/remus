@@ -38,7 +38,10 @@
 //! too. A face across `F` that is anything else (a draft or chamfer leaning
 //! on the face, a bore, a round along the move, a side whose half-space
 //! cuts `F`, as an L-shaped face's has) has another reading, and the rung
-//! declines it.
+//! declines it. So does an edge between two selected faces: the faces are a
+//! partition of the moved plane the edit keeps, and `P` has one cap that
+//! would erase it. Selected faces that share no edge (a face the boss
+//! splits) leave no edge between them on the plane.
 //!
 //! **What the construction understands.** Before the boolean runs, every
 //! source face that meets the slab (decided from conservative face boxes) is
@@ -399,8 +402,14 @@ fn read_slab(
                 to_section(topo.vertex(data.end())?.point()),
             ]);
             for &neighbour in adjacency.faces_for_edge(edge) {
-                if selected.contains(&neighbour.index()) {
+                if neighbour == face {
                     continue;
+                }
+                // The slab's prism has one cap, so an edge between two
+                // selected faces (a partition of the moved plane) would not
+                // survive the fuse.
+                if selected.contains(&neighbour.index()) {
+                    return disagree("two selected faces share an edge the slab's cap would erase");
                 }
                 let data = topo.face(neighbour)?;
                 match data.surface() {
