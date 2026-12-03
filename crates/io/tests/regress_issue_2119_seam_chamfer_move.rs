@@ -30,18 +30,30 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use remus_algo::bop::BooleanOp;
 use remus_io::arena_io::{deserialize_solid, serialize_solid};
-use remus_math::vec::Vec3;
+use remus_math::mat::Mat4;
+use remus_math::vec::{Point3, Vec3};
 use remus_operations::OperationsError;
+use remus_operations::blend_ops::chamfer_with_evolution;
+use remus_operations::heal::unify_faces_checked;
+use remus_operations::journal_ops::{
+    begin_scoped, boolean_journaled, extrude_journaled, move_faces_journaled, record_face_evolution,
+};
 use remus_operations::measure::solid_volume;
-use remus_operations::multi_move::move_faces_multi;
+use remus_operations::multi_move::{move_faces_multi, move_faces_multi_journaled};
 use remus_operations::prepared_move::PreparedFaceMove;
+use remus_operations::primitives::make_cylinder;
 use remus_operations::push_pull::{
     AmbiguousRimResolution, MoveFacesOptions, move_faces, move_faces_with_options,
+    with_move_options,
 };
+use remus_operations::transform::transform_solid;
 use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
-use remus_topology::explorer::{solid_entity_counts, solid_faces};
+use remus_topology::builder::make_planar_face;
+use remus_topology::edge::{EdgeCurve, EdgeId};
+use remus_topology::explorer::{solid_edges, solid_entity_counts, solid_faces};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
@@ -285,4 +297,289 @@ fn seed_199_seam_chamfer_read_as_a_draft_is_re_limited() {
 #[test]
 fn seed_225_seam_chamfer_read_as_a_draft_is_re_limited() {
     re_limits_as_a_draft(&SEED_225);
+}
+
+/// The band's `y_max` cap with the block face on `z = level` facing
+/// `outward_z` (the band's end), and per-face distances.
+fn cap_and_end(
+    topo: &Topology,
+    solid: SolidId,
+    repro: &Repro,
+    outward_z: f64,
+    level: f64,
+    end_distance: f64,
+) -> (Vec<FaceId>, Vec<f64>) {
+    let mut faces = y_max(topo, solid, repro);
+    let mut distances = vec![repro.distance; faces.len()];
+    let ends = plane_faces(topo, solid, Vec3::new(0.0, 0.0, outward_z), level);
+    distances.extend(vec![end_distance; ends.len()]);
+    faces.extend(ends);
+    (faces, distances)
+}
+
+/// Review finding 1: a selection holding the band's end faces (the block
+/// top or bottom, which the band stands on) still meets the band. Before the
+/// fix the end face, moving too, hid the band, and every multi-face entry
+/// point built the band re-limited: the 0.5 wall setback came back 5.15.
+#[test]
+fn seed_199_selection_with_a_band_end_refuses() {
+    let repro = &SEED_199;
+    for (outward_z, level, end_distance) in [(1.0, 21.0, 0.1), (-1.0, 0.0, 0.1), (1.0, 21.0, -0.1)]
+    {
+        let (mut topo, solid) = load(repro);
+        let (faces, distances) = cap_and_end(&topo, solid, repro, outward_z, level, end_distance);
+        let label = format!("end z = {level} by {end_distance}");
+
+        let error = move_faces_multi(&mut topo, solid, &faces, &distances)
+            .map(|_| ())
+            .expect_err(&label);
+        assert_ambiguous_seam(&topo, &faces, &error);
+        assert_unchanged(&topo, solid, repro, &label);
+
+        let error = move_faces_multi_journaled(&mut topo, solid, &faces, &distances)
+            .map(|_| ())
+            .expect_err(&label);
+        assert_ambiguous_seam(&topo, &faces, &error);
+        assert_unchanged(&topo, solid, repro, &label);
+
+        let error = with_move_options(AS_CHAMFER, || {
+            move_faces_multi(&mut topo, solid, &faces, &distances).map(|_| ())
+        })
+        .expect_err(&label);
+        assert!(
+            matches!(&error, OperationsError::Unsupported { reason, .. }
+                if reason.contains("slide round the cylinder")),
+            "{label}: {error}"
+        );
+        assert_unchanged(&topo, solid, repro, &label);
+
+        // A drag whose weights are the distances.
+        let mut prepared =
+            PreparedFaceMove::prepare_multi(&topo, solid, &faces, &distances).unwrap();
+        for scale in [1.0, 0.5] {
+            let error = prepared
+                .move_faces(&mut topo, scale)
+                .map(|_| ())
+                .expect_err(&label);
+            assert_ambiguous_seam(&topo, &faces, &error);
+        }
+        assert_unchanged(&topo, solid, repro, &label);
+
+        // The single-distance entry points take the same selection, every
+        // face moved by one distance.
+        let error = move_faces(&mut topo, solid, &faces, repro.distance)
+            .map(|_| ())
+            .expect_err(&label);
+        assert_ambiguous_seam(&topo, &faces, &error);
+        let error = move_faces_journaled(&mut topo, solid, &faces, repro.distance)
+            .map(|_| ())
+            .expect_err(&label);
+        assert_ambiguous_seam(&topo, &faces, &error);
+        let mut prepared = PreparedFaceMove::prepare(&topo, solid, &faces).unwrap();
+        let error = prepared
+            .move_faces(&mut topo, repro.distance)
+            .map(|_| ())
+            .expect_err(&label);
+        assert_ambiguous_seam(&topo, &faces, &error);
+        assert_unchanged(&topo, solid, repro, &label);
+
+        // Read as a draft, the band is re-limited as the caller asked.
+        let moved = with_move_options(AS_DRAFT, || {
+            move_faces_multi(&mut topo, solid, &faces, &distances)
+        })
+        .unwrap_or_else(|error| panic!("{label} as a draft: {error}"));
+        assert!(validate_solid(&topo, moved).unwrap().is_valid());
+    }
+}
+
+/// The seed 860 part with its seams chamfered by an application under its
+/// own journal kind (`edge_break`), as `edit_blend_support_refusals` builds
+/// it: a 64 × 62 × 23 extruded block fused with an r8 boss at (3, 60).
+fn custom_kind_seam_chamfer() -> (Topology, SolidId) {
+    let mut topo = Topology::new();
+    let boss = make_cylinder(&mut topo, 8.0, 32.0).unwrap();
+    transform_solid(&mut topo, boss, &Mat4::translation(3.0, 60.0, 0.0)).unwrap();
+    let outline = [
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(64.0, 0.0, 0.0),
+        Point3::new(64.0, 62.0, 0.0),
+        Point3::new(0.0, 62.0, 0.0),
+    ];
+    let profile = make_planar_face(&mut topo, &outline, 1e-7).unwrap();
+    let block = extrude_journaled(&mut topo, profile, Vec3::new(0.0, 0.0, 1.0), 23.0)
+        .unwrap()
+        .solid;
+    let solid = boolean_journaled(&mut topo, BooleanOp::Fuse, block, boss)
+        .unwrap()
+        .solid;
+    let pending = begin_scoped(&mut topo, "edge_break", &[solid]).unwrap();
+    unify_faces_checked(&mut topo, solid).unwrap();
+    let seams: Vec<EdgeId> = solid_edges(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&edge| {
+            let data = topo.edge(edge).unwrap();
+            let a = topo.vertex(data.start()).unwrap().point();
+            let b = topo.vertex(data.end()).unwrap().point();
+            let radial = |x: f64, y: f64| (x - 3.0).hypot(y - 60.0);
+            matches!(data.curve(), EdgeCurve::Line)
+                && (a.x() - b.x()).abs() < 1e-9
+                && (a.y() - b.y()).abs() < 1e-9
+                && (radial(a.x(), a.y()) - 8.0).abs() < 1e-9
+                && (a.x().abs() < 1e-9 || (a.y() - 62.0).abs() < 1e-9)
+        })
+        .collect();
+    assert_eq!(seams.len(), 2, "seam edges");
+    let (chamfer, map) = chamfer_with_evolution(&mut topo, solid, &seams, 2.0, 2.0).unwrap();
+    record_face_evolution(&mut topo, pending, &map, &[chamfer.solid]).unwrap();
+    (topo, chamfer.solid)
+}
+
+/// Review finding 2: a chamfer recorded under a kind the kernel does not
+/// know is no evidence of a draft. Before the fix any recorded kind other
+/// than `chamfer` re-limited the band, and moving `y_max` in by 4 turned
+/// the 2.0 block-face setback into 7.90.
+#[test]
+fn a_seam_chamfer_under_a_custom_kind_is_ambiguous() {
+    let (mut topo, solid) = custom_kind_seam_chamfer();
+    let faces = plane_faces(&topo, solid, Vec3::new(0.0, 1.0, 0.0), 62.0);
+    let before = serialize_solid(&topo, solid).unwrap();
+
+    let error = move_faces_journaled(&mut topo, solid, &faces, -4.0)
+        .map(|_| ())
+        .expect_err("refuses");
+    let OperationsError::AmbiguousRimChamfer(band) = &error else {
+        panic!("expected an ambiguous band, got {error}");
+    };
+    assert!(faces.contains(&band.cap), "{error}");
+    assert!((band.cap_setback - 2.0).abs() < 1e-9, "{error}");
+    let error = move_faces(&mut topo, solid, &faces, -4.0)
+        .map(|_| ())
+        .expect_err("refuses");
+    assert!(
+        matches!(error, OperationsError::AmbiguousRimChamfer(_)),
+        "{error}"
+    );
+    let mut prepared = PreparedFaceMove::prepare(&topo, solid, &faces).unwrap();
+    let error = prepared
+        .move_faces(&mut topo, -4.0)
+        .map(|_| ())
+        .expect_err("refuses");
+    assert!(
+        matches!(error, OperationsError::AmbiguousRimChamfer(_)),
+        "{error}"
+    );
+    assert_eq!(serialize_solid(&topo, solid).unwrap(), before);
+
+    // The caller's reading decides, as for a band with no history.
+    let error = move_faces_with_options(&mut topo, solid, &faces, -4.0, AS_CHAMFER)
+        .map(|_| ())
+        .expect_err("refuses");
+    assert_unsupported_seam(&error);
+    let moved = move_faces_with_options(&mut topo, solid, &faces, -4.0, AS_DRAFT)
+        .unwrap()
+        .solid;
+    assert!(validate_solid(&topo, moved).unwrap().is_valid());
+}
+
+/// Review finding 3: a refusal allocates nothing in the caller's arena.
+/// Before the fix every refusal ran a probe move in the source arena, and
+/// each one left 42 vertex, 42 edge and 10 face slots retired behind it,
+/// which whole-session snapshots keep.
+#[test]
+fn seed_199_refusals_leave_the_arena_slots_alone() {
+    let repro = &SEED_199;
+    let (mut topo, solid) = load(repro);
+    let faces = y_max(&topo, solid, repro);
+    let slots = topo.allocated_slot_count();
+
+    for _ in 0..3 {
+        move_faces(&mut topo, solid, &faces, repro.distance)
+            .map(|_| ())
+            .expect_err("refuses");
+        move_faces_journaled(&mut topo, solid, &faces, repro.distance)
+            .map(|_| ())
+            .expect_err("refuses");
+    }
+    assert_eq!(topo.allocated_slot_count(), slots, "direct refusals");
+
+    let mut prepared = PreparedFaceMove::prepare(&topo, solid, &faces).unwrap();
+    for distance in [repro.distance, 0.5 * repro.distance, repro.distance] {
+        prepared
+            .move_faces(&mut topo, distance)
+            .map(|_| ())
+            .expect_err("refuses");
+    }
+    assert_eq!(topo.allocated_slot_count(), slots, "prepared refusals");
+
+    let x_min = plane_faces(&topo, solid, Vec3::new(-1.0, 0.0, 0.0), -repro.x_min);
+    let mut selection = faces.clone();
+    selection.extend(&x_min);
+    let mut distances = vec![repro.distance; faces.len()];
+    distances.extend(vec![-0.5; x_min.len()]);
+    move_faces_multi(&mut topo, solid, &selection, &distances)
+        .map(|_| ())
+        .expect_err("refuses");
+    let mut prepared =
+        PreparedFaceMove::prepare_multi(&topo, solid, &selection, &distances).unwrap();
+    prepared
+        .move_faces(&mut topo, 1.0)
+        .map(|_| ())
+        .expect_err("refuses");
+    assert_eq!(topo.allocated_slot_count(), slots, "multi refusals");
+    assert_unchanged(&topo, solid, repro, "slots");
+}
+
+/// Review finding 4: a limit the move proves with the band re-limited holds
+/// however the band is read, so it wins over the band's refusal on the
+/// multi-face path as on the single-face one. `y_max` moved in by 10
+/// crosses the hidden block corner under the boss.
+#[test]
+fn seed_199_a_proven_limit_wins_on_every_path() {
+    let repro = &SEED_199;
+    let (mut topo, solid) = load(repro);
+    let faces = y_max(&topo, solid, repro);
+    let assert_limit = |error: &OperationsError, label: &str| {
+        assert_eq!(error.refusal_kind().code(), "limit", "{label}: {error}");
+    };
+    let error = move_faces(&mut topo, solid, &faces, -10.0)
+        .map(|_| ())
+        .expect_err("refuses");
+    assert_limit(&error, "single");
+
+    let x_min = plane_faces(&topo, solid, Vec3::new(-1.0, 0.0, 0.0), -repro.x_min);
+    let mut selection = faces.clone();
+    selection.extend(&x_min);
+    let mut distances = vec![-10.0; faces.len()];
+    distances.extend(vec![0.1; x_min.len()]);
+    // Read as a draft, the band is no refusal: the move runs as it always
+    // did and refuses as a limit in the caller's arena. Read otherwise, the
+    // limit comes from the probe on a private copy, so the caller's arena
+    // keeps its slots.
+    for options in [MoveFacesOptions::new(), AS_CHAMFER, AS_DRAFT] {
+        let slots = topo.allocated_slot_count();
+        let error = with_move_options(options, || {
+            move_faces_multi(&mut topo, solid, &selection, &distances).map(|_| ())
+        })
+        .expect_err("refuses");
+        assert_limit(&error, &format!("multi {options:?}"));
+        let error = with_move_options(options, || {
+            move_faces_multi_journaled(&mut topo, solid, &selection, &distances).map(|_| ())
+        })
+        .expect_err("refuses");
+        assert_limit(&error, &format!("multi journaled {options:?}"));
+        let mut prepared = PreparedFaceMove::prepare_multi_with_options(
+            &topo, solid, &selection, &distances, options,
+        )
+        .unwrap();
+        let error = prepared
+            .move_faces(&mut topo, 1.0)
+            .map(|_| ())
+            .expect_err("refuses");
+        assert_limit(&error, &format!("prepared multi {options:?}"));
+        if options != AS_DRAFT {
+            assert_eq!(topo.allocated_slot_count(), slots, "{options:?}: slots");
+        }
+    }
+    assert_unchanged(&topo, solid, repro, "limit");
 }

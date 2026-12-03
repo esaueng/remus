@@ -15,19 +15,31 @@
 //! - the rim-band carry (`super::rim_chamfer`) needs a wall the move slides
 //!   along.
 //!
-//! So the move reads such a band like a rim band with no exact carry:
-//! - A band the journal traces to a `chamfer` refuses.
+//! So the move reads such a band like a rim band with no exact carry. Its
+//! history is read by the rule the blend-support refusals use
+//! ([`crate::push_pull::blend_support::history`]):
+//! - A band the journal traces to a blend (`chamfer`, `fillet`,
+//!   `resize_blend`) refuses.
 //! - A band the caller reads as a chamfer refuses too.
-//! - A band the journal traces to any other operation is re-limited, as it
-//!   always was.
-//! - A band without history refuses with
+//! - A band whose whole lineage is known construction (extrusion, revolve,
+//!   booleans, split) is a sketched facet, re-limited as it always was.
+//! - A band without history, or with a kind the kernel does not know (an
+//!   application's own entry), refuses with
 //!   [`crate::OperationsError::AmbiguousRimChamfer`] naming it, unless the
 //!   caller reads it as a draft; then it is re-limited.
 //! - A legacy replay keeps the recorded behavior.
 //!
-//! A single-face move that refuses as a proven limit with the band re-limited
-//! (a boss that detaches, a hidden block corner crossing the wall) returns
-//! that limit instead: it holds however the band is read.
+//! A move that refuses as a proven limit with the band re-limited (a boss
+//! that detaches, a hidden block corner crossing the wall) returns that
+//! limit instead, on the single-face and the multi-face path: it holds
+//! however the band is read. The limit is probed on a private copy of the
+//! arena ([`crate::push_pull::seam_limit_or`]), so a refusal allocates
+//! nothing in the caller's.
+//!
+//! Every selection is read, whatever else it holds: faces moving in the
+//! same edit (the band's own end faces, the block top or bottom it stands
+//! on, moved along their own normals) are read as ends of the band, never
+//! as a reason to skip it.
 //!
 //! # Criterion
 //!
@@ -38,7 +50,8 @@
 //!    side the move slides along, which it lengthens or shortens) nor square
 //!    to it. Every face it meets is one of three things:
 //!    - the selection;
-//!    - a wall the move slides along (the band's ends);
+//!    - a planar face moving in the same edit, or a wall the move slides
+//!      along (the band's ends);
 //!    - exactly one other face `W`, a cylinder whose axis `a` is square to
 //!      `n`.
 //!
@@ -54,8 +67,8 @@
 //! boss fused onto a block and one cutting a convex seam are re-limited
 //! alike.
 
-use super::rim_chamfer::journal_origin_kind;
 use crate::OperationsError;
+use crate::push_pull::blend_support::{History, history};
 use crate::push_pull::{AmbiguousRimBand, AmbiguousRimResolution};
 use remus_math::compact_sort::CompactSort;
 use remus_math::tolerance::Tolerance;
@@ -71,7 +84,7 @@ const ROUNDING_PER_UNIT: f64 = 1024.0 * f64::EPSILON;
 
 /// A seam band the move must not re-limit.
 #[derive(Debug, Clone, Copy)]
-pub(super) enum SeamBand {
+pub enum SeamBand {
     /// No history reads the band and the caller left the decision to the
     /// move.
     Ambiguous(AmbiguousRimBand),
@@ -88,8 +101,19 @@ pub(super) enum SeamBand {
 }
 
 impl SeamBand {
+    /// The refusal of a move by `operation` over this band.
+    pub fn to_error(self, operation: &'static str) -> OperationsError {
+        match self {
+            Self::Ambiguous(band) => OperationsError::AmbiguousRimChamfer(band),
+            Self::Chamfer { cap, face, wall } => OperationsError::Unsupported {
+                operation,
+                reason: Self::cannot_carry_reason(cap, face, wall),
+            },
+        }
+    }
+
     /// Why the move refuses on a band read as a chamfer.
-    pub(super) fn cannot_carry_reason(cap: FaceId, face: FaceId, wall: FaceId) -> String {
+    fn cannot_carry_reason(cap: FaceId, face: FaceId, wall: FaceId) -> String {
         format!(
             "chamfer face {} joins face {} to cylinder face {}, which lies across the \
              move: the chamfer would have to slide round the cylinder with the seam, and \
@@ -143,7 +167,9 @@ fn edge_ends(topo: &Topology, edge: EdgeId) -> Result<[Point3; 2], OperationsErr
 /// The first seam band (in face order) next to the cap `selected` (coplanar
 /// planar faces facing `direction`) that the move must refuse on, read by
 /// the ambiguous-rim resolution in force. `also_moving` faces move in the
-/// same edit; a band one of them bounds is not read here.
+/// same edit: planar ones bound the band as its ends, never hide it. `None`
+/// while [`crate::push_pull::seam_limit_or`] probes for a limit with every
+/// band re-limited.
 pub(super) fn seam_band(
     topo: &Topology,
     adjacency: &AdjacencyIndex,
@@ -152,7 +178,7 @@ pub(super) fn seam_band(
     also_moving: &[FaceId],
 ) -> Result<Option<SeamBand>, OperationsError> {
     let resolution = crate::push_pull::ambiguous_rim_resolution();
-    if resolution == AmbiguousRimResolution::LegacyReplay {
+    if resolution == AmbiguousRimResolution::LegacyReplay || crate::push_pull::seam_probe_active() {
         return Ok(None);
     }
     let mut ordered = selected.to_vec();
@@ -187,11 +213,11 @@ pub(super) fn seam_band(
             face,
             wall: found.wall,
         };
-        match journal_origin_kind(topo, face).as_deref() {
-            Some("chamfer") => return Ok(Some(chamfer)),
-            // Another operation made it: a facet the move re-limits.
-            Some(_) => {}
-            None => match resolution {
+        match history(topo, face) {
+            History::Blend => return Ok(Some(chamfer)),
+            // Known construction made it: a facet the move re-limits.
+            History::Shaped => {}
+            History::Unknown => match resolution {
                 AmbiguousRimResolution::Refuse => {
                     return Ok(Some(SeamBand::Ambiguous(AmbiguousRimBand {
                         cap: found.cap,
@@ -246,10 +272,16 @@ fn read_band(
                 cap_edges.push((edge, other));
                 continue;
             }
+            let surface = topo.face(other)?.surface();
             if moves_too(other) {
+                // A planar face moving too is an end of the band (the block
+                // top or bottom it stands on); the band still has to slide
+                // round the wall with the cap's seam.
+                if matches!(surface, FaceSurface::Plane { .. }) {
+                    continue;
+                }
                 return Ok(None);
             }
-            let surface = topo.face(other)?.surface();
             if !matches!(surface, FaceSurface::Nurbs(_))
                 && super::surface_translation_invariant(surface, direction)
             {

@@ -113,10 +113,30 @@ pub(crate) fn move_faces_multi_with_entity_evolution(
     if distances_valid(distances)
         && let Some(refusal) = crate::resize_blend::multi_move_rim_refusal(topo, solid, faces)?
     {
-        return Err(refusal.to_error());
+        return Err(rim_refusal_or_limit(
+            topo, solid, faces, distances, &refusal,
+        ));
     }
     let checks = MultiChecks::prepare(topo, solid, faces)?;
     multi_edit(topo, solid, faces, distances, checks.as_ref())
+}
+
+/// The error of a multi-face move refused on a rim band: the band's
+/// refusal, except that a seam band yields to a limit the move proves with
+/// every band re-limited ([`crate::push_pull::seam_limit_or`]).
+fn rim_refusal_or_limit(
+    topo: &Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    distances: &[f64],
+    refusal: &crate::resize_blend::MultiRimRefusal,
+) -> OperationsError {
+    if !refusal.is_seam() {
+        return refusal.to_error();
+    }
+    crate::push_pull::seam_limit_or(topo, refusal.to_error(), |scratch| {
+        move_faces_multi_with_entity_evolution(scratch, solid, faces, distances).map(|_| ())
+    })
 }
 
 /// Whether every distance is one the multi-face solver accepts (finite and
@@ -575,7 +595,9 @@ impl PreparedMultiMove {
         if let Some(refusal) = &self.rim_refusal
             && distances_valid(&distances)
         {
-            return Err(refusal.to_error());
+            return Err(rim_refusal_or_limit(
+                topo, solid, faces, &distances, refusal,
+            ));
         }
         multi_edit(topo, solid, faces, &distances, self.checks.as_ref())
     }
