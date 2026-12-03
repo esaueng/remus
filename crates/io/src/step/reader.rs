@@ -7747,10 +7747,14 @@ impl<'a> StepBuilder<'a> {
                 * UNTRIMMED_RECOVERY_FOOT_SEPARATION_FRACTION)
                 .max(separation)
                 .max(domain_start.abs().max(domain_end.abs()).max(1.0) * f64::EPSILON);
-            // Seeds inside the found foot's own neighbourhood are not
-            // refined at all; the rest reuse the anchor scan's refinements.
+            // Only seeds outside the found foot's own neighbourhood are
+            // swept; they reuse the anchor scan's refinements. The test is
+            // `>= keep_out`, not `!(< keep_out)`: a seed whose distance to
+            // the anchor is NaN (an infinite sample on a carrier whose knot
+            // width overflows) is not swept.
             for index in 0..seeds.len() {
-                if (seeds.seed(index) - anchor).abs() < keep_out {
+                let outside_keep_out = (seeds.seed(index) - anchor).abs() >= keep_out;
+                if !outside_keep_out {
                     continue;
                 }
                 let (refined, distance) = seeds.refined(index);

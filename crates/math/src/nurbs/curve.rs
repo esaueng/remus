@@ -1056,12 +1056,74 @@ mod weight_cache_tests {
         NurbsCurve::new(p, knots, control_points, weights).expect("valid curve")
     }
 
+    /// `derivatives` as it was before it shared `derivatives_into` with
+    /// `derivatives2`, verbatim, so the comparison below does not test the
+    /// shared body against itself.
+    #[allow(clippy::many_single_char_names)]
+    fn reference_derivatives(curve: &NurbsCurve, u: f64, d: usize) -> Vec<Vec3> {
+        let p = curve.degree;
+        let n = curve.control_points.len();
+        let u = u.clamp(curve.knots[p], curve.knots[n]);
+        let span = basis::find_span(n, p, u, &curve.knots);
+        let du = d.min(p);
+        let stride = p + 1;
+        let required = (du + 1) * stride;
+        let mut ders_bf_stack =
+            [0.0f64; (basis::MAX_STACK_OUTPUT + 1) * (basis::MAX_STACK_OUTPUT + 1)];
+        let mut ders_bf_heap;
+        let ders_bf: &mut [f64] = if required <= ders_bf_stack.len() {
+            &mut ders_bf_stack[..required]
+        } else {
+            ders_bf_heap = vec![0.0; required];
+            &mut ders_bf_heap
+        };
+        if du == 1 {
+            basis::ders_basis_funs_first_into(span, u, p, &curve.knots, ders_bf);
+        } else {
+            basis::ders_basis_funs_into(span, u, p, du, &curve.knots, ders_bf);
+        }
+        let mut first_order = [[0.0f64; 4]; 2];
+        let mut higher_orders;
+        let aw: &mut [[f64; 4]] = if d <= 1 {
+            &mut first_order[..=d]
+        } else {
+            higher_orders = vec![[0.0f64; 4]; d + 1];
+            &mut higher_orders
+        };
+        let weight_scale = curve.max_weight();
+        for (k, aw_k) in aw.iter_mut().enumerate().take(du + 1) {
+            for j in 0..=p {
+                let db = ders_bf[k * stride + j];
+                let idx = span - p + j;
+                let pt = &curve.control_points[idx];
+                let w = curve.weights[idx] / weight_scale;
+                aw_k[0] += db * pt.x() * w;
+                aw_k[1] += db * pt.y() * w;
+                aw_k[2] += db * pt.z() * w;
+                aw_k[3] += db * w;
+            }
+        }
+        let mut ck = vec![Vec3::new(0.0, 0.0, 0.0); d + 1];
+        for k in 0..=d {
+            let mut v = [aw[k][0], aw[k][1], aw[k][2]];
+            for i in 1..=k.min(du) {
+                let bin = binomial_f64(k, i);
+                v[0] -= bin * aw[i][3] * ck[k - i].x();
+                v[1] -= bin * aw[i][3] * ck[k - i].y();
+                v[2] -= bin * aw[i][3] * ck[k - i].z();
+            }
+            let w0 = aw[0][3];
+            ck[k] = Vec3::new(v[0] / w0, v[1] / w0, v[2] / w0);
+        }
+        ck
+    }
+
     #[test]
     fn second_order_derivatives_match_the_general_solve_bitwise() {
-        // `derivatives2` must equal `derivatives(u, 2)`, and both the first
-        // three entries of a third-order request (whose homogeneous table
-        // takes the heap path), for every degree including those past the
-        // basis routines' stack bound.
+        // `derivatives2` and `derivatives` at orders 0 through 4 must equal
+        // the pre-sharing implementation bit for bit, for every degree
+        // including those past the basis routines' stack bound, and on both
+        // sides of the homogeneous table's stack/heap boundary.
         for p in 1..=12 {
             for factor in [1.0, 1.0e-200, 3.0e150] {
                 let curve = rational_wave(p, factor);
@@ -1078,13 +1140,20 @@ mod weight_cache_tests {
                     3.0,
                     4.0,
                 ] {
-                    let fixed = curve.derivatives2(u);
-                    let general = curve.derivatives(u, 2);
-                    let third = curve.derivatives(u, 3);
-                    for k in 0..=2 {
-                        let bits = fixed[k].0.map(f64::to_bits);
-                        assert_eq!(bits, general[k].0.map(f64::to_bits), "p={p} u={u} k={k}");
-                        assert_eq!(bits, third[k].0.map(f64::to_bits), "p={p} u={u} k={k}");
+                    let bits = |values: &[Vec3]| -> Vec<[u64; 3]> {
+                        values.iter().map(|v| v.0.map(f64::to_bits)).collect()
+                    };
+                    assert_eq!(
+                        bits(&curve.derivatives2(u)),
+                        bits(&reference_derivatives(&curve, u, 2)),
+                        "p={p} u={u}"
+                    );
+                    for d in 0..=4 {
+                        assert_eq!(
+                            bits(&curve.derivatives(u, d)),
+                            bits(&reference_derivatives(&curve, u, d)),
+                            "p={p} u={u} d={d}"
+                        );
                     }
                 }
             }

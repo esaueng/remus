@@ -303,6 +303,33 @@ fn shared_sweep_recovery_matches_the_two_pass_form_bit_for_bit() {
 }
 
 #[test]
+fn an_infinite_coarse_sample_is_kept_out_of_the_uniqueness_sweep_as_before() {
+    // Finite knots whose width overflows: the last coarse sample rounds to
+    // +inf, so its distance to an infinite anchor is NaN. The two-pass form
+    // filtered seeds with `>= keep_out`, which drops a NaN distance; the
+    // shared sweep must drop it too, or it reports ambiguity instead of the
+    // two-pass outcome.
+    let lo = 3.0 * 2.0_f64.powi(970);
+    let curve = NurbsCurve::new(
+        1,
+        vec![lo, lo, f64::MAX, f64::MAX],
+        vec![Point3::new(1.0e160, 0.0, 0.0), Point3::new(0.0, 0.0, 0.0)],
+        vec![2.0, 2.0],
+    )
+    .unwrap();
+    let start = Point3::new(5.0e159, 0.0, 0.0);
+    let end = Point3::new(0.0, 0.0, 0.0);
+    let limits = ImportLimits::default();
+    for tolerance in [MAX_PROJECTED_NURBS_RECOVERY_TOLERANCE_MM, 1.0e-4] {
+        for (a, b) in [(start, end), (end, start)] {
+            let shared = StepBuilder::projected_nurbs_domain(7, &limits, &curve, a, b, tolerance);
+            let two_pass = two_pass_projected_nurbs_domain(7, &limits, &curve, a, b, tolerance);
+            assert_eq!(fingerprint(&shared), fingerprint(&two_pass));
+        }
+    }
+}
+
+#[test]
 fn recovery_refines_each_distinct_seed_at_most_once() {
     let limits = ImportLimits::default();
     let curve = wavy_cubic(200, 1.0);
