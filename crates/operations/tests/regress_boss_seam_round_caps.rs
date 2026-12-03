@@ -22,9 +22,9 @@
 //! Each edit is checked against its twin, the part built from scratch at the
 //! new radius and rounded the same way: strict validation, closed manifold
 //! meshes, the same face census, volumes within `1e-9`, and every B-rep
-//! vertex of each body on a face of the other. A resize the route still
-//! cannot build is a typed refusal that leaves the source byte for byte as
-//! it was.
+//! vertex of each body on a face of the other. A resize whose rounds do not
+//! build on the merged copy keeps the refusal it had without the route, and
+//! leaves the source byte for byte as it was.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -33,6 +33,7 @@ use std::collections::BTreeMap;
 use remus_io::arena_io::serialize_solid;
 use remus_math::mat::Mat4;
 use remus_math::vec::Point3;
+use remus_offset::{OffsetError, UnsupportedMoveCause};
 use remus_operations::OperationsError;
 use remus_operations::blend_cluster::{recognize_blend_cluster, resize_cylinder_through_group};
 use remus_operations::blend_ops::fillet_cascade;
@@ -278,22 +279,30 @@ fn a_corner_boss_whose_round_contacts_descend_resizes_through_its_rounds() {
 }
 
 /// Seed 205 grown to r6.75: the rounds do not build on the resized sharp
-/// part. The refusal is typed, and the source is untouched.
+/// part. A group found only on the merged copy answers only when it builds,
+/// so the route declines and the resize keeps the partial-wall certificate's
+/// own refusal, as without the route; the source is untouched.
 #[test]
-fn a_resize_whose_rounds_do_not_rebuild_is_refused_and_leaves_the_source() {
+fn a_resize_whose_rounds_do_not_rebuild_keeps_its_refusal_and_the_source() {
     let mut topo = Topology::new();
     let body = rounded(&mut topo, TALL);
     let boss = wall(&topo, body, TALL);
     let before = serialize_solid(&topo, body).unwrap();
+    assert!(matches!(
+        resize_cylinder_through_group(&mut topo, body, boss, 6.75),
+        Ok(None)
+    ));
+    assert_eq!(serialize_solid(&topo, body).unwrap(), before);
     let error = resize_cylindrical_face(&mut topo, body, boss, 6.75).unwrap_err();
     assert!(
-        matches!(error, OperationsError::BlendCluster(_)),
+        matches!(
+            error,
+            OperationsError::Offset(OffsetError::UnsupportedMoveFace {
+                cause: UnsupportedMoveCause::WallBoundaryCurve,
+                ..
+            })
+        ),
         "unexpected refusal: {error:?}"
-    );
-    assert_ne!(
-        error.refusal_kind(),
-        remus_operations::RefusalKind::Limit,
-        "{error:?}"
     );
     assert_eq!(serialize_solid(&topo, body).unwrap(), before);
 }

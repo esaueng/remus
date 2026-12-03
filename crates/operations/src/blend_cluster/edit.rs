@@ -351,7 +351,7 @@ pub(super) fn support_group(
     Ok(support_group_on(work, copied.solid, seed, inputs, false)?.ok())
 }
 
-/// [`support_group`], and when the group is not recognized or does not
+/// [`support_group`], and when the group is recognized but does not
 /// remove to sharp on the copy as it stands, once more on a copy whose
 /// coplanar and same-carrier faces are merged first
 /// ([`crate::heal::unify_faces`]).
@@ -377,8 +377,8 @@ pub(super) fn support_group_merging(
     };
     match support_group_on(work, copied.solid, seed, inputs, false)? {
         Ok(found) => return Ok(Some(found)),
-        Err(Declined::SeedIsMember) => return Ok(None),
-        Err(Declined::Unrecognized | Declined::NotRemovable) => {}
+        Err(Declined::SeedIsMember | Declined::Unrecognized) => return Ok(None),
+        Err(Declined::NotRemovable) => {}
     }
     let _span = crate::performance::span("blend_group.merged_copy");
     let (mut work, copied, inputs) = copy_in(topo, solid)?;
@@ -647,8 +647,10 @@ pub fn resize_band_through_group(
 /// exactly, and re-fillet the group at its recorded radii.
 ///
 /// Returns `Ok(None)` when no blend group is recognized on `face`, when
-/// `face` is itself a blend, or when the group cannot be removed to its
-/// sharp parent (the caller keeps its own refusal).
+/// `face` is itself a blend, when the group cannot be removed to its
+/// sharp parent, or when the group is found only after merging the copy's
+/// coplanar faces ([`support_group_merging`]) and does not build (the
+/// caller keeps its own refusal).
 ///
 /// # Errors
 ///
@@ -664,10 +666,21 @@ pub fn resize_cylinder_through_group(
     let Some((mut group, wall)) = support_group_merging(topo, solid, face)? else {
         return Ok(None);
     };
+    let merged = group.merged;
     let work = std::mem::take(&mut group.work);
-    let (work, built) = build_cylinder(&group, work, wall, new_radius, Gate::current())?;
-    let before = source_cluster(topo, &group);
-    copy_out(topo, solid, &work, &group.inputs, &built, before.as_ref()).map(Some)
+    let edit = build_cylinder(&group, work, wall, new_radius, Gate::current()).and_then(
+        |(work, built)| {
+            let before = source_cluster(topo, &group);
+            copy_out(topo, solid, &work, &group.inputs, &built, before.as_ref())
+        },
+    );
+    match edit {
+        Ok(edit) => Ok(Some(edit)),
+        // A group found only on the merged copy answers only when it builds:
+        // otherwise the caller keeps the refusal it has without this route.
+        Err(_) if merged => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Move planar `faces` by `distance` through the blend group they support.
