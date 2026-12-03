@@ -26,6 +26,7 @@ pub(super) mod mesh_passes;
 mod mutation_oracles;
 mod pool_fallback;
 mod sheared_chart;
+mod spliced_attempts;
 mod unrolled_band;
 
 #[test]

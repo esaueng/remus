@@ -2449,6 +2449,224 @@ pub(super) fn split_triangles_spanning_boundary_splits(
     }
 }
 
+/// Display mesh of a cylinder or cone wall into the shared pool, for
+/// [`tessellate_face_with_shared_edges`].
+///
+/// A cylinder wall whose touching inner cycles join its outer wire into one
+/// walk (`remus_topology::touching_cycles`: a unified boss wall's seam slit
+/// and upper ring) is first meshed by the chart CDT over that walk, the only
+/// mesher that reads it. The attempt only adds a mesh: if it fails or emits
+/// nothing, the pool (positions, normals, indices and merge map) is restored
+/// exactly and the wall takes the structured band, apex fan, CDT and snap
+/// paths over its stored wires ([`tessellate_revolved_wall_stored`]), so the
+/// result is exactly theirs, as for every other wall.
+#[allow(clippy::too_many_arguments)]
+fn tessellate_revolved_wall_shared(
+    topo: &Topology,
+    face_id: FaceId,
+    face_data: &Face,
+    deflection: f64,
+    angular_tol: f64,
+    circle_floor: bool,
+    allow_cylinder_strip: bool,
+    edge_global_indices: &DetHashMap<usize, Vec<u32>>,
+    merged: &mut TriangleMesh,
+    point_to_global: &mut PointMergeMap,
+) -> Result<(), crate::OperationsError> {
+    if super::nonplanar::has_spliced_cylinder_walks(topo, face_data).unwrap_or(false) {
+        let pos_save = merged.positions.len();
+        let nrm_save = merged.normals.len();
+        let idx_save = merged.indices.len();
+        let map_save = point_to_global.clone();
+        let attempt = super::nonplanar::with_spliced_cylinder_walks(|| {
+            tessellate_nonplanar_cdt(
+                topo,
+                face_id,
+                face_data,
+                deflection,
+                angular_tol,
+                circle_floor,
+                allow_cylinder_strip,
+                edge_global_indices,
+                merged,
+                point_to_global,
+            )
+        });
+        if attempt.is_ok() && merged.indices.len() > idx_save {
+            return Ok(());
+        }
+        merged.positions.truncate(pos_save);
+        merged.normals.truncate(nrm_save);
+        merged.indices.truncate(idx_save);
+        *point_to_global = map_save;
+    }
+    tessellate_revolved_wall_stored(
+        topo,
+        face_id,
+        face_data,
+        deflection,
+        angular_tol,
+        circle_floor,
+        allow_cylinder_strip,
+        edge_global_indices,
+        merged,
+        point_to_global,
+    )
+}
+
+/// The stored-wire display mesh of a cylinder or cone wall into the shared
+/// pool: the structured band, apex fan, CDT and snap paths, for
+/// [`tessellate_revolved_wall_shared`].
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn tessellate_revolved_wall_stored(
+    topo: &Topology,
+    face_id: FaceId,
+    face_data: &Face,
+    deflection: f64,
+    angular_tol: f64,
+    circle_floor: bool,
+    allow_cylinder_strip: bool,
+    edge_global_indices: &DetHashMap<usize, Vec<u32>>,
+    merged: &mut TriangleMesh,
+    point_to_global: &mut PointMergeMap,
+) -> Result<(), crate::OperationsError> {
+    let (all_line_circle, band_eligible) = {
+        let wire = topo.wire(face_data.outer_wire())?;
+        let lc = wire.edges().iter().all(|oe| {
+            topo.edge(oe.edge())
+                .is_ok_and(|e| matches!(e.curve(), EdgeCurve::Line | EdgeCurve::Circle(_)))
+        });
+        // The structured band also handles wavy mixed rims (winding-chain
+        // separators carry marched-NURBS pieces); it verifies the cycle
+        // structure itself and declines anything else.
+        let be = lc
+            || wire.edges().iter().all(|oe| {
+                topo.edge(oe.edge()).is_ok_and(|e| {
+                    matches!(
+                        e.curve(),
+                        EdgeCurve::Line | EdgeCurve::Circle(_) | EdgeCurve::NurbsCurve(_)
+                    ) || matches!(e.curve(),EdgeCurve::Ellipse(ellipse) if (ellipse.semi_major()-ellipse.semi_minor()).abs() <= ellipse.semi_major()*1e-10)
+                })
+            });
+        (lc, be)
+    };
+    let is_standard_rect = all_line_circle && topo.wire(face_data.outer_wire())?.edges().len() <= 4;
+
+    // Prefer a structured band built from the shared rim vertices — it
+    // is watertight by construction and avoids the snap path's proximity
+    // reconciliation, which cracks drilled holes at certain radius/
+    // deflection combos (issue #696). Tried for ANY Line/Circle wire, not
+    // just the 4-edge canonical shape: a boolean can deliver a full band
+    // whose rims are split into arc chains (cone∪box inscribed-rim), which
+    // the band mesher now handles; it still returns false for anything
+    // that is not a two-full-rim band.
+    let band_handled = band_eligible
+        && tessellate_revolution_band_shared(topo, face_data, edge_global_indices, merged)?;
+    // A point-tipped cone has only one rim, so the two-rim band path
+    // declines it. The apex fan also qualifies a connected full-turn
+    // mixed rim, preserving its shared side-wall section vertices.
+    let apex_handled = band_eligible
+        && tessellate_cone_apex_fan_shared(
+            topo,
+            face_data,
+            edge_global_indices,
+            merged,
+            deflection,
+        )?;
+
+    if band_handled || apex_handled {
+        // done — watertight structured band or apex fan emitted
+    } else if is_standard_rect {
+        // Partial (non-full-revolution) hole-free bands have a genuine
+        // simple polygon UV boundary, so CDT over the shared pool ids
+        // is watertight by construction. The snap path re-samples the
+        // rim independently and cracks at fine deflections when its
+        // segment count diverges from the pool's (the #696 class, seen
+        // on gridfinity socket cone/cylinder corner rings). Faces with
+        // inner wires keep the snap path, whose face mesh uses the
+        // dedicated hole-aware cylindrical CDT before snapping every
+        // outer and inner boundary vertex into this shared pool.
+        let mut cdt_handled = false;
+        if face_data.inner_wires().is_empty() {
+            let pos_save = merged.positions.len();
+            let nrm_save = merged.normals.len();
+            let idx_save = merged.indices.len();
+            let cdt_ok = tessellate_nonplanar_cdt(
+                topo,
+                face_id,
+                face_data,
+                deflection,
+                angular_tol,
+                circle_floor,
+                allow_cylinder_strip,
+                edge_global_indices,
+                merged,
+                point_to_global,
+            );
+            if cdt_ok.is_err() || merged.indices.len() == idx_save {
+                merged.positions.truncate(pos_save);
+                merged.normals.truncate(nrm_save);
+                merged.indices.truncate(idx_save);
+                // The CDT attempt may have registered merge-map entries
+                // for the now-truncated vertices; a later lookup would
+                // return a global id past `positions.len()`.
+                point_to_global.retain(|_, gid| (*gid as usize) < pos_save);
+            } else {
+                cdt_handled = true;
+            }
+        }
+        if !cdt_handled {
+            tessellate_nonplanar_snap(
+                topo,
+                face_id,
+                face_data,
+                deflection,
+                angular_tol,
+                circle_floor,
+                edge_global_indices,
+                merged,
+                point_to_global,
+            )?;
+        }
+    } else {
+        let pos_save = merged.positions.len();
+        let nrm_save = merged.normals.len();
+        let idx_save = merged.indices.len();
+        let cdt_ok = tessellate_nonplanar_cdt(
+            topo,
+            face_id,
+            face_data,
+            deflection,
+            angular_tol,
+            circle_floor,
+            allow_cylinder_strip,
+            edge_global_indices,
+            merged,
+            point_to_global,
+        );
+        if cdt_ok.is_err() || merged.indices.len() == idx_save {
+            merged.positions.truncate(pos_save);
+            merged.normals.truncate(nrm_save);
+            merged.indices.truncate(idx_save);
+            // Same stale-merge-map hazard as the partial-band rollback
+            // above: drop entries referencing the truncated vertices.
+            point_to_global.retain(|_, gid| (*gid as usize) < pos_save);
+            tessellate_nonplanar_snap(
+                topo,
+                face_id,
+                face_data,
+                deflection,
+                angular_tol,
+                circle_floor,
+                edge_global_indices,
+                merged,
+                point_to_global,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Tessellate a single face, reusing shared edge vertices from the global mesh.
 ///
 /// Returns whether the face was a NURBS face meshed by the CDT in its own
@@ -2686,141 +2904,18 @@ pub(super) fn tessellate_face_with_shared_edges(
         face_data.surface(),
         FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
     ) {
-        let (all_line_circle, band_eligible) = {
-            let wire = topo.wire(face_data.outer_wire())?;
-            let lc = wire.edges().iter().all(|oe| {
-                topo.edge(oe.edge())
-                    .is_ok_and(|e| matches!(e.curve(), EdgeCurve::Line | EdgeCurve::Circle(_)))
-            });
-            // The structured band also handles wavy mixed rims (winding-chain
-            // separators carry marched-NURBS pieces); it verifies the cycle
-            // structure itself and declines anything else.
-            let be = lc
-                || wire.edges().iter().all(|oe| {
-                    topo.edge(oe.edge()).is_ok_and(|e| {
-                        matches!(
-                            e.curve(),
-                            EdgeCurve::Line | EdgeCurve::Circle(_) | EdgeCurve::NurbsCurve(_)
-                        ) || matches!(e.curve(),EdgeCurve::Ellipse(ellipse) if (ellipse.semi_major()-ellipse.semi_minor()).abs() <= ellipse.semi_major()*1e-10)
-                    })
-                });
-            (lc, be)
-        };
-        let is_standard_rect =
-            all_line_circle && topo.wire(face_data.outer_wire())?.edges().len() <= 4;
-
-        // Prefer a structured band built from the shared rim vertices — it
-        // is watertight by construction and avoids the snap path's proximity
-        // reconciliation, which cracks drilled holes at certain radius/
-        // deflection combos (issue #696). Tried for ANY Line/Circle wire, not
-        // just the 4-edge canonical shape: a boolean can deliver a full band
-        // whose rims are split into arc chains (cone∪box inscribed-rim), which
-        // the band mesher now handles; it still returns false for anything
-        // that is not a two-full-rim band.
-        let band_handled = band_eligible
-            && tessellate_revolution_band_shared(topo, face_data, edge_global_indices, merged)?;
-        // A point-tipped cone has only one rim, so the two-rim band path
-        // declines it. The apex fan also qualifies a connected full-turn
-        // mixed rim, preserving its shared side-wall section vertices.
-        let apex_handled = band_eligible
-            && tessellate_cone_apex_fan_shared(
-                topo,
-                face_data,
-                edge_global_indices,
-                merged,
-                deflection,
-            )?;
-
-        if band_handled || apex_handled {
-            // done — watertight structured band or apex fan emitted
-        } else if is_standard_rect {
-            // Partial (non-full-revolution) hole-free bands have a genuine
-            // simple polygon UV boundary, so CDT over the shared pool ids
-            // is watertight by construction. The snap path re-samples the
-            // rim independently and cracks at fine deflections when its
-            // segment count diverges from the pool's (the #696 class, seen
-            // on gridfinity socket cone/cylinder corner rings). Faces with
-            // inner wires keep the snap path, whose face mesh uses the
-            // dedicated hole-aware cylindrical CDT before snapping every
-            // outer and inner boundary vertex into this shared pool.
-            let mut cdt_handled = false;
-            if face_data.inner_wires().is_empty() {
-                let pos_save = merged.positions.len();
-                let nrm_save = merged.normals.len();
-                let idx_save = merged.indices.len();
-                let cdt_ok = tessellate_nonplanar_cdt(
-                    topo,
-                    face_id,
-                    face_data,
-                    deflection,
-                    angular_tol,
-                    circle_floor,
-                    allow_cylinder_strip,
-                    edge_global_indices,
-                    merged,
-                    point_to_global,
-                );
-                if cdt_ok.is_err() || merged.indices.len() == idx_save {
-                    merged.positions.truncate(pos_save);
-                    merged.normals.truncate(nrm_save);
-                    merged.indices.truncate(idx_save);
-                    // The CDT attempt may have registered merge-map entries
-                    // for the now-truncated vertices; a later lookup would
-                    // return a global id past `positions.len()`.
-                    point_to_global.retain(|_, gid| (*gid as usize) < pos_save);
-                } else {
-                    cdt_handled = true;
-                }
-            }
-            if !cdt_handled {
-                tessellate_nonplanar_snap(
-                    topo,
-                    face_id,
-                    face_data,
-                    deflection,
-                    angular_tol,
-                    circle_floor,
-                    edge_global_indices,
-                    merged,
-                    point_to_global,
-                )?;
-            }
-        } else {
-            let pos_save = merged.positions.len();
-            let nrm_save = merged.normals.len();
-            let idx_save = merged.indices.len();
-            let cdt_ok = tessellate_nonplanar_cdt(
-                topo,
-                face_id,
-                face_data,
-                deflection,
-                angular_tol,
-                circle_floor,
-                allow_cylinder_strip,
-                edge_global_indices,
-                merged,
-                point_to_global,
-            );
-            if cdt_ok.is_err() || merged.indices.len() == idx_save {
-                merged.positions.truncate(pos_save);
-                merged.normals.truncate(nrm_save);
-                merged.indices.truncate(idx_save);
-                // Same stale-merge-map hazard as the partial-band rollback
-                // above: drop entries referencing the truncated vertices.
-                point_to_global.retain(|_, gid| (*gid as usize) < pos_save);
-                tessellate_nonplanar_snap(
-                    topo,
-                    face_id,
-                    face_data,
-                    deflection,
-                    angular_tol,
-                    circle_floor,
-                    edge_global_indices,
-                    merged,
-                    point_to_global,
-                )?;
-            }
-        }
+        tessellate_revolved_wall_shared(
+            topo,
+            face_id,
+            face_data,
+            deflection,
+            angular_tol,
+            circle_floor,
+            allow_cylinder_strip,
+            edge_global_indices,
+            merged,
+            point_to_global,
+        )?;
     } else {
         // A sphere/torus latitude band (the annular region between two
         // constant-v full-revolution boundaries, e.g. a cylinder bored through a

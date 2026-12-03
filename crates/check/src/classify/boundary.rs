@@ -27,7 +27,7 @@ use remus_topology::face::{FaceId, FaceSurface};
 use crate::CheckError;
 use crate::classify::ray_surface;
 use crate::distance::plane_trim::PlanarTrim;
-use crate::util::{face_hole_polygons, face_polygon, point_in_polygon_3d};
+use crate::util::point_in_polygon_3d;
 
 /// Minimum positive ray parameter to count as a forward hit.
 const RAY_T_MIN: f64 = 1e-12;
@@ -543,9 +543,12 @@ fn hit_in_hole_uv(
 /// code built, at exactly the point it built it.
 #[derive(Debug, Clone)]
 pub struct FaceTrimData {
-    /// Sampled outer-wire polygon (`face_polygon`).
+    /// Sampled outer-wire polygon (`face_polygon`), with the touching
+    /// cycles of a cylinder face spliced in
+    /// (`crate::util::face_trim_polygons`).
     pub outer: Vec<Point3>,
-    /// One sampled polygon per inner wire (`face_hole_polygons`).
+    /// One sampled polygon per inner wire (`face_hole_polygons`), less the
+    /// cycles spliced into `outer`.
     pub holes: Vec<Vec<Point3>>,
 }
 
@@ -557,10 +560,8 @@ impl FaceTrimData {
     /// Returns an error if any topology entity referenced by the face is missing.
     pub fn build(topo: &Topology, face_id: FaceId) -> Result<Self, CheckError> {
         crate::perf::bump_classify_trim_build();
-        Ok(Self {
-            outer: face_polygon(topo, face_id)?,
-            holes: face_hole_polygons(topo, face_id)?,
-        })
+        let (outer, holes) = crate::util::face_trim_polygons(topo, face_id)?;
+        Ok(Self { outer, holes })
     }
 
     /// Sample the outer-wire polygon only.
@@ -574,7 +575,7 @@ impl FaceTrimData {
     /// Returns an error if any topology entity referenced by the face is missing.
     pub fn build_outer(topo: &Topology, face_id: FaceId) -> Result<Vec<Point3>, CheckError> {
         crate::perf::bump_classify_trim_build();
-        face_polygon(topo, face_id)
+        crate::util::face_trim_outer_polygon(topo, face_id)
     }
 
     /// Sample one polygon per inner (hole) wire.
@@ -586,7 +587,7 @@ impl FaceTrimData {
     /// Returns an error if any topology entity referenced by the face is missing.
     pub fn build_holes(topo: &Topology, face_id: FaceId) -> Result<Vec<Vec<Point3>>, CheckError> {
         crate::perf::bump_classify_trim_build();
-        face_hole_polygons(topo, face_id)
+        crate::util::face_trim_hole_polygons(topo, face_id)
     }
 
     /// Assemble a trim from separately built parts (no extra counting: the
@@ -3117,6 +3118,9 @@ mod sphere_review_tests;
 
 #[cfg(test)]
 mod sphere_recheck_tests;
+
+#[cfg(test)]
+mod pinched_seam_tests;
 
 #[cfg(test)]
 mod uv_loop_center_tests {

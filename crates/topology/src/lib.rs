@@ -34,6 +34,7 @@ pub mod solid;
 #[cfg(feature = "test-utils")]
 pub mod test_utils;
 pub mod topology;
+pub mod touching_cycles;
 pub mod transaction;
 pub mod validation;
 

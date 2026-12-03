@@ -110,7 +110,8 @@ Of the inconclusive cases, 592 are twins whose display mesh is open, and 72
 have surface points that neither the exact distance query nor the
 classifier's boundary test can read. A boss
 taller than the block, with its axis outside the footprint, tessellates its
-wall to zero triangles without an error. Of the 1,416 skipped cases, 1,242
+wall to zero triangles without an error (fixed; see
+[Inconclusive twins: unified boss walls](#inconclusive-twins-unified-boss-walls)). Of the 1,416 skipped cases, 1,242
 are construction blends the blend engine refuses on the fresh part (on both
 sides), 84 are prior offsets that detach the boss and 90 are top-edge
 selections an offset left empty. All are reported in the ledger and none is a
@@ -765,3 +766,151 @@ a block side and taller than the block (esaueng/remus#2072); history for a
 topology-changing result, so the journaled and blend-group routes can take
 the rung (esaueng/remus#2073); blends run into the wall (esaueng/remus#2074);
 unmeasurable surface points and open meshes (esaueng/remus#2075).
+
+## Inconclusive twins: unified boss walls
+
+On the third-slice baseline, 854 of the 6,000 cases are `inconclusive`. In
+every one of them the edit side was read; the twin or the comparison was
+not. By side and stage:
+
+| Stage | Side | Cases |
+| --- | --- | ---: |
+| Display mesh open (0 validation errors) | final twin: `boss_radius` 342, `move_face` 220, `blend_radius` 30 | 592 |
+| Display mesh open | twin of a prior `move_face` step | 60 |
+| Construction (blend engine: trimming failure 46, partial fillet or chamfer 27, convex-added refusal 14, exact-only 6, other 3) | twin | 96 |
+| Surface points neither the distance query nor the boundary test can read | comparison | 72 |
+| Differences inside the blend or tangent-move allowance | comparison | 34 |
+
+So the 592 figure is right, and with the step twins the open meshes are 652.
+Of those, 540 (498 final, 42 step) have the boss wall meshed to zero
+triangles. The other 112 are boss-seam fillets (95) and boss foot-ring
+blends (17).
+
+### Root cause
+
+Unifying a fuse of a block and a boss that stands partly outside it and
+rises above its top merges the wall's pieces into one cylinder face with
+three closed wires meeting at the seam vertices:
+
+- the lower part outside the block (outer wire);
+- the seam slit below the block top (one edge both ways);
+- the full ring above it.
+
+Each wire is valid topology, but the two inner wires are not chart holes:
+each touches the outer wire, and the ring winds the period. Three readers
+took them as holes:
+
+- the tessellator's CDT refused the holed periodic face and returned no
+  triangles without an error, so the mesh was open;
+- the classifier's trim polygons (`FaceTrimData`) put the ring and the slit
+  inside the outer polygon as holes, so the distance query and trim
+  membership answered wrongly on the wall;
+- `face_aabb` boxed only the outer wire, so the ray BVH pruned the ring and
+  points beside it were misclassified.
+
+The third bug decided the blend engine's sign rule too. It read the concave
+boss seams as convex and refused fillets on them ("fillet on convex edges
+added material"), so 186 skipped cases now construct.
+
+### Fix
+
+The splice that #1641 added for torus faces moved to
+`remus_topology::touching_cycles::chart_walks`. Every inner cycle that
+shares a vertex with the outer walk is inserted into it at that vertex. Two
+closed walks through one vertex join into one closed walk over the same
+oriented edges, so the material on their left is unchanged. The merged
+face's walk is then the cut-open chart polygon the pieces had before they
+were merged. The tessellator splices cylinder faces as well as tori; it
+still refuses a walk whose lift does not close. The classifier's trim
+polygons (`face_trim_polygons`) splice cylinder faces. `face_aabb` folds in
+every inner wire, which leaves the box unchanged when the holes lie inside
+the outer loop. `stepped_rim_interior_points` reads the spliced walk:
+reading only the stored outer wire, it saw two of the wall's three levels
+and fanned chord triangles across the band, leaving the mesh 162 mm³ short
+on seed 3. The oracle is unchanged.
+
+### Results
+
+Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`
+profile, 20 local workers. The main column reproduces the committed
+baseline exactly.
+
+| Verdict | Main | With the splice |
+| --- | ---: | ---: |
+| `pass` | 2,375 | 2,833 |
+| `gap` | 1,036 | 1,287 |
+| `mislabelled_limit` | 0 | 0 |
+| `limit` | 343 | 358 |
+| `wrong` | 0 | 0 |
+| `inconclusive` | 854 | 316 |
+| `skipped` | 1,392 | 1,206 |
+
+Transitions: 401 inconclusive → pass, 165 inconclusive → gap, 3
+inconclusive → limit, 52 skipped → pass, 91 skipped → gap, 12 skipped →
+limit, 31 skipped → inconclusive, 5 gap → pass. No passing case changes and
+no case is `wrong`.
+
+The ledger's gap rate rises from 27.6 % to 28.7 %, but only through cases
+decided for the first time. Over the 3,754 cases decided on main it falls
+from 27.60 % to 27.46 % (1,036 gaps to 1,031). The 724 newly decided cases
+decide at 35.4 % gaps, mostly `topology_change` refusals (138) and
+unsupported moves (80) in existing typed classes. The committed baseline
+records the new passes and the class counts.
+
+| Edit time, median / p95 | Main | With the splice |
+| --- | ---: | ---: |
+| All cases | 44.9 / 261 ms | 41.1 / 232 ms |
+| Decided on both, `move_face` | 9.0 / 108 ms | 8.6 / 101 ms |
+| Decided on both, `boss_radius` | 105.1 / 348 ms | 98.3 / 303 ms |
+| Decided on both, `blend_radius` | 18.9 / 309 ms | 20.6 / 225 ms |
+
+The edit path does not change; these differences are run-to-run noise. The
+generator's wall time is 273 s against 276 s.
+
+Rebased on main after #2121 (review round 5), the committed baselines read:
+
+| Verdict | Main | With the splice |
+| --- | ---: | ---: |
+| `pass` | 2,375 | 2,833 |
+| `gap` | 1,048 | 1,323 |
+| `mislabelled_limit` | 0 | 0 |
+| `limit` | 341 | 356 |
+| `wrong` | 0 | 0 |
+| `inconclusive` | 844 | 282 |
+| `skipped` | 1,392 | 1,206 |
+
+No case that passes on main's baseline stops passing, and there are no
+timeouts or crashes. Round 5 makes the splice stricter. It admits only the
+exact boss-wall layout: at most one slit and one ring among the cycles
+connected to the outer wire, and every one of them must join. A failed
+attempt restores the shared pool exactly. Where the splice adds no mesh,
+the output is main's, with no new refusal. Trying the stored wires first
+was measured and rejected. The stored wires mesh some real boss walls to a
+nonempty but open mesh (seed 76's twin: 84 boundary edges), so
+stored-first lost 46 baseline passes. The splice therefore runs first and
+stands only when it meshes the wall.
+
+The 316 still inconclusive:
+
+| Stage | Cases |
+| --- | ---: |
+| Display mesh open, every case with a boss-seam fillet or chamfer (96 final, 22 step) | 118 |
+| Surface points that cannot be measured | 92 |
+| Twin construction: trimming failure 52, partial fillet or chamfer 12, exact-only 6, other 3 | 73 |
+| Differences inside the blend (28) or tangent-move (5) allowance | 33 |
+
+Regression tests: `crates/operations/tests/regress_boss_wall_touching_cycles.rs`
+covers seeds 3 and 102 at the generator's placements, with closed manifold
+meshes at two deflections, mesh volume within the chord slab of
+`solid_volume`, `solid_volume` against the exact disc–rectangle closed form,
+normals against `effective_face_normal`, grid classification through both
+classifiers, and wall trim membership and distance. It also checks that seed
+21's concave boss seams read concave and fillet. The splice's unit tests are
+in `touching_cycles.rs`.
+
+Follow-ups: open meshes from boss-seam blends (esaueng/remus#2115);
+surface points that cannot be measured (esaueng/remus#2075); blend-engine
+trimming failures on the twin (esaueng/remus#2116); and splicing touching
+cycles in face unification itself, so that readers this change does not
+touch (the GFA classifier's polygons, healing) see one walk
+(esaueng/remus#2117).

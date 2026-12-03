@@ -7,6 +7,7 @@ use remus_topology::edge::EdgeCurve;
 use remus_topology::face::{FaceId, FaceSurface};
 
 use crate::CheckError;
+use remus_math::compact_sort::CompactSort;
 
 /// Compute the normal of a polygon via Newell's method.
 ///
@@ -92,6 +93,133 @@ pub fn face_polygon(topo: &Topology, face_id: FaceId) -> Result<Vec<Point3>, Che
     wire_polygon(topo, face.outer_wire())
 }
 
+/// Whether the trim readers ([`face_trim_polygons`]) read `surface`'s face
+/// as one boundary walk with its touching cycles spliced in.
+///
+/// A cylinder wall that face unification merged across its seam can hold
+/// its region as several closed wires that meet at the seam's vertices (a
+/// lower part, a seam slit and a full upper ring; see
+/// [`remus_topology::touching_cycles`]). Read as an outer loop and holes,
+/// the ring and the slit are subtracted from a loop they do not lie in, so
+/// points of the face read as off it. Joined, the walk crosses the seam
+/// once each way and closes in the `(u, v)` chart, as a primitive wall's
+/// does. The torus reads winding loops by orientation instead
+/// (`AnalyticUvTrim::wraps`) and keeps its stored wires; no other carrier
+/// has been seen with touching cycles, so each keeps its stored wires too.
+#[must_use]
+pub const fn trim_splices_touching_cycles(surface: &FaceSurface) -> bool {
+    matches!(surface, FaceSurface::Cylinder(_))
+}
+
+/// The outer and hole trim polygons of a face as the classifier, boundary
+/// test and distance query read them.
+///
+/// They are [`face_polygon`] and [`face_hole_polygons`], except that on a
+/// carrier where
+/// [`trim_splices_touching_cycles`] holds, inner cycles sharing a vertex
+/// with the outer walk are spliced into it first. On every other face, and
+/// on a cylinder face whose inner wires touch nothing, the polygons
+/// are exactly [`face_polygon`] and [`face_hole_polygons`].
+///
+/// # Errors
+///
+/// Returns an error if any topology entity referenced by the face is missing.
+pub fn face_trim_polygons(
+    topo: &Topology,
+    face_id: FaceId,
+) -> Result<(Vec<Point3>, Vec<Vec<Point3>>), CheckError> {
+    let Some(walks) = spliced_walks(topo, face_id)? else {
+        return Ok((
+            face_polygon(topo, face_id)?,
+            face_hole_polygons(topo, face_id)?,
+        ));
+    };
+    let outer = walk_polygon_curve_sampled_except(
+        topo,
+        &walks.outer,
+        CLOSED_CURVE_SAMPLES,
+        OPEN_CURVE_SAMPLES,
+        &[],
+        true,
+    )?;
+    Ok((outer, walk_hole_polygons(topo, &walks.holes)?))
+}
+
+/// The outer polygon of [`face_trim_polygons`] alone.
+///
+/// # Errors
+///
+/// Returns an error if any topology entity referenced by the face is missing.
+pub fn face_trim_outer_polygon(
+    topo: &Topology,
+    face_id: FaceId,
+) -> Result<Vec<Point3>, CheckError> {
+    match spliced_walks(topo, face_id)? {
+        Some(walks) => walk_polygon_curve_sampled_except(
+            topo,
+            &walks.outer,
+            CLOSED_CURVE_SAMPLES,
+            OPEN_CURVE_SAMPLES,
+            &[],
+            true,
+        ),
+        None => face_polygon(topo, face_id),
+    }
+}
+
+/// The hole polygons of [`face_trim_polygons`] alone.
+///
+/// # Errors
+///
+/// Returns an error if any topology entity referenced by the face is missing.
+pub fn face_trim_hole_polygons(
+    topo: &Topology,
+    face_id: FaceId,
+) -> Result<Vec<Vec<Point3>>, CheckError> {
+    match spliced_walks(topo, face_id)? {
+        Some(walks) => walk_hole_polygons(topo, &walks.holes),
+        None => face_hole_polygons(topo, face_id),
+    }
+}
+
+/// The face's boundary walks when [`trim_splices_touching_cycles`] holds
+/// and some inner cycle was spliced into the outer walk; `None` otherwise,
+/// so the stored wires are read exactly as before.
+fn spliced_walks(
+    topo: &Topology,
+    face_id: FaceId,
+) -> Result<Option<remus_topology::touching_cycles::ChartWalks>, CheckError> {
+    let face = topo.face(face_id)?;
+    if face.inner_wires().is_empty() || !trim_splices_touching_cycles(face.surface()) {
+        return Ok(None);
+    }
+    let walks = remus_topology::touching_cycles::chart_walks(topo, face, true)?;
+    Ok(walks.spliced.then_some(walks))
+}
+
+/// One polygon per hole walk, outlined as [`face_hole_polygons`] outlines
+/// the face's inner wires.
+fn walk_hole_polygons(
+    topo: &Topology,
+    holes: &[Vec<remus_topology::wire::OrientedEdge>],
+) -> Result<Vec<Vec<Point3>>, CheckError> {
+    let mut polygons = Vec::with_capacity(holes.len());
+    for hole in holes {
+        let poly = walk_polygon_curve_sampled_except(
+            topo,
+            hole,
+            CLOSED_CURVE_SAMPLES,
+            OPEN_CURVE_SAMPLES,
+            &[],
+            true,
+        )?;
+        if poly.len() >= 3 {
+            polygons.push(poly);
+        }
+    }
+    Ok(polygons)
+}
+
 /// Build a polygon from a wire by sampling vertex positions plus closed and
 /// open curved edges.
 ///
@@ -175,11 +303,37 @@ pub(crate) fn wire_polygon_curve_sampled_except(
     open_samples: usize,
     chords: &[remus_topology::edge::EdgeId],
 ) -> Result<Vec<Point3>, CheckError> {
-    let wire = topo.wire(wire_id)?;
+    walk_polygon_curve_sampled_except(
+        topo,
+        topo.wire(wire_id)?.edges(),
+        closed_samples,
+        open_samples,
+        chords,
+        false,
+    )
+}
+
+/// [`wire_polygon_curve_sampled_except`] over a closed walk of oriented
+/// edges rather than a stored wire (a face boundary with its touching
+/// cycles spliced in, see [`face_trim_polygons`]).
+///
+/// With `knot_spans`, NURBS edges also take [`KNOT_SPAN_SAMPLES`] samples
+/// in every knot span they cover, so a span short in parameter but long on
+/// the curve (a rational circle whose quarter spans share a sliver of its
+/// domain) is never stepped over by one chord. The spliced walks use it;
+/// stored wires keep their even samples.
+fn walk_polygon_curve_sampled_except(
+    topo: &Topology,
+    walk: &[remus_topology::wire::OrientedEdge],
+    closed_samples: usize,
+    open_samples: usize,
+    chords: &[remus_topology::edge::EdgeId],
+    knot_spans: bool,
+) -> Result<Vec<Point3>, CheckError> {
     let mut pts: Vec<Point3> = Vec::new();
     let mut prev_end: Option<remus_topology::vertex::VertexId> = None;
 
-    for oe in wire.edges() {
+    for oe in walk {
         let edge = topo.edge(oe.edge())?;
         let curve = edge.curve();
         let start_vid = edge.start();
@@ -247,7 +401,33 @@ pub(crate) fn wire_polygon_curve_sampled_except(
                 EdgeCurve::NurbsCurve(nc) => {
                     let (u0, u1) = nc.domain();
                     let span = u1 - u0;
-                    if span.is_finite() && span > 0.0 {
+                    if span.is_finite() && span > 0.0 && knot_spans {
+                        let t0 = nurbs_seam_parameter(nc, seam_pt, u0, u1);
+                        // Offsets from the seam, round the whole domain.
+                        let mut offsets: Vec<f64> =
+                            nurbs_span_parameters(nc, u0, u1, closed_samples)
+                                .into_iter()
+                                .map(|t| (t - t0).rem_euclid(span))
+                                .filter(|d| *d < span)
+                                .chain([0.0])
+                                .collect();
+                        offsets.compact_sort_unstable_by(f64::total_cmp);
+                        offsets.dedup();
+                        // The edge runs against its curve's parameter when
+                        // its stored trim descends, as the winding proof in
+                        // `remus_topology::touching_cycles` reads it: the
+                        // walk goes down the parameter when exactly one of
+                        // the coedge and the trim is reversed.
+                        let descending = edge.strict_domain().is_ok_and(|(a, b)| b < a);
+                        if forward == descending {
+                            offsets[1..].reverse();
+                        }
+                        pts.extend(
+                            offsets
+                                .into_iter()
+                                .map(|d| nc.evaluate(u0 + (t0 - u0 + d).rem_euclid(span))),
+                        );
+                    } else if span.is_finite() && span > 0.0 {
                         let t0 = nurbs_seam_parameter(nc, seam_pt, u0, u1);
                         pts.extend(
                             params(closed_samples, span)
@@ -287,18 +467,26 @@ pub(crate) fn wire_polygon_curve_sampled_except(
                     .map_err(crate::error::edge_domain_validation)?;
                 let traversal_start = topo.vertex(from_vid)?.point();
                 #[allow(clippy::cast_precision_loss)]
-                let mut seq: Vec<Point3> = (0..=open_samples)
-                    .map(|i| {
-                        let t = (t1 - t0).mul_add(i as f64 / open_samples as f64, t0);
-                        curve.evaluate_with_endpoints(t, start_pt, end_pt)
-                    })
-                    .collect();
+                let mut seq: Vec<Point3> =
+                    if let (EdgeCurve::NurbsCurve(nc), true) = (curve, knot_spans && t0 < t1) {
+                        nurbs_span_parameters(nc, t0, t1, open_samples)
+                            .into_iter()
+                            .map(|t| curve.evaluate_with_endpoints(t, start_pt, end_pt))
+                            .collect()
+                    } else {
+                        (0..=open_samples)
+                            .map(|i| {
+                                let t = (t1 - t0).mul_add(i as f64 / open_samples as f64, t0);
+                                curve.evaluate_with_endpoints(t, start_pt, end_pt)
+                            })
+                            .collect()
+                    };
                 // A marched conic's stored curve direction can oppose its
                 // vertex order. Orient the sampled span positionally to the
                 // actual wire traversal, then leave the far endpoint for the
                 // next edge so the polygon stays half-open.
                 if (seq[0] - traversal_start).length_squared()
-                    > (seq[open_samples] - traversal_start).length_squared()
+                    > (seq[seq.len() - 1] - traversal_start).length_squared()
                 {
                     seq.reverse();
                 }
@@ -488,6 +676,40 @@ fn include_vertex(aabb: &mut Aabb3, p: Point3) {
 /// the curve's domain start (linear tolerance 1e-7, squared).
 const SEAM_COINCIDENT_SQ: f64 = 1e-14;
 
+/// Samples per knot span in [`nurbs_span_parameters`].
+const KNOT_SPAN_SAMPLES: usize = 8;
+
+/// Parameters of `nc` over `[lo, hi]` (`lo < hi`), increasing, both ends
+/// included: `samples` evenly spaced, and [`KNOT_SPAN_SAMPLES`] evenly
+/// spaced in every knot span meeting the interval.
+fn nurbs_span_parameters(
+    nc: &remus_math::nurbs::curve::NurbsCurve,
+    lo: f64,
+    hi: f64,
+    samples: usize,
+) -> Vec<f64> {
+    let samples = samples.max(1);
+    #[allow(clippy::cast_precision_loss)]
+    let mut ts: Vec<f64> = (0..=samples)
+        .map(|i| (hi - lo).mul_add(i as f64 / samples as f64, lo))
+        .collect();
+    for knots in nc.knots().windows(2) {
+        let (a, b) = (knots[0].max(lo), knots[1].min(hi));
+        if b > a {
+            #[allow(clippy::cast_precision_loss)]
+            ts.extend(
+                (1..KNOT_SPAN_SAMPLES)
+                    .map(|j| (b - a).mul_add(j as f64 / KNOT_SPAN_SAMPLES as f64, a))
+                    .chain([a]),
+            );
+        }
+    }
+    // Ties only between equal parameters.
+    ts.compact_sort_unstable_by(f64::total_cmp);
+    ts.dedup();
+    ts
+}
+
 /// Parameter of the seam vertex on a closed NURBS rim.
 ///
 /// Closed NURBS edges normally place their seam vertex at the curve's domain
@@ -574,9 +796,88 @@ fn expand_aabb_for_curve(aabb: &mut Aabb3, curve: &EdgeCurve, start: Point3, end
     }
 }
 
+/// The points of a circle or ellipse edge that are extreme along each world
+/// axis over the edge's own parameter window, with the window's end points.
+/// Together with the edge's vertices they bound the arc exactly (to
+/// rounding), wherever its seam sits.
+///
+/// Along axis `k` the conic reads `c_k + a·u_k·cos t + b·v_k·sin t`, extreme
+/// at `t* = atan2(b·v_k, a·u_k)` and `t* + π`; each periodic copy inside the
+/// window counts. `None` for other carriers, for an edge without a stored
+/// trim (no authoritative window), for a non-finite window, and for
+/// a window whose ends lie farther than `reach` (plus rounding at the conic's
+/// scale) from the edge's vertices, and for a window farther than
+/// [`CONIC_EXTREME_PARAMETER_LIMIT`] from zero: the caller then keeps the
+/// whole-curve bound rather than trust a window that does not match the edge
+/// or extremes it cannot place.
+/// Largest parameter magnitude at which [`conic_arc_extremes`] places the
+/// conic's extreme angles in a trim window; past it (a spacing of about
+/// 1e-10 rad) the caller keeps the whole-conic bound.
+const CONIC_EXTREME_PARAMETER_LIMIT: f64 = 1e6;
+
+fn conic_arc_extremes(
+    edge: &remus_topology::edge::Edge,
+    start: Point3,
+    end: Point3,
+    reach: f64,
+) -> Option<Vec<Point3>> {
+    let curve = edge.curve();
+    let (center, u_axis, v_axis, a, b) = match curve {
+        EdgeCurve::Circle(c) => (c.center(), c.u_axis(), c.v_axis(), c.radius(), c.radius()),
+        EdgeCurve::Ellipse(e) => (
+            e.center(),
+            e.u_axis(),
+            e.v_axis(),
+            e.semi_major(),
+            e.semi_minor(),
+        ),
+        // B24: exhaustive over `EdgeCurve` — only the trigonometric conics
+        // have closed-form axis extrema here.
+        EdgeCurve::Line
+        | EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_) => return None,
+    };
+    let (t0, t1) = edge.strict_domain().ok()?;
+    let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+    // Far from zero the parameter's own spacing grows (an eighth of a
+    // radian at 1e15): the periodic copy of an extreme angle rounds to a
+    // neighbouring parameter, and the arc's real extreme escapes the box.
+    // There the whole-conic bound stands.
+    if !(lo.is_finite() && hi.is_finite()) || lo.abs().max(hi.abs()) > CONIC_EXTREME_PARAMETER_LIMIT
+    {
+        return None;
+    }
+    let at = |t: f64| curve.evaluate_with_endpoints(t, start, end);
+    let (first, last) = (at(t0), at(t1));
+    let scale = a.max(b) + center.x().abs().max(center.y().abs()).max(center.z().abs());
+    let slack = reach.max(0.0) + 1e-9 * scale;
+    if (first - start).length() > slack || (last - end).length() > slack {
+        return None;
+    }
+    let tau = std::f64::consts::TAU;
+    let mut out = vec![first, last];
+    for (uk, vk) in [
+        (u_axis.x(), v_axis.x()),
+        (u_axis.y(), v_axis.y()),
+        (u_axis.z(), v_axis.z()),
+    ] {
+        let t_star = (b * vk).atan2(a * uk);
+        for cand in [t_star, t_star + std::f64::consts::PI] {
+            // First periodic copy of `cand` at or after `lo`.
+            let t = ((lo - cand) / tau).ceil().mul_add(tau, cand);
+            if t <= hi {
+                out.push(at(t));
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Compute the axis-aligned bounding box of a face.
 ///
-/// Starts from the wire vertex positions, expands for curved-edge extent,
+/// Starts from the outer and inner wires' vertex positions, expands for
+/// curved-edge extent,
 /// then expands for surface curvature (spheres, cylinders, tori, NURBS).
 ///
 /// # Errors
@@ -619,6 +920,39 @@ pub fn face_aabb(topo: &Topology, face_id: FaceId) -> Result<Aabb3, CheckError> 
             topo.vertex(edge.start())?.point(),
             topo.vertex(edge.end())?.point(),
         );
+    }
+    // Inner wires bound the face too. A hole inside the outer loop adds
+    // nothing, so its box is unchanged bit for bit; but a periodic face can
+    // hold part of its region in a cycle that only touches the outer wire
+    // (a unified cylinder wall's full upper ring, see
+    // `remus_topology::touching_cycles`), and a box of the outer wire alone
+    // then misses that part: the classifier's ray BVH pruned the face from
+    // rays crossing it.
+    //
+    // An inner wire's circle and ellipse arcs are boxed over their own
+    // parameter window, not the whole conic: a plane section nearly along a
+    // cylinder's axis (a shallow side pocket) is an ellipse whose major axis
+    // dwarfs the face, and its full extent stretched the box far past it.
+    for &inner in face.inner_wires() {
+        for oe in topo.wire(inner)?.edges() {
+            let edge = topo.edge(oe.edge())?;
+            let start_vertex = topo.vertex(edge.start())?;
+            let end_vertex = topo.vertex(edge.end())?;
+            let (start, end) = (start_vertex.point(), end_vertex.point());
+            include_vertex(&mut aabb, start);
+            include_vertex(&mut aabb, end);
+            if matches!(edge.curve(), EdgeCurve::Line) {
+                continue;
+            }
+            let reach = start_vertex.tolerance().max(end_vertex.tolerance());
+            if let Some(extremes) = conic_arc_extremes(edge, start, end, reach) {
+                for p in extremes {
+                    include_vertex(&mut aabb, p);
+                }
+            } else {
+                expand_aabb_for_curve(&mut aabb, edge.curve(), start, end);
+            }
+        }
     }
     expand_aabb_for_surface(&mut aabb, face.surface());
     Ok(aabb)
@@ -1494,5 +1828,194 @@ mod tests {
         for (face, what) in &faces {
             assert_face_aabb_matches_legacy(&topo, *face, what);
         }
+    }
+
+    /// A shallow side pocket's rim on a cylinder wall: a plane 1e-3 rad off
+    /// the axis cuts the unit cylinder in an ellipse of semi-major 1000
+    /// centred 900 up the axis. The hole's arc runs only from z = 1.5 to
+    /// 2.5, so the face's box keeps the wall's axial extent [0, 4]; it used
+    /// to take the whole ellipse and read [-100.9, 1900.9]. The box still
+    /// holds every point of the arc.
+    #[test]
+    fn face_aabb_bounds_an_inner_ellipse_arc_by_its_window() {
+        use remus_math::curves::Ellipse3D;
+        use remus_math::surfaces::CylindricalSurface;
+        use std::f64::consts::TAU;
+
+        let mut topo = Topology::new();
+        let z_axis = Vec3::new(0.0, 0.0, 1.0);
+        let height = 4.0;
+        let circle_at = |z: f64| {
+            Circle3D::new_with_ref(
+                Point3::new(0.0, 0.0, z),
+                z_axis,
+                1.0,
+                Vec3::new(1.0, 0.0, 0.0),
+            )
+            .unwrap()
+        };
+        let bottom_v = topo.add_vertex(Vertex::new(Point3::new(1.0, 0.0, 0.0), 1e-7));
+        let top_v = topo.add_vertex(Vertex::new(Point3::new(1.0, 0.0, height), 1e-7));
+        let mut bottom = Edge::new(bottom_v, bottom_v, EdgeCurve::Circle(circle_at(0.0)));
+        bottom.set_trim(Some((0.0, TAU)));
+        let mut top = Edge::new(top_v, top_v, EdgeCurve::Circle(circle_at(height)));
+        top.set_trim(Some((0.0, TAU)));
+        let bottom = topo.add_edge(bottom);
+        let top = topo.add_edge(top);
+        let seam = topo.add_edge(Edge::new(bottom_v, top_v, EdgeCurve::Line));
+        let outer = topo.add_wire(
+            Wire::new(
+                vec![
+                    OrientedEdge::new(bottom, true),
+                    OrientedEdge::new(seam, true),
+                    OrientedEdge::new(top, false),
+                    OrientedEdge::new(seam, false),
+                ],
+                true,
+            )
+            .unwrap(),
+        );
+
+        // The section plane cos(e)·x + sin(e)·z = 0.9 meets the axis at
+        // z = 0.9 / sin(e); its ellipse has semi-minor 1 (along y) and
+        // semi-major 1 / sin(e) along the axis's projection on the plane.
+        let e = 1e-3_f64;
+        let normal = Vec3::new(e.cos(), 0.0, e.sin());
+        let center = Point3::new(0.0, 0.0, 0.9 / e.sin());
+        let major = Vec3::new(-e.sin(), 0.0, e.cos());
+        let ellipse = Ellipse3D::new_with_ref(center, normal, 1.0 / e.sin(), 1.0, major).unwrap();
+        let (a, u_z) = (ellipse.semi_major(), ellipse.u_axis().z());
+        let t_at = |z: f64| ((z - center.z()) / (a * u_z)).acos();
+        let (t0, t1) = (t_at(2.5), t_at(1.5));
+        assert!(t0 < t1);
+        let p0 = ellipse.evaluate(t0);
+        let p1 = ellipse.evaluate(t1);
+        for p in [p0, p1] {
+            assert!((p.x().hypot(p.y()) - 1.0).abs() < 1e-9, "{p:?} on the wall");
+        }
+        let v0 = topo.add_vertex(Vertex::new(p0, 1e-7));
+        let v1 = topo.add_vertex(Vertex::new(p1, 1e-7));
+        let mut arc = Edge::new(v0, v1, EdgeCurve::Ellipse(ellipse.clone()));
+        arc.set_trim(Some((t0, t1)));
+        let arc = topo.add_edge(arc);
+        let chord = topo.add_edge(Edge::new(v1, v0, EdgeCurve::Line));
+        let hole = topo.add_wire(
+            Wire::new(
+                vec![OrientedEdge::new(arc, true), OrientedEdge::new(chord, true)],
+                true,
+            )
+            .unwrap(),
+        );
+        let surface = FaceSurface::Cylinder(
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), z_axis, 1.0).unwrap(),
+        );
+        let face = topo.add_face(remus_topology::face::Face::new(outer, vec![hole], surface));
+
+        let aabb = face_aabb(&topo, face).unwrap();
+        assert!(
+            aabb.min.z() >= -1e-9 && aabb.max.z() <= height + 1e-9,
+            "axial extent [{}, {}]",
+            aabb.min.z(),
+            aabb.max.z()
+        );
+        for i in 0..=10_000 {
+            let t = (t1 - t0).mul_add(f64::from(i) / 10_000.0, t0);
+            let p = ellipse.evaluate(t);
+            assert!(
+                aabb.expanded(1e-9).contains_point(p),
+                "arc point {p:?} at t = {t} escapes {aabb:?}"
+            );
+        }
+    }
+
+    /// Review of #2114, round 3, finding 5: an inner ellipse arc trimmed to
+    /// `[1e15 + 6.625, 1e15 + 10.625]` on `P(t) = (cos t, sin t, 2 + cos t)`.
+    /// The parameter's spacing there is an eighth of a radian, so the
+    /// periodic copy of the extreme angle rounded to a neighbour and the box
+    /// stopped at z = 2.99667 while the arc reaches 2.99906. Far from zero
+    /// the whole ellipse bounds the arc instead; every point the edge can
+    /// evaluate lies in the box. (The wall stops at z = 2.5, below the arc's
+    /// peak, so only the arc's own bound can reach it.)
+    #[test]
+    fn face_aabb_bounds_an_inner_ellipse_arc_at_a_huge_parameter() {
+        use remus_math::curves::Ellipse3D;
+        use remus_math::surfaces::CylindricalSurface;
+        use std::f64::consts::{SQRT_2, TAU};
+
+        let mut topo = Topology::new();
+        let z_axis = Vec3::new(0.0, 0.0, 1.0);
+        let height = 2.5;
+        let circle_at = |z: f64| {
+            Circle3D::new_with_ref(
+                Point3::new(0.0, 0.0, z),
+                z_axis,
+                1.0,
+                Vec3::new(1.0, 0.0, 0.0),
+            )
+            .unwrap()
+        };
+        let bottom_v = topo.add_vertex(Vertex::new(Point3::new(1.0, 0.0, 0.0), 1e-7));
+        let top_v = topo.add_vertex(Vertex::new(Point3::new(1.0, 0.0, height), 1e-7));
+        let mut bottom = Edge::new(bottom_v, bottom_v, EdgeCurve::Circle(circle_at(0.0)));
+        bottom.set_trim(Some((0.0, TAU)));
+        let mut top = Edge::new(top_v, top_v, EdgeCurve::Circle(circle_at(height)));
+        top.set_trim(Some((0.0, TAU)));
+        let bottom = topo.add_edge(bottom);
+        let top = topo.add_edge(top);
+        let seam = topo.add_edge(Edge::new(bottom_v, top_v, EdgeCurve::Line));
+        let outer = topo.add_wire(
+            Wire::new(
+                vec![
+                    OrientedEdge::new(bottom, true),
+                    OrientedEdge::new(seam, true),
+                    OrientedEdge::new(top, false),
+                    OrientedEdge::new(seam, false),
+                ],
+                true,
+            )
+            .unwrap(),
+        );
+
+        let major = Vec3::new(1.0, 0.0, 1.0).normalize().unwrap();
+        let normal = major.cross(Vec3::new(0.0, 1.0, 0.0));
+        let ellipse =
+            Ellipse3D::new_with_ref(Point3::new(0.0, 0.0, 2.0), normal, SQRT_2, 1.0, major)
+                .unwrap();
+        let (t0, t1) = (1e15 + 6.625, 1e15 + 10.625);
+        let p0 = ellipse.evaluate(t0);
+        let p1 = ellipse.evaluate(t1);
+        let v0 = topo.add_vertex(Vertex::new(p0, 1e-7));
+        let v1 = topo.add_vertex(Vertex::new(p1, 1e-7));
+        let mut arc = Edge::new(v0, v1, EdgeCurve::Ellipse(ellipse.clone()));
+        arc.set_trim(Some((t0, t1)));
+        let arc = topo.add_edge(arc);
+        let chord = topo.add_edge(Edge::new(v1, v0, EdgeCurve::Line));
+        let hole = topo.add_wire(
+            Wire::new(
+                vec![OrientedEdge::new(arc, true), OrientedEdge::new(chord, true)],
+                true,
+            )
+            .unwrap(),
+        );
+        let surface = FaceSurface::Cylinder(
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), z_axis, 1.0).unwrap(),
+        );
+        let face = topo.add_face(remus_topology::face::Face::new(outer, vec![hole], surface));
+
+        let aabb = face_aabb(&topo, face).unwrap();
+        // Every parameter the edge can evaluate: the window's 33 neighbours.
+        let mut t = t0;
+        let mut highest = f64::NEG_INFINITY;
+        for _ in 0..=32 {
+            assert!(t <= t1);
+            let p = ellipse.evaluate(t);
+            highest = highest.max(p.z());
+            assert!(
+                aabb.expanded(1e-9).contains_point(p),
+                "arc point {p:?} at t = {t} escapes {aabb:?}"
+            );
+            t = t.next_up();
+        }
+        assert!(highest > 2.999, "the window reaches its peak: {highest}");
     }
 }

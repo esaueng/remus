@@ -238,18 +238,7 @@ pub(super) fn tessellate_with_uvs_floor(
             Ok(tessellate_nurbs(surface, deflection, angular_tol))
         }
         FaceSurface::Cylinder(cyl) => {
-            if !face_data.inner_wires().is_empty() {
-                tessellate_revolved_with_holes(
-                    topo,
-                    face_data,
-                    cyl,
-                    cyl.radius(),
-                    deflection,
-                    angular_tol,
-                    None,
-                    None,
-                )
-            } else if cylinder_has_stepped_rims(topo, face_data, cyl)? {
+            let chart_cdt = || -> Result<TriangleMeshUV, crate::OperationsError> {
                 let mut mesh = super::TriangleMesh::default();
                 super::nonplanar::tessellate_nonplanar_cdt(
                     topo,
@@ -276,21 +265,53 @@ pub(super) fn tessellate_with_uvs_floor(
                     *normal = cyl.normal(u, v);
                 }
                 Ok(TriangleMeshUV { mesh, uvs })
-            } else if cylinder_has_non_standard_boundary(topo, face_data)? {
-                tessellate_analytic_with_boundary(topo, face_data, cyl, deflection, angular_tol)
-            } else {
-                let v_range = compute_axial_range(topo, face_data, cyl.origin(), cyl.axis());
-                let u_range = compute_angular_range(topo, face_data, |p| cyl.project_point(p))?;
-                let nu = segments_for_chord_deviation_a(
-                    cyl.radius(),
-                    u_range.1 - u_range.0,
-                    deflection,
-                    angular_tol,
-                    false,
-                );
-                let nv = 1;
-                tessellate_analytic(cyl, u_range, v_range, nu, nv, AnalyticKind::General)
-            }
+            };
+            let stored_wires = || -> Result<TriangleMeshUV, crate::OperationsError> {
+                if !face_data.inner_wires().is_empty() {
+                    tessellate_revolved_with_holes(
+                        topo,
+                        face_data,
+                        cyl,
+                        cyl.radius(),
+                        deflection,
+                        angular_tol,
+                        None,
+                        None,
+                    )
+                } else if cylinder_has_stepped_rims(topo, face_data, cyl)? {
+                    chart_cdt()
+                } else if cylinder_has_non_standard_boundary(topo, face_data)? {
+                    tessellate_analytic_with_boundary(topo, face_data, cyl, deflection, angular_tol)
+                } else {
+                    let v_range = compute_axial_range(topo, face_data, cyl.origin(), cyl.axis());
+                    let u_range = compute_angular_range(topo, face_data, |p| cyl.project_point(p))?;
+                    let nu = segments_for_chord_deviation_a(
+                        cyl.radius(),
+                        u_range.1 - u_range.0,
+                        deflection,
+                        angular_tol,
+                        false,
+                    );
+                    let nv = 1;
+                    tessellate_analytic(cyl, u_range, v_range, nu, nv, AnalyticKind::General)
+                }
+            };
+            // A wall whose touching inner cycles join its outer wire into one
+            // walk (a unified boss wall's seam slit and upper ring, see
+            // `remus_topology::touching_cycles`) is first read by the chart
+            // CDT over that walk: the hole mesher would subtract the ring and
+            // slit from a loop they do not lie in. The attempt only adds a
+            // mesh: if it fails or emits nothing, the wall takes the
+            // stored-wire path, and the result is exactly that path's.
+            let spliced =
+                if super::nonplanar::has_spliced_cylinder_walks(topo, face_data).unwrap_or(false) {
+                    super::nonplanar::with_spliced_cylinder_walks(chart_cdt)
+                        .ok()
+                        .filter(|result| !result.mesh.indices.is_empty())
+                } else {
+                    None
+                };
+            spliced.map_or_else(stored_wires, Ok)
         }
         FaceSurface::Cone(cone) => {
             if face_data.inner_wires().is_empty() {

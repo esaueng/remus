@@ -2896,6 +2896,95 @@ mod frame_storage_oracle_tests;
 #[path = "nonplanar/stitch_tie_tests.rs"]
 mod stitch_tie_tests;
 
+thread_local! {
+    /// Set while [`with_spliced_cylinder_walks`] runs its attempt.
+    static SPLICE_CYLINDER_WALKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How spliced cylinder attempts run (test hook).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SplicedAttempts {
+    /// As in production.
+    Normal,
+    /// Every attempt fails before it starts.
+    Fail,
+    /// Every attempt runs to the end (vertices inserted, triangles emitted)
+    /// and is then reported failed, so callers must roll all of it back.
+    FailLate,
+    /// No attempt is made: the stored-wire path alone, the code path
+    /// without the splice.
+    Skip,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SPLICED_ATTEMPTS: std::cell::Cell<SplicedAttempts> =
+        const { std::cell::Cell::new(SplicedAttempts::Normal) };
+}
+
+/// Runs `f` with spliced cylinder attempts run as `mode` (test hook).
+#[cfg(test)]
+pub(super) fn with_spliced_attempts<T>(mode: SplicedAttempts, f: impl FnOnce() -> T) -> T {
+    struct Reset(SplicedAttempts);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SPLICED_ATTEMPTS.with(|cell| cell.set(self.0));
+        }
+    }
+    let _reset = Reset(SPLICED_ATTEMPTS.with(|cell| cell.replace(mode)));
+    f()
+}
+
+/// Whether `face_data` is a cylinder wall whose touching inner cycles join
+/// its outer wire ([`remus_topology::touching_cycles::chart_walks`]), the
+/// faces a spliced attempt ([`with_spliced_cylinder_walks`]) is made for.
+pub(super) fn has_spliced_cylinder_walks(
+    topo: &Topology,
+    face_data: &remus_topology::face::Face,
+) -> Result<bool, crate::OperationsError> {
+    #[cfg(test)]
+    if SPLICED_ATTEMPTS.with(std::cell::Cell::get) == SplicedAttempts::Skip {
+        return Ok(false);
+    }
+    Ok(matches!(face_data.surface(), FaceSurface::Cylinder(_))
+        && !face_data.inner_wires().is_empty()
+        && remus_topology::touching_cycles::chart_walks(topo, face_data, true)?.spliced)
+}
+
+/// Runs `attempt` with cylinder walls read as their spliced walk by
+/// [`tessellate_nonplanar_cdt`].
+///
+/// A splice may only add a mesh: a caller treats an error here, or an
+/// attempt that emits no triangle, as no attempt at all, rolls back
+/// everything it wrote and runs the stored-wire path, so its result is
+/// exactly that path's, as without the splice.
+pub(super) fn with_spliced_cylinder_walks<T>(
+    attempt: impl FnOnce() -> Result<T, crate::OperationsError>,
+) -> Result<T, crate::OperationsError> {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SPLICE_CYLINDER_WALKS.with(|cell| cell.set(self.0));
+        }
+    }
+    #[cfg(test)]
+    if SPLICED_ATTEMPTS.with(std::cell::Cell::get) == SplicedAttempts::Fail {
+        return Err(crate::OperationsError::InvalidInput {
+            reason: "spliced attempt failed by the test hook".into(),
+        });
+    }
+    let _reset = Reset(SPLICE_CYLINDER_WALKS.with(|cell| cell.replace(true)));
+    let result = attempt();
+    #[cfg(test)]
+    if SPLICED_ATTEMPTS.with(std::cell::Cell::get) == SplicedAttempts::FailLate {
+        return Err(crate::OperationsError::InvalidInput {
+            reason: "spliced attempt failed late by the test hook".into(),
+        });
+    }
+    result
+}
+
 /// CDT-based tessellation for non-planar faces with exact boundary constraints.
 ///
 /// Projects shared edge points into (u,v) parameter space, generates interior
@@ -2919,12 +3008,23 @@ pub(super) fn tessellate_nonplanar_cdt(
     use remus_topology::edge::EdgeId;
 
     // A torus face's cycles that touch its outer wire join it into one
-    // boundary walk (see `touching_cycles`); other carriers keep their
+    // boundary walk (see `remus_topology::touching_cycles`), as they always
+    // have. A cylinder wall's (a unified boss wall's lower part, seam slit
+    // and upper ring) join only inside a spliced attempt
+    // ([`with_spliced_cylinder_walks`]), which its callers follow with the
+    // stored-wire path whenever the attempt fails. Other carriers keep their
     // wires exactly as stored.
-    let chart_wires = touching_cycles::chart_wires(
+    let chart_wires = remus_topology::touching_cycles::chart_walks(
         topo,
         face_data,
-        matches!(face_data.surface(), FaceSurface::Torus(_)),
+        match face_data.surface() {
+            FaceSurface::Torus(_) => true,
+            FaceSurface::Cylinder(_) => SPLICE_CYLINDER_WALKS.with(std::cell::Cell::get),
+            FaceSurface::Plane { .. }
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Nurbs(_) => false,
+        },
     )?;
     let outer_edges: &[remus_topology::wire::OrientedEdge] = &chart_wires.outer;
     let tol_dup = 1e-10;
@@ -3293,16 +3393,23 @@ pub(super) fn tessellate_nonplanar_cdt(
 
     // A spliced walk is a chart polygon only if its lift closes: the step
     // back from the last sample to the first, read in the unwrapped chart,
-    // must be one boundary step, not a period. A spliced torus boundary that
-    // still winds a period bounds no cut-open chart region; refuse it as an
-    // unspliced winding hole is refused below.
+    // must be one boundary step, not a period. A spliced boundary that still
+    // winds a period bounds no cut-open chart region; refuse it as an
+    // unspliced winding hole is refused below. Only the periodic coordinates
+    // are read: the angle u on both spliced carriers, and the tube angle v on
+    // a torus. A cylinder's v is an axial length, and a long axial edge that
+    // happens to end the walk is one step of any size.
     if chart_wires.spliced
         && let (Some(first), Some(last)) = (boundary_uv.first(), boundary_uv.last())
         && ((first.0 - last.0).abs() > std::f64::consts::PI
-            || (first.1 - last.1).abs() > std::f64::consts::PI)
+            || (matches!(face_data.surface(), FaceSurface::Torus(_))
+                && (first.1 - last.1).abs() > std::f64::consts::PI))
     {
         return Err(crate::OperationsError::InvalidInput {
-            reason: "torus boundary winds a parameter period".into(),
+            reason: format!(
+                "{} boundary winds a parameter period",
+                face_data.surface().type_tag()
+            ),
         });
     }
 
@@ -3910,6 +4017,7 @@ pub(super) fn tessellate_nonplanar_cdt(
             && let Some(extra) = stepped_rim_interior_points(
                 topo,
                 face_data,
+                outer_edges,
                 (u_min, u_max, v_min, v_max),
                 &boundary_uv,
                 n_u,
@@ -4800,8 +4908,12 @@ fn eval_surface_point(surface: &FaceSurface, u: f64, v: f64) -> Point3 {
 /// Interior `(u, v)` samples supporting the bands around a rim step on a
 /// cylinder/cone wall.
 ///
+/// `outer` is the outer boundary walk the chart triangulates: the stored
+/// outer wire, or with touching cycles spliced in (a unified wall's upper
+/// ring carries the top level, see `remus_topology::touching_cycles`).
+///
 /// Returns `None` when the face is not a stepped-rim wall (fewer than three
-/// distinct axial rim-circle levels on the outer wire), so plain two-level
+/// distinct axial rim-circle levels on the outer walk), so plain two-level
 /// walls keep exactly their existing mid-v row. Otherwise returns samples on
 /// full-width subdivision rows between consecutive rim levels — each band no
 /// taller than the base grid's u-column spacing — plus, under every boundary
@@ -4813,6 +4925,7 @@ fn eval_surface_point(surface: &FaceSurface, u: f64, v: f64) -> Point3 {
 fn stepped_rim_interior_points(
     topo: &Topology,
     face_data: &remus_topology::face::Face,
+    outer: &[remus_topology::wire::OrientedEdge],
     uv_range: (f64, f64, f64, f64),
     boundary_uv: &[(f64, f64)],
     n_u: usize,
@@ -4820,8 +4933,6 @@ fn stepped_rim_interior_points(
     let (u_min, u_max, v_min, v_max) = uv_range;
     let du = u_max - u_min;
     let tolerance = remus_math::tolerance::Tolerance::default().linear;
-    let wire = topo.wire(face_data.outer_wire()).ok();
-    let Some(wire) = wire else { return Ok(None) };
     let level_of = |point: Point3| -> Option<f64> {
         match face_data.surface() {
             FaceSurface::Cylinder(cyl) => Some((point - cyl.origin()).dot(cyl.axis())),
@@ -4848,12 +4959,12 @@ fn stepped_rim_interior_points(
     // rule: its vertices are wherever the intersection happened to end, and
     // seeding rows there changes meshes that blend and classification checks
     // on cross-drilled bores depend on (`pclass_curved_blend`).
-    let rim_and_axial_only = wire.edges().iter().all(|oriented| {
+    let rim_and_axial_only = outer.iter().all(|oriented| {
         topo.edge(oriented.edge())
             .is_ok_and(|edge| matches!(edge.curve(), EdgeCurve::Line | EdgeCurve::Circle(_)))
     });
     let mut levels = Vec::<f64>::new();
-    for oriented in wire.edges() {
+    for oriented in outer {
         let Ok(edge) = topo.edge(oriented.edge()) else {
             return Ok(None);
         };
@@ -6177,7 +6288,6 @@ mod collapsed_boundary;
 pub(super) mod cone_fold_repair;
 mod cylinder_strip;
 mod sheared_chart;
-mod touching_cycles;
 
 /// Prefer the carrier's own chart, then test great-circle frames against the
 /// entire sampled boundary. A meridian's normal alone does not identify the
