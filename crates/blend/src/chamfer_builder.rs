@@ -24,7 +24,7 @@ use crate::body_edit::EditScope;
 use crate::builder_utils::{
     RimRun, add_certified_curve_edge, add_contact_circle, face_axial_range, project_onto_axis,
     radial_distance, rebuild_rim_wall, refuse_non_line_rim_run_neighbors, rim_wire,
-    wire_radial_extremum,
+    wall_band_obstruction, wire_radial_extremum,
 };
 use crate::spine::Spine;
 use crate::stripe::{Stripe, StripeResult};
@@ -273,6 +273,8 @@ impl<'a> ChamferBuilder<'a> {
         let mut succeeded: Vec<EdgeId> = Vec::new();
         let mut failed: Vec<(EdgeId, BlendError)> = Vec::new();
         let mut stripe_results: Vec<StripeResult> = Vec::new();
+        // The setbacks each stripe was asked for, beside it.
+        let mut stripe_setbacks: Vec<(f64, f64)> = Vec::new();
 
         for (edge_id, d1, d2) in &all_edges {
             let result = compute_chamfer_stripe(topo, &adjacency, *edge_id, *d1, *d2);
@@ -281,6 +283,7 @@ impl<'a> ChamferBuilder<'a> {
                     touched_faces.insert(sr.stripe.face1);
                     touched_faces.insert(sr.stripe.face2);
                     stripe_results.push(sr);
+                    stripe_setbacks.push((*d1, *d2));
                     succeeded.push(*edge_id);
                 }
                 Err(e) => {
@@ -332,7 +335,7 @@ impl<'a> ChamferBuilder<'a> {
         // between the same cap and wall, under one band cone, are the one rim
         // they trace, and are rebuilt as it; nothing else changes order.
         let mut grouped = vec![false; stripe_results.len()];
-        for group in split_rim_groups(topo, &stripe_results)? {
+        for group in split_rim_groups(topo, &stripe_results, &stripe_setbacks)? {
             let lead = &stripe_results[group[0]].stripe;
             let edges: Vec<EdgeId> = group
                 .iter()
@@ -690,9 +693,14 @@ enum CapRimWire {
 }
 
 /// The single-arc stripes that together chamfer one rim a boolean split into
-/// arcs: each group is two or more stripes between the same two faces, on a
-/// band cone they share, whose arcs form one [`RimRun`]. The first index
-/// leads the group.
+/// arcs: each group is two or more stripes between the same two faces, asked
+/// for the same setbacks on the same faces, on a band cone they share, whose
+/// arcs form one [`RimRun`]. The first index leads the group.
+///
+/// The requested setbacks are compared exactly, and the cones' apexes at a
+/// fixed length tolerance: a rim asked for different setbacks on different
+/// arcs is no one band, however far from the origin it lies, and keeps one
+/// stripe per arc as before.
 ///
 /// # Errors
 ///
@@ -700,6 +708,7 @@ enum CapRimWire {
 fn split_rim_groups(
     topo: &Topology,
     stripes: &[StripeResult],
+    setbacks: &[(f64, f64)],
 ) -> Result<Vec<Vec<usize>>, BlendError> {
     let arc_cone = |sr: &StripeResult| -> Result<Option<(EdgeId, ConicalSurface)>, BlendError> {
         let (&[edge], FaceSurface::Cone(cone)) = (sr.stripe.spine.edges(), &sr.stripe.surface)
@@ -714,10 +723,19 @@ fn split_rim_groups(
     };
     let same_cone = |a: &ConicalSurface, b: &ConicalSurface| {
         let linear = remus_math::tolerance::Tolerance::new().linear;
-        let scale = (a.apex() - Point3::new(0.0, 0.0, 0.0)).length().max(1.0);
-        (a.apex() - b.apex()).length() <= linear * scale
+        (a.apex() - b.apex()).length() <= linear
             && a.axis().dot(b.axis()) >= 1.0 - 1e-12
             && (a.half_angle() - b.half_angle()).abs() <= 1e-9
+    };
+    // The setbacks on the lower- and higher-indexed face, bit for bit.
+    let asked = |index: usize| -> Option<(u64, u64)> {
+        let (d1, d2) = *setbacks.get(index)?;
+        let sr = &stripes[index].stripe;
+        Some(if sr.face1.index() <= sr.face2.index() {
+            (d1.to_bits(), d2.to_bits())
+        } else {
+            (d2.to_bits(), d1.to_bits())
+        })
     };
     let mut taken = vec![false; stripes.len()];
     let mut groups = Vec::new();
@@ -739,7 +757,11 @@ fn split_rim_groups(
         let mut group = vec![lead];
         let mut edges = vec![lead_edge];
         for other in lead + 1..stripes.len() {
-            if taken[other] || faces(&stripes[other]) != faces(&stripes[lead]) {
+            if taken[other]
+                || faces(&stripes[other]) != faces(&stripes[lead])
+                || asked(other).is_none()
+                || asked(other) != asked(lead)
+            {
                 continue;
             }
             if let Some((edge, cone)) = arc_cone(&stripes[other])?
@@ -961,7 +983,7 @@ fn closed_rim_info(
         }
     }
 
-    refuse_wall_setback(topo, wall_face, rim_edge, plate_center, wall_center, axis)?;
+    refuse_wall_setback(topo, wall_face, &run.edges, plate_center, wall_center, axis)?;
 
     Ok(Some(ClosedRimInfo {
         plane_face,
@@ -980,7 +1002,7 @@ fn closed_rim_info(
 fn refuse_wall_setback(
     topo: &Topology,
     wall_face: FaceId,
-    rim_edge: EdgeId,
+    rim: &[EdgeId],
     rim_center: Point3,
     contact_center: Point3,
     axis: Vec3,
@@ -997,10 +1019,25 @@ fn refuse_wall_setback(
     // left ahead, keeps a wall an earlier stripe has nearly used up bounded.
     let noise = 1e-9 * (1.0 + setback.abs());
     let extending = available <= noise && behind > noise;
+    let rim_edge = rim
+        .first()
+        .copied()
+        .ok_or_else(|| BlendError::InvalidInput {
+            reason: "a rim setback needs the rim's edges".to_string(),
+        })?;
     if !extending && setback.abs() >= available {
         return Err(BlendError::RadiusTooLarge {
             edge: rim_edge,
             max_radius: available.max(0.0),
+        });
+    }
+    // The extent alone admits a contact below where the wall is exposed on
+    // part of the turn; the band the setback removes must be wall all the way
+    // round.
+    if let Some(reach) = wall_band_obstruction(topo, wall_face, rim, rim_center, axis, setback)? {
+        return Err(BlendError::RadiusTooLarge {
+            edge: rim_edge,
+            max_radius: reach.min(available).max(0.0),
         });
     }
     Ok(())
@@ -1084,7 +1121,7 @@ fn assemble_closed_wall_rim(
         refuse_wall_setback(
             topo,
             current,
-            rim_edge,
+            &[rim_edge],
             rim_center,
             circles[index].center(),
             axis,
@@ -1193,7 +1230,7 @@ fn assemble_closed_rim(
     refuse_wall_setback(
         topo,
         current_wall,
-        rim.rim.first(),
+        &rim.rim.edges,
         rim.plate_circle.center(),
         rim.wall_circle.center(),
         rim.wall_circle.normal(),

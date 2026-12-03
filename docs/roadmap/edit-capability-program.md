@@ -959,7 +959,22 @@ main: taking it here changed the faces later blends of the same part see
 rebuilds), and with them the face counts of the shoulder edits
 (`regress_move_face_shoulder_clearance.rs`, the packaged face-move
 fixture). The chamfer builder, which makes one stripe per arc, groups the
-stripes of such a rim on one cone first.
+stripes of such a rim on one cone first, and only stripes asked for the
+same setbacks, bit for bit, whose cones share their apex within the fixed
+linear tolerance (a tolerance growing with the distance from the origin
+grouped a rim asked for 1.50 and 1.55 a million units out onto one cone).
+
+A full-turn setback removes the whole band of wall between the rim and the
+contact circle, so the wall must have material there all the way round. The
+wall's overall axial extent cannot tell: a boss standing 1 above a block
+corner is exposed to its foot on three quarters of the turn and only to the
+block top on the last. Every setback check (the fillet's and chamfer's, at
+detection and again before the rebuild) now also refuses when a boundary of
+the wall other than the rim and its doubly used seams reaches into that band
+(`wall_band_obstruction`; lines, circles and ellipses read exactly, NURBS by
+their control hull, anything else as reaching the rim). Without it, a 1.5
+round or chamfer of that boss's rim came back complete and valid with an
+open mesh.
 
 Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`
 profile, 16 local workers, main (`6d3f09b3`, with #2114 and #2121) and this
@@ -1004,7 +1019,15 @@ layouts, against closed-form volumes, strict validation, closed manifold
 meshes at two deflections, the band's carrier and contact wires, and
 material probes across the split points; each fails on main with a
 trimming failure on the corner layout; the back-face layout is the control
-on main's paths).
+on main's paths; and the review's two reproducers, each failing on the
+first revision of this change: a 1.5 round and chamfer of a boss 1 above the
+block corner refused while 0.5 builds against its closed form, and mixed
+setbacks on a split rim 1e6 from the origin refused while equal ones build
+one cone).
+
+Review (Sol 6.2, high) found both of those; they changed no generator
+verdict: the 0..1000 run after the fixes matches the one before them case
+for case, and the baseline is unchanged.
 
 Follow-ups: the trimming failures of top-edge, boss-seam and foot-ring
 fillets, the walker's cliffs, and partial chamfers of boss seams.

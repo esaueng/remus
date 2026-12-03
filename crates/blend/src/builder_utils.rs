@@ -1108,6 +1108,148 @@ pub fn rebuild_rim_wall(
     Ok((topo.add_face(face), contact_forward))
 }
 
+/// The nearest wall boundary inside the band a rim setback removes.
+///
+/// Moving a full-circle rim's contact `setback` along the axis removes the
+/// whole band of wall between the rim (at `origin`) and the contact circle,
+/// all the way round. That is only real when the wall has material there
+/// over the whole turn: no boundary of the wall other than the rim itself
+/// may reach into the band. The wall's overall axial extent cannot tell:
+/// a boss over a block corner is exposed down to its foot on one side and
+/// only down to the block top on the other, so a contact below the block top
+/// lies within the wall's extent and off its material.
+///
+/// Every edge of the wall's wires is checked except the rim's own edges and
+/// edges the wall uses twice (a periodic seam or a seam slit, which run
+/// across the band inside the material). Edge reaches are exact for lines,
+/// circles and ellipses and taken from the control hull of a positive-weight
+/// NURBS, so they never understate; an edge whose reach cannot be bounded
+/// counts as reaching the rim.
+///
+/// Returns `None` when the band is clear, and otherwise the depth into the
+/// band (measured from the rim, along the setback) of the nearest boundary,
+/// which bounds the setback that fits.
+///
+/// # Errors
+///
+/// Returns [`BlendError`] if the wall's topology cannot be read.
+pub fn wall_band_obstruction(
+    topo: &Topology,
+    wall: FaceId,
+    rim: &[EdgeId],
+    origin: Point3,
+    axis: Vec3,
+    setback: f64,
+) -> Result<Option<f64>, BlendError> {
+    let face = topo.face(wall)?;
+    let mut uses: Vec<(EdgeId, usize)> = Vec::new();
+    for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
+        for oe in topo.wire(wire)?.edges() {
+            match uses.iter_mut().find(|(e, _)| *e == oe.edge()) {
+                Some((_, n)) => *n += 1,
+                None => uses.push((oe.edge(), 1)),
+            }
+        }
+    }
+    let depth = setback.abs();
+    let sign = if setback >= 0.0 { 1.0 } else { -1.0 };
+    let noise = remus_math::tolerance::Tolerance::new().linear * (1.0 + depth);
+    let mut nearest: Option<f64> = None;
+    for (edge, count) in uses {
+        if count > 1 || rim.contains(&edge) {
+            continue;
+        }
+        let (near, far) = match edge_axial_bounds(topo, edge, origin, axis)? {
+            Some((lo, hi)) if sign > 0.0 => (lo, hi),
+            Some((lo, hi)) => (-hi, -lo),
+            None => (0.0, f64::INFINITY),
+        };
+        // The far end of the band is the contact itself: an edge at or short
+        // of it obstructs, as the extent check refuses a setback that
+        // reaches the wall's end. Edges ending at the rim's own level only
+        // touch the band's near end.
+        if far > noise && near <= depth {
+            let reach = near.max(0.0);
+            nearest = Some(nearest.map_or(reach, |n: f64| n.min(reach)));
+        }
+    }
+    Ok(nearest)
+}
+
+/// The `(min, max)` signed axial reach of one edge from `origin`, never
+/// understated: exact for lines, circles and ellipses (endpoints and the
+/// arc's interior extremes), the control hull for a NURBS with positive
+/// weights, `None` for anything else.
+fn edge_axial_bounds(
+    topo: &Topology,
+    edge: EdgeId,
+    origin: Point3,
+    axis: Vec3,
+) -> Result<Option<(f64, f64)>, BlendError> {
+    let e = topo.edge(edge)?;
+    let s = |p: Point3| axis.dot(p - origin);
+    let ends = [
+        s(topo.vertex(e.start())?.point()),
+        s(topo.vertex(e.end())?.point()),
+    ];
+    let mut lo = ends[0].min(ends[1]);
+    let mut hi = ends[0].max(ends[1]);
+    let conic = match e.curve() {
+        EdgeCurve::Line => return Ok(Some((lo, hi))),
+        EdgeCurve::Circle(c) => {
+            Some((c.center(), c.u_axis() * c.radius(), c.v_axis() * c.radius()))
+        }
+        EdgeCurve::Ellipse(el) => Some((
+            el.center(),
+            el.u_axis() * el.semi_major(),
+            el.v_axis() * el.semi_minor(),
+        )),
+        EdgeCurve::NurbsCurve(n) => {
+            if n.weights().iter().any(|w| !(w.is_finite() && *w > 0.0)) {
+                return Ok(None);
+            }
+            for &p in n.control_points() {
+                lo = lo.min(s(p));
+                hi = hi.max(s(p));
+            }
+            None
+        }
+        EdgeCurve::Parabola(_) | EdgeCurve::Hyperbola(_) => return Ok(None),
+    };
+    if let Some((center, u, v)) = conic {
+        // s(t) = s(center) + a cos t + b sin t on the curve's own parameter.
+        let (a, b) = (axis.dot(u), axis.dot(v));
+        let amplitude = a.hypot(b);
+        let mid = s(center);
+        let (t0, t1) = e.strict_domain().map_err(crate::edge_domain_input)?;
+        let (t0, t1) = (t0.min(t1), t0.max(t1));
+        let peak = b.atan2(a);
+        // Rounding in the trigonometry: the endpoints are exact vertex levels.
+        // A circle whose level varies by no more than that rounding (one
+        // square to the axis, up to roundoff in its frame) is read at its
+        // endpoints alone.
+        let pad = 1e-12 * (1.0 + mid.abs() + amplitude);
+        for (angle, value) in [
+            (peak, mid + amplitude + pad),
+            (peak + std::f64::consts::PI, mid - amplitude - pad),
+        ] {
+            let inside = t1 - t0 >= std::f64::consts::TAU || {
+                let shifted =
+                    angle - ((angle - t0) / std::f64::consts::TAU).floor() * std::f64::consts::TAU;
+                shifted <= t1
+            };
+            if inside && amplitude > pad {
+                lo = lo.min(value);
+                hi = hi.max(value);
+            }
+        }
+    }
+    if !(lo.is_finite() && hi.is_finite()) {
+        return Ok(None);
+    }
+    Ok(Some((lo, hi)))
+}
+
 /// How far a face's boundary reaches along the axis, either side of
 /// `origin`: [`wire_axial_range`] over all of its wires.
 ///

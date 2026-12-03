@@ -26,7 +26,7 @@ use crate::builder_utils::{
     FlippedNormalSurface, RimRun, add_certified_curve_edge, add_contact_circle, cylinder_of,
     face_axial_range, plane_of, project_onto_axis, radial_distance, rebuild_rim_wall,
     refuse_non_line_rim_neighbors, refuse_non_line_rim_run_neighbors, rim_wire,
-    surface_ref_or_adapter, wire_radial_extremum,
+    surface_ref_or_adapter, wall_band_obstruction, wire_radial_extremum,
 };
 use crate::corner;
 use crate::g1_chain;
@@ -1682,8 +1682,14 @@ fn closed_rim_info(topo: &Topology, stripe: &Stripe) -> Result<Option<ClosedRimI
         let (s_min, s_max) = face_axial_range(topo, wall_face, plate_center, axis)?;
         // The rim sits at s = 0 (the cap's plane); `available` is how far the
         // wall reaches from there in the direction the contact moved.
-        let available = if setback >= 0.0 { s_max } else { -s_min };
-        let shortening = available > 1e-9 * (1.0 + setback.abs());
+        let extent = if setback >= 0.0 { s_max } else { -s_min };
+        // The extent alone admits a contact below where the wall is exposed
+        // on part of the turn; the band the setback removes must be wall all
+        // the way round.
+        let obstruction =
+            wall_band_obstruction(topo, wall_face, &run.edges, plate_center, axis, setback)?;
+        let shortening = obstruction.is_some() || extent > 1e-9 * (1.0 + setback.abs());
+        let available = obstruction.map_or(extent, |reach| extent.min(reach));
         if shortening && setback.abs() >= available {
             // Report the achievable fillet radius, not the axial setback: they
             // coincide for a cylinder and differ by the generator slope on a
@@ -1878,8 +1884,17 @@ fn assemble_closed_rim(
         let ax = torus.z_axis();
         let setback = ax.dot(rim.wall_circle.center() - rim.plate_circle.center());
         let (s_min, s_max) = face_axial_range(topo, current_wall, rim.plate_circle.center(), ax)?;
-        let available = if setback >= 0.0 { s_max } else { -s_min };
-        let shortening = available > 1e-9 * (1.0 + setback.abs());
+        let extent = if setback >= 0.0 { s_max } else { -s_min };
+        let obstruction = wall_band_obstruction(
+            topo,
+            current_wall,
+            &rim.rim.edges,
+            rim.plate_circle.center(),
+            ax,
+            setback,
+        )?;
+        let shortening = obstruction.is_some() || extent > 1e-9 * (1.0 + setback.abs());
+        let available = obstruction.map_or(extent, |reach| extent.min(reach));
         if shortening && setback.abs() >= available {
             let scale = if setback.abs() > 0.0 {
                 available / setback.abs()

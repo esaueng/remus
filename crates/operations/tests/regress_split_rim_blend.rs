@@ -25,6 +25,7 @@
 
 use std::f64::consts::{PI, TAU};
 
+use remus_blend::chamfer_builder::ChamferBuilder;
 use remus_check::classify::PointClassification::{self, Inside, Outside};
 use remus_check::classify::{ClassifyOptions, classify_point};
 use remus_math::mat::Mat4;
@@ -91,24 +92,38 @@ impl Layout {
 }
 
 fn part(topo: &mut Topology, layout: Layout) -> SolidId {
+    part_at(topo, layout, H, 0.0)
+}
+
+/// The part with a boss `height` tall, moved `shift` along `+x`.
+fn part_at(topo: &mut Topology, layout: Layout, height: f64, shift: f64) -> SolidId {
     let block = make_box(topo, WIDTH, DEPTH, TOP).unwrap();
-    let boss = make_cylinder(topo, R, H).unwrap();
+    let boss = make_cylinder(topo, R, height).unwrap();
     let (cx, cy) = layout.axis();
     transform_solid(topo, boss, &Mat4::translation(cx, cy, 0.0)).unwrap();
     let fused = fuse_solids(topo, &[block, boss]).unwrap();
     unify_faces_checked(topo, fused).unwrap();
+    if shift != 0.0 {
+        transform_solid(topo, fused, &Mat4::translation(shift, 0.0, 0.0)).unwrap();
+    }
     fused
 }
 
 /// The boss's top rim: the circle edges at the boss's top.
 fn top_rim(topo: &Topology, solid: SolidId) -> Vec<EdgeId> {
+    rim_at(topo, solid, H)
+}
+
+/// The circle edges of radius `R` at `height`.
+fn rim_at(topo: &Topology, solid: SolidId, height: f64) -> Vec<EdgeId> {
     solid_edges(topo, solid)
         .unwrap()
         .into_iter()
         .filter(|&edge| {
             let edge = topo.edge(edge).unwrap();
             matches!(edge.curve(), EdgeCurve::Circle(circle)
-                if (circle.radius() - R).abs() < 1e-9 && (circle.center().z() - H).abs() < 1e-9)
+                if (circle.radius() - R).abs() < 1e-9
+                    && (circle.center().z() - height).abs() < 1e-9)
         })
         .collect()
 }
@@ -367,4 +382,158 @@ fn assert_cap_ring(topo: &Topology, solid: SolidId, radius: f64, context: &str) 
     }
     assert!((turn - TAU).abs() < 1e-9, "{context}: cap turns {turn}");
     uses.len()
+}
+
+/// A blend result that reports success must be a closed, valid solid; a
+/// refusal (an error, or the failed edges of a partial result) is fine.
+/// Returns whether it built.
+fn built_sound(
+    topo: &Topology,
+    sharp: SolidId,
+    result: Result<remus_blend::BlendResult, String>,
+    context: &str,
+) -> bool {
+    let Ok(result) = result else {
+        return false;
+    };
+    if result.is_partial || !result.failed.is_empty() || result.solid == sharp {
+        return false;
+    }
+    let report = validate_solid(topo, result.solid).unwrap();
+    assert_eq!(report.error_count(), 0, "{context}: {report:?}");
+    for deflection in [0.05, 0.01] {
+        let mesh = tessellate_solid(topo, result.solid, deflection).unwrap();
+        assert_eq!(
+            boundary_edge_count(&mesh),
+            0,
+            "{context}: open mesh at {deflection}"
+        );
+        assert_eq!(
+            non_manifold_edge_count(&mesh),
+            0,
+            "{context} at {deflection}"
+        );
+    }
+    true
+}
+
+/// A boss on the block's corner standing 1 above the block top: its wall is
+/// exposed down to its foot over three quarters of the turn, and only down
+/// to the block top (1 below the rim) over the last quarter. A 1.5 round or
+/// chamfer of the rim would put its wall contact 0.5 below the block top, off
+/// the wall over that quarter, so it must not ship as a full band: before
+/// the fix both came back complete and valid with an open mesh (34 and 26
+/// boundary edges at 0.05). A 0.5 round and chamfer stay above the block top
+/// and build, against their closed forms.
+#[test]
+fn a_rim_setback_past_where_the_wall_is_exposed_is_refused() {
+    const HEIGHT: f64 = 21.0;
+    let layout = Layout::BackCorner;
+    // The boss above the block top is a full cylinder 1 tall; the block
+    // keeps a quarter of the boss's footprint, which stands on its top.
+    let sharp_volume =
+        (PI * R * R).mul_add(0.75f64.mul_add(TOP, HEIGHT - TOP), WIDTH * DEPTH * TOP);
+    for (kind, size) in [
+        ("fillet", 1.5),
+        ("chamfer", 1.5),
+        ("fillet", 0.5),
+        ("chamfer", 0.5),
+    ] {
+        let context = format!("{kind} {size} on a boss 1 above the block");
+        let mut topo = Topology::new();
+        let sharp = part_at(&mut topo, layout, HEIGHT, 0.0);
+        let rim = rim_at(&topo, sharp, HEIGHT);
+        assert!(rim.len() > 1, "{context}: the fuse left the rim whole");
+        let result = if kind == "fillet" {
+            fillet_cascade(&mut topo, sharp, &rim, size)
+        } else {
+            chamfer_v2(&mut topo, sharp, &rim, size, size)
+        }
+        .map_err(|error| error.to_string());
+        let solid = result.as_ref().map(|r| r.solid).ok();
+        let built = built_sound(&topo, sharp, result, &context);
+        if size > HEIGHT - TOP {
+            // Sound if it built at all; this rebuild must not be what built it.
+            if built {
+                let solid = solid.unwrap();
+                assert!(
+                    solid_faces(&topo, solid).unwrap().iter().all(|&face| {
+                        !matches!(
+                            topo.face(face).unwrap().surface(),
+                            FaceSurface::Torus(_) | FaceSurface::Cone(_)
+                        )
+                    }),
+                    "{context}: a full band below the block top"
+                );
+            }
+            continue;
+        }
+        assert!(built, "{context}: refused");
+        let solid = solid.unwrap();
+        let removed = if kind == "fillet" {
+            let spandrel = size * size * (1.0 - PI / 4.0);
+            let centroid = size * 3.0f64.mul_add(-PI, 10.0) / 3.0f64.mul_add(-PI, 12.0);
+            TAU * spandrel * (R - centroid)
+        } else {
+            PI * size * size * size.mul_add(-1.0 / 3.0, R)
+        };
+        let volume = solid_volume(&topo, solid, 0.01).unwrap();
+        let expected = sharp_volume - removed;
+        assert!(
+            (volume - expected).abs() <= 1e-9 * expected,
+            "{context}: volume {volume}, closed form {expected}"
+        );
+    }
+}
+
+/// Far from the origin, a split rim asked for 1.50 on one arc and 1.55 on
+/// the others is no one band: before the fix the arcs' cones were compared
+/// at a tolerance that grows with the distance from the origin (0.1 at 1e6),
+/// so the arcs were grouped and the whole rim chamfered at one of the two
+/// setbacks, reported as a success. It refuses, as an unsplit request it
+/// cannot build does; the same rim asked for 1.5 all round still builds
+/// one cone there.
+#[test]
+fn mixed_setbacks_on_a_split_rim_far_from_the_origin_are_refused() {
+    const SHIFT: f64 = 1.0e6;
+    let layout = Layout::BackCorner;
+    for mixed in [true, false] {
+        let context = format!(
+            "{} setbacks at x + 1e6",
+            if mixed { "mixed" } else { "equal" }
+        );
+        let mut topo = Topology::new();
+        let sharp = part_at(&mut topo, layout, H, SHIFT);
+        let rim = top_rim(&topo, sharp);
+        assert!(rim.len() > 1, "{context}: the fuse left the rim whole");
+        let mut builder = ChamferBuilder::new(&mut topo, sharp);
+        if mixed {
+            builder.add_edges_symmetric(&rim[..1], 1.50);
+            builder.add_edges_symmetric(&rim[1..], 1.55);
+        } else {
+            builder.add_edges_symmetric(&rim, 1.5);
+        }
+        let result = builder.build().map_err(|error| error.to_string());
+        let solid = result.as_ref().map(|r| r.solid).ok();
+        let built = built_sound(&topo, sharp, result, &context);
+        if mixed {
+            assert!(!built, "{context}: built one band for two setbacks");
+            continue;
+        }
+        assert!(built, "{context}: refused");
+        let solid = solid.unwrap();
+        let cones = solid_faces(&topo, solid)
+            .unwrap()
+            .into_iter()
+            .filter(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cone(_)))
+            .count();
+        assert_eq!(cones, 1, "{context}: one cone band");
+        let removed = PI * 1.5 * 1.5 * 1.5f64.mul_add(-1.0 / 3.0, R);
+        let expected = layout.sharp_volume() - removed;
+        let volume = solid_volume(&topo, solid, 0.01).unwrap();
+        assert!(
+            (volume - expected).abs() <= 1e-7 * expected,
+            "{context}: volume {volume}, closed form {expected}"
+        );
+    }
 }
