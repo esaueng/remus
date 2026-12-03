@@ -7,18 +7,15 @@
 //! interior.
 
 use remus_math::aabb::Aabb3;
-use remus_math::compact_sort::CompactSort;
-use remus_math::curves::Circle3D;
 use remus_math::det_hash::{DetHashMap, DetHashSet};
 use remus_math::tolerance::Tolerance;
-use remus_math::vec::{Point2, Point3, Vec2, Vec3};
+use remus_math::vec::{Point2, Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 use remus_topology::vertex::Vertex;
 
-use crate::builder::classify_2d::{PlanarLoopEdge, point_in_planar_loop};
 use crate::ds::{GfaArena, Interference, IntersectionCurveDS, Pave, PaveBlock, PaveBlockId};
 use crate::error::AlgoError;
 
@@ -400,7 +397,6 @@ fn process_coplanar_pair(
             face: face_a,
             edges: &edges_a,
             polygon: &poly_a,
-            frame: &frame,
         },
         tol,
         qualified_splines,
@@ -415,7 +411,6 @@ fn process_coplanar_pair(
             face: face_b,
             edges: &edges_b,
             polygon: &poly_b,
-            frame: &frame,
         },
         tol,
         qualified_splines,
@@ -450,7 +445,6 @@ struct CoplanarTarget<'a> {
     face: FaceId,
     edges: &'a [BoundaryEdge],
     polygon: &'a [Point2],
-    frame: &'a PlaneFrame2D,
 }
 
 #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -477,15 +471,6 @@ fn create_boundary_sections(
                 eid,
                 tol,
                 qualified_splines.contains(&eid),
-            )?
-            || arc_overlap_covered(
-                topo,
-                index.curves_of(arena, face_a, face_b),
-                face_a,
-                face_b,
-                eid,
-                &target,
-                tol,
             )?
         {
             continue;
@@ -843,438 +828,6 @@ fn matching_boundary_section_exists<'s>(
     }))
 }
 
-/// The target face's outer loop as exact lines and arcs in its frame, or
-/// `None` when an edge is another curve or a circle off the frame's plane.
-///
-/// The chord polygon in [`CoplanarTarget::polygon`] is the geometry only
-/// where every edge is a line; a proof read off it would miss what an arc
-/// edge bulges over. The coverage proof below reads this loop instead and
-/// abstains whenever it cannot be built.
-fn target_loop_edges(
-    topo: &Topology,
-    target: &CoplanarTarget<'_>,
-    tol: Tolerance,
-) -> Result<Option<Vec<PlanarLoopEdge>>, AlgoError> {
-    let normal = target.frame.u_axis.cross(target.frame.v_axis);
-    let mut edges = Vec::with_capacity(target.edges.len());
-    for &(eid, start, end, p3_start, p3_end) in target.edges {
-        let edge = topo.edge(eid)?;
-        match edge.curve() {
-            EdgeCurve::Line => edges.push(PlanarLoopEdge::Segment(start, end)),
-            EdgeCurve::Circle(circle) => {
-                if circle.normal().cross(normal).length() > tol.angular.max(1e-9) {
-                    return Ok(None);
-                }
-                let center = target.frame.project(circle.center());
-                if edge.start() == edge.end() {
-                    // A closed edge is a loop of its own; containment does
-                    // not read its sense.
-                    edges.push(PlanarLoopEdge::Circle {
-                        center,
-                        radius: circle.radius(),
-                        sense: 1.0,
-                    });
-                    continue;
-                }
-                let (d0, d1) = super::helpers::authoritative_edge_domain(
-                    edge,
-                    eid,
-                    "coplanar exact target loop",
-                )?;
-                let mid = edge
-                    .curve()
-                    .evaluate_with_endpoints(0.5 * (d0 + d1), p3_start, p3_end);
-                edges.push(PlanarLoopEdge::Arc {
-                    center,
-                    radius: circle.radius(),
-                    start,
-                    mid: target.frame.project(mid),
-                    end,
-                });
-            }
-            EdgeCurve::Ellipse(_)
-            | EdgeCurve::Hyperbola(_)
-            | EdgeCurve::Parabola(_)
-            | EdgeCurve::NurbsCurve(_) => return Ok(None),
-        }
-    }
-    Ok((!edges.is_empty()).then_some(edges))
-}
-
-/// A boundary circle edge of the source face read in the target's frame:
-/// its centre, radius, and the frame angle of its parameter `t`, which is
-/// `theta0 + sense * t`.
-struct FrameArc {
-    center: Point2,
-    radius: f64,
-    theta0: f64,
-    sense: f64,
-}
-
-impl FrameArc {
-    fn new(circle: &Circle3D, frame: &PlaneFrame2D, tol: Tolerance) -> Option<Self> {
-        let normal = frame.u_axis.cross(frame.v_axis);
-        if circle.normal().cross(normal).length() > tol.angular.max(1e-9) {
-            return None;
-        }
-        let center = frame.project(circle.center());
-        let angle = |t: f64| {
-            let p = frame.project(circle.evaluate(t)) - center;
-            p.y().atan2(p.x())
-        };
-        let theta0 = angle(0.0);
-        let quarter = (angle(std::f64::consts::FRAC_PI_2) - theta0).sin();
-        Some(Self {
-            center,
-            radius: circle.radius(),
-            theta0,
-            sense: if quarter < 0.0 { -1.0 } else { 1.0 },
-        })
-    }
-
-    /// The circle parameter of frame angle `theta`, in `[lo, lo + TAU)`.
-    fn parameter(&self, theta: f64, lo: f64) -> f64 {
-        lo + (self.sense * (theta - self.theta0) - lo).rem_euclid(std::f64::consts::TAU)
-    }
-
-    fn point(&self, t: f64) -> Point2 {
-        let theta = self.sense.mul_add(t, self.theta0);
-        Point2::new(
-            self.radius.mul_add(theta.cos(), self.center.x()),
-            self.radius.mul_add(theta.sin(), self.center.y()),
-        )
-    }
-}
-
-/// Frame angles where the circle on `center` and `radius` crosses one edge
-/// of an exact loop, or `None` when the edge comes within `eps` of the
-/// circle without a clean crossing: a tangency, an arc on the circle itself,
-/// or a crossing within `eps` of the edge's end.
-///
-/// A segment's crossings are the roots of the quadratic `|a - center + s
-/// (b - a)|² = radius²`, clipped to the segment. A line whose distance from
-/// the centre is within `eps` of the radius is tangent within the band: it
-/// is no proof if any of the segment lies within `radius + eps` of the
-/// centre, wherever the foot of the perpendicular falls.
-fn circle_crossings(
-    center: Point2,
-    radius: f64,
-    edge: PlanarLoopEdge,
-    eps: f64,
-    out: &mut Vec<f64>,
-) -> Option<()> {
-    use std::f64::consts::{PI, TAU};
-    let angle = |p: Point2| (p.y() - center.y()).atan2(p.x() - center.x());
-    match edge {
-        PlanarLoopEdge::Segment(a, b) => {
-            let d = b - a;
-            let length = d.length();
-            if length <= eps {
-                // A segment shorter than the band crosses nothing it could
-                // be told apart from: no proof if it is near the circle.
-                let near = |p: Point2| ((p - center).length() - radius).abs() <= eps;
-                return (!near(a) && !near(b)).then_some(());
-            }
-            let f = a - center;
-            // Distances along the segment, from `a`, where the line meets
-            // the circle of radius `r`: `s² + 2 p s + q = 0` with `p` the
-            // foot's offset and `q = |f|² - r²`.
-            let dir = d * (1.0 / length);
-            let foot = f.x().mul_add(dir.x(), f.y() * dir.y());
-            let h = f.x().mul_add(dir.y(), -f.y() * dir.x()).abs();
-            let roots = |r: f64| -> Option<(f64, f64)> {
-                if h >= r {
-                    return None;
-                }
-                let half = ((r - h) * (r + h)).sqrt();
-                Some((-foot - half, -foot + half))
-            };
-            let meets_segment = |(s0, s1): (f64, f64)| s1 >= 0.0 && s0 <= length;
-            if (h - radius).abs() <= eps {
-                // Tangent within the band.
-                return match roots(radius + eps) {
-                    Some(span) if meets_segment(span) => None,
-                    _ => Some(()),
-                };
-            }
-            if let Some((s0, s1)) = roots(radius) {
-                for s in [s0, s1] {
-                    if s.abs() <= eps || (s - length).abs() <= eps {
-                        return None;
-                    }
-                    if s > 0.0 && s < length {
-                        out.push(angle(a + dir * s));
-                    }
-                }
-            }
-            Some(())
-        }
-        PlanarLoopEdge::Arc {
-            center: c2,
-            radius: r2,
-            start,
-            mid,
-            end,
-        } => {
-            let from = (start.y() - c2.y()).atan2(start.x() - c2.x());
-            let half =
-                ((mid.y() - c2.y()).atan2(mid.x() - c2.x()) - from + PI).rem_euclid(TAU) - PI;
-            let to = (end.y() - c2.y()).atan2(end.x() - c2.x());
-            let sweep = if half >= 0.0 {
-                (to - from).rem_euclid(TAU)
-            } else {
-                -(from - to).rem_euclid(TAU)
-            };
-            circle_circle_crossings(center, radius, (c2, r2), (from, sweep), eps, out)
-        }
-        PlanarLoopEdge::Circle {
-            center: c2,
-            radius: r2,
-            ..
-        } => circle_circle_crossings(center, radius, (c2, r2), (0.0, TAU), eps, out),
-    }
-}
-
-/// Whether `p` lies within `eps` of a segment of `edges`. The exact loop
-/// classifier abstains near arcs and vertices but not along a segment's
-/// interior, where a probe's side is not decided.
-fn near_loop_segment(p: Point2, edges: &[PlanarLoopEdge], eps: f64) -> bool {
-    edges.iter().any(|&edge| match edge {
-        PlanarLoopEdge::Segment(a, b) => {
-            let d = b - a;
-            let dd = d.x().mul_add(d.x(), d.y() * d.y());
-            let f = p - a;
-            let s = if dd > 0.0 {
-                (f.x().mul_add(d.x(), f.y() * d.y()) / dd).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            (a + d * s - p).length() <= eps
-        }
-        PlanarLoopEdge::Arc { .. } | PlanarLoopEdge::Circle { .. } => false,
-    })
-}
-
-/// [`circle_crossings`] for an arc of the circle `(c2, r2)` starting at
-/// angle `from` about `c2` and sweeping `sweep` (signed).
-///
-/// The crossings are computed in a frame on `center`: at distance `a =
-/// (d + (r1 - r2)(r1 + r2) / d) / 2` along the line of centres and `h =
-/// sqrt((r1 - a)(r1 + a))` across it, which neither squares a radius nor
-/// subtracts two squares. Separation by more than `eps` (apart, or one
-/// inside the other) is decided by comparisons alone; every other case
-/// that is not a clean crossing is no proof: within `eps` of tangency or of
-/// coincidence, a radius more than [`MAX_RADIUS_TO_OFFSET`] times the
-/// distance between the centres or more than [`MAX_RADIUS_TO_BAND`] times
-/// `eps`, crossings within `eps` of each other
-/// (`h <= eps`), a computed crossing more than `eps` off either circle, or a
-/// crossing at the arc's end.
-fn circle_circle_crossings(
-    center: Point2,
-    radius: f64,
-    (c2, r2): (Point2, f64),
-    (from, sweep): (f64, f64),
-    eps: f64,
-    out: &mut Vec<f64>,
-) -> Option<()> {
-    use std::f64::consts::TAU;
-    let offset = c2 - center;
-    let d = offset.length();
-    if d > radius + r2 + eps || d < (radius - r2).abs() - eps {
-        return Some(());
-    }
-    if d <= (radius - r2).abs() + eps
-        || d >= radius + r2 - eps
-        || radius.max(r2) > MAX_RADIUS_TO_OFFSET * d
-        || radius.max(r2) > MAX_RADIUS_TO_BAND * eps
-    {
-        return None;
-    }
-    let along_centres = offset * (1.0 / d);
-    let across = Vec2::new(-along_centres.y(), along_centres.x());
-    let a = 0.5 * (d + (radius - r2) * (radius + r2) / d);
-    let h_squared = (radius - a) * (radius + a);
-    if h_squared.is_nan() || h_squared <= 0.0 {
-        return None;
-    }
-    let h = h_squared.sqrt();
-    if h <= eps {
-        return None;
-    }
-    let margin = 2.0 * eps / r2;
-    let closed = sweep.abs() >= TAU;
-    let mut found = [0.0; 2];
-    let mut count = 0;
-    for q in [
-        along_centres * a + across * h,
-        along_centres * a - across * h,
-    ] {
-        // `q` from `center`, `from_c2` from `c2`: both must put the crossing
-        // on their circle.
-        let from_c2 = q - offset;
-        if (q.length() - radius).abs() > eps || (from_c2.length() - r2).abs() > eps {
-            return None;
-        }
-        let phi = from_c2.y().atan2(from_c2.x());
-        let along = (sweep.signum() * (phi - from)).rem_euclid(TAU);
-        if !closed
-            && (along <= margin || along >= TAU - margin || (along - sweep.abs()).abs() <= margin)
-        {
-            // A crossing at the arc's end: no proof.
-            return None;
-        }
-        if closed || along < sweep.abs() {
-            found[count] = q.y().atan2(q.x());
-            count += 1;
-        }
-    }
-    out.extend_from_slice(&found[..count]);
-    Some(())
-}
-
-/// The largest radius, as a multiple of the distance between two circles'
-/// centres, at which [`circle_circle_crossings`] reads their crossings; past
-/// it the circles meet at an angle under `1e-6` and their crossings move
-/// far along them for a rounding of either.
-const MAX_RADIUS_TO_OFFSET: f64 = 1e6;
-
-/// The largest radius of a circle, as a multiple of the band, that
-/// [`arc_overlap_covered`] and [`circle_circle_crossings`] read: angles are
-/// carried to a few ulps of a turn (about `1e-15`) and lengths to a few ulps
-/// of the radius, which past this is more than a hundredth of the band.
-const MAX_RADIUS_TO_BAND: f64 = 1e13;
-
-/// True when the stretch of the boundary circle `eid` that lies inside the
-/// target face (read on its exact outer loop) is already carried by
-/// same-circle sections of the face pair, so its chord adds nothing.
-///
-/// The regular FF phase sections a circle edge where it runs inside the
-/// partner face (a cutter's rim arc across a block top), split at that
-/// face's boundary and at the vertices it meets there, so the pieces need
-/// not match the edge end to end and [`matching_boundary_section_exists`]
-/// misses them; the chord would then cross the face beside the arc and leave
-/// the splitter a lens it cannot partition. The edge is skipped only when
-/// every stretch of it inside the target is covered by those sections:
-/// the circle is cut at its exact crossings with the target's loop, and
-/// each piece is either covered by the union of the sections' parameter
-/// ranges or classified outside at its midpoint. Crossings are never merged:
-/// two within the band of each other in length along the circle (a stretch
-/// inside too short to tell apart, or a near tangency) are no proof. A loop
-/// with another curve, a tangency, a circle too large for its parameters to
-/// resolve the band, an uncovered piece whose side is not decided, or an
-/// uncovered piece inside is no proof either, and the edge is sectioned as
-/// before. At least one piece must be decided inside.
-#[allow(clippy::too_many_arguments)]
-fn arc_overlap_covered<'s>(
-    topo: &Topology,
-    sections: impl Iterator<Item = &'s IntersectionCurveDS>,
-    face_a: FaceId,
-    face_b: FaceId,
-    eid: remus_topology::edge::EdgeId,
-    target: &CoplanarTarget<'_>,
-    tol: Tolerance,
-) -> Result<bool, AlgoError> {
-    use std::f64::consts::TAU;
-    let edge = topo.edge(eid)?;
-    let EdgeCurve::Circle(circle) = edge.curve() else {
-        return Ok(false);
-    };
-    let Some(arc) = FrameArc::new(circle, target.frame, tol) else {
-        return Ok(false);
-    };
-    let Some(target_loop) = target_loop_edges(topo, target, tol)? else {
-        return Ok(false);
-    };
-    let (d0, d1) = super::helpers::authoritative_edge_domain(edge, eid, "coplanar arc coverage")?;
-    let (lo, hi) = (d0.min(d1), d0.max(d1));
-    let eps = tol.linear * 10.0;
-    if circle.radius() > MAX_RADIUS_TO_BAND * eps {
-        return Ok(false);
-    }
-    let margin = eps / circle.radius().max(tol.linear);
-    if hi - lo <= 4.0 * margin {
-        return Ok(false);
-    }
-    let mut crossings = Vec::new();
-    for &target_edge in &target_loop {
-        if circle_crossings(arc.center, arc.radius, target_edge, eps, &mut crossings).is_none() {
-            return Ok(false);
-        }
-    }
-    // Every crossing on the circle, as a parameter in `[lo, lo + TAU)`.
-    // Exact duplicates cannot occur: a crossing at a vertex of the loop is
-    // already no proof (above).
-    let mut cuts: Vec<f64> = crossings
-        .into_iter()
-        .map(|theta| arc.parameter(theta, lo))
-        .collect();
-    cuts.compact_sort_by(f64::total_cmp);
-    let band = 2.0 * margin;
-    let wraps = cuts.len() >= 2 && cuts[0] + TAU - cuts[cuts.len() - 1] <= band;
-    if wraps || cuts.windows(2).any(|pair| pair[1] - pair[0] <= band) {
-        return Ok(false);
-    }
-    cuts.retain(|&t| t > lo && t < hi);
-    let mut bounds = Vec::with_capacity(cuts.len() + 2);
-    bounds.push(lo);
-    bounds.extend(cuts);
-    bounds.push(hi);
-    // The parameter ranges, on this edge's circle, of the pair's same-circle
-    // sections.
-    let mut covered: Vec<(f64, f64)> = Vec::new();
-    for c in sections {
-        let EdgeCurve::Circle(existing) = &c.curve else {
-            continue;
-        };
-        let shares_face =
-            c.face_a == face_a || c.face_a == face_b || c.face_b == face_a || c.face_b == face_b;
-        if !shares_face
-            || (existing.center() - circle.center()).length() > eps
-            || (existing.radius() - circle.radius()).abs() > eps
-            || existing.normal().cross(circle.normal()).length() > tol.angular.max(1e-9)
-        {
-            continue;
-        }
-        let at = |t: f64| lo + (circle.project(existing.evaluate(t)) - lo).rem_euclid(TAU);
-        let (s, e) = (at(c.t_range.0), at(c.t_range.1));
-        let m = at(0.5 * (c.t_range.0 + c.t_range.1));
-        let (first, last) = (s.min(e), s.max(e));
-        if first < m && m < last {
-            covered.push((first, last));
-        } else {
-            covered.push((last, lo + TAU));
-            covered.push((lo, first));
-        }
-    }
-    covered.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut union: Vec<(f64, f64)> = Vec::new();
-    for (a, b) in covered {
-        match union.last_mut() {
-            Some(last) if a <= last.1 + 2.0 * margin => last.1 = last.1.max(b),
-            _ => union.push((a, b)),
-        }
-    }
-    let mut any_inside = false;
-    for pair in bounds.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        let is_covered = union
-            .iter()
-            .any(|&(u, v)| u <= a + 2.0 * margin && v >= b - 2.0 * margin);
-        let probe = arc.point(0.5 * (a + b));
-        let side = if near_loop_segment(probe, &target_loop, eps) {
-            None
-        } else {
-            point_in_planar_loop(probe, &target_loop, eps)
-        };
-        match (side, is_covered) {
-            (Some(true), true) => any_inside = true,
-            (Some(false), _) | (None, true) => {}
-            (Some(true) | None, false) => return Ok(false),
-        }
-    }
-    Ok(any_inside)
-}
-
 /// True when a boundary edge is a shared boundary segment of the target face:
 /// both endpoints lie on the SAME target boundary edge (collinear with it).
 /// Such an edge is the faces' common boundary, not a dividing section. An edge
@@ -1620,6 +1173,7 @@ fn point_on_segment_2d(pt: Point2, a: Point2, b: Point2, tol: f64) -> bool {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+    use remus_math::curves::Circle3D;
 
     fn oracle_polygon(topo: &mut Topology, coordinates: &[(f64, f64)]) -> FaceId {
         use remus_topology::wire::{OrientedEdge, Wire};
@@ -2115,9 +1669,29 @@ mod tests {
         eid: remus_topology::edge::EdgeId,
         existing: &[(f64, f64)],
     ) -> usize {
+        sections_added_in(
+            topo,
+            circle,
+            Point3::new(0.0, 0.0, 0.0),
+            target,
+            eid,
+            existing,
+        )
+    }
+
+    /// [`sections_added_on`] in a frame on `origin`, as the phase places it
+    /// on a face's first vertex.
+    fn sections_added_in(
+        topo: &mut Topology,
+        circle: &Circle3D,
+        origin: Point3,
+        target: FaceId,
+        eid: remus_topology::edge::EdgeId,
+        existing: &[(f64, f64)],
+    ) -> usize {
         let source = oracle_polygon(topo, &[(5.0, 5.0), (6.0, 5.0), (6.0, 6.0)]);
         let third = oracle_polygon(topo, &[(7.0, 5.0), (8.0, 5.0), (8.0, 6.0)]);
-        let frame = PlaneFrame2D::new(Vec3::new(0.0, 0.0, 1.0), Point3::new(0.0, 0.0, 0.0));
+        let frame = PlaneFrame2D::new(Vec3::new(0.0, 0.0, 1.0), origin);
         let edge = topo.edge(eid).unwrap();
         let (p0, p1) = (
             topo.vertex(edge.start()).unwrap().point(),
@@ -2152,7 +1726,6 @@ mod tests {
                 face: target,
                 edges: &target_edges,
                 polygon: &polygon,
-                frame: &frame,
             },
             Tolerance::new(),
             &DetHashSet::default(),
@@ -2160,78 +1733,6 @@ mod tests {
         )
         .unwrap();
         arena.curves.len() - before
-    }
-
-    /// Review of #2128: a boundary arc's chord is skipped only when the
-    /// same-circle sections of the pair cover the arc's whole stretch inside
-    /// the target face. The arc from 0.8 down to -0.8 crosses the rectangle
-    /// `[0.6, 1.1] × [-0.6, -0.2]` between about -0.644 and -0.201: a section
-    /// over `(0.55, 0.65)`, above the rectangle, leaves that stretch bare and
-    /// the chord is sectioned as without it; sections covering it, stored
-    /// either way, in two pieces or in another turn of the period, suppress
-    /// it, and one covering only part of it or another part of the circle
-    /// does not.
-    #[test]
-    fn arc_chord_is_skipped_only_where_sections_cover_its_overlap() {
-        use std::f64::consts::TAU;
-        type Case = ((f64, f64), &'static [(f64, f64)], usize);
-        let cases: [Case; 10] = [
-            ((0.8, -0.8), &[], 1),
-            ((0.8, -0.8), &[(0.55, 0.65)], 1),
-            ((0.8, -0.8), &[(2.9, 3.4)], 1),
-            ((0.8, -0.8), &[(-0.7, -0.3)], 1),
-            ((0.8, -0.8), &[(-0.7, -0.15)], 0),
-            ((-0.8, 0.8), &[(-0.15, -0.7)], 0),
-            ((0.8, -0.8), &[(-0.7, -0.4), (-0.4, -0.15)], 0),
-            ((0.8, -0.8), &[(TAU - 0.7, TAU - 0.15)], 0),
-            ((TAU - 0.8, TAU + 0.8), &[(-0.7, -0.15)], 0),
-            ((TAU - 0.8, TAU + 0.8), &[(0.55, 0.65)], 1),
-        ];
-        for (trim, existing, added) in cases {
-            let mut topo = Topology::new();
-            let target = oracle_polygon(
-                &mut topo,
-                &[(0.6, -0.6), (1.1, -0.6), (1.1, -0.2), (0.6, -0.2)],
-            );
-            let eid = unit_arc(&mut topo, trim);
-            assert_eq!(
-                sections_added(&mut topo, target, eid, existing),
-                added,
-                "edge {trim:?}, sections {existing:?}"
-            );
-        }
-    }
-
-    /// Review of #2128 (round 3): line crossings come from the quadratic,
-    /// not the foot of the perpendicular. The target's edge on `x =
-    /// 0.9999995` from `y = 0.00021` to `0.0025` lies within the band of the
-    /// unit circle's tangent and crosses the circle near `y = 0.001`, while
-    /// the foot (at `y = 0`) falls off the segment. The arc enters the target
-    /// across its bottom and leaves through that edge, then crosses the box
-    /// on top. Sections covering only the top stretch do not suppress the
-    /// chord: the near-tangent edge is no proof, so the edge is sectioned as
-    /// with no sections at all.
-    #[test]
-    fn arc_coverage_abstains_on_a_near_tangent_edge_off_its_foot() {
-        let target_corners = [
-            (0.999_999_5, 0.0025),
-            (0.999_999_5, 0.000_21),
-            (1.2, 0.000_21),
-            (1.2, 0.6),
-            (0.7, 0.6),
-            (0.7, 0.4),
-            (1.0, 0.4),
-            (1.0, 0.01),
-        ];
-        let added = |existing: &[(f64, f64)]| {
-            let mut topo = Topology::new();
-            let target = oracle_polygon(&mut topo, &target_corners);
-            let eid = unit_arc(&mut topo, (-0.01, 0.7));
-            sections_added(&mut topo, target, eid, existing)
-        };
-        let bare = added(&[]);
-        assert!(bare > 0, "the chord crosses the box on top");
-        assert_eq!(added(&[(0.35, 0.7)]), bare);
     }
 
     /// A circle in the `z = 0` plane on `(x, y)` whose zero angle points
@@ -2289,91 +1790,6 @@ mod tests {
         let mut edge = Edge::new(a, b, EdgeCurve::Circle(circle.clone()));
         edge.set_trim(Some(trim));
         topo.add_edge(edge)
-    }
-
-    /// Review of #2128 (re-check of round 3), finding 1: two crossings
-    /// within the band of each other are never merged. The target is a comb
-    /// whose upper prong `0.2 <= y <= 0.4` crosses the unit arc over
-    /// `(0.2014, 0.4115)` and whose lower prong tapers to a tip `5e-5` past
-    /// the circle at `y = -0.25`, so the arc runs about `1e-6` through it.
-    /// A section covers only the upper stretch. Main sections the chord
-    /// across both prongs; merging the two lower crossings lost the lower
-    /// stretch and with it both chord pieces. The two crossings are now no
-    /// proof, and both pieces come back.
-    #[test]
-    fn arc_coverage_never_merges_crossings_within_the_band() {
-        let tip = (0.968_295_836_551_854_3, -0.25);
-        let half = 0.004_7;
-        let corners = [
-            (0.4, -0.3),
-            (0.5, -0.3),
-            (0.5, -0.25 - half),
-            tip,
-            (0.5, -0.25 + half),
-            (0.5, 0.2),
-            (1.2, 0.2),
-            (1.2, 0.4),
-            (0.4, 0.4),
-        ];
-        let added = |existing: &[(f64, f64)]| {
-            let mut topo = Topology::new();
-            let target = oracle_polygon(&mut topo, &corners);
-            let eid = unit_arc(&mut topo, (-0.8, 0.8));
-            sections_added(&mut topo, target, eid, existing)
-        };
-        assert_eq!(added(&[]), 2, "main sections the chord across both prongs");
-        assert_eq!(added(&[(0.15, 0.45)]), 2);
-    }
-
-    /// Review of #2128 (re-check of round 3), finding 2: circle crossings
-    /// are not read by cancelling squares. Two circles of radius `1e12` on
-    /// centres one apart cross at `x = 0.5`; squaring the radii put the
-    /// crossing at `x = 8 388 608.5`. The boundary arc runs over `|x| <=
-    /// 1e10` near the top of the first circle; the target is the inside of
-    /// the second, bounded by four of its arcs and a floor far below. A
-    /// section covers the arc from just short of the misplaced crossing to
-    /// its end, leaving `0.5 < x < 8e6` inside and bare. Main sections the
-    /// chord; the misplaced crossing had it suppressed. A circle this large
-    /// is now no proof, and the chord comes back.
-    #[test]
-    fn arc_coverage_abstains_on_ill_conditioned_circle_crossings() {
-        use std::f64::consts::FRAC_PI_2;
-        let big = 1e12;
-        let source = plane_circle(0.0, -big, big);
-        let partner = plane_circle(1.0, -big, big);
-        // The partner's arcs, from `x = 2e10` leftwards over the top.
-        let at = |x: f64| FRAC_PI_2 - ((x - 1.0) / big).asin();
-        let xs = [2e10, 1e10, 0.0, -1e10, -2e10];
-        let point = |x: f64| {
-            let p = partner.evaluate(at(x));
-            (p.x(), p.y())
-        };
-        let mut corners: Vec<((f64, f64), LoopEdge)> = xs
-            .windows(2)
-            .map(|pair| {
-                (
-                    point(pair[0]),
-                    Some((partner.clone(), at(pair[0]), at(pair[1]))),
-                )
-            })
-            .collect();
-        corners.push((point(-2e10), None));
-        corners.push(((-2e10, -1e9), None));
-        corners.push(((2e10, -1e9), None));
-        let reach = (1e10 / big).asin();
-        let added = |existing: &[(f64, f64)]| {
-            let mut topo = Topology::new();
-            let target = oracle_loop(&mut topo, &corners);
-            let eid = circle_arc(&mut topo, &source, (FRAC_PI_2 + reach, FRAC_PI_2 - reach));
-            sections_added_on(&mut topo, &source, target, eid, existing)
-        };
-        let bare = added(&[]);
-        assert!(bare > 0, "main sections the chord");
-        let short_of_the_misplaced_crossing = FRAC_PI_2 - (8e6 / big).asin();
-        assert_eq!(
-            added(&[(FRAC_PI_2 - reach - 1e-6, short_of_the_misplaced_crossing)]),
-            bare
-        );
     }
 
     /// The side of `p` in a loop of [`LoopEdge`]s, by an even–odd count of
@@ -2449,22 +1865,206 @@ mod tests {
         }
     }
 
+    /// Review of #2128: the coplanar phase sections a boundary circle edge
+    /// by its chord whatever same-circle sections of the pair already
+    /// carry. The PR tried skipping the chord where those sections covered
+    /// the arc's stretch inside the target; four rounds of review found a
+    /// hole in each proof of that coverage, so the skip was removed. These
+    /// tests pin main's output on every input the reviews raised. The arc
+    /// from 0.8 down to -0.8 crosses the rectangle `[0.6, 1.1] × [-0.6,
+    /// -0.2]`; its chord is sectioned once whatever the sections cover,
+    /// stored either way, in pieces or in another turn of the period.
+    #[test]
+    fn boundary_arc_chord_ignores_same_circle_sections() {
+        use std::f64::consts::TAU;
+        type Case = ((f64, f64), &'static [(f64, f64)]);
+        let cases: [Case; 10] = [
+            ((0.8, -0.8), &[]),
+            ((0.8, -0.8), &[(0.55, 0.65)]),
+            ((0.8, -0.8), &[(2.9, 3.4)]),
+            ((0.8, -0.8), &[(-0.7, -0.3)]),
+            ((0.8, -0.8), &[(-0.7, -0.15)]),
+            ((-0.8, 0.8), &[(-0.15, -0.7)]),
+            ((0.8, -0.8), &[(-0.7, -0.4), (-0.4, -0.15)]),
+            ((0.8, -0.8), &[(TAU - 0.7, TAU - 0.15)]),
+            ((TAU - 0.8, TAU + 0.8), &[(-0.7, -0.15)]),
+            ((TAU - 0.8, TAU + 0.8), &[(0.55, 0.65)]),
+        ];
+        for (trim, existing) in cases {
+            let mut topo = Topology::new();
+            let target = oracle_polygon(
+                &mut topo,
+                &[(0.6, -0.6), (1.1, -0.6), (1.1, -0.2), (0.6, -0.2)],
+            );
+            let eid = unit_arc(&mut topo, trim);
+            assert_eq!(
+                sections_added(&mut topo, target, eid, existing),
+                1,
+                "edge {trim:?}, sections {existing:?}"
+            );
+        }
+    }
+
+    /// Review of #2128 (round 3): the target's edge on `x = 0.9999995`
+    /// lies within the band of the unit circle's tangent and crosses it
+    /// where the perpendicular's foot falls off the edge. Sections over the
+    /// top stretch change nothing.
+    #[test]
+    fn boundary_arc_chord_beside_a_near_tangent_edge() {
+        let target_corners = [
+            (0.999_999_5, 0.0025),
+            (0.999_999_5, 0.000_21),
+            (1.2, 0.000_21),
+            (1.2, 0.6),
+            (0.7, 0.6),
+            (0.7, 0.4),
+            (1.0, 0.4),
+            (1.0, 0.01),
+        ];
+        let added = |existing: &[(f64, f64)]| {
+            let mut topo = Topology::new();
+            let target = oracle_polygon(&mut topo, &target_corners);
+            let eid = unit_arc(&mut topo, (-0.01, 0.7));
+            sections_added(&mut topo, target, eid, existing)
+        };
+        let bare = added(&[]);
+        assert!(bare > 0, "the chord crosses the box on top");
+        assert_eq!(added(&[(0.35, 0.7)]), bare);
+    }
+
+    /// Review of #2128 (re-check of round 3), finding 1: a comb whose upper
+    /// prong crosses the unit arc over `(0.2014, 0.4115)` and whose lower
+    /// prong tapers to a tip `5e-5` past the circle, so the arc runs about
+    /// `1e-6` through it. A section over the upper stretch leaves both
+    /// chord pieces in place.
+    #[test]
+    fn boundary_arc_chord_across_a_prong_the_arc_barely_enters() {
+        let tip = (0.968_295_836_551_854_3, -0.25);
+        let half = 0.004_7;
+        let corners = [
+            (0.4, -0.3),
+            (0.5, -0.3),
+            (0.5, -0.25 - half),
+            tip,
+            (0.5, -0.25 + half),
+            (0.5, 0.2),
+            (1.2, 0.2),
+            (1.2, 0.4),
+            (0.4, 0.4),
+        ];
+        let added = |existing: &[(f64, f64)]| {
+            let mut topo = Topology::new();
+            let target = oracle_polygon(&mut topo, &corners);
+            let eid = unit_arc(&mut topo, (-0.8, 0.8));
+            sections_added(&mut topo, target, eid, existing)
+        };
+        assert_eq!(added(&[]), 2, "the chord crosses both prongs");
+        assert_eq!(added(&[(0.15, 0.45)]), 2);
+    }
+
+    /// Review of #2128 (re-check of round 3), finding 2: two circles of
+    /// radius `1e12` on centres one apart, which cross at `x = 0.5`
+    /// (squaring the radii put it at `x = 8 388 608.5`). The boundary arc
+    /// runs over `|x| <= 1e10` near the top of the first; the target is the
+    /// inside of the second, bounded by four of its arcs and a floor far
+    /// below. A section reaching just short of the misplaced crossing
+    /// leaves the chord in place.
+    #[test]
+    fn boundary_arc_chord_on_circles_of_radius_1e12() {
+        use std::f64::consts::FRAC_PI_2;
+        let big = 1e12;
+        let source = plane_circle(0.0, -big, big);
+        let partner = plane_circle(1.0, -big, big);
+        let at = |x: f64| FRAC_PI_2 - ((x - 1.0) / big).asin();
+        let xs = [2e10, 1e10, 0.0, -1e10, -2e10];
+        let point = |x: f64| {
+            let p = partner.evaluate(at(x));
+            (p.x(), p.y())
+        };
+        let mut corners: Vec<((f64, f64), LoopEdge)> = xs
+            .windows(2)
+            .map(|pair| {
+                (
+                    point(pair[0]),
+                    Some((partner.clone(), at(pair[0]), at(pair[1]))),
+                )
+            })
+            .collect();
+        corners.push((point(-2e10), None));
+        corners.push(((-2e10, -1e9), None));
+        corners.push(((2e10, -1e9), None));
+        let reach = (1e10 / big).asin();
+        let added = |existing: &[(f64, f64)]| {
+            let mut topo = Topology::new();
+            let target = oracle_loop(&mut topo, &corners);
+            let eid = circle_arc(&mut topo, &source, (FRAC_PI_2 + reach, FRAC_PI_2 - reach));
+            sections_added_on(&mut topo, &source, target, eid, existing)
+        };
+        let bare = added(&[]);
+        assert!(bare > 0, "the chord crosses the target");
+        let short_of_the_misplaced_crossing = FRAC_PI_2 - (8e6 / big).asin();
+        assert_eq!(
+            added(&[(FRAC_PI_2 - reach - 1e-6, short_of_the_misplaced_crossing)]),
+            bare
+        );
+    }
+
+    /// Review of #2128 (round 4): two circles of radius `9.9e6` on centres
+    /// `(0, 0)` and `(10.01, 0.3123456791)`; the boundary arc over
+    /// `[0.3, 2.5]` of the first, the target the second disc bounded by
+    /// three equal arcs from `-0.35`. Projecting the centres into a frame on
+    /// a face's first vertex before subtracting them moved the exit crossing
+    /// `1.73e-4` along the arc, so a section ending `1e-4` short of it
+    /// counted as covering. The chord is sectioned once with that section
+    /// stored either way, in a frame on either face's first vertex.
+    #[test]
+    fn boundary_arc_chord_beside_a_section_short_of_its_exit() {
+        use std::f64::consts::TAU;
+        let radius = 9.9e6;
+        let (cx, cy) = (10.01, 0.312_345_679_1);
+        let source = plane_circle(0.0, 0.0, radius);
+        let partner = plane_circle(cx, cy, radius);
+        let corners: Vec<((f64, f64), LoopEdge)> = (0..3)
+            .map(|k| {
+                let t0 = f64::from(k).mul_add(TAU / 3.0, -0.35);
+                let p = partner.evaluate(t0);
+                ((p.x(), p.y()), Some((partner.clone(), t0, t0 + TAU / 3.0)))
+            })
+            .collect();
+        // Equal radii cross on the perpendicular bisector of the centres.
+        let exit = cy.atan2(cx) + (cx.hypot(cy) / (2.0 * radius)).acos();
+        let short = exit - 1e-4 / radius;
+        // The phase's frame stands on a face's first vertex, `9.9e6` out.
+        for origin in [source.evaluate(0.3), partner.evaluate(-0.35)] {
+            let added = |existing: &[(f64, f64)]| {
+                let mut topo = Topology::new();
+                let target = oracle_loop(&mut topo, &corners);
+                let eid = circle_arc(&mut topo, &source, (0.3, 2.5));
+                sections_added_in(&mut topo, &source, origin, target, eid, existing)
+            };
+            assert_eq!(added(&[]), 1, "the chord crosses the target once");
+            assert_eq!(added(&[(0.3 - 1e-3, short)]), 1, "origin {origin:?}");
+            assert_eq!(added(&[(short, 0.3 - 1e-3)]), 1, "origin {origin:?}");
+        }
+    }
+
     /// Review of #2128 (re-check of round 3): over radii `1e-3` to `1e12`
     /// and centres up to `1e6` from the origin, random star-shaped targets
-    /// of lines and arcs and sections covering a dense sampler's inside
-    /// stretches whole, short, in part or not at all, the coverage skip never
-    /// suppresses a chord main sections unless the sampler finds every
-    /// stretch of the arc inside the target covered. The sampler classifies
-    /// with its own even–odd count and leaves out samples within the band
-    /// (and the coordinates' rounding) of the loop.
+    /// of lines and arcs, and same-circle sections covering a dense
+    /// sampler's inside stretches whole, short or all but one, the chord is
+    /// sectioned exactly as with no sections, unless a section shares the
+    /// arc's ends (main's matching-arc rule, which only drops the chord).
+    /// The sampler classifies with its own even–odd count and leaves out
+    /// samples within the band (and the coordinates' rounding) of the loop.
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn arc_coverage_suppresses_only_covered_chords_at_every_scale() {
+    fn boundary_arc_chord_ignores_sections_at_every_scale() {
         use std::f64::consts::TAU;
         const SAMPLES: usize = 4_000;
         let eps = Tolerance::new().linear * 10.0;
         let mut stream = Stream(2128);
-        let mut suppressed_small = 0;
+        let mut crossed = 0;
+        let mut matched = 0;
         let mut compared = 0;
         for radius in [1e-3, 1.0, 1e3, 1e6, 1e9, 1e12] {
             for offset in [0.0, 1e3, 1e6] {
@@ -2553,37 +2153,38 @@ mod tests {
                         sections_added_on(&mut topo, &circle, target, eid, existing)
                     };
                     let bare = added(&[]);
+                    if !stretches.is_empty() {
+                        crossed += 1;
+                    }
+                    let near = |t: f64, u: f64| {
+                        (circle.evaluate(t) - circle.evaluate(u)).length()
+                            < Tolerance::new().linear * 10.0
+                    };
                     for existing in variants {
-                        let with = added(existing);
                         compared += 1;
-                        assert!(with <= bare, "r {radius}, offset {offset}: {with} > {bare}");
-                        if with == bare {
+                        let with = added(existing);
+                        // Main's own skip: a section on the same arc with the
+                        // same ends (`matching_boundary_section_exists`).
+                        let same_ends = existing.iter().any(|&(u, v)| {
+                            (near(u, lo) && near(v, hi)) || (near(u, hi) && near(v, lo))
+                        });
+                        if same_ends {
+                            assert!(with <= bare);
+                            matched += 1;
                             continue;
                         }
-                        assert_eq!(with, 0, "the skip is whole or nothing");
-                        if radius <= 1e6 {
-                            suppressed_small += 1;
-                        }
-                        let slack = 4.0 * eps / radius;
-                        for &(t, side) in &sides {
-                            if side == Some(true) {
-                                assert!(
-                                    existing
-                                        .iter()
-                                        .any(|&(u, v)| u - slack <= t && t <= v + slack),
-                                    "r {radius}, offset {offset}, trim {trim:?}: inside sample at {t} \
-                                     not covered by {existing:?}, yet the chord was suppressed"
-                                );
-                            }
-                        }
+                        assert_eq!(
+                            with, bare,
+                            "r {radius}, offset {offset}, trim {trim:?}, sections {existing:?}"
+                        );
                     }
                 }
             }
         }
-        assert!(compared > 0);
         assert!(
-            suppressed_small > 20,
-            "the skip was taken only {suppressed_small} times"
+            compared > 3 * matched,
+            "{matched} of {compared} matched the arc's ends"
         );
+        assert!(crossed > 100, "only {crossed} arcs crossed their target");
     }
 }
