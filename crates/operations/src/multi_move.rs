@@ -467,6 +467,9 @@ fn multi_edit(
     checks: Option<&MultiChecks>,
 ) -> Result<DirectEditEvolution, OperationsError> {
     let snapshot = remus_topology::transaction::RollbackSnapshot::capture(topo);
+    // Whether the refusal is the offset engine's, read against the restored
+    // source below as the single-face move reads it.
+    let mut engine_refused = false;
     let outcome = (|| -> Result<DirectEditEvolution, OperationsError> {
         if let Some(checks) = checks {
             for (index, check) in checks.swept.iter().enumerate() {
@@ -478,7 +481,8 @@ fn multi_edit(
         }
         let moved = crate::performance::timed("move_faces.multi_engine", || {
             remus_offset::move_faces_multi_with_entity_map(topo, solid, faces, distances)
-        })?;
+        })
+        .inspect_err(|_| engine_refused = true)?;
         if let Some(checks) = checks {
             checks.check_moved_regions(topo, &moved, distances)?;
         }
@@ -497,7 +501,16 @@ fn multi_edit(
     if outcome.is_err() {
         snapshot.restore(topo);
     }
-    outcome
+    // A fold or a side plane left behind on a face that is a blend is not
+    // proven impossible: the blend re-solved at the new position may keep
+    // its topology (as on the single-face move, `push_pull.rs`).
+    outcome.map_err(|error| {
+        if engine_refused {
+            crate::push_pull::blend_support::unproven_when_blend_support(topo, solid, error)
+        } else {
+            error
+        }
+    })
 }
 
 /// A multi-face selection prepared for repeated moves by a scalar drag

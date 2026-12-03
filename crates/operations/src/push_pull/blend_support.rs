@@ -42,7 +42,7 @@ use crate::blend_cluster::recognize_blend_cluster;
 /// unchanged.
 ///
 /// Reads `solid` as it stands: call it with the source intact.
-pub(super) fn unproven_when_blend_support(
+pub fn unproven_when_blend_support(
     topo: &Topology,
     solid: SolidId,
     error: OperationsError,

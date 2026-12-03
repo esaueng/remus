@@ -583,3 +583,67 @@ fn seed_199_a_proven_limit_wins_on_every_path() {
     }
     assert_unchanged(&topo, solid, repro, "limit");
 }
+
+/// Review round 2, finding 1: a seam-chamfer plane whose end edges a move
+/// turns around is a blend, so the fold is `unproven` (a chamfer re-cut at
+/// the new seam may keep its setback), not a `limit`, on the multi-face
+/// path as on the single-face one. `y_max` out by 0.55 (past 40.4805) and
+/// `x_min` by 0.1: holding the band's plane fixed reverses its end edges.
+#[test]
+fn seed_199_a_folded_seam_chamfer_is_unproven_on_the_multi_path() {
+    let repro = &SEED_199;
+    let (mut topo, solid) = load(repro);
+    let faces = y_max(&topo, solid, repro);
+    let x_min = plane_faces(&topo, solid, Vec3::new(-1.0, 0.0, 0.0), -repro.x_min);
+    let mut selection = faces.clone();
+    selection.extend(&x_min);
+    let mut distances = vec![0.55; faces.len()];
+    distances.extend(vec![0.1; x_min.len()]);
+    // Each reading's refusal: the band's own by default and read as a
+    // chamfer (the probe's fold no longer outranks it), the fold itself,
+    // `unproven`, read as a draft.
+    let expected = |options: MoveFacesOptions, error: &OperationsError, label: &str| {
+        if options == AS_CHAMFER {
+            assert!(
+                matches!(error, OperationsError::Unsupported { reason, .. }
+                    if reason.contains("slide round the cylinder")),
+                "{label}: {error}"
+            );
+        } else if options == AS_DRAFT {
+            assert!(
+                matches!(error, OperationsError::Offset(_))
+                    && error.to_string().contains("faces it bounds fold over")
+                    && error.refusal_kind().code() == "unproven",
+                "{label}: {error}"
+            );
+        } else {
+            assert!(
+                matches!(error, OperationsError::AmbiguousRimChamfer(_)),
+                "{label}: {error}"
+            );
+        }
+    };
+    for options in [MoveFacesOptions::new(), AS_CHAMFER, AS_DRAFT] {
+        let label = format!("{options:?}");
+        let error = with_move_options(options, || {
+            move_faces_multi(&mut topo, solid, &selection, &distances).map(|_| ())
+        })
+        .expect_err(&label);
+        expected(options, &error, &format!("direct {label}"));
+        let error = with_move_options(options, || {
+            move_faces_multi_journaled(&mut topo, solid, &selection, &distances).map(|_| ())
+        })
+        .expect_err(&label);
+        expected(options, &error, &format!("journaled {label}"));
+        let mut prepared = PreparedFaceMove::prepare_multi_with_options(
+            &topo, solid, &selection, &distances, options,
+        )
+        .unwrap();
+        let error = prepared
+            .move_faces(&mut topo, 1.0)
+            .map(|_| ())
+            .expect_err(&label);
+        expected(options, &error, &format!("prepared {label}"));
+    }
+    assert_unchanged(&topo, solid, repro, "fold");
+}
