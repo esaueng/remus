@@ -914,3 +914,94 @@ trimming failures on the twin (esaueng/remus#2116); and splicing touching
 cycles in face unification itself, so that readers this change does not
 touch (the GFA classifier's polygons, healing) see one walk
 (esaueng/remus#2117).
+
+## Blend construction: split boss rims (#2116)
+
+On main after #2114, 1,488 of the 6,000 cases are `skipped` or
+`inconclusive`. The largest share of them is blend construction failing
+with a trimming failure, on the part or its twin. By refusing stage, and
+by whether the recipe rounds or bevels the boss's top rim:
+
+| Refusing stage | Recipe blends the boss top rim | Cases | Built now |
+| --- | --- | ---: | ---: |
+| trimming failure | no | 414 | 0 |
+| trimming failure | yes | 281 | 189 |
+| walker cliff (radius too large) | no / yes | 114 / 16 | 0 |
+| partial fillet or chamfer | no / yes | 38 / 49 | 0 |
+| corner solver | no / yes | 55 / 6 | 0 |
+| chamfer boundary rebuild | no | 24 | 0 |
+| other blend refusals | no / yes | 108 / 11 | 0 |
+| not a blend (comparison, edit twin) | no / yes | 339 / 33 | 0 |
+
+The 414 trims without a rim blend spread over the block's four top edges
+(130 cases with top-edge fillets alone), the boss seams and the foot ring,
+and do not share a cause. The rim trims have one. The fuse that builds the
+part splits the boss's top circle into arcs at the points where the
+block's seam lines reach it, and unify leaves them so (in an inner wire of
+the boss wall, behind a slit, when the boss stands over a block corner).
+The closed-rim rebuild, which makes the exact torus or cone band of a full
+rim, took only one closed circle edge, so a split rim fell to the per-face
+trimmer, which cannot cut that wall.
+
+A rim is now a `RimRun` (`crates/blend/src/builder_utils.rs`): one closed
+circle, or arcs on one circle closing into one cycle over the full turn,
+contiguous in their wall wire and meeting the rest of it at one anchor.
+Every check runs before anything is allocated. The band's contacts are
+`ContactRing`s:
+
+- a fillet on a rim in the wall's outer wire keeps the split: both contact
+  circles are cut at the rim's own points, and the torus band is bounded by
+  two rings with no seam, the form later rolling-ball rounds of the same
+  part rely on;
+- a fillet on a rim in an inner wire, and every chamfer, use one closed
+  circle per contact at the anchor with an exact seam (a minor circle, a
+  cone ruling). A ring of arcs in an inner wire leaves `solid_volume`
+  without an exact reading, and a two-ring cone band misleads the point
+  classifier, so neither is built.
+
+The chamfer builder, which makes one stripe per arc, groups the stripes of
+one split rim on one cone first.
+
+Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`
+profile, 16 local workers, main (`6d3f09b3`, with #2114 and #2121) and this
+change run back to back. The main column reproduces the committed
+baseline exactly.
+
+| Verdict | Main | Split rims |
+| --- | ---: | ---: |
+| `pass` | 2,833 | 2,925 |
+| `gap` | 1,323 | 1,393 |
+| `mislabelled_limit` | 0 | 0 |
+| `limit` | 356 | 371 |
+| `wrong` | 0 | 0 |
+| `inconclusive` | 282 | 267 |
+| `skipped` | 1,206 | 1,044 |
+
+Transitions: 81 skipped → pass, 56 skipped → gap, 13 skipped → limit, 12
+skipped → inconclusive, 11 inconclusive → pass, 14 inconclusive → gap, 2
+inconclusive → limit. No case decided on main changes its verdict, and no
+case is `wrong`. The ledger's gap rate moves from 29.3 % to 29.7 % only
+through the 177 cases decided for the first time (92 pass, 70 gap, 15
+limit; the gaps in existing typed classes, mostly unsupported moves and
+`topology_change` refusals); over the 4,512 cases decided on main it stays
+at 29.32 %. Passing cases with a differing face census fall from 12 to 4.
+
+| Edit time on cases timed in both, median / p95 | Main | Split rims |
+| --- | ---: | ---: |
+| `move_face` (1,764) | 9.8 / 133 ms | 9.8 / 139 ms |
+| `boss_radius` (2,388) | 106.5 / 356 ms | 110.7 / 351 ms |
+| `blend_radius` (324) | 50.6 / 265 ms | 49.5 / 287 ms |
+
+The edits these cases run take the same path; the differences are
+run-to-run noise. The generator's wall time is 338 s against 358 s.
+
+Regression tests: `crates/operations/tests/regress_split_rim_blend.rs`
+(a fillet and a chamfer of the split rim on the back-face and corner
+layouts, against closed-form volumes, strict validation, closed manifold
+meshes at two deflections, the band's carrier and contact wires, and
+material probes across the split points; each fails on main with a
+trimming failure). The shoulder fixture in `blend_cluster_remove.rs` is now
+unified as the generator's parts are.
+
+Follow-ups: the trimming failures of top-edge, boss-seam and foot-ring
+fillets, the walker's cliffs, and partial chamfers of boss seams.
