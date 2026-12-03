@@ -1140,21 +1140,30 @@ case it carried (above), so it is gone too. A planar sample can still fall
 outside a very thin crescent (`builder/mod.rs`); main does the same, and it
 is recorded on esaueng/remus#2072.
 
+The re-check of round 3 found two more holes in the section-coverage skip:
+cuts within a millionth of a radian of each other merged so an exit
+crossing is lost, and the circle–circle crossing cancelling at radius 1e12.
+With the skip disabled over seeds `0..1000`, 12 of the 26 cases it was
+measured on still pass (seed 638 in full, cases 0 to 2 of seeds 105 and
+585); the other 14 need it (seeds 514, 435 and 734, cases 3 to 5 of seed
+105 and cases 3 and 4 of seed 585). It is kept as it is, unpatched, for a
+decision on esaueng/remus#2128.
+
 ### Results
 
 Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`
-profile, 20 local workers, on main after #2114. The main column matches the
+profile, 20 local workers, on main after #2126. The main column is the
 committed baseline before this change.
 
 | Verdict | Main | With the fix |
 | --- | ---: | ---: |
-| `pass` | 2,833 | 2,859 |
-| `gap` | 1,323 | 1,297 |
+| `pass` | 2,903 | 2,929 |
+| `gap` | 1,374 | 1,348 |
 | `mislabelled_limit` | 0 | 0 |
-| `limit` | 356 | 356 |
+| `limit` | 370 | 370 |
 | `wrong` | 0 | 0 |
-| `inconclusive` | 282 | 282 |
-| `skipped` | 1,206 | 1,206 |
+| `inconclusive` | 267 | 267 |
+| `skipped` | 1,086 | 1,086 |
 
 The only change is 26 `boss_radius` cases moving from `gap` to `pass`
 (seeds 105, 514, 585 and 638, cases 4 and 5 of seed 435, and case 0 of
@@ -1166,6 +1175,10 @@ seed 734). No case that passes on main regresses.
 | partial-wall vertex does not slide along an outward edge that clears the sweep | 30 | 28 |
 | rebuilt analytic edge lost its source trim branch | 9 | 8 |
 | `partial_wall_side_tangency` | 32 | 15 |
+
+The decline and timing tables below were measured before #2126, on main
+after #2114, and are not re-measured; #2126 moved some blended
+`boss_radius` cases, none of them among the 26.
 
 Why the boolean rung still declines, across the `boss_radius` gaps:
 
@@ -1196,7 +1209,9 @@ ray-cast probes, plus their boss resizes through
 it) against the closed-form block-and-disc volume, validation, a watertight
 mesh and ray-cast probes. Each fails on main. Seeds 31 and 441 are kept as
 refusals: any body they build is checked, and a refusal must leave the
-source unchanged. The orientation fix has a unit test in
+source as a fresh build of the same part makes it (face, edge and vertex
+counts, bounding box to 1e-12 of its size, validation report, and material
+probes), a check two tests show tells a translated or resized part apart. The orientation fix has a unit test in
 `fill_images_faces.rs`; each coplanar proof has unit tests of the review's
 repros in `phase_ff_coplanar.rs`.
 
