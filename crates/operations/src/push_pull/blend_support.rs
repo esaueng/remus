@@ -42,7 +42,7 @@ use crate::blend_cluster::recognize_blend_cluster;
 /// unchanged.
 ///
 /// Reads `solid` as it stands: call it with the source intact.
-pub(super) fn unproven_when_blend_support(
+pub fn unproven_when_blend_support(
     topo: &Topology,
     solid: SolidId,
     error: OperationsError,
@@ -187,7 +187,8 @@ fn is_stripe_end_cap(
 }
 
 /// What a face's journal record says about it.
-enum History {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum History {
     /// A blend entry made it.
     Blend,
     /// Only constructions that never make blends are in its lineage.
@@ -202,7 +203,7 @@ const MAX_LINEAGE_STEPS: usize = 4096;
 /// A blend origin decides as long as the journal can trace it through the
 /// later edits. A construction origin also requires every entry in the
 /// lineage to be a known construction.
-fn history(topo: &Topology, face: FaceId) -> History {
+pub fn history(topo: &Topology, face: FaceId) -> History {
     let Some(origin) = crate::resize_blend::rim_chamfer::journal_origin_kind(topo, face) else {
         return History::Unknown;
     };

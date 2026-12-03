@@ -9,7 +9,7 @@
 //! seams the boolean leaves behind, and refuse to return a result whose shell
 //! is not closed.
 
-mod blend_support;
+pub(crate) mod blend_support;
 mod companion_sweep;
 mod radial_clearance;
 pub(crate) mod sphere_rim_resize;
@@ -269,6 +269,11 @@ pub(crate) fn move_faces_with_entity_evolution(
         if let Some(band) = crate::resize_blend::ambiguous_rim_band(topo, solid, faces)? {
             return Err(crate::OperationsError::AmbiguousRimChamfer(band));
         }
+        if let Some(refusal) = crate::resize_blend::seam_chamfer_refusal(topo, solid, faces)? {
+            return Err(seam_limit_or(topo, refusal, |scratch| {
+                move_faces_with_entity_evolution(scratch, solid, faces, distance).map(|_| ())
+            }));
+        }
         let boundary_pairs;
         let result = if let Some((face, new_radius)) =
             cylindrical_bore_move_request(topo, solid, faces, distance)?
@@ -361,6 +366,49 @@ pub(crate) fn move_faces_with_entity_evolution(
         snapshot.restore(topo);
     }
     outcome
+}
+
+thread_local! {
+    /// Set while [`seam_limit_or`] runs its probe move.
+    static SEAM_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether [`seam_limit_or`] is probing on this thread: seam bands are then
+/// re-limited, never refused.
+pub(crate) fn seam_probe_active() -> bool {
+    SEAM_PROBE.with(std::cell::Cell::get)
+}
+
+/// `refusal`, the refusal of a move over a seam chamfer band
+/// (`resize_blend::seam_chamfer`), unless the same move, run by `probe` with
+/// every band re-limited, refuses as a proven limit. A limit there (a boss
+/// that detaches, a hidden block corner crossing the wall) holds however
+/// the band is read, so it is the more precise answer.
+///
+/// The probe runs on a private copy of `topo`: the caller's arena gains no
+/// slots, retired or live, whatever the probe builds (whole-session
+/// snapshots keep retired slots).
+pub(crate) fn seam_limit_or(
+    topo: &Topology,
+    refusal: crate::OperationsError,
+    probe: impl FnOnce(&mut Topology) -> Result<(), crate::OperationsError>,
+) -> crate::OperationsError {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SEAM_PROBE.with(|cell| cell.set(self.0));
+        }
+    }
+    let _reset = Reset(SEAM_PROBE.with(|cell| cell.replace(true)));
+    let mut scratch = topo.clone();
+    let outcome = with_move_options(
+        MoveFacesOptions::new().with_ambiguous_rim(AmbiguousRimResolution::TreatAsDraft),
+        || probe(&mut scratch),
+    );
+    match outcome {
+        Err(error) if error.refusal_kind() == crate::RefusalKind::Limit => error,
+        _ => refusal,
+    }
 }
 
 /// The strict validation every face move's result must pass.
@@ -485,6 +533,11 @@ impl PreparedPlanarMove {
                 swept: None,
                 prismatic: None,
             }));
+        }
+        // A seam chamfer band refuses every distance; the unprepared move
+        // returns that refusal on each call.
+        if crate::resize_blend::seam_chamfer_refusal(topo, solid, faces)?.is_some() {
+            return Ok(None);
         }
         let blend = crate::resize_blend::PreparedBlendMove::prepare(topo, solid, faces)?;
         let mut swept = None;

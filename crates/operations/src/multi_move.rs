@@ -113,10 +113,30 @@ pub(crate) fn move_faces_multi_with_entity_evolution(
     if distances_valid(distances)
         && let Some(refusal) = crate::resize_blend::multi_move_rim_refusal(topo, solid, faces)?
     {
-        return Err(refusal.to_error());
+        return Err(rim_refusal_or_limit(
+            topo, solid, faces, distances, &refusal,
+        ));
     }
     let checks = MultiChecks::prepare(topo, solid, faces)?;
     multi_edit(topo, solid, faces, distances, checks.as_ref())
+}
+
+/// The error of a multi-face move refused on a rim band: the band's
+/// refusal, except that a seam band yields to a limit the move proves with
+/// every band re-limited ([`crate::push_pull::seam_limit_or`]).
+fn rim_refusal_or_limit(
+    topo: &Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    distances: &[f64],
+    refusal: &crate::resize_blend::MultiRimRefusal,
+) -> OperationsError {
+    if !refusal.is_seam() {
+        return refusal.to_error();
+    }
+    crate::push_pull::seam_limit_or(topo, refusal.to_error(), |scratch| {
+        move_faces_multi_with_entity_evolution(scratch, solid, faces, distances).map(|_| ())
+    })
 }
 
 /// Whether every distance is one the multi-face solver accepts (finite and
@@ -447,6 +467,9 @@ fn multi_edit(
     checks: Option<&MultiChecks>,
 ) -> Result<DirectEditEvolution, OperationsError> {
     let snapshot = remus_topology::transaction::RollbackSnapshot::capture(topo);
+    // Whether the refusal is the offset engine's, read against the restored
+    // source below as the single-face move reads it.
+    let mut engine_refused = false;
     let outcome = (|| -> Result<DirectEditEvolution, OperationsError> {
         if let Some(checks) = checks {
             for (index, check) in checks.swept.iter().enumerate() {
@@ -458,7 +481,8 @@ fn multi_edit(
         }
         let moved = crate::performance::timed("move_faces.multi_engine", || {
             remus_offset::move_faces_multi_with_entity_map(topo, solid, faces, distances)
-        })?;
+        })
+        .inspect_err(|_| engine_refused = true)?;
         if let Some(checks) = checks {
             checks.check_moved_regions(topo, &moved, distances)?;
         }
@@ -477,7 +501,16 @@ fn multi_edit(
     if outcome.is_err() {
         snapshot.restore(topo);
     }
-    outcome
+    // A fold or a side plane left behind on a face that is a blend is not
+    // proven impossible: the blend re-solved at the new position may keep
+    // its topology (as on the single-face move, `push_pull.rs`).
+    outcome.map_err(|error| {
+        if engine_refused {
+            crate::push_pull::blend_support::unproven_when_blend_support(topo, solid, error)
+        } else {
+            error
+        }
+    })
 }
 
 /// A multi-face selection prepared for repeated moves by a scalar drag
@@ -575,7 +608,9 @@ impl PreparedMultiMove {
         if let Some(refusal) = &self.rim_refusal
             && distances_valid(&distances)
         {
-            return Err(refusal.to_error());
+            return Err(rim_refusal_or_limit(
+                topo, solid, faces, &distances, refusal,
+            ));
         }
         multi_edit(topo, solid, faces, &distances, self.checks.as_ref())
     }

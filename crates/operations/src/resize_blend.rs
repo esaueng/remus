@@ -12,6 +12,7 @@ mod planar_travel;
 mod radial_resize;
 mod riding_chamfer;
 pub(crate) mod rim_chamfer;
+mod seam_chamfer;
 pub(crate) use radial_resize::resize_cylindrical_strip;
 mod axial_rim_join;
 mod sphere_seam;
@@ -2256,6 +2257,51 @@ pub(crate) fn ambiguous_rim_band(
     Ok(rim.ambiguous.first().copied())
 }
 
+/// The refusal of a planar move over a chamfer band joining the selection to
+/// a fixed cylinder lying across the move (esaueng/remus#2119): the move can
+/// only re-limit such a band, never slide it round the cylinder. A band no
+/// history reads refuses with [`OperationsError::AmbiguousRimChamfer`]
+/// unless the caller reads it as a draft; a band read as a chamfer refuses as
+/// unsupported. `None` for any other selection.
+///
+/// Every selection is read: its planar faces are taken in groups facing one
+/// way, each group a cap moving along its normal with the rest of the
+/// selection moving too (the band's own end faces among them).
+pub(crate) fn seam_chamfer_refusal(
+    topo: &Topology,
+    solid: SolidId,
+    selected_faces: &[FaceId],
+) -> Result<Option<OperationsError>, OperationsError> {
+    let mut groups: Vec<(Vec3, Vec<FaceId>)> = Vec::new();
+    for &face in selected_faces {
+        let Some(normal) = topo.face(face)?.effective_plane_normal() else {
+            continue;
+        };
+        match groups
+            .iter_mut()
+            .find(|(direction, _)| direction.dot(normal) >= 1.0 - Tolerance::new().angular)
+        {
+            Some((_, group)) => group.push(face),
+            None => groups.push((normal, vec![face])),
+        }
+    }
+    if groups.is_empty() {
+        return Ok(None);
+    }
+    let adjacency = solid_adjacency(topo, solid)?;
+    for (direction, group) in &groups {
+        let others: Vec<FaceId> = selected_faces
+            .iter()
+            .copied()
+            .filter(|face| !group.contains(face))
+            .collect();
+        if let Some(band) = seam_chamfer::seam_band(topo, &adjacency, group, *direction, &others)? {
+            return Ok(Some(band.to_error("move_faces")));
+        }
+    }
+    Ok(None)
+}
+
 /// The refusal of a multi-face move (faces moving along different normals)
 /// over a rim band (#1957). The multi-face solver keeps every unselected
 /// face on its support, so it re-limits a band and can never carry one:
@@ -2279,6 +2325,11 @@ pub(crate) fn multi_move_rim_refusal(
         if let Some(band) = rim.ambiguous.first() {
             return Ok(Some(MultiRimRefusal::Ambiguous(*band)));
         }
+        if let Some(band) =
+            seam_chamfer::seam_band(topo, &adjacency, &[face], direction, selected_faces)?
+        {
+            return Ok(Some(MultiRimRefusal::Seam(band)));
+        }
         if let Some(band) = rim.carried.first() {
             return Ok(Some(MultiRimRefusal::CannotCarry(format!(
                 "chamfer face {} on the rim of face {} must travel with it, and a \
@@ -2300,9 +2351,19 @@ pub(crate) enum MultiRimRefusal {
     Ambiguous(rim_chamfer::AmbiguousRimBand),
     /// A band read as a chamfer, which the multi-face solver cannot carry.
     CannotCarry(String),
+    /// A seam band ([`seam_chamfer`]): the move returns this refusal unless
+    /// it proves a limit with every band re-limited
+    /// ([`crate::push_pull::seam_limit_or`]).
+    Seam(seam_chamfer::SeamBand),
 }
 
 impl MultiRimRefusal {
+    /// Whether this is a seam band's refusal, which a proven limit
+    /// overrides.
+    pub(crate) const fn is_seam(&self) -> bool {
+        matches!(self, Self::Seam(_))
+    }
+
     /// The refusal as the move returns it.
     pub(crate) fn to_error(&self) -> OperationsError {
         match self {
@@ -2311,6 +2372,7 @@ impl MultiRimRefusal {
                 operation: "move_faces_multi",
                 reason: reason.clone(),
             },
+            Self::Seam(band) => band.to_error("move_faces_multi"),
         }
     }
 }
