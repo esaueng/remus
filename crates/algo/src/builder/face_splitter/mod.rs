@@ -5862,6 +5862,15 @@ pub fn split_face_2d(
     {
         return Ok(retry);
     }
+    // A section lying along one of the face's own boundary edges, or clear
+    // of the face, divides nothing (see `dividing`), and the chart rescues
+    // must not read it either: it coincides with that edge over its whole
+    // length, so no refinement of the two curves' enclosures ever separates
+    // them, and the certificate bisects them until it runs out of spans
+    // (most of a second on a boss wall a block side runs along). The
+    // dividing sections end on the boundary, where the chart places them.
+    let rescue_sections: Vec<SectionEdge> = dividing.iter().map(|&s| s.clone()).collect();
+    let sections = rescue_sections.as_slice();
     let rescued = if let FaceSurface::Plane { .. } = &surface {
         plane_chart::split_plane_face_by_chart(topo, face_id, sections, rank, tol.linear)
     } else {

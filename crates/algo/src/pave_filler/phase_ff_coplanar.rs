@@ -7,6 +7,7 @@
 //! interior.
 
 use remus_math::aabb::Aabb3;
+use remus_math::curves::Circle3D;
 use remus_math::det_hash::{DetHashMap, DetHashSet};
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point2, Point3, Vec3};
@@ -397,6 +398,7 @@ fn process_coplanar_pair(
             face: face_a,
             edges: &edges_a,
             polygon: &poly_a,
+            frame: &frame,
         },
         tol,
         qualified_splines,
@@ -411,6 +413,7 @@ fn process_coplanar_pair(
             face: face_b,
             edges: &edges_b,
             polygon: &poly_b,
+            frame: &frame,
         },
         tol,
         qualified_splines,
@@ -445,6 +448,7 @@ struct CoplanarTarget<'a> {
     face: FaceId,
     edges: &'a [BoundaryEdge],
     polygon: &'a [Point2],
+    frame: &'a PlaneFrame2D,
 }
 
 #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -491,7 +495,8 @@ fn create_boundary_sections(
                     c_start,
                     c_end,
                     tol,
-                ) {
+                ) && !arc_clear_of_target(topo, eid, c_start, c_end, &target)?
+                {
                     create_section_edge(topo, arena, face_a, face_b, c_start, c_end, tol)?;
                 }
             }
@@ -803,6 +808,27 @@ fn matching_boundary_section_exists<'s>(
         .curve()
         .evaluate_with_endpoints(0.5 * (d0 + d1), p_start, p_end);
     let close = |a: Point3, b: Point3| (a - b).length() < tol.linear * 10.0;
+    // Strictly inside the boundary edge's arc, by more than the matching
+    // distance at both ends.
+    let margin = tol.linear * 10.0 / circle.radius().max(tol.linear);
+    // An arc runs from its first parameter up to its second, which a span
+    // across the circle's zero angle may store as the smaller.
+    let span = |(a, b): (f64, f64)| (a, if b < a { b + std::f64::consts::TAU } else { b });
+    let inside_arc = |carrier: &Circle3D, range: (f64, f64), point: Point3| {
+        let (lo, hi) = span(range);
+        let t = lo + (carrier.project(point) - lo).rem_euclid(std::f64::consts::TAU);
+        t > lo + margin && t < hi - margin
+    };
+    let interior = |carrier: &Circle3D, range: (f64, f64)| {
+        let (a, b) = span(range);
+        (1..SECTION_OVERLAP_SAMPLES)
+            .map(|k| {
+                #[allow(clippy::cast_precision_loss)]
+                let f = k as f64 / SECTION_OVERLAP_SAMPLES as f64;
+                carrier.evaluate((b - a).mul_add(f, a))
+            })
+            .collect::<Vec<_>>()
+    };
     Ok(sections.any(|c| {
         let EdgeCurve::Circle(existing) = &c.curve else {
             return false;
@@ -823,10 +849,67 @@ fn matching_boundary_section_exists<'s>(
         let s = existing.evaluate(c.t_range.0);
         let e = existing.evaluate(c.t_range.1);
         let m = existing.evaluate(0.5 * (c.t_range.0 + c.t_range.1));
-        close(m, edge_mid)
+        if close(m, edge_mid)
             && ((close(s, p_start) && close(e, p_end)) || (close(s, p_end) && close(e, p_start)))
+        {
+            return true;
+        }
+        // The exact arc is present along part of the edge: the regular FF
+        // phase sections a circle edge where it runs inside the partner face
+        // (a cutter's rim arc across a block top), split at that face's
+        // boundary and at the vertices it meets there, so its pieces need
+        // not match the edge end to end. The chord would cross the face
+        // beside that arc, clipped to the face's chord polygon at points on
+        // neither curve, and leave the splitter a lens of a chord and an arc
+        // it cannot partition. An existing piece shares a stretch of the
+        // edge's arc when an interior point of either lies strictly inside
+        // the other's arc.
+        interior(existing, c.t_range)
+            .into_iter()
+            .any(|point| inside_arc(circle, (d0, d1), point))
+            || interior(circle, (d0, d1))
+                .into_iter()
+                .any(|point| inside_arc(existing, c.t_range, point))
     }))
 }
+
+/// True when `eid` is a circle whose arc over a clipped piece of its chord
+/// (from `c_start` to `c_end`) stays outside the target face's polygon.
+///
+/// The chord stands in for the arc only where the arc itself crosses the
+/// target. A chord can cut a corner of the target that its arc passes by (a
+/// cutter's rim passing just outside the pinched corner a boss tangent to a
+/// block side leaves on the block top); the clipped piece then crosses that
+/// face where no boundary of either operand runs, and the splitter partitions
+/// it along a line that is in neither solid.
+fn arc_clear_of_target(
+    topo: &Topology,
+    eid: remus_topology::edge::EdgeId,
+    c_start: Point3,
+    c_end: Point3,
+    target: &CoplanarTarget<'_>,
+) -> Result<bool, AlgoError> {
+    let EdgeCurve::Circle(circle) = topo.edge(eid)?.curve() else {
+        return Ok(false);
+    };
+    let from = circle.project(c_start);
+    // The piece lies under the arc's shorter way between its ends' angles.
+    let delta = (circle.project(c_end) - from + std::f64::consts::PI)
+        .rem_euclid(std::f64::consts::TAU)
+        - std::f64::consts::PI;
+    Ok((0..=SECTION_OVERLAP_SAMPLES).all(|k| {
+        #[allow(clippy::cast_precision_loss)]
+        let f = k as f64 / SECTION_OVERLAP_SAMPLES as f64;
+        let point = target
+            .frame
+            .project(circle.evaluate(delta.mul_add(f, from)));
+        !point_in_polygon_2d(point, target.polygon)
+    }))
+}
+
+/// Interior points of an existing arc section tested against a boundary
+/// edge's arc for a shared stretch.
+const SECTION_OVERLAP_SAMPLES: usize = 16;
 
 /// True when a boundary edge is a shared boundary segment of the target face:
 /// both endpoints lie on the SAME target boundary edge (collinear with it).

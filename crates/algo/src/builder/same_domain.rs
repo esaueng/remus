@@ -542,6 +542,26 @@ pub fn detect_same_domain_with_shells(
         !cross_shell
     };
 
+    // A same-rank member of a cross-rank group is a copy of that rank's
+    // representative only if the two overlap each other. The grouping is
+    // transitive: one face of the OTHER operand coincident with several
+    // faces of this one (a cutter cap lying on a block top that a tangent
+    // boss pinches into two faces meeting at a point) pulls them all into
+    // one group, though they tile disjoint regions of the plane. Dropping
+    // such a face as residue leaves its region of the result open. The test
+    // is decided for planar faces only, the residue case (#696) the
+    // geometric pass groups; a curved member keeps the historic dedup.
+    let same_rank_copy = |i: usize, rep: usize| -> bool {
+        let planar_face = |idx: usize| {
+            topo.face(sub_faces[idx].face_id)
+                .is_ok_and(|face| planar_support(face.surface(), tol).is_some())
+        };
+        if !(planar_face(i) && planar_face(rep)) {
+            return true;
+        }
+        planar_faces_overlap(topo, sub_faces, i, rep, tol)
+    };
+
     for (root, members) in &sd_groups {
         if members.len() < 2 {
             continue;
@@ -611,7 +631,7 @@ pub fn detect_same_domain_with_shells(
                     } else {
                         idx_b
                     };
-                    if !is_residue(idx, rep) {
+                    if !is_residue(idx, rep) || !same_rank_copy(idx, rep) {
                         // Complementary pieces are not duplicates, but each
                         // proven cross-rank overlap still needs SD selection.
                         let (a, b) = if sub_faces[idx].rank == Rank::A {

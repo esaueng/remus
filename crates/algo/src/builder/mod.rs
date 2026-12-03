@@ -2232,6 +2232,57 @@ fn sample_complete_sphere_equator(
     ))
 }
 
+/// Interior points of a curved edge of a planar face along its use in the
+/// wire, after its oriented start vertex: circle arcs every few degrees
+/// (chord sagitta at most a thousandth of the radius), other curves at a
+/// fixed count. Lines add nothing.
+fn push_planar_edge_samples(
+    topo: &Topology,
+    face_id: FaceId,
+    oe: &remus_topology::wire::OrientedEdge,
+    poly: &mut Vec<Point3>,
+) -> Result<(), AlgoError> {
+    use remus_topology::edge::EdgeCurve;
+    /// Interior samples of a non-circular curved edge.
+    const CURVE_SAMPLES: usize = 16;
+    /// Most interior samples of one edge.
+    const MAX_SAMPLES: usize = 256;
+    let e = topo.edge(oe.edge())?;
+    if matches!(e.curve(), EdgeCurve::Line) {
+        return Ok(());
+    }
+    let (sp, ep) = (
+        topo.vertex(e.start())?.point(),
+        topo.vertex(e.end())?.point(),
+    );
+    let (t0, t1) = e.strict_domain().map_err(|error| {
+        AlgoError::FaceSplitFailed(format!(
+            "face {face_id:?} edge {:?} lacks authoritative parameter range: {error}",
+            oe.edge()
+        ))
+    })?;
+    let (from, to) = if oe.is_forward() { (t0, t1) } else { (t1, t0) };
+    let count = if let EdgeCurve::Circle(_) = e.curve() {
+        // 2 acos(1 - 1e-3): the step whose chord sags a thousandth of the
+        // radius.
+        let step = 2.0 * (1.0_f64 - 1e-3).acos();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let spans = ((to - from).abs() / step).ceil() as usize;
+        spans.saturating_sub(1).min(MAX_SAMPLES)
+    } else {
+        CURVE_SAMPLES
+    };
+    for k in 1..=count {
+        #[allow(clippy::cast_precision_loss)]
+        let f = k as f64 / (count + 1) as f64;
+        poly.push(
+            e.curve()
+                .evaluate_with_endpoints((to - from).mul_add(f, from), sp, ep),
+        );
+    }
+    Ok(())
+}
+
 fn sample_face_interior(
     topo: &Topology,
     face_id: FaceId,
@@ -2435,6 +2486,12 @@ fn sample_face_interior(
         for oe in edges {
             let e = topo.edge(oe.edge())?;
             poly.push(topo.vertex(oe.oriented_start(e))?.point());
+            // Points along a curved edge too: a face whose boundary arcs are
+            // single edges (a crescent between a boss rim and a slightly
+            // larger cutter rim) has a vertex polygon that crosses it, and a
+            // sample admitted by that polygon can lie off the face entirely
+            // (in the boss disc the crescent bounds).
+            push_planar_edge_samples(topo, face_id, oe, &mut poly)?;
         }
         // A boundary made of closed curves contributes one VERTEX per edge, so
         // a disc bounded by a single circle yields a one-point "polygon" and
@@ -2448,13 +2505,13 @@ fn sample_face_interior(
         // and the open shell sent the fuse to the mesh fallback. Polygonise the
         // closed curve instead and take a properly interior point of the ring —
         // for a disc, its centre.
-        if poly.len() < 3
+        if edges.len() < 3
             && face.inner_wires().is_empty()
             && let Some(pt) = sample_closed_boundary_interior(topo, face_id, *normal)?
         {
             return Ok(pt);
         }
-        // A boundary with >= 3 vertices forms a real polygon to test against.
+        // A boundary with >= 3 points forms a real polygon to test against.
         if inward_len > 1e-12 && poly.len() >= 3 {
             let frame = plane_frame::PlaneFrame::from_plane_face(*normal, &poly);
             let poly2d: Vec<_> = poly.iter().map(|p| frame.project(*p)).collect();

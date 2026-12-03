@@ -1031,3 +1031,121 @@ for case, and the baseline is unchanged.
 
 Follow-ups: the trimming failures of top-edge, boss-seam and foot-ring
 fillets, the walker's cliffs, and partial chamfers of boss seams.
+
+## Witness strips at a tangent side
+
+The third slice's boolean rung builds its witness as three exact booleans:
+the source less a cutter (the strip), and the strip fused with the new wall.
+On main, 85 of the 458 `boss_radius` gaps were these booleans failing inside
+the GFA, mostly a boss tangent to a block side (esaueng/remus#2072). By the
+boolean and the stage that broke it (main at `59431dbf`, before #2114, whose
+changes do not reach the boolean path):
+
+| Boolean | Stage | Cases |
+| --- | --- | ---: |
+| strip | same-domain grouping dropped a face (shell assembly free edges 27, exact-result gate 6, open growth shell 6) | 39 |
+| strip | a cylinder face's boundary loop winding round its axis | 17 |
+| strip | exact-result gate (seed 638) | 6 |
+| strip | open growth shell | 2 |
+| cutter | a cylinder face's boundary loop winding round its axis | 15 |
+| fuse | shell assembly free edges | 6 |
+
+### Root causes
+
+The block top of a boss tangent to a block side is pinched into two faces
+that meet at the tangent point, and the cutter's cap, a little wider than
+the boss, lies on both. Four things went wrong on that plane, each fixed in
+`crates/algo`:
+
+- **Same-domain grouping** (`builder/same_domain.rs`). The grouping is
+  transitive, so the one cutter cap coincident with both pinched faces put
+  them in one group, and the second was dropped as a within-rank copy of
+  the first, leaving its region of the result open. A same-rank member is
+  now residue only when the two faces actually overlap; curved members keep
+  the old rule.
+- **Coplanar sections** (`pave_filler/phase_ff_coplanar.rs`). The coplanar
+  phase sections a circle edge of one face across the other by its chord
+  clipped to the face's chord polygon. It did so even where the regular FF
+  phase had already sectioned the exact arc over part of the edge (split
+  at the face's boundary, so the pieces never matched the edge end to end),
+  and where the arc passes by a corner its chord cuts. Both left the
+  splitter a lens of a chord and an arc that it cannot partition. A
+  same-circle section sharing any stretch of the arc now suppresses the
+  chord, and so does an arc that stays outside the target face.
+- **Outer-wire orientation** (`builder/fill_images_faces.rs`). The winding
+  of a planar wire was read from chord samples of its arcs. The crescent
+  between the boss rim (four edges) and the cutter rim (one edge) is
+  narrower than the cutter arc's chord sagitta, so the chord polygon wound
+  it backwards and the face came out reversed. The exact segment area of
+  each circle and ellipse arc is now added to the chord polygon's.
+- **Classification sample** (`builder/mod.rs`). A planar face's interior
+  sample was tested against its vertex polygon, which for that crescent
+  crosses the face, so the sample landed in the boss disc and the fuse
+  dropped the crescent. Curved edges now add points along their arcs to the
+  test polygon.
+
+Separately, the face splitter's chart rescue no longer reads sections that
+lie along the face's own boundary edges: they coincide with an edge over
+its whole length, so the certificate bisected them until it ran out of
+spans (seed 638 spent about 740 ms there).
+
+### Results
+
+Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`
+profile, 20 local workers, on main after #2114. The main column matches the
+committed baseline.
+
+| Verdict | Main | With the fix |
+| --- | ---: | ---: |
+| `pass` | 2,833 | 2,901 |
+| `gap` | 1,323 | 1,255 |
+| `mislabelled_limit` | 0 | 0 |
+| `limit` | 356 | 356 |
+| `wrong` | 0 | 0 |
+| `inconclusive` | 282 | 282 |
+| `skipped` | 1,206 | 1,206 |
+
+The only change is 68 `boss_radius` cases moving from `gap` to `pass`, which
+takes the gap rate over decided cases from 29.3 % to 27.8 %.
+
+| Class (`boss_radius`, `unproven`) | Main | With the fix |
+| --- | ---: | ---: |
+| partial-wall sweep may contact a source edge | 96 | 48 |
+| partial-wall vertex does not slide along an outward edge that clears the sweep | 30 | 28 |
+| rebuilt analytic edge lost its source trim branch | 9 | 8 |
+| `partial_wall_side_tangency` | 32 | 15 |
+
+Why the boolean rung still declines, across the `boss_radius` gaps:
+
+| Rung 2 decline | Main | With the fix |
+| --- | ---: | ---: |
+| The witness strip fails | 90 | 23 |
+| A wall neighbour is a blend | 50 | 50 |
+| The witness cutter fails | 30 | 30 |
+| A surface point cannot be measured | 14 | 14 |
+| The witness fuse fails | 6 | 6 |
+| The candidate does not mesh closed and manifold | 1 | 0 |
+| A face the new wall reaches is not a block face | 1 | 1 |
+
+| `boss_radius` edit time, median / p95 | Main | With the fix |
+| --- | ---: | ---: |
+| Still refused (437) | 36 / 245 ms | 36 / 203 ms |
+| Newly built (68) | 90 / 1,244 ms (refused) | 548 / 748 ms |
+| Passing on both (1,739) | 127 / 319 ms | 126 / 304 ms |
+
+Seed 638 at scale 100 still refuses its strip: the tangent pinch is a typed
+refusal there, never a wrong solid.
+
+Regression tests: `crates/operations/tests/regress_boss_tangent_witness_booleans.rs`
+covers the strips of seeds 31, 441 and 638 at the generator's placements at
+three scales, with closed-form volumes, validation, watertight meshes and
+ray-cast probes, plus their boss resizes through
+`resize_cylindrical_face` (seed 31 grown past its tangent side, seed 441
+shrunk off it, seed 638 both) against the closed-form block-and-disc volume,
+validation, a watertight mesh and ray-cast probes. Each test fails on
+main. The orientation fix has a unit test in
+`fill_images_faces.rs`.
+
+Follow-ups: the remaining strip failures (seeds 57, 125, 170, 383, 385, 526,
+869 and 909, among them seed 170's chamfered strips) and the cutter
+failures (seeds 78, 254, 830 and 903, among others).
