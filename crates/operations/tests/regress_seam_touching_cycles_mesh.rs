@@ -13,6 +13,17 @@
 //!   trims, a seam-tangent hole beside a second one, a diamond across the
 //!   seam) are never spliced; each face meshes with its holes open, or
 //!   refuses with a typed error. A mesh never fills a hole or drops wall.
+//!
+//! Round 4 (the splice only adds meshes, never removes one):
+//!
+//! - A doubled ruling on a partial wall, which has no periodic seam, beside
+//!   a separate pocket (finding 1) is not spliced: the wall meshes exactly
+//!   as without the splice, the same triangle count for every start of
+//!   every wire.
+//! - A bottom rim stored as one rational NURBS circle with three short
+//!   quarter spans (finding 2) still joins, and meshes whole at `1e-3`.
+//! - A ring whose arcs drift in height past the tolerance end to end
+//!   (finding 3) reads the same from every arc it starts at.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -20,8 +31,8 @@ use remus_operations::OperationsError;
 use remus_operations::tessellate::{TriangleMesh, tessellate, tessellate_sheet};
 use remus_topology::face::FaceId;
 use remus_topology::test_utils::{
-    RingedCylinderSpec, SeamCylinderSpec, SeamHole, make_ringed_cylinder_face,
-    make_seam_cylinder_face,
+    OffSeamSlitSpec, RingedCylinderSpec, SeamCylinderSpec, SeamHole, make_off_seam_slit_face,
+    make_ringed_cylinder_face, make_seam_cylinder_face,
 };
 use remus_topology::{BodyClass, Topology};
 use std::f64::consts::{PI, TAU};
@@ -145,6 +156,8 @@ fn a_ringed_cylinder_wall_meshes_whole() {
                                 descending_rims,
                                 ring_winds_with_outer: false,
                                 ring_first,
+                                outer_nurbs: false,
+                                ring_lift: 0.0,
                             };
                             let mut topo = Topology::new();
                             let fixture = make_ringed_cylinder_face(&mut topo, &spec);
@@ -206,6 +219,8 @@ fn a_ring_winding_with_the_outer_rim_never_meshes_partially() {
                 descending_rims,
                 ring_winds_with_outer: true,
                 ring_first: false,
+                outer_nurbs: false,
+                ring_lift: 0.0,
             };
             let mut topo = Topology::new();
             let fixture = make_ringed_cylinder_face(&mut topo, &spec);
@@ -284,6 +299,163 @@ fn two_holes_at_one_seam_vertex_never_mesh_filled() {
 fn a_hole_across_the_seam_never_meshes_filled() {
     let mut failures = Vec::new();
     check_seam_case(&[1.0, 3.0], &[plain(&DIAMOND)], &mut failures);
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Finding 1: a slit on a partial wall (no periodic seam) is no boss-wall
+/// slit. The wall meshes as it does without the splice (280 triangles at
+/// `1e-2`, 2093 at `1e-3`), its pocket open, for every start of every wire,
+/// on both paths.
+#[test]
+fn a_slit_off_the_seam_meshes_as_without_the_splice() {
+    let pocket: &[(f64, f64)] = &[(1.3, 2.0), (1.7, 2.0), (1.7, 3.0), (1.3, 3.0)];
+    let wall = 2.0 * HEIGHT - chart_area(pocket);
+    let mut failures = Vec::new();
+    for outer_start in 0..5 {
+        for slit_start in 0..2 {
+            for pocket_start in 0..4 {
+                for pocket_first in [false, true] {
+                    let spec = OffSeamSlitSpec {
+                        outer_start,
+                        slit_start,
+                        pocket_start,
+                        pocket_first,
+                    };
+                    let mut topo = Topology::new();
+                    let face = make_off_seam_slit_face(&mut topo, &spec);
+                    let sheet = sheet_of(&mut topo, face);
+                    for (deflection, triangles) in [(1e-2, 280), (1e-3, 2093)] {
+                        for (path, result) in [
+                            ("face", tessellate(&topo, face, deflection)),
+                            ("sheet", tessellate_sheet(&topo, sheet, deflection)),
+                        ] {
+                            let what = format!("{spec:?} {path} {deflection}");
+                            match result {
+                                Ok(mesh) => {
+                                    let (area, in_holes) = read_mesh(&mesh, &[pocket]);
+                                    if mesh.indices.len() / 3 != triangles
+                                        || (area - wall).abs() > 0.01 * wall
+                                        || in_holes > 1e-3
+                                    {
+                                        failures.push(format!(
+                                            "{what}: {} triangles, area {area} (wall \
+                                             {wall}), {in_holes} in the pocket",
+                                            mesh.indices.len() / 3
+                                        ));
+                                    }
+                                }
+                                Err(e) => failures.push(format!("{what}: {e}")),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+fn ringed(ring_arcs: usize, ring_start: usize, tail: bool, ring_first: bool) -> RingedCylinderSpec {
+    RingedCylinderSpec {
+        outer_arcs: 1,
+        outer_start: 0,
+        ring_arcs,
+        ring_start,
+        tail,
+        descending_rims: false,
+        ring_winds_with_outer: false,
+        ring_first,
+        outer_nurbs: false,
+        ring_lift: 0.0,
+    }
+}
+
+/// Finding 2: a bottom rim stored as one rational NURBS circle whose first
+/// three quarter spans lie in `t ∈ [0, 0.006]`. The joined walk is proven
+/// and meshes whole at `1e-3` on both paths, for every ring start, tail and
+/// inner-wire order. At `1e-2` the rim's samples are too coarse over the
+/// short spans for the chart CDT, and the wall refuses with a typed error
+/// rather than meshing in part.
+#[test]
+fn a_nurbs_rim_with_short_spans_meshes_whole() {
+    let mut failures = Vec::new();
+    for tail in [false, true] {
+        for ring_first in [false, true] {
+            let ring_len = 4 + if tail { 2 } else { 0 };
+            for ring_start in 0..ring_len {
+                let spec = RingedCylinderSpec {
+                    outer_nurbs: true,
+                    ..ringed(4, ring_start, tail, ring_first)
+                };
+                let mut topo = Topology::new();
+                let fixture = make_ringed_cylinder_face(&mut topo, &spec);
+                let sheet = sheet_of(&mut topo, fixture.face);
+                for deflection in [1e-2, 1e-3] {
+                    for (path, result) in [
+                        ("face", tessellate(&topo, fixture.face, deflection)),
+                        ("sheet", tessellate_sheet(&topo, sheet, deflection)),
+                    ] {
+                        let what = format!("{spec:?} {path} {deflection}");
+                        match result {
+                            Err(e) if deflection < 1e-2 => {
+                                failures.push(format!("{what}: {e}"));
+                            }
+                            result => {
+                                if let Err(why) = check_mesh(result, &[]) {
+                                    failures.push(format!("{what}: {why}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Finding 3: three ring arcs drifting in height. `0.75 tol` apart (`1.5
+/// tol` end to end) they are no ring: the wall refuses as it does without
+/// the splice (an empty mesh of a holed wall), from every arc the ring
+/// starts at. `0.4 tol` apart they are one: it meshes whole from every arc.
+#[test]
+fn a_drifting_ring_meshes_the_same_from_every_start() {
+    let mut failures = Vec::new();
+    for (lift, joins) in [(7.5e-8, false), (4e-8, true)] {
+        for tail in [false, true] {
+            for ring_first in [false, true] {
+                let ring_len = 3 + if tail { 2 } else { 0 };
+                for ring_start in 0..ring_len {
+                    let spec = RingedCylinderSpec {
+                        ring_lift: lift,
+                        ..ringed(3, ring_start, tail, ring_first)
+                    };
+                    let mut topo = Topology::new();
+                    let fixture = make_ringed_cylinder_face(&mut topo, &spec);
+                    let sheet = sheet_of(&mut topo, fixture.face);
+                    for deflection in [1e-2, 1e-3] {
+                        for (path, result) in [
+                            ("face", tessellate(&topo, fixture.face, deflection)),
+                            ("sheet", tessellate_sheet(&topo, sheet, deflection)),
+                        ] {
+                            let what = format!("{spec:?} {path} {deflection}");
+                            match (joins, result) {
+                                (false, Err(OperationsError::InvalidInput { .. })) => {}
+                                (true, Ok(mesh)) => {
+                                    if let Err(why) = check_mesh(Ok(mesh), &[]) {
+                                        failures.push(format!("{what}: {why}"));
+                                    }
+                                }
+                                (_, Ok(mesh)) => failures
+                                    .push(format!("{what}: {} triangles", mesh.indices.len() / 3)),
+                                (_, Err(e)) => failures.push(format!("{what}: {e}")),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     assert!(failures.is_empty(), "{failures:#?}");
 }
 

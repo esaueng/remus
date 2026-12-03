@@ -2896,6 +2896,85 @@ mod frame_storage_oracle_tests;
 #[path = "nonplanar/stitch_tie_tests.rs"]
 mod stitch_tie_tests;
 
+thread_local! {
+    /// Set while [`with_spliced_cylinder_walks`] runs its attempt.
+    static SPLICE_CYLINDER_WALKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How spliced cylinder attempts run (test hook).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SplicedAttempts {
+    /// As in production.
+    Normal,
+    /// Every attempt is made and fails, so callers run the stored-wire
+    /// path after it.
+    Fail,
+    /// No attempt is made: the stored-wire path alone, the code path
+    /// without the splice.
+    Skip,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SPLICED_ATTEMPTS: std::cell::Cell<SplicedAttempts> =
+        const { std::cell::Cell::new(SplicedAttempts::Normal) };
+}
+
+/// Runs `f` with spliced cylinder attempts run as `mode` (test hook).
+#[cfg(test)]
+pub(super) fn with_spliced_attempts<T>(mode: SplicedAttempts, f: impl FnOnce() -> T) -> T {
+    struct Reset(SplicedAttempts);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SPLICED_ATTEMPTS.with(|cell| cell.set(self.0));
+        }
+    }
+    let _reset = Reset(SPLICED_ATTEMPTS.with(|cell| cell.replace(mode)));
+    f()
+}
+
+/// Whether `face_data` is a cylinder wall whose touching inner cycles join
+/// its outer wire ([`remus_topology::touching_cycles::chart_walks`]), the
+/// faces a spliced attempt ([`with_spliced_cylinder_walks`]) is made for.
+pub(super) fn has_spliced_cylinder_walks(
+    topo: &Topology,
+    face_data: &remus_topology::face::Face,
+) -> Result<bool, crate::OperationsError> {
+    #[cfg(test)]
+    if SPLICED_ATTEMPTS.with(std::cell::Cell::get) == SplicedAttempts::Skip {
+        return Ok(false);
+    }
+    Ok(matches!(face_data.surface(), FaceSurface::Cylinder(_))
+        && !face_data.inner_wires().is_empty()
+        && remus_topology::touching_cycles::chart_walks(topo, face_data, true)?.spliced)
+}
+
+/// Runs `attempt` with cylinder walls read as their spliced walk by
+/// [`tessellate_nonplanar_cdt`].
+///
+/// A splice may only add a mesh, never take one away: a caller treats an
+/// error here, or an attempt that emits no triangle, as no attempt at all
+/// and runs the stored-wire path, exactly as without the splice.
+pub(super) fn with_spliced_cylinder_walks<T>(
+    attempt: impl FnOnce() -> Result<T, crate::OperationsError>,
+) -> Result<T, crate::OperationsError> {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SPLICE_CYLINDER_WALKS.with(|cell| cell.set(self.0));
+        }
+    }
+    #[cfg(test)]
+    if SPLICED_ATTEMPTS.with(std::cell::Cell::get) == SplicedAttempts::Fail {
+        return Err(crate::OperationsError::InvalidInput {
+            reason: "spliced attempt failed by the test hook".into(),
+        });
+    }
+    let _reset = Reset(SPLICE_CYLINDER_WALKS.with(|cell| cell.replace(true)));
+    attempt()
+}
+
 /// CDT-based tessellation for non-planar faces with exact boundary constraints.
 ///
 /// Projects shared edge points into (u,v) parameter space, generates interior
@@ -2918,18 +2997,24 @@ pub(super) fn tessellate_nonplanar_cdt(
     use remus_math::vec::Point2;
     use remus_topology::edge::EdgeId;
 
-    // A torus or cylinder face's cycles that touch its outer wire join it
-    // into one boundary walk (see `remus_topology::touching_cycles`): a
-    // unified torus band, or a cylinder wall whose lower part, seam slit and
-    // upper ring came out as separate cycles. Other carriers keep their
+    // A torus face's cycles that touch its outer wire join it into one
+    // boundary walk (see `remus_topology::touching_cycles`), as they always
+    // have. A cylinder wall's (a unified boss wall's lower part, seam slit
+    // and upper ring) join only inside a spliced attempt
+    // ([`with_spliced_cylinder_walks`]), which its callers follow with the
+    // stored-wire path whenever the attempt fails. Other carriers keep their
     // wires exactly as stored.
     let chart_wires = remus_topology::touching_cycles::chart_walks(
         topo,
         face_data,
-        matches!(
-            face_data.surface(),
-            FaceSurface::Torus(_) | FaceSurface::Cylinder(_)
-        ),
+        match face_data.surface() {
+            FaceSurface::Torus(_) => true,
+            FaceSurface::Cylinder(_) => SPLICE_CYLINDER_WALKS.with(std::cell::Cell::get),
+            FaceSurface::Plane { .. }
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Nurbs(_) => false,
+        },
     )?;
     let outer_edges: &[remus_topology::wire::OrientedEdge] = &chart_wires.outer;
     let tol_dup = 1e-10;

@@ -608,6 +608,14 @@ pub struct RingedCylinderSpec {
     pub ring_winds_with_outer: bool,
     /// Store the ring before the slit among the inner wires.
     pub ring_first: bool,
+    /// Store the bottom rim (the outer wire) as one exact rational NURBS
+    /// circle, its four quarter spans at `t` in `[0, 0.002]`, `[0.002,
+    /// 0.004]`, `[0.004, 0.006]` and `[0.006, 1]`, instead of arcs.
+    pub outer_nurbs: bool,
+    /// Raise the top rim's `k`-th arc (its circle and its start vertex) by
+    /// `k × ring_lift`, so consecutive arcs differ by `ring_lift` in height
+    /// and the first and last by `(ring_arcs − 1) × ring_lift`.
+    pub ring_lift: f64,
 }
 
 /// A face from [`make_ringed_cylinder_face`].
@@ -639,10 +647,12 @@ pub fn make_ringed_cylinder_face(topo: &mut Topology, spec: &RingedCylinderSpec)
     let height = RingedCylinder::HEIGHT;
     let descending = spec.descending_rims;
     // A closed chain of `count` arcs at height `z` from the seam vertex
-    // `seam`, turning +Z, as oriented edges.
-    let rim = |topo: &mut Topology, z: f64, seam: VertexId, count: usize| {
+    // `seam`, turning +Z, as oriented edges; arc `k` raised by `k × lift`.
+    let rim = |topo: &mut Topology, z: f64, seam: VertexId, count: usize, lift: f64| {
         #[allow(clippy::cast_precision_loss)]
         let step = TAU / count as f64;
+        #[allow(clippy::cast_precision_loss)]
+        let level = |k: usize| lift.mul_add(k as f64, z);
         let vertices: Vec<VertexId> = (0..count)
             .map(|k| {
                 if k == 0 {
@@ -650,7 +660,7 @@ pub fn make_ringed_cylinder_face(topo: &mut Topology, spec: &RingedCylinderSpec)
                 } else {
                     #[allow(clippy::cast_precision_loss)]
                     let du = step * k as f64;
-                    topo.add_vertex(Vertex::new(point(du, z), TOL))
+                    topo.add_vertex(Vertex::new(point(du, level(k)), TOL))
                 }
             })
             .collect();
@@ -659,7 +669,7 @@ pub fn make_ringed_cylinder_face(topo: &mut Topology, spec: &RingedCylinderSpec)
                 #[allow(clippy::cast_precision_loss)]
                 let start = step * k as f64;
                 let (from, to) = (vertices[k], vertices[(k + 1) % count]);
-                let edge = unit_circle_arc(topo, z, from, to, start, step, descending);
+                let edge = unit_circle_arc(topo, level(k), from, to, start, step, descending);
                 OrientedEdge::new(edge, !descending)
             })
             .collect::<Vec<_>>()
@@ -680,7 +690,11 @@ pub fn make_ringed_cylinder_face(topo: &mut Topology, spec: &RingedCylinderSpec)
         slit_v
     };
 
-    let mut outer_edges = rim(topo, 0.0, bottom_v, spec.outer_arcs.max(1));
+    let mut outer_edges = if spec.outer_nurbs {
+        vec![OrientedEdge::new(nurbs_unit_circle(topo, bottom_v), true)]
+    } else {
+        rim(topo, 0.0, bottom_v, spec.outer_arcs.max(1), 0.0)
+    };
     let len = outer_edges.len();
     outer_edges.rotate_left(spec.outer_start % len);
     let outer = topo.add_wire(Wire::new(outer_edges, true).unwrap());
@@ -698,7 +712,7 @@ pub fn make_ringed_cylinder_face(topo: &mut Topology, spec: &RingedCylinderSpec)
     );
 
     // The top rim is walked against +Z, as a primitive wall's top is.
-    let top = rim(topo, height, top_v, spec.ring_arcs.max(1));
+    let top = rim(topo, height, top_v, spec.ring_arcs.max(1), spec.ring_lift);
     let mut top = if spec.ring_winds_with_outer {
         top
     } else {
@@ -724,4 +738,122 @@ pub fn make_ringed_cylinder_face(topo: &mut Topology, spec: &RingedCylinderSpec)
     };
     let face = topo.add_face(Face::new(outer, inner, unit_cylinder()));
     RingedCylinder { face, slit, tail }
+}
+
+/// The unit circle at `z = 0` from and back to `vertex` (on its `u = 0`
+/// ruling), turning +Z, as one exact rational quadratic NURBS edge whose
+/// first three quarter spans lie in `t ∈ [0, 0.006]`.
+fn nurbs_unit_circle(topo: &mut Topology, vertex: VertexId) -> EdgeId {
+    use remus_math::nurbs::curve::NurbsCurve;
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let points = [
+        (1.0, 0.0),
+        (1.0, 1.0),
+        (0.0, 1.0),
+        (-1.0, 1.0),
+        (-1.0, 0.0),
+        (-1.0, -1.0),
+        (0.0, -1.0),
+        (1.0, -1.0),
+        (1.0, 0.0),
+    ]
+    .map(|(x, y)| Point3::new(x, y, 0.0))
+    .to_vec();
+    let weights = vec![1.0, w, 1.0, w, 1.0, w, 1.0, w, 1.0];
+    let knots = vec![
+        0.0, 0.0, 0.0, 0.002, 0.002, 0.004, 0.004, 0.006, 0.006, 1.0, 1.0, 1.0,
+    ];
+    let curve = NurbsCurve::new(2, knots, points, weights).unwrap();
+    let mut edge = Edge::new(vertex, vertex, EdgeCurve::NurbsCurve(curve));
+    edge.set_trim(Some((0.0, 1.0)));
+    topo.add_edge(edge)
+}
+
+/// A partial cylinder wall (no periodic seam) with a doubled ruling, for
+/// [`make_off_seam_slit_face`].
+#[derive(Debug, Clone, Copy)]
+pub struct OffSeamSlitSpec {
+    /// The edge the stored outer wire (5 edges) starts from.
+    pub outer_start: usize,
+    /// The edge the stored slit (2 edges) starts from.
+    pub slit_start: usize,
+    /// The edge the stored pocket (4 edges) starts from.
+    pub pocket_start: usize,
+    /// Store the pocket before the slit among the inner wires.
+    pub pocket_first: bool,
+}
+
+/// A partial unit cylinder wall about +Z over `u ∈ [0, 2]`, `z ∈ [0, 4]`,
+/// with a slit and a separate pocket.
+///
+/// The bottom rim is split at `u = 1`, and a doubled ruling runs up from
+/// there to `z = 1.5`: a slit touching the outer wire, on a wall whose
+/// outer wire winds zero times round the axis, so it has no periodic seam
+/// for the slit to lie on. The pocket covers `u ∈ [1.3, 1.7]`,
+/// `z ∈ [2, 3]`.
+///
+/// # Panics
+///
+/// Panics if construction fails (it does not).
+#[must_use]
+pub fn make_off_seam_slit_face(topo: &mut Topology, spec: &OffSeamSlitSpec) -> FaceId {
+    let vertex = |topo: &mut Topology, du: f64, v: f64| {
+        topo.add_vertex(Vertex::new(unit_cylinder_point(du, v), TOL))
+    };
+    let a = vertex(topo, 0.0, 0.0);
+    let b = vertex(topo, 1.0, 0.0);
+    let c = vertex(topo, 2.0, 0.0);
+    let d = vertex(topo, 2.0, 4.0);
+    let e = vertex(topo, 0.0, 4.0);
+    let tip = vertex(topo, 1.0, 1.5);
+    let p1 = vertex(topo, 1.3, 2.0);
+    let p2 = vertex(topo, 1.3, 3.0);
+    let p3 = vertex(topo, 1.7, 3.0);
+    let p4 = vertex(topo, 1.7, 2.0);
+    let line = |topo: &mut Topology, from, to| topo.add_edge(Edge::new(from, to, EdgeCurve::Line));
+
+    let ab = unit_circle_arc(topo, 0.0, a, b, 0.0, 1.0, false);
+    let bc = unit_circle_arc(topo, 0.0, b, c, 1.0, 1.0, false);
+    let cd = line(topo, c, d);
+    let ed = unit_circle_arc(topo, 4.0, e, d, 0.0, 2.0, false);
+    let ea = line(topo, e, a);
+    let mut outer = vec![
+        OrientedEdge::new(ab, true),
+        OrientedEdge::new(bc, true),
+        OrientedEdge::new(cd, true),
+        OrientedEdge::new(ed, false),
+        OrientedEdge::new(ea, true),
+    ];
+    let len = outer.len();
+    outer.rotate_left(spec.outer_start % len);
+
+    let slit_edge = line(topo, b, tip);
+    let mut slit = vec![
+        OrientedEdge::new(slit_edge, true),
+        OrientedEdge::new(slit_edge, false),
+    ];
+    slit.rotate_left(spec.slit_start % 2);
+
+    // Clockwise in the `(u, v)` chart, as a hole of the outer wire.
+    let left = line(topo, p1, p2);
+    let top = unit_circle_arc(topo, 3.0, p2, p3, 1.3, 0.4, false);
+    let right = line(topo, p3, p4);
+    let bottom = unit_circle_arc(topo, 2.0, p1, p4, 1.3, 0.4, false);
+    let mut pocket = vec![
+        OrientedEdge::new(left, true),
+        OrientedEdge::new(top, true),
+        OrientedEdge::new(right, true),
+        OrientedEdge::new(bottom, false),
+    ];
+    pocket.rotate_left(spec.pocket_start % 4);
+
+    let outer = topo.add_wire(Wire::new(outer, true).unwrap());
+    let slit = topo.add_wire(Wire::new(slit, true).unwrap());
+    let pocket = topo.add_wire(Wire::new(pocket, true).unwrap());
+    let inner = if spec.pocket_first {
+        vec![pocket, slit]
+    } else {
+        vec![slit, pocket]
+    };
+    topo.add_face(Face::new(outer, inner, unit_cylinder()))
 }

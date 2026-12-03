@@ -158,6 +158,8 @@ fn ringed_specs() -> Vec<crate::test_utils::RingedCylinderSpec> {
                                     descending_rims,
                                     ring_winds_with_outer: false,
                                     ring_first,
+                                    outer_nurbs: false,
+                                    ring_lift: 0.0,
                                 });
                             }
                         }
@@ -294,6 +296,95 @@ fn holes_at_a_doubled_seam_vertex_are_never_spliced() {
                 let fixture = make_seam_cylinder_face(&mut topo, &spec);
                 let face = topo.face(fixture.face).unwrap();
                 let walks = chart_walks(&topo, face, true).unwrap();
+                assert_stored(&topo, face, &walks, &format!("{spec:?}"));
+            }
+        }
+    }
+}
+
+/// A doubled ruling on a partial wall, whose outer wire winds zero times
+/// round the axis (review of #2114, round 4, finding 1), lies on no
+/// periodic seam: nothing is spliced, so the pocket beside it keeps its
+/// stored reading, for every start of every wire and both inner-wire
+/// orders.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_slit_off_the_seam_is_never_spliced() {
+    use crate::test_utils::{OffSeamSlitSpec, make_off_seam_slit_face};
+    for outer_start in 0..5 {
+        for slit_start in 0..2 {
+            for pocket_start in 0..4 {
+                for pocket_first in [false, true] {
+                    let spec = OffSeamSlitSpec {
+                        outer_start,
+                        slit_start,
+                        pocket_start,
+                        pocket_first,
+                    };
+                    let mut topo = Topology::new();
+                    let face = make_off_seam_slit_face(&mut topo, &spec);
+                    let face = topo.face(face).unwrap();
+                    let walks = chart_walks(&topo, face, true).unwrap();
+                    assert_stored(&topo, face, &walks, &format!("{spec:?}"));
+                }
+            }
+        }
+    }
+}
+
+/// A bottom rim stored as one exact rational NURBS circle whose first
+/// three quarter spans lie in `t ∈ [0, 0.006]` (finding 2): the winding is
+/// read from the rational spans, not from samples, so the boss-wall
+/// structure still joins into one walk turning zero times, for every ring
+/// start, rim split and inner-wire order.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_nurbs_rim_with_short_spans_still_joins() {
+    use crate::test_utils::make_ringed_cylinder_face;
+    for mut spec in ringed_specs() {
+        if spec.outer_arcs != 1 || spec.outer_start != 0 {
+            continue;
+        }
+        spec.outer_nurbs = true;
+        let mut topo = Topology::new();
+        let fixture = make_ringed_cylinder_face(&mut topo, &spec);
+        let face = topo.face(fixture.face).unwrap();
+        let walks = chart_walks(&topo, face, true).unwrap();
+        assert!(walks.spliced && walks.holes.is_empty(), "{spec:?}");
+        assert_chained(&topo, &walks.outer);
+        let FaceSurface::Cylinder(cylinder) = face.surface() else {
+            unreachable!()
+        };
+        assert_eq!(
+            walk_turns(&topo, cylinder, &walks.outer).unwrap(),
+            Some(0),
+            "{spec:?}"
+        );
+    }
+}
+
+/// A ring whose arcs drift in height (finding 3): every arc is compared
+/// with the whole cycle, the closing pair included, so the answer is the
+/// same whichever arc the stored ring starts from. Arcs drifting `0.75 tol`
+/// apart (`1.5 tol` end to end) are no ring; arcs `0.4 tol` apart (`0.8
+/// tol` end to end) are.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_drifting_ring_reads_the_same_from_every_start() {
+    use crate::test_utils::make_ringed_cylinder_face;
+    for (lift, joins) in [(7.5e-8, false), (4e-8, true)] {
+        for mut spec in ringed_specs() {
+            if spec.ring_arcs != 3 || spec.descending_rims {
+                continue;
+            }
+            spec.ring_lift = lift;
+            let mut topo = Topology::new();
+            let fixture = make_ringed_cylinder_face(&mut topo, &spec);
+            let face = topo.face(fixture.face).unwrap();
+            let walks = chart_walks(&topo, face, true).unwrap();
+            if joins {
+                assert!(walks.spliced && walks.holes.is_empty(), "{spec:?}");
+            } else {
                 assert_stored(&topo, face, &walks, &format!("{spec:?}"));
             }
         }

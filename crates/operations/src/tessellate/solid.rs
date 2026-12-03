@@ -2454,9 +2454,11 @@ pub(super) fn split_triangles_spanning_boundary_splits(
 ///
 /// A cylinder wall whose touching inner cycles join its outer wire into one
 /// walk (`remus_topology::touching_cycles`: a unified boss wall's seam slit
-/// and upper ring) is meshed by the chart CDT alone, the only mesher that
-/// reads the joined walk; its refusal stands. Every other wall takes the
-/// structured band, apex fan, CDT and snap paths as before.
+/// and upper ring) is first meshed by the chart CDT over that walk, the only
+/// mesher that reads it. The attempt only adds a mesh: if it fails or emits
+/// nothing, its output is rolled back and the wall takes the structured
+/// band, apex fan, CDT and snap paths exactly as without the splice, as
+/// every other wall does.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn tessellate_revolved_wall_shared(
     topo: &Topology,
@@ -2470,23 +2472,33 @@ fn tessellate_revolved_wall_shared(
     merged: &mut TriangleMesh,
     point_to_global: &mut PointMergeMap,
 ) -> Result<(), crate::OperationsError> {
-    if matches!(face_data.surface(), FaceSurface::Cylinder(_))
-        && !face_data.inner_wires().is_empty()
-        && remus_topology::touching_cycles::chart_walks(topo, face_data, true)?.spliced
-    {
-        tessellate_nonplanar_cdt(
-            topo,
-            face_id,
-            face_data,
-            deflection,
-            angular_tol,
-            circle_floor,
-            allow_cylinder_strip,
-            edge_global_indices,
-            merged,
-            point_to_global,
-        )?;
-        return Ok(());
+    if super::nonplanar::has_spliced_cylinder_walks(topo, face_data)? {
+        let pos_save = merged.positions.len();
+        let nrm_save = merged.normals.len();
+        let idx_save = merged.indices.len();
+        let attempt = super::nonplanar::with_spliced_cylinder_walks(|| {
+            tessellate_nonplanar_cdt(
+                topo,
+                face_id,
+                face_data,
+                deflection,
+                angular_tol,
+                circle_floor,
+                allow_cylinder_strip,
+                edge_global_indices,
+                merged,
+                point_to_global,
+            )
+        });
+        if attempt.is_ok() && merged.indices.len() > idx_save {
+            return Ok(());
+        }
+        merged.positions.truncate(pos_save);
+        merged.normals.truncate(nrm_save);
+        merged.indices.truncate(idx_save);
+        // Drop merge-map entries for the truncated vertices, as the CDT
+        // rollbacks below do.
+        point_to_global.retain(|_, gid| (*gid as usize) < pos_save);
     }
     let (all_line_circle, band_eligible) = {
         let wire = topo.wire(face_data.outer_wire())?;

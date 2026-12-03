@@ -9,13 +9,22 @@
 //! the seam at all (finding 3). Such holes are never spliced: they keep
 //! their stored reading, which answers every probe correctly whatever the
 //! storage.
+//!
+//! Round 4: a slit on a partial wall, which has no periodic seam (finding
+//! 1), and a ring drifting in height past the tolerance (finding 3) are not
+//! spliced, and their trims are the stored ones exactly; a bottom rim
+//! stored as a rational NURBS circle with short spans (finding 2) is
+//! spliced and classifies correctly.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::surface_point_in_face;
+use crate::util::{face_hole_polygons, face_polygon, face_trim_polygons};
 use remus_topology::Topology;
+use remus_topology::face::FaceId;
 use remus_topology::test_utils::{
-    SeamCylinderSpec, SeamHole, make_seam_cylinder_face, unit_cylinder_point,
+    OffSeamSlitSpec, RingedCylinderSpec, SeamCylinderSpec, SeamHole, make_off_seam_slit_face,
+    make_ringed_cylinder_face, make_seam_cylinder_face, unit_cylinder_point,
 };
 
 /// The left triangle's corners, `(du, v)` from the seam.
@@ -145,4 +154,130 @@ fn a_hole_across_the_doubled_seam_reads_as_a_hole() {
     ];
     let failures = misreadings(&[1.0, 3.0], &[plain(&DIAMOND)], &probes);
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The trim polygons are the stored outer and hole polygons, bit for bit.
+fn assert_stored_trims(topo: &Topology, face: FaceId, what: &str) {
+    let (outer, holes) = face_trim_polygons(topo, face).unwrap();
+    assert_eq!(outer, face_polygon(topo, face).unwrap(), "{what}: outer");
+    assert_eq!(
+        holes,
+        face_hole_polygons(topo, face).unwrap(),
+        "{what}: holes"
+    );
+}
+
+/// Probes the face and returns the misreadings.
+fn misread(topo: &Topology, face: FaceId, probes: &[(f64, f64, bool)], what: &str) -> Vec<String> {
+    probes
+        .iter()
+        .filter_map(|&(du, v, on_face)| {
+            let read = surface_point_in_face(topo, face, unit_cylinder_point(du, v)).unwrap();
+            (read != on_face).then(|| format!("{what}: ({du}, {v}) read {read}"))
+        })
+        .collect()
+}
+
+/// Round 4, finding 1: a doubled ruling on a partial wall (no periodic
+/// seam) beside a pocket keeps the stored trims, and the pocket stays a
+/// hole, for every start of every wire and both inner-wire orders.
+#[test]
+fn a_slit_off_the_seam_keeps_the_stored_trims() {
+    let probes = [
+        (1.5, 2.5, false),
+        (1.35, 2.1, false),
+        (0.5, 1.0, true),
+        (1.02, 1.0, true),
+        (0.98, 1.0, true),
+        (1.5, 1.0, true),
+        (1.0, 3.5, true),
+        (1.9, 2.5, true),
+        (3.0, 2.0, false),
+        (-1.0, 2.0, false),
+    ];
+    let mut failures = Vec::new();
+    for outer_start in 0..5 {
+        for slit_start in 0..2 {
+            for pocket_start in 0..4 {
+                for pocket_first in [false, true] {
+                    let spec = OffSeamSlitSpec {
+                        outer_start,
+                        slit_start,
+                        pocket_start,
+                        pocket_first,
+                    };
+                    let mut topo = Topology::new();
+                    let face = make_off_seam_slit_face(&mut topo, &spec);
+                    let what = format!("{spec:?}");
+                    assert_stored_trims(&topo, face, &what);
+                    failures.extend(misread(&topo, face, &probes, &what));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+fn ringed(ring_arcs: usize, ring_start: usize, tail: bool) -> RingedCylinderSpec {
+    RingedCylinderSpec {
+        outer_arcs: 1,
+        outer_start: 0,
+        ring_arcs,
+        ring_start,
+        tail,
+        descending_rims: false,
+        ring_winds_with_outer: false,
+        ring_first: false,
+        outer_nurbs: false,
+        ring_lift: 0.0,
+    }
+}
+
+/// The whole wall `z ∈ [0, 4]` is on the face, nothing above or below.
+const WALL_PROBES: [(f64, f64, bool); 8] = [
+    (0.3, 0.5, true),
+    (2.0, 2.0, true),
+    (-2.5, 3.5, true),
+    (-0.05, 3.0, true),
+    (0.5, 4.5, false),
+    (2.0, -0.5, false),
+    (-2.0, 4.2, false),
+    (-0.05, -0.2, false),
+];
+
+/// Round 4, finding 2: a bottom rim stored as one rational NURBS circle with
+/// three short quarter spans is spliced, and the wall classifies whole, for
+/// every ring start and tail.
+#[test]
+fn a_nurbs_rim_with_short_spans_classifies_the_whole_wall() {
+    let mut failures = Vec::new();
+    for tail in [false, true] {
+        for ring_start in 0..4 + if tail { 2 } else { 0 } {
+            let spec = RingedCylinderSpec {
+                outer_nurbs: true,
+                ..ringed(4, ring_start, tail)
+            };
+            let mut topo = Topology::new();
+            let face = make_ringed_cylinder_face(&mut topo, &spec).face;
+            failures.extend(misread(&topo, face, &WALL_PROBES, &format!("{spec:?}")));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Round 4, finding 3: a ring drifting `1.5 tol` in height end to end is no
+/// ring; its trims are the stored ones from every arc it starts at.
+#[test]
+fn a_drifting_ring_keeps_the_stored_trims_from_every_start() {
+    for tail in [false, true] {
+        for ring_start in 0..3 + if tail { 2 } else { 0 } {
+            let spec = RingedCylinderSpec {
+                ring_lift: 7.5e-8,
+                ..ringed(3, ring_start, tail)
+            };
+            let mut topo = Topology::new();
+            let face = make_ringed_cylinder_face(&mut topo, &spec).face;
+            assert_stored_trims(&topo, face, &format!("{spec:?}"));
+        }
+    }
 }
