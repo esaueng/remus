@@ -1,0 +1,295 @@
+//! Display meshes of cylinder faces whose inner cycles touch the outer wire
+//! (review of #2114, round 3).
+//!
+//! - A boss-wall-like face (the bottom rim as the outer wire, a slit up a
+//!   ruling and the top rim as inner cycles touching it; finding 4) went to
+//!   the standard band's snap path, which meshed it to no triangles and
+//!   still succeeded, leaving the wall out of the solid's mesh. It is now
+//!   joined into one walk and meshed whole, for every rim split, outer and
+//!   ring start, stored trim direction and inner-wire order (rims split
+//!   into descending partial arcs may still refuse on the shared-edge path,
+//!   #2122).
+//! - Holes pinched to a doubled seam (findings 1 to 3: descending rim
+//!   trims, a seam-tangent hole beside a second one, a diamond across the
+//!   seam) are never spliced; each face meshes with its holes open, or
+//!   refuses with a typed error. A mesh never fills a hole or drops wall.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use remus_operations::OperationsError;
+use remus_operations::tessellate::{TriangleMesh, tessellate, tessellate_sheet};
+use remus_topology::face::FaceId;
+use remus_topology::test_utils::{
+    RingedCylinderSpec, SeamCylinderSpec, SeamHole, make_ringed_cylinder_face,
+    make_seam_cylinder_face,
+};
+use remus_topology::{BodyClass, Topology};
+use std::f64::consts::{PI, TAU};
+
+const HEIGHT: f64 = 4.0;
+
+/// The chart polygon area of `corners` (the unit cylinder's area element is
+/// `du dv`).
+fn chart_area(corners: &[(f64, f64)]) -> f64 {
+    let n = corners.len();
+    (0..n)
+        .map(|i| {
+            let (a, b) = (corners[i], corners[(i + 1) % n]);
+            a.0.mul_add(b.1, -(b.0 * a.1))
+        })
+        .sum::<f64>()
+        .abs()
+        * 0.5
+}
+
+fn in_polygon(point: (f64, f64), corners: &[(f64, f64)]) -> bool {
+    let n = corners.len();
+    let mut inside = false;
+    for i in 0..n {
+        let (a, b) = (corners[i], corners[(i + 1) % n]);
+        if (a.1 > point.1) != (b.1 > point.1) {
+            let x = (b.0 - a.0).mul_add((point.1 - a.1) / (b.1 - a.1), a.0);
+            if point.0 < x {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+/// Area and the area of triangles whose centroid lies in a hole.
+fn read_mesh(mesh: &TriangleMesh, holes: &[&[(f64, f64)]]) -> (f64, f64) {
+    let (mut area, mut in_holes) = (0.0, 0.0);
+    for tri in mesh.indices.chunks_exact(3) {
+        let [a, b, c] = [0, 1, 2].map(|k| mesh.positions[tri[k] as usize]);
+        let triangle = (b - a).cross(c - a).length() * 0.5;
+        area += triangle;
+        let centroid = a + ((b - a) + (c - a)) * (1.0 / 3.0);
+        let du = centroid.y().atan2(centroid.x());
+        if holes
+            .iter()
+            .any(|hole| in_polygon((du, centroid.z()), hole))
+        {
+            in_holes += triangle;
+        }
+    }
+    (area, in_holes)
+}
+
+/// `Ok(())` when `mesh` covers the wall less `holes` (area within 1%, no
+/// triangle in a hole), `Err` with what is wrong otherwise.
+fn check_mesh(
+    result: Result<TriangleMesh, OperationsError>,
+    holes: &[&[(f64, f64)]],
+) -> Result<(), String> {
+    let mesh = match result {
+        Ok(mesh) => mesh,
+        Err(OperationsError::InvalidInput { .. }) => return Ok(()),
+        Err(other) => return Err(format!("untyped refusal {other:?}")),
+    };
+    let expected = holes
+        .iter()
+        .fold(TAU * HEIGHT, |area, hole| area - chart_area(hole));
+    let (area, in_holes) = read_mesh(&mesh, holes);
+    if (area - expected).abs() > 0.01 * expected || in_holes > 1e-3 {
+        return Err(format!(
+            "{} triangles, area {area} (wall {expected}), {in_holes} in holes",
+            mesh.indices.len() / 3
+        ));
+    }
+    Ok(())
+}
+
+fn sheet_of(topo: &mut Topology, face: FaceId) -> remus_topology::shell::ShellId {
+    let shell = topo.add_shell(remus_topology::shell::Shell::new(vec![face]).unwrap());
+    topo.set_shell_body_class(shell, BodyClass::Sheet).unwrap();
+    shell
+}
+
+/// Both display paths: the standalone face mesher and the shared-edge
+/// pipeline (a one-face sheet), at two deflections.
+fn check_both_paths(
+    topo: &mut Topology,
+    face: FaceId,
+    holes: &[&[(f64, f64)]],
+    what: &str,
+    failures: &mut Vec<String>,
+) {
+    let sheet = sheet_of(topo, face);
+    for deflection in [1e-2, 1e-3] {
+        if let Err(why) = check_mesh(tessellate(topo, face, deflection), holes) {
+            failures.push(format!("{what}, face mesher at {deflection}: {why}"));
+        }
+        if let Err(why) = check_mesh(tessellate_sheet(topo, sheet, deflection), holes) {
+            failures.push(format!("{what}, sheet at {deflection}: {why}"));
+        }
+    }
+}
+
+/// Finding 4: the boss-wall structure meshes whole on both display paths.
+#[test]
+fn a_ringed_cylinder_wall_meshes_whole() {
+    let mut failures = Vec::new();
+    for outer_arcs in [1, 3] {
+        for ring_arcs in [1, 2] {
+            for tail in [false, true] {
+                for descending_rims in [false, true] {
+                    for ring_first in [false, true] {
+                        for outer_start in 0..outer_arcs {
+                            let spec = RingedCylinderSpec {
+                                outer_arcs,
+                                outer_start,
+                                ring_arcs,
+                                ring_start: ring_arcs,
+                                tail,
+                                descending_rims,
+                                ring_winds_with_outer: false,
+                                ring_first,
+                            };
+                            let mut topo = Topology::new();
+                            let fixture = make_ringed_cylinder_face(&mut topo, &spec);
+                            let sheet = sheet_of(&mut topo, fixture.face);
+                            for deflection in [1e-2, 1e-3] {
+                                for (path, result) in [
+                                    ("face", tessellate(&topo, fixture.face, deflection)),
+                                    ("sheet", tessellate_sheet(&topo, sheet, deflection)),
+                                ] {
+                                    // This wall has no reason to refuse,
+                                    // except that the shared pool's circle
+                                    // refinement misreads descending
+                                    // partial arcs (#2122, predates this
+                                    // splice): there a typed refusal stands.
+                                    let split = outer_arcs > 1 || ring_arcs > 1;
+                                    if descending_rims && split && path == "sheet" {
+                                        if let Err(why) = check_mesh(result, &[]) {
+                                            failures.push(format!(
+                                                "{spec:?} {path} {deflection}: {why}"
+                                            ));
+                                        }
+                                        continue;
+                                    }
+                                    match result {
+                                        Ok(mesh) => {
+                                            if let Err(why) = check_mesh(Ok(mesh), &[]) {
+                                                failures.push(format!(
+                                                    "{spec:?} {path} {deflection}: {why}"
+                                                ));
+                                            }
+                                        }
+                                        Err(e) => failures
+                                            .push(format!("{spec:?} {path} {deflection}: {e}")),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A ring turning the same way as the outer rim bounds no region: neither
+/// path may succeed with a partial mesh.
+#[test]
+fn a_ring_winding_with_the_outer_rim_never_meshes_partially() {
+    let mut failures = Vec::new();
+    for tail in [false, true] {
+        for descending_rims in [false, true] {
+            let spec = RingedCylinderSpec {
+                outer_arcs: 1,
+                outer_start: 0,
+                ring_arcs: 1,
+                ring_start: 0,
+                tail,
+                descending_rims,
+                ring_winds_with_outer: true,
+                ring_first: false,
+            };
+            let mut topo = Topology::new();
+            let fixture = make_ringed_cylinder_face(&mut topo, &spec);
+            check_both_paths(
+                &mut topo,
+                fixture.face,
+                &[],
+                &format!("{spec:?}"),
+                &mut failures,
+            );
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+const LEFT: [(f64, f64); 3] = [(0.0, 0.0), (-0.4, 1.5), (-0.1, 3.0)];
+const RIGHT: [(f64, f64); 3] = [(0.0, 0.0), (0.1, 3.0), (0.4, 1.5)];
+const DIAMOND: [(f64, f64); 4] = [(0.0, 1.0), (-0.4, 2.0), (0.0, 3.0), (0.4, 2.0)];
+
+fn check_seam_case(splits: &[f64], holes: &[SeamHole<'_>], failures: &mut Vec<String>) {
+    let corners: Vec<&[(f64, f64)]> = holes.iter().map(|hole| hole.corners).collect();
+    let outer_len = 2 + 2 * (splits.len() + 1);
+    for outer_start in 0..outer_len {
+        for descending_rims in [false, true] {
+            let spec = SeamCylinderSpec {
+                seam_splits: splits,
+                holes,
+                outer_start,
+                descending_rims,
+            };
+            let mut topo = Topology::new();
+            let fixture = make_seam_cylinder_face(&mut topo, &spec);
+            check_both_paths(
+                &mut topo,
+                fixture.face,
+                &corners,
+                &format!("{spec:?}"),
+                failures,
+            );
+        }
+    }
+}
+
+fn plain(corners: &[(f64, f64)]) -> SeamHole<'_> {
+    SeamHole {
+        corners,
+        seam_tangent: false,
+    }
+}
+
+/// Findings 1 and the round-2 fixture: a triangle pinched to the seam's
+/// bottom vertex on either side, rims stored either way.
+#[test]
+fn a_pinched_hole_never_meshes_filled() {
+    let mut failures = Vec::new();
+    check_seam_case(&[], &[plain(&LEFT)], &mut failures);
+    check_seam_case(&[], &[plain(&RIGHT)], &mut failures);
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Finding 2: a seam-tangent hole beside a second hole at the same vertex.
+#[test]
+fn two_holes_at_one_seam_vertex_never_mesh_filled() {
+    let tangent = SeamHole {
+        corners: &LEFT,
+        seam_tangent: true,
+    };
+    let mut failures = Vec::new();
+    check_seam_case(&[], &[tangent, plain(&RIGHT)], &mut failures);
+    check_seam_case(&[], &[plain(&RIGHT), tangent], &mut failures);
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Finding 3: a diamond across the doubled seam.
+#[test]
+fn a_hole_across_the_seam_never_meshes_filled() {
+    let mut failures = Vec::new();
+    check_seam_case(&[1.0, 3.0], &[plain(&DIAMOND)], &mut failures);
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn chart_area_is_the_polygon_area() {
+    assert!((chart_area(&[(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)]) - 0.5).abs() < 1e-15);
+    assert!(in_polygon((-0.2, 2.0), &DIAMOND));
+    assert!(!in_polygon((PI, 2.0), &DIAMOND));
+}

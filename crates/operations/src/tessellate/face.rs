@@ -238,7 +238,14 @@ pub(super) fn tessellate_with_uvs_floor(
             Ok(tessellate_nurbs(surface, deflection, angular_tol))
         }
         FaceSurface::Cylinder(cyl) => {
-            if !face_data.inner_wires().is_empty() {
+            // A wall whose touching inner cycles join its outer wire into one
+            // walk (a unified boss wall's seam slit and upper ring, see
+            // `remus_topology::touching_cycles`) is read by the chart CDT
+            // alone: the hole mesher would subtract the ring and slit from a
+            // loop they do not lie in.
+            let joined = !face_data.inner_wires().is_empty()
+                && remus_topology::touching_cycles::chart_walks(topo, face_data, true)?.spliced;
+            if !face_data.inner_wires().is_empty() && !joined {
                 tessellate_revolved_with_holes(
                     topo,
                     face_data,
@@ -249,7 +256,7 @@ pub(super) fn tessellate_with_uvs_floor(
                     None,
                     None,
                 )
-            } else if cylinder_has_stepped_rims(topo, face_data, cyl)? {
+            } else if joined || cylinder_has_stepped_rims(topo, face_data, cyl)? {
                 let mut mesh = super::TriangleMesh::default();
                 super::nonplanar::tessellate_nonplanar_cdt(
                     topo,
@@ -473,6 +480,22 @@ pub(super) fn tessellate_with_uvs_floor(
             tessellate_analytic(torus, u_range, v_range, nu, nv, AnalyticKind::General)
         }
     }?;
+
+    // A holed wall the meshers left empty would leave the face out of the
+    // display mesh behind a successful return; refuse it instead.
+    if matches!(
+        face_data.surface(),
+        FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
+    ) && !face_data.inner_wires().is_empty()
+        && result.mesh.indices.is_empty()
+    {
+        return Err(crate::OperationsError::InvalidInput {
+            reason: format!(
+                "{} face with inner wires meshed to no triangles",
+                face_data.surface().type_tag()
+            ),
+        });
+    }
 
     if is_reversed {
         for n in &mut result.mesh.normals {

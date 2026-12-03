@@ -726,8 +726,15 @@ fn expand_aabb_for_curve(aabb: &mut Aabb3, curve: &EdgeCurve, start: Point3, end
 /// window counts. `None` for other carriers, for an edge without a stored
 /// trim (no authoritative window), for a non-finite window, and for
 /// a window whose ends lie farther than `reach` (plus rounding at the conic's
-/// scale) from the edge's vertices: the caller then keeps the whole-curve
-/// bound rather than trust a window that does not match the edge.
+/// scale) from the edge's vertices, and for a window farther than
+/// [`CONIC_EXTREME_PARAMETER_LIMIT`] from zero: the caller then keeps the
+/// whole-curve bound rather than trust a window that does not match the edge
+/// or extremes it cannot place.
+/// Largest parameter magnitude at which [`conic_arc_extremes`] places the
+/// conic's extreme angles in a trim window; past it (a spacing of about
+/// 1e-10 rad) the caller keeps the whole-conic bound.
+const CONIC_EXTREME_PARAMETER_LIMIT: f64 = 1e6;
+
 fn conic_arc_extremes(
     edge: &remus_topology::edge::Edge,
     start: Point3,
@@ -753,7 +760,12 @@ fn conic_arc_extremes(
     };
     let (t0, t1) = edge.strict_domain().ok()?;
     let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
-    if !(lo.is_finite() && hi.is_finite()) {
+    // Far from zero the parameter's own spacing grows (an eighth of a
+    // radian at 1e15): the periodic copy of an extreme angle rounds to a
+    // neighbouring parameter, and the arc's real extreme escapes the box.
+    // There the whole-conic bound stands.
+    if !(lo.is_finite() && hi.is_finite()) || lo.abs().max(hi.abs()) > CONIC_EXTREME_PARAMETER_LIMIT
+    {
         return None;
     }
     let at = |t: f64| curve.evaluate_with_endpoints(t, start, end);
@@ -1834,5 +1846,96 @@ mod tests {
                 "arc point {p:?} at t = {t} escapes {aabb:?}"
             );
         }
+    }
+
+    /// Review of #2114, round 3, finding 5: an inner ellipse arc trimmed to
+    /// `[1e15 + 6.625, 1e15 + 10.625]` on `P(t) = (cos t, sin t, 2 + cos t)`.
+    /// The parameter's spacing there is an eighth of a radian, so the
+    /// periodic copy of the extreme angle rounded to a neighbour and the box
+    /// stopped at z = 2.99667 while the arc reaches 2.99906. Far from zero
+    /// the whole ellipse bounds the arc instead; every point the edge can
+    /// evaluate lies in the box. (The wall stops at z = 2.5, below the arc's
+    /// peak, so only the arc's own bound can reach it.)
+    #[test]
+    fn face_aabb_bounds_an_inner_ellipse_arc_at_a_huge_parameter() {
+        use remus_math::curves::Ellipse3D;
+        use remus_math::surfaces::CylindricalSurface;
+        use std::f64::consts::{SQRT_2, TAU};
+
+        let mut topo = Topology::new();
+        let z_axis = Vec3::new(0.0, 0.0, 1.0);
+        let height = 2.5;
+        let circle_at = |z: f64| {
+            Circle3D::new_with_ref(
+                Point3::new(0.0, 0.0, z),
+                z_axis,
+                1.0,
+                Vec3::new(1.0, 0.0, 0.0),
+            )
+            .unwrap()
+        };
+        let bottom_v = topo.add_vertex(Vertex::new(Point3::new(1.0, 0.0, 0.0), 1e-7));
+        let top_v = topo.add_vertex(Vertex::new(Point3::new(1.0, 0.0, height), 1e-7));
+        let mut bottom = Edge::new(bottom_v, bottom_v, EdgeCurve::Circle(circle_at(0.0)));
+        bottom.set_trim(Some((0.0, TAU)));
+        let mut top = Edge::new(top_v, top_v, EdgeCurve::Circle(circle_at(height)));
+        top.set_trim(Some((0.0, TAU)));
+        let bottom = topo.add_edge(bottom);
+        let top = topo.add_edge(top);
+        let seam = topo.add_edge(Edge::new(bottom_v, top_v, EdgeCurve::Line));
+        let outer = topo.add_wire(
+            Wire::new(
+                vec![
+                    OrientedEdge::new(bottom, true),
+                    OrientedEdge::new(seam, true),
+                    OrientedEdge::new(top, false),
+                    OrientedEdge::new(seam, false),
+                ],
+                true,
+            )
+            .unwrap(),
+        );
+
+        let major = Vec3::new(1.0, 0.0, 1.0).normalize().unwrap();
+        let normal = major.cross(Vec3::new(0.0, 1.0, 0.0));
+        let ellipse =
+            Ellipse3D::new_with_ref(Point3::new(0.0, 0.0, 2.0), normal, SQRT_2, 1.0, major)
+                .unwrap();
+        let (t0, t1) = (1e15 + 6.625, 1e15 + 10.625);
+        let p0 = ellipse.evaluate(t0);
+        let p1 = ellipse.evaluate(t1);
+        let v0 = topo.add_vertex(Vertex::new(p0, 1e-7));
+        let v1 = topo.add_vertex(Vertex::new(p1, 1e-7));
+        let mut arc = Edge::new(v0, v1, EdgeCurve::Ellipse(ellipse.clone()));
+        arc.set_trim(Some((t0, t1)));
+        let arc = topo.add_edge(arc);
+        let chord = topo.add_edge(Edge::new(v1, v0, EdgeCurve::Line));
+        let hole = topo.add_wire(
+            Wire::new(
+                vec![OrientedEdge::new(arc, true), OrientedEdge::new(chord, true)],
+                true,
+            )
+            .unwrap(),
+        );
+        let surface = FaceSurface::Cylinder(
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), z_axis, 1.0).unwrap(),
+        );
+        let face = topo.add_face(remus_topology::face::Face::new(outer, vec![hole], surface));
+
+        let aabb = face_aabb(&topo, face).unwrap();
+        // Every parameter the edge can evaluate: the window's 33 neighbours.
+        let mut t = t0;
+        let mut highest = f64::NEG_INFINITY;
+        for _ in 0..=32 {
+            assert!(t <= t1);
+            let p = ellipse.evaluate(t);
+            highest = highest.max(p.z());
+            assert!(
+                aabb.expanded(1e-9).contains_point(p),
+                "arc point {p:?} at t = {t} escapes {aabb:?}"
+            );
+            t = t.next_up();
+        }
+        assert!(highest > 2.999, "the window reaches its peak: {highest}");
     }
 }

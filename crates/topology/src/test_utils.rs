@@ -350,146 +350,378 @@ pub fn make_unit_cube_non_manifold(topo: &mut Topology) -> SolidId {
     topo.add_solid(Solid::new(shell_id, vec![]))
 }
 
-/// A cylinder face whose hole is pinched to the outer wire at a seam vertex,
-/// from [`make_seam_pinched_cylinder_face`].
-pub struct SeamPinchedCylinder {
-    /// The face: the unit cylinder about +Z between `z = 0` and `z = 4`.
-    pub face: FaceId,
-    /// The hole's three edges, in their wire's order (the first leaves the
-    /// seam vertex, the last returns to it).
-    pub hole_edges: [EdgeId; 3],
-    /// The outer wire's edges in their stored order.
-    pub outer_edges: Vec<OrientedEdge>,
-    /// Whether the hole lies on the `u = 0` side of the seam (it lies on the
-    /// `u = 2π` side otherwise).
-    pub mirrored: bool,
-}
-
-impl SeamPinchedCylinder {
-    /// The point on the face's carrier `du` round from the seam (wrapped
-    /// into one turn) at height `v`.
-    #[must_use]
-    pub fn point(du: f64, v: f64) -> Point3 {
-        let u = du.rem_euclid(std::f64::consts::TAU);
-        Point3::new(u.cos(), u.sin(), v)
-    }
-}
-
-/// The unit cylinder wall about +Z from `z = 0` to `z = 4` with one
-/// triangular hole pinched to its seam's bottom vertex.
-///
-/// The outer wire is the usual doubled seam (bottom circle, seam up, top
-/// circle back, seam down) rotated to start at `outer_start`. The outer walk
-/// passes the pinch vertex twice, once on each side of the cut-open chart;
-/// the hole belongs at the `u = 2π` visit (or the `u = 0` one when
-/// `mirrored`).
-///
-/// The hole's corners, `(du, v)` from the seam: `(0, 0)`, `(∓0.4, 1.5)`,
-/// `(∓0.1, 3)`. Its edges are degree-one splines through 33 points on the
-/// wall, so they lie on the carrier.
-///
-/// # Panics
-///
-/// Panics if construction fails (it does not for these inputs).
-#[must_use]
-pub fn make_seam_pinched_cylinder_face(
-    topo: &mut Topology,
-    outer_start: usize,
-    mirrored: bool,
-) -> SeamPinchedCylinder {
-    use remus_math::curves::Circle3D;
-    use remus_math::nurbs::curve::NurbsCurve;
+/// The unit cylinder about +Z with its `u = 0` ruling along +X, the carrier
+/// of the seam fixtures below ([`make_seam_cylinder_face`],
+/// [`make_ringed_cylinder_face`]).
+fn unit_cylinder() -> FaceSurface {
     use remus_math::surfaces::CylindricalSurface;
-
-    let height = 4.0;
-    let axis = Vec3::new(0.0, 0.0, 1.0);
-    let circle_at = |z: f64| {
-        Circle3D::new_with_ref(
-            Point3::new(0.0, 0.0, z),
-            axis,
+    FaceSurface::Cylinder(
+        CylindricalSurface::with_ref_dir(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
             1.0,
             Vec3::new(1.0, 0.0, 0.0),
         )
-        .unwrap()
-    };
-    let point = SeamPinchedCylinder::point;
-    let corners: [(f64, f64); 3] = if mirrored {
-        [(0.0, 0.0), (0.1, 3.0), (0.4, 1.5)]
+        .unwrap(),
+    )
+}
+
+/// The point of the unit cylinder `du` round from its `u = 0` ruling
+/// (wrapped into one turn) at height `v`.
+#[must_use]
+pub fn unit_cylinder_point(du: f64, v: f64) -> Point3 {
+    let u = du.rem_euclid(std::f64::consts::TAU);
+    Point3::new(u.cos(), u.sin(), v)
+}
+
+/// An arc of the unit cylinder's circle at height `z` from `from` to `to`
+/// (both on that circle), turning `+sweep` round +Z from angle `start`.
+/// Stored from `from` to `to` with an ascending trim, or from `to` back to
+/// `from` with a descending trim (the same arc, the opposite stored sense)
+/// when `descending`: the caller uses the edge forward for the `+Z` turn in
+/// the first case, reversed in the second.
+fn unit_circle_arc(
+    topo: &mut Topology,
+    z: f64,
+    from: VertexId,
+    to: VertexId,
+    start: f64,
+    sweep: f64,
+    descending: bool,
+) -> EdgeId {
+    use remus_math::curves::Circle3D;
+    let circle = Circle3D::new_with_ref(
+        Point3::new(0.0, 0.0, z),
+        Vec3::new(0.0, 0.0, 1.0),
+        1.0,
+        Vec3::new(1.0, 0.0, 0.0),
+    )
+    .unwrap();
+    let edge = if descending {
+        // The same circle, its trim running from the far end back.
+        let mut edge = Edge::new(to, from, EdgeCurve::Circle(circle));
+        edge.set_trim(Some((start + sweep, start)));
+        edge
     } else {
-        [(0.0, 0.0), (-0.4, 1.5), (-0.1, 3.0)]
+        let mut edge = Edge::new(from, to, EdgeCurve::Circle(circle));
+        edge.set_trim(Some((start, start + sweep)));
+        edge
     };
+    topo.add_edge(edge)
+}
 
-    let bottom_v = topo.add_vertex(Vertex::new(point(0.0, 0.0), TOL));
-    let top_v = topo.add_vertex(Vertex::new(point(0.0, height), TOL));
-    let mut bottom = Edge::new(bottom_v, bottom_v, EdgeCurve::Circle(circle_at(0.0)));
-    bottom.set_trim(Some((0.0, std::f64::consts::TAU)));
-    let bottom = topo.add_edge(bottom);
-    let mut top = Edge::new(top_v, top_v, EdgeCurve::Circle(circle_at(height)));
-    top.set_trim(Some((0.0, std::f64::consts::TAU)));
-    let top = topo.add_edge(top);
-    let seam = topo.add_edge(Edge::new(bottom_v, top_v, EdgeCurve::Line));
+/// One hole of a [`SeamCylinderSpec`]: its corners in the `(du, v)` chart
+/// (in wire order), joined by straight chart paths.
+#[derive(Debug, Clone, Copy)]
+pub struct SeamHole<'a> {
+    /// The corners, `du` measured from the seam.
+    pub corners: &'a [(f64, f64)],
+    /// Whether the paths leaving and arriving at a corner on the seam
+    /// (`du = 0`) start and end tangent to it.
+    pub seam_tangent: bool,
+}
 
-    let p = topo.add_vertex(Vertex::new(point(corners[1].0, corners[1].1), TOL));
-    let q = topo.add_vertex(Vertex::new(point(corners[2].0, corners[2].1), TOL));
-    let mut chord = |from: (f64, f64), to: (f64, f64), start: VertexId, end: VertexId| {
-        let n = 33_u32;
-        let span = f64::from(n - 1);
-        let points: Vec<Point3> = (0..n)
-            .map(|i| {
-                let t = f64::from(i) / span;
-                point(
-                    (to.0 - from.0).mul_add(t, from.0),
-                    (to.1 - from.1).mul_add(t, from.1),
+/// A cylinder wall with holes touching its doubled seam, for
+/// [`make_seam_cylinder_face`].
+#[derive(Debug, Clone, Copy)]
+pub struct SeamCylinderSpec<'a> {
+    /// Heights strictly between 0 and [`SeamCylinder::HEIGHT`] where the
+    /// seam is split into separate edges (each a vertex a hole can share).
+    pub seam_splits: &'a [f64],
+    /// The holes, in the face's inner-wire order.
+    pub holes: &'a [SeamHole<'a>],
+    /// The edge the stored outer wire starts from.
+    pub outer_start: usize,
+    /// Store both rims with descending trims and use them reversed: the
+    /// same face, the opposite stored sense.
+    pub descending_rims: bool,
+}
+
+/// A face from [`make_seam_cylinder_face`].
+#[derive(Debug, Clone)]
+pub struct SeamCylinder {
+    /// The face.
+    pub face: FaceId,
+    /// The outer wire's edges in their stored order.
+    pub outer_edges: Vec<OrientedEdge>,
+    /// Each hole's edges, in wire order.
+    pub hole_edges: Vec<Vec<EdgeId>>,
+}
+
+impl SeamCylinder {
+    /// The wall's height.
+    pub const HEIGHT: f64 = 4.0;
+}
+
+/// The unit cylinder wall about +Z from `z = 0` to `z = 4` with holes
+/// touching its doubled seam.
+///
+/// The outer wire is the usual doubled seam (bottom circle, seam up, top
+/// circle back, seam down, the seam split at `spec.seam_splits`); hole
+/// corners may lie on the seam's vertices (`du = 0` at the bottom, a split
+/// or the top). The outer walk passes every seam vertex twice, once on each
+/// side of the cut-open chart.
+///
+/// Each hole path is a degree-two B-spline whose control points lie on the
+/// wall along the straight chart path; with `seam_tangent`, the control
+/// point next to a seam corner is moved onto the seam, so the path leaves
+/// (or arrives) along it.
+///
+/// # Panics
+///
+/// Panics if construction fails (it does not for corners on the wall).
+#[must_use]
+pub fn make_seam_cylinder_face(topo: &mut Topology, spec: &SeamCylinderSpec<'_>) -> SeamCylinder {
+    use remus_math::nurbs::curve::NurbsCurve;
+    use std::f64::consts::TAU;
+
+    let point = unit_cylinder_point;
+    let height = SeamCylinder::HEIGHT;
+    let mut levels = vec![0.0];
+    levels.extend_from_slice(spec.seam_splits);
+    levels.push(height);
+    let seam_vertices: Vec<VertexId> = levels
+        .iter()
+        .map(|&v| topo.add_vertex(Vertex::new(point(0.0, v), TOL)))
+        .collect();
+    let (bottom_v, top_v) = (seam_vertices[0], seam_vertices[levels.len() - 1]);
+    let descending = spec.descending_rims;
+    let bottom = unit_circle_arc(topo, 0.0, bottom_v, bottom_v, 0.0, TAU, descending);
+    let top = unit_circle_arc(topo, height, top_v, top_v, 0.0, TAU, descending);
+    let seams: Vec<EdgeId> = seam_vertices
+        .windows(2)
+        .map(|pair| topo.add_edge(Edge::new(pair[0], pair[1], EdgeCurve::Line)))
+        .collect();
+
+    let mut outer_edges = vec![OrientedEdge::new(bottom, !descending)];
+    outer_edges.extend(seams.iter().map(|&seam| OrientedEdge::new(seam, true)));
+    outer_edges.push(OrientedEdge::new(top, descending));
+    outer_edges.extend(
+        seams
+            .iter()
+            .rev()
+            .map(|&seam| OrientedEdge::new(seam, false)),
+    );
+    let len = outer_edges.len();
+    outer_edges.rotate_left(spec.outer_start % len);
+    let outer = topo.add_wire(Wire::new(outer_edges.clone(), true).unwrap());
+
+    // Corners name seam vertices by their exact chart coordinates.
+    #[allow(clippy::float_cmp)]
+    let seam_level = |corner: (f64, f64)| -> Option<usize> {
+        (corner.0 == 0.0)
+            .then(|| levels.iter().position(|&v| v == corner.1))
+            .flatten()
+    };
+    let mut hole_edges = Vec::new();
+    let mut inner = Vec::new();
+    for hole in spec.holes {
+        let vertices: Vec<VertexId> = hole
+            .corners
+            .iter()
+            .map(|&corner| {
+                seam_level(corner).map_or_else(
+                    || topo.add_vertex(Vertex::new(point(corner.0, corner.1), TOL)),
+                    |level| seam_vertices[level],
                 )
             })
             .collect();
-        let mut knots = vec![0.0];
-        knots.extend((0..n).map(|i| f64::from(i) / span));
-        knots.push(1.0);
-        let weights = vec![1.0; points.len()];
-        let curve = NurbsCurve::new(1, knots, points, weights).unwrap();
-        let mut edge = Edge::new(start, end, EdgeCurve::NurbsCurve(curve));
-        edge.set_trim(Some((0.0, 1.0)));
-        topo.add_edge(edge)
-    };
-    let hole_edges = [
-        chord(corners[0], corners[1], bottom_v, p),
-        chord(corners[1], corners[2], p, q),
-        chord(corners[2], corners[0], q, bottom_v),
-    ];
+        let n = hole.corners.len();
+        let mut edges = Vec::with_capacity(n);
+        for i in 0..n {
+            let (a, b) = (hole.corners[i], hole.corners[(i + 1) % n]);
+            let count = 33_u32;
+            let span = f64::from(count - 1);
+            let mut points: Vec<Point3> = (0..count)
+                .map(|k| {
+                    let s = f64::from(k) / span;
+                    point((b.0 - a.0).mul_add(s, a.0), (b.1 - a.1).mul_add(s, a.1))
+                })
+                .collect();
+            if hole.seam_tangent {
+                let along = |s: f64, du: f64| point(du, (b.1 - a.1).mul_add(s, a.1));
+                if seam_level(a).is_some() {
+                    points[1] = along(1.0 / span, a.0);
+                }
+                if seam_level(b).is_some() {
+                    points[count as usize - 2] = along((span - 1.0) / span, b.0);
+                }
+            }
+            let interior = count as usize - 3;
+            let mut knots = vec![0.0; 3];
+            #[allow(clippy::cast_precision_loss)]
+            knots.extend((1..=interior).map(|k| k as f64 / (interior + 1) as f64));
+            knots.extend([1.0; 3]);
+            let weights = vec![1.0; points.len()];
+            let curve = NurbsCurve::new(2, knots, points, weights).unwrap();
+            let mut edge = Edge::new(
+                vertices[i],
+                vertices[(i + 1) % n],
+                EdgeCurve::NurbsCurve(curve),
+            );
+            edge.set_trim(Some((0.0, 1.0)));
+            edges.push(topo.add_edge(edge));
+        }
+        inner.push(
+            topo.add_wire(
+                Wire::new(
+                    edges.iter().map(|&e| OrientedEdge::new(e, true)).collect(),
+                    true,
+                )
+                .unwrap(),
+            ),
+        );
+        hole_edges.push(edges);
+    }
+    let face = topo.add_face(Face::new(outer, inner, unit_cylinder()));
+    SeamCylinder {
+        face,
+        outer_edges,
+        hole_edges,
+    }
+}
 
-    let mut outer_edges = vec![
-        OrientedEdge::new(bottom, true),
-        OrientedEdge::new(seam, true),
-        OrientedEdge::new(top, false),
-        OrientedEdge::new(seam, false),
-    ];
-    outer_edges.rotate_left(outer_start % 4);
-    let outer = topo.add_wire(Wire::new(outer_edges.clone(), true).unwrap());
-    let hole = topo.add_wire(
+/// A boss-wall-like cylinder face for [`make_ringed_cylinder_face`].
+///
+/// The outer wire is the bottom rim alone, and the slit up the seam and the
+/// top rim are separate inner cycles touching it, as face unification leaves
+/// a boss wall's lower part, seam slit and upper ring.
+#[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct RingedCylinderSpec {
+    /// Arcs the bottom rim (the outer wire) is split into, `≥ 1`.
+    pub outer_arcs: usize,
+    /// The edge the stored outer wire starts from.
+    pub outer_start: usize,
+    /// Arcs the top rim is split into, `≥ 1`.
+    pub ring_arcs: usize,
+    /// The edge the stored ring starts from.
+    pub ring_start: usize,
+    /// Reach the ring along a ruling from the slit's tip at `z = 2` (the
+    /// slit then ends there), as a boss wall's ring is reached; otherwise
+    /// the slit runs to the top and the ring is the bare rim.
+    pub tail: bool,
+    /// Store every rim arc with a descending trim and use it reversed.
+    pub descending_rims: bool,
+    /// Turn the ring the same way round the axis as the outer wire (so the
+    /// joined walk winds twice and bounds no chart region).
+    pub ring_winds_with_outer: bool,
+    /// Store the ring before the slit among the inner wires.
+    pub ring_first: bool,
+}
+
+/// A face from [`make_ringed_cylinder_face`].
+#[derive(Debug, Clone)]
+pub struct RingedCylinder {
+    /// The face: the unit cylinder wall about +Z from `z = 0` to `z = 4`.
+    pub face: FaceId,
+    /// The slit's ruling edge.
+    pub slit: EdgeId,
+    /// The ring's tail ruling, when it has one.
+    pub tail: Option<EdgeId>,
+}
+
+impl RingedCylinder {
+    /// The wall's height.
+    pub const HEIGHT: f64 = 4.0;
+}
+
+/// See [`RingedCylinderSpec`].
+///
+/// # Panics
+///
+/// Panics if construction fails (it does not for counts `≥ 1`).
+#[must_use]
+pub fn make_ringed_cylinder_face(topo: &mut Topology, spec: &RingedCylinderSpec) -> RingedCylinder {
+    use std::f64::consts::TAU;
+
+    let point = unit_cylinder_point;
+    let height = RingedCylinder::HEIGHT;
+    let descending = spec.descending_rims;
+    // A closed chain of `count` arcs at height `z` from the seam vertex
+    // `seam`, turning +Z, as oriented edges.
+    let rim = |topo: &mut Topology, z: f64, seam: VertexId, count: usize| {
+        #[allow(clippy::cast_precision_loss)]
+        let step = TAU / count as f64;
+        let vertices: Vec<VertexId> = (0..count)
+            .map(|k| {
+                if k == 0 {
+                    seam
+                } else {
+                    #[allow(clippy::cast_precision_loss)]
+                    let du = step * k as f64;
+                    topo.add_vertex(Vertex::new(point(du, z), TOL))
+                }
+            })
+            .collect();
+        (0..count)
+            .map(|k| {
+                #[allow(clippy::cast_precision_loss)]
+                let start = step * k as f64;
+                let (from, to) = (vertices[k], vertices[(k + 1) % count]);
+                let edge = unit_circle_arc(topo, z, from, to, start, step, descending);
+                OrientedEdge::new(edge, !descending)
+            })
+            .collect::<Vec<_>>()
+    };
+    let reverse = |walk: Vec<OrientedEdge>| -> Vec<OrientedEdge> {
+        walk.into_iter()
+            .rev()
+            .map(|oriented| OrientedEdge::new(oriented.edge(), !oriented.is_forward()))
+            .collect()
+    };
+
+    let bottom_v = topo.add_vertex(Vertex::new(point(0.0, 0.0), TOL));
+    let slit_top = if spec.tail { 2.0 } else { height };
+    let slit_v = topo.add_vertex(Vertex::new(point(0.0, slit_top), TOL));
+    let top_v = if spec.tail {
+        topo.add_vertex(Vertex::new(point(0.0, height), TOL))
+    } else {
+        slit_v
+    };
+
+    let mut outer_edges = rim(topo, 0.0, bottom_v, spec.outer_arcs.max(1));
+    let len = outer_edges.len();
+    outer_edges.rotate_left(spec.outer_start % len);
+    let outer = topo.add_wire(Wire::new(outer_edges, true).unwrap());
+
+    let slit = topo.add_edge(Edge::new(bottom_v, slit_v, EdgeCurve::Line));
+    let slit_wire = topo.add_wire(
         Wire::new(
-            hole_edges
-                .iter()
-                .map(|&e| OrientedEdge::new(e, true))
-                .collect(),
+            vec![
+                OrientedEdge::new(slit, true),
+                OrientedEdge::new(slit, false),
+            ],
             true,
         )
         .unwrap(),
     );
-    let surface = FaceSurface::Cylinder(
-        CylindricalSurface::with_ref_dir(
-            Point3::new(0.0, 0.0, 0.0),
-            axis,
-            1.0,
-            Vec3::new(1.0, 0.0, 0.0),
-        )
-        .unwrap(),
-    );
-    let face = topo.add_face(Face::new(outer, vec![hole], surface));
-    SeamPinchedCylinder {
-        face,
-        hole_edges,
-        outer_edges,
-        mirrored,
+
+    // The top rim is walked against +Z, as a primitive wall's top is.
+    let top = rim(topo, height, top_v, spec.ring_arcs.max(1));
+    let mut top = if spec.ring_winds_with_outer {
+        top
+    } else {
+        reverse(top)
+    };
+    let tail = spec
+        .tail
+        .then(|| topo.add_edge(Edge::new(slit_v, top_v, EdgeCurve::Line)));
+    if let Some(tail) = tail {
+        // The reversed rim starts and ends at the top seam vertex already.
+        let mut ring = vec![OrientedEdge::new(tail, true)];
+        ring.append(&mut top);
+        ring.push(OrientedEdge::new(tail, false));
+        top = ring;
     }
+    let len = top.len();
+    top.rotate_left(spec.ring_start % len);
+    let ring_wire = topo.add_wire(Wire::new(top, true).unwrap());
+    let inner = if spec.ring_first {
+        vec![ring_wire, slit_wire]
+    } else {
+        vec![slit_wire, ring_wire]
+    };
+    let face = topo.add_face(Face::new(outer, inner, unit_cylinder()));
+    RingedCylinder { face, slit, tail }
 }
