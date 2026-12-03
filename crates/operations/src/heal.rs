@@ -1857,6 +1857,69 @@ pub fn unify_faces_checked(
     })
 }
 
+/// [`unify_faces_checked`] keeping one shared ruling as the seam of a
+/// cylinder or cone group whose merge would otherwise leave a full-turn band
+/// with no seam (two boss-wall pieces split along two rulings by a boolean).
+/// Every other merge is the same as [`unify_faces_checked`]'s.
+///
+/// # Errors
+/// Returns an error if a topology lookup fails.
+pub(crate) fn unify_faces_checked_keeping_seams(
+    topo: &mut Topology,
+    solid: SolidId,
+) -> Result<UnifyFacesReport, crate::OperationsError> {
+    let input_errors = crate::validate::validate_solid(topo, solid)?.error_count();
+    let mut plan = plan_unify(topo, solid)?;
+    plan.keep_band_seam = true;
+    let (history, verdict) = merge_planned(topo, solid, &plan, input_errors == 0)?;
+    let (result_errors, reverted) = match verdict {
+        MergedVerdict::Input { reverted } => (input_errors, reverted),
+        MergedVerdict::Candidate { error_count } => (error_count, false),
+    };
+    Ok(UnifyFacesReport {
+        faces_merged: history.faces_merged,
+        input_errors,
+        result_errors,
+        reverted,
+    })
+}
+
+/// [`unify_faces_checked`] restricted to groups of planar faces: curved
+/// faces keep their pieces. For a caller that has to fall back when merging
+/// a curved wall leaves a face the tessellator cannot close (a full-turn
+/// cylinder band with no seam).
+///
+/// # Errors
+/// Returns an error if a topology lookup fails.
+pub(crate) fn unify_planar_faces_checked(
+    topo: &mut Topology,
+    solid: SolidId,
+) -> Result<UnifyFacesReport, crate::OperationsError> {
+    let input_errors = crate::validate::validate_solid(topo, solid)?.error_count();
+    let mut plan = plan_unify(topo, solid)?;
+    let mut planar = Vec::with_capacity(plan.merge_groups.len());
+    for group in std::mem::take(&mut plan.merge_groups) {
+        let Some(&first) = group.first() else {
+            continue;
+        };
+        if topo.face(plan.all_face_ids[first])?.surface().is_planar() {
+            planar.push(group);
+        }
+    }
+    plan.merge_groups = planar;
+    let (history, verdict) = merge_planned(topo, solid, &plan, input_errors == 0)?;
+    let (result_errors, reverted) = match verdict {
+        MergedVerdict::Input { reverted } => (input_errors, reverted),
+        MergedVerdict::Candidate { error_count } => (error_count, false),
+    };
+    Ok(UnifyFacesReport {
+        faces_merged: history.faces_merged,
+        input_errors,
+        result_errors,
+        reverted,
+    })
+}
+
 /// Merge co-surface faces only when the resulting solid passes strict validation.
 ///
 /// Returns the number of removed faces. A declined merge leaves the input
@@ -2007,6 +2070,11 @@ struct UnifyPlan<V> {
     /// Positions in `all_face_ids`, each group sorted and the groups ordered
     /// by their first position.
     merge_groups: Vec<Vec<usize>>,
+    /// Keep one shared ruling of a cylinder or cone group as the merged
+    /// face's seam when dropping every shared edge would leave a full-turn
+    /// band with no seam (see [`band_seam_ruling`]). Off for every public
+    /// entry point, which keep their merges byte for byte.
+    keep_band_seam: bool,
 }
 
 impl<V> UnifyPlan<V> {
@@ -2047,6 +2115,7 @@ fn plan_unify(
             all_face_ids,
             edge_face_map: std::collections::BTreeMap::new(),
             merge_groups: Vec::new(),
+            keep_band_seam: false,
         });
     }
 
@@ -2276,6 +2345,7 @@ fn plan_unify(
         all_face_ids,
         edge_face_map,
         merge_groups,
+        keep_band_seam: false,
     })
 }
 
@@ -2399,6 +2469,20 @@ fn apply_unify<V: std::ops::Deref<Target = [FaceId]>>(
                 internal_edges.insert(edge_idx);
             }
         }
+        let kept_seam = if plan.keep_band_seam && seam_u.is_none() {
+            band_seam_ruling(
+                topo,
+                &group_face_ids,
+                &internal_edges,
+                seam_u_of,
+                line_meridian,
+            )?
+        } else {
+            None
+        };
+        if let Some(seam) = kept_seam {
+            internal_edges.remove(&seam);
+        }
 
         let mut boundary_edges: Vec<OrientedEdge> = Vec::new();
         let mut all_inner_wires: Vec<remus_topology::wire::WireId> = Vec::new();
@@ -2455,6 +2539,40 @@ fn apply_unify<V: std::ops::Deref<Target = [FaceId]>>(
                     boundary_edges.push(orient(oe));
                 }
             }
+        }
+
+        // The loop walk closes as soon as it is back where it started, so a
+        // walk started on the kept seam would close round the lower loop
+        // and leave the upper one an inner wire. Starting from an edge clear
+        // of the seam's ends, it goes up the seam, round the upper loop and
+        // back down.
+        if let Some(seam) = kept_seam {
+            let seam_id = topo.edge_id_from_index(seam).ok_or_else(|| {
+                crate::OperationsError::InvalidInput {
+                    reason: "unify: kept seam is not in the arena".to_string(),
+                }
+            })?;
+            let seam_edge = topo.edge(seam_id)?;
+            let seam_ends = [
+                quantize_vertex(topo.vertex(seam_edge.start())?.point()),
+                quantize_vertex(topo.vertex(seam_edge.end())?.point()),
+            ];
+            let mut clear = Vec::with_capacity(boundary_edges.len());
+            let mut touching = Vec::new();
+            for oe in boundary_edges {
+                let edge = topo.edge(oe.edge())?;
+                let ends = [
+                    quantize_vertex(topo.vertex(edge.start())?.point()),
+                    quantize_vertex(topo.vertex(edge.end())?.point()),
+                ];
+                if ends.iter().any(|end| seam_ends.contains(end)) {
+                    touching.push(oe);
+                } else {
+                    clear.push(oe);
+                }
+            }
+            clear.extend(touching);
+            boundary_edges = clear;
         }
 
         // Skip groups whose merged boundary would be too complex.
@@ -2768,6 +2886,140 @@ fn loop_area_3d(
 }
 
 /// Quantized 3D position key for vertex matching in edge chaining.
+/// The shared ruling to keep as the seam of a merged cylinder or cone group
+/// whose other boundary edges close into two or more loops that each wind
+/// once round the axis: a full-turn band, which without a seam the periodic
+/// tessellator cannot close. The ruling must join two of those loops; the
+/// one with the smallest edge index is taken, so the choice is deterministic.
+/// `None` when the boundary does not read as such loops (a vertex of degree
+/// other than two, fewer than two winding loops, no joining ruling).
+fn band_seam_ruling(
+    topo: &Topology,
+    group: &[FaceId],
+    internal: &HashSet<usize>,
+    u_of: impl Fn(Point3) -> Option<f64>,
+    ruling_meridian: impl Fn(usize) -> Option<f64>,
+) -> Result<Option<usize>, crate::OperationsError> {
+    use std::collections::{BTreeMap, BTreeSet};
+    const SAMPLES: usize = 16;
+    // Boundary edges (each once) and the quantized ends that join them.
+    let mut edges: BTreeSet<usize> = BTreeSet::new();
+    for &face in group {
+        let face = topo.face(face)?;
+        for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            for oe in topo.wire(wire)?.edges() {
+                if !internal.contains(&oe.edge().index()) {
+                    edges.insert(oe.edge().index());
+                }
+            }
+        }
+    }
+    let mut ends: BTreeMap<usize, (QVPos, QVPos)> = BTreeMap::new();
+    let mut at: BTreeMap<QVPos, Vec<usize>> = BTreeMap::new();
+    for &index in &edges {
+        let Some(id) = topo.edge_id_from_index(index) else {
+            return Ok(None);
+        };
+        let edge = topo.edge(id)?;
+        let a = quantize_vertex(topo.vertex(edge.start())?.point());
+        let b = quantize_vertex(topo.vertex(edge.end())?.point());
+        ends.insert(index, (a, b));
+        at.entry(a).or_default().push(index);
+        at.entry(b).or_default().push(index);
+    }
+    if at.values().any(|incident| incident.len() != 2) {
+        return Ok(None);
+    }
+    // The unwrapped change of `u` along an edge, from its start to its end.
+    let turn_of = |index: usize| -> Result<Option<f64>, crate::OperationsError> {
+        let Some(id) = topo.edge_id_from_index(index) else {
+            return Ok(None);
+        };
+        let edge = topo.edge(id)?;
+        let start = topo.vertex(edge.start())?.point();
+        let end = topo.vertex(edge.end())?.point();
+        let (t0, t1) = edge.domain_with_endpoints(start, end);
+        let mut total = 0.0;
+        let Some(mut previous) = u_of(start) else {
+            return Ok(None);
+        };
+        for k in 1..=SAMPLES {
+            #[allow(clippy::cast_precision_loss)]
+            let t = t0 + (t1 - t0) * (k as f64 / SAMPLES as f64);
+            let point = if k == SAMPLES {
+                end
+            } else {
+                edge.curve().evaluate_with_endpoints(t, start, end)
+            };
+            let Some(u) = u_of(point) else {
+                return Ok(None);
+            };
+            let du = (u - previous + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
+                - std::f64::consts::PI;
+            total += du;
+            previous = u;
+        }
+        Ok(Some(total))
+    };
+    // Walk each cycle, summing the turn in the walking direction.
+    let mut loop_of: BTreeMap<QVPos, usize> = BTreeMap::new();
+    let mut winding: Vec<bool> = Vec::new();
+    let mut seen: BTreeSet<usize> = BTreeSet::new();
+    for &first in &edges {
+        if seen.contains(&first) {
+            continue;
+        }
+        let id = winding.len();
+        let (mut vertex, _) = ends[&first];
+        let mut edge = first;
+        let mut total = 0.0;
+        loop {
+            seen.insert(edge);
+            let (a, b) = ends[&edge];
+            let Some(turn) = turn_of(edge)? else {
+                return Ok(None);
+            };
+            let (forward, next_vertex) = if a == vertex { (true, b) } else { (false, a) };
+            total += if forward { turn } else { -turn };
+            loop_of.insert(vertex, id);
+            vertex = next_vertex;
+            let Some(&next) = at[&vertex].iter().find(|&&other| other != edge) else {
+                return Ok(None);
+            };
+            if next == first {
+                loop_of.insert(vertex, id);
+                break;
+            }
+            edge = next;
+        }
+        winding.push(((total.abs() - std::f64::consts::TAU).abs()) < 0.5);
+    }
+    if winding.iter().filter(|&&w| w).count() < 2 {
+        return Ok(None);
+    }
+    let mut candidates: Vec<usize> = internal.iter().copied().collect();
+    candidates.compact_sort_unstable();
+    for index in candidates {
+        if ruling_meridian(index).is_none() {
+            continue;
+        }
+        let Some(id) = topo.edge_id_from_index(index) else {
+            continue;
+        };
+        let edge = topo.edge(id)?;
+        let a = quantize_vertex(topo.vertex(edge.start())?.point());
+        let b = quantize_vertex(topo.vertex(edge.end())?.point());
+        if let (Some(&la), Some(&lb)) = (loop_of.get(&a), loop_of.get(&b))
+            && la != lb
+            && winding[la]
+            && winding[lb]
+        {
+            return Ok(Some(index));
+        }
+    }
+    Ok(None)
+}
+
 type QVPos = (i64, i64, i64);
 
 /// Quantize a vertex position for position-based edge chaining.
