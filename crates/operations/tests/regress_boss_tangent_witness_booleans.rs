@@ -8,13 +8,9 @@
 //! rim. The witness strips the boss with a cutter (the cylinder 2 % outside
 //! the boss less the prism behind the wall's side plane), so the cutter's
 //! rim runs just outside the boss rim, round the cusp. Four engine defects
-//! refused that cut (or its fuse) on 64 of the edit-qualify generator's
-//! boss-diameter cases:
+//! refused that cut (or its fuse) on the edit-qualify generator's
+//! boss-diameter cases; three are fixed:
 //!
-//! - Same-domain grouping joined the block's top and the cusp, two faces of
-//!   one operand that do not overlap, through the cutter's coplanar face
-//!   that overlaps both, and dropped the cusp as a copy of the top: the
-//!   shell came out open.
 //! - The coplanar phase sectioned the block's top with the chord of the
 //!   cutter's rim arc where the regular phase had already sectioned it with
 //!   part of the arc itself; the chord crossed the cusp, which the arc
@@ -26,6 +22,13 @@
 //! - Classifying that crescent sampled it against the polygon of its
 //!   vertices, which crosses it, and landed in the boss disc: the fuse
 //!   dropped it.
+//!
+//! The fourth is not: same-domain grouping joins the block's top and the
+//! cusp, two faces of one operand that meet only at the tangent point,
+//! through the cutter's coplanar face that overlaps both, and drops the
+//! cusp as a copy of the top, so the shell comes out open. Nothing proves
+//! two faces apart where they touch, so seeds 31 and 441 still refuse, as
+//! typed failures; any result they return is checked like the others.
 //!
 //! Each result is checked against its closed-form volume, an exact plane and
 //! cylinder census, strict validation, a watertight mesh and ray-cast
@@ -101,6 +104,16 @@ const SEED_441: Part = Part {
     centre: [20.25, 87.25],
     radius: 18.75,
     height: 43.5,
+};
+
+/// Seed 514: an r9.25 boss centred on the block's `y_min` side and tangent
+/// to its `x_max` side at the block's corner.
+const SEED_514: Part = Part {
+    min: [22.0, -25.0],
+    size: [38.5, 64.0, 26.0],
+    centre: [51.25, -25.0],
+    radius: 9.25,
+    height: 42.5,
 };
 
 /// Seed 638: an r10.75 boss over the block's `y_min` side and tangent to its
@@ -373,9 +386,10 @@ fn strip_and_regrow(
     }
 }
 
-/// Seed 31: the strip leaves the block whole, the cusp at its `(x_min,
-/// y_max)` corner included, and an r5.5 wall fuses back over half a disc
-/// segment outside the block.
+/// Seed 31: the strip, if built, leaves the block whole, the cusp at its
+/// `(x_min, y_max)` corner included, and an r5.5 wall fuses back over half a
+/// disc segment outside the block. Same-domain grouping still drops the
+/// cusp, so the cut refuses at every scale.
 #[test]
 fn seed_31_strip_keeps_the_cusp_and_regrows() {
     let r = 5.5;
@@ -405,13 +419,13 @@ fn seed_31_strip_keeps_the_cusp_and_regrows() {
             ([41.3, 61.5, 27.9], Inside),
             ([31.2, 70.47, 27.9], Inside),
         ]),
-        &[],
+        &SCALES,
         "seed 31",
     );
 }
 
-/// Seed 441: the strip leaves the block whole (it came apart into an open
-/// growth shell of four faces).
+/// Seed 441: the strip, if built, leaves the block whole (it comes apart
+/// into an open growth shell of four faces, so the cut refuses).
 #[test]
 fn seed_441_strip_keeps_the_block() {
     strip_and_regrow(
@@ -429,8 +443,40 @@ fn seed_441_strip_keeps_the_block() {
         11.25,
         0.0,
         None,
-        &[],
+        &SCALES,
         "seed 441",
+    );
+}
+
+/// Seed 514: the strip leaves the block whole, the corner where the boss is
+/// tangent to the `x_max` side included, and an r5.5 wall fuses back over
+/// half a disc outside the block.
+#[test]
+fn seed_514_strip_keeps_the_block_and_regrows() {
+    let r = 5.5;
+    strip_and_regrow(
+        SEED_514,
+        prism_behind_y_min,
+        -FRAC_PI_2,
+        &[
+            ([40.0, 0.0, 13.0], Inside),
+            ([60.4, -24.9, 13.0], Inside),
+            ([60.4, -24.9, 25.9], Inside),
+            ([51.25, -15.7, 25.9], Inside),
+            ([51.25, -30.0, 13.0], Outside),
+            ([51.25, -25.0, 35.0], Outside),
+        ],
+        r,
+        disc_quadrant(r, -r - 1.0, 0.0),
+        Some(&[
+            ([51.25, -30.0, 13.0], Inside),
+            ([51.25, -31.0, 13.0], Outside),
+            ([51.25, -25.0, 35.0], Inside),
+            ([51.25, -18.0, 35.0], Outside),
+            ([60.4, -24.9, 25.9], Inside),
+        ]),
+        &[],
+        "seed 514",
     );
 }
 
@@ -507,12 +553,51 @@ fn resize_case(
     );
 }
 
+/// `part`'s boss resized to `new_radius` where the witness strip still
+/// refuses: the resize either refuses and leaves the source as it was, or
+/// builds the body [`resize_case`] checks.
+fn resize_case_or_refusal(
+    part: Part,
+    new_radius: f64,
+    inside: f64,
+    probes: &[([f64; 3], PointClassification)],
+    label: &str,
+) {
+    let mut topo = Topology::new();
+    let body = build(&mut topo, part);
+    let before = remus_operations::measure::solid_volume(&topo, body, 1e-4).unwrap();
+    let wall = boss_wall(&topo, body, part.radius);
+    if let Ok(resized) = resize_cylindrical_face(&mut topo, body, wall, new_radius) {
+        boss_wall(&topo, resized, new_radius);
+        assert_body(
+            &topo,
+            resized,
+            part_volume(part, new_radius, inside),
+            probes,
+            Validation::NoErrors,
+            label,
+        );
+    } else {
+        let after = remus_operations::measure::solid_volume(&topo, body, 1e-4).unwrap();
+        assert!(
+            (after - before).abs() <= 1e-12 * before,
+            "{label}: refusal changed the source volume {before} -> {after}"
+        );
+        assert!(
+            remus_operations::validate::validate_solid(&topo, body)
+                .unwrap()
+                .is_valid(),
+            "{label}: refusal left the source invalid"
+        );
+    }
+}
+
 /// Seed 31, rung 3: the boss grows from r9 to r9.5, past the side it was
-/// tangent to.
+/// tangent to. The witness strip still refuses here.
 #[test]
 fn seed_31_boss_grows_past_its_tangent_side() {
     let r = 9.5;
-    resize_case(
+    resize_case_or_refusal(
         SEED_31,
         r,
         // x ≥ 31 and y ≤ 70.5 about the centre (the second reflected).
@@ -529,11 +614,11 @@ fn seed_31_boss_grows_past_its_tangent_side() {
 }
 
 /// Seed 441, rung 0: the boss shrinks from r18.75 to r11.25, off the side it
-/// was tangent to.
+/// was tangent to. The witness strip still refuses here.
 #[test]
 fn seed_441_boss_shrinks_off_its_tangent_side() {
     let r = 11.25;
-    resize_case(
+    resize_case_or_refusal(
         SEED_441,
         r,
         disc_quadrant(r, 11.5 - 20.25, -r - 1.0),
@@ -545,6 +630,41 @@ fn seed_441_boss_shrinks_off_its_tangent_side() {
             ([11.7, 105.9, 14.0], Inside),
         ],
         "seed 441 rung 0",
+    );
+}
+
+/// Seed 514, rungs 0 and 4: the boss shrinks to r5.5, off the corner it was
+/// tangent to, and grows to r11, past the `x_max` side.
+#[test]
+fn seed_514_boss_shrinks_and_grows_through_its_tangent_corner() {
+    let r = 5.5;
+    resize_case(
+        SEED_514,
+        r,
+        disc_quadrant(r, -r - 1.0, 0.0),
+        &[
+            ([51.25, -30.0, 13.0], Inside),
+            ([51.25, -31.0, 13.0], Outside),
+            ([51.25, -25.0, 35.0], Inside),
+            ([51.25, -18.0, 35.0], Outside),
+            ([60.4, -24.9, 13.0], Inside),
+        ],
+        "seed 514 rung 0",
+    );
+    let r = 11.0;
+    resize_case(
+        SEED_514,
+        r,
+        // y ≥ -25 and x ≤ 60.5 about the centre (the first reflected).
+        disc_quadrant(r, 51.25 - 60.5, 0.0),
+        &[
+            ([61.5, -24.0, 13.0], Inside),
+            ([62.4, -24.0, 13.0], Outside),
+            ([51.25, -35.5, 13.0], Inside),
+            ([51.25, -36.5, 13.0], Outside),
+            ([51.25, -25.0, 35.0], Inside),
+        ],
+        "seed 514 rung 4",
     );
 }
 

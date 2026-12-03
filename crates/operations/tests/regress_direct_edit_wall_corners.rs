@@ -28,7 +28,7 @@ use remus_operations::RefusalKind;
 use remus_operations::blend_ops::{chamfer_v2, planar_chamfer_with_origins};
 use remus_operations::compound_ops::fuse_solids;
 use remus_operations::heal::unify_faces_checked;
-use remus_operations::measure::solid_volume;
+use remus_operations::measure::{solid_bounding_box, solid_volume};
 use remus_operations::primitives::{make_box, make_cylinder};
 use remus_operations::push_pull::{move_faces, resize_cylindrical_face};
 use remus_operations::transform::transform_solid;
@@ -366,12 +366,37 @@ fn growing_a_boss_over_a_block_corner_between_its_bumps_is_exact() {
         .filter(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cylinder(_)))
         .collect();
     assert_eq!(walls.len(), 1);
+    // Points that tell the part from its mirror image about the boss axis's
+    // `x = 60`: block material at the far end, air past the block's right
+    // side, and the boss above the block and below `y = 0`.
+    let source_inside = [
+        [1.0, 18.0, 10.0],
+        [63.9, 0.1, 10.0],
+        [60.0, 2.75, 30.0],
+        [60.0, -1.5, 10.0],
+        [64.3, 2.75, 10.0],
+    ];
+    let source_outside = [[70.0, 18.0, 10.0], [63.5, 30.0, 25.0], [65.0, 2.75, 30.0]];
+    let source = source_geometry(&topo, solid);
+    assert_probes(&topo, solid, &source_inside, &source_outside, "source");
     for radius in [corner + 0.05, 6.0] {
         let context = format!("r4.5 -> r{radius}");
         let before = fingerprint(&topo, solid);
         let resized = resize_cylindrical_face(&mut topo, solid, walls[0], radius)
             .unwrap_or_else(|error| panic!("{context} refused: {error}"));
         assert_eq!(fingerprint(&topo, solid), before, "{context}: source");
+        assert_eq!(
+            source_geometry(&topo, solid),
+            source,
+            "{context}: source box"
+        );
+        assert_probes(
+            &topo,
+            solid,
+            &source_inside,
+            &source_outside,
+            &format!("{context}: source"),
+        );
         // Block material at the swallowed corner, and on the axis.
         assert_exact(
             &topo,
@@ -380,6 +405,61 @@ fn growing_a_boss_over_a_block_corner_between_its_bumps_is_exact() {
             &[[63.9, 0.1, 10.0], [60.0, 2.75, 10.0]],
             &context,
         );
+        // The same probes on the result, which a mirror image fails.
+        assert_probes(
+            &topo,
+            resized,
+            &[
+                [1.0, 18.0, 10.0],
+                [60.0, 2.85 - radius, 10.0],
+                [59.9 + radius, 2.75, 30.0],
+            ],
+            &[
+                [70.0, 18.0, 10.0],
+                [63.5, 30.0, 25.0],
+                [60.0, 2.85 + radius, 30.0],
+                [59.9 - radius, 2.75, 30.0],
+            ],
+            &context,
+        );
+    }
+}
+
+/// The body's bounding box corners, for "unchanged" comparisons by
+/// geometry.
+fn source_geometry(topo: &Topology, solid: SolidId) -> [[f64; 3]; 2] {
+    let aabb = solid_bounding_box(topo, solid).unwrap();
+    [
+        [aabb.min.x(), aabb.min.y(), aabb.min.z()],
+        [aabb.max.x(), aabb.max.y(), aabb.max.z()],
+    ]
+}
+
+/// `inside` points classify inside `solid`, `outside` points outside.
+fn assert_probes(
+    topo: &Topology,
+    solid: SolidId,
+    inside: &[[f64; 3]],
+    outside: &[[f64; 3]],
+    context: &str,
+) {
+    for (points, expected) in [
+        (inside, PointClassification::Inside),
+        (outside, PointClassification::Outside),
+    ] {
+        for &[x, y, z] in points {
+            assert_eq!(
+                classify_point(
+                    topo,
+                    solid,
+                    Point3::new(x, y, z),
+                    &ClassifyOptions::default()
+                )
+                .unwrap(),
+                expected,
+                "{context}: ({x}, {y}, {z})"
+            );
+        }
     }
 }
 

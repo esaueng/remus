@@ -506,8 +506,7 @@ fn create_boundary_sections(
                     c_start,
                     c_end,
                     tol,
-                ) && !arc_clear_of_target(topo, eid, c_start, c_end, &target, tol)?
-                {
+                ) {
                     create_section_edge(topo, arena, face_a, face_b, c_start, c_end, tol)?;
                 }
             }
@@ -849,8 +848,8 @@ fn matching_boundary_section_exists<'s>(
 ///
 /// The chord polygon in [`CoplanarTarget::polygon`] is the geometry only
 /// where every edge is a line; a proof read off it would miss what an arc
-/// edge bulges over. The coplanar shortcuts below read this loop instead and
-/// abstain whenever it cannot be built.
+/// edge bulges over. The coverage proof below reads this loop instead and
+/// abstains whenever it cannot be built.
 fn target_loop_edges(
     topo: &Topology,
     target: &CoplanarTarget<'_>,
@@ -949,9 +948,14 @@ impl FrameArc {
 
 /// Frame angles where the circle on `center` and `radius` crosses one edge
 /// of an exact loop, or `None` when the edge comes within `eps` of the
-/// circle without a clean crossing (a tangency, or an arc on the circle
-/// itself). Crossings a little past a segment's ends are included: an
-/// extra cut is harmless, a missed one is not.
+/// circle without a clean crossing: a tangency, an arc on the circle itself,
+/// or a crossing within `eps` of the edge's end.
+///
+/// A segment's crossings are the roots of the quadratic `|a - center + s
+/// (b - a)|² = radius²`, clipped to the segment. A line whose distance from
+/// the centre is within `eps` of the radius is tangent within the band: it
+/// is no proof if any of the segment lies within `radius + eps` of the
+/// centre, wherever the foot of the perpendicular falls.
 fn circle_crossings(
     center: Point2,
     radius: f64,
@@ -966,21 +970,39 @@ fn circle_crossings(
             let d = b - a;
             let length = d.length();
             if length <= eps {
-                return Some(());
+                // A segment shorter than the band crosses nothing it could
+                // be told apart from: no proof if it is near the circle.
+                let near = |p: Point2| ((p - center).length() - radius).abs() <= eps;
+                return (!near(a) && !near(b)).then_some(());
             }
-            let dir = d * (1.0 / length);
             let f = a - center;
-            let along = -f.x().mul_add(dir.x(), f.y() * dir.y());
-            let foot = a + dir * along;
-            let h = (foot - center).length();
-            let within = |s: f64| s >= -eps && s <= length + eps;
+            // Distances along the segment, from `a`, where the line meets
+            // the circle of radius `r`: `s² + 2 p s + q = 0` with `p` the
+            // foot's offset and `q = |f|² - r²`.
+            let dir = d * (1.0 / length);
+            let foot = f.x().mul_add(dir.x(), f.y() * dir.y());
+            let h = f.x().mul_add(dir.y(), -f.y() * dir.x()).abs();
+            let roots = |r: f64| -> Option<(f64, f64)> {
+                if h >= r {
+                    return None;
+                }
+                let half = ((r - h) * (r + h)).sqrt();
+                Some((-foot - half, -foot + half))
+            };
+            let meets_segment = |(s0, s1): (f64, f64)| s1 >= 0.0 && s0 <= length;
             if (h - radius).abs() <= eps {
-                return (!within(along)).then_some(());
+                // Tangent within the band.
+                return match roots(radius + eps) {
+                    Some(span) if meets_segment(span) => None,
+                    _ => Some(()),
+                };
             }
-            if h < radius {
-                let half = radius.mul_add(radius, -h * h).sqrt();
-                for s in [along - half, along + half] {
-                    if within(s) {
+            if let Some((s0, s1)) = roots(radius) {
+                for s in [s0, s1] {
+                    if s.abs() <= eps || (s - length).abs() <= eps {
+                        return None;
+                    }
+                    if s > 0.0 && s < length {
                         out.push(angle(a + dir * s));
                     }
                 }
@@ -1013,6 +1035,26 @@ fn circle_crossings(
     }
 }
 
+/// Whether `p` lies within `eps` of a segment of `edges`. The exact loop
+/// classifier abstains near arcs and vertices but not along a segment's
+/// interior, where a probe's side is not decided.
+fn near_loop_segment(p: Point2, edges: &[PlanarLoopEdge], eps: f64) -> bool {
+    edges.iter().any(|&edge| match edge {
+        PlanarLoopEdge::Segment(a, b) => {
+            let d = b - a;
+            let dd = d.x().mul_add(d.x(), d.y() * d.y());
+            let f = p - a;
+            let s = if dd > 0.0 {
+                (f.x().mul_add(d.x(), f.y() * d.y()) / dd).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (a + d * s - p).length() <= eps
+        }
+        PlanarLoopEdge::Arc { .. } | PlanarLoopEdge::Circle { .. } => false,
+    })
+}
+
 /// [`circle_crossings`] for an arc of the circle `(c2, r2)` starting at
 /// angle `from` about `c2` and sweeping `sweep` (signed).
 fn circle_circle_crossings(
@@ -1041,10 +1083,17 @@ fn circle_circle_crossings(
     let base = center + ux * foot;
     let normal = Vec2::new(-ux.y(), ux.x());
     let margin = 2.0 * eps / r2;
+    let closed = sweep.abs() >= TAU;
     for p in [base + normal * height, base - normal * height] {
         let phi = (p.y() - c2.y()).atan2(p.x() - c2.x());
         let along = (sweep.signum() * (phi - from)).rem_euclid(TAU);
-        if along <= sweep.abs() + margin || along >= TAU - margin {
+        if !closed
+            && (along <= margin || along >= TAU - margin || (along - sweep.abs()).abs() <= margin)
+        {
+            // A crossing at the arc's end: no proof.
+            return None;
+        }
+        if closed || along < sweep.abs() {
             out.push((p.y() - center.y()).atan2(p.x() - center.x()));
         }
     }
@@ -1116,7 +1165,11 @@ fn arc_overlap_covered<'s>(
     let mut inside = Vec::new();
     for pair in cuts.windows(2) {
         let (a, b) = (pair[0], pair[1]);
-        match point_in_planar_loop(arc.point(0.5 * (a + b)), &target_loop, eps) {
+        let probe = arc.point(0.5 * (a + b));
+        if near_loop_segment(probe, &target_loop, eps) {
+            return Ok(false);
+        }
+        match point_in_planar_loop(probe, &target_loop, eps) {
             Some(true) => inside.push((a, b)),
             Some(false) => {}
             None => return Ok(false),
@@ -1165,227 +1218,6 @@ fn arc_overlap_covered<'s>(
             .iter()
             .any(|&(u, v)| u <= a + 2.0 * margin && v >= b - 2.0 * margin)
     }))
-}
-
-/// True when `eid` is a circle whose arc over a clipped piece of its chord
-/// (from `c_start` to `c_end`) is proven to stay outside the target face.
-///
-/// The chord stands in for the arc only where the arc itself crosses the
-/// target. A chord can cut a corner of the target that its arc passes by (a
-/// cutter's rim passing just outside the pinched corner a boss tangent to a
-/// block side leaves on the block top); the clipped piece then crosses that
-/// face where no boundary of either operand runs, and the splitter partitions
-/// it along a line that is in neither solid.
-///
-/// The arc tested is the one the edge traverses: for an arc shorter than a
-/// half turn, the stretch above the chord piece (chord points project
-/// radially onto the arc); for a longer one, whose chord does not lie under
-/// it, the whole arc. It is tested against the target's exact outer loop
-/// ([`target_loop_edges`], lines and arcs; any other curve is no proof) by
-/// [`arc_clear_of_loop`]; anything closer than the matching distance is no
-/// proof, and the section is created as before.
-fn arc_clear_of_target(
-    topo: &Topology,
-    eid: remus_topology::edge::EdgeId,
-    c_start: Point3,
-    c_end: Point3,
-    target: &CoplanarTarget<'_>,
-    tol: Tolerance,
-) -> Result<bool, AlgoError> {
-    use std::f64::consts::{PI, TAU};
-    let edge = topo.edge(eid)?;
-    let EdgeCurve::Circle(circle) = edge.curve() else {
-        return Ok(false);
-    };
-    let Some(target_loop) = target_loop_edges(topo, target, tol)? else {
-        return Ok(false);
-    };
-    let (d0, d1) = super::helpers::authoritative_edge_domain(edge, eid, "coplanar arc clearance")?;
-    let (lo, hi) = (d0.min(d1), d0.max(d1));
-    let (from, sweep) = if hi - lo < PI {
-        let from = circle.project(c_start);
-        let delta = (circle.project(c_end) - from + PI).rem_euclid(TAU) - PI;
-        (from, delta)
-    } else {
-        (lo, hi - lo)
-    };
-    let project = |t: f64| target.frame.project(circle.evaluate(t));
-    Ok(arc_clear_of_loop(
-        target.frame.project(circle.center()),
-        circle.radius(),
-        project(from),
-        project(0.5f64.mul_add(sweep, from)),
-        sweep.abs(),
-        &target_loop,
-        tol.linear * 10.0,
-    ))
-}
-
-/// Pieces an arc edge of the target loop may be cut into while
-/// [`arc_clear_of_loop`] bounds it; past this the proof abstains.
-const ARC_CLEARANCE_PIECES: usize = 4096;
-
-/// True when the circular arc on `center` and `radius` that starts at
-/// `start`, passes `mid` halfway and sweeps `span` radians lies farther than
-/// `eps` from every edge of the exact loop `edges` and outside it.
-///
-/// A segment is clipped exactly to the disc of radius `radius + eps`; a
-/// clipped piece reaches the arc's band only if it is not inside the disc
-/// of radius `radius - eps` and the angles it subtends at the centre meet
-/// the arc's (widened by twice `eps` of arc length). An arc edge is bounded
-/// piece by piece: a piece sweeping `dphi` on radius `r2` lies within
-/// `r2 |dphi| / 2` of its midpoint, which bounds both its distance from the
-/// circle and the angles it subtends; undecided pieces are halved, and past
-/// [`ARC_CLEARANCE_PIECES`] the proof abstains. With no edge reaching it,
-/// the arc is on one side of the loop, decided at its midpoint by exact
-/// containment; a midpoint in the band is no proof.
-fn arc_clear_of_loop(
-    center: Point2,
-    radius: f64,
-    start: Point2,
-    mid: Point2,
-    span: f64,
-    edges: &[PlanarLoopEdge],
-    eps: f64,
-) -> bool {
-    use std::f64::consts::{PI, TAU};
-    if edges.is_empty() || radius <= eps {
-        return false;
-    }
-    let angle = |p: Point2| (p.y() - center.y()).atan2(p.x() - center.x());
-    let theta_start = angle(start);
-    let sense = if (angle(mid) - theta_start + PI).rem_euclid(TAU) - PI < 0.0 {
-        -1.0
-    } else {
-        1.0
-    };
-    // Angle from the arc's start in its own sense, in `[0, TAU)`.
-    let along = |p: Point2| (sense * (angle(p) - theta_start)).rem_euclid(TAU);
-    let margin = 2.0 * eps / radius;
-    let distance = |p: Point2| (p - center).length();
-    let outer = radius + eps;
-    // Whether the angular window `[begin, begin + length]` (in `along`
-    // terms) meets the arc's, widened by `margin`.
-    let meets = |begin: f64, length: f64| {
-        let begin = begin.rem_euclid(TAU);
-        begin <= span + margin || begin + length >= TAU - margin
-    };
-    let reaches_arc = |p: Point2, q: Point2| -> bool {
-        if distance(p) < radius - eps && distance(q) < radius - eps {
-            return false;
-        }
-        if distance(p) <= eps || distance(q) <= eps {
-            return true;
-        }
-        let first = along(p);
-        let turn = (sense * (angle(q) - angle(p)) + PI).rem_euclid(TAU) - PI;
-        if turn >= 0.0 {
-            meets(first, turn)
-        } else {
-            meets(first + turn, -turn)
-        }
-    };
-    let segment_reaches = |a: Point2, b: Point2| -> bool {
-        let d = b - a;
-        let f = a - center;
-        let dd = d.x().mul_add(d.x(), d.y() * d.y());
-        if dd <= 0.0 {
-            return false;
-        }
-        let fd = f.x().mul_add(d.x(), f.y() * d.y());
-        let ff = f.x().mul_add(f.x(), f.y() * f.y());
-        // |f + s d|² = outer² for the segment parameter `s`.
-        let discriminant = fd.mul_add(fd, -dd * outer.mul_add(-outer, ff));
-        if discriminant < 0.0 {
-            return false;
-        }
-        let root = discriminant.sqrt();
-        let (s0, s1) = (((-fd - root) / dd).max(0.0), ((-fd + root) / dd).min(1.0));
-        if s0 > s1 {
-            return false;
-        }
-        let at = |s: f64| a + d * s;
-        // Split at the point nearest the centre, so each piece subtends less
-        // than a half turn there.
-        let nearest = (-fd / dd).clamp(s0, s1);
-        reaches_arc(at(s0), at(nearest)) || reaches_arc(at(nearest), at(s1))
-    };
-    // Whether a piece of the circle `(c2, r2)` from angle `phi` sweeping
-    // `dphi` may come within `eps` of the arc.
-    let piece_may_reach = |c2: Point2, r2: f64, phi: f64, dphi: f64| -> Option<bool> {
-        let middle = phi + 0.5 * dphi;
-        let m = Point2::new(
-            r2.mul_add(middle.cos(), c2.x()),
-            r2.mul_add(middle.sin(), c2.y()),
-        );
-        let rho = 0.5 * r2 * dphi.abs();
-        let d = distance(m);
-        if (d - radius).abs() > rho + eps {
-            return Some(false);
-        }
-        if d <= rho + eps {
-            return None;
-        }
-        let half = ((rho + eps) / d).min(1.0).asin();
-        if !meets(along(m) - half, 2.0 * half) {
-            return Some(false);
-        }
-        None
-    };
-    let arc_reaches = |c2: Point2, r2: f64, from: f64, sweep: f64| -> bool {
-        let mut stack = vec![(from, sweep)];
-        let mut pieces = 0usize;
-        while let Some((phi, dphi)) = stack.pop() {
-            pieces += 1;
-            if pieces > ARC_CLEARANCE_PIECES {
-                return true;
-            }
-            match piece_may_reach(c2, r2, phi, dphi) {
-                Some(false) => {}
-                Some(true) => return true,
-                None => {
-                    if 0.5 * r2 * dphi.abs() <= 0.125 * eps {
-                        return true;
-                    }
-                    let half = 0.5 * dphi;
-                    stack.push((phi + half, half));
-                    stack.push((phi, half));
-                }
-            }
-        }
-        false
-    };
-    for &edge in edges {
-        let reaches = match edge {
-            PlanarLoopEdge::Segment(a, b) => segment_reaches(a, b),
-            PlanarLoopEdge::Arc {
-                center: c2,
-                radius: r2,
-                start: s2,
-                mid: m2,
-                end: e2,
-            } => {
-                let at = |p: Point2| (p.y() - c2.y()).atan2(p.x() - c2.x());
-                let from = at(s2);
-                let half = (at(m2) - from + PI).rem_euclid(TAU) - PI;
-                let sweep = if half >= 0.0 {
-                    (at(e2) - from).rem_euclid(TAU)
-                } else {
-                    -(from - at(e2)).rem_euclid(TAU)
-                };
-                arc_reaches(c2, r2, from, sweep)
-            }
-            PlanarLoopEdge::Circle {
-                center: c2,
-                radius: r2,
-                ..
-            } => arc_reaches(c2, r2, 0.0, TAU),
-        };
-        if reaches {
-            return false;
-        }
-    }
-    point_in_planar_loop(mid, edges, eps) == Some(false)
 }
 
 /// True when a boundary edge is a shared boundary segment of the target face:
@@ -2303,138 +2135,35 @@ mod tests {
         }
     }
 
-    /// The rectangle `[0.6, 1.1] × [-0.1, 0.1]` with its left side replaced
-    /// by an arc from `(0.6, 0.1)` to `(0.6, -0.1)` bulging left through
-    /// `(apex, 0)`.
-    fn bulged_rectangle(topo: &mut Topology, apex: f64) -> FaceId {
-        use remus_topology::wire::{OrientedEdge, Wire};
-        // Centre `(c, 0)` equidistant from `(0.6, ±0.1)` and `(apex, 0)`.
-        let c = (0.6f64.mul_add(0.6, 0.01) - apex * apex) / (2.0 * (0.6 - apex));
-        let radius = c - apex;
-        let circle = Circle3D::new_with_ref(
-            Point3::new(c, 0.0, 0.0),
-            Vec3::new(0.0, 0.0, 1.0),
-            radius,
-            Vec3::new(1.0, 0.0, 0.0),
-        )
-        .unwrap();
-        let start = 0.1f64.atan2(0.6 - c);
-        let corners = [(0.6, -0.1), (1.1, -0.1), (1.1, 0.1), (0.6, 0.1)];
-        let v: Vec<_> = corners
-            .iter()
-            .map(|&(x, y)| topo.add_vertex(Vertex::new(Point3::new(x, y, 0.0), 1e-7)))
-            .collect();
-        let mut edges: Vec<_> = (0..3)
-            .map(|i| {
-                OrientedEdge::new(
-                    topo.add_edge(Edge::new(v[i], v[i + 1], EdgeCurve::Line)),
-                    true,
-                )
-            })
-            .collect();
-        let mut arc = Edge::new(v[3], v[0], EdgeCurve::Circle(circle));
-        arc.set_trim(Some((start, std::f64::consts::TAU - start)));
-        edges.push(OrientedEdge::new(topo.add_edge(arc), true));
-        let wire = topo.add_wire(Wire::new(edges, true).unwrap());
-        remus_topology::builder::make_planar_face_from_wire(topo, wire).unwrap()
-    }
-
-    /// Review of #2128: arc clearance is read on the target's exact loop,
-    /// not its chord polygon. The unit arc from π/4 the long way to 7π/4
-    /// passes `(-1, 0)`; a target whose left side bulges round to `x =
-    /// -1.05` holds that point although its chord polygon is the rectangle
-    /// `[0.6, 1.1] × [-0.1, 0.1]`, so the arc is no proof of clearance and
-    /// its chord is sectioned. Bulging only to `x = 0.3`, the target stays
-    /// clear of the arc and the chord piece through it is suppressed.
+    /// Review of #2128 (round 3): line crossings come from the quadratic,
+    /// not the foot of the perpendicular. The target's edge on `x =
+    /// 0.9999995` from `y = 0.00021` to `0.0025` lies within the band of the
+    /// unit circle's tangent and crosses the circle near `y = 0.001`, while
+    /// the foot (at `y = 0`) falls off the segment. The arc enters the target
+    /// across its bottom and leaves through that edge, then crosses the box
+    /// on top. Sections covering only the top stretch do not suppress the
+    /// chord: the near-tangent edge is no proof, so the edge is sectioned as
+    /// with no sections at all.
     #[test]
-    fn arc_clearance_reads_the_targets_arcs() {
-        use std::f64::consts::FRAC_PI_4;
-        let frame = PlaneFrame2D::new(Vec3::new(0.0, 0.0, 1.0), Point3::new(0.0, 0.0, 0.0));
-        let x = FRAC_PI_4.cos();
-        for (apex, clear) in [(-1.05, false), (0.3, true)] {
-            let mut topo = Topology::new();
-            let target = bulged_rectangle(&mut topo, apex);
-            let eid = unit_arc(&mut topo, (FRAC_PI_4, 7.0 * FRAC_PI_4));
-            let edges = face_boundary_edges_2d(&topo, target, &frame).unwrap();
-            let polygon = face_boundary_polygon_2d(&topo, target, &frame).unwrap();
-            let view = CoplanarTarget {
-                face: target,
-                edges: &edges,
-                polygon: &polygon,
-                frame: &frame,
-            };
-            assert_eq!(
-                arc_clear_of_target(
-                    &topo,
-                    eid,
-                    Point3::new(x, 0.1, 0.0),
-                    Point3::new(x, -0.1, 0.0),
-                    &view,
-                    Tolerance::new(),
-                )
-                .unwrap(),
-                clear,
-                "bulge to x = {apex}"
-            );
-            assert_eq!(
-                sections_added(&mut topo, target, eid, &[]),
-                usize::from(!clear),
-                "bulge to x = {apex}: sections"
-            );
-        }
-    }
-
-    /// Review of #2128: the clearance of an arc from the target is read on
-    /// the arc the edge traverses. The edge from π/4 to 7π/4 goes the long
-    /// way round, through angle π, and crosses the rectangle
-    /// `[-1.1, 0.8] × [-0.1, 0.1]` there, although the short arc above its
-    /// chord's clipped piece passes outside it; the minor arc from -π/4 to
-    /// π/4, and either arc against a rectangle they both pass by, are
-    /// decided by the arc itself, and an arc within the matching distance of
-    /// the polygon is no proof.
-    #[test]
-    fn arc_clearance_reads_the_arc_the_edge_traverses() {
-        use std::f64::consts::FRAC_PI_4;
-        let frame = PlaneFrame2D::new(Vec3::new(0.0, 0.0, 1.0), Point3::new(0.0, 0.0, 0.0));
-        let rectangle = |x0: f64, x1: f64, y0: f64, y1: f64| -> Vec<Point2> {
-            [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
-                .iter()
-                .map(|&(x, y)| frame.project(Point3::new(x, y, 0.0)))
-                .collect()
-        };
-        let x = FRAC_PI_4.cos();
-        let piece = (Point3::new(x, 0.1, 0.0), Point3::new(x, -0.1, 0.0));
-        let cases = [
-            ((FRAC_PI_4, 7.0 * FRAC_PI_4), (-1.1, 0.8, -0.1, 0.1), false),
-            ((7.0 * FRAC_PI_4, FRAC_PI_4), (-1.1, 0.8, -0.1, 0.1), false),
-            ((-FRAC_PI_4, FRAC_PI_4), (-1.1, 0.8, -0.1, 0.1), true),
-            ((FRAC_PI_4, -FRAC_PI_4), (-1.1, 0.8, -0.1, 0.1), true),
-            (
-                (-FRAC_PI_4, FRAC_PI_4),
-                (-1.1, 1.0 - 1e-7, -0.1, 0.1),
-                false,
-            ),
-            ((-FRAC_PI_4, FRAC_PI_4), (-1.1, 1.01, -0.1, 0.1), false),
-            ((FRAC_PI_4, 7.0 * FRAC_PI_4), (0.5, 0.8, -0.1, 0.1), true),
+    fn arc_coverage_abstains_on_a_near_tangent_edge_off_its_foot() {
+        let target_corners = [
+            (0.999_999_5, 0.0025),
+            (0.999_999_5, 0.000_21),
+            (1.2, 0.000_21),
+            (1.2, 0.6),
+            (0.7, 0.6),
+            (0.7, 0.4),
+            (1.0, 0.4),
+            (1.0, 0.01),
         ];
-        for (trim, (x0, x1, y0, y1), clear) in cases {
+        let added = |existing: &[(f64, f64)]| {
             let mut topo = Topology::new();
-            let face = oracle_polygon(&mut topo, &[(x0, y0), (x1, y0), (x1, y1), (x0, y1)]);
-            let eid = unit_arc(&mut topo, trim);
-            let polygon = rectangle(x0, x1, y0, y1);
-            let edges = face_boundary_edges_2d(&topo, face, &frame).unwrap();
-            let target = CoplanarTarget {
-                face,
-                edges: &edges,
-                polygon: &polygon,
-                frame: &frame,
-            };
-            assert_eq!(
-                arc_clear_of_target(&topo, eid, piece.0, piece.1, &target, Tolerance::new())
-                    .unwrap(),
-                clear,
-                "edge {trim:?}, rectangle [{x0}, {x1}] x [{y0}, {y1}]"
-            );
-        }
+            let target = oracle_polygon(&mut topo, &target_corners);
+            let eid = unit_arc(&mut topo, (-0.01, 0.7));
+            sections_added(&mut topo, target, eid, existing)
+        };
+        let bare = added(&[]);
+        assert!(bare > 0, "the chord crosses the box on top");
+        assert_eq!(added(&[(0.35, 0.7)]), bare);
     }
 }
