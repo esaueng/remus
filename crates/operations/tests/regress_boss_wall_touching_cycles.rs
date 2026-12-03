@@ -46,6 +46,7 @@ use remus_topology::edge::EdgeCurve;
 use remus_topology::explorer::{solid_edges, solid_faces};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
+use remus_topology::wire::Wire;
 
 /// Block `[x0, x1] × [y0, y1] × [0, top]` and a boss of radius `r` and
 /// height `h` standing on `z = 0` at `(cx, cy)`.
@@ -375,6 +376,68 @@ fn seed_3_boss_wall_meshes_classifies_and_measures() {
 #[test]
 fn seed_102_boss_wall_meshes_classifies_and_measures() {
     check_part(&SEED_102, Side::YMax);
+}
+
+/// The wall read the same wherever its stored outer wire starts: every
+/// rotation of the wire meshes closed, wound outward and within the chord
+/// slab (an axial edge closing the walk once tripped the tube-angle check
+/// and left the wall unmeshed), and its trim answers do not change.
+fn check_outer_rotations(part: &Part) {
+    let mut topo = Topology::new();
+    let solid = part.build(&mut topo);
+    let wall = wall(&topo, solid);
+    let data = topo.face(wall).unwrap().clone();
+    let edges = topo.wire(data.outer_wire()).unwrap().edges().to_vec();
+    assert!(edges.len() > 3, "{} outer edges", edges.len());
+    let probes: Vec<Point3> = (0..48)
+        .flat_map(|k| {
+            let angle = std::f64::consts::TAU * (f64::from(k) + 0.5) / 48.0;
+            let (x, y) = (
+                part.r.mul_add(angle.cos(), part.cx),
+                part.r.mul_add(angle.sin(), part.cy),
+            );
+            [0.25, 0.5, 0.75, 1.25].map(|f| Point3::new(x, y, f * part.top.min(part.h)))
+        })
+        .chain((0..24).map(|k| {
+            let angle = std::f64::consts::TAU * (f64::from(k) + 0.5) / 24.0;
+            Point3::new(
+                part.r.mul_add(angle.cos(), part.cx),
+                part.r.mul_add(angle.sin(), part.cy),
+                0.5 * (part.top + part.h),
+            )
+        }))
+        .collect();
+    let answers = |topo: &Topology| -> Vec<bool> {
+        probes
+            .iter()
+            .map(|&p| remus_check::classify::surface_point_in_face(topo, wall, p).unwrap())
+            .collect()
+    };
+    let reference = answers(&topo);
+    for start in 0..edges.len() {
+        let mut rotated = edges.clone();
+        rotated.rotate_left(start);
+        let mut copy = topo.clone();
+        let outer = copy.add_wire(Wire::new(rotated, true).unwrap());
+        copy.set_face_boundary_wires(wall, outer, data.inner_wires().to_vec())
+            .unwrap();
+        check_mesh(&copy, solid, part, 1e-4 * part.diagonal());
+        assert_eq!(
+            answers(&copy),
+            reference,
+            "wall trim, outer wire from edge {start}"
+        );
+    }
+}
+
+#[test]
+fn seed_3_boss_wall_reads_alike_from_every_outer_start() {
+    check_outer_rotations(&SEED_3);
+}
+
+#[test]
+fn seed_102_boss_wall_reads_alike_from_every_outer_start() {
+    check_outer_rotations(&SEED_102);
 }
 
 /// Seed 21's boss-seam fillet: block `[31.5, 73] × [10.5, 42] × [0, 25.5]`

@@ -716,6 +716,72 @@ fn expand_aabb_for_curve(aabb: &mut Aabb3, curve: &EdgeCurve, start: Point3, end
     }
 }
 
+/// The points of a circle or ellipse edge that are extreme along each world
+/// axis over the edge's own parameter window, with the window's end points.
+/// Together with the edge's vertices they bound the arc exactly (to
+/// rounding), wherever its seam sits.
+///
+/// Along axis `k` the conic reads `c_k + a·u_k·cos t + b·v_k·sin t`, extreme
+/// at `t* = atan2(b·v_k, a·u_k)` and `t* + π`; each periodic copy inside the
+/// window counts. `None` for other carriers, for an edge without a stored
+/// trim (no authoritative window), for a non-finite window, and for
+/// a window whose ends lie farther than `reach` (plus rounding at the conic's
+/// scale) from the edge's vertices: the caller then keeps the whole-curve
+/// bound rather than trust a window that does not match the edge.
+fn conic_arc_extremes(
+    edge: &remus_topology::edge::Edge,
+    start: Point3,
+    end: Point3,
+    reach: f64,
+) -> Option<Vec<Point3>> {
+    let curve = edge.curve();
+    let (center, u_axis, v_axis, a, b) = match curve {
+        EdgeCurve::Circle(c) => (c.center(), c.u_axis(), c.v_axis(), c.radius(), c.radius()),
+        EdgeCurve::Ellipse(e) => (
+            e.center(),
+            e.u_axis(),
+            e.v_axis(),
+            e.semi_major(),
+            e.semi_minor(),
+        ),
+        // B24: exhaustive over `EdgeCurve` — only the trigonometric conics
+        // have closed-form axis extrema here.
+        EdgeCurve::Line
+        | EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_) => return None,
+    };
+    let (t0, t1) = edge.strict_domain().ok()?;
+    let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+    if !(lo.is_finite() && hi.is_finite()) {
+        return None;
+    }
+    let at = |t: f64| curve.evaluate_with_endpoints(t, start, end);
+    let (first, last) = (at(t0), at(t1));
+    let scale = a.max(b) + center.x().abs().max(center.y().abs()).max(center.z().abs());
+    let slack = reach.max(0.0) + 1e-9 * scale;
+    if (first - start).length() > slack || (last - end).length() > slack {
+        return None;
+    }
+    let tau = std::f64::consts::TAU;
+    let mut out = vec![first, last];
+    for (uk, vk) in [
+        (u_axis.x(), v_axis.x()),
+        (u_axis.y(), v_axis.y()),
+        (u_axis.z(), v_axis.z()),
+    ] {
+        let t_star = (b * vk).atan2(a * uk);
+        for cand in [t_star, t_star + std::f64::consts::PI] {
+            // First periodic copy of `cand` at or after `lo`.
+            let t = ((lo - cand) / tau).ceil().mul_add(tau, cand);
+            if t <= hi {
+                out.push(at(t));
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Compute the axis-aligned bounding box of a face.
 ///
 /// Starts from the outer and inner wires' vertex positions, expands for
@@ -770,14 +836,28 @@ pub fn face_aabb(topo: &Topology, face_id: FaceId) -> Result<Aabb3, CheckError> 
     // `remus_topology::touching_cycles`), and a box of the outer wire alone
     // then misses that part: the classifier's ray BVH pruned the face from
     // rays crossing it.
+    //
+    // An inner wire's circle and ellipse arcs are boxed over their own
+    // parameter window, not the whole conic: a plane section nearly along a
+    // cylinder's axis (a shallow side pocket) is an ellipse whose major axis
+    // dwarfs the face, and its full extent stretched the box far past it.
     for &inner in face.inner_wires() {
         for oe in topo.wire(inner)?.edges() {
             let edge = topo.edge(oe.edge())?;
-            let start = topo.vertex(edge.start())?.point();
-            let end = topo.vertex(edge.end())?.point();
+            let start_vertex = topo.vertex(edge.start())?;
+            let end_vertex = topo.vertex(edge.end())?;
+            let (start, end) = (start_vertex.point(), end_vertex.point());
             include_vertex(&mut aabb, start);
             include_vertex(&mut aabb, end);
-            if !matches!(edge.curve(), EdgeCurve::Line) {
+            if matches!(edge.curve(), EdgeCurve::Line) {
+                continue;
+            }
+            let reach = start_vertex.tolerance().max(end_vertex.tolerance());
+            if let Some(extremes) = conic_arc_extremes(edge, start, end, reach) {
+                for p in extremes {
+                    include_vertex(&mut aabb, p);
+                }
+            } else {
                 expand_aabb_for_curve(&mut aabb, edge.curve(), start, end);
             }
         }
@@ -1655,6 +1735,104 @@ mod tests {
 
         for (face, what) in &faces {
             assert_face_aabb_matches_legacy(&topo, *face, what);
+        }
+    }
+
+    /// A shallow side pocket's rim on a cylinder wall: a plane 1e-3 rad off
+    /// the axis cuts the unit cylinder in an ellipse of semi-major 1000
+    /// centred 900 up the axis. The hole's arc runs only from z = 1.5 to
+    /// 2.5, so the face's box keeps the wall's axial extent [0, 4]; it used
+    /// to take the whole ellipse and read [-100.9, 1900.9]. The box still
+    /// holds every point of the arc.
+    #[test]
+    fn face_aabb_bounds_an_inner_ellipse_arc_by_its_window() {
+        use remus_math::curves::Ellipse3D;
+        use remus_math::surfaces::CylindricalSurface;
+        use std::f64::consts::TAU;
+
+        let mut topo = Topology::new();
+        let z_axis = Vec3::new(0.0, 0.0, 1.0);
+        let height = 4.0;
+        let circle_at = |z: f64| {
+            Circle3D::new_with_ref(
+                Point3::new(0.0, 0.0, z),
+                z_axis,
+                1.0,
+                Vec3::new(1.0, 0.0, 0.0),
+            )
+            .unwrap()
+        };
+        let bottom_v = topo.add_vertex(Vertex::new(Point3::new(1.0, 0.0, 0.0), 1e-7));
+        let top_v = topo.add_vertex(Vertex::new(Point3::new(1.0, 0.0, height), 1e-7));
+        let mut bottom = Edge::new(bottom_v, bottom_v, EdgeCurve::Circle(circle_at(0.0)));
+        bottom.set_trim(Some((0.0, TAU)));
+        let mut top = Edge::new(top_v, top_v, EdgeCurve::Circle(circle_at(height)));
+        top.set_trim(Some((0.0, TAU)));
+        let bottom = topo.add_edge(bottom);
+        let top = topo.add_edge(top);
+        let seam = topo.add_edge(Edge::new(bottom_v, top_v, EdgeCurve::Line));
+        let outer = topo.add_wire(
+            Wire::new(
+                vec![
+                    OrientedEdge::new(bottom, true),
+                    OrientedEdge::new(seam, true),
+                    OrientedEdge::new(top, false),
+                    OrientedEdge::new(seam, false),
+                ],
+                true,
+            )
+            .unwrap(),
+        );
+
+        // The section plane cos(e)·x + sin(e)·z = 0.9 meets the axis at
+        // z = 0.9 / sin(e); its ellipse has semi-minor 1 (along y) and
+        // semi-major 1 / sin(e) along the axis's projection on the plane.
+        let e = 1e-3_f64;
+        let normal = Vec3::new(e.cos(), 0.0, e.sin());
+        let center = Point3::new(0.0, 0.0, 0.9 / e.sin());
+        let major = Vec3::new(-e.sin(), 0.0, e.cos());
+        let ellipse = Ellipse3D::new_with_ref(center, normal, 1.0 / e.sin(), 1.0, major).unwrap();
+        let (a, u_z) = (ellipse.semi_major(), ellipse.u_axis().z());
+        let t_at = |z: f64| ((z - center.z()) / (a * u_z)).acos();
+        let (t0, t1) = (t_at(2.5), t_at(1.5));
+        assert!(t0 < t1);
+        let p0 = ellipse.evaluate(t0);
+        let p1 = ellipse.evaluate(t1);
+        for p in [p0, p1] {
+            assert!((p.x().hypot(p.y()) - 1.0).abs() < 1e-9, "{p:?} on the wall");
+        }
+        let v0 = topo.add_vertex(Vertex::new(p0, 1e-7));
+        let v1 = topo.add_vertex(Vertex::new(p1, 1e-7));
+        let mut arc = Edge::new(v0, v1, EdgeCurve::Ellipse(ellipse.clone()));
+        arc.set_trim(Some((t0, t1)));
+        let arc = topo.add_edge(arc);
+        let chord = topo.add_edge(Edge::new(v1, v0, EdgeCurve::Line));
+        let hole = topo.add_wire(
+            Wire::new(
+                vec![OrientedEdge::new(arc, true), OrientedEdge::new(chord, true)],
+                true,
+            )
+            .unwrap(),
+        );
+        let surface = FaceSurface::Cylinder(
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), z_axis, 1.0).unwrap(),
+        );
+        let face = topo.add_face(remus_topology::face::Face::new(outer, vec![hole], surface));
+
+        let aabb = face_aabb(&topo, face).unwrap();
+        assert!(
+            aabb.min.z() >= -1e-9 && aabb.max.z() <= height + 1e-9,
+            "axial extent [{}, {}]",
+            aabb.min.z(),
+            aabb.max.z()
+        );
+        for i in 0..=10_000 {
+            let t = (t1 - t0).mul_add(f64::from(i) / 10_000.0, t0);
+            let p = ellipse.evaluate(t);
+            assert!(
+                aabb.expanded(1e-9).contains_point(p),
+                "arc point {p:?} at t = {t} escapes {aabb:?}"
+            );
         }
     }
 }

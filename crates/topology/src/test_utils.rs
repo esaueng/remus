@@ -349,3 +349,147 @@ pub fn make_unit_cube_non_manifold(topo: &mut Topology) -> SolidId {
 
     topo.add_solid(Solid::new(shell_id, vec![]))
 }
+
+/// A cylinder face whose hole is pinched to the outer wire at a seam vertex,
+/// from [`make_seam_pinched_cylinder_face`].
+pub struct SeamPinchedCylinder {
+    /// The face: the unit cylinder about +Z between `z = 0` and `z = 4`.
+    pub face: FaceId,
+    /// The hole's three edges, in their wire's order (the first leaves the
+    /// seam vertex, the last returns to it).
+    pub hole_edges: [EdgeId; 3],
+    /// The outer wire's edges in their stored order.
+    pub outer_edges: Vec<OrientedEdge>,
+    /// Whether the hole lies on the `u = 0` side of the seam (it lies on the
+    /// `u = 2π` side otherwise).
+    pub mirrored: bool,
+}
+
+impl SeamPinchedCylinder {
+    /// The point on the face's carrier `du` round from the seam (wrapped
+    /// into one turn) at height `v`.
+    #[must_use]
+    pub fn point(du: f64, v: f64) -> Point3 {
+        let u = du.rem_euclid(std::f64::consts::TAU);
+        Point3::new(u.cos(), u.sin(), v)
+    }
+}
+
+/// The unit cylinder wall about +Z from `z = 0` to `z = 4` with one
+/// triangular hole pinched to its seam's bottom vertex.
+///
+/// The outer wire is the usual doubled seam (bottom circle, seam up, top
+/// circle back, seam down) rotated to start at `outer_start`. The outer walk
+/// passes the pinch vertex twice, once on each side of the cut-open chart;
+/// the hole belongs at the `u = 2π` visit (or the `u = 0` one when
+/// `mirrored`).
+///
+/// The hole's corners, `(du, v)` from the seam: `(0, 0)`, `(∓0.4, 1.5)`,
+/// `(∓0.1, 3)`. Its edges are degree-one splines through 33 points on the
+/// wall, so they lie on the carrier.
+///
+/// # Panics
+///
+/// Panics if construction fails (it does not for these inputs).
+#[must_use]
+pub fn make_seam_pinched_cylinder_face(
+    topo: &mut Topology,
+    outer_start: usize,
+    mirrored: bool,
+) -> SeamPinchedCylinder {
+    use remus_math::curves::Circle3D;
+    use remus_math::nurbs::curve::NurbsCurve;
+    use remus_math::surfaces::CylindricalSurface;
+
+    let height = 4.0;
+    let axis = Vec3::new(0.0, 0.0, 1.0);
+    let circle_at = |z: f64| {
+        Circle3D::new_with_ref(
+            Point3::new(0.0, 0.0, z),
+            axis,
+            1.0,
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap()
+    };
+    let point = SeamPinchedCylinder::point;
+    let corners: [(f64, f64); 3] = if mirrored {
+        [(0.0, 0.0), (0.1, 3.0), (0.4, 1.5)]
+    } else {
+        [(0.0, 0.0), (-0.4, 1.5), (-0.1, 3.0)]
+    };
+
+    let bottom_v = topo.add_vertex(Vertex::new(point(0.0, 0.0), TOL));
+    let top_v = topo.add_vertex(Vertex::new(point(0.0, height), TOL));
+    let mut bottom = Edge::new(bottom_v, bottom_v, EdgeCurve::Circle(circle_at(0.0)));
+    bottom.set_trim(Some((0.0, std::f64::consts::TAU)));
+    let bottom = topo.add_edge(bottom);
+    let mut top = Edge::new(top_v, top_v, EdgeCurve::Circle(circle_at(height)));
+    top.set_trim(Some((0.0, std::f64::consts::TAU)));
+    let top = topo.add_edge(top);
+    let seam = topo.add_edge(Edge::new(bottom_v, top_v, EdgeCurve::Line));
+
+    let p = topo.add_vertex(Vertex::new(point(corners[1].0, corners[1].1), TOL));
+    let q = topo.add_vertex(Vertex::new(point(corners[2].0, corners[2].1), TOL));
+    let mut chord = |from: (f64, f64), to: (f64, f64), start: VertexId, end: VertexId| {
+        let n = 33_u32;
+        let span = f64::from(n - 1);
+        let points: Vec<Point3> = (0..n)
+            .map(|i| {
+                let t = f64::from(i) / span;
+                point(
+                    (to.0 - from.0).mul_add(t, from.0),
+                    (to.1 - from.1).mul_add(t, from.1),
+                )
+            })
+            .collect();
+        let mut knots = vec![0.0];
+        knots.extend((0..n).map(|i| f64::from(i) / span));
+        knots.push(1.0);
+        let weights = vec![1.0; points.len()];
+        let curve = NurbsCurve::new(1, knots, points, weights).unwrap();
+        let mut edge = Edge::new(start, end, EdgeCurve::NurbsCurve(curve));
+        edge.set_trim(Some((0.0, 1.0)));
+        topo.add_edge(edge)
+    };
+    let hole_edges = [
+        chord(corners[0], corners[1], bottom_v, p),
+        chord(corners[1], corners[2], p, q),
+        chord(corners[2], corners[0], q, bottom_v),
+    ];
+
+    let mut outer_edges = vec![
+        OrientedEdge::new(bottom, true),
+        OrientedEdge::new(seam, true),
+        OrientedEdge::new(top, false),
+        OrientedEdge::new(seam, false),
+    ];
+    outer_edges.rotate_left(outer_start % 4);
+    let outer = topo.add_wire(Wire::new(outer_edges.clone(), true).unwrap());
+    let hole = topo.add_wire(
+        Wire::new(
+            hole_edges
+                .iter()
+                .map(|&e| OrientedEdge::new(e, true))
+                .collect(),
+            true,
+        )
+        .unwrap(),
+    );
+    let surface = FaceSurface::Cylinder(
+        CylindricalSurface::with_ref_dir(
+            Point3::new(0.0, 0.0, 0.0),
+            axis,
+            1.0,
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap(),
+    );
+    let face = topo.add_face(Face::new(outer, vec![hole], surface));
+    SeamPinchedCylinder {
+        face,
+        hole_edges,
+        outer_edges,
+        mirrored,
+    }
+}

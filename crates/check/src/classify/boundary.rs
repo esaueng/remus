@@ -3120,6 +3120,9 @@ mod sphere_review_tests;
 mod sphere_recheck_tests;
 
 #[cfg(test)]
+mod pinched_seam_tests;
+
+#[cfg(test)]
 mod uv_loop_center_tests {
     #![allow(clippy::unwrap_used)]
 

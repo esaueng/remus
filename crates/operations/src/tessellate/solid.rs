@@ -2819,6 +2819,16 @@ pub(super) fn tessellate_face_with_shared_edges(
                     merged,
                     point_to_global,
                 )?;
+                // A holed wall both meshers left empty would leave an open
+                // display mesh behind a successful return; refuse it instead.
+                if merged.indices.len() == idx_save && !face_data.inner_wires().is_empty() {
+                    return Err(crate::OperationsError::InvalidInput {
+                        reason: format!(
+                            "{} face with inner wires meshed to no triangles",
+                            face_data.surface().type_tag()
+                        ),
+                    });
+                }
             }
         }
     } else {

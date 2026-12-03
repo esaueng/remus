@@ -54,9 +54,15 @@ pub struct ChartWalks {
 ///
 /// Each splice inserts the touching cycle, rotated to start at the shared
 /// vertex, before the outer edge that starts there, so the walk stays a
-/// head-to-tail chain of the stored oriented edges. Only stored wire edges
-/// are scanned; nothing is sampled. With `splice` set and no inner cycle
-/// touching the outer walk, the result equals the stored wires.
+/// head-to-tail chain of the stored oriented edges. When the outer walk
+/// passes the shared vertex more than once (a vertex on a doubled seam,
+/// once on each side of the cut-open chart), the cycle goes into the visit
+/// whose corner holds it: the one whose material sector, read from the edge
+/// tangents in the surface's tangent plane, contains the directions the
+/// cycle leaves and enters the vertex by (see [`choose_visit`]). The choice
+/// does not depend on where the stored outer wire starts. With `splice` set
+/// and no inner cycle touching the outer walk, the result equals the stored
+/// wires.
 ///
 /// # Errors
 ///
@@ -76,7 +82,7 @@ pub fn chart_walks(
     if splice {
         // Each pass removes one hole, so the loop is bounded by the hole
         // count.
-        while let Some((hole_index, outer_at, hole_at)) = touching(topo, &outer, &holes)? {
+        while let Some((hole_index, outer_at, hole_at)) = touching(topo, face, &outer, &holes)? {
             let mut cycle = holes.remove(hole_index);
             cycle.rotate_left(hole_at);
             outer.splice(outer_at..outer_at, cycle);
@@ -93,21 +99,199 @@ pub fn chart_walks(
 /// The first hole (in face order) with an edge starting at a vertex where an
 /// outer edge starts: `(hole, outer edge index, hole edge index)`. The hole
 /// rotated to that edge is a closed walk from the vertex the preceding outer
-/// edge ends at, so it can be inserted before that outer edge.
+/// edge ends at, so it can be inserted before that outer edge. Where the
+/// outer walk starts at that vertex more than once, [`choose_visit`] picks
+/// the visit.
 fn touching(
     topo: &Topology,
+    face: &Face,
     outer: &[OrientedEdge],
     holes: &[Vec<OrientedEdge>],
 ) -> Result<Option<(usize, usize, usize)>, TopologyError> {
     let outer_starts = starts(topo, outer)?;
     for (hole_index, hole) in holes.iter().enumerate() {
         for (hole_at, vertex) in starts(topo, hole)?.into_iter().enumerate() {
-            if let Some(outer_at) = outer_starts.iter().position(|&start| start == vertex) {
-                return Ok(Some((hole_index, outer_at, hole_at)));
+            let visits: Vec<usize> = outer_starts
+                .iter()
+                .enumerate()
+                .filter(|&(_, &start)| start == vertex)
+                .map(|(at, _)| at)
+                .collect();
+            match visits.as_slice() {
+                [] => {}
+                [only] => return Ok(Some((hole_index, *only, hole_at))),
+                _ => {
+                    let outer_at = choose_visit(topo, face, outer, &visits, hole, hole_at)?;
+                    return Ok(Some((hole_index, outer_at, hole_at)));
+                }
             }
         }
     }
     Ok(None)
+}
+
+/// Angles closer than this (radians) count as the same direction.
+const ANGLE_EPS: f64 = 1e-9;
+
+/// Of the outer walk's `visits` to the vertex where `hole[hole_at]` starts,
+/// the one whose corner holds the hole.
+///
+/// Each visit is a corner of the boundary: the outer edge leaving the vertex
+/// and the one arriving there. Every direction is read as an angle in the
+/// surface's parameter chart at the vertex (the edge tangent solved against
+/// `∂S/∂u`, `∂S/∂v`; a linear map keeps the rays' cyclic order, so no
+/// period wraps in). The material sector of a corner is swept from the
+/// leaving ray to the reversed arriving ray in the boundary's sense. That
+/// sense is read from the visits themselves: the material sectors at one
+/// vertex are disjoint, so their sum is at most a full turn, while the
+/// complementary sweeps sum to more (two visits of a doubled seam give a
+/// quarter turn each one way and three quarters the other). The visit whose
+/// sector holds the directions the hole leaves and enters the vertex by
+/// wins. A ray on a sector's edge counts for neither visit, and when no
+/// visit is preferred (or a tangent cannot be read) the visit whose leaving
+/// edge has the smallest `(edge index, forward)` key wins, a choice that does
+/// not depend on where the outer walk starts either.
+fn choose_visit(
+    topo: &Topology,
+    face: &Face,
+    outer: &[OrientedEdge],
+    visits: &[usize],
+    hole: &[OrientedEdge],
+    hole_at: usize,
+) -> Result<usize, TopologyError> {
+    let key = |at: usize| (outer[at].edge().index(), outer[at].is_forward());
+    let fallback = visits.iter().copied().min_by_key(|&at| key(at));
+    let Some(fallback) = fallback else {
+        return Ok(0);
+    };
+    let vertex = topo.vertex(hole[hole_at].oriented_start(topo.edge(hole[hole_at].edge())?))?;
+    let Some(chart) = ChartFrame::at(face, vertex.point()) else {
+        return Ok(fallback);
+    };
+    let n = outer.len();
+    let mut corners = Vec::with_capacity(visits.len());
+    for &at in visits {
+        let leaving = chart.ray(topo, outer[at], true)?;
+        let arriving = chart.ray(topo, outer[(at + n - 1) % n], false)?;
+        let (Some(leaving), Some(arriving)) = (leaving, arriving) else {
+            return Ok(fallback);
+        };
+        corners.push((at, leaving, arriving));
+    }
+    let total = |sense: f64| -> f64 {
+        corners
+            .iter()
+            .map(|&(_, leaving, arriving)| sector(leaving, arriving, sense))
+            .sum()
+    };
+    let (ccw, cw) = (total(1.0), total(-1.0));
+    let sense = if cw < ccw - ANGLE_EPS { -1.0 } else { 1.0 };
+    let m = hole.len();
+    let hole_rays = [
+        chart.ray(topo, hole[hole_at], true)?,
+        chart.ray(topo, hole[(hole_at + m - 1) % m], false)?,
+    ];
+    let score = |leaving: f64, arriving: f64| -> i32 {
+        let width = sector(leaving, arriving, sense);
+        hole_rays
+            .iter()
+            .flatten()
+            .map(|&ray| {
+                let offset = sweep(leaving, ray, sense);
+                if offset > ANGLE_EPS && offset < width - ANGLE_EPS {
+                    1
+                } else if offset > width + ANGLE_EPS && offset < std::f64::consts::TAU - ANGLE_EPS {
+                    -2
+                } else {
+                    0
+                }
+            })
+            .sum()
+    };
+    Ok(corners
+        .iter()
+        .max_by_key(|&&(at, leaving, arriving)| {
+            (score(leaving, arriving), std::cmp::Reverse(key(at)))
+        })
+        .map_or(fallback, |&(at, _, _)| at))
+}
+
+/// The angle swept from `from` to `to` in `sense` (+1 counterclockwise in
+/// the chart, −1 clockwise), in `[0, 2π)`.
+fn sweep(from: f64, to: f64, sense: f64) -> f64 {
+    (sense * (to - from)).rem_euclid(std::f64::consts::TAU)
+}
+
+/// The material sector of a corner, swept from its leaving ray to its
+/// reversed arriving ray: a corner whose two rays coincide (the tip of a
+/// slit) holds everything around it.
+fn sector(leaving: f64, arriving: f64, sense: f64) -> f64 {
+    let width = sweep(leaving, arriving, sense);
+    if width <= ANGLE_EPS || width >= std::f64::consts::TAU - ANGLE_EPS {
+        std::f64::consts::TAU
+    } else {
+        width
+    }
+}
+
+/// The surface's first derivatives at one point, for reading edge tangents
+/// as chart directions.
+struct ChartFrame {
+    du: remus_math::vec::Vec3,
+    dv: remus_math::vec::Vec3,
+}
+
+impl ChartFrame {
+    fn at(face: &Face, point: remus_math::vec::Point3) -> Option<Self> {
+        let surface = face.surface();
+        let (u, v) = surface.project_point(point)?;
+        let du = surface.partial_u(u, v)?;
+        let dv = surface.partial_v(u, v)?;
+        let normal = du.cross(dv);
+        (normal.length() > 1e-12 * du.length() * dv.length()).then_some(Self { du, dv })
+    }
+
+    /// The chart angle of the direction `oriented` leaves its start by
+    /// (`leaving`), or leaves its end by walking back along it.
+    fn ray(
+        &self,
+        topo: &Topology,
+        oriented: OrientedEdge,
+        leaving: bool,
+    ) -> Result<Option<f64>, TopologyError> {
+        let edge = topo.edge(oriented.edge())?;
+        let start = topo.vertex(edge.start())?.point();
+        let end = topo.vertex(edge.end())?.point();
+        // An edge without parameter authority gives no ray; the caller then
+        // keeps its start-independent tie-break.
+        let Ok((t0, t1)) = edge.strict_domain() else {
+            return Ok(None);
+        };
+        // The edge's own direction at the oriented start or end, then
+        // pointed away from the vertex.
+        let at_start_of_edge = leaving == oriented.is_forward();
+        let t = if at_start_of_edge { t0 } else { t1 };
+        let tangent = edge.curve().tangent_with_endpoints(t, start, end);
+        let away = if at_start_of_edge { tangent } else { -tangent };
+        let (guu, guv, gvv) = (
+            self.du.dot(self.du),
+            self.du.dot(self.dv),
+            self.dv.dot(self.dv),
+        );
+        let det = guu.mul_add(gvv, -(guv * guv));
+        if !(det.is_finite() && det > 0.0) {
+            return Ok(None);
+        }
+        let (bu, bv) = (self.du.dot(away), self.dv.dot(away));
+        let a = gvv.mul_add(bu, -(guv * bv)) / det;
+        let b = guu.mul_add(bv, -(guv * bu)) / det;
+        let in_plane = self.du * a + self.dv * b;
+        let length = away.length();
+        if !(length.is_finite() && length > 0.0) || in_plane.length() <= 1e-6 * length {
+            return Ok(None);
+        }
+        Ok(Some(b.atan2(a)))
+    }
 }
 
 fn starts(topo: &Topology, wire: &[OrientedEdge]) -> Result<Vec<VertexId>, TopologyError> {
@@ -245,5 +429,106 @@ mod tests {
         walk.iter()
             .map(|o| (o.edge().index(), o.is_forward()))
             .collect()
+    }
+
+    /// A hole pinched to a doubled cylinder seam goes into the visit of the
+    /// seam vertex on its own side of the cut-open chart, whichever edge the
+    /// stored outer wire starts from: the walk is the same cycle for every
+    /// start, and the hole sits between the bottom circle and the seam going
+    /// up (the `u = 2π` corner), or between the seam coming down and the
+    /// bottom circle (the `u = 0` corner) when mirrored.
+    #[cfg(feature = "test-utils")]
+    #[test]
+    fn pinched_hole_takes_its_own_side_of_a_doubled_seam() {
+        use crate::test_utils::{SeamPinchedCylinder, make_seam_pinched_cylinder_face};
+
+        for mirrored in [false, true] {
+            let mut cycles: Vec<Vec<(usize, bool)>> = Vec::new();
+            for outer_start in 0..4 {
+                let mut topo = Topology::new();
+                let fixture = make_seam_pinched_cylinder_face(&mut topo, outer_start, mirrored);
+                let face = topo.face(fixture.face).unwrap();
+                // The fixture's `(du, v)` is the carrier's own chart.
+                for (u, v) in [(0.3, 1.0), (5.9, 2.5)] {
+                    let on = face.surface().evaluate(u, v).unwrap();
+                    assert!((on - SeamPinchedCylinder::point(u, v)).length() < 1e-12);
+                }
+                let walks = chart_walks(&topo, face, true).unwrap();
+                assert!(walks.spliced && walks.holes.is_empty());
+                assert_eq!(walks.outer.len(), 7);
+                assert_chained(&topo, &walks.outer);
+
+                let n = walks.outer.len();
+                let first = walks
+                    .outer
+                    .iter()
+                    .position(|o| o.edge() == fixture.hole_edges[0])
+                    .unwrap();
+                let before = walks.outer[(first + n - 1) % n];
+                let after = walks.outer[(first + 3) % n];
+                let canonical = |o: &OrientedEdge| {
+                    fixture
+                        .outer_edges
+                        .iter()
+                        .find(|stored| {
+                            stored.edge() == o.edge() && stored.is_forward() == o.is_forward()
+                        })
+                        .copied()
+                        .unwrap()
+                };
+                let (before, after) = (canonical(&before), canonical(&after));
+                let bottom = |o: OrientedEdge| matches!(topo.edge(o.edge()).unwrap().curve(), EdgeCurve::Circle(c) if c.center().z().abs() < 1e-12);
+                let seam = |o: OrientedEdge| {
+                    matches!(topo.edge(o.edge()).unwrap().curve(), EdgeCurve::Line)
+                };
+                if mirrored {
+                    assert!(
+                        seam(before) && !before.is_forward(),
+                        "start {outer_start}: after the seam down"
+                    );
+                    assert!(
+                        bottom(after) && after.is_forward(),
+                        "start {outer_start}: before the bottom"
+                    );
+                } else {
+                    assert!(
+                        bottom(before) && before.is_forward(),
+                        "start {outer_start}: after the bottom"
+                    );
+                    assert!(
+                        seam(after) && after.is_forward(),
+                        "start {outer_start}: before the seam up"
+                    );
+                }
+
+                // The cycle read from the hole's first edge, by edge role.
+                let role = |o: &OrientedEdge| -> (usize, bool) {
+                    let index = fixture
+                        .hole_edges
+                        .iter()
+                        .position(|&e| e == o.edge())
+                        .unwrap_or_else(|| {
+                            10 + fixture
+                                .outer_edges
+                                .iter()
+                                .position(|s| {
+                                    s.edge() == o.edge() && s.is_forward() == o.is_forward()
+                                })
+                                .map(|i| (i + outer_start) % 4)
+                                .unwrap()
+                        });
+                    (index, o.is_forward())
+                };
+                cycles.push(
+                    (0..n)
+                        .map(|k| role(&walks.outer[(first + k) % n]))
+                        .collect(),
+                );
+            }
+            assert!(
+                cycles.windows(2).all(|pair| pair[0] == pair[1]),
+                "mirrored {mirrored}: {cycles:?}"
+            );
+        }
     }
 }

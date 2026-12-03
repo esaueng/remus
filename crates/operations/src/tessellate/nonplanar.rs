@@ -3300,11 +3300,15 @@ pub(super) fn tessellate_nonplanar_cdt(
     // back from the last sample to the first, read in the unwrapped chart,
     // must be one boundary step, not a period. A spliced boundary that still
     // winds a period bounds no cut-open chart region; refuse it as an
-    // unspliced winding hole is refused below.
+    // unspliced winding hole is refused below. Only the periodic coordinates
+    // are read: the angle u on both spliced carriers, and the tube angle v on
+    // a torus. A cylinder's v is an axial length, and a long axial edge that
+    // happens to end the walk is one step of any size.
     if chart_wires.spliced
         && let (Some(first), Some(last)) = (boundary_uv.first(), boundary_uv.last())
         && ((first.0 - last.0).abs() > std::f64::consts::PI
-            || (first.1 - last.1).abs() > std::f64::consts::PI)
+            || (matches!(face_data.surface(), FaceSurface::Torus(_))
+                && (first.1 - last.1).abs() > std::f64::consts::PI))
     {
         return Err(crate::OperationsError::InvalidInput {
             reason: format!(
