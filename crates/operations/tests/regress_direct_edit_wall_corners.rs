@@ -346,9 +346,12 @@ fn shrinking_a_boss_short_of_its_absorbed_block_corner_is_exact() {
 
 /// The boss stands inside the block near a corner it does not reach: it
 /// pokes out through `x = 64` and through `y = 0` as two separate bumps, the
-/// corner `(64, 0)` 4.85 from its axis. Growing past the corner swallows it.
+/// corner `(64, 0)` 4.85 from its axis. Growing past the corner swallows it:
+/// the sweep's clearance check refuses (the corner is a source edge outside
+/// the old wall), and the plain resize's boolean rung builds the block fused
+/// with the new boss.
 #[test]
-fn growing_a_boss_over_a_block_corner_between_its_bumps_refuses() {
+fn growing_a_boss_over_a_block_corner_between_its_bumps_is_exact() {
     let part = Part {
         center: [60.0, 2.75],
         radius: 4.5,
@@ -362,18 +365,21 @@ fn growing_a_boss_over_a_block_corner_between_its_bumps_refuses() {
         .into_iter()
         .filter(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cylinder(_)))
         .collect();
-    for wall in walls {
-        for radius in [corner + 0.05, 6.0] {
-            assert_refuses_unchanged(
-                &mut topo,
-                solid,
-                |topo| resize_cylindrical_face(topo, solid, wall, radius),
-                // The corner is a source edge outside the old wall, so the
-                // sweep's clearance check already refuses it.
-                RefusalKind::Unproven,
-                &format!("r4.5 -> r{radius}"),
-            );
-        }
+    assert_eq!(walls.len(), 1);
+    for radius in [corner + 0.05, 6.0] {
+        let context = format!("r4.5 -> r{radius}");
+        let before = fingerprint(&topo, solid);
+        let resized = resize_cylindrical_face(&mut topo, solid, walls[0], radius)
+            .unwrap_or_else(|error| panic!("{context} refused: {error}"));
+        assert_eq!(fingerprint(&topo, solid), before, "{context}: source");
+        // Block material at the swallowed corner, and on the axis.
+        assert_exact(
+            &topo,
+            resized,
+            part.with_radius(radius),
+            &[[63.9, 0.1, 10.0], [60.0, 2.75, 10.0]],
+            &context,
+        );
     }
 }
 

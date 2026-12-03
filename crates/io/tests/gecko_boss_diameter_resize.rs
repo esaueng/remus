@@ -338,30 +338,78 @@ fn gecko_boss_resizes_inward_from_the_source() {
 }
 
 #[test]
-fn gecko_boss_oversized_or_invalid_diameter_refuses_without_mutation() {
-    // r >= 18 meets the block's back face y = 18 and leaves the x = 0 face.
-    for (radius, topology_change) in [
-        (18.0, true),
-        (20.0, true),
-        (40.0, true),
-        (0.0, false),
-        (-3.0, false),
-    ] {
+fn gecko_boss_invalid_diameter_refuses_without_mutation() {
+    for radius in [0.0, -3.0] {
         let (mut topo, source) = gecko();
         let face = wall(&topo, source);
         let before = serialize_solid(&topo, source).unwrap();
         let slots = topo.allocated_slot_count();
         let error = resize_cylindrical_face(&mut topo, source, face, radius).unwrap_err();
-        if topology_change {
-            assert!(is_topology_change(&error), "r={radius}: {error:?}");
-        } else {
-            assert!(
-                matches!(error, OperationsError::InvalidInput { .. }),
-                "{error:?}"
-            );
-        }
+        assert!(
+            matches!(error, OperationsError::InvalidInput { .. }),
+            "{error:?}"
+        );
         assert_eq!(slots, topo.allocated_slot_count());
         assert_eq!(before, serialize_solid(&topo, source).unwrap());
+    }
+}
+
+/// `∫ √(r² − u²) du` from 0 to `u`, for `|u| ≤ r`.
+fn half_chord_integral(r: f64, u: f64) -> f64 {
+    let u = u.clamp(-r, r);
+    0.5 * u.mul_add((r * r - u * u).max(0.0).sqrt(), r * r * (u / r).asin())
+}
+
+/// Exact volume of the box `[0, w] × [0, d] × [0, top]` fused with the
+/// cylinder of radius `r` about the vertical line through `(cx, 0)`, over
+/// `z` in `[0, height]` with `height ≥ top`. The disc's part inside the
+/// rectangle is `∫ min(d, √(r² − (x − cx)²)) dx` over `x` in `[0, w]`.
+fn box_cylinder_union_volume(w: f64, d: f64, top: f64, cx: f64, r: f64, height: f64) -> f64 {
+    let (lo, hi) = ((-cx).max(-r), (w - cx).min(r));
+    let flat = if r > d { (r * r - d * d).sqrt() } else { 0.0 };
+    // Where `|u| ≤ flat` the chord reaches past `y = d`.
+    let (f0, f1) = (lo.max(-flat), hi.min(flat));
+    let capped = (f1 - f0).max(0.0) * d;
+    let arc = |a: f64, b: f64| {
+        if b > a {
+            half_chord_integral(r, b) - half_chord_integral(r, a)
+        } else {
+            0.0
+        }
+    };
+    let overlap = capped + arc(lo, hi.min(-flat)) + arc(lo.max(flat), hi);
+    (w * d).mul_add(top, PI * r * r * height) - overlap * top
+}
+
+/// Past `r = 18` the boss reaches the block's back face `y = 18` and leaves
+/// its `x = 0` face; at `r = 40` it swallows the whole block. The topology
+/// changes, and the resize builds the block fused with the new boss: its
+/// closed-form volume, a valid solid, material inside the new radius, and
+/// the source untouched.
+#[test]
+fn gecko_boss_past_the_block_faces_builds_the_fused_body() {
+    for radius in [18.0, 20.0, 40.0] {
+        let (mut topo, source) = gecko();
+        let face = wall(&topo, source);
+        let before = serialize_solid(&topo, source).unwrap();
+        let result = resize_cylindrical_face(&mut topo, source, face, radius)
+            .unwrap_or_else(|error| panic!("r={radius}: {error:?}"));
+        assert_eq!(before, serialize_solid(&topo, source).unwrap());
+        let report = validate_solid(&topo, result).unwrap();
+        assert_eq!(report.error_count(), 0, "r={radius}: {report:?}");
+        let volume = measure::solid_volume(&topo, result, 1e-3).unwrap();
+        let exact = box_cylinder_union_volume(30.0, 18.0, 24.0, 0.0, radius, 36.0);
+        assert!(
+            ((volume - exact) / exact).abs() < 1e-9,
+            "r={radius}: volume {volume}, closed form {exact}"
+        );
+        for angle in GECKO_EXPOSED {
+            let (sin, cos) = angle.sin_cos();
+            let at = |rho: f64, z: f64| Point3::new(rho * cos, rho * sin, z);
+            let class = |p| classify_point(&topo, result, p, &ClassifyOptions::default()).unwrap();
+            assert_eq!(class(at(radius - 0.05, 12.0)), PointClassification::Inside);
+            assert_eq!(class(at(radius + 0.05, 30.0)), PointClassification::Outside);
+        }
     }
 }
 
@@ -426,17 +474,17 @@ fn synthetic_half_turn_boss_resizes_exactly_both_ways() {
 
 #[test]
 fn synthetic_half_turn_boss_refuses_reaching_the_block_ends() {
-    // The front faces' far edges sit 20 from the axis.
-    for radius in [20.0, 22.0] {
-        let (mut topo, source) = half_boss(5.0);
-        let face = wall(&topo, source);
-        let before = serialize_solid(&topo, source).unwrap();
-        let slots = topo.allocated_slot_count();
-        let error = resize_cylindrical_face(&mut topo, source, face, radius).unwrap_err();
-        assert!(is_topology_change(&error), "r={radius}: {error:?}");
-        assert_eq!(slots, topo.allocated_slot_count());
-        assert_eq!(before, serialize_solid(&topo, source).unwrap());
-    }
+    // The front faces' far edges sit 20 from the axis: a wall reaching them
+    // exactly still refuses.
+    let radius = 20.0;
+    let (mut topo, source) = half_boss(5.0);
+    let face = wall(&topo, source);
+    let before = serialize_solid(&topo, source).unwrap();
+    let slots = topo.allocated_slot_count();
+    let error = resize_cylindrical_face(&mut topo, source, face, radius).unwrap_err();
+    assert!(is_topology_change(&error), "r={radius}: {error:?}");
+    assert_eq!(slots, topo.allocated_slot_count());
+    assert_eq!(before, serialize_solid(&topo, source).unwrap());
 }
 
 #[test]
@@ -460,5 +508,36 @@ fn gecko_boss_journaled_resize_uses_the_exact_footprint() {
         36.0,
         gecko_volume(7.3),
         &GECKO_EXPOSED,
+    );
+}
+
+/// Past the block ends (20 from the axis) the half-turn boss swallows the
+/// block's front corners; the resize builds the block fused with the new
+/// boss, at its closed-form volume, valid, with the source untouched.
+#[test]
+fn synthetic_half_turn_boss_past_the_block_ends_builds_the_fused_body() {
+    let radius = 22.0;
+    let (mut topo, source) = half_boss(5.0);
+    let face = wall(&topo, source);
+    let before = serialize_solid(&topo, source).unwrap();
+    let result = resize_cylindrical_face(&mut topo, source, face, radius)
+        .unwrap_or_else(|error| panic!("r={radius}: {error:?}"));
+    assert_eq!(before, serialize_solid(&topo, source).unwrap());
+    let report = validate_solid(&topo, result).unwrap();
+    assert_eq!(report.error_count(), 0, "{report:?}");
+    let volume = measure::solid_volume(&topo, result, 1e-3).unwrap();
+    let exact = box_cylinder_union_volume(40.0, 25.0, 20.0, 20.0, radius, 32.0);
+    assert!(
+        ((volume - exact) / exact).abs() < 1e-9,
+        "volume {volume}, closed form {exact}"
+    );
+    let class = |p| classify_point(&topo, result, p, &ClassifyOptions::default()).unwrap();
+    assert_eq!(
+        class(Point3::new(20.0, -21.9, 10.0)),
+        PointClassification::Inside
+    );
+    assert_eq!(
+        class(Point3::new(20.0, -22.1, 10.0)),
+        PointClassification::Outside
     );
 }

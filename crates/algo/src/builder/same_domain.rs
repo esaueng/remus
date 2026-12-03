@@ -617,13 +617,18 @@ pub fn detect_same_domain_with_shells(
                 // as within-rank duplicates against the matching-rank repr.
                 //
                 // A member kept only because it is proven apart from the
-                // representative must be proven apart from every other kept
-                // member of its rank too (two copies of one tile, neither the
-                // representative, are each apart from it); one that is not is
-                // dropped as the representative's duplicate, as before. The
-                // members kept on the historic rule (not residue against the
-                // representative) are settled first, so the outcome does not
-                // depend on member order.
+                // representative must also coincide with the OTHER rank's
+                // representative itself (the one face pulling the group
+                // together, which it is then paired with), and be proven apart
+                // from every other kept member of its rank (two copies of one
+                // tile, neither the representative, are each apart from it).
+                // One that fails either is dropped as the representative's
+                // duplicate, as before: a member grouped only transitively
+                // has no pair to select it, and kept alone it would be
+                // classified as a lone face lying on the other operand's
+                // boundary. The members kept on the historic rule (not
+                // residue against the representative) are settled first, so
+                // the outcome does not depend on member order.
                 let rank_rep = |idx: usize| {
                     if sub_faces[idx].rank == Rank::A {
                         idx_a
@@ -641,8 +646,14 @@ pub fn detect_same_domain_with_shells(
                         continue;
                     }
                     let rep = rank_rep(idx);
+                    let partner = if sub_faces[idx].rank == Rank::A {
+                        idx_b
+                    } else {
+                        idx_a
+                    };
                     let keep = !is_residue(idx, rep)
-                        || (!same_rank_copy(idx, rep)
+                        || (pair_data.contains_key(&(idx.min(partner), idx.max(partner)))
+                            && !same_rank_copy(idx, rep)
                             && kept.iter().all(|&other| {
                                 other == idx
                                     || other == rep

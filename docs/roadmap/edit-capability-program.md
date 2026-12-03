@@ -1061,8 +1061,10 @@ the boss, lies on both. Four things went wrong on that plane, each fixed in
   transitive, so the one cutter cap coincident with both pinched faces put
   them in one group, and the second was dropped as a within-rank copy of
   the first, leaving its region of the result open. A same-rank planar
-  member is now kept only when it is proven apart from the representative
-  and from every other kept member of its rank: exact line and arc loops, a
+  member is now kept only when it coincides with the other rank's
+  representative itself (the face pulling the group together, which it is
+  paired with) and is proven apart from its own rank's representative and
+  from every other kept member of its rank: exact line and arc loops, a
   witness point of each clear of every loop and inside its own material but
   outside the other face, and outlines that share no more than a tolerance
   band, read on polygons that contain each face (arcs circumscribed where
@@ -1098,7 +1100,15 @@ the boss, lies on both. Four things went wrong on that plane, each fixed in
 Separately, the face splitter's chart rescue no longer reads sections that
 lie along the face's own boundary edges: they coincide with an edge over
 its whole length, so the certificate bisected them until it ran out of
-spans (seed 638 spent about 740 ms there).
+spans (seed 638 spent about 740 ms there). This is not only a latency
+change: where the certificate ran out of spans the rescue failed, and with
+those sections left out it now partitions the face. Seed 638's strip
+needs it, and three resizes that used to refuse now build through the
+plain resize's boolean rung: the Gentle-Gecko boss grown to r18, r20 and
+r40 past the block's faces, the half-turn boss grown to r22 past the block
+ends, and a boss grown over a block corner between its two bumps. Each
+matches the closed-form volume of the block fused with the new boss, and
+their tests now assert that instead of the refusal.
 
 A review of the first cut (Sol 6.2, high) found four places where these
 shortcuts were taken without proof: holed copies both kept, a mixed circle
