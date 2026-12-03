@@ -3093,6 +3093,87 @@ const MAX_FACE_BOUND_SAMPLES: usize = 32_768;
 const MAX_FACE_BOUND_EDGE_SAMPLES: usize = 8_192;
 const MAX_FACE_BOUND_CONTAINMENT_WORK: usize = 8_000_000;
 
+/// One endpoint's coarse seeds on an untrimmed NURBS carrier, each refined
+/// at most once.
+///
+/// [`StepBuilder::projected_nurbs_domain`] asks two questions of the same
+/// seeds: the exact-anchor scan refines every seed, and the uniqueness sweep
+/// refines the seeds outside the found foot's neighbourhood. Both use the
+/// kernel's Newton refinement with the same carrier, endpoint, domain and
+/// tolerance, which is a pure function of the seed, so a refinement is
+/// computed on first use and reused. The sweep also samples a knot shared
+/// by two adjacent spans twice, and a seed with the same bits as an earlier
+/// one reuses that seed's refinement. Results are exactly those of refining
+/// every seed in each scan; only the repeated work is gone.
+struct UntrimmedRecoverySeeds<'c> {
+    curve: &'c remus_math::nurbs::NurbsCurve,
+    endpoint: Point3,
+    tolerance: f64,
+    domain: (f64, f64),
+    seeds: Vec<f64>,
+    /// Index of the first seed with the same bits, per seed.
+    first_equal: Vec<usize>,
+    /// `(refined parameter, distance from the endpoint to the carrier
+    /// evaluated there)` per first-of-its-bits seed, filled on first use.
+    refined: Vec<Option<(f64, f64)>>,
+}
+
+impl<'c> UntrimmedRecoverySeeds<'c> {
+    fn new(
+        curve: &'c remus_math::nurbs::NurbsCurve,
+        endpoint: Point3,
+        tolerance: f64,
+        seeds: Vec<f64>,
+    ) -> Self {
+        let mut first_by_bits = HashMap::with_capacity(seeds.len());
+        let first_equal = seeds
+            .iter()
+            .enumerate()
+            .map(|(index, seed)| *first_by_bits.entry(seed.to_bits()).or_insert(index))
+            .collect();
+        let refined = vec![None; seeds.len()];
+        Self {
+            curve,
+            endpoint,
+            tolerance,
+            domain: curve.domain(),
+            seeds,
+            first_equal,
+            refined,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.seeds.len()
+    }
+
+    fn seed(&self, index: usize) -> f64 {
+        self.seeds[index]
+    }
+
+    /// The Newton refinement of seed `index` and the endpoint's distance to
+    /// the carrier there.
+    fn refined(&mut self, index: usize) -> (f64, f64) {
+        let index = self.first_equal[index];
+        if let Some(cached) = self.refined[index] {
+            return cached;
+        }
+        #[cfg(test)]
+        projected_recovery_tests::record_untrimmed_refinement();
+        let (refined, _) = remus_math::nurbs::curve_newton_refine_public(
+            self.curve,
+            self.endpoint,
+            self.seeds[index],
+            self.domain.0,
+            self.domain.1,
+            self.tolerance,
+        );
+        let distance = (self.curve.evaluate(refined) - self.endpoint).length();
+        self.refined[index] = Some((refined, distance));
+        (refined, distance)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct FaceBoundCandidate {
     bound_ref: u64,
@@ -7637,14 +7718,19 @@ impl<'a> StepBuilder<'a> {
                     ),
                 });
             }
+            // The exact-anchor scan and the uniqueness sweep below walk the
+            // same coarse seeds (one sweep of the carrier against this
+            // endpoint) and refine each with identical arguments, so every
+            // seed is swept once and refined at most once.
+            let mut seeds = Self::untrimmed_recovery_seeds(curve, limits, point, tolerance_cap)?;
             // Exact vertices keep the parameter the file's own coordinates
             // name: when the vertex reproduces the carrier to roundoff
             // scale, the closest foot IS the exact parameter, and returning
             // the projector's foot would trade it for a conditioning-shifted
             // neighbour. The uniqueness sweep below still runs, anchored on
             // the exact parameter.
-            let anchor = Self::exact_carrier_parameter(curve, point, tolerance_cap)
-                .unwrap_or(projected.parameter);
+            let anchor =
+                Self::exact_carrier_parameter_seeded(&mut seeds).unwrap_or(projected.parameter);
             // Uniqueness: re-sweep the carrier's knot spans for a second
             // stationary point within the endpoint's own tolerance band. A
             // bitangent or looping carrier approaches the vertex twice, and
@@ -7661,19 +7747,20 @@ impl<'a> StepBuilder<'a> {
                 * UNTRIMMED_RECOVERY_FOOT_SEPARATION_FRACTION)
                 .max(separation)
                 .max(domain_start.abs().max(domain_end.abs()).max(1.0) * f64::EPSILON);
-            for seed in Self::untrimmed_recovery_seeds(curve, limits, point, anchor, keep_out)? {
-                let (refined, _) = remus_math::nurbs::curve_newton_refine_public(
-                    curve,
-                    point,
-                    seed,
-                    domain_start,
-                    domain_end,
-                    tolerance_cap,
-                );
+            // Only seeds outside the found foot's own neighbourhood are
+            // swept; they reuse the anchor scan's refinements. The test is
+            // `>= keep_out`, not `!(< keep_out)`: a seed whose distance to
+            // the anchor is NaN (an infinite sample on a carrier whose knot
+            // width overflows) is not swept.
+            for index in 0..seeds.len() {
+                let outside_keep_out = (seeds.seed(index) - anchor).abs() >= keep_out;
+                if !outside_keep_out {
+                    continue;
+                }
+                let (refined, distance) = seeds.refined(index);
                 if (refined - anchor).abs() < keep_out {
                     continue;
                 }
-                let distance = (curve.evaluate(refined) - point).length();
                 if distance.is_finite() && distance <= tolerance_cap {
                     return Ok(None);
                 }
@@ -7772,14 +7859,6 @@ impl<'a> StepBuilder<'a> {
         )
     }
 
-    /// Span seeds for the [`StepBuilder::projected_nurbs_domain`] uniqueness
-    /// sweep: the projector's own coarse samples against the query endpoint,
-    /// best first, with the found foot's neighbourhood removed.
-    ///
-    /// The sample count is attacker-visible (it scales with the carrier's
-    /// span count), so it is measured against the import entity budget
-    /// before the buffer is sized.
-    ///
     /// A closed carrier whose endpoints are the seam point and an interior
     /// point is the periodic analogue of the natural-endpoint match above:
     /// the seam vertex takes the nearer domain end and the interior vertex
@@ -7835,23 +7914,29 @@ impl<'a> StepBuilder<'a> {
             Some((projected.parameter, domain_end))
         }
     }
-    fn untrimmed_recovery_seeds(
-        curve: &remus_math::nurbs::NurbsCurve,
+
+    /// Span seeds for the [`StepBuilder::projected_nurbs_domain`] exact-anchor
+    /// scan and uniqueness sweep: the projector's own coarse samples against
+    /// the query endpoint, best first.
+    ///
+    /// The sample count is attacker-visible (it scales with the carrier's
+    /// span count), so it is measured against the import entity budget
+    /// before the buffer is sized.
+    fn untrimmed_recovery_seeds<'c>(
+        curve: &'c remus_math::nurbs::NurbsCurve,
         limits: &ImportLimits,
         endpoint: Point3,
-        found: f64,
-        keep_out: f64,
-    ) -> Result<Vec<f64>, IoError> {
+        tolerance: f64,
+    ) -> Result<UntrimmedRecoverySeeds<'c>, IoError> {
         let seeds = remus_math::nurbs::curve_coarse_seeds_public(curve, endpoint);
         ensure_limit(
             "coarse seeds per untrimmed NURBS uniqueness sweep",
             seeds.len(),
             limits.max_model_entities,
         )?;
-        Ok(seeds
-            .into_iter()
-            .filter(|seed| (seed - found).abs() >= keep_out)
-            .collect())
+        Ok(UntrimmedRecoverySeeds::new(
+            curve, endpoint, tolerance, seeds,
+        ))
     }
 
     /// Parameter-space radius of the tolerance ball around a projected foot.
@@ -7900,23 +7985,16 @@ impl<'a> StepBuilder<'a> {
     /// the file's own coordinates name (a vertex evaluated from the carrier
     /// at write time) instead of paying the conditioning cost of a closest
     /// foot, which can sit ~sqrt(ρ·tol) away along a gently curving carrier.
-    fn exact_carrier_parameter(
-        curve: &remus_math::nurbs::NurbsCurve,
-        point: Point3,
-        tolerance_cap: f64,
-    ) -> Option<f64> {
-        let (domain_start, domain_end) = curve.domain();
+    ///
+    /// `seeds` carries the endpoint and `tolerance_cap` (the Newton and
+    /// acceptance tolerance); the scan refines its seeds in sweep order and
+    /// leaves the refinements cached for the uniqueness sweep.
+    fn exact_carrier_parameter_seeded(seeds: &mut UntrimmedRecoverySeeds<'_>) -> Option<f64> {
+        let point = seeds.endpoint;
+        let tolerance_cap = seeds.tolerance;
         let mut best: Option<(f64, f64)> = None;
-        for seed in remus_math::nurbs::curve_coarse_seeds_public(curve, point) {
-            let (refined, _) = remus_math::nurbs::curve_newton_refine_public(
-                curve,
-                point,
-                seed,
-                domain_start,
-                domain_end,
-                tolerance_cap,
-            );
-            let distance = (curve.evaluate(refined) - point).length();
+        for index in 0..seeds.len() {
+            let (refined, distance) = seeds.refined(index);
             if distance.is_finite() && distance <= tolerance_cap {
                 let exactness = distance;
                 let replace = best.is_none_or(|(_, best_distance)| exactness < best_distance);
@@ -13786,6 +13864,10 @@ mod directive_oracle_tests;
 #[cfg(test)]
 #[path = "reader/bound_sampling_tests.rs"]
 mod bound_sampling_tests;
+
+#[cfg(test)]
+#[path = "reader/projected_recovery_tests.rs"]
+mod projected_recovery_tests;
 
 #[cfg(test)]
 mod tests {
