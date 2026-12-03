@@ -655,10 +655,9 @@ fn rounds_own_cap(topo: &Topology, cluster: &BlendCluster, cap: FaceId) -> bool 
                     ) => false,
                 });
             let short = match edge.curve() {
-                EdgeCurve::Circle(_) => {
-                    let (t0, t1) = edge.domain_with_endpoints(a, b);
-                    (t1 - t0).abs() <= std::f64::consts::PI
-                }
+                EdgeCurve::Circle(_) => edge
+                    .strict_domain()
+                    .is_ok_and(|(t0, t1)| (t1 - t0).abs() <= std::f64::consts::PI),
                 EdgeCurve::Line
                 | EdgeCurve::NurbsCurve(_)
                 | EdgeCurve::Ellipse(_)
