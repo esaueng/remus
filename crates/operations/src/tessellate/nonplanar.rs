@@ -2907,9 +2907,11 @@ thread_local! {
 pub(super) enum SplicedAttempts {
     /// As in production.
     Normal,
-    /// Every attempt is made and fails, so callers run the stored-wire
-    /// path after it.
+    /// Every attempt fails before it starts.
     Fail,
+    /// Every attempt runs to the end (vertices inserted, triangles emitted)
+    /// and is then reported failed, so callers must roll all of it back.
+    FailLate,
     /// No attempt is made: the stored-wire path alone, the code path
     /// without the splice.
     Skip,
@@ -2953,9 +2955,10 @@ pub(super) fn has_spliced_cylinder_walks(
 /// Runs `attempt` with cylinder walls read as their spliced walk by
 /// [`tessellate_nonplanar_cdt`].
 ///
-/// A splice may only add a mesh, never take one away: a caller treats an
-/// error here, or an attempt that emits no triangle, as no attempt at all
-/// and runs the stored-wire path, exactly as without the splice.
+/// A splice may only add a mesh: a caller treats an error here, or an
+/// attempt that emits no triangle, as no attempt at all, rolls back
+/// everything it wrote and runs the stored-wire path, so its result is
+/// exactly that path's, as without the splice.
 pub(super) fn with_spliced_cylinder_walks<T>(
     attempt: impl FnOnce() -> Result<T, crate::OperationsError>,
 ) -> Result<T, crate::OperationsError> {
@@ -2972,7 +2975,14 @@ pub(super) fn with_spliced_cylinder_walks<T>(
         });
     }
     let _reset = Reset(SPLICE_CYLINDER_WALKS.with(|cell| cell.replace(true)));
-    attempt()
+    let result = attempt();
+    #[cfg(test)]
+    if SPLICED_ATTEMPTS.with(std::cell::Cell::get) == SplicedAttempts::FailLate {
+        return Err(crate::OperationsError::InvalidInput {
+            reason: "spliced attempt failed late by the test hook".into(),
+        });
+    }
+    result
 }
 
 /// CDT-based tessellation for non-planar faces with exact boundary constraints.

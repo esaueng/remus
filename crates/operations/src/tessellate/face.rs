@@ -266,50 +266,52 @@ pub(super) fn tessellate_with_uvs_floor(
                 }
                 Ok(TriangleMeshUV { mesh, uvs })
             };
+            let stored_wires = || -> Result<TriangleMeshUV, crate::OperationsError> {
+                if !face_data.inner_wires().is_empty() {
+                    tessellate_revolved_with_holes(
+                        topo,
+                        face_data,
+                        cyl,
+                        cyl.radius(),
+                        deflection,
+                        angular_tol,
+                        None,
+                        None,
+                    )
+                } else if cylinder_has_stepped_rims(topo, face_data, cyl)? {
+                    chart_cdt()
+                } else if cylinder_has_non_standard_boundary(topo, face_data)? {
+                    tessellate_analytic_with_boundary(topo, face_data, cyl, deflection, angular_tol)
+                } else {
+                    let v_range = compute_axial_range(topo, face_data, cyl.origin(), cyl.axis());
+                    let u_range = compute_angular_range(topo, face_data, |p| cyl.project_point(p))?;
+                    let nu = segments_for_chord_deviation_a(
+                        cyl.radius(),
+                        u_range.1 - u_range.0,
+                        deflection,
+                        angular_tol,
+                        false,
+                    );
+                    let nv = 1;
+                    tessellate_analytic(cyl, u_range, v_range, nu, nv, AnalyticKind::General)
+                }
+            };
             // A wall whose touching inner cycles join its outer wire into one
             // walk (a unified boss wall's seam slit and upper ring, see
             // `remus_topology::touching_cycles`) is first read by the chart
             // CDT over that walk: the hole mesher would subtract the ring and
             // slit from a loop they do not lie in. The attempt only adds a
             // mesh: if it fails or emits nothing, the wall takes the
-            // stored-wire path below, exactly as without the splice.
-            let spliced = if super::nonplanar::has_spliced_cylinder_walks(topo, face_data)? {
-                super::nonplanar::with_spliced_cylinder_walks(chart_cdt)
-                    .ok()
-                    .filter(|result| !result.mesh.indices.is_empty())
-            } else {
-                None
-            };
-            if let Some(result) = spliced {
-                Ok(result)
-            } else if !face_data.inner_wires().is_empty() {
-                tessellate_revolved_with_holes(
-                    topo,
-                    face_data,
-                    cyl,
-                    cyl.radius(),
-                    deflection,
-                    angular_tol,
-                    None,
-                    None,
-                )
-            } else if cylinder_has_stepped_rims(topo, face_data, cyl)? {
-                chart_cdt()
-            } else if cylinder_has_non_standard_boundary(topo, face_data)? {
-                tessellate_analytic_with_boundary(topo, face_data, cyl, deflection, angular_tol)
-            } else {
-                let v_range = compute_axial_range(topo, face_data, cyl.origin(), cyl.axis());
-                let u_range = compute_angular_range(topo, face_data, |p| cyl.project_point(p))?;
-                let nu = segments_for_chord_deviation_a(
-                    cyl.radius(),
-                    u_range.1 - u_range.0,
-                    deflection,
-                    angular_tol,
-                    false,
-                );
-                let nv = 1;
-                tessellate_analytic(cyl, u_range, v_range, nu, nv, AnalyticKind::General)
-            }
+            // stored-wire path, and the result is exactly that path's.
+            let spliced =
+                if super::nonplanar::has_spliced_cylinder_walks(topo, face_data).unwrap_or(false) {
+                    super::nonplanar::with_spliced_cylinder_walks(chart_cdt)
+                        .ok()
+                        .filter(|result| !result.mesh.indices.is_empty())
+                } else {
+                    None
+                };
+            spliced.map_or_else(stored_wires, Ok)
         }
         FaceSurface::Cone(cone) => {
             if face_data.inner_wires().is_empty() {
@@ -492,22 +494,6 @@ pub(super) fn tessellate_with_uvs_floor(
             tessellate_analytic(torus, u_range, v_range, nu, nv, AnalyticKind::General)
         }
     }?;
-
-    // A holed wall the meshers left empty would leave the face out of the
-    // display mesh behind a successful return; refuse it instead.
-    if matches!(
-        face_data.surface(),
-        FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
-    ) && !face_data.inner_wires().is_empty()
-        && result.mesh.indices.is_empty()
-    {
-        return Err(crate::OperationsError::InvalidInput {
-            reason: format!(
-                "{} face with inner wires meshed to no triangles",
-                face_data.surface().type_tag()
-            ),
-        });
-    }
 
     if is_reversed {
         for n in &mut result.mesh.normals {

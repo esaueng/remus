@@ -160,6 +160,8 @@ fn ringed_specs() -> Vec<crate::test_utils::RingedCylinderSpec> {
                                     ring_first,
                                     outer_nurbs: false,
                                     ring_lift: 0.0,
+                                    outer_nurbs_descending: false,
+                                    second_slit: None,
                                 });
                             }
                         }
@@ -388,5 +390,80 @@ fn a_drifting_ring_reads_the_same_from_every_start() {
                 assert_stored(&topo, face, &walks, &format!("{spec:?}"));
             }
         }
+    }
+}
+
+/// Round 5, finding 1: a second doubled ruling from rim to rim at `u = π/2`
+/// beside the boss-wall slit and ring. Only the exact boss-wall layout (at
+/// most one slit, at most one ring) is spliced, so two slits keep the stored
+/// wires whatever the order of the inner wires, the starts of the wires,
+/// the trims' direction or the ring's tail.
+#[cfg(feature = "test-utils")]
+#[test]
+fn two_slits_are_never_spliced_in_any_order() {
+    use crate::test_utils::{RingedCylinderSpec, make_ringed_cylinder_face};
+    let mut checked = 0;
+    for tail in [false, true] {
+        for descending_rims in [false, true] {
+            for ring_first in [false, true] {
+                for position in 0..3 {
+                    for outer_start in 0..4 {
+                        for ring_start in [0, 3] {
+                            let spec = RingedCylinderSpec {
+                                outer_arcs: 4,
+                                outer_start,
+                                ring_arcs: 4,
+                                ring_start,
+                                tail,
+                                descending_rims,
+                                ring_winds_with_outer: false,
+                                ring_first,
+                                outer_nurbs: false,
+                                ring_lift: 0.0,
+                                outer_nurbs_descending: false,
+                                second_slit: Some(position),
+                            };
+                            let mut topo = Topology::new();
+                            let fixture = make_ringed_cylinder_face(&mut topo, &spec);
+                            let face = topo.face(fixture.face).unwrap();
+                            let walks = chart_walks(&topo, face, true).unwrap();
+                            assert_stored(&topo, face, &walks, &format!("{spec:?}"));
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 192);
+}
+
+/// Round 5, finding 2: the short-span NURBS rim reversed and stored under
+/// the descending trim `(1, 0)` is the same rim, and joins as the
+/// ascending encoding does.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_descending_nurbs_rim_joins_as_the_ascending_one() {
+    use crate::test_utils::make_ringed_cylinder_face;
+    for mut spec in ringed_specs() {
+        if spec.outer_arcs != 1 || spec.outer_start != 0 {
+            continue;
+        }
+        spec.outer_nurbs = true;
+        spec.outer_nurbs_descending = true;
+        let mut topo = Topology::new();
+        let fixture = make_ringed_cylinder_face(&mut topo, &spec);
+        let face = topo.face(fixture.face).unwrap();
+        let walks = chart_walks(&topo, face, true).unwrap();
+        assert!(walks.spliced && walks.holes.is_empty(), "{spec:?}");
+        assert_chained(&topo, &walks.outer);
+        let FaceSurface::Cylinder(cylinder) = face.surface() else {
+            unreachable!()
+        };
+        assert_eq!(
+            walk_turns(&topo, cylinder, &walks.outer).unwrap(),
+            Some(0),
+            "{spec:?}"
+        );
     }
 }

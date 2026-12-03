@@ -413,7 +413,13 @@ fn walk_polygon_curve_sampled_except(
                                 .collect();
                         offsets.compact_sort_unstable_by(f64::total_cmp);
                         offsets.dedup();
-                        if !forward {
+                        // The edge runs against its curve's parameter when
+                        // its stored trim descends, as the winding proof in
+                        // `remus_topology::touching_cycles` reads it: the
+                        // walk goes down the parameter when exactly one of
+                        // the coedge and the trim is reversed.
+                        let descending = edge.strict_domain().is_ok_and(|(a, b)| b < a);
+                        if forward == descending {
                             offsets[1..].reverse();
                         }
                         pts.extend(

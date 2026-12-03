@@ -230,6 +230,8 @@ fn ringed(ring_arcs: usize, ring_start: usize, tail: bool) -> RingedCylinderSpec
         ring_first: false,
         outer_nurbs: false,
         ring_lift: 0.0,
+        outer_nurbs_descending: false,
+        second_slit: None,
     }
 }
 
@@ -279,5 +281,64 @@ fn a_drifting_ring_keeps_the_stored_trims_from_every_start() {
             let face = make_ringed_cylinder_face(&mut topo, &spec).face;
             assert_stored_trims(&topo, face, &format!("{spec:?}"));
         }
+    }
+}
+
+/// Round 5, finding 2: the short-span NURBS rim reversed and stored under
+/// the descending trim `(1, 0)` (the same rim, run the same way round)
+/// classifies the whole wall as the ascending encoding does.
+#[test]
+fn a_descending_nurbs_rim_classifies_as_the_ascending_one() {
+    let mut failures = Vec::new();
+    for tail in [false, true] {
+        for ring_start in 0..4 + if tail { 2 } else { 0 } {
+            for outer_nurbs_descending in [false, true] {
+                let spec = RingedCylinderSpec {
+                    outer_nurbs: true,
+                    outer_nurbs_descending,
+                    ..ringed(4, ring_start, tail)
+                };
+                let mut topo = Topology::new();
+                let face = make_ringed_cylinder_face(&mut topo, &spec).face;
+                failures.extend(misread(&topo, face, &WALL_PROBES, &format!("{spec:?}")));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Round 5, finding 1: a second doubled ruling from rim to rim at `u = π/2`
+/// beside the boss-wall slit and ring is no boss wall: the trims are the
+/// stored ones, so every point reads the same whatever the order of the
+/// inner wires.
+#[test]
+fn two_slits_keep_the_stored_trims_in_every_order() {
+    let probes = [(1.0, 2.0), (0.3, 0.5), (2.0, 2.0), (-2.5, 3.5), (0.5, 4.5)];
+    let mut readings: Vec<(String, Vec<bool>)> = Vec::new();
+    for tail in [false, true] {
+        for ring_first in [false, true] {
+            for position in 0..3 {
+                let spec = RingedCylinderSpec {
+                    outer_arcs: 4,
+                    second_slit: Some(position),
+                    ring_first,
+                    ..ringed(4, 0, tail)
+                };
+                let mut topo = Topology::new();
+                let face = make_ringed_cylinder_face(&mut topo, &spec).face;
+                let what = format!("{spec:?}");
+                assert_stored_trims(&topo, face, &what);
+                let read = probes
+                    .iter()
+                    .map(|&(du, v)| {
+                        surface_point_in_face(&topo, face, unit_cylinder_point(du, v)).unwrap()
+                    })
+                    .collect();
+                readings.push((what, read));
+            }
+        }
+    }
+    for (what, read) in &readings[1..] {
+        assert_eq!(read, &readings[0].1, "{what} against {}", readings[0].0);
     }
 }

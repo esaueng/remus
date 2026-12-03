@@ -616,6 +616,16 @@ pub struct RingedCylinderSpec {
     /// `k × ring_lift`, so consecutive arcs differ by `ring_lift` in height
     /// and the first and last by `(ring_arcs − 1) × ring_lift`.
     pub ring_lift: f64,
+    /// With `outer_nurbs`, store the bottom rim's NURBS circle reversed
+    /// (control points and weights in reverse order, knots mirrored to
+    /// `1 − t`) with the descending trim `(1, 0)`, so the edge still runs
+    /// the same way round the axis: the same rim in another encoding.
+    pub outer_nurbs_descending: bool,
+    /// Add a second doubled ruling at `u = π/2` from the bottom rim to the
+    /// top rim, stored at this position among the inner wires. The bottom
+    /// rim must be arcs and both rims split into a multiple of four arcs,
+    /// with no `ring_lift`, so both have a vertex there.
+    pub second_slit: Option<usize>,
 }
 
 /// A face from [`make_ringed_cylinder_face`].
@@ -691,10 +701,23 @@ pub fn make_ringed_cylinder_face(topo: &mut Topology, spec: &RingedCylinderSpec)
     };
 
     let mut outer_edges = if spec.outer_nurbs {
-        vec![OrientedEdge::new(nurbs_unit_circle(topo, bottom_v), true)]
+        vec![OrientedEdge::new(
+            nurbs_unit_circle(topo, bottom_v, spec.outer_nurbs_descending),
+            true,
+        )]
     } else {
         rim(topo, 0.0, bottom_v, spec.outer_arcs.max(1), 0.0)
     };
+    // The vertex at `u = π/2` of a rim of `count` arcs (a multiple of four).
+    let quarter_vertex = |topo: &Topology, edges: &[OrientedEdge]| {
+        assert!(
+            edges.len().is_multiple_of(4),
+            "a second slit needs rims of 4k arcs"
+        );
+        let oriented = edges[edges.len() / 4];
+        oriented.oriented_start(topo.edge(oriented.edge()).unwrap())
+    };
+    let bottom_quarter = spec.second_slit.map(|_| quarter_vertex(topo, &outer_edges));
     let len = outer_edges.len();
     outer_edges.rotate_left(spec.outer_start % len);
     let outer = topo.add_wire(Wire::new(outer_edges, true).unwrap());
@@ -713,6 +736,25 @@ pub fn make_ringed_cylinder_face(topo: &mut Topology, spec: &RingedCylinderSpec)
 
     // The top rim is walked against +Z, as a primitive wall's top is.
     let top = rim(topo, height, top_v, spec.ring_arcs.max(1), spec.ring_lift);
+    let second_slit = spec.second_slit.map(|position| {
+        let top_quarter = quarter_vertex(topo, &top);
+        let ruling = topo.add_edge(Edge::new(
+            bottom_quarter.unwrap(),
+            top_quarter,
+            EdgeCurve::Line,
+        ));
+        let wire = topo.add_wire(
+            Wire::new(
+                vec![
+                    OrientedEdge::new(ruling, true),
+                    OrientedEdge::new(ruling, false),
+                ],
+                true,
+            )
+            .unwrap(),
+        );
+        (position, wire)
+    });
     let mut top = if spec.ring_winds_with_outer {
         top
     } else {
@@ -731,19 +773,24 @@ pub fn make_ringed_cylinder_face(topo: &mut Topology, spec: &RingedCylinderSpec)
     let len = top.len();
     top.rotate_left(spec.ring_start % len);
     let ring_wire = topo.add_wire(Wire::new(top, true).unwrap());
-    let inner = if spec.ring_first {
+    let mut inner = if spec.ring_first {
         vec![ring_wire, slit_wire]
     } else {
         vec![slit_wire, ring_wire]
     };
+    if let Some((position, wire)) = second_slit {
+        inner.insert(position.min(inner.len()), wire);
+    }
     let face = topo.add_face(Face::new(outer, inner, unit_cylinder()));
     RingedCylinder { face, slit, tail }
 }
 
 /// The unit circle at `z = 0` from and back to `vertex` (on its `u = 0`
 /// ruling), turning +Z, as one exact rational quadratic NURBS edge whose
-/// first three quarter spans lie in `t ∈ [0, 0.006]`.
-fn nurbs_unit_circle(topo: &mut Topology, vertex: VertexId) -> EdgeId {
+/// first three quarter spans lie in `t ∈ [0, 0.006]`; or, `descending`,
+/// that curve reversed (its last three quarter spans in `t ∈ [0.994, 1]`)
+/// under the trim `(1, 0)`, which runs it the same way round.
+fn nurbs_unit_circle(topo: &mut Topology, vertex: VertexId, descending: bool) -> EdgeId {
     use remus_math::nurbs::curve::NurbsCurve;
     let w = std::f64::consts::FRAC_1_SQRT_2;
     let points = [
@@ -763,9 +810,19 @@ fn nurbs_unit_circle(topo: &mut Topology, vertex: VertexId) -> EdgeId {
     let knots = vec![
         0.0, 0.0, 0.0, 0.002, 0.002, 0.004, 0.004, 0.006, 0.006, 1.0, 1.0, 1.0,
     ];
+    let (knots, points, weights, trim) = if descending {
+        (
+            knots.iter().rev().map(|t| 1.0 - t).collect(),
+            points.into_iter().rev().collect(),
+            weights.into_iter().rev().collect(),
+            (1.0, 0.0),
+        )
+    } else {
+        (knots, points, weights, (0.0, 1.0))
+    };
     let curve = NurbsCurve::new(2, knots, points, weights).unwrap();
     let mut edge = Edge::new(vertex, vertex, EdgeCurve::NurbsCurve(curve));
-    edge.set_trim(Some((0.0, 1.0)));
+    edge.set_trim(Some(trim));
     topo.add_edge(edge)
 }
 

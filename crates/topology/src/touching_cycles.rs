@@ -167,6 +167,14 @@ fn splice_at_first_visit(
 /// the axis, boss-wall slits and rings join the outer walk at a vertex it
 /// passes exactly once; the result stands only if the joined walk turns
 /// round the axis zero times.
+///
+/// Only the exact boss-wall layout is admitted: the cycles connected to the
+/// outer wire through shared vertices (directly or through one another) are
+/// at most one seam slit and at most one full ring, and every one of them
+/// joins. Anything else (two slits, two rings, any other touching cycle, a
+/// cycle that finds no join) keeps the stored wires. Admission reads the
+/// set of connected cycles, never their order, so it does not depend on
+/// the order of the inner wires.
 fn splice_boss_wall(
     topo: &Topology,
     cylinder: &CylindricalSurface,
@@ -174,6 +182,25 @@ fn splice_boss_wall(
 ) -> Result<ChartWalks, TopologyError> {
     // No periodic seam (or no proof of one): nothing is cut open.
     if !matches!(walk_turns(topo, cylinder, &stored.outer)?, Some(1 | -1)) {
+        return Ok(stored);
+    }
+    let connected = connected_cycles(topo, &stored)?;
+    if connected.is_empty() {
+        return Ok(stored);
+    }
+    let (mut slits, mut rings) = (0_usize, 0_usize);
+    for &hole_index in &connected {
+        let hole = &stored.holes[hole_index];
+        if boss_wall_attachments(topo, cylinder, hole)?.is_none() {
+            return Ok(stored);
+        }
+        if hole.len() == 2 && is_doubled(hole[0], hole[1]) {
+            slits += 1;
+        } else {
+            rings += 1;
+        }
+    }
+    if slits > 1 || rings > 1 {
         return Ok(stored);
     }
     let mut walks = stored.clone();
@@ -219,10 +246,42 @@ fn splice_boss_wall(
         }
         break;
     }
-    if walks.spliced && walk_turns(topo, cylinder, &walks.outer)? != Some(0) {
+    // Every connected cycle must have joined, or none stands.
+    if walks.holes.len() + connected.len() != stored.holes.len()
+        || walk_turns(topo, cylinder, &walks.outer)? != Some(0)
+    {
         return Ok(stored);
     }
     Ok(walks)
+}
+
+/// The indices of the holes connected to the outer walk through shared
+/// vertices, directly or through other such holes, in ascending order.
+fn connected_cycles(topo: &Topology, walks: &ChartWalks) -> Result<Vec<usize>, TopologyError> {
+    let mut reached = starts(topo, &walks.outer)?;
+    let hole_starts = walks
+        .holes
+        .iter()
+        .map(|hole| starts(topo, hole))
+        .collect::<Result<Vec<_>, TopologyError>>()?;
+    let mut connected = vec![false; walks.holes.len()];
+    // Each pass connects at least one more hole, or stops.
+    loop {
+        let mut grew = false;
+        for (index, vertices) in hole_starts.iter().enumerate() {
+            if !connected[index] && vertices.iter().any(|vertex| reached.contains(vertex)) {
+                connected[index] = true;
+                reached.extend_from_slice(vertices);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    Ok((0..walks.holes.len())
+        .filter(|&index| connected[index])
+        .collect())
 }
 
 /// The positions in `hole` at which a boss-wall cycle may join the outer

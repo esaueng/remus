@@ -2456,10 +2456,11 @@ pub(super) fn split_triangles_spanning_boundary_splits(
 /// walk (`remus_topology::touching_cycles`: a unified boss wall's seam slit
 /// and upper ring) is first meshed by the chart CDT over that walk, the only
 /// mesher that reads it. The attempt only adds a mesh: if it fails or emits
-/// nothing, its output is rolled back and the wall takes the structured
-/// band, apex fan, CDT and snap paths exactly as without the splice, as
-/// every other wall does.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+/// nothing, the pool (positions, normals, indices and merge map) is restored
+/// exactly and the wall takes the structured band, apex fan, CDT and snap
+/// paths over its stored wires ([`tessellate_revolved_wall_stored`]), so the
+/// result is exactly theirs, as for every other wall.
+#[allow(clippy::too_many_arguments)]
 fn tessellate_revolved_wall_shared(
     topo: &Topology,
     face_id: FaceId,
@@ -2472,10 +2473,11 @@ fn tessellate_revolved_wall_shared(
     merged: &mut TriangleMesh,
     point_to_global: &mut PointMergeMap,
 ) -> Result<(), crate::OperationsError> {
-    if super::nonplanar::has_spliced_cylinder_walks(topo, face_data)? {
+    if super::nonplanar::has_spliced_cylinder_walks(topo, face_data).unwrap_or(false) {
         let pos_save = merged.positions.len();
         let nrm_save = merged.normals.len();
         let idx_save = merged.indices.len();
+        let map_save = point_to_global.clone();
         let attempt = super::nonplanar::with_spliced_cylinder_walks(|| {
             tessellate_nonplanar_cdt(
                 topo,
@@ -2496,10 +2498,38 @@ fn tessellate_revolved_wall_shared(
         merged.positions.truncate(pos_save);
         merged.normals.truncate(nrm_save);
         merged.indices.truncate(idx_save);
-        // Drop merge-map entries for the truncated vertices, as the CDT
-        // rollbacks below do.
-        point_to_global.retain(|_, gid| (*gid as usize) < pos_save);
+        *point_to_global = map_save;
     }
+    tessellate_revolved_wall_stored(
+        topo,
+        face_id,
+        face_data,
+        deflection,
+        angular_tol,
+        circle_floor,
+        allow_cylinder_strip,
+        edge_global_indices,
+        merged,
+        point_to_global,
+    )
+}
+
+/// The stored-wire display mesh of a cylinder or cone wall into the shared
+/// pool: the structured band, apex fan, CDT and snap paths, for
+/// [`tessellate_revolved_wall_shared`].
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn tessellate_revolved_wall_stored(
+    topo: &Topology,
+    face_id: FaceId,
+    face_data: &Face,
+    deflection: f64,
+    angular_tol: f64,
+    circle_floor: bool,
+    allow_cylinder_strip: bool,
+    edge_global_indices: &DetHashMap<usize, Vec<u32>>,
+    merged: &mut TriangleMesh,
+    point_to_global: &mut PointMergeMap,
+) -> Result<(), crate::OperationsError> {
     let (all_line_circle, band_eligible) = {
         let wire = topo.wire(face_data.outer_wire())?;
         let lc = wire.edges().iter().all(|oe| {
@@ -2874,7 +2904,6 @@ pub(super) fn tessellate_face_with_shared_edges(
         face_data.surface(),
         FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
     ) {
-        let idx_face = merged.indices.len();
         tessellate_revolved_wall_shared(
             topo,
             face_id,
@@ -2887,18 +2916,6 @@ pub(super) fn tessellate_face_with_shared_edges(
             merged,
             point_to_global,
         )?;
-        // A holed wall every mesher left empty would leave an open display
-        // mesh behind a successful return (a wall whose inner cycles touch
-        // its outer wire, read as holes, can bound nothing in the chart);
-        // refuse it instead.
-        if merged.indices.len() == idx_face && !face_data.inner_wires().is_empty() {
-            return Err(crate::OperationsError::InvalidInput {
-                reason: format!(
-                    "{} face with inner wires meshed to no triangles",
-                    face_data.surface().type_tag()
-                ),
-            });
-        }
     } else {
         // A sphere/torus latitude band (the annular region between two
         // constant-v full-revolution boundaries, e.g. a cylinder bored through a
