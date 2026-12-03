@@ -395,8 +395,30 @@ impl NurbsCurve {
     ///
     /// Uses NURBS Book Algorithm A3.2 + A4.2 (rational quotient rule).
     #[must_use]
-    #[allow(clippy::many_single_char_names)]
     pub fn derivatives(&self, u: f64, d: usize) -> Vec<Vec3> {
+        let mut ck = vec![Vec3::new(0.0, 0.0, 0.0); d + 1];
+        self.derivatives_into(u, &mut ck);
+        ck
+    }
+
+    /// The point and its first two derivatives at `u`: bit-identical to
+    /// [`Self::derivatives`] at order 2, without its heap allocations.
+    ///
+    /// Point projection calls this once per Newton step, so the allocations
+    /// of the general form would otherwise dominate small-degree curves.
+    #[must_use]
+    pub fn derivatives2(&self, u: f64) -> [Vec3; 3] {
+        let mut ck = [Vec3::new(0.0, 0.0, 0.0); 3];
+        self.derivatives_into(u, &mut ck);
+        ck
+    }
+
+    /// [`Self::derivatives`] into `ck`, of order `ck.len() - 1`. Every entry
+    /// is overwritten; entry `k` reads only entries before it.
+    #[allow(clippy::many_single_char_names)]
+    fn derivatives_into(&self, u: f64, ck: &mut [Vec3]) {
+        debug_assert!(!ck.is_empty());
+        let d = ck.len() - 1;
         let p = self.degree;
         let n = self.control_points.len();
         let u = u.clamp(self.knots[p], self.knots[n]);
@@ -422,10 +444,10 @@ impl NurbsCurve {
         // Compute homogeneous derivatives: Aw[k] = (Aw_x, Aw_y, Aw_z, w) for k-th deriv.
         // Homogeneous derivatives vanish above the polynomial degree, but
         // derivatives of the rational quotient need not vanish there.
-        let mut first_order = [[0.0f64; 4]; 2];
+        let mut low_orders = [[0.0f64; 4]; 3];
         let mut higher_orders;
-        let aw: &mut [[f64; 4]] = if d <= 1 {
-            &mut first_order[..=d]
+        let aw: &mut [[f64; 4]] = if d <= 2 {
+            &mut low_orders[..=d]
         } else {
             higher_orders = vec![[0.0f64; 4]; d + 1];
             &mut higher_orders
@@ -446,7 +468,6 @@ impl NurbsCurve {
         }
 
         // Apply rational quotient rule (A4.2).
-        let mut ck = vec![Vec3::new(0.0, 0.0, 0.0); d + 1];
         for k in 0..=d {
             let mut v = [aw[k][0], aw[k][1], aw[k][2]];
             for i in 1..=k.min(du) {
@@ -459,7 +480,6 @@ impl NurbsCurve {
             debug_assert!(w0.is_finite() && w0 > 0.0);
             ck[k] = Vec3::new(v[0] / w0, v[1] / w0, v[2] / w0);
         }
-        ck
     }
 
     /// Compute the unit tangent vector at parameter `u`.
@@ -1015,6 +1035,60 @@ mod weight_cache_tests {
             ],
         )
         .unwrap()
+    }
+
+    /// Degree `p` with `p + 4` control points, a repeated interior knot and
+    /// uneven weights scaled by `factor`.
+    fn rational_wave(p: usize, factor: f64) -> NurbsCurve {
+        let count = p + 4;
+        let control_points = (0..count)
+            .map(|i| {
+                let t = i as f64;
+                Point3::new(t, (1.3 * t).sin() * 2.0, (0.6 * t).cos())
+            })
+            .collect();
+        let weights = (0..count)
+            .map(|i| factor * (1.0 + 0.25 * (i as f64).sin().abs()))
+            .collect();
+        let mut knots = vec![0.0; p + 1];
+        knots.extend([0.75, 1.5, 1.5]);
+        knots.extend(vec![3.0; p + 1]);
+        NurbsCurve::new(p, knots, control_points, weights).expect("valid curve")
+    }
+
+    #[test]
+    fn second_order_derivatives_match_the_general_solve_bitwise() {
+        // `derivatives2` must equal `derivatives(u, 2)`, and both the first
+        // three entries of a third-order request (whose homogeneous table
+        // takes the heap path), for every degree including those past the
+        // basis routines' stack bound.
+        for p in 1..=12 {
+            for factor in [1.0, 1.0e-200, 3.0e150] {
+                let curve = rational_wave(p, factor);
+                for u in [
+                    -1.0,
+                    -0.0,
+                    0.0,
+                    0.31,
+                    0.75,
+                    1.5_f64.next_down(),
+                    1.5,
+                    1.5_f64.next_up(),
+                    2.2,
+                    3.0,
+                    4.0,
+                ] {
+                    let fixed = curve.derivatives2(u);
+                    let general = curve.derivatives(u, 2);
+                    let third = curve.derivatives(u, 3);
+                    for k in 0..=2 {
+                        let bits = fixed[k].0.map(f64::to_bits);
+                        assert_eq!(bits, general[k].0.map(f64::to_bits), "p={p} u={u} k={k}");
+                        assert_eq!(bits, third[k].0.map(f64::to_bits), "p={p} u={u} k={k}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

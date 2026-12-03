@@ -263,7 +263,7 @@ fn curve_newton_refine(
     let mut best_dist_sq = f64::INFINITY;
 
     for _ in 0..MAX_ITERATIONS {
-        let ders = curve.derivatives(u, 2);
+        let ders = curve.derivatives2(u);
         let c_pt = Point3::new(ders[0].x(), ders[0].y(), ders[0].z());
         let c_prime = ders[1] * parameter_scale;
         let c_double_prime = (ders[2] * parameter_scale) * parameter_scale;
