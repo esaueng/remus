@@ -269,6 +269,9 @@ pub(crate) fn move_faces_with_entity_evolution(
         if let Some(band) = crate::resize_blend::ambiguous_rim_band(topo, solid, faces)? {
             return Err(crate::OperationsError::AmbiguousRimChamfer(band));
         }
+        if let Some(refusal) = crate::resize_blend::seam_chamfer_refusal(topo, solid, faces)? {
+            return Err(refusal);
+        }
         let boundary_pairs;
         let result = if let Some((face, new_radius)) =
             cylindrical_bore_move_request(topo, solid, faces, distance)?
@@ -485,6 +488,11 @@ impl PreparedPlanarMove {
                 swept: None,
                 prismatic: None,
             }));
+        }
+        // A seam chamfer band refuses every distance; the unprepared move
+        // returns that refusal on each call.
+        if crate::resize_blend::seam_chamfer_refusal(topo, solid, faces)?.is_some() {
+            return Ok(None);
         }
         let blend = crate::resize_blend::PreparedBlendMove::prepare(topo, solid, faces)?;
         let mut swept = None;

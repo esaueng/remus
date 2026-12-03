@@ -12,6 +12,7 @@ mod planar_travel;
 mod radial_resize;
 mod riding_chamfer;
 pub(crate) mod rim_chamfer;
+mod seam_chamfer;
 pub(crate) use radial_resize::resize_cylindrical_strip;
 mod axial_rim_join;
 mod sphere_seam;
@@ -2256,6 +2257,38 @@ pub(crate) fn ambiguous_rim_band(
     Ok(rim.ambiguous.first().copied())
 }
 
+/// The refusal of a planar move over a chamfer band joining the selection to
+/// a fixed cylinder lying across the move (esaueng/remus#2119): the move can
+/// only re-limit such a band, never slide it round the cylinder. A band no
+/// history reads refuses with [`OperationsError::AmbiguousRimChamfer`]
+/// unless the caller reads it as a draft; a band read as a chamfer refuses as
+/// unsupported. `None` for any other selection.
+pub(crate) fn seam_chamfer_refusal(
+    topo: &Topology,
+    solid: SolidId,
+    selected_faces: &[FaceId],
+) -> Result<Option<OperationsError>, OperationsError> {
+    let Some(direction) = rim_direction(topo, selected_faces)? else {
+        return Ok(None);
+    };
+    let adjacency = solid_adjacency(topo, solid)?;
+    Ok(
+        seam_chamfer::seam_band(topo, &adjacency, selected_faces, direction, &[])?.map(|band| {
+            match band {
+                seam_chamfer::SeamBand::Ambiguous(band) => {
+                    OperationsError::AmbiguousRimChamfer(band)
+                }
+                seam_chamfer::SeamBand::Chamfer { cap, face, wall } => {
+                    OperationsError::Unsupported {
+                        operation: "move_faces",
+                        reason: seam_chamfer::SeamBand::cannot_carry_reason(cap, face, wall),
+                    }
+                }
+            }
+        }),
+    )
+}
+
 /// The refusal of a multi-face move (faces moving along different normals)
 /// over a rim band (#1957). The multi-face solver keeps every unselected
 /// face on its support, so it re-limits a band and can never carry one:
@@ -2278,6 +2311,17 @@ pub(crate) fn multi_move_rim_refusal(
             rim_chamfer::rim_chamfers_among(topo, &adjacency, &[face], direction, selected_faces)?;
         if let Some(band) = rim.ambiguous.first() {
             return Ok(Some(MultiRimRefusal::Ambiguous(*band)));
+        }
+        match seam_chamfer::seam_band(topo, &adjacency, &[face], direction, selected_faces)? {
+            Some(seam_chamfer::SeamBand::Ambiguous(band)) => {
+                return Ok(Some(MultiRimRefusal::Ambiguous(band)));
+            }
+            Some(seam_chamfer::SeamBand::Chamfer { cap, face, wall }) => {
+                return Ok(Some(MultiRimRefusal::CannotCarry(
+                    seam_chamfer::SeamBand::cannot_carry_reason(cap, face, wall),
+                )));
+            }
+            None => {}
         }
         if let Some(band) = rim.carried.first() {
             return Ok(Some(MultiRimRefusal::CannotCarry(format!(

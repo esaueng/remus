@@ -26,7 +26,10 @@ use remus_operations::journal_ops::{
     record_face_evolution,
 };
 use remus_operations::primitives::{make_box, make_cylinder};
-use remus_operations::push_pull::{move_faces, resize_cylindrical_face};
+use remus_operations::push_pull::{
+    AmbiguousRimResolution, MoveFacesOptions, move_faces, move_faces_with_options,
+    resize_cylindrical_face,
+};
 use remus_operations::transform::transform_solid;
 use remus_operations::{OffsetError, OperationsError};
 use remus_topology::Topology;
@@ -117,11 +120,24 @@ fn assert_topology_change(error: &OperationsError, kind: &str, reason: &str) {
 /// moved in by 2) with an r10 boss at (−4, 10) and 1 mm seam chamfers. Moving
 /// `x_min` out by 1 turns the chamfer's bottom edge around; the twin
 /// re-chamfers the moved seam with the same topology.
+///
+/// The chamfer joins `x_min` to a boss wall lying across the move, and the
+/// body has no history: the move first refuses on the band as ambiguous
+/// (esaueng/remus#2119), also `unproven`. Read as a draft, the band is
+/// re-limited and the fold refuses as before.
 #[test]
 fn a_move_folding_a_seam_chamfer_is_unproven() {
     let (mut topo, solid) = load(include_bytes!("data/edit_qualify_seam_chamfer_move.arena"));
     let faces = plane_faces(&topo, solid, Vec3::new(-1.0, 0.0, 0.0), 0.0);
     let error = move_faces(&mut topo, solid, &faces, 1.0).expect_err("refuses");
+    assert_eq!(error.refusal_kind().code(), "unproven", "{error}");
+    assert!(
+        matches!(&error, OperationsError::AmbiguousRimChamfer(band) if faces.contains(&band.cap)),
+        "{error}"
+    );
+    let as_draft = MoveFacesOptions::new().with_ambiguous_rim(AmbiguousRimResolution::TreatAsDraft);
+    let error =
+        move_faces_with_options(&mut topo, solid, &faces, 1.0, as_draft).expect_err("refuses");
     assert_topology_change(&error, "unproven", EDGE_INVERTED);
 }
 
