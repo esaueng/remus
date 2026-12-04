@@ -852,13 +852,22 @@ fn cut_thread_at(
     );
     let start = v0 + offset;
 
-    // Boss or bore, from which side of the face is material.
+    // Boss or bore, from which side of the face is material. The probes sit
+    // `epsilon` off the face, so their on-boundary band is at most a tenth
+    // of that: the absolute `1e-6` alone swallowed both probes of a part
+    // modelled in metres (#2142). It stays capped at `1e-6`, so a probe near
+    // a cap of a short face or a wall just past `epsilon` reads as before.
+    // The deflection is unused by the ray-cast classifier.
     let mid = start + 0.5 * length;
+    let epsilon = 1e-3 * radius.min(form.depth);
+    let probe_tol = (0.1 * epsilon).min(1e-6);
     let probe = |shift: f64| -> Result<bool, ThreadError> {
         let point = cylinder.origin() + axis * mid + cylinder.x_axis() * (radius + shift);
-        Ok(classify_point(topo, solid, point, 0.01, 1e-6)? == PointClassification::Inside)
+        Ok(
+            classify_point(topo, solid, point, 1e-2 * radius, probe_tol)?
+                == PointClassification::Inside,
+        )
     };
-    let epsilon = 1e-3 * radius.min(form.depth);
     let kind = match (probe(-epsilon)?, probe(epsilon)?) {
         (true, false) => ThreadKind::External,
         (false, true) => ThreadKind::Internal,
