@@ -77,7 +77,7 @@ fn group_refusal(centre: (f64, f64), chamfer: f64, radius: f64) -> OperationsErr
     let mut topo = Topology::new();
     let body = part(&mut topo, centre, 6.0, chamfer);
     let seed = wall(&topo, body);
-    let (mut group, on_copy) = support_group_merging(&mut topo, body, seed)
+    let (mut group, on_copy) = support_group_merging(&topo, body, seed)
         .unwrap()
         .expect("a group on the boss wall");
     assert!(
