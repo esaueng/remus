@@ -2080,6 +2080,34 @@ mod tests {
     }
 
     #[test]
+    fn tiled_seed_search_keeps_a_tile_whose_bound_rounds_above_a_tie() {
+        // From (0.1, 0.1, 0.4) the origin's fused squared distance is
+        // 0x1.70a3d70a3d70bp-3, but its box (the origin alone) rounds to one
+        // unit in the last place more. Tile 1, visited first because its box
+        // reaches the query's height, ties at index 8. Without the prune
+        // slack the search would drop tile 0 and answer 8; the scan answers 0.
+        let q = Point3::new(0.1, 0.1, 0.4);
+        let grid = tiled_grid(16, 16, |r, c| match (r < 8, c < 8) {
+            (true, true) => Point3::new(0.0, 0.0, 0.0),
+            (true, false) if (r, c) == (0, 8) => Point3::new(0.2, 0.2, 0.0),
+            (true, false) => Point3::new(0.2, 0.2, 0.8),
+            _ => Point3::new(100.0, 100.0, 100.0),
+        });
+        let tiles = grid.tiles.as_ref().expect("tiled");
+        let (index, best) = grid.scan(q).expect("finite grid");
+        assert_eq!(index, 0);
+        assert!(tiles.tiles[1].lower_bound(q) < tiles.tiles[0].lower_bound(q));
+        assert!(
+            tiles.tiles[0].lower_bound(q) > best,
+            "the case needs tile 0's rounded bound above the tied distance"
+        );
+        assert_eq!(
+            grid.nearest_sample(q).map(|(i, d)| (i, d.to_bits())),
+            Some((0, best.to_bits()))
+        );
+    }
+
+    #[test]
     fn tiled_seed_search_falls_back_to_the_scan_for_nonfinite_input() {
         let mut grid_nodes = Vec::new();
         for r in 0..20 {
