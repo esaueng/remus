@@ -1663,3 +1663,237 @@ a descending contact; the descending one fails on main.
   wire. The sharp resize's own certificate refuses on seeds 748 and 757.
   Seed 469 is a side tangency. The rounds do not rebuild on seeds 326 and
   485, or on seed 205 grown to r6.75.
+
+## Boss resizes past curved faces and along slide lines
+
+On main, the partial boss-wall certificate (`move_faces/partial_cylinder.rs`)
+refused four `boss_radius` gap classes before it read any geometry, or
+because it read only one kind of edge:
+
+| Class (`boss_radius`, `gap`) | Main |
+| --- | ---: |
+| `unproven` partial-wall sweep may contact a source edge | 90 |
+| `unsupported` partial-wall clearance currently requires planar nonadjacent faces | 67 |
+| `unproven` partial-wall vertex does not slide along an outward edge that clears the sweep | 30 |
+| `unsupported` partial-wall clearance requires line and circle edges | 9 |
+
+### Buckets
+
+Each case was replayed with a traced certificate that printed the face or
+edge it stopped at, and shrunk with `case`:
+
+- **Curved faces (67).** A round or chamfer on a block top edge, often on
+  the far side of the block, makes a cylinder, cone or torus face that the
+  certificate does not adjoin the wall. It refused every non-planar face
+  outright, wherever it stood.
+- **Rational and elliptic edges (9; seeds 424 and 565).** A chamfer run into
+  a round meets it along a fitted NURBS curve, and a chamfer cut by the boss
+  along an ellipse. The certificate bounded only lines and circles.
+- **Edges along a slide line (30, and 4 limits).** A wall vertex slides
+  radially, or along its side plane when that plane is off the axis. The
+  certificate accepted an edge leaving the vertex along that line only
+  when it ran outward and ended past the swept slab. Three shapes fall
+  outside that:
+  - the chord of a boss cap lower than its block, between two wall vertices
+    on one side plane (seed 162);
+  - a cap edge from a wall vertex to a block corner standing on the cap
+    (seed 537);
+  - an edge whose far end lies inside the slab and is reached by the
+    sliding vertex, which is real contact (seeds 170, 347, 435, 526, 766
+    and 830).
+- **Sweep contact (90).** On every case of the class, a source edge really
+  meets the swept slab. Most are a block's bottom or top edge that a
+  growing boss covers, or a blend's rail it reaches. The boolean rung
+  (`push_pull/wall_boolean.rs`) declines these, because its witness strip
+  is tangent to a block side or its cutter crosses a blend. This class is
+  out of reach of a clearance proof.
+
+### Changes
+
+- **Curved faces are bounded by their carriers.** A face that is not a
+  plane is enclosed in a conservative box in the wall's frame:
+  - a cylinder by its axis segment over the axial range of its boundary,
+    widened by its radius;
+  - a cone by the segment from its apex over that range, widened to include
+    the apex and by its largest radius on the range;
+  - a sphere or torus by the whole carrier (its centre widened by its
+    radius; its centre circle widened by its minor radius);
+  - a rational patch by its control hull.
+
+  The axial extremes of a cylinder or cone face lie on its boundary (a
+  cone's apex aside, which the widened range covers), so the range is read
+  from the boundary edges' boxes. Every bound is widened by the face's edge
+  and vertex tolerances and by rounding of its coordinates. A face whose
+  boundary has an edge with no bound still refuses as before.
+- **Ellipses and rational edges are bounded.** An ellipse is bounded by the
+  whole ellipse in closed form. A NURBS edge with only positive, finite
+  weights is bounded by its control hull: the hull's box, its farthest
+  control point from the axis, and as its nearest distance the distance
+  from the axis to the hull's centroid less the hull's spread. Any other
+  weight, a hyperbola or a parabola still refuses as unsupported.
+- **Edges along a slide line keep their run.** A straight edge from a wall
+  vertex, perpendicular to the axis and along the line that vertex slides
+  on, is also accepted when its far end stays put or slides along the same
+  line, and the slid ends keep their order along it with more than four
+  times the linear tolerance between them. A line that only shortens or
+  lengthens along its own line meets nothing the slab does not already
+  cover. The old outward rule is unchanged.
+- **A hidden corner on a blend plane is unproven.** Clearing the round on
+  seed 766 let the rebuild reach its hidden-corner check, which found the
+  crossing of a block side with a seam chamfer's plane coming out of the
+  wall. That `limit` holds only while the chamfer keeps its plane. The
+  resize route now retypes it `unproven` when the corner's plane, or a
+  wall neighbour meeting it, is a blend
+  (`blend_support::unproven_when_corner_blend`), as it already did for a
+  side plane that is a blend. This only ever weakens a limit, and the
+  verify-after ladder then runs and declines.
+
+Each bound over-approximates, so the certificate can still refuse a valid
+edit, but it never accepts a contact. The verify-after tests'
+fixture shows one remaining over-approximation: an R10 round's arc edges,
+bounded by their whole circles, reach a sweep its band does not.
+
+### Results
+
+Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`
+profile, 12 local workers, on main at `a0640f4c`. Both columns are fresh
+runs; the baseline is regenerated from the second.
+
+| Verdict | Main | With the fix |
+| --- | ---: | ---: |
+| `pass` | 3,096 | 3,182 |
+| `gap` | 1,172 | 1,073 |
+| `mislabelled_limit` | 0 | 0 |
+| `limit` | 373 | 372 |
+| `wrong` | 0 | 0 |
+| `inconclusive` | 273 | 287 |
+| `skipped` | 1,086 | 1,086 |
+
+The gap rate falls from 0.2525 to 0.2319. 86 `boss_radius` cases move to
+`pass`, and no case that passes on main stops passing. `move_face` and
+`blend_radius` are unchanged case for case.
+
+| Class (`boss_radius`) | Main | With the fix | Where the cases went |
+| --- | ---: | ---: | --- |
+| gap `unsupported` requires planar nonadjacent faces | 67 | 0 | 62 pass (seeds 75, 116, 383, 404, 435, 801, 810, 878, 918, 963, 965); seed 766 rungs 1–2 to the hidden-corner gap, rungs 3–4 inconclusive `allowance_blend`; seed 435 rung 0 to the lost-trim-branch gap |
+| gap `unsupported` requires line and circle edges | 9 | 0 | seed 424's six rungs inconclusive `undecided: surface`; seed 565 rungs 2–3 inconclusive `allowance_blend`, rung 1 to the lost-trim-branch gap |
+| gap `unproven` vertex does not slide along an outward edge | 30 | 13 | 5 pass (seeds 537 and 665); seed 162 rungs 0–2 inconclusive `undecided: surface`; seed 347 rungs 0–2 and seed 449 rung 5 to sweep contact; seed 202 rungs 1–5 to "face would cut into a cylinder wall it did not cut" |
+| limit `unproven` vertex does not slide along an outward edge | 4 | 2 | seed 162 rung 3 inconclusive `twin_limit_but_edit_built`; seed 449 rung 4 a limit by sweep contact |
+| gap `unproven` sweep may contact a source edge | 90 | 94 | +4 from the slide-line class, real contacts |
+| gap `unsupported` `wall_meets_face` | 14 | 0 | 13 pass (seeds 413, 757 and 981), whose group route's sharp resize met a curved face; seed 413 rung 5 to `group_reblend_failed` |
+| gap `unsupported` `wall_boundary_curve` | 44 | 38 | 6 pass (seed 748), the same route |
+
+Each class that rose is explained below.
+
+- **Sweep contact (+4) and its limit (+1).** These five cases met the
+  slide-line rule first on main, and the sweep really meets an edge
+  there. With the new rule they get past it, and the next check finds the
+  contact.
+- **"Face would cut into a cylinder wall it did not cut" (+5, seed 202).**
+  The certificate now passes, and the rebuild's own trim check refuses with
+  its existing typed reason: a re-trimmed face would cut a cylinder face
+  (the boss wall or the R1.5 round on the block's `x_min` top edge) that it
+  did not cut.
+- **Hidden corner (+2, seed 766 rungs 1–2).** The retyped refusal described
+  above. The twin re-solves the seam chamfer at the new radius, so it has
+  no such corner.
+- **Lost source trim branch (+2, seed 435 rung 0 and seed 565 rung 1).** The certificate
+  passes, and the rebuild's existing guard refuses where a rebuilt circle
+  would lose its trim branch.
+- **`group_reblend_failed` (+1, seed 413 rung 5).** The group route's sharp
+  resize now builds, and re-filleting it fails with the route's typed
+  refusal.
+- **Inconclusive (+14).** Each of these cases builds:
+  - On seeds 162 and 424, volume is within 3e-13 of the twin and the
+    surface gap equals the twin's own: the gap sits on the oracle's lower
+    band, so it calls the surface undecided.
+  - On seeds 565 and 766 (`allowance_blend`), the edit keeps the blends'
+    surfaces where the twin re-solves them at the new radius. The
+    differences, at most 6.7e-4 in volume, are within the blend band.
+  - On seed 162 rung 3, the twin cannot be built (a blend cliff).
+- **Passes with a differing census (25 to 32).** Seven of the new passes
+  (seeds 413 and 757, through the group route) have four planar faces more
+  than the twin, coplanar pieces the twin unifies. The oracle accepts them
+  on surface, volume and material, as it did the 25 on main.
+
+Latency (edit under test). The machine was shared, so the two binaries
+ran at the same time, 6 workers each, on seeds `0..200`:
+
+Their verdicts match the 12-worker runs case for case.
+
+| Cases | Main median | With the fix median |
+| --- | ---: | ---: |
+| `boss_radius` passing in both (438) | 98.7 ms | 38.6 ms |
+| of which more than 2x faster (152) | 117.2 ms | 12.9 ms |
+| the other `boss_radius` passes (286) | 87.9 ms | 90.2 ms |
+| `move_face` passing in both (175) | 18.5 ms | 18.5 ms |
+| `blend_radius` passing in both (23) | 3.0 ms | 2.9 ms |
+| `boss_radius` refused in both (76) | 47.4 ms | 51.8 ms |
+| newly passing (12 here; 86 in the full run) | refused | 19.2 ms (full run: 32.1 ms, p90 302 ms) |
+| every decided case (924) | 54.0 ms | 18.8 ms |
+
+No case passing in both is more than 1.5 times slower (the median ratio is
+0.97). The 152 faster cases (seeds 2, 8, 11, 22, 27 and others) passed on
+main through the verify-after fallback, whose boolean witness dominates
+their time. The certificate now proves them, as it does seeds 2, 8 and 27
+by the slide-line rule, so they take the fast path. The refusals pay for the curved-face and rational-edge
+bounds that now run before a later check refuses (4.4 ms at the median).
+
+### Tests
+
+`crates/operations/tests/regress_boss_resize_curved_clearance.rs` covers the
+following generator bodies at their placements:
+
+- seeds 116 and 75 (a round on a block top edge);
+- seed 424 (a chamfer run into a round, along a NURBS edge);
+- seed 537 (a cap edge lengthening toward a block corner);
+- seed 162 (a cap chord shortening).
+
+Each is resized through `resize_cylindrical_face` and compared with the
+part built fresh at the new radius: validation, a closed manifold mesh,
+the census, volume to 1e-9, and every vertex of each body on a face of the
+other. Seeds 57 and 45 (real sweep contact) and seed 766 (the hidden corner
+on a seam chamfer's plane, `unproven`) refuse, and leave the source's arena
+serialization unchanged byte for byte. Each resize that builds refuses on
+main, and seed 766 refuses there as `unsupported` (a nonplanar face).
+
+Unit tests in `move_faces/partial_cylinder.rs` cover the near-contact
+bounds:
+
+- a torus band clears the sweep at a 1e-3 gap and meets it at 5e-8 and
+  at -1e-3, over twelve turns of the frame;
+- a pointed cone face is bounded down to its apex;
+- a rational edge whose control polygon dips 0 or 5e-8 into the slab
+  meets it, and one 1e-3 clear does not;
+- an edge keeps its run only while its ends keep their order;
+- a wall vertex slides along its one side plane.
+
+The certificate now proves fixtures that two older test files relied on it
+to refuse. Their tests are kept and strengthened:
+
+- `regress_boss_resize_topology_change.rs`: a half-cylinder boss's flat
+  through its axis, and a keyway, refused on main. They now build the part
+  milled at the new radius (closed-form volumes, probes). A flat short of
+  the axis still refuses as unsupported.
+- `regress_boss_resize_verify_after.rs`: seeds 2, 8 and 27 are now proven
+  by the certificate. Their twin comparisons stay, and the fallback is
+  exercised by a block with an R10 round beside the boss, for both the
+  plain and the journaled resize, a preview frame and the deferred entry
+  point.
+- The unit tests in `push_pull/verify_after_tests.rs` read seed 2's
+  certificate as refusing through their existing hook.
+
+### Follow-ups
+
+- **Sweep contact (94 cases, 28 seeds).** These need the boolean rung's
+  witness to build when its strip is tangent to a block side (#2072) and
+  when its cutter crosses a blend (#2074), or a typed limit where the twin
+  confirms one.
+- **Slide-line contact (13 cases; seeds 170, 347, 435, 526, 766 and
+  830).** A far end inside the slab is real contact: the edge must be
+  split, or the vertex merged with it.
+- **Seed 202 (5 cases).** Find which cylinder face the rebuild's trim
+  check sees cut, and whether the twin cuts it too.
+- **Tighter arc bounds.** Bound a circular arc by its own sweep rather than
+  its whole circle. The R10 fixture shows a case where the whole circle is
+  too loose.

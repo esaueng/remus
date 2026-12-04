@@ -586,32 +586,63 @@ fn block_with_milled_boss(
 /// A half-cylinder boss (a cylinder cut along a plane through its axis)
 /// standing in the block's footprint and taller than it, so above the block
 /// its flat is the wall's only side plane (the re-check of #2076), and a
-/// boss cut 2 short of its axis (less than half a turn). Grown, neither may come back as
-/// a full cylinder.
+/// boss cut 2 short of its axis (less than half a turn). Grown, neither may
+/// come back as a full cylinder. The half cylinder's flat runs through the
+/// axis, so its chords along the flat (on the cap and on the block top)
+/// join two wall vertices sliding radially apart along them: the clearance
+/// certificate proves the rebuild, which keeps the flat (the block plus a
+/// half disc over the height above it, as the part milled at r7).
 #[test]
-fn a_half_cylinder_boss_above_the_block_refuses() {
-    use remus_operations::RefusalKind::{Unproven, Unsupported};
+fn a_half_cylinder_boss_above_the_block_keeps_its_flat() {
+    let mut topo = Topology::new();
+    let body = block_with_milled_boss(
+        &mut topo,
+        ([0.0, 0.0], [40.0, 30.0, 10.0]),
+        ([20.0, 15.0], 6.0, 20.0),
+        ([20.0, 5.0, -1.0], [30.0, 25.0, 21.0]),
+    );
+    let wall = boss_wall(&topo, body, 6.0);
+    let resized = resize_cylindrical_face(&mut topo, body, wall, 7.0).unwrap();
+    assert_solid(
+        &topo,
+        resized,
+        10.0f64.mul_add(0.5 * PI * 49.0, 40.0 * 30.0 * 10.0),
+        &[
+            ([13.5, 15.0, 15.0], Inside),
+            ([19.5, 21.8, 15.0], Inside),
+            ([20.5, 15.0, 15.0], Outside),
+            ([20.0, 22.5, 15.0], Outside),
+        ],
+        "half cylinder",
+    );
+
     // Short of a half turn, the wall is refused as unsupported before any
     // verify-after rung runs.
-    for (flat, kind, label) in [
-        (20.0, Unproven, "half cylinder"),
-        (18.0, Unsupported, "boss short of a half turn"),
-    ] {
-        let mut topo = Topology::new();
-        let body = block_with_milled_boss(
-            &mut topo,
-            ([0.0, 0.0], [40.0, 30.0, 10.0]),
-            ([20.0, 15.0], 6.0, 20.0),
-            ([flat, 5.0, -1.0], [30.0, 25.0, 21.0]),
-        );
-        assert_refuses_unchanged(&mut topo, body, 6.0, 7.0, kind, label);
-    }
+    let mut topo = Topology::new();
+    let body = block_with_milled_boss(
+        &mut topo,
+        ([0.0, 0.0], [40.0, 30.0, 10.0]),
+        ([20.0, 15.0], 6.0, 20.0),
+        ([18.0, 5.0, -1.0], [30.0, 25.0, 21.0]),
+    );
+    assert_refuses_unchanged(
+        &mut topo,
+        body,
+        6.0,
+        7.0,
+        remus_operations::RefusalKind::Unsupported,
+        "boss short of a half turn",
+    );
 }
 
 /// A boss over the block's `y_max` side, taller than the block, with a
-/// keyway the length of its `−x` side: the wall stays one face.
+/// keyway the length of its `−x` side: the wall stays one face. The
+/// keyway's sides run from wall vertices toward the axis to its fixed
+/// floor; the vertices slide outward along them, so the clearance
+/// certificate proves the rebuild, which deepens the keyway to the grown
+/// wall as the part milled at r7 has it.
 #[test]
-fn a_boss_with_a_keyway_refuses() {
+fn a_boss_with_a_keyway_keeps_its_keyway() {
     let mut topo = Topology::new();
     let body = block_with_milled_boss(
         &mut topo,
@@ -619,12 +650,25 @@ fn a_boss_with_a_keyway_refuses() {
         ([20.0, 32.0], 6.0, 20.0),
         ([12.0, 31.5, -1.0], [15.0, 32.5, 21.0]),
     );
-    assert_refuses_unchanged(
-        &mut topo,
-        body,
-        6.0,
-        7.0,
-        remus_operations::RefusalKind::Unproven,
+    let wall = boss_wall(&topo, body, 6.0);
+    let resized = resize_cylindrical_face(&mut topo, body, wall, 7.0).unwrap();
+    // The disc of r7 two above the block's `y_max` side, less the part of it
+    // over the block below the block top, less the keyway's slot from the
+    // wall to its floor at x = 15 over the boss's height.
+    let disc = PI * 49.0;
+    let segment = 49.0 * (2.0f64 / 7.0).acos() - 2.0 * 45.0f64.sqrt();
+    let chord = 0.5 * 48.75f64.sqrt() + 49.0 * (0.5f64 / 7.0).asin();
+    let volume = 40.0 * 30.0 * 10.0 + 10.0 * (disc - segment) + 10.0 * disc - 20.0 * (chord - 5.0);
+    assert_solid(
+        &topo,
+        resized,
+        volume,
+        &[
+            ([14.5, 34.5, 15.0], Inside),
+            ([26.5, 32.0, 15.0], Inside),
+            ([14.0, 32.0, 15.0], Outside),
+            ([20.0, 39.5, 15.0], Outside),
+        ],
         "keyway",
     );
 }
