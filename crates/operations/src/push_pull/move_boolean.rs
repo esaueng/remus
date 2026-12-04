@@ -109,7 +109,7 @@ use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::adjacency::AdjacencyIndex;
-use remus_topology::edge::EdgeCurve;
+use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::explorer::{face_edges, solid_faces};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
@@ -1195,7 +1195,7 @@ fn edges_on_faces(
         let start = topo.vertex(data.start())?.point();
         let end = topo.vertex(data.end())?.point();
         let faces = edge_faces.get(&edge.index()).cloned().unwrap_or_default();
-        let carriers = carried.get(&edge_key(data.curve(), start, end));
+        let carriers = carried.get(&edge_key(data, start, end));
         for face in faces {
             let surface = topo.face(face)?.surface();
             match surface {
@@ -1222,10 +1222,14 @@ fn edges_on_faces(
     Ok(())
 }
 
-/// An edge's identity, bit for bit: its curve and its end points.
-fn edge_key(curve: &EdgeCurve, start: Point3, end: Point3) -> String {
+/// An edge's identity, bit for bit: its curve, its trim (the part of the
+/// curve it uses) and its end points. Two edges on one curve with different
+/// trims are different edges, however alike their ends.
+fn edge_key(edge: &Edge, start: Point3, end: Point3) -> String {
     format!(
-        "{curve:?}|{:?}|{:?}",
+        "{:?}|{:?}|{:?}|{:?}",
+        edge.curve(),
+        edge.trim().map(|(t0, t1)| (t0.to_bits(), t1.to_bits())),
         start.0.map(f64::to_bits),
         end.0.map(f64::to_bits)
     )
@@ -1242,7 +1246,7 @@ fn carried_edges(
     for edge in remus_topology::explorer::solid_edges(source, solid)? {
         let data = source.edge(edge)?;
         let key = edge_key(
-            data.curve(),
+            data,
             source.vertex(data.start())?.point(),
             source.vertex(data.end())?.point(),
         );
@@ -1271,9 +1275,46 @@ fn outward_bound(value: f64, scale: f64) -> f64 {
     (4.0 * f64::EPSILON).mul_add(padded, padded) + BOUND_UNDERFLOW
 }
 
+/// An upper bound on `|normal · p − d|`, the plane's offset at `p` before
+/// dividing by `|normal|`. The products and sums are carried error-free
+/// (two-product by a fused multiply-add, two-sum), so the computed offset is
+/// within a rounding of itself plus a second-order term in the magnitudes it
+/// reads: the bound does not grow with the distance of the part from the
+/// origin, and a point on the plane far from it reads a few roundings of its
+/// own offset, not of its coordinates.
+fn plane_offset(normal: Vec3, d: f64, p: Point3) -> f64 {
+    let two_sum = |a: f64, b: f64| {
+        let sum = a + b;
+        let z = sum - a;
+        (sum, (a - (sum - z)) + (b - z))
+    };
+    let mut sum = -d;
+    let mut tail = 0.0_f64;
+    let mut size = d.abs();
+    for axis in 0..3 {
+        let (a, b) = (normal.0[axis], p.0[axis]);
+        let product = a * b;
+        let error = remus_math::fma::fma(a, b, -product);
+        let (next, carry) = two_sum(sum, product);
+        sum = next;
+        tail += carry + error;
+        size += product.abs();
+    }
+    let offset = (sum + tail).abs();
+    // Dot2 (Ogita, Rump and Oishi): within `u|s| + γ₄² Σ|aᵢbᵢ|` of the exact
+    // offset `s`, taken here as `2ε|offset| + 64ε² Σ` with the underflow pad.
+    let padded = (2.0 * f64::EPSILON).mul_add(offset, offset)
+        + (64.0 * f64::EPSILON * f64::EPSILON).mul_add(size, BOUND_UNDERFLOW);
+    (4.0 * f64::EPSILON).mul_add(padded, padded)
+}
+
 /// An upper bound on the distance from every point of the edge (its whole
 /// curve, past its trim) to the carrier of `surface`, a plane or a
-/// cylinder; `None` where no closed form bounds it.
+/// cylinder; `None` where no closed form bounds it. Each bound's rounding
+/// is read from magnitudes local to the carrier (the plane's offsets carried
+/// error-free by [`plane_offset`], offsets from the cylinder's origin), so
+/// an edge on its carrier reads a few roundings of zero wherever the part
+/// is placed.
 ///
 /// - On a plane, distance is affine along a line, so a line is bounded by
 ///   its ends; a circle or ellipse `c + A cos t + B sin t` by
@@ -1291,53 +1332,56 @@ fn edge_off_carrier(
     end: Point3,
     surface: &FaceSurface,
 ) -> Option<f64> {
-    let magnitude = |p: Point3| p.0.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
     match surface {
         FaceSurface::Plane { normal, d } => {
             let length = normal.length();
-            if !(length.is_finite() && length > 0.0) {
+            if !(length.is_finite() && length > 0.0 && d.is_finite()) {
                 return None;
             }
             let n = *normal * (1.0 / length);
-            let d = d / length;
-            let origin = Point3::new(0.0, 0.0, 0.0);
-            let signed = |p: Point3| n.dot(p - origin) - d;
-            let (value, scale) = match curve {
-                EdgeCurve::Line => (
-                    signed(start).abs().max(signed(end).abs()),
-                    magnitude(start).max(magnitude(end)) + d.abs(),
-                ),
-                EdgeCurve::Circle(circle) => {
-                    let (a, b) = (
+            // The offset of a point, in units of `|normal|`, rounded up.
+            let offset = |p: Point3| plane_offset(*normal, *d, p);
+            // The spread of a conic about its centre across the plane, in
+            // lengths, with its own roundings.
+            let spread =
+                |a: Vec3, b: Vec3, size: f64| outward_bound(n.dot(a).hypot(n.dot(b)), size);
+            let (offsets, lengths) = match curve {
+                EdgeCurve::Line => (offset(start).max(offset(end)), 0.0),
+                EdgeCurve::Circle(circle) => (
+                    offset(circle.center()),
+                    spread(
                         circle.u_axis() * circle.radius(),
                         circle.v_axis() * circle.radius(),
-                    );
-                    (
-                        signed(circle.center()).abs() + n.dot(a).hypot(n.dot(b)),
-                        magnitude(circle.center()) + d.abs() + circle.radius(),
-                    )
-                }
-                EdgeCurve::Ellipse(ellipse) => {
-                    let a = ellipse.u_axis() * ellipse.semi_major();
-                    let b = ellipse.v_axis() * ellipse.semi_minor();
-                    (
-                        signed(ellipse.center()).abs() + n.dot(a).hypot(n.dot(b)),
-                        magnitude(ellipse.center()) + d.abs() + ellipse.semi_major(),
-                    )
-                }
+                        circle.radius(),
+                    ),
+                ),
+                EdgeCurve::Ellipse(ellipse) => (
+                    offset(ellipse.center()),
+                    spread(
+                        ellipse.u_axis() * ellipse.semi_major(),
+                        ellipse.v_axis() * ellipse.semi_minor(),
+                        ellipse.semi_major(),
+                    ),
+                ),
                 EdgeCurve::NurbsCurve(nurbs) => {
                     if !nurbs.weights().iter().all(|&w| w.is_finite() && w > 0.0) {
                         return None;
                     }
-                    let points = nurbs.control_points();
                     (
-                        points.iter().fold(0.0_f64, |m, &p| m.max(signed(p).abs())),
-                        points.iter().fold(0.0_f64, |m, &p| m.max(magnitude(p))) + d.abs(),
+                        nurbs
+                            .control_points()
+                            .iter()
+                            .fold(0.0_f64, |m, &p| m.max(offset(p))),
+                        0.0,
                     )
                 }
                 EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => return None,
             };
-            let bound = outward_bound(value, scale);
+            // `|normal|` is within two roundings of its value: the quotient
+            // by it is rounded up with room for both.
+            let scaled = offsets / length;
+            let bound = (8.0 * f64::EPSILON).mul_add(scaled, scaled) + lengths;
+            let bound = (2.0 * f64::EPSILON).mul_add(bound, bound);
             bound.is_finite().then_some(bound)
         }
         FaceSurface::Cylinder(cylinder) => {
@@ -1366,7 +1410,9 @@ fn edge_off_carrier(
                             .abs()
                             .max((q.length() - radius).abs())
                             .max(radius - nearest),
-                        magnitude(start).max(magnitude(end)) + magnitude(origin) + radius,
+                        p.length().max(q.length())
+                            + (start - origin).length().max((end - origin).length())
+                            + radius,
                     )
                 }
                 EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_) => {
@@ -1395,10 +1441,11 @@ fn edge_off_carrier(
                         .abs()
                         .max((v.length_squared() - r2).abs())
                         + u.dot(v).abs();
+                    let size = a.length().max(b.length());
                     (
                         c.length() + spread / radius,
-                        (magnitude(centre) + magnitude(origin) + a.length() + radius)
-                            * (1.0 + (a.length() + radius) / radius),
+                        ((centre - origin).length() + size + radius)
+                            * (1.0 + (size + radius) / radius),
                     )
                 }
                 EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) | EdgeCurve::NurbsCurve(_) => {
@@ -2235,8 +2282,11 @@ mod tests {
             for (index, (curve, start, end, domain, surface, on)) in cases.iter().enumerate() {
                 let bound = edge_off_carrier(curve, *start, *end, surface).unwrap();
                 let sampled = sampled_off(&samples(curve, *start, *end, *domain), surface);
+                // The samples and their naive distances round at the size of
+                // their coordinates; the bound does not.
+                let reference = 16.0 * f64::EPSILON * (far + 100.0);
                 assert!(
-                    bound >= sampled,
+                    bound >= sampled - reference,
                     "case {index} at {far}: bound {bound} below sampled {sampled}"
                 );
                 if *on {
@@ -2251,6 +2301,110 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Re-check of #2157, finding 1: a box's top front edge as a degree-1
+    /// rational curve flat on `z = 10` over `[0, 1]` and with a 0.001 rise
+    /// over `[2, 3]`, between the same ends. The source uses `[0, 1]`; a
+    /// result that only changes the trim to `[2, 3]` is not the source's
+    /// edge, is read again and declined; the unchanged trim is carried.
+    #[test]
+    fn a_carried_curve_with_another_trim_is_read_again() {
+        let mut source = Topology::new();
+        let solid = make_box(&mut source, 10.0, 10.0, 10.0).unwrap();
+        let edge = remus_topology::explorer::solid_edges(&source, solid)
+            .unwrap()
+            .into_iter()
+            .find(|&edge| {
+                let data = source.edge(edge).unwrap();
+                let a = source.vertex(data.start()).unwrap().point();
+                let b = source.vertex(data.end()).unwrap().point();
+                [a.y(), b.y()].iter().all(|y| y.abs() < 1e-12)
+                    && [a.z(), b.z()].iter().all(|z| (z - 10.0).abs() < 1e-12)
+            })
+            .unwrap();
+        let data = source.edge(edge).unwrap();
+        let a = source.vertex(data.start()).unwrap().point();
+        let b = source.vertex(data.end()).unwrap().point();
+        let mid = Point3::new(0.5 * (a.x() + b.x()), 0.0, 10.001);
+        let nurbs = remus_math::nurbs::curve::NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, 1.0, 2.0, 2.5, 3.0, 3.0],
+            vec![a, b, a, mid, b],
+            vec![1.0; 5],
+        )
+        .unwrap();
+        let shaped = source.edge_mut(edge).unwrap();
+        shaped.set_curve(EdgeCurve::NurbsCurve(nurbs));
+        shaped.set_trim(Some((0.0, 1.0)));
+        let band = 1e-5;
+        let same = source.clone();
+        edges_on_faces(&source, solid, &same, solid, band).unwrap();
+        let mut retrimmed = source.clone();
+        retrimmed.edge_mut(edge).unwrap().set_trim(Some((2.0, 3.0)));
+        let peak = retrimmed
+            .edge(edge)
+            .unwrap()
+            .curve()
+            .evaluate_with_endpoints(2.5, a, b);
+        assert!((peak.z() - 10.001).abs() < 1e-12, "peak {peak:?}");
+        assert!(edges_on_faces(&source, solid, &retrimmed, solid, band).is_err());
+    }
+
+    /// Re-check of #2157, finding 4: edges on axis-aligned planes and on a
+    /// cylinder 5e8 from the origin (and 1e9) bound within a few roundings
+    /// of the part's size (1e-11, a millionth of the band), not of the
+    /// coordinates': the bound reads the plane's offset error-free and the
+    /// cylinder's from its origin, not the coordinates' size.
+    #[test]
+    fn edges_on_their_carriers_far_out_bound_near_zero() {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::CylindricalSurface;
+        for far in [5e8, 5e8 + 51.25, 1e9] {
+            let x = far + 46.0;
+            let side = FaceSurface::Plane {
+                normal: Vec3::new(1.0, 0.0, 0.0),
+                d: x,
+            };
+            let flipped = FaceSurface::Plane {
+                normal: Vec3::new(-1.0, 0.0, 0.0),
+                d: -x,
+            };
+            let top = FaceSurface::Plane {
+                normal: Vec3::new(0.0, 0.0, 1.0),
+                d: 26.0,
+            };
+            let line = (Point3::new(x, -3.0, 26.0), Point3::new(x, 66.0, 26.0));
+            for plane in [&side, &flipped] {
+                let off = edge_off_carrier(&EdgeCurve::Line, line.0, line.1, plane).unwrap();
+                assert!(off <= 1e-11, "line at {far}: {off}");
+            }
+            let off = edge_off_carrier(&EdgeCurve::Line, line.0, line.1, &top).unwrap();
+            assert!(off <= 1e-11, "line on the top at {far}: {off}");
+            let centre = Point3::new(far + 42.0, 57.75, 26.0);
+            let circle =
+                EdgeCurve::Circle(Circle3D::new(centre, Vec3::new(0.0, 0.0, 1.0), 8.25).unwrap());
+            let rim = Point3::new(far + 50.25, 57.75, 26.0);
+            let off = edge_off_carrier(&circle, rim, rim, &top).unwrap();
+            assert!(off <= 1e-11, "rim on the top at {far}: {off}");
+            let wall = FaceSurface::Cylinder(
+                CylindricalSurface::new(
+                    Point3::new(far + 42.0, 57.75, 0.0),
+                    Vec3::new(0.0, 0.0, 1.0),
+                    8.25,
+                )
+                .unwrap(),
+            );
+            let off = edge_off_carrier(&circle, rim, rim, &wall).unwrap();
+            assert!(off <= 1e-11, "rim on the wall at {far}: {off}");
+            let ruling = (rim, Point3::new(far + 50.25, 57.75, 0.0));
+            let off = edge_off_carrier(&EdgeCurve::Line, ruling.0, ruling.1, &wall).unwrap();
+            assert!(off <= 1e-11, "ruling on the wall at {far}: {off}");
+            // A hair off still reads.
+            let lifted = Point3::new(x, 66.0, 26.0 + 1e-6);
+            let off = edge_off_carrier(&EdgeCurve::Line, line.0, lifted, &top).unwrap();
+            assert!(off >= 1e-6, "lifted line at {far}: {off}");
         }
     }
 

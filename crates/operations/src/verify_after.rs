@@ -33,6 +33,10 @@ use crate::OperationsError;
 use crate::measure::solid_volume;
 use crate::tessellate::{TriangleMesh, tessellate_solid};
 
+mod layout;
+
+use layout::{Agreement, layout_gap};
+
 /// Mesh deflection of the agreement check, relative to the part diagonal.
 pub const DEFLECTION_REL: f64 = 1e-4;
 /// Volumes agree outright within this relative difference.
@@ -203,27 +207,34 @@ const fn mix(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// The worst distance from `from`'s surface points (every B-rep vertex,
-/// [`EDGE_FRACTIONS`] of every edge, and its mesh vertices at a seeded
-/// stride) to `to`'s boundary, by exact point-to-solid distance. Mesh
-/// vertices lie on the exact surface, so equal bodies read zero up to their
-/// tolerances whatever their face splits or meshes.
+/// Every surface point of `from` (every B-rep vertex, [`EDGE_FRACTIONS`]
+/// of every edge, and its mesh vertices at a seeded stride) lies within its
+/// own allowance ([`Agreement`]) of `to`'s boundary, by exact point-to-solid
+/// distance. Mesh vertices lie on the exact surface, so equal bodies read
+/// zero up to their tolerances whatever their face splits or meshes.
+#[allow(clippy::too_many_arguments)]
 fn surface_gap(
     from_topo: &Topology,
     from: SolidId,
     mesh: &TriangleMesh,
     to_topo: &Topology,
     to: SolidId,
-    band: f64,
+    agreement: &Agreement,
     seed: u64,
-) -> Result<f64, Disagreement> {
+    which: &str,
+) -> Result<(), Disagreement> {
     let points = surface_points(from_topo, from, mesh, seed)?;
-    let mut gauge = BoundaryGauge::new(to_topo, to, band)?;
-    let mut worst = 0.0_f64;
+    let mut gauge = BoundaryGauge::new(to_topo, to, agreement.base())?;
     for point in points {
-        worst = worst.max(gauge.distance(point)?);
+        let distance = gauge.distance(point)?;
+        let allow = agreement.at(point);
+        if distance > allow {
+            return disagree(format!(
+                "surfaces differ: a point of the {which} lies {distance:e} off the other (allowed {allow:e})"
+            ));
+        }
     }
-    Ok(worst)
+    Ok(())
 }
 
 /// A body's surface points: every B-rep vertex, [`EDGE_FRACTIONS`] of every
@@ -378,14 +389,16 @@ const NUDGES: [[f64; 3]; 4] = [
 ///   relative plus the drift of a reading refined four times, and that drift
 ///   is below `1e-9` relative (an exact reading: an approximate one moves);
 /// - every surface point of each (B-rep vertices, three points per edge,
-///   strided mesh vertices from a seeded start) lies within the agreement
-///   band ([`agreement_band`]: twice the larger of the kernel's linear
-///   tolerance and the largest tolerance either body records, plus a few
-///   roundings of its largest coordinate) of the other's boundary, by exact
-///   point-to-solid distance;
-/// - their layouts match within that band ([`layout_gap`]): each one's
-///   vertices are the other's (a vertex that only splits an edge chain lies
-///   on the other's edges), and its edges lie on the other's edges.
+///   strided mesh vertices from a seeded start) lies within its own
+///   allowance of the other's boundary, by exact point-to-solid distance:
+///   twice the kernel's linear tolerance, or twice the tolerance a vertex
+///   or edge of either body states where that entity is, plus a few
+///   roundings of the largest coordinate ([`Agreement`]); one loose entity
+///   loosens the comparison only around itself;
+/// - their layouts match within those allowances ([`layout_gap`]): each
+///   one's vertices are the other's (a vertex that only splits an edge chain
+///   lies on the other's edges), and its edges are covered by the other's,
+///   piece by piece under certified bounds, never samples.
 ///
 /// # Errors
 ///
@@ -436,36 +449,33 @@ pub fn bodies_agree(
         }
     }
 
-    let band = agreement_band(candidate_topo, candidate, witness_topo, witness)?;
-    let forward = surface_gap(
+    let agreement = Agreement::new(candidate_topo, candidate, witness_topo, witness)?;
+    surface_gap(
         candidate_topo,
         candidate,
         &candidate_mesh,
         witness_topo,
         witness,
-        band,
+        &agreement,
         seed,
+        "result",
     )?;
-    let backward = surface_gap(
+    surface_gap(
         witness_topo,
         witness,
         &witness_mesh,
         candidate_topo,
         candidate,
-        band,
+        &agreement,
         seed ^ 0x5EED,
+        "witness",
     )?;
-    if forward.max(backward) > band {
-        return disagree(format!(
-            "surfaces differ: result {forward:e} and witness {backward:e} off the other (band {band:e})"
-        ));
-    }
     layout_gap(
         candidate_topo,
         candidate,
         witness_topo,
         witness,
-        band,
+        &agreement,
         "result",
     )?;
     layout_gap(
@@ -473,245 +483,10 @@ pub fn bodies_agree(
         witness,
         candidate_topo,
         candidate,
-        band,
+        &agreement,
         "witness",
     )?;
     Ok(())
-}
-
-/// Roundings of the bodies' largest coordinate the agreement band allows for
-/// the arithmetic of two constructions and of the distance reading.
-const AGREEMENT_ULPS: f64 = 1024.0;
-
-/// The band two bodies must agree within: the kernel's linear tolerance
-/// doubled ([`SURFACE_ABS`]), or twice the largest tolerance either body
-/// records on a vertex or edge if larger, plus [`AGREEMENT_ULPS`] roundings
-/// of their largest coordinate. It is tied to the bodies' stated accuracy,
-/// never to their size: two bodies a hair apart are told apart however
-/// large they are.
-fn agreement_band(
-    a_topo: &Topology,
-    a: SolidId,
-    b_topo: &Topology,
-    b: SolidId,
-) -> Result<f64, Disagreement> {
-    let mut tolerance = 0.0_f64;
-    let mut extent = 0.0_f64;
-    for (topo, solid) in [(a_topo, a), (b_topo, b)] {
-        for vertex in solid_vertices(topo, solid)? {
-            let data = topo.vertex(vertex)?;
-            tolerance = tolerance.max(data.tolerance());
-            extent = data
-                .point()
-                .0
-                .iter()
-                .fold(extent, |extent, value| extent.max(value.abs()));
-        }
-        for edge in solid_edges(topo, solid)? {
-            if let Some(edge_tolerance) = topo.edge(edge)?.tolerance() {
-                tolerance = tolerance.max(edge_tolerance);
-            }
-        }
-        let bounds = crate::measure::solid_bounding_box(topo, solid)?;
-        for value in bounds.min.0.iter().chain(bounds.max.0.iter()) {
-            extent = extent.max(value.abs());
-        }
-    }
-    let band = (AGREEMENT_ULPS * f64::EPSILON).mul_add(extent, SURFACE_ABS.max(2.0 * tolerance));
-    if band.is_finite() {
-        Ok(band)
-    } else {
-        disagree("the agreement band is not finite")
-    }
-}
-
-/// Samples read along each edge to place it ([`EdgeIndex`]).
-const EDGE_INDEX_SAMPLES: usize = 64;
-/// Golden-section steps refining the nearest sample on a curve without a
-/// closed-form distance.
-const GOLDEN_STEPS: usize = 64;
-
-/// The same face layout: every vertex of `from` lies within `band` of a
-/// vertex of `to` (a vertex that only splits an edge chain, which the
-/// census joins, within `band` of an edge of `to`), and [`EDGE_FRACTIONS`]
-/// of every edge of `from` lie within `band` of an edge of `to`. Two bodies
-/// with one surface but their edges elsewhere (an imprint moved across a
-/// face) disagree; distances are upper bounds read from points on `to`'s
-/// edges, so a point is matched only by a point of the other body.
-fn layout_gap(
-    from_topo: &Topology,
-    from: SolidId,
-    to_topo: &Topology,
-    to: SolidId,
-    band: f64,
-    which: &str,
-) -> Result<(), Disagreement> {
-    let to_vertices: Vec<Point3> = solid_vertices(to_topo, to)?
-        .into_iter()
-        .map(|vertex| Ok(to_topo.vertex(vertex)?.point()))
-        .collect::<Result<_, remus_topology::TopologyError>>()?;
-    let index = EdgeIndex::new(to_topo, to, band)?;
-    let chains = chain_vertices(from_topo, from)?;
-    for vertex in solid_vertices(from_topo, from)? {
-        let point = from_topo.vertex(vertex)?.point();
-        let matched = if chains.contains(&vertex.index()) {
-            index.within(to_topo, point, band)?
-        } else {
-            to_vertices
-                .iter()
-                .any(|&other| (other - point).length() <= band)
-        };
-        if !matched {
-            return disagree(format!(
-                "layouts differ: a vertex of the {which} is not the other's"
-            ));
-        }
-    }
-    for edge in solid_edges(from_topo, from)? {
-        let data = from_topo.edge(edge)?;
-        let start = from_topo.vertex(data.start())?.point();
-        let end = from_topo.vertex(data.end())?.point();
-        let Ok((t0, t1)) = data.strict_domain() else {
-            return disagree("an edge has no authoritative parameter range");
-        };
-        for fraction in EDGE_FRACTIONS {
-            let point =
-                data.curve()
-                    .evaluate_with_endpoints((t1 - t0).mul_add(fraction, t0), start, end);
-            if !index.within(to_topo, point, band)? {
-                return disagree(format!(
-                    "layouts differ: an edge of the {which} is not on the other's edges"
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// A body's edges with padded boxes from samples along each, for upper
-/// bounds on the distance from a point to the nearest edge.
-struct EdgeIndex {
-    edges: Vec<IndexedEdge>,
-}
-
-struct IndexedEdge {
-    edge: remus_topology::edge::EdgeId,
-    low: [f64; 3],
-    high: [f64; 3],
-    /// Parameters and points of the samples (empty for lines and circles,
-    /// which have a closed-form distance).
-    samples: Vec<(f64, Point3)>,
-    start: Point3,
-    end: Point3,
-}
-
-impl EdgeIndex {
-    fn new(topo: &Topology, solid: SolidId, band: f64) -> Result<Self, Disagreement> {
-        use remus_topology::edge::EdgeCurve;
-        let mut edges = Vec::new();
-        for edge in solid_edges(topo, solid)? {
-            let data = topo.edge(edge)?;
-            let start = topo.vertex(data.start())?.point();
-            let end = topo.vertex(data.end())?.point();
-            let Ok((t0, t1)) = data.strict_domain() else {
-                return disagree("an edge has no authoritative parameter range");
-            };
-            let points: Vec<(f64, Point3)> = (0..=EDGE_INDEX_SAMPLES)
-                .map(|step| {
-                    #[allow(clippy::cast_precision_loss)]
-                    let t = (t1 - t0).mul_add(step as f64 / EDGE_INDEX_SAMPLES as f64, t0);
-                    (t, data.curve().evaluate_with_endpoints(t, start, end))
-                })
-                .collect();
-            let spacing = points
-                .windows(2)
-                .map(|pair| (pair[1].1 - pair[0].1).length())
-                .fold(0.0_f64, f64::max);
-            let pad = 2.0f64.mul_add(spacing, band);
-            let mut low = [f64::INFINITY; 3];
-            let mut high = [f64::NEG_INFINITY; 3];
-            for &(_, point) in &points {
-                for axis in 0..3 {
-                    low[axis] = low[axis].min(point.0[axis] - pad);
-                    high[axis] = high[axis].max(point.0[axis] + pad);
-                }
-            }
-            let closed_form = matches!(data.curve(), EdgeCurve::Line | EdgeCurve::Circle(_));
-            edges.push(IndexedEdge {
-                edge,
-                low,
-                high,
-                samples: if closed_form { Vec::new() } else { points },
-                start,
-                end,
-            });
-        }
-        Ok(Self { edges })
-    }
-
-    /// Whether some edge lies within `band` of `point`.
-    fn within(&self, topo: &Topology, point: Point3, band: f64) -> Result<bool, Disagreement> {
-        for indexed in &self.edges {
-            if (0..3)
-                .any(|axis| point.0[axis] < indexed.low[axis] || point.0[axis] > indexed.high[axis])
-            {
-                continue;
-            }
-            let distance = if indexed.samples.is_empty() {
-                remus_check::distance::point_to_edge(topo, point, indexed.edge)
-                    .map_or(f64::INFINITY, |(distance, _)| distance)
-            } else {
-                indexed.refined(topo, point)?
-            };
-            if distance <= band {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-}
-
-impl IndexedEdge {
-    /// An upper bound on the distance from `point` to the edge: its nearest
-    /// sample, refined by golden-section steps between the samples either
-    /// side. Every value read is the distance to a point of the curve.
-    fn refined(&self, topo: &Topology, point: Point3) -> Result<f64, Disagreement> {
-        let curve = topo.edge(self.edge)?.curve();
-        let (mut best, mut nearest) = (f64::INFINITY, 0);
-        for (index, &(_, sample)) in self.samples.iter().enumerate() {
-            let distance = (sample - point).length();
-            if distance < best {
-                best = distance;
-                nearest = index;
-            }
-        }
-        let last = self.samples.len().saturating_sub(1);
-        let (mut a, mut b) = (
-            self.samples[nearest.saturating_sub(1)].0,
-            self.samples[(nearest + 1).min(last)].0,
-        );
-        let at = |t: f64| (curve.evaluate_with_endpoints(t, self.start, self.end) - point).length();
-        let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
-        let (mut c, mut d) = ((b - a).mul_add(-ratio, b), (b - a).mul_add(ratio, a));
-        let (mut fc, mut fd) = (at(c), at(d));
-        for _ in 0..GOLDEN_STEPS {
-            best = best.min(fc).min(fd);
-            if fc < fd {
-                b = d;
-                d = c;
-                fd = fc;
-                c = (b - a).mul_add(-ratio, b);
-                fc = at(c);
-            } else {
-                a = c;
-                c = d;
-                fc = fd;
-                d = (b - a).mul_add(ratio, a);
-                fd = at(d);
-            }
-        }
-        Ok(best.min(fc).min(fd))
-    }
 }
 
 /// One shared fallback ladder for an edit whose certificate refused
@@ -899,6 +674,133 @@ mod tests {
         );
         let reason = bodies_agree(&a, first, &b, elsewhere, 7).unwrap_err().0;
         assert!(reason.contains("layouts differ"), "{reason}");
+        bodies_agree(&a, first, &c, same, 7).unwrap();
+    }
+
+    /// A 40 × 30 × 10 box with the square `x ∈ [10, 30]`, `y ∈ [5, 25]`
+    /// imprinted on its top, its side on `y = 5` replaced by a degree-1
+    /// rational curve with the same ends through `points` (fractions along
+    /// the side and offsets into the square) over `knots`.
+    fn imprint_with_bent_side(topo: &mut Topology, bend: Option<(&[f64], &[[f64; 2]])>) -> SolidId {
+        let block = make_box(topo, 40.0, 30.0, 10.0).unwrap();
+        let top = solid_faces(topo, block)
+            .unwrap()
+            .into_iter()
+            .find(|&face| {
+                topo.face(face)
+                    .unwrap()
+                    .effective_plane_normal()
+                    .is_some_and(|normal| normal.z() > 0.5)
+            })
+            .unwrap();
+        let square = [[10.0, 5.0], [30.0, 5.0], [30.0, 25.0], [10.0, 25.0]]
+            .map(|[x, y]| Point3::new(x, y, 10.0));
+        let solid = crate::imprint::imprint_planar_polygon(topo, block, top, &square)
+            .unwrap()
+            .solid;
+        let Some((knots, points)) = bend else {
+            return solid;
+        };
+        let side = solid_edges(topo, solid)
+            .unwrap()
+            .into_iter()
+            .find(|&edge| {
+                let data = topo.edge(edge).unwrap();
+                let a = topo.vertex(data.start()).unwrap().point();
+                let b = topo.vertex(data.end()).unwrap().point();
+                [a, b]
+                    .iter()
+                    .all(|p| (p.y() - 5.0).abs() < 1e-12 && (p.z() - 10.0).abs() < 1e-12)
+                    && ((a.x() - b.x()).abs() - 20.0).abs() < 1e-12
+            })
+            .unwrap();
+        let data = topo.edge(side).unwrap();
+        let a = topo.vertex(data.start()).unwrap().point();
+        let b = topo.vertex(data.end()).unwrap().point();
+        let mut control = vec![a];
+        control.extend(points.iter().map(|&[along, into]| {
+            Point3::new((b.x() - a.x()).mul_add(along, a.x()), 5.0 + into, 10.0)
+        }));
+        control.push(b);
+        let weights = vec![1.0; control.len()];
+        let nurbs =
+            remus_math::nurbs::curve::NurbsCurve::new(1, knots.to_vec(), control, weights).unwrap();
+        let shaped = topo.edge_mut(side).unwrap();
+        shaped.set_curve(remus_topology::edge::EdgeCurve::NurbsCurve(nurbs));
+        shaped.set_trim(Some((0.0, 1.0)));
+        solid
+    }
+
+    /// Re-check of #2157, finding 2: one side of the imprint bent 0.5 into
+    /// the square at `t = 0.4375`, between the points the earlier check
+    /// read, against the straight side: one surface, one census and one
+    /// volume, but the bent side is not on the other's edges.
+    #[test]
+    fn a_bent_imprint_side_is_a_disagreement() {
+        let (mut a, mut b) = (Topology::new(), Topology::new());
+        let straight = imprint_with_bent_side(&mut a, None);
+        let knots = [0.0, 0.0, 0.4, 0.4375, 0.47, 1.0, 1.0];
+        let bent = imprint_with_bent_side(
+            &mut b,
+            Some((&knots, &[[0.4, 0.0], [0.4375, 0.5], [0.47, 0.0]])),
+        );
+        let reason = bodies_agree(&a, straight, &b, bent, 7).unwrap_err().0;
+        assert!(reason.contains("layouts differ"), "{reason}");
+    }
+
+    /// Re-check of #2157, finding 5: two copies of an imprint whose side is
+    /// one degree-1 rational curve with a 4-unit bend on a base 0.2 wide,
+    /// the same control points over different inner knots (`[0.2, 0.25, 0.3]` and
+    /// `[0.4001, 0.4002, 0.4003]`): the same edge, parameterized two ways,
+    /// with its peak between the samples the earlier index read. They
+    /// agree; the bend against a straight side does not.
+    #[test]
+    fn a_reparameterized_edge_agrees() {
+        let points = [[0.495, 0.0], [0.5, 4.0], [0.505, 0.0]];
+        let (mut a, mut b, mut c) = (Topology::new(), Topology::new(), Topology::new());
+        let first = imprint_with_bent_side(
+            &mut a,
+            Some((&[0.0, 0.0, 0.2, 0.25, 0.3, 1.0, 1.0], &points)),
+        );
+        let second = imprint_with_bent_side(
+            &mut b,
+            Some((&[0.0, 0.0, 0.4001, 0.4002, 0.4003, 1.0, 1.0], &points)),
+        );
+        let straight = imprint_with_bent_side(&mut c, None);
+        bodies_agree(&a, first, &b, second, 7).unwrap();
+        bodies_agree(&b, second, &a, first, 7).unwrap();
+        let reason = bodies_agree(&a, first, &c, straight, 7).unwrap_err().0;
+        assert!(reason.contains("differ"), "{reason}");
+    }
+
+    /// Re-check of #2157, finding 3: two cubes 100 on a side, one moved
+    /// 0.0078125 along x, with one vertex's tolerance raised to 0.01. That
+    /// vertex loosens the comparison only around itself, so the rest of the
+    /// moved cube is told apart; the loose cube agrees with itself.
+    #[test]
+    fn one_loose_vertex_does_not_mask_a_shift() {
+        let cube = |topo: &mut Topology, x: f64, loose: bool| {
+            let cube = make_box(topo, 100.0, 100.0, 100.0).unwrap();
+            transform_solid(topo, cube, &Mat4::translation(x, 0.0, 0.0)).unwrap();
+            if loose {
+                let vertex = solid_vertices(topo, cube).unwrap()[0];
+                topo.vertex_mut(vertex)
+                    .unwrap()
+                    .set_tolerance(0.01)
+                    .unwrap();
+            }
+            cube
+        };
+        let (mut a, mut b, mut c) = (Topology::new(), Topology::new(), Topology::new());
+        let (first, moved, same) = (
+            cube(&mut a, 0.0, true),
+            cube(&mut b, 0.007_812_5, false),
+            cube(&mut c, 0.0, true),
+        );
+        let reason = bodies_agree(&a, first, &b, moved, 7).unwrap_err().0;
+        assert!(reason.contains("differ"), "{reason}");
+        let reason = bodies_agree(&b, moved, &a, first, 7).unwrap_err().0;
+        assert!(reason.contains("differ"), "{reason}");
         bodies_agree(&a, first, &c, same, 7).unwrap();
     }
 
