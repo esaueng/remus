@@ -222,7 +222,8 @@ pub fn rebuild(
         &[filled_cap],
         distance,
     )?;
-    let moved_boundary: std::collections::BTreeMap<_, _> = moved_boundary.into_iter().collect();
+    let moved_boundary: std::collections::BTreeMap<_, _> =
+        moved_boundary.pairs.into_iter().collect();
     let mut boundary = filled
         .boundary_history
         .into_iter()
@@ -294,7 +295,7 @@ pub fn rebuild(
             solid: result,
             evolution,
         },
-        boundary,
+        boundary.into(),
     )))
 }
 

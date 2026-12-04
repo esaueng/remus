@@ -28,7 +28,8 @@
 //! the edited parameters and rounded the same way: strict validation,
 //! closed manifold meshes, the same face census, volumes within `1e-9`, and
 //! every B-rep vertex of each body on a face of the other. Refusals leave
-//! the source byte for byte as it was.
+//! the source solid byte for byte as it was (its serialized document; the
+//! rest of the arena is not checked).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -721,8 +722,9 @@ fn a_prepared_band_resize_through_merged_caps_matches_the_unprepared_edit() {
 }
 
 /// A prepared band resize the merged copy cannot rebuild commits with the
-/// unprepared edit's refusal, and leaves the source byte for byte as it
-/// was. A preview frame skips the measuring guards (display-only blends),
+/// unprepared edit's refusal, and leaves the source solid byte for byte as
+/// it was (its serialized document: the per-band attempt the edit makes
+/// first still allocates arena slots, as on main). A preview frame skips the measuring guards (display-only blends),
 /// so the commit after one runs them on its cached candidate first: the
 /// refusal is the same either way, journaled or not.
 #[test]
@@ -855,31 +857,56 @@ fn edge_between(topo: &Topology, solid: SolidId, a: Point3, b: Point3) -> (EdgeI
 }
 
 /// Review of #2152: a journaled move through the blend group keeps the
-/// persistent references to edges and vertices it leaves as they were.
-/// On `LEVEL`, the block's bottom `x_min` edge and its vertices are not
-/// touched by moving the `x_max` side through the seam rounds; references
-/// recorded by an earlier journaled move still resolve to them after the
-/// plain and the prepared journaled moves.
+/// persistent references to edges and vertices it leaves as they were, and
+/// records every edge and vertex of its result. On `LEVEL`, moving the
+/// `x_max` side through the seam rounds touches neither the block's bottom
+/// `x_min` edge nor the boss's bottom rim arc on the far side from the
+/// move: references to them and to their ends, recorded by an earlier
+/// journaled move, still resolve to them after the plain and the prepared
+/// journaled moves. The rim's arcs all lie between the boss wall and the
+/// block bottom, and their ends on the same faces, so only their geometry
+/// tells them apart (re-check of the review).
 #[test]
 fn a_journaled_group_move_keeps_references_to_untouched_edges_and_vertices() {
     let part = LEVEL;
     let x_min = part.min[0];
     let (y_min, y_max) = (part.min[1], part.min[1] + part.size[1]);
+    let [cx, cy] = part.centre;
+    let untouched = [
+        // The block's bottom `x_min` edge, after the anchor moved it.
+        (
+            "block edge",
+            Point3::new(x_min - 0.25, y_min, 0.0),
+            Point3::new(x_min - 0.25, y_max, 0.0),
+        ),
+        // The quarter of the boss's bottom rim from `-y` round to `+x`.
+        (
+            "rim arc",
+            Point3::new(cx, cy - part.radius, 0.0),
+            Point3::new(cx + part.radius, cy, 0.0),
+        ),
+    ];
     for prepared in [false, true] {
         let label = if prepared { "prepared" } else { "plain" };
         let mut topo = Topology::new();
         let body = build(&mut topo, part);
-        // Anchor: a journaled move of the `x_min` side by nothing records
-        // every edge and vertex of the body.
+        // Anchor: a journaled move of the `x_min` side records every edge
+        // and vertex of the body.
         let x_min_faces = side_faces(&topo, body, part, Side::XMin);
         let anchor = move_faces_journaled(&mut topo, body, &x_min_faces, 0.25).unwrap();
-        let (a, b) = (
-            Point3::new(x_min - 0.25, y_min, 0.0),
-            Point3::new(x_min - 0.25, y_max, 0.0),
-        );
-        let (edge, vertex) = edge_between(&topo, anchor.solid, a, b);
-        let edge_ref = reference_to(&topo, anchor.op, EntityKind::Edge, edge.index());
-        let vertex_ref = reference_to(&topo, anchor.op, EntityKind::Vertex, vertex);
+        let references: Vec<_> = untouched
+            .iter()
+            .map(|&(name, a, b)| {
+                let (edge, vertex) = edge_between(&topo, anchor.solid, a, b);
+                (
+                    name,
+                    a,
+                    b,
+                    reference_to(&topo, anchor.op, EntityKind::Edge, edge.index()),
+                    reference_to(&topo, anchor.op, EntityKind::Vertex, vertex),
+                )
+            })
+            .collect();
 
         let moved_part = part.moved(Side::XMin, 0.25);
         let faces = side_faces(&topo, anchor.solid, moved_part, Side::XMax);
@@ -898,14 +925,27 @@ fn a_journaled_group_move_keeps_references_to_untouched_edges_and_vertices() {
             moved_part.moved(Side::XMax, -1.25),
             label,
         );
-        let (after, after_vertex) = edge_between(&topo, moved.solid, a, b);
-        match resolve(&topo, &edge_ref) {
-            Resolution::Bound { entity, .. } => assert_eq!(entity.index, after.index(), "{label}"),
-            other => panic!("{label}: the reference to the untouched edge: {other:?}"),
+        for (name, a, b, edge_ref, vertex_ref) in &references {
+            let (after, after_vertex) = edge_between(&topo, moved.solid, *a, *b);
+            match resolve(&topo, edge_ref) {
+                Resolution::Bound { entity, .. } => {
+                    assert_eq!(entity.index, after.index(), "{label}: {name}");
+                }
+                other => panic!("{label}: the reference to the untouched {name}: {other:?}"),
+            }
+            match resolve(&topo, vertex_ref) {
+                Resolution::Bound { entity, .. } => {
+                    assert_eq!(entity.index, after_vertex, "{label}: {name} end");
+                }
+                other => panic!("{label}: the reference to the untouched {name} end: {other:?}"),
+            }
         }
-        match resolve(&topo, &vertex_ref) {
-            Resolution::Bound { entity, .. } => assert_eq!(entity.index, after_vertex, "{label}"),
-            other => panic!("{label}: the reference to the untouched vertex: {other:?}"),
+        // Every result edge and vertex is an output of the move.
+        for edge in solid_edges(&topo, moved.solid).unwrap() {
+            reference_to(&topo, moved.op, EntityKind::Edge, edge.index());
+        }
+        for vertex in solid_vertices(&topo, moved.solid).unwrap() {
+            reference_to(&topo, moved.op, EntityKind::Vertex, vertex.index());
         }
     }
 }

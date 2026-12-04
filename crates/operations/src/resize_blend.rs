@@ -1119,6 +1119,11 @@ pub(crate) struct BlendMoveEntities {
     pub solid: SolidId,
     pub evolution: EvolutionMap,
     pub boundary_pairs: Vec<(EntityKey, EntityKey)>,
+    /// Claims of result edges and vertices with no identity pair
+    /// (generated, or unresolved naming their candidates), from a route
+    /// that accounts for every one; empty for the routes that record
+    /// identity pairs only.
+    pub boundary_events: Vec<(EntityKey, remus_topology::journal::EventDraft)>,
 }
 
 /// One rim blend of a resized cylindrical wall, removed to its sharp rim.
@@ -1565,32 +1570,43 @@ fn move_through_group(
     // the source entity with the same incidence through the face history,
     // as the journaled cylinder resize through a group records it
     // (`journal_ops::record_group_edit`): an edge between two faces the move
-    // kept is still that edge. Entities with no unique match name none.
-    let boundary_pairs = group_boundary_pairs(topo, solid, &edit).map_err(Some)?;
+    // kept is still that edge. Every result entity is claimed: identity
+    // pairs where the match is unique, generated or unresolved (with its
+    // candidates) where it is not.
+    let boundary = group_boundary_evolution(topo, solid, &edit).map_err(Some)?;
     Ok(BlendMoveEntities {
         solid: edit.solid,
         evolution: edit.evolution,
-        boundary_pairs,
+        boundary_pairs: boundary.identity_pairs(),
+        boundary_events: boundary.non_identity_events(),
     })
 }
 
-/// The edge and vertex identity pairs of a group route's result `edit` of
+/// The edge and vertex claims of a group route's result `edit` of
 /// `source`, induced from its face history
 /// ([`crate::boundary_evolution::induce_boundary_evolution`]). `source` is
-/// left untouched by the route, so its incidence is read after it.
-fn group_boundary_pairs(
+/// left untouched by the route, so its incidence is read after it. Several
+/// source entities can share one incidence (the arcs of a boss rim split by
+/// a fuse all lie between the boss wall and the block face; their ends
+/// meet the same faces), so a result entity with that incidence is bound
+/// to the one candidate with its exact geometry, an entity the edit left
+/// where it was
+/// ([`crate::boundary_evolution::BoundaryEvolution::bind_unchanged_by_geometry`]),
+/// and stays unresolved otherwise.
+fn group_boundary_evolution(
     topo: &Topology,
     source: SolidId,
     edit: &crate::blend_cluster::GroupEdit,
-) -> Result<Vec<(EntityKey, EntityKey)>, OperationsError> {
+) -> Result<crate::boundary_evolution::BoundaryEvolution, OperationsError> {
     let incidence = crate::boundary_evolution::SourceIncidence::capture(topo, source)?;
-    Ok(crate::boundary_evolution::induce_boundary_evolution(
+    let mut boundary = crate::boundary_evolution::induce_boundary_evolution(
         topo,
         &incidence,
         &edit.evolution,
         edit.solid,
-    )?
-    .identity_pairs())
+    )?;
+    boundary.bind_unchanged_by_geometry(topo, Tolerance::new().linear)?;
+    Ok(boundary)
 }
 
 /// The words of the translation's refusal when what it would carry reaches
@@ -1994,6 +2010,7 @@ fn remove_rebuild_suffix(
         solid: current_solid,
         evolution,
         boundary_pairs,
+        boundary_events: Vec::new(),
     })
 }
 
@@ -3420,6 +3437,7 @@ fn execute_translation(
             copied.face_map,
         )?,
         boundary_pairs,
+        boundary_events: Vec::new(),
     })
 }
 

@@ -272,6 +272,7 @@ pub fn move_with_cap_reblend(
             solid: result,
             evolution,
             boundary_pairs,
+            boundary_events: Vec::new(),
         },
         sampled,
     }))

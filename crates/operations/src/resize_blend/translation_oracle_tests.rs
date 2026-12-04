@@ -274,6 +274,7 @@ fn legacy_move_translation_invariant_blend_region(
             copied.face_map,
         )?,
         boundary_pairs,
+        boundary_events: Vec::new(),
     })
 }
 

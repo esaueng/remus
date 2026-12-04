@@ -84,17 +84,7 @@ pub(crate) fn edit_with_quality(
                     FaceMoveQuality::Exact
                 };
                 let moved = moved.entities;
-                Ok((
-                    (
-                        MoveFacesResult {
-                            solid: moved.solid,
-                            evolution: moved.evolution,
-                        },
-                        moved.boundary_pairs,
-                    ),
-                    quality,
-                    CapRebuild::Yes,
-                ))
+                Ok((moved.into(), quality, CapRebuild::Yes))
             })
         }
     }

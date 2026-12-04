@@ -2203,7 +2203,18 @@ route did on the private copy:
   entity with the same face incidence through the group's face history
   (`boundary_evolution::induce_boundary_evolution`), as the journaled
   cylinder resize through a group records it. Plain, journaled and
-  prepared moves share that route.
+  prepared moves share that route. Several source entities can share one
+  incidence: the four arcs of a boss's bottom rim all lie between the
+  boss wall and the block bottom, and their ends meet the same faces. A
+  result entity with such an incidence binds to the one candidate with
+  its exact geometry (a vertex within the linear tolerance of its
+  position; an edge on the same kind of curve whose ends and quarter
+  samples match, either way round), only when exactly one candidate
+  matches and no other result entity binds it; a source so bound is
+  struck from the candidates of the claims left unresolved. Every other
+  result entity is recorded as generated or unresolved with its
+  candidates, so each result edge and vertex is an output of the move
+  (re-check of the review).
 - **Prepared edits (review).** `PreparedGroupEdit::prepare_band` and
   `prepare_cylinder` read the group through the same cap-merge retry, so
   a prepared drag of a seam round or of the boss under it prepares where
@@ -2312,7 +2323,9 @@ keeps its two caps. The refusal tests check that a radius the merged copy
 cannot round (40 on seed 21), a move the sharp body cannot make (seed 998
 by +0.75, which inverts an edge), a move past the boss (seed 114) and a
 move the merged copy cannot make (seed 353 by +14) keep their refusal and
-leave the arena byte for byte unchanged. The seed 998 and seed 353
+leave the source solid byte for byte unchanged (its serialized document:
+the per-band attempt main makes before the group route still allocates
+arena slots on the R40 refusal). The seed 998 and seed 353
 refusals name the group route's failure.
 
 The review added:
@@ -2323,9 +2336,11 @@ The review added:
   history);
 - the prepared band commit at R40 refusing as the unprepared and the
   journaled edits do, with and without a preview first;
-- persistent references to seed 353's untouched bottom `x_min` edge and
-  its vertex, still bound after a journaled group move of the `x_max`
-  side, plain and prepared.
+- persistent references to seed 353's untouched bottom `x_min` edge, to
+  the quarter of its boss's bottom rim on the far side of the move, and
+  to their ends, still bound after a journaled group move of the `x_max`
+  side, plain and prepared, with every result edge and vertex recorded as
+  an output of the move.
 
 Fourteen of the sixteen tests fail on main; the two that pass there are
 refusal tests.

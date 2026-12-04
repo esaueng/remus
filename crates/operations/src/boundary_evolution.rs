@@ -42,6 +42,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use remus_math::vec::Point3;
 use remus_topology::Topology;
 use remus_topology::arena::Id;
 use remus_topology::explorer::{edge_to_face_map, solid_edges, solid_faces, solid_vertices};
@@ -179,6 +180,64 @@ impl BoundaryEvolution {
         pairs
     }
 
+    /// The journal events of every claim [`Self::identity_pairs`] leaves
+    /// out: generated and unresolved entities, so that a recorder taking
+    /// both claims every result edge and vertex once.
+    #[must_use]
+    pub(crate) fn non_identity_events(&self) -> Vec<(EntityKey, EventDraft)> {
+        self.journal_events()
+            .into_iter()
+            .filter(|(_, event)| {
+                matches!(
+                    event,
+                    EventDraft::Generated { .. } | EventDraft::Unresolved { .. }
+                )
+            })
+            .collect()
+    }
+
+    /// Settle [`UnresolvedReason::AmbiguousIncidence`] claims of entities
+    /// the operation left where they were, by exact geometry: a result
+    /// vertex binds to the one candidate within `tolerance` of its
+    /// position, a result edge to the one candidate on the same kind of
+    /// curve whose ends and interior samples (a quarter, half and three
+    /// quarters along its domain, matched either way round) are each
+    /// within `tolerance` of its own. A claim with no such candidate, or
+    /// with more than one, stays unresolved, and so does every claim that
+    /// binds a source another claim binds too: nothing is ever guessed.
+    /// A source bound this way survives whole as one result entity, so it
+    /// is struck from the candidates of the claims left unresolved; a
+    /// reference to it then resolves through the operation instead of
+    /// failing closed on a neighbour that might have absorbed it.
+    ///
+    /// `topo` must hold both the result and the untouched source the
+    /// candidates name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OperationsError`] if a claim names a dead handle.
+    pub(crate) fn bind_unchanged_by_geometry(
+        &mut self,
+        topo: &Topology,
+        tolerance: f64,
+    ) -> Result<(), OperationsError> {
+        let edges = bind_by_geometry(&self.edges, |subject, candidate| {
+            same_edge_geometry(topo, subject, candidate, tolerance)
+        })?;
+        let vertices = bind_by_geometry(&self.vertices, |subject, candidate| {
+            let at = |index| -> Result<_, OperationsError> {
+                let id = topo
+                    .vertex_id_from_index(index)
+                    .ok_or_else(|| dead("vertex", index))?;
+                Ok(topo.vertex(id)?.point())
+            };
+            Ok((at(subject)? - at(candidate)?).length() <= tolerance)
+        })?;
+        settle(&mut self.edges, &edges);
+        settle(&mut self.vertices, &vertices);
+        Ok(())
+    }
+
     /// The journal events for these claims, over arena keys.
     #[must_use]
     pub fn journal_events(&self) -> Vec<(EntityKey, EventDraft)> {
@@ -205,6 +264,110 @@ impl BoundaryEvolution {
         }
         events
     }
+}
+
+fn dead(kind: &str, index: usize) -> OperationsError {
+    OperationsError::InvalidInput {
+        reason: format!("{kind} index {index} is not live"),
+    }
+}
+
+/// The source each ambiguous-incidence claim of `claims` binds to under
+/// `matches`: only claims with exactly one matching candidate, and only
+/// sources no second claim binds.
+fn bind_by_geometry(
+    claims: &BTreeMap<usize, BoundaryEvent>,
+    mut matches: impl FnMut(usize, usize) -> Result<bool, OperationsError>,
+) -> Result<Vec<(usize, usize)>, OperationsError> {
+    let mut bound: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (&subject, event) in claims {
+        let BoundaryEvent::Unresolved {
+            candidates,
+            reason: UnresolvedReason::AmbiguousIncidence,
+        } = event
+        else {
+            continue;
+        };
+        let mut found = None;
+        let mut unique = true;
+        for &candidate in candidates {
+            if matches(subject, candidate)? {
+                unique &= found.is_none();
+                found = Some(candidate);
+            }
+        }
+        if let (Some(source), true) = (found, unique) {
+            bound.entry(source).or_default().push(subject);
+        }
+    }
+    Ok(bound
+        .into_iter()
+        .filter_map(|(source, subjects)| match subjects.as_slice() {
+            [subject] => Some((*subject, source)),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Record each `(subject, source)` binding of `bound` as `modified`, and
+/// strike its source from every claim still unresolved: a source that
+/// survives whole as one result entity is absorbed by no other.
+fn settle(claims: &mut BTreeMap<usize, BoundaryEvent>, bound: &[(usize, usize)]) {
+    let sources: BTreeSet<usize> = bound.iter().map(|&(_, source)| source).collect();
+    for event in claims.values_mut() {
+        if let BoundaryEvent::Unresolved { candidates, .. } = event {
+            candidates.retain(|candidate| !sources.contains(candidate));
+        }
+    }
+    for &(subject, from) in bound {
+        claims.insert(subject, BoundaryEvent::Modified { from });
+    }
+}
+
+/// The ends and the interior samples (a quarter, half and three quarters
+/// along its domain) of edge `index`, with its curve kind.
+fn edge_trace(
+    topo: &Topology,
+    index: usize,
+) -> Result<(&'static str, [Point3; 5]), OperationsError> {
+    let id = topo
+        .edge_id_from_index(index)
+        .ok_or_else(|| dead("edge", index))?;
+    let edge = topo.edge(id)?;
+    let start = topo.vertex(edge.start())?.point();
+    let end = topo.vertex(edge.end())?.point();
+    let (t0, t1) = edge.domain_with_endpoints(start, end);
+    let at = |s: f64| {
+        edge.curve()
+            .evaluate_with_endpoints(t0 + (t1 - t0) * s, start, end)
+    };
+    Ok((
+        edge.curve().type_tag(),
+        [start, at(0.25), at(0.5), at(0.75), end],
+    ))
+}
+
+/// Whether edges `a` and `b` run along the same kind of curve through the
+/// same five points (ends and interior samples, either way round), each
+/// within `tolerance`.
+fn same_edge_geometry(
+    topo: &Topology,
+    a: usize,
+    b: usize,
+    tolerance: f64,
+) -> Result<bool, OperationsError> {
+    let (kind_a, trace_a) = edge_trace(topo, a)?;
+    let (kind_b, trace_b) = edge_trace(topo, b)?;
+    if kind_a != kind_b {
+        return Ok(false);
+    }
+    let close = |p: Point3, q: Point3| (p - q).length() <= tolerance;
+    let forward = trace_a.iter().zip(&trace_b).all(|(&p, &q)| close(p, q));
+    let backward = trace_a
+        .iter()
+        .zip(trace_b.iter().rev())
+        .all(|(&p, &q)| close(p, q));
+    Ok(forward || backward)
 }
 
 /// Result-aware completeness of a face map plus its boundary claims.
@@ -579,6 +742,56 @@ mod tests {
         assert_eq!(report.phantom, vec![40]);
         assert_eq!(report.unresolved_outputs, vec![2]);
         assert!(!report.is_accounted());
+    }
+
+    #[test]
+    fn geometry_binds_only_unique_unshared_matches_and_strikes_them() {
+        let ambiguous = |candidates: &[usize]| BoundaryEvent::Unresolved {
+            candidates: candidates.to_vec(),
+            reason: UnresolvedReason::AmbiguousIncidence,
+        };
+        let mut edges = claims(&[
+            // One match: bound.
+            (1, ambiguous(&[10, 11, 12])),
+            // A changed neighbour: no match, keeps the unbound candidates.
+            (2, ambiguous(&[10, 11, 12])),
+            // Two matches: stays unresolved.
+            (3, ambiguous(&[20, 21])),
+            // Both bind source 30: neither is bound.
+            (4, ambiguous(&[30, 31])),
+            (5, ambiguous(&[30, 31])),
+            // Not an incidence ambiguity: never rebound.
+            (
+                6,
+                BoundaryEvent::Unresolved {
+                    candidates: vec![10],
+                    reason: UnresolvedReason::UnmappedIncidentFace,
+                },
+            ),
+            (7, BoundaryEvent::Modified { from: 40 }),
+        ]);
+        let same = |subject: usize, candidate: usize| {
+            Ok(matches!(
+                (subject, candidate),
+                (1 | 6, 10) | (3, 20 | 21) | (4 | 5, 30) | (7, 41)
+            ))
+        };
+        let bound = bind_by_geometry(&edges, same).unwrap();
+        assert_eq!(bound, vec![(1, 10)]);
+        settle(&mut edges, &bound);
+        assert_eq!(edges[&1], BoundaryEvent::Modified { from: 10 });
+        assert_eq!(edges[&2], ambiguous(&[11, 12]));
+        assert_eq!(edges[&3], ambiguous(&[20, 21]));
+        assert_eq!(edges[&4], ambiguous(&[30, 31]));
+        assert_eq!(edges[&5], ambiguous(&[30, 31]));
+        assert_eq!(
+            edges[&6],
+            BoundaryEvent::Unresolved {
+                candidates: Vec::new(),
+                reason: UnresolvedReason::UnmappedIncidentFace,
+            }
+        );
+        assert_eq!(edges[&7], BoundaryEvent::Modified { from: 40 });
     }
 
     #[test]

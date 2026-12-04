@@ -496,7 +496,7 @@ fn multi_edit(
             evolution: exact_face_evolution(topo, &source_faces, moved.solid, moved.face_map)?,
         };
         validate_moved_solid(topo, faces, result.solid)?;
-        Ok((result, boundary_pairs))
+        Ok((result, boundary_pairs.into()))
     })();
     if outcome.is_err() {
         snapshot.restore(topo);
