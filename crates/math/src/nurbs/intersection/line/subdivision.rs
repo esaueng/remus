@@ -317,6 +317,181 @@ fn line_meets_box(origin: Point3, dir: Vec3, bounds: Aabb3, pad: [f64; 3]) -> bo
     true
 }
 
+/// The same line through the point nearest the surface's box centre: the
+/// control values and Newton residuals are differences from the origin, so a
+/// far origin would otherwise inflate the round-off allowance although
+/// sliding the origin along the line changes nothing.
+fn rebased_line(hull: &SpanHull, line: LineQuery) -> LineQuery {
+    let centre = hull.boxes[0].center();
+    let along = (centre - line.origin).dot(line.direction) / line.dir_len_sq;
+    // One rounding per component (`fma`): `O + d·s` with a far origin
+    // cancels, and rounding `d_i·s` separately would shift the line sideways
+    // by ~ulp(|O|). Rounding in `s` itself only slides the origin along it.
+    let (o, d) = (line.origin, line.direction);
+    LineQuery {
+        origin: Point3::new(
+            d.x().fma(along, o.x()),
+            d.y().fma(along, o.y()),
+            d.z().fma(along, o.z()),
+        ),
+        ..line
+    }
+}
+
+/// [`ROUNDOFF`] per axis, scaled by the larger of the surface's control
+/// points and the (rebased) line origin along that axis.
+fn rounding_pad(hull: &SpanHull, line: LineQuery) -> [f64; 3] {
+    let mut pad = [0.0; 3];
+    for axis in 0..3 {
+        pad[axis] = ROUNDOFF * hull.axis_magnitude[axis].max(line.origin.0[axis].abs());
+    }
+    pad
+}
+
+/// Two unit normals of planes through a line, and the rounding allowance of
+/// a plane distance `n · (P - O)` computed with each.
+struct LineFrame {
+    n1: Vec3,
+    n2: Vec3,
+    slack_f: f64,
+    slack_g: f64,
+}
+
+impl LineFrame {
+    fn new(line: LineQuery, pad: [f64; 3]) -> Self {
+        let dir_len = line.dir_len_sq.sqrt();
+        let unit = line.direction * (1.0 / dir_len);
+        // Any axis not parallel to the line gives a frame; take the least
+        // aligned one.
+        let axis = if unit.x().abs() <= unit.y().abs() && unit.x().abs() <= unit.z().abs() {
+            Vec3::new(1.0, 0.0, 0.0)
+        } else if unit.y().abs() <= unit.z().abs() {
+            Vec3::new(0.0, 1.0, 0.0)
+        } else {
+            Vec3::new(0.0, 0.0, 1.0)
+        };
+        let n1 = unit.cross(axis);
+        let n1 = n1 * (1.0 / n1.length());
+        let n2 = unit.cross(n1);
+        let plane_slack = |n: Vec3| (0..3).map(|axis| n.0[axis].abs() * pad[axis]).sum::<f64>();
+        Self {
+            n1,
+            n2,
+            slack_f: plane_slack(n1),
+            slack_g: plane_slack(n2),
+        }
+    }
+}
+
+/// Whether no point of `surface` lies within reach of `line`, so neither pass
+/// of [`super::intersect_line_nurbs_with_grid`] can report a hit.
+///
+/// Every hit either pass reports is a surface evaluation at an in-domain
+/// parameter within [`super::line_hit_reach`] (`r`) of the caller's line. With
+/// positive weights each knot span of the surface lies in the convex hull of
+/// its control points, and each leaf block of the span tree in its box. So a
+/// line farther than `r` from every block box, or from every span's control
+/// hull, gets no hit, and the grid's Newton refinements and the completion
+/// pass need not run: they would return nothing.
+///
+/// The test uses the completion pass's rebased line and plane frame and
+/// asks for `far = 2r`:
+///
+/// - a block box is skipped when the slab test misses it grown by
+///   `pad + far` per axis, which holds the `far`-ball around each of its
+///   points beyond the slab test's and the rebase's rounding;
+/// - a block or a span is cleared when every control value of one plane
+///   distance is beyond `2 slack + far` on one side. The computed values are
+///   within `slack` of the exact ones, so every exact control value, and
+///   with it the whole patch, is beyond `slack + far`. The computed normals
+///   are unit and perpendicular to the line to a few roundings; their tilt
+///   moves a plane distance by a few `ε` times the extent along the line of
+///   the patch from the rebased origin (at most `2√3` times the largest
+///   coordinate), far below `slack`, which is at least `ROUNDOFF / √3`
+///   times it. So the patch is farther than `far` from the rebased line,
+///   which lies within one rounding (inside `pad`) of the caller's, and so
+///   farther than `r` from the caller's.
+///
+/// Returns `false` (cannot certify) for a hull that does not index
+/// `surface`, or when some span stays within reach.
+pub(super) fn line_misses_surface(
+    surface: &NurbsSurface,
+    hull: &SpanHull,
+    line: LineQuery,
+) -> bool {
+    if hull.boxes.is_empty() || !hull.fits(surface) {
+        return false;
+    }
+    let magnitude = hull.axis_magnitude.iter().copied().fold(0.0_f64, f64::max);
+    let far = 2.0 * super::line_hit_reach(magnitude, line.origin);
+    if !far.is_finite() {
+        return false;
+    }
+    let line = rebased_line(hull, line);
+    let mut pad = rounding_pad(hull, line);
+    let frame = LineFrame::new(line, pad);
+    let (cleared_f, cleared_g) = (
+        2.0_f64.mul_add(frame.slack_f, far),
+        2.0_f64.mul_add(frame.slack_g, far),
+    );
+    if !(cleared_f.is_finite() && cleared_g.is_finite()) {
+        return false;
+    }
+    for p in &mut pad {
+        *p += far;
+    }
+    let cps = surface.control_points();
+    let (mut window_f, mut window_g) = (Vec::new(), Vec::new());
+    let (mut f, mut g) = (Vec::new(), Vec::new());
+    let mut stack = vec![(0_usize, hull.root())];
+    while let Some((slot, range)) = stack.pop() {
+        if !line_meets_box(line.origin, line.direction, hull.boxes[slot], pad) {
+            continue;
+        }
+        if let Some((left, right)) = range.split() {
+            let right_slot = slot + 1 + (2 * left.leaves() - 1);
+            stack.push((right_slot, right));
+            stack.push((slot + 1, left));
+            continue;
+        }
+        let (us, vs) = hull.block_spans(range.u0, range.v0);
+        let (rows, cols) = hull.control_window(&us, &vs);
+        let width = cols.len();
+        window_f.clear();
+        window_g.clear();
+        for row in &cps[rows.clone()] {
+            for &point in &row[cols.clone()] {
+                let rel = point - line.origin;
+                window_f.push(frame.n1.dot(rel));
+                window_g.push(frame.n2.dot(rel));
+            }
+        }
+        if one_signed(&window_f, cleared_f) || one_signed(&window_g, cleared_g) {
+            continue;
+        }
+        for ui in us {
+            for vi in vs.clone() {
+                let (ku, kv) = (hull.u_spans[ui], hull.v_spans[vi]);
+                let (row0, col0) = (
+                    ku - hull.degree_u - rows.start,
+                    kv - hull.degree_v - cols.start,
+                );
+                f.clear();
+                g.clear();
+                for a in 0..=hull.degree_u {
+                    let at = (row0 + a) * width + col0;
+                    f.extend_from_slice(&window_f[at..=at + hull.degree_v]);
+                    g.extend_from_slice(&window_g[at..=at + hull.degree_v]);
+                }
+                if !(one_signed(&f, cleared_f) || one_signed(&g, cleared_g)) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Whether every value is on one side of zero by more than `slack`, the
 /// rounding allowance of the computed control values.
 fn one_signed(values: &[f64], slack: f64) -> bool {
@@ -571,47 +746,17 @@ pub(super) fn complete_line_roots(
         return;
     }
     let caller_origin = line.origin;
-    // The same line through the point nearest the surface's box centre: the
-    // control values and Newton residuals are differences from the origin,
-    // so a far origin would otherwise inflate the round-off allowance below
-    // although sliding the origin along the line changes nothing.
-    let centre = hull.boxes[0].center();
-    let along = (centre - line.origin).dot(line.direction) / line.dir_len_sq;
-    // One rounding per component (`fma`): `O + d·s` with a far origin
-    // cancels, and rounding `d_i·s` separately would shift the line sideways
-    // by ~ulp(|O|). Rounding in `s` itself only slides the origin along it.
-    let (o, d) = (line.origin, line.direction);
-    let line = LineQuery {
-        origin: Point3::new(
-            d.x().fma(along, o.x()),
-            d.y().fma(along, o.y()),
-            d.z().fma(along, o.z()),
-        ),
-        ..line
-    };
-    let dir_len = line.dir_len_sq.sqrt();
-    let mut pad = [0.0; 3];
-    for axis in 0..3 {
-        pad[axis] = ROUNDOFF * hull.axis_magnitude[axis].max(line.origin.0[axis].abs());
-    }
+    let line = rebased_line(hull, line);
+    let pad = rounding_pad(hull, line);
     if !line_meets_box(line.origin, line.direction, hull.boxes[0], pad) {
         return;
     }
-    let unit = line.direction * (1.0 / dir_len);
-    // Any axis not parallel to the line gives a frame; take the least
-    // aligned one.
-    let axis = if unit.x().abs() <= unit.y().abs() && unit.x().abs() <= unit.z().abs() {
-        Vec3::new(1.0, 0.0, 0.0)
-    } else if unit.y().abs() <= unit.z().abs() {
-        Vec3::new(0.0, 1.0, 0.0)
-    } else {
-        Vec3::new(0.0, 0.0, 1.0)
-    };
-    let n1 = unit.cross(axis);
-    let n1 = n1 * (1.0 / n1.length());
-    let n2 = unit.cross(n1);
-    let plane_slack = |n: Vec3| (0..3).map(|axis| n.0[axis].abs() * pad[axis]).sum::<f64>();
-    let (slack_f, slack_g) = (plane_slack(n1), plane_slack(n2));
+    let LineFrame {
+        n1,
+        n2,
+        slack_f,
+        slack_g,
+    } = LineFrame::new(line, pad);
 
     let mut pass = Completion {
         surface,

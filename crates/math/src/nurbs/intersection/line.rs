@@ -11,6 +11,8 @@ mod subdivision;
 
 #[cfg(test)]
 mod bump_oracle_tests;
+#[cfg(test)]
+mod certificate_tests;
 
 /// Intersect a line (ray) with a NURBS surface.
 ///
@@ -311,17 +313,37 @@ pub fn intersect_line_nurbs_with_grid(
     if dir_len_sq < 1e-20 {
         return Err(MathError::ZeroVector);
     }
+    let line = LineQuery {
+        origin: ray_origin,
+        direction: ray_dir,
+        dir_len_sq,
+    };
+    // A line that stays out of reach of every knot span gets no hit from
+    // either pass; skip the seed scan and its Newton refinements.
+    if subdivision::line_misses_surface(surface, &grid.hull, line) {
+        return Ok(Vec::new());
+    }
+    Ok(solve_line_nurbs(surface, grid, line))
+}
+
+/// The grid pass and the completion pass of
+/// [`intersect_line_nurbs_with_grid`], for a line with a valid direction.
+fn solve_line_nurbs(
+    surface: &NurbsSurface,
+    grid: &LineSurfaceSeedGrid,
+    line: LineQuery,
+) -> Vec<IntersectionPoint> {
+    let LineQuery {
+        origin: ray_origin,
+        direction: ray_dir,
+        dir_len_sq,
+    } = line;
     // Sample surface points and compute distance to ray.
     let candidates = seed_candidates(grid, ray_origin, ray_dir, dir_len_sq);
 
     // Refinements share only immutable surface evaluations, never Newton
     // outcomes: the remaining iteration budget can differ at the same UV.
     let mut workspace = NewtonWorkspace::default();
-    let line = LineQuery {
-        origin: ray_origin,
-        direction: ray_dir,
-        dir_len_sq,
-    };
     let (u_min, u_max) = surface.domain_u();
     let (v_min, v_max) = surface.domain_v();
     let domain = [u_min, u_max, v_min, v_max];
@@ -363,7 +385,7 @@ pub fn intersect_line_nurbs_with_grid(
         &mut results,
     );
 
-    Ok(results)
+    results
 }
 
 /// Convergence target and final-check residual of a grid-seeded refinement.
