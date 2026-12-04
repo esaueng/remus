@@ -2151,7 +2151,8 @@ cases every route declined, and the caller saw the per-band refusal.
 ### Buckets
 
 The cases were bucketed by the refusal's message, then by what the group
-route did on the private copy:
+route did on the private copy (on main at `8e68ca19`, before #2144; the
+results below are on the later main):
 
 | Edit | Per-band refusal | Cases | Body | With the fix |
 | --- | --- | ---: | --- | --- |
@@ -2214,7 +2215,8 @@ route did on the private copy:
   struck from the candidates of the claims left unresolved. Every other
   result entity is recorded as generated or unresolved with its
   candidates, so each result edge and vertex is an output of the move
-  (re-check of the review).
+  (re-check of the review). The move through a neighbour's group (#2144),
+  which recorded no edge or vertex claim either, takes the same claims.
 - **Prepared edits (review).** `PreparedGroupEdit::prepare_band` and
   `prepare_cylinder` read the group through the same cap-merge retry, so
   a prepared drag of a seam round or of the boss under it prepares where
@@ -2227,74 +2229,89 @@ route did on the private copy:
 ### Results
 
 Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`
-profile, on main at `8e68ca19`. The machine was shared, so main and the
-branch ran at the same time, 6 workers each, and saw the same load. An
-earlier pair of runs on `20b7ce54` gave the same verdict for every case.
-The baseline is regenerated from the branch run, and the gate passes
-against it.
+profile, on main at `42a6d75d` (with #2144, #2149 and #2151). The machine
+was shared, so main and the branch ran at the same time, 6 workers each,
+and saw the same load. The baseline is regenerated from the branch run,
+and the gate passes against it.
 
 | Verdict | Main | With the fix |
 | --- | ---: | ---: |
-| `pass` | 3,182 | 3,257 |
-| `gap` | 1,073 | 994 |
+| `pass` | 3,287 | 3,366 |
+| `gap` | 904 | 816 |
 | `mislabelled_limit` | 0 | 0 |
-| `limit` | 372 | 374 |
+| `limit` | 386 | 388 |
 | `wrong` | 0 | 0 |
-| `inconclusive` | 287 | 289 |
-| `skipped` | 1,086 | 1,086 |
+| `inconclusive` | 331 | 338 |
+| `skipped` | 1,092 | 1,092 |
 
-The gap rate falls from 0.232 to 0.215. No case that passes on main stops
-passing. The class changes:
+The gap rate falls from 0.198 to 0.179. No case that passes on main stops
+passing, and no run timed out or crashed. The class changes are the only
+differences between the two runs:
 
 | Class | Main | With the fix |
 | --- | ---: | ---: |
 | `gap` `blend_radius` `unproven` `resize-blend-failed` | 93 | 39 |
-| `gap` `move_face` `unproven` `resize-blend-failed` | 67 | 42 |
-| `limit` `move_face` `unproven` `resize-blend-failed` | 21 | 23 |
-| `inconclusive` `move_face` `undecided: surface` | 17 | 19 |
+| `gap` `move_face` `unproven` `resize-blend-failed` | 72 | 38 |
+| `limit` `move_face` `unproven` `resize-blend-failed` | 22 | 24 |
+| `inconclusive` `move_face` `undecided: surface` | 46 | 48 |
+| `inconclusive` `move_face` `undecided: surface,volume` | 1 | 2 |
+| `inconclusive` `move_face` `allowance_blend: differs surface within the blend band` | 0 | 2 |
+| `inconclusive` `move_face` `allowance_blend: differs surface,volume within the blend band` | 0 | 2 |
 
-54 `blend_radius` cases and 21 `move_face` cases move from `gap` to `pass`.
-Two classes rise:
+54 `blend_radius` cases and 25 `move_face` cases move from `gap` to `pass`.
+Nine `move_face` gaps now build or reach a limit without passing:
 
-- **`limit` `resize-blend-failed` (+2, seed 272 rungs 0 and 1).** The case
-  runs a history-mode offset before the edit. On main that offset refused,
-  so the case was a gap. The offset now builds through the group route.
-  The final move then refuses where the twin shows the boss detached, so
-  the generator scores it as a limit. The refusal's kind and code are
-  main's.
-- **`inconclusive` `undecided: surface` (+2, seed 193 rungs 2 and 3).** The
-  move now builds. Volume and census match the twin exactly, and the
-  surface gap the oracle measures equals the twin's own gap at the band
-  edge, but 454 points are left unmeasured. The oracle does not decide, so
-  it neither passes nor fails the case.
+- **`limit` (+2, seed 272 rungs 0 and 1).** The case runs a history-mode
+  offset before the edit. On main that offset refused, so the case was a
+  gap. The offset now builds through the group route. The final move then
+  refuses where the twin shows the boss detached, so the generator scores
+  it as a limit. The refusal's kind and code are main's.
+- **`undecided` (+3, seed 193 rungs 2 to 4).** The move now builds. On
+  rungs 2 and 3 volume and census match the twin exactly, and the surface
+  gap the oracle measures equals the twin's own gap at the band edge, but
+  454 points are left unmeasured; rung 4 is the same move further, within
+  1e-4 of the twin's volume. The oracle does not decide.
+- **`allowance_blend` (+4, seed 243 rungs 1 to 4, new with #2144's sharp
+  moves).** The move of `x_min` into a boss with R3 seam rounds now builds.
+  Its seam round is an exact R3 cylinder with circular rim edges. The twin
+  rounds the same seam with a walked NURBS band on that same cylinder (every
+  sampled point at distance 3 from its axis), but bounds the block top and
+  bottom with straight chords between the band's contacts instead of its
+  arcs. Every surface point the oracle finds 1.39 away from the edited
+  body lies on those chords, so the difference is the twin's. The oracle
+  scores the differences inside the blend band as inconclusive.
+
+Main's committed baseline does not match main: 13 baseline-passing cases
+(seeds 238, 280, 745 and 773) refuse on main and on the branch alike
+(`support-surface intersection produced 1 records and 0 replacement
+edges`), and some classes away from this work drifted. The regenerated
+baseline takes main's behaviour for them; none of them changes here.
 
 Latency (edit under test, from the same pair of runs):
 
-| Cases | Main median | With the fix median |
+| Cases | Main | With the fix |
 | --- | ---: | ---: |
-| passing in both (3,182) | 28.5 ms | 28.1 ms |
-| `blend_radius` passing in both (179) | 39.4 ms | 37.8 ms |
-| `move_face` passing in both (1,067) | 20.8 ms | 20.8 ms |
-| `boss_radius` passing in both (1,936) | 62.3 ms | 64.6 ms |
-| newly passing `blend_radius` (54) | refused | 484 ms (max 562 ms) |
-| newly passing `move_face` (21) | refused | 146 ms |
-| every decided case (4,914) | 21.1 ms | 24.4 ms |
+| passing in both (3,287), median | 28.1 ms | 28.0 ms |
+| `move_face` passing in both (1,150), median | 23.6 ms | 23.7 ms |
+| `boss_radius` passing in both (1,958), median | 65.1 ms | 60.7 ms |
+| `blend_radius` passing in both (179), mean | 79.3 ms | 84.5 ms |
+| newly passing `blend_radius` (54), median | refused | 398 ms (max 553 ms) |
+| newly passing `move_face` (25), median | refused | 143 ms (max 233 ms) |
 
-Per case, the median ratio of branch to main time is 1.00 for edits that
-pass in both, for each of `blend_radius`, `move_face` and `boss_radius`.
-The slowest outliers in the parallel runs (seeds 273, 635 and 638) took
-the same time on both binaries when run alone three times each, so the
-spread is load. The median over every decided case rises because the 75
-newly passing cases were quick refusals on main. A band resize through
-the group route removes the group, rounds it again and checks the result,
-so it costs about half a second.
+Per case, the median ratio of branch to main time for edits that pass in
+both is 0.999 for `blend_radius`, 0.998 for `move_face` and 0.996 for
+`boss_radius`. The `blend_radius` times are bimodal, with the median between
+the modes (the 45th and 55th percentiles are equal on both binaries), so
+the table gives the mean. Its rise comes from seeds 904 and 732, which ran
+about 1.5 times slower on the branch in the parallel runs. Run alone, three
+times each, they take the same time on both binaries (seed 904 rung 5: 218
+to 222 ms on each), so the spread is load. A band resize through the group
+route removes the group, rounds it again and checks the result, so it costs
+about half a second.
 
-After the review fixes, a second pair of runs on the same main gave the same
-verdict for every case, on both binaries, and the regenerated baseline is
-unchanged. That pair ran under heavier load (medians of 45.8 and 45.7 ms
-over the 3,182 cases passing in both), and the per-case median ratio of
-branch to main time for edits passing in both was 1.00 for `blend_radius`,
-0.997 for `move_face` and 0.993 for `boss_radius`.
+Earlier pairs on `20b7ce54` and `8e68ca19` (before #2144) gave the same
+verdict on both binaries for every case and the same picture: 54
+`blend_radius` and 21 `move_face` gaps closed, no pass lost.
 
 ### Tests
 
@@ -2345,6 +2362,13 @@ The review added:
 Fourteen of the sixteen tests fail on main; the two that pass there are
 refusal tests.
 
+The re-check also added a test to `regress_move_face_beside_boss_round.rs`:
+a journaled move through a neighbour's group (seed 137), plain and
+prepared, keeps references to an untouched block edge and its vertex and
+records every result edge and vertex. It fails without the fix. The replay
+test's two-band resize moves from seed 258 case 0, which now builds, to
+seed 318 case 0, which still refuses.
+
 ### Follow-ups
 
 - **Seam rounds still refused (17 `blend_radius` cases, seeds 318, 432 and
@@ -2365,3 +2389,9 @@ refusal tests.
   997).** The translation refuses before the group route is tried: a line
   edge that would reverse, a swept face reaching a nonadjacent face, or a
   blend face reaching a cylinder support.
+- **The twin's chord rim (seed 243).** A fresh R3 fillet of the boss seam
+  after the block side moves into the boss bounds the block top and bottom
+  with straight chords between the band's contacts. The face it rounds is
+  on the right cylinder; the rims are not on it.
+- **Main's baseline.** 13 baseline-passing cases refuse on main at
+  `42a6d75d`; this baseline records them as main does.
