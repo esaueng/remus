@@ -627,13 +627,17 @@ fn both_rungs_share_one_witness() {
 
 /// Grown over the block corner beside it, the rebuild meets the corner
 /// guard (a real edge reaching into the wall, which a fresh construction
-/// solves again): the fallback never bypasses it, and the certificate's
-/// refusal stands unchanged on the wire.
+/// solves again): the rebuild rung never bypasses it, so the journaled
+/// resize keeps the certificate's refusal unchanged on the wire. The plain
+/// one builds the fresh part with the boolean rung, whose witness builds
+/// since the coplanar arc sections and the unified wall's ruling trim
+/// (`tests/regress_boss_resize_wall_contact.rs`).
 #[test]
 fn a_rebuild_the_corner_guard_stops_keeps_the_refusal() {
     assert_refuses_unchanged(SEED_57, 8.75, |topo, solid, face| {
-        resize_cylindrical_face(topo, solid, face, 8.75)
+        journaled(topo, solid, face, 8.75)
     });
+    builds_the_fresh_part_with_another_topology(SEED_57, 8.75);
 }
 
 /// Shrunk below the radius of the block corner it absorbs, the boss must

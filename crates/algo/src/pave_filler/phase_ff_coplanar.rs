@@ -472,6 +472,13 @@ fn create_boundary_sections(
                 tol,
                 qualified_splines.contains(&eid),
             )?
+            || arc_within_section_on_target(
+                topo,
+                index.curves_of(arena, face_a, face_b),
+                target.face,
+                eid,
+                tol,
+            )?
         {
             continue;
         }
@@ -826,6 +833,110 @@ fn matching_boundary_section_exists<'s>(
         close(m, edge_mid)
             && ((close(s, p_start) && close(e, p_end)) || (close(s, p_end) && close(e, p_start)))
     }))
+}
+
+/// Whether a circular boundary edge lies whole within an existing section of
+/// the target face with a face the edge bounds.
+///
+/// A coplanar pass projects a boundary edge into the target by its chord, and
+/// a chord is not the arc: wherever the arc already runs as a section of the
+/// target, the chord is a second, different curve between points of the same
+/// circle, and the splitter cannot reconcile the two (a lens of chord and
+/// arc). [`matching_boundary_section_exists`] skips the chord when one section
+/// matches the edge end to end; a section phase FF clipped to the target is
+/// often longer than the edge, which the operand splits at its own vertices.
+///
+/// The edge is skipped here only when, exactly:
+///
+/// - a section of `target` with a face `X` lies on the edge's own circle
+///   (centre and radius within ten linear tolerances, parallel normals);
+/// - the edge is an edge of `X`, so the section is `X`'s own trace along the
+///   edge: no later pass drops a piece of it that runs along `X`'s boundary
+///   (the section-pave pass drops a leaf only when it is certified strictly off
+///   its face);
+/// - the edge's whole arc, read in the section circle's own angle from its
+///   centre (so a far frame or a large radius costs no precision beyond the
+///   circle's), lies within the section's parameter range, widened by ten
+///   linear tolerances of arc length; and the edge's ends and midpoint lie on
+///   the section's circle within ten linear tolerances.
+///
+/// The target then already carries the edge's exact trace, and the chord
+/// would only add a wrong copy of it.
+fn arc_within_section_on_target<'s>(
+    topo: &Topology,
+    sections: impl Iterator<Item = &'s IntersectionCurveDS>,
+    target: FaceId,
+    eid: remus_topology::edge::EdgeId,
+    tol: Tolerance,
+) -> Result<bool, AlgoError> {
+    use std::f64::consts::TAU;
+    let edge = topo.edge(eid)?;
+    let EdgeCurve::Circle(circle) = edge.curve() else {
+        return Ok(false);
+    };
+    let (d0, d1) =
+        super::helpers::authoritative_edge_domain(edge, eid, "coplanar contained-arc check")?;
+    let sweep = d1 - d0;
+    if !(sweep > 0.0 && sweep < TAU) {
+        return Ok(false);
+    }
+    let (p_start, p_end) = (
+        topo.vertex(edge.start())?.point(),
+        topo.vertex(edge.end())?.point(),
+    );
+    let p_mid = circle.evaluate(0.5 * (d0 + d1));
+    let near = 10.0 * tol.linear;
+    for section in sections {
+        let other = if section.face_a == target {
+            section.face_b
+        } else if section.face_b == target {
+            section.face_a
+        } else {
+            continue;
+        };
+        let EdgeCurve::Circle(existing) = &section.curve else {
+            continue;
+        };
+        let radius = existing.radius();
+        if (existing.center() - circle.center()).length() > near
+            || (radius - circle.radius()).abs() > near
+            || existing.normal().cross(circle.normal()).length() > tol.angular.max(1e-9)
+            || radius <= near
+        {
+            continue;
+        }
+        let on_circle = |point: Point3| {
+            let offset = point - existing.center();
+            let axial = offset.dot(existing.normal());
+            let radial = (offset - existing.normal() * axial).length();
+            axial.abs() <= near && (radial - radius).abs() <= near
+        };
+        if !(on_circle(p_start) && on_circle(p_end) && on_circle(p_mid)) {
+            continue;
+        }
+        let (s0, s1) = section.t_range;
+        if !(s0.is_finite() && s1.is_finite() && s1 > s0 && s1 - s0 <= TAU) {
+            continue;
+        }
+        // The edge's arc as an interval of the section circle's angle: it
+        // turns with the section's angle when the normals agree, against it
+        // otherwise.
+        let along = existing.normal().dot(circle.normal()) > 0.0;
+        let start = existing.project(p_start);
+        let low = if along { start } else { start - sweep };
+        let slack = near / radius;
+        let low = low + TAU * ((s0 - slack - low) / TAU).ceil();
+        if low + sweep > s1 + slack {
+            continue;
+        }
+        if remus_topology::explorer::face_edges(topo, other)?.contains(&eid) {
+            log::debug!(
+                "FF-coplanar: arc edge {eid:?} lies within section of {target:?} and {other:?}; no chord"
+            );
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// True when a boundary edge is a shared boundary segment of the target face:
@@ -2186,5 +2297,142 @@ mod tests {
             "{matched} of {compared} matched the arc's ends"
         );
         assert!(crossed > 100, "only {crossed} arcs crossed their target");
+    }
+
+    /// The section edges `create_boundary_sections` adds for an arc of the
+    /// circle of `radius` centred `(shift, 0)` from angle `trim.0` to
+    /// `trim.1` against the rectangle `[0.6, 1.1] × [-0.6, -0.2]` (scaled by
+    /// `radius`, moved by `shift`), which the arc's chord crosses, with one
+    /// section of the rectangle on the arc's circle over `range`. The
+    /// section's other face is the face whose loop the arc bounds (with
+    /// `owned`), or a face of a separate copy of the arc.
+    fn owned_arc_sections(
+        (radius, shift): (f64, f64),
+        trim: (f64, f64),
+        range: Option<(f64, f64)>,
+        owned: bool,
+    ) -> usize {
+        let mut topo = Topology::new();
+        let circle = plane_circle(shift, 0.0, radius);
+        let at = |x: f64, y: f64| (shift + radius * x, radius * y);
+        let corners = [at(0.6, -0.6), at(1.1, -0.6), at(1.1, -0.2), at(0.6, -0.2)];
+        let target = oracle_polygon(&mut topo, &corners);
+        let point = |t: f64| {
+            let p = circle.evaluate(t);
+            (p.x(), p.y())
+        };
+        let owner = oracle_loop(
+            &mut topo,
+            &[
+                (point(trim.0), Some((circle.clone(), trim.0, trim.1))),
+                (point(trim.1), None),
+                ((shift, 0.0), None),
+            ],
+        );
+        let eid = if owned {
+            remus_topology::explorer::face_edges(&topo, owner)
+                .unwrap()
+                .into_iter()
+                .find(|&edge| matches!(topo.edge(edge).unwrap().curve(), EdgeCurve::Circle(_)))
+                .unwrap()
+        } else {
+            circle_arc(&mut topo, &circle, trim)
+        };
+        let source = oracle_polygon(&mut topo, &[at(5.0, 5.0), at(6.0, 5.0), at(6.0, 6.0)]);
+        let origin = Point3::new(corners[0].0, corners[0].1, 0.0);
+        let frame = PlaneFrame2D::new(Vec3::new(0.0, 0.0, 1.0), origin);
+        let edge = topo.edge(eid).unwrap();
+        let (p0, p1) = (
+            topo.vertex(edge.start()).unwrap().point(),
+            topo.vertex(edge.end()).unwrap().point(),
+        );
+        let boundary = [(eid, frame.project(p0), frame.project(p1), p0, p1)];
+        let target_edges = face_boundary_edges_2d(&topo, target, &frame).unwrap();
+        let polygon = face_boundary_polygon_2d(&topo, target, &frame).unwrap();
+        let mut arena = GfaArena::new();
+        if let Some(range) = range {
+            let c = circle.center();
+            arena.curves.push(IntersectionCurveDS {
+                curve: EdgeCurve::Circle(circle.clone()),
+                face_a: target,
+                face_b: owner,
+                bbox: Aabb3::from_points([
+                    Point3::new(c.x() - radius, c.y() - radius, 0.0),
+                    Point3::new(c.x() + radius, c.y() + radius, 0.0),
+                ]),
+                pave_blocks: vec![],
+                t_range: range,
+                paved: false,
+            });
+        }
+        let before = arena.curves.len();
+        create_boundary_sections(
+            &mut topo,
+            &mut arena,
+            (target, source),
+            &boundary,
+            CoplanarTarget {
+                face: target,
+                edges: &target_edges,
+                polygon: &polygon,
+            },
+            Tolerance::new(),
+            &DetHashSet::default(),
+            &mut ArenaFaceIndex::default(),
+        )
+        .unwrap();
+        arena.curves.len() - before
+    }
+
+    /// A boundary arc lying whole within a section of the target with the
+    /// face the arc bounds, on the arc's own circle, adds no chord; a
+    /// section short of either end of the arc by 1e-5 (ten times the
+    /// containment slack), one of another face, or an arc stored descending
+    /// keeps main's chord. At radii 1e-3 to 1e6, centred at the origin and
+    /// 1e6 out (the phase's frame sits on the target's first vertex), and
+    /// with the section stored a turn of the period away.
+    #[test]
+    fn boundary_arc_within_its_own_face_section_adds_no_chord() {
+        use std::f64::consts::TAU;
+        for placement in [(1e-3, 0.0), (1.0, 0.0), (1.0, 1e6), (1e6, 0.0), (1e6, 1e6)] {
+            let (radius, _) = placement;
+            let short = 1e-5 / radius;
+            let trim = (-0.8, 0.8);
+            let label = format!("placement {placement:?}");
+            assert_eq!(
+                owned_arc_sections(placement, trim, None, true),
+                1,
+                "{label}: bare"
+            );
+            for range in [
+                (-0.9, 0.9),
+                (-0.8, 0.8),
+                (TAU - 0.9, TAU + 0.9),
+                (-TAU - 0.9, 0.9 - TAU),
+            ] {
+                assert_eq!(
+                    owned_arc_sections(placement, trim, Some(range), true),
+                    0,
+                    "{label}: covered by {range:?}"
+                );
+            }
+            for range in [(-0.9, 0.8 - short), (-0.8 + short, 0.9)] {
+                assert_eq!(
+                    owned_arc_sections(placement, trim, Some(range), true),
+                    1,
+                    "{label}: short {range:?}"
+                );
+            }
+            assert_eq!(
+                owned_arc_sections(placement, trim, Some((-0.9, 0.9)), false),
+                1,
+                "{label}: a section of another face"
+            );
+            assert_eq!(
+                owned_arc_sections(placement, (0.8, -0.8), Some((-0.9, 0.9)), true),
+                1,
+                "{label}: a descending arc"
+            );
+        }
     }
 }

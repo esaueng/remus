@@ -103,6 +103,17 @@ enum FaceGeom {
         surface: remus_math::surfaces::CylindricalSurface,
         trim: Box<ChartTrim>,
     },
+    /// A cylindrical face bounded only by rulings and by arcs of circles
+    /// across the axis, which none of the models above reads: a boss wall
+    /// unified across a block's top, whose bottom rim steps round the block
+    /// while its top rim is a whole circle in an inner wire. Crossings are
+    /// the exact ray/cylinder roots that the parity along their ruling puts
+    /// on the face ([`crate::ruling_trim`]); the planar fallback would
+    /// flatten such a wall.
+    RulingCylinder {
+        surface: remus_math::surfaces::CylindricalSurface,
+        trim: Box<crate::ruling_trim::RulingTrim>,
+    },
     /// A NURBS face bounded by its own parameter domain, such as a helical
     /// gear flank or root fillet swept between its end curves. Crossings are
     /// the exact ray/surface roots, every one inside the face. The planar
@@ -1065,6 +1076,7 @@ fn line_clears_carrier(geom: &FaceGeom, origin: Point3, ray_dir: Vec3) -> bool {
         | FaceGeom::Cylinder { .. }
         | FaceGeom::TrimmedCylinder { .. }
         | FaceGeom::ChartTrimmedCylinder { .. }
+        | FaceGeom::RulingCylinder { .. }
         | FaceGeom::FullDomainNurbs(_)
         | FaceGeom::Cone { .. } => false,
     }
@@ -1191,6 +1203,7 @@ fn geom_kind(geom: &FaceGeom) -> String {
         FaceGeom::ChartTrimmedCylinder { trim, .. } => {
             format!("ChartTrimmedCylinder({} holes)", trim.holes.len())
         }
+        FaceGeom::RulingCylinder { .. } => "RulingCylinder".into(),
         FaceGeom::FullDomainNurbs(_) => "FullDomainNurbs".into(),
         FaceGeom::Cone { .. } => "Cone".into(),
         FaceGeom::Torus { .. } => "Torus".into(),
@@ -1592,6 +1605,18 @@ fn collect_face_geoms(topo: &Topology, solid: SolidId) -> Result<Vec<FaceGeom>, 
             }
         }
 
+        // A cylinder face none of the models above reads, bounded only by
+        // rulings and arcs across the axis: exact by parity along a ruling.
+        if let remus_topology::face::FaceSurface::Cylinder(cyl) = face.surface()
+            && let Some(trim) = crate::ruling_trim::RulingTrim::read(topo, face, Tolerance::new())
+        {
+            result.push(FaceGeom::RulingCylinder {
+                surface: cyl.clone(),
+                trim: Box::new(trim),
+            });
+            continue;
+        }
+
         // Conical faces without inner wires: collect analytically. `v` is the
         // slant distance from the apex, so projecting the boundary polygon
         // yields the patch's `[v_min, v_max]`; a closed circle edge marks a
@@ -1929,6 +1954,42 @@ fn ray_chart_trimmed_cylinder_crossings(
     (crossings, suspicious)
 }
 
+/// Crossings with a [`FaceGeom::RulingCylinder`]: the ray/cylinder roots
+/// (near-tangent rays read as misses, as for a full cylinder) that lie on
+/// the face by the parity along their ruling. A root the parity leaves
+/// undecided (within ten linear tolerances of a ruling edge, an arc level or
+/// an arc end) flags the ray as suspicious and is not counted.
+fn ray_ruling_cylinder_crossings(
+    origin: Point3,
+    ray_dir: Vec3,
+    surface: &remus_math::surfaces::CylindricalSurface,
+    trim: &crate::ruling_trim::RulingTrim,
+    tol: Tolerance,
+) -> (i32, bool) {
+    let near = 10.0 * tol.linear;
+    let hits = remus_math::ray::ray_cylinder_with(
+        origin,
+        ray_dir,
+        surface,
+        TangentPolicy::DropRelative {
+            scale: surface.radius(),
+        },
+    );
+    let mut crossings = 0;
+    let mut suspicious = false;
+    for t in hits.iter().map(|hit| hit.t) {
+        if t <= tol.linear {
+            continue;
+        }
+        match trim.contains(surface.project_point(origin + ray_dir * t), near) {
+            Some(true) => crossings += 1,
+            Some(false) => {}
+            None => suspicious = true,
+        }
+    }
+    (crossings, suspicious)
+}
+
 /// Collect full-circumference v-band holes carved out of a cylindrical face.
 ///
 /// Each inner wire is sampled and projected into `(u, v)`. A wire is treated
@@ -2011,6 +2072,9 @@ fn ray_geom_crossings(
         } => ray_trimmed_cylinder_crossings(origin, ray_dir, surface, polygon, *centre_u, tol),
         FaceGeom::ChartTrimmedCylinder { surface, trim } => {
             ray_chart_trimmed_cylinder_crossings(origin, ray_dir, surface, trim, tol)
+        }
+        FaceGeom::RulingCylinder { surface, trim } => {
+            ray_ruling_cylinder_crossings(origin, ray_dir, surface, trim, tol)
         }
         FaceGeom::FullDomainNurbs(nurbs) => {
             ray_full_domain_nurbs_crossings(origin, ray_dir, nurbs, tol)

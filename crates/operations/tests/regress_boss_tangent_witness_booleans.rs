@@ -18,16 +18,18 @@
 //!   vertices, which crosses it, and landed in the boss disc: the fuse
 //!   dropped it.
 //!
-//! Two are not. The coplanar phase sections the block's top with the chord
-//! of the cutter's rim arc even where the regular phase has already
+//! Two were not. The coplanar phase sections the block's top with the
+//! chord of the cutter's rim arc even where the regular phase has already
 //! sectioned it with part of the arc itself; the chord crosses the cusp,
 //! which the arc passes by, and the splitter's overlapping pieces cannot
-//! be assembled. Skipping such chords needs a proof that the sections
-//! cover the arc's stretch inside the target, and four review rounds found
-//! a hole in each proof offered. Seed 514's strip still refuses on it at
-//! scale 0.01; at scales 1 and 100 it builds, because the face splitter's
-//! chart rescue, which no longer reads sections along the face's own
-//! edges, partitions the block top (main refuses at every scale). And
+//! be assembled. Skipping such chords by the sections' coverage of the
+//! arc's stretch inside the target was refused in four review rounds.
+//! The phase now skips the chord only of an arc lying whole within one
+//! section of the target with the face the arc bounds, on its own circle,
+//! which seed 514's cutter rim does: its strip builds at every scale, and
+//! so do its resizes (at scales 1 and 100 the face splitter's chart
+//! rescue, which no longer reads sections along the face's own edges,
+//! already partitioned the block top). And
 //! same-domain grouping joins the block's top and the cusp, two faces of
 //! one operand that meet only at the tangent point, through the cutter's
 //! coplanar face that overlaps both, and drops the cusp as a copy of the
@@ -50,7 +52,7 @@ use remus_check::classify::{ClassifyOptions, PointClassification, classify_point
 use remus_io::arena_io::serialize_solid;
 use remus_math::mat::Mat4;
 use remus_math::vec::Point3;
-use remus_offset::{OffsetError, RefusalKind, UnsupportedMoveCause};
+use remus_offset::{OffsetError, RefusalKind};
 use remus_operations::OperationsError;
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::primitives::{make_box, make_cylinder};
@@ -1146,12 +1148,13 @@ fn seed_441_strip_keeps_the_block() {
     );
 }
 
-/// Seed 514: at scales 1 and 100 the strip leaves the block whole, the
-/// corner where the boss is tangent to the `x_max` side included, and an
-/// r5.5 wall fuses back over half a disc outside the block (main refuses at
-/// every scale; the chart rescue without boundary sections partitions the
-/// block top). At scale 0.01 the coplanar phase's chord across the corner
-/// still refuses the cut.
+/// Seed 514: at every scale the strip leaves the block whole, the corner
+/// where the boss is tangent to the `x_max` side included, and an r5.5 wall
+/// fuses back over half a disc outside the block. At scales 1 and 100 the
+/// face splitter's chart rescue without boundary sections partitions the
+/// block top; at scale 0.01 the coplanar phase put the chord of the
+/// cutter's rim arc across the corner until it skipped chords of arcs that
+/// lie within their own face's section of the target.
 #[test]
 fn seed_514_strip_keeps_the_block_and_regrows() {
     let r = 5.5;
@@ -1180,7 +1183,7 @@ fn seed_514_strip_keeps_the_block_and_regrows() {
             ([51.25, -18.0, 35.0], Outside),
             ([60.4, -24.9, 25.9], Inside),
         ]),
-        &[0.01],
+        &[],
         "seed 514",
     );
 }
@@ -1289,17 +1292,6 @@ fn sweep_may_contact(error: &OperationsError) -> bool {
     )
 }
 
-/// The side-tangency refusal seed 514 gives.
-fn side_tangency(error: &OperationsError) -> bool {
-    matches!(
-        error,
-        OperationsError::Offset(OffsetError::UnsupportedMoveFace {
-            cause: UnsupportedMoveCause::PartialWallSideTangency,
-            ..
-        })
-    )
-}
-
 /// Seed 31, rung 3: the boss grown from r9 to r9.5, past the side it was
 /// tangent to, refuses: the witness strip refuses here.
 #[test]
@@ -1314,13 +1306,41 @@ fn seed_441_boss_shrinks_off_its_tangent_side() {
     resize_refuses(SEED_441, 11.25, sweep_may_contact, "seed 441 rung 0");
 }
 
-/// Seed 514, rungs 0 and 4: the boss shrunk to r5.5, off the corner it was
-/// tangent to, and grown to r11, past the `x_max` side, refuse on the side
-/// tangency: the witness strip refuses at the part's own scale.
+/// Seed 514, rungs 0 and 4: the boss shrinks to r5.5, off the corner it
+/// was tangent to, and grows to r11, past the `x_max` side. The
+/// certificate refuses on the side tangency; the boolean rung builds both
+/// once the witness strip builds at the part's own scale.
 #[test]
 fn seed_514_boss_shrinks_and_grows_through_its_tangent_corner() {
-    resize_refuses(SEED_514, 5.5, side_tangency, "seed 514 rung 0");
-    resize_refuses(SEED_514, 11.0, side_tangency, "seed 514 rung 4");
+    let r = 5.5;
+    resize_case(
+        SEED_514,
+        r,
+        disc_quadrant(r, -r - 1.0, 0.0),
+        &[
+            ([51.25, -30.0, 13.0], Inside),
+            ([51.25, -31.0, 13.0], Outside),
+            ([51.25, -25.0, 35.0], Inside),
+            ([51.25, -18.0, 35.0], Outside),
+            ([58.0, -20.0, 13.0], Inside),
+        ],
+        "seed 514 rung 0",
+    );
+    let r = 11.0;
+    resize_case(
+        SEED_514,
+        r,
+        // y ≥ −25 and x ≤ 60.5 about the centre (the second reflected).
+        disc_quadrant(r, 51.25 - 60.5, 0.0),
+        &[
+            ([61.0, -22.0, 13.0], Inside),
+            ([61.5, -20.0, 13.0], Outside),
+            ([51.25, -35.5, 13.0], Inside),
+            ([51.25, -36.5, 13.0], Outside),
+            ([51.25, -25.0, 40.0], Inside),
+        ],
+        "seed 514 rung 4",
+    );
 }
 
 /// Seed 638, rungs 0 and 3: the boss shrinks to r6.5, off the side it was

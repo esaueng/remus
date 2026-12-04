@@ -2283,6 +2283,31 @@ fn push_planar_edge_samples(
     Ok(())
 }
 
+/// `sample`, unless `face` is a cylinder face bounded only by rulings and
+/// arcs across its axis ([`crate::ruling_trim`]) on which the sample is not
+/// decidedly inside: then a point well inside it, read exactly along a
+/// ruling. A boss wall unified across a block's top steps round the block,
+/// and the boundary-centroid heuristic can offset its sample off the face,
+/// into the part of the cylinder the block fills. Every sample the trim
+/// puts on the face is kept as it was.
+fn on_ruling_trim(
+    topo: &Topology,
+    face: &remus_topology::face::Face,
+    sample: Point3,
+    tol: Tolerance,
+) -> Point3 {
+    let remus_topology::face::FaceSurface::Cylinder(surface) = face.surface() else {
+        return sample;
+    };
+    let Some(trim) = crate::ruling_trim::RulingTrim::read(topo, face, tol) else {
+        return sample;
+    };
+    if trim.contains(surface.project_point(sample), 10.0 * tol.linear) == Some(true) {
+        return sample;
+    }
+    trim.interior(surface).unwrap_or(sample)
+}
+
 fn sample_face_interior(
     topo: &Topology,
     face_id: FaceId,
@@ -2353,7 +2378,7 @@ fn sample_face_interior(
             && let Some((u, _)) = face.surface().project_point(mid)
             && let Some(pt) = face.surface().evaluate(u, 0.5 * (v_min + v_max))
         {
-            return Ok(pt);
+            return Ok(on_ruling_trim(topo, face, pt, tol));
         }
     }
 
@@ -2583,7 +2608,7 @@ fn sample_face_interior(
     if let Some((u, v)) = surface.project_point(interior_pt)
         && let Some(on_surface) = surface.evaluate(u, v)
     {
-        return Ok(on_surface);
+        return Ok(on_ruling_trim(topo, face, on_surface, tol));
     }
 
     // Planes have no UV projection, but the inward offset is already in-plane,
