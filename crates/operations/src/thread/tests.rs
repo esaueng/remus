@@ -3988,3 +3988,66 @@ fn metre_scale_m6_threads_at_the_default_tolerance() {
         1e-9 * mm_volume
     );
 }
+
+/// Review of #2142's fix: the probe band capped at the old `1e-6`. A face
+/// only `8e-5` (or `0.008` at a hundred times the size) long puts the
+/// material probe `4e-5` from a cap, which a band of a tenth of the probe
+/// offset (`5.4e-5` here) read as on the boundary, refusing a boss and a
+/// bore that thread on `main`.
+#[test]
+fn short_faces_still_pick_boss_or_bore() {
+    let mut topo = Topology::new();
+    let (body, face) = boss(&mut topo, 3.0, 8e-5);
+    let form = ThreadForm::iso_metric(1.0, ThreadKind::External);
+    let outcome = cut_thread(
+        &mut topo,
+        body,
+        face,
+        &form,
+        &CylinderThreadOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(outcome.geometry.kind, ThreadKind::External);
+
+    let mut topo = Topology::new();
+    let (body, face) = bored(&mut topo, 400.0, 300.0, 0.008);
+    let form = ThreadForm::iso_metric(100.0, ThreadKind::Internal);
+    let outcome = cut_thread(
+        &mut topo,
+        body,
+        face,
+        &form,
+        &CylinderThreadOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(outcome.geometry.kind, ThreadKind::Internal);
+}
+
+/// Review of #2142's fix: a groove's outer wall `2.5e-5` short of the
+/// outward probe. Material lies on both sides of the central boss's face,
+/// so the pick refuses, as on `main`; a band wider than `2.5e-5` read the
+/// outward probe as on the boundary and cut an external thread.
+#[test]
+fn a_wall_just_past_the_probe_still_refuses() {
+    let mut topo = Topology::new();
+    let (inner, outer) = (3.0, 3.000_516_265_877_365);
+    let blank = make_cylinder(&mut topo, 6.0, 10.0).unwrap();
+    let ring = make_cylinder(&mut topo, outer, 6.0).unwrap();
+    let core = make_cylinder(&mut topo, inner, 8.0).unwrap();
+    transform_solid(&mut topo, core, &Mat4::translation(0.0, 0.0, -1.0)).unwrap();
+    let groove = boolean(&mut topo, BooleanOp::Cut, ring, core).unwrap();
+    transform_solid(&mut topo, groove, &Mat4::translation(0.0, 0.0, 5.0)).unwrap();
+    let body = boolean(&mut topo, BooleanOp::Cut, blank, groove).unwrap();
+    let face = cylinder_face(&topo, body, inner);
+    let form = ThreadForm::iso_metric(1.0, ThreadKind::External);
+    let probe_gap = 1e-3 * form.depth - (outer - inner);
+    assert!((probe_gap - 2.5e-5).abs() < 1e-6, "{probe_gap}");
+    let result = cut_thread(
+        &mut topo,
+        body,
+        face,
+        &form,
+        &CylinderThreadOptions::default(),
+    );
+    assert_eq!(refusal(result), ThreadRefusal::NotABossOrBore);
+}

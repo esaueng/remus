@@ -6,7 +6,11 @@ Metre scale ([#2142](https://github.com/esaueng/remus/issues/2142),
 the smaller of radius and thread depth off the face, with an absolute `1e-6`
 on-boundary band, so on a part modelled in metres (M6: points `5.4e-7` off)
 both read as on the face and every thread refused with
-`thread:not-a-boss-or-bore`. The band is now a tenth of the probe offset.
+`thread:not-a-boss-or-bore`. The band is now a tenth of the probe offset,
+capped at the old `1e-6` so millimetre and larger parts pick exactly as
+before (review: an uncapped band refused a face `8e-5` long and cut an
+external thread inside a groove whose wall sat `2.5e-5` past the probe;
+`short_faces_still_pick_boss_or_bore`, `a_wall_just_past_the_probe_still_refuses`).
 Tests: `thread/tests.rs::m6_threads_are_scale_invariant` (the `iso_m6_*`
 boss and bore at a thousandth of their size: same faces, volume times
 `1e-9` to `1e-6`, valid and closed at a scaled deflection) and
