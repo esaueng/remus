@@ -64,7 +64,9 @@
 //! traced to the one source face a point well inside it lies on, or to none
 //! (a face of the slab), and a group holding two source faces, or a face
 //! that cannot be traced, stays unmerged, so faces distinct in the source
-//! (an imprint) stay distinct.
+//! (an imprint) stay distinct. Straight edges the fuse split at a vertex
+//! that carries nothing else are joined, but never at a source vertex the
+//! move leaves in place (a split the caller placed on an untouched edge).
 //!
 //! **Acceptance.** A candidate is accepted only when it matches `E` at
 //! every sampled point, read without the boolean engine, and agrees with an
@@ -72,9 +74,11 @@
 //!
 //! - **Soundness.** The candidate is strictly valid, meshes closed and
 //!   manifold, and has as many shells as the source, each connected. Every
-//!   edge lies on each face it bounds, at its ends and at interior points
-//!   (the strict validator reads vertices only, and the boolean engine can
-//!   leave a chord where a section met a cylinder wall along a line).
+//!   edge lies on each planar or cylindrical face it bounds, by a
+//!   closed-form bound over its whole curve (the strict validator reads
+//!   vertices only, and the boolean engine can leave a chord where a section
+//!   met a cylinder wall along a line); an edge the source carries unchanged
+//!   is its own, and a new edge with no closed-form bound declines.
 //! - **Its surface lies on `E`'s.** Every vertex, edge point, sampled mesh
 //!   vertex and point inside every face of the candidate lies within the
 //!   band of the boundary of `S` or `P`, and is not decidedly inside or
@@ -92,8 +96,9 @@
 //!   source, so the operands overlap where the candidate's touch, or failing
 //!   that with the slab fused in two halves; finished as the candidate was,
 //!   it passes [`crate::verify_after::bodies_agree`] with the candidate
-//!   (census, volume, and exact distances from each body's vertices, edge
-//!   points and mesh vertices to the other's boundary).
+//!   (census, volume, exact distances from each body's vertices, edge
+//!   points and mesh vertices to the other's boundary, and the same vertex
+//!   and edge layout, within the bodies' own tolerances).
 //!
 //! The rung runs only on the plain move ([`super::move_faces`]): the
 //! journaled move reports a one-to-one face map, which a topology change
@@ -138,9 +143,6 @@ const LEAN_TOLERANCE: f64 = 0.1;
 const DESCENT_DEFLECTIONS: f64 = 10.0;
 /// At most this many interior points of each result face are read.
 const FACE_POINTS: usize = 8;
-/// Each edge of a result is read at this many parameters, less its ends
-/// ([`edges_on_faces`]).
-const EDGE_STEPS: usize = 8;
 
 /// The slab the move fills, in a frame on the moved plane: a point `p` has
 /// coordinates `s = (p − origin)·u`, `t = (p − origin)·v` and level
@@ -205,6 +207,7 @@ pub(super) fn boolean_rung(
     let band = SURFACE_REL.mul_add(part, SURFACE_ABS);
     let deflection = part * DEFLECTION_REL;
     let fused_descents = descent(source, solid, &fused_topo, fused, band, deflection)?;
+    let fixed = fixed_vertices(source, solid, faces)?;
     // The witnesses are built only as far as one is needed, and once.
     let mut witnesses: Vec<Option<Result<Built, Disagreement>>> =
         WITNESSES.iter().map(|_| None).collect();
@@ -216,7 +219,7 @@ pub(super) fn boolean_rung(
     // finished the same way; the first accepted is kept.
     for finish in [Finish::Unified, Finish::PlanesUnified, Finish::Fused] {
         let mut attempt = || -> Result<(Topology, SolidId), Disagreement> {
-            let (topo, candidate) = finish.finished(&fused_topo, fused, &fused_descents)?;
+            let (topo, candidate) = finish.finished(&fused_topo, fused, &fused_descents, &fixed)?;
             let finished = WITNESSES
                 .iter()
                 .zip(witnesses.iter_mut())
@@ -228,7 +231,7 @@ pub(super) fn boolean_rung(
                     });
                     let finished = match built {
                         Ok((witness_topo, body, descents)) => {
-                            finish.finished(witness_topo, *body, descents)
+                            finish.finished(witness_topo, *body, descents, &fixed)
                         }
                         Err(Disagreement(reason)) => Err(Disagreement(reason.clone())),
                     };
@@ -1163,46 +1166,253 @@ fn on_carrier(surface: &FaceSurface, point: Point3) -> Option<Point3> {
     }
 }
 
-/// Every edge of `solid` lies on each planar or cylindrical face it bounds:
-/// points at [`EDGE_STEPS`] interior parameters of its domain stand within
-/// `band` of the face's carrier. The boolean engine can leave a chord where
-/// an arc belongs on a face it split (a boss's foot circle where the cut's
-/// floor lay a rounding off the source's), with a tight tolerance the
-/// validator does not read against the face; such a body is not the edit.
-/// Faces on other carriers are left to the reading's samples.
-fn edges_on_faces(topo: &Topology, solid: SolidId, band: f64) -> Result<(), Disagreement> {
-    for face in solid_faces(topo, solid)? {
-        let surface = topo.face(face)?.surface();
-        match surface {
-            FaceSurface::Plane { .. } | FaceSurface::Cylinder(_) => {}
-            FaceSurface::Cone(_)
-            | FaceSurface::Sphere(_)
-            | FaceSurface::Torus(_)
-            | FaceSurface::Nurbs(_) => continue,
-        }
-        for edge in face_edges(topo, face)? {
-            let data = topo.edge(edge)?;
-            let (t0, t1) = data
-                .strict_domain()
-                .map_err(|error| Disagreement(format!("an edge of the result: {error}")))?;
-            let start = topo.vertex(data.start())?.point();
-            let end = topo.vertex(data.end())?.point();
-            for step in 1..EDGE_STEPS {
-                #[allow(clippy::cast_precision_loss)]
-                let fraction = step as f64 / EDGE_STEPS as f64;
-                let point = data.curve().evaluate_with_endpoints(
-                    (t1 - t0).mul_add(fraction, t0),
-                    start,
-                    end,
-                );
-                let off = on_carrier(surface, point).map(|foot| (foot - point).length());
-                if off.is_none_or(|off| off > band) {
-                    return disagree("an edge of the result leaves a face it bounds");
+/// Every edge of `result` lies on each planar or cylindrical face it
+/// bounds, by a closed-form upper bound on its distance from the face's
+/// carrier over its whole curve ([`edge_off_carrier`]), within `band`. The
+/// boolean engine can leave a chord where an arc belongs on a face it split
+/// (a boss's foot circle where the cut's floor lay a rounding off the
+/// source's), with a tight tolerance the validator does not read against
+/// the face; such a body is not the edit.
+///
+/// An edge the result carries over from the source unchanged (the same
+/// curve and end points, bit for bit, between faces on carriers that bound
+/// it in the source) is the source's own and is not read again. Any other
+/// edge whose distance has no closed-form bound (a hyperbola or parabola,
+/// a curve on a cylinder other than a line, circle or ellipse, a rational
+/// curve with a weight that is not positive) declines the result. Faces on
+/// other carriers are left to the reading's samples.
+fn edges_on_faces(
+    source: &Topology,
+    solid: SolidId,
+    topo: &Topology,
+    result: SolidId,
+    band: f64,
+) -> Result<(), Disagreement> {
+    let carried = carried_edges(source, solid)?;
+    let edge_faces = remus_topology::explorer::edge_to_face_map(topo, result)?;
+    for edge in remus_topology::explorer::solid_edges(topo, result)? {
+        let data = topo.edge(edge)?;
+        let start = topo.vertex(data.start())?.point();
+        let end = topo.vertex(data.end())?.point();
+        let faces = edge_faces.get(&edge.index()).cloned().unwrap_or_default();
+        let carriers = carried.get(&edge_key(data.curve(), start, end));
+        for face in faces {
+            let surface = topo.face(face)?.surface();
+            match surface {
+                FaceSurface::Plane { .. } | FaceSurface::Cylinder(_) => {}
+                FaceSurface::Cone(_)
+                | FaceSurface::Sphere(_)
+                | FaceSurface::Torus(_)
+                | FaceSurface::Nurbs(_) => continue,
+            }
+            if carriers.is_some_and(|carriers| carriers.contains(&format!("{surface:?}"))) {
+                continue;
+            }
+            match edge_off_carrier(data.curve(), start, end, surface) {
+                Some(off) if off <= band => {}
+                Some(_) => return disagree("an edge of the result leaves a face it bounds"),
+                None => {
+                    return disagree(
+                        "an edge of the result has no closed-form bound on a face it bounds",
+                    );
                 }
             }
         }
     }
     Ok(())
+}
+
+/// An edge's identity, bit for bit: its curve and its end points.
+fn edge_key(curve: &EdgeCurve, start: Point3, end: Point3) -> String {
+    format!(
+        "{curve:?}|{:?}|{:?}",
+        start.0.map(f64::to_bits),
+        end.0.map(f64::to_bits)
+    )
+}
+
+/// The source's edges by [`edge_key`], each with the carriers of the faces
+/// it bounds.
+fn carried_edges(
+    source: &Topology,
+    solid: SolidId,
+) -> Result<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>, Disagreement> {
+    let edge_faces = remus_topology::explorer::edge_to_face_map(source, solid)?;
+    let mut carried = std::collections::BTreeMap::new();
+    for edge in remus_topology::explorer::solid_edges(source, solid)? {
+        let data = source.edge(edge)?;
+        let key = edge_key(
+            data.curve(),
+            source.vertex(data.start())?.point(),
+            source.vertex(data.end())?.point(),
+        );
+        let carriers: &mut std::collections::BTreeSet<String> = carried.entry(key).or_default();
+        for &face in edge_faces
+            .get(&edge.index())
+            .map_or(&[][..], |faces| faces.as_slice())
+        {
+            carriers.insert(format!("{:?}", source.face(face)?.surface()));
+        }
+    }
+    Ok(carried)
+}
+
+/// Roundings a closed-form edge bound adds for its own arithmetic, per unit
+/// of the magnitudes it reads.
+const BOUND_ULPS: f64 = 64.0;
+/// The absolute pad an outward bound adds where a relative one underflows.
+const BOUND_UNDERFLOW: f64 = 1e-150;
+
+/// `value` plus [`BOUND_ULPS`] roundings of `scale`, rounded up: an upper
+/// bound on a quantity computed as `value` from terms no larger than
+/// `scale`.
+fn outward_bound(value: f64, scale: f64) -> f64 {
+    let padded = (BOUND_ULPS * f64::EPSILON).mul_add(scale.abs(), value.abs());
+    (4.0 * f64::EPSILON).mul_add(padded, padded) + BOUND_UNDERFLOW
+}
+
+/// An upper bound on the distance from every point of the edge (its whole
+/// curve, past its trim) to the carrier of `surface`, a plane or a
+/// cylinder; `None` where no closed form bounds it.
+///
+/// - On a plane, distance is affine along a line, so a line is bounded by
+///   its ends; a circle or ellipse `c + A cos t + B sin t` by
+///   `|s(c)| + √((n·A)² + (n·B)²)`; a rational curve with positive weights by
+///   its control points (it lies in their convex hull).
+/// - On a cylinder of radius `R`, the distance of a line from the axis is
+///   convex along it: largest at an end, smallest at the closest point of
+///   its projection across the axis, both in closed form. For a circle or
+///   ellipse, with `C`, `U`, `V` the projections of `c − o`, `A`, `B` across
+///   the axis, `|C + U cos t + V sin t| − R` is at most `|C|` plus
+///   `(max(||U|² − R²|, ||V|² − R²|) + |U·V|) / R`.
+fn edge_off_carrier(
+    curve: &EdgeCurve,
+    start: Point3,
+    end: Point3,
+    surface: &FaceSurface,
+) -> Option<f64> {
+    let magnitude = |p: Point3| p.0.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+    match surface {
+        FaceSurface::Plane { normal, d } => {
+            let length = normal.length();
+            if !(length.is_finite() && length > 0.0) {
+                return None;
+            }
+            let n = *normal * (1.0 / length);
+            let d = d / length;
+            let origin = Point3::new(0.0, 0.0, 0.0);
+            let signed = |p: Point3| n.dot(p - origin) - d;
+            let (value, scale) = match curve {
+                EdgeCurve::Line => (
+                    signed(start).abs().max(signed(end).abs()),
+                    magnitude(start).max(magnitude(end)) + d.abs(),
+                ),
+                EdgeCurve::Circle(circle) => {
+                    let (a, b) = (
+                        circle.u_axis() * circle.radius(),
+                        circle.v_axis() * circle.radius(),
+                    );
+                    (
+                        signed(circle.center()).abs() + n.dot(a).hypot(n.dot(b)),
+                        magnitude(circle.center()) + d.abs() + circle.radius(),
+                    )
+                }
+                EdgeCurve::Ellipse(ellipse) => {
+                    let a = ellipse.u_axis() * ellipse.semi_major();
+                    let b = ellipse.v_axis() * ellipse.semi_minor();
+                    (
+                        signed(ellipse.center()).abs() + n.dot(a).hypot(n.dot(b)),
+                        magnitude(ellipse.center()) + d.abs() + ellipse.semi_major(),
+                    )
+                }
+                EdgeCurve::NurbsCurve(nurbs) => {
+                    if !nurbs.weights().iter().all(|&w| w.is_finite() && w > 0.0) {
+                        return None;
+                    }
+                    let points = nurbs.control_points();
+                    (
+                        points.iter().fold(0.0_f64, |m, &p| m.max(signed(p).abs())),
+                        points.iter().fold(0.0_f64, |m, &p| m.max(magnitude(p))) + d.abs(),
+                    )
+                }
+                EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => return None,
+            };
+            let bound = outward_bound(value, scale);
+            bound.is_finite().then_some(bound)
+        }
+        FaceSurface::Cylinder(cylinder) => {
+            let axis = cylinder.axis();
+            let length = axis.length();
+            if !(length.is_finite() && length > 0.0) {
+                return None;
+            }
+            let axis = axis * (1.0 / length);
+            let origin = cylinder.origin();
+            let radius = cylinder.radius();
+            let across = |v: Vec3| v - axis * v.dot(axis);
+            let (value, scale) = match curve {
+                EdgeCurve::Line => {
+                    let (p, q) = (across(start - origin), across(end - origin));
+                    let delta = q - p;
+                    let span = delta.length_squared();
+                    let t = if span > 0.0 {
+                        (-p.dot(delta) / span).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let nearest = (p + delta * t).length();
+                    (
+                        (p.length() - radius)
+                            .abs()
+                            .max((q.length() - radius).abs())
+                            .max(radius - nearest),
+                        magnitude(start).max(magnitude(end)) + magnitude(origin) + radius,
+                    )
+                }
+                EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_) => {
+                    let (centre, a, b) = match curve {
+                        EdgeCurve::Circle(circle) => (
+                            circle.center(),
+                            circle.u_axis() * circle.radius(),
+                            circle.v_axis() * circle.radius(),
+                        ),
+                        EdgeCurve::Ellipse(ellipse) => (
+                            ellipse.center(),
+                            ellipse.u_axis() * ellipse.semi_major(),
+                            ellipse.v_axis() * ellipse.semi_minor(),
+                        ),
+                        EdgeCurve::Line
+                        | EdgeCurve::Hyperbola(_)
+                        | EdgeCurve::Parabola(_)
+                        | EdgeCurve::NurbsCurve(_) => return None,
+                    };
+                    if !(radius.is_finite() && radius > 0.0) {
+                        return None;
+                    }
+                    let (c, u, v) = (across(centre - origin), across(a), across(b));
+                    let r2 = radius * radius;
+                    let spread = (u.length_squared() - r2)
+                        .abs()
+                        .max((v.length_squared() - r2).abs())
+                        + u.dot(v).abs();
+                    (
+                        c.length() + spread / radius,
+                        (magnitude(centre) + magnitude(origin) + a.length() + radius)
+                            * (1.0 + (a.length() + radius) / radius),
+                    )
+                }
+                EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) | EdgeCurve::NurbsCurve(_) => {
+                    return None;
+                }
+            };
+            let bound = outward_bound(value, scale);
+            bound.is_finite().then_some(bound)
+        }
+        FaceSurface::Cone(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_)
+        | FaceSurface::Nurbs(_) => None,
+    }
 }
 
 /// One way of finishing a fused body: unified (keeping a full-turn band's
@@ -1226,17 +1436,19 @@ impl Finish {
     }
 
     /// [`Self::apply`], then with split straight edges joined
-    /// ([`join_split_lines`]): the body the rung accepts or compares. Layers
-    /// of a witness are only [`Self::apply`]d between fuses.
+    /// ([`join_split_lines`]) but at the `fixed` source vertices: the body
+    /// the rung accepts or compares. Layers of a witness are only
+    /// [`Self::apply`]d between fuses.
     fn finished(
         self,
         fused_topo: &Topology,
         fused: SolidId,
         descents: &std::collections::BTreeMap<usize, Descent>,
+        fixed: &[Point3],
     ) -> Result<(Topology, SolidId), Disagreement> {
         let (mut topo, solid) = self.apply(fused_topo, fused, descents)?;
         if !matches!(self, Self::Fused) {
-            join_split_lines(&mut topo, solid)?;
+            join_split_lines(&mut topo, solid, fixed)?;
         }
         Ok((topo, solid))
     }
@@ -1324,11 +1536,51 @@ fn touches_only(corners: &[[f64; 3]], slab: &Slab) -> bool {
 /// of the body stays where it was, within the joined edges' tolerances.
 /// Arcs of one circle are left as they are: the partial-wall certificates
 /// read a boss's rim arcs as the fuse cut them.
-fn join_split_lines(topo: &mut Topology, solid: SolidId) -> Result<(), Disagreement> {
+///
+/// A vertex at one of the `fixed` positions ([`fixed_vertices`]) is the
+/// source's own and stays, split or not: the move does not touch it, so a
+/// split the caller placed on an untouched edge survives. The vertices
+/// joined are the boolean's alone, which no source entity names, so the
+/// plain move (which reports no history) has none to record for them.
+fn join_split_lines(
+    topo: &mut Topology,
+    solid: SolidId,
+    fixed: &[Point3],
+) -> Result<(), Disagreement> {
+    let linear = Tolerance::new().linear;
     for vertex in remus_topology::explorer::solid_vertices(topo, solid)? {
+        let point = topo.vertex(vertex)?.point();
+        if fixed.iter().any(|&kept| (kept - point).length() <= linear) {
+            continue;
+        }
         super::arc_merge::merge_lines_at(topo, solid, vertex)?;
     }
     Ok(())
+}
+
+/// The positions of the source vertices the move leaves in place: every
+/// vertex of `solid` but those of the moved `faces`. A finished body keeps
+/// a vertex at each of them ([`join_split_lines`]).
+fn fixed_vertices(
+    topo: &Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+) -> Result<Vec<Point3>, Disagreement> {
+    let mut moved = std::collections::BTreeSet::new();
+    for &face in faces {
+        for edge in face_edges(topo, face)? {
+            let data = topo.edge(edge)?;
+            moved.insert(data.start().index());
+            moved.insert(data.end().index());
+        }
+    }
+    let mut fixed = Vec::new();
+    for vertex in remus_topology::explorer::solid_vertices(topo, solid)? {
+        if !moved.contains(&vertex.index()) {
+            fixed.push(topo.vertex(vertex)?.point());
+        }
+    }
+    Ok(fixed)
 }
 
 /// Every source face whose box meets the slab is one the union reads as
@@ -1564,7 +1816,7 @@ fn matches_reading(
     let band = SURFACE_REL.mul_add(part, SURFACE_ABS);
     let decide = DECIDE_BANDS * band;
     let result_mesh = sound(topo, result, deflection, "the result")?;
-    edges_on_faces(topo, result, band)?;
+    edges_on_faces(source, solid, topo, result, band)?;
     let source_mesh = tessellate_solid(source, solid, deflection)?;
     let options = ClassifyOptions {
         tolerance: band,
@@ -1781,6 +2033,259 @@ mod tests {
     use crate::primitives::{make_box, make_cylinder};
     use crate::transform::transform_solid;
     use remus_math::mat::Mat4;
+
+    /// The largest distance from `points` to the plane or cylinder: the
+    /// dense-sampling reference the closed-form bound must not fall below.
+    fn sampled_off(points: &[Point3], surface: &FaceSurface) -> f64 {
+        points
+            .iter()
+            .map(|&p| match surface {
+                FaceSurface::Plane { normal, d } => {
+                    (normal.dot(p - Point3::new(0.0, 0.0, 0.0)) - d).abs() / normal.length()
+                }
+                FaceSurface::Cylinder(c) => {
+                    let a = c.axis() * (1.0 / c.axis().length());
+                    let v = p - c.origin();
+                    ((v - a * v.dot(a)).length() - c.radius()).abs()
+                }
+                FaceSurface::Cone(_)
+                | FaceSurface::Sphere(_)
+                | FaceSurface::Torus(_)
+                | FaceSurface::Nurbs(_) => panic!("plane or cylinder"),
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// A curve with its ends and domain, the carrier it is read against, and
+    /// whether it lies on it.
+    type BoundCase<'a> = (EdgeCurve, Point3, Point3, (f64, f64), &'a FaceSurface, bool);
+
+    fn samples(curve: &EdgeCurve, start: Point3, end: Point3, (t0, t1): (f64, f64)) -> Vec<Point3> {
+        (0..=4096)
+            .map(|i| {
+                let t = (t1 - t0).mul_add(f64::from(i) / 4096.0, t0);
+                curve.evaluate_with_endpoints(t, start, end)
+            })
+            .collect()
+    }
+
+    /// Review of #2157, finding 3: a degree-1 rational edge on `z = 0` that
+    /// rises 0.001 at `t = 0.4375`, between the eight samples the earlier
+    /// check read, is bounded by its control points and declined; the
+    /// same edge flat is accepted.
+    #[test]
+    fn a_bump_between_samples_is_bounded_by_the_control_hull() {
+        let plane = FaceSurface::Plane {
+            normal: Vec3::new(0.0, 0.0, 1.0),
+            d: 0.0,
+        };
+        let edge = |rise: f64| {
+            let nurbs = remus_math::nurbs::curve::NurbsCurve::new(
+                1,
+                vec![0.0, 0.0, 0.4, 0.4375, 0.47, 1.0, 1.0],
+                vec![
+                    Point3::new(0.0, 0.0, 0.0),
+                    Point3::new(4.0, 0.0, 0.0),
+                    Point3::new(4.375, 0.0, rise),
+                    Point3::new(4.7, 0.0, 0.0),
+                    Point3::new(10.0, 0.0, 0.0),
+                ],
+                vec![1.0; 5],
+            )
+            .unwrap();
+            EdgeCurve::NurbsCurve(nurbs)
+        };
+        let (start, end) = (Point3::new(0.0, 0.0, 0.0), Point3::new(10.0, 0.0, 0.0));
+        let bumped = edge(0.001);
+        // The eight interior samples the earlier check read all lie flat.
+        for step in 1..8 {
+            let t = f64::from(step) / 8.0;
+            let point = bumped.evaluate_with_endpoints(t, start, end);
+            assert!(point.z().abs() <= 1e-15, "sample {t}: {point:?}");
+        }
+        let off = edge_off_carrier(&bumped, start, end, &plane).unwrap();
+        assert!(off >= 0.001, "bound {off}");
+        let flat = edge_off_carrier(&edge(0.0), start, end, &plane).unwrap();
+        assert!(flat <= 1e-12, "flat bound {flat}");
+    }
+
+    /// Lines, circles and ellipses on planes and cylinders, tilted, off
+    /// their carriers and exactly on them, near the origin and 1e6 and 1e9
+    /// from it: the bound is never below the dense-sampled distance, and
+    /// within a few roundings of zero for curves on their carrier.
+    #[test]
+    fn edge_bounds_cover_the_sampled_distance() {
+        use remus_math::curves::{Circle3D, Ellipse3D};
+        use remus_math::surfaces::CylindricalSurface;
+        let tau = std::f64::consts::TAU;
+        for far in [0.0, 1e6, 1e9] {
+            let o = Point3::new(far, -0.5 * far, 0.25 * far);
+            let at = |x: f64, y: f64, z: f64| Point3::new(o.x() + x, o.y() + y, o.z() + z);
+            let rounding = 1e-12 * (far + 100.0);
+            // A plane through `o` square to z, and one tilted.
+            let n = Vec3::new(0.0, 0.0, 1.0);
+            let plane = FaceSurface::Plane {
+                normal: n,
+                d: n.dot(o - Point3::new(0.0, 0.0, 0.0)),
+            };
+            let cylinder = FaceSurface::Cylinder(
+                CylindricalSurface::new(o, Vec3::new(0.0, 0.0, 1.0), 10.0).unwrap(),
+            );
+            let cases: Vec<BoundCase<'_>> = vec![
+                // In the plane.
+                (
+                    EdgeCurve::Line,
+                    at(1.0, 2.0, 0.0),
+                    at(7.0, -3.0, 0.0),
+                    (0.0, 1.0),
+                    &plane,
+                    true,
+                ),
+                (
+                    EdgeCurve::Circle(Circle3D::new(at(3.0, 1.0, 0.0), n, 4.0).unwrap()),
+                    at(7.0, 1.0, 0.0),
+                    at(7.0, 1.0, 0.0),
+                    (0.0, tau),
+                    &plane,
+                    true,
+                ),
+                // Lifted and tilted.
+                (
+                    EdgeCurve::Line,
+                    at(1.0, 2.0, 0.0),
+                    at(7.0, -3.0, 0.3),
+                    (0.0, 1.0),
+                    &plane,
+                    false,
+                ),
+                (
+                    EdgeCurve::Circle(
+                        Circle3D::new(at(3.0, 1.0, 0.01), Vec3::new(0.1, 0.0, 1.0), 4.0).unwrap(),
+                    ),
+                    at(0.0, 0.0, 0.0),
+                    at(0.0, 0.0, 0.0),
+                    (0.0, tau),
+                    &plane,
+                    false,
+                ),
+                // A ruling and a coaxial circle on the cylinder.
+                (
+                    EdgeCurve::Line,
+                    at(10.0, 0.0, 1.0),
+                    at(10.0, 0.0, 9.0),
+                    (0.0, 1.0),
+                    &cylinder,
+                    true,
+                ),
+                (
+                    EdgeCurve::Circle(Circle3D::new(at(0.0, 0.0, 4.0), n, 10.0).unwrap()),
+                    at(10.0, 0.0, 4.0),
+                    at(10.0, 0.0, 4.0),
+                    (0.0, tau),
+                    &cylinder,
+                    true,
+                ),
+                // The oblique section of the cylinder by a plane tilted 30°
+                // about x: an ellipse with its minor axis along x.
+                (
+                    EdgeCurve::Ellipse(
+                        Ellipse3D::new_with_ref(
+                            at(0.0, 0.0, 2.0),
+                            Vec3::new(0.0, -0.5, 0.75_f64.sqrt()),
+                            10.0 / 0.75_f64.sqrt(),
+                            10.0,
+                            Vec3::new(0.0, 0.75_f64.sqrt(), 0.5),
+                        )
+                        .unwrap(),
+                    ),
+                    at(0.0, 0.0, 0.0),
+                    at(0.0, 0.0, 0.0),
+                    (0.0, tau),
+                    &cylinder,
+                    true,
+                ),
+                // A chord, an off-centre circle and a tilted circle.
+                (
+                    EdgeCurve::Line,
+                    at(10.0, 0.0, 1.0),
+                    at(0.0, 10.0, 1.0),
+                    (0.0, 1.0),
+                    &cylinder,
+                    false,
+                ),
+                (
+                    EdgeCurve::Circle(Circle3D::new(at(0.01, 0.0, 4.0), n, 10.0).unwrap()),
+                    at(0.0, 0.0, 0.0),
+                    at(0.0, 0.0, 0.0),
+                    (0.0, tau),
+                    &cylinder,
+                    false,
+                ),
+                (
+                    EdgeCurve::Circle(
+                        Circle3D::new(at(0.0, 0.0, 4.0), Vec3::new(0.0, 0.05, 1.0), 10.0).unwrap(),
+                    ),
+                    at(0.0, 0.0, 0.0),
+                    at(0.0, 0.0, 0.0),
+                    (0.0, tau),
+                    &cylinder,
+                    false,
+                ),
+            ];
+            for (index, (curve, start, end, domain, surface, on)) in cases.iter().enumerate() {
+                let bound = edge_off_carrier(curve, *start, *end, surface).unwrap();
+                let sampled = sampled_off(&samples(curve, *start, *end, *domain), surface);
+                assert!(
+                    bound >= sampled,
+                    "case {index} at {far}: bound {bound} below sampled {sampled}"
+                );
+                if *on {
+                    assert!(
+                        bound <= rounding,
+                        "case {index} at {far}: bound {bound} for a curve on its carrier"
+                    );
+                } else {
+                    assert!(
+                        bound <= 2.0 * sampled + rounding,
+                        "case {index} at {far}: bound {bound}, sampled {sampled}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Curves with no closed-form bound decline: a rational curve on a
+    /// cylinder and a hyperbola on a plane.
+    #[test]
+    fn unbounded_edges_decline() {
+        use remus_math::curves::Hyperbola3D;
+        use remus_math::surfaces::CylindricalSurface;
+        let cylinder = FaceSurface::Cylinder(
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 10.0)
+                .unwrap(),
+        );
+        let nurbs = remus_math::nurbs::curve::NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![Point3::new(10.0, 0.0, 0.0), Point3::new(10.0, 0.0, 5.0)],
+            vec![1.0, 1.0],
+        )
+        .unwrap();
+        let (a, b) = (Point3::new(10.0, 0.0, 0.0), Point3::new(10.0, 0.0, 5.0));
+        assert!(edge_off_carrier(&EdgeCurve::NurbsCurve(nurbs), a, b, &cylinder).is_none());
+        let plane = FaceSurface::Plane {
+            normal: Vec3::new(0.0, 0.0, 1.0),
+            d: 0.0,
+        };
+        let hyperbola = Hyperbola3D::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            2.0,
+            1.0,
+        )
+        .unwrap();
+        assert!(edge_off_carrier(&EdgeCurve::Hyperbola(hyperbola), a, b, &plane).is_none());
+    }
 
     /// A rectangle of sides along the frame's axes, with edges at
     /// coordinates the far square's interpolation cannot reach exactly:

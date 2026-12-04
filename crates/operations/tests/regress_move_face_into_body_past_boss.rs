@@ -36,6 +36,10 @@
 //! part the source does not bound, and a boss tangent to the moved plane
 //! with its caps on the block's top and bottom (seed 58's history step),
 //! which the exact pipeline does not cut.
+//!
+//! From the review of #2157: two coaxial bosses with a gap between their
+//! levels build as a fresh part does (the gap emptied), and a split the
+//! caller placed on an untouched edge survives the move.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -417,5 +421,156 @@ fn move_past_a_tangent_boss_flush_with_the_block_is_declined() {
         ([25.5, 29.5], [56.5, 41.0, 33.0], [33.0, 31.25], 7.5, 33.0),
         (0, 25.5, -7.0),
         "swept face reaches nonadjacent face",
+    );
+}
+
+/// Review of #2157, finding 1: two coaxial bosses (r10 at (51.5, 25.5), one
+/// over `z ∈ [0, 4.5]`, one over `z ∈ [8, 11.5]`) on the seed 744 block,
+/// the `x_max` face at 61.5 moved in by 12. The bosses share a carrier but
+/// not their levels: the gap between them is block material the move
+/// empties, as a fresh part has it. The rung reads each run of walls as its
+/// own boss and builds the part a fresh build gives; it never keeps the gap.
+#[test]
+fn side_moved_in_past_two_coaxial_bosses_with_a_gap() {
+    let build = |topo: &mut Topology, width: f64| {
+        let block = make_box(topo, width, 71.5, 14.5).unwrap();
+        transform_solid(topo, block, &Mat4::translation(21.5, 25.5, 0.0)).unwrap();
+        let low = make_cylinder(topo, 10.0, 4.5).unwrap();
+        transform_solid(topo, low, &Mat4::translation(51.5, 25.5, 0.0)).unwrap();
+        let high = make_cylinder(topo, 10.0, 3.5).unwrap();
+        transform_solid(topo, high, &Mat4::translation(51.5, 25.5, 8.0)).unwrap();
+        let body = remus_operations::compound_ops::fuse_solids(topo, &[block, low, high]).unwrap();
+        remus_operations::heal::unify_faces_checked(topo, body).unwrap();
+        body
+    };
+    let mut topo = Topology::new();
+    let body = build(&mut topo, 40.0);
+    let faces = planar_faces(&topo, body, 0, 61.5);
+    let probes = [
+        ([55.0, 27.0, 2.0], Inside),
+        ([55.0, 27.0, 6.0], Outside),
+        ([55.0, 27.0, 10.0], Inside),
+        ([45.0, 50.0, 6.0], Inside),
+        ([55.0, 50.0, 6.0], Outside),
+    ];
+    let moved = move_faces(&mut topo, body, &faces, -12.0)
+        .unwrap_or_else(|error| panic!("two bosses: move refused: {error}"));
+    let mut twin_topo = Topology::new();
+    let twin = build(&mut twin_topo, 28.0);
+    let volume = remus_operations::measure::solid_volume(&topo, moved, 1e-4).unwrap();
+    let twin_volume = remus_operations::measure::solid_volume(&twin_topo, twin, 1e-4).unwrap();
+    // As seed 744, with the bosses 8 tall in all.
+    let r = 10.0_f64;
+    let inside =
+        0.5 * std::f64::consts::PI * r * r - 0.5 * (std::f64::consts::PI * r * r - segment(r, 2.0));
+    let exact = 28.0 * 71.5 * 14.5 + std::f64::consts::PI * r * r * 8.0 - inside * 8.0;
+    assert!(
+        (twin_volume - exact).abs() <= 1e-9 * exact,
+        "twin volume {twin_volume}, closed form {exact}"
+    );
+    assert!(
+        (volume - exact).abs() <= 1e-9 * exact,
+        "volume {volume}, closed form {exact}"
+    );
+    assert_sound(&topo, moved, &probes, "two bosses");
+    assert_sound(&twin_topo, twin, &probes, "two bosses (twin)");
+}
+
+/// Review of #2157, finding 2: the seed 744 block with its untouched
+/// vertical edge at `(21.5, 97)` split at `z = 7.25` (a vertex the caller
+/// placed), its `x_max` face moved in by 12. The rung joins only the
+/// straight edges the boolean split, never at a source vertex the move does
+/// not touch: the split survives, and the body otherwise matches the
+/// unsplit move.
+#[test]
+fn side_moved_in_keeps_a_split_on_an_untouched_edge() {
+    use remus_topology::edge::{Edge, EdgeCurve};
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::{OrientedEdge, Wire};
+
+    let source = ([21.5, 25.5], [40.0, 71.5, 14.5], [51.5, 25.5], 10.0, 11.5);
+    let (min, size, centre, radius, height) = source;
+    let mut topo = Topology::new();
+    let body = block_with_boss(&mut topo, min, size, centre, radius, height);
+    let split = Point3::new(21.5, 97.0, 7.25);
+    let target = explorer::solid_edges(&topo, body)
+        .unwrap()
+        .into_iter()
+        .find(|&edge| {
+            let data = topo.edge(edge).unwrap();
+            let start = topo.vertex(data.start()).unwrap().point();
+            let end = topo.vertex(data.end()).unwrap().point();
+            matches!(data.curve(), EdgeCurve::Line)
+                && [start, end]
+                    .iter()
+                    .all(|p| (p.x() - 21.5).abs() < 1e-9 && (p.y() - 97.0).abs() < 1e-9)
+        })
+        .expect("the vertical edge at (21.5, 97)");
+    let data = topo.edge(target).unwrap();
+    let (start, end) = (data.start(), data.end());
+    let middle = topo.add_vertex(Vertex::new(split, 1e-7));
+    let first = topo.add_edge(Edge::new(start, middle, EdgeCurve::Line));
+    let second = topo.add_edge(Edge::new(middle, end, EdgeCurve::Line));
+    for face in explorer::solid_faces(&topo, body).unwrap() {
+        let wire_id = topo.face(face).unwrap().outer_wire();
+        let old = topo.wire(wire_id).unwrap().clone();
+        if !old.edges().iter().any(|edge| edge.edge() == target) {
+            continue;
+        }
+        let mut replacement = Vec::new();
+        for edge in old.edges() {
+            if edge.edge() != target {
+                replacement.push(*edge);
+            } else if edge.is_forward() {
+                replacement.push(OrientedEdge::new(first, true));
+                replacement.push(OrientedEdge::new(second, true));
+            } else {
+                replacement.push(OrientedEdge::new(second, false));
+                replacement.push(OrientedEdge::new(first, false));
+            }
+        }
+        topo.replace_boundary_wire(wire_id, Wire::new(replacement, old.is_closed()).unwrap())
+            .unwrap();
+    }
+    let report = remus_operations::validate::validate_solid(&topo, body).unwrap();
+    assert!(report.is_valid(), "split source: {:?}", report.issues);
+
+    let faces = planar_faces(&topo, body, 0, 61.5);
+    let moved = move_faces(&mut topo, body, &faces, -12.0)
+        .unwrap_or_else(|error| panic!("split source: move refused: {error}"));
+    let kept = explorer::solid_vertices(&topo, moved)
+        .unwrap()
+        .into_iter()
+        .any(|vertex| (topo.vertex(vertex).unwrap().point() - split).length() <= 1e-9);
+    assert!(
+        kept,
+        "the caller's split at (21.5, 97, 7.25) survives the move"
+    );
+
+    // The same move on the unsplit part: one vertex and one edge fewer, the
+    // same volume.
+    let mut plain_topo = Topology::new();
+    let plain = block_with_boss(&mut plain_topo, min, size, centre, radius, height);
+    let plain_faces = planar_faces(&plain_topo, plain, 0, 61.5);
+    let plain_moved = move_faces(&mut plain_topo, plain, &plain_faces, -12.0).unwrap();
+    let (f, e, v) = explorer::solid_entity_counts(&topo, moved).unwrap();
+    let (pf, pe, pv) = explorer::solid_entity_counts(&plain_topo, plain_moved).unwrap();
+    assert_eq!(
+        (f, e, v),
+        (pf, pe + 1, pv + 1),
+        "one split more than the plain move"
+    );
+    let volume = remus_operations::measure::solid_volume(&topo, moved, 1e-4).unwrap();
+    let plain_volume =
+        remus_operations::measure::solid_volume(&plain_topo, plain_moved, 1e-4).unwrap();
+    assert!(
+        (volume - plain_volume).abs() <= 1e-9 * plain_volume,
+        "volume {volume}, unsplit {plain_volume}"
+    );
+    assert_sound(
+        &topo,
+        moved,
+        &[([55.0, 27.0, 5.0], Inside), ([55.0, 50.0, 5.0], Outside)],
+        "split source",
     );
 }

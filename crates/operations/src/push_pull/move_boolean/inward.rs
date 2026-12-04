@@ -22,9 +22,12 @@
 //! `E = S ∖ (P ∖ C)`,
 //!
 //! where `C` is the union of the *bosses* whose solid reaches into `P`. A
-//! boss is read from the outward cylinder faces of the source on one
-//! carrier: the solid cylinder of that carrier between the lowest and
-//! highest levels its faces reach along the axis. It is read only when its
+//! boss is read from a run of outward cylinder faces of the source on one
+//! carrier whose levels along the axis overlap or meet: the solid cylinder
+//! of that carrier between the lowest and highest levels the run reaches.
+//! Coaxial walls apart along the axis are separate bosses, and the levels
+//! between them are no boss's (the source shows no wall there). It is read
+//! only when its
 //! faces are bounded by rulings and by circles about its axis, and every
 //! face across them is a plane along its axis (a block side cutting it) or
 //! square to it (its cap, its foot, a block face it stands through), none
@@ -63,7 +66,8 @@
 //! set.
 //!
 //! **Acceptance.** As for the outward move: soundness (every edge on the
-//! faces it bounds included), connectivity like the source, the candidate's surface on `E`'s and `E`'s on the candidate's
+//! faces it bounds included), connectivity like the source, the
+//! candidate's surface on `E`'s and `E`'s on the candidate's
 //! (the moved floor of the slab outside every boss, the bosses' surfaces
 //! inside the slab), material probes either side of both meshes and of
 //! those surfaces, read with the source's exact classifier and distance and
@@ -73,6 +77,7 @@
 //! the candidate's touch), the slab removed whole and each boss's part of
 //! it fused back, or the slab cut in two layers.
 
+use remus_math::compact_sort::CompactSort;
 use remus_math::mat::Mat4;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
@@ -87,9 +92,9 @@ use super::{
     DECIDE_BANDS, DEFLECTION_REL, Descent, Disagreement, FACE_STEPS, Finish, PROBE_DEFLECTIONS,
     PROBE_FACE_STRIDE, PROBES_PER_BODY, SURFACE_ABS, SURFACE_REL, Side, Slab, SourceReader, Way,
     bodies_agree, cap_samples, connected_like_source, descent, diagonal, disagree, edges_on_faces,
-    face_interior_points, left_out_trapezoids, local_box, prepare, prism, read_section,
-    section_corners, side, slab_boundary, slab_boundary_normals, sound, surface_points,
-    touches_only,
+    face_interior_points, fixed_vertices, left_out_trapezoids, local_box, prepare, prism,
+    read_section, section_corners, side, slab_boundary, slab_boundary_normals, sound,
+    surface_points, touches_only,
 };
 use crate::boolean::{BooleanOp, boolean};
 use crate::tessellate::{TriangleMesh, tessellate_solid};
@@ -309,6 +314,7 @@ pub(super) fn rung(
     left_out_in_bosses(&slab, &section.edges, &bosses)?;
 
     let reach = Reach::read(source, solid, faces, &slab, &bosses)?;
+    let fixed = fixed_vertices(source, solid, faces)?;
     // The witnesses are built only as far as one is needed, and once.
     let mut witnesses: std::collections::BTreeMap<(usize, u64), Result<Built, Disagreement>> =
         std::collections::BTreeMap::new();
@@ -328,7 +334,7 @@ pub(super) fn rung(
             let mut finishes = Vec::new();
             for finish in [Finish::Unified, Finish::PlanesUnified, Finish::Fused] {
                 let mut attempt = || -> Result<(Topology, SolidId), Disagreement> {
-                    let (topo, body) = finish.finished(&cut_topo, cut, &cut_descents)?;
+                    let (topo, body) = finish.finished(&cut_topo, cut, &cut_descents, &fixed)?;
                     connected_like_source(source, solid, &topo, body)?;
                     matches_reading(source, solid, &topo, body, &slab, &grown, &bosses, seed)?;
                     let mut disagreements = Vec::new();
@@ -345,7 +351,7 @@ pub(super) fn rung(
                         });
                         let agreed = match built {
                             Ok((witness_topo, witness_body, descents)) => finish
-                                .finished(witness_topo, *witness_body, descents)
+                                .finished(witness_topo, *witness_body, descents, &fixed)
                                 .and_then(|(witness_topo, witness_body)| {
                                     bodies_agree(&topo, body, &witness_topo, witness_body, seed)
                                 }),
@@ -688,6 +694,8 @@ fn read_bosses(
         }
     }
 
+    let bosses = split_into_runs(topo, bosses, on)?;
+
     // Each boss's levels from its faces' edges, which must be rulings or
     // circles about its axis, and the faces across them planes along or
     // square to it, none a blend.
@@ -886,6 +894,60 @@ fn read_bosses(
     Ok(kept)
 }
 
+/// Each carrier's walls split into runs whose levels along the axis
+/// overlap or meet (within `on`): a boss is one run. Coaxial bosses apart
+/// along their axis (one over `z ∈ [0, 4.5]`, one over `[8, 11.5]`) share a
+/// carrier, but the levels between them are not a boss: the source shows
+/// no wall there, and the material the move empties between them is the
+/// block's. Each run's levels come from its walls' vertices; a wall with no
+/// vertex is not read.
+fn split_into_runs(topo: &Topology, bosses: Vec<Boss>, on: f64) -> Result<Vec<Boss>, Disagreement> {
+    let mut runs = Vec::new();
+    for boss in bosses {
+        let mut spans: Vec<(f64, f64, usize)> = Vec::new();
+        for &index in &boss.walls {
+            let Some(face) = topo.face_id_from_index(index) else {
+                return disagree("a boss wall is not in the arena");
+            };
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for edge in face_edges(topo, face)? {
+                let data = topo.edge(edge)?;
+                for vertex in [data.start(), data.end()] {
+                    let level = (topo.vertex(vertex)?.point() - boss.origin).dot(boss.axis);
+                    lo = lo.min(level);
+                    hi = hi.max(level);
+                }
+            }
+            if !(lo.is_finite() && hi.is_finite()) {
+                return disagree("a boss wall has no levels");
+            }
+            spans.push((lo, hi, index));
+        }
+        spans.compact_sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
+        let mut current: Option<(f64, Boss)> = None;
+        for (lo, hi, index) in spans {
+            match current.as_mut() {
+                Some((reach, run)) if lo <= *reach + on => {
+                    run.walls.push(index);
+                    *reach = reach.max(hi);
+                }
+                _ => {
+                    if let Some((_, run)) = current.take() {
+                        runs.push(run);
+                    }
+                    let mut run = boss.clone();
+                    run.walls = vec![index];
+                    current = Some((hi, run));
+                }
+            }
+        }
+        if let Some((_, run)) = current {
+            runs.push(run);
+        }
+    }
+    Ok(runs)
+}
+
 /// The eight corners of the box between `low` and `high`.
 fn box_corners(low: [f64; 3], high: [f64; 3]) -> Vec<[f64; 3]> {
     (0..8)
@@ -1063,7 +1125,7 @@ fn matches_reading(
     let band = SURFACE_REL.mul_add(part, SURFACE_ABS);
     let decide = DECIDE_BANDS * band;
     let result_mesh = sound(topo, result, deflection, "the result")?;
-    edges_on_faces(topo, result, band)?;
+    edges_on_faces(source, solid, topo, result, band)?;
     let source_mesh = tessellate_solid(source, solid, deflection)?;
     let options = ClassifyOptions {
         tolerance: band,
