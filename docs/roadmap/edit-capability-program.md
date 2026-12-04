@@ -2599,6 +2599,24 @@ runs before the result is found to be in pieces. The other refusal classes
 cost up to 6 ms more (the lost trim branch, where the arc join now reaches
 the rung).
 
+Rebased onto main at `83f47a4` (with #2152) and run again after the
+second re-check's fix, against main's committed baseline:
+
+| Verdict | Main's baseline | With the fix |
+| --- | ---: | ---: |
+| `pass` | 3,366 | 3,428 |
+| `gap` | 816 | 741 |
+| `mislabelled_limit` | 0 | 0 |
+| `limit` | 388 | 395 |
+| `wrong` | 0 | 0 |
+| `inconclusive` | 338 | 344 |
+| `skipped` | 1,092 | 1,092 |
+
+The gap rate falls from 13.6% to 12.4%. No case main's baseline passes
+stops passing, the three target classes and every class rise are those
+above, case for case, and no case that passed before the fix stops
+passing. The baseline is regenerated from this run.
+
 ### Review
 
 An independent review (gpt-6.2-sol, high) of the first version found four
