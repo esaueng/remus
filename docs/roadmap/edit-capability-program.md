@@ -2683,6 +2683,16 @@ regression test that fails on the version it was found on:
   upper bound (in closed form for segments and arcs), is within twice the
   tolerance and the base allowance. Boxes only rule entities out.
 
+CI then showed a defect the rung had from its first version: a move that
+lands the selected face exactly on a face across the slab, facing back at
+it, was built by the union (`move_faces_planar`'s
+`move_refuses_contact_with_nonadjacent_geometry`: two boxes 10 apart in
+one shell, the lower top moved up 10 became one box). The rung read the
+face it lands on as only touching the slab. Closing that gap joins two
+pieces of material across a face-to-face contact, which the plain move
+types as a topology change; the rung now declines it, so the typed
+refusal stands.
+
 ### Tests
 
 - `crates/operations/tests/regress_move_face_into_body_past_boss.rs`:

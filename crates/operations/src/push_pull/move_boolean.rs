@@ -111,7 +111,7 @@ use remus_topology::Topology;
 use remus_topology::adjacency::AdjacencyIndex;
 use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::explorer::{face_edges, solid_faces};
-use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::face::{Face, FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
 use super::wall_boolean::{Side, SourceReader, connected_like_source, side};
@@ -1557,6 +1557,24 @@ impl Finish {
     }
 }
 
+/// A planar face on the slab's far level, within its `on` band, facing back
+/// at the moved face, whose box is not beside the section: the moved face
+/// would land on it and the union would close the gap between them (two
+/// pieces of material joined across a face-to-face contact), a topology
+/// change the plain move refuses as such. Read from the face's box, so a
+/// face that only might overlap the section counts too.
+fn closes_onto(face: &Face, corners: &[[f64; 3]], slab: &Slab) -> bool {
+    let angular = Tolerance::new().angular;
+    corners
+        .iter()
+        .all(|&[_, _, w]| (w - slab.distance).abs() <= slab.on)
+        && matches!(face.surface(), FaceSurface::Plane { .. })
+        && face
+            .effective_plane_normal()
+            .and_then(|normal| normal.normalize().ok())
+            .is_some_and(|normal| normal.dot(slab.n) <= angular - 1.0)
+}
+
 /// The box with these `corners` (in the slab's frame) meets the closed slab
 /// at most on its boundary: it lies on the outer side of the moved plane,
 /// of the slab's far level, or of a side, to within the slab's `on` band.
@@ -1680,10 +1698,16 @@ fn construction_understands(
                 .iter()
                 .all(|&[s, t, _]| a.mul_add(s, b * t) - c > margin)
         });
-        if below || above || beside || touches_only(&corners, slab) {
+        if below || above || beside {
             continue;
         }
         let data = topo.face(face)?;
+        if closes_onto(data, &corners, slab) {
+            return disagree("the moved face would close onto a face across it");
+        }
+        if touches_only(&corners, slab) {
+            continue;
+        }
         let read = match data.surface() {
             FaceSurface::Plane { .. } => data
                 .effective_plane_normal()
