@@ -53,6 +53,21 @@ impl Carrier {
         }
     }
 
+    /// The largest magnitude among the carrier's stored numbers: a plane's
+    /// offset, a cylinder's origin coordinates and radius, a sphere's centre
+    /// coordinates and radius. A distance to the carrier, or to a section
+    /// built from it, computed at a point near the carrier cancels terms
+    /// this large (an origin far along a cylinder's axis), so its rounding
+    /// scales with this, not only with the point.
+    pub(super) fn magnitude(self) -> f64 {
+        let largest = |point: Point3| point.x().abs().max(point.y().abs()).max(point.z().abs());
+        match self {
+            Self::Plane { d, .. } => d.abs(),
+            Self::Cylinder { origin, radius, .. } => largest(origin).max(radius),
+            Self::Sphere { center, radius } => largest(center).max(radius),
+        }
+    }
+
     /// Unsigned distance from `point` to the carrier.
     pub(super) fn distance(self, point: Point3) -> f64 {
         match self {

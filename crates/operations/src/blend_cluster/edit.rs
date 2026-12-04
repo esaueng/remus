@@ -1189,7 +1189,6 @@ pub fn resize_cylinder_through_group(
     let Some((mut group, wall)) = support_group_merging(topo, solid, face)? else {
         return Ok(None);
     };
-    let merged = group.merged;
     let work = std::mem::take(&mut group.work);
     let edit = build_cylinder(&group, work, wall, new_radius, Gate::current()).and_then(
         |(work, built)| {
@@ -1199,22 +1198,24 @@ pub fn resize_cylinder_through_group(
     );
     match edit {
         Ok(edit) => Ok(Some(edit)),
-        // A group found only on the merged copy answers only when it builds:
-        // otherwise the caller keeps the refusal it has without this route.
-        Err(_) if merged => Ok(None),
-        // Likewise a group read only through a concave chamfer band (a
-        // chamfered boss foot, which earlier recognition did not read): its
-        // refusal replaces the caller's only when it is a typed limit, the
-        // sharp resize's proof that the wall meets another face at this
-        // diameter, which the bevel at the foot cannot undo.
-        Err(error)
-            if holds_concave_chamfer(&group.cluster)
-                && error.refusal_kind() != crate::RefusalKind::Limit =>
-        {
-            Ok(None)
-        }
+        Err(error) if declines_after(&group, &error) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Whether a cylinder resize through `group` that refused with `error`
+/// declines instead, so the caller keeps the refusal it has without the
+/// group route. A group found only on the merged copy answers only when it
+/// builds. A group read only through a concave chamfer band (a chamfered
+/// boss foot, which earlier recognition did not read) replaces the caller's
+/// refusal only with a typed limit, the sharp resize's proof that the wall
+/// meets another face at this diameter, which the bevel at the foot cannot
+/// undo. The prepared cylinder edit applies the same rule to its commits
+/// and frames.
+pub(super) fn declines_after(group: &SharpGroup, error: &OperationsError) -> bool {
+    group.merged
+        || (holds_concave_chamfer(&group.cluster)
+            && error.refusal_kind() != crate::RefusalKind::Limit)
 }
 
 /// Whether `cluster` has a concave chamfer band, read only since filling

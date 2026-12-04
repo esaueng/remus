@@ -1033,3 +1033,172 @@ fn chamfer_setbacks_are_compared_at_the_stripes_scale() {
         );
     }
 }
+
+/// Re-check of #2159: a sphere and a coaxial cylinder meet in two circles.
+/// A cone between an outward R25 sphere cap and an inward R24 bore wall,
+/// with contacts at `(r, z) = (7, 24)` on the sphere and `(24, 7 − 17√2)` on
+/// the wall, lies `17√2` from both contacts' circle `z = +7` but `35.36` and
+/// `10.04` from `z = −7`, which is the branch nearest the wall contact.
+/// Read from the sphere contact it looks like a chamfer of `z = +7`; read
+/// from the wall contact (as assembly may), its sharp edge is `z = −7`. The
+/// contacts name different branches, so the stripe is not read.
+///
+/// The part: an r40 block from `z = −50` to `0`, bored r24 down to the
+/// cone's foot, with the frustum standing in the bore and the sphere's cap
+/// above `z = 24` on it. It is fused cap first, so the sphere is the lower
+/// face handle and the first support read.
+#[test]
+fn a_cone_between_two_section_branches_is_not_a_chamfer() {
+    use remus_math::mat::Mat4;
+    use remus_operations::primitives::make_sphere;
+    use remus_operations::transform::transform_solid;
+
+    let mut topo = Topology::new();
+    let foot = 7.0 - 17.0 * 2f64.sqrt();
+    let sphere = make_sphere(&mut topo, 25.0, 16).unwrap();
+    let lid = make_box(&mut topo, 60.0, 60.0, 10.0).unwrap();
+    transform_solid(&mut topo, lid, &Mat4::translation(-30.0, -30.0, 24.0)).unwrap();
+    let cap = boolean(&mut topo, BooleanOp::Intersect, sphere, lid).unwrap();
+    let frustum = make_cone(&mut topo, 24.0, 7.0, 24.0 - foot).unwrap();
+    transform_solid(&mut topo, frustum, &Mat4::translation(0.0, 0.0, foot)).unwrap();
+    let outer = make_cylinder(&mut topo, 40.0, 50.0).unwrap();
+    transform_solid(&mut topo, outer, &Mat4::translation(0.0, 0.0, -50.0)).unwrap();
+    let bore = make_cylinder(&mut topo, 24.0, 10.0 - foot).unwrap();
+    transform_solid(&mut topo, bore, &Mat4::translation(0.0, 0.0, foot)).unwrap();
+    let block = boolean(&mut topo, BooleanOp::Cut, outer, bore).unwrap();
+    let joined = remus_operations::compound_ops::fuse_solids(&mut topo, &[frustum, block]).unwrap();
+    let fused = boolean(&mut topo, BooleanOp::Fuse, cap, joined).unwrap();
+    remus_operations::heal::unify_faces_checked(&mut topo, fused).unwrap();
+    // The boolean lists the sphere last; copy the body from a shell that
+    // lists it first, so the copy's sphere is the lower face handle.
+    let mut faces = solid_faces(&topo, fused).unwrap();
+    faces.compact_sort_by_key(|&face| topo.face(face).unwrap().surface().type_tag() != "sphere");
+    let shell = topo.add_shell(remus_topology::shell::Shell::new(faces).unwrap());
+    let listed = topo.add_solid(remus_topology::solid::Solid::new(shell, vec![]));
+    let body = remus_operations::copy::copy_solid(&mut topo, listed).unwrap();
+    assert!(
+        remus_operations::validate::validate_solid(&topo, body)
+            .unwrap()
+            .is_valid()
+    );
+    let of = |kind: &str| -> Vec<FaceId> {
+        solid_faces(&topo, body)
+            .unwrap()
+            .into_iter()
+            .filter(|&face| topo.face(face).unwrap().surface().type_tag() == kind)
+            .collect()
+    };
+    let [sphere] = of("sphere")[..] else {
+        panic!("one sphere cap");
+    };
+    let [wall] = of("cylinder")
+        .into_iter()
+        .filter(|&face| topo.face(face).unwrap().is_reversed())
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("one bore wall");
+    };
+    assert!(sphere.index() < wall.index(), "the sphere is read first");
+    let [cone] = of("cone")[..] else {
+        panic!("one cone");
+    };
+    // The cone's corners lie on its rims: r7 at z24 on the sphere, r24 at
+    // the foot on the bore wall.
+    let mut rims = [0, 0];
+    for vertex in face_vertices(&topo, cone).unwrap() {
+        let point = topo.vertex(vertex).unwrap().point();
+        let (r, z) = (point.x().hypot(point.y()), point.z());
+        if (r - 7.0).abs() < 1e-9 && (z - 24.0).abs() < 1e-9 {
+            rims[0] += 1;
+        } else if (r - 24.0).abs() < 1e-9 && (z - foot).abs() < 1e-9 {
+            rims[1] += 1;
+        } else {
+            panic!("a cone corner off its rims: r{r} z{z}");
+        }
+    }
+    assert!(rims[0] > 0 && rims[1] > 0, "{rims:?}");
+    match recognize_blend_cluster(&topo, body, cone) {
+        Err(OperationsError::BlendCluster(BlendClusterError::NoDependentBlends { .. })) => {}
+        Err(other) => panic!("expected no dependent blends, got {other}"),
+        Ok(cluster) => panic!(
+            "the cone read as a chamfer: {:?}",
+            cluster
+                .members
+                .iter()
+                .map(|member| (member.kind, member.convexity, member.radius, &member.sharp))
+                .collect::<Vec<_>>()
+        ),
+    }
+}
+
+/// Re-check of #2159: an R20 cylinder with an exact 1 mm convex rim chamfer,
+/// placed at `(1.3, −2.7, 0.9)` and turned so its axis is `(0.6, 0.8, 0)`,
+/// its carrier origin then moved `2³³` along that axis (the same carrier,
+/// stored far from the part; strict validation passes). Distances to the
+/// section cancel the far origin, so the setback comparison allows for the
+/// rounding at its magnitude: the chamfer is read as it is near the origin.
+#[test]
+fn a_rim_chamfer_on_a_cylinder_with_a_far_origin_is_read() {
+    use remus_math::surfaces::CylindricalSurface;
+
+    let mut topo = Topology::new();
+    let body = make_cylinder(&mut topo, 20.0, 30.0).unwrap();
+    remus_operations::transform::transform_solid(
+        &mut topo,
+        body,
+        &remus_math::mat::Mat4::translation(1.3, -2.7, 0.9),
+    )
+    .unwrap();
+    let rim: Vec<EdgeId> = solid_edges(&topo, body)
+        .unwrap()
+        .into_iter()
+        .filter(|&edge| {
+            matches!(topo.edge(edge).unwrap().curve(), EdgeCurve::Circle(circle)
+                if (circle.center().z() - 30.9).abs() < 1e-9)
+        })
+        .collect();
+    assert!(!rim.is_empty(), "the top rim");
+    let body = remus_operations::blend_ops::chamfer_v2(&mut topo, body, &rim, 1.0, 1.0)
+        .unwrap()
+        .solid;
+    // x → (0.8, −0.6, 0), y → (0, 0, −1), z → (0.6, 0.8, 0): exact.
+    let turn = remus_math::mat::Mat4([
+        [0.8, 0.0, 0.6, 0.0],
+        [-0.6, 0.0, 0.8, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    remus_operations::transform::transform_solid(&mut topo, body, &turn).unwrap();
+    let axis = Vec3::new(0.6, 0.8, 0.0);
+    let far = 2f64.powi(33);
+    let wall = solid_faces(&topo, body)
+        .unwrap()
+        .into_iter()
+        .find(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cylinder(_)))
+        .expect("the wall");
+    let FaceSurface::Cylinder(carrier) = topo.face(wall).unwrap().surface().clone() else {
+        unreachable!()
+    };
+    let origin = carrier.origin() + axis * far;
+    let moved = CylindricalSurface::with_ref_dir(origin, axis, 20.0, carrier.x_axis()).unwrap();
+    topo.face_mut(wall)
+        .unwrap()
+        .set_surface(FaceSurface::Cylinder(moved));
+    assert!(
+        remus_operations::validate::validate_solid(&topo, body)
+            .unwrap()
+            .is_valid()
+    );
+    let chamfer = solid_faces(&topo, body)
+        .unwrap()
+        .into_iter()
+        .find(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cone(_)))
+        .expect("the chamfer");
+    let cluster = recognize_blend_cluster(&topo, body, chamfer).unwrap();
+    let [member] = cluster.members.as_slice() else {
+        panic!("one member, got {}", cluster.members.len());
+    };
+    assert_eq!(member.kind, BlendMemberKind::ChamferBand);
+    assert_eq!(member.convexity, Convexity::Convex);
+    assert!((member.radius - 1.0).abs() <= 1e-4, "{}", member.radius);
+}

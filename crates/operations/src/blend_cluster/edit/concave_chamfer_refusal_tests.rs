@@ -15,6 +15,10 @@
 //! impossible, and the plain resize returns main's refusal byte for byte,
 //! with the arena as main leaves it. The corner part, shrunk to r1.75,
 //! meets the proven wall limit, which still replaces main's refusal.
+//!
+//! A prepared cylinder edit (`PreparedGroupEdit::prepare_cylinder`) answers
+//! its commits, plain and journaled, and its frames as the unprepared calls
+//! do: main's refusal, the arena unchanged.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -26,8 +30,10 @@ use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
 use super::{Gate, build_cylinder, holds_concave_chamfer, support_group_merging};
+use crate::blend_cluster::PreparedGroupEdit;
 use crate::journal_ops::{
-    resize_cylindrical_face_journaled, resize_cylindrical_face_journaled_with,
+    commit_prepared_group_edit_journaled, resize_cylindrical_face_journaled,
+    resize_cylindrical_face_journaled_with,
 };
 use crate::push_pull::{resize_cylindrical_face, resize_cylindrical_face_with};
 use crate::{OperationsError, RefusalKind};
@@ -143,6 +149,50 @@ fn an_unproven_group_failure_keeps_mains_refusal() {
 }
 
 #[test]
+fn prepared_commits_and_frames_keep_mains_refusal() {
+    for radius in [18.25, 21.25] {
+        let mut topo = Topology::new();
+        let body = part(&mut topo, EDGE, 6.0, 3.0);
+        let face = wall(&topo, body);
+        let before = format!("{:?}", topo.to_image());
+        let mut main = topo.clone();
+        let want =
+            resize_cylindrical_face_with(&mut main, body, face, radius, |_| Ok(None)).unwrap_err();
+        let mut main = topo.clone();
+        let want_journaled =
+            resize_cylindrical_face_journaled_with(&mut main, body, face, radius, |_| Ok(None))
+                .unwrap_err();
+
+        let prepared = PreparedGroupEdit::prepare_cylinder(&topo, body, face).unwrap();
+        let frame = prepared.preview(&mut topo, radius).unwrap_err();
+        assert_eq!(format!("{frame:?}"), format!("{want:?}"), "r{radius} frame");
+        assert_eq!(
+            format!("{:?}", topo.to_image()),
+            before,
+            "r{radius} frame: arena"
+        );
+        let got = prepared.commit(&mut topo, radius).unwrap_err();
+        assert_eq!(format!("{got:?}"), format!("{want:?}"), "r{radius} commit");
+        assert_eq!(
+            format!("{:?}", topo.to_image()),
+            before,
+            "r{radius} commit: arena"
+        );
+        let got = commit_prepared_group_edit_journaled(&mut topo, &prepared, radius).unwrap_err();
+        assert_eq!(
+            format!("{got:?}"),
+            format!("{want_journaled:?}"),
+            "r{radius} journaled commit"
+        );
+        assert_eq!(
+            format!("{:?}", topo.to_image()),
+            before,
+            "r{radius} journaled commit: arena"
+        );
+    }
+}
+
+#[test]
 fn a_proven_wall_limit_still_answers() {
     let radius = 1.75;
     let group = group_refusal(CORNER, 2.0, radius);
@@ -153,4 +203,7 @@ fn a_proven_wall_limit_still_answers() {
     let got = resize_cylindrical_face(&mut topo, body, face, radius).unwrap_err();
     assert_eq!(format!("{got:?}"), format!("{group:?}"));
     assert_eq!(got.refusal_kind(), RefusalKind::Limit);
+    let prepared = PreparedGroupEdit::prepare_cylinder(&topo, body, face).unwrap();
+    let got = prepared.commit(&mut topo, radius).unwrap_err();
+    assert_eq!(format!("{got:?}"), format!("{group:?}"), "prepared commit");
 }
