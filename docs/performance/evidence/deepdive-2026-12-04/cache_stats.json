@@ -1,0 +1,645 @@
+{
+  "schema": "remus-performance-cache-stats-v1",
+  "cases": {
+    "native_warm_measure": {
+      "cache_stats": {
+        "crossing": {
+          "hits": 0,
+          "misses": 0
+        },
+        "face_box": {
+          "evictions": 0,
+          "hits": 0,
+          "misses": 0
+        },
+        "face_integrals": {
+          "evictions": 0,
+          "hits": 487,
+          "misses": 334,
+          "rereferenced": 0,
+          "translated": 22
+        },
+        "face_mesh": {
+          "evictions": 0,
+          "exact_hits": 0,
+          "misses": 42,
+          "replay_conflicts": 0,
+          "translated_hits": 0,
+          "translation_refused": 0,
+          "uncacheable": 0
+        },
+        "measurement_reuse": {
+          "area_content_hits": 0,
+          "area_evictions": 0,
+          "area_identity_hits": 160,
+          "area_misses": 160,
+          "volume_content_hits": 0,
+          "volume_identity_hits": 1
+        },
+        "mesh_stage": {
+          "boundary_hits": 0,
+          "cleanup_hits": 0,
+          "edge_hits": 0,
+          "evictions": 0,
+          "planar_hits": 0,
+          "weld_hits": 0
+        },
+        "nurbs_area": {
+          "evictions": 0,
+          "hits": 0,
+          "misses": 42
+        },
+        "pcurve": {
+          "hits": 0,
+          "misses": 0
+        },
+        "ray_geom": {
+          "hits": 0,
+          "misses": 0
+        },
+        "volume": {
+          "content_hits": 0,
+          "hits": 1,
+          "misses": 1
+        },
+        "wire_area": {
+          "hits": 0,
+          "misses": 0
+        }
+      },
+      "cache_entries": {
+        "crossing": 0,
+        "face_box": 0,
+        "face_integrals": 334,
+        "face_mesh": 42,
+        "measurement_reuse": 160,
+        "mesh_stage": 0,
+        "nurbs_area": 42,
+        "pcurve": 0,
+        "ray_geom": 0,
+        "volume": 1,
+        "wire_area": 0
+      }
+    },
+    "native_warm_edit": {
+      "cache_stats": {
+        "crossing": {
+          "hits": 21640,
+          "misses": 22983
+        },
+        "face_box": {
+          "evictions": 0,
+          "hits": 180,
+          "misses": 144
+        },
+        "face_integrals": {
+          "evictions": 0,
+          "hits": 780,
+          "misses": 382,
+          "rereferenced": 358,
+          "translated": 120
+        },
+        "face_mesh": {
+          "evictions": 0,
+          "exact_hits": 281,
+          "misses": 212,
+          "replay_conflicts": 0,
+          "translated_hits": 13,
+          "translation_refused": 4,
+          "uncacheable": 0
+        },
+        "measurement_reuse": {
+          "area_content_hits": 131,
+          "area_evictions": 0,
+          "area_identity_hits": 0,
+          "area_misses": 189,
+          "volume_content_hits": 0,
+          "volume_identity_hits": 0
+        },
+        "mesh_stage": {
+          "boundary_hits": 1,
+          "cleanup_hits": 1,
+          "edge_hits": 329,
+          "evictions": 60,
+          "planar_hits": 10,
+          "weld_hits": 1
+        },
+        "nurbs_area": {
+          "evictions": 0,
+          "hits": 0,
+          "misses": 44
+        },
+        "pcurve": {
+          "hits": 0,
+          "misses": 0
+        },
+        "ray_geom": {
+          "hits": 0,
+          "misses": 0
+        },
+        "volume": {
+          "content_hits": 0,
+          "hits": 0,
+          "misses": 2
+        },
+        "wire_area": {
+          "hits": 0,
+          "misses": 0
+        }
+      },
+      "cache_entries": {
+        "crossing": 22983,
+        "face_box": 144,
+        "face_integrals": 382,
+        "face_mesh": 212,
+        "measurement_reuse": 189,
+        "mesh_stage": 397,
+        "nurbs_area": 44,
+        "pcurve": 0,
+        "ray_geom": 0,
+        "volume": 2,
+        "wire_area": 0
+      }
+    },
+    "native_warm_cuts": {
+      "cache_stats": {
+        "crossing": {
+          "hits": 0,
+          "misses": 0
+        },
+        "face_box": {
+          "evictions": 0,
+          "hits": 0,
+          "misses": 0
+        },
+        "face_integrals": {
+          "evictions": 0,
+          "hits": 265,
+          "misses": 261,
+          "rereferenced": 0,
+          "translated": 14
+        },
+        "face_mesh": {
+          "evictions": 0,
+          "exact_hits": 0,
+          "misses": 0,
+          "replay_conflicts": 0,
+          "translated_hits": 0,
+          "translation_refused": 0,
+          "uncacheable": 0
+        },
+        "measurement_reuse": {
+          "area_content_hits": 0,
+          "area_evictions": 0,
+          "area_identity_hits": 0,
+          "area_misses": 0,
+          "volume_content_hits": 1,
+          "volume_identity_hits": 0
+        },
+        "mesh_stage": {
+          "boundary_hits": 0,
+          "cleanup_hits": 0,
+          "edge_hits": 0,
+          "evictions": 0,
+          "planar_hits": 0,
+          "weld_hits": 0
+        },
+        "nurbs_area": {
+          "evictions": 0,
+          "hits": 0,
+          "misses": 0
+        },
+        "pcurve": {
+          "hits": 8,
+          "misses": 4
+        },
+        "ray_geom": {
+          "hits": 8,
+          "misses": 4
+        },
+        "volume": {
+          "content_hits": 1,
+          "hits": 1,
+          "misses": 2
+        },
+        "wire_area": {
+          "hits": 72,
+          "misses": 37
+        }
+      },
+      "cache_entries": {
+        "crossing": 0,
+        "face_box": 0,
+        "face_integrals": 261,
+        "face_mesh": 0,
+        "measurement_reuse": 0,
+        "mesh_stage": 0,
+        "nurbs_area": 0,
+        "pcurve": 4,
+        "ray_geom": 4,
+        "volume": 2,
+        "wire_area": 37
+      }
+    },
+    "native_warm_plate_12": {
+      "cache_stats": {
+        "crossing": {
+          "hits": 0,
+          "misses": 0
+        },
+        "face_box": {
+          "evictions": 0,
+          "hits": 0,
+          "misses": 0
+        },
+        "face_integrals": {
+          "evictions": 0,
+          "hits": 0,
+          "misses": 0,
+          "rereferenced": 0,
+          "translated": 0
+        },
+        "face_mesh": {
+          "evictions": 0,
+          "exact_hits": 0,
+          "misses": 0,
+          "replay_conflicts": 0,
+          "translated_hits": 0,
+          "translation_refused": 0,
+          "uncacheable": 0
+        },
+        "measurement_reuse": {
+          "area_content_hits": 0,
+          "area_evictions": 0,
+          "area_identity_hits": 0,
+          "area_misses": 0,
+          "volume_content_hits": 0,
+          "volume_identity_hits": 0
+        },
+        "mesh_stage": {
+          "boundary_hits": 0,
+          "cleanup_hits": 0,
+          "edge_hits": 0,
+          "evictions": 0,
+          "planar_hits": 0,
+          "weld_hits": 0
+        },
+        "nurbs_area": {
+          "evictions": 0,
+          "hits": 0,
+          "misses": 0
+        },
+        "pcurve": {
+          "hits": 1440,
+          "misses": 288
+        },
+        "ray_geom": {
+          "hits": 0,
+          "misses": 0
+        },
+        "volume": {
+          "content_hits": 0,
+          "hits": 0,
+          "misses": 1
+        },
+        "wire_area": {
+          "hits": 720,
+          "misses": 144
+        }
+      },
+      "cache_entries": {
+        "crossing": 0,
+        "face_box": 0,
+        "face_integrals": 0,
+        "face_mesh": 0,
+        "measurement_reuse": 0,
+        "mesh_stage": 0,
+        "nurbs_area": 0,
+        "pcurve": 288,
+        "ray_geom": 0,
+        "volume": 1,
+        "wire_area": 144
+      }
+    },
+    "wasm_warm_measure": {
+      "cache_stats": {
+        "crossing": {
+          "hits": 0,
+          "misses": 0
+        },
+        "face_box": {
+          "evictions": 0,
+          "hits": 0,
+          "misses": 0
+        },
+        "face_integrals": {
+          "evictions": 0,
+          "hits": 487,
+          "misses": 334,
+          "rereferenced": 0,
+          "translated": 22
+        },
+        "face_mesh": {
+          "evictions": 0,
+          "exact_hits": 0,
+          "misses": 42,
+          "replay_conflicts": 0,
+          "translated_hits": 0,
+          "translation_refused": 0,
+          "uncacheable": 0
+        },
+        "measurement_reuse": {
+          "area_content_hits": 0,
+          "area_evictions": 0,
+          "area_identity_hits": 160,
+          "area_misses": 160,
+          "volume_content_hits": 0,
+          "volume_identity_hits": 1
+        },
+        "mesh_stage": {
+          "boundary_hits": 0,
+          "cleanup_hits": 0,
+          "edge_hits": 0,
+          "evictions": 0,
+          "planar_hits": 0,
+          "weld_hits": 0
+        },
+        "nurbs_area": {
+          "evictions": 0,
+          "hits": 0,
+          "misses": 42
+        },
+        "pcurve": {
+          "hits": 0,
+          "misses": 0
+        },
+        "ray_geom": {
+          "hits": 0,
+          "misses": 0
+        },
+        "volume": {
+          "content_hits": 0,
+          "hits": 1,
+          "misses": 1
+        },
+        "wire_area": {
+          "hits": 0,
+          "misses": 0
+        }
+      },
+      "cache_entries": {
+        "crossing": 0,
+        "face_box": 0,
+        "face_integrals": 334,
+        "face_mesh": 42,
+        "measurement_reuse": 160,
+        "mesh_stage": 0,
+        "nurbs_area": 42,
+        "pcurve": 0,
+        "ray_geom": 0,
+        "volume": 1,
+        "wire_area": 0
+      }
+    },
+    "wasm_warm_edit": {
+      "cache_stats": {
+        "crossing": {
+          "hits": 21640,
+          "misses": 22983
+        },
+        "face_box": {
+          "evictions": 0,
+          "hits": 180,
+          "misses": 144
+        },
+        "face_integrals": {
+          "evictions": 0,
+          "hits": 791,
+          "misses": 371,
+          "rereferenced": 358,
+          "translated": 120
+        },
+        "face_mesh": {
+          "evictions": 0,
+          "exact_hits": 281,
+          "misses": 212,
+          "replay_conflicts": 0,
+          "translated_hits": 13,
+          "translation_refused": 4,
+          "uncacheable": 0
+        },
+        "measurement_reuse": {
+          "area_content_hits": 131,
+          "area_evictions": 0,
+          "area_identity_hits": 0,
+          "area_misses": 189,
+          "volume_content_hits": 0,
+          "volume_identity_hits": 0
+        },
+        "mesh_stage": {
+          "boundary_hits": 1,
+          "cleanup_hits": 1,
+          "edge_hits": 329,
+          "evictions": 32,
+          "planar_hits": 10,
+          "weld_hits": 1
+        },
+        "nurbs_area": {
+          "evictions": 0,
+          "hits": 0,
+          "misses": 44
+        },
+        "pcurve": {
+          "hits": 0,
+          "misses": 0
+        },
+        "ray_geom": {
+          "hits": 0,
+          "misses": 0
+        },
+        "volume": {
+          "content_hits": 0,
+          "hits": 0,
+          "misses": 2
+        },
+        "wire_area": {
+          "hits": 0,
+          "misses": 0
+        }
+      },
+      "cache_entries": {
+        "crossing": 22983,
+        "face_box": 144,
+        "face_integrals": 382,
+        "face_mesh": 212,
+        "measurement_reuse": 201,
+        "mesh_stage": 425,
+        "nurbs_area": 44,
+        "pcurve": 0,
+        "ray_geom": 0,
+        "volume": 2,
+        "wire_area": 0
+      }
+    },
+    "wasm_warm_cuts": {
+      "cache_stats": {
+        "crossing": {
+          "hits": 0,
+          "misses": 0
+        },
+        "face_box": {
+          "evictions": 0,
+          "hits": 0,
+          "misses": 0
+        },
+        "face_integrals": {
+          "evictions": 0,
+          "hits": 265,
+          "misses": 261,
+          "rereferenced": 0,
+          "translated": 14
+        },
+        "face_mesh": {
+          "evictions": 0,
+          "exact_hits": 0,
+          "misses": 0,
+          "replay_conflicts": 0,
+          "translated_hits": 0,
+          "translation_refused": 0,
+          "uncacheable": 0
+        },
+        "measurement_reuse": {
+          "area_content_hits": 0,
+          "area_evictions": 0,
+          "area_identity_hits": 0,
+          "area_misses": 0,
+          "volume_content_hits": 1,
+          "volume_identity_hits": 0
+        },
+        "mesh_stage": {
+          "boundary_hits": 0,
+          "cleanup_hits": 0,
+          "edge_hits": 0,
+          "evictions": 0,
+          "planar_hits": 0,
+          "weld_hits": 0
+        },
+        "nurbs_area": {
+          "evictions": 0,
+          "hits": 0,
+          "misses": 0
+        },
+        "pcurve": {
+          "hits": 8,
+          "misses": 4
+        },
+        "ray_geom": {
+          "hits": 8,
+          "misses": 4
+        },
+        "volume": {
+          "content_hits": 1,
+          "hits": 1,
+          "misses": 2
+        },
+        "wire_area": {
+          "hits": 72,
+          "misses": 37
+        }
+      },
+      "cache_entries": {
+        "crossing": 0,
+        "face_box": 0,
+        "face_integrals": 261,
+        "face_mesh": 0,
+        "measurement_reuse": 0,
+        "mesh_stage": 0,
+        "nurbs_area": 0,
+        "pcurve": 4,
+        "ray_geom": 4,
+        "volume": 2,
+        "wire_area": 37
+      }
+    },
+    "wasm_warm_plate_12": {
+      "cache_stats": {
+        "crossing": {
+          "hits": 0,
+          "misses": 0
+        },
+        "face_box": {
+          "evictions": 0,
+          "hits": 0,
+          "misses": 0
+        },
+        "face_integrals": {
+          "evictions": 0,
+          "hits": 0,
+          "misses": 0,
+          "rereferenced": 0,
+          "translated": 0
+        },
+        "face_mesh": {
+          "evictions": 0,
+          "exact_hits": 0,
+          "misses": 0,
+          "replay_conflicts": 0,
+          "translated_hits": 0,
+          "translation_refused": 0,
+          "uncacheable": 0
+        },
+        "measurement_reuse": {
+          "area_content_hits": 0,
+          "area_evictions": 0,
+          "area_identity_hits": 0,
+          "area_misses": 0,
+          "volume_content_hits": 0,
+          "volume_identity_hits": 0
+        },
+        "mesh_stage": {
+          "boundary_hits": 0,
+          "cleanup_hits": 0,
+          "edge_hits": 0,
+          "evictions": 0,
+          "planar_hits": 0,
+          "weld_hits": 0
+        },
+        "nurbs_area": {
+          "evictions": 0,
+          "hits": 0,
+          "misses": 0
+        },
+        "pcurve": {
+          "hits": 1440,
+          "misses": 288
+        },
+        "ray_geom": {
+          "hits": 0,
+          "misses": 0
+        },
+        "volume": {
+          "content_hits": 0,
+          "hits": 0,
+          "misses": 1
+        },
+        "wire_area": {
+          "hits": 720,
+          "misses": 144
+        }
+      },
+      "cache_entries": {
+        "crossing": 0,
+        "face_box": 0,
+        "face_integrals": 0,
+        "face_mesh": 0,
+        "measurement_reuse": 0,
+        "mesh_stage": 0,
+        "nurbs_area": 0,
+        "pcurve": 288,
+        "ray_geom": 0,
+        "volume": 1,
+        "wire_area": 144
+      }
+    }
+  }
+}
