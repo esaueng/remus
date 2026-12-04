@@ -3200,7 +3200,11 @@ down, removal validates with its corners `2.4e-7` off the bottom plane
 (#2165).
 
 The generator works near the origin. With the envelope it gives the
-same verdict, reason and refusal for all 6,000 cases.
+same verdict, reason and refusal for all 6,000 cases. Rebased onto main
+with #2157 (`818e4774`), the branch passes 3,457 cases against the 3,428
+of main's baseline, with wrong 0 and no baseline-passing case lost. The
+class deltas are the ones above, and the baseline is regenerated from
+that run.
 
 ### Follow-ups
 
