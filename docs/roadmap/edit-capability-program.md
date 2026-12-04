@@ -2207,12 +2207,17 @@ results below are on the later main):
   prepared moves share that route. Several source entities can share one
   incidence: the four arcs of a boss's bottom rim all lie between the
   boss wall and the block bottom, and their ends meet the same faces. A
-  result entity with such an incidence binds to the one candidate with
-  its exact geometry (a vertex within the linear tolerance of its
-  position; an edge on the same kind of curve whose ends and quarter
-  samples match, either way round), only when exactly one candidate
-  matches and no other result entity binds it; a source so bound is
-  struck from the candidates of the claims left unresolved. Every other
+  result entity with such an incidence binds to the one candidate it
+  provably is (a vertex within the linear tolerance of its position; an
+  edge with matching ends on the same carrier over the same trimmed
+  range, either way round: lines by their ends, circles and ellipses by
+  a whole-curve distance bound on centre, radii and frame and the arc
+  between the ends told by its midpoint, NURBS by equal degree, knots and
+  weights and control points within the tolerance; never by samples,
+  which a different curve can match), only when exactly one candidate
+  matches and no other result entity binds it; only a source so bound,
+  proven to survive whole, is struck from the candidates of the claims
+  left unresolved (re-check 2 of the review). Every other
   result entity is recorded as generated or unresolved with its
   candidates, so each result edge and vertex is an output of the move
   (re-check of the review). The move through a neighbour's group (#2144),

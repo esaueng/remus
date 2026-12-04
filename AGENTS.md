@@ -778,7 +778,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | 2D sketch constraint solver | `sketch.rs` |
 | Persistent planar sketch attachments and external line inputs | `linked_sketch.rs` |
 | Evolution tracking | `evolution.rs` |
-| Result-aware edge/vertex evolution induced from an exact face map (typed unresolved reasons, F/E/V completeness); ambiguous incidences settled by exact geometry only where one candidate matches | `boundary_evolution.rs` |
+| Result-aware edge/vertex evolution induced from an exact face map (typed unresolved reasons, F/E/V completeness); ambiguous incidences settled only where exactly one candidate is provably the same entity (a vertex at its position; an edge on the same carrier over the same trimmed range, never by samples), and only such a proven source struck from the claims left unresolved | `boundary_evolution.rs` |
 | Compound operations | `compound_ops.rs` |
 | Blend v2 wrappers (fillet/chamfer) | `blend_ops.rs` |
 | Immutable deferred measuring obligations that certify adoption of a private prepared preview | `blend_ops/preview_checks.rs` |
