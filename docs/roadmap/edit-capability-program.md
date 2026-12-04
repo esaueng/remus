@@ -3282,3 +3282,229 @@ refusal for every case.
   both.
 - **Foot rounds whose sharp move refuses (23) and the walked seam round
   (5)** stand as #2144 left them.
+
+## Boss resizes whose wall meets the block
+
+After the curved-face certificate, the largest `boss_radius` gap classes
+are resizes whose swept wall really meets the block: the certificate
+cannot clear them, so only the verify-after boolean rung
+(`push_pull/wall_boolean.rs`) can build them, and on main its witness
+construction failed inside the GFA. On main at `818e4774` (after #2157):
+
+| Class (`boss_radius`, `gap`, `unproven`) | Main |
+| --- | ---: |
+| partial-wall sweep may contact a source edge | 94 |
+| `cylinder-diameter-unbuildable` `wall_meets_face` | 35 |
+| `partial_wall_side_tangency` | 26 |
+| resized partial wall no longer cuts its side plane | 18 |
+
+### Buckets
+
+Each of the 174 cases of these classes on `83f47a40` was replayed with the
+ladder's declines traced:
+
+| Where the boolean rung stopped | Cases | Seeds |
+| --- | ---: | --- |
+| witness strip refused by the GFA | 67 | 31, 57, 125, 170, 441, 514, 561, 594, 749, 778, 869, 909, 992 and others |
+| a wall neighbour is a blend (the twin re-solves the seam chamfer) | 40 | #2074 |
+| no boolean rung: the journaled or group route (`wall_meets_face`) | 36 | #2073 |
+| witness cutter refused by the GFA | 21 | 78, 213, 254, 369, 903 |
+| witness fuse refused | 6 | 665 |
+| a surface point could not be measured | 3 | 347 (#2075) |
+| a face the new wall reaches is not a block face | 1 | 449 |
+
+### Root causes and fixes
+
+Shrinking seed 57 (a boss past the block's `x_max` side and over its
+`y_min` side, twice the block's height) found three defects in its strip,
+each needed:
+
+- **Coplanar chords of arcs the target already carries**
+  (`pave_filler/phase_ff_coplanar.rs`). The cutter's cap and the block's
+  top are coplanar, and the coplanar phase sectioned the cap's rim arcs
+  across the top by their chords, although phase FF had already sectioned
+  the top with the cutter wall along the same circle, over a longer
+  stretch. The splitter then met a lens of chord and arc. The phase now
+  skips the chord only when one section of the target with the face the
+  arc bounds lies on the arc's own circle and its parameter range holds
+  the whole arc, read from the arc's two vertices in the section circle's
+  own angle (no frame). Both comparisons are at rounding, not tolerance:
+  centre within 64 units of `f64::EPSILON` at the circles' coordinate
+  magnitude, radius at the radius's, and the range short of the arc by at
+  most that much (sections often end at the arc's own end vertex; on the
+  generator's cases the circles agree bit for bit or within `4e-15` and
+  the shortfalls are below `1e-15`). That section is the bounding face's
+  own trace along the edge, which later passes drop only where it is
+  certified off the target, so the target keeps the edge's exact trace
+  and the chord is only a wrong copy. Unlike the coverage proofs the
+  [tangent-side review](#witness-strips-at-a-tangent-side) refused, it
+  never pieces coverage together from sections of other faces, and a
+  descending arc keeps the chord. Every repro from those four rounds still
+  gets main's chord.
+- **The unified boss wall's interior sample** (`builder/mod.rs`). A boss
+  wall unified across the block's top is a band whose bottom rim steps
+  round the block (two rulings and an arc on the top) and whose top rim is
+  an inner circle. The boundary-centroid sample landed off it, in the part
+  of the cylinder the block fills.
+- **The unified boss wall in the ray classifier**
+  (`classifier/ray_cast.rs`). No cylinder model read that band, so it fell
+  to the planar polygon fallback and the disc piece of the strip was
+  classified outside the source.
+
+Both wall fixes read the face with a new exact model
+(`crates/algo/src/ruling_trim.rs`): a cylinder face bounded only by
+rulings and by arcs of circles across the axis is, along any ruling, the
+set of levels with an odd number of arc crossings below them. That needs
+no closed loop in the chart and counts a slit twice. Every breakpoint is
+a vertex's own chart angle, so an arc ends exactly where its neighbouring
+ruling stands, wherever the face is placed, and the reading declines a
+face whose vertices disagree with its edges. Points within ten linear
+tolerances plus a margin (the face's loosest stated tolerance and a
+rounding bound at its coordinates' magnitude) of a ruling, an arc level
+or an arc end are undecided, and so is any ruling the boundary crosses an
+odd number of times: the ray is then flagged suspicious, as for the other
+models. The sample is kept wherever the trim decides it is on the face;
+otherwise it moves to the first gap between breakpoints, widest first,
+whose ruling the trim decides is on the face, and with none the sample is
+refused. The classifier model is tried only after every existing
+cylinder model has declined the face.
+
+Seed 369's cutter showed the fourth: **a seam on the wall's mirror line**.
+The witness puts its cylinders' seam on the clearest of sixteen
+directions, and where the prism is symmetric about the wall that is the
+mirror line, where the cylinder less the prism refuses (one of its loops
+is discarded as incomplete). Any other seam builds. The plan now keeps the
+three clearest directions, preferred first, and `construct_witness` retries
+the whole construction on a fresh arena with the next only when the engine
+refuses one. A seam only places a vertex on each circle, so every attempt
+builds the same body, which the rung still accepts only against the edit's
+reading.
+
+### Results
+
+Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`
+profile, on main at `818e4774` (after #2157), with the review's fixes
+below. Both columns are fresh runs at the same time, 4 workers each; the
+baseline is regenerated from the second.
+
+| Verdict | Main | With the fix |
+| --- | ---: | ---: |
+| `pass` | 3,428 | 3,471 |
+| `gap` | 741 | 698 |
+| `mislabelled_limit` | 0 | 0 |
+| `limit` | 395 | 395 |
+| `wrong` | 0 | 0 |
+| `inconclusive` | 344 | 344 |
+| `skipped` | 1,092 | 1,092 |
+
+The gap rate falls from 0.1624 to 0.1529. All 43 changed cases are
+`boss_radius` gaps moving to `pass`; no case that passes on main stops
+passing, and no other case changes class. Every new pass matches its
+twin's census.
+
+| Class (`boss_radius`, `gap`, `unproven`) | Main | With the fix | Newly passing |
+| --- | ---: | ---: | --- |
+| partial-wall sweep may contact a source edge | 94 | 81 | seeds 57, 213, 369, 385, 869, 909 (rungs 4–5), 383 (rung 5) |
+| `partial_wall_side_tangency` | 26 | 4 | seeds 125 and 514 (all rungs), 254 (rungs 0–4), 105 (rungs 3–5), 585 (rungs 3–4) |
+| rebuilt analytic edge lost its source trim branch | 3 | 2 | seed 734 (rung 0) |
+| partial-wall vertex does not slide along an outward edge | 13 | 6 | seeds 435 and 526 (rungs 4–5), 830 (rungs 3–5) |
+
+Of the 35 newly passing cases in the targeted classes, the three GFA fixes
+alone build 26 and the seam retry 9 (seeds 213, 254 and 369). The other 8
+are in classes whose rebuild refuses for its own reason, and the boolean
+rung now builds them too. The review's tightening (the chord guard at
+rounding, the ruling trim's margin and refusal) keeps all 43: the same
+cases passed before it, on `83f47a40` and here.
+
+Both runs pass the gate against main's committed baseline, and main's run
+reproduces it exactly. The regenerated baseline differs from it only in
+the four classes above, all lower, and the 43 passes.
+
+Latency (edit under test), the two runs side by side:
+
+| Cases | Main median | With the fix median |
+| --- | ---: | ---: |
+| `boss_radius` passing in both (1,958) | 61.7 ms | 60.2 ms |
+| `move_face` passing in both (1,231) | 23.6 ms | 23.7 ms |
+| `blend_radius` passing in both (239) | 123.8 ms | 123.3 ms |
+| `boss_radius` refused in both (432) | 30.3 ms | 30.5 ms |
+| newly passing (43) | refused | 406 ms (p90 527 ms) |
+| every decided case (4,908) | 29.0 ms | 29.2 ms |
+
+The per-case ratio for cases passing in both has median 1.00 (p10 0.96,
+p90 1.05), the same for `move_face`, which this change does not reach, as
+for `boss_radius`. The largest ratios (seeds 563 and 499, up to 2.4x in
+the paired runs) were timed again alone, three times each with each
+binary, and agree with main within 2 %. Earlier pairs of runs on
+`76ed21d3`, `42a6d75d` and `83f47a40` gave 49, 43 and 43 gaps to pass,
+none lost. The new passes pay for the boolean rung's witness and its
+point-by-point check against the reading.
+
+### Tests
+
+- `crates/operations/tests/regress_boss_resize_wall_contact.rs`: seed 57
+  rung 4 and seed 369 rung 4 through `resize_cylindrical_face`, against
+  closed-form volumes (the block, the disc above it, and the disc's
+  footprint outside it), an exact census, validation, a watertight mesh
+  and ray-cast probes; seed 561 rung 2, whose strip still fails, refuses
+  `unproven` with the arena's image (handle slots included) unchanged.
+  The results carry one validator warning, that a boss wall unified
+  across the block's top runs its seam both ways round a stepped rim; the
+  part built fresh at seed 57's new radius carries it too.
+- Unit tests in `phase_ff_coplanar.rs`: an arc within its own face's
+  section of the target adds no chord at radii `1e-3` to `1e6`, centred at
+  the origin and `1e6` out, with the section stored a period away or
+  ending where the arc does; a section short of either end by `1e-5` or
+  `8e-7` radians, a concentric section `5e-7` or `1e-9` relatively larger,
+  one of another face, and a descending arc keep main's chord.
+- Unit tests in `ruling_trim.rs`: a stepped band read by parity and its
+  interior point, a slit with material on both sides, a stepped R2 wall
+  read exactly or undecided (never wrong) just either side of its step's
+  rulings with the wall at the origin and moved to `1e6`, `1e9` and
+  `1e12`, a wall `1e-5` wide whose sample moves into its own angular
+  range, and a band thinner than the margin with no interior point.
+- A unit test in `builder/mod.rs`: a sample the ruling trim rejects moves
+  onto the face, and where the trim decides no point the sample is
+  refused (`ClassificationFailed`).
+- Tests that pinned these cases' refusals now check the built parts:
+  seed 57 at r11 against its fresh twin
+  (`regress_boss_resize_curved_clearance.rs`); seed 57 at r8.75 keeps the
+  journaled refusal and builds the fresh part through the plain resize
+  (`regress_boss_resize_verify_after.rs`); seed 514's strip builds at scale
+  0.01 as at 1 and 100, and its resizes to r5.5 and r11 build against
+  closed-form volumes and material (`regress_boss_tangent_witness_booleans.rs`).
+
+### Review
+
+An independent review (`gpt-6.2-sol`, high effort) of the first version
+found three blocking defects, each fixed with a test that fails on it:
+
+- **The ruling trim misread a translated wall.** Arc ends were rebuilt
+  from the start vertex and the parameter sweep, rulings read from their
+  vertices: moved to `1e12`, a ray `2.8e-5` short of a ruling fell between
+  the two and counted an odd number of crossings as clean. Every
+  breakpoint is now a vertex's own chart angle, the margin carries the
+  rounding at the face's coordinate magnitude and its stated tolerances,
+  and an odd count is undecided.
+- **The chord guard accepted partial coverage and a nearby circle.** A
+  section `8e-7` short of the arc, or concentric with a radius `5e-7`
+  larger, suppressed the chord under the ten-tolerance slack. Both
+  comparisons are now at rounding.
+- **The sample repair could return the rejected sample.** It probed only
+  the widest angular gap, the part of the cylinder a narrow face leaves
+  out, and fell back to the sample. It now tries every gap, widest first,
+  keeps only a point the trim decides is on the face, and refuses
+  otherwise.
+
+### Follow-ups
+
+- **Witness strips still refused (46 cases; seeds 31, 170, 441, 561, 594,
+  749, 778 and 992).** Seeds 31 and 441 are the pinched block top that
+  same-domain grouping joins (#2072); the others are not yet bucketed.
+- **Witness cutters still refused (12; seeds 78 and 903).** No seam of the
+  three tried builds.
+- **Blend neighbours (40, #2074)**, **the journaled and group routes'
+  `wall_meets_face` (35, #2073)**, **side planes the resized wall no
+  longer cuts (18)**, **unmeasurable points (3, seed 347,
+  #2075)** and **seeds 449 and 665** (a face the new wall reaches is not a
+  block face) are unchanged.
