@@ -2283,19 +2283,25 @@ fn push_planar_edge_samples(
     Ok(())
 }
 
-/// `sample`, unless `face` is a cylinder face bounded only by rulings and
-/// arcs across its axis ([`crate::ruling_trim`]) on which the sample is not
-/// decidedly inside: then a point the trim decides is on the face, read
-/// exactly along a ruling. A boss wall unified across a block's top steps
-/// round the block, and the boundary-centroid heuristic can offset its
-/// sample off the face, into the part of the cylinder the block fills.
-/// Every sample the trim puts on the face is kept as it was.
+/// `sample` on a cylinder face only once a containment check has decided
+/// it lies on the face; any other face's sample is returned as it is.
+///
+/// A face bounded only by rulings and arcs across its axis
+/// ([`crate::ruling_trim`]) is read exactly along a ruling: a boss wall
+/// unified across a block's top steps round the block, and the
+/// boundary-centroid heuristic can offset its sample off the face, into the
+/// part of the cylinder the block fills. Any other cylinder face is read by
+/// its chart outlines ([`crate::chart_trim`], the classifier's model for a
+/// trimmed wall): the sample, or failing that the middle of the outer
+/// outline's parameter box, is kept only when it lies inside the outer
+/// outline and outside every hole, farther from each outline than ten
+/// linear tolerances plus twice its chord error.
 ///
 /// # Errors
 ///
-/// [`AlgoError::ClassificationFailed`] when the trim reads the face, leaves
-/// the sample off it or undecided, and decides no point of its own on it:
-/// a sample the trim did not put on the face is never returned.
+/// [`AlgoError::ClassificationFailed`] when no check decides the sample or a
+/// point of its own on the face, including a face neither model reads: a
+/// sample no check put on the face is never returned.
 fn on_ruling_trim(
     topo: &Topology,
     face: &remus_topology::face::Face,
@@ -2305,18 +2311,86 @@ fn on_ruling_trim(
     let remus_topology::face::FaceSurface::Cylinder(surface) = face.surface() else {
         return Ok(sample);
     };
-    let Some(trim) = crate::ruling_trim::RulingTrim::read(topo, face, tol) else {
-        return Ok(sample);
-    };
     let band = 10.0 * tol.linear;
-    if trim.contains(surface.project_point(sample), band) == Some(true) {
+    if let Some(trim) = crate::ruling_trim::RulingTrim::read(topo, face, tol) {
+        if trim.contains(surface.project_point(sample), band) == Some(true) {
+            return Ok(sample);
+        }
+        return trim.interior(surface, band).ok_or_else(|| {
+            AlgoError::ClassificationFailed(
+                "no interior sample decided on a ruling-and-arc cylinder face".into(),
+            )
+        });
+    }
+    on_chart_trim(topo, face, surface, sample, tol)
+}
+
+/// The chart-outline check of [`on_ruling_trim`] for a cylinder face the
+/// ruling trim does not read. The outlines are first read coarsely
+/// ([`crate::chart_trim::chart_loop`]); a point they leave undecided (within
+/// their chord error of a side, as a sample of a sliver face often is) is
+/// read again against outlines refined until every chord is within a
+/// quarter of the sample's clearance from the coarse outlines, and never
+/// below ten linear tolerances ([`crate::chart_trim::exclusion_loop`]), a
+/// wire whose refinement runs out of work keeping its coarse outline.
+fn on_chart_trim(
+    topo: &Topology,
+    face: &remus_topology::face::Face,
+    surface: &remus_math::surfaces::CylindricalSurface,
+    sample: Point3,
+    tol: Tolerance,
+) -> Result<Point3, AlgoError> {
+    use crate::chart_trim::{ChartLoop, chart_loop, exclusion_loop};
+    let undecided = || {
+        AlgoError::ClassificationFailed(
+            "no interior sample decided on a trimmed cylinder face".into(),
+        )
+    };
+    let near = 10.0 * tol.linear;
+    let wires: Vec<_> = std::iter::once(face.outer_wire())
+        .chain(face.inner_wires().iter().copied())
+        .collect();
+    let mut outlines = Vec::with_capacity(wires.len());
+    for &wire in &wires {
+        outlines.push(chart_loop(topo, face.surface(), wire, tol).ok_or_else(undecided)?);
+    }
+    let on_face = |outlines: &[ChartLoop], point: Point3| {
+        let clear = outlines
+            .iter()
+            .all(|outline| outline.distance(point) > near + 2.0 * outline.sagitta);
+        let uv = surface.project_point(point);
+        clear
+            && outlines[0].contains(uv, false)
+            && !outlines[1..].iter().any(|hole| hole.contains(uv, false))
+    };
+    if on_face(&outlines, sample) {
         return Ok(sample);
     }
-    trim.interior(surface, band).ok_or_else(|| {
-        AlgoError::ClassificationFailed(
-            "no interior sample decided on a ruling-and-arc cylinder face".into(),
-        )
-    })
+    // Chords need only be finer than the sample's clearance: a quarter of
+    // its distance from the coarse outlines, never below the band itself.
+    let clearance = outlines
+        .iter()
+        .map(|outline| outline.distance(sample))
+        .fold(f64::INFINITY, f64::min);
+    let error = (0.25 * (clearance - near)).max(near);
+    for (outline, &wire) in outlines.iter_mut().zip(&wires) {
+        if outline.sagitta > error
+            && let Some(refined) = exclusion_loop(topo, face.surface(), wire, error)
+        {
+            *outline = refined;
+        }
+    }
+    if on_face(&outlines, sample) {
+        return Ok(sample);
+    }
+    let middle = surface.evaluate(
+        0.5 * (outlines[0].lo.x() + outlines[0].hi.x()),
+        0.5 * (outlines[0].lo.y() + outlines[0].hi.y()),
+    );
+    if on_face(&outlines, middle) {
+        return Ok(middle);
+    }
+    Err(undecided())
 }
 
 fn sample_face_interior(
@@ -3073,5 +3147,71 @@ mod tests {
             on_ruling_trim(&topo, topo.face(thin).unwrap(), undecided, tol),
             Err(AlgoError::ClassificationFailed(_))
         ));
+    }
+
+    /// A wall `5e-7` wide, narrower than the ruling trim's slack, is not
+    /// read by it, and its chart outlines leave no point clear of both
+    /// rulings: the sample off the face is refused, never returned. A
+    /// wider wall the ruling trim declines (a tilted rim) gets the sample
+    /// decided by its chart outlines, refined when it lies within their
+    /// coarse chord error, or the middle of their box.
+    #[test]
+    fn a_sample_no_trim_decides_is_refused() {
+        use crate::ruling_trim::tests::chart_face;
+        use remus_math::surfaces::CylindricalSurface;
+        let surface =
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 1.0)
+                .unwrap();
+        let tol = Tolerance::new();
+        let mut topo = Topology::new();
+        let sliver = chart_face(
+            &mut topo,
+            &surface,
+            &[&[
+                ((0.0, 0.0), (5e-7, 0.0), true),
+                ((5e-7, 0.0), (5e-7, 1.0), false),
+                ((0.0, 1.0), (5e-7, 1.0), true),
+                ((0.0, 1.0), (0.0, 0.0), false),
+            ]],
+        );
+        let face = topo.face(sliver).unwrap();
+        assert!(crate::ruling_trim::RulingTrim::read(&topo, face, tol).is_none());
+        let outside = surface.evaluate(6.283_085_807_18, 0.5);
+        let outcome = on_ruling_trim(&topo, face, outside, tol);
+        assert!(
+            matches!(outcome, Ok(_) | Err(AlgoError::ClassificationFailed(_))),
+            "{outcome:?}"
+        );
+        if let Ok(point) = outcome {
+            let (u, v) = surface.project_point(point);
+            assert!(u > 0.0 && u < 5e-7 && v > 0.0 && v < 1.0, "{u} {v}");
+        }
+        let quarter = chart_face(
+            &mut topo,
+            &surface,
+            &[&[
+                ((0.0, 0.0), (1.0, 0.0), true),
+                ((1.0, 0.0), (1.0, 1.0), false),
+                ((0.0, 1.0), (1.0, 1.0), true),
+                ((0.0, 1.0), (0.0, 0.0), false),
+            ]],
+        );
+        let face = topo.face(quarter).unwrap();
+        let inside = surface.evaluate(0.3, 0.4);
+        assert_eq!(
+            on_chart_trim(&topo, face, &surface, inside, tol).unwrap(),
+            inside
+        );
+        // `2e-4` from a ruling, inside the coarse outline's chord band (its
+        // quarter arcs are sampled 24 times, `5e-4` of chord error): kept
+        // once the outlines are refined, as main kept it, never refused.
+        let beside = surface.evaluate(2e-4, 0.5);
+        assert_eq!(
+            on_chart_trim(&topo, face, &surface, beside, tol).unwrap(),
+            beside
+        );
+        let moved = on_chart_trim(&topo, face, &surface, surface.evaluate(2.0, 0.5), tol).unwrap();
+        let (u, v) = surface.project_point(moved);
+        assert!((u - 0.5).abs() < 1e-9 && (v - 0.5).abs() < 1e-9, "{u} {v}");
     }
 }

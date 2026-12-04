@@ -337,10 +337,77 @@ fn gecko_boss_resizes_inward_from_the_source() {
     }
 }
 
+/// At `r >= 18` the wall meets the block's back face `y = 18` and leaves
+/// the `x = 0` face: the result has another topology. The plain resize
+/// builds it by its boolean rung (the block fused with the new boss over
+/// the wall's span, accepted against the edit's reading), with the source
+/// untouched: valid, watertight, at the closed-form volume of the block
+/// fused with the cylinder of radius `r` over `0..36` (at `r = 40` the
+/// cylinder swallows the block, `57600 π`), with material inside the new
+/// wall and none outside it, below and above the block top. The journaled
+/// resize keeps its refusal, and a zero or negative radius is invalid
+/// input; every refusal leaves the arena byte-identical.
 #[test]
-fn gecko_boss_oversized_or_invalid_diameter_refuses_without_mutation() {
-    // r >= 18 meets the block's back face y = 18 and leaves the x = 0 face.
-    for (radius, topology_change) in [
+fn gecko_boss_past_the_block_builds_or_refuses_without_mutation() {
+    for radius in [18.0, 20.0, 40.0] {
+        let (mut topo, source) = gecko();
+        let face = wall(&topo, source);
+        let before = serialize_solid(&topo, source).unwrap();
+        let result = resize_cylindrical_face(&mut topo, source, face, radius)
+            .unwrap_or_else(|error| panic!("r={radius}: {error:?}"));
+        assert_eq!(before, serialize_solid(&topo, source).unwrap());
+        let report = validate_solid(&topo, result).unwrap();
+        assert_eq!(report.error_count(), 0, "r={radius}: {report:?}");
+        let strict = remus_check::validate::validate_solid(
+            &topo,
+            result,
+            &remus_check::validate::ValidateOptions::default(),
+        )
+        .unwrap();
+        assert!(strict.is_valid(), "r={radius}: {:?}", strict.issues);
+        let volume = measure::solid_volume(&topo, result, 1e-3).unwrap();
+        let exact = box_cylinder_union_volume(30.0, 18.0, 24.0, 0.0, radius, 36.0);
+        assert!(
+            ((volume - exact) / exact).abs() < 1e-9,
+            "r={radius}: volume {volume}, closed form {exact}"
+        );
+        let mesh = remus_operations::tessellate::tessellate_solid(&topo, result, 0.05).unwrap();
+        let quality = remus_operations::tessellate::welded_mesh_quality(&mesh);
+        assert_eq!((quality.boundary_edges, quality.non_manifold_edges), (0, 0));
+        for z in [12.0, 30.0] {
+            for (point, inside) in [
+                (Point3::new(-(radius - 0.05), 0.0, z), true),
+                (Point3::new(-(radius + 0.05), 0.0, z), false),
+                (Point3::new(0.0, radius - 0.05, z), true),
+                (Point3::new(0.0, radius + 0.05, z), false),
+                (
+                    Point3::new(29.9, 17.9, z),
+                    z < 24.0 || 29.9f64.hypot(17.9) < radius,
+                ),
+            ] {
+                let expected = if inside {
+                    PointClassification::Inside
+                } else {
+                    PointClassification::Outside
+                };
+                assert_eq!(
+                    classify(&topo, result, point),
+                    expected,
+                    "r={radius}: {point:?}"
+                );
+            }
+        }
+        for (dz, expected) in [
+            (-0.05, PointClassification::Inside),
+            (0.05, PointClassification::Outside),
+        ] {
+            assert_eq!(
+                classify(&topo, result, Point3::new(0.0, 0.0, 36.0 + dz)),
+                expected
+            );
+        }
+    }
+    for (radius, journaled) in [
         (18.0, true),
         (20.0, true),
         (40.0, true),
@@ -351,10 +418,15 @@ fn gecko_boss_oversized_or_invalid_diameter_refuses_without_mutation() {
         let face = wall(&topo, source);
         let before = serialize_solid(&topo, source).unwrap();
         let slots = topo.allocated_slot_count();
-        let error = resize_cylindrical_face(&mut topo, source, face, radius).unwrap_err();
-        if topology_change {
+        if journaled {
+            let error = remus_operations::journal_ops::resize_cylindrical_face_journaled(
+                &mut topo, source, face, radius,
+            )
+            .map(|result| result.solid)
+            .unwrap_err();
             assert!(is_topology_change(&error), "r={radius}: {error:?}");
         } else {
+            let error = resize_cylindrical_face(&mut topo, source, face, radius).unwrap_err();
             assert!(
                 matches!(error, OperationsError::InvalidInput { .. }),
                 "{error:?}"

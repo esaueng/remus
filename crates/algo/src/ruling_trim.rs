@@ -161,9 +161,17 @@ impl RulingTrim {
                         let off_axis = (offset - axis * offset.dot(axis)).length();
                         let normal = circle.normal();
                         let level = offset.dot(axis);
+                        // A rim tilted off the axis's normal plane rises and
+                        // falls by `R sin θ` round the turn; it is read as one
+                        // level only when that, with the cross product's
+                        // rounding, fits inside the margin every reading
+                        // leaves undecided about the level.
+                        let rise = circle.radius()
+                            * 4.0f64.mul_add(f64::EPSILON, normal.cross(axis).length());
                         if off_axis > near
                             || (circle.radius() - radius).abs() > near
-                            || normal.cross(axis).length() > tol.angular.max(1e-12)
+                            || !rise.is_finite()
+                            || rise > margin
                             || (v_start - level).abs() > near
                             || (v_end - level).abs() > near
                         {
@@ -517,6 +525,62 @@ pub mod tests {
         let trim = RulingTrim::read(&topo, topo.face(face).unwrap(), Tolerance::new()).unwrap();
         assert_eq!(trim.interior(&surface, 1e-6), None);
         assert_eq!(trim.contains((0.5, 5e-10), 1e-6), None);
+    }
+
+    /// An R `1e8` stepped wall whose top rim tilts `5e-13` off the axis's
+    /// normal plane rises to `10.00005` at `u = π/2` (the review's
+    /// reproducer). A wall point there at `10.00002` is on the face, below
+    /// the rim; the trim must not read it off the face as a level of `10`
+    /// would. The rim's rise does not fit the margin, so the face is not
+    /// read; the same rim square to the axis, or tilted `1e-17` (under the
+    /// cross product's own rounding), still reads, and puts the point off
+    /// the face, above the rim.
+    #[test]
+    fn a_tilted_rim_is_read_only_within_the_margin() {
+        let radius = 1e8;
+        let surface =
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), radius)
+                .unwrap();
+        let bottom: &[ChartEdge] = &[
+            ((1.8, 0.0), (0.2, 0.0), true),
+            ((0.2, 0.0), (0.2, 5.0), false),
+            ((0.2, 5.0), (1.8, 5.0), true),
+            ((1.8, 5.0), (1.8, 0.0), false),
+        ];
+        let top: &[ChartEdge] = &[((0.0, 10.0), (0.0, 10.0), true)];
+        for (tilt, reads) in [(0.0, true), (5e-13, false), (1e-17, true)] {
+            let mut topo = Topology::new();
+            let face = chart_face(&mut topo, &surface, &[bottom, top]);
+            let rim = topo
+                .wire(topo.face(face).unwrap().inner_wires()[0])
+                .unwrap()
+                .edges()[0]
+                .edge();
+            let normal = (surface.axis() - surface.y_axis() * tilt)
+                .normalize()
+                .unwrap();
+            let tilted = Circle3D::new_with_ref(
+                surface.origin() + surface.axis() * 10.0,
+                normal,
+                radius,
+                surface.x_axis(),
+            )
+            .unwrap();
+            let edge = topo.edge_mut(rim).unwrap();
+            edge.set_curve(EdgeCurve::Circle(tilted));
+            edge.set_trim(Some((0.0, TAU)));
+            let trim = RulingTrim::read(&topo, topo.face(face).unwrap(), Tolerance::new());
+            assert_eq!(trim.is_some(), reads, "tilt {tilt}");
+            let hit = surface.origin() + surface.y_axis() * radius + surface.axis() * 10.000_02;
+            if let Some(trim) = trim {
+                let below_rim = 10.000_02 < tilt.mul_add(radius, 10.0);
+                let verdict = trim.contains(surface.project_point(hit), 1e-6);
+                assert!(
+                    verdict.is_none() || verdict == Some(below_rim),
+                    "tilt {tilt}: read {verdict:?}, is {below_rim}"
+                );
+            }
+        }
     }
 
     fn trim(arcs: &[(f64, f64, f64)], rulings: &[f64]) -> RulingTrim {
