@@ -24,7 +24,7 @@ use remus_operations::blend_ops::fillet_cascade;
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::fillet::{FilletRadiusLaw, fillet_variable};
 use remus_operations::heal::convert_to_bspline;
-use remus_operations::primitives::{make_box, make_cylinder};
+use remus_operations::primitives::{make_box, make_cone, make_cylinder};
 use remus_operations::query::edge_is_g1;
 use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
@@ -909,4 +909,127 @@ fn planar_filling_bevel_is_not_a_chamfer_member() {
         refusal(recognize_blend_cluster(&topo, bevelled, bevel)),
         BlendClusterError::NoDependentBlends { .. }
     ));
+}
+
+/// Review of #2159: a drafted flange is not a filling chamfer. A column of
+/// radius 10 rises from a flange whose underside (`z = 0`) runs out to
+/// r11 and whose rim tapers back to the column at `z = 1`: the taper is a
+/// cone coaxial with the circle r10 at `z = 0` where the underside and the
+/// column meet, both its rims 1 from that circle, and that circle lies in
+/// the material. But the underside runs past the column there: extended to
+/// that circle the two meet in a convex corner, and a re-chamfer of it
+/// would cut a different profile. The cone is not a member, so nothing
+/// depends on it.
+#[test]
+fn drafted_flange_is_not_a_chamfer_member() {
+    let mut topo = Topology::new();
+    let flange = make_cone(&mut topo, 11.0, 10.0, 1.0).unwrap();
+    let column = make_cylinder(&mut topo, 10.0, 19.0).unwrap();
+    remus_operations::transform::transform_solid(
+        &mut topo,
+        column,
+        &remus_math::mat::Mat4::translation(0.0, 0.0, 1.0),
+    )
+    .unwrap();
+    let body = remus_operations::compound_ops::fuse_solids(&mut topo, &[flange, column]).unwrap();
+    remus_operations::heal::unify_faces_checked(&mut topo, body).unwrap();
+    let taper = solid_faces(&topo, body)
+        .unwrap()
+        .into_iter()
+        .find(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cone(_)))
+        .expect("the taper");
+    // Both rims of the taper lie 1 from the circle r10 at z = 0.
+    let mut rims = 0;
+    for edge in remus_topology::explorer::face_edges(&topo, taper).unwrap() {
+        let EdgeCurve::Circle(circle) = topo.edge(edge).unwrap().curve() else {
+            continue;
+        };
+        let (r, z) = (circle.radius(), circle.center().z());
+        assert!(((r - 10.0).hypot(z) - 1.0).abs() <= 1e-12, "rim r{r} z{z}");
+        rims += 1;
+    }
+    assert_eq!(rims, 2, "the taper's two rims");
+    for seed in [taper, plane(&topo, body, Vec3::new(0.0, 0.0, -1.0), 0.0)] {
+        assert!(matches!(
+            refusal(recognize_blend_cluster(&topo, body, seed)),
+            BlendClusterError::NoDependentBlends { .. }
+        ));
+    }
+}
+
+/// A 100 × 100 × 40 block with an r20 boss 80 high at its centre, the foot
+/// ring bevelled with setbacks `setbacks`, then carried `lift` up the `z`
+/// axis.
+fn bevelled_foot(setbacks: (f64, f64), lift: f64) -> (Topology, SolidId, FaceId) {
+    let mut topo = Topology::new();
+    let block = make_box(&mut topo, 100.0, 100.0, 40.0).unwrap();
+    let boss = make_cylinder(&mut topo, 20.0, 80.0).unwrap();
+    remus_operations::transform::transform_solid(
+        &mut topo,
+        boss,
+        &remus_math::mat::Mat4::translation(50.0, 50.0, 0.0),
+    )
+    .unwrap();
+    let body = remus_operations::compound_ops::fuse_solids(&mut topo, &[block, boss]).unwrap();
+    remus_operations::heal::unify_faces_checked(&mut topo, body).unwrap();
+    let ring: Vec<EdgeId> = solid_edges(&topo, body)
+        .unwrap()
+        .into_iter()
+        .filter(|&edge| {
+            matches!(topo.edge(edge).unwrap().curve(), EdgeCurve::Circle(circle)
+                if (circle.center().z() - 40.0).abs() < 1e-9
+                    && (circle.radius() - 20.0).abs() < 1e-9)
+        })
+        .collect();
+    assert!(!ring.is_empty());
+    let solid =
+        remus_operations::blend_ops::chamfer_v2(&mut topo, body, &ring, setbacks.0, setbacks.1)
+            .unwrap()
+            .solid;
+    remus_operations::transform::transform_solid(
+        &mut topo,
+        solid,
+        &remus_math::mat::Mat4::translation(0.0, 0.0, lift),
+    )
+    .unwrap();
+    let cone = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cone(_)))
+        .expect("the bevel");
+    (topo, solid, cone)
+}
+
+/// Review of #2159: the setbacks of a chamfer stripe are compared to a
+/// tolerance set by the stripe's size and the linear tolerance, never by
+/// its distance from the origin. A foot bevel of setbacks 10 and 10 is a
+/// concave chamfer band of setback 10 at the origin and 2e7 up the axis;
+/// one of setbacks 10 and 11 is no chamfer either way (2e7 up, a tolerance
+/// scaled by the coordinates, 2, read it as one setback).
+#[test]
+fn chamfer_setbacks_are_compared_at_the_stripes_scale() {
+    for lift in [0.0, 2e7] {
+        let (topo, solid, cone) = bevelled_foot((10.0, 10.0), lift);
+        let cluster = recognize_blend_cluster(&topo, solid, cone)
+            .unwrap_or_else(|error| panic!("lift {lift}: {error:?}"));
+        let [member] = cluster.members.as_slice() else {
+            panic!("lift {lift}: one member, got {}", cluster.members.len());
+        };
+        assert_eq!(member.kind, BlendMemberKind::ChamferBand, "lift {lift}");
+        assert_eq!(member.convexity, Convexity::Concave, "lift {lift}");
+        assert!(
+            (member.radius - 10.0).abs() <= 1e-6,
+            "lift {lift}: {}",
+            member.radius
+        );
+
+        let (topo, solid, cone) = bevelled_foot((10.0, 11.0), lift);
+        assert!(
+            matches!(
+                refusal(recognize_blend_cluster(&topo, solid, cone)),
+                BlendClusterError::NoDependentBlends { .. }
+            ),
+            "lift {lift}: an unequal bevel"
+        );
+    }
 }

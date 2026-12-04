@@ -142,10 +142,29 @@ const EDGE_SAMPLES: u32 = 7;
 /// rolling ball's characteristic circles, so its rails meet their supports
 /// only as tangent as the walk solved them (a few milliradians).
 const WALKED_ANGLE: f64 = 2e-2;
-/// Distance (relative to `max(1, |p|)`) to which every contact point of a
-/// chamfer stripe must sit at its setback from the sharp edge (and no vertex
-/// farther).
+/// Distance, relative to its setback, to which every contact point of a
+/// chamfer stripe must sit at that setback from the sharp edge (and no
+/// vertex farther); see [`setback_tolerance`].
 const CHAMFER_DISTANCE: f64 = 1e-7;
+/// Bound, in units of `f64::EPSILON` times a point's largest coordinate
+/// ([`reference_scale`]), on the rounding of a distance from that point to
+/// an exact section or support carrier computed in closed form.
+const CHAMFER_ROUNDING: f64 = 64.0;
+
+/// How far a point of a chamfer stripe of setback `setback` may sit from
+/// where an exact stripe puts it: the linear tolerance or
+/// [`CHAMFER_DISTANCE`] of the setback, whichever is larger, plus the
+/// rounding of the distance computed at `point`'s coordinates, rounded
+/// outward. It grows with the stripe, never with its distance from the
+/// origin beyond that rounding, so two setbacks a unit apart are never one
+/// setback however far out the stripe lies.
+fn setback_tolerance(setback: f64, point: Point3) -> f64 {
+    let feature = remus_math::tolerance::Tolerance::new()
+        .linear
+        .max(CHAMFER_DISTANCE * setback);
+    let rounding = CHAMFER_ROUNDING * f64::EPSILON * reference_scale(point);
+    (feature + rounding).next_up()
+}
 
 fn reference_scale(point: Point3) -> f64 {
     point
@@ -886,13 +905,15 @@ impl<'a> Recognizer<'a> {
     /// The face must meet exactly one pair of non-tangent neighbours with
     /// elementary carriers (its supports) such that every point of its
     /// contact edges with them lies at one distance from their exact
-    /// section, the sharp edge it replaced, and every vertex lies at it too
-    /// (or, when neither support is itself a chamfer stripe, no farther: an
-    /// end crossing another stripe has vertices between the contacts); a
-    /// plane must run along a straight section and a cone be coaxial with a
-    /// circular one; and that sharp edge must lie outside the material (the
-    /// chamfer removed it, a convex stripe) or, for a cone only, inside it
-    /// (a filling bevel along a concave circle, a concave stripe). Tangent
+    /// section, the sharp edge it replaced, to within [`setback_tolerance`],
+    /// and every vertex lies at it too (or, when neither support is itself
+    /// a chamfer stripe, no farther: an end crossing another stripe has
+    /// vertices between the contacts); a plane must run along a straight
+    /// section and a cone be coaxial with a circular one; and that sharp
+    /// edge must lie outside the material (the chamfer removed it, a convex
+    /// stripe) or, for a cone only, inside it with the supports meeting
+    /// there in a concave corner ([`Self::fills_concave_corner`]: a filling
+    /// bevel along a concave circle, a concave stripe). Tangent
     /// edges are read as joints into the next stripe of a chain, every other
     /// edge as an end.
     fn chamfer_facts(&self, face: FaceId) -> Result<Option<Facts>, OperationsError> {
@@ -964,7 +985,7 @@ impl<'a> Recognizer<'a> {
                 // nearer the sharp edge, never past them.
                 let at_setback = |point: &Point3| {
                     (section.distance(*point) - distance).abs()
-                        <= CHAMFER_DISTANCE * reference_scale(*point)
+                        <= setback_tolerance(distance, *point)
                 };
                 let contacts_at_setback = first_samples
                     .iter()
@@ -977,7 +998,7 @@ impl<'a> Recognizer<'a> {
                         crossing_ends
                             && corners.iter().all(|point| {
                                 section.distance(*point) - distance
-                                    <= CHAMFER_DISTANCE * reference_scale(*point)
+                                    <= setback_tolerance(distance, *point)
                             })
                             && self.chamfer_facts_with(first, false)?.is_none()
                             && self.chamfer_facts_with(second, false)?.is_none()
@@ -993,7 +1014,7 @@ impl<'a> Recognizer<'a> {
                         Section::Circle { center, axis, .. } => {
                             cone.axis().cross(axis).length() <= EXACT_ANGLE
                                 && radial(cone.apex() - center, axis).length()
-                                    <= CHAMFER_DISTANCE * reference_scale(center)
+                                    <= setback_tolerance(distance, center)
                         }
                         Section::Line { .. } => false,
                     },
@@ -1028,7 +1049,10 @@ impl<'a> Recognizer<'a> {
         let depth = (foot - reference).dot(normal);
         let convex = if depth > 0.0 {
             true
-        } else if conical && -depth > CHAMFER_DISTANCE * reference_scale(reference) {
+        } else if conical
+            && -depth > setback_tolerance(distance, reference)
+            && self.fills_concave_corner(first, second, &contacts, distance)?
+        {
             false
         } else {
             return Ok(None);
@@ -1063,6 +1087,62 @@ impl<'a> Recognizer<'a> {
             verdict: Ok(()),
             deviation: 0.0,
         }))
+    }
+
+    /// Whether a stripe whose contacts with supports `first` and `second`
+    /// are `contacts`, at setback `distance` from their section, fills a
+    /// concave corner between them: every contact on each support lies
+    /// outside the other support's material, by more than
+    /// [`setback_tolerance`]. Then the supports, extended to their section,
+    /// meet in a concave edge (the union of their material is the solid
+    /// there, as at a boss's foot), and a bevel whose material holds that
+    /// edge adds material in the corner, which is what a re-chamfer of that
+    /// edge builds. A contact inside the other support's material (a drafted
+    /// flange: an underside running past a wall that a bevel then rises
+    /// into) is a corner the re-chamfer would cut, not fill, and is not
+    /// read. Each side is decided in closed form on the support's exact
+    /// carrier, its outward sense taken from the face's own normal at a
+    /// contact on it.
+    fn fills_concave_corner(
+        &self,
+        first: FaceId,
+        second: FaceId,
+        contacts: &BTreeMap<FaceId, Vec<Point3>>,
+        distance: f64,
+    ) -> Result<bool, OperationsError> {
+        for (on, other) in [(first, second), (second, first)] {
+            let Some(carrier) = Carrier::of(self.topo.face(other)?.surface()) else {
+                return Ok(false);
+            };
+            // The other support's outward sense against its carrier's
+            // normal, read where the stripe touches it.
+            let Some(&witness) = contacts[&other].first() else {
+                return Ok(false);
+            };
+            let (Some((_, carrier_normal)), Some(face_normal)) = (
+                carrier.signed(witness),
+                effective_face_normal(self.topo, other, witness),
+            ) else {
+                return Ok(false);
+            };
+            let agreement = carrier_normal.dot(face_normal) / face_normal.length();
+            let sense = if agreement >= 0.5 {
+                1.0
+            } else if agreement <= -0.5 {
+                -1.0
+            } else {
+                return Ok(false);
+            };
+            for &point in &contacts[&on] {
+                let Some((signed, _)) = carrier.signed(point) else {
+                    return Ok(false);
+                };
+                if sense * signed <= setback_tolerance(distance, point) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn centre(&self, face: FaceId, form: &Form, point: Point3) -> Option<Point3> {

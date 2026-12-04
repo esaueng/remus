@@ -66,6 +66,31 @@ impl Carrier {
         }
     }
 
+    /// Signed distance from `point` to the carrier, positive along the
+    /// carrier's own normal at the nearest point (the plane's normal, away
+    /// from a cylinder's axis or a sphere's centre), with that unit normal.
+    /// `None` on a cylinder's axis or at a sphere's centre, where no nearest
+    /// point is unique.
+    pub(super) fn signed(self, point: Point3) -> Option<(f64, Vec3)> {
+        match self {
+            Self::Plane { normal, d } => Some((normal.dot(position(point)) - d, normal)),
+            Self::Cylinder {
+                origin,
+                axis,
+                radius,
+            } => {
+                let planar = radial(point - origin, axis);
+                let length = planar.length();
+                (length > 0.0).then(|| (length - radius, planar * (1.0 / length)))
+            }
+            Self::Sphere { center, radius } => {
+                let offset = point - center;
+                let length = offset.length();
+                (length > 0.0).then(|| (length - radius, offset * (1.0 / length)))
+            }
+        }
+    }
+
     const fn name(self) -> &'static str {
         match self {
             Self::Plane { .. } => "plane",
