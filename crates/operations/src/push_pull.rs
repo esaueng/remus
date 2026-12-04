@@ -1067,7 +1067,7 @@ fn move_through_neighbor_group(
     faces: &[FaceId],
     distance: f64,
     refusal: &crate::OperationsError,
-) -> Result<Option<MoveFacesResult>, crate::OperationsError> {
+) -> Result<Option<DirectEditEvolution>, crate::OperationsError> {
     let crate::OperationsError::Offset(remus_offset::OffsetError::UnsupportedMoveFace {
         face: blend,
         cause: remus_offset::UnsupportedMoveCause::UnsupportedNeighbor { .. },
@@ -1089,10 +1089,25 @@ fn move_through_neighbor_group(
     });
     // The route only ever turns this refusal into an exact result: when it
     // does not apply or refuses for any reason, the planar refusal stands.
-    Ok(routed.ok().flatten().map(|edit| MoveFacesResult {
-        solid: edit.solid,
-        evolution: edit.evolution,
-    }))
+    let Some(edit) = routed.ok().flatten() else {
+        return Ok(None);
+    };
+    // The group is rebuilt on a private arena; its edge and vertex claims
+    // are induced from the face history, as for the move through the
+    // group a moved face supports.
+    let Ok(boundary) = crate::resize_blend::group_boundary_evolution(topo, solid, &edit) else {
+        return Ok(None);
+    };
+    Ok(Some((
+        MoveFacesResult {
+            solid: edit.solid,
+            evolution: edit.evolution,
+        },
+        BoundaryClaims {
+            pairs: boundary.identity_pairs(),
+            events: boundary.non_identity_events(),
+        },
+    )))
 }
 
 /// The planar move's result after its rebuild refused with `refusal`: the
@@ -1108,11 +1123,9 @@ fn neighbor_group_or(
     refusal: crate::OperationsError,
 ) -> Result<DirectEditEvolution, crate::OperationsError> {
     if let Some(edit) = move_through_neighbor_group(topo, solid, faces, distance, &refusal)?
-        && validate_moved_solid(topo, faces, edit.solid).is_ok()
+        && validate_moved_solid(topo, faces, edit.0.solid).is_ok()
     {
-        // The group's face history is inferred from support incidence; it
-        // claims no edge or vertex correspondence.
-        return Ok((edit, Vec::new()));
+        return Ok(edit);
     }
     Err(refusal)
 }
@@ -2145,7 +2158,7 @@ pub(crate) fn resize_cylindrical_face_with_entity_evolution(
             },
         )?;
         let (result, carried) = result;
-        let pairs = boundary_entity_pairs(&result)
+        let pairs: Vec<_> = boundary_entity_pairs(&result)
             .into_iter()
             .chain(split_edge_pairs(&carried))
             .collect();

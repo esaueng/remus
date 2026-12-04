@@ -1593,7 +1593,7 @@ fn move_through_group(
 /// where it was
 /// ([`crate::boundary_evolution::BoundaryEvolution::bind_unchanged_by_geometry`]),
 /// and stays unresolved otherwise.
-fn group_boundary_evolution(
+pub(crate) fn group_boundary_evolution(
     topo: &Topology,
     source: SolidId,
     edit: &crate::blend_cluster::GroupEdit,
