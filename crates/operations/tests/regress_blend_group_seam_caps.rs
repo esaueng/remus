@@ -734,10 +734,11 @@ fn a_prepared_band_radius_that_does_not_rebuild_keeps_the_unprepared_refusal() {
     let expected = resize_blend(&mut topo.clone(), body, band, 2.0, 40.0)
         .unwrap_err()
         .to_string();
-    let expected_journaled = resize_blend_journaled(&mut topo.clone(), body, band, 2.0, 40.0)
-        .err()
-        .expect("the journaled resize refuses")
-        .to_string();
+    let Err(expected_journaled) = resize_blend_journaled(&mut topo.clone(), body, band, 2.0, 40.0)
+    else {
+        panic!("the journaled resize refuses");
+    };
+    let expected_journaled = expected_journaled.to_string();
     for preview_first in [false, true] {
         let prepared = PreparedGroupEdit::prepare_band(&topo, body, band, 2.0).unwrap();
         if preview_first {
@@ -798,8 +799,7 @@ fn a_prepared_boss_resize_through_merged_caps_matches_the_unprepared_edit() {
         "boss journaled commit",
     );
     let ordered = |map: &remus_operations::evolution::EvolutionMap| {
-        let mut deleted: Vec<usize> = map.deleted.iter().copied().collect();
-        deleted.sort_unstable();
+        let deleted: std::collections::BTreeSet<usize> = map.deleted.iter().copied().collect();
         (
             map.modified.clone().into_iter().collect::<BTreeMap<_, _>>(),
             map.generated
