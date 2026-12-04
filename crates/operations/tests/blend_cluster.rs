@@ -1354,3 +1354,123 @@ fn a_rim_chamfer_on_a_cylinder_with_a_far_origin_is_read() {
         "a carrier stored {off} off the wall"
     );
 }
+
+/// A lens: R20 cylinders 10 high about the `z` axis and about `x = 10`,
+/// intersected, its upper convex seam (at `x = 5`, `y = √375`) cut off flat
+/// at `y = 19.1`, an equal-setback chamfer of that seam. When `skew`, the
+/// second wall's carrier axis is tilted to `(0, −9e−10, 1)` (normalised) about
+/// its foot `(10, 0, 0)`: the same wall to 9e-9 over its height (strict
+/// validation passes), but no longer parallel to the first. Returns the
+/// part and the chamfer.
+fn lens_chamfer(skew: bool) -> (Topology, SolidId, FaceId) {
+    use remus_math::surfaces::CylindricalSurface;
+
+    let mut topo = Topology::new();
+    let first = make_cylinder(&mut topo, 20.0, 10.0).unwrap();
+    let second = make_cylinder(&mut topo, 20.0, 10.0).unwrap();
+    remus_operations::transform::transform_solid(
+        &mut topo,
+        second,
+        &remus_math::mat::Mat4::translation(10.0, 0.0, 0.0),
+    )
+    .unwrap();
+    let lens = boolean(&mut topo, BooleanOp::Intersect, first, second).unwrap();
+    let cutter = make_box(&mut topo, 100.0, 40.0, 12.0).unwrap();
+    remus_operations::transform::transform_solid(
+        &mut topo,
+        cutter,
+        &remus_math::mat::Mat4::translation(-50.0, 19.1, -1.0),
+    )
+    .unwrap();
+    let body = boolean(&mut topo, BooleanOp::Cut, lens, cutter).unwrap();
+    if skew {
+        let wall = solid_faces(&topo, body)
+            .unwrap()
+            .into_iter()
+            .find(|&face| {
+                matches!(topo.face(face).unwrap().surface(),
+                    FaceSurface::Cylinder(carrier) if (carrier.origin().x() - 10.0).abs() < 1e-9)
+            })
+            .expect("the second wall");
+        let FaceSurface::Cylinder(carrier) = topo.face(wall).unwrap().surface().clone() else {
+            unreachable!()
+        };
+        let tilt = Vec3::new(0.0, -9e-10, 1.0);
+        let moved = CylindricalSurface::with_ref_dir(
+            carrier.origin(),
+            tilt * (1.0 / tilt.length()),
+            carrier.radius(),
+            carrier.x_axis(),
+        )
+        .unwrap();
+        topo.face_mut(wall)
+            .unwrap()
+            .set_surface(FaceSurface::Cylinder(moved));
+        assert!(
+            remus_operations::validate::validate_solid(&topo, body)
+                .unwrap()
+                .is_valid()
+        );
+    }
+    // The cut face keeps the cutter's carrier, reversed.
+    let chamfer = plane(&topo, body, Vec3::new(0.0, -1.0, 0.0), -19.1);
+    (topo, body, chamfer)
+}
+
+/// Re-check 3 of #2159: the lens's flat cut is a convex chamfer of its
+/// seam, read with the setback from the closed-form section of the two
+/// walls. With the second wall's axis tilted 9e-10 the walls meet in no
+/// line; a `1e-9` parallel test read them as parallel, and a point named
+/// different branches of the section in different local frames, so
+/// assembly could restore a line 38 off. Only axes parallel to rounding
+/// have a certified section: the tilted pair is not read.
+#[test]
+fn a_chamfer_between_skew_cylinders_is_not_read() {
+    let (topo, body, chamfer) = lens_chamfer(false);
+    let cluster = recognize_blend_cluster(&topo, body, chamfer).unwrap();
+    let [member] = cluster.members.as_slice() else {
+        panic!("one member, got {}", cluster.members.len());
+    };
+    assert_eq!(member.kind, BlendMemberKind::ChamferBand);
+    assert_eq!(member.convexity, Convexity::Convex);
+    // The seam at (5, √375); the cut meets the walls at x = 5 ± (√(400 − 19.1²) − 5).
+    let contact = (400.0 - 19.1f64 * 19.1).sqrt();
+    let setback = (contact - 5.0).hypot(375f64.sqrt() - 19.1);
+    assert!((member.radius - setback).abs() <= 1e-9, "{}", member.radius);
+
+    let (topo, body, chamfer) = lens_chamfer(true);
+    assert!(
+        matches!(
+            refusal(recognize_blend_cluster(&topo, body, chamfer)),
+            BlendClusterError::NoDependentBlends { .. }
+        ),
+        "a chamfer between skew walls"
+    );
+}
+
+/// Re-check 3 of #2159: the R20 boss foot bevelled with setbacks 3 and
+/// `3 − 2⁻¹³`, carried so the block top lies at `z = −2⁴⁰`, is no chamfer.
+/// Stored as `(0, 0, 1)·p = −2⁴⁰` it was refused; stored as the same plane
+/// `(0, 0, 1.9)·p = −1.9·2⁴⁰` its normalisation rounded the offset by
+/// `2⁻¹³`, exactly the setbacks' difference, and the bevel was read as one
+/// setback. The normalisation's rounding is carried in the bound, which
+/// then certifies no setback against that plane: refused either way.
+#[test]
+fn an_unequal_bevel_is_not_read_through_a_normalised_plane() {
+    let far = 2f64.powi(40);
+    for scale in [1.0, 1.9] {
+        let (mut topo, solid, cone) = bevelled_foot((3.0, 3.0 - 2f64.powi(-13)), -far - 40.0);
+        let top = plane(&topo, solid, Vec3::new(0.0, 0.0, 1.0), -far);
+        topo.face_mut(top).unwrap().set_surface(FaceSurface::Plane {
+            normal: Vec3::new(0.0, 0.0, scale),
+            d: -scale * far,
+        });
+        assert!(
+            matches!(
+                refusal(recognize_blend_cluster(&topo, solid, cone)),
+                BlendClusterError::NoDependentBlends { .. }
+            ),
+            "normal scale {scale}: an unequal bevel read as a chamfer"
+        );
+    }
+}

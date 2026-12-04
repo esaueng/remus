@@ -177,6 +177,17 @@ fn chamfer_rounding(point: Point3, extent: f64) -> f64 {
     CHAMFER_ROUNDING * f64::EPSILON * reference_scale(point).max(extent)
 }
 
+/// The magnitude closed-form distances against the section of local
+/// carriers `a` and `b` are rounded at: the larger of their stored numbers
+/// ([`Carrier::magnitude`], at least a unit), times the section's
+/// [`sharp::conditioning`], so a section near tangency (or two planes at a
+/// shallow angle) carries the amplified rounding of its construction and
+/// [`setback_tolerance`] abstains once that is not small against the
+/// feature. `None` when the pair has no certified line or circle section.
+fn pair_extent(a: Carrier, b: Carrier) -> Option<f64> {
+    sharp::conditioning(a, b).map(|factor| a.magnitude().max(b.magnitude()).max(1.0) * factor)
+}
+
 /// The origin of a local frame ([`Carrier::local`]).
 const LOCAL: Point3 = Point3::new(0.0, 0.0, 0.0);
 
@@ -527,10 +538,17 @@ enum Form {
     },
     /// An equal-distance chamfer of the sharp edge `sharp` between its two
     /// supports, set back `distance` on each; `conical` for a cone stripe.
+    /// What recognition certified is kept for assembly to reuse, never
+    /// recompute: the support faces (ascending), the local frame's anchor
+    /// the stripe was read at, and the index of the section's branch every
+    /// contact named there.
     Chamfer {
         distance: f64,
         sharp: Section,
         conical: bool,
+        supports: [FaceId; 2],
+        anchor: Point3,
+        branch: usize,
     },
 }
 
@@ -621,11 +639,13 @@ impl Form {
                     distance: d1,
                     sharp: s1,
                     conical: k1,
+                    ..
                 },
                 Self::Chamfer {
                     distance: d2,
                     sharp: s2,
                     conical: k2,
+                    ..
                 },
             ) => k1 == k2 && close(*d1, *d2) && s1.same(*s2),
             _ => false,
@@ -1000,7 +1020,10 @@ impl<'a> Recognizer<'a> {
                 let Ok((section, branch)) = sharp::ranked(a, b, LOCAL) else {
                     continue;
                 };
-                let extent = a.magnitude().max(b.magnitude());
+                // No bound cheap enough to be obviously sound: abstain.
+                let Some(extent) = pair_extent(a, b) else {
+                    continue;
+                };
                 let distance = section.distance(LOCAL);
                 if distance <= EXACT_DISTANCE {
                     continue;
@@ -1076,10 +1099,10 @@ impl<'a> Recognizer<'a> {
                     // can name.
                     return Ok(None);
                 }
-                found = Some((first, second, section, distance, reference, extent));
+                found = Some((first, second, section, branch, distance, reference, extent));
             }
         }
-        let Some((first, second, section, distance, reference, extent)) = found else {
+        let Some((first, second, section, branch, distance, reference, extent)) = found else {
             return Ok(None);
         };
         // The sharp edge lies outside the face's material side (the chamfer
@@ -1127,6 +1150,9 @@ impl<'a> Recognizer<'a> {
                 distance,
                 sharp: section.moved(reference - LOCAL),
                 conical,
+                supports: [first, second],
+                anchor: reference,
+                branch: branch.index,
             },
             convex,
             links,
@@ -1215,7 +1241,9 @@ impl<'a> Recognizer<'a> {
         branch: sharp::Branch,
         neighbours: &[(EdgeId, FaceId)],
     ) -> Result<bool, OperationsError> {
-        let extent = carriers.0.magnitude().max(carriers.1.magnitude());
+        let Some(extent) = pair_extent(carriers.0, carriers.1) else {
+            return Ok(false);
+        };
         for &(edge, other) in neighbours {
             if other != first && other != second {
                 continue;
@@ -2079,7 +2107,7 @@ fn assemble(
 
     let mut vertices: Vec<SharpVertex> = Vec::new();
     let mut add_vertex = |point: Point3, on: &BTreeSet<FaceId>, corner: Option<usize>| -> usize {
-        let scale = 1e-6 * (point - Point3::new(0.0, 0.0, 0.0)).length().max(1.0);
+        let scale = sharp_weld(point);
         let index = vertices
             .iter()
             .position(|vertex| (vertex.point - point).length() <= scale)
@@ -2134,14 +2162,29 @@ fn assemble(
         };
         let (first, second) = (carrier(pair[0])?, carrier(pair[1])?);
         let reference = band_reference(recognizer, &draft.faces, &facts)?;
-        // A chamfer stripe was read in the local frame at a contact, with
-        // its branch certified there; restore that branch the same way.
-        let section = if matches!(draft.form, Form::Chamfer { .. }) {
-            sharp::section_near(first, second, reference).map(|(section, _)| section)
-        } else {
-            sharp::section(first, second, reference)
-        }
-        .map_err(|reason| no_sharp(crate::RefusalKind::Unproven, face, reason))?;
+        let section = match draft.form {
+            // A chamfer stripe's sharp edge is the section recognition
+            // certified, reused as recorded. Its branch is checked once more
+            // in the recorded frame at this reference, and any disagreement
+            // (another support pair, another branch, a margin rounding could
+            // flip) is a refusal, never a recomputed edge.
+            Form::Chamfer {
+                sharp,
+                supports,
+                anchor,
+                branch,
+                ..
+            } => certified_chamfer_section(
+                first,
+                second,
+                &pair,
+                (sharp, supports, anchor, branch),
+                reference,
+            )
+            .map_err(|reason| no_sharp(crate::RefusalKind::Unproven, face, reason))?,
+            _ => sharp::section(first, second, reference)
+                .map_err(|reason| no_sharp(crate::RefusalKind::Unproven, face, reason))?,
+        };
         let midpoint = section.project(reference).ok_or_else(|| {
             no_sharp(
                 crate::RefusalKind::Unproven,
@@ -2297,6 +2340,23 @@ fn assemble(
         }
         members.push((index, MemberSharp::Vertex(vertex)));
     }
+    // The weld above merges predicted points within `sharp_weld` of each
+    // other, a radius set by where the part lies, not by its features. It
+    // may only ever join predictions of one vertex: distinct sharp vertices
+    // closer than four weld radii could have taken a point of the other,
+    // so such a prediction is refused rather than trusted.
+    for (index, vertex) in vertices.iter().enumerate() {
+        for other in &vertices[index + 1..] {
+            let weld = sharp_weld(vertex.point).max(sharp_weld(other.point));
+            if (vertex.point - other.point).length() <= 4.0 * weld {
+                return Err(no_sharp(
+                    crate::RefusalKind::Unproven,
+                    seed,
+                    "two of its sharp vertices lie within the weld of each other",
+                ));
+            }
+        }
+    }
     members.compact_sort_unstable_by_key(|(index, _)| *index);
     // Ledges: where two stripes meet and the third edge stays sharp, the
     // rolling-ball engine closes the corner with the ball's patch over a
@@ -2409,6 +2469,41 @@ fn assemble(
         sharp_vertices: vertices,
         reblend_order,
     })
+}
+
+/// Radius within which assembly welds predicted sharp-vertex positions:
+/// `1e-6` of the point's distance from the origin (at least a unit). It
+/// grows with placement (a follow-up of #2159 to set it by the features);
+/// assembly refuses any prediction whose distinct vertices lie within four
+/// of it, so it can never merge two vertices.
+fn sharp_weld(point: Point3) -> f64 {
+    1e-6 * (point - Point3::new(0.0, 0.0, 0.0)).length().max(1.0)
+}
+
+/// The sharp edge of a chamfer stripe as recognition certified it:
+/// `record` is its section, support faces, frame anchor and branch index.
+/// Returned unchanged when `pair` is the recorded support pair and the
+/// branch `reference` names in the recorded frame is the recorded one, by a
+/// margin above twice the rounding; otherwise the reason it is refused.
+fn certified_chamfer_section(
+    first: Carrier,
+    second: Carrier,
+    pair: &[FaceId],
+    record: (Section, [FaceId; 2], Point3, usize),
+    reference: Point3,
+) -> Result<Section, String> {
+    let (section, supports, anchor, branch) = record;
+    if pair != supports {
+        return Err("its supports are not the pair recognition read".into());
+    }
+    let (a, b) = (first.local(anchor), second.local(anchor));
+    let extent = pair_extent(a, b).ok_or("its section is not certified")?;
+    let point = local(reference, anchor);
+    let (_, named) = sharp::ranked(a, b, point)?;
+    if named.index != branch || named.margin <= 2.0 * chamfer_rounding(point, extent) {
+        return Err("its contact names another branch of the section".into());
+    }
+    Ok(section)
 }
 
 /// A point on a band, near its sharp edge's span: the midpoint of its first

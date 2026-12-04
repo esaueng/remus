@@ -5,6 +5,11 @@
 //! cylinder and sphere pairs whose section is a line or a circle. Anything
 //! else (an oblique plane through a cylinder, a torus or cone support) is a
 //! refusal; this module never samples or iterates.
+//!
+//! Cone and torus supports stay excluded on purpose: a cone meets a plane
+//! or another quadric in a conic or a quartic with no line/circle form in
+//! general, and the cheap, obviously sound rounding bounds below
+//! ([`conditioning`]) are stated for line and circle sections only.
 
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::face::FaceSurface;
@@ -16,8 +21,13 @@ const PARALLEL: f64 = 1e-12;
 /// Elementary carrier of a support face, orientation ignored.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Carrier {
-    /// Points with `normal · p = d`, `normal` unit.
-    Plane { normal: Vec3, d: f64 },
+    /// Points with `normal · p = d`, `normal` unit. `scale` is zero when
+    /// the stored plane was already unit (read exactly); otherwise the
+    /// normalisation rounded the normal and the offset relative to the
+    /// numbers they cancel, and `scale` is the largest of those numbers (the
+    /// stored offset, then each local frame's anchor), so
+    /// [`Carrier::magnitude`] carries that rounding.
+    Plane { normal: Vec3, d: f64, scale: f64 },
     /// Points at `radius` from the line through `origin` along unit `axis`.
     Cylinder {
         origin: Point3,
@@ -33,9 +43,20 @@ impl Carrier {
         match surface {
             FaceSurface::Plane { normal, d } => {
                 let length = normal.length();
-                (length > 0.0).then(|| Self::Plane {
-                    normal: *normal * (1.0 / length),
-                    d: d / length,
+                // An already unit normal is used as stored: dividing by a
+                // length of exactly 1 changes nothing. Any other length
+                // rounds the normal and the offset (each by about
+                // `f64::EPSILON` relative), which moves the plane by that
+                // much of the offset's size.
+                (length > 0.0).then(|| {
+                    #[allow(clippy::float_cmp)]
+                    let exact = length == 1.0;
+                    let d = d / length;
+                    Self::Plane {
+                        normal: *normal * (1.0 / length),
+                        d,
+                        scale: if exact { 0.0 } else { d.abs() },
+                    }
                 })
             }
             FaceSurface::Cylinder(cylinder) => Some(Self::Cylinder {
@@ -62,7 +83,7 @@ impl Carrier {
     pub(super) fn magnitude(self) -> f64 {
         let largest = |point: Point3| point.x().abs().max(point.y().abs()).max(point.z().abs());
         match self {
-            Self::Plane { d, .. } => d.abs(),
+            Self::Plane { d, scale, .. } => d.abs().max(scale),
             Self::Cylinder { origin, radius, .. } => largest(origin).max(radius),
             Self::Sphere { center, radius } => largest(center).max(radius),
         }
@@ -76,10 +97,13 @@ impl Carrier {
     /// foot of `anchor` (any parameter names a point of the axis; only the
     /// slid point is computed exactly), a plane's offset is reduced by
     /// `normal · anchor` in double-double arithmetic, and a sphere's centre
-    /// is subtracted (one subtraction rounds relative to its result).
+    /// is subtracted (one subtraction rounds relative to its result). A
+    /// normalised plane's rounding is carried along: its offset was rounded
+    /// at its stored size and its normal by about `f64::EPSILON`, which the
+    /// reduction multiplies by the anchor's coordinates.
     pub(super) fn local(self, anchor: Point3) -> Self {
         match self {
-            Self::Plane { normal, d } => {
+            Self::Plane { normal, d, scale } => {
                 let (mut sum, mut error) = (d, 0.0);
                 for (n, a) in [
                     (normal.x(), anchor.x()),
@@ -91,9 +115,11 @@ impl Carrier {
                     sum = next;
                     error += carry - low;
                 }
+                let reach = anchor.x().abs().max(anchor.y().abs()).max(anchor.z().abs());
                 Self::Plane {
                     normal,
                     d: sum + error,
+                    scale: if scale > 0.0 { scale + reach } else { 0.0 },
                 }
             }
             Self::Cylinder {
@@ -130,7 +156,7 @@ impl Carrier {
     /// Unsigned distance from `point` to the carrier.
     pub(super) fn distance(self, point: Point3) -> f64 {
         match self {
-            Self::Plane { normal, d } => (normal.dot(position(point)) - d).abs(),
+            Self::Plane { normal, d, .. } => (normal.dot(position(point)) - d).abs(),
             Self::Cylinder {
                 origin,
                 axis,
@@ -147,7 +173,7 @@ impl Carrier {
     /// point is unique.
     pub(super) fn signed(self, point: Point3) -> Option<(f64, Vec3)> {
         match self {
-            Self::Plane { normal, d } => Some((normal.dot(position(point)) - d, normal)),
+            Self::Plane { normal, d, .. } => Some((normal.dot(position(point)) - d, normal)),
             Self::Cylinder {
                 origin,
                 axis,
@@ -353,24 +379,6 @@ pub(super) fn section(
     ranked(first, second, reference).map(|(section, _)| section)
 }
 
-/// [`section`], computed in the local frame at `reference`
-/// ([`Carrier::local`]) and moved back: the section's rounding is that of
-/// the points near `reference`, plus one rounding of the result into
-/// global coordinates, however far the carriers' stored numbers lie.
-pub(super) fn section_near(
-    first: Carrier,
-    second: Carrier,
-    reference: Point3,
-) -> Result<(Section, Branch), String> {
-    let anchor = reference - Point3::new(0.0, 0.0, 0.0);
-    ranked(
-        first.local(reference),
-        second.local(reference),
-        Point3::new(0.0, 0.0, 0.0),
-    )
-    .map(|(section, branch)| (section.moved(anchor), branch))
-}
-
 /// [`section`] with the [`Branch`] `reference` names.
 pub(super) fn ranked(
     first: Carrier,
@@ -385,7 +393,14 @@ pub(super) fn ranked(
         )
     };
     match (first, second) {
-        (Carrier::Plane { normal: n1, d: d1 }, Carrier::Plane { normal: n2, d: d2 }) => {
+        (
+            Carrier::Plane {
+                normal: n1, d: d1, ..
+            },
+            Carrier::Plane {
+                normal: n2, d: d2, ..
+            },
+        ) => {
             let direction = n1.cross(n2);
             let square = direction.dot(direction);
             if square < PARALLEL {
@@ -401,7 +416,7 @@ pub(super) fn ranked(
             ))
         }
         (
-            Carrier::Plane { normal, d },
+            Carrier::Plane { normal, d, .. },
             Carrier::Cylinder {
                 origin,
                 axis,
@@ -414,7 +429,7 @@ pub(super) fn ranked(
                 axis,
                 radius,
             },
-            Carrier::Plane { normal, d },
+            Carrier::Plane { normal, d, .. },
         ) => {
             let along = normal.dot(axis);
             if (along.abs() - 1.0).abs() < 1e-9 {
@@ -456,8 +471,8 @@ pub(super) fn ranked(
                 branch,
             ))
         }
-        (Carrier::Plane { normal, d }, Carrier::Sphere { center, radius })
-        | (Carrier::Sphere { center, radius }, Carrier::Plane { normal, d }) => {
+        (Carrier::Plane { normal, d, .. }, Carrier::Sphere { center, radius })
+        | (Carrier::Sphere { center, radius }, Carrier::Plane { normal, d, .. }) => {
             let height = normal.dot(position(center)) - d;
             let square = radius.mul_add(radius, -height * height);
             if square <= 0.0 {
@@ -571,6 +586,136 @@ pub(super) fn ranked(
     }
 }
 
+/// Factor (at least 1) by which constructing the section of `first` and
+/// `second` (both in a local frame) amplifies the rounding of their stored
+/// numbers: `f64::EPSILON` times [`Carrier::magnitude`] times this bounds,
+/// up to a small constant, how far the computed section lies from the
+/// exact one. It grows as the section degenerates: a square root of a
+/// difference of squares (`√(R² − r²)` near tangency) rounds like
+/// `ε·R²/√(R² − r²)`, and two planes meeting at a shallow angle `θ` place
+/// their line like `ε/sin²θ`. `None` when the configuration has no line or
+/// circle section to rounding: a plane not square to or along a cylinder's
+/// axis, cylinders whose axes are not parallel, a sphere off a cylinder's
+/// axis, each beyond 16 units of `f64::EPSILON` (relative). The caller
+/// abstains then, as when the bound is too large to certify a setback.
+pub(super) fn conditioning(first: Carrier, second: Carrier) -> Option<f64> {
+    const EXACT: f64 = 16.0 * f64::EPSILON;
+    let ratio = |big: f64, small: f64| (small > 0.0).then(|| (big / small).max(1.0));
+    match (first, second) {
+        (Carrier::Plane { normal: n1, .. }, Carrier::Plane { normal: n2, .. }) => {
+            let square = n1.cross(n2).dot(n1.cross(n2));
+            (square >= PARALLEL).then(|| (1.0 / square).max(1.0))
+        }
+        (
+            Carrier::Plane { normal, d, .. },
+            Carrier::Cylinder {
+                origin,
+                axis,
+                radius,
+            },
+        )
+        | (
+            Carrier::Cylinder {
+                origin,
+                axis,
+                radius,
+            },
+            Carrier::Plane { normal, d, .. },
+        ) => {
+            if normal.cross(axis).length() <= EXACT {
+                return Some(1.0);
+            }
+            if normal.dot(axis).abs() > EXACT {
+                return None;
+            }
+            let height = normal.dot(position(origin)) - d;
+            let half = radius.mul_add(radius, -height * height);
+            ratio(radius, half.max(0.0).sqrt())
+        }
+        (Carrier::Plane { normal, d, .. }, Carrier::Sphere { center, radius })
+        | (Carrier::Sphere { center, radius }, Carrier::Plane { normal, d, .. }) => {
+            let height = normal.dot(position(center)) - d;
+            ratio(
+                radius,
+                radius.mul_add(radius, -height * height).max(0.0).sqrt(),
+            )
+        }
+        (
+            Carrier::Cylinder {
+                origin: o1,
+                axis: a1,
+                radius: r1,
+            },
+            Carrier::Cylinder {
+                origin: o2,
+                axis: a2,
+                radius: r2,
+            },
+        ) => {
+            if a1.cross(a2).length() > EXACT {
+                return None;
+            }
+            let distance = radial(o2 - o1, a1).length();
+            circle_pair(distance, r1, r2)
+        }
+        (
+            Carrier::Cylinder {
+                origin,
+                axis,
+                radius,
+            },
+            Carrier::Sphere {
+                center,
+                radius: sphere,
+            },
+        )
+        | (
+            Carrier::Sphere {
+                center,
+                radius: sphere,
+            },
+            Carrier::Cylinder {
+                origin,
+                axis,
+                radius,
+            },
+        ) => {
+            let scale = first.magnitude().max(second.magnitude()).max(1.0);
+            if radial(center - origin, axis).length() > EXACT * scale {
+                return None;
+            }
+            ratio(
+                sphere,
+                sphere.mul_add(sphere, -radius * radius).max(0.0).sqrt(),
+            )
+        }
+        (
+            Carrier::Sphere {
+                center: c1,
+                radius: r1,
+            },
+            Carrier::Sphere {
+                center: c2,
+                radius: r2,
+            },
+        ) => circle_pair((c2 - c1).length(), r1, r2),
+    }
+}
+
+/// [`conditioning`] of the meeting of two coplanar circles of radii `r1`
+/// and `r2` whose centres are `distance` apart: the foot along the centre
+/// line divides by `distance`, the half chord is a square root of a
+/// difference of squares.
+fn circle_pair(distance: f64, r1: f64, r2: f64) -> Option<f64> {
+    let big = r1.max(r2);
+    if distance <= 0.0 {
+        return None;
+    }
+    let along = (distance * distance + r1 * r1 - r2 * r2) / (2.0 * distance);
+    let half = r1.mul_add(r1, -along * along).max(0.0).sqrt();
+    (half > 0.0).then(|| (big / distance).max(1.0) * (big / half).max(1.0))
+}
+
 /// Intersections of two circles in one plane (both about `axis`).
 fn circle_circle(c1: Point3, r1: f64, c2: Point3, r2: f64, axis: Vec3) -> Option<Vec<Point3>> {
     let between = radial(c2 - c1, axis);
@@ -593,7 +738,7 @@ fn circle_circle(c1: Point3, r1: f64, c2: Point3, r2: f64, axis: Vec3) -> Option
 /// Points where a section meets a third carrier.
 pub(super) fn meet(section: Section, carrier: Carrier) -> Result<Vec<Point3>, String> {
     match (section, carrier) {
-        (Section::Line { point, direction }, Carrier::Plane { normal, d }) => {
+        (Section::Line { point, direction }, Carrier::Plane { normal, d, .. }) => {
             let denominator = normal.dot(direction);
             if denominator.abs() < 1e-12 {
                 return Ok(Vec::new());
@@ -628,7 +773,7 @@ pub(super) fn meet(section: Section, carrier: Carrier) -> Result<Vec<Point3>, St
                 axis,
                 radius,
             },
-            Carrier::Plane { normal, d },
+            Carrier::Plane { normal, d, .. },
         ) => {
             let direction = axis.cross(normal);
             let square = direction.dot(direction);
@@ -733,6 +878,16 @@ mod tests {
 
     const LOCAL: Point3 = Point3::new(0.0, 0.0, 0.0);
 
+    /// [`ranked`] in the local frame at `reference`, moved back.
+    fn section_near(
+        first: Carrier,
+        second: Carrier,
+        reference: Point3,
+    ) -> Result<(Section, Branch), String> {
+        ranked(first.local(reference), second.local(reference), LOCAL)
+            .map(|(section, branch)| (section.moved(reference - LOCAL), branch))
+    }
+
     /// A cylinder whose origin is stored `2⁴⁰` along its axis is, in the
     /// local frame at a point on it, the same cylinder to the rounding of
     /// that point's coordinates, and its stored numbers are of the point's
@@ -770,7 +925,12 @@ mod tests {
         let normal = Vec3::new(0.6, 0.8, 0.0);
         let point = Point3::new(0.6 * 2f64.powi(40), 0.8 * 2f64.powi(40), 3.0);
         let d = 0.6f64.mul_add(point.x(), 0.8 * point.y());
-        let local = Carrier::Plane { normal, d }.local(point);
+        let local = Carrier::Plane {
+            normal,
+            d,
+            scale: 0.0,
+        }
+        .local(point);
         assert!(local.distance(LOCAL) <= 1e-3, "{}", local.distance(LOCAL));
         assert!(local.magnitude() <= 1e-3, "{}", local.magnitude());
     }
@@ -803,5 +963,102 @@ mod tests {
             panic!("a circle")
         };
         assert!((center.z() - 7.0).abs() <= 1e-12, "{}", center.z());
+    }
+    /// Re-check 3 of #2159: a sphere of radius 100000.1 and a coaxial
+    /// cylinder of radius 100000.0999999 meet in circles at
+    /// `z = ±√(R² − r²) ≈ ±0.1414`. The difference of squares rounds like
+    /// `ε·R²`, so the computed circle lies 2.4e-6 off the exact one, far
+    /// past a setback tolerance of 1e-7; a bound scaled by the carriers'
+    /// magnitudes alone (1.4e-9) certified it. With the section's
+    /// conditioning carried in the bound the setback is not certified, and
+    /// whenever a bound is given the error is within it.
+    #[test]
+    fn a_near_tangent_sphere_and_cylinder_carry_their_conditioning() {
+        let (big, small) = (100_000.1_f64, 100_000.099_999_9_f64);
+        // `big − small` is exact (Sterbenz); the product rounds once.
+        let exact = ((big - small) * (big + small)).sqrt();
+        let anchor = Point3::new(small, 0.0, exact);
+        let sphere = Carrier::Sphere {
+            center: LOCAL,
+            radius: big,
+        }
+        .local(anchor);
+        let wall = Carrier::Cylinder {
+            origin: LOCAL,
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            radius: small,
+        }
+        .local(anchor);
+        let (section, branch) = ranked(sphere, wall, LOCAL).unwrap();
+        assert_eq!(branch.index, 0);
+        let Section::Circle { center, .. } = section else {
+            panic!("a circle")
+        };
+        // The exact circle passes through the anchor: its centre is at
+        // local height 0 (to the rounding of `exact`, 1e-17).
+        let error = center.z().abs();
+        assert!(error > 1e-6, "the computed circle is {error} off");
+        for setback in [1e-3, 1.0, 10.0] {
+            let bound = super::super::pair_extent(sphere, wall)
+                .and_then(|extent| super::super::setback_tolerance(setback, LOCAL, extent));
+            assert!(
+                bound.is_none_or(|tolerance| error <= tolerance),
+                "setback {setback}: certified within {bound:?}, off by {error}"
+            );
+        }
+    }
+
+    /// Re-check 3 of #2159: cylinders whose axes are `9e-10` from parallel
+    /// have no line section; within the old `1e-9` test they were read as
+    /// parallel and a point named different branches in different frames.
+    /// Only axes parallel to rounding are certified.
+    #[test]
+    fn skew_cylinders_have_no_certified_section() {
+        let tilt = Vec3::new(0.0, -9e-10, 1.0);
+        let tilt = tilt * (1.0 / tilt.length());
+        let first = Carrier::Cylinder {
+            origin: LOCAL,
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            radius: 20.0,
+        };
+        let skew = Carrier::Cylinder {
+            origin: Point3::new(10.0, 0.0, 0.0),
+            axis: tilt,
+            radius: 20.0,
+        };
+        assert!(conditioning(first, skew).is_none());
+        let parallel = Carrier::Cylinder {
+            origin: Point3::new(10.0, 0.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            radius: 20.0,
+        };
+        let factor = conditioning(first, parallel).unwrap();
+        assert!((1.0..=4.0).contains(&factor), "{factor}");
+    }
+
+    /// Re-check 3 of #2159: a plane stored with a non-unit normal,
+    /// `(0, 0, 1.9)·p = −1.9·2⁴⁰`, is normalised with a rounding of its
+    /// offset's size (`2⁴⁰·ε`, 1.2e-4: the whole difference of an unequal
+    /// bevel). The carrier keeps that size in its magnitude, in every local
+    /// frame, so no setback is certified against it; stored unit, the same
+    /// plane is read exactly.
+    #[test]
+    fn a_normalised_plane_keeps_its_rounding() {
+        let far = -(2f64.powi(40));
+        let stored = FaceSurface::Plane {
+            normal: Vec3::new(0.0, 0.0, 1.9),
+            d: 1.9 * far,
+        };
+        let point = Point3::new(70.0, 50.0, far);
+        let local = Carrier::of(&stored).unwrap().local(point);
+        assert!(local.magnitude() >= 2f64.powi(40), "{}", local.magnitude());
+        assert!(super::super::setback_tolerance(3.0, LOCAL, local.magnitude()).is_none());
+        let unit = FaceSurface::Plane {
+            normal: Vec3::new(0.0, 0.0, 1.0),
+            d: far,
+        };
+        let local = Carrier::of(&unit).unwrap().local(point);
+        assert!(local.magnitude() <= 0.0, "{}", local.magnitude());
+        assert!(super::super::setback_tolerance(3.0, LOCAL, local.magnitude()).is_some());
     }
 }

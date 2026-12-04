@@ -3083,7 +3083,64 @@ baseline-passing case lost. Its class deltas are the ones above:
 (`move_face`). The baseline is regenerated from that run. The journaled
 move test that needed #2152's lineage now passes.
 
+A third scoped re-check found three more ways a bound could certify what
+was not exact. Each is now a test that fails on the version it was found
+on:
+
+- **Skew cylinders read as parallel.** Two R20 walls whose axes are
+  `9e-10` from parallel passed the `1e-9` parallel test. The walls meet in
+  no line, so points that named one branch in the stripe's frame could name
+  the other in a frame centred elsewhere. Assembly recomputed the section
+  at a different point and could restore a line 38 mm off.
+- **A plane's normalisation hid an unequal bevel.** With the block top at
+  `z = −2⁴⁰` stored as `(0, 0, 1.9)·p = −1.9·2⁴⁰`, normalising rounded the
+  offset by `2⁻¹³`. That is exactly the difference between setbacks 3 and
+  `3 − 2⁻¹³`, and the bevel was read as one setback. Stored unit, the same
+  plane was refused.
+- **A near-tangent section outran its bound.** A sphere of radius
+  100000.1 and a coaxial cylinder of radius 100000.0999999 meet at
+  `z = ±√(R² − r²) ≈ 0.1414`. The difference of squares rounds like
+  `ε·R²/z`, so the circle was computed 2.4e-6 off against a bound of
+  1.4e-9.
+
+The fixes abstain wherever the bound is not cheap and obviously sound,
+and assembly reuses what recognition certified:
+
+- `sharp::conditioning` states how much a section's construction amplifies
+  the rounding of its carriers' stored numbers: `R/√(R² − r²)` for a square
+  root of a difference of squares, `1/sin²θ` for two planes. The rounding
+  bound is scaled by that factor, so near tangency `setback_tolerance`
+  abstains. It returns `None` unless the pair has a line or circle section
+  to rounding: a plane square to or along a cylinder's axis, parallel
+  cylinders and a sphere on a cylinder's axis, each within 16 units of
+  `f64::EPSILON`. Then the stripe is not read.
+- A plane whose stored normal is not unit records its offset's size, and
+  each local frame adds its anchor's. `Carrier::magnitude` carries that
+  rounding, so no setback is certified against such a plane far from the
+  origin. A unit plane is still read exactly.
+- `Form::Chamfer` keeps the support pair, the frame anchor and the branch
+  index recognition certified. Assembly uses the recorded section as is.
+  It recomputes the branch once in the recorded frame and refuses on any
+  disagreement: another support pair, another branch, or a margin within
+  twice the rounding.
+- Cone and torus supports stay excluded: their sections have no line or
+  circle form in general.
+
+Assembly also refuses a prediction in which two distinct sharp vertices
+lie within four weld radii of each other. The weld still grows with
+placement (below), but it can no longer merge two vertices into one.
+
+With these fixes the generator gives the same verdict, reason and
+refusal for each of the 6,000 cases as before them: wrong 0, no
+baseline-passing case lost, and a baseline regenerated from the run is
+byte-identical to the committed one.
+
 ### Follow-ups
+
+- **Sharp-vertex weld set by placement.** Assembly welds predicted sharp
+  vertices within `1e-6` of their distance from the origin. A 1 mm
+  chamfer on a box edge carried `2e7` out is refused, where a weld set by
+  the features' size and rounding would read it.
 
 - **`undecided: surface`, the oracle's spline limit (191 cases on the
   branch).** Each case was replayed with the oracle printing why its
