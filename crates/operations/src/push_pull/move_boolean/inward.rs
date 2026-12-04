@@ -740,9 +740,12 @@ fn read_bosses(
                         continue;
                     }
                     let other = topo.face(across)?;
-                    let normal = match (other.surface(), other.effective_plane_normal()) {
-                        (FaceSurface::Plane { .. }, Some(normal)) => normal.normalize().ok(),
-                        _ => None,
+                    let normal = if let (FaceSurface::Plane { .. }, Some(normal)) =
+                        (other.surface(), other.effective_plane_normal())
+                    {
+                        normal.normalize().ok()
+                    } else {
+                        None
                     };
                     let Some(normal) = normal else {
                         readable = false;
@@ -1238,7 +1241,9 @@ mod tests {
                     for &sv in values(s) {
                         for &pv in values(p) {
                             for &cv in values(c) {
-                                seen.insert(sv && !(pv && !cv));
+                                // In `P ∖ C`, then in `S` but not there.
+                                let removed = pv && !cv;
+                                seen.insert(sv && !removed);
                             }
                         }
                     }
