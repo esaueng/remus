@@ -2285,27 +2285,38 @@ fn push_planar_edge_samples(
 
 /// `sample`, unless `face` is a cylinder face bounded only by rulings and
 /// arcs across its axis ([`crate::ruling_trim`]) on which the sample is not
-/// decidedly inside: then a point well inside it, read exactly along a
-/// ruling. A boss wall unified across a block's top steps round the block,
-/// and the boundary-centroid heuristic can offset its sample off the face,
-/// into the part of the cylinder the block fills. Every sample the trim
-/// puts on the face is kept as it was.
+/// decidedly inside: then a point the trim decides is on the face, read
+/// exactly along a ruling. A boss wall unified across a block's top steps
+/// round the block, and the boundary-centroid heuristic can offset its
+/// sample off the face, into the part of the cylinder the block fills.
+/// Every sample the trim puts on the face is kept as it was.
+///
+/// # Errors
+///
+/// [`AlgoError::ClassificationFailed`] when the trim reads the face, leaves
+/// the sample off it or undecided, and decides no point of its own on it:
+/// a sample the trim did not put on the face is never returned.
 fn on_ruling_trim(
     topo: &Topology,
     face: &remus_topology::face::Face,
     sample: Point3,
     tol: Tolerance,
-) -> Point3 {
+) -> Result<Point3, AlgoError> {
     let remus_topology::face::FaceSurface::Cylinder(surface) = face.surface() else {
-        return sample;
+        return Ok(sample);
     };
     let Some(trim) = crate::ruling_trim::RulingTrim::read(topo, face, tol) else {
-        return sample;
+        return Ok(sample);
     };
-    if trim.contains(surface.project_point(sample), 10.0 * tol.linear) == Some(true) {
-        return sample;
+    let band = 10.0 * tol.linear;
+    if trim.contains(surface.project_point(sample), band) == Some(true) {
+        return Ok(sample);
     }
-    trim.interior(surface).unwrap_or(sample)
+    trim.interior(surface, band).ok_or_else(|| {
+        AlgoError::ClassificationFailed(
+            "no interior sample decided on a ruling-and-arc cylinder face".into(),
+        )
+    })
 }
 
 fn sample_face_interior(
@@ -2378,7 +2389,7 @@ fn sample_face_interior(
             && let Some((u, _)) = face.surface().project_point(mid)
             && let Some(pt) = face.surface().evaluate(u, 0.5 * (v_min + v_max))
         {
-            return Ok(on_ruling_trim(topo, face, pt, tol));
+            return on_ruling_trim(topo, face, pt, tol);
         }
     }
 
@@ -2608,7 +2619,7 @@ fn sample_face_interior(
     if let Some((u, v)) = surface.project_point(interior_pt)
         && let Some(on_surface) = surface.evaluate(u, v)
     {
-        return Ok(on_ruling_trim(topo, face, on_surface, tol));
+        return on_ruling_trim(topo, face, on_surface, tol);
     }
 
     // Planes have no UV projection, but the inward offset is already in-plane,
@@ -3017,5 +3028,50 @@ mod tests {
                 "disc of radius {radius}: sample at r={r} is not robustly interior"
             );
         }
+    }
+
+    /// A sample on the part of the cylinder a ruling-and-arc face leaves out
+    /// moves into the face's own angular range; where the trim decides no
+    /// point of the face (a band `1e-9` tall), the sample is refused, never
+    /// returned undecided.
+    #[test]
+    fn a_ruling_trim_sample_moves_into_the_face_or_refuses() {
+        use crate::ruling_trim::tests::chart_face;
+        use remus_math::surfaces::CylindricalSurface;
+        let surface =
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 1.0)
+                .unwrap();
+        let tol = Tolerance::new();
+        let mut topo = Topology::new();
+        let narrow = chart_face(
+            &mut topo,
+            &surface,
+            &[&[
+                ((0.0, 0.0), (1e-5, 0.0), true),
+                ((1e-5, 0.0), (1e-5, 1.0), false),
+                ((0.0, 1.0), (1e-5, 1.0), true),
+                ((0.0, 1.0), (0.0, 0.0), false),
+            ]],
+        );
+        let rejected = surface.evaluate(6.283_095_3, 0.5);
+        let moved = on_ruling_trim(&topo, topo.face(narrow).unwrap(), rejected, tol).unwrap();
+        let (u, v) = surface.project_point(moved);
+        assert!(u > 0.0 && u < 1e-5, "{u}");
+        assert!((v - 0.5).abs() < 1e-9, "{v}");
+        let thin = chart_face(
+            &mut topo,
+            &surface,
+            &[&[
+                ((0.0, 0.0), (1.0, 0.0), true),
+                ((1.0, 0.0), (1.0, 1e-9), false),
+                ((0.0, 1e-9), (1.0, 1e-9), true),
+                ((0.0, 1e-9), (0.0, 0.0), false),
+            ]],
+        );
+        let undecided = surface.evaluate(0.5, 5e-10);
+        assert!(matches!(
+            on_ruling_trim(&topo, topo.face(thin).unwrap(), undecided, tol),
+            Err(AlgoError::ClassificationFailed(_))
+        ));
     }
 }

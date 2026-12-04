@@ -848,17 +848,24 @@ fn matching_boundary_section_exists<'s>(
 ///
 /// The edge is skipped here only when, exactly:
 ///
-/// - a section of `target` with a face `X` lies on the edge's own circle
-///   (centre and radius within ten linear tolerances, parallel normals);
+/// - a section of `target` with a face `X` lies on the edge's own circle:
+///   centre, radius and normal equal to the edge's within a rounding bound
+///   (64 units of `f64::EPSILON` at the circles' coordinate magnitude for the
+///   centre and the arc's ends, at the radius for the radius), so a
+///   concentric circle of another radius, however close, keeps the chord;
 /// - the edge is an edge of `X`, so the section is `X`'s own trace along the
 ///   edge: no later pass drops a piece of it that runs along `X`'s boundary
 ///   (the section-pave pass drops a leaf only when it is certified strictly off
 ///   its face);
-/// - the edge's whole arc, read in the section circle's own angle from its
-///   centre (so a far frame or a large radius costs no precision beyond the
-///   circle's), lies within the section's parameter range, widened by ten
-///   linear tolerances of arc length; and the edge's ends and midpoint lie on
-///   the section's circle within ten linear tolerances.
+/// - the edge's whole arc, read from its two vertices in the section circle's
+///   own angle (so a far frame or a large radius costs no precision beyond the
+///   circle's), lies within the section's parameter range up to that rounding
+///   bound and no further: a section short of either end of the arc by more
+///   than rounding keeps the chord, and only a shortfall the arithmetic
+///   cannot tell from a shared end is read as one (sections and arcs often
+///   end at the same vertex); the vertices' sweep agrees with the edge's
+///   domain within the bound; and the edge's ends and midpoint lie on the
+///   circle within ten linear tolerances.
 ///
 /// The target then already carries the edge's exact trace, and the chord
 /// would only add a wrong copy of it.
@@ -886,6 +893,7 @@ fn arc_within_section_on_target<'s>(
     );
     let p_mid = circle.evaluate(0.5 * (d0 + d1));
     let near = 10.0 * tol.linear;
+    let magnitude = |p: Point3| p.x().abs().max(p.y().abs()).max(p.z().abs());
     for section in sections {
         let other = if section.face_a == target {
             section.face_b
@@ -898,10 +906,15 @@ fn arc_within_section_on_target<'s>(
             continue;
         };
         let radius = existing.radius();
-        if (existing.center() - circle.center()).length() > near
-            || (radius - circle.radius()).abs() > near
-            || existing.normal().cross(circle.normal()).length() > tol.angular.max(1e-9)
-            || radius <= near
+        let scale = magnitude(existing.center())
+            .max(magnitude(circle.center()))
+            .max(radius)
+            .max(circle.radius());
+        let rounding = 64.0 * f64::EPSILON * scale;
+        if !(rounding.is_finite() && radius > near)
+            || (existing.center() - circle.center()).length() > rounding
+            || (radius - circle.radius()).abs() > 64.0 * f64::EPSILON * radius.max(circle.radius())
+            || existing.normal().cross(circle.normal()).length() > 64.0 * f64::EPSILON
         {
             continue;
         }
@@ -918,15 +931,22 @@ fn arc_within_section_on_target<'s>(
         if !(s0.is_finite() && s1.is_finite() && s1 > s0 && s1 - s0 <= TAU) {
             continue;
         }
-        // The edge's arc as an interval of the section circle's angle: it
-        // turns with the section's angle when the normals agree, against it
-        // otherwise.
+        // The edge's arc as an interval of the section circle's angle, from
+        // its own two vertices: it turns with the section's angle when the
+        // normals agree, against it otherwise.
         let along = existing.normal().dot(circle.normal()) > 0.0;
-        let start = existing.project(p_start);
-        let low = if along { start } else { start - sweep };
-        let slack = near / radius;
-        let low = low + TAU * ((s0 - slack - low) / TAU).ceil();
-        if low + sweep > s1 + slack {
+        let (from, to) = if along {
+            (existing.project(p_start), existing.project(p_end))
+        } else {
+            (existing.project(p_end), existing.project(p_start))
+        };
+        let slack = rounding / radius;
+        let arc = (to - from).rem_euclid(TAU);
+        if (arc - sweep).abs() > 2.0 * slack {
+            continue;
+        }
+        let low = from + TAU * ((s0 - slack - from) / TAU).ceil();
+        if low < s0 - slack || low + arc > s1 + slack {
             continue;
         }
         if remus_topology::explorer::face_edges(topo, other)?.contains(&eid) {
@@ -2311,6 +2331,7 @@ mod tests {
         trim: (f64, f64),
         range: Option<(f64, f64)>,
         owned: bool,
+        section_radius: f64,
     ) -> usize {
         let mut topo = Topology::new();
         let circle = plane_circle(shift, 0.0, radius);
@@ -2352,8 +2373,11 @@ mod tests {
         let mut arena = GfaArena::new();
         if let Some(range) = range {
             let c = circle.center();
+            let section =
+                Circle3D::new_with_ref(c, circle.normal(), section_radius, circle.u_axis())
+                    .unwrap();
             arena.curves.push(IntersectionCurveDS {
-                curve: EdgeCurve::Circle(circle.clone()),
+                curve: EdgeCurve::Circle(section),
                 face_a: target,
                 face_b: owner,
                 bbox: Aabb3::from_points([
@@ -2385,25 +2409,26 @@ mod tests {
     }
 
     /// A boundary arc lying whole within a section of the target with the
-    /// face the arc bounds, on the arc's own circle, adds no chord; a
-    /// section short of either end of the arc by 1e-5 (ten times the
-    /// containment slack), one of another face, or an arc stored descending
-    /// keeps main's chord. At radii 1e-3 to 1e6, centred at the origin and
-    /// 1e6 out (the phase's frame sits on the target's first vertex), and
-    /// with the section stored a turn of the period away.
+    /// face the arc bounds, on the arc's own circle, adds no chord, also
+    /// when the section ends where the arc does; a section short of either
+    /// end of the arc by `1e-5` or `8e-7` radians (the review's shortfall,
+    /// once within the old ten-tolerance slack), a concentric section of a
+    /// radius `5e-7` or `1e-9` relatively larger, one of another face, or an
+    /// arc stored descending keeps main's chord. At radii 1e-3 to 1e6,
+    /// centred at the origin and 1e6 out (the phase's frame sits on the
+    /// target's first vertex), and with the section stored a turn of the
+    /// period away.
     #[test]
     fn boundary_arc_within_its_own_face_section_adds_no_chord() {
         use std::f64::consts::TAU;
         for placement in [(1e-3, 0.0), (1.0, 0.0), (1.0, 1e6), (1e6, 0.0), (1e6, 1e6)] {
             let (radius, _) = placement;
-            let short = 1e-5 / radius;
             let trim = (-0.8, 0.8);
             let label = format!("placement {placement:?}");
-            assert_eq!(
-                owned_arc_sections(placement, trim, None, true),
-                1,
-                "{label}: bare"
-            );
+            let sections = |trim: (f64, f64), range: Option<(f64, f64)>, owned: bool| {
+                owned_arc_sections(placement, trim, range, owned, radius)
+            };
+            assert_eq!(sections(trim, None, true), 1, "{label}: bare");
             for range in [
                 (-0.9, 0.9),
                 (-0.8, 0.8),
@@ -2411,25 +2436,40 @@ mod tests {
                 (-TAU - 0.9, 0.9 - TAU),
             ] {
                 assert_eq!(
-                    owned_arc_sections(placement, trim, Some(range), true),
+                    sections(trim, Some(range), true),
                     0,
                     "{label}: covered by {range:?}"
                 );
             }
-            for range in [(-0.9, 0.8 - short), (-0.8 + short, 0.9)] {
+            for short in [1e-5, 8e-7] {
+                for range in [(-0.9, 0.8 - short), (-0.8 + short, 0.9)] {
+                    assert_eq!(
+                        sections(trim, Some(range), true),
+                        1,
+                        "{label}: short {range:?}"
+                    );
+                }
+            }
+            for grow in [5e-7, 1e-9] {
                 assert_eq!(
-                    owned_arc_sections(placement, trim, Some(range), true),
+                    owned_arc_sections(
+                        placement,
+                        trim,
+                        Some((-0.9, 0.9)),
+                        true,
+                        radius * (1.0 + grow)
+                    ),
                     1,
-                    "{label}: short {range:?}"
+                    "{label}: a concentric section {grow:e} larger"
                 );
             }
             assert_eq!(
-                owned_arc_sections(placement, trim, Some((-0.9, 0.9)), false),
+                sections(trim, Some((-0.9, 0.9)), false),
                 1,
                 "{label}: a section of another face"
             );
             assert_eq!(
-                owned_arc_sections(placement, (0.8, -0.8), Some((-0.9, 0.9)), true),
+                sections((0.8, -0.8), Some((-0.9, 0.9)), true),
                 1,
                 "{label}: a descending arc"
             );
