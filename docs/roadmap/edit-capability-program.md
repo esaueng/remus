@@ -1655,7 +1655,8 @@ a descending contact; the descending one fails on main.
   end vertices slide along the lines where the chamfer plane meets the side
   and top planes.
 - **Concave foot-ring chamfers (66 cases).** Recognize filling chamfers as
-  a removable group.
+  a removable group. Done: see
+  [Edits beside a chamfered boss foot](#edits-beside-a-chamfered-boss-foot).
 - **Seam rounds still refused (49 cases, seeds 123, 326, 361, 469, 485,
   748, 757, 834, and seed 205's r6.75 rung).** Removal fails on seeds 123
   (a boss tangent to a block side) and 361. On seed 834 the merged copy
@@ -2114,7 +2115,8 @@ Main refuses every recipe these tests build (the generator run above).
 - **Concave foot-ring chamfers (35 `move_face` cases, seeds 112, 129, 304,
   569, 620, 660, 690; and 60 `boss_radius` cases).** Recognize a filling
   bevel as a removable group, then this route takes them as it takes the
-  rounds.
+  rounds. Done: see
+  [Edits beside a chamfered boss foot](#edits-beside-a-chamfered-boss-foot).
 - **Walked seam rounds (5 cases, seed 200).** The route recognizes the
   round's group, but removing it to sharp fails: "the sharp parent is
   ambiguous: retained arc would reverse or wrap". (Seed 243's history move
@@ -2787,3 +2789,496 @@ Also:
 - **Refusal cost.** The cut that ends in a detached boss could be ruled
   out before the boolean runs, from the bosses' connection to the material
   outside the slab.
+
+## Edits beside a chamfered boss foot
+
+After #2144, the two largest `unsupported_neighbor` gap classes were:
+
+- `boss_radius` `unsupported` `unsupported_move_face` `unsupported_neighbor`
+  (60 cases), refused by the partial boss-wall certificate;
+- `move_face` `unsupported` `unsupported_move_face` `unsupported_neighbor`
+  (63 cases), refused by the planar move.
+
+### Buckets
+
+Bucketed by the surface of the face each refusal names and by the recipe's
+blend features:
+
+| Class | Bucket | Cases | With the fix |
+| --- | --- | ---: | --- |
+| `boss_radius` `unsupported_neighbor` | a cone: a chamfer on the boss's foot ring (seeds 203, 275, 276, 297, 613, 633, 727, 935, 954, 976) | 60 | 24 pass, 35 `undecided: surface`, 1 typed `limit` |
+| `move_face` `unsupported_neighbor` | a cone: a chamfer on the foot ring (seeds 112, 129, 304, 569, 620, 660, 690) | 35 | 5 pass, 19 `undecided: surface`, 1 `limit`, 10 unchanged |
+| `move_face` `unsupported_neighbor` | a torus: a foot round whose sharp move refuses | 23 | unchanged |
+| `move_face` `unsupported_neighbor` | a walked seam round (seed 200) | 5 | unchanged |
+
+Every case of the first class, and 35 of the second, is a chamfered foot
+ring.
+
+### Root cause and fix
+
+The generator chamfers the foot ring, the concave circle where the boss
+meets the block top, with an equal-distance bevel: a cone that fills the
+corner. Blend recognition (`blend_cluster.rs`) read a plane or cone as a
+chamfer stripe only when its sharp edge lay outside the material, a bevel
+that cut material away. The filling cone was therefore an ordinary face, no
+group contained it, and the existing group routes
+(`resize_cylinder_through_group` for the boss resize,
+`move_faces_through_neighbor_group` for the side move) declined.
+
+A cone stripe whose sharp circle lies inside the material is now a concave
+chamfer band (`BlendMemberKind::ChamferBand`, `Convexity::Concave`). It
+passes every check a convex stripe does: exactly one pair of non-tangent
+neighbours with elementary carriers explains it, every sample of its
+contacts with them and every vertex lies at one setback from their exact
+section, and the cone is coaxial with that circle. Its depth below the
+section must exceed the setback tolerance, so a cone that touches its
+circle is not read either way, and the supports must meet there in a
+concave corner: every contact on each support lies outside the other
+support's material, decided in closed form on its exact carrier. Filling
+planes are still not read: a step's bevel stays an ordinary face. Tests pin
+both.
+
+Nothing else in the pipeline is new. Removal deletes the cone and restores
+the circle exactly from the block top and the boss wall, as it does for a
+convex stripe (convexity plays no part there). The re-chamfer stage takes
+the member's convexity, so a concave stripe is never merged into a convex
+stage of the same distance, and `chamfer_v2` rebuilds it at the recorded
+distance. Each route still runs on a private copy under the strict
+postconditions, so a refusal leaves the caller's arena as main leaves it.
+Prepared group edits already decline groups with chamfer members (no
+adoption), and the journaled resize and the prepared move take the same
+route as the plain edits.
+
+### Results
+
+Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`
+profile, on main at `42a6d75d` (#2144 merged). The base and the branch ran
+at the same time, 6 workers each. Earlier runs on #2144's heads `a687b27c`
+and `b5e6a9e2` moved the same cases the same way.
+
+| Verdict | Base | With the fix |
+| --- | ---: | ---: |
+| `pass` | 3,287 | 3,316 |
+| `gap` | 904 | 819 |
+| `mislabelled_limit` | 0 | 0 |
+| `limit` | 386 | 388 |
+| `wrong` | 0 | 0 |
+| `inconclusive` | 331 | 385 |
+| `skipped` | 1,092 | 1,092 |
+
+The gap rate (gaps over pass, gap and limit) falls from 19.8% to 18.1%.
+No case that passes on the base stops passing. 85 gaps leave the two
+classes. Every other row is unchanged except one refusal (seed 620 rung 5)
+that now comes one step later, after its history move builds.
+
+| Class | Base | With the fix |
+| --- | ---: | ---: |
+| `gap` `boss_radius` `unsupported_neighbor` | 60 | 0 |
+| `gap` `move_face` `unsupported_neighbor` | 63 | 38 |
+| `inconclusive` `boss_radius` `undecided: surface` | 55 | 90 |
+| `inconclusive` `move_face` `undecided: surface` | 46 | 65 |
+| `limit` `boss_radius` `cylinder-diameter-unbuildable` `wall_meets_face` | 3 | 4 |
+| `limit` `move_face` `unsupported_neighbor` | 22 | 23 |
+
+The rises:
+
+- **`undecided: surface` (+35, +19).** The edit builds and agrees with its
+  twin wherever the oracle can read it: volume to 1e-15 relative, the same
+  census, every probe matching. Two or so surface points per case, block
+  corners beside the bevel, are unmeasured. The bevel meets each block side
+  in a hyperbola that `chamfer_v2` stores as a cubic NURBS, and
+  `remus_check`'s certified planar trim (`distance/plane_trim.rs`) reads only
+  line and circle boundaries, so it cannot place a point on that side. The
+  twin has the same edge, and the regression tests below check these bodies
+  against their twins directly.
+- **`limit` `wall_meets_face` (+1).** Seed 976 rung 0: the boss shrinks
+  past a block corner and the twin's topology changes. The group route's
+  typed limit, the sharp resize's proof that the wall meets another face,
+  replaces the certificate's refusal; any other refusal of a group read
+  through a concave chamfer leaves the certificate's refusal as it was
+  (see [Review fixes](#review-fixes)).
+- **`limit` `unsupported_neighbor` (+1).** Seed 620 rung 0: its history
+  move now builds through the group. The edit that follows detaches the
+  boss, which the twin proves impossible.
+
+Latency (edit under test, from the concurrent runs):
+
+| Cases | Base median | With the fix median |
+| --- | ---: | ---: |
+| passing in both (3,287) | 38.6 ms | 38.0 ms |
+| of which `move_face` (1,150) | 30.2 ms | 30.1 ms |
+| of which `boss_radius` (1,958) | 79.7 ms | 79.9 ms |
+| of which `blend_radius` (179) | 61.8 ms | 62.5 ms |
+| `move_face` refused at the edit in both (593) | 0.63 ms | 0.71 ms |
+| `boss_radius` refused at the edit in both (319) | 56.4 ms | 54.3 ms |
+| newly passing `boss_radius` (24) | refused | 236 ms (max 384 ms) |
+| newly passing `move_face` (5) | refused | 319 ms (max 332 ms) |
+| newly built, `undecided: surface` (54) | refused | 304 ms |
+
+On the edits that pass in both runs, the per-case median of the time ratio
+is 0.996 (p10 0.77, p90 1.27) and the total time is 0.2% higher, within
+noise. The refusals that got slower are the 14 chamfered foot rings whose
+sharp move still refuses: the route now removes the bevel and tries the
+sharp move first, which takes about 37 ms (median) where main refused in
+0.4 ms. The other 45 `unsupported_neighbor` move refusals are unchanged
+(29.9 against 27.0 ms).
+Recognition itself takes 0.4 ms. A new pass spends its
+time in the existing guards: volume measurements of bodies with the bevel's
+spline traces (about 20 ms each), the sharp edit and the re-chamfer.
+
+The committed baseline is regenerated from the branch run. It also takes
+up what main's own run shows against the baseline #2144 committed: 13
+passes lost to a `move_face` `support-surface intersection` refusal of the
+outward-move boolean rung (seeds 238, 280, 745 and 773), 6 fewer
+`wall_boundary_curve` gaps, and 12 more recipes skipped for a chamfer
+corner. None of these moves between main and the branch; the lost passes
+are tracked as esaueng/remus#2158.
+
+### Tests
+
+- `crates/operations/tests/regress_chamfered_foot_ring.rs` covers both
+  buckets. Each test fails before this change, except the refusal test,
+  which pins the refusal.
+  - Boss resizes of seeds 275, 935 and 203 (the last one of the
+    `undecided` seeds) over their generator ladders.
+  - Side moves of seeds 112 and 129, in and out.
+  - Each result is checked against the part built fresh at the edited
+    parameters: the face census, volume to 1e-9, strict validation,
+    watertight meshes at two deflections, and material probes on a
+    lattice about the foot (at least 300 decided on both bodies).
+  - The journaled resize and the prepared moves (plain and journaled) build
+    the same body as the plain edit.
+  - Seed 112's side moved out past the boss still refuses as
+    `unsupported_neighbor`, and the source arena's image is unchanged.
+- `tests/blend_cluster.rs`:
+  - Seed 112's chamfered corner boss reads as one concave cone band at
+    setback 1.5, from the bevel or either support. It rolls on the block
+    top and the boss wall and ends on the two block sides (boundary faces).
+    Its sharp edge is the foot circle, with ends at the closed-form
+    crossings of the two sides.
+  - A planar filling bevel along a step's concave edge is not a member.
+- `tests/blend_cluster_remove.rs`: a full-ring chamfered foot on a block (d
+  0.5, 1.5 and 3) is checked at each stage:
+  - before removal, against the Pappus volume of the bevel,
+    `π (r + d/3) d²`;
+  - removed to the fused sharp body (closed-form volume, one closed sharp
+    circle at the boss radius, construction history, material probes);
+  - re-chamfered by the recorded plan back to the chamfered volume and
+    recognized again.
+- `regress_move_face_beside_boss_round.rs` drops its "chamfered foot ring
+  still refuses" case, which now builds; the refusal test above takes its
+  place.
+
+### Review fixes
+
+The review of #2159 (gpt-6.2-sol, high) reported four blocking findings:
+
+- **A drafted flange read as a filling chamfer.** A column rising from a
+  flange whose underside runs out past it and tapers back has both taper
+  rims at one setback from the circle the underside and column meet in,
+  and that circle lies in the material; but the two meet there in a convex
+  corner, and a re-chamfer would cut a different profile. Fixed: every
+  contact on each support must lie outside the other support's material
+  (`fills_concave_corner`). `tests/blend_cluster.rs` pins the flange.
+- **Unequal setbacks read as one far from the origin.** The setback
+  tolerance scaled with the stripe's coordinates, so 2e7 up the axis a
+  bevel of setbacks 10 and 11 passed as one. Fixed: the tolerance is the
+  linear tolerance or 1e-7 of the setback, plus a rounding bound at the
+  point's coordinates, rounded outward (`setback_tolerance`), for convex
+  stripes too. `tests/blend_cluster.rs` checks equal and unequal foot
+  bevels at the origin and 2e7 up.
+- **No edge or vertex history from journaled moves through the
+  neighbour's group.** The route records face history only. #2152 adds
+  edge and vertex lineage for this route (face incidence through the
+  group's face history, ties told apart on exact geometry); this PR adds
+  the test that references to the moved side's bottom edge and its
+  vertices resolve after a journaled move, plain and prepared, and depends
+  on #2152 for it.
+- **A failed group resize replaced main's refusal.** Fixed: a group read
+  through a concave chamfer band declines unless its refusal is a typed
+  limit, so the partial-wall certificate's refusal stands byte for byte.
+  Unit tests in `blend_cluster/edit/concave_chamfer_refusal_tests.rs`
+  compare it with the same resize through a route that declines (main's
+  path), plain and journaled, and keep the proven wall limit.
+
+Its scoped re-check reported three more, each now a test that fails on the
+version it was found on:
+
+- **A cone between two branches of its supports' section read as a
+  chamfer.** A sphere and a coaxial cylinder meet in two circles. A cone
+  from an R25 sphere cap at `(r, z) = (7, 24)` to an R24 bore wall at
+  `(24, 7 − 17√2)` lies `17√2` from both contacts' circle `z = +7`, which
+  recognition measured from the sphere contact; assembly, reading the
+  branch nearest the wall contact, restored `z = −7`, from which the
+  setbacks are 35.36 and 10.04. Fixed: every point of every edge the
+  stripe shares with its supports must name the same branch, the one the
+  setbacks are measured from, or the stripe is not read (`one_branch`).
+  `tests/blend_cluster.rs` builds the part with the sphere read first.
+- **Prepared commits replaced main's refusal.** The prepared cylinder edit
+  served its group route without the decline above, so on the r6 edge boss
+  with a 3 bevel grown to r18.25 its commits returned the group's
+  `GroupReblendFailed`. Fixed: the cylinder route's decline rule
+  (`declines_after`) is shared by the unprepared route and the prepared
+  commits, plain and journaled, and frames; a learned frame that declines
+  runs the partial-wall attempt for its refusal. The unit tests now cover
+  the prepared commits and frames.
+- **The rounding allowance missed the carrier's origin.** On an R20
+  cylinder whose carrier origin lies `2³³` along its axis `(0.6, 0.8, 0)`
+  from the part, the section's centre cancels the far origin against the
+  axial travel, with rounding near `ε · 2³³`, and an exact 1 mm rim
+  chamfer was no longer read. Fixed: the allowance scales with the larger
+  of the point's coordinates and the supports' stored numbers
+  (`Carrier::magnitude`: a plane's offset, an origin or centre, a radius).
+  `tests/blend_cluster.rs` reads that chamfer.
+
+The generator gives the same verdicts as before these fixes, case for
+case.
+
+A second scoped re-check found that allowance too loose, and branch
+identity still a distance compared within a tolerance that grows with
+placement. Both are now tests that fail on the version they were found
+on:
+
+- **An unequal bevel read through a far carrier origin.** With the boss
+  wall's carrier origin stored `2⁴⁰` up its axis, the allowance grew to
+  0.0156, a foot bevel of setbacks 3 and 3.0078125 was read as one
+  setback, and the group resize rebuilt it with two setbacks of 3.
+- **Two section branches compared equal far from the origin.** Carried
+  `2e8` along `x`, the two-branch cone's circles `z = ±7` (14 apart) were
+  one section to `Section::same`, which allowed `1e-7` of the coordinates
+  (20 mm), so the stripe was read from `z = +7` and assembled from
+  `z = −7`.
+
+Fixed by reading a chamfer stripe in a local frame at one of its contacts
+and certifying, never estimating:
+
+- `Carrier::local` expresses each support relative to that contact without
+  cancellation: a cylinder's origin slid along its own axis to the
+  contact's foot in double-double arithmetic (two-product and two-sum), a
+  plane's offset reduced the same way, a sphere's centre subtracted. Every
+  distance then rounds at the stripe's scale, wherever the carriers are
+  stored.
+- `setback_tolerance` is the linear tolerance or 1e-7 of the setback,
+  plus the rounding bound in that frame, and certifies nothing (the stripe
+  is not read) unless the rounding is at most half the feature tolerance.
+- Branches are told apart by their index in the section's construction,
+  which depends only on the carriers' axes and normals. Every contact
+  point must name the reference's branch, with the next branch farther by
+  more than twice the rounding. Assembly restores a chamfer's sharp edge
+  in the same local frame. `Section::same` allows `1e-7` of the section's
+  size plus 64 roundings of its position, no longer `1e-7` of its
+  coordinates.
+
+The exact 1 mm rim chamfer on the cylinder whose origin lies `2³³` along
+its axis is still read when the moved origin is exactly on the axis. When
+it is rounded off the axis by more than the linear tolerance (the earlier
+fixture, `1.9e-7`), the stored carrier is not the wall the chamfer meets
+and the stripe is not read: an abstention, not a recovery.
+
+With these fixes the generator gives the same verdict as before, case for
+case. Rebased onto main with #2152 (`83f47a40`), the branch passes 3,395
+cases against the 3,366 of main's baseline, with wrong 0 and no
+baseline-passing case lost. Its class deltas are the ones above:
+`unsupported_neighbor` gaps 60 → 0 (`boss_radius`) and 63 → 38
+(`move_face`). The baseline is regenerated from that run. The journaled
+move test that needed #2152's lineage now passes.
+
+A third scoped re-check found three more ways a bound could certify what
+was not exact. Each is now a test that fails on the version it was found
+on:
+
+- **Skew cylinders read as parallel.** Two R20 walls whose axes are
+  `9e-10` from parallel passed the `1e-9` parallel test. The walls meet in
+  no line, so points that named one branch in the stripe's frame could name
+  the other in a frame centred elsewhere. Assembly recomputed the section
+  at a different point and could restore a line 38 mm off.
+- **A plane's normalisation hid an unequal bevel.** With the block top at
+  `z = −2⁴⁰` stored as `(0, 0, 1.9)·p = −1.9·2⁴⁰`, normalising rounded the
+  offset by `2⁻¹³`. That is exactly the difference between setbacks 3 and
+  `3 − 2⁻¹³`, and the bevel was read as one setback. Stored unit, the same
+  plane was refused.
+- **A near-tangent section outran its bound.** A sphere of radius
+  100000.1 and a coaxial cylinder of radius 100000.0999999 meet at
+  `z = ±√(R² − r²) ≈ 0.1414`. The difference of squares rounds like
+  `ε·R²/z`, so the circle was computed 2.4e-6 off against a bound of
+  1.4e-9.
+
+The fixes abstain wherever the bound is not cheap and obviously sound,
+and assembly reuses what recognition certified:
+
+- `sharp::conditioning` states how much a section's construction amplifies
+  the rounding of its carriers' stored numbers: `R/√(R² − r²)` for a square
+  root of a difference of squares, `1/sin²θ` for two planes. The rounding
+  bound is scaled by that factor, so near tangency `setback_tolerance`
+  abstains. It returns `None` unless the pair has a line or circle section
+  to rounding: a plane square to or along a cylinder's axis, parallel
+  cylinders and a sphere on a cylinder's axis, each within 16 units of
+  `f64::EPSILON`. Then the stripe is not read.
+- A plane whose stored normal is not unit records its offset's size, and
+  each local frame adds its anchor's. `Carrier::magnitude` carries that
+  rounding, so no setback is certified against such a plane far from the
+  origin. A unit plane is still read exactly.
+- `Form::Chamfer` keeps the support pair, the frame anchor and the branch
+  index recognition certified. Assembly uses the recorded section as is.
+  It recomputes the branch once in the recorded frame and refuses on any
+  disagreement: another support pair, another branch, or a margin within
+  twice the rounding.
+- Cone and torus supports stay excluded: their sections have no line or
+  circle form in general.
+
+Assembly also refuses a prediction in which two distinct sharp vertices
+lie within four weld radii of each other. The weld still grows with
+placement (below), but it can no longer merge two vertices into one.
+
+With these fixes the generator gives the same verdict, reason and
+refusal for each of the 6,000 cases as before them: wrong 0, no
+baseline-passing case lost, and a baseline regenerated from the run is
+byte-identical to the committed one.
+
+A fourth scoped re-check found two more. Each is now a test that fails
+on the version it was found on:
+
+- **A normalised plane through the origin lost its rounding.** The
+  recorded size of a non-unit plane's rounding was its offset `|d|`, and
+  `d = 0` records none. The plane `(1, 3, 0)·p = 0` holds the anchor
+  `(3·2⁴⁰, −2⁴⁰, 0)` exactly, but normalising moves the local point by
+  `2⁻¹⁴`, while the bound stayed at 64 roundings of a unit. Setbacks 3
+  and `3 − 2⁻¹⁴` would read as one. Each local frame of a non-unit plane
+  now adds its anchor's coordinates to the recorded size, so the bound
+  scales with the anchor whatever the offset.
+- **The weld merged vertices before the guard saw them.** Assembly joined
+  predicted sharp vertices within the weld radius as it added them, and
+  the guard compared only the survivors. A 1 × 10 × 200 box with R0.1
+  rounds on the two long edges bounding its 1-wide face, carried to
+  `x = 2e7`, has a weld radius near 20. The ends 1 apart merged, the
+  survivors were 200 apart, and the cluster came back with 2 sharp
+  vertices instead of 4. This also happens on main (`83f47a4`), where no
+  guard exists. Assembly now joins two predictions only within the linear
+  tolerance plus 64 roundings of their coordinates. Nearer than the weld
+  but farther apart than that, it refuses as unproven. The weld only
+  chooses which predictions to compare. The refusals that remain far from
+  the origin are #2164.
+
+With these fixes the generator again gives the same verdict, reason and
+refusal for each of the 6,000 cases: wrong 0, no baseline-passing case
+lost, and a regenerated baseline byte-identical to the committed one.
+
+A fifth scoped re-check found four more leaks, each at an extreme
+placement or encoding:
+
+- a third face's plane met through its rounded world-frame carrier;
+- a join allowance past 2 at `2⁴⁷`;
+- a subnormal plane normal;
+- a unit plane at `2¹²⁰` whose offset residual was lost in the local
+  frame.
+
+Five rounds had each found a new leak in the certified arithmetic far
+from the origin, so the approach changed: a **placement envelope** now
+stands in front of all of it.
+
+- **The bound.** Every rounding bound here is `64·ε` of the largest number
+  a distance cancels. Requiring that to be at most a sixteenth of the
+  linear tolerance gives `M = tol / (16 · 64 · ε)`, about 4.4e5 for
+  `tol = 1e-7` (`sharp::envelope`).
+- **What is refused.** Recognition refuses the whole solid, typed
+  (`NoSharpForm`, unsupported) and before reading anything, when any
+  vertex, edge-curve centre, radius or control point, or face-carrier
+  origin, offset or radius lies past `M`. It also refuses a plane normal
+  or an axis whose length is not in `[0.5, 2]`, or that has a subnormal
+  component.
+- **No path skips it.** `Carrier::of` applies the same test, so every
+  path that reads a carrier does too, third faces included. Assembly
+  refuses any point it reads or predicts past `M`, such as a section
+  meeting a third face far away.
+- **Inside the envelope**, the existing local-frame arithmetic stays. It
+  keeps the bounds at a stripe's own scale near the origin and is covered
+  by every earlier test. The reviewer fixtures that lie past the envelope
+  are now refused, and each has a twin inside it that is read correctly.
+
+The first finding reproduces on main (`a69a37a`): with the block `2³⁰`
+down, removal validates with its corners `2.4e-7` off the bottom plane
+(#2165).
+
+The generator works near the origin. With the envelope it gives the
+same verdict, reason and refusal for all 6,000 cases. Rebased onto main
+with #2157 (`818e4774`), the branch passes 3,457 cases against the 3,428
+of main's baseline, with wrong 0 and no baseline-passing case lost. The
+class deltas are the ones above, and the baseline is regenerated from
+that run.
+
+A sixth scoped re-check found three leaks inside the envelope. Each came
+from a construction's conditioning or from a field that was never read:
+
+- **A shallow third-face meet.** A sharp line meeting a plane at
+  `n·d = 2e-12` divides the line's rounding by that number. The vertex
+  landed units from its exact place, yet still sat on all three planes
+  to about `1e-11`.
+- **Fillet sections with no conditioning.** Assembly built a fillet's
+  sharp edge without the chamfer path's conditioning factor. A plane cut
+  an R100000.1 cylinder `1e-7` inside tangency, and its lines landed
+  `2.4e-6` off.
+- **Unscreened curve frames.** A circle stored with a `u` axis `1e12`
+  long kept its ends inside the envelope while its samples reached
+  `1e12`.
+
+The fix is one gate, `sharp::condition`, for every section, meet and
+projection that recognition, assembly or removal computes:
+
+- **The factor.** Each construction states the factor by which it
+  amplifies the rounding of what it reads. That is `R / √(R² − r²)` for
+  a square root of a difference of squares, `1 / sin²θ` for two planes,
+  `1 / |n·d|` for a line meeting a plane, and the product for chained
+  constructions.
+- **The refusal.** The construction is refused when that factor times its
+  rounding, plus any error it carries in, passes a sixteenth of the
+  tolerance.
+- **No other route.** Sections are computed only through
+  `sharp::placed`, sharp vertices only through `sharp::meet_placed`, and
+  feet on a sharp circle only through `Section::projected`.
+- **Root choice.** A third face meeting a sharp edge at two points that
+  the bound cannot order is refused.
+- **Frames.** Every analytic frame vector stored with an edge curve or a
+  face carrier now has the plane normal's length gate. That covers
+  normals, axes and `u`/`v`/`x`/`y`/`z` directions. Every rational
+  weight must be positive and normal.
+
+The first two findings reproduce on main (`818e477`) at the helper level
+(#2167). With the gate, the generator gives the same verdict, reason and
+refusal for every case.
+
+### Follow-ups
+
+- **Parts past the placement envelope (#2165, #2164).** Blend-group
+  recognition refuses any solid that stores a number past about 4.4e5.
+  Reading such parts again needs bounds that hold at any placement,
+  including the third-face meet and the sharp-vertex weld below.
+- **Sharp-vertex weld set by placement (#2164).** Assembly compares
+  predicted sharp vertices within `1e-6` of their distance from the
+  origin. Since the fourth re-check it never merges two that are farther
+  apart than their rounding, but it refuses them. A 1 mm chamfer on a box
+  edge carried `2e7` out, and the narrow face above at `x = 2e7`, are
+  refused where a weld set by the features' size and rounding would read
+  them.
+
+- **`undecided: surface`, the oracle's spline limit (191 cases on the
+  branch).** Each case was replayed with the oracle printing why its
+  distance query failed. Planar faces with a spline edge
+  (`certified planar trim membership requires line or circle boundaries`)
+  account for about 163 of them, including the 54 above and most of #2144's
+  46. Edges other than lines and circles (`a certified edge minimum is
+  currently supported only for line and circle carriers`) account for 20,
+  and arc ray events at an arc's end for about 55; some cases hit more than
+  one. A certified spline reading in `PlanarTrim`, using Bézier hulls split
+  until each piece misses the ray or crosses it once, monotone and on one
+  side, would decide most of them. `PlanarTrim` also serves the point
+  classifier, which kernel operations use, so that change needs its own
+  generator pass.
+- **Chamfered foot rings whose sharp move refuses (10 `move_face` cases:
+  seeds 112, 129, 304, 569, 620, 660 and 690 at their far rungs).** The sharp
+  move past the boss is a topology change ("support-surface intersection
+  produced 1 records and 0 replacement edges", a lost trim branch, or a
+  collapsed edge, typed `limit`). This is the same bucket as #2144's foot
+  rounds; a boolean rung that reports its sharp-edge images would serve
+  both.
+- **Foot rounds whose sharp move refuses (23) and the walked seam round
+  (5)** stand as #2144 left them.

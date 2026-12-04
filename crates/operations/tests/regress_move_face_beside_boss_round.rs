@@ -16,8 +16,8 @@
 //! matches a twin built fresh (block at the moved extents, fused with the
 //! boss, rounded by the same fillet): the same faces by surface type, the
 //! same volume, strict validation, a watertight mesh and ray-cast probes. A
-//! foot ring chamfered instead (a filling bevel, which recognition does not
-//! read as a group) still refuses as before, the source unchanged.
+//! foot ring chamfered instead (a filling bevel) is covered by
+//! `regress_chamfered_foot_ring.rs`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -51,13 +51,11 @@ struct Part {
     height: f64,
 }
 
-/// What the generator rounds or bevels before the edit.
+/// What the generator rounds before the edit.
 #[derive(Clone, Copy)]
 enum Feature {
     /// Round the boss's foot ring (its circle on the block top).
     FootRound(f64),
-    /// Bevel the boss's foot ring by an equal-distance chamfer.
-    FootChamfer(f64),
 }
 
 /// The block and boss, fused and unified, with `feature` applied to the
@@ -101,11 +99,6 @@ fn build(topo: &mut Topology, part: Part, feature: Feature) -> SolidId {
             let edges =
                 remus_operations::query::filter_filletable_edges(topo, body, &edges).unwrap();
             remus_operations::blend_ops::fillet_cascade(topo, body, &edges, radius)
-                .unwrap()
-                .solid
-        }
-        Feature::FootChamfer(distance) => {
-            remus_operations::blend_ops::chamfer_v2(topo, body, &edges, distance, distance)
                 .unwrap()
                 .solid
         }
@@ -281,41 +274,6 @@ fn block_side_moves_in_through_a_boss_with_a_rounded_foot() {
             ([30.0, 50.0, 31.0], Outside),
         ],
         "seed 866",
-    );
-}
-
-/// Seed 112's body with only its foot ring chamfered 1.5: the chamfer is a
-/// filling bevel along a concave edge, which blend recognition does not read
-/// as a group. The move keeps its refusal and leaves the source unchanged.
-#[test]
-fn move_beside_a_chamfered_foot_ring_still_refuses() {
-    let part = Part {
-        min: [-0.5, 5.5],
-        size: [71.5, 67.0, 34.5],
-        centre: [8.0, 12.25],
-        radius: 14.25,
-        height: 54.5,
-    };
-    let mut topo = Topology::new();
-    let body = build(&mut topo, part, Feature::FootChamfer(1.5));
-    let faces = side_faces(&topo, body, 0, -0.5);
-    let all_faces = explorer::solid_faces(&topo, body).unwrap();
-    let counts = explorer::solid_entity_counts(&topo, body).unwrap();
-    let volume = remus_operations::measure::solid_volume(&topo, body, 1e-4).unwrap();
-    let error = move_faces(&mut topo, body, &faces, -7.25).expect_err("the move refuses");
-    let message = error.to_string();
-    assert!(
-        message.contains("(cone): face is adjacent to selected move boundary edge"),
-        "the unsupported-neighbour refusal stands: {message}"
-    );
-    assert_eq!(explorer::solid_faces(&topo, body).unwrap(), all_faces);
-    assert_eq!(explorer::solid_entity_counts(&topo, body).unwrap(), counts);
-    assert_eq!(
-        remus_operations::measure::solid_volume(&topo, body, 1e-4)
-            .unwrap()
-            .to_bits(),
-        volume.to_bits(),
-        "the source is unchanged"
     );
 }
 

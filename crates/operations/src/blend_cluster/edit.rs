@@ -1189,7 +1189,6 @@ pub fn resize_cylinder_through_group(
     let Some((mut group, wall)) = support_group_merging(topo, solid, face)? else {
         return Ok(None);
     };
-    let merged = group.merged;
     let work = std::mem::take(&mut group.work);
     let edit = build_cylinder(&group, work, wall, new_radius, Gate::current()).and_then(
         |(work, built)| {
@@ -1199,11 +1198,32 @@ pub fn resize_cylinder_through_group(
     );
     match edit {
         Ok(edit) => Ok(Some(edit)),
-        // A group found only on the merged copy answers only when it builds:
-        // otherwise the caller keeps the refusal it has without this route.
-        Err(_) if merged => Ok(None),
+        Err(error) if declines_after(&group, &error) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Whether a cylinder resize through `group` that refused with `error`
+/// declines instead, so the caller keeps the refusal it has without the
+/// group route. A group found only on the merged copy answers only when it
+/// builds. A group read only through a concave chamfer band (a chamfered
+/// boss foot, which earlier recognition did not read) replaces the caller's
+/// refusal only with a typed limit, the sharp resize's proof that the wall
+/// meets another face at this diameter, which the bevel at the foot cannot
+/// undo. The prepared cylinder edit applies the same rule to its commits
+/// and frames.
+pub(super) fn declines_after(group: &SharpGroup, error: &OperationsError) -> bool {
+    group.merged
+        || (holds_concave_chamfer(&group.cluster)
+            && error.refusal_kind() != crate::RefusalKind::Limit)
+}
+
+/// Whether `cluster` has a concave chamfer band, read only since filling
+/// bevels became members (a chamfered boss foot).
+fn holds_concave_chamfer(cluster: &BlendCluster) -> bool {
+    cluster.members.iter().any(|member| {
+        member.kind == BlendMemberKind::ChamferBand && member.convexity == Convexity::Concave
+    })
 }
 
 /// Move planar `faces` by `distance` through the blend group they support.
@@ -1592,6 +1612,14 @@ fn group_fillet_as_is(
         .collect();
     touched.compact_sort_unstable_by_key(|face| face.index());
     touched.dedup();
+    // A solid outside the placement envelope is never read (as
+    // `recognize_blend_cluster` refuses it).
+    let Some(&first) = touched.first() else {
+        return Ok(None);
+    };
+    if super::within_envelope(work, solid, first).is_err() {
+        return Ok(None);
+    }
     // The one group the chain runs into.
     let mut recognizer = super::Recognizer::new(work, &adjacency);
     let mut cluster: Option<BlendCluster> = None;
@@ -1858,6 +1886,10 @@ mod identity_carry_tests;
 #[cfg(test)]
 #[path = "edit/cap_merge_tests.rs"]
 mod cap_merge_tests;
+
+#[cfg(test)]
+#[path = "edit/concave_chamfer_refusal_tests.rs"]
+mod concave_chamfer_refusal_tests;
 
 /// Copy `built` from `work` into `topo` (inside a transaction), translating
 /// its face evolution from copy indices to the caller's through `inputs`

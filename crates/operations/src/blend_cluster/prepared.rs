@@ -72,7 +72,7 @@ use remus_topology::solid::SolidId;
 
 use super::edit::{
     Built, SharpGroup, band_group_merging, build_band, build_cylinder, check_band_radius,
-    support_group_merging,
+    declines_after, support_group_merging,
 };
 use super::reblend::Gate;
 use super::{BlendCluster, BlendClusterError, GroupEdit, recognize_blend_cluster};
@@ -291,9 +291,11 @@ impl PreparedGroupEdit {
         if self.learned && self.group_value(topo, value) {
             match self.group_edit(topo, value, Gate::Preview) {
                 Ok(edit) => return Ok(edit.solid),
-                // A merged group that does not build is not the group
-                // route's to answer: the unprepared call's refusal is.
-                Err(_) if self.group.merged => {}
+                // A group route that declines (a merged group that does not
+                // build, or a concave chamfer group failing without a typed
+                // limit) is not the group route's to answer: the unprepared
+                // call's refusal is.
+                Err(error) if self.declines(&error) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -465,10 +467,9 @@ impl PreparedGroupEdit {
             }))
     }
 
-    /// The group route at `value` as the unprepared route answers it: a
-    /// group found only after merging its end caps answers only when it
-    /// builds (`Ok(None)` otherwise, so the caller keeps its own refusal),
-    /// as [`super::resize_band_through_group`] and
+    /// The group route at `value` as the unprepared route answers it:
+    /// `Ok(None)` when it declines ([`Self::declines`]), so the caller keeps
+    /// its own refusal, as [`super::resize_band_through_group`] and
     /// [`super::resize_cylinder_through_group`] answer.
     fn group_route(
         &self,
@@ -478,9 +479,21 @@ impl PreparedGroupEdit {
     ) -> Result<Option<GroupEdit>, OperationsError> {
         match self.group_edit(topo, value, gate) {
             Ok(edit) => Ok(Some(edit)),
-            Err(_) if self.group.merged => Ok(None),
+            Err(error) if self.declines(&error) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// Whether the group route declines after `error`, so the caller keeps
+    /// the refusal it has without the group route: a merged group that does
+    /// not build, for either edit, and for a cylinder edit a group read only
+    /// through a concave chamfer band failing without a typed limit
+    /// ([`declines_after`], as [`super::resize_cylinder_through_group`]
+    /// decides).
+    fn declines(&self, error: &OperationsError) -> bool {
+        self.group.merged
+            || (matches!(self.kind, GroupEditKind::CylinderRadius { .. })
+                && declines_after(&self.group, error))
     }
 
     /// The group route at `value` from the preparation, copied into `topo`.
