@@ -2209,14 +2209,17 @@ results below are on the later main):
   boss wall and the block bottom, and their ends meet the same faces. A
   result entity with such an incidence binds to the one candidate it is
   bit for bit (a vertex at the same position; an edge with the same
-  stored carrier, end positions and trim, as stored or exactly
-  reversed; no tolerance, since an entity the route leaves untouched
-  comes back from the private copy with the same bits), only when
-  exactly one candidate matches and no other result entity binds it;
-  only a source so bound, proven to survive whole, is struck from the
-  candidates of the claims left unresolved (re-checks 2 and 3 of the
+  stored carrier, end positions and trim, as stored or, when both
+  trims are explicit, exactly reversed, since an untrimmed arc read the
+  other way round is its complement; no tolerance, since an entity the
+  route leaves untouched comes back from the private copy with the same
+  bits; a non-finite value never matches, not even its own bits), only
+  when exactly one candidate matches and no other result entity binds
+  it; only a source so bound, proven to survive whole, is struck from
+  the candidates of the claims left unresolved (re-checks 2 to 4 of the
   review: sampled and tolerance-based matches both admitted different
-  edges). Every other
+  edges, and bit equality admitted NaN geometry and reversed untrimmed
+  circles). Every other
   result entity is recorded as generated or unresolved with its
   candidates, so each result edge and vertex is an output of the move
   (re-check of the review). The move through a neighbour's group (#2144),

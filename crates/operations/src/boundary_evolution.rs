@@ -201,10 +201,12 @@ impl BoundaryEvolution {
     /// the operation left untouched, by bit-exact identity: a result vertex
     /// binds to the one candidate at the same position bit for bit, a
     /// result edge to the one candidate with the same stored carrier, end
-    /// positions and trim bit for bit, as stored or exactly reversed (see
-    /// [`same_edge`]). No tolerance enters: an entity carried through a
-    /// private copy untouched comes back with the same bits, and a nearby
-    /// one, however close, is not proven to be the same. A claim with no
+    /// positions and trim bit for bit, as stored or (both trims explicit)
+    /// exactly reversed (see [`same_edge`]). A non-finite coordinate,
+    /// parameter or trim bound never matches. No tolerance enters: an
+    /// entity carried through a private copy untouched comes back with the
+    /// same bits, and a nearby one, however close, is not proven to be the
+    /// same. A claim with no
     /// such candidate, or with more than one, stays unresolved with its
     /// candidates, and so does every claim that binds a source another
     /// claim binds too: nothing is ever guessed. Only a source bound this
@@ -327,9 +329,11 @@ fn settle(claims: &mut BTreeMap<usize, BoundaryEvent>, bound: &[(usize, usize)])
     }
 }
 
-/// `a` and `b` as the same bits.
+/// `a` and `b` finite and the same bits. A non-finite value is never
+/// identical to anything, itself included: two NaNs with one payload, or
+/// two infinities, prove nothing about the geometry that produced them.
 fn same_bits(a: f64, b: f64) -> bool {
-    a.to_bits() == b.to_bits()
+    a.is_finite() && b.is_finite() && a.to_bits() == b.to_bits()
 }
 
 /// Points or vectors with the same bits in every coordinate.
@@ -381,16 +385,29 @@ fn same_carrier(a: &EdgeCurve, b: &EdgeCurve) -> bool {
                     .zip(q.control_points())
                     .all(|(&c, &d)| same_xyz(point_bits(c), point_bits(d)))
         }
-        _ => false,
+        // Different kinds, and the hyperbolic and parabolic arcs this
+        // matcher declines; spelled out so a new kind has to be decided.
+        (
+            EdgeCurve::Line
+            | EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_),
+            _,
+        ) => false,
     }
 }
 
 /// Whether edges `a` and `b` are one stored edge, bit for bit: the same
 /// carrier ([`same_carrier`]) with the same end positions and the same
 /// stored trim, either as stored or exactly reversed (ends swapped and
-/// trim bounds swapped). No tolerance enters: an edge an operation leaves
-/// untouched comes back with the same bits, and anything else, however
-/// close, is not proven to be the same edge.
+/// trim bounds swapped). A reversal is accepted only when both edges carry
+/// an explicit trim: an untrimmed edge's arc is read from its ends in the
+/// carrier's direction, so the same ends the other way round are the
+/// complementary arc of a circle, not the same one. No tolerance enters:
+/// an edge an operation leaves untouched comes back with the same bits,
+/// and anything else, however close, is not proven to be the same edge.
 fn same_edge(topo: &Topology, a: usize, b: usize) -> Result<bool, OperationsError> {
     let read = |index| -> Result<_, OperationsError> {
         let id = topo
@@ -406,17 +423,16 @@ fn same_edge(topo: &Topology, a: usize, b: usize) -> Result<bool, OperationsErro
     if !same_carrier(edge_a.curve(), edge_b.curve()) {
         return Ok(false);
     }
-    let same_trim = |x: Option<(f64, f64)>, y: Option<(f64, f64)>| match (x, y) {
-        (None, None) => true,
-        (Some((x0, x1)), Some((y0, y1))) => same_bits(x0, y0) && same_bits(x1, y1),
-        _ => false,
+    let (forward_trim, backward_trim) = match (edge_a.trim(), edge_b.trim()) {
+        (None, None) => (true, false),
+        (Some((a0, a1)), Some((b0, b1))) => (
+            same_bits(a0, b0) && same_bits(a1, b1),
+            same_bits(a0, b1) && same_bits(a1, b0),
+        ),
+        (None, Some(_)) | (Some(_), None) => (false, false),
     };
-    let swapped = edge_b.trim().map(|(t0, t1)| (t1, t0));
-    let forward = same_xyz(start_a, start_b)
-        && same_xyz(end_a, end_b)
-        && same_trim(edge_a.trim(), edge_b.trim());
-    let backward =
-        same_xyz(start_a, end_b) && same_xyz(end_a, start_b) && same_trim(edge_a.trim(), swapped);
+    let forward = forward_trim && same_xyz(start_a, start_b) && same_xyz(end_a, end_b);
+    let backward = backward_trim && same_xyz(start_a, end_b) && same_xyz(end_a, start_b);
     Ok(forward || backward)
 }
 
@@ -1062,11 +1078,17 @@ mod tests {
     }
 
     /// Re-check 2, finding 2: on the thin ellipse `(cos t, 1e-6 sin t, 0)`,
-    /// an arc whose ends lie within tolerance of the source's but which
-    /// leaves out the source's tip at `(1, 0, 0)`.
+    /// the source runs over `[-0.01, π + 0.01]`, through both tips at
+    /// `(±1, 0, 0)`, and the subject over `[0.01, π - 0.01]`, leaving both
+    /// tips out by 5e-5. Their ends lie 2e-8 apart and their parameter
+    /// midpoints map to the same point, the semi-minor axis exceeds twice
+    /// the tolerance and both arcs are under one turn: the ends-plus-midpoint
+    /// check of `edd0cb4` accepted this pair (the test asserts each of its
+    /// conditions). The bit-exact rule does not: the trims differ.
     #[test]
-    fn a_thin_ellipse_arc_leaving_out_the_tip_never_binds() {
-        use std::f64::consts::PI;
+    fn a_thin_ellipse_arc_leaving_out_the_tips_never_binds() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let tolerance = 1e-7;
         let ellipse = Ellipse3D::with_axes(
             Point3::new(0.0, 0.0, 0.0),
             Vec3::new(0.0, 0.0, 1.0),
@@ -1076,30 +1098,186 @@ mod tests {
             Vec3::new(0.0, 1.0, 0.0),
         )
         .unwrap();
+        let (s0, s1) = (-0.01, PI + 0.01);
+        let (t0, t1) = (0.01, PI - 0.01);
         let mut topo = Topology::new();
-        let (t0, t1) = (-(PI - 0.04), PI - 0.04);
         let source = edge(
+            &mut topo,
+            ellipse.evaluate(s0),
+            ellipse.evaluate(s1),
+            EdgeCurve::Ellipse(ellipse.clone()),
+            Some((s0, s1)),
+        );
+        let subject = edge(
             &mut topo,
             ellipse.evaluate(t0),
             ellipse.evaluate(t1),
             EdgeCurve::Ellipse(ellipse.clone()),
             Some((t0, t1)),
         );
-        // From the source's end round the far side to just past its start.
-        let subject = edge(
-            &mut topo,
-            ellipse.evaluate(t1),
-            ellipse.evaluate(PI + 0.04),
-            EdgeCurve::Ellipse(ellipse.clone()),
-            Some((t1, PI + 0.04)),
-        );
-        assert!((ellipse.evaluate(PI + 0.04) - ellipse.evaluate(t0)).length() <= 1e-7);
+        // Every condition the `edd0cb4` matcher checked holds.
+        let near = |p: Point3, q: Point3| (p - q).length() <= tolerance;
+        assert!(near(ellipse.evaluate(s0), ellipse.evaluate(t0)));
+        assert!(near(ellipse.evaluate(s1), ellipse.evaluate(t1)));
+        assert!(near(
+            ellipse.evaluate(0.5 * (s0 + s1)),
+            ellipse.evaluate(0.5 * (t0 + t1))
+        ));
+        assert!(ellipse.semi_minor() > 2.0 * tolerance);
+        assert!(s1 - s0 <= std::f64::consts::TAU && t1 - t0 <= std::f64::consts::TAU);
+        // Yet the subject misses the source's tips.
+        let tip_gap = (ellipse.evaluate(t0) - Point3::new(1.0, 0.0, 0.0)).length();
+        assert!(tip_gap > 100.0 * tolerance);
         let piece = edge(
             &mut topo,
             ellipse.evaluate(0.0),
-            ellipse.evaluate(t1),
+            ellipse.evaluate(FRAC_PI_2),
             EdgeCurve::Ellipse(ellipse),
-            Some((0.0, t1)),
+            Some((0.0, FRAC_PI_2)),
+        );
+        assert_neither_bound_nor_pruned(&mut topo, subject, source, piece);
+    }
+
+    /// Re-check 4, finding 2: on the unit circle in XY, the source runs
+    /// untrimmed from `(1, 0, 0)` to `(0, 1, 0)` (the quarter read in the
+    /// carrier's direction) and the subject, also untrimmed, the other way
+    /// round (the three quarters back). A reversal binds only between
+    /// explicit trims, so the subject stays unresolved and its source stays
+    /// a candidate of the piece. An untrimmed copy in the source's own
+    /// orientation still binds.
+    #[test]
+    fn a_reversed_untrimmed_circle_never_binds_its_complement() {
+        let circle = Circle3D::with_axes(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1.0,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let (east, north) = (Point3::new(1.0, 0.0, 0.0), Point3::new(0.0, 1.0, 0.0));
+        let mut topo = Topology::new();
+        let source = edge(
+            &mut topo,
+            east,
+            north,
+            EdgeCurve::Circle(circle.clone()),
+            None,
+        );
+        let subject = edge(
+            &mut topo,
+            north,
+            east,
+            EdgeCurve::Circle(circle.clone()),
+            None,
+        );
+        let piece = edge(
+            &mut topo,
+            circle.evaluate(0.25),
+            north,
+            EdgeCurve::Circle(circle.clone()),
+            None,
+        );
+        assert_neither_bound_nor_pruned(&mut topo, subject, source, piece);
+
+        let copy = edge(&mut topo, east, north, EdgeCurve::Circle(circle), None);
+        assert!(same_edge(&topo, copy, source).unwrap());
+        let other = edge(
+            &mut topo,
+            north,
+            north + Vec3::new(0.0, 4.0, 0.0),
+            EdgeCurve::Line,
+            None,
+        );
+        let ambiguous = |candidates: &[usize]| BoundaryEvent::Unresolved {
+            candidates: candidates.to_vec(),
+            reason: UnresolvedReason::AmbiguousIncidence,
+        };
+        let mut evolution = BoundaryEvolution {
+            edges: claims(&[
+                (copy, ambiguous(&[source, other])),
+                (piece, ambiguous(&[source, other])),
+            ]),
+            vertices: BTreeMap::new(),
+        };
+        evolution.bind_unchanged_by_geometry(&topo).unwrap();
+        assert_eq!(
+            evolution.edges[&copy],
+            BoundaryEvent::Modified { from: source }
+        );
+        assert_eq!(evolution.edges[&piece], ambiguous(&[other]));
+    }
+
+    /// Re-check 4, finding 1: a source vertex and a result vertex both at
+    /// `(NaN, 2, 3)` with one NaN payload never bind, and the source is not
+    /// struck from another claim; nor does a circle edge whose centre holds
+    /// that NaN bind its bit-identical twin.
+    #[test]
+    fn non_finite_geometry_never_binds_or_strikes_its_source() {
+        use remus_topology::vertex::Vertex;
+        let nan = f64::from_bits(0x7ff8_0000_0000_0001);
+        let at = Point3::new(nan, 2.0, 3.0);
+        let mut topo = Topology::new();
+        let source = topo.add_vertex(Vertex::new(at, 1e-7)).index();
+        let other = topo
+            .add_vertex(Vertex::new(Point3::new(9.0, 9.0, 9.0), 1e-7))
+            .index();
+        let subject = topo.add_vertex(Vertex::new(at, 1e-7)).index();
+        let piece = topo
+            .add_vertex(Vertex::new(Point3::new(4.0, 5.0, 6.0), 1e-7))
+            .index();
+        let ambiguous = |candidates: &[usize]| BoundaryEvent::Unresolved {
+            candidates: candidates.to_vec(),
+            reason: UnresolvedReason::AmbiguousIncidence,
+        };
+        let mut evolution = BoundaryEvolution {
+            edges: BTreeMap::new(),
+            vertices: claims(&[
+                (subject, ambiguous(&[source, other])),
+                (piece, ambiguous(&[source, other])),
+            ]),
+        };
+        evolution.bind_unchanged_by_geometry(&topo).unwrap();
+        assert_eq!(evolution.vertices[&subject], ambiguous(&[source, other]));
+        assert_eq!(evolution.vertices[&piece], ambiguous(&[source, other]));
+
+        let circle = Circle3D::with_axes(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1.0,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let poisoned = Circle3D::with_axes(
+            at,
+            Vec3::new(0.0, 0.0, 1.0),
+            1.0,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let (east, north) = (Point3::new(1.0, 0.0, 0.0), Point3::new(0.0, 1.0, 0.0));
+        let source = edge(
+            &mut topo,
+            east,
+            north,
+            EdgeCurve::Circle(poisoned.clone()),
+            Some((0.0, std::f64::consts::FRAC_PI_2)),
+        );
+        let subject = edge(
+            &mut topo,
+            east,
+            north,
+            EdgeCurve::Circle(poisoned),
+            Some((0.0, std::f64::consts::FRAC_PI_2)),
+        );
+        let piece = edge(
+            &mut topo,
+            east,
+            circle.evaluate(0.25),
+            EdgeCurve::Circle(circle),
+            Some((0.0, 0.25)),
         );
         assert_neither_bound_nor_pruned(&mut topo, subject, source, piece);
     }
