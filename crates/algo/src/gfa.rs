@@ -84,6 +84,7 @@ struct ScopeCounts {
     dropped: u64,
     uncertified_charts: u64,
     uncertified_rescues: u64,
+    unrescued_partitions: u64,
     thin_cap_lenses: u64,
     #[cfg(any(test, feature = "perf-counters"))]
     splitter_shadow: [SplitterShadowCounts; SplitterShadowEntry::ALL.len()],
@@ -228,6 +229,20 @@ impl SectionDropScope {
         self.counts().uncertified_rescues
     }
 
+    /// Cylinder laterals whose established partition failed its consistency
+    /// checks, whose split discarded an incomplete wire loop, and which no
+    /// certified re-partition admits, since this scope opened. The
+    /// established result was kept with a region of the face missing from
+    /// it. Assembly can still close such a shell by dropping the open
+    /// fragment the lost region leaves, and return a valid solid with
+    /// material restored or removed (remus#2035: a groove across a turned
+    /// blind bore refilled the bore). An operation that reports an exact
+    /// result must refuse when this is non-zero.
+    #[must_use]
+    pub fn unrescued_partitions(&self) -> u64 {
+        self.counts().unrescued_partitions
+    }
+
     /// Closed section circles phase FF found crossing into a planar face by
     /// more than the strict crossing depth and dropped anyway, because no
     /// [`ThinCapLensKeep`] was held, since this scope opened. Non-zero means
@@ -280,6 +295,13 @@ pub(crate) fn note_uncertified_chart() {
 /// [`SectionDropScope::uncertified_rescues`]).
 pub(crate) fn note_uncertified_rescue() {
     note(|c| c.uncertified_rescues = c.uncertified_rescues.saturating_add(1));
+}
+
+/// Count one cylinder lateral whose failed established partition lost a
+/// discarded loop and which no certified re-partition admits (see
+/// [`SectionDropScope::unrescued_partitions`]).
+pub(crate) fn note_unrescued_partition() {
+    note(|c| c.unrescued_partitions = c.unrescued_partitions.saturating_add(1));
 }
 
 /// Count one thin cap-lens circle dropped without a [`ThinCapLensKeep`]
@@ -2305,12 +2327,15 @@ mod drop_scope_tests {
             let inner = SectionDropScope::enter();
             note_uncertified_chart();
             note_uncertified_rescue();
+            note_unrescued_partition();
             assert_eq!(inner.uncertified_charts(), 1);
             assert_eq!(inner.uncertified_rescues(), 1);
+            assert_eq!(inner.unrescued_partitions(), 1);
             assert_eq!(inner.dropped(), 0);
         }
         assert_eq!(outer.uncertified_charts(), 2);
         assert_eq!(outer.uncertified_rescues(), 1);
+        assert_eq!(outer.unrescued_partitions(), 1);
         assert_eq!(outer.dropped(), 0);
         note_dropped_open_section_chain();
         assert_eq!(outer.dropped(), 1);

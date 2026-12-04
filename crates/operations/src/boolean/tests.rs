@@ -40,7 +40,7 @@ mod chart_certificate_gate {
         // neither structural validity nor agreement at material probes may
         // excuse either diagnostic, and the enclosing transaction must undo
         // already constructed candidate topology.
-        for (charts, rescues) in [(1, 0), (0, 1), (1, 1)] {
+        for (charts, rescues, unrescued) in [(1, 0, 0), (0, 1, 0), (1, 1, 0), (0, 0, 1)] {
             let mut topo = Topology::new();
             let solid = crate::primitives::make_box(&mut topo, 2.0, 3.0, 4.0).unwrap();
             let before = counts(&topo);
@@ -63,7 +63,7 @@ mod chart_certificate_gate {
                     &[candidate],
                     Tolerance::new(),
                 ));
-                require_chart_certificate_counts(charts, rescues)
+                require_chart_certificate_counts(charts, rescues, unrescued)
             });
             assert!(matches!(
                 result,
@@ -79,7 +79,7 @@ mod chart_certificate_gate {
         let mut topo = Topology::new();
         let solid = crate::primitives::make_box(&mut topo, 2.0, 3.0, 4.0).unwrap();
         let scope = remus_algo::gfa::SectionDropScope::enter();
-        assert!(require_chart_certificate_counts(0, 0).is_ok());
+        assert!(require_chart_certificate_counts(0, 0, 0).is_ok());
         assert!(
             require_exact_boolean_result(&topo, BooleanOp::Fuse, solid, solid, solid, &scope,)
                 .is_ok()
