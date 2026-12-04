@@ -30,7 +30,6 @@ use remus_topology::edge::EdgeId;
 use remus_topology::explorer;
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
-use remus_topology::wire::WireId;
 
 /// Relative slack for volume comparisons.
 ///
@@ -52,8 +51,8 @@ pub struct Census {
     pub vertices: usize,
     /// Total inner wires across all faces, the `L` of the Euler check.
     pub inner_wires: usize,
-    /// The inner wires that are hole mouths: [`Self::inner_wires`] less the
-    /// same-domain imprint seams (see [`is_imprint_seam`]).
+    /// Hole mouths, counted per flat patch rather than per wire, so a
+    /// same-domain imprint seam is not a hole (see [`hole_mouths`]).
     pub holes: usize,
     /// Edges referenced by exactly one face use: the shell is open there.
     pub free_edges: usize,
@@ -123,19 +122,15 @@ pub fn census(topo: &Topology, solid: SolidId) -> Result<Census, remus_topology:
     // in one face's wire counts twice — which is what manifoldness means here.
     let map = explorer::edge_to_face_map(topo, solid)?;
 
+    let solid_faces = explorer::solid_faces(topo, solid)?;
     let mut inner_wires = 0;
-    let mut holes = 0;
     let mut surfaces: BTreeMap<&'static str, usize> = BTreeMap::new();
-    for fid in explorer::solid_faces(topo, solid)? {
+    for &fid in &solid_faces {
         let face = topo.face(fid)?;
         inner_wires += face.inner_wires().len();
-        for &wire in face.inner_wires() {
-            if !is_imprint_seam(topo, fid, wire, &map)? {
-                holes += 1;
-            }
-        }
         *surfaces.entry(face.surface().type_tag()).or_default() += 1;
     }
+    let holes = hole_mouths(topo, &solid_faces, &map)?;
     let mut free_edges = 0;
     let mut non_manifold_edges = 0;
     let mut orphan_edges = 0;
@@ -162,75 +157,159 @@ pub fn census(topo: &Topology, solid: SolidId) -> Result<Census, remus_topology:
     })
 }
 
-/// A planar face's outward normal: the carrier normal, flipped when the face
-/// is reversed against it. `None` for any other surface.
-fn outward_plane_normal(
+/// A planar face's carrier: its outward unit normal and one point on it.
+/// `None` for any other surface, or a planar face without a vertex.
+fn outward_plane(
     topo: &Topology,
     face: FaceId,
-) -> Result<Option<Vec3>, remus_topology::TopologyError> {
-    let face = topo.face(face)?;
-    Ok(match face.surface() {
-        FaceSurface::Plane { normal, .. } => Some(if face.is_reversed() {
-            -*normal
-        } else {
-            *normal
-        }),
-        _ => None,
-    })
+) -> Result<Option<(Vec3, Point3)>, remus_topology::TopologyError> {
+    let f = topo.face(face)?;
+    let FaceSurface::Plane { normal, .. } = f.surface() else {
+        return Ok(None);
+    };
+    let normal = if f.is_reversed() { -*normal } else { *normal };
+    let Ok(normal) = normal.normalize() else {
+        return Ok(None);
+    };
+    let Some(&vertex) = explorer::face_vertices(topo, face)?.first() else {
+        return Ok(None);
+    };
+    Ok(Some((normal, topo.vertex(vertex)?.point())))
 }
 
-/// Whether inner wire `wire` of `face` is a same-domain imprint seam rather
-/// than a hole mouth.
+/// Whether two planar faces lie on one plane and face the same way.
 ///
-/// A boolean that lands one operand's face flush on another's plane may leave
-/// the two as separate faces: fusing a box whose end sits on a frustum's base
-/// disk leaves an annulus whose inner wire bounds the box's coplanar end face.
-/// That wire is a seam inside one flat patch of material, not a mouth, and a
-/// modifier that unifies the two faces into one disk (the rolling-ball rebuild
-/// runs `unify_faces_with_history` on its result) has filled nothing. Fuzz
-/// Smoke 2026-11-29 reported exactly that merge as a dropped hole (#2143,
-/// `corpus/modifier_ops/fillet-after-box-fused-flush-on-frustum-base`).
-///
-/// The test is local and conservative: every edge of the wire must be used by
-/// exactly one other face, and that face must be planar with the same outward
-/// normal. Sharing the wire's edges puts the two planes through common points,
-/// so equal normals make them one plane, and equal orientation puts material
-/// on both sides of the seam. A real mouth's edges border its bore wall, which
-/// is never such a face, so a filled bore is still counted. Curved faces are
-/// never exempt.
-fn is_imprint_seam<U: std::ops::Deref<Target = [FaceId]>>(
+/// Near-parallel normals are not enough: a pocket 4e-5 deep under a 4-unit
+/// mouth has walls within 1e-9 of the top's normal. So every vertex of each
+/// face must also lie on the other's plane, to `1e-9` of the body's size.
+/// Floating-point noise on the fuzz lattice is far below that, and any real
+/// step or slope is far above it.
+fn coincident_planes(
     topo: &Topology,
-    face: FaceId,
-    wire: WireId,
-    map: &BTreeMap<usize, U>,
+    a: (FaceId, Vec3, Point3),
+    b: (FaceId, Vec3, Point3),
+    tol: f64,
 ) -> Result<bool, remus_topology::TopologyError> {
-    let Some(normal) = outward_plane_normal(topo, face)? else {
-        return Ok(false);
-    };
-    let edges = topo.wire(wire)?.edges();
-    if edges.is_empty() {
+    if a.1.dot(b.1) < 1.0 - 1e-12 {
         return Ok(false);
     }
-    for used in edges {
-        let Some(uses) = map.get(&used.edge().index()) else {
-            return Ok(false);
-        };
-        let [a, b] = **uses else {
-            return Ok(false);
-        };
-        let other = if a == face { b } else { a };
-        if other == face {
-            return Ok(false);
-        }
-        let Some(m) = outward_plane_normal(topo, other)? else {
-            return Ok(false);
-        };
-        let scale = normal.length() * m.length();
-        if !(scale > 0.0 && normal.dot(m) >= scale * (1.0 - 1e-9)) {
-            return Ok(false);
+    for (face, (_, normal, origin)) in [(a.0, b), (b.0, a)] {
+        for vertex in explorer::face_vertices(topo, face)? {
+            let p = topo.vertex(vertex)?.point();
+            if normal.dot(p - origin).abs() > tol {
+                return Ok(false);
+            }
         }
     }
     Ok(true)
+}
+
+/// Hole mouths: inner boundary loops of the solid's flat patches, plus the
+/// inner wires of its curved faces.
+///
+/// A boolean that lands one operand's face flush on another's plane may leave
+/// one flat patch of material as several faces: fusing a box whose end sits on
+/// a frustum's base disk leaves an annulus whose inner wire bounds the box's
+/// coplanar end face. That wire is a seam, not a mouth, and a modifier that
+/// unifies the two faces into one disk (the rolling-ball rebuild runs
+/// `unify_faces_with_history` on its result) has filled nothing. Fuzz Smoke
+/// 2026-11-29 reported exactly that merge as a dropped hole (#2143,
+/// `corpus/modifier_ops/fillet-after-box-fused-flush-on-frustum-base`).
+///
+/// So the count is taken per patch, never per wire. Planar faces joined by an
+/// edge and lying on one plane facing the same way ([`coincident_planes`]) form
+/// a patch, and a connected planar patch with `k` holes has Euler
+/// characteristic `1 - k`. Counting each face as a cell with its own inner
+/// wires, `χ = V - E + Σ(1 - L_f)` over the patch's distinct vertices and
+/// edges. A split cannot hide a mouth that way: a bore whose rim runs along
+/// the outer wires of four coplanar collar sectors still leaves the patch an
+/// annulus. Curved faces count their inner wires as before.
+fn hole_mouths<U: std::ops::Deref<Target = [FaceId]>>(
+    topo: &Topology,
+    faces: &[FaceId],
+    map: &BTreeMap<usize, U>,
+) -> Result<usize, remus_topology::TopologyError> {
+    use std::collections::{BTreeSet, HashMap};
+
+    // Size of the body, from its vertices (a surface box would bound an
+    // untrimmed carrier).
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for &face in faces {
+        for vertex in explorer::face_vertices(topo, face)? {
+            let p = topo.vertex(vertex)?.point();
+            for (i, c) in [p.x(), p.y(), p.z()].into_iter().enumerate() {
+                lo[i] = lo[i].min(c);
+                hi[i] = hi[i].max(c);
+            }
+        }
+    }
+    let diag = (0..3).map(|i| (hi[i] - lo[i]).powi(2)).sum::<f64>().sqrt();
+    let tol = 1e-9 * if diag.is_finite() { diag } else { 0.0 };
+
+    let mut planes = HashMap::new();
+    for &face in faces {
+        if let Some(plane) = outward_plane(topo, face)? {
+            planes.insert(face, plane);
+        }
+    }
+
+    // Union-find over the planar faces, joined across shared edges.
+    let index: HashMap<FaceId, usize> = faces.iter().enumerate().map(|(i, f)| (*f, i)).collect();
+    let mut parent: Vec<usize> = (0..faces.len()).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    for uses in map.values() {
+        let [a, b] = **uses else {
+            continue;
+        };
+        if a == b {
+            continue;
+        }
+        let (Some(&pa), Some(&pb)) = (planes.get(&a), planes.get(&b)) else {
+            continue;
+        };
+        let (Some(&ia), Some(&ib)) = (index.get(&a), index.get(&b)) else {
+            continue;
+        };
+        if coincident_planes(topo, (a, pa.0, pa.1), (b, pb.0, pb.1), tol)? {
+            let (ra, rb) = (find(&mut parent, ia), find(&mut parent, ib));
+            if ra != rb {
+                parent[ra] = rb;
+            }
+        }
+    }
+
+    let mut holes = 0;
+    // Per patch: distinct vertices, distinct edges, and Σ(1 - L_f).
+    let mut patches: BTreeMap<usize, (BTreeSet<usize>, BTreeSet<usize>, i64)> = BTreeMap::new();
+    for (i, &face) in faces.iter().enumerate() {
+        let inner = topo.face(face)?.inner_wires().len();
+        if !planes.contains_key(&face) {
+            holes += inner;
+            continue;
+        }
+        let slot = patches.entry(find(&mut parent, i)).or_default();
+        for vertex in explorer::face_vertices(topo, face)? {
+            slot.0.insert(vertex.index());
+        }
+        for edge in explorer::face_edges(topo, face)? {
+            slot.1.insert(edge.index());
+        }
+        slot.2 += 1 - i64::try_from(inner).unwrap_or(i64::MAX);
+    }
+    for (vertices, edges, cells) in patches.values() {
+        let v = i64::try_from(vertices.len()).unwrap_or(i64::MAX);
+        let e = i64::try_from(edges.len()).unwrap_or(i64::MAX);
+        let chi = v - e + cells;
+        holes += usize::try_from(1 - chi).unwrap_or(0);
+    }
+    Ok(holes)
 }
 
 /// Split a solid into connected components of the face-adjacency graph and
@@ -403,9 +482,8 @@ pub fn assert_watertight_mesh(what: &str, topo: &Topology, solid: SolidId, defle
 ///
 /// # Panics
 ///
-/// Panics when hole mouths were lost. An inner wire that is a same-domain
-/// imprint seam ([`is_imprint_seam`]) is not a mouth: unifying it away fills
-/// nothing.
+/// Panics when hole mouths were lost. Mouths are counted per flat patch
+/// ([`hole_mouths`]), so unifying an imprint seam away fills nothing.
 pub fn assert_holes_preserved(what: &str, before: &Census, after: &Census) {
     assert!(
         after.holes >= before.holes,
@@ -866,11 +944,13 @@ pub fn assert_idempotent(what: &str, once: &Census, twice: &Census, v_once: f64,
         (v_once - v_twice).abs() / scale <= VOL_SLACK,
         "{what}: repeating the operation changed the volume from {v_once:.9} to {v_twice:.9}",
     );
+    // Hole mouths, not raw inner wires: `fuse(a, a)` may unify a flush-fuse
+    // imprint seam (#2143), which changes the wires and fills nothing.
     assert!(
-        once.inner_wires == twice.inner_wires,
+        once.holes == twice.holes,
         "{what}: repeating the operation changed the hole count from {} to {}",
-        once.inner_wires,
-        twice.inner_wires,
+        once.holes,
+        twice.holes,
     );
 }
 

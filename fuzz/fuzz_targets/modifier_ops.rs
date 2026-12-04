@@ -110,8 +110,11 @@ enum Outcome {
     Declined,
     /// The base body is past [`TRIMMED_CURVED_LIMIT`].
     OverTrimmedCurvedLimit,
-    /// The modifier was called; its result, if any, went through the oracles.
+    /// The modifier was called and refused, or returned nothing to judge.
     Modified,
+    /// The modifier returned a solid and it went through the oracle battery,
+    /// past the hole check at least.
+    Judged,
 }
 
 fn run_case(case: &Case) -> Outcome {
@@ -147,14 +150,17 @@ fn run_case(case: &Case) -> Outcome {
         inv::assert_exact_volume("base body", expected, v_before.volume);
     }
 
-    apply(
+    if apply(
         &mut topo,
         body.solid,
         &case.modifier,
         &before,
         v_before.volume,
-    );
-    Outcome::Modified
+    ) {
+        Outcome::Judged
+    } else {
+        Outcome::Modified
+    }
 }
 
 /// Whether `face` is a sphere or torus face cut by a boolean: it carries a
@@ -222,7 +228,7 @@ fn apply(
     modifier: &Modifier,
     before: &inv::Census,
     v_before: f64,
-) {
+) -> bool {
     match modifier {
         Modifier::Fillet {
             pick,
@@ -230,15 +236,15 @@ fn apply(
             radius,
         } => {
             let Ok(edges) = explorer::solid_edges(topo, body) else {
-                return;
+                return false;
             };
             let sel = shapegen::pick_subset(&edges, *pick, *stride, 4);
             if sel.is_empty() {
-                return;
+                return false;
             }
             let r1 = small(*radius);
             let Ok(result) = fillet_v2(topo, body, &sel, r1) else {
-                return; // RadiusTooLarge, UnsupportedVertexBlend, ... — all passes
+                return false; // RadiusTooLarge, UnsupportedVertexBlend, ... — all passes
             };
             // I8 — a blend that did only some of the edges must be an error,
             // not an Ok carrying a silent subset (#44).
@@ -269,7 +275,7 @@ fn apply(
                     b.volume,
                 );
             }
-            finish(topo, "fillet", result.solid, before, v_before, Growth::Any);
+            finish(topo, "fillet", result.solid, before, v_before, Growth::Any)
         }
 
         Modifier::Chamfer {
@@ -279,14 +285,14 @@ fn apply(
             d2,
         } => {
             let Ok(edges) = explorer::solid_edges(topo, body) else {
-                return;
+                return false;
             };
             let sel = shapegen::pick_subset(&edges, *pick, *stride, 4);
             if sel.is_empty() {
-                return;
+                return false;
             }
             let Ok(result) = chamfer_v2(topo, body, &sel, small(*d1), small(*d2)) else {
-                return;
+                return false;
             };
             inv::assert_complete(
                 "chamfer",
@@ -294,7 +300,7 @@ fn apply(
                 result.succeeded.len() + result.skipped.len(),
                 result.is_partial,
             );
-            finish(topo, "chamfer", result.solid, before, v_before, Growth::Any);
+            finish(topo, "chamfer", result.solid, before, v_before, Growth::Any)
         }
 
         Modifier::Shell {
@@ -304,7 +310,7 @@ fn apply(
             open_count,
         } => {
             let Ok(faces) = explorer::solid_faces(topo, body) else {
-                return;
+                return false;
             };
             // Half the cases hollow a closed body; half open one or two faces.
             let open_faces = if open_count % 2 == 0 {
@@ -313,12 +319,12 @@ fn apply(
                 shapegen::pick_subset(&faces, *open, *stride, 2)
             };
             let Ok(result) = shell(topo, body, small(*thickness), &open_faces) else {
-                return; // Unsupported is the documented refusal here
+                return false; // Unsupported is the documented refusal here
             };
             // Hollowing must carry every inner wire onto BOTH skins, so the
             // count can only rise. #48 returned a body with the bores gone and
             // the shell open, and passed every check it was given.
-            finish(topo, "shell", result, before, v_before, Growth::Shrinks);
+            finish(topo, "shell", result, before, v_before, Growth::Shrinks)
         }
 
         Modifier::Draft {
@@ -328,22 +334,22 @@ fn apply(
             angle,
         } => {
             let Ok(faces) = explorer::solid_faces(topo, body) else {
-                return;
+                return false;
             };
             let sel = shapegen::pick_subset(&faces, *pick, *stride, 3);
             if sel.is_empty() {
-                return;
+                return false;
             }
             let Ok(center) = shapegen::body_center(topo, body) else {
-                return;
+                return false;
             };
             let dir = shapegen::axis_dir(*pull);
             // 1..=12 degrees: a real taper, well short of collapsing a wall.
             let radians = f64::from(1 + u32::from(angle % 12)).to_radians();
             let Ok(result) = draft(topo, body, &sel, dir, center, radians) else {
-                return;
+                return false;
             };
-            finish(topo, "draft", result, before, v_before, Growth::Any);
+            finish(topo, "draft", result, before, v_before, Growth::Any)
         }
     }
 }
@@ -357,7 +363,8 @@ enum Growth {
     Shrinks,
 }
 
-/// The oracle battery every modifier result goes through.
+/// The oracle battery every modifier result goes through. Returns whether the
+/// result was judged, past the hole check at least.
 fn finish(
     topo: &Topology,
     what: &str,
@@ -365,9 +372,9 @@ fn finish(
     before: &inv::Census,
     v_before: f64,
     growth: Growth,
-) {
+) -> bool {
     let Ok(after) = inv::census(topo, result) else {
-        return;
+        return false;
     };
 
     // I1/I2 — draft (#41), chamfer (#43) and shell (#48) each returned an open
@@ -378,7 +385,7 @@ fn finish(
     inv::assert_holes_preserved(what, before, &after);
 
     if after.faces > FACE_LIMIT * 4 {
-        return;
+        return true;
     }
 
     if let Ok(aabb) = remus_operations::measure::solid_bounding_box(topo, result) {
@@ -393,7 +400,7 @@ fn finish(
     inv::assert_scale_invariant(what, topo, result, 1000.0);
 
     let Some(m) = inv::measure(topo, result) else {
-        return;
+        return true;
     };
 
     // I4 — a modifier may not invent material out of nothing.
@@ -410,6 +417,7 @@ fn finish(
 
     // I5 — the two volume integrators must agree about whatever it built.
     inv::assert_measurements_agree(what, topo, result, m.volume);
+    true
 }
 
 #[cfg(test)]
@@ -466,6 +474,8 @@ mod tests {
     /// two into one disk, and the hole oracle read that as a filled bore. The
     /// kernel side (closed-form removed volume, full disk area, probes) is
     /// pinned in `crates/operations/tests/regress_fillet_frustum_boss_inner_wire.rs`.
+    /// `Judged` proves the fillet returned a solid and it reached the hole
+    /// check: a refusal would also leave `run_case` quiet.
     #[test]
     fn fillet_unifying_a_flush_fuse_imprint_is_not_a_dropped_hole() {
         let case = decode(include_bytes!(
@@ -476,33 +486,154 @@ mod tests {
         let body = case.body.build(&mut topo).ok().unwrap();
         let census = inv::census(&topo, body.solid).unwrap();
         assert_eq!((census.inner_wires, census.holes), (1, 0), "{census:?}");
-        assert_eq!(run_case(&case), Outcome::Modified);
+        assert_eq!(run_case(&case), Outcome::Judged);
     }
 
-    /// The imprint exemption must not excuse a real bore: a box drilled
-    /// through counts both mouths, and a result without them still fails.
+    /// `boolean_tree`'s `fuse(a, a)` idempotence check compares the same hole
+    /// count. A self-fuse that unifies the seed's annulus and flush end face
+    /// into one disk, modelled here by `unify_faces` on a copy, is the same
+    /// body, so it must pass both the hole and the idempotence checks.
+    #[test]
+    fn unifying_a_flush_fuse_imprint_is_idempotent() {
+        let case = decode(include_bytes!(
+            "../corpus/modifier_ops/fillet-after-box-fused-flush-on-frustum-base"
+        ));
+        let mut topo = Topology::new();
+        let body = case.body.build(&mut topo).ok().unwrap();
+        let once = inv::census(&topo, body.solid).unwrap();
+        let v_once = inv::measure(&topo, body.solid).unwrap().volume;
+
+        let mut merged = topo.clone();
+        remus_operations::heal::unify_faces(&mut merged, body.solid).unwrap();
+        let twice = inv::census(&merged, body.solid).unwrap();
+        assert_eq!((twice.inner_wires, twice.holes), (0, 0), "{twice:?}");
+        let v_twice = inv::measure(&merged, body.solid).unwrap().volume;
+
+        inv::assert_holes_preserved("fuse(a, a)", &once, &twice);
+        inv::assert_idempotent("fuse(a, a)", &once, &twice, v_once, v_twice);
+    }
+
+    fn placed_box(topo: &mut Topology, at: [f64; 3], size: [f64; 3]) -> SolidId {
+        use remus_math::mat::Mat4;
+        use remus_operations::primitives::make_box;
+        use remus_operations::transform::transform_solid;
+        let solid = make_box(topo, size[0], size[1], size[2]).unwrap();
+        transform_solid(topo, solid, &Mat4::translation(at[0], at[1], at[2])).unwrap();
+        solid
+    }
+
+    fn cut(topo: &mut Topology, a: SolidId, b: SolidId) -> SolidId {
+        use remus_operations::boolean::{BooleanOp, boolean};
+        boolean(topo, BooleanOp::Cut, a, b).unwrap()
+    }
+
+    /// Losing every mouth of `holed` against the unholed `filled` must fail.
+    fn assert_fill_is_caught(holed: &inv::Census, filled: &inv::Census) {
+        let caught = std::panic::catch_unwind(|| {
+            inv::assert_holes_preserved("fill", holed, filled);
+        });
+        assert!(caught.is_err(), "a filled hole must fail the oracle");
+    }
+
+    /// A box drilled through counts both mouths, and a result without them
+    /// still fails.
     #[test]
     fn a_drilled_bore_still_counts_both_mouths() {
         use remus_math::mat::Mat4;
-        use remus_operations::boolean::{BooleanOp, boolean};
-        use remus_operations::primitives::{make_box, make_cylinder};
+        use remus_operations::primitives::make_cylinder;
         use remus_operations::transform::transform_solid;
 
         let mut topo = Topology::new();
-        let stock = make_box(&mut topo, 4.0, 4.0, 2.0).unwrap();
+        let stock = placed_box(&mut topo, [0.0; 3], [4.0, 4.0, 2.0]);
         let tool = make_cylinder(&mut topo, 1.0, 4.0).unwrap();
         transform_solid(&mut topo, tool, &Mat4::translation(2.0, 2.0, -1.0)).unwrap();
-        let bored = boolean(&mut topo, BooleanOp::Cut, stock, tool).unwrap();
+        let bored = cut(&mut topo, stock, tool);
         let bored = inv::census(&topo, bored).unwrap();
         assert_eq!((bored.inner_wires, bored.holes), (2, 2), "{bored:?}");
 
-        let plain = make_box(&mut topo, 4.0, 4.0, 2.0).unwrap();
+        let plain = placed_box(&mut topo, [0.0; 3], [4.0, 4.0, 2.0]);
         let plain = inv::census(&topo, plain).unwrap();
         assert_eq!(plain.holes, 0);
-        let filled = std::panic::catch_unwind(|| {
-            inv::assert_holes_preserved("fill", &bored, &plain);
-        });
-        assert!(filled.is_err(), "a filled bore must still fail the oracle");
+        assert_fill_is_caught(&bored, &plain);
+    }
+
+    /// A blind bore whose mouth lies inside a coplanar collar split into four
+    /// tiles. The plate's top keeps one inner wire along the collar's outside,
+    /// every edge of it bordering a same-facing tile, and the bore's rim runs
+    /// along the tiles' outer wires, so no face carries the mouth as an inner
+    /// wire. Counted per flat patch, the top is still an annulus.
+    #[test]
+    fn a_bore_inside_a_split_coplanar_collar_still_counts() {
+        use remus_math::mat::Mat4;
+        use remus_operations::boolean::{BooleanOp, boolean};
+        use remus_operations::primitives::make_cylinder;
+        use remus_operations::transform::transform_solid;
+
+        let tiled = |topo: &mut Topology| {
+            let plate = placed_box(topo, [0.0; 3], [6.0, 6.0, 1.0]);
+            let window = placed_box(topo, [2.0, 2.0, -1.0], [2.0, 2.0, 3.0]);
+            let mut body = cut(topo, plate, window);
+            for (x, y) in [(2.0, 2.0), (3.0, 2.0), (2.0, 3.0), (3.0, 3.0)] {
+                let tile = placed_box(topo, [x, y, 0.0], [1.0, 1.0, 1.0]);
+                body = boolean(topo, BooleanOp::Fuse, body, tile).unwrap();
+            }
+            body
+        };
+
+        let mut topo = Topology::new();
+        let solid = tiled(&mut topo);
+        let bore = make_cylinder(&mut topo, 0.75, 2.0).unwrap();
+        transform_solid(&mut topo, bore, &Mat4::translation(3.0, 3.0, 0.5)).unwrap();
+        let bored = cut(&mut topo, solid, bore);
+
+        // The premise: the tiles stay separate faces, so the only inner wires
+        // are the plate's top and bottom windows, and no face carries the
+        // bore's mouth as one.
+        let bored = inv::census(&topo, bored).unwrap();
+        assert_eq!(bored.inner_wires, 2, "plate top and bottom only: {bored:?}");
+        assert_eq!(bored.holes, 1, "{bored:?}");
+
+        let mut plain_topo = Topology::new();
+        let plain = tiled(&mut plain_topo);
+        let plain = inv::census(&plain_topo, plain).unwrap();
+        assert_eq!((plain.inner_wires, plain.holes), (2, 0), "{plain:?}");
+        assert_fill_is_caught(&bored, &plain);
+    }
+
+    /// A square pyramidal pocket 4e-5 deep under a 2-unit mouth: its walls'
+    /// outward normals are within 1e-9 of the top's, but they are not on its
+    /// plane, so the mouth is a hole.
+    #[test]
+    fn a_shallow_pyramid_pocket_is_a_hole() {
+        use remus_math::vec::Point3;
+        use remus_operations::primitives::make_convex_hull;
+
+        let depth = 4e-5;
+        let mut topo = Topology::new();
+        let plate = placed_box(&mut topo, [-1.0, -1.0, 0.0], [6.0, 6.0, 1.0]);
+        let tool = make_convex_hull(
+            &mut topo,
+            &[
+                Point3::new(2.0, 2.0, 1.0 - depth),
+                Point3::new(0.0, 0.0, 1.0 + depth),
+                Point3::new(4.0, 0.0, 1.0 + depth),
+                Point3::new(4.0, 4.0, 1.0 + depth),
+                Point3::new(0.0, 4.0, 1.0 + depth),
+            ],
+        )
+        .unwrap();
+        let pocketed = cut(&mut topo, plate, tool);
+        let pocketed = inv::census(&topo, pocketed).unwrap();
+        assert_eq!(pocketed.surfaces.get("plane"), Some(&10), "{pocketed:?}");
+        assert_eq!(
+            (pocketed.inner_wires, pocketed.holes),
+            (1, 1),
+            "{pocketed:?}"
+        );
+
+        let plain = placed_box(&mut topo, [-1.0, -1.0, 0.0], [6.0, 6.0, 1.0]);
+        let plain = inv::census(&topo, plain).unwrap();
+        assert_fill_is_caught(&pocketed, &plain);
     }
 
     /// The limit must not quietly retire the rest of the corpus: every other
