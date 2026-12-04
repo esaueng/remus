@@ -1474,3 +1474,91 @@ fn an_unequal_bevel_is_not_read_through_a_normalised_plane() {
         );
     }
 }
+
+/// A 1 × 10 × 200 box with R0.1 rounds on the two edges along `z` that
+/// bound its 1-wide face `y = 0`, carried `shift` along `x`. Returns the
+/// part and that face.
+fn narrow_face_rounds(shift: f64) -> (Topology, SolidId, FaceId) {
+    let mut topo = Topology::new();
+    let block = make_box(&mut topo, 1.0, 10.0, 200.0).unwrap();
+    let edges: Vec<EdgeId> = solid_edges(&topo, block)
+        .unwrap()
+        .into_iter()
+        .filter(|&edge| {
+            let (a, b) = (edge_point(&topo, edge, 0.0), edge_point(&topo, edge, 1.0));
+            a.y().abs() < 1e-9 && b.y().abs() < 1e-9 && (a.z() - b.z()).abs() > 100.0
+        })
+        .collect();
+    assert_eq!(edges.len(), 2, "the two long edges of the narrow face");
+    let solid = fillet_cascade(&mut topo, block, &edges, 0.1).unwrap().solid;
+    remus_operations::transform::transform_solid(
+        &mut topo,
+        solid,
+        &remus_math::mat::Mat4::translation(shift, 0.0, 0.0),
+    )
+    .unwrap();
+    let face = plane(&topo, solid, Vec3::new(0.0, -1.0, 0.0), 0.0);
+    (topo, solid, face)
+}
+
+/// Re-check 4 of #2159: assembly welds predicted sharp vertices within a
+/// radius that grows with placement (20 at `x = 2e7`). Two rounds 1 apart
+/// on a narrow face then had their sharp ends welded: two distinct sharp
+/// edges sharing both end vertices, which a check of the surviving
+/// vertices alone (200 apart) could not see. A weld now joins only
+/// predictions within the linear tolerance and their rounding; nearer than
+/// the weld radius but farther than that, assembly refuses. At the origin
+/// the four sharp corners are distinct.
+#[test]
+fn sharp_vertices_of_one_face_are_never_welded() {
+    let corners = |shift: f64| {
+        [
+            Point3::new(shift, 0.0, 0.0),
+            Point3::new(shift + 1.0, 0.0, 0.0),
+            Point3::new(shift, 0.0, 200.0),
+            Point3::new(shift + 1.0, 0.0, 200.0),
+        ]
+    };
+    for shift in [0.0, 2e7] {
+        let (topo, solid, face) = narrow_face_rounds(shift);
+        match recognize_blend_cluster(&topo, solid, face) {
+            Ok(cluster) => {
+                assert_eq!(cluster.members.len(), 2, "shift {shift}");
+                assert_eq!(
+                    cluster.sharp_vertices.len(),
+                    4,
+                    "shift {shift}: vertices welded"
+                );
+                for corner in corners(shift) {
+                    assert!(
+                        cluster
+                            .sharp_vertices
+                            .iter()
+                            .any(|vertex| (vertex.point - corner).length() <= 1e-6),
+                        "shift {shift}: no sharp vertex at {corner:?}"
+                    );
+                }
+                for edge in &cluster.sharp_edges {
+                    let [a, b] = edge.ends.expect("a line has two ends");
+                    assert_ne!(a, b, "shift {shift}");
+                }
+                let mut ends: Vec<[usize; 2]> = cluster
+                    .sharp_edges
+                    .iter()
+                    .map(|edge| {
+                        let [a, b] = edge.ends.unwrap();
+                        [a.min(b), a.max(b)]
+                    })
+                    .collect();
+                ends.compact_sort_unstable();
+                ends.dedup();
+                assert_eq!(
+                    ends.len(),
+                    2,
+                    "shift {shift}: two sharp edges share their ends"
+                );
+            }
+            Err(error) => assert!(shift > 0.0, "refused at the origin: {error:?}"),
+        }
+    }
+}

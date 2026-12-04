@@ -2106,32 +2106,46 @@ fn assemble(
     };
 
     let mut vertices: Vec<SharpVertex> = Vec::new();
-    let mut add_vertex = |point: Point3, on: &BTreeSet<FaceId>, corner: Option<usize>| -> usize {
-        let scale = sharp_weld(point);
-        let index = vertices
-            .iter()
-            .position(|vertex| (vertex.point - point).length() <= scale)
-            .unwrap_or_else(|| {
+    // A prediction joins an earlier one only when the two are one point to
+    // the linear tolerance and their rounding (`sharp_join`). Nearer than
+    // the weld radius but farther apart than that, they may be two
+    // vertices of the part (two rounds 1 apart, 2e7 out), so the
+    // prediction is refused (`None`) rather than welded.
+    let mut add_vertex =
+        |point: Point3, on: &BTreeSet<FaceId>, corner: Option<usize>| -> Option<usize> {
+            let weld = sharp_weld(point);
+            let nearest = vertices
+                .iter()
+                .enumerate()
+                .map(|(index, vertex)| (index, (vertex.point - point).length()))
+                .filter(|&(_, gap)| gap <= weld)
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            let index = if let Some((index, gap)) = nearest {
+                if gap > sharp_join(vertices[index].point, point) {
+                    return None;
+                }
+                index
+            } else {
                 vertices.push(SharpVertex {
                     point,
                     faces: Vec::new(),
                     corners: Vec::new(),
                 });
                 vertices.len() - 1
-            });
-        let vertex = &mut vertices[index];
-        for face in on {
-            if !vertex.faces.contains(face) {
-                vertex.faces.push(*face);
+            };
+            let vertex = &mut vertices[index];
+            for face in on {
+                if !vertex.faces.contains(face) {
+                    vertex.faces.push(*face);
+                }
             }
-        }
-        if let Some(corner) = corner
-            && !vertex.corners.contains(&corner)
-        {
-            vertex.corners.push(corner);
-        }
-        index
-    };
+            if let Some(corner) = corner
+                && !vertex.corners.contains(&corner)
+            {
+                vertex.corners.push(corner);
+            }
+            Some(index)
+        };
 
     let mut members = Vec::with_capacity(drafts.len());
     let mut sharp_edges = Vec::new();
@@ -2239,7 +2253,13 @@ fn assemble(
         let mut distinct: Vec<usize> = Vec::new();
         let mut distinct_points: Vec<Point3> = Vec::new();
         for (point, corner, on) in &ends {
-            let vertex = add_vertex(*point, on, *corner);
+            let vertex = add_vertex(*point, on, *corner).ok_or_else(|| {
+                no_sharp(
+                    crate::RefusalKind::Unproven,
+                    face,
+                    "two of its predicted sharp vertices are within the weld but not one point",
+                )
+            })?;
             if let Some(corner) = corner {
                 match corner_vertex.get(corner) {
                     Some(existing) if *existing != vertex => {
@@ -2340,11 +2360,11 @@ fn assemble(
         }
         members.push((index, MemberSharp::Vertex(vertex)));
     }
-    // The weld above merges predicted points within `sharp_weld` of each
-    // other, a radius set by where the part lies, not by its features. It
-    // may only ever join predictions of one vertex: distinct sharp vertices
-    // closer than four weld radii could have taken a point of the other,
-    // so such a prediction is refused rather than trusted.
+    // Predictions were joined only within `sharp_join`; the weld radius
+    // (`sharp_weld`, set by where the part lies) chose which to compare.
+    // Distinct sharp vertices closer than four weld radii could each have
+    // been compared with a prediction of the other, so such a prediction
+    // is refused rather than trusted.
     for (index, vertex) in vertices.iter().enumerate() {
         for other in &vertices[index + 1..] {
             let weld = sharp_weld(vertex.point).max(sharp_weld(other.point));
@@ -2473,11 +2493,21 @@ fn assemble(
 
 /// Radius within which assembly welds predicted sharp-vertex positions:
 /// `1e-6` of the point's distance from the origin (at least a unit). It
-/// grows with placement (a follow-up of #2159 to set it by the features);
-/// assembly refuses any prediction whose distinct vertices lie within four
-/// of it, so it can never merge two vertices.
+/// grows with placement (a follow-up of #2159 to set it by the features).
+/// It only decides which predictions are compared: two are joined only
+/// within [`sharp_join`], and refused between that and the weld; distinct
+/// vertices within four weld radii of each other are refused too.
 fn sharp_weld(point: Point3) -> f64 {
     1e-6 * (point - Point3::new(0.0, 0.0, 0.0)).length().max(1.0)
+}
+
+/// Distance within which two predictions of a sharp vertex are one point:
+/// the linear tolerance, plus 64 roundings of their larger coordinate
+/// (each is a closed-form meeting of exact sections and carriers, rounded
+/// where it lies). Set by the part's tolerance, never by the weld.
+fn sharp_join(a: Point3, b: Point3) -> f64 {
+    remus_math::tolerance::Tolerance::new().linear
+        + CHAMFER_ROUNDING * f64::EPSILON * reference_scale(a).max(reference_scale(b))
 }
 
 /// The sharp edge of a chamfer stripe as recognition certified it:

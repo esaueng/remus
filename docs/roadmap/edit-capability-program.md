@@ -3135,12 +3135,43 @@ refusal for each of the 6,000 cases as before them: wrong 0, no
 baseline-passing case lost, and a baseline regenerated from the run is
 byte-identical to the committed one.
 
+A fourth scoped re-check found two more. Each is now a test that fails
+on the version it was found on:
+
+- **A normalised plane through the origin lost its rounding.** The
+  recorded size of a non-unit plane's rounding was its offset `|d|`, and
+  `d = 0` records none. The plane `(1, 3, 0)·p = 0` holds the anchor
+  `(3·2⁴⁰, −2⁴⁰, 0)` exactly, but normalising moves the local point by
+  `2⁻¹⁴`, while the bound stayed at 64 roundings of a unit. Setbacks 3
+  and `3 − 2⁻¹⁴` would read as one. Each local frame of a non-unit plane
+  now adds its anchor's coordinates to the recorded size, so the bound
+  scales with the anchor whatever the offset.
+- **The weld merged vertices before the guard saw them.** Assembly joined
+  predicted sharp vertices within the weld radius as it added them, and
+  the guard compared only the survivors. A 1 × 10 × 200 box with R0.1
+  rounds on the two long edges bounding its 1-wide face, carried to
+  `x = 2e7`, has a weld radius near 20. The ends 1 apart merged, the
+  survivors were 200 apart, and the cluster came back with 2 sharp
+  vertices instead of 4. This also happens on main (`83f47a4`), where no
+  guard exists. Assembly now joins two predictions only within the linear
+  tolerance plus 64 roundings of their coordinates. Nearer than the weld
+  but farther apart than that, it refuses as unproven. The weld only
+  chooses which predictions to compare. The refusals that remain far from
+  the origin are #2164.
+
+With these fixes the generator again gives the same verdict, reason and
+refusal for each of the 6,000 cases: wrong 0, no baseline-passing case
+lost, and a regenerated baseline byte-identical to the committed one.
+
 ### Follow-ups
 
-- **Sharp-vertex weld set by placement.** Assembly welds predicted sharp
-  vertices within `1e-6` of their distance from the origin. A 1 mm
-  chamfer on a box edge carried `2e7` out is refused, where a weld set by
-  the features' size and rounding would read it.
+- **Sharp-vertex weld set by placement (#2164).** Assembly compares
+  predicted sharp vertices within `1e-6` of their distance from the
+  origin. Since the fourth re-check it never merges two that are farther
+  apart than their rounding, but it refuses them. A 1 mm chamfer on a box
+  edge carried `2e7` out, and the narrow face above at `x = 2e7`, are
+  refused where a weld set by the features' size and rounding would read
+  them.
 
 - **`undecided: surface`, the oracle's spline limit (191 cases on the
   branch).** Each case was replayed with the oracle printing why its

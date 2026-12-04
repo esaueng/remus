@@ -21,13 +21,20 @@ const PARALLEL: f64 = 1e-12;
 /// Elementary carrier of a support face, orientation ignored.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Carrier {
-    /// Points with `normal · p = d`, `normal` unit. `scale` is zero when
-    /// the stored plane was already unit (read exactly); otherwise the
-    /// normalisation rounded the normal and the offset relative to the
-    /// numbers they cancel, and `scale` is the largest of those numbers (the
-    /// stored offset, then each local frame's anchor), so
-    /// [`Carrier::magnitude`] carries that rounding.
-    Plane { normal: Vec3, d: f64, scale: f64 },
+    /// Points with `normal · p = d`, `normal` unit. `rounded` when the
+    /// stored normal was not unit: normalising rounded the normal and the
+    /// offset (each by about `f64::EPSILON` relative), which misplaces a
+    /// point by that much of its own coordinates and of the offset. `scale`
+    /// is then the largest of those numbers (the stored offset, then each
+    /// local frame's anchor coordinates, whether or not the offset is zero),
+    /// so [`Carrier::magnitude`] carries that rounding; zero when the stored
+    /// plane was already unit (read exactly).
+    Plane {
+        normal: Vec3,
+        d: f64,
+        rounded: bool,
+        scale: f64,
+    },
     /// Points at `radius` from the line through `origin` along unit `axis`.
     Cylinder {
         origin: Point3,
@@ -55,6 +62,7 @@ impl Carrier {
                     Self::Plane {
                         normal: *normal * (1.0 / length),
                         d,
+                        rounded: !exact,
                         scale: if exact { 0.0 } else { d.abs() },
                     }
                 })
@@ -103,7 +111,12 @@ impl Carrier {
     /// reduction multiplies by the anchor's coordinates.
     pub(super) fn local(self, anchor: Point3) -> Self {
         match self {
-            Self::Plane { normal, d, scale } => {
+            Self::Plane {
+                normal,
+                d,
+                rounded,
+                scale,
+            } => {
                 let (mut sum, mut error) = (d, 0.0);
                 for (n, a) in [
                     (normal.x(), anchor.x()),
@@ -119,7 +132,10 @@ impl Carrier {
                 Self::Plane {
                     normal,
                     d: sum + error,
-                    scale: if scale > 0.0 { scale + reach } else { 0.0 },
+                    rounded,
+                    // The rounded normal misplaces the anchor by its own
+                    // coordinates' rounding, even through a zero offset.
+                    scale: if rounded { scale + reach } else { 0.0 },
                 }
             }
             Self::Cylinder {
@@ -928,6 +944,7 @@ mod tests {
         let local = Carrier::Plane {
             normal,
             d,
+            rounded: false,
             scale: 0.0,
         }
         .local(point);
@@ -1060,5 +1077,34 @@ mod tests {
         let local = Carrier::of(&unit).unwrap().local(point);
         assert!(local.magnitude() <= 0.0, "{}", local.magnitude());
         assert!(super::super::setback_tolerance(3.0, LOCAL, local.magnitude()).is_some());
+    }
+    /// Re-check 4 of #2159: a plane through the origin stored with a
+    /// non-unit normal, `(1, 3, 0)·p = 0`, holds `(3·2⁴⁰, −2⁴⁰, 0)` exactly,
+    /// but its normalised normal misplaces that point by about `2⁻¹⁴`
+    /// (6.1e-5), the whole difference of setbacks 3 and `3 − 2⁻¹⁴`. Its
+    /// offset is zero, so a rounding scaled by the offset alone stayed zero
+    /// and certified the setback; scaled by the anchor's coordinates, no
+    /// setback is certified there.
+    #[test]
+    fn a_normalised_plane_through_the_origin_keeps_its_rounding() {
+        let stored = FaceSurface::Plane {
+            normal: Vec3::new(1.0, 3.0, 0.0),
+            d: 0.0,
+        };
+        let far = 2f64.powi(40);
+        let anchor = Point3::new(3.0 * far, -far, 0.0);
+        let local = Carrier::of(&stored).unwrap().local(anchor);
+        // The exact plane holds the anchor; the normalised one misses it.
+        let miss = local.distance(LOCAL);
+        assert!(
+            miss > 1e-5,
+            "the normalised plane misses the anchor by {miss}"
+        );
+        assert!(local.magnitude() >= far, "{}", local.magnitude());
+        assert!(
+            super::super::setback_tolerance(3.0, LOCAL, local.magnitude())
+                .is_none_or(|tolerance| miss <= tolerance),
+            "a setback certified against a plane {miss} off"
+        );
     }
 }
