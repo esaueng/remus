@@ -2506,6 +2506,8 @@ fn replace_partial_wall(
     // A side plane the wall leaves may be a blend that a re-solved part
     // keeps; that is not a proof of no result, so the ladder may try.
     let refusal = blend_support::unproven_when_blend_support(topo, solid, refusal);
+    // So may a block corner one of whose planes is a blend.
+    let refusal = blend_support::unproven_when_corner_blend(topo, solid, face, refusal);
     let mut ladder = crate::verify_after::Ladder::after(refusal)?;
     let seed = new_radius.to_bits() ^ (face.index() as u64);
     let _span = crate::performance::span("resize_cylinder.partial_wall.rebuild_rung");

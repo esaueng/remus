@@ -528,6 +528,7 @@ fn corner_event(
     }
     Some((
         kind,
+        // Every reason starts with `crate::error::WALL_CORNER_REASON`.
         if start < -margin {
             "a block corner hidden in a cylinder wall would cross it: the edit needs an edge the source does not have"
         } else if start <= margin {

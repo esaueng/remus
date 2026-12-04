@@ -3,11 +3,16 @@
 //!
 //! Each part is a block on `z = 0` fused with a vertical boss near one of its
 //! corners, built as the direct-edit generator (`tools/edit-qualify`) builds
-//! it: box and cylinder, fused and unified. The certificate refuses these
-//! resizes because a wall vertex slides along an edge running inward (the boss
-//! top's boundary on a block face). The fallback rebuilds the wall without the
-//! certificate and keeps the result only when a boolean construction of the
-//! same resize agrees with it exactly.
+//! it: box and cylinder, fused and unified. The certificate refused the
+//! generator's resizes here because a wall vertex slides along an edge
+//! running inward (the boss top's boundary on a block face); it now proves
+//! them (the edge only shortens or lengthens while its ends keep their
+//! order), and they are kept as twin comparisons of the certified path. The
+//! fallback is reached by a block whose vertical edge beside the boss is
+//! rounded R10: the band's arc edges are bounded by their whole circles,
+//! which meet the sweep though the band does not. The fallback rebuilds the
+//! wall without the certificate and keeps the result only when a boolean
+//! construction of the same resize agrees with it exactly.
 //!
 //! The oracle for a built case is the part built from scratch at the new
 //! radius (the generator's twin): same face census, volume to `1e-9`, every
@@ -21,7 +26,8 @@
 //! construction, `push_pull/wall_boolean.rs`) builds it; the journaled
 //! resize, which has no such rung, keeps the refusal.
 //!
-//! The cases are shrunk generator findings (seeds 2, 8, 11, 27, 57 and 470).
+//! The cases are shrunk generator findings (seeds 2, 8, 11, 27, 57 and 470)
+//! and the R10-rounded block.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -100,6 +106,38 @@ const SEED_57: Part = Part {
     block: [16.5, -38.0, 61.5, 19.0, 22.0],
     boss: [65.75, -30.75, 7.25, 44.0],
 };
+
+/// A block `[0, 60] × [0, 40] × [0, 20]` whose vertical edge at `(60, 0)` is
+/// rounded R10, and an r4 boss of height 15 about `(45, −2)` across its
+/// `y_min` face, 5.39 from the band's nearest line. The certificate bounds
+/// the band's arc edges by their whole circles, which reach the sweep, so it
+/// refuses `unproven`; the band itself is clear of it.
+const ROUNDED_CORNER: Part = Part {
+    block: [0.0, 0.0, 60.0, 40.0, 20.0],
+    boss: [45.0, -2.0, 4.0, 15.0],
+};
+
+/// [`ROUNDED_CORNER`] with its boss at `radius`.
+fn rounded_corner(topo: &mut Topology, radius: f64) -> SolidId {
+    let solid = ROUNDED_CORNER.with_radius(topo, radius);
+    let edges: Vec<_> = solid_edges(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&edge| {
+            let data = topo.edge(edge).unwrap();
+            let (a, b) = (
+                topo.vertex(data.start()).unwrap().point(),
+                topo.vertex(data.end()).unwrap().point(),
+            );
+            matches!(data.curve(), EdgeCurve::Line)
+                && [a, b]
+                    .iter()
+                    .all(|p| (p.x() - 60.0).abs() < 1e-9 && p.y().abs() < 1e-9)
+        })
+        .collect();
+    assert_eq!(edges.len(), 1);
+    fillet_cascade(topo, solid, &edges, 10.0).unwrap().solid
+}
 
 fn wall(topo: &Topology, solid: SolidId, radius: f64) -> FaceId {
     solid_faces(topo, solid)
@@ -252,26 +290,56 @@ fn clearance_refusal(topo: &Topology, solid: SolidId, face: FaceId, radius: f64)
     error.to_string()
 }
 
+/// The certificate passes resizing `face` to `radius`, read on a copy.
+fn assert_certified(topo: &Topology, solid: SolidId, face: FaceId, radius: f64) {
+    let mut copy = topo.clone();
+    let FaceSurface::Cylinder(cylinder) = copy.face(face).unwrap().surface().clone() else {
+        unreachable!()
+    };
+    let replacement = remus_math::surfaces::CylindricalSurface::with_ref_dir(
+        cylinder.origin(),
+        cylinder.axis(),
+        radius,
+        cylinder.x_axis(),
+    )
+    .unwrap();
+    if let Err(error) = remus_offset::replace_surface_with_entity_map(
+        &mut copy,
+        solid,
+        face,
+        FaceSurface::Cylinder(replacement),
+    ) {
+        panic!("the clearance certificate refuses: {error}");
+    }
+}
+
+/// Resize the boss of `source_body` to `radius` and compare it with
+/// `twin_body`. With `refusal`, the certificate must refuse with it (the
+/// fallback builds); without, the certificate must pass.
 fn resize_and_compare(
     part: Part,
     source_body: impl Fn(&mut Topology) -> SolidId,
     twin_body: impl Fn(&mut Topology) -> SolidId,
     radius: f64,
+    refusal: Option<&str>,
 ) {
     let mut topo = Topology::new();
     let solid = source_body(&mut topo);
     let face = wall(&topo, solid, part.boss[2]);
-    let refusal = clearance_refusal(&topo, solid, face, radius);
-    assert!(
-        refusal.contains("partial-wall vertex does not slide along an outward edge"),
-        "{refusal}"
-    );
+    if let Some(expected) = refusal {
+        let refused = clearance_refusal(&topo, solid, face, radius);
+        assert!(refused.contains(expected), "{refused}");
+    } else {
+        assert_certified(&topo, solid, face, radius);
+    }
     let edited = resize_cylindrical_face(&mut topo, solid, face, radius).unwrap();
     let mut twin_topo = Topology::new();
     let twin = twin_body(&mut twin_topo);
     assert_matches_twin(&topo, edited, &twin_topo, twin);
 }
 
+/// The certificate proves seed 2 (its boss top's edges shorten toward the
+/// block corner as the boss shrinks).
 #[test]
 fn shrinking_a_boss_past_its_inward_top_edges_builds_the_fresh_part() {
     for radius in [9.5, 10.75] {
@@ -280,6 +348,7 @@ fn shrinking_a_boss_past_its_inward_top_edges_builds_the_fresh_part() {
             |t| SEED_2.build(t),
             |t| SEED_2.with_radius(t, radius),
             radius,
+            None,
         );
     }
     let mut topo = Topology::new();
@@ -296,6 +365,7 @@ fn growing_a_boss_past_its_inward_top_edges_builds_the_fresh_part() {
         |t| SEED_2.build(t),
         |t| SEED_2.with_radius(t, 11.75),
         11.75,
+        None,
     );
     let mut topo = Topology::new();
     let solid = SEED_2.build(&mut topo);
@@ -335,6 +405,7 @@ fn a_boss_beside_a_moved_face_shrinks_to_the_fresh_part() {
         |t| moved(t, 16.25),
         |t| folded.with_radius(t, 9.75),
         9.75,
+        None,
     );
 }
 
@@ -365,7 +436,27 @@ fn a_boss_on_a_rounded_block_shrinks_to_the_fresh_part() {
         assert_eq!(edges.len(), 1);
         fillet_cascade(topo, solid, &edges, 1.0).unwrap().solid
     };
-    resize_and_compare(part, |t| rounded(t, 4.25), |t| rounded(t, 3.5), 3.5);
+    resize_and_compare(part, |t| rounded(t, 4.25), |t| rounded(t, 3.5), 3.5, None);
+}
+
+/// The R10-rounded block: the certificate refuses, and the fallback builds
+/// the part built fresh at the new radius, shrunk and grown.
+#[test]
+fn a_boss_beside_a_large_round_builds_the_fresh_part_by_the_fallback() {
+    for radius in [3.5, 4.75] {
+        resize_and_compare(
+            ROUNDED_CORNER,
+            |t| rounded_corner(t, 4.0),
+            |t| rounded_corner(t, radius),
+            radius,
+            Some("partial-wall sweep may contact a source edge"),
+        );
+        let mut topo = Topology::new();
+        let solid = rounded_corner(&mut topo, 4.0);
+        let face = wall(&topo, solid, 4.0);
+        let edited = resize_cylindrical_face(&mut topo, solid, face, radius).unwrap();
+        assert_wall_material(&topo, edited, ROUNDED_CORNER, radius, -1.0);
+    }
 }
 
 /// The journaled resize takes the same fallback and records the rebuild's
@@ -373,14 +464,18 @@ fn a_boss_on_a_rounded_block_shrinks_to_the_fresh_part() {
 #[test]
 fn the_journaled_resize_builds_the_same_part() {
     let mut topo = Topology::new();
-    let solid = SEED_2.build(&mut topo);
-    let face = wall(&topo, solid, 11.25);
+    let solid = rounded_corner(&mut topo, 4.0);
+    let face = wall(&topo, solid, 4.0);
+    assert!(
+        clearance_refusal(&topo, solid, face, 4.75)
+            .contains("partial-wall sweep may contact a source edge")
+    );
     let journaled = remus_operations::journal_ops::resize_cylindrical_face_journaled(
-        &mut topo, solid, face, 9.5,
+        &mut topo, solid, face, 4.75,
     )
     .unwrap();
     let mut twin_topo = Topology::new();
-    let twin = SEED_2.with_radius(&mut twin_topo, 9.5);
+    let twin = rounded_corner(&mut twin_topo, 4.75);
     assert_matches_twin(&topo, journaled.solid, &twin_topo, twin);
     assert_eq!(
         solid_entity_counts(&topo, journaled.solid).unwrap(),
@@ -396,9 +491,20 @@ fn assert_refuses_unchanged(
     radius: f64,
     resize: impl FnOnce(&mut Topology, SolidId, FaceId) -> Result<SolidId, OperationsError>,
 ) {
+    assert_refuses_unchanged_on(|t| part.build(t), part.boss[2], radius, resize);
+}
+
+/// [`assert_refuses_unchanged`] on the body `build` makes, whose boss has
+/// radius `old`.
+fn assert_refuses_unchanged_on(
+    build: impl Fn(&mut Topology) -> SolidId,
+    old: f64,
+    radius: f64,
+    resize: impl FnOnce(&mut Topology, SolidId, FaceId) -> Result<SolidId, OperationsError>,
+) {
     let mut topo = Topology::new();
-    let solid = part.build(&mut topo);
-    let face = wall(&topo, solid, part.boss[2]);
+    let solid = build(&mut topo);
+    let face = wall(&topo, solid, old);
     let expected = clearance_refusal(&topo, solid, face, radius);
     let (counts, volume) = (
         solid_entity_counts(&topo, solid).unwrap(),
@@ -574,14 +680,17 @@ fn a_preview_frame_skips_the_fallback() {
     }
     set_display_only_blends(true);
     let reset = Reset;
-    assert_refuses_unchanged(SEED_2, 9.5, |topo, solid, face| {
-        resize_cylindrical_face(topo, solid, face, 9.5)
-    });
+    assert_refuses_unchanged_on(
+        |t| rounded_corner(t, 4.0),
+        4.0,
+        4.75,
+        |topo, solid, face| resize_cylindrical_face(topo, solid, face, 4.75),
+    );
     drop(reset);
     let mut topo = Topology::new();
-    let solid = SEED_2.build(&mut topo);
-    let face = wall(&topo, solid, 11.25);
-    assert!(resize_cylindrical_face(&mut topo, solid, face, 9.5).is_ok());
+    let solid = rounded_corner(&mut topo, 4.0);
+    let face = wall(&topo, solid, 4.0);
+    assert!(resize_cylindrical_face(&mut topo, solid, face, 4.75).is_ok());
 }
 
 /// The deferred entry point returns the certificate's refusal with the
@@ -589,13 +698,13 @@ fn a_preview_frame_skips_the_fallback() {
 #[test]
 fn the_offset_layer_defers_only_unproven_clearance() {
     let mut topo = Topology::new();
-    let solid = SEED_2.build(&mut topo);
-    let face = wall(&topo, solid, 11.25);
-    let expected = clearance_refusal(&topo, solid, face, 9.5);
+    let solid = rounded_corner(&mut topo, 4.0);
+    let face = wall(&topo, solid, 4.0);
+    let expected = clearance_refusal(&topo, solid, face, 4.75);
     let FaceSurface::Cylinder(cylinder) = topo.face(face).unwrap().surface().clone() else {
         unreachable!()
     };
-    let at = |radius| {
+    let at = |cylinder: &remus_math::surfaces::CylindricalSurface, radius| {
         FaceSurface::Cylinder(
             remus_math::surfaces::CylindricalSurface::with_ref_dir(
                 cylinder.origin(),
@@ -606,17 +715,26 @@ fn the_offset_layer_defers_only_unproven_clearance() {
             .unwrap(),
         )
     };
-    let deferred =
-        remus_offset::replace_surface_deferring_clearance(&mut topo, solid, face, at(9.5)).unwrap();
+    let deferred = remus_offset::replace_surface_deferring_clearance(
+        &mut topo,
+        solid,
+        face,
+        at(&cylinder, 4.75),
+    )
+    .unwrap();
     assert_eq!(
         deferred.unverified.as_ref().map(ToString::to_string),
         Some(expected)
     );
 
-    // Shrunk below the planes its sides slide on, the wall no longer cuts
-    // them: the certificate's `limit` is returned as is, with nothing built.
+    // Shrunk below the plane its sides slide on (2 from the axis), the wall
+    // no longer cuts it: the certificate's `limit` is returned as is, with
+    // nothing built.
+    let mut topo = Topology::new();
+    let solid = rounded_corner(&mut topo, 4.0);
+    let face = wall(&topo, solid, 4.0);
     let before = solid_entity_counts(&topo, solid).unwrap();
-    let narrow = at(5.0);
+    let narrow = at(&cylinder, 1.5);
     let error = remus_offset::replace_surface_deferring_clearance(&mut topo, solid, face, narrow)
         .expect_err("refused");
     assert_eq!(

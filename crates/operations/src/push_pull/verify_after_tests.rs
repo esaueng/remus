@@ -3,17 +3,16 @@
 //! source unchanged, the refusal unchanged. A test-only hook forces the
 //! decline at each rung's last decline point, after every check and before
 //! anything is written to the live arena (the plain route's boolean rung
-//! included): on the plain and journaled routes
-//! of the generator's seed-2 part, and on the blend-group route of a rounded
-//! corner boss, whose certificate a second hook reads as refusing (review of
-//! #2053).
+//! included): on the plain and journaled routes of the generator's seed-2
+//! part, and on the blend-group route of a rounded corner boss. The
+//! certificate proves both, so a second hook reads it as refusing (review of
+//! #2053), and a third skips a witness the boolean engine cannot build.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::cell::Cell;
 
 use remus_math::mat::Mat4;
-use remus_math::surfaces::CylindricalSurface;
 use remus_topology::Topology;
 use remus_topology::explorer::{solid_edges, solid_entity_counts, solid_faces, solid_vertices};
 use remus_topology::face::{FaceId, FaceSurface};
@@ -26,6 +25,7 @@ thread_local! {
     static FORCE: Cell<bool> = const { Cell::new(false) };
     static REACHED: Cell<usize> = const { Cell::new(0) };
     static UNCERTIFIED: Cell<bool> = const { Cell::new(false) };
+    static SKIP_WITNESS: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether the partial-wall certificate is read as refusing `unproven`
@@ -35,10 +35,11 @@ pub(super) fn uncertified() -> bool {
 }
 
 /// Whether the rung skips its witness to reach its last decline point on a
-/// fixture whose witness the boolean engine cannot build. Only with both
-/// hooks forced, so the late decline always refuses the unverified trial.
+/// fixture whose witness the boolean engine cannot build. Only with the
+/// late decline and the uncertified read forced too, so the late decline
+/// always refuses the unverified trial.
 pub(super) fn skip_witness() -> bool {
-    UNCERTIFIED.with(Cell::get) && FORCE.with(Cell::get)
+    SKIP_WITNESS.with(Cell::get) && UNCERTIFIED.with(Cell::get) && FORCE.with(Cell::get)
 }
 
 /// The hook at the rung's last decline point: counts the visit and, when
@@ -51,20 +52,22 @@ pub(super) fn late_decline() -> Result<(), Disagreement> {
     Ok(())
 }
 
-/// Run `f` with the late decline forced (and, with `uncertified`, the
-/// certificate read as refusing), returning its value and how often the
-/// hook was reached.
-fn forced<T>(uncertified: bool, f: impl FnOnce() -> T) -> (T, usize) {
+/// Run `f` with the late decline forced (with `uncertified`, the
+/// certificate read as refusing; with `skip_witness` too, the witness
+/// skipped), returning its value and how often the hook was reached.
+fn forced<T>(uncertified: bool, skip_witness: bool, f: impl FnOnce() -> T) -> (T, usize) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
             FORCE.with(|force| force.set(false));
             UNCERTIFIED.with(|force| force.set(false));
+            SKIP_WITNESS.with(|force| force.set(false));
         }
     }
     REACHED.with(|reached| reached.set(0));
     FORCE.with(|force| force.set(true));
     UNCERTIFIED.with(|force| force.set(uncertified));
+    SKIP_WITNESS.with(|force| force.set(skip_witness));
     let reset = Reset;
     let value = f();
     drop(reset);
@@ -190,43 +193,21 @@ fn state(topo: &Topology, solid: SolidId) -> SourceState {
     )
 }
 
-/// The partial-wall certificate's refusal for resizing seed 2's wall to
-/// `radius`, read on a copy.
-fn clearance_refusal(topo: &Topology, solid: SolidId, radius: f64) -> String {
-    let mut copy = topo.clone();
-    let face = wall(&copy, solid);
-    let FaceSurface::Cylinder(cylinder) = copy.face(face).unwrap().surface().clone() else {
-        unreachable!()
-    };
-    let replacement = CylindricalSurface::with_ref_dir(
-        cylinder.origin(),
-        cylinder.axis(),
-        radius,
-        cylinder.x_axis(),
-    )
-    .unwrap();
-    let error = remus_offset::replace_surface_with_entity_map(
-        &mut copy,
-        solid,
-        face,
-        FaceSurface::Cylinder(replacement),
-    )
-    .unwrap_err();
-    format!("offset: {error}")
-}
+/// The certificate's forced refusal, which a declined ladder returns.
+const FORCED_REFUSAL: &str = "invalid input: forced uncertified (test)";
 
 fn assert_declines_cleanly(
     build: fn(&mut Topology) -> SolidId,
     find_wall: fn(&Topology, SolidId) -> FaceId,
-    uncertified: bool,
+    skip_witness: bool,
     resize: impl FnOnce(&mut Topology, SolidId, FaceId) -> Result<SolidId, OperationsError>,
-    expected: Option<String>,
+    expected: &str,
 ) -> usize {
     let mut topo = Topology::new();
     let solid = build(&mut topo);
     let face = find_wall(&topo, solid);
     let before = state(&topo, solid);
-    let (result, reached) = forced(uncertified, || resize(&mut topo, solid, face));
+    let (result, reached) = forced(true, skip_witness, || resize(&mut topo, solid, face));
     let error = result.expect_err("the forced late decline refuses");
     assert!(reached > 0, "the rung reached its last decline point");
     assert_eq!(
@@ -234,9 +215,7 @@ fn assert_declines_cleanly(
         crate::RefusalKind::Unproven,
         "{error}"
     );
-    if let Some(expected) = expected {
-        assert_eq!(error.to_string(), expected);
-    }
+    assert_eq!(error.to_string(), expected);
     assert_eq!(
         state(&topo, solid),
         before,
@@ -247,15 +226,12 @@ fn assert_declines_cleanly(
 
 #[test]
 fn a_late_decline_on_the_plain_route_allocates_nothing() {
-    let mut topo = Topology::new();
-    let solid = seed_2(&mut topo);
-    let expected = clearance_refusal(&topo, solid, 9.5);
     let reached = assert_declines_cleanly(
         seed_2,
         wall,
         false,
         |topo, solid, face| super::resize_cylindrical_face(topo, solid, face, 9.5),
-        Some(expected),
+        FORCED_REFUSAL,
     );
     assert_eq!(
         reached, 2,
@@ -265,9 +241,6 @@ fn a_late_decline_on_the_plain_route_allocates_nothing() {
 
 #[test]
 fn a_late_decline_on_the_journaled_route_allocates_nothing() {
-    let mut topo = Topology::new();
-    let solid = seed_2(&mut topo);
-    let expected = clearance_refusal(&topo, solid, 9.5);
     assert_declines_cleanly(
         seed_2,
         wall,
@@ -276,7 +249,7 @@ fn a_late_decline_on_the_journaled_route_allocates_nothing() {
             crate::journal_ops::resize_cylindrical_face_journaled(topo, solid, face, 9.5)
                 .map(|op| op.solid)
         },
-        Some(expected),
+        FORCED_REFUSAL,
     );
 }
 
@@ -296,7 +269,7 @@ fn a_late_decline_on_the_blend_group_route_allocates_nothing() {
             |topo, solid, face| super::resize_cylindrical_face(topo, solid, face, radius),
             // The certificate's own (forced) refusal comes back through the
             // group route, never the rung's late decline.
-            Some("invalid input: forced uncertified (test)".to_owned()),
+            FORCED_REFUSAL,
         );
     }
 }

@@ -180,10 +180,29 @@ impl OffsetError {
                     || reason == SIDE_PLANE_LOST_REASON
         )
     }
+
+    /// Whether this is a limit for a block corner that would cross a
+    /// cylinder wall (`move_faces::wall_corners`): the crossing of two planes
+    /// that border the wall, or a face that does, read as continuing into it.
+    ///
+    /// The corner is proved for the reading in which both planes keep their
+    /// carriers. When one of them is a blend (a seam chamfer), a part with
+    /// the blend re-solved may have no such corner, so the caller that can
+    /// tell blends apart may report the refusal as unproven.
+    #[must_use]
+    pub fn is_wall_corner_limit(&self) -> bool {
+        matches!(
+            self,
+            Self::TopologyChange { kind: RefusalKind::Limit, reason, .. }
+                if reason.starts_with(WALL_CORNER_REASON)
+        )
+    }
 }
 
 /// Start of the reason of a move that turns a straight source edge around.
 pub(crate) const INVERTED_EDGE_REASON: &str = "move inverts source edge";
+/// Start of the reason of every block-corner crossing in `wall_corners`.
+pub(crate) const WALL_CORNER_REASON: &str = "a block corner";
 /// Reason of a resize whose partial wall leaves a side plane.
 pub(crate) const SIDE_PLANE_LOST_REASON: &str =
     "resized partial wall no longer cuts its side plane";

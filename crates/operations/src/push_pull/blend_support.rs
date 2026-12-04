@@ -89,6 +89,83 @@ pub fn unproven_when_blend_support(
     }
 }
 
+/// `error`, retyped `unproven` when it is a partial-wall resize's
+/// block-corner limit ([`OffsetError::is_wall_corner_limit`]) whose corner
+/// may stand on a blend: its named face, or a planar neighbour of the
+/// resized `wall` that shares a neighbouring face with the named one (the
+/// cap a block corner's planes and the wall all border), is a blend support.
+/// Any other error is returned unchanged.
+///
+/// The corner is the crossing of the named face's plane with one other
+/// plane that borders the wall or a face that does, and that shares a cap
+/// with the wall. Every such partner that borders the wall is read here, so
+/// a corner a seam chamfer's plane makes with a block side (seed 766) is
+/// unproven: re-solving the chamfer at the new radius moves its plane and
+/// the corner with it. The partners read may include planes that make no
+/// corner with the named face, so a limit may be retyped that a fresh part
+/// would also meet; that only weakens it, never claims a result.
+///
+/// Reads `solid` as it stands: call it with the source intact.
+pub fn unproven_when_corner_blend(
+    topo: &Topology,
+    solid: SolidId,
+    wall: FaceId,
+    error: OperationsError,
+) -> OperationsError {
+    let OperationsError::Offset(offset) = &error else {
+        return error;
+    };
+    if !offset.is_wall_corner_limit() {
+        return error;
+    }
+    let OperationsError::Offset(OffsetError::TopologyChange {
+        face: Some(named),
+        edge,
+        reason,
+        ..
+    }) = error
+    else {
+        return error;
+    };
+    let refusal = |kind| {
+        OperationsError::Offset(OffsetError::TopologyChange {
+            kind,
+            face: Some(named),
+            edge,
+            reason: reason.clone(),
+        })
+    };
+    let Ok(adjacency) = AdjacencyIndex::build(topo, solid) else {
+        return refusal(RefusalKind::Limit);
+    };
+    let around = |face: FaceId| -> Vec<FaceId> {
+        face_edges(topo, &adjacency, face)
+            .into_iter()
+            .flatten()
+            .flat_map(|(_, faces)| faces.iter().copied())
+            .filter(|&other| other != face)
+            .collect()
+    };
+    let named_around = around(named);
+    let partners = around(wall).into_iter().filter(|&partner| {
+        partner != named
+            && topo
+                .face(partner)
+                .is_ok_and(|data| matches!(data.surface(), FaceSurface::Plane { .. }))
+            && around(partner)
+                .iter()
+                .any(|shared| *shared != wall && named_around.contains(shared))
+    });
+    let blended = std::iter::once(named)
+        .chain(partners)
+        .any(|candidate| is_blend_support(topo, solid, &adjacency, candidate));
+    refusal(if blended {
+        RefusalKind::Unproven
+    } else {
+        RefusalKind::Limit
+    })
+}
+
 /// Whether `face` is a blend. When the journal does not decide, it is a
 /// blend when shaped like one: a recognized band or chamfer stripe, the
 /// end cap a recognized stripe was closed with, or a seam chamfer between a

@@ -15,11 +15,25 @@
 //! old and new radii over the wall's axial span. Every source edge outside the
 //! wall boundary must clear that slab, except a straight edge that leaves a
 //! wall vertex along the line that vertex slides on (radial, or along its
-//! side's plane), away from the axis, and ends beyond the slab: the moving
-//! vertex slides along it. Every face not adjacent to the wall must clear the slab as
-//! a whole, which also covers a face pierced by the slab with no boundary edge
-//! inside it. A violation is a typed [`OffsetError::TopologyChange`]; the
-//! over-approximation can only refuse a valid edit, never accept a contact.
+//! side's plane): the moving vertex slides along it. Such an edge is accepted
+//! when it runs away from the axis and ends beyond the slab, or when its far
+//! end stays put or slides along the same line (a chord of the wall between
+//! two vertices on one side plane) and the slid ends keep their order along
+//! it, so the edge is only shortened or lengthened.
+//!
+//! Edges are bounded by conservative frame boxes: lines and whole circles in
+//! closed form, ellipses as the whole ellipse, rational edges by their control
+//! hull (positive weights only; any other weight refuses as unsupported).
+//! Every face not adjacent to the wall must clear the slab as a whole, which
+//! also covers a face pierced by the slab with no boundary edge inside it. A
+//! planar face is bounded by its boundary. A curved face is bounded by its
+//! carrier: a cylinder by its axis segment over its boundary's axial range
+//! widened by its radius, a cone by the segment from its apex over that range
+//! widened by its largest radius on it, a sphere or torus by the whole
+//! carrier, a rational patch by its control hull. Every bound is widened by
+//! the face's edge and vertex tolerances. A violation is a typed
+//! [`OffsetError::TopologyChange`]; the over-approximation can only refuse a
+//! valid edit, never accept a contact.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -132,6 +146,16 @@ impl FrameBox {
         };
     }
 
+    /// The bounds of every point within `by` of a point of this box's set.
+    fn dilated(mut self, by: f64) -> Self {
+        for axis in 0..3 {
+            self.lo[axis] -= by;
+            self.hi[axis] += by;
+        }
+        self.radius = [(self.radius[0] - by).max(0.0), self.radius[1] + by];
+        self
+    }
+
     fn include(&mut self, coordinates: [f64; 3], margin: [f64; 3]) {
         for axis in 0..3 {
             self.lo[axis] = self.lo[axis].min(coordinates[axis] - margin[axis]);
@@ -189,55 +213,330 @@ impl FrameBox {
     }
 }
 
+/// Bounds of the segment `start end`.
+fn segment_box(
+    frame: &Frame,
+    start: remus_math::vec::Point3,
+    end: remus_math::vec::Point3,
+) -> FrameBox {
+    let start = frame.coordinates(start);
+    let end = frame.coordinates(end);
+    let mut bounds = FrameBox::EMPTY;
+    bounds.include(start, [0.0; 3]);
+    bounds.include(end, [0.0; 3]);
+    // Across the axis the segment projects to a segment: its least distance
+    // is the axis's distance from that segment, its greatest an end's.
+    let (du, dv) = (end[0] - start[0], end[1] - start[1]);
+    let length_squared = du.mul_add(du, dv * dv);
+    let nearest = if length_squared > 0.0 {
+        let t = (-start[0].mul_add(du, start[1] * dv) / length_squared).clamp(0.0, 1.0);
+        t.mul_add(du, start[0]).hypot(t.mul_add(dv, start[1]))
+    } else {
+        start[0].hypot(start[1])
+    };
+    bounds.include_radii(nearest, start[0].hypot(start[1]).max(end[0].hypot(end[1])));
+    bounds
+}
+
+/// Bounds of the whole circle about `center` with unit `normal` and
+/// `radius`, which bound any arc of it.
+fn circle_box(
+    frame: &Frame,
+    center: remus_math::vec::Point3,
+    normal: Vec3,
+    radius: f64,
+) -> FrameBox {
+    let extent = |direction: Vec3| {
+        let along = normal.dot(direction);
+        radius * (1.0 - along * along).max(0.0).sqrt()
+    };
+    let center = frame.coordinates(center);
+    let mut bounds = FrameBox::EMPTY;
+    bounds.include(center, [extent(frame.u), extent(frame.v), extent(frame.w)]);
+    // Every point of the circle lies within its radius of the centre, and so
+    // does its projection across the axis.
+    let offset = center[0].hypot(center[1]);
+    bounds.include_radii((offset - radius).max(0.0), offset + radius);
+    bounds
+}
+
+/// Bounds of the control points of a rational curve or surface with
+/// positive finite weights, which contain it (the convex hull property).
+/// `None` when a weight is not positive and finite.
+fn control_hull_box<'a>(
+    frame: &Frame,
+    points: impl IntoIterator<Item = &'a remus_math::vec::Point3>,
+    weights: impl IntoIterator<Item = &'a f64>,
+) -> Option<FrameBox> {
+    if !weights
+        .into_iter()
+        .all(|weight| weight.is_finite() && *weight > 0.0)
+    {
+        return None;
+    }
+    let mut bounds = FrameBox::EMPTY;
+    let mut farthest = f64::NEG_INFINITY;
+    let mut across = Vec::new();
+    for &point in points {
+        let coordinates = frame.coordinates(point);
+        bounds.include(coordinates, [0.0; 3]);
+        farthest = farthest.max(coordinates[0].hypot(coordinates[1]));
+        across.push([coordinates[0], coordinates[1]]);
+    }
+    // The distance from the axis is convex, so its greatest value over the
+    // hull is a control point's. Across the axis the hull lies in the disc
+    // about its points' centroid through the farthest of them, so its least
+    // is at least the centroid's distance less that disc's radius.
+    let count = across.len() as f64;
+    let centroid = across.iter().fold([0.0, 0.0], |sum, point| {
+        [sum[0] + point[0] / count, sum[1] + point[1] / count]
+    });
+    let spread = across.iter().fold(0.0_f64, |most, point| {
+        most.max((point[0] - centroid[0]).hypot(point[1] - centroid[1]))
+    });
+    bounds.include_radii((centroid[0].hypot(centroid[1]) - spread).max(0.0), farthest);
+    Some(bounds)
+}
+
 fn edge_box(
     topo: &Topology,
     frame: &Frame,
     edge_id: EdgeId,
 ) -> Result<Option<FrameBox>, OffsetError> {
     let edge = topo.edge(edge_id)?;
-    let mut bounds = FrameBox::EMPTY;
-    match edge.curve() {
-        EdgeCurve::Line => {
-            let start = frame.coordinates(topo.vertex(edge.start())?.point());
-            let end = frame.coordinates(topo.vertex(edge.end())?.point());
-            bounds.include(start, [0.0; 3]);
-            bounds.include(end, [0.0; 3]);
-            // Across the axis the segment projects to a segment: its least
-            // distance is the axis's distance from that segment, its greatest
-            // an end's.
-            let (du, dv) = (end[0] - start[0], end[1] - start[1]);
-            let length_squared = du.mul_add(du, dv * dv);
-            let nearest = if length_squared > 0.0 {
-                let t = (-start[0].mul_add(du, start[1] * dv) / length_squared).clamp(0.0, 1.0);
-                t.mul_add(du, start[0]).hypot(t.mul_add(dv, start[1]))
-            } else {
-                start[0].hypot(start[1])
-            };
-            bounds.include_radii(nearest, start[0].hypot(start[1]).max(end[0].hypot(end[1])));
-        }
+    let bounds = match edge.curve() {
+        EdgeCurve::Line => segment_box(
+            frame,
+            topo.vertex(edge.start())?.point(),
+            topo.vertex(edge.end())?.point(),
+        ),
         EdgeCurve::Circle(circle) => {
-            // The whole circle bounds any arc of it.
-            let normal = circle.normal();
-            let extent = |direction: Vec3| {
-                let along = normal.dot(direction);
-                circle.radius() * (1.0 - along * along).max(0.0).sqrt()
-            };
-            let center = frame.coordinates(circle.center());
-            bounds.include(center, [extent(frame.u), extent(frame.v), extent(frame.w)]);
-            // Every point of the circle lies within its radius of the centre,
-            // and so does its projection across the axis.
-            let offset = center[0].hypot(center[1]);
-            bounds.include_radii(
-                (offset - circle.radius()).max(0.0),
-                offset + circle.radius(),
-            );
+            circle_box(frame, circle.center(), circle.normal(), circle.radius())
         }
-        EdgeCurve::NurbsCurve(_)
-        | EdgeCurve::Ellipse(_)
-        | EdgeCurve::Hyperbola(_)
-        | EdgeCurve::Parabola(_) => return Ok(None),
-    }
+        EdgeCurve::Ellipse(ellipse) => {
+            // The whole ellipse `c + a cos t û + b sin t v̂` bounds any arc of
+            // it: along a direction `e` it spans `±hypot(a û·e, b v̂·e)`.
+            let (u, v) = (ellipse.u_axis(), ellipse.v_axis());
+            let (a, b) = (ellipse.semi_major(), ellipse.semi_minor());
+            let extent = |direction: Vec3| (a * u.dot(direction)).hypot(b * v.dot(direction));
+            let center = frame.coordinates(ellipse.center());
+            let mut bounds = FrameBox::EMPTY;
+            bounds.include(center, [extent(frame.u), extent(frame.v), extent(frame.w)]);
+            let reach = a.mul_add(u.length(), b * v.length());
+            let offset = center[0].hypot(center[1]);
+            bounds.include_radii((offset - reach).max(0.0), offset + reach);
+            bounds
+        }
+        EdgeCurve::NurbsCurve(curve) => {
+            let Some(bounds) = control_hull_box(frame, curve.control_points(), curve.weights())
+            else {
+                return Ok(None);
+            };
+            bounds
+        }
+        EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => return Ok(None),
+    };
     Ok(bounds.is_finite().then_some(bounds))
+}
+
+/// A conservative enclosure of the curved face `face_id`, or `None` when
+/// none can be read.
+///
+/// A face lies on its carrier, between the extremes its boundary and the
+/// carrier's own critical points give it:
+///
+/// - A cylinder's axial coordinate has no critical point on the cylinder,
+///   so over the face it stays within its boundary's axial range: the face
+///   lies within the carrier's radius of the axis segment over that range.
+/// - A cone's axial coordinate has none either, except at the apex, so the
+///   face lies within that range widened to the apex, and within the
+///   greatest radius the cone reaches over it of the axis segment.
+/// - A sphere lies within its radius of its centre, a torus within its
+///   minor radius of its centre circle, and a rational patch with positive
+///   weights in its control hull.
+///
+/// The boundary is read with the same edge bounds as the edges themselves,
+/// in the carrier's frame, and every bound is widened by the loosest
+/// tolerance of the face's edges and vertices: a boundary edge lies within
+/// its tolerance of the carrier, not on it.
+fn curved_face_box(
+    topo: &Topology,
+    frame: &Frame,
+    face_id: FaceId,
+    linear: f64,
+) -> Result<Option<FrameBox>, OffsetError> {
+    let face = topo.face(face_id)?;
+    let mut edges = Vec::new();
+    let mut margin = linear;
+    for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        for oriented in topo.wire(wire)?.edges() {
+            let edge = topo.edge(oriented.edge())?;
+            margin = margin
+                .max(edge.tolerance().unwrap_or(0.0))
+                .max(topo.vertex(edge.start())?.tolerance())
+                .max(topo.vertex(edge.end())?.tolerance());
+            edges.push(oriented.edge());
+        }
+    }
+    // The axial range of the boundary in the frame of a carrier's axis.
+    let axial_range = |origin: remus_math::vec::Point3,
+                       axis: Vec3,
+                       reference: Vec3|
+     -> Result<Option<[f64; 2]>, OffsetError> {
+        let w = axis.normalize()?;
+        let u = (reference - w * reference.dot(w)).normalize()?;
+        let carrier = Frame {
+            origin,
+            u,
+            v: w.cross(u),
+            w,
+        };
+        let mut range = [f64::INFINITY, f64::NEG_INFINITY];
+        for &edge in &edges {
+            let Some(bounds) = edge_box(topo, &carrier, edge)? else {
+                return Ok(None);
+            };
+            range = [range[0].min(bounds.lo[2]), range[1].max(bounds.hi[2])];
+        }
+        Ok((range[0].is_finite() && range[1].is_finite()).then_some(range))
+    };
+    let (bounds, reach) = match face.surface() {
+        FaceSurface::Plane { .. } => return Ok(None),
+        FaceSurface::Cylinder(cylinder) => {
+            let axis = cylinder.axis().normalize()?;
+            let Some([lo, hi]) = axial_range(cylinder.origin(), axis, cylinder.x_axis())? else {
+                return Ok(None);
+            };
+            (
+                segment_box(
+                    frame,
+                    cylinder.origin() + axis * lo,
+                    cylinder.origin() + axis * hi,
+                ),
+                cylinder.radius(),
+            )
+        }
+        FaceSurface::Cone(cone) => {
+            let axis = cone.axis().normalize()?;
+            let Some([lo, hi]) = axial_range(cone.apex(), axis, cone.x_axis())? else {
+                return Ok(None);
+            };
+            let (lo, hi) = (lo.min(0.0), hi.max(0.0));
+            // A point at axial height `h` from the apex lies `|h| / tan a`
+            // from the axis.
+            let spread = lo.abs().max(hi.abs()) / cone.half_angle().tan();
+            (
+                segment_box(frame, cone.apex() + axis * lo, cone.apex() + axis * hi),
+                spread,
+            )
+        }
+        FaceSurface::Sphere(sphere) => (
+            segment_box(frame, sphere.center(), sphere.center()),
+            sphere.radius(),
+        ),
+        FaceSurface::Torus(torus) => (
+            circle_box(
+                frame,
+                torus.center(),
+                torus.z_axis().normalize()?,
+                torus.major_radius(),
+            ),
+            torus.minor_radius(),
+        ),
+        FaceSurface::Nurbs(surface) => {
+            let Some(bounds) = control_hull_box(
+                frame,
+                surface.control_points().iter().flatten(),
+                surface.weights().iter().flatten(),
+            ) else {
+                return Ok(None);
+            };
+            (bounds, 0.0)
+        }
+    };
+    // Rounding: the coordinates read here are within a few ulps of their
+    // magnitude, which the relative term covers many times over.
+    let magnitude = bounds
+        .lo
+        .iter()
+        .chain(bounds.hi.iter())
+        .fold(reach, |most, value| most.max(value.abs()));
+    let bounds = bounds.dilated(reach + margin + magnitude * 1e-12);
+    Ok(bounds.is_finite().then_some(bounds))
+}
+
+/// Where a wall vertex at `from` (across the axis) on a side plane off the
+/// axis with unit `normal` slides to on a wall of `radius`: along the plane,
+/// perpendicular to the axis, on the same side of the plane's nearest point
+/// to the axis. `None` when the vertex stands within `linear` of that point.
+fn off_axis_slide(
+    frame: &Frame,
+    from: [f64; 2],
+    normal: Vec3,
+    radius: f64,
+    linear: f64,
+) -> Option<[f64; 2]> {
+    let normal = [normal.dot(frame.u), normal.dot(frame.v)];
+    let offset = from[0].mul_add(normal[0], from[1] * normal[1]);
+    let along = [
+        offset.mul_add(-normal[0], from[0]),
+        offset.mul_add(-normal[1], from[1]),
+    ];
+    let slide = along[0].hypot(along[1]);
+    let slid = radius.mul_add(radius, -(offset * offset)).max(0.0).sqrt();
+    if slide <= linear {
+        return None;
+    }
+    Some([
+        offset.mul_add(normal[0], along[0] * slid / slide),
+        offset.mul_add(normal[1], along[1] * slid / slide),
+    ])
+}
+
+/// Where a wall vertex at `from` (across the axis) slides on a wall of
+/// `radius`: along its side plane off the axis when `normals` names one
+/// (every plane it names must be that one), radially otherwise. `None` when
+/// it cannot slide (it stands on the axis, on two different side planes, or
+/// at a side plane's nearest point to the axis).
+fn slid_vertex(
+    from: [f64; 2],
+    normals: Option<&[Vec3]>,
+    frame: &Frame,
+    radius: f64,
+    linear: f64,
+) -> Option<[f64; 2]> {
+    if let Some([normal, others @ ..]) = normals {
+        if others
+            .iter()
+            .any(|other| other.cross(*normal).length() > linear)
+        {
+            return None;
+        }
+        return off_axis_slide(frame, from, *normal, radius, linear);
+    }
+    let reach = from[0].hypot(from[1]);
+    (reach > linear).then(|| [from[0] * radius / reach, from[1] * radius / reach])
+}
+
+/// Whether a straight edge from `anchor` to `far` (across the axis), whose
+/// ends move to `anchor_to` and `far_to` along the edge's own line, keeps
+/// its direction and more than four times `linear` of its length: its
+/// moving end neither reaches nor passes the other. The motion of each end
+/// is monotone along the line, so its ends meet only if their order flips.
+fn keeps_its_run(
+    anchor: [f64; 2],
+    far: [f64; 2],
+    anchor_to: [f64; 2],
+    far_to: [f64; 2],
+    linear: f64,
+) -> bool {
+    let run = [far[0] - anchor[0], far[1] - anchor[1]];
+    let length = run[0].hypot(run[1]);
+    if length <= linear {
+        return false;
+    }
+    let along = (far_to[0] - anchor_to[0]).mul_add(run[0], (far_to[1] - anchor_to[1]) * run[1]);
+    along / length > 4.0 * linear
 }
 
 /// Distance between the plane segments `a0 a1` and `b0 b1`.
@@ -465,29 +764,20 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
     for &(start, end, support) in &sides {
         let from = [start[0], start[1]];
         let to = if let Some(normal) = off_axis_sides.get(&support.index()) {
-            let normal = [normal.dot(frame.u), normal.dot(frame.v)];
-            let offset = from[0].mul_add(normal[0], from[1] * normal[1]);
-            let along = [
-                offset.mul_add(-normal[0], from[0]),
-                offset.mul_add(-normal[1], from[1]),
-            ];
-            let slide = along[0].hypot(along[1]);
-            let slid = replacement
-                .radius()
-                .mul_add(replacement.radius(), -(offset * offset))
-                .max(0.0)
-                .sqrt();
-            if slide <= tolerance.linear {
-                return Err(unsupported(
+            off_axis_slide(
+                &frame,
+                from,
+                *normal,
+                replacement.radius(),
+                tolerance.linear,
+            )
+            .ok_or_else(|| {
+                unsupported(
                     selected,
                     UnsupportedMoveCause::PartialWallSideTangency,
                     "partial-wall side plane does not cut the wall clear of tangency",
-                ));
-            }
-            [
-                offset.mul_add(normal[0], along[0] * slid / slide),
-                offset.mul_add(normal[1], along[1] * slid / slide),
-            ]
+                )
+            })?
         } else {
             let scale = replacement.radius() / from[0].hypot(from[1]);
             [from[0] * scale, from[1] * scale]
@@ -552,19 +842,22 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
             }
         }
         if start_on_wall || end_on_wall {
-            let (anchor_id, far) = if start_on_wall {
+            let (anchor_id, far_id) = if start_on_wall {
                 (edge.start(), edge.end())
             } else {
                 (edge.end(), edge.start())
             };
             let anchor = topo.vertex(anchor_id)?.point();
-            let far = topo.vertex(far)?.point();
+            let far = topo.vertex(far_id)?.point();
             let direction = far - anchor;
-            let radial = frame.coordinates(anchor);
-            let radial = frame.u * radial[0] + frame.v * radial[1];
+            let radial_of = |point: remus_math::vec::Point3| {
+                let coordinates = frame.coordinates(point);
+                frame.u * coordinates[0] + frame.v * coordinates[1]
+            };
+            let radial = radial_of(anchor);
             // A vertex on a side off the axis slides along that side's plane;
             // every other wall vertex slides radially.
-            let on_slide_line = match slide_normals.get(&anchor_id.index()) {
+            let on_slide_line = |vertex: usize, radial: Vec3| match slide_normals.get(&vertex) {
                 Some(normals) => normals.iter().all(|normal| {
                     direction.dot(*normal).abs() <= tolerance.angular * direction.length()
                 }),
@@ -573,15 +866,54 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
                         <= tolerance.angular * direction.length() * radial.length()
                 }
             };
-            let guides = matches!(edge.curve(), EdgeCurve::Line)
-                && !(start_on_wall && end_on_wall)
+            let straight = matches!(edge.curve(), EdgeCurve::Line)
                 && direction.dot(axis).abs() <= linear
                 && direction.length() > linear
                 && radial.length() > linear
-                && on_slide_line
+                && on_slide_line(anchor_id.index(), radial);
+            let guides = straight
+                && !(start_on_wall && end_on_wall)
                 && direction.dot(radial) > 0.0
                 && frame.radius(far) > radius_hi + linear;
-            if !guides {
+            // Otherwise the edge may still run along the line its wall
+            // vertices slide on, so that the resize only shortens or
+            // lengthens it there: a chord of the wall between two vertices on
+            // one side plane (a boss cap's edge against a block side), or an
+            // edge from a wall vertex to a vertex that stays.
+            let both = start_on_wall && end_on_wall;
+            let across = |point: remus_math::vec::Point3| {
+                let [u, v, _] = frame.coordinates(point);
+                [u, v]
+            };
+            let slid = |vertex: remus_topology::vertex::VertexId, point| {
+                slid_vertex(
+                    across(point),
+                    slide_normals.get(&vertex.index()).map(Vec::as_slice),
+                    &frame,
+                    replacement.radius(),
+                    linear,
+                )
+            };
+            let slides_along = !guides
+                && straight
+                && (!both || {
+                    let radial = radial_of(far);
+                    radial.length() > linear && on_slide_line(far_id.index(), radial)
+                })
+                && match (
+                    slid(anchor_id, anchor),
+                    if both {
+                        slid(far_id, far)
+                    } else {
+                        Some(across(far))
+                    },
+                ) {
+                    (Some(anchor_to), Some(far_to)) => {
+                        keeps_its_run(across(anchor), across(far), anchor_to, far_to, linear)
+                    }
+                    _ => false,
+                };
+            if !(guides || slides_along) {
                 return Err(contact(
                     crate::RefusalKind::Unproven,
                     faces.first().copied(),
@@ -611,20 +943,27 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
 
     // Nonadjacent faces must clear the slab as a whole. A planar face lies in
     // the box of its boundary, so the box also covers its interior; a curved
-    // face can bulge past its boundary box and is refused.
+    // face can bulge past its boundary box, so it is bounded by its carrier
+    // (`curved_face_box`), or refused when its carrier cannot be read.
     for (&index, &(other, mut bounds)) in &face_boxes {
         if index == selected.index() || neighbors.contains_key(&index) {
             continue;
         }
-        let FaceSurface::Plane { normal, .. } = topo.face(other)?.surface() else {
-            return Err(contact(
-                crate::RefusalKind::Unsupported,
-                Some(other),
-                None,
-                "partial-wall clearance currently requires planar nonadjacent faces",
-            ));
-        };
-        bounds.cover_planar_face(normal.normalize()?, axis);
+        if let FaceSurface::Plane { normal, .. } = topo.face(other)?.surface() {
+            bounds.cover_planar_face(normal.normalize()?, axis);
+        } else {
+            // A curved face can bulge past its boundary's box: it is bounded
+            // by its carrier instead.
+            let Some(enclosure) = curved_face_box(topo, &frame, other, linear)? else {
+                return Err(contact(
+                    crate::RefusalKind::Unsupported,
+                    Some(other),
+                    None,
+                    "partial-wall clearance currently requires planar nonadjacent faces",
+                ));
+            };
+            bounds = enclosure;
+        }
         if !bounds.is_finite() || slab(&bounds) {
             return Err(contact(
                 crate::RefusalKind::Unproven,
@@ -641,8 +980,18 @@ pub(super) fn validate_clearance<V: std::ops::Deref<Target = [FaceId]>>(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
-    use remus_math::{curves::Circle3D, vec::Point3};
-    use remus_topology::{edge::Edge, vertex::Vertex};
+    use remus_math::{
+        curves::Circle3D,
+        nurbs::curve::NurbsCurve,
+        surfaces::{ConicalSurface, CylindricalSurface},
+        vec::Point3,
+    };
+    use remus_topology::{
+        edge::Edge,
+        face::Face,
+        vertex::Vertex,
+        wire::{OrientedEdge, Wire},
+    };
 
     fn line(topo: &mut Topology, start: [f64; 3], end: [f64; 3]) -> EdgeId {
         let start = topo.add_vertex(Vertex::new(Point3::new(start[0], start[1], start[2]), 1e-7));
@@ -786,5 +1135,237 @@ mod tests {
                 assert!(may_meet(&topo, edge, turn), "edge {edge:?}, turn {turn}");
             }
         }
+    }
+
+    /// The sweep every test below reads: radii 27 to 31 about the `z` axis,
+    /// heights -12 to 44.
+    fn meets_sweep(bounds: &FrameBox) -> bool {
+        bounds.may_meet_slab(27.0, 31.0, -12.0, 44.0, 1e-7)
+    }
+
+    /// A rounded edge's band: the quarter of the tube of `radius` about the
+    /// line `y = offset`, `z = 0` over `x ∈ [-5, 5]` that faces away from
+    /// the `z` axis, bounded by two rulings and two quarter arcs.
+    fn rounded_band(topo: &mut Topology, offset: f64, radius: f64) -> FaceId {
+        let axis = Vec3::new(1.0, 0.0, 0.0);
+        let carrier = CylindricalSurface::with_ref_dir(
+            Point3::new(-5.0, offset, 0.0),
+            axis,
+            radius,
+            Vec3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let at = |x: f64, angle: f64| {
+            Point3::new(x, angle.cos().mul_add(radius, offset), angle.sin() * radius)
+        };
+        let quarter = std::f64::consts::FRAC_PI_4;
+        let corners = [
+            at(-5.0, -quarter),
+            at(5.0, -quarter),
+            at(5.0, quarter),
+            at(-5.0, quarter),
+        ];
+        let vertices: Vec<_> = corners
+            .iter()
+            .map(|&point| topo.add_vertex(Vertex::new(point, 1e-7)))
+            .collect();
+        let arc = |topo: &mut Topology, x: f64, from: usize, to: usize| {
+            let circle = Circle3D::new(Point3::new(x, offset, 0.0), axis, radius).unwrap();
+            topo.add_edge(Edge::new(
+                vertices[from],
+                vertices[to],
+                EdgeCurve::Circle(circle),
+            ))
+        };
+        let edges = vec![
+            OrientedEdge::new(
+                topo.add_edge(Edge::new(vertices[0], vertices[1], EdgeCurve::Line)),
+                true,
+            ),
+            OrientedEdge::new(arc(topo, 5.0, 1, 2), true),
+            OrientedEdge::new(
+                topo.add_edge(Edge::new(vertices[2], vertices[3], EdgeCurve::Line)),
+                true,
+            ),
+            OrientedEdge::new(arc(topo, -5.0, 3, 0), true),
+        ];
+        let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+        topo.add_face(Face::new(wire, vec![], FaceSurface::Cylinder(carrier)))
+    }
+
+    /// A rounded edge's band is bounded by its whole carrier tube over its
+    /// rulings' run: a band whose tube stands 1e-3 clear of the sweep is
+    /// cleared in every turned frame, and one whose tube comes within the
+    /// tolerance of it is not, though in both its band faces away.
+    #[test]
+    fn a_rounded_band_is_cleared_only_with_its_tube_clear_of_the_sweep() {
+        for (gap, meets) in [(1e-3, false), (5e-8, true), (-1e-3, true)] {
+            let mut topo = Topology::new();
+            let band = rounded_band(&mut topo, 31.0 + 2.0 + gap, 2.0);
+            for step in 0..12 {
+                let turn = f64::from(step) * std::f64::consts::TAU / 12.0;
+                let bounds = curved_face_box(&topo, &frame(turn), band, 1e-7)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(meets_sweep(&bounds), meets, "gap {gap}, turn {turn}");
+            }
+        }
+    }
+
+    /// The enclosure holds every point of the band (a check beside the
+    /// proof, never the proof).
+    #[test]
+    fn a_rounded_band_lies_in_its_enclosure() {
+        let mut topo = Topology::new();
+        let (offset, radius) = (40.0, 2.0);
+        let band = rounded_band(&mut topo, offset, radius);
+        for step in 0..12 {
+            let turned = frame(f64::from(step) * std::f64::consts::TAU / 12.0);
+            let bounds = curved_face_box(&topo, &turned, band, 1e-7)
+                .unwrap()
+                .unwrap();
+            for i in 0..=20 {
+                for j in 0..=20 {
+                    let x = f64::from(i).mul_add(0.5, -5.0);
+                    let angle = f64::from(j).mul_add(
+                        std::f64::consts::FRAC_PI_2 / 20.0,
+                        -std::f64::consts::FRAC_PI_4,
+                    );
+                    let point =
+                        Point3::new(x, angle.cos().mul_add(radius, offset), angle.sin() * radius);
+                    let c = turned.coordinates(point);
+                    let reach = c[0].hypot(c[1]);
+                    assert!((0..3).all(|k| bounds.lo[k] <= c[k] && c[k] <= bounds.hi[k]));
+                    assert!(bounds.radius[0] <= reach && reach <= bounds.radius[1]);
+                }
+            }
+        }
+    }
+
+    /// A pointed cone face bounded by one rim far above the sweep holds its
+    /// apex, which stands inside it: the enclosure reaches down to the apex,
+    /// where the rim's box alone would clear the sweep.
+    #[test]
+    fn a_pointed_cone_face_is_bounded_down_to_its_apex() {
+        let mut topo = Topology::new();
+        let apex = Point3::new(29.0, 0.0, 40.0);
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let half_angle: f64 = 0.3;
+        let cone = ConicalSurface::new(apex, axis, half_angle).unwrap();
+        let rim = circle(&mut topo, [29.0, 0.0, 50.0], 10.0 * half_angle.tan());
+        let wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(rim, true)], true).unwrap());
+        let cap = topo.add_face(Face::new(wire, vec![], FaceSurface::Cone(cone)));
+        assert!(!may_meet(&topo, rim, 0.0), "the rim alone clears the sweep");
+        let bounds = curved_face_box(&topo, &frame(0.0), cap, 1e-7)
+            .unwrap()
+            .unwrap();
+        assert!(meets_sweep(&bounds));
+        assert!(bounds.lo[2] <= 40.0 && bounds.radius[0] <= 29.0);
+    }
+
+    /// A rational edge is bounded by its control hull: a span whose ends
+    /// stand outside the sweep but whose hull dips to its outer radius meets
+    /// it in every turned frame; the same span lifted 1e-3 clear of it does
+    /// not, and one lifted by less than the tolerance still does.
+    #[test]
+    fn a_rational_edge_is_bounded_by_its_control_hull() {
+        for (lift, meets) in [(0.0, true), (5e-8, true), (1e-3, false)] {
+            let mut topo = Topology::new();
+            let (left, right) = (Point3::new(-3.0, 40.0, 0.0), Point3::new(3.0, 40.0, 0.0));
+            let curve = NurbsCurve::new(
+                2,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                vec![left, Point3::new(0.0, 31.0 + lift, 0.0), right],
+                vec![1.0, 0.5, 1.0],
+            )
+            .unwrap();
+            let start = topo.add_vertex(Vertex::new(left, 1e-7));
+            let end = topo.add_vertex(Vertex::new(right, 1e-7));
+            let edge = topo.add_edge(Edge::new(start, end, EdgeCurve::NurbsCurve(curve)));
+            for step in 0..12 {
+                let turn = f64::from(step) * std::f64::consts::TAU / 12.0;
+                assert_eq!(
+                    may_meet(&topo, edge, turn),
+                    meets,
+                    "lift {lift}, turn {turn}"
+                );
+            }
+        }
+    }
+
+    /// An edge along the line its wall vertices slide on keeps its run
+    /// while its ends keep their order more than four tolerances apart.
+    #[test]
+    fn an_edge_keeps_its_run_only_while_its_ends_keep_their_order() {
+        let linear = 1e-7;
+        // A chord shortened from both ends, and lengthened.
+        assert!(keeps_its_run(
+            [-5.0, 1.0],
+            [5.0, 1.0],
+            [-3.0, 1.0],
+            [3.0, 1.0],
+            linear
+        ));
+        assert!(keeps_its_run(
+            [-5.0, 1.0],
+            [5.0, 1.0],
+            [-7.0, 1.0],
+            [7.0, 1.0],
+            linear
+        ));
+        // A moving end that stops short of a fixed end, reaches it, passes it.
+        assert!(keeps_its_run(
+            [5.0, 0.0],
+            [9.0, 0.0],
+            [8.0, 0.0],
+            [9.0, 0.0],
+            linear
+        ));
+        assert!(!keeps_its_run(
+            [5.0, 0.0],
+            [9.0, 0.0],
+            [9.0, 0.0],
+            [9.0, 0.0],
+            linear
+        ));
+        assert!(!keeps_its_run(
+            [5.0, 0.0],
+            [9.0, 0.0],
+            [9.5, 0.0],
+            [9.0, 0.0],
+            linear
+        ));
+        // Within four tolerances of meeting.
+        assert!(!keeps_its_run(
+            [5.0, 0.0],
+            [9.0, 0.0],
+            [9.0 - 3e-7, 0.0],
+            [9.0, 0.0],
+            linear
+        ));
+        // Two sliding ends that cross.
+        assert!(!keeps_its_run(
+            [-5.0, 1.0],
+            [5.0, 1.0],
+            [1.0, 1.0],
+            [-1.0, 1.0],
+            linear
+        ));
+    }
+
+    /// A wall vertex on a side off the axis slides along that side, one on
+    /// two different sides cannot slide, and one on the axis cannot either.
+    #[test]
+    fn a_wall_vertex_slides_along_its_one_side() {
+        let turned = frame(0.0);
+        let side = Vec3::new(0.0, 1.0, 0.0);
+        // The side `y = 3` cut by the r5 wall at (4, 3), slid to r10.
+        let to = slid_vertex([4.0, 3.0], Some(&[side]), &turned, 10.0, 1e-7).unwrap();
+        assert!((to[0] - 91.0_f64.sqrt()).abs() < 1e-12 && (to[1] - 3.0).abs() < 1e-12);
+        let radial = slid_vertex([3.0, 4.0], None, &turned, 10.0, 1e-7).unwrap();
+        assert!((radial[0] - 6.0).abs() < 1e-12 && (radial[1] - 8.0).abs() < 1e-12);
+        let other = Vec3::new(1.0, 0.0, 0.0);
+        assert!(slid_vertex([4.0, 3.0], Some(&[side, other]), &turned, 10.0, 1e-7).is_none());
+        assert!(slid_vertex([0.0, 0.0], None, &turned, 10.0, 1e-7).is_none());
     }
 }
