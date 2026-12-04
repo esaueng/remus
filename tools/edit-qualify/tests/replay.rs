@@ -43,12 +43,13 @@ fn assert_same_refusal(row: &CaseRow, record: &serde_json::Value) {
     assert_eq!(cause, ours.cause, "{record}");
 }
 
-/// Review finding: the `x_min` face of seed 42 is two coplanar pieces; the
-/// qualifier moves both and is refused, so the bundle must move both too
-/// (it used to name one face and fail to replay).
+/// Review finding: the moved face of seed 542 case 4 is two coplanar pieces;
+/// the qualifier moves both and is refused, so the bundle must move both too
+/// (it used to name one face and fail to replay). Seed 42 case 0, the
+/// original example, builds since the neighbour-group move (#2144).
 #[test]
 fn a_split_face_move_replays_to_its_refusal() {
-    let (row, dir) = bundle(42, 0);
+    let (row, dir) = bundle(542, 4);
     assert_eq!(row.verdict, Verdict::Gap, "{row:?}");
     let edit: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("edit.json")).unwrap()).unwrap();
@@ -107,10 +108,10 @@ fn skeletons_assert_the_failure() {
     );
     assert!(test.contains("assert!(d >= 1e-3"), "{test}");
 
-    let (row, dir) = bundle_in(42, 0, "skeleton-refused");
+    let (row, dir) = bundle_in(542, 4, "skeleton-refused");
     let test = std::fs::read_to_string(dir.join("repro_test.rs")).unwrap();
     assert!(
-        test.contains("fn edit_qualify_block_boss_42_0_still_refuses()"),
+        test.contains("fn edit_qualify_block_boss_542_4_still_refuses()"),
         "{test}"
     );
     assert!(
