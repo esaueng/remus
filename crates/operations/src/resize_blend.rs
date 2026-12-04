@@ -1589,8 +1589,8 @@ fn move_through_group(
 /// source entities can share one incidence (the arcs of a boss rim split by
 /// a fuse all lie between the boss wall and the block face; their ends
 /// meet the same faces), so a result entity with that incidence is bound
-/// to the one candidate with its exact geometry, an entity the edit left
-/// where it was
+/// to the one candidate with the same geometry bit for bit, an entity the
+/// edit left untouched
 /// ([`crate::boundary_evolution::BoundaryEvolution::bind_unchanged_by_geometry`]),
 /// and stays unresolved otherwise.
 pub(crate) fn group_boundary_evolution(
@@ -1605,7 +1605,7 @@ pub(crate) fn group_boundary_evolution(
         &edit.evolution,
         edit.solid,
     )?;
-    boundary.bind_unchanged_by_geometry(topo, Tolerance::new().linear)?;
+    boundary.bind_unchanged_by_geometry(topo)?;
     Ok(boundary)
 }
 
