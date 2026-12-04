@@ -3001,6 +3001,36 @@ The review of #2159 (gpt-6.2-sol, high) reported four blocking findings:
   compare it with the same resize through a route that declines (main's
   path), plain and journaled, and keep the proven wall limit.
 
+Its scoped re-check reported three more, each now a test that fails on the
+version it was found on:
+
+- **A cone between two branches of its supports' section read as a
+  chamfer.** A sphere and a coaxial cylinder meet in two circles. A cone
+  from an R25 sphere cap at `(r, z) = (7, 24)` to an R24 bore wall at
+  `(24, 7 − 17√2)` lies `17√2` from both contacts' circle `z = +7`, which
+  recognition measured from the sphere contact; assembly, reading the
+  branch nearest the wall contact, restored `z = −7`, from which the
+  setbacks are 35.36 and 10.04. Fixed: every point of every edge the
+  stripe shares with its supports must name the same branch, the one the
+  setbacks are measured from, or the stripe is not read (`one_branch`).
+  `tests/blend_cluster.rs` builds the part with the sphere read first.
+- **Prepared commits replaced main's refusal.** The prepared cylinder edit
+  served its group route without the decline above, so on the r6 edge boss
+  with a 3 bevel grown to r18.25 its commits returned the group's
+  `GroupReblendFailed`. Fixed: the cylinder route's decline rule
+  (`declines_after`) is shared by the unprepared route and the prepared
+  commits, plain and journaled, and frames; a learned frame that declines
+  runs the partial-wall attempt for its refusal. The unit tests now cover
+  the prepared commits and frames.
+- **The rounding allowance missed the carrier's origin.** On an R20
+  cylinder whose carrier origin lies `2³³` along its axis `(0.6, 0.8, 0)`
+  from the part, the section's centre cancels the far origin against the
+  axial travel, with rounding near `ε · 2³³`, and an exact 1 mm rim
+  chamfer was no longer read. Fixed: the allowance scales with the larger
+  of the point's coordinates and the supports' stored numbers
+  (`Carrier::magnitude`: a plane's offset, an origin or centre, a radius).
+  `tests/blend_cluster.rs` reads that chamfer.
+
 The generator gives the same verdicts as before these fixes, case for
 case.
 
