@@ -152,16 +152,15 @@ that does not exist yet; without it, stop.
 
 ## Open items with a repro
 
-The `#[ignore]` inventory (recounted 2026-11-23 on `bccdad52`: 53 actual
-attributes in 31 files, 51 in 30 once B267's two witnesses run, all in `algo`, `operations`, `io`, `heal`, `math`,
+The `#[ignore]` inventory (recounted 2026-12-04 on `7ba39088`: 50 actual
+attributes in 29 files, all in `algo`, `operations`, `io`, `heal`, `math`,
 `wasm` and `remus`; the 25 doc-comment mentions of `#[ignore]` filtered out by
 hand) splits by the ignore reason as written. Listed, not re-run.
-Unchanged since the 2026-11-20 count at `abf4359f` (since 2026-11-14 the
-witnesses of B264, B265, B266, B269, B270, B274, B275 and B276 to B278 run
-un-ignored; two ready repros have owner rows B288 and B289), except that
-B267's two witnesses (the G1 chain round the corner arcs and bracket F6) now
-run un-ignored.
-**20 open engine witnesses**, each with an owner row:
+Since the 2026-11-23 count at `bccdad52` (53 in 31), B267's two witnesses
+(the G1 chain round the corner arcs and bracket F6, #1968) and B289's
+thread-cone witness (#1973) run un-ignored; since 2026-11-14 the witnesses of
+B264, B265, B266, B269, B270, B274, B275 and B276 to B278 run un-ignored.
+**19 open engine witnesses**, each with an owner row:
 - four B26 property ready-repros in `operations/tests/prop_boolean_invariants.rs`:
   finding 13 sphere–torus ×3 (B38) and finding 20 sphere–cone (B33);
 - `qualify_boolean_anisotropic.rs` (P-Class 2.6);
@@ -175,7 +174,6 @@ run un-ignored.
   `io/tests/video_workflow_baseline.rs` (B273);
 - `regress_parallel_cylinder_thin_lens.rs` raised parallel cut returns the
   blank whole (B288);
-- `operations/src/thread/tests.rs` inverted slivers on thread cone faces (B289);
 - STEP audit repros `io/tests/step_roundtrip_mambo_b1_repro.rs` (O1.1d) and
   `step_roundtrip_hammer_holder_repro.rs` (O1.4a);
 - `qualify_offset_interference.rs` ×3 (5.7b): slotted and finned prisms have
