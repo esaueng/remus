@@ -2137,3 +2137,116 @@ Main refuses every recipe these tests build (the generator run above).
 - **`undecided: surface` (46 cases).** The oracle's distance query cannot
   read a few points on these bodies; the boundary fallback does not
   confirm them either.
+
+## Blend radius edits and face moves through seam-round caps
+
+On main, 93 `blend_radius` gaps and 67 `move_face` gaps refused as
+`unproven` `resize-blend-failed`. A band-radius edit first tries the
+per-band reconstruction (`resize_blend`) and then the blend-group route
+(`blend_cluster::resize_band_through_group`). A planar face move through
+rounds tries the per-band remove/rebuild, then the rigid translation, and
+then the group route (`blend_cluster::move_faces_through_group`). For these
+cases every route declined, and the caller saw the per-band refusal.
+
+### Buckets
+
+The cases were bucketed by the refusal's message, then by what the group
+route did on the private copy:
+
+| Edit | Per-band refusal | Cases | Body | With the fix |
+| --- | --- | ---: | --- | --- |
+| `blend_radius` | region boundaries are not full closed loops | 71 | rounds on a boss seam that end in caps on the block top or bottom | 54 pass, 17 unchanged |
+| `blend_radius` | planar support heal failed | 18 | seam rounds beside a chamfer whose end cap faces the round's sharp edge (seeds 74, 519, 724) | unchanged |
+| `blend_radius` | unsupported torus supports | 4 | a corner where three rounds meet (seed 217) | unchanged |
+| `move_face` | prismatic sharp support neighbourhood | 36 | a block side under top-edge rounds beside a boss | 10 pass, 2 inconclusive, 24 unchanged |
+| `move_face` | region boundaries are not full closed loops | 25 | a block side carrying a boss whose seams are rounded | 11 pass, 2 limit, 12 unchanged |
+| `move_face` | planar support heal failed | 6 | seed 319 | unchanged |
+
+### Root causes
+
+- **End caps on the band route.** #2132 found that a seam round running
+  into the block top or bottom leaves its end as a small face coplanar with
+  the face it continues, and that removal then finds no sharp parent. It
+  added a retry with those caps merged, but only on the cylinder resize
+  route. The band-radius and face-move routes now take the same retry: a
+  plain copy first, then, when the group is recognized but does not remove
+  for its caps, a copy with the edited group's caps merged into the faces
+  they continue. A group answered only on the merged copy answers only when
+  it builds; otherwise the route declines and the caller keeps main's
+  refusal byte for byte. The rules for naming and merging caps are #2132's
+  (`rounds_own_cap`, `cap_on_plane` within 16 ulps, one continued plane per
+  merge group), shared through one `merged_copy`.
+- **Other rounds' caps.** When two seam rounds end on the same block face,
+  the merge group of the edited round's cap also holds the other round's
+  cap. Merging it too would leave the other band without its cap, so it
+  would no longer recognize for a later edit. The merge now takes a
+  selected subset of a planned group
+  (`heal::unify_faces_with_history_selecting`): the continued face and the
+  edited group's caps. Caps of every other recognized group are left as
+  they stand.
+- **History.** Absorbed caps are recorded deleted. The face each cap
+  continues keeps one source, so the other round and its caps are carried
+  one to one.
+- **The move route's gate.** The move route ran only when the translation
+  refused on a blend face reaching a non-invariant support face. The
+  translation also refuses with "boundary edge N reaches non-invariant
+  unmoved face M" for the same neighbourhood (a top-edge round beside a
+  boss). That message now opens the route too.
+- **Refusal detail.** When the group route is tried and fails, its error is
+  appended to the composed move refusal (`; blend group route failed
+  (...)`). The kind and code are unchanged.
+
+### Results
+
+RESULTS_PLACEHOLDER
+
+### Tests
+
+`crates/operations/tests/regress_blend_group_seam_caps.rs` builds five
+generator bodies and one control:
+
+- seed 21 (a tall boss on a block corner) and seed 115 (narrow seam rounds):
+  every band resized smaller and larger through `resize_blend`, and the
+  journaled resize;
+- seed 353 (a boss level with the block top), seed 187 (top-edge rounds
+  beside a boss) and seed 998 (a rounded side carrying a lower boss): block
+  sides moved both ways through `push_pull::move_faces`, and the
+  journaled and prepared moves.
+
+Each result is checked against the part built fresh at the new radius or
+side:
+
+- strict validation and a closed manifold mesh;
+- the face census by surface type;
+- volume to 1e-9;
+- every vertex of each body on a face of the other.
+
+The band-resize history test checks that the edited round's own caps are
+deleted, that every result face has one source, and that the other round
+keeps its two caps. The refusal tests check that a radius the merged copy
+cannot round (40 on seed 21), a move the sharp body cannot make (seed 998
+by +0.75, which inverts an edge) and a move past the boss (seed 114) keep
+their refusal and leave the arena byte for byte unchanged. The seed 998
+refusal names the group route's failure. Nine of the eleven tests fail on
+main; the two that pass there are the refusal tests.
+
+### Follow-ups
+
+- **Seam rounds still refused (17 `blend_radius` cases, seeds 318, 432 and
+  949).** On seeds 318 and 949 recognition stops: no band ends at the
+  corner. On seed 432 the second band's cap sits under a chamfer at
+  `z = 23`, and is coplanar with no face.
+- **Chamfer end caps (18 cases, seeds 74, 519 and 724).** A chamfer's own
+  end cap faces the round's sharp edge, and recognition reads it as a
+  support the sharp edge misses.
+- **Torus corners (4 cases, seed 217).** Removal of the third band fails
+  where three rounds meet.
+- **Sharp moves that change topology (about 20 `move_face` cases).** The
+  group route reaches the sharp move, and the move refuses because the
+  side crosses the boss (`support-surface intersection produced …`,
+  `lost its source trim branch`, `moved source vertex …`). These are the
+  `move_face` topology-change classes.
+- **Gated moves (seeds 114, 201, 319, 353, 366, 667, 692, 820, 950,
+  997).** The translation refuses before the group route is tried: a line
+  edge that would reverse, a swept face reaching a nonadjacent face, or a
+  blend face reaching a cylinder support.
