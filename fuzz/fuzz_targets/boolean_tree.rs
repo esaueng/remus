@@ -260,6 +260,7 @@ fn check_self_fuse(topo: &Topology, root: remus_topology::solid::SolidId, before
     use remus_operations::boolean::{BooleanOp, boolean};
     use remus_operations::copy::copy_solid;
 
+    let voids = inv::mouth_voids(topo, root);
     let mut t = topo.clone();
     let Ok(twin) = copy_solid(&mut t, root) else {
         return;
@@ -271,7 +272,7 @@ fn check_self_fuse(topo: &Topology, root: remus_topology::solid::SolidId, before
         return;
     };
     inv::assert_closed_manifold("fuse(a, a)", &after);
-    inv::assert_holes_preserved("fuse(a, a)", before, &after);
+    inv::assert_holes_preserved("fuse(a, a)", before, &after, &voids, &t, fused);
 
     let (Some(v0), Some(v1)) = (inv::measure(topo, root), inv::measure(&t, fused)) else {
         return;
