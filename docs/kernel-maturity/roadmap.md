@@ -1246,6 +1246,29 @@ moves and a cut (`io/tests/hammer_crossing_memo_oracle.rs`) and under eviction
 the bounding box, so the measurement deflection clamp re-meshes every face
 (owner decision D1).
 
+#### PERF-O06-LC: line–NURBS reach certificate
+
+Locally qualified — `intersect_line_nurbs_with_grid` returns no hits, without
+the seed scan, Newton or the completion pass, for a line that stays farther
+than twice `line_hit_reach` from every knot span's control hull: the span-block
+tree's boxes first, then each span's two plane-distance control values in the
+completion pass's rebased frame, each with twice its rounding allowance. Every
+hit either pass reports lies within that reach, so the result is the empty one
+the passes would return. The [deepdive census](../performance/deepdive-2026-12-04.md)
+found 339 of 762 holder edge-relation calls returning nothing while spending
+59% of their Newton iterations; the certificate clears 141 of them. Native
+(`profiling`, cold caches, interleaved medians): holder `solid_edge_relations`
+51.6 → 47.5 ms (−7.8%), `recognize_features` 74.8 → 73.2 ms (−2.2%);
+validation and the face move unchanged. Relations and recognition output are
+byte-identical to `main`; `line/certificate_tests.rs` compares the full solver
+bit for bit on random, near-miss and far-origin lines, and asserts no line within
+reach is certified. The certificate declines, leaving the full solver, where its
+hull bound or its arithmetic could fail: knot vectors not exactly non-decreasing,
+weights not finite and positive, coordinates beyond `2⁵⁰⁰` or direction
+components beyond `2²⁵⁰`. Remaining: empty calls whose lines pass inside a span's
+control hull (a Bézier-level certificate), and the 30% of iterations spent on
+seeds converging to a root already found.
+
 
 <details>
 <summary>Import, export and serialization</summary>
