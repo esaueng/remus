@@ -1,7 +1,8 @@
-//! The verify-after rung of an outward planar face move: the boolean
-//! construction of the moved face, for moves whose result does not have the
-//! source's topology, accepted only when it matches the edit's reading point
-//! by point.
+//! The verify-after rung of a planar face move: the boolean construction of
+//! the moved face, for moves whose result does not have the source's
+//! topology, accepted only when it matches the edit's reading point by
+//! point. This module reads an outward move; a move into the body past a
+//! boss it uncovers is read by [`inward`].
 //!
 //! The topology-preserving rebuild (`remus_offset`'s planar move) keeps every
 //! face, edge and vertex, so it cannot build a move that takes the face past
@@ -70,7 +71,10 @@
 //! independently built witness:
 //!
 //! - **Soundness.** The candidate is strictly valid, meshes closed and
-//!   manifold, and has as many shells as the source, each connected.
+//!   manifold, and has as many shells as the source, each connected. Every
+//!   edge lies on each face it bounds, at its ends and at interior points
+//!   (the strict validator reads vertices only, and the boolean engine can
+//!   leave a chord where a section met a cylinder wall along a line).
 //! - **Its surface lies on `E`'s.** Every vertex, edge point, sampled mesh
 //!   vertex and point inside every face of the candidate lies within the
 //!   band of the boundary of `S` or `P`, and is not decidedly inside or
@@ -106,6 +110,8 @@ use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
 use super::wall_boolean::{Side, SourceReader, connected_like_source, side};
+
+mod inward;
 use super::wall_witness::clip;
 use crate::boolean::{BooleanOp, boolean};
 use crate::tessellate::{TriangleMesh, tessellate_solid};
@@ -132,6 +138,9 @@ const LEAN_TOLERANCE: f64 = 0.1;
 const DESCENT_DEFLECTIONS: f64 = 10.0;
 /// At most this many interior points of each result face are read.
 const FACE_POINTS: usize = 8;
+/// Each edge of a result is read at this many parameters, less its ends
+/// ([`edges_on_faces`]).
+const EDGE_STEPS: usize = 8;
 
 /// The slab the move fills, in a frame on the moved plane: a point `p` has
 /// coordinates `s = (p − origin)·u`, `t = (p − origin)·v` and level
@@ -185,6 +194,9 @@ pub(super) fn boolean_rung(
     distance: f64,
     seed: u64,
 ) -> Result<(Topology, SolidId), Disagreement> {
+    if distance < 0.0 {
+        return inward::rung(source, solid, faces, -distance, seed);
+    }
     let slab = read_slab(source, solid, faces, distance)?;
     construction_understands(source, solid, faces, &slab)?;
     let depth = witness_depth(source, solid, faces, &slab)?;
@@ -204,7 +216,7 @@ pub(super) fn boolean_rung(
     // finished the same way; the first accepted is kept.
     for finish in [Finish::Unified, Finish::PlanesUnified, Finish::Fused] {
         let mut attempt = || -> Result<(Topology, SolidId), Disagreement> {
-            let (topo, candidate) = finish.apply(&fused_topo, fused, &fused_descents)?;
+            let (topo, candidate) = finish.finished(&fused_topo, fused, &fused_descents)?;
             let finished = WITNESSES
                 .iter()
                 .zip(witnesses.iter_mut())
@@ -216,7 +228,7 @@ pub(super) fn boolean_rung(
                     });
                     let finished = match built {
                         Ok((witness_topo, body, descents)) => {
-                            finish.apply(witness_topo, *body, descents)
+                            finish.finished(witness_topo, *body, descents)
                         }
                         Err(Disagreement(reason)) => Err(Disagreement(reason.clone())),
                     };
@@ -275,16 +287,56 @@ fn accepted(
 
 /// The selection's plane, its sides and the slab they bound, after checking
 /// every face across the selection is a side or a boss wall.
-#[allow(clippy::too_many_lines)]
 fn read_slab(
     topo: &Topology,
     solid: SolidId,
     faces: &[FaceId],
     distance: f64,
 ) -> Result<Slab, Disagreement> {
+    let section = read_section(topo, solid, faces, distance, Way::Outward)?;
+    left_out_is_material(topo, solid, faces, &section.slab, &section.edges)?;
+    Ok(section.slab)
+}
+
+/// Which way the selection moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// Along its outward normal: the slab fills.
+    Outward,
+    /// Into the body: the slab empties but for the bosses it keeps
+    /// ([`inward`]).
+    Inward,
+}
+
+/// The selection's section, read on its plane by [`read_section`].
+struct Section {
+    /// The slab over the section, from the selection's plane outward by the
+    /// move's magnitude.
+    slab: Slab,
+    /// The selection's edges in the section's frame, each face's own.
+    edges: Vec<[[f64; 2]; 2]>,
+    /// Planes along `n` across a selection edge that do not hold the
+    /// selection (a boss cap below the face's top), by face index.
+    notches: Vec<usize>,
+}
+
+/// The selection's plane, its sides and the slab they bound over `distance`
+/// (the move's magnitude), after checking every face across the selection
+/// is a side, a boss wall or a plane along the move.
+#[allow(clippy::too_many_lines)]
+fn read_section(
+    topo: &Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    distance: f64,
+    way: Way,
+) -> Result<Section, Disagreement> {
     let tolerance = Tolerance::new();
     if !distance.is_finite() || distance <= tolerance.linear {
-        return disagree("the move is not outward");
+        return disagree(match way {
+            Way::Outward => "the move is not outward",
+            Way::Inward => "the move is not inward",
+        });
     }
     let Some(&first) = faces.first() else {
         return disagree("the move selects no face");
@@ -385,6 +437,7 @@ fn read_slab(
     // wall. The selection's edges across a notch or a wall bound the part
     // of the section the selection leaves out.
     let mut sides: std::collections::BTreeMap<usize, [f64; 3]> = std::collections::BTreeMap::new();
+    let mut notches: Vec<usize> = Vec::new();
     let mut walls: Vec<FaceId> = Vec::new();
     let mut boss: Option<remus_math::surfaces::CylindricalSurface> = None;
     // The selection's edges in the section's frame, each face's own: an edge
@@ -422,6 +475,8 @@ fn read_slab(
                         };
                         if holds_selection(plane) {
                             sides.insert(neighbour.index(), plane);
+                        } else if !notches.contains(&neighbour.index()) {
+                            notches.push(neighbour.index());
                         }
                     }
                     FaceSurface::Cylinder(cylinder) => {
@@ -532,11 +587,39 @@ fn read_slab(
             return disagree("a face the move extends meets a blend");
         }
     }
+    let side_planes: Vec<[f64; 3]> = sides.values().copied().collect();
+    let corners = section_corners(&side_planes, 4.0 * scale, on)?;
+    let slab = Slab {
+        origin,
+        n,
+        u,
+        v,
+        sides: sides.values().copied().collect(),
+        section: corners,
+        distance,
+        side_faces: sides.keys().copied().collect(),
+        on,
+    };
+    Ok(Section {
+        slab,
+        edges: selection_edges,
+        notches,
+    })
+}
+
+/// The section the half-planes `sides` bound: a square of half-width
+/// `half` about the frame's origin clipped by each, its doubled corners
+/// merged (a side through a corner leaves it twice), and each corner where
+/// exactly two sides meet taken as their lines' intersection rather than
+/// the clip's interpolation along the far square, so a corner of two sides
+/// along the frame's axes is exact. Declines a section that reaches the
+/// square's edge (open) or has fewer than three corners.
+fn section_corners(sides: &[[f64; 3]], half: f64, on: f64) -> Result<Vec<[f64; 2]>, Disagreement> {
+    let tolerance = Tolerance::new();
     // The sides' half-planes clipped from a square far round the selection;
     // a section that reaches the square's edge is unbounded.
-    let half = 4.0 * scale;
     let mut section = vec![[-half, -half], [half, -half], [half, half], [-half, half]];
-    for &[a, b, c] in sides.values() {
+    for &[a, b, c] in sides {
         section = clip(&section, [a, b], c);
         if section.len() < 3 {
             return disagree("the selection's sides bound no section");
@@ -567,19 +650,30 @@ fn read_slab(
     if corners.len() < 3 {
         return disagree("the selection's sides bound no section");
     }
-    let slab = Slab {
-        origin,
-        n,
-        u,
-        v,
-        sides: sides.values().copied().collect(),
-        section: corners,
-        distance,
-        side_faces: sides.keys().copied().collect(),
-        on,
-    };
-    left_out_is_material(topo, solid, faces, &slab, &selection_edges)?;
-    Ok(slab)
+    // Each corner where exactly two sides meet, as their lines' intersection
+    // rather than the clip's interpolation along the far square: a corner of
+    // two sides along the frame's axes is then exact, so the prism's faces
+    // lie on the source's planes and not a rounding off them.
+    for corner in &mut corners {
+        let through: Vec<[f64; 3]> = sides
+            .iter()
+            .copied()
+            .filter(|&[a, b, c]| (a.mul_add(corner[0], b * corner[1]) - c).abs() <= on)
+            .collect();
+        if let [[a0, b0, c0], [a1, b1, c1]] = through[..] {
+            let det = a0.mul_add(b1, -(a1 * b0));
+            if det.abs() > tolerance.angular {
+                let exact = [
+                    c0.mul_add(b1, -(c1 * b0)) / det,
+                    a0.mul_add(c1, -(a1 * c0)) / det,
+                ];
+                if (exact[0] - corner[0]).hypot(exact[1] - corner[1]) <= on {
+                    *corner = exact;
+                }
+            }
+        }
+    }
+    Ok(corners)
 }
 
 /// A face's box in the slab's frame: `[s, t, w]` lows and highs, from the
@@ -679,7 +773,6 @@ fn trace(topo: &Topology, face: FaceId, slab: &Slab) -> Result<Trace, Disagreeme
 /// gap between two bosses) declines. No face then crosses the trapezoid's
 /// interior, so it is wholly inside or wholly outside the source, and its
 /// midpoint, classified exactly, decides; it must be inside.
-#[allow(clippy::too_many_lines)]
 fn left_out_is_material(
     topo: &Topology,
     solid: SolidId,
@@ -687,6 +780,88 @@ fn left_out_is_material(
     slab: &Slab,
     selection_edges: &[[[f64; 2]; 2]],
 ) -> Result<(), Disagreement> {
+    let on = slab.on;
+    let trapezoids = left_out_trapezoids(slab, selection_edges)?;
+    // The faces that may reach `L`: everything but the selection and the
+    // sides, whose planes bound the section.
+    let mut skip: std::collections::BTreeSet<usize> =
+        faces.iter().map(|face| face.index()).collect();
+    skip.extend(slab.side_faces.iter().copied());
+    let mut boxes = Vec::new();
+    for face in solid_faces(topo, solid)? {
+        if !skip.contains(&face.index()) {
+            boxes.push((local_box(topo, face, slab)?, trace(topo, face, slab)?));
+        }
+    }
+    let classifier = prepare(topo, solid)?;
+    let options = ClassifyOptions::default();
+    for trapezoid in &trapezoids {
+        // A trapezoid of `L`: no source face may meet its interior on the
+        // plane. A traced carrier meets the plane only on its lines, which
+        // must miss the trapezoid; any other face must lie on the plane's
+        // outer side.
+        let corners = trapezoid.corners;
+        let (s0, s1) = (corners[0][0], corners[1][0]);
+        let t_low = corners[0][1].min(corners[1][1]);
+        let t_high = corners[2][1].max(corners[3][1]);
+        let misses = |&[a, b, c]: &[f64; 3]| {
+            let sides = corners.map(|[s, t]| a.mul_add(s, b * t) - c);
+            sides.iter().all(|&side| side >= -on) || sides.iter().all(|&side| side <= on)
+        };
+        for ([box_low, box_high], trace) in &boxes {
+            let meets = box_low[0] <= s1 + on
+                && box_high[0] >= s0 - on
+                && box_low[1] <= t_high + on
+                && box_high[1] >= t_low - on
+                && box_low[2] <= on
+                && box_high[2] >= -on;
+            let crosses = meets
+                && match trace {
+                    Trace::Lines(lines) => !lines.iter().all(misses),
+                    Trace::Coplanar => true,
+                    Trace::Unread => box_low[2] < -on,
+                };
+            if crosses {
+                return disagree(
+                    "a face meets the moved plane where the selection leaves the section out",
+                );
+            }
+        }
+        let point = slab.world([trapezoid.middle[0], trapezoid.middle[1], 0.0]);
+        match classifier
+            .classify_point(point, &options)
+            .map_err(|error| Disagreement(format!("classification failed: {error}")))?
+        {
+            PointClassification::Inside => {}
+            PointClassification::Outside | PointClassification::OnBoundary => {
+                return disagree(
+                    "the part of the section the selection leaves out is not material",
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A trapezoid of the part `L` of the section the selection leaves out, in
+/// the section's frame.
+struct Trapezoid {
+    /// `[s0, low(s0)], [s1, low(s1)], [s1, high(s1)], [s0, high(s0)]`.
+    corners: [[f64; 2]; 4],
+    /// A point inside it, halfway between its sides and its two edges.
+    middle: [f64; 2],
+}
+
+/// The part `L` of the section the selection leaves out, as trapezoids.
+///
+/// The section and the selection's edges cut the plane into trapezoids
+/// between consecutive vertex abscissae `s`, each wholly in the selection
+/// or wholly in `L` (the edges cross only at vertices); a trapezoid is in
+/// the selection when an odd number of its edges lie below it.
+fn left_out_trapezoids(
+    slab: &Slab,
+    selection_edges: &[[[f64; 2]; 2]],
+) -> Result<Vec<Trapezoid>, Disagreement> {
     use remus_math::compact_sort::CompactSort;
     let on = slab.on;
     let count = slab.section.len();
@@ -711,24 +886,12 @@ fn left_out_is_material(
             cuts.push(value);
         }
     }
-    // The faces that may reach `L`: everything but the selection and the
-    // sides, whose planes bound the section.
-    let mut skip: std::collections::BTreeSet<usize> =
-        faces.iter().map(|face| face.index()).collect();
-    skip.extend(slab.side_faces.iter().copied());
-    let mut boxes = Vec::new();
-    for face in solid_faces(topo, solid)? {
-        if !skip.contains(&face.index()) {
-            boxes.push((local_box(topo, face, slab)?, trace(topo, face, slab)?));
-        }
-    }
-    let classifier = prepare(topo, solid)?;
-    let options = ClassifyOptions::default();
     // The ordinate of a segment spanning `[s0, s1]` at `s`.
     let at = |[a, b]: [[f64; 2]; 2], s: f64| {
         let fraction = ((s - a[0]) / (b[0] - a[0])).clamp(0.0, 1.0);
         (b[1] - a[1]).mul_add(fraction, a[1])
     };
+    let mut trapezoids = Vec::new();
     for window in cuts.windows(2) {
         let (s0, s1) = (window[0], window[1]);
         let middle = 0.5 * (s0 + s1);
@@ -770,51 +933,13 @@ fn left_out_is_material(
             if !inside_section || below % 2 == 1 {
                 continue;
             }
-            // A trapezoid of `L`: no source face may meet its interior on
-            // the plane. A traced carrier meets the plane only on its lines,
-            // which must miss the trapezoid; any other face must lie on the
-            // plane's outer side.
-            let t_low = low.1.min(low.2);
-            let t_high = high.1.max(high.2);
-            let corners = [[s0, low.1], [s1, low.2], [s1, high.2], [s0, high.1]];
-            let misses = |&[a, b, c]: &[f64; 3]| {
-                let sides = corners.map(|[s, t]| a.mul_add(s, b * t) - c);
-                sides.iter().all(|&side| side >= -on) || sides.iter().all(|&side| side <= on)
-            };
-            for ([box_low, box_high], trace) in &boxes {
-                let meets = box_low[0] <= s1 + on
-                    && box_high[0] >= s0 - on
-                    && box_low[1] <= t_high + on
-                    && box_high[1] >= t_low - on
-                    && box_low[2] <= on
-                    && box_high[2] >= -on;
-                let crosses = meets
-                    && match trace {
-                        Trace::Lines(lines) => !lines.iter().all(misses),
-                        Trace::Coplanar => true,
-                        Trace::Unread => box_low[2] < -on,
-                    };
-                if crosses {
-                    return disagree(
-                        "a face meets the moved plane where the selection leaves the section out",
-                    );
-                }
-            }
-            let point = slab.world([middle, t, 0.0]);
-            match classifier
-                .classify_point(point, &options)
-                .map_err(|error| Disagreement(format!("classification failed: {error}")))?
-            {
-                PointClassification::Inside => {}
-                PointClassification::Outside | PointClassification::OnBoundary => {
-                    return disagree(
-                        "the part of the section the selection leaves out is not material",
-                    );
-                }
-            }
+            trapezoids.push(Trapezoid {
+                corners: [[s0, low.1], [s1, low.2], [s1, high.2], [s0, high.1]],
+                middle: [middle, t],
+            });
         }
     }
-    Ok(())
+    Ok(trapezoids)
 }
 
 /// How deep behind the moved plane the witness's prism starts: half the
@@ -1038,6 +1163,48 @@ fn on_carrier(surface: &FaceSurface, point: Point3) -> Option<Point3> {
     }
 }
 
+/// Every edge of `solid` lies on each planar or cylindrical face it bounds:
+/// points at [`EDGE_STEPS`] interior parameters of its domain stand within
+/// `band` of the face's carrier. The boolean engine can leave a chord where
+/// an arc belongs on a face it split (a boss's foot circle where the cut's
+/// floor lay a rounding off the source's), with a tight tolerance the
+/// validator does not read against the face; such a body is not the edit.
+/// Faces on other carriers are left to the reading's samples.
+fn edges_on_faces(topo: &Topology, solid: SolidId, band: f64) -> Result<(), Disagreement> {
+    for face in solid_faces(topo, solid)? {
+        let surface = topo.face(face)?.surface();
+        match surface {
+            FaceSurface::Plane { .. } | FaceSurface::Cylinder(_) => {}
+            FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_)
+            | FaceSurface::Nurbs(_) => continue,
+        }
+        for edge in face_edges(topo, face)? {
+            let data = topo.edge(edge)?;
+            let (t0, t1) = data
+                .strict_domain()
+                .map_err(|error| Disagreement(format!("an edge of the result: {error}")))?;
+            let start = topo.vertex(data.start())?.point();
+            let end = topo.vertex(data.end())?.point();
+            for step in 1..EDGE_STEPS {
+                #[allow(clippy::cast_precision_loss)]
+                let fraction = step as f64 / EDGE_STEPS as f64;
+                let point = data.curve().evaluate_with_endpoints(
+                    (t1 - t0).mul_add(fraction, t0),
+                    start,
+                    end,
+                );
+                let off = on_carrier(surface, point).map(|foot| (foot - point).length());
+                if off.is_none_or(|off| off > band) {
+                    return disagree("an edge of the result leaves a face it bounds");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// One way of finishing a fused body: unified (keeping a full-turn band's
 /// seam), with only its planar faces unified, or as fused. A merge never
 /// joins faces that come from two source faces, or from an unknown one, so
@@ -1056,6 +1223,22 @@ impl Finish {
             Self::PlanesUnified => "planes unified",
             Self::Fused => "fused",
         }
+    }
+
+    /// [`Self::apply`], then with split straight edges joined
+    /// ([`join_split_lines`]): the body the rung accepts or compares. Layers
+    /// of a witness are only [`Self::apply`]d between fuses.
+    fn finished(
+        self,
+        fused_topo: &Topology,
+        fused: SolidId,
+        descents: &std::collections::BTreeMap<usize, Descent>,
+    ) -> Result<(Topology, SolidId), Disagreement> {
+        let (mut topo, solid) = self.apply(fused_topo, fused, descents)?;
+        if !matches!(self, Self::Fused) {
+            join_split_lines(&mut topo, solid)?;
+        }
+        Ok((topo, solid))
     }
 
     /// `fused` finished this way, on a private arena.
@@ -1115,6 +1298,39 @@ impl Finish {
     }
 }
 
+/// The box with these `corners` (in the slab's frame) meets the closed slab
+/// at most on its boundary: it lies on the outer side of the moved plane,
+/// of the slab's far level, or of a side, to within the slab's `on` band.
+/// A face inside such a box (a boss wall tangent to the moved plane, a cap
+/// whose edge stands on a side) touches the slab and never enters it, so
+/// the union keeps it as it stands, as a fresh part does.
+fn touches_only(corners: &[[f64; 3]], slab: &Slab) -> bool {
+    let on = slab.on;
+    corners.iter().all(|&[_, _, w]| w <= on)
+        || corners.iter().all(|&[_, _, w]| w >= slab.distance - on)
+        || slab.sides.iter().any(|&[a, b, c]| {
+            corners
+                .iter()
+                .all(|&[s, t, _]| a.mul_add(s, b * t) - c >= -on)
+        })
+}
+
+/// Join every pair of straight edges split by a vertex that carries nothing
+/// else: two pieces of one segment between the same two faces
+/// ([`super::arc_merge::merge_lines_at`]). The fuse leaves such vertices
+/// where the slab's corners met the source (a block corner cut at a boss
+/// cap's level); a fresh part has one edge there, and a later move of
+/// either face cannot place a vertex that no third face fixes. Every point
+/// of the body stays where it was, within the joined edges' tolerances.
+/// Arcs of one circle are left as they are: the partial-wall certificates
+/// read a boss's rim arcs as the fuse cut them.
+fn join_split_lines(topo: &mut Topology, solid: SolidId) -> Result<(), Disagreement> {
+    for vertex in remus_topology::explorer::solid_vertices(topo, solid)? {
+        super::arc_merge::merge_lines_at(topo, solid, vertex)?;
+    }
+    Ok(())
+}
+
 /// Every source face whose box meets the slab is one the union reads as
 /// material it keeps. See the module docs.
 fn construction_understands(
@@ -1165,7 +1381,7 @@ fn construction_understands(
                 .iter()
                 .all(|&[s, t, _]| a.mul_add(s, b * t) - c > margin)
         });
-        if below || above || beside {
+        if below || above || beside || touches_only(&corners, slab) {
             continue;
         }
         let data = topo.face(face)?;
@@ -1348,6 +1564,7 @@ fn matches_reading(
     let band = SURFACE_REL.mul_add(part, SURFACE_ABS);
     let decide = DECIDE_BANDS * band;
     let result_mesh = sound(topo, result, deflection, "the result")?;
+    edges_on_faces(topo, result, band)?;
     let source_mesh = tessellate_solid(source, solid, deflection)?;
     let options = ClassifyOptions {
         tolerance: band,
@@ -1494,7 +1711,19 @@ fn slab_boundary(slab: &Slab, seed: u64) -> Vec<[f64; 3]> {
             }
         }
     }
-    // The far cap: a fan of rings about the section's vertex centroid.
+    points.extend(cap_samples(slab, seed, slab.distance));
+    points
+}
+
+/// Samples of the slab's section at level `level` in its frame: a fan of
+/// rings about the section's vertex centroid, standing off its edges.
+fn cap_samples(slab: &Slab, seed: u64, level: f64) -> Vec<[f64; 3]> {
+    #[allow(clippy::cast_precision_loss)]
+    let phase = (seed % 997) as f64 / 997.0;
+    #[allow(clippy::cast_precision_loss)]
+    let fraction = |index: usize| (index as f64 + 0.25 + 0.5 * phase) / FACE_STEPS as f64;
+    let count = slab.section.len();
+    let mut points = Vec::with_capacity(count * FACE_STEPS * FACE_STEPS);
     #[allow(clippy::cast_precision_loss)]
     let centre = slab.section.iter().fold([0.0, 0.0], |[a, b], &[s, t]| {
         [a + s / count as f64, b + t / count as f64]
@@ -1510,7 +1739,7 @@ fn slab_boundary(slab: &Slab, seed: u64) -> Vec<[f64; 3]> {
                 points.push([
                     (edge[0] - centre[0]).mul_add(out, centre[0]),
                     (edge[1] - centre[1]).mul_add(out, centre[1]),
-                    slab.distance,
+                    level,
                 ]);
             }
         }
