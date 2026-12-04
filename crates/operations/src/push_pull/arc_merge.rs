@@ -49,6 +49,11 @@ const PARAMETER_ULPS: f64 = 16.0;
 /// difference and a sum of three nonnegative terms can lose.
 const OUTWARD_ULPS: f64 = 32.0;
 
+/// An absolute pad above anything underflow can lose from a norm: a squared
+/// component is lost or coarsened only below `2⁻¹⁰²²`, so a norm loses less
+/// than `2⁻⁵⁰⁰ ≈ 3e-151` to it. Far below every tolerance an edge carries.
+const UNDERFLOW_PAD: f64 = 1e-150;
+
 /// The refusal of a rebuilt rim arc whose end slid past its other end.
 const LOST_TRIM_BRANCH: &str = "rebuilt analytic edge lost its source trim branch";
 
@@ -455,8 +460,10 @@ fn joined_edge(
 /// nonnegative norms (squares, a square root, a hypotenuse, additions)
 /// carries, so a bound computed in floating point never falls below its exact
 /// value: an absolute pad smaller than half an ulp of `x` would round away.
+/// The absolute [`UNDERFLOW_PAD`] covers what a relative pad cannot: norms
+/// whose squares underflow (to zero, or to a few subnormal bits).
 fn outward(x: f64) -> f64 {
-    (OUTWARD_ULPS * f64::EPSILON).mul_add(x, x)
+    (OUTWARD_ULPS * f64::EPSILON).mul_add(x, x) + UNDERFLOW_PAD
 }
 
 /// An upper bound on `|a(t) − b(t)|` over every parameter `t`, from each
@@ -650,7 +657,14 @@ mod tests {
         let b = circle([d, e, 0.0], r);
         assert!(circle_deviation(&a, &b) > d);
         assert!(outward(d) > d);
-        // Identical carriers still bound at zero, so they keep joining.
+        // Re-check of the fix: circles the smallest subnormal apart, whose
+        // squared offset underflows to zero, bound above zero, so zero
+        // tolerances refuse them.
+        let s = f64::from_bits(1);
+        let (tiny_a, tiny_b) = (circle([0.0, 0.0, 0.0], s), circle([s, 0.0, 0.0], s));
+        assert!(circle_deviation(&tiny_a, &tiny_b) >= s);
+        assert!(outward(0.0) > 0.0);
+        // Identical carriers still bound near zero, so they keep joining.
         assert!(circle_deviation(&a, &a) <= 2.0 * PARAMETER_ULPS * f64::EPSILON * r * 2.0);
     }
 
