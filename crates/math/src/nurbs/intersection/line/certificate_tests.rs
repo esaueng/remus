@@ -8,7 +8,9 @@
 //! beside its edge at multiples of the solver's reach, and the same lines
 //! with their origins slid far along them; the surfaces include a flat
 //! patch, a many-span bicubic and a rational quarter cylinder, scaled and
-//! moved far from the origin.
+//! moved far from the origin. The review's reproducers (coordinates near
+//! `f64::MAX`, slightly decreasing knots, negative weights) must decline and
+//! keep their hits.
 
 #![allow(clippy::unwrap_used, clippy::cast_precision_loss)]
 
@@ -340,5 +342,143 @@ fn crossing_lines_and_foreign_grids_are_never_certified() {
     ));
     assert!(subdivision::line_misses_surface(
         &surface, &grid.hull, far_line
+    ));
+}
+
+/// Solve one line both ways on `surface` (11 seed samples) and require hits
+/// and no certificate: the review's reproductions of a certificate that
+/// dropped real hits.
+fn assert_hits_kept(surface: &NurbsSurface, origin: Point3, dir: Vec3) {
+    let grid = LineSurfaceSeedGrid::for_surface(surface, 11);
+    let mut tally = Tally::default();
+    assert!(!check_line(surface, &grid, origin, dir, &mut tally));
+    assert_eq!(tally.with_hits, 1, "{tally:?}");
+}
+
+/// A degree-(1, 1) strip of rows each duplicated across `v`.
+fn ruled_rows(knots_u: Vec<f64>, rows: &[Point3]) -> NurbsSurface {
+    NurbsSurface::new(
+        1,
+        1,
+        knots_u,
+        vec![0.0, 0.0, 1.0, 1.0],
+        rows.iter().map(|&p| vec![p, p]).collect(),
+        vec![vec![1.0; 2]; rows.len()],
+    )
+    .unwrap()
+}
+
+/// Near `f64::MAX` the slab test's `lo − o` overflowed to `−∞` and dropped
+/// the block holding the hit (review of #2160, finding 1).
+#[test]
+fn slab_overflow_near_max_declines() {
+    let b = 221.0 / 128.0 * 2.0_f64.powi(1023);
+    let a = 63.0 / 32.0 * 2.0_f64.powi(1023);
+    let mut rows = vec![Point3::new(-b, -b / 4.0, 0.0)];
+    rows.extend([Point3::new(-b, -b / 4.0, 1e300); 4]);
+    rows.push(Point3::new(a, a, 1e300));
+    let surface = ruled_rows(vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 5.0], &rows);
+    assert_hits_kept(
+        &surface,
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(17.0 / 16.0, 17.0 / 64.0, 0.0),
+    );
+}
+
+/// The same scale: a plane distance overflowed to `−∞` and its sign test
+/// cleared the span holding the hit (review of #2160, finding 2).
+#[test]
+fn plane_distance_overflow_near_max_declines() {
+    let b = 221.0 / 128.0 * 2.0_f64.powi(1023);
+    let a = 63.0 / 32.0 * 2.0_f64.powi(1023);
+    let surface = ruled_rows(
+        vec![0.0, 0.0, 1.0, 1.0],
+        &[Point3::new(-b, -b / 4.0, 0.0), Point3::new(a, a, 1e300)],
+    );
+    assert_hits_kept(
+        &surface,
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(17.0 / 16.0, 17.0 / 64.0, 0.0),
+    );
+}
+
+/// The constructor accepts a knot a few ulps below its predecessor; the
+/// basis then turns negative and the surface leaves its control hull
+/// (review of #2160, finding 3).
+#[test]
+fn decreasing_knots_decline() {
+    let delta = 2.0_f64.powi(-51);
+    let row = |y: f64, z: f64| vec![Point3::new(0.0, y, z), Point3::new(1.0, y, z)];
+    let surface = NurbsSurface::new(
+        2,
+        1,
+        vec![0.0, delta / 2.0, 0.0, delta, delta, delta],
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![row(0.0, 0.0), row(0.0, 1.0), row(1.0, 1.0)],
+        vec![vec![1.0; 2]; 3],
+    )
+    .unwrap();
+    assert!(surface.evaluate(0.0, 0.5).z() < -0.5);
+    assert_hits_kept(
+        &surface,
+        Point3::new(0.0, 0.0, -1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+    );
+}
+
+/// Deserialization skips the constructor's weight check; a negative weight
+/// takes the surface out of its control hull (review of #2160, finding 4).
+#[cfg(feature = "serde")]
+#[test]
+fn deserialized_negative_weights_decline() {
+    let row = |z: f64| vec![Point3::new(0.0, 0.0, z), Point3::new(1.0, 0.0, z)];
+    let valid = NurbsSurface::new(
+        2,
+        1,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![row(0.0), row(1.0), row(0.0)],
+        vec![vec![1.0; 2], vec![0.5; 2], vec![1.0; 2]],
+    )
+    .unwrap();
+    let mut json = serde_json::to_value(&valid).unwrap();
+    json["weights"] = serde_json::json!([[1.0, 1.0], [-0.5, -0.5], [1.0, 1.0]]);
+    let surface: NurbsSurface = serde_json::from_value(json).unwrap();
+    assert!(surface.evaluate(0.5, 0.5).z() < -0.5);
+    assert_hits_kept(
+        &surface,
+        Point3::new(0.0, 0.0, -1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+    );
+}
+
+/// The per-call range check: an origin or a direction too large for the
+/// certificate's arithmetic declines, on an ordinary patch far from the line.
+#[test]
+fn out_of_range_lines_decline() {
+    let place = Placement {
+        scale: 1.0,
+        offset: Vec3::new(0.0, 0.0, 0.0),
+    };
+    let surface = flat(place);
+    let grid = LineSurfaceSeedGrid::for_surface(&surface, 20);
+    let query = |origin: Point3, direction: Vec3| LineQuery {
+        origin,
+        direction,
+        dir_len_sq: direction.dot(direction),
+    };
+    let miss = |origin, direction| {
+        subdivision::line_misses_surface(&surface, &grid.hull, query(origin, direction))
+    };
+    let above = Point3::new(0.5, 0.5, 10.0);
+    assert!(miss(above, Vec3::new(1.0, 0.0, 0.0)));
+    assert!(!miss(above, Vec3::new(2.0_f64.powi(251), 0.0, 0.0)));
+    assert!(!miss(
+        Point3::new(0.5, 2.0_f64.powi(501), 10.0),
+        Vec3::new(0.0, 1.0, 0.0)
+    ));
+    assert!(!miss(
+        Point3::new(f64::NAN, 0.5, 10.0),
+        Vec3::new(1.0, 0.0, 0.0)
     ));
 }

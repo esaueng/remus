@@ -104,6 +104,9 @@ pub(super) struct SpanHull {
     /// Control-point grid size, with the degrees the layout the spans index.
     rows: usize,
     cols: usize,
+    /// Whether [`line_misses_surface`] may certify against this hull: see
+    /// [`hull_bound_holds`].
+    certifiable: bool,
 }
 
 impl SpanHull {
@@ -123,6 +126,7 @@ impl SpanHull {
             axis_magnitude: [0.0; 3],
             rows: cps.len(),
             cols: cps.first().map_or(0, Vec::len),
+            certifiable: hull_bound_holds(surface),
         };
         let root = hull.root();
         if root.leaves() > 0 {
@@ -383,6 +387,49 @@ impl LineFrame {
     }
 }
 
+/// Largest coordinate, of a control point or the line origin, at which
+/// [`line_misses_surface`] certifies: `2⁵⁰⁰`. With every coordinate within
+/// it and every direction component within [`DIRECTION_LIMIT`], no
+/// difference, product, slab-test numerator or dot product the certificate
+/// forms can overflow (the review found a slab numerator and a plane
+/// distance overflowing near `f64::MAX`, either clearing a block that holds
+/// a hit).
+const CERTIFY_LIMIT: f64 = f64::from_bits((1023 + 500) << 52);
+
+/// Largest direction component at which [`line_misses_surface`] certifies:
+/// `2²⁵⁰`, so the rebase's `(centre − O) · d` stays far below overflow.
+const DIRECTION_LIMIT: f64 = f64::from_bits((1023 + 250) << 52);
+
+/// Whether the convex-hull bound the certificate rests on holds for
+/// `surface`, read once per surface: both knot vectors exactly
+/// non-decreasing (the constructor accepts decreases of a few ulps, under
+/// which basis functions turn negative and the surface leaves its control
+/// hull), every weight finite and positive (deserialized surfaces skip the
+/// constructor's check), and every control point finite and within
+/// [`CERTIFY_LIMIT`].
+fn hull_bound_holds(surface: &NurbsSurface) -> bool {
+    let sorted = |knots: &[f64]| {
+        knots.iter().all(|k| k.is_finite()) && knots.windows(2).all(|w| w[0] <= w[1])
+    };
+    sorted(surface.knots_u())
+        && sorted(surface.knots_v())
+        && surface
+            .weights()
+            .iter()
+            .flatten()
+            .all(|&w| w.is_finite() && w > 0.0)
+        && surface
+            .control_points()
+            .iter()
+            .flatten()
+            .all(|p| within_limit(p.0, CERTIFY_LIMIT))
+}
+
+/// Whether every component is within `limit` in magnitude (false on NaN).
+fn within_limit(values: [f64; 3], limit: f64) -> bool {
+    values.iter().all(|x| x.abs() <= limit)
+}
+
 /// Whether no point of `surface` lies within reach of `line`, so neither pass
 /// of [`super::intersect_line_nurbs_with_grid`] can report a hit.
 ///
@@ -413,13 +460,20 @@ impl LineFrame {
 ///   farther than `r` from the caller's.
 ///
 /// Returns `false` (cannot certify) for a hull that does not index
-/// `surface`, or when some span stays within reach.
+/// `surface`, a surface the convex-hull bound may not hold for
+/// ([`hull_bound_holds`]), a line origin or direction outside the range
+/// where no step can overflow, or when some span stays within reach.
 pub(super) fn line_misses_surface(
     surface: &NurbsSurface,
     hull: &SpanHull,
     line: LineQuery,
 ) -> bool {
-    if hull.boxes.is_empty() || !hull.fits(surface) {
+    if hull.boxes.is_empty()
+        || !hull.certifiable
+        || !hull.fits(surface)
+        || !within_limit(line.origin.0, CERTIFY_LIMIT)
+        || !within_limit(line.direction.0, DIRECTION_LIMIT)
+    {
         return false;
     }
     let magnitude = hull.axis_magnitude.iter().copied().fold(0.0_f64, f64::max);
@@ -428,6 +482,9 @@ pub(super) fn line_misses_surface(
         return false;
     }
     let line = rebased_line(hull, line);
+    if !within_limit(line.origin.0, 4.0 * CERTIFY_LIMIT) {
+        return false;
+    }
     let mut pad = rounding_pad(hull, line);
     let frame = LineFrame::new(line, pad);
     let (cleared_f, cleared_g) = (

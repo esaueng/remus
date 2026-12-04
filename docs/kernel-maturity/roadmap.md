@@ -1262,7 +1262,10 @@ found 339 of 762 holder edge-relation calls returning nothing while spending
 validation and the face move unchanged. Relations and recognition output are
 byte-identical to `main`; `line/certificate_tests.rs` compares the full solver
 bit for bit on random, near-miss and far-origin lines, and asserts no line within
-reach is certified. Remaining: empty calls whose lines pass inside a span's
+reach is certified. The certificate declines, leaving the full solver, where its
+hull bound or its arithmetic could fail: knot vectors not exactly non-decreasing,
+weights not finite and positive, coordinates beyond `2⁵⁰⁰` or direction
+components beyond `2²⁵⁰`. Remaining: empty calls whose lines pass inside a span's
 control hull (a Bézier-level certificate), and the 30% of iterations spent on
 seeds converging to a root already found.
 
