@@ -860,3 +860,158 @@ fn bored_plate_rim_removes_to_the_plate() {
     );
     assert_eq!(census(&topo, restoration.solid), census(&topo, plate));
 }
+
+// ---------------------------------------------------------------------------
+// Chamfered boss foot: a filling bevel along a concave circle.
+
+/// A 40 × 40 × 10 block with an r6 boss 25 high fused at its centre, the
+/// foot ring (the concave circle where the boss meets the block top)
+/// bevelled by an equal-distance chamfer of `distance`. Returns the solid
+/// and the fused sharp body's closed-form volume.
+fn chamfered_foot(topo: &mut Topology, distance: f64) -> (SolidId, f64) {
+    let block = make_box(topo, 40.0, 40.0, 10.0).unwrap();
+    let boss = make_cylinder(topo, 6.0, 25.0).unwrap();
+    remus_operations::transform::transform_solid(
+        topo,
+        boss,
+        &remus_math::mat::Mat4::translation(20.0, 20.0, 0.0),
+    )
+    .unwrap();
+    let body = remus_operations::compound_ops::fuse_solids(topo, &[block, boss]).unwrap();
+    remus_operations::heal::unify_faces_checked(topo, body).unwrap();
+    let ring: Vec<EdgeId> = solid_edges(topo, body)
+        .unwrap()
+        .into_iter()
+        .filter(|&edge| {
+            matches!(topo.edge(edge).unwrap().curve(), EdgeCurve::Circle(circle)
+                if (circle.center().z() - 10.0).abs() < 1e-9)
+        })
+        .collect();
+    assert!(!ring.is_empty(), "the foot ring");
+    let chamfered = remus_operations::blend_ops::chamfer_v2(topo, body, &ring, distance, distance)
+        .unwrap()
+        .solid;
+    let sharp = 40.0 * 40.0 * 10.0 + std::f64::consts::PI * 36.0 * 15.0;
+    (chamfered, sharp)
+}
+
+/// The cone face of `solid`.
+fn cone_of(topo: &Topology, solid: SolidId) -> FaceId {
+    let cones: Vec<FaceId> = solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cone(_)))
+        .collect();
+    assert_eq!(cones.len(), 1, "one chamfer cone");
+    cones[0]
+}
+
+/// The bevel is recognized as a concave chamfer band (from itself and from
+/// either support), removed to the fused sharp body exactly (Pappus: the
+/// bevel's triangle `d²/2` swept at its centroid radius `r + d/3`), and
+/// re-chamfered at its recorded distance back to the chamfered volume.
+#[test]
+fn chamfered_boss_foot_removes_to_the_sharp_fuse_and_rechamfers() {
+    for distance in [0.5, 1.5, 3.0] {
+        let label = format!("d{distance}");
+        let mut topo = Topology::new();
+        let (solid, sharp_volume) = chamfered_foot(&mut topo, distance);
+        let bevel = std::f64::consts::TAU * (6.0 + distance / 3.0) * distance * distance / 2.0;
+        let chamfered = verify(&topo, solid, &format!("{label} chamfered"));
+        assert!(
+            (chamfered - (sharp_volume + bevel)).abs() <= 1e-9 * chamfered,
+            "{label}: chamfered {chamfered} vs {}",
+            sharp_volume + bevel
+        );
+        let cone = cone_of(&topo, solid);
+        let boss = boss_of(&topo, solid);
+        let top = top_at(&topo, solid, 10.0);
+        let cluster = recognize_blend_cluster(&topo, solid, cone).unwrap();
+        assert_eq!(cluster.members.len(), 1, "{label}");
+        let member = &cluster.members[0];
+        assert_eq!(member.kind, BlendMemberKind::ChamferBand, "{label}");
+        assert_eq!(member.convexity, Convexity::Concave, "{label}");
+        assert!((member.radius - distance).abs() <= 1e-9, "{label}");
+        let mut supports = vec![boss, top];
+        supports.compact_sort_unstable_by_key(|face| face.index());
+        assert_eq!(member.root_supports, supports, "{label}");
+        for seed in [boss, top] {
+            let from_support = recognize_blend_cluster(&topo, solid, seed).unwrap();
+            assert_eq!(
+                from_support.members, cluster.members,
+                "{label} from support"
+            );
+        }
+        let [step] = cluster.reblend_order.as_slice() else {
+            panic!("{label}: one stage, got {:?}", cluster.reblend_order);
+        };
+        assert_eq!(step.convexity, Convexity::Concave, "{label}");
+
+        let restoration = remove_blend_cluster(&mut topo, solid, &cluster).unwrap();
+        assert_history(&topo, solid, &cluster, &restoration);
+        let sharp = restoration.solid;
+        assert!(
+            solid_faces(&topo, sharp)
+                .unwrap()
+                .iter()
+                .all(|&face| !matches!(topo.face(face).unwrap().surface(), FaceSurface::Cone(_))),
+            "{label}: the bevel is gone"
+        );
+        let volume = verify(&topo, sharp, &format!("{label} sharp"));
+        assert!(
+            (volume - sharp_volume).abs() <= 1e-9 * sharp_volume,
+            "{label}: sharp {volume} vs {sharp_volume}"
+        );
+        let ring = &restoration.sharp_edges[0];
+        assert_eq!(ring.len(), 1, "{label}: one closed sharp circle");
+        match topo.edge(ring[0]).unwrap().curve() {
+            EdgeCurve::Circle(circle) => {
+                assert!((circle.radius() - 6.0).abs() <= 1e-12, "{label}");
+                assert!((circle.center().z() - 10.0).abs() <= 1e-12, "{label}");
+            }
+            other => panic!("{label}: sharp ring is {}", other.type_tag()),
+        }
+        for (probe, expected) in [
+            (
+                Point3::new(20.0 + 6.0 + distance / 4.0, 20.0, 10.0 + distance / 4.0),
+                Outside,
+            ),
+            (Point3::new(20.0 + 5.0, 20.0, 20.0), Inside),
+        ] {
+            assert_eq!(
+                remus_check::classify::classify_point(
+                    &topo,
+                    sharp,
+                    probe,
+                    &remus_check::classify::ClassifyOptions::default()
+                )
+                .unwrap(),
+                expected,
+                "{label}: probe {probe:?}"
+            );
+        }
+
+        let plans = remus_operations::blend_cluster::plan_reblend(
+            &cluster,
+            &restoration.removed,
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        let rebuilt = remus_operations::blend_cluster::reblend_restoration(
+            &mut topo,
+            sharp,
+            &restoration.sharp_edges,
+            &plans,
+        )
+        .unwrap();
+        let again = verify(&topo, rebuilt.solid, &format!("{label} re-chamfered"));
+        assert!(
+            (again - chamfered).abs() <= 1e-9 * chamfered,
+            "{label}: re-chamfered {again} vs {chamfered}"
+        );
+        let cone = cone_of(&topo, rebuilt.solid);
+        let back = recognize_blend_cluster(&topo, rebuilt.solid, cone).unwrap();
+        assert_eq!(back.members.len(), 1, "{label}");
+        assert_eq!(back.members[0].convexity, Convexity::Concave, "{label}");
+    }
+}

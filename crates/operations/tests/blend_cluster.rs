@@ -13,6 +13,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use remus_math::compact_sort::CompactSort;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::OperationsError;
 use remus_operations::blend_cluster::{
@@ -748,5 +749,164 @@ fn foreign_seed_is_invalid() {
     assert!(matches!(
         refusal(recognize_blend_cluster(&topo, solid, face)),
         BlendClusterError::InvalidSeed { .. }
+    ));
+}
+
+/// The edit-qualify generator's seed-112 part (a 71.5 × 67 × 34.5 block
+/// with an r14.25 boss over its `x_min`/`y_min` corner) with its foot ring
+/// bevelled 1.5: the bevel is a cone filling the concave corner where the
+/// boss meets the block top, running from the `x_min` side to the `y_min`
+/// side.
+fn chamfered_corner_boss() -> (Topology, SolidId) {
+    let mut topo = Topology::new();
+    let block = make_box(&mut topo, 71.5, 67.0, 34.5).unwrap();
+    remus_operations::transform::transform_solid(
+        &mut topo,
+        block,
+        &remus_math::mat::Mat4::translation(-0.5, 5.5, 0.0),
+    )
+    .unwrap();
+    let boss = make_cylinder(&mut topo, 14.25, 54.5).unwrap();
+    remus_operations::transform::transform_solid(
+        &mut topo,
+        boss,
+        &remus_math::mat::Mat4::translation(8.0, 12.25, 0.0),
+    )
+    .unwrap();
+    let body = remus_operations::compound_ops::fuse_solids(&mut topo, &[block, boss]).unwrap();
+    remus_operations::heal::unify_faces_checked(&mut topo, body).unwrap();
+    let ring: Vec<EdgeId> = solid_edges(&topo, body)
+        .unwrap()
+        .into_iter()
+        .filter(|&edge| {
+            matches!(topo.edge(edge).unwrap().curve(), EdgeCurve::Circle(circle)
+                if (circle.center().z() - 34.5).abs() < 1e-9)
+        })
+        .collect();
+    assert!(!ring.is_empty());
+    let solid = remus_operations::blend_ops::chamfer_v2(&mut topo, body, &ring, 1.5, 1.5)
+        .unwrap()
+        .solid;
+    (topo, solid)
+}
+
+/// A filling cone bevel is a concave chamfer band: one member at the
+/// recorded setback, rolling on the block top and the boss wall, ending on
+/// the two block sides (boundary faces), restoring the foot circle between
+/// two vertices on those sides. The group is the same from the bevel and
+/// from either support.
+#[test]
+fn chamfered_boss_foot_is_a_concave_chamfer_band() {
+    let (topo, solid) = chamfered_corner_boss();
+    let cone = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cone(_)))
+        .unwrap();
+    let top = plane(&topo, solid, Vec3::new(0.0, 0.0, 1.0), 34.5);
+    let x_min = plane(&topo, solid, Vec3::new(-1.0, 0.0, 0.0), 0.5);
+    let y_min = plane(&topo, solid, Vec3::new(0.0, -1.0, 0.0), -5.5);
+    let wall = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cylinder(_)))
+        .unwrap();
+    let cluster = recognize_blend_cluster(&topo, solid, cone).unwrap();
+    assert!(cluster.seed_is_member);
+    let [member] = cluster.members.as_slice() else {
+        panic!("one member, got {}", cluster.members.len());
+    };
+    assert_eq!(member.kind, BlendMemberKind::ChamferBand);
+    assert_eq!(member.form, BlendMemberForm::Cone);
+    assert_eq!(member.convexity, Convexity::Concave);
+    assert!((member.radius - 1.5).abs() <= 1e-9, "{}", member.radius);
+    let mut supports = vec![top, wall];
+    supports.compact_sort_unstable_by_key(|face| face.index());
+    assert_eq!(member.root_supports, supports);
+    let mut boundary = vec![x_min, y_min];
+    boundary.compact_sort_unstable_by_key(|face| face.index());
+    assert_eq!(cluster.boundary_faces, boundary);
+
+    let [sharp] = cluster.sharp_edges.as_slice() else {
+        panic!("one sharp edge");
+    };
+    let SharpCarrier::Circle {
+        center,
+        axis,
+        radius,
+    } = sharp.carrier
+    else {
+        panic!("the foot is a circle: {:?}", sharp.carrier);
+    };
+    assert!((center - Point3::new(8.0, 12.25, 34.5)).length() <= 1e-9);
+    assert!(axis.cross(Vec3::new(0.0, 0.0, 1.0)).length() <= 1e-12);
+    assert!((radius - 14.25).abs() <= 1e-9);
+    // The ends are where the foot circle crosses the two sides, over the
+    // block: x = -0.5 at y = 12.25 + √(14.25² − 8.5²), and y = 5.5 at
+    // x = 8 + √(14.25² − 6.75²).
+    let ends = sharp.ends.expect("an arc between the two sides");
+    let mut points: Vec<Point3> = ends
+        .iter()
+        .map(|&index| cluster.sharp_vertices[index].point)
+        .collect();
+    points.compact_sort_by(|a, b| a.x().total_cmp(&b.x()));
+    let expected = [
+        Point3::new(-0.5, 12.25 + (14.25_f64 * 14.25 - 8.5 * 8.5).sqrt(), 34.5),
+        Point3::new(8.0 + (14.25_f64 * 14.25 - 6.75 * 6.75).sqrt(), 5.5, 34.5),
+    ];
+    for (point, want) in points.iter().zip(expected) {
+        assert!((*point - want).length() <= 1e-9, "{point:?} vs {want:?}");
+        assert!(on_carrier(sharp.carrier, *point) <= 1e-9);
+    }
+
+    for seed in [top, wall] {
+        let from_support = recognize_blend_cluster(&topo, solid, seed).unwrap();
+        assert_eq!(
+            from_support.members, cluster.members,
+            "seeded from a support"
+        );
+        assert_eq!(from_support.sharp_edges, cluster.sharp_edges);
+    }
+}
+
+/// A filling bevel along a straight concave edge (a plane between a step's
+/// floor and riser) is not read as a chamfer member: only bevels along a
+/// concave circle (a boss foot) are, so nothing depends on this plane.
+#[test]
+fn planar_filling_bevel_is_not_a_chamfer_member() {
+    let mut topo = Topology::new();
+    let floor = make_box(&mut topo, 40.0, 20.0, 10.0).unwrap();
+    let riser = make_box(&mut topo, 20.0, 20.0, 30.0).unwrap();
+    let step = remus_operations::compound_ops::fuse_solids(&mut topo, &[floor, riser]).unwrap();
+    remus_operations::heal::unify_faces_checked(&mut topo, step).unwrap();
+    let corner: Vec<EdgeId> = solid_edges(&topo, step)
+        .unwrap()
+        .into_iter()
+        .filter(|&edge| {
+            let a = edge_point(&topo, edge, 0.0);
+            let b = edge_point(&topo, edge, 1.0);
+            (a.x() - 20.0).abs() < 1e-9
+                && (b.x() - 20.0).abs() < 1e-9
+                && (a.z() - 10.0).abs() < 1e-9
+                && (b.z() - 10.0).abs() < 1e-9
+        })
+        .collect();
+    assert_eq!(corner.len(), 1, "the step's concave edge");
+    let bevelled = remus_operations::blend_ops::chamfer_v2(&mut topo, step, &corner, 2.0, 2.0)
+        .unwrap()
+        .solid;
+    let bevel = solid_faces(&topo, bevelled)
+        .unwrap()
+        .into_iter()
+        .find(|&face| {
+            topo.face(face)
+                .unwrap()
+                .effective_plane_normal()
+                .is_some_and(|normal| normal.x().abs() > 0.1 && normal.z().abs() > 0.1)
+        })
+        .expect("the bevel plane");
+    assert!(matches!(
+        refusal(recognize_blend_cluster(&topo, bevelled, bevel)),
+        BlendClusterError::NoDependentBlends { .. }
     ));
 }

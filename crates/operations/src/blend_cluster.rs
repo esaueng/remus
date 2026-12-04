@@ -64,7 +64,11 @@
 //!   carriers explains it: every point of its contact edges with them, and
 //!   every vertex, lies at one distance from their exact section (the sharp
 //!   edge it replaced); a plane runs along a straight section, a cone is
-//!   coaxial with a circular one; and that edge lies outside the material.
+//!   coaxial with a circular one; and that edge lies outside the material
+//!   (the chamfer cut it off). A cone whose circle lies inside the material
+//!   is a filling bevel along a concave circle (a chamfered boss foot) and is
+//!   read the same way as a concave stripe, re-cut at its distance; a
+//!   filling plane is not read (a step's bevel stays an ordinary face).
 //!   A stripe between two non-member supports restores its sharp edge
 //!   ([`BlendMemberKind::ChamferBand`]); one cut round a member (a seam
 //!   round's foot) collapses with it to a sharp vertex
@@ -326,7 +330,8 @@ pub enum StageBlend {
 /// One suggested re-blend stage.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReblendStep {
-    /// Side the stage rounds (always convex for a chamfer).
+    /// Side the stage rounds (a chamfer stage is convex unless its stripes
+    /// fill a concave circle, a chamfered boss foot).
     pub convexity: Convexity,
     /// Ball radius of the stage, or a chamfer stage's distance.
     pub radius: f64,
@@ -886,8 +891,10 @@ impl<'a> Recognizer<'a> {
     /// end crossing another stripe has vertices between the contacts); a
     /// plane must run along a straight section and a cone be coaxial with a
     /// circular one; and that sharp edge must lie outside the material (the
-    /// chamfer removed it). Tangent edges are read as joints into the next
-    /// stripe of a chain, every other edge as an end.
+    /// chamfer removed it, a convex stripe) or, for a cone only, inside it
+    /// (a filling bevel along a concave circle, a concave stripe). Tangent
+    /// edges are read as joints into the next stripe of a chain, every other
+    /// edge as an end.
     fn chamfer_facts(&self, face: FaceId) -> Result<Option<Facts>, OperationsError> {
         self.chamfer_facts_with(face, true)
     }
@@ -1009,17 +1016,23 @@ impl<'a> Recognizer<'a> {
         let Some((first, second, section, distance, reference)) = found else {
             return Ok(None);
         };
-        // The sharp edge lies outside the face's material side: the chamfer
-        // cut it off. (A filling bevel along a concave edge is not one.)
+        // The sharp edge lies outside the face's material side (the chamfer
+        // cut it off), or, for a filling bevel along a concave circle (a
+        // chamfered boss foot), inside it.
         let Some(foot) = section.project(reference) else {
             return Ok(None);
         };
         let Some(normal) = effective_face_normal(self.topo, face, reference) else {
             return Ok(None);
         };
-        if (foot - reference).dot(normal) <= 0.0 {
+        let depth = (foot - reference).dot(normal);
+        let convex = if depth > 0.0 {
+            true
+        } else if conical && -depth > CHAMFER_DISTANCE * reference_scale(reference) {
+            false
+        } else {
             return Ok(None);
-        }
+        };
         let links = neighbours
             .iter()
             .zip(angles)
@@ -1045,7 +1058,7 @@ impl<'a> Recognizer<'a> {
                 sharp: section,
                 conical,
             },
-            convex: true,
+            convex,
             links,
             verdict: Ok(()),
             deviation: 0.0,
@@ -2341,11 +2354,13 @@ fn reblend_order(
         let member = &members[band];
         let same = steps.len() > first
             && steps.last().is_some_and(|step| {
-                (step.radius - member.radius).abs() <= EXACT_DISTANCE * member.radius.max(1.0)
+                step.convexity == member.convexity
+                    && (step.radius - member.radius).abs()
+                        <= EXACT_DISTANCE * member.radius.max(1.0)
             });
         if !same {
             steps.push(ReblendStep {
-                convexity: Convexity::Convex,
+                convexity: member.convexity,
                 radius: member.radius,
                 blend: StageBlend::Chamfer {
                     tangent_chain: false,
