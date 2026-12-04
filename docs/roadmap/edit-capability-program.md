@@ -1655,7 +1655,8 @@ a descending contact; the descending one fails on main.
   end vertices slide along the lines where the chamfer plane meets the side
   and top planes.
 - **Concave foot-ring chamfers (66 cases).** Recognize filling chamfers as
-  a removable group.
+  a removable group. Done: see
+  [Edits beside a chamfered boss foot](#edits-beside-a-chamfered-boss-foot).
 - **Seam rounds still refused (49 cases, seeds 123, 326, 361, 469, 485,
   748, 757, 834, and seed 205's r6.75 rung).** Removal fails on seeds 123
   (a boss tangent to a block side) and 361. On seed 834 the merged copy
@@ -2114,7 +2115,8 @@ Main refuses every recipe these tests build (the generator run above).
 - **Concave foot-ring chamfers (35 `move_face` cases, seeds 112, 129, 304,
   569, 620, 660, 690; and 60 `boss_radius` cases).** Recognize a filling
   bevel as a removable group, then this route takes them as it takes the
-  rounds.
+  rounds. Done: see
+  [Edits beside a chamfered boss foot](#edits-beside-a-chamfered-boss-foot).
 - **Walked seam rounds (5 cases, seed 200).** The route recognizes the
   round's group, but removing it to sharp fails: "the sharp parent is
   ambiguous: retained arc would reverse or wrap". (Seed 243's history move
@@ -2787,3 +2789,199 @@ Also:
 - **Refusal cost.** The cut that ends in a detached boss could be ruled
   out before the boolean runs, from the bosses' connection to the material
   outside the slab.
+
+## Edits beside a chamfered boss foot
+
+After #2144, the two largest `unsupported_neighbor` gap classes were:
+
+- `boss_radius` `unsupported` `unsupported_move_face` `unsupported_neighbor`
+  (60 cases), refused by the partial boss-wall certificate;
+- `move_face` `unsupported` `unsupported_move_face` `unsupported_neighbor`
+  (63 cases), refused by the planar move.
+
+### Buckets
+
+Bucketed by the surface of the face each refusal names and by the recipe's
+blend features:
+
+| Class | Bucket | Cases | With the fix |
+| --- | --- | ---: | --- |
+| `boss_radius` `unsupported_neighbor` | a cone: a chamfer on the boss's foot ring (seeds 203, 275, 276, 297, 613, 633, 727, 935, 954, 976) | 60 | 24 pass, 35 `undecided: surface`, 1 typed `limit` |
+| `move_face` `unsupported_neighbor` | a cone: a chamfer on the foot ring (seeds 112, 129, 304, 569, 620, 660, 690) | 35 | 5 pass, 19 `undecided: surface`, 1 `limit`, 10 unchanged |
+| `move_face` `unsupported_neighbor` | a torus: a foot round whose sharp move refuses | 23 | unchanged |
+| `move_face` `unsupported_neighbor` | a walked seam round (seed 200) | 5 | unchanged |
+
+Every case of the first class, and 35 of the second, is a chamfered foot
+ring.
+
+### Root cause and fix
+
+The generator chamfers the foot ring, the concave circle where the boss
+meets the block top, with an equal-distance bevel: a cone that fills the
+corner. Blend recognition (`blend_cluster.rs`) read a plane or cone as a
+chamfer stripe only when its sharp edge lay outside the material, a bevel
+that cut material away. The filling cone was therefore an ordinary face, no
+group contained it, and the existing group routes
+(`resize_cylinder_through_group` for the boss resize,
+`move_faces_through_neighbor_group` for the side move) declined.
+
+A cone stripe whose sharp circle lies inside the material is now a concave
+chamfer band (`BlendMemberKind::ChamferBand`, `Convexity::Concave`). It
+passes every check a convex stripe does: exactly one pair of non-tangent
+neighbours with elementary carriers explains it, every sample of its
+contacts with them and every vertex lies at one setback from their exact
+section, and the cone is coaxial with that circle. Its depth below the
+section must exceed the chamfer distance tolerance, so a cone that touches
+its circle is not read either way. Filling planes are still not read: a
+step's bevel stays an ordinary face. A test pins this.
+
+Nothing else in the pipeline is new. Removal deletes the cone and restores
+the circle exactly from the block top and the boss wall, as it does for a
+convex stripe (convexity plays no part there). The re-chamfer stage takes
+the member's convexity, so a concave stripe is never merged into a convex
+stage of the same distance, and `chamfer_v2` rebuilds it at the recorded
+distance. Each route still runs on a private copy under the strict
+postconditions, so a refusal leaves the caller's arena as main leaves it.
+Prepared group edits already decline groups with chamfer members (no
+adoption), and the journaled resize and the prepared move take the same
+route as the plain edits.
+
+### Results
+
+Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`
+profile, on main at `42a6d75d` (#2144 merged). The base and the branch ran
+at the same time, 6 workers each. Earlier runs on #2144's heads `a687b27c`
+and `b5e6a9e2` moved the same cases the same way.
+
+| Verdict | Base | With the fix |
+| --- | ---: | ---: |
+| `pass` | 3,287 | 3,316 |
+| `gap` | 904 | 819 |
+| `mislabelled_limit` | 0 | 0 |
+| `limit` | 386 | 388 |
+| `wrong` | 0 | 0 |
+| `inconclusive` | 331 | 385 |
+| `skipped` | 1,092 | 1,092 |
+
+The gap rate (gaps over pass, gap and limit) falls from 19.8% to 18.1%.
+No case that passes on the base stops passing. 85 gaps leave the two
+classes. Every other row is unchanged except one refusal (seed 620 rung 5)
+that now comes one step later, after its history move builds.
+
+| Class | Base | With the fix |
+| --- | ---: | ---: |
+| `gap` `boss_radius` `unsupported_neighbor` | 60 | 0 |
+| `gap` `move_face` `unsupported_neighbor` | 63 | 38 |
+| `inconclusive` `boss_radius` `undecided: surface` | 55 | 90 |
+| `inconclusive` `move_face` `undecided: surface` | 46 | 65 |
+| `limit` `boss_radius` `cylinder-diameter-unbuildable` `wall_meets_face` | 3 | 4 |
+| `limit` `move_face` `unsupported_neighbor` | 22 | 23 |
+
+The rises:
+
+- **`undecided: surface` (+35, +19).** The edit builds and agrees with its
+  twin wherever the oracle can read it: volume to 1e-15 relative, the same
+  census, every probe matching. Two or so surface points per case, block
+  corners beside the bevel, are unmeasured. The bevel meets each block side
+  in a hyperbola that `chamfer_v2` stores as a cubic NURBS, and
+  `remus_check`'s certified planar trim (`distance/plane_trim.rs`) reads only
+  line and circle boundaries, so it cannot place a point on that side. The
+  twin has the same edge, and the regression tests below check these bodies
+  against their twins directly.
+- **`limit` `wall_meets_face` (+1).** Seed 976 rung 0: the boss shrinks
+  past a block corner and the twin's topology changes. The group route's
+  own typed limit replaces the certificate's refusal.
+- **`limit` `unsupported_neighbor` (+1).** Seed 620 rung 0: its history
+  move now builds through the group. The edit that follows detaches the
+  boss, which the twin proves impossible.
+
+Latency (edit under test, from the concurrent runs):
+
+| Cases | Base median | With the fix median |
+| --- | ---: | ---: |
+| passing in both (3,287) | 45.9 ms | 45.5 ms |
+| of which `move_face` (1,150) | 32.3 ms | 32.0 ms |
+| of which `boss_radius` (1,958) | 82.1 ms | 82.0 ms |
+| of which `blend_radius` (179) | 40.0 ms | 37.6 ms |
+| `move_face` refused at the edit in both (593) | 0.63 ms | 0.76 ms |
+| `boss_radius` refused at the edit in both (319) | 56.1 ms | 56.9 ms |
+| newly passing `boss_radius` (24) | refused | 235 ms (max 556 ms) |
+| newly passing `move_face` (5) | refused | 365 ms (max 450 ms) |
+| newly built, `undecided: surface` (54) | refused | 253 ms |
+
+On the edits that pass in both runs, the per-case median of the time ratio
+is 0.994 and the total time is 1.1% lower, within noise. The refusals that
+got slower are the 14 chamfered foot rings whose sharp move still refuses:
+the route now removes the bevel and tries the sharp move first, which takes
+about 50 ms (median) where main refused in 0.4 ms. The other 45
+`unsupported_neighbor` move refusals are unchanged (26.4 against 26.2 ms).
+Recognition itself takes 0.4 ms. A new pass spends its
+time in the existing guards: volume measurements of bodies with the bevel's
+spline traces (about 20 ms each), the sharp edit and the re-chamfer.
+
+The committed baseline is regenerated from the branch run. It also takes
+up what main's own run shows against the baseline #2144 committed: 13
+passes lost to a `move_face` `support-surface intersection` refusal of the
+outward-move boolean rung (seeds 238, 280, 745 and 773), 6 fewer
+`wall_boundary_curve` gaps, and 12 more recipes skipped for a chamfer
+corner. None of these moves between main and the branch.
+
+### Tests
+
+- `crates/operations/tests/regress_chamfered_foot_ring.rs` covers both
+  buckets. Each test fails before this change, except the refusal test,
+  which pins the refusal.
+  - Boss resizes of seeds 275, 935 and 203 (the last one of the
+    `undecided` seeds) over their generator ladders.
+  - Side moves of seeds 112 and 129, in and out.
+  - Each result is checked against the part built fresh at the edited
+    parameters: the face census, volume to 1e-9, strict validation,
+    watertight meshes at two deflections, and material probes on a
+    lattice about the foot (at least 300 decided on both bodies).
+  - The journaled resize and the prepared moves (plain and journaled) build
+    the same body as the plain edit.
+  - Seed 112's side moved out past the boss still refuses as
+    `unsupported_neighbor`, and the source arena's image is unchanged.
+- `tests/blend_cluster.rs`:
+  - Seed 112's chamfered corner boss reads as one concave cone band at
+    setback 1.5, from the bevel or either support. It rolls on the block
+    top and the boss wall and ends on the two block sides (boundary faces).
+    Its sharp edge is the foot circle, with ends at the closed-form
+    crossings of the two sides.
+  - A planar filling bevel along a step's concave edge is not a member.
+- `tests/blend_cluster_remove.rs`: a full-ring chamfered foot on a block (d
+  0.5, 1.5 and 3) is checked at each stage:
+  - before removal, against the Pappus volume of the bevel,
+    `π (r + d/3) d²`;
+  - removed to the fused sharp body (closed-form volume, one closed sharp
+    circle at the boss radius, construction history, material probes);
+  - re-chamfered by the recorded plan back to the chamfered volume and
+    recognized again.
+- `regress_move_face_beside_boss_round.rs` drops its "chamfered foot ring
+  still refuses" case, which now builds; the refusal test above takes its
+  place.
+
+### Follow-ups
+
+- **`undecided: surface`, the oracle's spline limit (191 cases on the
+  branch).** Each case was replayed with the oracle printing why its
+  distance query failed. Planar faces with a spline edge
+  (`certified planar trim membership requires line or circle boundaries`)
+  account for about 163 of them, including the 54 above and most of #2144's
+  46. Edges other than lines and circles (`a certified edge minimum is
+  currently supported only for line and circle carriers`) account for 20,
+  and arc ray events at an arc's end for about 55; some cases hit more than
+  one. A certified spline reading in `PlanarTrim`, using Bézier hulls split
+  until each piece misses the ray or crosses it once, monotone and on one
+  side, would decide most of them. `PlanarTrim` also serves the point
+  classifier, which kernel operations use, so that change needs its own
+  generator pass.
+- **Chamfered foot rings whose sharp move refuses (10 `move_face` cases:
+  seeds 112, 129, 304, 569, 620, 660 and 690 at their far rungs).** The sharp
+  move past the boss is a topology change ("support-surface intersection
+  produced 1 records and 0 replacement edges", a lost trim branch, or a
+  collapsed edge, typed `limit`). This is the same bucket as #2144's foot
+  rounds; a boolean rung that reports its sharp-edge images would serve
+  both.
+- **Foot rounds whose sharp move refuses (23) and the walked seam round
+  (5)** stand as #2144 left them.
