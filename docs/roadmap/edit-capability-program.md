@@ -3075,6 +3075,14 @@ it is rounded off the axis by more than the linear tolerance (the earlier
 fixture, `1.9e-7`), the stored carrier is not the wall the chamfer meets
 and the stripe is not read: an abstention, not a recovery.
 
+With these fixes the generator gives the same verdict as before, case for
+case. Rebased onto main with #2152 (`83f47a40`), the branch passes 3,395
+cases against the 3,366 of main's baseline, with wrong 0 and no
+baseline-passing case lost. Its class deltas are the ones above:
+`unsupported_neighbor` gaps 60 → 0 (`boss_radius`) and 63 → 38
+(`move_face`). The baseline is regenerated from that run. The journaled
+move test that needed #2152's lineage now passes.
+
 ### Follow-ups
 
 - **`undecided: surface`, the oracle's spline limit (191 cases on the
