@@ -460,11 +460,62 @@ mod tests {
         }
     }
 
+    /// Fuzz Smoke 2026-11-29: the box's end face sits flush on the frustum's
+    /// base disk, so the fuse leaves the disk an annulus whose one inner wire
+    /// bounds the box's coplanar end face. The rolling-ball fillet unifies the
+    /// two into one disk, and the hole oracle read that as a filled bore. The
+    /// kernel side (closed-form removed volume, full disk area, probes) is
+    /// pinned in `crates/operations/tests/regress_fillet_frustum_boss_inner_wire.rs`.
+    #[test]
+    fn fillet_unifying_a_flush_fuse_imprint_is_not_a_dropped_hole() {
+        let case = decode(include_bytes!(
+            "../corpus/modifier_ops/fillet-after-box-fused-flush-on-frustum-base"
+        ));
+        assert!(matches!(case.modifier, Modifier::Fillet { .. }));
+        let mut topo = Topology::new();
+        let body = case.body.build(&mut topo).ok().unwrap();
+        let census = inv::census(&topo, body.solid).unwrap();
+        assert_eq!((census.inner_wires, census.holes), (1, 0), "{census:?}");
+        assert_eq!(run_case(&case), Outcome::Modified);
+    }
+
+    /// The imprint exemption must not excuse a real bore: a box drilled
+    /// through counts both mouths, and a result without them still fails.
+    #[test]
+    fn a_drilled_bore_still_counts_both_mouths() {
+        use remus_math::mat::Mat4;
+        use remus_operations::boolean::{BooleanOp, boolean};
+        use remus_operations::primitives::{make_box, make_cylinder};
+        use remus_operations::transform::transform_solid;
+
+        let mut topo = Topology::new();
+        let stock = make_box(&mut topo, 4.0, 4.0, 2.0).unwrap();
+        let tool = make_cylinder(&mut topo, 1.0, 4.0).unwrap();
+        transform_solid(&mut topo, tool, &Mat4::translation(2.0, 2.0, -1.0)).unwrap();
+        let bored = boolean(&mut topo, BooleanOp::Cut, stock, tool).unwrap();
+        let bored = inv::census(&topo, bored).unwrap();
+        assert_eq!((bored.inner_wires, bored.holes), (2, 2), "{bored:?}");
+
+        let plain = make_box(&mut topo, 4.0, 4.0, 2.0).unwrap();
+        let plain = inv::census(&topo, plain).unwrap();
+        assert_eq!(plain.holes, 0);
+        let filled = std::panic::catch_unwind(|| {
+            inv::assert_holes_preserved("fill", &bored, &plain);
+        });
+        assert!(filled.is_err(), "a filled bore must still fail the oracle");
+    }
+
     /// The limit must not quietly retire the rest of the corpus: every other
     /// committed seed whose base body builds stays under it.
     #[test]
     fn other_committed_seeds_stay_under_the_trimmed_curved_limit() {
-        let seeds: [(&str, &[u8]); 6] = [
+        let seeds: [(&str, &[u8]); 7] = [
+            (
+                "fillet-after-box-fused-flush-on-frustum-base",
+                include_bytes!(
+                    "../corpus/modifier_ops/fillet-after-box-fused-flush-on-frustum-base"
+                ),
+            ),
             (
                 "box-fused-with-rotated-disjoint-sphere",
                 include_bytes!("../corpus/modifier_ops/box-fused-with-rotated-disjoint-sphere"),

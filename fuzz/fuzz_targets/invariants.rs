@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 
 use remus_math::aabb::Aabb3;
-use remus_math::vec::Point3;
+use remus_math::vec::{Point3, Vec3};
 use remus_operations::measure::{mass_properties, solid_bounding_box, solid_volume};
 use remus_operations::tessellate::{
     boundary_edge_count, non_manifold_edge_count, tessellate_solid,
@@ -28,7 +28,9 @@ use remus_operations::tessellate::{
 use remus_topology::Topology;
 use remus_topology::edge::EdgeId;
 use remus_topology::explorer;
+use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
+use remus_topology::wire::WireId;
 
 /// Relative slack for volume comparisons.
 ///
@@ -48,8 +50,11 @@ pub struct Census {
     pub faces: usize,
     pub edges: usize,
     pub vertices: usize,
-    /// Total inner wires across all faces — the hole mouths.
+    /// Total inner wires across all faces, the `L` of the Euler check.
     pub inner_wires: usize,
+    /// The inner wires that are hole mouths: [`Self::inner_wires`] less the
+    /// same-domain imprint seams (see [`is_imprint_seam`]).
+    pub holes: usize,
     /// Edges referenced by exactly one face use: the shell is open there.
     pub free_edges: usize,
     /// Edges referenced by three or more face uses.
@@ -114,17 +119,23 @@ impl Census {
 pub fn census(topo: &Topology, solid: SolidId) -> Result<Census, remus_topology::TopologyError> {
     let (faces, edges, vertices) = explorer::solid_entity_counts(topo, solid)?;
 
+    // `edge_to_face_map` counts *face uses*, so a seam edge that appears twice
+    // in one face's wire counts twice — which is what manifoldness means here.
+    let map = explorer::edge_to_face_map(topo, solid)?;
+
     let mut inner_wires = 0;
+    let mut holes = 0;
     let mut surfaces: BTreeMap<&'static str, usize> = BTreeMap::new();
     for fid in explorer::solid_faces(topo, solid)? {
         let face = topo.face(fid)?;
         inner_wires += face.inner_wires().len();
+        for &wire in face.inner_wires() {
+            if !is_imprint_seam(topo, fid, wire, &map)? {
+                holes += 1;
+            }
+        }
         *surfaces.entry(face.surface().type_tag()).or_default() += 1;
     }
-
-    // `edge_to_face_map` counts *face uses*, so a seam edge that appears twice
-    // in one face's wire counts twice — which is what manifoldness means here.
-    let map = explorer::edge_to_face_map(topo, solid)?;
     let mut free_edges = 0;
     let mut non_manifold_edges = 0;
     let mut orphan_edges = 0;
@@ -142,12 +153,84 @@ pub fn census(topo: &Topology, solid: SolidId) -> Result<Census, remus_topology:
         edges,
         vertices,
         inner_wires,
+        holes,
         free_edges,
         non_manifold_edges,
         orphan_edges,
         surfaces,
         shells: shell_census(topo, solid)?,
     })
+}
+
+/// A planar face's outward normal: the carrier normal, flipped when the face
+/// is reversed against it. `None` for any other surface.
+fn outward_plane_normal(
+    topo: &Topology,
+    face: FaceId,
+) -> Result<Option<Vec3>, remus_topology::TopologyError> {
+    let face = topo.face(face)?;
+    Ok(match face.surface() {
+        FaceSurface::Plane { normal, .. } => Some(if face.is_reversed() {
+            -*normal
+        } else {
+            *normal
+        }),
+        _ => None,
+    })
+}
+
+/// Whether inner wire `wire` of `face` is a same-domain imprint seam rather
+/// than a hole mouth.
+///
+/// A boolean that lands one operand's face flush on another's plane may leave
+/// the two as separate faces: fusing a box whose end sits on a frustum's base
+/// disk leaves an annulus whose inner wire bounds the box's coplanar end face.
+/// That wire is a seam inside one flat patch of material, not a mouth, and a
+/// modifier that unifies the two faces into one disk (the rolling-ball rebuild
+/// runs `unify_faces_with_history` on its result) has filled nothing. Fuzz
+/// Smoke 2026-11-29 reported exactly that merge as a dropped hole (#2143,
+/// `corpus/modifier_ops/fillet-after-box-fused-flush-on-frustum-base`).
+///
+/// The test is local and conservative: every edge of the wire must be used by
+/// exactly one other face, and that face must be planar with the same outward
+/// normal. Sharing the wire's edges puts the two planes through common points,
+/// so equal normals make them one plane, and equal orientation puts material
+/// on both sides of the seam. A real mouth's edges border its bore wall, which
+/// is never such a face, so a filled bore is still counted. Curved faces are
+/// never exempt.
+fn is_imprint_seam<U: std::ops::Deref<Target = [FaceId]>>(
+    topo: &Topology,
+    face: FaceId,
+    wire: WireId,
+    map: &BTreeMap<usize, U>,
+) -> Result<bool, remus_topology::TopologyError> {
+    let Some(normal) = outward_plane_normal(topo, face)? else {
+        return Ok(false);
+    };
+    let edges = topo.wire(wire)?.edges();
+    if edges.is_empty() {
+        return Ok(false);
+    }
+    for used in edges {
+        let Some(uses) = map.get(&used.edge().index()) else {
+            return Ok(false);
+        };
+        let [a, b] = **uses else {
+            return Ok(false);
+        };
+        let other = if a == face { b } else { a };
+        if other == face {
+            return Ok(false);
+        }
+        let Some(m) = outward_plane_normal(topo, other)? else {
+            return Ok(false);
+        };
+        let scale = normal.length() * m.length();
+        if !(scale > 0.0 && normal.dot(m) >= scale * (1.0 - 1e-9)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Split a solid into connected components of the face-adjacency graph and
@@ -320,15 +403,17 @@ pub fn assert_watertight_mesh(what: &str, topo: &Topology, solid: SolidId, defle
 ///
 /// # Panics
 ///
-/// Panics when inner wires were lost.
+/// Panics when hole mouths were lost. An inner wire that is a same-domain
+/// imprint seam ([`is_imprint_seam`]) is not a mouth: unifying it away fills
+/// nothing.
 pub fn assert_holes_preserved(what: &str, before: &Census, after: &Census) {
     assert!(
-        after.inner_wires >= before.inner_wires,
-        "{what}: dropped inner wires without saying so — {} before, {} after. \
+        after.holes >= before.holes,
+        "{what}: dropped inner wires without saying so — {} hole mouth(s) before, {} after. \
          An operation that cannot keep a hole must refuse with a typed error, \
          not return a filled body. before {before:?}; after {after:?}",
-        before.inner_wires,
-        after.inner_wires,
+        before.holes,
+        after.holes,
     );
 }
 
