@@ -2192,9 +2192,26 @@ route did on the private copy:
   translation also refuses with "boundary edge N reaches non-invariant
   unmoved face M" for the same neighbourhood (a top-edge round beside a
   boss). That message now opens the route too.
-- **Refusal detail.** When the group route is tried and fails, its error is
-  appended to the composed move refusal (`; blend group route failed
-  (...)`). The kind and code are unchanged.
+- **Refusal detail.** When the group route is tried and fails, on the
+  plain or the merged copy, its error is appended to the composed move
+  refusal (`; blend group route failed (...)`). The kind and code are
+  unchanged.
+- **Edge and vertex history of a group move (review).** The move route
+  claimed no edge or vertex correspondence, as on main, so a journaled
+  move through a group severed references to edges and vertices it left
+  as they were. Each result edge and vertex is now matched to the source
+  entity with the same face incidence through the group's face history
+  (`boundary_evolution::induce_boundary_evolution`), as the journaled
+  cylinder resize through a group records it. Plain, journaled and
+  prepared moves share that route.
+- **Prepared edits (review).** `PreparedGroupEdit::prepare_band` and
+  `prepare_cylinder` read the group through the same cap-merge retry, so
+  a prepared drag of a seam round or of the boss under it prepares where
+  the unprepared edit builds. Merged caps are recorded deleted on every
+  copy-out, and a merged group that does not build gives the unprepared
+  call's refusal, from a commit and a journaled commit alike. A preview
+  frame at such a value may still show a body: frames skip the measuring
+  guards, as for every prepared group.
 
 ### Results
 
@@ -2261,6 +2278,13 @@ newly passing cases were quick refusals on main. A band resize through
 the group route removes the group, rounds it again and checks the result,
 so it costs about half a second.
 
+After the review fixes, a second pair of runs on the same main gave the same
+verdict for every case, on both binaries, and the regenerated baseline is
+unchanged. That pair ran under heavier load (medians of 45.8 and 45.7 ms
+over the 3,182 cases passing in both), and the per-case median ratio of
+branch to main time for edits passing in both was 1.00 for `blend_radius`,
+0.997 for `move_face` and 0.993 for `boss_radius`.
+
 ### Tests
 
 `crates/operations/tests/regress_blend_group_seam_caps.rs` builds five
@@ -2286,10 +2310,25 @@ The band-resize history test checks that the edited round's own caps are
 deleted, that every result face has one source, and that the other round
 keeps its two caps. The refusal tests check that a radius the merged copy
 cannot round (40 on seed 21), a move the sharp body cannot make (seed 998
-by +0.75, which inverts an edge) and a move past the boss (seed 114) keep
-their refusal and leave the arena byte for byte unchanged. The seed 998
-refusal names the group route's failure. Nine of the eleven tests fail on
-main; the two that pass there are the refusal tests.
+by +0.75, which inverts an edge), a move past the boss (seed 114) and a
+move the merged copy cannot make (seed 353 by +14) keep their refusal and
+leave the arena byte for byte unchanged. The seed 998 and seed 353
+refusals name the group route's failure.
+
+The review added:
+
+- prepared band edits of seed 21 to R1 and R3, and a prepared boss resize
+  to r10: the preview frame, the commit and the journaled commit match the
+  unprepared edit (F/E/V, census, volume to 1e-9, the journaled face
+  history);
+- the prepared band commit at R40 refusing as the unprepared and the
+  journaled edits do, with and without a preview first;
+- persistent references to seed 353's untouched bottom `x_min` edge and
+  its vertex, still bound after a journaled group move of the `x_max`
+  side, plain and prepared.
+
+Fourteen of the sixteen tests fail on main; the two that pass there are
+refusal tests.
 
 ### Follow-ups
 
