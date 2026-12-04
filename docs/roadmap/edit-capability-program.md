@@ -2198,7 +2198,68 @@ route did on the private copy:
 
 ### Results
 
-RESULTS_PLACEHOLDER
+Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`
+profile, on main at `8e68ca19`. The machine was shared, so main and the
+branch ran at the same time, 6 workers each, and saw the same load. An
+earlier pair of runs on `20b7ce54` gave the same verdict for every case.
+The baseline is regenerated from the branch run, and the gate passes
+against it.
+
+| Verdict | Main | With the fix |
+| --- | ---: | ---: |
+| `pass` | 3,182 | 3,257 |
+| `gap` | 1,073 | 994 |
+| `mislabelled_limit` | 0 | 0 |
+| `limit` | 372 | 374 |
+| `wrong` | 0 | 0 |
+| `inconclusive` | 287 | 289 |
+| `skipped` | 1,086 | 1,086 |
+
+The gap rate falls from 0.232 to 0.215. No case that passes on main stops
+passing. The class changes:
+
+| Class | Main | With the fix |
+| --- | ---: | ---: |
+| `gap` `blend_radius` `unproven` `resize-blend-failed` | 93 | 39 |
+| `gap` `move_face` `unproven` `resize-blend-failed` | 67 | 42 |
+| `limit` `move_face` `unproven` `resize-blend-failed` | 21 | 23 |
+| `inconclusive` `move_face` `undecided: surface` | 17 | 19 |
+
+54 `blend_radius` cases and 21 `move_face` cases move from `gap` to `pass`.
+Two classes rise:
+
+- **`limit` `resize-blend-failed` (+2, seed 272 rungs 0 and 1).** The case
+  runs a history-mode offset before the edit. On main that offset refused,
+  so the case was a gap. The offset now builds through the group route.
+  The final move then refuses where the twin shows the boss detached, so
+  the generator scores it as a limit. The refusal's kind and code are
+  main's.
+- **`inconclusive` `undecided: surface` (+2, seed 193 rungs 2 and 3).** The
+  move now builds. Volume and census match the twin exactly, and the
+  surface gap the oracle measures equals the twin's own gap at the band
+  edge, but 454 points are left unmeasured. The oracle does not decide, so
+  it neither passes nor fails the case.
+
+Latency (edit under test, from the same pair of runs):
+
+| Cases | Main median | With the fix median |
+| --- | ---: | ---: |
+| passing in both (3,182) | 28.5 ms | 28.1 ms |
+| `blend_radius` passing in both (179) | 39.4 ms | 37.8 ms |
+| `move_face` passing in both (1,067) | 20.8 ms | 20.8 ms |
+| `boss_radius` passing in both (1,936) | 62.3 ms | 64.6 ms |
+| newly passing `blend_radius` (54) | refused | 484 ms (max 562 ms) |
+| newly passing `move_face` (21) | refused | 146 ms |
+| every decided case (4,914) | 21.1 ms | 24.4 ms |
+
+Per case, the median ratio of branch to main time is 1.00 for edits that
+pass in both, for each of `blend_radius`, `move_face` and `boss_radius`.
+The slowest outliers in the parallel runs (seeds 273, 635 and 638) took
+the same time on both binaries when run alone three times each, so the
+spread is load. The median over every decided case rises because the 75
+newly passing cases were quick refusals on main. A band resize through
+the group route removes the group, rounds it again and checks the result,
+so it costs about half a second.
 
 ### Tests
 
