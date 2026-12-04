@@ -2443,9 +2443,11 @@ a history offset before it):
 - **The inward reading** (`push_pull/move_boolean/inward.rs`). The rung now
   reads a move by `−d`: `E = S ∖ (P ∖ C)`, where `P` is the slab the
   selection's sides bound between the old and the new plane, and `C` is
-  the union of the *bosses* that reach it. A boss is read from the outward
-  cylinder faces on one carrier: the solid cylinder between the lowest and
-  highest levels of their edges, read only when those edges are rulings or
+  the union of the *bosses* that reach it. A boss is read from a run of
+  outward cylinder faces on one carrier whose levels along the axis overlap
+  or meet: the solid cylinder between the lowest and highest levels of the
+  run's edges. Coaxial walls apart along the axis are separate bosses, and
+  the material between them is the block's. A boss is read only when those edges are rulings or
   circles about the axis and every face across them is a plane along or
   square to the axis, none of them a blend. `E ⊂ S` whatever `C` is, so the
   move never adds material. The rung declines unless:
@@ -2483,14 +2485,25 @@ a history offset before it):
   - The section's corners are the sides' exact line intersections, not the
     clip's interpolation. A corner a rounding off the source's planes made
     the engine replace a foot arc with a chord.
-  - Every edge must lie on the faces it bounds, at interior points too
-    (`edges_on_faces`). The strict validator reads vertices only; an early
-    candidate for seed 335 passed it with a chord edge off its cylinder.
+  - Every edge must lie on the planar and cylindrical faces it bounds
+    (`edges_on_faces`), by a closed-form bound over its whole curve rounded
+    outward: lines by their ends (and, on a cylinder, their closest
+    approach to the axis), circles and ellipses from their centre and
+    axes, rational curves on a plane by their control points. An edge the
+    source carries unchanged is its own; a new edge with no such bound
+    declines. The strict validator reads vertices only; an early candidate
+    for seed 335 passed it with a chord edge off its cylinder.
   - Straight edges the fuse or cut split at a vertex that nothing else
     fixes are joined (`arc_merge::merge_lines_at`), as a fresh part has
-    them. The bound on the shared vertex's distance from the chord adds the
-    cross product's cancellation relative to its operands and is rounded
-    outward. The arc join from #2144 is unchanged.
+    them, but never at a source vertex the move leaves in place. The bound
+    on the shared vertex's distance from the chord adds the cross product's
+    cancellation relative to its operands and is rounded outward. The arc
+    join from #2144 is unchanged.
+  - `bodies_agree` (shared with every verify-after rung) agrees within a
+    band tied to the bodies' recorded tolerances (twice the larger of the
+    kernel's linear tolerance and the largest vertex or edge tolerance,
+    plus 1024 roundings of the largest coordinate), no longer a fraction of
+    the part's size, and requires the same vertex and edge layout.
 
 The rung still runs only on the plain move, as the outward rung does: the
 journaled and multi-face moves report a one-to-one face map, which a
@@ -2568,20 +2581,49 @@ Latency (edit under test, from the concurrent runs):
 
 | Cases | Main median | With the fix median |
 | --- | ---: | ---: |
-| passing in both (3,287) | 46.4 ms | 46.8 ms |
-| of which `move_face` (1,150) | 35.8 ms | 35.1 ms |
-| of which `boss_radius` (1,958) | 88.1 ms | 88.3 ms |
-| newly passing `move_face` edits moving in (29) | refused | 620 ms (max 2.8 s) |
-| newly passing `move_face` edits moving out (27) | refused | 434 ms (max 3.1 s) |
-| newly passing `blend_radius` (6) | refused | 4.2 ms |
-| `move_face` refused at the edit in both (597) | 0.59 ms | 2.77 ms |
+| passing in both (3,287) | 36.5 ms | 36.8 ms |
+| of which `move_face` (1,150) | 28.9 ms | 28.6 ms |
+| of which `boss_radius` (1,958) | 81.7 ms | 82.0 ms |
+| newly passing `move_face` edits moving in (28) | refused | 566 ms (max 2.1 s) |
+| newly passing `move_face` edits moving out (28) | refused | 321 ms (max 3.2 s) |
+| newly passing `blend_radius` (6) | refused | 4.4 ms |
+| `move_face` refused at the edit in both (595) | 0.54 ms | 2.42 ms |
 
-Edits that passed already are no slower. A refusal costs more where the
-rung now builds a candidate before it declines: support-surface
+These are from the rerun after the review fixes (both builds at the same
+time, 6 workers each); the run before them gave the same verdicts case for
+case. Edits that passed already are no slower. A refusal costs more where
+the rung now builds a candidate before it declines: support-surface
 refusals at the edit (233, mostly typed limits where the inward move
-detaches the boss) go from 0.5 to 13.3 ms at the median, because the cut
-runs before the result is found to be in pieces. The other refusal classes cost up to
-8 ms more (the lost trim branch, where the arc join now reaches the rung).
+detaches the boss) go from 0.45 to 9.7 ms at the median, because the cut
+runs before the result is found to be in pieces. The other refusal classes
+cost up to 6 ms more (the lost trim branch, where the arc join now reaches
+the rung).
+
+### Review
+
+An independent review (gpt-6.2-sol, high) of the first version found four
+blocking defects, each fixed with a regression test that fails on that
+version:
+
+- **Coaxial bosses with a gap between them were read as one boss**, so an
+  inward move kept the block material between them (344 too much volume
+  on the reviewer's case). Walls on one carrier are now split into runs
+  whose levels meet, each its own boss.
+- **The line join erased a split the caller placed on an untouched
+  edge.** Joins now happen only at the boolean's own vertices; a source
+  vertex the move leaves in place stays.
+- **The edge-on-face check was sampled** (a spike between samples passed).
+  It is now a closed-form bound over the whole curve, rounded outward, and
+  declines a new edge it cannot bound.
+- **`bodies_agree` accepted different bodies:** two 100 000-unit cubes
+  0.0078 apart (inside a band of a tenth of a millionth of the part), and
+  boxes with an imprint in different places. Its band is now tied to the
+  bodies' recorded tolerances, and it requires the same vertex and edge
+  layout.
+
+The generator rerun after the fixes matched the run before them case for
+case (verdicts, classes and refusals), and main reproduced its own run;
+the regenerated baseline is unchanged.
 
 ### Tests
 
@@ -2600,11 +2642,19 @@ runs before the result is found to be in pieces. The other refusal classes cost 
   - refusals that stand: seed 3's move uncovering a boss that rises out of
     the block, and seed 58's move past a tangent boss whose caps lie on the
     block's top and bottom. Each keeps the rebuild's refusal and leaves the
-    arena exactly as the rebuild's own refusal leaves it.
+    arena exactly as the rebuild's own refusal leaves it;
+  - from the review: two coaxial bosses with a gap between their levels
+    (built as the fresh part, closed-form volume), and a split on an
+    untouched edge that survives the move.
 - Unit tests:
   - `move_boolean::inward`: the reading's three-valued set algebra against
     brute force;
-  - `move_boolean`: exact section corners;
+  - `move_boolean`: exact section corners; edge-on-face bounds at or above
+    the dense-sampled distance for lines, circles and ellipses on planes
+    and cylinders 0, 1e6 and 1e9 from the origin, a spike between samples
+    caught by the control hull, and unbounded curves declined;
+  - `verify_after`: translated 100 000-unit cubes and a moved imprint
+    disagree, and each body agrees with itself rebuilt;
   - `arc_merge`: line joins along the chord only (tolerance, fold-back and
     closed pieces), and the bound kept outward 1e9 from the origin.
 
@@ -2643,7 +2693,7 @@ adds 14 support-surface gaps on main, below):
 Also:
 
 - **Main lost 13 passes between `8e68ca1` and `76ed21d`** (#2151 changed
-  the boolean; #2149 touched only threads). Seeds 238, 280, 745 and 773
+  the boolean; #2149 touched only threads; tracked as #2158). Seeds 238, 280, 745 and 773
   now end in the support-surface gap where they passed before, one
   support-surface `limit` became that gap, and 12 recipes are now skipped
   as `construction_failed: chamfer` (6 of them were `boss_radius` gaps).
