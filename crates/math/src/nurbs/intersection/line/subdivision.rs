@@ -393,7 +393,9 @@ impl LineFrame {
 /// difference, product, slab-test numerator or dot product the certificate
 /// forms can overflow (the review found a slab numerator and a plane
 /// distance overflowing near `f64::MAX`, either clearing a block that holds
-/// a hit).
+/// a hit). A slab quotient may still be infinite, from a finite numerator
+/// over a tiny nonzero direction component: it is then correctly signed,
+/// never NaN, and the slab test reads it as such.
 const CERTIFY_LIMIT: f64 = f64::from_bits((1023 + 500) << 52);
 
 /// Largest direction component at which [`line_misses_surface`] certifies:
