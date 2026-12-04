@@ -1612,6 +1612,14 @@ fn group_fillet_as_is(
         .collect();
     touched.compact_sort_unstable_by_key(|face| face.index());
     touched.dedup();
+    // A solid outside the placement envelope is never read (as
+    // `recognize_blend_cluster` refuses it).
+    let Some(&first) = touched.first() else {
+        return Ok(None);
+    };
+    if super::within_envelope(work, solid, first).is_err() {
+        return Ok(None);
+    }
     // The one group the chain runs into.
     let mut recognizer = super::Recognizer::new(work, &adjacency);
     let mut cluster: Option<BlendCluster> = None;

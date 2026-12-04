@@ -3163,8 +3163,51 @@ With these fixes the generator again gives the same verdict, reason and
 refusal for each of the 6,000 cases: wrong 0, no baseline-passing case
 lost, and a regenerated baseline byte-identical to the committed one.
 
+A fifth scoped re-check found four more leaks, each at an extreme
+placement or encoding:
+
+- a third face's plane met through its rounded world-frame carrier;
+- a join allowance past 2 at `2⁴⁷`;
+- a subnormal plane normal;
+- a unit plane at `2¹²⁰` whose offset residual was lost in the local
+  frame.
+
+Five rounds had each found a new leak in the certified arithmetic far
+from the origin, so the approach changed: a **placement envelope** now
+stands in front of all of it.
+
+- **The bound.** Every rounding bound here is `64·ε` of the largest number
+  a distance cancels. Requiring that to be at most a sixteenth of the
+  linear tolerance gives `M = tol / (16 · 64 · ε)`, about 4.4e5 for
+  `tol = 1e-7` (`sharp::envelope`).
+- **What is refused.** Recognition refuses the whole solid, typed
+  (`NoSharpForm`, unsupported) and before reading anything, when any
+  vertex, edge-curve centre, radius or control point, or face-carrier
+  origin, offset or radius lies past `M`. It also refuses a plane normal
+  or an axis whose length is not in `[0.5, 2]`, or that has a subnormal
+  component.
+- **No path skips it.** `Carrier::of` applies the same test, so every
+  path that reads a carrier does too, third faces included. Assembly
+  refuses any point it reads or predicts past `M`, such as a section
+  meeting a third face far away.
+- **Inside the envelope**, the existing local-frame arithmetic stays. It
+  keeps the bounds at a stripe's own scale near the origin and is covered
+  by every earlier test. The reviewer fixtures that lie past the envelope
+  are now refused, and each has a twin inside it that is read correctly.
+
+The first finding reproduces on main (`a69a37a`): with the block `2³⁰`
+down, removal validates with its corners `2.4e-7` off the bottom plane
+(#2165).
+
+The generator works near the origin. With the envelope it gives the
+same verdict, reason and refusal for all 6,000 cases.
+
 ### Follow-ups
 
+- **Parts past the placement envelope (#2165, #2164).** Blend-group
+  recognition refuses any solid that stores a number past about 4.4e5.
+  Reading such parts again needs bounds that hold at any placement,
+  including the third-face meet and the sharp-vertex weld below.
 - **Sharp-vertex weld set by placement (#2164).** Assembly compares
   predicted sharp vertices within `1e-6` of their distance from the
   origin. Since the fourth re-check it never merges two that are farther

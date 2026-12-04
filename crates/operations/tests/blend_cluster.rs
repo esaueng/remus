@@ -15,7 +15,6 @@
 
 use remus_math::compact_sort::CompactSort;
 use remus_math::vec::{Point3, Vec3};
-use remus_operations::OperationsError;
 use remus_operations::blend_cluster::{
     BlendCluster, BlendClusterError, BlendMemberForm, BlendMemberKind, Convexity, MemberSharp,
     SharpCarrier, recognize_blend_cluster,
@@ -26,6 +25,7 @@ use remus_operations::fillet::{FilletRadiusLaw, fillet_variable};
 use remus_operations::heal::convert_to_bspline;
 use remus_operations::primitives::{make_box, make_cone, make_cylinder};
 use remus_operations::query::edge_is_g1;
+use remus_operations::{OperationsError, RefusalKind};
 use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::explorer::{
@@ -1008,7 +1008,7 @@ fn bevelled_foot(setbacks: (f64, f64), lift: f64) -> (Topology, SolidId, FaceId)
 /// scaled by the coordinates, 2, read it as one setback).
 #[test]
 fn chamfer_setbacks_are_compared_at_the_stripes_scale() {
-    for lift in [0.0, 2e7] {
+    for lift in [0.0, 2e5] {
         let (topo, solid, cone) = bevelled_foot((10.0, 10.0), lift);
         let cluster = recognize_blend_cluster(&topo, solid, cone)
             .unwrap_or_else(|error| panic!("lift {lift}: {error:?}"));
@@ -1031,6 +1031,12 @@ fn chamfer_setbacks_are_compared_at_the_stripes_scale() {
             ),
             "lift {lift}: an unequal bevel"
         );
+    }
+    // Past the placement envelope (re-check 5), neither is read.
+    for setbacks in [(10.0, 10.0), (10.0, 11.0)] {
+        let (topo, solid, cone) = bevelled_foot(setbacks, 2e7);
+        let error = refusal(recognize_blend_cluster(&topo, solid, cone));
+        assert!(outside_envelope(&error), "{setbacks:?}: {error:?}");
     }
 }
 
@@ -1166,7 +1172,13 @@ fn two_branch_cone(shift: f64, wall_first: bool) -> (Topology, SolidId, FaceId, 
 #[test]
 fn a_cone_between_two_section_branches_is_not_a_chamfer() {
     let foot = 7.0 - 17.0 * 2f64.sqrt();
-    for (shift, wall_first) in [(0.0, false), (2e8, false), (2e8, true)] {
+    for (shift, wall_first) in [
+        (0.0, false),
+        (2e5, false),
+        (2e5, true),
+        (2e8, false),
+        (2e8, true),
+    ] {
         let (topo, body, cone, corners) = two_branch_cone(shift, wall_first);
         // The cone's corners lie on its rims: r7 at z24 on the sphere, r24
         // at the foot on the bore wall.
@@ -1184,6 +1196,9 @@ fn a_cone_between_two_section_branches_is_not_a_chamfer() {
         assert!(rims[0] > 0 && rims[1] > 0, "{rims:?}");
         match recognize_blend_cluster(&topo, body, cone) {
             Err(OperationsError::BlendCluster(BlendClusterError::NoDependentBlends { .. })) => {}
+            // Past the placement envelope (re-check 5) nothing is read.
+            Err(OperationsError::BlendCluster(error))
+                if shift > 1e6 && outside_envelope(&error) => {}
             Err(other) => panic!("shift {shift}: expected no dependent blends, got {other}"),
             Ok(cluster) => panic!(
                 "shift {shift}, wall first {wall_first}: the cone read as a chamfer: {:?}",
@@ -1235,13 +1250,10 @@ fn an_unequal_bevel_is_not_read_through_a_far_carrier_origin() {
             .unwrap()
             .is_valid()
     );
-    assert!(
-        matches!(
-            refusal(recognize_blend_cluster(&topo, solid, cone)),
-            BlendClusterError::NoDependentBlends { .. }
-        ),
-        "an unequal bevel read as a chamfer"
-    );
+    // Since re-check 5 a carrier origin past the placement envelope is not
+    // read at all.
+    let error = refusal(recognize_blend_cluster(&topo, solid, cone));
+    assert!(outside_envelope(&error), "{error:?}");
     if let Ok(Some(edit)) =
         remus_operations::blend_cluster::resize_cylinder_through_group(&mut topo, solid, wall, 21.0)
     {
@@ -1251,10 +1263,10 @@ fn an_unequal_bevel_is_not_read_through_a_far_carrier_origin() {
 
 /// An R20 cylinder 30 high with an exact 1 mm convex rim chamfer, placed at
 /// `place`, turned so its axis is `(0.6, 0.8, 0)` and its carrier origin
-/// then moved `2³³` along that axis (the same carrier, stored far from the
+/// then moved `far` along that axis (the same carrier, stored far from the
 /// part; strict validation passes). Returns the part, its chamfer, and how
 /// far off the turned carrier's axis the moved origin was stored.
-fn far_origin_rim_chamfer(place: Vec3) -> (Topology, SolidId, FaceId, f64) {
+fn far_origin_rim_chamfer(place: Vec3, far: f64) -> (Topology, SolidId, FaceId, f64) {
     use remus_math::surfaces::CylindricalSurface;
 
     let mut topo = Topology::new();
@@ -1286,7 +1298,6 @@ fn far_origin_rim_chamfer(place: Vec3) -> (Topology, SolidId, FaceId, f64) {
         [0.0, 0.0, 0.0, 1.0],
     ]);
     remus_operations::transform::transform_solid(&mut topo, body, &turn).unwrap();
-    let far = 2f64.powi(33);
     let wall = solid_faces(&topo, body)
         .unwrap()
         .into_iter()
@@ -1320,18 +1331,18 @@ fn far_origin_rim_chamfer(place: Vec3) -> (Topology, SolidId, FaceId, f64) {
 }
 
 /// Re-checks of #2159: a rim chamfer whose cylinder carrier is stored with
-/// its origin `2³³` along its axis is read in the chamfer's local frame (the
+/// its origin far along its axis is read in the chamfer's local frame (the
 /// origin slid back along the axis in double-double arithmetic), so no
-/// distance cancels the far origin. With the part placed at `(0, −0.9, 0)`
-/// (turned to `(0, 0, 0.9)`) the moved origin is exactly on the axis and the chamfer is read as near the
-/// origin, to the setback within `1e-9`; computed in place, the cancellation
-/// alone puts the contacts `1e-6` off. Placed at `(1.3, −2.7, 0.9)` the moved
-/// origin is rounded off the axis by more than the linear tolerance: the
-/// stored carrier is not the wall the chamfer meets, and no certificate
-/// says the setbacks are equal, so the stripe is not read.
+/// distance cancels the far origin. With the origin `2¹⁷` along the axis
+/// (inside the placement envelope) and the part placed at `(0, −0.9, 0)`
+/// (turned to `(0, 0, 0.9)`), the moved origin is exactly on the axis and
+/// the chamfer is read to the setback within `1e-9`. With the origin `2³³`
+/// along it (re-check 5) the carrier lies past the envelope and the part
+/// is not read, whether or not the moved origin was rounded off the axis.
 #[test]
-fn a_rim_chamfer_on_a_cylinder_with_a_far_origin_is_read() {
-    let (topo, body, chamfer, off) = far_origin_rim_chamfer(Vec3::new(0.0, -0.9, 0.0));
+fn a_rim_chamfer_on_a_cylinder_with_a_far_origin() {
+    let (topo, body, chamfer, off) =
+        far_origin_rim_chamfer(Vec3::new(0.0, -0.9, 0.0), 2f64.powi(17));
     assert!(off == 0.0, "the moved origin is exact: {off}");
     let cluster = recognize_blend_cluster(&topo, body, chamfer).unwrap();
     let [member] = cluster.members.as_slice() else {
@@ -1341,18 +1352,11 @@ fn a_rim_chamfer_on_a_cylinder_with_a_far_origin_is_read() {
     assert_eq!(member.convexity, Convexity::Convex);
     assert!((member.radius - 1.0).abs() <= 1e-9, "{}", member.radius);
 
-    let (topo, body, chamfer, off) = far_origin_rim_chamfer(Vec3::new(1.3, -2.7, 0.9));
-    assert!(
-        off > 1e-7,
-        "the moved origin is rounded off the axis: {off}"
-    );
-    assert!(
-        matches!(
-            refusal(recognize_blend_cluster(&topo, body, chamfer)),
-            BlendClusterError::NoDependentBlends { .. }
-        ),
-        "a carrier stored {off} off the wall"
-    );
+    for place in [Vec3::new(0.0, -0.9, 0.0), Vec3::new(1.3, -2.7, 0.9)] {
+        let (topo, body, chamfer, _) = far_origin_rim_chamfer(place, 2f64.powi(33));
+        let error = refusal(recognize_blend_cluster(&topo, body, chamfer));
+        assert!(outside_envelope(&error), "{place:?}: {error:?}");
+    }
 }
 
 /// A lens: R20 cylinders 10 high about the `z` axis and about `x = 10`,
@@ -1465,13 +1469,9 @@ fn an_unequal_bevel_is_not_read_through_a_normalised_plane() {
             normal: Vec3::new(0.0, 0.0, scale),
             d: -scale * far,
         });
-        assert!(
-            matches!(
-                refusal(recognize_blend_cluster(&topo, solid, cone)),
-                BlendClusterError::NoDependentBlends { .. }
-            ),
-            "normal scale {scale}: an unequal bevel read as a chamfer"
-        );
+        // Since re-check 5 the part lies past the placement envelope.
+        let error = refusal(recognize_blend_cluster(&topo, solid, cone));
+        assert!(outside_envelope(&error), "normal scale {scale}: {error:?}");
     }
 }
 
@@ -1479,8 +1479,13 @@ fn an_unequal_bevel_is_not_read_through_a_normalised_plane() {
 /// bound its 1-wide face `y = 0`, carried `shift` along `x`. Returns the
 /// part and that face.
 fn narrow_face_rounds(shift: f64) -> (Topology, SolidId, FaceId) {
+    narrow_face_rounds_at(200.0, Vec3::new(shift, 0.0, 0.0))
+}
+
+/// [`narrow_face_rounds`] of a box `height` tall, carried by `offset`.
+fn narrow_face_rounds_at(height: f64, offset: Vec3) -> (Topology, SolidId, FaceId) {
     let mut topo = Topology::new();
-    let block = make_box(&mut topo, 1.0, 10.0, 200.0).unwrap();
+    let block = make_box(&mut topo, 1.0, 10.0, height).unwrap();
     let edges: Vec<EdgeId> = solid_edges(&topo, block)
         .unwrap()
         .into_iter()
@@ -1494,10 +1499,10 @@ fn narrow_face_rounds(shift: f64) -> (Topology, SolidId, FaceId) {
     remus_operations::transform::transform_solid(
         &mut topo,
         solid,
-        &remus_math::mat::Mat4::translation(shift, 0.0, 0.0),
+        &remus_math::mat::Mat4::translation(offset.x(), offset.y(), offset.z()),
     )
     .unwrap();
-    let face = plane(&topo, solid, Vec3::new(0.0, -1.0, 0.0), 0.0);
+    let face = plane(&topo, solid, Vec3::new(0.0, -1.0, 0.0), -offset.y());
     (topo, solid, face)
 }
 
@@ -1559,6 +1564,122 @@ fn sharp_vertices_of_one_face_are_never_welded() {
                 );
             }
             Err(error) => assert!(shift > 0.0, "refused at the origin: {error:?}"),
+        }
+    }
+}
+
+/// Whether `error` is the placement envelope's refusal (re-check 5 of
+/// #2159): a solid storing a coordinate, offset or radius past it, or a
+/// normal or axis not of a length in `[0.5, 2]`, is not read.
+fn outside_envelope(error: &BlendClusterError) -> bool {
+    matches!(error, BlendClusterError::NoSharpForm { kind: RefusalKind::Unsupported, reason, .. }
+        if reason.contains("placement envelope"))
+}
+
+/// A 1e6 × 1e6 × 2²⁴ block whose vertical edge at `x = 1e6, y = 0` is
+/// chamfered 128, carried `2⁴⁰` down `z`, its bottom plane stored as
+/// `(0, 0, −1.9)·p = 1.9·2⁴⁰`. Returns the part and the chamfer.
+fn far_chamfered_block() -> (Topology, SolidId, FaceId) {
+    let mut topo = Topology::new();
+    let block = make_box(&mut topo, 1e6, 1e6, 2f64.powi(24)).unwrap();
+    let edge = solid_edges(&topo, block)
+        .unwrap()
+        .into_iter()
+        .find(|&edge| {
+            let (a, b) = (edge_point(&topo, edge, 0.0), edge_point(&topo, edge, 1.0));
+            [a, b]
+                .iter()
+                .all(|p| (p.x() - 1e6).abs() < 1e-6 && p.y().abs() < 1e-6)
+        })
+        .expect("the vertical edge at x = 1e6, y = 0");
+    let solid = remus_operations::blend_ops::chamfer_v2(&mut topo, block, &[edge], 128.0, 128.0)
+        .unwrap()
+        .solid;
+    let far = 2f64.powi(40);
+    remus_operations::transform::transform_solid(
+        &mut topo,
+        solid,
+        &remus_math::mat::Mat4::translation(0.0, 0.0, -far),
+    )
+    .unwrap();
+    let bottom = plane(&topo, solid, Vec3::new(0.0, 0.0, -1.0), far);
+    topo.face_mut(bottom)
+        .unwrap()
+        .set_surface(FaceSurface::Plane {
+            normal: Vec3::new(0.0, 0.0, -1.9),
+            d: 1.9 * far,
+        });
+    let chamfer = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&face| {
+            matches!(topo.face(face).unwrap().surface(), FaceSurface::Plane { normal, .. }
+                if normal.x().abs() > 0.1 && normal.y().abs() > 0.1)
+        })
+        .expect("the chamfer");
+    (topo, solid, chamfer)
+}
+
+/// Re-check 5 of #2159, finding 1: assembly met the chamfer's sharp edge
+/// with the bottom plane through its world-frame carrier, whose
+/// normalisation (`1.9` stored, `2⁴⁰` out) rounds by `2⁻¹²`, with no bound
+/// on it. Removal validated and restored the corner `2⁻¹²` below the
+/// exact bottom plane. The part lies outside the placement envelope and is
+/// refused before anything is read; were it read, the restored corner
+/// would have to lie on the bottom plane.
+#[test]
+fn a_far_chamfer_is_refused_by_the_envelope() {
+    let (mut topo, solid, chamfer) = far_chamfered_block();
+    match recognize_blend_cluster(&topo, solid, chamfer) {
+        Err(OperationsError::BlendCluster(error)) => {
+            assert!(outside_envelope(&error), "{error:?}");
+        }
+        Err(other) => panic!("expected the envelope's refusal, got {other}"),
+        Ok(cluster) => {
+            let far = 2f64.powi(40);
+            let restored =
+                remus_operations::blend_cluster::remove_blend_cluster(&mut topo, solid, &cluster)
+                    .unwrap();
+            let below = solid_vertices(&topo, restored.solid)
+                .unwrap()
+                .into_iter()
+                .map(|vertex| topo.vertex(vertex).unwrap().point().z() + far)
+                .filter(|offset| offset.abs() < 1.0)
+                .map(f64::abs)
+                .fold(0.0, f64::max);
+            panic!(
+                "read outside the envelope; the restored bottom corners are {below} off the bottom plane"
+            );
+        }
+    }
+}
+
+/// Re-check 5 of #2159, finding 2: the narrow face's rounds on a box 2³⁰
+/// tall carried `2⁴⁷` up `z`. The join allowance there (64 roundings of
+/// the coordinates) passed 2, so the sharp ends 1 apart were joined and
+/// the two sharp edges shared both end vertices. The part lies outside the
+/// placement envelope and is refused.
+#[test]
+fn far_narrow_face_rounds_are_refused_by_the_envelope() {
+    let (topo, solid, face) =
+        narrow_face_rounds_at(2f64.powi(30), Vec3::new(0.0, 0.0, 2f64.powi(47)));
+    match recognize_blend_cluster(&topo, solid, face) {
+        Err(OperationsError::BlendCluster(error)) => {
+            assert!(outside_envelope(&error), "{error:?}");
+        }
+        Err(other) => panic!("expected the envelope's refusal, got {other}"),
+        Ok(cluster) => {
+            let shared = cluster.sharp_edges.windows(2).any(|pair| {
+                let ends = |edge: &remus_operations::blend_cluster::SharpEdge| {
+                    let [a, b] = edge.ends.unwrap();
+                    [a.min(b), a.max(b)]
+                };
+                ends(&pair[0]) == ends(&pair[1])
+            });
+            panic!(
+                "read outside the envelope with {} sharp vertices (edges sharing both ends: {shared})",
+                cluster.sharp_vertices.len()
+            );
         }
     }
 }

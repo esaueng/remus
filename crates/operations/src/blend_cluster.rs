@@ -98,7 +98,7 @@ use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::adjacency::AdjacencyIndex;
 use remus_topology::edge::{EdgeCurve, EdgeId};
-use remus_topology::explorer::{face_edges, solid_faces};
+use remus_topology::explorer::{face_edges, solid_edges, solid_faces, solid_vertices};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
@@ -505,6 +505,7 @@ pub fn recognize_blend_cluster(
         }
         .into());
     }
+    within_envelope(topo, solid, seed)?;
     let adjacency = topo.build_adjacency(solid)?;
     let mut recognizer = Recognizer::new(topo, &adjacency);
     let start = recognizer.start(seed)?;
@@ -1000,6 +1001,15 @@ impl<'a> Recognizer<'a> {
         let mut corners = Vec::new();
         for vertex in remus_topology::explorer::face_vertices(self.topo, face)? {
             corners.push(self.topo.vertex(vertex)?.point());
+        }
+        // Every point read lies inside the placement envelope, so the
+        // rounding bounds below hold; otherwise the stripe is not read.
+        if !corners
+            .iter()
+            .chain(contacts.values().flatten())
+            .all(|point| sharp::point_within(*point))
+        {
+            return Ok(None);
         }
         let candidates: Vec<FaceId> = contacts.keys().copied().collect();
         let mut found = None;
@@ -1854,6 +1864,58 @@ struct Draft {
     deviation: f64,
 }
 
+/// Refuse a solid any of whose stored numbers (vertex positions, edge curve
+/// centres, radii and control points, face carrier origins, offsets, radii,
+/// normals and axes) lies outside the placement [`sharp::envelope`], before
+/// anything is read from it. Inside it, every rounding the recognition and
+/// assembly bounds carry is at most a sixteenth of the linear tolerance.
+pub(super) fn within_envelope(
+    topo: &Topology,
+    solid: SolidId,
+    seed: FaceId,
+) -> Result<(), OperationsError> {
+    let refuse = |face: FaceId, what: String| {
+        no_sharp(
+            crate::RefusalKind::Unsupported,
+            face,
+            format!("{what}: the group is outside the placement envelope"),
+        )
+    };
+    for face in solid_faces(topo, solid)? {
+        if let Some(reason) = sharp::surface_outside(topo.face(face)?.surface()) {
+            return Err(refuse(face, format!("face {}: {reason}", face.index())));
+        }
+    }
+    for edge in solid_edges(topo, solid)? {
+        if let Some(reason) = sharp::curve_outside(topo.edge(edge)?.curve()) {
+            return Err(refuse(seed, format!("edge {}: {reason}", edge.index())));
+        }
+    }
+    for vertex in solid_vertices(topo, solid)? {
+        if !sharp::point_within(topo.vertex(vertex)?.point()) {
+            return Err(refuse(
+                seed,
+                format!("vertex {} lies past it", vertex.index()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A predicted or sampled point outside the placement [`sharp::envelope`]
+/// (a section meeting a third face far away) is refused, never read.
+fn point_in_envelope(point: Point3, face: FaceId) -> Result<Point3, OperationsError> {
+    if sharp::point_within(point) {
+        Ok(point)
+    } else {
+        Err(no_sharp(
+            crate::RefusalKind::Unsupported,
+            face,
+            "a point it reads lies outside the placement envelope",
+        ))
+    }
+}
+
 fn no_sharp(kind: crate::RefusalKind, face: FaceId, reason: impl Into<String>) -> OperationsError {
     BlendClusterError::NoSharpForm {
         kind,
@@ -2175,7 +2237,7 @@ fn assemble(
             })
         };
         let (first, second) = (carrier(pair[0])?, carrier(pair[1])?);
-        let reference = band_reference(recognizer, &draft.faces, &facts)?;
+        let reference = point_in_envelope(band_reference(recognizer, &draft.faces, &facts)?, face)?;
         let section = match draft.form {
             // A chamfer stripe's sharp edge is the section recognition
             // certified, reused as recorded. Its branch is checked once more
@@ -2230,7 +2292,10 @@ fn assemble(
             if thirds.is_empty() {
                 continue;
             }
-            let near = shared_reference(recognizer, &draft.faces, *neighbour)?;
+            let near = point_in_envelope(
+                shared_reference(recognizer, &draft.faces, *neighbour)?,
+                face,
+            )?;
             for third in thirds {
                 let third_carrier = carrier(third)?;
                 let points = sharp::meet(section, third_carrier)
@@ -2245,6 +2310,7 @@ fn assemble(
                         format!("its sharp edge misses face {}", third.index()),
                     ));
                 };
+                let point = point_in_envelope(point, face)?;
                 let mut on: BTreeSet<FaceId> = root.clone();
                 on.insert(third);
                 ends.push((point, corner, on));

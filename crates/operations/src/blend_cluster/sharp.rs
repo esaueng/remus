@@ -12,11 +12,128 @@
 //! ([`conditioning`]) are stated for line and circle sections only.
 
 use remus_math::vec::{Point3, Vec3};
+use remus_topology::edge::EdgeCurve;
 use remus_topology::face::FaceSurface;
 
 /// Relative scale used to decide that two directions are parallel or that a
 /// discriminant vanishes.
 const PARALLEL: f64 = 1e-12;
+
+/// The placement envelope: the largest coordinate, offset or radius a
+/// blend group's sharp geometry is read from.
+///
+/// Every closed-form distance here is rounded by at most
+/// [`super::CHAMFER_ROUNDING`] units of `f64::EPSILON` of the largest
+/// number it cancels. Inside the envelope that rounding is at most a
+/// sixteenth of the linear tolerance:
+///
+/// `M · 64 · ε ≤ tol / 16`, so `M = tol / (16 · 64 · ε)` ≈ 4.4e5 for
+/// `tol = 1e-7`.
+///
+/// Past it, each finer certificate (error-free shifts, normalisation terms,
+/// join allowances) was found to leak at some extreme placement or
+/// encoding. So anything outside is refused before any arithmetic, rather
+/// than certified.
+pub(super) fn envelope() -> f64 {
+    remus_math::tolerance::Tolerance::new().linear / (16.0 * super::CHAMFER_ROUNDING * f64::EPSILON)
+}
+
+/// Whether `value` is finite and within the [`envelope`].
+fn within(value: f64) -> bool {
+    value.is_finite() && value.abs() <= envelope()
+}
+
+/// Whether every coordinate of `point` is within the [`envelope`].
+pub(super) fn point_within(point: Point3) -> bool {
+    within(point.x()) && within(point.y()) && within(point.z())
+}
+
+/// Whether `direction` is a stored normal or axis the envelope reads:
+/// finite, no subnormal component, and of length in `[0.5, 2]`, so that
+/// normalising it rounds it by a few units of `f64::EPSILON`.
+fn direction_within(direction: Vec3) -> bool {
+    let parts = [direction.x(), direction.y(), direction.z()];
+    let length = direction.length();
+    parts
+        .iter()
+        .all(|part| part.is_finite() && !part.is_subnormal())
+        && (0.5..=2.0).contains(&length)
+}
+
+/// Whether a radius is positive, not subnormal and within the envelope.
+fn radius_within(radius: f64) -> bool {
+    radius > 0.0 && radius.is_normal() && within(radius)
+}
+
+/// Why a face carrier lies outside the [`envelope`], or `None` when every
+/// number stored with it is inside.
+pub(super) fn surface_outside(surface: &FaceSurface) -> Option<&'static str> {
+    let fits = match surface {
+        FaceSurface::Plane { normal, d } => {
+            if !direction_within(*normal) {
+                return Some("its plane normal is not of a length in [0.5, 2]");
+            }
+            within(d / normal.length())
+        }
+        FaceSurface::Cylinder(cylinder) => {
+            if !direction_within(cylinder.axis()) {
+                return Some("its cylinder axis is not of a length in [0.5, 2]");
+            }
+            point_within(cylinder.origin()) && radius_within(cylinder.radius())
+        }
+        FaceSurface::Cone(cone) => {
+            if !direction_within(cone.axis()) {
+                return Some("its cone axis is not of a length in [0.5, 2]");
+            }
+            point_within(cone.apex())
+        }
+        FaceSurface::Sphere(sphere) => {
+            point_within(sphere.center()) && radius_within(sphere.radius())
+        }
+        FaceSurface::Torus(torus) => {
+            if !direction_within(torus.z_axis()) {
+                return Some("its torus axis is not of a length in [0.5, 2]");
+            }
+            point_within(torus.center())
+                && radius_within(torus.major_radius())
+                && radius_within(torus.minor_radius())
+        }
+        FaceSurface::Nurbs(surface) => surface
+            .control_points()
+            .iter()
+            .flatten()
+            .all(|point| point_within(*point)),
+    };
+    (!fits).then_some("it stores a number outside the placement envelope")
+}
+
+/// Why an edge curve lies outside the [`envelope`], or `None`.
+pub(super) fn curve_outside(curve: &EdgeCurve) -> Option<&'static str> {
+    let fits = match curve {
+        EdgeCurve::Line => true,
+        EdgeCurve::Circle(circle) => {
+            point_within(circle.center()) && radius_within(circle.radius())
+        }
+        EdgeCurve::Ellipse(ellipse) => {
+            point_within(ellipse.center())
+                && radius_within(ellipse.semi_major())
+                && radius_within(ellipse.semi_minor())
+        }
+        EdgeCurve::Hyperbola(hyperbola) => {
+            point_within(hyperbola.center())
+                && radius_within(hyperbola.semi_major())
+                && radius_within(hyperbola.semi_minor())
+        }
+        EdgeCurve::Parabola(parabola) => {
+            point_within(parabola.vertex()) && radius_within(parabola.focal_length())
+        }
+        EdgeCurve::NurbsCurve(curve) => curve
+            .control_points()
+            .iter()
+            .all(|point| point_within(*point)),
+    };
+    (!fits).then_some("it stores a number outside the placement envelope")
+}
 
 /// Elementary carrier of a support face, orientation ignored.
 #[derive(Clone, Copy, Debug)]
@@ -46,7 +163,13 @@ pub(super) enum Carrier {
 }
 
 impl Carrier {
+    /// The carrier of `surface`, or `None` when it has no line/circle
+    /// sections or lies outside the placement [`envelope`] (so every path
+    /// that reads a carrier, third faces included, stays inside it).
     pub(super) fn of(surface: &FaceSurface) -> Option<Self> {
+        if surface_outside(surface).is_some() {
+            return None;
+        }
         match surface {
             FaceSurface::Plane { normal, d } => {
                 let length = normal.length();
@@ -1053,58 +1176,134 @@ mod tests {
         assert!((1.0..=4.0).contains(&factor), "{factor}");
     }
 
-    /// Re-check 3 of #2159: a plane stored with a non-unit normal,
-    /// `(0, 0, 1.9)·p = −1.9·2⁴⁰`, is normalised with a rounding of its
-    /// offset's size (`2⁴⁰·ε`, 1.2e-4: the whole difference of an unequal
-    /// bevel). The carrier keeps that size in its magnitude, in every local
-    /// frame, so no setback is certified against it; stored unit, the same
-    /// plane is read exactly.
+    /// Re-check 3 of #2159: a plane stored with a non-unit normal is
+    /// normalised with a rounding of its offset's size, which the carrier
+    /// keeps in its magnitude in every local frame. Re-check 5 put the
+    /// placement envelope in front: `(0, 0, 1.9)·p = −1.9·2⁴⁰` (the encoding
+    /// that hid an unequal bevel) is not read at all. Inside the envelope
+    /// (`2¹⁷` out) the normalisation's rounding is within the setback
+    /// tolerance it certifies, and stored unit the plane is read exactly.
     #[test]
     fn a_normalised_plane_keeps_its_rounding() {
         let far = -(2f64.powi(40));
+        assert!(
+            Carrier::of(&FaceSurface::Plane {
+                normal: Vec3::new(0.0, 0.0, 1.9),
+                d: 1.9 * far,
+            })
+            .is_none()
+        );
+        let near = -(2f64.powi(17));
         let stored = FaceSurface::Plane {
             normal: Vec3::new(0.0, 0.0, 1.9),
-            d: 1.9 * far,
+            d: 1.9 * near,
         };
-        let point = Point3::new(70.0, 50.0, far);
+        let point = Point3::new(70.0, 50.0, near);
         let local = Carrier::of(&stored).unwrap().local(point);
-        assert!(local.magnitude() >= 2f64.powi(40), "{}", local.magnitude());
-        assert!(super::super::setback_tolerance(3.0, LOCAL, local.magnitude()).is_none());
+        assert!(local.magnitude() >= 2f64.powi(17), "{}", local.magnitude());
+        let miss = local.distance(LOCAL);
+        let tolerance = super::super::setback_tolerance(3.0, LOCAL, local.magnitude()).unwrap();
+        assert!(miss <= tolerance, "{miss} > {tolerance}");
         let unit = FaceSurface::Plane {
             normal: Vec3::new(0.0, 0.0, 1.0),
-            d: far,
+            d: near,
         };
         let local = Carrier::of(&unit).unwrap().local(point);
         assert!(local.magnitude() <= 0.0, "{}", local.magnitude());
         assert!(super::super::setback_tolerance(3.0, LOCAL, local.magnitude()).is_some());
     }
+
     /// Re-check 4 of #2159: a plane through the origin stored with a
-    /// non-unit normal, `(1, 3, 0)·p = 0`, holds `(3·2⁴⁰, −2⁴⁰, 0)` exactly,
-    /// but its normalised normal misplaces that point by about `2⁻¹⁴`
-    /// (6.1e-5), the whole difference of setbacks 3 and `3 − 2⁻¹⁴`. Its
-    /// offset is zero, so a rounding scaled by the offset alone stayed zero
-    /// and certified the setback; scaled by the anchor's coordinates, no
-    /// setback is certified there.
+    /// non-unit normal misplaces a far point by its own coordinates'
+    /// rounding even though its offset is zero, so each local frame adds
+    /// the anchor's coordinates to the plane's rounding. `(1, 3, 0)·p = 0`
+    /// at `(3·2⁴⁰, −2⁴⁰, 0)` was the reviewer's case; re-check 5's envelope
+    /// refuses that normal's length (√10) outright. `(0.5, 1.5, 0)·p = 0`
+    /// at `(3·2¹⁷, −2¹⁷, 0)` is inside: the miss is within the tolerance
+    /// certified against it.
     #[test]
     fn a_normalised_plane_through_the_origin_keeps_its_rounding() {
+        assert!(
+            Carrier::of(&FaceSurface::Plane {
+                normal: Vec3::new(1.0, 3.0, 0.0),
+                d: 0.0,
+            })
+            .is_none()
+        );
         let stored = FaceSurface::Plane {
-            normal: Vec3::new(1.0, 3.0, 0.0),
+            normal: Vec3::new(0.5, 1.5, 0.0),
             d: 0.0,
         };
-        let far = 2f64.powi(40);
-        let anchor = Point3::new(3.0 * far, -far, 0.0);
+        let near = 2f64.powi(17);
+        let anchor = Point3::new(3.0 * near, -near, 0.0);
         let local = Carrier::of(&stored).unwrap().local(anchor);
-        // The exact plane holds the anchor; the normalised one misses it.
         let miss = local.distance(LOCAL);
+        assert!(local.magnitude() >= near, "{}", local.magnitude());
+        let tolerance = super::super::setback_tolerance(3.0, LOCAL, local.magnitude()).unwrap();
         assert!(
-            miss > 1e-5,
-            "the normalised plane misses the anchor by {miss}"
-        );
-        assert!(local.magnitude() >= far, "{}", local.magnitude());
-        assert!(
-            super::super::setback_tolerance(3.0, LOCAL, local.magnitude())
-                .is_none_or(|tolerance| miss <= tolerance),
+            miss <= tolerance,
             "a setback certified against a plane {miss} off"
         );
+    }
+
+    /// The envelope's bound: its rounding is a sixteenth of the linear
+    /// tolerance, and at its edge a setback is still certified.
+    #[test]
+    fn the_envelope_keeps_rounding_below_the_tolerance() {
+        let tolerance = remus_math::tolerance::Tolerance::new().linear;
+        let rounding = super::super::CHAMFER_ROUNDING * f64::EPSILON * envelope();
+        assert!(rounding <= tolerance / 16.0 * (1.0 + 1e-12), "{rounding}");
+        assert!((4.0e5..5.0e5).contains(&envelope()), "{}", envelope());
+        let edge = Point3::new(envelope(), -envelope(), envelope());
+        assert!(point_within(edge));
+        assert!(!point_within(Point3::new(envelope().next_up(), 0.0, 0.0)));
+        assert!(super::super::setback_tolerance(1e-3, edge, envelope()).is_some());
+    }
+
+    /// Re-check 5 of #2159, finding 3: a plane normal `(0, 1.25·2⁻⁵³⁷, 0)`
+    /// squares to a subnormal, so its normalised `y` came out 0.8839, and
+    /// with an R2 cylinder along `z` through `(0, 1, 0)` the restored line
+    /// landed at `y = 0.21875`, not `0`. The envelope refuses a stored
+    /// normal whose length is outside `[0.5, 2]` or with a subnormal
+    /// component.
+    #[test]
+    fn a_subnormal_plane_normal_is_not_read() {
+        let tiny = 1.25 * 2f64.powi(-537);
+        let plane = FaceSurface::Plane {
+            normal: Vec3::new(0.0, tiny, 0.0),
+            d: 0.0,
+        };
+        assert!(surface_outside(&plane).is_some());
+        assert!(Carrier::of(&plane).is_none());
+        // A unit normal with a subnormal component is refused too.
+        let plane = FaceSurface::Plane {
+            normal: Vec3::new(f64::MIN_POSITIVE / 4.0, 1.0, 0.0),
+            d: 0.0,
+        };
+        assert!(Carrier::of(&plane).is_none());
+        let plane = FaceSurface::Plane {
+            normal: Vec3::new(0.0, 1.0, 0.0),
+            d: 0.0,
+        };
+        assert!(Carrier::of(&plane).is_some());
+    }
+
+    /// Re-check 5 of #2159, finding 4: a unit plane at `z = next_up(2¹²⁰)`,
+    /// `n = (0.5, 0.5, √0.5)`, `d = round(n_z·z)`. At the anchor
+    /// `(2, −2·low, z)`, `low = fma(n_z, z, −d)`, the exact local offset is
+    /// `−1`, but the shifted plane came back with offset 0 and no rounding
+    /// recorded. Such a plane, and such an anchor, lie outside the envelope
+    /// and are not read.
+    #[test]
+    fn a_far_unit_plane_is_not_read() {
+        let normal = Vec3::new(0.5, 0.5, 0.5f64.sqrt());
+        let z = 2f64.powi(120).next_up();
+        let d = normal.z() * z;
+        let low = remus_math::fma::fma(normal.z(), z, -d);
+        let anchor = Point3::new(2.0, -2.0 * low, z);
+        let plane = FaceSurface::Plane { normal, d };
+        assert!(surface_outside(&plane).is_some());
+        assert!(Carrier::of(&plane).is_none());
+        assert!(!point_within(anchor));
     }
 }
