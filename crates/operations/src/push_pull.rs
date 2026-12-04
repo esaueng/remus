@@ -9,6 +9,7 @@
 //! seams the boolean leaves behind, and refuse to return a result whose shell
 //! is not closed.
 
+mod arc_merge;
 pub(crate) mod blend_support;
 mod companion_sweep;
 mod move_boolean;
@@ -374,7 +375,21 @@ pub(crate) fn move_faces_with_entity_evolution(
         } else {
             let swept = prepare_offset_sweep(topo, solid, faces)?;
             let (moved, split_edges) =
-                offset_faces_checked(topo, solid, faces, distance, swept.as_ref())?;
+                match offset_faces_checked(topo, solid, faces, distance, swept.as_ref()) {
+                    Ok(moved) => moved,
+                    Err(refusal) => {
+                        if let Some(edit) =
+                            move_through_neighbor_group(topo, solid, faces, distance, &refusal)?
+                            && validate_moved_solid(topo, faces, edit.solid).is_ok()
+                        {
+                            // The group's face history is inferred from
+                            // support incidence; it claims no edge or vertex
+                            // correspondence.
+                            return Ok((edit, Vec::new()));
+                        }
+                        return Err(refusal);
+                    }
+                };
 
             boundary_pairs = boundary_entity_pairs(&moved)
                 .into_iter()
@@ -978,7 +993,9 @@ fn offset_faces_checked(
     });
     let (moved, split_edges) = match moved {
         Ok(moved) => (moved, Vec::new()),
-        Err(error) => match move_with_relocated_seams(topo, solid, faces, distance) {
+        Err(error) => match move_with_relocated_seams(topo, solid, faces, distance)
+            .or_else(|| move_with_merged_arcs(topo, solid, faces, distance, &error))
+        {
             Some(moved) => moved,
             None => {
                 return Err(blend_support::unproven_when_blend_support(
@@ -993,6 +1010,47 @@ fn offset_faces_checked(
         swept.check_rebuilt_offset(topo, &moved, distance)?;
     }
     Ok((moved, split_edges))
+}
+
+/// The move of planar faces through the blend group of the neighbour the
+/// planar move refused (`refusal`: an unsupported neighbour that is a torus,
+/// a cone off the move's axis or a freeform face, such as a boss's foot
+/// round on the face the move slides along): the group removed to sharp, the
+/// sharp faces moved, the group re-filleted
+/// ([`crate::blend_cluster::move_faces_through_neighbor_group`]). `None` when
+/// the refusal is another, the route does not apply or it refuses.
+fn move_through_neighbor_group(
+    topo: &mut Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    distance: f64,
+    refusal: &crate::OperationsError,
+) -> Result<Option<MoveFacesResult>, crate::OperationsError> {
+    let crate::OperationsError::Offset(remus_offset::OffsetError::UnsupportedMoveFace {
+        face: blend,
+        cause: remus_offset::UnsupportedMoveCause::UnsupportedNeighbor { .. },
+        ..
+    }) = refusal
+    else {
+        return Ok(None);
+    };
+    match topo.face(*blend)?.surface() {
+        FaceSurface::Torus(_) | FaceSurface::Cone(_) | FaceSurface::Nurbs(_) => {}
+        FaceSurface::Plane { .. } | FaceSurface::Cylinder(_) | FaceSurface::Sphere(_) => {
+            return Ok(None);
+        }
+    }
+    let routed = crate::performance::timed("move_faces.neighbor_group", || {
+        crate::blend_cluster::move_faces_through_neighbor_group(
+            topo, solid, faces, *blend, distance,
+        )
+    });
+    // The route only ever turns this refusal into an exact result: when it
+    // does not apply or refuses for any reason, the planar refusal stands.
+    Ok(routed.ok().flatten().map(|edit| MoveFacesResult {
+        solid: edit.solid,
+        evolution: edit.evolution,
+    }))
 }
 
 /// Source edges a planar move cut in two, each with one of its pieces in
@@ -1068,6 +1126,26 @@ fn move_with_relocated_seams(
         snapshot.restore(topo);
         None
     }
+}
+
+/// The planar move of `faces` on a copy of `solid` whose split rim arcs
+/// and seams in the way of a sliding corner are joined and moved first
+/// ([`arc_merge`]), after the rebuild refused `error`. `None` keeps the
+/// caller's refusal.
+fn move_with_merged_arcs(
+    topo: &mut Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    distance: f64,
+    error: &remus_offset::OffsetError,
+) -> Option<(remus_offset::MoveFacesEntityResult, SplitEdges)> {
+    let edge = arc_merge::lost_trim_edge(error)?;
+    arc_merge::rebuild_with_merged_arcs(topo, solid, faces, edge, |topo, solid, faces| {
+        crate::performance::timed("move_faces.offset_engine", || {
+            remus_offset::move_faces_with_entity_map(topo, solid, faces, distance)
+        })
+        .map_err(Into::into)
+    })
 }
 
 /// `source index -> copy entity` followed by `copy index -> result entity`.
@@ -2500,7 +2578,32 @@ fn replace_partial_wall(
                 post(topo, solid, face, &result)?;
                 return Ok(result);
             }
-            Err(refusal) => refusal,
+            Err(refusal) => {
+                // Rim arcs split where a sliding wall corner passes: join
+                // them on a copy and rebuild there, under the same checks.
+                let merged = arc_merge::lost_trim_edge_of(&refusal).and_then(|edge| {
+                    arc_merge::rebuild_with_merged_arcs(
+                        topo,
+                        solid,
+                        &[face],
+                        edge,
+                        |topo, copy, faces| {
+                            let result = crate::replace_surface::replace_surface_with_entity_map(
+                                topo,
+                                copy,
+                                faces[0],
+                                replacement.clone(),
+                            )?;
+                            post(topo, copy, faces[0], &result)?;
+                            Ok(result)
+                        },
+                    )
+                });
+                if let Some((result, _)) = merged {
+                    return Ok(result);
+                }
+                refusal
+            }
         }
     };
     // A side plane the wall leaves may be a blend that a re-solved part

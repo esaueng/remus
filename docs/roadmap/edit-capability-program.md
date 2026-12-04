@@ -1897,3 +1897,203 @@ to refuse. Their tests are kept and strengthened:
 - **Tighter arc bounds.** Bound a circular arc by its own sweep rather than
   its whole circle. The R10 fixture shows a case where the whole circle is
   too loose.
+
+## Face moves past split rim arcs and beside rounded boss feet
+
+The two largest `move_face` gap classes on main at `a0640f4c` were:
+
+- `unproven` `topology_change` "rebuilt analytic edge lost its source trim
+  branch" (131 cases, and 9 more with `boss_radius` as the failing step);
+- `unsupported` `unsupported_move_face` `unsupported_neighbor` (143 cases).
+
+### Buckets
+
+The lost-trim refusals were bucketed by the failing arc's fixed end, and
+the `unsupported_neighbor` refusals by the face they name (counted by the
+step that refused, as the ledger does):
+
+| Class | Bucket | Main | With the fix |
+| --- | --- | ---: | --- |
+| lost trim branch (`move_face` step) | the fixed end is the vertex splitting the boss's foot or top rim into two arcs, sometimes also the wall's seam foot (129); another vertex (2) | 131 | 78 pass, 14 `limit`, 1 inconclusive, 2 refuse at the next obstacle, 36 unchanged |
+| lost trim branch (`boss_radius` step) | the same, on a shrinking wall | 9 | 6 pass, 1 inconclusive, 2 unchanged |
+| `unsupported_neighbor` (`move_face` step) | a torus: a round on the boss's foot ring, ending on the moved side | 97 | 32 pass, 30 `undecided: surface`, 12 twin failures, 23 unchanged |
+| `unsupported_neighbor` (`move_face` step) | a cone: a chamfer on the foot ring (a concave, filling bevel) | 35 | unchanged |
+| `unsupported_neighbor` (`move_face` step) | a freeform band: a walked boss seam round the moved side supports | 11 | 6 refuse at the next step, 5 unchanged |
+
+One more case (seed 477) was filed on main under the blend-group route's
+`wall_meets_face`, whose message ends in the lost-trim refusal; it passes
+through the arc join as well.
+
+### Root causes and fixes
+
+- **Split rim arcs.** Fusing a block with a boss that stands over a block
+  side splits the boss's rim circle where the side meets it: one circle, two
+  arcs, a vertex that carries nothing else. A move or a wall resize that
+  slides the side past that vertex leaves the arc between the moving
+  corner and the vertex with no length, so the topology-preserving rebuild
+  refuses. On that refusal, `push_pull/arc_merge.rs` joins the refused arc
+  with the one beyond its fixed end on a private copy and runs the same
+  rebuild again (at most 16 joins), for the planar move
+  (`offset_faces_checked`, after the seam relocation) and the partial
+  boss-wall resize (`replace_partial_wall`).
+  - Two arcs are joined only when they lie on the same circle up to 16
+    roundings (centre, radius, normal and both in-plane axes), follow each
+    other along it (contiguous parameters up to whole turns and 16
+    roundings), span less than a turn together, meet both far vertices
+    within the edge's tolerance, and appear one after the other, the same
+    way, in the wires of exactly two faces. The joined edge is the first
+    arc's circle over the union of the trims, so the body does not move.
+  - When the fixed end is the foot of the boss wall's seam (a vertex with
+    the seam on it), the seam is re-cut at a clear ruling first
+    (`seam_relocation::relocate_seam_at`, the existing relocation) and the
+    arcs either side are then joined.
+  - Joined and split source edges are reported with their result edges, as
+    the seam relocation already reports split arcs. Anything else, or a
+    rebuild that refuses with another reason, restores the arena and keeps
+    the original refusal.
+- **Blend neighbours.** The planar move reads planes, cylinders and axial
+  cones beside the moved face; a foot round is a torus. The blend-aware move
+  (`move_planar_faces_with_blends`) did not reach these cases: the moved
+  side seeds no blend (the round's supports are the block top and the boss
+  wall; the side is a boundary face). On an `unsupported_neighbor` refusal
+  that names a torus, cone or freeform face,
+  `blend_cluster::move_faces_through_neighbor_group` recognizes the
+  neighbour's group from that blend face, requires every selected face to
+  be planar and outside the group with one a support or boundary face,
+  removes the group to sharp, moves the selected faces exactly on the sharp
+  body and re-fillets at the recorded radii. This is the existing group
+  move (`build_move`, now `build_move_with` for several faces) with another
+  seed. The result must pass the move's strict validation; otherwise, and
+  whenever the route declines or refuses, the planar refusal stands.
+
+### Results
+
+Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`
+profile. Main and this branch ran at the same time, 6 workers each. A
+second main run with 12 workers matched the first case for case.
+
+| Verdict | Main | With the fix |
+| --- | ---: | ---: |
+| `pass` | 3,096 | 3,213 |
+| `gap` | 1,172 | 996 |
+| `mislabelled_limit` | 0 | 0 |
+| `limit` | 373 | 388 |
+| `wrong` | 0 | 0 |
+| `inconclusive` | 273 | 317 |
+| `skipped` | 1,086 | 1,086 |
+
+The gap rate falls from 25.3% to 21.7%. No case that passes on main stops
+passing. 117 cases move to `pass`: 85 through the arc join and 32 through
+the neighbour group.
+
+Of the refusals made at the same step in both runs, 1,478 are byte
+identical. The other four (seeds 79 and 133) differ only in entity ids: an
+earlier move in their history, which main built with the boolean rung
+after the lost-trim refusal, is now built by the arc join.
+
+Class changes (the committed baseline is regenerated from this run):
+
+| Class | Main | With the fix |
+| --- | ---: | ---: |
+| `gap` `move_face` lost trim branch | 131 | 36 |
+| `gap` `boss_radius` lost trim branch | 9 | 2 |
+| `gap` `move_face` `unsupported_neighbor` | 143 | 63 |
+| `gap` `boss_radius` `wall_meets_face` (`unproven`) | 36 | 35 |
+| `gap` `move_face` `resize-blend-failed` | 67 | 72 |
+| `gap` `move_face` support-surface intersection | 97 | 99 |
+| `limit` `move_face` support-surface intersection | 183 | 187 |
+| `limit` `move_face` `resize-blend-failed` | 21 | 22 |
+| `limit` `move_face` hidden block corner would cross the wall | 14 | 20 |
+| `limit` `boss_radius` wall no longer cuts its side plane | 22 | 24 |
+| `limit` `boss_radius` sides off the axis would cross | 3 | 5 |
+| `inconclusive` `move_face` `undecided: surface` | 17 | 46 |
+| `inconclusive` `move_face` `undecided: surface,volume` | 0 | 1 |
+| `inconclusive` `fillet` twin trimming failure | 12 | 18 |
+| `inconclusive` `chamfer` twin partial result | 0 | 6 |
+| `inconclusive` `move_face` tangent-move allowance | 5 | 6 |
+| `inconclusive` `boss_radius` blend allowance | 10 | 11 |
+
+Every rise is a case that now gets past the refusal it had on main:
+
+- **`resize-blend-failed` (+5 gap, +1 limit).** Seed 243: its history move
+  beside a seam round now builds through the neighbour group, and the
+  edit after it refuses in the blend-aware move (a seam round reaching the
+  boss wall).
+- **Support-surface intersection (+2 gap, +4 limit).** Seeds 557, 558 and
+  897: after the arc join the rebuild reaches the next obstacle, a moved
+  plane that no longer meets the boss wall.
+- **The three `limit` certificates (+6, +2, +2).** Seeds 307, 311, 343 and
+  418: past the arc join, the existing certificates now prove the
+  topology change (a hidden block corner crossing the wall, a partial wall
+  leaving its side plane, sides off the axis crossing).
+- **`undecided: surface` (+29, +1).** Seeds 98, 214, 542 and others: the
+  edit builds through the neighbour group and the oracle cannot measure a
+  handful of surface points (6 of 7,200 on seed 98), the same oracle limit
+  as the 17 main cases. Volume agrees with the twin to 1e-11 or better, and
+  the census and every probe match.
+- **Twin failures (+6, +6).** Seeds 42 and 198: the edit, or a history
+  step before it, now builds, and the twin's own fillet or chamfer fails.
+- **Allowances (+1, +1).** Seeds 83 and 67 build and fall inside the
+  tangent-move and blend allowances.
+
+Latency (edit under test, the concurrent runs):
+
+| Cases | Main median | With the fix median |
+| --- | ---: | ---: |
+| passing in both (3,096) | 100.4 ms | 97.8 ms |
+| of which `move_face` (1,067) | 27.9 ms | 26.7 ms |
+| of which `boss_radius` (1,850) | 120.7 ms | 119.8 ms |
+| `move_face` refused in both (598 / 612) | 0.5 ms | 0.5 ms |
+| newly passing `move_face` (90) | refused | 40.8 ms (max 1.6 s) |
+| newly passing `boss_radius` (27) | refused | 98.3 ms (max 182 ms) |
+| every decided case (4,632 / 4,680) | 63.2 ms | 63.7 ms |
+
+### Tests
+
+- `crates/operations/tests/regress_move_face_split_rim_arcs.rs`: seeds 25
+  (a side sliding past the split foot vertex and the seam foot) and 719
+  (a side moved in and out through a boss centred on it), and the boss
+  resizes of seeds 139 and 738, each against the part built fresh at the
+  edited extents (face count, volume to 1e-9, strict validation, watertight
+  meshes, ray-cast probes). A side brought tangent to the boss (seed 206)
+  still refuses with the lost-trim message and leaves the source unchanged.
+- `crates/operations/tests/regress_move_face_beside_boss_round.rs`: seeds
+  137 (in, and out past the boss axis) and 866 (through a boss centred on
+  the side), each against the part built fresh and rounded the same way
+  (face census by surface type, volume to 1e-9, strict validation,
+  watertight meshes, ray-cast probes). A chamfered foot ring keeps its
+  `unsupported_neighbor` refusal with the source unchanged.
+- Unit tests in `push_pull/arc_merge.rs` check the wire rewrite: forward,
+  reversed and wrapped pairs are replaced in place, and pairs out of order,
+  apart or mixed in orientation are left alone.
+
+Main refuses every recipe these tests build (the generator run above).
+
+### Follow-ups
+
+- **Concave foot-ring chamfers (35 `move_face` cases, seeds 112, 129, 304,
+  569, 620, 660, 690; and 60 `boss_radius` cases).** Recognize a filling
+  bevel as a removable group, then this route takes them as it takes the
+  rounds.
+- **Walked seam rounds (5 cases, seed 200).** The route recognizes the
+  round's group, but removing it to sharp fails: "the sharp parent is
+  ambiguous: retained arc would reverse or wrap". (Seed 243's history move
+  beside a seam round builds through the route.)
+- **Foot rounds whose sharp move refuses (about 20 cases, seeds 131, 137
+  rung 5, 414, 464, 516, 538, 624, 634, 679, 858, 971).** The sharp move
+  past the boss is a topology change ("support-surface intersection
+  produced 1 records and 0 replacement edges", or a collapsed edge). The
+  plain move answers it with the boolean rung, which reports no edge
+  history, so the re-fillet cannot find the restored sharp edges. A
+  boolean rung that reports its sharp-edge images would let the group
+  route use it.
+- **Lost trim branch, still refused (36 `move_face`, 2 `boss_radius`).**
+  Genuine topology changes (a face vanishes, or a block corner crosses the
+  wall: seeds 206, 209, 309, 334, 346, 411, 462, 479, 496, 520, 668, 717,
+  725, 879) are candidates for a typed limit with a proof. A seam split
+  into two stacked rulings (seeds 364, 476, 885, 897) is not a seam the
+  relocation reads. Seeds 45 and 734 (`boss_radius`) are not yet
+  investigated.
+- **`undecided: surface` (46 cases).** The oracle's distance query cannot
+  read a few points on these bodies; the boundary fallback does not
+  confirm them either.

@@ -106,8 +106,8 @@ pub use crate::error_payloads::{BlendClusterError, DiameterRefusalCause};
 pub(crate) use draft_route::draft_through_blend_groups;
 pub(crate) use edit::group_fillet_result;
 pub use edit::{
-    GroupEdit, fillet_through_blend_group, move_faces_through_group, resize_band_through_group,
-    resize_cylinder_through_group,
+    GroupEdit, fillet_through_blend_group, move_faces_through_group,
+    move_faces_through_neighbor_group, resize_band_through_group, resize_cylinder_through_group,
 };
 pub use prepared::{GroupEditKind, PreparedGroupEdit};
 pub use reblend::{

@@ -46,11 +46,15 @@ use remus_topology::wire::{OrientedEdge, Wire};
 use crate::OperationsError;
 use crate::copy::CopiedSolidEntities;
 
+/// Rim arcs a seam move split: each arc and its two pieces, in its own
+/// direction.
+pub type SplitArcs = Vec<(EdgeId, [EdgeId; 2])>;
+
 /// A copy with its torn seams moved clear, and every rim arc the moves split
 /// on the copy: the arc and its two pieces, in its own direction.
 pub struct Relocated {
     pub copy: CopiedSolidEntities,
-    pub splits: Vec<(EdgeId, [EdgeId; 2])>,
+    pub splits: SplitArcs,
 }
 
 /// A seam to move: the cylinder face and its seam edge.
@@ -103,6 +107,59 @@ pub fn relocate_torn_seams(
         }
     }
     Ok(Some(Relocated { copy, splits }))
+}
+
+/// Re-cut, in place, the seam of the cylinder face of `solid` whose seam
+/// ruling ends at `vertex`, at a clear ruling (as [`relocate_torn_seams`]
+/// does, with `moved` the vertices of the moved faces), so that `vertex`
+/// no longer ends a seam. Returns every rim arc cut to make room, with its
+/// pieces, or `None` (nothing changed) when no seam ends at `vertex` or it
+/// has no clear ruling to move to.
+///
+/// A planar move that slides a corner along a boss rim past the foot of the
+/// boss's seam needs this: the seam carries no geometry, but its foot is a
+/// vertex the corner cannot pass.
+///
+/// # Errors
+///
+/// Topology read errors.
+pub fn relocate_seam_at(
+    topo: &mut Topology,
+    solid: SolidId,
+    vertex: VertexId,
+    moved: &BTreeSet<VertexId>,
+) -> Result<Option<SplitArcs>, OperationsError> {
+    let mut found = None;
+    for face in remus_topology::explorer::solid_faces(topo, solid)? {
+        if !matches!(topo.face(face)?.surface(), FaceSurface::Cylinder(_)) {
+            continue;
+        }
+        let mut uses: BTreeMap<EdgeId, usize> = BTreeMap::new();
+        for oe in topo.face_oriented_edges(face)? {
+            *uses.entry(oe.edge()).or_default() += 1;
+        }
+        for (edge, count) in uses {
+            let data = topo.edge(edge)?;
+            if count == 2
+                && matches!(data.curve(), EdgeCurve::Line)
+                && (data.start() == vertex || data.end() == vertex)
+            {
+                if found.is_some() {
+                    return Ok(None);
+                }
+                found = Some((face, edge));
+            }
+        }
+    }
+    let Some((face, seam)) = found else {
+        return Ok(None);
+    };
+    let mut splits = Vec::new();
+    if relocate_seam(topo, solid, face, seam, moved, &mut splits)? {
+        Ok(Some(splits))
+    } else {
+        Ok(None)
+    }
 }
 
 /// The common outward normal of a planar selection, or `None`.
@@ -355,7 +412,7 @@ fn relocate_seam(
     face: FaceId,
     seam: EdgeId,
     moved: &BTreeSet<VertexId>,
-    splits: &mut Vec<(EdgeId, [EdgeId; 2])>,
+    splits: &mut SplitArcs,
 ) -> Result<bool, OperationsError> {
     let Some(read) = seam_loop(topo, face, seam)? else {
         return Ok(false);

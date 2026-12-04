@@ -1079,27 +1079,149 @@ pub fn move_faces_through_group(
     copy_out(topo, solid, &work, &group.inputs, &built, before.as_ref()).map(Some)
 }
 
+/// Move the planar `faces` by `distance` through the blend group of the
+/// blend face `blend` one of them borders.
+///
+/// `blend` is a foot round between a boss and the block side the move
+/// slides along, or a walked seam round the moved face supports (which the
+/// blend-aware move, reading only analytic bands, does not reach).
+///
+/// The group is recognized from `blend` on a private copy, and every selected
+/// face must lie outside it, one of them a support or boundary face. The group is
+/// removed to sharp, the sharp images of `faces` are moved exactly and the
+/// group is re-filleted at its recorded radii, as
+/// [`move_faces_through_group`] does for a face that seeds its own group.
+///
+/// Returns `Ok(None)` when a selected face is not planar, `blend` is not a
+/// member of a recognized group a selected face supports or bounds, a
+/// selected face is a member, the group cannot be removed to sharp, or a
+/// group move is already running on this thread (the caller keeps its own
+/// refusal).
+///
+/// # Errors
+///
+/// The exact sharp move's refusals and [`BlendClusterError::ReblendFailed`]
+/// when the group does not build on the moved body. The topology is
+/// unchanged on every error.
+pub fn move_faces_through_neighbor_group(
+    topo: &mut Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    blend: FaceId,
+    distance: f64,
+) -> Result<Option<GroupEdit>, OperationsError> {
+    if faces.is_empty() || moving_through_group() || !distance.is_finite() {
+        return Ok(None);
+    }
+    for &face in faces {
+        if !matches!(topo.face(face)?.surface(), FaceSurface::Plane { .. }) {
+            return Ok(None);
+        }
+    }
+    let _guard = MoveGuard::enter();
+    let (mut work, copied, inputs) = copy_in(topo, solid)?;
+    let Some(selected) = faces
+        .iter()
+        .map(|face| copied.face_map.get(&face.index()).copied())
+        .collect::<Option<Vec<FaceId>>>()
+    else {
+        return Ok(None);
+    };
+    let Some(&blend) = copied.face_map.get(&blend.index()) else {
+        return Ok(None);
+    };
+    let Ok(cluster) = recognize_blend_cluster(&work, copied.solid, blend) else {
+        return Ok(None);
+    };
+    let Some(&seed) = selected
+        .iter()
+        .find(|face| cluster.supports.contains(face) || cluster.boundary_faces.contains(face))
+    else {
+        return Ok(None);
+    };
+    if !cluster.seed_is_member
+        || selected
+            .iter()
+            .any(|&face| cluster.member_of(face).is_some())
+    {
+        return Ok(None);
+    }
+    let Ok(restoration) = remove_freshly_recognized_cluster(
+        &mut work,
+        copied.solid,
+        &cluster,
+        RestoredArcs::Predicted,
+    ) else {
+        return Ok(None);
+    };
+    let mut group = SharpGroup {
+        work,
+        inputs,
+        seed,
+        cluster,
+        restoration,
+        lift: None,
+        recognized: (copied.solid, seed),
+        merged: false,
+        absorbed: Vec::new(),
+    };
+    let work = std::mem::take(&mut group.work);
+    let (work, built) = build_move_with(&group, work, distance, Gate::current(), |restoration| {
+        selected
+            .iter()
+            .map(|&face| image_on(restoration, face))
+            .collect()
+    })?;
+    let before = source_cluster(topo, &group);
+    copy_out(topo, solid, &work, &group.inputs, &built, before.as_ref()).map(Some)
+}
+
+/// The image of `face` (on the body the group was recognized on) on
+/// `restoration`'s sharp body.
+fn image_on(restoration: &SharpRestoration, face: FaceId) -> Result<FaceId, OperationsError> {
+    restoration
+        .faces
+        .iter()
+        .find_map(|&(source, result)| (source == face).then_some(result))
+        .ok_or_else(|| lost("a moved face did not survive the group removal"))
+}
+
 /// Move the sharp `face` of `group` on `work` (its arena, or a clone of it)
 /// by `distance` and re-fillet the group at its recorded radii.
 pub(super) fn build_move(
     group: &SharpGroup,
-    mut work: Topology,
+    work: Topology,
     face: FaceId,
     distance: f64,
     gate: Gate,
 ) -> Result<(Topology, Built), OperationsError> {
-    let built = with_cut_arcs(group, &mut work, |work, restoration| {
-        let face = if restoration.solid == group.restoration.solid {
+    build_move_with(group, work, distance, gate, |restoration| {
+        Ok(vec![if restoration.solid == group.restoration.solid {
             face
         } else {
             group.seed_on(restoration)?
-        };
+        }])
+    })
+}
+
+/// Move the faces `moved` reads on a sharp restoration of `group` (on
+/// `work`, its arena or a clone of it) by `distance` and re-fillet the group
+/// at its recorded radii.
+fn build_move_with(
+    group: &SharpGroup,
+    mut work: Topology,
+    distance: f64,
+    gate: Gate,
+    moved: impl Fn(&SharpRestoration) -> Result<Vec<FaceId>, OperationsError>,
+) -> Result<(Topology, Built), OperationsError> {
+    let built = with_cut_arcs(group, &mut work, |work, restoration| {
+        let faces = moved(restoration)?;
         let (edited, pairs) = crate::performance::timed("blend_group.sharp_edit", || {
             let _guard = MoveGuard::enter();
             crate::push_pull::move_faces_with_entity_evolution(
                 work,
                 restoration.solid,
-                &[face],
+                &faces,
                 distance,
             )
         })?;
