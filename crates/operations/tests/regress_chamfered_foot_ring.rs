@@ -45,6 +45,8 @@ use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::explorer;
 use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::journal::{EntityKind, OpId};
+use remus_topology::naming::{PersistentRef, Resolution, resolve};
 use remus_topology::solid::SolidId;
 
 /// The generator's block-and-boss part, its foot ring chamfered.
@@ -445,4 +447,97 @@ fn a_move_the_sharp_body_cannot_take_keeps_its_refusal() {
         image,
         "the source is unchanged"
     );
+}
+
+/// An entity of `kind` recorded by operation `op` that resolves to `index`.
+fn reference_to(topo: &Topology, op: OpId, kind: EntityKind, index: usize) -> PersistentRef {
+    (0..usize::MAX)
+        .map(|at| PersistentRef::operation_output(op, kind, at))
+        .take_while(|reference| !matches!(resolve(topo, reference), Resolution::NoMatch { .. }))
+        .find(|reference| {
+            matches!(resolve(topo, reference), Resolution::Bound { entity, .. }
+                if entity.index == index)
+        })
+        .unwrap_or_else(|| panic!("operation {op:?} records {kind:?} {index}"))
+}
+
+/// The edge of `solid` on the bottom (`z = 0`) of the block side `x = x`,
+/// with its vertices at the far corner (`y = y_max`) and at the boss wall.
+fn bottom_edge_of_side(topo: &Topology, solid: SolidId, x: f64, y_max: f64) -> [usize; 3] {
+    let on = |p: Point3| (p.x() - x).abs() < 1e-9 && p.z().abs() < 1e-9;
+    for edge in explorer::solid_edges(topo, solid).unwrap() {
+        let data = topo.edge(edge).unwrap();
+        let (a, b) = (data.start(), data.end());
+        let (pa, pb) = (
+            topo.vertex(a).unwrap().point(),
+            topo.vertex(b).unwrap().point(),
+        );
+        if on(pa) && on(pb) {
+            let (corner, wall) = if (pa.y() - y_max).abs() < 1e-9 {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            return [edge.index(), corner.index(), wall.index()];
+        }
+    }
+    panic!("no bottom edge on x = {x}");
+}
+
+/// Review of #2159: a journaled move through the neighbour's blend group
+/// records edge and vertex history, induced from its face history by face
+/// incidence (an edge between two faces the move kept is still that edge;
+/// a tie names no source). Seed 112's `x_min` side moved in by 7.25 through
+/// the chamfered foot: references to the side's bottom edge, its far corner
+/// and its vertex on the boss wall, recorded by an earlier journaled move,
+/// resolve to the moved edge and vertices after the plain and the prepared
+/// journaled moves.
+#[test]
+fn a_journaled_group_move_keeps_references_to_the_moved_sides_edges_and_vertices() {
+    let part = SEED_112;
+    let y_max = part.min[1] + part.size[1];
+    for prepared in [false, true] {
+        let label = if prepared { "prepared" } else { "plain" };
+        let mut topo = Topology::new();
+        let body = build(&mut topo, part);
+        // Anchor: a journaled move of the far `x_max` side records every
+        // edge and vertex of the body.
+        let far = side_faces(&topo, body, part.side(1));
+        let anchor = move_faces_journaled(&mut topo, body, &far, 0.25).unwrap();
+        let anchored = part.moved(1, 0.25);
+        let before = bottom_edge_of_side(&topo, anchor.solid, part.min[0], y_max);
+        let references = [
+            reference_to(&topo, anchor.op, EntityKind::Edge, before[0]),
+            reference_to(&topo, anchor.op, EntityKind::Vertex, before[1]),
+            reference_to(&topo, anchor.op, EntityKind::Vertex, before[2]),
+        ];
+
+        let distance = -7.25;
+        let faces = side_faces(&topo, anchor.solid, anchored.side(0));
+        let moved = if prepared {
+            PreparedFaceMove::prepare(&topo, anchor.solid, &faces)
+                .unwrap()
+                .move_faces_journaled(&mut topo, distance)
+                .unwrap_or_else(|error| panic!("{label}: {error}"))
+        } else {
+            move_faces_journaled(&mut topo, anchor.solid, &faces, distance)
+                .unwrap_or_else(|error| panic!("{label}: {error}"))
+        };
+        let result = anchored.moved(0, distance);
+        assert_matches_twin(&topo, moved.solid, result, label);
+        let after = bottom_edge_of_side(&topo, moved.solid, result.min[0], y_max);
+        for ((reference, index), what) in
+            references
+                .iter()
+                .zip(after)
+                .zip(["bottom edge", "far corner", "vertex on the wall"])
+        {
+            match resolve(&topo, reference) {
+                Resolution::Bound { entity, .. } => {
+                    assert_eq!(entity.index, index, "{label}: {what}");
+                }
+                other => panic!("{label}: the reference to the {what}: {other:?}"),
+            }
+        }
+    }
 }
