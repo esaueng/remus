@@ -13,6 +13,25 @@ use remus_math::vec::Point2;
 
 use super::split_types::OrientedPCurveEdge;
 
+thread_local! {
+    /// Incomplete loops discarded by [`build_wire_loops_with_winding`] on this
+    /// thread; read as a difference around one face's split.
+    static DISCARDED_LOOPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Incomplete loops the greedy walker has discarded on this thread so far.
+/// Each one is a region silently dropped from a face partition; a caller
+/// reads the count before and after a split to learn whether its result
+/// lost one.
+#[must_use]
+pub fn discarded_loops() -> u64 {
+    DISCARDED_LOOPS.with(std::cell::Cell::get)
+}
+
+fn note_discarded_loop() {
+    DISCARDED_LOOPS.with(|n| n.set(n.get().saturating_add(1)));
+}
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -161,6 +180,7 @@ pub fn build_wire_loops_with_winding(
                     current_loop.len(),
                     end_vertex
                 );
+                note_discarded_loop();
                 break;
             };
 
@@ -216,6 +236,7 @@ pub fn build_wire_loops_with_winding(
                     current_loop.len(),
                     end_vertex
                 );
+                note_discarded_loop();
                 break;
             };
 

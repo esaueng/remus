@@ -5780,6 +5780,7 @@ pub fn split_face_2d(
     } else {
         None
     };
+    let discarded_before = super::wire_builder::discarded_loops();
     let mut parts = split_face_2d_established(
         topo,
         face_id,
@@ -5792,6 +5793,7 @@ pub fn split_face_2d(
         context,
         split_registry.as_deref_mut(),
     )?;
+    let discarded_loops = super::wire_builder::discarded_loops() > discarded_before;
     // A rim touching its face's outline is part of that outline, whichever
     // emitter wrote it as a hole.
     outline_touch::join_touching_rims(topo, face_id, &mut parts, sections, tol.linear);
@@ -5938,6 +5940,25 @@ pub fn split_face_2d(
     {
         log::debug!("split_face_2d: face {face_id:?} rescue admitted but not certified");
         crate::gfa::note_uncertified_rescue();
+    }
+    // A cylinder lateral no chart admits keeps the established result. The
+    // checks above are estimates, and a section left out is often a sliver
+    // welded away by design (`regress_parallel_cylinder_thin_lens.rs`). But
+    // when the sub-faces fail to tile the face and the wire builder also
+    // discarded a loop while splitting it, a region of the face is gone from
+    // the partition. Assembly can then close the shell by dropping the open
+    // fragment the lost region leaves and return a valid solid with the
+    // wrong material (remus#2035: a groove across a turned blind bore lost
+    // the bore's upper hole on the groove wall and refilled the bore).
+    // Report it to the operation's gate.
+    if !spur
+        && !left_out
+        && discarded_loops
+        && matches!(rescued, chart_arrangement::ChartSplit::Unsupported)
+        && matches!(surface, FaceSurface::Cylinder(_))
+    {
+        log::debug!("split_face_2d: face {face_id:?} failed partition has no chart rescue");
+        crate::gfa::note_unrescued_partition();
     }
     Ok(parts)
 }

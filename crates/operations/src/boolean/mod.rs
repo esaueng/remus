@@ -275,18 +275,25 @@ fn refuse_tangent_line_contact(
 
 /// A failed certificate on an admitted chart cannot be repaired by material
 /// samples or structural validation. Refuse both primary charts and rescue
-/// charts, including when their established emitters produced an empty result.
+/// charts, including when their established emitters produced an empty result,
+/// and a cylinder lateral kept on a failed established partition that no
+/// chart admits (remus#2035).
 fn require_chart_certificates(
     scope: &remus_algo::gfa::SectionDropScope,
 ) -> Result<(), crate::OperationsError> {
-    require_chart_certificate_counts(scope.uncertified_charts(), scope.uncertified_rescues())
+    require_chart_certificate_counts(
+        scope.uncertified_charts(),
+        scope.uncertified_rescues(),
+        scope.unrescued_partitions(),
+    )
 }
 
 fn require_chart_certificate_counts(
     charts: u64,
     rescues: u64,
+    unrescued: u64,
 ) -> Result<(), crate::OperationsError> {
-    if charts == 0 && rescues == 0 {
+    if charts == 0 && rescues == 0 && unrescued == 0 {
         Ok(())
     } else {
         log::debug!("exact boolean refused: incomplete chart partition");
