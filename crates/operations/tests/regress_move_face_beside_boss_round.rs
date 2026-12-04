@@ -26,6 +26,8 @@ use std::collections::BTreeMap;
 use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
 use remus_math::mat::Mat4;
 use remus_math::vec::Point3;
+use remus_operations::journal_ops::move_faces_journaled;
+use remus_operations::prepared_move::PreparedFaceMove;
 use remus_operations::primitives::{make_box, make_cylinder};
 use remus_operations::push_pull::move_faces;
 use remus_operations::transform::transform_solid;
@@ -312,5 +314,73 @@ fn move_beside_a_chamfered_foot_ring_still_refuses() {
             .to_bits(),
         volume.to_bits(),
         "the source is unchanged"
+    );
+}
+
+/// Review of #2144: a prepared move (plain and journaled) of seed 137's
+/// `x_min` side builds what the unprepared move builds, through the same
+/// neighbour-group fallback: the same face census, entity counts and volume
+/// bit for bit, both sound.
+#[test]
+fn prepared_moves_beside_a_rounded_foot_ring_match_the_unprepared_move() {
+    let distance = -5.25;
+    let build_and_select = |topo: &mut Topology| {
+        let body = build(topo, SEED_137, Feature::FootRound(1.5));
+        let faces = side_faces(topo, body, 0, -7.5);
+        (body, faces)
+    };
+    let mut topo = Topology::new();
+    let (body, faces) = build_and_select(&mut topo);
+    let plain = move_faces(&mut topo, body, &faces, distance).unwrap();
+    let plain_journaled = {
+        let mut topo = Topology::new();
+        let (body, faces) = build_and_select(&mut topo);
+        let moved = move_faces_journaled(&mut topo, body, &faces, distance).unwrap();
+        (topo, moved.solid)
+    };
+
+    let mut prepared_topo = Topology::new();
+    let (body, faces) = build_and_select(&mut prepared_topo);
+    let mut prepared = PreparedFaceMove::prepare(&prepared_topo, body, &faces).unwrap();
+    let prepared_solid = prepared
+        .move_faces(&mut prepared_topo, distance)
+        .unwrap_or_else(|error| panic!("prepared move refused: {error}"))
+        .solid;
+    let mut journaled_topo = Topology::new();
+    let (body, faces) = build_and_select(&mut journaled_topo);
+    let mut journaled = PreparedFaceMove::prepare(&journaled_topo, body, &faces).unwrap();
+    let journaled_solid = journaled
+        .move_faces_journaled(&mut journaled_topo, distance)
+        .unwrap_or_else(|error| panic!("prepared journaled move refused: {error}"))
+        .solid;
+
+    let signature = |topo: &Topology, solid: SolidId| {
+        (
+            census(topo, solid),
+            explorer::solid_entity_counts(topo, solid).unwrap(),
+            remus_operations::measure::solid_volume(topo, solid, 1e-4)
+                .unwrap()
+                .to_bits(),
+        )
+    };
+    let want = signature(&topo, plain);
+    assert_eq!(
+        signature(&plain_journaled.0, plain_journaled.1),
+        want,
+        "journaled"
+    );
+    assert_eq!(signature(&prepared_topo, prepared_solid), want, "prepared");
+    assert_eq!(
+        signature(&journaled_topo, journaled_solid),
+        want,
+        "prepared journaled"
+    );
+    let probes = [([0.0, 40.0, 10.0], Inside), ([-3.0, 40.0, 10.0], Outside)];
+    assert_sound(&prepared_topo, prepared_solid, &probes, "prepared");
+    assert_sound(
+        &journaled_topo,
+        journaled_solid,
+        &probes,
+        "prepared journaled",
     );
 }

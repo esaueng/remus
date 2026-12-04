@@ -12,15 +12,17 @@
 //! without the vertex moves exactly.
 //!
 //! [`merge_at`] joins the two arcs at such a vertex into one edge. The arcs
-//! must lie on the same circle up to a few roundings (centre, normal, radius
-//! and parameter frame), follow each other along it (one ends at the vertex
-//! where the other starts, at the same parameter up to one turn and a few
-//! roundings), span less than a turn together, and bound the same two faces,
-//! one after the other in each face's wire. The joined edge is the first
-//! arc's circle over the union of the two trims, and it must still meet both
-//! far vertices within its tolerance: the same points up to those roundings,
-//! so the body is unchanged and only the vertex goes. Anything else is left
-//! alone.
+//! must follow each other along one circle (one ends at the vertex where the
+//! other starts, at the same parameter up to one turn and a few roundings),
+//! span less than a turn together, and bound the same two faces, one after
+//! the other in each face's wire. The joined edge is the first arc's circle
+//! over the union of the two trims: the second arc's points move onto it by
+//! at most a bound read from the two circles' own centres, radii and frames,
+//! which must lie within both edges' tolerances, and the joined edge must
+//! still meet both far vertices within its tolerance. So the body is
+//! unchanged within its stated tolerances and only the vertex goes. Anything
+//! else is left alone. Every join and rebuild runs in a private arena; only
+//! an accepted build is copied into the caller's.
 
 use remus_math::compact_sort::CompactSort;
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,7 +37,9 @@ use remus_topology::solid::SolidId;
 use remus_topology::vertex::VertexId;
 use remus_topology::wire::{OrientedEdge, Wire, WireId};
 
+use super::through_copy;
 use crate::OperationsError;
+use crate::copy::CopiedSolidEntities;
 
 /// Two parameters name one point of a circle when they differ by at most
 /// this many roundings of the larger (after a whole number of turns).
@@ -75,21 +79,24 @@ pub(super) fn lost_trim_edge_of(error: &OperationsError) -> Option<EdgeId> {
 pub(super) type CarriedEdges = Vec<(usize, EdgeId)>;
 
 /// Run `rebuild` (a topology-preserving move or wall replacement of
-/// `faces`) on a copy of `solid` where the rim arc it could not rebuild,
-/// `refused` (a source edge, which it refused with [`LOST_TRIM_BRANCH`]),
-/// is first joined with the arc beyond its far end ([`merge_at`]). When that
-/// end is the foot of a cylinder's seam, the seam is first re-cut at a clear
-/// ruling ([`crate::seam_relocation::relocate_seam_at`]), so the arcs either
-/// side of the foot meet at a vertex that carries nothing else. The rebuild
-/// runs again after each join, on the arc it names next, and the first
-/// build is kept, with its maps read from `solid` and the source edges
+/// `faces`) on a copy of `solid` in a private arena, where the rim arc it
+/// could not rebuild, `refused` (a source edge, which it refused with
+/// [`LOST_TRIM_BRANCH`]), is first joined with the arc beyond its far end
+/// ([`merge_at`]). When that end is the foot of a cylinder's seam, the seam
+/// is first re-cut at a clear ruling
+/// ([`crate::seam_relocation::relocate_seam_at`]), so the arcs either side
+/// of the foot meet at a vertex that carries nothing else. The rebuild runs
+/// again after each join, on the arc it names next, and the first build is
+/// copied into `topo`, with its maps read from `solid` and the source edges
 /// without a one-to-one image in [`CarriedEdges`].
 ///
 /// Joining two arcs of one circle and re-cutting a seam leave every surface
 /// and every point of the body where it was, so the rebuild on the copy
-/// moves the same body under its own certificates. `None` (with the arena
-/// as it was) when an arc's end cannot be joined, the rebuild refuses
-/// anything else, or [`MAX_JOINS`] are spent: the caller keeps its refusal.
+/// moves the same body under its own certificates. `None` when an arc's end
+/// cannot be joined, the rebuild refuses anything else, or [`MAX_JOINS`]
+/// are spent: the caller keeps its refusal. Every join and trial rebuild
+/// runs in the private arena, so `topo` is then exactly as the caller left
+/// it, its handle slots included.
 pub(super) fn rebuild_with_merged_arcs(
     topo: &mut Topology,
     solid: SolidId,
@@ -101,90 +108,132 @@ pub(super) fn rebuild_with_merged_arcs(
         &[FaceId],
     ) -> Result<remus_offset::MoveFacesEntityResult, OperationsError>,
 ) -> Option<(remus_offset::MoveFacesEntityResult, CarriedEdges)> {
-    let snapshot = remus_topology::transaction::RollbackSnapshot::capture(topo);
-    let attempt = (|| -> Result<Option<(remus_offset::MoveFacesEntityResult, CarriedEdges)>, OperationsError> {
-        let copy = crate::copy::copy_solid_with_entity_map(topo, solid)?;
-        let on_copy: Vec<FaceId> = faces
-            .iter()
-            .filter_map(|face| copy.face_map.get(&face.index()).copied())
-            .collect();
-        if on_copy.len() != faces.len() {
-            return Ok(None);
-        }
-        let mut moving = BTreeSet::new();
-        for &face in &on_copy {
-            for oriented in topo.face_oriented_edges(face)? {
-                let edge = topo.edge(oriented.edge())?;
-                moving.insert(edge.start());
-                moving.insert(edge.end());
-            }
-        }
-        let source_of: BTreeMap<usize, usize> = copy
+    #[cfg(test)]
+    if tests::skip_join() {
+        return None;
+    }
+    let mut work = Topology::new();
+    let (copy, rebuilt, carried) =
+        rebuild_privately(topo, &mut work, solid, faces, refused, rebuild)
+            .ok()
+            .flatten()?;
+    // Only an accepted build reaches the caller's arena.
+    let output = remus_topology::transaction::run_transacted(topo, |topo| {
+        crate::copy::copy_solid_between_with_entity_map(&work, topo, rebuilt.solid)
+    })
+    .ok()?;
+    let mut edges = Vec::new();
+    for (copied, sources) in &carried {
+        let result = rebuilt
             .edge_map
-            .iter()
-            .map(|(&source, copied)| (copied.index(), source))
-            .collect();
-        // Copy edges that carry source edges other than their own copy's.
-        let mut carried: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        let Some(&first) = copy.edge_map.get(&refused.index()) else {
+            .get(copied)
+            .and_then(|piece| output.edge_map.get(&piece.index()))?;
+        edges.extend(sources.iter().map(|&source| (source, *result)));
+    }
+    edges.compact_sort_unstable_by_key(|&(source, piece)| (source, piece.index()));
+    // Source to copy, copy to rebuilt, rebuilt to output.
+    let result = remus_offset::MoveFacesEntityResult {
+        solid: output.solid,
+        face_map: through_copy(
+            &through_copy(&copy.face_map, &rebuilt.face_map, |face| face.index()),
+            &output.face_map,
+            |face| face.index(),
+        ),
+        edge_map: through_copy(
+            &through_copy(&copy.edge_map, &rebuilt.edge_map, |edge| edge.index()),
+            &output.edge_map,
+            |edge| edge.index(),
+        ),
+        vertex_map: through_copy(
+            &through_copy(&copy.vertex_map, &rebuilt.vertex_map, |vertex| {
+                vertex.index()
+            }),
+            &output.vertex_map,
+            |vertex| vertex.index(),
+        ),
+    };
+    Some((result, edges))
+}
+
+/// The private copy of `solid` in `work`, the first rebuild there that
+/// builds, and the copy edges it carries for source edges other than their
+/// own copy's (by copy edge index), or `None`.
+#[allow(clippy::type_complexity)]
+fn rebuild_privately(
+    topo: &Topology,
+    work: &mut Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    refused: EdgeId,
+    rebuild: impl Fn(
+        &mut Topology,
+        SolidId,
+        &[FaceId],
+    ) -> Result<remus_offset::MoveFacesEntityResult, OperationsError>,
+) -> Result<
+    Option<(
+        CopiedSolidEntities,
+        remus_offset::MoveFacesEntityResult,
+        BTreeMap<usize, Vec<usize>>,
+    )>,
+    OperationsError,
+> {
+    let copy = crate::copy::copy_solid_between_with_entity_map(topo, work, solid)?;
+    let on_copy: Vec<FaceId> = faces
+        .iter()
+        .filter_map(|face| copy.face_map.get(&face.index()).copied())
+        .collect();
+    if on_copy.len() != faces.len() {
+        return Ok(None);
+    }
+    let mut moving = BTreeSet::new();
+    for &face in &on_copy {
+        for oriented in work.face_oriented_edges(face)? {
+            let edge = work.edge(oriented.edge())?;
+            moving.insert(edge.start());
+            moving.insert(edge.end());
+        }
+    }
+    let source_of: BTreeMap<usize, usize> = copy
+        .edge_map
+        .iter()
+        .map(|(&source, copied)| (copied.index(), source))
+        .collect();
+    // Copy edges that carry source edges other than their own copy's.
+    let mut carried: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let Some(&first) = copy.edge_map.get(&refused.index()) else {
+        return Ok(None);
+    };
+    let mut failing = first;
+    for _ in 0..MAX_JOINS {
+        let edge = work.edge(failing)?;
+        let Some(joined) = join_past(
+            work,
+            copy.solid,
+            [edge.start(), edge.end()],
+            &moving,
+            &mut carried,
+            &source_of,
+        )?
+        else {
             return Ok(None);
         };
-        let mut failing = first;
-        for _ in 0..MAX_JOINS {
-            let edge = topo.edge(failing)?;
-            let Some(joined) =
-                join_past(topo, copy.solid, [edge.start(), edge.end()], &moving, &mut carried, &source_of)?
-            else {
-                return Ok(None);
-            };
-            let mut sources = Vec::new();
-            for piece in joined.sources {
-                sources.extend(carried_sources(&mut carried, &source_of, piece));
-            }
-            sources.compact_sort_unstable();
-            sources.dedup();
-            carried.insert(joined.edge.index(), sources);
-            match rebuild(topo, copy.solid, &on_copy) {
-                Ok(rebuilt) => {
-                    let mut edges = Vec::new();
-                    for (copied, sources) in &carried {
-                        let Some(&result) = rebuilt.edge_map.get(copied) else {
-                            return Ok(None);
-                        };
-                        edges.extend(sources.iter().map(|&source| (source, result)));
-                    }
-                    edges.compact_sort_unstable_by_key(|&(source, piece)| (source, piece.index()));
-                    let result = remus_offset::MoveFacesEntityResult {
-                        solid: rebuilt.solid,
-                        face_map: super::through_copy(&copy.face_map, &rebuilt.face_map, |face| {
-                            face.index()
-                        }),
-                        edge_map: super::through_copy(&copy.edge_map, &rebuilt.edge_map, |edge| {
-                            edge.index()
-                        }),
-                        vertex_map: super::through_copy(
-                            &copy.vertex_map,
-                            &rebuilt.vertex_map,
-                            |vertex| vertex.index(),
-                        ),
-                    };
-                    return Ok(Some((result, edges)));
-                }
-                Err(error) => match lost_trim_edge_of(&error) {
-                    Some(next) => failing = next,
-                    None => return Ok(None),
-                },
-            }
+        let mut sources = Vec::new();
+        for piece in joined.sources {
+            sources.extend(carried_sources(&mut carried, &source_of, piece));
         }
-        Ok(None)
-    })();
-    if let Ok(Some(rebuilt)) = attempt {
-        snapshot.commit(topo);
-        Some(rebuilt)
-    } else {
-        snapshot.restore(topo);
-        None
+        sources.compact_sort_unstable();
+        sources.dedup();
+        carried.insert(joined.edge.index(), sources);
+        match rebuild(work, copy.solid, &on_copy) {
+            Ok(rebuilt) => return Ok(Some((copy, rebuilt, carried))),
+            Err(error) => match lost_trim_edge_of(&error) {
+                Some(next) => failing = next,
+                None => return Ok(None),
+            },
+        }
     }
+    Ok(None)
 }
 
 /// Join the arc ending at one of `ends` that does not move with the arc
@@ -331,6 +380,13 @@ pub(super) fn merge_at(
 
 /// The one edge `first` then `second` make, or `None` when they are not two
 /// pieces of one circle in order.
+///
+/// The joined edge is `first`'s circle over both trims, so `second`'s points
+/// are read off `first`'s circle at their own parameters. That moves each of
+/// them by at most [`circle_deviation`], which must stay within both edges'
+/// tolerances; the parameters must meet at the shared vertex within a few
+/// roundings of their own magnitude, and the joined arc must still reach
+/// both far vertices.
 fn joined_edge(
     topo: &Topology,
     first: EdgeId,
@@ -340,7 +396,7 @@ fn joined_edge(
     let (EdgeCurve::Circle(circle), EdgeCurve::Circle(other)) = (ea.curve(), eb.curve()) else {
         return Ok(None);
     };
-    if !same_circle(circle, other) || ea.start() == eb.end() || ea.is_closed() || eb.is_closed() {
+    if ea.end() != eb.start() || ea.start() == eb.end() || ea.is_closed() || eb.is_closed() {
         return Ok(None);
     }
     let (Ok((a0, a1)), Ok((b0, b1))) = (ea.strict_domain(), eb.strict_domain()) else {
@@ -353,6 +409,17 @@ fn joined_edge(
     let (b0, b1) = (turns.mul_add(TAU, b0), turns.mul_add(TAU, b1));
     let roundings = PARAMETER_ULPS * f64::EPSILON * a1.abs().max(b0.abs()).max(TAU);
     if !b1.is_finite() || (a1 - b0).abs() > roundings || b1 - a0 >= TAU - roundings {
+        return Ok(None);
+    }
+    // How far `second`'s points move onto `first`'s circle, and the arc
+    // between the two parameters at the shared vertex, against the tighter
+    // of the two edges' tolerances there.
+    let shared = topo.vertex(ea.end())?.tolerance();
+    let allowed = ea
+        .effective_tolerance(shared)
+        .min(eb.effective_tolerance(shared));
+    let deviation = circle_deviation(circle, other) + circle.radius() * (a1 - b0).abs();
+    if !deviation.is_finite() || deviation > allowed {
         return Ok(None);
     }
     let tolerance = match (ea.tolerance(), eb.tolerance()) {
@@ -380,31 +447,23 @@ fn joined_edge(
     Ok(Some(edge))
 }
 
-/// The same circle up to rounding: centres, radii and the parameter frames
-/// (normal and both in-plane axes) agree within [`PARAMETER_ULPS`] roundings
-/// of the circles' magnitude (unit vectors: of one). Two pieces cut from one
-/// carrier, each rebuilt by its own arithmetic, differ that much (a centre a
-/// few roundings off its plane, a signed zero in a normal) and no more. Each
-/// point of the second circle then lies within a few roundings of the point
-/// of the first at the same parameter, so the joined edge reads the second
-/// arc's parameters on the first arc's circle.
-fn same_circle(a: &Circle3D, b: &Circle3D) -> bool {
-    let scale = [a.center().0, b.center().0]
-        .iter()
-        .flatten()
-        .fold(a.radius().max(b.radius()).max(1.0), |scale, value| {
-            scale.max(value.abs())
-        });
-    let length = PARAMETER_ULPS * f64::EPSILON * scale;
-    let unit = PARAMETER_ULPS * f64::EPSILON;
-    let close =
-        |p: [f64; 3], q: [f64; 3], bound: f64| p.iter().zip(q).all(|(x, y)| (x - y).abs() <= bound);
-    let vector = |v: remus_math::vec::Vec3| [v.x(), v.y(), v.z()];
-    close(a.center().0, b.center().0, length)
-        && (a.radius() - b.radius()).abs() <= length
-        && close(vector(a.normal()), vector(b.normal()), unit)
-        && close(vector(a.u_axis()), vector(b.u_axis()), unit)
-        && close(vector(a.v_axis()), vector(b.v_axis()), unit)
+/// An upper bound on `|a(t) − b(t)|` over every parameter `t`, from each
+/// circle's own centre, radius and frame (never their position in space):
+/// `a(t) − b(t) = Δc + cos t·P + sin t·Q`, with `P = r_a u_a − r_b u_b` and
+/// `Q = r_a v_a − r_b v_b`, is at most `|Δc| + √(|P|² + |Q|²)`. The bound
+/// adds a few roundings of the radii for its own products, and is infinite
+/// when the normals disagree by more than the bound allows over the radius.
+fn circle_deviation(a: &Circle3D, b: &Circle3D) -> f64 {
+    let (ra, rb) = (a.radius(), b.radius());
+    let p = a.u_axis() * ra - b.u_axis() * rb;
+    let q = a.v_axis() * ra - b.v_axis() * rb;
+    let bound = (a.center() - b.center()).length()
+        + p.length().hypot(q.length())
+        + PARAMETER_ULPS * f64::EPSILON * (ra + rb);
+    if (a.normal() - b.normal()).length() * ra.max(rb) > bound {
+        return f64::INFINITY;
+    }
+    bound
 }
 
 /// `edges` without `first` and `second`, the orientation the joined edge
@@ -454,6 +513,34 @@ mod tests {
 
     use super::*;
     use remus_topology::edge::EdgeCurve;
+    use std::cell::Cell;
+
+    thread_local! {
+        static SKIP: Cell<bool> = const { Cell::new(false) };
+        static REACHED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The hook at the join's entry: counts the visit and, when the test
+    /// asks, skips the join (the caller keeps its plain refusal).
+    pub(super) fn skip_join() -> bool {
+        REACHED.with(|reached| reached.set(reached.get() + 1));
+        SKIP.with(Cell::get)
+    }
+
+    /// `f` run with the join skipped or not, and how often it was reached.
+    fn with_join<T>(skip: bool, f: impl FnOnce() -> T) -> (T, usize) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                SKIP.with(|cell| cell.set(false));
+            }
+        }
+        let _reset = Reset;
+        SKIP.with(|cell| cell.set(skip));
+        REACHED.with(|reached| reached.set(0));
+        let value = f();
+        (value, REACHED.with(Cell::get))
+    }
 
     fn oriented(edges: &[(usize, bool)], ids: &[EdgeId]) -> Vec<OrientedEdge> {
         edges
@@ -470,6 +557,142 @@ mod tests {
         (0..count)
             .map(|_| topo.add_edge(Edge::new(v, v, EdgeCurve::Line)))
             .collect()
+    }
+
+    use remus_math::vec::{Point3, Vec3};
+    use remus_topology::vertex::Vertex;
+
+    fn circle(centre: [f64; 3], radius: f64) -> Circle3D {
+        Circle3D::with_axes(
+            Point3::new(centre[0], centre[1], centre[2]),
+            Vec3::new(0.0, 0.0, 1.0),
+            radius,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap()
+    }
+
+    /// Two arcs, `a` over `trims[0]` then `b` over `trims[1]`, through
+    /// vertices on `a` at its ends and on `b` at its far end, every
+    /// tolerance 1e-7; the joined edge, if any.
+    fn join(a: &Circle3D, b: &Circle3D, trims: [(f64, f64); 2]) -> Option<Edge> {
+        let mut topo = Topology::new();
+        let mut vertex = |point: Point3| topo.add_vertex(Vertex::new(point, 1e-7));
+        let start = vertex(a.evaluate(trims[0].0));
+        let shared = vertex(a.evaluate(trims[0].1));
+        let end = vertex(b.evaluate(trims[1].1));
+        let mut edge = |from, to, circle: &Circle3D, trim| {
+            let mut edge =
+                Edge::with_tolerance(from, to, EdgeCurve::Circle(circle.clone()), Some(1e-7));
+            edge.set_trim(Some(trim));
+            topo.add_edge(edge)
+        };
+        let first = edge(start, shared, a, trims[0]);
+        let second = edge(shared, end, b, trims[1]);
+        joined_edge(&topo, first, second).unwrap()
+    }
+
+    /// Review of #2144: circles 1e12 from the origin whose radii differ by
+    /// 1e-3 and centres by 1e-3 are no rounding apart: the second arc would
+    /// move by 2e-3 onto the first's circle, far past its tolerance, although
+    /// both meet the shared and far vertices. The scale is the circles' own,
+    /// never their distance from the origin.
+    #[test]
+    fn arcs_of_different_circles_far_out_are_not_joined() {
+        let a = circle([0.0, 0.0, 1e12], 10.0);
+        let b = circle([0.001, 0.0, 1e12], 9.999);
+        assert!(circle_deviation(&a, &b) > 1e-3);
+        assert!(join(&a, &b, [(-1e-5, 0.0), (0.0, TAU - 2e-5)]).is_none());
+        // The same pair near the origin, and a pair 1e-7 apart in radius.
+        let near = circle([0.0, 0.0, 0.0], 10.0);
+        assert!(
+            join(
+                &near,
+                &circle([0.001, 0.0, 0.0], 9.999),
+                [(-1e-5, 0.0), (0.0, 3.0)]
+            )
+            .is_none()
+        );
+        assert!(
+            join(
+                &near,
+                &circle([0.0, 0.0, 0.0], 10.0 + 1e-7),
+                [(-1.0, 0.0), (0.0, 3.0)]
+            )
+            .is_none()
+        );
+    }
+
+    /// Arcs of one circle up to rounding join, at the generator's scale and
+    /// (bit-identical carriers) 1e12 from the origin; a reversed normal does
+    /// not.
+    #[test]
+    fn arcs_of_one_circle_are_joined() {
+        let up = |x: f64| f64::from_bits(x.to_bits() + 1);
+        let a = circle([20.5, 49.25, 19.5], 6.25);
+        let b = circle([up(20.5), 49.25, up(19.5)], up(6.25));
+        let joined = join(&a, &b, [(0.3, 1.2), (1.2, 2.5)]).expect("one circle");
+        assert_eq!(joined.strict_domain().unwrap(), (0.3, 2.5));
+        let far = circle([3.0, -4.0, 1e12], 10.0);
+        let joined = join(&far, &far, [(-1e-5, 0.0), (0.0, TAU - 2e-5)]).expect("one circle");
+        assert_eq!(joined.strict_domain().unwrap(), (-1e-5, TAU - 2e-5));
+        let flipped =
+            Circle3D::with_axes(a.center(), -a.normal(), a.radius(), a.u_axis(), a.v_axis())
+                .unwrap();
+        assert!(join(&a, &flipped, [(0.3, 1.2), (1.2, 2.5)]).is_none());
+    }
+
+    /// The generator's seed 206 (rung 1): the block's `y_min` face moved by
+    /// −3.25, tangent to its boss. The move refuses; the arc join is tried
+    /// and declines.
+    fn seed_206_refusal(skip: bool) -> (String, Topology, usize) {
+        use crate::primitives::{make_box, make_cylinder};
+        use remus_math::mat::Mat4;
+        use remus_topology::face::FaceSurface;
+        let mut topo = Topology::new();
+        let block = make_box(&mut topo, 44.5, 31.5, 22.5).unwrap();
+        crate::transform::transform_solid(&mut topo, block, &Mat4::translation(-34.0, -34.0, 0.0))
+            .unwrap();
+        let boss = make_cylinder(&mut topo, 4.25, 40.0).unwrap();
+        crate::transform::transform_solid(&mut topo, boss, &Mat4::translation(-29.75, -33.0, 0.0))
+            .unwrap();
+        let body = crate::compound_ops::fuse_solids(&mut topo, &[block, boss]).unwrap();
+        crate::heal::unify_faces_checked(&mut topo, body).unwrap();
+        let side: Vec<FaceId> = solid_faces(&topo, body)
+            .unwrap()
+            .into_iter()
+            .filter(|&face| {
+                matches!(topo.face(face).unwrap().surface(), FaceSurface::Plane { normal, d }
+                    if (normal.y().abs() - 1.0).abs() < 1e-12 && (d / normal.y() + 34.0).abs() < 1e-9)
+            })
+            .collect();
+        assert!(!side.is_empty(), "the block's y_min side");
+        let (error, reached) = with_join(skip, || {
+            crate::push_pull::move_faces(&mut topo, body, &side, -3.25).expect_err("refused")
+        });
+        (error.to_string(), topo, reached)
+    }
+
+    /// Review of #2144: a join that declines leaves the caller's arena
+    /// exactly as the plain refusal leaves it (its whole image: every slot,
+    /// retired or live, and the journal), not with the trial joins and
+    /// rebuilds in it.
+    #[test]
+    fn a_declined_join_leaves_the_arena_as_the_plain_refusal() {
+        let (plain, plain_topo, _) = seed_206_refusal(true);
+        let (joined, joined_topo, reached) = seed_206_refusal(false);
+        assert!(reached > 0, "the join was tried");
+        assert!(plain.contains(LOST_TRIM_BRANCH), "{plain}");
+        assert_eq!(joined, plain);
+        assert_eq!(
+            joined_topo.allocated_slot_count(),
+            plain_topo.allocated_slot_count()
+        );
+        assert_eq!(
+            format!("{:?}", joined_topo.to_image()),
+            format!("{:?}", plain_topo.to_image())
+        );
     }
 
     #[test]

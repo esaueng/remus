@@ -1932,23 +1932,31 @@ through the arc join as well.
   slides the side past that vertex leaves the arc between the moving
   corner and the vertex with no length, so the topology-preserving rebuild
   refuses. On that refusal, `push_pull/arc_merge.rs` joins the refused arc
-  with the one beyond its fixed end on a private copy and runs the same
-  rebuild again (at most 16 joins), for the planar move
+  with the one beyond its fixed end on a copy in a private arena and runs
+  the same rebuild again there (at most 16 joins), for the planar move
   (`offset_faces_checked`, after the seam relocation) and the partial
-  boss-wall resize (`replace_partial_wall`).
-  - Two arcs are joined only when they lie on the same circle up to 16
-    roundings (centre, radius, normal and both in-plane axes), follow each
-    other along it (contiguous parameters up to whole turns and 16
-    roundings), span less than a turn together, meet both far vertices
+  boss-wall resize (`replace_partial_wall`). Only an accepted build is
+  copied into the caller's arena; a declined join leaves it exactly as the
+  plain refusal does, its handle slots included.
+  - Two arcs are joined only when they follow each other along one circle
+    (contiguous parameters up to whole turns and 16 roundings of the
+    parameters), span less than a turn together, meet both far vertices
     within the edge's tolerance, and appear one after the other, the same
     way, in the wires of exactly two faces. The joined edge is the first
-    arc's circle over the union of the trims, so the body does not move.
+    arc's circle over the union of the trims, so the second arc's points
+    move onto that circle. They move by at most `|Δc| + √(|P|² + |Q|²)`
+    (`P`, `Q` the differences of the radius-scaled in-plane axes), read
+    from the two circles' own centres, radii and frames and never their
+    distance from the origin; that bound must lie within both edges'
+    tolerances.
   - When the fixed end is the foot of the boss wall's seam (a vertex with
     the seam on it), the seam is re-cut at a clear ruling first
     (`seam_relocation::relocate_seam_at`, the existing relocation) and the
     arcs either side are then joined.
   - Joined and split source edges are reported with their result edges, as
-    the seam relocation already reports split arcs. Anything else, or a
+    the seam relocation already reports split arcs, and recorded in the
+    edit's history: a persistent reference to either joined arc resolves to
+    the joined edge, after a move and after a journaled resize. Anything else, or a
     rebuild that refuses with another reason, restores the arena and keeps
     the original refusal.
 - **Blend neighbours.** The planar move reads planes, cylinders and axial
@@ -1964,7 +1972,9 @@ through the arc join as well.
   body and re-fillets at the recorded radii. This is the existing group
   move (`build_move`, now `build_move_with` for several faces) with another
   seed. The result must pass the move's strict validation; otherwise, and
-  whenever the route declines or refuses, the planar refusal stands.
+  whenever the route declines or refuses, the planar refusal stands. The
+  prepared move (`PreparedFaceMove`) takes the same fallback, so prepared
+  and unprepared moves build the same bodies.
 
 ### Results
 
@@ -2036,17 +2046,30 @@ Every rise is a case that now gets past the refusal it had on main:
 - **Allowances (+1, +1).** Seeds 83 and 67 build and fall inside the
   tangent-move and blend allowances.
 
-Latency (edit under test, the concurrent runs):
+After the review of #2144 (the arc join moved to a private arena, its
+circle test bounded by the edges' tolerances, the joined arcs' history kept
+by the journaled resize, and the prepared move given the neighbour-group
+fallback), main and the branch ran again at the same time, 6 workers each.
+Main matched its first run case for case. The branch matched its first run
+in every verdict, class and refusal; 28 refusals carry lower entity ids,
+because a declined join no longer allocates in the caller's arena. The
+committed baseline regenerates byte for byte.
+
+Latency (edit under test, from that concurrent rerun):
 
 | Cases | Main median | With the fix median |
 | --- | ---: | ---: |
-| passing in both (3,096) | 100.4 ms | 97.8 ms |
-| of which `move_face` (1,067) | 27.9 ms | 26.7 ms |
-| of which `boss_radius` (1,850) | 120.7 ms | 119.8 ms |
-| `move_face` refused in both (598 / 612) | 0.5 ms | 0.5 ms |
-| newly passing `move_face` (90) | refused | 40.8 ms (max 1.6 s) |
-| newly passing `boss_radius` (27) | refused | 98.3 ms (max 182 ms) |
-| every decided case (4,632 / 4,680) | 63.2 ms | 63.7 ms |
+| passing in both (3,096) | 81.9 ms | 80.8 ms |
+| of which `move_face` (1,067) | 21.3 ms | 20.7 ms |
+| of which `boss_radius` (1,850) | 94.6 ms | 93.7 ms |
+| `move_face` refused at the edit in both (342) | 0.52 ms | 1.11 ms |
+| newly passing `move_face` (90) | refused | 28.3 ms (max 1.4 s) |
+| newly passing `boss_radius` (27) | refused | 87.3 ms (max 211 ms) |
+| every case decided in both (4,357) | 49.9 ms | 49.6 ms |
+
+A refusal now costs about 0.6 ms more at the median: the arc join and the
+neighbour-group recognition run before the refusal stands (0.13 to 0.33 ms
+on `unsupported_neighbor`, 1.06 to 1.74 ms on the lost trim branch).
 
 ### Tests
 
@@ -2062,10 +2085,19 @@ Latency (edit under test, the concurrent runs):
   the side), each against the part built fresh and rounded the same way
   (face census by surface type, volume to 1e-9, strict validation,
   watertight meshes, ray-cast probes). A chamfered foot ring keeps its
-  `unsupported_neighbor` refusal with the source unchanged.
-- Unit tests in `push_pull/arc_merge.rs` check the wire rewrite: forward,
-  reversed and wrapped pairs are replaced in place, and pairs out of order,
-  apart or mixed in orientation are left alone.
+  `unsupported_neighbor` refusal with the source unchanged. Prepared moves
+  of seed 137, plain and journaled, build what the unprepared move builds
+  (census, entity counts and volume bit for bit).
+- `regress_move_face_split_rim_arcs.rs` also resizes seed 139's boss
+  through the journal: persistent references to both joined rim arcs
+  resolve to the joined edge.
+- Unit tests in `push_pull/arc_merge.rs` check the wire rewrite (forward,
+  reversed and wrapped pairs are replaced in place; pairs out of order,
+  apart or mixed in orientation are left alone) and the circle test: arcs
+  of circles 1e12 out whose centres and radii differ by 1e-3 are not
+  joined, nor arcs 1e-7 apart in radius or with opposite normals, while
+  arcs of one circle up to rounding are. Seed 206's declined join leaves
+  the arena's whole image identical to the refusal without the join.
 
 Main refuses every recipe these tests build (the generator run above).
 

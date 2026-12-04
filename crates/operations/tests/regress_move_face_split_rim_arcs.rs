@@ -25,12 +25,16 @@
 use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
 use remus_math::mat::Mat4;
 use remus_math::vec::Point3;
+use remus_operations::journal_ops::{move_faces_journaled, resize_cylindrical_face_journaled};
 use remus_operations::primitives::{make_box, make_cylinder};
 use remus_operations::push_pull::{move_faces, resize_cylindrical_face};
 use remus_operations::transform::transform_solid;
 use remus_topology::Topology;
+use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::explorer;
 use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::journal::EntityKind;
+use remus_topology::naming::{PersistentRef, Resolution, resolve};
 use remus_topology::solid::SolidId;
 
 use PointClassification::{Inside, Outside};
@@ -305,5 +309,94 @@ fn side_brought_tangent_to_the_boss_still_refuses() {
             .to_bits(),
         volume.to_bits(),
         "the source is unchanged"
+    );
+}
+
+/// The rim arcs of `solid` on the circle of `radius` about the vertical axis
+/// through `centre`: its non-closed circle edges there.
+fn rim_arcs(topo: &Topology, solid: SolidId, centre: [f64; 2], radius: f64) -> Vec<EdgeId> {
+    explorer::solid_edges(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&edge| {
+            let data = topo.edge(edge).unwrap();
+            let EdgeCurve::Circle(circle) = data.curve() else {
+                return false;
+            };
+            let c = circle.center();
+            !data.is_closed()
+                && (circle.radius() - radius).abs() < 1e-9
+                && (c.x() - centre[0]).abs() < 1e-9
+                && (c.y() - centre[1]).abs() < 1e-9
+        })
+        .collect()
+}
+
+/// Review of #2144: the journaled resize of seed 139's boss (r6.25 shrunk to
+/// 3.75) joins the split rim arcs before it rebuilds; both source arcs'
+/// history goes to the joined edge, so a persistent reference to either
+/// still resolves, to a rim arc of the resized wall. A journaled move of the
+/// block's far `x_min` side, away from the boss, records the references.
+#[test]
+fn journaled_resize_keeps_references_to_both_joined_arcs() {
+    let centre = [20.5, 49.25];
+    let mut topo = Topology::new();
+    let body = block_with_boss(
+        &mut topo,
+        [-27.5, 16.5],
+        [45.5, 30.0, 19.5],
+        centre,
+        6.25,
+        35.5,
+    );
+    let x_min = side_faces(&topo, body, 0, -27.5);
+    let anchor = move_faces_journaled(&mut topo, body, &x_min, 1.0).unwrap();
+    let arcs = rim_arcs(&topo, anchor.solid, centre, 6.25);
+    assert!(arcs.len() >= 2, "the boss's split rims: {arcs:?}");
+    let references: Vec<(EdgeId, PersistentRef)> = arcs
+        .iter()
+        .map(|&arc| {
+            let reference = (0..usize::MAX)
+                .map(|index| PersistentRef::operation_output(anchor.op, EntityKind::Edge, index))
+                .take_while(|reference| {
+                    !matches!(resolve(&topo, reference), Resolution::NoMatch { .. })
+                })
+                .find(|reference| {
+                    matches!(resolve(&topo, reference), Resolution::Bound { entity, .. }
+                        if entity.index == arc.index())
+                })
+                .expect("the move records the arc");
+            (arc, reference)
+        })
+        .collect();
+
+    let wall = boss_wall(&topo, anchor.solid);
+    let resized = resize_cylindrical_face_journaled(&mut topo, anchor.solid, wall, 3.75).unwrap();
+    let resized_arcs = rim_arcs(&topo, resized.solid, centre, 3.75);
+    assert!(
+        resized_arcs.len() < arcs.len(),
+        "some arcs were joined: {} -> {}",
+        arcs.len(),
+        resized_arcs.len()
+    );
+    let mut images = Vec::new();
+    for (arc, reference) in &references {
+        match resolve(&topo, reference) {
+            Resolution::Bound { entity, .. } => {
+                let image = topo.edge_id_from_index(entity.index).unwrap();
+                assert!(
+                    resized_arcs.contains(&image),
+                    "arc {arc:?} resolves to {image:?}, not a rim arc of the resized wall"
+                );
+                images.push(image);
+            }
+            other => panic!("the reference to rim arc {arc:?}: {other:?}"),
+        }
+    }
+    let distinct: std::collections::BTreeSet<usize> =
+        images.iter().map(|edge| edge.index()).collect();
+    assert!(
+        distinct.len() < images.len(),
+        "two source arcs resolve to the joined edge"
     );
 }
