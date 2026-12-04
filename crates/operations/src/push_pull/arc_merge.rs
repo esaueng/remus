@@ -54,6 +54,12 @@ const OUTWARD_ULPS: f64 = 32.0;
 /// than `2⁻⁵⁰⁰ ≈ 3e-151` to it. Far below every tolerance an edge carries.
 const UNDERFLOW_PAD: f64 = 1e-150;
 
+/// Ulps of `|v − p|` by which a line join pads the shared vertex's distance
+/// from the chord: each component of `(v − p) × (q − p)` is a difference of
+/// two rounded products, wrong by a few ulps of `|v − p||q − p|` however
+/// small the difference, and the vertex differences add one rounding each.
+const CROSS_ULPS: f64 = 8.0;
+
 /// The refusal of a rebuilt rim arc whose end slid past its other end.
 const LOST_TRIM_BRANCH: &str = "rebuilt analytic edge lost its source trim branch";
 
@@ -312,6 +318,31 @@ pub(super) fn merge_at(
     solid: SolidId,
     vertex: VertexId,
 ) -> Result<Option<Merged>, OperationsError> {
+    merge_where(topo, solid, vertex, false)
+}
+
+/// Join the two straight edges of `solid` that meet at `vertex` into one
+/// segment, when they are provably two pieces of it cut by a vertex that
+/// carries nothing else ([`joined_line`]); two arcs there are left alone,
+/// as is every other layout. `Ok(None)` leaves the topology untouched.
+///
+/// # Errors
+///
+/// Topology read and wire replacement errors.
+pub(super) fn merge_lines_at(
+    topo: &mut Topology,
+    solid: SolidId,
+    vertex: VertexId,
+) -> Result<Option<Merged>, OperationsError> {
+    merge_where(topo, solid, vertex, true)
+}
+
+fn merge_where(
+    topo: &mut Topology,
+    solid: SolidId,
+    vertex: VertexId,
+    lines_only: bool,
+) -> Result<Option<Merged>, OperationsError> {
     // Every wire use of every edge at `vertex`, by face.
     let mut incident: BTreeSet<usize> = BTreeSet::new();
     let mut uses: Vec<(FaceId, WireId, Vec<OrientedEdge>)> = Vec::new();
@@ -354,7 +385,16 @@ pub(super) fn merge_at(
             return Ok(None);
         }
     };
-    let Some(replacement) = joined_edge(topo, first, second)? else {
+    let joined = if lines_only {
+        let (ea, eb) = (topo.edge(first)?, topo.edge(second)?);
+        if !matches!((ea.curve(), eb.curve()), (EdgeCurve::Line, EdgeCurve::Line)) {
+            return Ok(None);
+        }
+        joined_line(topo, ea, eb)?
+    } else {
+        joined_edge(topo, first, second)?
+    };
+    let Some(replacement) = joined else {
         return Ok(None);
     };
 
@@ -454,6 +494,65 @@ fn joined_edge(
         }
     }
     Ok(Some(edge))
+}
+
+/// The one line `first` then `second` make, or `None` when they are not two
+/// pieces of one segment in order.
+///
+/// The shared vertex must lie strictly between the far ends, and its
+/// distance from their chord, rounded outward, within both edges'
+/// tolerances there: every point of either piece is then within that
+/// distance of the chord (the distance is linear along each piece), so the
+/// joined segment moves no point of the body past the pieces' tolerances.
+/// Neither piece may carry a trim, and the joined segment carries none.
+fn joined_line(topo: &Topology, ea: &Edge, eb: &Edge) -> Result<Option<Edge>, OperationsError> {
+    if ea.end() != eb.start()
+        || ea.start() == eb.end()
+        || ea.start() == ea.end()
+        || eb.start() == eb.end()
+        || ea.trim().is_some()
+        || eb.trim().is_some()
+    {
+        return Ok(None);
+    }
+    let shared = topo.vertex(ea.end())?;
+    let (p, v, q) = (
+        topo.vertex(ea.start())?.point(),
+        shared.point(),
+        topo.vertex(eb.end())?.point(),
+    );
+    let chord = q - p;
+    let length = chord.length();
+    if !length.is_finite() || length <= 0.0 {
+        return Ok(None);
+    }
+    // Strictly between: the shared vertex is ahead of `p` and behind `q`
+    // along the chord.
+    if (v - p).dot(chord) <= 0.0 || (q - v).dot(chord) <= 0.0 {
+        return Ok(None);
+    }
+    let allowed = ea
+        .effective_tolerance(shared.tolerance())
+        .min(eb.effective_tolerance(shared.tolerance()));
+    // `|(v − p) × (q − p)| / |q − p|`, padded by the cancellation the
+    // cross product's differences carry relative to their operands (never
+    // to the result, which may be far smaller), then rounded outward.
+    let offset = v - p;
+    let cancellation = CROSS_ULPS * f64::EPSILON * offset.length();
+    let deviation = outward(offset.cross(chord).length() / length + cancellation);
+    if !deviation.is_finite() || deviation > allowed {
+        return Ok(None);
+    }
+    let tolerance = match (ea.tolerance(), eb.tolerance()) {
+        (None, None) => None,
+        (first, second) => Some(first.unwrap_or(0.0).max(second.unwrap_or(0.0))),
+    };
+    Ok(Some(Edge::with_tolerance(
+        ea.start(),
+        eb.end(),
+        EdgeCurve::Line,
+        tolerance,
+    )))
 }
 
 /// `x` rounded outward past the relative error of the few roundings a sum of
@@ -777,5 +876,55 @@ mod tests {
         // Mixed orientation.
         let wire = oriented(&[(1, true), (2, false), (0, true)], &e);
         assert!(rewritten_wire(&wire, e[1], e[2]).is_none());
+    }
+
+    /// Two lines `p → v → q` through vertices of tolerance `tolerance`, the
+    /// edges carrying none; the joined edge, if any.
+    fn join_lines(p: [f64; 3], v: [f64; 3], q: [f64; 3], tolerance: f64) -> Option<Edge> {
+        let mut topo = Topology::new();
+        let mut vertex =
+            |[x, y, z]: [f64; 3]| topo.add_vertex(Vertex::new(Point3::new(x, y, z), tolerance));
+        let (start, shared, end) = (vertex(p), vertex(v), vertex(q));
+        let first = Edge::new(start, shared, EdgeCurve::Line);
+        let second = Edge::new(shared, end, EdgeCurve::Line);
+        joined_line(&topo, &first, &second).unwrap()
+    }
+
+    /// Collinear pieces, and pieces whose shared vertex is within the
+    /// tolerance of their chord, join into the one segment between the far
+    /// ends; past the tolerance, folded back or closed they stay apart.
+    #[test]
+    fn line_pieces_join_only_along_their_chord() {
+        let joined = join_lines([0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [10.0, 0.0, 0.0], 1e-7)
+            .expect("collinear pieces join");
+        assert!(matches!(joined.curve(), EdgeCurve::Line));
+        assert!(joined.trim().is_none());
+        assert!(join_lines([0.0, 0.0, 0.0], [3.0, 5e-8, 0.0], [10.0, 0.0, 0.0], 1e-7).is_some());
+        assert!(join_lines([0.0, 0.0, 0.0], [3.0, 2e-7, 0.0], [10.0, 0.0, 0.0], 1e-7).is_none());
+        // The shared vertex past an end, or the far ends one vertex.
+        assert!(join_lines([0.0, 0.0, 0.0], [12.0, 0.0, 0.0], [10.0, 0.0, 0.0], 1e-7).is_none());
+        assert!(join_lines([0.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [10.0, 0.0, 0.0], 1e-7).is_none());
+        assert!(join_lines([0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, 0.0, 0.0], 1e-7).is_none());
+    }
+
+    /// A shared vertex a hair off the chord far from the origin: the
+    /// distance computed from rounded differences can come out below the
+    /// tolerance while the exact one is not; the pad keeps a vertex exactly
+    /// at the tolerance (and the rounding of its coordinates) apart, and a
+    /// vertex on the chord joins at any offset.
+    #[test]
+    fn line_join_bound_is_outward_far_from_the_origin() {
+        for far in [0.0, 1e6, 1e9] {
+            let p = [far, far, far];
+            let q = [far + 10.0, far, far];
+            assert!(
+                join_lines(p, [far + 4.0, far, far], q, 1e-7).is_some(),
+                "on the chord at {far}"
+            );
+            assert!(
+                join_lines(p, [far + 4.0, far + 1e-7, far], q, 1e-7).is_none(),
+                "at the tolerance at {far}"
+            );
+        }
     }
 }

@@ -176,6 +176,64 @@ fn block_side_swallows_a_boss_as_tall_as_the_block() {
     );
 }
 
+/// Re-check of #2157, finding 4: seed 89 placed 5e8 along x, its `x_max`
+/// face moved out by 5.25. The rung's edge bounds read rounding from the
+/// part, not from its coordinates, so the move builds as it does at the
+/// generator's placement: the same entity counts, and moved back to the
+/// origin (every coordinate exact), the closed-form box, sound.
+#[test]
+fn block_side_swallows_a_boss_far_from_the_origin() {
+    let far = 5e8;
+    let mut near_topo = Topology::new();
+    let near = block_with_boss(
+        &mut near_topo,
+        [-7.0, -3.0],
+        [53.0, 69.0, 26.0],
+        [42.0, 57.75],
+        8.25,
+        26.0,
+    );
+    let faces = side_faces(&near_topo, near, 0, 46.0);
+    let near_moved = move_faces(&mut near_topo, near, &faces, 5.25).unwrap();
+
+    let mut topo = Topology::new();
+    let body = block_with_boss(
+        &mut topo,
+        [far - 7.0, -3.0],
+        [53.0, 69.0, 26.0],
+        [far + 42.0, 57.75],
+        8.25,
+        26.0,
+    );
+    let faces = side_faces(&topo, body, 0, far + 46.0);
+    let moved = move_faces(&mut topo, body, &faces, 5.25)
+        .unwrap_or_else(|error| panic!("seed 89 at 5e8: move refused: {error}"));
+    assert_eq!(
+        explorer::solid_entity_counts(&topo, moved).unwrap(),
+        explorer::solid_entity_counts(&near_topo, near_moved).unwrap(),
+        "seed 89 at 5e8: entity counts against the move at the origin"
+    );
+    let report = remus_operations::validate::validate_solid(&topo, moved).unwrap();
+    assert!(report.is_valid(), "seed 89 at 5e8: {:?}", report.issues);
+    transform_solid(&mut topo, moved, &Mat4::translation(-far, 0.0, 0.0)).unwrap();
+    let volume = remus_operations::measure::solid_volume(&topo, moved, 1e-4).unwrap();
+    let exact = 58.25 * 69.0 * 26.0;
+    assert!(
+        (volume - exact).abs() <= 1e-9 * exact,
+        "seed 89 at 5e8: volume {volume}, box {exact}"
+    );
+    assert_sound(
+        &topo,
+        moved,
+        &[
+            ([48.0, 10.0, 13.0], Inside),
+            ([50.75, 57.75, 25.0], Inside),
+            ([51.5, 10.0, 13.0], Outside),
+        ],
+        "seed 89 at 5e8, moved back",
+    );
+}
+
 /// Seed 148, rung 5: the block's `y_min` face at −24.5 moves by 11 past the
 /// boss (r6.25 at (75, −22.25), standing over the block's `x_max` side and
 /// above its top). The fuse splits the boss wall along two rulings; the

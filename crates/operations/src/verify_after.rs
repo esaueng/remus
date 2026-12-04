@@ -33,6 +33,10 @@ use crate::OperationsError;
 use crate::measure::solid_volume;
 use crate::tessellate::{TriangleMesh, tessellate_solid};
 
+mod layout;
+
+use layout::{Agreement, layout_gap};
+
 /// Mesh deflection of the agreement check, relative to the part diagonal.
 pub const DEFLECTION_REL: f64 = 1e-4;
 /// Volumes agree outright within this relative difference.
@@ -94,7 +98,7 @@ fn census(topo: &Topology, solid: SolidId) -> Result<Census, Disagreement> {
         .map(|shell| Ok(topo.shell(shell)?.faces().len()))
         .collect::<Result<Vec<_>, remus_topology::TopologyError>>()?;
     let (f, e, v) = solid_entity_counts(topo, solid)?;
-    let joined = chain_vertices(topo, solid)?;
+    let joined = chain_vertices(topo, solid)?.len();
     Ok((
         types.into_iter().collect(),
         (f, e.saturating_sub(joined), v.saturating_sub(joined)),
@@ -102,11 +106,15 @@ fn census(topo: &Topology, solid: SolidId) -> Result<Census, Disagreement> {
     ))
 }
 
-/// How many vertices only split one edge chain: exactly two edges meet
-/// there, on one carrier (collinear lines, or arcs of one circle), between
-/// the same two faces. A boolean leaves such splits where a rebuild keeps
-/// one edge; neither changes the body, so the census joins them.
-fn chain_vertices(topo: &Topology, solid: SolidId) -> Result<usize, Disagreement> {
+/// The vertices (by index) that only split one edge chain: exactly two
+/// edges meet there, on one carrier (collinear lines, or arcs of one
+/// circle), between the same two faces. A boolean leaves such splits where
+/// a rebuild keeps one edge; neither changes the body, so the census joins
+/// them.
+fn chain_vertices(
+    topo: &Topology,
+    solid: SolidId,
+) -> Result<std::collections::BTreeSet<usize>, Disagreement> {
     use remus_topology::edge::EdgeCurve;
     let tolerance = remus_math::tolerance::Tolerance::new();
     let edge_faces = remus_topology::explorer::edge_to_face_map(topo, solid)?;
@@ -128,8 +136,8 @@ fn chain_vertices(topo: &Topology, solid: SolidId) -> Result<usize, Disagreement
         faces.compact_sort_unstable();
         faces
     };
-    let mut joined = 0;
-    for edges in incident.values() {
+    let mut joined = std::collections::BTreeSet::new();
+    for (&vertex, edges) in &incident {
         let [first, second] = edges.as_slice() else {
             continue;
         };
@@ -152,7 +160,7 @@ fn chain_vertices(topo: &Topology, solid: SolidId) -> Result<usize, Disagreement
             false
         };
         if same_carrier {
-            joined += 1;
+            joined.insert(vertex);
         }
     }
     Ok(joined)
@@ -199,27 +207,34 @@ const fn mix(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// The worst distance from `from`'s surface points (every B-rep vertex,
-/// [`EDGE_FRACTIONS`] of every edge, and its mesh vertices at a seeded
-/// stride) to `to`'s boundary, by exact point-to-solid distance. Mesh
-/// vertices lie on the exact surface, so equal bodies read zero up to their
-/// tolerances whatever their face splits or meshes.
+/// Every surface point of `from` (every B-rep vertex, [`EDGE_FRACTIONS`]
+/// of every edge, and its mesh vertices at a seeded stride) lies within its
+/// own allowance ([`Agreement`]) of `to`'s boundary, by exact point-to-solid
+/// distance. Mesh vertices lie on the exact surface, so equal bodies read
+/// zero up to their tolerances whatever their face splits or meshes.
+#[allow(clippy::too_many_arguments)]
 fn surface_gap(
     from_topo: &Topology,
     from: SolidId,
     mesh: &TriangleMesh,
     to_topo: &Topology,
     to: SolidId,
-    band: f64,
+    agreement: &Agreement<'_>,
     seed: u64,
-) -> Result<f64, Disagreement> {
+    which: &str,
+) -> Result<(), Disagreement> {
     let points = surface_points(from_topo, from, mesh, seed)?;
-    let mut gauge = BoundaryGauge::new(to_topo, to, band)?;
-    let mut worst = 0.0_f64;
+    let mut gauge = BoundaryGauge::new(to_topo, to, agreement.base())?;
     for point in points {
-        worst = worst.max(gauge.distance(point)?);
+        let distance = gauge.distance(point)?;
+        let allow = agreement.at(point);
+        if distance > allow {
+            return disagree(format!(
+                "surfaces differ: a point of the {which} lies {distance:e} off the other (allowed {allow:e})"
+            ));
+        }
     }
-    Ok(worst)
+    Ok(())
 }
 
 /// A body's surface points: every B-rep vertex, [`EDGE_FRACTIONS`] of every
@@ -374,9 +389,16 @@ const NUDGES: [[f64; 3]; 4] = [
 ///   relative plus the drift of a reading refined four times, and that drift
 ///   is below `1e-9` relative (an exact reading: an approximate one moves);
 /// - every surface point of each (B-rep vertices, three points per edge,
-///   strided mesh vertices from a seeded start) lies within `1e-7` of the
-///   part diagonal plus `2e-7` of the other's boundary, by exact
-///   point-to-solid distance.
+///   strided mesh vertices from a seeded start) lies within its own
+///   allowance of the other's boundary, by exact point-to-solid distance:
+///   twice the kernel's linear tolerance, or twice the tolerance a vertex
+///   or edge of either body states at points certainly within reach of it,
+///   plus a few roundings of the largest coordinate ([`Agreement`]); one
+///   loose entity loosens the comparison only along itself;
+/// - their layouts match within those allowances ([`layout_gap`]): each
+///   one's vertices are the other's (a vertex that only splits an edge chain
+///   lies on the other's edges), and its edges are covered by the other's,
+///   piece by piece under certified bounds, never samples.
 ///
 /// # Errors
 ///
@@ -427,30 +449,43 @@ pub fn bodies_agree(
         }
     }
 
-    let band = SURFACE_REL.mul_add(diagonal, SURFACE_ABS);
-    let forward = surface_gap(
+    let agreement = Agreement::new(candidate_topo, candidate, witness_topo, witness)?;
+    surface_gap(
         candidate_topo,
         candidate,
         &candidate_mesh,
         witness_topo,
         witness,
-        band,
+        &agreement,
         seed,
+        "result",
     )?;
-    let backward = surface_gap(
+    surface_gap(
         witness_topo,
         witness,
         &witness_mesh,
         candidate_topo,
         candidate,
-        band,
+        &agreement,
         seed ^ 0x5EED,
+        "witness",
     )?;
-    if forward.max(backward) > band {
-        return disagree(format!(
-            "surfaces differ: result {forward:e} and witness {backward:e} off the other (band {band:e})"
-        ));
-    }
+    layout_gap(
+        candidate_topo,
+        candidate,
+        witness_topo,
+        witness,
+        &agreement,
+        "result",
+    )?;
+    layout_gap(
+        witness_topo,
+        witness,
+        candidate_topo,
+        candidate,
+        &agreement,
+        "witness",
+    )?;
     Ok(())
 }
 
@@ -582,6 +617,244 @@ mod tests {
         let second = plate_with(&mut b, 1e-5);
         let reason = bodies_agree(&a, first, &b, second, 7).unwrap_err().0;
         assert!(reason.contains("differ"), "{reason}");
+    }
+
+    /// Review of #2157, finding 4: two cubes 100 000 on a side, one moved
+    /// 0.0078125 along x. Volumes, census and every surface point agreed
+    /// within the old band (a tenth of a millionth of the diagonal, 0.017
+    /// here); the band is now the bodies' own tolerance, which tells them
+    /// apart at any size. The cube agrees with itself rebuilt.
+    #[test]
+    fn a_large_body_moved_a_hair_is_a_disagreement() {
+        let cube = |topo: &mut Topology, x: f64| {
+            let cube = make_box(topo, 1e5, 1e5, 1e5).unwrap();
+            transform_solid(topo, cube, &Mat4::translation(x, 0.0, 0.0)).unwrap();
+            cube
+        };
+        let (mut a, mut b, mut c) = (Topology::new(), Topology::new(), Topology::new());
+        let (first, moved, same) = (
+            cube(&mut a, 0.0),
+            cube(&mut b, 0.007_812_5),
+            cube(&mut c, 0.0),
+        );
+        let reason = bodies_agree(&a, first, &b, moved, 7).unwrap_err().0;
+        assert!(reason.contains("differ"), "{reason}");
+        bodies_agree(&a, first, &c, same, 7).unwrap();
+    }
+
+    /// Review of #2157, finding 4: two boxes with a square imprinted on
+    /// their top in different places have one surface and one census; their
+    /// layouts differ, so they disagree. The same imprint in the same place
+    /// agrees.
+    #[test]
+    fn an_imprint_elsewhere_is_a_disagreement() {
+        let imprinted = |topo: &mut Topology, x: f64| {
+            let block = make_box(topo, 40.0, 30.0, 10.0).unwrap();
+            let top = solid_faces(topo, block)
+                .unwrap()
+                .into_iter()
+                .find(|&face| {
+                    topo.face(face)
+                        .unwrap()
+                        .effective_plane_normal()
+                        .is_some_and(|normal| normal.z() > 0.5)
+                })
+                .unwrap();
+            let square = [[x, 10.0], [x + 4.0, 10.0], [x + 4.0, 14.0], [x, 14.0]]
+                .map(|[x, y]| Point3::new(x, y, 10.0));
+            crate::imprint::imprint_planar_polygon(topo, block, top, &square)
+                .unwrap()
+                .solid
+        };
+        let (mut a, mut b, mut c) = (Topology::new(), Topology::new(), Topology::new());
+        let (first, elsewhere, same) = (
+            imprinted(&mut a, 10.0),
+            imprinted(&mut b, 20.0),
+            imprinted(&mut c, 10.0),
+        );
+        let reason = bodies_agree(&a, first, &b, elsewhere, 7).unwrap_err().0;
+        assert!(reason.contains("layouts differ"), "{reason}");
+        bodies_agree(&a, first, &c, same, 7).unwrap();
+    }
+
+    /// A 40 × 30 × 10 box with the square `x ∈ [10, 30]`, `y ∈ [5, 25]`
+    /// imprinted on its top, its side on `y = 5` replaced by a degree-1
+    /// rational curve with the same ends through `points` (fractions along
+    /// the side and offsets into the square) over `knots`.
+    fn imprint_with_bent_side(topo: &mut Topology, bend: Option<(&[f64], &[[f64; 2]])>) -> SolidId {
+        let block = make_box(topo, 40.0, 30.0, 10.0).unwrap();
+        let top = solid_faces(topo, block)
+            .unwrap()
+            .into_iter()
+            .find(|&face| {
+                topo.face(face)
+                    .unwrap()
+                    .effective_plane_normal()
+                    .is_some_and(|normal| normal.z() > 0.5)
+            })
+            .unwrap();
+        let square = [[10.0, 5.0], [30.0, 5.0], [30.0, 25.0], [10.0, 25.0]]
+            .map(|[x, y]| Point3::new(x, y, 10.0));
+        let solid = crate::imprint::imprint_planar_polygon(topo, block, top, &square)
+            .unwrap()
+            .solid;
+        let Some((knots, points)) = bend else {
+            return solid;
+        };
+        let side = solid_edges(topo, solid)
+            .unwrap()
+            .into_iter()
+            .find(|&edge| {
+                let data = topo.edge(edge).unwrap();
+                let a = topo.vertex(data.start()).unwrap().point();
+                let b = topo.vertex(data.end()).unwrap().point();
+                [a, b]
+                    .iter()
+                    .all(|p| (p.y() - 5.0).abs() < 1e-12 && (p.z() - 10.0).abs() < 1e-12)
+                    && ((a.x() - b.x()).abs() - 20.0).abs() < 1e-12
+            })
+            .unwrap();
+        let data = topo.edge(side).unwrap();
+        let a = topo.vertex(data.start()).unwrap().point();
+        let b = topo.vertex(data.end()).unwrap().point();
+        let mut control = vec![a];
+        control.extend(points.iter().map(|&[along, into]| {
+            Point3::new((b.x() - a.x()).mul_add(along, a.x()), 5.0 + into, 10.0)
+        }));
+        control.push(b);
+        let weights = vec![1.0; control.len()];
+        let nurbs =
+            remus_math::nurbs::curve::NurbsCurve::new(1, knots.to_vec(), control, weights).unwrap();
+        let shaped = topo.edge_mut(side).unwrap();
+        shaped.set_curve(remus_topology::edge::EdgeCurve::NurbsCurve(nurbs));
+        shaped.set_trim(Some((0.0, 1.0)));
+        solid
+    }
+
+    /// Re-check of #2157, finding 2: one side of the imprint bent 0.5 into
+    /// the square at `t = 0.4375`, between the points the earlier check
+    /// read, against the straight side: one surface, one census and one
+    /// volume, but the bent side is not on the other's edges.
+    #[test]
+    fn a_bent_imprint_side_is_a_disagreement() {
+        let (mut a, mut b) = (Topology::new(), Topology::new());
+        let straight = imprint_with_bent_side(&mut a, None);
+        let knots = [0.0, 0.0, 0.4, 0.4375, 0.47, 1.0, 1.0];
+        let bent = imprint_with_bent_side(
+            &mut b,
+            Some((&knots, &[[0.4, 0.0], [0.4375, 0.5], [0.47, 0.0]])),
+        );
+        let reason = bodies_agree(&a, straight, &b, bent, 7).unwrap_err().0;
+        assert!(reason.contains("layouts differ"), "{reason}");
+    }
+
+    /// Re-check of #2157, finding 5: two copies of an imprint whose side is
+    /// one degree-1 rational curve with a 4-unit bend on a base 0.2 wide,
+    /// the same control points over different inner knots (`[0.2, 0.25, 0.3]` and
+    /// `[0.4001, 0.4002, 0.4003]`): the same edge, parameterized two ways,
+    /// with its peak between the samples the earlier index read. They
+    /// agree; the bend against a straight side does not.
+    #[test]
+    fn a_reparameterized_edge_agrees() {
+        let points = [[0.495, 0.0], [0.5, 4.0], [0.505, 0.0]];
+        let (mut a, mut b, mut c) = (Topology::new(), Topology::new(), Topology::new());
+        let first = imprint_with_bent_side(
+            &mut a,
+            Some((&[0.0, 0.0, 0.2, 0.25, 0.3, 1.0, 1.0], &points)),
+        );
+        let second = imprint_with_bent_side(
+            &mut b,
+            Some((&[0.0, 0.0, 0.4001, 0.4002, 0.4003, 1.0, 1.0], &points)),
+        );
+        let straight = imprint_with_bent_side(&mut c, None);
+        bodies_agree(&a, first, &b, second, 7).unwrap();
+        bodies_agree(&b, second, &a, first, 7).unwrap();
+        let reason = bodies_agree(&a, first, &c, straight, 7).unwrap_err().0;
+        assert!(reason.contains("differ"), "{reason}");
+    }
+
+    /// Re-check of #2157, finding 3: two cubes 100 on a side, one moved
+    /// 0.0078125 along x, with one vertex's tolerance raised to 0.01. That
+    /// vertex loosens the comparison only around itself, so the rest of the
+    /// moved cube is told apart; the loose cube agrees with itself.
+    #[test]
+    fn one_loose_vertex_does_not_mask_a_shift() {
+        let cube = |topo: &mut Topology, x: f64, loose: bool| {
+            let cube = make_box(topo, 100.0, 100.0, 100.0).unwrap();
+            transform_solid(topo, cube, &Mat4::translation(x, 0.0, 0.0)).unwrap();
+            if loose {
+                let vertex = solid_vertices(topo, cube).unwrap()[0];
+                topo.vertex_mut(vertex)
+                    .unwrap()
+                    .set_tolerance(0.01)
+                    .unwrap();
+            }
+            cube
+        };
+        let (mut a, mut b, mut c) = (Topology::new(), Topology::new(), Topology::new());
+        let (first, moved, same) = (
+            cube(&mut a, 0.0, true),
+            cube(&mut b, 0.007_812_5, false),
+            cube(&mut c, 0.0, true),
+        );
+        let reason = bodies_agree(&a, first, &b, moved, 7).unwrap_err().0;
+        assert!(reason.contains("differ"), "{reason}");
+        let reason = bodies_agree(&b, moved, &a, first, 7).unwrap_err().0;
+        assert!(reason.contains("differ"), "{reason}");
+        bodies_agree(&a, first, &c, same, 7).unwrap();
+    }
+
+    /// Re-check 2 of #2157: a loose rim lends its tolerance only along
+    /// itself. Two R20 × 10 cylinders with a 4 × 4 pocket 1 deep in the
+    /// centre of their tops, the top rim of each stating a tolerance of
+    /// 0.01 and one pocket moved 0.0078125 along `x` (the same volume),
+    /// disagree. The rim's box holds the whole pocket, but no point of the
+    /// pocket comes within reach of the rim.
+    #[test]
+    fn a_loose_rim_does_not_mask_a_moved_pocket() {
+        let body = |topo: &mut Topology, shift: f64| {
+            let cylinder = make_cylinder(topo, 20.0, 10.0).unwrap();
+            let tool = make_box(topo, 4.0, 4.0, 2.0).unwrap();
+            transform_solid(topo, tool, &Mat4::translation(shift - 2.0, -2.0, 9.0)).unwrap();
+            let solid = boolean(topo, BooleanOp::Cut, cylinder, tool).unwrap();
+            let rim = solid_edges(topo, solid)
+                .unwrap()
+                .into_iter()
+                .filter(|&edge| {
+                    let data = topo.edge(edge).unwrap();
+                    matches!(data.curve(), remus_topology::edge::EdgeCurve::Circle(circle)
+                        if (circle.center().z() - 10.0).abs() < 1e-12)
+                })
+                .collect::<Vec<_>>();
+            assert!(!rim.is_empty(), "the top rim");
+            for edge in rim {
+                topo.edge_mut(edge)
+                    .unwrap()
+                    .set_tolerance(Some(0.01))
+                    .unwrap();
+            }
+            solid
+        };
+        let (mut a, mut b, mut c) = (Topology::new(), Topology::new(), Topology::new());
+        let (first, moved, same) = (
+            body(&mut a, 0.0),
+            body(&mut b, 0.007_812_5),
+            body(&mut c, 0.0),
+        );
+        let reason = bodies_agree(&a, first, &b, moved, 7).unwrap_err().0;
+        assert!(reason.contains("differ"), "{reason}");
+        let reason = bodies_agree(&b, moved, &a, first, 7).unwrap_err().0;
+        assert!(reason.contains("differ"), "{reason}");
+        bodies_agree(&a, first, &c, same, 7).unwrap();
+        // The layouts alone disagree too: the pocket's rim is not on the
+        // other's edges.
+        let agreement = Agreement::new(&a, first, &b, moved).unwrap();
+        for (from_topo, from, to_topo, to) in [(&a, first, &b, moved), (&b, moved, &a, first)] {
+            let reason = layout_gap(from_topo, from, to_topo, to, &agreement, "body")
+                .unwrap_err()
+                .0;
+            assert!(reason.contains("differ"), "{reason}");
+        }
     }
 
     #[test]

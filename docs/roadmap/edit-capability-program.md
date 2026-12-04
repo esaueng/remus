@@ -2402,3 +2402,388 @@ seed 318 case 0, which still refuses.
   on the right cylinder; the rims are not on it.
 - **Main's baseline.** 13 baseline-passing cases refuse on main at
   `42a6d75d`; this baseline records them as main does.
+
+## Face moves into the body past a boss
+
+Tier: core: the accepted result replaces the live body through the plain
+move that runs the rung (`push_pull::move_faces`).
+
+Three `move_face` topology-change gap classes on main (at `76ed21d`, with
+#2144) come from
+the topology-preserving planar move (by the move that refused, the edit or
+a history offset before it):
+
+| Class | Main | Moves into the body | Moves out | Refused at a history step |
+| --- | ---: | ---: | ---: | ---: |
+| support-surface intersection produced # records and # replacement edges | 113 | 0 | 113 | 24 |
+| moved source vertex # does not lie on every rebuilt incident edge | 47 | 35 | 12 | 6 |
+| swept face reaches nonadjacent face # before completing the move | 44 | 43 | 1 | 24 |
+
+### Buckets
+
+- **A face moved into the body past a boss it uncovers (most of the
+  second and third classes).** A block side or top moved inward past a
+  boss that stood in the block: below the old face the boss was buried,
+  and the moved face now meets its wall or cap. A fresh part keeps the
+  whole boss poking out of the moved face. The rebuild keeps every face,
+  so it refuses with "swept face reaches nonadjacent face" or, when the
+  boss wall was tangent to the old face, "moved source vertex does not lie
+  on every rebuilt incident edge". The move boolean rung (#2133) read only
+  outward moves.
+- **A boss wall tangent to the moved face, moved outward (part of the
+  first and second classes).** The outward rung declined these: the wall's
+  box reaches the slab, so it was read as a face entering it.
+- **The rest of the first class:** outward moves the outward rung already
+  declines for other reasons (a blend beside a face the move extends, an
+  exact-only fuse failure, a selected face with a curved edge; see the
+  follow-ups).
+
+### Changes
+
+- **The inward reading** (`push_pull/move_boolean/inward.rs`). The rung now
+  reads a move by `−d`: `E = S ∖ (P ∖ C)`, where `P` is the slab the
+  selection's sides bound between the old and the new plane, and `C` is
+  the union of the *bosses* that reach it. A boss is read from a run of
+  outward cylinder faces on one carrier whose levels along the axis overlap
+  or meet: the solid cylinder between the lowest and highest levels of the
+  run's edges. Coaxial walls apart along the axis are separate bosses, and
+  the material between them is the block's. A boss is read only when those edges are rulings or
+  circles about the axis and every face across them is a plane along or
+  square to the axis, none of them a blend. `E ⊂ S` whatever `C` is, so the
+  move never adds material. The rung declines unless:
+  - no face but the selection and the sides enters the open slab (face
+    boxes; a kept boss's walls and the caps inside its end disc may);
+  - the part of the section the selection leaves out lies in one boss's
+    section, trapezoid by trapezoid;
+  - every plane notching the selection is a boss's end cap, and every
+    cylinder across the selection belongs to a kept boss;
+  - every boss reaching the slab is whole: at both end levels every plane
+    across its rim faces away from it. A boss whose rim meets a plane
+    facing back along it (a boss rising out of the block's top) runs on
+    hidden inside the source past that rim; the source does not say how
+    far, so the rung declines instead of guessing (seeds 3 and 211).
+- **The candidate.** The source cut by the slab's prism less every boss,
+  on a private arena, finished as the outward rung finishes (unified,
+  planes unified, as cut). A boss wall tangent to a side or to the old
+  plane meets the tool along a line, which the exact boolean pipeline does
+  not resolve; when the plain prism fails, the prism is tried again with
+  each such plane carried outward by half its clearance to the source's
+  other faces (`Reach`). Past those planes the source holds nothing but the
+  bosses, so the cut removes the same set.
+- **Acceptance.** As for the outward rung: strict validation, closed
+  manifold meshes, connectivity like the source, the candidate's surface
+  on `E`'s boundary and `E`'s boundary on the candidate (the moved floor
+  outside the bosses, the bosses' surfaces inside the slab), material
+  probes on both sides of both meshes, all read with the source's exact
+  classifier and distance and with `P` and `C` in closed form; and
+  `bodies_agree` with a witness built another way (the prism raised past
+  the old plane, the slab removed whole and each boss's part fused back,
+  or the slab cut in two layers).
+- **Both readings.**
+  - A boss wall tangent to the moved plane touches the slab and never
+    enters it (`touches_only`), so the outward rung reads it too.
+  - The section's corners are the sides' exact line intersections, not the
+    clip's interpolation. A corner a rounding off the source's planes made
+    the engine replace a foot arc with a chord.
+  - Every edge must lie on the planar and cylindrical faces it bounds
+    (`edges_on_faces`), by a closed-form bound over its whole curve rounded
+    outward: lines by their ends (and, on a cylinder, their closest
+    approach to the axis), circles and ellipses from their centre and
+    axes, rational curves on a plane by their control points. An edge the
+    source carries unchanged is its own; a new edge with no such bound
+    declines. The strict validator reads vertices only; an early candidate
+    for seed 335 passed it with a chord edge off its cylinder.
+  - Straight edges the fuse or cut split at a vertex that nothing else
+    fixes are joined (`arc_merge::merge_lines_at`), as a fresh part has
+    them, but never at a source vertex the move leaves in place. The bound
+    on the shared vertex's distance from the chord adds the cross product's
+    cancellation relative to its operands and is rounded outward. The arc
+    join from #2144 is unchanged.
+  - `bodies_agree` (shared with every verify-after rung) agrees within a
+    band tied to the bodies' recorded tolerances (twice the larger of the
+    kernel's linear tolerance and the largest vertex or edge tolerance,
+    plus 1024 roundings of the largest coordinate), no longer a fraction of
+    the part's size, and requires the same vertex and edge layout.
+
+The rung still runs only on the plain move, as the outward rung does: the
+journaled and multi-face moves report a one-to-one face map, which a
+topology change does not have.
+
+### Results
+
+Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`
+profile. Main (`76ed21d`, with #2144) and this branch ran at the same time,
+6 workers each. The same pair one commit earlier (`8e68ca1`, before #2151
+and #2149) gave the same changes case for case; there main reproduced its
+committed baseline case for case.
+
+| Verdict | Main | With the fix |
+| --- | ---: | ---: |
+| `pass` | 3,287 | 3,349 |
+| `gap` | 904 | 829 |
+| `mislabelled_limit` | 0 | 0 |
+| `limit` | 386 | 393 |
+| `wrong` | 0 | 0 |
+| `inconclusive` | 331 | 337 |
+| `skipped` | 1,092 | 1,092 |
+
+The gap rate falls from 19.8% to 18.1%. No case that passes on main stops
+passing, and every refusal made at the same step in both runs is byte
+identical (1,351 of 1,351). 62 cases move to `pass`:
+
+- 28 `move_face` edits into the body (seeds 0, 4, 59, 85, 121, 335, 416,
+  462, 533, 673, 683, 744, 795, 812, 873, 994);
+- 24 `move_face` edits outward past a boss tangent to the moved side
+  (seeds 3, 19, 211, 263, 335, 416, 744, 795);
+- 4 `move_face` edits whose outward history offset past a tangent boss
+  (seed 979) now builds;
+- 6 `blend_radius` edits whose history offset into the body (seed 231)
+  now builds.
+
+The three target classes:
+
+| Class | Main | With the fix |
+| --- | ---: | ---: |
+| `gap` `move_face` support-surface intersection | 113 | 95 |
+| `gap` `move_face` moved source vertex off a rebuilt incident edge | 47 | 13 |
+| `gap` `move_face` swept face reaches a nonadjacent face | 44 | 28 |
+
+Other class changes (the committed baseline is regenerated from this run):
+
+| Class | Main | With the fix |
+| --- | ---: | ---: |
+| `gap` `move_face` lost trim branch | 36 | 29 |
+| `limit` `move_face` move collapsed a non-degenerate source edge | 5 | 11 |
+| `limit` `move_face` swept face reaches a nonadjacent face | 6 | 7 |
+| `inconclusive` `fillet` twin trimming failure | 18 | 24 |
+| `inconclusive` `move_face` moved source vertex (twin fillet partial) | 5 | 2 |
+| `inconclusive` `move_face` twin fillet partial, no refusal | 0 | 3 |
+
+Every rise is a case that now gets past the refusal it had on main:
+
+- **Move collapsed a non-degenerate source edge (+6 `limit`).** Seed 496:
+  its first history move (`y_min` out by 5.5), refused on main with the
+  lost trim branch, now builds; the next history move back in refuses with
+  a typed limit, which the oracle confirms (`twin_topology_changes`).
+- **Swept face reaches a nonadjacent face (+1 `limit`).** Seed 979 case 0:
+  its history move outward past a tangent boss now builds, and the edit
+  (`x_max` in by 19.75) refuses with a typed limit, which the oracle
+  confirms (`boss_detached`). Case 1 moves from the support-surface gap to
+  this gap class, refused at the edit after a round.
+- **Twin trimming failure (+6 `inconclusive`).** Seed 405: the edit (a
+  side moved in past a boss tangent to the next side) now builds, and the
+  twin's own fillet fails.
+- **Twin fillet partial (+3, −3).** Seed 649: a history move that refused
+  on main now builds; the twin's fillet fails either way, so only the
+  recorded refusal changes.
+
+Latency (edit under test, from the concurrent runs):
+
+| Cases | Main median | With the fix median |
+| --- | ---: | ---: |
+| passing in both (3,287) | 36.5 ms | 36.8 ms |
+| of which `move_face` (1,150) | 28.9 ms | 28.6 ms |
+| of which `boss_radius` (1,958) | 81.7 ms | 82.0 ms |
+| newly passing `move_face` edits moving in (28) | refused | 566 ms (max 2.1 s) |
+| newly passing `move_face` edits moving out (28) | refused | 321 ms (max 3.2 s) |
+| newly passing `blend_radius` (6) | refused | 4.4 ms |
+| `move_face` refused at the edit in both (595) | 0.54 ms | 2.42 ms |
+
+These are from the rerun after the review fixes (both builds at the same
+time, 6 workers each); the run before them gave the same verdicts case for
+case. Edits that passed already are no slower. A refusal costs more where
+the rung now builds a candidate before it declines: support-surface
+refusals at the edit (233, mostly typed limits where the inward move
+detaches the boss) go from 0.45 to 9.7 ms at the median, because the cut
+runs before the result is found to be in pieces. The other refusal classes
+cost up to 6 ms more (the lost trim branch, where the arc join now reaches
+the rung).
+
+Rebased onto main at `83f47a4` (with #2152) and run again after the
+second re-check's fix, against main's committed baseline:
+
+| Verdict | Main's baseline | With the fix |
+| --- | ---: | ---: |
+| `pass` | 3,366 | 3,428 |
+| `gap` | 816 | 741 |
+| `mislabelled_limit` | 0 | 0 |
+| `limit` | 388 | 395 |
+| `wrong` | 0 | 0 |
+| `inconclusive` | 338 | 344 |
+| `skipped` | 1,092 | 1,092 |
+
+The gap rate falls from 13.6% to 12.4%. No case main's baseline passes
+stops passing, the three target classes and every class rise are those
+above, case for case, and no case that passed before the fix stops
+passing. The baseline is regenerated from this run.
+
+### Review
+
+An independent review (gpt-6.2-sol, high) of the first version found four
+blocking defects, each fixed with a regression test that fails on that
+version:
+
+- **Coaxial bosses with a gap between them were read as one boss**, so an
+  inward move kept the block material between them (344 too much volume
+  on the reviewer's case). Walls on one carrier are now split into runs
+  whose levels meet, each its own boss.
+- **The line join erased a split the caller placed on an untouched
+  edge.** Joins now happen only at the boolean's own vertices; a source
+  vertex the move leaves in place stays.
+- **The edge-on-face check was sampled** (a spike between samples passed).
+  It is now a closed-form bound over the whole curve, rounded outward, and
+  declines a new edge it cannot bound.
+- **`bodies_agree` accepted different bodies:** two 100 000-unit cubes
+  0.0078 apart (inside a band of a tenth of a millionth of the part), and
+  boxes with an imprint in different places. Its band is now tied to the
+  bodies' recorded tolerances, and it requires the same vertex and edge
+  layout.
+
+The generator rerun after the fixes matched the run before them case for
+case (verdicts, classes and refusals), and main reproduced its own run;
+the regenerated baseline is unchanged.
+
+A scoped re-check of those fixes found five more blocking defects, each
+fixed with a regression test that fails on the version it was found on:
+
+- **The carried-edge key left out the trim.** A result that kept a source
+  curve but used another part of it (a 0.001 rise outside the source's
+  trim) passed as the source's own edge. The key now holds the trim.
+- **Different edge layouts agreed.** An imprint side bent 0.5 between the
+  three points read per edge agreed with the straight side. Edges are now
+  compared as pieces under certified rules (segments by convexity, arcs by
+  their carriers and angular ranges, a ball around a midpoint, any other
+  curve only by itself over a covered range), never by samples.
+- **One loose vertex loosened the whole comparison.** A vertex at
+  tolerance 0.01 let two 100-unit cubes 0.0078 apart agree. Each point is
+  now compared within the tolerances of the entities around it.
+- **The edge bounds grew with the part's distance from the origin.** Seed
+  89 placed 5e8 out declined, since the bound's padding read the
+  coordinates' size. The plane offset is now carried error-free
+  (two-product and two-sum), and the cylinder's is read from its own
+  origin.
+- **A reparameterized edge disagreed with itself.** The edge index's
+  boxes came from 64 samples, which missed a bend between them. Boxes are
+  now certified (end points, centre and radius, control hulls).
+
+The generator rerun after these fixes matched the run before them case for
+case (verdicts, classes, refusals at the same step), lost no pass main has,
+and the regenerated baseline is unchanged.
+
+A second scoped re-check (gpt-6.2-sol was stopped by its cybersecurity
+filter; the re-check ran again on gpt-daybreak-blue-latest, high) found
+the other four fixes sound and one more blocking defect, fixed with a
+regression test that fails on the version it was found on:
+
+- **A loose edge loosened its whole box.** A circular top rim at tolerance
+  0.01 let every point inside its 40 × 40 box take an allowance of 0.02,
+  so two R20 cylinders with a pocket 0.0078 apart in the
+  middle of their tops agreed. An entity now lends its tolerance only to
+  points it can touch: those whose distance to its pieces, read as an
+  upper bound (in closed form for segments and arcs), is within twice the
+  tolerance and the base allowance. Boxes only rule entities out.
+
+CI then showed a defect the rung had from its first version: a move that
+lands the selected face exactly on a face across the slab, facing back at
+it, was built by the union (`move_faces_planar`'s
+`move_refuses_contact_with_nonadjacent_geometry`: two boxes 10 apart in
+one shell, the lower top moved up 10 became one box). The rung read the
+face it lands on as only touching the slab. Closing that gap joins two
+pieces of material across a face-to-face contact, which the plain move
+types as a topology change; the rung now declines it, so the typed
+refusal stands.
+
+### Tests
+
+- `crates/operations/tests/regress_move_face_into_body_past_boss.rs`:
+  - moves into the body: seeds 0 (the top lowered below a corner boss),
+    744 (a side past a boss tangent to it), 335 (a side past a tangent
+    boss below a lowered top), 231 (a side short of a boss tangent to its
+    old plane) and 405 (a side past a boss tangent to the next side);
+  - outward moves past a tangent boss: seeds 744 and 3 (seed 3's boss
+    touches two sides and pinches the source's top into two faces, which
+    the moved top keeps as coplanar pieces);
+  - each against a twin built fresh: face count, Euler-matched edge and
+    vertex counts, volume to 1e-9, strict validation, watertight meshes
+    and ray-cast probes; seeds 0, 744 and 335 also against closed-form
+    volumes;
+  - refusals that stand: seed 3's move uncovering a boss that rises out of
+    the block, and seed 58's move past a tangent boss whose caps lie on the
+    block's top and bottom. Each keeps the rebuild's refusal and leaves the
+    arena exactly as the rebuild's own refusal leaves it;
+  - from the review: two coaxial bosses with a gap between their levels
+    (built as the fresh part, closed-form volume), and a split on an
+    untouched edge that survives the move.
+- `crates/operations/tests/regress_move_face_past_boss.rs`: seed 89 placed
+  5e8 along x, its side moved out by 5.25, builds the same body as at the
+  origin (from the re-check).
+- Unit tests:
+  - `move_boolean::inward`: the reading's three-valued set algebra against
+    brute force;
+  - `move_boolean`: exact section corners; edge-on-face bounds at or above
+    the dense-sampled distance for lines, circles and ellipses on planes
+    and cylinders 0, 1e6 and 1e9 from the origin, a spike between samples
+    caught by the control hull, and unbounded curves declined;
+  - `verify_after`: translated 100 000-unit cubes, a moved imprint, a
+    bent imprint side and 100-unit cubes 0.0078 apart with one loose
+    vertex disagree, as do R20 cylinders with a pocket 0.0078 apart under
+    a loose rim (by `bodies_agree` and by the layouts alone); a degree-1
+    side parameterized two ways agrees; each body agrees with itself
+    rebuilt;
+  - `move_boolean` (re-check): a carried curve used over another trim is
+    read again; edges on their carriers 5e8 and 1e9 out bound within 1e-11;
+  - `arc_merge`: line joins along the chord only (tolerance, fold-back and
+    closed pieces), and the bound kept outward 1e9 from the origin.
+
+### Follow-ups
+
+Of the 122 cases left in the three target classes at `8e68ca1`, by the
+reason the rung declines (each is the rebuild's refusal, unchanged; #2151
+adds 14 support-surface gaps on main, below):
+
+- **A blend beside a face the move extends (53: 36 support-surface,
+  17 swept face; seeds 24, 28, 38, 83, 117, 133, 151, 221, 250, 349, 448,
+  501, 735, 760 and others).** A fresh part re-solves the round or chamfer
+  along the moved edge; the union keeps it as it was. These need a
+  blend-aware rung: remove the group to sharp, move by the rung,
+  re-fillet, which needs the rung to report edge history (as the #2144
+  follow-up on foot rounds also does).
+- **Exact-only fuse failures on outward moves (23; seeds 138, 150, 184,
+  185, 233, 242, 291, 306, 345, 420, 479, 592 and others).** The exact
+  boolean pipeline cannot fuse the slab.
+- **A selected face with a curved edge (18; seeds 101, 310, 329, 331, 408,
+  412, 459, 504, 544, 756, 818, 861, 932, 944, 979).** The section is read
+  only for straight edges; a selection a boss rim bounds has another
+  reading.
+- **A tangent boss whose caps lie on the block's faces (7; seeds 58, 59).**
+  The exact cut fails with the prism and with the prism grown; the
+  tangency remains where the boss's caps lie on the block's top and
+  bottom.
+- **A cylinder reaching the slab that is not a kept boss (6; seeds 19,
+  263)** and **boss walls with edges off their rulings and rims (3; seeds
+  581, 883).**
+- **A boss that runs on hidden past a rim (5; seeds 3, 211).** Declined
+  by design: the source does not say how far the hidden part reaches.
+- **Results that do not mesh closed (6, seed 956) or fail validation (1,
+  seed 271).**
+
+Also:
+
+- **Main lost 13 passes between `8e68ca1` and `76ed21d`** (#2151 changed
+  the boolean; #2149 touched only threads; tracked as #2158). Seeds 238, 280, 745 and 773
+  now end in the support-surface gap where they passed before, one
+  support-surface `limit` became that gap, and 12 recipes are now skipped
+  as `construction_failed: chamfer` (6 of them were `boss_radius` gaps).
+  Main's own run fails the committed baseline's gate on these cases. This
+  branch changes none of them; the baseline regenerated here records them
+  as main has them.
+- **Journaled, prepared and multi-face moves** still do not take the
+  rung, which reports no face or edge history. History for the boolean
+  rungs (outward and inward) would let them take it.
+- **Faces from two source faces stay apart.** On seed 3 moved out, the
+  source's top is two faces (the boss pinches off a corner), and the
+  moved top keeps four coplanar pieces where a fresh part has one. The
+  rung never joins faces from two source faces (#2133).
+- **Refusal cost.** The cut that ends in a detached boss could be ruled
+  out before the boolean runs, from the bosses' connection to the material
+  outside the slab.
