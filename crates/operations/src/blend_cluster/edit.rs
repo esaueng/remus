@@ -1202,8 +1202,27 @@ pub fn resize_cylinder_through_group(
         // A group found only on the merged copy answers only when it builds:
         // otherwise the caller keeps the refusal it has without this route.
         Err(_) if merged => Ok(None),
+        // Likewise a group read only through a concave chamfer band (a
+        // chamfered boss foot, which earlier recognition did not read): its
+        // refusal replaces the caller's only when it is a typed limit, the
+        // sharp resize's proof that the wall meets another face at this
+        // diameter, which the bevel at the foot cannot undo.
+        Err(error)
+            if holds_concave_chamfer(&group.cluster)
+                && error.refusal_kind() != crate::RefusalKind::Limit =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(error),
     }
+}
+
+/// Whether `cluster` has a concave chamfer band, read only since filling
+/// bevels became members (a chamfered boss foot).
+fn holds_concave_chamfer(cluster: &BlendCluster) -> bool {
+    cluster.members.iter().any(|member| {
+        member.kind == BlendMemberKind::ChamferBand && member.convexity == Convexity::Concave
+    })
 }
 
 /// Move planar `faces` by `distance` through the blend group they support.
@@ -1858,6 +1877,10 @@ mod identity_carry_tests;
 #[cfg(test)]
 #[path = "edit/cap_merge_tests.rs"]
 mod cap_merge_tests;
+
+#[cfg(test)]
+#[path = "edit/concave_chamfer_refusal_tests.rs"]
+mod concave_chamfer_refusal_tests;
 
 /// Copy `built` from `work` into `topo` (inside a transaction), translating
 /// its face evolution from copy indices to the caller's through `inputs`
