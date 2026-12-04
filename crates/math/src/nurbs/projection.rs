@@ -13,6 +13,7 @@ use crate::fma::FusedMulAdd;
 use crate::nurbs::curve::NurbsCurve;
 use crate::nurbs::surface::{DerivativeScratch, NurbsSurface};
 use crate::vec::Point3;
+use std::sync::Arc;
 
 /// Maximum Newton iterations before declaring convergence failure.
 const MAX_ITERATIONS: usize = 50;
@@ -372,18 +373,194 @@ pub fn project_point_to_surface(
 #[derive(Debug, Clone)]
 pub struct SurfaceSeedGrid {
     /// `(u, v, S(u, v))` in the order the grid is scanned, so nearest-node
-    /// ties resolve the same way on every call.
-    nodes: Vec<(f64, f64, Point3)>,
+    /// ties resolve the same way on every call. Shared, so a copy of the
+    /// grid a surface keeps costs no node copies.
+    nodes: Arc<[(f64, f64, Point3)]>,
+    /// Bounding boxes of rectangular blocks of nodes, present when the grid
+    /// is large enough for them to pay and every node is finite.
+    tiles: Option<Arc<SeedTiles>>,
     /// `(u_min, v_min)`: the seed when no node compares closer (a NaN point
     /// or surface), as the uncached scan always answered.
     origin: (f64, f64),
 }
 
+/// Grids with fewer nodes than this are scanned whole: the coarse grid's 81
+/// nodes cost less to scan than to bound.
+const MIN_TILED_NODES: usize = 256;
+
+/// Rows and columns of grid nodes per tile.
+const TILE_SIDE: usize = 8;
+
+/// A tile is skipped only when `lower · (1 − TILE_PRUNE_SLACK) −
+/// TILE_PRUNE_FLOOR` still exceeds the best squared distance. The rounded box
+/// bound overstates the exact one by at most a few units in the last place
+/// (plus subnormal rounding), and a node's rounded squared distance
+/// understates its exact one by as little, so a skipped tile holds no node
+/// that rounds to the best distance or below it.
+const TILE_PRUNE_SLACK: f64 = 1e-12;
+/// See [`TILE_PRUNE_SLACK`]: far above the subnormal rounding of three
+/// squares and two sums.
+const TILE_PRUNE_FLOOR: f64 = 1e-300;
+
+/// One rectangular block of grid nodes and the box holding their points.
+#[derive(Debug)]
+struct SeedTile {
+    rows: std::ops::Range<usize>,
+    columns: std::ops::Range<usize>,
+    lo: [f64; 3],
+    hi: [f64; 3],
+}
+
+impl SeedTile {
+    /// Squared distance from `point` to the box, rounded. `point` is finite.
+    fn lower_bound(&self, point: Point3) -> f64 {
+        let p = [point.x(), point.y(), point.z()];
+        let mut sum = 0.0;
+        for k in 0..3 {
+            let gap = if p[k] < self.lo[k] {
+                self.lo[k] - p[k]
+            } else if p[k] > self.hi[k] {
+                p[k] - self.hi[k]
+            } else {
+                0.0
+            };
+            sum += gap * gap;
+        }
+        sum
+    }
+}
+
+/// The tiles of a grid of `columns` nodes per row.
+#[derive(Debug)]
+struct SeedTiles {
+    columns: usize,
+    tiles: Vec<SeedTile>,
+}
+
+impl SeedTiles {
+    /// Tiles for `nodes` laid out in rows of `columns`, or `None` when the
+    /// grid is small, not rectangular, or holds a non-finite point (the plain
+    /// scan keeps its NaN and infinity handling there).
+    fn build(nodes: &[(f64, f64, Point3)], columns: usize) -> Option<Self> {
+        if nodes.len() < MIN_TILED_NODES || columns == 0 || !nodes.len().is_multiple_of(columns) {
+            return None;
+        }
+        let finite = |p: Point3| p.x().is_finite() && p.y().is_finite() && p.z().is_finite();
+        if !nodes.iter().all(|&(_, _, p)| finite(p)) {
+            return None;
+        }
+        let rows = nodes.len() / columns;
+        let mut tiles = Vec::new();
+        for r0 in (0..rows).step_by(TILE_SIDE) {
+            let r1 = (r0 + TILE_SIDE).min(rows);
+            for c0 in (0..columns).step_by(TILE_SIDE) {
+                let c1 = (c0 + TILE_SIDE).min(columns);
+                let mut lo = [f64::INFINITY; 3];
+                let mut hi = [f64::NEG_INFINITY; 3];
+                for r in r0..r1 {
+                    for &(_, _, p) in &nodes[r * columns + c0..r * columns + c1] {
+                        for (k, x) in [p.x(), p.y(), p.z()].into_iter().enumerate() {
+                            lo[k] = lo[k].min(x);
+                            hi[k] = hi[k].max(x);
+                        }
+                    }
+                }
+                tiles.push(SeedTile {
+                    rows: r0..r1,
+                    columns: c0..c1,
+                    lo,
+                    hi,
+                });
+            }
+        }
+        Some(Self { columns, tiles })
+    }
+
+    /// [`SurfaceSeedGrid::scan`]'s answer for a finite `point`, visiting only
+    /// tiles that can hold it: the tile nearest by its box first, then every
+    /// other tile whose box is not provably farther than the best node so far.
+    /// Ties keep the lowest index, the node the in-order scan meets first.
+    fn nearest(&self, nodes: &[(f64, f64, Point3)], point: Point3) -> Option<(usize, f64)> {
+        self.search(nodes, point, &mut 0)
+    }
+
+    /// The nodes [`Self::nearest`] examines for `point` (a work count).
+    #[cfg(test)]
+    fn examined(&self, nodes: &[(f64, f64, Point3)], point: Point3) -> usize {
+        let mut examined = 0;
+        self.search(nodes, point, &mut examined);
+        examined
+    }
+
+    /// [`Self::nearest`], adding the number of nodes examined to `examined`.
+    fn search(
+        &self,
+        nodes: &[(f64, f64, Point3)],
+        point: Point3,
+        examined: &mut usize,
+    ) -> Option<(usize, f64)> {
+        let mut first = 0;
+        let mut first_bound = f64::INFINITY;
+        for (index, tile) in self.tiles.iter().enumerate() {
+            let bound = tile.lower_bound(point);
+            if bound < first_bound {
+                first_bound = bound;
+                first = index;
+            }
+        }
+        let mut best: Option<(usize, f64)> = None;
+        let mut best_dist_sq = f64::INFINITY;
+        let mut visit =
+            |tile: &SeedTile, best: &mut Option<(usize, f64)>, best_dist_sq: &mut f64| {
+                *examined += tile.rows.len() * tile.columns.len();
+                for row in tile.rows.clone() {
+                    let base = row * self.columns;
+                    for index in base + tile.columns.start..base + tile.columns.end {
+                        let delta = nodes[index].2 - point;
+                        // Partial sums never exceed the full sum, so a partial
+                        // strictly above the best cannot win or tie.
+                        let d_sq = delta.x() * delta.x();
+                        if d_sq > *best_dist_sq {
+                            continue;
+                        }
+                        let d_sq = delta.y().fma(delta.y(), d_sq);
+                        if d_sq > *best_dist_sq {
+                            continue;
+                        }
+                        let d_sq = delta.z().fma(delta.z(), d_sq);
+                        // An exact tie goes to the lower index, as in the scan.
+                        #[allow(clippy::float_cmp)]
+                        let wins = d_sq < *best_dist_sq
+                            || best.is_some_and(|(held, _)| d_sq == *best_dist_sq && index < held);
+                        if wins {
+                            *best_dist_sq = d_sq;
+                            *best = Some((index, d_sq));
+                        }
+                    }
+                }
+            };
+        visit(&self.tiles[first], &mut best, &mut best_dist_sq);
+        for (index, tile) in self.tiles.iter().enumerate() {
+            if index == first {
+                continue;
+            }
+            let bound = tile.lower_bound(point);
+            if bound.is_finite()
+                && bound * (1.0 - TILE_PRUNE_SLACK) - TILE_PRUNE_FLOOR > best_dist_sq
+            {
+                continue;
+            }
+            visit(tile, &mut best, &mut best_dist_sq);
+        }
+        best
+    }
+}
+
 impl SurfaceSeedGrid {
     /// The coarse grid for `surface`.
     ///
-    /// The grid is evaluated once per surface and kept with it, so this is a
-    /// copy of 81 nodes rather than 81 surface evaluations.
+    /// The grid is evaluated once per surface and kept with it, so this
+    /// shares its 81 nodes rather than evaluating them again.
     #[must_use]
     pub fn for_surface(surface: &NurbsSurface) -> Self {
         surface.seed_grid().clone()
@@ -399,11 +576,21 @@ impl SurfaceSeedGrid {
     /// intervals per span, never fewer nodes than the coarse grid, and at
     /// most 257 nodes (uniform past that).
     /// It is evaluated on first use and kept with the immutable surface, so
-    /// repeated calls copy the nodes rather than reevaluating them. Request
+    /// repeated calls share the nodes rather than reevaluating them. Request
     /// it only where the coarse seed has been seen to miss.
     #[must_use]
     pub fn for_surface_spans(surface: &NurbsSurface) -> Self {
         surface.span_seed_grid().clone()
+    }
+
+    /// A grid over `nodes` laid out in rows of `columns`.
+    fn from_rows(nodes: Vec<(f64, f64, Point3)>, columns: usize, origin: (f64, f64)) -> Self {
+        let tiles = SeedTiles::build(&nodes, columns).map(Arc::new);
+        Self {
+            nodes: nodes.into(),
+            tiles,
+            origin,
+        }
     }
 
     /// Evaluate the span-aware grid for `surface`.
@@ -417,10 +604,7 @@ impl SurfaceSeedGrid {
                 nodes.push((u, v, surface.evaluate(u, v)));
             }
         }
-        Self {
-            nodes,
-            origin: (u_min, v_min),
-        }
+        Self::from_rows(nodes, vs.len(), (u_min, v_min))
     }
 
     /// Evaluate the coarse grid for `surface`.
@@ -437,10 +621,7 @@ impl SurfaceSeedGrid {
                 nodes.push((u, v, surface.evaluate(u, v)));
             }
         }
-        Self {
-            nodes,
-            origin: (u_min, v_min),
-        }
+        Self::from_rows(nodes, n + 1, (u_min, v_min))
     }
 
     /// The grid node nearest `point`: the first node in scan order with the
@@ -453,11 +634,23 @@ impl SurfaceSeedGrid {
             })
     }
 
+    /// The first node in scan order with the smallest squared distance and
+    /// that distance, `None` when no distance compares below infinity. A
+    /// tiled grid answers a finite point from the tiles that can hold the
+    /// node, with the same index and the same bits as [`Self::scan`].
+    fn nearest_sample(&self, point: Point3) -> Option<(usize, f64)> {
+        let finite = point.x().is_finite() && point.y().is_finite() && point.z().is_finite();
+        match &self.tiles {
+            Some(tiles) if finite => tiles.nearest(&self.nodes, point),
+            _ => self.scan(point),
+        }
+    }
+
     /// Retain the exact full-fold distance of the selected node. Appending a
     /// square cannot decrease a nonnegative rounded partial sum, so a partial
     /// already `>= best` cannot win the strict comparison. NaN comparisons do
     /// not prune. Every surviving term keeps `length_squared`'s FMA order.
-    fn nearest_sample(&self, point: Point3) -> Option<(usize, f64)> {
+    fn scan(&self, point: Point3) -> Option<(usize, f64)> {
         let mut best = None;
         let mut best_dist_sq = f64::INFINITY;
         for (index, &(_, _, pt)) in self.nodes.iter().enumerate() {
@@ -1095,8 +1288,44 @@ fn second_order_step(
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::vec::Vec3;
 
     const TOL: f64 = 1e-8;
+
+    /// A bicubic wave of 12 × 14 spans.
+    fn many_span_wave() -> NurbsSurface {
+        let (nu, nv) = (15, 17);
+        let knots = |n: usize| {
+            let spans = n - 3;
+            let mut k = vec![0.0; 4];
+            for i in 1..spans {
+                #[allow(clippy::cast_precision_loss)]
+                k.push(i as f64 / spans as f64);
+            }
+            k.extend([1.0; 4]);
+            k
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let control_points = (0..nu)
+            .map(|i| {
+                (0..nv)
+                    .map(|j| {
+                        let (x, y) = (i as f64, j as f64);
+                        Point3::new(x, y, (0.9 * x).sin() * (0.7 * y).cos() * 2.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        NurbsSurface::new(
+            3,
+            3,
+            knots(nu),
+            knots(nv),
+            control_points,
+            vec![vec![1.0; nv]; nu],
+        )
+        .expect("valid many-span wave")
+    }
 
     /// A simple line from (0,0,0) to (10,0,0) as a degree-1 NURBS.
     fn line_curve() -> NurbsCurve {
@@ -1627,17 +1856,15 @@ mod tests {
             f64::INFINITY,
             f64::NAN,
         ];
-        let grid = SurfaceSeedGrid {
-            nodes: values
-                .iter()
-                .enumerate()
-                .map(|(i, &x)| {
-                    #[allow(clippy::cast_precision_loss)]
-                    (i as f64, -(i as f64), Point3::new(x, x, x))
-                })
-                .collect(),
-            origin: (-1.0, -1.0),
-        };
+        let nodes: Vec<_> = values
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| {
+                #[allow(clippy::cast_precision_loss)]
+                (i as f64, -(i as f64), Point3::new(x, x, x))
+            })
+            .collect();
+        let grid = SurfaceSeedGrid::from_rows(nodes, values.len(), (-1.0, -1.0));
         for &x in &values {
             for &y in &values {
                 for &z in &values {
@@ -1648,13 +1875,14 @@ mod tests {
         // Two equidistant candidates must retain the first identity, including
         // signed-zero coordinates and a zero distance formed by underflow.
         for epsilon in [0.0, f64::from_bits(1), f64::MIN_POSITIVE, 1.0] {
-            let tied = SurfaceSeedGrid {
-                nodes: vec![
+            let tied = SurfaceSeedGrid::from_rows(
+                vec![
                     (0.25, 0.5, Point3::new(-epsilon, -0.0, 0.0)),
                     (0.75, 0.5, Point3::new(epsilon, 0.0, -0.0)),
                 ],
-                origin: (-1.0, -1.0),
-            };
+                2,
+                (-1.0, -1.0),
+            );
             assert_same_seed(&tied, Point3::new(0.0, 0.0, 0.0));
             assert_eq!(tied.nearest(Point3::new(0.0, 0.0, 0.0)), (0.25, 0.5));
         }
@@ -1667,6 +1895,7 @@ mod tests {
             include_bytes!("../../../../scripts/perf/parameter-rebuild/fixtures/text.arena.json"),
         ];
         let mut surfaces = 0;
+        let mut tiled = 0;
         let mut queries = 0;
         let numbers = |value: &serde_json::Value| -> Vec<f64> {
             value
@@ -1716,6 +1945,8 @@ mod tests {
                 )
                 .expect("canonical NURBS carrier");
                 let grid = surface.seed_grid();
+                let spans = surface.span_seed_grid();
+                tiled += usize::from(spans.tiles.is_some());
                 surfaces += 1;
                 for wire in std::iter::once(&face["outer_wire"])
                     .chain(face["inner_wires"].as_array().expect("inner wires"))
@@ -1729,7 +1960,17 @@ mod tests {
                                 .expect("vertex index")
                                 as usize;
                             let p = numbers(&doc["vertices"][vertex]["point"]);
-                            assert_same_seed(grid, Point3::new(p[0], p[1], p[2]));
+                            let p = Point3::new(p[0], p[1], p[2]);
+                            assert_same_seed(grid, p);
+                            // The span grid answers the same points, and
+                            // points standing off the boundary, from its
+                            // tiles.
+                            for offset in [0.0, 0.37, -2.5, 40.0] {
+                                assert_same_seed(
+                                    spans,
+                                    p + Vec3::new(offset, -offset, 0.5 * offset),
+                                );
+                            }
                             queries += 1;
                         }
                     }
@@ -1738,6 +1979,162 @@ mod tests {
         }
         assert_eq!(surfaces, 42, "all canonical holder and text NURBS carriers");
         assert_eq!(queries, 336, "actual stored boundary endpoint uses");
+        assert!(
+            tiled >= 8,
+            "the many-span carriers' span grids are tiled: {tiled}"
+        );
+    }
+
+    /// A tiled grid of `rows × columns` nodes at `point(row, column)`.
+    fn tiled_grid(
+        rows: usize,
+        columns: usize,
+        point: impl Fn(usize, usize) -> Point3,
+    ) -> SurfaceSeedGrid {
+        let mut nodes = Vec::with_capacity(rows * columns);
+        for r in 0..rows {
+            for c in 0..columns {
+                #[allow(clippy::cast_precision_loss)]
+                nodes.push((r as f64, c as f64, point(r, c)));
+            }
+        }
+        let grid = SurfaceSeedGrid::from_rows(nodes, columns, (-1.0, -1.0));
+        assert!(grid.tiles.is_some(), "{rows}×{columns} grid is tiled");
+        grid
+    }
+
+    #[test]
+    fn tiled_seed_search_keeps_ties_on_lattices_and_collapsed_rows() {
+        // An integer lattice makes many nodes equidistant from lattice points
+        // and cell centres, and a collapsed row (a pole) repeats one point
+        // along a whole row of the grid: the first node in scan order must
+        // still win, from whichever tile the search reaches it.
+        #[allow(clippy::cast_precision_loss)]
+        let lattice = |r: usize, c: usize| Point3::new(c as f64, r as f64, 0.0);
+        #[allow(clippy::cast_precision_loss)]
+        let pole = |r: usize, c: usize| {
+            if r == 0 || r == 36 {
+                Point3::new(0.0, 0.0, if r == 0 { -1.0 } else { 1.0 })
+            } else {
+                let (a, z) = (c as f64 * 0.2, r as f64 / 18.0 - 1.0);
+                let rho = (1.0 - z * z).sqrt();
+                Point3::new(rho * a.cos(), rho * a.sin(), z)
+            }
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let lattice_and_pole = [
+            tiled_grid(23, 41, lattice),
+            tiled_grid(37, 32, pole),
+            // Every node one point: every query ties everywhere.
+            tiled_grid(17, 17, |_, _| Point3::new(1.5, -2.0, 0.25)),
+        ];
+        for grid in &lattice_and_pole {
+            for i in -4..50 {
+                for j in -4..30 {
+                    let (x, y) = (f64::from(i) * 0.5, f64::from(j) * 0.5);
+                    assert_same_seed(grid, Point3::new(x, y, 0.0));
+                    assert_same_seed(grid, Point3::new(x * 0.05, y * 0.05, 1.5));
+                    assert_same_seed(grid, Point3::new(y, -x, -0.75));
+                }
+            }
+            assert_same_seed(grid, Point3::new(0.0, 0.0, 1.0));
+            assert_same_seed(grid, Point3::new(0.0, 0.0, -1.0));
+        }
+    }
+
+    #[test]
+    fn tiled_seed_search_matches_the_scan_at_extreme_scales() {
+        // Squares that underflow to subnormals or zero, squares that overflow
+        // to infinity, and a grid far from its query, across scales.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            #[allow(clippy::cast_precision_loss)]
+            let unit = (state >> 11) as f64 / (1_u64 << 53) as f64;
+            unit - 0.5
+        };
+        for scale in [1e-170, 1e-155, 1e-3, 1.0, 1e6, 1e150, 1e160, 1e300] {
+            let mut offsets = Vec::new();
+            for _ in 0..(29 * 31) {
+                offsets.push(Vec3::new(next(), next(), next()));
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let grid = tiled_grid(29, 31, |r, c| {
+                let o = offsets[r * 31 + c];
+                Point3::new(
+                    (c as f64 + o.x()) * scale,
+                    (r as f64 + o.y()) * scale,
+                    o.z() * scale,
+                )
+            });
+            for _ in 0..400 {
+                let q = Point3::new(next() * 80.0 * scale, next() * 80.0 * scale, next() * scale);
+                assert_same_seed(&grid, q);
+            }
+            for &(x, y) in &[(f64::MAX, 0.0), (-f64::MAX, f64::MAX), (1e300, -1e300)] {
+                assert_same_seed(&grid, Point3::new(x, y, 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn tiled_seed_search_falls_back_to_the_scan_for_nonfinite_input() {
+        let mut grid_nodes = Vec::new();
+        for r in 0..20 {
+            for c in 0..20 {
+                let x = if r == 7 && c == 3 {
+                    f64::NAN
+                } else {
+                    f64::from(c)
+                };
+                grid_nodes.push((
+                    f64::from(r),
+                    f64::from(c),
+                    Point3::new(x, f64::from(r), 0.0),
+                ));
+            }
+        }
+        let grid = SurfaceSeedGrid::from_rows(grid_nodes, 20, (-1.0, -1.0));
+        assert!(grid.tiles.is_none(), "a NaN node keeps the whole scan");
+        assert_same_seed(&grid, Point3::new(3.2, 7.1, 0.0));
+        let grid = tiled_grid(20, 20, |r, c| {
+            Point3::new(f64::from(c as u32), f64::from(r as u32), 0.0)
+        });
+        for q in [
+            Point3::new(f64::NAN, 0.0, 0.0),
+            Point3::new(f64::INFINITY, 1.0, 0.0),
+            Point3::new(0.0, f64::NEG_INFINITY, f64::NAN),
+        ] {
+            assert_same_seed(&grid, q);
+        }
+    }
+
+    #[test]
+    fn tiled_seed_search_examines_a_fraction_of_a_span_grid() {
+        // Work guard: the many-span grid's searches examine far fewer nodes
+        // than the scan's one per node.
+        let s = many_span_wave();
+        let grid = SurfaceSeedGrid::for_surface_spans(&s);
+        let tiles = grid.tiles.as_ref().expect("span grid is tiled");
+        let mut examined = 0;
+        let mut queries = 0;
+        for i in 0..=40 {
+            for j in 0..=40 {
+                let (u, v) = (f64::from(i) / 40.0, f64::from(j) / 40.0);
+                let q = s.evaluate(u, v) + Vec3::new(0.01, -0.02, 0.03);
+                assert_same_seed(&grid, q);
+                examined += tiles.examined(&grid.nodes, q);
+                queries += 1;
+            }
+        }
+        let per_query = examined / queries;
+        assert!(
+            per_query * 10 < grid.nodes.len(),
+            "{per_query} nodes per query of {}",
+            grid.nodes.len()
+        );
     }
 
     #[test]
