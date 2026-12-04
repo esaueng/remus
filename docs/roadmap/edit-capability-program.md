@@ -2831,9 +2831,12 @@ passes every check a convex stripe does: exactly one pair of non-tangent
 neighbours with elementary carriers explains it, every sample of its
 contacts with them and every vertex lies at one setback from their exact
 section, and the cone is coaxial with that circle. Its depth below the
-section must exceed the chamfer distance tolerance, so a cone that touches
-its circle is not read either way. Filling planes are still not read: a
-step's bevel stays an ordinary face. A test pins this.
+section must exceed the setback tolerance, so a cone that touches its
+circle is not read either way, and the supports must meet there in a
+concave corner: every contact on each support lies outside the other
+support's material, decided in closed form on its exact carrier. Filling
+planes are still not read: a step's bevel stays an ordinary face. Tests pin
+both.
 
 Nothing else in the pipeline is new. Removal deletes the cone and restores
 the circle exactly from the block top and the boss wall, as it does for a
@@ -2890,7 +2893,10 @@ The rises:
   against their twins directly.
 - **`limit` `wall_meets_face` (+1).** Seed 976 rung 0: the boss shrinks
   past a block corner and the twin's topology changes. The group route's
-  own typed limit replaces the certificate's refusal.
+  typed limit, the sharp resize's proof that the wall meets another face,
+  replaces the certificate's refusal; any other refusal of a group read
+  through a concave chamfer leaves the certificate's refusal as it was
+  (see [Review fixes](#review-fixes)).
 - **`limit` `unsupported_neighbor` (+1).** Seed 620 rung 0: its history
   move now builds through the group. The edit that follows detaches the
   boss, which the twin proves impossible.
@@ -2899,22 +2905,23 @@ Latency (edit under test, from the concurrent runs):
 
 | Cases | Base median | With the fix median |
 | --- | ---: | ---: |
-| passing in both (3,287) | 45.9 ms | 45.5 ms |
-| of which `move_face` (1,150) | 32.3 ms | 32.0 ms |
-| of which `boss_radius` (1,958) | 82.1 ms | 82.0 ms |
-| of which `blend_radius` (179) | 40.0 ms | 37.6 ms |
-| `move_face` refused at the edit in both (593) | 0.63 ms | 0.76 ms |
-| `boss_radius` refused at the edit in both (319) | 56.1 ms | 56.9 ms |
-| newly passing `boss_radius` (24) | refused | 235 ms (max 556 ms) |
-| newly passing `move_face` (5) | refused | 365 ms (max 450 ms) |
-| newly built, `undecided: surface` (54) | refused | 253 ms |
+| passing in both (3,287) | 38.6 ms | 38.0 ms |
+| of which `move_face` (1,150) | 30.2 ms | 30.1 ms |
+| of which `boss_radius` (1,958) | 79.7 ms | 79.9 ms |
+| of which `blend_radius` (179) | 61.8 ms | 62.5 ms |
+| `move_face` refused at the edit in both (593) | 0.63 ms | 0.71 ms |
+| `boss_radius` refused at the edit in both (319) | 56.4 ms | 54.3 ms |
+| newly passing `boss_radius` (24) | refused | 236 ms (max 384 ms) |
+| newly passing `move_face` (5) | refused | 319 ms (max 332 ms) |
+| newly built, `undecided: surface` (54) | refused | 304 ms |
 
 On the edits that pass in both runs, the per-case median of the time ratio
-is 0.994 and the total time is 1.1% lower, within noise. The refusals that
-got slower are the 14 chamfered foot rings whose sharp move still refuses:
-the route now removes the bevel and tries the sharp move first, which takes
-about 50 ms (median) where main refused in 0.4 ms. The other 45
-`unsupported_neighbor` move refusals are unchanged (26.4 against 26.2 ms).
+is 0.996 (p10 0.77, p90 1.27) and the total time is 0.2% higher, within
+noise. The refusals that got slower are the 14 chamfered foot rings whose
+sharp move still refuses: the route now removes the bevel and tries the
+sharp move first, which takes about 37 ms (median) where main refused in
+0.4 ms. The other 45 `unsupported_neighbor` move refusals are unchanged
+(29.9 against 27.0 ms).
 Recognition itself takes 0.4 ms. A new pass spends its
 time in the existing guards: volume measurements of bodies with the bevel's
 spline traces (about 20 ms each), the sharp edit and the re-chamfer.
@@ -2924,7 +2931,8 @@ up what main's own run shows against the baseline #2144 committed: 13
 passes lost to a `move_face` `support-surface intersection` refusal of the
 outward-move boolean rung (seeds 238, 280, 745 and 773), 6 fewer
 `wall_boundary_curve` gaps, and 12 more recipes skipped for a chamfer
-corner. None of these moves between main and the branch.
+corner. None of these moves between main and the branch; the lost passes
+are tracked as esaueng/remus#2158.
 
 ### Tests
 
@@ -2960,6 +2968,41 @@ corner. None of these moves between main and the branch.
 - `regress_move_face_beside_boss_round.rs` drops its "chamfered foot ring
   still refuses" case, which now builds; the refusal test above takes its
   place.
+
+### Review fixes
+
+The review of #2159 (gpt-6.2-sol, high) reported four blocking findings:
+
+- **A drafted flange read as a filling chamfer.** A column rising from a
+  flange whose underside runs out past it and tapers back has both taper
+  rims at one setback from the circle the underside and column meet in,
+  and that circle lies in the material; but the two meet there in a convex
+  corner, and a re-chamfer would cut a different profile. Fixed: every
+  contact on each support must lie outside the other support's material
+  (`fills_concave_corner`). `tests/blend_cluster.rs` pins the flange.
+- **Unequal setbacks read as one far from the origin.** The setback
+  tolerance scaled with the stripe's coordinates, so 2e7 up the axis a
+  bevel of setbacks 10 and 11 passed as one. Fixed: the tolerance is the
+  linear tolerance or 1e-7 of the setback, plus a rounding bound at the
+  point's coordinates, rounded outward (`setback_tolerance`), for convex
+  stripes too. `tests/blend_cluster.rs` checks equal and unequal foot
+  bevels at the origin and 2e7 up.
+- **No edge or vertex history from journaled moves through the
+  neighbour's group.** The route records face history only. #2152 adds
+  edge and vertex lineage for this route (face incidence through the
+  group's face history, ties told apart on exact geometry); this PR adds
+  the test that references to the moved side's bottom edge and its
+  vertices resolve after a journaled move, plain and prepared, and depends
+  on #2152 for it.
+- **A failed group resize replaced main's refusal.** Fixed: a group read
+  through a concave chamfer band declines unless its refusal is a typed
+  limit, so the partial-wall certificate's refusal stands byte for byte.
+  Unit tests in `blend_cluster/edit/concave_chamfer_refusal_tests.rs`
+  compare it with the same resize through a route that declines (main's
+  path), plain and journaled, and keep the proven wall limit.
+
+The generator gives the same verdicts as before these fixes, case for
+case.
 
 ### Follow-ups
 
