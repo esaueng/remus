@@ -2625,6 +2625,33 @@ The generator rerun after the fixes matched the run before them case for
 case (verdicts, classes and refusals), and main reproduced its own run;
 the regenerated baseline is unchanged.
 
+A scoped re-check of those fixes found five more blocking defects, each
+fixed with a regression test that fails on the version it was found on:
+
+- **The carried-edge key left out the trim.** A result that kept a source
+  curve but used another part of it (a 0.001 rise outside the source's
+  trim) passed as the source's own edge. The key now holds the trim.
+- **Different edge layouts agreed.** An imprint side bent 0.5 between the
+  three points read per edge agreed with the straight side. Edges are now
+  compared as pieces under certified rules (segments by convexity, arcs by
+  their carriers and angular ranges, a ball around a midpoint, any other
+  curve only by itself over a covered range), never by samples.
+- **One loose vertex loosened the whole comparison.** A vertex at
+  tolerance 0.01 let two 100-unit cubes 0.0078 apart agree. Each point is
+  now compared within the tolerances of the entities around it.
+- **The edge bounds grew with the part's distance from the origin.** Seed
+  89 placed 5e8 out declined, since the bound's padding read the
+  coordinates' size. The plane offset is now carried error-free
+  (two-product and two-sum), and the cylinder's is read from its own
+  origin.
+- **A reparameterized edge disagreed with itself.** The edge index's
+  boxes came from 64 samples, which missed a bend between them. Boxes are
+  now certified (end points, centre and radius, control hulls).
+
+The generator rerun after these fixes matched the run before them case for
+case (verdicts, classes, refusals at the same step), lost no pass main has,
+and the regenerated baseline is unchanged.
+
 ### Tests
 
 - `crates/operations/tests/regress_move_face_into_body_past_boss.rs`:
@@ -2646,6 +2673,9 @@ the regenerated baseline is unchanged.
   - from the review: two coaxial bosses with a gap between their levels
     (built as the fresh part, closed-form volume), and a split on an
     untouched edge that survives the move.
+- `crates/operations/tests/regress_move_face_past_boss.rs`: seed 89 placed
+  5e8 along x, its side moved out by 5.25, builds the same body as at the
+  origin (from the re-check).
 - Unit tests:
   - `move_boolean::inward`: the reading's three-valued set algebra against
     brute force;
@@ -2653,8 +2683,12 @@ the regenerated baseline is unchanged.
     the dense-sampled distance for lines, circles and ellipses on planes
     and cylinders 0, 1e6 and 1e9 from the origin, a spike between samples
     caught by the control hull, and unbounded curves declined;
-  - `verify_after`: translated 100 000-unit cubes and a moved imprint
-    disagree, and each body agrees with itself rebuilt;
+  - `verify_after`: translated 100 000-unit cubes, a moved imprint, a
+    bent imprint side and 100-unit cubes 0.0078 apart with one loose
+    vertex disagree; a degree-1 side parameterized two ways agrees; each
+    body agrees with itself rebuilt;
+  - `move_boolean` (re-check): a carried curve used over another trim is
+    read again; edges on their carriers 5e8 and 1e9 out bound within 1e-11;
   - `arc_merge`: line joins along the chord only (tolerance, fold-back and
     closed pieces), and the bound kept outward 1e9 from the origin.
 
