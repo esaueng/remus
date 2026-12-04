@@ -45,6 +45,10 @@ use crate::copy::CopiedSolidEntities;
 /// this many roundings of the larger (after a whole number of turns).
 const PARAMETER_ULPS: f64 = 16.0;
 
+/// Relative roundings [`outward`] covers: well past the handful a norm of a
+/// difference and a sum of three nonnegative terms can lose.
+const OUTWARD_ULPS: f64 = 32.0;
+
 /// The refusal of a rebuilt rim arc whose end slid past its other end.
 const LOST_TRIM_BRANCH: &str = "rebuilt analytic edge lost its source trim branch";
 
@@ -418,7 +422,7 @@ fn joined_edge(
     let allowed = ea
         .effective_tolerance(shared)
         .min(eb.effective_tolerance(shared));
-    let deviation = circle_deviation(circle, other) + circle.radius() * (a1 - b0).abs();
+    let deviation = outward(circle_deviation(circle, other) + circle.radius() * (a1 - b0).abs());
     if !deviation.is_finite() || deviation > allowed {
         return Ok(None);
     }
@@ -439,12 +443,20 @@ fn joined_edge(
     // The joined arc still meets both far vertices where the pieces did.
     for (vertex, parameter) in [(ea.start(), a0), (eb.end(), b1)] {
         let vertex = topo.vertex(vertex)?;
-        let miss = (circle.evaluate(parameter) - vertex.point()).length();
+        let miss = outward((circle.evaluate(parameter) - vertex.point()).length());
         if !miss.is_finite() || miss > edge.effective_tolerance(vertex.tolerance()) {
             return Ok(None);
         }
     }
     Ok(Some(edge))
+}
+
+/// `x` rounded outward past the relative error of the few roundings a sum of
+/// nonnegative norms (squares, a square root, a hypotenuse, additions)
+/// carries, so a bound computed in floating point never falls below its exact
+/// value: an absolute pad smaller than half an ulp of `x` would round away.
+fn outward(x: f64) -> f64 {
+    (OUTWARD_ULPS * f64::EPSILON).mul_add(x, x)
 }
 
 /// An upper bound on `|a(t) − b(t)|` over every parameter `t`, from each
@@ -457,9 +469,11 @@ fn circle_deviation(a: &Circle3D, b: &Circle3D) -> f64 {
     let (ra, rb) = (a.radius(), b.radius());
     let p = a.u_axis() * ra - b.u_axis() * rb;
     let q = a.v_axis() * ra - b.v_axis() * rb;
-    let bound = (a.center() - b.center()).length()
-        + p.length().hypot(q.length())
-        + PARAMETER_ULPS * f64::EPSILON * (ra + rb);
+    let bound = outward(
+        (a.center() - b.center()).length()
+            + p.length().hypot(q.length())
+            + PARAMETER_ULPS * f64::EPSILON * (ra + rb),
+    );
     if (a.normal() - b.normal()).length() * ra.max(rb) > bound {
         return f64::INFINITY;
     }
@@ -622,6 +636,22 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// Re-check of #2144: centres `(2⁻²³, 2⁻⁵⁰, 0)` apart on equal circles of
+    /// radius `2⁻³⁰` lie `√(2⁻⁴⁶ + 2⁻¹⁰⁰)` apart, just past `2⁻²³`. Squaring
+    /// rounds the `2⁻¹⁰⁰` term away and the bound's absolute pad is below half
+    /// an ulp, so an unrounded bound read exactly `2⁻²³` and accepted a join
+    /// at that tolerance. The outward bound stays strictly above it.
+    #[test]
+    fn the_deviation_bound_is_rounded_outward() {
+        let (r, d, e) = (2f64.powi(-30), 2f64.powi(-23), 2f64.powi(-50));
+        let a = circle([0.0, 0.0, 0.0], r);
+        let b = circle([d, e, 0.0], r);
+        assert!(circle_deviation(&a, &b) > d);
+        assert!(outward(d) > d);
+        // Identical carriers still bound at zero, so they keep joining.
+        assert!(circle_deviation(&a, &a) <= 2.0 * PARAMETER_ULPS * f64::EPSILON * r * 2.0);
     }
 
     /// Arcs of one circle up to rounding join, at the generator's scale and
