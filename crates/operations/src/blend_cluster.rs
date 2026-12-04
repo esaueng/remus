@@ -156,18 +156,34 @@ const CHAMFER_ROUNDING: f64 = 64.0;
 /// How far a point of a chamfer stripe of setback `setback` may sit from
 /// where an exact stripe puts it: the linear tolerance or
 /// [`CHAMFER_DISTANCE`] of the setback, whichever is larger, plus the
-/// rounding of the distance computed at `point`'s coordinates against
-/// carriers whose stored numbers reach `extent` ([`Carrier::magnitude`]: a
-/// cylinder's origin may lie far along its axis from the stripe), rounded
-/// outward. It grows with the stripe, never with its distance from the
-/// origin beyond that rounding, so two setbacks a unit apart are never one
-/// setback however far out the stripe lies.
-fn setback_tolerance(setback: f64, point: Point3, extent: f64) -> f64 {
+/// [`chamfer_rounding`] of the distance computed at `point` against carriers
+/// whose stored numbers reach `extent`, rounded outward. Both are read in
+/// the stripe's local frame ([`Carrier::local`]), so neither grows with
+/// where the stripe or its carriers' stored origins lie. `None` when that
+/// rounding is not at most half the feature tolerance: then a setback within
+/// the tolerance is not certified equal, and the stripe is not read.
+fn setback_tolerance(setback: f64, point: Point3, extent: f64) -> Option<f64> {
     let feature = remus_math::tolerance::Tolerance::new()
         .linear
         .max(CHAMFER_DISTANCE * setback);
-    let rounding = CHAMFER_ROUNDING * f64::EPSILON * reference_scale(point).max(extent);
-    (feature + rounding).next_up()
+    let rounding = chamfer_rounding(point, extent);
+    (rounding <= 0.5 * feature).then(|| (feature + rounding).next_up())
+}
+
+/// Bound on the rounding of a closed-form distance (to a support carrier,
+/// or a section built from them) computed at local `point` against local
+/// carriers whose stored numbers reach `extent`.
+fn chamfer_rounding(point: Point3, extent: f64) -> f64 {
+    CHAMFER_ROUNDING * f64::EPSILON * reference_scale(point).max(extent)
+}
+
+/// The origin of a local frame ([`Carrier::local`]).
+const LOCAL: Point3 = Point3::new(0.0, 0.0, 0.0);
+
+/// `point` in the local frame at `anchor`: one subtraction, which rounds
+/// relative to the result.
+fn local(point: Point3, anchor: Point3) -> Point3 {
+    LOCAL + (point - anchor)
 }
 
 fn reference_scale(point: Point3) -> f64 {
@@ -976,21 +992,27 @@ impl<'a> Recognizer<'a> {
                     continue;
                 };
                 let first_samples = &contacts[&first];
+                // Everything below is read in the local frame at a contact
+                // point, so no distance cancels a carrier's far stored
+                // origin and every rounding stays at the stripe's scale.
                 let reference = first_samples[first_samples.len() / 2];
-                let Ok(section) = sharp::section(a, b, reference) else {
+                let (a, b) = (a.local(reference), b.local(reference));
+                let Ok((section, branch)) = sharp::ranked(a, b, LOCAL) else {
                     continue;
                 };
                 let extent = a.magnitude().max(b.magnitude());
-                let distance = section.distance(reference);
-                if distance <= EXACT_DISTANCE * reference_scale(reference) {
+                let distance = section.distance(LOCAL);
+                if distance <= EXACT_DISTANCE {
                     continue;
                 }
                 // Contacts lie at the setback; a vertex where the stripe's
                 // end crosses another stripe lies between the contacts,
                 // nearer the sharp edge, never past them.
                 let at_setback = |point: &Point3| {
-                    (section.distance(*point) - distance).abs()
-                        <= setback_tolerance(distance, *point, extent)
+                    let point = local(*point, reference);
+                    setback_tolerance(distance, point, extent).is_some_and(|tolerance| {
+                        (section.distance(point) - distance).abs() <= tolerance
+                    })
                 };
                 let contacts_at_setback = first_samples
                     .iter()
@@ -1002,8 +1024,10 @@ impl<'a> Recognizer<'a> {
                     } else {
                         crossing_ends
                             && corners.iter().all(|point| {
-                                section.distance(*point) - distance
-                                    <= setback_tolerance(distance, *point, extent)
+                                let point = local(*point, reference);
+                                setback_tolerance(distance, point, extent).is_some_and(
+                                    |tolerance| section.distance(point) - distance <= tolerance,
+                                )
                             })
                             && self.chamfer_facts_with(first, false)?.is_none()
                             && self.chamfer_facts_with(second, false)?.is_none()
@@ -1018,8 +1042,13 @@ impl<'a> Recognizer<'a> {
                     FaceSurface::Cone(cone) => match section {
                         Section::Circle { center, axis, .. } => {
                             cone.axis().cross(axis).length() <= EXACT_ANGLE
-                                && radial(cone.apex() - center, axis).length()
-                                    <= setback_tolerance(distance, center, extent)
+                                && setback_tolerance(distance, center, extent).is_some_and(
+                                    |tolerance| {
+                                        radial(local(cone.apex(), reference) - center, axis)
+                                            .length()
+                                            <= tolerance
+                                    },
+                                )
                         }
                         Section::Line { .. } => false,
                     },
@@ -1035,10 +1064,11 @@ impl<'a> Recognizer<'a> {
                 // coaxial cylinder in two circles). The setbacks were
                 // measured from the branch nearest one contact; assembly
                 // restores the branch nearest whichever contact it reads
-                // first. Every contact point must name this one branch, or
-                // the edge restored is not the one the stripe is equidistant
+                // first. Every contact point must name this one branch, by
+                // its index and with a margin no rounding can flip, or the
+                // edge restored is not the one the stripe is equidistant
                 // from.
-                if !self.one_branch(first, second, (a, b), section, &neighbours)? {
+                if !self.one_branch(first, second, (a, b), reference, branch, &neighbours)? {
                     continue;
                 }
                 if found.is_some() {
@@ -1055,17 +1085,18 @@ impl<'a> Recognizer<'a> {
         // The sharp edge lies outside the face's material side (the chamfer
         // cut it off), or, for a filling bevel along a concave circle (a
         // chamfered boss foot), inside it.
-        let Some(foot) = section.project(reference) else {
+        let Some(foot) = section.project(LOCAL) else {
             return Ok(None);
         };
         let Some(normal) = effective_face_normal(self.topo, face, reference) else {
             return Ok(None);
         };
-        let depth = (foot - reference).dot(normal);
+        let depth = (foot - LOCAL).dot(normal);
         let convex = if depth > 0.0 {
             true
         } else if conical
-            && -depth > setback_tolerance(distance, reference, extent)
+            && setback_tolerance(distance, LOCAL, extent)
+                .is_some_and(|tolerance| -depth > tolerance)
             && self.fills_concave_corner(first, second, &contacts, distance)?
         {
             false
@@ -1094,7 +1125,7 @@ impl<'a> Recognizer<'a> {
         Ok(Some(Facts {
             form: Form::Chamfer {
                 distance,
-                sharp: section,
+                sharp: section.moved(reference - LOCAL),
                 conical,
             },
             convex,
@@ -1134,8 +1165,11 @@ impl<'a> Recognizer<'a> {
             let Some(&witness) = contacts[&other].first() else {
                 return Ok(false);
             };
+            // Read in the local frame at the witness, as the setbacks were.
+            let carrier = carrier.local(witness);
+            let extent = carrier.magnitude();
             let (Some((_, carrier_normal)), Some(face_normal)) = (
-                carrier.signed(witness),
+                carrier.signed(LOCAL),
                 effective_face_normal(self.topo, other, witness),
             ) else {
                 return Ok(false);
@@ -1149,10 +1183,14 @@ impl<'a> Recognizer<'a> {
                 return Ok(false);
             };
             for &point in &contacts[&on] {
-                let Some((signed, _)) = carrier.signed(point) else {
+                let point = local(point, witness);
+                let (Some((signed, _)), Some(tolerance)) = (
+                    carrier.signed(point),
+                    setback_tolerance(distance, point, extent),
+                ) else {
                     return Ok(false);
                 };
-                if sense * signed <= setback_tolerance(distance, point, carrier.magnitude()) {
+                if sense * signed <= tolerance {
                     return Ok(false);
                 }
             }
@@ -1161,17 +1199,23 @@ impl<'a> Recognizer<'a> {
     }
 
     /// Whether every point of every edge of the stripe shared with `first`
-    /// or `second` (the samples [`band_reference`] reads, and their ends) names
-    /// `section` as the branch of `carriers`' section nearest it, so the
-    /// sharp edge assembly restores from any contact is `section`.
+    /// or `second` (the samples [`band_reference`] reads, and their ends)
+    /// names branch `branch` of `carriers`' section (both in the local frame
+    /// at `anchor`) as the one nearest it, so the sharp edge assembly
+    /// restores from any contact is that branch. Branches are told apart by
+    /// their index, never by comparing positions within a tolerance, and a
+    /// point names one only when the next nearest is farther by more than
+    /// twice the rounding of the distances compared.
     fn one_branch(
         &self,
         first: FaceId,
         second: FaceId,
         carriers: (Carrier, Carrier),
-        section: Section,
+        anchor: Point3,
+        branch: sharp::Branch,
         neighbours: &[(EdgeId, FaceId)],
     ) -> Result<bool, OperationsError> {
+        let extent = carriers.0.magnitude().max(carriers.1.magnitude());
         for &(edge, other) in neighbours {
             if other != first && other != second {
                 continue;
@@ -1182,9 +1226,12 @@ impl<'a> Recognizer<'a> {
                 self.topo.vertex(data.end())?.point(),
             ];
             for point in self.sample_edge(edge)?.into_iter().chain(ends) {
-                if !sharp::section(carriers.0, carriers.1, point)
-                    .is_ok_and(|branch| branch.same(section))
-                {
+                let point = local(point, anchor);
+                let named = sharp::ranked(carriers.0, carriers.1, point).is_ok_and(|(_, named)| {
+                    named.index == branch.index
+                        && named.margin > 2.0 * chamfer_rounding(point, extent)
+                });
+                if !named {
                     return Ok(false);
                 }
             }
@@ -2087,8 +2134,14 @@ fn assemble(
         };
         let (first, second) = (carrier(pair[0])?, carrier(pair[1])?);
         let reference = band_reference(recognizer, &draft.faces, &facts)?;
-        let section = sharp::section(first, second, reference)
-            .map_err(|reason| no_sharp(crate::RefusalKind::Unproven, face, reason))?;
+        // A chamfer stripe was read in the local frame at a contact, with
+        // its branch certified there; restore that branch the same way.
+        let section = if matches!(draft.form, Form::Chamfer { .. }) {
+            sharp::section_near(first, second, reference).map(|(section, _)| section)
+        } else {
+            sharp::section(first, second, reference)
+        }
+        .map_err(|reason| no_sharp(crate::RefusalKind::Unproven, face, reason))?;
         let midpoint = section.project(reference).ok_or_else(|| {
             no_sharp(
                 crate::RefusalKind::Unproven,

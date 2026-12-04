@@ -3034,6 +3034,47 @@ version it was found on:
 The generator gives the same verdicts as before these fixes, case for
 case.
 
+A second scoped re-check found that allowance too loose, and branch
+identity still a distance compared within a tolerance that grows with
+placement. Both are now tests that fail on the version they were found
+on:
+
+- **An unequal bevel read through a far carrier origin.** With the boss
+  wall's carrier origin stored `2⁴⁰` up its axis, the allowance grew to
+  0.0156, a foot bevel of setbacks 3 and 3.0078125 was read as one
+  setback, and the group resize rebuilt it with two setbacks of 3.
+- **Two section branches compared equal far from the origin.** Carried
+  `2e8` along `x`, the two-branch cone's circles `z = ±7` (14 apart) were
+  one section to `Section::same`, which allowed `1e-7` of the coordinates
+  (20 mm), so the stripe was read from `z = +7` and assembled from
+  `z = −7`.
+
+Fixed by reading a chamfer stripe in a local frame at one of its contacts
+and certifying, never estimating:
+
+- `Carrier::local` expresses each support relative to that contact without
+  cancellation: a cylinder's origin slid along its own axis to the
+  contact's foot in double-double arithmetic (two-product and two-sum), a
+  plane's offset reduced the same way, a sphere's centre subtracted. Every
+  distance then rounds at the stripe's scale, wherever the carriers are
+  stored.
+- `setback_tolerance` is the linear tolerance or 1e-7 of the setback,
+  plus the rounding bound in that frame, and certifies nothing (the stripe
+  is not read) unless the rounding is at most half the feature tolerance.
+- Branches are told apart by their index in the section's construction,
+  which depends only on the carriers' axes and normals. Every contact
+  point must name the reference's branch, with the next branch farther by
+  more than twice the rounding. Assembly restores a chamfer's sharp edge
+  in the same local frame. `Section::same` allows `1e-7` of the section's
+  size plus 64 roundings of its position, no longer `1e-7` of its
+  coordinates.
+
+The exact 1 mm rim chamfer on the cylinder whose origin lies `2³³` along
+its axis is still read when the moved origin is exactly on the axis. When
+it is rounded off the axis by more than the linear tolerance (the earlier
+fixture, `1.9e-7`), the stored carrier is not the wall the chamfer meets
+and the stripe is not read: an abstention, not a recovery.
+
 ### Follow-ups
 
 - **`undecided: surface`, the oracle's spline limit (191 cases on the

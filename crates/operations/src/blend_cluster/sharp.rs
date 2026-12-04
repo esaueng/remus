@@ -68,6 +68,65 @@ impl Carrier {
         }
     }
 
+    /// The carrier with `anchor` moved to the origin: every stored number
+    /// expressed relative to `anchor`, computed without cancellation, so a
+    /// distance read in that frame rounds at the scale of the points near
+    /// `anchor`, never at the scale of where the carrier happens to be
+    /// stored. A cylinder's origin is first slid along its own axis to the
+    /// foot of `anchor` (any parameter names a point of the axis; only the
+    /// slid point is computed exactly), a plane's offset is reduced by
+    /// `normal · anchor` in double-double arithmetic, and a sphere's centre
+    /// is subtracted (one subtraction rounds relative to its result).
+    pub(super) fn local(self, anchor: Point3) -> Self {
+        match self {
+            Self::Plane { normal, d } => {
+                let (mut sum, mut error) = (d, 0.0);
+                for (n, a) in [
+                    (normal.x(), anchor.x()),
+                    (normal.y(), anchor.y()),
+                    (normal.z(), anchor.z()),
+                ] {
+                    let (product, low) = two_product(n, a);
+                    let (next, carry) = two_sum(sum, -product);
+                    sum = next;
+                    error += carry - low;
+                }
+                Self::Plane {
+                    normal,
+                    d: sum + error,
+                }
+            }
+            Self::Cylinder {
+                origin,
+                axis,
+                radius,
+            } => {
+                let travel = (anchor - origin).dot(axis);
+                // `origin + axis·travel − anchor`, one coordinate at a time,
+                // as an unevaluated sum of exact terms rounded once.
+                let coordinate = |o: f64, a: f64, c: f64| {
+                    let (difference, low_difference) = two_sum(o, -c);
+                    let (step, low_step) = two_product(a, travel);
+                    let (sum, low_sum) = two_sum(difference, step);
+                    sum + (low_difference + low_step + low_sum)
+                };
+                Self::Cylinder {
+                    origin: Point3::new(
+                        coordinate(origin.x(), axis.x(), anchor.x()),
+                        coordinate(origin.y(), axis.y(), anchor.y()),
+                        coordinate(origin.z(), axis.z(), anchor.z()),
+                    ),
+                    axis,
+                    radius,
+                }
+            }
+            Self::Sphere { center, radius } => Self::Sphere {
+                center: at(center - anchor),
+                radius,
+            },
+        }
+    }
+
     /// Unsigned distance from `point` to the carrier.
     pub(super) fn distance(self, point: Point3) -> f64 {
         match self {
@@ -148,15 +207,16 @@ impl Section {
         }
     }
 
-    /// Whether two sections are one line or one circle.
+    /// Whether two sections are one line or one circle: positions agree to
+    /// `1e-7` of the section's size (at least a unit) plus the rounding of
+    /// storing them where they lie (64 units of `f64::EPSILON` of their
+    /// largest coordinate). The bound never grows with placement beyond that
+    /// rounding, so two distinct branches of one pair of carriers (circles a
+    /// setback apart) are never one section however far out they lie.
     pub(super) fn same(self, other: Self) -> bool {
-        let scale = |point: Point3| {
-            1e-7 * point
-                .x()
-                .abs()
-                .max(point.y().abs())
-                .max(point.z().abs())
-                .max(1.0)
+        let scale = |point: Point3, size: f64| {
+            let placement = point.x().abs().max(point.y().abs()).max(point.z().abs());
+            1e-7 * size.max(1.0) + 64.0 * f64::EPSILON * placement
         };
         match (self, other) {
             (
@@ -167,7 +227,7 @@ impl Section {
                 },
             ) => {
                 direction.cross(other_direction).length() <= 1e-9
-                    && radial(other_point - point, direction).length() <= scale(point)
+                    && radial(other_point - point, direction).length() <= scale(point, 1.0)
             }
             (
                 Self::Circle {
@@ -182,12 +242,31 @@ impl Section {
                 },
             ) => {
                 axis.cross(other_axis).length() <= 1e-9
-                    && (center - other_center).length() <= scale(center)
-                    && (radius - other_radius).abs() <= scale(center)
+                    && (center - other_center).length() <= scale(center, radius)
+                    && (radius - other_radius).abs() <= scale(center, radius)
             }
             (Self::Line { .. }, Self::Circle { .. }) | (Self::Circle { .. }, Self::Line { .. }) => {
                 false
             }
+        }
+    }
+
+    /// The section translated by `by` (back out of a local frame).
+    pub(super) fn moved(self, by: Vec3) -> Self {
+        match self {
+            Self::Line { point, direction } => Self::Line {
+                point: point + by,
+                direction,
+            },
+            Self::Circle {
+                center,
+                axis,
+                radius,
+            } => Self::Circle {
+                center: center + by,
+                axis,
+                radius,
+            },
         }
     }
 
@@ -215,12 +294,53 @@ fn radial(vector: Vec3, axis: Vec3) -> Vec3 {
     vector - axis * vector.dot(axis)
 }
 
-fn nearest(points: Vec<Point3>, reference: Point3) -> Option<Point3> {
-    points.into_iter().min_by(|a, b| {
-        (*a - reference)
-            .length()
-            .total_cmp(&(*b - reference).length())
-    })
+/// `a·b` as the unevaluated sum `product + low`, exactly.
+fn two_product(a: f64, b: f64) -> (f64, f64) {
+    let product = a * b;
+    (product, remus_math::fma::fma(a, b, -product))
+}
+
+/// `a + b` as the unevaluated sum `sum + low`, exactly (Knuth's two-sum).
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let sum = a + b;
+    let b_part = sum - a;
+    let a_part = sum - b_part;
+    (sum, (a - a_part) + (b - b_part))
+}
+
+/// Which of a section's branches a point names: the branch's position in the
+/// order its construction lists them (fixed by the carriers' stored axes
+/// and normals alone, never by the point), and the margin by which the next
+/// nearest branch is farther (infinite when there is one branch).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Branch {
+    pub(super) index: usize,
+    pub(super) margin: f64,
+}
+
+const ONLY: Branch = Branch {
+    index: 0,
+    margin: f64::INFINITY,
+};
+
+/// The point nearest `reference` (the first of equals, as `min_by` picks),
+/// with its [`Branch`].
+fn nearest(points: Vec<Point3>, reference: Point3) -> Option<(Point3, Branch)> {
+    let distances: Vec<f64> = points
+        .iter()
+        .map(|point| (*point - reference).length())
+        .collect();
+    let (index, &best) = distances
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.total_cmp(b.1))?;
+    let margin = distances
+        .iter()
+        .enumerate()
+        .filter(|&(other, _)| other != index)
+        .map(|(_, distance)| distance - best)
+        .fold(f64::INFINITY, f64::min);
+    Some((points[index], Branch { index, margin }))
 }
 
 /// The exact section of two support carriers, choosing the branch nearest
@@ -230,6 +350,33 @@ pub(super) fn section(
     second: Carrier,
     reference: Point3,
 ) -> Result<Section, String> {
+    ranked(first, second, reference).map(|(section, _)| section)
+}
+
+/// [`section`], computed in the local frame at `reference`
+/// ([`Carrier::local`]) and moved back: the section's rounding is that of
+/// the points near `reference`, plus one rounding of the result into
+/// global coordinates, however far the carriers' stored numbers lie.
+pub(super) fn section_near(
+    first: Carrier,
+    second: Carrier,
+    reference: Point3,
+) -> Result<(Section, Branch), String> {
+    let anchor = reference - Point3::new(0.0, 0.0, 0.0);
+    ranked(
+        first.local(reference),
+        second.local(reference),
+        Point3::new(0.0, 0.0, 0.0),
+    )
+    .map(|(section, branch)| (section.moved(anchor), branch))
+}
+
+/// [`section`] with the [`Branch`] `reference` names.
+pub(super) fn ranked(
+    first: Carrier,
+    second: Carrier,
+    reference: Point3,
+) -> Result<(Section, Branch), String> {
     let refuse = || {
         format!(
             "{} x {} has no line or circle section here",
@@ -245,10 +392,13 @@ pub(super) fn section(
                 return Err("parallel planes have no sharp edge".into());
             }
             let point = at((n2.cross(direction) * d1 + direction.cross(n1) * d2) * (1.0 / square));
-            Ok(Section::Line {
-                point,
-                direction: direction * (1.0 / square.sqrt()),
-            })
+            Ok((
+                Section::Line {
+                    point,
+                    direction: direction * (1.0 / square.sqrt()),
+                },
+                ONLY,
+            ))
         }
         (
             Carrier::Plane { normal, d },
@@ -269,11 +419,14 @@ pub(super) fn section(
             let along = normal.dot(axis);
             if (along.abs() - 1.0).abs() < 1e-9 {
                 let travel = (d - normal.dot(position(origin))) / along;
-                return Ok(Section::Circle {
-                    center: origin + axis * travel,
-                    axis,
-                    radius,
-                });
+                return Ok((
+                    Section::Circle {
+                        center: origin + axis * travel,
+                        axis,
+                        radius,
+                    },
+                    ONLY,
+                ));
             }
             if along.abs() > 1e-9 {
                 return Err(refuse());
@@ -287,7 +440,7 @@ pub(super) fn section(
             let base = origin - normal * height;
             let lateral = axis.cross(normal);
             let lines = vec![base + lateral * half, base - lateral * half];
-            let point = nearest(
+            let (point, branch) = nearest(
                 lines
                     .into_iter()
                     .map(|line| line + axis * (reference - line).dot(axis))
@@ -295,10 +448,13 @@ pub(super) fn section(
                 reference,
             )
             .ok_or_else(refuse)?;
-            Ok(Section::Line {
-                point,
-                direction: axis,
-            })
+            Ok((
+                Section::Line {
+                    point,
+                    direction: axis,
+                },
+                branch,
+            ))
         }
         (Carrier::Plane { normal, d }, Carrier::Sphere { center, radius })
         | (Carrier::Sphere { center, radius }, Carrier::Plane { normal, d }) => {
@@ -307,11 +463,14 @@ pub(super) fn section(
             if square <= 0.0 {
                 return Err("plane misses the sphere".into());
             }
-            Ok(Section::Circle {
-                center: center - normal * height,
-                axis: normal,
-                radius: square.sqrt(),
-            })
+            Ok((
+                Section::Circle {
+                    center: center - normal * height,
+                    axis: normal,
+                    radius: square.sqrt(),
+                },
+                ONLY,
+            ))
         }
         (
             Carrier::Cylinder {
@@ -330,7 +489,7 @@ pub(super) fn section(
             }
             let points =
                 circle_circle(o1, r1, o2 + a1 * (o1 - o2).dot(a1), r2, a1).ok_or_else(refuse)?;
-            let point = nearest(
+            let (point, branch) = nearest(
                 points
                     .into_iter()
                     .map(|line| line + a1 * (reference - line).dot(a1))
@@ -338,10 +497,13 @@ pub(super) fn section(
                 reference,
             )
             .ok_or_else(refuse)?;
-            Ok(Section::Line {
-                point,
-                direction: a1,
-            })
+            Ok((
+                Section::Line {
+                    point,
+                    direction: a1,
+                },
+                branch,
+            ))
         }
         (
             Carrier::Cylinder {
@@ -370,12 +532,15 @@ pub(super) fn section(
             }
             let offset = sphere.mul_add(sphere, -radius * radius).sqrt();
             let centers = vec![center + axis * offset, center - axis * offset];
-            let center = nearest(centers, reference).ok_or_else(refuse)?;
-            Ok(Section::Circle {
-                center,
-                axis,
-                radius,
-            })
+            let (center, branch) = nearest(centers, reference).ok_or_else(refuse)?;
+            Ok((
+                Section::Circle {
+                    center,
+                    axis,
+                    radius,
+                },
+                branch,
+            ))
         }
         (
             Carrier::Sphere {
@@ -394,11 +559,14 @@ pub(super) fn section(
             }
             let axis = between * (1.0 / distance);
             let along = (distance * distance + r1 * r1 - r2 * r2) / (2.0 * distance);
-            Ok(Section::Circle {
-                center: c1 + axis * along,
-                axis,
-                radius: r1.mul_add(r1, -along * along).sqrt(),
-            })
+            Ok((
+                Section::Circle {
+                    center: c1 + axis * along,
+                    axis,
+                    radius: r1.mul_add(r1, -along * along).sqrt(),
+                },
+                ONLY,
+            ))
         }
     }
 }
@@ -555,4 +723,85 @@ const fn position(point: Point3) -> Vec3 {
 
 const fn at(vector: Vec3) -> Point3 {
     Point3::new(vector.x(), vector.y(), vector.z())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    const LOCAL: Point3 = Point3::new(0.0, 0.0, 0.0);
+
+    /// A cylinder whose origin is stored `2⁴⁰` along its axis is, in the
+    /// local frame at a point on it, the same cylinder to the rounding of
+    /// that point's coordinates, and its stored numbers are of the point's
+    /// size, not the origin's.
+    #[test]
+    fn a_far_cylinder_origin_is_slid_back_exactly() {
+        let far = Carrier::Cylinder {
+            origin: Point3::new(50.0, 50.0, 2f64.powi(40) + 40.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            radius: 20.0,
+        };
+        let point = Point3::new(70.0, 50.0, 43.0);
+        let local = far.local(point);
+        assert!(local.magnitude() <= 20.0 + 1e-12, "{}", local.magnitude());
+        assert!(local.distance(LOCAL) <= 0.0, "{}", local.distance(LOCAL));
+
+        // An oblique axis with an exactly representable far origin.
+        let axis = Vec3::new(0.6, 0.8, 0.0);
+        let shift = axis * 2f64.powi(33);
+        let far = Carrier::Cylinder {
+            origin: Point3::new(0.0, 0.0, 0.9) + shift,
+            axis,
+            radius: 20.0,
+        };
+        let side = axis.cross(Vec3::new(0.0, 0.0, 1.0));
+        let point = Point3::new(0.0, 0.0, 0.9) + side * 20.0 + axis * 7.0;
+        let local = far.local(point);
+        assert!(local.distance(LOCAL) <= 1e-13, "{}", local.distance(LOCAL));
+    }
+
+    /// A plane's offset is reduced in double-double: a plane `2⁴⁰` from the
+    /// origin, read at a point on it, passes through the local origin.
+    #[test]
+    fn a_far_plane_offset_is_reduced_exactly() {
+        let normal = Vec3::new(0.6, 0.8, 0.0);
+        let point = Point3::new(0.6 * 2f64.powi(40), 0.8 * 2f64.powi(40), 3.0);
+        let d = 0.6f64.mul_add(point.x(), 0.8 * point.y());
+        let local = Carrier::Plane { normal, d }.local(point);
+        assert!(local.distance(LOCAL) <= 1e-3, "{}", local.distance(LOCAL));
+        assert!(local.magnitude() <= 1e-3, "{}", local.magnitude());
+    }
+
+    /// Re-check 2 of #2159: an R25 sphere and a coaxial R24 cylinder 2e8
+    /// from the origin meet in circles at `z = ±7`. Points on the two sides
+    /// name different branch indices, with margins far above rounding,
+    /// and the two circles are not one section.
+    #[test]
+    fn far_sphere_cylinder_branches_are_told_apart_by_index() {
+        let center = Point3::new(2e8, 0.0, 0.0);
+        let sphere = Carrier::Sphere {
+            center,
+            radius: 25.0,
+        };
+        let bore = Carrier::Cylinder {
+            origin: center,
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            radius: 24.0,
+        };
+        let foot = 17.0f64.mul_add(-2f64.sqrt(), 7.0);
+        let (upper, above) = section_near(sphere, bore, Point3::new(2e8 + 7.0, 0.0, 24.0)).unwrap();
+        let (lower, below) =
+            section_near(sphere, bore, Point3::new(2e8 + 24.0, 0.0, foot)).unwrap();
+        assert_ne!(above.index, below.index);
+        assert!(above.margin > 1.0 && below.margin > 1.0);
+        assert!(!upper.same(lower), "circles 14 apart are one section");
+        assert!(upper.same(upper.moved(Vec3::new(1e-7, 0.0, 0.0))));
+        let Section::Circle { center, .. } = upper else {
+            panic!("a circle")
+        };
+        assert!((center.z() - 7.0).abs() <= 1e-12, "{}", center.z());
+    }
 }
