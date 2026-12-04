@@ -1982,6 +1982,14 @@ Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`
 profile. Main and this branch ran at the same time, 6 workers each. A
 second main run with 12 workers matched the first case for case.
 
+After rebasing onto the partial-wall clearance change (#2145, `20b7ce5`),
+a fresh run against its baseline gave 3,300 pass (main 3,182), 896 gap
+(main 1,073), 387 limit, 331 inconclusive and 0 wrong. No case that passes
+on main stops passing, and every class moves by the same amount as in the
+tables below, except the `boss_radius` lost-trim gap (11 → 3, since #2145
+first lets more resizes reach the rebuild) and the `boss_radius` blend
+allowance (11 → 12). The baseline is regenerated from that run.
+
 | Verdict | Main | With the fix |
 | --- | ---: | ---: |
 | `pass` | 3,096 | 3,213 |
