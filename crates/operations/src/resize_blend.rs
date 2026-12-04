@@ -1525,40 +1525,42 @@ pub(crate) fn move_planar_faces_with_blends(
             let through_group = if reaches_non_invariant_support(&translation_error.to_string()) {
                 move_through_group(topo, solid, faces, distance)
             } else {
-                None
+                Err(None)
             };
-            through_group.map_or_else(
-                || {
-                    Err(blend_move_refusal(
-                        &remove_rebuild_error,
-                        &translation_error,
-                    ))
-                },
-                |result| Ok(Some(result)),
-            )
+            match through_group {
+                Ok(result) => Ok(Some(result)),
+                Err(group_error) => Err(blend_move_refusal(
+                    &remove_rebuild_error,
+                    &translation_error,
+                    group_error.as_ref(),
+                )),
+            }
         }
     }
 }
 
 /// The third way through a blended face move, once the per-band
 /// remove/rebuild has refused and the rigid translation has refused because
-/// its blend chain reaches a support the move does not carry: the whole
+/// its blend chain, or the boundary of what it moves, reaches a face the
+/// move does not carry: the whole
 /// dependent blend group removed to sharp, the sharp face moved, and the
 /// group re-filleted ([`crate::blend_cluster::move_faces_through_group`]).
-/// `None` when the route does not apply or refuses for any reason: the
-/// earlier routes' refusal is then the answer, exactly as before this route
-/// existed, so the route only ever turns a refusal into an exact result.
+/// `Err` when the route does not apply (`None`) or refuses (its refusal):
+/// the earlier routes' refusal is then the answer, with the route's refusal
+/// added to its reason, so the route only ever turns a refusal into an
+/// exact result.
 fn move_through_group(
     topo: &mut Topology,
     solid: SolidId,
     faces: &[FaceId],
     distance: f64,
-) -> Option<BlendMoveEntities> {
+) -> Result<BlendMoveEntities, Option<OperationsError>> {
     let edit = crate::performance::timed("move_faces.blend.group", || {
         crate::blend_cluster::move_faces_through_group(topo, solid, faces, distance)
     })
-    .ok()??;
-    Some(BlendMoveEntities {
+    .map_err(Some)?
+    .ok_or(None)?;
+    Ok(BlendMoveEntities {
         solid: edit.solid,
         evolution: edit.evolution,
         // The group's face history is inferred from support incidence, not
@@ -1567,24 +1569,35 @@ fn move_through_group(
     })
 }
 
-/// The words of the translation's refusal when its blend chain reaches a
-/// support the move does not carry (a boss wall the rounds roll on): the one
-/// refusal the group route exists to answer.
+/// The words of the translation's refusal when what it would carry reaches
+/// a face the move does not carry: the refusals the group route exists to
+/// answer.
 const NON_INVARIANT_SUPPORT: &str = "reaches non-invariant";
 
-/// Whether a translation refusal is [`NON_INVARIANT_SUPPORT`]. Every other
-/// refusal (a collision, a sweep reaching another face, a rim mixing a
-/// chamfer and a draft) is the move's answer as it stands.
+/// Whether a translation refusal is [`NON_INVARIANT_SUPPORT`]: its blend
+/// chain reaches a support it cannot carry (a boss wall the rounds roll
+/// on), or an edge whose end it moves bounds such a face (a boss wall
+/// standing on the moved face beside a round that does not touch it, or a
+/// round that runs round the block's top into faces the move only slides).
+/// Either way the face can only be re-solved around the move, which is
+/// what the group route does. Every other refusal (a collision, a sweep
+/// reaching another face, a rim mixing a chamfer and a draft) is the move's
+/// answer as it stands.
 fn reaches_non_invariant_support(refusal: &str) -> bool {
-    refusal.contains(NON_INVARIANT_SUPPORT) && refusal.contains("support face")
+    refusal.contains(NON_INVARIANT_SUPPORT)
+        && (refusal.contains("support face") || refusal.contains("unmoved face"))
 }
 
 fn blend_move_refusal(
     remove_rebuild: &dyn std::fmt::Display,
     translation: &dyn std::fmt::Display,
+    group: Option<&OperationsError>,
 ) -> OperationsError {
+    let group = group.map_or_else(String::new, |group| {
+        format!("; blend group route failed ({group})")
+    });
     reconstruction(format!(
-        "remove/rebuild failed ({remove_rebuild}); exact prismatic blend translation failed ({translation})"
+        "remove/rebuild failed ({remove_rebuild}); exact prismatic blend translation failed ({translation}){group}"
     ))
 }
 
@@ -1676,17 +1689,15 @@ impl PreparedBlendMove {
                 let through_group = if reaches_non_invariant_support(&translation_error) {
                     move_through_group(topo, solid, faces, distance)
                 } else {
-                    None
+                    Err(None)
                 };
-                through_group.map_or_else(
-                    || {
-                        Err(blend_move_refusal(
-                            &remove_rebuild_error,
-                            &translation_error,
-                        ))
-                    },
-                    Ok,
-                )
+                through_group.map_err(|group_error| {
+                    blend_move_refusal(
+                        &remove_rebuild_error,
+                        &translation_error,
+                        group_error.as_ref(),
+                    )
+                })
             }
         }
     }
