@@ -1782,6 +1782,33 @@ mod tests {
     use crate::transform::transform_solid;
     use remus_math::mat::Mat4;
 
+    /// A rectangle of sides along the frame's axes, with edges at
+    /// coordinates the far square's interpolation cannot reach exactly:
+    /// every corner comes back as the sides' exact intersection, and a
+    /// section open on one side, or bounded by fewer than three sides, is
+    /// declined.
+    #[test]
+    fn section_corners_are_the_sides_exact_intersections() {
+        let (x0, x1, y0, y1) = (-7.3, 46.1, -3.7, 65.9);
+        let sides = [
+            [-1.0, 0.0, -x0],
+            [1.0, 0.0, x1],
+            [0.0, -1.0, -y0],
+            [0.0, 1.0, y1],
+        ];
+        let half = 4.0 * 100.0;
+        let corners = section_corners(&sides, half, 1e-7).unwrap();
+        assert_eq!(corners.len(), 4);
+        for want in [[x0, y0], [x1, y0], [x1, y1], [x0, y1]] {
+            assert!(
+                corners.contains(&want),
+                "corner {want:?} exactly among {corners:?}"
+            );
+        }
+        assert!(section_corners(&sides[..3], half, 1e-7).is_err());
+        assert!(section_corners(&sides[..2], half, 1e-7).is_err());
+    }
+
     /// Seed 89, rung 4 of the edit-qualify generator: a block whose `x_max`
     /// face at 46 cuts a boss (r8.25 at (42, 57.75), as tall as the block).
     fn seed_89() -> (Topology, SolidId, Vec<FaceId>) {
@@ -1931,7 +1958,8 @@ mod tests {
         read_slab(&topo, solid, &faces, 5.25).unwrap();
     }
 
-    /// An inward move is not the rung's: it removes material.
+    /// The outward reading never reads an inward move (it removes material;
+    /// [`inward`] reads it).
     #[test]
     fn an_inward_move_is_declined() {
         let (topo, solid, faces) = seed_89();

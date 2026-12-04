@@ -1212,3 +1212,44 @@ fn matches_reading(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The values a decided or undecided side allows.
+    fn values(side: Side) -> &'static [bool] {
+        match side {
+            Side::In => &[true],
+            Side::Out => &[false],
+            Side::Near => &[false, true],
+        }
+    }
+
+    /// `reading_side` decides `E = S ∖ (P ∖ C)` exactly when every value the
+    /// three sides allow gives the same membership, and never otherwise.
+    #[test]
+    fn reading_side_decides_exactly_what_the_sides_force() {
+        let sides = [Side::In, Side::Out, Side::Near];
+        for s in sides {
+            for p in sides {
+                for c in sides {
+                    let mut seen = std::collections::BTreeSet::new();
+                    for &sv in values(s) {
+                        for &pv in values(p) {
+                            for &cv in values(c) {
+                                seen.insert(sv && !(pv && !cv));
+                            }
+                        }
+                    }
+                    let want = match seen.iter().copied().collect::<Vec<_>>()[..] {
+                        [true] => Side::In,
+                        [false] => Side::Out,
+                        _ => Side::Near,
+                    };
+                    assert_eq!(reading_side(s, p, c), want, "{s:?} {p:?} {c:?}");
+                }
+            }
+        }
+    }
+}
