@@ -3882,3 +3882,109 @@ fn wide_thread_lands_mesh_isotropically_at_display_deflection() {
         crate::tessellate::mesh_audit::audit_display_mesh(&topo, solid, deflection, angular);
     assert!(audit.sound_off_cones(deflection, expected), "{audit:?}");
 }
+
+/// The M6 boss and bore of the two `iso_m6_*` tests, built at `scale` times
+/// their millimetre size and threaded at `5e-5` of the pitch (the default at
+/// a pitch of 1), so every scale fits the same relative tolerance. Returns
+/// the face count and volume of each threaded solid, after checking it is
+/// valid and closed at a scaled deflection.
+fn scaled_m6_threads(scale: f64) -> [(usize, f64); 2] {
+    let mut topo = Topology::new();
+    let mut threaded = |kind: ThreadKind| {
+        let form = ThreadForm::iso_metric(scale, kind);
+        let (body, face) = match kind {
+            ThreadKind::External => boss(&mut topo, 3.0 * scale, 8.0 * scale),
+            ThreadKind::Internal => {
+                let minor = 3.0f64.mul_add(scale, -form.depth);
+                let blank = make_cylinder(&mut topo, 6.0 * scale, 6.0 * scale).unwrap();
+                let hole = make_cylinder(&mut topo, minor, 8.0 * scale).unwrap();
+                transform_solid(&mut topo, hole, &Mat4::translation(0.0, 0.0, -scale)).unwrap();
+                let body = boolean(&mut topo, BooleanOp::Cut, blank, hole).unwrap();
+                (body, cylinder_face(&topo, body, minor))
+            }
+        };
+        let options = CylinderThreadOptions {
+            tolerance: Some(5e-5 * form.pitch),
+            ..CylinderThreadOptions::default()
+        };
+        let outcome = cut_thread(&mut topo, body, face, &form, &options)
+            .unwrap_or_else(|e| panic!("{kind:?} M6 at scale {scale}: {e}"));
+        assert_eq!(outcome.geometry.kind, kind);
+        let solid = outcome.solid;
+        let report = validate_solid(&topo, solid).unwrap();
+        assert!(report.is_valid(), "scale {scale}: {:?}", report.issues);
+        let mesh = tessellate_solid_with_tolerance(&topo, solid, 0.01 * scale, 0.2).unwrap();
+        assert!(is_watertight(&mesh), "scale {scale}: {kind:?} mesh is open");
+        (
+            solid_faces(&topo, solid).unwrap().len(),
+            solid_volume(&topo, solid, 1e-4 * scale).unwrap(),
+        )
+    };
+    [
+        threaded(ThreadKind::External),
+        threaded(ThreadKind::Internal),
+    ]
+}
+
+/// #2142: the boss/bore probe classified at an absolute `1e-6`, which is
+/// coarser than its own probe offset once a part is modelled in metres, so
+/// every thread there refused as neither boss nor bore. The same parts
+/// thread at a thousandth of their size with the same faces, and their
+/// volumes scale by the cube of the scale. (A thousand times larger is
+/// refused on purpose: the same relative tolerance there is above the
+/// absolute `DEFAULT_MAX_ENTITY_TOLERANCE` a stored edge may hold.) The
+/// volumes are read at a deflection scaled with the part and agree with
+/// the closed-form outline volume to `1e-6` at unit scale (the `iso_m6_*`
+/// tests), so `1e-6` relative bounds the reading at every scale.
+#[test]
+fn m6_threads_are_scale_invariant() {
+    let unit = scaled_m6_threads(1.0);
+    for scale in [1e-3] {
+        let scaled = scaled_m6_threads(scale);
+        for (kind, (at_unit, at_scale)) in ["external", "internal"]
+            .iter()
+            .zip(unit.iter().zip(&scaled))
+        {
+            assert_eq!(at_scale.0, at_unit.0, "{kind} face count at scale {scale}");
+            let expected = at_unit.1 * scale.powi(3);
+            assert!(
+                rel(at_scale.1, expected) < 1e-6,
+                "{kind} volume at scale {scale}: {} vs {expected}",
+                at_scale.1
+            );
+        }
+    }
+}
+
+/// #2142's repro: an M6 × 20 thread on a boss modelled in metres, at the
+/// default tolerance, as `cutThreadDetailed` asks for it. The default there
+/// is the whole `DEFAULT_TOLERANCE_PER_PITCH` of the pitch, under the
+/// absolute cap, so the same boss in millimetres threaded at that fraction
+/// of its pitch is the same body a thousand times larger: same faces,
+/// `1e9` times the volume (to the `1e-6` the volume reading holds).
+#[test]
+fn metre_scale_m6_threads_at_the_default_tolerance() {
+    let threaded = |scale: f64, tolerance: Option<f64>| {
+        let mut topo = Topology::new();
+        let (body, face) = boss(&mut topo, 3.0 * scale, 20.0 * scale);
+        let form = ThreadForm::iso_metric(scale, ThreadKind::External);
+        let options = CylinderThreadOptions {
+            tolerance,
+            ..CylinderThreadOptions::default()
+        };
+        let outcome = cut_thread(&mut topo, body, face, &form, &options).unwrap();
+        assert_eq!(outcome.geometry.kind, ThreadKind::External);
+        (
+            solid_faces(&topo, outcome.solid).unwrap().len(),
+            solid_volume(&topo, outcome.solid, 1e-4 * scale).unwrap(),
+        )
+    };
+    let (faces, volume) = threaded(1e-3, None);
+    let (mm_faces, mm_volume) = threaded(1.0, Some(DEFAULT_TOLERANCE_PER_PITCH));
+    assert_eq!(faces, mm_faces);
+    assert!(
+        rel(volume, 1e-9 * mm_volume) < 1e-6,
+        "{volume} vs {}",
+        1e-9 * mm_volume
+    );
+}
