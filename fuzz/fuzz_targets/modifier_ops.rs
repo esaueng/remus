@@ -150,16 +150,11 @@ fn run_case(case: &Case) -> Outcome {
         inv::assert_exact_volume("base body", expected, v_before.volume);
     }
 
-    // Voids under the input's mouths, taken before the modifier can touch the
-    // body.
-    let voids = inv::mouth_voids(&topo, body.solid);
-
     if apply(
         &mut topo,
         body.solid,
         &case.modifier,
         &before,
-        &voids,
         v_before.volume,
     ) {
         Outcome::Judged
@@ -232,7 +227,6 @@ fn apply(
     body: SolidId,
     modifier: &Modifier,
     before: &inv::Census,
-    voids: &[inv::MouthVoid],
     v_before: f64,
 ) -> bool {
     match modifier {
@@ -281,15 +275,7 @@ fn apply(
                     b.volume,
                 );
             }
-            finish(
-                topo,
-                "fillet",
-                result.solid,
-                before,
-                voids,
-                v_before,
-                Growth::Any,
-            )
+            finish(topo, "fillet", result.solid, before, v_before, Growth::Any)
         }
 
         Modifier::Chamfer {
@@ -314,15 +300,7 @@ fn apply(
                 result.succeeded.len() + result.skipped.len(),
                 result.is_partial,
             );
-            finish(
-                topo,
-                "chamfer",
-                result.solid,
-                before,
-                voids,
-                v_before,
-                Growth::Any,
-            )
+            finish(topo, "chamfer", result.solid, before, v_before, Growth::Any)
         }
 
         Modifier::Shell {
@@ -346,15 +324,7 @@ fn apply(
             // Hollowing must carry every inner wire onto BOTH skins, so the
             // count can only rise. #48 returned a body with the bores gone and
             // the shell open, and passed every check it was given.
-            finish(
-                topo,
-                "shell",
-                result,
-                before,
-                voids,
-                v_before,
-                Growth::Shrinks,
-            )
+            finish(topo, "shell", result, before, v_before, Growth::Shrinks)
         }
 
         Modifier::Draft {
@@ -379,7 +349,7 @@ fn apply(
             let Ok(result) = draft(topo, body, &sel, dir, center, radians) else {
                 return false;
             };
-            finish(topo, "draft", result, before, voids, v_before, Growth::Any)
+            finish(topo, "draft", result, before, v_before, Growth::Any)
         }
     }
 }
@@ -400,7 +370,6 @@ fn finish(
     what: &str,
     result: SolidId,
     before: &inv::Census,
-    voids: &[inv::MouthVoid],
     v_before: f64,
     growth: Growth,
 ) -> bool {
@@ -413,7 +382,7 @@ fn finish(
     inv::assert_closed_manifold(what, &after);
 
     // I3 — the defect class that hit five separate operations.
-    inv::assert_holes_preserved(what, before, &after, voids, topo, result);
+    inv::assert_holes_preserved(what, before, &after);
 
     if after.faces > FACE_LIMIT * 4 {
         return true;
@@ -520,7 +489,7 @@ mod tests {
         assert_eq!(run_case(&case), Outcome::Judged);
     }
 
-    /// `boolean_tree`'s `fuse(a, a)` idempotence check compares the same hole
+    /// `boolean_tree`'s `fuse(a, a)` idempotence check compares the per-patch
     /// count. A self-fuse that unifies the seed's annulus and flush end face
     /// into one disk, modelled here by `unify_faces` on a copy, is the same
     /// body, so it must pass both the hole and the idempotence checks.
@@ -533,8 +502,6 @@ mod tests {
         let body = case.body.build(&mut topo).ok().unwrap();
         let once = inv::census(&topo, body.solid).unwrap();
         let v_once = inv::measure(&topo, body.solid).unwrap().volume;
-        let voids = inv::mouth_voids(&topo, body.solid);
-        assert!(voids.is_empty(), "the seam is not a mouth: {voids:?}");
 
         let mut merged = topo.clone();
         remus_operations::heal::unify_faces(&mut merged, body.solid).unwrap();
@@ -542,7 +509,7 @@ mod tests {
         assert_eq!((twice.inner_wires, twice.holes), (0, 0), "{twice:?}");
         let v_twice = inv::measure(&merged, body.solid).unwrap().volume;
 
-        inv::assert_holes_preserved("fuse(a, a)", &once, &twice, &voids, &merged, body.solid);
+        inv::assert_holes_preserved("fuse(a, a)", &once, &twice);
         inv::assert_idempotent("fuse(a, a)", &once, &twice, v_once, v_twice);
     }
 
@@ -565,40 +532,29 @@ mod tests {
         boolean(topo, BooleanOp::Fuse, a, b).unwrap()
     }
 
-    /// A body, its census and the voids under its mouths.
-    struct Judged {
-        topo: Topology,
-        solid: SolidId,
-        census: inv::Census,
-        voids: Vec<inv::MouthVoid>,
-    }
-
-    fn judged(build: impl FnOnce(&mut Topology) -> SolidId) -> Judged {
+    /// The census of a body built in a fresh arena.
+    fn census_of(build: impl FnOnce(&mut Topology) -> SolidId) -> inv::Census {
         let mut topo = Topology::new();
         let solid = build(&mut topo);
-        let census = inv::census(&topo, solid).unwrap();
-        let voids = inv::mouth_voids(&topo, solid);
-        Judged {
-            topo,
-            solid,
-            census,
-            voids,
-        }
+        inv::census(&topo, solid).unwrap()
+    }
+
+    /// The census of a body, and of what `modify` turns it into in the same
+    /// arena.
+    fn census_pair(
+        build: impl FnOnce(&mut Topology) -> SolidId,
+        modify: impl FnOnce(&mut Topology, SolidId) -> SolidId,
+    ) -> (inv::Census, inv::Census) {
+        let mut topo = Topology::new();
+        let solid = build(&mut topo);
+        let before = inv::census(&topo, solid).unwrap();
+        let result = modify(&mut topo, solid);
+        (before, inv::census(&topo, result).unwrap())
     }
 
     /// Whether the hole oracle rejects `after` as the result of `before`.
-    fn rejects(before: &Judged, after: &Judged) -> bool {
-        std::panic::catch_unwind(|| {
-            inv::assert_holes_preserved(
-                "test",
-                &before.census,
-                &after.census,
-                &before.voids,
-                &after.topo,
-                after.solid,
-            );
-        })
-        .is_err()
+    fn rejects(before: &inv::Census, after: &inv::Census) -> bool {
+        std::panic::catch_unwind(|| inv::assert_holes_preserved("test", before, after)).is_err()
     }
 
     /// A box drilled through counts both mouths, and a result without them
@@ -609,22 +565,16 @@ mod tests {
         use remus_operations::primitives::make_cylinder;
         use remus_operations::transform::transform_solid;
 
-        let bored = judged(|topo| {
+        let bored = census_of(|topo| {
             let stock = placed_box(topo, [0.0; 3], [4.0, 4.0, 2.0]);
             let tool = make_cylinder(topo, 1.0, 4.0).unwrap();
             transform_solid(topo, tool, &Mat4::translation(2.0, 2.0, -1.0)).unwrap();
             cut(topo, stock, tool)
         });
-        let c = &bored.census;
-        assert_eq!((c.inner_wires, c.holes), (2, 2), "{c:?}");
-        assert!(
-            bored.voids.len() >= 2,
-            "a void under each mouth: {:?}",
-            bored.voids
-        );
+        assert_eq!((bored.inner_wires, bored.holes), (2, 2), "{bored:?}");
 
-        let plain = judged(|topo| placed_box(topo, [0.0; 3], [4.0, 4.0, 2.0]));
-        assert_eq!(plain.census.holes, 0);
+        let plain = census_of(|topo| placed_box(topo, [0.0; 3], [4.0, 4.0, 2.0]));
+        assert_eq!((plain.inner_wires, plain.holes), (0, 0));
         assert!(
             rejects(&bored, &plain),
             "a filled bore must fail the oracle"
@@ -632,14 +582,14 @@ mod tests {
         assert!(!rejects(&bored, &bored), "an unchanged bore must pass");
     }
 
-    /// A blind bore whose mouth lies inside a coplanar collar split into four
-    /// tiles. The plate's top keeps one inner wire along the collar's outside,
-    /// every edge of it bordering a same-facing tile, and the bore's rim runs
-    /// along the tiles' outer wires, so no face carries the mouth as an inner
-    /// wire and the raw count cannot see the fill. Counted per flat patch, the
-    /// top is still an annulus, and the void under it decides the fill.
+    /// DOCUMENTED LIMIT, not detection. A blind bore whose mouth lies inside a
+    /// coplanar collar split into four tiles: no face carries the mouth as an
+    /// inner wire, so the raw count (the plate's window, 2) cannot see a fill,
+    /// and the oracle accepts it, as it already did on `main`. The per-patch
+    /// count does see the mouth (1 -> 0); this pins that the combined rule
+    /// stays at `main`'s strength here and does not claim more.
     #[test]
-    fn a_bore_inside_a_split_coplanar_collar_still_counts() {
+    fn a_fill_inside_a_split_coplanar_collar_is_a_known_blind_spot() {
         use remus_math::mat::Mat4;
         use remus_operations::primitives::make_cylinder;
         use remus_operations::transform::transform_solid;
@@ -654,111 +604,129 @@ mod tests {
             }
             body
         };
-        let bored = judged(|topo| {
+        let bored = census_of(|topo| {
             let solid = tiled(topo);
             let bore = make_cylinder(topo, 0.75, 2.0).unwrap();
             transform_solid(topo, bore, &Mat4::translation(3.0, 3.0, 0.5)).unwrap();
             cut(topo, solid, bore)
         });
-        // The premise: the tiles stay separate faces, so the only inner wires
-        // are the plate's top and bottom windows.
-        let c = &bored.census;
-        assert_eq!((c.inner_wires, c.holes), (2, 1), "{c:?}");
-        assert!(!bored.voids.is_empty(), "a void under the mouth");
-
-        let plain = judged(tiled);
-        let c = &plain.census;
-        assert_eq!((c.inner_wires, c.holes), (2, 0), "{c:?}");
+        assert_eq!((bored.inner_wires, bored.holes), (2, 1), "{bored:?}");
+        let plain = census_of(tiled);
+        assert_eq!((plain.inner_wires, plain.holes), (2, 0), "{plain:?}");
         assert!(
-            rejects(&bored, &plain),
-            "a filled bore must fail the oracle"
+            !rejects(&bored, &plain),
+            "the raw count cannot see this fill; if it now fails, update the documented limit"
         );
+    }
+
+    /// A pyramidal pocket from `apex_z` up through the top at `top_z`, its
+    /// square base `half` either side of `centre` at `top_z + depth`.
+    fn pyramid_tool(
+        topo: &mut Topology,
+        centre: f64,
+        half: f64,
+        top_z: f64,
+        depth: f64,
+    ) -> SolidId {
+        use remus_math::vec::Point3;
+        use remus_operations::primitives::make_convex_hull;
+        let (lo, hi, up) = (centre - half, centre + half, top_z + depth);
+        make_convex_hull(
+            topo,
+            &[
+                Point3::new(centre, centre, top_z - depth),
+                Point3::new(lo, lo, up),
+                Point3::new(hi, lo, up),
+                Point3::new(hi, hi, up),
+                Point3::new(lo, hi, up),
+            ],
+        )
+        .unwrap()
     }
 
     /// A square pyramidal pocket 4e-5 deep under a 2-unit mouth: its walls'
     /// outward normals are within 1e-9 of the top's, but they are not on its
-    /// plane, so the mouth is a hole.
+    /// plane, so the mouth is a hole, and filling it fails.
     #[test]
     fn a_shallow_pyramid_pocket_is_a_hole() {
-        use remus_math::vec::Point3;
-        use remus_operations::primitives::make_convex_hull;
-
-        let depth = 4e-5;
-        let pocketed = judged(|topo| {
-            let plate = placed_box(topo, [-1.0, -1.0, 0.0], [6.0, 6.0, 1.0]);
-            let tool = make_convex_hull(
-                topo,
-                &[
-                    Point3::new(2.0, 2.0, 1.0 - depth),
-                    Point3::new(0.0, 0.0, 1.0 + depth),
-                    Point3::new(4.0, 0.0, 1.0 + depth),
-                    Point3::new(4.0, 4.0, 1.0 + depth),
-                    Point3::new(0.0, 4.0, 1.0 + depth),
-                ],
-            )
-            .unwrap();
-            cut(topo, plate, tool)
-        });
-        let c = &pocketed.census;
-        assert_eq!(c.surfaces.get("plane"), Some(&10), "{c:?}");
-        assert_eq!((c.inner_wires, c.holes), (1, 1), "{c:?}");
-
-        let plain = judged(|topo| placed_box(topo, [-1.0, -1.0, 0.0], [6.0, 6.0, 1.0]));
-        assert!(
-            rejects(&pocketed, &plain),
-            "a filled pocket must fail the oracle"
-        );
-    }
-
-    /// Re-check finding 1: the coplanarity tolerance follows the two faces'
-    /// own size, not the body's. A 200 x 200 pyramidal pocket 1e-4 deep in
-    /// the top of a 400 x 400 x 1e6 block: its walls stand 3e-4 off the top's
-    /// plane, inside 1e-9 of the block's diagonal (1e-3) but far outside 1e-9
-    /// of the walls' own size.
-    #[test]
-    fn a_shallow_pocket_in_a_tall_block_is_a_hole() {
-        use remus_math::vec::Point3;
-        use remus_operations::primitives::make_convex_hull;
-
-        let (height, depth) = (1.0e6, 1.0e-4);
-        let block = |topo: &mut Topology| placed_box(topo, [0.0; 3], [400.0, 400.0, height]);
-        let pocketed = judged(|topo| {
-            let stock = block(topo);
-            let tool = make_convex_hull(
-                topo,
-                &[
-                    Point3::new(200.0, 200.0, height - depth),
-                    Point3::new(0.0, 0.0, height + depth),
-                    Point3::new(400.0, 0.0, height + depth),
-                    Point3::new(400.0, 400.0, height + depth),
-                    Point3::new(0.0, 400.0, height + depth),
-                ],
-            )
-            .unwrap();
+        let plate = |topo: &mut Topology| placed_box(topo, [-1.0, -1.0, 0.0], [6.0, 6.0, 1.0]);
+        let pocketed = census_of(|topo| {
+            let stock = plate(topo);
+            let tool = pyramid_tool(topo, 2.0, 2.0, 1.0, 4e-5);
             cut(topo, stock, tool)
         });
-        let c = &pocketed.census;
-        assert_eq!(c.surfaces.get("plane"), Some(&10), "{c:?}");
-        assert_eq!((c.inner_wires, c.holes), (1, 1), "{c:?}");
-
-        let plain = judged(block);
+        assert_eq!(pocketed.surfaces.get("plane"), Some(&10), "{pocketed:?}");
+        assert_eq!(
+            (pocketed.inner_wires, pocketed.holes),
+            (1, 1),
+            "{pocketed:?}"
+        );
         assert!(
-            rejects(&pocketed, &plain),
-            "a filled pocket must fail the oracle"
+            rejects(&pocketed, &census_of(plate)),
+            "a filled pocket must fail"
         );
     }
 
-    /// Re-check finding 2: a correct draft that creases a patch across a mouth
-    /// is not a fill. A 4 x 4 x 2 block whose top is split at x = 2, with a
-    /// 2 x 2 through-hole across the split: the two top halves form one
-    /// annulus patch. Drafting the left top half 5 degrees about the split
-    /// line leaves the hole open but makes each half its own patch, so the
-    /// per-patch count drops 2 -> 1 while the raw count (the bottom mouth)
-    /// stays 1 -> 1.
+    /// The coplanarity tolerance follows the two faces' own size, not the
+    /// body's. A 200 x 200 pyramidal pocket 1e-4 deep in the top of a
+    /// 400 x 400 x 1e6 block: its walls stand 3e-4 off the top's plane, inside
+    /// 1e-9 of the block's diagonal (1e-3) but far outside 1e-9 of the walls'
+    /// own size.
+    #[test]
+    fn a_shallow_pocket_in_a_tall_block_is_a_hole() {
+        let height = 1.0e6;
+        let block = |topo: &mut Topology| placed_box(topo, [0.0; 3], [400.0, 400.0, height]);
+        let pocketed = census_of(|topo| {
+            let stock = block(topo);
+            let tool = pyramid_tool(topo, 200.0, 200.0, height, 1.0e-4);
+            cut(topo, stock, tool)
+        });
+        assert_eq!(pocketed.surfaces.get("plane"), Some(&10), "{pocketed:?}");
+        assert_eq!(
+            (pocketed.inner_wires, pocketed.holes),
+            (1, 1),
+            "{pocketed:?}"
+        );
+        assert!(
+            rejects(&pocketed, &census_of(block)),
+            "a filled pocket must fail"
+        );
+    }
+
+    /// The left top half of a split top cap, at z = `top`, on the x <= `split`
+    /// side.
+    fn top_face_left_of(topo: &Topology, solid: SolidId, split: f64, top: f64) -> FaceId {
+        explorer::solid_faces(topo, solid)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                let face = topo.face(f).unwrap();
+                let FaceSurface::Plane { normal, .. } = face.surface() else {
+                    return false;
+                };
+                let up = if face.is_reversed() {
+                    -normal.z()
+                } else {
+                    normal.z()
+                };
+                up > 0.5
+                    && explorer::face_vertices(topo, f).unwrap().iter().all(|&v| {
+                        let p = topo.vertex(v).unwrap().point();
+                        p.x() <= split + 1e-9 && (p.z() - top).abs() < 1e-9
+                    })
+            })
+            .expect("the left top half")
+    }
+
+    /// A correct draft that creases a patch across a mouth is not a fill. A
+    /// 4 x 4 x 2 block whose top is split at x = 2, with a 2 x 2 through-hole
+    /// across the split: the two top halves form one annulus patch. Drafting
+    /// the left top half 5 degrees about the split line leaves the hole open
+    /// but makes each half its own patch, so the per-patch count drops
+    /// 2 -> 1 while the raw count (the bottom mouth) stays 1 -> 1.
     #[test]
     fn a_draft_creasing_a_mouth_is_not_a_fill() {
         use remus_math::vec::{Point3, Vec3};
-        use remus_operations::draft::draft;
 
         // Only the top is split: the halves sit on a whole lower slab.
         let holed = |topo: &mut Topology| {
@@ -770,37 +738,8 @@ mod tests {
             let window = placed_box(topo, [1.0, 1.0, -1.0], [2.0, 2.0, 4.0]);
             cut(topo, block, window)
         };
-        let before = judged(holed);
-        let c = &before.census;
-        assert_eq!((c.inner_wires, c.holes), (1, 2), "{c:?}");
-        assert!(
-            before.voids.len() >= 2,
-            "a void under each mouth: {:?}",
-            before.voids
-        );
-
-        let after = judged(|topo| {
-            let solid = holed(topo);
-            let left_top = explorer::solid_faces(topo, solid)
-                .unwrap()
-                .into_iter()
-                .find(|&f| {
-                    let face = topo.face(f).unwrap();
-                    let FaceSurface::Plane { normal, .. } = face.surface() else {
-                        return false;
-                    };
-                    let up = if face.is_reversed() {
-                        -normal.z()
-                    } else {
-                        normal.z()
-                    };
-                    up > 0.5
-                        && explorer::face_vertices(topo, f).unwrap().iter().all(|&v| {
-                            let p = topo.vertex(v).unwrap().point();
-                            p.x() <= 2.0 + 1e-9 && (p.z() - 2.0).abs() < 1e-9
-                        })
-                })
-                .expect("the left top half");
+        let (before, after) = census_pair(holed, |topo, solid| {
+            let left_top = top_face_left_of(topo, solid, 2.0, 2.0);
             draft(
                 topo,
                 solid,
@@ -811,11 +750,135 @@ mod tests {
             )
             .unwrap()
         });
-        let c = &after.census;
-        assert_eq!((c.inner_wires, c.holes), (1, 1), "{c:?}");
+        assert_eq!((before.inner_wires, before.holes), (1, 2), "{before:?}");
+        assert_eq!((after.inner_wires, after.holes), (1, 1), "{after:?}");
         assert!(
             !rejects(&before, &after),
             "a draft that keeps the hole open must pass"
+        );
+    }
+
+    /// Re-check counterexample: a blend on the concave vertical corner of a
+    /// square through-hole moves material into the hole's corner but keeps
+    /// the hole open. 7.5 x 7.5 x 8 block, hole x, y in [3.5, 4.5].
+    #[test]
+    fn a_blend_in_a_bore_corner_is_not_a_fill() {
+        let holed = |topo: &mut Topology| {
+            let block = placed_box(topo, [0.0; 3], [7.5, 7.5, 8.0]);
+            let window = placed_box(topo, [3.5, 3.5, -1.0], [1.0, 1.0, 10.0]);
+            cut(topo, block, window)
+        };
+        let corner = |topo: &Topology, solid: SolidId| {
+            explorer::solid_edges(topo, solid)
+                .unwrap()
+                .into_iter()
+                .find(|&e| {
+                    let e = topo.edge(e).unwrap();
+                    let p = topo.vertex(e.start()).unwrap().point();
+                    let q = topo.vertex(e.end()).unwrap().point();
+                    [p, q]
+                        .iter()
+                        .all(|v| (v.x() - 3.5).abs() < 1e-9 && (v.y() - 3.5).abs() < 1e-9)
+                        && (p.z() - q.z()).abs() > 1.0
+                })
+                .expect("the bore's vertical corner edge at (3.5, 3.5)")
+        };
+        for blend in ["fillet", "chamfer"] {
+            let (before, after) = census_pair(holed, |topo, solid| {
+                let edge = corner(topo, solid);
+                let result = if blend == "fillet" {
+                    fillet_v2(topo, solid, &[edge], 0.6)
+                } else {
+                    chamfer_v2(topo, solid, &[edge], 0.6, 0.6)
+                };
+                let result = result.unwrap_or_else(|e| panic!("{blend}: {e:?}"));
+                assert!(!result.is_partial, "{blend} skipped the edge");
+                result.solid
+            });
+            assert_eq!(before.inner_wires, 2, "{before:?}");
+            assert_eq!(after.inner_wires, 2, "{blend}: {after:?}");
+            assert!(
+                !rejects(&before, &after),
+                "a {blend} that keeps the hole open must pass"
+            );
+        }
+    }
+
+    /// Re-check counterexample: a draft of one wall of a through-hole whose
+    /// mouths both straddle a cap split. 8-cube, hole x, y in [2, 3], both
+    /// caps split at x = 2.5; the x = 2 wall is drafted about z = 4 with a
+    /// +Z pull. The review's 12 degrees is refused by the kernel (pinned
+    /// below), so the oracle is judged at 3 degrees, where the hole stays
+    /// open.
+    #[test]
+    fn a_draft_of_a_split_cap_hole_wall_is_not_a_fill() {
+        use remus_math::vec::{Point3, Vec3};
+
+        // Two side-by-side halves fuse into one block with whole caps, so
+        // each cap is split by its own pair of 1-unit plates on a whole core.
+        let holed = |topo: &mut Topology| {
+            let mut block = placed_box(topo, [0.0, 0.0, 1.0], [8.0, 8.0, 6.0]);
+            for z in [0.0, 7.0] {
+                let left = placed_box(topo, [0.0, 0.0, z], [2.5, 8.0, 1.0]);
+                let right = placed_box(topo, [2.5, 0.0, z], [5.5, 8.0, 1.0]);
+                block = fuse(topo, block, left);
+                block = fuse(topo, block, right);
+            }
+            let window = placed_box(topo, [2.0, 2.0, -1.0], [1.0, 1.0, 10.0]);
+            cut(topo, block, window)
+        };
+        // The x = 2 wall, in as many bands as the plates split it into.
+        let wall = |topo: &Topology, solid: SolidId| -> Vec<FaceId> {
+            explorer::solid_faces(topo, solid)
+                .unwrap()
+                .into_iter()
+                .filter(|&f| {
+                    matches!(topo.face(f).unwrap().surface(), FaceSurface::Plane { .. })
+                        && explorer::face_vertices(topo, f).unwrap().iter().all(|&v| {
+                            let p = topo.vertex(v).unwrap().point();
+                            (p.x() - 2.0).abs() < 1e-9 && (2.0..=3.0).contains(&p.y())
+                        })
+                })
+                .collect()
+        };
+        let draft_wall = |topo: &mut Topology, solid: SolidId, degrees: f64| {
+            let faces = wall(topo, solid);
+            assert_eq!(faces.len(), 1, "the hole's x = 2 wall");
+            draft(
+                topo,
+                solid,
+                &faces,
+                Vec3::new(0.0, 0.0, 1.0),
+                Point3::new(2.0, 2.5, 4.0),
+                degrees.to_radians(),
+            )
+        };
+
+        // At the review's 12 degrees the wall moves 4 tan 12 = 0.85 at each
+        // cap, past the 0.5-wide strip between the wall and the split, so the
+        // kernel refuses the draft either way rather than fold a cap strip.
+        for degrees in [12.0, -12.0] {
+            let mut topo = Topology::new();
+            let solid = holed(&mut topo);
+            let refused = draft_wall(&mut topo, solid, degrees);
+            assert!(
+                matches!(
+                    refused,
+                    Err(remus_operations::OperationsError::Unsupported { .. })
+                ),
+                "{degrees} degrees: {refused:?}"
+            );
+        }
+
+        let (before, after) =
+            census_pair(holed, |topo, solid| draft_wall(topo, solid, 3.0).unwrap());
+        assert_eq!(
+            before.inner_wires, 0,
+            "both mouths straddle the split: {before:?}"
+        );
+        assert!(
+            !rejects(&before, &after),
+            "a draft that keeps the hole open must pass: {after:?}"
         );
     }
 

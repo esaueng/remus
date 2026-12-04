@@ -345,6 +345,11 @@ fn planar_patches<U: std::ops::Deref<Target = [FaceId]>>(
 /// Curved faces count their inner wires as before. The count does depend on
 /// where the surface creases, which a correct modifier may change, so
 /// [`assert_holes_preserved`] never judges it alone.
+///
+/// The tolerance in [`coincident_planes`] has a round-off floor of `1e-15`
+/// of the largest coordinate, so a body placed ~1e12 units from the origin
+/// would merge features shallower than ~1e-3. That is far outside the
+/// generator's placement range (|offset| <= 4) and is a known limit.
 fn hole_mouths<U: std::ops::Deref<Target = [FaceId]>>(
     topo: &Topology,
     faces: &[FaceId],
@@ -378,183 +383,6 @@ fn hole_mouths<U: std::ops::Deref<Target = [FaceId]>>(
         holes += usize::try_from(1 - (v - e + cells)).unwrap_or(0);
     }
     Ok(holes)
-}
-
-/// A point in the void just under one flat-patch boundary loop, checked to be
-/// outside the body it was taken from.
-#[derive(Debug, Clone, Copy)]
-pub struct MouthVoid {
-    pub point: Point3,
-    /// The "on boundary" band to classify it with.
-    pub tolerance: f64,
-}
-
-/// A point strictly inside the planar polygon `segments` (even-odd), in the
-/// plane `(origin, normal)`: the middle of the widest crossing interval of an
-/// off-centre scanline. `None` when the loop is degenerate.
-fn interior_point(normal: Vec3, origin: Point3, segments: &[(Point3, Point3)]) -> Option<Point3> {
-    let pick = if normal.x().abs() <= normal.y().abs() && normal.x().abs() <= normal.z().abs() {
-        Vec3::new(1.0, 0.0, 0.0)
-    } else if normal.y().abs() <= normal.z().abs() {
-        Vec3::new(0.0, 1.0, 0.0)
-    } else {
-        Vec3::new(0.0, 0.0, 1.0)
-    };
-    let u = normal.cross(pick).normalize().ok()?;
-    let v = normal.cross(u);
-    let uv = |p: Point3| (u.dot(p - origin), v.dot(p - origin));
-    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    for &(a, b) in segments {
-        for p in [a, b] {
-            let (_, pv) = uv(p);
-            lo = lo.min(pv);
-            hi = hi.max(pv);
-        }
-    }
-    if !(hi - lo > 0.0) {
-        return None;
-    }
-    // Off-centre so the line misses the vertices a symmetric loop puts on
-    // its midline.
-    let line = lo + (hi - lo) * 0.531_7;
-    let mut crossings: Vec<f64> = segments
-        .iter()
-        .filter_map(|&(a, b)| {
-            let ((au, av), (bu, bv)) = (uv(a), uv(b));
-            ((av - line) * (bv - line) < 0.0).then(|| au + (line - av) / (bv - av) * (bu - au))
-        })
-        .collect();
-    crossings.sort_by(f64::total_cmp);
-    let (l, r) = crossings
-        .chunks_exact(2)
-        .map(|w| (w[0], w[1]))
-        .max_by(|x, y| (x.1 - x.0).total_cmp(&(y.1 - y.0)))?;
-    if !(r - l > 0.0) {
-        return None;
-    }
-    Some(origin + u * (0.5 * (l + r)) + v * line)
-}
-
-/// Void probes under the body's flat-patch boundary loops.
-///
-/// For every boundary loop of every flat patch, a point just inside the loop
-/// is pushed below the patch, by `1e-4` of the loop's size, and kept only if
-/// the body classifies it `Outside`. Under a mouth it is in the hole. Under
-/// an outer loop it is in the material and is dropped, unless the loop's
-/// interior point lands over a mouth, which makes it a second, equally real
-/// void under that mouth. A modifier
-/// that keeps the hole leaves it outside, however it creases or regroups the
-/// faces around the mouth; one that fills the hole puts it inside. A pocket
-/// shallower than the probe depth gets no probe, and the counts in
-/// [`assert_holes_preserved`] stand for it. Lookup or classification failures
-/// yield no probe: the oracle stays as strict as the counts alone.
-#[must_use]
-pub fn mouth_voids(topo: &Topology, solid: SolidId) -> Vec<MouthVoid> {
-    mouth_void_candidates(topo, solid)
-        .ok()
-        .and_then(|candidates| {
-            let points: Vec<Point3> = candidates.iter().map(|c| c.point).collect();
-            let tolerance = candidates
-                .iter()
-                .map(|c| c.tolerance)
-                .fold(f64::INFINITY, f64::min);
-            if points.is_empty() || !tolerance.is_finite() {
-                return Some(Vec::new());
-            }
-            let classes =
-                remus_operations::classify::classify_points(topo, solid, &points, 0.0, tolerance)
-                    .ok()?;
-            Some(
-                candidates
-                    .into_iter()
-                    .zip(classes)
-                    .filter(|(_, class)| {
-                        *class == remus_operations::classify::PointClassification::Outside
-                    })
-                    .map(|(c, _)| c)
-                    .collect(),
-            )
-        })
-        .unwrap_or_default()
-}
-
-fn mouth_void_candidates(
-    topo: &Topology,
-    solid: SolidId,
-) -> Result<Vec<MouthVoid>, remus_topology::TopologyError> {
-    use std::collections::{BTreeMap as Map, BTreeSet};
-
-    let faces = explorer::solid_faces(topo, solid)?;
-    let map = explorer::edge_to_face_map(topo, solid)?;
-    let patches = planar_patches(topo, &faces, &map)?;
-    let mut out = Vec::new();
-    for group in &patches.groups {
-        let Some(plane) = group.first().and_then(|f| patches.planes.get(f)) else {
-            continue;
-        };
-        let members: BTreeSet<FaceId> = group.iter().copied().collect();
-        // Boundary edges of the patch: used by exactly one of its faces.
-        let mut boundary = Vec::new();
-        for &face in group {
-            for edge in explorer::face_edges(topo, face)? {
-                let uses = map
-                    .get(&edge.index())
-                    .map_or(0, |u| u.iter().filter(|f| members.contains(f)).count());
-                if uses == 1 {
-                    boundary.push(edge);
-                }
-            }
-        }
-        // Group them into loops by shared vertices.
-        let mut parent: Map<usize, usize> = Map::new();
-        fn find(parent: &mut Map<usize, usize>, x: usize) -> usize {
-            let mut r = x;
-            while let Some(&p) = parent.get(&r) {
-                if p == r {
-                    break;
-                }
-                r = p;
-            }
-            parent.insert(x, r);
-            r
-        }
-        let mut ends = Vec::with_capacity(boundary.len());
-        for &edge in &boundary {
-            let e = topo.edge(edge)?;
-            let (a, b) = (e.start().index(), e.end().index());
-            parent.entry(a).or_insert(a);
-            parent.entry(b).or_insert(b);
-            let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
-            if ra != rb {
-                parent.insert(ra, rb);
-            }
-            ends.push(a);
-        }
-        let mut loops: Map<usize, Vec<(Point3, Point3)>> = Map::new();
-        for (&edge, &a) in boundary.iter().zip(&ends) {
-            let root = find(&mut parent, a);
-            let polyline = edge_polyline(topo, edge);
-            loops
-                .entry(root)
-                .or_default()
-                .extend(polyline.windows(2).map(|w| (w[0], w[1])));
-        }
-        for segments in loops.values() {
-            let points: Vec<Point3> = segments.iter().flat_map(|&(a, b)| [a, b]).collect();
-            let (size, _) = spread(&points);
-            if !(size > 0.0) {
-                continue;
-            }
-            if let Some(p) = interior_point(plane.normal, plane.origin, segments) {
-                let depth = 1e-4 * size;
-                out.push(MouthVoid {
-                    point: p + plane.normal * (-depth),
-                    tolerance: 1e-3 * depth,
-                });
-            }
-        }
-    }
-    Ok(out)
 }
 
 /// Split a solid into connected components of the face-adjacency graph and
@@ -725,28 +553,27 @@ pub fn assert_watertight_mesh(what: &str, topo: &Topology, solid: SolidId, defle
 /// Applied only to operations whose contract says the holes survive. An
 /// operation *asked* to remove a hole is exempt, and a refusal is exempt.
 ///
-/// No count of loops is grouping-independent. The raw inner-wire count reads
-/// a flush-fuse imprint seam as a hole, so unifying it fails (#2143). The
-/// per-patch count ([`hole_mouths`]) loses a mouth when a correct draft
-/// creases the patch across it. Each is blind where the other sees, so the
-/// counts fail the result only when BOTH drop. The voids decide the rest:
-/// every [`mouth_voids`] probe taken from the input must not be inside the
-/// result. That catches a fill neither count sees, such as a bore whose
-/// rim runs along the outer wires of coplanar collar tiles, while a crease
-/// or a regrouping leaves the void a void.
+/// The check fails only when BOTH the raw inner-wire count and the per-patch
+/// mouth count ([`hole_mouths`]) drop. The raw count alone read a flush-fuse
+/// imprint seam as a hole, so a correct fillet that unified the seam away
+/// failed (#2143). The per-patch count absorbs such a coplanar merge, but it
+/// can drop on its own when a correct draft creases a patch across a mouth.
+/// Requiring both keeps every fill the raw count catches, except where the
+/// patch count shows the drop was a coplanar merge.
+///
+/// Known limits, all pre-existing in the raw-count oracle and out of scope
+/// for #2143: a fill whose mouths no face carries as an inner wire is not
+/// seen. Examples are a bore whose rim runs along the outer wires of
+/// coplanar collar tiles (at any depth), a plug midway through a through-bore
+/// whose mouths survive, and a mouth cut into a curved face's outer wire
+/// (a cross-drilled bore across a split of a cylinder into half-cylinders).
+/// An earlier version of #2147 added void probes for these, and a review
+/// found that they rejected correct blends and drafts.
 ///
 /// # Panics
 ///
-/// Panics when both hole counts drop, or when a void under an input mouth is
-/// inside the result.
-pub fn assert_holes_preserved(
-    what: &str,
-    before: &Census,
-    after: &Census,
-    voids: &[MouthVoid],
-    topo: &Topology,
-    result: SolidId,
-) {
+/// Panics when both hole counts drop.
+pub fn assert_holes_preserved(what: &str, before: &Census, after: &Census) {
     assert!(
         !(after.holes < before.holes && after.inner_wires < before.inner_wires),
         "{what}: dropped inner wires without saying so — {} hole mouth(s) and {} inner wire(s) \
@@ -757,26 +584,6 @@ pub fn assert_holes_preserved(
         after.holes,
         after.inner_wires,
     );
-    for void in voids {
-        let class = remus_operations::classify::classify_point(
-            topo,
-            result,
-            void.point,
-            0.0,
-            void.tolerance,
-        );
-        assert!(
-            !matches!(
-                class,
-                Ok(remus_operations::classify::PointClassification::Inside)
-            ),
-            "{what}: filled a hole without saying so — the void at {:?} under one of the \
-             input's mouths is inside the result. An operation that cannot keep a hole must \
-             refuse with a typed error, not return a filled body. before {before:?}; after \
-             {after:?}",
-            void.point,
-        );
-    }
 }
 
 // ── I4: volume bounds ──────────────────────────────────────────────────
