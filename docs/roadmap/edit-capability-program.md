@@ -2652,6 +2652,19 @@ The generator rerun after these fixes matched the run before them case for
 case (verdicts, classes, refusals at the same step), lost no pass main has,
 and the regenerated baseline is unchanged.
 
+A second scoped re-check (gpt-6.2-sol was stopped by its cybersecurity
+filter; the re-check ran again on gpt-daybreak-blue-latest, high) found
+the other four fixes sound and one more blocking defect, fixed with a
+regression test that fails on the version it was found on:
+
+- **A loose edge loosened its whole box.** A circular top rim at tolerance
+  0.01 let every point inside its 40 × 40 box take an allowance of 0.02,
+  so two R20 cylinders with a pocket 0.0078 apart in the
+  middle of their tops agreed. An entity now lends its tolerance only to
+  points it can touch: those whose distance to its pieces, read as an
+  upper bound (in closed form for segments and arcs), is within twice the
+  tolerance and the base allowance. Boxes only rule entities out.
+
 ### Tests
 
 - `crates/operations/tests/regress_move_face_into_body_past_boss.rs`:
@@ -2685,8 +2698,10 @@ and the regenerated baseline is unchanged.
     caught by the control hull, and unbounded curves declined;
   - `verify_after`: translated 100 000-unit cubes, a moved imprint, a
     bent imprint side and 100-unit cubes 0.0078 apart with one loose
-    vertex disagree; a degree-1 side parameterized two ways agrees; each
-    body agrees with itself rebuilt;
+    vertex disagree, as do R20 cylinders with a pocket 0.0078 apart under
+    a loose rim (by `bodies_agree` and by the layouts alone); a degree-1
+    side parameterized two ways agrees; each body agrees with itself
+    rebuilt;
   - `move_boolean` (re-check): a carried curve used over another trim is
     read again; edges on their carriers 5e8 and 1e9 out bound within 1e-11;
   - `arc_merge`: line joins along the chord only (tolerance, fold-back and

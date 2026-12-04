@@ -3,9 +3,14 @@
 //!
 //! [`Agreement`] gives every point its own allowance: the kernel's linear
 //! tolerance doubled, or twice the looser tolerance a vertex or edge of
-//! either body states where that entity is (inside a box padded by it), plus
-//! a few roundings of the bodies' largest coordinate. One loose entity
-//! loosens the comparison only around itself.
+//! either body states, plus a few roundings of the bodies' largest
+//! coordinate. An entity lends its tolerance only to points it can touch:
+//! those whose distance to it, read as an upper bound from its pieces (in
+//! closed form for segments and arcs, from points of the curve otherwise),
+//! is within twice that tolerance and the base allowance. Boxes only rule
+//! entities out. One loose entity loosens the comparison only along itself,
+//! never over the rest of its box (a loose rim around an imprint it
+//! encloses).
 //!
 //! [`layout_gap`] reads each body's edges as pieces: straight segments
 //! (lines, and degree-1 rational curves between their control points),
@@ -81,10 +86,6 @@ fn overlaps(a: &Bounds, b: &Bounds) -> bool {
     (0..3).all(|axis| a.0[axis] <= b.1[axis] && b.0[axis] <= a.1[axis])
 }
 
-fn contains(outer: &Bounds, inner: &Bounds) -> bool {
-    (0..3).all(|axis| outer.0[axis] <= inner.0[axis] && inner.1[axis] <= outer.1[axis])
-}
-
 /// `value` rounded up by a few roundings of itself.
 fn up(value: f64) -> f64 {
     (8.0 * f64::EPSILON).mul_add(value, value)
@@ -111,23 +112,65 @@ fn curve_bounds(curve: &EdgeCurve, start: Point3, end: Point3) -> Option<Bounds>
     }
 }
 
-/// Where one body states a looser accuracy than the kernel's: each vertex
-/// and edge with a tolerance above half the kernel's band, with the box
-/// that holds it padded by twice that tolerance and the base allowance. An
-/// edge with no certified box ([`curve_bounds`]) loosens nothing.
-struct LooseRegions {
-    regions: Vec<(Bounds, f64)>,
+/// One vertex or edge of a body that states a looser accuracy than the
+/// kernel's: its tolerance, its pieces (a vertex as a segment of no length),
+/// how far from them a point may lie and still take the looser allowance,
+/// and a box holding every such point (`None` when some piece has no
+/// certified box).
+struct LooseEntity<'a> {
+    tolerance: f64,
+    pieces: Vec<Piece<'a>>,
+    reach: f64,
+    reach_box: Option<Bounds>,
 }
 
-impl LooseRegions {
-    fn new(topo: &Topology, solid: SolidId, base: f64) -> Result<Self, Disagreement> {
-        let mut regions = Vec::new();
+/// Every loose entity of one body: each vertex and edge with a tolerance
+/// above half the kernel's band. An edge whose pieces cannot be read
+/// loosens nothing.
+struct LooseEntities<'a> {
+    entities: Vec<LooseEntity<'a>>,
+}
+
+impl<'a> LooseEntities<'a> {
+    fn new(topo: &'a Topology, solid: SolidId, base: f64) -> Result<Self, Disagreement> {
+        let mut entities = Vec::new();
+        let mut push = |tolerance: f64, pieces: Vec<Piece<'a>>| {
+            let reach = 2.0f64.mul_add(tolerance, base);
+            let reach_box = pieces
+                .iter()
+                .map(|piece| piece.bounds)
+                .collect::<Option<Vec<Bounds>>>()
+                .map(|boxes| {
+                    let union = boxes.iter().fold(
+                        ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
+                        |(low, high), (box_low, box_high)| {
+                            (
+                                [0, 1, 2].map(|axis| low[axis].min(box_low[axis])),
+                                [0, 1, 2].map(|axis| high[axis].max(box_high[axis])),
+                            )
+                        },
+                    );
+                    grown(union, up(reach))
+                });
+            entities.push(LooseEntity {
+                tolerance,
+                pieces,
+                reach,
+                reach_box,
+            });
+        };
         for vertex in solid_vertices(topo, solid)? {
             let data = topo.vertex(vertex)?;
             let tolerance = data.tolerance();
             if 2.0 * tolerance > SURFACE_ABS {
-                let pad = up(2.0f64.mul_add(tolerance, base));
-                regions.push((around(data.point(), pad), tolerance));
+                let point = data.point();
+                push(
+                    tolerance,
+                    vec![Piece {
+                        shape: Shape::Segment(point, point),
+                        bounds: Some(bounds_of([point])),
+                    }],
+                );
             }
         }
         for edge in solid_edges(topo, solid)? {
@@ -137,36 +180,49 @@ impl LooseRegions {
             };
             let start = topo.vertex(data.start())?.point();
             let end = topo.vertex(data.end())?.point();
-            if let Some(bounds) = curve_bounds(data.curve(), start, end) {
-                let pad = up(2.0f64.mul_add(tolerance, base));
-                regions.push((grown(bounds, pad), tolerance));
+            if let Ok(pieces) = edge_pieces(data, start, end) {
+                push(tolerance, pieces);
             }
         }
-        Ok(Self { regions })
+        Ok(Self { entities })
     }
 
-    /// The loosest tolerance stated by an entity whose region holds all of
-    /// `region`; zero where none does.
-    fn over(&self, region: &Bounds) -> f64 {
-        self.regions
-            .iter()
-            .filter(|(bounds, _)| contains(bounds, region))
-            .fold(0.0, |loosest, &(_, tolerance)| loosest.max(tolerance))
+    /// The loosest tolerance stated by an entity that every point of the
+    /// ball about `centre` of `radius` certainly lies within reach of (an
+    /// upper bound on the distance from the centre to one of its pieces,
+    /// plus the radius, at most its reach); zero where none does. A box
+    /// only rules entities out, never in.
+    fn over(&self, centre: Point3, radius: f64) -> f64 {
+        let ball = around(centre, radius);
+        self.entities.iter().fold(0.0, |loosest, entity| {
+            if entity.tolerance <= loosest
+                || entity
+                    .reach_box
+                    .is_some_and(|reach_box| !overlaps(&reach_box, &ball))
+            {
+                return loosest;
+            }
+            let touches = entity
+                .pieces
+                .iter()
+                .any(|piece| up(piece.distance(centre) + radius) <= entity.reach);
+            if touches { entity.tolerance } else { loosest }
+        })
     }
 }
 
 /// The accuracy two bodies are compared at, point by point (see the module
 /// docs).
-pub(super) struct Agreement {
+pub(super) struct Agreement<'a> {
     rounding: f64,
-    loose: [LooseRegions; 2],
+    loose: [LooseEntities<'a>; 2],
 }
 
-impl Agreement {
+impl<'a> Agreement<'a> {
     pub(super) fn new(
-        a_topo: &Topology,
+        a_topo: &'a Topology,
         a: SolidId,
-        b_topo: &Topology,
+        b_topo: &'a Topology,
         b: SolidId,
     ) -> Result<Self, Disagreement> {
         let mut extent = 0.0_f64;
@@ -192,8 +248,8 @@ impl Agreement {
         Ok(Self {
             rounding,
             loose: [
-                LooseRegions::new(a_topo, a, base)?,
-                LooseRegions::new(b_topo, b, base)?,
+                LooseEntities::new(a_topo, a, base)?,
+                LooseEntities::new(b_topo, b, base)?,
             ],
         })
     }
@@ -203,15 +259,18 @@ impl Agreement {
         SURFACE_ABS + self.rounding
     }
 
-    /// The allowance over all of `region`.
-    fn over(&self, region: &Bounds) -> f64 {
-        let tolerance = self.loose[0].over(region).max(self.loose[1].over(region));
+    /// The allowance over every point of the ball about `centre` of
+    /// `radius`.
+    fn over(&self, centre: Point3, radius: f64) -> f64 {
+        let tolerance = self.loose[0]
+            .over(centre, radius)
+            .max(self.loose[1].over(centre, radius));
         SURFACE_ABS.max(2.0 * tolerance) + self.rounding
     }
 
     /// The allowance at `point`.
     pub(super) fn at(&self, point: Point3) -> f64 {
-        self.over(&around(point, 0.0))
+        self.over(point, 0.0)
     }
 }
 
@@ -490,7 +549,7 @@ impl<'a> Layout<'a> {
     fn covers(
         &self,
         piece: &Piece<'_>,
-        agreement: &Agreement,
+        agreement: &Agreement<'_>,
         work: &mut usize,
     ) -> Result<bool, Disagreement> {
         match &piece.shape {
@@ -512,14 +571,16 @@ impl<'a> Layout<'a> {
         &self,
         a: Point3,
         b: Point3,
-        agreement: &Agreement,
+        agreement: &Agreement<'_>,
         work: &mut usize,
     ) -> Result<bool, Disagreement> {
         let mut stack = vec![(a, b, 0_u32)];
         while let Some((a, b, depth)) = stack.pop() {
             Self::spend(work)?;
             let region = bounds_of([a, b]);
-            let allow = agreement.over(&region);
+            let middle = a + (b - a) * 0.5;
+            let radius = up(0.5 * (b - a).length());
+            let allow = agreement.over(middle, radius);
             let near = self.near(&region, allow);
             let on_one = near.iter().any(|piece| match piece.shape {
                 Shape::Segment(s0, s1) => {
@@ -530,8 +591,6 @@ impl<'a> Layout<'a> {
             if on_one {
                 continue;
             }
-            let middle = a + (b - a) * 0.5;
-            let radius = up(0.5 * (b - a).length());
             if Self::distance(&near, middle).0 + radius <= allow {
                 continue;
             }
@@ -547,7 +606,7 @@ impl<'a> Layout<'a> {
     fn covers_arc(
         &self,
         arc: &Arc,
-        agreement: &Agreement,
+        agreement: &Agreement<'_>,
         work: &mut usize,
     ) -> Result<bool, Disagreement> {
         let mut stack = vec![(arc.start, arc.span, 0_u32)];
@@ -563,7 +622,7 @@ impl<'a> Layout<'a> {
             // to an end, `2 r sin(span / 4)`.
             let radius = up(2.0 * part.radius * (0.25 * span.min(TAU)).sin().abs());
             let region = around(middle, radius);
-            let allow = agreement.over(&region);
+            let allow = agreement.over(middle, radius);
             let near = self.near(&region, allow);
             let on_one = near.iter().any(|piece| match &piece.shape {
                 Shape::Arc(other) => arc_within(&part, other, allow),
@@ -659,7 +718,7 @@ pub(super) fn layout_gap(
     from: SolidId,
     to_topo: &Topology,
     to: SolidId,
-    agreement: &Agreement,
+    agreement: &Agreement<'_>,
     which: &str,
 ) -> Result<(), Disagreement> {
     let to_vertices: Vec<Point3> = solid_vertices(to_topo, to)?

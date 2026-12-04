@@ -219,7 +219,7 @@ fn surface_gap(
     mesh: &TriangleMesh,
     to_topo: &Topology,
     to: SolidId,
-    agreement: &Agreement,
+    agreement: &Agreement<'_>,
     seed: u64,
     which: &str,
 ) -> Result<(), Disagreement> {
@@ -392,9 +392,9 @@ const NUDGES: [[f64; 3]; 4] = [
 ///   strided mesh vertices from a seeded start) lies within its own
 ///   allowance of the other's boundary, by exact point-to-solid distance:
 ///   twice the kernel's linear tolerance, or twice the tolerance a vertex
-///   or edge of either body states where that entity is, plus a few
-///   roundings of the largest coordinate ([`Agreement`]); one loose entity
-///   loosens the comparison only around itself;
+///   or edge of either body states at points certainly within reach of it,
+///   plus a few roundings of the largest coordinate ([`Agreement`]); one
+///   loose entity loosens the comparison only along itself;
 /// - their layouts match within those allowances ([`layout_gap`]): each
 ///   one's vertices are the other's (a vertex that only splits an edge chain
 ///   lies on the other's edges), and its edges are covered by the other's,
@@ -802,6 +802,59 @@ mod tests {
         let reason = bodies_agree(&b, moved, &a, first, 7).unwrap_err().0;
         assert!(reason.contains("differ"), "{reason}");
         bodies_agree(&a, first, &c, same, 7).unwrap();
+    }
+
+    /// Re-check 2 of #2157: a loose rim lends its tolerance only along
+    /// itself. Two R20 × 10 cylinders with a 4 × 4 pocket 1 deep in the
+    /// centre of their tops, the top rim of each stating a tolerance of
+    /// 0.01 and one pocket moved 0.0078125 along `x` (the same volume),
+    /// disagree. The rim's box holds the whole pocket, but no point of the
+    /// pocket comes within reach of the rim.
+    #[test]
+    fn a_loose_rim_does_not_mask_a_moved_pocket() {
+        let body = |topo: &mut Topology, shift: f64| {
+            let cylinder = make_cylinder(topo, 20.0, 10.0).unwrap();
+            let tool = make_box(topo, 4.0, 4.0, 2.0).unwrap();
+            transform_solid(topo, tool, &Mat4::translation(shift - 2.0, -2.0, 9.0)).unwrap();
+            let solid = boolean(topo, BooleanOp::Cut, cylinder, tool).unwrap();
+            let rim = solid_edges(topo, solid)
+                .unwrap()
+                .into_iter()
+                .filter(|&edge| {
+                    let data = topo.edge(edge).unwrap();
+                    matches!(data.curve(), remus_topology::edge::EdgeCurve::Circle(circle)
+                        if (circle.center().z() - 10.0).abs() < 1e-12)
+                })
+                .collect::<Vec<_>>();
+            assert!(!rim.is_empty(), "the top rim");
+            for edge in rim {
+                topo.edge_mut(edge)
+                    .unwrap()
+                    .set_tolerance(Some(0.01))
+                    .unwrap();
+            }
+            solid
+        };
+        let (mut a, mut b, mut c) = (Topology::new(), Topology::new(), Topology::new());
+        let (first, moved, same) = (
+            body(&mut a, 0.0),
+            body(&mut b, 0.007_812_5),
+            body(&mut c, 0.0),
+        );
+        let reason = bodies_agree(&a, first, &b, moved, 7).unwrap_err().0;
+        assert!(reason.contains("differ"), "{reason}");
+        let reason = bodies_agree(&b, moved, &a, first, 7).unwrap_err().0;
+        assert!(reason.contains("differ"), "{reason}");
+        bodies_agree(&a, first, &c, same, 7).unwrap();
+        // The layouts alone disagree too: the pocket's rim is not on the
+        // other's edges.
+        let agreement = Agreement::new(&a, first, &b, moved).unwrap();
+        for (from_topo, from, to_topo, to) in [(&a, first, &b, moved), (&b, moved, &a, first)] {
+            let reason = layout_gap(from_topo, from, to_topo, to, &agreement, "body")
+                .unwrap_err()
+                .0;
+            assert!(reason.contains("differ"), "{reason}");
+        }
     }
 
     #[test]
