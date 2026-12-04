@@ -35,6 +35,8 @@ use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::explorer;
 use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::journal::{EntityKind, OpId};
+use remus_topology::naming::{PersistentRef, Resolution, resolve};
 use remus_topology::solid::SolidId;
 
 use PointClassification::{Inside, Outside};
@@ -383,4 +385,89 @@ fn prepared_moves_beside_a_rounded_foot_ring_match_the_unprepared_move() {
         &probes,
         "prepared journaled",
     );
+}
+
+/// An entity of `kind` recorded by operation `op` that resolves to `index`.
+fn reference_to(topo: &Topology, op: OpId, kind: EntityKind, index: usize) -> PersistentRef {
+    (0..usize::MAX)
+        .map(|at| PersistentRef::operation_output(op, kind, at))
+        .take_while(|reference| !matches!(resolve(topo, reference), Resolution::NoMatch { .. }))
+        .find(|reference| {
+            matches!(resolve(topo, reference), Resolution::Bound { entity, .. }
+                if entity.index == index)
+        })
+        .unwrap_or_else(|| panic!("operation {op:?} records {kind:?} {index}"))
+}
+
+/// Review of #2152: a journaled move through the neighbour's group keeps
+/// the edge and vertex history the move through a face's own group keeps.
+/// On seed 137, the block's vertical `(x_max, y_max)` edge, recorded by an
+/// earlier journaled move of `x_max`, is not touched by moving `x_min` in
+/// beside the rounded foot ring: references to it and to its bottom vertex
+/// still resolve to them, plain and prepared, and every result edge and
+/// vertex is an output of the move. On main the route recorded no edge or
+/// vertex claim at all.
+#[test]
+fn a_journaled_neighbour_group_move_claims_every_edge_and_vertex() {
+    let part = SEED_137;
+    let x_max = part.min[0] + part.size[0] + 0.25;
+    let y_max = part.min[1] + part.size[1];
+    let (bottom, top) = (
+        Point3::new(x_max, y_max, 0.0),
+        Point3::new(x_max, y_max, part.size[2]),
+    );
+    let edge_at = |topo: &Topology, solid: SolidId| -> (EdgeId, usize) {
+        let at = |p: Point3, q: Point3| (p - q).length() < 1e-9;
+        explorer::solid_edges(topo, solid)
+            .unwrap()
+            .into_iter()
+            .find_map(|edge| {
+                let data = topo.edge(edge).unwrap();
+                let start = topo.vertex(data.start()).unwrap().point();
+                let end = topo.vertex(data.end()).unwrap().point();
+                if at(start, bottom) && at(end, top) {
+                    Some((edge, data.start().index()))
+                } else if at(start, top) && at(end, bottom) {
+                    Some((edge, data.end().index()))
+                } else {
+                    None
+                }
+            })
+            .expect("the block's vertical (x_max, y_max) edge")
+    };
+    for prepared in [false, true] {
+        let label = if prepared { "prepared" } else { "plain" };
+        let mut topo = Topology::new();
+        let body = build(&mut topo, part, Feature::FootRound(1.5));
+        let x_max_faces = side_faces(&topo, body, 0, part.min[0] + part.size[0]);
+        let anchor = move_faces_journaled(&mut topo, body, &x_max_faces, 0.25).unwrap();
+        let (edge, vertex) = edge_at(&topo, anchor.solid);
+        let edge_ref = reference_to(&topo, anchor.op, EntityKind::Edge, edge.index());
+        let vertex_ref = reference_to(&topo, anchor.op, EntityKind::Vertex, vertex);
+
+        let faces = side_faces(&topo, anchor.solid, 0, part.min[0]);
+        let moved = if prepared {
+            PreparedFaceMove::prepare(&topo, anchor.solid, &faces)
+                .unwrap()
+                .move_faces_journaled(&mut topo, -5.25)
+        } else {
+            move_faces_journaled(&mut topo, anchor.solid, &faces, -5.25)
+        }
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+        let (after, after_vertex) = edge_at(&topo, moved.solid);
+        match resolve(&topo, &edge_ref) {
+            Resolution::Bound { entity, .. } => assert_eq!(entity.index, after.index(), "{label}"),
+            other => panic!("{label}: the reference to the untouched edge: {other:?}"),
+        }
+        match resolve(&topo, &vertex_ref) {
+            Resolution::Bound { entity, .. } => assert_eq!(entity.index, after_vertex, "{label}"),
+            other => panic!("{label}: the reference to the untouched vertex: {other:?}"),
+        }
+        for edge in explorer::solid_edges(&topo, moved.solid).unwrap() {
+            reference_to(&topo, moved.op, EntityKind::Edge, edge.index());
+        }
+        for vertex in explorer::solid_vertices(&topo, moved.solid).unwrap() {
+            reference_to(&topo, moved.op, EntityKind::Vertex, vertex.index());
+        }
+    }
 }

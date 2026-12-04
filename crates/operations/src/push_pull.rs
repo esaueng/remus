@@ -288,7 +288,55 @@ pub fn move_faces_with_evolution(
     Ok(move_faces_with_entity_evolution(topo, solid, faces, distance)?.0)
 }
 
-pub(crate) type DirectEditEvolution = (MoveFacesResult, Vec<(EntityKey, EntityKey)>);
+/// A direct edit's edge and vertex history: the identity `(source, result)`
+/// pairs it proves, and the claims of result entities that have none
+/// (generated, or unresolved with their candidates), so a route that
+/// accounts for every result entity can record each one.
+#[derive(Debug, Default)]
+pub(crate) struct BoundaryClaims {
+    pub pairs: Vec<(EntityKey, EntityKey)>,
+    pub events: Vec<(EntityKey, remus_topology::journal::EventDraft)>,
+}
+
+impl From<Vec<(EntityKey, EntityKey)>> for BoundaryClaims {
+    fn from(pairs: Vec<(EntityKey, EntityKey)>) -> Self {
+        Self {
+            pairs,
+            events: Vec::new(),
+        }
+    }
+}
+
+impl FromIterator<(EntityKey, EntityKey)> for BoundaryClaims {
+    fn from_iter<I: IntoIterator<Item = (EntityKey, EntityKey)>>(pairs: I) -> Self {
+        Vec::from_iter(pairs).into()
+    }
+}
+
+impl From<crate::resize_blend::BlendMoveEntities> for (MoveFacesResult, BoundaryClaims) {
+    fn from(moved: crate::resize_blend::BlendMoveEntities) -> Self {
+        (
+            MoveFacesResult {
+                solid: moved.solid,
+                evolution: moved.evolution,
+            },
+            BoundaryClaims {
+                pairs: moved.boundary_pairs,
+                events: moved.boundary_events,
+            },
+        )
+    }
+}
+
+impl std::ops::Deref for BoundaryClaims {
+    type Target = [(EntityKey, EntityKey)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.pairs
+    }
+}
+
+pub(crate) type DirectEditEvolution = (MoveFacesResult, BoundaryClaims);
 
 pub(crate) fn move_faces_with_entity_evolution(
     topo: &mut Topology,
@@ -341,7 +389,7 @@ pub(crate) fn move_faces_with_entity_evolution(
                 face,
                 FaceSurface::Cylinder(replacement),
             )?;
-            boundary_pairs = boundary_entity_pairs(&replaced);
+            boundary_pairs = boundary_entity_pairs(&replaced).into();
             let result_counts =
                 remus_topology::explorer::solid_entity_counts(topo, replaced.solid)?;
             if result_counts != source_counts {
@@ -367,11 +415,9 @@ pub(crate) fn move_faces_with_entity_evolution(
         } else if let Some(result) = crate::performance::timed("move_faces.blend", || {
             crate::resize_blend::move_planar_faces_with_blends(topo, solid, faces, distance)
         })? {
-            boundary_pairs = result.boundary_pairs;
-            MoveFacesResult {
-                solid: result.solid,
-                evolution: result.evolution,
-            }
+            let (result, claims) = result.into();
+            boundary_pairs = claims;
+            result
         } else {
             let swept = prepare_offset_sweep(topo, solid, faces)?;
             let (moved, split_edges) =
@@ -629,11 +675,9 @@ impl PreparedPlanarMove {
                 let moved = crate::performance::timed("move_faces.blend", || {
                     blend.move_faces(topo, solid, faces, distance)
                 })?;
-                boundary_pairs = moved.boundary_pairs;
-                MoveFacesResult {
-                    solid: moved.solid,
-                    evolution: moved.evolution,
-                }
+                let (result, claims) = moved.into();
+                boundary_pairs = claims;
+                result
             } else {
                 let (moved, split_edges) =
                     match offset_faces_checked(topo, solid, faces, distance, self.swept.as_ref()) {
@@ -1023,7 +1067,7 @@ fn move_through_neighbor_group(
     faces: &[FaceId],
     distance: f64,
     refusal: &crate::OperationsError,
-) -> Result<Option<MoveFacesResult>, crate::OperationsError> {
+) -> Result<Option<DirectEditEvolution>, crate::OperationsError> {
     let crate::OperationsError::Offset(remus_offset::OffsetError::UnsupportedMoveFace {
         face: blend,
         cause: remus_offset::UnsupportedMoveCause::UnsupportedNeighbor { .. },
@@ -1045,10 +1089,25 @@ fn move_through_neighbor_group(
     });
     // The route only ever turns this refusal into an exact result: when it
     // does not apply or refuses for any reason, the planar refusal stands.
-    Ok(routed.ok().flatten().map(|edit| MoveFacesResult {
-        solid: edit.solid,
-        evolution: edit.evolution,
-    }))
+    let Some(edit) = routed.ok().flatten() else {
+        return Ok(None);
+    };
+    // The group is rebuilt on a private arena; its edge and vertex claims
+    // are induced from the face history, as for the move through the
+    // group a moved face supports.
+    let Ok(boundary) = crate::resize_blend::group_boundary_evolution(topo, solid, &edit) else {
+        return Ok(None);
+    };
+    Ok(Some((
+        MoveFacesResult {
+            solid: edit.solid,
+            evolution: edit.evolution,
+        },
+        BoundaryClaims {
+            pairs: boundary.identity_pairs(),
+            events: boundary.non_identity_events(),
+        },
+    )))
 }
 
 /// The planar move's result after its rebuild refused with `refusal`: the
@@ -1064,11 +1123,9 @@ fn neighbor_group_or(
     refusal: crate::OperationsError,
 ) -> Result<DirectEditEvolution, crate::OperationsError> {
     if let Some(edit) = move_through_neighbor_group(topo, solid, faces, distance, &refusal)?
-        && validate_moved_solid(topo, faces, edit.solid).is_ok()
+        && validate_moved_solid(topo, faces, edit.0.solid).is_ok()
     {
-        // The group's face history is inferred from support incidence; it
-        // claims no edge or vertex correspondence.
-        return Ok((edit, Vec::new()));
+        return Ok(edit);
     }
     Err(refusal)
 }
@@ -2101,7 +2158,7 @@ pub(crate) fn resize_cylindrical_face_with_entity_evolution(
             },
         )?;
         let (result, carried) = result;
-        let pairs = boundary_entity_pairs(&result)
+        let pairs: Vec<_> = boundary_entity_pairs(&result)
             .into_iter()
             .chain(split_edge_pairs(&carried))
             .collect();
@@ -2115,7 +2172,7 @@ pub(crate) fn resize_cylindrical_face_with_entity_evolution(
                     result.face_map,
                 )?,
             },
-            pairs,
+            pairs.into(),
         ));
     }
     let axis = unit(cylinder.axis())?;
@@ -2155,6 +2212,7 @@ pub(crate) fn resize_cylindrical_face_with_entity_evolution(
             }))
             .collect();
     let pairs = pairs
+        .pairs
         .into_iter()
         .map(|(local, target)| {
             boundary_sources
@@ -2168,7 +2226,7 @@ pub(crate) fn resize_cylindrical_face_with_entity_evolution(
                 })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok((result, pairs))
+    Ok((result, pairs.into()))
 }
 
 fn remap_radius_history_sources(
@@ -2933,7 +2991,7 @@ fn resize_cylindrical_face_aligned(
             solid: result,
             evolution,
         },
-        boundary_pairs,
+        boundary_pairs.into(),
     ))
 }
 

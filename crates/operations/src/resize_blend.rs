@@ -1119,6 +1119,11 @@ pub(crate) struct BlendMoveEntities {
     pub solid: SolidId,
     pub evolution: EvolutionMap,
     pub boundary_pairs: Vec<(EntityKey, EntityKey)>,
+    /// Claims of result edges and vertices with no identity pair
+    /// (generated, or unresolved naming their candidates), from a route
+    /// that accounts for every one; empty for the routes that record
+    /// identity pairs only.
+    pub boundary_events: Vec<(EntityKey, remus_topology::journal::EventDraft)>,
 }
 
 /// One rim blend of a resized cylindrical wall, removed to its sharp rim.
@@ -1525,66 +1530,114 @@ pub(crate) fn move_planar_faces_with_blends(
             let through_group = if reaches_non_invariant_support(&translation_error.to_string()) {
                 move_through_group(topo, solid, faces, distance)
             } else {
-                None
+                Err(None)
             };
-            through_group.map_or_else(
-                || {
-                    Err(blend_move_refusal(
-                        &remove_rebuild_error,
-                        &translation_error,
-                    ))
-                },
-                |result| Ok(Some(result)),
-            )
+            match through_group {
+                Ok(result) => Ok(Some(result)),
+                Err(group_error) => Err(blend_move_refusal(
+                    &remove_rebuild_error,
+                    &translation_error,
+                    group_error.as_ref(),
+                )),
+            }
         }
     }
 }
 
 /// The third way through a blended face move, once the per-band
 /// remove/rebuild has refused and the rigid translation has refused because
-/// its blend chain reaches a support the move does not carry: the whole
+/// its blend chain, or the boundary of what it moves, reaches a face the
+/// move does not carry: the whole
 /// dependent blend group removed to sharp, the sharp face moved, and the
 /// group re-filleted ([`crate::blend_cluster::move_faces_through_group`]).
-/// `None` when the route does not apply or refuses for any reason: the
-/// earlier routes' refusal is then the answer, exactly as before this route
-/// existed, so the route only ever turns a refusal into an exact result.
+/// `Err` when the route does not apply (`None`) or refuses (its refusal):
+/// the earlier routes' refusal is then the answer, with the route's refusal
+/// added to its reason, so the route only ever turns a refusal into an
+/// exact result.
 fn move_through_group(
     topo: &mut Topology,
     solid: SolidId,
     faces: &[FaceId],
     distance: f64,
-) -> Option<BlendMoveEntities> {
+) -> Result<BlendMoveEntities, Option<OperationsError>> {
     let edit = crate::performance::timed("move_faces.blend.group", || {
         crate::blend_cluster::move_faces_through_group(topo, solid, faces, distance)
     })
-    .ok()??;
-    Some(BlendMoveEntities {
+    .map_err(Some)?
+    .ok_or(None)?;
+    // The route rebuilds the group on a private arena, so it has no edge or
+    // vertex history of its own. Each result edge and vertex is matched to
+    // the source entity with the same incidence through the face history,
+    // as the journaled cylinder resize through a group records it
+    // (`journal_ops::record_group_edit`): an edge between two faces the move
+    // kept is still that edge. Every result entity is claimed: identity
+    // pairs where the match is unique, generated or unresolved (with its
+    // candidates) where it is not.
+    let boundary = group_boundary_evolution(topo, solid, &edit).map_err(Some)?;
+    Ok(BlendMoveEntities {
         solid: edit.solid,
         evolution: edit.evolution,
-        // The group's face history is inferred from support incidence, not
-        // constructed; it claims no edge or vertex correspondence.
-        boundary_pairs: Vec::new(),
+        boundary_pairs: boundary.identity_pairs(),
+        boundary_events: boundary.non_identity_events(),
     })
 }
 
-/// The words of the translation's refusal when its blend chain reaches a
-/// support the move does not carry (a boss wall the rounds roll on): the one
-/// refusal the group route exists to answer.
+/// The edge and vertex claims of a group route's result `edit` of
+/// `source`, induced from its face history
+/// ([`crate::boundary_evolution::induce_boundary_evolution`]). `source` is
+/// left untouched by the route, so its incidence is read after it. Several
+/// source entities can share one incidence (the arcs of a boss rim split by
+/// a fuse all lie between the boss wall and the block face; their ends
+/// meet the same faces), so a result entity with that incidence is bound
+/// to the one candidate with the same geometry bit for bit, an entity the
+/// edit left untouched
+/// ([`crate::boundary_evolution::BoundaryEvolution::bind_unchanged_by_geometry`]),
+/// and stays unresolved otherwise.
+pub(crate) fn group_boundary_evolution(
+    topo: &Topology,
+    source: SolidId,
+    edit: &crate::blend_cluster::GroupEdit,
+) -> Result<crate::boundary_evolution::BoundaryEvolution, OperationsError> {
+    let incidence = crate::boundary_evolution::SourceIncidence::capture(topo, source)?;
+    let mut boundary = crate::boundary_evolution::induce_boundary_evolution(
+        topo,
+        &incidence,
+        &edit.evolution,
+        edit.solid,
+    )?;
+    boundary.bind_unchanged_by_geometry(topo)?;
+    Ok(boundary)
+}
+
+/// The words of the translation's refusal when what it would carry reaches
+/// a face the move does not carry: the refusals the group route exists to
+/// answer.
 const NON_INVARIANT_SUPPORT: &str = "reaches non-invariant";
 
-/// Whether a translation refusal is [`NON_INVARIANT_SUPPORT`]. Every other
-/// refusal (a collision, a sweep reaching another face, a rim mixing a
-/// chamfer and a draft) is the move's answer as it stands.
+/// Whether a translation refusal is [`NON_INVARIANT_SUPPORT`]: its blend
+/// chain reaches a support it cannot carry (a boss wall the rounds roll
+/// on), or an edge whose end it moves bounds such a face (a boss wall
+/// standing on the moved face beside a round that does not touch it, or a
+/// round that runs round the block's top into faces the move only slides).
+/// Either way the face can only be re-solved around the move, which is
+/// what the group route does. Every other refusal (a collision, a sweep
+/// reaching another face, a rim mixing a chamfer and a draft) is the move's
+/// answer as it stands.
 fn reaches_non_invariant_support(refusal: &str) -> bool {
-    refusal.contains(NON_INVARIANT_SUPPORT) && refusal.contains("support face")
+    refusal.contains(NON_INVARIANT_SUPPORT)
+        && (refusal.contains("support face") || refusal.contains("unmoved face"))
 }
 
 fn blend_move_refusal(
     remove_rebuild: &dyn std::fmt::Display,
     translation: &dyn std::fmt::Display,
+    group: Option<&OperationsError>,
 ) -> OperationsError {
+    let group = group.map_or_else(String::new, |group| {
+        format!("; blend group route failed ({group})")
+    });
     reconstruction(format!(
-        "remove/rebuild failed ({remove_rebuild}); exact prismatic blend translation failed ({translation})"
+        "remove/rebuild failed ({remove_rebuild}); exact prismatic blend translation failed ({translation}){group}"
     ))
 }
 
@@ -1676,17 +1729,15 @@ impl PreparedBlendMove {
                 let through_group = if reaches_non_invariant_support(&translation_error) {
                     move_through_group(topo, solid, faces, distance)
                 } else {
-                    None
+                    Err(None)
                 };
-                through_group.map_or_else(
-                    || {
-                        Err(blend_move_refusal(
-                            &remove_rebuild_error,
-                            &translation_error,
-                        ))
-                    },
-                    Ok,
-                )
+                through_group.map_err(|group_error| {
+                    blend_move_refusal(
+                        &remove_rebuild_error,
+                        &translation_error,
+                        group_error.as_ref(),
+                    )
+                })
             }
         }
     }
@@ -1959,6 +2010,7 @@ fn remove_rebuild_suffix(
         solid: current_solid,
         evolution,
         boundary_pairs,
+        boundary_events: Vec::new(),
     })
 }
 
@@ -3385,6 +3437,7 @@ fn execute_translation(
             copied.face_map,
         )?,
         boundary_pairs,
+        boundary_events: Vec::new(),
     })
 }
 

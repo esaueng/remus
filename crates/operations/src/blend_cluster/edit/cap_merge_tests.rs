@@ -20,7 +20,7 @@ use remus_topology::solid::SolidId;
 
 use super::caps_and_continued_face;
 use crate::boolean::{BooleanOp, boolean};
-use crate::heal::{unify_faces_with_history, unify_faces_with_history_where};
+use crate::heal::{unify_faces_with_history, unify_faces_with_history_selecting};
 use crate::primitives::make_convex_hull;
 
 const APEX: f64 = 20.0 + 5e-5;
@@ -113,8 +113,8 @@ fn the_cap_merge_merges_the_cap_and_leaves_the_pyramid() {
     assert!(top.len() >= 2, "the fused top is several coplanar faces");
     // Every top face but one read as a cap of that one.
     let caps: BTreeSet<usize> = top[1..].iter().map(|face| face.index()).collect();
-    let history = unify_faces_with_history_where(&mut topo, solid, |topo, faces| {
-        caps_and_continued_face(topo, faces, &caps)
+    let history = unify_faces_with_history_selecting(&mut topo, solid, |topo, faces| {
+        caps_and_continued_face(topo, faces, &caps, &BTreeSet::new())
     })
     .unwrap();
     assert!(history.faces_merged >= 1);
@@ -133,8 +133,8 @@ fn faces_off_the_continued_plane_are_never_caps() {
         .iter()
         .map(|face| face.index())
         .collect();
-    let history = unify_faces_with_history_where(&mut topo, solid, |topo, faces| {
-        caps_and_continued_face(topo, faces, &caps)
+    let history = unify_faces_with_history_selecting(&mut topo, solid, |topo, faces| {
+        caps_and_continued_face(topo, faces, &caps, &BTreeSet::new())
     })
     .unwrap();
     assert_eq!(history.faces_merged, 0);
@@ -150,8 +150,8 @@ fn a_group_without_a_named_cap_is_not_merged() {
     let top = faces_on(&topo, solid, 2, 5.0).len();
     assert!(top >= 2);
     let caps = BTreeSet::new();
-    let history = unify_faces_with_history_where(&mut topo, solid, |topo, faces| {
-        caps_and_continued_face(topo, faces, &caps)
+    let history = unify_faces_with_history_selecting(&mut topo, solid, |topo, faces| {
+        caps_and_continued_face(topo, faces, &caps, &BTreeSet::new())
     })
     .unwrap();
     assert_eq!(history.faces_merged, 0);
@@ -179,8 +179,8 @@ fn the_merged_face_keeps_the_continued_face_s_plane() {
         });
     }
     let caps: BTreeSet<usize> = caps.iter().map(|face| face.index()).collect();
-    let history = unify_faces_with_history_where(&mut topo, solid, |topo, faces| {
-        caps_and_continued_face(topo, faces, &caps)
+    let history = unify_faces_with_history_selecting(&mut topo, solid, |topo, faces| {
+        caps_and_continued_face(topo, faces, &caps, &BTreeSet::new())
     })
     .unwrap();
     assert!(history.faces_merged >= 1);

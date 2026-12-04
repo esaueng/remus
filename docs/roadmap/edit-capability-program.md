@@ -2137,3 +2137,268 @@ Main refuses every recipe these tests build (the generator run above).
 - **`undecided: surface` (46 cases).** The oracle's distance query cannot
   read a few points on these bodies; the boundary fallback does not
   confirm them either.
+
+## Blend radius edits and face moves through seam-round caps
+
+On main, 93 `blend_radius` gaps and 67 `move_face` gaps refused as
+`unproven` `resize-blend-failed`. A band-radius edit first tries the
+per-band reconstruction (`resize_blend`) and then the blend-group route
+(`blend_cluster::resize_band_through_group`). A planar face move through
+rounds tries the per-band remove/rebuild, then the rigid translation, and
+then the group route (`blend_cluster::move_faces_through_group`). For these
+cases every route declined, and the caller saw the per-band refusal.
+
+### Buckets
+
+The cases were bucketed by the refusal's message, then by what the group
+route did on the private copy (on main at `8e68ca19`, before #2144; the
+results below are on the later main):
+
+| Edit | Per-band refusal | Cases | Body | With the fix |
+| --- | --- | ---: | --- | --- |
+| `blend_radius` | region boundaries are not full closed loops | 71 | rounds on a boss seam that end in caps on the block top or bottom | 54 pass, 17 unchanged |
+| `blend_radius` | planar support heal failed | 18 | seam rounds beside a chamfer whose end cap faces the round's sharp edge (seeds 74, 519, 724) | unchanged |
+| `blend_radius` | unsupported torus supports | 4 | a corner where three rounds meet (seed 217) | unchanged |
+| `move_face` | prismatic sharp support neighbourhood | 36 | a block side under top-edge rounds beside a boss | 10 pass, 2 inconclusive, 24 unchanged |
+| `move_face` | region boundaries are not full closed loops | 25 | a block side carrying a boss whose seams are rounded | 11 pass, 2 limit, 12 unchanged |
+| `move_face` | planar support heal failed | 6 | seed 319 | unchanged |
+
+### Root causes
+
+- **End caps on the band route.** #2132 found that a seam round running
+  into the block top or bottom leaves its end as a small face coplanar with
+  the face it continues, and that removal then finds no sharp parent. It
+  added a retry with those caps merged, but only on the cylinder resize
+  route. The band-radius and face-move routes now take the same retry: a
+  plain copy first, then, when the group is recognized but does not remove
+  for its caps, a copy with the edited group's caps merged into the faces
+  they continue. A group answered only on the merged copy answers only when
+  it builds; otherwise the route declines and the caller keeps main's
+  refusal byte for byte. The rules for naming and merging caps are #2132's
+  (`rounds_own_cap`, `cap_on_plane` within 16 ulps, one continued plane per
+  merge group), shared through one `merged_copy`.
+- **Other rounds' caps.** When two seam rounds end on the same block face,
+  the merge group of the edited round's cap also holds the other round's
+  cap. Merging it too would leave the other band without its cap, so it
+  would no longer recognize for a later edit. The merge now takes a
+  selected subset of a planned group
+  (`heal::unify_faces_with_history_selecting`): the continued face and the
+  edited group's caps. Caps of every other recognized group are left as
+  they stand.
+- **History.** Absorbed caps are recorded deleted. The face each cap
+  continues keeps one source, so the other round and its caps are carried
+  one to one.
+- **The move route's gate.** The move route ran only when the translation
+  refused on a blend face reaching a non-invariant support face. The
+  translation also refuses with "boundary edge N reaches non-invariant
+  unmoved face M" for the same neighbourhood (a top-edge round beside a
+  boss). That message now opens the route too.
+- **Refusal detail.** When the group route is tried and fails, on the
+  plain or the merged copy, its error is appended to the composed move
+  refusal (`; blend group route failed (...)`). The kind and code are
+  unchanged.
+- **Edge and vertex history of a group move (review).** The move route
+  claimed no edge or vertex correspondence, as on main, so a journaled
+  move through a group severed references to edges and vertices it left
+  as they were. Each result edge and vertex is now matched to the source
+  entity with the same face incidence through the group's face history
+  (`boundary_evolution::induce_boundary_evolution`), as the journaled
+  cylinder resize through a group records it. Plain, journaled and
+  prepared moves share that route. Several source entities can share one
+  incidence: the four arcs of a boss's bottom rim all lie between the
+  boss wall and the block bottom, and their ends meet the same faces. A
+  result entity with such an incidence binds to the one candidate it is
+  bit for bit (a vertex at the same position; an edge with the same
+  stored carrier, end positions and trim, as stored or, when both
+  trims are explicit, exactly reversed, since an untrimmed arc read the
+  other way round is its complement; no tolerance, since an entity the
+  route leaves untouched comes back from the private copy with the same
+  bits; a non-finite value never matches, not even its own bits), only
+  when exactly one candidate matches and no other result entity binds
+  it; only a source so bound, proven to survive whole, is struck from
+  the candidates of the claims left unresolved (re-checks 2 to 4 of the
+  review: sampled and tolerance-based matches both admitted different
+  edges, and bit equality admitted NaN geometry and reversed untrimmed
+  circles). Every other
+  result entity is recorded as generated or unresolved with its
+  candidates, so each result edge and vertex is an output of the move
+  (re-check of the review). The move through a neighbour's group (#2144),
+  which recorded no edge or vertex claim either, takes the same claims.
+- **Prepared edits (review).** `PreparedGroupEdit::prepare_band` and
+  `prepare_cylinder` read the group through the same cap-merge retry, so
+  a prepared drag of a seam round or of the boss under it prepares where
+  the unprepared edit builds. Merged caps are recorded deleted on every
+  copy-out, and a merged group that does not build gives the unprepared
+  call's refusal, from a commit and a journaled commit alike. A preview
+  frame at such a value may still show a body: frames skip the measuring
+  guards, as for every prepared group.
+
+### Results
+
+Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`
+profile, on main at `42a6d75d` (with #2144, #2149 and #2151). The machine
+was shared, so main and the branch ran at the same time, 6 workers each,
+and saw the same load. The baseline is regenerated from the branch run,
+and the gate passes against it.
+
+| Verdict | Main | With the fix |
+| --- | ---: | ---: |
+| `pass` | 3,287 | 3,366 |
+| `gap` | 904 | 816 |
+| `mislabelled_limit` | 0 | 0 |
+| `limit` | 386 | 388 |
+| `wrong` | 0 | 0 |
+| `inconclusive` | 331 | 338 |
+| `skipped` | 1,092 | 1,092 |
+
+The gap rate falls from 0.198 to 0.179. No case that passes on main stops
+passing, and no run timed out or crashed. The class changes are the only
+differences between the two runs:
+
+| Class | Main | With the fix |
+| --- | ---: | ---: |
+| `gap` `blend_radius` `unproven` `resize-blend-failed` | 93 | 39 |
+| `gap` `move_face` `unproven` `resize-blend-failed` | 72 | 38 |
+| `limit` `move_face` `unproven` `resize-blend-failed` | 22 | 24 |
+| `inconclusive` `move_face` `undecided: surface` | 46 | 48 |
+| `inconclusive` `move_face` `undecided: surface,volume` | 1 | 2 |
+| `inconclusive` `move_face` `allowance_blend: differs surface within the blend band` | 0 | 2 |
+| `inconclusive` `move_face` `allowance_blend: differs surface,volume within the blend band` | 0 | 2 |
+
+54 `blend_radius` cases and 25 `move_face` cases move from `gap` to `pass`.
+Nine `move_face` gaps now build or reach a limit without passing:
+
+- **`limit` (+2, seed 272 rungs 0 and 1).** The case runs a history-mode
+  offset before the edit. On main that offset refused, so the case was a
+  gap. The offset now builds through the group route. The final move then
+  refuses where the twin shows the boss detached, so the generator scores
+  it as a limit. The refusal's kind and code are main's.
+- **`undecided` (+3, seed 193 rungs 2 to 4).** The move now builds. On
+  rungs 2 and 3 volume and census match the twin exactly, and the surface
+  gap the oracle measures equals the twin's own gap at the band edge, but
+  454 points are left unmeasured; rung 4 is the same move further, within
+  1e-4 of the twin's volume. The oracle does not decide.
+- **`allowance_blend` (+4, seed 243 rungs 1 to 4, new with #2144's sharp
+  moves).** The move of `x_min` into a boss with R3 seam rounds now builds.
+  Its seam round is an exact R3 cylinder with circular rim edges. The twin
+  rounds the same seam with a walked NURBS band on that same cylinder (every
+  sampled point at distance 3 from its axis), but bounds the block top and
+  bottom with straight chords between the band's contacts instead of its
+  arcs. Every surface point the oracle finds 1.39 away from the edited
+  body lies on those chords, so the difference is the twin's. The oracle
+  scores the differences inside the blend band as inconclusive.
+
+Main's committed baseline does not match main: 13 baseline-passing cases
+(seeds 238, 280, 745 and 773) refuse on main and on the branch alike
+(`support-surface intersection produced 1 records and 0 replacement
+edges`), and some classes away from this work drifted. The regenerated
+baseline takes main's behaviour for them; none of them changes here.
+
+Latency (edit under test, from the same pair of runs):
+
+| Cases | Main | With the fix |
+| --- | ---: | ---: |
+| passing in both (3,287), median | 28.1 ms | 28.0 ms |
+| `move_face` passing in both (1,150), median | 23.6 ms | 23.7 ms |
+| `boss_radius` passing in both (1,958), median | 65.1 ms | 60.7 ms |
+| `blend_radius` passing in both (179), mean | 79.3 ms | 84.5 ms |
+| newly passing `blend_radius` (54), median | refused | 398 ms (max 553 ms) |
+| newly passing `move_face` (25), median | refused | 143 ms (max 233 ms) |
+
+Per case, the median ratio of branch to main time for edits that pass in
+both is 0.999 for `blend_radius`, 0.998 for `move_face` and 0.996 for
+`boss_radius`. The `blend_radius` times are bimodal, with the median between
+the modes (the 45th and 55th percentiles are equal on both binaries), so
+the table gives the mean. Its rise comes from seeds 904 and 732, which ran
+about 1.5 times slower on the branch in the parallel runs. Run alone, three
+times each, they take the same time on both binaries (seed 904 rung 5: 218
+to 222 ms on each), so the spread is load. A band resize through the group
+route removes the group, rounds it again and checks the result, so it costs
+about half a second.
+
+Earlier pairs on `20b7ce54` and `8e68ca19` (before #2144) gave the same
+verdict on both binaries for every case and the same picture: 54
+`blend_radius` and 21 `move_face` gaps closed, no pass lost.
+
+### Tests
+
+`crates/operations/tests/regress_blend_group_seam_caps.rs` builds five
+generator bodies and one control:
+
+- seed 21 (a tall boss on a block corner) and seed 115 (narrow seam rounds):
+  every band resized smaller and larger through `resize_blend`, and the
+  journaled resize;
+- seed 353 (a boss level with the block top), seed 187 (top-edge rounds
+  beside a boss) and seed 998 (a rounded side carrying a lower boss): block
+  sides moved both ways through `push_pull::move_faces`, and the
+  journaled and prepared moves.
+
+Each result is checked against the part built fresh at the new radius or
+side:
+
+- strict validation and a closed manifold mesh;
+- the face census by surface type;
+- volume to 1e-9;
+- every vertex of each body on a face of the other.
+
+The band-resize history test checks that the edited round's own caps are
+deleted, that every result face has one source, and that the other round
+keeps its two caps. The refusal tests check that a radius the merged copy
+cannot round (40 on seed 21), a move the sharp body cannot make (seed 998
+by +0.75, which inverts an edge), a move past the boss (seed 114) and a
+move the merged copy cannot make (seed 353 by +14) keep their refusal and
+leave the source solid byte for byte unchanged (its serialized document:
+the per-band attempt main makes before the group route still allocates
+arena slots on the R40 refusal). The seed 998 and seed 353
+refusals name the group route's failure.
+
+The review added:
+
+- prepared band edits of seed 21 to R1 and R3, and a prepared boss resize
+  to r10: the preview frame, the commit and the journaled commit match the
+  unprepared edit (F/E/V, census, volume to 1e-9, the journaled face
+  history);
+- the prepared band commit at R40 refusing as the unprepared and the
+  journaled edits do, with and without a preview first;
+- persistent references to seed 353's untouched bottom `x_min` edge, to
+  the quarter of its boss's bottom rim on the far side of the move, and
+  to their ends, still bound after a journaled group move of the `x_max`
+  side, plain and prepared, with every result edge and vertex recorded as
+  an output of the move.
+
+Fourteen of the sixteen tests fail on main; the two that pass there are
+refusal tests.
+
+The re-check also added a test to `regress_move_face_beside_boss_round.rs`:
+a journaled move through a neighbour's group (seed 137), plain and
+prepared, keeps references to an untouched block edge and its vertex and
+records every result edge and vertex. It fails without the fix. The replay
+test's two-band resize moves from seed 258 case 0, which now builds, to
+seed 318 case 0, which still refuses.
+
+### Follow-ups
+
+- **Seam rounds still refused (17 `blend_radius` cases, seeds 318, 432 and
+  949).** On seeds 318 and 949 recognition stops: no band ends at the
+  corner. On seed 432 the second band's cap sits under a chamfer at
+  `z = 23`, and is coplanar with no face.
+- **Chamfer end caps (18 cases, seeds 74, 519 and 724).** A chamfer's own
+  end cap faces the round's sharp edge, and recognition reads it as a
+  support the sharp edge misses.
+- **Torus corners (4 cases, seed 217).** Removal of the third band fails
+  where three rounds meet.
+- **Sharp moves that change topology (about 20 `move_face` cases).** The
+  group route reaches the sharp move, and the move refuses because the
+  side crosses the boss (`support-surface intersection produced …`,
+  `lost its source trim branch`, `moved source vertex …`). These are the
+  `move_face` topology-change classes.
+- **Gated moves (seeds 114, 201, 319, 353, 366, 667, 692, 820, 950,
+  997).** The translation refuses before the group route is tried: a line
+  edge that would reverse, a swept face reaching a nonadjacent face, or a
+  blend face reaching a cylinder support.
+- **The twin's chord rim (seed 243).** A fresh R3 fillet of the boss seam
+  after the block side moves into the boss bounds the block top and bottom
+  with straight chords between the band's contacts. The face it rounds is
+  on the right cylinder; the rims are not on it.
+- **Main's baseline.** 13 baseline-passing cases refuse on main at
+  `42a6d75d`; this baseline records them as main does.

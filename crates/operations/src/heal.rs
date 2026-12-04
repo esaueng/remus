@@ -1988,6 +1988,30 @@ pub(crate) fn unify_faces_with_history_where(
     solid: SolidId,
     select: impl Fn(&Topology, &[FaceId]) -> Option<FaceId>,
 ) -> Result<FaceUnifyHistory, crate::OperationsError> {
+    unify_faces_with_history_selecting(topo, solid, |topo, faces| {
+        let keep = select(topo, faces)?;
+        Some(
+            std::iter::once(keep)
+                .chain(faces.iter().copied().filter(|&face| face != keep))
+                .collect(),
+        )
+    })
+}
+
+/// [`unify_faces_with_history_where`], merging for each planned group only
+/// the faces `select` names: the first keeps its carrier and orientation,
+/// and the rest are merged into it; the group's other faces are left as
+/// they stand. A selection of fewer than two of the group's faces, or of a
+/// face outside it, leaves the whole group as it stands.
+///
+/// # Errors
+///
+/// Returns an error if topology lookups fail.
+pub(crate) fn unify_faces_with_history_selecting(
+    topo: &mut Topology,
+    solid: SolidId,
+    select: impl Fn(&Topology, &[FaceId]) -> Option<Vec<FaceId>>,
+) -> Result<FaceUnifyHistory, crate::OperationsError> {
     // Only the revert rule reads the input verdict here, and only after a
     // merge, so the orientation probe (nearly all of a strict validation on
     // curved faces) waits for a planned merge on an input that passed
@@ -2008,9 +2032,18 @@ pub(crate) fn unify_faces_with_history_where(
     plan.merge_groups.retain_mut(|group| {
         group_faces.clear();
         group_faces.extend(group.iter().map(|&at| faces[at]));
-        let Some(keep) = select(topo, &group_faces)
-            .and_then(|keep| group.iter().position(|&at| faces[at] == keep))
-        else {
+        let Some(chosen) = select(topo, &group_faces) else {
+            return false;
+        };
+        let distinct: HashSet<FaceId> = chosen.iter().copied().collect();
+        if chosen.len() < 2
+            || distinct.len() != chosen.len()
+            || chosen.iter().any(|face| !group_faces.contains(face))
+        {
+            return false;
+        }
+        group.retain(|&at| distinct.contains(&faces[at]));
+        let Some(keep) = group.iter().position(|&at| faces[at] == chosen[0]) else {
             return false;
         };
         // The merge takes its carrier from the group's first face.

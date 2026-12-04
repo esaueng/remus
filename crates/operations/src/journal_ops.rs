@@ -1013,15 +1013,16 @@ pub(crate) fn move_faces_journaled_with_scope(
 pub(crate) fn record_face_move(
     topo: &mut Topology,
     pending: PendingOp,
-    (result, boundary_pairs): crate::push_pull::DirectEditEvolution,
+    (result, boundary): crate::push_pull::DirectEditEvolution,
 ) -> Result<JournaledSolidOp, OperationsError> {
     let _record = crate::performance::span("move_faces.journal_record");
-    let op = record_entity_evolution(
+    let op = record_entity_evolution_with_outputs(
         topo,
         pending,
         &result.evolution,
         &[result.solid],
-        &boundary_pairs,
+        &boundary.pairs,
+        &boundary.events,
     )?;
     Ok(JournaledSolidOp {
         solid: result.solid,
@@ -1042,13 +1043,15 @@ pub(crate) fn record_qualified_face_move(
     if rebuild == crate::face_move_quality::CapRebuild::No {
         return record_face_move(topo, pending, (result, pairs));
     }
+    // The cap rebuild claims every result entity the pairs leave out
+    // itself, so the pairs are all it reads.
     let outputs = crate::face_move_quality::boundary_outputs(topo, source, &result, &pairs)?;
     let op = record_entity_evolution_with_outputs(
         topo,
         pending,
         &result.evolution,
         &[result.solid],
-        &pairs,
+        &pairs.pairs,
         &outputs,
     )?;
     Ok(JournaledSolidOp {
