@@ -180,12 +180,12 @@ fn chamfer_rounding(point: Point3, extent: f64) -> f64 {
 /// The magnitude closed-form distances against the section of local
 /// carriers `a` and `b` are rounded at: the larger of their stored numbers
 /// ([`Carrier::magnitude`], at least a unit), times the section's
-/// [`sharp::conditioning`], so a section near tangency (or two planes at a
-/// shallow angle) carries the amplified rounding of its construction and
-/// [`setback_tolerance`] abstains once that is not small against the
-/// feature. `None` when the pair has no certified line or circle section.
-fn pair_extent(a: Carrier, b: Carrier) -> Option<f64> {
-    sharp::conditioning(a, b).map(|factor| a.magnitude().max(b.magnitude()).max(1.0) * factor)
+/// conditioning `factor` ([`sharp::placed`]), so a section near tangency
+/// (or two planes at a shallow angle) carries the amplified rounding of its
+/// construction and [`setback_tolerance`] abstains once that is not small
+/// against the feature.
+fn pair_extent(a: Carrier, b: Carrier, factor: f64) -> f64 {
+    a.magnitude().max(b.magnitude()).max(1.0) * factor
 }
 
 /// The origin of a local frame ([`Carrier::local`]).
@@ -1027,13 +1027,13 @@ impl<'a> Recognizer<'a> {
                 // origin and every rounding stays at the stripe's scale.
                 let reference = first_samples[first_samples.len() / 2];
                 let (a, b) = (a.local(reference), b.local(reference));
-                let Ok((section, branch)) = sharp::ranked(a, b, LOCAL) else {
+                // No section, or one whose conditioning amplifies its
+                // rounding past the budget: abstain.
+                let Ok(placed) = sharp::placed(a, b, LOCAL) else {
                     continue;
                 };
-                // No bound cheap enough to be obviously sound: abstain.
-                let Some(extent) = pair_extent(a, b) else {
-                    continue;
-                };
+                let (section, branch) = (placed.section, placed.branch);
+                let extent = pair_extent(a, b, placed.bound.factor);
                 let distance = section.distance(LOCAL);
                 if distance <= EXACT_DISTANCE {
                     continue;
@@ -1109,16 +1109,26 @@ impl<'a> Recognizer<'a> {
                     // can name.
                     return Ok(None);
                 }
-                found = Some((first, second, section, branch, distance, reference, extent));
+                found = Some((
+                    first,
+                    second,
+                    section,
+                    branch,
+                    distance,
+                    reference,
+                    extent,
+                    placed.bound.error,
+                ));
             }
         }
-        let Some((first, second, section, branch, distance, reference, extent)) = found else {
+        let Some((first, second, section, branch, distance, reference, extent, error)) = found
+        else {
             return Ok(None);
         };
         // The sharp edge lies outside the face's material side (the chamfer
         // cut it off), or, for a filling bevel along a concave circle (a
         // chamfered boss foot), inside it.
-        let Some(foot) = section.project(LOCAL) else {
+        let Ok(foot) = section.projected(LOCAL, error) else {
             return Ok(None);
         };
         let Some(normal) = effective_face_normal(self.topo, face, reference) else {
@@ -1251,9 +1261,6 @@ impl<'a> Recognizer<'a> {
         branch: sharp::Branch,
         neighbours: &[(EdgeId, FaceId)],
     ) -> Result<bool, OperationsError> {
-        let Some(extent) = pair_extent(carriers.0, carriers.1) else {
-            return Ok(false);
-        };
         for &(edge, other) in neighbours {
             if other != first && other != second {
                 continue;
@@ -1265,9 +1272,10 @@ impl<'a> Recognizer<'a> {
             ];
             for point in self.sample_edge(edge)?.into_iter().chain(ends) {
                 let point = local(point, anchor);
-                let named = sharp::ranked(carriers.0, carriers.1, point).is_ok_and(|(_, named)| {
-                    named.index == branch.index
-                        && named.margin > 2.0 * chamfer_rounding(point, extent)
+                let named = sharp::placed(carriers.0, carriers.1, point).is_ok_and(|placed| {
+                    let extent = pair_extent(carriers.0, carriers.1, placed.bound.factor);
+                    placed.branch.index == branch.index
+                        && placed.branch.margin > 2.0 * chamfer_rounding(point, extent)
                 });
                 if !named {
                     return Ok(false);
@@ -2238,7 +2246,9 @@ fn assemble(
         };
         let (first, second) = (carrier(pair[0])?, carrier(pair[1])?);
         let reference = point_in_envelope(band_reference(recognizer, &draft.faces, &facts)?, face)?;
-        let section = match draft.form {
+        // The section and the bound on its distance from the exact one,
+        // both through the conditioning gate (`sharp::condition`).
+        let (section, carried) = match draft.form {
             // A chamfer stripe's sharp edge is the section recognition
             // certified, reused as recorded. Its branch is checked once more
             // in the recorded frame at this reference, and any disagreement
@@ -2258,16 +2268,13 @@ fn assemble(
                 reference,
             )
             .map_err(|reason| no_sharp(crate::RefusalKind::Unproven, face, reason))?,
-            _ => sharp::section(first, second, reference)
+            _ => sharp::placed(first, second, reference)
+                .map(|placed| (placed.section, placed.bound.error))
                 .map_err(|reason| no_sharp(crate::RefusalKind::Unproven, face, reason))?,
         };
-        let midpoint = section.project(reference).ok_or_else(|| {
-            no_sharp(
-                crate::RefusalKind::Unproven,
-                face,
-                "the band lies on its section's axis",
-            )
-        })?;
+        let midpoint = section
+            .projected(reference, carried)
+            .map_err(|reason| no_sharp(crate::RefusalKind::Unproven, face, reason))?;
         // Ends: every neighbour that is not one of the two roots names the
         // third face(s) the sharp edge runs into.
         let mut ends: Vec<(Point3, Option<usize>, BTreeSet<FaceId>)> = Vec::new();
@@ -2298,10 +2305,11 @@ fn assemble(
             )?;
             for third in thirds {
                 let third_carrier = carrier(third)?;
-                let points = sharp::meet(section, third_carrier)
+                let (points, bound) = sharp::meet_placed(section, carried, third_carrier)
                     .map_err(|reason| no_sharp(crate::RefusalKind::Unproven, face, reason))?;
                 let Some(point) = points
-                    .into_iter()
+                    .iter()
+                    .copied()
                     .min_by(|a, b| (*a - near).length().total_cmp(&(*b - near).length()))
                 else {
                     return Err(no_sharp(
@@ -2310,6 +2318,21 @@ fn assemble(
                         format!("its sharp edge misses face {}", third.index()),
                     ));
                 };
+                // The meeting nearest the band must stay nearest whatever
+                // the rounding of the points compared.
+                let best = (point - near).length();
+                if points.iter().any(|other| {
+                    *other != point && (*other - near).length() - best <= 2.0 * bound.error
+                }) {
+                    return Err(no_sharp(
+                        crate::RefusalKind::Unproven,
+                        face,
+                        format!(
+                            "its sharp edge meets face {} at two points the rounding cannot order",
+                            third.index()
+                        ),
+                    ));
+                }
                 let point = point_in_envelope(point, face)?;
                 let mut on: BTreeSet<FaceId> = root.clone();
                 on.insert(third);
@@ -2581,25 +2604,33 @@ fn sharp_join(a: Point3, b: Point3) -> f64 {
 /// Returned unchanged when `pair` is the recorded support pair and the
 /// branch `reference` names in the recorded frame is the recorded one, by a
 /// margin above twice the rounding; otherwise the reason it is refused.
+/// With it, the bound on its distance from the exact section: the
+/// conditioned bound recognition computed it within, in the frame at
+/// `anchor`, plus the rounding of moving it back to `anchor`.
 fn certified_chamfer_section(
     first: Carrier,
     second: Carrier,
     pair: &[FaceId],
     record: (Section, [FaceId; 2], Point3, usize),
     reference: Point3,
-) -> Result<Section, String> {
+) -> Result<(Section, f64), String> {
     let (section, supports, anchor, branch) = record;
     if pair != supports {
         return Err("its supports are not the pair recognition read".into());
     }
     let (a, b) = (first.local(anchor), second.local(anchor));
-    let extent = pair_extent(a, b).ok_or("its section is not certified")?;
+    let recorded = sharp::placed(a, b, LOCAL)?;
     let point = local(reference, anchor);
-    let (_, named) = sharp::ranked(a, b, point)?;
-    if named.index != branch || named.margin <= 2.0 * chamfer_rounding(point, extent) {
+    let named = sharp::placed(a, b, point)?;
+    let extent = pair_extent(a, b, named.bound.factor);
+    if named.branch.index != branch || named.branch.margin <= 2.0 * chamfer_rounding(point, extent)
+    {
         return Err("its contact names another branch of the section".into());
     }
-    Ok(section)
+    Ok((
+        section,
+        recorded.bound.error + sharp::rounding(reference_scale(anchor)),
+    ))
 }
 
 /// A point on a band, near its sharp edge's span: the midpoint of its first

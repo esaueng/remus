@@ -65,8 +65,29 @@ fn radius_within(radius: f64) -> bool {
     radius > 0.0 && radius.is_normal() && within(radius)
 }
 
+/// Whether every vector of an analytic frame (normals, axes, `u`/`v`
+/// directions) passes [`direction_within`].
+fn frame_within(vectors: &[Vec3]) -> bool {
+    vectors.iter().all(|vector| direction_within(*vector))
+}
+
+/// Whether every weight of a rational curve or surface is positive and not
+/// subnormal, so every point of it lies in the convex hull of its control
+/// points (which the envelope bounds).
+fn weights_within<'a>(weights: impl IntoIterator<Item = &'a f64>) -> bool {
+    weights
+        .into_iter()
+        .all(|weight| *weight > 0.0 && weight.is_normal())
+}
+
+/// Reason given for a frame vector outside `[0.5, 2]`.
+const FRAME: &str = "a frame vector it stores is not of a length in [0.5, 2]";
+
 /// Why a face carrier lies outside the [`envelope`], or `None` when every
-/// number stored with it is inside.
+/// number stored with it is inside: every point, offset and radius within
+/// the envelope, and every frame vector (normal, axis, `x`/`y`/`z`
+/// direction) of a length in `[0.5, 2]` with no subnormal component, so
+/// no evaluation of the carrier leaves a few envelopes.
 pub(super) fn surface_outside(surface: &FaceSurface) -> Option<&'static str> {
     let fits = match surface {
         FaceSurface::Plane { normal, d } => {
@@ -79,58 +100,95 @@ pub(super) fn surface_outside(surface: &FaceSurface) -> Option<&'static str> {
             if !direction_within(cylinder.axis()) {
                 return Some("its cylinder axis is not of a length in [0.5, 2]");
             }
+            if !frame_within(&[cylinder.x_axis(), cylinder.y_axis()]) {
+                return Some(FRAME);
+            }
             point_within(cylinder.origin()) && radius_within(cylinder.radius())
         }
         FaceSurface::Cone(cone) => {
             if !direction_within(cone.axis()) {
                 return Some("its cone axis is not of a length in [0.5, 2]");
             }
+            if !frame_within(&[cone.x_axis(), cone.y_axis()]) {
+                return Some(FRAME);
+            }
             point_within(cone.apex())
         }
         FaceSurface::Sphere(sphere) => {
+            if !frame_within(&[sphere.x_axis(), sphere.y_axis(), sphere.z_axis()]) {
+                return Some(FRAME);
+            }
             point_within(sphere.center()) && radius_within(sphere.radius())
         }
         FaceSurface::Torus(torus) => {
             if !direction_within(torus.z_axis()) {
                 return Some("its torus axis is not of a length in [0.5, 2]");
             }
+            if !frame_within(&[torus.x_axis(), torus.y_axis()]) {
+                return Some(FRAME);
+            }
             point_within(torus.center())
                 && radius_within(torus.major_radius())
                 && radius_within(torus.minor_radius())
         }
-        FaceSurface::Nurbs(surface) => surface
-            .control_points()
-            .iter()
-            .flatten()
-            .all(|point| point_within(*point)),
+        FaceSurface::Nurbs(surface) => {
+            if !weights_within(surface.weights().iter().flatten()) {
+                return Some("a weight it stores is not positive and normal");
+            }
+            surface
+                .control_points()
+                .iter()
+                .flatten()
+                .all(|point| point_within(*point))
+        }
     };
     (!fits).then_some("it stores a number outside the placement envelope")
 }
 
-/// Why an edge curve lies outside the [`envelope`], or `None`.
+/// Why an edge curve lies outside the [`envelope`], or `None`: as
+/// [`surface_outside`], every centre, vertex and size within it and every
+/// frame vector (normal, `u`/`v` axis, parabola axis) of a length in
+/// `[0.5, 2]`, so samples of the curve stay within a few envelopes.
 pub(super) fn curve_outside(curve: &EdgeCurve) -> Option<&'static str> {
     let fits = match curve {
         EdgeCurve::Line => true,
         EdgeCurve::Circle(circle) => {
+            if !frame_within(&[circle.normal(), circle.u_axis(), circle.v_axis()]) {
+                return Some(FRAME);
+            }
             point_within(circle.center()) && radius_within(circle.radius())
         }
         EdgeCurve::Ellipse(ellipse) => {
+            if !frame_within(&[ellipse.normal(), ellipse.u_axis(), ellipse.v_axis()]) {
+                return Some(FRAME);
+            }
             point_within(ellipse.center())
                 && radius_within(ellipse.semi_major())
                 && radius_within(ellipse.semi_minor())
         }
         EdgeCurve::Hyperbola(hyperbola) => {
+            if !frame_within(&[hyperbola.normal(), hyperbola.u_axis(), hyperbola.v_axis()]) {
+                return Some(FRAME);
+            }
             point_within(hyperbola.center())
                 && radius_within(hyperbola.semi_major())
                 && radius_within(hyperbola.semi_minor())
         }
         EdgeCurve::Parabola(parabola) => {
+            if !frame_within(&[parabola.axis_dir(), parabola.u_axis()]) {
+                return Some(FRAME);
+            }
             point_within(parabola.vertex()) && radius_within(parabola.focal_length())
         }
-        EdgeCurve::NurbsCurve(curve) => curve
-            .control_points()
-            .iter()
-            .all(|point| point_within(*point)),
+        EdgeCurve::NurbsCurve(curve) => {
+            if !weights_within(curve.weights()) {
+                return Some("a weight it stores is not positive and normal");
+            }
+            curve
+                .control_points()
+                .iter()
+                .all(|point| point_within(*point))
+        }
     };
     (!fits).then_some("it stores a number outside the placement envelope")
 }
@@ -330,7 +388,7 @@ impl Carrier {
         }
     }
 
-    const fn name(self) -> &'static str {
+    pub(super) const fn name(self) -> &'static str {
         match self {
             Self::Plane { .. } => "plane",
             Self::Cylinder { .. } => "cylinder",
@@ -435,8 +493,39 @@ impl Section {
         }
     }
 
-    /// Closest point of the section to `point`.
-    pub(super) fn project(self, point: Point3) -> Option<Point3> {
+    /// The largest number the section stores: its point's or centre's
+    /// coordinates, and a circle's radius.
+    pub(super) fn scale(self) -> f64 {
+        match self {
+            Self::Line { point, .. } => largest(point),
+            Self::Circle { center, radius, .. } => largest(center).max(radius),
+        }
+    }
+
+    /// [`Section::project`] through [`condition`]: the foot of `point` on a
+    /// circle is `center + planar · radius / |planar|`, which amplifies the
+    /// rounding of `planar` by `radius / |planar|`; on a line by one.
+    pub(super) fn projected(self, point: Point3, carried: f64) -> Result<Point3, String> {
+        let factor = match self {
+            Self::Line { .. } => Some(1.0),
+            Self::Circle {
+                center,
+                axis,
+                radius,
+            } => {
+                let length = radial(point - center, axis).length();
+                (length > 0.0).then(|| radius / length)
+            }
+        };
+        let scale = self.scale().max(largest(point));
+        condition("the projection onto the sharp edge", factor, carried, scale)?;
+        self.project(point)
+            .ok_or_else(|| "the point lies on the sharp circle's axis".into())
+    }
+
+    /// Closest point of the section to `point`, ungated: callers outside
+    /// this module use [`Section::projected`].
+    fn project(self, point: Point3) -> Option<Point3> {
         match self {
             Self::Line {
                 point: base,
@@ -508,22 +597,133 @@ fn nearest(points: Vec<Point3>, reference: Point3) -> Option<(Point3, Branch)> {
     Some((points[index], Branch { index, margin }))
 }
 
-/// The exact section of two support carriers, choosing the branch nearest
-/// `reference` (a point on the band the section replaces).
+/// The rounding budget every computed section, meet and projection is held
+/// to: a sixteenth of the linear tolerance. The [`envelope`] keeps a
+/// construction of factor one within it; [`condition`] refuses any
+/// construction whose amplified rounding exceeds it.
+pub(super) fn budget() -> f64 {
+    remus_math::tolerance::Tolerance::new().linear / 16.0
+}
+
+/// Bound on the rounding of a closed form whose stored inputs reach
+/// `scale` (at least a unit): [`super::CHAMFER_ROUNDING`] units of
+/// `f64::EPSILON` of it.
+pub(super) fn rounding(scale: f64) -> f64 {
+    super::CHAMFER_ROUNDING * f64::EPSILON * scale.max(1.0)
+}
+
+/// The largest coordinate of `point`.
+fn largest(point: Point3) -> f64 {
+    point.x().abs().max(point.y().abs()).max(point.z().abs())
+}
+
+/// A computed section, meet or projection's conditioning: the factor (at
+/// least 1) by which it amplifies the rounding of what it is computed from,
+/// and the resulting bound on its distance from the exact answer.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Conditioned {
+    pub(super) factor: f64,
+    pub(super) error: f64,
+}
+
+/// The one conditioning gate. A result computed from inputs that are
+/// themselves `carried` from exact (zero for stored carriers) and whose
+/// own arithmetic rounds at `scale` lies within
+/// `factor · (carried + rounding(scale))` of the exact answer, where
+/// `factor` is the construction's amplification: `R / √(R² − r²)` for a
+/// square root of a difference of squares (a plane or sphere cutting a
+/// cylinder or sphere near tangency, a line through a quadric), `1 / sin²θ`
+/// for two planes at angle `θ`, `1 / |n·d|` for a line of direction `d`
+/// meeting a plane of normal `n`, and products of these for chained
+/// constructions. Refused (`Err`, the caller abstains or refuses typed)
+/// when the factor is unknown (no closed form to rounding) or that bound
+/// exceeds [`budget`].
+pub(super) fn condition(
+    what: &str,
+    factor: Option<f64>,
+    carried: f64,
+    scale: f64,
+) -> Result<Conditioned, String> {
+    let Some(factor) = factor.filter(|factor| factor.is_finite()) else {
+        return Err(format!(
+            "{what} has no line or circle form to rounding here"
+        ));
+    };
+    let factor = factor.max(1.0);
+    let error = factor * (carried + rounding(scale));
+    if error.is_finite() && error <= budget() {
+        Ok(Conditioned { factor, error })
+    } else {
+        Err(format!(
+            "{what} amplifies its rounding {factor:.3e} times, past a sixteenth of the tolerance"
+        ))
+    }
+}
+
+/// An exact section of two carriers as computed, with the branch its
+/// reference names and its [`Conditioned`] bound.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Placed {
+    pub(super) section: Section,
+    pub(super) branch: Branch,
+    pub(super) bound: Conditioned,
+}
+
+/// The section of two support carriers nearest `reference` (a point on the
+/// band the section replaces), through [`condition`] with the pair's
+/// [`conditioning`] at the scale of their stored numbers and `reference`.
+/// This is the only way a section is computed.
+pub(super) fn placed(first: Carrier, second: Carrier, reference: Point3) -> Result<Placed, String> {
+    let scale = first
+        .magnitude()
+        .max(second.magnitude())
+        .max(largest(reference));
+    let what = format!("the {} x {} section", first.name(), second.name());
+    let bound = condition(&what, conditioning(first, second), 0.0, scale)?;
+    let (section, branch) = ranked(first, second, reference)?;
+    Ok(Placed {
+        section,
+        branch,
+        bound,
+    })
+}
+
+/// [`placed`]'s section alone.
+#[cfg(test)]
 pub(super) fn section(
     first: Carrier,
     second: Carrier,
     reference: Point3,
 ) -> Result<Section, String> {
-    ranked(first, second, reference).map(|(section, _)| section)
+    placed(first, second, reference).map(|placed| placed.section)
 }
 
-/// [`section`] with the [`Branch`] `reference` names.
-pub(super) fn ranked(
-    first: Carrier,
-    second: Carrier,
-    reference: Point3,
-) -> Result<(Section, Branch), String> {
+/// The points where `section` (within `carried` of exact) meets a third
+/// carrier, through [`condition`] with the meeting's own factor at the
+/// scale of the section and the carrier. This is the only way a sharp
+/// vertex is computed.
+pub(super) fn meet_placed(
+    section: Section,
+    carried: f64,
+    carrier: Carrier,
+) -> Result<(Vec<Point3>, Conditioned), String> {
+    let (points, factor) = meeting(section, carrier)?;
+    let scale = section.scale().max(carrier.magnitude());
+    let what = format!("the meeting of the sharp edge with a {}", carrier.name());
+    // The third carrier's own stored numbers round at its magnitude too.
+    let carried = carried + rounding(carrier.magnitude());
+    let bound = condition(&what, factor, carried, scale)?;
+    Ok((points, bound))
+}
+
+/// [`meet_placed`] of an exact section.
+#[cfg(test)]
+pub(super) fn meet(section: Section, carrier: Carrier) -> Result<Vec<Point3>, String> {
+    meet_placed(section, 0.0, carrier).map(|(points, _)| points)
+}
+
+/// The section of two carriers with the [`Branch`] `reference` names.
+fn ranked(first: Carrier, second: Carrier, reference: Point3) -> Result<(Section, Branch), String> {
     let refuse = || {
         format!(
             "{} x {} has no line or circle section here",
@@ -737,7 +937,7 @@ pub(super) fn ranked(
 /// axis, cylinders whose axes are not parallel, a sphere off a cylinder's
 /// axis, each beyond 16 units of `f64::EPSILON` (relative). The caller
 /// abstains then, as when the bound is too large to certify a setback.
-pub(super) fn conditioning(first: Carrier, second: Carrier) -> Option<f64> {
+fn conditioning(first: Carrier, second: Carrier) -> Option<f64> {
     const EXACT: f64 = 16.0 * f64::EPSILON;
     let ratio = |big: f64, small: f64| (small > 0.0).then(|| (big / small).max(1.0));
     match (first, second) {
@@ -874,16 +1074,32 @@ fn circle_circle(c1: Point3, r1: f64, c2: Point3, r2: f64, axis: Vec3) -> Option
     Some(vec![foot + across * half, foot - across * half])
 }
 
-/// Points where a section meets a third carrier.
-pub(super) fn meet(section: Section, carrier: Carrier) -> Result<Vec<Point3>, String> {
+/// Points where a section meets a third carrier, with the meeting's
+/// conditioning factor (`None` when it has no closed form to rounding):
+/// `1 / |n·d|` for a line through a plane; `R / (s·√(R² − h²))` for a line
+/// at distance `h` from a cylinder's axis whose direction leaves the axis
+/// at sine `s`, `R / √(R² − h²)` through a sphere; a circle through a plane
+/// is the plane–plane line (`1 / sin²θ`) through the circle; a circle
+/// through a coaxial cylinder or sphere is two coplanar circles meeting
+/// (and, for a sphere, its section circle first).
+fn meeting(section: Section, carrier: Carrier) -> Result<(Vec<Point3>, Option<f64>), String> {
+    let quadric = |offset: Vec3, direction: Vec3, radius: f64, sine: f64| {
+        let along = offset.dot(direction);
+        let height = (offset - direction * along).length();
+        let half = radius.mul_add(radius, -height * height).max(0.0).sqrt();
+        (half > 0.0 && sine > 0.0).then(|| radius / (half * sine))
+    };
     match (section, carrier) {
         (Section::Line { point, direction }, Carrier::Plane { normal, d, .. }) => {
             let denominator = normal.dot(direction);
             if denominator.abs() < 1e-12 {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), None));
             }
             let travel = (d - normal.dot(position(point))) / denominator;
-            Ok(vec![point + direction * travel])
+            Ok((
+                vec![point + direction * travel],
+                Some(1.0 / denominator.abs()),
+            ))
         }
         (
             Section::Line { point, direction },
@@ -892,20 +1108,28 @@ pub(super) fn meet(section: Section, carrier: Carrier) -> Result<Vec<Point3>, St
                 axis,
                 radius,
             },
-        ) => Ok(line_quadric(
-            radial(point - origin, axis),
-            radial(direction, axis),
-            radius,
-        )
-        .into_iter()
-        .map(|travel| point + direction * travel)
-        .collect()),
-        (Section::Line { point, direction }, Carrier::Sphere { center, radius }) => {
-            Ok(line_quadric(point - center, direction, radius)
+        ) => {
+            let offset = radial(point - origin, axis);
+            let across = radial(direction, axis);
+            let sine = across.length();
+            let factor = (sine > 0.0)
+                .then(|| quadric(offset, across * (1.0 / sine), radius, sine))
+                .flatten();
+            Ok((
+                line_quadric(offset, across, radius)
+                    .into_iter()
+                    .map(|travel| point + direction * travel)
+                    .collect(),
+                factor,
+            ))
+        }
+        (Section::Line { point, direction }, Carrier::Sphere { center, radius }) => Ok((
+            line_quadric(point - center, direction, radius)
                 .into_iter()
                 .map(|travel| point + direction * travel)
-                .collect())
-        }
+                .collect(),
+            quadric(point - center, direction, radius, 1.0),
+        )),
         (
             Section::Circle {
                 center,
@@ -917,16 +1141,20 @@ pub(super) fn meet(section: Section, carrier: Carrier) -> Result<Vec<Point3>, St
             let direction = axis.cross(normal);
             let square = direction.dot(direction);
             if square < PARALLEL {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), None));
             }
             let own = axis.dot(position(center));
             let point =
                 at((normal.cross(direction) * own + direction.cross(axis) * d) * (1.0 / square));
             let direction = direction * (1.0 / square.sqrt());
-            Ok(line_quadric(point - center, direction, radius)
-                .into_iter()
-                .map(|travel| point + direction * travel)
-                .collect())
+            let factor = quadric(point - center, direction, radius, 1.0).map(|f| f / square);
+            Ok((
+                line_quadric(point - center, direction, radius)
+                    .into_iter()
+                    .map(|travel| point + direction * travel)
+                    .collect(),
+                factor,
+            ))
         }
         (
             Section::Circle {
@@ -943,14 +1171,20 @@ pub(super) fn meet(section: Section, carrier: Carrier) -> Result<Vec<Point3>, St
             if axis.cross(cylinder_axis).length() > 1e-9 {
                 return Err("circle meets an oblique cylinder".into());
             }
-            Ok(circle_circle(
-                center,
-                radius,
-                origin + axis * (center - origin).dot(axis),
-                cylinder_radius,
-                axis,
-            )
-            .unwrap_or_default())
+            let foot = origin + axis * (center - origin).dot(axis);
+            let factor = (axis.cross(cylinder_axis).length() <= 16.0 * f64::EPSILON)
+                .then(|| {
+                    circle_pair(
+                        radial(foot - center, axis).length(),
+                        radius,
+                        cylinder_radius,
+                    )
+                })
+                .flatten();
+            Ok((
+                circle_circle(center, radius, foot, cylinder_radius, axis).unwrap_or_default(),
+                factor,
+            ))
         }
         (
             Section::Circle {
@@ -966,16 +1200,16 @@ pub(super) fn meet(section: Section, carrier: Carrier) -> Result<Vec<Point3>, St
             let height = axis.dot(sphere_center - center);
             let square = sphere_radius.mul_add(sphere_radius, -height * height);
             if square <= 0.0 {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), None));
             }
-            Ok(circle_circle(
-                center,
-                radius,
-                sphere_center - axis * height,
-                square.sqrt(),
-                axis,
-            )
-            .unwrap_or_default())
+            let small = square.sqrt();
+            let foot = sphere_center - axis * height;
+            let factor = circle_pair(radial(foot - center, axis).length(), radius, small)
+                .map(|pair| pair * sphere_radius / small);
+            Ok((
+                circle_circle(center, radius, foot, small, axis).unwrap_or_default(),
+                factor,
+            ))
         }
     }
 }
@@ -1138,9 +1372,16 @@ mod tests {
         // local height 0 (to the rounding of `exact`, 1e-17).
         let error = center.z().abs();
         assert!(error > 1e-6, "the computed circle is {error} off");
+        // The gate refuses the section outright (its factor, `7e5`, times
+        // the rounding of the centre `1e5` away is past the budget); any
+        // bound it did give would have to hold.
+        let placed = placed(sphere, wall, LOCAL);
+        assert!(placed.is_err(), "{placed:?}");
         for setback in [1e-3, 1.0, 10.0] {
-            let bound = super::super::pair_extent(sphere, wall)
-                .and_then(|extent| super::super::setback_tolerance(setback, LOCAL, extent));
+            let bound = placed.as_ref().ok().and_then(|placed| {
+                let extent = super::super::pair_extent(sphere, wall, placed.bound.factor);
+                super::super::setback_tolerance(setback, LOCAL, extent)
+            });
             assert!(
                 bound.is_none_or(|tolerance| error <= tolerance),
                 "setback {setback}: certified within {bound:?}, off by {error}"
@@ -1305,5 +1546,120 @@ mod tests {
         assert!(surface_outside(&plane).is_some());
         assert!(Carrier::of(&plane).is_none());
         assert!(!point_within(anchor));
+    }
+
+    /// Re-check 6 of #2159, finding 1: a sharp line `z = 0`,
+    /// `1.9·y = 400000.123456` meeting the plane
+    /// `2e-12·x + y = 210526.38076631582`. Normalising the wall's normal
+    /// moves the line by `6.78e-12`, and dividing by `n·d = 2e-12` turns
+    /// that into a vertex units away from the exact `x = 11.163` (`14.55`
+    /// on the reviewer's path, `0` here, on e467d40 and on main); the wrong
+    /// point lies on all three planes to about `1e-11`, so no residual sees
+    /// it. The meeting amplifies rounding `5e11` times and is refused.
+    #[test]
+    fn a_shallow_third_face_meet_is_refused() {
+        let floor = Carrier::of(&FaceSurface::Plane {
+            normal: Vec3::new(0.0, 0.0, 1.0),
+            d: 0.0,
+        })
+        .unwrap();
+        let wall = Carrier::of(&FaceSurface::Plane {
+            normal: Vec3::new(0.0, 1.9, 0.0),
+            d: 400_000.123_456,
+        })
+        .unwrap();
+        let third = Carrier::of(&FaceSurface::Plane {
+            normal: Vec3::new(2e-12, 1.0, 0.0),
+            d: 210_526.380_766_315_82,
+        })
+        .unwrap();
+        let line = section(floor, wall, Point3::new(10.0, 210_526.38, 0.0)).unwrap();
+        let met = meet(line, third);
+        if let Ok(points) = &met {
+            panic!("the shallow meeting was placed at {points:?}, not x = 11.163");
+        }
+        assert!(met.is_err());
+    }
+
+    /// Re-check 6 of #2159, finding 2: the R100000.1 cylinder about `z`
+    /// cut by the plane `x = 100000.0999999`. The two lines lie at
+    /// `y = ±0.1414219653732`; the section was computed at
+    /// `±0.1414195378566`, `2.43e-6` off. The square root of a difference
+    /// of squares amplifies rounding `R / √(R² − h²)` ≈ `7.1e5` times, past
+    /// the budget, and the section is refused, for a fillet's assembly as
+    /// for a chamfer's recognition.
+    #[test]
+    fn a_near_tangent_plane_section_is_refused() {
+        let radius = 100_000.1;
+        let offset = 100_000.099_999_9;
+        let cylinder = Carrier::of(&FaceSurface::Cylinder(
+            remus_math::surfaces::CylindricalSurface::new(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                radius,
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        let plane = Carrier::of(&FaceSurface::Plane {
+            normal: Vec3::new(1.0, 0.0, 0.0),
+            d: offset,
+        })
+        .unwrap();
+        // `radius − offset` is exact (Sterbenz), so this half chord is
+        // correct to a few units of `f64::EPSILON`.
+        let exact = ((radius - offset) * (radius + offset)).sqrt();
+        for reference in [
+            Point3::new(offset, 0.14, 5.0),
+            Point3::new(offset, -0.14, 5.0),
+        ] {
+            let computed = section(plane, cylinder, reference);
+            if let Ok(Section::Line { point, .. }) = &computed {
+                panic!(
+                    "the near-tangent section was placed at y = {}, {:.3e} from ±{exact}",
+                    point.y(),
+                    (point.y().abs() - exact).abs()
+                );
+            }
+            assert!(computed.is_err());
+        }
+    }
+
+    /// Re-check 6 of #2159, finding 3: a circle stored with a `u` axis
+    /// `1e12` long, trimmed to `π/2..3π/2`. Its ends `(0, ±1, 0)` lie in the
+    /// envelope, but its samples reach `x = −1e12`. Every frame vector of
+    /// an analytic curve or surface now has the plane normal's length
+    /// gate.
+    #[test]
+    fn a_curve_frame_far_from_unit_is_not_read() {
+        let frame = |u: Vec3| {
+            EdgeCurve::Circle(
+                remus_math::curves::Circle3D::with_axes(
+                    Point3::new(0.0, 0.0, 0.0),
+                    Vec3::new(0.0, 0.0, 1.0),
+                    1.0,
+                    u,
+                    Vec3::new(0.0, 1.0, 0.0),
+                )
+                .unwrap(),
+            )
+        };
+        let far = frame(Vec3::new(1e12, 0.0, 0.0));
+        assert!(curve_outside(&far).is_some());
+        assert!(curve_outside(&frame(Vec3::new(1.0, 0.0, 0.0))).is_none());
+        assert!(curve_outside(&frame(Vec3::new(f64::MIN_POSITIVE / 4.0, 1.0, 0.0))).is_some());
+    }
+
+    /// Every factor the gate is handed: a factor-one construction at the
+    /// envelope's edge passes, and twice that rounding does not.
+    #[test]
+    fn the_gate_refuses_amplified_rounding() {
+        let edge = envelope();
+        assert!(condition("a section", Some(1.0), 0.0, edge).is_ok());
+        assert!(condition("a section", Some(2.0), 0.0, edge).is_err());
+        assert!(condition("a section", None, 0.0, 1.0).is_err());
+        assert!(condition("a section", Some(f64::INFINITY), 0.0, 1.0).is_err());
+        let carried = condition("a meet", Some(3.0), 1e-12, 10.0).unwrap();
+        assert!(carried.error >= 3.0 * 1e-12, "{}", carried.error);
     }
 }

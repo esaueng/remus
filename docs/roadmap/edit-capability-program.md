@@ -3206,6 +3206,46 @@ of main's baseline, with wrong 0 and no baseline-passing case lost. The
 class deltas are the ones above, and the baseline is regenerated from
 that run.
 
+A sixth scoped re-check found three leaks inside the envelope. Each came
+from a construction's conditioning or from a field that was never read:
+
+- **A shallow third-face meet.** A sharp line meeting a plane at
+  `n·d = 2e-12` divides the line's rounding by that number. The vertex
+  landed units from its exact place, yet still sat on all three planes
+  to about `1e-11`.
+- **Fillet sections with no conditioning.** Assembly built a fillet's
+  sharp edge without the chamfer path's conditioning factor. A plane cut
+  an R100000.1 cylinder `1e-7` inside tangency, and its lines landed
+  `2.4e-6` off.
+- **Unscreened curve frames.** A circle stored with a `u` axis `1e12`
+  long kept its ends inside the envelope while its samples reached
+  `1e12`.
+
+The fix is one gate, `sharp::condition`, for every section, meet and
+projection that recognition, assembly or removal computes:
+
+- **The factor.** Each construction states the factor by which it
+  amplifies the rounding of what it reads. That is `R / √(R² − r²)` for
+  a square root of a difference of squares, `1 / sin²θ` for two planes,
+  `1 / |n·d|` for a line meeting a plane, and the product for chained
+  constructions.
+- **The refusal.** The construction is refused when that factor times its
+  rounding, plus any error it carries in, passes a sixteenth of the
+  tolerance.
+- **No other route.** Sections are computed only through
+  `sharp::placed`, sharp vertices only through `sharp::meet_placed`, and
+  feet on a sharp circle only through `Section::projected`.
+- **Root choice.** A third face meeting a sharp edge at two points that
+  the bound cannot order is refused.
+- **Frames.** Every analytic frame vector stored with an edge curve or a
+  face carrier now has the plane normal's length gate. That covers
+  normals, axes and `u`/`v`/`x`/`y`/`z` directions. Every rational
+  weight must be positive and normal.
+
+The first two findings reproduce on main (`818e477`) at the helper level
+(#2167). With the gate, the generator gives the same verdict, reason and
+refusal for every case.
+
 ### Follow-ups
 
 - **Parts past the placement envelope (#2165, #2164).** Blend-group

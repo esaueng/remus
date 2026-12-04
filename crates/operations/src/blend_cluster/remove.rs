@@ -62,6 +62,7 @@ use remus_topology::solid::{Solid, SolidId};
 use remus_topology::vertex::{Vertex, VertexId};
 use remus_topology::wire::{OrientedEdge, Wire};
 
+use super::sharp::Section;
 use super::{BlendCluster, BlendClusterError, MemberSharp, SharpCarrier, recognize_blend_cluster};
 use crate::OperationsError;
 use crate::copy::{CopiedSolidEntities, copy_solid_between_with_entity_map};
@@ -851,7 +852,16 @@ impl<'a> Rebuild<'a> {
             if length <= tolerance_at(center) {
                 continue;
             }
-            let image = center + planar * (radius / length);
+            // The foot on the recorded circle, through the conditioning
+            // gate (`radius / length` amplifies the rounding of `planar`).
+            let Ok(image) = (Section::Circle {
+                center,
+                axis,
+                radius,
+            })
+            .projected(point, 0.0) else {
+                continue;
+            };
             // An open arc takes the point only strictly between its ends: a
             // periodic support's seam ruling standing on a band cut round
             // part of its foot (a chamfer round a boss foot).
@@ -923,7 +933,13 @@ impl<'a> Rebuild<'a> {
         if length <= tolerance_at(circle.center()) {
             return Err(ambiguous("a removed rim's contact lies on its axis"));
         }
-        Ok(circle.center() + planar * (circle.radius() / length))
+        Section::Circle {
+            center: circle.center(),
+            axis: circle.normal(),
+            radius: circle.radius(),
+        }
+        .projected(point, 0.0)
+        .map_err(ambiguous)
     }
 
     /// The new loop of retained `face` from its old loop.
