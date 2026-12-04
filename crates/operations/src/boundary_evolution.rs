@@ -155,6 +155,30 @@ impl BoundaryEvolution {
         out
     }
 
+    /// The `(source, result)` pairs of every [`BoundaryEvent::Modified`] and
+    /// [`BoundaryEvent::Merged`] claim, over arena keys: the identity
+    /// correspondence a direct edit's boundary history carries. Generated
+    /// and unresolved entities name no source and are left out.
+    #[must_use]
+    pub(crate) fn identity_pairs(&self) -> Vec<(EntityKey, EntityKey)> {
+        let mut pairs = Vec::new();
+        for (claims, key) in [
+            (&self.edges, EntityKey::edge as fn(usize) -> EntityKey),
+            (&self.vertices, EntityKey::vertex as fn(usize) -> EntityKey),
+        ] {
+            for (&subject, event) in claims {
+                match event {
+                    BoundaryEvent::Modified { from } => pairs.push((key(*from), key(subject))),
+                    BoundaryEvent::Merged { from } => {
+                        pairs.extend(from.iter().map(|&from| (key(from), key(subject))));
+                    }
+                    BoundaryEvent::Generated { .. } | BoundaryEvent::Unresolved { .. } => {}
+                }
+            }
+        }
+        pairs
+    }
+
     /// The journal events for these claims, over arena keys.
     #[must_use]
     pub fn journal_events(&self) -> Vec<(EntityKey, EventDraft)> {

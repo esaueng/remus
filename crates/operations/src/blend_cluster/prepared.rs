@@ -71,8 +71,8 @@ use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
 use super::edit::{
-    Built, SharpGroup, band_group, build_band, build_cylinder, check_band_radius, copy_out,
-    support_group,
+    Built, SharpGroup, band_group_merging, build_band, build_cylinder, check_band_radius,
+    support_group_merging,
 };
 use super::reblend::Gate;
 use super::{BlendCluster, BlendClusterError, GroupEdit, recognize_blend_cluster};
@@ -172,7 +172,8 @@ impl PreparedGroupEdit {
                 "expected_radius must be finite and positive",
             ));
         }
-        let Some((group, member)) = band_group(topo, solid, face, expected_radius, None)? else {
+        let Some((group, member)) = band_group_merging(topo, solid, face, expected_radius, None)?
+        else {
             return Err(not_prepared(
                 crate::RefusalKind::Unsupported,
                 "the face is not a band of a recognized blend group that removes to sharp",
@@ -218,7 +219,7 @@ impl PreparedGroupEdit {
             ));
         };
         let radius = cylinder.radius();
-        let Some((group, wall)) = support_group(topo, solid, face)? else {
+        let Some((group, wall)) = support_group_merging(topo, solid, face)? else {
             return Err(not_prepared(
                 crate::RefusalKind::Unsupported,
                 "the face carries no recognized blend group that removes to sharp",
@@ -288,9 +289,13 @@ impl PreparedGroupEdit {
         self.require_current(topo)?;
         self.cached_preview().take();
         if self.learned && self.group_value(topo, value) {
-            return self
-                .group_edit(topo, value, Gate::Preview)
-                .map(|edit| edit.solid);
+            match self.group_edit(topo, value, Gate::Preview) {
+                Ok(edit) => return Ok(edit.solid),
+                // A merged group that does not build is not the group
+                // route's to answer: the unprepared call's refusal is.
+                Err(_) if self.group.merged => {}
+                Err(error) => return Err(error),
+            }
         }
         self.unprepared(topo, value, Gate::Preview)
     }
@@ -333,15 +338,16 @@ impl PreparedGroupEdit {
         }
         remus_blend::governor::checkpoint()?;
         let _span = crate::performance::span("blend_group.adopt_preview");
-        let result = copy_out(
-            topo,
-            self.solid,
-            &cached.work,
-            &self.group.inputs,
-            &cached.built,
-            self.before.as_ref(),
-        )
-        .map(Some);
+        let result = self
+            .group
+            .copy_out(
+                topo,
+                self.solid,
+                &cached.work,
+                &cached.built,
+                self.before.as_ref(),
+            )
+            .map(Some);
         drop(preview);
         result
     }
@@ -379,7 +385,7 @@ impl PreparedGroupEdit {
         if let Some(edit) = self.cached_group_edit(topo, value)? {
             return Ok(Some(edit));
         }
-        self.group_edit(topo, value, Gate::Full).map(Some)
+        self.group_route(topo, value, Gate::Full)
     }
 
     /// Refuses, editing nothing, when the source changed since preparation.
@@ -436,7 +442,7 @@ impl PreparedGroupEdit {
             }
             GroupEditKind::CylinderRadius { .. } => {
                 crate::push_pull::resize_cylindrical_face_with(topo, solid, face, value, |topo| {
-                    self.group_edit(topo, value, gate).map(Some)
+                    self.group_route(topo, value, gate)
                 })
             }
         }
@@ -451,11 +457,30 @@ impl PreparedGroupEdit {
         gate: Gate,
     ) -> Result<Option<ResizeBlendResult>, OperationsError> {
         check_band_radius(value)?;
-        let edit = self.group_edit(topo, value, gate)?;
-        Ok(Some(ResizeBlendResult {
-            solid: edit.solid,
-            evolution: edit.evolution,
-        }))
+        Ok(self
+            .group_route(topo, value, gate)?
+            .map(|edit| ResizeBlendResult {
+                solid: edit.solid,
+                evolution: edit.evolution,
+            }))
+    }
+
+    /// The group route at `value` as the unprepared route answers it: a
+    /// group found only after merging its end caps answers only when it
+    /// builds (`Ok(None)` otherwise, so the caller keeps its own refusal),
+    /// as [`super::resize_band_through_group`] and
+    /// [`super::resize_cylinder_through_group`] answer.
+    fn group_route(
+        &self,
+        topo: &mut Topology,
+        value: f64,
+        gate: Gate,
+    ) -> Result<Option<GroupEdit>, OperationsError> {
+        match self.group_edit(topo, value, gate) {
+            Ok(edit) => Ok(Some(edit)),
+            Err(_) if self.group.merged => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// The group route at `value` from the preparation, copied into `topo`.
@@ -476,14 +501,9 @@ impl PreparedGroupEdit {
             (build(), None)
         };
         let (work, built) = built?;
-        let result = copy_out(
-            topo,
-            self.solid,
-            &work,
-            &self.group.inputs,
-            &built,
-            self.before.as_ref(),
-        )?;
+        let result = self
+            .group
+            .copy_out(topo, self.solid, &work, &built, self.before.as_ref())?;
         if let Some(checks) = checks {
             *self.cached_preview() = Some(CachedPreview {
                 value: value.to_bits(),

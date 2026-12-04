@@ -162,6 +162,24 @@ impl SharpGroup {
         .map(Some)
     }
 
+    /// `built` (on `work`) copied out into `topo` as the edit of `solid`
+    /// ([`copy_out`]), with the end caps the merge absorbed
+    /// ([`Self::absorbed`]) recorded deleted.
+    pub(super) fn copy_out(
+        &self,
+        topo: &mut Topology,
+        solid: SolidId,
+        work: &Topology,
+        built: &Built,
+        before: Option<&BlendCluster>,
+    ) -> Result<GroupEdit, OperationsError> {
+        let mut edit = copy_out(topo, solid, work, &self.inputs, built, before)?;
+        for &cap in &self.absorbed {
+            edit.evolution.add_deleted(cap);
+        }
+        Ok(edit)
+    }
+
     /// The image of the seed on `restoration`'s sharp body.
     fn seed_on(&self, restoration: &SharpRestoration) -> Result<FaceId, OperationsError> {
         restoration
@@ -265,40 +283,16 @@ pub(super) fn copy_in(topo: &Topology, solid: SolidId) -> Result<PrivateCopy, Op
 }
 
 /// The group the band containing `face` belongs to, removed to sharp on a
-/// private copy, with the band's member index.
+/// private copy, with the band's member index; and when the group is
+/// recognized but does not remove to sharp on the copy as it stands, once
+/// more on a copy whose end caps are merged into the faces they continue,
+/// as [`support_group_merging`] does for a support's group. A body the
+/// plain copy answers is answered as before.
 ///
 /// `Ok(None)` when `face` is not a band of a recognized group or the group
 /// cannot be removed to sharp. `new_radius`, when given, is checked after
 /// the witness and before the removal, as [`resize_band_through_group`]
 /// orders its refusals.
-pub(super) fn band_group(
-    topo: &Topology,
-    solid: SolidId,
-    face: FaceId,
-    expected_radius: f64,
-    new_radius: Option<f64>,
-) -> Result<Option<(SharpGroup, usize)>, OperationsError> {
-    let (work, copied, inputs) = copy_in(topo, solid)?;
-    let Some(&seed) = copied.face_map.get(&face.index()) else {
-        return Ok(None);
-    };
-    Ok(band_group_on(
-        work,
-        copied.solid,
-        seed,
-        inputs,
-        None,
-        expected_radius,
-        new_radius,
-    )?
-    .ok())
-}
-
-/// [`band_group`], and when the group is recognized but does not remove to
-/// sharp on the copy as it stands, once more on a copy whose end caps are
-/// merged into the faces they continue, as [`support_group_merging`] does
-/// for a support's group. A body the plain copy answers is answered as
-/// before.
 pub(super) fn band_group_merging(
     topo: &Topology,
     solid: SolidId,
@@ -433,25 +427,12 @@ pub(super) fn check_band_radius(new_radius: f64) -> Result<(), OperationsError> 
 
 /// The group the support `face` carries (a cylinder wall, or a planar face
 /// being moved), removed to sharp on a private copy, with the face's image
-/// on the sharp body.
+/// on the sharp body; and when the group is recognized but does not remove
+/// to sharp on the copy as it stands, once more on a copy whose end caps
+/// are merged into the faces they continue.
 ///
 /// `Ok(None)` when no group is recognized on `face`, `face` is itself a
-/// blend, or the group cannot be removed to sharp.
-pub(super) fn support_group(
-    topo: &Topology,
-    solid: SolidId,
-    face: FaceId,
-) -> Result<Option<(SharpGroup, FaceId)>, OperationsError> {
-    let (work, copied, inputs) = copy_in(topo, solid)?;
-    let Some(&seed) = copied.face_map.get(&face.index()) else {
-        return Ok(None);
-    };
-    Ok(support_group_on(work, copied.solid, seed, inputs, None)?.ok())
-}
-
-/// [`support_group`], and when the group is recognized but does not
-/// remove to sharp on the copy as it stands, once more on a copy whose
-/// end caps are merged into the faces they continue.
+/// blend, or the group cannot be removed to sharp on either copy.
 ///
 /// The fillet engine leaves a band's end cap as a face of its own where it
 /// meets a plane the band ends on (a boss seam round standing on the block
@@ -1170,18 +1151,13 @@ pub fn resize_band_through_group(
     let edit =
         build_band(&group, work, member, new_radius, Gate::current()).and_then(|(work, built)| {
             let before = source_cluster(topo, &group);
-            copy_out(topo, solid, &work, &group.inputs, &built, before.as_ref())
+            group.copy_out(topo, solid, &work, &built, before.as_ref())
         });
     match edit {
-        Ok(mut edit) => {
-            for &cap in &group.absorbed {
-                edit.evolution.add_deleted(cap);
-            }
-            Ok(Some(ResizeBlendResult {
-                solid: edit.solid,
-                evolution: edit.evolution,
-            }))
-        }
+        Ok(edit) => Ok(Some(ResizeBlendResult {
+            solid: edit.solid,
+            evolution: edit.evolution,
+        })),
         // A group found only on the merged copy answers only when it builds:
         // otherwise the caller keeps the refusal it has without this route.
         Err(_) if merged => Ok(None),
@@ -1218,16 +1194,11 @@ pub fn resize_cylinder_through_group(
     let edit = build_cylinder(&group, work, wall, new_radius, Gate::current()).and_then(
         |(work, built)| {
             let before = source_cluster(topo, &group);
-            copy_out(topo, solid, &work, &group.inputs, &built, before.as_ref())
+            group.copy_out(topo, solid, &work, &built, before.as_ref())
         },
     );
     match edit {
-        Ok(mut edit) => {
-            for &cap in &group.absorbed {
-                edit.evolution.add_deleted(cap);
-            }
-            Ok(Some(edit))
-        }
+        Ok(edit) => Ok(Some(edit)),
         // A group found only on the merged copy answers only when it builds:
         // otherwise the caller keeps the refusal it has without this route.
         Err(_) if merged => Ok(None),
@@ -1251,16 +1222,16 @@ pub fn resize_cylinder_through_group(
 /// Returns `Ok(None)` when the selection is not one planar face, no blend
 /// group is recognized on it as it stands (a cap lowered into its shoulder
 /// is the sampled cap join's), the group cannot be removed to its sharp
-/// parent, the group is found only after merging the copy's end caps
-/// (`support_group_merging`) and does not build, or a group move is
-/// already running on this thread (the caller keeps its own refusal).
+/// parent (on the copy as it stands, or with its end caps merged:
+/// `support_group_merging`), or a group move is already running on this
+/// thread (the caller keeps its own refusal).
 ///
 /// # Errors
 ///
 /// The exact sharp move's refusals (a face that would collapse or collide is
 /// a typed topology change), and [`BlendClusterError::ReblendFailed`] when
-/// the group does not build on the moved body. The topology is unchanged on
-/// every error.
+/// the group does not build on the moved body, on the plain or the merged
+/// copy. The topology is unchanged on every error.
 pub fn move_faces_through_group(
     topo: &mut Topology,
     solid: SolidId,
@@ -1287,26 +1258,17 @@ pub fn move_faces_through_group(
     if group.lift.is_some() {
         return Ok(None);
     }
-    let merged = group.merged;
     let work = std::mem::take(&mut group.work);
     let edit = build_move(&group, work, sharp_face, distance, Gate::current()).and_then(
         |(work, built)| {
             let before = source_cluster(topo, &group);
-            copy_out(topo, solid, &work, &group.inputs, &built, before.as_ref())
+            group.copy_out(topo, solid, &work, &built, before.as_ref())
         },
     );
-    match edit {
-        Ok(mut edit) => {
-            for &cap in &group.absorbed {
-                edit.evolution.add_deleted(cap);
-            }
-            Ok(Some(edit))
-        }
-        // A group found only on the merged copy answers only when it builds:
-        // otherwise the caller keeps the refusal it has without this route.
-        Err(_) if merged => Ok(None),
-        Err(error) => Err(error),
-    }
+    // A refusal, on the plain or the merged copy, is the caller's to report
+    // beside its own (the blend-aware move appends it to its refusal, whose
+    // kind and code stay its own); the topology is unchanged either way.
+    edit.map(Some)
 }
 
 /// Move the planar `faces` by `distance` through the blend group of the

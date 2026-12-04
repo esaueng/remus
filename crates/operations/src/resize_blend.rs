@@ -1560,13 +1560,37 @@ fn move_through_group(
     })
     .map_err(Some)?
     .ok_or(None)?;
+    // The route rebuilds the group on a private arena, so it has no edge or
+    // vertex history of its own. Each result edge and vertex is matched to
+    // the source entity with the same incidence through the face history,
+    // as the journaled cylinder resize through a group records it
+    // (`journal_ops::record_group_edit`): an edge between two faces the move
+    // kept is still that edge. Entities with no unique match name none.
+    let boundary_pairs = group_boundary_pairs(topo, solid, &edit).map_err(Some)?;
     Ok(BlendMoveEntities {
         solid: edit.solid,
         evolution: edit.evolution,
-        // The group's face history is inferred from support incidence, not
-        // constructed; it claims no edge or vertex correspondence.
-        boundary_pairs: Vec::new(),
+        boundary_pairs,
     })
+}
+
+/// The edge and vertex identity pairs of a group route's result `edit` of
+/// `source`, induced from its face history
+/// ([`crate::boundary_evolution::induce_boundary_evolution`]). `source` is
+/// left untouched by the route, so its incidence is read after it.
+fn group_boundary_pairs(
+    topo: &Topology,
+    source: SolidId,
+    edit: &crate::blend_cluster::GroupEdit,
+) -> Result<Vec<(EntityKey, EntityKey)>, OperationsError> {
+    let incidence = crate::boundary_evolution::SourceIncidence::capture(topo, source)?;
+    Ok(crate::boundary_evolution::induce_boundary_evolution(
+        topo,
+        &incidence,
+        &edit.evolution,
+        edit.solid,
+    )?
+    .identity_pairs())
 }
 
 /// The words of the translation's refusal when what it would carry reaches

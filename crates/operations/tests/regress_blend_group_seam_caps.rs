@@ -37,15 +37,20 @@ use std::collections::BTreeMap;
 use remus_io::arena_io::serialize_solid;
 use remus_math::mat::Mat4;
 use remus_math::vec::Point3;
-use remus_operations::blend_cluster::{recognize_blend_cluster, resize_band_through_group};
+use remus_operations::blend_cluster::{
+    PreparedGroupEdit, recognize_blend_cluster, resize_band_through_group,
+};
 use remus_operations::blend_ops::fillet_cascade;
 use remus_operations::compound_ops::fuse_solids;
 use remus_operations::heal::unify_faces_checked;
-use remus_operations::journal_ops::{move_faces_journaled, resize_blend_journaled};
+use remus_operations::journal_ops::{
+    commit_prepared_group_edit_journaled, move_faces_journaled, resize_blend_journaled,
+    resize_cylindrical_face_journaled,
+};
 use remus_operations::measure::solid_volume;
 use remus_operations::prepared_move::PreparedFaceMove;
 use remus_operations::primitives::{make_box, make_cylinder};
-use remus_operations::push_pull::move_faces;
+use remus_operations::push_pull::{move_faces, resize_cylindrical_face};
 use remus_operations::query::filter_filletable_edges;
 use remus_operations::resize_blend::{resize_blend, resize_blend_failure_code};
 use remus_operations::tessellate::{
@@ -57,6 +62,8 @@ use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::explorer::{solid_edges, solid_faces, solid_vertices};
 use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::journal::EntityKind;
+use remus_topology::naming::{PersistentRef, Resolution, resolve};
 use remus_topology::solid::SolidId;
 
 /// A block side.
@@ -635,6 +642,293 @@ fn a_move_the_sharp_part_refuses_keeps_its_refusal_and_the_source() {
         resize_blend_failure_code(&error),
         "resize-blend-failed",
         "{error}"
+    );
+    assert_eq!(serialize_solid(&topo, body).unwrap(), before);
+}
+
+/// Faces, edges and vertices of `solid`, its census and its volume: what a
+/// prepared edit must reproduce of the unprepared one.
+fn fingerprint(
+    topo: &Topology,
+    solid: SolidId,
+) -> ((usize, usize, usize), BTreeMap<&'static str, usize>, f64) {
+    (
+        (
+            solid_faces(topo, solid).unwrap().len(),
+            solid_edges(topo, solid).unwrap().len(),
+            solid_vertices(topo, solid).unwrap().len(),
+        ),
+        census(topo, solid),
+        solid_volume(topo, solid, 1e-3).unwrap(),
+    )
+}
+
+fn assert_same_body(a: (&Topology, SolidId), b: (&Topology, SolidId), label: &str) {
+    let (counts_a, census_a, volume_a) = fingerprint(a.0, a.1);
+    let (counts_b, census_b, volume_b) = fingerprint(b.0, b.1);
+    assert_eq!(counts_a, counts_b, "{label}: F/E/V");
+    assert_eq!(census_a, census_b, "{label}: census");
+    assert!(
+        (volume_a - volume_b).abs() <= 1e-9 * volume_b,
+        "{label}: volume {volume_a} against {volume_b}"
+    );
+}
+
+/// Review of #2152: a prepared band-radius edit of a seam round that ends
+/// in caps takes the merged-cap route as the unprepared edit does. The
+/// preview frame, the commit and the journaled commit each match
+/// `resize_blend` (F/E/V, census, volume), and the commit matches the part
+/// built at the new radius.
+#[test]
+fn a_prepared_band_resize_through_merged_caps_matches_the_unprepared_edit() {
+    for to in [1.0, 3.0] {
+        let label = format!("prepared r2 -> r{to}");
+        let mut topo = Topology::new();
+        let body = build(&mut topo, TALL_CORNER);
+        let band = bands(&topo, body, TALL_CORNER, 2.0)[0];
+        let mut direct = topo.clone();
+        let expected = resize_blend(&mut direct, body, band, 2.0, to)
+            .unwrap()
+            .solid;
+
+        let prepared = PreparedGroupEdit::prepare_band(&topo, body, band, 2.0)
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        let mut frame_topo = topo.clone();
+        let frame = prepared
+            .preview(&mut frame_topo, to)
+            .unwrap_or_else(|error| panic!("{label} preview: {error}"));
+        assert_same_body((&frame_topo, frame), (&direct, expected), &label);
+
+        let mut commit_topo = topo.clone();
+        let committed = prepared
+            .commit(&mut commit_topo, to)
+            .unwrap_or_else(|error| panic!("{label} commit: {error}"));
+        assert_same_body((&commit_topo, committed), (&direct, expected), &label);
+
+        let journaled = commit_prepared_group_edit_journaled(&mut topo, &prepared, to)
+            .unwrap_or_else(|error| panic!("{label} journaled commit: {error}"));
+        assert_same_body((&topo, journaled.solid), (&direct, expected), &label);
+        assert_eq!(
+            journaled.map.deleted.len(),
+            resize_blend(&mut direct.clone(), body, band, 2.0, to)
+                .unwrap()
+                .evolution
+                .deleted
+                .len(),
+            "{label}: the absorbed caps are recorded deleted"
+        );
+    }
+}
+
+/// A prepared band resize the merged copy cannot rebuild commits with the
+/// unprepared edit's refusal, and leaves the source byte for byte as it
+/// was. A preview frame skips the measuring guards (display-only blends),
+/// so the commit after one runs them on its cached candidate first: the
+/// refusal is the same either way, journaled or not.
+#[test]
+fn a_prepared_band_radius_that_does_not_rebuild_keeps_the_unprepared_refusal() {
+    let mut topo = Topology::new();
+    let body = build(&mut topo, TALL_CORNER);
+    let band = bands(&topo, body, TALL_CORNER, 2.0)[0];
+    let before = serialize_solid(&topo, body).unwrap();
+    let expected = resize_blend(&mut topo.clone(), body, band, 2.0, 40.0)
+        .unwrap_err()
+        .to_string();
+    let expected_journaled = resize_blend_journaled(&mut topo.clone(), body, band, 2.0, 40.0)
+        .err()
+        .expect("the journaled resize refuses")
+        .to_string();
+    for preview_first in [false, true] {
+        let prepared = PreparedGroupEdit::prepare_band(&topo, body, band, 2.0).unwrap();
+        if preview_first {
+            let _ = prepared.preview(&mut topo.clone(), 40.0);
+        }
+        let commit = prepared.commit(&mut topo, 40.0).unwrap_err();
+        assert_eq!(commit.to_string(), expected);
+        assert_eq!(serialize_solid(&topo, body).unwrap(), before);
+        let journaled =
+            commit_prepared_group_edit_journaled(&mut topo, &prepared, 40.0).unwrap_err();
+        assert_eq!(journaled.to_string(), expected_journaled);
+        assert_eq!(serialize_solid(&topo, body).unwrap(), before);
+    }
+}
+
+/// The vertical wall of the boss.
+fn boss_wall(topo: &Topology, solid: SolidId, part: Part) -> FaceId {
+    solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&face| {
+            matches!(topo.face(face).unwrap().surface(), FaceSurface::Cylinder(c)
+                if near(c.radius(), part.radius))
+        })
+        .unwrap()
+}
+
+/// The boss resize on the same body: a prepared cylinder edit also takes
+/// the merged-cap route, so its frame and commits match
+/// `resize_cylindrical_face` and its journaled variant.
+#[test]
+fn a_prepared_boss_resize_through_merged_caps_matches_the_unprepared_edit() {
+    let mut topo = Topology::new();
+    let body = build(&mut topo, TALL_CORNER);
+    let wall = boss_wall(&topo, body, TALL_CORNER);
+    let to = 10.0;
+    let mut direct = topo.clone();
+    let expected = resize_cylindrical_face(&mut direct, body, wall, to).unwrap();
+    let prepared = PreparedGroupEdit::prepare_cylinder(&topo, body, wall)
+        .unwrap_or_else(|error| panic!("prepare: {error}"));
+    let mut frame_topo = topo.clone();
+    let frame = prepared.preview(&mut frame_topo, to).unwrap();
+    assert_same_body((&frame_topo, frame), (&direct, expected), "boss preview");
+    let mut commit_topo = topo.clone();
+    let committed = prepared.commit(&mut commit_topo, to).unwrap();
+    assert_same_body(
+        (&commit_topo, committed),
+        (&direct, expected),
+        "boss commit",
+    );
+    let mut journaled_direct = topo.clone();
+    let journaled_expected =
+        resize_cylindrical_face_journaled(&mut journaled_direct, body, wall, to).unwrap();
+    let journaled = commit_prepared_group_edit_journaled(&mut topo, &prepared, to).unwrap();
+    assert_same_body(
+        (&topo, journaled.solid),
+        (&journaled_direct, journaled_expected.solid),
+        "boss journaled commit",
+    );
+    let ordered = |map: &remus_operations::evolution::EvolutionMap| {
+        let mut deleted: Vec<usize> = map.deleted.iter().copied().collect();
+        deleted.sort_unstable();
+        (
+            map.modified.clone().into_iter().collect::<BTreeMap<_, _>>(),
+            map.generated
+                .clone()
+                .into_iter()
+                .collect::<BTreeMap<_, _>>(),
+            deleted,
+            map.unresolved.clone(),
+        )
+    };
+    assert_eq!(
+        ordered(&journaled.map),
+        ordered(&journaled_expected.map),
+        "boss journaled history"
+    );
+}
+
+/// An entity of `kind` recorded by operation `op` that resolves to `index`.
+fn reference_to(
+    topo: &Topology,
+    op: remus_topology::journal::OpId,
+    kind: EntityKind,
+    index: usize,
+) -> PersistentRef {
+    (0..usize::MAX)
+        .map(|at| PersistentRef::operation_output(op, kind, at))
+        .take_while(|reference| !matches!(resolve(topo, reference), Resolution::NoMatch { .. }))
+        .find(|reference| {
+            matches!(resolve(topo, reference), Resolution::Bound { entity, .. }
+                if entity.index == index)
+        })
+        .unwrap_or_else(|| panic!("operation {op:?} records {kind:?} {index}"))
+}
+
+/// The edge of `solid` from `a` to `b` (either way round), and its vertex
+/// at `a`.
+fn edge_between(topo: &Topology, solid: SolidId, a: Point3, b: Point3) -> (EdgeId, usize) {
+    let at = |p: Point3, q: Point3| (p - q).length() < 1e-9;
+    for edge in solid_edges(topo, solid).unwrap() {
+        let data = topo.edge(edge).unwrap();
+        let (start, end) = (
+            topo.vertex(data.start()).unwrap().point(),
+            topo.vertex(data.end()).unwrap().point(),
+        );
+        if at(start, a) && at(end, b) {
+            return (edge, data.start().index());
+        }
+        if at(start, b) && at(end, a) {
+            return (edge, data.end().index());
+        }
+    }
+    panic!("no edge from {a:?} to {b:?}");
+}
+
+/// Review of #2152: a journaled move through the blend group keeps the
+/// persistent references to edges and vertices it leaves as they were.
+/// On `LEVEL`, the block's bottom `x_min` edge and its vertices are not
+/// touched by moving the `x_max` side through the seam rounds; references
+/// recorded by an earlier journaled move still resolve to them after the
+/// plain and the prepared journaled moves.
+#[test]
+fn a_journaled_group_move_keeps_references_to_untouched_edges_and_vertices() {
+    let part = LEVEL;
+    let x_min = part.min[0];
+    let (y_min, y_max) = (part.min[1], part.min[1] + part.size[1]);
+    for prepared in [false, true] {
+        let label = if prepared { "prepared" } else { "plain" };
+        let mut topo = Topology::new();
+        let body = build(&mut topo, part);
+        // Anchor: a journaled move of the `x_min` side by nothing records
+        // every edge and vertex of the body.
+        let x_min_faces = side_faces(&topo, body, part, Side::XMin);
+        let anchor = move_faces_journaled(&mut topo, body, &x_min_faces, 0.25).unwrap();
+        let (a, b) = (
+            Point3::new(x_min - 0.25, y_min, 0.0),
+            Point3::new(x_min - 0.25, y_max, 0.0),
+        );
+        let (edge, vertex) = edge_between(&topo, anchor.solid, a, b);
+        let edge_ref = reference_to(&topo, anchor.op, EntityKind::Edge, edge.index());
+        let vertex_ref = reference_to(&topo, anchor.op, EntityKind::Vertex, vertex);
+
+        let moved_part = part.moved(Side::XMin, 0.25);
+        let faces = side_faces(&topo, anchor.solid, moved_part, Side::XMax);
+        let moved = if prepared {
+            PreparedFaceMove::prepare(&topo, anchor.solid, &faces)
+                .unwrap()
+                .move_faces_journaled(&mut topo, -1.25)
+                .unwrap_or_else(|error| panic!("{label}: {error}"))
+        } else {
+            move_faces_journaled(&mut topo, anchor.solid, &faces, -1.25)
+                .unwrap_or_else(|error| panic!("{label}: {error}"))
+        };
+        assert_matches_twin(
+            &topo,
+            moved.solid,
+            moved_part.moved(Side::XMax, -1.25),
+            label,
+        );
+        let (after, after_vertex) = edge_between(&topo, moved.solid, a, b);
+        match resolve(&topo, &edge_ref) {
+            Resolution::Bound { entity, .. } => assert_eq!(entity.index, after.index(), "{label}"),
+            other => panic!("{label}: the reference to the untouched edge: {other:?}"),
+        }
+        match resolve(&topo, &vertex_ref) {
+            Resolution::Bound { entity, .. } => assert_eq!(entity.index, after_vertex, "{label}"),
+            other => panic!("{label}: the reference to the untouched vertex: {other:?}"),
+        }
+    }
+}
+
+/// Review of #2152: a move through the merged-cap group that the sharp
+/// move or the re-fillet refuses names the group route's refusal in the
+/// move's refusal, as on the plain copy, with the kind and code unchanged
+/// and the source byte for byte as it was.
+#[test]
+fn a_merged_group_route_refusal_is_named_in_the_move_refusal() {
+    let mut topo = Topology::new();
+    let body = build(&mut topo, LEVEL);
+    let faces = side_faces(&topo, body, LEVEL, Side::XMax);
+    let before = serialize_solid(&topo, body).unwrap();
+    let error = move_faces(&mut topo, body, &faces, 14.0).unwrap_err();
+    assert_eq!(
+        resize_blend_failure_code(&error),
+        "resize-blend-failed",
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("; blend group route failed ("),
+        "unexpected refusal: {error}"
     );
     assert_eq!(serialize_solid(&topo, body).unwrap(), before);
 }
