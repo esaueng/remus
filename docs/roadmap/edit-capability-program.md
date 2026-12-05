@@ -3598,6 +3598,45 @@ them case for case, and the baseline did not change:
   within its vertex's tolerance (at most sixteen linear tolerances) of the
   vertices' end, and the section must hold both arcs.
 
+A fourth re-check found three more, and an audit of the new certificate
+code for the same hole classes found three of its own. Each is fixed with
+a test that fails on `e65191a2`. The fixes shrink what is certified rather
+than add to it, and the generator run after them matched the run before
+them case for case; the baseline did not change.
+
+- **A section short of a whole turn was read as one.** The whole-turn
+  allowance in the contained-arc guard grew with the centre's coordinates.
+  On a unit circle centred `1e5` out, a section over `[1 + 2e-9, 1 + 2π]`
+  held an arc over `[0.5, 1.5]` that it misses by `2e-9`. No section is read
+  as a whole turn any more, so the seam repros of the third re-check now
+  keep their chord. The remaining slack is the angle computation's own
+  error (the centre is subtracted before `atan2`), at most `tol / 16` as a
+  length on the circle.
+- **A wire mixing p-curves and model curves was read with no bound.** Its
+  p-curve outline took a model edge's projection with the 3D chord bound
+  doubled. A line from chart `(0, 0)` to `(0.4, 1)` on a unit cylinder runs
+  `6.8e-6` off its developed chord over a thirty-second of its length,
+  which that bound did not see. Such a face is now refused. Refusing every
+  face with an edge storing no p-curve was tried too. It breaks the
+  hammer-holder letter-pocket booleans, which pass on `main`, so a wire
+  storing no p-curve is still read only by its projection.
+- **A p-curve grid could stop short of its trim.** Over `[-1e16, 1]` the
+  last sample rounded to `0`, and a spike at `t = 0.5` (knots
+  `[-1e16, -1e16, 0, 0.5, 1, 1]`) was never sampled or bounded. Each p-curve
+  is now sampled over exactly its trim, through every knot inside it, and a
+  grid that does not strictly increase is refused. The projected outline's
+  grid ends exactly at its domain too, and has no bound when rounding
+  breaks it.
+- **Audit: the ruling trim turned lengths into angles as `d / R`.** A point
+  `d` from a ruling in the model can be `2 asin(d / 2R)` round from it.
+  With a stated tolerance of `0.5` on a unit wall, a point `0.503` round
+  (`0.4977` away) was decided. The undecided band now uses the chord's angle.
+- **Audit: the contained-arc guard lifted sections far out in their
+  parameter.** A section over `[0.5 + 1e8 · 2π, 1.5 + 1e8 · 2π]` (as
+  stored) really misses the arc's last `7.8e-8`, but the lift by whole turns
+  read it as holding the arc. Sections more than two turns from zero now
+  keep the chord, and the lift's rounding is charged against the skip.
+
 ### Follow-ups
 
 - **Witness strips still refused (46 cases; seeds 31, 170, 441, 561, 594,

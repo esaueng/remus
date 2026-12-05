@@ -2352,6 +2352,11 @@ fn on_ruling_trim(
 ///   wires storing p-curves on the face, with a developed clearance over the
 ///   band plus twice their chord error, refined like the projected ones (a
 ///   wire storing none is the projection of its model curves, read above).
+///
+/// A face with a wire mixing edges that store p-curves on it and edges that
+/// do not is refused: a model curve's projection into the chart has no
+/// simple bound on its developed chord error, so it is never read as part
+/// of a p-curve outline.
 fn on_chart_trim(
     topo: &Topology,
     face_id: FaceId,
@@ -3289,6 +3294,50 @@ mod tests {
             on_chart_trim(&topo, quarter, &surface, surface.evaluate(2.0, 0.5), tol).unwrap();
         let (u, v) = surface.project_point(moved);
         assert!((u - 0.5).abs() < 1e-9 && (v - 0.5).abs() < 1e-9, "{u} {v}");
+    }
+
+    /// The re-check's mixed-wire repro through the sample check: a face on
+    /// the unit cylinder bounded by a model line from chart `(0, 0)` to
+    /// `(0.4, 1)` with tolerance `0.02` and no p-curve, an arc chord and a
+    /// ruling that store theirs. A sample well inside is refused, not
+    /// decided against a p-curve outline that reads the line's projection
+    /// with no bound; with the line storing its p-curve too it is kept.
+    #[test]
+    fn a_face_whose_wire_mixes_pcurves_and_model_curves_is_refused() {
+        use crate::chart_trim::fixtures::{cylinder, pcurve_polygon, straight};
+        let tol = Tolerance::new();
+        let surface = cylinder();
+        let corners = [(0.0, 0.0), (0.4, 1.0), (0.0, 1.0)];
+        let sample = surface.evaluate(0.1, 0.7);
+        for stored in [false, true] {
+            let (mut topo, face, edges) = pcurve_polygon(
+                &corners,
+                vec![
+                    stored.then(|| straight(corners[0], corners[1])),
+                    Some(straight(corners[1], corners[2])),
+                    Some(straight(corners[2], corners[0])),
+                ],
+            );
+            for &edge in &edges[..2] {
+                topo.edge_mut(edge)
+                    .unwrap()
+                    .set_tolerance(Some(0.02))
+                    .unwrap();
+            }
+            assert!(
+                crate::ruling_trim::RulingTrim::read(&topo, topo.face(face).unwrap(), tol)
+                    .is_none()
+            );
+            let outcome = on_chart_trim(&topo, face, &surface, sample, tol);
+            if stored {
+                assert_eq!(outcome.unwrap(), sample);
+            } else {
+                assert!(
+                    matches!(outcome, Err(AlgoError::ClassificationFailed(_))),
+                    "{outcome:?}"
+                );
+            }
+        }
     }
 
     /// A boundary ruling whose stated tolerance is `0.002001` (its p-curve

@@ -877,9 +877,18 @@ fn matching_boundary_section_exists<'s>(
 ///   end, plus rounding, and lies within the section's range too (vertices
 ///   may sit anywhere within their tolerance of the arc's ends, so a
 ///   section that reaches only the vertices, short of the domain's end,
-///   keeps the chord), unless the section runs the whole turn, which holds
-///   any arc; and the edge's ends and midpoint lie on the circle within ten
-///   linear tolerances.
+///   keeps the chord; a section is never read as a whole turn that holds
+///   any arc), its range within two turns of zero (where lifting the arcs
+///   by whole turns into it costs only rounding, which is charged against
+///   the skip); and the edge's ends and midpoint lie on the circle within
+///   ten linear tolerances.
+///
+/// The slack every angle comparison allows is the error of the angle
+/// computation itself: `project` subtracts the circle's centre from a point
+/// before `atan2`, so its error is the rounding of coordinates of the
+/// centre's and the point's magnitude, divided by the radius. As a length
+/// on the circle that is at most `tol / 16` (the guard keeps the chord
+/// otherwise), so no shortfall the slack accepts is longer than that.
 ///
 /// The target then already carries the edge's exact trace, and the chord
 /// would only add a wrong copy of it.
@@ -952,8 +961,16 @@ fn arc_within_section_on_target<'s>(
         if !(on_circle(p_start) && on_circle(p_end) && on_circle(p_mid)) {
             continue;
         }
+        // The section's range is read beside the vertices' angles, which lie
+        // within a turn of zero; a range farther out is lifted by arithmetic
+        // whose rounding (and `TAU`'s own error per turn) no slack covers.
         let (s0, s1) = section.t_range;
-        if !(s0.is_finite() && s1.is_finite() && s1 > s0 && s1 - s0 <= TAU) {
+        if !(s0.is_finite()
+            && s1.is_finite()
+            && s1 > s0
+            && s1 - s0 <= TAU
+            && s0.abs().max(s1.abs()) <= 2.0 * TAU)
+        {
             continue;
         }
         // The edge's arc as an interval of the section circle's angle, from
@@ -1000,14 +1017,17 @@ fn arc_within_section_on_target<'s>(
         {
             continue;
         }
-        // A section running the whole turn holds every arc; otherwise the
-        // union of both arcs, lifted to start within the section's range,
-        // must end within it.
-        let full_turn = s1 - s0 >= TAU - 2.0 * slack;
+        // The union of both arcs, lifted to start within the section's
+        // range, must end within it. No section is read as a whole turn: a
+        // section whose range falls short of a turn by any amount the slack
+        // could hide keeps the chord unless it holds the arc itself.
+        // `lift` bounds the rounding of lifting and adding at these
+        // magnitudes, always against the skip.
+        let lift = 8.0 * f64::EPSILON * (s0.abs().max(s1.abs()) + TAU);
         let lower = from.min(domain_from);
         let upper = (from + arc).max(domain_to);
-        let low = lower + TAU * ((s0 - slack - lower) / TAU).ceil();
-        if !full_turn && low + (upper - lower) > s1 + slack {
+        let low = lower + TAU * ((s0 - slack + lift - lower) / TAU).ceil();
+        if low + (upper - lower) + lift > s1 + slack {
             continue;
         }
         if remus_topology::explorer::face_edges(topo, other)?.contains(&eid) {
@@ -2571,11 +2591,27 @@ mod tests {
     /// `back.1` radians with tolerance `tolerance`, against one section of
     /// the target with that face on the arc's circle over `range`.
     fn guard_skips(trim: (f64, f64), back: (f64, f64), tolerance: f64, range: (f64, f64)) -> bool {
+        guard_skips_at(0.0, trim, back, tolerance, range)
+    }
+
+    /// [`guard_skips`] with the whole layout moved `x` along the x axis.
+    fn guard_skips_at(
+        x: f64,
+        trim: (f64, f64),
+        back: (f64, f64),
+        tolerance: f64,
+        range: (f64, f64),
+    ) -> bool {
         let mut topo = Topology::new();
-        let circle = plane_circle(0.0, 0.0, 1.0);
+        let circle = plane_circle(x, 0.0, 1.0);
         let target = oracle_polygon(
             &mut topo,
-            &[(0.6, -0.6), (1.1, -0.6), (1.1, -0.2), (0.6, -0.2)],
+            &[
+                (x + 0.6, -0.6),
+                (x + 1.1, -0.6),
+                (x + 1.1, -0.2),
+                (x + 0.6, -0.2),
+            ],
         );
         let point = |t: f64| {
             let p = circle.evaluate(t);
@@ -2586,7 +2622,7 @@ mod tests {
             &[
                 (point(trim.0), Some((circle.clone(), trim.0, trim.1))),
                 (point(trim.1), None),
-                ((0.0, 0.0), None),
+                ((x, 0.0), None),
             ],
         );
         let eid = remus_topology::explorer::face_edges(&topo, owner)
@@ -2646,21 +2682,60 @@ mod tests {
         assert!(!near((-0.9, 0.799_999_75)), "short of the domain");
     }
 
-    /// The re-check's seam repro, within the sixteen-tolerance cap: an R1
-    /// arc with domain `[-0.8, 0.8]` and both vertices `5e-7` back along the
-    /// circle (tolerance `6e-7`). A section running the whole turn holds it
-    /// wherever the section's parameter seam falls: between the vertices'
-    /// end and the domain's, inside the arc, between the vertices' start and
-    /// the domain's, or away from it.
+    /// The re-checks' seam repros. A section whose range falls short of a
+    /// whole turn is never read as one: a unit circle centred `1e5` from
+    /// the origin (where the angle rounding bound is about `1.4e-9`), an
+    /// owned arc over `[0.5, 1.5]` and a section over `[1 + 2e-9, 1 + 2π]`,
+    /// which leaves `[1, 1 + 2e-9]` of the arc uncovered, keeps the chord;
+    /// so does a whole-turn section with its seam inside an R1 arc at the
+    /// origin, wherever the vertices sit. A section holding the arc still
+    /// skips it at either place.
     #[test]
-    fn a_whole_turn_section_holds_any_arc() {
+    fn a_section_short_of_a_whole_turn_keeps_the_chord() {
         use std::f64::consts::TAU;
-        for seam in [0.799_999_75, 0.0, -0.800_000_2, 2.0] {
+        let far = 1e5;
+        assert!(!guard_skips_at(
+            far,
+            (0.5, 1.5),
+            (0.0, 0.0),
+            1e-7,
+            (1.0 + 2e-9, 1.0 + TAU)
+        ));
+        assert!(guard_skips_at(
+            far,
+            (0.5, 1.5),
+            (0.0, 0.0),
+            1e-7,
+            (0.4, 1.6)
+        ));
+        for seam in [0.0, 0.799_999_75, -0.800_000_2] {
             assert!(
-                guard_skips((-0.8, 0.8), (5e-7, 5e-7), 6e-7, (seam - TAU, seam)),
+                !guard_skips((-0.8, 0.8), (5e-7, 5e-7), 6e-7, (seam - TAU, seam)),
                 "a whole turn with its seam at {seam}"
             );
         }
+        assert!(guard_skips(
+            (-0.8, 0.8),
+            (5e-7, 5e-7),
+            6e-7,
+            (2.0 - TAU, 2.0)
+        ));
+    }
+
+    /// A section whose range lies `1e8` turns out: lifting the arc there
+    /// costs `TAU`'s error per turn and the rounding at `6e8`, about
+    /// `1e-7` (`s0 = 0.5 + 1e8 TAU` really starts at `0.49999992`, and
+    /// `s0 + 1` ends `7.8e-8` short of the arc's end at `1.5`), so the chord
+    /// is kept. The same section read within a turn skips it.
+    #[test]
+    fn a_section_far_out_in_its_parameter_keeps_the_chord() {
+        use std::f64::consts::TAU;
+        #[allow(clippy::suboptimal_flops)]
+        let s0 = 0.5 + TAU * 1e8;
+        let circle = plane_circle(0.0, 0.0, 1.0);
+        assert!((circle.evaluate(s0 + 1.0) - circle.evaluate(1.5)).length() > 5e-8);
+        assert!(!guard_skips((0.5, 1.5), (0.0, 0.0), 1e-7, (s0, s0 + 1.0)));
+        assert!(guard_skips((0.5, 1.5), (0.0, 0.0), 1e-7, (0.5, 1.5)));
     }
 
     /// The re-check's branch-cut repro: an R1 arc with domain `[0, 1]` whose

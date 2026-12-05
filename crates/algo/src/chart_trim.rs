@@ -213,16 +213,24 @@ pub fn chart_loop(
         let (t0, t1) = edge.strict_domain().ok()?;
         #[allow(clippy::cast_precision_loss)]
         let n = SAMPLES_PER_EDGE as f64;
+        // The grid ends exactly at `t1`; a grid rounding collapsed or
+        // truncated (ends of very different magnitude) has no bound.
         #[allow(clippy::cast_precision_loss)]
-        let parameters: Vec<f64> = (0..=SAMPLES_PER_EDGE)
+        let parameters: Vec<f64> = (0..SAMPLES_PER_EDGE)
             .map(|k| (t1 - t0).mul_add(k as f64 / n, t0))
+            .chain(std::iter::once(t1))
             .collect();
+        let monotone = parameters.windows(2).all(|w| w[0] < w[1])
+            || parameters.windows(2).all(|w| w[0] > w[1]);
         let mut samples: Vec<Point3> = parameters
             .iter()
             .map(|&t| edge.curve().evaluate_with_endpoints(t, sp, ep))
             .collect();
-        sagitta = sagitta
-            .max(polyline_error(edge.curve(), &parameters, &samples).unwrap_or(f64::INFINITY));
+        sagitta = sagitta.max(if monotone {
+            polyline_error(edge.curve(), &parameters, &samples).unwrap_or(f64::INFINITY)
+        } else {
+            f64::INFINITY
+        });
         if !oe.is_forward() {
             samples.reverse();
         }
@@ -547,13 +555,61 @@ pub fn wire_has_pcurves(
 /// Largest sample count per edge [`pcurve_outline`] refines to.
 const PCURVE_MAX_SAMPLES: usize = 4096;
 
-/// [`PcurveOutline`] of `wire_id` on cylinder face `face_id`, each edge
-/// sampled from [`PCURVE_SAMPLES`] points, doubling until its chord bound is
-/// within `error` or it reaches [`PCURVE_MAX_SAMPLES`] (keeping the bound it
-/// has). An edge with no p-curve on the face is read from its model curve
-/// projected into the chart, its chord bound doubled for the projection
-/// (valid while the curve's chords stay within a quarter radius of it). `None`
-/// when a p-curve cannot be sampled or bounded, or the wire winds a period.
+/// Sample parameters over exactly the p-curve's trim `range` (either
+/// order): its two ends, every knot of a NURBS p-curve strictly inside it,
+/// and `n` steps spread over the pieces between them. `None` unless the
+/// parameters strictly increase from one end of the range to the other
+/// (rounding can collapse or truncate a grid over a range whose ends differ
+/// greatly in magnitude), returned in the trim's own order.
+fn pcurve_parameters(
+    curve: &remus_math::curves2d::Curve2D,
+    range: (f64, f64),
+    n: usize,
+) -> Option<Vec<f64>> {
+    let (lo, hi) = (range.0.min(range.1), range.0.max(range.1));
+    if !(lo.is_finite() && hi.is_finite() && lo < hi) {
+        return None;
+    }
+    let mut breaks = vec![lo];
+    if let remus_math::curves2d::Curve2D::Nurbs(nurbs) = curve {
+        for &knot in nurbs.knots() {
+            if knot > *breaks.last()? && knot < hi {
+                breaks.push(knot);
+            }
+        }
+    }
+    breaks.push(hi);
+    let pieces = breaks.len() - 1;
+    let steps = n.div_ceil(pieces).max(1);
+    if pieces.checked_mul(steps)? > 16 * PCURVE_MAX_SAMPLES {
+        return None;
+    }
+    let mut parameters = vec![lo];
+    for piece in breaks.windows(2) {
+        let (a, b) = (piece[0], piece[1]);
+        #[allow(clippy::cast_precision_loss)]
+        for k in 1..steps {
+            parameters.push((b - a).mul_add(k as f64 / steps as f64, a));
+        }
+        parameters.push(b);
+    }
+    if !parameters.windows(2).all(|w| w[0] < w[1]) {
+        return None;
+    }
+    if range.0 > range.1 {
+        parameters.reverse();
+    }
+    Some(parameters)
+}
+
+/// [`PcurveOutline`] of `wire_id` on cylinder face `face_id`, each edge's
+/// stored p-curve sampled over exactly its trim (see [`pcurve_parameters`])
+/// from [`PCURVE_SAMPLES`] steps, doubling until its chord bound is within
+/// `error` or it reaches [`PCURVE_MAX_SAMPLES`] (keeping the bound it has).
+/// `None` when an edge of the wire stores no p-curve on the face (a model
+/// curve's projection has no simple bound on its developed chord error, so
+/// a wire mixing the two is not read), a p-curve cannot be sampled or
+/// bounded, or the wire winds a period.
 #[must_use]
 pub fn pcurve_outline(
     topo: &Topology,
@@ -564,12 +620,6 @@ pub fn pcurve_outline(
 ) -> Option<PcurveOutline> {
     let radius = surface.radius();
     let develop = |q: Point2| Point3::new(radius * q.x(), q.y(), 0.0);
-    #[allow(clippy::cast_precision_loss)]
-    let spaced = |(t0, t1): (f64, f64), n: usize| -> Vec<f64> {
-        (0..=n)
-            .map(|k| (t1 - t0).mul_add(k as f64 / n as f64, t0))
-            .collect()
-    };
     let wire = topo.wire(wire_id).ok()?;
     let mut uv: Vec<Point2> = Vec::new();
     let mut chord = 0.0_f64;
@@ -580,42 +630,20 @@ pub fn pcurve_outline(
         let sp = topo.vertex(edge.start()).ok()?.point();
         let ep = topo.vertex(edge.end()).ok()?.point();
         let (from, to) = if oe.is_forward() { (sp, ep) } else { (ep, sp) };
+        let pcurve = topo.pcurve_oriented(oe.edge(), face_id, oe.is_forward())?;
         let mut n = PCURVE_SAMPLES;
         let (mut samples, bound) = loop {
-            let (samples, bound) = if let Some(pcurve) =
-                topo.pcurve_oriented(oe.edge(), face_id, oe.is_forward())
+            let parameters =
+                pcurve_parameters(pcurve.curve(), (pcurve.t_start(), pcurve.t_end()), n)?;
+            let samples: Vec<Point2> = parameters.iter().map(|&t| pcurve.evaluate(t)).collect();
+            if samples
+                .iter()
+                .any(|q| !(q.x().is_finite() && q.y().is_finite()))
             {
-                let parameters = spaced((pcurve.t_start(), pcurve.t_end()), n);
-                let samples: Vec<Point2> = parameters.iter().map(|&t| pcurve.evaluate(t)).collect();
-                if samples
-                    .iter()
-                    .any(|q| !(q.x().is_finite() && q.y().is_finite()))
-                {
-                    return None;
-                }
-                let metric: Vec<Point3> = samples.iter().map(|&q| develop(q)).collect();
-                let bound = pcurve_chord_bound(pcurve.curve(), &parameters, &metric, radius)?;
-                (samples, bound)
-            } else {
-                let parameters = spaced(edge.strict_domain().ok()?, n);
-                let points: Vec<Point3> = parameters
-                    .iter()
-                    .map(|&t| edge.curve().evaluate_with_endpoints(t, sp, ep))
-                    .collect();
-                let bound = polyline_error(edge.curve(), &parameters, &points)?;
-                if bound.is_nan() || bound > 0.25 * radius {
-                    return None;
-                }
-                let mut samples: Vec<Point2> = Vec::with_capacity(points.len());
-                for p in points {
-                    let (u, v) = surface.project_point(p);
-                    samples.push(match samples.last() {
-                        Some(prev) => Point2::new(unwrap_near(u, prev.x()), v),
-                        None => Point2::new(u, v),
-                    });
-                }
-                (samples, 2.0 * bound)
-            };
+                return None;
+            }
+            let metric: Vec<Point3> = samples.iter().map(|&q| develop(q)).collect();
+            let bound = pcurve_chord_bound(pcurve.curve(), &parameters, &metric, radius)?;
             if bound <= error || n >= PCURVE_MAX_SAMPLES {
                 break (samples, bound);
             }
@@ -853,6 +881,52 @@ pub mod fixtures {
         let face = topo.add_face(Face::new(outer, inner, FaceSurface::Cylinder(cyl.clone())));
         (topo, face, cyl)
     }
+
+    /// A face on [`cylinder`] whose outer wire runs straight model lines
+    /// through the chart `corners`, edge `k` storing `pcurves[k]` on the face
+    /// when it is `Some`. Returns the face's edges in wire order too.
+    pub fn pcurve_polygon(
+        corners: &[(f64, f64)],
+        pcurves: Vec<Option<remus_topology::pcurve::PCurve>>,
+    ) -> (Topology, FaceId, Vec<EdgeId>) {
+        let cyl = cylinder();
+        let mut topo = Topology::new();
+        let vertices: Vec<_> = corners
+            .iter()
+            .map(|&(u, v)| topo.add_vertex(Vertex::new(cyl.evaluate(u, v), TOL)))
+            .collect();
+        let edges: Vec<_> = (0..vertices.len())
+            .map(|k| {
+                topo.add_edge(Edge::new(
+                    vertices[k],
+                    vertices[(k + 1) % vertices.len()],
+                    EdgeCurve::Line,
+                ))
+            })
+            .collect();
+        let wire = topo.add_wire(
+            Wire::new(
+                edges.iter().map(|&e| OrientedEdge::new(e, true)).collect(),
+                true,
+            )
+            .unwrap(),
+        );
+        let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Cylinder(cyl)));
+        for (&edge, pcurve) in edges.iter().zip(pcurves) {
+            if let Some(pcurve) = pcurve {
+                topo.set_pcurve(edge, face, pcurve).unwrap();
+            }
+        }
+        (topo, face, edges)
+    }
+
+    /// The straight p-curve from chart point `a` to `b`.
+    pub fn straight(a: (f64, f64), b: (f64, f64)) -> remus_topology::pcurve::PCurve {
+        use remus_math::curves2d::{Curve2D, Line2D};
+        use remus_math::vec::{Point2, Vec2};
+        let line = Line2D::new(Point2::new(a.0, a.1), Vec2::new(b.0 - a.0, b.1 - a.1)).unwrap();
+        remus_topology::pcurve::PCurve::new(Curve2D::Line(line), 0.0, (b.0 - a.0).hypot(b.1 - a.1))
+    }
 }
 
 #[cfg(test)]
@@ -1050,5 +1124,127 @@ mod tests {
         let far = cyl.evaluate(std::f64::consts::PI, 2.0);
         let corner = (2.0 * ((std::f64::consts::PI - 2.0) / 2.0).sin()).hypot(1.0);
         assert!((bayed.distance(far) - corner).abs() < 1e-12);
+    }
+
+    /// The re-check's mixed-wire repro: a wire whose edge from chart
+    /// `(0, 0)` to `(0.4, 1)` on the unit cylinder is a model line storing no
+    /// p-curve (its projection runs `6.8e-6` off its developed chord over a
+    /// `1/32` subinterval, which no line chord bound sees) beside edges that
+    /// store theirs. Its p-curve outline is not read; with that edge storing
+    /// a p-curve too it is.
+    #[test]
+    fn a_wire_mixing_pcurves_and_model_curves_has_no_pcurve_outline() {
+        use super::fixtures::{cylinder, pcurve_polygon, straight};
+        let corners = [(0.0, 0.0), (0.4, 1.0), (0.0, 1.0)];
+        let cyl = cylinder();
+        // The projection's developed deviation from its chord over the first
+        // thirty-second of the line.
+        let (a, b) = (cyl.evaluate(0.0, 0.0), cyl.evaluate(0.4, 1.0));
+        let developed = |t: f64| {
+            let (u, v) = cyl.project_point(a + (b - a) * t);
+            (u, v)
+        };
+        let (p, q) = (developed(0.0), developed(1.0 / 32.0));
+        let off = (0..=1000)
+            .map(|k| {
+                let (u, v) = developed(f64::from(k) / 32_000.0);
+                ((q.0 - p.0) * (v - p.1) - (q.1 - p.1) * (u - p.0)).abs()
+                    / (q.0 - p.0).hypot(q.1 - p.1)
+            })
+            .fold(0.0, f64::max);
+        assert!(off > 6e-6, "{off}");
+        let pcurves = |first| {
+            vec![
+                first,
+                Some(straight(corners[1], corners[2])),
+                Some(straight(corners[2], corners[0])),
+            ]
+        };
+        let (topo, face, _) = pcurve_polygon(&corners, pcurves(None));
+        let wire = topo.face(face).unwrap().outer_wire();
+        assert!(pcurve_outline(&topo, face, &cyl, wire, f64::INFINITY).is_none());
+        let (topo, face, _) =
+            pcurve_polygon(&corners, pcurves(Some(straight(corners[0], corners[1]))));
+        let wire = topo.face(face).unwrap().outer_wire();
+        assert!(pcurve_outline(&topo, face, &cyl, wire, f64::INFINITY).is_some());
+    }
+
+    /// The re-check's sampling repro: a degree-1 p-curve with knots
+    /// `[-1e16, -1e16, 0, 0.5, 1, 1]`, trimmed to `[-1e16, 1]`, running out
+    /// along `v = 0` to `(0.4, 0)` at `t = 0`, spiking `0.04` to
+    /// `(0.38, 0.04)` at `t = 0.5` and back at `t = 1`. A grid spread over the
+    /// trim ends at `0` (rounding), so the spike is never sampled or
+    /// bounded; the outline must reach it within its certified error.
+    #[test]
+    fn a_pcurve_is_read_over_its_whole_trim() {
+        use super::fixtures::{cylinder, pcurve_polygon, straight};
+        use remus_math::curves2d::{Curve2D, NurbsCurve2D};
+        let spike = (0.38, 0.04);
+        let nurbs = NurbsCurve2D::new(
+            1,
+            vec![-1e16, -1e16, 0.0, 0.5, 1.0, 1.0],
+            vec![
+                Point2::new(0.0, 0.0),
+                Point2::new(0.4, 0.0),
+                Point2::new(spike.0, spike.1),
+                Point2::new(0.4, 0.0),
+            ],
+            vec![1.0; 4],
+        )
+        .unwrap();
+        let corners = [(0.0, 0.0), (0.4, 0.0), (0.4, 1.0), (0.0, 1.0)];
+        let (topo, face, _) = pcurve_polygon(
+            &corners,
+            vec![
+                Some(remus_topology::pcurve::PCurve::new(
+                    Curve2D::Nurbs(nurbs),
+                    -1e16,
+                    1.0,
+                )),
+                Some(straight(corners[1], corners[2])),
+                Some(straight(corners[2], corners[3])),
+                Some(straight(corners[3], corners[0])),
+            ],
+        );
+        let wire = topo.face(face).unwrap().outer_wire();
+        let outline = pcurve_outline(&topo, face, &cylinder(), wire, f64::INFINITY).unwrap();
+        assert!(
+            outline.clearance(spike) <= outline.sagitta(),
+            "{} > {}",
+            outline.clearance(spike),
+            outline.sagitta()
+        );
+    }
+
+    /// The p-curve grid runs over exactly the trim, strictly increasing,
+    /// through every knot inside it, in the trim's own order; a trim rounding
+    /// would collapse gives none.
+    #[test]
+    fn pcurve_parameters_end_exactly_at_the_trim() {
+        use remus_math::curves2d::{Curve2D, Line2D, NurbsCurve2D};
+        let nurbs = Curve2D::Nurbs(
+            NurbsCurve2D::new(
+                1,
+                vec![-1e16, -1e16, 0.0, 0.5, 1.0, 1.0],
+                vec![Point2::new(0.0, 0.0); 4],
+                vec![1.0; 4],
+            )
+            .unwrap(),
+        );
+        let parameters = pcurve_parameters(&nurbs, (-1e16, 1.0), 32).unwrap();
+        assert_eq!(parameters.first().copied(), Some(-1e16));
+        assert_eq!(parameters.last().copied(), Some(1.0));
+        assert!(parameters.contains(&0.0) && parameters.contains(&0.5));
+        assert!(parameters.windows(2).all(|w| w[0] < w[1]));
+        let reversed = pcurve_parameters(&nurbs, (1.0, -1e16), 32).unwrap();
+        assert_eq!(reversed.first().copied(), Some(1.0));
+        assert_eq!(reversed.last().copied(), Some(-1e16));
+        let line = Curve2D::Line(
+            Line2D::new(Point2::new(0.0, 0.0), remus_math::vec::Vec2::new(1.0, 0.0)).unwrap(),
+        );
+        // `1e16 + 2` is one ulp past `1e16`: a grid of 32 steps between
+        // them cannot strictly increase.
+        assert!(pcurve_parameters(&line, (1e16, 1e16 + 2.0), 32).is_none());
+        assert!(pcurve_parameters(&line, (0.0, 0.0), 32).is_none());
     }
 }

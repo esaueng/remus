@@ -256,8 +256,15 @@ impl RulingTrim {
     /// in order, or `None` when `u` is within `band` plus the margin (a
     /// length on the cylinder) of a ruling edge or an arc end, or the
     /// ruling crosses the boundary an odd number of times.
+    ///
+    /// The length becomes an angle as the chord it spans: a point `d` from a
+    /// ruling in the model is up to `2 asin(d / 2R)` round from it, more
+    /// than `d / R`.
     fn crossings(&self, u: f64, band: f64) -> Option<Vec<f64>> {
-        let slack = (band + self.margin) / self.radius;
+        let slack = 2.0 * ((band + self.margin) / (2.0 * self.radius)).min(1.0).asin();
+        if slack.is_nan() {
+            return None;
+        }
         let u = wrap(u);
         if self
             .rulings
@@ -468,6 +475,50 @@ pub mod tests {
                 }
             }
         }
+    }
+
+    /// A ruling whose stated tolerance is `0.5` on an R1 wall `3` tall: a point
+    /// `0.503` round from it is `2 sin(0.2515) = 0.4977` from it in the
+    /// model, inside the tolerance, so it is not decided (an angle of
+    /// `0.5 / R` would have cleared it). A point `0.6` round is decided.
+    #[test]
+    fn a_stated_tolerance_is_read_as_the_chord_it_spans() {
+        let mut topo = Topology::new();
+        let surface =
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 1.0)
+                .unwrap();
+        let face = chart_face(
+            &mut topo,
+            &surface,
+            &[&[
+                ((1.0, 0.0), (3.0, 0.0), true),
+                ((3.0, 0.0), (3.0, 3.0), false),
+                ((1.0, 3.0), (3.0, 3.0), true),
+                ((1.0, 3.0), (1.0, 0.0), false),
+            ]],
+        );
+        let ruling = topo
+            .wire(topo.face(face).unwrap().outer_wire())
+            .unwrap()
+            .edges()
+            .iter()
+            .map(remus_topology::wire::OrientedEdge::edge)
+            .find(|&edge| {
+                let edge = topo.edge(edge).unwrap();
+                let start = topo.vertex(edge.start()).unwrap().point();
+                matches!(edge.curve(), EdgeCurve::Line)
+                    && (surface.project_point(start).0 - 1.0).abs() < 1e-9
+            })
+            .unwrap();
+        topo.edge_mut(ruling)
+            .unwrap()
+            .set_tolerance(Some(0.5))
+            .unwrap();
+        let trim = RulingTrim::read(&topo, topo.face(face).unwrap(), Tolerance::new()).unwrap();
+        let near = surface.evaluate(1.503, 1.5);
+        assert!((near - surface.evaluate(1.0, 1.5)).length() < 0.5);
+        assert_eq!(trim.contains(surface.project_point(near), 1e-6), None);
+        assert_eq!(trim.contains((1.6, 1.5), 1e-6), Some(true));
     }
 
     /// A wall `1e-5` wide (an R1 face over `u` in `[0, 1e-5]`, `v` in
