@@ -222,6 +222,16 @@ impl ChartSplit {
     pub(super) fn admitted(parts: Option<Vec<SplitSubFace>>) -> Self {
         parts.map_or(Self::Uncertified, Self::Certified)
     }
+
+    /// The outcome of a face admitted only past the established family (a
+    /// straight section, a partial-turn wall): a certified partition, or
+    /// [`Self::Unsupported`] when the certificate fails, so the face keeps
+    /// the established result it had before the family was widened. The
+    /// widening only ever adds certified partitions; it never turns an
+    /// established result into a refusal.
+    pub(super) fn widened(parts: Option<Vec<SplitSubFace>>) -> Self {
+        parts.map_or(Self::Unsupported, Self::Certified)
+    }
 }
 
 /// Smallest 3D clearance of an emitted interior point from the sub-face's

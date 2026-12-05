@@ -11,7 +11,7 @@
 //! exactly at the section endpoints lying on them, the sections are taken
 //! whole, and [`super::chart_arrangement`] certifies and traces the
 //! arrangement. A face is admitted when its wires are lines and circles and
-//! its sections supported exact curves; outside that the splitter reports
+//! its sections lines or supported exact curves; outside that the splitter reports
 //! [`ChartSplit::Unsupported`]. An admitted face whose certificate fails
 //! reports [`ChartSplit::Uncertified`]: the caller keeps its established
 //! result and counts it for the operation's gate.
@@ -105,7 +105,9 @@ pub(super) fn split_plane_face_by_chart(
     };
     let admitted = matches!(face.surface(), FaceSurface::Plane { .. })
         && !sections.is_empty()
-        && sections.iter().all(|s| exact_curve_supported(&s.curve_3d))
+        && sections
+            .iter()
+            .all(|s| matches!(s.curve_3d, EdgeCurve::Line) || exact_curve_supported(&s.curve_3d))
         && std::iter::once(face.outer_wire())
             .chain(face.inner_wires().iter().copied())
             .all(|wid| {
@@ -121,7 +123,16 @@ pub(super) fn split_plane_face_by_chart(
         return ChartSplit::Unsupported;
     }
     // Admitted: from here on a decline is a failed certificate.
-    ChartSplit::admitted(partition_admitted(topo, face_id, sections, rank, tol))
+    // A straight section widens the family (see [`ChartSplit::widened`]).
+    let parts = partition_admitted(topo, face_id, sections, rank, tol);
+    if sections
+        .iter()
+        .any(|s| matches!(s.curve_3d, EdgeCurve::Line))
+    {
+        ChartSplit::widened(parts)
+    } else {
+        ChartSplit::admitted(parts)
+    }
 }
 
 /// The certified partition of an admitted planar face, or `None`.
@@ -330,10 +341,35 @@ fn partition_admitted(
             });
         }
     }
-    // Sections, whole.
+    // Sections, whole. A straight section is the segment between its end
+    // nodes, as a boundary line piece is.
     for (s, &(a, b)) in sections.iter().zip(&section_ends) {
         if matches!(s.curve_3d, EdgeCurve::Line) {
-            decline!();
+            if a == b {
+                decline!();
+            }
+            let (ua, ub) = (nodes[a].uv, nodes[b].uv);
+            let poly: Vec<Point2> = (0..=8)
+                .map(|k| ua + (ub - ua) * (f64::from(k) / 8.0))
+                .collect();
+            edges.push(GraphEdge {
+                piece: Piece {
+                    curve: EdgeCurve::Line,
+                    t_a: 0.0,
+                    t_b: 1.0,
+                    p3_a: nodes[a].p3,
+                    p3_b: nodes[b].p3,
+                    auth_a: Authority::SectionEnd,
+                    auth_b: Authority::SectionEnd,
+                    poly,
+                    pave_block_id: s.pave_block_id,
+                    source_topo_edge: None,
+                    boundary: false,
+                },
+                node_a: a,
+                node_b: b,
+            });
+            continue;
         }
         let (t0, t1) = s.domain();
         if !(t0.is_finite() && t1.is_finite()) || (t1 - t0).abs() <= 1e-12 {

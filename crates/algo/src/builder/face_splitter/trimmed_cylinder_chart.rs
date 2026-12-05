@@ -29,7 +29,9 @@
 //! The face is *admitted* when it is a cylinder face whose outer wire closes
 //! in the chart within one period, every inner wire closes there too, every
 //! curve is one the certificate supports, and the boundary is not a plain
-//! rectangle without holes (the rectangle path owns that). Everything after
+//! rectangle round the whole turn without holes (the rectangle path owns
+//! that; a plain partial-turn rectangle, which it does not admit, is
+//! partitioned here). Everything after
 //! admission is proven by the arrangement's certificates; a face whose
 //! certificate fails is reported as [`ChartSplit::Uncertified`]. The caller
 //! keeps its established result, which had already failed its own checks,
@@ -414,8 +416,13 @@ pub(super) fn split_trimmed_cylinder_by_chart(
             || (p.y() - v_lo).abs() <= SIDE_EPS
             || (p.y() - v_hi).abs() <= SIDE_EPS
     };
-    if holes.is_empty() && outline.iter().all(on_side) {
-        // A plain chart rectangle: the rectangle path's face.
+    let periodic_u = (u_hi - u_lo - TAU).abs() <= 1e-7;
+    let plain = holes.is_empty() && outline.iter().all(on_side);
+    if plain && periodic_u {
+        // A plain chart rectangle round the whole turn: the rectangle
+        // path's face. That path admits only faces closed in some
+        // direction, so a plain partial-turn wall (a boss wall a block's
+        // sides cut along two rulings) is partitioned here.
         return ChartSplit::Unsupported;
     }
     let mut hole_uses: Vec<Vec<BoundaryUse<'_>>> = Vec::with_capacity(holes.len());
@@ -433,7 +440,7 @@ pub(super) fn split_trimmed_cylinder_by_chart(
         u_hi,
         v_lo,
         v_hi,
-        periodic_u: (u_hi - u_lo - TAU).abs() <= 1e-7,
+        periodic_u,
         periodic_v: false,
         v_angular: false,
     };
@@ -442,7 +449,7 @@ pub(super) fn split_trimmed_cylinder_by_chart(
     // that does not tile the face), so a failure from here on is a face
     // nothing certifies: it is reported to the operation's gate, which
     // refuses an exact-only result, never handed back as outside the family.
-    ChartSplit::admitted(partition(
+    let parts = partition(
         surface,
         &carrier,
         &chart,
@@ -456,7 +463,14 @@ pub(super) fn split_trimmed_cylinder_by_chart(
         reversed,
         face_id,
         tol,
-    ))
+    );
+    // A plain partial-turn wall widens the family (see
+    // [`ChartSplit::widened`]).
+    if plain {
+        ChartSplit::widened(parts)
+    } else {
+        ChartSplit::admitted(parts)
+    }
 }
 
 /// Whether some periodic image of chart point `p` lies inside `outline`.
@@ -712,7 +726,7 @@ fn partition(
 mod tests {
     //! The unit wall `v ∈ [0, 4]` with the hole `u ∈ [1, 2] × v ∈ [1, 3]`
     //! ([`crate::chart_trim::fixtures`]), split through the production entry.
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::panic)]
 
     use remus_math::context::OperationContext;
     use remus_math::curves2d::{Curve2D, Line2D};
@@ -819,6 +833,58 @@ mod tests {
         // A straight section on the bay's left generator, and one beside it.
         assert!(on(&ruling(&cyl, 1.0, (3.2, 3.8))));
         assert!(!on(&ruling(&cyl, 1.1, (3.2, 3.8))));
+    }
+
+    /// The chart split of `fixtures::partial_wall(u)` by `sections`, called
+    /// directly: a plain partial-turn wall, which only this chart admits.
+    fn split_partial(
+        u: (f64, f64),
+        sections: impl Fn(&CylindricalSurface) -> Vec<SectionEdge>,
+    ) -> ChartSplit {
+        let (topo, face, cyl) = crate::chart_trim::fixtures::partial_wall(u);
+        let data = topo.face(face).unwrap();
+        let surface = data.surface().clone();
+        let points = super::super::conversion::collect_wire_points(&topo, data.outer_wire());
+        let boundary = super::super::conversion::boundary_edges_to_pcurve(
+            &topo,
+            data.outer_wire(),
+            &surface,
+            &points,
+            None,
+        )
+        .unwrap();
+        split_trimmed_cylinder_by_chart(
+            &surface,
+            &boundary,
+            &[],
+            &sections(&cyl),
+            Rank::A,
+            false,
+            face,
+            1e-7,
+        )
+    }
+
+    /// A rim-to-rim ruling across a partial-turn wall (a boss wall a block
+    /// side's prism fuse cuts again) is certified into the two walls either
+    /// side of it.
+    #[test]
+    fn a_ruling_across_a_partial_wall_is_certified() {
+        let split = split_partial((0.5, 2.5), |cyl| vec![ruling(cyl, 1.5, (0.0, 4.0))]);
+        let ChartSplit::Certified(parts) = split else {
+            panic!("the partial wall's split is certified");
+        };
+        assert_eq!(parts.len(), 2);
+    }
+
+    /// A partial wall is admitted only past the established family, so a
+    /// certificate it fails (a ruling ending inside the face) leaves the
+    /// face to the established result, never reported to the gate: the
+    /// widening only ever adds certified partitions.
+    #[test]
+    fn a_failed_partial_wall_partition_stays_unsupported() {
+        let split = split_partial((0.5, 2.5), |cyl| vec![ruling(cyl, 1.5, (1.0, 3.0))]);
+        assert!(matches!(split, ChartSplit::Unsupported));
     }
 
     /// A ruling crossing the hole with no node on its rims (an unresolved

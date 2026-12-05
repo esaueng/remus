@@ -577,6 +577,7 @@ fn read_section(
             );
         }
     }
+    let mut blends = Vec::new();
     for index in near {
         if selected.contains(&index) || walls.iter().any(|wall| wall.index() == index) {
             // The walls were read above; the selection is a plane the move
@@ -587,7 +588,7 @@ fn read_section(
             return disagree("a face beside the move is not in the arena");
         };
         if super::blend_support::is_blend_support(topo, solid, &adjacency, face) {
-            return disagree("a face the move extends meets a blend");
+            blends.push(face);
         }
     }
     let side_planes: Vec<[f64; 3]> = sides.values().copied().collect();
@@ -603,6 +604,21 @@ fn read_section(
         side_faces: sides.keys().copied().collect(),
         on,
     };
+    // An outward move leaves a blend far from the slab as it stands. A fresh
+    // part leaves it too, unless the edge it rounds runs on into the slab:
+    // there the fresh part has a longer edge, or a new piece of it (a top
+    // edge carried on past the boss, a foot ring the block now reaches
+    // under), and re-solves the blend along it. So a blend is read as kept
+    // only when its group is recognized, every sharp edge the group
+    // restores, continued along its whole closed-form carrier, stays clear
+    // of the closed slab, and every member face's box, grown by its own
+    // narrowest extent (the box is the measuring one, which samples edge
+    // bulges), does too. An inward move declines every blend beside it.
+    for face in blends {
+        if way != Way::Outward || !blend_clear_of_slab(topo, solid, face, &slab)? {
+            return disagree("a face the move extends meets a blend");
+        }
+    }
     Ok(Section {
         slab,
         edges: selection_edges,
@@ -1668,39 +1684,17 @@ fn construction_understands(
             }
         }
     }
-    let extent = slab
-        .section
-        .iter()
-        .fold(slab.distance, |a, &[s, t]| a.max(s.abs()).max(t.abs()));
-    let margin = extent.mul_add(1e-4, 1e-6);
-    let probe = 1e-4 * extent;
+    let margin = slab_margin(slab);
+    let probe = 1e-4 * slab_extent(slab);
     for face in solid_faces(topo, solid)? {
         if selected.contains(&face.index()) || neighbours.contains(&face.index()) {
             continue;
         }
         let bounds = crate::measure::face_bounding_box(topo, face)?;
-        let corners: Vec<[f64; 3]> = (0..8)
-            .map(|corner| {
-                let pick = |bit: usize, low: f64, high: f64| {
-                    if corner & bit == 0 { low } else { high }
-                };
-                slab.local(Point3::new(
-                    pick(1, bounds.min.x(), bounds.max.x()),
-                    pick(2, bounds.min.y(), bounds.max.y()),
-                    pick(4, bounds.min.z(), bounds.max.z()),
-                ))
-            })
-            .collect();
-        let below = corners.iter().all(|&[_, _, w]| w < -margin);
-        let above = corners.iter().all(|&[_, _, w]| w > slab.distance + margin);
-        let beside = slab.sides.iter().any(|&[a, b, c]| {
-            corners
-                .iter()
-                .all(|&[s, t, _]| a.mul_add(s, b * t) - c > margin)
-        });
-        if below || above || beside {
+        if box_clear_of_slab(&bounds, slab, margin) {
             continue;
         }
+        let corners = box_corners(&bounds, slab);
         let data = topo.face(face)?;
         if closes_onto(data, &corners, slab) {
             return disagree("the moved face would close onto a face across it");
@@ -1749,6 +1743,143 @@ fn construction_understands(
         }
     }
     Ok(())
+}
+
+/// The blend group of `blend` is clear of the outward `slab`: recognized,
+/// every sharp edge's whole carrier clear of the closed slab grown by its
+/// margin (a line in closed form, a circle by its exact box), and every
+/// member face's box, grown by its narrowest extent, clear too.
+fn blend_clear_of_slab(
+    topo: &Topology,
+    solid: SolidId,
+    blend: FaceId,
+    slab: &Slab,
+) -> Result<bool, Disagreement> {
+    let Ok(cluster) = crate::blend_cluster::recognize_blend_cluster(topo, solid, blend) else {
+        return Ok(false);
+    };
+    if !cluster.seed_is_member {
+        return Ok(false);
+    }
+    let margin = slab_margin(slab);
+    for sharp in &cluster.sharp_edges {
+        let clear = match sharp.carrier {
+            crate::blend_cluster::SharpCarrier::Line { point, direction } => {
+                !line_meets_slab(point, direction, slab, margin)
+            }
+            crate::blend_cluster::SharpCarrier::Circle {
+                center,
+                axis,
+                radius,
+            } => {
+                // The circle lies in its plane: along each coordinate it
+                // reaches `radius · √(1 − axisᵢ²)` from its centre.
+                let reach = |a: f64| radius * (1.0 - a * a).max(0.0).sqrt();
+                let half = Vec3::new(reach(axis.x()), reach(axis.y()), reach(axis.z()));
+                let bounds = remus_math::aabb::Aabb3 {
+                    min: center - half,
+                    max: center + half,
+                };
+                box_clear_of_slab(&bounds, slab, margin)
+            }
+        };
+        if !clear {
+            return Ok(false);
+        }
+    }
+    for member in &cluster.members {
+        for &face in &member.faces {
+            let bounds = crate::measure::face_bounding_box(topo, face)?;
+            let size = bounds.max - bounds.min;
+            let width = size.x().min(size.y()).min(size.z());
+            if !box_clear_of_slab(&bounds, slab, margin + width) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The whole line through `point` along `direction` meets the closed slab
+/// grown by `margin`: its parameter interval clipped by each of the slab's
+/// half-spaces stays non-empty.
+fn line_meets_slab(point: Point3, direction: Vec3, slab: &Slab, margin: f64) -> bool {
+    let p = slab.local(point);
+    let d = [
+        direction.dot(slab.u),
+        direction.dot(slab.v),
+        direction.dot(slab.n),
+    ];
+    let mut low = f64::NEG_INFINITY;
+    let mut high = f64::INFINITY;
+    // Each half-space `g·x ≤ bound` in the slab's frame.
+    let mut halves: Vec<([f64; 3], f64)> = slab
+        .sides
+        .iter()
+        .map(|&[a, b, c]| ([a, b, 0.0], c + margin))
+        .collect();
+    halves.push(([0.0, 0.0, -1.0], margin));
+    halves.push(([0.0, 0.0, 1.0], slab.distance + margin));
+    for (g, bound) in halves {
+        let at = g[0].mul_add(p[0], g[1].mul_add(p[1], g[2] * p[2])) - bound;
+        let rate = g[0].mul_add(d[0], g[1].mul_add(d[1], g[2] * d[2]));
+        if rate.abs() <= f64::EPSILON {
+            // Parallel: inside the half-space everywhere or nowhere; an
+            // undecided reading counts as meeting.
+            if at > margin {
+                return false;
+            }
+            continue;
+        }
+        let root = -at / rate;
+        if rate > 0.0 {
+            high = high.min(root);
+        } else {
+            low = low.max(root);
+        }
+    }
+    low <= high
+}
+
+/// The slab's largest extent: its depth or a section coordinate.
+fn slab_extent(slab: &Slab) -> f64 {
+    slab.section
+        .iter()
+        .fold(slab.distance, |a, &[s, t]| a.max(s.abs()).max(t.abs()))
+}
+
+/// How far a face box must stand off the slab to be read clear of it.
+fn slab_margin(slab: &Slab) -> f64 {
+    slab_extent(slab).mul_add(1e-4, 1e-6)
+}
+
+/// The corners of `bounds` in the slab's frame.
+fn box_corners(bounds: &remus_math::aabb::Aabb3, slab: &Slab) -> Vec<[f64; 3]> {
+    (0..8)
+        .map(|corner| {
+            let pick = |bit: usize, low: f64, high: f64| {
+                if corner & bit == 0 { low } else { high }
+            };
+            slab.local(Point3::new(
+                pick(1, bounds.min.x(), bounds.max.x()),
+                pick(2, bounds.min.y(), bounds.max.y()),
+                pick(4, bounds.min.z(), bounds.max.z()),
+            ))
+        })
+        .collect()
+}
+
+/// The box `bounds` stands more than `margin` off the closed slab: below
+/// the moved plane, past the slab's far level, or outside one of its sides.
+fn box_clear_of_slab(bounds: &remus_math::aabb::Aabb3, slab: &Slab, margin: f64) -> bool {
+    let corners = box_corners(bounds, slab);
+    corners.iter().all(|&[_, _, w]| w < -margin)
+        || corners.iter().all(|&[_, _, w]| w > slab.distance + margin)
+        || slab.sides.iter().any(|&[a, b, c]| {
+            corners
+                .iter()
+                .all(|&[s, t, _]| a.mul_add(s, b * t) - c > margin)
+        })
 }
 
 /// The source fused, in turn, with the prisms of the slab's section between

@@ -882,6 +882,20 @@ pub mod fixtures {
         (topo, face, cyl)
     }
 
+    /// A partial-turn wall: the chart rectangle `u ∈ [u0, u1] × v ∈ [0, 4]`,
+    /// bounded by two rulings and two arcs (a boss wall two block sides cut).
+    pub fn partial_wall((u0, u1): (f64, f64)) -> (Topology, FaceId, CylindricalSurface) {
+        let mut topo = Topology::new();
+        let cyl = cylinder();
+        let outer = rectangle_wire(&mut topo, &cyl, (u0, u1), (0.0, 4.0));
+        let face = topo.add_face(Face::new(
+            outer,
+            Vec::new(),
+            FaceSurface::Cylinder(cyl.clone()),
+        ));
+        (topo, face, cyl)
+    }
+
     /// A face on [`cylinder`] whose outer wire runs straight model lines
     /// through the chart `corners`, edge `k` storing `pcurves[k]` on the face
     /// when it is `Some`. Returns the face's edges in wire order too.
