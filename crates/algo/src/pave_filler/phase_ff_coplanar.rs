@@ -864,9 +864,9 @@ fn matching_boundary_section_exists<'s>(
 ///   its face);
 /// - the edge's whole arc, read from its two vertices in the section circle's
 ///   own angle (so a far frame or a large radius costs no precision beyond the
-///   circle's), lies within the section's parameter range up to that rounding
-///   bound and no further: a section short of either end of the arc by more
-///   than rounding keeps the chord, and only a shortfall the arithmetic
+///   circle's), lies within the section's parameter range up to the rounding
+///   of the angles computed and no further: a section short of either end of
+///   the arc by more than that keeps the chord, and only a shortfall the arithmetic
 ///   cannot tell from a shared end is read as one (sections and arcs often
 ///   end at the same vertex); the vertices' sweep agrees with the edge's
 ///   domain within the bound; the arc the edge's own domain defines, its
@@ -879,16 +879,19 @@ fn matching_boundary_section_exists<'s>(
 ///   section that reaches only the vertices, short of the domain's end,
 ///   keeps the chord; a section is never read as a whole turn that holds
 ///   any arc), its range within two turns of zero (where lifting the arcs
-///   by whole turns into it costs only rounding, which is charged against
-///   the skip); and the edge's ends and midpoint lie on the circle within
+///   by whole turns into it costs only rounding, the comparison's whole
+///   allowance); and the edge's ends and midpoint lie on the circle within
 ///   ten linear tolerances.
 ///
-/// The slack every angle comparison allows is the error of the angle
-/// computation itself: `project` subtracts the circle's centre from a point
-/// before `atan2`, so its error is the rounding of coordinates of the
-/// centre's and the point's magnitude, divided by the radius. As a length
-/// on the circle that is at most `tol / 16` (the guard keeps the chord
-/// otherwise), so no shortfall the slack accepts is longer than that.
+/// The comparison of the arc's ends with the section's range allows only
+/// the rounding of the two angles compared: `project` subtracts the circle's
+/// centre from a point before `atan2`, so its error is half a unit in the
+/// last place of the operands' magnitude per coordinate, divided by the
+/// radius, plus a few units in the last place of the angle. A section short
+/// of the arc by more than that keeps the chord (at a centre `1e5` out on a
+/// unit circle, a gap of `1e-9` is twenty times that bound). The sweep and
+/// end-reach checks allow the coarser rounding bound above, at most
+/// `tol / 16` as a length on the circle.
 ///
 /// The target then already carries the edge's exact trace, and the chord
 /// would only add a wrong copy of it.
@@ -1019,15 +1022,21 @@ fn arc_within_section_on_target<'s>(
         }
         // The union of both arcs, lifted to start within the section's
         // range, must end within it. No section is read as a whole turn: a
-        // section whose range falls short of a turn by any amount the slack
-        // could hide keeps the chord unless it holds the arc itself.
-        // `lift` bounds the rounding of lifting and adding at these
-        // magnitudes, always against the skip.
+        // section whose range falls short of a turn by more than rounding
+        // keeps the chord unless it holds the arc itself. The ends are
+        // compared with only the rounding of the angles computed: `project`
+        // subtracts the centre (half a unit in the last place of the
+        // operands' magnitude per coordinate, divided by the radius as an
+        // angle), takes two dot products and `atan2` (a few units in the
+        // last place of an angle within a turn), and `lift` bounds lifting
+        // and adding at the range's magnitude. Any gap longer than that
+        // keeps the chord.
         let lift = 8.0 * f64::EPSILON * (s0.abs().max(s1.abs()) + TAU);
+        let rounding_angles = 4.0f64.mul_add(f64::EPSILON * (scale / radius + TAU), lift);
         let lower = from.min(domain_from);
         let upper = (from + arc).max(domain_to);
-        let low = lower + TAU * ((s0 - slack + lift - lower) / TAU).ceil();
-        if low + (upper - lower) + lift > s1 + slack {
+        let low = lower + TAU * ((s0 - rounding_angles - lower) / TAU).ceil();
+        if !rounding_angles.is_finite() || low + (upper - lower) > s1 + rounding_angles {
             continue;
         }
         if remus_topology::explorer::face_edges(topo, other)?.contains(&eid) {
@@ -2684,7 +2693,7 @@ mod tests {
 
     /// The re-checks' seam repros. A section whose range falls short of a
     /// whole turn is never read as one: a unit circle centred `1e5` from
-    /// the origin (where the angle rounding bound is about `1.4e-9`), an
+    /// the origin (where the coarse rounding bound is about `1.4e-9`), an
     /// owned arc over `[0.5, 1.5]` and a section over `[1 + 2e-9, 1 + 2π]`,
     /// which leaves `[1, 1 + 2e-9]` of the arc uncovered, keeps the chord;
     /// so does a whole-turn section with its seam inside an R1 arc at the
@@ -2719,6 +2728,42 @@ mod tests {
             (5e-7, 5e-7),
             6e-7,
             (2.0 - TAU, 2.0)
+        ));
+    }
+
+    /// The fifth re-check's repro: on the unit circle centred `1e5` out, an
+    /// arc over `[0.5, 1 + 1e-9]` against a section over
+    /// `[1 + 2e-9, 1 + 2π]` leaves `1e-9` of the arc uncovered, more than
+    /// the rounding of the angles compared there (about `9e-11`), so the
+    /// chord is kept. A section ending exactly at the arc's end, or at its
+    /// start, still skips it.
+    #[test]
+    fn a_section_a_nanoradian_short_of_the_arc_keeps_the_chord() {
+        use std::f64::consts::TAU;
+        let far = 1e5;
+        let trim = (0.5, 1.0 + 1e-9);
+        assert!(!guard_skips_at(
+            far,
+            trim,
+            (0.0, 0.0),
+            1e-7,
+            (1.0 + 2e-9, 1.0 + TAU)
+        ));
+        assert!(!guard_skips_at(far, trim, (0.0, 0.0), 1e-7, (0.5, 1.0)));
+        assert!(guard_skips_at(far, trim, (0.0, 0.0), 1e-7, trim));
+        assert!(guard_skips_at(
+            far,
+            trim,
+            (0.0, 0.0),
+            1e-7,
+            (1.0 + 1e-9 - TAU, 1.0 + 1e-9)
+        ));
+        assert!(guard_skips_at(
+            far,
+            trim,
+            (0.0, 0.0),
+            1e-7,
+            (0.5, 0.5 + TAU)
         ));
     }
 

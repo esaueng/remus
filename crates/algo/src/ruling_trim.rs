@@ -28,7 +28,10 @@
 //! magnitude). Points within the caller's band plus that margin of a ruling,
 //! an arc end or an arc level are left undecided, and so is every ruling
 //! the boundary crosses an odd number of times (an inconsistent reading),
-//! so a crossing count the reading cannot certify is never reported.
+//! so a crossing count the reading cannot certify is never reported. A face
+//! whose margin is not small against it (a sixteenth of its radius, its
+//! height or its angular span) is not read at all: its undecided band would
+//! cover much of it.
 
 use std::f64::consts::TAU;
 
@@ -94,7 +97,9 @@ impl RulingTrim {
     /// an arc of a circle across the axis on the cylinder (each within ten
     /// linear tolerances plus the margin), and the vertices' chart readings
     /// agree with the edges they bound within the margin. `None` otherwise,
-    /// or when the face has no arc.
+    /// when the face has no arc, or when the margin is not small against the
+    /// face: over a sixteenth of the radius or of the arcs' height range, or
+    /// spanning a chord whose angle is over a sixteenth of the widest arc's.
     #[must_use]
     pub fn read(topo: &Topology, face: &Face, tol: Tolerance) -> Option<Self> {
         let FaceSurface::Cylinder(surface) = face.surface() else {
@@ -229,7 +234,23 @@ impl RulingTrim {
                 }
             }
         }
-        if arcs.is_empty() {
+        // A face whose margin is not small against it is not read: a point
+        // within the margin of a boundary entity is no more on the face than
+        // off it, and when that band covers much of the face a ray's hits
+        // through it all go undecided and drop out of the vote. Read as the
+        // sample fallback does: the margin within a sixteenth of the radius
+        // and of the arcs' height range, and the angle of the chord it spans
+        // within a sixteenth of the widest arc. A face with no arc has no
+        // height range and is not read either.
+        let span = arcs.iter().map(|arc| arc.sweep).fold(0.0f64, f64::max);
+        let (lowest, highest) = arcs
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), arc| {
+                (lo.min(arc.v), hi.max(arc.v))
+            });
+        let chord_angle = 2.0 * (margin / (2.0 * radius)).min(1.0).asin();
+        let small = |extent: f64| 16.0 * margin <= extent;
+        if !(small(radius) && small(highest - lowest) && 16.0 * chord_angle <= span) {
             return None;
         }
         Some(Self {
@@ -477,24 +498,41 @@ pub mod tests {
         }
     }
 
-    /// A ruling whose stated tolerance is `0.5` on an R1 wall `3` tall: a point
-    /// `0.503` round from it is `2 sin(0.2515) = 0.4977` from it in the
-    /// model, inside the tolerance, so it is not decided (an angle of
-    /// `0.5 / R` would have cleared it). A point `0.6` round is decided.
+    /// A ruling whose stated tolerance is `0.06` on an R1 wall over `u` in
+    /// `[1, 6]`, `3` tall: a point `0.060005` round from it is
+    /// `2 sin(0.0300025) = 0.05999` from it in the model, inside the
+    /// tolerance, so it is not decided (an angle of `0.06 / R` would have
+    /// cleared it). A point `0.2` round is decided.
     #[test]
     fn a_stated_tolerance_is_read_as_the_chord_it_spans() {
         let mut topo = Topology::new();
         let surface =
             CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 1.0)
                 .unwrap();
+        let face = loose_ruling_wall(&mut topo, &surface, (1.0, 6.0), 0.06);
+        let trim = RulingTrim::read(&topo, topo.face(face).unwrap(), Tolerance::new()).unwrap();
+        let near = surface.evaluate(1.060_005, 1.5);
+        assert!((near - surface.evaluate(1.0, 1.5)).length() < 0.06);
+        assert_eq!(trim.contains(surface.project_point(near), 1e-6), None);
+        assert_eq!(trim.contains((1.2, 1.5), 1e-6), Some(true));
+    }
+
+    /// An R1 wall over `u` in `[low, high]`, `3` tall, whose ruling at `low`
+    /// states `tolerance`.
+    fn loose_ruling_wall(
+        topo: &mut Topology,
+        surface: &CylindricalSurface,
+        (low, high): (f64, f64),
+        tolerance: f64,
+    ) -> FaceId {
         let face = chart_face(
-            &mut topo,
-            &surface,
+            topo,
+            surface,
             &[&[
-                ((1.0, 0.0), (3.0, 0.0), true),
-                ((3.0, 0.0), (3.0, 3.0), false),
-                ((1.0, 3.0), (3.0, 3.0), true),
-                ((1.0, 3.0), (1.0, 0.0), false),
+                ((low, 0.0), (high, 0.0), true),
+                ((high, 0.0), (high, 3.0), false),
+                ((low, 3.0), (high, 3.0), true),
+                ((low, 3.0), (low, 0.0), false),
             ]],
         );
         let ruling = topo
@@ -507,18 +545,43 @@ pub mod tests {
                 let edge = topo.edge(edge).unwrap();
                 let start = topo.vertex(edge.start()).unwrap().point();
                 matches!(edge.curve(), EdgeCurve::Line)
-                    && (surface.project_point(start).0 - 1.0).abs() < 1e-9
+                    && angular_gap(surface.project_point(start).0, low) < 1e-9
             })
             .unwrap();
         topo.edge_mut(ruling)
             .unwrap()
-            .set_tolerance(Some(0.5))
+            .set_tolerance(Some(tolerance))
             .unwrap();
-        let trim = RulingTrim::read(&topo, topo.face(face).unwrap(), Tolerance::new()).unwrap();
-        let near = surface.evaluate(1.503, 1.5);
-        assert!((near - surface.evaluate(1.0, 1.5)).length() < 0.5);
-        assert_eq!(trim.contains(surface.project_point(near), 1e-6), None);
-        assert_eq!(trim.contains((1.6, 1.5), 1e-6), Some(true));
+        face
+    }
+
+    /// A face whose margin is not small against it is not read (the fifth
+    /// re-check's reproducer: a ruling stating `0.5` on an R1 wall over
+    /// `[π/4 − 0.503, π/4 + 1]`, where every ray from a point near `π/4`
+    /// leaves inside the ruling's band). Neither is a wall over `u` in
+    /// `[1, 6]` whose ruling states `0.07`, over a sixteenth of the radius,
+    /// nor a wall over `[1, 1.5]` whose ruling states `0.04`, whose chord
+    /// angle is over a sixteenth of the wall's span. With `0.06` and `0.03`
+    /// they read.
+    #[test]
+    fn a_margin_not_small_against_the_face_is_not_read() {
+        use std::f64::consts::FRAC_PI_4;
+        let surface =
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 1.0)
+                .unwrap();
+        for (range, tolerance, reads) in [
+            ((FRAC_PI_4 - 0.503, FRAC_PI_4 + 1.0), 0.5, false),
+            ((FRAC_PI_4 - 0.503, FRAC_PI_4 + 1.0), 1e-7, true),
+            ((1.0, 6.0), 0.07, false),
+            ((1.0, 6.0), 0.06, true),
+            ((1.0, 1.5), 0.04, false),
+            ((1.0, 1.5), 0.03, true),
+        ] {
+            let mut topo = Topology::new();
+            let face = loose_ruling_wall(&mut topo, &surface, range, tolerance);
+            let trim = RulingTrim::read(&topo, topo.face(face).unwrap(), Tolerance::new());
+            assert_eq!(trim.is_some(), reads, "{range:?}, tolerance {tolerance}");
+        }
     }
 
     /// A wall `1e-5` wide (an R1 face over `u` in `[0, 1e-5]`, `v` in
@@ -555,8 +618,10 @@ pub mod tests {
         assert_eq!(trim.contains((u, v), band), Some(true));
     }
 
-    /// A band `1e-9` tall leaves no point the trim can decide: `interior`
-    /// gives none rather than a point it could not place.
+    /// A band `1e-9` tall leaves no point the trim can decide: the face is
+    /// not read at all (its margin is over a sixteenth of its height), and
+    /// read with that gate lifted, `interior` gives no point it could not
+    /// place.
     #[test]
     fn a_band_thinner_than_the_margin_has_no_interior() {
         let mut topo = Topology::new();
@@ -573,7 +638,10 @@ pub mod tests {
                 ((0.0, 1e-9), (0.0, 0.0), false),
             ]],
         );
-        let trim = RulingTrim::read(&topo, topo.face(face).unwrap(), Tolerance::new()).unwrap();
+        assert!(RulingTrim::read(&topo, topo.face(face).unwrap(), Tolerance::new()).is_none());
+        let mut trim = trim(&[(0.0, 1.0, 0.0), (0.0, 1.0, 1e-9)], &[0.0, 1.0]);
+        trim.radius = 1.0;
+        trim.margin = 1e-7;
         assert_eq!(trim.interior(&surface, 1e-6), None);
         assert_eq!(trim.contains((0.5, 5e-10), 1e-6), None);
     }

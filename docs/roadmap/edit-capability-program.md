@@ -3609,9 +3609,9 @@ them case for case; the baseline did not change.
   On a unit circle centred `1e5` out, a section over `[1 + 2e-9, 1 + 2π]`
   held an arc over `[0.5, 1.5]` that it misses by `2e-9`. No section is read
   as a whole turn any more, so the seam repros of the third re-check now
-  keep their chord. The remaining slack is the angle computation's own
-  error (the centre is subtracted before `atan2`), at most `tol / 16` as a
-  length on the circle.
+  keep their chord. The remaining slack was then at most `tol / 16` as a
+  length on the circle; the fifth re-check cut it to the rounding of the
+  angles computed.
 - **A wire mixing p-curves and model curves was read with no bound.** Its
   p-curve outline took a model edge's projection with the 3D chord bound
   doubled. A line from chart `(0, 0)` to `(0.4, 1)` on a unit cylinder runs
@@ -3635,7 +3635,27 @@ them case for case; the baseline did not change.
   parameter.** A section over `[0.5 + 1e8 · 2π, 1.5 + 1e8 · 2π]` (as
   stored) really misses the arc's last `7.8e-8`, but the lift by whole turns
   read it as holding the arc. Sections more than two turns from zero now
-  keep the chord, and the lift's rounding is charged against the skip.
+  keep the chord, and only the lift's own rounding is allowed for it.
+
+A fifth re-check found two more. Each is fixed by declining more, with a
+test that fails on `5e1049b3`:
+
+- **A loose ruling could empty a ray vote.** On a unit cylinder sector over
+  world azimuths `[π/4 − 0.503, π/4 + 1]` whose lower ruling states a
+  tolerance of `0.5`, every ray from a point at radius `0.9998` and azimuth
+  `π/4` leaves through the wall inside that ruling's band, so every hit
+  was undecided and the vote called the point outside. The ruling trim now
+  reads a face only when its margin is small against it: within a
+  sixteenth of the radius and of the arcs' height range, and spanning a
+  chord whose angle is within a sixteenth of the widest arc's. Any other
+  face takes the models it took on `main`.
+- **The contained-arc guard still allowed `tol / 16` at a section's end.**
+  On the unit circle centred `1e5` out, a section over
+  `[1 + 2e-9, 1 + 2π]` held an arc over `[0.5, 1 + 1e-9]` within the
+  `1.42e-9` of slack, `1e-9` short. The arc's ends are now compared with
+  the section's range allowing only the rounding of the angles computed
+  (the centre's subtraction at the operands' magnitude, the dot products,
+  `atan2` and the lift by whole turns; about `9e-11` there).
 
 ### Follow-ups
 
