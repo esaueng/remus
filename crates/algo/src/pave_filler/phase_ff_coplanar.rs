@@ -472,6 +472,13 @@ fn create_boundary_sections(
                 tol,
                 qualified_splines.contains(&eid),
             )?
+            || arc_within_section_on_target(
+                topo,
+                index.curves_of(arena, face_a, face_b),
+                target.face,
+                eid,
+                tol,
+            )?
         {
             continue;
         }
@@ -826,6 +833,220 @@ fn matching_boundary_section_exists<'s>(
         close(m, edge_mid)
             && ((close(s, p_start) && close(e, p_end)) || (close(s, p_end) && close(e, p_start)))
     }))
+}
+
+/// Whether a circular boundary edge lies whole within an existing section of
+/// the target face with a face the edge bounds.
+///
+/// A coplanar pass projects a boundary edge into the target by its chord, and
+/// a chord is not the arc: wherever the arc already runs as a section of the
+/// target, the chord is a second, different curve between points of the same
+/// circle, and the splitter cannot reconcile the two (a lens of chord and
+/// arc). [`matching_boundary_section_exists`] skips the chord when one section
+/// matches the edge end to end; a section phase FF clipped to the target is
+/// often longer than the edge, which the operand splits at its own vertices.
+///
+/// The edge is skipped here only when, exactly:
+///
+/// - the circles' coordinate magnitude leaves a rounding bound (64 units of
+///   `f64::EPSILON` at it) no more than a sixteenth of the linear
+///   tolerance: farther out, the arithmetic cannot tell a short section from
+///   a covering one, and the chord is kept as on `main`;
+/// - a section of `target` with a face `X` lies on the edge's own circle:
+///   centre, radius and normal equal to the edge's within a rounding bound
+///   (each centre coordinate at its own magnitude or the radius, the
+///   radius at itself, the arc's ends at the circles' coordinate
+///   magnitude), so a concentric circle of another radius, or one moved off
+///   the plane, however close, keeps the chord;
+/// - the edge is an edge of `X`, so the section is `X`'s own trace along the
+///   edge: no later pass drops a piece of it that runs along `X`'s boundary
+///   (the section-pave pass drops a leaf only when it is certified strictly off
+///   its face);
+/// - the edge's whole arc, read from its two vertices in the section circle's
+///   own angle (so a far frame or a large radius costs no precision beyond the
+///   circle's), lies within the section's parameter range up to the rounding
+///   of the angles computed and no further: a section short of either end of
+///   the arc by more than that keeps the chord, and only a shortfall the arithmetic
+///   cannot tell from a shared end is read as one (sections and arcs often
+///   end at the same vertex); the vertices' sweep agrees with the edge's
+///   domain within the bound; the arc the edge's own domain defines, its
+///   ends evaluated on the edge's circle and read in the same angle (its
+///   start beside the vertices' start, its end one domain sweep on, never
+///   each end wrapped on its own), has each end within its vertex's
+///   tolerance, and at most sixteen linear tolerances, of the vertices'
+///   end, plus rounding, and lies within the section's range too (vertices
+///   may sit anywhere within their tolerance of the arc's ends, so a
+///   section that reaches only the vertices, short of the domain's end,
+///   keeps the chord; a section is never read as a whole turn that holds
+///   any arc), its range within two turns of zero (where lifting the arcs
+///   by whole turns into it costs only rounding, the comparison's whole
+///   allowance); and the edge's ends and midpoint lie on the circle within
+///   ten linear tolerances.
+///
+/// The comparison of the arc's ends with the section's range allows only
+/// the rounding of the two angles compared: `project` subtracts the circle's
+/// centre from a point before `atan2`, so its error is half a unit in the
+/// last place of the operands' magnitude per coordinate, divided by the
+/// radius, plus a few units in the last place of the angle. A section short
+/// of the arc by more than that keeps the chord (at a centre `1e5` out on a
+/// unit circle, a gap of `1e-9` is twenty times that bound). The sweep and
+/// end-reach checks allow the coarser rounding bound above, at most
+/// `tol / 16` as a length on the circle.
+///
+/// The target then already carries the edge's exact trace, and the chord
+/// would only add a wrong copy of it.
+fn arc_within_section_on_target<'s>(
+    topo: &Topology,
+    sections: impl Iterator<Item = &'s IntersectionCurveDS>,
+    target: FaceId,
+    eid: remus_topology::edge::EdgeId,
+    tol: Tolerance,
+) -> Result<bool, AlgoError> {
+    use std::f64::consts::TAU;
+    let edge = topo.edge(eid)?;
+    let EdgeCurve::Circle(circle) = edge.curve() else {
+        return Ok(false);
+    };
+    let (d0, d1) =
+        super::helpers::authoritative_edge_domain(edge, eid, "coplanar contained-arc check")?;
+    let sweep = d1 - d0;
+    if !(sweep > 0.0 && sweep < TAU) {
+        return Ok(false);
+    }
+    let (p_start, p_end) = (
+        topo.vertex(edge.start())?.point(),
+        topo.vertex(edge.end())?.point(),
+    );
+    let p_mid = circle.evaluate(0.5 * (d0 + d1));
+    let (p_d0, p_d1) = (circle.evaluate(d0), circle.evaluate(d1));
+    let (start_tol, end_tol) = (
+        topo.vertex(edge.start())?.tolerance(),
+        topo.vertex(edge.end())?.tolerance(),
+    );
+    let near = 10.0 * tol.linear;
+    let magnitude = |p: Point3| p.x().abs().max(p.y().abs()).max(p.z().abs());
+    for section in sections {
+        let other = if section.face_a == target {
+            section.face_b
+        } else if section.face_b == target {
+            section.face_a
+        } else {
+            continue;
+        };
+        let EdgeCurve::Circle(existing) = &section.curve else {
+            continue;
+        };
+        let radius = existing.radius();
+        let scale = magnitude(existing.center())
+            .max(magnitude(circle.center()))
+            .max(radius)
+            .max(circle.radius());
+        let rounding = 64.0 * f64::EPSILON * scale;
+        // Each centre coordinate is compared at its own magnitude, so a
+        // large coordinate never hides a difference in a small one.
+        let (a, b) = (existing.center(), circle.center());
+        let centres_differ = [(a.x(), b.x()), (a.y(), b.y()), (a.z(), b.z())]
+            .into_iter()
+            .any(|(p, q)| (p - q).abs() > 64.0 * f64::EPSILON * p.abs().max(q.abs()).max(radius));
+        if !(rounding.is_finite() && radius > near && rounding <= tol.linear / 16.0)
+            || centres_differ
+            || (radius - circle.radius()).abs() > 64.0 * f64::EPSILON * radius.max(circle.radius())
+            || existing.normal().cross(circle.normal()).length() > 64.0 * f64::EPSILON
+        {
+            continue;
+        }
+        let on_circle = |point: Point3| {
+            let offset = point - existing.center();
+            let axial = offset.dot(existing.normal());
+            let radial = (offset - existing.normal() * axial).length();
+            axial.abs() <= near && (radial - radius).abs() <= near
+        };
+        if !(on_circle(p_start) && on_circle(p_end) && on_circle(p_mid)) {
+            continue;
+        }
+        // The section's range is read beside the vertices' angles, which lie
+        // within a turn of zero; a range farther out is lifted by arithmetic
+        // whose rounding (and `TAU`'s own error per turn) no slack covers.
+        let (s0, s1) = section.t_range;
+        if !(s0.is_finite()
+            && s1.is_finite()
+            && s1 > s0
+            && s1 - s0 <= TAU
+            && s0.abs().max(s1.abs()) <= 2.0 * TAU)
+        {
+            continue;
+        }
+        // The edge's arc as an interval of the section circle's angle, from
+        // its own two vertices: it turns with the section's angle when the
+        // normals agree, against it otherwise.
+        let along = existing.normal().dot(circle.normal()) > 0.0;
+        let (from, to) = if along {
+            (existing.project(p_start), existing.project(p_end))
+        } else {
+            (existing.project(p_end), existing.project(p_start))
+        };
+        let slack = rounding / radius;
+        let arc = (to - from).rem_euclid(TAU);
+        if (arc - sweep).abs() > 2.0 * slack {
+            continue;
+        }
+        // The vertices may sit anywhere within their tolerance of the arc's
+        // ends, so the arc the edge's own domain defines is read too. Its
+        // start is read beside the vertices' start, and its end one domain
+        // sweep on from its start, never each end on its own (an end wrapped
+        // alone can land a period away); each end must lie within its
+        // vertex's tolerance, at most sixteen linear tolerances, of the
+        // vertices' end (as an angle, plus rounding), and the section must
+        // hold both arcs.
+        let (curve_from, curve_to) = if along {
+            (existing.project(p_d0), existing.project(p_d1))
+        } else {
+            (existing.project(p_d1), existing.project(p_d0))
+        };
+        let (from_tol, to_tol) = if along {
+            (start_tol, end_tol)
+        } else {
+            (end_tol, start_tol)
+        };
+        let reach = |vertex_tol: f64| vertex_tol.min(16.0 * tol.linear) / radius + slack;
+        let turn =
+            |angle: f64| (angle + std::f64::consts::PI).rem_euclid(TAU) - std::f64::consts::PI;
+        let domain_from = from + turn(curve_from - from);
+        let domain_to = domain_from + (curve_to - domain_from).rem_euclid(TAU);
+        if !(domain_from.is_finite() && domain_to.is_finite())
+            || (domain_from - from).abs() > reach(from_tol)
+            || (domain_to - domain_from - sweep).abs() > 2.0 * slack
+            || (domain_to - (from + arc)).abs() > reach(to_tol)
+        {
+            continue;
+        }
+        // The union of both arcs, lifted to start within the section's
+        // range, must end within it. No section is read as a whole turn: a
+        // section whose range falls short of a turn by more than rounding
+        // keeps the chord unless it holds the arc itself. The ends are
+        // compared with only the rounding of the angles computed: `project`
+        // subtracts the centre (half a unit in the last place of the
+        // operands' magnitude per coordinate, divided by the radius as an
+        // angle), takes two dot products and `atan2` (a few units in the
+        // last place of an angle within a turn), and `lift` bounds lifting
+        // and adding at the range's magnitude. Any gap longer than that
+        // keeps the chord.
+        let lift = 8.0 * f64::EPSILON * (s0.abs().max(s1.abs()) + TAU);
+        let rounding_angles = 4.0f64.mul_add(f64::EPSILON * (scale / radius + TAU), lift);
+        let lower = from.min(domain_from);
+        let upper = (from + arc).max(domain_to);
+        let low = lower + TAU * ((s0 - rounding_angles - lower) / TAU).ceil();
+        if !rounding_angles.is_finite() || low + (upper - lower) > s1 + rounding_angles {
+            continue;
+        }
+        if remus_topology::explorer::face_edges(topo, other)?.contains(&eid) {
+            log::debug!(
+                "FF-coplanar: arc edge {eid:?} lies within section of {target:?} and {other:?}; no chord"
+            );
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// True when a boundary edge is a shared boundary segment of the target face:
@@ -2186,5 +2407,398 @@ mod tests {
             "{matched} of {compared} matched the arc's ends"
         );
         assert!(crossed > 100, "only {crossed} arcs crossed their target");
+    }
+
+    /// The section edges `create_boundary_sections` adds for an arc of the
+    /// circle of `radius` centred `(shift, 0)` from angle `trim.0` to
+    /// `trim.1` against the rectangle `[0.6, 1.1] × [-0.6, -0.2]` (scaled by
+    /// `radius`, moved by `shift`), which the arc's chord crosses, with one
+    /// section of the rectangle on the arc's circle over `range`. The
+    /// section's other face is the face whose loop the arc bounds (with
+    /// `owned`), or a face of a separate copy of the arc. The section's
+    /// circle has `section_radius` and its centre is moved by `lift`.
+    fn owned_arc_sections(
+        (radius, shift): (f64, f64),
+        trim: (f64, f64),
+        range: Option<(f64, f64)>,
+        owned: bool,
+        (section_radius, lift): (f64, Vec3),
+    ) -> usize {
+        let mut topo = Topology::new();
+        let circle = plane_circle(shift, 0.0, radius);
+        let at = |x: f64, y: f64| (shift + radius * x, radius * y);
+        let corners = [at(0.6, -0.6), at(1.1, -0.6), at(1.1, -0.2), at(0.6, -0.2)];
+        let target = oracle_polygon(&mut topo, &corners);
+        let point = |t: f64| {
+            let p = circle.evaluate(t);
+            (p.x(), p.y())
+        };
+        let owner = oracle_loop(
+            &mut topo,
+            &[
+                (point(trim.0), Some((circle.clone(), trim.0, trim.1))),
+                (point(trim.1), None),
+                ((shift, 0.0), None),
+            ],
+        );
+        let eid = if owned {
+            remus_topology::explorer::face_edges(&topo, owner)
+                .unwrap()
+                .into_iter()
+                .find(|&edge| matches!(topo.edge(edge).unwrap().curve(), EdgeCurve::Circle(_)))
+                .unwrap()
+        } else {
+            circle_arc(&mut topo, &circle, trim)
+        };
+        let source = oracle_polygon(&mut topo, &[at(5.0, 5.0), at(6.0, 5.0), at(6.0, 6.0)]);
+        let origin = Point3::new(corners[0].0, corners[0].1, 0.0);
+        let frame = PlaneFrame2D::new(Vec3::new(0.0, 0.0, 1.0), origin);
+        let edge = topo.edge(eid).unwrap();
+        let (p0, p1) = (
+            topo.vertex(edge.start()).unwrap().point(),
+            topo.vertex(edge.end()).unwrap().point(),
+        );
+        let boundary = [(eid, frame.project(p0), frame.project(p1), p0, p1)];
+        let target_edges = face_boundary_edges_2d(&topo, target, &frame).unwrap();
+        let polygon = face_boundary_polygon_2d(&topo, target, &frame).unwrap();
+        let mut arena = GfaArena::new();
+        if let Some(range) = range {
+            let c = circle.center() + lift;
+            let section =
+                Circle3D::new_with_ref(c, circle.normal(), section_radius, circle.u_axis())
+                    .unwrap();
+            arena.curves.push(IntersectionCurveDS {
+                curve: EdgeCurve::Circle(section),
+                face_a: target,
+                face_b: owner,
+                bbox: Aabb3::from_points([
+                    Point3::new(c.x() - radius, c.y() - radius, 0.0),
+                    Point3::new(c.x() + radius, c.y() + radius, 0.0),
+                ]),
+                pave_blocks: vec![],
+                t_range: range,
+                paved: false,
+            });
+        }
+        let before = arena.curves.len();
+        create_boundary_sections(
+            &mut topo,
+            &mut arena,
+            (target, source),
+            &boundary,
+            CoplanarTarget {
+                face: target,
+                edges: &target_edges,
+                polygon: &polygon,
+            },
+            Tolerance::new(),
+            &DetHashSet::default(),
+            &mut ArenaFaceIndex::default(),
+        )
+        .unwrap();
+        arena.curves.len() - before
+    }
+
+    /// A boundary arc lying whole within a section of the target with the
+    /// face the arc bounds, on the arc's own circle, adds no chord, also
+    /// when the section ends where the arc does; a section short of either
+    /// end of the arc by `1e-5` or `8e-7` radians (the review's shortfall,
+    /// once within the old ten-tolerance slack), a concentric section of a
+    /// radius `5e-7` or `1e-9` relatively larger, a section centred `5e-7`
+    /// off the arc's plane, one of another face, or an arc stored
+    /// descending keeps main's chord. At radii 1e-3 to 1e3, centred at the
+    /// origin and 1e4 out (the phase's frame sits on the target's first
+    /// vertex), and with the section stored a turn of the period away. At
+    /// `1e6` and `1e9` out, or a radius of `1e6`, the rounding bound is over
+    /// a sixteenth of the tolerance and every arc keeps its chord, the
+    /// re-check's `8e-6` shortfall of an R1 arc `1e9` out among them.
+    #[test]
+    fn boundary_arc_within_its_own_face_section_adds_no_chord() {
+        use std::f64::consts::TAU;
+        let flat = Vec3::new(0.0, 0.0, 0.0);
+        for placement in [
+            (1e-3, 0.0),
+            (1.0, 0.0),
+            (1.0, 1e4),
+            (1e3, 0.0),
+            (1.0, 1e6),
+            (1.0, 1e9),
+            (1e6, 0.0),
+            (1e6, 1e6),
+        ] {
+            let (radius, shift): (f64, f64) = placement;
+            let skips = usize::from(radius.max(shift.abs()) <= 1e5);
+            let trim = (-0.8, 0.8);
+            let label = format!("placement {placement:?}");
+            let sections = |trim: (f64, f64), range: Option<(f64, f64)>, owned: bool| {
+                owned_arc_sections(placement, trim, range, owned, (radius, flat))
+            };
+            assert_eq!(sections(trim, None, true), 1, "{label}: bare");
+            // A section matching the arc end to end is main's skip
+            // (`matching_boundary_section_exists`), at every placement.
+            assert_eq!(
+                sections(trim, Some(trim), true),
+                0,
+                "{label}: matched end to end"
+            );
+            for range in [(-0.9, 0.9), (TAU - 0.9, TAU + 0.9), (-TAU - 0.9, 0.9 - TAU)] {
+                assert_eq!(
+                    sections(trim, Some(range), true),
+                    1 - skips,
+                    "{label}: covered by {range:?}"
+                );
+            }
+            for short in [1e-5, 8e-6, 8e-7] {
+                for range in [(-0.9, 0.8 - short), (-0.8 + short, 0.9)] {
+                    assert_eq!(
+                        sections(trim, Some(range), true),
+                        1,
+                        "{label}: short {range:?}"
+                    );
+                }
+            }
+            for grow in [5e-7, 1e-9] {
+                assert_eq!(
+                    owned_arc_sections(
+                        placement,
+                        trim,
+                        Some((-0.9, 0.9)),
+                        true,
+                        (radius * (1.0 + grow), flat)
+                    ),
+                    1,
+                    "{label}: a concentric section {grow:e} larger"
+                );
+            }
+            assert_eq!(
+                owned_arc_sections(
+                    placement,
+                    trim,
+                    Some((-0.9, 0.9)),
+                    true,
+                    (radius, Vec3::new(0.0, 0.0, 5e-7))
+                ),
+                1,
+                "{label}: a section centred off the arc's plane"
+            );
+            assert_eq!(
+                sections(trim, Some((-0.9, 0.9)), false),
+                1,
+                "{label}: a section of another face"
+            );
+            assert_eq!(
+                sections((0.8, -0.8), Some((-0.9, 0.9)), true),
+                1,
+                "{label}: a descending arc"
+            );
+        }
+    }
+
+    /// Whether the contained-arc guard skips the chord of an R1 arc at the
+    /// origin with domain `trim`, owned by the face of its loop, its start
+    /// and end vertices moved back along the circle by `back.0` and
+    /// `back.1` radians with tolerance `tolerance`, against one section of
+    /// the target with that face on the arc's circle over `range`.
+    fn guard_skips(trim: (f64, f64), back: (f64, f64), tolerance: f64, range: (f64, f64)) -> bool {
+        guard_skips_at(0.0, trim, back, tolerance, range)
+    }
+
+    /// [`guard_skips`] with the whole layout moved `x` along the x axis.
+    fn guard_skips_at(
+        x: f64,
+        trim: (f64, f64),
+        back: (f64, f64),
+        tolerance: f64,
+        range: (f64, f64),
+    ) -> bool {
+        let mut topo = Topology::new();
+        let circle = plane_circle(x, 0.0, 1.0);
+        let target = oracle_polygon(
+            &mut topo,
+            &[
+                (x + 0.6, -0.6),
+                (x + 1.1, -0.6),
+                (x + 1.1, -0.2),
+                (x + 0.6, -0.2),
+            ],
+        );
+        let point = |t: f64| {
+            let p = circle.evaluate(t);
+            (p.x(), p.y())
+        };
+        let owner = oracle_loop(
+            &mut topo,
+            &[
+                (point(trim.0), Some((circle.clone(), trim.0, trim.1))),
+                (point(trim.1), None),
+                ((x, 0.0), None),
+            ],
+        );
+        let eid = remus_topology::explorer::face_edges(&topo, owner)
+            .unwrap()
+            .into_iter()
+            .find(|&edge| matches!(topo.edge(edge).unwrap().curve(), EdgeCurve::Circle(_)))
+            .unwrap();
+        let edge = topo.edge(eid).unwrap();
+        let (start, end) = (edge.start(), edge.end());
+        for (vertex, t) in [(start, trim.0 - back.0), (end, trim.1 - back.1)] {
+            let vertex = topo.vertex_mut(vertex).unwrap();
+            vertex.set_point(circle.evaluate(t));
+            vertex.set_tolerance(tolerance).unwrap();
+        }
+        let section = IntersectionCurveDS {
+            curve: EdgeCurve::Circle(circle.clone()),
+            face_a: target,
+            face_b: owner,
+            bbox: Aabb3::from_points([Point3::new(-1.0, -1.0, 0.0), Point3::new(1.0, 1.0, 0.0)]),
+            pave_blocks: vec![],
+            t_range: range,
+            paved: false,
+        };
+        arc_within_section_on_target(
+            &topo,
+            std::iter::once(&section),
+            target,
+            eid,
+            Tolerance::new(),
+        )
+        .unwrap()
+    }
+
+    /// The re-check's repros, on an R1 arc with domain `[-0.8, 0.8]`:
+    ///
+    /// - both vertices `8e-6` back along the circle, within their `8.1e-6`
+    ///   tolerance but farther than sixteen linear tolerances from the
+    ///   domain's ends: every section keeps the chord, the one ending at
+    ///   `0.799993` that leaves `7e-6` of the domain's arc uncovered among
+    ///   them;
+    /// - both vertices `5e-7` back, within `6e-7`: a section holding both
+    ///   arcs skips the chord, and one ending between the vertices' end and
+    ///   the domain's keeps it.
+    #[test]
+    fn a_section_short_of_the_domain_keeps_the_chord() {
+        use std::f64::consts::TAU;
+        let trim = (-0.8, 0.8);
+        let far = |range| guard_skips(trim, (8e-6, 8e-6), 8.1e-6, range);
+        assert!(!far((-0.9, 0.799_993)), "short of the domain");
+        assert!(!far((-0.9, 0.9)), "vertices far from the domain's ends");
+        assert!(
+            !far((0.799_993 - TAU, 0.799_993)),
+            "a whole turn, far vertices"
+        );
+        let near = |range| guard_skips(trim, (5e-7, 5e-7), 6e-7, range);
+        assert!(near((-0.9, 0.9)), "holding both arcs");
+        assert!(!near((-0.9, 0.799_999_75)), "short of the domain");
+    }
+
+    /// The re-checks' seam repros. A section whose range falls short of a
+    /// whole turn is never read as one: a unit circle centred `1e5` from
+    /// the origin (where the coarse rounding bound is about `1.4e-9`), an
+    /// owned arc over `[0.5, 1.5]` and a section over `[1 + 2e-9, 1 + 2π]`,
+    /// which leaves `[1, 1 + 2e-9]` of the arc uncovered, keeps the chord;
+    /// so does a whole-turn section with its seam inside an R1 arc at the
+    /// origin, wherever the vertices sit. A section holding the arc still
+    /// skips it at either place.
+    #[test]
+    fn a_section_short_of_a_whole_turn_keeps_the_chord() {
+        use std::f64::consts::TAU;
+        let far = 1e5;
+        assert!(!guard_skips_at(
+            far,
+            (0.5, 1.5),
+            (0.0, 0.0),
+            1e-7,
+            (1.0 + 2e-9, 1.0 + TAU)
+        ));
+        assert!(guard_skips_at(
+            far,
+            (0.5, 1.5),
+            (0.0, 0.0),
+            1e-7,
+            (0.4, 1.6)
+        ));
+        for seam in [0.0, 0.799_999_75, -0.800_000_2] {
+            assert!(
+                !guard_skips((-0.8, 0.8), (5e-7, 5e-7), 6e-7, (seam - TAU, seam)),
+                "a whole turn with its seam at {seam}"
+            );
+        }
+        assert!(guard_skips(
+            (-0.8, 0.8),
+            (5e-7, 5e-7),
+            6e-7,
+            (2.0 - TAU, 2.0)
+        ));
+    }
+
+    /// The fifth re-check's repro: on the unit circle centred `1e5` out, an
+    /// arc over `[0.5, 1 + 1e-9]` against a section over
+    /// `[1 + 2e-9, 1 + 2π]` leaves `1e-9` of the arc uncovered, more than
+    /// the rounding of the angles compared there (about `9e-11`), so the
+    /// chord is kept. A section ending exactly at the arc's end, or at its
+    /// start, still skips it.
+    #[test]
+    fn a_section_a_nanoradian_short_of_the_arc_keeps_the_chord() {
+        use std::f64::consts::TAU;
+        let far = 1e5;
+        let trim = (0.5, 1.0 + 1e-9);
+        assert!(!guard_skips_at(
+            far,
+            trim,
+            (0.0, 0.0),
+            1e-7,
+            (1.0 + 2e-9, 1.0 + TAU)
+        ));
+        assert!(!guard_skips_at(far, trim, (0.0, 0.0), 1e-7, (0.5, 1.0)));
+        assert!(guard_skips_at(far, trim, (0.0, 0.0), 1e-7, trim));
+        assert!(guard_skips_at(
+            far,
+            trim,
+            (0.0, 0.0),
+            1e-7,
+            (1.0 + 1e-9 - TAU, 1.0 + 1e-9)
+        ));
+        assert!(guard_skips_at(
+            far,
+            trim,
+            (0.0, 0.0),
+            1e-7,
+            (0.5, 0.5 + TAU)
+        ));
+    }
+
+    /// A section whose range lies `1e8` turns out: lifting the arc there
+    /// costs `TAU`'s error per turn and the rounding at `6e8`, about
+    /// `1e-7` (`s0 = 0.5 + 1e8 TAU` really starts at `0.49999992`, and
+    /// `s0 + 1` ends `7.8e-8` short of the arc's end at `1.5`), so the chord
+    /// is kept. The same section read within a turn skips it.
+    #[test]
+    fn a_section_far_out_in_its_parameter_keeps_the_chord() {
+        use std::f64::consts::TAU;
+        #[allow(clippy::suboptimal_flops)]
+        let s0 = 0.5 + TAU * 1e8;
+        let circle = plane_circle(0.0, 0.0, 1.0);
+        assert!((circle.evaluate(s0 + 1.0) - circle.evaluate(1.5)).length() > 5e-8);
+        assert!(!guard_skips((0.5, 1.5), (0.0, 0.0), 1e-7, (s0, s0 + 1.0)));
+        assert!(guard_skips((0.5, 1.5), (0.0, 0.0), 1e-7, (0.5, 1.5)));
+    }
+
+    /// The re-check's branch-cut repro: an R1 arc with domain `[0, 1]` whose
+    /// vertices sit half a turn away, at `-π + 4e-15` and `1 - π - 4e-15`,
+    /// with tolerance `2.001`. A section over `[-π - 0.05, 1 - π + 0.05]`
+    /// holds the vertices' arc and none of the domain's: the chord is kept.
+    /// The same arc with its vertices on its ends still skips it.
+    #[test]
+    fn a_domain_half_a_turn_from_its_vertices_keeps_the_chord() {
+        use std::f64::consts::PI;
+        let back = (PI - 4e-15, PI + 4e-15);
+        assert!(!guard_skips(
+            (0.0, 1.0),
+            back,
+            2.001,
+            (-PI - 0.05, 1.0 - PI + 0.05)
+        ));
+        assert!(!guard_skips((0.0, 1.0), back, 2.001, (-0.05, 1.05)));
+        assert!(guard_skips((0.0, 1.0), (0.0, 0.0), 1e-7, (-0.05, 1.05)));
     }
 }

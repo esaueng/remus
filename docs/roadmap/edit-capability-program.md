@@ -3282,3 +3282,390 @@ refusal for every case.
   both.
 - **Foot rounds whose sharp move refuses (23) and the walked seam round
   (5)** stand as #2144 left them.
+
+## Boss resizes whose wall meets the block
+
+After the curved-face certificate, the largest `boss_radius` gap classes
+are resizes whose swept wall really meets the block: the certificate
+cannot clear them, so only the verify-after boolean rung
+(`push_pull/wall_boolean.rs`) can build them, and on main its witness
+construction failed inside the GFA. On main at `818e4774` (after #2157):
+
+| Class (`boss_radius`, `gap`, `unproven`) | Main |
+| --- | ---: |
+| partial-wall sweep may contact a source edge | 94 |
+| `cylinder-diameter-unbuildable` `wall_meets_face` | 35 |
+| `partial_wall_side_tangency` | 26 |
+| resized partial wall no longer cuts its side plane | 18 |
+
+### Buckets
+
+Each of the 174 cases of these classes on `83f47a40` was replayed with the
+ladder's declines traced:
+
+| Where the boolean rung stopped | Cases | Seeds |
+| --- | ---: | --- |
+| witness strip refused by the GFA | 67 | 31, 57, 125, 170, 441, 514, 561, 594, 749, 778, 869, 909, 992 and others |
+| a wall neighbour is a blend (the twin re-solves the seam chamfer) | 40 | #2074 |
+| no boolean rung: the journaled or group route (`wall_meets_face`) | 36 | #2073 |
+| witness cutter refused by the GFA | 21 | 78, 213, 254, 369, 903 |
+| witness fuse refused | 6 | 665 |
+| a surface point could not be measured | 3 | 347 (#2075) |
+| a face the new wall reaches is not a block face | 1 | 449 |
+
+### Root causes and fixes
+
+Shrinking seed 57 (a boss past the block's `x_max` side and over its
+`y_min` side, twice the block's height) found three defects in its strip,
+each needed:
+
+- **Coplanar chords of arcs the target already carries**
+  (`pave_filler/phase_ff_coplanar.rs`). The cutter's cap and the block's
+  top are coplanar, and the coplanar phase sectioned the cap's rim arcs
+  across the top by their chords, although phase FF had already sectioned
+  the top with the cutter wall along the same circle, over a longer
+  stretch. The splitter then met a lens of chord and arc. The phase now
+  skips the chord only when one section of the target with the face the
+  arc bounds lies on the arc's own circle and its parameter range holds
+  the whole arc, read from the arc's two vertices in the section circle's
+  own angle (no frame). Both comparisons are at rounding, not tolerance:
+  each centre coordinate within 64 units of `f64::EPSILON` at its own
+  magnitude (or the radius), radius at the radius's, and the range short
+  of the arc by at most that bound at the circles' coordinate magnitude
+  (sections often end at the arc's own end vertex; on the generator's
+  cases the circles agree bit for bit or within `4e-15` and the
+  shortfalls are below `1e-15`). Where that bound exceeds a sixteenth of
+  the linear tolerance (coordinates beyond about `4e5`), the arithmetic
+  cannot tell a short section from a covering one, and the chord is kept
+  as on main; the generator's coordinates stay below `1e4`. That section is the bounding face's
+  own trace along the edge, which later passes drop only where it is
+  certified off the target, so the target keeps the edge's exact trace
+  and the chord is only a wrong copy. Unlike the coverage proofs the
+  [tangent-side review](#witness-strips-at-a-tangent-side) refused, it
+  never pieces coverage together from sections of other faces, and a
+  descending arc keeps the chord. Every repro from those four rounds still
+  gets main's chord.
+- **The unified boss wall's interior sample** (`builder/mod.rs`). A boss
+  wall unified across the block's top is a band whose bottom rim steps
+  round the block (two rulings and an arc on the top) and whose top rim is
+  an inner circle. The boundary-centroid sample landed off it, in the part
+  of the cylinder the block fills.
+- **The unified boss wall in the ray classifier**
+  (`classifier/ray_cast.rs`). No cylinder model read that band, so it fell
+  to the planar polygon fallback and the disc piece of the strip was
+  classified outside the source.
+
+Both wall fixes read the face with a new exact model
+(`crates/algo/src/ruling_trim.rs`): a cylinder face bounded only by
+rulings and by arcs of circles across the axis is, along any ruling, the
+set of levels with an odd number of arc crossings below them. That needs
+no closed loop in the chart and counts a slit twice. Every breakpoint is
+a vertex's own chart angle, so an arc ends exactly where its neighbouring
+ruling stands, wherever the face is placed, and the reading declines a
+face whose vertices disagree with its edges, or a rim tilted off the
+axis's normal plane by more than its margin (a rim of radius `R` tilted
+by `θ` rises and falls by `R sin θ`). Points within ten linear
+tolerances plus a margin (the face's loosest stated tolerance and a
+rounding bound at its coordinates' magnitude) of a ruling, an arc level
+or an arc end are undecided, and so is any ruling the boundary crosses an
+odd number of times: the ray is then flagged suspicious, as for the other
+models. The sample is kept wherever the trim decides it is on the face;
+otherwise it moves to the first gap between breakpoints, widest first,
+whose ruling the trim decides is on the face, and with none the sample is
+refused. A cylinder face the ruling trim does not read keeps its sample
+only where its chart outlines (`chart_trim.rs`, the classifier's
+outline model) put it inside the outer outline and outside every hole,
+clear of each by ten linear tolerances plus twice its chord error. A
+sample within the coarse outlines' chord error (the boundary-centroid
+sample of a sliver face often is) is read again against outlines refined
+until every chord is within a quarter of its clearance; else the middle of
+the outer outline's parameter box is tried the same way, and with neither
+decided the sample is refused. The refinement keeps main's sample: on the
+hammer holder's letter pocket (`regress_entity_evolution_gate.rs`), which
+reaches it on 72 faces, the test runs in 16.3 s against main's 15.2 s
+(debug build). The classifier model is
+tried only after every existing cylinder model has declined the face.
+
+Seed 369's cutter showed the fourth: **a seam on the wall's mirror line**.
+The witness puts its cylinders' seam on the clearest of sixteen
+directions, and where the prism is symmetric about the wall that is the
+mirror line, where the cylinder less the prism refuses (one of its loops
+is discarded as incomplete). Any other seam builds. The plan now keeps the
+three clearest directions, preferred first, and `construct_witness` retries
+the whole construction on a fresh arena with the next only when the engine
+refuses one. A seam only places a vertex on each circle, so every attempt
+builds the same body, which the rung still accepts only against the edit's
+reading.
+
+### Results
+
+Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`
+profile, on main at `818e4774` (after #2157), with the review's fixes
+below. Both columns are fresh runs at the same time, 4 workers each; the
+baseline is regenerated from the second.
+
+| Verdict | Main | With the fix |
+| --- | ---: | ---: |
+| `pass` | 3,428 | 3,471 |
+| `gap` | 741 | 698 |
+| `mislabelled_limit` | 0 | 0 |
+| `limit` | 395 | 395 |
+| `wrong` | 0 | 0 |
+| `inconclusive` | 344 | 344 |
+| `skipped` | 1,092 | 1,092 |
+
+The gap rate falls from 0.1624 to 0.1529. All 43 changed cases are
+`boss_radius` gaps moving to `pass`; no case that passes on main stops
+passing, and no other case changes class. Every new pass matches its
+twin's census.
+
+| Class (`boss_radius`, `gap`, `unproven`) | Main | With the fix | Newly passing |
+| --- | ---: | ---: | --- |
+| partial-wall sweep may contact a source edge | 94 | 81 | seeds 57, 213, 369, 385, 869, 909 (rungs 4–5), 383 (rung 5) |
+| `partial_wall_side_tangency` | 26 | 4 | seeds 125 and 514 (all rungs), 254 (rungs 0–4), 105 (rungs 3–5), 585 (rungs 3–4) |
+| rebuilt analytic edge lost its source trim branch | 3 | 2 | seed 734 (rung 0) |
+| partial-wall vertex does not slide along an outward edge | 13 | 6 | seeds 435 and 526 (rungs 4–5), 830 (rungs 3–5) |
+
+Of the 35 newly passing cases in the targeted classes, the three GFA fixes
+alone build 26 and the seam retry 9 (seeds 213, 254 and 369). The other 8
+are in classes whose rebuild refuses for its own reason, and the boolean
+rung now builds them too. The review's tightening (the chord guard at
+rounding, the ruling trim's margin and refusal) keeps all 43: the same
+cases passed before it, on `83f47a40` and here.
+
+Both runs pass the gate against main's committed baseline, and main's run
+reproduces it exactly. The regenerated baseline differs from it only in
+the four classes above, all lower, and the 43 passes.
+
+Latency (edit under test), the two runs side by side:
+
+| Cases | Main median | With the fix median |
+| --- | ---: | ---: |
+| `boss_radius` passing in both (1,958) | 61.7 ms | 60.2 ms |
+| `move_face` passing in both (1,231) | 23.6 ms | 23.7 ms |
+| `blend_radius` passing in both (239) | 123.8 ms | 123.3 ms |
+| `boss_radius` refused in both (432) | 30.3 ms | 30.5 ms |
+| newly passing (43) | refused | 406 ms (p90 527 ms) |
+| every decided case (4,908) | 29.0 ms | 29.2 ms |
+
+The per-case ratio for cases passing in both has median 1.00 (p10 0.96,
+p90 1.05), the same for `move_face`, which this change does not reach, as
+for `boss_radius`. The largest ratios (seeds 563 and 499, up to 2.4x in
+the paired runs) were timed again alone, three times each with each
+binary, and agree with main within 2 %. Earlier pairs of runs on
+`76ed21d3`, `42a6d75d` and `83f47a40` gave 49, 43 and 43 gaps to pass,
+none lost. The new passes pay for the boolean rung's witness and its
+point-by-point check against the reading.
+
+### Tests
+
+- `crates/operations/tests/regress_boss_resize_wall_contact.rs`: seed 57
+  rung 4 and seed 369 rung 4 through `resize_cylindrical_face`, against
+  closed-form volumes (the block, the disc above it, and the disc's
+  footprint outside it), an exact census, validation, a watertight mesh
+  and ray-cast probes; seed 561 rung 2, whose strip still fails, refuses
+  `unproven` with the arena's image (handle slots included) unchanged.
+  The results carry one validator warning, that a boss wall unified
+  across the block's top runs its seam both ways round a stepped rim; the
+  part built fresh at seed 57's new radius carries it too.
+- Unit tests in `phase_ff_coplanar.rs`: an arc within its own face's
+  section of the target adds no chord at radii `1e-3` to `1e3`, centred at
+  the origin and `1e4` out, with the section stored a period away; a
+  section short of either end by `1e-5`, `8e-6` or `8e-7` radians, a
+  concentric section `5e-7` or `1e-9` relatively larger, a section centred
+  `5e-7` off the arc's plane, one of another face, and a descending arc
+  keep main's chord; `1e6` and `1e9` out, or at radius `1e6`, every arc
+  keeps its chord.
+- Unit tests in `ruling_trim.rs`: a stepped band read by parity and its
+  interior point, a slit with material on both sides, a stepped R2 wall
+  read exactly or undecided (never wrong) just either side of its step's
+  rulings with the wall at the origin and moved to `1e6`, `1e9` and
+  `1e12`, a wall `1e-5` wide whose sample moves into its own angular
+  range, a band thinner than the margin with no interior point, and an
+  R `1e8` wall whose top rim tilts `5e-13` (not read; square or tilted
+  `1e-17` it reads, and decides the point above the rim off the face).
+- Unit tests in `builder/mod.rs`: a sample the ruling trim rejects moves
+  onto the face, and where the trim decides no point the sample is
+  refused (`ClassificationFailed`); a wall `5e-7` wide, which neither the
+  ruling trim nor its chart outlines decide, refuses the sample off it,
+  and a quarter wall keeps a sample its outlines decide (one `2e-4` from
+  a ruling, inside the coarse chord error, once they are refined) and
+  moves one off it to the middle. The hammer holder's letter-pocket
+  booleans (`regress_entity_evolution_gate.rs`), whose sliver faces the
+  unrefined check refused, keep their results.
+- `crates/io/tests/gecko_boss_diameter_resize.rs`: the Gentle-Gecko boss
+  grown to r18, r20 and r40 (past the block's back face, and at r40 over
+  the whole block) refused on main; the plain resize now builds them
+  through the boolean rung. Each is checked against the closed-form
+  volume of the block fused with the new cylinder over the boss's height
+  (to `1e-9`; at r40 `57600 π`), strict validation, a watertight mesh and
+  material probes either side of the new wall below and above the block
+  top and at the block's far corner, with the source unchanged. The
+  journaled resize still refuses them, and zero or negative radii stay
+  invalid input, each with the arena byte-identical.
+- Tests that pinned these cases' refusals now check the built parts:
+  seed 57 at r11 against its fresh twin
+  (`regress_boss_resize_curved_clearance.rs`); seed 57 at r8.75 keeps the
+  journaled refusal and builds the fresh part through the plain resize
+  (`regress_boss_resize_verify_after.rs`); seed 514's strip builds at scale
+  0.01 as at 1 and 100, and its resizes to r5.5 and r11 build against
+  closed-form volumes and material (`regress_boss_tangent_witness_booleans.rs`).
+
+### Review
+
+An independent review (`gpt-6.2-sol`, high effort) of the first version
+found three blocking defects, each fixed with a test that fails on it:
+
+- **The ruling trim misread a translated wall.** Arc ends were rebuilt
+  from the start vertex and the parameter sweep, rulings read from their
+  vertices: moved to `1e12`, a ray `2.8e-5` short of a ruling fell between
+  the two and counted an odd number of crossings as clean. Every
+  breakpoint is now a vertex's own chart angle, the margin carries the
+  rounding at the face's coordinate magnitude and its stated tolerances,
+  and an odd count is undecided.
+- **The chord guard accepted partial coverage and a nearby circle.** A
+  section `8e-7` short of the arc, or concentric with a radius `5e-7`
+  larger, suppressed the chord under the ten-tolerance slack. Both
+  comparisons are now at rounding.
+- **The sample repair could return the rejected sample.** It probed only
+  the widest angular gap, the part of the cylinder a narrow face leaves
+  out, and fell back to the sample. It now tries every gap, widest first,
+  keeps only a point the trim decides is on the face, and refuses
+  otherwise.
+
+A re-check of those fixes (same reviewer) found three more holes, each
+fixed with a test that fails on `e815e365`:
+
+- **A tilted rim lost a crossing.** The ruling trim accepted a circle
+  whose normal was within `1e-12` of the axis as one level. On an R `1e8`
+  wall a top rim tilted `5e-13` rises `5e-5` at a quarter turn, and a ray
+  at `10.00002` below it was counted as missing the wall. A rim is now one
+  level only when its rise, `R sin θ` plus the cross product's rounding,
+  fits inside the margin, so any point within it is undecided; otherwise
+  the face is not read.
+- **The chord guard's slack grew with world coordinates.** An R1 arc
+  centred `1e9` out hid an `8e-6` shortfall under `1.4e-5` of rounding,
+  and the centres' distance hid a `5e-7` shift in `z` under the large `x`.
+  Centres are now compared coordinate by coordinate, each at its own
+  magnitude, and the chord is skipped only while the rounding bound is at
+  most a sixteenth of the tolerance; farther out it is kept, as on main.
+- **The sample repair passed a point when the ruling trim declined.** A
+  wall `5e-7` wide is narrower than the trim's slack, so the repair
+  returned the boundary-centroid sample, `1e-4` off the face. Every other
+  cylinder face's sample is now kept only where its chart outlines decide
+  it is on the face (refined to the sample's clearance when the coarse
+  ones cannot), else their box's middle, else it is refused.
+
+A second re-check found two more, each fixed with a test that fails on
+`8182a3aa`; the generator run after the fixes matched the run before them
+case for case, and the baseline did not change:
+
+- **The chart-outline sample could sit within a boundary tolerance.** The
+  outlines' band (ten linear tolerances plus twice their chord error,
+  about `4.35e-4` on an R1 quarter wall) is smaller than a ruling whose
+  stated tolerance is `0.002001`, so a sample `0.001005` from the ruling
+  was kept although its p-curve, bowing `0.002` into the face, puts the
+  sample outside. The band now clears the largest tolerance any boundary
+  edge or vertex states.
+- **The chord guard read the arc from its vertices only.** An R1 arc with
+  domain `[-0.8, 0.8]` and both vertices `8e-6` back along the circle
+  (within their `8.1e-6` tolerance) let a section ending at `0.799993`
+  skip the chord, leaving `7e-6` of the arc uncovered. The section must now
+  also hold the arc the edge's own domain defines.
+
+A third re-check found three more, each fixed with a test that fails on
+`fa2911ce`; the generator run after the fixes again matched the run before
+them case for case, and the baseline did not change:
+
+- **The fallback could sample the other side of the face.** Rims stored as
+  straight chords at `x = 0.1` of a unit cylinder, with p-curves running
+  the other way round through `u = π` within their stated tolerance
+  (`1.101`), put the projected outline on the short side and the face on
+  the long one, and the projected box's middle was returned. A face whose
+  largest boundary tolerance is over a sixteenth of its radius or chart
+  extent is now refused, and any other sample must be decided on the face
+  both by the projected outline and by an outline read from the stored
+  p-curves (each with its own certified chord bound and the band).
+- **A whole-turn section lost its arc at its parameter seam.** A section
+  over `[0.799993 − 2π, 0.799993]` holds every arc, but the arc's end past
+  the seam failed the range test. A section running the whole turn now
+  holds any arc.
+- **Each domain end was wrapped on its own.** Vertices half a turn from
+  their arc's domain (tolerance `2.001`) put the two ends' offsets either
+  side of the branch cut, both read as zero, and a section holding none of
+  the domain's arc skipped the chord. The domain's start is now read
+  beside the vertices' start and its end one sweep on, each end must lie
+  within its vertex's tolerance (at most sixteen linear tolerances) of the
+  vertices' end, and the section must hold both arcs.
+
+A fourth re-check found three more, and an audit of the new certificate
+code for the same hole classes found three of its own. Each is fixed with
+a test that fails on `e65191a2`. The fixes shrink what is certified rather
+than add to it, and the generator run after them matched the run before
+them case for case; the baseline did not change.
+
+- **A section short of a whole turn was read as one.** The whole-turn
+  allowance in the contained-arc guard grew with the centre's coordinates.
+  On a unit circle centred `1e5` out, a section over `[1 + 2e-9, 1 + 2π]`
+  held an arc over `[0.5, 1.5]` that it misses by `2e-9`. No section is read
+  as a whole turn any more, so the seam repros of the third re-check now
+  keep their chord. The remaining slack was then at most `tol / 16` as a
+  length on the circle; the fifth re-check cut it to the rounding of the
+  angles computed.
+- **A wire mixing p-curves and model curves was read with no bound.** Its
+  p-curve outline took a model edge's projection with the 3D chord bound
+  doubled. A line from chart `(0, 0)` to `(0.4, 1)` on a unit cylinder runs
+  `6.8e-6` off its developed chord over a thirty-second of its length,
+  which that bound did not see. Such a face is now refused. Refusing every
+  face with an edge storing no p-curve was tried too. It breaks the
+  hammer-holder letter-pocket booleans, which pass on `main`, so a wire
+  storing no p-curve is still read only by its projection.
+- **A p-curve grid could stop short of its trim.** Over `[-1e16, 1]` the
+  last sample rounded to `0`, and a spike at `t = 0.5` (knots
+  `[-1e16, -1e16, 0, 0.5, 1, 1]`) was never sampled or bounded. Each p-curve
+  is now sampled over exactly its trim, through every knot inside it, and a
+  grid that does not strictly increase is refused. The projected outline's
+  grid ends exactly at its domain too, and has no bound when rounding
+  breaks it.
+- **Audit: the ruling trim turned lengths into angles as `d / R`.** A point
+  `d` from a ruling in the model can be `2 asin(d / 2R)` round from it.
+  With a stated tolerance of `0.5` on a unit wall, a point `0.503` round
+  (`0.4977` away) was decided. The undecided band now uses the chord's angle.
+- **Audit: the contained-arc guard lifted sections far out in their
+  parameter.** A section over `[0.5 + 1e8 · 2π, 1.5 + 1e8 · 2π]` (as
+  stored) really misses the arc's last `7.8e-8`, but the lift by whole turns
+  read it as holding the arc. Sections more than two turns from zero now
+  keep the chord, and only the lift's own rounding is allowed for it.
+
+A fifth re-check found two more. Each is fixed by declining more, with a
+test that fails on `5e1049b3`:
+
+- **A loose ruling could empty a ray vote.** On a unit cylinder sector over
+  world azimuths `[π/4 − 0.503, π/4 + 1]` whose lower ruling states a
+  tolerance of `0.5`, every ray from a point at radius `0.9998` and azimuth
+  `π/4` leaves through the wall inside that ruling's band, so every hit
+  was undecided and the vote called the point outside. The ruling trim now
+  reads a face only when its margin is small against it: within a
+  sixteenth of the radius and of the arcs' height range, and spanning a
+  chord whose angle is within a sixteenth of the widest arc's. Any other
+  face takes the models it took on `main`.
+- **The contained-arc guard still allowed `tol / 16` at a section's end.**
+  On the unit circle centred `1e5` out, a section over
+  `[1 + 2e-9, 1 + 2π]` held an arc over `[0.5, 1 + 1e-9]` within the
+  `1.42e-9` of slack, `1e-9` short. The arc's ends are now compared with
+  the section's range allowing only the rounding of the angles computed
+  (the centre's subtraction at the operands' magnitude, the dot products,
+  `atan2` and the lift by whole turns; about `9e-11` there).
+
+### Follow-ups
+
+- **Witness strips still refused (46 cases; seeds 31, 170, 441, 561, 594,
+  749, 778 and 992).** Seeds 31 and 441 are the pinched block top that
+  same-domain grouping joins (#2072); the others are not yet bucketed.
+- **Witness cutters still refused (12; seeds 78 and 903).** No seam of the
+  three tried builds.
+- **Blend neighbours (40, #2074)**, **the journaled and group routes'
+  `wall_meets_face` (35, #2073)**, **side planes the resized wall no
+  longer cuts (18)**, **unmeasurable points (3, seed 347,
+  #2075)** and **seeds 449 and 665** (a face the new wall reaches is not a
+  block face) are unchanged.

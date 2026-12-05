@@ -25,8 +25,9 @@
 //! the part built fresh at the new radius with the same blends: strict
 //! validation, a closed manifold mesh, the face census by surface type, the
 //! volume within `1e-9`, and every B-rep vertex of each body on a face of
-//! the other. Resizes whose sweep really meets a source edge still refuse,
-//! and leave the source byte for byte as it was.
+//! the other. Resizes whose sweep really meets a source edge refuse, and
+//! leave the source byte for byte as it was, unless the verify-after rungs
+//! build them (seed 57).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -415,12 +416,13 @@ fn a_cap_chord_shortens_as_the_boss_shrinks() {
     }
 }
 
-/// Seed 57, rung 5: an r7.25 boss tangent to the block's `y_min` side grows
-/// to r11 over the block corner it stands outside. The bottom edge of that
+/// Seed 57, rung 5: an r7.25 boss standing outside the block's corner, over
+/// its `y_min` side, grows to r11 over that corner. The bottom edge of that
 /// side really meets the sweep, so the certificate refuses as on main; the
-/// boolean rung that would build the new topology fails in the engine.
+/// boolean rung builds the new topology now that its witness builds
+/// (`tests/regress_boss_resize_wall_contact.rs` has rung 4).
 #[test]
-fn a_growing_boss_that_swallows_a_block_corner_still_refuses() {
+fn a_growing_boss_that_swallows_a_block_corner_builds() {
     let part = Part {
         min: [16.5, -38.0],
         size: [45.0, 57.0, 22.0],
@@ -429,12 +431,7 @@ fn a_growing_boss_that_swallows_a_block_corner_still_refuses() {
         height: 44.0,
         blends: &[],
     };
-    assert_refuses_unchanged(
-        part,
-        11.0,
-        RefusalKind::Unproven,
-        "partial-wall sweep may contact a source edge",
-    );
+    assert_resize_matches_twin(part, 11.0);
 }
 
 /// Seed 45, rung 5: the same with seam chamfers and a chamfered top edge,

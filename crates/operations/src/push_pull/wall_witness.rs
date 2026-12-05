@@ -32,6 +32,7 @@
 //! across the wall's angular gap and fails shell assembly, so the witness
 //! never fuses onto the old wall or cuts across it with a plane.
 
+use remus_math::compact_sort::CompactSort;
 use remus_math::surfaces::CylindricalSurface;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
@@ -52,6 +53,9 @@ const OUTER_REACH: f64 = 0.02;
 const AXIAL_REACH: f64 = 0.05;
 /// Seam directions tried for the witness's cylinders.
 const SEAM_CANDIDATES: usize = 16;
+/// How many other seam directions the construction falls back to when the
+/// boolean engine refuses it with the first.
+const SEAM_RETRIES: usize = 2;
 
 fn refuse<T>(reason: &str) -> Result<T, Disagreement> {
     Err(Disagreement(format!("witness: {reason}")))
@@ -145,8 +149,10 @@ pub(super) struct WitnessPlan {
     /// The wall's base point and height along the axis.
     base: Point3,
     height: f64,
-    /// The seam direction of the witness's cylinders.
-    seam: Vec3,
+    /// The seam directions of the witness's cylinders, the preferred one
+    /// first: the construction falls back to the others, in order, only when
+    /// the boolean engine refuses it with the ones before.
+    seams: Vec<Vec3>,
     /// The hidden prism's floor polygon (world points) and its height, when
     /// the wall has sides.
     hidden: Option<(Vec<Point3>, f64)>,
@@ -180,14 +186,21 @@ pub(super) fn plan_witness(
     let (u, v) = frame(cylinder)?;
     let origin = cylinder.origin();
     let level = |point: Point3| (point - origin).dot(axis);
-    let (seam, hidden, prism) = match hidden {
-        Some(HiddenPrism {
-            floor,
-            height,
-            seam,
-            prism,
-        }) => (seam, Some((floor, height)), Some(prism)),
-        None => (cylinder.x_axis(), None, None),
+    let (seams, hidden, prism) = if let Some(HiddenPrism {
+        floor,
+        height,
+        seams,
+        prism,
+    }) = hidden
+    {
+        (seams, Some((floor, height)), Some(prism))
+    } else {
+        // No sides: any direction is clear. The others turn one candidate
+        // step either way off the cylinder's own.
+        let (x, y) = (cylinder.x_axis(), cylinder.y_axis());
+        #[allow(clippy::cast_precision_loss)]
+        let (sin, cos) = (std::f64::consts::TAU / SEAM_CANDIDATES as f64).sin_cos();
+        (vec![x, x * cos + y * sin, x * cos - y * sin], None, None)
     };
     Ok(WitnessPlan {
         reading: Reading {
@@ -204,7 +217,7 @@ pub(super) fn plan_witness(
         },
         base,
         height,
-        seam,
+        seams,
         hidden,
     })
 }
@@ -212,17 +225,45 @@ pub(super) fn plan_witness(
 /// Build the witness `plan` describes from the untouched `source`, on a
 /// private arena: strip the old boss with the boolean engine, fuse the
 /// cylinder at the new radius, unify.
+///
+/// The seam direction of the construction's cylinders is the plan's first.
+/// When the boolean engine refuses a step with it, the whole construction is
+/// repeated, on a fresh arena, with each of the plan's other seam directions
+/// in turn. The seam only places a vertex on each circle, so every attempt
+/// builds the same body; the engine can refuse one placement (a seam on the
+/// wall's mirror line, where the prism's side meets the cylinder
+/// symmetrically about it) and build another. The first refusal is
+/// returned when every attempt is refused.
 pub(super) fn construct_witness(
     source: &Topology,
     solid: SolidId,
     plan: &WitnessPlan,
 ) -> Result<(Topology, SolidId), Disagreement> {
+    let mut first = None;
+    for seam in &plan.seams {
+        match construct_with_seam(source, solid, plan, *seam) {
+            Ok(built) => return Ok(built),
+            Err(refusal) => {
+                first.get_or_insert(refusal);
+            }
+        }
+    }
+    Err(first.unwrap_or_else(|| Disagreement("witness: no seam direction".into())))
+}
+
+/// [`construct_witness`] with one seam direction.
+fn construct_with_seam(
+    source: &Topology,
+    solid: SolidId,
+    plan: &WitnessPlan,
+    seam: Vec3,
+) -> Result<(Topology, SolidId), Disagreement> {
     let WitnessPlan {
         reading,
         base,
         height,
-        seam,
         hidden,
+        ..
     } = plan;
     let (axis, over) = (reading.axis, reading.over);
     let mut scratch = Topology::new();
@@ -243,7 +284,7 @@ pub(super) fn construct_witness(
         &mut scratch,
         *base - axis * over,
         axis,
-        *seam,
+        seam,
         reading.reach,
         over.mul_add(2.0, *height),
     )?;
@@ -251,14 +292,7 @@ pub(super) fn construct_witness(
         boss = boolean(&mut scratch, BooleanOp::Cut, boss, hidden).map_err(step("cutter"))?;
     }
     let stripped = boolean(&mut scratch, BooleanOp::Cut, copied, boss).map_err(step("strip"))?;
-    let wall = place_cylinder(
-        &mut scratch,
-        *base,
-        axis,
-        *seam,
-        reading.new_radius,
-        *height,
-    )?;
+    let wall = place_cylinder(&mut scratch, *base, axis, seam, reading.new_radius, *height)?;
     let result = boolean(&mut scratch, BooleanOp::Fuse, stripped, wall).map_err(step("fuse"))?;
     crate::heal::unify_faces_checked(&mut scratch, result).map_err(step("unify"))?;
     Ok((scratch, result))
@@ -374,7 +408,7 @@ fn hidden_prism(
             .map(|&([nu, nv, offset], _)| nu.mul_add(x, nv * y) - offset)
             .fold(f64::NEG_INFINITY, f64::max)
     };
-    let (seam_clearance, seam) = (0..SEAM_CANDIDATES)
+    let mut candidates: Vec<(f64, Vec3)> = (0..SEAM_CANDIDATES)
         .map(|step| {
             #[allow(clippy::cast_precision_loss)]
             let angle = std::f64::consts::TAU * step as f64 / SEAM_CANDIDATES as f64;
@@ -385,14 +419,18 @@ fn hidden_prism(
                 .fold(f64::INFINITY, f64::min);
             (clear, u * cos + v * sin)
         })
-        .fold((f64::NEG_INFINITY, u), |best, candidate| {
-            if candidate.0 > best.0 {
-                candidate
-            } else {
-                best
-            }
-        });
-    if seam_clearance <= reach * 1e-3 {
+        .filter(|(clear, _)| !clear.is_nan())
+        .collect();
+    // Clearest first; among equals, the earlier direction (a stable sort),
+    // so the first is the direction a single pick takes.
+    candidates.compact_sort_by(|a, b| b.0.total_cmp(&a.0));
+    let seams: Vec<Vec3> = candidates
+        .iter()
+        .take_while(|&&(clear, _)| clear > reach * 1e-3)
+        .take(1 + SEAM_RETRIES)
+        .map(|&(_, seam)| seam)
+        .collect();
+    if seams.is_empty() {
         return refuse("no seam direction clears the wall's sides");
     }
 
@@ -418,7 +456,7 @@ fn hidden_prism(
             .map(|&[x, y]| floor + u * x + v * y)
             .collect(),
         height: hi - lo,
-        seam,
+        seams,
         prism: Prism {
             planes: supports.values().map(|&(plane, _)| plane).collect(),
             levels: [lo, hi],
@@ -428,12 +466,12 @@ fn hidden_prism(
 
 /// The prism behind a partial wall's side planes, as [`hidden_prism`] reads
 /// it: the floor polygon to extrude along the axis by `height`, the seam
-/// direction for the witness's cylinders, and the prism as the reading
-/// states it.
+/// directions for the witness's cylinders (preferred first), and the prism
+/// as the reading states it.
 struct HiddenPrism {
     floor: Vec<Point3>,
     height: f64,
-    seam: Vec3,
+    seams: Vec<Vec3>,
     prism: Prism,
 }
 
