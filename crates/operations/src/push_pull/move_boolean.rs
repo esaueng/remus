@@ -615,7 +615,7 @@ fn read_section(
     // narrowest extent (the box is the measuring one, which samples edge
     // bulges), does too. An inward move declines every blend beside it.
     for face in blends {
-        if way != Way::Outward || !blend_clear_of_slab(topo, solid, face, &slab)? {
+        if way != Way::Outward || !blend_clear_of_slab(topo, solid, face, &slab) {
             return disagree("a face the move extends meets a blend");
         }
     }
@@ -1747,19 +1747,18 @@ fn construction_understands(
 
 /// The blend group of `blend` is clear of the outward `slab`: recognized,
 /// every sharp edge's whole carrier clear of the closed slab grown by its
-/// margin (a line in closed form, a circle by its exact box), and every
-/// member face's box, grown by its narrowest extent, clear too.
-fn blend_clear_of_slab(
-    topo: &Topology,
-    solid: SolidId,
-    blend: FaceId,
-    slab: &Slab,
-) -> Result<bool, Disagreement> {
+/// margin (a line by a clip with outward error bounds, a circle by a box
+/// that contains it), so the faces the move extends keep clear of the
+/// group's continuation, and every member face's certified enclosure
+/// ([`remus_offset::conservative_face_box`]) clear too, so the group as it
+/// stands does. Both must hold; a carrier or face no sound bound reads
+/// keeps the group in the slab's way.
+fn blend_clear_of_slab(topo: &Topology, solid: SolidId, blend: FaceId, slab: &Slab) -> bool {
     let Ok(cluster) = crate::blend_cluster::recognize_blend_cluster(topo, solid, blend) else {
-        return Ok(false);
+        return false;
     };
     if !cluster.seed_is_member {
-        return Ok(false);
+        return false;
     }
     let margin = slab_margin(slab);
     for sharp in &cluster.sharp_edges {
@@ -1771,48 +1770,104 @@ fn blend_clear_of_slab(
                 center,
                 axis,
                 radius,
-            } => {
-                // The circle lies in its plane: along each coordinate it
-                // reaches `radius · √(1 − axisᵢ²)` from its centre.
-                let reach = |a: f64| radius * (1.0 - a * a).max(0.0).sqrt();
-                let half = Vec3::new(reach(axis.x()), reach(axis.y()), reach(axis.z()));
-                let bounds = remus_math::aabb::Aabb3 {
-                    min: center - half,
-                    max: center + half,
-                };
-                box_clear_of_slab(&bounds, slab, margin)
-            }
+            } => circle_clear_of_slab(center, axis, radius, slab, margin),
         };
         if !clear {
-            return Ok(false);
+            return false;
         }
     }
+    let linear = remus_math::tolerance::Tolerance::default().linear;
     for member in &cluster.members {
         for &face in &member.faces {
-            let bounds = crate::measure::face_bounding_box(topo, face)?;
-            let size = bounds.max - bounds.min;
-            let width = size.x().min(size.y()).min(size.z());
-            if !box_clear_of_slab(&bounds, slab, margin + width) {
-                return Ok(false);
+            let Some(bounds) = remus_offset::conservative_face_box(topo, face, linear)
+                .ok()
+                .flatten()
+            else {
+                return false;
+            };
+            if !box_clear_of_slab(&bounds, slab, margin) {
+                return false;
             }
         }
     }
-    Ok(true)
+    true
 }
 
-/// The whole line through `point` along `direction` meets the closed slab
-/// grown by `margin`: its parameter interval clipped by each of the slab's
-/// half-spaces stays non-empty.
+/// The whole circle about `center` in the plane normal to `axis` with
+/// `radius` stands clear of the closed slab grown by `margin`. Along each
+/// coordinate the circle reaches `radius · |axis × eᵢ| / |axis|` from its
+/// centre, read from the other two components (`√(1 − aᵢ²)` cancels when
+/// `aᵢ` is near one) and widened by its rounding; the box of those reaches
+/// contains the circle.
+fn circle_clear_of_slab(center: Point3, axis: Vec3, radius: f64, slab: &Slab, margin: f64) -> bool {
+    let length = axis.length();
+    if !(length > 0.0 && length.is_finite() && radius.is_finite()) {
+        return false;
+    }
+    let [x, y, z] = [axis.x(), axis.y(), axis.z()];
+    let rounding = 16.0
+        * f64::EPSILON
+        * (radius.abs() + center.x().abs().max(center.y().abs()).max(center.z().abs()));
+    let reach = |a: f64, b: f64| radius.abs() * a.hypot(b) / length + rounding;
+    let half = Vec3::new(reach(y, z), reach(x, z), reach(x, y));
+    let bounds = remus_math::aabb::Aabb3 {
+        min: center - half,
+        max: center + half,
+    };
+    box_clear_of_slab(&bounds, slab, margin)
+}
+
+/// The largest absolute coordinate of `values`.
+fn largest(values: &[f64]) -> f64 {
+    values.iter().fold(0.0, |most, value| most.max(value.abs()))
+}
+
+/// The whole line through `point` along `direction` may meet the closed
+/// slab grown by `margin`: `false` only when no point of the line lies in it,
+/// with every rounding read outward.
+///
+/// The line is rebased at `q`, its point nearest the centre `c` of a box
+/// holding the grown slab; any point of the line in that box lies within the
+/// box's half-diagonal `R` of `c`, so within `R` of `q`. Along that stretch
+/// the line is clipped by each of the slab's half-spaces with its error
+/// bounds as slack: a half-space the line runs nearly parallel to bounds its
+/// parameter far outside the stretch instead of being read as parallel. A
+/// slab whose section is too acute to bound, or a degenerate direction,
+/// meets.
 fn line_meets_slab(point: Point3, direction: Vec3, slab: &Slab, margin: f64) -> bool {
+    let Some((center, half_diagonal)) = grown_slab_ball(slab, margin) else {
+        return true;
+    };
     let p = slab.local(point);
     let d = [
         direction.dot(slab.u),
         direction.dot(slab.v),
         direction.dot(slab.n),
     ];
-    let mut low = f64::NEG_INFINITY;
-    let mut high = f64::INFINITY;
-    // Each half-space `g·x ≤ bound` in the slab's frame.
+    let d2 = d[0].mul_add(d[0], d[1].mul_add(d[1], d[2] * d[2]));
+    if !(d2 > 0.0 && d2.is_finite() && p.iter().all(|c| c.is_finite())) {
+        return true;
+    }
+    let length = d2.sqrt();
+    let offset = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
+    let along = -offset[0].mul_add(d[0], offset[1].mul_add(d[1], offset[2] * d[2])) / d2;
+    let q = [
+        along.mul_add(d[0], p[0]),
+        along.mul_add(d[1], p[1]),
+        along.mul_add(d[2], p[2]),
+    ];
+    let eps = f64::EPSILON;
+    // How far the rebased point may stand from the true line, and how far
+    // its parameter may slide along it: the frame's rounding at the point's
+    // and the origin's magnitudes, and the rebasing's at `p`, `c` and `q`.
+    let world = largest(&[point.x(), point.y(), point.z()])
+        + largest(&[slab.origin.x(), slab.origin.y(), slab.origin.z()]);
+    let local = largest(&p) + largest(&center) + largest(&q) + along.abs() * length;
+    let shift = 64.0 * eps * (world + local);
+    let stretch = (half_diagonal + shift) / length * (1.0 + 64.0 * eps);
+    // Within the stretch, the rebased line stands within `slack` of the true
+    // line in every coordinate (the direction's rounding over the stretch).
+    let slack = shift + 64.0 * eps * stretch * length;
     let mut halves: Vec<([f64; 3], f64)> = slab
         .sides
         .iter()
@@ -1820,25 +1875,81 @@ fn line_meets_slab(point: Point3, direction: Vec3, slab: &Slab, margin: f64) -> 
         .collect();
     halves.push(([0.0, 0.0, -1.0], margin));
     halves.push(([0.0, 0.0, 1.0], slab.distance + margin));
+    let mut low = -stretch;
+    let mut high = stretch;
     for (g, bound) in halves {
-        let at = g[0].mul_add(p[0], g[1].mul_add(p[1], g[2] * p[2])) - bound;
+        let norm = g[0].abs() + g[1].abs() + g[2].abs();
+        let at = g[0].mul_add(q[0], g[1].mul_add(q[1], g[2] * q[2])) - bound;
         let rate = g[0].mul_add(d[0], g[1].mul_add(d[1], g[2] * d[2]));
-        if rate.abs() <= f64::EPSILON {
-            // Parallel: inside the half-space everywhere or nowhere; an
-            // undecided reading counts as meeting.
-            if at > margin {
+        let room = norm.mul_add(slack, 8.0 * eps * norm.mul_add(largest(&q), bound.abs()))
+            + 8.0 * eps * stretch * norm * length;
+        // `at + μ · rate ≤ room` for the parameters `μ` that may lie in the
+        // half-space.
+        if rate == 0.0 {
+            if at > room {
                 return false;
             }
             continue;
         }
-        let root = -at / rate;
+        let root = (room - at) / rate;
+        let widen = 8.0 * eps * root.abs() + f64::MIN_POSITIVE;
         if rate > 0.0 {
-            high = high.min(root);
+            high = high.min(root + widen);
         } else {
-            low = low.max(root);
+            low = low.max(root - widen);
+        }
+        if low > high {
+            return false;
         }
     }
-    low <= high
+    true
+}
+
+/// The centre and half-diagonal, in the slab's frame, of a box holding the
+/// slab grown by `margin`. Growing two sides that meet at a section corner
+/// with interior angle `φ` moves the corner by `margin / sin(φ / 2)`, so
+/// every corner is widened by that, read from the section's edges. `None`
+/// for a section with under three corners or a corner too acute to bound.
+fn grown_slab_ball(slab: &Slab, margin: f64) -> Option<([f64; 3], f64)> {
+    let section = &slab.section;
+    let count = section.len();
+    if count < 3 {
+        return None;
+    }
+    let mut lo = [f64::INFINITY; 2];
+    let mut hi = [f64::NEG_INFINITY; 2];
+    for k in 0..count {
+        let [s, t] = section[k];
+        let [ps, pt] = section[(k + count - 1) % count];
+        let [ns, nt] = section[(k + 1) % count];
+        let (into, out) = ([ps - s, pt - t], [ns - s, nt - t]);
+        let (a, b) = (into[0].hypot(into[1]), out[0].hypot(out[1]));
+        if !(a > 0.0 && b > 0.0) {
+            return None;
+        }
+        // The interior angle's half-angle sine from the edges' cosine.
+        let cos = into[0].mul_add(out[0], into[1] * out[1]) / (a * b);
+        let sin_half = ((1.0 - cos.clamp(-1.0, 1.0)) / 2.0).sqrt();
+        if sin_half < 1e-3 {
+            return None;
+        }
+        let reach = margin / sin_half * (1.0 + 1e-9) + 64.0 * f64::EPSILON * (s.abs() + t.abs());
+        lo = [lo[0].min(s - reach), lo[1].min(t - reach)];
+        hi = [hi[0].max(s + reach), hi[1].max(t + reach)];
+    }
+    let (w_lo, w_hi) = (-margin, slab.distance + margin);
+    let center = [
+        0.5 * (lo[0] + hi[0]),
+        0.5 * (lo[1] + hi[1]),
+        0.5 * (w_lo + w_hi),
+    ];
+    let half = [
+        0.5 * (hi[0] - lo[0]),
+        0.5 * (hi[1] - lo[1]),
+        0.5 * (w_hi - w_lo),
+    ];
+    let radius = half[0].hypot(half[1]).hypot(half[2]) * (1.0 + 1e-9);
+    (radius.is_finite() && center.iter().all(|c| c.is_finite())).then_some((center, radius))
 }
 
 /// The slab's largest extent: its depth or a section coordinate.
@@ -1871,8 +1982,29 @@ fn box_corners(bounds: &remus_math::aabb::Aabb3, slab: &Slab) -> Vec<[f64; 3]> {
 
 /// The box `bounds` stands more than `margin` off the closed slab: below
 /// the moved plane, past the slab's far level, or outside one of its sides.
+/// The corners' frame coordinates and the side readings are widened by
+/// their rounding at the box's, the origin's and the slab's magnitudes.
 fn box_clear_of_slab(bounds: &remus_math::aabb::Aabb3, slab: &Slab, margin: f64) -> bool {
     let corners = box_corners(bounds, slab);
+    let world = largest(&[
+        bounds.min.x(),
+        bounds.min.y(),
+        bounds.min.z(),
+        bounds.max.x(),
+        bounds.max.y(),
+        bounds.max.z(),
+    ]) + largest(&[slab.origin.x(), slab.origin.y(), slab.origin.z()]);
+    let local = corners.iter().fold(slab.distance.abs(), |most, corner| {
+        most.max(largest(corner))
+    });
+    let cut = slab
+        .sides
+        .iter()
+        .fold(0.0_f64, |most, &[_, _, c]| most.max(c.abs()));
+    if !(world.is_finite() && local.is_finite()) {
+        return false;
+    }
+    let margin = margin + 64.0 * f64::EPSILON * (world + local + cut);
     corners.iter().all(|&[_, _, w]| w < -margin)
         || corners.iter().all(|&[_, _, w]| w > slab.distance + margin)
         || slab.sides.iter().any(|&[a, b, c]| {
@@ -2235,6 +2367,93 @@ mod tests {
     use crate::primitives::{make_box, make_cylinder};
     use crate::transform::transform_solid;
     use remus_math::mat::Mat4;
+
+    /// A slab at `origin` along `n`, with the square section `[-h, h]²` on
+    /// the axes `u` and `v` and the given depth.
+    fn square_slab(origin: Point3, [n, u, v]: [Vec3; 3], h: f64, distance: f64) -> Slab {
+        Slab {
+            origin,
+            n,
+            u,
+            v,
+            sides: vec![[1.0, 0.0, h], [-1.0, 0.0, h], [0.0, 1.0, h], [0.0, -1.0, h]],
+            section: vec![[-h, -h], [h, -h], [h, h], [-h, h]],
+            distance,
+            side_faces: Vec::new(),
+            on: 0.0,
+        }
+    }
+
+    /// Review of #2173, finding 2a: a circle of radius 1024 about the axis
+    /// `(1, 2⁻²⁷, 0)` reaches `1024 · 2⁻²⁷ ≈ 7.63e-6` along x, where
+    /// `√(1 − aₓ²)` reads zero. A 0.001 slab from `x = 4e-6` along x, over
+    /// the circle's lowest point in y, holds part of it and is not read
+    /// clear; moved to `x = 1e-5`, past the reach and the 1.1e-6 margin, it
+    /// is.
+    #[test]
+    fn a_circle_nearly_normal_to_a_coordinate_still_reaches_along_it() {
+        let axes = [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ];
+        let axis = Vec3::new(1.0, 2f64.powi(-27), 0.0);
+        let center = Point3::new(0.0, 0.0, 0.0);
+        let near = square_slab(Point3::new(4e-6, -1024.0, 0.0), axes, 0.0005, 0.001);
+        let margin = slab_margin(&near);
+        assert!((margin - 1.1e-6).abs() < 1e-12);
+        // The circle's point farthest along x lies in the slab.
+        let lowest = Point3::new(1024.0 * 2f64.powi(-27), -1024.0, 0.0);
+        assert!(near.signed(near.local(lowest)) < 0.0);
+        assert!(!circle_clear_of_slab(center, axis, 1024.0, &near, margin));
+        let far = square_slab(Point3::new(1e-5, -1024.0, 0.0), axes, 0.0005, 0.001);
+        assert!(circle_clear_of_slab(center, axis, 1024.0, &far, margin));
+    }
+
+    /// Review of #2173, finding 2b: in the slab's frame, the line through
+    /// `(-2³⁶, 0.0005, -2⁻¹⁷)` along `(1, 0, 2⁻⁵³)` reaches the closed slab
+    /// at `(0, 0.0005, 0)`, though its rate across the levels is under one
+    /// ulp of one; it meets. Lines through `(0, 0.0005, -1e-5)`: level with
+    /// the slab's floor it misses, rising 1e-3 per unit it reaches the floor
+    /// at `s = 0.01`, outside the section, and rising 0.05 per unit it
+    /// reaches it at `s = 2e-4`, inside.
+    #[test]
+    fn a_line_nearly_parallel_to_the_slab_is_clipped_not_read_parallel() {
+        let axes = [
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ];
+        let slab = square_slab(Point3::new(0.0, 0.0, 0.0), axes, 0.0005, 0.001);
+        let margin = slab_margin(&slab);
+        let at = |[s, t, w]: [f64; 3]| slab.world([s, t, w]);
+        let along = |[s, t, w]: [f64; 3]| slab.u * s + slab.v * t + slab.n * w;
+        assert!(line_meets_slab(
+            at([-(2f64.powi(36)), 0.0005, -(2f64.powi(-17))]),
+            along([1.0, 0.0, 2f64.powi(-53)]),
+            &slab,
+            margin,
+        ));
+        let start = at([0.0, 0.0005, -1e-5]);
+        assert!(!line_meets_slab(
+            start,
+            along([1.0, 0.0, 0.0]),
+            &slab,
+            margin
+        ));
+        assert!(!line_meets_slab(
+            start,
+            along([1.0, 0.0, 1e-3]),
+            &slab,
+            margin
+        ));
+        assert!(line_meets_slab(
+            start,
+            along([1.0, 0.0, 0.05]),
+            &slab,
+            margin
+        ));
+    }
 
     /// The largest distance from `points` to the plane or cylinder: the
     /// dense-sampling reference the closed-form bound must not fall below.

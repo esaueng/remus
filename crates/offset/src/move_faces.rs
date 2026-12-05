@@ -5,6 +5,8 @@ mod partial_cylinder;
 mod quarter_cylinder;
 mod wall_corners;
 
+pub use partial_cylinder::conservative_face_box;
+
 pub use multi::{
     MAX_MULTI_MOVE_FACES, coplanar_group_distance, move_faces_multi,
     move_faces_multi_with_entity_map, move_faces_multi_with_face_map,

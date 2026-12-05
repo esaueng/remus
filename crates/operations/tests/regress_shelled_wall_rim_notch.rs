@@ -1554,7 +1554,8 @@ fn a_needle_through_a_slot_corner_is_refused_by_name() {
 /// plain partial-turn wall, so these cuts build. Every one of them is exact
 /// (the closed-form volume, validation, edge uses, a closed mesh, and
 /// material in and beside the groove, through the floor too) or refused by
-/// name, through the public boolean and the raw GFA.
+/// name, through the public boolean and the raw GFA. One cut through the
+/// floor (scale 0.1, r = 0.5) is pinned to build.
 #[test]
 fn a_cutter_in_the_plane_of_the_inner_wall_is_exact_or_refused() {
     use PointClassification::{Inside, Outside};
@@ -1578,9 +1579,12 @@ fn a_cutter_in_the_plane_of_the_inner_wall_is_exact_or_refused() {
             }
         };
     for s in SCALES {
-        for r in [0.5, 1.0, 1.5] {
+        for r in [0.5_f64, 1.0, 1.5] {
             for (span, through_the_floor) in [((10.0, 30.0), false), ((-10.0, 30.0), true)] {
                 let what = format!("wall-plane cutter r={r} span={span:?} scale {s}");
+                // Through the floor at scale 0.1, r = 0.5 builds exact: pinned.
+                let pinned =
+                    through_the_floor && (s - 0.1).abs() < 1e-12 && (r - 0.5).abs() < 1e-12;
                 let at = (96.0, 98.0);
                 let mut topo = Topology::new();
                 let body = shelled_box(&mut topo, s);
@@ -1592,7 +1596,7 @@ fn a_cutter_in_the_plane_of_the_inner_wall_is_exact_or_refused() {
                         assert_groove(&topo, result, s, r, through_the_floor, &what);
                     }
                     Err(OperationsError::ExactOnlyUnattainable) => {
-                        assert!(through_the_floor, "{what}: refused");
+                        assert!(through_the_floor && !pinned, "{what}: refused");
                     }
                     Err(other) => panic!("{what}: untyped refusal {other}"),
                 }

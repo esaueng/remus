@@ -302,8 +302,9 @@ fn block_side_moves_past_a_boss_with_a_round_far_from_the_slab() {
 /// boss r4.5 at (60.5, 33.75), 18.5 tall, the block's top `y_min` edge
 /// rounded R3. Moving `x_max` by 7.25 extends that edge, which a fresh part
 /// rounds over its new length; the slab fuse would leave it sharp, so the
-/// rung declines and the rebuild's refusal stands, with the source
-/// unchanged.
+/// rung declines and the rebuild's refusal stands. The live source is
+/// unchanged, and the whole arena image matches the one the rebuild's own
+/// refusal leaves (its rollback retires the slots it allocated).
 #[test]
 fn move_extending_a_rounded_edge_is_declined() {
     let mut topo = Topology::new();
@@ -321,6 +322,13 @@ fn move_extending_a_rounded_edge_is_declined() {
     let counts = explorer::solid_entity_counts(&topo, rounded).unwrap();
     let all_faces = explorer::solid_faces(&topo, rounded).unwrap();
     let volume = remus_operations::measure::solid_volume(&topo, rounded, 1e-4).unwrap();
+    // The topology-preserving rebuild alone, on a copy: its rollback retires
+    // the slots it allocated (never reused), and the declined rung must
+    // leave the arena exactly as that refusal does.
+    let mut plain = topo.clone();
+    let plain_error =
+        remus_operations::push_pull::move_faces_with_evolution(&mut plain, rounded, &faces, 7.25)
+            .expect_err("the rebuild refuses");
 
     let error = move_faces(&mut topo, rounded, &faces, 7.25)
         .expect_err("the move extending the round is declined");
@@ -328,6 +336,16 @@ fn move_extending_a_rounded_edge_is_declined() {
     assert!(
         message.contains("support-surface intersection produced"),
         "the rebuild's refusal stands: {message}"
+    );
+    assert_eq!(
+        message,
+        plain_error.to_string(),
+        "the refusal is the rebuild's"
+    );
+    assert_eq!(
+        format!("{:?}", topo.to_image()),
+        format!("{:?}", plain.to_image()),
+        "every slot, attribute and journal entry is as the rebuild's refusal leaves it"
     );
     assert_eq!(
         explorer::solid_entity_counts(&topo, rounded).unwrap(),

@@ -342,10 +342,20 @@ fn partition_admitted(
         }
     }
     // Sections, whole. A straight section is the segment between its end
-    // nodes, as a boundary line piece is.
+    // nodes, as a boundary line piece is: certified only when each node
+    // stands within the tolerance of the section's own end, so the emitted
+    // segment stays within it of the section (a weld onto a boundary vertex
+    // up to the merge radius away would move it further).
+    let welded_within = |node: &Node, end: Point3| {
+        let magnitude = [node.p3, end]
+            .iter()
+            .flat_map(|p| [p.x(), p.y(), p.z()])
+            .fold(0.0_f64, |most, c| most.max(c.abs()));
+        (node.p3 - end).length() <= 64.0_f64.mul_add(f64::EPSILON * magnitude, tol)
+    };
     for (s, &(a, b)) in sections.iter().zip(&section_ends) {
         if matches!(s.curve_3d, EdgeCurve::Line) {
-            if a == b {
+            if a == b || !welded_within(&nodes[a], s.start) || !welded_within(&nodes[b], s.end) {
                 decline!();
             }
             let (ua, ub) = (nodes[a].uv, nodes[b].uv);
@@ -431,4 +441,98 @@ fn partition_admitted(
         out.len()
     );
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+
+    use remus_math::curves2d::{Curve2D, Line2D};
+    use remus_math::vec::{Point2, Point3, Vec2, Vec3};
+    use remus_topology::Topology;
+    use remus_topology::edge::{Edge, EdgeCurve};
+    use remus_topology::face::{Face, FaceId, FaceSurface};
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::{OrientedEdge, Wire};
+
+    use super::super::super::split_types::SectionEdge;
+    use super::{ChartSplit, split_plane_face_by_chart};
+    use crate::ds::Rank;
+
+    /// The square `[0, 10]²` on `z = 0`, its corners at tolerance 1e-7.
+    fn square() -> (Topology, FaceId) {
+        let mut topo = Topology::new();
+        let corners: Vec<_> = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+            .iter()
+            .map(|&(x, y)| topo.add_vertex(Vertex::new(Point3::new(x, y, 0.0), 1e-7)))
+            .collect();
+        let edges: Vec<_> = (0..4)
+            .map(|k| topo.add_edge(Edge::new(corners[k], corners[(k + 1) % 4], EdgeCurve::Line)))
+            .collect();
+        let wire = topo.add_wire(
+            Wire::new(
+                edges.iter().map(|&e| OrientedEdge::new(e, true)).collect(),
+                true,
+            )
+            .unwrap(),
+        );
+        let face = topo.add_face(Face::new(
+            wire,
+            Vec::new(),
+            FaceSurface::Plane {
+                normal: Vec3::new(0.0, 0.0, 1.0),
+                d: 0.0,
+            },
+        ));
+        (topo, face)
+    }
+
+    fn straight(start: Point3, end: Point3) -> SectionEdge {
+        let dummy = Curve2D::Line(Line2D::new(Point2::new(0.0, 0.0), Vec2::new(1.0, 0.0)).unwrap());
+        SectionEdge {
+            curve_3d: EdgeCurve::Line,
+            trim: None,
+            pcurve_a: dummy.clone(),
+            pcurve_b: dummy,
+            start,
+            end,
+            start_uv_a: None,
+            end_uv_a: None,
+            start_uv_b: None,
+            end_uv_b: None,
+            target_face: None,
+            pave_block_id: None,
+        }
+    }
+
+    /// Review of #2173, finding 3: a straight section from `(0, 5e-7)` to
+    /// `(10, 5)` would weld its first end onto the corner `(0, 0)` (the
+    /// 1e-6 merge radius), five times its 1e-7 tolerance away, and the
+    /// segment certified would be the welded one: the chart declines it, so
+    /// the face keeps its established split. From `(0, 0.5)` it is
+    /// certified into two parts.
+    #[test]
+    fn a_straight_section_welded_past_its_tolerance_is_declined() {
+        let (topo, face) = square();
+        let end = Point3::new(10.0, 5.0, 0.0);
+        let welded = split_plane_face_by_chart(
+            &topo,
+            face,
+            &[straight(Point3::new(0.0, 5e-7, 0.0), end)],
+            Rank::A,
+            1e-7,
+        );
+        assert!(matches!(welded, ChartSplit::Unsupported));
+        let clear = split_plane_face_by_chart(
+            &topo,
+            face,
+            &[straight(Point3::new(0.0, 0.5, 0.0), end)],
+            Rank::A,
+            1e-7,
+        );
+        let ChartSplit::Certified(parts) = clear else {
+            panic!("a section clear of the corners is certified");
+        };
+        assert_eq!(parts.len(), 2);
+    }
 }

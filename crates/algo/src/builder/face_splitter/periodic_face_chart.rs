@@ -192,11 +192,38 @@ fn section_pieces(
     )
 }
 
+/// Whether the straight edge from `start` to `end` lies within `tol`, in
+/// model units, of the ruling `u` it is placed on, between the charted
+/// heights `va` and `vb`. A cylinder's or cone's ruling is affine in `v`, so
+/// the edge and the ruling's image of `[va, vb]` are two segments, and their
+/// distance is at most the larger distance between corresponding ends: the
+/// ends are measured, with an outward allowance for the rounding of the
+/// carrier's evaluation at the ends' magnitude. The chart places both ends at
+/// the one angle `u`, so a segment whose ends sit at slightly different
+/// angles of a large carrier is refused here, not moved onto the ruling.
+pub(super) fn ruling_fits(
+    carrier: &ChartCarrier,
+    u: f64,
+    (va, vb): (f64, f64),
+    (start, end): (Point3, Point3),
+    tol: f64,
+) -> bool {
+    [(va, start), (vb, end)].into_iter().all(|(v, p)| {
+        let q = carrier.evaluate(u, v);
+        let magnitude = [p.x(), p.y(), p.z(), q.x(), q.y(), q.z()]
+            .into_iter()
+            .fold(v.abs(), |m, c| m.max(c.abs()));
+        let rounding = 64.0 * f64::EPSILON * magnitude;
+        (q - p).length() <= tol + rounding
+    })
+}
+
 /// Place a straight section in the chart cell: on a cylinder or cone a line
 /// lies on the carrier only as a ruling (a generator), at one angle and
 /// straight in `v`, so it is the vertical segment between its ends' charted
 /// positions. Declines a carrier with no rulings (a torus), ends off the
-/// carrier or at different angles, a ruling on a periodic seam (the chart
+/// carrier or at different angles (measured in model units by
+/// [`ruling_fits`]), a ruling on a periodic seam (the chart
 /// cannot tell its copies apart) and one leaving the bounded extent.
 fn ruling_piece(
     carrier: &ChartCarrier,
@@ -237,7 +264,7 @@ fn ruling_piece(
     {
         decline!();
     }
-    if (va - vb).abs() <= 1e-12 {
+    if (va - vb).abs() <= 1e-12 || !ruling_fits(carrier, mid.x(), (va, vb), (start, end), tol) {
         decline!();
     }
     let poly: Vec<Point2> = (0..=8)
@@ -1357,8 +1384,13 @@ mod tests {
     /// (`chart_trim::fixtures::wall(Trim::None)`, `v ∈ [0, 4]`, seam at
     /// `u = 0`) by straight sections from `ends` (chart `(u, v)` pairs).
     fn split_band_by_lines(ends: &[ChartSegment]) -> ChartSplit {
-        use crate::chart_trim::fixtures::{Trim, wall};
-        let (topo, face, cyl) = wall(Trim::None);
+        split_band_of_radius_by_lines(1.0, ends)
+    }
+
+    /// [`split_band_by_lines`] on the band of `radius`.
+    fn split_band_of_radius_by_lines(radius: f64, ends: &[ChartSegment]) -> ChartSplit {
+        use crate::chart_trim::fixtures::{Trim, wall_of_radius};
+        let (topo, face, cyl) = wall_of_radius(Trim::None, radius);
         let data = topo.face(face).unwrap();
         let surface = data.surface().clone();
         let points = super::super::conversion::collect_wire_points(&topo, data.outer_wire());
@@ -1397,6 +1429,32 @@ mod tests {
             face,
             1e-7,
         )
+    }
+
+    /// A rim-to-rim segment on a band of radius 1e6 whose ends sit at the
+    /// angles `2 ± 4e-7` passes within 8e-8 of the carrier at its middle,
+    /// but a ruling at one angle through both ends would move each by 0.4
+    /// model units, far past the tolerance: the chart cannot place it, and
+    /// the face stays with the established split. With a true ruling at
+    /// angle 2 in its place, the two rulings are certified.
+    #[test]
+    fn a_large_radius_segment_across_rulings_is_not_snapped_onto_one() {
+        let skew = split_band_of_radius_by_lines(
+            1e6,
+            &[
+                ((2.0 - 4e-7, 0.0), (2.0 + 4e-7, 4.0)),
+                ((4.0, 0.0), (4.0, 4.0)),
+            ],
+        );
+        assert!(
+            matches!(skew, ChartSplit::Unsupported),
+            "a segment 0.4 off any one ruling is never placed on one",
+        );
+        let straight = split_band_of_radius_by_lines(
+            1e6,
+            &[((2.0, 0.0), (2.0, 4.0)), ((4.0, 0.0), (4.0, 4.0))],
+        );
+        assert!(matches!(straight, ChartSplit::Certified(_)));
     }
 
     /// Two rim-to-rim rulings (a block's sides cutting a boss wall) split the

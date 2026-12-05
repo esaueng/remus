@@ -3728,12 +3728,13 @@ limit, but does not claim a false one.
   next to a face the move extends, though a fresh part only re-solves a
   blend the slab reaches. A blend is now kept when its recognized group
   (`blend_cluster::recognize_blend_cluster`, the seed a member) is clear
-  of the slab: every sharp edge the group stands for misses the closed
-  slab grown by a margin (a line clipped against the slab's half-spaces,
-  a circle by its exact box), and every member face's box grown by the
-  margin and by its own narrowest extent clears it too. The margin is
-  `1e-4` of the slab's extent plus `1e-6`, the one the rung already used
-  for its face boxes. An inward move keeps no blend. A round or chamfer
+  of the slab. The whole carrier of every sharp edge the group stands for
+  misses the closed slab grown by a margin, which keeps the faces the move
+  extends clear of the group's continuation. Every member face's certified
+  enclosure (`remus_offset::conservative_face_box`) clears it too, which
+  keeps them clear of the group as it stands. The margin is `1e-4` of the
+  slab's extent plus `1e-6`, the one the rung already used for its face
+  boxes. The checks are described under "Review fixes" below. An inward move keeps no blend. A round or chamfer
   along an edge the move extends (seed 221's chamfer, seed 756's R3
   round) has its sharp edge in the slab, so the rung still declines it:
   the fresh part blends that edge over its new length.
@@ -3746,13 +3747,54 @@ limit, but does not claim a false one.
   chart left a plain partial-turn wall (two rulings, two arcs) to the
   rectangle path, which admits only closed faces. Each now places them:
   a straight section is a chart segment; a ruling is placed only when
-  both ends and its middle lie on the carrier at one angle, off a
-  periodic seam and inside the chart's extent. These admissions widen the
+  both ends lie within the tolerance of one ruling, measured in model
+  units, off a periodic seam and inside the chart's extent. These admissions widen the
   established family, so a certificate they fail leaves the face to the
   established split and is not reported to the exact-only gate
   (`ChartSplit::widened`). The widening only adds certified partitions.
   A first version reported those failures; it lost 61 `boss_radius`
   passes whose witnesses keep the established split.
+
+### Review fixes
+
+The independent review found three places where the first version could
+accept what it had not proven. Each now declines, with a regression test
+that fails without the fix:
+
+- **Rulings snapped onto one angle.** The periodic and trimmed-cylinder
+  charts checked a ruling's ends against its middle's angle in chart
+  units. On a cylinder of radius 1e6, a segment whose ends sit at the
+  angles `2 ± 4e-7` passes within 8e-8 of the carrier at its middle,
+  but placing it on the ruling at angle 2 moves each end 0.4 model units,
+  and the emitted p-curve was paired with the original 3D ends. Both
+  charts now place a ruling only when each end lies within the tolerance
+  of the placed ruling's end in model units (`ruling_fits`: a ruling is
+  affine in `v`, so its ends bound the whole segment), rounding read
+  outward.
+- **Blend clearance that did not bound its carriers.** A circle's reach
+  along a coordinate came from `√(1 − aᵢ²)`, which cancels to zero for an
+  axis `(1, 2⁻²⁷, 0)` though a radius-1024 circle reaches 7.63e-6 along x.
+  It is now read from the other two components and widened by its
+  rounding. A line whose rate across a half-space was under one ulp was
+  read as parallel; it is now rebased at its point nearest a box holding
+  the grown slab and clipped along the stretch that box allows, with its
+  rounding as slack, so a line through `(-2³⁶, 0.0005, -2⁻¹⁷)` along
+  `(1, 0, 2⁻⁵³)` meets the slab it reaches at `(0, 0.0005, 0)`. Member
+  faces are bounded by certified enclosures in place of the measured face
+  boxes, whose trim recovery is numerical. The box test reads its corners'
+  rounding outward. A carrier or face no bound reads keeps the blend in
+  the slab's way.
+- **Welded straight sections in the plane chart.** A straight section
+  whose end welds onto a boundary vertex up to the 1e-6 merge radius away
+  was certified as the welded segment. It is now declined when a weld
+  moves an end past the tolerance: the face keeps its established split.
+
+The generator run after these fixes, paired with main at `e6eab336`,
+gives the same totals and the same 36 new passes. No verdict and no
+refusal reason changed against the first branch run, so the regenerated
+baseline is byte-identical. Medians on that run, main against the branch:
+`boss_radius` passing in both 93.6 and 95.6 ms, `move_face` 35.1 and
+34.4 ms, `blend_radius` 180.6 and 189.9 ms.
 
 ### Results
 
@@ -3820,14 +3862,27 @@ established split had already failed. The slowest new passes are seed 725
   checked against its closed-form volume (box plus disc segment, box less
   the round's `(1 − π/4) R²` slab), a twin built fresh, strict validation,
   watertight meshes and ray-cast probes. Seed 756 (rung 4), a round along
-  an edge the move extends, refuses with the rebuild's message and leaves
-  the source unchanged.
+  an edge the move extends, refuses with the rebuild's message. The arena
+  it leaves is compared, slot for slot (the whole topology image), with the
+  one the rebuild's own refusal leaves. A rolled-back rebuild retires the
+  slots it allocated and never reuses them, so the image cannot equal the
+  source's; the live counts, faces and volume do.
 - `trimmed_cylinder_chart.rs` unit tests: a ruling across a plain
   partial-turn wall is certified into two walls; a ruling ending inside
-  it stays `Unsupported`.
+  it stays `Unsupported`; on a radius-1e6 wall a segment across the
+  rulings `2 ± 4e-7` stays `Unsupported` and the true ruling is certified.
 - `periodic_face_chart.rs` unit tests: two rulings across a closed
   cylinder band are certified; a chord off the carrier, a ruling on the
-  seam, one leaving the band and one ending inside it stay `Unsupported`.
+  seam, one leaving the band and one ending inside it stay `Unsupported`;
+  the radius-1e6 segment across the rulings stays `Unsupported`.
+- `plane_chart.rs` unit test: on the square `[0, 10]²` a straight section
+  from `(0, 5e-7)` (welded onto the corner, five times its tolerance away)
+  stays `Unsupported`; from `(0, 0.5)` it is certified into two parts.
+- `move_boolean.rs` unit tests: the radius-1024 circle about
+  `(1, 2⁻²⁷, 0)` is not clear of a 0.001 slab from `x = 4e-6` and is
+  clear of one from `x = 1e-5`; the near-parallel line meets the slab,
+  and three lines through `(0, 0.0005, -1e-5)` miss or meet it as their
+  closed forms say.
 - `regress_shelled_wall_rim_notch.rs`
   (`a_cutter_in_the_plane_of_the_inner_wall_is_exact_or_refused`): a
   cutter whose axis lies in a shelled box's inner wall and that runs
@@ -3837,7 +3892,8 @@ established split had already failed. The slowest new passes are seed 725
   partial-turn wall, and the trimmed-cylinder chart now partitions it, so
   these cuts build at scale 0.1 and, for r = 0.5, at scale 1. The test
   pinned the refusal. It now holds what its name says: every case is
-  exact or refused by name, through the public boolean and the raw GFA.
+  exact or refused by name, through the public boolean and the raw GFA,
+  and the cut through the floor at scale 0.1, r = 0.5, must build.
   "Exact" means the closed-form volume, validation, edge uses, a closed
   mesh, and ray-cast probes in and beside the groove, through the floor
   too.

@@ -465,6 +465,65 @@ fn curved_face_box(
     Ok(bounds.is_finite().then_some(bounds))
 }
 
+/// A conservative world-axis box enclosing face `face_id`, or `None` when
+/// no bound can be read.
+///
+/// A curved face is bounded by its carrier as [`curved_face_box`] reads it,
+/// a planar face by its boundary edges (it lies in its outer boundary's
+/// convex hull), each edge bounded in closed form or by its control hull.
+/// Every bound is widened by the face's edge and vertex tolerances, by
+/// `linear`, and by a relative rounding term. No bound is read for a
+/// hyperbola or parabola edge, a weight that is not positive and finite, or
+/// a non-finite value.
+///
+/// # Errors
+///
+/// Returns [`OffsetError`] when a topology lookup fails.
+pub fn conservative_face_box(
+    topo: &Topology,
+    face_id: FaceId,
+    linear: f64,
+) -> Result<Option<remus_math::aabb::Aabb3>, OffsetError> {
+    let world = Frame {
+        origin: remus_math::vec::Point3::new(0.0, 0.0, 0.0),
+        u: Vec3::new(1.0, 0.0, 0.0),
+        v: Vec3::new(0.0, 1.0, 0.0),
+        w: Vec3::new(0.0, 0.0, 1.0),
+    };
+    let face = topo.face(face_id)?;
+    let bounds = if matches!(face.surface(), FaceSurface::Plane { .. }) {
+        let mut bounds = FrameBox::EMPTY;
+        let mut margin = linear;
+        for oriented in topo.wire(face.outer_wire())?.edges() {
+            let edge = topo.edge(oriented.edge())?;
+            margin = margin
+                .max(edge.tolerance().unwrap_or(0.0))
+                .max(topo.vertex(edge.start())?.tolerance())
+                .max(topo.vertex(edge.end())?.tolerance());
+            let Some(edge_bounds) = edge_box(topo, &world, oriented.edge())? else {
+                return Ok(None);
+            };
+            bounds.merge(edge_bounds);
+        }
+        let magnitude = bounds
+            .lo
+            .iter()
+            .chain(bounds.hi.iter())
+            .fold(0.0_f64, |most, value| most.max(value.abs()));
+        bounds.dilated(margin + magnitude * 1e-12)
+    } else {
+        let Some(bounds) = curved_face_box(topo, &world, face_id, linear)? else {
+            return Ok(None);
+        };
+        bounds
+    };
+    let corner = |c: [f64; 3]| remus_math::vec::Point3::new(c[0], c[1], c[2]);
+    Ok(bounds.is_finite().then(|| remus_math::aabb::Aabb3 {
+        min: corner(bounds.lo),
+        max: corner(bounds.hi),
+    }))
+}
+
 /// Where a wall vertex at `from` (across the axis) on a side plane off the
 /// axis with unit `normal` slides to on a wall of `radius`: along the plane,
 /// perpendicular to the axis, on the same side of the plane's nearest point

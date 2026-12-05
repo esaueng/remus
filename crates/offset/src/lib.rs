@@ -83,9 +83,9 @@ pub use interference::{
 };
 pub use move_faces::{
     DeferredReplacement, MAX_MULTI_MOVE_FACES, MoveFacesEntityResult, MoveFacesResult,
-    coplanar_group_distance, move_faces, move_faces_multi, move_faces_multi_with_entity_map,
-    move_faces_multi_with_face_map, move_faces_with_entity_map, move_faces_with_face_map,
-    replace_surface_deferring_clearance, replace_surface_with_entity_map,
+    conservative_face_box, coplanar_group_distance, move_faces, move_faces_multi,
+    move_faces_multi_with_entity_map, move_faces_multi_with_face_map, move_faces_with_entity_map,
+    move_faces_with_face_map, replace_surface_deferring_clearance, replace_surface_with_entity_map,
     replace_surface_with_face_map,
 };
 pub use self_int::{SelfIntersectionRemoval, remove_folded_uniform_l_prism_region};

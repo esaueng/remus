@@ -779,7 +779,13 @@ pub mod fixtures {
 
     /// The unit cylinder about the z axis.
     pub fn cylinder() -> CylindricalSurface {
-        CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 1.0).unwrap()
+        cylinder_of_radius(1.0)
+    }
+
+    /// The cylinder of `radius` about the z axis.
+    pub fn cylinder_of_radius(radius: f64) -> CylindricalSurface {
+        CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), radius)
+            .unwrap()
     }
 
     /// The iso-`v` circle at height `z`, parameterised by the cylinder's `u`.
@@ -788,7 +794,7 @@ pub mod fixtures {
         Circle3D::new_with_ref(
             center,
             Vec3::new(0.0, 0.0, 1.0),
-            1.0,
+            cyl.radius(),
             cyl.evaluate(0.0, z) - center,
         )
         .unwrap()
@@ -836,8 +842,13 @@ pub mod fixtures {
 
     /// The wall face trimmed as asked.
     pub fn wall(trim: Trim) -> (Topology, FaceId, CylindricalSurface) {
+        wall_of_radius(trim, 1.0)
+    }
+
+    /// [`wall`] on the cylinder of `radius`.
+    pub fn wall_of_radius(trim: Trim, radius: f64) -> (Topology, FaceId, CylindricalSurface) {
         let mut topo = Topology::new();
-        let cyl = cylinder();
+        let cyl = cylinder_of_radius(radius);
         let s0 = topo.add_vertex(Vertex::new(cyl.evaluate(0.0, 0.0), TOL));
         let s1 = topo.add_vertex(Vertex::new(cyl.evaluate(0.0, 4.0), TOL));
         let bottom = arc(&mut topo, &cyl, 0.0, (s0, 0.0), (s0, TAU));
@@ -883,10 +894,14 @@ pub mod fixtures {
     }
 
     /// A partial-turn wall: the chart rectangle `u ∈ [u0, u1] × v ∈ [0, 4]`,
-    /// bounded by two rulings and two arcs (a boss wall two block sides cut).
-    pub fn partial_wall((u0, u1): (f64, f64)) -> (Topology, FaceId, CylindricalSurface) {
+    /// bounded by two rulings and two arcs (a boss wall two block sides cut),
+    /// on the cylinder of `radius`.
+    pub fn partial_wall_of_radius(
+        (u0, u1): (f64, f64),
+        radius: f64,
+    ) -> (Topology, FaceId, CylindricalSurface) {
         let mut topo = Topology::new();
-        let cyl = cylinder();
+        let cyl = cylinder_of_radius(radius);
         let outer = rectangle_wire(&mut topo, &cyl, (u0, u1), (0.0, 4.0));
         let face = topo.add_face(Face::new(
             outer,

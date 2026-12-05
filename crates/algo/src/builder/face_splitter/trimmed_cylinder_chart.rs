@@ -51,7 +51,9 @@ use super::chart_arrangement::{
     point_in_polygon, signed_area, trace_subfaces,
 };
 use super::chart_certificate::{CertConfig, ChartMap, exact_curve_supported};
-use super::periodic_face_chart::{CHART_COPY, CurveSpan, NODE_SNAP, PIECE_SAMPLES, curve_pieces};
+use super::periodic_face_chart::{
+    CHART_COPY, CurveSpan, NODE_SNAP, PIECE_SAMPLES, curve_pieces, ruling_fits,
+};
 use crate::ds::Rank;
 use crate::periodic_chart::{ChartCarrier, PeriodicChart, lift_continuous, unwrap_near};
 
@@ -165,12 +167,15 @@ fn boundary_piece(u: &BoundaryUse<'_>, poly: Vec<Point2>) -> Piece {
     }
 }
 
-/// Place a ruling (a straight curve on the cylinder) in the chart cell.
+/// Place a ruling (a straight curve on the cylinder) in the chart cell:
+/// declined unless both ends lie within `tol` of the placed ruling in model
+/// units ([`ruling_fits`]).
 fn ruling_piece(
     carrier: &ChartCarrier,
     chart: &PeriodicChart,
     (start, end): (Point3, Point3),
     pave_block_id: Option<usize>,
+    tol: f64,
 ) -> Option<Piece> {
     let mid = chart.place_uv(carrier.project(start + (end - start) * 0.5));
     let (_, va) = carrier.project(start);
@@ -183,7 +188,7 @@ fn ruling_piece(
             decline!();
         }
     }
-    if (va - vb).abs() <= 1e-12 {
+    if (va - vb).abs() <= 1e-12 || !ruling_fits(carrier, mid.x(), (va, vb), (start, end), tol) {
         decline!();
     }
     #[allow(clippy::cast_precision_loss)]
@@ -520,7 +525,8 @@ fn partition(
                 (u.t_start, u.t_end, u.edge.start_3d, u.edge.end_3d)
             };
             if matches!(u.edge.curve_3d, EdgeCurve::Line) {
-                let mut piece = ruling_piece(carrier, chart, (start, end), u.edge.pave_block_id)?;
+                let mut piece =
+                    ruling_piece(carrier, chart, (start, end), u.edge.pave_block_id, tol)?;
                 piece.boundary = true;
                 piece.auth_a = Authority::Boundary;
                 piece.auth_b = Authority::Boundary;
@@ -564,6 +570,7 @@ fn partition(
                 chart,
                 (section.start, section.end),
                 section.pave_block_id,
+                tol,
             )?);
             continue;
         }
@@ -835,13 +842,22 @@ mod tests {
         assert!(!on(&ruling(&cyl, 1.1, (3.2, 3.8))));
     }
 
-    /// The chart split of `fixtures::partial_wall(u)` by `sections`, called
+    /// The chart split of `fixtures::partial_wall_of_radius(u, 1)` by `sections`, called
     /// directly: a plain partial-turn wall, which only this chart admits.
     fn split_partial(
         u: (f64, f64),
         sections: impl Fn(&CylindricalSurface) -> Vec<SectionEdge>,
     ) -> ChartSplit {
-        let (topo, face, cyl) = crate::chart_trim::fixtures::partial_wall(u);
+        split_partial_of_radius(u, 1.0, sections)
+    }
+
+    /// [`split_partial`] on the wall of `radius`.
+    fn split_partial_of_radius(
+        u: (f64, f64),
+        radius: f64,
+        sections: impl Fn(&CylindricalSurface) -> Vec<SectionEdge>,
+    ) -> ChartSplit {
+        let (topo, face, cyl) = crate::chart_trim::fixtures::partial_wall_of_radius(u, radius);
         let data = topo.face(face).unwrap();
         let surface = data.surface().clone();
         let points = super::super::conversion::collect_wire_points(&topo, data.outer_wire());
@@ -863,6 +879,28 @@ mod tests {
             face,
             1e-7,
         )
+    }
+
+    /// On a partial wall of radius 1e6, a rim-to-rim segment whose ends sit
+    /// at the angles `2 ± 4e-7` lies within 8e-8 of the carrier at its
+    /// middle, but placing it on the one ruling at angle 2 would move each
+    /// end 0.4 model units: it is never placed, so the face stays with the
+    /// established split. The true ruling at angle 2 is certified.
+    #[test]
+    fn a_large_radius_segment_across_rulings_is_not_snapped_onto_one() {
+        let skew = split_partial_of_radius((1.0, 3.0), 1e6, |cyl| {
+            let mut section = ruling(cyl, 2.0, (0.0, 4.0));
+            section.start = cyl.evaluate(2.0 - 4e-7, 0.0);
+            section.end = cyl.evaluate(2.0 + 4e-7, 4.0);
+            vec![section]
+        });
+        assert!(
+            matches!(skew, ChartSplit::Unsupported),
+            "a segment 0.4 off any one ruling is never placed on one",
+        );
+        let straight =
+            split_partial_of_radius((1.0, 3.0), 1e6, |cyl| vec![ruling(cyl, 2.0, (0.0, 4.0))]);
+        assert!(matches!(straight, ChartSplit::Certified(_)));
     }
 
     /// A rim-to-rim ruling across a partial-turn wall (a boss wall a block
