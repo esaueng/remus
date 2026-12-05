@@ -74,10 +74,10 @@ fn contained_oblique_section_matches_ellipse_area() {
 }
 
 #[test]
-fn cuts_crossing_caps_or_parallel_to_axis_refuse_without_arena_mutation() {
+fn cuts_crossing_caps_refuse_without_arena_mutation() {
     for (point, normal) in [
         (Point3::new(0., 0., 0.1), Vec3::new(1., 0., 1.)),
-        (Point3::new(0., 0., 1.), Vec3::new(1., 0., 0.)),
+        (Point3::new(0., 0., 1.9), Vec3::new(0., -2., 1.)),
     ] {
         let mut topo = Topology::new();
         let solid = make_cylinder(&mut topo, 1., 2.).unwrap();
@@ -103,6 +103,78 @@ fn cuts_crossing_caps_or_parallel_to_axis_refuse_without_arena_mutation() {
                 topo.faces().len()
             )
         );
+    }
+}
+
+/// Planes parallel to the axis, at every scale and placement and both
+/// senses: off the axis by `c·r` they cut the rectangle `2r√(1 − c²) × h`
+/// between two rulings, rim to rim; outside they cut nothing, and tangent
+/// (`|c| = 1`, where the placed carrier is only tangent to rounding) at most
+/// a rounding sliver.
+#[test]
+#[allow(clippy::float_cmp)] // `c` is one of the listed literals.
+fn axial_planes_cut_rectangles_between_rulings_at_all_scales_and_placements() {
+    for scale in [1e-3, 1., 1e3] {
+        for placed in [false, true] {
+            for c in [-1.5, -1., -0.6, 0., 0.3, 0.999, 1., 1. + 1e-6] {
+                for sense in [-1., 1.] {
+                    let label = format!("scale={scale}, placed={placed}, c={c}, sense={sense}");
+                    let mut topo = Topology::new();
+                    let solid = make_cylinder(&mut topo, scale, 2. * scale).unwrap();
+                    let matrix = if placed {
+                        Mat4::translation(10. * scale, -3. * scale, 5. * scale)
+                            * Mat4::rotation_x(0.37)
+                            * Mat4::rotation_y(0.28)
+                    } else {
+                        Mat4::identity()
+                    };
+                    transform_solid(&mut topo, solid, &matrix).unwrap();
+                    let point = matrix.mul_point(Point3::new(c * scale, 0., 0.7 * scale));
+                    let normal = Vec3::new(matrix.0[0][0], matrix.0[1][0], matrix.0[2][0]) * sense;
+                    let result = section(&mut topo, solid, point, normal)
+                        .unwrap_or_else(|error| panic!("{label}: {error}"));
+                    if f64::abs(c) > 1. {
+                        assert!(result.faces.is_empty(), "{label}: no material is cut");
+                        continue;
+                    }
+                    if f64::abs(c) == 1. {
+                        // Tangent to rounding: the caps and the wall agree on
+                        // the plane's crossings, so the section is empty or a
+                        // sliver as wide as rounding lets the plane dip in
+                        // (√(2r·δ) for a dip δ ~ 1e-13·r), never an error.
+                        let area: f64 = result
+                            .faces
+                            .iter()
+                            .map(|&face| face_area(&topo, face, 1e-3 * scale).unwrap())
+                            .sum();
+                        assert!(
+                            result.faces.len() <= 1 && area <= 1e-5 * scale * scale,
+                            "{label}: {} faces of area {area}",
+                            result.faces.len()
+                        );
+                        continue;
+                    }
+                    assert_eq!(result.faces.len(), 1, "{label}");
+                    let area = face_area(&topo, result.faces[0], 1e-3 * scale).unwrap();
+                    let expected = 2. * (1. - c * c).sqrt() * 2. * scale * scale;
+                    assert!(
+                        (area / expected - 1.).abs() < 1e-9,
+                        "{label}: area {area}, expected {expected}"
+                    );
+                    let outline = topo
+                        .wire(topo.face(result.faces[0]).unwrap().outer_wire())
+                        .unwrap();
+                    assert_eq!(outline.edges().len(), 4, "{label}: a rectangle");
+                    for oriented in outline.edges() {
+                        let vertex = topo
+                            .vertex(topo.edge(oriented.edge()).unwrap().start())
+                            .unwrap()
+                            .point();
+                        assert!((vertex - point).dot(normal).abs() < 1e-9 * scale.max(1.));
+                    }
+                }
+            }
+        }
     }
 }
 

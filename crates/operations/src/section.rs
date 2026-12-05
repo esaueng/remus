@@ -334,8 +334,11 @@ pub struct Section {
 ///
 /// Returns an error if NURBS intersection computation fails, or if
 /// intersection segments exist but cannot be assembled into a closed
-/// cross-section wire. Intersecting cylindrical faces must have a complete
-/// two-rim band; cuts through its rims or parallel to its axis return
+/// cross-section wire. A plane parallel to a cylinder's axis (to within
+/// `tol.linear` across the face) cuts it in exact straight rulings: two, or
+/// none when it misses or touches (a line contact bounds no material),
+/// clipped to the face's trims. Any other plane must cut a complete two-rim
+/// cylindrical band in one contained loop; cuts through its rims return
 /// `Unsupported` until authoritative cap clipping is available. A curved
 /// section that leaves its face away from every boundary crossing, or a cone
 /// face spanning its apex, returns `Unsupported`.
@@ -343,14 +346,15 @@ pub struct Section {
 /// # Edge geometry
 ///
 /// The wires keep the section's closed-form curves. A planar face
-/// contributes straight `Line` edges. A plane cuts a sphere in a circle, a
-/// cylinder or cone (across every generator) in a circle or ellipse, and a
-/// torus on its symmetry planes (square to its axis, or through it) in
-/// circles: each such curve is one `Circle` or `Ellipse` edge, closed on a
-/// single vertex with the trim `[0, 2π]` when the face holds it whole, and
-/// an arc with its parameter span stored as the edge's trim where the face's
-/// boundary clips it. `measure::face_area` of such a face is its analytic
-/// area.
+/// contributes straight `Line` edges, split where the plane crosses its
+/// holes, and so does a cylinder cut parallel to its axis. A plane cuts a
+/// sphere in a circle, a cylinder or cone (across every generator) in a
+/// circle or ellipse, and a torus on its symmetry planes (square to its
+/// axis, or through it) in circles: each such curve is one `Circle` or
+/// `Ellipse` edge, closed on a single vertex with the trim `[0, 2π]` when
+/// the face holds it whole, and an arc with its parameter span stored as the
+/// edge's trim where the face's boundary clips it. `measure::face_area` of
+/// such a face is its analytic area.
 ///
 /// Sections with no closed form here stay sampled, as chords: a torus off
 /// its symmetry planes, a NURBS face, and the open (parabola, hyperbola)
@@ -399,15 +403,22 @@ pub fn section(
                 let face_d = *face_d;
 
                 let verts = curved::trim_polygon(topo, face.outer_wire(), Some((normal, d)), tol)?;
-                if let Some((a, b)) =
-                    intersect_planar_face_with_plane(&verts, face_normal, face_d, normal, d, tol)
-                {
-                    segments.push(Piece {
-                        a,
-                        b,
-                        trace: Trace::Straight,
-                    });
-                }
+                let chords = match crossed_holes(topo, face, normal, d, tol)? {
+                    Some(holes) => {
+                        planar_face_with_holes(&verts, &holes, face_normal, normal, d, tol)?
+                    }
+                    None => intersect_planar_face_with_plane(
+                        &verts,
+                        face_normal,
+                        face_d,
+                        normal,
+                        d,
+                        tol,
+                    )
+                    .into_iter()
+                    .collect(),
+                };
+                segments.extend(pieces(chords, Trace::Straight));
             }
             FaceSurface::Nurbs(nurbs) => {
                 let intersection_curves =
@@ -420,8 +431,9 @@ pub fn section(
             }
             FaceSurface::Cylinder(cyl) => {
                 let mut chords = Vec::new();
-                let conic = cylinder::append_section(
+                let laid = cylinder::append_section(
                     topo,
+                    fid,
                     face,
                     cyl,
                     plane_point,
@@ -429,9 +441,11 @@ pub fn section(
                     tol,
                     &mut chords,
                 )?;
-                let trace = conic.map_or(Trace::Sampled, |conic| {
-                    conic_trace(&mut carriers, conic, tol)
-                });
+                let trace = match laid {
+                    cylinder::Laid::Loop(Some(conic)) => conic_trace(&mut carriers, conic, tol),
+                    cylinder::Laid::Loop(None) => Trace::Sampled,
+                    cylinder::Laid::Rulings => Trace::Straight,
+                };
                 segments.extend(pieces(chords, trace));
             }
             FaceSurface::Cone(cone) => {
@@ -1081,6 +1095,158 @@ fn intersect_planar_face_with_plane(
     } else {
         None
     }
+}
+
+/// The hole polygons of a planar face that the cutting plane crosses (see
+/// [`polygon_crossings`]), laid down as [`curved::trim_polygon`] lays its
+/// outline, or `None` when it crosses none: the face's section is then the
+/// one chord of its outline.
+fn crossed_holes(
+    topo: &Topology,
+    face: &Face,
+    normal: Vec3,
+    d: f64,
+    tol: Tolerance,
+) -> Result<Option<Vec<Vec<Point3>>>, crate::OperationsError> {
+    let mut holes = Vec::new();
+    for &wire in face.inner_wires() {
+        let polygon = curved::trim_polygon(topo, wire, Some((normal, d)), tol)?;
+        if polygon_crossings(&polygon, normal, d, tol).is_none_or(|crossings| !crossings.is_empty())
+        {
+            holes.push(polygon);
+        }
+    }
+    Ok((!holes.is_empty()).then_some(holes))
+}
+
+/// Where the cutting plane crosses one closed trim polygon laid down by
+/// [`curved::trim_polygon`], whose runs of vertices near the plane already
+/// stand for the crossings they hold. A vertex within `tol.linear` of the
+/// plane is on it, the test [`intersect_planar_face_with_plane`] applies.
+///
+/// Between vertices strictly on opposite sides the crossing is interpolated.
+/// A run of vertices on the plane between opposite sides is one crossing,
+/// its first vertex; between vertices on one side it is two, its first and
+/// last vertex, when those lie more than `tol.linear` apart (a hole the plane
+/// crosses between two of its samples, at the trim's exact roots), and none
+/// otherwise (a touch). A closed polygon so has an even number of crossings.
+///
+/// `None` when a run between opposite sides spans more than `tol.linear`:
+/// the trim runs along the cutting line there, and which of its ends bounds
+/// the material is not decided here. A polygon wholly on the plane has no
+/// crossings.
+fn polygon_crossings(
+    polygon: &[Point3],
+    normal: Vec3,
+    d: f64,
+    tol: Tolerance,
+) -> Option<Vec<Point3>> {
+    let signed: Vec<f64> = polygon
+        .iter()
+        .map(|&p| dot_normal_point(normal, p) - d)
+        .collect();
+    let near = |i: usize| signed[i].abs() < tol.linear;
+    let n = polygon.len();
+    // Walk from a vertex off the plane, so no run wraps past the end.
+    let Some(start) = (0..n).find(|&i| !near(i)) else {
+        return Some(Vec::new());
+    };
+    let mut crossings = Vec::new();
+    let mut run: Vec<usize> = Vec::new();
+    let mut before = start;
+    for k in 1..=n {
+        let i = (start + k) % n;
+        if near(i) {
+            run.push(i);
+            continue;
+        }
+        let opposite = (signed[before] > 0.0) != (signed[i] > 0.0);
+        if let (Some(&first), Some(&last)) = (run.first(), run.last()) {
+            if opposite {
+                let span = run
+                    .iter()
+                    .map(|&j| (polygon[j] - polygon[first]).length())
+                    .fold(0.0_f64, f64::max);
+                if span > tol.linear {
+                    return None;
+                }
+                crossings.push(polygon[first]);
+            } else if (polygon[last] - polygon[first]).length() > tol.linear {
+                crossings.extend([polygon[first], polygon[last]]);
+            }
+        } else if opposite {
+            let (di, dj) = (signed[before], signed[i]);
+            let t = di / (di - dj);
+            let (pi, pj) = (polygon[before], polygon[i]);
+            crossings.push(Point3::new(
+                (pj.x() - pi.x()).mul_add(t, pi.x()),
+                (pj.y() - pi.y()).mul_add(t, pi.y()),
+                (pj.z() - pi.z()).mul_add(t, pi.z()),
+            ));
+        }
+        run.clear();
+        before = i;
+    }
+    Some(crossings)
+}
+
+/// The section chords of a planar face whose holes the cutting plane
+/// crosses: the crossings of its outline and holes ([`polygon_crossings`])
+/// in order along the cutting line, each consecutive pair bounding a stretch
+/// of the face. A face in the cutting plane (its outline within the relaxed
+/// coplanar band of [`intersect_planar_face_with_plane`]) contributes none.
+///
+/// # Errors
+///
+/// `Unsupported` when a trim runs along the cutting line between its two
+/// sides, or the crossings do not pair up.
+fn planar_face_with_holes(
+    outline: &[Point3],
+    holes: &[Vec<Point3>],
+    face_normal: Vec3,
+    normal: Vec3,
+    d: f64,
+    tol: Tolerance,
+) -> Result<Vec<(Point3, Point3)>, crate::OperationsError> {
+    let refuse = |reason: &str| crate::OperationsError::Unsupported {
+        operation: "section",
+        reason: reason.into(),
+    };
+    let coplanar_tol = tol.linear * 100.0;
+    if outline.len() < 3
+        || outline
+            .iter()
+            .all(|&v| (dot_normal_point(normal, v) - d).abs() < coplanar_tol)
+    {
+        return Ok(Vec::new());
+    }
+    let Ok(direction) = normal.cross(face_normal).normalize() else {
+        return Ok(Vec::new());
+    };
+    let mut crossings = Vec::new();
+    for polygon in std::iter::once(outline).chain(holes.iter().map(Vec::as_slice)) {
+        crossings.extend(
+            polygon_crossings(polygon, normal, d, tol).ok_or_else(|| {
+                refuse("planar face section along a trim lying on the cutting line")
+            })?,
+        );
+    }
+    if crossings.len() % 2 != 0 {
+        return Err(refuse(
+            "planar face section whose outline and hole crossings do not pair up",
+        ));
+    }
+    let origin = outline[0];
+    crossings.compact_sort_by(|a, b| {
+        direction
+            .dot(*a - origin)
+            .total_cmp(&direction.dot(*b - origin))
+    });
+    Ok(crossings
+        .chunks_exact(2)
+        .map(|pair| (pair[0], pair[1]))
+        .filter(|&(a, b)| (b - a).length() > tol.linear)
+        .collect())
 }
 
 /// Assemble intersection segments into closed wires.
@@ -2468,17 +2634,22 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+#[path = "section/parallel_axis_tests.rs"]
+mod parallel_axis_tests;
+
 mod cylinder {
     //! Sections admitted only by authoritative finite cylindrical boundaries.
 
     use std::f64::consts::TAU;
 
+    use remus_math::curves::Circle3D;
     use remus_math::surfaces::CylindricalSurface;
     use remus_math::tolerance::Tolerance;
     use remus_math::vec::{Point3, Vec3};
     use remus_topology::Topology;
-    use remus_topology::edge::EdgeCurve;
-    use remus_topology::face::Face;
+    use remus_topology::edge::{EdgeCurve, EdgeDomainError};
+    use remus_topology::face::{Face, FaceId};
 
     use crate::OperationsError;
 
@@ -2489,6 +2660,14 @@ mod cylinder {
         }
     }
 
+    /// A complete two-rim band: its rims' levels along the axis, low then
+    /// high, and their circles in the same order.
+    struct Band {
+        low: f64,
+        high: f64,
+        rims: [Circle3D; 2],
+    }
+
     /// Recognize a periodic band bounded by two full circular rims and a paired
     /// axial seam. Closed endpoint identity alone does not certify a full turn:
     /// each authoritative circle span, carrier, endpoint and wire use is checked.
@@ -2497,7 +2676,7 @@ mod cylinder {
         face: &Face,
         cylinder: &CylindricalSurface,
         tol: Tolerance,
-    ) -> Result<(f64, f64), OperationsError> {
+    ) -> Result<Band, OperationsError> {
         let refuse =
             || unsupported("cylindrical section requires a complete two-rim band without holes");
         if !face.inner_wires().is_empty() {
@@ -2544,7 +2723,7 @@ mod cylinder {
                     {
                         return Err(refuse());
                     }
-                    rims.push((edge.start(), level));
+                    rims.push((edge.start(), level, circle));
                     winding += (hi - lo).signum()
                         * circle.normal().dot(cylinder.axis()).signum()
                         * if oriented.is_forward() { 1.0 } else { -1.0 };
@@ -2572,23 +2751,164 @@ mod cylinder {
             return Err(refuse());
         }
         let seam = topo.edge(seam_uses[0].edge())?;
-        if !rims.iter().any(|&(vertex, _)| vertex == seam.start())
-            || !rims.iter().any(|&(vertex, _)| vertex == seam.end())
+        if !rims.iter().any(|&(vertex, _, _)| vertex == seam.start())
+            || !rims.iter().any(|&(vertex, _, _)| vertex == seam.end())
         {
             return Err(refuse());
         }
-        let low = rims[0].1.min(rims[1].1);
-        let high = rims[0].1.max(rims[1].1);
+        if rims[1].1 < rims[0].1 {
+            rims.swap(0, 1);
+        }
+        let (low, high) = (rims[0].1, rims[1].1);
         if high - low <= tol.linear {
             return Err(refuse());
         }
-        Ok((low, high))
+        Ok(Band {
+            low,
+            high,
+            rims: [rims[0].2.clone(), rims[1].2.clone()],
+        })
     }
 
-    /// Append a contained plane/cylinder loop as chords and return the circle
-    /// or ellipse they sample, or prove a finite-band miss.
-    /// The complete carrier's axial sinusoid is bounded analytically; a sampled
-    /// point or a midpoint cannot admit a loop crossing either authoritative rim.
+    /// What [`append_section`] laid down.
+    #[derive(Debug)]
+    pub(super) enum Laid {
+        /// Chords sampling one closed loop: the circle or ellipse they lie
+        /// on, `None` when it has no stable closed form (or nothing was laid
+        /// down, on a miss).
+        Loop(Option<super::Conic>),
+        /// Exact straight rulings: the plane is parallel to the axis.
+        Rulings,
+    }
+
+    /// The rulings a plane parallel to the axis cuts the cylinder's carrier
+    /// in, each from its point on level `low` to its point on level `high`:
+    /// two, or none for a miss or a tangency (a line contact bounds no
+    /// material), for clipping to a face's trims.
+    ///
+    /// In the carrier's own coordinates the plane is
+    /// `R cos(u − φ) = offset − axial·v`, `R` the radius times the normal's
+    /// part square to the axis, so on level `v` it crosses the circle at
+    /// `u = φ ± α`. It touches rather than crosses where those crossings lie
+    /// within `tol.linear` of each other, the distance the planar arm merges
+    /// a trim's crossings at. The caller has checked that the plane leaves
+    /// the axis by at most `tol.linear` between the two levels; each end is
+    /// still solved on its own level, so it lies on the plane. A plane that
+    /// crosses one level's circle and not the other's (within tolerance of
+    /// tangent, and of parallel) is refused.
+    fn rulings(
+        cylinder: &CylindricalSurface,
+        normal: Vec3,
+        plane_point: Point3,
+        (low, high): (f64, f64),
+        tol: Tolerance,
+    ) -> Result<Vec<(Point3, Point3)>, OperationsError> {
+        let radius = cylinder.radius();
+        let radial_x = radius * normal.dot(cylinder.x_axis());
+        let radial_y = radius * normal.dot(cylinder.y_axis());
+        let amplitude = radial_x.hypot(radial_y);
+        let offset = normal.dot(plane_point - cylinder.origin());
+        let axial = normal.dot(cylinder.axis());
+        let phase = radial_y.atan2(radial_x);
+        let angles = |level: f64| -> Option<[f64; 2]> {
+            let level_offset = axial.mul_add(-level, offset);
+            let c = level_offset.abs();
+            if !(amplitude > 0.0 && c < amplitude) {
+                return None;
+            }
+            // h = √(R² − c²), factored to stay accurate as c nears R.
+            let h = ((amplitude - c) * (amplitude + c)).sqrt();
+            // The two crossings are 2r·sin α = 2r·h/R apart.
+            if 2.0 * radius * (h / amplitude) <= tol.linear {
+                return None;
+            }
+            let alpha = h.atan2(level_offset);
+            Some([phase - alpha, phase + alpha])
+        };
+        match (angles(low), angles(high)) {
+            (None, None) => Ok(Vec::new()),
+            (Some(bottom), Some(top)) => Ok(bottom
+                .into_iter()
+                .zip(top)
+                .map(|(u0, u1)| (cylinder.evaluate(u0, low), cylinder.evaluate(u1, high)))
+                .collect()),
+            _ => Err(unsupported(
+                "cylindrical section by a plane parallel to the axis and tangent to it within \
+                 tolerance at one end of the face only",
+            )),
+        }
+    }
+
+    /// The rulings a plane parallel to the axis cuts a two-rim band in, each
+    /// from its crossing with the low rim to its crossing with the high one:
+    /// two, or none for a miss or a tangency (a line contact bounds no
+    /// material).
+    ///
+    /// The crossings are the rim circles' own roots against the plane
+    /// ([`super::curved::plane_roots`]), the closed form and the edge the
+    /// planar face beside each rim (a cap, or the wall a hole pierces)
+    /// crosses it by, so both faces end their sections at the same points
+    /// and agree on whether the plane enters the material at all: a rim
+    /// whose two crossings lie within `tol.linear` is touched, not crossed,
+    /// the distance the planar arm merges a trim's crossings at. A plane
+    /// that crosses one rim and not the other (within tolerance of tangent,
+    /// and of parallel) is refused.
+    fn band_rulings(
+        band: &Band,
+        cylinder: &CylindricalSurface,
+        normal: Vec3,
+        plane_point: Point3,
+        tol: Tolerance,
+    ) -> Result<Vec<(Point3, Point3)>, OperationsError> {
+        let d = crate::dot_normal_point(normal, plane_point);
+        let crossings = |rim: &Circle3D| -> Result<Vec<Point3>, OperationsError> {
+            let (roots, _) =
+                super::curved::plane_roots(&EdgeCurve::Circle(rim.clone()), normal, d, None)?;
+            Ok(match roots.as_slice() {
+                &[(_, a), (_, b)] if (a - b).length() > tol.linear => vec![a, b],
+                _ => Vec::new(),
+            })
+        };
+        let (bottom, top) = (crossings(&band.rims[0])?, crossings(&band.rims[1])?);
+        match (bottom.as_slice(), top.as_slice()) {
+            ([], []) => Ok(Vec::new()),
+            (&[a, b], &[c, e]) => {
+                // Each bottom crossing ends on the top crossing of its own
+                // ruling: the one square across the axis from it.
+                let axis = cylinder.axis();
+                let lateral = |p: Point3, q: Point3| {
+                    let w = q - p;
+                    (w - axis * w.dot(axis)).length()
+                };
+                Ok(
+                    if lateral(a, c) + lateral(b, e) <= lateral(a, e) + lateral(b, c) {
+                        vec![(a, c), (b, e)]
+                    } else {
+                        vec![(a, e), (b, c)]
+                    },
+                )
+            }
+            _ => Err(unsupported(
+                "cylindrical section by a plane parallel to the axis and tangent to it within                  tolerance at one rim only",
+            )),
+        }
+    }
+
+    /// Append the section of a cylindrical face: a contained plane/cylinder
+    /// loop as chords (returning the circle or ellipse they sample), the
+    /// exact rulings of a plane parallel to the axis, or nothing on a proven
+    /// miss.
+    ///
+    /// A loop is admitted only on a complete two-rim band: the complete
+    /// carrier's axial sinusoid is bounded analytically, and a sampled point
+    /// or a midpoint cannot admit a loop crossing either authoritative rim.
+    ///
+    /// A plane is parallel to the axis when it leaves the axis by at most
+    /// `tol.linear` across the face's levels. It cuts the carrier in 0, 1
+    /// (tangent) or 2 rulings, solved in closed form ([`ruling_angles`]). On
+    /// a two-rim band each ruling runs from rim to rim; on any other face the
+    /// rulings are clipped to its trims like a curved face's section
+    /// ([`super::curved::clip_loops`]).
     #[allow(
         clippy::too_many_arguments,
         clippy::cast_precision_loss,
@@ -2596,13 +2916,14 @@ mod cylinder {
     )]
     pub(super) fn append_section(
         topo: &Topology,
+        face_id: FaceId,
         face: &Face,
         cylinder: &CylindricalSurface,
         plane_point: Point3,
         normal: Vec3,
         tol: Tolerance,
         segments: &mut Vec<(Point3, Point3)>,
-    ) -> Result<Option<super::Conic>, OperationsError> {
+    ) -> Result<Laid, OperationsError> {
         if !cylinder.radius().is_finite()
             || cylinder.radius() <= 0.0
             || cylinder.origin().0.iter().any(|x| !x.is_finite())
@@ -2622,19 +2943,43 @@ mod cylinder {
         // unbounded carrier. A merely small component can intersect far along
         // the axis, so it still needs authoritative finite-boundary evidence.
         if axial == 0.0 && offset.is_finite() && offset.abs() > amplitude + tol.linear {
-            return Ok(None);
+            return Ok(Laid::Loop(None));
         }
-        let (low, high) = axial_band(topo, face, cylinder, tol)?;
+        let band = match axial_band(topo, face, cylinder, tol) {
+            Ok(band) => band,
+            Err(not_a_band) => {
+                return trimmed_rulings(
+                    topo,
+                    face_id,
+                    face,
+                    cylinder,
+                    normal,
+                    plane_point,
+                    tol,
+                    segments,
+                )?
+                .ok_or(not_a_band);
+            }
+        };
+        let (low, high) = (band.low, band.high);
         let first = axial * low;
         let last = axial * high;
         if offset < first.min(last) - amplitude - tol.linear
             || offset > first.max(last) + amplitude + tol.linear
         {
-            return Ok(None);
+            return Ok(Laid::Loop(None));
+        }
+        if axial.abs() * (high - low) <= tol.linear {
+            segments.extend(band_rulings(&band, cylinder, normal, plane_point, tol)?);
+            return Ok(Laid::Rulings);
         }
         if axial.abs() <= tol.angular {
+            // Parallel to the axis to the angular tolerance, yet the band is
+            // so long that the plane still leaves the axis by more than
+            // `tol.linear` along it: no exact rulings, and no loop either.
             return Err(unsupported(
-                "cylindrical section parallel to axis requires authoritative cap clipping",
+                "cylindrical section nearly parallel to the axis of a band too long to treat \
+                 the plane as parallel",
             ));
         }
         let center = offset / axial;
@@ -2674,7 +3019,87 @@ mod cylinder {
             segments.push((previous, next));
             previous = next;
         }
-        Ok(conic)
+        Ok(Laid::Loop(conic))
+    }
+
+    /// The rulings of a plane parallel to the axis on a cylindrical face
+    /// that is no complete two-rim band (a split wall, a fillet band, a face
+    /// with a hole or a bay), clipped to its trims. `None` when the plane is
+    /// not parallel to the axis within `tol.linear` across the face's levels,
+    /// or the face's trims are not authoritative: that section stays refused.
+    ///
+    /// The face's levels are bounded in closed form from its boundary edges
+    /// ([`super::curved::axial_extent`]): on the carrier the level is linear
+    /// in the surface parameters, so a bounded face reaches its extreme
+    /// levels on its boundary. Each ruling is laid down past them at both
+    /// ends, so the clipping sees it leave the face, and is cut at the
+    /// plane's crossings with the trims, keeping the pieces on the face.
+    #[allow(clippy::too_many_arguments)]
+    fn trimmed_rulings(
+        topo: &Topology,
+        face_id: FaceId,
+        face: &Face,
+        cylinder: &CylindricalSurface,
+        normal: Vec3,
+        plane_point: Point3,
+        tol: Tolerance,
+        segments: &mut Vec<(Point3, Point3)>,
+    ) -> Result<Option<Laid>, OperationsError> {
+        if !authoritative_trims(topo, face, tol)? {
+            return Ok(None);
+        }
+        let Some((low, high)) =
+            super::curved::axial_extent(topo, face_id, cylinder.origin(), cylinder.axis())?
+        else {
+            return Ok(None);
+        };
+        let reach = 0.125_f64.mul_add(high - low, 1e3 * tol.linear);
+        let (low, high) = (low - reach, high + reach);
+        // How far the plane leaves the axis across those levels (NaN for a
+        // degenerate plane or carrier, refused with the rest).
+        let drift = normal.dot(cylinder.axis()).abs() * (high - low);
+        if drift.is_nan() || drift > tol.linear {
+            return Ok(None);
+        }
+        let lines = rulings(cylinder, normal, plane_point, (low, high), tol)?;
+        if !lines.is_empty() {
+            let polylines: Vec<Vec<Point3>> = lines.into_iter().map(|(a, b)| vec![a, b]).collect();
+            let d = crate::dot_normal_point(normal, plane_point);
+            let kept = super::curved::clip_loops(topo, face_id, &polylines, normal, d, tol)?;
+            segments.extend(kept.into_iter().map(|(_, p, q)| (p, q)));
+        }
+        Ok(Some(Laid::Rulings))
+    }
+
+    /// Whether every boundary edge of `face` that stores a parameter domain
+    /// stores a valid one whose ends evaluate to its vertices (within
+    /// `tol.linear`): the evidence [`axial_band`] demands of a band's rims
+    /// and seam, here of any trim the rulings are clipped to. An edge with
+    /// no stored domain is read from its endpoints, as the clipping reads it.
+    fn authoritative_trims(
+        topo: &Topology,
+        face: &Face,
+        tol: Tolerance,
+    ) -> Result<bool, OperationsError> {
+        for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            for oriented in topo.wire(wire)?.edges() {
+                let edge = topo.edge(oriented.edge())?;
+                let (lo, hi) = match edge.strict_domain() {
+                    Ok(domain) => domain,
+                    Err(EdgeDomainError::Missing { .. }) => continue,
+                    Err(_) => return Ok(false),
+                };
+                let start = topo.vertex(edge.start())?.point();
+                let end = topo.vertex(edge.end())?.point();
+                let curve = edge.curve();
+                if (curve.evaluate_with_endpoints(lo, start, end) - start).length() > tol.linear
+                    || (curve.evaluate_with_endpoints(hi, start, end) - end).length() > tol.linear
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -3366,7 +3791,7 @@ mod curved {
     /// a parabola and in `eᵗ` on a hyperbola. A NURBS curve's roots are
     /// isolated by subdivision, certified by its control points (see
     /// [`nurbs_roots`]). Tangencies give none: they do not cross.
-    fn plane_roots(
+    pub(super) fn plane_roots(
         curve: &EdgeCurve,
         normal: Vec3,
         d: f64,
@@ -3581,6 +4006,24 @@ mod curved {
             stack.push((right, depth + 1));
         }
         Ok(roots)
+    }
+
+    /// Bounds on `axis·(p − origin)` over every boundary edge of `face`
+    /// (see [`BoundaryEdge::height_range`]), or `None` for a face without
+    /// finite boundary.
+    pub(super) fn axial_extent(
+        topo: &Topology,
+        face: FaceId,
+        origin: Point3,
+        axis: Vec3,
+    ) -> Result<Option<(f64, f64)>, OperationsError> {
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        for edge in boundary_edges(topo, face)? {
+            let (lo, hi) = edge.height_range(origin, axis)?;
+            low = low.min(lo);
+            high = high.max(hi);
+        }
+        Ok((low.is_finite() && high.is_finite() && low <= high).then_some((low, high)))
     }
 
     fn boundary_edges(topo: &Topology, face: FaceId) -> Result<Vec<BoundaryEdge>, OperationsError> {
