@@ -468,7 +468,7 @@ fn curved_face_box(
 /// A conservative world-axis box enclosing face `face_id`, or `None` when
 /// no bound can be read.
 ///
-/// A curved face is bounded by its carrier as [`curved_face_box`] reads it,
+/// A curved face is bounded by its carrier as `curved_face_box` reads it,
 /// a planar face by its boundary edges (it lies in its outer boundary's
 /// convex hull), each edge bounded in closed form or by its control hull.
 /// Every bound is widened by the face's edge and vertex tolerances, by
