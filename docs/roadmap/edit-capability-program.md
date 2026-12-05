@@ -3788,6 +3788,30 @@ that fails without it:
   a distance of 6e6 from the face's origin. The rounding is now taken from
   the tolerance.
 
+A fifth review found three more places where a rescue certified a split
+whose emitted geometry differs from the section by more than the linear
+tolerance. Each now declines, and the established split stands:
+
+- **Sections attached to a partial wall's rims by the weld radius.** The
+  trimmed-cylinder chart splits boundary pieces at section ends up to its
+  1e-5 weld radius away. A ruling ending `3e-6` short of each rim (thirty
+  times the tolerance) became a cut from rim to rim. For the widened
+  family (plain partial-turn walls, ruling sections), a section end that
+  attaches to a boundary vertex or curve now has to lie within the
+  tolerance of it in model units, less the rounding allowance.
+- **Rulings snapped onto a band's rims after they were measured.** The
+  periodic chart checked a ruling against the section, then snapped its
+  nodes onto the rims. A ruling `5e-7` past each rim got a p-curve ending
+  on the rims while its 3D ends stayed outside. The check now runs on the
+  emitted nodes after the snap. Both ends have to be at one angle, fit the
+  emitted ruling, and lie within the tolerance of the section's own ends.
+- **Straight sections off a planar face.** The plane chart's weld guard
+  compared each end with itself, so a segment `5e-7` above the face's
+  plane was certified on it. Each emitted node is now compared with the
+  section's end, with the plane at its chart point, and with any boundary
+  edge it cuts. A straight section is affine, so its ends bound its
+  distance from the plane along its whole length.
+
 ### Results
 
 Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`
@@ -3866,6 +3890,17 @@ chart rescues run only where the established split had already failed.
   `z = 1e9` and to `x = 6e6`, a straight section welded onto a corner
   past its tolerance (`5e-7`, and `1.5e-7`) stays `Unsupported`; from
   `(0, 0.5)` it is certified into two parts.
+- Fifth review, one unit test per chart, each failing without its fix:
+  `a_ruling_short_of_the_rims_is_not_welded_onto_them` (a ruling `3e-6`
+  short of a partial wall's rims is `Unsupported`; `5e-8` short is
+  certified),
+  `a_ruling_snapped_onto_the_rims_past_its_tolerance_is_declined` (a
+  ruling `5e-7` past a band's rims beside an exact one is `Unsupported`;
+  `5e-8` past is certified into three pieces), and
+  `a_straight_section_off_the_plane_or_the_boundary_is_declined` (on the
+  square `[0, 10]²`, the segment `(0, 3, 5e-7) → (10, 7, 5e-7)` and one
+  starting `5e-7` outside a side are `Unsupported`; at `5e-8` above the
+  plane it is certified).
 - `regress_shelled_wall_rim_notch.rs`
   (`a_cutter_in_the_plane_of_the_inner_wall_is_exact_or_refused`): a
   cutter whose axis lies in a shelled box's inner wall and that runs

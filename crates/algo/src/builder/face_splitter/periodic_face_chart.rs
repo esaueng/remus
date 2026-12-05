@@ -237,6 +237,35 @@ pub(super) fn ruling_fits(
     })
 }
 
+/// The node an end at chart point `uv` and 3D point `p3` was given: the
+/// one `node_for` matched (3D within `merge`, the same chart copy), nearest
+/// in the chart.
+fn emitted_node(nodes: &[Node], uv: Point2, p3: Point3, merge: f64) -> Option<usize> {
+    nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| (n.p3 - p3).length() <= merge && (n.uv - uv).length() <= CHART_COPY)
+        .min_by(|(_, x), (_, y)| (x.uv - uv).length().total_cmp(&(y.uv - uv).length()))
+        .map(|(i, _)| i)
+}
+
+/// Whether `p` and `q` lie within `tol` of each other, read relative to the
+/// carrier's origin (a cylinder's) or apex (a cone's) with the rounding of
+/// that reading taken from `tol`, as [`ruling_fits`] reads them. A torus has
+/// no rulings, so nothing is read on it.
+pub(super) fn within_tol(carrier: &ChartCarrier, p: Point3, q: Point3, tol: f64) -> bool {
+    let origin = match carrier {
+        ChartCarrier::Cylinder(c) => c.origin(),
+        ChartCarrier::Cone(c) => c.apex(),
+        ChartCarrier::Torus(_) => return false,
+    };
+    let (p, q) = (p - origin, q - origin);
+    let magnitude = [p.x(), p.y(), p.z(), q.x(), q.y(), q.z()]
+        .into_iter()
+        .fold(0.0_f64, |m, c| m.max(c.abs()));
+    (p - q).length() + 64.0 * f64::EPSILON * magnitude <= tol
+}
+
 /// Place a straight section in the chart cell: on a cylinder or cone a line
 /// lies on the carrier only as a ruling (a generator), at one angle and
 /// straight in `v`, so it is the vertical segment between its ends' charted
@@ -643,6 +672,39 @@ fn partition_admitted(
                 Side::Bottom => Point2::new(n.uv.x(), chart.v_lo),
                 Side::Top => Point2::new(n.uv.x(), chart.v_hi),
             };
+        }
+    }
+    // A ruling is emitted as the segment between its end nodes' 3D points
+    // and the chart segment between their (snapped) chart points, so it is
+    // measured again on those: each node within the tolerance of the
+    // section's own end, both nodes at one angle, and the emitted ends
+    // within the tolerance of the emitted ruling ([`ruling_fits`]). A snap
+    // onto a rim or a weld onto another node that moved an end further is
+    // declined.
+    for piece in section_list
+        .iter()
+        .filter(|p| matches!(p.curve, EdgeCurve::Line))
+    {
+        let last = piece.poly.len() - 1;
+        let (Some(a), Some(b)) = (
+            emitted_node(&nodes, piece.poly[0], piece.p3_a, merge),
+            emitted_node(&nodes, piece.poly[last], piece.p3_b, merge),
+        ) else {
+            decline!();
+        };
+        let (na, nb) = (&nodes[a], &nodes[b]);
+        if na.uv.x().to_bits() != nb.uv.x().to_bits()
+            || !ruling_fits(
+                carrier,
+                na.uv.x(),
+                (na.uv.y(), nb.uv.y()),
+                (na.p3, nb.p3),
+                tol,
+            )
+            || !within_tol(carrier, na.p3, piece.p3_a, tol)
+            || !within_tol(carrier, nb.p3, piece.p3_b, tol)
+        {
+            decline!();
         }
     }
 
@@ -1576,5 +1638,29 @@ mod tests {
             let split = split_band_by_lines(&[ends]);
             assert!(matches!(split, ChartSplit::Unsupported), "{ends:?}");
         }
+    }
+
+    /// Review of #2173, round 4: on the closed unit band `v ∈ [0, 4]`, a
+    /// ruling at `u = 2` from `v = -5e-7` to `v = 4 + 5e-7` lies on the
+    /// carrier, and was measured on those heights; the chart then snapped
+    /// its end nodes onto the rims, so its p-curve ended at `v = 0` and
+    /// `v = 4` while its 3D ends stayed five times the 1e-7 tolerance
+    /// outside the face, and the three pieces were certified. It is now
+    /// measured on the snapped nodes and declined. Ends `5e-8` outside the
+    /// rims, within the tolerance, are certified as the exact rulings are.
+    #[test]
+    fn a_ruling_snapped_onto_the_rims_past_its_tolerance_is_declined() {
+        let past =
+            split_band_by_lines(&[((2.0, -5e-7), (2.0, 4.0 + 5e-7)), ((4.0, 0.0), (4.0, 4.0))]);
+        assert!(
+            matches!(past, ChartSplit::Unsupported),
+            "a ruling 5e-7 past the rims is never snapped onto them",
+        );
+        let within =
+            split_band_by_lines(&[((2.0, -5e-8), (2.0, 4.0 + 5e-8)), ((4.0, 0.0), (4.0, 4.0))]);
+        let ChartSplit::Certified(parts) = within else {
+            panic!("a ruling within the tolerance of the rims is certified");
+        };
+        assert_eq!(parts.len(), 3);
     }
 }

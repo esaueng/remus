@@ -342,22 +342,35 @@ fn partition_admitted(
         }
     }
     // Sections, whole. A straight section is the segment between its end
-    // nodes, as a boundary line piece is: certified only when each node
-    // stands within the tolerance of the section's own end, so the emitted
-    // segment stays within it of the section (a weld onto a boundary vertex
-    // up to the merge radius away would move it further). Both points are
-    // read relative to the plane's own origin, so a face far from the world
-    // origin is measured as one at it. The rounding of that local reading
-    // is taken from the tolerance, never added to it, so a face too large
-    // for it to stay within the tolerance is declined.
-    let welded_within = |node: &Node, end: Point3| {
-        let (node, end) = (node.p3 - origin, end - origin);
-        let magnitude = [node, end]
+    // nodes, as a boundary line piece is: certified only when what is
+    // emitted stays within the tolerance of the section and of the face.
+    // Each end node must stand within it of the section's own end (a weld
+    // onto a boundary vertex up to the merge radius away would move it
+    // further), of the plane at the node's chart point (the segment, the
+    // section and the plane are affine, so their ends bound their distance
+    // along the whole length), and of every boundary edge the node cuts
+    // (the merge radius would attach an end further off). Every point is
+    // read relative to the plane's own origin, so a face far from the
+    // world origin is measured as one at it. The rounding of that local
+    // reading is taken from the tolerance, never added to it, so a face
+    // too large for it to stay within the tolerance is declined.
+    let within = |p: Point3, q: Point3| {
+        let (p, q) = (p - origin, q - origin);
+        let magnitude = [p, q]
             .iter()
             .flat_map(|p| [p.x(), p.y(), p.z()])
             .fold(0.0_f64, |most, c| most.max(c.abs()));
         let rounding = 64.0 * f64::EPSILON * magnitude;
-        (node - end).length() + rounding <= tol
+        (p - q).length() + rounding <= tol
+    };
+    let welded_within = |node: &Node, end: Point3| {
+        let on_plane = frame.evaluate(node.uv.x(), node.uv.y());
+        within(node.p3, end)
+            && within(node.p3, on_plane)
+            && wires
+                .iter()
+                .flatten()
+                .all(|e| parameter_on(e, node.p3, merge).is_none_or(|t| within(node.p3, e.at(t))))
     };
     for (s, &(a, b)) in sections.iter().zip(&section_ends) {
         if matches!(s.curve_3d, EdgeCurve::Line) {
@@ -465,8 +478,7 @@ mod tests {
     use super::{ChartSplit, split_plane_face_by_chart};
     use crate::ds::Rank;
 
-    /// The square `[0, 10]²` on `z = 0`, its corners at tolerance 1e-7.
-    /// The `[0, 10]²` square moved by `[x, y, height]`, on the plane
+    /// The `[0, 10]²` square, its corners at tolerance 1e-7, moved by `[x, y, height]`, on the plane
     /// `z = height`.
     fn square_at([dx, dy, height]: [f64; 3]) -> (Topology, FaceId) {
         let mut topo = Topology::new();
@@ -558,5 +570,44 @@ mod tests {
             };
             assert_eq!(parts.len(), 2);
         }
+    }
+
+    /// Review of #2173, round 4: the segment `(0, 3, 5e-7)` to
+    /// `(10, 7, 5e-7)` has both ends on the square's sides in `x` and `y`
+    /// but lies five times its 1e-7 tolerance off the plane `z = 0`. The
+    /// merge radius attached its ends to the sides, and the weld guard
+    /// compared each end with itself, so the two regions certified shared an
+    /// edge off the face. A section whose end lies 5e-7 outside a side in the
+    /// plane is declined too. The same segment `5e-8` off the plane, within
+    /// the tolerance, is certified into two parts.
+    #[test]
+    fn a_straight_section_off_the_plane_or_the_boundary_is_declined() {
+        let (topo, face) = square_at([0.0, 0.0, 0.0]);
+        let split = |start: Point3, end: Point3| {
+            split_plane_face_by_chart(&topo, face, &[straight(start, end)], Rank::A, 1e-7)
+        };
+        for (start, end, what) in [
+            (
+                Point3::new(0.0, 3.0, 5e-7),
+                Point3::new(10.0, 7.0, 5e-7),
+                "a section 5e-7 off the plane",
+            ),
+            (
+                Point3::new(-5e-7, 3.0, 0.0),
+                Point3::new(10.0, 7.0, 0.0),
+                "a section ending 5e-7 outside a side",
+            ),
+        ] {
+            assert!(
+                matches!(split(start, end), ChartSplit::Unsupported),
+                "{what} is declined"
+            );
+        }
+        let ChartSplit::Certified(parts) =
+            split(Point3::new(0.0, 3.0, 5e-8), Point3::new(10.0, 7.0, 5e-8))
+        else {
+            panic!("a section within the tolerance of the plane is certified");
+        };
+        assert_eq!(parts.len(), 2);
     }
 }
