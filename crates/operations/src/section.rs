@@ -1132,14 +1132,16 @@ fn crossed_holes(
 /// Between vertices strictly on opposite sides the crossing is interpolated.
 /// A run of vertices on the plane between opposite sides is one crossing,
 /// its first vertex. A run between vertices on one side is two crossings,
-/// its first and last vertex, only when both are exact roots of a curved
-/// trim against the plane lying more than `tol.linear` apart: the trim
-/// really passes to the far side between them (a bore the plane crosses
-/// between two of its samples), as the wall beside it sees from the same
-/// roots. Any other such run touches the plane without crossing it: a
-/// trim's corners or a straight stretch of it lying on the cutting line
-/// within tolerance, or a tangency. A closed polygon so has an even number
-/// of crossings.
+/// its first and last vertex, when those lie more than `tol.linear` apart
+/// and the trim really reaches past the plane between them: both are exact
+/// roots of a curved trim (a bore the plane crosses between two of its
+/// samples, as the wall beside it sees from the same roots), or every
+/// vertex of the run lies strictly beyond the plane by its exact sign (a
+/// hole's corners just past it). Any other such run touches the plane
+/// without crossing it: a trim's corners or a straight stretch of it on
+/// the cutting line, or just short of it, or a tangency. A closed polygon
+/// so has an even number of crossings. A crossing at a vertex is that
+/// vertex, as the faces beside it see it.
 ///
 /// `None` when a run between opposite sides spans more than `tol.linear`:
 /// the trim runs along the cutting line there, and which of its ends bounds
@@ -1182,11 +1184,18 @@ fn polygon_crossings(
                     return None;
                 }
                 crossings.push(polygon[first]);
-            } else if laid[first].1 == curved::Laid::Root
-                && laid[last].1 == curved::Laid::Root
-                && (polygon[last] - polygon[first]).length() > tol.linear
-            {
-                crossings.extend([polygon[first], polygon[last]]);
+            } else if (polygon[last] - polygon[first]).length() > tol.linear {
+                // Exact roots of a curved trim are on the plane, the trim
+                // between them on its far side; any other vertex crosses
+                // only if it lies strictly past the plane, by its exact sign.
+                let roots =
+                    laid[first].1 == curved::Laid::Root && laid[last].1 == curved::Laid::Root;
+                let beyond = run
+                    .iter()
+                    .all(|&j| signed[j] != 0.0 && (signed[j] > 0.0) != (signed[before] > 0.0));
+                if roots || beyond {
+                    crossings.extend([polygon[first], polygon[last]]);
+                }
             }
         } else if opposite {
             let (di, dj) = (signed[before], signed[i]);
@@ -2998,25 +3007,31 @@ mod cylinder {
         match (bottom.as_slice(), top.as_slice()) {
             ([], []) => Ok(Vec::new()),
             (&[a, b], &[c, e]) => {
-                // Each rim crossing is on the side of the axis whose section
-                // point on that level it is nearer; the other crossing is on
-                // the other side.
+                // Each rim crossing's side of the plane through the axis
+                // (the one holding the normal) is the sign of its offset
+                // across it, along the circle's tangent at the phase: the
+                // two crossings of a rim sit symmetrically about that plane.
                 let plane = Parallel::new(cylinder, normal, plane_point);
-                let (low, high) = (band.low, band.high);
-                let positive = |p: Point3, level: f64| {
-                    (p - plane.point(level, 1.0)).length()
-                        <= (p - plane.point(level, -1.0)).length()
-                };
-                let a_positive = positive(a, low);
-                let (a_top, b_top) = if positive(c, high) == a_positive {
+                let (sin_phase, cos_phase) = plane.phase.sin_cos();
+                let across = cylinder.y_axis() * cos_phase - cylinder.x_axis() * sin_phase;
+                let side = |p: Point3| (p - cylinder.origin()).dot(across);
+                let (sa, sb, sc, se) = (side(a), side(b), side(c), side(e));
+                if !(sa * sb < 0.0 && sc * se < 0.0) {
+                    return Err(unsupported(
+                        "cylindrical section by a plane parallel to the axis whose rim \
+                         crossings do not lie on either side of it",
+                    ));
+                }
+                let (a_top, b_top) = if (sa > 0.0) == (sc > 0.0) {
                     (c, e)
                 } else {
                     (e, c)
                 };
-                let side = if a_positive { 1.0 } else { -1.0 };
+                let (low, high) = (band.low, band.high);
+                let a_side = if sa > 0.0 { 1.0 } else { -1.0 };
                 Ok(vec![
-                    plane.side(side, (low, a), (high, a_top), tol)?,
-                    plane.side(-side, (low, b), (high, b_top), tol)?,
+                    plane.side(a_side, (low, a), (high, a_top), tol)?,
+                    plane.side(-a_side, (low, b), (high, b_top), tol)?,
                 ])
             }
             _ => Err(unsupported(

@@ -486,6 +486,110 @@ fn a_plane_along_a_square_bores_wall_within_tolerance_cuts_the_whole_slab() {
     }
 }
 
+/// A plane just inside a square bore's wall crosses the hole: the hole's
+/// corners lie within tolerance of the plane but strictly past it, so the
+/// cut breaks at the hole into two `2 × 2` rectangles (re-check of #2176),
+/// where on the wall or just outside it it touches the corners only.
+#[test]
+fn a_plane_just_inside_a_square_bores_wall_breaks_at_the_hole() {
+    let mut topo = Topology::new();
+    let slab = crate::primitives::make_box(&mut topo, 6.0, 6.0, 2.0).unwrap();
+    let slab = transformed(&mut topo, slab, &Mat4::translation(-3.0, -3.0, 0.0));
+    let hole = crate::primitives::make_box(&mut topo, 2.0, 2.0, 4.0).unwrap();
+    let hole = transformed(&mut topo, hole, &Mat4::translation(-1.0, -1.0, -1.0));
+    let solid =
+        crate::boolean::boolean(&mut topo, crate::boolean::BooleanOp::Cut, slab, hole).unwrap();
+    let point = Point3::new(1.0 - 5e-8, 0.0, 0.0);
+    let normal = Vec3::new(1.0, 0.0, 0.0);
+    let sec = cut(&mut topo, solid, point, normal);
+    assert_eq!(sec.faces.len(), 2, "section face count");
+    let mut total = 0.0;
+    for &face in &sec.faces {
+        let data = topo.face(face).unwrap();
+        assert!(data.inner_wires().is_empty());
+        for oriented in topo.wire(data.outer_wire()).unwrap().edges() {
+            let edge = topo.edge(oriented.edge()).unwrap();
+            let p = topo.vertex(edge.start()).unwrap().point();
+            // The hole's corners are kept as the section's vertices, within
+            // tolerance of the plane, as every face through them sees them.
+            assert!(normal.dot(p - point).abs() <= 1e-7, "{p:?} off the plane");
+            assert!(p.y().abs() >= 1.0 - 1e-12, "{p:?} inside the hole");
+        }
+        total += crate::measure::face_area(&topo, face, 0.01).unwrap();
+    }
+    assert!((total - 8.0).abs() <= 1e-9 * 8.0, "section area {total}");
+}
+
+/// A unit cylinder whose rims are circles of radius `1 + 5e-8`, within
+/// tolerance of the wall, cut by `x = 1 + 2.5e-8 − 5e-8·z`: the plane
+/// misses the carrier at the bottom rim but crosses both rim circles, the
+/// bottom ones near the axis's trace. Each side of the section must join
+/// the two rims' crossings on one side of it; pairing a bottom crossing with
+/// the top one across the trace makes a bow tie (re-check of #2176). The
+/// section is a face whose sides never cross the trace, or a typed refusal.
+#[test]
+fn rim_crossings_near_the_axis_trace_pair_on_their_own_side() {
+    let mut topo = Topology::new();
+    let solid = crate::primitives::make_cylinder(&mut topo, 1.0, 1.0).unwrap();
+    let lateral = remus_topology::explorer::solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&id| matches!(topo.face(id).unwrap().surface(), FaceSurface::Cylinder(_)))
+        .unwrap();
+    let rims: Vec<_> = topo
+        .wire(topo.face(lateral).unwrap().outer_wire())
+        .unwrap()
+        .edges()
+        .iter()
+        .map(OrientedEdge::edge)
+        .filter(|&edge| matches!(topo.edge(edge).unwrap().curve(), EdgeCurve::Circle(_)))
+        .collect();
+    assert_eq!(rims.len(), 2);
+    for rim in rims {
+        let trim = topo.edge(rim).unwrap().trim();
+        let EdgeCurve::Circle(circle) = topo.edge(rim).unwrap().curve().clone() else {
+            unreachable!()
+        };
+        let wider = Circle3D::with_axes(
+            circle.center(),
+            circle.normal(),
+            circle.radius() + 5e-8,
+            circle.u_axis(),
+            circle.v_axis(),
+        )
+        .unwrap();
+        let edge = topo.edge_mut(rim).unwrap();
+        edge.set_curve(EdgeCurve::Circle(wider));
+        edge.set_trim(trim);
+    }
+    let normal = Vec3::new(1.0, 0.0, 5e-8).normalize().unwrap();
+    let point = Point3::new(1.0 + 2.5e-8, 0.0, 0.0);
+    let sec = match section(&mut topo, solid, point, normal) {
+        Ok(sec) => sec,
+        Err(crate::OperationsError::Unsupported { .. }) => return,
+        Err(error) => panic!("section: {error}"),
+    };
+    assert_eq!(sec.faces.len(), 1);
+    for oriented in topo
+        .wire(topo.face(sec.faces[0]).unwrap().outer_wire())
+        .unwrap()
+        .edges()
+    {
+        let edge = topo.edge(oriented.edge()).unwrap();
+        let a = topo.vertex(edge.start()).unwrap().point();
+        let b = topo.vertex(edge.end()).unwrap().point();
+        for p in [a, b] {
+            assert!(normal.dot(p - point).abs() <= 1e-9, "{p:?} off the plane");
+        }
+        // Rim chords cross the trace; a side keeps to one side of it.
+        let rim = (a.z() - b.z()).abs() <= 1e-12;
+        assert!(
+            rim || a.y() * b.y() >= 0.0,
+            "side {a:?} to {b:?} crosses the axis's trace: a bow tie"
+        );
+    }
+}
+
 /// `x = 1 − 1e-8 − 8e-8·z` on a unit cylinder of height 1 leaves the axis
 /// by `8e-8` over the height, within `tol.linear` of parallel, but it is
 /// nearly tangent: the section's half-width runs from `1.414e-4` at the
