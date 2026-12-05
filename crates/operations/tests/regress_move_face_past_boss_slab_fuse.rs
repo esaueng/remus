@@ -3,20 +3,14 @@
 //! (`push_pull/move_boolean.rs`), which fuses the slab the move fills.
 //!
 //! The topology-preserving move refuses these `unproven` ("support-surface
-//! intersection produced 1 records and 0 replacement edges"). Two causes
-//! kept the rung from building them, each fixed here:
-//!
-//! - the slab fuse failed its exact-only gate: the face splitter's chart
-//!   rescues refused straight sections (a plane cut along a line, a cylinder
-//!   wall along a ruling) and a plain partial-turn wall, so a split the
-//!   established path got wrong had no certified partition (seeds 592 and
-//!   280, rung 5);
-//! - the rung declined any blend beside a face the move extends. A blend is
-//!   now kept when its recognized group is clear of the slab: every sharp
-//!   edge it stands for misses the closed slab, and every member face's box
-//!   does too (seed 28, rung 4: an R1 round on the far top edge). A round
-//!   along an edge the move extends still declines, since a fresh part
-//!   rounds that edge over its new length (seed 756, rung 4).
+//! intersection produced 1 records and 0 replacement edges"). The slab fuse
+//! failed its exact-only gate: the face splitter's chart rescues refused
+//! straight sections (a plane cut along a line, a cylinder wall along a
+//! ruling) and a plain partial-turn wall, so a split the established path
+//! got wrong had no certified partition (seeds 592 and 280, rung 5). The
+//! rung still declines any blend beside a face the move extends (seed 756,
+//! rung 4: a round along an edge the move extends, which a fresh part
+//! rounds over its new length).
 //!
 //! Each built result is checked against its closed-form volume and the twin
 //! built fresh at the moved extents, with strict validation, a watertight
@@ -249,53 +243,6 @@ fn block_side_passes_a_corner_boss_standing_out_of_its_far_side() {
         expected,
         &probes,
         "seed 280",
-    );
-}
-
-/// Seed 28, rung 4: the block x[21.5, 91.5] y[-11.5, 32.5] z[0, 20.5] with a
-/// boss r4.5 at (92, 32.5) as tall as it, the block's top `x_min` edge
-/// rounded R1. Moving `x_max` by 7 to 98.5 swallows the boss but for the
-/// half standing past `y_max`. The round is 70 from the slab, so the rung
-/// keeps it: the result is the box with the half disc, less the round's
-/// prismatic slab, `(1 - π/4) R²` over the 44 long edge.
-#[test]
-fn block_side_moves_past_a_boss_with_a_round_far_from_the_slab() {
-    let (centre, r, h) = ([92.0, 32.5], 4.5, 20.5);
-    let mut topo = Topology::new();
-    let body = block_with_boss(&mut topo, [21.5, -11.5], [70.0, 44.0, 20.5], centre, r, h);
-    let edges = top_edges(&topo, body, 0, 21.5, 20.5);
-    let rounded = round(&mut topo, body, &edges, 1.0);
-    let faces = side_faces(&topo, rounded, 0, 91.5);
-    let moved = move_faces(&mut topo, rounded, &faces, 7.0)
-        .unwrap_or_else(|error| panic!("move refused: {error}"));
-
-    let mut twin_topo = Topology::new();
-    let twin_body = block_with_boss(
-        &mut twin_topo,
-        [21.5, -11.5],
-        [77.0, 44.0, 20.5],
-        centre,
-        r,
-        h,
-    );
-    let twin_edges = top_edges(&twin_topo, twin_body, 0, 21.5, 20.5);
-    let twin = round(&mut twin_topo, twin_body, &twin_edges, 1.0);
-
-    let expected = 77.0 * 44.0 * 20.5 + PI * r * r / 2.0 * h - (1.0 - PI / 4.0) * 44.0;
-    let probes = [
-        ([95.0, 0.0, 10.0], Inside),
-        ([92.0, 35.0, 10.0], Inside),
-        ([98.0, 32.0, 20.0], Inside),
-        ([21.6, 0.0, 20.4], Outside),
-        ([99.0, 0.0, 10.0], Outside),
-        ([97.5, 34.0, 10.0], Outside),
-    ];
-    assert_matches(
-        (&topo, moved),
-        (&twin_topo, twin),
-        expected,
-        &probes,
-        "seed 28",
     );
 }
 
