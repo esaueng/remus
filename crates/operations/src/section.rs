@@ -373,9 +373,6 @@ pub fn section(
 
     let normal = plane_normal.normalize()?;
     let d = dot_normal_point(normal, plane_point);
-    // How far the given point sits from the origin, which scales the
-    // rounding of every signed distance to the plane.
-    let reach = (plane_point - Point3::new(0.0, 0.0, 0.0)).length();
 
     let solid_data = topo.solid(solid)?;
     let all_shell_ids: Vec<_> = std::iter::once(solid_data.outer_shell())
@@ -407,14 +404,13 @@ pub fn section(
 
                 let outline =
                     curved::laid_trim_polygon(topo, face.outer_wire(), Some((normal, d)), tol)?;
-                let chords = match crossed_holes(topo, face, normal, d, reach, tol)? {
+                let chords = match crossed_holes(topo, face, normal, plane_point, tol)? {
                     Some(holes) => planar_face_with_holes(
                         &outline,
                         &holes,
                         face_normal,
                         normal,
-                        d,
-                        reach,
+                        plane_point,
                         tol,
                     )?,
                     None => intersect_planar_face_with_plane(
@@ -1118,14 +1114,14 @@ fn crossed_holes(
     topo: &Topology,
     face: &Face,
     normal: Vec3,
-    d: f64,
-    reach: f64,
+    plane_point: Point3,
     tol: Tolerance,
 ) -> Result<Option<Vec<LaidPolygon>>, crate::OperationsError> {
+    let d = dot_normal_point(normal, plane_point);
     let mut holes = Vec::new();
     for &wire in face.inner_wires() {
         let polygon = curved::laid_trim_polygon(topo, wire, Some((normal, d)), tol)?;
-        if polygon_crossings(&polygon, normal, d, reach, tol)
+        if polygon_crossings(&polygon, normal, plane_point, tol)
             .is_none_or(|crossings| !crossings.is_empty())
         {
             holes.push(polygon);
@@ -1134,11 +1130,13 @@ fn crossed_holes(
     Ok((!holes.is_empty()).then_some(holes))
 }
 
-/// The rounding, relative to `|p| + |q|`, that the signed distance
-/// `n·p − d` of a vertex `p` exactly on the plane through `q` can carry: a
-/// few ulps from the products and sums, and from the unit normal's own
-/// rounding, which tilts the plane by `δn·(p − q)`. Past it a vertex is
-/// truly off the plane; within it, which side a vertex is on is noise.
+/// The rounding, relative to `Σ |nᵢ|·(|pᵢ| + |qᵢ|)`, that the signed
+/// distance `n·p − n·q` of a vertex `p` exactly on the plane through `q`
+/// can carry: a few ulps of each product and sum, and of the unit normal's
+/// own rounding, each of its components to a few ulps, which tilts the
+/// plane by `δn·(p − q)`. A coordinate the normal does not weight adds
+/// none. Past it a vertex is truly off the plane; within it, which side a
+/// vertex is on is noise.
 const SIGNED_DISTANCE_ROUNDOFF: f64 = 16.0 * f64::EPSILON;
 
 /// Where the cutting plane crosses one closed trim polygon laid down by
@@ -1156,8 +1154,7 @@ const SIGNED_DISTANCE_ROUNDOFF: f64 = 16.0 * f64::EPSILON;
 /// samples, as the wall beside it sees from the same roots), or every
 /// vertex of the run lies beyond the plane by more than the rounding of its
 /// signed distance (a hole's corners just past it; see
-/// [`SIGNED_DISTANCE_ROUNDOFF`], `reach` being the distance of the plane's
-/// given point from the origin). Any other such run touches the plane
+/// [`SIGNED_DISTANCE_ROUNDOFF`]). Any other such run touches the plane
 /// without crossing it: a trim's corners or a straight stretch of it on
 /// the cutting line, or just short of it, or a tangency. A closed polygon
 /// so has an even number of crossings. A crossing at a vertex is that
@@ -1170,10 +1167,17 @@ const SIGNED_DISTANCE_ROUNDOFF: f64 = 16.0 * f64::EPSILON;
 fn polygon_crossings(
     laid: &[(Point3, curved::Laid)],
     normal: Vec3,
-    d: f64,
-    reach: f64,
+    plane_point: Point3,
     tol: Tolerance,
 ) -> Option<Vec<Point3>> {
+    let d = dot_normal_point(normal, plane_point);
+    // The rounding a signed distance can carry at `p`, componentwise.
+    let roundoff = |p: Point3| {
+        SIGNED_DISTANCE_ROUNDOFF
+            * (0..3)
+                .map(|i| normal.0[i].abs() * (p.0[i].abs() + plane_point.0[i].abs()))
+                .sum::<f64>()
+    };
     let polygon: Vec<Point3> = laid.iter().map(|&(p, _)| p).collect();
     let signed: Vec<f64> = polygon
         .iter()
@@ -1214,8 +1218,7 @@ fn polygon_crossings(
                 let roots =
                     laid[first].1 == curved::Laid::Root && laid[last].1 == curved::Laid::Root;
                 let beyond = run.iter().all(|&j| {
-                    let magnitude = (polygon[j] - Point3::new(0.0, 0.0, 0.0)).length() + reach;
-                    signed[j].abs() > SIGNED_DISTANCE_ROUNDOFF * magnitude
+                    signed[j].abs() > roundoff(polygon[j])
                         && (signed[j] > 0.0) != (signed[before] > 0.0)
                 });
                 if roots || beyond {
@@ -1253,10 +1256,10 @@ fn planar_face_with_holes(
     holes: &[LaidPolygon],
     face_normal: Vec3,
     normal: Vec3,
-    d: f64,
-    reach: f64,
+    plane_point: Point3,
     tol: Tolerance,
 ) -> Result<Vec<(Point3, Point3)>, crate::OperationsError> {
+    let d = dot_normal_point(normal, plane_point);
     let refuse = |reason: &str| crate::OperationsError::Unsupported {
         operation: "section",
         reason: reason.into(),
@@ -1275,7 +1278,7 @@ fn planar_face_with_holes(
     let mut crossings = Vec::new();
     for polygon in std::iter::once(outline).chain(holes.iter().map(Vec::as_slice)) {
         crossings.extend(
-            polygon_crossings(polygon, normal, d, reach, tol).ok_or_else(|| {
+            polygon_crossings(polygon, normal, plane_point, tol).ok_or_else(|| {
                 refuse("planar face section along a trim lying on the cutting line")
             })?,
         );

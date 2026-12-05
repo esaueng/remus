@@ -558,6 +558,40 @@ fn a_bore_far_from_the_origin_is_crossed_as_near_it() {
     }
 }
 
+/// The same slab at the origin, cut by one plane given through points far
+/// along it: a coordinate the normal does not weight adds no rounding to a
+/// signed distance, so it must not hide a crossing either. Just inside the
+/// wall (5e-9 and 5e-8) the cut breaks at the hole wherever the point is,
+/// on the wall it is the whole slab (re-check of #2176).
+#[test]
+fn where_a_plane_is_given_along_it_does_not_change_its_section() {
+    let mut topo = Topology::new();
+    let slab = crate::primitives::make_box(&mut topo, 6.0, 6.0, 2.0).unwrap();
+    let slab = transformed(&mut topo, slab, &Mat4::translation(-3.0, -3.0, 0.0));
+    let hole = crate::primitives::make_box(&mut topo, 2.0, 2.0, 4.0).unwrap();
+    let hole = transformed(&mut topo, hole, &Mat4::translation(-1.0, -1.0, -1.0));
+    let solid =
+        crate::boolean::boolean(&mut topo, crate::boolean::BooleanOp::Cut, slab, hole).unwrap();
+    let normal = Vec3::new(1.0, 0.0, 0.0);
+    for (x, faces, area) in [(1.0 - 5e-9, 2, 8.0), (1.0 - 5e-8, 2, 8.0), (1.0, 1, 12.0)] {
+        for (y, z) in [(0.0, 0.0), (2e6, 0.0), (1.5e7, -1e9), (-1e12, 3e11)] {
+            let point = Point3::new(x, y, z);
+            let mut cut_topo = topo.clone();
+            let sec = cut(&mut cut_topo, solid, point, normal);
+            assert_eq!(sec.faces.len(), faces, "faces through {point:?}");
+            let total: f64 = sec
+                .faces
+                .iter()
+                .map(|&face| crate::measure::face_area(&cut_topo, face, 0.01).unwrap())
+                .sum();
+            assert!(
+                (total - area).abs() <= 1e-6 * area,
+                "area {total} through {point:?}"
+            );
+        }
+    }
+}
+
 /// The same slab turned 45° about z and scaled by √2, cut by `x + y = 1`,
 /// which holds the bore's wall exactly: its corners' signed distances are
 /// zero but for rounding (`±2.2e-16`), which depends on the point given
