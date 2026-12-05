@@ -2290,13 +2290,11 @@ fn push_planar_edge_samples(
 /// ([`crate::ruling_trim`]) is read exactly along a ruling: a boss wall
 /// unified across a block's top steps round the block, and the
 /// boundary-centroid heuristic can offset its sample off the face, into the
-/// part of the cylinder the block fills. Any other cylinder face is read by
-/// its chart outlines ([`crate::chart_trim`], the classifier's model for a
-/// trimmed wall): the sample, or failing that the middle of the outer
-/// outline's parameter box, is kept only when it lies inside the outer
-/// outline and outside every hole, farther from each outline than ten
-/// linear tolerances or the largest stated tolerance of a boundary edge or
-/// vertex, whichever is larger, plus twice its chord error.
+/// part of the cylinder the block fills. Any other cylinder face is read
+/// twice ([`on_chart_trim`]): by the projection of its edges' model curves
+/// ([`crate::chart_trim`], the classifier's model for a trimmed wall) and by
+/// the p-curves its edges store on it, and a point is kept only when both
+/// decide it on the face.
 ///
 /// # Errors
 ///
@@ -2305,10 +2303,11 @@ fn push_planar_edge_samples(
 /// sample no check put on the face is never returned.
 fn on_ruling_trim(
     topo: &Topology,
-    face: &remus_topology::face::Face,
+    face_id: FaceId,
     sample: Point3,
     tol: Tolerance,
 ) -> Result<Point3, AlgoError> {
+    let face = topo.face(face_id)?;
     let remus_topology::face::FaceSurface::Cylinder(surface) = face.surface() else {
         return Ok(sample);
     };
@@ -2323,41 +2322,55 @@ fn on_ruling_trim(
             )
         });
     }
-    on_chart_trim(topo, face, surface, sample, tol)
+    on_chart_trim(topo, face_id, surface, sample, tol)
 }
 
-/// The chart-outline check of [`on_ruling_trim`] for a cylinder face the
-/// ruling trim does not read. The outlines are first read coarsely
-/// ([`crate::chart_trim::chart_loop`]); a point they leave undecided (within
-/// their chord error of a side, as a sample of a sliver face often is) is
-/// read again against outlines refined until every chord is within a
-/// quarter of the sample's clearance from the coarse outlines, and never
-/// below the band ([`crate::chart_trim::exclusion_loop`]), a wire whose
-/// refinement runs out of work keeping its coarse outline. The band is ten
-/// linear tolerances or the largest tolerance a boundary edge or vertex
-/// states, whichever is larger: a point within an entity's tolerance of the
-/// outline is never decided on the face.
+/// The check of [`on_ruling_trim`] for a cylinder face the ruling trim does
+/// not read.
+///
+/// The band is ten linear tolerances or the largest tolerance a boundary
+/// edge or vertex states, whichever is larger: a boundary entity may lie
+/// anywhere within its tolerance of the curve an outline is read from, so a
+/// point within it is no more on the face than off it. A face whose band is
+/// over a sixteenth of the radius or of its outlines' extent in either
+/// chart direction is refused outright: there the stored p-curves may run
+/// on another part of the cylinder than the edges' model curves (both
+/// within tolerance), and no point is decided.
+///
+/// Otherwise the sample, then the middle of either outer outline's chart
+/// box, is kept only when both of these decide it on the face, inside the
+/// outer outline and outside every hole:
+///
+/// - the projected outlines ([`crate::chart_trim::chart_loop`]), with a
+///   clearance over the band plus twice their chord error; a point they
+///   leave undecided is read again against outlines refined until every
+///   chord is within a quarter of the sample's clearance from the coarse
+///   outlines, and never below the band
+///   ([`crate::chart_trim::exclusion_loop`]), a wire whose refinement runs
+///   out of work keeping its coarse outline;
+/// - the p-curve outlines ([`crate::chart_trim::pcurve_outline`]) of the
+///   wires storing p-curves on the face, with a developed clearance over the
+///   band plus twice their chord error, refined like the projected ones (a
+///   wire storing none is the projection of its model curves, read above).
 fn on_chart_trim(
     topo: &Topology,
-    face: &remus_topology::face::Face,
+    face_id: FaceId,
     surface: &remus_math::surfaces::CylindricalSurface,
     sample: Point3,
     tol: Tolerance,
 ) -> Result<Point3, AlgoError> {
-    use crate::chart_trim::{ChartLoop, chart_loop, exclusion_loop};
+    use crate::chart_trim::{
+        ChartLoop, PcurveOutline, chart_loop, exclusion_loop, pcurve_outline, wire_has_pcurves,
+    };
     let undecided = || {
         AlgoError::ClassificationFailed(
             "no interior sample decided on a trimmed cylinder face".into(),
         )
     };
+    let face = topo.face(face_id)?;
     let wires: Vec<_> = std::iter::once(face.outer_wire())
         .chain(face.inner_wires().iter().copied())
         .collect();
-    // A boundary edge or vertex may lie anywhere within its stated
-    // tolerance of the curve the outlines are read from (its p-curve can
-    // bow that far into the face), so a point within it is no more on the
-    // face than off it: the band clears every stated tolerance, never only
-    // ten linear tolerances.
     let mut near = 10.0 * tol.linear;
     for &wire in &wires {
         for oriented in topo.wire(wire)?.edges() {
@@ -2373,10 +2386,42 @@ fn on_chart_trim(
         return Err(undecided());
     }
     let mut outlines = Vec::with_capacity(wires.len());
+    let mut pcurves = Vec::with_capacity(wires.len());
     for &wire in &wires {
         outlines.push(chart_loop(topo, face.surface(), wire, tol).ok_or_else(undecided)?);
+        pcurves.push(if wire_has_pcurves(topo, face_id, wire) {
+            Some(
+                pcurve_outline(topo, face_id, surface, wire, f64::INFINITY)
+                    .ok_or_else(undecided)?,
+            )
+        } else {
+            None
+        });
     }
-    let on_face = |outlines: &[ChartLoop], point: Point3| {
+    let radius = surface.radius();
+    let extent = |lo: remus_math::vec::Point2, hi: remus_math::vec::Point2| {
+        (radius * (hi.x() - lo.x())).min(hi.y() - lo.y())
+    };
+    let small = pcurves[0]
+        .as_ref()
+        .map_or(f64::INFINITY, |outer| extent(outer.lo(), outer.hi()))
+        .min(radius)
+        .min(extent(outlines[0].lo, outlines[0].hi))
+        / 16.0;
+    if small.is_nan() || near > small {
+        return Err(undecided());
+    }
+    // A wire storing no p-curve is the projection of its model curves, which
+    // the projected outlines already read.
+    let on_pcurves = |pcurves: &[Option<PcurveOutline>], uv: (f64, f64)| {
+        pcurves
+            .iter()
+            .flatten()
+            .all(|outline| outline.clearance(uv) > near + 2.0 * outline.sagitta())
+            && pcurves[0].as_ref().is_none_or(|outer| outer.contains(uv))
+            && !pcurves[1..].iter().flatten().any(|hole| hole.contains(uv))
+    };
+    let on_face = |outlines: &[ChartLoop], pcurves: &[Option<PcurveOutline>], point: Point3| {
         let clear = outlines
             .iter()
             .all(|outline| outline.distance(point) > near + 2.0 * outline.sagitta);
@@ -2384,8 +2429,9 @@ fn on_chart_trim(
         clear
             && outlines[0].contains(uv, false)
             && !outlines[1..].iter().any(|hole| hole.contains(uv, false))
+            && on_pcurves(pcurves, uv)
     };
-    if on_face(&outlines, sample) {
+    if on_face(&outlines, &pcurves, sample) {
         return Ok(sample);
     }
     // Chords need only be finer than the sample's clearance: a quarter of
@@ -2402,15 +2448,23 @@ fn on_chart_trim(
             *outline = refined;
         }
     }
-    if on_face(&outlines, sample) {
+    for (outline, &wire) in pcurves.iter_mut().zip(&wires) {
+        if let Some(stored) = outline
+            && stored.sagitta() > error
+        {
+            *stored = pcurve_outline(topo, face_id, surface, wire, error).ok_or_else(undecided)?;
+        }
+    }
+    if on_face(&outlines, &pcurves, sample) {
         return Ok(sample);
     }
-    let middle = surface.evaluate(
-        0.5 * (outlines[0].lo.x() + outlines[0].hi.x()),
-        0.5 * (outlines[0].lo.y() + outlines[0].hi.y()),
-    );
-    if on_face(&outlines, middle) {
-        return Ok(middle);
+    let boxes = std::iter::once((outlines[0].lo, outlines[0].hi))
+        .chain(pcurves[0].as_ref().map(|outer| (outer.lo(), outer.hi())));
+    for (lo, hi) in boxes {
+        let middle = surface.evaluate(0.5 * (lo.x() + hi.x()), 0.5 * (lo.y() + hi.y()));
+        if on_face(&outlines, &pcurves, middle) {
+            return Ok(middle);
+        }
     }
     Err(undecided())
 }
@@ -2485,7 +2539,7 @@ fn sample_face_interior(
             && let Some((u, _)) = face.surface().project_point(mid)
             && let Some(pt) = face.surface().evaluate(u, 0.5 * (v_min + v_max))
         {
-            return on_ruling_trim(topo, face, pt, tol);
+            return on_ruling_trim(topo, face_id, pt, tol);
         }
     }
 
@@ -2715,7 +2769,7 @@ fn sample_face_interior(
     if let Some((u, v)) = surface.project_point(interior_pt)
         && let Some(on_surface) = surface.evaluate(u, v)
     {
-        return on_ruling_trim(topo, face, on_surface, tol);
+        return on_ruling_trim(topo, face_id, on_surface, tol);
     }
 
     // Planes have no UV projection, but the inward offset is already in-plane,
@@ -3150,7 +3204,7 @@ mod tests {
             ]],
         );
         let rejected = surface.evaluate(6.283_095_3, 0.5);
-        let moved = on_ruling_trim(&topo, topo.face(narrow).unwrap(), rejected, tol).unwrap();
+        let moved = on_ruling_trim(&topo, narrow, rejected, tol).unwrap();
         let (u, v) = surface.project_point(moved);
         assert!(u > 0.0 && u < 1e-5, "{u}");
         assert!((v - 0.5).abs() < 1e-9, "{v}");
@@ -3166,7 +3220,7 @@ mod tests {
         );
         let undecided = surface.evaluate(0.5, 5e-10);
         assert!(matches!(
-            on_ruling_trim(&topo, topo.face(thin).unwrap(), undecided, tol),
+            on_ruling_trim(&topo, thin, undecided, tol),
             Err(AlgoError::ClassificationFailed(_))
         ));
     }
@@ -3199,7 +3253,7 @@ mod tests {
         let face = topo.face(sliver).unwrap();
         assert!(crate::ruling_trim::RulingTrim::read(&topo, face, tol).is_none());
         let outside = surface.evaluate(6.283_085_807_18, 0.5);
-        let outcome = on_ruling_trim(&topo, face, outside, tol);
+        let outcome = on_ruling_trim(&topo, sliver, outside, tol);
         assert!(
             matches!(outcome, Ok(_) | Err(AlgoError::ClassificationFailed(_))),
             "{outcome:?}"
@@ -3218,10 +3272,9 @@ mod tests {
                 ((0.0, 1.0), (0.0, 0.0), false),
             ]],
         );
-        let face = topo.face(quarter).unwrap();
         let inside = surface.evaluate(0.3, 0.4);
         assert_eq!(
-            on_chart_trim(&topo, face, &surface, inside, tol).unwrap(),
+            on_chart_trim(&topo, quarter, &surface, inside, tol).unwrap(),
             inside
         );
         // `2e-4` from a ruling, inside the coarse outline's chord band (its
@@ -3229,10 +3282,11 @@ mod tests {
         // once the outlines are refined, as main kept it, never refused.
         let beside = surface.evaluate(2e-4, 0.5);
         assert_eq!(
-            on_chart_trim(&topo, face, &surface, beside, tol).unwrap(),
+            on_chart_trim(&topo, quarter, &surface, beside, tol).unwrap(),
             beside
         );
-        let moved = on_chart_trim(&topo, face, &surface, surface.evaluate(2.0, 0.5), tol).unwrap();
+        let moved =
+            on_chart_trim(&topo, quarter, &surface, surface.evaluate(2.0, 0.5), tol).unwrap();
         let (u, v) = surface.project_point(moved);
         assert!((u - 0.5).abs() < 1e-9 && (v - 0.5).abs() < 1e-9, "{u} {v}");
     }
@@ -3289,7 +3343,7 @@ mod tests {
         let face = topo.face(patch).unwrap();
         assert!(crate::ruling_trim::RulingTrim::read(&topo, face, tol).is_none());
         let sample = surface.evaluate(0.001_005, 5.0);
-        let outcome = on_ruling_trim(&topo, face, sample, tol);
+        let outcome = on_ruling_trim(&topo, patch, sample, tol);
         assert!(
             matches!(outcome, Ok(_) | Err(AlgoError::ClassificationFailed(_))),
             "{outcome:?}"
@@ -3297,6 +3351,119 @@ mod tests {
         if let Ok(point) = outcome {
             let (u, v) = surface.project_point(point);
             assert!(u > 0.002_001 && u < 1.0 && v > 0.0 && v < 10.0, "{u} {v}");
+        }
+    }
+
+    /// The re-check's repro: a unit-cylinder patch between the rulings at
+    /// `u = ±acos(0.1)`, whose rims are stored as straight chords at
+    /// `x = 0.1` with p-curves running the other way round, through
+    /// `u = π`, within their stated tolerance `1.101` (the chord lies `1.1`
+    /// from that arc). The projected outline encloses the short side through
+    /// `u = 0` and the p-curves the long side: no sample is decided on the
+    /// face, and none on the short side is returned.
+    #[test]
+    fn a_sample_the_pcurves_exclude_is_never_returned() {
+        use remus_math::curves2d::{Curve2D, Line2D};
+        use remus_math::surfaces::CylindricalSurface;
+        use remus_math::vec::{Point2, Vec2};
+        use remus_topology::edge::{Edge, EdgeCurve};
+        use remus_topology::face::{Face, FaceSurface};
+        use remus_topology::pcurve::PCurve;
+        use remus_topology::vertex::Vertex;
+        use remus_topology::wire::{OrientedEdge, Wire};
+        let surface =
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 1.0)
+                .unwrap();
+        let tol = Tolerance::new();
+        let (ua, ub) = (0.1_f64.acos(), std::f64::consts::TAU - 0.1_f64.acos());
+        let corners = [(ua, 0.0), (ub, 0.0), (ub, 10.0), (ua, 10.0)];
+        let mut topo = Topology::new();
+        let vertices: Vec<_> = corners
+            .iter()
+            .map(|&(u, v)| topo.add_vertex(Vertex::new(surface.evaluate(u, v), 1e-7)))
+            .collect();
+        let mut edges = Vec::new();
+        for k in 0..4 {
+            let mut edge = Edge::new(vertices[k], vertices[(k + 1) % 4], EdgeCurve::Line);
+            if k % 2 == 0 {
+                edge.set_tolerance(Some(1.101)).unwrap();
+            }
+            edges.push(topo.add_edge(edge));
+        }
+        let wire = topo.add_wire(
+            Wire::new(
+                edges.iter().map(|&e| OrientedEdge::new(e, true)).collect(),
+                true,
+            )
+            .unwrap(),
+        );
+        let patch = topo.add_face(Face::new(
+            wire,
+            vec![],
+            FaceSurface::Cylinder(surface.clone()),
+        ));
+        for k in 0..4 {
+            let (a, b) = (corners[k], corners[(k + 1) % 4]);
+            let (start, end) = (Point2::new(a.0, a.1), Point2::new(b.0, b.1));
+            let line = Line2D::new(start, Vec2::new(b.0 - a.0, b.1 - a.1)).unwrap();
+            let length = (end - start).length();
+            topo.set_pcurve(
+                edges[k],
+                patch,
+                PCurve::new(Curve2D::Line(line), 0.0, length),
+            )
+            .unwrap();
+        }
+        // The rims' chords: every point within the stated tolerance of the
+        // p-curves' arc through `u = π`.
+        for k in 0..=20 {
+            let chord = surface.evaluate(ua, 0.0)
+                + (surface.evaluate(ub, 0.0) - surface.evaluate(ua, 0.0)) * (f64::from(k) / 20.0);
+            let arc = (0..=2000)
+                .map(|j| {
+                    (surface.evaluate((ub - ua).mul_add(f64::from(j) / 2000.0, ua), 0.0) - chord)
+                        .length()
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(arc <= 1.101, "{arc}");
+        }
+        let face = topo.face(patch).unwrap();
+        assert!(crate::ruling_trim::RulingTrim::read(&topo, face, tol).is_none());
+        for sample in [
+            surface.evaluate(0.0, 5.0),
+            surface.evaluate(std::f64::consts::PI, 5.0),
+        ] {
+            let outcome = on_ruling_trim(&topo, patch, sample, tol);
+            assert!(
+                matches!(outcome, Err(AlgoError::ClassificationFailed(_))),
+                "{outcome:?}"
+            );
+        }
+        assert!(matches!(
+            sample_face_interior(&topo, patch, tol),
+            Err(AlgoError::ClassificationFailed(_))
+        ));
+        // With the rims' tolerances cleared (inconsistent data, below the
+        // band's abstention), the p-curves alone still keep every point of
+        // the short side off the face, and the projection every point of
+        // the long side.
+        topo.edge_mut(edges[0])
+            .unwrap()
+            .set_tolerance(None)
+            .unwrap();
+        topo.edge_mut(edges[2])
+            .unwrap()
+            .set_tolerance(None)
+            .unwrap();
+        for sample in [
+            surface.evaluate(0.0, 5.0),
+            surface.evaluate(std::f64::consts::PI, 5.0),
+        ] {
+            let outcome = on_ruling_trim(&topo, patch, sample, tol);
+            assert!(
+                matches!(outcome, Err(AlgoError::ClassificationFailed(_))),
+                "{outcome:?}"
+            );
         }
     }
 }

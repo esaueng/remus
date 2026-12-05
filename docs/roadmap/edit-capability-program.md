@@ -3573,6 +3573,31 @@ case for case, and the baseline did not change:
   skip the chord, leaving `7e-6` of the arc uncovered. The section must now
   also hold the arc the edge's own domain defines.
 
+A third re-check found three more, each fixed with a test that fails on
+`fa2911ce`; the generator run after the fixes again matched the run before
+them case for case, and the baseline did not change:
+
+- **The fallback could sample the other side of the face.** Rims stored as
+  straight chords at `x = 0.1` of a unit cylinder, with p-curves running
+  the other way round through `u = π` within their stated tolerance
+  (`1.101`), put the projected outline on the short side and the face on
+  the long one, and the projected box's middle was returned. A face whose
+  largest boundary tolerance is over a sixteenth of its radius or chart
+  extent is now refused, and any other sample must be decided on the face
+  both by the projected outline and by an outline read from the stored
+  p-curves (each with its own certified chord bound and the band).
+- **A whole-turn section lost its arc at its parameter seam.** A section
+  over `[0.799993 − 2π, 0.799993]` holds every arc, but the arc's end past
+  the seam failed the range test. A section running the whole turn now
+  holds any arc.
+- **Each domain end was wrapped on its own.** Vertices half a turn from
+  their arc's domain (tolerance `2.001`) put the two ends' offsets either
+  side of the branch cut, both read as zero, and a section holding none of
+  the domain's arc skipped the chord. The domain's start is now read
+  beside the vertices' start and its end one sweep on, each end must lie
+  within its vertex's tolerance (at most sixteen linear tolerances) of the
+  vertices' end, and the section must hold both arcs.
+
 ### Follow-ups
 
 - **Witness strips still refused (46 cases; seeds 31, 170, 441, 561, 594,

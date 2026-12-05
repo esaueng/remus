@@ -413,6 +413,268 @@ pub fn nurbs_span(curve: &NurbsCurve, range: (f64, f64)) -> Option<NurbsCurve> {
     (exact && span.weights().iter().all(|w| w.is_finite() && *w > 0.0)).then_some(span)
 }
 
+/// Samples per stored p-curve in [`pcurve_outline`].
+pub const PCURVE_SAMPLES: usize = 32;
+
+/// One wire of a cylinder face read from the p-curves its edges store on
+/// the face, the trim the face's chart records, beside the projection of the
+/// edges' model curves that [`chart_loop`] reads. The two can disagree by up
+/// to the edges' stated tolerances, and by far more in the chart when a
+/// tolerance is not small against the radius (a p-curve on the other side
+/// of the cylinder can lie within it).
+///
+/// Distances are in the cylinder's developed chart, `(R u, v)`, where the
+/// chart distance between two points is at least their model distance.
+#[derive(Debug, Clone)]
+pub struct PcurveOutline {
+    /// The outline: `uv` in the chart, lifted continuously; `pts` the same
+    /// samples developed to `(R u, v, 0)`.
+    outline: ChartLoop,
+    radius: f64,
+}
+
+impl PcurveOutline {
+    /// Lower chart bound.
+    #[must_use]
+    pub const fn lo(&self) -> Point2 {
+        self.outline.lo
+    }
+
+    /// Upper chart bound.
+    #[must_use]
+    pub const fn hi(&self) -> Point2 {
+        self.outline.hi
+    }
+
+    /// Whole-interval bound on the developed outline's distance from the
+    /// stored p-curves: every chord's bound plus the largest gap between
+    /// one edge's p-curve end and the next one's start.
+    #[must_use]
+    pub const fn sagitta(&self) -> f64 {
+        self.outline.sagitta
+    }
+
+    /// Whether some image of `(u, v)` lies inside the outline (even-odd).
+    #[must_use]
+    pub fn contains(&self, uv: (f64, f64)) -> bool {
+        self.outline.contains(uv, false)
+    }
+
+    /// Developed distance from the nearest image of `(u, v)` to the
+    /// outline.
+    #[must_use]
+    pub fn clearance(&self, (u, v): (f64, f64)) -> f64 {
+        let mut best = f64::INFINITY;
+        if !(u.is_finite() && v.is_finite()) {
+            return 0.0;
+        }
+        let first = u + TAU * ((self.outline.lo.x() - TAU - u) / TAU).ceil();
+        // Images from a period below the outline to a period above it.
+        let span = ((self.outline.hi.x() + TAU - first) / TAU).floor();
+        if !(0.0..=64.0).contains(&span) {
+            return 0.0;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        for k in 0..=span as u32 {
+            let image = TAU.mul_add(f64::from(k), first);
+            best = best.min(
+                self.outline
+                    .distance(Point3::new(self.radius * image, v, 0.0)),
+            );
+        }
+        best
+    }
+}
+
+/// Bound on a sampled 2D curve's developed chord error, `None` when no
+/// closed form applies. `metric` holds the samples developed to
+/// `(R u, v, 0)`.
+fn pcurve_chord_bound(
+    curve: &remus_math::curves2d::Curve2D,
+    parameters: &[f64],
+    metric: &[Point3],
+    radius: f64,
+) -> Option<f64> {
+    use remus_math::curves2d::Curve2D;
+    let step = parameters
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0, f64::max);
+    // Developing `u` by `R` stretches chart distances by at most `max(R, 1)`.
+    let stretch = radius.max(1.0);
+    // The developed samples' own rounding, as `polyline_error` adds it.
+    let rounding = polyline_error(&EdgeCurve::Line, parameters, metric)?;
+    let bound = match curve {
+        Curve2D::Line(_) => 0.0,
+        Curve2D::Circle(c) if step <= TAU => {
+            stretch * 2.0 * c.radius() * (step * 0.25).sin().powi(2)
+        }
+        Curve2D::Ellipse(e) => stretch * e.semi_major().max(e.semi_minor()) * step.powi(2) / 8.0,
+        Curve2D::Nurbs(n) => {
+            let developed = NurbsCurve::new(
+                n.degree(),
+                n.knots().to_vec(),
+                n.control_points()
+                    .iter()
+                    .map(|q| Point3::new(radius * q.x(), q.y(), 0.0))
+                    .collect(),
+                n.weights().to_vec(),
+            )
+            .ok()?;
+            return polyline_error(&EdgeCurve::NurbsCurve(developed), parameters, metric);
+        }
+        Curve2D::Circle(_) => return None,
+    };
+    let bound = (bound.next_up() + rounding).next_up();
+    bound.is_finite().then_some(bound)
+}
+
+/// Whether any edge use of `wire_id` stores a p-curve on `face_id`.
+#[must_use]
+pub fn wire_has_pcurves(
+    topo: &Topology,
+    face_id: remus_topology::face::FaceId,
+    wire_id: WireId,
+) -> bool {
+    topo.wire(wire_id).is_ok_and(|wire| {
+        wire.edges().iter().any(|oe| {
+            topo.pcurve_oriented(oe.edge(), face_id, oe.is_forward())
+                .is_some()
+        })
+    })
+}
+
+/// Largest sample count per edge [`pcurve_outline`] refines to.
+const PCURVE_MAX_SAMPLES: usize = 4096;
+
+/// [`PcurveOutline`] of `wire_id` on cylinder face `face_id`, each edge
+/// sampled from [`PCURVE_SAMPLES`] points, doubling until its chord bound is
+/// within `error` or it reaches [`PCURVE_MAX_SAMPLES`] (keeping the bound it
+/// has). An edge with no p-curve on the face is read from its model curve
+/// projected into the chart, its chord bound doubled for the projection
+/// (valid while the curve's chords stay within a quarter radius of it). `None`
+/// when a p-curve cannot be sampled or bounded, or the wire winds a period.
+#[must_use]
+pub fn pcurve_outline(
+    topo: &Topology,
+    face_id: remus_topology::face::FaceId,
+    surface: &remus_math::surfaces::CylindricalSurface,
+    wire_id: WireId,
+    error: f64,
+) -> Option<PcurveOutline> {
+    let radius = surface.radius();
+    let develop = |q: Point2| Point3::new(radius * q.x(), q.y(), 0.0);
+    #[allow(clippy::cast_precision_loss)]
+    let spaced = |(t0, t1): (f64, f64), n: usize| -> Vec<f64> {
+        (0..=n)
+            .map(|k| (t1 - t0).mul_add(k as f64 / n as f64, t0))
+            .collect()
+    };
+    let wire = topo.wire(wire_id).ok()?;
+    let mut uv: Vec<Point2> = Vec::new();
+    let mut chord = 0.0_f64;
+    let mut join = 0.0_f64;
+    let mut previous_end: Option<Point2> = None;
+    for oe in wire.edges() {
+        let edge = topo.edge(oe.edge()).ok()?;
+        let sp = topo.vertex(edge.start()).ok()?.point();
+        let ep = topo.vertex(edge.end()).ok()?.point();
+        let (from, to) = if oe.is_forward() { (sp, ep) } else { (ep, sp) };
+        let mut n = PCURVE_SAMPLES;
+        let (mut samples, bound) = loop {
+            let (samples, bound) = if let Some(pcurve) =
+                topo.pcurve_oriented(oe.edge(), face_id, oe.is_forward())
+            {
+                let parameters = spaced((pcurve.t_start(), pcurve.t_end()), n);
+                let samples: Vec<Point2> = parameters.iter().map(|&t| pcurve.evaluate(t)).collect();
+                if samples
+                    .iter()
+                    .any(|q| !(q.x().is_finite() && q.y().is_finite()))
+                {
+                    return None;
+                }
+                let metric: Vec<Point3> = samples.iter().map(|&q| develop(q)).collect();
+                let bound = pcurve_chord_bound(pcurve.curve(), &parameters, &metric, radius)?;
+                (samples, bound)
+            } else {
+                let parameters = spaced(edge.strict_domain().ok()?, n);
+                let points: Vec<Point3> = parameters
+                    .iter()
+                    .map(|&t| edge.curve().evaluate_with_endpoints(t, sp, ep))
+                    .collect();
+                let bound = polyline_error(edge.curve(), &parameters, &points)?;
+                if bound.is_nan() || bound > 0.25 * radius {
+                    return None;
+                }
+                let mut samples: Vec<Point2> = Vec::with_capacity(points.len());
+                for p in points {
+                    let (u, v) = surface.project_point(p);
+                    samples.push(match samples.last() {
+                        Some(prev) => Point2::new(unwrap_near(u, prev.x()), v),
+                        None => Point2::new(u, v),
+                    });
+                }
+                (samples, 2.0 * bound)
+            };
+            if bound <= error || n >= PCURVE_MAX_SAMPLES {
+                break (samples, bound);
+            }
+            n *= 2;
+        };
+        chord = chord.max(bound);
+        // Traverse the samples the way the wire runs: whichever end is
+        // nearer the use's start vertex starts it.
+        let (first, last) = (samples[0], samples[samples.len() - 1]);
+        let (first, last) = (
+            surface.evaluate(first.x(), first.y()),
+            surface.evaluate(last.x(), last.y()),
+        );
+        if (first - to).length() + (last - from).length()
+            < (first - from).length() + (last - to).length()
+        {
+            samples.reverse();
+        }
+        // Shift the whole edge by periods so it starts beside the previous
+        // edge's end; its own run is kept as stored.
+        if let Some(end) = previous_end {
+            let shift = unwrap_near(samples[0].x(), end.x()) - samples[0].x();
+            for q in &mut samples {
+                *q = Point2::new(q.x() + shift, q.y());
+            }
+            join = join.max((develop(samples[0]) - develop(end)).length());
+        }
+        previous_end = samples.last().copied();
+        uv.extend_from_slice(&samples[..samples.len() - 1]);
+    }
+    let (first, end) = (*uv.first()?, previous_end?);
+    // A wire whose lift does not come back within half a period winds the
+    // cylinder and has no inside.
+    if (end.x() - first.x()).abs() > std::f64::consts::PI || uv.len() < 3 {
+        return None;
+    }
+    join = join.max((develop(first) - develop(end)).length());
+    let sagitta = (chord + join).next_up();
+    if !sagitta.is_finite() {
+        return None;
+    }
+    let (mut lo, mut hi) = (first, first);
+    for q in &uv {
+        lo = Point2::new(lo.x().min(q.x()), lo.y().min(q.y()));
+        hi = Point2::new(hi.x().max(q.x()), hi.y().max(q.y()));
+    }
+    let pts = uv.iter().map(|&q| develop(q)).collect();
+    Some(PcurveOutline {
+        outline: ChartLoop {
+            uv,
+            pts,
+            lo,
+            hi,
+            sagitta,
+        },
+        radius,
+    })
+}
+
 /// Construct the same continuous chart lift for a certified model polyline.
 fn loop_from_points(surface: &FaceSurface, pts: Vec<Point3>, sagitta: f64) -> Option<ChartLoop> {
     let v_periodic = chart_v_periodic(surface)?;
