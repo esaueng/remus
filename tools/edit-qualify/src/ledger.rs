@@ -1,7 +1,7 @@
 //! The ledger (verdict counts by refusal class, edit timing) and the
 //! committed baseline that gates it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -92,6 +92,9 @@ pub struct Ledger {
     /// The passing cases, as ranges of case indices
     /// `(seed − start) × cases_per_seed + rung` (see [`encode_cases`]).
     pub passing: String,
+    /// Passing cases that needed a rim resolution, by resolution code.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rim_resolved_passing: BTreeMap<String, String>,
 }
 
 fn reason_label(reason: Option<&str>) -> String {
@@ -143,11 +146,19 @@ pub fn aggregate(
     let mut crashes = 0;
     let mut times = Vec::new();
     let mut passing = Vec::new();
+    let mut rim_resolved_passing: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     for row in rows {
         if row.verdict == Verdict::Pass
             && let (Some(seed), Some(case)) = (row.seed, row.case)
         {
-            passing.push(case_index(seeds, cases_per_seed, seed, case));
+            let index = case_index(seeds, cases_per_seed, seed, case);
+            passing.push(index);
+            if let Some(resolution) = &row.rim_resolution {
+                rim_resolved_passing
+                    .entry(resolution.clone())
+                    .or_default()
+                    .push(index);
+            }
         }
         *verdicts.entry(row.verdict.name().to_owned()).or_insert(0) += 1;
         if let Some(resolution) = &row.rim_resolution {
@@ -235,6 +246,10 @@ pub fn aggregate(
         },
         wall_seconds,
         passing: encode_cases(&passing),
+        rim_resolved_passing: rim_resolved_passing
+            .into_iter()
+            .map(|(resolution, indices)| (resolution, encode_cases(&indices)))
+            .collect(),
     }
 }
 
@@ -358,10 +373,8 @@ pub fn markdown(ledger: &Ledger) -> String {
 
 /// The committed baseline: the most cases each non-passing class may have.
 ///
-/// Every class but `wrong` is held to its count, so a case can only move
-/// from any verdict to `pass` without a reviewed baseline change: a pass
-/// that turns into a gap, a limit, an inconclusive comparison, a timeout
-/// or a skip raises some class above its count.
+/// A pass must still pass. A pass that uses a rim resolution must also
+/// appear under that resolution in the baseline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Baseline {
@@ -380,6 +393,10 @@ pub struct Baseline {
     /// still pass. Class counts alone cannot see one case leaving `pass`
     /// while another enters it from the same class.
     pub passing: String,
+    /// Allowed passing cases by rim resolution, using [`encode_cases`].
+    /// Baselines without this field allow no resolved passes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rim_resolved_passing: BTreeMap<String, String>,
 }
 
 impl Baseline {
@@ -399,6 +416,7 @@ impl Baseline {
                 .map(|(class, &count)| (class.clone(), count))
                 .collect(),
             passing: ledger.passing.clone(),
+            rim_resolved_passing: ledger.rim_resolved_passing.clone(),
         }
     }
 }
@@ -477,6 +495,9 @@ pub struct GateReport {
 
 /// Fail on any wrong case, any crash, a missing row, or any non-passing
 /// class (timeouts included) above its baseline count.
+///
+/// Existing passes must still pass. A passing case may only use a rim
+/// resolution recorded for that case in the baseline.
 #[must_use]
 pub fn gate(ledger: &Ledger, baseline: &Baseline) -> GateReport {
     let mut report = GateReport::default();
@@ -539,7 +560,7 @@ pub fn gate(ledger: &Ledger, baseline: &Baseline) -> GateReport {
         decode_cases(&ledger.passing),
     ) {
         (Some(expected), Some(now)) => {
-            let now: std::collections::BTreeSet<u64> = now.into_iter().collect();
+            let now: BTreeSet<u64> = now.into_iter().collect();
             let lost: Vec<u64> = expected
                 .iter()
                 .copied()
@@ -562,7 +583,7 @@ pub fn gate(ledger: &Ledger, baseline: &Baseline) -> GateReport {
                     }
                 ));
             }
-            let expected: std::collections::BTreeSet<u64> = expected.into_iter().collect();
+            let expected: BTreeSet<u64> = expected.into_iter().collect();
             let gained = now.iter().filter(|index| !expected.contains(index)).count();
             if gained > 0 {
                 report.improvements.push(format!(
@@ -574,7 +595,44 @@ pub fn gate(ledger: &Ledger, baseline: &Baseline) -> GateReport {
             .failures
             .push("passing-case ranges in the ledger or baseline are malformed".to_owned()),
     }
+    gate_rim_resolved_passes(ledger, baseline, &mut report);
     report
+}
+
+fn gate_rim_resolved_passes(ledger: &Ledger, baseline: &Baseline, report: &mut GateReport) {
+    let baseline_only = baseline
+        .rim_resolved_passing
+        .keys()
+        .filter(|resolution| !ledger.rim_resolved_passing.contains_key(*resolution));
+    for resolution in ledger.rim_resolved_passing.keys().chain(baseline_only) {
+        let decode = |ranges: &BTreeMap<String, String>| {
+            decode_cases(ranges.get(resolution).map_or("", String::as_str))
+                .map(|indices| indices.into_iter().collect::<BTreeSet<_>>())
+        };
+        let (Some(now), Some(expected)) = (
+            decode(&ledger.rim_resolved_passing),
+            decode(&baseline.rim_resolved_passing),
+        ) else {
+            report.failures.push(format!(
+                "resolved passing-case ranges for {resolution} in the ledger or baseline are malformed"
+            ));
+            continue;
+        };
+        let mut added = now.difference(&expected);
+        let shown: Vec<_> = added
+            .by_ref()
+            .take(20)
+            .map(|&index| case_label(index, ledger.seeds, ledger.cases_per_seed))
+            .collect();
+        if !shown.is_empty() {
+            let count = shown.len() + added.count();
+            let remaining = if count > shown.len() { ", …" } else { "" };
+            report.failures.push(format!(
+                "{count} passing case(s) newly require rim resolution {resolution}: {}{remaining}",
+                shown.join(", ")
+            ));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -793,6 +851,37 @@ mod tests {
                 .any(|f| f.contains("no longer pass") && f.contains("0/0")),
             "{report:?}"
         );
+    }
+
+    #[test]
+    fn a_pass_cannot_start_requiring_a_rim_resolution() {
+        let seeds = SeedRange { start: 0, end: 2 };
+        let mut rows = [row(0, Verdict::Pass, None), row(1, Verdict::Pass, None)];
+        rows[1].rim_resolution = Some("chamfer".into());
+        let before = aggregate(&rows, "block-boss", seeds, 1, 0.0);
+        let baseline = Baseline::from_ledger(&before);
+        assert!(gate(&before, &baseline).failures.is_empty());
+
+        // One case stops prompting while another starts. The verdicts and
+        // resolution counts stay the same, so the gate must check case IDs.
+        rows[0].rim_resolution = rows[1].rim_resolution.take();
+        let after = aggregate(&rows, "block-boss", seeds, 1, 0.0);
+        assert_eq!(before.passing, after.passing);
+        assert_eq!(before.rim_resolutions, after.rim_resolutions);
+        let report = gate(&after, &baseline);
+        assert_eq!(
+            report.failures,
+            ["1 passing case(s) newly require rim resolution chamfer: 0/0"]
+        );
+
+        rows[0].rim_resolution = None;
+        let both_plain = aggregate(&rows, "block-boss", seeds, 1, 0.0);
+        assert!(gate(&both_plain, &baseline).failures.is_empty());
+        let legacy_baseline = Baseline::from_ledger(&both_plain);
+        let json = serde_json::to_value(legacy_baseline).unwrap();
+        assert!(json.get("rim_resolved_passing").is_none());
+        let legacy_baseline = serde_json::from_value(json).unwrap();
+        assert!(!gate(&before, &legacy_baseline).failures.is_empty());
     }
 
     #[test]

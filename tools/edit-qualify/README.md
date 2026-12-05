@@ -218,6 +218,9 @@ dispatch, uploads the ledger, rows and repros, and fails when:
 - any case that passes in `baseline/block-boss.json` no longer passes
   (the baseline lists passing cases as index ranges of
   `(seed − start) × 6 + rung`, a few kilobytes);
+- a passing case uses a rim resolution that the baseline did not record
+  for that case. Baselines without `rim_resolved_passing` allow no passes
+  that need a resolution;
 - any non-passing class (`gap`, `mislabelled_limit`, `limit`,
   `inconclusive`, `skipped`, timeouts included) has more cases than the
   baseline allows; a new class counts against zero.

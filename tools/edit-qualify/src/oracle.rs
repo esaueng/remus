@@ -698,8 +698,17 @@ fn first_direct_edit(recipe: &Recipe) -> usize {
 
 /// Evaluate one recipe end to end.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn evaluate(recipe: &Recipe, seed: Option<u64>, case: Option<usize>) -> CaseRow {
+    evaluate_with_edit(recipe, seed, case, run_edit_side)
+}
+
+#[allow(clippy::too_many_lines)]
+fn evaluate_with_edit(
+    recipe: &Recipe,
+    seed: Option<u64>,
+    case: Option<usize>,
+    edit: impl FnOnce(&mut Topology, &Recipe) -> EditOutcome,
+) -> CaseRow {
     let started = Instant::now();
     let mut row = CaseRow {
         family: recipe.family.clone(),
@@ -734,7 +743,7 @@ pub fn evaluate(recipe: &Recipe, seed: Option<u64>, case: Option<usize>) -> Case
 
     crate::phase("edit side");
     let mut edit_topo = Topology::new();
-    let outcome = run_edit_side(&mut edit_topo, recipe);
+    let outcome = edit(&mut edit_topo, recipe);
     row.edit_ms = outcome.edit_ms;
     row.prior_edit_ms = outcome.prior_edit_ms;
     row.rim_resolution = outcome
@@ -1719,6 +1728,57 @@ mod rim_tests {
         let ledger = aggregate(&[row], BLOCK_BOSS, SeedRange { start: 0, end: 1 }, 1, 0.0);
         assert_eq!(ledger.rim_resolutions["chamfer"]["pass"], 1);
         assert!(markdown(&ledger).contains("| `chamfer` | `pass` | 1 |"));
+    }
+
+    #[test]
+    fn a_retried_build_with_the_wrong_setback_is_wrong() {
+        let recipe = chamfered_block();
+        let row = evaluate_with_edit(&recipe, None, None, |topo, recipe| {
+            let mut wrong = recipe.clone();
+            wrong.features[0] = Feature::Chamfer {
+                target: Target::TopEdgeXMax,
+                distance: 1.5,
+            };
+            let outcome = run_edit_side(topo, &wrong);
+            assert!(outcome.result.is_ok());
+            assert_eq!(
+                outcome.rim_resolution,
+                Some(AmbiguousRimResolution::TreatAsChamfer)
+            );
+            outcome
+        });
+        assert_eq!(row.rim_resolution.as_deref(), Some("chamfer"));
+        assert_eq!(row.twin, TwinStatus::Built);
+        assert_eq!(row.verdict, Verdict::Wrong, "{row:?}");
+        assert!(row.reason.as_deref().unwrap().starts_with("differs:"));
+    }
+
+    #[test]
+    fn a_mutating_ambiguous_rim_refusal_is_wrong() {
+        let recipe = chamfered_block();
+        let row = evaluate_with_edit(&recipe, None, None, |topo, recipe| {
+            let (source, mut body) = before_move(recipe);
+            *topo = source;
+            let step = Step::Edit(recipe.edit);
+            let Err(BuildFailure::Kernel(error @ OperationsError::AmbiguousRimChamfer(_))) =
+                apply_step(topo, &mut body, &step, &BTreeMap::new())
+            else {
+                unreachable!("the default move must refuse with an ambiguous rim")
+            };
+            EditOutcome {
+                result: Err((1, EditFailure::AmbiguousRimMutatedArena(error))),
+                edit_ms: None,
+                prior_edit_ms: 0.0,
+                rim_resolution: None,
+            }
+        });
+        assert_eq!(row.verdict, Verdict::Wrong, "{row:?}");
+        assert_eq!(
+            row.reason.as_deref(),
+            Some("ambiguous_rim_refusal_mutated_arena")
+        );
+        assert_eq!(row.refusal.unwrap().code, "ambiguous_rim_chamfer");
+        assert_eq!(row.twin, TwinStatus::NotRun);
     }
 
     #[test]
