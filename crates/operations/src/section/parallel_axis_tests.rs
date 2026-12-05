@@ -456,3 +456,125 @@ fn a_plane_through_a_square_hole_breaks_the_faces_it_crosses() {
     );
     assert_eq!(walls, [2.0, 2.0], "each rectangle ends on a hole wall");
 }
+
+/// A plane lying along a square bore's wall within tolerance touches the
+/// hole's corners without crossing the hole: the cut is the slab's whole
+/// `6 × 2` rectangle, not two rectangles with the `2 × 2` strip under the
+/// hole left out (review of #2176). Only a curved trim's exact roots open a
+/// gap between two points on the plane.
+#[test]
+fn a_plane_along_a_square_bores_wall_within_tolerance_cuts_the_whole_slab() {
+    for x in [1.0, 1.0 + 5e-8, 1.0 + 9e-8] {
+        let mut topo = Topology::new();
+        let slab = crate::primitives::make_box(&mut topo, 6.0, 6.0, 2.0).unwrap();
+        let slab = transformed(&mut topo, slab, &Mat4::translation(-3.0, -3.0, 0.0));
+        let hole = crate::primitives::make_box(&mut topo, 2.0, 2.0, 4.0).unwrap();
+        let hole = transformed(&mut topo, hole, &Mat4::translation(-1.0, -1.0, -1.0));
+        let solid =
+            crate::boolean::boolean(&mut topo, crate::boolean::BooleanOp::Cut, slab, hole).unwrap();
+        let point = Point3::new(x, 0.0, 0.0);
+        let normal = Vec3::new(1.0, 0.0, 0.0);
+        let sec = cut(&mut topo, solid, point, normal);
+        assert_section(
+            &topo,
+            &sec,
+            (point, normal),
+            1,
+            6.0 * 2.0,
+            &z_axis(Point3::new(0.0, 0.0, 0.0), 1e3),
+        );
+    }
+}
+
+/// `x = 1 − 1e-8 − 8e-8·z` on a unit cylinder of height 1 leaves the axis
+/// by `8e-8` over the height, within `tol.linear` of parallel, but it is
+/// nearly tangent: the section's half-width runs from `1.414e-4` at the
+/// bottom rim through `3.162e-4` at mid-height to `4.243e-4` at the top, a
+/// curve `3.3e-5` off the straight ruling between the rims (review of
+/// #2176). Each side is followed by exact section points instead, every
+/// chord within `tol.linear` of the curve: the area matches the curve's own
+/// integral to that, on a band and on a half cylinder alike. Exactly
+/// parallel, the same offset is two straight rulings.
+#[test]
+fn a_nearly_tangent_plane_only_nearly_parallel_follows_its_curve() {
+    let normal = Vec3::new(1.0, 0.0, 8e-8).normalize().unwrap();
+    let point = Point3::new(1.0 - 1e-8, 0.0, 0.0);
+    // The section's width at height z is 2√(δ(2 − δ)), δ = 1e-8 + 8e-8·z
+    // (the plane's slope off vertical changes lengths by 3e-15): Simpson's
+    // rule, its error far under the bound below.
+    let steps = 200_000_u32;
+    let width = |z: f64| {
+        let dip = 8e-8_f64.mul_add(z, 1e-8);
+        2.0 * (dip * (2.0 - dip)).sqrt()
+    };
+    let h = 1.0 / f64::from(steps);
+    let exact = (0..=steps)
+        .map(|k| {
+            let weight = if k == 0 || k == steps {
+                1.0
+            } else if k % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            weight * width(f64::from(k) * h)
+        })
+        .sum::<f64>()
+        * h
+        / 3.0;
+    let check = |topo: &Topology, sec: &Section| {
+        assert_eq!(sec.faces.len(), 1);
+        let area = crate::measure::face_area(topo, sec.faces[0], 1e-3).unwrap();
+        // Two sides of height 1, each within tol.linear of its curve.
+        assert!(
+            (area - exact).abs() <= 2.0 * 1e-7,
+            "area {area}, the curve's {exact}"
+        );
+        let wire = topo.face(sec.faces[0]).unwrap().outer_wire();
+        let edges = topo.wire(wire).unwrap().edges().len();
+        assert!(edges > 4, "the sides bend: {edges} edges");
+        for oriented in topo.wire(wire).unwrap().edges() {
+            let edge = topo.edge(oriented.edge()).unwrap();
+            let p = topo.vertex(edge.start()).unwrap().point();
+            assert!(normal.dot(p - point).abs() <= 1e-12, "{p:?} off the plane");
+            if p.z() > 1e-12 && p.z() < 1.0 - 1e-12 {
+                assert!(
+                    (p.x().hypot(p.y()) - 1.0).abs() <= 1e-12,
+                    "{p:?} off the wall"
+                );
+            }
+        }
+    };
+    let mut topo = Topology::new();
+    let solid = crate::primitives::make_cylinder(&mut topo, 1.0, 1.0).unwrap();
+    let mut band = topo.clone();
+    let sec = cut(&mut band, solid, point, normal);
+    check(&band, &sec);
+    // The half cylinder's wall keeps the lateral face's seam as an edge;
+    // turned to angle 1 it is clear of the plane (at angle 0 the plane would
+    // hold that whole edge within tolerance, a different degeneracy).
+    let mut topo = Topology::new();
+    let solid = crate::primitives::make_cylinder(&mut topo, 1.0, 1.0).unwrap();
+    let solid = transformed(&mut topo, solid, &Mat4::rotation_z(1.0));
+    let knife = crate::primitives::make_box(&mut topo, 4.0, 4.0, 4.0).unwrap();
+    let knife = transformed(&mut topo, knife, &Mat4::translation(-4.0, -2.0, -1.0));
+    let half =
+        crate::boolean::boolean(&mut topo, crate::boolean::BooleanOp::Cut, solid, knife).unwrap();
+    let sec = cut(&mut topo, half, point, normal);
+    check(&topo, &sec);
+    // The same offset exactly parallel is cut in two rulings.
+    let mut parallel = Topology::new();
+    let solid = crate::primitives::make_cylinder(&mut parallel, 1.0, 1.0).unwrap();
+    let normal = Vec3::new(1.0, 0.0, 0.0);
+    let sec = cut(&mut parallel, solid, point, normal);
+    let width = 2.0 * (1.0 - (1.0 - 1e-8) * (1.0 - 1e-8_f64)).sqrt();
+    let rulings = assert_section(
+        &parallel,
+        &sec,
+        (point, normal),
+        1,
+        width,
+        &z_axis(Point3::new(0.0, 0.0, 0.0), 1.0),
+    );
+    assert_eq!(rulings.len(), 2);
+}

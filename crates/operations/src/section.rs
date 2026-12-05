@@ -402,13 +402,14 @@ pub fn section(
                 let face_normal = *face_normal;
                 let face_d = *face_d;
 
-                let verts = curved::trim_polygon(topo, face.outer_wire(), Some((normal, d)), tol)?;
+                let outline =
+                    curved::laid_trim_polygon(topo, face.outer_wire(), Some((normal, d)), tol)?;
                 let chords = match crossed_holes(topo, face, normal, d, tol)? {
                     Some(holes) => {
-                        planar_face_with_holes(&verts, &holes, face_normal, normal, d, tol)?
+                        planar_face_with_holes(&outline, &holes, face_normal, normal, d, tol)?
                     }
                     None => intersect_planar_face_with_plane(
-                        &verts,
+                        &outline.iter().map(|&(p, _)| p).collect::<Vec<_>>(),
                         face_normal,
                         face_d,
                         normal,
@@ -1097,6 +1098,9 @@ fn intersect_planar_face_with_plane(
     }
 }
 
+/// A trim polygon with what laid each vertex down.
+type LaidPolygon = Vec<(Point3, curved::Laid)>;
+
 /// The hole polygons of a planar face that the cutting plane crosses (see
 /// [`polygon_crossings`]), laid down as [`curved::trim_polygon`] lays its
 /// outline, or `None` when it crosses none: the face's section is then the
@@ -1107,10 +1111,10 @@ fn crossed_holes(
     normal: Vec3,
     d: f64,
     tol: Tolerance,
-) -> Result<Option<Vec<Vec<Point3>>>, crate::OperationsError> {
+) -> Result<Option<Vec<LaidPolygon>>, crate::OperationsError> {
     let mut holes = Vec::new();
     for &wire in face.inner_wires() {
-        let polygon = curved::trim_polygon(topo, wire, Some((normal, d)), tol)?;
+        let polygon = curved::laid_trim_polygon(topo, wire, Some((normal, d)), tol)?;
         if polygon_crossings(&polygon, normal, d, tol).is_none_or(|crossings| !crossings.is_empty())
         {
             holes.push(polygon);
@@ -1120,27 +1124,34 @@ fn crossed_holes(
 }
 
 /// Where the cutting plane crosses one closed trim polygon laid down by
-/// [`curved::trim_polygon`], whose runs of vertices near the plane already
-/// stand for the crossings they hold. A vertex within `tol.linear` of the
-/// plane is on it, the test [`intersect_planar_face_with_plane`] applies.
+/// [`curved::laid_trim_polygon`], whose runs of vertices near the plane
+/// already stand for the crossings they hold. A vertex within `tol.linear`
+/// of the plane is on it, the test [`intersect_planar_face_with_plane`]
+/// applies.
 ///
 /// Between vertices strictly on opposite sides the crossing is interpolated.
 /// A run of vertices on the plane between opposite sides is one crossing,
-/// its first vertex; between vertices on one side it is two, its first and
-/// last vertex, when those lie more than `tol.linear` apart (a hole the plane
-/// crosses between two of its samples, at the trim's exact roots), and none
-/// otherwise (a touch). A closed polygon so has an even number of crossings.
+/// its first vertex. A run between vertices on one side is two crossings,
+/// its first and last vertex, only when both are exact roots of a curved
+/// trim against the plane lying more than `tol.linear` apart: the trim
+/// really passes to the far side between them (a bore the plane crosses
+/// between two of its samples), as the wall beside it sees from the same
+/// roots. Any other such run touches the plane without crossing it: a
+/// trim's corners or a straight stretch of it lying on the cutting line
+/// within tolerance, or a tangency. A closed polygon so has an even number
+/// of crossings.
 ///
 /// `None` when a run between opposite sides spans more than `tol.linear`:
 /// the trim runs along the cutting line there, and which of its ends bounds
 /// the material is not decided here. A polygon wholly on the plane has no
 /// crossings.
 fn polygon_crossings(
-    polygon: &[Point3],
+    laid: &[(Point3, curved::Laid)],
     normal: Vec3,
     d: f64,
     tol: Tolerance,
 ) -> Option<Vec<Point3>> {
+    let polygon: Vec<Point3> = laid.iter().map(|&(p, _)| p).collect();
     let signed: Vec<f64> = polygon
         .iter()
         .map(|&p| dot_normal_point(normal, p) - d)
@@ -1171,7 +1182,10 @@ fn polygon_crossings(
                     return None;
                 }
                 crossings.push(polygon[first]);
-            } else if (polygon[last] - polygon[first]).length() > tol.linear {
+            } else if laid[first].1 == curved::Laid::Root
+                && laid[last].1 == curved::Laid::Root
+                && (polygon[last] - polygon[first]).length() > tol.linear
+            {
                 crossings.extend([polygon[first], polygon[last]]);
             }
         } else if opposite {
@@ -1201,8 +1215,8 @@ fn polygon_crossings(
 /// `Unsupported` when a trim runs along the cutting line between its two
 /// sides, or the crossings do not pair up.
 fn planar_face_with_holes(
-    outline: &[Point3],
-    holes: &[Vec<Point3>],
+    outline: &[(Point3, curved::Laid)],
+    holes: &[LaidPolygon],
     face_normal: Vec3,
     normal: Vec3,
     d: f64,
@@ -1216,7 +1230,7 @@ fn planar_face_with_holes(
     if outline.len() < 3
         || outline
             .iter()
-            .all(|&v| (dot_normal_point(normal, v) - d).abs() < coplanar_tol)
+            .all(|&(v, _)| (dot_normal_point(normal, v) - d).abs() < coplanar_tol)
     {
         return Ok(Vec::new());
     }
@@ -1236,7 +1250,7 @@ fn planar_face_with_holes(
             "planar face section whose outline and hole crossings do not pair up",
         ));
     }
-    let origin = outline[0];
+    let origin = outline[0].0;
     crossings.compact_sort_by(|a, b| {
         direction
             .dot(*a - origin)
@@ -2777,61 +2791,172 @@ mod cylinder {
         /// on, `None` when it has no stable closed form (or nothing was laid
         /// down, on a miss).
         Loop(Option<super::Conic>),
-        /// Exact straight rulings: the plane is parallel to the axis.
+        /// The section of a plane parallel to the axis (see
+        /// [`Parallel::side`]): straight rulings, or, where a plane within
+        /// tolerance of parallel is also nearly tangent, chains of exact
+        /// section points within `tol.linear` of the true curve.
         Rulings,
     }
 
-    /// The rulings a plane parallel to the axis cuts the cylinder's carrier
-    /// in, each from its point on level `low` to its point on level `high`:
-    /// two, or none for a miss or a tangency (a line contact bounds no
-    /// material), for clipping to a face's trims.
-    ///
-    /// In the carrier's own coordinates the plane is
-    /// `R cos(u − φ) = offset − axial·v`, `R` the radius times the normal's
-    /// part square to the axis, so on level `v` it crosses the circle at
-    /// `u = φ ± α`. It touches rather than crosses where those crossings lie
-    /// within `tol.linear` of each other, the distance the planar arm merges
-    /// a trim's crossings at. The caller has checked that the plane leaves
-    /// the axis by at most `tol.linear` between the two levels; each end is
-    /// still solved on its own level, so it lies on the plane. A plane that
-    /// crosses one level's circle and not the other's (within tolerance of
-    /// tangent, and of parallel) is refused.
+    /// A plane nearly parallel to the axis in the carrier's own coordinates.
+    /// On level `v` it is `R cos(u − φ) = c(v)`, `R` the radius times the
+    /// normal's part square to the axis and `c(v) = offset − axial·v`
+    /// linear in `v`, so it crosses that level's circle at `u = φ ± α`,
+    /// `cos α = c/R`, a half-width `w(c) = (r/R)·√(R² − c²)` to either side
+    /// of the axis's trace in the plane.
+    struct Parallel<'a> {
+        cylinder: &'a CylindricalSurface,
+        amplitude: f64,
+        offset: f64,
+        axial: f64,
+        phase: f64,
+    }
+
+    impl<'a> Parallel<'a> {
+        /// Most chords one side of a section is laid down as.
+        const MAX_CHORDS: usize = 4096;
+
+        fn new(cylinder: &'a CylindricalSurface, normal: Vec3, plane_point: Point3) -> Self {
+            let radial_x = cylinder.radius() * normal.dot(cylinder.x_axis());
+            let radial_y = cylinder.radius() * normal.dot(cylinder.y_axis());
+            Self {
+                cylinder,
+                amplitude: radial_x.hypot(radial_y),
+                offset: normal.dot(plane_point - cylinder.origin()),
+                axial: normal.dot(cylinder.axis()),
+                phase: radial_y.atan2(radial_x),
+            }
+        }
+
+        fn offset_at(&self, level: f64) -> f64 {
+            self.axial.mul_add(-level, self.offset)
+        }
+
+        /// `√(R² − c²)`, factored to stay accurate as `|c|` nears `R`, and
+        /// 0 past it.
+        fn root(&self, c: f64) -> f64 {
+            let (r, c) = (self.amplitude, c.abs());
+            ((r - c) * (r + c)).max(0.0).sqrt()
+        }
+
+        /// Whether the plane crosses level `level`'s circle at two points
+        /// more than `tol.linear` apart (`2r·sin α`), the distance the planar
+        /// arm merges a trim's crossings at; else it misses or touches it.
+        fn crosses(&self, level: f64, tol: Tolerance) -> bool {
+            let c = self.offset_at(level).abs();
+            self.amplitude > 0.0
+                && c < self.amplitude
+                && 2.0 * self.cylinder.radius() * (self.root(c) / self.amplitude) > tol.linear
+        }
+
+        /// The section point on level `level`, on `side` (±1) of the axis.
+        fn point(&self, level: f64, side: f64) -> Point3 {
+            let c = self.offset_at(level);
+            let alpha = self.root(c).atan2(c);
+            self.cylinder
+                .evaluate(side.mul_add(alpha, self.phase), level)
+        }
+
+        /// An upper bound on how far the chord between the section points on
+        /// levels `v0` and `v1` (one side) strays from the section between
+        /// them, in the plane. Across the axis's trace the section is the arc
+        /// `w(c)` of a circle of radius `R` scaled by `r/R`, the rest of the
+        /// point linear in `v`, so the chord strays by that arc's height
+        /// above it. A concave arc is farthest above its chord where its
+        /// slope `−c/√(R² − c²)` equals the chord's, which is closed form.
+        /// Exactly parallel (`c` constant) the chord is the section.
+        fn sag(&self, v0: f64, v1: f64) -> f64 {
+            let (c0, c1) = (self.offset_at(v0), self.offset_at(v1));
+            let run = c1 - c0;
+            if run == 0.0 || self.amplitude.is_nan() || self.amplitude <= 0.0 {
+                return 0.0;
+            }
+            let (w0, w1) = (self.root(c0), self.root(c1));
+            let slope = (w1 - w0) / run;
+            let at = (-slope * self.amplitude / slope.hypot(1.0)).clamp(c0.min(c1), c0.max(c1));
+            let above = self.root(at) - slope.mul_add(at - c0, w0);
+            self.cylinder.radius() / self.amplitude * above.max(0.0)
+        }
+
+        /// One side of the section from `start` (on level `v0`) to `end` (on
+        /// level `v1`): the single ruling when it is within `tol.linear` of
+        /// the section, else exact section points between, halving each
+        /// stretch until its chord is ([`Self::sag`]). A plane exactly
+        /// parallel is one ruling; one only within tolerance of parallel and
+        /// nearly tangent too bends measurably over the face, where its
+        /// width changes fastest.
+        ///
+        /// # Errors
+        ///
+        /// `Unsupported` past [`Self::MAX_CHORDS`] chords, or where halving
+        /// no longer separates the levels.
+        #[allow(clippy::float_cmp)] // halving that returns an end has stalled.
+        fn side(
+            &self,
+            side: f64,
+            (v0, start): (f64, Point3),
+            (v1, end): (f64, Point3),
+            tol: Tolerance,
+        ) -> Result<Vec<Point3>, OperationsError> {
+            let refuse = || {
+                unsupported(
+                    "cylindrical section by a plane nearly parallel to the axis and nearly \
+                     tangent, too curved to follow within the linear tolerance",
+                )
+            };
+            let mut chain = vec![start];
+            let mut from = v0;
+            // Levels still to reach, the next one last.
+            let mut pending = vec![(v1, end)];
+            while let Some(&(to, point)) = pending.last() {
+                if self.sag(from, to) <= tol.linear {
+                    chain.push(point);
+                    from = to;
+                    pending.pop();
+                    if chain.len() > Self::MAX_CHORDS {
+                        return Err(refuse());
+                    }
+                    continue;
+                }
+                let mid = 0.5 * (from + to);
+                if mid == from || mid == to || pending.len() > 64 {
+                    return Err(refuse());
+                }
+                pending.push((mid, self.point(mid, side)));
+            }
+            Ok(chain)
+        }
+    }
+
+    /// The section a plane parallel to the axis cuts the cylinder's carrier
+    /// in between levels `low` and `high`, for clipping to a face's trims:
+    /// two sides ([`Parallel::side`]), or none for a miss or a tangency (a
+    /// line contact bounds no material). The caller has checked that the
+    /// plane leaves the axis by at most `tol.linear` between the levels;
+    /// each end is still solved on its own level, so every point lies on
+    /// the plane. A plane that crosses one level's circle and not the
+    /// other's (within tolerance of tangent, and of parallel) is refused.
     fn rulings(
         cylinder: &CylindricalSurface,
         normal: Vec3,
         plane_point: Point3,
         (low, high): (f64, f64),
         tol: Tolerance,
-    ) -> Result<Vec<(Point3, Point3)>, OperationsError> {
-        let radius = cylinder.radius();
-        let radial_x = radius * normal.dot(cylinder.x_axis());
-        let radial_y = radius * normal.dot(cylinder.y_axis());
-        let amplitude = radial_x.hypot(radial_y);
-        let offset = normal.dot(plane_point - cylinder.origin());
-        let axial = normal.dot(cylinder.axis());
-        let phase = radial_y.atan2(radial_x);
-        let angles = |level: f64| -> Option<[f64; 2]> {
-            let level_offset = axial.mul_add(-level, offset);
-            let c = level_offset.abs();
-            if !(amplitude > 0.0 && c < amplitude) {
-                return None;
-            }
-            // h = √(R² − c²), factored to stay accurate as c nears R.
-            let h = ((amplitude - c) * (amplitude + c)).sqrt();
-            // The two crossings are 2r·sin α = 2r·h/R apart.
-            if 2.0 * radius * (h / amplitude) <= tol.linear {
-                return None;
-            }
-            let alpha = h.atan2(level_offset);
-            Some([phase - alpha, phase + alpha])
-        };
-        match (angles(low), angles(high)) {
-            (None, None) => Ok(Vec::new()),
-            (Some(bottom), Some(top)) => Ok(bottom
+    ) -> Result<Vec<Vec<Point3>>, OperationsError> {
+        let plane = Parallel::new(cylinder, normal, plane_point);
+        match (plane.crosses(low, tol), plane.crosses(high, tol)) {
+            (false, false) => Ok(Vec::new()),
+            (true, true) => [-1.0, 1.0]
                 .into_iter()
-                .zip(top)
-                .map(|(u0, u1)| (cylinder.evaluate(u0, low), cylinder.evaluate(u1, high)))
-                .collect()),
+                .map(|side| {
+                    plane.side(
+                        side,
+                        (low, plane.point(low, side)),
+                        (high, plane.point(high, side)),
+                        tol,
+                    )
+                })
+                .collect(),
             _ => Err(unsupported(
                 "cylindrical section by a plane parallel to the axis and tangent to it within \
                  tolerance at one end of the face only",
@@ -2839,10 +2964,10 @@ mod cylinder {
         }
     }
 
-    /// The rulings a plane parallel to the axis cuts a two-rim band in, each
-    /// from its crossing with the low rim to its crossing with the high one:
-    /// two, or none for a miss or a tangency (a line contact bounds no
-    /// material).
+    /// The section a plane parallel to the axis cuts a two-rim band in, its
+    /// two sides each from a crossing with the low rim to one with the high
+    /// rim ([`Parallel::side`]), or none for a miss or a tangency (a line
+    /// contact bounds no material).
     ///
     /// The crossings are the rim circles' own roots against the plane
     /// ([`super::curved::plane_roots`]), the closed form and the edge the
@@ -2859,7 +2984,7 @@ mod cylinder {
         normal: Vec3,
         plane_point: Point3,
         tol: Tolerance,
-    ) -> Result<Vec<(Point3, Point3)>, OperationsError> {
+    ) -> Result<Vec<Vec<Point3>>, OperationsError> {
         let d = crate::dot_normal_point(normal, plane_point);
         let crossings = |rim: &Circle3D| -> Result<Vec<Point3>, OperationsError> {
             let (roots, _) =
@@ -2873,23 +2998,30 @@ mod cylinder {
         match (bottom.as_slice(), top.as_slice()) {
             ([], []) => Ok(Vec::new()),
             (&[a, b], &[c, e]) => {
-                // Each bottom crossing ends on the top crossing of its own
-                // ruling: the one square across the axis from it.
-                let axis = cylinder.axis();
-                let lateral = |p: Point3, q: Point3| {
-                    let w = q - p;
-                    (w - axis * w.dot(axis)).length()
+                // Each rim crossing is on the side of the axis whose section
+                // point on that level it is nearer; the other crossing is on
+                // the other side.
+                let plane = Parallel::new(cylinder, normal, plane_point);
+                let (low, high) = (band.low, band.high);
+                let positive = |p: Point3, level: f64| {
+                    (p - plane.point(level, 1.0)).length()
+                        <= (p - plane.point(level, -1.0)).length()
                 };
-                Ok(
-                    if lateral(a, c) + lateral(b, e) <= lateral(a, e) + lateral(b, c) {
-                        vec![(a, c), (b, e)]
-                    } else {
-                        vec![(a, e), (b, c)]
-                    },
-                )
+                let a_positive = positive(a, low);
+                let (a_top, b_top) = if positive(c, high) == a_positive {
+                    (c, e)
+                } else {
+                    (e, c)
+                };
+                let side = if a_positive { 1.0 } else { -1.0 };
+                Ok(vec![
+                    plane.side(side, (low, a), (high, a_top), tol)?,
+                    plane.side(-side, (low, b), (high, b_top), tol)?,
+                ])
             }
             _ => Err(unsupported(
-                "cylindrical section by a plane parallel to the axis and tangent to it within                  tolerance at one rim only",
+                "cylindrical section by a plane parallel to the axis and tangent to it within \
+                 tolerance at one rim only",
             )),
         }
     }
@@ -2970,7 +3102,9 @@ mod cylinder {
             return Ok(Laid::Loop(None));
         }
         if axial.abs() * (high - low) <= tol.linear {
-            segments.extend(band_rulings(&band, cylinder, normal, plane_point, tol)?);
+            for side in band_rulings(&band, cylinder, normal, plane_point, tol)? {
+                segments.extend(side.windows(2).map(|w| (w[0], w[1])));
+            }
             return Ok(Laid::Rulings);
         }
         if axial.abs() <= tol.angular {
@@ -3031,9 +3165,10 @@ mod cylinder {
     /// The face's levels are bounded in closed form from its boundary edges
     /// ([`super::curved::axial_extent`]): on the carrier the level is linear
     /// in the surface parameters, so a bounded face reaches its extreme
-    /// levels on its boundary. Each ruling is laid down past them at both
-    /// ends, so the clipping sees it leave the face, and is cut at the
-    /// plane's crossings with the trims, keeping the pieces on the face.
+    /// levels on its boundary. Each side of the section is laid down a
+    /// little past them at both ends, so the clipping sees it leave the
+    /// face, and is cut at the plane's crossings with the trims, keeping the
+    /// pieces on the face.
     #[allow(clippy::too_many_arguments)]
     fn trimmed_rulings(
         topo: &Topology,
@@ -3053,17 +3188,20 @@ mod cylinder {
         else {
             return Ok(None);
         };
-        let reach = 0.125_f64.mul_add(high - low, 1e3 * tol.linear);
-        let (low, high) = (low - reach, high + reach);
-        // How far the plane leaves the axis across those levels (NaN for a
-        // degenerate plane or carrier, refused with the rest).
+        // How far the plane leaves the axis across the face's levels (NaN
+        // for a degenerate plane or carrier, refused with the rest).
         let drift = normal.dot(cylinder.axis()).abs() * (high - low);
         if drift.is_nan() || drift > tol.linear {
             return Ok(None);
         }
-        let lines = rulings(cylinder, normal, plane_point, (low, high), tol)?;
-        if !lines.is_empty() {
-            let polylines: Vec<Vec<Point3>> = lines.into_iter().map(|(a, b)| vec![a, b]).collect();
+        // Past the face's levels by the assembler's chaining distance: the
+        // bound holds the face, so the rulings need only clear it, and
+        // reaching no farther keeps a nearly tangent plane from touching
+        // the carrier out there.
+        let reach = 1e3 * tol.linear;
+        let (low, high) = (low - reach, high + reach);
+        let polylines = rulings(cylinder, normal, plane_point, (low, high), tol)?;
+        if !polylines.is_empty() {
             let d = crate::dot_normal_point(normal, plane_point);
             let kept = super::curved::clip_loops(topo, face_id, &polylines, normal, d, tol)?;
             segments.extend(kept.into_iter().map(|(_, p, q)| (p, q)));
@@ -3545,6 +3683,19 @@ mod curved {
         plane: Option<(Vec3, f64)>,
         tol: Tolerance,
     ) -> Result<Vec<Point3>, OperationsError> {
+        Ok(laid_trim_polygon(topo, wire, plane, tol)?
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect())
+    }
+
+    /// [`trim_polygon`] with what laid each vertex down.
+    pub(super) fn laid_trim_polygon(
+        topo: &Topology,
+        wire: WireId,
+        plane: Option<(Vec3, f64)>,
+        tol: Tolerance,
+    ) -> Result<Vec<(Point3, Laid)>, OperationsError> {
         let mut points: Vec<(Point3, Laid)> = Vec::new();
         for oriented in topo.wire(wire)?.edges() {
             let edge = topo.edge(oriented.edge())?;
@@ -3714,13 +3865,13 @@ mod curved {
             Some((normal, d)) => {
                 collapse_near_plane_runs(points, |p| dot_normal_point(normal, p) - d, tol.linear)
             }
-            None => points.into_iter().map(|(p, _)| p).collect(),
+            None => points,
         })
     }
 
     /// What laid a [`trim_polygon`] vertex down.
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Laid {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Laid {
         /// A trim vertex.
         Corner,
         /// A fixed sample of a curved edge.
@@ -3748,12 +3899,12 @@ mod curved {
         laid: Vec<(Point3, Laid)>,
         signed: impl Fn(Point3) -> f64,
         tol: f64,
-    ) -> Vec<Point3> {
+    ) -> Vec<(Point3, Laid)> {
         let signed: Vec<f64> = laid.iter().map(|&(p, _)| signed(p)).collect();
         let near = |i: usize| signed[i].abs() < tol;
         // Walk from a point off the plane, so no run wraps past the end.
         let Some(start) = (0..laid.len()).find(|&i| !near(i)) else {
-            return laid.into_iter().map(|(p, _)| p).collect();
+            return laid;
         };
         let n = laid.len();
         let mut keep = vec![true; n];
@@ -3780,7 +3931,7 @@ mod curved {
         }
         laid.into_iter()
             .zip(keep)
-            .filter_map(|((p, _), keep)| keep.then_some(p))
+            .filter_map(|(laid, keep)| keep.then_some(laid))
             .collect()
     }
 
