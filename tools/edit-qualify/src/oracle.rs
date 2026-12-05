@@ -12,9 +12,12 @@ use std::time::Instant;
 
 use remus_check::classify::{ClassifyOptions, PointClassification, prepared::PreparedSolid};
 use remus_check::distance::prepared::{DistanceScratch, PreparedDistanceSolid};
+use remus_io::ImportLimits;
+use remus_io::snapshot::{SnapshotError, write_snapshot};
 use remus_math::vec::Point3;
 use remus_operations::OperationsError;
 use remus_operations::measure::solid_volume;
+use remus_operations::push_pull::{AmbiguousRimResolution, MoveFacesOptions, with_move_options};
 use remus_operations::tessellate::{
     boundary_edge_count, non_manifold_edge_count, tessellate_solid,
 };
@@ -24,9 +27,9 @@ use remus_topology::explorer::{solid_edges, solid_entity_counts, solid_faces, so
 use remus_topology::solid::SolidId;
 use serde::{Deserialize, Serialize};
 
-use crate::build::{Body, BuildFailure, apply_step, build_twin, construct};
+use crate::build::{Body, BuildFailure, StepRun, apply_step, build_twin, construct};
 use crate::probe::{Soup, offset};
-use crate::recipe::{BlockFace, Feature, Params, Recipe, Step, Target};
+use crate::recipe::{BlockFace, Edit, Feature, Params, Recipe, Step, Target};
 use crate::rng::SplitMix64;
 use remus_topology::face::FaceSurface;
 
@@ -228,6 +231,9 @@ pub struct CaseRow {
     pub step_op: Option<String>,
     /// The refusal, when a step refused.
     pub refusal: Option<Refusal>,
+    /// Resolution supplied after a typed, byte-atomic ambiguous rim refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rim_resolution: Option<String>,
     /// Twin outcome.
     pub twin: TwinStatus,
     /// Twin outcome detail.
@@ -518,24 +524,84 @@ fn probe(
     Ok(tally)
 }
 
+#[derive(Debug)]
+enum EditFailure {
+    Step(BuildFailure),
+    Snapshot(SnapshotError),
+    AmbiguousRimMutatedArena(OperationsError),
+}
+
 /// Everything the edited side produced.
 struct EditOutcome {
     /// `Ok(body)` when every step built; `Err((step, failure))` otherwise.
-    result: Result<Body, (usize, BuildFailure)>,
+    result: Result<Body, (usize, EditFailure)>,
     edit_ms: Option<f64>,
     prior_edit_ms: f64,
+    rim_resolution: Option<AmbiguousRimResolution>,
+}
+
+/// In this family the box and cylinder, axis-aligned offsets and rounds
+/// contribute no draft. An ambiguous chamfer-shaped band can be read as a
+/// chamfer if the recipe built a chamfer. There is no draft or taper feature
+/// in this recipe grammar.
+fn rim_intent(recipe: &Recipe) -> Option<AmbiguousRimResolution> {
+    recipe
+        .features
+        .iter()
+        .any(|feature| matches!(feature, Feature::Chamfer { .. }))
+        .then_some(AmbiguousRimResolution::TreatAsChamfer)
+}
+
+fn arena_bytes(topo: &Topology) -> Result<Vec<u8>, EditFailure> {
+    write_snapshot(topo, "edit-qualify", &[], ImportLimits::default())
+        .map_err(EditFailure::Snapshot)
+}
+
+fn apply_final_move(
+    topo: &mut Topology,
+    body: &mut Body,
+    step: &Step,
+    radii: &BTreeMap<usize, (Target, f64)>,
+    intent: Option<AmbiguousRimResolution>,
+    supplied: &mut Option<AmbiguousRimResolution>,
+) -> Result<StepRun, EditFailure> {
+    let before = arena_bytes(topo)?;
+    let started = Instant::now();
+    let error = match with_move_options(MoveFacesOptions::default(), || {
+        apply_step(topo, body, step, radii)
+    }) {
+        Err(BuildFailure::Kernel(error @ OperationsError::AmbiguousRimChamfer(_))) => error,
+        result => return result.map_err(EditFailure::Step),
+    };
+    let default_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if arena_bytes(topo)? != before {
+        return Err(EditFailure::AmbiguousRimMutatedArena(error));
+    }
+    let Some(resolution) = intent else {
+        return Err(EditFailure::Step(BuildFailure::Kernel(error)));
+    };
+    *supplied = Some(resolution);
+    crate::phase("resolve ambiguous rim");
+    let options = MoveFacesOptions::default().with_ambiguous_rim(resolution);
+    let mut run = with_move_options(options, || apply_step(topo, body, step, radii))
+        .map_err(EditFailure::Step)?;
+    run.elapsed_ms += default_ms;
+    run.calls += 1;
+    Ok(run)
 }
 
 fn run_edit_side(topo: &mut Topology, recipe: &Recipe) -> EditOutcome {
     let (params, steps) = recipe.plan();
     let mut prior_edit_ms = 0.0;
+    let mut rim_resolution = None;
     let mut body = match construct(topo, &params) {
         Ok(solid) => Body { solid, params },
         Err(failure) => {
             return EditOutcome {
-                result: Err((usize::MAX, failure)),
+                result: Err((usize::MAX, EditFailure::Step(failure))),
                 edit_ms: None,
                 prior_edit_ms,
+                rim_resolution,
             };
         }
     };
@@ -544,7 +610,19 @@ fn run_edit_side(topo: &mut Topology, recipe: &Recipe) -> EditOutcome {
     for (index, step) in steps.iter().enumerate() {
         crate::phase(&format!("edit step {index} {}", step.name()));
         let step_started = Instant::now();
-        match apply_step(topo, &mut body, step, &radii) {
+        let run = if matches!(step, Step::Edit(Edit::MoveFace { .. })) {
+            apply_final_move(
+                topo,
+                &mut body,
+                step,
+                &radii,
+                rim_intent(recipe),
+                &mut rim_resolution,
+            )
+        } else {
+            apply_step(topo, &mut body, step, &radii).map_err(EditFailure::Step)
+        };
+        match run {
             Ok(run) => {
                 if let Step::Blend {
                     feature,
@@ -560,6 +638,7 @@ fn run_edit_side(topo: &mut Topology, recipe: &Recipe) -> EditOutcome {
                         result: Ok(body),
                         edit_ms: Some(run.elapsed_ms),
                         prior_edit_ms,
+                        rim_resolution,
                     };
                 }
                 if step.is_direct_edit() {
@@ -572,6 +651,7 @@ fn run_edit_side(topo: &mut Topology, recipe: &Recipe) -> EditOutcome {
                     result: Err((index, failure)),
                     edit_ms: (index == last).then_some(elapsed),
                     prior_edit_ms,
+                    rim_resolution,
                 };
             }
         }
@@ -580,6 +660,7 @@ fn run_edit_side(topo: &mut Topology, recipe: &Recipe) -> EditOutcome {
         result: Ok(body),
         edit_ms: None,
         prior_edit_ms,
+        rim_resolution,
     }
 }
 
@@ -617,8 +698,17 @@ fn first_direct_edit(recipe: &Recipe) -> usize {
 
 /// Evaluate one recipe end to end.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn evaluate(recipe: &Recipe, seed: Option<u64>, case: Option<usize>) -> CaseRow {
+    evaluate_with_edit(recipe, seed, case, run_edit_side)
+}
+
+#[allow(clippy::too_many_lines)]
+fn evaluate_with_edit(
+    recipe: &Recipe,
+    seed: Option<u64>,
+    case: Option<usize>,
+    edit: impl FnOnce(&mut Topology, &Recipe) -> EditOutcome,
+) -> CaseRow {
     let started = Instant::now();
     let mut row = CaseRow {
         family: recipe.family.clone(),
@@ -630,6 +720,7 @@ pub fn evaluate(recipe: &Recipe, seed: Option<u64>, case: Option<usize>) -> Case
         step: None,
         step_op: None,
         refusal: None,
+        rim_resolution: None,
         twin: TwinStatus::NotRun,
         twin_reason: None,
         topology_change: None,
@@ -652,9 +743,33 @@ pub fn evaluate(recipe: &Recipe, seed: Option<u64>, case: Option<usize>) -> Case
 
     crate::phase("edit side");
     let mut edit_topo = Topology::new();
-    let outcome = run_edit_side(&mut edit_topo, recipe);
+    let outcome = edit(&mut edit_topo, recipe);
     row.edit_ms = outcome.edit_ms;
     row.prior_edit_ms = outcome.prior_edit_ms;
+    row.rim_resolution = outcome
+        .rim_resolution
+        .map(|resolution| resolution.code().to_owned());
+
+    let result = match outcome.result {
+        Err((index, EditFailure::AmbiguousRimMutatedArena(error))) => {
+            let step = &steps[index];
+            row.step = Some(index);
+            row.step_op = Some(step.name().to_owned());
+            row.refusal = Some(refusal_of(&error, step));
+            row.verdict = Verdict::Wrong;
+            row.reason = Some("ambiguous_rim_refusal_mutated_arena".into());
+            return finish(row);
+        }
+        Err((index, EditFailure::Snapshot(error))) => {
+            row.step = Some(index);
+            row.step_op = Some(steps[index].name().to_owned());
+            row.verdict = Verdict::Inconclusive;
+            row.reason = Some(format!("arena_snapshot_failed: {error}"));
+            return finish(row);
+        }
+        Err((index, EditFailure::Step(failure))) => Err((index, failure)),
+        Ok(body) => Ok(body),
+    };
 
     crate::phase("twin");
     let (twin_topo, twin_result) = twin(recipe, steps.len());
@@ -690,7 +805,7 @@ pub fn evaluate(recipe: &Recipe, seed: Option<u64>, case: Option<usize>) -> Case
         }
     };
 
-    match outcome.result {
+    match result {
         Err((index, failure)) => {
             let first_edit = first_direct_edit(recipe);
             if index == usize::MAX || index < first_edit {
@@ -815,6 +930,11 @@ pub fn evaluate(recipe: &Recipe, seed: Option<u64>, case: Option<usize>) -> Case
                 }
             };
             let twin_params = recipe.twin_state(steps.len()).0;
+            let allowances = if outcome.rim_resolution.is_some() {
+                Allowances::default()
+            } else {
+                allowances(recipe, body.params, twin_params)
+            };
             let (verdict, reason, comparison) = compare(
                 &edit_topo,
                 body.solid,
@@ -823,7 +943,7 @@ pub fn evaluate(recipe: &Recipe, seed: Option<u64>, case: Option<usize>) -> Case
                 &twin_measured,
                 deflection,
                 seed.unwrap_or(0) ^ (case.unwrap_or(0) as u64).rotate_left(32),
-                &allowances(recipe, body.params, twin_params),
+                &allowances,
             );
             row.verdict = verdict;
             row.reason = reason;
@@ -1555,5 +1675,151 @@ mod tests {
             normalize_reason("move inverts source edge 4: its ends   pass"),
             "move inverts source edge #: its ends pass"
         );
+    }
+}
+
+#[cfg(test)]
+mod rim_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use crate::ledger::{SeedRange, aggregate, markdown};
+    use crate::recipe::{BLOCK_BOSS, Block, Boss};
+
+    fn chamfered_block() -> Recipe {
+        Recipe {
+            family: BLOCK_BOSS.to_owned(),
+            block: Block {
+                min: [0.0, 0.0],
+                size: [40.0, 30.0, 12.0],
+            },
+            boss: Boss {
+                center: [12.0, 12.0],
+                radius: 4.0,
+                height: 7.0,
+            },
+            history: false,
+            features: vec![Feature::Chamfer {
+                target: Target::TopEdgeXMax,
+                distance: 1.0,
+            }],
+            edit: Edit::MoveFace {
+                face: BlockFace::ZMax,
+                distance: 2.0,
+            },
+        }
+    }
+
+    fn before_move(recipe: &Recipe) -> (Topology, Body) {
+        let (params, steps) = recipe.plan();
+        let mut topo = Topology::new();
+        let solid = construct(&mut topo, &params).unwrap();
+        let mut body = Body { solid, params };
+        apply_step(&mut topo, &mut body, &steps[0], &BTreeMap::new()).unwrap();
+        (topo, body)
+    }
+
+    #[test]
+    fn implied_chamfer_retries_and_matches_the_twin() {
+        let row = evaluate(&chamfered_block(), Some(0), Some(0));
+        assert_eq!(row.verdict, Verdict::Pass, "{row:?}");
+        assert_eq!(row.rim_resolution.as_deref(), Some("chamfer"));
+        assert!(row.refusal.is_none());
+        let ledger = aggregate(&[row], BLOCK_BOSS, SeedRange { start: 0, end: 1 }, 1, 0.0);
+        assert_eq!(ledger.rim_resolutions["chamfer"]["pass"], 1);
+        assert!(markdown(&ledger).contains("| `chamfer` | `pass` | 1 |"));
+    }
+
+    #[test]
+    fn a_retried_build_with_the_wrong_setback_is_wrong() {
+        let recipe = chamfered_block();
+        let row = evaluate_with_edit(&recipe, None, None, |topo, recipe| {
+            let mut wrong = recipe.clone();
+            wrong.features[0] = Feature::Chamfer {
+                target: Target::TopEdgeXMax,
+                distance: 1.5,
+            };
+            let outcome = run_edit_side(topo, &wrong);
+            assert!(outcome.result.is_ok());
+            assert_eq!(
+                outcome.rim_resolution,
+                Some(AmbiguousRimResolution::TreatAsChamfer)
+            );
+            outcome
+        });
+        assert_eq!(row.rim_resolution.as_deref(), Some("chamfer"));
+        assert_eq!(row.twin, TwinStatus::Built);
+        assert_eq!(row.verdict, Verdict::Wrong, "{row:?}");
+        assert!(row.reason.as_deref().unwrap().starts_with("differs:"));
+    }
+
+    #[test]
+    fn a_mutating_ambiguous_rim_refusal_is_wrong() {
+        let recipe = chamfered_block();
+        let row = evaluate_with_edit(&recipe, None, None, |topo, recipe| {
+            let (source, mut body) = before_move(recipe);
+            *topo = source;
+            let step = Step::Edit(recipe.edit);
+            let Err(BuildFailure::Kernel(error @ OperationsError::AmbiguousRimChamfer(_))) =
+                apply_step(topo, &mut body, &step, &BTreeMap::new())
+            else {
+                unreachable!("the default move must refuse with an ambiguous rim")
+            };
+            EditOutcome {
+                result: Err((1, EditFailure::AmbiguousRimMutatedArena(error))),
+                edit_ms: None,
+                prior_edit_ms: 0.0,
+                rim_resolution: None,
+            }
+        });
+        assert_eq!(row.verdict, Verdict::Wrong, "{row:?}");
+        assert_eq!(
+            row.reason.as_deref(),
+            Some("ambiguous_rim_refusal_mutated_arena")
+        );
+        assert_eq!(row.refusal.unwrap().code, "ambiguous_rim_chamfer");
+        assert_eq!(row.twin, TwinStatus::NotRun);
+    }
+
+    #[test]
+    fn an_ambiguous_band_without_recipe_intent_still_refuses() {
+        let mut recipe = chamfered_block();
+        let (mut topo, mut body) = before_move(&recipe);
+        // Simulate a body whose originating feature is unknown to the caller.
+        recipe.features.clear();
+        let mut supplied = None;
+        let result = apply_final_move(
+            &mut topo,
+            &mut body,
+            &Step::Edit(recipe.edit),
+            &BTreeMap::new(),
+            rim_intent(&recipe),
+            &mut supplied,
+        );
+        assert!(matches!(
+            result,
+            Err(EditFailure::Step(BuildFailure::Kernel(
+                OperationsError::AmbiguousRimChamfer(_)
+            )))
+        ));
+        assert_eq!(supplied, None);
+    }
+
+    #[test]
+    fn the_default_typed_refusal_leaves_the_full_arena_byte_identical() {
+        let recipe = chamfered_block();
+        let (mut topo, mut body) = before_move(&recipe);
+        // The construction itself leaves the journal empty, before any move.
+        assert!(topo.journal().entries().is_empty());
+        let before = arena_bytes(&topo).unwrap();
+        let step = Step::Edit(recipe.edit);
+        let Err(BuildFailure::Kernel(error)) =
+            apply_step(&mut topo, &mut body, &step, &BTreeMap::new())
+        else {
+            unreachable!("the default move must refuse")
+        };
+        assert!(matches!(error, OperationsError::AmbiguousRimChamfer(_)));
+        assert_eq!(refusal_of(&error, &step).kind, "unproven");
+        assert_eq!(arena_bytes(&topo).unwrap(), before);
     }
 }

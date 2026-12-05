@@ -15,7 +15,9 @@
 //! several matching faces, the one with a vertex nearest that point is used
 //! (a blend feature with several bands of one radius). A `move-faces` edit
 //! with `"all": true` moves every matching face together (a block face the
-//! boss split into coplanar pieces). Edge endpoint order is immaterial. Volume uses the kernel
+//! boss split into coplanar pieces). Use `"ambiguous_rim": "chamfer"` or
+//! `"ambiguous_rim": "draft"` to resolve a history-free rim band. Edge
+//! endpoint order is immaterial. Volume uses the kernel
 //! volume query with 0.01 model-unit deflection where tessellation is needed.
 //! The output is one JSON record, even for input errors. A refused edit
 //! reports the source face and validation counts and a null after-volume.
@@ -28,7 +30,10 @@ use remus_operations::{
     OperationsError, RefusalKind,
     blend_ops::{blend_failure_code, fillet_v2},
     measure::solid_volume,
-    push_pull::{move_faces, resize_cylindrical_face},
+    push_pull::{
+        AmbiguousRimResolution, MoveFacesOptions, move_faces, resize_cylindrical_face,
+        with_move_options,
+    },
     resize_blend::{resize_blend, resize_blend_failure_code},
     validate::validate_solid,
 };
@@ -58,6 +63,8 @@ enum Request {
         near: Option<[f64; 3]>,
         #[serde(default)]
         all: bool,
+        #[serde(default)]
+        ambiguous_rim: Option<String>,
     },
     ResizeBlend {
         face: FaceSelector,
@@ -216,6 +223,7 @@ impl Request {
                 value,
                 near,
                 all,
+                ambiguous_rim,
             } => {
                 let faces = if *all {
                     let faces = face.select_all(topo, solid)?;
@@ -226,7 +234,17 @@ impl Request {
                 } else {
                     vec![face.select(topo, solid, *near)?]
                 };
-                (Instant::now(), move_faces(topo, solid, &faces, *value))
+                let resolution = match ambiguous_rim.as_deref() {
+                    None => AmbiguousRimResolution::Refuse,
+                    Some("chamfer") => AmbiguousRimResolution::TreatAsChamfer,
+                    Some("draft") => AmbiguousRimResolution::TreatAsDraft,
+                    Some(_) => return Err("ambiguous_rim must be chamfer or draft".into()),
+                };
+                let options = MoveFacesOptions::new().with_ambiguous_rim(resolution);
+                (
+                    Instant::now(),
+                    with_move_options(options, || move_faces(topo, solid, &faces, *value)),
+                )
             }
             Self::ResizeBlend { face, value, near } => {
                 let id = face.select(topo, solid, *near)?;

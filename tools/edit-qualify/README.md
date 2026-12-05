@@ -41,7 +41,7 @@ with or above the block top, zero to three prior features, and one edit:
 | Edit | Kernel call | Twin |
 | --- | --- | --- |
 | `boss_radius` | `push_pull::resize_cylindrical_face` on the boss wall | the recipe at the new radius |
-| `move_face` | `push_pull::move_faces` on the block face's planar faces | the block face offset |
+| `move_face` | `push_pull::move_faces` on the block face's planar faces, with one rim-resolution retry where the recipe implies it | the block face offset |
 | `blend_radius` | `resize_blend::resize_blend`, once per band of the feature | the fillet at the new radius |
 
 Blend targets the kernel's blend engine refuses on the fresh part most of the
@@ -61,6 +61,23 @@ The edited side and the twin share only the construction code (box,
 cylinder, fuse, unify) and the blend routes (filletable-edge filter and
 `fillet_cascade`; planar bevel then `chamfer_v2`). The twin never calls a
 direct-edit operation and lives on its own arena.
+
+### Ambiguous rim bands
+
+Both chamfer routes build the band without a journal entry. The recipe's
+`history` flag controls replay of earlier offsets, which also use native
+calls without journaling. When the face move under test returns the typed
+`AmbiguousRimChamfer` refusal, the runner compares full arena snapshots to
+verify byte-for-byte rollback. It then retries once with `chamfer` if the
+recipe applied a chamfer. The block, cylinder, rounds and axis-aligned
+offsets in this family have no draft or taper feature. Cases without an
+implied resolution keep the refusal.
+
+The retry uses the standard twin comparison and its measurement bands.
+A decisive geometric difference is `wrong` even in a region that an
+ordinary case's blend or tangent-move allowance would cover. Case rows record
+`rim_resolution` whenever a retry is made, and the ledger counts the
+resulting verdicts by resolution.
 
 ## Verdicts
 
@@ -189,7 +206,7 @@ whole (`"all": true`), and one band of a multi-band blend is named by a
 vertex of it alone (`"near"`). `tests/replay.rs` replays emitted bundles
 through `replay_edit`'s own code and requires the qualifier's outcome. A
 blend radius change is one `resize_blend` call per band; a bundle replays the
-first.
+first. A rim retry's bundle replays the resolution recorded in the row.
 
 ## The gate
 
@@ -201,6 +218,9 @@ dispatch, uploads the ledger, rows and repros, and fails when:
 - any case that passes in `baseline/block-boss.json` no longer passes
   (the baseline lists passing cases as index ranges of
   `(seed − start) × 6 + rung`, a few kilobytes);
+- a passing case uses a rim resolution that the baseline did not record
+  for that case. Baselines without `rim_resolved_passing` allow no passes
+  that need a resolution;
 - any non-passing class (`gap`, `mislabelled_limit`, `limit`,
   `inconclusive`, `skipped`, timeouts included) has more cases than the
   baseline allows; a new class counts against zero.

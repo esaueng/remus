@@ -66,6 +66,7 @@ fn failure_row(spec: &CaseSpec, started: Instant, reason: String) -> Option<Case
         step: None,
         step_op: None,
         refusal: None,
+        rim_resolution: None,
         twin: TwinStatus::NotRun,
         twin_reason: None,
         topology_change: None,

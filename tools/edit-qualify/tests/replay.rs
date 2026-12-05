@@ -82,6 +82,21 @@ fn a_passing_resize_replays_to_its_volume() {
     assert!((ours - theirs).abs() <= 1e-9 * ours, "{ours} vs {theirs}");
 }
 
+#[test]
+fn a_resolved_rim_move_replays_with_its_resolution() {
+    let (row, dir) = bundle(32, 3);
+    assert_eq!(row.verdict, Verdict::Pass, "{row:?}");
+    assert_eq!(row.rim_resolution.as_deref(), Some("chamfer"));
+    let edit: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("edit.json")).unwrap()).unwrap();
+    assert_eq!(edit["ambiguous_rim"], "chamfer", "{edit}");
+    let record = replay(&dir);
+    assert_eq!(record["outcome"], "built", "{record}");
+    let ours = row.comparison.as_ref().unwrap().volume_edit.unwrap();
+    let theirs = record["volumeAfter"].as_f64().unwrap();
+    assert!((ours - theirs).abs() <= 1e-9 * ours, "{ours} vs {theirs}");
+}
+
 /// Review round 2: the generated test must assert what made the case fail.
 /// A wrong body's skeleton checks the surface witnesses (549/4's sliver
 /// passed validation and fit the 1e-6 volume allowance), and a refusal's
