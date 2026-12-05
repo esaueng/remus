@@ -869,8 +869,12 @@ fn matching_boundary_section_exists<'s>(
 ///   than rounding keeps the chord, and only a shortfall the arithmetic
 ///   cannot tell from a shared end is read as one (sections and arcs often
 ///   end at the same vertex); the vertices' sweep agrees with the edge's
-///   domain within the bound; and the edge's ends and midpoint lie on the
-///   circle within ten linear tolerances.
+///   domain within the bound; the arc the edge's own domain defines, its
+///   ends evaluated on the edge's circle and read in the same angle, lies
+///   within the section's range too (vertices may sit anywhere within
+///   their tolerance of the arc's ends, so a section that reaches only the
+///   vertices, short of the domain's end, keeps the chord); and the edge's
+///   ends and midpoint lie on the circle within ten linear tolerances.
 ///
 /// The target then already carries the edge's exact trace, and the chord
 /// would only add a wrong copy of it.
@@ -897,6 +901,7 @@ fn arc_within_section_on_target<'s>(
         topo.vertex(edge.end())?.point(),
     );
     let p_mid = circle.evaluate(0.5 * (d0 + d1));
+    let (p_d0, p_d1) = (circle.evaluate(d0), circle.evaluate(d1));
     let near = 10.0 * tol.linear;
     let magnitude = |p: Point3| p.x().abs().max(p.y().abs()).max(p.z().abs());
     for section in sections {
@@ -956,8 +961,26 @@ fn arc_within_section_on_target<'s>(
         if (arc - sweep).abs() > 2.0 * slack {
             continue;
         }
+        // The vertices may sit anywhere within their tolerance of the arc's
+        // ends, so the arc the edge's own domain defines is read too, and
+        // the section must hold both: where the vertices sit inside the
+        // domain's ends, the domain's arc reaches past them.
+        let (curve_from, curve_to) = if along {
+            (existing.project(p_d0), existing.project(p_d1))
+        } else {
+            (existing.project(p_d1), existing.project(p_d0))
+        };
+        let turn =
+            |angle: f64| (angle + std::f64::consts::PI).rem_euclid(TAU) - std::f64::consts::PI;
+        let (early, late) = (
+            turn(curve_from - from).min(0.0),
+            turn(curve_to - to).max(0.0),
+        );
         let low = from + TAU * ((s0 - slack - from) / TAU).ceil();
-        if low < s0 - slack || low + arc > s1 + slack {
+        if !(early.is_finite() && late.is_finite())
+            || low + early < s0 - slack
+            || low + arc + late > s1 + slack
+        {
             continue;
         }
         if remus_topology::explorer::face_edges(topo, other)?.contains(&eid) {
@@ -2339,11 +2362,25 @@ mod tests {
     /// `owned`), or a face of a separate copy of the arc. The section's
     /// circle has `section_radius` and its centre is moved by `lift`.
     fn owned_arc_sections(
+        placement: (f64, f64),
+        trim: (f64, f64),
+        range: Option<(f64, f64)>,
+        owned: bool,
+        section: (f64, Vec3),
+    ) -> usize {
+        moved_arc_sections(placement, trim, range, owned, section, None)
+    }
+
+    /// [`owned_arc_sections`] with both of the arc's vertices moved back
+    /// along its circle by `moved.0` radians and given tolerance `moved.1`;
+    /// the edge's domain stays `trim`.
+    fn moved_arc_sections(
         (radius, shift): (f64, f64),
         trim: (f64, f64),
         range: Option<(f64, f64)>,
         owned: bool,
         (section_radius, lift): (f64, Vec3),
+        moved: Option<(f64, f64)>,
     ) -> usize {
         let mut topo = Topology::new();
         let circle = plane_circle(shift, 0.0, radius);
@@ -2371,6 +2408,16 @@ mod tests {
         } else {
             circle_arc(&mut topo, &circle, trim)
         };
+        if let Some((back, tolerance)) = moved {
+            let edge = topo.edge(eid).unwrap();
+            let (start, end) = (edge.start(), edge.end());
+            for (vertex, t) in [(start, trim.0), (end, trim.1)] {
+                let vertex = topo.vertex_mut(vertex).unwrap();
+                assert!((vertex.point() - circle.evaluate(t)).length() < 1e-12 * radius.max(1.0));
+                vertex.set_point(circle.evaluate(t - back));
+                vertex.set_tolerance(tolerance * radius).unwrap();
+            }
+        }
         let source = oracle_polygon(&mut topo, &[at(5.0, 5.0), at(6.0, 5.0), at(6.0, 6.0)]);
         let origin = Point3::new(corners[0].0, corners[0].1, 0.0);
         let frame = PlaneFrame2D::new(Vec3::new(0.0, 0.0, 1.0), origin);
@@ -2512,6 +2559,37 @@ mod tests {
                 1,
                 "{label}: a descending arc"
             );
+        }
+    }
+
+    /// The re-check's repro: an R1 arc whose domain is `[-0.8, 0.8]` with
+    /// both vertices `8e-6` radians back along the circle, within their
+    /// `8.1e-6` tolerance. A section over `[-0.9, 0.799993]` holds the
+    /// vertices' arc but leaves `7e-6` of the domain's arc uncovered: the
+    /// chord is kept. A section holding the domain's arc too still skips
+    /// it, at the origin and `1e4` out, at radii 1 and `1e3`.
+    #[test]
+    fn a_section_short_of_the_domain_keeps_the_chord() {
+        let flat = Vec3::new(0.0, 0.0, 0.0);
+        let moved = Some((8e-6, 8.1e-6));
+        for placement in [(1.0, 0.0), (1.0, 1e4), (1e3, 0.0)] {
+            let radius = placement.0;
+            let sections = |range: (f64, f64)| {
+                moved_arc_sections(
+                    placement,
+                    (-0.8, 0.8),
+                    Some(range),
+                    true,
+                    (radius, flat),
+                    moved,
+                )
+            };
+            assert_eq!(
+                sections((-0.9, 0.799_993)),
+                1,
+                "{placement:?}: short of the domain"
+            );
+            assert_eq!(sections((-0.9, 0.9)), 0, "{placement:?}: holding both arcs");
         }
     }
 }

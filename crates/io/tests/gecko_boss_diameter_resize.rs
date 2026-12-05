@@ -418,6 +418,7 @@ fn gecko_boss_past_the_block_builds_or_refuses_without_mutation() {
         let face = wall(&topo, source);
         let before = serialize_solid(&topo, source).unwrap();
         let slots = topo.allocated_slot_count();
+        let whole = arena_snapshot(&topo);
         if journaled {
             let error = remus_operations::journal_ops::resize_cylindrical_face_journaled(
                 &mut topo, source, face, radius,
@@ -434,7 +435,23 @@ fn gecko_boss_past_the_block_builds_or_refuses_without_mutation() {
         }
         assert_eq!(slots, topo.allocated_slot_count());
         assert_eq!(before, serialize_solid(&topo, source).unwrap());
+        assert!(
+            whole == arena_snapshot(&topo),
+            "r={radius}: the refusal changed the arena"
+        );
     }
+}
+
+/// The whole topology (every arena slot, the pcurve index, attributes and
+/// journal) as snapshot bytes.
+fn arena_snapshot(topo: &Topology) -> Vec<u8> {
+    remus_io::snapshot::write_snapshot(
+        topo,
+        "gecko-refusal",
+        &[],
+        remus_io::limits::ImportLimits::default(),
+    )
+    .unwrap()
 }
 
 /// `∫ √(r² − u²) du` from 0 to `u`, for `|u| ≤ r`.

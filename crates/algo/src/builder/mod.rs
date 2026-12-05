@@ -2295,7 +2295,8 @@ fn push_planar_edge_samples(
 /// trimmed wall): the sample, or failing that the middle of the outer
 /// outline's parameter box, is kept only when it lies inside the outer
 /// outline and outside every hole, farther from each outline than ten
-/// linear tolerances plus twice its chord error.
+/// linear tolerances or the largest stated tolerance of a boundary edge or
+/// vertex, whichever is larger, plus twice its chord error.
 ///
 /// # Errors
 ///
@@ -2331,8 +2332,11 @@ fn on_ruling_trim(
 /// their chord error of a side, as a sample of a sliver face often is) is
 /// read again against outlines refined until every chord is within a
 /// quarter of the sample's clearance from the coarse outlines, and never
-/// below ten linear tolerances ([`crate::chart_trim::exclusion_loop`]), a
-/// wire whose refinement runs out of work keeping its coarse outline.
+/// below the band ([`crate::chart_trim::exclusion_loop`]), a wire whose
+/// refinement runs out of work keeping its coarse outline. The band is ten
+/// linear tolerances or the largest tolerance a boundary edge or vertex
+/// states, whichever is larger: a point within an entity's tolerance of the
+/// outline is never decided on the face.
 fn on_chart_trim(
     topo: &Topology,
     face: &remus_topology::face::Face,
@@ -2346,10 +2350,28 @@ fn on_chart_trim(
             "no interior sample decided on a trimmed cylinder face".into(),
         )
     };
-    let near = 10.0 * tol.linear;
     let wires: Vec<_> = std::iter::once(face.outer_wire())
         .chain(face.inner_wires().iter().copied())
         .collect();
+    // A boundary edge or vertex may lie anywhere within its stated
+    // tolerance of the curve the outlines are read from (its p-curve can
+    // bow that far into the face), so a point within it is no more on the
+    // face than off it: the band clears every stated tolerance, never only
+    // ten linear tolerances.
+    let mut near = 10.0 * tol.linear;
+    for &wire in &wires {
+        for oriented in topo.wire(wire)?.edges() {
+            let edge = topo.edge(oriented.edge())?;
+            let ends = topo
+                .vertex(edge.start())?
+                .tolerance()
+                .max(topo.vertex(edge.end())?.tolerance());
+            near = near.max(edge.effective_tolerance(ends)).max(ends);
+        }
+    }
+    if !near.is_finite() {
+        return Err(undecided());
+    }
     let mut outlines = Vec::with_capacity(wires.len());
     for &wire in &wires {
         outlines.push(chart_loop(topo, face.surface(), wire, tol).ok_or_else(undecided)?);
@@ -3213,5 +3235,68 @@ mod tests {
         let moved = on_chart_trim(&topo, face, &surface, surface.evaluate(2.0, 0.5), tol).unwrap();
         let (u, v) = surface.project_point(moved);
         assert!((u - 0.5).abs() < 1e-9 && (v - 0.5).abs() < 1e-9, "{u} {v}");
+    }
+
+    /// A boundary ruling whose stated tolerance is `0.002001` (its p-curve
+    /// may bow `0.002` into the face): a sample `0.001005` from it clears the
+    /// chart outlines' own chord band but not the ruling's tolerance, so it
+    /// is never decided on the face. The bottom rim is an equal-axis ellipse,
+    /// which the ruling trim does not read, so the chart outlines decide.
+    #[test]
+    fn a_sample_within_a_boundary_tolerance_is_not_decided() {
+        use crate::ruling_trim::tests::chart_face;
+        use remus_math::curves::Ellipse3D;
+        use remus_math::surfaces::CylindricalSurface;
+        use remus_topology::edge::EdgeCurve;
+        let surface =
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 1.0)
+                .unwrap();
+        let tol = Tolerance::new();
+        let mut topo = Topology::new();
+        let patch = chart_face(
+            &mut topo,
+            &surface,
+            &[&[
+                ((0.0, 0.0), (1.0, 0.0), true),
+                ((1.0, 0.0), (1.0, 10.0), false),
+                ((0.0, 10.0), (1.0, 10.0), true),
+                ((0.0, 10.0), (0.0, 0.0), false),
+            ]],
+        );
+        let edges: Vec<_> = topo
+            .wire(topo.face(patch).unwrap().outer_wire())
+            .unwrap()
+            .edges()
+            .iter()
+            .map(remus_topology::wire::OrientedEdge::edge)
+            .collect();
+        let rim = topo.edge_mut(edges[0]).unwrap();
+        rim.set_curve(EdgeCurve::Ellipse(
+            Ellipse3D::new_with_ref(
+                surface.origin(),
+                surface.axis(),
+                surface.radius(),
+                surface.radius(),
+                surface.x_axis(),
+            )
+            .unwrap(),
+        ));
+        rim.set_trim(Some((0.0, 1.0)));
+        topo.edge_mut(edges[3])
+            .unwrap()
+            .set_tolerance(Some(0.002_001))
+            .unwrap();
+        let face = topo.face(patch).unwrap();
+        assert!(crate::ruling_trim::RulingTrim::read(&topo, face, tol).is_none());
+        let sample = surface.evaluate(0.001_005, 5.0);
+        let outcome = on_ruling_trim(&topo, face, sample, tol);
+        assert!(
+            matches!(outcome, Ok(_) | Err(AlgoError::ClassificationFailed(_))),
+            "{outcome:?}"
+        );
+        if let Ok(point) = outcome {
+            let (u, v) = surface.project_point(point);
+            assert!(u > 0.002_001 && u < 1.0 && v > 0.0 && v < 10.0, "{u} {v}");
+        }
     }
 }

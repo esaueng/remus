@@ -3556,6 +3556,23 @@ fixed with a test that fails on `e815e365`:
   it is on the face (refined to the sample's clearance when the coarse
   ones cannot), else their box's middle, else it is refused.
 
+A second re-check found two more, each fixed with a test that fails on
+`8182a3aa`; the generator run after the fixes matched the run before them
+case for case, and the baseline did not change:
+
+- **The chart-outline sample could sit within a boundary tolerance.** The
+  outlines' band (ten linear tolerances plus twice their chord error,
+  about `4.35e-4` on an R1 quarter wall) is smaller than a ruling whose
+  stated tolerance is `0.002001`, so a sample `0.001005` from the ruling
+  was kept although its p-curve, bowing `0.002` into the face, puts the
+  sample outside. The band now clears the largest tolerance any boundary
+  edge or vertex states.
+- **The chord guard read the arc from its vertices only.** An R1 arc with
+  domain `[-0.8, 0.8]` and both vertices `8e-6` back along the circle
+  (within their `8.1e-6` tolerance) let a section ending at `0.799993`
+  skip the chord, leaving `7e-6` of the arc uncovered. The section must now
+  also hold the arc the edge's own domain defines.
+
 ### Follow-ups
 
 - **Witness strips still refused (46 cases; seeds 31, 170, 441, 561, 594,
