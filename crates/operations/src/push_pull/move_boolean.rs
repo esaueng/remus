@@ -1838,6 +1838,15 @@ fn line_meets_slab(point: Point3, direction: Vec3, slab: &Slab, margin: f64) -> 
     let Some((center, half_diagonal)) = grown_slab_ball(slab, margin) else {
         return true;
     };
+    // The direction scaled to a largest component of one, so its squared
+    // norm neither underflows nor overflows; one with no normal, finite
+    // largest component is not read.
+    let components = [direction.x(), direction.y(), direction.z()];
+    let big = largest(&components);
+    if !(components.iter().all(|c| c.is_finite()) && big >= f64::MIN_POSITIVE) {
+        return true;
+    }
+    let direction = direction * (1.0 / big);
     let p = slab.local(point);
     let d = [
         direction.dot(slab.u),
@@ -1908,13 +1917,46 @@ fn line_meets_slab(point: Point3, direction: Vec3, slab: &Slab, margin: f64) -> 
 /// The centre and half-diagonal, in the slab's frame, of a box holding the
 /// slab grown by `margin`. Growing two sides that meet at a section corner
 /// with interior angle `φ` moves the corner by `margin / sin(φ / 2)`, so
-/// every corner is widened by that, read from the section's edges. `None`
-/// for a section with under three corners or a corner too acute to bound.
+/// every corner is widened by that, read from the section's edges.
+///
+/// That holds only while the stored section is the sides' polygon itself.
+/// `section_corners` merges corners within the slab's `on`, which far from
+/// the origin is far more than rounding, and can drop a corner (a narrow
+/// tip) the sides still hold. So the section is first checked against the
+/// sides to rounding: every corner inside every side, and every edge on
+/// one side's line at both its ends. A section that is not, like one with
+/// an interior angle too acute or too flat to bound, is not read: `None`.
 fn grown_slab_ball(slab: &Slab, margin: f64) -> Option<([f64; 3], f64)> {
     let section = &slab.section;
     let count = section.len();
     if count < 3 {
         return None;
+    }
+    let eps = f64::EPSILON;
+    // How far a corner stands outside a side, and the rounding of reading
+    // it there (the sides have unit normals).
+    let residual = |[a, b, c]: [f64; 3], [s, t]: [f64; 2]| {
+        let rounding = 64.0 * eps * (s.abs() + t.abs() + c.abs());
+        (a.mul_add(s, b * t) - c, rounding)
+    };
+    let mut slack = 0.0_f64;
+    for (k, &corner) in section.iter().enumerate() {
+        let next = section[(k + 1) % count];
+        let mut on_a_side = false;
+        for &side in &slab.sides {
+            let (here, here_rounding) = residual(side, corner);
+            if here.is_nan() || here > here_rounding {
+                return None;
+            }
+            let (there, there_rounding) = residual(side, next);
+            if here.abs() <= here_rounding && there.abs() <= there_rounding {
+                on_a_side = true;
+            }
+            slack = slack.max(here_rounding).max(there_rounding);
+        }
+        if !on_a_side {
+            return None;
+        }
     }
     let mut lo = [f64::INFINITY; 2];
     let mut hi = [f64::NEG_INFINITY; 2];
@@ -1927,13 +1969,17 @@ fn grown_slab_ball(slab: &Slab, margin: f64) -> Option<([f64; 3], f64)> {
         if !(a > 0.0 && b > 0.0) {
             return None;
         }
-        // The interior angle's half-angle sine from the edges' cosine.
+        // The interior angle's half-angle sine from the edges' cosine, and
+        // its sine, which bounds how far the sides' lines, each within
+        // `slack` of the corner, may meet from it.
         let cos = into[0].mul_add(out[0], into[1] * out[1]) / (a * b);
+        let sin = into[0].mul_add(out[1], -(into[1] * out[0])).abs() / (a * b);
         let sin_half = ((1.0 - cos.clamp(-1.0, 1.0)) / 2.0).sqrt();
-        if sin_half < 1e-3 {
+        if sin_half < 1e-3 || sin < 1e-3 {
             return None;
         }
-        let reach = margin / sin_half * (1.0 + 1e-9) + 64.0 * f64::EPSILON * (s.abs() + t.abs());
+        let reach = (margin + slack) * (1.0 / sin_half + 2.0 / sin) * (1.0 + 1e-6)
+            + 64.0 * eps * (s.abs() + t.abs());
         lo = [lo[0].min(s - reach), lo[1].min(t - reach)];
         hi = [hi[0].max(s + reach), hi[1].max(t + reach)];
     }
@@ -2382,6 +2428,88 @@ mod tests {
             side_faces: Vec::new(),
             on: 0.0,
         }
+    }
+
+    /// Review of #2173 round 2, finding 2a: a five-sided section whose tip
+    /// `(3, 1)` the corner merge drops at `on = 1.5` (the slab 1.5e12 from
+    /// the origin) is not bounded by the four corners kept. A line through
+    /// the tip at `(2.95, 1, 0.01)` crosses the slab and is read as meeting
+    /// it; with the tip kept (`on` at rounding) the section is exact and a
+    /// line clear of the tip is still read clear.
+    #[test]
+    fn a_section_whose_merge_dropped_a_corner_is_not_read_clear() {
+        let root = std::f64::consts::FRAC_1_SQRT_2;
+        let sides = vec![
+            [-1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [root, -root, 2.0 * root],
+            [root, root, 4.0 * root],
+            [0.0, 1.0, 2.0],
+        ];
+        let slab = |on: f64| {
+            let section = section_corners(&sides, 16.0, on).unwrap();
+            Slab {
+                origin: Point3::new(0.0, 0.0, 1.5e12),
+                n: Vec3::new(0.0, 0.0, 1.0),
+                u: Vec3::new(1.0, 0.0, 0.0),
+                v: Vec3::new(0.0, 1.0, 0.0),
+                sides: sides.clone(),
+                section,
+                distance: 0.1,
+                side_faces: Vec::new(),
+                on,
+            }
+        };
+        let merged = slab(1.5);
+        assert_eq!(merged.section.len(), 4, "the merge drops the tip");
+        let margin = slab_margin(&merged);
+        let tip = merged.world([2.95, 1.0, 0.01]);
+        let direction = Vec3::new(2.0, 0.0, 1.0) * (1.0 / 5.0_f64.sqrt());
+        assert!(line_meets_slab(tip, direction, &merged, margin));
+        let exact = slab(1e-9);
+        assert_eq!(exact.section.len(), 5);
+        assert!(line_meets_slab(tip, direction, &exact, margin));
+        let clear = exact.world([3.5, 1.0, 0.01]);
+        assert!(!line_meets_slab(
+            clear,
+            Vec3::new(0.0, 1.0, 0.0),
+            &exact,
+            margin
+        ));
+    }
+
+    /// Review of #2173 round 2, finding 2b: a direction of length 1.6e-162,
+    /// whose squared norm rounds to the smallest subnormal, is read as the
+    /// unit line it spans: a line through the slab meets it, and the same
+    /// line beside the slab does not.
+    #[test]
+    fn a_tiny_direction_is_read_as_its_line() {
+        let axes = [
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ];
+        let slab = square_slab(Point3::new(0.0, 0.0, 0.0), axes, 1.0, 1.0);
+        let margin = slab_margin(&slab);
+        let tiny = Vec3::new(1.6e-162, 0.0, 0.0);
+        assert!(line_meets_slab(
+            slab.world([-50.0, 0.0, 0.5]),
+            tiny,
+            &slab,
+            margin
+        ));
+        assert!(!line_meets_slab(
+            slab.world([-50.0, 3.0, 0.5]),
+            tiny,
+            &slab,
+            margin
+        ));
+        assert!(line_meets_slab(
+            slab.world([-50.0, 0.0, 0.5]),
+            Vec3::new(f64::NAN, 1.0, 0.0),
+            &slab,
+            margin
+        ));
     }
 
     /// Review of #2173, finding 2a: a circle of radius 1024 about the axis

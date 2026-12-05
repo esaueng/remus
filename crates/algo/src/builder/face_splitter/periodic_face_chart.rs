@@ -196,11 +196,15 @@ fn section_pieces(
 /// model units, of the ruling `u` it is placed on, between the charted
 /// heights `va` and `vb`. A cylinder's or cone's ruling is affine in `v`, so
 /// the edge and the ruling's image of `[va, vb]` are two segments, and their
-/// distance is at most the larger distance between corresponding ends: the
-/// ends are measured, with an outward allowance for the rounding of the
-/// carrier's evaluation at the ends' magnitude. The chart places both ends at
-/// the one angle `u`, so a segment whose ends sit at slightly different
-/// angles of a large carrier is refused here, not moved onto the ruling.
+/// distance is at most the larger distance between corresponding ends. The
+/// ends are measured in the carrier's own frame (relative to its origin or
+/// apex, the ruling evaluated on the carrier moved there), so a carrier far
+/// from the world origin is read as one at it: the allowance is the rounding
+/// of that local reading alone, and a carrier too large for it to stay
+/// within `tol` is refused. The chart places both ends at the one angle
+/// `u`, so a segment whose ends sit at slightly different angles of a large
+/// carrier is refused here, not moved onto the ruling. A torus has no
+/// rulings.
 pub(super) fn ruling_fits(
     carrier: &ChartCarrier,
     u: f64,
@@ -208,13 +212,27 @@ pub(super) fn ruling_fits(
     (start, end): (Point3, Point3),
     tol: f64,
 ) -> bool {
+    let (origin, local) = match carrier {
+        ChartCarrier::Cylinder(c) => {
+            let origin = c.origin();
+            let at_zero = c.translated(Point3::new(0.0, 0.0, 0.0) - origin);
+            (origin, ChartCarrier::Cylinder(at_zero))
+        }
+        ChartCarrier::Cone(c) => {
+            let origin = c.apex();
+            let at_zero = c.translated(Point3::new(0.0, 0.0, 0.0) - origin);
+            (origin, ChartCarrier::Cone(at_zero))
+        }
+        ChartCarrier::Torus(_) => return false,
+    };
     [(va, start), (vb, end)].into_iter().all(|(v, p)| {
-        let q = carrier.evaluate(u, v);
+        let q = local.evaluate(u, v);
+        let p = p - origin;
         let magnitude = [p.x(), p.y(), p.z(), q.x(), q.y(), q.z()]
             .into_iter()
             .fold(v.abs(), |m, c| m.max(c.abs()));
         let rounding = 64.0 * f64::EPSILON * magnitude;
-        (q - p).length() <= tol + rounding
+        rounding <= tol && (q - Point3::new(0.0, 0.0, 0.0) - p).length() <= tol + rounding
     })
 }
 
@@ -1389,8 +1407,14 @@ mod tests {
 
     /// [`split_band_by_lines`] on the band of `radius`.
     fn split_band_of_radius_by_lines(radius: f64, ends: &[ChartSegment]) -> ChartSplit {
-        use crate::chart_trim::fixtures::{Trim, wall_of_radius};
-        let (topo, face, cyl) = wall_of_radius(Trim::None, radius);
+        split_band_at_by_lines(radius, 0.0, ends)
+    }
+
+    /// [`split_band_of_radius_by_lines`] on the band whose cylinder's origin
+    /// is at `z = height`.
+    fn split_band_at_by_lines(radius: f64, height: f64, ends: &[ChartSegment]) -> ChartSplit {
+        use crate::chart_trim::fixtures::{Trim, wall_at};
+        let (topo, face, cyl) = wall_at(Trim::None, radius, height);
         let data = topo.face(face).unwrap();
         let surface = data.surface().clone();
         let points = super::super::conversion::collect_wire_points(&topo, data.outer_wire());
@@ -1455,6 +1479,39 @@ mod tests {
             &[((2.0, 0.0), (2.0, 4.0)), ((4.0, 0.0), (4.0, 4.0))],
         );
         assert!(matches!(straight, ChartSplit::Certified(_)));
+    }
+
+    /// Review of #2173 round 2, finding 3: on a band of radius 12.5 a
+    /// segment whose ends sit at the angles `2 ± 4e-7` would move each end
+    /// 5e-6 onto one ruling. It is refused with the cylinder at the origin
+    /// and with it translated to `z = 1e9`, where an allowance read from the
+    /// world coordinates' magnitude (1.4e-5) admitted it; true rulings are
+    /// certified at both heights.
+    #[test]
+    fn a_segment_across_rulings_far_from_the_origin_is_not_snapped_onto_one() {
+        for height in [0.0, 1e9] {
+            let skew = split_band_at_by_lines(
+                12.5,
+                height,
+                &[
+                    ((2.0 - 4e-7, 0.0), (2.0 + 4e-7, 4.0)),
+                    ((4.0, 0.0), (4.0, 4.0)),
+                ],
+            );
+            assert!(
+                matches!(skew, ChartSplit::Unsupported),
+                "a segment 5e-6 off any one ruling is never placed on one at z = {height}",
+            );
+            let straight = split_band_at_by_lines(
+                12.5,
+                height,
+                &[((2.0, 0.0), (2.0, 4.0)), ((4.0, 0.0), (4.0, 4.0))],
+            );
+            assert!(
+                matches!(straight, ChartSplit::Certified(_)),
+                "rulings are certified at z = {height}"
+            );
+        }
     }
 
     /// Two rim-to-rim rulings (a block's sides cutting a boss wall) split the

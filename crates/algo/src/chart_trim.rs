@@ -784,13 +784,23 @@ pub mod fixtures {
 
     /// The cylinder of `radius` about the z axis.
     pub fn cylinder_of_radius(radius: f64) -> CylindricalSurface {
-        CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), radius)
-            .unwrap()
+        cylinder_at(radius, 0.0)
     }
 
-    /// The iso-`v` circle at height `z`, parameterised by the cylinder's `u`.
+    /// The cylinder of `radius` about the z axis, its origin at `z = height`.
+    pub fn cylinder_at(radius: f64, height: f64) -> CylindricalSurface {
+        CylindricalSurface::new(
+            Point3::new(0.0, 0.0, height),
+            Vec3::new(0.0, 0.0, 1.0),
+            radius,
+        )
+        .unwrap()
+    }
+
+    /// The iso-`v` circle at height `z` above the cylinder's origin,
+    /// parameterised by the cylinder's `u`.
     pub fn ring(cyl: &CylindricalSurface, z: f64) -> Circle3D {
-        let center = Point3::new(0.0, 0.0, z);
+        let center = Point3::new(0.0, 0.0, cyl.origin().z() + z);
         Circle3D::new_with_ref(
             center,
             Vec3::new(0.0, 0.0, 1.0),
@@ -847,8 +857,13 @@ pub mod fixtures {
 
     /// [`wall`] on the cylinder of `radius`.
     pub fn wall_of_radius(trim: Trim, radius: f64) -> (Topology, FaceId, CylindricalSurface) {
+        wall_at(trim, radius, 0.0)
+    }
+
+    /// [`wall`] on the cylinder of `radius` whose origin is at `z = height`.
+    pub fn wall_at(trim: Trim, radius: f64, height: f64) -> (Topology, FaceId, CylindricalSurface) {
         let mut topo = Topology::new();
-        let cyl = cylinder_of_radius(radius);
+        let cyl = cylinder_at(radius, height);
         let s0 = topo.add_vertex(Vertex::new(cyl.evaluate(0.0, 0.0), TOL));
         let s1 = topo.add_vertex(Vertex::new(cyl.evaluate(0.0, 4.0), TOL));
         let bottom = arc(&mut topo, &cyl, 0.0, (s0, 0.0), (s0, TAU));

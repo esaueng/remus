@@ -37,6 +37,7 @@ use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::explorer;
 use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::image::{ArenaImage, TopologyImage};
 use remus_topology::solid::SolidId;
 
 use PointClassification::{Inside, Outside};
@@ -298,6 +299,56 @@ fn block_side_moves_past_a_boss_with_a_round_far_from_the_slab() {
     );
 }
 
+/// Every slot of every arena in `before` is byte for byte the same in
+/// `after`, item and liveness alike, and so are the attributes and the
+/// journal: a refusal may only retire slots it allocated past them.
+fn assert_slots_kept(before: &TopologyImage, after: &TopologyImage) {
+    fn kept<T: std::fmt::Debug>(name: &str, before: &ArenaImage<T>, after: &ArenaImage<T>) {
+        assert!(
+            after.items.len() >= before.items.len(),
+            "{name}: slots were removed"
+        );
+        assert_eq!(
+            after.live.len(),
+            after.items.len(),
+            "{name}: liveness per slot"
+        );
+        for (slot, (was, is)) in before.items.iter().zip(&after.items).enumerate() {
+            assert_eq!(
+                format!("{was:?}"),
+                format!("{is:?}"),
+                "{name} slot {slot} changed"
+            );
+            assert_eq!(
+                before.live[slot], after.live[slot],
+                "{name} slot {slot} liveness changed"
+            );
+        }
+    }
+    kept("vertex", &before.vertices, &after.vertices);
+    kept("edge", &before.edges, &after.edges);
+    kept("wire", &before.wires, &after.wires);
+    kept("face", &before.faces, &after.faces);
+    kept("shell", &before.shells, &after.shells);
+    kept("solid", &before.solids, &after.solids);
+    kept("compound", &before.compounds, &after.compounds);
+    kept("compsolid", &before.compsolids, &after.compsolids);
+    kept("loop", &before.loops, &after.loops);
+    kept("coedge", &before.coedges, &after.coedges);
+    assert_eq!(
+        format!("{:?}", before.solid_attributes),
+        format!("{:?}", after.solid_attributes)
+    );
+    assert_eq!(
+        format!("{:?}", before.face_attributes),
+        format!("{:?}", after.face_attributes)
+    );
+    assert_eq!(
+        format!("{:?}", before.journal),
+        format!("{:?}", after.journal)
+    );
+}
+
 /// Seed 756, rung 4: the block x[-14, 59.5] y[35.5, 104.5] z[0, 32] with a
 /// boss r4.5 at (60.5, 33.75), 18.5 tall, the block's top `y_min` edge
 /// rounded R3. Moving `x_max` by 7.25 extends that edge, which a fresh part
@@ -329,6 +380,7 @@ fn move_extending_a_rounded_edge_is_declined() {
     let plain_error =
         remus_operations::push_pull::move_faces_with_evolution(&mut plain, rounded, &faces, 7.25)
             .expect_err("the rebuild refuses");
+    let before = topo.to_image();
 
     let error = move_faces(&mut topo, rounded, &faces, 7.25)
         .expect_err("the move extending the round is declined");
@@ -347,6 +399,7 @@ fn move_extending_a_rounded_edge_is_declined() {
         format!("{:?}", plain.to_image()),
         "every slot, attribute and journal entry is as the rebuild's refusal leaves it"
     );
+    assert_slots_kept(&before, &topo.to_image());
     assert_eq!(
         explorer::solid_entity_counts(&topo, rounded).unwrap(),
         counts

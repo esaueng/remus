@@ -3796,6 +3796,47 @@ baseline is byte-identical. Medians on that run, main against the branch:
 `boss_radius` passing in both 93.6 and 95.6 ms, `move_face` 35.1 and
 34.4 ms, `blend_radius` 180.6 and 189.9 ms.
 
+### Review fixes, round 2
+
+The scoped re-check found four more places where a bound was not sound.
+Each now declines, or reads the quantity without the error, with a
+regression test that fails without the fix:
+
+- **The face-box circle reach.** `conservative_face_box` bounded circle
+  edges and torus centre circles with the same `√(1 − aᵢ²)` the slab test
+  had dropped, so a planar disk of radius 1024 with normal `(1, 2⁻²⁷, 0)`
+  was boxed ±1.01e-7 in x where it reaches 7.63e-6. The reach is now
+  `r · |n × e| / |n|`, widened by a rounding term scaled by the radius and
+  the centre.
+- **A section the corner merge altered.** `section_corners` merges
+  corners within the slab's `on`, which 1.5e12 from the origin is about
+  1.5, so it could drop a tip the sides still hold, and the ball the line
+  clip starts from bounded only the corners kept. The clip now declines
+  (reads the line as meeting the slab) unless the stored section is the
+  sides' polygon to rounding: every corner inside every side, and every
+  edge on one side's line at both ends.
+- **A direction too short to square.** A line direction of length 1.6e-162
+  has a squared norm that rounds to the smallest subnormal. The direction
+  is now scaled by its largest component first, and one with no normal,
+  finite component reads as meeting the slab.
+- **Thresholds read from the world coordinates.** The plane chart's weld
+  guard and `ruling_fits` allowed `64ε` times the coordinates' magnitude,
+  1.4e-5 at `z = 1e9`, against a tolerance of 1e-7. Both now measure in the
+  face's own frame (the plane's origin, the carrier moved to its origin or
+  apex), allow only that local reading's rounding, and decline when the
+  rounding alone would pass the tolerance. The weld and ruling regressions
+  now run translated to `z = 1e9` beside the originals.
+
+The seed-756 refusal test also checks every slot that existed before the
+call byte for byte, with its liveness, the attributes and the journal.
+
+The generator run after these fixes, paired with main at `e6eab336`, again
+gives the same totals and the same 36 new passes. No verdict, refusal or
+reason changed against the round-1 branch run, so the baseline is unchanged.
+Medians on that run, main against the branch: `boss_radius` passing in
+both 88.8 and 87.1 ms, `move_face` 31.7 and 32.3 ms, `blend_radius` 170.5
+and 184.1 ms.
+
 ### Results
 
 Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`

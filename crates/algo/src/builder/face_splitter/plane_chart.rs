@@ -345,13 +345,19 @@ fn partition_admitted(
     // nodes, as a boundary line piece is: certified only when each node
     // stands within the tolerance of the section's own end, so the emitted
     // segment stays within it of the section (a weld onto a boundary vertex
-    // up to the merge radius away would move it further).
+    // up to the merge radius away would move it further). Both points are
+    // read relative to the plane's own origin, so a face far from the world
+    // origin is measured as one at it: the allowance is the rounding of
+    // that local reading alone, and a face too large for it to stay within
+    // the tolerance is declined.
     let welded_within = |node: &Node, end: Point3| {
-        let magnitude = [node.p3, end]
+        let (node, end) = (node.p3 - origin, end - origin);
+        let magnitude = [node, end]
             .iter()
             .flat_map(|p| [p.x(), p.y(), p.z()])
             .fold(0.0_f64, |most, c| most.max(c.abs()));
-        (node.p3 - end).length() <= 64.0_f64.mul_add(f64::EPSILON * magnitude, tol)
+        let rounding = 64.0 * f64::EPSILON * magnitude;
+        rounding <= tol && (node - end).length() <= tol + rounding
     };
     for (s, &(a, b)) in sections.iter().zip(&section_ends) {
         if matches!(s.curve_3d, EdgeCurve::Line) {
@@ -460,11 +466,12 @@ mod tests {
     use crate::ds::Rank;
 
     /// The square `[0, 10]²` on `z = 0`, its corners at tolerance 1e-7.
-    fn square() -> (Topology, FaceId) {
+    /// The `[0, 10]²` square on the plane `z = height`.
+    fn square_at(height: f64) -> (Topology, FaceId) {
         let mut topo = Topology::new();
         let corners: Vec<_> = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
             .iter()
-            .map(|&(x, y)| topo.add_vertex(Vertex::new(Point3::new(x, y, 0.0), 1e-7)))
+            .map(|&(x, y)| topo.add_vertex(Vertex::new(Point3::new(x, y, height), 1e-7)))
             .collect();
         let edges: Vec<_> = (0..4)
             .map(|k| topo.add_edge(Edge::new(corners[k], corners[(k + 1) % 4], EdgeCurve::Line)))
@@ -481,7 +488,7 @@ mod tests {
             Vec::new(),
             FaceSurface::Plane {
                 normal: Vec3::new(0.0, 0.0, 1.0),
-                d: 0.0,
+                d: height,
             },
         ));
         (topo, face)
@@ -510,29 +517,36 @@ mod tests {
     /// 1e-6 merge radius), five times its 1e-7 tolerance away, and the
     /// segment certified would be the welded one: the chart declines it, so
     /// the face keeps its established split. From `(0, 0.5)` it is
-    /// certified into two parts.
+    /// certified into two parts. Round 2: the same holds with the square
+    /// translated to `z = 1e9`, where an allowance read from the world
+    /// coordinates' magnitude (1.4e-5) admitted the weld.
     #[test]
     fn a_straight_section_welded_past_its_tolerance_is_declined() {
-        let (topo, face) = square();
-        let end = Point3::new(10.0, 5.0, 0.0);
-        let welded = split_plane_face_by_chart(
-            &topo,
-            face,
-            &[straight(Point3::new(0.0, 5e-7, 0.0), end)],
-            Rank::A,
-            1e-7,
-        );
-        assert!(matches!(welded, ChartSplit::Unsupported));
-        let clear = split_plane_face_by_chart(
-            &topo,
-            face,
-            &[straight(Point3::new(0.0, 0.5, 0.0), end)],
-            Rank::A,
-            1e-7,
-        );
-        let ChartSplit::Certified(parts) = clear else {
-            panic!("a section clear of the corners is certified");
-        };
-        assert_eq!(parts.len(), 2);
+        for height in [0.0, 1e9] {
+            let (topo, face) = square_at(height);
+            let end = Point3::new(10.0, 5.0, height);
+            let welded = split_plane_face_by_chart(
+                &topo,
+                face,
+                &[straight(Point3::new(0.0, 5e-7, height), end)],
+                Rank::A,
+                1e-7,
+            );
+            assert!(
+                matches!(welded, ChartSplit::Unsupported),
+                "the weld at z = {height} is declined"
+            );
+            let clear = split_plane_face_by_chart(
+                &topo,
+                face,
+                &[straight(Point3::new(0.0, 0.5, height), end)],
+                Rank::A,
+                1e-7,
+            );
+            let ChartSplit::Certified(parts) = clear else {
+                panic!("a section clear of the corners is certified at z = {height}");
+            };
+            assert_eq!(parts.len(), 2);
+        }
     }
 }
