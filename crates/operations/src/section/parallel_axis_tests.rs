@@ -520,6 +520,44 @@ fn a_plane_just_inside_a_square_bores_wall_breaks_at_the_hole() {
     assert!((total - 8.0).abs() <= 1e-9 * 8.0, "section area {total}");
 }
 
+/// The same slab moved two million units along y, parallel to the plane:
+/// the signed distances are unchanged, and so is the section. Just inside
+/// the wall it breaks at the hole, on the wall it is the whole slab, the
+/// rounding of coordinates that large far under the 5e-8 offset (re-check
+/// of #2176).
+#[test]
+fn a_bore_far_from_the_origin_is_crossed_as_near_it() {
+    let mut topo = Topology::new();
+    let slab = crate::primitives::make_box(&mut topo, 6.0, 6.0, 2.0).unwrap();
+    let slab = transformed(&mut topo, slab, &Mat4::translation(-3.0, -3.0, 0.0));
+    let hole = crate::primitives::make_box(&mut topo, 2.0, 2.0, 4.0).unwrap();
+    let hole = transformed(&mut topo, hole, &Mat4::translation(-1.0, -1.0, -1.0));
+    let solid =
+        crate::boolean::boolean(&mut topo, crate::boolean::BooleanOp::Cut, slab, hole).unwrap();
+    let solid = transformed(&mut topo, solid, &Mat4::translation(0.0, 2e6, 0.0));
+    let normal = Vec3::new(1.0, 0.0, 0.0);
+    for (x, y, faces, area) in [
+        (1.0 - 5e-8, 0.0, 2, 8.0),
+        (1.0 - 5e-8, 2e6, 2, 8.0),
+        (1.0, 0.0, 1, 12.0),
+        (1.0, 2e6, 1, 12.0),
+    ] {
+        let point = Point3::new(x, y, 0.0);
+        let mut cut_topo = topo.clone();
+        let sec = cut(&mut cut_topo, solid, point, normal);
+        assert_eq!(sec.faces.len(), faces, "faces at x = {x}, point y = {y}");
+        let total: f64 = sec
+            .faces
+            .iter()
+            .map(|&face| crate::measure::face_area(&cut_topo, face, 0.01).unwrap())
+            .sum();
+        assert!(
+            (total - area).abs() <= 1e-6 * area,
+            "area {total} at x = {x}, point y = {y}"
+        );
+    }
+}
+
 /// The same slab turned 45° about z and scaled by √2, cut by `x + y = 1`,
 /// which holds the bore's wall exactly: its corners' signed distances are
 /// zero but for rounding (`±2.2e-16`), which depends on the point given
