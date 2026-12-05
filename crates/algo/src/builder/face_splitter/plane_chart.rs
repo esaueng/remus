@@ -350,18 +350,22 @@ fn partition_admitted(
     // section and the plane are affine, so their ends bound their distance
     // along the whole length), and of every boundary edge the node cuts
     // (the merge radius would attach an end further off). Every point is
-    // read relative to the plane's own origin, so a face far from the
-    // world origin is measured as one at it. The rounding of that local
-    // reading is taken from the tolerance, never added to it, so a face
-    // too large for it to stay within the tolerance is declined.
+    // read relative to the plane's own origin. The points themselves (the
+    // section's ends, the nodes, the plane at a chart point) are world
+    // coordinates, already rounded at their world magnitude, so the
+    // rounding allowance counts that magnitude and the origin's as well as
+    // the local reading's. It is taken from the tolerance, never added to
+    // it, so a face too far from the world origin, or too large, for the
+    // tolerance to be resolved there is declined.
     let within = |p: Point3, q: Point3| {
-        let (p, q) = (p - origin, q - origin);
-        let magnitude = [p, q]
+        let (lp, lq) = (p - origin, q - origin);
+        let magnitude = [p, q, origin]
             .iter()
             .flat_map(|p| [p.x(), p.y(), p.z()])
+            .chain([lp, lq].iter().flat_map(|v| [v.x(), v.y(), v.z()]))
             .fold(0.0_f64, |most, c| most.max(c.abs()));
         let rounding = 64.0 * f64::EPSILON * magnitude;
-        (p - q).length() + rounding <= tol
+        (lp - lq).length() + rounding <= tol
     };
     let welded_within = |node: &Node, end: Point3| {
         let on_plane = frame.evaluate(node.uv.x(), node.uv.y());
@@ -507,6 +511,55 @@ mod tests {
         (topo, face)
     }
 
+    /// The plane with normal `(0, 0.6, 0.8)` at distance `d` from the
+    /// world origin, its chart axes `(1, 0, 0)` and `(0, 0.8, -0.6)` from
+    /// the point `d · normal`.
+    struct Tilted {
+        d: f64,
+    }
+
+    impl Tilted {
+        const NORMAL: [f64; 3] = [0.0, 0.6, 0.8];
+
+        /// The point at chart coordinates `(x, y)`, `h` along the normal.
+        fn at(&self, x: f64, y: f64, h: f64) -> Point3 {
+            let [_, ny, nz] = Self::NORMAL;
+            let along = self.d + h;
+            Point3::new(x, ny * along + 0.8 * y, nz * along - 0.6 * y)
+        }
+
+        /// The `[0, 10]²` square in the plane, its corners at tolerance 1e-7.
+        fn square(&self) -> (Topology, FaceId) {
+            let mut topo = Topology::new();
+            let corners: Vec<_> = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+                .iter()
+                .map(|&(x, y)| topo.add_vertex(Vertex::new(self.at(x, y, 0.0), 1e-7)))
+                .collect();
+            let edges: Vec<_> = (0..4)
+                .map(|k| {
+                    topo.add_edge(Edge::new(corners[k], corners[(k + 1) % 4], EdgeCurve::Line))
+                })
+                .collect();
+            let wire = topo.add_wire(
+                Wire::new(
+                    edges.iter().map(|&e| OrientedEdge::new(e, true)).collect(),
+                    true,
+                )
+                .unwrap(),
+            );
+            let [nx, ny, nz] = Self::NORMAL;
+            let face = topo.add_face(Face::new(
+                wire,
+                Vec::new(),
+                FaceSurface::Plane {
+                    normal: Vec3::new(nx, ny, nz),
+                    d: self.d,
+                },
+            ));
+            (topo, face)
+        }
+    }
+
     fn straight(start: Point3, end: Point3) -> SectionEdge {
         let dummy = Curve2D::Line(Line2D::new(Point2::new(0.0, 0.0), Vec2::new(1.0, 0.0)).unwrap());
         SectionEdge {
@@ -535,14 +588,16 @@ mod tests {
     /// coordinates' magnitude (1.4e-5) admitted the weld. Round 3: with the
     /// square at `x = 6e6` (the plane's origin at the world origin), a
     /// weld of 1.5e-7 is declined: the 8.5e-8 rounding of reading it there
-    /// is taken from the tolerance, not added to it.
+    /// is taken from the tolerance, not added to it. Round 5: at `z = 1e9`
+    /// the coordinates themselves are rounded at 1.2e-7, past the
+    /// tolerance, so the section clear of the corners is declined there too.
     #[test]
     fn a_straight_section_welded_past_its_tolerance_is_declined() {
-        for (offset, gap) in [
-            ([0.0, 0.0, 0.0], 5e-7),
-            ([0.0, 0.0, 1e9], 5e-7),
-            ([0.0, 0.0, 0.0], 1.5e-7),
-            ([6e6, 0.0, 0.0], 1.5e-7),
+        for (offset, gap, resolvable) in [
+            ([0.0, 0.0, 0.0], 5e-7, true),
+            ([0.0, 0.0, 1e9], 5e-7, false),
+            ([0.0, 0.0, 0.0], 1.5e-7, true),
+            ([6e6, 0.0, 0.0], 1.5e-7, true),
         ] {
             let (topo, face) = square_at(offset);
             let [dx, dy, height] = offset;
@@ -565,6 +620,13 @@ mod tests {
                 Rank::A,
                 1e-7,
             );
+            if !resolvable {
+                assert!(
+                    matches!(clear, ChartSplit::Unsupported),
+                    "no section is certified at {offset:?}, where the tolerance is not resolved"
+                );
+                continue;
+            }
             let ChartSplit::Certified(parts) = clear else {
                 panic!("a section clear of the corners is certified at {offset:?}");
             };
@@ -607,6 +669,42 @@ mod tests {
             split(Point3::new(0.0, 3.0, 5e-8), Point3::new(10.0, 7.0, 5e-8))
         else {
             panic!("a section within the tolerance of the plane is certified");
+        };
+        assert_eq!(parts.len(), 2);
+    }
+
+    /// Review of #2173, round 5: on a tilted plane `2^34` from the world
+    /// origin, every coordinate the chart reads (the section's ends, the
+    /// nodes, the plane at a chart point) is rounded at that magnitude
+    /// (`ulp(2^34)` is 3.8e-6), so comparing them relative to the plane's
+    /// origin bounds nothing at a 1e-7 tolerance: a section `1e-6` off the
+    /// plane was certified, its shared edge 9.5e-7 off the face. The
+    /// rounding allowance now counts the world magnitude and the face is
+    /// declined. The same tilted square near the origin still certifies a
+    /// section on it and declines one `5e-7` off it.
+    #[test]
+    fn a_straight_section_on_a_far_tilted_plane_is_declined() {
+        let split = |plane: &Tilted, h: f64| {
+            let (topo, face) = plane.square();
+            let section = straight(plane.at(0.0, 3.0, h), plane.at(10.0, 7.0, h));
+            split_plane_face_by_chart(&topo, face, &[section], Rank::A, 1e-7)
+        };
+        let far = Tilted {
+            d: f64::from(1_u32 << 31) * 8.0,
+        };
+        for h in [1e-6, -1e-6, 0.0] {
+            assert!(
+                matches!(split(&far, h), ChartSplit::Unsupported),
+                "a section {h} off a plane 2^34 out is declined"
+            );
+        }
+        let near = Tilted { d: 5.0 };
+        assert!(
+            matches!(split(&near, 5e-7), ChartSplit::Unsupported),
+            "a section 5e-7 off the near plane is declined"
+        );
+        let ChartSplit::Certified(parts) = split(&near, 0.0) else {
+            panic!("a section on the near tilted plane is certified");
         };
         assert_eq!(parts.len(), 2);
     }

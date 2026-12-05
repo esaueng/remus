@@ -3812,6 +3812,15 @@ tolerance. Each now declines, and the established split stands:
   edge it cuts. A straight section is affine, so its ends bound its
   distance from the plane along its whole length.
 
+A last re-check found a tilted planar face `2^34` from the world origin
+whose section, `1e-6` off the plane, was still certified: the points
+compared are world coordinates rounded at 3.8e-6, which no local reading
+can undo. The rounding allowance of all three charts' checks now also
+counts the world magnitude of the points and of the origin, so a face too
+far out to resolve the tolerance is declined
+(`a_straight_section_on_a_far_tilted_plane_is_declined`; true rulings and
+clear sections at `z = 1e9` are now declined too).
+
 ### Results
 
 Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`

@@ -199,10 +199,12 @@ fn section_pieces(
 /// distance is at most the larger distance between corresponding ends. The
 /// ends are measured in the carrier's own frame (relative to its origin or
 /// apex, the ruling evaluated on the carrier moved there), so a carrier far
-/// from the world origin is read as one at it. The rounding of that local
-/// reading (at the ends' distance from the origin, the axial height
-/// included) is taken from `tol`, never added to it, so a carrier too large
-/// for it to stay within `tol` is refused. The chart places both ends at the one angle
+/// from the world origin is read as one at it. The rounding allowance counts
+/// that local reading (at the ends' distance from the origin, the axial
+/// height included) and the ends' and the origin's world magnitude, at which
+/// the points compared were already rounded. It is taken from `tol`, never
+/// added to it, so a carrier too large or too far out for it to stay within
+/// `tol` is refused. The chart places both ends at the one angle
 /// `u`, so a segment whose ends sit at slightly different angles of a large
 /// carrier is refused here, not moved onto the ruling. A torus has no
 /// rulings.
@@ -226,11 +228,12 @@ pub(super) fn ruling_fits(
         }
         ChartCarrier::Torus(_) => return false,
     };
-    [(va, start), (vb, end)].into_iter().all(|(v, p)| {
+    [(va, start), (vb, end)].into_iter().all(|(v, world)| {
         let q = local.evaluate(u, v);
-        let p = p - origin;
+        let p = world - origin;
         let magnitude = [p.x(), p.y(), p.z(), q.x(), q.y(), q.z()]
             .into_iter()
+            .chain(world_coordinates(&[world, origin]))
             .fold(v.abs(), |m, c| m.max(c.abs()));
         let rounding = 64.0 * f64::EPSILON * magnitude;
         (q - Point3::new(0.0, 0.0, 0.0) - p).length() + rounding <= tol
@@ -251,7 +254,8 @@ fn emitted_node(nodes: &[Node], uv: Point2, p3: Point3, merge: f64) -> Option<us
 
 /// Whether `p` and `q` lie within `tol` of each other, read relative to the
 /// carrier's origin (a cylinder's) or apex (a cone's) with the rounding of
-/// that reading taken from `tol`, as [`ruling_fits`] reads them. A torus has
+/// that reading and of the points' world magnitude taken from `tol`, as
+/// [`ruling_fits`] reads them. A torus has
 /// no rulings, so nothing is read on it.
 pub(super) fn within_tol(carrier: &ChartCarrier, p: Point3, q: Point3, tol: f64) -> bool {
     let origin = match carrier {
@@ -259,11 +263,20 @@ pub(super) fn within_tol(carrier: &ChartCarrier, p: Point3, q: Point3, tol: f64)
         ChartCarrier::Cone(c) => c.apex(),
         ChartCarrier::Torus(_) => return false,
     };
-    let (p, q) = (p - origin, q - origin);
-    let magnitude = [p.x(), p.y(), p.z(), q.x(), q.y(), q.z()]
+    let (lp, lq) = (p - origin, q - origin);
+    let magnitude = [lp.x(), lp.y(), lp.z(), lq.x(), lq.y(), lq.z()]
         .into_iter()
+        .chain(world_coordinates(&[p, q, origin]))
         .fold(0.0_f64, |m, c| m.max(c.abs()));
-    (p - q).length() + 64.0 * f64::EPSILON * magnitude <= tol
+    (lp - lq).length() + 64.0 * f64::EPSILON * magnitude <= tol
+}
+
+/// The world coordinates of `points`, which the readings relative to a
+/// carrier's origin count in their rounding allowance: the points compared
+/// are world coordinates, already rounded at their world magnitude, so a
+/// local reading alone does not bound their true distance.
+fn world_coordinates(points: &[Point3]) -> impl Iterator<Item = f64> + '_ {
+    points.iter().flat_map(|p| [p.x(), p.y(), p.z()])
 }
 
 /// Place a straight section in the chart cell: on a cylinder or cone a line
@@ -1557,8 +1570,10 @@ mod tests {
     /// segment whose ends sit at the angles `2 ± 4e-7` would move each end
     /// 5e-6 onto one ruling. It is refused with the cylinder at the origin
     /// and with it translated to `z = 1e9`, where an allowance read from the
-    /// world coordinates' magnitude (1.4e-5) admitted it; true rulings are
-    /// certified at both heights.
+    /// world coordinates' magnitude (1.4e-5) admitted it. True rulings are
+    /// certified at the origin; round 5: at `z = 1e9` the coordinates
+    /// themselves are rounded at 1.2e-7, past the tolerance, so they are
+    /// declined there too.
     #[test]
     fn a_segment_across_rulings_far_from_the_origin_is_not_snapped_onto_one() {
         for height in [0.0, 1e9] {
@@ -1579,10 +1594,17 @@ mod tests {
                 height,
                 &[((2.0, 0.0), (2.0, 4.0)), ((4.0, 0.0), (4.0, 4.0))],
             );
-            assert!(
-                matches!(straight, ChartSplit::Certified(_)),
-                "rulings are certified at z = {height}"
-            );
+            if height > 0.0 {
+                assert!(
+                    matches!(straight, ChartSplit::Unsupported),
+                    "no ruling is certified at z = {height}, where the tolerance is not resolved"
+                );
+            } else {
+                assert!(
+                    matches!(straight, ChartSplit::Certified(_)),
+                    "rulings are certified at z = {height}"
+                );
+            }
         }
     }
 
