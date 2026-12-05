@@ -1544,17 +1544,39 @@ fn a_needle_through_a_slot_corner_is_refused_by_name() {
 /// Above the floor it leaves a half-round groove in the wall, which is
 /// exact. Through the floor as well, the cutter's wall is one face made of
 /// the ring through the floor and the half band above it, with the
-/// cutter's seam lying on the inner wall's plane: the engine splits that
-/// face wrongly, into a ring with one rim and nothing above it and a half
+/// cutter's seam lying on the inner wall's plane. The established split of
+/// that face is wrong: a ring with one rim and nothing above it and a half
 /// band that does not close. The body validated and was accepted (96 open
 /// mesh edges, the volume off by more than the whole cut) for the radii
-/// that leave the cavity floor by more than its extent margin, on `main`
-/// too; for r = 0.5, which leaves it by less, `main` refused and this
-/// change's exact floor trim then built the same wrong body. A cylinder
-/// face with one rim has no end along its axis, and assembly now refuses
-/// it by name: every one of these is exact or refused.
+/// that leave the cavity floor by more than its extent margin; a cylinder
+/// face with one rim has no end along its axis, and assembly refuses it by
+/// name. The face splitter's chart rescue now partitions the half band, a
+/// plain partial-turn wall, so these cuts build. Every one of them is exact
+/// (the closed-form volume, validation, edge uses, a closed mesh, and
+/// material in and beside the groove, through the floor too) or refused by
+/// name, through the public boolean and the raw GFA.
 #[test]
 fn a_cutter_in_the_plane_of_the_inner_wall_is_exact_or_refused() {
+    use PointClassification::{Inside, Outside};
+    let assert_groove =
+        |topo: &Topology, result: SolidId, s: f64, r: f64, through: bool, what: &str| {
+            let cases = [
+                // In the cutter, in the wall: cut.
+                ((96.0, 98.0 + 0.5 * r, 15.0), Outside),
+                // Beside the cutter, in the wall: kept.
+                ((96.0, 99.0 + 0.5 * r, 15.0), Inside),
+                // In the cutter, in the floor: cut only through the floor.
+                (
+                    (96.0, 98.0 - 0.5 * r, 1.0),
+                    if through { Outside } else { Inside },
+                ),
+                // Beside the cutter, in the floor: kept.
+                ((95.5 - r, 97.0, 1.0), Inside),
+            ];
+            for (at, want) in cases {
+                assert_eq!(classify(topo, result, s, at), want, "{what}: probe {at:?}");
+            }
+        };
     for s in SCALES {
         for r in [0.5, 1.0, 1.5] {
             for (span, through_the_floor) in [((10.0, 30.0), false), ((-10.0, 30.0), true)] {
@@ -1566,8 +1588,8 @@ fn a_cutter_in_the_plane_of_the_inner_wall_is_exact_or_refused() {
                 let volume = SHELL_VOLUME - in_shell(r, at.0, at.1, span.0, span.1);
                 match boolean(&mut topo, BooleanOp::Cut, body, tool) {
                     Ok(result) => {
-                        assert!(!through_the_floor, "{what}: accepted");
                         assert_exact(&topo, result, volume * s.powi(3), s, 1, &what);
+                        assert_groove(&topo, result, s, r, through_the_floor, &what);
                     }
                     Err(OperationsError::ExactOnlyUnattainable) => {
                         assert!(through_the_floor, "{what}: refused");
@@ -1578,17 +1600,22 @@ fn a_cutter_in_the_plane_of_the_inner_wall_is_exact_or_refused() {
                     let mut topo = Topology::new();
                     let body = shelled_box(&mut topo, s);
                     let tool = cylinder_at(&mut topo, s, r, at, span.0, span.1);
-                    let error = remus_algo::gfa::boolean(
+                    match remus_algo::gfa::boolean(
                         &mut topo,
                         remus_algo::bop::BooleanOp::Cut,
                         body,
                         tool,
-                    )
-                    .expect_err("a cylinder face with one rim");
-                    assert!(
-                        error.to_string().contains("not bounded along the axis"),
-                        "{what}: {error}"
-                    );
+                    ) {
+                        Ok(result) => {
+                            let what = format!("{what} (raw GFA)");
+                            assert_exact(&topo, result, volume * s.powi(3), s, 1, &what);
+                            assert_groove(&topo, result, s, r, true, &what);
+                        }
+                        Err(error) => assert!(
+                            error.to_string().contains("not bounded along the axis"),
+                            "{what}: {error}"
+                        ),
+                    }
                 }
             }
         }

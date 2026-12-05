@@ -3687,3 +3687,185 @@ test that fails on `5e1049b3`:
   longer cuts (18)**, **unmeasurable points (3, seed 347,
   #2075)** and **seeds 449 and 665** (a face the new wall reaches is not a
   block face) are unchanged.
+
+## Face moves past a boss: blends clear of the slab and straight splits
+
+Tier: core: the accepted result replaces the live body through the plain
+move that runs the rung (`push_pull::move_faces`), as in the
+[fourth slice](#fourth-slice-face-moves-past-a-boss-wall).
+
+On main at `e6eab336` (after #2172) the largest gap class is still
+`gap|move_face|unproven|topology_change|support-surface intersection
+produced # records and # replacement edges`: 95 cases. They are the
+rebuild's refusal for a block side moved outward past a boss wall it cut;
+the move boolean rung (`push_pull/move_boolean.rs`) declined each of them.
+
+### Buckets
+
+Each of the 95 cases was replayed with the ladder's declines traced:
+
+| Where the move boolean rung stopped | Cases |
+| --- | ---: |
+| a face the move extends meets a blend | 36 |
+| the slab fuse fails under the exact-only policy | 26 |
+| a selected face has an edge that is not a line | 14 |
+| no candidate validates (inconsistent face orientations) | 11 |
+| no candidate meshes closed | 7 |
+| a boss wall has an edge off its rulings and rims | 1 |
+
+### Limit audit
+
+The same message is 186 `limit` cases on main. Every one is an inward move
+that leaves the boss off the block: the twin's `Params::impossible` holds
+(`boss_detached`, the axis farther than the radius from the moved
+footprint), proven in closed form. None is mislabelled. The refusal is
+typed `unproven` where it could be typed `limit`: it understates a proven
+limit, but does not claim a false one.
+
+### Root causes and fixes
+
+- **Blends beside an extended face** (36). The rung declined any blend
+  next to a face the move extends, though a fresh part only re-solves a
+  blend the slab reaches. A blend is now kept when its recognized group
+  (`blend_cluster::recognize_blend_cluster`, the seed a member) is clear
+  of the slab: every sharp edge the group stands for misses the closed
+  slab grown by a margin (a line clipped against the slab's half-spaces,
+  a circle by its exact box), and every member face's box grown by the
+  margin and by its own narrowest extent clears it too. The margin is
+  `1e-4` of the slab's extent plus `1e-6`, the one the rung already used
+  for its face boxes. An inward move keeps no blend. A round or chamfer
+  along an edge the move extends (seed 221's chamfer, seed 756's R3
+  round) has its sharp edge in the slab, so the rung still declines it:
+  the fresh part blends that edge over its new length.
+- **Slab fuses refused by the face splitter's chart rescues** (part of
+  the 26). The rescue runs only when the established split of a face
+  fails its own checks; on these fuses it refused faces it could have
+  partitioned. The plane chart refused straight sections (a boss cap cut
+  along the slab's side), the periodic chart refused cylinder and cone
+  rulings (a boss wall cut by the slab's sides), and the trimmed-cylinder
+  chart left a plain partial-turn wall (two rulings, two arcs) to the
+  rectangle path, which admits only closed faces. Each now places them:
+  a straight section is a chart segment; a ruling is placed only when
+  both ends and its middle lie on the carrier at one angle, off a
+  periodic seam and inside the chart's extent. These admissions widen the
+  established family, so a certificate they fail leaves the face to the
+  established split and is not reported to the exact-only gate
+  (`ChartSplit::widened`). The widening only adds certified partitions.
+  A first version reported those failures; it lost 61 `boss_radius`
+  passes whose witnesses keep the established split.
+
+### Results
+
+Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`
+profile: main at `e6eab336` against the branch rebased on it, both fresh
+runs at the same time with 12 workers each. The baseline is regenerated
+from the branch run (`baseline --ledger`), and the gate passes.
+
+| Verdict | Main | With the fix |
+| --- | ---: | ---: |
+| `pass` | 3,522 | 3,558 |
+| `gap` | 591 | 560 |
+| `mislabelled_limit` | 0 | 0 |
+| `limit` | 397 | 398 |
+| `wrong` | 0 | 0 |
+| `inconclusive` | 398 | 398 |
+| `skipped` | 1,092 | 1,086 |
+
+The gap rate falls from 13.1 % to 12.4 %. No case that passes on main
+stops passing, and none is `wrong`. Every changed class:
+
+| Class | Main | With the fix |
+| --- | ---: | ---: |
+| `gap` `move_face` support-surface intersection | 95 | 60 |
+| `limit` `move_face` support-surface intersection | 186 | 187 |
+| `gap` `move_face` rebuilt analytic edge lost its source trim branch | 29 | 27 |
+| `gap` `boss_radius` `wall_boundary_curve` | 32 | 38 |
+| `skipped` chamfer corner on a curved face | 48 | 36 |
+| `skipped` blend trimming failure | 438 | 444 |
+
+The 36 new passes: 28 `move_face` edits and 6 `boss_radius` edits whose
+history move was the support-surface gap, and 2 `move_face` edits whose
+history move refused with the lost trim branch. Seeds 24, 28, 38, 117,
+133, 238, 250, 280, 349, 411, 558, 592, 668, 725, 735, 745, 773, 779,
+875, 877 and 958. Seed 238 rung 0 moves from `gap` to `limit`: its history
+move now builds, and the edit reaches the true `boss_detached` limit. Seed
+283's six cases move from `skipped` to `gap`: its chamfer construction now
+builds through the widened split, and the boss resize refuses
+(`wall_boundary_curve`). Six more chamfer constructions build and then
+fail on a later round (`skipped`, trimming failure).
+
+Latency (edit under test), the paired runs side by side:
+
+| Cases | Main median | With the fix median |
+| --- | ---: | ---: |
+| `boss_radius` passing in both (2,025) | 94.2 ms | 93.8 ms |
+| `move_face` passing in both (1,258) | 32.9 ms | 34.0 ms |
+| `blend_radius` passing in both (239) | 190.0 ms | 188.9 ms |
+| refused in both (789) | 25.0 ms | 25.5 ms |
+| support-surface gaps still refused (204) | 21.5 ms | 21.8 ms |
+| newly passing (36) | refused | 450 ms (p90 1.9 s) |
+
+The per-case ratio for cases passing in both has median 1.00 for each edit
+kind (p10 0.76 to 0.82, p90 1.26 to 1.28: two 12-worker runs on one
+machine). Cases still refused pay 0 ms at the median (mean +5.6 ms): the
+blend recognition and the chart rescues run only where the rung or the
+established split had already failed. The slowest new passes are seed 725
+(5.4 s), whose boss rim chamfer the slab fuse splits into pieces.
+
+### Tests
+
+- `crates/operations/tests/regress_move_face_past_boss_slab_fuse.rs`:
+  seeds 592 and 280 (rung 5), built only through the widened chart
+  rescues, and seed 28 (rung 4), an R1 round 70 from the slab. Each is
+  checked against its closed-form volume (box plus disc segment, box less
+  the round's `(1 − π/4) R²` slab), a twin built fresh, strict validation,
+  watertight meshes and ray-cast probes. Seed 756 (rung 4), a round along
+  an edge the move extends, refuses with the rebuild's message and leaves
+  the source unchanged.
+- `trimmed_cylinder_chart.rs` unit tests: a ruling across a plain
+  partial-turn wall is certified into two walls; a ruling ending inside
+  it stays `Unsupported`.
+- `periodic_face_chart.rs` unit tests: two rulings across a closed
+  cylinder band are certified; a chord off the carrier, a ruling on the
+  seam, one leaving the band and one ending inside it stay `Unsupported`.
+- `regress_shelled_wall_rim_notch.rs`
+  (`a_cutter_in_the_plane_of_the_inner_wall_is_exact_or_refused`): a
+  cutter whose axis lies in a shelled box's inner wall and that runs
+  through the floor used to refuse (`ExactOnlyUnattainable`, and the raw
+  GFA "not bounded along the axis"), because the established split of its
+  wall left a one-rim ring and an open half band. The half band is a plain
+  partial-turn wall, and the trimmed-cylinder chart now partitions it, so
+  these cuts build at scale 0.1 and, for r = 0.5, at scale 1. The test
+  pinned the refusal. It now holds what its name says: every case is
+  exact or refused by name, through the public boolean and the raw GFA.
+  "Exact" means the closed-form volume, validation, edge uses, a closed
+  mesh, and ray-cast probes in and beside the groove, through the floor
+  too.
+
+### Follow-ups
+
+The 60 support-surface gaps left, by the rung's decline on the branch:
+
+| Decline | Cases | Seeds |
+| --- | ---: | --- |
+| the slab fuse fails under the exact-only policy | 16 | 185, 233, 271, 291, 306, 364, 420, 479, 602, 668, 754, 763, 792, 885, 996 |
+| a selected face has an edge that is not a line (a blend on the moved side: the reading has to re-solve it) | 14 | 101, 329, 331, 408, 412, 459, 544, 756, 818, 861, 932, 944 |
+| no candidate validates (inconsistent face orientations) | 11 | 138, 150, 184, 242, 644, 816, 879, 923 |
+| a face the move extends meets a blend the slab reaches | 9 | 221, 446, 453, 595, 717, 762, 786 |
+| no candidate meshes closed | 7 | 345, 956 |
+| the selection's sides bound an open section | 2 | 83 |
+| a boss wall has an edge off its rulings and rims | 1 | 581 |
+
+- **Unified boss walls in the chart rescue.** Seed 233's fuse fails on a
+  boss wall unified across the block top (a lower part, a seam slit and a
+  top ring that touch the outer wire). No chart rescue lifts that face.
+- **Orientation errors.** Seed 138's fuse discards a wire-builder loop and
+  attaches a five-edge hole to the largest sub-face.
+- **Blends the slab reaches.** A reading that re-solves the blend, as the
+  twin does (the fourth slice's "blended parts" follow-up).
+- **Typed limits.** The 187 support-surface `limit` cases are proven
+  `boss_detached` before any rebuild; typing them `limit` (or refusing
+  them before the boolean) would report them as what they are.
+- **Split chamfer bands.** Seed 725's result carries its boss rim chamfer
+  as six cone pieces where the twin has one: geometry matches, the census
+  differs, and the edit takes 5.4 s.

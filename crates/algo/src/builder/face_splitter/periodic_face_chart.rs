@@ -1350,10 +1350,13 @@ mod tests {
         );
     }
 
+    /// A straight section's chart ends, `((u0, v0), (u1, v1))`.
+    type ChartSegment = ((f64, f64), (f64, f64));
+
     /// The chart split of the closed unit-cylinder band
     /// (`chart_trim::fixtures::wall(Trim::None)`, `v ∈ [0, 4]`, seam at
     /// `u = 0`) by straight sections from `ends` (chart `(u, v)` pairs).
-    fn split_band_by_lines(ends: &[((f64, f64), (f64, f64))]) -> ChartSplit {
+    fn split_band_by_lines(ends: &[ChartSegment]) -> ChartSplit {
         use crate::chart_trim::fixtures::{Trim, wall};
         let (topo, face, cyl) = wall(Trim::None);
         let data = topo.face(face).unwrap();
