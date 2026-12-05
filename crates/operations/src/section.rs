@@ -1136,8 +1136,8 @@ fn crossed_holes(
 /// and the trim really reaches past the plane between them: both are exact
 /// roots of a curved trim (a bore the plane crosses between two of its
 /// samples, as the wall beside it sees from the same roots), or every
-/// vertex of the run lies strictly beyond the plane by its exact sign (a
-/// hole's corners just past it). Any other such run touches the plane
+/// vertex of the run lies beyond the plane by more than [`ROUNDOFF`] of
+/// its coordinates (a hole's corners just past it). Any other such run touches the plane
 /// without crossing it: a trim's corners or a straight stretch of it on
 /// the cutting line, or just short of it, or a tangency. A closed polygon
 /// so has an even number of crossings. A crossing at a vertex is that
@@ -1147,6 +1147,11 @@ fn crossed_holes(
 /// the trim runs along the cutting line there, and which of its ends bounds
 /// the material is not decided here. A polygon wholly on the plane has no
 /// crossings.
+/// The relative rounding a signed distance `n·p − d` can carry for a
+/// vertex exactly on the plane, from the products and the plane's own point
+/// and normal: past it a vertex within `tol.linear` is truly off the plane.
+const ROUNDOFF: f64 = 256.0 * f64::EPSILON;
+
 fn polygon_crossings(
     laid: &[(Point3, curved::Laid)],
     normal: Vec3,
@@ -1187,12 +1192,16 @@ fn polygon_crossings(
             } else if (polygon[last] - polygon[first]).length() > tol.linear {
                 // Exact roots of a curved trim are on the plane, the trim
                 // between them on its far side; any other vertex crosses
-                // only if it lies strictly past the plane, by its exact sign.
+                // only if it lies past the plane by more than the rounding
+                // of its signed distance, which a vertex exactly on the
+                // plane can pick up from the plane's point and normal.
                 let roots =
                     laid[first].1 == curved::Laid::Root && laid[last].1 == curved::Laid::Root;
-                let beyond = run
-                    .iter()
-                    .all(|&j| signed[j] != 0.0 && (signed[j] > 0.0) != (signed[before] > 0.0));
+                let beyond = run.iter().all(|&j| {
+                    let magnitude = (polygon[j] - Point3::new(0.0, 0.0, 0.0)).length() + d.abs();
+                    signed[j].abs() > ROUNDOFF * magnitude
+                        && (signed[j] > 0.0) != (signed[before] > 0.0)
+                });
                 if roots || beyond {
                     crossings.extend([polygon[first], polygon[last]]);
                 }

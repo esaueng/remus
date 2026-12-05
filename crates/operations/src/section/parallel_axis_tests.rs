@@ -520,6 +520,49 @@ fn a_plane_just_inside_a_square_bores_wall_breaks_at_the_hole() {
     assert!((total - 8.0).abs() <= 1e-9 * 8.0, "section area {total}");
 }
 
+/// The same slab turned 45° about z and scaled by √2, cut by `x + y = 1`,
+/// which holds the bore's wall exactly: its corners' signed distances are
+/// zero but for rounding (`±2.2e-16`), which depends on the point given
+/// for the plane.
+/// Either way the plane touches the corners without crossing the hole: one
+/// face, the slab's whole `6√2 × 2` (re-check of #2176).
+#[test]
+fn a_plane_holding_a_turned_bores_wall_touches_it_whatever_its_point() {
+    let mut topo = Topology::new();
+    let slab = crate::primitives::make_box(&mut topo, 6.0, 6.0, 2.0).unwrap();
+    let slab = transformed(&mut topo, slab, &Mat4::translation(-3.0, -3.0, 0.0));
+    let hole = crate::primitives::make_box(&mut topo, 2.0, 2.0, 4.0).unwrap();
+    let hole = transformed(&mut topo, hole, &Mat4::translation(-1.0, -1.0, -1.0));
+    let solid =
+        crate::boolean::boolean(&mut topo, crate::boolean::BooleanOp::Cut, slab, hole).unwrap();
+    // (x, y, z) → (x − y + 6.5, x + y − 7.5, z): the wall x = 1 lands on
+    // x + y = 1, its corners at (6.5, −5.5) and (8.5, −7.5).
+    let turn = Mat4([
+        [1.0, -1.0, 0.0, 6.5],
+        [1.0, 1.0, 0.0, -7.5],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    let solid = transformed(&mut topo, solid, &turn);
+    let normal = Vec3::new(1.0, 1.0, 0.0).normalize().unwrap();
+    // Points along the plane, some (such as (−14.8, 15.8, 0)) leaving the
+    // corners a rounding past it.
+    for k in -40..=40 {
+        let t = f64::from(k) * 0.37;
+        let point = Point3::new(t, 1.0 - t, 0.0);
+        let mut cut_topo = topo.clone();
+        let sec = cut(&mut cut_topo, solid, point, normal);
+        assert_section(
+            &cut_topo,
+            &sec,
+            (point, normal),
+            1,
+            6.0 * std::f64::consts::SQRT_2 * 2.0,
+            &z_axis(Point3::new(0.0, 0.0, 0.0), 1e3),
+        );
+    }
+}
+
 /// A unit cylinder whose rims are circles of radius `1 + 5e-8`, within
 /// tolerance of the wall, cut by `x = 1 + 2.5e-8 − 5e-8·z`: the plane
 /// misses the carrier at the bottom rim but crosses both rim circles, the
