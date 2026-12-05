@@ -199,9 +199,10 @@ fn section_pieces(
 /// distance is at most the larger distance between corresponding ends. The
 /// ends are measured in the carrier's own frame (relative to its origin or
 /// apex, the ruling evaluated on the carrier moved there), so a carrier far
-/// from the world origin is read as one at it: the allowance is the rounding
-/// of that local reading alone, and a carrier too large for it to stay
-/// within `tol` is refused. The chart places both ends at the one angle
+/// from the world origin is read as one at it. The rounding of that local
+/// reading (at the ends' distance from the origin, the axial height
+/// included) is taken from `tol`, never added to it, so a carrier too large
+/// for it to stay within `tol` is refused. The chart places both ends at the one angle
 /// `u`, so a segment whose ends sit at slightly different angles of a large
 /// carrier is refused here, not moved onto the ruling. A torus has no
 /// rulings.
@@ -232,7 +233,7 @@ pub(super) fn ruling_fits(
             .into_iter()
             .fold(v.abs(), |m, c| m.max(c.abs()));
         let rounding = 64.0 * f64::EPSILON * magnitude;
-        rounding <= tol && (q - Point3::new(0.0, 0.0, 0.0) - p).length() <= tol + rounding
+        (q - Point3::new(0.0, 0.0, 0.0) - p).length() + rounding <= tol
     })
 }
 
@@ -921,8 +922,9 @@ mod tests {
     use remus_math::curves::Circle3D;
     use remus_math::curves2d::{Curve2D, Line2D};
     use remus_math::nurbs::interpolate;
-    use remus_math::surfaces::ToroidalSurface;
+    use remus_math::surfaces::{CylindricalSurface, ToroidalSurface};
     use remus_math::vec::Vec3;
+    use remus_topology::Topology;
 
     use super::*;
 
@@ -1414,7 +1416,15 @@ mod tests {
     /// is at `z = height`.
     fn split_band_at_by_lines(radius: f64, height: f64, ends: &[ChartSegment]) -> ChartSplit {
         use crate::chart_trim::fixtures::{Trim, wall_at};
-        let (topo, face, cyl) = wall_at(Trim::None, radius, height);
+        split_wall_by_lines(wall_at(Trim::None, radius, height), ends)
+    }
+
+    /// The sections `ends` (chart `(u, v)` pairs) as straight lines across
+    /// the face of `wall`, split by the periodic chart.
+    fn split_wall_by_lines(
+        (topo, face, cyl): (Topology, FaceId, CylindricalSurface),
+        ends: &[ChartSegment],
+    ) -> ChartSplit {
         let data = topo.face(face).unwrap();
         let surface = data.surface().clone();
         let points = super::super::conversion::collect_wire_points(&topo, data.outer_wire());
@@ -1512,6 +1522,29 @@ mod tests {
                 "rulings are certified at z = {height}"
             );
         }
+    }
+
+    /// Review of #2173 round 3, finding 4: a radius-12.5 band at heights
+    /// `6e6` to `6e6 + 4` above its cylinder's origin, a segment whose ends
+    /// sit at the angles `2 ± 1.2e-8`: placing it on one ruling moves each
+    /// end 1.5e-7, past the 1e-7 tolerance. The rounding of reading the ends
+    /// at that height (8.5e-8) once widened the tolerance and admitted it;
+    /// it is now taken from the tolerance, so the segment is refused.
+    #[test]
+    fn a_ruling_allowance_is_taken_from_the_tolerance() {
+        use crate::chart_trim::fixtures::band_raised;
+        let rise = 6e6;
+        let skew = split_wall_by_lines(
+            band_raised(12.5, rise),
+            &[
+                ((2.0 - 1.2e-8, rise), (2.0 + 1.2e-8, rise + 4.0)),
+                ((4.0, rise), (4.0, rise + 4.0)),
+            ],
+        );
+        assert!(
+            matches!(skew, ChartSplit::Unsupported),
+            "a segment 1.5e-7 off any one ruling is never placed on one",
+        );
     }
 
     /// Two rim-to-rim rulings (a block's sides cutting a boss wall) split the

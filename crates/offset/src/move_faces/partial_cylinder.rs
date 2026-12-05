@@ -118,9 +118,19 @@ impl FrameBox {
         radius: [0.0, f64::INFINITY],
     };
 
+    /// Widen the axis-distance bounds; a NaN bound reads as none (`min` and
+    /// `max` would skip it).
     fn include_radii(&mut self, lo: f64, hi: f64) {
-        self.radius[0] = self.radius[0].min(lo);
-        self.radius[1] = self.radius[1].max(hi);
+        self.radius[0] = if lo.is_nan() {
+            0.0
+        } else {
+            self.radius[0].min(lo)
+        };
+        self.radius[1] = if hi.is_nan() {
+            f64::INFINITY
+        } else {
+            self.radius[1].max(hi)
+        };
     }
 
     /// Widen boundary bounds to cover a planar face with unit `normal`.
@@ -156,17 +166,34 @@ impl FrameBox {
         self
     }
 
+    /// Widen the box on `axis` to `[lo, hi]`; a NaN end reads as unbounded
+    /// (`min` and `max` would skip it), so the box is no longer finite.
+    fn widen(&mut self, axis: usize, lo: f64, hi: f64) {
+        self.lo[axis] = if lo.is_nan() {
+            f64::NEG_INFINITY
+        } else {
+            self.lo[axis].min(lo)
+        };
+        self.hi[axis] = if hi.is_nan() {
+            f64::INFINITY
+        } else {
+            self.hi[axis].max(hi)
+        };
+    }
+
     fn include(&mut self, coordinates: [f64; 3], margin: [f64; 3]) {
         for axis in 0..3 {
-            self.lo[axis] = self.lo[axis].min(coordinates[axis] - margin[axis]);
-            self.hi[axis] = self.hi[axis].max(coordinates[axis] + margin[axis]);
+            self.widen(
+                axis,
+                coordinates[axis] - margin[axis],
+                coordinates[axis] + margin[axis],
+            );
         }
     }
 
     fn merge(&mut self, other: Self) {
         for axis in 0..3 {
-            self.lo[axis] = self.lo[axis].min(other.lo[axis]);
-            self.hi[axis] = self.hi[axis].max(other.hi[axis]);
+            self.widen(axis, other.lo[axis], other.hi[axis]);
         }
         self.include_radii(other.radius[0], other.radius[1]);
     }
@@ -238,20 +265,31 @@ fn segment_box(
     bounds
 }
 
-/// Bounds of the whole circle about `center` with `normal` and `radius`,
-/// which bound any arc of it.
+/// Bounds of the whole circle about `center` with unit `axes` `[normal, u,
+/// v]` and `radius`, which bound any arc of it.
 ///
-/// The circle reaches `radius · |normal × e| / |normal|` along a unit
-/// direction `e`. The cross product is read without the cancellation of
+/// The circle reaches `radius · |normal × e|` along a unit direction `e`.
+/// The cross product is read without the cancellation of
 /// `sqrt(1 − (normal · e)²)`, which loses a reach of order `radius · 1e-8`
 /// when the normal lies within that of `e`. A rounding term scaled by the
-/// radius and the centre's magnitude covers the evaluation.
+/// radius and the centre's magnitude covers the evaluation. That reach holds
+/// only for a circle whose stored normal and parametric axes are unit (a
+/// normal normalised from a subnormal vector is not): `None`, no bound,
+/// unless each is unit to a few ulps.
 fn circle_box(
     frame: &Frame,
     center: remus_math::vec::Point3,
-    normal: Vec3,
+    axes: [Vec3; 3],
     radius: f64,
-) -> FrameBox {
+) -> Option<FrameBox> {
+    if !axes
+        .iter()
+        .all(|axis| (axis.length() - 1.0).abs() <= 8.0 * f64::EPSILON)
+        || !radius.is_finite()
+    {
+        return None;
+    }
+    let normal = axes[0];
     let length = normal.length();
     let rounding = 16.0
         * f64::EPSILON
@@ -271,7 +309,17 @@ fn circle_box(
     // does its projection across the axis.
     let offset = center[0].hypot(center[1]);
     bounds.include_radii((offset - radius).max(0.0), offset + radius);
-    bounds
+    Some(bounds)
+}
+
+/// The larger of a margin and a stated tolerance, a NaN tolerance reading
+/// as unbounded (`max` would skip it), so the box it grows is not finite.
+fn widest(margin: f64, tolerance: f64) -> f64 {
+    if tolerance.is_nan() {
+        f64::INFINITY
+    } else {
+        margin.max(tolerance)
+    }
 }
 
 /// Bounds of the control points of a rational curve or surface with
@@ -293,6 +341,9 @@ fn control_hull_box<'a>(
     let mut across = Vec::new();
     for &point in points {
         let coordinates = frame.coordinates(point);
+        if !coordinates.iter().all(|c| c.is_finite()) {
+            return None;
+        }
         bounds.include(coordinates, [0.0; 3]);
         farthest = farthest.max(coordinates[0].hypot(coordinates[1]));
         across.push([coordinates[0], coordinates[1]]);
@@ -325,7 +376,11 @@ fn edge_box(
             topo.vertex(edge.end())?.point(),
         ),
         EdgeCurve::Circle(circle) => {
-            circle_box(frame, circle.center(), circle.normal(), circle.radius())
+            let axes = [circle.normal(), circle.u_axis(), circle.v_axis()];
+            let Some(bounds) = circle_box(frame, circle.center(), axes, circle.radius()) else {
+                return Ok(None);
+            };
+            bounds
         }
         EdgeCurve::Ellipse(ellipse) => {
             // The whole ellipse `c + a cos t û + b sin t v̂` bounds any arc of
@@ -385,10 +440,13 @@ fn curved_face_box(
     for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
         for oriented in topo.wire(wire)?.edges() {
             let edge = topo.edge(oriented.edge())?;
-            margin = margin
-                .max(edge.tolerance().unwrap_or(0.0))
-                .max(topo.vertex(edge.start())?.tolerance())
-                .max(topo.vertex(edge.end())?.tolerance());
+            margin = widest(
+                widest(
+                    widest(margin, edge.tolerance().unwrap_or(0.0)),
+                    topo.vertex(edge.start())?.tolerance(),
+                ),
+                topo.vertex(edge.end())?.tolerance(),
+            );
             edges.push(oriented.edge());
         }
     }
@@ -448,15 +506,13 @@ fn curved_face_box(
             segment_box(frame, sphere.center(), sphere.center()),
             sphere.radius(),
         ),
-        FaceSurface::Torus(torus) => (
-            circle_box(
-                frame,
-                torus.center(),
-                torus.z_axis().normalize()?,
-                torus.major_radius(),
-            ),
-            torus.minor_radius(),
-        ),
+        FaceSurface::Torus(torus) => {
+            let axes = [torus.z_axis(), torus.x_axis(), torus.y_axis()];
+            let Some(bounds) = circle_box(frame, torus.center(), axes, torus.major_radius()) else {
+                return Ok(None);
+            };
+            (bounds, torus.minor_radius())
+        }
         FaceSurface::Nurbs(surface) => {
             let Some(bounds) = control_hull_box(
                 frame,
@@ -510,10 +566,13 @@ pub fn conservative_face_box(
         let mut margin = linear;
         for oriented in topo.wire(face.outer_wire())?.edges() {
             let edge = topo.edge(oriented.edge())?;
-            margin = margin
-                .max(edge.tolerance().unwrap_or(0.0))
-                .max(topo.vertex(edge.start())?.tolerance())
-                .max(topo.vertex(edge.end())?.tolerance());
+            margin = widest(
+                widest(
+                    widest(margin, edge.tolerance().unwrap_or(0.0)),
+                    topo.vertex(edge.start())?.tolerance(),
+                ),
+                topo.vertex(edge.end())?.tolerance(),
+            );
             let Some(edge_bounds) = edge_box(topo, &world, oriented.edge())? else {
                 return Ok(None);
             };
@@ -1366,6 +1425,58 @@ mod tests {
             bounds.max.x()
         );
         assert!(bounds.max.y() >= 1023.9 && bounds.max.z() >= 1023.9);
+    }
+
+    /// Review of #2173 round 3, finding 2: a unit circle made with the
+    /// subnormal-scaled normal `(0, 0, 2.6e-162)` keeps a normal and axes
+    /// about 1.17 long, so its rim reaches 1.17 from the centre where a
+    /// unit-axis reading boxes it to 1. The box declines (or, if read,
+    /// holds every rim point).
+    #[test]
+    fn a_circle_with_non_unit_axes_is_not_boxed_as_unit() {
+        let rim = Circle3D::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 2.6e-162),
+            1.0,
+        )
+        .unwrap();
+        let farthest = (0..64)
+            .map(|k| {
+                let p = rim.evaluate(f64::from(k) * std::f64::consts::TAU / 64.0);
+                p.x().abs().max(p.y().abs())
+            })
+            .fold(0.0_f64, f64::max);
+        assert!(farthest > 1.1, "the fixture's rim reaches {farthest}");
+        let mut topo = Topology::new();
+        let vertex = topo.add_vertex(Vertex::new(rim.evaluate(0.0), 1e-7));
+        let mut edge = Edge::new(vertex, vertex, EdgeCurve::Circle(rim.clone()));
+        edge.set_trim(Some((0.0, std::f64::consts::TAU)));
+        let edge = topo.add_edge(edge);
+        let wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], true).unwrap());
+        let disk = topo.add_face(Face::new(
+            wire,
+            vec![],
+            FaceSurface::Plane {
+                normal: Vec3::new(0.0, 0.0, 1.0),
+                d: 0.0,
+            },
+        ));
+        if let Some(bounds) = conservative_face_box(&topo, disk, 1e-7).unwrap() {
+            for k in 0..64 {
+                let p = rim.evaluate(f64::from(k) * std::f64::consts::TAU / 64.0);
+                assert!(
+                    (0..3).all(|i| {
+                        let (c, lo, hi) = (
+                            [p.x(), p.y(), p.z()][i],
+                            [bounds.min.x(), bounds.min.y(), bounds.min.z()][i],
+                            [bounds.max.x(), bounds.max.y(), bounds.max.z()][i],
+                        );
+                        lo <= c && c <= hi
+                    }),
+                    "rim point {p:?} lies outside the box {bounds:?}"
+                );
+            }
+        }
     }
 
     /// A rational edge is bounded by its control hull: a span whose ends

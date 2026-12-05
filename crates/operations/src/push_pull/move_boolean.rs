@@ -1800,10 +1800,22 @@ fn blend_clear_of_slab(topo: &Topology, solid: SolidId, blend: FaceId, slab: &Sl
 /// `aᵢ` is near one) and widened by its rounding; the box of those reaches
 /// contains the circle.
 fn circle_clear_of_slab(center: Point3, axis: Vec3, radius: f64, slab: &Slab, margin: f64) -> bool {
-    let length = axis.length();
-    if !(length > 0.0 && length.is_finite() && radius.is_finite()) {
+    // The axis scaled to a largest component of one, so its length neither
+    // underflows nor overflows; one with no normal, finite largest
+    // component, or a centre or radius that is not finite, is not read.
+    let components = [axis.x(), axis.y(), axis.z()];
+    let big = largest(&components);
+    if !(components.iter().all(|c| c.is_finite())
+        && big >= f64::MIN_POSITIVE
+        && radius.is_finite()
+        && [center.x(), center.y(), center.z()]
+            .iter()
+            .all(|c| c.is_finite()))
+    {
         return false;
     }
+    let axis = axis * (1.0 / big);
+    let length = axis.length();
     let [x, y, z] = [axis.x(), axis.y(), axis.z()];
     let rounding = 16.0
         * f64::EPSILON
@@ -1877,6 +1889,14 @@ fn line_meets_slab(point: Point3, direction: Vec3, slab: &Slab, margin: f64) -> 
     // Within the stretch, the rebased line stands within `slack` of the true
     // line in every coordinate (the direction's rounding over the stretch).
     let slack = shift + 64.0 * eps * stretch * length;
+    if ![along, shift, stretch, slack, length]
+        .iter()
+        .chain(&q)
+        .chain(&center)
+        .all(|v| v.is_finite())
+    {
+        return true;
+    }
     let mut halves: Vec<([f64; 3], f64)> = slab
         .sides
         .iter()
@@ -1893,7 +1913,10 @@ fn line_meets_slab(point: Point3, direction: Vec3, slab: &Slab, margin: f64) -> 
         let room = norm.mul_add(slack, 8.0 * eps * norm.mul_add(largest(&q), bound.abs()))
             + 8.0 * eps * stretch * norm * length;
         // `at + μ · rate ≤ room` for the parameters `μ` that may lie in the
-        // half-space.
+        // half-space. A value that is not finite is not read: the line meets.
+        if ![at, rate, room].iter().all(|v| v.is_finite()) {
+            return true;
+        }
         if rate == 0.0 {
             if at > room {
                 return false;
@@ -1901,6 +1924,9 @@ fn line_meets_slab(point: Point3, direction: Vec3, slab: &Slab, margin: f64) -> 
             continue;
         }
         let root = (room - at) / rate;
+        if !root.is_finite() {
+            return true;
+        }
         let widen = 8.0 * eps * root.abs() + f64::MIN_POSITIVE;
         if rate > 0.0 {
             high = high.min(root + widen);
@@ -1926,10 +1952,17 @@ fn line_meets_slab(point: Point3, direction: Vec3, slab: &Slab, margin: f64) -> 
 /// sides to rounding: every corner inside every side, and every edge on
 /// one side's line at both its ends. A section that is not, like one with
 /// an interior angle too acute or too flat to bound, is not read: `None`.
+/// Nor is one where any value read here is not finite (an overflowing edge
+/// product reads a NaN sine, which `min` and `max` would skip).
 fn grown_slab_ball(slab: &Slab, margin: f64) -> Option<([f64; 3], f64)> {
     let section = &slab.section;
     let count = section.len();
-    if count < 3 {
+    if count < 3
+        || !margin.is_finite()
+        || !slab.distance.is_finite()
+        || !section.iter().flatten().all(|c| c.is_finite())
+        || !slab.sides.iter().flatten().all(|c| c.is_finite())
+    {
         return None;
     }
     let eps = f64::EPSILON;
@@ -1945,10 +1978,14 @@ fn grown_slab_ball(slab: &Slab, margin: f64) -> Option<([f64; 3], f64)> {
         let mut on_a_side = false;
         for &side in &slab.sides {
             let (here, here_rounding) = residual(side, corner);
-            if here.is_nan() || here > here_rounding {
+            let (there, there_rounding) = residual(side, next);
+            if ![here, here_rounding, there, there_rounding]
+                .iter()
+                .all(|v| v.is_finite())
+                || here > here_rounding
+            {
                 return None;
             }
-            let (there, there_rounding) = residual(side, next);
             if here.abs() <= here_rounding && there.abs() <= there_rounding {
                 on_a_side = true;
             }
@@ -1966,7 +2003,7 @@ fn grown_slab_ball(slab: &Slab, margin: f64) -> Option<([f64; 3], f64)> {
         let [ns, nt] = section[(k + 1) % count];
         let (into, out) = ([ps - s, pt - t], [ns - s, nt - t]);
         let (a, b) = (into[0].hypot(into[1]), out[0].hypot(out[1]));
-        if !(a > 0.0 && b > 0.0) {
+        if !(a > 0.0 && b > 0.0 && a.is_finite() && b.is_finite()) {
             return None;
         }
         // The interior angle's half-angle sine from the edges' cosine, and
@@ -1975,11 +2012,15 @@ fn grown_slab_ball(slab: &Slab, margin: f64) -> Option<([f64; 3], f64)> {
         let cos = into[0].mul_add(out[0], into[1] * out[1]) / (a * b);
         let sin = into[0].mul_add(out[1], -(into[1] * out[0])).abs() / (a * b);
         let sin_half = ((1.0 - cos.clamp(-1.0, 1.0)) / 2.0).sqrt();
-        if sin_half < 1e-3 || sin < 1e-3 {
+        // `!(x >= bound)` declines a NaN as well as a small value.
+        if !(sin_half >= 1e-3 && sin >= 1e-3 && cos.is_finite()) {
             return None;
         }
         let reach = (margin + slack) * (1.0 / sin_half + 2.0 / sin) * (1.0 + 1e-6)
             + 64.0 * eps * (s.abs() + t.abs());
+        if !reach.is_finite() {
+            return None;
+        }
         lo = [lo[0].min(s - reach), lo[1].min(t - reach)];
         hi = [hi[0].max(s + reach), hi[1].max(t + reach)];
     }
@@ -1995,7 +2036,10 @@ fn grown_slab_ball(slab: &Slab, margin: f64) -> Option<([f64; 3], f64)> {
         0.5 * (w_hi - w_lo),
     ];
     let radius = half[0].hypot(half[1]).hypot(half[2]) * (1.0 + 1e-9);
-    (radius.is_finite() && center.iter().all(|c| c.is_finite())).then_some((center, radius))
+    (radius.is_finite()
+        && center.iter().all(|c| c.is_finite())
+        && lo.iter().chain(&hi).all(|c| c.is_finite()))
+    .then_some((center, radius))
 }
 
 /// The slab's largest extent: its depth or a section coordinate.
@@ -2031,7 +2075,27 @@ fn box_corners(bounds: &remus_math::aabb::Aabb3, slab: &Slab) -> Vec<[f64; 3]> {
 /// The corners' frame coordinates and the side readings are widened by
 /// their rounding at the box's, the origin's and the slab's magnitudes.
 fn box_clear_of_slab(bounds: &remus_math::aabb::Aabb3, slab: &Slab, margin: f64) -> bool {
+    // A value that is not finite is not read: `largest` would skip a NaN.
+    if ![
+        bounds.min.x(),
+        bounds.min.y(),
+        bounds.min.z(),
+        bounds.max.x(),
+        bounds.max.y(),
+        bounds.max.z(),
+        margin,
+        slab.distance,
+    ]
+    .iter()
+    .chain(slab.sides.iter().flatten())
+    .all(|v| v.is_finite())
+    {
+        return false;
+    }
     let corners = box_corners(bounds, slab);
+    if !corners.iter().flatten().all(|v| v.is_finite()) {
+        return false;
+    }
     let world = largest(&[
         bounds.min.x(),
         bounds.min.y(),
@@ -2474,6 +2538,59 @@ mod tests {
             clear,
             Vec3::new(0.0, 1.0, 0.0),
             &exact,
+            margin
+        ));
+    }
+
+    /// Review of #2173 round 3, finding 1: a five-sided section scaled by
+    /// 1e153 whose right tip's edge products overflow, so its sine reads NaN,
+    /// which passed the angle guard and was skipped by `min` and `max`: the
+    /// ball missed the tip and a line starting inside the slab beside it read
+    /// clear. A non-finite value now declines the ball, so the line meets.
+    #[test]
+    fn an_overflowing_section_corner_is_not_read_clear() {
+        let scale = 1e153;
+        let section: Vec<[f64; 2]> = [
+            [-7.95, -2.25],
+            [-6.95, -3.25],
+            [6.95, 3.25],
+            [-6.95, 9.75],
+            [-7.95, 8.75],
+        ]
+        .iter()
+        .map(|&[s, t]| [s * scale, t * scale])
+        .collect();
+        // Each edge's outward line, the section counter-clockwise.
+        let sides: Vec<[f64; 3]> = (0..section.len())
+            .map(|k| {
+                let ([ps, pt], [qs, qt]) = (section[k], section[(k + 1) % section.len()]);
+                let (ds, dt) = (qs - ps, qt - pt);
+                let length = ds.hypot(dt);
+                let (a, b) = (dt / length, -ds / length);
+                [a, b, a.mul_add(ps, b * pt)]
+            })
+            .collect();
+        let slab = Slab {
+            origin: Point3::new(0.0, 0.0, 0.0),
+            n: Vec3::new(0.0, 0.0, 1.0),
+            u: Vec3::new(1.0, 0.0, 0.0),
+            v: Vec3::new(0.0, 1.0, 0.0),
+            sides,
+            section,
+            distance: 1e151,
+            side_faces: Vec::new(),
+            on: 0.0,
+        };
+        let margin = slab_margin(&slab);
+        let start = Point3::new(6.45e153, 3.25e153, 5e150);
+        assert!(
+            slab.signed(slab.local(start)) < 0.0,
+            "the line starts inside"
+        );
+        assert!(line_meets_slab(
+            start,
+            Vec3::new(1.0, 0.0, 0.01),
+            &slab,
             margin
         ));
     }

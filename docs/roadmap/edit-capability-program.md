@@ -3837,6 +3837,32 @@ Medians on that run, main against the branch: `boss_radius` passing in
 both 88.8 and 87.1 ms, `move_face` 31.7 and 32.3 ms, `blend_radius` 170.5
 and 184.1 ms.
 
+### Review fixes, round 3
+
+The second scoped re-check found four values that could still be admitted
+unread. Each now declines; none adds a certificate:
+
+- **NaN at a slab corner.** At a section scaled by 1e153 the corner's edge
+  products overflow and its sine reads NaN, which passed the angle guard
+  and which `min` and `max` then skipped, so the ball missed the tip. Any
+  value the ball, the line clip, the circle reach or the box test reads that
+  is not finite now declines (the line meets, the box is not clear). The
+  face boxes read a NaN coordinate or tolerance as unbounded rather than
+  skipping it, and a circle's axis is scaled before its length is read.
+- **Circles with non-unit axes.** A circle made from the normal
+  `(0, 0, 2.6e-162)` keeps a normal and axes about 1.17 long, so its rim
+  reaches 1.17 where the box read 1. A circle or torus whose stored normal
+  or axes are not unit to a few ulps now gives no bound.
+- **Allowances added to the tolerance.** The weld guard and `ruling_fits`
+  admitted a displacement up to the tolerance plus the rounding of their
+  local reading, 1.85e-7 at a distance of 6e6 from the face's origin. The
+  rounding is now taken from the tolerance: a displacement is admitted
+  only when it and the rounding together fit within it.
+
+The generator run after these fixes, paired with main at `e6eab336`, gives
+the same totals and the same 36 new passes, with no verdict, refusal or
+reason changed against the round-2 run; the baseline is unchanged.
+
 ### Results
 
 Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`

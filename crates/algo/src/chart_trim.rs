@@ -908,6 +908,37 @@ pub mod fixtures {
         (topo, face, cyl)
     }
 
+    /// The plain seam-cut band `v ∈ [rise, rise + 4]` of the cylinder of
+    /// `radius` about the z axis, its origin at the world origin.
+    pub fn band_raised(radius: f64, rise: f64) -> (Topology, FaceId, CylindricalSurface) {
+        let mut topo = Topology::new();
+        let cyl = cylinder_of_radius(radius);
+        let (low, high) = (rise, rise + 4.0);
+        let s0 = topo.add_vertex(Vertex::new(cyl.evaluate(0.0, low), TOL));
+        let s1 = topo.add_vertex(Vertex::new(cyl.evaluate(0.0, high), TOL));
+        let bottom = arc(&mut topo, &cyl, low, (s0, 0.0), (s0, TAU));
+        let seam = topo.add_edge(Edge::new(s0, s1, EdgeCurve::Line));
+        let top = arc(&mut topo, &cyl, high, (s1, 0.0), (s1, TAU));
+        let outer = topo.add_wire(
+            Wire::new(
+                vec![
+                    OrientedEdge::new(bottom, true),
+                    OrientedEdge::new(seam, true),
+                    OrientedEdge::new(top, false),
+                    OrientedEdge::new(seam, false),
+                ],
+                true,
+            )
+            .unwrap(),
+        );
+        let face = topo.add_face(Face::new(
+            outer,
+            Vec::new(),
+            FaceSurface::Cylinder(cyl.clone()),
+        ));
+        (topo, face, cyl)
+    }
+
     /// A partial-turn wall: the chart rectangle `u ∈ [u0, u1] × v ∈ [0, 4]`,
     /// bounded by two rulings and two arcs (a boss wall two block sides cut),
     /// on the cylinder of `radius`.
