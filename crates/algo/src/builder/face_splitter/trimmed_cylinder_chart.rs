@@ -29,7 +29,9 @@
 //! The face is *admitted* when it is a cylinder face whose outer wire closes
 //! in the chart within one period, every inner wire closes there too, every
 //! curve is one the certificate supports, and the boundary is not a plain
-//! rectangle without holes (the rectangle path owns that). Everything after
+//! rectangle round the whole turn without holes (the rectangle path owns
+//! that; a plain partial-turn rectangle, which it does not admit, is
+//! partitioned here). Everything after
 //! admission is proven by the arrangement's certificates; a face whose
 //! certificate fails is reported as [`ChartSplit::Uncertified`]. The caller
 //! keeps its established result, which had already failed its own checks,
@@ -49,7 +51,9 @@ use super::chart_arrangement::{
     point_in_polygon, signed_area, trace_subfaces,
 };
 use super::chart_certificate::{CertConfig, ChartMap, exact_curve_supported};
-use super::periodic_face_chart::{CHART_COPY, CurveSpan, NODE_SNAP, PIECE_SAMPLES, curve_pieces};
+use super::periodic_face_chart::{
+    CHART_COPY, CurveSpan, NODE_SNAP, PIECE_SAMPLES, curve_pieces, ruling_fits, within_tol,
+};
 use crate::ds::Rank;
 use crate::periodic_chart::{ChartCarrier, PeriodicChart, lift_continuous, unwrap_near};
 
@@ -163,12 +167,15 @@ fn boundary_piece(u: &BoundaryUse<'_>, poly: Vec<Point2>) -> Piece {
     }
 }
 
-/// Place a ruling (a straight curve on the cylinder) in the chart cell.
+/// Place a ruling (a straight curve on the cylinder) in the chart cell:
+/// declined unless both ends lie within `tol` of the placed ruling in model
+/// units ([`ruling_fits`]).
 fn ruling_piece(
     carrier: &ChartCarrier,
     chart: &PeriodicChart,
     (start, end): (Point3, Point3),
     pave_block_id: Option<usize>,
+    tol: f64,
 ) -> Option<Piece> {
     let mid = chart.place_uv(carrier.project(start + (end - start) * 0.5));
     let (_, va) = carrier.project(start);
@@ -181,7 +188,7 @@ fn ruling_piece(
             decline!();
         }
     }
-    if (va - vb).abs() <= 1e-12 {
+    if (va - vb).abs() <= 1e-12 || !ruling_fits(carrier, mid.x(), (va, vb), (start, end), tol) {
         decline!();
     }
     #[allow(clippy::cast_precision_loss)]
@@ -249,6 +256,31 @@ fn poly_at(piece: &Piece, f: f64) -> Point2 {
     #[allow(clippy::cast_precision_loss)]
     let w = x - i as f64;
     piece.poly[i] + (piece.poly[i + 1] - piece.poly[i]) * w
+}
+
+/// Whether a section end at `p` attaches to the boundary only where it lies
+/// on it: every boundary vertex within `merge` of it (where a node would be
+/// welded) and every boundary curve whose foot within its span lies within
+/// `weld` of it (where it would be split) lie within `tol` of it
+/// ([`within_tol`]). An end clear of the boundary attaches nowhere.
+fn attaches_within(
+    carrier: &ChartCarrier,
+    boundary: &[(Piece, bool)],
+    p: Point3,
+    merge: f64,
+    weld: f64,
+    tol: f64,
+) -> bool {
+    boundary.iter().all(|(piece, _)| {
+        let vertices = [piece.p3_a, piece.p3_b]
+            .into_iter()
+            .all(|q| (q - p).length() > merge || within_tol(carrier, p, q, tol));
+        let curve = parameter_on(piece, p).is_none_or(|(t, foot)| {
+            let f = (t - piece.t_a) / (piece.t_b - piece.t_a);
+            !(f > 0.0 && f < 1.0) || (foot - p).length() > weld || within_tol(carrier, p, foot, tol)
+        });
+        vertices && curve
+    })
 }
 
 /// Split one boundary piece at the nodes lying strictly inside it.
@@ -414,8 +446,13 @@ pub(super) fn split_trimmed_cylinder_by_chart(
             || (p.y() - v_lo).abs() <= SIDE_EPS
             || (p.y() - v_hi).abs() <= SIDE_EPS
     };
-    if holes.is_empty() && outline.iter().all(on_side) {
-        // A plain chart rectangle: the rectangle path's face.
+    let periodic_u = (u_hi - u_lo - TAU).abs() <= 1e-7;
+    let plain = holes.is_empty() && outline.iter().all(on_side);
+    if plain && periodic_u {
+        // A plain chart rectangle round the whole turn: the rectangle
+        // path's face. That path admits only faces closed in some
+        // direction, so a plain partial-turn wall (a boss wall a block's
+        // sides cut along two rulings) is partitioned here.
         return ChartSplit::Unsupported;
     }
     let mut hole_uses: Vec<Vec<BoundaryUse<'_>>> = Vec::with_capacity(holes.len());
@@ -433,7 +470,7 @@ pub(super) fn split_trimmed_cylinder_by_chart(
         u_hi,
         v_lo,
         v_hi,
-        periodic_u: (u_hi - u_lo - TAU).abs() <= 1e-7,
+        periodic_u,
         periodic_v: false,
         v_angular: false,
     };
@@ -442,7 +479,7 @@ pub(super) fn split_trimmed_cylinder_by_chart(
     // that does not tile the face), so a failure from here on is a face
     // nothing certifies: it is reported to the operation's gate, which
     // refuses an exact-only result, never handed back as outside the family.
-    ChartSplit::admitted(partition(
+    let parts = partition(
         surface,
         &carrier,
         &chart,
@@ -456,7 +493,15 @@ pub(super) fn split_trimmed_cylinder_by_chart(
         reversed,
         face_id,
         tol,
-    ))
+        plain,
+    );
+    // A plain partial-turn wall widens the family (see
+    // [`ChartSplit::widened`]).
+    if plain {
+        ChartSplit::widened(parts)
+    } else {
+        ChartSplit::admitted(parts)
+    }
 }
 
 /// Whether some periodic image of chart point `p` lies inside `outline`.
@@ -484,6 +529,7 @@ fn partition(
     reversed: bool,
     face_id: FaceId,
     tol: f64,
+    strict: bool,
 ) -> Option<Vec<SplitSubFace>> {
     let merge = (tol * 10.0).max(1e-6);
     let weld = (tol * 100.0).max(merge);
@@ -506,7 +552,8 @@ fn partition(
                 (u.t_start, u.t_end, u.edge.start_3d, u.edge.end_3d)
             };
             if matches!(u.edge.curve_3d, EdgeCurve::Line) {
-                let mut piece = ruling_piece(carrier, chart, (start, end), u.edge.pave_block_id)?;
+                let mut piece =
+                    ruling_piece(carrier, chart, (start, end), u.edge.pave_block_id, tol)?;
                 piece.boundary = true;
                 piece.auth_a = Authority::Boundary;
                 piece.auth_b = Authority::Boundary;
@@ -550,6 +597,7 @@ fn partition(
                 chart,
                 (section.start, section.end),
                 section.pave_block_id,
+                tol,
             )?);
             continue;
         }
@@ -567,6 +615,22 @@ fn partition(
             },
             tol,
         )?);
+    }
+
+    // On a plain partial-turn wall (the widened family) a section end is
+    // attached to the boundary only where it lies on it: within the
+    // tolerance of the vertex it would be welded onto (the merge radius) or
+    // of the boundary curve it would split (the weld radius), measured in
+    // 3D with the rounding taken from the tolerance. An end the radii would
+    // attach from further away is declined, never moved onto the rim.
+    if strict
+        && !section_list.iter().all(|piece| {
+            [piece.p3_a, piece.p3_b]
+                .into_iter()
+                .all(|p| attaches_within(carrier, &boundary, p, merge, weld, tol))
+        })
+    {
+        decline!();
     }
 
     // Nodes: boundary endpoints first (they carry the face's own vertices),
@@ -712,7 +776,7 @@ fn partition(
 mod tests {
     //! The unit wall `v ∈ [0, 4]` with the hole `u ∈ [1, 2] × v ∈ [1, 3]`
     //! ([`crate::chart_trim::fixtures`]), split through the production entry.
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::panic)]
 
     use remus_math::context::OperationContext;
     use remus_math::curves2d::{Curve2D, Line2D};
@@ -819,6 +883,110 @@ mod tests {
         // A straight section on the bay's left generator, and one beside it.
         assert!(on(&ruling(&cyl, 1.0, (3.2, 3.8))));
         assert!(!on(&ruling(&cyl, 1.1, (3.2, 3.8))));
+    }
+
+    /// The chart split of `fixtures::partial_wall_of_radius(u, 1)` by `sections`, called
+    /// directly: a plain partial-turn wall, which only this chart admits.
+    fn split_partial(
+        u: (f64, f64),
+        sections: impl Fn(&CylindricalSurface) -> Vec<SectionEdge>,
+    ) -> ChartSplit {
+        split_partial_of_radius(u, 1.0, sections)
+    }
+
+    /// [`split_partial`] on the wall of `radius`.
+    fn split_partial_of_radius(
+        u: (f64, f64),
+        radius: f64,
+        sections: impl Fn(&CylindricalSurface) -> Vec<SectionEdge>,
+    ) -> ChartSplit {
+        let (topo, face, cyl) = crate::chart_trim::fixtures::partial_wall_of_radius(u, radius);
+        let data = topo.face(face).unwrap();
+        let surface = data.surface().clone();
+        let points = super::super::conversion::collect_wire_points(&topo, data.outer_wire());
+        let boundary = super::super::conversion::boundary_edges_to_pcurve(
+            &topo,
+            data.outer_wire(),
+            &surface,
+            &points,
+            None,
+        )
+        .unwrap();
+        split_trimmed_cylinder_by_chart(
+            &surface,
+            &boundary,
+            &[],
+            &sections(&cyl),
+            Rank::A,
+            false,
+            face,
+            1e-7,
+        )
+    }
+
+    /// On a partial wall of radius 1e6, a rim-to-rim segment whose ends sit
+    /// at the angles `2 ± 4e-7` lies within 8e-8 of the carrier at its
+    /// middle, but placing it on the one ruling at angle 2 would move each
+    /// end 0.4 model units: it is never placed, so the face stays with the
+    /// established split. The true ruling at angle 2 is certified.
+    #[test]
+    fn a_large_radius_segment_across_rulings_is_not_snapped_onto_one() {
+        let skew = split_partial_of_radius((1.0, 3.0), 1e6, |cyl| {
+            let mut section = ruling(cyl, 2.0, (0.0, 4.0));
+            section.start = cyl.evaluate(2.0 - 4e-7, 0.0);
+            section.end = cyl.evaluate(2.0 + 4e-7, 4.0);
+            vec![section]
+        });
+        assert!(
+            matches!(skew, ChartSplit::Unsupported),
+            "a segment 0.4 off any one ruling is never placed on one",
+        );
+        let straight =
+            split_partial_of_radius((1.0, 3.0), 1e6, |cyl| vec![ruling(cyl, 2.0, (0.0, 4.0))]);
+        assert!(matches!(straight, ChartSplit::Certified(_)));
+    }
+
+    /// A rim-to-rim ruling across a partial-turn wall (a boss wall a block
+    /// side's prism fuse cuts again) is certified into the two walls either
+    /// side of it.
+    #[test]
+    fn a_ruling_across_a_partial_wall_is_certified() {
+        let split = split_partial((0.5, 2.5), |cyl| vec![ruling(cyl, 1.5, (0.0, 4.0))]);
+        let ChartSplit::Certified(parts) = split else {
+            panic!("the partial wall's split is certified");
+        };
+        assert_eq!(parts.len(), 2);
+    }
+
+    /// A partial wall is admitted only past the established family, so a
+    /// certificate it fails (a ruling ending inside the face) leaves the
+    /// face to the established result, never reported to the gate: the
+    /// widening only ever adds certified partitions.
+    #[test]
+    fn a_failed_partial_wall_partition_stays_unsupported() {
+        let split = split_partial((0.5, 2.5), |cyl| vec![ruling(cyl, 1.5, (1.0, 3.0))]);
+        assert!(matches!(split, ChartSplit::Unsupported));
+    }
+
+    /// Review of #2173, round 4: on the unit partial wall `u ∈ [0.5, 2.5]`,
+    /// `v ∈ [0, 4]`, a ruling at `u = 1.5` from `v = 3e-6` to `v = 4 - 3e-6`
+    /// ends thirty times its 1e-7 tolerance short of each rim. The boundary
+    /// split attached its ends to the rims within its 1e-5 weld radius and
+    /// certified the two walls, cutting the wall rim to rim where the section
+    /// does not reach. It is declined; a ruling `5e-8` short of each rim,
+    /// within the tolerance, is certified as the exact one is.
+    #[test]
+    fn a_ruling_short_of_the_rims_is_not_welded_onto_them() {
+        let short = split_partial((0.5, 2.5), |cyl| vec![ruling(cyl, 1.5, (3e-6, 4.0 - 3e-6))]);
+        assert!(
+            matches!(short, ChartSplit::Unsupported),
+            "a ruling 3e-6 short of the rims is never attached to them",
+        );
+        let within = split_partial((0.5, 2.5), |cyl| vec![ruling(cyl, 1.5, (5e-8, 4.0 - 5e-8))]);
+        let ChartSplit::Certified(parts) = within else {
+            panic!("a ruling within the tolerance of the rims is certified");
+        };
+        assert_eq!(parts.len(), 2);
     }
 
     /// A ruling crossing the hole with no node on its rims (an unresolved

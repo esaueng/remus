@@ -3687,3 +3687,258 @@ test that fails on `5e1049b3`:
   longer cuts (18)**, **unmeasurable points (3, seed 347,
   #2075)** and **seeds 449 and 665** (a face the new wall reaches is not a
   block face) are unchanged.
+
+## Face moves past a boss: straight splits in the chart rescues
+
+Tier: core: the accepted result replaces the live body through the plain
+move that runs the rung (`push_pull::move_faces`), as in the
+[fourth slice](#fourth-slice-face-moves-past-a-boss-wall).
+
+On main at `e6eab336` (after #2172) the largest gap class is still
+`gap|move_face|unproven|topology_change|support-surface intersection
+produced # records and # replacement edges`: 95 cases. They are the
+rebuild's refusal for a block side moved outward past a boss wall it cut;
+the move boolean rung (`push_pull/move_boolean.rs`) declined each of them.
+
+### Buckets
+
+Each of the 95 cases was replayed with the ladder's declines traced:
+
+| Where the move boolean rung stopped | Cases |
+| --- | ---: |
+| a face the move extends meets a blend | 36 |
+| the slab fuse fails under the exact-only policy | 26 |
+| a selected face has an edge that is not a line | 14 |
+| no candidate validates (inconsistent face orientations) | 11 |
+| no candidate meshes closed | 7 |
+| a boss wall has an edge off its rulings and rims | 1 |
+
+This slice takes on part of the second bucket. The first one is left as
+it was (see Follow-ups).
+
+### Limit audit
+
+The same message is 186 `limit` cases on main. Every one is an inward move
+that leaves the boss off the block: the twin's `Params::impossible` holds
+(`boss_detached`, the axis farther than the radius from the moved
+footprint), proven in closed form. None is mislabelled. The refusal is
+typed `unproven` where it could be typed `limit`: it understates a proven
+limit, but does not claim a false one.
+
+### Root cause and fix
+
+The slab fuses were refused by the face splitter's chart rescues. The
+rescue runs only when the established split of a face fails its own
+checks; on these fuses it refused faces it could have partitioned. The
+plane chart refused straight sections (a boss cap cut along the slab's
+side), the periodic chart refused cylinder and cone rulings (a boss wall
+cut by the slab's sides), and the trimmed-cylinder chart left a plain
+partial-turn wall (two rulings, two arcs) to the rectangle path, which
+admits only closed faces. Each now places them:
+
+- a straight section is a chart segment, declined when a weld onto a
+  boundary vertex would move an end past the tolerance;
+- a ruling is placed only when both ends lie within the tolerance of one
+  ruling, measured in model units, off a periodic seam and inside the
+  chart's extent (`ruling_fits`: a ruling is affine in `v`, so its ends
+  bound the whole segment).
+
+Both checks measure in the face's own frame (the plane's origin, the
+carrier moved to its origin or apex) and take the rounding of that reading
+from the tolerance: a displacement is admitted only when it and the
+rounding together fit within it, and a face whose rounding alone would
+pass the tolerance is declined.
+
+These admissions widen the established family, so a certificate they fail
+leaves the face to the established split and is not reported to the
+exact-only gate (`ChartSplit::widened`). The widening only adds certified
+partitions. A first version reported those failures; it lost 61
+`boss_radius` passes whose witnesses keep the established split.
+
+### Review
+
+The first version of this branch also kept blends beside a face the move
+extends when their recognized group was clear of the slab (36 cases).
+Three review rounds found unsound bounds in that clearance test (circle
+reaches that cancel, near-parallel lines, sections a corner merge altered,
+non-finite and non-unit values), and a fourth found two more. The
+blend-clearance part was taken out of the slice; it is kept on the branch
+`wip/move-face-blend-clearance` (`56afde36`) for a later slice.
+
+The splitter fixes the reviews asked for, each with a regression test
+that fails without it:
+
+- **Rulings snapped onto one angle.** The periodic and trimmed-cylinder
+  charts checked a ruling's ends against its middle's angle in chart
+  units. On a cylinder of radius 1e6, a segment whose ends sit at the
+  angles `2 ± 4e-7` passes within 8e-8 of the carrier at its middle, but
+  placing it on the ruling at angle 2 moves each end 0.4 model units.
+  Both charts now place a ruling only when each end lies within the
+  tolerance of the placed ruling's end in model units.
+- **Welded straight sections in the plane chart.** A straight section
+  whose end welds onto a boundary vertex up to the 1e-6 merge radius away
+  was certified as the welded segment. It is now declined when a weld
+  moves an end past the tolerance.
+- **Thresholds read from the world coordinates.** The weld guard and
+  `ruling_fits` allowed `64ε` times the coordinates' magnitude, 1.4e-5 at
+  `z = 1e9`, against a tolerance of 1e-7. Both now measure in the face's
+  own frame and decline when the rounding alone would pass the tolerance.
+- **Allowances added to the tolerance.** Both then admitted a displacement
+  up to the tolerance plus the rounding of their local reading, 1.85e-7 at
+  a distance of 6e6 from the face's origin. The rounding is now taken from
+  the tolerance.
+
+A fifth review found three more places where a rescue certified a split
+whose emitted geometry differs from the section by more than the linear
+tolerance. Each now declines, and the established split stands:
+
+- **Sections attached to a partial wall's rims by the weld radius.** The
+  trimmed-cylinder chart splits boundary pieces at section ends up to its
+  1e-5 weld radius away. A ruling ending `3e-6` short of each rim (thirty
+  times the tolerance) became a cut from rim to rim. For the widened
+  family (plain partial-turn walls, ruling sections), a section end that
+  attaches to a boundary vertex or curve now has to lie within the
+  tolerance of it in model units, less the rounding allowance.
+- **Rulings snapped onto a band's rims after they were measured.** The
+  periodic chart checked a ruling against the section, then snapped its
+  nodes onto the rims. A ruling `5e-7` past each rim got a p-curve ending
+  on the rims while its 3D ends stayed outside. The check now runs on the
+  emitted nodes after the snap. Both ends have to be at one angle, fit the
+  emitted ruling, and lie within the tolerance of the section's own ends.
+- **Straight sections off a planar face.** The plane chart's weld guard
+  compared each end with itself, so a segment `5e-7` above the face's
+  plane was certified on it. Each emitted node is now compared with the
+  section's end, with the plane at its chart point, and with any boundary
+  edge it cuts. A straight section is affine, so its ends bound its
+  distance from the plane along its whole length.
+
+A last re-check found a tilted planar face `2^34` from the world origin
+whose section, `1e-6` off the plane, was still certified: the points
+compared are world coordinates rounded at 3.8e-6, which no local reading
+can undo. The rounding allowance of all three charts' checks now also
+counts the world magnitude of the points and of the origin, so a face too
+far out to resolve the tolerance is declined
+(`a_straight_section_on_a_far_tilted_plane_is_declined`; true rulings and
+clear sections at `z = 1e9` are now declined too).
+
+### Results
+
+Measured with the generator, seeds `0..1000`, 6,000 cases, `ci-test`
+profile: main at `e6eab336` against the branch on it, both fresh runs at
+the same time with 12 workers each. The baseline is regenerated from the
+branch run (`baseline --ledger`), and the gate passes.
+
+| Verdict | Main | With the fix |
+| --- | ---: | ---: |
+| `pass` | 3,522 | 3,537 |
+| `gap` | 591 | 581 |
+| `mislabelled_limit` | 0 | 0 |
+| `limit` | 397 | 398 |
+| `wrong` | 0 | 0 |
+| `inconclusive` | 398 | 398 |
+| `skipped` | 1,092 | 1,086 |
+
+The gap rate falls from 13.1 % to 12.9 %. No case that passes on main
+stops passing, and none is `wrong`. Every changed class:
+
+| Class | Main | With the fix |
+| --- | ---: | ---: |
+| `gap` `move_face` support-surface intersection | 95 | 80 |
+| `limit` `move_face` support-surface intersection | 186 | 187 |
+| `gap` `move_face` rebuilt analytic edge lost its source trim branch | 29 | 28 |
+| `gap` `boss_radius` `wall_boundary_curve` | 32 | 38 |
+| `skipped` chamfer corner on a curved face | 48 | 36 |
+| `skipped` blend trimming failure | 438 | 444 |
+
+The 15 new passes: 8 `move_face` edits and 6 `boss_radius` edits whose
+history move was the support-surface gap (seeds 238, 280, 592, 745 and
+773), and 1 `move_face` edit whose history move refused with the lost
+trim branch (seed 411). Seed 238 rung 0 moves from `gap` to `limit`: its
+history move now builds, and the edit reaches the true `boss_detached`
+limit. Seed 283's six cases move from `skipped` to `gap`: its chamfer
+construction now builds through the widened split, and the boss resize
+refuses (`wall_boundary_curve`). Seed 48's six chamfer constructions build
+and then fail on a later round (`skipped`, trimming failure).
+
+Latency (edit under test), the paired runs side by side:
+
+| Cases | Main median | With the fix median |
+| --- | ---: | ---: |
+| `boss_radius` passing in both (2,025) | 89.8 ms | 91.9 ms |
+| `move_face` passing in both (1,258) | 32.7 ms | 32.3 ms |
+| `blend_radius` passing in both (239) | 176.3 ms | 169.5 ms |
+| refused in both (810) | 21.8 ms | 22.8 ms |
+| support-surface gaps and limits still refused (258) | 17.6 ms | 16.6 ms |
+| newly passing (15) | refused | 9 ms (max 527 ms) |
+
+The per-case ratio for cases passing in both has median 1.00 for each edit
+kind (p10 0.75 to 0.83, p90 1.28 to 1.32: two 12-worker runs on one
+machine). Cases still refused pay 0 ms at the median (mean +4.3 ms): the
+chart rescues run only where the established split had already failed.
+
+### Tests
+
+- `crates/operations/tests/regress_move_face_past_boss_slab_fuse.rs`:
+  seeds 592 and 280 (rung 5), built only through the widened chart
+  rescues, each checked against its closed-form volume (box plus disc
+  segment), a twin built fresh, strict validation, watertight meshes and
+  ray-cast probes. Seed 756 (rung 4), a round along an edge the move
+  extends, refuses with the rebuild's message. The arena it leaves is
+  compared, slot for slot (the whole topology image), with the one the
+  rebuild's own refusal leaves.
+- `trimmed_cylinder_chart.rs` unit tests: a ruling across a plain
+  partial-turn wall is certified into two walls; a ruling ending inside
+  it stays `Unsupported`; on a radius-1e6 wall a segment across the
+  rulings `2 ± 4e-7` stays `Unsupported` and the true ruling is certified.
+- `periodic_face_chart.rs` unit tests: two rulings across a closed
+  cylinder band are certified; a chord off the carrier, a ruling on the
+  seam, one leaving the band and one ending inside it stay `Unsupported`;
+  the radius-1e6 segment across the rulings stays `Unsupported`, as does a
+  segment `2 ± 1.2e-8` on a band raised to `z = 6e6`.
+- `plane_chart.rs` unit test: on the square `[0, 10]²`, translated to
+  `z = 1e9` and to `x = 6e6`, a straight section welded onto a corner
+  past its tolerance (`5e-7`, and `1.5e-7`) stays `Unsupported`; from
+  `(0, 0.5)` it is certified into two parts.
+- Fifth review, one unit test per chart, each failing without its fix:
+  `a_ruling_short_of_the_rims_is_not_welded_onto_them` (a ruling `3e-6`
+  short of a partial wall's rims is `Unsupported`; `5e-8` short is
+  certified),
+  `a_ruling_snapped_onto_the_rims_past_its_tolerance_is_declined` (a
+  ruling `5e-7` past a band's rims beside an exact one is `Unsupported`;
+  `5e-8` past is certified into three pieces), and
+  `a_straight_section_off_the_plane_or_the_boundary_is_declined` (on the
+  square `[0, 10]²`, the segment `(0, 3, 5e-7) → (10, 7, 5e-7)` and one
+  starting `5e-7` outside a side are `Unsupported`; at `5e-8` above the
+  plane it is certified).
+- `regress_shelled_wall_rim_notch.rs`
+  (`a_cutter_in_the_plane_of_the_inner_wall_is_exact_or_refused`): a
+  cutter whose axis lies in a shelled box's inner wall and that runs
+  through the floor used to refuse (`ExactOnlyUnattainable`, and the raw
+  GFA "not bounded along the axis"), because the established split of its
+  wall left a one-rim ring and an open half band. The half band is a plain
+  partial-turn wall, and the trimmed-cylinder chart now partitions it, so
+  these cuts build at scale 0.1 and, for r = 0.5, at scale 1. The test
+  pinned the refusal. It now holds what its name says: every case is
+  exact or refused by name, through the public boolean and the raw GFA,
+  and the cut through the floor at scale 0.1, r = 0.5, must build.
+  "Exact" means the closed-form volume, validation, edge uses, a closed
+  mesh, and ray-cast probes in and beside the groove, through the floor
+  too.
+
+### Follow-ups
+
+- **Blends beside an extended face** (36 of the 95 on main). A blend whose
+  recognized group is clear of the slab could be kept as it stands. The
+  clearance test on `wip/move-face-blend-clearance` needs a sound bound for
+  every carrier first (circles with non-orthogonal axes, axis rescaling
+  that must only refuse).
+- **Unified boss walls in the chart rescue.** Seed 233's fuse fails on a
+  boss wall unified across the block top (a lower part, a seam slit and a
+  top ring that touch the outer wire). No chart rescue lifts that face.
+- **Orientation errors.** Seed 138's fuse discards a wire-builder loop and
+  attaches a five-edge hole to the largest sub-face.
+- **Blends the slab reaches.** A reading that re-solves the blend, as the
+  twin does (the fourth slice's "blended parts" follow-up).
+- **Typed limits.** The 187 support-surface `limit` cases are proven
+  `boss_detached` before any rebuild; typing them `limit` (or refusing
+  them before the boolean) would report them as what they are.

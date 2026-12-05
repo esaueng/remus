@@ -31,7 +31,8 @@
 //!
 //! A face is *admitted* when it is a torus, cylinder or cone face without
 //! holes whose boundary lifts to a chart rectangle and whose sections are all
-//! supported exact curves ([`super::chart_certificate::exact_curve_supported`]).
+//! supported exact curves ([`super::chart_certificate::exact_curve_supported`])
+//! or, on a cylinder or cone, rulings.
 //! Outside that, the splitter reports [`ChartSplit::Unsupported`] and the
 //! established paths own the face; an admitted face whose certificates fail
 //! reports [`ChartSplit::Uncertified`], which the caller counts for the
@@ -164,6 +165,17 @@ fn section_pieces(
     section: &SectionEdge,
     tol: f64,
 ) -> Option<Vec<Piece>> {
+    if matches!(section.curve_3d, EdgeCurve::Line) {
+        return ruling_piece(
+            carrier,
+            chart,
+            section.start,
+            section.end,
+            section.pave_block_id,
+            tol,
+        )
+        .map(|piece| vec![piece]);
+    }
     let (t0, t1) = section.domain();
     curve_pieces(
         carrier,
@@ -178,6 +190,160 @@ fn section_pieces(
         },
         tol,
     )
+}
+
+/// Whether the straight edge from `start` to `end` lies within `tol`, in
+/// model units, of the ruling `u` it is placed on, between the charted
+/// heights `va` and `vb`. A cylinder's or cone's ruling is affine in `v`, so
+/// the edge and the ruling's image of `[va, vb]` are two segments, and their
+/// distance is at most the larger distance between corresponding ends. The
+/// ends are measured in the carrier's own frame (relative to its origin or
+/// apex, the ruling evaluated on the carrier moved there), so a carrier far
+/// from the world origin is read as one at it. The rounding allowance counts
+/// that local reading (at the ends' distance from the origin, the axial
+/// height included) and the ends' and the origin's world magnitude, at which
+/// the points compared were already rounded. It is taken from `tol`, never
+/// added to it, so a carrier too large or too far out for it to stay within
+/// `tol` is refused. The chart places both ends at the one angle
+/// `u`, so a segment whose ends sit at slightly different angles of a large
+/// carrier is refused here, not moved onto the ruling. A torus has no
+/// rulings.
+pub(super) fn ruling_fits(
+    carrier: &ChartCarrier,
+    u: f64,
+    (va, vb): (f64, f64),
+    (start, end): (Point3, Point3),
+    tol: f64,
+) -> bool {
+    let (origin, local) = match carrier {
+        ChartCarrier::Cylinder(c) => {
+            let origin = c.origin();
+            let at_zero = c.translated(Point3::new(0.0, 0.0, 0.0) - origin);
+            (origin, ChartCarrier::Cylinder(at_zero))
+        }
+        ChartCarrier::Cone(c) => {
+            let origin = c.apex();
+            let at_zero = c.translated(Point3::new(0.0, 0.0, 0.0) - origin);
+            (origin, ChartCarrier::Cone(at_zero))
+        }
+        ChartCarrier::Torus(_) => return false,
+    };
+    [(va, start), (vb, end)].into_iter().all(|(v, world)| {
+        let q = local.evaluate(u, v);
+        let p = world - origin;
+        let magnitude = [p.x(), p.y(), p.z(), q.x(), q.y(), q.z()]
+            .into_iter()
+            .chain(world_coordinates(&[world, origin]))
+            .fold(v.abs(), |m, c| m.max(c.abs()));
+        let rounding = 64.0 * f64::EPSILON * magnitude;
+        (q - Point3::new(0.0, 0.0, 0.0) - p).length() + rounding <= tol
+    })
+}
+
+/// The node an end at chart point `uv` and 3D point `p3` was given: the
+/// one `node_for` matched (3D within `merge`, the same chart copy), nearest
+/// in the chart.
+fn emitted_node(nodes: &[Node], uv: Point2, p3: Point3, merge: f64) -> Option<usize> {
+    nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| (n.p3 - p3).length() <= merge && (n.uv - uv).length() <= CHART_COPY)
+        .min_by(|(_, x), (_, y)| (x.uv - uv).length().total_cmp(&(y.uv - uv).length()))
+        .map(|(i, _)| i)
+}
+
+/// Whether `p` and `q` lie within `tol` of each other, read relative to the
+/// carrier's origin (a cylinder's) or apex (a cone's) with the rounding of
+/// that reading and of the points' world magnitude taken from `tol`, as
+/// [`ruling_fits`] reads them. A torus has
+/// no rulings, so nothing is read on it.
+pub(super) fn within_tol(carrier: &ChartCarrier, p: Point3, q: Point3, tol: f64) -> bool {
+    let origin = match carrier {
+        ChartCarrier::Cylinder(c) => c.origin(),
+        ChartCarrier::Cone(c) => c.apex(),
+        ChartCarrier::Torus(_) => return false,
+    };
+    let (lp, lq) = (p - origin, q - origin);
+    let magnitude = [lp.x(), lp.y(), lp.z(), lq.x(), lq.y(), lq.z()]
+        .into_iter()
+        .chain(world_coordinates(&[p, q, origin]))
+        .fold(0.0_f64, |m, c| m.max(c.abs()));
+    (lp - lq).length() + 64.0 * f64::EPSILON * magnitude <= tol
+}
+
+/// The world coordinates of `points`, which the readings relative to a
+/// carrier's origin count in their rounding allowance: the points compared
+/// are world coordinates, already rounded at their world magnitude, so a
+/// local reading alone does not bound their true distance.
+fn world_coordinates(points: &[Point3]) -> impl Iterator<Item = f64> + '_ {
+    points.iter().flat_map(|p| [p.x(), p.y(), p.z()])
+}
+
+/// Place a straight section in the chart cell: on a cylinder or cone a line
+/// lies on the carrier only as a ruling (a generator), at one angle and
+/// straight in `v`, so it is the vertical segment between its ends' charted
+/// positions. Declines a carrier with no rulings (a torus), ends off the
+/// carrier or at different angles (measured in model units by
+/// [`ruling_fits`]), a ruling on a periodic seam (the chart
+/// cannot tell its copies apart) and one leaving the bounded extent.
+fn ruling_piece(
+    carrier: &ChartCarrier,
+    chart: &PeriodicChart,
+    start: Point3,
+    end: Point3,
+    pave_block_id: Option<usize>,
+    tol: f64,
+) -> Option<Piece> {
+    if !matches!(carrier, ChartCarrier::Cylinder(_) | ChartCarrier::Cone(_)) {
+        decline!();
+    }
+    let merge = (tol * 10.0).max(1e-6);
+    let middle = start + (end - start) * 0.5;
+    for p in [start, middle, end] {
+        let (u, v) = carrier.project(p);
+        if (carrier.evaluate(u, v) - p).length() > merge {
+            decline!();
+        }
+    }
+    let mid = chart.place_uv(carrier.project(middle));
+    let (ua, va) = carrier.project(start);
+    let (ub, vb) = carrier.project(end);
+    for u in [ua, ub] {
+        if (unwrap_near(u, mid.x()) - mid.x()).abs() > 1e-6 {
+            decline!();
+        }
+    }
+    if chart.periodic_u
+        && ((mid.x() - chart.u_lo).abs() <= 1e-6 || (mid.x() - chart.u_hi).abs() <= 1e-6)
+    {
+        decline!();
+    }
+    if (!chart.periodic_u && (mid.x() < chart.u_lo - 1e-6 || mid.x() > chart.u_hi + 1e-6))
+        || [va, vb]
+            .iter()
+            .any(|&v| v < chart.v_lo - 1e-6 || v > chart.v_hi + 1e-6)
+    {
+        decline!();
+    }
+    if (va - vb).abs() <= 1e-12 || !ruling_fits(carrier, mid.x(), (va, vb), (start, end), tol) {
+        decline!();
+    }
+    let poly: Vec<Point2> = (0..=8)
+        .map(|k| Point2::new(mid.x(), (vb - va).mul_add(f64::from(k) / 8.0, va)))
+        .collect();
+    Some(Piece {
+        curve: EdgeCurve::Line,
+        t_a: 0.0,
+        t_b: 1.0,
+        p3_a: start,
+        p3_b: end,
+        auth_a: Authority::SectionEnd,
+        auth_b: Authority::SectionEnd,
+        poly,
+        pave_block_id,
+        source_topo_edge: None,
+        boundary: false,
+    })
 }
 
 /// Cut one curve span at its seam crossings and place every piece in the
@@ -404,11 +570,15 @@ pub(super) fn split_periodic_face_by_chart(
     {
         return ChartSplit::Unsupported;
     }
-    if !sections.iter().all(|s| exact_curve_supported(&s.curve_3d)) {
+    if !sections
+        .iter()
+        .all(|s| matches!(s.curve_3d, EdgeCurve::Line) || exact_curve_supported(&s.curve_3d))
+    {
         return ChartSplit::Unsupported;
     }
-    // Admitted: from here on a decline is a failed certificate.
-    ChartSplit::admitted(partition_admitted(
+    // Admitted: from here on a decline is a failed certificate, unless only
+    // a ruling admitted the face (see [`ChartSplit::widened`]).
+    let parts = partition_admitted(
         surface,
         &carrier,
         &chart,
@@ -419,7 +589,15 @@ pub(super) fn split_periodic_face_by_chart(
         reversed,
         face_id,
         tol,
-    ))
+    );
+    if sections
+        .iter()
+        .any(|s| matches!(s.curve_3d, EdgeCurve::Line))
+    {
+        ChartSplit::widened(parts)
+    } else {
+        ChartSplit::admitted(parts)
+    }
 }
 
 /// The certified partition of an admitted face, or `None`.
@@ -507,6 +685,39 @@ fn partition_admitted(
                 Side::Bottom => Point2::new(n.uv.x(), chart.v_lo),
                 Side::Top => Point2::new(n.uv.x(), chart.v_hi),
             };
+        }
+    }
+    // A ruling is emitted as the segment between its end nodes' 3D points
+    // and the chart segment between their (snapped) chart points, so it is
+    // measured again on those: each node within the tolerance of the
+    // section's own end, both nodes at one angle, and the emitted ends
+    // within the tolerance of the emitted ruling ([`ruling_fits`]). A snap
+    // onto a rim or a weld onto another node that moved an end further is
+    // declined.
+    for piece in section_list
+        .iter()
+        .filter(|p| matches!(p.curve, EdgeCurve::Line))
+    {
+        let last = piece.poly.len() - 1;
+        let (Some(a), Some(b)) = (
+            emitted_node(&nodes, piece.poly[0], piece.p3_a, merge),
+            emitted_node(&nodes, piece.poly[last], piece.p3_b, merge),
+        ) else {
+            decline!();
+        };
+        let (na, nb) = (&nodes[a], &nodes[b]);
+        if na.uv.x().to_bits() != nb.uv.x().to_bits()
+            || !ruling_fits(
+                carrier,
+                na.uv.x(),
+                (na.uv.y(), nb.uv.y()),
+                (na.p3, nb.p3),
+                tol,
+            )
+            || !within_tol(carrier, na.p3, piece.p3_a, tol)
+            || !within_tol(carrier, nb.p3, piece.p3_b, tol)
+        {
+            decline!();
         }
     }
 
@@ -786,8 +997,9 @@ mod tests {
     use remus_math::curves::Circle3D;
     use remus_math::curves2d::{Curve2D, Line2D};
     use remus_math::nurbs::interpolate;
-    use remus_math::surfaces::ToroidalSurface;
+    use remus_math::surfaces::{CylindricalSurface, ToroidalSurface};
     use remus_math::vec::Vec3;
+    use remus_topology::Topology;
 
     use super::*;
 
@@ -1258,5 +1470,219 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// A straight section's chart ends, `((u0, v0), (u1, v1))`.
+    type ChartSegment = ((f64, f64), (f64, f64));
+
+    /// The chart split of the closed unit-cylinder band
+    /// (`chart_trim::fixtures::wall(Trim::None)`, `v ∈ [0, 4]`, seam at
+    /// `u = 0`) by straight sections from `ends` (chart `(u, v)` pairs).
+    fn split_band_by_lines(ends: &[ChartSegment]) -> ChartSplit {
+        split_band_of_radius_by_lines(1.0, ends)
+    }
+
+    /// [`split_band_by_lines`] on the band of `radius`.
+    fn split_band_of_radius_by_lines(radius: f64, ends: &[ChartSegment]) -> ChartSplit {
+        split_band_at_by_lines(radius, 0.0, ends)
+    }
+
+    /// [`split_band_of_radius_by_lines`] on the band whose cylinder's origin
+    /// is at `z = height`.
+    fn split_band_at_by_lines(radius: f64, height: f64, ends: &[ChartSegment]) -> ChartSplit {
+        use crate::chart_trim::fixtures::{Trim, wall_at};
+        split_wall_by_lines(wall_at(Trim::None, radius, height), ends)
+    }
+
+    /// The sections `ends` (chart `(u, v)` pairs) as straight lines across
+    /// the face of `wall`, split by the periodic chart.
+    fn split_wall_by_lines(
+        (topo, face, cyl): (Topology, FaceId, CylindricalSurface),
+        ends: &[ChartSegment],
+    ) -> ChartSplit {
+        let data = topo.face(face).unwrap();
+        let surface = data.surface().clone();
+        let points = super::super::conversion::collect_wire_points(&topo, data.outer_wire());
+        let boundary = super::super::conversion::boundary_edges_to_pcurve(
+            &topo,
+            data.outer_wire(),
+            &surface,
+            &points,
+            None,
+        )
+        .unwrap();
+        let sections: Vec<SectionEdge> = ends
+            .iter()
+            .map(|&((u0, v0), (u1, v1))| SectionEdge {
+                curve_3d: EdgeCurve::Line,
+                trim: None,
+                pcurve_a: pcurve(),
+                pcurve_b: pcurve(),
+                start: cyl.evaluate(u0, v0),
+                end: cyl.evaluate(u1, v1),
+                start_uv_a: None,
+                end_uv_a: None,
+                start_uv_b: None,
+                end_uv_b: None,
+                target_face: None,
+                pave_block_id: None,
+            })
+            .collect();
+        split_periodic_face_by_chart(
+            &surface,
+            &boundary,
+            false,
+            &sections,
+            Rank::A,
+            false,
+            face,
+            1e-7,
+        )
+    }
+
+    /// A rim-to-rim segment on a band of radius 1e6 whose ends sit at the
+    /// angles `2 ± 4e-7` passes within 8e-8 of the carrier at its middle,
+    /// but a ruling at one angle through both ends would move each by 0.4
+    /// model units, far past the tolerance: the chart cannot place it, and
+    /// the face stays with the established split. With a true ruling at
+    /// angle 2 in its place, the two rulings are certified.
+    #[test]
+    fn a_large_radius_segment_across_rulings_is_not_snapped_onto_one() {
+        let skew = split_band_of_radius_by_lines(
+            1e6,
+            &[
+                ((2.0 - 4e-7, 0.0), (2.0 + 4e-7, 4.0)),
+                ((4.0, 0.0), (4.0, 4.0)),
+            ],
+        );
+        assert!(
+            matches!(skew, ChartSplit::Unsupported),
+            "a segment 0.4 off any one ruling is never placed on one",
+        );
+        let straight = split_band_of_radius_by_lines(
+            1e6,
+            &[((2.0, 0.0), (2.0, 4.0)), ((4.0, 0.0), (4.0, 4.0))],
+        );
+        assert!(matches!(straight, ChartSplit::Certified(_)));
+    }
+
+    /// Review of #2173 round 2, finding 3: on a band of radius 12.5 a
+    /// segment whose ends sit at the angles `2 ± 4e-7` would move each end
+    /// 5e-6 onto one ruling. It is refused with the cylinder at the origin
+    /// and with it translated to `z = 1e9`, where an allowance read from the
+    /// world coordinates' magnitude (1.4e-5) admitted it. True rulings are
+    /// certified at the origin; round 5: at `z = 1e9` the coordinates
+    /// themselves are rounded at 1.2e-7, past the tolerance, so they are
+    /// declined there too.
+    #[test]
+    fn a_segment_across_rulings_far_from_the_origin_is_not_snapped_onto_one() {
+        for height in [0.0, 1e9] {
+            let skew = split_band_at_by_lines(
+                12.5,
+                height,
+                &[
+                    ((2.0 - 4e-7, 0.0), (2.0 + 4e-7, 4.0)),
+                    ((4.0, 0.0), (4.0, 4.0)),
+                ],
+            );
+            assert!(
+                matches!(skew, ChartSplit::Unsupported),
+                "a segment 5e-6 off any one ruling is never placed on one at z = {height}",
+            );
+            let straight = split_band_at_by_lines(
+                12.5,
+                height,
+                &[((2.0, 0.0), (2.0, 4.0)), ((4.0, 0.0), (4.0, 4.0))],
+            );
+            if height > 0.0 {
+                assert!(
+                    matches!(straight, ChartSplit::Unsupported),
+                    "no ruling is certified at z = {height}, where the tolerance is not resolved"
+                );
+            } else {
+                assert!(
+                    matches!(straight, ChartSplit::Certified(_)),
+                    "rulings are certified at z = {height}"
+                );
+            }
+        }
+    }
+
+    /// Review of #2173 round 3, finding 4: a radius-12.5 band at heights
+    /// `6e6` to `6e6 + 4` above its cylinder's origin, a segment whose ends
+    /// sit at the angles `2 ± 1.2e-8`: placing it on one ruling moves each
+    /// end 1.5e-7, past the 1e-7 tolerance. The rounding of reading the ends
+    /// at that height (8.5e-8) once widened the tolerance and admitted it;
+    /// it is now taken from the tolerance, so the segment is refused.
+    #[test]
+    fn a_ruling_allowance_is_taken_from_the_tolerance() {
+        use crate::chart_trim::fixtures::band_raised;
+        let rise = 6e6;
+        let skew = split_wall_by_lines(
+            band_raised(12.5, rise),
+            &[
+                ((2.0 - 1.2e-8, rise), (2.0 + 1.2e-8, rise + 4.0)),
+                ((4.0, rise), (4.0, rise + 4.0)),
+            ],
+        );
+        assert!(
+            matches!(skew, ChartSplit::Unsupported),
+            "a segment 1.5e-7 off any one ruling is never placed on one",
+        );
+    }
+
+    /// Two rim-to-rim rulings (a block's sides cutting a boss wall) split the
+    /// closed band into the two walls between them, certified: the wall
+    /// `u ∈ [2, 4]`, and the one across the seam, emitted as its chart
+    /// pieces either side of it.
+    #[test]
+    fn rulings_across_a_cylinder_band_are_certified() {
+        let split = split_band_by_lines(&[((2.0, 0.0), (2.0, 4.0)), ((4.0, 0.0), (4.0, 4.0))]);
+        let ChartSplit::Certified(parts) = split else {
+            panic!("the band's split is certified");
+        };
+        assert_eq!(parts.len(), 3);
+    }
+
+    /// A straight section admitted the face only past the established family,
+    /// so every ruling the chart cannot place leaves the face unsupported,
+    /// never reported uncertified: a chord off the carrier (its middle inside
+    /// the cylinder), a ruling on the seam (the chart cannot tell its copies
+    /// apart), one leaving the band, and one ending inside the face.
+    #[test]
+    fn straight_sections_the_chart_cannot_place_stay_unsupported() {
+        for ends in [
+            ((1.0, 0.0), (2.0, 4.0)),
+            ((0.0, 0.0), (0.0, 4.0)),
+            ((2.0, 0.0), (2.0, 5.0)),
+            ((2.0, 1.0), (2.0, 3.0)),
+        ] {
+            let split = split_band_by_lines(&[ends]);
+            assert!(matches!(split, ChartSplit::Unsupported), "{ends:?}");
+        }
+    }
+
+    /// Review of #2173, round 4: on the closed unit band `v ∈ [0, 4]`, a
+    /// ruling at `u = 2` from `v = -5e-7` to `v = 4 + 5e-7` lies on the
+    /// carrier, and was measured on those heights; the chart then snapped
+    /// its end nodes onto the rims, so its p-curve ended at `v = 0` and
+    /// `v = 4` while its 3D ends stayed five times the 1e-7 tolerance
+    /// outside the face, and the three pieces were certified. It is now
+    /// measured on the snapped nodes and declined. Ends `5e-8` outside the
+    /// rims, within the tolerance, are certified as the exact rulings are.
+    #[test]
+    fn a_ruling_snapped_onto_the_rims_past_its_tolerance_is_declined() {
+        let past =
+            split_band_by_lines(&[((2.0, -5e-7), (2.0, 4.0 + 5e-7)), ((4.0, 0.0), (4.0, 4.0))]);
+        assert!(
+            matches!(past, ChartSplit::Unsupported),
+            "a ruling 5e-7 past the rims is never snapped onto them",
+        );
+        let within =
+            split_band_by_lines(&[((2.0, -5e-8), (2.0, 4.0 + 5e-8)), ((4.0, 0.0), (4.0, 4.0))]);
+        let ChartSplit::Certified(parts) = within else {
+            panic!("a ruling within the tolerance of the rims is certified");
+        };
+        assert_eq!(parts.len(), 3);
     }
 }

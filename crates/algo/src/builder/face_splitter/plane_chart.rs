@@ -11,7 +11,7 @@
 //! exactly at the section endpoints lying on them, the sections are taken
 //! whole, and [`super::chart_arrangement`] certifies and traces the
 //! arrangement. A face is admitted when its wires are lines and circles and
-//! its sections supported exact curves; outside that the splitter reports
+//! its sections lines or supported exact curves; outside that the splitter reports
 //! [`ChartSplit::Unsupported`]. An admitted face whose certificate fails
 //! reports [`ChartSplit::Uncertified`]: the caller keeps its established
 //! result and counts it for the operation's gate.
@@ -105,7 +105,9 @@ pub(super) fn split_plane_face_by_chart(
     };
     let admitted = matches!(face.surface(), FaceSurface::Plane { .. })
         && !sections.is_empty()
-        && sections.iter().all(|s| exact_curve_supported(&s.curve_3d))
+        && sections
+            .iter()
+            .all(|s| matches!(s.curve_3d, EdgeCurve::Line) || exact_curve_supported(&s.curve_3d))
         && std::iter::once(face.outer_wire())
             .chain(face.inner_wires().iter().copied())
             .all(|wid| {
@@ -121,7 +123,16 @@ pub(super) fn split_plane_face_by_chart(
         return ChartSplit::Unsupported;
     }
     // Admitted: from here on a decline is a failed certificate.
-    ChartSplit::admitted(partition_admitted(topo, face_id, sections, rank, tol))
+    // A straight section widens the family (see [`ChartSplit::widened`]).
+    let parts = partition_admitted(topo, face_id, sections, rank, tol);
+    if sections
+        .iter()
+        .any(|s| matches!(s.curve_3d, EdgeCurve::Line))
+    {
+        ChartSplit::widened(parts)
+    } else {
+        ChartSplit::admitted(parts)
+    }
 }
 
 /// The certified partition of an admitted planar face, or `None`.
@@ -330,10 +341,68 @@ fn partition_admitted(
             });
         }
     }
-    // Sections, whole.
+    // Sections, whole. A straight section is the segment between its end
+    // nodes, as a boundary line piece is: certified only when what is
+    // emitted stays within the tolerance of the section and of the face.
+    // Each end node must stand within it of the section's own end (a weld
+    // onto a boundary vertex up to the merge radius away would move it
+    // further), of the plane at the node's chart point (the segment, the
+    // section and the plane are affine, so their ends bound their distance
+    // along the whole length), and of every boundary edge the node cuts
+    // (the merge radius would attach an end further off). Every point is
+    // read relative to the plane's own origin. The points themselves (the
+    // section's ends, the nodes, the plane at a chart point) are world
+    // coordinates, already rounded at their world magnitude, so the
+    // rounding allowance counts that magnitude and the origin's as well as
+    // the local reading's. It is taken from the tolerance, never added to
+    // it, so a face too far from the world origin, or too large, for the
+    // tolerance to be resolved there is declined.
+    let within = |p: Point3, q: Point3| {
+        let (lp, lq) = (p - origin, q - origin);
+        let magnitude = [p, q, origin]
+            .iter()
+            .flat_map(|p| [p.x(), p.y(), p.z()])
+            .chain([lp, lq].iter().flat_map(|v| [v.x(), v.y(), v.z()]))
+            .fold(0.0_f64, |most, c| most.max(c.abs()));
+        let rounding = 64.0 * f64::EPSILON * magnitude;
+        (lp - lq).length() + rounding <= tol
+    };
+    let welded_within = |node: &Node, end: Point3| {
+        let on_plane = frame.evaluate(node.uv.x(), node.uv.y());
+        within(node.p3, end)
+            && within(node.p3, on_plane)
+            && wires
+                .iter()
+                .flatten()
+                .all(|e| parameter_on(e, node.p3, merge).is_none_or(|t| within(node.p3, e.at(t))))
+    };
     for (s, &(a, b)) in sections.iter().zip(&section_ends) {
         if matches!(s.curve_3d, EdgeCurve::Line) {
-            decline!();
+            if a == b || !welded_within(&nodes[a], s.start) || !welded_within(&nodes[b], s.end) {
+                decline!();
+            }
+            let (ua, ub) = (nodes[a].uv, nodes[b].uv);
+            let poly: Vec<Point2> = (0..=8)
+                .map(|k| ua + (ub - ua) * (f64::from(k) / 8.0))
+                .collect();
+            edges.push(GraphEdge {
+                piece: Piece {
+                    curve: EdgeCurve::Line,
+                    t_a: 0.0,
+                    t_b: 1.0,
+                    p3_a: nodes[a].p3,
+                    p3_b: nodes[b].p3,
+                    auth_a: Authority::SectionEnd,
+                    auth_b: Authority::SectionEnd,
+                    poly,
+                    pave_block_id: s.pave_block_id,
+                    source_topo_edge: None,
+                    boundary: false,
+                },
+                node_a: a,
+                node_b: b,
+            });
+            continue;
         }
         let (t0, t1) = s.domain();
         if !(t0.is_finite() && t1.is_finite()) || (t1 - t0).abs() <= 1e-12 {
@@ -395,4 +464,248 @@ fn partition_admitted(
         out.len()
     );
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+
+    use remus_math::curves2d::{Curve2D, Line2D};
+    use remus_math::vec::{Point2, Point3, Vec2, Vec3};
+    use remus_topology::Topology;
+    use remus_topology::edge::{Edge, EdgeCurve};
+    use remus_topology::face::{Face, FaceId, FaceSurface};
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::{OrientedEdge, Wire};
+
+    use super::super::super::split_types::SectionEdge;
+    use super::{ChartSplit, split_plane_face_by_chart};
+    use crate::ds::Rank;
+
+    /// The `[0, 10]²` square, its corners at tolerance 1e-7, moved by `[x, y, height]`, on the plane
+    /// `z = height`.
+    fn square_at([dx, dy, height]: [f64; 3]) -> (Topology, FaceId) {
+        let mut topo = Topology::new();
+        let corners: Vec<_> = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+            .iter()
+            .map(|&(x, y)| topo.add_vertex(Vertex::new(Point3::new(x + dx, y + dy, height), 1e-7)))
+            .collect();
+        let edges: Vec<_> = (0..4)
+            .map(|k| topo.add_edge(Edge::new(corners[k], corners[(k + 1) % 4], EdgeCurve::Line)))
+            .collect();
+        let wire = topo.add_wire(
+            Wire::new(
+                edges.iter().map(|&e| OrientedEdge::new(e, true)).collect(),
+                true,
+            )
+            .unwrap(),
+        );
+        let face = topo.add_face(Face::new(
+            wire,
+            Vec::new(),
+            FaceSurface::Plane {
+                normal: Vec3::new(0.0, 0.0, 1.0),
+                d: height,
+            },
+        ));
+        (topo, face)
+    }
+
+    /// The plane with normal `(0, 0.6, 0.8)` at distance `d` from the
+    /// world origin, its chart axes `(1, 0, 0)` and `(0, 0.8, -0.6)` from
+    /// the point `d · normal`.
+    struct Tilted {
+        d: f64,
+    }
+
+    impl Tilted {
+        const NORMAL: [f64; 3] = [0.0, 0.6, 0.8];
+
+        /// The point at chart coordinates `(x, y)`, `h` along the normal.
+        fn at(&self, x: f64, y: f64, h: f64) -> Point3 {
+            let [_, ny, nz] = Self::NORMAL;
+            let along = self.d + h;
+            Point3::new(x, ny * along + 0.8 * y, nz * along - 0.6 * y)
+        }
+
+        /// The `[0, 10]²` square in the plane, its corners at tolerance 1e-7.
+        fn square(&self) -> (Topology, FaceId) {
+            let mut topo = Topology::new();
+            let corners: Vec<_> = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+                .iter()
+                .map(|&(x, y)| topo.add_vertex(Vertex::new(self.at(x, y, 0.0), 1e-7)))
+                .collect();
+            let edges: Vec<_> = (0..4)
+                .map(|k| {
+                    topo.add_edge(Edge::new(corners[k], corners[(k + 1) % 4], EdgeCurve::Line))
+                })
+                .collect();
+            let wire = topo.add_wire(
+                Wire::new(
+                    edges.iter().map(|&e| OrientedEdge::new(e, true)).collect(),
+                    true,
+                )
+                .unwrap(),
+            );
+            let [nx, ny, nz] = Self::NORMAL;
+            let face = topo.add_face(Face::new(
+                wire,
+                Vec::new(),
+                FaceSurface::Plane {
+                    normal: Vec3::new(nx, ny, nz),
+                    d: self.d,
+                },
+            ));
+            (topo, face)
+        }
+    }
+
+    fn straight(start: Point3, end: Point3) -> SectionEdge {
+        let dummy = Curve2D::Line(Line2D::new(Point2::new(0.0, 0.0), Vec2::new(1.0, 0.0)).unwrap());
+        SectionEdge {
+            curve_3d: EdgeCurve::Line,
+            trim: None,
+            pcurve_a: dummy.clone(),
+            pcurve_b: dummy,
+            start,
+            end,
+            start_uv_a: None,
+            end_uv_a: None,
+            start_uv_b: None,
+            end_uv_b: None,
+            target_face: None,
+            pave_block_id: None,
+        }
+    }
+
+    /// Review of #2173, finding 3: a straight section from `(0, 5e-7)` to
+    /// `(10, 5)` would weld its first end onto the corner `(0, 0)` (the
+    /// 1e-6 merge radius), five times its 1e-7 tolerance away, and the
+    /// segment certified would be the welded one: the chart declines it, so
+    /// the face keeps its established split. From `(0, 0.5)` it is
+    /// certified into two parts. Round 2: the same holds with the square
+    /// translated to `z = 1e9`, where an allowance read from the world
+    /// coordinates' magnitude (1.4e-5) admitted the weld. Round 3: with the
+    /// square at `x = 6e6` (the plane's origin at the world origin), a
+    /// weld of 1.5e-7 is declined: the 8.5e-8 rounding of reading it there
+    /// is taken from the tolerance, not added to it. Round 5: at `z = 1e9`
+    /// the coordinates themselves are rounded at 1.2e-7, past the
+    /// tolerance, so the section clear of the corners is declined there too.
+    #[test]
+    fn a_straight_section_welded_past_its_tolerance_is_declined() {
+        for (offset, gap, resolvable) in [
+            ([0.0, 0.0, 0.0], 5e-7, true),
+            ([0.0, 0.0, 1e9], 5e-7, false),
+            ([0.0, 0.0, 0.0], 1.5e-7, true),
+            ([6e6, 0.0, 0.0], 1.5e-7, true),
+        ] {
+            let (topo, face) = square_at(offset);
+            let [dx, dy, height] = offset;
+            let end = Point3::new(10.0 + dx, 5.0 + dy, height);
+            let welded = split_plane_face_by_chart(
+                &topo,
+                face,
+                &[straight(Point3::new(dx, gap + dy, height), end)],
+                Rank::A,
+                1e-7,
+            );
+            assert!(
+                matches!(welded, ChartSplit::Unsupported),
+                "the {gap} weld at {offset:?} is declined"
+            );
+            let clear = split_plane_face_by_chart(
+                &topo,
+                face,
+                &[straight(Point3::new(dx, 0.5 + dy, height), end)],
+                Rank::A,
+                1e-7,
+            );
+            if !resolvable {
+                assert!(
+                    matches!(clear, ChartSplit::Unsupported),
+                    "no section is certified at {offset:?}, where the tolerance is not resolved"
+                );
+                continue;
+            }
+            let ChartSplit::Certified(parts) = clear else {
+                panic!("a section clear of the corners is certified at {offset:?}");
+            };
+            assert_eq!(parts.len(), 2);
+        }
+    }
+
+    /// Review of #2173, round 4: the segment `(0, 3, 5e-7)` to
+    /// `(10, 7, 5e-7)` has both ends on the square's sides in `x` and `y`
+    /// but lies five times its 1e-7 tolerance off the plane `z = 0`. The
+    /// merge radius attached its ends to the sides, and the weld guard
+    /// compared each end with itself, so the two regions certified shared an
+    /// edge off the face. A section whose end lies 5e-7 outside a side in the
+    /// plane is declined too. The same segment `5e-8` off the plane, within
+    /// the tolerance, is certified into two parts.
+    #[test]
+    fn a_straight_section_off_the_plane_or_the_boundary_is_declined() {
+        let (topo, face) = square_at([0.0, 0.0, 0.0]);
+        let split = |start: Point3, end: Point3| {
+            split_plane_face_by_chart(&topo, face, &[straight(start, end)], Rank::A, 1e-7)
+        };
+        for (start, end, what) in [
+            (
+                Point3::new(0.0, 3.0, 5e-7),
+                Point3::new(10.0, 7.0, 5e-7),
+                "a section 5e-7 off the plane",
+            ),
+            (
+                Point3::new(-5e-7, 3.0, 0.0),
+                Point3::new(10.0, 7.0, 0.0),
+                "a section ending 5e-7 outside a side",
+            ),
+        ] {
+            assert!(
+                matches!(split(start, end), ChartSplit::Unsupported),
+                "{what} is declined"
+            );
+        }
+        let ChartSplit::Certified(parts) =
+            split(Point3::new(0.0, 3.0, 5e-8), Point3::new(10.0, 7.0, 5e-8))
+        else {
+            panic!("a section within the tolerance of the plane is certified");
+        };
+        assert_eq!(parts.len(), 2);
+    }
+
+    /// Review of #2173, round 5: on a tilted plane `2^34` from the world
+    /// origin, every coordinate the chart reads (the section's ends, the
+    /// nodes, the plane at a chart point) is rounded at that magnitude
+    /// (`ulp(2^34)` is 3.8e-6), so comparing them relative to the plane's
+    /// origin bounds nothing at a 1e-7 tolerance: a section `1e-6` off the
+    /// plane was certified, its shared edge 9.5e-7 off the face. The
+    /// rounding allowance now counts the world magnitude and the face is
+    /// declined. The same tilted square near the origin still certifies a
+    /// section on it and declines one `5e-7` off it.
+    #[test]
+    fn a_straight_section_on_a_far_tilted_plane_is_declined() {
+        let split = |plane: &Tilted, h: f64| {
+            let (topo, face) = plane.square();
+            let section = straight(plane.at(0.0, 3.0, h), plane.at(10.0, 7.0, h));
+            split_plane_face_by_chart(&topo, face, &[section], Rank::A, 1e-7)
+        };
+        let far = Tilted {
+            d: f64::from(1_u32 << 31) * 8.0,
+        };
+        for h in [1e-6, -1e-6, 0.0] {
+            assert!(
+                matches!(split(&far, h), ChartSplit::Unsupported),
+                "a section {h} off a plane 2^34 out is declined"
+            );
+        }
+        let near = Tilted { d: 5.0 };
+        assert!(
+            matches!(split(&near, 5e-7), ChartSplit::Unsupported),
+            "a section 5e-7 off the near plane is declined"
+        );
+        let ChartSplit::Certified(parts) = split(&near, 0.0) else {
+            panic!("a section on the near tilted plane is certified");
+        };
+        assert_eq!(parts.len(), 2);
+    }
 }
