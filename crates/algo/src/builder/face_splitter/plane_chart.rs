@@ -11,7 +11,7 @@
 //! exactly at the section endpoints lying on them, the sections are taken
 //! whole, and [`super::chart_arrangement`] certifies and traces the
 //! arrangement. A face is admitted when its wires are lines and circles and
-//! its sections supported exact curves; outside that the splitter reports
+//! its sections lines or supported exact curves; outside that the splitter reports
 //! [`ChartSplit::Unsupported`]. An admitted face whose certificate fails
 //! reports [`ChartSplit::Uncertified`]: the caller keeps its established
 //! result and counts it for the operation's gate.
@@ -105,7 +105,9 @@ pub(super) fn split_plane_face_by_chart(
     };
     let admitted = matches!(face.surface(), FaceSurface::Plane { .. })
         && !sections.is_empty()
-        && sections.iter().all(|s| exact_curve_supported(&s.curve_3d))
+        && sections
+            .iter()
+            .all(|s| matches!(s.curve_3d, EdgeCurve::Line) || exact_curve_supported(&s.curve_3d))
         && std::iter::once(face.outer_wire())
             .chain(face.inner_wires().iter().copied())
             .all(|wid| {
@@ -121,7 +123,16 @@ pub(super) fn split_plane_face_by_chart(
         return ChartSplit::Unsupported;
     }
     // Admitted: from here on a decline is a failed certificate.
-    ChartSplit::admitted(partition_admitted(topo, face_id, sections, rank, tol))
+    // A straight section widens the family (see [`ChartSplit::widened`]).
+    let parts = partition_admitted(topo, face_id, sections, rank, tol);
+    if sections
+        .iter()
+        .any(|s| matches!(s.curve_3d, EdgeCurve::Line))
+    {
+        ChartSplit::widened(parts)
+    } else {
+        ChartSplit::admitted(parts)
+    }
 }
 
 /// The certified partition of an admitted planar face, or `None`.
@@ -330,10 +341,51 @@ fn partition_admitted(
             });
         }
     }
-    // Sections, whole.
+    // Sections, whole. A straight section is the segment between its end
+    // nodes, as a boundary line piece is: certified only when each node
+    // stands within the tolerance of the section's own end, so the emitted
+    // segment stays within it of the section (a weld onto a boundary vertex
+    // up to the merge radius away would move it further). Both points are
+    // read relative to the plane's own origin, so a face far from the world
+    // origin is measured as one at it: the allowance is the rounding of
+    // that local reading alone, and a face too large for it to stay within
+    // the tolerance is declined.
+    let welded_within = |node: &Node, end: Point3| {
+        let (node, end) = (node.p3 - origin, end - origin);
+        let magnitude = [node, end]
+            .iter()
+            .flat_map(|p| [p.x(), p.y(), p.z()])
+            .fold(0.0_f64, |most, c| most.max(c.abs()));
+        let rounding = 64.0 * f64::EPSILON * magnitude;
+        rounding <= tol && (node - end).length() <= tol + rounding
+    };
     for (s, &(a, b)) in sections.iter().zip(&section_ends) {
         if matches!(s.curve_3d, EdgeCurve::Line) {
-            decline!();
+            if a == b || !welded_within(&nodes[a], s.start) || !welded_within(&nodes[b], s.end) {
+                decline!();
+            }
+            let (ua, ub) = (nodes[a].uv, nodes[b].uv);
+            let poly: Vec<Point2> = (0..=8)
+                .map(|k| ua + (ub - ua) * (f64::from(k) / 8.0))
+                .collect();
+            edges.push(GraphEdge {
+                piece: Piece {
+                    curve: EdgeCurve::Line,
+                    t_a: 0.0,
+                    t_b: 1.0,
+                    p3_a: nodes[a].p3,
+                    p3_b: nodes[b].p3,
+                    auth_a: Authority::SectionEnd,
+                    auth_b: Authority::SectionEnd,
+                    poly,
+                    pave_block_id: s.pave_block_id,
+                    source_topo_edge: None,
+                    boundary: false,
+                },
+                node_a: a,
+                node_b: b,
+            });
+            continue;
         }
         let (t0, t1) = s.domain();
         if !(t0.is_finite() && t1.is_finite()) || (t1 - t0).abs() <= 1e-12 {
@@ -395,4 +447,106 @@ fn partition_admitted(
         out.len()
     );
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+
+    use remus_math::curves2d::{Curve2D, Line2D};
+    use remus_math::vec::{Point2, Point3, Vec2, Vec3};
+    use remus_topology::Topology;
+    use remus_topology::edge::{Edge, EdgeCurve};
+    use remus_topology::face::{Face, FaceId, FaceSurface};
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::{OrientedEdge, Wire};
+
+    use super::super::super::split_types::SectionEdge;
+    use super::{ChartSplit, split_plane_face_by_chart};
+    use crate::ds::Rank;
+
+    /// The square `[0, 10]²` on `z = 0`, its corners at tolerance 1e-7.
+    /// The `[0, 10]²` square on the plane `z = height`.
+    fn square_at(height: f64) -> (Topology, FaceId) {
+        let mut topo = Topology::new();
+        let corners: Vec<_> = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+            .iter()
+            .map(|&(x, y)| topo.add_vertex(Vertex::new(Point3::new(x, y, height), 1e-7)))
+            .collect();
+        let edges: Vec<_> = (0..4)
+            .map(|k| topo.add_edge(Edge::new(corners[k], corners[(k + 1) % 4], EdgeCurve::Line)))
+            .collect();
+        let wire = topo.add_wire(
+            Wire::new(
+                edges.iter().map(|&e| OrientedEdge::new(e, true)).collect(),
+                true,
+            )
+            .unwrap(),
+        );
+        let face = topo.add_face(Face::new(
+            wire,
+            Vec::new(),
+            FaceSurface::Plane {
+                normal: Vec3::new(0.0, 0.0, 1.0),
+                d: height,
+            },
+        ));
+        (topo, face)
+    }
+
+    fn straight(start: Point3, end: Point3) -> SectionEdge {
+        let dummy = Curve2D::Line(Line2D::new(Point2::new(0.0, 0.0), Vec2::new(1.0, 0.0)).unwrap());
+        SectionEdge {
+            curve_3d: EdgeCurve::Line,
+            trim: None,
+            pcurve_a: dummy.clone(),
+            pcurve_b: dummy,
+            start,
+            end,
+            start_uv_a: None,
+            end_uv_a: None,
+            start_uv_b: None,
+            end_uv_b: None,
+            target_face: None,
+            pave_block_id: None,
+        }
+    }
+
+    /// Review of #2173, finding 3: a straight section from `(0, 5e-7)` to
+    /// `(10, 5)` would weld its first end onto the corner `(0, 0)` (the
+    /// 1e-6 merge radius), five times its 1e-7 tolerance away, and the
+    /// segment certified would be the welded one: the chart declines it, so
+    /// the face keeps its established split. From `(0, 0.5)` it is
+    /// certified into two parts. Round 2: the same holds with the square
+    /// translated to `z = 1e9`, where an allowance read from the world
+    /// coordinates' magnitude (1.4e-5) admitted the weld.
+    #[test]
+    fn a_straight_section_welded_past_its_tolerance_is_declined() {
+        for height in [0.0, 1e9] {
+            let (topo, face) = square_at(height);
+            let end = Point3::new(10.0, 5.0, height);
+            let welded = split_plane_face_by_chart(
+                &topo,
+                face,
+                &[straight(Point3::new(0.0, 5e-7, height), end)],
+                Rank::A,
+                1e-7,
+            );
+            assert!(
+                matches!(welded, ChartSplit::Unsupported),
+                "the weld at z = {height} is declined"
+            );
+            let clear = split_plane_face_by_chart(
+                &topo,
+                face,
+                &[straight(Point3::new(0.0, 0.5, height), end)],
+                Rank::A,
+                1e-7,
+            );
+            let ChartSplit::Certified(parts) = clear else {
+                panic!("a section clear of the corners is certified at z = {height}");
+            };
+            assert_eq!(parts.len(), 2);
+        }
+    }
 }

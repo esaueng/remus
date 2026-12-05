@@ -238,17 +238,31 @@ fn segment_box(
     bounds
 }
 
-/// Bounds of the whole circle about `center` with unit `normal` and
-/// `radius`, which bound any arc of it.
+/// Bounds of the whole circle about `center` with `normal` and `radius`,
+/// which bound any arc of it.
+///
+/// The circle reaches `radius · |normal × e| / |normal|` along a unit
+/// direction `e`. The cross product is read without the cancellation of
+/// `sqrt(1 − (normal · e)²)`, which loses a reach of order `radius · 1e-8`
+/// when the normal lies within that of `e`. A rounding term scaled by the
+/// radius and the centre's magnitude covers the evaluation.
 fn circle_box(
     frame: &Frame,
     center: remus_math::vec::Point3,
     normal: Vec3,
     radius: f64,
 ) -> FrameBox {
+    let length = normal.length();
+    let rounding = 16.0
+        * f64::EPSILON
+        * (radius.abs() + center.x().abs().max(center.y().abs()).max(center.z().abs()));
     let extent = |direction: Vec3| {
-        let along = normal.dot(direction);
-        radius * (1.0 - along * along).max(0.0).sqrt()
+        let reach = radius.abs() * normal.cross(direction).length() / length;
+        if reach.is_finite() {
+            reach.min(radius.abs()) + rounding
+        } else {
+            radius.abs() + rounding
+        }
     };
     let center = frame.coordinates(center);
     let mut bounds = FrameBox::EMPTY;
@@ -463,6 +477,65 @@ fn curved_face_box(
         .fold(reach, |most, value| most.max(value.abs()));
     let bounds = bounds.dilated(reach + margin + magnitude * 1e-12);
     Ok(bounds.is_finite().then_some(bounds))
+}
+
+/// A conservative world-axis box enclosing face `face_id`, or `None` when
+/// no bound can be read.
+///
+/// A curved face is bounded by its carrier as `curved_face_box` reads it,
+/// a planar face by its boundary edges (it lies in its outer boundary's
+/// convex hull), each edge bounded in closed form or by its control hull.
+/// Every bound is widened by the face's edge and vertex tolerances, by
+/// `linear`, and by a relative rounding term. No bound is read for a
+/// hyperbola or parabola edge, a weight that is not positive and finite, or
+/// a non-finite value.
+///
+/// # Errors
+///
+/// Returns [`OffsetError`] when a topology lookup fails.
+pub fn conservative_face_box(
+    topo: &Topology,
+    face_id: FaceId,
+    linear: f64,
+) -> Result<Option<remus_math::aabb::Aabb3>, OffsetError> {
+    let world = Frame {
+        origin: remus_math::vec::Point3::new(0.0, 0.0, 0.0),
+        u: Vec3::new(1.0, 0.0, 0.0),
+        v: Vec3::new(0.0, 1.0, 0.0),
+        w: Vec3::new(0.0, 0.0, 1.0),
+    };
+    let face = topo.face(face_id)?;
+    let bounds = if matches!(face.surface(), FaceSurface::Plane { .. }) {
+        let mut bounds = FrameBox::EMPTY;
+        let mut margin = linear;
+        for oriented in topo.wire(face.outer_wire())?.edges() {
+            let edge = topo.edge(oriented.edge())?;
+            margin = margin
+                .max(edge.tolerance().unwrap_or(0.0))
+                .max(topo.vertex(edge.start())?.tolerance())
+                .max(topo.vertex(edge.end())?.tolerance());
+            let Some(edge_bounds) = edge_box(topo, &world, oriented.edge())? else {
+                return Ok(None);
+            };
+            bounds.merge(edge_bounds);
+        }
+        let magnitude = bounds
+            .lo
+            .iter()
+            .chain(bounds.hi.iter())
+            .fold(0.0_f64, |most, value| most.max(value.abs()));
+        bounds.dilated(margin + magnitude * 1e-12)
+    } else {
+        let Some(bounds) = curved_face_box(topo, &world, face_id, linear)? else {
+            return Ok(None);
+        };
+        bounds
+    };
+    let corner = |c: [f64; 3]| remus_math::vec::Point3::new(c[0], c[1], c[2]);
+    Ok(bounds.is_finite().then(|| remus_math::aabb::Aabb3 {
+        min: corner(bounds.lo),
+        max: corner(bounds.hi),
+    }))
 }
 
 /// Where a wall vertex at `from` (across the axis) on a side plane off the
@@ -1261,6 +1334,38 @@ mod tests {
             .unwrap();
         assert!(meets_sweep(&bounds));
         assert!(bounds.lo[2] <= 40.0 && bounds.radius[0] <= 29.0);
+    }
+
+    /// A planar disk of radius 1024 whose normal leans 2⁻²⁷ off the `x`
+    /// axis reaches `1024 · 2⁻²⁷ ≈ 7.63e-6` along it. Read as
+    /// `sqrt(1 − (n · x)²)` the reach cancels to zero and the face's box
+    /// spans only its margin; the cross product keeps it.
+    #[test]
+    fn a_disk_nearly_normal_to_an_axis_still_reaches_along_it() {
+        let lean = 2.0_f64.powi(-27);
+        let normal = Vec3::new(1.0, lean, 0.0).normalize().unwrap();
+        let mut topo = Topology::new();
+        let rim = Circle3D::new(Point3::new(0.0, 0.0, 0.0), normal, 1024.0).unwrap();
+        let vertex = topo.add_vertex(Vertex::new(rim.evaluate(0.0), 1e-7));
+        let mut edge = Edge::new(vertex, vertex, EdgeCurve::Circle(rim));
+        edge.set_trim(Some((0.0, std::f64::consts::TAU)));
+        let edge = topo.add_edge(edge);
+        let wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], true).unwrap());
+        let disk = topo.add_face(Face::new(
+            wire,
+            vec![],
+            FaceSurface::Plane { normal, d: 0.0 },
+        ));
+        let bounds = conservative_face_box(&topo, disk, 1e-7).unwrap().unwrap();
+        let reach = 1024.0 * lean;
+        assert!(reach > 7.6e-6);
+        assert!(
+            bounds.max.x() >= reach && bounds.min.x() <= -reach,
+            "x span [{}, {}] misses the disk's reach {reach}",
+            bounds.min.x(),
+            bounds.max.x()
+        );
+        assert!(bounds.max.y() >= 1023.9 && bounds.max.z() >= 1023.9);
     }
 
     /// A rational edge is bounded by its control hull: a span whose ends
