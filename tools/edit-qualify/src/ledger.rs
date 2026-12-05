@@ -75,6 +75,9 @@ pub struct Ledger {
     pub wrong_cases: Vec<String>,
     /// Passing cases whose face census differs from the twin's.
     pub pass_census_differs: usize,
+    /// Counts by supplied rim resolution and final verdict.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rim_resolutions: BTreeMap<String, BTreeMap<String, usize>>,
     /// Cases that ran out of time, even on their retry at three times the
     /// budget.
     pub timeouts: usize,
@@ -135,6 +138,7 @@ pub fn aggregate(
     let mut skipped_reasons = BTreeMap::new();
     let mut wrong_cases = Vec::new();
     let mut pass_census_differs = 0;
+    let mut rim_resolutions: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     let mut timeouts = 0;
     let mut crashes = 0;
     let mut times = Vec::new();
@@ -146,6 +150,13 @@ pub fn aggregate(
             passing.push(case_index(seeds, cases_per_seed, seed, case));
         }
         *verdicts.entry(row.verdict.name().to_owned()).or_insert(0) += 1;
+        if let Some(resolution) = &row.rim_resolution {
+            *rim_resolutions
+                .entry(resolution.clone())
+                .or_default()
+                .entry(row.verdict.name().to_owned())
+                .or_insert(0) += 1;
+        }
         *by_edit
             .entry(row.edit.clone())
             .or_default()
@@ -212,6 +223,7 @@ pub fn aggregate(
         skipped_reasons,
         wrong_cases,
         pass_census_differs,
+        rim_resolutions,
         timeouts,
         crashes,
         gap_rate,
@@ -273,6 +285,18 @@ pub fn markdown(ledger: &Ledger) -> String {
         "Passing cases with a differing face census: {}. Timeouts: {}. Crashes: {}.\n",
         ledger.pass_census_differs, ledger.timeouts, ledger.crashes
     );
+    if !ledger.rim_resolutions.is_empty() {
+        let _ = writeln!(
+            out,
+            "## Ambiguous rim retries\n\n| Resolution | Verdict | Cases |\n| --- | --- | ---: |"
+        );
+        for (resolution, counts) in &ledger.rim_resolutions {
+            for (verdict, count) in counts {
+                let _ = writeln!(out, "| `{resolution}` | `{verdict}` | {count} |");
+            }
+        }
+        out.push('\n');
+    }
     let _ = writeln!(out, "## By edit\n\n| Edit | Verdicts |\n| --- | --- |");
     for (edit, counts) in &ledger.by_edit {
         let cells: Vec<String> = counts
@@ -580,6 +604,7 @@ mod tests {
             step: Some(0),
             step_op: Some(recipe.edit.name().to_owned()),
             refusal: None,
+            rim_resolution: None,
             twin: TwinStatus::Built,
             twin_reason: None,
             topology_change: None,

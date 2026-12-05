@@ -30,6 +30,24 @@ independent volume, and a watertight mesh. If the routes fail, suggest editing
 the source dimension. The editor can collect anonymized gap reproducers with
 opt-in consent for nightly replay against kernel main.
 
+### Qualifying moves over ambiguous rim bands
+
+The block-and-boss generator builds its chamfers without journal entries.
+The kernel asks for a chamfer-or-draft decision when the band supports
+both readings. The qualification runner checks the default typed refusal
+and byte-identical arena state, then supplies the recipe's `chamfer`
+reading for the move under test. This family has no draft or taper
+feature. A retry still has to pass the independent twin comparison, with
+any decisive difference counted as `wrong` (P0). The ledger reports the
+retried cases by resolution and verdict.
+
+In the paired 6,000-case run against main at `8d9ff1ae`, 75 moves used
+`chamfer`. Of those, 22 passed, 45 exposed downstream refusals with a
+verified twin, six stayed limits, and two stayed inconclusive. The 24
+ambiguous-rim gaps still in the ledger came from earlier replayed offsets.
+Across the full run, every main pass still passed and there were zero
+wrong results.
+
 ## Phases and measures
 
 | Phase | Work |

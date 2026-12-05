@@ -160,6 +160,7 @@ pub fn candidates(recipe: &Recipe) -> Vec<Recipe> {
 #[must_use]
 pub fn same_failure(target: &CaseRow, row: &CaseRow) -> bool {
     row.verdict == target.verdict
+        && row.rim_resolution == target.rim_resolution
         && match target.verdict {
             Verdict::Wrong => true,
             _ => row.class() == target.class(),
@@ -291,17 +292,37 @@ pub fn emit(row: &CaseRow, dir: &Path) -> Result<(), String> {
                 // The qualifier moves every coplanar piece of the face.
                 edit["all"] = json!(true);
             }
+            let call = format!("move_faces(&mut topo, solid, &faces, {distance:?})");
+            let (call, uses) = if let Some(resolution) = &row.rim_resolution {
+                let variant = match resolution.as_str() {
+                    "chamfer" => "TreatAsChamfer",
+                    "draft" => "TreatAsDraft",
+                    _ => return Err(format!("unknown rim resolution {resolution:?}")),
+                };
+                edit["ambiguous_rim"] = json!(resolution);
+                (
+                    format!(
+                        "with_move_options(\n        MoveFacesOptions::new().with_ambiguous_rim(AmbiguousRimResolution::{variant}),\n        || {call},\n    )"
+                    ),
+                    "use remus_math::vec::Vec3;\nuse remus_operations::push_pull::{AmbiguousRimResolution, MoveFacesOptions, move_faces, with_move_options};\n",
+                )
+            } else {
+                (
+                    call,
+                    "use remus_math::vec::Vec3;\nuse remus_operations::push_pull::move_faces;\n",
+                )
+            };
             pick = None;
             (
                 Some(edit),
-                format!("move_faces(&mut topo, solid, &faces, {distance:?})"),
+                call,
                 format!(
                     "matches!(surface, FaceSurface::Plane {{ normal, d }} if {{\n            let sign = if reversed {{ -1.0 }} else {{ 1.0 }};\n            let n = *normal * (sign / normal.length());\n            n.dot(Vec3::new({:?}, {:?}, {:?})) > 1.0 - 1e-9 && (sign * d / normal.length() - {offset:?}).abs() < 1e-6\n        }})",
                     face.normal()[0],
                     face.normal()[1],
                     face.normal()[2]
                 ),
-                "use remus_math::vec::Vec3;\nuse remus_operations::push_pull::move_faces;\n",
+                uses,
             )
         }
         Step::Edit(Edit::BossRadius { value }) => {
