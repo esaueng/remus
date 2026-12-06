@@ -629,7 +629,7 @@ fn project_onto_line(origin: &Point3, dir: &Vec3, point: &Point3) -> f64 {
 }
 
 /// Check if two surfaces represent the same geometric domain.
-fn surfaces_same_domain(
+pub fn surfaces_same_domain(
     a: &FaceSurface,
     b: &FaceSurface,
     tol: remus_math::tolerance::Tolerance,
