@@ -393,6 +393,24 @@ mod tests {
         );
     }
 
+    /// The same arc-end rounding on a section the cap does read: radius
+    /// 1115.67… about `(−1120.92…, 0)`, whose span starts about 8.93e-12
+    /// inside `R − band`. The rounded `φ ± acos(…)` test dropped it; the
+    /// floor read at the span's ends keeps it.
+    #[test]
+    fn a_read_span_past_the_floor_by_less_than_rounding_is_kept() {
+        let tol = Tolerance::new();
+        let (topo, face, section) = against_cap(-1_120.920_407_021_449_4, 1_115.673_726_214_499_8);
+        let span = (0.005_400_405_170_253_198, 0.005_500_405_170_253_199);
+        let start = section.evaluate(span.0) - Point3::new(0.0, 0.0, 0.0);
+        assert!(start.length() < 8.0 - 1e-7, "{}", start.length());
+        let disc = DiscCap::read(&topo, face, &section, tol).expect("read");
+        assert!(
+            !disc.span_off(span),
+            "a read span reaching inside the floor dropped: {disc:?}"
+        );
+    }
+
     /// A ⌀6 section about `(−10, 0)` against the ⌀16 cap, read: a span
     /// starting a hair inside the floor `R − band` (less than the rounding
     /// bound in squared distance) is kept, and one starting 1e-6 outside it
