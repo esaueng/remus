@@ -24,10 +24,7 @@
 //! the same same-domain test on the offset carriers. Pairs with a NURBS
 //! carrier are left to phase 3, which has no section for them.
 
-use remus_math::MathError;
 use remus_math::nurbs::curve::NurbsCurve;
-use remus_math::nurbs::knot_ops::curve_split;
-use remus_math::vec::Point3;
 use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::explorer::edge_to_face_map;
@@ -94,10 +91,14 @@ pub fn refuse_trimmed_curved_edges(
             EdgeCurve::NurbsCurve(nurbs) => {
                 let start = topo.vertex(edge.start())?.point();
                 let end = topo.vertex(edge.end())?.point();
-                // Only the span the edge uses counts: a carrier that bends
-                // past its trim still bounds a straight edge.
-                trimmed_net(nurbs, edge.domain_with_endpoints(start, end))
-                    .is_none_or(|net| on_chord(&net, start, end, tolerance.linear))
+                // Only the span the edge uses counts, read on the curve
+                // itself: a carrier that bends past its trim still bounds a
+                // straight edge.
+                !shown_curved(
+                    nurbs,
+                    edge.domain_with_endpoints(start, end),
+                    tolerance.linear,
+                )
             }
             EdgeCurve::Circle(_)
             | EdgeCurve::Ellipse(_)
@@ -119,46 +120,49 @@ fn unsupported(edge: EdgeId, curve: &EdgeCurve) -> OffsetError {
     }
 }
 
-/// The control net of `curve` restricted to the parameter interval `domain`
-/// (either order), by splitting at its ends. `None` when the restriction
-/// cannot be formed, which the caller reads as "not shown curved" so the
-/// edge keeps the construction path it always had.
-fn trimmed_net(curve: &NurbsCurve, domain: (f64, f64)) -> Option<Vec<Point3>> {
+/// Whether `curve` is shown to bend inside `domain` (either order): some
+/// point of it there lies farther than `tolerance`, plus the rounding of its
+/// coordinates, from the line through its two ends there.
+///
+/// Read on evaluated points, never the control net, so neither control
+/// points the trim leaves unused nor knot insertion's rounding can make a
+/// straight edge look curved. Each knot span the trim crosses (or the trim
+/// itself, inside one span) is read at seven interior points. A bend
+/// between samples, or a domain that cannot be read, is not shown, and the
+/// edge keeps the construction path it always had: the check only refuses
+/// what it can witness.
+fn shown_curved(curve: &NurbsCurve, domain: (f64, f64), tolerance: f64) -> bool {
+    const SAMPLES: u32 = 8;
     let (lo, hi) = (domain.0.min(domain.1), domain.0.max(domain.1));
-    if !(lo.is_finite() && hi.is_finite()) {
-        return None;
+    if !(lo.is_finite() && hi.is_finite()) || hi <= lo {
+        return false;
     }
-    let mut piece = curve.clone();
-    // A split within the knot epsilon of an end is refused as out of range:
-    // that end already bounds the span.
-    match curve_split(&piece, lo) {
-        Ok((_, right)) => piece = right,
-        Err(MathError::ParameterOutOfRange { .. }) => {}
-        Err(_) => return None,
-    }
-    match curve_split(&piece, hi) {
-        Ok((left, _)) => piece = left,
-        Err(MathError::ParameterOutOfRange { .. }) => {}
-        Err(_) => return None,
-    }
-    Some(piece.control_points().to_vec())
-}
-
-/// Whether every control point lies within `tolerance` of the infinite line
-/// through `start` and `end`. A curve lies in its control hull, so it is then
-/// straight to within the tolerance; a spline whose net only nearly lines up
-/// stays curved, which refuses rather than builds.
-fn on_chord(points: &[Point3], start: Point3, end: Point3, tolerance: f64) -> bool {
-    let chord = end - start;
+    let (first, last) = (curve.evaluate(lo), curve.evaluate(hi));
+    let chord = last - first;
     let length = chord.length();
     if !length.is_finite() || length <= tolerance {
         return false;
     }
     let direction = chord * (1.0 / length);
-    points.iter().all(|&point| {
-        let offset = point - start;
-        let across = offset - direction * offset.dot(direction);
-        across.length() <= tolerance
+    let mut breaks = vec![lo];
+    for &knot in curve.knots() {
+        if knot > lo && knot < hi && breaks.last().is_some_and(|&last| knot > last) {
+            breaks.push(knot);
+        }
+    }
+    breaks.push(hi);
+    breaks.windows(2).any(|span| {
+        (1..SAMPLES).any(|i| {
+            let u = span[0] + (span[1] - span[0]) * f64::from(i) / f64::from(SAMPLES);
+            let point = curve.evaluate(u);
+            let offset = point - first;
+            let across = (offset - direction * offset.dot(direction)).length();
+            let magnitude = [point, first, last]
+                .iter()
+                .flat_map(|p| [p.x().abs(), p.y().abs(), p.z().abs()])
+                .fold(0.0_f64, f64::max);
+            across.is_finite() && across > tolerance + 64.0 * f64::EPSILON * magnitude
+        })
     })
 }
 
@@ -168,7 +172,7 @@ mod tests {
 
     use super::*;
     use remus_math::curves::Circle3D;
-    use remus_math::vec::Vec3;
+    use remus_math::vec::{Point3, Vec3};
     use remus_topology::test_utils::make_unit_cube_manifold;
 
     const TOL: f64 = 1e-7;
@@ -211,26 +215,76 @@ mod tests {
         }
     }
 
+    fn p(x: f64, y: f64, z: f64) -> Point3 {
+        Point3::new(x, y, z)
+    }
+
+    fn spline(
+        degree: usize,
+        knots: Vec<f64>,
+        points: Vec<Point3>,
+        weights: Vec<f64>,
+    ) -> NurbsCurve {
+        NurbsCurve::new(degree, knots, points, weights).unwrap()
+    }
+
     #[test]
-    fn a_spline_with_its_net_on_the_chord_is_straight_and_one_off_it_is_not() {
-        let start = Point3::new(1.0, 2.0, 3.0);
-        let end = Point3::new(4.0, 6.0, 3.0);
-        let on = [start, Point3::new(2.5, 4.0, 3.0), end];
-        assert!(on_chord(&on, start, end, TOL));
-        // 1e-6 off the chord: ten tolerances, so curved.
-        let off = [start, Point3::new(2.5, 4.0, 3.0 + 1e-6), end];
-        assert!(!on_chord(&off, start, end, TOL));
-        // A degenerate chord has no line to lie on.
-        assert!(!on_chord(&[start, start], start, start, TOL));
-        // A real spline built from the straight net is accepted end to end.
-        let nurbs = NurbsCurve::new(
-            2,
-            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-            on.to_vec(),
-            vec![1.0, 1.0, 1.0],
-        )
-        .unwrap();
-        assert!(on_chord(nurbs.control_points(), start, end, TOL));
+    fn a_bend_is_shown_only_inside_the_trim() {
+        let net = vec![p(1.0, 2.0, 3.0), p(2.5, 4.0, 3.0), p(4.0, 6.0, 3.0)];
+        let straight = spline(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], net, vec![1.0; 3]);
+        assert!(!shown_curved(&straight, (0.0, 1.0), TOL));
+        assert!(!shown_curved(&straight, (1.0, 0.0), TOL));
+        // 1e-6 off the chord at the middle: ten tolerances, so curved.
+        let net = vec![p(1.0, 2.0, 3.0), p(2.5, 4.0, 3.0 + 2e-6), p(4.0, 6.0, 3.0)];
+        let bowed = spline(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], net, vec![1.0; 3]);
+        assert!(shown_curved(&bowed, (0.0, 1.0), TOL));
+        // A domain that cannot be read shows nothing.
+        assert!(!shown_curved(&bowed, (0.5, 0.5), TOL));
+        assert!(!shown_curved(&bowed, (f64::NAN, 1.0), TOL));
+    }
+
+    /// Re-check findings on #2212, where the restricted control net misread
+    /// the span: each is decided on the curve.
+    #[test]
+    fn the_span_is_read_on_the_curve_not_its_net() {
+        let bend = vec![p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), p(1.0, 1.0, 1.0)];
+        // A trim ending within the knot epsilon of an interior knot.
+        let tiny = f64::from_bits(0x3cc0_0000_0000_0000); // 2^-51
+        let near = spline(1, vec![-1.0, -1.0, -tiny, 0.0, 0.0], bend, vec![1.0; 3]);
+        assert!(!shown_curved(&near, (-1.0, -tiny), TOL));
+        // The same carrier trimmed into the bend is curved.
+        assert!(shown_curved(&near, (-1.0, -tiny * 0.5), TOL));
+        // Subnormal weights that knot insertion would round away.
+        let flat = spline(
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![p(0.0, 0.5, 0.0), p(4.0, 0.5, 0.0)],
+            vec![f64::from_bits(1); 2],
+        );
+        assert!(!shown_curved(&flat, (0.0, 0.25), TOL));
+        // A full-multiplicity interior knot with a right-angle bend in the
+        // trim: shown curved.
+        let kinked = spline(
+            1,
+            vec![0.0, 0.0, 1.0, 1.0, 2.0, 3.0, 3.0],
+            vec![
+                p(0.0, 0.0, 0.0),
+                p(1.0, 0.0, 0.0),
+                p(1.0, 0.0, 0.0),
+                p(1.0, 1.0, 0.0),
+                p(2.0, 1.0, 0.0),
+            ],
+            vec![1.0; 5],
+        );
+        assert!(shown_curved(&kinked, (1.0, 3.0), TOL));
+        // An unclamped carrier whose first point no span of the trim uses.
+        let unclamped = spline(
+            1,
+            vec![-1.0, 0.0, 0.0, 1.0, 2.0],
+            vec![p(0.0, 1.0, 0.0), p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0)],
+            vec![1.0; 3],
+        );
+        assert!(!shown_curved(&unclamped, (0.0, 1.0), TOL));
     }
 
     /// The cube edge from `(0,0,0)` to `(1,0,0)` written as the first span of
