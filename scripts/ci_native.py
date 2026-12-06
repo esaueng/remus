@@ -20,6 +20,19 @@ changes, from `<binary> <test>` to `ci_harness_<n> <binary>::<test>`.
 A test file stays its own binary when it reads its own executable or crate
 name (see `STANDALONE`), and so does every target Cargo does not discover
 from a top-level `tests/*.rs` file.
+
+`run` splits the suite by measured time, not by name hash. A few tests take
+minutes and the rest milliseconds, so a hash split left one partition three
+times longer than another. Every partition lists the archive's tests, deals
+them out longest first to the least-loaded partition (durations from
+`DURATIONS`, refreshed from CI's JUnit output with `durations`), and runs its
+share longest first. Each partition computes the same split from the same
+archive and file, so every test runs exactly once; a stale or missing entry
+only costs balance. Each partition uploads its JUnit report; to refresh the
+file from a CI run:
+
+    gh run download <run-id> -p 'native-junit-*' -D /tmp/junit
+    python3 scripts/ci_native.py durations --junit /tmp/junit/*/junit.xml
 """
 
 from __future__ import annotations
@@ -31,6 +44,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import xml.etree.ElementTree as ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
 HARNESS_PREFIX = "ci_harness_"
@@ -48,6 +62,16 @@ RUST_KEYWORDS = frozenset(
     "match mod move mut pub ref return self static struct super trait true try type unsafe use where while".split()
 )
 PROFILE = ("--cargo-profile", "ci-test", "--locked")
+# Measured seconds of the tests that take at least MIN_RECORDED on CI.
+DURATIONS = ROOT / ".config" / "ci-test-durations.json"
+NEXTEST_CONFIG = ROOT / ".config" / "nextest.toml"
+MIN_RECORDED = 1.0
+# What an unlisted test is assumed to take: the CI median is a few ms.
+DEFAULT_SECONDS = 0.03
+# Tests at least this long get a generated priority, longest first.
+MIN_PRIORITISED = 2.0
+# Linux caps one argument at 128 KiB; keep each filterset well below it.
+FILTER_CHUNK = 200
 
 
 def run(command: list[str], **kwargs):
@@ -161,27 +185,164 @@ def build_args(harnesses: list[Path], standalone: list[str]) -> list[str]:
     return args
 
 
+def duration_key(binary_id: str, name: str) -> str:
+    """Name a test the same way whichever generated harness holds it."""
+    package, _, binary = binary_id.partition("::")
+    if binary.startswith(HARNESS_PREFIX):
+        return f"{package} {name}"
+    return f"{binary_id} {name}"
+
+
+def load_durations(path: Path = DURATIONS) -> dict[str, float]:
+    if not path.exists():
+        return {}
+    durations = json.loads(path.read_text(encoding="utf-8"))
+    if not all(isinstance(value, (int, float)) and value >= 0 for value in durations.values()):
+        raise ValueError(f"{path} must map test names to non-negative seconds")
+    return durations
+
+
+def list_tests(archive: Path) -> list[tuple[str, str]]:
+    """Every (binary id, test name) a default run of the archive would run."""
+    raw = subprocess.check_output(
+        ["cargo", "nextest", "list", "--archive-file", str(archive), "--workspace-remap", str(ROOT),
+         "--message-format", "json"], cwd=ROOT)
+    tests = []
+    for suite in json.loads(raw)["rust-suites"].values():
+        for name, case in suite["testcases"].items():
+            if case["filter-match"]["status"] == "matches":
+                tests.append((suite["binary-id"], name))
+    return sorted(tests)
+
+
+def plan(tests: list[tuple[str, str]], durations: dict[str, float],
+         total: int) -> list[list[tuple[str, str, float]]]:
+    """Deal tests out longest first to the least-loaded partition.
+
+    Deterministic: the same tests and durations give every partition the same
+    plan, and each test lands in exactly one partition.
+    """
+    weighted = sorted(((durations.get(duration_key(binary, name), DEFAULT_SECONDS), binary, name)
+                       for binary, name in tests), key=lambda item: (-item[0], item[1], item[2]))
+    loads = [0.0] * total
+    shares: list[list[tuple[str, str, float]]] = [[] for _ in range(total)]
+    for seconds, binary, name in weighted:
+        lightest = loads.index(min(loads))
+        loads[lightest] += seconds
+        shares[lightest].append((binary, name, seconds))
+    return shares
+
+
+def filtersets(share: list[tuple[str, str, float]]) -> list[str]:
+    """Filtersets whose union selects exactly this share's tests."""
+    by_binary: dict[str, list[str]] = {}
+    for binary, name, _ in share:
+        by_binary.setdefault(binary, []).append(name)
+    sets = []
+    for binary, names in sorted(by_binary.items()):
+        names.sort()
+        for start in range(0, len(names), FILTER_CHUNK):
+            chunk = names[start:start + FILTER_CHUNK]
+            sets.append(f"binary_id(={binary}) & (" + " | ".join(f"test(={name})" for name in chunk) + ")")
+    return sets
+
+
+def nextest_config(share: list[tuple[str, str, float]], base: str, junit: str | None = None) -> str:
+    """The repository config, preceded by priorities that start long tests first.
+
+    Overrides apply in file order, so these win over the repository's
+    hand-set priorities for the tests they name.
+    """
+    slow = sorted(((seconds, binary, name) for binary, name, seconds in share if seconds >= MIN_PRIORITISED),
+                  key=lambda item: (-item[0], item[1], item[2]))
+    blocks = [f"[[profile.default.overrides]]\nfilter = 'binary_id(={binary}) & test(={name})'\n"
+              f"priority = {max(1, 100 - rank)}\n\n" for rank, (_, binary, name) in enumerate(slow)]
+    config = "".join(blocks) + base
+    if junit:
+        config += f"\n[profile.default.junit]\npath = {json.dumps(junit)}\n"
+    return config
+
+
+def junit_cases(path: Path) -> list[tuple[str, str, float]]:
+    """(binary id, test name, seconds) of every test case in a nextest JUnit report."""
+    root = ElementTree.parse(path).getroot()
+    return [(suite.get("name", ""), case.get("name", ""), float(case.get("time", "0")))
+            for suite in root.iter("testsuite") for case in suite.iter("testcase")]
+
+
+def record_durations(junit_files: list[Path]) -> dict[str, float]:
+    """The longest time each test took in these JUnit reports, if at least MIN_RECORDED."""
+    durations: dict[str, float] = {}
+    for path in junit_files:
+        for binary, name, seconds in junit_cases(path):
+            key = duration_key(binary, name)
+            durations[key] = max(durations.get(key, 0.0), seconds)
+    return {key: round(seconds, 1) for key, seconds in sorted(durations.items()) if seconds >= MIN_RECORDED}
+
+
+def verify_ran(share: list[tuple[str, str, float]], junit: Path) -> None:
+    """Fail unless the run reported exactly the tests this partition was dealt."""
+    planned = {(binary, name) for binary, name, _ in share}
+    ran = {(binary, name) for binary, name, _ in junit_cases(junit)}
+    if planned != ran:
+        missing, extra = sorted(planned - ran), sorted(ran - planned)
+        raise ValueError(f"Partition ran {len(ran)} tests, planned {len(planned)}; "
+                         f"not run: {missing[:5]}, unplanned: {extra[:5]}")
+
+
+def run_partition(archive: Path, shard: int, total: int) -> None:
+    shares = plan(list_tests(archive), load_durations(), total)
+    loads = ", ".join(f"{sum(seconds for *_, seconds in share):.0f}s" for share in shares)
+    share = shares[shard - 1]
+    print(f"Partition {shard}/{total}: {len(share)} tests; estimated serial loads {loads}", flush=True)
+    if not share:
+        return
+    temp = Path(os.environ.get("RUNNER_TEMP", ROOT / "target"))
+    temp.mkdir(parents=True, exist_ok=True)
+    config = temp / f"nextest-partition-{shard}.toml"
+    config.write_text(nextest_config(share, NEXTEST_CONFIG.read_text(encoding="utf-8"), junit="junit.xml"),
+                      encoding="utf-8")
+    command = ["cargo", "nextest", "run", "--archive-file", str(archive), "--workspace-remap", str(ROOT),
+               "--config-file", str(config), "--test-threads", os.environ.get("RUST_TEST_THREADS", "num-cpus")]
+    print("+ " + " ".join(command) + f" -E <{len(share)} tests>", flush=True)
+    junit = ROOT / "target" / "nextest" / "default" / "junit.xml"
+    junit.unlink(missing_ok=True)
+    subprocess.run([*command, *(arg for filterset in filtersets(share) for arg in ("-E", filterset))],
+                   cwd=ROOT, check=True)
+    verify_ran(share, junit)
+    print(f"Partition {shard}/{total} ran each of its {len(share)} tests once.", flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=("archive", "run"))
-    parser.add_argument("--archive", required=True, type=Path)
+    parser.add_argument("command", choices=("archive", "run", "durations"))
+    parser.add_argument("--archive", type=Path)
     parser.add_argument("--shard", type=int, default=1)
     parser.add_argument("--total", type=int, default=1)
+    parser.add_argument("--junit", type=Path, nargs="+", default=[],
+                        help="durations: CI JUnit reports (every partition of one run)")
     args = parser.parse_args()
+    if args.command == "durations":
+        if not args.junit:
+            raise ValueError("durations needs --junit reports")
+        durations = record_durations(args.junit)
+        DURATIONS.write_text(json.dumps(durations, indent=0, sort_keys=True) + "\n", encoding="utf-8")
+        print(f"Recorded {len(durations)} tests of at least {MIN_RECORDED}s in {DURATIONS.relative_to(ROOT)}")
+        return
+    if args.archive is None:
+        raise ValueError(f"{args.command} needs --archive")
     if args.command == "archive":
         remove_harnesses()
         harnesses, standalone = write_harnesses(workspace_packages())
         verify_discovered(harnesses, workspace_packages())
         print(f"Merged integration tests into {len(harnesses)} harness binaries; "
               f"{len(standalone)} target name(s) stay standalone: {', '.join(standalone)}", flush=True)
-        run(["cargo", "nextest", "archive", *build_args(harnesses, standalone),
+        run(["cargo", "nextest", "archive", *build_args(harnesses, standalone), "--timings",
              "--archive-file", str(args.archive)])
     else:
         if not 1 <= args.shard <= args.total:
             raise ValueError("Invalid native partition")
-        run(["cargo", "nextest", "run", "--archive-file", str(args.archive), "--workspace-remap", str(ROOT),
-             "--partition", f"hash:{args.shard}/{args.total}",
-             "--test-threads", os.environ.get("RUST_TEST_THREADS", "num-cpus")])
+        run_partition(args.archive, args.shard, args.total)
 
 
 if __name__ == "__main__":

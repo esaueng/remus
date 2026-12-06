@@ -66,6 +66,10 @@ pub struct PackageSpec {
     size: SizeBudget,
     /// Extra cargo arguments passed after `--`.
     cargo_args: &'static [&'static str],
+    /// Build in this subdirectory of the target directory instead of the
+    /// target directory itself, so this package's Cargo build does not wait
+    /// for another package's on the build-directory lock.
+    target_subdir: Option<&'static str>,
 }
 
 impl PackageSpec {
@@ -99,6 +103,7 @@ pub const KERNEL: PackageSpec = PackageSpec {
         limits: SizeLimits::KernelPolicy,
     },
     cargo_args: &["--no-default-features"],
+    target_subdir: None,
 };
 
 /// The pre-split single-module kernel with translators bundled in. An escape
@@ -123,6 +128,10 @@ pub const TRANSLATORS: PackageSpec = PackageSpec {
         },
     },
     cargo_args: &[],
+    // Its crates are compiled with other features than the kernel's (the
+    // translators, no fused-arithmetic import), so the two builds share no
+    // workspace artifacts; apart, they compile at the same time.
+    target_subdir: Some("wasm-io"),
 };
 
 /// The packages one build produces, kernel first.
@@ -232,6 +241,11 @@ pub fn build_both_targets(spec: &PackageSpec, simd: bool) -> Result<()> {
     }
     // Cargo's encoded form also preserves paths containing spaces.
     let rustflags = rustflags.join("\x1f");
+    let target_dir = spec.target_subdir.map(|subdir| {
+        std::env::var_os("CARGO_TARGET_DIR")
+            .map_or_else(|| root.join("target"), |dir| root.join(dir))
+            .join(subdir)
+    });
 
     println!("\nBuilding {} WASM (bundler target)...", spec.name);
     let mut bundler = Command::new("wasm-pack");
@@ -241,6 +255,9 @@ pub fn build_both_targets(spec: &PackageSpec, simd: bool) -> Result<()> {
         .current_dir(&wasm_crate)
         .env_remove("RUSTFLAGS")
         .env("CARGO_ENCODED_RUSTFLAGS", &rustflags);
+    if let Some(dir) = &target_dir {
+        bundler.env("CARGO_TARGET_DIR", dir);
+    }
     if !spec.cargo_args.is_empty() {
         bundler.arg("--").args(spec.cargo_args);
     }
@@ -255,6 +272,9 @@ pub fn build_both_targets(spec: &PackageSpec, simd: bool) -> Result<()> {
         .current_dir(&wasm_crate)
         .env_remove("RUSTFLAGS")
         .env("CARGO_ENCODED_RUSTFLAGS", &rustflags);
+    if let Some(dir) = &target_dir {
+        node.env("CARGO_TARGET_DIR", dir);
+    }
     if !spec.cargo_args.is_empty() {
         node.arg("--").args(spec.cargo_args);
     }

@@ -122,9 +122,18 @@ CI always runs the complete native suite. The Test job runs
 package's integration test files as modules, so a few dozen test binaries
 are linked instead of several hundred. Test also runs the doc tests. The
 six Native tests jobs each run one partition of that archive with
-`ci_native.py run --shard <i> --total 6`. A test that runs for minutes sets
-the length of its partition unless it starts first: give it a priority
-override in `.config/nextest.toml`.
+`ci_native.py run --shard <i> --total 6`. The split is by measured time, not
+by name: each partition deals the archive's tests out longest first to the
+least-loaded partition, using `.config/ci-test-durations.json` (tests of a
+second or more on CI), and starts its share longest first. A partition fails
+unless its JUnit report names exactly the tests it was dealt. A new slow test
+only costs balance until the file is refreshed from a CI run's
+`native-junit-*` artifacts:
+
+    gh run download <run-id> -p 'native-junit-*' -D /tmp/junit
+    python3 scripts/ci_native.py durations --junit /tmp/junit/*/junit.xml
+
+The Test job also uploads Cargo's `--timings` report (`native-build-timings`).
 
 Consequence for reading CI logs: a test from `crates/operations/tests/<foo>.rs`
 is reported as `remus-operations::ci_harness_<n> foo::test_name`, not
