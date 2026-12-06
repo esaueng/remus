@@ -18,6 +18,13 @@ const GRID_THRESHOLD: usize = 48;
 /// full-scan fallback takes over with the identical outcome.
 const RING_CAP: i64 = 32;
 
+#[cfg(test)]
+thread_local! {
+    /// Ring-building work of `nearest_unused_ring` on this thread (cube
+    /// cells visited), for the work-cap regression test.
+    static RING_CELLS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether a `log::warn!` record would reach the logger: the same level
 /// pre-check the macro itself performs. Deliberately not `log_enabled!`,
 /// which also consults `Log::enabled` and could drop a warning that the
@@ -561,8 +568,22 @@ fn nearest_unused_ring(
     // Tier one already ruled out a within-threshold minimum, so the rings
     // start from a clean slate.
     let w = grid.width;
+    // Work cap: building ring `r` visits the `(2r + 1)³` cube around the home
+    // cell, while the full scan measures each member once. Once the rings
+    // would cost more than a few scans, the scan answers instead, with the
+    // identical outcome (as at `RING_CAP`): a far jump inside a small
+    // component never sweeps thousands of empty cells.
+    let budget = comp.len().saturating_mul(4);
+    let mut spent = 0usize;
     let mut ring: i64 = 0;
     loop {
+        let side = usize::try_from(2 * ring + 1).unwrap_or(usize::MAX);
+        spent = spent.saturating_add(side.saturating_mul(side).saturating_mul(side));
+        if spent > budget {
+            return nearest_unused_scan(points, comp, current, used_epoch, used);
+        }
+        #[cfg(test)]
+        RING_CELLS_VISITED.with(|c| c.set(c.get() + side * side * side));
         for key in ChainGrid::ring_cells(home, ring) {
             let Some(members) = grid.members_of(key) else {
                 continue;

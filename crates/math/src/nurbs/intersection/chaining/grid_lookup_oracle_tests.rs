@@ -227,7 +227,14 @@ fn grid_chains_match_the_scan_path_from_the_threshold_up() {
         unit
     };
     let mut cases = 0;
-    for n in [GRID_THRESHOLD, GRID_THRESHOLD + 1, 64, 100, 177, 255] {
+    for n in [48, 49, 64, 100, 177, 255] {
+        // These sizes took the scan path before the threshold moved: each
+        // must now take the grid path, or the comparison is the scan against
+        // itself.
+        assert!(
+            n >= GRID_THRESHOLD,
+            "{n} points no longer reach the grid path"
+        );
         for scale in [1e-3, 1.0, 1e4] {
             for family in 0..4 {
                 let points: Vec<_> = (0..n)
@@ -273,4 +280,35 @@ fn grid_chains_match_the_scan_path_from_the_threshold_up() {
         }
     }
     assert!(cases >= 200, "{cases}");
+}
+
+/// A 48-point branched chain whose walk ends with one jump 34 cells away
+/// (review of #2192): the rings stop at a few scans' work and the scan
+/// answers, instead of sweeping the whole `RING_CAP` cube (274,625 cells).
+#[test]
+fn a_far_jump_in_a_small_component_hands_over_to_the_scan() {
+    let mut points = vec![sample(0.0, 1.6, 0.0, 0), sample(0.0, 0.0, 0.0, 1)];
+    for k in 1..=45 {
+        points.push(sample(1.5 * f64::from(k), 0.0, 0.0, k + 1));
+    }
+    points.push(sample(-1.75, 0.0, 0.0, 47));
+    assert_eq!(points.len(), 48);
+    assert!(points.len() >= GRID_THRESHOLD);
+    RING_CELLS_VISITED.with(|c| c.set(0));
+    let chains = chain_intersection_points(&points, 1.9);
+    let visited = RING_CELLS_VISITED.with(std::cell::Cell::get);
+    let fingerprints = |chains: Vec<Vec<IntersectionPoint>>| {
+        chains
+            .iter()
+            .map(|c| c.iter().map(bits).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        fingerprints(chains),
+        fingerprints(scan_chains(&points, 1.9))
+    );
+    assert!(
+        visited <= 4 * 48 * points.len(),
+        "ring cells visited: {visited}"
+    );
 }
