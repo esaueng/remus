@@ -112,12 +112,18 @@ jobs:
           MERGE_BASE: ${{ github.event.merge_group.base_sha }}
         run: python3 scripts/ci_secrets_scan.py
   test:
-    # Builds the complete native suite once; the partitions below run it.
-    name: Test
+    # Builds the native suite in three groups (scripts/ci_native.py GROUPS),
+    # each on its own runner: the build is CPU-bound on four cores. Together
+    # the archives hold the complete suite; the partitions below run them.
+    name: Test (${{ matrix.group }})
     needs: changes
     if: needs.changes.outputs.heavy == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [operations, kernel, rest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -125,8 +131,9 @@ jobs:
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           prefix-key: v1-native-workspace
-          # Complexity Guards restores this cache: same profile, same dependencies.
-          shared-key: ci-test
+          # Complexity Guards restores the operations cache: same profile,
+          # same dependencies.
+          shared-key: ci-test-${{ matrix.group }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
         with:
@@ -135,10 +142,12 @@ jobs:
       - name: Record compiled fixture workspace and source
         run: python3 scripts/check-native-test-workspace.py --record "$RUNNER_TEMP/native-test-workspace.json"
       - name: Build the native test archive
-        run: python3 scripts/ci_native.py archive --archive "$RUNNER_TEMP/native-tests.tar.zst"
+        env:
+          GROUP: ${{ matrix.group }}
+        run: python3 scripts/ci_native.py archive --group "$GROUP" --archive "$RUNNER_TEMP/native-tests.tar.zst"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-tests
+          name: native-tests-${{ matrix.group }}
           compression-level: 0
           path: |
             ${{ runner.temp }}/native-tests.tar.zst
@@ -149,14 +158,17 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
-          name: native-build-timings
+          name: native-build-timings-${{ matrix.group }}
           path: target/cargo-timings/cargo-timing.html
           if-no-files-found: warn
           retention-days: 14
-      # nextest doesn't run doc tests, so run them separately
-      - run: cargo test --workspace --profile ci-test --doc
+      # nextest doesn't run doc tests, so run them separately. The rest group
+      # has compiled every workspace library.
+      - if: matrix.group == 'rest'
+        run: cargo test --workspace --profile ci-test --doc
   test-shards:
-    name: Native tests (${{ matrix.shard }}/6)
+    # Partitions per group follow its share of the suite's test time.
+    name: Native tests (${{ matrix.group }} ${{ matrix.shard }}/${{ matrix.total }})
     needs: [changes, test]
     if: needs.changes.outputs.heavy == 'true'
     runs-on: ubuntu-24.04
@@ -164,7 +176,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        include:
+          - {group: operations, shard: 1, total: 6}
+          - {group: operations, shard: 2, total: 6}
+          - {group: operations, shard: 3, total: 6}
+          - {group: operations, shard: 4, total: 6}
+          - {group: operations, shard: 5, total: 6}
+          - {group: operations, shard: 6, total: 6}
+          - {group: kernel, shard: 1, total: 1}
+          - {group: rest, shard: 1, total: 2}
+          - {group: rest, shard: 2, total: 2}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -174,19 +195,20 @@ jobs:
           tool: nextest@0.9.150
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: native-tests
+          name: native-tests-${{ matrix.group }}
           path: ${{ runner.temp }}
       - name: Verify the compiled fixture workspace and source
         run: python3 scripts/check-native-test-workspace.py "$RUNNER_TEMP/native-test-workspace.json"
       - name: Run this partition of the native suite
         env:
           SHARD: ${{ matrix.shard }}
-        run: python3 scripts/ci_native.py run --archive "$RUNNER_TEMP/native-tests.tar.zst" --shard "$SHARD" --total 6
+          TOTAL: ${{ matrix.total }}
+        run: python3 scripts/ci_native.py run --archive "$RUNNER_TEMP/native-tests.tar.zst" --shard "$SHARD" --total "$TOTAL"
       # Per-test times: `ci_native.py durations` refreshes the split from them.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
-          name: native-junit-${{ matrix.shard }}
+          name: native-junit-${{ matrix.group }}-${{ matrix.shard }}
           path: target/nextest/default/junit.xml
           if-no-files-found: warn
           retention-days: 14
@@ -226,11 +248,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The Test job saves this cache; see its rust-cache step.
+      # The Test (operations) job saves this cache; see its rust-cache step.
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           prefix-key: v1-native-workspace
-          shared-key: ci-test
+          shared-key: ci-test-operations
           save-if: false
       - uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
         with:

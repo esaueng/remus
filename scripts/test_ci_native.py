@@ -144,6 +144,25 @@ class NativeBuildTests(unittest.TestCase):
             self.assertEqual(args[:6], ["--cargo-profile", "ci-test", "--locked", "--workspace", "--lib", "--bins"])
             self.assertEqual(args[6:], ["--test", "ci_harness_1", "--test", "ci_harness_2",
                                         "--test", "ci_harness_3", "--test", "cli"])
+            grouped = NATIVE.build_args(harnesses, standalone, ["remus-a", "remus-b"])
+            self.assertEqual(grouped[:7], ["--cargo-profile", "ci-test", "--locked",
+                                           "-p", "remus-a", "-p", "remus-b"])
+            self.assertEqual(grouped[7:], args[4:])
+
+    def test_build_groups_partition_the_workspace(self):
+        packages = NATIVE.workspace_packages()
+        grouped = [package["name"] for group in NATIVE.GROUPS for package in NATIVE.group_packages(packages, group)]
+        self.assertEqual(sorted(grouped), sorted(package["name"] for package in packages))
+        self.assertEqual(NATIVE.group_packages(packages, "all"), packages)
+        with self.assertRaisesRegex(ValueError, "unknown packages: remus-algo"):
+            NATIVE.group_packages([{"name": "remus-math"}], "kernel")
+        # The kernel group never compiles remus-operations, so it builds in
+        # parallel with it instead of after it.
+        kernel = {package["name"] for package in NATIVE.group_packages(packages, "kernel")}
+        for package in packages:
+            if package["name"] in kernel:
+                needs = {dependency["name"] for dependency in package["dependencies"]}
+                self.assertEqual(needs & {"remus-operations", "remus-io", "remus"}, set(), package["name"])
 
     def test_a_harness_cargo_does_not_discover_fails_the_build(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -171,13 +190,23 @@ class NativeBuildTests(unittest.TestCase):
     def test_generated_harnesses_are_never_committed(self):
         self.assertIn("**/tests/ci_harness_*.rs", (ROOT / ".gitignore").read_text(encoding="utf-8"))
 
-    def test_workflow_builds_once_and_runs_every_partition(self):
-        shards = re.search(r"shard: \[([0-9, ]+)\]", CHECKS)[1].split(", ")
-        total = len(shards)
-        self.assertEqual(shards, [str(n) for n in range(1, total + 1)])
-        self.assertIn(f'ci_native.py run --archive "$RUNNER_TEMP/native-tests.tar.zst" --shard "$SHARD" --total {total}', CHECKS)
-        self.assertIn(f"name: Native tests (${{{{ matrix.shard }}}}/{total})", CHECKS)
+    def test_workflow_builds_every_group_and_runs_every_partition(self):
+        groups = re.search(r"group: \[([a-z, ]+)\]", CHECKS)[1].split(", ")
+        self.assertEqual(groups, list(NATIVE.GROUPS))
+        self.assertIn('ci_native.py archive --group "$GROUP" --archive "$RUNNER_TEMP/native-tests.tar.zst"', CHECKS)
         self.assertEqual(CHECKS.count("ci_native.py archive"), 1)
+        partitions = re.findall(r"- \{group: ([a-z]+), shard: ([0-9]+), total: ([0-9]+)\}", CHECKS)
+        for group in groups:
+            totals = {int(total) for name, _, total in partitions if name == group}
+            self.assertEqual(len(totals), 1, group)
+            total = totals.pop()
+            self.assertEqual(sorted(int(shard) for name, shard, _ in partitions if name == group),
+                             list(range(1, total + 1)), group)
+        self.assertEqual({name for name, _, _ in partitions}, set(groups))
+        self.assertIn('ci_native.py run --archive "$RUNNER_TEMP/native-tests.tar.zst" --shard "$SHARD" --total "$TOTAL"',
+                      CHECKS)
+        self.assertIn("name: native-tests-${{ matrix.group }}", CHECKS)
+        self.assertIn("name: Native tests (${{ matrix.group }} ${{ matrix.shard }}/${{ matrix.total }})", CHECKS)
         self.assertIn("cargo test --workspace --profile ci-test --doc", CHECKS)
         # `cargo test` links examples by default; the merged build does not.
         self.assertIn("cargo build --workspace --examples --locked", CHECKS)

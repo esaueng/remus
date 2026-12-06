@@ -18,8 +18,8 @@ Outside the fan-in: the `wasm-size` comment job and `public-commit-metadata` in 
 |-----|--------------|---------------|--------------|
 | `changes` | Classify Changes | yes (must succeed) | `scripts/classify-ci-changes.py`: selects the tiers |
 | `repo-policy` | Repository Policy | yes (must succeed) | `python3 scripts/ci_preflight.py` (its `CHECKS` catalog): Apache lineage, `cargo fmt --all -- --check`, layer boundaries, det-hash and wildcard-arm ratchets, documentation paths and module map, product naming, publish/gauntlet workflow contracts, CI classifier, gate and native-runner tests, privacy regressions, `cargo machete`, `taplo fmt --check`; then `scripts/ci_secrets_scan.py`: `gitleaks` over the commits the run adds (`daily-validation.yml` scans the whole history) |
-| `test` | Test | yes (heavy) | `scripts/ci_native.py archive`: builds the complete native suite into one archive; doc tests |
-| `test-shards` | Native tests (i/6) | yes (heavy) | `scripts/ci_native.py run --shard i --total 6`: one partition of that archive each |
+| `test` | Test (group) | yes (heavy) | `scripts/ci_native.py archive --group <operations\|kernel\|rest>`: builds one package group's tests into an archive, the three groups on separate runners; doc tests in `rest` |
+| `test-shards` | Native tests (group i/n) | yes (heavy) | `scripts/ci_native.py run --shard i --total n`: one time-balanced partition of its group's archive each (operations 6, kernel 1, rest 2) |
 | `clippy` | Clippy | yes (heavy) | `cargo clippy --all-targets --all-features -- -D warnings`; links the examples; `cargo check --manifest-path fuzz/Cargo.toml --bins` |
 | `complexity-guards` | Complexity Guards | yes (heavy) | `perf-counters` `scaling_` tests in remus-operations |
 | `approx-census` | Approximation Census | yes (heavy) | `scripts/check-approx-census.py` |

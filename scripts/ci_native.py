@@ -21,6 +21,12 @@ A test file stays its own binary when it reads its own executable or crate
 name (see `STANDALONE`), and so does every target Cargo does not discover
 from a top-level `tests/*.rs` file.
 
+The build is CPU-bound on CI's four-core runners, so `archive --group` builds
+one of `GROUPS` on its own runner: `remus-operations` alone (its unit tests
+and its integration tests are most of the work), the kernel crates below it
+(which never compile it), and every other package. The groups partition the
+workspace, so the archives together hold the complete suite.
+
 `run` splits the suite by measured time, not by name hash. A few tests take
 minutes and the rest milliseconds, so a hash split left one partition three
 times longer than another. Every partition lists the archive's tests, deals
@@ -72,6 +78,14 @@ DEFAULT_SECONDS = 0.03
 MIN_PRIORITISED = 2.0
 # Linux caps one argument at 128 KiB; keep each filterset well below it.
 FILTER_CHUNK = 200
+# Packages built and archived together on one runner. `rest` is every
+# workspace package not named here, so the groups always cover the workspace.
+GROUPS = {
+    "operations": ("remus-operations",),
+    "kernel": ("remus-math", "remus-topology", "remus-geometry", "remus-algo", "remus-blend",
+               "remus-heal", "remus-check", "remus-sketch"),
+    "rest": None,
+}
 
 
 def run(command: list[str], **kwargs):
@@ -177,9 +191,23 @@ def verify_discovered(harnesses: list[Path], packages: list[dict]) -> None:
         raise ValueError("Cargo does not build these generated harnesses: " + ", ".join(missing))
 
 
-def build_args(harnesses: list[Path], standalone: list[str]) -> list[str]:
+def group_packages(packages: list[dict], group: str) -> list[dict]:
+    """The workspace packages one build group compiles; `all` is the workspace."""
+    if group == "all":
+        return packages
+    names = {package["name"] for package in packages}
+    named = {name for members in GROUPS.values() if members for name in members}
+    if not named <= names:
+        raise ValueError(f"Build groups name unknown packages: {', '.join(sorted(named - names))}")
+    members = GROUPS[group]
+    return [package for package in packages
+            if (package["name"] in members if members else package["name"] not in named)]
+
+
+def build_args(harnesses: list[Path], standalone: list[str], packages: list[str] | None = None) -> list[str]:
     # Examples are linked by the Clippy job, off the path the partitions wait on.
-    args = [*PROFILE, "--workspace", "--lib", "--bins"]
+    selection = ["--workspace"] if packages is None else [arg for name in packages for arg in ("-p", name)]
+    args = [*PROFILE, *selection, "--lib", "--bins"]
     for name in [*sorted({path.stem for path in harnesses}), *standalone]:
         args += ["--test", name]
     return args
@@ -317,6 +345,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("command", choices=("archive", "run", "durations"))
     parser.add_argument("--archive", type=Path)
+    parser.add_argument("--group", choices=("all", *GROUPS), default="all",
+                        help="archive: build only this group's packages")
     parser.add_argument("--shard", type=int, default=1)
     parser.add_argument("--total", type=int, default=1)
     parser.add_argument("--junit", type=Path, nargs="+", default=[],
@@ -333,11 +363,14 @@ def main() -> None:
         raise ValueError(f"{args.command} needs --archive")
     if args.command == "archive":
         remove_harnesses()
-        harnesses, standalone = write_harnesses(workspace_packages())
-        verify_discovered(harnesses, workspace_packages())
-        print(f"Merged integration tests into {len(harnesses)} harness binaries; "
-              f"{len(standalone)} target name(s) stay standalone: {', '.join(standalone)}", flush=True)
-        run(["cargo", "nextest", "archive", *build_args(harnesses, standalone), "--timings",
+        packages = group_packages(workspace_packages(), args.group)
+        harnesses, standalone = write_harnesses(packages)
+        verify_discovered(harnesses, group_packages(workspace_packages(), args.group))
+        print(f"Group {args.group}: {len(packages)} package(s); merged integration tests into "
+              f"{len(harnesses)} harness binaries; {len(standalone)} target name(s) stay standalone: "
+              f"{', '.join(standalone)}", flush=True)
+        names = None if args.group == "all" else [package["name"] for package in packages]
+        run(["cargo", "nextest", "archive", *build_args(harnesses, standalone, names), "--timings",
              "--archive-file", str(args.archive)])
     else:
         if not 1 <= args.shard <= args.total:
