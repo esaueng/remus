@@ -283,12 +283,12 @@ fn attaches_within(
     })
 }
 
-/// Split one boundary piece at the nodes lying strictly inside it.
+/// Split a chart piece at the nodes lying strictly inside it.
 ///
 /// A node lies on the piece within `weld`, not `merge`: a node computed on
 /// a marched hole edge (where that edge crosses the seam line) sits up to
 /// the marcher's ~1e-6 off the exact seam ruling it must split.
-fn split_at_nodes(
+pub(super) fn split_at_nodes(
     carrier: &ChartCarrier,
     piece: &Piece,
     nodes: &mut Vec<Node>,

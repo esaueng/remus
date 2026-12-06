@@ -65,10 +65,11 @@ fn build_packages(simd: bool, kernel_io: bool, defer_package_tests: bool) -> any
 
 /// Build, merge, and validate each package on its own thread.
 ///
-/// Cargo's build-directory lock still compiles the crates one after the
-/// other; what overlaps is each package's `wasm-opt` pass, most of the build.
-/// The packages write to separate directories, and wasm-pack takes a file
-/// lock around its tool cache, so the output does not depend on the timing.
+/// The translator package builds in its own target directory, so the two
+/// Cargo builds overlap instead of queueing on the build-directory lock, and
+/// so do the `wasm-opt` passes. The packages write to separate directories,
+/// and wasm-pack takes a file lock around its tool cache, so the output does
+/// not depend on the timing.
 fn build_in_parallel(specs: &[wasm::PackageSpec], simd: bool) -> anyhow::Result<()> {
     std::thread::scope(|scope| {
         let builds: Vec<_> = specs
