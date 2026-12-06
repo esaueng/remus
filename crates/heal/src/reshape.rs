@@ -1220,6 +1220,42 @@ mod tests {
     }
 
     #[test]
+    fn automatic_small_face_heal_keeps_a_shell_of_only_small_faces() {
+        let mut topo = Topology::new();
+        let outer_face =
+            remus_topology::builder::make_rectangle_face(&mut topo, 2.0, 1.0, 1e-7).unwrap();
+        let tiny_face =
+            remus_topology::builder::make_rectangle_face(&mut topo, 1e-8, 1e-8, 1e-7).unwrap();
+        let outer = add_shell(&mut topo, vec![outer_face]);
+        let cavity = add_shell(&mut topo, vec![tiny_face]);
+        let solid = add_solid(&mut topo, outer, vec![cavity]);
+        assert!(
+            crate::analysis::face::analyze_face(
+                &topo,
+                tiny_face,
+                &remus_math::tolerance::Tolerance::default()
+            )
+            .unwrap()
+            .is_small
+        );
+
+        // Default (Auto) healing declines the removal instead of failing.
+        let (_, report) =
+            crate::fix::fix_shape(&mut topo, solid, &crate::fix::FixConfig::default()).unwrap();
+
+        assert_eq!(topo.shell(cavity).unwrap().faces(), &[tiny_face]);
+        assert_eq!(topo.shell(outer).unwrap().faces(), &[outer_face]);
+        let tiny_wire = topo.face(tiny_face).unwrap().outer_wire();
+        assert_eq!(topo.wire(tiny_wire).unwrap().edges().len(), 4);
+        assert!(
+            report
+                .actions
+                .iter()
+                .all(|action| action.kind != crate::fix::RepairActionKind::SmallFaceRemoved)
+        );
+    }
+
+    #[test]
     fn shape_fix_reports_when_the_requested_removal_would_empty_a_shell() {
         let mut topo = Topology::new();
         let face = remus_topology::builder::make_rectangle_face(&mut topo, 2.0, 1.0, 1e-7).unwrap();
