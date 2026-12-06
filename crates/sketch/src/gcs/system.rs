@@ -2065,37 +2065,42 @@ impl GcsSystem {
     /// Visible within the crate for the PERF-S06 oracle tests, which roll back through
     /// the same path production uses (the independence under test is the
     /// fresh residual/Jacobian evaluation, not the param write).
-    pub fn write_params(&mut self, params: &[f64]) {
-        for (i, pr) in self.param_map.iter().enumerate() {
+    pub(crate) fn write_params(&mut self, params: &[f64]) {
+        assert_eq!(
+            params.len(),
+            self.param_map.len(),
+            "GCS parameter length mismatch"
+        );
+        for (pr, &value) in self.param_map.iter().zip(params) {
             match pr {
                 ParamRef::PointX(id) => {
                     if let Some(p) = self.points.get_mut(*id) {
-                        p.x = params[i];
+                        p.x = value;
                     }
                 }
                 ParamRef::PointY(id) => {
                     if let Some(p) = self.points.get_mut(*id) {
-                        p.y = params[i];
+                        p.y = value;
                     }
                 }
                 ParamRef::CircleRadius(id) => {
                     if let Some(c) = self.circles.get_mut(*id) {
-                        c.radius = params[i];
+                        c.radius = value;
                     }
                 }
                 ParamRef::EllipseA(id) => {
                     if let Some(e) = self.ellipses.get_mut(*id) {
-                        e.a = params[i];
+                        e.a = value;
                     }
                 }
                 ParamRef::EllipseB(id) => {
                     if let Some(e) = self.ellipses.get_mut(*id) {
-                        e.b = params[i];
+                        e.b = value;
                     }
                 }
                 ParamRef::EllipsePhi(id) => {
                     if let Some(e) = self.ellipses.get_mut(*id) {
-                        e.angle = params[i];
+                        e.angle = value;
                     }
                 }
             }
