@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796486480255,
+  "lastUpdate": 1796573018081,
   "repoUrl": "https://github.com/esaueng/remus",
   "entries": {
     "Boolean perf": [
@@ -150665,6 +150665,304 @@ window.BENCHMARK_DATA = {
             "name": "blend_walker/plane_pair_steps",
             "value": 58354,
             "range": "± 225",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Peter",
+            "username": "petertoday",
+            "email": "171875562+petertoday@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "093c0a554e8e08aadfc4b7474efdf096ef4ed0c0",
+          "message": "fix(algo): node overlapping section rings on cylinder walls (#2187)\n\n## Fix\n\nThe R5.001 coaxial cutter in the OpenZCAD fixture clears the R5 boss and\nshould leave a half-disc notch in the 20 × 20 × 8 block. The exact cut\non main refuses with `ExactOnlyUnattainable`.\n\nThe cutter wall's original split reports discarded loops and a sub-face\nwire that fails to close when lifted. The chart rescue was handed a full\ncircular section at each cap plane as well as quarter arcs covering the\nsame circle inside the block. Its certificate could not separate\noverlapping spans, and #2151's incomplete-partition guard rejected the\ncut.\n\nThe cylinder chart now splits unkeyed full section rings at existing\nnodes, including the ends of rulings. It retains an existing unkeyed arc\nwhere the two nodes, the circular carrier and the arc span agree. The\nregular certificate still checks the entire resulting graph. In the\nrepro it certifies 41 spans and partitions the wall into five regions.\nThe #2151 refusal remains in place for incomplete partitions.\n\n## Issue #2158 replay\n\nNative `ci-test` builds from `8e68ca19` (before #2151), `76ed21d32`\n(issue report) and `2b82860fd` (main). Each grouped row covers every\nlisted rung.\n\n| Seed and rungs | Before #2151 | Issue snapshot | Main |\n| --- | --- | --- | --- |\n| 238/0 | Limit | Gap at the prior move | Limit. The prior move builds\nagain, then the twin proves `boss_detached`. |\n| 238/1–5 | Pass | Gap at the prior move | All pass against built twins.\n|\n| 280/5 | Pass | Support-surface gap | Pass against the built twin. |\n| 745/0–5 | Pass | Gap at the prior move | All pass against built twins.\n|\n| 773/5 | Pass | Support-surface gap | Pass against the built twin. |\n| 48/0–5 | Skipped at the R1 fillet | Skipped at the 0.5 chamfer | The\nchamfer builds again. The following R1 fillet still refuses during\nconstruction with a trimming failure, as it did before #2151. |\n| 283/0–5 | Gap | Skipped at the 1 mm chamfer | Both construction blends\nand all six twins build again. Direct boss resizing still refuses with\n`wall_boundary_curve` because of the partial wall's boundary curves, as\nit did before #2151. |\n| OpenZCAD R5.001 cutter | Built before the regression, as reported in\nthe issue | Exact-only refusal | Exact-only refusal reproduced on the\nnative API and package v2026.1.196. This PR restores the exact cut. |\n\nThe 13 reported pass IDs and the chamfer constructions were restored by\n#2173. The local historical replay also found a separate trim-branch gap\non 280/4, which passes on main.\n\n## Verification\n\nThe new regression fails on main with `ExactOnlyUnattainable`. After the\nfix it checks eight faces including the R5.001 analytic notch wall,\nstrict validation, a watertight mesh, six material probes, and the\nclosed-form volume of 2885.715058 mm³.\n\n| Verdict | Main | Patch |\n| --- | ---: | ---: |\n| Pass | 3,537 | 3,537 |\n| Gap | 581 | 581 |\n| Limit | 398 | 398 |\n| Inconclusive | 398 | 398 |\n| Skipped | 1,086 | 1,086 |\n| Mislabelled limit | 0 | 0 |\n| Wrong | 0 | 0 |\n\nBoth `0..1000` runs completed 6,000 cases with zero timeouts or crashes\nand passed the baseline gate. The pass IDs, verdicts and refusal classes\nagree case for case. The baseline regenerated from the patch is\nbyte-identical to the committed file.\n\n- 20 targeted integration tests passed, including the oversize cutter,\n#2151 blind-bore guard, #2173 slab-fuse controls, sharp and rounded rim\ncuts, and thin-lens cylinder controls. One pre-existing thin-lens case\nremains ignored.\n- All 17 periodic chart unit tests passed. Targeted Clippy with warnings\ndenied, workspace formatting, crate boundaries, documentation paths, and\nthe WASM version guard passed.\n\n## Review\n\n- **Reviewer:** Claude Opus 5.5, medium effort (fallback, since GPT-6.2\nSol wrote the change). One round.\n- **Blocking findings:** none. #2151's guard is unchanged; the change\nonly lets the cylinder-wall chart rescue succeed. Unresolvable overlaps,\nkeyed arcs and split failures still refuse.\n- **Reviewer sweep** (fused block + R5 boss, coaxial cutter, PR vs\n`main`): R5.001, R5.01 and R5.0001 now build exact (8 faces, valid,\nwatertight, volume to ~1e-16), also at scale 1e3 and offsets of 1e3;\nR5.1 and R6 unchanged; cutters within ~1e-5 of the boss radius (R5.00001\ndown to R5) and the R5.001 case at scale 1e-3 still refuse. At a (1e6,\n−1e6, 1e6) offset the cut builds with correct probes and a watertight\nmesh, and its volume reads 0.0137 high; a plain block cut that does not\nuse this code reads the same, so that error is in `solid_volume` far\nfrom the origin and already on `main`.\n- **Declined (non-blocking):** unit tests for `split_overlapping_rings`.\nThe reviewer could construct no unsafe input that is accepted; the\nend-to-end regression and the existing certificate cover it. Worth\nadding when this function next changes.\n- **Scope note (from review):** cutters within about 1e-5 of the boss\nradius and the 1e-3 scale still refuse, by design; this PR does not make\nevery near-coincident cutter build.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+          "timestamp": "2026-12-06T15:46:00Z",
+          "url": "https://github.com/esaueng/remus/commit/093c0a554e8e08aadfc4b7474efdf096ef4ed0c0"
+        },
+        "date": 1796573013110,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "boolean/cut_box_box",
+            "value": 1190803,
+            "range": "± 29236",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/fuse_box_box",
+            "value": 1276373,
+            "range": "± 3068",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/intersect_box_box",
+            "value": 30400,
+            "range": "± 1708",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/torus_notch_cut",
+            "value": 8979097,
+            "range": "± 29036",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/torus_notch_fuse",
+            "value": 8953599,
+            "range": "± 19474",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/torus_notch_intersect",
+            "value": 8815755,
+            "range": "± 13186",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/cut_cylinder_through_box",
+            "value": 28900,
+            "range": "± 294",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/cross_drilled_cylinder",
+            "value": 8247757,
+            "range": "± 66608",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/perforated_cut_36",
+            "value": 46931690,
+            "range": "± 607103",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis/degree3",
+            "value": 39,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis_derivatives/degree3",
+            "value": 116,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_evaluate/degree3",
+            "value": 79,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_derivatives/degree3",
+            "value": 190,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_evaluate/degree3",
+            "value": 194,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_derivatives/degree3",
+            "value": 879,
+            "range": "± 7",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis/degree9",
+            "value": 171,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis_derivatives/degree9",
+            "value": 391,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_evaluate/degree9",
+            "value": 246,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_derivatives/degree9",
+            "value": 504,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_evaluate/degree9",
+            "value": 929,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_derivatives/degree9",
+            "value": 3449,
+            "range": "± 37",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/analytic_cylinder_evaluate",
+            "value": 17,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/analytic_cylinder_project_point",
+            "value": 37,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/winding_number_64",
+            "value": 85,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/point_in_polygon_64",
+            "value": 85,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "surface_projection/cached_grid/3",
+            "value": 25037,
+            "range": "± 141",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "surface_projection/cached_grid/9",
+            "value": 147873,
+            "range": "± 359",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/bilinear_hit",
+            "value": 4173,
+            "range": "± 16",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/rational_cylinder_secant",
+            "value": 15042,
+            "range": "± 73",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/rational_cylinder_miss",
+            "value": 138,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/quadratic_hit",
+            "value": 5752,
+            "range": "± 121",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/quadric_seed",
+            "value": 489598,
+            "range": "± 5344",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/quadric_march",
+            "value": 2445019,
+            "range": "± 8312",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/nurbs_seed",
+            "value": 138981,
+            "range": "± 1476",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/nurbs_march",
+            "value": 269396,
+            "range": "± 4531",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/plane_torus_grid",
+            "value": 364344,
+            "range": "± 2640",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "bezier_clip/cubic_pair",
+            "value": 61319,
+            "range": "± 833",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/narrow_bump_flank",
+            "value": 36164,
+            "range": "± 61",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/large_bicubic_hit",
+            "value": 23434,
+            "range": "± 259",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/large_bicubic_miss",
+            "value": 145,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/large_bicubic_grid_build",
+            "value": 198568,
+            "range": "± 790",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cdt_insertion/1000",
+            "value": 649633,
+            "range": "± 35663",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cdt_insertion/10000",
+            "value": 8045232,
+            "range": "± 308608",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "gfa_phases/box_cylinder_cut",
+            "value": 939120,
+            "range": "± 3822",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "gfa_phases/overlapping_boxes_fuse",
+            "value": 1204072,
+            "range": "± 3396",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "blend_walker/plane_pair_steps",
+            "value": 85999,
+            "range": "± 478",
             "unit": "ns/iter"
           }
         ]
