@@ -781,7 +781,7 @@ pub fn make_face_from_wire(
     let sampled = sample_wire_for_planarity(topo, edges)?;
     let surface = match verified_plane(&sampled)? {
         Some((normal, d)) => FaceSurface::Plane { normal, d },
-        None => FaceSurface::Nurbs(bilinear_surface(&sampled.points)?),
+        None => FaceSurface::Nurbs(bilinear_surface(&sampled.points, sampled.tol_sq)?),
     };
 
     Ok(topo.add_face(Face::new(wire_id, vec![], surface)))
@@ -1179,7 +1179,10 @@ fn fit_plane(points: &[Point3], tol_sq: f64) -> Option<(Vec3, f64)> {
 /// Build a degree-1 bilinear NURBS patch spanning the extreme corners of the
 /// sample set, used as a non-planar surface for wires that fail planarity
 /// verification in general construction mode.
-fn bilinear_surface(points: &[Point3]) -> Result<NurbsSurface, crate::TopologyError> {
+///
+/// `tol_sq` is the wire's squared linear tolerance: samples that all lie
+/// within it of one line span no surface, however their rounding falls.
+fn bilinear_surface(points: &[Point3], tol_sq: f64) -> Result<NurbsSurface, crate::TopologyError> {
     if points.len() < 3 {
         return Err(crate::TopologyError::NonManifold {
             reason: "need at least 3 sample points for a non-planar face".into(),
@@ -1208,8 +1211,14 @@ fn bilinear_surface(points: &[Point3]) -> Result<NurbsSurface, crate::TopologyEr
         reason: "need noncollinear sample points for a non-planar face".into(),
     };
     // A fused cross product can leave a rounding residual for exact
-    // collinearity. Require a nonzero orientation in one coordinate plane.
-    if !noncollinear(p0, p1, p2) {
+    // collinearity. Require a nonzero orientation in one coordinate plane,
+    // and the farthest sample off the line through `p0` and `p1` farther
+    // from it than the tolerance.
+    let span_sq = v1.length_squared();
+    if !noncollinear(p0, p1, p2)
+        || span_sq <= tol_sq
+        || v1.cross(p2 - p0).length_squared() <= tol_sq * span_sq
+    {
         return Err(degenerate());
     }
 
@@ -2195,6 +2204,38 @@ mod tests {
             assert!(make_face_from_wire(&mut topo, wire).is_err(), "{points:?}");
             assert_eq!(topo.faces().iter().count(), 0);
         }
+    }
+
+    #[test]
+    fn make_face_from_wire_rejects_points_collinear_within_tolerance() {
+        for points in [
+            // Collinear in decimal; 2.1 != 3 * 0.7 in binary.
+            [
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(0.1, 0.7, 0.0),
+                Point3::new(0.3, 2.1, 0.0),
+            ],
+            // A triangle 1e-12 thick against a 1e-7 tolerance.
+            [
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 1e-12, 0.0),
+                Point3::new(2.0, 0.0, 0.0),
+            ],
+        ] {
+            let mut topo = Topology::new();
+            let wire = make_polygon_wire(&mut topo, &points, TOL).unwrap();
+            assert!(make_face_from_wire(&mut topo, wire).is_err(), "{points:?}");
+            assert_eq!(topo.faces().iter().count(), 0);
+        }
+        // Just past the tolerance it is a face again.
+        let mut topo = Topology::new();
+        let points = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 2.0 * TOL, 0.0),
+            Point3::new(2.0, 0.0, 0.0),
+        ];
+        let wire = make_polygon_wire(&mut topo, &points, TOL).unwrap();
+        assert!(make_face_from_wire(&mut topo, wire).is_ok());
     }
 
     #[test]
