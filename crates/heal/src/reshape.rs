@@ -1264,7 +1264,15 @@ mod tests {
         let (_, report) =
             crate::fix::fix_shape(&mut topo, solid, &crate::fix::FixConfig::default()).unwrap();
         assert_eq!(topo.shell(shell).unwrap().faces(), &[face]);
-        assert_eq!(topo.wire(wire).unwrap().edges().len(), 4);
+        let retained_wire = topo.face(face).unwrap().outer_wire();
+        let seam_uses: Vec<_> = topo
+            .wire(retained_wire)
+            .unwrap()
+            .edges()
+            .iter()
+            .map(|edge| (edge.edge(), edge.is_forward()))
+            .collect();
+        assert_eq!(seam_uses, [(a, true), (b, true), (a, false), (b, false)]);
         assert!(
             report
                 .actions
