@@ -38,7 +38,7 @@ jobs:
   partitions:
     needs: archive
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 150
     env:
       CARGO_LLVM_COV_TARGET_DIR: ${{ github.workspace }}/target/coverage-worker
       NEXTEST_PROFILE: coverage
@@ -75,10 +75,22 @@ jobs:
   report:
     needs: [archive, partitions]
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CARGO_LLVM_COV_TARGET_DIR: ${{ github.workspace }}/target/coverage-worker
     steps:
+      - name: Start report disk measurements
+        run: |
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          nohup bash -c '
+            while true; do
+              timestamp=$(date -u +%FT%TZ)
+              df -B1 --output=used,avail,target "$GITHUB_WORKSPACE" "$RUNNER_TEMP" |
+                awk -v timestamp="$timestamp" "NR > 1 { print timestamp, \$0 }"
+              sleep 10
+            done
+          ' </dev/null > "$RUNNER_TEMP/coverage-disk.log" 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/coverage-disk.pid"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -98,6 +110,7 @@ jobs:
         run: |
           mkdir -p "$CARGO_LLVM_COV_TARGET_DIR"
           LLVM_PROFILE_FILE="$RUNNER_TEMP/inventory-%p-%m.profraw" cargo nextest list --archive-file "$RUNNER_TEMP/coverage-tests.tar.zst" --workspace-remap "$GITHUB_WORKSPACE" --extract-to "$CARGO_LLVM_COV_TARGET_DIR" --message-format json > "$RUNNER_TEMP/complete.json"
+          du -sh "$CARGO_LLVM_COV_TARGET_DIR" "$RUNNER_TEMP/profiles" "$RUNNER_TEMP/coverage-tests.tar.zst"
           python3 scripts/ci_coverage.py merge --inventory "$RUNNER_TEMP/complete.json" --archive "$RUNNER_TEMP/coverage-tests.tar.zst" --profiles "$CARGO_LLVM_COV_TARGET_DIR" --artifacts "$RUNNER_TEMP/profiles" --total 4
       - name: Export complete coverage and enforce the existing minimum
         run: cargo llvm-cov report --profile ci-test --nextest-archive-file "$RUNNER_TEMP/coverage-tests.tar.zst" --lcov --output-path "$RUNNER_TEMP/lcov.info" --fail-under-lines 60
@@ -107,6 +120,19 @@ jobs:
           path: ${{ runner.temp }}/lcov.info
           if-no-files-found: error
           retention-days: 7
+      - name: Report peak disk use and final free space
+        if: always()
+        run: |
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          if [[ -f "$RUNNER_TEMP/coverage-disk.pid" ]]; then
+            kill "$(cat "$RUNNER_TEMP/coverage-disk.pid")" 2>/dev/null || true
+            awk 'NF == 4 && $2 ~ /^[0-9]+$/ && (!($4 in peak) || $2 > peak[$4]) {
+              peak[$4] = $2; available[$4] = $3; when[$4] = $1
+            } END {
+              for (mount in peak)
+                printf "Peak sampled disk use on %s at %s: %.0f bytes used, %.0f bytes available\n", mount, when[mount], peak[mount], available[mount]
+            }' "$RUNNER_TEMP/coverage-disk.log"
+          fi
   upload:
     needs: report
     if: github.repository == 'esaueng/remus' && github.ref == 'refs/heads/main' && github.ref_protected
