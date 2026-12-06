@@ -7,7 +7,7 @@ import os
 FLAGS = ("heavy", "full", "wasm", "docs")
 GROUPS = {
     "always": {"changes", "repo-policy"},
-    "heavy": {"test", "test-shards", "clippy", "complexity-guards", "approx-census",
+    "heavy": {"test", "test-shards", "doc-tests", "clippy", "complexity-guards", "approx-census",
               "wasm-no-io", "render"},
     "full": {"msrv", "deny"},
     "wasm": {"wasm", "wasm-runtime", "w9-preflight"},

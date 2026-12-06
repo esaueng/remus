@@ -9,23 +9,27 @@
  * one part whatever the weights are. Weights only balance the parts.
  */
 
-// Measured seconds of the suites that take more than about ten (2026-11, one
-// local run of both scripts). Every other suite counts as one second. Each
-// part prints its suites' times, so a stale entry shows up in the job log.
+// Measured seconds of the suites that take more than about four, on CI's
+// hosted runners (2026-12, the slower of the two scripts). Every other suite
+// counts as one second. Each part prints its suites' times, so a stale entry
+// shows up in the job log.
 export const WEIGHTS = {
-  runWideSphereCapRegression: 215,
-  runOpenZcadGeckoEditRegression: 140,
-  runOpseqF13Packaged: 122,
-  runOpseqF10Packaged: 82,
-  runOpseqF6Packaged: 70,
-  runOpseqSphereTorusIntersectPackaged: 60,
-  runOpseqTorusSphereFusePackaged: 48,
-  runBoundedTabRolloverPackaged: 48,
-  runSphereCylinderClosedSectionPackaged: 40,
-  runOpseqF17Packaged: 30,
-  runOpseqTorusPropertiesPackaged: 15,
-  runOpseqSphereCapPackaged: 13,
-  runTaperedHollowSweepPackaged: 13,
+  runWideSphereCapRegression: 79,
+  runOpseqF13Packaged: 40,
+  runOpenZcadGeckoEditRegression: 37,
+  runOpseqTorusSphereFusePackaged: 34,
+  runOpseqF10Packaged: 32,
+  runOpseqF6Packaged: 24,
+  runBoundedTabRolloverPackaged: 18,
+  runSphereCylinderClosedSectionPackaged: 16,
+  runOpseqF17Packaged: 12,
+  runOpseqSphereTorusIntersectPackaged: 11,
+  runTangencyBandRegression: 7,
+  runOpseqTorusPropertiesPackaged: 7,
+  runOpseqSphereCapPackaged: 6,
+  runFaceMoveQualityPackaged: 6,
+  runTaperedHollowSweepPackaged: 5,
+  runVariableFilletBoundariesPackaged: 4,
 };
 
 export function parsePart(value) {
