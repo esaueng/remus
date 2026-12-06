@@ -111,8 +111,8 @@ pub fn validate_angular_tol(angular_tol: f64) -> Result<(), crate::IoError> {
 ///
 /// # Errors
 ///
-/// Returns an error if serialization fails or a kept facet cannot be
-/// represented in binary STL's 32-bit coordinates.
+/// Returns an error if serialization fails or a kept facet's coordinates
+/// overflow binary STL's 32-bit floats.
 pub fn write_mesh_stl(mesh: &TriangleMesh, format: StlFormat) -> Result<Vec<u8>, crate::IoError> {
     let mut filtered = mesh.clone();
     crate::retain_nondegenerate_triangles(&mut filtered);
@@ -188,8 +188,9 @@ fn checked_binary_len(tri_count: u32) -> Result<usize, crate::IoError> {
 /// Serialize every triangle of one filtered mesh into a binary STL buffer.
 ///
 /// `f64` coordinates and recomputed geometric normals are narrowed to `f32`
-/// little-endian. Refuse a facet when its narrowed vertices are non-finite
-/// or no longer span any area.
+/// little-endian, as `write_stl` always has: a facet whose narrowed vertices
+/// no longer span any area is still written. Refuse a facet only when a
+/// narrowed coordinate is non-finite, which no STL reader can place.
 #[allow(clippy::cast_possible_truncation)]
 fn append_mesh_binary(buf: &mut Vec<u8>, mesh: &TriangleMesh) -> Result<(), crate::IoError> {
     let tri_count = mesh.indices.len() / 3;
@@ -199,10 +200,13 @@ fn append_mesh_binary(buf: &mut Vec<u8>, mesh: &TriangleMesh) -> Result<(), crat
             let [x, y, z] = point.0.map(|v| f64::from(v as f32));
             Point3::new(x, y, z)
         });
-        if !crate::triangle_has_area(vertices[0], vertices[1], vertices[2]) {
+        if !vertices
+            .iter()
+            .all(|point| point.0.iter().all(|v| v.is_finite()))
+        {
             return Err(crate::IoError::InvalidTopology {
                 reason: format!(
-                    "triangle {t} cannot be represented by finite nonzero-area 32-bit STL coordinates"
+                    "triangle {t} cannot be represented by finite 32-bit STL coordinates"
                 ),
             });
         }

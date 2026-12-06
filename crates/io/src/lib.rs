@@ -62,7 +62,10 @@ pub fn retain_nondegenerate_triangles(mesh: &mut remus_operations::tessellate::T
 
 /// Test the three signed projected areas without squaring them. The
 /// orientation predicate resolves cancellation that can leave a nonzero
-/// rounding residue even for exactly collinear vertices.
+/// rounding residue even for exactly collinear vertices. A projected area
+/// that overflows to an infinity is still nonzero; only a NaN (an overflowed
+/// difference cancelled against another) is undecided, and is decided again
+/// on the vertices scaled by an exact power of two.
 #[cfg(feature = "formats")]
 pub(crate) fn triangle_has_area(
     a: remus_math::vec::Point3,
@@ -78,12 +81,22 @@ pub(crate) fn triangle_has_area(
     {
         return false;
     }
-    let projected_areas = [(1, 2), (2, 0), (0, 1)].map(|(u, v)| {
-        let project = |point: Point3| Point2::new(point.0[u], point.0[v]);
-        orient2d(project(a), project(b), project(c))
-    });
-    projected_areas.iter().all(|area| area.is_finite())
-        && projected_areas.iter().any(|&area| area != 0.0)
+    let has_area = |scale: f64| {
+        let projected_areas = [(1, 2), (2, 0), (0, 1)].map(|(u, v)| {
+            let project = |point: Point3| Point2::new(point.0[u] * scale, point.0[v] * scale);
+            orient2d(project(a), project(b), project(c))
+        });
+        if projected_areas.iter().any(|area| area.is_nan()) {
+            None
+        } else {
+            Some(projected_areas.iter().any(|&area| area != 0.0))
+        }
+    };
+    // 2^-600 brings every finite coordinate under 2^424, so no difference
+    // or product in the predicate can overflow on the retry.
+    has_area(1.0)
+        .or_else(|| has_area(2.0_f64.powi(-600)))
+        .unwrap_or(false)
 }
 
 /// Errors from data exchange operations.
@@ -175,6 +188,45 @@ mod tests {
     }
 
     #[test]
+    fn export_mesh_filter_keeps_triangles_whose_differences_overflow() {
+        // Measured from `c`, the x difference overflows; the triangle's
+        // area (height 1e-10 over a 2e308 base) is nonzero in every vertex
+        // order.
+        let a = Point3::new(0.0, 0.0, 0.0);
+        let b = Point3::new(1.0e308, 0.0, 0.0);
+        let c = Point3::new(-1.0e308, 1.0e-10, 0.0);
+        for [p, q, r] in [[a, b, c], [b, c, a], [c, a, b], [b, a, c]] {
+            assert!(super::triangle_has_area(p, q, r));
+        }
+        // Exactly collinear vertices spanning more than `f64::MAX` stay
+        // degenerate: the overflowed differences cancel into NaN first.
+        let p = Point3::new(-1.0e308, -1.0e308, 0.0);
+        let q = Point3::new(0.0, 0.0, 0.0);
+        let r = Point3::new(1.0e308, 1.0e308, 0.0);
+        for [p, q, r] in [[p, q, r], [q, r, p], [r, p, q]] {
+            assert!(!super::triangle_has_area(p, q, r));
+        }
+    }
+
+    #[test]
+    fn binary_stl_writes_a_facet_that_narrowing_flattens() {
+        use crate::stl::writer::{StlFormat, write_mesh_stl};
+
+        // Collinear in `f32` (2.0000001 rounds to 2), not in `f64`.
+        let mesh = TriangleMesh {
+            positions: vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 1.0, 0.0),
+                Point3::new(2.0, 2.000_000_1, 0.0),
+            ],
+            normals: Vec::new(),
+            indices: vec![0, 1, 2],
+        };
+        let bytes = write_mesh_stl(&mesh, StlFormat::Binary).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[80..84].try_into().unwrap()), 1);
+    }
+
+    #[test]
     fn export_mesh_filter_refuses_an_oblique_collinear_triangle() {
         let mut mesh = TriangleMesh {
             positions: vec![
@@ -207,8 +259,16 @@ mod tests {
             let ascii = write_mesh_stl(&mesh, StlFormat::Ascii).unwrap();
             let ascii = std::str::from_utf8(&ascii).unwrap();
             assert_eq!(ascii.matches("facet normal 1 0 0").count(), 1);
-            let binary = write_mesh_stl(&mesh, StlFormat::Binary).unwrap_err();
-            assert!(binary.to_string().contains("32-bit STL coordinates"));
+            // Binary STL narrows to `f32`: a height past its range is
+            // refused, and one below it is still written, as it always was.
+            let binary = write_mesh_stl(&mesh, StlFormat::Binary);
+            if height > f64::from(f32::MAX) {
+                let error = binary.unwrap_err();
+                assert!(error.to_string().contains("32-bit STL coordinates"));
+            } else {
+                let bytes = binary.unwrap();
+                assert_eq!(u32::from_le_bytes(bytes[80..84].try_into().unwrap()), 1);
+            }
 
             let bytes =
                 crate::threemf::writer::write_mesh_threemf(std::slice::from_ref(&mesh)).unwrap();

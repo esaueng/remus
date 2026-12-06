@@ -20347,7 +20347,7 @@ REPRESENTATION_CONTEXT('Context3D','3D Context with UNIT and UNCERTAINTY') );\n"
 
     // A rectangle of width 2 and height 1 on the z=6 plane. Its bottom
     // edge is the inner half of the spline with parameter domain [2, 6].
-    const SPLINE_LINE_SHEET: &str = r#"
+    const SPLINE_LINE_SHEET: &str = r"
         #1=CARTESIAN_POINT('',(0.,0.,6.));
         #2=CARTESIAN_POINT('',(4.,0.,6.));
         #4=B_SPLINE_CURVE_WITH_KNOTS('',1,(#1,#2),.UNSPECIFIED.,.F.,.F.,(2,2),(2.,6.),.UNSPECIFIED.);
@@ -20381,7 +20381,7 @@ REPRESENTATION_CONTEXT('Context3D','3D Context with UNIT and UNCERTAINTY') );\n"
         #73=OPEN_SHELL('',(#72));
         #74=SHELL_BASED_SURFACE_MODEL('',(#73));
         #75=SHAPE_REPRESENTATION('',(#74),#9005);
-    "#;
+    ";
 
     #[test]
     fn imports_a_sheet_with_an_extruded_line_spline_profile() {
@@ -20450,13 +20450,13 @@ REPRESENTATION_CONTEXT('Context3D','3D Context with UNIT and UNCERTAINTY') );\n"
             );
         let units = MM_UNIT_CONTEXT.replace("LENGTH_MEASURE(1.E-07)", "LENGTH_MEASURE(1.E-04)");
         let body = format!(
-            r#"{sheet}
+            r"{sheet}
                 #20=PLANE('',#81);
                 #80=DIRECTION('',(0.,0.,1.));
                 #81=AXIS2_PLACEMENT_3D('',#1,#80,#12);
                 #82=CARTESIAN_POINT('',(1.,0.,6.));
                 #83=CARTESIAN_POINT('',(3.,0.,6.));
-                {units}"#
+                {units}"
         );
         let mut topo = Topology::new();
         let imported = read_step_bodies(&step_file(&body), &mut topo).unwrap();
