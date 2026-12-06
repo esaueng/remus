@@ -168,6 +168,63 @@ pub fn create_blend_face_with_contacts(
     contact1_edge: Option<remus_topology::edge::EdgeId>,
     contact2_edge: Option<remus_topology::edge::EdgeId>,
 ) -> Result<BlendFaceInfo, BlendError> {
+    create_band_face(
+        topo,
+        stripe,
+        contact1_edge,
+        contact2_edge,
+        CrossEnds::SectionArcs,
+    )
+}
+
+/// [`create_blend_face_with_contacts`] for a chamfer band, whose two cross
+/// edges are straight.
+///
+/// A chamfer band is ruled between its contact pair, so its end
+/// cross-section is the straight ruling from one contact to the other. The
+/// analytic chamfers record that section as a [`crate::section::CircSection`]
+/// centred on the chord's midpoint, with half the chord as radius: the arc
+/// reader would take the normal of a circle through those three collinear
+/// points from rounding noise, and wherever the noise is not exactly zero it
+/// built a semicircle in a plane of its choosing, off the band's plane, and
+/// shared it with the end cap (the `modifier_ops` fuzz finding of Fuzz Smoke
+/// run 47648369998: a box edge chamfered with a boss rim, the band's ends
+/// half circles bulging 0.035 off a 0.05 chamfer).
+///
+/// # Errors
+///
+/// Returns [`BlendError`] if wire or face construction fails.
+pub fn create_chamfer_face_with_contacts(
+    topo: &mut Topology,
+    stripe: &Stripe,
+    contact1_edge: Option<remus_topology::edge::EdgeId>,
+    contact2_edge: Option<remus_topology::edge::EdgeId>,
+) -> Result<BlendFaceInfo, BlendError> {
+    create_band_face(
+        topo,
+        stripe,
+        contact1_edge,
+        contact2_edge,
+        CrossEnds::Rulings,
+    )
+}
+
+/// The curve a band's two cross edges take.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CrossEnds {
+    /// The rolling ball's end section arcs, where the stripe records them.
+    SectionArcs,
+    /// Straight lines between the contacts (a chamfer's rulings).
+    Rulings,
+}
+
+fn create_band_face(
+    topo: &mut Topology,
+    stripe: &Stripe,
+    contact1_edge: Option<remus_topology::edge::EdgeId>,
+    contact2_edge: Option<remus_topology::edge::EdgeId>,
+    ends: CrossEnds,
+) -> Result<BlendFaceInfo, BlendError> {
     const WELD: f64 = 1e-5;
     let (t0_1, t1_1) = stripe.contact1.domain();
     let (t0_2, t1_2) = stripe.contact2.domain();
@@ -262,9 +319,11 @@ pub fn create_blend_face_with_contacts(
         let end = start + (circle.project(b) - start).rem_euclid(std::f64::consts::TAU);
         Some((EdgeCurve::Circle(circle), (start, end)))
     };
+    let arcs = ends == CrossEnds::SectionArcs;
     let (end_curve, end_domain) = stripe
         .sections
         .last()
+        .filter(|_| arcs)
         .and_then(|sec| arc_curve(sec, p1_end, p2_end))
         .map_or((EdgeCurve::Line, None), |(curve, domain)| {
             (curve, Some(domain))
@@ -272,6 +331,7 @@ pub fn create_blend_face_with_contacts(
     let (start_curve, start_domain) = stripe
         .sections
         .first()
+        .filter(|_| arcs)
         .and_then(|sec| arc_curve(sec, p2_start, p1_start))
         .map_or((EdgeCurve::Line, None), |(curve, domain)| {
             (curve, Some(domain))

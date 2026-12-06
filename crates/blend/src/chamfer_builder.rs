@@ -467,13 +467,14 @@ impl<'a> ChamferBuilder<'a> {
                 .copied()
                 .unwrap_or((None, None));
             let mut info =
-                crate::builder_utils::create_blend_face_with_contacts(topo, &sr.stripe, c1, c2)?;
+                crate::builder_utils::create_chamfer_face_with_contacts(topo, &sr.stripe, c1, c2)?;
             crate::chamfer_spline_rim::orient_surface(topo, info.face, &sr.stripe)?;
             let neighbor = face_replacements
                 .get(&sr.stripe.face1)
                 .copied()
                 .unwrap_or(sr.stripe.face1);
             info.face = crate::chamfer_extrusion::orient_band(topo, info.face, neighbor)?;
+            orient_planar_band(topo, info.face)?;
             blend_face_ids.push(info.face);
             blend_face_origins.push((info.face, vec![sr.stripe.face1, sr.stripe.face2]));
             let edge = topo.edge(sr.stripe.spine.edges()[0])?;
@@ -1400,6 +1401,72 @@ fn assemble_closed_rim(
     let band_face_id = topo.add_face(band_face);
 
     Ok(band_face_id)
+}
+
+/// Point a planar band's stored normal along its loop's winding.
+///
+/// [`crate::chamfer_extrusion::orient_band`] makes the band's wire run
+/// against its neighbour's, so the loop, read in its effective direction,
+/// winds counter-clockwise about the band's outward normal. A planar stripe
+/// takes its normal from `spine tangent × (contact 2 − contact 1)`, whose
+/// sign follows the spine's direction and the order of the edge's two faces,
+/// not the material: half the time it points into the solid, and the band's
+/// loop then winds clockwise about its own normal. The mesher and the volume
+/// integrals read such a face inside out (the `modifier_ops` fuzz finding of
+/// Fuzz Smoke run 47648369998: a box edge's band, chamfered together with a
+/// boss rim, wound against both its neighbours and the body read 0.071 short).
+/// The plane is turned to agree with the winding (Newell's normal over every
+/// edge sampled across its whole stored trim); a band whose winding is
+/// degenerate, or one of whose edges has no stored parameter range, is left
+/// as it is.
+///
+/// # Errors
+///
+/// Returns [`BlendError`] if a topology lookup fails.
+fn orient_planar_band(topo: &mut Topology, band: FaceId) -> Result<(), BlendError> {
+    let face = topo.face(band)?;
+    let FaceSurface::Plane { normal, d } = *face.surface() else {
+        return Ok(());
+    };
+    let mut loop_points: Vec<Point3> = Vec::new();
+    for used in topo.wire(face.outer_wire())?.edges() {
+        let edge = topo.edge(used.edge())?;
+        let start = topo.vertex(edge.start())?.point();
+        let end = topo.vertex(edge.end())?.point();
+        // Read only the edge's stored parameter authority; a band edge without
+        // it leaves the band as it was.
+        let Ok((t0, t1)) = edge.strict_domain() else {
+            return Ok(());
+        };
+        let first = loop_points.len();
+        for i in 0..8 {
+            let t = t0 + (t1 - t0) * f64::from(i) / 8.0;
+            loop_points.push(edge.curve().evaluate_with_endpoints(t, start, end));
+        }
+        loop_points.push(edge.curve().evaluate_with_endpoints(t1, start, end));
+        if !used.is_forward() {
+            loop_points[first..].reverse();
+        }
+        // The next edge starts where this one ends.
+        loop_points.pop();
+    }
+    let Some(&origin) = loop_points.first() else {
+        return Ok(());
+    };
+    // Newell's sum, about the loop's first point to keep the products small.
+    let mut winding = Vec3::new(0.0, 0.0, 0.0);
+    for (i, &p) in loop_points.iter().enumerate() {
+        let q = loop_points[(i + 1) % loop_points.len()];
+        winding += (p - origin).cross(q - origin);
+    }
+    // The stored loop winds about the stored normal; `reversed` turns both.
+    if normal.dot(winding) < 0.0 {
+        topo.face_mut(band)?.set_surface(FaceSurface::Plane {
+            normal: -normal,
+            d: -d,
+        });
+    }
+    Ok(())
 }
 
 /// Decide whether a rim-chamfer cone band must carry `reversed` so its outward
