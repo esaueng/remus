@@ -1264,6 +1264,7 @@ mod tests {
         let (_, report) =
             crate::fix::fix_shape(&mut topo, solid, &crate::fix::FixConfig::default()).unwrap();
         assert_eq!(topo.shell(shell).unwrap().faces(), &[face]);
+        assert_eq!(topo.wire(wire).unwrap().edges().len(), 4);
         assert!(
             report
                 .actions

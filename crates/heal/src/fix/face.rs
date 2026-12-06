@@ -29,6 +29,17 @@ pub fn fix_face(
     ctx: &mut HealContext,
     config: &FixConfig,
 ) -> Result<FixResult, HealError> {
+    // These two collapsed seams encode a full torus's topology. Ordinary
+    // boundary fixers would remove them as zero-length physical edges.
+    // An explicit request to remove the face still reaches the shell guard.
+    if has_full_torus_seam_markers(topo, face_id)? {
+        return if config.fix_small_area == FixMode::On {
+            fix_small_area(topo, face_id, ctx, config)
+        } else {
+            Ok(FixResult::ok())
+        };
+    }
+
     let mut result = FixResult::ok();
 
     let face = topo.face(face_id)?;
@@ -203,13 +214,6 @@ fn fix_small_area(
     let analysis = crate::analysis::face::analyze_face(topo, face_id, &ctx.tolerance)?;
 
     if !config.fix_small_area.should_fix(analysis.is_small) {
-        return Ok(FixResult::ok());
-    }
-
-    // The full-torus primitive uses two collapsed line seams to encode
-    // the fundamental polygon. Their shared point is only a topological
-    // marker, so its size cannot justify automatic deletion.
-    if config.fix_small_area == FixMode::Auto && has_full_torus_seam_markers(topo, face_id)? {
         return Ok(FixResult::ok());
     }
 
