@@ -286,17 +286,18 @@ fn scan_path_joins_exactly_the_pairs_under_the_threshold() {
     );
 }
 
-/// The same six points plus 250 isolated fillers take the grid path (256
-/// points) and must join exactly the same pairs.
+/// The same six points plus isolated fillers up to `GRID_THRESHOLD` take the
+/// grid path and must join exactly the same pairs.
 #[test]
 fn grid_path_joins_exactly_the_pairs_under_the_threshold() {
     let mut points = threshold_cases();
-    for k in 1..=250 {
-        points.push(ip(0.0, 100.0 * f64::from(k), 0.0));
+    let mut k = 0.0;
+    while points.len() < GRID_THRESHOLD {
+        k += 1.0;
+        points.push(ip(0.0, 100.0 * k, 0.0));
     }
-    assert_eq!(points.len(), GRID_THRESHOLD);
     let chains = chain_intersection_points(&points, 3.0);
-    assert_eq!(chains.len(), 255);
+    assert_eq!(chains.len(), GRID_THRESHOLD - 1);
     let xs = chain_xs(&chains);
     assert_eq!(
         xs[..5],
