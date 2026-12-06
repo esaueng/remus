@@ -214,20 +214,48 @@ of evidence. This roadmap adds no competitive ranking or schedule estimate.
 
 ## In-flight work
 
-**Live queue 2026-12-04:** besides this reconciliation, three open PRs against `main`
-at `7ba39088` — [#2163](https://github.com/esaueng/remus/pull/2163) (ready for review: boss-resize witnesses whose wall meets the
-block, 43 edit-qualify cases; related [B317](#b317)), [#2168](https://github.com/esaueng/remus/pull/2168) (committed-package
-refresh `v2026.1.193`, built from `0fc6444e`) and [#2038](https://github.com/esaueng/remus/pull/2038) (Dependabot, the actions
-group with 4 updates). Last snapshot's #1958 and #1956 merged (B294, B292), and
-[#2147](https://github.com/esaueng/remus/pull/2147) ([B26](#b26), fixes #2143) merged from the merge queue on 2026-12-04
-(`7ba39088`). Latest committed-package refresh: [#2166](https://github.com/esaueng/remus/pull/2166) (`v2026.1.192`, built
-from `818e4774`, merged 2026-12-04). Scheduled proof jobs: Fuzz Smoke failed on
-2026-11-29 ([`46261392165`](https://github.com/esaueng/remus/actions/runs/46261392165), `modifier_ops` "dropped inner wires",
-a harness false positive, #2143, fixed by #2147 after that run); Mutation Testing
-failed on 2026-11-22 ([`45005807400`](https://github.com/esaueng/remus/actions/runs/45005807400), shard 6 timeout) and passed
-on 2026-11-29 ([`46248469952`](https://github.com/esaueng/remus/actions/runs/46248469952)); Corpus Gauntlet is green (last
-run [`47264744734`](https://github.com/esaueng/remus/actions/runs/47264744734), 2026-12-04). Re-fetch with
-`gh pr list --state open` before relying on this line.
+**Live queue 2026-12-06:** five open PRs against `main` at `6412b0b9b` (21
+commits since the 2026-12-04 snapshot at `7ba39088`) — [#2197](https://github.com/esaueng/remus/pull/2197) (committed-package
+refresh `v2026.1.198`, built from `adf23ba27`, in the merge queue), [#2191](https://github.com/esaueng/remus/pull/2191) (on
+`hold`: band-local breaks for the knot-aligned trimmed quadrature, held for the
+counterexamples in the [2× program record](../performance/2x-program-2026-12-06.md)) and three Dependabot PRs
+([#2038](https://github.com/esaueng/remus/pull/2038) actions group, [#2174](https://github.com/esaueng/remus/pull/2174) npm group, [#2175](https://github.com/esaueng/remus/pull/2175) `sevenz-rust2`). Last
+snapshot's #2163 merged (`bc3d6f54`, 2026-12-05) and #2168 closed unmerged,
+superseded by later refreshes; the latest merged refresh is [#2190](https://github.com/esaueng/remus/pull/2190)
+(`v2026.1.197`).
+
+Scheduled proof jobs, read 2026-12-06. Three are red and each has work started
+on it the same day; none is a verdict until that work reports:
+
+- **OpSeq 8.1 Campaign** has failed on every run since at least 2026-10-25
+  (eight runs). The last two ([`46268416567`](https://github.com/esaueng/remus/actions/runs/46268416567), [`47656854044`](https://github.com/esaueng/remus/actions/runs/47656854044); campaign seed
+  `8478446`, 256 cases) report the same three findings, all
+  `incorrect_success / untyped_err` from an offset step returning an untyped
+  `AssemblyFailed`: seeds `3445327923265845438` and `8285370106379019900`
+  ("offset face has no reconstructed wire loops") and `12882733980404029808`
+  ("wire loop walk: no unvisited edge"). Read from the job logs, not replayed;
+  whether each offset should build or refuse typed is undecided. Owners:
+  [B285](#b285), P-Class 5.7b and 8.1.
+- **Fuzz Smoke** failed on 2026-12-06 ([`47648369998`](https://github.com/esaueng/remus/actions/runs/47648369998)): `modifier_ops` reports a
+  chamfer whose tessellation at deflection 1.2e-3 has 23 boundary edges
+  (`crash-c646ae7c…`, uploaded with the run). This follows #2147, so it is not
+  the 2026-11-29 harness false positive (#2143). Not replayed; it may belong to
+  [B353](#b353) or be new.
+- **Nightly Coverage** has had no successful run since 2026-11-30
+  ([`46503043437`](https://github.com/esaueng/remus/actions/runs/46503043437)): four runs cancelled (2026-12-02 to 12-05, cause not read), and
+  on 2026-12-06 ([`47672290069`](https://github.com/esaueng/remus/actions/runs/47672290069)) the `report` job's runner ran out of disk after
+  all four partitions passed.
+
+Green on 2026-12-06: Corpus Gauntlet ([`47650596267`](https://github.com/esaueng/remus/actions/runs/47650596267)), Mutation Testing
+([`47634370766`](https://github.com/esaueng/remus/actions/runs/47634370766)), Direct-Edit Qualification ([`47654587251`](https://github.com/esaueng/remus/actions/runs/47654587251)), Native WASM Parity
+and Benchmark.
+
+One regression is open without a bisection: [#2158](https://github.com/esaueng/remus/issues/2158) (13 edit-qualify
+passes lost, 12 recipes skipped at their own chamfer, and an OpenZCAD cutter
+beside an equal-radius boss now refused; likely #2151, [B295](#b295)). The committed
+edit-qualify baseline records main's regressed state, so its gate does not flag
+these cases. Re-fetch with `gh pr list --state open` before relying on this
+section.
 
 The table below is a historical snapshot from GitHub on 2026-09-13, retained as integration evidence,
 not the current PR queue. Re-fetch before claiming or changing any row.
