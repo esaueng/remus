@@ -113,6 +113,12 @@ fn polyline_error(curve: &EdgeCurve, parameters: &[f64], points: &[Point3]) -> O
 }
 
 impl ChartLoop {
+    /// Bytes the outline's points hold on the heap.
+    pub(crate) const fn heap_bytes(&self) -> usize {
+        self.uv.len() * std::mem::size_of::<Point2>()
+            + self.pts.len() * std::mem::size_of::<Point3>()
+    }
+
     /// Whether some periodic image of chart point `(u, v)` lies inside the
     /// outline (even-odd). `u` is always periodic; `v` only on a torus.
     pub fn contains(&self, (u, v): (f64, f64), v_periodic: bool) -> bool {
@@ -361,7 +367,25 @@ pub fn chart_loop(
 /// shared vertex's) of the shared vertex. Both ends are checked against that
 /// claim here, not assumed, and the gap may be no larger than the larger of
 /// the two tolerances. Any other gap refuses the outline.
+///
+/// A refined outline is a pure function of the surface, the wire's edges
+/// and vertices and `error`; with the scope's [`crate::exclusion_memo`] on,
+/// a cylinder wire's outline is read from it under the exact bits of all of
+/// them, so a hit is the outline recomputing returns.
 pub fn exclusion_loop(
+    topo: &Topology,
+    surface: &FaceSurface,
+    wire_id: WireId,
+    error: f64,
+) -> Option<ChartLoop> {
+    crate::exclusion_memo::memoized(
+        || exclusion_key(topo, surface, wire_id, error),
+        || refined_loop(topo, surface, wire_id, error),
+    )
+}
+
+/// [`exclusion_loop`] computed.
+fn refined_loop(
     topo: &Topology,
     surface: &FaceSurface,
     wire_id: WireId,
@@ -399,6 +423,7 @@ pub fn exclusion_loop(
         }
         breaks.push(hi);
         let at = |t| edge.curve().evaluate_with_endpoints(t, sp, ep);
+        let midpoint = MidpointTest::new(edge.curve());
         let mut pending: Vec<_> = breaks.windows(2).rev().map(|w| (w[0], w[1])).collect();
         let mut samples = Vec::new();
         while let Some((a, b)) = pending.pop() {
@@ -407,6 +432,18 @@ pub fn exclusion_loop(
                 return None;
             }
             let (pa, pb) = (at(a), at(b));
+            if let Some(m) = midpoint
+                .as_ref()
+                .and_then(|test| test.rejects((a, b), (pa, pb), &at, error))
+            {
+                // The chord's certificate bounds its deviation over the whole
+                // chord, the midpoint's included, so it exceeds `error` too
+                // and the chord splits there as it would.
+                crate::perf::bump_exclusion_chord(true);
+                pending.extend([(m, b), (a, m)]);
+                continue;
+            }
+            crate::perf::bump_exclusion_chord(false);
             let bound = polyline_error(edge.curve(), &[a, b], &[pa, pb])?;
             if bound <= error {
                 samples.push(pa);
@@ -453,6 +490,183 @@ pub fn exclusion_loop(
         return None;
     }
     loop_from_points(surface, pts, sagitta)
+}
+
+/// Most magnitude a control-net coordinate of a NURBS edge may have, and
+/// the range its weights must lie in (`[1 / LIMIT, LIMIT]`), for
+/// [`MidpointTest`] to skip a chord's certificate: `2^100`.
+const MIDPOINT_TEST_LIMIT: f64 = 1_267_650_600_228_229_401_496_703_205_376.0;
+
+/// A cheap lower bound on the chord error that [`polyline_error`] certifies
+/// for a NURBS edge, so [`refined_loop`] can split a chord the certificate
+/// would reject without running the certificate.
+///
+/// The certificate bounds `|C(t) - L(t)|` over the whole chord `[a, b]`,
+/// where `C` is the edge's stored NURBS and `L` the chord through the
+/// evaluated ends `pa`, `pb` at the same parameter, so at the parameter
+/// midpoint `m` it is at least `|C(m) - L(m)|`. The midpoint's evaluated
+/// distance from the evaluated chord point differs from that by the
+/// evaluation's and the chord point's rounding, which [`MidpointTest::rejects`]
+/// charges, so a chord it rejects is one the certificate rejects.
+///
+/// Skipping never changes what the certificate would have refused: it fails
+/// only on its work budget, its range and curve checks (all alike for a
+/// chord and its halves, which lie in one knot span: every knot seeds a
+/// break) and on non-finite interval arithmetic, which a control net within
+/// [`MIDPOINT_TEST_LIMIT`] cannot reach. A net outside it is never tested.
+struct MidpointTest {
+    /// The edge's degree.
+    degree: usize,
+    /// Largest control-net coordinate magnitude, at least one.
+    scale: f64,
+}
+
+impl MidpointTest {
+    /// The test for `curve`; `None` for a curve other than a NURBS, or one
+    /// whose net or weights leave [`MIDPOINT_TEST_LIMIT`].
+    fn new(curve: &EdgeCurve) -> Option<Self> {
+        let EdgeCurve::NurbsCurve(n) = curve else {
+            return None;
+        };
+        let weights_ok = n
+            .weights()
+            .iter()
+            .all(|&w| (1.0 / MIDPOINT_TEST_LIMIT..=MIDPOINT_TEST_LIMIT).contains(&w));
+        let mut scale = 1.0_f64;
+        for p in n.control_points() {
+            for x in [p.x(), p.y(), p.z()] {
+                if !(x.is_finite() && x.abs() <= MIDPOINT_TEST_LIMIT) {
+                    return None;
+                }
+                scale = scale.max(x.abs());
+            }
+        }
+        weights_ok.then_some(Self {
+            degree: n.degree(),
+            scale,
+        })
+    }
+
+    /// The parameter midpoint of `(a, b)` when the chord through the
+    /// evaluated ends `(pa, pb)` is certain to deviate from the curve by
+    /// more than `error` there; `None` when it is not certain.
+    ///
+    /// Rounding charged:
+    ///
+    /// - the evaluation of `C(m)`, a rational sum of non-negative basis
+    ///   functions of degree `p` against a net of magnitude at most `S`:
+    ///   within `(8p + 8) ε S` per coordinate;
+    /// - the chord point `pa + (pb - pa) t`, `t = (m - a) / (b - a)`: within
+    ///   `8 ε S` per coordinate, `S` also bounding `pa`, `pb`;
+    ///
+    /// both charged as `1024 (p + 2) ε S`, over a hundred times their sum
+    /// (with the `√3` of three coordinates), and the distance's own relative
+    /// rounding as `1 + 8ε`.
+    fn rejects(
+        &self,
+        (a, b): (f64, f64),
+        (pa, pb): (Point3, Point3),
+        at: &impl Fn(f64) -> Point3,
+        error: f64,
+    ) -> Option<f64> {
+        let m = f64::midpoint(a, b);
+        if !(m > a && m < b) {
+            return None;
+        }
+        let pm = at(m);
+        let t = (m - a) / (b - a);
+        let chord = pa + (pb - pa) * t;
+        let deviation = (pm - chord).length();
+        let scale = [pa, pb, pm]
+            .iter()
+            .flat_map(|p| [p.x(), p.y(), p.z()])
+            .fold(self.scale, |s, x| s.max(x.abs()));
+        #[allow(clippy::cast_precision_loss)]
+        let slack = 1024.0 * (self.degree as f64 + 2.0) * f64::EPSILON * scale;
+        let threshold = (error + slack) * 8.0f64.mul_add(f64::EPSILON, 1.0);
+        (deviation > threshold).then_some(m)
+    }
+}
+
+/// Exact bits of everything [`refined_loop`] reads for a wire on a
+/// cylinder: the cylinder, `error`, and for each edge in wire order its
+/// direction, domain, end vertices (points and tolerances), own tolerance
+/// and curve. `None` for another surface or a hyperbola or parabola edge,
+/// which are not memoized.
+fn exclusion_key(
+    topo: &Topology,
+    surface: &FaceSurface,
+    wire_id: WireId,
+    error: f64,
+) -> Option<crate::exclusion_memo::ExclusionKey> {
+    fn words(key: &mut Vec<u64>, values: &[f64]) {
+        key.extend(values.iter().map(|v| v.to_bits()));
+    }
+    fn point(key: &mut Vec<u64>, p: Point3) {
+        words(key, &[p.x(), p.y(), p.z()]);
+    }
+    fn vector(key: &mut Vec<u64>, v: remus_math::vec::Vec3) {
+        words(key, &[v.x(), v.y(), v.z()]);
+    }
+    let FaceSurface::Cylinder(cylinder) = surface else {
+        return None;
+    };
+    let edges = topo.wire(wire_id).ok()?.edges();
+    let mut key = Vec::with_capacity(16 + 24 * edges.len());
+    words(&mut key, &[error, cylinder.radius()]);
+    point(&mut key, cylinder.origin());
+    vector(&mut key, cylinder.axis());
+    vector(&mut key, cylinder.x_axis());
+    vector(&mut key, cylinder.y_axis());
+    key.push(edges.len() as u64);
+    for oe in edges {
+        let edge = topo.edge(oe.edge()).ok()?;
+        let (t0, t1) = edge.strict_domain().ok()?;
+        key.push(u64::from(oe.is_forward()));
+        words(&mut key, &[t0, t1]);
+        for vertex in [edge.start(), edge.end()] {
+            let vertex = topo.vertex(vertex).ok()?;
+            point(&mut key, vertex.point());
+            words(&mut key, &[vertex.tolerance()]);
+        }
+        match edge.tolerance() {
+            Some(t) => key.extend([1, t.to_bits()]),
+            None => key.push(0),
+        }
+        match edge.curve() {
+            EdgeCurve::Line => key.push(0),
+            EdgeCurve::Circle(c) => {
+                key.push(1);
+                point(&mut key, c.center());
+                vector(&mut key, c.normal());
+                words(&mut key, &[c.radius()]);
+                vector(&mut key, c.u_axis());
+                vector(&mut key, c.v_axis());
+            }
+            EdgeCurve::Ellipse(e) => {
+                key.push(2);
+                point(&mut key, e.center());
+                vector(&mut key, e.normal());
+                words(&mut key, &[e.semi_major(), e.semi_minor()]);
+                vector(&mut key, e.u_axis());
+                vector(&mut key, e.v_axis());
+            }
+            EdgeCurve::NurbsCurve(n) => {
+                key.push(3);
+                key.push(n.degree() as u64);
+                key.push(n.knots().len() as u64);
+                words(&mut key, n.knots());
+                key.push(n.control_points().len() as u64);
+                for &p in n.control_points() {
+                    point(&mut key, p);
+                }
+                key.push(n.weights().len() as u64);
+                words(&mut key, n.weights());
+            }
+            EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => return None,
+        }
+    }
+    Some(key)
 }
 
 /// The gap between the evaluated end `a` of one boundary edge and the
@@ -1093,6 +1307,9 @@ pub mod fixtures {
         remus_topology::pcurve::PCurve::new(Curve2D::Line(line), 0.0, (b.0 - a.0).hypot(b.1 - a.1))
     }
 }
+
+#[cfg(test)]
+mod exclusion_oracle_tests;
 
 #[cfg(test)]
 mod tests {

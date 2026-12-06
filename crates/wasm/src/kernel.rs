@@ -111,6 +111,7 @@ impl RemusKernel {
         remus_algo::ray_geom_memo::enable_thread_ray_geom_memo();
         let kernel = Self::from_document_topology(topology);
         remus_operations::query::enable_crossing_memo(&kernel.caches);
+        remus_algo::exclusion_memo::enable_exclusion_memo(&kernel.caches);
         kernel
     }
 }
