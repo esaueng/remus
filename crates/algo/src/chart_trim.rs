@@ -171,42 +171,6 @@ impl ChartLoop {
         best
     }
 
-    /// Candidate interior points of the outline, in the chart: on each of
-    /// `columns` chart lines `u = const` evenly spaced across its box, the
-    /// middle of the longest stretch of that line inside the outline
-    /// (even–odd over its crossings), longest stretch first.
-    ///
-    /// Candidates only, read off the sampled outline: a caller that needs a
-    /// point on the face decides each one before using it.
-    pub fn column_middles(&self, columns: usize) -> Vec<(f64, f64)> {
-        let n = self.uv.len();
-        let mut found: Vec<(f64, (f64, f64))> = Vec::with_capacity(columns);
-        for k in 0..columns {
-            #[allow(clippy::cast_precision_loss)]
-            let f = (k as f64 + 0.5) / columns as f64;
-            let u = (self.hi.x() - self.lo.x()).mul_add(f, self.lo.x());
-            let mut levels: Vec<f64> = (0..n)
-                .filter_map(|i| {
-                    let (a, b) = (self.uv[i], self.uv[(i + 1) % n]);
-                    ((a.x() <= u) != (b.x() <= u))
-                        .then(|| (u - a.x()).mul_add((b.y() - a.y()) / (b.x() - a.x()), a.y()))
-                })
-                .collect();
-            levels.compact_sort_by(f64::total_cmp);
-            let longest = levels
-                .chunks_exact(2)
-                .map(|pair| (pair[1] - pair[0], pair[0]))
-                .max_by(|a, b| a.0.total_cmp(&b.0));
-            if let Some((length, low)) = longest
-                && length > 0.0
-            {
-                found.push((length, (u, 0.5f64.mul_add(length, low))));
-            }
-        }
-        found.compact_sort_by(|a, b| b.0.total_cmp(&a.0));
-        found.into_iter().map(|(_, uv)| uv).collect()
-    }
-
     /// Whether the outline is its own bounding rectangle in the chart: every
     /// sample lies on one of the rectangle's sides.
     pub fn is_chart_rectangle(&self) -> bool {
@@ -217,6 +181,64 @@ impl ChartLoop {
                 || (q.y() - self.hi.y()).abs() <= RECTANGLE_EPS
         })
     }
+}
+
+/// Candidate interior points of a face bounded by `loops` (the outer
+/// outline first, then its holes), in the chart: on each of `columns` chart
+/// lines `u = const` evenly spaced across the outer outline's box, the
+/// middle of every stretch of that line inside the outer outline and
+/// outside every hole (even–odd over all their crossings, each hole read at
+/// every periodic image of the line within its own lift), longest stretch
+/// first.
+///
+/// Candidates only, read off the sampled outlines: a caller that needs a
+/// point on the face decides each one before using it.
+pub fn column_middles(loops: &[ChartLoop], columns: usize) -> Vec<(f64, f64)> {
+    let Some(outer) = loops.first() else {
+        return Vec::new();
+    };
+    // Where the chart line `u` crosses `outline`.
+    let crossings = |outline: &ChartLoop, u: f64, levels: &mut Vec<f64>| {
+        let n = outline.uv.len();
+        for i in 0..n {
+            let (a, b) = (outline.uv[i], outline.uv[(i + 1) % n]);
+            if (a.x() <= u) != (b.x() <= u) {
+                levels.push((u - a.x()).mul_add((b.y() - a.y()) / (b.x() - a.x()), a.y()));
+            }
+        }
+    };
+    let mut found: Vec<(f64, (f64, f64))> = Vec::new();
+    for k in 0..columns {
+        #[allow(clippy::cast_precision_loss)]
+        let f = (k as f64 + 0.5) / columns as f64;
+        let u = (outer.hi.x() - outer.lo.x()).mul_add(f, outer.lo.x());
+        let mut levels = Vec::new();
+        crossings(outer, u, &mut levels);
+        for hole in &loops[1..] {
+            // The images of the line within the hole's lift: a lift spans at
+            // most a few periods, so the count is small and finite.
+            let first = ((hole.lo.x() - u) / TAU).ceil();
+            let last = ((hole.hi.x() - u) / TAU).floor();
+            if !(first.is_finite() && last.is_finite()) {
+                continue;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let (first, last) = (first as i64, last as i64);
+            for turn in first..=last {
+                #[allow(clippy::cast_precision_loss)]
+                crossings(hole, TAU.mul_add(turn as f64, u), &mut levels);
+            }
+        }
+        levels.compact_sort_by(f64::total_cmp);
+        for pair in levels.chunks_exact(2) {
+            let length = pair[1] - pair[0];
+            if length > 0.0 {
+                found.push((length, (u, 0.5f64.mul_add(length, pair[0]))));
+            }
+        }
+    }
+    found.compact_sort_by(|a, b| b.0.total_cmp(&a.0));
+    found.into_iter().map(|(_, uv)| uv).collect()
 }
 
 /// Whether `surface`'s chart is periodic in `v` as well as `u`. `None` for

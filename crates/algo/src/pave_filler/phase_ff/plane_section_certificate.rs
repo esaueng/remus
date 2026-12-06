@@ -1609,6 +1609,7 @@ pub(super) fn certify_hole(
 /// The outline of a planar face, read exactly against a closed section
 /// lying in its plane, for proving spans of the section off the face.
 pub(super) struct OutlineSide {
+    conic: SectionConic,
     frame: PlaneFrame,
     outline: Vec<PlanarLoopEdge>,
     band: f64,
@@ -1642,6 +1643,7 @@ impl OutlineSide {
             model,
         )?;
         Some(Self {
+            conic,
             frame,
             outline: read.outline,
             band: model.band,
@@ -1650,24 +1652,41 @@ impl OutlineSide {
     }
 
     /// Whether the span `(t0, t1)` of the section (parameters of the
-    /// section the outline was read against, at most a turn apart), with
-    /// midpoint `mid`, is proved to lie outside the outline.
+    /// section the outline was read against, at most a turn apart) is
+    /// proved to lie outside the outline.
     ///
-    /// Only a span that comes near the outline at its ends alone qualifies:
-    /// every closed-form stretch of the section within the band of an
-    /// outline edge that reaches into the span must hold one of its ends.
-    /// Such a span crosses the outline nowhere inside, so its midpoint
-    /// decides its side. A span the caller split at fewer points than the
-    /// outline crosses it (a collector that set its crossings aside) runs
-    /// in and out of the face, and is never proved off it.
-    pub(super) fn span_outside(&self, (t0, t1): (f64, f64), mid: Point3) -> bool {
-        let clear_inside = self.near.iter().all(|stretch| {
-            stretch
-                .overlaps(t0, t1)
-                .into_iter()
-                .all(|(lo, hi)| lo <= t0 || hi >= t1)
-        });
-        clear_inside && self.outside(mid)
+    /// The section changes side of the outline only where it crosses it,
+    /// and every crossing lies in a closed-form stretch within the band of
+    /// an outline edge. Between those stretches the span runs in gaps
+    /// farther than the band from the outline, each wholly on one side; the
+    /// span is off the face when every gap's middle is proved outside. A
+    /// stretch the section only grazes (a near miss inside the band) has
+    /// outside gaps on both sides and does not keep the span; one it
+    /// crosses at (a crossing the caller did not split at, e.g. one the
+    /// collector set aside) has an inside gap beyond it and does. A span
+    /// with no gap at all, within the band throughout, is never proved off.
+    pub(super) fn span_outside(&self, (t0, t1): (f64, f64)) -> bool {
+        let mut near: Vec<(f64, f64)> = self
+            .near
+            .iter()
+            .flat_map(|stretch| stretch.overlaps(t0, t1))
+            .collect();
+        near.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut gaps = Vec::with_capacity(near.len() + 1);
+        let mut from = t0;
+        for (lo, hi) in near {
+            if lo > from {
+                gaps.push((from, lo));
+            }
+            from = from.max(hi);
+        }
+        if t1 > from {
+            gaps.push((from, t1));
+        }
+        !gaps.is_empty()
+            && gaps
+                .iter()
+                .all(|&(lo, hi)| self.outside(self.conic.point(0.5 * (lo + hi))))
     }
 
     /// Whether `p`, a point of the section, is proved to lie outside the

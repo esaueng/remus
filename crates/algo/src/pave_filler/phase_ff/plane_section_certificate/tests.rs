@@ -1100,9 +1100,9 @@ fn a_point_past_a_disc_inside_its_box_is_proved_off_the_outline() {
             (90.0, 360.0 - crossing, true),
             (-crossing, crossing, false),
         ] {
-            let (range, mid) = span(from, to);
+            let (range, _) = span(from, to);
             assert_eq!(
-                outline.span_outside(range, mid),
+                outline.span_outside(range),
                 off,
                 "{case}: span {from}° .. {to}°"
             );
@@ -1112,8 +1112,54 @@ fn a_point_past_a_disc_inside_its_box_is_proved_off_the_outline() {
         let (range, mid) = span(90.0, 420.0);
         assert!(outline.outside(mid), "{case}");
         assert!(
-            !outline.span_outside(range, mid),
+            !outline.span_outside(range),
             "{case}: a span crossing the rim proved off the cap"
         );
     }
+}
+
+/// A near miss is not a crossing. The face is the union of `[−3, 3] ×
+/// [0.6, 3]` and `[1 + 5e-8, 3] × [−3, 0.6]`; the unit circle crosses it
+/// only at `(±0.8, 0.6)`. Its lower arc, through `(0, −1)`, is off the face
+/// all the way, though near `(1, 0)` it passes within the band of the edge
+/// `x = 1 + 5e-8` without crossing it. The upper arc is on the face.
+#[test]
+fn a_span_that_only_grazes_an_edge_is_still_proved_off_the_outline() {
+    let tol = Tolerance::new();
+    let gap = 5e-8;
+    let corners = [
+        (-3.0, 0.6),
+        (1.0 + gap, 0.6),
+        (1.0 + gap, -3.0),
+        (3.0, -3.0),
+        (3.0, 3.0),
+        (-3.0, 3.0),
+    ];
+    let mut topo = Topology::new();
+    let outer = polygon_wire(&mut topo, &corners, 0.0);
+    let face = topo.add_face(Face::new(outer, Vec::new(), plane_at(0.0)));
+    let circle = Circle3D::new(Point3::new(0.0, 0.0, 0.0), Z, 1.0).unwrap();
+    let section = EdgeCurve::Circle(circle.clone());
+    let outline = OutlineSide::read(&topo, face, &section, tol).expect("a straight outline");
+    // The near miss is within the band: it is a stretch, not a gap.
+    let near_miss = circle.project(Point3::new(1.0, 0.0, 0.0));
+    assert!(
+        outline
+            .near
+            .iter()
+            .any(|stretch| stretch.clearance(near_miss) == 0.0),
+        "the near miss is not within the band"
+    );
+    let t = |x: f64, y: f64| circle.project(Point3::new(x, y, 0.0));
+    let (right, left) = (t(0.8, 0.6), t(-0.8, 0.6));
+    let lower = (left, right + TAU * f64::from(u8::from(right < left)));
+    let upper = (right, left + TAU * f64::from(u8::from(left < right)));
+    assert!(
+        outline.span_outside(lower),
+        "the lower arc kept on the face"
+    );
+    assert!(
+        !outline.span_outside(upper),
+        "the upper arc proved off the face"
+    );
 }

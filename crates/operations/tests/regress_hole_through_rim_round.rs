@@ -273,3 +273,47 @@ fn hole_on_the_cap_outline_cuts_at_every_seam_angle() {
         cut_exactly(&format!("seam {k}/12 turn"), SMALL_ROUNDED, hole);
     }
 }
+
+/// The plane-outline drop through production dispatch: a slab whose top is
+/// the diagonal rectangle `|x + y| ≤ 1` by `|x − y| ≤ 4` (1 thick), cut by
+/// a unit cylinder on its middle. The cylinder's circle on the top crosses
+/// the rectangle at 0°, 90°, 180° and 270°, evenly spaced hits the
+/// closed-circle collector would set aside as an inscribed polygon; a
+/// straight outline is trimmed at its exact line crossings instead, at
+/// every seam angle of the cylinder off those crossings. The removed
+/// volume is the disc's part inside the strip, `1 + π/2`.
+#[test]
+fn diagonal_slab_hole_cuts_exactly_whatever_the_seam() {
+    use remus_operations::primitives::make_box;
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    // A seam at 90° lies on a crossing and refuses (before this branch
+    // too); the other crossings and every angle between them cut.
+    for degrees in [0.0_f64, 45.0, 135.0, 180.0, 225.0, 270.0, 315.0] {
+        let mut topo = Topology::new();
+        let slab = make_box(&mut topo, 2.0 * half, 4.0, 1.0).unwrap();
+        transform_solid(&mut topo, slab, &Mat4::translation(-half, -2.0, -1.0)).unwrap();
+        transform_solid(&mut topo, slab, &Mat4::rotation_z(FRAC_PI_2 / 2.0)).unwrap();
+        let tool = make_cylinder(&mut topo, 1.0, 3.0).unwrap();
+        transform_solid(&mut topo, tool, &Mat4::rotation_z(degrees.to_radians())).unwrap();
+        transform_solid(&mut topo, tool, &Mat4::translation(0.0, 0.0, -2.0)).unwrap();
+        let context = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+        let result = boolean_with_context(&mut topo, BooleanOp::Cut, slab, tool, &context)
+            .unwrap_or_else(|e| panic!("seam {degrees}°: exact-only cut refused: {e}"));
+        assert!(
+            matches!(result.quality, BooleanQuality::Exact),
+            "seam {degrees}°"
+        );
+        let validation = validate_solid(&topo, result.solid).unwrap();
+        assert!(
+            validation.is_valid(),
+            "seam {degrees}°: {:?}",
+            validation.issues
+        );
+        let expected = 8.0 * half - (1.0 + FRAC_PI_2);
+        let measured = solid_volume(&topo, result.solid, 1e-3).unwrap();
+        assert!(
+            (measured - expected).abs() <= VOLUME_REL * expected,
+            "seam {degrees}°: cut measures {measured}, oracle {expected}"
+        );
+    }
+}
