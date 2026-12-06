@@ -110,13 +110,12 @@ fn notch_chamfer_refusal_is_unchanged() {
 #[test]
 fn scaling_notch_chamfer_refusal_skips_the_coincident_certificate() {
     for lug in [false, true] {
-        remus_algo::perf::reset();
+        let _ = remus_algo::perf::take_chart_pair_checks();
         let error = refused_chamfer(lug, 1.0);
         assert_eq!(error.to_string(), REFUSAL);
-        let pairs = remus_algo::perf::snapshot().chart_certificate_pair_checks;
         assert!(
-            pairs < 100_000,
-            "the refused chamfer examined {pairs} certificate pairs (lug: {lug})"
+            remus_algo::perf::take_chart_pair_checks() < 100_000,
+            "the refused chamfer examines a bounded number of chart pairs (lug: {lug})"
         );
     }
 }

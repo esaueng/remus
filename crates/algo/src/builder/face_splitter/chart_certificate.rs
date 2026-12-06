@@ -1531,7 +1531,7 @@ fn certify_with_pair_budget(
                     decline!();
                 }
                 *pairs_left -= 1;
-                crate::perf::bump_chart_certificate_pair_check();
+                crate::perf::bump_chart_pair_check();
                 if by[2] > bx[3] + g || bx[2] > by[3] + g {
                     continue;
                 }

@@ -283,31 +283,42 @@ pub(super) fn without_coincident_gate<R>(f: impl FnOnce() -> R) -> R {
 /// matching span of the other and shares neither, and spans at a common node
 /// leave it in the same direction. It therefore declines such an
 /// arrangement whatever its budget.
+///
+/// Each straight piece is keyed by its two nodes and its two end points,
+/// each pair in a fixed order, so two pieces are one segment exactly when
+/// their keys are equal. The keys are sorted and adjacent ones compared:
+/// `O(n log n)` however many pieces share their nodes (thousands of rulings
+/// welded onto two nodes, say), each comparison counted by
+/// [`crate::perf::bump_chart_coincidence_comparison`].
 fn coincident_straight_pieces(edges: &[GraphEdge]) -> bool {
+    /// Lower node, higher node, lower end point, higher end point.
+    type Key = (usize, usize, [u64; 3], [u64; 3]);
     let bits = |p: Point3| [p.x().to_bits(), p.y().to_bits(), p.z().to_bits()];
-    let ends = |i: usize| (bits(edges[i].piece.p3_a), bits(edges[i].piece.p3_b));
-    // (lower node, higher node, edge index) of every straight piece.
-    let mut straight: Vec<(usize, usize, usize)> = edges
+    let mut keys: Vec<Key> = edges
         .iter()
-        .enumerate()
-        .filter(|&(i, e)| {
-            let (s, t) = ends(i);
-            matches!(e.piece.curve, EdgeCurve::Line) && e.node_a != e.node_b && s != t
+        .filter_map(|e| {
+            let (s, t) = (bits(e.piece.p3_a), bits(e.piece.p3_b));
+            (matches!(e.piece.curve, EdgeCurve::Line) && e.node_a != e.node_b && s != t).then(
+                || {
+                    (
+                        e.node_a.min(e.node_b),
+                        e.node_a.max(e.node_b),
+                        s.min(t),
+                        s.max(t),
+                    )
+                },
+            )
         })
-        .map(|(i, e)| (e.node_a.min(e.node_b), e.node_a.max(e.node_b), i))
         .collect();
-    straight.compact_sort_unstable();
-    straight
-        .chunk_by(|x, y| (x.0, x.1) == (y.0, y.1))
-        .any(|group| {
-            group.iter().enumerate().any(|(k, &(_, _, i))| {
-                let (s, t) = ends(i);
-                group[k + 1..].iter().any(|&(_, _, j)| {
-                    let (u, v) = ends(j);
-                    (s == u && t == v) || (s == v && t == u)
-                })
-            })
-        })
+    // Equal keys are identical, so the order of ties never matters.
+    keys.compact_sort_unstable_by(|x, y| {
+        crate::perf::bump_chart_coincidence_comparison();
+        x.cmp(y)
+    });
+    keys.windows(2).any(|pair| {
+        crate::perf::bump_chart_coincidence_comparison();
+        pair[0] == pair[1]
+    })
 }
 
 /// Certify and trace the arrangement, emitting one sub-face per region.

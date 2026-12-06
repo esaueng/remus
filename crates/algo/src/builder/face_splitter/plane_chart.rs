@@ -482,7 +482,7 @@ mod tests {
     use super::super::chart_arrangement::without_coincident_gate;
     use super::{ChartSplit, split_plane_face_by_chart};
     use crate::ds::Rank;
-    use crate::perf::take_chart_certificate_pair_checks;
+    use crate::perf::take_chart_pair_checks;
 
     /// The `[0, 10]²` square, its corners at tolerance 1e-7, moved by `[x, y, height]`, on the plane
     /// `z = height`.
@@ -788,20 +788,20 @@ mod tests {
             [corner.clone(), across.clone(), across.clone()],
             [corner.clone(), across.clone(), reversed],
         ] {
-            let _ = take_chart_certificate_pair_checks();
+            let _ = take_chart_pair_checks();
             assert!(matches!(split(&twice), ChartSplit::Unsupported));
             assert_eq!(
-                take_chart_certificate_pair_checks(),
+                take_chart_pair_checks(),
                 0,
                 "the coincident sections are declined before the certificate runs"
             );
             // Oracle: the certificate itself declines the same arrangement,
             // after spending its whole pair budget.
-            let certified = without_coincident_gate(|| split(&twice));
-            assert!(matches!(certified, ChartSplit::Unsupported));
+            let ungated = without_coincident_gate(|| split(&twice));
+            assert!(matches!(ungated, ChartSplit::Unsupported));
             assert!(
-                take_chart_certificate_pair_checks() >= 1_000_000,
-                "the certificate bisects the coincident sections to its budget"
+                take_chart_pair_checks() >= 1_000_000,
+                "the ungated chart bisects the coincident sections to its budget"
             );
         }
 
@@ -811,10 +811,9 @@ mod tests {
             panic!("the sections without the duplicate are certified");
         };
         assert_eq!(parts.len(), 2);
-        let pairs = take_chart_certificate_pair_checks();
         assert!(
-            (1..10_000).contains(&pairs),
-            "certifying the face examined {pairs} pairs"
+            (1..10_000).contains(&take_chart_pair_checks()),
+            "splitting the face examines a bounded number of pairs"
         );
     }
 }
