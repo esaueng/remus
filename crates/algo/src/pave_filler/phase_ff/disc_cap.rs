@@ -17,10 +17,13 @@
 //! φ = atan2(D·v, D·u).
 //! ```
 //!
-//! The distance is greatest at `φ` and least at `φ + π`, and is at least a
-//! radius `ρ` exactly on the one closed arc `φ ± acos((ρ² − K) / M)`.
+//! The distance is greatest at `φ` and least at `φ + π`. Over a span that
+//! does not hold `φ + π` it is least at one of the span's ends; over one
+//! that does, it is least there, at `|D| − r` in magnitude. Every
+//! comparison is made with the rounding of the squared distance allowed for
+//! against the decision, so a span is dropped only when it is provably off.
 
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 use remus_math::curves::Circle3D;
 use remus_math::tolerance::Tolerance;
@@ -42,21 +45,27 @@ pub(super) struct DiscCap {
     k: f64,
     m: f64,
     phase: f64,
+    /// `(|D| − r)²`, the least squared distance.
+    nearest: f64,
     /// The rim's radius less the band, and plus it.
     inner: f64,
     outer: f64,
-    /// A bound on the rounding error of a squared distance read from the
-    /// sinusoid or from an evaluated point, as a fraction of `m`: a
-    /// threshold within it of `±1` is not decided.
-    slack: f64,
+    /// A bound on the error of every squared distance read here, from the
+    /// sinusoid or from an evaluated point, against the section and the
+    /// disc's projection into its plane.
+    error: f64,
+    /// A bound on the error of `phase`, and of reducing a span's ends
+    /// against it, per unit of their magnitude.
+    turn: f64,
 }
 
 impl DiscCap {
     /// Read `face` against `section`: `None` unless the face has no holes
     /// and its outer loop is one edge, a whole circle, lying in the
     /// section's plane, and the section neither runs concentric with the rim
-    /// nor comes within the band of tangency to it (inside or out). `None`
-    /// means "not decided here": the caller keeps its own decision.
+    /// nor comes within the band of tangency to it (inside or out), and the
+    /// rounding of its squared distances is well under the band's margin.
+    /// `None` means "not decided here": the caller keeps its own decision.
     pub(super) fn read(
         topo: &Topology,
         face: FaceId,
@@ -82,14 +91,15 @@ impl DiscCap {
             return None;
         }
         let r = section.radius();
-        let coord = (section.center() - Point3::new(0.0, 0.0, 0.0)).length() + r;
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let coord = (section.center() - origin).length() + r;
         let band = SectionTolerance::at(tol.linear, coord).band;
         // The rim lies in the section's plane: parallel normals, and its
-        // centre on the plane.
+        // centre on the plane. What is left of either is allowed for below.
         let normal = section.normal();
-        if normal.cross(rim.normal()).length() > tol.angular
-            || normal.dot(rim.center() - section.center()).abs() > band
-        {
+        let tilt = normal.cross(rim.normal()).length();
+        let lift = normal.dot(rim.center() - section.center()).abs();
+        if !(tilt <= tol.angular && lift <= band) {
             return None;
         }
         let rim_radius = rim.radius();
@@ -100,27 +110,32 @@ impl DiscCap {
         // Concentric, or within the band of it: the distance is constant to
         // within the band and no span is told from another. A rim within
         // the band of its centre bounds no disc to read.
-        if !apart.is_finite() || apart <= band || inner <= 0.0 {
+        if !(apart.is_finite() && apart > band && inner > 0.0) {
             return None;
         }
         let (nearest, farthest) = ((apart - r).abs(), apart + r);
         // Within the band of tangency to the rim (either side), the two
-        // crossings cannot be told from one touch.
-        if (nearest - rim_radius).abs() <= band || (farthest - rim_radius).abs() <= band {
+        // crossings cannot be told from one touch. (A decline only; the
+        // decisions below carry their own allowance.)
+        if !((nearest - rim_radius).abs() > band && (farthest - rim_radius).abs() > band) {
             return None;
         }
         let (k, m) = (apart.mul_add(apart, r * r), 2.0 * r * apart);
-        // The squared distance carries rounding of a few ulps of `k + m`
-        // from the sinusoid, and of `2 (apart + r)` times the rounding of
-        // the centres' offset (a few ulps of the coordinates) from either
-        // reading. Unless that is well under the band's own margin in
-        // squared distance, `R² − (R − band)²`, the decision cannot be
-        // trusted, and the disc is not read: a section circle vastly larger
-        // than the disc, or far from the origin against a small one, keeps
-        // the writer's own decision.
-        let extent = (section.center() - Point3::new(0.0, 0.0, 0.0)).length()
-            + (rim.center() - Point3::new(0.0, 0.0, 0.0)).length();
-        let error = 16.0 * f64::EPSILON * (k + m + 2.0 * (apart + r) * extent);
+        // Every squared distance read here is off the true one by at most:
+        // - ulps of `k + m` from the sinusoid (its terms, the cosine, the
+        //   reduction of its argument; `t` stays within a few turns);
+        // - `(apart + r)` times ulps of the coordinates, from the centres'
+        //   offset and from evaluating a point;
+        // - the disc's centre off the section's plane (`lift²`, in the
+        //   evaluated point) and its rim tilted out of it (`(R · tilt)²`).
+        let extent = (section.center() - origin).length() + (rim.center() - origin).length();
+        let error = 64.0 * f64::EPSILON * (k + m + (apart + r) * (extent + r))
+            + lift * lift
+            + (rim_radius * tilt) * (rim_radius * tilt);
+        // Unless that is well under the band's own margin in squared
+        // distance, `R² − (R − band)²`, nothing can be decided: a section
+        // circle vastly larger than the disc, or far from the origin against
+        // a small one, keeps the writer's own decision.
         let margin = band * (2.0 * rim_radius - band);
         if !(error.is_finite() && error <= 0.25 * margin) {
             return None;
@@ -131,14 +146,16 @@ impl DiscCap {
             k,
             m,
             phase: dv.atan2(du),
+            nearest: (apart - r) * (apart - r),
             inner,
             outer,
-            slack: error / m,
+            error,
+            turn: 64.0 * f64::EPSILON * (1.0 + extent / apart),
         })
     }
 
     /// The squared distance from the disc centre to the section at `t`,
-    /// read from the sinusoid and from the evaluated point; the smaller.
+    /// read from the sinusoid and from the evaluated point: the smaller.
     fn squared(&self, t: f64) -> f64 {
         let point = self.section.evaluate(t) - self.centre;
         self.m
@@ -147,26 +164,23 @@ impl DiscCap {
     }
 
     /// Whether the span `(t0, t1)` of the section (its parameters, at most
-    /// a turn apart) is proved off the disc.
+    /// a turn apart) is proved off the disc: the section is farther than
+    /// `R − band` from the disc's centre everywhere on it, and farther than
+    /// `R + band` at its middle, each by more than the rounding bound.
     ///
-    /// The squared distance is a sinusoid, so the section lies at least
-    /// `R − band` from the disc centre exactly on one closed arc about its
-    /// farthest point, `phase ± acos(((R − band)² − k) / m)` (the whole
-    /// turn when its nearest point is that far). The span is off the disc
-    /// when it lies wholly on that arc and its middle lies more than the
-    /// band past the rim.
-    ///
-    /// - An end on the rim (a split at a crossing) is at distance `R`
-    ///   within rounding, inside that arc: it ends the span there. No other
-    ///   allowance is made at the ends.
-    /// - A span reaching into the disc deeper than the band anywhere is not
-    ///   on the arc, and is never proved off, whichever split points bound
-    ///   it: the disc's inside is one arc of the section, so a span can
-    ///   only enter it through an end or hold it whole.
+    /// - The least distance over the span is at an end, or at the section's
+    ///   nearest point `phase + π` when the span holds it. Whether it does is
+    ///   read with the rounding of `phase` and of the ends allowed for, and
+    ///   in doubt the nearest point counts. No arc end is computed, so no
+    ///   `acos` is read near its edge.
+    /// - An end on the rim (a split at a crossing) is at distance `R`, a
+    ///   margin of `R² − (R − band)²` (four times the rounding bound or
+    ///   more) clear of the floor: it ends the span there.
+    /// - A span reaching into the disc deeper than the band is never proved
+    ///   off, whichever split points bound it.
     /// - The middle's clearance keeps a span lying within the band of the
-    ///   rim throughout (a hair beside a crossing). It is read both from the
-    ///   sinusoid and from the evaluated point, and both must clear.
-    /// - A threshold within rounding of `±1` keeps the span.
+    ///   rim throughout (a hair beside a crossing); both its readings must
+    ///   clear `(R + band)²` by the bound.
     pub(super) fn span_off(&self, (t0, t1): (f64, f64)) -> bool {
         let length = t1 - t0;
         // The writer validates its spans as at most a turn; a whole turn
@@ -174,21 +188,19 @@ impl DiscCap {
         if !(length > 0.0 && length.is_finite()) {
             return false;
         }
-        let threshold = self.inner.mul_add(self.inner, -self.k) / self.m;
-        // At a tangency of the circle `R − band` the arc's ends are not
-        // decided: keep the span.
-        if (threshold.abs() - 1.0).abs() <= self.slack || threshold.is_nan() {
-            return false;
+        let slack = self.turn * (1.0 + t0.abs() + t1.abs());
+        let nearest_at = self.phase + PI;
+        let holds_nearest = length + 2.0 * slack >= TAU
+            || (nearest_at - (t0 - slack)).rem_euclid(TAU) <= length + 2.0 * slack;
+        let mut least = self.squared(t0).min(self.squared(t1));
+        if holds_nearest {
+            least = least.min(self.nearest);
         }
-        if threshold > -1.0 {
-            // The arc `phase ± reach`; never the whole turn here.
-            let reach = threshold.min(1.0).acos();
-            let from = (t0 - (self.phase - reach)).rem_euclid(TAU);
-            if from + length > 2.0 * reach {
-                return false;
-            }
-        }
-        self.squared(0.5 * (t0 + t1)) > self.outer * self.outer
+        // The sinusoid's argument rounds with the ends' magnitude too.
+        let error = (4.0 * f64::EPSILON * self.m).mul_add(t0.abs() + t1.abs(), self.error);
+        let floor = self.inner.mul_add(self.inner, error);
+        let ceiling = self.outer.mul_add(self.outer, error);
+        least > floor && self.squared(0.5 * (t0 + t1)) > ceiling
     }
 }
 
@@ -347,6 +359,72 @@ mod tests {
         assert!(
             disc.as_ref().is_none_or(|disc| !disc.span_off(through)),
             "a span through the disc dropped: {disc:?}"
+        );
+    }
+
+    /// A section circle about `(x, 0, 0)` of radius `r`, its parameter zero
+    /// along `+x`, against the ⌀16 cap.
+    fn against_cap(x: f64, r: f64) -> (Topology, remus_topology::face::FaceId, Circle3D) {
+        let mut topo = Topology::new();
+        let face = cap(&mut topo, true);
+        let section =
+            Circle3D::new_with_ref(Point3::new(x, 0.0, 0.0), Z, r, Vec3::new(1.0, 0.0, 0.0))
+                .unwrap();
+        (topo, face, section)
+    }
+
+    /// A long, nearly straight section, radius 3700 about `(−3703.26, 0)`,
+    /// enters the ⌀16 cap. The span ending a hair past where it lies
+    /// `R − band` from the centre reaches 8.93e-11 inside that, where the
+    /// rounded arc end `φ ± acos(…)` put it on the arc. Its least distance,
+    /// read at its ends with the rounding allowed for, does not clear the
+    /// floor, and it is kept.
+    #[test]
+    fn a_span_past_the_floor_by_less_than_rounding_is_kept() {
+        let tol = Tolerance::new();
+        let (topo, face, section) = against_cap(-3703.26, 3700.0);
+        let span = (0.001_973_628_763_536, 0.002_000_655_790_553_164);
+        let inside = section.evaluate(0.001_973_628_763_546) - Point3::new(0.0, 0.0, 0.0);
+        assert!(inside.length() < 8.0 - 1e-7, "{}", inside.length());
+        let disc = DiscCap::read(&topo, face, &section, tol);
+        assert!(
+            disc.as_ref().is_none_or(|disc| !disc.span_off(span)),
+            "a span reaching inside the floor dropped: {disc:?}"
+        );
+    }
+
+    /// A ⌀6 section about `(−10, 0)` against the ⌀16 cap, read: a span
+    /// starting a hair inside the floor `R − band` (less than the rounding
+    /// bound in squared distance) is kept, and one starting 1e-6 outside it
+    /// is dropped.
+    #[test]
+    fn the_floor_is_read_with_its_rounding_allowed_for() {
+        let tol = Tolerance::new();
+        let (topo, face, section) = against_cap(-10.0, 3.0);
+        let disc = DiscCap::read(&topo, face, &section, tol).expect("read");
+        // |S(t)|² = 109 − 60 cos t.
+        let floor = 8.0 - 1e-7;
+        let at_floor = ((109.0 - floor * floor) / 60.0_f64).acos();
+        let depth = |t: f64| (section.evaluate(t) - Point3::new(0.0, 0.0, 0.0)).length();
+        assert!(depth(at_floor - 1e-14) < floor + 1e-12);
+        assert!(!disc.span_off((at_floor - 1e-14, std::f64::consts::PI)));
+        assert!(!disc.span_off((at_floor, std::f64::consts::PI)));
+        assert!(disc.span_off((at_floor + 1e-6, std::f64::consts::PI)));
+    }
+
+    /// A ⌀6 section about `(−10.999999867, 0)`, its nearest point
+    /// `1.33e-7` inside the ⌀16 cap's rim: the span about `t = 3.36e-4` has
+    /// its middle within rounding of `R + band`, read just over it both
+    /// ways. It is kept.
+    #[test]
+    fn a_middle_within_rounding_of_the_band_is_kept() {
+        let tol = Tolerance::new();
+        let (topo, face, section) = against_cap(-10.999_999_867, 3.0);
+        let span = (0.000_332_776_319_920_366_04, 0.000_339_442_986_587_032_7);
+        let disc = DiscCap::read(&topo, face, &section, tol);
+        assert!(
+            disc.as_ref().is_none_or(|disc| !disc.span_off(span)),
+            "a span within rounding of the band dropped: {disc:?}"
         );
     }
 
