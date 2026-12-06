@@ -225,7 +225,7 @@ def parse_member_features(tree: str, members: set[str]) -> dict[str, set[str]]:
 
 def member_features(packages: list[str] | None, members: set[str], extra: list[str] = ()) -> dict[str, set[str]]:
     tree = subprocess.check_output(
-        ["cargo", "tree", "--locked", *selection_args(packages), *extra, "-e", "features,normal,build,dev",
+        ["cargo", "tree", "--locked", "--color", "never", *selection_args(packages), *extra, "-e", "features,normal,build,dev",
          "--prefix", "none", "-f", "{p}|{f}"], cwd=ROOT, text=True)
     return parse_member_features(tree, members)
 

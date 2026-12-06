@@ -7,6 +7,7 @@ import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
@@ -276,6 +277,13 @@ class NativePartitionTests(unittest.TestCase):
         self.assertEqual(NATIVE.unified_features(workspace, group),
                          ["--features", "remus-math/wasm-fused-arithmetic"])
         self.assertEqual(NATIVE.unified_features(workspace, workspace), [])
+        # CI sets CARGO_TERM_COLOR=always, which would wrap ` (*)` in escape codes.
+        calls = []
+        with mock.patch.object(NATIVE.subprocess, "check_output",
+                               side_effect=lambda command, **_: calls.append(command) or tree):
+            self.assertEqual(NATIVE.member_features(["remus-math"], {"remus-math"}),
+                             {"remus-math": {"default", "serde", "wasm-fused-arithmetic"}})
+        self.assertIn(["--color", "never"], [calls[0][i:i + 2] for i in range(len(calls[0]))])
         self.assertEqual(NATIVE.build_args([], [], ["remus-math"], ["--features", "remus-math/x"])[3:7],
                          ["-p", "remus-math", "--features", "remus-math/x"])
 
