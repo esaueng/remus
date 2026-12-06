@@ -62,10 +62,10 @@ pub fn retain_nondegenerate_triangles(mesh: &mut remus_operations::tessellate::T
 
 /// Test the three signed projected areas without squaring them. The
 /// orientation predicate resolves cancellation that can leave a nonzero
-/// rounding residue even for exactly collinear vertices. A projected area
-/// that overflows to an infinity is still nonzero; only a NaN (an overflowed
-/// difference cancelled against another) is undecided, and is decided again
-/// on the vertices scaled by an exact power of two.
+/// rounding residue even for exactly collinear vertices. The predicate is
+/// exact only while its differences and products stay finite, so a triangle
+/// with a non-finite projected area (vertices spread across more than about
+/// `1e154`) is dropped: it cannot be told from a collinear one.
 #[cfg(feature = "formats")]
 pub(crate) fn triangle_has_area(
     a: remus_math::vec::Point3,
@@ -81,22 +81,12 @@ pub(crate) fn triangle_has_area(
     {
         return false;
     }
-    let has_area = |scale: f64| {
-        let projected_areas = [(1, 2), (2, 0), (0, 1)].map(|(u, v)| {
-            let project = |point: Point3| Point2::new(point.0[u] * scale, point.0[v] * scale);
-            orient2d(project(a), project(b), project(c))
-        });
-        if projected_areas.iter().any(|area| area.is_nan()) {
-            None
-        } else {
-            Some(projected_areas.iter().any(|&area| area != 0.0))
-        }
-    };
-    // 2^-600 brings every finite coordinate under 2^424, so no difference
-    // or product in the predicate can overflow on the retry.
-    has_area(1.0)
-        .or_else(|| has_area(2.0_f64.powi(-600)))
-        .unwrap_or(false)
+    let projected_areas = [(1, 2), (2, 0), (0, 1)].map(|(u, v)| {
+        let project = |point: Point3| Point2::new(point.0[u], point.0[v]);
+        orient2d(project(a), project(b), project(c))
+    });
+    projected_areas.iter().all(|area| area.is_finite())
+        && projected_areas.iter().any(|&area| area != 0.0)
 }
 
 /// Errors from data exchange operations.
@@ -188,23 +178,26 @@ mod tests {
     }
 
     #[test]
-    fn export_mesh_filter_keeps_triangles_whose_differences_overflow() {
-        // Measured from `c`, the x difference overflows; the triangle's
-        // area (height 1e-10 over a 2e308 base) is nonzero in every vertex
-        // order.
-        let a = Point3::new(0.0, 0.0, 0.0);
-        let b = Point3::new(1.0e308, 0.0, 0.0);
-        let c = Point3::new(-1.0e308, 1.0e-10, 0.0);
-        for [p, q, r] in [[a, b, c], [b, c, a], [c, a, b], [b, a, c]] {
-            assert!(super::triangle_has_area(p, q, r));
-        }
-        // Exactly collinear vertices spanning more than `f64::MAX` stay
-        // degenerate: the overflowed differences cancel into NaN first.
-        let p = Point3::new(-1.0e308, -1.0e308, 0.0);
-        let q = Point3::new(0.0, 0.0, 0.0);
-        let r = Point3::new(1.0e308, 1.0e308, 0.0);
-        for [p, q, r] in [[p, q, r], [q, r, p], [r, p, q]] {
-            assert!(!super::triangle_has_area(p, q, r));
+    fn export_mesh_filter_never_keeps_a_collinear_facet_whose_differences_overflow() {
+        // Each middle vertex is the exact midpoint of the other two; their
+        // differences overflow, and the facet must not be read as nonzero.
+        let m = 1.0e308;
+        let tiny = 2.0_f64.powi(-475);
+        for [p, q, r] in [
+            [
+                Point3::new(m, 1.0, 1.0),
+                Point3::new(0.0, 0.5, 0.5),
+                Point3::new(-m, 0.0, 0.0),
+            ],
+            [
+                Point3::new(m, 2.0 * tiny, 0.0),
+                Point3::new(0.0, tiny, 0.0),
+                Point3::new(-m, 0.0, 0.0),
+            ],
+        ] {
+            for [p, q, r] in [[p, q, r], [q, r, p], [r, p, q]] {
+                assert!(!super::triangle_has_area(p, q, r));
+            }
         }
     }
 
