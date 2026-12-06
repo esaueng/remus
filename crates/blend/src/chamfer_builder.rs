@@ -1416,8 +1416,9 @@ fn assemble_closed_rim(
 /// Fuzz Smoke run 47648369998: a box edge's band, chamfered together with a
 /// boss rim, wound against both its neighbours and the body read 0.071 short).
 /// The plane is turned to agree with the winding (Newell's normal over every
-/// edge sampled across its whole trim); a band whose winding is degenerate
-/// is left as it is.
+/// edge sampled across its whole stored trim); a band whose winding is
+/// degenerate, or one of whose edges has no stored parameter range, is left
+/// as it is.
 ///
 /// # Errors
 ///
@@ -1432,7 +1433,11 @@ fn orient_planar_band(topo: &mut Topology, band: FaceId) -> Result<(), BlendErro
         let edge = topo.edge(used.edge())?;
         let start = topo.vertex(edge.start())?.point();
         let end = topo.vertex(edge.end())?.point();
-        let (t0, t1) = edge.domain_with_endpoints(start, end);
+        // Read only the edge's stored parameter authority; a band edge without
+        // it leaves the band as it was.
+        let Ok((t0, t1)) = edge.strict_domain() else {
+            return Ok(());
+        };
         let first = loop_points.len();
         for i in 0..8 {
             let t = t0 + (t1 - t0) * f64::from(i) / 8.0;

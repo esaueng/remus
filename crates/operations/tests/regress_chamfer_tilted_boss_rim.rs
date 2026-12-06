@@ -203,7 +203,7 @@ fn box_edge_chamfered_with_a_tilted_boss_rim_is_exact_and_meshes_closed() {
             let edge = topo.edge(used.edge()).unwrap();
             let a = topo.vertex(edge.start()).unwrap().point();
             let b = topo.vertex(edge.end()).unwrap().point();
-            let (t0, t1) = edge.domain_with_endpoints(a, b);
+            let (t0, t1) = edge.strict_domain().unwrap();
             for i in 0..=16 {
                 let t = t0 + (t1 - t0) * f64::from(i) / 16.0;
                 let p = edge.curve().evaluate_with_endpoints(t, a, b);
