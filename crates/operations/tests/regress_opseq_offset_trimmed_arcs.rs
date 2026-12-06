@@ -306,3 +306,48 @@ fn whole_rim_primitives_of_the_same_seeds_still_offset() {
         assert!(solid_volume(&topo, result, 1e-4).unwrap() > before);
     }
 }
+
+/// A straight box edge stored as the first span of a spline that turns away
+/// after its trim is still a straight edge: the offset builds, exactly the
+/// `1.5³` cube. Review finding on #2212 (the check once read the whole net).
+#[test]
+fn a_spline_edge_bending_only_past_its_trim_still_offsets() {
+    use remus_math::nurbs::curve::NurbsCurve;
+    use remus_topology::edge::EdgeCurve;
+    use remus_topology::explorer::solid_edges;
+
+    let mut topo = Topology::new();
+    let solid = make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let x = Point3::new(1.0, 0.0, 0.0);
+    let (edge_id, forward) = solid_edges(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find_map(|id| {
+            let edge = topo.edge(id).unwrap();
+            let a = topo.vertex(edge.start()).unwrap().point();
+            let b = topo.vertex(edge.end()).unwrap().point();
+            if (a - origin).length() < 1e-12 && (b - x).length() < 1e-12 {
+                Some((id, true))
+            } else if (a - x).length() < 1e-12 && (b - origin).length() < 1e-12 {
+                Some((id, false))
+            } else {
+                None
+            }
+        })
+        .expect("the box has an edge from the origin along x");
+    let spline = NurbsCurve::new(
+        1,
+        vec![0.0, 0.0, 1.0, 2.0, 2.0],
+        vec![origin, x, Point3::new(1.0, 1.0, 1.0)],
+        vec![1.0; 3],
+    )
+    .unwrap();
+    let edge = topo.edge_mut(edge_id).unwrap();
+    edge.set_curve(EdgeCurve::NurbsCurve(spline));
+    edge.set_trim(Some(if forward { (0.0, 1.0) } else { (1.0, 0.0) }));
+
+    let result = offset_solid_v2(&mut topo, solid, 0.25).unwrap();
+    let volume = solid_volume(&topo, result, 1e-4).unwrap();
+    assert!((volume - 3.375).abs() <= 1e-9, "{volume}");
+}

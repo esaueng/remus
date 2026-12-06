@@ -24,6 +24,9 @@
 //! the same same-domain test on the offset carriers. Pairs with a NURBS
 //! carrier are left to phase 3, which has no section for them.
 
+use remus_math::MathError;
+use remus_math::nurbs::curve::NurbsCurve;
+use remus_math::nurbs::knot_ops::curve_split;
 use remus_math::vec::Point3;
 use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
@@ -91,7 +94,10 @@ pub fn refuse_trimmed_curved_edges(
             EdgeCurve::NurbsCurve(nurbs) => {
                 let start = topo.vertex(edge.start())?.point();
                 let end = topo.vertex(edge.end())?.point();
-                on_chord(nurbs.control_points(), start, end, tolerance.linear)
+                // Only the span the edge uses counts: a carrier that bends
+                // past its trim still bounds a straight edge.
+                trimmed_net(nurbs, edge.domain_with_endpoints(start, end))
+                    .is_none_or(|net| on_chord(&net, start, end, tolerance.linear))
             }
             EdgeCurve::Circle(_)
             | EdgeCurve::Ellipse(_)
@@ -111,6 +117,31 @@ fn unsupported(edge: EdgeId, curve: &EdgeCurve) -> OffsetError {
         edge,
         curve: curve.type_tag(),
     }
+}
+
+/// The control net of `curve` restricted to the parameter interval `domain`
+/// (either order), by splitting at its ends. `None` when the restriction
+/// cannot be formed, which the caller reads as "not shown curved" so the
+/// edge keeps the construction path it always had.
+fn trimmed_net(curve: &NurbsCurve, domain: (f64, f64)) -> Option<Vec<Point3>> {
+    let (lo, hi) = (domain.0.min(domain.1), domain.0.max(domain.1));
+    if !(lo.is_finite() && hi.is_finite()) {
+        return None;
+    }
+    let mut piece = curve.clone();
+    // A split within the knot epsilon of an end is refused as out of range:
+    // that end already bounds the span.
+    match curve_split(&piece, lo) {
+        Ok((_, right)) => piece = right,
+        Err(MathError::ParameterOutOfRange { .. }) => {}
+        Err(_) => return None,
+    }
+    match curve_split(&piece, hi) {
+        Ok((left, _)) => piece = left,
+        Err(MathError::ParameterOutOfRange { .. }) => {}
+        Err(_) => return None,
+    }
+    Some(piece.control_points().to_vec())
 }
 
 /// Whether every control point lies within `tolerance` of the infinite line
@@ -137,7 +168,6 @@ mod tests {
 
     use super::*;
     use remus_math::curves::Circle3D;
-    use remus_math::nurbs::curve::NurbsCurve;
     use remus_math::vec::Vec3;
     use remus_topology::test_utils::make_unit_cube_manifold;
 
@@ -201,5 +231,57 @@ mod tests {
         )
         .unwrap();
         assert!(on_chord(nurbs.control_points(), start, end, TOL));
+    }
+
+    /// The cube edge from `(0,0,0)` to `(1,0,0)` written as the first span of
+    /// a degree-one spline that turns towards `(1,1,1)` after it: the edge
+    /// is the straight segment, so the planes' joint builds as before.
+    /// Review finding on #2212.
+    #[test]
+    fn a_spline_that_bends_only_past_its_trim_is_straight() {
+        let mut topo = Topology::new();
+        let solid = make_unit_cube_manifold(&mut topo);
+        let edge_id = remus_topology::explorer::solid_edges(&topo, solid)
+            .unwrap()
+            .into_iter()
+            .find(|&id| {
+                let edge = topo.edge(id).unwrap();
+                let a = topo.vertex(edge.start()).unwrap().point();
+                let b = topo.vertex(edge.end()).unwrap().point();
+                let o = Point3::new(0.0, 0.0, 0.0);
+                let x = Point3::new(1.0, 0.0, 0.0);
+                ((a - o).length() < TOL && (b - x).length() < TOL)
+                    || ((a - x).length() < TOL && (b - o).length() < TOL)
+            })
+            .unwrap();
+        let forward = {
+            let edge = topo.edge(edge_id).unwrap();
+            topo.vertex(edge.start()).unwrap().point().x() < 0.5
+        };
+        let net = vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0, 1.0, 1.0),
+        ];
+        let spline = NurbsCurve::new(1, vec![0.0, 0.0, 1.0, 2.0, 2.0], net, vec![1.0; 3]).unwrap();
+        let edge = topo.edge_mut(edge_id).unwrap();
+        edge.set_curve(EdgeCurve::NurbsCurve(spline));
+        edge.set_trim(Some(if forward { (0.0, 1.0) } else { (1.0, 0.0) }));
+        let data = carriers(&topo, solid);
+        refuse_trimmed_curved_edges(&topo, solid, &data).unwrap();
+
+        // The same carrier trimmed across its bend is curved and refused.
+        topo.edge_mut(edge_id).unwrap().set_trim(Some(if forward {
+            (0.0, 1.5)
+        } else {
+            (1.5, 0.0)
+        }));
+        assert!(matches!(
+            refuse_trimmed_curved_edges(&topo, solid, &data),
+            Err(OffsetError::UnsupportedTrimmedCurvedEdge {
+                curve: "nurbs_curve",
+                ..
+            })
+        ));
     }
 }
