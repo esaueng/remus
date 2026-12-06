@@ -129,7 +129,7 @@ fn restored_arcs_cut_below_a_half_turn() {
 #[test]
 fn a_rim_restored_with_cut_arcs_is_the_same_body() {
     use super::{RestoredArcs, has_long_arc, remove_freshly_recognized_cluster};
-    use crate::blend_cluster::recognize_blend_cluster;
+    use crate::blend_cluster::recognize;
     use remus_topology::edge::EdgeCurve;
 
     let mut topo = Topology::new();
@@ -151,14 +151,20 @@ fn a_rim_restored_with_cut_arcs_is_the_same_body() {
     let rounded = fillet_cascade(&mut topo, boss, &rim, 1.0).unwrap().solid;
     let faces = solid_faces(&topo, rounded).unwrap();
     let wall = tagged(&topo, &faces, "cylinder")[0];
-    let cluster = recognize_blend_cluster(&topo, rounded, wall).unwrap();
-    let whole =
-        remove_freshly_recognized_cluster(&mut topo, rounded, &cluster, RestoredArcs::Predicted)
-            .unwrap();
+    let (cluster, errors) = recognize(&topo, rounded, wall).unwrap();
+    let whole = remove_freshly_recognized_cluster(
+        &mut topo,
+        rounded,
+        &cluster,
+        &errors,
+        RestoredArcs::Predicted,
+    )
+    .unwrap();
     let cut = remove_freshly_recognized_cluster(
         &mut topo,
         rounded,
         &cluster,
+        &errors,
         RestoredArcs::UnderHalfTurn,
     )
     .unwrap();

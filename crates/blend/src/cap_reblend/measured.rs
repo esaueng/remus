@@ -36,6 +36,14 @@ const LOFT_RADIUS_DRIFT: f64 = 1e-3;
 const LOFT_SAMPLES_PER_SPAN: usize = 4;
 /// Grid steps of the local projection seed search.
 const SEED_STEPS: usize = 8;
+/// Largest control-point coordinate up to which a carrier is projected
+/// onto where it is stored. The projection's Newton steps stop at an
+/// absolute `1e-10`; farther out the evaluation's own rounding (about
+/// `ε` of the coordinates) approaches that, Newton never settles, and the
+/// read fell back to a coarse grid node a station away. Past this a
+/// carrier is projected in the frame at its first control point, where
+/// its evaluation rounds at its own size ([`LocalFrame`]).
+const LOCAL_FRAME_ABOVE: f64 = 1024.0;
 
 /// A lofted circular-section carrier read off its surface.
 struct Loft<'a> {
@@ -114,9 +122,11 @@ impl<'a> Measured<'a> {
         }
     }
 
-    /// The carrier point closest to `point`, from `seeds` ([`Self::seeds`]).
+    /// The carrier point closest to `point`, from `seeds` ([`Self::seeds`]),
+    /// refined on `frame` (the carrier read where it lies, or in a local
+    /// frame far from the origin).
     #[allow(clippy::cast_precision_loss)]
-    fn project(&self, seeds: &[Seed], point: Point3) -> (f64, f64) {
+    fn project(&self, seeds: &[Seed], frame: &LocalFrame, point: Point3) -> (f64, f64) {
         let surface = self.surface();
         let mut nearest = (f64::INFINITY, 0_usize);
         for (index, seed) in seeds.iter().enumerate() {
@@ -141,8 +151,14 @@ impl<'a> Measured<'a> {
                 }
             }
         }
+        let (refined, point) = match frame {
+            LocalFrame::InPlace => (surface, point),
+            LocalFrame::Moved { anchor, surface } => {
+                (surface, Point3::new(0.0, 0.0, 0.0) + (point - *anchor))
+            }
+        };
         match remus_math::nurbs::projection::project_point_to_surface_seeded(
-            surface,
+            refined,
             point,
             1e-10,
             (seed.1, seed.2),
@@ -152,6 +168,41 @@ impl<'a> Measured<'a> {
             // neighbourhood, and the best there is.
             Ok(_) | Err(_) => (seed.1, seed.2),
         }
+    }
+}
+
+/// Where a carrier is refined on: in place, or (far from the origin) a copy
+/// of it with `anchor` moved to the origin, each control point less the
+/// anchor, which rounds at the carrier's size, not its placement. Parameters
+/// are the same in both.
+enum LocalFrame {
+    InPlace,
+    Moved {
+        anchor: Point3,
+        surface: NurbsSurface,
+    },
+}
+
+impl LocalFrame {
+    fn of(surface: &NurbsSurface) -> Self {
+        let net = surface.control_points();
+        let far = net.iter().flatten().any(|point| {
+            point.x().abs().max(point.y().abs()).max(point.z().abs()) > LOCAL_FRAME_ABOVE
+        });
+        let Some(anchor) = net.first().and_then(|row| row.first()).copied() else {
+            return Self::InPlace;
+        };
+        if !far {
+            return Self::InPlace;
+        }
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let moved = net
+            .iter()
+            .map(|row| row.iter().map(|point| origin + (*point - anchor)).collect())
+            .collect();
+        surface
+            .with_control_points(moved)
+            .map_or(Self::InPlace, |surface| Self::Moved { anchor, surface })
     }
 }
 
@@ -176,6 +227,7 @@ struct Seed {
 pub struct MeasuredCarrier<'a> {
     measured: Measured<'a>,
     seeds: std::cell::OnceCell<Vec<Seed>>,
+    frame: std::cell::OnceCell<LocalFrame>,
 }
 
 impl<'a> MeasuredCarrier<'a> {
@@ -187,6 +239,7 @@ impl<'a> MeasuredCarrier<'a> {
         Ok(Self {
             measured: Measured::read(face)?,
             seeds: std::cell::OnceCell::new(),
+            frame: std::cell::OnceCell::new(),
         })
     }
 
@@ -202,7 +255,10 @@ impl<'a> MeasuredCarrier<'a> {
     #[must_use]
     pub fn project(&self, point: Point3) -> (f64, f64) {
         let seeds = self.seeds.get_or_init(|| self.measured.seeds());
-        self.measured.project(seeds, point)
+        let frame = self
+            .frame
+            .get_or_init(|| LocalFrame::of(self.measured.surface()));
+        self.measured.project(seeds, frame, point)
     }
 
     /// [`sampled_section_centre_measured`] of `point`.

@@ -32,7 +32,7 @@ as Classify Changes finishes. Nothing waits for Repository Policy.
 | Tier | Jobs | Selected when |
 | --- | --- | --- |
 | always | Classify Changes, Repository Policy (the policy catalog, then a secrets scan of the run's new commits) | every run |
-| `heavy` | Test, Native tests (1/6 to 6/6), Clippy (also links the examples and compiles the fuzz targets), Complexity Guards, Approximation Census, WASM without optional I/O, Software Rendering | a PR or `main` push whose diff is neither only docs and metadata (docs, `.claude/`, `.github/` outside `workflows/`) nor only the committed packages |
+| `heavy` | Test (operations, kernel, rest), Native tests (operations 1/6 to 6/6, kernel 1/1, rest 1/2 and 2/2), Doc Tests, Clippy (also links the examples and compiles the fuzz targets), Complexity Guards, Approximation Census, WASM without optional I/O, Software Rendering | a PR or `main` push whose diff is neither only docs and metadata (docs, `.claude/`, `.github/` outside `workflows/`) nor only the committed packages |
 | `wasm` | WASM Build & Validate, WASM runtime suites, W9 Preflight, WASM Size Gate (PRs only) | a heavy run whose diff touches a WASM-affecting path: anything under `crates/`, `xtask/` or `tools/vs-bench/`, the root manifests and toolchain, the WASM-related workflows and scripts |
 | `full` | MSRV (1.88 for all crates except the native gauntlet, 1.93 for the gauntlet), Cargo Deny (licenses, sources and the RustSec advisories) | a heavy run whose diff touches `Cargo.toml`, `Cargo.lock`, `deny.toml`, `clippy.toml`, `rust-toolchain.toml`, `.cargo/`, `.config/` or `.github/workflows/` |
 | `docs` | Documentation (rustdoc and the mdBook) | every heavy run, every merge group with a source change, and a diff that touches docs |
@@ -116,15 +116,31 @@ not run Clippy or the native tests.
 
 ## Native tests in CI
 
-CI always runs the complete native suite. The Test job runs
-`scripts/ci_native.py archive`, which writes git-ignored harness files
-`tests/ci_harness_<n>.rs` in each package. Each harness includes that
-package's integration test files as modules, so a few dozen test binaries
-are linked instead of several hundred. Test also runs the doc tests. The
-six Native tests jobs each run one partition of that archive with
-`ci_native.py run --shard <i> --total 6`. A test that runs for minutes sets
-the length of its partition unless it starts first: give it a priority
-override in `.config/nextest.toml`.
+CI always runs the complete native suite. The build is split into three Test
+jobs, one per package group (`GROUPS` in `scripts/ci_native.py`):
+`operations` (`remus-operations`, the longest compile and most of the test
+time), `kernel` (the L0 to L2 crates, which never compile
+`remus-operations`) and `rest` (every other package). The groups build on
+separate runners at the same time instead of queueing on one runner's four
+cores. Each runs `scripts/ci_native.py archive --group <group>`, which
+writes git-ignored harness files `tests/ci_harness_<n>.rs` in each package.
+Each harness includes that package's integration test files as modules, so a
+few dozen test binaries are linked instead of several hundred. Doc tests run
+in their own Doc Tests job. The Native tests jobs each run one partition of
+their group's archive with `ci_native.py run --shard <i> --total <n>`: six
+for `operations`, one for `kernel`, two for `rest`. The split is by measured
+time, not by name: each partition deals the archive's tests out longest
+first to the least-loaded partition, using `.config/ci-test-durations.json`
+(tests of a second or more on CI), and starts its share longest first. A
+partition fails unless its JUnit report names exactly the tests it was
+dealt. A new slow test only costs balance until the file is refreshed from a
+CI run's `native-junit-*` artifacts:
+
+    gh run download <run-id> -p 'native-junit-*' -D /tmp/junit
+    python3 scripts/ci_native.py durations --junit /tmp/junit/*/junit.xml
+
+Each Test job also uploads Cargo's `--timings` report
+(`native-build-timings-<group>`).
 
 Consequence for reading CI logs: a test from `crates/operations/tests/<foo>.rs`
 is reported as `remus-operations::ci_harness_<n> foo::test_name`, not

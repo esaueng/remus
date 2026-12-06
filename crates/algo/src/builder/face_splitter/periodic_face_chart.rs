@@ -59,6 +59,7 @@ use super::chart_arrangement::{
     Authority, FaceChart, GraphEdge, Node, Piece, interior_clearance, node_for, trace_subfaces,
 };
 use super::chart_certificate::{CertConfig, ChartMap, exact_curve_supported};
+use super::trimmed_cylinder_chart::split_at_nodes;
 use crate::ds::Rank;
 use crate::periodic_chart::{
     self, BoundaryUse, ChartCarrier, PeriodicChart, Side, lift_continuous, unwrap_near,
@@ -910,6 +911,9 @@ fn partition_admitted(
         },
         min_clearance: interior_clearance(tol) / floor,
     };
+    if chart.periodic_u && matches!(carrier, ChartCarrier::Cylinder(_)) {
+        split_overlapping_rings(carrier, &mut edges, &mut nodes, merge, tol)?;
+    }
     let out = trace_subfaces(&face, &nodes, &edges)?;
     log::debug!(
         "periodic_face_chart: face {face_id:?} split into {} regions",
@@ -927,9 +931,7 @@ fn partition_admitted(
 /// lies within `tol` of the rim everywhere. Shared pave-block identity is
 /// required when the section carries one.
 fn section_retraces_rim(section: &GraphEdge, rim: &GraphEdge, tol: f64) -> bool {
-    let same_nodes = (section.node_a == rim.node_a && section.node_b == rim.node_b)
-        || (section.node_a == rim.node_b && section.node_b == rim.node_a);
-    if !same_nodes || section.piece.boundary || !rim.piece.boundary {
+    if section.piece.boundary || !rim.piece.boundary {
         return false;
     }
     if section
@@ -939,16 +941,70 @@ fn section_retraces_rim(section: &GraphEdge, rim: &GraphEdge, tol: f64) -> bool 
     {
         return false;
     }
-    let (EdgeCurve::Circle(cs), EdgeCurve::Circle(cr)) = (&section.piece.curve, &rim.piece.curve)
-    else {
+    same_circle_arc(section, rim, tol)
+}
+
+/// A full plane/cylinder section and the shorter arcs emitted by an
+/// adjacent coplanar face can cover the same part of a wall. A ring also
+/// meets any axial sections at the ring's height. Node the ring at the
+/// existing endpoints, retaining the shorter section wherever it already
+/// carries that arc. The certificate still checks every resulting contact.
+/// Only unkeyed section curves qualify, so no pave-block identity is lost.
+fn split_overlapping_rings(
+    carrier: &ChartCarrier,
+    edges: &mut Vec<GraphEdge>,
+    nodes: &mut Vec<Node>,
+    merge: f64,
+    tol: f64,
+) -> Option<()> {
+    let unkeyed_section =
+        |edge: &GraphEdge| !edge.piece.boundary && edge.piece.pave_block_id.is_none();
+    let span = |edge: &GraphEdge| (edge.piece.t_b - edge.piece.t_a).abs();
+    let original_count = edges.len();
+    for i in (0..original_count).rev() {
+        let ring = &edges[i];
+        let EdgeCurve::Circle(circle) = &ring.piece.curve else {
+            continue;
+        };
+        if !unkeyed_section(ring)
+            || (span(ring) - TAU).abs() > 1e-12
+            || !edges.iter().any(|arc| {
+                unkeyed_section(arc)
+                    && span(arc) < TAU - 1e-12
+                    && matches!(&arc.piece.curve, EdgeCurve::Circle(c) if circles_coincide(circle, c, tol))
+            })
+        {
+            continue;
+        }
+        let subarcs = split_at_nodes(carrier, &ring.piece, nodes, merge, tol)?;
+        edges.remove(i);
+        for child in subarcs {
+            if !edges
+                .iter()
+                .any(|arc| unkeyed_section(arc) && same_circle_arc(&child, arc, tol))
+            {
+                edges.push(child);
+            }
+        }
+    }
+    Some(())
+}
+
+fn same_circle_arc(a: &GraphEdge, b: &GraphEdge, tol: f64) -> bool {
+    let same_nodes = (a.node_a == b.node_a && a.node_b == b.node_b)
+        || (a.node_a == b.node_b && a.node_b == b.node_a);
+    if !same_nodes {
+        return false;
+    }
+    let (EdgeCurve::Circle(cs), EdgeCurve::Circle(cr)) = (&a.piece.curve, &b.piece.curve) else {
         return false;
     };
     if !circles_coincide(cs, cr, tol) {
         return false;
     }
     let (ss, sr) = (
-        (section.piece.t_b - section.piece.t_a).abs(),
-        (rim.piece.t_b - rim.piece.t_a).abs(),
+        (a.piece.t_b - a.piece.t_a).abs(),
+        (b.piece.t_b - b.piece.t_a).abs(),
     );
     // Each arc spans more than nothing and at most one full turn.
     let turn = TAU * (1.0 + 1e-12);
@@ -962,7 +1018,7 @@ fn section_retraces_rim(section: &GraphEdge, rim: &GraphEdge, tol: f64) -> bool 
         p.curve
             .evaluate_with_endpoints(0.5 * (p.t_a + p.t_b), p.p3_a, p.p3_b)
     };
-    (mid(&section.piece) - mid(&rim.piece)).length() <= tol
+    (mid(&a.piece) - mid(&b.piece)).length() <= tol
 }
 
 /// Whether two circles coincide within `tol`: an analytic bound on the
