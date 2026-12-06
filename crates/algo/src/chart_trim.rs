@@ -20,6 +20,7 @@
 
 use std::f64::consts::TAU;
 
+use remus_math::compact_sort::CompactSort;
 use remus_math::context::OperationContext;
 use remus_math::nurbs::knot_ops::curve_split;
 use remus_math::nurbs::{NurbsCurve, reuse::bound_curve_position};
@@ -168,6 +169,42 @@ impl ChartLoop {
             best = best.min((p - foot).length());
         }
         best
+    }
+
+    /// Candidate interior points of the outline, in the chart: on each of
+    /// `columns` chart lines `u = const` evenly spaced across its box, the
+    /// middle of the longest stretch of that line inside the outline
+    /// (even–odd over its crossings), longest stretch first.
+    ///
+    /// Candidates only, read off the sampled outline: a caller that needs a
+    /// point on the face decides each one before using it.
+    pub fn column_middles(&self, columns: usize) -> Vec<(f64, f64)> {
+        let n = self.uv.len();
+        let mut found: Vec<(f64, (f64, f64))> = Vec::with_capacity(columns);
+        for k in 0..columns {
+            #[allow(clippy::cast_precision_loss)]
+            let f = (k as f64 + 0.5) / columns as f64;
+            let u = (self.hi.x() - self.lo.x()).mul_add(f, self.lo.x());
+            let mut levels: Vec<f64> = (0..n)
+                .filter_map(|i| {
+                    let (a, b) = (self.uv[i], self.uv[(i + 1) % n]);
+                    ((a.x() <= u) != (b.x() <= u))
+                        .then(|| (u - a.x()).mul_add((b.y() - a.y()) / (b.x() - a.x()), a.y()))
+                })
+                .collect();
+            levels.compact_sort_by(f64::total_cmp);
+            let longest = levels
+                .chunks_exact(2)
+                .map(|pair| (pair[1] - pair[0], pair[0]))
+                .max_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((length, low)) = longest
+                && length > 0.0
+            {
+                found.push((length, (u, 0.5f64.mul_add(length, low))));
+            }
+        }
+        found.compact_sort_by(|a, b| b.0.total_cmp(&a.0));
+        found.into_iter().map(|(_, uv)| uv).collect()
     }
 
     /// Whether the outline is its own bounding rectangle in the chart: every

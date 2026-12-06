@@ -2338,8 +2338,11 @@ fn on_ruling_trim(
 /// within tolerance), and no point is decided.
 ///
 /// Otherwise the sample, then the middle of either outer outline's chart
-/// box, is kept only when both of these decide it on the face, inside the
-/// outer outline and outside every hole:
+/// box, then the middle of the projected outer outline's longest stretch
+/// along each of a few chart columns
+/// ([`crate::chart_trim::ChartLoop::column_middles`]), is kept only when both
+/// of these decide it on the face, inside the outer outline and outside
+/// every hole:
 ///
 /// - the projected outlines ([`crate::chart_trim::chart_loop`]), with a
 ///   clearance over the band plus twice their chord error; a point they
@@ -2367,6 +2370,9 @@ fn on_chart_trim(
     use crate::chart_trim::{
         ChartLoop, PcurveOutline, chart_loop, exclusion_loop, pcurve_outline, wire_has_pcurves,
     };
+    /// Chart columns scanned for a sample when the box middles are off the
+    /// face.
+    const SCAN_COLUMNS: usize = 8;
     let undecided = || {
         AlgoError::ClassificationFailed(
             "no interior sample decided on a trimmed cylinder face".into(),
@@ -2469,6 +2475,17 @@ fn on_chart_trim(
         let middle = surface.evaluate(0.5 * (lo.x() + hi.x()), 0.5 * (lo.y() + hi.y()));
         if on_face(&outlines, &pcurves, middle) {
             return Ok(middle);
+        }
+    }
+    // The box middle can lie off the face too: a boss wall whose lower part
+    // on one side is notched out where a block meets it, the notch rising
+    // past half the wall's height, holds the middle in the notch. Try the
+    // middle of the outer outline's longest stretch along a few chart
+    // columns, each decided like the sample.
+    for (u, v) in outlines[0].column_middles(SCAN_COLUMNS) {
+        let point = surface.evaluate(u, v);
+        if on_face(&outlines, &pcurves, point) {
+            return Ok(point);
         }
     }
     Err(undecided())
@@ -3338,6 +3355,71 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A boss wall notched up one side where a block meets it, the notch
+    /// rising past half the wall's height (a block's top face moved up past
+    /// the wall's middle): chart `u` in `[0, 3]`, `v` in `[0, 10]`, less
+    /// `u` in `[1, 3]` below `v = 7`. The sample and the middle of the
+    /// outline's chart box both lie in the notch, off the face. A point of
+    /// the face is still found and decided, never a refusal. The bottom rim
+    /// is an equal-axis ellipse, which the ruling trim does not read (as a
+    /// blend's spline edge is not), so the chart outlines decide.
+    #[test]
+    fn a_wall_notched_past_its_middle_still_finds_a_point_on_the_face() {
+        use crate::ruling_trim::tests::chart_face;
+        use remus_math::curves::Ellipse3D;
+        use remus_math::surfaces::CylindricalSurface;
+        use remus_topology::edge::EdgeCurve;
+        let surface =
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 1.0)
+                .unwrap();
+        let tol = Tolerance::new();
+        let mut topo = Topology::new();
+        let wall = chart_face(
+            &mut topo,
+            &surface,
+            &[&[
+                ((0.0, 0.0), (1.0, 0.0), true),
+                ((1.0, 0.0), (1.0, 7.0), false),
+                ((1.0, 7.0), (3.0, 7.0), true),
+                ((3.0, 7.0), (3.0, 10.0), false),
+                ((0.0, 10.0), (3.0, 10.0), true),
+                ((0.0, 10.0), (0.0, 0.0), false),
+            ]],
+        );
+        let rim_edge = topo
+            .wire(topo.face(wall).unwrap().outer_wire())
+            .unwrap()
+            .edges()[0]
+            .edge();
+        let rim = topo.edge_mut(rim_edge).unwrap();
+        rim.set_curve(EdgeCurve::Ellipse(
+            Ellipse3D::new_with_ref(
+                surface.origin(),
+                surface.axis(),
+                surface.radius(),
+                surface.radius(),
+                surface.x_axis(),
+            )
+            .unwrap(),
+        ));
+        rim.set_trim(Some((0.0, 1.0)));
+        assert!(
+            crate::ruling_trim::RulingTrim::read(&topo, topo.face(wall).unwrap(), tol).is_none()
+        );
+        let on_wall = |(u, v): (f64, f64)| {
+            u > 0.0 && v < 10.0 && ((u < 1.0 && v > 0.0) || (u < 3.0 && v > 7.0))
+        };
+        for sample in [surface.evaluate(2.0, 5.0), surface.evaluate(1.5, 5.0)] {
+            assert!(!on_wall(surface.project_point(sample)));
+            let point = on_ruling_trim(&topo, wall, sample, tol).unwrap();
+            let (u, v) = surface.project_point(point);
+            assert!(on_wall((u, v)), "{u} {v} is off the wall");
+        }
+        // A sample on the face is kept as it is.
+        let inside = surface.evaluate(0.5, 3.0);
+        assert_eq!(on_ruling_trim(&topo, wall, inside, tol).unwrap(), inside);
     }
 
     /// A boundary ruling whose stated tolerance is `0.002001` (its p-curve
