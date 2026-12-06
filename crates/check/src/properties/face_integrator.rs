@@ -2932,28 +2932,33 @@ impl<'a> UvTrim<'a> {
         Some(breaks)
     }
 
-    /// The `u` breaks of the knot-aligned rule inside the `v` band `band`
-    /// (between consecutive `v` knots, or a knot and the window's edge): the
-    /// window's ends, `knots_u`, the loop vertices whose `v` lies in the
-    /// closed band and every abscissa where a loop segment crosses one of the
-    /// band's edges, sorted and deduplicated, with the number of loop
-    /// segments whose `v` range meets the closed band (each cuts a vertical
-    /// line in the band at most once, so a row of the band holds at most one
-    /// more span than that); `None` past `limit` breaks.
+    /// The `u` breaks of the knot-aligned rule in each `v` band between
+    /// consecutive `edges` (the window's `v` ends with the interior `v` knots
+    /// between them, ascending), with the number of loop segments whose `v`
+    /// range meets each closed band; `None` when more than `limit` edge
+    /// crossings are found or the bands' deduplicated breaks together pass
+    /// `limit`.
     ///
-    /// Inside the band a vertical line is cut by the same segments, at `v`
-    /// affine in `u`, until it passes a vertex in the band or a segment
-    /// leaves or enters it across an edge, so these are the only kinks of the
-    /// band's `u` integrand. Each is one of [`Self::u_breaks`] or
-    /// [`Self::knot_crossing_breaks`] (or a crossing of the window's own edge),
-    /// which hold the same breaks for every band at once.
-    fn band_u_breaks(
+    /// A band's breaks are the window's ends, `knots_u`, the loop vertices
+    /// whose `v` lies in the closed band and every abscissa where a loop
+    /// segment crosses one of the band's edges. Inside the band a vertical
+    /// line is cut by the same segments, at `v` affine in `u`, until it passes
+    /// such a vertex or a segment leaves or enters the band across an edge,
+    /// so these are the only kinks of the band's `u` integrand. Each is one of
+    /// [`Self::u_breaks`] or [`Self::knot_crossing_breaks`] (or a crossing of
+    /// the window's own edge). Each segment cuts a vertical line in a band at
+    /// most once, so a row of the band holds at most one more span than its
+    /// segment count.
+    ///
+    /// One pass over the trim: each vertex finds its bands, and each segment
+    /// the edges it crosses, by binary search, as `knot_crossing_breaks` does.
+    fn banded_u_breaks(
         &self,
         u_range: (f64, f64),
-        band: (f64, f64),
+        edges: &[f64],
         knots_u: &[f64],
         limit: usize,
-    ) -> Option<(Vec<f64>, usize)> {
+    ) -> Option<Vec<(Vec<f64>, usize)>> {
         let tau = std::f64::consts::TAU;
         let (lo, hi) = (u_range.0, u_range.1);
         let shifts: &[f64] = if self.u_periodic {
@@ -2961,14 +2966,22 @@ impl<'a> UvTrim<'a> {
         } else {
             &[0.0]
         };
-        let mut breaks = vec![lo, hi];
-        breaks.extend_from_slice(knots_u);
-        let mut segments = 0usize;
-        let push = |breaks: &mut Vec<f64>, u: f64| {
+        let count = edges.len().saturating_sub(1);
+        let mut breaks: Vec<Vec<f64>> = (0..count)
+            .map(|_| {
+                let mut band = vec![lo, hi];
+                band.extend_from_slice(knots_u);
+                band
+            })
+            .collect();
+        // Segments meeting each band, as a difference array over band indices.
+        let mut meets = vec![0isize; count + 1];
+        let mut crossings = 0usize;
+        let push = |band: &mut Vec<f64>, u: f64| {
             for &shift in shifts {
                 let u = u + shift;
                 if u > lo && u < hi {
-                    breaks.push(u);
+                    band.push(u);
                 }
             }
         };
@@ -2980,37 +2993,75 @@ impl<'a> UvTrim<'a> {
             .chain(self.bands.iter().map(|l| (l, true)));
         for (l, wraps) in loops {
             for p in &l.points {
-                if p.y() >= band.0 && p.y() <= band.1 {
-                    push(&mut breaks, p.x());
+                // The bands whose closed range holds `p.y()`: one, or two
+                // when it lies on an interior edge; none off the window or
+                // for a NaN.
+                let above = edges.partition_point(|&k| k < p.y());
+                // `edges[above] >= p.y()` by the partition, so this is
+                // equality.
+                let on_edge = edges.get(above).is_some_and(|&k| k <= p.y());
+                let first = above.saturating_sub(1);
+                let last = if on_edge { above + 1 } else { above };
+                for band in breaks.get_mut(first..last.min(count)).unwrap_or_default() {
+                    push(band, p.x());
                 }
             }
-            if l.points.len() >= 2 {
-                for i in 0..l.points.len() {
-                    let (a, b) = l.crossing_segment(i, wraps);
-                    let (v_lo, v_hi) = (a.y().min(b.y()), a.y().max(b.y()));
-                    // A segment with a non-finite end is counted: the bound
-                    // must hold whatever its cuts turn out to be.
-                    if !(v_hi < band.0 || v_lo > band.1) {
-                        segments += 1;
+            if l.points.len() < 2 {
+                continue;
+            }
+            for i in 0..l.points.len() {
+                let (a, b) = l.crossing_segment(i, wraps);
+                let (v_lo, v_hi) = (a.y().min(b.y()), a.y().max(b.y()));
+                if v_lo.is_nan() || v_hi.is_nan() {
+                    // Meets every band (no comparison excludes it).
+                    meets[0] += 1;
+                    meets[count] -= 1;
+                    continue;
+                }
+                // Bands `j` with `edges[j] <= v_hi` and `edges[j + 1] >= v_lo`.
+                let from = edges[1..].partition_point(|&k| k < v_lo);
+                let to = edges[..count].partition_point(|&k| k <= v_hi);
+                if from < to {
+                    meets[from] += 1;
+                    meets[to] -= 1;
+                }
+                // Edges strictly between the segment's ends: one at an end is
+                // at a loop vertex, already a break of both bands it bounds.
+                let first = edges.partition_point(|&k| k <= v_lo);
+                let last = edges.partition_point(|&k| k < v_hi);
+                for (e, &k) in edges.iter().enumerate().take(last).skip(first) {
+                    crossings += 1;
+                    if crossings > limit {
+                        return None;
                     }
-                    for k in [band.0, band.1] {
-                        if k > v_lo && k < v_hi {
-                            let t = (k - a.y()) / (b.y() - a.y());
-                            push(&mut breaks, (b.x() - a.x()).fma(t, a.x()));
-                        }
+                    let t = (k - a.y()) / (b.y() - a.y());
+                    let u = (b.x() - a.x()).fma(t, a.x());
+                    for band in breaks
+                        .get_mut(e.saturating_sub(1)..(e + 1).min(count))
+                        .unwrap_or_default()
+                    {
+                        push(band, u);
                     }
                 }
-            }
-            if breaks.len() > limit {
-                return None;
             }
         }
-        // hot: once per v knot band of every knot-aligned face integral, the
-        // breaks u_breaks sorts with the same sort.
-        #[allow(clippy::disallowed_methods)]
-        breaks.sort_by(f64::total_cmp);
-        breaks.dedup();
-        Some((breaks, segments))
+        let mut total = 0usize;
+        let mut segments = 0isize;
+        let mut bands = Vec::with_capacity(count);
+        for (mut band, delta) in breaks.into_iter().zip(&meets) {
+            // hot: once per v knot band of every knot-aligned face integral, the
+            // breaks u_breaks sorts with the same sort.
+            #[allow(clippy::disallowed_methods)]
+            band.sort_by(f64::total_cmp);
+            band.dedup();
+            total = total.saturating_add(band.len());
+            if total > limit {
+                return None;
+            }
+            segments += delta;
+            bands.push((band, segments.unsigned_abs()));
+        }
+        Some(bands)
     }
 
     /// The sub-intervals of `v_range` that belong to the face at abscissa `u`.
@@ -6226,7 +6277,8 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
         let mut lines = 0usize;
         for band in &bands {
             let knots_v = band.knots.as_slice();
-            let band_range = band.v;
+            // Every span lies in the window, so the global band clips nothing.
+            let (band_lo, band_hi) = (band.v.0.min(band.v.1), band.v.0.max(band.v.1));
             for w in band.breaks.windows(2) {
                 let (u0, u1) = (w[0], w[1]);
                 let nu = knot_aligned_cells(u1 - u0, cell_u);
@@ -6245,16 +6297,22 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
                                 .then(|| QuadraticRow::new(s, u))
                                 .flatten()
                         });
+                        // The spans of the whole window, then their parts in
+                        // the band: the pieces the global rule cuts at the
+                        // band's knots, whatever the span's width. (Spans cut
+                        // in the band alone would drop a sliver the window's
+                        // width threshold keeps.)
                         if splits {
-                            trim.v_spans_into(u, band_range, &mut cuts, &mut spans);
+                            trim.v_spans_into(u, v_range, &mut cuts, &mut spans);
                         } else {
                             spans.clear();
-                            spans.push((
-                                band_range.0.min(band_range.1),
-                                band_range.0.max(band_range.1),
-                            ));
+                            spans.push((v_range.0.min(v_range.1), v_range.0.max(v_range.1)));
                         }
                         for &(a, b) in &spans {
+                            let (a, b) = (a.max(band_lo), b.min(band_hi));
+                            if a >= b {
+                                continue;
+                            }
                             let first = knots_v.partition_point(|&k| k <= a);
                             let last = knots_v.partition_point(|&k| k < b);
                             let inner = knots_v.get(first..last).unwrap_or(&[]);
@@ -6420,15 +6478,19 @@ fn global_knot_band(
 }
 
 /// The window cut into one band per `v` knot span, each with only its own
-/// `u` breaks ([`UvTrim::band_u_breaks`]), or `None` when the window has no
+/// `u` breaks ([`UvTrim::banded_u_breaks`]), or `None` when the window has no
 /// interior `v` knot or no trim that splits it (the global band is then the
 /// same rule), or when the bands together pass [`MAX_KNOT_ALIGNED_CELLS`]
 /// breaks.
 ///
 /// Inside a band the `u` integrand is smooth between the band's own breaks,
 /// so a trim vertex or crossing elsewhere on the face need not cut it. Every
-/// band break is a break of the global band, so no band integrates more lines
-/// than the global rule spends on the same `v` range.
+/// band break is a break of the global band, so each band window is a union
+/// of global windows and, the cell count being subadditive, a band reads no
+/// more `u` abscissae than the global rule. The `v` cells at an abscissa can
+/// still differ by one where the abscissa moves, so the Gauss lines of a
+/// band are not bounded by the global rule's; the running count is held to
+/// the same cap either way.
 fn knot_bands(
     trim: &UvTrim<'_>,
     splits: bool,
@@ -6445,19 +6507,19 @@ fn knot_bands(
         .chain(knots_v.iter().copied())
         .chain(std::iter::once(v1))
         .collect();
-    let mut room = MAX_KNOT_ALIGNED_CELLS;
-    let mut bands = Vec::with_capacity(edges.len() - 1);
-    for (j, w) in edges.windows(2).enumerate() {
-        let (breaks, segments) = trim.band_u_breaks(u_range, (w[0], w[1]), knots_u, room)?;
-        room -= breaks.len();
-        bands.push(KnotBand {
+    let breaks = trim.banded_u_breaks(u_range, &edges, knots_u, MAX_KNOT_ALIGNED_CELLS)?;
+    let bands = breaks
+        .into_iter()
+        .zip(edges.windows(2))
+        .enumerate()
+        .map(|(j, ((breaks, segments), w))| KnotBand {
             v: (w[0], w[1]),
             knots: Vec::new(),
             full_key: (j > 0 && j < knots_v.len()).then_some(j),
             breaks,
             segments: Some(segments),
-        });
-    }
+        })
+        .collect();
     Some(bands)
 }
 
