@@ -2065,12 +2065,19 @@ impl GcsSystem {
     /// Visible within the crate for the PERF-S06 oracle tests, which roll back through
     /// the same path production uses (the independence under test is the
     /// fresh residual/Jacobian evaluation, not the param write).
+    ///
+    /// Every caller builds `params` from the current `param_map`, so a length
+    /// mismatch is an internal invariant breach: debug builds stop on it, and
+    /// release builds write nothing rather than abort the (WASM) process.
     pub(crate) fn write_params(&mut self, params: &[f64]) {
-        assert_eq!(
+        debug_assert_eq!(
             params.len(),
             self.param_map.len(),
             "GCS parameter length mismatch"
         );
+        if params.len() != self.param_map.len() {
+            return;
+        }
         for (pr, &value) in self.param_map.iter().zip(params) {
             match pr {
                 ParamRef::PointX(id) => {

@@ -3523,7 +3523,9 @@ fn rejects_wrong_length_parameter_buffer_before_mutating_geometry() {
         let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             system.write_params(params);
         }));
-        assert!(rejected.is_err());
+        // Debug builds stop on the invariant breach; release builds refuse
+        // it by writing nothing. Either way the geometry is untouched.
+        assert_eq!(rejected.is_err(), cfg!(debug_assertions));
         let current = system.point(point).unwrap();
         assert_eq!((current.x, current.y), (1.0, 2.0));
     }
