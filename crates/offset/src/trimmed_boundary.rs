@@ -89,16 +89,19 @@ pub fn refuse_trimmed_curved_edges(
         let straight = match curve {
             EdgeCurve::Line => true,
             EdgeCurve::NurbsCurve(nurbs) => {
-                let start = topo.vertex(edge.start())?.point();
-                let end = topo.vertex(edge.end())?.point();
+                let (start_vertex, end_vertex) =
+                    (topo.vertex(edge.start())?, topo.vertex(edge.end())?);
+                let (start, end) = (start_vertex.point(), end_vertex.point());
+                // An edge is straight to the tolerance the B-rep holds it to:
+                // its own, else its vertices', never tighter than the
+                // operation's.
+                let held_to = edge
+                    .effective_tolerance(start_vertex.tolerance().max(end_vertex.tolerance()))
+                    .max(tolerance.linear);
                 // Only the span the edge uses counts, read on the curve
                 // itself: a carrier that bends past its trim still bounds a
                 // straight edge.
-                !shown_curved(
-                    nurbs,
-                    edge.domain_with_endpoints(start, end),
-                    tolerance.linear,
-                )
+                !shown_curved(nurbs, edge.domain_with_endpoints(start, end), held_to)
             }
             EdgeCurve::Circle(_)
             | EdgeCurve::Ellipse(_)
@@ -143,14 +146,16 @@ fn shown_curved(curve: &NurbsCurve, domain: (f64, f64), tolerance: f64) -> bool 
         return false;
     }
     let knots = curve.knots();
-    // The evaluator divides by knot differences: an overflowing spread, or a
-    // nonzero span too narrow to divide by (subnormal, or under the rounding
-    // of the knot values), is unreadable.
+    // The evaluator adds and divides by knot differences: knots so large that
+    // those sums can overflow, or a nonzero span too narrow to divide by
+    // (subnormal, or under the rounding of the knot values), are unreadable.
+    if !knots.iter().all(|knot| knot.abs() <= f64::MAX / 8.0) {
+        return false;
+    }
     let Some(range) = knots
         .first()
         .zip(knots.last())
         .map(|(&first, &last)| last - first)
-        .filter(|range| range.is_finite())
     else {
         return false;
     };
@@ -364,6 +369,20 @@ mod tests {
             vec![1.0; 2],
         );
         assert!(!shown_curved(&huge, (-f64::MAX, f64::MAX), TOL));
+        // Nor are knots whose sums overflow inside the basis recurrence
+        // (third re-check: `±MAX/2` evaluated at `1e300`).
+        let half = spline(
+            1,
+            vec![
+                -f64::MAX / 2.0,
+                -f64::MAX / 2.0,
+                f64::MAX / 2.0,
+                f64::MAX / 2.0,
+            ],
+            vec![p(0.0, 0.0, 0.0), p(1.0, 1.0, 0.0)],
+            vec![1.0; 2],
+        );
+        assert!(!shown_curved(&half, (0.0, 1e300), TOL));
         // Knot spans too narrow to divide by are never evaluated either.
         let bend = vec![
             p(0.0, 0.0, 0.0),
@@ -431,5 +450,57 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// Third re-check finding on #2212: a spline edge bowing 1e-6 between
+    /// the planes `y = 0` and `z = 0` is straight to the 1e-5 its own
+    /// tolerance states, which phase 3 never reads past (it intersects the
+    /// planes). Held to the operation's 1e-7 alone, it is curved.
+    #[test]
+    fn a_spline_is_straight_to_its_own_tolerance() {
+        let mut topo = Topology::new();
+        let solid = make_unit_cube_manifold(&mut topo);
+        let o = Point3::new(0.0, 0.0, 0.0);
+        let x = Point3::new(1.0, 0.0, 0.0);
+        let (edge_id, forward) = remus_topology::explorer::solid_edges(&topo, solid)
+            .unwrap()
+            .into_iter()
+            .find_map(|id| {
+                let edge = topo.edge(id).unwrap();
+                let a = topo.vertex(edge.start()).unwrap().point();
+                let b = topo.vertex(edge.end()).unwrap().point();
+                if (a - o).length() < TOL && (b - x).length() < TOL {
+                    Some((id, true))
+                } else if (a - x).length() < TOL && (b - o).length() < TOL {
+                    Some((id, false))
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        // A quadratic Bezier whose middle point is 2e-6 off bows 1e-6.
+        let (a, b) = if forward { (o, x) } else { (x, o) };
+        let bowed = spline(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![a, p(0.5, 2e-6, 0.0), b],
+            vec![1.0; 3],
+        );
+        let edge = topo.edge_mut(edge_id).unwrap();
+        edge.set_curve(EdgeCurve::NurbsCurve(bowed));
+        edge.set_trim(Some((0.0, 1.0)));
+        let data = carriers(&topo, solid);
+        assert!(matches!(
+            refuse_trimmed_curved_edges(&topo, solid, &data),
+            Err(OffsetError::UnsupportedTrimmedCurvedEdge {
+                curve: "nurbs_curve",
+                ..
+            })
+        ));
+        topo.edge_mut(edge_id)
+            .unwrap()
+            .set_tolerance(Some(1e-5))
+            .unwrap();
+        refuse_trimmed_curved_edges(&topo, solid, &data).unwrap();
     }
 }
