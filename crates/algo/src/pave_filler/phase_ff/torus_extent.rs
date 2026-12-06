@@ -42,12 +42,17 @@
 //! (which may straddle the projection's wrap), or nothing certified. All
 //! three can march over `(0, 2π)`, so only the provenance, never the band's
 //! width, may admit the whole-tube shortcuts: the extent's `v`-free strict
-//! test and the marcher's exact rim exits.
+//! test and the marcher's exact rim exits. A certified disc that is the
+//! whole band between two parallels, bounded by those rims all the way round
+//! and at most a meridian seam (a round on a boss's rim), carries a proof of
+//! its own ([`TorusBandKind::Rims`]): its marched exits land on its rims,
+//! while membership still reads its band as a bound.
 
 use remus_math::aabb::Aabb3;
 use remus_math::surfaces::ToroidalSurface;
 use remus_math::tolerance::Tolerance;
 use remus_topology::Topology;
+use remus_topology::edge::EdgeCurve;
 use remus_topology::face::FaceId;
 
 use crate::error::AlgoError;
@@ -144,6 +149,13 @@ pub(super) enum TorusBandKind {
     /// The face is the certified disc its outer loop bounds, inside the
     /// loop's lifted `v` hull. That hull may straddle the projection's wrap.
     Certified,
+    /// A [`Self::Certified`] disc that is the whole band between two
+    /// parallels: its boundary is those two rims, each a whole turn, and
+    /// at most a meridian seam used both ways (a round on a boss's rim).
+    /// Its marcher band is a proper sub-band whose ends are the rims all the
+    /// way round, so marched exits through them may land on the rim: there
+    /// is no patch corner to land on (see [`full_turn_rims`]).
+    Rims,
     /// Nothing about the face's `v` extent is certified (an unsupported
     /// loop, a winding in `u` only, a complement, an undecided orientation,
     /// a spindle torus).
@@ -230,11 +242,119 @@ pub(super) fn torus_minor_band(
         return Ok(full(TorusBandKind::Uncertain));
     }
     let snap = boundary_tolerance(topo, face.outer_wire(), tol)? / torus.minor_radius();
+    let marcher = band_in_projection((lo, hi), snap);
+    // Rim exits land on the MARCHER band's ends, so those must be the rims.
+    // `band_in_projection` may snap an end onto the wrap by up to the
+    // boundary's declared tolerance; that end is then a parallel inside the
+    // face, and an exit landed on it would be certified there, off the rim.
+    // Within the kernel's own linear tolerance the two coincide.
+    let marcher_ends_on_hull = marcher.is_some_and(|(m0, m1)| {
+        let moved = |m: f64, h: f64| {
+            let turned = (m - h).rem_euclid(TAU);
+            turned.min(TAU - turned) * torus.minor_radius()
+        };
+        moved(m0, lo) <= tol.linear && moved(m1, hi) <= tol.linear
+    });
+    let kind = if marcher_ends_on_hull && full_turn_rims(topo, face_id, torus, (lo, hi), tol)? {
+        TorusBandKind::Rims
+    } else {
+        TorusBandKind::Certified
+    };
     Ok(Some(TorusBand {
-        marcher: band_in_projection((lo, hi), snap).unwrap_or((0.0, TAU)),
+        marcher: marcher.unwrap_or((0.0, TAU)),
         extent: (lo, hi),
-        kind: TorusBandKind::Certified,
+        kind,
     }))
+}
+
+/// Whether a certified torus disc with the lifted `v` hull `(lo, hi)` is the
+/// whole band between the parallels `v = lo` and `v = hi`: every edge of
+/// every loop is a whole or partial parallel at one of those two minor
+/// angles, or a meridian seam the face uses once each way, and the
+/// parallels at each end add up to a whole turn.
+///
+/// The disc certificate already places the face inside the hull; this
+/// proves its `v` band ends are rims all the way round. A trace leaving the
+/// band then crosses a rim edge (or the seam's end vertex on it), never a
+/// patch corner where a rim meets another boundary curve: what a torus
+/// fillet patch at a block corner has, and why its exits stay step-short.
+fn full_turn_rims(
+    topo: &Topology,
+    face_id: FaceId,
+    torus: &ToroidalSurface,
+    (lo, hi): (f64, f64),
+    tol: Tolerance,
+) -> Result<bool, AlgoError> {
+    /// Rounding of the summed rim sweeps only.
+    const SWEEP_SLACK: f64 = 1e-9;
+    if !(hi - lo < TAU - COVERAGE_SLACK && hi > lo) {
+        return Ok(false);
+    }
+    let (major, minor) = (torus.major_radius(), torus.minor_radius());
+    let axis = torus.z_axis();
+    let face = topo.face(face_id)?;
+    let wires: Vec<_> = std::iter::once(face.outer_wire())
+        .chain(face.inner_wires().iter().copied())
+        .collect();
+    // Signed uses of each meridian edge: a seam is used once each way.
+    let mut seams: Vec<(remus_topology::edge::EdgeId, i32, u32)> = Vec::new();
+    let mut sweep = [0.0_f64; 2];
+    for wire in wires {
+        for oe in topo.wire(wire)?.edges() {
+            let edge = topo.edge(oe.edge())?;
+            let EdgeCurve::Circle(circle) = edge.curve() else {
+                return Ok(false);
+            };
+            let reach = tol.linear.max(edge.tolerance().unwrap_or(0.0));
+            let d = circle.center() - torus.center();
+            let height = d.dot(axis);
+            let radial = d - axis * height;
+            let normal = circle.normal();
+            if radial.length() <= reach
+                && normal.cross(axis).length() * circle.radius() <= reach
+                && (circle.radius() - major).hypot(height) - minor <= reach
+                && minor - (circle.radius() - major).hypot(height) <= reach
+            {
+                // A parallel: which end of the band is it?
+                let v = height.atan2(circle.radius() - major);
+                let off = |end: f64| {
+                    let turned = (v - end).rem_euclid(TAU);
+                    turned.min(TAU - turned) * minor
+                };
+                let end = if off(lo) <= reach {
+                    0
+                } else if off(hi) <= reach {
+                    1
+                } else {
+                    return Ok(false);
+                };
+                let (t0, t1) = super::super::helpers::authoritative_edge_domain(
+                    edge,
+                    oe.edge(),
+                    "torus rim band",
+                )?;
+                sweep[end] += (t1 - t0).abs();
+            } else if normal.dot(axis).abs() * minor <= reach
+                && height.abs() <= reach
+                && (radial.length() - major).abs() <= reach
+                && (circle.radius() - minor).abs() <= reach
+            {
+                // A meridian: it must be a seam.
+                let sense = if oe.is_forward() { 1 } else { -1 };
+                match seams.iter_mut().find(|(id, _, _)| *id == oe.edge()) {
+                    Some(entry) => {
+                        entry.1 += sense;
+                        entry.2 += 1;
+                    }
+                    None => seams.push((oe.edge(), sense, 1)),
+                }
+            } else {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(seams.iter().all(|&(_, net, uses)| net == 0 && uses == 2)
+        && sweep.iter().all(|&s| s >= TAU - SWEEP_SLACK))
 }
 
 /// The tolerance a wire's boundary declares: the largest edge or vertex

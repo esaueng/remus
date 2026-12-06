@@ -30,6 +30,7 @@ use crate::error::AlgoError;
 mod circular_cap_clip;
 mod cone_plane;
 mod cylinder_section_fit;
+mod disc_cap;
 mod plane_section_certificate;
 mod torus_extent;
 
@@ -3064,7 +3065,9 @@ impl FaceExtent {
                     BandProof::WholeTube => Strict::Inside,
                     // A bound (a certified lifted hull, possibly straddling
                     // the wrap) keeps its depth margin, read periodically.
-                    BandProof::Bounded => decided(torus_v_in_band(v, (*v0 + depth, *v1 - depth))),
+                    BandProof::Bounded | BandProof::Rims => {
+                        decided(torus_v_in_band(v, (*v0 + depth, *v1 - depth)))
+                    }
                     BandProof::Uncertain => Strict::Unknown,
                 }
             }
@@ -8443,6 +8446,11 @@ enum BandProof {
     Bounded,
     /// Torus only: the face provably meets every minor angle.
     WholeTube,
+    /// Torus only: a [`Self::Bounded`] band that is the whole band between
+    /// two rims, each a whole turn (see `torus_extent::TorusBandKind::Rims`).
+    /// Membership reads it as [`Self::Bounded`]; only the marcher's band
+    /// exits read the difference.
+    Rims,
     /// Torus only: nothing about the face's `v` extent is certified. Its
     /// band is the whole tube as a bound, never as a proof of coverage, and
     /// it certifies no point as strictly inside either.
@@ -8485,10 +8493,12 @@ impl FaceBand {
     const fn march_hint(&self) -> analytic_intersection::VRangeHint {
         analytic_intersection::VRangeHint::new(
             self.range,
-            if matches!(self.proof, BandProof::WholeTube) {
-                analytic_intersection::BandCoverage::WholeTube
-            } else {
-                analytic_intersection::BandCoverage::Bounded
+            match self.proof {
+                BandProof::WholeTube => analytic_intersection::BandCoverage::WholeTube,
+                BandProof::Rims => analytic_intersection::BandCoverage::Rims,
+                BandProof::Bounded | BandProof::Uncertain => {
+                    analytic_intersection::BandCoverage::Bounded
+                }
             },
         )
     }
@@ -8532,6 +8542,7 @@ fn face_v_band(
             proof: match band.kind {
                 torus_extent::TorusBandKind::WholeTube => BandProof::WholeTube,
                 torus_extent::TorusBandKind::Certified => BandProof::Bounded,
+                torus_extent::TorusBandKind::Rims => BandProof::Rims,
                 torus_extent::TorusBandKind::Uncertain => BandProof::Uncertain,
             },
         });
@@ -11729,6 +11740,18 @@ fn emit_split_circle_arcs(
         };
         a_ok && b_ok && side_ok(&side_a) && side_ok(&side_b)
     };
+    // The boxes are a necessary condition only. A disc's box holds its
+    // corners, so a span from a cap's rim to a split point just past it (the
+    // partner wall's seam) reads as on the cap: a sliver arc off both faces.
+    // Beside a rim round, that sliver runs within a hair of the partner's
+    // real section over the round, tangent to it at the rim, and the
+    // partner's chart cannot tell the two apart. A plane face that is a
+    // disc cap alone (one whole circle, no holes) is read in closed form and
+    // proves such a span off it; any other outline keeps the boxes'
+    // decision.
+    let disc_cap = contacts
+        .face
+        .and_then(|plane| disc_cap::DiscCap::read(topo, plane, circle, tol));
 
     // Pass 1: determine which arcs survive the AABB filter, *before*
     // allocating any topology vertices. Otherwise dropping an arc could
@@ -11775,7 +11798,8 @@ fn emit_split_circle_arcs(
 
         let t_mid = (t0 + t1) * 0.5;
         let mid_3d = circle.evaluate(t_mid);
-        let on_pair = in_both(mid_3d);
+        let on_pair =
+            in_both(mid_3d) && !disc_cap.as_ref().is_some_and(|cap| cap.span_off((t0, t1)));
         let kept = match &plan {
             Some(plan) => {
                 let elsewhere = plane_section_certificate::Elsewhere::of(on_pair);

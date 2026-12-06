@@ -2116,3 +2116,272 @@ fn a_section_clear_of_a_hole_corner_by_fifty_bands_is_kept() {
     let beside = Point3::new(0.5_f64.sqrt(), 0.5_f64.sqrt(), 50.0);
     assert!(covers(&arcs, beside));
 }
+
+/// A cylinder wall of radius `r` about the vertical through `(x, y)`, from
+/// `z − 1` to `z + 1`, its seam ruling through the unit vector `seam` of
+/// the xy plane.
+fn seamed_wall(topo: &mut Topology, (x, y): (f64, f64), r: f64, z: f64, seam: Vec3) -> FaceId {
+    let rim = |h: f64| Circle3D::new_with_ref(Point3::new(x, y, h), Z, r, seam).unwrap();
+    let (bottom, top) = (rim(z - 1.0), rim(z + 1.0));
+    let (vb, vt) = (
+        vertex(topo, bottom.evaluate(0.0)),
+        vertex(topo, top.evaluate(0.0)),
+    );
+    let mut rim_edge = |circle: &Circle3D, v| {
+        let mut edge = Edge::with_tolerance(v, v, EdgeCurve::Circle(circle.clone()), Some(1e-7));
+        edge.set_trim(Some((0.0, TAU)));
+        topo.add_edge(edge)
+    };
+    let (eb, et) = (rim_edge(&bottom, vb), rim_edge(&top, vt));
+    let seam = topo.add_edge(Edge::new(vb, vt, EdgeCurve::Line));
+    let wire = topo.add_wire(
+        Wire::new(
+            vec![
+                OrientedEdge::new(eb, true),
+                OrientedEdge::new(seam, true),
+                OrientedEdge::new(et, false),
+                OrientedEdge::new(seam, false),
+            ],
+            true,
+        )
+        .unwrap(),
+    );
+    let surface =
+        FaceSurface::Cylinder(CylindricalSurface::new(Point3::new(x, y, z - 1.0), Z, r).unwrap());
+    topo.add_face(Face::new(wire, vec![], surface))
+}
+
+/// Whether one of the arcs `kept` (parameter ranges of `circle`, which
+/// lies in a plane `z = const`) runs through its point at `degrees` about
+/// its centre.
+fn kept_at(kept: &[(f64, f64)], circle: &Circle3D, degrees: f64) -> bool {
+    let (s, c) = degrees.to_radians().sin_cos();
+    let t = circle.project(circle.center() + Vec3::new(c, s, 0.0) * circle.radius());
+    kept.iter()
+        .any(|&(t0, t1)| (t - t0).rem_euclid(TAU) <= t1 - t0)
+}
+
+/// The writer never drops a span holding a crossing the collector did not
+/// split at. A diagonal rectangle, `|x + y| ≤ 1` by `|x − y| ≤ 4`, crosses
+/// the unit circle at 0°, 90°, 180° and 270°; the collector reads four
+/// evenly spaced hits as an inscribed polygon and discards them. A unit
+/// cylinder wall with its seam at 225° then leaves one span, the whole turn
+/// from 225°, whose midpoint at 45° lies past the rectangle but inside its
+/// box. The circle still runs through the rectangle over 90°..180° and
+/// 270°..360°, and the writer keeps the span: only a disc cap's spans are
+/// read past their boxes.
+///
+/// This is the writer's contract on its own, called with the one-hit split
+/// directly. Phase FF does not route this pair here: a straight outline
+/// against a cylinder wall is trimmed by `trim_ellipse_to_boundary_crossings`,
+/// and a closed circle left with one hit goes to the single-hit graze test
+/// instead.
+#[test]
+fn a_span_holding_discarded_crossings_is_not_dropped_off_the_outline() {
+    let root2 = std::f64::consts::SQRT_2;
+    let corners = [
+        (0.5 + root2, 0.5 - root2),
+        (0.5 - root2, 0.5 + root2),
+        (-0.5 - root2, -0.5 + root2),
+        (-0.5 + root2, -0.5 - root2),
+    ];
+    let mut topo = Topology::new();
+    let outer = polygon_wire(&mut topo, &corners, 0.0);
+    let plane = topo.add_face(Face::new(outer, vec![], plane_at(0.0)));
+    let wall = seamed_wall(
+        &mut topo,
+        (0.0, 0.0),
+        1.0,
+        0.0,
+        Vec3::new(-1.0, -1.0, 0.0) * (1.0 / root2),
+    );
+    let circle = circle_at((0.0, 0.0), 0.0, 1.0);
+    let kept = emit(&mut topo, plane, wall, &circle).unwrap();
+    for degrees in [135.0, 315.0] {
+        assert!(
+            kept_at(&kept, &circle, degrees),
+            "the in-face arc through {degrees}° was dropped: {kept:?}"
+        );
+    }
+}
+
+/// The unit circle at height `z` against the face `[−3, 3] × [0.6, 3]` ∪
+/// `[1 + offset, 3] × [−3, 0.6]` there, cut by a unit wall seamed at `(0, 1)`:
+/// the arcs the writer keeps.
+fn notched_by(offset: f64, z: f64) -> (Vec<(f64, f64)>, Circle3D) {
+    let corners = [
+        (-3.0, 0.6),
+        (1.0 + offset, 0.6),
+        (1.0 + offset, -3.0),
+        (3.0, -3.0),
+        (3.0, 3.0),
+        (-3.0, 3.0),
+    ];
+    let mut topo = Topology::new();
+    let outer = polygon_wire(&mut topo, &corners, z);
+    let plane = topo.add_face(Face::new(outer, vec![], plane_at(z)));
+    let wall = seamed_wall(&mut topo, (0.0, 0.0), 1.0, z, Vec3::new(0.0, 1.0, 0.0));
+    let circle = circle_at((0.0, 0.0), z, 1.0);
+    (emit(&mut topo, plane, wall, &circle).unwrap(), circle)
+}
+
+/// A notch edge at `x = 1 + offset` beside the unit circle's point `(1, 0)`:
+/// a near miss (`+5e-8`), a shallow dip into the face whose crossings lie
+/// within the band of each other (`−5e-8`), and one whose crossings lie
+/// within the weld of the tangency foot (`−8e-14`). The face's outline is
+/// not a disc, so the writer keeps its box decision: the upper arc, inside
+/// the face, is kept, and so is every dip into the face.
+#[test]
+fn a_notch_beside_the_circle_never_loses_an_arc_on_the_face() {
+    for offset in [5e-8, -5e-8, -8e-14] {
+        let (kept, circle) = notched_by(offset, 0.0);
+        for degrees in [60.0, 90.0, 120.0] {
+            assert!(
+                kept_at(&kept, &circle, degrees),
+                "offset {offset}: {degrees}° dropped: {kept:?}"
+            );
+        }
+        if offset < 0.0 {
+            assert!(
+                kept_at(&kept, &circle, 0.0),
+                "offset {offset}: the dip at 0° dropped: {kept:?}"
+            );
+        }
+    }
+}
+
+/// A face joining `[−3, 3] × [0.6, 3]` to a unit disc about `(2 − 5e-8, 0)`:
+/// the unit circle about the origin crosses the disc's rim twice, about
+/// 4.47e-4 apart, either side of `(1, 0)`. The outline mixes lines and an
+/// arc, so the writer keeps its box decision, and the stretch through the
+/// disc is kept with the upper arc.
+#[test]
+fn a_shallow_crossing_of_a_round_lobe_is_kept() {
+    let lobe = circle_at((2.0 - 5e-8, 0.0), 0.0, 1.0);
+    let (enter, leave) = (
+        lobe.project(lobe.center() + Vec3::new(-0.8, 0.6, 0.0)),
+        lobe.project(lobe.center() + Vec3::new(0.8, 0.6, 0.0)),
+    );
+    let leave = enter + (leave - enter).rem_euclid(TAU);
+    let mut topo = Topology::new();
+    let (a, d, e, f) = (
+        vertex(&mut topo, Point3::new(-3.0, 0.6, 0.0)),
+        vertex(&mut topo, Point3::new(3.0, 0.6, 0.0)),
+        vertex(&mut topo, Point3::new(3.0, 3.0, 0.0)),
+        vertex(&mut topo, Point3::new(-3.0, 3.0, 0.0)),
+    );
+    let (b, c) = (
+        vertex(&mut topo, lobe.evaluate(enter)),
+        vertex(&mut topo, lobe.evaluate(leave)),
+    );
+    let mut arc = Edge::with_tolerance(b, c, EdgeCurve::Circle(lobe), Some(1e-7));
+    arc.set_trim(Some((enter, leave)));
+    let mut edges = vec![OrientedEdge::new(
+        topo.add_edge(Edge::new(a, b, EdgeCurve::Line)),
+        true,
+    )];
+    edges.push(OrientedEdge::new(topo.add_edge(arc), true));
+    for (from, to) in [(c, d), (d, e), (e, f), (f, a)] {
+        edges.push(OrientedEdge::new(
+            topo.add_edge(Edge::new(from, to, EdgeCurve::Line)),
+            true,
+        ));
+    }
+    let outer = topo.add_wire(Wire::new(edges, true).unwrap());
+    let plane = topo.add_face(Face::new(outer, vec![], plane_at(0.0)));
+    let wall = seamed_wall(&mut topo, (0.0, 0.0), 1.0, 0.0, Vec3::new(0.0, 1.0, 0.0));
+    let circle = circle_at((0.0, 0.0), 0.0, 1.0);
+    let kept = emit(&mut topo, plane, wall, &circle).unwrap();
+    for degrees in [0.0, 60.0, 90.0, 120.0] {
+        assert!(
+            kept_at(&kept, &circle, degrees),
+            "{degrees}° dropped: {kept:?}"
+        );
+    }
+}
+
+/// Far from the origin (`z = 5e7`, where the band is about 3.6e-7) the unit
+/// circle passes between the outline's lines' ends: the face joins
+/// `[−3, 3] × [0.6, 3]`, `[1.5, 3] × [−3, 0.6]` and `[0.8, 1.5] × [−3,
+/// −0.6000002]`, whose corner `(0.8, −0.6000002)` the lower arc misses, its
+/// lines' carriers crossing the circle 2e-7 and 1.5e-7 past their ends. The
+/// outline is not a disc, so the writer keeps its box decision, and the
+/// upper arc, on the face, is kept.
+#[test]
+fn far_from_the_origin_a_missed_corner_never_loses_the_arc_on_the_face() {
+    let z = 5e7;
+    let corners = [
+        (-3.0, 0.6),
+        (1.5, 0.6),
+        (1.5, -0.600_000_2),
+        (0.8, -0.600_000_2),
+        (0.8, -3.0),
+        (3.0, -3.0),
+        (3.0, 3.0),
+        (-3.0, 3.0),
+    ];
+    let mut topo = Topology::new();
+    let outer = polygon_wire(&mut topo, &corners, z);
+    let plane = topo.add_face(Face::new(outer, vec![], plane_at(z)));
+    let wall = seamed_wall(&mut topo, (0.0, 0.0), 1.0, z, Vec3::new(0.0, 1.0, 0.0));
+    let circle = circle_at((0.0, 0.0), z, 1.0);
+    let kept = emit(&mut topo, plane, wall, &circle).unwrap();
+    for degrees in [60.0, 90.0, 120.0] {
+        assert!(
+            kept_at(&kept, &circle, degrees),
+            "{degrees}° dropped: {kept:?}"
+        );
+    }
+}
+
+/// A ⌀6 hole centred on a ⌀16 disc cap's rim, its wall seamed at `(−8, 3)`,
+/// past the disc but inside its box. The writer drops the slivers from the
+/// rim crossings to the seam, off the cap though inside its box, and keeps
+/// the arc through the cap.
+#[test]
+fn a_sliver_past_a_disc_cap_is_dropped() {
+    for forward in [true, false] {
+        let mut topo = Topology::new();
+        let rim = circle_at((0.0, 0.0), 0.0, 8.0);
+        let outer = circle_wire(&mut topo, &rim, forward);
+        let plane = topo.add_face(Face::new(outer, vec![], plane_at(0.0)));
+        let wall = seamed_wall(&mut topo, (-8.0, 0.0), 3.0, 0.0, Vec3::new(0.0, 1.0, 0.0));
+        let circle = circle_at((-8.0, 0.0), 0.0, 3.0);
+        let kept = emit(&mut topo, plane, wall, &circle).unwrap();
+        for degrees in [-60.0, 0.0, 60.0] {
+            assert!(
+                kept_at(&kept, &circle, degrees),
+                "forward {forward}: {degrees}° dropped: {kept:?}"
+            );
+        }
+        for degrees in [85.0, 88.0, 92.0, 275.0] {
+            assert!(
+                !kept_at(&kept, &circle, degrees),
+                "forward {forward}: {degrees}° kept: {kept:?}"
+            );
+        }
+    }
+}
+
+/// A ⌀6 hole inside a ⌀16 disc cap, its far side poking 5e-8 past the rim:
+/// within the band of tangency, so the cap is not read and the writer keeps
+/// its box decision. The arc through the cap is kept.
+#[test]
+fn a_hole_near_tangent_inside_a_disc_cap_is_kept() {
+    for forward in [true, false] {
+        let mut topo = Topology::new();
+        let rim = circle_at((0.0, 0.0), 0.0, 8.0);
+        let outer = circle_wire(&mut topo, &rim, forward);
+        let plane = topo.add_face(Face::new(outer, vec![], plane_at(0.0)));
+        let centre = (-5.0 - 5e-8, 0.0);
+        let wall = seamed_wall(&mut topo, centre, 3.0, 0.0, Vec3::new(1.0, 0.0, 0.0));
+        let circle = circle_at(centre, 0.0, 3.0);
+        let kept = emit(&mut topo, plane, wall, &circle).unwrap();
+        for degrees in [0.0, 90.0, 179.0, 181.0, 270.0] {
+            assert!(
+                kept_at(&kept, &circle, degrees),
+                "forward {forward}: {degrees}° dropped: {kept:?}"
+            );
+        }
+    }
+}
