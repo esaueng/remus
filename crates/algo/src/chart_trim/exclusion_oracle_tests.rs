@@ -421,3 +421,79 @@ fn the_memo_returns_what_recomputing_does() {
     crate::exclusion_memo::disable_exclusion_memo(&scope);
     assert!(crate::exclusion_memo::exclusion_memo_stats(&scope).is_none());
 }
+
+/// Review reproducer: knots at `2^1023` leave a subnormal quotient in the
+/// basis recurrence that is multiplied back up, so the evaluated midpoint of
+/// a chord the certificate accepts lies far off the curve. Such an edge is
+/// never tested: the outline is the verbatim one.
+#[test]
+fn knots_past_the_limit_take_the_certificate() {
+    let cyl = super::fixtures::cylinder();
+    let big = 2.0_f64.powi(1023);
+    let n = NurbsCurve::new(
+        2,
+        vec![0.0, 0.0, 0.0, big, big, big],
+        vec![
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 1.0),
+            Point3::new(1.0, 0.0, 0.0),
+        ],
+        vec![1.0, 2.0_f64.powi(46), 1.0],
+    )
+    .unwrap();
+    assert!(MidpointTest::new(&EdgeCurve::NurbsCurve(n.clone())).is_none());
+    let trim = (16.0 * 2.0_f64.powi(972), 17.0 * 2.0_f64.powi(972));
+    let (z0, z1) = (n.evaluate(trim.0).z(), n.evaluate(trim.1).z());
+    let mut topo = Topology::new();
+    let angle: f64 = 0.25;
+    let vertex = |topo: &mut Topology, p: Point3| topo.add_vertex(Vertex::new(p, 1e-7));
+    let a = vertex(&mut topo, n.evaluate(trim.0));
+    let b = vertex(&mut topo, n.evaluate(trim.1));
+    // The arcs start at the ruling, `(1, 0, z)`, and turn `angle` about z.
+    let on_arc = |z: f64| Point3::new(angle.cos(), angle.sin(), z);
+    let c = vertex(&mut topo, on_arc(z1));
+    let d = vertex(&mut topo, on_arc(z0));
+    let mut ruling = Edge::new(a, b, EdgeCurve::NurbsCurve(n));
+    ruling.set_trim(Some(trim));
+    let ruling = topo.add_edge(ruling);
+    let arc = |topo: &mut Topology, z: f64, from, to| {
+        let circle = remus_math::curves::Circle3D::new_with_ref(
+            Point3::new(0.0, 0.0, z),
+            Vec3::new(0.0, 0.0, 1.0),
+            1.0,
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let mut edge = Edge::new(from, to, EdgeCurve::Circle(circle));
+        edge.set_trim(Some((0.0, angle)));
+        topo.add_edge(edge)
+    };
+    let top = arc(&mut topo, z1, b, c);
+    let bottom = arc(&mut topo, z0, a, d);
+    let back = topo.add_edge(Edge::new(c, d, EdgeCurve::Line));
+    let wire = topo.add_wire(
+        Wire::new(
+            vec![
+                OrientedEdge::new(ruling, true),
+                OrientedEdge::new(top, true),
+                OrientedEdge::new(back, true),
+                OrientedEdge::new(bottom, false),
+            ],
+            true,
+        )
+        .unwrap(),
+    );
+    let surface = FaceSurface::Cylinder(cyl);
+    for error in [1e-2, 1e-3, 1e-4] {
+        let mut nodes = 0;
+        let old = legacy_exclusion_loop(&topo, &surface, wire, error, &mut nodes);
+        let new = refined_loop(&topo, &surface, wire, error);
+        assert_same(new.as_ref(), old.as_ref(), &format!("error={error:e}"));
+        if error == 1e-3 {
+            assert!(
+                old.is_some(),
+                "the verbatim refinement reads the reproducer"
+            );
+        }
+    }
+}

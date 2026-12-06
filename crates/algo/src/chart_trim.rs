@@ -492,8 +492,8 @@ fn refined_loop(
     loop_from_points(surface, pts, sagitta)
 }
 
-/// Most magnitude a control-net coordinate of a NURBS edge may have, and
-/// the range its weights must lie in (`[1 / LIMIT, LIMIT]`), for
+/// Most magnitude a control-net coordinate or a knot of a NURBS edge may
+/// have, and the range its weights must lie in (`[1 / LIMIT, LIMIT]`), for
 /// [`MidpointTest`] to skip a chord's certificate: `2^100`.
 const MIDPOINT_TEST_LIMIT: f64 = 1_267_650_600_228_229_401_496_703_205_376.0;
 
@@ -514,6 +514,14 @@ const MIDPOINT_TEST_LIMIT: f64 = 1_267_650_600_228_229_401_496_703_205_376.0;
 /// chord and its halves, which lie in one knot span: every knot seeds a
 /// break) and on non-finite interval arithmetic, which a control net within
 /// [`MIDPOINT_TEST_LIMIT`] cannot reach. A net outside it is never tested.
+///
+/// Knots within the limit keep gradual underflow out of the evaluation's
+/// rounding: the basis recurrence divides by knot differences and multiplies
+/// by parameter differences, both at most `2^101`, so an underflowed
+/// intermediate (absolute error at most `2^-1074`) moves a basis value by at
+/// most about `2^-973`, far below the charged slack. Knots near `2^1023`
+/// leave a subnormal quotient that is multiplied back up by `2^1023`, and
+/// its rounding is no longer relative; such an edge is never tested.
 struct MidpointTest {
     /// The edge's degree.
     degree: usize,
@@ -523,7 +531,7 @@ struct MidpointTest {
 
 impl MidpointTest {
     /// The test for `curve`; `None` for a curve other than a NURBS, or one
-    /// whose net or weights leave [`MIDPOINT_TEST_LIMIT`].
+    /// whose net, knots or weights leave [`MIDPOINT_TEST_LIMIT`].
     fn new(curve: &EdgeCurve) -> Option<Self> {
         let EdgeCurve::NurbsCurve(n) = curve else {
             return None;
@@ -531,7 +539,10 @@ impl MidpointTest {
         let weights_ok = n
             .weights()
             .iter()
-            .all(|&w| (1.0 / MIDPOINT_TEST_LIMIT..=MIDPOINT_TEST_LIMIT).contains(&w));
+            .all(|&w| (1.0 / MIDPOINT_TEST_LIMIT..=MIDPOINT_TEST_LIMIT).contains(&w))
+            && n.knots()
+                .iter()
+                .all(|&k| (-MIDPOINT_TEST_LIMIT..=MIDPOINT_TEST_LIMIT).contains(&k));
         let mut scale = 1.0_f64;
         for p in n.control_points() {
             for x in [p.x(), p.y(), p.z()] {

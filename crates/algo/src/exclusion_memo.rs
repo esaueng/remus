@@ -60,8 +60,11 @@ pub struct ExclusionMemoStats {
 
 /// A scope's memo; `None` until it is enabled.
 ///
-/// Every access uses `try_lock` and computes without the memo when the lock
-/// is held elsewhere, so a nested use can neither block nor deadlock.
+/// Lookups use `try_lock` and compute without the memo when the lock is held
+/// elsewhere, so a nested use can neither block nor deadlock. The switches
+/// (enable, limits, disable) wait for the lock, so they always take effect:
+/// the lock is only ever held for a lookup, an insert or a switch, never
+/// while an outline is computed.
 #[derive(Default)]
 struct ExclusionLeaf(Mutex<Option<Store>>);
 
@@ -74,13 +77,21 @@ impl ExclusionLeaf {
         };
         Some(f(&mut slot))
     }
+
+    fn with_waiting<R>(&self, f: impl FnOnce(&mut Option<Store>) -> R) -> R {
+        let mut slot = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut slot)
+    }
 }
 
 /// Enable `scope`'s memo at [`DEFAULT_EXCLUSION_MEMO_CAPACITY`] wires and
 /// [`DEFAULT_EXCLUSION_MEMO_BYTES`] unless it is already enabled (then its
 /// bounds, entries and counters are kept).
 pub fn enable_exclusion_memo(scope: &CacheScope) {
-    scope.part::<ExclusionLeaf>().with(|slot| {
+    scope.part::<ExclusionLeaf>().with_waiting(|slot| {
         slot.get_or_insert_with(|| Store::with_budget(DEFAULT_EXCLUSION_MEMO_BYTES))
             .enable(DEFAULT_EXCLUSION_MEMO_CAPACITY);
     });
@@ -89,7 +100,7 @@ pub fn enable_exclusion_memo(scope: &CacheScope) {
 /// Set `scope`'s memo bounds, the oldest entries going first to fit. A zero
 /// capacity turns lookups and retention off.
 pub fn set_exclusion_memo_limits(scope: &CacheScope, capacity: usize, bytes: usize) {
-    scope.part::<ExclusionLeaf>().with(|slot| {
+    scope.part::<ExclusionLeaf>().with_waiting(|slot| {
         let memo = slot.get_or_insert_with(|| Store::with_budget(bytes));
         memo.set_budget(bytes);
         memo.set_capacity(capacity);
@@ -99,7 +110,7 @@ pub fn set_exclusion_memo_limits(scope: &CacheScope, capacity: usize, bytes: usi
 /// Disable `scope`'s memo and release its entries and counters.
 pub fn disable_exclusion_memo(scope: &CacheScope) {
     if let Some(leaf) = scope.existing::<ExclusionLeaf>() {
-        leaf.with(|slot| *slot = None);
+        leaf.with_waiting(|slot| *slot = None);
     }
 }
 
