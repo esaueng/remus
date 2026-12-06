@@ -365,6 +365,14 @@ pub(super) fn tessellate_band_face_local(
     }))
 }
 
+/// Least angular advance (radians) between consecutive distinct samples of
+/// a wavy band rim. The band sweep orders each rim by angle, so it reads a
+/// rim only as a graph over the angle: a run that stands still in angle (a
+/// boss-seam fillet's contact, which climbs the wall along a ruling) has no
+/// angular order, and sorting scrambles it into folded, inward-wound
+/// triangles (esaueng/remus#2115). Such a rim declines to the chart CDT.
+const WAVY_RIM_MIN_STEP: f64 = 1e-9;
+
 /// Tessellate a cylinder/cone lateral "standard band" face directly from the
 /// shared rim edge vertices, bypassing the snap path's proximity reconciliation.
 ///
@@ -587,6 +595,7 @@ pub(super) fn tessellate_revolution_band_shared(
     if has_wavy {
         for cycle in &cycles {
             let mut at = None;
+            let mut walk: Vec<u32> = Vec::new();
             let mut angles = Vec::new();
             for &index in &cycle.edge_indices {
                 let Some(id) = topo.edge_id_from_index(index) else {
@@ -606,23 +615,41 @@ pub(super) fn tessellate_revolution_band_shared(
                 } else {
                     gids.iter().rev().copied().collect()
                 };
-                angles.extend(
-                    ids.iter()
-                        .map(|&gid| project(merged.positions[gid as usize]).0),
-                );
+                // A joint vertex closes one piece and opens the next: read
+                // it once, so every step below is between distinct samples.
+                for gid in ids {
+                    if walk.last() != Some(&gid) {
+                        walk.push(gid);
+                    }
+                }
             }
+            if walk.len() > 1 && walk.first() == walk.last() {
+                walk.pop();
+            }
+            angles.extend(
+                walk.iter()
+                    .map(|&gid| project(merged.positions[gid as usize]).0),
+            );
             if angles.is_empty() {
                 return Ok(false);
             }
             let (mut winding, mut travel) = (0.0_f64, 0.0_f64);
+            let mut deltas = Vec::with_capacity(angles.len());
             for i in 0..angles.len() {
                 let delta = (angles[(i + 1) % angles.len()] - angles[i] + std::f64::consts::PI)
                     .rem_euclid(TAU)
                     - std::f64::consts::PI;
                 winding += delta;
                 travel += delta.abs();
+                deltas.push(delta);
             }
             if (winding.abs() - TAU).abs() > 1e-6 || travel - winding.abs() > 1e-6 {
+                return Ok(false);
+            }
+            if deltas
+                .iter()
+                .any(|&d| d * winding.signum() <= WAVY_RIM_MIN_STEP)
+            {
                 return Ok(false);
             }
         }
