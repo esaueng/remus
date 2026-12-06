@@ -122,14 +122,6 @@ pub(super) fn split_plane_face_by_chart(
     if !admitted {
         return ChartSplit::Unsupported;
     }
-    // The same straight section twice: no refinement of the two enclosures
-    // separates them, so the certificate would bisect them until it ran out
-    // of spans (0.3 s or more a face) and fail. That failure is the widened
-    // family's, which leaves the face its established result
-    // ([`ChartSplit::widened`]): give that answer without the bisection.
-    if straight_section_repeated(sections, tol) {
-        return ChartSplit::Unsupported;
-    }
     // Admitted: from here on a decline is a failed certificate.
     // A straight section widens the family (see [`ChartSplit::widened`]).
     let parts = partition_admitted(topo, face_id, sections, rank, tol);
@@ -141,26 +133,6 @@ pub(super) fn split_plane_face_by_chart(
     } else {
         ChartSplit::admitted(parts)
     }
-}
-
-/// Whether two straight sections are one segment: each end of one within
-/// `tol` of an end of the other, in either order, and longer than `tol`.
-/// Only ends that already coincide are compared: sections that merely
-/// overlap along a line can still certify once their ends are welded onto
-/// the boundary (review of #2180).
-fn straight_section_repeated(sections: &[SectionEdge], tol: f64) -> bool {
-    let lines: Vec<(Point3, Point3)> = sections
-        .iter()
-        .filter(|s| matches!(s.curve_3d, EdgeCurve::Line))
-        .map(|s| (s.start, s.end))
-        .collect();
-    let near = |p: Point3, q: Point3| (p - q).length() <= tol;
-    lines.iter().enumerate().any(|(i, &(a, b))| {
-        !near(a, b)
-            && lines[i + 1..]
-                .iter()
-                .any(|&(c, d)| (near(a, c) && near(b, d)) || (near(a, d) && near(b, c)))
-    })
 }
 
 /// The certified partition of an admitted planar face, or `None`.
@@ -606,107 +578,6 @@ mod tests {
             target_face: None,
             pave_block_id: None,
         }
-    }
-
-    /// The same straight section twice, as a boolean's face splitter hands
-    /// it over (the analytic chamfer cutter beside a pocket rim produced
-    /// `(14, 5)` to `(14, 10)` twice on one face): no refinement of the two
-    /// enclosures separates them, and certifying the arrangement bisected
-    /// them until it ran out of spans, about 0.4 s a face and eight faces to
-    /// a refused chamfer, before failing. The repeat is recognised before
-    /// the certificate, and the face is declined as that failure leaves it;
-    /// the section taken once is still certified.
-    #[test]
-    fn a_repeated_straight_section_is_declined_before_the_certificate() {
-        let tol = 1e-7;
-        let (a, b) = (Point3::new(4.0, 0.0, 0.0), Point3::new(4.0, 10.0, 0.0));
-        let nudged = Point3::new(4.0 + 0.5 * tol, 10.0, 0.0);
-        for pair in [
-            [straight(a, b), straight(a, b)],
-            [straight(a, b), straight(b, a)],
-            [straight(a, b), straight(a, nudged)],
-        ] {
-            assert!(super::straight_section_repeated(&pair, tol));
-        }
-        let (topo, face) = square_at([0.0, 0.0, 0.0]);
-        let once = split_plane_face_by_chart(&topo, face, &[straight(a, b)], Rank::A, tol);
-        assert!(matches!(once, ChartSplit::Certified(ref parts) if parts.len() == 2));
-        let twice = [straight(a, b), straight(a, b)];
-        let split = split_plane_face_by_chart(&topo, face, &twice, Rank::A, tol);
-        assert!(matches!(split, ChartSplit::Unsupported));
-    }
-
-    /// Review of #2180, finding 1: two sections along `y = 5` that overlap by
-    /// 1.5e-7 (more than the 1e-7 tolerance) across a V-notch's tip at
-    /// `(5, 5)`. Each inner end welds onto the tip, 7.5e-8 away, and the
-    /// two meet there: the face certifies into three regions, so they are
-    /// not a repeated section, and neither are two sections that only touch
-    /// end to end or share one end.
-    #[test]
-    fn sections_meeting_at_a_welded_tip_are_still_certified() {
-        let tol = 1e-7;
-        let mut topo = Topology::new();
-        let outline = [
-            (0.0, 0.0),
-            (10.0, 0.0),
-            (10.0, 10.0),
-            (7.0, 10.0),
-            (5.0, 5.0),
-            (3.0, 10.0),
-            (0.0, 10.0),
-        ];
-        let corners: Vec<_> = outline
-            .iter()
-            .map(|&(x, y)| topo.add_vertex(Vertex::new(Point3::new(x, y, 0.0), 1e-7)))
-            .collect();
-        let edges: Vec<_> = (0..corners.len())
-            .map(|k| {
-                let next = corners[(k + 1) % corners.len()];
-                topo.add_edge(Edge::new(corners[k], next, EdgeCurve::Line))
-            })
-            .collect();
-        let wire = topo.add_wire(
-            Wire::new(
-                edges.iter().map(|&e| OrientedEdge::new(e, true)).collect(),
-                true,
-            )
-            .unwrap(),
-        );
-        let face = topo.add_face(Face::new(
-            wire,
-            Vec::new(),
-            FaceSurface::Plane {
-                normal: Vec3::new(0.0, 0.0, 1.0),
-                d: 0.0,
-            },
-        ));
-        let half = 0.75 * tol;
-        let sections = [
-            straight(
-                Point3::new(0.0, 5.0, 0.0),
-                Point3::new(5.0 + half, 5.0, 0.0),
-            ),
-            straight(
-                Point3::new(5.0 - half, 5.0, 0.0),
-                Point3::new(10.0, 5.0, 0.0),
-            ),
-        ];
-        assert!(!super::straight_section_repeated(&sections, tol));
-        let split = split_plane_face_by_chart(&topo, face, &sections, Rank::A, tol);
-        assert!(matches!(split, ChartSplit::Certified(ref parts) if parts.len() == 3));
-        let (p, q, r) = (
-            Point3::new(0.0, 5.0, 0.0),
-            Point3::new(5.0, 5.0, 0.0),
-            Point3::new(10.0, 5.0, 0.0),
-        );
-        assert!(!super::straight_section_repeated(
-            &[straight(p, q), straight(q, r)],
-            tol
-        ));
-        assert!(!super::straight_section_repeated(
-            &[straight(p, q), straight(p, r)],
-            tol
-        ));
     }
 
     /// Review of #2173, finding 3: a straight section from `(0, 5e-7)` to
