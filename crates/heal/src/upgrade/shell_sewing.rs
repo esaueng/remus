@@ -1195,6 +1195,69 @@ mod tests {
     }
 
     #[test]
+    fn sewing_history_preserves_vertices_used_by_another_solid() {
+        assert_pipeline_history_preserves_shared_entities("sew_shells");
+    }
+
+    #[test]
+    fn wireframe_history_preserves_edges_and_vertices_used_by_another_solid() {
+        assert_pipeline_history_preserves_shared_entities("fix_wireframe");
+    }
+
+    fn assert_pipeline_history_preserves_shared_entities(step: &str) {
+        use remus_topology::explorer::{solid_edges, solid_vertices};
+        use remus_topology::journal::EntityKey;
+        use remus_topology::solid::Solid;
+
+        let mut topo = Topology::new();
+        let shell = disjoint_cube_shell(&mut topo);
+        let face = *topo.shell(shell).unwrap().faces().last().unwrap();
+        let wire = topo.face(face).unwrap().outer_wire();
+        // Sewing refuses shared edges before mutation. Give its other
+        // solid separate edges on the same vertices; wireframe can exercise
+        // both shared edges and vertices.
+        let mut other_edges = topo.wire(wire).unwrap().edges().to_vec();
+        if step == "sew_shells" {
+            for oe in &mut other_edges {
+                let edge = topo.add_edge(topo.edge(oe.edge()).unwrap().clone());
+                *oe = OrientedEdge::new(edge, oe.is_forward());
+            }
+        }
+        let other_wire = topo.add_wire(Wire::new(other_edges, true).unwrap());
+        let other_face = topo.add_face(Face::new(
+            other_wire,
+            vec![],
+            topo.face(face).unwrap().surface().clone(),
+        ));
+        let other_shell = topo.add_shell(Shell::new(vec![other_face]).unwrap());
+        let target = topo.add_solid(Solid::new(shell, vec![]));
+        let other = topo.add_solid(Solid::new(other_shell, vec![]));
+        let edges = solid_edges(&topo, other).unwrap();
+        let vertices = solid_vertices(&topo, other).unwrap();
+
+        let mut process = crate::pipeline::process::HealProcess::new();
+        process.add_step(step);
+        let (_, results, history) = process.execute_with_history(&mut topo, target).unwrap();
+        assert_eq!(results[0].actions_taken, 12, "{step}");
+        assert_eq!(solid_edges(&topo, other).unwrap(), edges, "{step}");
+        assert_eq!(solid_vertices(&topo, other).unwrap(), vertices, "{step}");
+        let consumed = history[0].replacements.entity_history().unwrap();
+        assert!(!consumed.is_empty(), "{step}");
+        assert!(
+            edges
+                .iter()
+                .all(|id| !consumed.contains_key(&EntityKey::edge(id.index()))),
+            "{step}"
+        );
+        assert!(
+            vertices
+                .iter()
+                .all(|id| !consumed.contains_key(&EntityKey::vertex(id.index()))),
+            "{step}"
+        );
+    }
+
+    #[test]
     fn sewing_history_maps_every_consumed_edge_and_vertex_to_its_live_representative() {
         let mut topo = Topology::new();
         let shell = disjoint_cube_shell(&mut topo);

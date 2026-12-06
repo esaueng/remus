@@ -386,6 +386,7 @@ std::thread_local! {
     static WINDING_CUT_PROJECTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static CHART_PAIR_CHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static CHART_COINCIDENCE_COMPARISONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static EXCLUSION_CHORDS: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
 }
 
 /// One unit of the ray-cast vote loop's planar work.
@@ -716,6 +717,31 @@ pub(crate) fn bump_chart_pair_check() {
 #[must_use]
 pub fn take_chart_pair_checks() -> u64 {
     CHART_PAIR_CHECKS.with(|count| count.replace(0))
+}
+
+/// Count one chord the refined section-exclusion outline examined: its
+/// certificate run (`skipped` false) or skipped because the chord's midpoint
+/// already lies past the error. Crate-internal.
+#[inline]
+pub(crate) fn bump_exclusion_chord(skipped: bool) {
+    #[cfg(any(test, feature = "perf-counters"))]
+    EXCLUSION_CHORDS.with(|count| {
+        let mut counts = count.get();
+        let slot = usize::from(skipped);
+        counts[slot] = counts[slot].saturating_add(1);
+        count.set(counts);
+    });
+    #[cfg(not(any(test, feature = "perf-counters")))]
+    let _ = skipped;
+}
+
+/// This thread's refined-outline chords since the previous call, as
+/// `[certified, skipped]`, resetting the counts. Available in this crate's
+/// tests and with `perf-counters`.
+#[cfg(any(test, feature = "perf-counters"))]
+#[must_use]
+pub fn take_exclusion_chords() -> [u64; 2] {
+    EXCLUSION_CHORDS.with(|count| count.replace([0; 2]))
 }
 
 /// Count one key comparison of the chart arrangement's coincident-piece

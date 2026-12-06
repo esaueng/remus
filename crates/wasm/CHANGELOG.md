@@ -66,6 +66,18 @@ retained as historical records. See [Remus versioning](../../docs/VERSIONING.md)
   journaled forms) now edit a body whose rounded cap was lowered into its
   shoulder with sampled permission; see the kernel changelog.
 
+* `offsetSolid`, `offsetSolidV2`, `offsetDetailed` and `offsetJournaled`
+  (direct and both batch envelopes) refuse a body with a trimmed
+  curved edge between faces on two different analytic carriers (a plate
+  bounded by arcs of a cut cylinder, a sphere octant cut into a box) before
+  building anything, with the message `offset has no construction for
+  trimmed circle edge ...` (or `nurbs_curve`). They used to build the whole
+  offset first and then fail with `assembly failed: ... wire loop walk` or
+  `no reconstructed wire loops`. The envelope (`operation_failed`,
+  `internal`) and the rollback are unchanged, and no handle slot is spent.
+  Edges between faces on one carrier, such as a sphere's equator, still
+  offset (OpSeq 8.1).
+
 ### ⚠ BREAKING CHANGES
 
 * A fillet or chamfer whose result fails its own validation postcondition

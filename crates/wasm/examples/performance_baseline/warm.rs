@@ -71,6 +71,9 @@ fn fresh_caches() {
     remus_operations::tessellate::clear_face_mesh_cache();
     remus_operations::tessellate::clear_mesh_reuse();
     remus_operations::query::disable_thread_crossing_memo();
+    remus_algo::exclusion_memo::disable_exclusion_memo(
+        &remus_operations::cache::thread_default_scope(),
+    );
     drop(RemusKernel::new());
     let held = retained();
     assert!(held.values().all(|n| *n == 0), "caches not empty: {held:?}");
@@ -126,6 +129,13 @@ fn retained() -> Map<String, Value> {
         "crossing",
         remus_operations::query::thread_crossing_memo_stats().map_or(0, |s| s.len),
     );
+    put(
+        "exclusion_outline",
+        remus_algo::exclusion_memo::exclusion_memo_stats(
+            &remus_operations::cache::thread_default_scope(),
+        )
+        .map_or(0, |s| s.len),
+    );
     out
 }
 
@@ -144,6 +154,10 @@ fn counters() -> Value {
     let stage = remus_operations::tessellate::mesh_reuse_stats().unwrap_or_default();
     let crossing = remus_operations::query::thread_crossing_memo_stats()
         .map_or((0, 0), |s| (s.hits, s.misses));
+    let exclusion = remus_algo::exclusion_memo::exclusion_memo_stats(
+        &remus_operations::cache::thread_default_scope(),
+    )
+    .map_or((0, 0), |s| (s.hits, s.misses));
     json!({
         "pcurve": {"hits": pcurve.hits, "misses": pcurve.misses},
         "wire_area": {"hits": wire.hits, "misses": wire.misses},
@@ -165,6 +179,7 @@ fn counters() -> Value {
             "planar_hits": stage.planar_hits, "weld_hits": stage.weld_hits,
             "cleanup_hits": stage.cleanup_hits, "evictions": stage.evictions},
         "crossing": {"hits": crossing.0, "misses": crossing.1},
+        "exclusion_outline": {"hits": exclusion.0, "misses": exclusion.1},
     })
 }
 

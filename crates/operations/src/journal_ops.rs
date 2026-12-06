@@ -1565,11 +1565,43 @@ pub fn heal_pipeline_journaled(
     process: &remus_heal::pipeline::process::HealProcess,
 ) -> Result<JournaledHealPipeline, OperationsError> {
     remus_topology::transaction::run_transacted(topo, |topo| {
-        let sources = solid_entity_keys(topo, solid)?;
-        let pending = begin_scoped(topo, "heal_pipeline", &[solid])?;
+        let mut sources = solid_entity_keys(topo, solid)?;
+        let mut pending = topo.journal_begin("heal_pipeline");
         let (result, history) =
             crate::heal::run_heal_pipeline_verified_with_history(topo, solid, process)?;
         let replacements = compose_healing_history(&sources, &history)?;
+        let live_in_result: std::collections::BTreeSet<_> =
+            solid_entity_keys(topo, result.solid)?.into_iter().collect();
+        // An in-scope source with no claim severs existing references. A
+        // boundary identity that only left the repaired solid has no global
+        // replacement claim and must also stay outside that entry's scope.
+        let departed = |key: &EntityKey| {
+            key.kind != remus_topology::journal::EntityKind::Face && !live_in_result.contains(key)
+        };
+        if sources.iter().any(departed) {
+            let mut foreign_live = std::collections::BTreeSet::new();
+            for (other, _) in topo.solids().iter() {
+                if other != result.solid {
+                    foreign_live.extend(solid_entity_keys(topo, other)?);
+                }
+            }
+            for (_, shell) in topo.shells().iter() {
+                if shell.body_class() == remus_topology::BodyClass::Sheet {
+                    for &face in shell.faces() {
+                        for edge in remus_topology::explorer::face_edges(topo, face)? {
+                            let edge_data = topo.edge(edge)?;
+                            foreign_live.extend([
+                                EntityKey::edge(edge.index()),
+                                EntityKey::vertex(edge_data.start().index()),
+                                EntityKey::vertex(edge_data.end().index()),
+                            ]);
+                        }
+                    }
+                }
+            }
+            sources.retain(|key| !departed(key) || !foreign_live.contains(key));
+        }
+        pending.add_scope(sources.iter().copied());
         let op = record_healing_replacements(topo, pending, &sources, result.solid, &replacements)?;
         Ok(JournaledHealPipeline { result, op })
     })

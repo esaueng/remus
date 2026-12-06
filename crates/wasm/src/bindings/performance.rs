@@ -251,6 +251,11 @@ impl RemusKernel {
                 "entries": s.len, "maxEntries": s.capacity, "faces": s.faces,
                 "retainedBytes": query::crossing_memo_content_bytes(&self.caches),
                 "maxBytes": null})),
+            "exclusionOutline": remus_algo::exclusion_memo::exclusion_memo_stats(&self.caches)
+                .map(|s| json!({
+                    "scope": "session", "hits": s.hits, "misses": s.misses,
+                    "entries": s.len, "maxEntries": s.capacity,
+                    "retainedBytes": s.bytes, "maxBytes": null})),
             "classification": classification.map(|s| json!({
                 "scope": "session", "hits": s.hits, "misses": s.misses,
                 "rebuilds": s.rebuilds, "evictions": s.evictions, "entries": s.len,
@@ -335,13 +340,16 @@ mod tests {
         let names: Vec<&str> = caches.keys().map(String::as_str).collect();
         assert_eq!(
             names.len(),
-            12,
-            "eleven content caches and the classification cache: {names:?}"
+            13,
+            "twelve content caches and the classification cache: {names:?}"
         );
         for (name, row) in caches {
             assert!(row.is_object(), "{name} is on in a new kernel: {row}");
             let scope = row["scope"].as_str().unwrap();
-            let session = matches!(name.as_str(), "crossing" | "classification");
+            let session = matches!(
+                name.as_str(),
+                "crossing" | "exclusionOutline" | "classification"
+            );
             assert_eq!(scope, if session { "session" } else { "thread" }, "{name}");
         }
         assert!(caches["crossing"]["misses"].as_u64().unwrap() > 0);

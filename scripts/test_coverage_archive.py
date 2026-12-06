@@ -59,6 +59,8 @@ mod tests {
         run("llvm-cov", "nextest", "--archive-file", str(archive), "--workspace-remap", str(root), "--no-report", target=baseline)
         baseline_report = root / "baseline.json"
         run("llvm-cov", "report", "--nextest-archive-file", str(archive), "--json", "--summary-only", "--output-path", str(baseline_report), target=baseline)
+        baseline_lcov = root / "baseline.info"
+        run("llvm-cov", "report", "--nextest-archive-file", str(archive), "--lcov", "--output-path", str(baseline_lcov), target=baseline)
         artifacts = root / "artifacts"
         artifacts.mkdir()
         for shard in range(1, 5):
@@ -69,18 +71,29 @@ mod tests {
         merged = root / "merged"
         merged.mkdir()
         inventory = json.loads(run("nextest", "list", "--archive-file", str(archive), "--workspace-remap", str(root), "--extract-to", str(merged), "--message-format", "json").stdout)
-        verified = ci_coverage.verify(sorted(artifacts.iterdir()), inventory, source, archive, 4)
-        import shutil
-        for shard, profile in verified:
-            shutil.copyfile(profile, merged / f"{shard}-{profile.name}")
+        ci_coverage.merge(merged, artifacts, inventory, source, archive, 4, root.name)
+        assert not list(merged.glob("*.profraw")), "report must read the indexed profile directly"
+        assert {p.name for p in merged.glob("*.profdata")} == {f"{root.name}.profdata"}
         merged_report = root / "merged.json"
         run("llvm-cov", "report", "--nextest-archive-file", str(archive), "--json", "--summary-only", "--output-path", str(merged_report), "--fail-under-lines", "60", target=merged)
         before = json.loads(baseline_report.read_text())["data"][0]["totals"]["lines"]
         after = json.loads(merged_report.read_text())["data"][0]["totals"]["lines"]
         assert before == after, (before, after)
+        merged_lcov = root / "merged.info"
+        run("llvm-cov", "report", "--nextest-archive-file", str(archive), "--lcov", "--output-path", str(merged_lcov), "--fail-under-lines", "60", target=merged)
+        assert baseline_lcov.read_bytes() == merged_lcov.read_bytes(), "indexed merge changed LCOV counters"
         assert after["covered"] < after["count"], "fixture must have uncovered lines to exercise threshold failure"
         rejected = run("llvm-cov", "report", "--nextest-archive-file", str(archive), "--lcov", "--output-path", str(root / "rejected.info"), "--fail-under-lines", "100", target=merged, expected=1)
         assert "coverage" in rejected.stderr.lower(), rejected.stderr
+        profile = artifacts / "shard-4" / ci_coverage.PARTITION_PROFILE
+        with profile.open("ab") as stream:
+            stream.write(b"corruption")
+        try:
+            ci_coverage.merge(root / "corrupt", artifacts, inventory, source, archive, 4, root.name)
+        except ValueError as error:
+            assert str(error) == "Invalid coverage profile content"
+        else:
+            raise AssertionError("merge accepted an altered partition profile")
         print(f"PASS: four isolated archive partitions reproduce the single-run line totals: {after}")
         print("PASS: incomplete coverage fails the configured floor during LCOV export")
 

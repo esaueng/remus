@@ -22,6 +22,12 @@ fn map_offset_error(e: OffsetError, operation: &'static str, distance: f64) -> O
         // Construction has already accepted the arguments. Preserve the
         // producer's typed assembly failure instead of blaming caller input.
         error @ OffsetError::AssemblyFailed { .. } => OperationsError::Offset(error),
+        // A legal request outside the construction's cell (a trimmed curved
+        // source edge): the generic typed refusal, not a caller error.
+        error @ OffsetError::UnsupportedTrimmedCurvedEdge { .. } => OperationsError::Unsupported {
+            operation,
+            reason: error.to_string(),
+        },
 
         other => OperationsError::InvalidInput {
             reason: format!("{other}"),
