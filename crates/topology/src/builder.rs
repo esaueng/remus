@@ -9,7 +9,7 @@ use remus_math::frame::Frame3;
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::tolerance::Tolerance;
-use remus_math::vec::{Point3, Vec3};
+use remus_math::vec::{Point2, Point3, Vec3};
 
 use crate::Topology;
 use crate::edge::{Edge, EdgeCurve, EdgeId, periodic_curve_domain_is_valid};
@@ -1195,10 +1195,22 @@ fn bilinear_surface(points: &[Point3]) -> Result<NurbsSurface, crate::TopologyEr
         })
         .unwrap_or(&p0);
 
-    // p3 must be the actual sample farthest off the (p0, p1, p2) plane so the
-    // resulting bilinear patch is genuinely twisted; a parallelogram corner
-    // would be coplanar with p0/p1/p2 and recognized as a plane downstream.
-    let plane_n = v1.cross(p2 - p0).normalize().unwrap_or(v1);
+    let degenerate = || crate::TopologyError::NonManifold {
+        reason: "need noncollinear sample points for a non-planar face".into(),
+    };
+    // A fused cross product can leave a rounding residual for exact
+    // collinearity. Require a nonzero orientation in one coordinate plane.
+    if ![(0, 1), (1, 2), (2, 0)].into_iter().any(|(u, v)| {
+        let project = |point: Point3| Point2::new(point.0[u], point.0[v]);
+        let det = remus_math::predicates::orient2d(project(p0), project(p1), project(p2));
+        det.is_finite() && det != 0.0
+    }) {
+        return Err(degenerate());
+    }
+
+    // Use the point farthest off the candidate plane so a twisted boundary
+    // keeps a twisted patch.
+    let plane_n = v1.cross(p2 - p0).normalize().map_err(|_| degenerate())?;
     let p3 = *points
         .iter()
         .max_by(|a, b| {
@@ -2165,6 +2177,22 @@ mod tests {
     }
 
     #[test]
+    fn make_face_from_wire_rejects_collinear_and_coincident_points() {
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        for direction in [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(100_000_001.0, 100_000_003.0, 100_000_007.0),
+        ] {
+            let mut topo = Topology::new();
+            let points = [origin, origin + direction, origin + direction * 2.0];
+            let wire = make_polygon_wire(&mut topo, &points, TOL).unwrap();
+            assert!(make_face_from_wire(&mut topo, wire).is_err(), "{points:?}");
+            assert_eq!(topo.faces().iter().count(), 0);
+        }
+    }
+
+    #[test]
     fn make_face_from_wire_square() {
         let mut topo = Topology::new();
         let wid = make_polygon_wire(
@@ -2685,11 +2713,9 @@ mod tests {
         topo.add_wire(wire)
     }
 
-    /// Three control points are enough to fit a plane, and three collinear
-    /// ones are enough to fall back to a non-planar patch — the sample-count
-    /// guards are strict minima, not "three or fewer".
+    /// Three noncollinear control points suffice to fit a plane.
     #[test]
-    fn three_sample_points_are_enough_for_both_plane_and_fallback() {
+    fn three_nurbs_control_points_need_a_nondegenerate_plane() {
         let planar = NurbsCurve::new(
             2,
             vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
@@ -2722,12 +2748,11 @@ mod tests {
         .unwrap();
         let mut topo = Topology::new();
         let wid = closed_nurbs_edge_wire(&mut topo, collinear);
-        // Three collinear samples still build a fallback patch.
-        let fid = make_face_from_wire(&mut topo, wid).unwrap();
-        assert!(
-            !matches!(topo.face(fid).unwrap().surface(), FaceSurface::Plane { .. }),
-            "a collinear sample set cannot claim a plane"
-        );
+        assert!(matches!(
+            make_face_from_wire(&mut topo, wid),
+            Err(crate::TopologyError::NonManifold { .. })
+        ));
+        assert_eq!(topo.faces().iter().count(), 0);
     }
 
     /// The non-planar fallback patch is spanned by points that actually lie

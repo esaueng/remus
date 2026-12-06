@@ -1356,6 +1356,8 @@ mod tests {
         topo.set_face_attributes(agree_b, named("wall")).unwrap();
         topo.set_face_attributes(clash_a, named("wall")).unwrap();
         topo.set_face_attributes(clash_b, named("floor")).unwrap();
+        topo.set_face_attributes(merged_clash, named("stale"))
+            .unwrap();
 
         let pending = topo.journal_begin("unify_same_domain");
         let mut draft = EvolutionDraft::construction();
@@ -1399,6 +1401,9 @@ mod tests {
         let band = add_test_face(&mut topo);
         let mystery = add_test_face(&mut topo);
         topo.set_face_attributes(input, named("base")).unwrap();
+        topo.set_face_attributes(band, named("stale band")).unwrap();
+        topo.set_face_attributes(mystery, named("stale mystery"))
+            .unwrap();
 
         let pending = topo.journal_begin("fillet");
         let mut draft = EvolutionDraft::construction();
