@@ -2932,6 +2932,87 @@ impl<'a> UvTrim<'a> {
         Some(breaks)
     }
 
+    /// The `u` breaks of the knot-aligned rule inside the `v` band `band`
+    /// (between consecutive `v` knots, or a knot and the window's edge): the
+    /// window's ends, `knots_u`, the loop vertices whose `v` lies in the
+    /// closed band and every abscissa where a loop segment crosses one of the
+    /// band's edges, sorted and deduplicated, with the number of loop
+    /// segments whose `v` range meets the closed band (each cuts a vertical
+    /// line in the band at most once, so a row of the band holds at most one
+    /// more span than that); `None` past `limit` breaks.
+    ///
+    /// Inside the band a vertical line is cut by the same segments, at `v`
+    /// affine in `u`, until it passes a vertex in the band or a segment
+    /// leaves or enters it across an edge, so these are the only kinks of the
+    /// band's `u` integrand. Each is one of [`Self::u_breaks`] or
+    /// [`Self::knot_crossing_breaks`] (or a crossing of the window's own edge),
+    /// which hold the same breaks for every band at once.
+    fn band_u_breaks(
+        &self,
+        u_range: (f64, f64),
+        band: (f64, f64),
+        knots_u: &[f64],
+        limit: usize,
+    ) -> Option<(Vec<f64>, usize)> {
+        let tau = std::f64::consts::TAU;
+        let (lo, hi) = (u_range.0, u_range.1);
+        let shifts: &[f64] = if self.u_periodic {
+            &[0.0, tau, -tau]
+        } else {
+            &[0.0]
+        };
+        let mut breaks = vec![lo, hi];
+        breaks.extend_from_slice(knots_u);
+        let mut segments = 0usize;
+        let push = |breaks: &mut Vec<f64>, u: f64| {
+            for &shift in shifts {
+                let u = u + shift;
+                if u > lo && u < hi {
+                    breaks.push(u);
+                }
+            }
+        };
+        let loops = self
+            .outer
+            .into_iter()
+            .chain(self.pockets)
+            .map(|l| (l, false))
+            .chain(self.bands.iter().map(|l| (l, true)));
+        for (l, wraps) in loops {
+            for p in &l.points {
+                if p.y() >= band.0 && p.y() <= band.1 {
+                    push(&mut breaks, p.x());
+                }
+            }
+            if l.points.len() >= 2 {
+                for i in 0..l.points.len() {
+                    let (a, b) = l.crossing_segment(i, wraps);
+                    let (v_lo, v_hi) = (a.y().min(b.y()), a.y().max(b.y()));
+                    // A segment with a non-finite end is counted: the bound
+                    // must hold whatever its cuts turn out to be.
+                    if !(v_hi < band.0 || v_lo > band.1) {
+                        segments += 1;
+                    }
+                    for k in [band.0, band.1] {
+                        if k > v_lo && k < v_hi {
+                            let t = (k - a.y()) / (b.y() - a.y());
+                            push(&mut breaks, (b.x() - a.x()).fma(t, a.x()));
+                        }
+                    }
+                }
+            }
+            if breaks.len() > limit {
+                return None;
+            }
+        }
+        // hot: once per v knot band of every knot-aligned face integral, the
+        // breaks u_breaks sorts with the same sort.
+        #[allow(clippy::disallowed_methods)]
+        breaks.sort_by(f64::total_cmp);
+        breaks.dedup();
+        Some((breaks, segments))
+    }
+
     /// The sub-intervals of `v_range` that belong to the face at abscissa `u`.
     ///
     /// Every loop is cut by the vertical line at `u`; between two consecutive
@@ -6055,29 +6136,16 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
         return Ok(None);
     }
     let splits = trim.splits_domain();
-    let mut breaks = if splits {
-        trim.u_breaks(u_range)
+    // Each `v` knot band reads only the `u` breaks of the trim within it, a
+    // subset of the global ones; with no interior `v` knot (or a trim that
+    // does not split the domain) the one global band is read as before.
+    let bands = if let Some(bands) = knot_bands(trim, splits, u_range, v_range, &knots_u, &knots_v)
+    {
+        bands
+    } else if let Some(band) = global_knot_band(trim, splits, u_range, v_range, &knots_u, &knots_v)
+    {
+        vec![band]
     } else {
-        vec![u_range.0, u_range.1]
-    };
-    // Every `u` interval is at least one cell, so the breaks are held to the
-    // cap before any is sorted or integrated.
-    breaks.extend_from_slice(&knots_u);
-    if splits {
-        let room = MAX_KNOT_ALIGNED_CELLS.saturating_sub(breaks.len());
-        let Some(crossings) = trim.knot_crossing_breaks(u_range, &knots_v, room) else {
-            return knot_axis::retry::<_, AREA_ONLY>(
-                surface,
-                (u_range, v_range),
-                rule,
-                sign,
-                trim,
-                scale,
-            );
-        };
-        breaks.extend(crossings);
-    }
-    if breaks.len() > MAX_KNOT_ALIGNED_CELLS {
         return knot_axis::retry::<_, AREA_ONLY>(
             surface,
             (u_range, v_range),
@@ -6086,9 +6154,7 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
             trim,
             scale,
         );
-    }
-    breaks.compact_sort_by(f64::total_cmp);
-    breaks.dedup();
+    };
 
     let mut cell_u = knot_aligned_cell(u_range, scale.u);
     if !splits && trim.min_u_cells > 0 {
@@ -6118,14 +6184,26 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
             (params, axis)
         });
     let (mut cuts, mut spans) = (Vec::new(), Vec::new());
-    let count_first = knot_aligned_lines_may_pass(
-        &breaks,
-        (cell_u, cell_v),
-        gauss_pts.len(),
-        (v_range, knots_v.len()),
-        splits.then(|| trim.point_count()),
-        budget,
-    );
+    let count_first = {
+        #[cfg(test)]
+        let forced = FORCE_KNOT_ALIGNED_PREFLIGHT.get();
+        #[cfg(not(test))]
+        let forced = false;
+        forced
+            || bands
+                .iter()
+                .try_fold(0usize, |total, band| {
+                    knot_aligned_lines_bound(
+                        &band.breaks,
+                        (cell_u, cell_v),
+                        gauss_pts.len(),
+                        (band.v, band.knots.len()),
+                        band.segments,
+                    )
+                    .map(|lines| total.saturating_add(lines))
+                })
+                .is_none_or(|lines| lines > budget)
+    };
     // Gauss lines integrated so far, each one `v` sub-cell at one `u`
     // abscissa: `order` of them make one tensor cell.
     // Every interval is integrated, however narrow: no width floor is safe,
@@ -6146,105 +6224,112 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
             crate::perf::bump_knot_aligned_preflight();
         }
         let mut lines = 0usize;
-        for w in breaks.windows(2) {
-            let (u0, u1) = (w[0], w[1]);
-            let nu = knot_aligned_cells(u1 - u0, cell_u);
-            let du_patch = (u1 - u0) / nu as f64;
-            let u_scale = du_patch / 2.0;
-            for iu in 0..nu {
-                let u_mid = du_patch.fma(iu as f64, u0) + u_scale;
-                for gpu in gauss_pts {
-                    let u = u_scale.fma(gpu.x, u_mid);
-                    if !preflight && let Some(rows) = rows.as_mut() {
-                        rows.u_axis.refill(&[u]);
-                    }
-                    let mut ruled_previous = None;
-                    let quadratic = surface.as_nurbs().and_then(|s| {
-                        (!preflight && rule.ruled_guard)
-                            .then(|| QuadraticRow::new(s, u))
-                            .flatten()
-                    });
-                    if splits {
-                        trim.v_spans_into(u, v_range, &mut cuts, &mut spans);
-                    } else {
-                        spans.clear();
-                        spans.push((v_range.0.min(v_range.1), v_range.0.max(v_range.1)));
-                    }
-                    for &(a, b) in &spans {
-                        let first = knots_v.partition_point(|&k| k <= a);
-                        let last = knots_v.partition_point(|&k| k < b);
-                        let inner = knots_v.get(first..last).unwrap_or(&[]);
-                        let lows = std::iter::once(a).chain(inner.iter().copied());
-                        let highs = inner.iter().copied().chain(std::iter::once(b));
-                        for (piece, (p0, p1)) in lows.zip(highs).enumerate() {
-                            let nv = knot_aligned_cells(p1 - p0, cell_v);
-                            lines = lines.saturating_add(nv);
-                            if lines > budget {
-                                return knot_axis::retry::<_, AREA_ONLY>(
-                                    surface,
-                                    (u_range, v_range),
-                                    rule,
-                                    sign,
-                                    trim,
-                                    scale,
-                                );
-                            }
-                            if preflight {
-                                continue;
-                            }
-                            if rule.ruled_guard
-                                && let Some(nurbs) = surface.as_nurbs()
-                                && nurbs.degree_v() == 1
-                            {
-                                let axes = rows.as_ref().zip(ruled_axis.as_ref()).map(
-                                    |(rows, (params, axis))| {
-                                        (&rows.u_axis, params.as_slice(), axis)
-                                    },
-                                );
-                                add_ruled_generator(
-                                    &mut acc,
-                                    nurbs,
-                                    (u, gpu.w * u_scale),
-                                    (p0, p1),
-                                    rule.reference,
-                                    &mut scratch,
-                                    GeneratorReuse {
-                                        axes,
-                                        quadratic,
-                                        previous: &mut ruled_previous,
-                                    },
-                                )?;
-                                continue;
-                            }
-                            if let Some(rows) = rows.as_mut() {
-                                rows.add_window::<AREA_ONLY>(
-                                    &mut acc,
-                                    (u, gpu.w, u_scale),
-                                    (
-                                        p0,
-                                        p1,
-                                        nv,
-                                        (piece > 0 && piece < inner.len()).then_some(first + piece),
-                                    ),
-                                    rule.reference,
-                                    &mut scratch,
-                                );
-                                continue;
-                            }
-                            let dv_patch = (p1 - p0) / nv as f64;
-                            let v_scale = dv_patch / 2.0;
-                            for iv in 0..nv {
-                                let v_mid = dv_patch.fma(iv as f64, p0) + v_scale;
-                                for gpv in gauss_pts {
-                                    let v = v_scale.fma(gpv.x, v_mid);
-                                    acc.add::<_, AREA_ONLY>(
+        for band in &bands {
+            let knots_v = band.knots.as_slice();
+            let band_range = band.v;
+            for w in band.breaks.windows(2) {
+                let (u0, u1) = (w[0], w[1]);
+                let nu = knot_aligned_cells(u1 - u0, cell_u);
+                let du_patch = (u1 - u0) / nu as f64;
+                let u_scale = du_patch / 2.0;
+                for iu in 0..nu {
+                    let u_mid = du_patch.fma(iu as f64, u0) + u_scale;
+                    for gpu in gauss_pts {
+                        let u = u_scale.fma(gpu.x, u_mid);
+                        if !preflight && let Some(rows) = rows.as_mut() {
+                            rows.u_axis.refill(&[u]);
+                        }
+                        let mut ruled_previous = None;
+                        let quadratic = surface.as_nurbs().and_then(|s| {
+                            (!preflight && rule.ruled_guard)
+                                .then(|| QuadraticRow::new(s, u))
+                                .flatten()
+                        });
+                        if splits {
+                            trim.v_spans_into(u, band_range, &mut cuts, &mut spans);
+                        } else {
+                            spans.clear();
+                            spans.push((
+                                band_range.0.min(band_range.1),
+                                band_range.0.max(band_range.1),
+                            ));
+                        }
+                        for &(a, b) in &spans {
+                            let first = knots_v.partition_point(|&k| k <= a);
+                            let last = knots_v.partition_point(|&k| k < b);
+                            let inner = knots_v.get(first..last).unwrap_or(&[]);
+                            let lows = std::iter::once(a).chain(inner.iter().copied());
+                            let highs = inner.iter().copied().chain(std::iter::once(b));
+                            for (piece, (p0, p1)) in lows.zip(highs).enumerate() {
+                                let nv = knot_aligned_cells(p1 - p0, cell_v);
+                                lines = lines.saturating_add(nv);
+                                if lines > budget {
+                                    return knot_axis::retry::<_, AREA_ONLY>(
                                         surface,
-                                        u,
-                                        v,
-                                        gpu.w * gpv.w * u_scale * v_scale,
+                                        (u_range, v_range),
+                                        rule,
+                                        sign,
+                                        trim,
+                                        scale,
+                                    );
+                                }
+                                if preflight {
+                                    continue;
+                                }
+                                if rule.ruled_guard
+                                    && let Some(nurbs) = surface.as_nurbs()
+                                    && nurbs.degree_v() == 1
+                                {
+                                    let axes = rows.as_ref().zip(ruled_axis.as_ref()).map(
+                                        |(rows, (params, axis))| {
+                                            (&rows.u_axis, params.as_slice(), axis)
+                                        },
+                                    );
+                                    add_ruled_generator(
+                                        &mut acc,
+                                        nurbs,
+                                        (u, gpu.w * u_scale),
+                                        (p0, p1),
+                                        rule.reference,
+                                        &mut scratch,
+                                        GeneratorReuse {
+                                            axes,
+                                            quadratic,
+                                            previous: &mut ruled_previous,
+                                        },
+                                    )?;
+                                    continue;
+                                }
+                                if let Some(rows) = rows.as_mut() {
+                                    rows.add_window::<AREA_ONLY>(
+                                        &mut acc,
+                                        (u, gpu.w, u_scale),
+                                        (
+                                            p0,
+                                            p1,
+                                            nv,
+                                            band.window_key(first, piece, inner.len(), (p0, p1)),
+                                        ),
                                         rule.reference,
                                         &mut scratch,
                                     );
+                                    continue;
+                                }
+                                let dv_patch = (p1 - p0) / nv as f64;
+                                let v_scale = dv_patch / 2.0;
+                                for iv in 0..nv {
+                                    let v_mid = dv_patch.fma(iv as f64, p0) + v_scale;
+                                    for gpv in gauss_pts {
+                                        let v = v_scale.fma(gpv.x, v_mid);
+                                        acc.add::<_, AREA_ONLY>(
+                                            surface,
+                                            u,
+                                            v,
+                                            gpu.w * gpv.w * u_scale * v_scale,
+                                            rule.reference,
+                                            &mut scratch,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -6262,6 +6347,120 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
     Ok(Some(acc.finish(sign)))
 }
 
+/// One `v` band of [`integrate_knot_aligned`]: its `v` range, the interior
+/// `v` knots inside it, the knot-window key of a piece that fills it, and its
+/// sorted `u` breaks.
+struct KnotBand {
+    v: (f64, f64),
+    knots: Vec<f64>,
+    full_key: Option<usize>,
+    breaks: Vec<f64>,
+    /// The trim segments that can cut a row of the band (`None` untrimmed),
+    /// for [`knot_aligned_lines_bound`].
+    segments: Option<usize>,
+}
+
+impl KnotBand {
+    /// The knot-window table key of piece `piece` (of `pieces + 1`) of an
+    /// accepted span, `first` the index of the first interior knot past the
+    /// span's start: a piece between two interior knots of the carrier.
+    fn window_key(
+        &self,
+        first: usize,
+        piece: usize,
+        pieces: usize,
+        (p0, p1): (f64, f64),
+    ) -> Option<usize> {
+        if self.knots.is_empty() {
+            self.full_key.filter(|_| {
+                p0.to_bits() == self.v.0.to_bits() && p1.to_bits() == self.v.1.to_bits()
+            })
+        } else {
+            (piece > 0 && piece < pieces).then_some(first + piece)
+        }
+    }
+}
+
+/// The whole window as one band, with the trim's vertices, the interior `u`
+/// knots and the abscissae where the trim crosses an interior `v` knot as its
+/// breaks: every `v` band then shares every break. `None` past
+/// [`MAX_KNOT_ALIGNED_CELLS`].
+fn global_knot_band(
+    trim: &UvTrim<'_>,
+    splits: bool,
+    u_range: (f64, f64),
+    v_range: (f64, f64),
+    knots_u: &[f64],
+    knots_v: &[f64],
+) -> Option<KnotBand> {
+    let mut breaks = if splits {
+        trim.u_breaks(u_range)
+    } else {
+        vec![u_range.0, u_range.1]
+    };
+    // Every `u` interval is at least one cell, so the breaks are held to the
+    // cap before any is sorted or integrated.
+    breaks.extend_from_slice(knots_u);
+    if splits {
+        let room = MAX_KNOT_ALIGNED_CELLS.saturating_sub(breaks.len());
+        breaks.extend(trim.knot_crossing_breaks(u_range, knots_v, room)?);
+    }
+    if breaks.len() > MAX_KNOT_ALIGNED_CELLS {
+        return None;
+    }
+    breaks.compact_sort_by(f64::total_cmp);
+    breaks.dedup();
+    Some(KnotBand {
+        v: v_range,
+        knots: knots_v.to_vec(),
+        full_key: None,
+        breaks,
+        segments: splits.then(|| trim.point_count()),
+    })
+}
+
+/// The window cut into one band per `v` knot span, each with only its own
+/// `u` breaks ([`UvTrim::band_u_breaks`]), or `None` when the window has no
+/// interior `v` knot or no trim that splits it (the global band is then the
+/// same rule), or when the bands together pass [`MAX_KNOT_ALIGNED_CELLS`]
+/// breaks.
+///
+/// Inside a band the `u` integrand is smooth between the band's own breaks,
+/// so a trim vertex or crossing elsewhere on the face need not cut it. Every
+/// band break is a break of the global band, so no band integrates more lines
+/// than the global rule spends on the same `v` range.
+fn knot_bands(
+    trim: &UvTrim<'_>,
+    splits: bool,
+    u_range: (f64, f64),
+    v_range: (f64, f64),
+    knots_u: &[f64],
+    knots_v: &[f64],
+) -> Option<Vec<KnotBand>> {
+    if !splits || knots_v.is_empty() {
+        return None;
+    }
+    let (v0, v1) = (v_range.0.min(v_range.1), v_range.0.max(v_range.1));
+    let edges: Vec<f64> = std::iter::once(v0)
+        .chain(knots_v.iter().copied())
+        .chain(std::iter::once(v1))
+        .collect();
+    let mut room = MAX_KNOT_ALIGNED_CELLS;
+    let mut bands = Vec::with_capacity(edges.len() - 1);
+    for (j, w) in edges.windows(2).enumerate() {
+        let (breaks, segments) = trim.band_u_breaks(u_range, (w[0], w[1]), knots_u, room)?;
+        room -= breaks.len();
+        bands.push(KnotBand {
+            v: (w[0], w[1]),
+            knots: Vec::new(),
+            full_key: (j > 0 && j < knots_v.len()).then_some(j),
+            breaks,
+            segments: Some(segments),
+        });
+    }
+    Some(bands)
+}
+
 /// Whether [`integrate_knot_aligned`] could count more than `budget` Gauss
 /// lines, from a bound that needs no trim span: `false` proves it cannot.
 ///
@@ -6276,11 +6475,12 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
 ///
 /// With `FORCE_KNOT_ALIGNED_PREFLIGHT` set (tests), always `true`.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[cfg(test)]
 fn knot_aligned_lines_may_pass(
     breaks: &[f64],
-    (cell_u, cell_v): (f64, f64),
+    cells: (f64, f64),
     order: usize,
-    (v_range, knots_v): ((f64, f64), usize),
+    v: ((f64, f64), usize),
     trim_points: Option<usize>,
     budget: usize,
 ) -> bool {
@@ -6288,6 +6488,20 @@ fn knot_aligned_lines_may_pass(
     if FORCE_KNOT_ALIGNED_PREFLIGHT.get() {
         return true;
     }
+    knot_aligned_lines_bound(breaks, cells, order, v, trim_points)
+        .is_none_or(|lines| lines > budget)
+}
+
+/// The bound [`knot_aligned_lines_may_pass`] compares with the budget, or
+/// `None` when the `v` axis has no finite cell count to bound it by.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn knot_aligned_lines_bound(
+    breaks: &[f64],
+    (cell_u, cell_v): (f64, f64),
+    order: usize,
+    (v_range, knots_v): ((f64, f64), usize),
+    trim_points: Option<usize>,
+) -> Option<usize> {
     let v_cells = (v_range.1 - v_range.0).abs() / cell_v;
     let v_cells = if cell_v.is_nan() || cell_v <= 0.0 {
         // A degenerate `v` axis tiles each piece as one cell.
@@ -6296,7 +6510,7 @@ fn knot_aligned_lines_may_pass(
         // Saturates for a quotient past `usize::MAX`.
         v_cells.ceil() as usize
     } else {
-        return true;
+        return None;
     };
     let spans = trim_points.map_or(1, |points| points.saturating_add(1));
     let row = v_cells
@@ -6309,7 +6523,7 @@ fn knot_aligned_lines_may_pass(
             rows.saturating_add(knot_aligned_cells(w[1] - w[0], cell_u))
         })
         .saturating_mul(order);
-    rows.saturating_mul(row) > budget
+    Some(rows.saturating_mul(row))
 }
 
 #[cfg(test)]

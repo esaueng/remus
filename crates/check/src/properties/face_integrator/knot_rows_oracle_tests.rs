@@ -140,19 +140,51 @@ fn ruled_generators_agree_with_independent_tensor_quadrature() {
                     )
                     .unwrap()
                     .unwrap();
-                    let allowance = 2e-11 * old.area.max(1.0);
+                    // The band-local breaks place the `u` windows differently
+                    // from the verbatim reference, so the two agree to their
+                    // quadrature error, not their rounding: both are held to
+                    // an order-24 reading of the same trim.
+                    let (truth, truth_flux) = truth_of(&s, rule, &trim, scale);
+                    // Below the kernel's orders (5 and 8) the verbatim
+                    // reference was refined incidentally by every trim
+                    // vertex; the band-local reading is held to the rule's
+                    // own error on the untrimmed patch instead.
+                    let coarse = if order < 5 {
+                        4.0 * untrimmed_error(&s, rule, scale)
+                    } else {
+                        0.0
+                    };
+                    let allowance = 2e-11 * old.area.max(1.0) + coarse;
                     assert!(
-                        (old.volume - new.volume).abs() < allowance,
-                        "{label}: {} vs {}",
+                        (new.volume - truth.volume).abs()
+                            <= 16.0 * (old.volume - truth.volume).abs() + allowance,
+                        "{label}, order {order}: {} vs {} (truth {})",
                         old.volume,
-                        new.volume
+                        new.volume,
+                        truth.volume
                     );
+                    let (old_flux, new_flux) = (old_flux.get().unwrap(), new_flux.get().unwrap());
                     assert!(
-                        (old_flux.get().unwrap() - new_flux.get().unwrap()).length() < allowance,
-                        "{label}"
+                        (new_flux - truth_flux).length()
+                            <= 16.0 * (old_flux - truth_flux).length() + allowance,
+                        "{label}, order {order}"
                     );
+                    // The ruled generator certificate never grows the closure
+                    // denominator over the same breaks read without it.
+                    let plain = integrate_knot_aligned::<_, false>(
+                        &s,
+                        (0.0, 1.0),
+                        (0.0, 1.0),
+                        IntegrationRule { flux: None, ..rule },
+                        -1.0,
+                        &trim,
+                        scale,
+                        (s.knots_u(), s.knots_v()),
+                    )
+                    .unwrap()
+                    .unwrap();
                     assert!(
-                        new.area <= old.area + allowance,
+                        new.area <= plain.area + allowance,
                         "closure denominator must not grow"
                     );
                 }
@@ -162,10 +194,10 @@ fn ruled_generators_agree_with_independent_tensor_quadrature() {
 }
 
 #[test]
-fn knot_aligned_rows_match_every_original_sample_bit_for_bit() {
+fn knot_aligned_rows_match_the_verbatim_reference() {
     use super::nurbs_rows_oracle_tests::{contribution_bits, surface, surfaces, trims};
     let reference = Point3::new(0.13, -0.27, 0.41);
-    let mut cases = 0;
+    let (mut cases, mut banded_cases) = (0, 0);
     let multi_span = surface(
         3,
         3,
@@ -181,6 +213,7 @@ fn knot_aligned_rows_match_every_original_sample_bit_for_bit() {
             u: knot_axis_patch_scale(surface.knots_u(), surface.domain_u()),
             v: knot_axis_patch_scale(surface.knots_v(), surface.domain_v()),
         };
+        let banded = !interior_knots(surface.knots_v(), (0.0, 1.0)).is_empty();
         for (trim_label, uv) in trims() {
             for order in [1, 3, 5, 8] {
                 for volume_only in [false, true] {
@@ -242,26 +275,144 @@ fn knot_aligned_rows_match_every_original_sample_bit_for_bit() {
                         .unwrap();
                         assert_eq!(
                             signed.map(|c| c.volume.to_bits()),
-                            old.as_ref().map(|c| c.volume.to_bits()),
+                            new.as_ref().map(|c| c.volume.to_bits()),
                             "{label}, {trim_label}, signed volume order {order}"
                         );
                     }
-                    assert_eq!(
-                        old.as_ref().map(contribution_bits),
-                        new.as_ref().map(contribution_bits),
-                        "{label}, {trim_label}, order {order}, volume_only {volume_only}"
-                    );
-                    assert_eq!(
-                        old_flux.get().map(|v| v.0.map(f64::to_bits)),
-                        new_flux.get().map(|v| v.0.map(f64::to_bits))
-                    );
+                    if banded {
+                        // Interior `v` knots: each knot band reads its own
+                        // `u` breaks, a subset of the verbatim reference's
+                        // global ones, so the two agree to their quadrature
+                        // error. Both are held to an order-24 reading.
+                        let (old, new) = (old.as_ref().unwrap(), new.as_ref().unwrap());
+                        let (truth, truth_flux) = truth_of(&surface, rule, &trim, scale);
+                        let allowance = 2e-11 * truth.area.abs().max(1.0);
+                        let within = |new: f64, old: f64, exact: f64| {
+                            (new - exact).abs() <= 16.0 * (old - exact).abs() + allowance
+                        };
+                        let context = format!(
+                            "{label}, {trim_label}, order {order}, volume_only {volume_only}"
+                        );
+                        assert!(
+                            within(new.volume, old.volume, truth.volume),
+                            "{context}: volume"
+                        );
+                        if !volume_only {
+                            assert!(within(new.area, old.area, truth.area), "{context}: area");
+                            for (axis, pick) in [
+                                |c: &FaceContribution| c.volume_moment_x,
+                                |c: &FaceContribution| c.volume_moment_y,
+                                |c: &FaceContribution| c.volume_moment_z,
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                assert!(
+                                    within(pick(new), pick(old), pick(&truth)),
+                                    "{context}: volume moment {axis}"
+                                );
+                            }
+                        }
+                        let (old_flux, new_flux) =
+                            (old_flux.get().unwrap(), new_flux.get().unwrap());
+                        assert!(
+                            (new_flux - truth_flux).length()
+                                <= 16.0 * (old_flux - truth_flux).length() + allowance,
+                            "{context}: flux"
+                        );
+                        banded_cases += 1;
+                    } else {
+                        assert_eq!(
+                            old.as_ref().map(contribution_bits),
+                            new.as_ref().map(contribution_bits),
+                            "{label}, {trim_label}, order {order}, volume_only {volume_only}"
+                        );
+                        assert_eq!(
+                            old_flux.get().map(|v| v.0.map(f64::to_bits)),
+                            new_flux.get().map(|v| v.0.map(f64::to_bits))
+                        );
+                    }
                     cases += usize::from(old.is_some());
                 }
             }
         }
     }
     assert!(cases >= 100, "the knot-aligned path must run: {cases}");
+    assert!(
+        banded_cases >= 100,
+        "the knot bands must run: {banded_cases}"
+    );
 }
+/// The volume error of `rule`'s order on the whole, untrimmed parameter
+/// square, against its order-24 reading: the rule's own error with no trim
+/// vertex to refine it.
+fn untrimmed_error(surface: &NurbsSurface, rule: IntegrationRule<'_>, scale: PatchScale) -> f64 {
+    let square = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        .map(|(u, v)| Point2::new(u, v))
+        .to_vec();
+    let uv = FaceUv {
+        boundary: UvLoop::new(square, false, false),
+        pockets: Vec::new(),
+        bands: Vec::new(),
+        u_periodic: false,
+        hole_vs: Vec::new(),
+        seamless_outer: false,
+    };
+    let trim = UvTrim::boundary_of(&uv);
+    let read = |order| {
+        integrate_knot_aligned_reference::<_, false>(
+            surface,
+            (0.0, 1.0),
+            (0.0, 1.0),
+            IntegrationRule {
+                order,
+                flux: None,
+                ..rule
+            },
+            -1.0,
+            &trim,
+            scale,
+            (surface.knots_u(), surface.knots_v()),
+            None,
+        )
+        .unwrap()
+        .unwrap()
+        .volume
+    };
+    (read(rule.order) - read(24)).abs()
+}
+
+/// An order-24 reading of the verbatim reference, with its flux: far below
+/// the quadrature error of every order the oracles compare.
+fn truth_of(
+    surface: &NurbsSurface,
+    rule: IntegrationRule<'_>,
+    trim: &UvTrim<'_>,
+    scale: PatchScale,
+) -> (FaceContribution, Vec3) {
+    let flux = Cell::new(None);
+    let truth = integrate_knot_aligned_reference::<_, false>(
+        surface,
+        (0.0, 1.0),
+        (0.0, 1.0),
+        IntegrationRule {
+            order: 24,
+            moments: MomentRequest::VolumeAreaAndFlux,
+            ruled_guard: false,
+            flux: Some(&flux),
+            ..rule
+        },
+        -1.0,
+        trim,
+        scale,
+        (surface.knots_u(), surface.knots_v()),
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    (truth, flux.get().unwrap())
+}
+
 #[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
 fn integrate_knot_aligned_reference<S: ParametricSurface, const AREA_ONLY: bool>(
     surface: &S,
@@ -401,4 +552,67 @@ fn integrate_knot_aligned_reference<S: ParametricSurface, const AREA_ONLY: bool>
         rule.record_flux(acc.flux(sign));
     }
     Ok(Some(acc.finish(sign)))
+}
+
+#[test]
+fn knot_band_breaks_are_a_subset_of_the_global_breaks() {
+    use super::nurbs_rows_oracle_tests::{surface, surfaces, trims};
+    // Each band's `u` breaks are a subset of the global ones, so the band
+    // reading never integrates more Gauss lines than the verbatim reference.
+    let multi_span = surface(
+        3,
+        3,
+        &[0.45],
+        &[0.1, 0.24, 0.32, 0.51, 0.67, 0.81, 0.93],
+        true,
+    );
+    let mut banded = 0;
+    for (label, surface) in surfaces()
+        .into_iter()
+        .chain([("many distinct v spans", multi_span)])
+    {
+        let knots_u = interior_knots(surface.knots_u(), (0.0, 1.0));
+        let knots_v = interior_knots(surface.knots_v(), (0.0, 1.0));
+        for (trim_label, uv) in trims() {
+            let trim = UvTrim::boundary_of(&uv);
+            let splits = trim.splits_domain();
+            let args = (
+                &trim,
+                splits,
+                (0.0, 1.0),
+                (0.0, 1.0),
+                knots_u.as_slice(),
+                knots_v.as_slice(),
+            );
+            let global = global_knot_band(args.0, args.1, args.2, args.3, args.4, args.5).unwrap();
+            let Some(bands) = knot_bands(args.0, args.1, args.2, args.3, args.4, args.5) else {
+                assert!(knots_v.is_empty() || !splits, "{label}, {trim_label}");
+                continue;
+            };
+            banded += 1;
+            assert_eq!(bands.len(), knots_v.len() + 1, "{label}, {trim_label}");
+            let mut lo = 0.0;
+            for band in &bands {
+                assert_eq!(
+                    band.v.0.to_bits(),
+                    f64::to_bits(lo),
+                    "{label}, {trim_label}: bands tile v"
+                );
+                lo = band.v.1;
+                for b in &band.breaks {
+                    assert!(
+                        global.breaks.iter().any(|g| g.to_bits() == b.to_bits()),
+                        "{label}, {trim_label}: band {:?} break {b} is not a global break",
+                        band.v
+                    );
+                }
+            }
+            assert_eq!(
+                lo.to_bits(),
+                1.0f64.to_bits(),
+                "{label}, {trim_label}: bands tile v"
+            );
+        }
+    }
+    assert!(banded >= 10, "the knot bands must be built: {banded}");
 }
