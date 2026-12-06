@@ -143,12 +143,22 @@ fn shown_curved(curve: &NurbsCurve, domain: (f64, f64), tolerance: f64) -> bool 
         return false;
     }
     let knots = curve.knots();
-    // The evaluator differences knots: an overflowing spread is unreadable.
-    if !knots
+    // The evaluator divides by knot differences: an overflowing spread, or a
+    // nonzero span too narrow to divide by (subnormal, or under the rounding
+    // of the knot values), is unreadable.
+    let Some(range) = knots
         .first()
         .zip(knots.last())
-        .is_some_and(|(&first, &last)| (last - first).is_finite())
-    {
+        .map(|(&first, &last)| last - first)
+        .filter(|range| range.is_finite())
+    else {
+        return false;
+    };
+    let narrowest = range * f64::EPSILON;
+    if knots.windows(2).any(|pair| {
+        let width = pair[1] - pair[0];
+        width != 0.0 && !(width.is_normal() && width >= narrowest)
+    }) {
         return false;
     }
     let weights = curve.weights();
@@ -354,6 +364,21 @@ mod tests {
             vec![1.0; 2],
         );
         assert!(!shown_curved(&huge, (-f64::MAX, f64::MAX), TOL));
+        // Knot spans too narrow to divide by are never evaluated either.
+        let bend = vec![
+            p(0.0, 0.0, 0.0),
+            p(1.0, 0.0, 0.0),
+            p(1.0, 1.0, 0.0),
+            p(2.0, 1.0, 0.0),
+        ];
+        for knots in [
+            vec![0.0, 0.0, 0.0, 5e-324, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 1e-310, 1.0, 1.0, 1.0],
+        ] {
+            let narrow = spline(2, knots, bend.clone(), vec![1.0; 4]);
+            assert!(!shown_curved(&narrow, (0.0, 1.0), TOL));
+            assert!(!shown_curved(&narrow, (0.0, 0.25), TOL));
+        }
     }
 
     /// The cube edge from `(0,0,0)` to `(1,0,0)` written as the first span of
