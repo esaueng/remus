@@ -1685,4 +1685,41 @@ mod tests {
         };
         assert_eq!(parts.len(), 3);
     }
+
+    /// Review of #2179: `count` rulings at `u = 2` on the radius-10 band
+    /// `v ∈ [0, 4]`, the `i`-th from `v = i · 2e-12` (all within the
+    /// tolerance of the rim, so welded onto the same two nodes from distinct
+    /// 3D starts), and the coincident-piece check's key comparisons.
+    fn welded_rulings(count: u32) -> (ChartSplit, u64) {
+        let ends: Vec<ChartSegment> = (0..count)
+            .map(|i| ((2.0, f64::from(i) * 2e-12), (2.0, 4.0)))
+            .collect();
+        let _ = crate::perf::take_chart_coincidence_comparisons();
+        let split = split_band_of_radius_by_lines(10.0, &ends);
+        (split, crate::perf::take_chart_coincidence_comparisons())
+    }
+
+    /// Review of #2179: the coincident-piece check compared every pair of
+    /// straight pieces sharing their two nodes, so 20 000 rulings welded
+    /// onto one node pair cost 199 990 000 end point comparisons before the
+    /// certificate ran (whose own budget is 2 000 000 pairs). It now sorts
+    /// the pieces' keys: the comparisons grow as `n log n`, not `n²`. No
+    /// two of these rulings are one segment, so the check passes them all
+    /// on to the certificate, which never certifies them.
+    #[test]
+    fn scaling_rulings_welded_onto_one_node_pair_are_checked_in_n_log_n() {
+        let (small, at_5k) = welded_rulings(5_000);
+        let (large, at_20k) = welded_rulings(20_000);
+        for split in [small, large] {
+            assert!(!matches!(split, ChartSplit::Certified(_)));
+        }
+        // n log2 n is 61 000 and 286 000; the old pair scan was 12.5e6 and
+        // 2e8.
+        assert!(at_5k > 0 && at_5k < 5_000 * 32, "{at_5k} comparisons");
+        assert!(at_20k < 20_000 * 32, "{at_20k} comparisons");
+        assert!(
+            at_20k < 5 * at_5k,
+            "{at_5k} and {at_20k} comparisons for 5 000 and 20 000 rulings"
+        );
+    }
 }

@@ -241,6 +241,86 @@ pub(super) fn interior_clearance(tol: f64) -> f64 {
     (100.0 * tol).max(1e-6)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static COINCIDENT_GATE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the coincident-piece decline is switched off (tests only: the
+/// oracle that the certificate itself declines what it skips).
+#[cfg(test)]
+fn coincident_gate_off() -> bool {
+    COINCIDENT_GATE_OFF.get()
+}
+
+#[cfg(not(test))]
+const fn coincident_gate_off() -> bool {
+    false
+}
+
+/// Run `f` with the coincident-piece decline switched off, so every
+/// arrangement reaches the certificate as it did before the decline existed.
+#[cfg(test)]
+pub(super) fn without_coincident_gate<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            COINCIDENT_GATE_OFF.set(self.0);
+        }
+    }
+    let _restore = Restore(COINCIDENT_GATE_OFF.replace(true));
+    f()
+}
+
+/// Whether two straight pieces run between the same two distinct nodes from
+/// the same two 3D end points (bit for bit, either way round).
+///
+/// A straight piece's exact geometry is the segment between its end points
+/// (see `chart_certificate::piece_geoms`), so two such pieces are one
+/// segment lifted from the same nodes. The certificate needs every pair of
+/// touching span enclosures to share exactly one node or break, leaving it
+/// in disjoint directions; a span in the middle of one segment touches the
+/// matching span of the other and shares neither, and spans at a common node
+/// leave it in the same direction. It therefore declines such an
+/// arrangement whatever its budget.
+///
+/// Each straight piece is keyed by its two nodes and its two end points,
+/// each pair in a fixed order, so two pieces are one segment exactly when
+/// their keys are equal. The keys are sorted and adjacent ones compared:
+/// `O(n log n)` however many pieces share their nodes (thousands of rulings
+/// welded onto two nodes, say), each comparison counted by
+/// [`crate::perf::bump_chart_coincidence_comparison`].
+fn coincident_straight_pieces(edges: &[GraphEdge]) -> bool {
+    /// Lower node, higher node, lower end point, higher end point.
+    type Key = (usize, usize, [u64; 3], [u64; 3]);
+    let bits = |p: Point3| [p.x().to_bits(), p.y().to_bits(), p.z().to_bits()];
+    let mut keys: Vec<Key> = edges
+        .iter()
+        .filter_map(|e| {
+            let (s, t) = (bits(e.piece.p3_a), bits(e.piece.p3_b));
+            (matches!(e.piece.curve, EdgeCurve::Line) && e.node_a != e.node_b && s != t).then(
+                || {
+                    (
+                        e.node_a.min(e.node_b),
+                        e.node_a.max(e.node_b),
+                        s.min(t),
+                        s.max(t),
+                    )
+                },
+            )
+        })
+        .collect();
+    // Equal keys are identical, so the order of ties never matters.
+    keys.compact_sort_unstable_by(|x, y| {
+        crate::perf::bump_chart_coincidence_comparison();
+        x.cmp(y)
+    });
+    keys.windows(2).any(|pair| {
+        crate::perf::bump_chart_coincidence_comparison();
+        pair[0] == pair[1]
+    })
+}
+
 /// Certify and trace the arrangement, emitting one sub-face per region.
 #[allow(clippy::too_many_lines)]
 pub(super) fn trace_subfaces(
@@ -270,6 +350,17 @@ pub(super) fn trace_subfaces(
                 );
             }
         }
+        decline!();
+    }
+    // Two straight pieces that are one segment (the same section handed to
+    // the face twice) can never be certified: every enclosure of a span of
+    // one holds the matching span of the other, so the pair conflicts in
+    // every refinement round, and the certificate below would only bisect
+    // them to its span and pair budgets before declining (a quarter of a
+    // second per face: a chamfer whose trial booleans split such a face
+    // eight times paid two seconds). Decline before it: the outcome is the
+    // certificate's own.
+    if !coincident_gate_off() && coincident_straight_pieces(edges) {
         decline!();
     }
 
