@@ -243,7 +243,19 @@ pub(super) fn torus_minor_band(
     }
     let snap = boundary_tolerance(topo, face.outer_wire(), tol)? / torus.minor_radius();
     let marcher = band_in_projection((lo, hi), snap);
-    let kind = if marcher.is_some() && full_turn_rims(topo, face_id, torus, (lo, hi), tol)? {
+    // Rim exits land on the MARCHER band's ends, so those must be the rims.
+    // `band_in_projection` may snap an end onto the wrap by up to the
+    // boundary's declared tolerance; that end is then a parallel inside the
+    // face, and an exit landed on it would be certified there, off the rim.
+    // Within the kernel's own linear tolerance the two coincide.
+    let marcher_ends_on_hull = marcher.is_some_and(|(m0, m1)| {
+        let moved = |m: f64, h: f64| {
+            let turned = (m - h).rem_euclid(TAU);
+            turned.min(TAU - turned) * torus.minor_radius()
+        };
+        moved(m0, lo) <= tol.linear && moved(m1, hi) <= tol.linear
+    });
+    let kind = if marcher_ends_on_hull && full_turn_rims(topo, face_id, torus, (lo, hi), tol)? {
         TorusBandKind::Rims
     } else {
         TorusBandKind::Certified

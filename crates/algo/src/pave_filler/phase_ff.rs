@@ -11745,7 +11745,10 @@ fn emit_split_circle_arcs(
     // Beside a rim round, that sliver runs within a hair of the partner's
     // real section over the round, tangent to it at the rim, and the
     // partner's chart cannot tell the two apart. The plane face's outline,
-    // read exactly, proves such a span off the face.
+    // read exactly, proves such a span off the face, but only a span the
+    // outline crosses nowhere inside: the collector can set crossings aside
+    // (four evenly spaced hits read as an inscribed polygon), and a span
+    // holding one runs in and out of the face.
     let plane_outline = contacts.face.and_then(|plane| {
         plane_section_certificate::OutlineSide::read(
             topo,
@@ -11800,9 +11803,12 @@ fn emit_split_circle_arcs(
 
         let t_mid = (t0 + t1) * 0.5;
         let mid_3d = circle.evaluate(t_mid);
-        // Between consecutive split points a span does not cross the plane
-        // face's outline, so its midpoint decides its side of it.
-        let on_pair = in_both(mid_3d) && !plane_outline.as_ref().is_some_and(|o| o.outside(mid_3d));
+        // Dropped off the plane face only when the outline is near the span
+        // at its ends alone: then its midpoint decides its side.
+        let on_pair = in_both(mid_3d)
+            && !plane_outline
+                .as_ref()
+                .is_some_and(|o| o.span_outside((t0, t1), mid_3d));
         let kept = match &plan {
             Some(plan) => {
                 let elsewhere = plane_section_certificate::Elsewhere::of(on_pair);

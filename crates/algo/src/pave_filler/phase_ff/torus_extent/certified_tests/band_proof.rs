@@ -532,15 +532,14 @@ mod rim_marcher {
     use remus_math::context::OperationContext;
     use remus_math::surfaces::CylindricalSurface;
 
-    /// The smallest and largest distance of a raw curve end from the
-    /// nearer of the torus band's ends, over every curve.
-    fn rim_offsets(topo: &Topology, face: FaceId) -> (f64, f64) {
+    /// The minor angle of every raw curve end of the hole's wall against
+    /// the face, as the torus projects it.
+    fn raw_end_angles(topo: &Topology, face: FaceId) -> Vec<f64> {
         let torus_face = topo.face(face).unwrap().surface().clone();
         let FaceSurface::Torus(torus) = &torus_face else {
             unreachable!()
         };
         let band = band_of(topo, face);
-        let (v0, v1) = band.extent.unwrap();
         let wall =
             CylindricalSurface::new(Point3::new(-R, 0.0, -5.0), Vec3::new(0.0, 0.0, 1.0), 3.0)
                 .unwrap();
@@ -559,20 +558,30 @@ mod rim_marcher {
         )
         .unwrap();
         assert!(!curves.is_empty());
-        let (mut lo, mut hi) = (f64::INFINITY, 0.0_f64);
-        for raw in &curves {
-            for p in [raw.p_start, raw.p_end] {
-                let (_, v) = torus.project_point(p);
-                let near = |end: f64| {
-                    let turned = (v - end).rem_euclid(TAU);
-                    turned.min(TAU - turned)
-                };
-                let off = near(v0).min(near(v1));
-                lo = lo.min(off);
-                hi = hi.max(off);
-            }
-        }
-        (lo, hi)
+        curves
+            .iter()
+            .flat_map(|raw| [raw.p_start, raw.p_end])
+            .map(|p| torus.project_point(p).1)
+            .collect()
+    }
+
+    /// The periodic distance between two minor angles.
+    fn turn_off(v: f64, w: f64) -> f64 {
+        let turned = (v - w).rem_euclid(TAU);
+        turned.min(TAU - turned)
+    }
+
+    /// The smallest and largest distance of a raw curve end from the
+    /// nearer of the face's true band ends (its lifted hull), over every
+    /// curve.
+    fn rim_offsets(topo: &Topology, face: FaceId) -> (f64, f64) {
+        let (v0, v1) = band_of(topo, face).extent.unwrap();
+        raw_end_angles(topo, face)
+            .into_iter()
+            .map(|v| turn_off(v, v0).min(turn_off(v, v1)))
+            .fold((f64::INFINITY, 0.0_f64), |(lo, hi), off| {
+                (lo.min(off), hi.max(off))
+            })
     }
 
     #[test]
@@ -589,5 +598,33 @@ mod rim_marcher {
             nearest > 1e-6,
             "a patch's exit was moved onto its rim ({nearest:e})"
         );
+    }
+
+    /// A rim band whose lower rim lies 0.001 rad below the projection's
+    /// wrap, with its edges declaring 0.01 of tolerance: the marcher band is
+    /// snapped onto the wrap, `v = 0`, a parallel 0.002 inside the face.
+    /// Exits must not land there as if it were the rim.
+    #[test]
+    fn a_rim_snapped_onto_the_wrap_lands_no_exit_on_the_snapped_end() {
+        let f = Frame::axis_z();
+        let (topo, face) = {
+            let (mut topo, face) = rim_band_face(&f, (-1e-3, PI / 2.0), true);
+            declare_edge_tolerance(&mut topo, face, 0.01);
+            (topo, face)
+        };
+        let band = band_of(&topo, face);
+        let (m0, _) = band.range.unwrap();
+        let (v0, _) = band.extent.unwrap();
+        assert!(m0 == 0.0 && (v0 + 1e-3).abs() < 1e-9, "{band:?}");
+        assert_eq!(band.proof, BandProof::Bounded, "a snapped end is no rim");
+        for v in raw_end_angles(&topo, face) {
+            let on_true_rim = turn_off(v, v0) < 1e-9 || turn_off(v, PI / 2.0) < 1e-9;
+            assert!(
+                on_true_rim || turn_off(v, m0) > 1e-6,
+                "{band:?}: an exit at v = {v:e} landed on the snapped band end, \
+                 {:e} off the true rim",
+                turn_off(v, v0) * RM
+            );
+        }
     }
 }

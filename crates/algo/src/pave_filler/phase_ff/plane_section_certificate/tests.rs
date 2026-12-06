@@ -1049,7 +1049,21 @@ fn a_thin_lens_crossing_enters_the_disc_and_a_tangency_does_not() {
 #[test]
 fn a_point_past_a_disc_inside_its_box_is_proved_off_the_outline() {
     let tol = Tolerance::new();
-    let section = EdgeCurve::Circle(Circle3D::new(Point3::new(-8.0, 0.0, 0.0), Z, 3.0).unwrap());
+    let hole = Circle3D::new(Point3::new(-8.0, 0.0, 0.0), Z, 3.0).unwrap();
+    let section = EdgeCurve::Circle(hole.clone());
+    // The hole circle's parameter at `degrees` about its centre.
+    let t_at = |degrees: f64| {
+        let (s, c) = degrees.to_radians().sin_cos();
+        hole.project(Point3::new(3.0f64.mul_add(c, -8.0), 3.0 * s, 0.0))
+    };
+    let span = |from: f64, to: f64| {
+        let t0 = t_at(from);
+        let t1 = t0 + (t_at(to) - t0).rem_euclid(TAU);
+        ((t0, t1), hole.evaluate(0.5 * (t0 + t1)))
+    };
+    // Where the hole circle crosses the cap's rim, about its own centre.
+    let crossing = (0.5625_f64).atan2((119.0_f64 / 16.0).mul_add(-(119.0 / 16.0), 64.0).sqrt());
+    let crossing = 90.0 - crossing.to_degrees();
     let rim_x = -119.0 / 16.0;
     let rim = Point3::new(rim_x, (64.0 - rim_x * rim_x).sqrt(), 0.0);
     for forward in [true, false] {
@@ -1078,6 +1092,28 @@ fn a_point_past_a_disc_inside_its_box_is_proved_off_the_outline() {
         assert!(
             !outline.outside(rim + Vec3::new(1e-9, 1e-9, 0.0)),
             "{case}: a point within the band proved off the cap"
+        );
+        // Spans between consecutive crossings: the sliver from the rim to
+        // the seam and the outer arc are off the cap, the inner arc is not.
+        for (from, to, off) in [
+            (crossing, 90.0, true),
+            (90.0, 360.0 - crossing, true),
+            (-crossing, crossing, false),
+        ] {
+            let (range, mid) = span(from, to);
+            assert_eq!(
+                outline.span_outside(range, mid),
+                off,
+                "{case}: span {from}° .. {to}°"
+            );
+        }
+        // A span holding a rim crossing inside is never proved off the
+        // cap, though its midpoint is.
+        let (range, mid) = span(90.0, 420.0);
+        assert!(outline.outside(mid), "{case}");
+        assert!(
+            !outline.span_outside(range, mid),
+            "{case}: a span crossing the rim proved off the cap"
         );
     }
 }

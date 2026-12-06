@@ -1607,11 +1607,14 @@ pub(super) fn certify_hole(
 }
 
 /// The outline of a planar face, read exactly against a closed section
-/// lying in its plane, for proving points of the section off the face.
+/// lying in its plane, for proving spans of the section off the face.
 pub(super) struct OutlineSide {
     frame: PlaneFrame,
     outline: Vec<PlanarLoopEdge>,
     band: f64,
+    /// Where the section runs within the band of an outline edge, in its
+    /// own parameter: every point it crosses the outline at lies in one.
+    near: Vec<Span>,
 }
 
 impl OutlineSide {
@@ -1642,7 +1645,29 @@ impl OutlineSide {
             frame,
             outline: read.outline,
             band: model.band,
+            near: read.stretches.iter().map(|stretch| stretch.span).collect(),
         })
+    }
+
+    /// Whether the span `(t0, t1)` of the section (parameters of the
+    /// section the outline was read against, at most a turn apart), with
+    /// midpoint `mid`, is proved to lie outside the outline.
+    ///
+    /// Only a span that comes near the outline at its ends alone qualifies:
+    /// every closed-form stretch of the section within the band of an
+    /// outline edge that reaches into the span must hold one of its ends.
+    /// Such a span crosses the outline nowhere inside, so its midpoint
+    /// decides its side. A span the caller split at fewer points than the
+    /// outline crosses it (a collector that set its crossings aside) runs
+    /// in and out of the face, and is never proved off it.
+    pub(super) fn span_outside(&self, (t0, t1): (f64, f64), mid: Point3) -> bool {
+        let clear_inside = self.near.iter().all(|stretch| {
+            stretch
+                .overlaps(t0, t1)
+                .into_iter()
+                .all(|(lo, hi)| lo <= t0 || hi >= t1)
+        });
+        clear_inside && self.outside(mid)
     }
 
     /// Whether `p`, a point of the section, is proved to lie outside the
@@ -1655,7 +1680,7 @@ impl OutlineSide {
     /// A box test of the outline cannot stand in for this: a disc's box
     /// holds its four corners, so a point just past a cap's rim reads as on
     /// the cap.
-    pub(super) fn outside(&self, p: Point3) -> bool {
+    fn outside(&self, p: Point3) -> bool {
         let uv = self.frame.project(p);
         loop_side(uv, &self.outline, self.band) == Some(false)
             && ray_side(uv, &self.outline, self.band) == Some(false)

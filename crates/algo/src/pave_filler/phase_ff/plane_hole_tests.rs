@@ -2116,3 +2116,69 @@ fn a_section_clear_of_a_hole_corner_by_fifty_bands_is_kept() {
     let beside = Point3::new(0.5_f64.sqrt(), 0.5_f64.sqrt(), 50.0);
     assert!(covers(&arcs, beside));
 }
+
+/// The outline side test never drops a span the collector left a crossing
+/// out of. A diagonal rectangle, `|x + y| ≤ 1` by `|x − y| ≤ 4`, crosses the
+/// unit circle at 0°, 90°, 180° and 270°; the collector reads four evenly
+/// spaced hits as an inscribed polygon and discards them. A unit cylinder
+/// wall with its seam at 225° then leaves one span, the whole turn from
+/// 225°, whose midpoint at 45° lies past the rectangle but inside its box.
+/// The circle still runs through the rectangle over 90°..180° and
+/// 270°..360°, so the span is not off the face.
+#[test]
+fn a_span_holding_discarded_crossings_is_not_dropped_off_the_outline() {
+    let root2 = std::f64::consts::SQRT_2;
+    let corners = [
+        (0.5 + root2, 0.5 - root2),
+        (0.5 - root2, 0.5 + root2),
+        (-0.5 - root2, -0.5 + root2),
+        (-0.5 + root2, -0.5 - root2),
+    ];
+    let mut topo = Topology::new();
+    let outer = polygon_wire(&mut topo, &corners, 0.0);
+    let plane = topo.add_face(Face::new(outer, vec![], plane_at(0.0)));
+    let seam_at = Vec3::new(-1.0, -1.0, 0.0) * (1.0 / root2);
+    let rim = |z: f64| Circle3D::new_with_ref(Point3::new(0.0, 0.0, z), Z, 1.0, seam_at).unwrap();
+    let (bottom, top) = (rim(-1.0), rim(1.0));
+    let (vb, vt) = (
+        vertex(&mut topo, bottom.evaluate(0.0)),
+        vertex(&mut topo, top.evaluate(0.0)),
+    );
+    let mut rim_edge = |circle: &Circle3D, v| {
+        let mut edge = Edge::with_tolerance(v, v, EdgeCurve::Circle(circle.clone()), Some(1e-7));
+        edge.set_trim(Some((0.0, TAU)));
+        topo.add_edge(edge)
+    };
+    let (eb, et) = (rim_edge(&bottom, vb), rim_edge(&top, vt));
+    let seam = topo.add_edge(Edge::new(vb, vt, EdgeCurve::Line));
+    let wire = topo.add_wire(
+        Wire::new(
+            vec![
+                OrientedEdge::new(eb, true),
+                OrientedEdge::new(seam, true),
+                OrientedEdge::new(et, false),
+                OrientedEdge::new(seam, false),
+            ],
+            true,
+        )
+        .unwrap(),
+    );
+    let surface = FaceSurface::Cylinder(
+        CylindricalSurface::new(Point3::new(0.0, 0.0, -1.0), Z, 1.0).unwrap(),
+    );
+    let wall = topo.add_face(Face::new(wire, vec![], surface));
+    let circle = circle_at((0.0, 0.0), 0.0, 1.0);
+    let kept = emit(&mut topo, plane, wall, &circle).unwrap();
+    for degrees in [135.0_f64, 315.0] {
+        let t = circle.project(Point3::new(
+            degrees.to_radians().cos(),
+            degrees.to_radians().sin(),
+            0.0,
+        ));
+        assert!(
+            kept.iter()
+                .any(|&(t0, t1)| (t - t0).rem_euclid(TAU) <= t1 - t0),
+            "the in-face arc through {degrees}° was dropped: {kept:?}"
+        );
+    }
+}
