@@ -31,13 +31,24 @@ pub fn fix_face(
 ) -> Result<FixResult, HealError> {
     // These two collapsed seams encode a full torus's topology. Ordinary
     // boundary fixers would remove them as zero-length physical edges.
-    // An explicit request to remove the face still reaches the shell guard.
+    // An explicit request to remove the face still reaches the shell guard,
+    // and an explicit SameParameter request still reports the seams it
+    // cannot rebuild.
     if has_full_torus_seam_markers(topo, face_id)? {
-        return if config.fix_small_area == FixMode::On {
-            fix_small_area(topo, face_id, ctx, config)
-        } else {
-            Ok(FixResult::ok())
-        };
+        let mut result = FixResult::ok();
+        if config.fix_same_parameter == FixMode::On {
+            let face = topo.face(face_id)?;
+            let wire_ids: Vec<_> = std::iter::once(face.outer_wire())
+                .chain(face.inner_wires().iter().copied())
+                .collect();
+            let r = fix_same_parameter_on_wires(topo, face_id, &wire_ids, ctx, config)?;
+            result.merge(&r);
+        }
+        if config.fix_small_area == FixMode::On {
+            let r = fix_small_area(topo, face_id, ctx, config)?;
+            result.merge(&r);
+        }
+        return Ok(result);
     }
 
     let mut result = FixResult::ok();
@@ -70,38 +81,8 @@ pub fn fix_face(
     // resolved through `reshape.resolve_edge` so we operate on the
     // current canonical edge.
     if config.fix_same_parameter != FixMode::Off {
-        // Collect edges first (we'll mutate `topo` inside the loop).
-        // Propagate wire-lookup errors with `?` for consistency with
-        // the rest of `fix_face`: at this point all `wire_ids` were
-        // already accessible in step 1, so an error here would
-        // indicate an unexpected topology mutation inside
-        // `fix_wire_on_face` and shouldn't be silently swallowed.
-        let mut edge_ids: Vec<remus_topology::edge::EdgeId> = Vec::new();
-        for &wid in &wire_ids {
-            let w = topo.wire(wid)?;
-            edge_ids.extend(
-                w.edges()
-                    .iter()
-                    .map(remus_topology::wire::OrientedEdge::edge),
-            );
-        }
-        // Resolve each edge to its canonical form (post-replacement),
-        // skip removed edges, and dedupe. Critical: we MUST call
-        // SameParameter on the canonical ID, not the original — if
-        // step 1 replaced A with B, `resolve_edge(A) = Some(B)` and
-        // we want SameParameter to operate on B. Plain `retain` would
-        // keep the original A in the vector, calling
-        // `fix_same_parameter_on_face` on a (possibly stale) ID.
-        let mut seen = std::collections::HashSet::new();
-        let canonical_edges: Vec<remus_topology::edge::EdgeId> = edge_ids
-            .into_iter()
-            .filter_map(|eid| ctx.reshape.resolve_edge(eid))
-            .filter(|&canon| seen.insert(canon))
-            .collect();
-        for eid in canonical_edges {
-            let r = super::edge::fix_same_parameter_on_face(topo, eid, face_id, ctx, config)?;
-            result.merge(&r);
-        }
+        let r = fix_same_parameter_on_wires(topo, face_id, &wire_ids, ctx, config)?;
+        result.merge(&r);
     }
 
     if config.fix_wire_orientation != FixMode::Off {
@@ -114,6 +95,50 @@ pub fn fix_face(
         result.merge(&r);
     }
 
+    Ok(result)
+}
+
+/// SameParameter over every edge of the given wires on `face_id`, each
+/// resolved to its canonical (post-replacement) edge and visited once.
+fn fix_same_parameter_on_wires(
+    topo: &mut Topology,
+    face_id: FaceId,
+    wire_ids: &[remus_topology::wire::WireId],
+    ctx: &mut HealContext,
+    config: &FixConfig,
+) -> Result<FixResult, HealError> {
+    let mut result = FixResult::ok();
+    // Collect edges first (we'll mutate `topo` inside the loop).
+    // Propagate wire-lookup errors with `?`: every `wire_ids` entry was
+    // readable when the caller collected it, so an error here would
+    // indicate an unexpected topology mutation and shouldn't be
+    // silently swallowed.
+    let mut edge_ids: Vec<remus_topology::edge::EdgeId> = Vec::new();
+    for &wid in wire_ids {
+        let w = topo.wire(wid)?;
+        edge_ids.extend(
+            w.edges()
+                .iter()
+                .map(remus_topology::wire::OrientedEdge::edge),
+        );
+    }
+    // Resolve each edge to its canonical form (post-replacement),
+    // skip removed edges, and dedupe. Critical: we MUST call
+    // SameParameter on the canonical ID, not the original — if
+    // step 1 replaced A with B, `resolve_edge(A) = Some(B)` and
+    // we want SameParameter to operate on B. Plain `retain` would
+    // keep the original A in the vector, calling
+    // `fix_same_parameter_on_face` on a (possibly stale) ID.
+    let mut seen = std::collections::HashSet::new();
+    let canonical_edges: Vec<remus_topology::edge::EdgeId> = edge_ids
+        .into_iter()
+        .filter_map(|eid| ctx.reshape.resolve_edge(eid))
+        .filter(|&canon| seen.insert(canon))
+        .collect();
+    for eid in canonical_edges {
+        let r = super::edge::fix_same_parameter_on_face(topo, eid, face_id, ctx, config)?;
+        result.merge(&r);
+    }
     Ok(result)
 }
 
@@ -248,9 +273,8 @@ fn has_full_torus_seam_markers(topo: &Topology, face_id: FaceId) -> Result<bool,
     }
     let a = topo.edge(a.edge())?;
     let b = topo.edge(b.edge())?;
-    use remus_topology::edge::EdgeCurve;
-    Ok(matches!(a.curve(), EdgeCurve::Line)
-        && matches!(b.curve(), EdgeCurve::Line)
+    Ok(matches!(a.curve(), remus_topology::edge::EdgeCurve::Line)
+        && matches!(b.curve(), remus_topology::edge::EdgeCurve::Line)
         && a.start() == a.end()
         && a.start() == b.start()
         && b.start() == b.end())

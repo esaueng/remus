@@ -1282,6 +1282,57 @@ mod tests {
     }
 
     #[test]
+    fn explicit_same_parameter_still_refuses_full_torus_seam_markers() {
+        let mut topo = Topology::new();
+        let center = Point3::new(0.0, 0.0, 0.0);
+        let surface = remus_math::surfaces::ToroidalSurface::new(center, 3.0, 1.0).unwrap();
+        let v = topo.add_vertex(Vertex::new(Point3::new(4.0, 0.0, 0.0), 1e-7));
+        let a = topo.add_edge(Edge::new(v, v, EdgeCurve::Line));
+        let b = topo.add_edge(Edge::new(v, v, EdgeCurve::Line));
+        let uses = [(a, true), (b, true), (a, false), (b, false)];
+        let wire = topo.add_wire(
+            Wire::new(
+                uses.iter()
+                    .map(|&(edge, forward)| OrientedEdge::new(edge, forward))
+                    .collect(),
+                true,
+            )
+            .unwrap(),
+        );
+        let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Torus(surface)));
+        let shell = add_shell(&mut topo, vec![face]);
+        let solid = add_solid(&mut topo, shell, vec![]);
+        let config = crate::fix::FixConfig {
+            fix_same_parameter: crate::fix::FixMode::On,
+            fix_small_area: crate::fix::FixMode::Off,
+            fix_degenerate_edges: crate::fix::FixMode::Off,
+            ..crate::fix::FixConfig::default()
+        };
+
+        let (_, report) = crate::fix::fix_shape(&mut topo, solid, &config).unwrap();
+
+        // Each marker is a seam used in both senses with no pcurve: the
+        // explicit request is disclosed as the typed seam refusal, once per
+        // marker, and the markers stay as they were.
+        let seam_refusals: usize = report
+            .refusals
+            .iter()
+            .filter(|refusal| refusal.kind == crate::fix::RepairRefusalKind::AmbiguousSeamPcurve)
+            .map(|refusal| refusal.count)
+            .sum();
+        assert_eq!(seam_refusals, 4, "two seams, each with two uses");
+        assert_eq!(topo.shell(shell).unwrap().faces(), &[face]);
+        let retained: Vec<_> = topo
+            .wire(topo.face(face).unwrap().outer_wire())
+            .unwrap()
+            .edges()
+            .iter()
+            .map(|edge| (edge.edge(), edge.is_forward()))
+            .collect();
+        assert_eq!(retained, uses);
+    }
+
+    #[test]
     fn apply_reverses_split_edge_order_for_reversed_wire_use() {
         let mut topo = Topology::new();
         let start = Point3::new(0.0, 0.0, 0.0);

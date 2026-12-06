@@ -9,7 +9,7 @@ use remus_topology::solid::SolidId;
 use crate::HealError;
 
 /// Edges and vertices reachable from a solid or sheet after a repair.
-pub(crate) fn live_boundary_entities(
+pub fn live_boundary_entities(
     topo: &Topology,
 ) -> Result<
     (
