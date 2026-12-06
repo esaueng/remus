@@ -214,48 +214,50 @@ of evidence. This roadmap adds no competitive ranking or schedule estimate.
 
 ## In-flight work
 
-**Live queue 2026-12-06:** five open PRs against `main` at `6412b0b9b` (21
-commits since the 2026-12-04 snapshot at `7ba39088`) — [#2197](https://github.com/esaueng/remus/pull/2197) (committed-package
-refresh `v2026.1.198`, built from `adf23ba27`, in the merge queue), [#2191](https://github.com/esaueng/remus/pull/2191) (on
-`hold`: band-local breaks for the knot-aligned trimmed quadrature, held for the
-counterexamples in the [2× program record](../performance/2x-program-2026-12-06.md)) and three Dependabot PRs
-([#2038](https://github.com/esaueng/remus/pull/2038) actions group, [#2174](https://github.com/esaueng/remus/pull/2174) npm group, [#2175](https://github.com/esaueng/remus/pull/2175) `sevenz-rust2`). Last
-snapshot's #2163 merged (`bc3d6f54`, 2026-12-05) and #2168 closed unmerged,
-superseded by later refreshes; the latest merged refresh is [#2190](https://github.com/esaueng/remus/pull/2190)
-(`v2026.1.197`).
+**Live queue 2026-12-06 (evening):** eight open PRs against `main` at
+`edfecf13e`: [#2221](https://github.com/esaueng/remus/pull/2221) (committed-package refresh `v2026.1.200`, built from
+`edfecf13e`), [#2219](https://github.com/esaueng/remus/pull/2219) (RFC 0011, error-controlled trimmed NURBS quadrature),
+three kernel-review PRs carrying the `hold` label for owner decisions
+([#2200](https://github.com/esaueng/remus/pull/2200) sketch, [B346](#b346), a Rust API break; [#2202](https://github.com/esaueng/remus/pull/2202) topology, [B334](#b334)/[B347](#b347)/[B348](#b348)/[B349](#b349),
+with a disputed review finding on B349; [#2204](https://github.com/esaueng/remus/pull/2204) wasm, [B321](#b321)/[B337](#b337), an error
+category change OpenZCAD must follow) and three Dependabot PRs ([#2038](https://github.com/esaueng/remus/pull/2038)
+actions group, [#2174](https://github.com/esaueng/remus/pull/2174) npm group, [#2175](https://github.com/esaueng/remus/pull/2175) `sevenz-rust2`). #2191 is closed; its
+measurements stay in the [2× program record](../performance/2x-program-2026-12-06.md). The latest merged
+refresh is [#2216](https://github.com/esaueng/remus/pull/2216) (`v2026.1.199`).
 
-Scheduled proof jobs, read 2026-12-06. Three are red and each has work started
-on it the same day; none is a verdict until that work reports:
+Scheduled proof jobs, read 2026-12-06. Three were red that morning:
 
-- **OpSeq 8.1 Campaign** has failed on every run since at least 2026-10-25
-  (eight runs). The last two ([`46268416567`](https://github.com/esaueng/remus/actions/runs/46268416567), [`47656854044`](https://github.com/esaueng/remus/actions/runs/47656854044); campaign seed
-  `8478446`, 256 cases) report the same three findings, all
-  `incorrect_success / untyped_err` from an offset step returning an untyped
-  `AssemblyFailed`: seeds `3445327923265845438` and `8285370106379019900`
-  ("offset face has no reconstructed wire loops") and `12882733980404029808`
-  ("wire loop walk: no unvisited edge"). Read from the job logs, not replayed;
-  whether each offset should build or refuse typed is undecided. Owners:
-  [B285](#b285), P-Class 5.7b and 8.1.
-- **Fuzz Smoke** failed on 2026-12-06 ([`47648369998`](https://github.com/esaueng/remus/actions/runs/47648369998)): `modifier_ops` reports a
-  chamfer whose tessellation at deflection 1.2e-3 has 23 boundary edges
-  (`crash-c646ae7c…`, uploaded with the run). This follows #2147, so it is not
-  the 2026-11-29 harness false positive (#2143). Not replayed; it may belong to
-  [B353](#b353) or be new.
-- **Nightly Coverage** has had no successful run since 2026-11-30
-  ([`46503043437`](https://github.com/esaueng/remus/actions/runs/46503043437)): four runs cancelled (2026-12-02 to 12-05, cause not read), and
-  on 2026-12-06 ([`47672290069`](https://github.com/esaueng/remus/actions/runs/47672290069)) the `report` job's runner ran out of disk after
-  all four partitions passed.
+- **OpSeq 8.1 Campaign** is green for the first time since at least
+  2026-10-25: [`47715080708`](https://github.com/esaueng/remus/actions/runs/47715080708), dispatched on `main` after #2212 typed the three
+  untyped offset `AssemblyFailed` findings. No scheduled run has followed yet.
+- **Nightly Coverage** is green: [`47694790983`](https://github.com/esaueng/remus/actions/runs/47694790983), dispatched after #2199 (the
+  `report` job's runner disk and the cancelled runs). No scheduled run has
+  followed yet.
+- **Fuzz Smoke** is still red on its last scheduled run ([`47648369998`](https://github.com/esaueng/remus/actions/runs/47648369998)). #2211
+  fixed the chamfer finding it reported ([B364](#b364)), and no CI fuzz run has
+  followed. A local run at the CI budget found two more, [B365](#b365) and [B366](#b366),
+  so expect the next scheduled run to fail until both land.
 
 Green on 2026-12-06: Corpus Gauntlet ([`47650596267`](https://github.com/esaueng/remus/actions/runs/47650596267)), Mutation Testing
 ([`47634370766`](https://github.com/esaueng/remus/actions/runs/47634370766)), Direct-Edit Qualification ([`47654587251`](https://github.com/esaueng/remus/actions/runs/47654587251)), Native WASM Parity
 and Benchmark.
 
-One regression is open without a bisection: [#2158](https://github.com/esaueng/remus/issues/2158) (13 edit-qualify
-passes lost, 12 recipes skipped at their own chamfer, and an OpenZCAD cutter
-beside an equal-radius boss now refused; likely #2151, [B295](#b295)). The committed
-edit-qualify baseline records main's regressed state, so its gate does not flag
-these cases. Re-fetch with `gh pr list --state open` before relying on this
-section.
+The #2158 regression is closed by #2205: #2173 and #2187 had already restored
+the cases, and #2205 pins them and records the bisection.
+
+Claimed by sessions started on the evening of 2026-12-06, none with a PR yet;
+check `gh pr list --state open` before working in these areas:
+
+- [B365](#b365), `shell` hollows that fail strict validation (`crates/offset`,
+  `shell_op.rs`).
+- [B366](#b366), a sphere cut by a box that meshes open (`tessellate`, and the
+  serial `crates/algo` lane).
+- The edit-qualify gap class "partial-wall sweep may contact a source edge"
+  (`crates/offset/src/move_faces/`, `crates/operations/src/push_pull/`).
+- STEP import: #2141 (`MAPPED_ITEM` assemblies), then #2027 ([B304](#b304)) and
+  [B303](#b303) (`crates/io`, `crates/wasm-io`).
+
+Re-fetch with `gh pr list --state open` before relying on this section.
 
 The table below is a historical snapshot from GitHub on 2026-09-13, retained as integration evidence,
 not the current PR queue. Re-fetch before claiming or changing any row.
