@@ -54,8 +54,10 @@ pub fn retain_nondegenerate_triangles(mesh: &mut remus_operations::tessellate::T
         let a = mesh.positions[triangle[0] as usize];
         let b = mesh.positions[triangle[1] as usize];
         let c = mesh.positions[triangle[2] as usize];
-        let area_squared = (b - a).cross(c - a).length_squared();
-        if area_squared.is_finite() && area_squared > 0.0 {
+        let cross = (b - a).cross(c - a).0;
+        if cross.iter().all(|component| component.is_finite())
+            && cross.iter().any(|&component| component != 0.0)
+        {
             mesh.indices.extend_from_slice(triangle);
         }
     }
@@ -129,6 +131,23 @@ mod tests {
     use remus_operations::tessellate::TriangleMesh;
 
     use super::retain_nondegenerate_triangles;
+
+    #[test]
+    fn export_mesh_filter_keeps_finite_cross_products_with_extreme_magnitudes() {
+        let mut mesh = TriangleMesh {
+            positions: vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 0.0, 0.0),
+                Point3::new(0.0, 1.0e200, 0.0),
+                Point3::new(0.0, 1.0e-200, 0.0),
+            ],
+            normals: Vec::new(),
+            indices: vec![0, 1, 2, 0, 1, 3],
+        };
+        // The two cross products are exactly (0, 0, height).
+        retain_nondegenerate_triangles(&mut mesh);
+        assert_eq!(mesh.indices, vec![0, 1, 2, 0, 1, 3]);
+    }
 
     #[test]
     fn export_mesh_filter_removes_only_exact_zero_area_triangles() {

@@ -5901,7 +5901,7 @@ impl<'a> StepBuilder<'a> {
                 self.build_swept_profile(basis, depth + 1)
             }
             "LINE" => Ok(SweptProfile::Line(self.build_line(curve_ref, &attrs)?)),
-            _ => match self.build_curve_geometry_at(curve_ref, depth)? {
+            _ => match self.build_curve_geometry_at(curve_ref, depth, true)? {
                 EdgeCurve::Circle(circle) => Ok(SweptProfile::Circle(circle)),
                 EdgeCurve::Ellipse(ellipse) => Ok(SweptProfile::Ellipse(ellipse)),
                 EdgeCurve::NurbsCurve(nurbs) => Ok(SweptProfile::Nurbs(nurbs)),
@@ -8175,7 +8175,7 @@ impl<'a> StepBuilder<'a> {
                     });
                 }
                 let parsed = parse_trimmed_curve(curve_ref, &entity.attrs)?;
-                let basis_curve = self.build_curve_geometry_at(basis, depth + 1)?;
+                let basis_curve = self.build_curve_geometry_at(basis, depth + 1, true)?;
                 if matches!(basis_curve, EdgeCurve::Line)
                     && (parsed.trim_1.parameter.is_some() || parsed.trim_2.parameter.is_some())
                 {
@@ -8325,13 +8325,19 @@ impl<'a> StepBuilder<'a> {
     /// (`SURFACE_CURVE`, `SEAM_CURVE`, `INTERSECTION_CURVE`) which wrap a
     /// 3-D curve alongside its parametric (pcurve) representations.
     fn build_curve_geometry(&self, curve_ref: u64) -> Result<EdgeCurve, IoError> {
-        self.build_curve_geometry_at(curve_ref, 0)
+        self.build_curve_geometry_at(curve_ref, 0, false)
     }
 
     /// Build curve geometry, tracking how many wrapper entities have been
     /// unwrapped so a cyclic reference chain terminates with a typed error
-    /// instead of overflowing the stack.
-    fn build_curve_geometry_at(&self, curve_ref: u64, depth: u32) -> Result<EdgeCurve, IoError> {
+    /// instead of overflowing the stack. Swept profiles and trimmed bases
+    /// retain the line spline's control points and knot parameterization.
+    fn build_curve_geometry_at(
+        &self,
+        curve_ref: u64,
+        depth: u32,
+        keep_line_spline: bool,
+    ) -> Result<EdgeCurve, IoError> {
         if depth > MAX_CURVE_INDIRECTION {
             return Err(IoError::ParseError {
                 reason: format!(
@@ -8359,7 +8365,7 @@ impl<'a> StepBuilder<'a> {
                     1,
                     "3-D curve",
                 )?;
-                self.build_curve_geometry_at(basis, depth + 1)
+                self.build_curve_geometry_at(basis, depth + 1, keep_line_spline)
             }
             "TRIMMED_CURVE" => self.build_trimmed_curve(curve_ref, &attrs, depth),
             "POLYLINE" => self.build_polyline(curve_ref, &attrs),
@@ -8505,7 +8511,9 @@ impl<'a> StepBuilder<'a> {
                 })?;
                 Ok(EdgeCurve::Parabola(par))
             }
-            "B_SPLINE_CURVE_WITH_KNOTS" => self.build_bspline_curve(curve_ref, &attrs, false),
+            "B_SPLINE_CURVE_WITH_KNOTS" => {
+                self.build_bspline_curve(curve_ref, &attrs, false, keep_line_spline)
+            }
             _ if entity_type == EntityKind::Complex
                 || attrs.contains("B_SPLINE_CURVE_WITH_KNOTS") =>
             {
@@ -8518,7 +8526,7 @@ impl<'a> StepBuilder<'a> {
                     .ok_or_else(|| IoError::UnsupportedEntity {
                         entity: format!("composite curve #{curve_ref}"),
                     })?;
-                self.build_bspline_curve(curve_ref, &bspline_attrs, is_rational)
+                self.build_bspline_curve(curve_ref, &bspline_attrs, is_rational, keep_line_spline)
             }
             _ => Err(IoError::UnsupportedEntity {
                 entity: format!("{} (curve #{curve_ref})", diagnostic_entity_type(entity)),
@@ -8554,7 +8562,7 @@ impl<'a> StepBuilder<'a> {
         let slots = split_attr_slots(attrs);
         let basis_ref =
             required_reference_attribute("TRIMMED_CURVE", curve_ref, &slots, 1, "basis curve")?;
-        let basis = self.build_curve_geometry_at(basis_ref, depth + 1)?;
+        let basis = self.build_curve_geometry_at(basis_ref, depth + 1, true)?;
         let reverse = trimmed_curve_sense_is_reversed(curve_ref, attrs)?;
         let parsed = parse_trimmed_curve(curve_ref, attrs)?;
         let params = match parsed.master {
@@ -8734,6 +8742,7 @@ impl<'a> StepBuilder<'a> {
         curve_ref: u64,
         attrs: &str,
         is_rational: bool,
+        keep_line_spline: bool,
     ) -> Result<EdgeCurve, IoError> {
         let parsed = parse_bspline_curve_attrs(attrs).ok_or_else(|| IoError::ParseError {
             reason: format!("B_SPLINE_CURVE #{curve_ref} could not parse attributes"),
@@ -8771,7 +8780,9 @@ impl<'a> StepBuilder<'a> {
             })?;
         // A degree-1 two-point B-spline is the segment between its control
         // points, so read it as [`EdgeCurve::Line`], whose geometry the
-        // edge's vertices already determine. Routing it through the NURBS
+        // edge's vertices already determine. Sweeps and trims need the
+        // original knot parameterization, so they keep the spline.
+        // Routing a plain edge through the NURBS
         // domain-recovery adapter instead would project the shared vertices
         // onto the carrier and refuse spacings the identical `LINE`
         // spelling accepts; HOOPS Exchange writes exactly this degenerate
@@ -8782,7 +8793,8 @@ impl<'a> StepBuilder<'a> {
         // intentional, matching the polynomial proof in
         // `uniquely_witnessed_nurbs_domain`: approximate equality cannot
         // certify that rational weights cancel exactly.
-        if nurbs.degree() == 1
+        if !keep_line_spline
+            && nurbs.degree() == 1
             && nurbs.control_points().len() == 2
             && nurbs
                 .weights()
@@ -20303,6 +20315,122 @@ REPRESENTATION_CONTEXT('Context3D','3D Context with UNIT and UNCERTAINTY') );\n"
             ref_dir.1,
             ref_dir.2
         )
+    }
+
+    #[test]
+    fn line_spline_profile_can_be_revolved_about_a_parallel_axis() {
+        let body = format!(
+            "#1=CARTESIAN_POINT('',(5.,0.,2.));
+\
+             #2=CARTESIAN_POINT('',(5.,0.,6.));
+\
+             #4=B_SPLINE_CURVE_WITH_KNOTS('',1,(#1,#2),.UNSPECIFIED.,.F.,.F.,(2,2),(2.,6.),.UNSPECIFIED.);
+\
+             {Z_AXIS1}#20=SURFACE_OF_REVOLUTION('',#4,#12);"
+        );
+        let FaceSurface::Nurbs(surface) = surface_geometry(&body, 20).unwrap() else {
+            panic!("the swept spline must retain its knot-space chart");
+        };
+        for (v, z) in [(2.0, 2.0), (4.0, 4.0), (6.0, 6.0)] {
+            let point = surface.evaluate(0.25, v);
+            assert!(
+                (point - Point3::new(0.0, 5.0, z)).length() < 1e-12,
+                "{point:?}"
+            );
+        }
+    }
+
+    // A rectangle of width 2 and height 1 on the z=6 plane. Its bottom
+    // edge is the inner half of the spline with parameter domain [2, 6].
+    const SPLINE_LINE_SHEET: &str = r#"
+        #1=CARTESIAN_POINT('',(0.,0.,6.));
+        #2=CARTESIAN_POINT('',(4.,0.,6.));
+        #4=B_SPLINE_CURVE_WITH_KNOTS('',1,(#1,#2),.UNSPECIFIED.,.F.,.F.,(2,2),(2.,6.),.UNSPECIFIED.);
+        #5=TRIMMED_CURVE('',#4,(PARAMETER_VALUE(3.)),(PARAMETER_VALUE(5.)),.T.,.PARAMETER.);
+        #10=DIRECTION('',(0.,1.,0.));
+        #11=VECTOR('',#10,1.);
+        #12=DIRECTION('',(1.,0.,0.));
+        #13=VECTOR('',#12,1.);
+        #21=CARTESIAN_POINT('',(1.,0.,6.));
+        #22=CARTESIAN_POINT('',(3.,0.,6.));
+        #23=CARTESIAN_POINT('',(3.,1.,6.));
+        #24=CARTESIAN_POINT('',(1.,1.,6.));
+        #31=VERTEX_POINT('',#21);
+        #32=VERTEX_POINT('',#22);
+        #33=VERTEX_POINT('',#23);
+        #34=VERTEX_POINT('',#24);
+        #42=LINE('',#22,#11);
+        #43=LINE('',#23,#13);
+        #44=LINE('',#21,#11);
+        #51=EDGE_CURVE('',#31,#32,#4,.T.);
+        #52=EDGE_CURVE('',#32,#33,#42,.T.);
+        #53=EDGE_CURVE('',#33,#34,#43,.F.);
+        #54=EDGE_CURVE('',#34,#31,#44,.F.);
+        #61=ORIENTED_EDGE('',*,*,#51,.T.);
+        #62=ORIENTED_EDGE('',*,*,#52,.T.);
+        #63=ORIENTED_EDGE('',*,*,#53,.T.);
+        #64=ORIENTED_EDGE('',*,*,#54,.T.);
+        #70=EDGE_LOOP('',(#61,#62,#63,#64));
+        #71=FACE_OUTER_BOUND('',#70,.T.);
+        #72=ADVANCED_FACE('',(#71),#20,.T.);
+        #73=OPEN_SHELL('',(#72));
+        #74=SHELL_BASED_SURFACE_MODEL('',(#73));
+        #75=SHAPE_REPRESENTATION('',(#74),#9005);
+    "#;
+
+    #[test]
+    fn imports_a_sheet_with_an_extruded_line_spline_profile() {
+        let body = format!(
+            "{SPLINE_LINE_SHEET}
+#20=SURFACE_OF_LINEAR_EXTRUSION('',#5,#11);"
+        );
+        let mut topo = Topology::new();
+        let imported = read_step_bodies(&step_file(&body), &mut topo).unwrap();
+        let shell = topo.shell(imported.sheets()[0]).unwrap();
+        let face = topo.face(shell.faces()[0]).unwrap();
+        let FaceSurface::Nurbs(surface) = face.surface() else {
+            panic!("the swept spline must retain its knot-space chart");
+        };
+        let point = surface.evaluate(3.0, 0.5);
+        assert!(
+            (point - Point3::new(1.0, 0.5, 6.0)).length() < 1e-12,
+            "{point:?}"
+        );
+        let wire = topo.wire(face.outer_wire()).unwrap();
+        assert!(
+            wire.edges()
+                .iter()
+                .all(|oe| matches!(topo.edge(oe.edge()).unwrap().curve(), EdgeCurve::Line))
+        );
+    }
+
+    #[test]
+    fn imports_a_parameter_trimmed_line_spline_with_its_knot_space_authority() {
+        let body = format!(
+            "{}
+#20=PLANE('',#81);
+#80=DIRECTION('',(0.,0.,1.));
+\
+             #81=AXIS2_PLACEMENT_3D('',#1,#80,#12);",
+            SPLINE_LINE_SHEET.replace("#31,#32,#4,.T.", "#31,#32,#5,.T.")
+        );
+        let mut topo = Topology::new();
+        let imported = read_step_bodies(&step_file(&body), &mut topo).unwrap();
+        let shell = topo.shell(imported.sheets()[0]).unwrap();
+        let wire = topo
+            .wire(topo.face(shell.faces()[0]).unwrap().outer_wire())
+            .unwrap();
+        let edge = wire
+            .edges()
+            .iter()
+            .map(|oe| topo.edge(oe.edge()).unwrap())
+            .find(|edge| matches!(edge.curve(), EdgeCurve::NurbsCurve(_)))
+            .unwrap();
+        assert_eq!(edge.strict_domain().unwrap(), (3.0, 5.0));
+        let EdgeCurve::NurbsCurve(curve) = edge.curve() else {
+            unreachable!()
+        };
+        assert_eq!(curve.evaluate(4.0), Point3::new(2.0, 0.0, 6.0));
     }
 
     #[test]
