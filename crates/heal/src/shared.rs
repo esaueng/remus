@@ -8,6 +8,35 @@ use remus_topology::solid::SolidId;
 
 use crate::HealError;
 
+/// Edges and vertices reachable from a solid or sheet after a repair.
+pub(crate) fn live_boundary_entities(
+    topo: &Topology,
+) -> Result<
+    (
+        BTreeSet<remus_topology::EdgeId>,
+        BTreeSet<remus_topology::VertexId>,
+    ),
+    HealError,
+> {
+    let mut edges = BTreeSet::new();
+    for (solid, _) in topo.solids().iter() {
+        edges.extend(remus_topology::explorer::solid_edges(topo, solid)?);
+    }
+    for (_, shell) in topo.shells().iter() {
+        if shell.body_class() == remus_topology::BodyClass::Sheet {
+            for &face in shell.faces() {
+                edges.extend(remus_topology::explorer::face_edges(topo, face)?);
+            }
+        }
+    }
+    let mut vertices = BTreeSet::new();
+    for &id in &edges {
+        let edge = topo.edge(id)?;
+        vertices.extend([edge.start(), edge.end()]);
+    }
+    Ok((edges, vertices))
+}
+
 /// Refuse an aliased boundary before an in-place pass can change another
 /// body, sheet, or standalone wire. Copying and naming such a boundary is a
 /// separate operation; these low-level passes cannot silently claim it.

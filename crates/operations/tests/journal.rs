@@ -2103,6 +2103,81 @@ fn verified_inner_wire_removal_deletes_consumed_references_and_preserves_survivo
 }
 
 #[test]
+fn journaled_hole_removal_keeps_references_to_the_same_edges_and_vertices_in_another_solid() {
+    use remus_topology::{face::Face, shell::Shell, solid::Solid};
+
+    let mut topo = Topology::new();
+    let solid = make_box(&mut topo, 10.0, 10.0, 10.0).unwrap();
+    let face = solid_faces(&topo, solid).unwrap()[0];
+    let outer = topo.face(face).unwrap().outer_wire();
+    let surface = topo.face(face).unwrap().surface().clone();
+    let points: Vec<_> = topo
+        .wire(outer)
+        .unwrap()
+        .edges()
+        .iter()
+        .map(|oe| {
+            topo.vertex(oe.oriented_start(topo.edge(oe.edge()).unwrap()))
+                .unwrap()
+                .point()
+        })
+        .collect();
+    let hole_points = [(0.25, 0.25), (0.25, 0.75), (0.75, 0.75), (0.75, 0.25)]
+        .map(|(u, v)| points[0] + (points[1] - points[0]) * u + (points[3] - points[0]) * v);
+    let hole = remus_topology::builder::make_polygon_wire(&mut topo, &hole_points, 1e-7).unwrap();
+    topo.set_face_boundary_wires(face, outer, vec![hole])
+        .unwrap();
+
+    let other_face = topo.add_face(Face::new(hole, Vec::new(), surface));
+    let other_shell = topo.add_shell(Shell::new(vec![other_face]).unwrap());
+    let other = topo.add_solid(Solid::new(other_shell, Vec::new()));
+    let shared = solid_edges(&topo, other)
+        .unwrap()
+        .into_iter()
+        .map(|id| EntityKey::edge(id.index()))
+        .chain(
+            solid_vertices(&topo, other)
+                .unwrap()
+                .into_iter()
+                .map(|id| EntityKey::vertex(id.index())),
+        )
+        .collect::<Vec<_>>();
+    let pending = begin_scoped(&mut topo, "reference_fixture", &[other]).unwrap();
+    let mut draft = remus_topology::journal::EvolutionDraft::construction();
+    for &key in &shared {
+        draft.push(
+            key,
+            remus_topology::journal::EventDraft::Generated {
+                sources: Vec::new(),
+            },
+        );
+    }
+    let anchor = topo.journal_record_evolution(pending, draft).unwrap();
+    let mut process = remus_heal::pipeline::process::HealProcess::new();
+    process.add_step("remove_internal_wires");
+    let healed =
+        remus_operations::journal_ops::heal_pipeline_journaled(&mut topo, solid, &process).unwrap();
+    assert!(healed.result.is_valid_after());
+    for kind in [EntityKind::Edge, EntityKind::Vertex] {
+        let mut expected: Vec<_> = shared
+            .iter()
+            .copied()
+            .filter(|key| key.kind == kind)
+            .collect();
+        expected.sort_by_key(|key| key.index);
+        for (index, entity) in expected.into_iter().enumerate() {
+            assert_eq!(
+                resolve(&topo, &PersistentRef::operation_output(anchor, kind, index)),
+                Resolution::Bound {
+                    entity,
+                    provenance: Provenance::Construction
+                },
+            );
+        }
+    }
+}
+
+#[test]
 fn common_vertex_split_refuses_open_fans_and_rolls_back_completed_splits() {
     use remus_math::vec::{Point3, Vec3};
     use remus_topology::{

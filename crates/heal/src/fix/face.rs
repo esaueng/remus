@@ -206,6 +206,13 @@ fn fix_small_area(
         return Ok(FixResult::ok());
     }
 
+    // The full-torus primitive uses two collapsed line seams to encode
+    // the fundamental polygon. Their shared point is only a topological
+    // marker, so its size cannot justify automatic deletion.
+    if config.fix_small_area == FixMode::Auto && has_full_torus_seam_markers(topo, face_id)? {
+        return Ok(FixResult::ok());
+    }
+
     ctx.info(format!(
         "Face {face_id:?}: small face (bbox_diagonal={:.2e}), marking for removal",
         analysis.bbox_diagonal,
@@ -217,6 +224,32 @@ fn fix_small_area(
         super::RepairActionKind::SmallFaceRemoved,
         1,
     ))
+}
+
+fn has_full_torus_seam_markers(topo: &Topology, face_id: FaceId) -> Result<bool, HealError> {
+    let face = topo.face(face_id)?;
+    if !matches!(face.surface(), FaceSurface::Torus(_)) || !face.inner_wires().is_empty() {
+        return Ok(false);
+    }
+    let [a, b, reverse_a, reverse_b] = topo.wire(face.outer_wire())?.edges() else {
+        return Ok(false);
+    };
+    let paired = a.edge() != b.edge()
+        && a.edge() == reverse_a.edge()
+        && b.edge() == reverse_b.edge()
+        && a.is_forward() != reverse_a.is_forward()
+        && b.is_forward() != reverse_b.is_forward();
+    if !paired {
+        return Ok(false);
+    }
+    let a = topo.edge(a.edge())?;
+    let b = topo.edge(b.edge())?;
+    use remus_topology::edge::EdgeCurve;
+    Ok(matches!(a.curve(), EdgeCurve::Line)
+        && matches!(b.curve(), EdgeCurve::Line)
+        && a.start() == a.end()
+        && a.start() == b.start()
+        && b.start() == b.end())
 }
 
 /// Compute the normal of a polygon via Newell's method.

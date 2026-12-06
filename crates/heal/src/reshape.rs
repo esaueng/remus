@@ -14,7 +14,7 @@ use remus_topology::Topology;
 use remus_topology::coedge::PeriodicWinding;
 use remus_topology::edge::EdgeId;
 use remus_topology::face::FaceId;
-use remus_topology::shell::ShellId;
+use remus_topology::shell::{Shell, ShellId};
 use remus_topology::solid::{Solid, SolidId};
 use remus_topology::vertex::VertexId;
 use remus_topology::wire::{OrientedEdge, WireId};
@@ -573,11 +573,16 @@ impl ReShape {
     ///
     /// # Errors
     ///
-    /// Returns [`HealError`] if entity lookups fail during rebuilding.
+    /// Returns [`HealError`] if entity lookups fail during rebuilding or the
+    /// face actions would empty a retained shell. The latter is checked
+    /// before any substitutions are applied.
     pub fn apply(&self, topo: &mut Topology, solid_id: SolidId) -> Result<SolidId, HealError> {
         if self.is_empty() {
             return Ok(solid_id);
         }
+
+        // Qualify each retained shell's face list before any other change.
+        let face_replacements = self.plan_face_replacements(topo, solid_id)?;
 
         // 1. Apply vertex replacements to all final edges.
         if !self.vertices.is_empty() {
@@ -595,8 +600,8 @@ impl ReShape {
         }
 
         // 4. Rebuild each shell's face list.
-        if !self.faces.is_empty() {
-            self.apply_face_replacements(topo, solid_id)?;
+        for (shell, replacement) in face_replacements {
+            *topo.shell_mut(shell)? = replacement;
         }
 
         // 5. Rebuild the solid's outer and inner shell references.
@@ -755,30 +760,32 @@ impl ReShape {
         Ok(())
     }
 
-    /// Apply face replacements: update shell face list.
-    fn apply_face_replacements(
+    /// Compute the updated face lists for shells retained by the repair.
+    fn plan_face_replacements(
         &self,
-        topo: &mut Topology,
+        topo: &Topology,
         solid_id: SolidId,
-    ) -> Result<(), HealError> {
+    ) -> Result<Vec<(ShellId, Shell)>, HealError> {
+        let mut replacements = Vec::new();
+        if self.faces.is_empty() {
+            return Ok(replacements);
+        }
         for shell_id in self.final_shell_ids(topo, solid_id)? {
-            let old_faces = topo.shell(shell_id)?.faces().to_vec();
-            let mut new_faces = Vec::new();
-            for &face_id in &old_faces {
-                new_faces.extend(self.resolved_faces(face_id));
-            }
-
+            let old_faces = topo.shell(shell_id)?.faces();
+            let new_faces: Vec<_> = old_faces
+                .iter()
+                .flat_map(|&face_id| self.resolved_faces(face_id))
+                .collect();
             if new_faces != old_faces {
                 if new_faces.is_empty() {
-                    // Decline the complete shell-scoped rewrite when its face
-                    // actions would turn a retained boundary into invalid
-                    // topology. The shell itself was not removed or replaced.
-                    continue;
+                    return Err(HealError::FixFailed(format!(
+                        "face actions would empty a retained shell {shell_id:?}"
+                    )));
                 }
-                *topo.shell_mut(shell_id)? = remus_topology::shell::Shell::new(new_faces)?;
+                replacements.push((shell_id, Shell::new(new_faces)?));
             }
         }
-        Ok(())
+        Ok(replacements)
     }
 
     /// Apply shell replacements (if any shells themselves were replaced).
@@ -1176,14 +1183,93 @@ mod tests {
         );
         let wire = add_wire(&mut topo, edge);
         let face = add_face(&mut topo, wire);
+        let keep = add_face(&mut topo, wire);
+        let other_removed = add_face(&mut topo, wire);
+        let outer = add_shell(&mut topo, vec![keep, other_removed]);
         let shell = add_shell(&mut topo, vec![face]);
-        let solid = add_solid(&mut topo, shell, vec![]);
+        let solid = add_solid(&mut topo, outer, vec![shell]);
+
+        let mut reshape = ReShape::new();
+        reshape.remove_face(other_removed);
+        reshape.remove_face(face);
+        let result = reshape.apply(&mut topo, solid);
+        assert!(
+            matches!(result, Err(crate::HealError::FixFailed(message)) if message.contains("empty a retained shell"))
+        );
+        assert_eq!(topo.shell(shell).unwrap().faces(), &[face]);
+        assert_eq!(topo.shell(outer).unwrap().faces(), &[keep, other_removed]);
+    }
+
+    #[test]
+    fn unrelated_face_actions_leave_an_existing_empty_shell_alone() {
+        let mut topo = Topology::new();
+        let edge = add_edge(
+            &mut topo,
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+        );
+        let wire = add_wire(&mut topo, edge);
+        let face = add_face(&mut topo, wire);
+        let shell = topo.add_shell(Shell::empty());
+        let empty = add_solid(&mut topo, shell, vec![]);
 
         let mut reshape = ReShape::new();
         reshape.remove_face(face);
-        reshape.apply(&mut topo, solid).unwrap();
+        assert_eq!(reshape.apply(&mut topo, empty).unwrap(), empty);
+        assert!(topo.shell(shell).unwrap().faces().is_empty());
+    }
 
+    #[test]
+    fn shape_fix_reports_when_the_requested_removal_would_empty_a_shell() {
+        let mut topo = Topology::new();
+        let face = remus_topology::builder::make_rectangle_face(&mut topo, 2.0, 1.0, 1e-7).unwrap();
+        let shell = add_shell(&mut topo, vec![face]);
+        let solid = add_solid(&mut topo, shell, vec![]);
+        let config = crate::fix::FixConfig {
+            fix_small_area: crate::fix::FixMode::On,
+            ..Default::default()
+        };
+
+        let result = crate::fix::fix_shape(&mut topo, solid, &config);
+        assert!(
+            matches!(result, Err(crate::HealError::FixFailed(message)) if message.contains("empty a retained shell"))
+        );
         assert_eq!(topo.shell(shell).unwrap().faces(), &[face]);
+    }
+
+    #[test]
+    fn automatic_small_face_heal_preserves_a_full_torus() {
+        let mut topo = Topology::new();
+        let center = Point3::new(0.0, 0.0, 0.0);
+        let surface = remus_math::surfaces::ToroidalSurface::new(center, 3.0, 1.0).unwrap();
+        let v = topo.add_vertex(Vertex::new(Point3::new(4.0, 0.0, 0.0), 1e-7));
+        let a = topo.add_edge(Edge::new(v, v, EdgeCurve::Line));
+        let b = topo.add_edge(Edge::new(v, v, EdgeCurve::Line));
+        let wire = topo.add_wire(
+            Wire::new(
+                vec![
+                    OrientedEdge::new(a, true),
+                    OrientedEdge::new(b, true),
+                    OrientedEdge::new(a, false),
+                    OrientedEdge::new(b, false),
+                ],
+                true,
+            )
+            .unwrap(),
+        );
+        let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Torus(surface)));
+        let shell = add_shell(&mut topo, vec![face]);
+        let solid = add_solid(&mut topo, shell, vec![]);
+
+        let (_, report) =
+            crate::fix::fix_shape(&mut topo, solid, &crate::fix::FixConfig::default()).unwrap();
+        assert_eq!(topo.shell(shell).unwrap().faces(), &[face]);
+        assert!(
+            report
+                .actions
+                .iter()
+                .all(|action| action.kind != crate::fix::RepairActionKind::SmallFaceRemoved)
+        );
     }
 
     #[test]
