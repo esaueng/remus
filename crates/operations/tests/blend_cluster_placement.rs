@@ -1,8 +1,8 @@
 //! Blend groups read the same wherever the part lies (#2164, #2165, #2167).
 //!
 //! Sharp geometry is computed in a local frame at the band it restores, its
-//! tolerances are set by the part's size and the rounding of the actual
-//! coordinates, and the placement envelope is where one rounding of a
+//! tolerances are set by the feature it restores (never the part's size)
+//! and the rounding of the actual coordinates, and the placement envelope is where one rounding of a
 //! coordinate still fits a sixteenth of the linear tolerance (about 2.8e7).
 //! So the same part recognises and removes to the same sharp body at the
 //! origin and carried 1e3, 1e6, 1e7 and 2e7 out (non-dyadic offsets on all
@@ -331,7 +331,7 @@ fn oblique_plane(topo: &Topology, solid: SolidId) -> FaceId {
 /// #2164: a 1 mm chamfer on a box edge reads and removes the same at the
 /// origin and 2e7 out. Its sharp vertices were compared within a weld
 /// radius of 1e-6 of their distance from the origin (20 at 2e7), and the
-/// part was refused; the weld is now set by the part's size.
+/// part was refused; the weld is now set by the chamfer.
 #[test]
 fn a_small_chamfer_far_out_removes_to_its_box() {
     same_at_every_placement(
@@ -505,4 +505,189 @@ fn far_foot_ring_corners_are_exact_or_refused() {
             "{label}: {restored} vs {volume}"
         );
     }
+}
+
+/// The corners of the `size` box at the origin, carried by `by`.
+fn box_corners(size: [f64; 3], by: Vec3) -> Vec<Point3> {
+    let mut corners = Vec::with_capacity(8);
+    for x in [0.0, size[0]] {
+        for y in [0.0, size[1]] {
+            for z in [0.0, size[2]] {
+                corners.push(Point3::new(x, y, z) + by);
+            }
+        }
+    }
+    corners
+}
+
+/// Every corner of `exact` is a vertex of `solid`, and every vertex of
+/// `solid` is a corner, each to the rounding of where it lies.
+fn vertices_are(topo: &Topology, solid: SolidId, exact: &[Point3], label: &str) {
+    let found = points(topo, solid);
+    assert_eq!(found.len(), exact.len(), "{label}: {found:?}");
+    for (from, to) in [(exact, found.as_slice()), (found.as_slice(), exact)] {
+        for point in from {
+            let miss = to
+                .iter()
+                .map(|other| (*other - *point).length())
+                .fold(f64::INFINITY, f64::min);
+            let scale = point.x().abs().max(point.y().abs()).max(point.z().abs());
+            assert!(
+                miss <= 1e-7 + 8.0 * f64::EPSILON * scale,
+                "{label}: the vertex at {point:?} is {miss:.3e} off"
+            );
+        }
+    }
+}
+
+/// Placements of the thin-feature reproducers: the origin and two rungs out.
+const NEAR: [f64; 3] = [0.0, 1e3, 1e6];
+
+/// Review of #2189, finding 1: a `0.01 × 200 000 × 10` box with the
+/// vertical edge at `x = 0.01, y = 0` chamfered `0.001`. The removal held
+/// points on their carriers within `1e-7` of the part's size (0.02 here),
+/// so the two corners standing `0.01` from the restored vertex were read
+/// as on it, both short edges were dropped and half the box came back
+/// (volume 10 000, a face with two vertices). The tolerance is set by the
+/// chamfer removed, so the whole box returns at every placement.
+#[test]
+fn a_thin_chamfer_on_a_long_part_removes_to_its_whole_box() {
+    let size = [0.01, 200_000.0, 10.0];
+    for far in NEAR {
+        let by = if far == 0.0 {
+            Vec3::new(0.0, 0.0, 0.0)
+        } else {
+            offset(far)
+        };
+        let label = format!("thin chamfer at {far:e}");
+        let mut topo = Topology::new();
+        let block = make_box(&mut topo, size[0], size[1], size[2]).unwrap();
+        let edge = vertical_edge_at(&topo, block, size[0]);
+        let solid =
+            remus_operations::blend_ops::chamfer_v2(&mut topo, block, &[edge], 0.001, 0.001)
+                .unwrap()
+                .solid;
+        moved(&mut topo, solid, by);
+        let cluster = recognize_blend_cluster(&topo, solid, oblique_plane(&topo, solid))
+            .unwrap_or_else(|error| panic!("{label}: recognition refused {error}"));
+        let sharp = remove_blend_cluster(&mut topo, solid, &cluster)
+            .unwrap_or_else(|error| panic!("{label}: removal refused {error}"))
+            .solid;
+        valid(&topo, sharp, &label);
+        assert_eq!(
+            solid_entity_counts(&topo, sharp).unwrap(),
+            (6, 12, 8),
+            "{label}"
+        );
+        vertices_are(&topo, sharp, &box_corners(size, by), &label);
+        let volume = solid_volume(&topo, sharp, 1e-3).unwrap();
+        assert!(
+            (volume - 20_000.0).abs() <= 1e-9 * 20_000.0,
+            "{label}: {volume}"
+        );
+    }
+}
+
+/// Review of #2189, finding 2: a `1 × 300 000 × 200` box with the two
+/// vertical edges bounding `y = 0` rounded `0.1`, read from that face. The
+/// weld radius was `1e-6` of the part's size, so four of them (1.2) passed
+/// the unit between the face's distinct corners and recognition refused as
+/// unproven, set by the unrelated `y` length. The weld is set by the band
+/// that predicts a vertex, so the four corners are read and removed at
+/// every placement.
+#[test]
+fn distinct_corners_of_a_thin_face_on_a_long_part_are_read() {
+    let size = [1.0, 300_000.0, 200.0];
+    for far in NEAR {
+        let by = if far == 0.0 {
+            Vec3::new(0.0, 0.0, 0.0)
+        } else {
+            offset(far)
+        };
+        let label = format!("thin face at {far:e}");
+        let mut topo = Topology::new();
+        let block = make_box(&mut topo, size[0], size[1], size[2]).unwrap();
+        let edges = [
+            vertical_edge_at(&topo, block, 0.0),
+            vertical_edge_at(&topo, block, size[0]),
+        ];
+        let solid = fillet_cascade(&mut topo, block, &edges, 0.1).unwrap().solid;
+        moved(&mut topo, solid, by);
+        let face = solid_faces(&topo, solid)
+            .unwrap()
+            .into_iter()
+            .find(|&face| {
+                topo.face(face)
+                    .unwrap()
+                    .effective_plane_normal()
+                    .is_some_and(|normal| normal.y() < -0.9)
+            })
+            .expect("the y = 0 face");
+        let cluster = recognize_blend_cluster(&topo, solid, face)
+            .unwrap_or_else(|error| panic!("{label}: recognition refused {error}"));
+        let exact: Vec<Point3> = box_corners(size, by)
+            .into_iter()
+            .filter(|corner| (corner.y() - by.y()).abs() < 1.0)
+            .collect();
+        assert_eq!(cluster.sharp_vertices.len(), 4, "{label}");
+        for corner in &exact {
+            let miss = cluster
+                .sharp_vertices
+                .iter()
+                .map(|vertex| (vertex.point - *corner).length())
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                miss <= 8.0 * f64::EPSILON * far.max(200.0) * 2.0,
+                "{label}: the corner at {corner:?} is {miss:.3e} off"
+            );
+        }
+        let sharp = remove_blend_cluster(&mut topo, solid, &cluster)
+            .unwrap_or_else(|error| panic!("{label}: removal refused {error}"))
+            .solid;
+        valid(&topo, sharp, &label);
+        assert_eq!(
+            solid_entity_counts(&topo, sharp).unwrap(),
+            (6, 12, 8),
+            "{label}"
+        );
+        vertices_are(&topo, sharp, &box_corners(size, by), &label);
+        let volume = solid_volume(&topo, sharp, 1e-3).unwrap();
+        let expected = size[0] * size[1] * size[2];
+        assert!(
+            (volume - expected).abs() <= 1e-9 * expected,
+            "{label}: {volume}"
+        );
+    }
+}
+
+/// Review of #2189, finding 3: [`SharpEdge`] keeps its public shape. A
+/// downstream crate that destructures or builds it with every field named
+/// (as this test does, from outside the crate) stopped compiling when a
+/// public `error` field was added (E0027, E0063); the bound a removal
+/// reads now stays in private recognition data.
+#[test]
+fn the_sharp_edge_keeps_its_public_fields() {
+    use remus_operations::blend_cluster::{SharpCarrier, SharpEdge};
+
+    let (topo, solid) = chamfered_cube();
+    let cluster = recognize_blend_cluster(&topo, solid, oblique_plane(&topo, solid)).unwrap();
+    let [edge] = cluster.sharp_edges.as_slice() else {
+        panic!("one sharp edge: {:?}", cluster.sharp_edges);
+    };
+    let SharpEdge {
+        member,
+        supports,
+        carrier,
+        ends,
+        midpoint,
+    } = edge.clone();
+    let rebuilt = SharpEdge {
+        member,
+        supports,
+        carrier,
+        ends,
+        midpoint,
+    };
+    assert_eq!(&rebuilt, edge);
+    assert!(matches!(carrier, SharpCarrier::Line { .. }));
 }

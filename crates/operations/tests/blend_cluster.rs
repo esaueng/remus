@@ -1515,7 +1515,7 @@ fn narrow_face_rounds_at(height: f64, offset: Vec3) -> (Topology, SolidId, FaceI
 /// predictions within the linear tolerance and their rounding; nearer than
 /// the weld radius but farther than that, assembly refuses.
 ///
-/// #2164: the weld radius is set by the part's size, never its placement,
+/// #2164: the weld radius is set by the rounds, never the placement,
 /// so the same part reads the same four distinct corners at the origin and
 /// carried 1e3, 1e6 and 2e7 along `x` (before, 2e7 out it was refused).
 #[test]

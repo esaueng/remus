@@ -3950,7 +3950,8 @@ chart rescues run only where the established split had already failed.
 #2164, #2165 and #2167 were the follow-ups of the placement envelope: a part
 read at the origin was refused, or read with less margin, once it was moved
 away from it. Every tolerance in recognition, assembly and removal is now set
-by the part's size plus the rounding of the coordinates actually read, so the
+by the feature it reads (a band's radius or chamfer distance, a ball's
+radius) plus the rounding of the coordinates actually read, so the
 same part gives the same result up to rounding wherever it lies, until a
 coordinate can no longer be stored to the rounding budget.
 
@@ -3968,10 +3969,14 @@ coordinate can no longer be stored to the rounding budget.
 - **The envelope** is where that one rounding still fits the budget,
   `ε·M ≤ tol/16`: `M = tol/(16·ε)`, about 2.8e7 (it was `tol/(16·64·ε)`,
   about 4.4e5). Past it the solid is refused, typed, before anything is read.
-- **The weld (#2164)** compares predictions within `1e-6` of the part's size
-  (its vertex box diagonal), and joins two only within the tolerance plus
-  their certified bounds (each prediction's conditioned bound and placement
-  rounding).
+- **The weld (#2164)** compares predictions within `1e-6` of the radius or
+  chamfer distance of the band that predicts them (at least a unit), and
+  joins two only within the tolerance plus their certified bounds (each
+  prediction's conditioned bound and placement rounding). The part's size
+  is never used: on a long, thin part it outgrew the thin side, so a
+  `1 × 300 000 × 200` box rounded `R0.1` on its unit face was refused, and
+  removal read corners `0.01` apart on a `0.01 × 200 000` box as one and
+  returned half of it (review of #2189).
 - **The third-face meet (#2165)** reads the third carrier in the local
   frame and carries the section's tilt over the travel from its base point
   (the reach), the third carrier's own rounding and the section's error.
@@ -3981,9 +3986,10 @@ coordinate can no longer be stored to the rounding budget.
   `|offset| ≤ r`. `arc_midpoint` counts only samples whose angle is decided
   (off the axis, clear of both ends by the tolerance plus the section's
   error) and refuses a tie. Removal projects onto a recorded sharp circle in
-  that circle's frame, carrying the section's certified error
-  (`SharpEdge::error`), and holds retained edges and `is_corner_ledge` to
-  the part's size plus their rounding.
+  that circle's frame, carrying the section's certified error (private
+  recognition data beside the cluster; `SharpEdge` keeps its public
+  fields), and holds retained edges to the removed blends' size and
+  `is_corner_ledge` to the ball's, plus their rounding.
 
 Evidence: the Gentle-Gecko and native shoulder groups and a 1 mm box
 chamfer remove to the same sharp body (counts, strict validation, volume to
@@ -3992,7 +3998,9 @@ and 2e7 out, and are refused at 1e8 (`tests/blend_cluster_placement.rs`).
 Chamfered blocks with a bottom plane stored `(0, 0, −1.9)` restore their
 corners on that plane to its rounding 2²⁰ to 2²⁴ down. #2167's public
 foot-ring repro (main restored vertices up to `1.14e-5` off) restores
-`(xc ± r, 0, 0.5)` exactly at `xc` 2e5 and 4e5. A fresh 0..1000 generator
+`(xc ± r, 0, 0.5)` exactly at `xc` 2e5 and 4e5. The review's thin
+features on long parts restore the whole box (strict validation, closed-form
+volume, the eight corners) at the origin, 1e3 and 1e6. A fresh 0..1000 generator
 run gives the same verdict and reason as main for all 6,000 cases (3,537
 passes, 581 gaps, 398 limits, wrong 0); the regenerated baseline is
 byte-identical to the committed one.

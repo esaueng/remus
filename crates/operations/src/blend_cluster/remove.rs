@@ -1,9 +1,9 @@
 //! Exact removal of a recognized blend group back to its sharp parent.
 //!
 //! The second stage of the blend-aware direct edit: once
-//! [`recognize_blend_cluster`] has proven a dependent group, the group (or a
-//! dependency-closed part of it) is deleted and the sharp body behind it is
-//! rebuilt exactly. Nothing is pierced, extended or sampled:
+//! [`recognize_blend_cluster`](super::recognize_blend_cluster) has proven a
+//! dependent group, the group (or a dependency-closed part of it) is
+//! deleted and the sharp body behind it is rebuilt exactly. Nothing is pierced, extended or sampled:
 //!
 //! - **Member faces go.** Bands and sampled corner patches are deleted
 //!   whole; a corner patch is never trimmed or extended.
@@ -63,13 +63,14 @@ use remus_topology::vertex::{Vertex, VertexId};
 use remus_topology::wire::{OrientedEdge, Wire};
 
 use super::sharp::Section;
-use super::{BlendCluster, BlendClusterError, MemberSharp, SharpCarrier, recognize_blend_cluster};
+use super::{BlendCluster, BlendClusterError, MemberSharp, SharpCarrier, SharpErrors, recognize};
 use crate::OperationsError;
 use crate::copy::{CopiedSolidEntities, copy_solid_between_with_entity_map};
 use crate::evolution::EvolutionMap;
 
-/// Distance, relative to the part's size ([`super::part_extent`]), within
-/// which a point lies on a closed-form carrier.
+/// Distance, relative to the size of the blends removed (their largest
+/// radius or chamfer distance, at least a unit), within which a point lies
+/// on a closed-form carrier.
 const ON_CARRIER: f64 = 1e-7;
 /// Smallest `|cos|` between a contact edge and its sharp edge accepted as an
 /// orientation decision.
@@ -144,8 +145,8 @@ pub fn remove_blend_cluster(
 }
 
 /// [`remove_blend_cluster`] of a cluster the caller has just recognized
-/// with [`recognize_blend_cluster`] on `solid` in this `topo`, with no
-/// mutation since.
+/// with [`recognize`] on `solid` in this `topo`, with no mutation since;
+/// `errors` are that recognition's private [`SharpErrors`].
 ///
 /// The removal's freshness check re-recognizes the cluster from its seed
 /// and refuses a stale one. Recognition is a deterministic read of the
@@ -156,11 +157,19 @@ pub(super) fn remove_freshly_recognized_cluster(
     topo: &mut Topology,
     solid: SolidId,
     cluster: &BlendCluster,
+    errors: &SharpErrors,
     arcs: RestoredArcs,
 ) -> Result<SharpRestoration, OperationsError> {
     let _span = crate::performance::span("blend_group.remove");
     let all: Vec<usize> = (0..cluster.members.len()).collect();
-    remove_members(topo, solid, cluster, &all, Freshness::Recognized, arcs)
+    remove_members(
+        topo,
+        solid,
+        cluster,
+        &all,
+        Freshness::Recognized(errors),
+        arcs,
+    )
 }
 
 /// How the removal cuts the circular sharp edges it restores. Either way the
@@ -223,12 +232,14 @@ pub(super) fn has_long_arc(
 }
 
 /// Whether [`plan`] re-recognizes the cluster before trusting it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Freshness {
-    /// A caller-held cluster: re-measure it.
+#[derive(Clone, Copy)]
+enum Freshness<'e> {
+    /// A caller-held cluster: re-measure it (and read its private
+    /// [`SharpErrors`] from that recognition).
     Check,
-    /// Recognized by the caller on this unchanged arena.
-    Recognized,
+    /// Recognized by the caller on this unchanged arena, with that
+    /// recognition's [`SharpErrors`].
+    Recognized(&'e SharpErrors),
 }
 
 /// Remove the members `members` (indices into [`BlendCluster::members`]) of
@@ -272,15 +283,22 @@ fn remove_members(
     solid: SolidId,
     cluster: &BlendCluster,
     members: &[usize],
-    freshness: Freshness,
+    freshness: Freshness<'_>,
     arcs: RestoredArcs,
 ) -> Result<SharpRestoration, OperationsError> {
-    let removed = plan(topo, solid, cluster, members, freshness)?;
+    let (removed, errors) = plan(topo, solid, cluster, members, freshness)?;
     let source_faces = remus_topology::explorer::solid_faces(topo, solid)?;
     let mut work = Topology::new();
     let copied = copy_solid_between_with_entity_map(topo, &mut work, solid)?;
-    let built =
-        Rebuild::new(&work, &copied, &source_faces, cluster, &removed, arcs)?.run(&mut work)?;
+    let built = Rebuild::new(
+        &work,
+        &copied,
+        &source_faces,
+        (cluster, &errors),
+        &removed,
+        arcs,
+    )?
+    .run(&mut work)?;
     postconditions(&work, built.solid)?;
     let output = remus_topology::transaction::run_transacted(topo, |topo| {
         copy_solid_between_with_entity_map(&work, topo, built.solid)
@@ -309,13 +327,15 @@ fn rebuild_failed(reason: impl Into<String>) -> OperationsError {
     .into()
 }
 
-/// Distance within which `point` lies on a closed-form carrier of a part of
-/// size `extent`: [`ON_CARRIER`] of that size, plus the rounding of the
-/// two points compared being stored where they lie. Set by the part's
-/// features, never by where the part lies (#2164): `1e-7 · |p|` read two
-/// points 0.1 apart as one a million units out.
-fn tolerance_at(point: Point3, extent: f64) -> f64 {
-    ON_CARRIER * extent + 2.0 * super::sharp::placement_rounding(point)
+/// Distance within which `point` lies on a closed-form carrier where blends
+/// of size `scale` are removed: [`ON_CARRIER`] of that size, plus the
+/// rounding of the two points compared being stored where they lie. Set
+/// by the features being restored, never by where the part lies (#2164:
+/// `1e-7 · |p|` read two points 0.1 apart as one a million units out) or
+/// by the part's size (a long, thin part would read its thin side's
+/// corners as one).
+fn tolerance_at(point: Point3, scale: f64) -> f64 {
+    ON_CARRIER * scale + 2.0 * super::sharp::placement_rounding(point)
 }
 
 // ---------------------------------------------------------------------------
@@ -327,8 +347,8 @@ fn plan(
     solid: SolidId,
     cluster: &BlendCluster,
     members: &[usize],
-    freshness: Freshness,
-) -> Result<Vec<usize>, OperationsError> {
+    freshness: Freshness<'_>,
+) -> Result<(Vec<usize>, SharpErrors), OperationsError> {
     if members.is_empty() {
         return Err(invalid("no blend members selected"));
     }
@@ -371,14 +391,18 @@ fn plan(
     check_supports(topo, cluster, &requested)?;
     // The cluster is evidence about one solid state; re-measure it rather
     // than trusting a caller-held copy.
-    if freshness == Freshness::Check {
-        let fresh = recognize_blend_cluster(topo, solid, cluster.seed)?;
-        if fresh != *cluster {
-            return Err(invalid(
-                "the cluster does not describe the solid's current blends; recognize it again",
-            ));
+    let errors = match freshness {
+        Freshness::Check => {
+            let (fresh, errors) = recognize(topo, solid, cluster.seed)?;
+            if fresh != *cluster {
+                return Err(invalid(
+                    "the cluster does not describe the solid's current blends; recognize it again",
+                ));
+            }
+            errors
         }
-    }
+        Freshness::Recognized(errors) => errors.clone(),
+    };
 
     // Dependency closure over shared edges and vertices.
     let mut face_member: BTreeMap<FaceId, usize> = BTreeMap::new();
@@ -419,7 +443,7 @@ fn plan(
         }
         .into());
     }
-    Ok(requested.into_iter().collect())
+    Ok((requested.into_iter().collect(), errors))
 }
 
 /// Only plane and cylinder supports extend exactly.
@@ -482,6 +506,8 @@ struct Built {
 
 struct Rebuild<'a> {
     cluster: &'a BlendCluster,
+    /// The cluster's private bounds on its sharp edges.
+    errors: &'a SharpErrors,
     removed: &'a [usize],
     /// How restored arcs are cut.
     arcs: RestoredArcs,
@@ -497,9 +523,10 @@ struct Rebuild<'a> {
     edge_faces: BTreeMap<EdgeId, Vec<FaceId>>,
     /// Work vertex -> work faces through it.
     vertex_faces: BTreeMap<VertexId, BTreeSet<FaceId>>,
-    /// The part's size ([`super::part_extent`]), which sets the distance
-    /// within which a point lies on a carrier ([`tolerance_at`]).
-    extent: f64,
+    /// The size of the blends removed (their largest radius or chamfer
+    /// distance, at least a unit), which sets the distance within which a
+    /// point lies on a carrier ([`tolerance_at`]).
+    scale: f64,
 }
 
 impl<'a> Rebuild<'a> {
@@ -507,7 +534,7 @@ impl<'a> Rebuild<'a> {
         work: &Topology,
         copied: &CopiedSolidEntities,
         source_faces: &[FaceId],
-        cluster: &'a BlendCluster,
+        (cluster, errors): (&'a BlendCluster, &'a SharpErrors),
         removed: &'a [usize],
         arcs: RestoredArcs,
     ) -> Result<Self, OperationsError> {
@@ -545,8 +572,14 @@ impl<'a> Rebuild<'a> {
                 }
             }
         }
+        let scale = removed
+            .iter()
+            .map(|&member| cluster.members[member].radius)
+            .filter(|radius| radius.is_finite())
+            .fold(1.0, f64::max);
         Ok(Self {
             cluster,
+            errors,
             removed,
             arcs,
             source_to_work,
@@ -555,7 +588,7 @@ impl<'a> Rebuild<'a> {
             removed_face,
             edge_faces,
             vertex_faces,
-            extent: super::part_extent(work, copied.solid)?,
+            scale,
         })
     }
 
@@ -618,7 +651,7 @@ impl<'a> Rebuild<'a> {
                 Image::OnClosed { edge, point } => {
                     let points = closed_points.entry(edge).or_default();
                     if let Some((_, existing)) = points.iter().find(|(other, _)| {
-                        (*other - point).length() <= tolerance_at(point, self.extent)
+                        (*other - point).length() <= tolerance_at(point, self.scale)
                     }) {
                         *existing
                     } else {
@@ -630,7 +663,7 @@ impl<'a> Rebuild<'a> {
             };
             vertex_image.insert(vertex, target);
         }
-        let collapsed = collapse_retained_edges(work, &kept, &mut vertex_image, self.extent)?;
+        let collapsed = collapse_retained_edges(work, &kept, &mut vertex_image, self.scale)?;
 
         // Sharp edges of the removed bands.
         let mut sharp_edges: Vec<Vec<EdgeId>> = vec![Vec::new(); self.cluster.sharp_edges.len()];
@@ -692,12 +725,8 @@ impl<'a> Rebuild<'a> {
                         // No retained edge lands on the circle: one closed edge
                         // whose vertex sits above the band's first contact
                         // vertex.
-                        let anchor = self.closed_anchor(
-                            work,
-                            member,
-                            &circle,
-                            self.cluster.sharp_edges[index].error,
-                        )?;
+                        let anchor =
+                            self.closed_anchor(work, member, &circle, self.errors.of(index))?;
                         points.push((anchor, work.add_vertex(Vertex::new(anchor, tol))));
                     }
                     closed_pieces(work, &circle, points, self.arcs)?
@@ -721,7 +750,7 @@ impl<'a> Rebuild<'a> {
             }
             let new_start = vertex_image.get(&start).copied().unwrap_or(start);
             let new_end = vertex_image.get(&end).copied().unwrap_or(end);
-            let replacement = recut(work, edge, &data, (new_start, new_end), self.extent)?;
+            let replacement = recut(work, edge, &data, (new_start, new_end), self.scale)?;
             edge_image.insert(edge, work.add_edge(replacement));
         }
 
@@ -797,7 +826,7 @@ impl<'a> Rebuild<'a> {
         }
         let on_carriers = |candidate: Point3| -> Result<bool, OperationsError> {
             for &edge in &carriers {
-                if carrier_distance(work, edge, candidate)? > tolerance_at(candidate, self.extent) {
+                if carrier_distance(work, edge, candidate)? > tolerance_at(candidate, self.scale) {
                     return Ok(false);
                 }
             }
@@ -856,7 +885,7 @@ impl<'a> Rebuild<'a> {
             }
             let planar = radial(point - center, axis);
             let length = planar.length();
-            if length <= tolerance_at(center, self.extent) {
+            if length <= tolerance_at(center, self.scale) {
                 continue;
             }
             // The foot on the recorded circle, through the conditioning
@@ -868,7 +897,7 @@ impl<'a> Rebuild<'a> {
                 axis,
                 radius,
             })
-            .projected_in_place(point, sharp.error) else {
+            .projected_in_place(point, self.errors.of(index)) else {
                 continue;
             };
             // An open arc takes the point only strictly between its ends: a
@@ -940,7 +969,7 @@ impl<'a> Rebuild<'a> {
         let point = work.vertex(vertex)?.point();
         let planar = radial(point - circle.center(), circle.normal());
         let length = planar.length();
-        if length <= tolerance_at(circle.center(), self.extent) {
+        if length <= tolerance_at(circle.center(), self.scale) {
             return Err(ambiguous("a removed rim's contact lies on its axis"));
         }
         Section::Circle {
@@ -1285,7 +1314,7 @@ fn collapse_retained_edges(
     work: &Topology,
     kept: &[EdgeId],
     vertex_image: &mut BTreeMap<VertexId, VertexId>,
-    extent: f64,
+    scale: f64,
 ) -> Result<BTreeSet<EdgeId>, OperationsError> {
     let mut collapsed = BTreeSet::new();
     loop {
@@ -1309,7 +1338,7 @@ fn collapse_retained_edges(
                     };
                     let target = work.vertex(image)?.point();
                     let standing = work.vertex(still)?.point();
-                    if (target - standing).length() > tolerance_at(target, extent) {
+                    if (target - standing).length() > tolerance_at(target, scale) {
                         continue;
                     }
                     vertex_image.insert(still, image);
@@ -1358,14 +1387,14 @@ fn recut(
     edge: EdgeId,
     data: &Edge,
     (start, end): (VertexId, VertexId),
-    extent: f64,
+    scale: f64,
 ) -> Result<Edge, OperationsError> {
     let old_a = work.vertex(data.start())?.point();
     let old_b = work.vertex(data.end())?.point();
     let new_a = work.vertex(start)?.point();
     let new_b = work.vertex(end)?.point();
     for point in [new_a, new_b] {
-        if carrier_distance(work, edge, point)? > tolerance_at(point, extent) {
+        if carrier_distance(work, edge, point)? > tolerance_at(point, scale) {
             return Err(ambiguous(format!(
                 "retained edge {} cannot reach its sharp image {point:?}",
                 edge.index()
@@ -1381,7 +1410,7 @@ fn recut(
     match data.curve() {
         EdgeCurve::Line => {
             if (new_b - new_a).dot(old_b - old_a) <= 0.0
-                || (new_b - new_a).length() <= tolerance_at(new_a, extent)
+                || (new_b - new_a).length() <= tolerance_at(new_a, scale)
             {
                 return Err(ambiguous(format!(
                     "retained edge {} would reverse or vanish",

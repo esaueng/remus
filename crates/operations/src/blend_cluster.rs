@@ -351,11 +351,21 @@ pub struct SharpEdge {
     /// A point of the edge between its ends (the band's own span), which
     /// names the arc of a circle.
     pub midpoint: Point3,
-    /// Bound on the distance of [`SharpEdge::carrier`]'s point or centre
-    /// from the exact section of the supports: the conditioned bound of
-    /// its construction plus the rounding of storing it in place. A
-    /// projection onto the carrier carries it.
-    pub error: f64,
+}
+
+/// Private recognition data a removal reads beside the public cluster: for
+/// each of [`BlendCluster::sharp_edges`], the bound on the distance of its
+/// carrier's point or centre from the exact section of its supports (the
+/// conditioned bound of its construction plus the rounding of storing it
+/// in place). A projection onto the carrier carries it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct SharpErrors(Vec<f64>);
+
+impl SharpErrors {
+    /// The bound of sharp edge `index`.
+    pub(super) fn of(&self, index: usize) -> f64 {
+        self.0.get(index).copied().unwrap_or(f64::INFINITY)
+    }
 }
 
 /// A predicted sharp vertex.
@@ -500,6 +510,16 @@ pub fn recognize_blend_cluster(
     solid: SolidId,
     seed: FaceId,
 ) -> Result<BlendCluster, OperationsError> {
+    recognize(topo, solid, seed).map(|(cluster, _)| cluster)
+}
+
+/// [`recognize_blend_cluster`] with the private [`SharpErrors`] a removal
+/// of the cluster reads.
+pub(super) fn recognize(
+    topo: &Topology,
+    solid: SolidId,
+    seed: FaceId,
+) -> Result<(BlendCluster, SharpErrors), OperationsError> {
     let _span = crate::performance::span("blend_group.recognize");
     let faces = solid_faces(topo, solid)?;
     if !faces.contains(&seed) {
@@ -513,38 +533,11 @@ pub fn recognize_blend_cluster(
         .into());
     }
     within_envelope(topo, solid, seed)?;
-    let extent = part_extent(topo, solid)?;
     let adjacency = topo.build_adjacency(solid)?;
     let mut recognizer = Recognizer::new(topo, &adjacency);
     let start = recognizer.start(seed)?;
     let members = recognizer.close(start)?;
-    assemble(&mut recognizer, seed, &members, extent)
-}
-
-/// The size of a part: the diagonal of the box of its vertices, at least a
-/// unit. It does not change (beyond the rounding of the box's corners)
-/// when the part is moved, so tolerances set by it are set by the part's
-/// features, never by where it lies (#2164).
-pub(super) fn part_extent(topo: &Topology, solid: SolidId) -> Result<f64, OperationsError> {
-    let mut low = [f64::INFINITY; 3];
-    let mut high = [f64::NEG_INFINITY; 3];
-    for vertex in solid_vertices(topo, solid)? {
-        let point = topo.vertex(vertex)?.point();
-        for (axis, value) in [point.x(), point.y(), point.z()].into_iter().enumerate() {
-            low[axis] = low[axis].min(value);
-            high[axis] = high[axis].max(value);
-        }
-    }
-    let diagonal = (0..3)
-        .map(|axis| (high[axis] - low[axis]).max(0.0))
-        .map(|side| side * side)
-        .sum::<f64>()
-        .sqrt();
-    Ok(if diagonal.is_finite() {
-        diagonal.max(1.0)
-    } else {
-        1.0
-    })
+    assemble(&mut recognizer, seed, &members)
 }
 
 // ---------------------------------------------------------------------------
@@ -1982,8 +1975,9 @@ fn no_sharp(kind: crate::RefusalKind, face: FaceId, reason: impl Into<String>) -
 ///   the straight edges, on the ledge's outer side: the sharp edge between
 ///   the two supports runs from that vertex across the ledge to the corner.
 ///
-/// `extent` is the part's size ([`part_extent`]), which sets the tolerance
-/// with the rounding of reading these closed forms in place.
+/// The tolerance is set by the ball (the corner's own feature), with the
+/// rounding of reading these closed forms in place, never by the part's
+/// size or where it lies (#2164, #2167).
 fn is_corner_ledge(
     topo: &Topology,
     adjacency: &AdjacencyIndex,
@@ -1991,7 +1985,7 @@ fn is_corner_ledge(
     patch: &[FaceId],
     (center, radius): (Point3, f64),
     roots: &BTreeSet<FaceId>,
-    (sharp, extent): (Point3, f64),
+    sharp: Point3,
 ) -> Result<bool, OperationsError> {
     let data = topo.face(face)?;
     let (FaceSurface::Plane { normal, d }, Some(outward)) =
@@ -2002,9 +1996,9 @@ fn is_corner_ledge(
     if !data.inner_wires().is_empty() {
         return Ok(false);
     }
-    // Set by the part's size (as the weld is) and the rounding of reading
-    // these closed forms in place, never by where the part lies (#2167).
-    let tolerance = EXACT_DISTANCE * extent.max(radius) + 4.0 * sharp::placement_rounding(center);
+    // Set by the ball and the rounding of reading these closed forms in
+    // place, never by the part's size or where it lies (#2164, #2167).
+    let tolerance = EXACT_DISTANCE * radius.max(1.0) + 4.0 * sharp::placement_rounding(center);
     if (crate::dot_normal_point(*normal, center) - d).abs() > tolerance * normal.length() {
         return Ok(false);
     }
@@ -2071,8 +2065,7 @@ fn assemble(
     recognizer: &mut Recognizer<'_>,
     seed: FaceId,
     faces: &BTreeSet<FaceId>,
-    extent: f64,
-) -> Result<BlendCluster, OperationsError> {
+) -> Result<(BlendCluster, SharpErrors), OperationsError> {
     let topo = recognizer.topo;
     let mut facts = BTreeMap::new();
     for &face in faces {
@@ -2219,14 +2212,17 @@ fn assemble(
     // The bound on each vertex's distance from its exact position: the
     // largest of the predictions joined into it.
     let mut vertex_errors: Vec<f64> = Vec::new();
-    let weld = sharp_weld(extent);
+    // The weld radius of each vertex: the largest of the predictions
+    // joined into it ([`sharp_weld`], set by the band that predicted it).
+    let mut vertex_welds: Vec<f64> = Vec::new();
     // A prediction joins an earlier one only when the two are one point to
     // the linear tolerance and their certified bounds (`sharp_join`).
-    // Nearer than the weld radius (set by the part's size, #2164) but
-    // farther apart than that, they may be two vertices of the part, so
-    // the prediction is refused (`None`) rather than welded.
+    // Nearer than the larger of their weld radii (set by the bands that
+    // predicted them, #2164) but farther apart than that, they may be two
+    // vertices of the part, so the prediction is refused (`None`) rather
+    // than welded.
     let mut add_vertex = |point: Point3,
-                          error: f64,
+                          (error, weld): (f64, f64),
                           on: &BTreeSet<FaceId>,
                           corner: Option<usize>|
      -> Option<usize> {
@@ -2234,13 +2230,14 @@ fn assemble(
             .iter()
             .enumerate()
             .map(|(index, vertex)| (index, (vertex.point - point).length()))
-            .filter(|&(_, gap)| gap <= weld)
+            .filter(|&(index, gap)| gap <= weld.max(vertex_welds[index]))
             .min_by(|a, b| a.1.total_cmp(&b.1));
         let index = if let Some((index, gap)) = nearest {
             if gap > sharp_join(vertex_errors[index], error) {
                 return None;
             }
             vertex_errors[index] = vertex_errors[index].max(error);
+            vertex_welds[index] = vertex_welds[index].max(weld);
             index
         } else {
             vertices.push(SharpVertex {
@@ -2249,6 +2246,7 @@ fn assemble(
                 corners: Vec::new(),
             });
             vertex_errors.push(error);
+            vertex_welds.push(weld);
             vertices.len() - 1
         };
         let vertex = &mut vertices[index];
@@ -2267,6 +2265,7 @@ fn assemble(
 
     let mut members = Vec::with_capacity(drafts.len());
     let mut sharp_edges = Vec::new();
+    let mut edge_errors = Vec::new();
     let mut corner_vertex: BTreeMap<usize, usize> = BTreeMap::new();
     for (index, draft) in drafts.iter().enumerate() {
         let face = draft.faces[0];
@@ -2400,8 +2399,9 @@ fn assemble(
         }
         let mut distinct: Vec<usize> = Vec::new();
         let mut distinct_points: Vec<Point3> = Vec::new();
+        let weld = sharp_weld(draft.form.radius());
         for (point, error, corner, on) in &ends {
-            let vertex = add_vertex(*point, *error, on, *corner).ok_or_else(|| {
+            let vertex = add_vertex(*point, (*error, weld), on, *corner).ok_or_else(|| {
                 no_sharp(
                     crate::RefusalKind::Unproven,
                     face,
@@ -2473,8 +2473,8 @@ fn assemble(
             },
             ends,
             midpoint,
-            error: section_error,
         });
+        edge_errors.push(section_error);
     }
 
     // Corners: each must have collapsed to exactly one predicted vertex that
@@ -2513,12 +2513,13 @@ fn assemble(
         members.push((index, MemberSharp::Vertex(vertex)));
     }
     // Predictions were joined only within `sharp_join`; the weld radius
-    // (`sharp_weld`, set by the part's size) chose which to compare.
-    // Distinct sharp vertices closer than four weld radii could each have
-    // been compared with a prediction of the other, so such a prediction
-    // is refused rather than trusted.
+    // (`sharp_weld`, set by the bands that predicted them) chose which to
+    // compare. Distinct sharp vertices closer than four of their larger
+    // weld radius could each have been compared with a prediction of the
+    // other, so such a prediction is refused rather than trusted.
     for (index, vertex) in vertices.iter().enumerate() {
-        for other in &vertices[index + 1..] {
+        for (offset, other) in vertices[index + 1..].iter().enumerate() {
+            let weld = vertex_welds[index].max(vertex_welds[index + 1 + offset]);
             if (vertex.point - other.point).length() <= 4.0 * weld {
                 return Err(no_sharp(
                     crate::RefusalKind::Unproven,
@@ -2551,7 +2552,7 @@ fn assemble(
                     &drafts[index].faces,
                     (*center, *radius),
                     &corner_roots,
-                    (vertices[vertex].point, extent),
+                    vertices[vertex].point,
                 )?
             {
                 ledges.entry(index).or_default().push(face);
@@ -2630,26 +2631,32 @@ fn assemble(
     }
 
     let reblend_order = reblend_order(&out, &drafts, &member_of);
-    Ok(BlendCluster {
-        seed,
-        seed_is_member: member_of.contains_key(&seed),
-        members: out,
-        supports: supports.into_iter().collect(),
-        boundary_faces: boundary.into_iter().collect(),
-        sharp_edges,
-        sharp_vertices: vertices,
-        reblend_order,
-    })
+    Ok((
+        BlendCluster {
+            seed,
+            seed_is_member: member_of.contains_key(&seed),
+            members: out,
+            supports: supports.into_iter().collect(),
+            boundary_faces: boundary.into_iter().collect(),
+            sharp_edges,
+            sharp_vertices: vertices,
+            reblend_order,
+        },
+        SharpErrors(edge_errors),
+    ))
 }
 
-/// Radius within which assembly compares predicted sharp-vertex positions:
-/// `1e-6` of the part's size ([`part_extent`]), so it is set by the
-/// features, never by where the part lies (#2164). It only decides which
-/// predictions are compared: two are joined only within [`sharp_join`], and
-/// refused between that and the weld; distinct vertices within four weld
-/// radii of each other are refused too.
-fn sharp_weld(extent: f64) -> f64 {
-    1e-6 * extent.max(1.0)
+/// Radius within which assembly compares a band's predicted sharp-vertex
+/// positions: `1e-6` of the band's radius or chamfer distance (at least a
+/// unit), so it is set by the feature being restored, never by the part's
+/// size or where it lies (#2164). It is above any [`sharp_join`], which is
+/// held to the tolerance and twice the rounding budget, so predictions of
+/// one vertex are always compared. It only decides which predictions are
+/// compared: two are joined only within [`sharp_join`], and refused
+/// between that and the weld; distinct vertices within four weld radii of
+/// each other are refused too.
+fn sharp_weld(radius: f64) -> f64 {
+    1e-6 * radius.max(1.0)
 }
 
 /// Distance within which two predictions of a sharp vertex, each within
