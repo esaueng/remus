@@ -12,8 +12,8 @@ Models: 167 passed / 1000 total (16.70%).
 
 ## Boolean quality
 
-- Exact: 683
-- Approximate: 64
+- Exact: 694
+- Approximate: 53
 
 ## Failure taxonomy
 
