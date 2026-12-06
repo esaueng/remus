@@ -2975,26 +2975,35 @@ impl<'a> UvTrim<'a> {
             &[0.0]
         };
         let count = edges.len().saturating_sub(1);
-        // Every band holds the window's ends and the `u` knots: refuse before
-        // allocating them when that alone passes the cap.
-        if count.saturating_mul(knots_u.len().saturating_add(2)) > limit {
+        // Entries the bands will hold, charged before each is pushed, so no
+        // input allocates past the cap: every band holds the window's ends
+        // and the `u` knots, then the vertices and crossings it receives.
+        let mut entries = count.saturating_mul(knots_u.len().saturating_add(2));
+        let mut charge = |n: usize| {
+            entries = entries.saturating_add(n);
+            entries <= limit
+        };
+        if !charge(0) {
             return None;
         }
         let mut breaks: Vec<Vec<f64>> = (0..count)
             .map(|_| {
                 let mut band = vec![lo, hi];
                 band.extend_from_slice(knots_u);
+                #[cfg(test)]
+                BAND_ENTRIES_STORED.with(|c| c.set(c.get() + band.len()));
                 band
             })
             .collect();
         // Segments meeting each band, as a difference array over band indices.
         let mut meets = vec![0isize; count + 1];
-        let mut crossings = 0usize;
         let push = |band: &mut Vec<f64>, u: f64| {
             for &shift in shifts {
                 let u = u + shift;
                 if u > lo && u < hi {
                     band.push(u);
+                    #[cfg(test)]
+                    BAND_ENTRIES_STORED.with(|c| c.set(c.get() + 1));
                 }
             }
         };
@@ -3012,6 +3021,9 @@ impl<'a> UvTrim<'a> {
                 let (y_lo, y_hi) = (p.y() - margin, p.y() + margin);
                 let first = edges[1..].partition_point(|&k| k < y_lo);
                 let last = edges[..count].partition_point(|&k| k <= y_hi);
+                if !charge(last.saturating_sub(first).saturating_mul(shifts.len())) {
+                    return None;
+                }
                 for band in breaks.get_mut(first..last).unwrap_or_default() {
                     push(band, p.x());
                 }
@@ -3040,8 +3052,7 @@ impl<'a> UvTrim<'a> {
                 let first = edges.partition_point(|&k| k <= v_lo);
                 let last = edges.partition_point(|&k| k < v_hi);
                 for (e, &k) in edges.iter().enumerate().take(last).skip(first) {
-                    crossings += 1;
-                    if crossings > limit {
+                    if !charge(2 * shifts.len()) {
                         return None;
                     }
                     let t = (k - a.y()) / (b.y() - a.y());
@@ -6105,6 +6116,15 @@ fn integrate_nurbs_grid<const AREA_ONLY: bool>(
 /// evaluations at order 5; a face past it is refused rather than integrated
 /// for seconds.
 const MAX_KNOT_ALIGNED_CELLS: usize = 1 << 18;
+
+#[cfg(test)]
+thread_local! {
+    /// Band entries `banded_u_breaks` has stored on this thread (window
+    /// ends, `u` knots and pushed breaks), for the allocation regression
+    /// tests.
+    pub(super) static BAND_ENTRIES_STORED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
 
 /// The refusal [`integrate_knot_aligned`] returns past
 /// [`MAX_KNOT_ALIGNED_CELLS`]: the face's exact quadrature applies, but its

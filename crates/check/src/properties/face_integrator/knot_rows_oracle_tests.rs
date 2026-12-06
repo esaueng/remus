@@ -883,6 +883,14 @@ fn a_rise_above_a_knot_breaks_the_band_below_it() {
 /// The banded rule reads `uv` on `s` (it must take the band path) within a
 /// millionth of the verbatim global rule's area, which is positive.
 fn assert_matches_global_rule(s: &NurbsSurface, uv: &FaceUv) {
+    let (old, new) = global_and_banded_areas(s, uv);
+    assert!(old > 0.0);
+    assert!((new - old).abs() <= 1e-6 * old, "{new} vs {old}");
+}
+
+/// The area of `uv` on `s` at order 5 by the verbatim global rule and by
+/// the banded rule, which it must take.
+fn global_and_banded_areas(s: &NurbsSurface, uv: &FaceUv) -> (f64, f64) {
     let trim = UvTrim::boundary_of(uv);
     let knots_u = interior_knots(s.knots_u(), (0.0, 1.0));
     let knots_v = interior_knots(s.knots_v(), (0.0, 1.0));
@@ -938,18 +946,81 @@ fn assert_matches_global_rule(s: &NurbsSurface, uv: &FaceUv) {
     )
     .unwrap()
     .unwrap();
-    assert!(old.area > 0.0);
+    (old.area, new.area)
+}
+
+/// The second re-check's rise (#2191): a strip 1e-13 below and 5e-14 above
+/// the knot `v = 0.5`, under the width threshold (1e-12 of the window)
+/// except where a narrow rise to 4.1e-12 above the knot lifts it over. The
+/// rise's peak lies past the band margin, so the band below does not break
+/// at it. Neither rule breaks where the strip crosses the threshold, so both
+/// read that jump to their own quadrature error; on an affine patch (area
+/// element 1) the thresholded area is known in closed form, and the banded
+/// reading is no further from it than the global one (3.3 % against 3.9 %;
+/// 3.4 % against 11.6 % below the knot).
+#[test]
+fn a_rise_past_the_margin_reads_no_worse_than_the_global_rule() {
+    // (u, v) -> (u, v, 0): degree one, the knot `v = 0.5` interior.
+    let s = NurbsSurface::new(
+        1,
+        1,
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        (0..2)
+            .map(|i| {
+                (0..3)
+                    .map(|j| Point3::new(f64::from(i), 0.5 * f64::from(j), 0.0))
+                    .collect()
+            })
+            .collect(),
+        vec![vec![1.0; 3]; 2],
+    )
+    .unwrap();
+    let (low, top, peak) = (0.5 - 1e-13, 0.5 + 5e-14, 0.5 + 4.1e-12);
+    let (left, middle, right) = (0.2499, 0.25, 0.2501);
+    let uv = FaceUv {
+        boundary: UvLoop::new(
+            [
+                (0.0, low),
+                (1.0, low),
+                (1.0, top),
+                (right, top),
+                (middle, peak),
+                (left, top),
+                (0.0, top),
+            ]
+            .map(|(u, v)| Point2::new(u, v))
+            .to_vec(),
+            false,
+            false,
+        ),
+        pockets: Vec::new(),
+        bands: Vec::new(),
+        u_periodic: false,
+        hole_vs: Vec::new(),
+        seamless_outer: false,
+    };
+    // The strip's width rises linearly from `w0` to `wp` across each flank
+    // of the rise and is kept where it passes the threshold.
+    let (w0, wp, eps) = (top - low, peak - low, 1e-12);
+    let from = (eps - w0) / (wp - w0);
+    let flank = middle - left;
+    let exact = 2.0 * flank * (w0 * (1.0 - from) + (wp - w0) * (1.0 - from * from) / 2.0);
+    let (old, new) = global_and_banded_areas(&s, &uv);
+    let (old_error, new_error) = ((old - exact).abs(), (new - exact).abs());
     assert!(
-        (new.area - old.area).abs() <= 1e-6 * old.area,
-        "{} vs {}",
-        new.area,
-        old.area
+        new_error <= old_error,
+        "banded {new:e}, global {old:e}, exact {exact:e}"
+    );
+    assert!(
+        new_error <= 0.05 * exact,
+        "banded {new:e}, global {old:e}, exact {exact:e}"
     );
 }
 
 /// Every band holds the window's ends and the `u` knots, so 4,096 bands over
 /// 4,095 `u` knots pass the break cap before any trim is read: the builder
-/// refuses before allocating them (re-check of #2191).
+/// refuses before storing any of them (re-check of #2191).
 #[test]
 fn knot_bands_refuse_past_the_cap_before_allocating_them() {
     let uv = FaceUv {
@@ -970,6 +1041,7 @@ fn knot_bands_refuse_past_the_cap_before_allocating_them() {
         .chain(std::iter::once(1.0))
         .collect();
     assert_eq!(edges.len() - 1, 4096);
+    BAND_ENTRIES_STORED.with(|c| c.set(0));
     assert!(
         trim.banded_u_breaks(
             (0.0, 1.0),
@@ -980,4 +1052,37 @@ fn knot_bands_refuse_past_the_cap_before_allocating_them() {
         )
         .is_none()
     );
+    assert_eq!(BAND_ENTRIES_STORED.with(std::cell::Cell::get), 0);
+}
+
+/// 200 `v` knots packed within the margin of each other and a trim edge of
+/// 60 vertices just above them (second re-check of #2191): the bands
+/// themselves fit the cap, but each vertex lands in every band of the
+/// cluster, 12,000 entries. The builder refuses without storing past the cap.
+#[test]
+fn widened_vertices_are_charged_before_they_are_stored() {
+    #[allow(clippy::cast_precision_loss)]
+    let mut points: Vec<Point2> = (0..60)
+        .map(|k| Point2::new(0.1 + 0.8 * k as f64 / 59.0, 0.125 + 1e-14))
+        .collect();
+    points.extend([Point2::new(0.9, 0.9), Point2::new(0.1, 0.9)]);
+    let uv = FaceUv {
+        boundary: UvLoop::new(points, false, false),
+        ..FaceUv::default()
+    };
+    let trim = UvTrim::boundary_of(&uv);
+    #[allow(clippy::cast_precision_loss)]
+    let edges: Vec<f64> = std::iter::once(0.0)
+        .chain((1..=200).rev().map(|k| 0.125 - f64::from(k) * 1e-15))
+        .chain(std::iter::once(1.0))
+        .collect();
+    assert!(edges.windows(2).all(|w| w[0] < w[1]));
+    let limit = 1000;
+    BAND_ENTRIES_STORED.with(|c| c.set(0));
+    assert!(
+        trim.banded_u_breaks((0.0, 1.0), &edges, &[], 4e-12, limit)
+            .is_none()
+    );
+    let stored = BAND_ENTRIES_STORED.with(std::cell::Cell::get);
+    assert!(stored <= limit, "stored {stored} entries past the cap");
 }
