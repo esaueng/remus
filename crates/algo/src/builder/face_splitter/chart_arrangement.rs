@@ -241,6 +241,75 @@ pub(super) fn interior_clearance(tol: f64) -> f64 {
     (100.0 * tol).max(1e-6)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static COINCIDENT_GATE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the coincident-piece decline is switched off (tests only: the
+/// oracle that the certificate itself declines what it skips).
+#[cfg(test)]
+fn coincident_gate_off() -> bool {
+    COINCIDENT_GATE_OFF.get()
+}
+
+#[cfg(not(test))]
+const fn coincident_gate_off() -> bool {
+    false
+}
+
+/// Run `f` with the coincident-piece decline switched off, so every
+/// arrangement reaches the certificate as it did before the decline existed.
+#[cfg(test)]
+pub(super) fn without_coincident_gate<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            COINCIDENT_GATE_OFF.set(self.0);
+        }
+    }
+    let _restore = Restore(COINCIDENT_GATE_OFF.replace(true));
+    f()
+}
+
+/// Whether two straight pieces run between the same two distinct nodes from
+/// the same two 3D end points (bit for bit, either way round).
+///
+/// A straight piece's exact geometry is the segment between its end points
+/// (see `chart_certificate::piece_geoms`), so two such pieces are one
+/// segment lifted from the same nodes. The certificate needs every pair of
+/// touching span enclosures to share exactly one node or break, leaving it
+/// in disjoint directions; a span in the middle of one segment touches the
+/// matching span of the other and shares neither, and spans at a common node
+/// leave it in the same direction. It therefore declines such an
+/// arrangement whatever its budget.
+fn coincident_straight_pieces(edges: &[GraphEdge]) -> bool {
+    let bits = |p: Point3| [p.x().to_bits(), p.y().to_bits(), p.z().to_bits()];
+    let ends = |i: usize| (bits(edges[i].piece.p3_a), bits(edges[i].piece.p3_b));
+    // (lower node, higher node, edge index) of every straight piece.
+    let mut straight: Vec<(usize, usize, usize)> = edges
+        .iter()
+        .enumerate()
+        .filter(|&(i, e)| {
+            let (s, t) = ends(i);
+            matches!(e.piece.curve, EdgeCurve::Line) && e.node_a != e.node_b && s != t
+        })
+        .map(|(i, e)| (e.node_a.min(e.node_b), e.node_a.max(e.node_b), i))
+        .collect();
+    straight.compact_sort_unstable();
+    straight
+        .chunk_by(|x, y| (x.0, x.1) == (y.0, y.1))
+        .any(|group| {
+            group.iter().enumerate().any(|(k, &(_, _, i))| {
+                let (s, t) = ends(i);
+                group[k + 1..].iter().any(|&(_, _, j)| {
+                    let (u, v) = ends(j);
+                    (s == u && t == v) || (s == v && t == u)
+                })
+            })
+        })
+}
+
 /// Certify and trace the arrangement, emitting one sub-face per region.
 #[allow(clippy::too_many_lines)]
 pub(super) fn trace_subfaces(
@@ -270,6 +339,17 @@ pub(super) fn trace_subfaces(
                 );
             }
         }
+        decline!();
+    }
+    // Two straight pieces that are one segment (the same section handed to
+    // the face twice) can never be certified: every enclosure of a span of
+    // one holds the matching span of the other, so the pair conflicts in
+    // every refinement round, and the certificate below would only bisect
+    // them to its span and pair budgets before declining (a quarter of a
+    // second per face: a chamfer whose trial booleans split such a face
+    // eight times paid two seconds). Decline before it: the outcome is the
+    // certificate's own.
+    if !coincident_gate_off() && coincident_straight_pieces(edges) {
         decline!();
     }
 

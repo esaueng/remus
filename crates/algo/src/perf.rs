@@ -51,6 +51,12 @@
 //! every loop's cuts, so without the reach-box gate the count grows with the
 //! square of the number of loops; with it, each loop projects only its own.
 //!
+//! `chart_certificate_pair_checks` counts the span-enclosure pairs the face
+//! splitter's chart certificate examines (`chart_certificate::certify`, one
+//! unit of its pair budget each). An arrangement it can never certify (one
+//! straight section handed to a face twice) spent the whole budget before
+//! declining; it is now declined before the certificate runs.
+//!
 //! Two count the per-loop work of phase FF on a face carrying many loops (a
 //! drilled plate's top, stage 3 of `docs/performance/perf-local-boolean.md`):
 //! `junction_curve_scans`, the curved boundary edges the junction snap
@@ -375,6 +381,7 @@ pub(crate) fn bump_ff_pair_surviving() {
 std::thread_local! {
     static RAY_WORK: std::cell::Cell<[u64; 9]> = const { std::cell::Cell::new([0; 9]) };
     static WINDING_CUT_PROJECTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static CHART_CERTIFICATE_PAIR_CHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// One unit of the ray-cast vote loop's planar work.
@@ -690,6 +697,23 @@ pub fn take_winding_cut_projections() -> u64 {
     WINDING_CUT_PROJECTIONS.with(|count| count.replace(0))
 }
 
+/// Count one span-enclosure pair the chart certificate examined (one unit of
+/// its pair budget). Crate-internal.
+#[inline]
+pub(crate) fn bump_chart_certificate_pair_check() {
+    #[cfg(any(test, feature = "perf-counters"))]
+    CHART_CERTIFICATE_PAIR_CHECKS.with(|count| count.set(count.get().saturating_add(1)));
+}
+
+/// This thread's chart-certificate pair checks since the previous call,
+/// resetting the count. Available in this crate's tests and with
+/// `perf-counters`.
+#[cfg(any(test, feature = "perf-counters"))]
+#[must_use]
+pub fn take_chart_certificate_pair_checks() -> u64 {
+    CHART_CERTIFICATE_PAIR_CHECKS.with(|count| count.replace(0))
+}
+
 /// Run diagnostic splitter reruns without adding to the caller's work.
 /// This guard exists only where the shadow harness does; ordinary builds
 /// and logging-disabled calls never enter it.
@@ -698,6 +722,7 @@ pub(crate) fn with_preserved_work_counters<R>(f: impl FnOnce() -> R) -> R {
     struct Restore {
         ray: [u64; 9],
         winding: u64,
+        chart_pairs: u64,
         #[cfg(feature = "perf-counters")]
         counts: Vec<(&'static std::thread::LocalKey<Cell<u64>>, u64)>,
     }
@@ -705,6 +730,7 @@ pub(crate) fn with_preserved_work_counters<R>(f: impl FnOnce() -> R) -> R {
         fn drop(&mut self) {
             RAY_WORK.set(self.ray);
             WINDING_CUT_PROJECTIONS.set(self.winding);
+            CHART_CERTIFICATE_PAIR_CHECKS.set(self.chart_pairs);
             #[cfg(feature = "perf-counters")]
             for &(counter, value) in &self.counts {
                 counter.set(value);
@@ -714,6 +740,7 @@ pub(crate) fn with_preserved_work_counters<R>(f: impl FnOnce() -> R) -> R {
     let _restore = Restore {
         ray: RAY_WORK.get(),
         winding: WINDING_CUT_PROJECTIONS.get(),
+        chart_pairs: CHART_CERTIFICATE_PAIR_CHECKS.get(),
         #[cfg(feature = "perf-counters")]
         counts: [
             &PAVE_VERTEX_PROBES,
@@ -798,6 +825,8 @@ pub struct PerfSnapshot {
     pub ef_analytic_pairs_gated: u64,
     /// Winding-loop cuts projected onto closed section loops.
     pub winding_cut_projections: u64,
+    /// Span-enclosure pairs the face splitter's chart certificate examined.
+    pub chart_certificate_pair_checks: u64,
     /// Curved boundary edges the phase-FF junction snap sampled.
     pub junction_curve_scans: u64,
     /// Phase-FF face extents built from face boundaries.
@@ -843,6 +872,7 @@ pub fn reset() {
     EF_ANALYTIC_PAIR_SCANS.set(0);
     EF_ANALYTIC_PAIRS_GATED.set(0);
     WINDING_CUT_PROJECTIONS.set(0);
+    CHART_CERTIFICATE_PAIR_CHECKS.set(0);
     JUNCTION_CURVE_SCANS.set(0);
     FACE_EXTENT_BUILDS.set(0);
     HOLE_CONTAINMENT_SAMPLINGS.set(0);
@@ -880,6 +910,7 @@ pub fn snapshot() -> PerfSnapshot {
         ef_analytic_pair_scans: EF_ANALYTIC_PAIR_SCANS.get(),
         ef_analytic_pairs_gated: EF_ANALYTIC_PAIRS_GATED.get(),
         winding_cut_projections: WINDING_CUT_PROJECTIONS.get(),
+        chart_certificate_pair_checks: CHART_CERTIFICATE_PAIR_CHECKS.get(),
         junction_curve_scans: JUNCTION_CURVE_SCANS.get(),
         face_extent_builds: FACE_EXTENT_BUILDS.get(),
         hole_containment_samplings: HOLE_CONTAINMENT_SAMPLINGS.get(),

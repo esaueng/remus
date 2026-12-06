@@ -476,11 +476,13 @@ mod tests {
     use remus_topology::edge::{Edge, EdgeCurve};
     use remus_topology::face::{Face, FaceId, FaceSurface};
     use remus_topology::vertex::Vertex;
-    use remus_topology::wire::{OrientedEdge, Wire};
+    use remus_topology::wire::{OrientedEdge, Wire, WireId};
 
     use super::super::super::split_types::SectionEdge;
+    use super::super::chart_arrangement::without_coincident_gate;
     use super::{ChartSplit, split_plane_face_by_chart};
     use crate::ds::Rank;
+    use crate::perf::take_chart_certificate_pair_checks;
 
     /// The `[0, 10]²` square, its corners at tolerance 1e-7, moved by `[x, y, height]`, on the plane
     /// `z = height`.
@@ -707,5 +709,112 @@ mod tests {
             panic!("a section on the near tilted plane is certified");
         };
         assert_eq!(parts.len(), 2);
+    }
+
+    /// A closed polygon wire through `points` (at height `z`, tolerance 1e-7).
+    fn polygon_wire(topo: &mut Topology, points: &[(f64, f64)], z: f64) -> WireId {
+        let corners: Vec<_> = points
+            .iter()
+            .map(|&(x, y)| topo.add_vertex(Vertex::new(Point3::new(x, y, z), 1e-7)))
+            .collect();
+        let n = corners.len();
+        let edges: Vec<_> = (0..n)
+            .map(|k| topo.add_edge(Edge::new(corners[k], corners[(k + 1) % n], EdgeCurve::Line)))
+            .collect();
+        topo.add_wire(
+            Wire::new(
+                edges.iter().map(|&e| OrientedEdge::new(e, true)).collect(),
+                true,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// The top `z = 10` of a 20×10 block notched by `[15, 20] × [5, 10]`,
+    /// holed by `[3, 7]²`: the face a chamfer of the notch's top edge
+    /// (`x = 15`, `y` from 5 to 10) splits in each of its trial booleans.
+    fn notched_top() -> (Topology, FaceId) {
+        let mut topo = Topology::new();
+        let outer = polygon_wire(
+            &mut topo,
+            &[
+                (0.0, 0.0),
+                (20.0, 0.0),
+                (20.0, 5.0),
+                (15.0, 5.0),
+                (15.0, 10.0),
+                (0.0, 10.0),
+            ],
+            10.0,
+        );
+        let hole = polygon_wire(
+            &mut topo,
+            &[(3.0, 3.0), (3.0, 7.0), (7.0, 7.0), (7.0, 3.0)],
+            10.0,
+        );
+        let face = topo.add_face(Face::new(
+            outer,
+            vec![hole],
+            FaceSurface::Plane {
+                normal: Vec3::new(0.0, 0.0, 1.0),
+                d: 10.0,
+            },
+        ));
+        (topo, face)
+    }
+
+    /// The notched block's chamfer handed its top the section `x = 14`
+    /// twice (from two face pairs) beside the section along `y = 5`. Two
+    /// copies of one segment can never be certified apart, and the
+    /// certificate bisected them until its 2 000 000 pair checks ran out
+    /// (~270 ms per face, eight faces per refused chamfer: 2.4 s, where the
+    /// chamfer took 12 ms before straight sections were admitted). The
+    /// rescue now declines the face before certifying it, with the outcome
+    /// the certificate reaches (`Unsupported`: the face keeps its
+    /// established split). Without the duplicate the same sections are still
+    /// certified.
+    #[test]
+    fn a_straight_section_handed_to_a_face_twice_is_declined_before_certifying() {
+        let (topo, face) = notched_top();
+        let at = |x: f64, y: f64| Point3::new(x, y, 10.0);
+        let corner = straight(at(14.0, 5.0), at(15.0, 5.0));
+        let across = straight(at(14.0, 5.0), at(14.0, 10.0));
+        let reversed = straight(at(14.0, 10.0), at(14.0, 5.0));
+        let split = |sections: &[SectionEdge]| {
+            split_plane_face_by_chart(&topo, face, sections, Rank::A, 1e-7)
+        };
+        // The same copy twice, and a reversed copy: one segment either way.
+        for twice in [
+            [corner.clone(), across.clone(), across.clone()],
+            [corner.clone(), across.clone(), reversed],
+        ] {
+            let _ = take_chart_certificate_pair_checks();
+            assert!(matches!(split(&twice), ChartSplit::Unsupported));
+            assert_eq!(
+                take_chart_certificate_pair_checks(),
+                0,
+                "the coincident sections are declined before the certificate runs"
+            );
+            // Oracle: the certificate itself declines the same arrangement,
+            // after spending its whole pair budget.
+            let certified = without_coincident_gate(|| split(&twice));
+            assert!(matches!(certified, ChartSplit::Unsupported));
+            assert!(
+                take_chart_certificate_pair_checks() >= 1_000_000,
+                "the certificate bisects the coincident sections to its budget"
+            );
+        }
+
+        // Control: one copy of each section is certified into the notch's
+        // corner strip and the rest of the top, with bounded work.
+        let ChartSplit::Certified(parts) = split(&[corner, across]) else {
+            panic!("the sections without the duplicate are certified");
+        };
+        assert_eq!(parts.len(), 2);
+        let pairs = take_chart_certificate_pair_checks();
+        assert!(
+            (1..10_000).contains(&pairs),
+            "certifying the face examined {pairs} pairs"
+        );
     }
 }
