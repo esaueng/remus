@@ -314,17 +314,19 @@ def filtersets(share: list[tuple[str, str, float]]) -> list[str]:
     sets = []
     for binary, names in sorted(by_binary.items()):
         names.sort()
+        prefix = f"binary_id(={binary}) & ("
+        base = len(prefix.encode()) + 1  # the selector and the closing parenthesis
         chunk: list[str] = []
-        size = 0
+        size = base
         for name in names:
             term = f"test(={name})"
-            if chunk and (len(chunk) == FILTER_CHUNK or size + len(term) > FILTER_BYTES):
-                sets.append(f"binary_id(={binary}) & (" + " | ".join(chunk) + ")")
-                chunk, size = [], 0
+            if chunk and (len(chunk) == FILTER_CHUNK or size + len(term.encode()) > FILTER_BYTES):
+                sets.append(prefix + " | ".join(chunk) + ")")
+                chunk, size = [], base
             chunk.append(term)
-            size += len(term) + 3
+            size += len(term.encode()) + 3
         if chunk:
-            sets.append(f"binary_id(={binary}) & (" + " | ".join(chunk) + ")")
+            sets.append(prefix + " | ".join(chunk) + ")")
     return sets
 
 

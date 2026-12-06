@@ -256,10 +256,10 @@ class NativePartitionTests(unittest.TestCase):
         self.assertTrue(all(len(filterset) < 64 * 1024 for filterset in sets))
 
     def test_filtersets_stay_under_the_argument_limit_with_long_names(self):
-        share = [("remus-math", "m::" + "x" * 650 + str(n), 0.1) for n in range(NATIVE.FILTER_CHUNK)]
+        share = [("remus-math", "m::" + "é" * 650 + str(n), 0.1) for n in range(NATIVE.FILTER_CHUNK)]
         sets = NATIVE.filtersets(share)
         self.assertGreater(len(sets), 1)
-        self.assertTrue(all(len(filterset.encode()) < 64 * 1024 for filterset in sets))
+        self.assertTrue(all(len(filterset.encode()) <= NATIVE.FILTER_BYTES for filterset in sets))
         named = [name for filterset in sets for name in re.findall(r"test\(=([^)]+)\)", filterset)]
         self.assertEqual(sorted(named), sorted(name for _, name, _ in share))
 
