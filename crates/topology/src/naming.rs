@@ -771,13 +771,10 @@ impl EntitySignature {
         let edge_data = topo.edge(edge)?;
         let start = Self::capture_vertex_with_counts(topo, edge_data.start(), quantum, counts)?;
         let end = Self::capture_vertex_with_counts(topo, edge_data.end(), quantum, counts)?;
-        // The in-plane axes mean nothing once the semi-axes agree within the
-        // quantum: turning the frame then moves no point by more than one
-        // quantum, so such an ellipse keeps the circular (legacy) arity.
         let include_ellipse_axes = matches!(
             edge_data.curve(),
             crate::edge::EdgeCurve::Ellipse(ellipse)
-                if (ellipse.semi_major() - ellipse.semi_minor()).abs() > quantum
+                if ellipse.semi_major().to_bits() != ellipse.semi_minor().to_bits()
         );
         Ok(Self {
             kind: EntityKind::Edge,
@@ -2539,46 +2536,6 @@ mod tests {
         let signature = EntitySignature::capture_edge(&topo, edge, QUANTUM).unwrap();
 
         topo.edge_mut(edge).unwrap().set_curve(ellipse(1.0));
-        assert_eq!(
-            resolve(&topo, &PersistentRef::signature(signature)),
-            Resolution::Bound {
-                entity: EntityKey::edge(edge.index()),
-                provenance: Provenance::Inferred
-            },
-        );
-    }
-
-    #[test]
-    fn near_circular_ellipse_signature_survives_a_frame_turn_within_the_quantum() {
-        use crate::edge::{Edge, EdgeCurve};
-        use crate::vertex::Vertex;
-        use remus_math::curves::Ellipse3D;
-        use remus_math::vec::{Point3, Vec3};
-
-        let ellipse = |axis| {
-            EdgeCurve::Ellipse(
-                Ellipse3D::new_with_ref(
-                    Point3::new(0.0, 0.0, 0.0),
-                    Vec3::new(0.0, 0.0, 1.0),
-                    1.0,
-                    1.0 - 1e-9,
-                    axis,
-                )
-                .unwrap(),
-            )
-        };
-        let mut topo = Topology::new();
-        let a = topo.add_vertex(Vertex::new(Point3::new(1.0, 0.0, 0.0), QUANTUM));
-        let b = topo.add_vertex(Vertex::new(Point3::new(-1.0, 0.0, 0.0), QUANTUM));
-        let edge = topo.add_edge(Edge::new(a, b, ellipse(Vec3::new(1.0, 0.0, 0.0))));
-        let signature = EntitySignature::capture_edge(&topo, edge, QUANTUM).unwrap();
-        // Semi-axes within one quantum: no axes, the circular arity.
-        assert_eq!(signature.params.len(), LEGACY_ELLIPSE_PARAM_COUNT);
-
-        // Every curve point moves at most 1e-9, well inside one quantum.
-        topo.edge_mut(edge)
-            .unwrap()
-            .set_curve(ellipse(Vec3::new(0.0, 1.0, 0.0)));
         assert_eq!(
             resolve(&topo, &PersistentRef::signature(signature)),
             Resolution::Bound {
