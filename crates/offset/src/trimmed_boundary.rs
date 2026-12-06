@@ -121,31 +121,61 @@ fn unsupported(edge: EdgeId, curve: &EdgeCurve) -> OffsetError {
 }
 
 /// Whether `curve` is shown to bend inside `domain` (either order): some
-/// point of it there lies farther than `tolerance`, plus the rounding of its
-/// coordinates, from the line through its two ends there.
+/// point of it there lies farther than [`BEND_TOLERANCES`] tolerances, plus
+/// the evaluator's rounding, from the line through its two ends there.
 ///
 /// Read on evaluated points, never the control net, so neither control
 /// points the trim leaves unused nor knot insertion's rounding can make a
 /// straight edge look curved. Each knot span the trim crosses (or the trim
-/// itself, inside one span) is read at seven interior points. A bend
-/// between samples, or a domain that cannot be read, is not shown, and the
-/// edge keeps the construction path it always had: the check only refuses
-/// what it can witness.
+/// itself, inside one span) is read at seven interior points. A curve within
+/// one tolerance of some line has its ends within it too, so it lies within
+/// two tolerances of the line through its ends; four leave margin. The
+/// rounding is bounded from what the evaluator sums, the control points
+/// scaled by the spread of the weights, not from the (possibly cancelled)
+/// points it returns. A bend between samples, or a curve or domain that
+/// cannot be read in finite arithmetic, is not shown, and the edge keeps the
+/// construction path it always had: the check only refuses what it can
+/// witness.
 fn shown_curved(curve: &NurbsCurve, domain: (f64, f64), tolerance: f64) -> bool {
     const SAMPLES: u32 = 8;
     let (lo, hi) = (domain.0.min(domain.1), domain.0.max(domain.1));
     if !(lo.is_finite() && hi.is_finite()) || hi <= lo {
         return false;
     }
+    let knots = curve.knots();
+    // The evaluator differences knots: an overflowing spread is unreadable.
+    if !knots
+        .first()
+        .zip(knots.last())
+        .is_some_and(|(&first, &last)| (last - first).is_finite())
+    {
+        return false;
+    }
+    let weights = curve.weights();
+    let (low_weight, high_weight) = weights
+        .iter()
+        .fold((f64::INFINITY, 0.0_f64), |(low, high), &w| {
+            (low.min(w), high.max(w))
+        });
+    let spread = high_weight / low_weight;
+    let reach = curve
+        .control_points()
+        .iter()
+        .flat_map(|p| [p.x().abs(), p.y().abs(), p.z().abs()])
+        .fold(0.0_f64, f64::max);
+    let threshold = BEND_TOLERANCES * tolerance + 64.0 * f64::EPSILON * reach * spread;
+    if !(low_weight > 0.0 && threshold.is_finite()) {
+        return false;
+    }
     let (first, last) = (curve.evaluate(lo), curve.evaluate(hi));
     let chord = last - first;
     let length = chord.length();
-    if !length.is_finite() || length <= tolerance {
+    if !length.is_finite() || length <= threshold {
         return false;
     }
     let direction = chord * (1.0 / length);
     let mut breaks = vec![lo];
-    for &knot in curve.knots() {
+    for &knot in knots {
         if knot > lo && knot < hi && breaks.last().is_some_and(|&last| knot > last) {
             breaks.push(knot);
         }
@@ -154,17 +184,16 @@ fn shown_curved(curve: &NurbsCurve, domain: (f64, f64), tolerance: f64) -> bool 
     breaks.windows(2).any(|span| {
         (1..SAMPLES).any(|i| {
             let u = span[0] + (span[1] - span[0]) * f64::from(i) / f64::from(SAMPLES);
-            let point = curve.evaluate(u);
-            let offset = point - first;
+            let offset = curve.evaluate(u) - first;
             let across = (offset - direction * offset.dot(direction)).length();
-            let magnitude = [point, first, last]
-                .iter()
-                .flat_map(|p| [p.x().abs(), p.y().abs(), p.z().abs()])
-                .fold(0.0_f64, f64::max);
-            across.is_finite() && across > tolerance + 64.0 * f64::EPSILON * magnitude
+            across.is_finite() && across > threshold
         })
     })
 }
+
+/// How many linear tolerances a sampled point must stand off the end-to-end
+/// line before the edge counts as curved (see [`shown_curved`]).
+const BEND_TOLERANCES: f64 = 4.0;
 
 #[cfg(test)]
 mod tests {
@@ -285,6 +314,46 @@ mod tests {
             vec![1.0; 3],
         );
         assert!(!shown_curved(&unclamped, (0.0, 1.0), TOL));
+    }
+
+    /// Second re-check findings on #2212.
+    #[test]
+    fn rounding_wobble_and_unreadable_carriers_show_no_bend() {
+        // Exactly straight on `y = x + 1`, control points 2^36 out and
+        // unequal weights: the evaluator cancels near the trim, leaving a
+        // residual of a few 1e-6 that is rounding, not a bend.
+        let far = 2.0_f64.powi(36);
+        let cancelled = spline(
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![p(-far, 1.0 - far, 0.0), p(far, 1.0 + far, 0.0)],
+            vec![1.0, 0.5],
+        );
+        let trim = (
+            f64::from_bits(0x3fe5_5555_5555_5554),
+            f64::from_bits(0x3fe5_5555_5555_5556),
+        );
+        assert!(!shown_curved(&cancelled, trim, TOL));
+        // A wobble of 0.75 tolerance either side of the straight joint.
+        let wobble = spline(
+            1,
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            vec![
+                p(0.0, 7.5e-8, 0.0),
+                p(0.5, -7.5e-8, 0.0),
+                p(1.0, 7.5e-8, 0.0),
+            ],
+            vec![1.0; 3],
+        );
+        assert!(!shown_curved(&wobble, (0.0, 1.0), TOL));
+        // Knots whose spread overflows are never evaluated.
+        let huge = spline(
+            1,
+            vec![-f64::MAX, -f64::MAX, f64::MAX, f64::MAX],
+            vec![p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0)],
+            vec![1.0; 2],
+        );
+        assert!(!shown_curved(&huge, (-f64::MAX, f64::MAX), TOL));
     }
 
     /// The cube edge from `(0,0,0)` to `(1,0,0)` written as the first span of
