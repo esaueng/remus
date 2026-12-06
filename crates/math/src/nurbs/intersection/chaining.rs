@@ -1,7 +1,7 @@
 //! Chaining intersection points into curves.
 
 use crate::MathError;
-use crate::det_hash::DetHashMap;
+use crate::det_hash::DetLookupHashMap;
 use crate::nurbs::fitting::{approximate_lspia, chord_length_params, interpolate};
 use crate::nurbs::projection::project_point_to_curve;
 use crate::vec::Point3;
@@ -9,9 +9,9 @@ use crate::vec::Point3;
 use super::{IntersectionCurve, IntersectionPoint};
 
 /// Below this input size the grid's build cost exceeds the all-pairs scan
-/// it replaces (measured crossover near 200 points), so short chains keep
-/// the verbatim scan. See [`chain_intersection_points`].
-const GRID_THRESHOLD: usize = 256;
+/// it replaces (measured crossover near 48 points with the lookup hasher),
+/// so short chains keep the verbatim scan. See [`chain_intersection_points`].
+const GRID_THRESHOLD: usize = 48;
 
 /// Ring-expansion cap per walk step; the stop rule fires far earlier on
 /// every real input, so this only bounds degenerate expansion before the
@@ -284,9 +284,10 @@ pub fn chain_intersection_points(
     }
 
     // Below this size the grid's build cost exceeds the all-pairs scan it
-    // replaces (measured crossover near 200 points: 128 runs ~76µs scanned
-    // vs ~101µs gridded, 512 runs ~1156µs vs ~415µs). Small inputs keep the
-    // verbatim scan, so short SSI chains never regress.
+    // replaces (with the lookup hasher, collinear points: 32 run ~6µs
+    // scanned vs ~8µs gridded, 48 break even at ~12.5µs, 128 run ~82µs vs
+    // ~33µs). Small inputs keep the verbatim scan, so short SSI chains
+    // never regress.
     if n < GRID_THRESHOLD {
         let threshold_sq = threshold * threshold;
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -608,14 +609,14 @@ fn nearest_unused_ring(
 /// Member lists stay in ascending index order.
 struct ChainGrid {
     width: f64,
-    cells: DetHashMap<(i64, i64, i64), Vec<usize>>,
+    cells: DetLookupHashMap<(i64, i64, i64), Vec<usize>>,
 }
 
 impl ChainGrid {
     /// Build the grid, skipping points with a non-finite coordinate (they
     /// never connect, exactly as in the all-pairs comparison).
     fn build(points: &[IntersectionPoint], width: f64) -> Self {
-        let mut cells: DetHashMap<(i64, i64, i64), Vec<usize>> = DetHashMap::default();
+        let mut cells: DetLookupHashMap<(i64, i64, i64), Vec<usize>> = DetLookupHashMap::default();
         for (i, p) in points.iter().enumerate() {
             if let Some(key) = cell_key(p.point, width) {
                 cells.entry(key).or_default().push(i);
@@ -639,26 +640,18 @@ impl ChainGrid {
         self.cells.get(&key).map(Vec::as_slice)
     }
 
-    /// The 27 cells around `home`, skipping key arithmetic overflow
-    /// (saturating indices already share their cell, so nothing is lost).
-    /// Returns the filled prefix; overflow-deduplicated slots are omitted so
-    /// no pair is ever tested twice.
+    /// Enumerates the unique neighboring cells in lexicographic order.
+    /// Saturated offsets shrink that axis's range, so even at an i64
+    /// boundary there is no need to search previously emitted cells.
     fn neighborhood(home: (i64, i64, i64)) -> ([(i64, i64, i64); 27], usize) {
-        let mut keys = [(0i64, 0i64, 0i64); 27];
+        let mut keys = [(0, 0, 0); 27];
         let mut count = 0;
-        for dx in -1i64..=1 {
-            for dy in -1i64..=1 {
-                for dz in -1i64..=1 {
-                    let key = (
-                        home.0.checked_add(dx).unwrap_or(home.0),
-                        home.1.checked_add(dy).unwrap_or(home.1),
-                        home.2.checked_add(dz).unwrap_or(home.2),
-                    );
-                    // Deduplicate the saturated fallback so pairs are tested once.
-                    if !keys[..count].contains(&key) {
-                        keys[count] = key;
-                        count += 1;
-                    }
+        let neighbors = |axis: i64| axis.saturating_sub(1)..=axis.saturating_add(1);
+        for x in neighbors(home.0) {
+            for y in neighbors(home.1) {
+                for z in neighbors(home.2) {
+                    keys[count] = (x, y, z);
+                    count += 1;
                 }
             }
         }
@@ -760,6 +753,8 @@ impl StampSet {
     }
 }
 
+#[cfg(test)]
+mod grid_lookup_oracle_tests;
 #[cfg(test)]
 mod mutation_oracle_tests;
 
