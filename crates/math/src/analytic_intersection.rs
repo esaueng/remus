@@ -2429,6 +2429,9 @@ pub fn intersect_analytic_analytic_bounded(
 /// it), or nothing about it could be certified. Only the first lets a trace
 /// leave the torus solely through its partner wall's band, so only the first
 /// may land exits exactly on that rim (see [`intersect_analytic_analytic_hinted`]).
+/// A proper sub-band can carry a proof of its own: a full-turn band bounded
+/// only by its two rim circles ([`BandCoverage::Rims`]) lands exits on those
+/// rims instead.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BandCoverage {
@@ -2444,6 +2447,12 @@ pub enum BandCoverage {
     /// coverage, whatever its width: a wrap-straddling certified band, or an
     /// uncertified face, marched over the whole period.
     Bounded,
+    /// The face is the whole band of its torus between the two parallels at
+    /// the ends of the hint's range: every major angle, bounded by those two
+    /// rim circles all the way round and by nothing else but a meridian
+    /// seam (a round on a boss's rim). A trace leaving the range leaves the
+    /// face through a rim, inside a boundary edge, never at a patch corner.
+    Rims,
 }
 
 /// A marching `v`-range hint and what it proves; see [`BandCoverage`].
@@ -2507,8 +2516,8 @@ pub fn intersect_analytic_analytic_hinted(
     let (surf_b, norm_b, u_range_b, default_v_b) = surface_closures(&b);
     let v_range_a = v_range_hint_a.unwrap_or(default_v_a);
     let v_range_b = v_range_hint_b.unwrap_or(default_v_b);
-    let bisect_exits = whole_tube_against_wall(&a, v_range_a, hint_a.coverage, &b)
-        || whole_tube_against_wall(&b, v_range_b, hint_b.coverage, &a);
+    let bisect_exits = exits_land_on_rims(&a, v_range_a, hint_a.coverage, &b)
+        || exits_land_on_rims(&b, v_range_b, hint_b.coverage, &a);
 
     // Compute characteristic surface dimensions for adaptive parameters.
     let diag_a = if let AnalyticSurface::Torus(torus) = a {
@@ -4437,13 +4446,22 @@ fn correct_to_intersection(
 /// Whether a marched trace between `s` (with its `v` band and that band's
 /// provenance) and `t` lands its band exits exactly on the band edge.
 ///
-/// Band exits land exactly on the band edge only for a FULL-TUBE torus
-/// against a frustum or cylinder WALL — the family whose wall arcs must
-/// chain with cap-plane sections at exact rim crossings (B39). With the
-/// torus band spanning the whole tube, the trace can only leave through
-/// the wall's band, i.e. at a rim. Every other marched pair keeps its trace
-/// ending at the last in-band sample: their downstream consumers are
-/// calibrated to that end. Measured:
+/// Band exits land exactly on the band edge only for a torus against a
+/// frustum or cylinder WALL whose exits are all rim crossings:
+/// - a FULL-TUBE torus — the family whose wall arcs must chain with
+///   cap-plane sections at exact rim crossings (B39). With the torus band
+///   spanning the whole tube, the trace can only leave through the wall's
+///   band, i.e. at a rim;
+/// - a full-turn RIM BAND ([`BandCoverage::Rims`]: a round on a boss's
+///   rim, met by a hole's wall). Its band edges are its two rim circles all
+///   the way round, so a trace leaving through them lands inside a rim edge,
+///   where the cap plane's and the boss wall's sections through the same
+///   rim point end too. A step-short end there is up to a whole step off
+///   the rim (0.1 on a 2 mm round), which no weld closes: the section
+///   dangles and the round's partition fails.
+///
+/// Every other marched pair keeps its trace ending at the last in-band
+/// sample: their downstream consumers are calibrated to that end. Measured:
 /// - an exact end on the rim crossing of two coplanar frustum caps
 ///   misbuilds the tapered-feet fuse (cone × cone);
 /// - exact ends of sphere × corner-round traces that run off the sphere
@@ -4457,12 +4475,14 @@ fn correct_to_intersection(
 ///   refuses (WASM smoke, 2026-09-24). Step-short ends there are absorbed by
 ///   the EF paves and junction snapping the fillet patches were built with.
 ///
-/// The torus side's whole-tube coverage must be PROVED. A band of a whole
-/// turn can also be a certified partial band straddling the projection's
-/// wrap, or the conservative band of an uncertified face; both are partial
-/// patches whose exits would land on patch-boundary corners, so a
-/// [`BandCoverage::Bounded`] hint never qualifies, whatever its width.
-fn whole_tube_against_wall(
+/// The torus side's coverage must be PROVED. A band of a whole turn can
+/// also be a certified partial band straddling the projection's wrap, or
+/// the conservative band of an uncertified face; both are partial patches
+/// whose exits would land on patch-boundary corners, so a
+/// [`BandCoverage::Bounded`] hint never qualifies, whatever its width. A
+/// fillet patch's corners are what a [`BandCoverage::Rims`] proof rules
+/// out: its band is a proper sub-band whose ends are rims all the way round.
+fn exits_land_on_rims(
     s: &AnalyticSurface<'_>,
     s_v: (f64, f64),
     coverage: BandCoverage,
@@ -4473,6 +4493,7 @@ fn whole_tube_against_wall(
     // a narrower range would stop traces at the torus band, not the wall's.
     let proved = match coverage {
         BandCoverage::FromWidth | BandCoverage::WholeTube => whole_width,
+        BandCoverage::Rims => !whole_width,
         BandCoverage::Bounded => false,
     };
     matches!(s, AnalyticSurface::Torus(_))
@@ -4516,8 +4537,8 @@ fn march_analytic_intersection(
     // Angular thresholds for curvature-adaptive stepping.
     let max_angle = 10.0_f64.to_radians();
     let min_angle = 2.0_f64.to_radians();
-    // `bisect_exits`: see `whole_tube_against_wall` for the one family whose
-    // band exits land exactly on the band edge.
+    // `bisect_exits`: see `exits_land_on_rims` for the families whose band
+    // exits land exactly on the band edge.
 
     // March forward from seed, collecting points.
     let mut forward = Vec::new();
@@ -4857,7 +4878,10 @@ fn project_analytic(
         }
         AnalyticSurface::Torus(torus) => {
             let (u, v) = torus.project_point(point);
-            (u.clamp(u_range.0, u_range.1), v.clamp(v_range.0, v_range.1))
+            (
+                u.clamp(u_range.0, u_range.1),
+                torus_v_toward_band(v, v_range).clamp(v_range.0, v_range.1),
+            )
         }
         AnalyticSurface::Plane { normal, d } => {
             // Orthogonal projection onto the plane, expressed in the same
@@ -4876,6 +4900,27 @@ fn project_analytic(
             )
         }
     }
+}
+
+/// The turn of the torus minor angle `v` (as `project_point` reads it, in
+/// `[0, 2π)`) nearest the band `[v0, v1]`, so clamping it lands on the band
+/// edge the point is nearest round the tube.
+///
+/// The minor angle is periodic, the band's ends are not: a point just past
+/// a band's `v0 = 0` end reads `v` just under `2π`, which clamps to the FAR
+/// end `v1`. A Newton correction from there starts on the other rim, and a
+/// band exit bisected through it never brackets (a trace leaving a round
+/// through the rim where it meets the boss wall ended a step short).
+/// Within the band, and wherever the plain reading is nearer, `v` is kept.
+fn torus_v_toward_band(v: f64, (v0, v1): (f64, f64)) -> f64 {
+    let outside = |w: f64| (v0 - w).max(w - v1).max(0.0);
+    let mut nearest = v;
+    for turned in [v - TAU, v + TAU] {
+        if outside(turned) < outside(nearest) {
+            nearest = turned;
+        }
+    }
+    nearest
 }
 
 /// Returns `true` if the surface's u-parameter is periodic (wraps around 2π).
@@ -7001,6 +7046,80 @@ mod tests {
                 "{hint:?}: a partial band's exit was moved onto the rim ({nearest:e})"
             );
         }
+    }
+
+    /// The wall arcs of a ⌀6 hole centred on the outline of a ⌀16 cap,
+    /// through the R2 round on its rim (torus R8 r2 at z = 18, the face its
+    /// band `v` in `[0, π/2]`), as each end's distance from the nearer rim.
+    fn rim_round_exit_offsets(torus_hint: VRangeHint) -> Vec<f64> {
+        use crate::traits::ParametricCurve;
+        let torus = ToroidalSurface::new(Point3::new(0.0, 0.0, 18.0), 8.0, 2.0).unwrap();
+        let wall =
+            CylindricalSurface::new(Point3::new(-8.0, 0.0, -1.33), Vec3::new(0.0, 0.0, 1.0), 3.0)
+                .unwrap();
+        let curves = intersect_analytic_analytic_hinted(
+            AnalyticSurface::Torus(&torus),
+            AnalyticSurface::Cylinder(&wall),
+            32,
+            torus_hint,
+            VRangeHint::new(Some((0.0, 25.0)), BandCoverage::Bounded),
+        )
+        .unwrap();
+        assert_eq!(curves.len(), 2, "two wall arcs across the round");
+        curves
+            .iter()
+            .flat_map(|c| {
+                let (t0, t1) = c.curve.domain();
+                [t0, t1].map(|t| {
+                    let p = ParametricCurve::evaluate(&c.curve, t);
+                    let (_, v) = torus.project_point(p);
+                    v.min(TAU - v).min((v - FRAC_PI_2).abs())
+                })
+            })
+            .collect()
+    }
+
+    /// A full-turn rim band lands its wall arcs on its rims, where the cap's
+    /// and the boss wall's sections end too; the same range as a bound only
+    /// keeps the step-short ends. The `v = 0` rim is the projection's wrap:
+    /// a point just below it reads `v` near `2π`.
+    #[test]
+    fn rim_band_torus_lands_wall_exits_on_its_rims() {
+        let band = Some((0.0, FRAC_PI_2));
+        let worst = rim_round_exit_offsets(VRangeHint::new(band, BandCoverage::Rims))
+            .into_iter()
+            .fold(0.0, f64::max);
+        assert!(worst < 1e-9, "a rim band exit is {worst:e} off its rim");
+        let nearest = rim_round_exit_offsets(VRangeHint::new(band, BandCoverage::Bounded))
+            .into_iter()
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            nearest > 1e-6,
+            "a bounded band exit was moved onto the rim ({nearest:e})"
+        );
+    }
+
+    /// The minor angle is read toward the band: past a `v0 = 0` end it is
+    /// negative, not just under `2π`, so it clamps to the near rim.
+    #[test]
+    #[allow(
+        clippy::float_cmp,
+        reason = "a reading already toward the band is returned unchanged, bit for bit"
+    )]
+    fn torus_v_is_read_toward_the_band() {
+        let band = (0.0, FRAC_PI_2);
+        assert!((torus_v_toward_band(TAU - 0.1, band) + 0.1).abs() < 1e-15);
+        assert_eq!(torus_v_toward_band(0.3, band), 0.3);
+        assert_eq!(torus_v_toward_band(2.0, band), 2.0);
+        // Past the far end, nearer it than round the turn to `v0`.
+        let pi = std::f64::consts::PI;
+        assert_eq!(torus_v_toward_band(pi, band), pi);
+        // A band straddling π keeps readings nearer it as they are, and
+        // turns one nearer it round the wrap.
+        assert_eq!(torus_v_toward_band(1.0, (3.0, 4.0)), 1.0);
+        assert_eq!(torus_v_toward_band(6.0, (3.0, 4.0)), 6.0);
+        assert!((torus_v_toward_band(0.2, (3.0, 4.0)) - (0.2 + TAU)).abs() < 1e-15);
+        assert!((torus_v_toward_band(6.2, (-0.5, 0.5)) - (6.2 - TAU)).abs() < 1e-15);
     }
 
     /// The legacy entry point keeps its contract: it is the hinted one with

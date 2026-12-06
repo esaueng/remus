@@ -436,3 +436,158 @@ mod marcher {
         }
     }
 }
+
+/// The round on a boss's rim: the whole band between the parallels `v0`
+/// and `v1`, cut open along a meridian seam at `u = 0` used once each way.
+fn rim_band_face(f: &Frame, (v0, v1): (f64, f64), seam_reused: bool) -> (Topology, FaceId) {
+    let closing = if seam_reused {
+        Spec::Reuse(1, false)
+    } else {
+        Spec::New(Side {
+            curve: EdgeCurve::Circle(meridian(f, 0.0)),
+            from: v1,
+            to: v0,
+        })
+    };
+    build_face(
+        &f.torus(),
+        vec![
+            Spec::New(Side {
+                curve: EdgeCurve::Circle(parallel(f, v0)),
+                from: 0.0,
+                to: TAU,
+            }),
+            Spec::New(Side {
+                curve: EdgeCurve::Circle(meridian(f, 0.0)),
+                from: v0,
+                to: v1,
+            }),
+            Spec::New(Side {
+                curve: EdgeCurve::Circle(parallel(f, v1)),
+                from: TAU,
+                to: 0.0,
+            }),
+            closing,
+        ],
+        false,
+    )
+}
+
+#[test]
+fn full_turn_rim_band_is_proved_by_its_rims() {
+    for f in [Frame::axis_z(), Frame::tilted()] {
+        let torus = f.torus();
+        for (v0, v1) in [(0.0, PI / 2.0), (0.3, 1.2), (PI, 1.5 * PI)] {
+            let (topo, face) = rim_band_face(&f, (v0, v1), true);
+            let band = band_of(&topo, face);
+            let case = format!("band ({v0}, {v1})");
+            assert_eq!(band.proof, BandProof::Rims, "{case}: {band:?}");
+            assert_eq!(band.march_hint().coverage, BandCoverage::Rims, "{case}");
+            let (m0, m1) = band.range.unwrap();
+            assert!(
+                (m0 - v0).abs() < 1e-9 && (m1 - v1).abs() < 1e-9,
+                "{case}: marcher band {m0} {m1}"
+            );
+            // Membership is still the band's, every major angle round.
+            let extent = extent_of(&topo, face, &band);
+            for u in [0.1, PI, 5.0] {
+                let mid = torus.evaluate(u, 0.5 * (v0 + v1));
+                assert!(extent.contains_strict(mid, 1e-5), "{case}: u = {u}");
+                let off = torus.evaluate(u, v1 + 0.5);
+                assert!(!extent.contains(off), "{case}: u = {u} past the rim");
+                assert_eq!(extent.strict_membership(off, 1e-5), Strict::Outside);
+            }
+        }
+    }
+}
+
+#[test]
+fn bands_with_patch_corners_carry_no_rim_proof() {
+    let f = Frame::tilted();
+    let band = (0.3, 1.2);
+    // The same full turn closed by a second meridian edge, not its seam
+    // used back: the rims meet two boundary curves at a corner.
+    let (open_topo, open_face) = rim_band_face(&f, band, false);
+    // A half turn: its rims end at meridian sides.
+    let (half_topo, half_face) = rectangle_face(&f, (0.0, PI), band, false);
+    // A fillet patch.
+    let (patch_topo, patch_face) = rectangle_face(&f, (0.2, 0.6), band, false);
+    for (name, topo, face) in [
+        ("unshared seam", &open_topo, open_face),
+        ("half turn", &half_topo, half_face),
+        ("patch", &patch_topo, patch_face),
+    ] {
+        let proof = band_of(topo, face);
+        assert_ne!(proof.proof, BandProof::Rims, "{name}: {proof:?}");
+        assert_ne!(proof.march_hint().coverage, BandCoverage::Rims, "{name}");
+    }
+    assert_eq!(band_of(&half_topo, half_face).proof, BandProof::Bounded);
+    assert_eq!(band_of(&patch_topo, patch_face).proof, BandProof::Bounded);
+}
+
+/// A ⌀6 hole's wall through the round on a ⌀24 boss's rim (torus R10 r2
+/// about z), its axis on the round's spine.
+mod rim_marcher {
+    use super::*;
+    use remus_math::context::OperationContext;
+    use remus_math::surfaces::CylindricalSurface;
+
+    /// The smallest and largest distance of a raw curve end from the
+    /// nearer of the torus band's ends, over every curve.
+    fn rim_offsets(topo: &Topology, face: FaceId) -> (f64, f64) {
+        let torus_face = topo.face(face).unwrap().surface().clone();
+        let FaceSurface::Torus(torus) = &torus_face else {
+            unreachable!()
+        };
+        let band = band_of(topo, face);
+        let (v0, v1) = band.extent.unwrap();
+        let wall =
+            CylindricalSurface::new(Point3::new(-R, 0.0, -5.0), Vec3::new(0.0, 0.0, 1.0), 3.0)
+                .unwrap();
+        let bbox = Aabb3 {
+            min: Point3::new(-20.0, -20.0, -20.0),
+            max: Point3::new(20.0, 20.0, 20.0),
+        };
+        let curves = ff::compute_raw_curves_banded(
+            &torus_face,
+            &FaceSurface::Cylinder(wall),
+            &bbox,
+            &bbox,
+            &band,
+            &FaceBand::bounded(Some((0.0, 15.0))),
+            &OperationContext::default(),
+        )
+        .unwrap();
+        assert!(!curves.is_empty());
+        let (mut lo, mut hi) = (f64::INFINITY, 0.0_f64);
+        for raw in &curves {
+            for p in [raw.p_start, raw.p_end] {
+                let (_, v) = torus.project_point(p);
+                let near = |end: f64| {
+                    let turned = (v - end).rem_euclid(TAU);
+                    turned.min(TAU - turned)
+                };
+                let off = near(v0).min(near(v1));
+                lo = lo.min(off);
+                hi = hi.max(off);
+            }
+        }
+        (lo, hi)
+    }
+
+    #[test]
+    fn rim_band_exits_land_on_its_rims_and_patch_exits_do_not() {
+        let f = Frame::axis_z();
+        let band = (0.0, PI / 2.0);
+        let (topo, face) = rim_band_face(&f, band, true);
+        let (_, worst) = rim_offsets(&topo, face);
+        assert!(worst < 1e-9, "rim band exits {worst:e} off its rims");
+        // A patch over the same crossing, its corners away from it.
+        let (topo, face) = rectangle_face(&f, (0.75 * PI, 1.25 * PI), band, false);
+        let (nearest, _) = rim_offsets(&topo, face);
+        assert!(
+            nearest > 1e-6,
+            "a patch's exit was moved onto its rim ({nearest:e})"
+        );
+    }
+}

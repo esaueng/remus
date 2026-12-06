@@ -1606,6 +1606,62 @@ pub(super) fn certify_hole(
     (!certificate.coincident).then_some(certificate)
 }
 
+/// The outline of a planar face, read exactly against a closed section
+/// lying in its plane, for proving points of the section off the face.
+pub(super) struct OutlineSide {
+    frame: PlaneFrame,
+    outline: Vec<PlanarLoopEdge>,
+    band: f64,
+}
+
+impl OutlineSide {
+    /// Read the outer loop of `face` against `section`; `None` when the
+    /// section is not a circle or an ellipse, or the outline cannot be read
+    /// exactly (see [`read_loop`]).
+    pub(super) fn read(
+        topo: &Topology,
+        face: FaceId,
+        section: &EdgeCurve,
+        tol: Tolerance,
+    ) -> Option<Self> {
+        let conic = SectionConic::of_curve(section)?;
+        let model = conic.tolerance(tol);
+        let [(u, _), (v, _)] = conic.axes;
+        let frame = PlaneFrame::from_normal_and_point(u.cross(v), conic.center);
+        let face_data = topo.face(face).ok()?;
+        let read = read_loop(
+            topo,
+            face_data.outer_wire(),
+            section,
+            &conic,
+            &frame,
+            tol,
+            model,
+        )?;
+        Some(Self {
+            frame,
+            outline: read.outline,
+            band: model.band,
+        })
+    }
+
+    /// Whether `p`, a point of the section, is proved to lie outside the
+    /// outline: farther than the section's band from it, and on its outer
+    /// side by both the winding number ([`loop_side`]) and the even–odd ray
+    /// count ([`ray_side`]), the two independent evaluations every side this
+    /// module decides is read with. `false` (no proof) within the band, or
+    /// when the two do not both say outside.
+    ///
+    /// A box test of the outline cannot stand in for this: a disc's box
+    /// holds its four corners, so a point just past a cap's rim reads as on
+    /// the cap.
+    pub(super) fn outside(&self, p: Point3) -> bool {
+        let uv = self.frame.project(p);
+        loop_side(uv, &self.outline, self.band) == Some(false)
+            && ray_side(uv, &self.outline, self.band) == Some(false)
+    }
+}
+
 /// Points of a closed `section` lying in its plane's face `face`, more than
 /// `depth` clear of every loop: one for each stretch of the section that
 /// runs inside the outline between two of its crossings (a gap of the

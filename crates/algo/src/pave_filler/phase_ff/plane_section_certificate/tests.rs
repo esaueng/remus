@@ -1040,3 +1040,44 @@ fn a_thin_lens_crossing_enters_the_disc_and_a_tangency_does_not() {
     let points = points_entered_through_outline(&topo, face, &section((39.0, 0.0), R), DEPTH, tol);
     assert!(points.is_empty(), "in a hole: {points:?}");
 }
+
+/// A ⌀16 cap disc and a ⌀6 hole's circle centred on its rim. The hole's
+/// seam point `(−8, 3)` lies past the disc but inside its box: the outline,
+/// read exactly, proves it off the cap, whichever way the outline runs. A
+/// point on the cap, or on the rim where the circle crosses it, is never
+/// proved outside.
+#[test]
+fn a_point_past_a_disc_inside_its_box_is_proved_off_the_outline() {
+    let tol = Tolerance::new();
+    let section = EdgeCurve::Circle(Circle3D::new(Point3::new(-8.0, 0.0, 0.0), Z, 3.0).unwrap());
+    let rim_x = -119.0 / 16.0;
+    let rim = Point3::new(rim_x, (64.0 - rim_x * rim_x).sqrt(), 0.0);
+    for forward in [true, false] {
+        let mut topo = Topology::new();
+        let cap = Circle3D::new(Point3::new(0.0, 0.0, 0.0), Z, 8.0).unwrap();
+        let outer = circle_wire(&mut topo, &cap, forward);
+        let face = topo.add_face(Face::new(outer, Vec::new(), plane_at(0.0)));
+        let outline = OutlineSide::read(&topo, face, &section, tol).expect("a circle outline");
+        let case = format!("forward {forward}");
+        for p in [(-8.0, 3.0), (-8.0, -3.0), (-11.0, 0.0), (-7.9, 2.9)] {
+            assert!(
+                outline.outside(Point3::new(p.0, p.1, 0.0)),
+                "{case}: {p:?} not proved off the cap"
+            );
+        }
+        for p in [(-5.0, 0.0), (-7.0, 2.0), (0.0, 0.0)] {
+            assert!(
+                !outline.outside(Point3::new(p.0, p.1, 0.0)),
+                "{case}: {p:?} on the cap proved off it"
+            );
+        }
+        assert!(
+            !outline.outside(rim),
+            "{case}: the rim crossing proved off the cap"
+        );
+        assert!(
+            !outline.outside(rim + Vec3::new(1e-9, 1e-9, 0.0)),
+            "{case}: a point within the band proved off the cap"
+        );
+    }
+}
