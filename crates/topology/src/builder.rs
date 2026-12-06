@@ -906,7 +906,6 @@ fn sample_wire_for_planarity(
             EdgeCurve::Line => {
                 points.push(start_pt);
                 points.push(end_pt);
-                points.push(start_pt + (end_pt - start_pt) * 0.5);
                 ordered.push(start_pt);
             }
             EdgeCurve::Circle(c) => {
@@ -1129,6 +1128,14 @@ fn newell_normal(ordered: &[Point3]) -> Option<Vec3> {
     Vec3::new(nx, ny, nz).normalize().ok()
 }
 
+fn noncollinear(a: Point3, b: Point3, c: Point3) -> bool {
+    [(0, 1), (1, 2), (2, 0)].into_iter().any(|(u, v)| {
+        let project = |point: Point3| Point2::new(point.0[u], point.0[v]);
+        let det = remus_math::predicates::orient2d(project(a), project(b), project(c));
+        det.is_finite() && det != 0.0
+    })
+}
+
 /// Fit a candidate plane from scattered sample points using the most
 /// extreme, least-collinear triple. Returns `None` for degenerate
 /// (coincident) or collinear point sets.
@@ -1158,7 +1165,9 @@ fn fit_plane(points: &[Point3], tol_sq: f64) -> Option<(Vec3, f64)> {
 
     let v2 = p2 - p0;
     let angular = Tolerance::new().angular;
-    if off_sq <= v1.length_squared() * v2.length_squared() * angular * angular {
+    if off_sq <= v1.length_squared() * v2.length_squared() * angular * angular
+        || !noncollinear(p0, p1, p2)
+    {
         return None;
     }
 
@@ -1200,11 +1209,7 @@ fn bilinear_surface(points: &[Point3]) -> Result<NurbsSurface, crate::TopologyEr
     };
     // A fused cross product can leave a rounding residual for exact
     // collinearity. Require a nonzero orientation in one coordinate plane.
-    if ![(0, 1), (1, 2), (2, 0)].into_iter().any(|(u, v)| {
-        let project = |point: Point3| Point2::new(point.0[u], point.0[v]);
-        let det = remus_math::predicates::orient2d(project(p0), project(p1), project(p2));
-        det.is_finite() && det != 0.0
-    }) {
+    if !noncollinear(p0, p1, p2) {
         return Err(degenerate());
     }
 
@@ -2190,6 +2195,20 @@ mod tests {
             assert!(make_face_from_wire(&mut topo, wire).is_err(), "{points:?}");
             assert_eq!(topo.faces().iter().count(), 0);
         }
+    }
+
+    #[test]
+    fn make_face_from_wire_does_not_invent_a_plane_from_rounded_line_midpoints() {
+        let mut topo = Topology::new();
+        let x = 2_f64.powi(53);
+        let points = [
+            Point3::new(x, 0.0, 0.0),
+            Point3::new(x + 2.0, 2.0, 0.0),
+            Point3::new(x + 4.0, 4.0, 0.0),
+        ];
+        let wire = make_polygon_wire(&mut topo, &points, TOL).unwrap();
+        assert!(make_face_from_wire(&mut topo, wire).is_err());
+        assert_eq!(topo.faces().iter().count(), 0);
     }
 
     #[test]

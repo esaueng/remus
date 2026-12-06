@@ -1400,11 +1400,14 @@ mod tests {
         let input = add_test_face(&mut topo);
         let band = add_test_face(&mut topo);
         let mystery = add_test_face(&mut topo);
+        let deleted_input = add_test_face(&mut topo);
         topo.set_face_attributes(input, named("base")).unwrap();
         topo.set_face_attributes(band, named("stale band")).unwrap();
         topo.set_face_attributes(mystery, named("stale mystery"))
             .unwrap();
 
+        topo.set_face_attributes(deleted_input, named("source face"))
+            .unwrap();
         let pending = topo.journal_begin("fillet");
         let mut draft = EvolutionDraft::construction();
         draft.push(
@@ -1419,6 +1422,7 @@ mod tests {
                 candidates: vec![EntityKey::face(input.index())],
             },
         );
+        draft.push(EntityKey::face(deleted_input.index()), EventDraft::Deleted);
         let op = topo.journal_record_evolution(pending, draft).unwrap();
 
         let report = topo.propagate_attributes_for_op(op, false).unwrap();
@@ -1426,6 +1430,10 @@ mod tests {
         assert_eq!(report.unresolved_outputs, 1);
         assert!(topo.attributes().face(band).is_none());
         assert!(topo.attributes().face(mystery).is_none());
+        assert_eq!(
+            topo.attributes().face(deleted_input),
+            Some(&named("source face"))
+        );
     }
 
     #[test]

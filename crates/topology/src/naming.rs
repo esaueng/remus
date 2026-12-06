@@ -771,10 +771,18 @@ impl EntitySignature {
         let edge_data = topo.edge(edge)?;
         let start = Self::capture_vertex_with_counts(topo, edge_data.start(), quantum, counts)?;
         let end = Self::capture_vertex_with_counts(topo, edge_data.end(), quantum, counts)?;
+        let include_ellipse_axes = matches!(
+            edge_data.curve(),
+            crate::edge::EdgeCurve::Ellipse(ellipse)
+                if ellipse.semi_major().to_bits() != ellipse.semi_minor().to_bits()
+        );
         Ok(Self {
             kind: EntityKind::Edge,
             type_tag: edge_data.curve().type_tag().to_owned(),
-            params: quantize_all(&edge_raw_params(edge_data.curve(), quantum), quantum),
+            params: quantize_all(
+                &edge_raw_params(edge_data.curve(), quantum, include_ellipse_axes),
+                quantum,
+            ),
             quantum_bits: quantum.to_bits(),
             adjacency: AdjacencySignature {
                 primary: counts.edge_face_uses(edge.index()),
@@ -953,7 +961,13 @@ fn face_raw_params(surface: &crate::face::FaceSurface, quantum: f64) -> Vec<f64>
 /// `Line` carries no parameters on purpose: a line edge's geometry is its
 /// endpoints, and the endpoint vertex signatures carry it. NURBS and the
 /// open conics are tag-plus-endpoints only.
-fn edge_raw_params(curve: &crate::edge::EdgeCurve, quantum: f64) -> Vec<f64> {
+const LEGACY_ELLIPSE_PARAM_COUNT: usize = 8;
+
+fn edge_raw_params(
+    curve: &crate::edge::EdgeCurve,
+    quantum: f64,
+    include_ellipse_axes: bool,
+) -> Vec<f64> {
     use crate::edge::EdgeCurve;
     match curve {
         EdgeCurve::Line
@@ -987,9 +1001,8 @@ fn edge_raw_params(curve: &crate::edge::EdgeCurve, quantum: f64) -> Vec<f64> {
                 e.semi_minor(),
             ];
             // The axes are unoriented lines: flipping either sign changes
-            // the parameterization without moving the ellipse. An ellipse
-            // with equal semiaxes has no preferred in-plane orientation.
-            if e.semi_major().to_bits() != e.semi_minor().to_bits() {
+            // the parameterization without moving the ellipse.
+            if include_ellipse_axes {
                 for axis in [e.u_axis(), e.v_axis()] {
                     params.extend(canonical_direction(axis, quantum).0);
                 }
@@ -1078,15 +1091,16 @@ fn resolve_signature(topo: &Topology, signature: &EntitySignature) -> Vec<Entity
                     primary: counts.edge_face_uses(id.index()),
                     secondary: 0,
                 };
-                let raw = edge_raw_params(edge.curve(), signature.quantum());
-                // Older ellipse references omit the axis. Keep their
-                // original candidate set, including ambiguous matches.
-                let raw = if signature.type_tag == "ellipse" && signature.params.len() == 8 {
-                    raw.get(..8).unwrap_or(&raw)
-                } else {
-                    &raw
-                };
-                if !signature.matches_raw(edge.curve().type_tag(), raw, adjacency) {
+                // The reference selects the arity. Older captures and
+                // exactly circular captures omit axes, while an oriented
+                // reference can match a same-frame candidate that has become
+                // circular within the radius quantum.
+                let raw = edge_raw_params(
+                    edge.curve(),
+                    signature.quantum(),
+                    signature.params.len() != LEGACY_ELLIPSE_PARAM_COUNT,
+                );
+                if !signature.matches_raw(edge.curve().type_tag(), &raw, adjacency) {
                     continue;
                 }
                 // Endpoint signatures are structural discriminators: both
@@ -2493,6 +2507,41 @@ mod tests {
         assert_eq!(
             EntitySignature::capture_edge(&topo, original, QUANTUM).unwrap(),
             signature
+        );
+    }
+
+    #[test]
+    fn ellipse_signature_can_match_a_same_frame_circle_within_the_quantum() {
+        use crate::edge::{Edge, EdgeCurve};
+        use crate::vertex::Vertex;
+        use remus_math::curves::Ellipse3D;
+        use remus_math::vec::{Point3, Vec3};
+
+        let ellipse = |minor| {
+            EdgeCurve::Ellipse(
+                Ellipse3D::new_with_ref(
+                    Point3::new(0.0, 0.0, 0.0),
+                    Vec3::new(0.0, 0.0, 1.0),
+                    1.0,
+                    minor,
+                    Vec3::new(1.0, 0.0, 0.0),
+                )
+                .unwrap(),
+            )
+        };
+        let mut topo = Topology::new();
+        let a = topo.add_vertex(Vertex::new(Point3::new(1.0, 0.0, 0.0), QUANTUM));
+        let b = topo.add_vertex(Vertex::new(Point3::new(-1.0, 0.0, 0.0), QUANTUM));
+        let edge = topo.add_edge(Edge::new(a, b, ellipse(1.0 - 1e-9)));
+        let signature = EntitySignature::capture_edge(&topo, edge, QUANTUM).unwrap();
+
+        topo.edge_mut(edge).unwrap().set_curve(ellipse(1.0));
+        assert_eq!(
+            resolve(&topo, &PersistentRef::signature(signature)),
+            Resolution::Bound {
+                entity: EntityKey::edge(edge.index()),
+                provenance: Provenance::Inferred
+            },
         );
     }
 

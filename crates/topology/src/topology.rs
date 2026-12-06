@@ -1321,7 +1321,10 @@ impl Topology {
                     report.unresolved_outputs += 1;
                     None
                 }
-                EntityEvent::Generated { .. } | EntityEvent::Deleted => None,
+                EntityEvent::Generated { .. } => None,
+                // A deletion subject is an input, which may still be live in
+                // its own solid. Attribute propagation only writes outputs.
+                EntityEvent::Deleted => continue,
             };
             if attributes.is_some() || face_attributes(*subject).is_some() {
                 writes.push((subject_key.index, attributes.cloned().unwrap_or_default()));
@@ -3992,6 +3995,15 @@ mod tests {
         let (_, source_a, _) = make_triangle_solid(&mut topo, 0.0);
         let (_, source_b, _) = make_triangle_solid(&mut topo, 10.0);
         let (_, merged, _) = make_triangle_solid(&mut topo, 20.0);
+
+        topo.set_face_attributes(
+            merged,
+            crate::attributes::EntityAttributes {
+                name: Some("stale merge name".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
 
         let pending = topo.journal_begin("unify_same_domain");
         let mut draft = EvolutionDraft::construction();
