@@ -88,6 +88,7 @@ fn sphere_support_is_refused_before_any_allocation() {
             },
             ends: None,
             midpoint: Point3::new(6.0, 0.0, height),
+            error: 0.0,
         }],
         sharp_vertices: Vec::new(),
         reblend_order: Vec::new(),

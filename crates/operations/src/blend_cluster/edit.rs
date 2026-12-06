@@ -1620,6 +1620,7 @@ fn group_fillet_as_is(
     if super::within_envelope(work, solid, first).is_err() {
         return Ok(None);
     }
+    let extent = super::part_extent(work, solid)?;
     // The one group the chain runs into.
     let mut recognizer = super::Recognizer::new(work, &adjacency);
     let mut cluster: Option<BlendCluster> = None;
@@ -1640,7 +1641,7 @@ fn group_fillet_as_is(
         let Ok(members) = recognizer.close(vec![face]) else {
             continue;
         };
-        let Ok(found) = super::assemble(&mut recognizer, face, &members) else {
+        let Ok(found) = super::assemble(&mut recognizer, face, &members, extent) else {
             continue;
         };
         if cluster.is_some() {
