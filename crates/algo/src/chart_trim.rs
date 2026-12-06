@@ -522,6 +522,12 @@ const MIDPOINT_TEST_LIMIT: f64 = 1_267_650_600_228_229_401_496_703_205_376.0;
 /// most about `2^-973`, far below the charged slack. Knots near `2^1023`
 /// leave a subnormal quotient that is multiplied back up by `2^1023`, and
 /// its rounding is no longer relative; such an edge is never tested.
+///
+/// The basis functions are non-negative, and so the weighted denominator is
+/// positive, only on a knot vector that never decreases. `NurbsCurve::new`
+/// accepts a decreasing one (where the certificate refuses), so such an
+/// edge is never tested either: a midpoint could fall where the denominator
+/// is zero.
 struct MidpointTest {
     /// The edge's degree.
     degree: usize,
@@ -530,8 +536,9 @@ struct MidpointTest {
 }
 
 impl MidpointTest {
-    /// The test for `curve`; `None` for a curve other than a NURBS, or one
-    /// whose net, knots or weights leave [`MIDPOINT_TEST_LIMIT`].
+    /// The test for `curve`; `None` for a curve other than a NURBS, one
+    /// whose net, knots or weights leave [`MIDPOINT_TEST_LIMIT`], or one
+    /// whose knots decrease.
     fn new(curve: &EdgeCurve) -> Option<Self> {
         let EdgeCurve::NurbsCurve(n) = curve else {
             return None;
@@ -542,7 +549,8 @@ impl MidpointTest {
             .all(|&w| (1.0 / MIDPOINT_TEST_LIMIT..=MIDPOINT_TEST_LIMIT).contains(&w))
             && n.knots()
                 .iter()
-                .all(|&k| (-MIDPOINT_TEST_LIMIT..=MIDPOINT_TEST_LIMIT).contains(&k));
+                .all(|&k| (-MIDPOINT_TEST_LIMIT..=MIDPOINT_TEST_LIMIT).contains(&k))
+            && n.knots().windows(2).all(|pair| pair[0] <= pair[1]);
         let mut scale = 1.0_f64;
         for p in n.control_points() {
             for x in [p.x(), p.y(), p.z()] {

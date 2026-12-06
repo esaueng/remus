@@ -422,27 +422,11 @@ fn the_memo_returns_what_recomputing_does() {
     assert!(crate::exclusion_memo::exclusion_memo_stats(&scope).is_none());
 }
 
-/// Review reproducer: knots at `2^1023` leave a subnormal quotient in the
-/// basis recurrence that is multiplied back up, so the evaluated midpoint of
-/// a chord the certificate accepts lies far off the curve. Such an edge is
-/// never tested: the outline is the verbatim one.
-#[test]
-fn knots_past_the_limit_take_the_certificate() {
+/// A quarter of a ruled patch on the fixture cylinder: the NURBS ruling `n`
+/// over `trim` at `x = 1, y = 0`, closed by arcs a quarter radian round and a
+/// straight back edge, so every join is exact.
+fn ruled_patch(n: NurbsCurve, trim: (f64, f64)) -> (Topology, FaceSurface, WireId) {
     let cyl = super::fixtures::cylinder();
-    let big = 2.0_f64.powi(1023);
-    let n = NurbsCurve::new(
-        2,
-        vec![0.0, 0.0, 0.0, big, big, big],
-        vec![
-            Point3::new(1.0, 0.0, 0.0),
-            Point3::new(1.0, 0.0, 1.0),
-            Point3::new(1.0, 0.0, 0.0),
-        ],
-        vec![1.0, 2.0_f64.powi(46), 1.0],
-    )
-    .unwrap();
-    assert!(MidpointTest::new(&EdgeCurve::NurbsCurve(n.clone())).is_none());
-    let trim = (16.0 * 2.0_f64.powi(972), 17.0 * 2.0_f64.powi(972));
     let (z0, z1) = (n.evaluate(trim.0).z(), n.evaluate(trim.1).z());
     let mut topo = Topology::new();
     let angle: f64 = 0.25;
@@ -483,7 +467,30 @@ fn knots_past_the_limit_take_the_certificate() {
         )
         .unwrap(),
     );
-    let surface = FaceSurface::Cylinder(cyl);
+    (topo, FaceSurface::Cylinder(cyl), wire)
+}
+
+/// Review reproducer: knots at `2^1023` leave a subnormal quotient in the
+/// basis recurrence that is multiplied back up, so the evaluated midpoint of
+/// a chord the certificate accepts lies far off the curve. Such an edge is
+/// never tested: the outline is the verbatim one.
+#[test]
+fn knots_past_the_limit_take_the_certificate() {
+    let big = 2.0_f64.powi(1023);
+    let n = NurbsCurve::new(
+        2,
+        vec![0.0, 0.0, 0.0, big, big, big],
+        vec![
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 1.0),
+            Point3::new(1.0, 0.0, 0.0),
+        ],
+        vec![1.0, 2.0_f64.powi(46), 1.0],
+    )
+    .unwrap();
+    assert!(MidpointTest::new(&EdgeCurve::NurbsCurve(n.clone())).is_none());
+    let trim = (16.0 * 2.0_f64.powi(972), 17.0 * 2.0_f64.powi(972));
+    let (topo, surface, wire) = ruled_patch(n, trim);
     for error in [1e-2, 1e-3, 1e-4] {
         let mut nodes = 0;
         let old = legacy_exclusion_loop(&topo, &surface, wire, error, &mut nodes);
@@ -495,5 +502,31 @@ fn knots_past_the_limit_take_the_certificate() {
                 "the verbatim refinement reads the reproducer"
             );
         }
+    }
+}
+
+/// Review reproducer: `NurbsCurve::new` accepts knots that decrease, where
+/// the basis functions go negative and the weighted denominator vanishes at
+/// the midpoint of `(0, x)`. The certificate refuses the edge, and so the
+/// outline is declined, as the verbatim refinement declines it.
+#[test]
+fn decreasing_knots_take_the_certificate() {
+    let x = f64::EPSILON;
+    let n = NurbsCurve::new(
+        2,
+        vec![0.0, 0.0, 0.0, x, -x / 2.0, 1.0, 1.0, 1.0],
+        (0..5)
+            .map(|z| Point3::new(1.0, 0.0, f64::from(z)))
+            .collect(),
+        vec![1.0, 1.0, 3.0, 1.0, 1.0],
+    )
+    .unwrap();
+    assert!(MidpointTest::new(&EdgeCurve::NurbsCurve(n.clone())).is_none());
+    let (topo, surface, wire) = ruled_patch(n, (0.0, x));
+    for error in [1e-2, 1e-3, 1e-4] {
+        let mut nodes = 0;
+        let old = legacy_exclusion_loop(&topo, &surface, wire, error, &mut nodes);
+        let new = refined_loop(&topo, &surface, wire, error);
+        assert_same(new.as_ref(), old.as_ref(), &format!("error={error:e}"));
     }
 }
