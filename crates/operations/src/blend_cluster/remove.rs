@@ -68,8 +68,8 @@ use crate::OperationsError;
 use crate::copy::{CopiedSolidEntities, copy_solid_between_with_entity_map};
 use crate::evolution::EvolutionMap;
 
-/// Distance (relative to `max(1, |p|)`) within which a point lies on a
-/// closed-form carrier.
+/// Distance, relative to the part's size ([`super::part_extent`]), within
+/// which a point lies on a closed-form carrier.
 const ON_CARRIER: f64 = 1e-7;
 /// Smallest `|cos|` between a contact edge and its sharp edge accepted as an
 /// orientation decision.
@@ -309,14 +309,13 @@ fn rebuild_failed(reason: impl Into<String>) -> OperationsError {
     .into()
 }
 
-fn tolerance_at(point: Point3) -> f64 {
-    ON_CARRIER
-        * point
-            .x()
-            .abs()
-            .max(point.y().abs())
-            .max(point.z().abs())
-            .max(1.0)
+/// Distance within which `point` lies on a closed-form carrier of a part of
+/// size `extent`: [`ON_CARRIER`] of that size, plus the rounding of the
+/// two points compared being stored where they lie. Set by the part's
+/// features, never by where the part lies (#2164): `1e-7 · |p|` read two
+/// points 0.1 apart as one a million units out.
+fn tolerance_at(point: Point3, extent: f64) -> f64 {
+    ON_CARRIER * extent + 2.0 * super::sharp::placement_rounding(point)
 }
 
 // ---------------------------------------------------------------------------
@@ -498,6 +497,9 @@ struct Rebuild<'a> {
     edge_faces: BTreeMap<EdgeId, Vec<FaceId>>,
     /// Work vertex -> work faces through it.
     vertex_faces: BTreeMap<VertexId, BTreeSet<FaceId>>,
+    /// The part's size ([`super::part_extent`]), which sets the distance
+    /// within which a point lies on a carrier ([`tolerance_at`]).
+    extent: f64,
 }
 
 impl<'a> Rebuild<'a> {
@@ -553,6 +555,7 @@ impl<'a> Rebuild<'a> {
             removed_face,
             edge_faces,
             vertex_faces,
+            extent: super::part_extent(work, copied.solid)?,
         })
     }
 
@@ -614,10 +617,9 @@ impl<'a> Rebuild<'a> {
                 Image::Sharp(index) => need_vertex(index, work),
                 Image::OnClosed { edge, point } => {
                     let points = closed_points.entry(edge).or_default();
-                    if let Some((_, existing)) = points
-                        .iter()
-                        .find(|(other, _)| (*other - point).length() <= tolerance_at(point))
-                    {
+                    if let Some((_, existing)) = points.iter().find(|(other, _)| {
+                        (*other - point).length() <= tolerance_at(point, self.extent)
+                    }) {
                         *existing
                     } else {
                         let created = work.add_vertex(Vertex::new(point, tol));
@@ -628,7 +630,7 @@ impl<'a> Rebuild<'a> {
             };
             vertex_image.insert(vertex, target);
         }
-        let collapsed = collapse_retained_edges(work, &kept, &mut vertex_image)?;
+        let collapsed = collapse_retained_edges(work, &kept, &mut vertex_image, self.extent)?;
 
         // Sharp edges of the removed bands.
         let mut sharp_edges: Vec<Vec<EdgeId>> = vec![Vec::new(); self.cluster.sharp_edges.len()];
@@ -690,7 +692,12 @@ impl<'a> Rebuild<'a> {
                         // No retained edge lands on the circle: one closed edge
                         // whose vertex sits above the band's first contact
                         // vertex.
-                        let anchor = self.closed_anchor(work, member, &circle)?;
+                        let anchor = self.closed_anchor(
+                            work,
+                            member,
+                            &circle,
+                            self.cluster.sharp_edges[index].error,
+                        )?;
                         points.push((anchor, work.add_vertex(Vertex::new(anchor, tol))));
                     }
                     closed_pieces(work, &circle, points, self.arcs)?
@@ -714,7 +721,7 @@ impl<'a> Rebuild<'a> {
             }
             let new_start = vertex_image.get(&start).copied().unwrap_or(start);
             let new_end = vertex_image.get(&end).copied().unwrap_or(end);
-            let replacement = recut(work, edge, &data, new_start, new_end)?;
+            let replacement = recut(work, edge, &data, (new_start, new_end), self.extent)?;
             edge_image.insert(edge, work.add_edge(replacement));
         }
 
@@ -790,7 +797,7 @@ impl<'a> Rebuild<'a> {
         }
         let on_carriers = |candidate: Point3| -> Result<bool, OperationsError> {
             for &edge in &carriers {
-                if carrier_distance(work, edge, candidate)? > tolerance_at(candidate) {
+                if carrier_distance(work, edge, candidate)? > tolerance_at(candidate, self.extent) {
                     return Ok(false);
                 }
             }
@@ -849,17 +856,19 @@ impl<'a> Rebuild<'a> {
             }
             let planar = radial(point - center, axis);
             let length = planar.length();
-            if length <= tolerance_at(center) {
+            if length <= tolerance_at(center, self.extent) {
                 continue;
             }
             // The foot on the recorded circle, through the conditioning
-            // gate (`radius / length` amplifies the rounding of `planar`).
+            // gate (`radius / length` amplifies the rounding of `planar`),
+            // read in the circle's own frame and carrying the bound the
+            // circle was recorded within (#2167).
             let Ok(image) = (Section::Circle {
                 center,
                 axis,
                 radius,
             })
-            .projected(point, 0.0) else {
+            .projected_in_place(point, sharp.error) else {
                 continue;
             };
             // An open arc takes the point only strictly between its ends: a
@@ -910,6 +919,7 @@ impl<'a> Rebuild<'a> {
         work: &Topology,
         member: usize,
         circle: &Circle3D,
+        error: f64,
     ) -> Result<Point3, OperationsError> {
         let mut best: Option<VertexId> = None;
         for &face in &self.cluster.members[member].faces {
@@ -930,7 +940,7 @@ impl<'a> Rebuild<'a> {
         let point = work.vertex(vertex)?.point();
         let planar = radial(point - circle.center(), circle.normal());
         let length = planar.length();
-        if length <= tolerance_at(circle.center()) {
+        if length <= tolerance_at(circle.center(), self.extent) {
             return Err(ambiguous("a removed rim's contact lies on its axis"));
         }
         Section::Circle {
@@ -938,7 +948,7 @@ impl<'a> Rebuild<'a> {
             axis: circle.normal(),
             radius: circle.radius(),
         }
-        .projected(point, 0.0)
+        .projected_in_place(point, error)
         .map_err(ambiguous)
     }
 
@@ -1275,6 +1285,7 @@ fn collapse_retained_edges(
     work: &Topology,
     kept: &[EdgeId],
     vertex_image: &mut BTreeMap<VertexId, VertexId>,
+    extent: f64,
 ) -> Result<BTreeSet<EdgeId>, OperationsError> {
     let mut collapsed = BTreeSet::new();
     loop {
@@ -1298,7 +1309,7 @@ fn collapse_retained_edges(
                     };
                     let target = work.vertex(image)?.point();
                     let standing = work.vertex(still)?.point();
-                    if (target - standing).length() > tolerance_at(target) {
+                    if (target - standing).length() > tolerance_at(target, extent) {
                         continue;
                     }
                     vertex_image.insert(still, image);
@@ -1346,15 +1357,15 @@ fn recut(
     work: &Topology,
     edge: EdgeId,
     data: &Edge,
-    start: VertexId,
-    end: VertexId,
+    (start, end): (VertexId, VertexId),
+    extent: f64,
 ) -> Result<Edge, OperationsError> {
     let old_a = work.vertex(data.start())?.point();
     let old_b = work.vertex(data.end())?.point();
     let new_a = work.vertex(start)?.point();
     let new_b = work.vertex(end)?.point();
     for point in [new_a, new_b] {
-        if carrier_distance(work, edge, point)? > tolerance_at(point) {
+        if carrier_distance(work, edge, point)? > tolerance_at(point, extent) {
             return Err(ambiguous(format!(
                 "retained edge {} cannot reach its sharp image {point:?}",
                 edge.index()
@@ -1370,7 +1381,7 @@ fn recut(
     match data.curve() {
         EdgeCurve::Line => {
             if (new_b - new_a).dot(old_b - old_a) <= 0.0
-                || (new_b - new_a).length() <= tolerance_at(new_a)
+                || (new_b - new_a).length() <= tolerance_at(new_a, extent)
             {
                 return Err(ambiguous(format!(
                     "retained edge {} would reverse or vanish",

@@ -22,20 +22,33 @@ const PARALLEL: f64 = 1e-12;
 /// The placement envelope: the largest coordinate, offset or radius a
 /// blend group's sharp geometry is read from.
 ///
-/// Every closed-form distance here is rounded by at most
-/// [`super::CHAMFER_ROUNDING`] units of `f64::EPSILON` of the largest
-/// number it cancels. Inside the envelope that rounding is at most a
-/// sixteenth of the linear tolerance:
+/// Sections, meets and projections are computed in a local frame at the
+/// band they restore ([`Carrier::local`]), so their own arithmetic rounds
+/// at the scale of the features, never at the scale of where the part
+/// lies. What placement still costs is the rounding of the coordinates
+/// themselves: a result moved back into place is rounded once, which is
+/// [`placement_rounding`], at most `ε·M` for coordinates of magnitude `M`.
+/// The envelope is where that one rounding still fits the rounding
+/// [`budget`], a sixteenth of the linear tolerance:
 ///
-/// `M · 64 · ε ≤ tol / 16`, so `M = tol / (16 · 64 · ε)` ≈ 4.4e5 for
-/// `tol = 1e-7`.
+/// `ε · M ≤ tol / 16`, so `M = tol / (16 · ε)` ≈ 2.8e7 for `tol = 1e-7`.
 ///
-/// Past it, each finer certificate (error-free shifts, normalisation terms,
-/// join allowances) was found to leak at some extreme placement or
-/// encoding. So anything outside is refused before any arithmetic, rather
-/// than certified.
+/// Past it a coordinate cannot be stored to that fraction of the tolerance,
+/// and anything outside is refused (typed) before any arithmetic. Inside
+/// it every construction is still gated on its own bound ([`condition`]),
+/// placement rounding included, so a group nearer the edge can still be
+/// refused where a construction amplifies it.
 pub(super) fn envelope() -> f64 {
-    remus_math::tolerance::Tolerance::new().linear / (16.0 * super::CHAMFER_ROUNDING * f64::EPSILON)
+    budget() / f64::EPSILON
+}
+
+/// Bound on the rounding of storing a point in place, or moving a local
+/// result back into place, at `point`: one rounding of each coordinate,
+/// half a unit in the last place of each, `√3/2` of the largest one's in
+/// length, which is at most `ε` times that coordinate (taken as at least a
+/// unit).
+pub(super) fn placement_rounding(point: Point3) -> f64 {
+    f64::EPSILON * largest(point).max(1.0)
 }
 
 /// Whether `value` is finite and within the [`envelope`].
@@ -196,19 +209,19 @@ pub(super) fn curve_outside(curve: &EdgeCurve) -> Option<&'static str> {
 /// Elementary carrier of a support face, orientation ignored.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Carrier {
-    /// Points with `normal · p = d`, `normal` unit. `rounded` when the
-    /// stored normal was not unit: normalising rounded the normal and the
-    /// offset (each by about `f64::EPSILON` relative), which misplaces a
-    /// point by that much of its own coordinates and of the offset. `scale`
-    /// is then the largest of those numbers (the stored offset, then each
-    /// local frame's anchor coordinates, whether or not the offset is zero),
-    /// so [`Carrier::magnitude`] carries that rounding; zero when the stored
-    /// plane was already unit (read exactly).
+    /// Points with `normal · p = d`, `normal` unit: the plane stored as
+    /// `stored · p = stored_d`, normalised. Normalising rounds the normal
+    /// and the offset (each by about `f64::EPSILON` relative), which
+    /// misplaces a point by that much of its own coordinates and of the
+    /// offset. [`Carrier::local`] therefore reduces the *stored* offset to
+    /// the local frame first and normalises after, so in a local frame the
+    /// normalisation rounds at the scale of the local offset and the local
+    /// points, which [`Carrier::magnitude`] and the callers' scales carry.
     Plane {
         normal: Vec3,
         d: f64,
-        rounded: bool,
-        scale: f64,
+        stored: Vec3,
+        stored_d: f64,
     },
     /// Points at `radius` from the line through `origin` along unit `axis`.
     Cylinder {
@@ -231,21 +244,11 @@ impl Carrier {
         match surface {
             FaceSurface::Plane { normal, d } => {
                 let length = normal.length();
-                // An already unit normal is used as stored: dividing by a
-                // length of exactly 1 changes nothing. Any other length
-                // rounds the normal and the offset (each by about
-                // `f64::EPSILON` relative), which moves the plane by that
-                // much of the offset's size.
-                (length > 0.0).then(|| {
-                    #[allow(clippy::float_cmp)]
-                    let exact = length == 1.0;
-                    let d = d / length;
-                    Self::Plane {
-                        normal: *normal * (1.0 / length),
-                        d,
-                        rounded: !exact,
-                        scale: if exact { 0.0 } else { d.abs() },
-                    }
+                (length > 0.0).then(|| Self::Plane {
+                    normal: *normal * (1.0 / length),
+                    d: d / length,
+                    stored: *normal,
+                    stored_d: *d,
                 })
             }
             FaceSurface::Cylinder(cylinder) => Some(Self::Cylinder {
@@ -272,7 +275,7 @@ impl Carrier {
     pub(super) fn magnitude(self) -> f64 {
         let largest = |point: Point3| point.x().abs().max(point.y().abs()).max(point.z().abs());
         match self {
-            Self::Plane { d, scale, .. } => d.abs().max(scale),
+            Self::Plane { d, .. } => d.abs(),
             Self::Cylinder { origin, radius, .. } => largest(origin).max(radius),
             Self::Sphere { center, radius } => largest(center).max(radius),
         }
@@ -284,39 +287,36 @@ impl Carrier {
     /// `anchor`, never at the scale of where the carrier happens to be
     /// stored. A cylinder's origin is first slid along its own axis to the
     /// foot of `anchor` (any parameter names a point of the axis; only the
-    /// slid point is computed exactly), a plane's offset is reduced by
-    /// `normal · anchor` in double-double arithmetic, and a sphere's centre
-    /// is subtracted (one subtraction rounds relative to its result). A
-    /// normalised plane's rounding is carried along: its offset was rounded
-    /// at its stored size and its normal by about `f64::EPSILON`, which the
-    /// reduction multiplies by the anchor's coordinates.
+    /// slid point is computed exactly), a plane's *stored* offset is reduced
+    /// by `stored · anchor` in double-double arithmetic and only then
+    /// normalised (so the normalisation rounds at the local offset's size,
+    /// not the stored one's), and a sphere's centre is subtracted (one
+    /// subtraction rounds relative to its result).
     pub(super) fn local(self, anchor: Point3) -> Self {
         match self {
             Self::Plane {
                 normal,
-                d,
-                rounded,
-                scale,
+                stored,
+                stored_d,
+                ..
             } => {
-                let (mut sum, mut error) = (d, 0.0);
+                let (mut sum, mut error) = (stored_d, 0.0);
                 for (n, a) in [
-                    (normal.x(), anchor.x()),
-                    (normal.y(), anchor.y()),
-                    (normal.z(), anchor.z()),
+                    (stored.x(), anchor.x()),
+                    (stored.y(), anchor.y()),
+                    (stored.z(), anchor.z()),
                 ] {
                     let (product, low) = two_product(n, a);
                     let (next, carry) = two_sum(sum, -product);
                     sum = next;
                     error += carry - low;
                 }
-                let reach = anchor.x().abs().max(anchor.y().abs()).max(anchor.z().abs());
+                let reduced = sum + error;
                 Self::Plane {
                     normal,
-                    d: sum + error,
-                    rounded,
-                    // The rounded normal misplaces the anchor by its own
-                    // coordinates' rounding, even through a zero offset.
-                    scale: if rounded { scale + reach } else { 0.0 },
+                    d: reduced / stored.length(),
+                    stored,
+                    stored_d: reduced,
                 }
             }
             Self::Cylinder {
@@ -523,6 +523,24 @@ impl Section {
             .ok_or_else(|| "the point lies on the sharp circle's axis".into())
     }
 
+    /// [`Section::projected`] of a section stored in place (far from the
+    /// origin): read in the frame at the section's own point or centre, so
+    /// the projection's arithmetic rounds at the scale of the section and
+    /// the point's offset from it, and the result is moved back once.
+    /// `carried` is the stored section's bound, its placement rounding
+    /// included.
+    pub(super) fn projected_in_place(self, point: Point3, carried: f64) -> Result<Point3, String> {
+        let base = match self {
+            Self::Line { point, .. } => point,
+            Self::Circle { center, .. } => center,
+        };
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let image = self
+            .moved(origin - base)
+            .projected(origin + (point - base), carried)?;
+        Ok(base + (image - origin))
+    }
+
     /// Closest point of the section to `point`, ungated: callers outside
     /// this module use [`Section::projected`].
     fn project(self, point: Point3) -> Option<Point3> {
@@ -698,20 +716,35 @@ pub(super) fn section(
     placed(first, second, reference).map(|placed| placed.section)
 }
 
-/// The points where `section` (within `carried` of exact) meets a third
-/// carrier, through [`condition`] with the meeting's own factor at the
-/// scale of the section and the carrier. This is the only way a sharp
-/// vertex is computed.
+/// The points where `section` meets a third carrier, through [`condition`]
+/// with the meeting's own factor. `carried` is the section's own
+/// [`Conditioned`] bound: its `error` places it at its base point (a
+/// line's point, a circle's centre), and its `factor` bounds how much its
+/// direction or axis is tilted, relative to the rounding, so a meeting at
+/// distance `reach` from the base carries `factor · rounding(reach)` more
+/// (the travel of a line through a plane, measured from the line's point).
+/// The meeting's arithmetic rounds at the scale of the section, the
+/// carrier and that reach. This is the only way a sharp vertex is
+/// computed.
 pub(super) fn meet_placed(
     section: Section,
-    carried: f64,
+    carried: Conditioned,
     carrier: Carrier,
 ) -> Result<(Vec<Point3>, Conditioned), String> {
     let (points, factor) = meeting(section, carrier)?;
-    let scale = section.scale().max(carrier.magnitude());
+    let base = match section {
+        Section::Line { point, .. } => point,
+        Section::Circle { center, .. } => center,
+    };
+    let reach = points
+        .iter()
+        .map(|point| (*point - base).length())
+        .fold(0.0, f64::max);
+    let scale = section.scale().max(carrier.magnitude()).max(reach);
     let what = format!("the meeting of the sharp edge with a {}", carrier.name());
-    // The third carrier's own stored numbers round at its magnitude too.
-    let carried = carried + rounding(carrier.magnitude());
+    // The section's tilt over the reach, and the third carrier's own stored
+    // numbers (rounded at its magnitude), come in with the section's error.
+    let carried = carried.error + carried.factor * rounding(reach) + rounding(carrier.magnitude());
     let bound = condition(&what, factor, carried, scale)?;
     Ok((points, bound))
 }
@@ -719,8 +752,16 @@ pub(super) fn meet_placed(
 /// [`meet_placed`] of an exact section.
 #[cfg(test)]
 pub(super) fn meet(section: Section, carrier: Carrier) -> Result<Vec<Point3>, String> {
-    meet_placed(section, 0.0, carrier).map(|(points, _)| points)
+    meet_placed(section, EXACT_SECTION, carrier).map(|(points, _)| points)
 }
+
+/// The bound of an exact (stored, not computed) section: no error, no
+/// tilt beyond its own rounding.
+#[cfg(test)]
+pub(super) const EXACT_SECTION: Conditioned = Conditioned {
+    factor: 1.0,
+    error: 0.0,
+};
 
 /// The section of two carriers with the [`Branch`] `reference` names.
 fn ranked(first: Carrier, second: Carrier, reference: Point3) -> Result<(Section, Branch), String> {
@@ -1109,12 +1150,18 @@ fn meeting(section: Section, carrier: Carrier) -> Result<(Vec<Point3>, Option<f6
                 radius,
             },
         ) => {
-            let offset = radial(point - origin, axis);
             let across = radial(direction, axis);
             let sine = across.length();
-            let factor = (sine > 0.0)
-                .then(|| quadric(offset, across * (1.0 / sine), radius, sine))
-                .flatten();
+            if sine <= 0.0 {
+                return Ok((Vec::new(), None));
+            }
+            // Solved from the line's point nearest the axis, so the
+            // quadratic's constant term cancels numbers of the radius's
+            // size, not of the line point's distance from the axis.
+            let point =
+                point + direction * (-radial(point - origin, axis).dot(across) / (sine * sine));
+            let offset = radial(point - origin, axis);
+            let factor = quadric(offset, across * (1.0 / sine), radius, sine);
             Ok((
                 line_quadric(offset, across, radius)
                     .into_iter()
@@ -1123,13 +1170,17 @@ fn meeting(section: Section, carrier: Carrier) -> Result<(Vec<Point3>, Option<f6
                 factor,
             ))
         }
-        (Section::Line { point, direction }, Carrier::Sphere { center, radius }) => Ok((
-            line_quadric(point - center, direction, radius)
-                .into_iter()
-                .map(|travel| point + direction * travel)
-                .collect(),
-            quadric(point - center, direction, radius, 1.0),
-        )),
+        (Section::Line { point, direction }, Carrier::Sphere { center, radius }) => {
+            // Solved from the line's point nearest the centre.
+            let point = point + direction * (center - point).dot(direction);
+            Ok((
+                line_quadric(point - center, direction, radius)
+                    .into_iter()
+                    .map(|travel| point + direction * travel)
+                    .collect(),
+                quadric(point - center, direction, radius, 1.0),
+            ))
+        }
         (
             Section::Circle {
                 center,
@@ -1147,6 +1198,9 @@ fn meeting(section: Section, carrier: Carrier) -> Result<(Vec<Point3>, Option<f6
             let point =
                 at((normal.cross(direction) * own + direction.cross(axis) * d) * (1.0 / square));
             let direction = direction * (1.0 / square.sqrt());
+            // Solved from the meeting line's point nearest the circle's
+            // centre, not the frame's origin (#2167).
+            let point = point + direction * (center - point).dot(direction);
             let factor = quadric(point - center, direction, radius, 1.0).map(|f| f / square);
             Ok((
                 line_quadric(point - center, direction, radius)
@@ -1248,6 +1302,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::*;
+    use remus_math::compact_sort::CompactSort;
 
     const LOCAL: Point3 = Point3::new(0.0, 0.0, 0.0);
 
@@ -1301,8 +1356,8 @@ mod tests {
         let local = Carrier::Plane {
             normal,
             d,
-            rounded: false,
-            scale: 0.0,
+            stored: normal,
+            stored_d: d,
         }
         .local(point);
         assert!(local.distance(LOCAL) <= 1e-3, "{}", local.distance(LOCAL));
@@ -1417,15 +1472,15 @@ mod tests {
         assert!((1.0..=4.0).contains(&factor), "{factor}");
     }
 
-    /// Re-check 3 of #2159: a plane stored with a non-unit normal is
-    /// normalised with a rounding of its offset's size, which the carrier
-    /// keeps in its magnitude in every local frame. Re-check 5 put the
-    /// placement envelope in front: `(0, 0, 1.9)·p = −1.9·2⁴⁰` (the encoding
-    /// that hid an unequal bevel) is not read at all. Inside the envelope
-    /// (`2¹⁷` out) the normalisation's rounding is within the setback
-    /// tolerance it certifies, and stored unit the plane is read exactly.
+    /// Re-check 3 of #2159 (#2165): a plane stored with a non-unit normal
+    /// is normalised with a rounding of its offset's size. Read in a local
+    /// frame, its *stored* offset is reduced first and normalised after, so
+    /// that rounding is of the local offset's size: `(0, 0, 1.9)·p = 1.9·z`
+    /// read at a point on it passes through the local origin to the
+    /// rounding of storing that point, from `2¹⁷` out to the envelope's
+    /// edge, as the unit plane does. Past the envelope (`2⁴⁰`) it is not read at all.
     #[test]
-    fn a_normalised_plane_keeps_its_rounding() {
+    fn a_normalised_plane_is_read_exactly_in_a_local_frame() {
         let far = -(2f64.powi(40));
         assert!(
             Carrier::of(&FaceSurface::Plane {
@@ -1434,36 +1489,45 @@ mod tests {
             })
             .is_none()
         );
+        for near in [-(2f64.powi(17)), -(2f64.powi(22)), -2.5e7] {
+            let stored = FaceSurface::Plane {
+                normal: Vec3::new(0.0, 0.0, 1.9),
+                d: 1.9 * near,
+            };
+            // `1.9 · near` rounds: the stored plane lies at `d / 1.9`,
+            // which the point sits on to the rounding of `near`.
+            let exact = 1.9 * near / 1.9;
+            let point = Point3::new(70.0, 50.0, exact);
+            // The point itself is the plane's offset rounded once, at most
+            // its placement rounding off the plane.
+            let within = placement_rounding(point);
+            let local = Carrier::of(&stored).unwrap().local(point);
+            assert!(local.magnitude() <= within, "{near}: {}", local.magnitude());
+            let miss = local.distance(LOCAL);
+            assert!(miss <= within, "{near}: {miss}");
+            let tolerance = super::super::setback_tolerance(3.0, LOCAL, local.magnitude()).unwrap();
+            assert!(miss <= tolerance, "{miss} > {tolerance}");
+        }
         let near = -(2f64.powi(17));
-        let stored = FaceSurface::Plane {
-            normal: Vec3::new(0.0, 0.0, 1.9),
-            d: 1.9 * near,
-        };
-        let point = Point3::new(70.0, 50.0, near);
-        let local = Carrier::of(&stored).unwrap().local(point);
-        assert!(local.magnitude() >= 2f64.powi(17), "{}", local.magnitude());
-        let miss = local.distance(LOCAL);
-        let tolerance = super::super::setback_tolerance(3.0, LOCAL, local.magnitude()).unwrap();
-        assert!(miss <= tolerance, "{miss} > {tolerance}");
         let unit = FaceSurface::Plane {
             normal: Vec3::new(0.0, 0.0, 1.0),
             d: near,
         };
-        let local = Carrier::of(&unit).unwrap().local(point);
+        let local = Carrier::of(&unit)
+            .unwrap()
+            .local(Point3::new(70.0, 50.0, near));
         assert!(local.magnitude() <= 0.0, "{}", local.magnitude());
-        assert!(super::super::setback_tolerance(3.0, LOCAL, local.magnitude()).is_some());
     }
 
     /// Re-check 4 of #2159: a plane through the origin stored with a
-    /// non-unit normal misplaces a far point by its own coordinates'
-    /// rounding even though its offset is zero, so each local frame adds
-    /// the anchor's coordinates to the plane's rounding. `(1, 3, 0)·p = 0`
-    /// at `(3·2⁴⁰, −2⁴⁰, 0)` was the reviewer's case; re-check 5's envelope
-    /// refuses that normal's length (√10) outright. `(0.5, 1.5, 0)·p = 0`
-    /// at `(3·2¹⁷, −2¹⁷, 0)` is inside: the miss is within the tolerance
-    /// certified against it.
+    /// non-unit normal, read at a far point on it. `(1, 3, 0)·p = 0` (the
+    /// reviewer's encoding, a normal of length √10) is outside the
+    /// envelope's normal lengths; `(0.5, 1.5, 0)·p = 0` read at
+    /// `(3·k, −k, 0)` passes through the local origin exactly at every
+    /// `k` inside the envelope, since the stored offset is reduced before
+    /// the normal is normalised.
     #[test]
-    fn a_normalised_plane_through_the_origin_keeps_its_rounding() {
+    fn a_normalised_plane_through_the_origin_is_read_exactly() {
         assert!(
             Carrier::of(&FaceSurface::Plane {
                 normal: Vec3::new(1.0, 3.0, 0.0),
@@ -1475,30 +1539,30 @@ mod tests {
             normal: Vec3::new(0.5, 1.5, 0.0),
             d: 0.0,
         };
-        let near = 2f64.powi(17);
-        let anchor = Point3::new(3.0 * near, -near, 0.0);
-        let local = Carrier::of(&stored).unwrap().local(anchor);
-        let miss = local.distance(LOCAL);
-        assert!(local.magnitude() >= near, "{}", local.magnitude());
-        let tolerance = super::super::setback_tolerance(3.0, LOCAL, local.magnitude()).unwrap();
-        assert!(
-            miss <= tolerance,
-            "a setback certified against a plane {miss} off"
-        );
+        for near in [2f64.powi(17), 2f64.powi(22)] {
+            let anchor = Point3::new(3.0 * near, -near, 0.0);
+            let local = Carrier::of(&stored).unwrap().local(anchor);
+            let miss = local.distance(LOCAL);
+            assert!(miss <= 1e-12, "{near}: {miss}");
+            assert!(local.magnitude() <= 1e-12, "{near}: {}", local.magnitude());
+        }
     }
 
-    /// The envelope's bound: its rounding is a sixteenth of the linear
-    /// tolerance, and at its edge a setback is still certified.
+    /// The envelope's bound: one rounding of its largest coordinate (half a
+    /// unit in the last place of each, at most `ε` of it in length) fits
+    /// in the rounding budget, a sixteenth of the linear tolerance.
     #[test]
     fn the_envelope_keeps_rounding_below_the_tolerance() {
         let tolerance = remus_math::tolerance::Tolerance::new().linear;
-        let rounding = super::super::CHAMFER_ROUNDING * f64::EPSILON * envelope();
-        assert!(rounding <= tolerance / 16.0 * (1.0 + 1e-12), "{rounding}");
-        assert!((4.0e5..5.0e5).contains(&envelope()), "{}", envelope());
         let edge = Point3::new(envelope(), -envelope(), envelope());
+        assert!(placement_rounding(edge) <= tolerance / 16.0 * (1.0 + 1e-12));
+        assert!((2.5e7..3.0e7).contains(&envelope()), "{}", envelope());
         assert!(point_within(edge));
         assert!(!point_within(Point3::new(envelope().next_up(), 0.0, 0.0)));
-        assert!(super::super::setback_tolerance(1e-3, edge, envelope()).is_some());
+        // A unit in the last place of the envelope's coordinates, and so
+        // the rounding of any point stored inside it, is within the bound.
+        let ulp = envelope().next_up() - envelope();
+        assert!(3f64.sqrt() / 2.0 * ulp <= placement_rounding(edge));
     }
 
     /// Re-check 5 of #2159, finding 3: a plane normal `(0, 1.25·2⁻⁵³⁷, 0)`
@@ -1654,12 +1718,182 @@ mod tests {
     /// envelope's edge passes, and twice that rounding does not.
     #[test]
     fn the_gate_refuses_amplified_rounding() {
-        let edge = envelope();
+        // The scale at which a factor-one construction uses the budget.
+        let edge = budget() / rounding(1.0);
         assert!(condition("a section", Some(1.0), 0.0, edge).is_ok());
         assert!(condition("a section", Some(2.0), 0.0, edge).is_err());
         assert!(condition("a section", None, 0.0, 1.0).is_err());
         assert!(condition("a section", Some(f64::INFINITY), 0.0, 1.0).is_err());
         let carried = condition("a meet", Some(3.0), 1e-12, 10.0).unwrap();
         assert!(carried.error >= 3.0 * 1e-12, "{}", carried.error);
+    }
+
+    /// The world-frame meeting of a circle `center` + `radius` in `z = 0`
+    /// (the section of `support` with the floor) with the plane `y = 0`:
+    /// the two points, sorted along `x`.
+    fn crossings_of(support: Carrier, center: Point3) -> Vec<Point3> {
+        let floor = Carrier::of(&FaceSurface::Plane {
+            normal: Vec3::new(0.0, 0.0, 1.0),
+            d: 0.0,
+        })
+        .unwrap();
+        let wall = Carrier::of(&FaceSurface::Plane {
+            normal: Vec3::new(0.0, 1.0, 0.0),
+            d: 0.0,
+        })
+        .unwrap();
+        let circle = section(support, floor, center + Vec3::new(0.0, 1e-3, 0.0)).unwrap();
+        let mut points = meet(circle, wall).unwrap();
+        points.compact_sort_by(|a, b| a.x().total_cmp(&b.x()));
+        points
+    }
+
+    /// #2167, re-check 7 finding 1: an R0.01 cylinder about a vertical axis
+    /// through `(200000.123456, 0, 0)`, cut by `z = 0` and met with `y = 0`.
+    /// The meeting line was solved from its point nearest the world origin,
+    /// so `|offset|² − r²` cancelled `4e10` against `1e-4`: the roots landed
+    /// `2.03e-4` off. Solved from the line's point nearest the circle's
+    /// centre, the roots are the centre `± r` to the rounding of the
+    /// centre's coordinates.
+    #[test]
+    fn a_far_small_circle_meets_a_plane_at_its_own_scale() {
+        let center = Point3::new(200_000.123_456, 0.0, 0.0);
+        let cylinder = Carrier::of(&FaceSurface::Cylinder(
+            remus_math::surfaces::CylindricalSurface::new(center, Vec3::new(0.0, 0.0, 1.0), 0.01)
+                .unwrap(),
+        ))
+        .unwrap();
+        let points = crossings_of(cylinder, center);
+        assert_eq!(points.len(), 2, "{points:?}");
+        for (point, side) in points.iter().zip([-1.0, 1.0]) {
+            let exact = Point3::new(center.x() + side * 0.01, 0.0, 0.0);
+            assert!(
+                (*point - exact).length() <= 4.0 * placement_rounding(center),
+                "{point:?} vs {exact:?}"
+            );
+        }
+    }
+
+    /// #2167, re-check 7 finding 1: an R0.001 sphere at the same centre,
+    /// cut by `z = 0` and met with `y = 0`. The far-origin quadratic merged
+    /// its two crossings into one point; carrier-centred, they are the
+    /// centre `± 0.001`.
+    #[test]
+    fn a_far_small_sphere_section_keeps_both_crossings() {
+        let center = Point3::new(200_000.123_456, 0.0, 0.0);
+        let sphere = Carrier::of(&FaceSurface::Sphere(
+            remus_math::surfaces::SphericalSurface::new(center, 0.001).unwrap(),
+        ))
+        .unwrap();
+        let points = crossings_of(sphere, center);
+        assert_eq!(points.len(), 2, "{points:?}");
+        assert!((points[1] - points[0]).length() > 0.0019, "{points:?}");
+        for (point, side) in points.iter().zip([-1.0, 1.0]) {
+            let exact = Point3::new(center.x() + side * 0.001, 0.0, 0.0);
+            assert!(
+                (*point - exact).length() <= 4.0 * placement_rounding(center),
+                "{point:?} vs {exact:?}"
+            );
+        }
+    }
+
+    /// #2167: a line through a far small cylinder or sphere is solved from
+    /// its point nearest the carrier's axis or centre, never the world
+    /// origin, so the crossings keep their separation.
+    #[test]
+    fn a_line_through_a_far_small_quadric_is_solved_at_its_own_scale() {
+        let center = Point3::new(200_000.123_456, 3.0, 0.0);
+        let line = Section::Line {
+            point: Point3::new(0.0, 3.0, 0.0),
+            direction: Vec3::new(1.0, 0.0, 0.0),
+        };
+        for carrier in [
+            Carrier::Cylinder {
+                origin: center,
+                axis: Vec3::new(0.0, 0.0, 1.0),
+                radius: 0.01,
+            },
+            Carrier::Sphere {
+                center,
+                radius: 0.01,
+            },
+        ] {
+            let (mut points, _) = meeting(line, carrier).unwrap();
+            points.compact_sort_by(|a, b| a.x().total_cmp(&b.x()));
+            assert_eq!(points.len(), 2, "{} {points:?}", carrier.name());
+            for (point, side) in points.iter().zip([-1.0, 1.0]) {
+                let exact = Point3::new(center.x() + side * 0.01, 3.0, 0.0);
+                assert!(
+                    (*point - exact).length() <= 4.0 * placement_rounding(center),
+                    "{}: {point:?} vs {exact:?}",
+                    carrier.name()
+                );
+            }
+        }
+    }
+
+    /// #2167, re-check 7 finding 2: the supports `z = 0` and `x − y = 0`
+    /// met with `x − 0.99998·y = 0.8`, at `x = y ≈ 40000`. The line meets
+    /// the plane at `|n·d| ≈ 1e-5`, so the travel's rounding is amplified
+    /// `1e5` times: the meeting was accepted `1.5e-7` off with the section
+    /// at a reference at the origin. Its bound now carries the reach, so
+    /// it is exact to its bound or refused, at every reference, as
+    /// assembly computes it (in the local frame at the reference).
+    #[test]
+    fn a_shallow_meet_far_along_its_line_carries_the_reach() {
+        let plane = |normal: Vec3, d: f64| Carrier::of(&FaceSurface::Plane { normal, d }).unwrap();
+        let floor = plane(Vec3::new(0.0, 0.0, 1.0), 0.0);
+        let diagonal = plane(Vec3::new(1.0, -1.0, 0.0), 0.0);
+        let third = plane(Vec3::new(1.0, -0.999_98, 0.0), 0.8);
+        // `1 − 0.99998` is exact (Sterbenz): one rounding in the division.
+        let exact = 0.8 / (1.0 - 0.999_98);
+        for reference in [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1e3, 1e3, 0.0),
+            Point3::new(2e4, 2e4, 0.0),
+        ] {
+            let Ok(placed) = placed(floor.local(reference), diagonal.local(reference), LOCAL)
+            else {
+                continue;
+            };
+            match meet_placed(placed.section, placed.bound, third.local(reference)) {
+                Err(_) => {}
+                Ok((points, bound)) => {
+                    let [point] = points.as_slice() else {
+                        panic!("{points:?}");
+                    };
+                    let point = reference + (*point - LOCAL);
+                    let miss = (point.x() - exact).abs().max((point.y() - exact).abs());
+                    assert!(
+                        miss <= bound.error + placement_rounding(point) + exact * f64::EPSILON,
+                        "reference {reference:?}: {point:?} is {miss:.3e} off, bound {:.3e}",
+                        bound.error
+                    );
+                }
+            }
+        }
+    }
+
+    /// #2167, re-check 7 finding 3: removal projects onto a recorded sharp
+    /// circle in that circle's own frame, so a far circle's projection
+    /// rounds at its radius and the point's offset, not at its placement,
+    /// and is gated with the circle's carried error.
+    #[test]
+    fn a_far_circle_is_projected_in_place() {
+        let center = Point3::new(1.5e7 + 0.123_456, -2.5e6, 7.0);
+        let circle = Section::Circle {
+            center,
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            radius: 0.3,
+        };
+        let point = center + Vec3::new(0.12, 0.16, 0.0);
+        let foot = circle.projected_in_place(point, 0.0).unwrap();
+        let exact = center + Vec3::new(0.18, 0.24, 0.0);
+        assert!(
+            (foot - exact).length() <= 2.0 * placement_rounding(center),
+            "{foot:?} vs {exact:?}"
+        );
+        // A carried error past the budget is refused.
+        assert!(circle.projected_in_place(point, budget()).is_err());
     }
 }

@@ -1003,12 +1003,13 @@ fn bevelled_foot(setbacks: (f64, f64), lift: f64) -> (Topology, SolidId, FaceId)
 /// Review of #2159: the setbacks of a chamfer stripe are compared to a
 /// tolerance set by the stripe's size and the linear tolerance, never by
 /// its distance from the origin. A foot bevel of setbacks 10 and 10 is a
-/// concave chamfer band of setback 10 at the origin and 2e7 up the axis;
-/// one of setbacks 10 and 11 is no chamfer either way (2e7 up, a tolerance
-/// scaled by the coordinates, 2, read it as one setback).
+/// concave chamfer band of setback 10 at the origin, 2e5 and 2e7 up the
+/// axis; one of setbacks 10 and 11 is no chamfer anywhere (2e7 up, a
+/// tolerance scaled by the coordinates, 2, read it as one setback). Past the
+/// placement envelope, 1e8 up, neither is read.
 #[test]
 fn chamfer_setbacks_are_compared_at_the_stripes_scale() {
-    for lift in [0.0, 2e5] {
+    for lift in [0.0, 2e5, 2e7] {
         let (topo, solid, cone) = bevelled_foot((10.0, 10.0), lift);
         let cluster = recognize_blend_cluster(&topo, solid, cone)
             .unwrap_or_else(|error| panic!("lift {lift}: {error:?}"));
@@ -1034,7 +1035,7 @@ fn chamfer_setbacks_are_compared_at_the_stripes_scale() {
     }
     // Past the placement envelope (re-check 5), neither is read.
     for setbacks in [(10.0, 10.0), (10.0, 11.0)] {
-        let (topo, solid, cone) = bevelled_foot(setbacks, 2e7);
+        let (topo, solid, cone) = bevelled_foot(setbacks, 1e8);
         let error = refusal(recognize_blend_cluster(&topo, solid, cone));
         assert!(outside_envelope(&error), "{setbacks:?}: {error:?}");
     }
@@ -1512,8 +1513,11 @@ fn narrow_face_rounds_at(height: f64, offset: Vec3) -> (Topology, SolidId, FaceI
 /// edges sharing both end vertices, which a check of the surviving
 /// vertices alone (200 apart) could not see. A weld now joins only
 /// predictions within the linear tolerance and their rounding; nearer than
-/// the weld radius but farther than that, assembly refuses. At the origin
-/// the four sharp corners are distinct.
+/// the weld radius but farther than that, assembly refuses.
+///
+/// #2164: the weld radius is set by the part's size, never its placement,
+/// so the same part reads the same four distinct corners at the origin and
+/// carried 1e3, 1e6 and 2e7 along `x` (before, 2e7 out it was refused).
 #[test]
 fn sharp_vertices_of_one_face_are_never_welded() {
     let corners = |shift: f64| {
@@ -1524,7 +1528,7 @@ fn sharp_vertices_of_one_face_are_never_welded() {
             Point3::new(shift + 1.0, 0.0, 200.0),
         ]
     };
-    for shift in [0.0, 2e7] {
+    for shift in [0.0, 1e3, 1e6, 2e7] {
         let (topo, solid, face) = narrow_face_rounds(shift);
         match recognize_blend_cluster(&topo, solid, face) {
             Ok(cluster) => {
@@ -1563,7 +1567,7 @@ fn sharp_vertices_of_one_face_are_never_welded() {
                     "shift {shift}: two sharp edges share their ends"
                 );
             }
-            Err(error) => assert!(shift > 0.0, "refused at the origin: {error:?}"),
+            Err(error) => panic!("shift {shift}: refused {error:?}"),
         }
     }
 }
