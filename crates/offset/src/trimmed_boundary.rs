@@ -91,7 +91,6 @@ pub fn refuse_trimmed_curved_edges(
             EdgeCurve::NurbsCurve(nurbs) => {
                 let (start_vertex, end_vertex) =
                     (topo.vertex(edge.start())?, topo.vertex(edge.end())?);
-                let (start, end) = (start_vertex.point(), end_vertex.point());
                 // An edge is straight to the tolerance the B-rep holds it to:
                 // its own, else its vertices', never tighter than the
                 // operation's.
@@ -100,8 +99,10 @@ pub fn refuse_trimmed_curved_edges(
                     .max(tolerance.linear);
                 // Only the span the edge uses counts, read on the curve
                 // itself: a carrier that bends past its trim still bounds a
-                // straight edge.
-                !shown_curved(nurbs, edge.domain_with_endpoints(start, end), held_to)
+                // straight edge. An edge without a stored trim has no
+                // authoritative span to read, so it shows no bend.
+                edge.strict_domain()
+                    .map_or(true, |domain| !shown_curved(nurbs, domain, held_to))
             }
             EdgeCurve::Circle(_)
             | EdgeCurve::Ellipse(_)
