@@ -72,6 +72,13 @@ the base body's trimmed sphere and torus faces carry more than 30,000
 triangles at the watertightness deflection (`TRIMMED_CURVED_LIMIT`). The seed
 `fillet-after-torus-fused-with-box-through-the-tube` is the 5 s sibling a
 local session found within two minutes of a cruder whole-mesh limit.
+The chamfer seed `chamfer-box-edge-with-tilted-boss-rim` (Fuzz Smoke
+2026-12-06, run 47648369998) fuses a box with a cylinder turned 45° and
+chamfers a box edge with the cylinder's free rim. Its mesh was open at the
+harness's deflection and closed at 0.01, but the mesher was right: the walking
+chamfer gave the box edge's plane band half-circle end edges (an arc read from
+three collinear points) and an inward normal, and strict validation passed
+both (B364).
 
 `arena_roundtrip` builds bounded boxes and cylinders (census and closed-form
 volumes known by construction) with duplicate roots, shared-shell aliases,

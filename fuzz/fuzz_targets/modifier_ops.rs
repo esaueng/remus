@@ -489,6 +489,24 @@ mod tests {
         assert_eq!(run_case(&case), Outcome::Judged);
     }
 
+    /// Fuzz Smoke 2026-12-06 (run 47648369998): a box fused with a cylinder
+    /// turned 45° about Y, one vertical box edge and the cylinder's free base
+    /// rim chamfered at 0.05. The walking chamfer builder gave the box edge's
+    /// planar band half-circle end edges (an arc read from three collinear
+    /// points) and an inward normal, and the mesh came out open (B364). The
+    /// kernel side (closed-form volume, straight outward band, closed meshes
+    /// at three placements) is pinned in
+    /// `crates/operations/tests/regress_chamfer_tilted_boss_rim.rs`. `Judged`
+    /// proves the chamfer returned a solid and it went through the battery.
+    #[test]
+    fn chamfer_of_a_box_edge_with_a_tilted_boss_rim_is_judged() {
+        let case = decode(include_bytes!(
+            "../corpus/modifier_ops/chamfer-box-edge-with-tilted-boss-rim"
+        ));
+        assert!(matches!(case.modifier, Modifier::Chamfer { .. }));
+        assert_eq!(run_case(&case), Outcome::Judged);
+    }
+
     /// `boolean_tree`'s `fuse(a, a)` idempotence check compares the per-patch
     /// count. A self-fuse that unifies the seed's annulus and flush end face
     /// into one disk, modelled here by `unify_faces` on a copy, is the same
@@ -886,7 +904,11 @@ mod tests {
     /// committed seed whose base body builds stays under it.
     #[test]
     fn other_committed_seeds_stay_under_the_trimmed_curved_limit() {
-        let seeds: [(&str, &[u8]); 7] = [
+        let seeds: [(&str, &[u8]); 8] = [
+            (
+                "chamfer-box-edge-with-tilted-boss-rim",
+                include_bytes!("../corpus/modifier_ops/chamfer-box-edge-with-tilted-boss-rim"),
+            ),
             (
                 "fillet-after-box-fused-flush-on-frustum-base",
                 include_bytes!(
