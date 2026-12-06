@@ -122,6 +122,14 @@ pub(super) fn split_plane_face_by_chart(
     if !admitted {
         return ChartSplit::Unsupported;
     }
+    // Two straight sections along one line over a length: no refinement of
+    // their enclosures separates them, so the certificate would bisect them
+    // until it ran out of spans (0.3 s or more a face) and fail. That failure
+    // is the widened family's, which leaves the face its established result
+    // ([`ChartSplit::widened`]): give that answer without the bisection.
+    if straight_sections_overlap(sections, tol) {
+        return ChartSplit::Unsupported;
+    }
     // Admitted: from here on a decline is a failed certificate.
     // A straight section widens the family (see [`ChartSplit::widened`]).
     let parts = partition_admitted(topo, face_id, sections, rank, tol);
@@ -133,6 +141,30 @@ pub(super) fn split_plane_face_by_chart(
     } else {
         ChartSplit::admitted(parts)
     }
+}
+
+/// Whether two straight sections lie along one line, within `tol` of it,
+/// and share more than `tol` of their length.
+fn straight_sections_overlap(sections: &[SectionEdge], tol: f64) -> bool {
+    let lines: Vec<(Point3, Point3)> = sections
+        .iter()
+        .filter(|s| matches!(s.curve_3d, EdgeCurve::Line))
+        .map(|s| (s.start, s.end))
+        .collect();
+    lines.iter().enumerate().any(|(i, &(a, b))| {
+        let length = (b - a).length();
+        if length <= tol {
+            return false;
+        }
+        let along = (b - a) * (1.0 / length);
+        lines[i + 1..].iter().any(|&(c, d)| {
+            let (tc, td) = ((c - a).dot(along), (d - a).dot(along));
+            let off = |p: Point3, t: f64| ((p - a) - along * t).length();
+            off(c, tc) <= tol
+                && off(d, td) <= tol
+                && tc.max(td).min(length) - tc.min(td).max(0.0) > tol
+        })
+    })
 }
 
 /// The certified partition of an admitted planar face, or `None`.
@@ -575,6 +607,35 @@ mod tests {
             end_uv_b: None,
             target_face: None,
             pave_block_id: None,
+        }
+    }
+
+    /// Two straight sections along one line, as a boolean's face splitter
+    /// hands them over (the analytic chamfer cutter beside a pocket rim
+    /// produced `(14, 5)` to `(14, 10)` twice on one face): no refinement of
+    /// their enclosures separates them, and certifying the arrangement
+    /// bisected them until it ran out of spans, about 0.4 s a face and eight
+    /// faces to a refused chamfer. The face is declined at once, as a failed
+    /// certificate of the widened family leaves it; the same line taken once
+    /// is still certified.
+    #[test]
+    fn coincident_straight_sections_are_declined_at_once() {
+        let (topo, face) = square_at([0.0, 0.0, 0.0]);
+        let (a, b) = (Point3::new(4.0, 0.0, 0.0), Point3::new(4.0, 10.0, 0.0));
+        let once = split_plane_face_by_chart(&topo, face, &[straight(a, b)], Rank::A, 1e-7);
+        assert!(matches!(once, ChartSplit::Certified(ref parts) if parts.len() == 2));
+        let overlap = (Point3::new(4.0, 0.0, 0.0), Point3::new(4.0, 6.0, 0.0));
+        for pair in [
+            [straight(a, b), straight(a, b)],
+            [straight(a, b), straight(b, a)],
+            [straight(a, b), straight(overlap.0, overlap.1)],
+        ] {
+            let started = std::time::Instant::now();
+            let split = split_plane_face_by_chart(&topo, face, &pair, Rank::A, 1e-7);
+            assert!(matches!(split, ChartSplit::Unsupported));
+            // Microseconds when declined at once; the bisection took 0.3 s
+            // in a release build.
+            assert!(started.elapsed() < std::time::Duration::from_millis(100));
         }
     }
 
