@@ -365,6 +365,41 @@ pub(super) fn tessellate_band_face_local(
     }))
 }
 
+/// Slope past which a step of a wavy band rim stands still in angle. The band
+/// sweep orders each rim by angle, so it reads a rim only as a graph over the
+/// angle. A run that climbs the wall along a ruling (a boss-seam fillet's
+/// contact) has no angular order: its samples move along the axis while their
+/// arc length round the axis is rounding noise, and sorting scrambles them
+/// into folded, inward-wound triangles (esaueng/remus#2115). A step is judged
+/// by its axial climb against the arc length it sweeps round the axis at its
+/// own radius, so a legitimately short piece (a rim split a fraction of a
+/// nanoradian from its seam) advances however small its angle, at any
+/// radius. A rim with a stalled step is reported as [`BandOutcome::Stalled`].
+const WAVY_RIM_STALL_SLOPE: f64 = 1e6;
+
+/// What the structured revolution band did with a face.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BandOutcome {
+    /// The band was meshed.
+    Meshed,
+    /// The face is not a band this mesher reads.
+    Declined,
+    /// A wavy rim stands still in angle over some step (see
+    /// [`WAVY_RIM_STALL_SLOPE`]); nothing was emitted. The sweep can still be
+    /// run with [`StalledRims::Sweep`].
+    Stalled,
+}
+
+/// Whether the structured revolution band sweeps a wavy rim that stands
+/// still in angle over some step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StalledRims {
+    /// Report [`BandOutcome::Stalled`] and emit nothing.
+    Decline,
+    /// Sweep it all the same, ordered by angle.
+    Sweep,
+}
+
 /// Tessellate a cylinder/cone lateral "standard band" face directly from the
 /// shared rim edge vertices, bypassing the snap path's proximity reconciliation.
 ///
@@ -376,9 +411,7 @@ pub(super) fn tessellate_band_face_local(
 /// (issue #696: a drilled magnet hole). Reusing the shared rim vertices makes
 /// the band watertight by construction.
 ///
-/// Returns `Ok(true)` when the face is a simple two-rim band that was handled
-/// here, `Ok(false)` when it is not (the caller then falls back to the snap or
-/// CDT path). A "simple band" has exactly two rims and, in the outer wire,
+/// A "simple band" has exactly two rims and, in the outer wire,
 /// everything else a seam line. The second rim may also arrive as the face's
 /// single inner wire — the two-ring representation of issue #264 — accepted
 /// only when neither wire carries any other edge kind. Each rim is either one
@@ -390,19 +423,27 @@ pub(super) fn tessellate_band_face_local(
 /// counts sweep index-paired exactly as before; unequal counts (each rim's
 /// sampling is dictated by its own neighbours) are stitched with an angular
 /// zipper merge.
-pub(super) fn tessellate_revolution_band_shared(
+///
+/// Returns [`BandOutcome::Meshed`] when the band was handled here,
+/// [`BandOutcome::Declined`] when it is not a simple band (the caller then
+/// falls back to the snap or CDT path), and [`BandOutcome::Stalled`] when a
+/// wavy rim stands still in angle over some step and `stalled` is
+/// [`StalledRims::Decline`].
+#[allow(clippy::too_many_lines)]
+pub(super) fn revolution_band_shared(
     topo: &Topology,
     face_data: &remus_topology::face::Face,
     edge_global_indices: &DetHashMap<usize, Vec<u32>>,
     merged: &mut TriangleMesh,
-) -> Result<bool, crate::OperationsError> {
+    stalled: StalledRims,
+) -> Result<BandOutcome, crate::OperationsError> {
     // The second rim may arrive in the outer wire (canonical doubled-seam
     // band) or as the face's single inner wire (the two-ring representation
     // of issue #264, produced by direct face construction). Anything else —
     // holes, extra rims, seam lines mixed with a two-ring layout — declines.
     let two_ring = !face_data.inner_wires().is_empty();
     if two_ring && face_data.inner_wires().len() != 1 {
-        return Ok(false);
+        return Ok(BandOutcome::Declined);
     }
 
     let (project, surf_normal): (ProjectFn, NormalFn) = match face_data.surface() {
@@ -426,7 +467,7 @@ pub(super) fn tessellate_revolution_band_shared(
         FaceSurface::Plane { .. }
         | FaceSurface::Nurbs(_)
         | FaceSurface::Sphere(_)
-        | FaceSurface::Torus(_) => return Ok(false),
+        | FaceSurface::Torus(_) => return Ok(BandOutcome::Declined),
     };
 
     // Collect rim edges as endpoint-connected CYCLES of curved edges;
@@ -449,7 +490,7 @@ pub(super) fn tessellate_revolution_band_shared(
         match e.curve() {
             // A closed single-edge NURBS loop has no by-construction winding
             // (unlike a closed circle) — decline rather than guess.
-            EdgeCurve::NurbsCurve(_) if e.start() == e.end() => return Ok(false),
+            EdgeCurve::NurbsCurve(_) if e.start() == e.end() => return Ok(BandOutcome::Declined),
             EdgeCurve::Circle(_) | EdgeCurve::NurbsCurve(_) => {
                 if seen.insert(oe.edge().index()) {
                     curved.push((oe.edge().index(), e.start(), e.end()));
@@ -472,7 +513,7 @@ pub(super) fn tessellate_revolution_band_shared(
             // collected rims while genuine ellipses, hyperbolas, and
             // parabolas decline.
             EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
-                return Ok(false);
+                return Ok(BandOutcome::Declined);
             }
         }
     }
@@ -484,10 +525,10 @@ pub(super) fn tessellate_revolution_band_shared(
         // boundaries, so accept exactly this shape and sweep it like the
         // canonical band.
         let Some(one) = collect_full_turn_rim_cycles(topo, &curved, &project_u, 1)? else {
-            return Ok(false);
+            return Ok(BandOutcome::Declined);
         };
         if outer_had_line {
-            return Ok(false);
+            return Ok(BandOutcome::Declined);
         }
         let inner_wire = topo.wire(face_data.inner_wires()[0])?;
         let mut inner_curved = Vec::new();
@@ -495,7 +536,9 @@ pub(super) fn tessellate_revolution_band_shared(
         for oe in inner_wire.edges() {
             let e = topo.edge(oe.edge())?;
             match e.curve() {
-                EdgeCurve::NurbsCurve(_) if e.start() == e.end() => return Ok(false),
+                EdgeCurve::NurbsCurve(_) if e.start() == e.end() => {
+                    return Ok(BandOutcome::Declined);
+                }
                 EdgeCurve::Circle(_) | EdgeCurve::NurbsCurve(_) => {
                     if inner_seen.insert(oe.edge().index()) {
                         inner_curved.push((oe.edge().index(), e.start(), e.end()));
@@ -508,18 +551,18 @@ pub(super) fn tessellate_revolution_band_shared(
                 EdgeCurve::Line
                 | EdgeCurve::Ellipse(_)
                 | EdgeCurve::Hyperbola(_)
-                | EdgeCurve::Parabola(_) => return Ok(false),
+                | EdgeCurve::Parabola(_) => return Ok(BandOutcome::Declined),
             }
         }
         let Some(two) = collect_full_turn_rim_cycles(topo, &inner_curved, &project_u, 1)? else {
-            return Ok(false);
+            return Ok(BandOutcome::Declined);
         };
         let mut cycles = one;
         cycles.extend(two);
         cycles
     } else {
         let Some(cycles) = collect_full_turn_rim_cycles(topo, &curved, &project_u, 2)? else {
-            return Ok(false);
+            return Ok(BandOutcome::Declined);
         };
         cycles
     };
@@ -537,7 +580,7 @@ pub(super) fn tessellate_revolution_band_shared(
         FaceSurface::Plane { .. }
         | FaceSurface::Nurbs(_)
         | FaceSurface::Sphere(_)
-        | FaceSurface::Torus(_) => return Ok(false),
+        | FaceSurface::Torus(_) => return Ok(BandOutcome::Declined),
     };
     let flat_tol = 1e-4 * estimate_surface_radius(face_data.surface()).max(1.0);
     let mut axial_ranges = Vec::new();
@@ -549,19 +592,19 @@ pub(super) fn tessellate_revolution_band_shared(
         let mut axial_max = f64::NEG_INFINITY;
         for &edge_index in &cycle.edge_indices {
             let Some(edge_id) = topo.edge_id_from_index(edge_index) else {
-                return Ok(false);
+                return Ok(BandOutcome::Declined);
             };
             if matches!(topo.edge(edge_id)?.curve(), EdgeCurve::NurbsCurve(_)) {
                 has_nurbs = true;
             }
             let Some(gids) = edge_global_indices.get(&edge_index) else {
-                return Ok(false);
+                return Ok(BandOutcome::Declined);
             };
             for &gid in gids {
                 let point = merged.positions[gid as usize];
                 let (u, v) = project(point);
                 let Some(on_surface) = face_data.surface().evaluate(u, v) else {
-                    return Ok(false);
+                    return Ok(BandOutcome::Declined);
                 };
                 support_error = support_error.max((point - on_surface).length());
                 let axial = axis.dot(Vec3::new(point.x(), point.y(), point.z()));
@@ -575,56 +618,97 @@ pub(super) fn tessellate_revolution_band_shared(
         axial_ranges.push((axial_min, axial_max));
     }
     if has_wavy && support_error > 1e-8 {
-        return Ok(false);
+        return Ok(BandOutcome::Declined);
     }
     if has_wavy
         && !(axial_ranges[0].1 < axial_ranges[1].0 - flat_tol
             || axial_ranges[1].1 < axial_ranges[0].0 - flat_tol)
     {
-        return Ok(false);
+        return Ok(BandOutcome::Declined);
     }
 
     if has_wavy {
+        // Distance from the axis, and the rounding floor under which a
+        // step's climb is no climb at all.
+        let on_axis = match face_data.surface() {
+            FaceSurface::Cylinder(c) => c.origin(),
+            FaceSurface::Cone(c) => c.apex(),
+            FaceSurface::Plane { .. }
+            | FaceSurface::Nurbs(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => return Ok(BandOutcome::Declined),
+        };
+        let off_axis = |p: Point3| {
+            let d = p - on_axis;
+            (d - axis * axis.dot(d)).length()
+        };
+        let stall_floor = 1e-12 * estimate_surface_radius(face_data.surface()).max(1.0);
+        let mut rim_stalls = false;
         for cycle in &cycles {
             let mut at = None;
+            let mut walk: Vec<u32> = Vec::new();
             let mut angles = Vec::new();
             for &index in &cycle.edge_indices {
                 let Some(id) = topo.edge_id_from_index(index) else {
-                    return Ok(false);
+                    return Ok(BandOutcome::Declined);
                 };
                 let edge = topo.edge(id)?;
                 let forward = at.is_none_or(|vertex| vertex == edge.start());
                 if at.is_some_and(|vertex| vertex != edge.start() && vertex != edge.end()) {
-                    return Ok(false);
+                    return Ok(BandOutcome::Declined);
                 }
                 at = Some(if forward { edge.end() } else { edge.start() });
                 let Some(gids) = edge_global_indices.get(&index) else {
-                    return Ok(false);
+                    return Ok(BandOutcome::Declined);
                 };
                 let ids: Vec<_> = if forward {
                     gids.clone()
                 } else {
                     gids.iter().rev().copied().collect()
                 };
-                angles.extend(
-                    ids.iter()
-                        .map(|&gid| project(merged.positions[gid as usize]).0),
-                );
+                // A joint vertex closes one piece and opens the next: read
+                // it once, so every step below is between distinct samples.
+                for gid in ids {
+                    if walk.last() != Some(&gid) {
+                        walk.push(gid);
+                    }
+                }
             }
+            if walk.len() > 1 && walk.first() == walk.last() {
+                walk.pop();
+            }
+            angles.extend(
+                walk.iter()
+                    .map(|&gid| project(merged.positions[gid as usize]).0),
+            );
             if angles.is_empty() {
-                return Ok(false);
+                return Ok(BandOutcome::Declined);
             }
             let (mut winding, mut travel) = (0.0_f64, 0.0_f64);
             for i in 0..angles.len() {
-                let delta = (angles[(i + 1) % angles.len()] - angles[i] + std::f64::consts::PI)
-                    .rem_euclid(TAU)
+                let next = (i + 1) % angles.len();
+                let delta = (angles[next] - angles[i] + std::f64::consts::PI).rem_euclid(TAU)
                     - std::f64::consts::PI;
                 winding += delta;
                 travel += delta.abs();
+                // Climb along the axis against the arc swept round it at the
+                // step's own radius (see `WAVY_RIM_STALL_SLOPE`).
+                let (a, b) = (
+                    merged.positions[walk[i] as usize],
+                    merged.positions[walk[next] as usize],
+                );
+                let climb = axis.dot(b - a).abs();
+                let radius = 0.5 * (off_axis(a) + off_axis(b));
+                if climb > stall_floor && climb > WAVY_RIM_STALL_SLOPE * delta.abs() * radius {
+                    rim_stalls = true;
+                }
             }
             if (winding.abs() - TAU).abs() > 1e-6 || travel - winding.abs() > 1e-6 {
-                return Ok(false);
+                return Ok(BandOutcome::Declined);
             }
+        }
+        if rim_stalls && stalled == StalledRims::Decline {
+            return Ok(BandOutcome::Stalled);
         }
     }
 
@@ -636,7 +720,7 @@ pub(super) fn tessellate_revolution_band_shared(
         let mut ids: Vec<u32> = Vec::new();
         for &edge_index in &cycle.edge_indices {
             let Some(edge_ids) = edge_global_indices.get(&edge_index) else {
-                return Ok(false);
+                return Ok(BandOutcome::Declined);
             };
             ids.extend_from_slice(edge_ids);
         }
@@ -645,7 +729,7 @@ pub(super) fn tessellate_revolution_band_shared(
         ids.sort_unstable();
         ids.dedup();
         if ids.len() < 3 {
-            return Ok(false);
+            return Ok(BandOutcome::Declined);
         }
         rims.push(ids);
     }
@@ -658,7 +742,7 @@ pub(super) fn tessellate_revolution_band_shared(
         let (u, v) = project(point);
         !u.is_finite() || !v.is_finite()
     }) {
-        return Ok(false);
+        return Ok(BandOutcome::Declined);
     }
     for rim in &mut rims {
         // hot: ~23k n*log2(n) work in one criterion --test + native perf pass.
@@ -714,7 +798,7 @@ pub(super) fn tessellate_revolution_band_shared(
             emit(merged, b0, b1, t1);
             emit(merged, b0, t1, t0);
         }
-        return Ok(true);
+        return Ok(BandOutcome::Meshed);
     }
 
     // Rims with different counts or angular phases cannot pair
@@ -730,7 +814,24 @@ pub(super) fn tessellate_revolution_band_shared(
     let hi = with_angles(&rims[1], merged);
     stitch_rings(merged, &lo, &hi, &emit);
 
-    Ok(true)
+    Ok(BandOutcome::Meshed)
+}
+
+/// [`revolution_band_shared`] declining stalled rims, as a yes or no.
+#[cfg(test)]
+pub(super) fn tessellate_revolution_band_shared(
+    topo: &Topology,
+    face_data: &remus_topology::face::Face,
+    edge_global_indices: &DetHashMap<usize, Vec<u32>>,
+    merged: &mut TriangleMesh,
+) -> Result<bool, crate::OperationsError> {
+    Ok(revolution_band_shared(
+        topo,
+        face_data,
+        edge_global_indices,
+        merged,
+        StalledRims::Decline,
+    )? == BandOutcome::Meshed)
 }
 
 /// Tessellate a point-tipped cone's lateral face as a fan from the shared rim

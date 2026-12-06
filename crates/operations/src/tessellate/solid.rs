@@ -21,10 +21,10 @@ use super::edge_sampling::{
 use super::face_cache::{self, RetentionClass};
 use super::mesh_ops::fill_sub_deflection_triangular_gaps;
 use super::nonplanar::{
-    tessellate_cone_apex_fan_shared, tessellate_converted_wall_band_shared,
-    tessellate_latitude_band_shared, tessellate_nonplanar_cdt, tessellate_nonplanar_snap,
-    tessellate_nurbs_blend_band_shared, tessellate_nurbs_pole_cap_shared,
-    tessellate_revolution_band_shared, tessellate_sphere_cap_shared, tessellate_torus_notch_band,
+    BandOutcome, StalledRims, revolution_band_shared, tessellate_cone_apex_fan_shared,
+    tessellate_converted_wall_band_shared, tessellate_latitude_band_shared,
+    tessellate_nonplanar_cdt, tessellate_nonplanar_snap, tessellate_nurbs_blend_band_shared,
+    tessellate_nurbs_pole_cap_shared, tessellate_sphere_cap_shared, tessellate_torus_notch_band,
     tessellate_torus_two_rim_band,
 };
 use super::nurbs::{compute_angular_range, compute_v_param_range};
@@ -2560,8 +2560,18 @@ fn tessellate_revolved_wall_stored(
     // whose rims are split into arc chains (cone∪box inscribed-rim), which
     // the band mesher now handles; it still returns false for anything
     // that is not a two-full-rim band.
-    let band_handled = band_eligible
-        && tessellate_revolution_band_shared(topo, face_data, edge_global_indices, merged)?;
+    let band = if band_eligible {
+        revolution_band_shared(
+            topo,
+            face_data,
+            edge_global_indices,
+            merged,
+            StalledRims::Decline,
+        )?
+    } else {
+        BandOutcome::Declined
+    };
+    let band_handled = band == BandOutcome::Meshed;
     // A point-tipped cone has only one rim, so the two-rim band path
     // declines it. The apex fan also qualifies a connected full-turn
     // mixed rim, preserving its shared side-wall section vertices.
@@ -2576,7 +2586,103 @@ fn tessellate_revolved_wall_stored(
 
     if band_handled || apex_handled {
         // done — watertight structured band or apex fan emitted
-    } else if is_standard_rect {
+        return Ok(());
+    }
+    if band != BandOutcome::Stalled {
+        return revolved_wall_fallback(
+            topo,
+            face_id,
+            face_data,
+            deflection,
+            angular_tol,
+            circle_floor,
+            allow_cylinder_strip,
+            is_standard_rect,
+            edge_global_indices,
+            merged,
+            point_to_global,
+        );
+    }
+    // A wavy rim that stands still in angle (a boss-seam fillet's contact
+    // climbing the wall, esaueng/remus#2115) folds the angle-ordered sweep.
+    // The fallback meshes the wall in its chart; it is kept only when the
+    // wall's own patch closes on its boundary, and otherwise the band sweeps
+    // the rim as it always did, so declining never leaves a wall worse.
+    let pos_save = merged.positions.len();
+    let nrm_save = merged.normals.len();
+    let idx_save = merged.indices.len();
+    let map_save = point_to_global.clone();
+    let fallback = revolved_wall_fallback(
+        topo,
+        face_id,
+        face_data,
+        deflection,
+        angular_tol,
+        circle_floor,
+        allow_cylinder_strip,
+        is_standard_rect,
+        edge_global_indices,
+        merged,
+        point_to_global,
+    );
+    if fallback.is_ok()
+        && wall_patch_closed(
+            topo,
+            face_data,
+            edge_global_indices,
+            &merged.positions,
+            &merged.indices[idx_save..],
+        )?
+    {
+        return Ok(());
+    }
+    merged.positions.truncate(pos_save);
+    merged.normals.truncate(nrm_save);
+    merged.indices.truncate(idx_save);
+    *point_to_global = map_save;
+    if revolution_band_shared(
+        topo,
+        face_data,
+        edge_global_indices,
+        merged,
+        StalledRims::Sweep,
+    )? == BandOutcome::Meshed
+    {
+        return Ok(());
+    }
+    revolved_wall_fallback(
+        topo,
+        face_id,
+        face_data,
+        deflection,
+        angular_tol,
+        circle_floor,
+        allow_cylinder_strip,
+        is_standard_rect,
+        edge_global_indices,
+        merged,
+        point_to_global,
+    )
+}
+
+/// The chart meshes of a cylinder or cone wall the structured band and apex
+/// fan did not take: the CDT over the shared pool, then the snap path, for
+/// [`tessellate_revolved_wall_stored`].
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn revolved_wall_fallback(
+    topo: &Topology,
+    face_id: FaceId,
+    face_data: &Face,
+    deflection: f64,
+    angular_tol: f64,
+    circle_floor: bool,
+    allow_cylinder_strip: bool,
+    is_standard_rect: bool,
+    edge_global_indices: &DetHashMap<usize, Vec<u32>>,
+    merged: &mut TriangleMesh,
+    point_to_global: &mut PointMergeMap,
+) -> Result<(), crate::OperationsError> {
+    if is_standard_rect {
         // Partial (non-full-revolution) hole-free bands have a genuine
         // simple polygon UV boundary, so CDT over the shared pool ids
         // is watertight by construction. The snap path re-samples the
@@ -2665,6 +2771,97 @@ fn tessellate_revolved_wall_stored(
         }
     }
     Ok(())
+}
+
+/// Whether a wall's own triangles close on its boundary, the way its
+/// neighbours will meet them, and face out of the wall.
+///
+/// The triangles are read before the caller's `is_reversed` flip, so each
+/// faces along the carrier's outward normal, and each boundary segment of
+/// the wire (consecutive shared-pool ids along a coedge) is used once in the
+/// coedge's direction (against it on a reversed face): the neighbour across
+/// it uses it the other way. A seam the wire runs both ways is then used once
+/// each way; every other edge exactly once in each direction. A patch that
+/// leaves a boundary segment uncovered or covers it twice, runs it the wrong
+/// way (a reversed patch opens the assembled mesh), folds over itself, or
+/// has a triangle wound into the wall fails.
+fn wall_patch_closed(
+    topo: &Topology,
+    face_data: &Face,
+    edge_global_indices: &DetHashMap<usize, Vec<u32>>,
+    positions: &[Point3],
+    indices: &[u32],
+) -> Result<bool, crate::OperationsError> {
+    if indices.is_empty() {
+        return Ok(false);
+    }
+    let reversed = face_data.is_reversed();
+    let mut boundary: DetHashMap<(u32, u32), u32> = DetHashMap::default();
+    for &wire_id in std::iter::once(&face_data.outer_wire()).chain(face_data.inner_wires()) {
+        for oe in topo.wire(wire_id)?.edges() {
+            let Some(gids) = edge_global_indices.get(&oe.edge().index()) else {
+                return Ok(false);
+            };
+            for pair in gids.windows(2) {
+                if pair[0] == pair[1] {
+                    continue;
+                }
+                // Pool ids run along the edge; the coedge runs it forward or
+                // back, and the patch runs it against a reversed face.
+                let along = if oe.is_forward() == reversed {
+                    (pair[1], pair[0])
+                } else {
+                    (pair[0], pair[1])
+                };
+                *boundary.entry(along).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut directed: DetHashMap<(u32, u32), u32> = DetHashMap::default();
+    for t in indices.chunks_exact(3) {
+        if t[0] == t[1] || t[1] == t[2] || t[2] == t[0] {
+            return Ok(false);
+        }
+        let (Some(&a), Some(&b), Some(&c)) = (
+            positions.get(t[0] as usize),
+            positions.get(t[1] as usize),
+            positions.get(t[2] as usize),
+        ) else {
+            return Ok(false);
+        };
+        // Into the wall: the triangle's normal against the carrier's.
+        let centroid = Point3::new(
+            (a.x() + b.x() + c.x()) / 3.0,
+            (a.y() + b.y() + c.y()) / 3.0,
+            (a.z() + b.z() + c.z()) / 3.0,
+        );
+        // A plane has no chart (its normal reads no parameters); every
+        // other carrier projects.
+        let (u, v) = face_data
+            .surface()
+            .project_point(centroid)
+            .unwrap_or_default();
+        if (b - a).cross(c - a).dot(face_data.surface().normal(u, v)) < 0.0 {
+            return Ok(false);
+        }
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            *directed.entry((a, b)).or_insert(0) += 1;
+        }
+    }
+    let count =
+        |map: &DetHashMap<(u32, u32), u32>, a: u32, b: u32| map.get(&(a, b)).copied().unwrap_or(0);
+    for &(a, b) in boundary.keys() {
+        if count(&directed, a, b) != count(&boundary, a, b)
+            || count(&directed, b, a) != count(&boundary, b, a)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(directed.iter().all(|(&(a, b), &forward)| {
+        boundary.contains_key(&(a, b))
+            || boundary.contains_key(&(b, a))
+            || (forward == 1 && count(&directed, b, a) == 1)
+    }))
 }
 
 /// Tessellate a single face, reusing shared edge vertices from the global mesh.
@@ -3432,5 +3629,204 @@ mod inner_tangent_runout_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod wall_patch_closed_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use crate::tessellate::boundary_edge_count;
+    use remus_topology::edge::{Edge, EdgeId};
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::{OrientedEdge, Wire};
+
+    /// A wall's pool and a face over it: positions by pool id, and each
+    /// coedge with the pool ids along its edge.
+    struct Wall {
+        topo: Topology,
+        face: FaceId,
+        positions: Vec<Point3>,
+        pool: DetHashMap<usize, Vec<u32>>,
+    }
+
+    impl Wall {
+        /// A face on the plane `z = 0` (normal `+z`, reversed if asked)
+        /// whose wire runs the given edges between pool points; an edge's
+        /// pool runs from its first point to its last.
+        fn new(
+            points: &[(f64, f64)],
+            edges: &[&[u32]],
+            wire: &[(usize, bool)],
+            reversed: bool,
+        ) -> Self {
+            let mut topo = Topology::new();
+            let positions: Vec<Point3> = points
+                .iter()
+                .map(|&(x, y)| Point3::new(x, y, 0.0))
+                .collect();
+            let vertices: Vec<_> = positions
+                .iter()
+                .map(|&p| topo.add_vertex(Vertex::new(p, 1e-7)))
+                .collect();
+            let ids: Vec<EdgeId> = edges
+                .iter()
+                .map(|pool| {
+                    let (a, b) = (pool[0] as usize, pool[pool.len() - 1] as usize);
+                    topo.add_edge(Edge::new(vertices[a], vertices[b], EdgeCurve::Line))
+                })
+                .collect();
+            let wire = topo.add_wire(
+                Wire::new(
+                    wire.iter()
+                        .map(|&(e, forward)| OrientedEdge::new(ids[e], forward))
+                        .collect(),
+                    true,
+                )
+                .unwrap(),
+            );
+            let surface = FaceSurface::Plane {
+                normal: Vec3::new(0.0, 0.0, 1.0),
+                d: 0.0,
+            };
+            let face = topo.add_face(if reversed {
+                Face::new_reversed(wire, vec![], surface)
+            } else {
+                Face::new(wire, vec![], surface)
+            });
+            let pool = ids
+                .iter()
+                .zip(edges)
+                .map(|(id, pool)| (id.index(), pool.to_vec()))
+                .collect();
+            Self {
+                topo,
+                face,
+                positions,
+                pool,
+            }
+        }
+
+        fn closed(&self, indices: &[u32]) -> bool {
+            wall_patch_closed(
+                &self.topo,
+                self.topo.face(self.face).unwrap(),
+                &self.pool,
+                &self.positions,
+                indices,
+            )
+            .unwrap()
+        }
+    }
+
+    /// The unit square, corners 0..4 anticlockwise about `+z`, with the
+    /// midpoint 4 in the pool of its first edge.
+    fn square(reversed: bool) -> Wall {
+        let points = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.5, 0.0)];
+        let edges: [&[u32]; 4] = [&[0, 4, 1], &[1, 2], &[2, 3], &[3, 0]];
+        let wire = [(0, true), (1, true), (2, true), (3, true)];
+        Wall::new(&points, &edges, &wire, reversed)
+    }
+
+    const SQUARE: [u32; 9] = [0, 4, 2, 4, 1, 2, 0, 2, 3];
+    /// The same patch with every triangle turned over.
+    const SQUARE_REVERSED: [u32; 9] = [0, 2, 4, 4, 2, 1, 0, 3, 2];
+
+    #[test]
+    fn a_patch_covering_its_boundary_once_is_closed() {
+        assert!(square(false).closed(&SQUARE));
+    }
+
+    #[test]
+    fn a_patch_short_of_its_boundary_is_open() {
+        let wall = square(false);
+        assert!(!wall.closed(&[]));
+        assert!(!wall.closed(&[0, 4, 2, 4, 1, 2]));
+        // The corner 0-1 meshed without the pool's midpoint.
+        assert!(!wall.closed(&[0, 1, 2, 0, 2, 3]));
+    }
+
+    #[test]
+    fn a_folded_or_doubled_patch_is_open() {
+        let wall = square(false);
+        // The last triangle wound against its neighbour.
+        assert!(!wall.closed(&[0, 4, 2, 4, 1, 2, 0, 3, 2]));
+        // The last triangle laid twice.
+        assert!(!wall.closed(&[0, 4, 2, 4, 1, 2, 0, 2, 3, 0, 2, 3]));
+        // A degenerate triangle.
+        assert!(!wall.closed(&[0, 4, 2, 4, 1, 2, 0, 2, 3, 2, 2, 3]));
+    }
+
+    /// Review of #2188, round 2: a closed patch turned over uses every
+    /// boundary segment once, but the way the neighbours run it, so the
+    /// assembled mesh opens.
+    #[test]
+    fn a_reversed_closed_patch_is_rejected() {
+        let wall = square(false);
+        // The neighbour across the boundary: the square's other side, which
+        // runs every boundary segment against the wire.
+        let joined = |patch: &[u32]| {
+            let mut indices = patch.to_vec();
+            indices.extend_from_slice(&SQUARE_REVERSED);
+            boundary_edge_count(&TriangleMesh {
+                positions: wall.positions.clone(),
+                normals: Vec::new(),
+                indices,
+            })
+        };
+        assert_eq!(joined(&SQUARE), 0);
+        assert!(joined(&SQUARE_REVERSED) > 0);
+        assert!(!wall.closed(&SQUARE_REVERSED));
+    }
+
+    /// On a reversed face the wire runs against the carrier's normal, so a
+    /// patch facing along it must run each boundary segment against the
+    /// wire: the outward patch of an unreversed wire is rejected by direction
+    /// alone (its triangles all face out).
+    #[test]
+    fn boundary_segments_are_read_against_a_reversed_wire() {
+        assert!(!square(true).closed(&SQUARE));
+        assert!(!square(true).closed(&SQUARE_REVERSED));
+    }
+
+    /// The square slit from the middle of its bottom edge to its centre: the
+    /// slit is a seam the wire runs up and back down, so the patch must use
+    /// it once each way.
+    fn slit() -> Wall {
+        // 0..4 the corners, 4 the slit's foot on the bottom edge, 5 its top.
+        let points = [
+            (0.0, 0.0),
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (0.0, 1.0),
+            (0.5, 0.0),
+            (0.5, 0.5),
+        ];
+        let edges: [&[u32]; 6] = [&[0, 4], &[4, 5], &[4, 1], &[1, 2], &[2, 3], &[3, 0]];
+        let wire = [
+            (0, true),
+            (1, true),
+            (1, false),
+            (2, true),
+            (3, true),
+            (4, true),
+            (5, true),
+        ];
+        Wall::new(&points, &edges, &wire, false)
+    }
+
+    #[test]
+    fn a_seam_is_used_once_each_way() {
+        let wall = slit();
+        // Left of the slit, then right of it.
+        let patch = [0, 4, 5, 0, 5, 3, 4, 1, 5, 5, 1, 2, 5, 2, 3];
+        assert!(wall.closed(&patch));
+        // The right side's foot triangle runs the seam the left side's way.
+        let same_way = [0, 4, 5, 0, 5, 3, 4, 5, 1, 5, 1, 2, 5, 2, 3];
+        assert!(!wall.closed(&same_way));
+        // The seam left out on the right: the left foot triangle twice.
+        let twice = [0, 4, 5, 0, 5, 3, 0, 4, 5, 5, 1, 2, 5, 2, 3];
+        assert!(!wall.closed(&twice));
     }
 }
