@@ -193,7 +193,7 @@ mod tests {
     fn mesh_exports_keep_extreme_facets_when_the_destination_can_represent_them() {
         use crate::stl::writer::{StlFormat, write_mesh_stl};
 
-        for height in [1.0e200, 1.0e-200] {
+        for height in [1.0e200, 1.0e-200, 1.125 * 2.0_f64.powi(-537)] {
             let mesh = TriangleMesh {
                 positions: vec![
                     Point3::new(0.0, 0.0, 0.0),

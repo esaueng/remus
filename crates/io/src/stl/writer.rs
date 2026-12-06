@@ -133,13 +133,15 @@ fn triangle_data(mesh: &TriangleMesh, t: usize) -> (Vec3, Point3, Point3, Point3
     let v2 = mesh.positions[i2];
 
     let cross = (v1 - v0).cross(v2 - v0);
-    let normal = cross
-        .normalize()
-        .or_else(|_| {
-            let scale = cross.0.into_iter().map(f64::abs).fold(0.0, f64::max);
-            Vec3::new(cross.x() / scale, cross.y() / scale, cross.z() / scale).normalize()
-        })
-        .unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+    let cross = if cross.length_squared().is_normal() {
+        cross
+    } else {
+        // A subnormal squared length can still be positive while losing
+        // enough precision to yield a normal that is far from unit length.
+        let scale = cross.0.into_iter().map(f64::abs).fold(0.0, f64::max);
+        Vec3::new(cross.x() / scale, cross.y() / scale, cross.z() / scale)
+    };
+    let normal = cross.normalize().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
 
     (normal, v0, v1, v2)
 }

@@ -408,7 +408,7 @@ fn write_finite_vertices<W: std::io::Write>(
     for triangle in mesh.indices.chunks_exact(3) {
         let (a, b, c) = triangle_positions(mesh, triangle, index)?;
         let area_squared = (b - a).cross(c - a).length_squared();
-        if (!area_squared.is_finite() || area_squared == 0.0) && crate::triangle_has_area(a, b, c) {
+        if !area_squared.is_normal() && crate::triangle_has_area(a, b, c) {
             round_trip = true;
             break;
         }
