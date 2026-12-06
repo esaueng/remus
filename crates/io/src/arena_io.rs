@@ -33,6 +33,8 @@
 
 use std::collections::HashMap;
 
+use remus_math::det_hash::DetLookupHashMap;
+
 use remus_math::context::DEFAULT_MAX_ENTITY_TOLERANCE;
 use remus_math::curves::{Circle3D, Ellipse3D, Hyperbola3D, Parabola3D};
 use remus_math::curves2d::Curve2D;
@@ -747,15 +749,15 @@ struct Builder<'a> {
     coedges: Vec<SerCoedgeAuthorityView<'a>>,
     face_loop_authority: Vec<SerFaceLoopAuthority>,
     shells: Vec<SerShell>,
-    vertex_map: HashMap<usize, usize>,
-    edge_map: HashMap<usize, usize>,
-    wire_map: HashMap<usize, usize>,
-    face_map: HashMap<usize, usize>,
-    loop_map: HashMap<usize, usize>,
-    coedge_map: HashMap<usize, usize>,
-    shell_map: HashMap<usize, usize>,
+    vertex_map: DetLookupHashMap<usize, usize>,
+    edge_map: DetLookupHashMap<usize, usize>,
+    wire_map: DetLookupHashMap<usize, usize>,
+    face_map: DetLookupHashMap<usize, usize>,
+    loop_map: DetLookupHashMap<usize, usize>,
+    coedge_map: DetLookupHashMap<usize, usize>,
+    shell_map: DetLookupHashMap<usize, usize>,
     solids: Vec<SerSolid>,
-    solid_map: HashMap<usize, usize>,
+    solid_map: DetLookupHashMap<usize, usize>,
     limits: Option<ImportLimits>,
     total_entities: usize,
     reference_counts: HashMap<&'static str, usize>,
@@ -773,15 +775,15 @@ impl<'a> Builder<'a> {
             coedges: Vec::new(),
             face_loop_authority: Vec::new(),
             shells: Vec::new(),
-            vertex_map: HashMap::new(),
-            edge_map: HashMap::new(),
-            wire_map: HashMap::new(),
-            face_map: HashMap::new(),
-            loop_map: HashMap::new(),
-            coedge_map: HashMap::new(),
-            shell_map: HashMap::new(),
+            vertex_map: DetLookupHashMap::default(),
+            edge_map: DetLookupHashMap::default(),
+            wire_map: DetLookupHashMap::default(),
+            face_map: DetLookupHashMap::default(),
+            loop_map: DetLookupHashMap::default(),
+            coedge_map: DetLookupHashMap::default(),
+            shell_map: DetLookupHashMap::default(),
             solids: Vec::new(),
-            solid_map: HashMap::new(),
+            solid_map: DetLookupHashMap::default(),
             limits: None,
             total_entities: 0,
             reference_counts: HashMap::new(),
