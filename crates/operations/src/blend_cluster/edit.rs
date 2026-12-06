@@ -76,8 +76,8 @@ use super::reblend::{
 };
 use super::remove::{RestoredArcs, has_long_arc, remove_freshly_recognized_cluster};
 use super::{
-    BlendCluster, BlendClusterError, BlendMemberKind, Convexity, SharpRestoration, StageBlend,
-    recognize_blend_cluster,
+    BlendCluster, BlendClusterError, BlendMemberKind, Convexity, SharpErrors, SharpRestoration,
+    StageBlend, recognize, recognize_blend_cluster,
 };
 use crate::OperationsError;
 use crate::copy::{CopiedSolidEntities, copy_solid_between_with_entity_map};
@@ -122,6 +122,8 @@ pub(super) struct SharpGroup {
     pub(super) seed: FaceId,
     /// The group, recognized on the copy.
     pub(super) cluster: BlendCluster,
+    /// That recognition's private bounds on the group's sharp edges.
+    pub(super) errors: SharpErrors,
     /// The sharp parent on the copy.
     pub(super) restoration: SharpRestoration,
     /// The joined cap lifted clear of its shoulder before the group was
@@ -157,6 +159,7 @@ impl SharpGroup {
             work,
             self.recognized.0,
             &self.cluster,
+            &self.errors,
             RestoredArcs::UnderHalfTurn,
         )
         .map(Some)
@@ -225,8 +228,14 @@ fn with_cut_arcs(
 }
 
 /// The group a route edits: the solid it was recognized on (the copy, or the
-/// copy with its cap lifted), the seed's image there, the group and the lift.
-type Recognized = (SolidId, FaceId, BlendCluster, Option<CapLift>);
+/// copy with its cap lifted), the seed's image there, the group (with its
+/// private sharp-edge bounds) and the lift.
+type Recognized = (
+    SolidId,
+    FaceId,
+    (BlendCluster, SharpErrors),
+    Option<CapLift>,
+);
 
 /// `seed`'s group on the copied `solid`, recognized as it stands or, when
 /// the body's cap was lowered into its shoulder, with that cap lifted clear
@@ -236,13 +245,13 @@ fn recognize_on_copy(
     solid: SolidId,
     seed: FaceId,
 ) -> Result<Option<Recognized>, OperationsError> {
-    if let Ok(cluster) = recognize_blend_cluster(work, solid, seed) {
+    if let Ok(cluster) = recognize(work, solid, seed) {
         return Ok(Some((solid, seed, cluster, None)));
     }
     let Some((lifted, lifted_seed, lift)) = lift_joined_cap(work, solid, seed)? else {
         return Ok(None);
     };
-    let Ok(cluster) = recognize_blend_cluster(work, lifted, lifted_seed) else {
+    let Ok(cluster) = recognize(work, lifted, lifted_seed) else {
         return Ok(None);
     };
     Ok(Some((lifted, lifted_seed, cluster, Some(lift))))
@@ -344,7 +353,8 @@ fn band_group_on(
     expected_radius: f64,
     new_radius: Option<f64>,
 ) -> Result<Result<(SharpGroup, usize), Declined>, OperationsError> {
-    let Some((solid, lifted_seed, cluster, lift)) = recognize_on_copy(&mut work, solid, seed)?
+    let Some((solid, lifted_seed, (cluster, errors), lift)) =
+        recognize_on_copy(&mut work, solid, seed)?
     else {
         return Ok(Err(Declined::Unrecognized));
     };
@@ -373,9 +383,13 @@ fn band_group_on(
             .all(|&cap| rounds_own_cap(&work, &cluster, cap));
     // A group that cannot be removed to sharp is not this route's to
     // answer: the caller keeps its own refusal.
-    let Ok(restoration) =
-        remove_freshly_recognized_cluster(&mut work, solid, &cluster, RestoredArcs::Predicted)
-    else {
+    let Ok(restoration) = remove_freshly_recognized_cluster(
+        &mut work,
+        solid,
+        &cluster,
+        &errors,
+        RestoredArcs::Predicted,
+    ) else {
         let caps = if caps_named {
             source_faces(&inputs, &cluster.boundary_faces)
         } else {
@@ -389,6 +403,7 @@ fn band_group_on(
             inputs,
             seed,
             cluster,
+            errors,
             restoration,
             lift,
             recognized: (solid, lifted_seed),
@@ -929,7 +944,8 @@ fn support_group_on(
     inputs: Vec<(usize, usize)>,
     absorbed: Option<Vec<usize>>,
 ) -> Result<Result<(SharpGroup, FaceId), Declined>, OperationsError> {
-    let Some((solid, lifted_seed, cluster, lift)) = recognize_on_copy(&mut work, solid, seed)?
+    let Some((solid, lifted_seed, (cluster, errors), lift)) =
+        recognize_on_copy(&mut work, solid, seed)?
     else {
         return Ok(Err(Declined::Unrecognized));
     };
@@ -945,9 +961,13 @@ fn support_group_on(
             .all(|&cap| rounds_own_cap(&work, &cluster, cap));
     // A group that cannot be removed to sharp is not this route's to
     // answer: the caller keeps its own refusal.
-    let Ok(restoration) =
-        remove_freshly_recognized_cluster(&mut work, solid, &cluster, RestoredArcs::Predicted)
-    else {
+    let Ok(restoration) = remove_freshly_recognized_cluster(
+        &mut work,
+        solid,
+        &cluster,
+        &errors,
+        RestoredArcs::Predicted,
+    ) else {
         let caps = if caps_named {
             source_faces(&inputs, &cluster.boundary_faces)
         } else {
@@ -960,6 +980,7 @@ fn support_group_on(
         inputs,
         seed,
         cluster,
+        errors,
         restoration,
         lift,
         recognized: (solid, lifted_seed),
@@ -1342,7 +1363,7 @@ pub fn move_faces_through_neighbor_group(
     let Some(&blend) = copied.face_map.get(&blend.index()) else {
         return Ok(None);
     };
-    let Ok(cluster) = recognize_blend_cluster(&work, copied.solid, blend) else {
+    let Ok((cluster, errors)) = recognize(&work, copied.solid, blend) else {
         return Ok(None);
     };
     let Some(&seed) = selected
@@ -1362,6 +1383,7 @@ pub fn move_faces_through_neighbor_group(
         &mut work,
         copied.solid,
         &cluster,
+        &errors,
         RestoredArcs::Predicted,
     ) else {
         return Ok(None);
@@ -1371,6 +1393,7 @@ pub fn move_faces_through_neighbor_group(
         inputs,
         seed,
         cluster,
+        errors,
         restoration,
         lift: None,
         recognized: (copied.solid, seed),
@@ -1622,11 +1645,11 @@ fn group_fillet_as_is(
     }
     // The one group the chain runs into.
     let mut recognizer = super::Recognizer::new(work, &adjacency);
-    let mut cluster: Option<BlendCluster> = None;
+    let mut cluster: Option<(BlendCluster, SharpErrors)> = None;
     for &face in &touched {
         if cluster
             .as_ref()
-            .is_some_and(|cluster| cluster.member_of(face).is_some())
+            .is_some_and(|(cluster, _)| cluster.member_of(face).is_some())
         {
             continue;
         }
@@ -1648,7 +1671,7 @@ fn group_fillet_as_is(
         }
         cluster = Some(found);
     }
-    let Some(cluster) = cluster else {
+    let Some((cluster, errors)) = cluster else {
         return Ok(None);
     };
     // A selected edge bordering a member would not survive the removal.
@@ -1662,7 +1685,7 @@ fn group_fillet_as_is(
         }
     }
     let Ok(restoration) =
-        remove_freshly_recognized_cluster(work, solid, &cluster, RestoredArcs::Predicted)
+        remove_freshly_recognized_cluster(work, solid, &cluster, &errors, RestoredArcs::Predicted)
     else {
         return Ok(None);
     };
