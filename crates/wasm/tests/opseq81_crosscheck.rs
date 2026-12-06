@@ -94,12 +94,14 @@ struct Refusal {
     message: &'static str,
 }
 
-/// F7: the offset producer's assembly failure, honestly internal.
-const ASSEMBLY_REFUSAL: Refusal = Refusal {
+/// F7: the offset of a body with trimmed arcs between a plane and a
+/// cylinder, refused before construction as unsupported (still the generic
+/// `operation_failed` envelope).
+const TRIMMED_ARC_REFUSAL: Refusal = Refusal {
     code: "operation_failed",
     category: "internal",
     kernel_code: None,
-    message: "wire loop walk",
+    message: "no construction for trimmed circle edge",
 };
 
 /// A certified inward-offset collapse of a planar body.
@@ -187,7 +189,7 @@ fn cross_checks() -> Vec<CrossCheck> {
             file: "opseq81-inward-offset-fuse-untyped.json",
             signature: Signature::TerminalError {
                 op_index: 3,
-                refusal: ASSEMBLY_REFUSAL,
+                refusal: TRIMMED_ARC_REFUSAL,
             },
         },
         CrossCheck {

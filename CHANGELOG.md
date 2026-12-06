@@ -6,6 +6,19 @@ historical predecessor-line records, retained for provenance. The
 
 ## Unreleased
 
+### Offsets of trimmed curved edges: typed refusal before construction
+* **offset,operations,wasm:** `offset_solid`, `thick_solid` and
+  `offset_solid_with_face_map` refuse a body with a curved edge between two
+  distinct vertices joining faces on two different analytic carriers with
+  `OffsetError::UnsupportedTrimmedCurvedEdge` (refusal kind `Unsupported`),
+  before any topology is built. Phase 3 keeps the section of two such
+  carriers whole, and no loop strategy trims it back, so these offsets used
+  to build in full and then fail with an untyped `AssemblyFailed` (OpSeq 8.1
+  seeds `3445327923265845438`, `8285370106379019900`,
+  `12882733980404029808`). `offset_solid_v2`, its evolution forms and
+  `shell_v2` return `OperationsError::Unsupported`. Edges between faces on
+  one carrier (a sphere's equator) and NURBS carriers are unchanged.
+
 ### STL export: angular tolerance
 * **io,wasm-io:** `write_stl_with_tolerance` takes the angular cap that
   `write_stl` fixes at `DEFAULT_ANGULAR_TOL`, and `RemusIo.exportStl` /

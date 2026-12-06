@@ -137,6 +137,23 @@ pub enum OffsetError {
         reason: String,
     },
 
+    /// The source has a curved edge between two distinct vertices (an arc, a
+    /// trimmed conic or spline section) joining faces on two different
+    /// carriers. The intersection-joint builder keeps each such offset
+    /// section whole and trims only straight sections and closed rims, so it
+    /// has no construction for that boundary. Refused before any topology is
+    /// built; the distance may well be legal.
+    #[error(
+        "offset has no construction for trimmed {curve} edge {edge:?}: the intersection-joint \
+         builder rebuilds straight edges and whole closed rims only"
+    )]
+    UnsupportedTrimmedCurvedEdge {
+        /// The first such edge of the source, in solid order.
+        edge: EdgeId,
+        /// Its curve kind (`EdgeCurve::type_tag`).
+        curve: &'static str,
+    },
+
     /// The offset distance exceeds the local curvature, collapsing the solid.
     #[error("offset distance collapses the solid")]
     CollapsedSolid,
@@ -149,7 +166,9 @@ impl OffsetError {
         match self {
             Self::TopologyChange { kind, .. } => *kind,
             Self::UnsupportedMoveFace { cause, .. } => cause.refusal_kind(),
-            Self::MoveGroupMismatch { .. } => RefusalKind::Unsupported,
+            Self::MoveGroupMismatch { .. } | Self::UnsupportedTrimmedCurvedEdge { .. } => {
+                RefusalKind::Unsupported
+            }
             Self::InvalidInput { .. } | Self::FaceNotInSolid { .. } => RefusalKind::InvalidInput,
             Self::CollapsedSolid | Self::SelfIntersection { .. } => RefusalKind::Limit,
             Self::ShellInterference(interference) => interference.kind.refusal_kind(),
