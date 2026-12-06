@@ -162,10 +162,6 @@ jobs:
           path: target/cargo-timings/cargo-timing.html
           if-no-files-found: warn
           retention-days: 14
-      # nextest doesn't run doc tests, so run them separately. The rest group
-      # has compiled every workspace library.
-      - if: matrix.group == 'rest'
-        run: cargo test --workspace --profile ci-test --doc
   test-shards:
     # Partitions per group follow its share of the suite's test time.
     name: Native tests (${{ matrix.group }} ${{ matrix.shard }}/${{ matrix.total }})
@@ -212,6 +208,26 @@ jobs:
           path: target/nextest/default/junit.xml
           if-no-files-found: warn
           retention-days: 14
+  doc-tests:
+    # nextest doesn't run doc tests. Their own job keeps them off the path
+    # the native test partitions wait on.
+    name: Doc Tests
+    needs: changes
+    if: needs.changes.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The Test (rest) job saves this cache: its packages depend on every
+      # other workspace library, so it holds all their dependencies.
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          prefix-key: v1-native-workspace
+          shared-key: ci-test-rest
+          save-if: false
+      - run: cargo test --workspace --profile ci-test --doc --locked
   clippy:
     name: Clippy
     needs: changes
@@ -569,7 +585,7 @@ jobs:
   ci-pass:
     name: CI Pass
     if: always()
-    needs: [changes, repo-policy, test, test-shards, clippy, complexity-guards, approx-census, msrv, wasm, wasm-runtime, w9-preflight, wasm-size-gate, wasm-no-io, render, deny, docs]
+    needs: [changes, repo-policy, test, test-shards, doc-tests, clippy, complexity-guards, approx-census, msrv, wasm, wasm-runtime, w9-preflight, wasm-size-gate, wasm-no-io, render, deny, docs]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

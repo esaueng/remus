@@ -7,7 +7,7 @@ Deep catalog behind SKILL.md. Everything here was verified against the repo; whe
 `ci.yml` runs on `pull_request`, `merge_group`, pushes to `main` and `workflow_dispatch`. Its `checks` job calls `./.github/workflows/ci-checks.yml` from the same commit, so a CI change takes effect in its own PR. Every job runs on GitHub-hosted `ubuntu-24.04`. There, `ci-pass` (display name `CI Pass`) is an aggregate job whose `needs` list is, verbatim:
 
 ```
-[changes, repo-policy, test, test-shards, clippy, complexity-guards, approx-census, msrv, wasm, wasm-runtime, w9-preflight, wasm-size-gate, wasm-no-io, render, deny, docs]
+[changes, repo-policy, test, test-shards, doc-tests, clippy, complexity-guards, approx-census, msrv, wasm, wasm-runtime, w9-preflight, wasm-size-gate, wasm-no-io, render, deny, docs]
 ```
 
 `scripts/ci_gate.py` requires `changes` and `repo-policy` to succeed, and accepts a skipped job only when the classifier deselected its tier (`docs/ci-cadence.md`, "Tier selection"). Branch protection on `main` requires it under the context name `checks / CI Pass` (see "Repo merge settings"). The required status checks are `checks / CI Pass`, `Changed kernel requires a new version`, `commit-privacy`, `history-privacy` and `dependency-review`.
@@ -18,8 +18,9 @@ Outside the fan-in: the `wasm-size` comment job and `public-commit-metadata` in 
 |-----|--------------|---------------|--------------|
 | `changes` | Classify Changes | yes (must succeed) | `scripts/classify-ci-changes.py`: selects the tiers |
 | `repo-policy` | Repository Policy | yes (must succeed) | `python3 scripts/ci_preflight.py` (its `CHECKS` catalog): Apache lineage, `cargo fmt --all -- --check`, layer boundaries, det-hash and wildcard-arm ratchets, documentation paths and module map, product naming, publish/gauntlet workflow contracts, CI classifier, gate and native-runner tests, privacy regressions, `cargo machete`, `taplo fmt --check`; then `scripts/ci_secrets_scan.py`: `gitleaks` over the commits the run adds (`daily-validation.yml` scans the whole history) |
-| `test` | Test (group) | yes (heavy) | `scripts/ci_native.py archive --group <operations\|kernel\|rest>`: builds one package group's tests into an archive, the three groups on separate runners; doc tests in `rest` |
+| `test` | Test (group) | yes (heavy) | `scripts/ci_native.py archive --group <operations\|kernel\|rest>`: builds one package group's tests into an archive, the three groups on separate runners |
 | `test-shards` | Native tests (group i/n) | yes (heavy) | `scripts/ci_native.py run --shard i --total n`: one time-balanced partition of its group's archive each (operations 6, kernel 1, rest 2) |
+| `doc-tests` | Doc Tests | yes (heavy) | `cargo test --workspace --profile ci-test --doc` |
 | `clippy` | Clippy | yes (heavy) | `cargo clippy --all-targets --all-features -- -D warnings`; links the examples; `cargo check --manifest-path fuzz/Cargo.toml --bins` |
 | `complexity-guards` | Complexity Guards | yes (heavy) | `perf-counters` `scaling_` tests in remus-operations |
 | `approx-census` | Approximation Census | yes (heavy) | `scripts/check-approx-census.py` |
