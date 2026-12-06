@@ -6217,20 +6217,45 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
         return Ok(None);
     }
     let splits = trim.splits_domain();
-    // Each `v` knot band of a polynomial carrier reads only the `u` breaks
-    // of the trim within it, a subset of the global ones. A rational
-    // carrier's weights can vary steeply within a knot span (a 1 : 100
-    // weight ratio), which the global breaks of trim vertices in other bands
-    // happen to refine: dropping them moved an order-8 area by 1.6e-3
-    // (second re-check of #2191), so a rational carrier keeps the global
-    // breaks, as do faces with no interior `v` knot or a trim that does not
-    // split the domain.
-    let polynomial = surface.as_nurbs().is_some_and(|nurbs| !nurbs.is_rational());
-    let banded = if polynomial {
-        knot_bands(trim, splits, u_range, v_range, &knots_u, &knots_v)
-    } else {
-        None
-    };
+    // Each `v` knot band reads only the `u` breaks of the trim within it, a
+    // subset of the global ones, when the carrier's area density is proven
+    // tame over every knot span cell of the band (`density_conditioned`).
+    // Where the density can vary steeply (a 1 : 100 rational weight ratio,
+    // a parametrisation folding onto itself, a collapsed corner), trim
+    // vertices in other bands were the only refinement of that variation:
+    // dropping them moved order-8 areas by 1.6e-3 and 1.8e-5 (re-checks of
+    // #2191). Such a band reads the global breaks, as the verbatim rule
+    // reads it. Faces with no proven band (every rational carrier among
+    // them), no interior `v` knot or a trim that does not split the domain
+    // read one global band, the verbatim rule bit for bit.
+    let banded = surface.as_nurbs().and_then(|nurbs| {
+        if nurbs.is_rational() {
+            return None;
+        }
+        let mut bands = knot_bands(trim, splits, u_range, v_range, &knots_u, &knots_v)?;
+        let proven: Vec<bool> = bands
+            .iter()
+            .map(|band| density_conditioned(nurbs, u_range, band.v))
+            .collect();
+        if !proven.contains(&true) {
+            return None;
+        }
+        let mut global: Option<Option<KnotBand>> = None;
+        for (band, _) in bands
+            .iter_mut()
+            .zip(&proven)
+            .filter(|(_, proven)| !**proven)
+        {
+            let fallback = global
+                .get_or_insert_with(|| {
+                    global_knot_band(trim, splits, u_range, v_range, &knots_u, &knots_v)
+                })
+                .as_ref()?;
+            band.breaks.clone_from(&fallback.breaks);
+            band.segments = fallback.segments;
+        }
+        Some(bands)
+    });
     let bands = if let Some(bands) = banded {
         bands
     } else if let Some(band) = global_knot_band(trim, splits, u_range, v_range, &knots_u, &knots_v)
@@ -6521,6 +6546,135 @@ fn global_knot_band(
         breaks,
         segments: splits.then(|| trim.point_count()),
     })
+}
+
+/// Largest proven ratio of the area density's largest to smallest value
+/// over one knot span cell for which [`integrate_knot_aligned`] reads each
+/// `v` knot band with only its own `u` breaks.
+const MAX_DENSITY_RATIO: f64 = 32.0;
+
+/// Whether the area density `|S_u × S_v|` of a polynomial `nurbs` is proven
+/// to vary at most [`MAX_DENSITY_RATIO`]-fold over every knot span cell
+/// meeting the window: then it has no near-zero (a fold, a pole, a steep
+/// rational weight) that only trim vertices in other bands would refine,
+/// and every band's cells read it to the rule's own accuracy.
+///
+/// Over one span cell `S_u` lies in the convex hull of `p · (q + 1)`
+/// derivative control points and `S_v` in that of `(p + 1) · q`. Each hull
+/// is bounded by a cone about the mean direction of its points (half-angle
+/// from the least cosine, length at least the least projection on the axis
+/// and at most the longest point); the angle between the two partials then
+/// lies within the cones' spread about their axes' angle, which bounds
+/// `|S_u × S_v|` below. Rational carriers, degree zero and any cone that
+/// opens to a right angle are not proven.
+fn density_conditioned(nurbs: &NurbsSurface, u_range: (f64, f64), v_range: (f64, f64)) -> bool {
+    if nurbs.is_rational() {
+        return false;
+    }
+    let (p, q) = (nurbs.degree_u(), nurbs.degree_v());
+    if p == 0 || q == 0 {
+        return false;
+    }
+    let (knots_u, knots_v) = (nurbs.knots_u(), nurbs.knots_v());
+    let points = nurbs.control_points();
+    let (u0, u1) = (u_range.0.min(u_range.1), u_range.0.max(u_range.1));
+    let (v0, v1) = (v_range.0.min(v_range.1), v_range.0.max(v_range.1));
+    let mut u_window = Vec::with_capacity(p * (q + 1));
+    let mut v_window = Vec::with_capacity((p + 1) * q);
+    #[allow(clippy::cast_precision_loss)]
+    let (pf, qf) = (p as f64, q as f64);
+    for s in nonempty_spans(knots_u, p, (u0, u1)) {
+        for t in nonempty_spans(knots_v, q, (v0, v1)) {
+            u_window.clear();
+            v_window.clear();
+            for i in s - p..=s {
+                for j in t - q..=t {
+                    let (Some(point), Some(row)) =
+                        (points.get(i).and_then(|r| r.get(j)), points.get(i))
+                    else {
+                        return false;
+                    };
+                    if i < s
+                        && let Some(next) = points.get(i + 1).and_then(|r| r.get(j))
+                    {
+                        let span = knots_u[i + p + 1] - knots_u[i + 1];
+                        u_window.push((*next - *point) * (pf / span));
+                    }
+                    if j < t
+                        && let Some(next) = row.get(j + 1)
+                    {
+                        let span = knots_v[j + q + 1] - knots_v[j + 1];
+                        v_window.push((*next - *point) * (qf / span));
+                    }
+                }
+            }
+            let (Some(cone_u), Some(cone_v)) = (Cone::of(&u_window), Cone::of(&v_window)) else {
+                return false;
+            };
+            let theta = cone_u.axis.dot(cone_v.axis).clamp(-1.0, 1.0).acos();
+            let spread = cone_u.half_angle + cone_v.half_angle;
+            let (lo, hi) = (theta - spread, theta + spread);
+            if !(lo > 0.0 && hi < std::f64::consts::PI) {
+                return false;
+            }
+            let least = cone_u.least * cone_v.least * lo.sin().min(hi.sin());
+            let most = cone_u.most * cone_v.most;
+            if most.is_nan() || least.is_nan() || most > MAX_DENSITY_RATIO * least {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The nonempty knot spans `[knots[s], knots[s + 1])` of a degree-`degree`
+/// basis that meet the open interval `(lo, hi)`.
+fn nonempty_spans(
+    knots: &[f64],
+    degree: usize,
+    (lo, hi): (f64, f64),
+) -> impl Iterator<Item = usize> + '_ {
+    (degree..knots.len().saturating_sub(degree + 1))
+        .filter(move |&s| knots[s] < knots[s + 1] && knots[s] < hi && knots[s + 1] > lo)
+}
+
+/// A cone holding the convex hull of a set of vectors, for
+/// [`density_conditioned`].
+struct Cone {
+    axis: Vec3,
+    half_angle: f64,
+    /// A lower bound on the length of any vector in the hull.
+    least: f64,
+    /// An upper bound on the length of any vector in the hull.
+    most: f64,
+}
+
+impl Cone {
+    /// About the mean of the vectors' directions; `None` when a vector is
+    /// zero or not within a right angle of that mean.
+    fn of(vectors: &[Vec3]) -> Option<Self> {
+        let mut sum = Vec3::new(0.0, 0.0, 0.0);
+        for &w in vectors {
+            sum += w.normalize().ok()?;
+        }
+        let axis = sum.normalize().ok()?;
+        let (mut cos, mut least, mut most) = (1.0f64, f64::INFINITY, 0.0f64);
+        for &w in vectors {
+            let (along, length) = (w.dot(axis), w.length());
+            if along.is_nan() || along <= 0.0 {
+                return None;
+            }
+            cos = cos.min(along / length);
+            least = least.min(along);
+            most = most.max(length);
+        }
+        (!vectors.is_empty() && cos > 0.0).then(|| Self {
+            axis,
+            half_angle: cos.clamp(-1.0, 1.0).acos(),
+            least,
+            most,
+        })
+    }
 }
 
 /// The window cut into one band per `v` knot span, each with only its own

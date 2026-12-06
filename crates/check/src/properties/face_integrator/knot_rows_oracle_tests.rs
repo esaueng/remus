@@ -215,9 +215,9 @@ fn knot_aligned_rows_match_the_verbatim_reference() {
             u: knot_axis_patch_scale(surface.knots_u(), surface.domain_u()),
             v: knot_axis_patch_scale(surface.knots_v(), surface.domain_v()),
         };
-        // Rational carriers keep the global breaks, bit for bit.
-        let banded =
-            !surface.is_rational() && !interior_knots(surface.knots_v(), (0.0, 1.0)).is_empty();
+        // Carriers with no band whose area density is proven tame (rational
+        // ones among them) keep the global breaks, bit for bit.
+        let banded = any_band_proven(&surface);
         // The rule's own error on the untrimmed patch, read once per
         // surface for the orders below the kernel's.
         let mut untrimmed = Vec::new();
@@ -373,10 +373,10 @@ fn knot_aligned_rows_match_the_verbatim_reference() {
         }
     }
     assert!(cases >= 100, "the knot-aligned path must run: {cases}");
-    // Polynomial carriers with interior `v` knots (rational ones are held
-    // to the reference bit for bit instead).
+    // Proven-tame carriers with interior `v` knots (the others are held to
+    // the reference bit for bit instead).
     assert!(
-        banded_cases >= 60,
+        banded_cases >= 30,
         "the knot bands must run: {banded_cases}"
     );
 }
@@ -1142,7 +1142,92 @@ fn a_rational_carrier_keeps_the_global_breaks() {
     };
     let x = |u: f64| 100.0 * u / (1.0 + 99.0 * u);
     let exact = 0.51 + 0.49 * (x(0.06) - x(0.015));
-    let trim = UvTrim::boundary_of(&uv);
+    assert!(!any_band_proven(&s));
+    assert_global_breaks_kept(&s, &uv, exact, 1e-8 * exact);
+}
+
+/// Whether `s` is polynomial with an interior `v` knot and a `v` knot band
+/// of the unit window whose area density is proven tame: the faces
+/// `integrate_knot_aligned` reads band by band.
+fn any_band_proven(s: &NurbsSurface) -> bool {
+    let knots_v = interior_knots(s.knots_v(), (0.0, 1.0));
+    let edges: Vec<f64> = std::iter::once(0.0)
+        .chain(knots_v.iter().copied())
+        .chain(std::iter::once(1.0))
+        .collect();
+    !s.is_rational()
+        && !knots_v.is_empty()
+        && edges
+            .windows(2)
+            .any(|w| density_conditioned(s, (0.0, 1.0), (w[0], w[1])))
+}
+
+/// The third re-check's folded face (#2191): a polynomial biquadratic whose
+/// `u` partial nearly vanishes at `u = 1/2`, so its area density is
+/// `√((u − 1/2)² + 1e-8)`, trimmed with a notch above its `v` knot whose
+/// vertex at `u = 1/2` refines the band below only through the global
+/// breaks: read band by band the order-8 area moved by 1.8e-5. The density
+/// is not proven tame, so the face keeps the global breaks bit for bit.
+#[test]
+fn a_folded_carrier_keeps_the_global_breaks() {
+    let (y, z) = ([0.0, 0.25, 0.75, 1.0], [0.125, -0.125, 0.125]);
+    let s = NurbsSurface::new(
+        2,
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+        (0..3)
+            .map(|i| {
+                y.iter()
+                    .map(|&y| Point3::new(f64::from(i) / 20000.0, y, z[i as usize]))
+                    .collect()
+            })
+            .collect(),
+        vec![vec![1.0; 4]; 3],
+    )
+    .unwrap();
+    assert!(!any_band_proven(&s));
+    let uv = FaceUv {
+        boundary: UvLoop::new(
+            [
+                (0.0, 0.0),
+                (1.0, 0.0),
+                (1.0, 0.75),
+                (0.5, 0.75),
+                (0.5, 1.0),
+                (0.0, 1.0),
+                (0.0, 0.25),
+                (1.0 / 9.0, 0.25),
+                (1.0 / 9.0, 0.125),
+                (0.0, 0.125),
+            ]
+            .map(|(u, v)| Point2::new(u, v))
+            .to_vec(),
+            false,
+            false,
+        ),
+        pockets: Vec::new(),
+        bands: Vec::new(),
+        u_periodic: false,
+        hole_vs: Vec::new(),
+        seamless_outer: false,
+    };
+    // ∫ √((u − 1/2)² + c) du in closed form.
+    let c = 1e-8_f64;
+    let antiderivative = |u: f64| {
+        let x = u - 0.5;
+        let root = x.hypot(c.sqrt());
+        0.5 * (x * root + c * (x + root).ln())
+    };
+    let integral = |a: f64, b: f64| antiderivative(b) - antiderivative(a);
+    let exact = integral(0.0, 1.0) - integral(0.0, 1.0 / 9.0) / 8.0 - integral(0.5, 1.0) / 4.0;
+    assert_global_breaks_kept(&s, &uv, exact, 1e-7);
+}
+
+/// `uv` on `s` reads as the verbatim reference bit for bit at orders 3, 5
+/// and 8, and its order-8 area is within `tolerance` of `exact`.
+fn assert_global_breaks_kept(s: &NurbsSurface, uv: &FaceUv, exact: f64, tolerance: f64) {
+    let trim = UvTrim::boundary_of(uv);
     let scale = PatchScale {
         u: knot_axis_patch_scale(s.knots_u(), s.domain_u()),
         v: knot_axis_patch_scale(s.knots_v(), s.domain_v()),
@@ -1160,7 +1245,7 @@ fn a_rational_carrier_keeps_the_global_breaks() {
             boundary: None,
         };
         let old = integrate_knot_aligned_reference::<_, false>(
-            &s,
+            s,
             (0.0, 1.0),
             (0.0, 1.0),
             rule,
@@ -1173,7 +1258,7 @@ fn a_rational_carrier_keeps_the_global_breaks() {
         .unwrap()
         .unwrap();
         let new = integrate_knot_aligned::<_, false>(
-            &s,
+            s,
             (0.0, 1.0),
             (0.0, 1.0),
             rule,
@@ -1191,10 +1276,58 @@ fn a_rational_carrier_keeps_the_global_breaks() {
         );
         if order == 8 {
             assert!(
-                (new.area - exact).abs() <= 1e-8 * exact,
+                (new.area - exact).abs() <= tolerance,
                 "{} vs {exact}",
                 new.area
             );
         }
     }
+}
+
+/// Wherever `density_conditioned` passes a fixture carrier, its area density
+/// sampled on a 33 × 33 grid of every knot span cell varies at most
+/// `MAX_DENSITY_RATIO`-fold: the cone bound is a bound. The affine patch
+/// passes; the folded and rational carriers of the re-checks do not.
+#[test]
+fn the_density_gate_bounds_the_sampled_density() {
+    use super::nurbs_rows_oracle_tests::{surface, surfaces};
+    let mut passed = 0;
+    for (label, s) in surfaces().into_iter().chain([
+        ("affine", surface(1, 1, &[], &[0.5], false)),
+        (
+            "bicubic, two v knots",
+            surface(3, 3, &[0.4], &[0.3, 0.7], false),
+        ),
+    ]) {
+        if !density_conditioned(&s, (0.0, 1.0), (0.0, 1.0)) {
+            continue;
+        }
+        passed += 1;
+        let distinct = |knots: &[f64]| {
+            let mut k = knots.to_vec();
+            k.dedup();
+            k
+        };
+        let (ku, kv) = (distinct(s.knots_u()), distinct(s.knots_v()));
+        for cu in ku.windows(2) {
+            for cv in kv.windows(2) {
+                let (mut lo, mut hi) = (f64::INFINITY, 0.0f64);
+                for a in 0..=32 {
+                    for b in 0..=32 {
+                        let u = cu[0] + (cu[1] - cu[0]) * f64::from(a) / 32.0;
+                        let v = cv[0] + (cv[1] - cv[0]) * f64::from(b) / 32.0;
+                        let (su, sv) = s.partials(u, v);
+                        let density = su.cross(sv).length();
+                        lo = lo.min(density);
+                        hi = hi.max(density);
+                    }
+                }
+                assert!(
+                    hi <= MAX_DENSITY_RATIO * lo,
+                    "{label}: cell {cu:?} x {cv:?} density {lo:e}..{hi:e}"
+                );
+            }
+        }
+    }
+    assert!(passed >= 2, "the gate must pass some carriers: {passed}");
 }
