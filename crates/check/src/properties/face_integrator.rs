@@ -2950,6 +2950,13 @@ impl<'a> UvTrim<'a> {
     /// most once, so a row of the band holds at most one more span than its
     /// segment count.
     ///
+    /// A vertex also breaks a band it lies within `margin` of in `v`:
+    /// [`Self::v_spans_into`] drops spans and merges gaps no wider than a
+    /// width threshold of the window, and a span or gap that narrow which
+    /// touches a band has every vertex shaping it within that width of the
+    /// band, wherever its spans are clipped (review of #2191: a rise just
+    /// above a knot decides whether a sliver below it is kept).
+    ///
     /// One pass over the trim: each vertex finds its bands, and each segment
     /// the edges it crosses, by binary search, as `knot_crossing_breaks` does.
     fn banded_u_breaks(
@@ -2957,6 +2964,7 @@ impl<'a> UvTrim<'a> {
         u_range: (f64, f64),
         edges: &[f64],
         knots_u: &[f64],
+        margin: f64,
         limit: usize,
     ) -> Option<Vec<(Vec<f64>, usize)>> {
         let tau = std::f64::consts::TAU;
@@ -2967,6 +2975,11 @@ impl<'a> UvTrim<'a> {
             &[0.0]
         };
         let count = edges.len().saturating_sub(1);
+        // Every band holds the window's ends and the `u` knots: refuse before
+        // allocating them when that alone passes the cap.
+        if count.saturating_mul(knots_u.len().saturating_add(2)) > limit {
+            return None;
+        }
         let mut breaks: Vec<Vec<f64>> = (0..count)
             .map(|_| {
                 let mut band = vec![lo, hi];
@@ -2993,16 +3006,13 @@ impl<'a> UvTrim<'a> {
             .chain(self.bands.iter().map(|l| (l, true)));
         for (l, wraps) in loops {
             for p in &l.points {
-                // The bands whose closed range holds `p.y()`: one, or two
-                // when it lies on an interior edge; none off the window or
-                // for a NaN.
-                let above = edges.partition_point(|&k| k < p.y());
-                // `edges[above] >= p.y()` by the partition, so this is
-                // equality.
-                let on_edge = edges.get(above).is_some_and(|&k| k <= p.y());
-                let first = above.saturating_sub(1);
-                let last = if on_edge { above + 1 } else { above };
-                for band in breaks.get_mut(first..last.min(count)).unwrap_or_default() {
+                // The bands `j` whose closed range widened by `margin` holds
+                // `p.y()`: `edges[j + 1] >= y - margin` and `edges[j] <= y +
+                // margin`. None off the window or for a NaN.
+                let (y_lo, y_hi) = (p.y() - margin, p.y() + margin);
+                let first = edges[1..].partition_point(|&k| k < y_lo);
+                let last = edges[..count].partition_point(|&k| k <= y_hi);
+                for band in breaks.get_mut(first..last).unwrap_or_default() {
                     push(band, p.x());
                 }
             }
@@ -6277,7 +6287,9 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
         let mut lines = 0usize;
         for band in &bands {
             let knots_v = band.knots.as_slice();
-            // Every span lies in the window, so the global band clips nothing.
+            // The global band (the one holding the window's knots) takes the
+            // window's spans as they are.
+            let clip = band.knots.is_empty();
             let (band_lo, band_hi) = (band.v.0.min(band.v.1), band.v.0.max(band.v.1));
             for w in band.breaks.windows(2) {
                 let (u0, u1) = (w[0], w[1]);
@@ -6309,7 +6321,11 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
                             spans.push((v_range.0.min(v_range.1), v_range.0.max(v_range.1)));
                         }
                         for &(a, b) in &spans {
-                            let (a, b) = (a.max(band_lo), b.min(band_hi));
+                            let (a, b) = if clip {
+                                (a.max(band_lo), b.min(band_hi))
+                            } else {
+                                (a, b)
+                            };
                             if a >= b {
                                 continue;
                             }
@@ -6487,7 +6503,7 @@ fn global_knot_band(
 /// so a trim vertex or crossing elsewhere on the face need not cut it. Every
 /// band break is a break of the global band, so each band window is a union
 /// of global windows and, the cell count being subadditive, a band reads no
-/// more `u` abscissae than the global rule. The `v` cells at an abscissa can
+/// more `u` abscissae than the global rule, up to rounding in the cell count. The `v` cells at an abscissa can
 /// still differ by one where the abscissa moves, so the Gauss lines of a
 /// band are not bounded by the global rule's; the running count is held to
 /// the same cap either way.
@@ -6507,7 +6523,9 @@ fn knot_bands(
         .chain(knots_v.iter().copied())
         .chain(std::iter::once(v1))
         .collect();
-    let breaks = trim.banded_u_breaks(u_range, &edges, knots_u, MAX_KNOT_ALIGNED_CELLS)?;
+    // Four times the width threshold of `v_spans_into` on this window.
+    let margin = 4e-12 * (v1 - v0);
+    let breaks = trim.banded_u_breaks(u_range, &edges, knots_u, margin, MAX_KNOT_ALIGNED_CELLS)?;
     let bands = breaks
         .into_iter()
         .zip(edges.windows(2))

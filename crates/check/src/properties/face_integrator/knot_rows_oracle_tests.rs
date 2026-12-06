@@ -151,7 +151,8 @@ fn ruled_generators_agree_with_independent_tensor_quadrature() {
                     // vertex; the band-local reading is held to the rule's
                     // own error on the untrimmed patch instead.
                     let coarse = if order < 5 {
-                        4.0 * untrimmed_error(&s, rule, scale)
+                        // The volume's own error.
+                        4.0 * untrimmed_errors(&s, rule, scale)[1]
                     } else {
                         0.0
                     };
@@ -215,7 +216,34 @@ fn knot_aligned_rows_match_the_verbatim_reference() {
             v: knot_axis_patch_scale(surface.knots_v(), surface.domain_v()),
         };
         let banded = !interior_knots(surface.knots_v(), (0.0, 1.0)).is_empty();
+        // The rule's own error on the untrimmed patch, read once per
+        // surface for the orders below the kernel's.
+        let mut untrimmed = Vec::new();
+        if banded {
+            for order in [1, 3] {
+                for volume_only in [false, true] {
+                    let rule = IntegrationRule {
+                        order,
+                        adaptive: None,
+                        knots: Some((surface.knots_u(), surface.knots_v())),
+                        reference,
+                        moments: MomentRequest::for_flux(volume_only),
+                        ruled_guard: false,
+                        flux: None,
+                        cone_apex: None,
+                        boundary: None,
+                    };
+                    untrimmed.push((
+                        (order, volume_only),
+                        untrimmed_errors(&surface, rule, scale),
+                    ));
+                }
+            }
+        }
         for (trim_label, uv) in trims() {
+            // The order-20 readings depend on the request, not the order:
+            // read once per trim for each.
+            let mut truths: [Option<(FaceContribution, Vec3)>; 2] = [None, None];
             for order in [1, 3, 5, 8] {
                 for volume_only in [false, true] {
                     let old_flux = Cell::new(None);
@@ -287,10 +315,21 @@ fn knot_aligned_rows_match_the_verbatim_reference() {
                         // error. Both are held to an order-20 reading, on
                         // every field of the contribution.
                         let (old, new) = (old.as_ref().unwrap(), new.as_ref().unwrap());
-                        let (truth, truth_flux) = truth_of(&surface, rule, &trim, scale);
+                        let (truth, truth_flux) = truths[usize::from(volume_only)]
+                            .get_or_insert_with(|| truth_of(&surface, rule, &trim, scale))
+                            .clone();
                         let allowance = 2e-11 * truth.area.abs().max(1.0);
-                        let within = |new: f64, old: f64, exact: f64| {
-                            (new - exact).abs() <= 16.0 * (old - exact).abs() + allowance
+                        // Below the kernel's orders (5 and 8; order 3 reads
+                        // only the volume, as the measure's convergence
+                        // guard) a field is also allowed four times the
+                        // rule's own error on the untrimmed patch, as the
+                        // ruled-generator oracle is.
+                        let coarse = untrimmed
+                            .iter()
+                            .find(|(key, _)| *key == (order, volume_only))
+                            .map_or([0.0; 14], |(_, errors)| errors.map(|e| 4.0 * e));
+                        let within = |new: f64, old: f64, exact: f64, coarse: f64| {
+                            (new - exact).abs() <= 16.0 * (old - exact).abs() + allowance + coarse
                         };
                         let context = format!(
                             "{label}, {trim_label}, order {order}, volume_only {volume_only}"
@@ -302,7 +341,10 @@ fn knot_aligned_rows_match_the_verbatim_reference() {
                         // sides, which `within` admits.
                         for (field, exact) in fields(&truth).into_iter().enumerate() {
                             let (n, o) = (new_fields[field], old_fields[field]);
-                            assert!(within(n, o, exact), "{context}: field {field}");
+                            assert!(
+                                within(n, o, exact, coarse[field]),
+                                "{context}: field {field}: new {n:e} old {o:e} exact {exact:e}"
+                            );
                         }
                         let (old_flux, new_flux) =
                             (old_flux.get().unwrap(), new_flux.get().unwrap());
@@ -334,10 +376,14 @@ fn knot_aligned_rows_match_the_verbatim_reference() {
         "the knot bands must run: {banded_cases}"
     );
 }
-/// The volume error of `rule`'s order on the whole, untrimmed parameter
-/// square, against its order-20 reading: the rule's own error with no trim
-/// vertex to refine it.
-fn untrimmed_error(surface: &NurbsSurface, rule: IntegrationRule<'_>, scale: PatchScale) -> f64 {
+/// The error of `rule`'s order in every field of the contribution on the
+/// whole, untrimmed parameter square, against its order-20 reading: the
+/// rule's own error with no trim vertex to refine it.
+fn untrimmed_errors(
+    surface: &NurbsSurface,
+    rule: IntegrationRule<'_>,
+    scale: PatchScale,
+) -> [f64; 14] {
     let square = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
         .map(|(u, v)| Point2::new(u, v))
         .to_vec();
@@ -368,9 +414,12 @@ fn untrimmed_error(surface: &NurbsSurface, rule: IntegrationRule<'_>, scale: Pat
         )
         .unwrap()
         .unwrap()
-        .volume
     };
-    (read(rule.order) - read(20)).abs()
+    let fields = |c: &FaceContribution| {
+        super::nurbs_rows_oracle_tests::contribution_bits(c).map(f64::from_bits)
+    };
+    let (coarse, fine) = (fields(&read(rule.order)), fields(&read(20)));
+    std::array::from_fn(|k| (coarse[k] - fine[k]).abs())
 }
 
 /// An order-20 reading (the Gauss table's highest) of the verbatim
@@ -389,7 +438,6 @@ fn truth_of(
         (0.0, 1.0),
         IntegrationRule {
             order: 20,
-            moments: MomentRequest::VolumeAreaAndFlux,
             ruled_guard: false,
             flux: Some(&flux),
             ..rule
@@ -630,6 +678,7 @@ fn knot_band_breaks_are_a_subset_of_the_global_breaks() {
 /// Each band's breaks and segment count, read band by band from the whole
 /// trim: the one-pass builder's specification.
 fn band_by_band(
+    margin: f64,
     trim: &UvTrim<'_>,
     u_range: (f64, f64),
     band: (f64, f64),
@@ -659,7 +708,8 @@ fn band_by_band(
         .chain(trim.bands.iter().map(|l| (l, true)));
     for (l, wraps) in loops {
         for p in &l.points {
-            if p.y() >= band.0 && p.y() <= band.1 {
+            // Within `margin` of the closed band.
+            if band.1 >= p.y() - margin && band.0 <= p.y() + margin {
                 push(p.x());
             }
         }
@@ -731,7 +781,7 @@ fn one_pass_knot_bands_match_a_band_by_band_scan() {
                 continue;
             };
             for band in &bands {
-                let (breaks, segments) = band_by_band(&trim, (0.0, 1.0), band.v, &knots_u);
+                let (breaks, segments) = band_by_band(4e-12, &trim, (0.0, 1.0), band.v, &knots_u);
                 assert_eq!(
                     band.breaks.iter().map(|b| b.to_bits()).collect::<Vec<_>>(),
                     breaks,
@@ -787,7 +837,67 @@ fn a_sliver_across_a_knot_keeps_its_part_in_each_band() {
         hole_vs: Vec::new(),
         seamless_outer: false,
     };
-    let trim = UvTrim::boundary_of(&uv);
+    assert_matches_global_rule(&s, &uv);
+}
+
+/// The reviewer's second sliver (re-check of #2191): a strip 2⁻⁴⁰ below and
+/// 2⁻⁴⁵ above the knot `v = 0.5`, under the window's width threshold except
+/// where a narrow rise above the knot (to 2⁻³⁹) lifts it over. Whether the
+/// strip below the knot is kept depends on the rise's vertices, which lie in
+/// the band above; the band below must break at them too, or its abscissae
+/// miss the kept piece entirely.
+#[test]
+fn a_rise_above_a_knot_breaks_the_band_below_it() {
+    use super::nurbs_rows_oracle_tests::surface;
+    let s = surface(1, 1, &[], &[0.5], false);
+    let (low, top, peak) = (
+        0.5 - 2f64.powi(-40),
+        0.5 + 2f64.powi(-45),
+        0.5 + 2f64.powi(-39),
+    );
+    let uv = FaceUv {
+        boundary: UvLoop::new(
+            [
+                (0.0, low),
+                (1.0, low),
+                (1.0, top),
+                (0.2501, top),
+                (0.25, peak),
+                (0.2499, top),
+                (0.0, top),
+            ]
+            .map(|(u, v)| Point2::new(u, v))
+            .to_vec(),
+            false,
+            false,
+        ),
+        pockets: Vec::new(),
+        bands: Vec::new(),
+        u_periodic: false,
+        hole_vs: Vec::new(),
+        seamless_outer: false,
+    };
+    assert_matches_global_rule(&s, &uv);
+}
+
+/// The banded rule reads `uv` on `s` (it must take the band path) within a
+/// millionth of the verbatim global rule's area, which is positive.
+fn assert_matches_global_rule(s: &NurbsSurface, uv: &FaceUv) {
+    let trim = UvTrim::boundary_of(uv);
+    let knots_u = interior_knots(s.knots_u(), (0.0, 1.0));
+    let knots_v = interior_knots(s.knots_v(), (0.0, 1.0));
+    assert!(
+        knot_bands(
+            &trim,
+            trim.splits_domain(),
+            (0.0, 1.0),
+            (0.0, 1.0),
+            &knots_u,
+            &knots_v
+        )
+        .is_some(),
+        "the band path must run"
+    );
     let scale = PatchScale {
         u: knot_axis_patch_scale(s.knots_u(), s.domain_u()),
         v: knot_axis_patch_scale(s.knots_v(), s.domain_v()),
@@ -804,7 +914,7 @@ fn a_sliver_across_a_knot_keeps_its_part_in_each_band() {
         boundary: None,
     };
     let old = integrate_knot_aligned_reference::<_, false>(
-        &s,
+        s,
         (0.0, 1.0),
         (0.0, 1.0),
         rule,
@@ -817,7 +927,7 @@ fn a_sliver_across_a_knot_keeps_its_part_in_each_band() {
     .unwrap()
     .unwrap();
     let new = integrate_knot_aligned::<_, false>(
-        &s,
+        s,
         (0.0, 1.0),
         (0.0, 1.0),
         rule,
@@ -834,5 +944,40 @@ fn a_sliver_across_a_knot_keeps_its_part_in_each_band() {
         "{} vs {}",
         new.area,
         old.area
+    );
+}
+
+/// Every band holds the window's ends and the `u` knots, so 4,096 bands over
+/// 4,095 `u` knots pass the break cap before any trim is read: the builder
+/// refuses before allocating them (re-check of #2191).
+#[test]
+fn knot_bands_refuse_past_the_cap_before_allocating_them() {
+    let uv = FaceUv {
+        boundary: UvLoop::new(
+            [(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)]
+                .map(|(u, v)| Point2::new(u, v))
+                .to_vec(),
+            false,
+            false,
+        ),
+        ..FaceUv::default()
+    };
+    let trim = UvTrim::boundary_of(&uv);
+    #[allow(clippy::cast_precision_loss)]
+    let knots = |n: usize| (1..n).map(|k| k as f64 / n as f64).collect::<Vec<_>>();
+    let edges: Vec<f64> = std::iter::once(0.0)
+        .chain(knots(4096))
+        .chain(std::iter::once(1.0))
+        .collect();
+    assert_eq!(edges.len() - 1, 4096);
+    assert!(
+        trim.banded_u_breaks(
+            (0.0, 1.0),
+            &edges,
+            &knots(4096),
+            0.0,
+            MAX_KNOT_ALIGNED_CELLS
+        )
+        .is_none()
     );
 }
