@@ -52,7 +52,7 @@ jobs:
         run: |
           python3 -m unittest discover -s scripts/perf/face-drag-session -p 'test_compare_preview.py'
           node scripts/perf/face-drag-session/drag_session_bench.test.cjs
-      - uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21 # v2.90.4
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: wasm-pack@0.15.0
       - name: Build and qualify baseline packages
