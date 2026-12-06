@@ -215,7 +215,9 @@ fn knot_aligned_rows_match_the_verbatim_reference() {
             u: knot_axis_patch_scale(surface.knots_u(), surface.domain_u()),
             v: knot_axis_patch_scale(surface.knots_v(), surface.domain_v()),
         };
-        let banded = !interior_knots(surface.knots_v(), (0.0, 1.0)).is_empty();
+        // Rational carriers keep the global breaks, bit for bit.
+        let banded =
+            !surface.is_rational() && !interior_knots(surface.knots_v(), (0.0, 1.0)).is_empty();
         // The rule's own error on the untrimmed patch, read once per
         // surface for the orders below the kernel's.
         let mut untrimmed = Vec::new();
@@ -371,8 +373,10 @@ fn knot_aligned_rows_match_the_verbatim_reference() {
         }
     }
     assert!(cases >= 100, "the knot-aligned path must run: {cases}");
+    // Polynomial carriers with interior `v` knots (rational ones are held
+    // to the reference bit for bit instead).
     assert!(
-        banded_cases >= 100,
+        banded_cases >= 60,
         "the knot bands must run: {banded_cases}"
     );
 }
@@ -1085,4 +1089,112 @@ fn widened_vertices_are_charged_before_they_are_stored() {
     );
     let stored = BAND_ENTRIES_STORED.with(std::cell::Cell::get);
     assert!(stored <= limit, "stored {stored} entries past the cap");
+}
+
+/// The second re-check's rational face (#2191): a degree-one carrier whose
+/// `u` weights run 1 : 100 (`x = 100u / (1 + 99u)`, area density `x′`), one
+/// `v` knot at 0.5, trimmed to `v = 0.51` with a step up to `v = 1` over
+/// `0.015 < u < 0.06`. The step's vertices refine the steep weight variation
+/// below the knot only through the global breaks: read band by band the
+/// order-8 area moved by 1.6e-3. A rational carrier keeps the global breaks,
+/// so the reading is the verbatim reference's bit for bit, within 1e-8 of
+/// the closed form at order 8.
+#[test]
+fn a_rational_carrier_keeps_the_global_breaks() {
+    let s = NurbsSurface::new(
+        1,
+        1,
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        (0..2)
+            .map(|i| {
+                [(0.0, 0.0), (0.5, 0.0), (0.5, 0.5)]
+                    .iter()
+                    .map(|&(y, z)| Point3::new(f64::from(i), y, z))
+                    .collect()
+            })
+            .collect(),
+        vec![vec![1.0; 3], vec![100.0; 3]],
+    )
+    .unwrap();
+    let uv = FaceUv {
+        boundary: UvLoop::new(
+            [
+                (0.0, 0.0),
+                (1.0, 0.0),
+                (1.0, 0.51),
+                (0.06, 0.51),
+                (0.06, 1.0),
+                (0.015, 1.0),
+                (0.015, 0.51),
+                (0.0, 0.51),
+            ]
+            .map(|(u, v)| Point2::new(u, v))
+            .to_vec(),
+            false,
+            false,
+        ),
+        pockets: Vec::new(),
+        bands: Vec::new(),
+        u_periodic: false,
+        hole_vs: Vec::new(),
+        seamless_outer: false,
+    };
+    let x = |u: f64| 100.0 * u / (1.0 + 99.0 * u);
+    let exact = 0.51 + 0.49 * (x(0.06) - x(0.015));
+    let trim = UvTrim::boundary_of(&uv);
+    let scale = PatchScale {
+        u: knot_axis_patch_scale(s.knots_u(), s.domain_u()),
+        v: knot_axis_patch_scale(s.knots_v(), s.domain_v()),
+    };
+    for order in [3, 5, 8] {
+        let rule = IntegrationRule {
+            order,
+            adaptive: None,
+            knots: Some((s.knots_u(), s.knots_v())),
+            reference: Point3::new(0.13, -0.27, 0.41),
+            moments: MomentRequest::Full,
+            ruled_guard: false,
+            flux: None,
+            cone_apex: None,
+            boundary: None,
+        };
+        let old = integrate_knot_aligned_reference::<_, false>(
+            &s,
+            (0.0, 1.0),
+            (0.0, 1.0),
+            rule,
+            -1.0,
+            &trim,
+            scale,
+            (s.knots_u(), s.knots_v()),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let new = integrate_knot_aligned::<_, false>(
+            &s,
+            (0.0, 1.0),
+            (0.0, 1.0),
+            rule,
+            -1.0,
+            &trim,
+            scale,
+            (s.knots_u(), s.knots_v()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            super::nurbs_rows_oracle_tests::contribution_bits(&new),
+            super::nurbs_rows_oracle_tests::contribution_bits(&old),
+            "order {order}"
+        );
+        if order == 8 {
+            assert!(
+                (new.area - exact).abs() <= 1e-8 * exact,
+                "{} vs {exact}",
+                new.area
+            );
+        }
+    }
 }

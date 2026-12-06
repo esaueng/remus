@@ -6217,11 +6217,21 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
         return Ok(None);
     }
     let splits = trim.splits_domain();
-    // Each `v` knot band reads only the `u` breaks of the trim within it, a
-    // subset of the global ones; with no interior `v` knot (or a trim that
-    // does not split the domain) the one global band is read as before.
-    let bands = if let Some(bands) = knot_bands(trim, splits, u_range, v_range, &knots_u, &knots_v)
-    {
+    // Each `v` knot band of a polynomial carrier reads only the `u` breaks
+    // of the trim within it, a subset of the global ones. A rational
+    // carrier's weights can vary steeply within a knot span (a 1 : 100
+    // weight ratio), which the global breaks of trim vertices in other bands
+    // happen to refine: dropping them moved an order-8 area by 1.6e-3
+    // (second re-check of #2191), so a rational carrier keeps the global
+    // breaks, as do faces with no interior `v` knot or a trim that does not
+    // split the domain.
+    let polynomial = surface.as_nurbs().is_some_and(|nurbs| !nurbs.is_rational());
+    let banded = if polynomial {
+        knot_bands(trim, splits, u_range, v_range, &knots_u, &knots_v)
+    } else {
+        None
+    };
+    let bands = if let Some(bands) = banded {
         bands
     } else if let Some(band) = global_knot_band(trim, splits, u_range, v_range, &knots_u, &knots_v)
     {
