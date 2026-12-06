@@ -18,7 +18,8 @@
 //!   face's boundary, the hole's own seam line included. Arcs were kept by
 //!   testing their midpoint against the cap's bounding box, so when the seam
 //!   landed in the box's corner outside the disc a sliver arc beyond the cap
-//!   survived as a stray section edge.
+//!   survived as a stray section edge. A cap that is one whole circle is
+//!   now read in closed form instead (`phase_ff/disc_cap.rs`).
 //!
 //! The oracle is independent of the kernel: the removed volume is the
 //! integral of the post's height over the hole's disc, in closed form for the
@@ -274,14 +275,15 @@ fn hole_on_the_cap_outline_cuts_at_every_seam_angle() {
     }
 }
 
-/// The plane-outline drop through production dispatch: a slab whose top is
+/// A straight outline through production dispatch: a slab whose top is
 /// the diagonal rectangle `|x + y| ≤ 1` by `|x − y| ≤ 4` (1 thick), cut by
 /// a unit cylinder on its middle. The cylinder's circle on the top crosses
 /// the rectangle at 0°, 90°, 180° and 270°, evenly spaced hits the
 /// closed-circle collector would set aside as an inscribed polygon; a
 /// straight outline is trimmed at its exact line crossings instead, at
-/// every seam angle of the cylinder off those crossings. The removed
-/// volume is the disc's part inside the strip, `1 + π/2`.
+/// every seam angle of the cylinder off those crossings, and never reaches
+/// the split-circle writer's disc-cap test. The removed volume is the
+/// disc's part inside the strip, `1 + π/2`.
 #[test]
 fn diagonal_slab_hole_cuts_exactly_whatever_the_seam() {
     use remus_operations::primitives::make_box;
