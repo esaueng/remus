@@ -5,7 +5,8 @@
 //! split fails to tile it, discarded a wire loop, and has no chart rescue
 //! (`SectionDropScope::unrescued_partitions`). Every case below meets that
 //! report at #2151 (`48d96977`): the move boolean rung's slab fuse once per
-//! history move, and the chamfer cutter's booleans eight times. Before #2151
+//! failing face move (a history move or the edit itself), and the chamfer
+//! cutter's booleans eight times. Before #2151
 //! the same uncertified partitions built bodies that matched their twins. The
 //! report is kept. The chart rescues now certify these walls (#2173 for the
 //! slab fuses, which place straight sections and rulings, and the
@@ -17,8 +18,9 @@
 //! 48 and 283. Seed 280 rung 5 is pinned in
 //! `regress_move_face_past_boss_slab_fuse.rs`, and the OpenZCAD R5.001 cutter
 //! in `regress_lug_oversize_cutter.rs`. Each result is checked against its
-//! closed-form volume and the twin built fresh, with strict validation, a
-//! watertight mesh and ray-cast probes.
+//! closed-form volume, with strict validation, a watertight mesh and ray-cast
+//! probes. The three direct edits are also compared with the twin built
+//! fresh at the edited parameters.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
