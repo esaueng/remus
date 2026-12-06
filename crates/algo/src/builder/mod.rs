@@ -2338,9 +2338,10 @@ fn on_ruling_trim(
 /// within tolerance), and no point is decided.
 ///
 /// Otherwise the sample, then the middle of either outer outline's chart
-/// box, then the middle of each stretch of the face along a few chart
-/// columns, longest first ([`crate::chart_trim::column_middles`]), is kept
-/// only when both
+/// box, then candidates along a few chart columns
+/// ([`crate::chart_trim::column_middles`]: the outer outline's middle on
+/// each, then the middle of every stretch of the face between its loops),
+/// is kept only when both
 /// of these decide it on the face, inside the outer outline and outside
 /// every hole:
 ///
@@ -2360,6 +2361,10 @@ fn on_ruling_trim(
 /// do not is refused: a model curve's projection into the chart has no
 /// simple bound on its developed chord error, so it is never read as part
 /// of a p-curve outline.
+/// Chart columns [`on_chart_trim`] scans for a sample when the box middles
+/// are off the face.
+const SCAN_COLUMNS: usize = 8;
+
 fn on_chart_trim(
     topo: &Topology,
     face_id: FaceId,
@@ -2370,9 +2375,6 @@ fn on_chart_trim(
     use crate::chart_trim::{
         ChartLoop, PcurveOutline, chart_loop, exclusion_loop, pcurve_outline, wire_has_pcurves,
     };
-    /// Chart columns scanned for a sample when the box middles are off the
-    /// face.
-    const SCAN_COLUMNS: usize = 8;
     let undecided = || {
         AlgoError::ClassificationFailed(
             "no interior sample decided on a trimmed cylinder face".into(),
@@ -2480,9 +2482,10 @@ fn on_chart_trim(
     // The box middle can lie off the face too: a boss wall whose lower part
     // on one side is notched out where a block meets it, the notch rising
     // past half the wall's height, holds the middle in the notch, and a hole
-    // can hold it as well. Try the middle of every stretch of the face (in
-    // its outer outline, out of its holes) along a few chart columns,
-    // longest first, each decided like the sample.
+    // can hold it as well. Try a few chart columns, each candidate decided
+    // like the sample: first the outer outline's middle on each, then the
+    // middle of every stretch of the face (in its outer outline, out of its
+    // holes), so a hole can add candidates but never take one away.
     for (u, v) in crate::chart_trim::column_middles(&outlines, SCAN_COLUMNS) {
         let point = surface.evaluate(u, v);
         if on_face(&outlines, &pcurves, point) {
@@ -3485,6 +3488,99 @@ mod tests {
         let point = on_ruling_trim(&topo, wall, sample, tol).unwrap();
         let (u, v) = surface.project_point(point);
         assert!(on_wall((u, v)), "{u} {v} is off the wall");
+    }
+
+    /// The hole-aware column scan only adds candidates after the outer-only
+    /// ones; it never loses a point those decide. A radius-10 wall, chart
+    /// `[0, 3] × [0, 10]`, every edge stated at tolerance `0.1`, holed by
+    /// `[0.1, 2.9] × [0.15, 4]`, by `[1.45, 1.55] × [4.9, 5.1]` over the box
+    /// middle, and beside each scan column `uₖ` by `[uₖ + 0.007, uₖ + 0.03] ×
+    /// [6.9, 7.1]`. The outer outline's middle on each column, `(uₖ, 5)`, is
+    /// on the face and clear of every loop. The face's own stretches on a
+    /// column end at the first hole: their middles, `(uₖ, 0.075)` and
+    /// `(uₖ, 7)`, lie within the tolerance of the rim and of the column's
+    /// hole, so on their own they decide nothing.
+    #[test]
+    fn a_hole_aware_column_scan_keeps_the_outer_outline_middles() {
+        use crate::ruling_trim::tests::chart_face;
+        use remus_math::curves::Ellipse3D;
+        use remus_math::surfaces::CylindricalSurface;
+        use remus_topology::edge::EdgeCurve;
+        let surface =
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 10.0)
+                .unwrap();
+        let tol = Tolerance::new();
+        let rectangle = |(a, b): (f64, f64), (c, d): (f64, f64)| {
+            vec![
+                ((a, c), (a, d), false),
+                ((a, d), (b, d), true),
+                ((b, d), (b, c), false),
+                ((a, c), (b, c), true),
+            ]
+        };
+        let outer = vec![
+            ((0.0, 0.0), (3.0, 0.0), true),
+            ((3.0, 0.0), (3.0, 10.0), false),
+            ((0.0, 10.0), (3.0, 10.0), true),
+            ((0.0, 10.0), (0.0, 0.0), false),
+        ];
+        #[allow(clippy::cast_precision_loss)]
+        let columns: Vec<f64> = (0..SCAN_COLUMNS)
+            .map(|k| 3.0 * (k as f64 + 0.5) / SCAN_COLUMNS as f64)
+            .collect();
+        let mut loops = vec![
+            outer,
+            rectangle((0.1, 2.9), (0.15, 4.0)),
+            rectangle((1.45, 1.55), (4.9, 5.1)),
+        ];
+        loops.extend(
+            columns
+                .iter()
+                .map(|&u| rectangle((u + 0.007, u + 0.03), (6.9, 7.1))),
+        );
+        let chains: Vec<&[_]> = loops.iter().map(Vec::as_slice).collect();
+        let mut topo = Topology::new();
+        let wall = chart_face(&mut topo, &surface, &chains);
+        let face = topo.face(wall).unwrap().clone();
+        let edges: Vec<_> = std::iter::once(face.outer_wire())
+            .chain(face.inner_wires().iter().copied())
+            .flat_map(|wire| {
+                topo.wire(wire)
+                    .unwrap()
+                    .edges()
+                    .iter()
+                    .map(remus_topology::OrientedEdge::edge)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for &edge in &edges {
+            topo.edge_mut(edge)
+                .unwrap()
+                .set_tolerance(Some(0.1))
+                .unwrap();
+        }
+        let rim = topo.edge_mut(edges[0]).unwrap();
+        rim.set_curve(EdgeCurve::Ellipse(
+            Ellipse3D::new_with_ref(
+                surface.origin(),
+                surface.axis(),
+                surface.radius(),
+                surface.radius(),
+                surface.x_axis(),
+            )
+            .unwrap(),
+        ));
+        rim.set_trim(Some((0.0, 3.0)));
+        assert!(
+            crate::ruling_trim::RulingTrim::read(&topo, topo.face(wall).unwrap(), tol).is_none()
+        );
+        let sample = surface.evaluate(1.5, 5.0);
+        let point = on_ruling_trim(&topo, wall, sample, tol).unwrap();
+        let (u, v) = surface.project_point(point);
+        assert!(
+            columns.iter().any(|&c| (u - c).abs() <= 1e-9) && (v - 5.0).abs() <= 1e-9,
+            "{u} {v} is not an outer outline middle"
+        );
     }
 
     /// A boundary ruling whose stated tolerance is `0.002001` (its p-curve

@@ -184,12 +184,18 @@ impl ChartLoop {
 }
 
 /// Candidate interior points of a face bounded by `loops` (the outer
-/// outline first, then its holes), in the chart: on each of `columns` chart
-/// lines `u = const` evenly spaced across the outer outline's box, the
-/// middle of every stretch of that line inside the outer outline and
-/// outside every hole (even–odd over all their crossings, each hole read at
-/// every periodic image of the line within its own lift), longest stretch
-/// first.
+/// outline first, then its holes), in the chart, on `columns` chart lines
+/// `u = const` evenly spaced across the outer outline's box.
+///
+/// First, on each column, the middle of the longest stretch of the line
+/// inside the outer outline alone (even–odd over its crossings), longest
+/// first: holes ignored, so a column a hole crosses can offer a point in
+/// the hole. Then the middle of every stretch of each column inside the
+/// outer outline and outside every hole (even–odd over all their
+/// crossings, each hole read at every periodic image of the line within its
+/// own lift), longest first, less any point already offered. The first
+/// list never depends on the holes, so adding the second only adds
+/// candidates after it.
 ///
 /// Candidates only, read off the sampled outlines: a caller that needs a
 /// point on the face decides each one before using it.
@@ -207,13 +213,34 @@ pub fn column_middles(loops: &[ChartLoop], columns: usize) -> Vec<(f64, f64)> {
             }
         }
     };
-    let mut found: Vec<(f64, (f64, f64))> = Vec::new();
+    // The stretches between consecutive pairs of sorted `levels`, as
+    // `(length, middle)`.
+    let stretches = |levels: &mut Vec<f64>, u: f64| {
+        levels.compact_sort_by(f64::total_cmp);
+        levels
+            .chunks_exact(2)
+            .map(|pair| {
+                (
+                    pair[1] - pair[0],
+                    (u, 0.5f64.mul_add(pair[1] - pair[0], pair[0])),
+                )
+            })
+            .filter(|&(length, _)| length > 0.0)
+            .collect::<Vec<_>>()
+    };
+    let mut longest: Vec<(f64, (f64, f64))> = Vec::with_capacity(columns);
+    let mut every: Vec<(f64, (f64, f64))> = Vec::new();
     for k in 0..columns {
         #[allow(clippy::cast_precision_loss)]
         let f = (k as f64 + 0.5) / columns as f64;
         let u = (outer.hi.x() - outer.lo.x()).mul_add(f, outer.lo.x());
         let mut levels = Vec::new();
         crossings(outer, u, &mut levels);
+        longest.extend(
+            stretches(&mut levels.clone(), u)
+                .into_iter()
+                .max_by(|a, b| a.0.total_cmp(&b.0)),
+        );
         for hole in &loops[1..] {
             // The images of the line within the hole's lift: a lift spans at
             // most a few periods, so the count is small and finite.
@@ -229,16 +256,20 @@ pub fn column_middles(loops: &[ChartLoop], columns: usize) -> Vec<(f64, f64)> {
                 crossings(hole, TAU.mul_add(turn as f64, u), &mut levels);
             }
         }
-        levels.compact_sort_by(f64::total_cmp);
-        for pair in levels.chunks_exact(2) {
-            let length = pair[1] - pair[0];
-            if length > 0.0 {
-                found.push((length, (u, 0.5f64.mul_add(length, pair[0]))));
-            }
+        every.extend(stretches(&mut levels, u));
+    }
+    longest.compact_sort_by(|a, b| b.0.total_cmp(&a.0));
+    every.compact_sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut found: Vec<(f64, f64)> = longest.into_iter().map(|(_, uv)| uv).collect();
+    let offered = found.len();
+    for (_, uv) in every {
+        let same =
+            |q: &(f64, f64)| q.0.to_bits() == uv.0.to_bits() && q.1.to_bits() == uv.1.to_bits();
+        if !found[..offered].iter().any(same) {
+            found.push(uv);
         }
     }
-    found.compact_sort_by(|a, b| b.0.total_cmp(&a.0));
-    found.into_iter().map(|(_, uv)| uv).collect()
+    found
 }
 
 /// Whether `surface`'s chart is periodic in `v` as well as `u`. `None` for

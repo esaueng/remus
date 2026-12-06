@@ -11745,11 +11745,12 @@ fn emit_split_circle_arcs(
     // Beside a rim round, that sliver runs within a hair of the partner's
     // real section over the round, tangent to it at the rim, and the
     // partner's chart cannot tell the two apart. The plane face's outline,
-    // read exactly, proves such a span off the face, every part of it the
-    // outline is not within the band of read on its outer side: the
-    // collector can set crossings aside (four evenly spaced hits read as an
-    // inscribed polygon), and a span holding one runs in and out of the
-    // face, while one that only passes near an edge does not.
+    // read exactly, proves such a span off the face: no root with an
+    // outline edge inside it, and every part of it the outline is not within
+    // the band of read on its outer side. The collector can set crossings
+    // aside (four evenly spaced hits read as an inscribed polygon), and a
+    // span holding one runs in and out of the face, however close together;
+    // one that only passes near an edge, with no root there, does not.
     let plane_outline = contacts.face.and_then(|plane| {
         plane_section_certificate::OutlineSide::read(
             topo,
@@ -11804,8 +11805,9 @@ fn emit_split_circle_arcs(
 
         let t_mid = (t0 + t1) * 0.5;
         let mid_3d = circle.evaluate(t_mid);
-        // Dropped off the plane face only when every stretch of the span
-        // clear of the outline is proved outside it.
+        // Dropped off the plane face only when no root of the section with
+        // an outline edge lies inside the span (but at its ends) and every
+        // stretch of it clear of the outline is proved outside.
         let on_pair = in_both(mid_3d)
             && !plane_outline
                 .as_ref()

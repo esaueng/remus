@@ -1118,19 +1118,15 @@ fn a_point_past_a_disc_inside_its_box_is_proved_off_the_outline() {
     }
 }
 
-/// A near miss is not a crossing. The face is the union of `[−3, 3] ×
-/// [0.6, 3]` and `[1 + 5e-8, 3] × [−3, 0.6]`; the unit circle crosses it
-/// only at `(±0.8, 0.6)`. Its lower arc, through `(0, −1)`, is off the face
-/// all the way, though near `(1, 0)` it passes within the band of the edge
-/// `x = 1 + 5e-8` without crossing it. The upper arc is on the face.
-#[test]
-fn a_span_that_only_grazes_an_edge_is_still_proved_off_the_outline() {
+/// The face `[−3, 3] × [0.6, 3]` ∪ `[1 + offset, 3] × [−3, 0.6]`, its outline
+/// read against the unit circle about the origin, and the circle's lower and
+/// upper spans between its crossings at `(±0.8, 0.6)`.
+fn notched_by(offset: f64) -> (OutlineSide, Circle3D, (f64, f64), (f64, f64)) {
     let tol = Tolerance::new();
-    let gap = 5e-8;
     let corners = [
         (-3.0, 0.6),
-        (1.0 + gap, 0.6),
-        (1.0 + gap, -3.0),
+        (1.0 + offset, 0.6),
+        (1.0 + offset, -3.0),
         (3.0, -3.0),
         (3.0, 3.0),
         (-3.0, 3.0),
@@ -1141,6 +1137,21 @@ fn a_span_that_only_grazes_an_edge_is_still_proved_off_the_outline() {
     let circle = Circle3D::new(Point3::new(0.0, 0.0, 0.0), Z, 1.0).unwrap();
     let section = EdgeCurve::Circle(circle.clone());
     let outline = OutlineSide::read(&topo, face, &section, tol).expect("a straight outline");
+    let t = |x: f64, y: f64| circle.project(Point3::new(x, y, 0.0));
+    let (right, left) = (t(0.8, 0.6), t(-0.8, 0.6));
+    let lower = (left, right + TAU * f64::from(u8::from(right < left)));
+    let upper = (right, left + TAU * f64::from(u8::from(left < right)));
+    (outline, circle, lower, upper)
+}
+
+/// A near miss is not a crossing. With the edge at `x = 1 + 5e-8` the unit
+/// circle crosses the outline only at `(±0.8, 0.6)`. Its lower arc, through
+/// `(0, −1)`, is off the face all the way, though near `(1, 0)` it passes
+/// within the band of that edge without crossing it. The upper arc is on
+/// the face.
+#[test]
+fn a_span_that_only_grazes_an_edge_is_still_proved_off_the_outline() {
+    let (outline, circle, lower, upper) = notched_by(5e-8);
     // The near miss is within the band: it is a stretch, not a gap.
     let near_miss = circle.project(Point3::new(1.0, 0.0, 0.0));
     assert!(
@@ -1150,13 +1161,41 @@ fn a_span_that_only_grazes_an_edge_is_still_proved_off_the_outline() {
             .any(|stretch| stretch.clearance(near_miss) == 0.0),
         "the near miss is not within the band"
     );
-    let t = |x: f64, y: f64| circle.project(Point3::new(x, y, 0.0));
-    let (right, left) = (t(0.8, 0.6), t(-0.8, 0.6));
-    let lower = (left, right + TAU * f64::from(u8::from(right < left)));
-    let upper = (right, left + TAU * f64::from(u8::from(left < right)));
     assert!(
         outline.span_outside(lower),
         "the lower arc kept on the face"
+    );
+    assert!(
+        !outline.span_outside(upper),
+        "the upper arc proved off the face"
+    );
+}
+
+/// A shallow dip into the face is a crossing, however close its two ends
+/// lie. With the edge at `x = 1 − 5e-8` the lower arc enters the face at
+/// `(1 − 5e-8, −3.16e-4)` and leaves it at `(1 − 5e-8, 3.16e-4)`: both
+/// crossings and the whole dip lie in one stretch within the band of that
+/// edge, and the gaps either side of it read outside. The arc is not
+/// proved off the face, nor is the upper one.
+#[test]
+fn a_span_dipping_into_the_face_within_the_band_is_not_proved_off_it() {
+    let (outline, circle, lower, upper) = notched_by(-5e-8);
+    let dip = circle.project(Point3::new(1.0, 0.0, 0.0));
+    let stretch = outline
+        .near
+        .iter()
+        .find(|stretch| stretch.clearance(dip) == 0.0)
+        .expect("the dip is within the band");
+    let inside: Vec<f64> = outline
+        .roots
+        .iter()
+        .copied()
+        .filter(|&t| stretch.clearance(t) == 0.0)
+        .collect();
+    assert_eq!(inside.len(), 2, "two crossings in the stretch: {inside:?}");
+    assert!(
+        !outline.span_outside(lower),
+        "the lower arc dropped though it dips into the face"
     );
     assert!(
         !outline.span_outside(upper),

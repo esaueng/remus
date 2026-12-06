@@ -1613,9 +1613,16 @@ pub(super) struct OutlineSide {
     frame: PlaneFrame,
     outline: Vec<PlanarLoopEdge>,
     band: f64,
+    /// Assembly welds two vertices nearer than this.
+    weld: f64,
     /// Where the section runs within the band of an outline edge, in its
     /// own parameter: every point it crosses the outline at lies in one.
     near: Vec<Span>,
+    /// The section's parameter at every root it has with an outline edge
+    /// (its carrier's, the band past the edge's ends included), each from
+    /// the edge's closed form: a tangency is one, a crossing is one, and a
+    /// near miss inside the band is none.
+    roots: Vec<f64>,
 }
 
 impl OutlineSide {
@@ -1647,7 +1654,9 @@ impl OutlineSide {
             frame,
             outline: read.outline,
             band: model.band,
+            weld: model.weld,
             near: read.stretches.iter().map(|stretch| stretch.span).collect(),
+            roots: read.roots.iter().map(|root| root.t).collect(),
         })
     }
 
@@ -1655,17 +1664,37 @@ impl OutlineSide {
     /// section the outline was read against, at most a turn apart) is
     /// proved to lie outside the outline.
     ///
-    /// The section changes side of the outline only where it crosses it,
-    /// and every crossing lies in a closed-form stretch within the band of
-    /// an outline edge. Between those stretches the span runs in gaps
-    /// farther than the band from the outline, each wholly on one side; the
-    /// span is off the face when every gap's middle is proved outside. A
-    /// stretch the section only grazes (a near miss inside the band) has
-    /// outside gaps on both sides and does not keep the span; one it
-    /// crosses at (a crossing the caller did not split at, e.g. one the
-    /// collector set aside) has an inside gap beyond it and does. A span
-    /// with no gap at all, within the band throughout, is never proved off.
+    /// The section changes side of the outline only where it meets it, and
+    /// every such point lies in a closed-form stretch within the band of an
+    /// outline edge. Between those stretches the span runs in gaps farther
+    /// than the band from the outline, each wholly on one side. The span is
+    /// off the face when
+    ///
+    /// - no root of the section with an outline edge lies inside it, other
+    ///   than at its ends (within the weld of either, the vertex the span
+    ///   was split at): every stretch it overlaps is then one the section
+    ///   only passes near, never through, so the span stays on one side of
+    ///   the outline across it; and
+    /// - every gap's middle is proved outside.
+    ///
+    /// A near miss inside the band (no root) does not keep the span; a
+    /// crossing or a tangency there does, however close the two crossings
+    /// of a shallow dip into the face lie and whatever side the gaps
+    /// beside them read. A span with no gap at all, within the band
+    /// throughout, is never proved off.
     pub(super) fn span_outside(&self, (t0, t1): (f64, f64)) -> bool {
+        let (start, end) = (self.conic.point(t0), self.conic.point(t1));
+        let at_an_end = |t: f64| {
+            let p = self.conic.point(t);
+            (p - start).length() <= self.weld || (p - end).length() <= self.weld
+        };
+        if self
+            .roots
+            .iter()
+            .any(|&t| (t - t0).rem_euclid(TAU) <= t1 - t0 && !at_an_end(t))
+        {
+            return false;
+        }
         let mut near: Vec<(f64, f64)> = self
             .near
             .iter()
