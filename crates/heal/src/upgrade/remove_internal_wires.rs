@@ -7,12 +7,12 @@ use remus_topology::solid::SolidId;
 
 use crate::HealError;
 
-/// Boundary entities no longer reachable from the repaired solid.
+/// Boundary entities no longer reachable from any solid or sheet.
 #[derive(Debug, Clone, Default)]
 pub struct RemovedWireHistory {
-    /// Edges used by removed inner wires and absent from every result shell.
+    /// Edges used by removed inner wires and absent from every live body.
     pub edges: Vec<remus_topology::EdgeId>,
-    /// Their vertices absent from every result shell.
+    /// Their vertices absent from every live body.
     pub vertices: Vec<remus_topology::VertexId>,
 }
 
@@ -35,7 +35,7 @@ pub fn remove_internal_wires(topo: &mut Topology, solid_id: SolidId) -> Result<u
 
 /// Remove inner wires and record their consumed boundary entities.
 ///
-/// Shared edges and vertices still reachable in the solid are not consumed.
+/// Shared edges and vertices still reachable in any solid or sheet stay live.
 /// The records describe result membership, not deletion from the arena.
 ///
 /// # Errors
@@ -46,7 +46,9 @@ pub fn remove_internal_wires_with_history(
     solid_id: SolidId,
 ) -> Result<(usize, RemovedWireHistory), HealError> {
     let mut history = RemovedWireHistory::default();
-    let removed = remove_internal_wires_impl(topo, solid_id, Some(&mut history))?;
+    let removed = remus_topology::transaction::run_transacted(topo, |topo| {
+        remove_internal_wires_impl(topo, solid_id, Some(&mut history))
+    })?;
     Ok((removed, history))
 }
 
@@ -80,15 +82,12 @@ fn remove_internal_wires_impl(
         }
     }
 
-    if let Some(history) = history {
-        for edge in remus_topology::explorer::solid_edges(topo, solid_id)? {
-            edges.remove(&edge);
-        }
-        for vertex in remus_topology::explorer::solid_vertices(topo, solid_id)? {
-            vertices.remove(&vertex);
-        }
-        history.edges = edges.into_iter().collect();
-        history.vertices = vertices.into_iter().collect();
+    if let Some(history) = history
+        && !edges.is_empty()
+    {
+        let (live_edges, live_vertices) = crate::shared::live_boundary_entities(topo)?;
+        history.edges = edges.difference(&live_edges).copied().collect();
+        history.vertices = vertices.difference(&live_vertices).copied().collect();
         history.edges.compact_sort_by_key(|edge| edge.index());
         history
             .vertices
@@ -202,6 +201,44 @@ mod tests {
         assert_eq!(topo.face(outer_face).unwrap().inner_wires().len(), 0);
         assert_eq!(topo.face(inner_face).unwrap().inner_wires().len(), 0);
     }
+    #[test]
+    fn removed_wire_history_preserves_entities_used_by_another_solid() {
+        let mut topo = Topology::new();
+        let face = add_face_with_n_inner_wires(&mut topo, Point3::new(0.0, 0.0, 0.0), 2);
+        let shared = topo.face(face).unwrap().inner_wires()[0];
+        let other_face = topo.add_face(Face::new(
+            shared,
+            Vec::new(),
+            FaceSurface::Plane {
+                normal: Vec3::new(0.0, 0.0, 1.0),
+                d: 0.0,
+            },
+        ));
+        let shell = topo.add_shell(Shell::new(vec![face]).unwrap());
+        let other_shell = topo.add_shell(Shell::new(vec![other_face]).unwrap());
+        let solid = topo.add_solid(Solid::new(shell, vec![]));
+        let other = topo.add_solid(Solid::new(other_shell, vec![]));
+        let shared_edges = remus_topology::explorer::solid_edges(&topo, other).unwrap();
+        let shared_vertices = remus_topology::explorer::solid_vertices(&topo, other).unwrap();
+
+        let (n, history) = remove_internal_wires_with_history(&mut topo, solid).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(topo.face(other_face).unwrap().outer_wire(), shared);
+        assert!(
+            history
+                .edges
+                .iter()
+                .all(|edge| !shared_edges.contains(edge))
+        );
+        assert!(
+            history
+                .vertices
+                .iter()
+                .all(|vertex| !shared_vertices.contains(vertex))
+        );
+        assert_eq!((history.edges.len(), history.vertices.len()), (3, 3));
+    }
+
     #[test]
     fn removed_wire_history_preserves_shared_edges_and_vertices() {
         let mut topo = Topology::new();
