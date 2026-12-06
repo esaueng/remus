@@ -11,7 +11,7 @@ needs an error-controlled rule, not a partition change.
 
 Baseline: `main` at `7d6f7cf`. Measurements come from a prototype kept out of
 the tree (§7). Timings are native `profiling` medians on the deep dive's
-machine.
+machine. Revision 2 answers a design review (§10).
 
 ## 1. Problem
 
@@ -28,15 +28,9 @@ Each interval gets `order` Gauss abscissas. Each abscissa integrates its
 accepted `v` spans, cut at the `v` knots, with the fixed `v` rule.
 
 Curved trim edges are sampled at `TRIM_SAMPLES = 128` points, so the vertex
-breaks dominate. On holder validation (32 face readings):
-
-| `u` breaks | Breaks | Gauss rows |
-|---|---:|---:|
-| as on `main` | 6 138 | 31 190 |
-| knots, knot crossings, corners and `u` extrema only | 533 | 4 475 |
-
-Every row is a full `v` integral, so the vertex breaks are about 86 % of
-the 451 094 Gauss lines.
+breaks dominate. Holder validation integrates 451 094 Gauss lines on
+`main`, and 63 756 with the breaks of §3.1. The vertex breaks are about
+86 % of the work.
 
 The vertex breaks make the rule exact for the polygon. The documented
 contract is: "the quadrature is exact for the polylines these outlines are,
@@ -44,30 +38,32 @@ so the whole residual of a trimmed curved face is their chord error". That
 contract hides two errors the rule does not control:
 
 1. **Chord error.** A 128-gon hole on a flat carrier reads 1.6e-4 of the face
-   area off the true circle at every order (§5.2). On the holder, reading
-   the limits on an interpolant of the same samples moves the solid volume
-   by 1.6e-7.
+   area off the true circle at every order (§5.2).
 2. **`u` quadrature error on steep carriers.** Nothing refines where the area
    density varies quickly. `main` is accurate there only where trim vertices
    happen to subdivide `u`. On a rational carrier with weights 1 : 1000, a
-   hole near the steep side reads 1.1e-2 off at order 8 (§5.2).
+   hole near the steep side reads 1.1e-2 off at order 8 and 3.4e-1 at
+   order 3 (§5.2).
 
 #2191 made the breaks band-local and lost the incidental refinement. Its
 counterexamples (1.6e-3 and 1.8e-5) are the second error made visible.
 
 ## 2. Goals
 
-- Remove the polygon-vertex breaks, since they are the cost.
-- Replace the incidental accuracy with a stated, controlled one: an a
-  posteriori estimate per cell, refined until it meets a tolerance tied to
-  the face.
-- Every closed-form face the integrator measures today reads at least as
-  accurately as on `main`. The steep and curved cases read more accurately.
+- Remove the polygon-vertex breaks that come from sampling, since they are
+  the cost.
+- Replace the incidental accuracy with a controlled one: an a posteriori
+  error *estimate*, refined until its sum meets a tolerance tied to the
+  face.
+- Read every oracle the integrator is tested against at least as accurately
+  as `main`. The steep and curved cases read more accurately.
 - On the holder, cost at least 2× less in Gauss lines on validation,
   mass and the face move.
 
 Non-goals:
 
+- **Certification.** The estimate is the difference of two quadrature
+  rules. It is not a bound (§3.4).
 - Changing the `v` rule, which stays exactly as on `main`.
 - Changing the analytic boundary readings (`cylinder_green`, `cone_green`,
   planar Green), which do not use this rule.
@@ -78,85 +74,168 @@ Non-goals:
 ### 3.1 `u` breaks
 
 `u` breaks only where the row function `F(u) = ∫ f(u, v) dv` over the
-accepted spans loses smoothness for a reason other than sampling:
+accepted spans can lose smoothness:
 
 - interior `u` knots (unchanged);
-- abscissas where the trim crosses an interior `v` knot (unchanged);
-- loop vertices where the polygon turns by more than a corner threshold
-  (0.15 rad in the prototype, in the face's normalized `uv`);
-- loop vertices that are `u` extrema, where a span appears or vanishes.
-  Projection noise along iso-`u` edges makes many of these (up to 149 on one
-  holder face). They are cheap and are kept.
+- abscissas where a span limit crosses an interior `v` knot, computed on
+  the limit actually integrated (§3.2). Crossings at a segment's end count:
+  a dropped sample may lie exactly on a knot;
+- **every edge junction**: the polygon points where one trim edge ends and
+  the next begins;
+- every sample that turns by more than 0.15 rad in the face's normalized
+  `uv`;
+- every `u` extremum of a loop, where a span appears or vanishes.
 
-The interior sample vertices of a smooth trim edge are no longer breaks.
+Only the interior samples of one curved edge, turning less than the
+threshold, stop being breaks.
 
-### 3.2 Smooth span limits
+Junctions come from the sampler, not from geometry.
+`wire_polygon_curve_sampled` knows where each edge's samples begin and
+returns those indices with the polygon. A straight-edged feature is
+therefore always resolved exactly as on `main`, however shallow its
+corners: the review's 1.5e-4-high peak on a flat top reads to 7e-16.
 
-With chord limits, `F` has a kink at every dropped vertex. A Gauss rule
+The angle test is a second line of defence against a junction the sampler
+does not report. The prototype matches vertex projections geometrically
+instead, and that missed the holder's domain corners. The angle test
+caught them (§5.4).
+
+Projection noise along iso-`u` edges makes many `u` extrema (up to 149 on
+one holder face). They are kept; §3.3 lets the slivers between them pass
+cheaply.
+
+### 3.2 Span limits
+
+With chord limits, `F` has a kink at every dropped sample. A Gauss rule
 integrates the kinks to chord-error accuracy only. Worse, a Gauss–Kronrod
 estimate sees the kinks as error and refines towards the sample spacing
-everywhere (§5.3).
+everywhere (§5.4).
 
-The limits are therefore read on a C¹ cubic Hermite interpolant of the trim
-samples, not on their chords:
+The limits between dropped samples are therefore read on a **monotone C¹
+cubic Hermite interpolant** of the samples:
 
-- On each segment, the crossing `v` is the Hermite cubic in `u` through the
-  segment's ends. Each end's slope comes from the nonuniform three-point
-  formula, which is exact for quadratics.
-- The slope falls back to the chord slope where the three-point stencil
-  turns back in `u` (an extremum) or bends past the corner threshold.
+- Each segment's crossing `v` is the Hermite cubic in `u` through the
+  segment's ends.
+- An interior sample's slope is the nonuniform three-point slope, exact for
+  quadratics, limited as Steffen's method limits it:
+  `sign(s₀) · min(2|s₀|, 2|s₁|, |p|)`, where `s₀` and `s₁` are the
+  adjacent secants and `p` is the three-point slope. It is 0 where the
+  secants change sign.
+- At junctions, corners and `u` extrema the slope is the segment's own
+  secant.
 
-The samples lie on the true trim, so the limits now follow it to `O(s³)`
-instead of `O(s²)`. The interpolant changes `v` limits only. Membership,
-parity and span order are still decided on the polygon. A later stage
-could evaluate limits on the true p-curves (§8, item 5).
+Each cubic is then monotone between its end values. That fixes three
+things:
+
+- it crosses a `v` level exactly when its chord does, and only once;
+- the knot-crossing breaks keep the chord's count, and are found on the
+  cubic by bisection;
+- it never leaves its segment's `v` range. The review's overshoot above a
+  `v` knot the chord never reaches cannot happen.
+
+In smooth regions the limits follow the true trim to `O(s³)` instead of
+`O(s²)`.
+
+**Membership and order stay on the polygon.** Each cut carries its chord
+value and its curved value. Cuts are sorted and classified (in or out,
+pocket parity, band strands) on the chord values exactly as on `main`.
+The accepted spans then end at the curved values.
+
+**Reorder fallback.** A monotone cubic still deviates from its chord, so
+another loop passing within that deviation can change the curved order.
+When any abscissa of a cell sees the curved cuts out of the chord order,
+the whole cell is read by `main`'s rule:
+
+- chord limits;
+- every polygon vertex inside the cell as a break;
+- the fixed Gauss order.
+
+That reading is exact for the polygon and needs no estimate. The review's
+strip, 1e-3 thick over a sampled curve, takes this path in 12 cells. No
+span is negative and no hole is erased.
+
+Wrapping loops keep chord limits on their first and last segments, as the
+prototype does; the period shift there is not interpolated.
 
 ### 3.3 Error control
 
-Each `u` interval between breaks is tiled into cells exactly as today. On
-each cell, the integrator evaluates the rows at the 2m+1 Gauss–Kronrod
-abscissas. Every requested moment (area, volume, moments, vector area) is
-read twice: by the m-point Gauss rule and by the (2m+1)-point Kronrod rule
-that extends it.
+Each `u` interval between breaks is tiled into initial cells exactly as
+today. On each cell the integrator evaluates the rows at the 2m+1
+Gauss–Kronrod abscissas. Every requested moment (area, volume, first and
+second moments, vector area) is read twice: by the m-point Gauss rule and
+by the (2m+1)-point Kronrod rule that extends it.
 
 - **Pairing.** m = max(2, ⌈(2p − 2)/3⌉) for a requested order p, and the
-  Kronrod value is reported. K_{2m+1} is exact to degree 3m + 1 ≥ 2p − 1, so
-  it is at least as exact as the requested Gauss rule. A cell costs 7 rows at
-  p = 5 and 11 at p = 8, against 5 and 8.
-- **Acceptance.** A cell is accepted when every moment's Gauss–Kronrod
-  difference is within its budget. The budget for a moment is
-  `τ · S / n₀`, where:
-  - `S` is that moment's absolute magnitude summed over the initial cells;
-  - `n₀` is the number of initial cells.
+  Kronrod value is reported. K_{2m+1} is exact to degree 3m + 1 ≥ 2p − 1,
+  so it is at least as exact as the requested Gauss rule. A cell costs 7
+  rows at p = 5 and 11 at p = 8, against 5 and 8.
+- **Estimate.** For each field of a cell, `e = max(0, |G − K| − 64 ε M)`,
+  where `M` is the cell's Kronrod integral of the field's absolute value.
+  A difference at the rounding level of the cell's own magnitude is not
+  error.
+- **Budget.** For each moment, take `S` as the absolute magnitude summed
+  over the initial cells. A vector or tensor moment uses the largest of
+  its components' `S`, so the criterion is frame-independent. A component
+  that is zero in this frame (the holder's `ny` and `qyz` read about
+  1e-23) is not held to a zero budget.
+- **Global refinement**, as QUADPACK's QAG does it. Refinement stops when,
+  for every moment, the sum of `e` over all live cells is at most `τ · S`.
+  Until then, the cell with the largest normalized estimate is bisected.
 
-  A cell that fails is bisected, down to a depth cap. The whole face
-  stops refining at a cell cap.
+The sum, not each cell, is held to the budget. Accepted estimates therefore
+total at most `τ · S` per moment; an inherited per-cell allowance had no
+such bound. Noise slivers along iso-`u` edges contribute their tiny
+absolute error to the sum and are never split. A real jump halves its
+error with every split. A per-cell budget proportional to the cell's width
+fails both ways (§5.4).
 
-The budget is **absolute per cell**, not relative to the cell's own
-magnitude. With a cell-relative test, the noise slivers along iso-`u`
-edges (cells 1e-8 wide whose rows change by O(1) across them) can never
-pass. Both halves of every split fail again, and the holder grew to 13–25
-million lines (§5.3). With the absolute budget, a sliver passes at once,
-because its whole contribution is below the budget. A real jump costs one
-chain of bisections, linear in depth.
+**Work.**
 
-**Caps.**
+- The initial cells' lines are counted before any row is evaluated, as
+  `main`'s preflight counts them. Above `MAX_KNOT_ALIGNED_CELLS`'s line
+  budget, the face takes the same refusal and `knot_axis::retry` as on
+  `main`, at no evaluation cost. The review's 520 × 520-span face refuses
+  with 0 lines on both.
+- Refinement lines count against the same budget.
+- Caps: depth 30, and live cells at most 16·n₀ + 1024, where n₀ is the
+  number of initial cells. The constant lets small faces with few initial
+  cells converge; the order-3 steep holes need up to 289 cells.
 
-- Depth 30.
-- Accepted cells at most 16·n₀ + 64; beyond that, cells are accepted as read.
-- The existing `MAX_KNOT_ALIGNED_CELLS` line budget, with its refusal and
-  `knot_axis::retry`, is unchanged.
+**Cap fallback.** If refinement reaches either cap or the line budget, the
+face is read again by `main`'s rule: vertex breaks, chord limits and fixed
+order, under `main`'s own work policy. A reading is never accepted
+silently at a cap. The fallback is counted and disclosed, for example
+through the existing `ReadingCertificate`, and its rate over the fixture
+corpus is reported. No holder face reaches a cap.
 
-A face that reaches the cell cap should be disclosed, for example through
-the existing `ReadingCertificate`, so callers can decline it as they decline
-the work-cap refusal.
+**Tolerance.** τ = 1e-8. On the holder, τ = 1e-9 reads every face, volume
+and mass identically (§5.1). The remaining shift from `main` is the
+limits', not the quadrature's. `PropertiesOptions`' adaptive tolerance maps
+onto τ when the caller asks for one.
 
-**Tolerance.** τ = 1e-8 of the face's own magnitude for the fixed rule. The
-trim interpolation error (3e-7 to 7e-6 of the face area on the §5.2
-faces at 128 samples) stays the larger term. `PropertiesOptions`' adaptive tolerance
-maps onto τ when the caller asks for one.
+### 3.4 What the estimate does not do
 
-### 3.4 Kronrod tables
+`|G − K|` estimates the error of the Gauss rule from samples. A feature
+narrower than the node spacing that both rules miss stays missed.
+
+The review's witness puts weights 1 : 1e12 on a degree-1 carrier. Half the
+face's `x` range then lies in `u < 1e-12`. `main` and the proposed rule
+both read area 0.5 for a true 0.75, at every order. No rule that samples
+`u` sees it.
+
+Two consequences:
+
+- The rule claims no accuracy a sampled rule cannot have. Its accuracy
+  claim is the oracle evidence of §5, and that it never reads worse than
+  `main` on it.
+- Validation's orientation check (stage 4) must not certify a sign from
+  the estimate. It needs a certificate of its own, such as bounds on the
+  integrand.
+
+A carrier-conditioning check (the weight ratio within a span) would catch
+the witness's family. It is separate work: `main` has the same blind spot.
+
+### 3.5 Kronrod tables
 
 Gauss–Kronrod nodes and weights for m = 1..=20 go into
 `remus_math::quadrature` beside the Gauss tables.
@@ -186,49 +265,53 @@ The generator ships with the tables, and a test re-checks exactness in
   makes itself. Keeping it is correct but pays twice (§5.1, volume).
   Stage 3 reads the integrator's estimate instead.
 - **Validation's orientation check** needs the sign of a shell's volume.
-  It does not need 1e-8. A sign certified against the estimate is the deep
-  dive's third option, and a later stage.
+  It does not need 1e-8, but it does need a certificate the estimate is
+  not (§3.4). That is stage 4.
 
 ## 5. Measurements
 
-### 5.1 Holder lines
+### 5.1 Holder lines and accuracy
+
+Gauss lines:
 
 | Rule | Validation | Volume | Mass | Face move |
 |---|---:|---:|---:|---:|
 | `main` | 451 094 | 721 747 | 721 762 | 451 094 |
-| Breaks of §3.1 only, no control | 63 636 | 101 813 | 101 832 | 63 636 |
-| §3.1–3.3, same-order pair, Gauss reported, τ = 1e-8 | 175 584 | 321 442 | 256 380 | — |
-| §3.1–3.3 as proposed, τ = 1e-8 | 145 858 | 456 618 | 181 787 | 145 858 |
-| §3.1–3.3 as proposed, τ = 1e-9 | 230 250 | 743 326 | 263 592 | 230 250 |
+| Breaks of §3.1 only, chord limits, no control | 63 756 | 102 005 | 102 024 | 63 756 |
+| Proposed, τ = 1e-8 | 98 437 | 348 727 | 140 964 | 98 661 |
+| Proposed, τ = 1e-9 | 144 852 | 619 638 | 156 100 | 144 670 |
 
 Notes:
 
-- The proposed rule is 3.1× fewer lines on validation and the move, and
-  4.0× on mass.
-- Volume is 1.6× fewer only, because its order-3 guard reading refines
-  with a degree-2 pair. That is the stage-3 item.
-- Wall time follows lines. Breaks alone measured 2.46× on validation,
-  2.34× on volume, 2.75× on mass and 2.22× on the move. Both builds carried
-  the prototype's switches, so `main` read slower than in the deep dive;
-  only the ratios are quoted.
-- Smooth limits cost about 3 %.
-- The prototype's Kronrod path is unoptimized: fresh accumulators per row.
-  Its wall times are not quoted.
+- At τ = 1e-8 the proposed rule is 4.6× fewer lines on validation and the
+  move, and 5.1× on mass.
+- Volume is 2.1× fewer only. Its order-3 guard reading refines with a
+  degree-2 pair; that is the stage-3 item.
+- No face reached a cap. No cell needed the reorder fallback.
+- Wall time followed lines for breaks alone in the first prototype, whose
+  breaks were within 1 % of these: 2.46× on validation, 2.34× on volume,
+  2.75× on mass and 2.22× on the move. Both builds carried the prototype's
+  switches, so `main` read slower than in the deep dive; only the ratios
+  are quoted.
+- The prototype's Kronrod path is unoptimized: fresh accumulators per row,
+  and environment switches read per call. Its wall times are not quoted.
 
-Holder accuracy against `main`:
+Shift from `main`:
 
 | Rule | Worst face area | Volume | Mass | Centroid | `Ixx` |
 |---|---:|---:|---:|---:|---:|
-| Breaks only | 3.4e-9 | 2.1e-11 | 1.2e-12 | 6.3e-12 | 4.4e-13 |
-| §3.1–3.3 | 2.5e-8 | 1.6e-7 | 1.6e-7 | 1.1e-7 | 7.9e-9 |
+| Breaks only | 8.5e-10 | 2.1e-11 | 1.2e-12 | 6.3e-12 | 4.4e-13 |
+| Proposed, τ = 1e-8 | 3.8e-8 | 1.5e-7 | 1.5e-7 | 1.0e-7 | 5.4e-9 |
+| Proposed, τ = 1e-9 | 3.8e-8 | 1.5e-7 | 1.5e-7 | 1.0e-7 | 5.4e-9 |
 
 `main`'s own spread between orders 5 and 16 is 2.9e-10 per face.
 
-The proposed rule's shift is the chord error moved. The holder has no
-closed form, so the direction is established on the closed-form faces
-of §5.2.
+The two tolerances agree to every printed digit, so the proposed shift is
+the move from chord to curved limits, not quadrature error. The holder has
+no closed form; the direction is established on the closed-form faces of
+§5.2.
 
-### 5.2 Closed-form oracles against the true curved face
+### 5.2 Closed-form oracles
 
 The steep-carrier cases use the rational carrier from #2191's first
 counterexample:
@@ -236,85 +319,126 @@ counterexample:
 - degree 1 in `u` with weights 1 : w, so the area density is
   `w / (1 + (w − 1) u)²`;
 - unit `v` speed;
-- a 128-gon circular hole at (c, 0.42) of radius r.
+- a circular hole of radius r at (c, 0.42), sampled at 128 points with one
+  edge junction (the seam).
 
 Truth is `1 − ∫∫_disk density`. The polar substitution `u = c + r sin θ`
 makes the integrand smooth, and a 200 000-panel Simpson sum evaluates it.
 
 Relative area error (lines):
 
-| Case | Order | `main` | Breaks only | + smooth limits | + control (τ = 1e-10) |
+| Case | Order | `main` | Breaks only | + monotone limits | Proposed, τ = 1e-8 |
 |---|---:|---:|---:|---:|---:|
-| w = 1, c = 0.5, r = 0.3 | 5 | 1.6e-4 (5 813) | 1.2e-4 (707) | 2.0e-5 (705) | 7.0e-6 (60 929) |
-| | 8 | 1.6e-4 (9 300) | 1.5e-4 (1 130) | 4.1e-6 (1 130) | 7.0e-6 (78 093) |
-| w = 100, c = 0.12, r = 0.1 | 5 | 1.1e-5 (8 597) | 6.1e-5 (864) | 7.9e-5 (864) | 2.9e-6 (55 384) |
-| | 8 | 3.0e-5 (13 752) | 1.5e-5 (1 384) | 1.8e-5 (1 384) | 2.9e-6 (70 043) |
-| w = 100, c = 0.2, r = 0.15 | 5 | 1.9e-3 (7 926) | 1.9e-3 (906) | 1.9e-3 (906) | 1.7e-6 (50 060) |
-| | 8 | 3.5e-6 (12 680) | 3.1e-6 (1 452) | 2.5e-5 (1 452) | 1.7e-6 (53 914) |
-| w = 1000, c = 0.1, r = 0.08 | 5 | 9.9e-2 (8 746) | 1.0e-1 (792) | 1.0e-1 (792) | 3.6e-7 (43 427) |
-| | 8 | 1.1e-2 (13 996) | 1.1e-2 (1 270) | 1.1e-2 (1 270) | 3.6e-7 (44 529) |
+| w = 1, c = 0.5, r = 0.3 | 3 | 1.6e-4 (3 483) | | | 3.7e-6 (19 250) |
+| | 5 | 1.6e-4 (5 813) | 1.3e-4 (707) | 1.5e-5 (705) | 3.7e-6 (21 879) |
+| | 8 | 1.6e-4 (9 300) | 1.5e-4 (1 130) | 2.0e-6 (1 130) | 3.6e-6 (22 101) |
+| w = 100, c = 0.12, r = 0.1 | 3 | 2.3e-3 (5 159) | | | 1.4e-6 (40 138) |
+| | 5 | 1.1e-5 (8 597) | 6.1e-5 (864) | 7.9e-5 (864) | 1.4e-6 (23 564) |
+| | 8 | 3.0e-5 (13 752) | 1.5e-5 (1 384) | 1.8e-5 (1 384) | 1.4e-6 (19 677) |
+| w = 100, c = 0.2, r = 0.15 | 3 | 3.7e-2 (4 756) | | | 8.1e-7 (34 765) |
+| | 5 | 1.9e-3 (7 926) | 1.9e-3 (906) | 1.9e-3 (906) | 8.1e-7 (17 039) |
+| | 8 | 3.5e-6 (12 680) | 3.1e-6 (1 452) | 2.2e-5 (1 452) | 8.1e-7 (15 628) |
+| w = 1000, c = 0.1, r = 0.08 | 3 | 3.4e-1 (5 248) | | | 1.7e-7 (45 082) |
+| | 5 | 9.9e-2 (8 746) | 9.9e-2 (792) | 9.9e-2 (863) | 1.7e-7 (19 357) |
+| | 8 | 1.1e-2 (13 996) | 1.1e-2 (1 270) | 1.1e-2 (1 382) | 1.7e-7 (15 338) |
 
-The last column used the same-order pair with the Gauss value reported.
-Its floor of 3e-7 to 7e-6 is the Hermite limits' own error.
+- The proposed rule reads every case, at every order, to 1.7e-7 to 3.7e-6.
+  That floor is the monotone limits' interpolation error at 128 samples,
+  the same at orders 3, 5, 8 and 20, so the quadrature has converged.
+- `main` ranges from 3.5e-6 to 3.4e-1 on the same faces.
+- Breaks alone, or breaks with monotone limits, are no better than `main`
+  in kind (within 2–7× of it either way). Neither is a safe change without
+  control.
+- The proposed rule costs 1.1× to 8.6× `main`'s lines on these small
+  adversarial faces (§6).
 
-Breaks alone are no worse than `main` in kind: within 2–7× of it, either
-way. They are not a safe change by themselves. With control, every case
-improves, by 2× (where `main` was already close) to 275 000×. These small
-adversarial faces cost more lines than `main` (§6).
+#2191's counterexamples, `|area − closed form|`, proposed rule at τ = 1e-8
+(lines):
 
-#2191's counterexamples, `|area − closed form|`, proposed pairing at
-τ = 1e-8:
-
-| Case | Order | `main` (lines) | Proposed (lines) |
+| Case | Order | `main` | Proposed |
 |---|---:|---:|---:|
-| Rational 1 : 100, step above the knot | 3 | 1.1e-3 (291) | 2.2e-16 (16 275) |
-| | 8 | 2.0e-9 (776) | 5.6e-16 (2 563) |
-| Folded density `√((u − ½)² + 1e-8)` | 5 | 3.2e-8 (630) | 2.4e-8 (34 482) |
-| | 8 | 2.4e-8 (1 008) | 1.6e-8 (54 186) |
+| Rational 1 : 100, step above the knot | 3 | 1.1e-3 (291) | 3.3e-16 (20 105) |
+| | 5 | 6.0e-6 (485) | 1.1e-16 (5 439) |
+| | 8 | 2.0e-9 (776) | 4.4e-16 (2 365) |
+| Folded density `√((u − ½)² + 1e-8)` | 3 | 4.0e-8 (378) | 8.0e-13 (2 870) |
+| | 5 | 3.2e-8 (630) | 1.3e-12 (3 626) |
+| | 8 | 2.4e-8 (1 008) | 7.6e-12 (4 730) |
 
 Breaks alone read both bit for bit as on `main`: their trims are
-rectangles, and every vertex is a corner. The folded face's remaining error
-is the closed form's own precision; #2191 tested it to 1e-7.
+rectangles, and every vertex is a junction. The folded face's 2–4e-8 is
+`main`'s own quadrature error, which the proposed rule removes. (The first
+revision attributed its residual to the closed form's precision; the
+review recomputed the antiderivative at 50 digits and it agrees within
+3e-17.)
 
-### 5.3 What did not work
+### 5.3 The review's witnesses
 
-| Variant | Holder validation lines | Why |
-|---|---:|---|
-| Control on chord limits, cell-relative budget, τ = 1e-8 | 13.2 M | Kinks at every dropped vertex read as error |
-| Smooth limits, cell-relative budget, τ = 1e-6 | 1.40 M | Iso-`u` noise slivers never pass a relative test (depth cap reached at u = 0 and u = 1) |
-| Chord limits, absolute budget, τ = 1e-10 | 548 k | Kinks again, at the tighter tolerance |
-| Smooth limits, absolute budget, τ = 1e-10 | 382 k | Workable, but no saving at that tolerance |
+| Witness | `main` | Proposed |
+|---|---|---|
+| Weights 1 : 1e12 hide half of `x` in `u < 1e-12` (area 0.75) | 0.5 at every order | 0.5 at every order (§3.4) |
+| A straight-edged peak 1.5e-4 high, every turn below 0.15 rad (area 0.50000075) | exact to 1.2e-14 | exact to 6.7e-16 |
+| Sampled curve under a flat top, `v` knot at 0.501 | the polygon | the monotone curve through the samples; it never reaches the knot, and nothing is reordered |
+| Sampled curve 1e-3 below a straight top, within the interpolant's deviation | the polygon | 12 cells read as the polygon, the rest on the curve; 1.5e-5 from the polygon, no negative span |
+| 520 × 520 spans, a rectangle over the whole domain | refused, 0 lines | refused, 0 lines |
+
+All five are prototype tests and become regression tests in stage 2.
+
+### 5.4 What did not work
+
+| Variant | Result | Why |
+|---|---|---|
+| Control on chord limits, cell-relative budget, τ = 1e-8 | 13.2 M holder validation lines | Kinks at every dropped sample read as error |
+| Smooth limits, cell-relative budget, τ = 1e-6 | 1.40 M | Iso-`u` noise slivers never pass a relative test |
+| Chord limits, absolute per-cell budget, τ = 1e-10 | 548 k | Kinks again, at the tighter tolerance |
+| Absolute per-cell budget `τS/n₀` inherited by both halves (revision 1) | 145 858 | Accepted estimates can sum past `τS` (review finding 1) |
+| Budget proportional to cell width | folded face capped at depth 30 | Rounding noise and slivers scale with width too, and never pass |
+| Each component its own budget | folded face capped | Components that are zero in the frame (1e-23) never converge |
+| Corners by turn angle only (revision 1) | a 1.5e-4 peak read as 0 | Shallow straight-edged corners are dropped (review finding 2) |
+| Three-point slopes without limiting (revision 1) | limits cross other loops | Overshoot changes order and membership (review finding 3) |
+| Junctions by geometric vertex matching only | holder faces shifted 7.6e-6 | Domain corners not matched; the angle test is kept as a second line |
 
 ## 6. Risks
 
 - **Cost on adversarial faces.** Steep carriers and near-singular densities
-  refine. That is the point, but on a small face it can cost 50–80× its
-  `main` lines (the folded face: 34–54 k against 0.6–1 k). The cell cap
-  bounds it at 16× the initial cells, and the cap is disclosed. The
-  implementation must report the cap's hit rate over the fixture corpus.
+  refine. That is the point, but on a small face it costs more than `main`:
+  - the steep holes, 1.1–8.6×;
+  - the folded face, 4.7–7.6×;
+  - the rational counterexample, 3–69×.
+
+  The cell cap and the line budget bound it, and a capped face falls back
+  to `main`'s rule. The implementation reports the fallback rate over the
+  fixture corpus.
 - **Results change.** Every closed-form suite of the face integrator and
-  `measure` must pass unchanged, and tolerances may only tighten. Fixtures
-  whose expected values encode the polygon (exact-polygon tests) are
-  re-derived against the true curve. Each one changed is listed in the PR.
-- **Corner threshold.** A tangent-continuous join below 0.15 rad is
-  interpolated through. The error is bounded by the slope fallback's
-  chord error at that vertex. A test places joins either side of the
-  threshold.
+  `measure` must pass unchanged, and tolerances may only tighten.
+  Fixtures whose expected values encode the polygon (exact-polygon tests)
+  are re-derived against the true curve. Each one changed is listed in the
+  PR.
+- **Sampler provenance.** Junction indices must come from the sampler
+  exactly, for every path that builds a trim (stored wires, prepared
+  holes, iso-edge chords, spliced walks, p-curve outlines). A path that
+  cannot report them marks every point a junction, which reads as `main`
+  does.
+- **Not a certificate** (§3.4). Callers that need a bound must not read
+  one into the estimate.
 - **Noise extrema.** Counting every sign change of `du` as an extremum
-  keeps slivers. They pass the absolute budget at once, so they cost rows,
-  not refinement.
+  keeps slivers. They contribute their small error to the global sum and
+  cost rows, not refinement.
 - **WASM.** No new allocation per row. Kronrod rows reuse the per-row
-  `NurbsRows` tables. The tables add about 7 KiB raw.
+  `NurbsRows` tables, and the cell heap is per face. The tables add about
+  7 KiB raw.
 
 ## 7. Prototype
 
-The prototype patch, the Kronrod generator and the perfprobe harness
-extensions are kept locally, outside the tree.
+The prototype patch, the Kronrod generator, the oracle scripts and the
+perfprobe harness extensions are kept locally, outside the tree.
 
 - Every variant above is gated by an environment variable in
-  `integrate_knot_aligned` and `for_each_v_crossing_with`.
-- The counterexample and steep-hole probes are temporary tests in
-  `face_integrator.rs`.
+  `integrate_knot_aligned`, `for_each_v_crossing_with`, `v_spans_into` and
+  `knot_crossing_breaks`.
+- Junction marks are emulated by matching wire-vertex projections to
+  polygon points, plus the angle test.
+- The counterexample, steep-hole and review-witness probes are temporary
+  tests in `face_integrator.rs`.
 
 None of it is production code.
 
@@ -323,28 +447,55 @@ None of it is production code.
 1. **Kronrod tables** in `remus_math::quadrature`, with the generator script
    and an exactness test (degree 3m + 1, positive weights, the Gauss subset
    bit-equal to the existing Gauss tables).
-2. **The rule** in `integrate_knot_aligned`, covering §3.1–3.3 with the
-   caps and their disclosure. Oracles:
+2. **The rule** in `integrate_knot_aligned`: §3.1–3.3 with sampler
+   provenance, the reorder fallback, the counting preflight, the caps and
+   the cap fallback with its disclosure. Oracles:
    - the §5.2 steep holes against the true curve;
    - #2191's counterexamples;
+   - the §5.3 review witnesses;
    - exact-limit fixtures (iso-line trims) bit for bit or to rounding;
    - the existing closed-form suites;
    - holder lines and accuracy.
 
    Review at high effort.
 3. **Callers.** `solid_volume`'s order-3/5/8 guard reads the integrator's
-   estimate. Expected volume: 457 k → about 150 k lines.
-4. **Orientation by certified sign** for validation and the face move.
+   estimate. Expected volume: 349 k → about 100–140 k lines (one reading at the guard's order, as validation and mass read).
+4. **Orientation by certified sign** for validation and the face move, with
+   a certificate of its own (§3.4).
 5. **True-curve limits** (p-curve Newton from the polygon crossing) where
    p-curves exist. This removes the interpolation floor.
 
 ## 9. Open questions
 
-1. τ = 1e-8 by default, or 1e-9? At 1e-9 the holder costs 230 k lines on
-   validation and 264 k on mass, still 2–2.7× fewer than `main`.
+1. The cell-cap constant: 1024 lets every oracle converge. Should it scale
+   with the requested order instead?
 2. Report the Kronrod value (proposed) or the Gauss value? The Gauss value
    keeps the m-point rule's numbers but pays for the more accurate value
    without using it.
-3. Should a face that hits the cell cap fall back to `main`'s vertex
-   breaks? The alternative is accepting the reading with its estimate
-   disclosed.
+
+Settled by revision 2: τ = 1e-8, since the holder reads identically at
+1e-9; and a capped face falls back to `main`'s rule rather than being
+accepted with its estimate.
+
+## 10. Review record
+
+Revision 1 was reviewed by `gpt-6.2-sol` at high effort. Four blocking
+findings and one non-blocking were raised; all were accepted.
+
+1. **Both rules can miss the same contribution, and inherited per-cell
+   allowances let the accepted sum exceed `τS`.** The budget is now global
+   (§3.3). The rule's lack of certification is stated, with the witness
+   (§3.4).
+2. **Reduced breaks can hide an exact polygon feature.** Every edge
+   junction is a break, from sampler provenance (§3.1).
+3. **Hermite limits can cross and change membership.** The limits are now
+   monotone, order and membership stay on the polygon, and a reordered
+   cell falls back to the polygon (§3.2).
+4. **The prototype bypassed the work refusal and accepted cells at the
+   depth cap.** Lines are now counted before evaluation, and caps fall
+   back to `main`'s rule (§3.3).
+5. **The accuracy figures were attributed too broadly.** §5.2 now reports
+   the proposed rule's own numbers. The folded residual is attributed to
+   `main`'s quadrature, not the closed form.
+
+Every number in §5 was re-measured on the revised prototype.
