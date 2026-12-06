@@ -111,7 +111,8 @@ pub fn validate_angular_tol(angular_tol: f64) -> Result<(), crate::IoError> {
 ///
 /// # Errors
 ///
-/// Returns an error if serialization fails.
+/// Returns an error if serialization fails or a kept facet cannot be
+/// represented in binary STL's 32-bit coordinates.
 pub fn write_mesh_stl(mesh: &TriangleMesh, format: StlFormat) -> Result<Vec<u8>, crate::IoError> {
     let mut filtered = mesh.clone();
     crate::retain_nondegenerate_triangles(&mut filtered);
@@ -131,11 +132,13 @@ fn triangle_data(mesh: &TriangleMesh, t: usize) -> (Vec3, Point3, Point3, Point3
     let v1 = mesh.positions[i1];
     let v2 = mesh.positions[i2];
 
-    let edge1 = v1 - v0;
-    let edge2 = v2 - v0;
-    let normal = edge1
-        .cross(edge2)
+    let cross = (v1 - v0).cross(v2 - v0);
+    let normal = cross
         .normalize()
+        .or_else(|_| {
+            let scale = cross.0.into_iter().map(f64::abs).fold(0.0, f64::max);
+            Vec3::new(cross.x() / scale, cross.y() / scale, cross.z() / scale).normalize()
+        })
         .unwrap_or(Vec3::new(0.0, 0.0, 1.0));
 
     (normal, v0, v1, v2)
@@ -183,17 +186,29 @@ fn checked_binary_len(tri_count: u32) -> Result<usize, crate::IoError> {
 /// Serialize every triangle of one filtered mesh into a binary STL buffer.
 ///
 /// `f64` coordinates and recomputed geometric normals are narrowed to `f32`
-/// little-endian, matching the historical `write_stl` behavior exactly.
-fn append_mesh_binary(buf: &mut Vec<u8>, mesh: &TriangleMesh) {
+/// little-endian. Refuse a facet when its narrowed vertices are non-finite
+/// or no longer span any area.
+#[allow(clippy::cast_possible_truncation)]
+fn append_mesh_binary(buf: &mut Vec<u8>, mesh: &TriangleMesh) -> Result<(), crate::IoError> {
     let tri_count = mesh.indices.len() / 3;
     for t in 0..tri_count {
         let (normal, v0, v1, v2) = triangle_data(mesh, t);
-
+        let vertices = [v0, v1, v2].map(|point| {
+            let [x, y, z] = point.0.map(|v| f64::from(v as f32));
+            Point3::new(x, y, z)
+        });
+        if !crate::triangle_has_area(vertices[0], vertices[1], vertices[2]) {
+            return Err(crate::IoError::InvalidTopology {
+                reason: format!(
+                    "triangle {t} cannot be represented by finite nonzero-area 32-bit STL coordinates"
+                ),
+            });
+        }
         write_f32_le(buf, normal.x());
         write_f32_le(buf, normal.y());
         write_f32_le(buf, normal.z());
 
-        for v in [v0, v1, v2] {
+        for v in vertices {
             write_f32_le(buf, v.x());
             write_f32_le(buf, v.y());
             write_f32_le(buf, v.z());
@@ -202,6 +217,7 @@ fn append_mesh_binary(buf: &mut Vec<u8>, mesh: &TriangleMesh) {
         // Attribute byte count (always 0).
         buf.extend_from_slice(&[0u8, 0u8]);
     }
+    Ok(())
 }
 
 /// Serialize every triangle of one filtered mesh as ASCII STL facets.
@@ -274,7 +290,7 @@ fn write_binary_stl_streaming(
                 reason: "STL triangle count changed between sizing and writing".to_string(),
             });
         }
-        append_mesh_binary(&mut buf, &mesh);
+        append_mesh_binary(&mut buf, &mesh)?;
     }
 
     if written != total {
@@ -335,7 +351,7 @@ fn write_binary_stl(mesh: &TriangleMesh) -> Result<Vec<u8>, crate::IoError> {
     buf.resize(80, 0);
 
     buf.extend_from_slice(&total.to_le_bytes());
-    append_mesh_binary(&mut buf, mesh);
+    append_mesh_binary(&mut buf, mesh)?;
 
     Ok(buf)
 }
@@ -662,7 +678,7 @@ mod tests {
                 buf.resize(80, 0);
                 buf.extend_from_slice(&u32::try_from(total).unwrap().to_le_bytes());
                 for mesh in &meshes {
-                    append_mesh_binary(&mut buf, mesh);
+                    append_mesh_binary(&mut buf, mesh).unwrap();
                 }
                 buf
             }

@@ -256,7 +256,7 @@ fn count_kept_triangles(mesh: &TriangleMesh, index: usize) -> Result<usize, IoEr
     let mut kept = 0usize;
     for tri in mesh.indices.chunks_exact(3) {
         let (a, b, c) = triangle_positions(mesh, tri, index)?;
-        if is_nondegenerate(a, b, c) {
+        if crate::triangle_has_area(a, b, c) {
             kept += 1;
         }
     }
@@ -291,16 +291,6 @@ fn triangle_positions(
         });
     }
     Ok((mesh.positions[i0], mesh.positions[i1], mesh.positions[i2]))
-}
-
-/// The provider filter predicate: keep every finite nonzero-area triangle.
-fn is_nondegenerate(
-    a: remus_math::vec::Point3,
-    b: remus_math::vec::Point3,
-    c: remus_math::vec::Point3,
-) -> bool {
-    let area_squared = (b - a).cross(c - a).length_squared();
-    area_squared.is_finite() && area_squared > 0.0
 }
 
 /// Tessellate all faces of a solid into a single merged [`TriangleMesh`].
@@ -341,7 +331,7 @@ fn write_object<W: std::io::Write>(
 
     writer.write_event(Event::Start(BytesStart::new("mesh")))?;
 
-    let omitted = write_finite_vertices(writer, mesh)?;
+    let omitted = write_finite_vertices(writer, index, mesh)?;
 
     writer.write_event(Event::Start(BytesStart::new("triangles")))?;
     for tri in mesh.indices.chunks_exact(3) {
@@ -380,12 +370,12 @@ fn write_object_filtered<W: std::io::Write>(
 
     writer.write_event(Event::Start(BytesStart::new("mesh")))?;
 
-    let omitted = write_finite_vertices(writer, mesh)?;
+    let omitted = write_finite_vertices(writer, index, mesh)?;
 
     writer.write_event(Event::Start(BytesStart::new("triangles")))?;
     for tri in mesh.indices.chunks_exact(3) {
         let (a, b, c) = triangle_positions(mesh, tri, index)?;
-        if !is_nondegenerate(a, b, c) {
+        if !crate::triangle_has_area(a, b, c) {
             continue;
         }
         let mut triangle = BytesStart::new("triangle");
@@ -408,8 +398,28 @@ fn write_object_filtered<W: std::io::Write>(
 /// remain in the XML after their incident triangles have been filtered out.
 fn write_finite_vertices<W: std::io::Write>(
     writer: &mut Writer<W>,
+    index: usize,
     mesh: &TriangleMesh,
 ) -> Result<Vec<usize>, IoError> {
+    // Preserve the ordinary six-decimal output. Facets admitted at
+    // extreme scales need round-trip coordinate precision, especially where
+    // six decimals would write their small, nonzero coordinate as zero.
+    let mut round_trip = false;
+    for triangle in mesh.indices.chunks_exact(3) {
+        let (a, b, c) = triangle_positions(mesh, triangle, index)?;
+        let area_squared = (b - a).cross(c - a).length_squared();
+        if (!area_squared.is_finite() || area_squared == 0.0) && crate::triangle_has_area(a, b, c) {
+            round_trip = true;
+            break;
+        }
+    }
+    let coordinate = |value: f64| {
+        if round_trip {
+            value.to_string()
+        } else {
+            format!("{value:.6}")
+        }
+    };
     let mut omitted = Vec::new();
     writer.write_event(Event::Start(BytesStart::new("vertices")))?;
     for (index, pos) in mesh.positions.iter().enumerate() {
@@ -418,9 +428,9 @@ fn write_finite_vertices<W: std::io::Write>(
             continue;
         }
         let mut vertex = BytesStart::new("vertex");
-        vertex.push_attribute(("x", format_f64(pos.x()).as_str()));
-        vertex.push_attribute(("y", format_f64(pos.y()).as_str()));
-        vertex.push_attribute(("z", format_f64(pos.z()).as_str()));
+        vertex.push_attribute(("x", coordinate(pos.x()).as_str()));
+        vertex.push_attribute(("y", coordinate(pos.y()).as_str()));
+        vertex.push_attribute(("z", coordinate(pos.z()).as_str()));
         writer.write_event(Event::Empty(vertex))?;
     }
     writer.write_event(Event::End(BytesEnd::new("vertices")))?;
@@ -430,12 +440,6 @@ fn write_finite_vertices<W: std::io::Write>(
 fn remap_vertex(index: u32, omitted: &[usize]) -> usize {
     let index = index as usize;
     index - omitted.partition_point(|&slot| slot < index)
-}
-
-/// Format a float for XML output (enough precision, no trailing noise).
-fn format_f64(v: f64) -> String {
-    // Use enough digits for sub-micron precision in millimeters.
-    format!("{v:.6}")
 }
 
 /// Static content for `[Content_Types].xml`.

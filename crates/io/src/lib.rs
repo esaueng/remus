@@ -54,13 +54,36 @@ pub fn retain_nondegenerate_triangles(mesh: &mut remus_operations::tessellate::T
         let a = mesh.positions[triangle[0] as usize];
         let b = mesh.positions[triangle[1] as usize];
         let c = mesh.positions[triangle[2] as usize];
-        let cross = (b - a).cross(c - a).0;
-        if cross.iter().all(|component| component.is_finite())
-            && cross.iter().any(|&component| component != 0.0)
-        {
+        if triangle_has_area(a, b, c) {
             mesh.indices.extend_from_slice(triangle);
         }
     }
+}
+
+/// Test the three signed projected areas without squaring them. The
+/// orientation predicate resolves cancellation that can leave a nonzero
+/// rounding residue even for exactly collinear vertices.
+#[cfg(feature = "formats")]
+pub(crate) fn triangle_has_area(
+    a: remus_math::vec::Point3,
+    b: remus_math::vec::Point3,
+    c: remus_math::vec::Point3,
+) -> bool {
+    use remus_math::predicates::orient2d;
+    use remus_math::vec::{Point2, Point3};
+
+    if ![a, b, c]
+        .iter()
+        .all(|point| point.0.iter().all(|v| v.is_finite()))
+    {
+        return false;
+    }
+    let projected_areas = [(1, 2), (2, 0), (0, 1)].map(|(u, v)| {
+        let project = |point: Point3| Point2::new(point.0[u], point.0[v]);
+        orient2d(project(a), project(b), project(c))
+    });
+    projected_areas.iter().all(|area| area.is_finite())
+        && projected_areas.iter().any(|&area| area != 0.0)
 }
 
 /// Errors from data exchange operations.
@@ -127,6 +150,8 @@ pub enum IoError {
 
 #[cfg(all(test, feature = "formats"))]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
     use remus_math::vec::Point3;
     use remus_operations::tessellate::TriangleMesh;
 
@@ -147,6 +172,58 @@ mod tests {
         // The two cross products are exactly (0, 0, height).
         retain_nondegenerate_triangles(&mut mesh);
         assert_eq!(mesh.indices, vec![0, 1, 2, 0, 1, 3]);
+    }
+
+    #[test]
+    fn export_mesh_filter_refuses_an_oblique_collinear_triangle() {
+        let mut mesh = TriangleMesh {
+            positions: vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0e-100, 1.0e-100, 0.0),
+                Point3::new(2.0e-100, 2.0e-100, 0.0),
+            ],
+            normals: Vec::new(),
+            indices: vec![0, 1, 2],
+        };
+        retain_nondegenerate_triangles(&mut mesh);
+        assert!(mesh.indices.is_empty());
+    }
+
+    #[test]
+    fn mesh_exports_keep_extreme_facets_when_the_destination_can_represent_them() {
+        use crate::stl::writer::{StlFormat, write_mesh_stl};
+
+        for height in [1.0e200, 1.0e-200] {
+            let mesh = TriangleMesh {
+                positions: vec![
+                    Point3::new(0.0, 0.0, 0.0),
+                    Point3::new(0.0, 1.0, 0.0),
+                    Point3::new(0.0, 0.0, height),
+                ],
+                normals: Vec::new(),
+                indices: vec![0, 1, 2],
+            };
+
+            let ascii = write_mesh_stl(&mesh, StlFormat::Ascii).unwrap();
+            let ascii = std::str::from_utf8(&ascii).unwrap();
+            assert_eq!(ascii.matches("facet normal 1 0 0").count(), 1);
+            let binary = write_mesh_stl(&mesh, StlFormat::Binary).unwrap_err();
+            assert!(binary.to_string().contains("32-bit STL coordinates"));
+
+            let bytes =
+                crate::threemf::writer::write_mesh_threemf(std::slice::from_ref(&mesh)).unwrap();
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+            let mut model = archive.by_name("3D/3dmodel.model").unwrap();
+            let mut xml = String::new();
+            std::io::Read::read_to_string(&mut model, &mut xml).unwrap();
+            assert!(xml.contains(r#"<triangle v1="0" v2="1" v3="2"/>"#));
+            let z: Vec<_> = xml
+                .split(" z=\"")
+                .skip(1)
+                .map(|rest| rest.split('"').next().unwrap().parse::<f64>().unwrap())
+                .collect();
+            assert_eq!(z, vec![0.0, 0.0, height]);
+        }
     }
 
     #[test]

@@ -8175,7 +8175,10 @@ impl<'a> StepBuilder<'a> {
                     });
                 }
                 let parsed = parse_trimmed_curve(curve_ref, &entity.attrs)?;
-                let basis_curve = self.build_curve_geometry_at(basis, depth + 1, true)?;
+                let keep_line_spline =
+                    parsed.trim_1.parameter.is_some() || parsed.trim_2.parameter.is_some();
+                let basis_curve =
+                    self.build_curve_geometry_at(basis, depth + 1, keep_line_spline)?;
                 if matches!(basis_curve, EdgeCurve::Line)
                     && (parsed.trim_1.parameter.is_some() || parsed.trim_2.parameter.is_some())
                 {
@@ -8562,9 +8565,11 @@ impl<'a> StepBuilder<'a> {
         let slots = split_attr_slots(attrs);
         let basis_ref =
             required_reference_attribute("TRIMMED_CURVE", curve_ref, &slots, 1, "basis curve")?;
-        let basis = self.build_curve_geometry_at(basis_ref, depth + 1, true)?;
-        let reverse = trimmed_curve_sense_is_reversed(curve_ref, attrs)?;
         let parsed = parse_trimmed_curve(curve_ref, attrs)?;
+        let keep_line_spline =
+            parsed.trim_1.parameter.is_some() || parsed.trim_2.parameter.is_some();
+        let basis = self.build_curve_geometry_at(basis_ref, depth + 1, keep_line_spline)?;
+        let reverse = trimmed_curve_sense_is_reversed(curve_ref, attrs)?;
         let params = match parsed.master {
             TrimMaster::Cartesian => None,
             TrimMaster::Parameter | TrimMaster::Unspecified => {
@@ -20431,6 +20436,39 @@ REPRESENTATION_CONTEXT('Context3D','3D Context with UNIT and UNCERTAINTY') );\n"
             unreachable!()
         };
         assert_eq!(curve.evaluate(4.0), Point3::new(2.0, 0.0, 6.0));
+    }
+
+    #[test]
+    fn imports_a_cartesian_trimmed_line_spline_with_declared_anchor_tolerance() {
+        let sheet = SPLINE_LINE_SHEET
+            .replace("(1.,0.,6.)", "(1.,0.00001,6.)")
+            .replace("(3.,0.,6.)", "(3.,0.00001,6.)")
+            .replace("#31,#32,#4,.T.", "#31,#32,#5,.T.")
+            .replace(
+                "(PARAMETER_VALUE(3.)),(PARAMETER_VALUE(5.)),.T.,.PARAMETER.",
+                "(#82),(#83),.T.,.CARTESIAN.",
+            );
+        let units = MM_UNIT_CONTEXT.replace("LENGTH_MEASURE(1.E-07)", "LENGTH_MEASURE(1.E-04)");
+        let body = format!(
+            r#"{sheet}
+                #20=PLANE('',#81);
+                #80=DIRECTION('',(0.,0.,1.));
+                #81=AXIS2_PLACEMENT_3D('',#1,#80,#12);
+                #82=CARTESIAN_POINT('',(1.,0.,6.));
+                #83=CARTESIAN_POINT('',(3.,0.,6.));
+                {units}"#
+        );
+        let mut topo = Topology::new();
+        let imported = read_step_bodies(&step_file(&body), &mut topo).unwrap();
+        let shell = topo.shell(imported.sheets()[0]).unwrap();
+        let wire = topo
+            .wire(topo.face(shell.faces()[0]).unwrap().outer_wire())
+            .unwrap();
+        assert!(
+            wire.edges()
+                .iter()
+                .all(|oe| matches!(topo.edge(oe.edge()).unwrap().curve(), EdgeCurve::Line))
+        );
     }
 
     #[test]
