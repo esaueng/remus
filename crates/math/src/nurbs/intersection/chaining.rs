@@ -20,8 +20,9 @@ const RING_CAP: i64 = 32;
 
 #[cfg(test)]
 thread_local! {
-    /// Ring-building work of `nearest_unused_ring` on this thread (cube
-    /// cells visited), for the work-cap regression test.
+    /// The most ring-building work (cube cells visited) any one
+    /// `nearest_unused_ring` step on this thread has spent, for the work-cap
+    /// regression test.
     static RING_CELLS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -583,7 +584,7 @@ fn nearest_unused_ring(
             return nearest_unused_scan(points, comp, current, used_epoch, used);
         }
         #[cfg(test)]
-        RING_CELLS_VISITED.with(|c| c.set(c.get() + side * side * side));
+        RING_CELLS_VISITED.with(|c| c.set(c.get().max(spent)));
         for key in ChainGrid::ring_cells(home, ring) {
             let Some(members) = grid.members_of(key) else {
                 continue;

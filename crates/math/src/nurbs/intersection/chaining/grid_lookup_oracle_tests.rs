@@ -284,7 +284,8 @@ fn grid_chains_match_the_scan_path_from_the_threshold_up() {
 
 /// A 48-point branched chain whose walk ends with one jump 34 cells away
 /// (review of #2192): the rings stop at a few scans' work and the scan
-/// answers, instead of sweeping the whole `RING_CAP` cube (274,625 cells).
+/// answers, instead of sweeping the whole `RING_CAP` cube (274,625 cells):
+/// no step spends more than its budget.
 #[test]
 fn a_far_jump_in_a_small_component_hands_over_to_the_scan() {
     let mut points = vec![sample(0.0, 1.6, 0.0, 0), sample(0.0, 0.0, 0.0, 1)];
@@ -307,8 +308,9 @@ fn a_far_jump_in_a_small_component_hands_over_to_the_scan() {
         fingerprints(chains),
         fingerprints(scan_chains(&points, 1.9))
     );
+    // No step builds more rings than four scans of the component would cost.
     assert!(
-        visited <= 4 * 48 * points.len(),
-        "ring cells visited: {visited}"
+        visited <= 4 * points.len(),
+        "ring cells visited in one step: {visited}"
     );
 }
