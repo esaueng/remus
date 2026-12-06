@@ -6,7 +6,7 @@ use remus_topology::Topology;
 use remus_topology::shell::ShellId;
 
 use super::FixResult;
-use super::config::{FixConfig, FixMode};
+use super::config::FixConfig;
 use crate::HealError;
 use crate::context::HealContext;
 use crate::status::Status;
@@ -49,43 +49,8 @@ pub fn fix_shell(
     let shell = topo.shell(shell_id)?;
     let face_ids: Vec<_> = shell.faces().to_vec();
 
-    // Automatic small-face removal never empties a shell: when every face
-    // is small the shell is a small feature in its own right, and removing
-    // them all would leave invalid topology (`fix_small_faces` declines the
-    // same case). Decline it here, with a warning, rather than fail the whole
-    // heal; an explicit `On` request still reaches the reshape's refusal.
-    let mut face_config = config.clone();
-    if config.fix_small_area == FixMode::Auto && !face_ids.is_empty() {
-        let mut all_small = true;
-        for &fid in &face_ids {
-            if !crate::analysis::face::analyze_face(topo, fid, &ctx.tolerance)?.is_small {
-                all_small = false;
-                break;
-            }
-        }
-        if all_small {
-            ctx.warn(format!(
-                "all {} faces in shell {shell_id:?} are small; skipping removal to preserve shell",
-                face_ids.len()
-            ));
-            // The automatic fixers that delete boundary pieces would
-            // dismantle the same small feature edge by edge.
-            for mode in [
-                &mut face_config.fix_small_area,
-                &mut face_config.fix_small_edges,
-                &mut face_config.fix_degenerate_edges,
-                &mut face_config.fix_notched,
-                &mut face_config.fix_tail,
-            ] {
-                if *mode == FixMode::Auto {
-                    *mode = FixMode::Off;
-                }
-            }
-        }
-    }
-
     for &fid in &face_ids {
-        let face_result = super::face::fix_face(topo, fid, ctx, &face_config)?;
+        let face_result = super::face::fix_face(topo, fid, ctx, config)?;
         result.merge(&face_result);
     }
 
