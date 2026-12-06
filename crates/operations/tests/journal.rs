@@ -2164,7 +2164,9 @@ fn journaled_hole_removal_keeps_references_to_the_same_edges_and_vertices_in_ano
             .copied()
             .filter(|key| key.kind == kind)
             .collect();
-        expected.sort_by_key(|key| key.index);
+        remus_math::compact_sort::CompactSort::compact_sort_by_key(&mut expected[..], |key| {
+            key.index
+        });
         for (index, entity) in expected.into_iter().enumerate() {
             assert_eq!(
                 resolve(&topo, &PersistentRef::operation_output(anchor, kind, index)),
