@@ -3,7 +3,7 @@
 //! Before it keeps a cylinder face's interior sample, the builder reads the
 //! face's wires as outlines in the cylinder's chart, and when the coarse
 //! outlines leave the sample undecided it refines them
-//! ([`crate::chart_trim`]'s `exclusion_loop`): every chord of every edge
+//! (`chart_trim::exclusion_loop`): every chord of every edge
 //! split until its certified error is within a target set by the sample's
 //! clearance. On an imported part whose walls are bounded by NURBS curves
 //! that is thousands of rational Bernstein certificates per face, and every
