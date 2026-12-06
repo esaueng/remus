@@ -11798,7 +11798,8 @@ fn emit_split_circle_arcs(
 
         let t_mid = (t0 + t1) * 0.5;
         let mid_3d = circle.evaluate(t_mid);
-        let on_pair = in_both(mid_3d) && !disc_cap.is_some_and(|cap| cap.span_off((t0, t1)));
+        let on_pair =
+            in_both(mid_3d) && !disc_cap.as_ref().is_some_and(|cap| cap.span_off((t0, t1)));
         let kept = match &plan {
             Some(plan) => {
                 let elsewhere = plane_section_certificate::Elsewhere::of(on_pair);

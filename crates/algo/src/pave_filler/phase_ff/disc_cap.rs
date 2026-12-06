@@ -33,8 +33,11 @@ use crate::section_tolerance::SectionTolerance;
 
 /// A disc cap against a section circle in its plane, where the circle
 /// crosses the rim transversally or misses the disc by more than the band.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct DiscCap {
+    section: Circle3D,
+    /// The disc's centre.
+    centre: Point3,
     /// `|S(t) − o|² = k + m cos(t − phase)`.
     k: f64,
     m: f64,
@@ -42,6 +45,10 @@ pub(super) struct DiscCap {
     /// The rim's radius less the band, and plus it.
     inner: f64,
     outer: f64,
+    /// A bound on the rounding error of a squared distance read from the
+    /// sinusoid or from an evaluated point, as a fraction of `m`: a
+    /// threshold within it of `±1` is not decided.
+    slack: f64,
 }
 
 impl DiscCap {
@@ -102,18 +109,41 @@ impl DiscCap {
         if (nearest - rim_radius).abs() <= band || (farthest - rim_radius).abs() <= band {
             return None;
         }
+        let (k, m) = (apart.mul_add(apart, r * r), 2.0 * r * apart);
+        // The squared distance carries rounding of a few ulps of `k + m`
+        // from the sinusoid, and of `2 (apart + r)` times the rounding of
+        // the centres' offset (a few ulps of the coordinates) from either
+        // reading. Unless that is well under the band's own margin in
+        // squared distance, `R² − (R − band)²`, the decision cannot be
+        // trusted, and the disc is not read: a section circle vastly larger
+        // than the disc, or far from the origin against a small one, keeps
+        // the writer's own decision.
+        let extent = (section.center() - Point3::new(0.0, 0.0, 0.0)).length()
+            + (rim.center() - Point3::new(0.0, 0.0, 0.0)).length();
+        let error = 16.0 * f64::EPSILON * (k + m + 2.0 * (apart + r) * extent);
+        let margin = band * (2.0 * rim_radius - band);
+        if !(error.is_finite() && error <= 0.25 * margin) {
+            return None;
+        }
         Some(Self {
-            k: apart.mul_add(apart, r * r),
-            m: 2.0 * r * apart,
+            section: section.clone(),
+            centre: rim.center(),
+            k,
+            m,
             phase: dv.atan2(du),
             inner,
             outer,
+            slack: error / m,
         })
     }
 
-    /// The squared distance from the disc centre to the section at `t`.
+    /// The squared distance from the disc centre to the section at `t`,
+    /// read from the sinusoid and from the evaluated point; the smaller.
     fn squared(&self, t: f64) -> f64 {
-        self.m.mul_add((t - self.phase).cos(), self.k)
+        let point = self.section.evaluate(t) - self.centre;
+        self.m
+            .mul_add((t - self.phase).cos(), self.k)
+            .min(point.dot(point))
     }
 
     /// Whether the span `(t0, t1)` of the section (its parameters, at most
@@ -134,7 +164,9 @@ impl DiscCap {
     ///   it: the disc's inside is one arc of the section, so a span can
     ///   only enter it through an end or hold it whole.
     /// - The middle's clearance keeps a span lying within the band of the
-    ///   rim throughout (a hair beside a crossing).
+    ///   rim throughout (a hair beside a crossing). It is read both from the
+    ///   sinusoid and from the evaluated point, and both must clear.
+    /// - A threshold within rounding of `±1` keeps the span.
     pub(super) fn span_off(&self, (t0, t1): (f64, f64)) -> bool {
         let length = t1 - t0;
         // The writer validates its spans as at most a turn; a whole turn
@@ -143,6 +175,11 @@ impl DiscCap {
             return false;
         }
         let threshold = self.inner.mul_add(self.inner, -self.k) / self.m;
+        // At a tangency of the circle `R − band` the arc's ends are not
+        // decided: keep the span.
+        if (threshold.abs() - 1.0).abs() <= self.slack || threshold.is_nan() {
+            return false;
+        }
         if threshold > -1.0 {
             // The arc `phase ± reach`; never the whole turn here.
             let reach = threshold.min(1.0).acos();
@@ -281,6 +318,36 @@ mod tests {
         }
         // Just past the band either way, the crossings are read.
         assert!(DiscCap::read(&topo, face, &circle((-11.0 + 1e-6, 0.0), 3.0), tol).is_some());
+    }
+
+    /// A section circle a billion times the disc's size, centred
+    /// `1e9 + 0.125` from the disc's centre: the span `π ± 4.84e-10` runs
+    /// through the disc, its middle 0.125 from the centre of a disc of
+    /// radius 0.5, yet `k + m cos` cancels its two `4e18` terms there to
+    /// nothing like that accuracy. The disc either declines to read such a
+    /// circle or keeps the span; it never drops it.
+    #[test]
+    fn a_span_through_the_disc_is_never_dropped_by_cancellation() {
+        let tol = Tolerance::new();
+        let mut topo = Topology::new();
+        let wire = circle_wire(&mut topo, &circle((0.0, 0.0), 0.5), true);
+        let face = topo.add_face(Face::new(wire, Vec::new(), plane_at(0.0)));
+        let huge = Circle3D::new_with_ref(
+            Point3::new(1e9 + 0.125, 0.0, 0.0),
+            Z,
+            1e9,
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let half = 4.841_229_18e-10;
+        let through = (std::f64::consts::PI - half, std::f64::consts::PI + half);
+        let middle = huge.evaluate(std::f64::consts::PI) - Point3::new(0.0, 0.0, 0.0);
+        assert!(middle.length() < 0.25, "the span's middle is in the disc");
+        let disc = DiscCap::read(&topo, face, &huge, tol);
+        assert!(
+            disc.as_ref().is_none_or(|disc| !disc.span_off(through)),
+            "a span through the disc dropped: {disc:?}"
+        );
     }
 
     /// Only a disc is read: a polygon, a disc with a hole, a rim of two
