@@ -565,6 +565,8 @@ fn batch_fillet_v2_support_cliff_names_the_cause() {
         error["details"]["kernelCode"], "cliff-encountered",
         "the structured refusal must name the cause: {error}"
     );
+    assert_eq!(error["category"], "unsupported", "{error}");
+    assert_eq!(error["code"], "operation_failed", "{error}");
     let v = structured[1]["ok"].as_f64().unwrap();
     assert!(
         (v - 1000.0).abs() < 1e-9,
