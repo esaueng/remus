@@ -255,6 +255,30 @@ class NativePartitionTests(unittest.TestCase):
         self.assertEqual(sorted(name for names in named for name in names), sorted(name for _, name, _ in share[:-1]))
         self.assertTrue(all(len(filterset) < 64 * 1024 for filterset in sets))
 
+    def test_filtersets_stay_under_the_argument_limit_with_long_names(self):
+        share = [("remus-math", "m::" + "x" * 650 + str(n), 0.1) for n in range(NATIVE.FILTER_CHUNK)]
+        sets = NATIVE.filtersets(share)
+        self.assertGreater(len(sets), 1)
+        self.assertTrue(all(len(filterset.encode()) < 64 * 1024 for filterset in sets))
+        named = [name for filterset in sets for name in re.findall(r"test\(=([^)]+)\)", filterset)]
+        self.assertEqual(sorted(named), sorted(name for _, name, _ in share))
+
+    def test_groups_get_the_features_the_workspace_build_unifies(self):
+        tree = ("remus-math v1.0.0 (/w/crates/math)|default,serde,wasm-fused-arithmetic\n"
+                "remus-math feature \"default\"\n"
+                "remus-math v1.0.0 (/w/crates/math)|default,serde,wasm-fused-arithmetic (*)\n"
+                "serde v1.0.0|derive,std\n"
+                "remus-topology v1.0.0 (/w/crates/topology)|\n")
+        workspace = NATIVE.parse_member_features(tree, {"remus-math", "remus-topology"})
+        self.assertEqual(workspace, {"remus-math": {"default", "serde", "wasm-fused-arithmetic"},
+                                     "remus-topology": set()})
+        group = {"remus-math": {"default", "serde"}, "remus-topology": set()}
+        self.assertEqual(NATIVE.unified_features(workspace, group),
+                         ["--features", "remus-math/wasm-fused-arithmetic"])
+        self.assertEqual(NATIVE.unified_features(workspace, workspace), [])
+        self.assertEqual(NATIVE.build_args([], [], ["remus-math"], ["--features", "remus-math/x"])[3:7],
+                         ["-p", "remus-math", "--features", "remus-math/x"])
+
     def test_generated_priorities_start_the_longest_tests_first_and_keep_the_repository_config(self):
         share = [("remus-io::cli", "short", 0.5), ("remus-operations::ci_harness_2", "f::long", 90.0),
                  ("remus-operations", "m::tests::mid", 3.0)]

@@ -78,6 +78,8 @@ DEFAULT_SECONDS = 0.03
 MIN_PRIORITISED = 2.0
 # Linux caps one argument at 128 KiB; keep each filterset well below it.
 FILTER_CHUNK = 200
+# Linux caps one argument at 128 KiB; stay well under it whatever the names.
+FILTER_BYTES = 32 * 1024
 # Packages built and archived together on one runner. `rest` is every
 # workspace package not named here, so the groups always cover the workspace.
 GROUPS = {
@@ -204,10 +206,53 @@ def group_packages(packages: list[dict], group: str) -> list[dict]:
             if (package["name"] in members if members else package["name"] not in named)]
 
 
-def build_args(harnesses: list[Path], standalone: list[str], packages: list[str] | None = None) -> list[str]:
+def selection_args(packages: list[str] | None) -> list[str]:
+    return ["--workspace"] if packages is None else [arg for name in packages for arg in ("-p", name)]
+
+
+def parse_member_features(tree: str, members: set[str]) -> dict[str, set[str]]:
+    """Workspace members' enabled features from `cargo tree -f '{p}|{f}'` lines."""
+    features: dict[str, set[str]] = {}
+    for line in tree.splitlines():
+        package, bar, enabled = line.partition("|")
+        name = package.split(" ", 1)[0]
+        if bar and name in members:
+            # `cargo tree` marks a package it already printed with a trailing ` (*)`.
+            enabled = enabled.strip().removesuffix("(*)").strip()
+            features.setdefault(name, set()).update(item for item in enabled.split(",") if item)
+    return features
+
+
+def member_features(packages: list[str] | None, members: set[str], extra: list[str] = ()) -> dict[str, set[str]]:
+    tree = subprocess.check_output(
+        ["cargo", "tree", "--locked", *selection_args(packages), *extra, "-e", "features,normal,build,dev",
+         "--prefix", "none", "-f", "{p}|{f}"], cwd=ROOT, text=True)
+    return parse_member_features(tree, members)
+
+
+def unified_features(workspace: dict[str, set[str]], group: dict[str, set[str]]) -> list[str]:
+    """`--features` arguments that give a group's workspace members the
+    features the whole-workspace build unifies onto them (such as a feature
+    only `remus-wasm` turns on), so a group compiles every test it did."""
+    missing = sorted(f"{name}/{feature}" for name, enabled in group.items()
+                     for feature in workspace.get(name, set()) - enabled)
+    return [arg for item in missing for arg in ("--features", item)]
+
+
+def group_feature_args(packages: list[str], members: set[str]) -> list[str]:
+    workspace = member_features(None, members)
+    extra = unified_features(workspace, member_features(packages, members))
+    unified = member_features(packages, members, extra)
+    differ = sorted(name for name, enabled in unified.items() if enabled != workspace.get(name, set()))
+    if differ:
+        raise ValueError("Group build features differ from the workspace build for: " + ", ".join(differ))
+    return extra
+
+
+def build_args(harnesses: list[Path], standalone: list[str], packages: list[str] | None = None,
+               features: list[str] = ()) -> list[str]:
     # Examples are linked by the Clippy job, off the path the partitions wait on.
-    selection = ["--workspace"] if packages is None else [arg for name in packages for arg in ("-p", name)]
-    args = [*PROFILE, *selection, "--lib", "--bins"]
+    args = [*PROFILE, *selection_args(packages), *features, "--lib", "--bins"]
     for name in [*sorted({path.stem for path in harnesses}), *standalone]:
         args += ["--test", name]
     return args
@@ -269,9 +314,17 @@ def filtersets(share: list[tuple[str, str, float]]) -> list[str]:
     sets = []
     for binary, names in sorted(by_binary.items()):
         names.sort()
-        for start in range(0, len(names), FILTER_CHUNK):
-            chunk = names[start:start + FILTER_CHUNK]
-            sets.append(f"binary_id(={binary}) & (" + " | ".join(f"test(={name})" for name in chunk) + ")")
+        chunk: list[str] = []
+        size = 0
+        for name in names:
+            term = f"test(={name})"
+            if chunk and (len(chunk) == FILTER_CHUNK or size + len(term) > FILTER_BYTES):
+                sets.append(f"binary_id(={binary}) & (" + " | ".join(chunk) + ")")
+                chunk, size = [], 0
+            chunk.append(term)
+            size += len(term) + 3
+        if chunk:
+            sets.append(f"binary_id(={binary}) & (" + " | ".join(chunk) + ")")
     return sets
 
 
@@ -370,7 +423,11 @@ def main() -> None:
               f"{len(harnesses)} harness binaries; {len(standalone)} target name(s) stay standalone: "
               f"{', '.join(standalone)}", flush=True)
         names = None if args.group == "all" else [package["name"] for package in packages]
-        run(["cargo", "nextest", "archive", *build_args(harnesses, standalone, names), "--timings",
+        features = [] if names is None else group_feature_args(
+            names, {package["name"] for package in workspace_packages()})
+        if features:
+            print("Unified with the workspace build: " + " ".join(features[1::2]), flush=True)
+        run(["cargo", "nextest", "archive", *build_args(harnesses, standalone, names, features), "--timings",
              "--archive-file", str(args.archive)])
     else:
         if not 1 <= args.shard <= args.total:

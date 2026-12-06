@@ -168,6 +168,22 @@ fn run_cmd_output(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// The target directory Cargo itself would use here, honouring
+/// `CARGO_TARGET_DIR` and any `build.target-dir` in the Cargo configuration.
+fn cargo_target_dir(root: &Path) -> Result<PathBuf> {
+    let raw = run_cmd_output(
+        Command::new("cargo")
+            .args(["metadata", "--format-version", "1", "--no-deps"])
+            .current_dir(root),
+    )?;
+    let metadata: serde_json::Value =
+        serde_json::from_str(&raw).context("cargo metadata printed invalid JSON")?;
+    metadata["target_directory"]
+        .as_str()
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow!("cargo metadata did not report a target directory"))
+}
+
 fn command_exists(name: &str) -> bool {
     // Use `which` — standard on Linux/macOS where WASM builds run.
     Command::new("which")
@@ -241,11 +257,10 @@ pub fn build_both_targets(spec: &PackageSpec, simd: bool) -> Result<()> {
     }
     // Cargo's encoded form also preserves paths containing spaces.
     let rustflags = rustflags.join("\x1f");
-    let target_dir = spec.target_subdir.map(|subdir| {
-        std::env::var_os("CARGO_TARGET_DIR")
-            .map_or_else(|| root.join("target"), |dir| root.join(dir))
-            .join(subdir)
-    });
+    let target_dir = spec
+        .target_subdir
+        .map(|subdir| cargo_target_dir(&root).map(|dir| dir.join(subdir)))
+        .transpose()?;
 
     println!("\nBuilding {} WASM (bundler target)...", spec.name);
     let mut bundler = Command::new("wasm-pack");
@@ -937,6 +952,23 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn translator_target_dir_follows_cargo_configuration() {
+        let root = project_root().unwrap();
+        // The helper reads Cargo's own answer, so a configured target dir is kept.
+        let plain = run_cmd_output(
+            Command::new("cargo")
+                .args(["metadata", "--format-version", "1", "--no-deps"])
+                .current_dir(&root),
+        )
+        .unwrap();
+        let plain: serde_json::Value = serde_json::from_str(&plain).unwrap();
+        assert_eq!(
+            cargo_target_dir(&root).unwrap(),
+            PathBuf::from(plain["target_directory"].as_str().unwrap())
+        );
+    }
 
     #[test]
     fn wasm_bindgen_cli_version_matches_workspace_dependency() {
