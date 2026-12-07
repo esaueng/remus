@@ -27,6 +27,14 @@
 //! that would cross the wall is a proven limit the rebuild still refuses
 //! (`remus_offset`'s `wall_corners`), so a rung never sees one.
 //!
+//! When the boolean engine refuses that construction, the witness is built
+//! once more another way ([`detour`]), on a copy with a unified wall split
+//! back at its block's top: the fuse with the new cylinder for a wall that
+//! grows (which contains the old boss), or, for one that shrinks, the
+//! strip and fuse after first growing the wall off every plane it touched.
+//! A boss tangent to a block side needs it: the strip's cap on the block's
+//! top meets that top where the tangency pinches it to a point.
+//!
 //! The order matters to the boolean engine: a cutter or tool whose cap plane
 //! meets the old partial wall along its rim leaves the section circle whole
 //! across the wall's angular gap and fails shell assembly, so the witness
@@ -51,6 +59,10 @@ const OUTER_REACH: f64 = 0.02;
 /// How far past the wall's rims that cut reaches, relative to the wall's
 /// height.
 const AXIAL_REACH: f64 = 0.05;
+/// How far, relative to the old radius, the witness's detour grows a wall
+/// that shrinks before stripping it ([`detour`]): within the strip's reach
+/// ([`OUTER_REACH`]), so the strip still runs clear of the grown wall.
+const DETOUR_GROWTH: f64 = 0.01;
 /// Seam directions tried for the witness's cylinders.
 const SEAM_CANDIDATES: usize = 16;
 /// How many other seam directions the construction falls back to when the
@@ -146,6 +158,8 @@ pub(super) type BuiltWitness = Result<(Topology, SolidId), Disagreement>;
 pub(super) struct WitnessPlan {
     /// The edit's reading the witness builds.
     pub reading: Reading,
+    /// The wall in the source.
+    face: FaceId,
     /// The wall's base point and height along the axis.
     base: Point3,
     height: f64,
@@ -169,10 +183,28 @@ pub(super) fn plan_witness(
     cylinder: &CylindricalSurface,
     new_radius: f64,
 ) -> Result<WitnessPlan, Disagreement> {
+    plan_with_reach(
+        source,
+        solid,
+        face,
+        cylinder,
+        new_radius,
+        cylinder.radius() * (1.0 + OUTER_REACH),
+    )
+}
+
+/// [`plan_witness`] with the strip reaching to `reach` about the axis.
+fn plan_with_reach(
+    source: &Topology,
+    solid: SolidId,
+    face: FaceId,
+    cylinder: &CylindricalSurface,
+    new_radius: f64,
+    reach: f64,
+) -> Result<WitnessPlan, Disagreement> {
     let radius = cylinder.radius();
     let axis = unit(cylinder.axis())?;
     let (base, height) = axial_extent(source, face, cylinder)?;
-    let reach = radius * (1.0 + OUTER_REACH);
     let over = height * AXIAL_REACH;
     let hidden = hidden_prism(
         source,
@@ -215,6 +247,7 @@ pub(super) fn plan_witness(
             over,
             prism,
         },
+        face,
         base,
         height,
         seams,
@@ -239,6 +272,132 @@ pub(super) fn construct_witness(
     solid: SolidId,
     plan: &WitnessPlan,
 ) -> Result<(Topology, SolidId), Disagreement> {
+    let first = match strip_and_fuse(source, solid, plan) {
+        Ok(built) => return Ok(built),
+        Err(refusal) => refusal,
+    };
+    detour(source, solid, plan).map_err(|refusal| {
+        log::debug!("witness detour declined: {}", refusal.0);
+        first
+    })
+}
+
+/// The same body built another way, for when the boolean engine refuses
+/// [`strip_and_fuse`] on the source (a boss tangent to a block side, whose
+/// strip caps the block's top where it pinches to a point at the tangency).
+///
+/// On a private copy of the source, a wall unified across the level where
+/// its sides stop is first split there ([`split_wall_at`]). Then:
+///
+/// - a wall that grows contains the old boss, so the reading `(S \ X) ∪ N`
+///   is `S ∪ N`, and the fuse with the new cylinder is the construction;
+/// - a wall that shrinks is first grown by [`DETOUR_GROWTH`], moving it off
+///   every plane it touched, and that body is stripped and fused at the new
+///   radius as the plan does, the strip reaching only as far as the plan's.
+///   The grown wall's sides are its crossings with the planes it touched,
+///   so the strip takes everything the growth added outside them.
+///
+/// Neither changes what a rung accepts: the rungs check the result against
+/// the source's own reading.
+fn detour(
+    source: &Topology,
+    solid: SolidId,
+    plan: &WitnessPlan,
+) -> Result<(Topology, SolidId), Disagreement> {
+    let reading = &plan.reading;
+    let grows = reading.new_radius >= reading.radius;
+    let radius = if grows {
+        reading.new_radius
+    } else {
+        reading.radius * (1.0 + DETOUR_GROWTH)
+    };
+    let mut first = None;
+    for &seam in &plan.seams {
+        let attempt = (|| -> Result<(Topology, SolidId), Disagreement> {
+            let mut scratch = Topology::new();
+            let copied =
+                crate::copy::copy_solid_between_with_entity_map(source, &mut scratch, solid)?;
+            if let Some(level) = plan.side_top() {
+                let face = *copied.face_map.get(&plan.face.index()).ok_or_else(|| {
+                    Disagreement("witness: the copied source lost its wall".into())
+                })?;
+                split_wall_at(&mut scratch, copied.solid, face, reading, level)?;
+            }
+            let wall = place_cylinder(
+                &mut scratch,
+                plan.base,
+                reading.axis,
+                seam,
+                radius,
+                plan.height,
+            )?;
+            let grown = boolean(&mut scratch, BooleanOp::Fuse, copied.solid, wall)
+                .map_err(step("detour fuse"))?;
+            crate::heal::unify_faces_checked(&mut scratch, grown).map_err(step("detour unify"))?;
+            if grows {
+                return Ok((scratch, grown));
+            }
+            let face = coaxial_wall(&scratch, grown, reading, radius)?;
+            let FaceSurface::Cylinder(cylinder) = scratch.face(face)?.surface().clone() else {
+                return refuse("detour: the grown wall is not a cylinder");
+            };
+            let grown_plan = plan_with_reach(
+                &scratch,
+                grown,
+                face,
+                &cylinder,
+                reading.new_radius,
+                reading.reach,
+            )?;
+            strip_and_fuse(&scratch, grown, &grown_plan)
+        })();
+        match attempt {
+            Ok(built) => return Ok(built),
+            Err(refusal) => {
+                first.get_or_insert(refusal);
+            }
+        }
+    }
+    Err(first.unwrap_or_else(|| Disagreement("witness: no seam direction".into())))
+}
+
+/// The one face of `solid` on the cylinder of `radius` about the reading's
+/// axis.
+fn coaxial_wall(
+    topo: &Topology,
+    solid: SolidId,
+    reading: &Reading,
+    radius: f64,
+) -> Result<FaceId, Disagreement> {
+    let band = level_band(reading);
+    let mut found = None;
+    for face in remus_topology::explorer::solid_faces(topo, solid)? {
+        let FaceSurface::Cylinder(cylinder) = topo.face(face)?.surface() else {
+            continue;
+        };
+        let axis = unit(cylinder.axis())?;
+        let offset = cylinder.origin() - reading.origin;
+        let off_axis = (offset - reading.axis * offset.dot(reading.axis)).length();
+        if axis.cross(reading.axis).length() > Tolerance::new().angular
+            || off_axis > band
+            || (cylinder.radius() - radius).abs() > band
+        {
+            continue;
+        }
+        if found.replace(face).is_some() {
+            return refuse("detour: the grown wall is more than one face");
+        }
+    }
+    found.map_or_else(|| refuse("detour: the grown wall is missing"), Ok)
+}
+
+/// Strip the old boss and fuse the new cylinder, with each of the plan's
+/// seam directions in turn; the first refusal when every one is refused.
+fn strip_and_fuse(
+    source: &Topology,
+    solid: SolidId,
+    plan: &WitnessPlan,
+) -> Result<(Topology, SolidId), Disagreement> {
     let mut first = None;
     for seam in &plan.seams {
         match construct_with_seam(source, solid, plan, *seam) {
@@ -249,6 +408,227 @@ pub(super) fn construct_witness(
         }
     }
     Err(first.unwrap_or_else(|| Disagreement("witness: no seam direction".into())))
+}
+
+impl WitnessPlan {
+    /// The level where the wall's sides stop below its top rim (a boss
+    /// taller than the block it stands in), if they do.
+    fn side_top(&self) -> Option<f64> {
+        let prism = self.reading.prism.as_ref()?;
+        let top = self.reading.levels[1];
+        (prism.levels[1] < top - level_band(&self.reading)).then_some(prism.levels[1])
+    }
+}
+
+/// Levels and radii closer than this are one, for the wall of `reading`.
+fn level_band(reading: &Reading) -> f64 {
+    let scale = reading
+        .origin
+        .0
+        .iter()
+        .fold(reading.radius.max(reading.levels[1].abs()), |a, b| {
+            a.max(b.abs())
+        });
+    scale.mul_add(1e-12, Tolerance::new().linear)
+}
+
+/// Split the wall `face` of `solid` at `level`, where its sides stop, into
+/// the full turn above and the partial wall below, in place: the layout the
+/// fuse of a block and a taller boss has before it is unified.
+///
+/// Unifying merges those faces into one whose boundary runs up the wall's
+/// sides, along the arcs at `level` where the wall meets the block's top,
+/// round the top rim by a seam slit, and back down (where the seam runs
+/// through the partial wall, by its pieces below the level too). Every
+/// boundary edge must be a line or an arc across the axis lying wholly at
+/// or above `level` (upper) or wholly at or below it with a point below
+/// (lower), and the boundary alternates between runs of the two kinds, each
+/// upper run starting and ending on the circle at `level`. The split adds,
+/// after each upper run, the arc of that circle to the next upper run's
+/// start (the gap the lower run between them leaves), turning the way the
+/// arcs at `level` do, and requires the arcs and the gaps to make exactly
+/// one turn. The upper runs and gaps bound the face above; each lower run
+/// closed by its gap reversed bounds a face below. Anything else is
+/// declined, and so is a split whose solid does not validate strictly.
+fn split_wall_at(
+    topo: &mut Topology,
+    solid: SolidId,
+    face: FaceId,
+    reading: &Reading,
+    level: f64,
+) -> Result<(), Disagreement> {
+    use remus_topology::edge::Edge;
+    use remus_topology::face::Face;
+    use remus_topology::wire::{OrientedEdge, Wire};
+
+    let band = level_band(reading);
+    let axis = reading.axis;
+    let at = |point: Point3| (point - reading.origin).dot(axis);
+    let data = topo.face(face)?.clone();
+    if !data.inner_wires().is_empty() {
+        return refuse("split wall: the wall has holes");
+    }
+    let FaceSurface::Cylinder(cylinder) = data.surface() else {
+        return refuse("split wall: the wall is not a cylinder");
+    };
+    let edges = topo.wire(data.outer_wire())?.edges().to_vec();
+    // Per edge: whether it lies at or above the level, and its turn about
+    // the axis when it is an arc of the circle at the level.
+    let mut upper = Vec::with_capacity(edges.len());
+    let mut turns = Vec::with_capacity(edges.len());
+    for oriented in &edges {
+        let edge = topo.edge(oriented.edge())?;
+        let (start, end) = (
+            topo.vertex(edge.start())?.point(),
+            topo.vertex(edge.end())?.point(),
+        );
+        let (lo, hi, turn) = match edge.curve() {
+            EdgeCurve::Line => (at(start).min(at(end)), at(start).max(at(end)), None),
+            EdgeCurve::Circle(circle) => {
+                let along = unit(circle.normal())?.dot(axis);
+                if (along.abs() - 1.0).abs() > Tolerance::new().angular {
+                    return refuse("split wall: an arc is not across the axis");
+                }
+                let centre = at(circle.center());
+                let (t0, t1) = edge.domain_with_endpoints(start, end);
+                let sense = if oriented.is_forward() { 1.0 } else { -1.0 };
+                let turn =
+                    ((centre - level).abs() <= band).then(|| (t1 - t0) * along.signum() * sense);
+                (centre, centre, turn)
+            }
+            _ => return refuse("split wall: an edge is neither a line nor an arc"),
+        };
+        let is_upper = lo >= level - band;
+        if !is_upper && hi > level + band {
+            return refuse("split wall: an edge crosses the level");
+        }
+        upper.push(is_upper);
+        turns.push(turn);
+    }
+    let n = edges.len();
+    // The boundary as alternating runs, each starting where an upper run
+    // starts: `runs[2 k]` upper, `runs[2 k + 1]` lower.
+    let Some(first) = (0..n).find(|&index| upper[index] && !upper[(index + n - 1) % n]) else {
+        return refuse("split wall: the boundary does not cross the level");
+    };
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    for k in 0..n {
+        let index = (first + k) % n;
+        match runs.last_mut() {
+            Some(run) if upper[run[0]] == upper[index] => run.push(index),
+            _ => runs.push(vec![index]),
+        }
+    }
+    let vertex_of = |index: usize, end: bool| -> Result<_, Disagreement> {
+        let edge = topo.edge(edges[index].edge())?;
+        Ok(if end {
+            edges[index].oriented_end(edge)
+        } else {
+            edges[index].oriented_start(edge)
+        })
+    };
+    let radius = cylinder.radius();
+    let angle_of = |vertex| -> Result<f64, Disagreement> {
+        let point = topo.vertex(vertex)?.point();
+        let offset = point - reading.origin;
+        let across = (offset - axis * offset.dot(axis)).length();
+        if (at(point) - level).abs() > band || (across - radius).abs() > band {
+            return refuse("split wall: a run does not end on the circle at the level");
+        }
+        Ok(offset.dot(reading.v).atan2(offset.dot(reading.u)))
+    };
+    let turn: f64 = (0..n).filter_map(|index| turns[index]).sum();
+    let tau = std::f64::consts::TAU;
+    if turn.abs() <= band / radius {
+        return refuse("split wall: no arc lies on the circle at the level");
+    }
+    let sense = turn.signum();
+    // The gap after each upper run, from its end to the next upper run's
+    // start, turning the same way about the axis as the arcs at the level.
+    let uppers = runs.len() / 2;
+    let mut gaps = Vec::with_capacity(uppers);
+    let mut covered = turn.abs();
+    for k in 0..uppers {
+        let run = &runs[2 * k];
+        let next = &runs[(2 * k + 2) % runs.len()];
+        let (from, to) = (
+            vertex_of(run[run.len() - 1], true)?,
+            vertex_of(next[0], false)?,
+        );
+        if from == to {
+            return refuse("split wall: a lower run returns where it left the level");
+        }
+        let span = (sense * (angle_of(to)? - angle_of(from)?)).rem_euclid(tau);
+        covered += span;
+        gaps.push((from, to, span));
+    }
+    if (covered - tau).abs() > 1e-9 {
+        return refuse("split wall: the arcs and gaps at the level are not one turn");
+    }
+    let mut gap_edges = Vec::with_capacity(uppers);
+    for &(from, to, span) in &gaps {
+        let circle = remus_math::curves::Circle3D::new_with_ref(
+            reading.origin + axis * level,
+            axis * sense,
+            radius,
+            cylinder.x_axis(),
+        )
+        .map_err(crate::OperationsError::Math)?;
+        let curve = EdgeCurve::Circle(circle);
+        let (t0, t1) = curve.reconstruct_domain_from_endpoints(
+            topo.vertex(from)?.point(),
+            topo.vertex(to)?.point(),
+        );
+        if ((t1 - t0) - span).abs() > 1e-9 {
+            return refuse("split wall: a gap's arc does not span its gap");
+        }
+        let mut gap = Edge::new(from, to, curve);
+        gap.set_trim(Some((t0, t1)));
+        gap_edges.push(topo.add_edge(gap));
+    }
+
+    let mut make = |wire: Vec<OrientedEdge>| -> Result<FaceId, Disagreement> {
+        let wire = topo.add_wire(Wire::new(wire, true)?);
+        let mut piece = Face::new(wire, Vec::new(), data.surface().clone());
+        if data.is_reversed() {
+            piece.set_reversed(true);
+        }
+        Ok(topo.add_face(piece))
+    };
+    // Above: every upper run, each followed by its gap. Below: each lower
+    // run, closed by its gap back.
+    let mut above = Vec::with_capacity(n + uppers);
+    let mut pieces = Vec::with_capacity(uppers + 1);
+    for k in 0..uppers {
+        above.extend(runs[2 * k].iter().map(|&index| edges[index]));
+        above.push(OrientedEdge::new(gap_edges[k], true));
+        let mut below: Vec<OrientedEdge> =
+            runs[2 * k + 1].iter().map(|&index| edges[index]).collect();
+        below.push(OrientedEdge::new(gap_edges[k], false));
+        pieces.push(make(below)?);
+    }
+    pieces.push(make(above)?);
+    let shell = topo.solid(solid)?.outer_shell();
+    let faces = topo.shell(shell)?.faces().to_vec();
+    if !faces.contains(&face) {
+        return refuse("split wall: the wall is not on the outer shell");
+    }
+    let faces: Vec<FaceId> = faces
+        .into_iter()
+        .flat_map(|other| {
+            if other == face {
+                pieces.clone()
+            } else {
+                vec![other]
+            }
+        })
+        .collect();
+    let shell = topo.add_shell(remus_topology::shell::Shell::new(faces)?);
+    topo.solid_mut(solid)?.set_outer_shell(shell);
+    if crate::validate::validate_solid(topo, solid)?.error_count() > 0 {
+        return refuse("split wall: the split solid does not validate");
+    }
+    Ok(())
 }
 
 /// [`construct_witness`] with one seam direction.
