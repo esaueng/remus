@@ -263,15 +263,31 @@ fn step_structure_result(
     Ok(StepImportResult {
         solids: solids_document_with_limits(topo, &result.solids, limits)?,
         sheets: Vec::new(),
-        report: String::from_utf8(arena_io::serialize_json_with_limit(
-            &report,
-            limits.max_input_bytes,
-        )?)
-        .map_err(|error| IoWasmError::invalid(format!("STEP report encoding failed: {error}")))?,
+        report: step_report_json(&report, limits)?,
     })
 }
 
 // ── Shared helpers ─────────────────────────────────────────────────
+
+/// Bytes a STEP import report may take beyond the input-size cap. A report
+/// grows with the file's diagnostics, each a few hundred bytes of message,
+/// so capping it at the input size alone refused a small file with one
+/// diagnostic at a tight `maxInputBytes`. The allowance is fixed, so the
+/// report stays bounded whatever the caller sets.
+const STEP_REPORT_BYTE_ALLOWANCE: usize = 64 * 1024;
+
+/// A STEP import report as JSON, within the input-size cap plus
+/// [`STEP_REPORT_BYTE_ALLOWANCE`].
+fn step_report_json<T: serde::Serialize>(
+    report: &T,
+    limits: ImportLimits,
+) -> Result<String, IoWasmError> {
+    let limit = limits
+        .max_input_bytes
+        .saturating_add(STEP_REPORT_BYTE_ALLOWANCE);
+    String::from_utf8(arena_io::serialize_json_with_limit(report, limit)?)
+        .map_err(|error| IoWasmError::invalid(format!("STEP report encoding failed: {error}")))
+}
 
 /// Build [`ImportLimits`] from optional JS overrides.
 ///
@@ -378,11 +394,7 @@ fn step_result(
     Ok(StepImportResult {
         solids: solids_document_with_limits(topo, result.solids(), limits)?,
         sheets: sheets_document(topo, result.sheets(), limits)?,
-        report: String::from_utf8(arena_io::serialize_json_with_limit(
-            &report,
-            limits.max_input_bytes,
-        )?)
-        .map_err(|error| IoWasmError::invalid(format!("STEP report encoding failed: {error}")))?,
+        report: step_report_json(&report, limits)?,
     })
 }
 
@@ -1182,6 +1194,44 @@ mod tests {
         assert!(topo.attributes().solid(roots[4]).unwrap().color.is_some());
         assert!(RemusIo::import_step_structure_impl(input, Some(10.), None).is_err());
         assert!(RemusIo::import_step_structure_impl(&[0xff], None, None).is_err());
+    }
+
+    /// A small file whose report carries one diagnostic imports at a
+    /// `maxInputBytes` just over its own size: the report has a fixed
+    /// allowance past the input cap, and stays bounded by it.
+    #[test]
+    fn a_small_step_report_with_a_diagnostic_fits_a_tight_input_cap() {
+        let input = b"ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n\
+#1=COORDINATES_LIST('',3,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.)));\n\
+#2=TRIANGULATED_SURFACE_SET('',#1,0,(),$,(),((1,2,3)));\n\
+ENDSEC;\nEND-ISO-10303-21;\n";
+        let cap = Some(input.len() as f64);
+        for result in [
+            RemusIo::import_step_with_report_impl(input, cap, None).unwrap(),
+            RemusIo::import_step_bodies_impl(input, cap, None).unwrap(),
+            RemusIo::import_step_structure_impl(input, cap, None).unwrap(),
+        ] {
+            let report = result.report();
+            assert!(report.len() > input.len(), "{report}");
+            let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+            assert_eq!(report["solidCount"], 0);
+            assert_eq!(
+                report["diagnostics"][0]["code"],
+                "step_tessellated_bodies_only"
+            );
+        }
+        let large = vec![0_u8; 200];
+        let bounded = step_report_json(&large, ImportLimits::default());
+        assert!(bounded.is_ok());
+        let tight = ImportLimits {
+            max_input_bytes: 0,
+            ..ImportLimits::default()
+        };
+        let past = vec![0_u8; STEP_REPORT_BYTE_ALLOWANCE];
+        assert!(matches!(
+            step_report_json(&past, tight),
+            Err(IoWasmError::Io(IoError::LimitExceeded { .. }))
+        ));
     }
 
     #[test]

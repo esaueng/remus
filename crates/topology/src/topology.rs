@@ -1295,11 +1295,9 @@ impl Topology {
             if subject_key.kind != EntityKind::Face {
                 continue;
             }
-            match event {
+            let attributes = match event {
                 EntityEvent::Preserved { from } | EntityEvent::Modified { from } => {
-                    if let Some(attributes) = face_attributes(*from) {
-                        writes.push((subject_key.index, attributes.clone()));
-                    }
+                    face_attributes(*from)
                 }
                 EntityEvent::Merged { from } => {
                     let mut distinct: Vec<&crate::attributes::EntityAttributes> = Vec::new();
@@ -1311,23 +1309,36 @@ impl Topology {
                         }
                     }
                     match distinct.as_slice() {
-                        [] => {}
-                        [agreed] => writes.push((subject_key.index, (*agreed).clone())),
-                        _ => report.merge_conflicts += 1,
+                        [] => None,
+                        [agreed] => Some(*agreed),
+                        _ => {
+                            report.merge_conflicts += 1;
+                            None
+                        }
                     }
                 }
-                EntityEvent::Unresolved { .. } => report.unresolved_outputs += 1,
-                EntityEvent::Generated { .. } | EntityEvent::Deleted => {}
+                EntityEvent::Unresolved { .. } => {
+                    report.unresolved_outputs += 1;
+                    None
+                }
+                EntityEvent::Generated { .. } => None,
+                // A deletion subject is an input, which may still be live in
+                // its own solid. Attribute propagation only writes outputs.
+                EntityEvent::Deleted => continue,
+            };
+            if attributes.is_some() || face_attributes(*subject).is_some() {
+                writes.push((subject_key.index, attributes.cloned().unwrap_or_default()));
             }
         }
 
         // Deterministic write order regardless of upstream ordering.
         writes.compact_sort_by_key(|(index, _)| *index);
         for (index, attributes) in writes {
-            if let Some(face) = self.faces.id_from_index(index)
-                && self.set_face_attributes(face, attributes).is_ok()
-            {
-                report.carried += 1;
+            if let Some(face) = self.faces.id_from_index(index) {
+                let carries = !attributes.is_empty();
+                if self.set_face_attributes(face, attributes).is_ok() && carries {
+                    report.carried += 1;
+                }
             }
         }
         Ok(report)
@@ -3984,6 +3995,15 @@ mod tests {
         let (_, source_a, _) = make_triangle_solid(&mut topo, 0.0);
         let (_, source_b, _) = make_triangle_solid(&mut topo, 10.0);
         let (_, merged, _) = make_triangle_solid(&mut topo, 20.0);
+
+        topo.set_face_attributes(
+            merged,
+            crate::attributes::EntityAttributes {
+                name: Some("stale merge name".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
 
         let pending = topo.journal_begin("unify_same_domain");
         let mut draft = EvolutionDraft::construction();
