@@ -309,13 +309,18 @@ fn a_pcurve_end_within_its_vertex_on_a_slow_surface_imports() {
 
 /// The end is held to its vertex in model space, not loosened: a vertex
 /// `5e-7` mm from its pcurve's end, past its `1e-7` tolerance, is still
-/// refused as a miss.
+/// refused as a miss, also when the file declares a looser uncertainty.
 #[test]
 fn a_pcurve_end_past_its_vertex_tolerance_is_still_refused() {
     let step = slow_side_box(5.0e-7);
-    let error = read_step_with_report(&step, &mut Topology::new()).unwrap_err();
-    assert!(
-        matches!(&error, IoError::ParseError { reason } if reason.contains("misses its endpoint")),
-        "{error}"
-    );
+    // A looser declared uncertainty does not widen the ball either.
+    let loose = step.replace("LENGTH_MEASURE(1.E-07)", "LENGTH_MEASURE(1.)");
+    assert_ne!(loose, step);
+    for step in [step, loose] {
+        let error = read_step_with_report(&step, &mut Topology::new()).unwrap_err();
+        assert!(
+            matches!(&error, IoError::ParseError { reason } if reason.contains("misses its endpoint")),
+            "{error}"
+        );
+    }
 }

@@ -7795,8 +7795,6 @@ impl<'a> StepBuilder<'a> {
         };
         let start_point = self.topo.vertex(start_vertex)?.point();
         let end_point = self.topo.vertex(end_vertex)?.point();
-        let start_ball = (start_point, self.topo.vertex(start_vertex)?.tolerance());
-        let end_ball = (end_point, self.topo.vertex(end_vertex)?.tolerance());
         let surface = self.topo.face(face_id)?.surface();
         let principal_start = Self::surface_uv(surface, start_point)?;
         let principal_end = Self::surface_uv(surface, end_point)?;
@@ -7843,18 +7841,13 @@ impl<'a> StepBuilder<'a> {
                 |point| Self::surface_uv(surface, point).ok(),
             )
         };
-        // Whether the surface point at `uv` lies on the use's start (`true`)
-        // or end vertex: within the vertex's own ball, read at least at the
-        // linear tolerance, plus the rounding of its coordinates.
-        let on_vertex = |uv: Point2, at_start: bool| {
-            let (point, vertex_tolerance) = if at_start { start_ball } else { end_ball };
-            surface.evaluate(uv.x(), uv.y()).is_some_and(|on_surface| {
-                let gap = (on_surface - point).length();
-                let scale = point.0.iter().fold(1.0_f64, |m, c| m.max(c.abs()));
-                let ball =
-                    vertex_tolerance.max(Tolerance::new().linear) + 128.0 * f64::EPSILON * scale;
-                gap.is_finite() && gap <= ball
-            })
+        let on_vertex = |uv: Point2, expected: Point2, at_start: bool| {
+            pcurve_end_on_vertex(
+                surface,
+                if at_start { start_point } else { end_point },
+                uv,
+                expected,
+            )
         };
         let range = match declared_range {
             Some(range) => match select_full_turn_cylinder_pcurve_range(
@@ -11703,6 +11696,52 @@ const fn periodic_axes(surface: &FaceSurface) -> (bool, bool) {
     }
 }
 
+/// Whether a pcurve point `uv` that misses its vertex's UV `expected` still
+/// lies on the vertex at `point` in model space (see
+/// [`derive_pcurve_range`]).
+///
+/// Only on a surface with no periodic axis: a lift there is another point
+/// of the parameter domain, never a slow one. The ball is the linear
+/// tolerance plus the rounding of the vertex's coordinates, never a
+/// tolerance the file can raise. The step from `expected` to `uv` must stay
+/// in the ball too: `expected` itself and the step's midpoint lie in it, and
+/// the surface's speed at `expected` predicts a chord no longer than its
+/// diameter, so a step across a closed surface's seam or a fold (its
+/// midpoint on the far side) is refused.
+fn pcurve_end_on_vertex(
+    surface: &FaceSurface,
+    point: Point3,
+    uv: Point2,
+    expected: Point2,
+) -> bool {
+    let periodic = periodic_axes(surface);
+    if periodic.0 || periodic.1 {
+        return false;
+    }
+    let scale = point.0.iter().fold(1.0_f64, |m, c| m.max(c.abs()));
+    let ball = Tolerance::new().linear + 128.0 * f64::EPSILON * scale;
+    let within = |at: Point2| {
+        surface.evaluate(at.x(), at.y()).is_some_and(|on_surface| {
+            let gap = (on_surface - point).length();
+            gap.is_finite() && gap <= ball
+        })
+    };
+    let step = uv - expected;
+    let predicted = surface
+        .partial_u(expected.x(), expected.y())
+        .zip(surface.partial_v(expected.x(), expected.y()))
+        .map(|(along_u, along_v)| (along_u * step.x() + along_v * step.y()).length());
+    // Both ends of the step lie in the ball, so the chord between them is
+    // at most its diameter.
+    within(uv)
+        && within(expected)
+        && within(Point2::new(
+            expected.x() + 0.5 * step.x(),
+            expected.y() + 0.5 * step.y(),
+        ))
+        && predicted.is_some_and(|length| length.is_finite() && length <= 2.0 * ball)
+}
+
 /// `a − b`, with each periodic coordinate reduced to its nearest lift.
 fn periodic_difference(a: Point2, b: Point2, periodic: (bool, bool)) -> Vec2 {
     let reduce = |d: f64, periodic: bool| {
@@ -11725,7 +11764,7 @@ fn select_pcurve_range(
     periodic: (bool, bool),
     loop_winding: Option<Vec2>,
     pcurve_ref: u64,
-    on_vertex: impl Fn(Point2, bool) -> bool,
+    on_vertex: impl Fn(Point2, Point2, bool) -> bool,
 ) -> Result<(f64, f64), IoError> {
     let tolerance = pcurve_uv_tolerance(&[expected_start, expected_end]);
     // An end is on its vertex in UV, or else in model space (see
@@ -11734,7 +11773,7 @@ fn select_pcurve_range(
     let hits = |parameter: f64, expected: Point2, at_start: bool| {
         let on_curve = curve.evaluate(parameter);
         periodic_difference(on_curve, expected, periodic).length() <= tolerance
-            || on_vertex(on_curve, at_start)
+            || on_vertex(on_curve, expected, at_start)
     };
     // Whole periods between an end and its lifted vertex. Both ends must sit
     // the same number of periods away, so the declared trace sweeps the same
@@ -11822,7 +11861,7 @@ fn derive_pcurve_range(
     periodic: (bool, bool),
     loop_winding: Option<Vec2>,
     pcurve_ref: u64,
-    on_vertex: impl Fn(Point2, bool) -> bool,
+    on_vertex: impl Fn(Point2, Point2, bool) -> bool,
     mut reserve: impl FnMut(usize, usize) -> Result<(), IoError>,
 ) -> Result<(f64, f64), IoError> {
     let mut reserve_projection =
@@ -11936,7 +11975,7 @@ fn derive_pcurve_range(
                         return Ok((parameter, point));
                     }
                     let on_curve = nurbs.evaluate(parameter);
-                    if on_vertex(on_curve, at_start) {
+                    if on_vertex(on_curve, point, at_start) {
                         Ok((parameter, on_curve))
                     } else {
                         Err(nurbs2d_miss(pcurve_ref, distance, tolerance))
@@ -16021,7 +16060,7 @@ mod tests {
                 (false, false),
                 Some(Vec2::new(0.0, 0.0)),
                 7,
-                |_, _| false,
+                |_, _, _| false,
                 |_, _| Ok(()),
             )
             .unwrap();
@@ -16071,7 +16110,7 @@ mod tests {
                 (false, false),
                 Some(Vec2::new(0.0, 0.0)),
                 7,
-                |_, _| false,
+                |_, _, _| false,
                 |_, _| Ok(()),
             )
             .unwrap();
@@ -16153,7 +16192,7 @@ mod tests {
             (true, false),
             Some(Vec2::new(1.0, 0.0)),
             7,
-            |_, _| false,
+            |_, _, _| false,
             |_, _| Ok(()),
         )
         .unwrap();
@@ -16189,7 +16228,7 @@ mod tests {
             (false, false),
             Some(Vec2::new(0.0, 0.0)),
             7,
-            |_, _| false,
+            |_, _, _| false,
             |_, _| Ok(()),
         )
         .unwrap_err();
@@ -16197,6 +16236,128 @@ mod tests {
             error.to_string().contains("empty parameter range"),
             "{error}"
         );
+    }
+
+    /// A degree-1 B-spline sheet in `y = 0` with `z = v` and `x` following
+    /// the piecewise-linear `xs` along `u` at the given knot spacing.
+    fn ruled_sheet(xs: &[f64], spacing: f64) -> FaceSurface {
+        let mut knots_u = vec![0.0];
+        knots_u.extend((0..xs.len()).map(|i| i as f64 * spacing));
+        knots_u.push((xs.len() - 1) as f64 * spacing);
+        let control_points = xs
+            .iter()
+            .map(|&x| vec![Point3::new(x, 0.0, 0.0), Point3::new(x, 0.0, 1.0)])
+            .collect();
+        let weights = vec![vec![1.0, 1.0]; xs.len()];
+        FaceSurface::Nurbs(
+            remus_math::nurbs::NurbsSurface::new(
+                1,
+                1,
+                knots_u,
+                vec![0.0, 0.0, 1.0, 1.0],
+                control_points,
+                weights,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// A pcurve end held to its vertex in model space: on a sheet whose `u`
+    /// moves 1000 times slower than `x`, an end 5e-5 off in `u` (5e-8 mm)
+    /// is on the vertex and one 5e-4 off (5e-7 mm) is not; the ball is the
+    /// linear tolerance wherever the part lies, and no tolerance a file can
+    /// raise widens it.
+    #[test]
+    fn a_pcurve_end_is_held_to_its_vertex_in_model_space_on_a_slow_sheet() {
+        let slow = ruled_sheet(&[0.0, 1.0], 1000.0);
+        let vertex = Point3::new(0.0, 0.0, 0.5);
+        let expected = Point2::new(0.0, 0.5);
+        assert!(pcurve_end_on_vertex(
+            &slow,
+            vertex,
+            Point2::new(5.0e-5, 0.5),
+            expected
+        ));
+        assert!(!pcurve_end_on_vertex(
+            &slow,
+            vertex,
+            Point2::new(5.0e-4, 0.5),
+            expected
+        ));
+        // linkrods `PCURVE #7864`: the vertex's projection lands 7e-8 mm
+        // from it and the pcurve's end 3.3e-8 mm on the other side, a chord
+        // of 1.03e-7 mm between two points of the ball, longer than its
+        // radius but not its diameter.
+        let vertex = Point3::new(1.0e-4, 0.0, 0.5);
+        assert!(pcurve_end_on_vertex(
+            &slow,
+            vertex,
+            Point2::new(0.1 + 3.3e-5, 0.5),
+            Point2::new(0.1 - 7.0e-5, 0.5),
+        ));
+        // A projection off the vertex's ball is no stand-in for it.
+        assert!(!pcurve_end_on_vertex(
+            &slow,
+            vertex,
+            Point2::new(0.1, 0.5),
+            Point2::new(0.1 - 2.0e-4, 0.5),
+        ));
+        let expected = Point2::new(0.0, 0.5);
+        // The same sheet 1e6 out keeps its ball within the rounding there.
+        let far = ruled_sheet(&[1.0e6, 1.0e6 + 1.0], 1000.0);
+        let vertex = Point3::new(1.0e6, 0.0, 0.5);
+        assert!(pcurve_end_on_vertex(
+            &far,
+            vertex,
+            Point2::new(5.0e-5, 0.5),
+            expected
+        ));
+        assert!(!pcurve_end_on_vertex(
+            &far,
+            vertex,
+            Point2::new(5.0e-4, 0.5),
+            expected
+        ));
+    }
+
+    /// #2262 review: a pcurve end on another sheet of the surface that maps
+    /// onto the vertex exactly is not the vertex's UV. On a sheet folded
+    /// back on itself (`x` out to 1 and back), `(0, 0.5)` and `(2, 0.5)` are
+    /// one point, but the step between them crosses the fold; on a cylinder
+    /// a whole period is another lift of the parameter domain.
+    #[test]
+    fn a_pcurve_end_across_a_fold_or_a_period_is_not_held_in_model_space() {
+        let folded = ruled_sheet(&[0.0, 1.0, 0.0], 1.0);
+        let vertex = Point3::new(0.0, 0.0, 0.5);
+        let expected = Point2::new(0.0, 0.5);
+        assert_eq!(
+            folded
+                .evaluate(2.0, 0.5)
+                .map(|point| (point - vertex).length()),
+            Some(0.0)
+        );
+        assert!(!pcurve_end_on_vertex(
+            &folded,
+            vertex,
+            Point2::new(2.0, 0.5),
+            expected
+        ));
+
+        let cylinder = FaceSurface::Cylinder(
+            remus_math::surfaces::CylindricalSurface::new(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                1.0,
+            )
+            .unwrap(),
+        );
+        let vertex = cylinder.evaluate(0.0, 0.5).unwrap();
+        assert!(!pcurve_end_on_vertex(
+            &cylinder,
+            vertex,
+            Point2::new(std::f64::consts::TAU, 0.5),
+            expected
+        ));
     }
 
     /// A declared range is the pcurve's own trace: its ends may sit a whole
@@ -16215,7 +16376,7 @@ mod tests {
                 (true, false),
                 None,
                 7,
-                |_, _| false
+                |_, _, _| false
             )
             .unwrap(),
             (0.0, FRAC_PI_2)
@@ -16228,7 +16389,7 @@ mod tests {
                 (false, false),
                 None,
                 7,
-                |_, _| false
+                |_, _, _| false
             )
             .is_err()
         );
@@ -16240,7 +16401,7 @@ mod tests {
                 (true, false),
                 None,
                 7,
-                |_, _| false
+                |_, _, _| false
             )
             .is_err()
         );
@@ -16253,7 +16414,7 @@ mod tests {
                 (true, false),
                 None,
                 7,
-                |_, _| false
+                |_, _, _| false
             )
             .is_err()
         );
@@ -16265,7 +16426,7 @@ mod tests {
                 (true, false),
                 None,
                 7,
-                |_, _| false
+                |_, _, _| false
             )
             .is_err()
         );
@@ -16278,7 +16439,7 @@ mod tests {
                 (true, false),
                 None,
                 7,
-                |_, _| false
+                |_, _, _| false
             )
             .unwrap(),
             (0.0, FRAC_PI_2)
@@ -16298,7 +16459,7 @@ mod tests {
                 (true, false),
                 once,
                 7,
-                |_, _| false
+                |_, _, _| false
             )
             .unwrap(),
             (-TAU, 0.0)
@@ -16311,7 +16472,7 @@ mod tests {
                 (true, false),
                 once,
                 7,
-                |_, _| false
+                |_, _, _| false
             )
             .unwrap(),
             (-TAU, 0.0)
@@ -16325,7 +16486,7 @@ mod tests {
                 (true, false),
                 back,
                 7,
-                |_, _| false
+                |_, _, _| false
             )
             .unwrap(),
             (0.0, -TAU)
@@ -16338,7 +16499,7 @@ mod tests {
                 (true, false),
                 None,
                 7,
-                |_, _| false
+                |_, _, _| false
             )
             .is_err()
         );
@@ -16350,15 +16511,21 @@ mod tests {
                 (true, false),
                 once,
                 7,
-                |_, _| false
+                |_, _, _| false
             )
             .is_err()
         );
         let meridian = Some(Vec2::new(0.0, 1.0));
         assert!(
-            select_pcurve_range(&curve, (-TAU, 0.0), vertex, torus, meridian, 7, |_, _| {
-                false
-            })
+            select_pcurve_range(
+                &curve,
+                (-TAU, 0.0),
+                vertex,
+                torus,
+                meridian,
+                7,
+                |_, _, _| { false }
+            )
             .is_err()
         );
     }
@@ -16411,7 +16578,7 @@ mod tests {
                 (true, false),
                 Some(winding),
                 7,
-                |_, _| false,
+                |_, _, _| false,
                 |_, _| Ok(()),
             )
         };
