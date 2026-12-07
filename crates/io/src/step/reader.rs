@@ -2327,10 +2327,10 @@ fn resolve_unit_scale(
         .collect();
     context_ids.sort_unstable();
 
-    let mut length: Option<f64> = None;
-    let mut angle: Option<f64> = None;
-
-    for ctx_id in context_ids {
+    // Every context's declarations, read (and refused when unreadable)
+    // before any two are compared.
+    let mut declared: Vec<(u64, UnitKind, f64)> = Vec::new();
+    for &ctx_id in &context_ids {
         let entity = entities.get(&ctx_id).ok_or_else(|| IoError::ParseError {
             reason: format!("entity #{ctx_id} not found"),
         })?;
@@ -2351,10 +2351,10 @@ fn resolve_unit_scale(
                 continue;
             }
             let (factor, base) = unit_resolver.factor(unit_ref, 0)?;
-            let (expected_base, to_working, slot, label) = match kind {
+            let (expected_base, to_working, label) = match kind {
                 // SI base for length is the metre; remus works in mm.
-                UnitKind::Length => (".METRE.", factor * 1e3, &mut length, "length"),
-                UnitKind::PlaneAngle => (".RADIAN.", factor, &mut angle, "plane angle"),
+                UnitKind::Length => (".METRE.", factor * 1e3, "length"),
+                UnitKind::PlaneAngle => (".RADIAN.", factor, "plane angle"),
                 UnitKind::Area | UnitKind::Volume | UnitKind::Other => {
                     unreachable!("filtered above")
                 }
@@ -2375,20 +2375,25 @@ fn resolve_unit_scale(
                     ),
                 });
             }
-            match *slot {
-                None => *slot = Some(to_working),
-                Some(existing) if !approx_same_factor(existing, to_working) => {
-                    return Err(IoError::ParseError {
-                        reason: format!(
-                            "STEP file declares conflicting {label} units \
-                             ({existing} vs {to_working}); refusing to guess which applies"
-                        ),
-                    });
-                }
-                Some(_) => {}
-            }
+            declared.push((ctx_id, kind, to_working));
         }
     }
+
+    // A context no entity references assigns its units to nothing, so it
+    // cannot conflict with one that does (#2027: an inch geometry context
+    // beside an unused millimetre one). Only files whose contexts disagree
+    // pay for the reference scan; any disagreement left among referenced
+    // contexts is still refused.
+    let (length, angle) = match merge_declared_units(&declared, |_| true) {
+        Ok(units) => units,
+        Err(conflict) => {
+            let referenced = referenced_ids(entities, &context_ids);
+            if referenced.is_empty() || referenced.len() == context_ids.len() {
+                return Err(conflict);
+            }
+            merge_declared_units(&declared, |ctx_id| referenced.contains(&ctx_id))?
+        }
+    };
 
     let Some(length) = length else {
         if require_length {
@@ -2413,6 +2418,69 @@ fn resolve_unit_scale(
         // the SI base, which is the radian — the only reading available.
         angle: angle.unwrap_or(1.0),
     }))
+}
+
+/// The length and plane-angle factors the selected contexts declare, or the
+/// typed refusal for two of them that disagree.
+fn merge_declared_units(
+    declared: &[(u64, UnitKind, f64)],
+    selected: impl Fn(u64) -> bool,
+) -> Result<(Option<f64>, Option<f64>), IoError> {
+    let mut length: Option<(u64, f64)> = None;
+    let mut angle: Option<(u64, f64)> = None;
+    for &(ctx_id, kind, to_working) in declared {
+        if !selected(ctx_id) {
+            continue;
+        }
+        let (slot, label) = match kind {
+            UnitKind::Length => (&mut length, "length"),
+            UnitKind::PlaneAngle => (&mut angle, "plane angle"),
+            UnitKind::Area | UnitKind::Volume | UnitKind::Other => continue,
+        };
+        match *slot {
+            None => *slot = Some((ctx_id, to_working)),
+            Some((first, existing)) if !approx_same_factor(existing, to_working) => {
+                return Err(IoError::ParseError {
+                    reason: format!(
+                        "STEP file declares conflicting {label} units \
+                         ({existing} in context #{first} vs {to_working} in context \
+                         #{ctx_id}); refusing to guess which applies"
+                    ),
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    Ok((length.map(|(_, f)| f), angle.map(|(_, f)| f)))
+}
+
+/// The ids among `candidates` that some other entity's attributes reference.
+/// A `#n` inside a string literal counts too, which can only keep a context
+/// in play, never drop one.
+fn referenced_ids(entities: &HashMap<u64, StepEntity<'_>>, candidates: &[u64]) -> HashSet<u64> {
+    let wanted: HashSet<u64> = candidates.iter().copied().collect();
+    let mut found = HashSet::new();
+    for (&owner, entity) in entities {
+        let bytes = entity.attrs_str().as_bytes();
+        let mut at = 0;
+        while let Some(offset) = bytes[at..].iter().position(|&b| b == b'#') {
+            let start = at + offset + 1;
+            let end = bytes[start..]
+                .iter()
+                .position(|b| !b.is_ascii_digit())
+                .map_or(bytes.len(), |len| start + len);
+            if let Some(id) = std::str::from_utf8(&bytes[start..end])
+                .ok()
+                .and_then(|digits| digits.parse::<u64>().ok())
+                && id != owner
+                && wanted.contains(&id)
+            {
+                found.insert(id);
+            }
+            at = end.max(start);
+        }
+    }
+    found
 }
 
 /// Whether every number a surface carries is finite.
@@ -21755,6 +21823,37 @@ REPRESENTATION_CONTEXT('Context3D','3D Context with UNIT and UNCERTAINTY') );\n"
         let err = required_unit_scale(&entities).unwrap_err();
         assert!(
             err.to_string().contains("conflicting length units"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// #2027 (`nist_ftc_07`): an unused millimetre context beside the inch
+    /// context the geometry uses does not conflict with it.
+    #[test]
+    fn an_unreferenced_context_does_not_conflict() {
+        let body = "\
+#1 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.) );\n\
+#2 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.54),#1);\n\
+#3 = ( CONVERSION_BASED_UNIT('INCH',#2) LENGTH_UNIT() NAMED_UNIT(*) );\n\
+#4 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#3)) \
+REPRESENTATION_CONTEXT('','') );\n\
+#5 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#6 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#5)) \
+REPRESENTATION_CONTEXT('','') );\n\
+#7 = SHAPE_REPRESENTATION('',(),#4);";
+        let one = step_file(body);
+        let entities = parse_step_entities(&one, ImportLimits::default()).unwrap();
+        let scale = required_unit_scale(&entities).unwrap();
+        assert!((scale.length - 25.4).abs() < 1e-12, "{scale:?}");
+
+        // Once a representation uses the millimetre context too, the
+        // disagreement is real and still refused, naming both contexts.
+        let both = format!("{body}\n#8 = SHAPE_REPRESENTATION('',(),#6);");
+        let both = step_file(&both);
+        let entities = parse_step_entities(&both, ImportLimits::default()).unwrap();
+        let err = required_unit_scale(&entities).unwrap_err().to_string();
+        assert!(
+            err.contains("conflicting length units") && err.contains("#4") && err.contains("#6"),
             "unexpected error: {err}"
         );
     }
