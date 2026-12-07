@@ -970,11 +970,16 @@ impl ProductGraph {
 /// shape representation type (`SHAPE_REPRESENTATION`,
 /// `ADVANCED_BREP_SHAPE_REPRESENTATION`, `ELEMENTARY_BREP_SHAPE_REPRESENTATION`
 /// and the like), never a `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION`.
+///
+/// Constant work whatever the token's length: many maps may name one
+/// representation, so its type is compared by its fixed-length suffix only.
 fn is_shape_representation(entity: &StepEntity<'_>) -> bool {
-    let kind = entity.type_str();
+    const SUFFIX: &[u8] = b"SHAPE_REPRESENTATION";
+    let kind = entity.type_str().as_bytes();
     !entity.is_complex()
-        && kind.to_ascii_uppercase().ends_with("SHAPE_REPRESENTATION")
-        && !kind.eq_ignore_ascii_case("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")
+        && kind.len() >= SUFFIX.len()
+        && kind[kind.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
+        && !kind.eq_ignore_ascii_case(b"CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")
 }
 
 /// The item list of a shape representation, or `None` for other entities.

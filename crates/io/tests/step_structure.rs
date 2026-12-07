@@ -759,6 +759,41 @@ fn many_maps_of_one_large_representation_are_read_in_linear_work() {
 }
 
 #[test]
+fn many_maps_of_one_long_type_token_are_checked_in_constant_work_each() {
+    // Review of #2224: 20 000 maps name one representation whose type token
+    // is a million bytes long. Each map checks the target's type by its
+    // suffix alone; copying the token per map would touch 20 GB. Measured
+    // locally: 0.1 s, and 12.9 s with the copy.
+    const COUNT: usize = 20_000;
+    let kind = format!("{}_SHAPE_REPRESENTATION", "X".repeat(1_000_000));
+    let maps: Vec<String> = (0..COUNT).map(|i| format!("#{}", 100_000 + i)).collect();
+    let text = replace_entity(
+        PART,
+        10,
+        &format!(
+            "#10 = SHAPE_REPRESENTATION('',(#11,#15,#345,{}),#357);",
+            maps.join(",")
+        ),
+    );
+    let mut lines =
+        format!("#9500 = {kind}('',(#11),#357);\n#9501 = REPRESENTATION_MAP(#11,#9500);\n");
+    for id in &maps {
+        lines.push_str(id);
+        lines.push_str(" = MAPPED_ITEM('',#9501,#11);\n");
+    }
+    let text = append_entities(&text, &lines);
+    let started = std::time::Instant::now();
+    let mut topo = Topology::new();
+    let result = step::read_step_structure(&text, &mut topo).unwrap();
+    assert_eq!(result.solid_nodes, vec![Some(0), Some(0)]);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
 fn reversed_transformation_items_and_relationship_order_place_identically() {
     let mut topo = Topology::new();
     let reference = step::read_step_structure(AP214, &mut topo).unwrap();
