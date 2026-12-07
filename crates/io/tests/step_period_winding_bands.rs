@@ -618,6 +618,68 @@ fn a_tagged_torus_face_the_band_resolution_cannot_read_keeps_its_explicit_bounds
     assert_sound(&step.file(&faces), 2.0 * PI * PI * MAJOR * MINOR * MINOR);
 }
 
+/// #2266 re-check: the explicit reading is kept only for a layout the band
+/// resolution cannot read, never for a defect it found. A ring whose top
+/// cap holds its bore circle wound like its outline, with the torus bore's
+/// lower parallel tagged `FACE_OUTER_BOUND`, is refused in every face
+/// order (by the band, its circles wound alike once the cap listed first
+/// turns the rim, or by the cap when it comes later); a tagged band whose torus is 0.05 mm larger than its rims
+/// are on is refused, either parallel tagged.
+#[test]
+fn a_tagged_torus_band_the_resolution_finds_defective_is_refused() {
+    for order in orders_of_four() {
+        let (step, _) = faulty_cap(true, CapFault::SameWoundHole, order);
+        let step = tag_torus_first_bound(&step);
+        let error = read_step(&step, &mut Topology::new()).expect_err("wound alike");
+        let reason = error.to_string();
+        assert!(
+            reason.contains("opposite directions") || reason.contains("wound the same way"),
+            "{order:?}: {error}"
+        );
+    }
+    for tagged_upper in [false, true] {
+        let (step, _) = stacked_ring_split([0.0; 4], false, &STACK_ORDERS[0], Some(tagged_upper));
+        let step = step
+            .lines()
+            .map(|line| {
+                if line.contains("TOROIDAL_SURFACE") {
+                    line.replace(&format!(",{MAJOR:?},"), &format!(",{:?},", MAJOR + 0.05))
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let error = read_step(&step, &mut Topology::new()).expect_err("off the torus");
+        assert!(
+            error.to_string().contains("leaves its torus surface"),
+            "{error}"
+        );
+    }
+}
+
+/// `step` with the first bound of its torus face tagged `FACE_OUTER_BOUND`.
+fn tag_torus_first_bound(step: &str) -> String {
+    let torus = step
+        .lines()
+        .find(|line| line.contains("TOROIDAL_SURFACE"))
+        .and_then(|line| line.split(' ').next())
+        .expect("a torus");
+    let face = step
+        .lines()
+        .find(|line| line.contains("ADVANCED_FACE") && line.contains(&format!("),{torus},")))
+        .expect("a torus face");
+    let bound = face
+        .split("',(")
+        .nth(1)
+        .and_then(|bounds| bounds.split([',', ')']).next())
+        .expect("a bound");
+    step.replace(
+        &format!("{bound} = FACE_BOUND("),
+        &format!("{bound} = FACE_OUTER_BOUND("),
+    )
+}
+
 /// Imports `step` as one validator-clean solid of `volume`.
 fn assert_sound(step: &str, volume: f64) {
     let mut topo = Topology::new();

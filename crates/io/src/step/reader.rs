@@ -3764,6 +3764,12 @@ struct StepBuilder<'a> {
     /// these before the buffer is sized.
     limits: ImportLimits,
     generated_entities: Cell<usize>,
+    /// Set where the periodic bound resolution refuses a layout it cannot
+    /// read, as distinct from a defect it found: seam vertices it cannot
+    /// join on one generator, a bound that does not close in the unwrapped
+    /// domain, or a bound past the classification sampling limit. Cleared
+    /// and read only by the tagged torus band in `resolve_face_bounds`.
+    periodic_layout_unread: Cell<bool>,
     imported_name_bytes: Cell<usize>,
     constructed_geometry_bytes: Cell<usize>,
     constructed_geometry_items: Cell<usize>,
@@ -3903,6 +3909,7 @@ impl<'a> StepBuilder<'a> {
             units,
             limits,
             generated_entities: Cell::new(0),
+            periodic_layout_unread: Cell::new(false),
             imported_name_bytes: Cell::new(0),
             constructed_geometry_bytes: Cell::new(0),
             constructed_geometry_items: Cell::new(0),
@@ -5391,17 +5398,19 @@ impl<'a> StepBuilder<'a> {
             // contains the other, so a `FACE_OUTER_BOUND` tag cannot say
             // which band the face is: its circles' senses do, as for
             // generic bounds. Kept as an outer circle and a hole, the face
-            // could read as the other band (#2251). A face the band
+            // could read as the other band (#2251). A layout the band
             // resolution cannot read (Villarceau circles, rims it cannot
             // join with one seam, a rim too long to sample), refused before
             // it reserved anything or reported a diagnostic, keeps the
-            // explicit reading as before.
+            // explicit reading as before; a defect it finds (circles wound
+            // alike, a rim off the torus) is refused.
             if matches!(surface, FaceSurface::Torus(_))
                 && candidates.len() == 2
                 && self.bounds_are_whole_circles(candidates)?
             {
                 let generated = self.generated_entities.get();
                 let diagnostics = self.diagnostics.len();
+                self.periodic_layout_unread.set(false);
                 match self.resolve_generic_periodic_bounds(
                     face_ref,
                     candidates,
@@ -5410,7 +5419,8 @@ impl<'a> StepBuilder<'a> {
                 ) {
                     Ok((outer, inner)) => return Ok((outer, inner, None)),
                     Err(IoError::ParseError { .. })
-                        if self.generated_entities.get() == generated
+                        if self.periodic_layout_unread.get()
+                            && self.generated_entities.get() == generated
                             && self.diagnostics.len() == diagnostics => {}
                     Err(error) => return Err(error),
                 }
@@ -6236,6 +6246,7 @@ impl<'a> StepBuilder<'a> {
             lower_uv = project(lower_point, "lower")?;
             upper_uv = project(upper_point, "upper")?;
             if !(reseated && seam_meets(lower_uv, upper_uv, upper_point)?) {
+                self.periodic_layout_unread.set(true);
                 return Err(reject(&format!(
                     "the two circle seam vertices do not share one {generator}"
                 )));
@@ -6620,6 +6631,7 @@ impl<'a> StepBuilder<'a> {
                     constant_coordinate,
                 });
             }
+            self.periodic_layout_unread.set(true);
             return Err(IoError::ParseError {
                 reason: format!(
                     "ADVANCED_FACE #{face_ref} bound #{} does not close in the unwrapped {} UV \
@@ -6847,6 +6859,7 @@ impl<'a> StepBuilder<'a> {
                 &mut points,
             );
             if !sampled_to_tolerance {
+                self.periodic_layout_unread.set(true);
                 return Err(IoError::ParseError {
                     reason: format!(
                         "FACE_BOUND curve exceeds the adaptive planar-classification sampling \
