@@ -141,6 +141,7 @@ pub fn face_trim_polygons(
         OPEN_CURVE_SAMPLES,
         &[],
         true,
+        None,
     )?;
     Ok((outer, walk_hole_polygons(topo, &walks.holes)?))
 }
@@ -162,6 +163,7 @@ pub fn face_trim_outer_polygon(
             OPEN_CURVE_SAMPLES,
             &[],
             true,
+            None,
         ),
         None => face_polygon(topo, face_id),
     }
@@ -212,6 +214,7 @@ fn walk_hole_polygons(
             OPEN_CURVE_SAMPLES,
             &[],
             true,
+            None,
         )?;
         if poly.len() >= 3 {
             polygons.push(poly);
@@ -310,7 +313,38 @@ pub(crate) fn wire_polygon_curve_sampled_except(
         open_samples,
         chords,
         false,
+        None,
     )
+}
+
+/// [`wire_polygon_curve_sampled_except`] with the index in the polygon
+/// where each edge's samples begin, one per edge of the wire in walk order.
+///
+/// The face integrator reads those indices as the trim's edge junctions:
+/// points the sampler knows are where one boundary edge meets the next,
+/// whatever the angle between them (RFC 0011 §3.1).
+///
+/// # Errors
+///
+/// Returns an error if any topology entity referenced by the wire is missing.
+pub(crate) fn wire_polygon_curve_sampled_with_junctions(
+    topo: &Topology,
+    wire_id: remus_topology::wire::WireId,
+    closed_samples: usize,
+    open_samples: usize,
+    chords: &[remus_topology::edge::EdgeId],
+) -> Result<(Vec<Point3>, Vec<usize>), CheckError> {
+    let mut junctions = Vec::new();
+    let points = walk_polygon_curve_sampled_except(
+        topo,
+        topo.wire(wire_id)?.edges(),
+        closed_samples,
+        open_samples,
+        chords,
+        false,
+        Some(&mut junctions),
+    )?;
+    Ok((points, junctions))
 }
 
 /// [`wire_polygon_curve_sampled_except`] over a closed walk of oriented
@@ -322,6 +356,10 @@ pub(crate) fn wire_polygon_curve_sampled_except(
 /// the curve (a rational circle whose quarter spans share a sliver of its
 /// domain) is never stepped over by one chord. The spliced walks use it;
 /// stored wires keep their even samples.
+///
+/// With `junctions`, the index in the polygon where each edge's samples
+/// begin is appended for every edge of the walk: the sampler's own record of
+/// where one edge meets the next.
 fn walk_polygon_curve_sampled_except(
     topo: &Topology,
     walk: &[remus_topology::wire::OrientedEdge],
@@ -329,11 +367,15 @@ fn walk_polygon_curve_sampled_except(
     open_samples: usize,
     chords: &[remus_topology::edge::EdgeId],
     knot_spans: bool,
+    mut junctions: Option<&mut Vec<usize>>,
 ) -> Result<Vec<Point3>, CheckError> {
     let mut pts: Vec<Point3> = Vec::new();
     let mut prev_end: Option<remus_topology::vertex::VertexId> = None;
 
     for oe in walk {
+        if let Some(junctions) = junctions.as_deref_mut() {
+            junctions.push(pts.len());
+        }
         let edge = topo.edge(oe.edge())?;
         let curve = edge.curve();
         let start_vid = edge.start();
@@ -537,6 +579,38 @@ pub fn face_hole_polygons_sampled(
     closed_samples: usize,
 ) -> Result<Vec<Vec<Point3>>, CheckError> {
     face_hole_polygons_curve_sampled(topo, face_id, closed_samples, 1)
+}
+
+/// A sampled wire polygon with the index where each edge's samples begin.
+pub(crate) type JunctionPolygon = (Vec<Point3>, Vec<usize>);
+
+/// [`face_hole_polygons_curve_sampled`] with each hole's edge junctions, as
+/// [`wire_polygon_curve_sampled_with_junctions`] reports them.
+///
+/// # Errors
+///
+/// Returns an error if any topology entity referenced by the face is missing.
+pub(crate) fn face_hole_polygons_curve_sampled_with_junctions(
+    topo: &Topology,
+    face_id: FaceId,
+    closed_samples: usize,
+    open_samples: usize,
+) -> Result<Vec<JunctionPolygon>, CheckError> {
+    let face = topo.face(face_id)?;
+    let mut holes = Vec::with_capacity(face.inner_wires().len());
+    for &wire_id in face.inner_wires() {
+        let (poly, junctions) = wire_polygon_curve_sampled_with_junctions(
+            topo,
+            wire_id,
+            closed_samples,
+            open_samples,
+            &[],
+        )?;
+        if poly.len() >= 3 {
+            holes.push((poly, junctions));
+        }
+    }
+    Ok(holes)
 }
 
 /// [`face_hole_polygons_sampled`] with the samples an OPEN curved edge
