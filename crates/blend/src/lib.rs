@@ -27,6 +27,7 @@ pub mod face_face;
 pub mod fillet_builder;
 pub mod g1_chain;
 pub mod governor;
+mod origin_chain;
 pub mod query;
 pub mod radius_law;
 pub(crate) mod rail_chain;

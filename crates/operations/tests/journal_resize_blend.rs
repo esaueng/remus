@@ -181,8 +181,12 @@ fn blend_resize_refusal_preserves_geometry_and_unpublished_history() {
     assert!(topo.solid(result.solid).is_ok());
 }
 
+// The rim round is the one member of its group and the one face the
+// re-blend builds between the wall and the cap, so the group's own records
+// name it and the resize is construction history (an inferred binding
+// before the route read those records).
 #[test]
-fn curved_support_group_resize_records_inference_and_preserves_source_geometry() {
+fn curved_support_group_resize_records_construction_and_preserves_source_geometry() {
     let mut topo = Topology::new();
     let sharp = remus_operations::primitives::make_cylinder(&mut topo, 10.0, 20.0).unwrap();
     let edge = solid_edges(&topo, sharp)
@@ -209,7 +213,7 @@ fn curved_support_group_resize_records_inference_and_preserves_source_geometry()
         remus_operations::resize_blend::resize_blend(&mut oracle, solid, face, 1.0, 2.0).unwrap();
     let source_volume = remus_operations::measure::solid_volume(&topo, solid, 0.001).unwrap();
     let result = resize_blend_journaled(&mut topo, solid, face, 1.0, 2.0).unwrap();
-    assert!(!result.map.origin.is_exact());
+    assert!(result.map.origin.is_exact());
     assert_eq!(
         topo.journal().snapshot().entries.len(),
         before.entries.len() + 1
@@ -235,7 +239,7 @@ fn curved_support_group_resize_records_inference_and_preserves_source_geometry()
         assert!(matches!(
             resolve(&topo, reference),
             Resolution::Bound {
-                provenance: Provenance::Inferred,
+                provenance: Provenance::Construction,
                 ..
             }
         ));

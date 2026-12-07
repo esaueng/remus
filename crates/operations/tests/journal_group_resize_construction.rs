@@ -1,0 +1,265 @@
+//! A boss resize that goes through its blend group journals construction
+//! history, not inference.
+//!
+//! The part: a block with a boss standing on its corner edge and rising
+//! past its top. The boss's seam with the block and the two block-top edges
+//! that run into it are rounded in one fillet, and the boss's top rim in a
+//! second. Resizing the boss wall then takes the group route (remove the
+//! rounds, resize the sharp wall, round again).
+//!
+//! That route used to journal every binding as inferred, for two reasons:
+//!
+//! - the seam selection is several touching features, which the fillet
+//!   builds a step at a time, and the stepwise fillet reported no face
+//!   record at all, so the re-blend's history was read back from carriers;
+//! - the rebuilt rounds were then matched to the removed ones by the
+//!   result's adjacency.
+//!
+//! A consumer that accepts only construction history (an inferred binding
+//! can move a stored selection onto a face the user never picked) lost
+//! every name on the part to one resize. The stepwise fillet now composes
+//! its steps' records, and the route names each rebuilt round from the
+//! faces its builder was told to build it between.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeSet;
+
+use remus_math::compact_sort::CompactSort;
+use remus_math::vec::Vec3;
+use remus_operations::blend_ops::{evolution_from_blend_origins, fillet_cascade};
+use remus_operations::compound_ops::fuse_solids;
+use remus_operations::journal_ops::{
+    ResizeRoute, resize_cylindrical_face_journaled_routed, solid_entity_keys,
+};
+use remus_operations::primitives::{make_box, make_cylinder};
+use remus_topology::Topology;
+use remus_topology::edge::EdgeId;
+use remus_topology::explorer::{edge_to_face_map, solid_faces};
+use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::journal::{EntityKind, EventDraft, EvolutionDraft, OpId};
+use remus_topology::naming::{PersistentRef, Provenance, Resolution, resolve};
+use remus_topology::solid::SolidId;
+
+const BOSS: f64 = 6.0;
+const BLOCK_TOP: f64 = 26.0;
+const BOSS_TOP: f64 = 35.0;
+const ROUND: f64 = 2.0;
+
+/// Whether `face` is the plane with outward `normal` at signed distance `d`.
+fn is_plane(topo: &Topology, face: FaceId, normal: [f64; 3], d: f64) -> bool {
+    let data = topo.face(face).unwrap();
+    let &FaceSurface::Plane { normal: n, d: at } = data.surface() else {
+        return false;
+    };
+    let sign = if data.is_reversed() { -1.0 } else { 1.0 };
+    let outward = n * sign;
+    (outward - Vec3::new(normal[0], normal[1], normal[2])).length() < 1e-9
+        && (at * sign - d).abs() < 1e-9
+}
+
+fn is_wall(topo: &Topology, face: FaceId, radius: f64) -> bool {
+    matches!(
+        topo.face(face).unwrap().surface(),
+        FaceSurface::Cylinder(cylinder) if (cylinder.radius() - radius).abs() < 1e-9
+    )
+}
+
+/// The edges of `solid` between a face `a` accepts and a face `b` accepts.
+fn edges_between(
+    topo: &Topology,
+    solid: SolidId,
+    a: impl Fn(FaceId) -> bool,
+    b: impl Fn(FaceId) -> bool,
+) -> Vec<EdgeId> {
+    let mut edges: Vec<EdgeId> = edge_to_face_map(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|(_, faces)| faces.iter().any(|&face| a(face)) && faces.iter().any(|&face| b(face)))
+        .map(|(edge, _)| topo.edge_id_from_index(edge).unwrap())
+        .collect();
+    edges.compact_sort_by_key(|edge| edge.index());
+    edges
+}
+
+/// The block with its corner boss, sharp.
+fn sharp(topo: &mut Topology) -> SolidId {
+    let block = make_box(topo, 30.0, 18.0, BLOCK_TOP).unwrap();
+    let boss = make_cylinder(topo, BOSS, BOSS_TOP).unwrap();
+    fuse_solids(topo, &[boss, block]).unwrap()
+}
+
+/// The boss's seam with the block and the two block-top edges meeting it.
+fn seam(topo: &Topology, solid: SolidId) -> Vec<EdgeId> {
+    let top = |face| is_plane(topo, face, [0.0, 0.0, 1.0], BLOCK_TOP);
+    let side = |face| {
+        is_plane(topo, face, [-1.0, 0.0, 0.0], 0.0) || is_plane(topo, face, [0.0, -1.0, 0.0], 0.0)
+    };
+    let wall = |face| is_wall(topo, face, BOSS);
+    let mut edges = edges_between(topo, solid, wall, |face| top(face) || side(face));
+    edges.extend(edges_between(topo, solid, top, side));
+    assert_eq!(edges.len(), 5, "the seam and the two top edges");
+    edges
+}
+
+/// The part with its seam and its boss rim rounded.
+fn rounded(topo: &mut Topology) -> SolidId {
+    let sharp = sharp(topo);
+    let seam = seam(topo, sharp);
+    let seamed = fillet_cascade(topo, sharp, &seam, ROUND).unwrap().solid;
+    let rim = edges_between(
+        topo,
+        seamed,
+        |face| is_wall(topo, face, BOSS),
+        |face| is_plane(topo, face, [0.0, 0.0, 1.0], BOSS_TOP),
+    );
+    assert!(!rim.is_empty(), "the boss keeps its top rim");
+    fillet_cascade(topo, seamed, &rim, ROUND).unwrap().solid
+}
+
+/// Journals `solid` as one operation's output and returns that operation
+/// with the solid's face and edge counts.
+fn anchor(topo: &mut Topology, solid: SolidId) -> (OpId, usize, usize) {
+    let keys = solid_entity_keys(topo, solid).unwrap();
+    let pending = topo.journal_begin("fixture");
+    let mut draft = EvolutionDraft::construction();
+    draft.add_scope(keys.iter().copied());
+    for &key in &keys {
+        draft.push(key, EventDraft::Generated { sources: vec![] });
+    }
+    let op = topo.journal_record_evolution(pending, draft).unwrap();
+    let count = |kind| keys.iter().filter(|key| key.kind == kind).count();
+    (op, count(EntityKind::Face), count(EntityKind::Edge))
+}
+
+#[test]
+fn a_stepwise_fillet_reports_the_composed_record_of_its_steps() {
+    let mut topo = Topology::new();
+    let sharp = sharp(&mut topo);
+    let inputs: BTreeSet<usize> = solid_faces(&topo, sharp)
+        .unwrap()
+        .into_iter()
+        .map(remus_topology::arena::Id::index)
+        .collect();
+    let seam = seam(&topo, sharp);
+    let result = fillet_cascade(&mut topo, sharp, &seam, ROUND).unwrap();
+    let origins = result
+        .face_origins
+        .as_ref()
+        .expect("every step ran on a builder that records its faces");
+    let map = evolution_from_blend_origins(&topo, result.solid, Some(origins), &[]).unwrap();
+    assert!(map.origin.is_exact());
+    assert!(map.unresolved.is_empty(), "{:?}", map.unresolved);
+    assert!(map.deleted.is_empty(), "{:?}", map.deleted);
+    // Every input face is carried by one result face, and the rounds are
+    // the only other faces of the result.
+    let carried: BTreeSet<usize> = map.modified.values().flatten().copied().collect();
+    assert_eq!(
+        map.modified.keys().copied().collect::<BTreeSet<_>>(),
+        inputs
+    );
+    assert_eq!(carried.len(), inputs.len());
+    let built: BTreeSet<usize> = map.generated.values().flatten().copied().collect();
+    assert!(built.is_disjoint(&carried));
+    let faces = solid_faces(&topo, result.solid).unwrap();
+    assert_eq!(faces.len(), carried.len() + built.len());
+    // A round is built between input faces, never between faces that only
+    // an earlier step made.
+    for sources in map.generated.keys() {
+        assert!(inputs.contains(sources));
+    }
+    for &face in &built {
+        let between = map
+            .generated
+            .values()
+            .filter(|faces| faces.contains(&face))
+            .count();
+        assert!(
+            (2..=3).contains(&between),
+            "round {face} is built between {between} faces"
+        );
+    }
+}
+
+#[test]
+fn a_boss_resize_through_its_blend_group_journals_construction_history() {
+    let mut topo = Topology::new();
+    let solid = rounded(&mut topo);
+    let (op, face_count, edge_count) = anchor(&mut topo, solid);
+    let kinds: Vec<&'static str> = (0..face_count)
+        .map(|index| {
+            let Resolution::Bound { entity, .. } = resolve(
+                &topo,
+                &PersistentRef::operation_output(op, EntityKind::Face, index),
+            ) else {
+                panic!("a fresh reference binds");
+            };
+            let face = topo.face_id_from_index(entity.index).unwrap();
+            topo.face(face).unwrap().surface().type_tag()
+        })
+        .collect();
+    let wall = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&face| is_wall(&topo, face, BOSS))
+        .unwrap();
+
+    let (resized, route) =
+        resize_cylindrical_face_journaled_routed(&mut topo, solid, wall, 4.75).unwrap();
+
+    // A consumer tells this history from a local resize's by the route.
+    assert_eq!(route, ResizeRoute::Group);
+    assert!(resized.map.origin.is_exact());
+    assert!(resized.map.is_complete());
+    let faces = solid_faces(&topo, resized.solid).unwrap();
+    assert_eq!(faces.len(), face_count, "the edit keeps the face census");
+    assert!(faces.iter().any(|&face| is_wall(&topo, face, 4.75)));
+    let mut bound = BTreeSet::new();
+    for (index, kind) in kinds.iter().enumerate() {
+        let reference = PersistentRef::operation_output(op, EntityKind::Face, index);
+        let Resolution::Bound {
+            entity,
+            provenance: Provenance::Construction,
+        } = resolve(&topo, &reference)
+        else {
+            panic!("face {index}: {:?}", resolve(&topo, &reference));
+        };
+        let face = topo.face_id_from_index(entity.index).unwrap();
+        assert!(faces.contains(&face));
+        assert_eq!(topo.face(face).unwrap().surface().type_tag(), *kind);
+        assert!(bound.insert(entity.index), "two names on one face");
+    }
+    // An edge either keeps its name by construction or is refused outright
+    // (two edges between the same faces cannot be told apart by incidence);
+    // none is carried by inference.
+    let mut kept = 0;
+    for index in 0..edge_count {
+        match resolve(
+            &topo,
+            &PersistentRef::operation_output(op, EntityKind::Edge, index),
+        ) {
+            Resolution::Bound {
+                provenance: Provenance::Construction,
+                ..
+            } => kept += 1,
+            Resolution::Bound { .. } => panic!("edge {index} is bound by inference"),
+            _ => {}
+        }
+    }
+    assert!(kept * 2 > edge_count, "{kept} of {edge_count} edges kept");
+}
+
+#[test]
+fn a_wall_with_no_blend_group_reports_the_local_route() {
+    let mut topo = Topology::new();
+    let solid = make_cylinder(&mut topo, BOSS, BOSS_TOP).unwrap();
+    let wall = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&face| is_wall(&topo, face, BOSS))
+        .unwrap();
+    let (resized, route) =
+        resize_cylindrical_face_journaled_routed(&mut topo, solid, wall, 4.75).unwrap();
+    assert_eq!(route, ResizeRoute::Local);
+    assert!(resized.map.origin.is_exact());
+}

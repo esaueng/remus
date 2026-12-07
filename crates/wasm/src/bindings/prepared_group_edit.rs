@@ -134,7 +134,7 @@ impl RemusKernel {
     }
 
     /// Keep a prepared group edit at `value` with its evolution entry: the
-    /// JSON `{"solid", "op"}` and the journal entry `resizeBlendJournaled` or
+    /// JSON `{"solid", "op", "route"}` and the journal entry `resizeBlendJournaled` or
     /// `resizeCylindricalFaceJournaled` returns and records for the prepared
     /// source, face and value.
     ///
@@ -241,9 +241,9 @@ impl RemusKernel {
         prepared: u32,
         value: f64,
     ) -> Result<serde_json::Value, StructuredWasmError> {
-        let result = self
+        let (result, route) = self
             .with_prepared_group_edit(prepared, |topo, edit| {
-                remus_operations::journal_ops::commit_prepared_group_edit_journaled(
+                remus_operations::journal_ops::commit_prepared_group_edit_journaled_routed(
                     topo, edit, value,
                 )
             })
@@ -252,6 +252,7 @@ impl RemusKernel {
         Ok(serde_json::json!({
             "solid": solid_id_to_u32(result.solid),
             "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),
+            "route": route.as_str(),
         }))
     }
 
