@@ -11801,9 +11801,9 @@ fn rectangle_control_net(
     if pu > MAX_RECTANGLE_DEGREE || pv > MAX_RECTANGLE_DEGREE {
         return None;
     }
-    let local = local_patch(surface, u, v)?;
-    let (u0, u1) = (u.0.min(u.1), u.0.max(u.1));
-    let (v0, v1) = (v.0.min(v.1), v.0.max(v.1));
+    let (u0, u1) = clear_of_knots(surface.knots_u(), pu, (u.0.min(u.1), u.0.max(u.1)))?;
+    let (v0, v1) = clear_of_knots(surface.knots_v(), pv, (v.0.min(v.1), v.0.max(v.1)))?;
+    let local = local_patch(surface, (u0, u1), (v0, v1))?;
     if !(knots_exact(local.knots_u(), [u0, u1]) && knots_exact(local.knots_v(), [v0, v1])) {
         return None;
     }
@@ -11834,6 +11834,43 @@ fn rectangle_control_net(
 
 /// Knots closer than this count as one in knot insertion.
 const RECTANGLE_KNOT_EPS: f64 = 1e-15;
+
+/// The sides `(low, high)` moved outward until none lies closer to a knot
+/// than [`RECTANGLE_KNOT_EPS`] without equalling it, so knot insertion
+/// reads them as exactly as the indices do: onto a knot outside the
+/// rectangle, or just past one inside it, never past the domain's ends
+/// (knots themselves). A larger rectangle's net still holds the smaller
+/// one's surface. `None` if a side does not settle in a few moves.
+fn clear_of_knots(knots: &[f64], degree: usize, (low, high): (f64, f64)) -> Option<(f64, f64)> {
+    let (start, end) = (*knots.get(degree)?, *knots.get(knots.len() - degree - 1)?);
+    // The nearest knots strictly above and below `side` (sorted knots).
+    let close = |side: f64| {
+        let above = knots.get(knots.partition_point(|&knot| knot <= side));
+        let below = knots
+            .partition_point(|&knot| knot < side)
+            .checked_sub(1)
+            .and_then(|index| knots.get(index));
+        [above, below]
+            .into_iter()
+            .flatten()
+            .copied()
+            .find(|&knot| (knot - side).abs() < RECTANGLE_KNOT_EPS)
+    };
+    let settle = |mut side: f64, outward: f64| {
+        for _ in 0..8 {
+            let Some(knot) = close(side) else {
+                return Some(side);
+            };
+            side = if (knot - side) * outward > 0.0 {
+                knot
+            } else {
+                (knot + outward * 2.0 * RECTANGLE_KNOT_EPS).clamp(start, end)
+            };
+        }
+        None
+    };
+    Some((settle(low, -1.0)?, settle(high, 1.0)?))
+}
 
 /// Whether knot insertion's multiplicity count agrees with exact equality
 /// on `knots` and the rectangle's `sides`: no two distinct knots, and no
@@ -16712,6 +16749,8 @@ mod tests {
         let near = broken(vec![0.0, 0.0, 0.5, 0.5_f64.next_up(), 1.0, 1.0]);
         assert!(rectangle_control_net(&near, (0.25, 0.5), (0.5, 0.5), |_, _| true).is_none());
         assert!(!held(&FaceSurface::Nurbs(near), vertex, uv, expected));
+        // A side an ulp short of the break is moved onto it, so the net
+        // reaches the far side too.
         let side_near = broken(vec![0.0, 0.0, 0.5, 0.5, 1.0, 1.0]);
         assert!(
             rectangle_control_net(
@@ -16720,7 +16759,9 @@ mod tests {
                 (0.5, 0.5),
                 |_, _| true
             )
-            .is_none()
+            .unwrap()
+            .iter()
+            .any(|point| point.x() > 0.5)
         );
 
         let degree = MAX_RECTANGLE_DEGREE + 1;
@@ -16758,6 +16799,15 @@ mod tests {
         assert!(
             rectangle_control_net(slow_nurbs, (0.0, 5.0e-5), (0.5, 0.5), |_, _| false).is_none()
         );
+        // linkrods `PCURVE #538`: a side an ulp inside the domain's clamped
+        // end is moved out onto it, and the end is held.
+        let top = Point3::new(0.0, 0.0, 1.0);
+        assert!(held(
+            &slow,
+            top,
+            Point2::new(5.0e-5, 1.0_f64.next_down()),
+            Point2::new(0.0, 1.0)
+        ));
         assert!(!pcurve_end_on_vertex(
             &slow,
             vertex,
