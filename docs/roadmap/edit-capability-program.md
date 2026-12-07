@@ -4107,3 +4107,70 @@ has no inward case that stops inside the `2r` stretch.
   vertex # does not lie on every rebuilt incident edge`), and a boss level
   with the block top beside a later top-edge round (the group does not
   re-fillet), stay gaps.
+
+## Seam rounds either side of a boss wall strip
+
+Tier: core: the reading is the blend-cluster recognizer's
+(`blend_cluster::recognize_blend_cluster`), so every route through a blend
+group takes it (band radius, wall diameter, face move).
+
+A boss as tall as its block that stands through a block side leaves part
+of its wall outside the block: one cylinder strip under a half turn, with
+a seam round at each end. Each round is tangent to the strip along a
+ruling, and its ball's centre is at the round's radius from the wall. Read
+from the strip's side the same contact says the opposite: the strip's own
+axis is at the wall's radius from each round's cylinder, with its foot on
+the shared ruling, which is the rolling-ball test a band passes against
+its supports. The recognizer therefore counted the strip as a band rolling
+on the two rounds. Assembly then found a member with no support outside
+the group and asked for the corner it would close: `no band ends at the
+corner, so its sharp vertex is unknown`. The group route declined, and the
+edit kept the per-band refusal, `plane/cylinder support contacts are not
+full closed loops`.
+
+### Fix
+
+A band rounds the edge its supports meet in. `Recognizer::facts_of` now
+asks that of an exact cylinder strip whose supports are all planes and
+cylinders along its axis: when every two of them stay clear of each other
+(a plane farther from a cylinder's axis than its radius; two cylinders
+farther apart than their radii reach, or one inside the other without
+touching), the strip rounded no edge of theirs and is not a band. It then
+enters the group as the support it is, and each round's sharp edge is the
+wall's line on the block side.
+
+The supports are read in the frame of each of the strip's vertices
+(`sharp::Carrier::local`), so a carrier stored far along its axis is
+placed where the strip is. Clear means clear by more than the
+exact-distance tolerance at every vertex; two planes are never called
+clear. Anything else leaves the strip's reading as it was. In particular a
+strip so narrow that its rounds' cylinders cross (a boss r9.25 standing
+0.08 past the side, rounds r1.5) could be the round of the edge they cross
+in, so that group is refused as before rather than guessed
+(`tests/blend_cluster.rs`).
+
+### Results
+
+A fresh `0..1000` run: the 11 `blend_radius` cases of seeds 318 and 949
+move from gap to pass, each against its twin, and no other case changes
+verdict, refusal kind or refusal text (3,617 passes, 408 limits, 580 gaps,
+wrong 0, no `mislabelled_limit`). The baseline's
+`gap|blend_radius|unproven|resize-blend-failed|-` class drops from 39 to
+28. `tests/regress_blend_group_seam_caps.rs` resizes all four rounds of the
+shrunk part (r1.5 to r0.75 and to r2) and checks the result against its
+twin and against the volume in closed form (block, the two boss segments
+outside it, the four round fills) to `1e-9`.
+
+### Follow-ups
+
+- **A seam round beside a chamfered side** (seed 432, six cases): both
+  rounds are recognized, each as a group of one; the round on the plain
+  side resizes through its group, and for the round whose support is the
+  chamfered side the group route declines, so the per-band refusal stands.
+  Not yet traced further.
+- **Wall diameter and face moves with the same per-band refusal.** Seeds
+  272 and 547 (face move) stop later in their routes (the re-fillet on the
+  moved body; the moved corner on the wall's seam edge). Seed 718 (boss
+  radius) is not yet traced.
+- **Strips on tori and spheres.** Only an exact cylinder strip between
+  supports along its axis is tested.

@@ -1687,3 +1687,111 @@ fn far_narrow_face_rounds_are_refused_by_the_envelope() {
         }
     }
 }
+
+/// A 40 x 36 x 12 block with an R9.25 boss as tall as it standing `out`
+/// past its `x = 0` side, both seams rounded at `round`: the sharp body, the
+/// rounded one, the boss wall left outside the block and the two rounds.
+///
+/// That wall is one cylinder strip under a half turn, tangent along both
+/// its rulings to the rounds, exactly as a band is tangent to its supports.
+fn boss_through_a_side(out: f64, round: f64) -> (Topology, SolidId, SolidId, FaceId, Vec<FaceId>) {
+    let radius = 9.25;
+    let mut topo = Topology::new();
+    let block = make_box(&mut topo, 40.0, 36.0, 12.0).unwrap();
+    let boss = make_cylinder(&mut topo, radius, 12.0).unwrap();
+    remus_operations::transform::transform_solid(
+        &mut topo,
+        boss,
+        &remus_math::mat::Mat4::translation(radius - out, 18.0, 0.0),
+    )
+    .unwrap();
+    let body = boolean(&mut topo, BooleanOp::Fuse, block, boss).unwrap();
+    let half = radius.mul_add(radius, -(radius - out).powi(2)).sqrt();
+    let p = Point3::new;
+    let seams =
+        [18.0 - half, 18.0 + half].map(|y| find_edge(&topo, body, p(0.0, y, 0.0), p(0.0, y, 12.0)));
+    let rounded = fillet_cascade(&mut topo, body, &seams, round)
+        .unwrap()
+        .solid;
+    let cylinders = |wanted: f64| -> Vec<FaceId> {
+        solid_faces(&topo, rounded)
+            .unwrap()
+            .into_iter()
+            .filter(|&face| {
+                matches!(topo.face(face).unwrap().surface(),
+                    FaceSurface::Cylinder(c) if (c.radius() - wanted).abs() < 1e-9)
+            })
+            .collect()
+    };
+    let (walls, rounds) = (cylinders(radius), cylinders(round));
+    assert_eq!((walls.len(), rounds.len()), (1, 2), "one strip, two rounds");
+    (topo, body, rounded, walls[0], rounds)
+}
+
+/// A boss wall between two seam rounds is a support, not a band.
+///
+/// The strip reads as rolling on both rounds (each is tangent to it along a
+/// ruling, at the wall's own radius from its axis), and the rounds read as
+/// rolling on the strip, so recognition took the strip for a third band
+/// with no support of its own and refused the group: "no band ends at the
+/// corner, so its sharp vertex is unknown". The two rounds' carriers never
+/// meet, so the strip rounded no edge of theirs.
+#[test]
+fn a_boss_wall_between_two_seam_rounds_is_a_support() {
+    let (topo, body, rounded, strip, rounds) = boss_through_a_side(4.0, 1.5);
+    for &seed in &rounds {
+        let group = recognize_blend_cluster(&topo, rounded, seed).unwrap();
+        assert!(group.seed_is_member);
+        assert_eq!(group.members.len(), 1);
+        assert_eq!(group.members[0].faces, vec![seed]);
+        assert_eq!(group.members[0].convexity, Convexity::Concave);
+        assert!(group.supports.contains(&strip), "the wall is a support");
+        assert_sharp_matches(&group, &topo, &topo, body);
+    }
+    // From the wall, both rounds: it carries them, and is not one of them.
+    let group = recognize_blend_cluster(&topo, rounded, strip).unwrap();
+    assert!(!group.seed_is_member);
+    assert_eq!(group.members.len(), 2);
+    assert!(group.member_of(strip).is_none());
+    assert_sharp_matches(&group, &topo, &topo, body);
+}
+
+/// The same strip with the rounds' carriers stored far along their axes is
+/// still read where the strip is.
+#[test]
+fn a_boss_wall_between_rounds_stored_far_along_their_axes_is_a_support() {
+    let (mut topo, body, rounded, strip, rounds) = boss_through_a_side(4.0, 1.5);
+    for &round in &rounds {
+        let FaceSurface::Cylinder(stored) = topo.face(round).unwrap().surface().clone() else {
+            panic!("a round is a cylinder");
+        };
+        let moved = remus_math::surfaces::CylindricalSurface::new(
+            stored.origin() + stored.axis() * 1.0e6,
+            stored.axis(),
+            stored.radius(),
+        )
+        .unwrap();
+        topo.face_mut(round)
+            .unwrap()
+            .set_surface(FaceSurface::Cylinder(moved));
+    }
+    let group = recognize_blend_cluster(&topo, rounded, strip).unwrap();
+    assert_eq!(group.members.len(), 2);
+    assert!(group.member_of(strip).is_none());
+    assert_sharp_matches(&group, &topo, &topo, body);
+}
+
+/// A strip narrow enough that its rounds' carriers cross keeps its old
+/// reading: it could be the round of the edge they cross in, so the group
+/// is refused as before rather than guessed.
+#[test]
+fn a_strip_whose_rounds_cross_is_not_called_a_support() {
+    let (topo, _, rounded, strip, rounds) = boss_through_a_side(0.08, 1.5);
+    for seed in rounds.into_iter().chain([strip]) {
+        let error = refusal(recognize_blend_cluster(&topo, rounded, seed));
+        assert!(
+            matches!(error, BlendClusterError::NoSharpForm { .. }),
+            "{error}"
+        );
+    }
+}

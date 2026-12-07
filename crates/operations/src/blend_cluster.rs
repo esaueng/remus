@@ -1630,6 +1630,19 @@ impl<'a> Recognizer<'a> {
                 ));
             }
         }
+        // A band rounds the edge its supports meet in. A cylinder strip
+        // whose supports never meet rounded none: it is a wall the bands
+        // either side of it roll on (a boss wall between two seam fillets),
+        // which reads as a rolling contact from both sides.
+        if verdict.is_ok()
+            && let Form::Cylinder { axis, .. } = &form
+            && self.rounds_no_edge(face, *axis, &contacts)?
+        {
+            verdict = Err(format!(
+                "the {} supports it is tangent to never meet, so it rounds no edge of theirs",
+                contacts.len()
+            ));
+        }
         // A walked transition is a member only as the continuation of an
         // exact band at its radius (the band it was walked from); it is then
         // removed whole, and its deviation is reported, not bounded.
@@ -1663,6 +1676,59 @@ impl<'a> Recognizer<'a> {
             verdict,
             deviation,
         })
+    }
+
+    /// Whether the supports a cylinder strip along `axis` is tangent to can
+    /// have met in no edge it rounded: each a plane or cylinder along that
+    /// axis, and every two of them [`sharp::clear`] of each other at each of the
+    /// strip's vertices. Each pair is read in the frame of the vertex
+    /// ([`Carrier::local`]), so a carrier stored far along an axis that
+    /// drifts within [`EXACT_ANGLE`] is placed where the strip is, not where
+    /// its origin happens to be. Any other support, or a pair that is not
+    /// clear at some vertex, leaves the strip a band as before.
+    fn rounds_no_edge(
+        &self,
+        face: FaceId,
+        axis: Vec3,
+        contacts: &BTreeSet<FaceId>,
+    ) -> Result<bool, OperationsError> {
+        if contacts.len() < 2 {
+            return Ok(false);
+        }
+        let mut carriers = Vec::with_capacity(contacts.len());
+        for contact in contacts {
+            let Some(carrier) = Carrier::of(self.topo.face(*contact)?.surface()) else {
+                return Ok(false);
+            };
+            let along = match carrier {
+                Carrier::Plane { normal, .. } => normal.dot(axis).abs() <= EXACT_ANGLE,
+                Carrier::Cylinder { axis: other, .. } => other.cross(axis).length() <= EXACT_ANGLE,
+                Carrier::Sphere { .. } => false,
+            };
+            if !along {
+                return Ok(false);
+            }
+            carriers.push(carrier);
+        }
+        let mut stations = Vec::new();
+        for edge in face_edges(self.topo, face)? {
+            let data = self.topo.edge(edge)?;
+            for vertex in [data.start(), data.end()] {
+                stations.push(self.topo.vertex(vertex)?.point());
+            }
+        }
+        Ok(!stations.is_empty()
+            && stations.iter().all(|station| {
+                carriers.iter().enumerate().all(|(index, first)| {
+                    carriers[index + 1..].iter().all(|second| {
+                        sharp::clear(
+                            first.local(*station),
+                            second.local(*station),
+                            EXACT_DISTANCE,
+                        )
+                    })
+                })
+            }))
     }
 
     /// Measured deviation of a sampled carrier from the rolling-ball closed
