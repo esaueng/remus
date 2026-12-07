@@ -5546,7 +5546,9 @@ impl<'a> StepBuilder<'a> {
             return Ok(false);
         };
         let shape = |(u, v): (i32, i32)| (u != 0, v != 0);
-        let touch = FACE_BOUND_SURFACE_RESIDUAL + Tolerance::new().linear;
+        // Rims meet only within the linear tolerance: two parallels a
+        // fraction of the surface residual apart are a narrow band's rims.
+        let touch = Tolerance::new().linear;
         Ok(shape(first_turns) != (false, false)
             && first_turns == (-second_turns.0, -second_turns.1)
             && !circles_meet(first, second, touch))

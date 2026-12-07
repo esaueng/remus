@@ -667,7 +667,9 @@ fn a_tagged_torus_band_the_resolution_finds_defective_is_refused() {
 /// two families, which cross, are refused; so are two faces using both
 /// rims the same way (the solid uses each rim once each way, as a band's),
 /// two closed edges on one equator, and an outer equator 0.0002002 mm off
-/// the torus wherever its samples fall about the deviation's peak.
+/// the torus wherever its samples fall about the deviation's peak; two
+/// parallels 0.00015 mm apart, closer than the surface residual, still
+/// import as a narrow band's rims.
 #[test]
 fn tagged_torus_rims_are_read_from_their_geometry() {
     let (horn_major, horn_minor) = (10.0, 9.999);
@@ -686,6 +688,10 @@ fn tagged_torus_rims_are_read_from_their_geometry() {
     for major in [MAJOR, 1000.0] {
         refusal(&coincident_equators(major));
     }
+    // Rims a fraction of the surface residual apart are a narrow band's,
+    // not one circle.
+    let step = narrow_band(1000.0, 0.000_075);
+    assert_sound(&step, 2.0 * PI * PI * 1000.0 * MINOR * MINOR);
     for start in [0.0, PI / 2048.0, PI / 64.0] {
         let error = refusal(&shifted_equator(start));
         assert!(
@@ -761,6 +767,26 @@ fn coincident_equators(major: f64) -> String {
     for forward in [false, true] {
         let outer = step.bound("FACE_OUTER_BOUND", first, forward);
         let inner = step.bound("FACE_BOUND", second, !forward);
+        faces.push(step.face(&[outer, inner], torus, true));
+    }
+    step.file(&faces)
+}
+
+/// A torus of major radius `major` split into two faces by its parallels
+/// at `z = ±half` on the outer side of the tube, the upper tagged
+/// `FACE_OUTER_BOUND`, each face using both once, the other the opposite
+/// way (#2266 re-check 3).
+fn narrow_band(major: f64, half: f64) -> String {
+    let radius = major + half.mul_add(-half, MINOR * MINOR).sqrt();
+    let mut step = Step::default();
+    let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let torus = step.add(&format!("TOROIDAL_SURFACE('',#{axis},{major:?},{MINOR:?})"));
+    let upper = step.circle(radius, half, 0.0);
+    let lower = step.circle(radius, -half, 0.0);
+    let mut faces = Vec::new();
+    for forward in [false, true] {
+        let outer = step.bound("FACE_OUTER_BOUND", upper, forward);
+        let inner = step.bound("FACE_BOUND", lower, !forward);
         faces.push(step.face(&[outer, inner], torus, true));
     }
     step.file(&faces)
