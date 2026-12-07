@@ -212,6 +212,23 @@ pub(super) fn detour_face_levels(
     Ok(frame.face_extent(source, probe)?.levels)
 }
 
+/// The levels [`detour_keeps_the_reading`] reads `probe`, an edge of the
+/// source, at, in the frame of the wall `face`'s reading.
+#[cfg(test)]
+pub(super) fn detour_edge_levels(
+    source: &Topology,
+    solid: SolidId,
+    face: FaceId,
+    cylinder: &CylindricalSurface,
+    probe: remus_topology::edge::EdgeId,
+) -> Result<[f64; 2], Disagreement> {
+    let plan = plan_witness(source, solid, face, cylinder, cylinder.radius())?;
+    let frame = Frame {
+        reading: &plan.reading,
+    };
+    Ok(frame.edge_extent(source, probe)?.levels)
+}
+
 /// A witness one rung built, kept for the next rung of the same edit. The
 /// construction reads only the untouched source and the edit, and runs on a
 /// fresh arena, so a second build would repeat the first exactly, failure
@@ -457,11 +474,11 @@ fn detour(
 ///
 /// Each region is read shrunk by the rounding band ([`rounding_band`]), not
 /// the level band, which far from the origin is wider than a real feature;
-/// past the placement envelope, where the rounding passes the linear
-/// tolerance, the detour declines. A face is read from pieces whose hull
-/// holds it (a planar face from its outer wire's edges and its stored
-/// plane, any other from its conservative box), so a face near a region
-/// declines rather than passes.
+/// past the placement envelope, where the rounding passes a sixteenth of
+/// the linear tolerance, the detour declines. A face is read from pieces
+/// whose hull holds it (a planar face over both its outer wire's edges and
+/// its stored plane, any other from its conservative box), so a face near
+/// a region declines rather than passes.
 fn detour_keeps_the_reading(
     source: &Topology,
     solid: SolidId,
@@ -482,9 +499,13 @@ fn detour_keeps_the_reading(
         return Ok(());
     };
     let on = rounding_band(reading);
-    if on > 2.0 * Tolerance::new().linear {
-        // Past the placement envelope a feature the band hides could be
-        // real material; nearer, the band is within twice the tolerance.
+    let linear = Tolerance::new().linear;
+    if on - linear > linear / 16.0 {
+        // The band hides what lies within it of a region's boundary: the
+        // tolerance, within which positions are the same, and the rounding
+        // of reading them. Past the placement envelope that rounding passes
+        // a sixteenth of the tolerance, and a feature the band hides could
+        // be real material.
         return refuse("detour: the part lies too far from the origin to read to its tolerance");
     }
     if added
@@ -831,9 +852,10 @@ impl Frame<'_> {
         if nw.abs() > 0.5 {
             // Across the axis: within the reach its level departs from the
             // level on the axis by at most the tilt times the reach, and its
-            // edges lie off it by at most their slack. (Its rounding is the
-            // band the regions are shrunk by: grown by it too, a face on a
-            // region's level would meet it on a tie.)
+            // edges lie off it by at most their slack. The face is read over
+            // both its edges and its plane, so neither can hide it. (Its
+            // rounding is the band the regions are shrunk by: grown by it
+            // too, a face on a region's level would meet it on a tie.)
             let level = offset / nw;
             let slack = extent
                 .pieces
@@ -841,8 +863,8 @@ impl Frame<'_> {
                 .fold(0.0_f64, |a, piece| a.max(piece.slack));
             let spread = (nu.hypot(nv) * self.reading.reach).mul_add(1.0 / nw.abs(), slack);
             extent.levels = [
-                extent.levels[0].max(level - spread),
-                extent.levels[1].min(level + spread),
+                extent.levels[0].min(level - spread),
+                extent.levels[1].max(level + spread),
             ];
         }
         extent.plane = Some([nu, nv, nw, offset]);
@@ -898,12 +920,23 @@ impl Frame<'_> {
                 let radius = circle.radius();
                 let spread = tilt.mul_add(radius, slack);
                 let levels = [level - spread, level + spread];
+                // Both hold the edge, each with its slack; where rounding
+                // leaves them disjoint, it lies within either.
                 let (levels, points) = boxed.map_or((levels, None), |boxed| {
+                    let boxed_levels = [boxed.levels[0] - slack, boxed.levels[1] + slack];
+                    let both = [
+                        levels[0].max(boxed_levels[0]),
+                        levels[1].min(boxed_levels[1]),
+                    ];
                     (
-                        [
-                            levels[0].max(boxed.levels[0]),
-                            levels[1].min(boxed.levels[1]),
-                        ],
+                        if both[0] <= both[1] {
+                            both
+                        } else {
+                            [
+                                levels[0].min(boxed_levels[0]),
+                                levels[1].max(boxed_levels[1]),
+                            ]
+                        },
                         boxed
                             .pieces
                             .into_iter()

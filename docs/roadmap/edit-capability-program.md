@@ -4108,20 +4108,23 @@ adds about 200 ms to their refusal.
     the old wall's front lies inside the prism.
   - Seed 441 on a flange whose top is the wall's lower level: the detour
     declines rather than strip the flange beyond the added side.
-  - Seed 441 moved 1e6 from the origin, where the level band is 1.1e-6
-    wide: a flange reaching 5e-7 past the added side, and a pocket 5e-7
+  - Seed 441 moved 4e5 from the origin, where the level band is 5e-7
+    wide: a flange reaching 3e-7 past the added side, and a pocket 3e-7
     deep in the block top within the growth, are each declined. Both fail
     when the guard reads its regions with the level band.
-  - Seed 441 at the origin, 1e3 and 1e6 out, turned off the coordinate
+  - Seed 441 at the origin, 1e3 and 4e5 out, turned off the coordinate
     axes, and turned and moved: the guard passes it, read with the side its
-    grown wall adds; 1e8 and 1e10 out it declines as past the placement
-    envelope. The turned part fails when planar faces are read by their
-    boxes.
+    grown wall adds; 1e6, 6e6, 1e8 and 1e10 out it declines as past the
+    placement envelope. The turned part fails when planar faces are read
+    by their boxes.
   - The block top with its first vertex lifted 9e-8 is read at its plane
     (`z = 28.5`), not at the vertex.
   - A half-disc pad under the part, whose arc's circle reaches past the
     added side but whose arc does not, passes: the arc is read by its box
     as well as its disc.
+  - The boss cap moved 5e-6 up its plane, its rim at `z = 43.5` with a
+    stated tolerance of 1e-5: the cap is read over its plane and its rim,
+    and the rim with its slack either side.
 
 ### Review
 
@@ -4194,8 +4197,7 @@ defect, fixed with the regression test above.
   - The rounding band still grows with the part's distance, so 1e10 out
     (band 1.4e-4) a 5e-5 sliver or pocket was still hidden. The detour now
     declines past the placement envelope, where the rounding passes the
-    linear tolerance (about 7e6 from the origin); nearer, the band is
-    within twice the tolerance, so nothing it hides is a feature.
+    linear tolerance.
   - A planar face's level was read from one vertex, which may lie off the
     face by its tolerance. It is now read from the stored plane, and edges
     and vertices whose stated tolerance passes the linear one carry the
@@ -4203,6 +4205,19 @@ defect, fixed with the regression test above.
   - A circle read only as its whole disc declined an arc that stays behind
     an added side. A circle piece is now read by its disc and by its
     certified box, either proving its side.
+- **Fourth re-check** (`gpt-6.2-sol`, high) found two blocking holes in
+  that fix:
+  - The envelope let the band grow to twice the tolerance, so 6e6 out a
+    pocket 1.8e-7 deep, past the tolerance, was hidden. The envelope now
+    stops where the rounding passes a sixteenth of the tolerance (about
+    4.4e5 from the origin), so the band hides only what lies within the
+    tolerance plus a sixteenth of it of a region's boundary.
+  - A circle's levels were the disc's (with slack) intersected with its
+    box's (without), and a planar face's levels were narrowed to its
+    plane, so a cap stored 5e-6 off a rim whose stated tolerance is 1e-5
+    read as level with the rim. The box now carries the slack too, the
+    two are joined where rounding leaves them disjoint, and a planar face
+    is read over both its edges and its plane.
 
 ### Follow-ups
 
@@ -4222,5 +4237,5 @@ Outside the generator, the witness planner reads a side plane's normal from
 its face at the angular tolerance (1e-12). A part both turned off the
 coordinate axes and moved 1e6 out has side normals off by more, so the
 planner declines it before the detour runs. That is a safe refusal. The
-detour itself declines any part past the placement envelope (about 7e6
+detour itself declines any part past the placement envelope (about 4.4e5
 from the origin), also a safe refusal.
