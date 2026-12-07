@@ -2542,32 +2542,36 @@ fn geometric_3d_contexts(entities: &HashMap<u64, StepEntity<'_>>) -> HashSet<u64
 }
 
 /// `text` as the tokens ISO 10303-21 reads, in one spelling: outside string
-/// literals, spaces and control characters (which may fall inside a token)
-/// and `\N\`-style print directives are dropped and letters uppercased;
-/// each string literal is emptied to `''`, so its text can never pass for
-/// syntax. A keyword written any way the standard allows reads the same.
+/// literals, spaces and control characters (which may fall anywhere, even
+/// inside a token or a print directive) are dropped first, then
+/// `\N\`-style print directives, and letters are uppercased; each string
+/// literal is emptied to `''`, so its text can never pass for syntax. A
+/// keyword written any way the standard allows reads the same.
 fn canonical_tokens(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+    let mut visible = String::with_capacity(text.len());
     let mut in_string = false;
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
+    for c in text.chars() {
         if c == '\'' {
             // A doubled `''` inside a literal closes and reopens it, which
             // the empty form keeps balanced.
             in_string = !in_string;
+            visible.push(c);
+        } else if !in_string && !(c == ' ' || c.is_ascii_control()) {
+            visible.push(c.to_ascii_uppercase());
+        }
+    }
+    // Outside the emptied literals a backslash can only open a print
+    // directive (`\N\`, `\F\`): drop it through its closing backslash, or
+    // just the backslash when there is none.
+    let mut out = String::with_capacity(visible.len());
+    let mut chars = visible.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
             out.push(c);
-        } else if in_string {
-            // Literal text is never syntax.
-        } else if c == '\\' {
-            // A print directive such as `\N\` or `\F\`: drop it to its
-            // closing backslash, or just the backslash when there is none.
-            if let Some(close) = chars.clone().take(3).position(|c| c == '\\') {
-                for _ in 0..=close {
-                    chars.next();
-                }
+        } else if let Some(close) = chars.clone().take(3).position(|c| c == '\\') {
+            for _ in 0..=close {
+                chars.next();
             }
-        } else if !(c == ' ' || c.is_ascii_control()) {
-            out.push(c.to_ascii_uppercase());
         }
     }
     out
@@ -22064,6 +22068,9 @@ REPRESENTATION_CONTEXT('','') );\n\
             "#8 = GEOMETRIC_REPRESENTATION_CONTEXT\\N\\('','',3);",
             "#8 = ( GEOMETRIC_REPRESENTATION_\x0CCONTEXT(3) REPRESENTATION_CONTEXT('','') );",
             "#8 = ( GEOMETRIC_REPRESENTATION_CONTEXT\\F\\(3) REPRESENTATION_CONTEXT('','') );",
+            "#8 = GEOMETRIC_REPRESENTATION_CONTEXT\\N\r\n\\('','',3);",
+            "#8 = GEOMETRIC_REPRESENTATION_CONTEXT\\\r\nN\\('','',3);",
+            "#8 = ( GEOMETRIC_REPRESENTATION_CONTEXT\\\nF\n\\(3) REPRESENTATION_CONTEXT('','') );",
         ] {
             let text = step_file(&format!("{units}{context}"));
             let entities = parse_step_entities(&text, ImportLimits::default()).unwrap();
