@@ -11,7 +11,7 @@ needs an error-controlled rule, not a partition change.
 
 Baseline: `main` at `7d6f7cf`. Measurements come from a prototype kept out of
 the tree (§7). Timings are native `profiling` medians on the deep dive's
-machine. Revision 2 answered a design review, revisions 3 to 6 its
+machine. Revision 2 answered a design review, revisions 3 to 7 its
 re-checks (§10).
 
 ## 1. Problem
@@ -203,20 +203,27 @@ by the (2m+1)-point Kronrod rule that extends it.
   `|p| |n| / 3` for the volume, `|p| |n|` for the centroid flux,
   `|p|² |n| / 2` for the first moment and `√(11/6) |p|³ |n|` for the
   second-moment terms. These bound the norm of the integrand in every
-  frame; they are the magnitudes of the terms before they cancel. A row
+  frame; they are the magnitudes of the terms before they cancel. Only
+  the requested groups carry a magnitude (a signed-volume reading has the
+  volume group alone). A row
   bounds them as `c_k · (max |p|)^k · Σ w |n|`, with `|p|` and `|n|` taken
   as scaled norms (divided by the largest component before squaring), so
-  no norm overflows where its vector is finite. A power or product can
-  still overflow where the bound would not (`|p|³` at `|p| = 1e103`); that
-  takes the non-finite path below, which reads as `main`.
-- **Non-finite values.** A magnitude, reading or estimate that is not
-  finite cannot show convergence: an infinite floor would zero every
-  estimate, and an infinite `S` would pass any finite error sum. The
-  check covers each cell and, before every convergence test, the
-  face-wide sums `S` and `Σ e`. Either failing caps the attempt and the
-  face is read by `main`'s rule (re-check 3: a reference 1e160 away
-  squared `|p|` to infinity in revision 4; re-check 4: at 1e308, every
-  cell's magnitude was finite but their sum was not).
+  squaring never overflows. The norm itself, a power or a product can
+  still overflow where the true bound is barely finite (a vector
+  `(1.3e308, 1.3e308, 0)`, or `|p|³` at `|p| = 1e103`); that takes the
+  non-finite path below, which reads as `main`.
+- **Non-finite values.** Nothing that is not finite reaches acceptance.
+  An infinite floor would zero every estimate, an infinite `S` would pass
+  any finite error sum, and an overflowing sum of finite cells would be
+  returned as the result. So every value the rule computes is checked:
+  each cell's magnitudes, readings and estimates; before every
+  convergence test, the face-wide sums `S` and `Σ e`; and, before it is
+  returned, the assembled reading itself. Any failure caps the attempt
+  and the face is read by `main`'s rule, whose result is returned as
+  `main` returns it. Re-checks 3 to 5 each found one of these in turn: a
+  reference 1e160 away squared `|p|` to infinity; at 1e308 the cells
+  were finite but `S` was not; and on a face of finite cells and finite
+  `S` the assembled volume overflowed.
 - **Estimate.** For each group of a cell,
   `e = max(0, ‖G − K‖ − 64 ε M)`, where `M` is the cell's Kronrod integral
   of the group's magnitude bound. A difference at the rounding level of
@@ -513,7 +520,17 @@ area), order 3, signed volume, reference 1e308 below (closed form
 | Revision 5 (cells checked only) | 2.4e-4 off, 384 lines | `Σ e ≤ τ · ∞` passes: first reading accepted without refinement, 3.0e-6 off, 640 lines |
 | Revision 6 (face sums checked) | | caps and reads as `main`, 2.4e-4 off, 1 024 lines |
 
-All fourteen are prototype tests and become regression tests in stage 2.
+The fifth re-check's witness, `x = t / (0.004 + 0.996 t)`, `y = 5.4 v`,
+`z = 0.001 t` with `t = u / 65536`, order 3, signed volume, reference
+1e308 below: every cell and `S` stay finite, the assembled volume does
+not.
+
+| Reading | `main` | Proposed |
+|---|---|---|
+| Revision 6 (assembled reading not checked) | −9.2816e307, 384 lines | converges after 203 splits and returns `−∞`, 33 120 lines |
+| Revision 7 | | caps and returns `main`'s −9.2816e307, 33 504 lines |
+
+All fifteen are prototype tests and become regression tests in stage 2.
 
 ### 5.4 What did not work
 
@@ -535,6 +552,7 @@ All fourteen are prototype tests and become regression tests in stage 2.
 | Group norms of the fields as scale and floor (revision 3) | a plane through the reference capped | The volume integrand cancels to rounding noise, and a floor scaled by it vanishes (re-check 2, finding 1) |
 | Row bound from `max |p|²` (revision 4) | a far reference accepted its first reading | `|p|²` overflows where `|p|` does not; the infinite floor zeroes every estimate (re-check 3) |
 | Finiteness checked per cell only (revision 5) | a 1e308 reference accepted its first reading | Finite cells can sum to an infinite `S` (re-check 4) |
+| Finiteness checked on cells and face sums only (revision 6) | an infinite volume returned | Finite cells can assemble to an infinite reading (re-check 5) |
 
 ## 6. Risks
 
@@ -706,8 +724,20 @@ raised one blocking and one non-blocking finding:
    Accepted as a wording fix: such an overflow takes the non-finite path
    and reads as `main` (§3.3).
 
+Revision 6 was re-checked by `gpt-6.2-sol` at high effort, scoped to that
+fix. It confirmed the face-sum check and raised one blocking and one
+non-blocking finding:
+
+1. **The assembled reading could overflow and be returned.** Accepted.
+   Rather than add one more checked quantity, §3.3 now states the
+   invariant: nothing non-finite reaches acceptance, the assembled
+   reading included (§5.3).
+2. **Non-blocking: a scaled norm can still overflow when multiplied back
+   by its scale.** Accepted as a wording fix; that case already takes the
+   non-finite path (§3.3).
+
 The §5 tables were re-measured on the revision-4 prototype, except the
 rows marked revision 2. The revision-5 prototype reads the holder with
 the same lines and the same shift from `main`; no holder face has a
-non-finite bound, and revision 6 only adds a check on values that are
-finite there.
+non-finite bound, and revisions 6 and 7 only add checks on values that
+are finite there.
