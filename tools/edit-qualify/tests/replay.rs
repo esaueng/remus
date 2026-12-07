@@ -59,10 +59,13 @@ fn a_split_face_move_replays_to_its_refusal() {
 
 /// A blend feature with two seam bands of one radius: the bundle names the
 /// band the qualifier resized. Seed 258 case 0, the original example,
-/// builds since band edits through seam-round caps (#2152).
+/// builds since band edits through seam-round caps (#2152), and seed 318
+/// case 0, the next, since a boss wall strip between two seam rounds is
+/// read as their support (#2261). No other case of seeds 0..1000 refuses
+/// on the first of two bands, so this one comes from past them.
 #[test]
 fn a_two_band_blend_resize_replays_to_its_refusal() {
-    let (row, dir) = bundle(318, 0);
+    let (row, dir) = bundle(1261, 0);
     assert_eq!(row.verdict, Verdict::Gap, "{row:?}");
     let edit: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("edit.json")).unwrap()).unwrap();
