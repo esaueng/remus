@@ -69,7 +69,7 @@ use super::{
     StepImportDiagnostic, Tolerance, Topology, diagnostic_entity_type, ensure_input_size,
     ensure_limit, exact_reference_list, find_exact_composite_component, is_solid_brep,
     merge_split_rim_arcs, occurrence_placement_order, parse_step_entities, resolve_unit_scale,
-    split_attr_slots,
+    split_attr_slots, tessellated_bodies_only,
 };
 
 /// Deepest product nesting accepted, matching the assembly reader.
@@ -146,12 +146,18 @@ pub fn read_step_structure_with_limits(
     ensure_input_size(input.len(), limits)?;
     let entities = parse_step_entities(input, limits)?;
     let has_geometry = entities.values().any(is_solid_brep);
+    // A file whose only bodies are tessellated imports nothing; say so.
+    let tessellated_only = if has_geometry {
+        None
+    } else {
+        tessellated_bodies_only(&entities)
+    };
     let Some(units) = resolve_unit_scale(&entities, has_geometry)? else {
         return Ok(StepStructureReadResult {
             solids: Vec::new(),
             solid_nodes: Vec::new(),
             nodes: Vec::new(),
-            diagnostics: Vec::new(),
+            diagnostics: tessellated_only.into_iter().collect(),
             presentation: StepPresentationSummary::default(),
         });
     };
@@ -162,7 +168,8 @@ pub fn read_step_structure_with_limits(
         let placements = graph.placements(&builder, limits)?;
         let definitions = builder.build_all_solids()?;
         let face_origins = builder.face_origins.take().unwrap_or_default();
-        let diagnostics = std::mem::take(&mut builder.diagnostics);
+        let mut diagnostics = std::mem::take(&mut builder.diagnostics);
+        diagnostics.extend(tessellated_only.clone());
         drop(builder);
         for &(_, solid) in &definitions {
             merge_split_rim_arcs(topo, solid, Tolerance::new())?;

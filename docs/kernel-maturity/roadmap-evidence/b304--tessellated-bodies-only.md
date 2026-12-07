@@ -1,0 +1,4 @@
+---
+row: B304
+---
+Tessellated AP242 (`nist_ftc_08_asme1_ap242-e1-tg.stp`): the file writes its part only as one `TESSELLATED_SOLID` of `COMPLEX_TRIANGULATED_FACE`s (plus one `TESSELLATED_SHELL`) and no B-rep, and every reader returned no bodies with no diagnostic. Such a file still imports as no bodies, now with a `TessellatedBodiesOnly` diagnostic (`step_tessellated_bodies_only`, category `unsupported`) naming the first tessellated body entity and how many there are, through the flat, body-aware and structure readers, so `importStepStructure` reports why nothing came in. Tessellated bodies beside an exact B-rep (AP242's dual representation) and annotation tessellation (PMI curve sets) add no diagnostic (`crates/io/tests/step_tessellated_bodies_only.rs`). Importing the triangles themselves as a mesh body is not done here. Across the 33 NIST STEP files only FTC 08's tessellated export changes: it now names `TESSELLATED_SOLID #11436`.

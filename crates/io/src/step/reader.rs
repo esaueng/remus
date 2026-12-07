@@ -736,14 +736,29 @@ pub enum StepImportDiagnostic {
         /// An `EDGE_CURVE` of the bound taken as the outer bound.
         edge_curve_entity: u64,
     },
+    /// The file carries no exact body root the import reads
+    /// (`MANIFOLD_SOLID_BREP`, `BREP_WITH_VOIDS`, or for a body-aware import
+    /// `SHELL_BASED_SURFACE_MODEL`), only tessellated bodies
+    /// (`TESSELLATED_SOLID`, `TESSELLATED_SHELL`, triangulated surface
+    /// sets), so nothing was imported. A file-level diagnostic: the import
+    /// still succeeds, with no bodies.
+    TessellatedBodiesOnly {
+        /// The lowest-numbered tessellated body entity.
+        tessellated_entity: u64,
+        /// Tessellated body entities in the file.
+        tessellated_body_count: usize,
+    },
 }
 
 impl StepImportDiagnostic {
     /// STEP `EDGE_CURVE` entity associated with this diagnostic: for a
-    /// face-level diagnostic, an edge of the bound it concerns.
+    /// face-level diagnostic, an edge of the bound it concerns; `0` for a
+    /// file-level diagnostic ([`Self::TessellatedBodiesOnly`]), which
+    /// concerns no edge.
     #[must_use]
     pub const fn edge_curve_entity(&self) -> u64 {
         match self {
+            Self::TessellatedBodiesOnly { .. } => 0,
             Self::UntrimmedNurbsDomainRecovered {
                 edge_curve_entity, ..
             }
@@ -836,6 +851,23 @@ impl remus_math::diagnostic::ToDiagnostic for StepImportDiagnostic {
                 .with_detail("outerBoundEntity", entity(outer_bound_entity))
                 .with_detail("edgeCurveEntity", entity(edge_curve_entity))
             }
+            Self::TessellatedBodiesOnly {
+                tessellated_entity,
+                tessellated_body_count,
+            } => Diagnostic::new(
+                FailureCategory::Unsupported,
+                "step_tessellated_bodies_only",
+                format!(
+                    "the file carries {tessellated_body_count} tessellated body entities (the \
+                     first #{tessellated_entity}) and no exact B-rep body this import reads, \
+                     so nothing was imported: tessellated bodies are not imported"
+                ),
+            )
+            .with_detail(
+                "tessellatedEntity",
+                usize::try_from(*tessellated_entity).unwrap_or(usize::MAX),
+            )
+            .with_detail("tessellatedBodyCount", *tessellated_body_count),
         }
     }
 }
@@ -1042,12 +1074,18 @@ fn read_step_impl_with_path(
     let has_geometry = entities
         .values()
         .any(|entity| is_solid_brep(entity) || (include_sheets && is_sheet_model(entity)));
+    // A file whose only bodies are tessellated imports nothing; say so.
+    let tessellated_only = if has_geometry {
+        None
+    } else {
+        tessellated_bodies_only(&entities)
+    };
     let Some(units) = resolve_unit_scale(&entities, has_geometry)? else {
         return Ok((
             StepReadResult {
                 solids: Vec::new(),
                 sheets: Vec::new(),
-                diagnostics: Vec::new(),
+                diagnostics: tessellated_only.into_iter().collect(),
                 validation: Vec::new(),
             },
             AppendPath::AppendOnly,
@@ -1075,7 +1113,9 @@ fn read_step_impl_with_path(
             } else {
                 Vec::new()
             };
-            (solids, sheets, builder.diagnostics)
+            let mut diagnostics = builder.diagnostics;
+            diagnostics.extend(tessellated_only.clone());
+            (solids, sheets, diagnostics)
         };
         for &(_, solid_id) in &built_solids {
             merge_split_rim_arcs(topo, solid_id, Tolerance::new())?;
@@ -12787,6 +12827,43 @@ fn is_solid_brep(entity: &StepEntity) -> bool {
 /// True when an entity is a standalone surface-model root.
 fn is_sheet_model(entity: &StepEntity) -> bool {
     entity.kind.as_str() == "SHELL_BASED_SURFACE_MODEL"
+}
+
+/// ISO 10303-42 tessellated body items: whole tessellated solids and shells,
+/// and triangulated surface sets. Tessellated curve and geometric sets are
+/// annotation (PMI) geometry and are not bodies.
+const TESSELLATED_BODY_TYPES: [&str; 4] = [
+    "TESSELLATED_SOLID",
+    "TESSELLATED_SHELL",
+    "TRIANGULATED_SURFACE_SET",
+    "COMPLEX_TRIANGULATED_SURFACE_SET",
+];
+
+/// The diagnostic for a file whose only bodies are tessellated, read when
+/// the file has no exact body root the import reads: the lowest-numbered
+/// tessellated body entity and how many there are, or `None` when the file
+/// has none.
+fn tessellated_bodies_only(
+    entities: &HashMap<u64, StepEntity<'_>>,
+) -> Option<StepImportDiagnostic> {
+    let mut first = None;
+    let mut count = 0;
+    for (&id, entity) in entities {
+        if entity.kind == EntityKind::Unknown
+            && TESSELLATED_BODY_TYPES
+                .iter()
+                .any(|name| entity.type_str().eq_ignore_ascii_case(name))
+        {
+            count += 1;
+            first = Some(first.map_or(id, |first: u64| first.min(id)));
+        }
+    }
+    first.map(
+        |tessellated_entity| StepImportDiagnostic::TessellatedBodiesOnly {
+            tessellated_entity,
+            tessellated_body_count: count,
+        },
+    )
 }
 
 /// Re-express a curve read from a `same_sense = .F.` `EDGE_CURVE` in
