@@ -160,9 +160,9 @@ fn outward_plane(
 /// within the angular tolerance, or a wall origin far along it, moves no
 /// limit nearer. The ball's centre is likewise read on the blend's axis
 /// where the band is, and a carrier whose origin is too far from its faces
-/// to resolve them states nothing. The request is measured both as given
-/// and scaled by the stored normal's length, since a route may carry the
-/// face by either.
+/// to resolve them states nothing. So does a plane whose stored normal is
+/// not a unit vector to rounding: the routes read a request along such a
+/// normal as different travels.
 ///
 /// A blend the reading does not describe states no limit: one that is not a
 /// cylinder along the wall, whose centre is not at its radius from the
@@ -206,11 +206,13 @@ pub(super) fn wall_contact_limit(
         let Some((normal, offset)) = outward_plane(topo, moved)? else {
             continue;
         };
-        // Distances from the plane are in its normal's own length; a
-        // carrier whose normal is not a unit vector within tolerance states
-        // nothing.
+        // A request is a distance along the stored normal, and the routes
+        // do not agree on what a normal of another length makes of it: one
+        // carries the face by that vector, another adds the request to the
+        // stored offset. Only a normal that is a unit vector to rounding
+        // means one travel to all of them; any other states nothing.
         let unit = normal.length();
-        if !tolerance.approx_eq(unit, 1.0) {
+        if (unit - 1.0).abs() > ROUNDING {
             continue;
         }
         for edge in face_edges(topo, moved)? {
@@ -350,16 +352,11 @@ pub(super) fn wall_contact_limit(
                     // coordinates of that size.
                     let margin = tolerance.linear
                         + 2.0 * tolerance.angular * (high - low)
-                        + ROUNDING * scale;
-                    // The request is in the stored normal's own length, and
-                    // a route may carry the face by that vector or by its
-                    // unit: both travels must be past the limit, and the
-                    // limit is quoted in the farther reading.
-                    let travels = [distance, distance * unit];
-                    let limit = if travels.iter().all(|&travel| travel > outward + margin) {
-                        outward.max(outward / unit)
-                    } else if travels.iter().all(|&travel| travel < inward - margin) {
-                        inward.min(inward / unit)
+                        + ROUNDING * scale.max(distance.abs());
+                    let limit = if distance > outward + margin {
+                        outward
+                    } else if distance < inward - margin {
+                        inward
                     } else {
                         continue;
                     };
@@ -655,41 +652,62 @@ mod tests {
         assert!((quoted[0] + 11.0).abs() < 1e-9, "{quoted:?}");
     }
 
-    /// Review of #2249: a plane kept with a normal just short of unit
-    /// length (inside tolerance, the same plane) is carried by that stored
-    /// vector, so a request of 3.00000018 travels 2.99999991, short of the
-    /// limit at 3. No limit is stated until both readings of the request
-    /// are past it, and the quoted limit is the farther one.
+    /// Review of #2249: a request is a distance along the stored normal,
+    /// and the routes read it differently when that normal is not a unit
+    /// vector: carried by the stored vector, 3.00000018 along a normal of
+    /// length 0.99999991 travels 2.99999991; added to the stored offset,
+    /// the same request along a normal of length 1.00000009 travels as
+    /// little. Either is short of the limit at 3, and both planes are the
+    /// front's own within tolerance. Such a plane states no limit at all;
+    /// a normal that is a unit vector to rounding still does.
     #[test]
-    fn a_normal_short_of_unit_length_states_no_limit_short_of_it() {
+    fn a_normal_that_is_not_a_unit_vector_states_no_limit() {
+        for scale in [0.999_999_91, 1.000_000_09] {
+            let mut topo = Topology::new();
+            let solid = corner_boss(&mut topo);
+            let front = planar(&topo, solid, [0.0, -1.0, 0.0]);
+            let FaceSurface::Plane { normal, d } = topo.face(front).unwrap().surface().clone()
+            else {
+                panic!("the front is a plane");
+            };
+            topo.face_mut(front)
+                .unwrap()
+                .set_surface(FaceSurface::Plane {
+                    normal: normal * scale,
+                    d: d * scale,
+                });
+
+            for distance in [3.000_000_18, 4.0, -12.0] {
+                assert_eq!(
+                    wall_contact_limit(&topo, solid, &[front], distance).unwrap(),
+                    None,
+                    "scale {scale}, distance {distance}"
+                );
+            }
+            let mut trial = topo.clone();
+            if let Err(error) =
+                crate::push_pull::move_faces(&mut trial, solid, &[front], 3.000_000_18)
+            {
+                assert_ne!(
+                    error.refusal_kind(),
+                    crate::RefusalKind::Limit,
+                    "scale {scale}: {error}"
+                );
+            }
+        }
+
         let mut topo = Topology::new();
         let solid = corner_boss(&mut topo);
         let front = planar(&topo, solid, [0.0, -1.0, 0.0]);
-        let FaceSurface::Plane { normal, d } = topo.face(front).unwrap().surface().clone() else {
+        let FaceSurface::Plane { normal, .. } = topo.face(front).unwrap().surface().clone() else {
             panic!("the front is a plane");
         };
-        let scale = 0.999_999_91;
-        topo.face_mut(front)
-            .unwrap()
-            .set_surface(FaceSurface::Plane {
-                normal: normal * scale,
-                d: d * scale,
-            });
-
-        assert_eq!(
-            wall_contact_limit(&topo, solid, &[front], 3.000_000_18).unwrap(),
-            None
+        assert!((normal.length() - 1.0).abs() <= ROUNDING);
+        assert!(
+            wall_contact_limit(&topo, solid, &[front], 4.0)
+                .unwrap()
+                .is_some()
         );
-        let mut trial = topo.clone();
-        if let Err(error) = crate::push_pull::move_faces(&mut trial, solid, &[front], 3.000_000_18)
-        {
-            assert_ne!(error.refusal_kind(), crate::RefusalKind::Limit, "{error}");
-        }
-        let found = wall_contact_limit(&topo, solid, &[front], 4.0)
-            .unwrap()
-            .expect("well past the wall the round still runs out");
-        assert!(found.limit >= 3.0 / scale - 1e-12, "limit {}", found.limit);
-        assert!(found.limit < 3.000_001, "limit {}", found.limit);
     }
 
     /// Review of #2249: a blend carrier may keep its origin anywhere along
