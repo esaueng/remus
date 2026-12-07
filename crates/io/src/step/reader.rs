@@ -697,6 +697,28 @@ pub enum StepImportDiagnostic {
         /// Effective local recovery cap, in millimetres.
         recovery_tolerance_cap_mm: f64,
     },
+    /// A vertex point missed the corner where its edges' carriers meet by
+    /// more than an edge may absorb, but by no more than the representation
+    /// context's declared uncertainty; the vertex was placed on that corner.
+    VertexMovedToCarrierCorner {
+        /// STEP `VERTEX_POINT` entity number.
+        vertex_point_entity: u64,
+        /// The incident `EDGE_CURVE` whose carrier the stored point missed
+        /// by the most.
+        edge_curve_entity: u64,
+        /// Distance from the stored point to the placed vertex, in
+        /// millimetres.
+        moved_mm: f64,
+        /// Stored point's largest distance from an incident carrier, in
+        /// millimetres.
+        stored_residual_mm: f64,
+        /// Placed vertex's largest distance from an incident carrier, in
+        /// millimetres.
+        carrier_residual_mm: f64,
+        /// Uncertainty the representation context declares, in millimetres:
+        /// the furthest a vertex may move.
+        declared_uncertainty_mm: f64,
+    },
 }
 
 impl StepImportDiagnostic {
@@ -705,6 +727,9 @@ impl StepImportDiagnostic {
     pub const fn edge_curve_entity(&self) -> u64 {
         match self {
             Self::UntrimmedNurbsDomainRecovered {
+                edge_curve_entity, ..
+            }
+            | Self::VertexMovedToCarrierCorner {
                 edge_curve_entity, ..
             } => *edge_curve_entity,
         }
@@ -740,6 +765,35 @@ impl remus_math::diagnostic::ToDiagnostic for StepImportDiagnostic {
             .with_detail("endpointResidualMm", *endpoint_residual_mm)
             .with_detail("storedEdgeToleranceMm", *stored_edge_tolerance_mm)
             .with_detail("recoveryToleranceCapMm", *recovery_tolerance_cap_mm),
+            Self::VertexMovedToCarrierCorner {
+                vertex_point_entity,
+                edge_curve_entity,
+                moved_mm,
+                stored_residual_mm,
+                carrier_residual_mm,
+                declared_uncertainty_mm,
+            } => Diagnostic::new(
+                FailureCategory::ToleranceViolation,
+                "step_vertex_moved_to_carrier_corner",
+                format!(
+                    "VERTEX_POINT #{vertex_point_entity} missed its edges' carriers by \
+                     {stored_residual_mm:.3e} mm and was moved {moved_mm:.3e} mm onto the \
+                     corner where they meet, within the declared uncertainty \
+                     {declared_uncertainty_mm:.3e} mm"
+                ),
+            )
+            .with_detail(
+                "vertexPointEntity",
+                usize::try_from(*vertex_point_entity).unwrap_or(usize::MAX),
+            )
+            .with_detail(
+                "edgeCurveEntity",
+                usize::try_from(*edge_curve_entity).unwrap_or(usize::MAX),
+            )
+            .with_detail("movedMm", *moved_mm)
+            .with_detail("storedResidualMm", *stored_residual_mm)
+            .with_detail("carrierResidualMm", *carrier_residual_mm)
+            .with_detail("declaredUncertaintyMm", *declared_uncertainty_mm),
         }
     }
 }
@@ -3586,7 +3640,74 @@ struct StepBuilder<'a> {
     /// The faces each `ADVANCED_FACE` became, recorded only when a caller
     /// asks (the structure reader's presentation pass); `None` otherwise.
     face_origins: Option<HashMap<u64, Vec<remus_topology::face::FaceId>>>,
+    /// Each change to `face_origins`, so a rolled-back attempt at a solid
+    /// can be undone exactly.
+    face_origin_log: Vec<FaceOriginChange>,
+    /// Vertices the corner placement moved so far.
+    vertices_placed: usize,
+    /// Whether vertex points are being placed on their carriers' corners
+    /// (the one rebuild of a solid whose edge import failed).
+    placing_vertices_on_carriers: bool,
+    /// The `EDGE_CURVE`s (and their curves) of the solid being rebuilt that
+    /// end at each `VERTEX_POINT`; set only during that rebuild.
+    vertex_incidence: Option<VertexIncidence>,
+    /// Carriers built for the corner placement, by curve entity; `None` for
+    /// a curve it cannot project onto.
+    corner_carriers: HashMap<u64, Option<CornerCarrier>>,
 }
+
+/// One change to the builder's `face_origins`, undone in reverse order.
+#[derive(Debug)]
+enum FaceOriginChange {
+    Pushed(u64),
+    Replaced(u64, Option<Vec<remus_topology::face::FaceId>>),
+}
+
+/// A curve the corner placement projects a vertex onto.
+#[derive(Debug, Clone)]
+enum CornerCarrier {
+    Line(remus_math::curves::Line3D),
+    Curve(EdgeCurve),
+}
+
+impl CornerCarrier {
+    /// The closest point of the carrier to `point`, or `None` when it cannot
+    /// be found.
+    fn foot(&self, point: Point3) -> Option<Point3> {
+        let foot = match self {
+            Self::Line(line) => line.evaluate(line.project(point)),
+            Self::Curve(EdgeCurve::Circle(circle)) => circle.evaluate(circle.project(point)),
+            Self::Curve(EdgeCurve::Ellipse(ellipse)) => ellipse.evaluate(ellipse.project(point)),
+            Self::Curve(EdgeCurve::Hyperbola(hyperbola)) => {
+                hyperbola.evaluate(hyperbola.project(point))
+            }
+            Self::Curve(EdgeCurve::Parabola(parabola)) => {
+                parabola.evaluate(parabola.project(point))
+            }
+            Self::Curve(EdgeCurve::NurbsCurve(curve)) => {
+                remus_math::nurbs::projection::project_point_to_curve(
+                    curve,
+                    point,
+                    Tolerance::new().linear * 1e-3,
+                )
+                .ok()?
+                .point
+            }
+            Self::Curve(EdgeCurve::Line) => return None,
+        };
+        foot.0.iter().all(|value| value.is_finite()).then_some(foot)
+    }
+}
+
+/// The `EDGE_CURVE`s (with their curves) ending at each `VERTEX_POINT`.
+type VertexIncidence = HashMap<u64, Vec<(u64, u64)>>;
+
+/// Most averaging steps the corner placement takes.
+const MAX_CORNER_STEPS: usize = 64;
+
+/// Most distinct carriers a vertex may join for the corner placement to
+/// place it; a vertex claimed by more keeps its stored point.
+const MAX_CORNER_CARRIERS: usize = 32;
 
 impl<'a> StepBuilder<'a> {
     fn new(
@@ -3630,6 +3751,11 @@ impl<'a> StepBuilder<'a> {
             edge_cache: HashMap::new(),
             diagnostics: Vec::new(),
             face_origins: None,
+            face_origin_log: Vec::new(),
+            vertices_placed: 0,
+            placing_vertices_on_carriers: false,
+            vertex_incidence: None,
+            corner_carriers: HashMap::new(),
         })
     }
 
@@ -3744,7 +3870,7 @@ impl<'a> StepBuilder<'a> {
             // whichever solid happened to be visited first.
             self.vertex_cache.clear();
             self.edge_cache.clear();
-            let solid_id = self.build_solid(brep_id)?;
+            let solid_id = self.build_solid_placing_vertices(brep_id)?;
             solid_ids.push((brep_id, solid_id));
         }
         Ok(solid_ids)
@@ -4006,7 +4132,9 @@ impl<'a> StepBuilder<'a> {
         if let Some(hemispheres) = whole_sphere {
             if let (Some(origins), [face_ref]) = (self.face_origins.as_mut(), face_refs.as_slice())
             {
-                origins.insert(*face_ref, hemispheres.clone());
+                let previous = origins.insert(*face_ref, hemispheres.clone());
+                self.face_origin_log
+                    .push(FaceOriginChange::Replaced(*face_ref, previous));
             }
             face_ids.extend(hemispheres);
         } else {
@@ -4014,6 +4142,8 @@ impl<'a> StepBuilder<'a> {
                 let face_id = self.build_face(face_ref, flip)?;
                 if let Some(origins) = self.face_origins.as_mut() {
                     origins.entry(face_ref).or_default().push(face_id);
+                    self.face_origin_log
+                        .push(FaceOriginChange::Pushed(face_ref));
                 }
                 face_ids.push(face_id);
             }
@@ -9075,6 +9205,287 @@ impl<'a> StepBuilder<'a> {
         Ok(FaceSurface::Nurbs(nurbs))
     }
 
+    /// Build one solid; if it is refused as malformed, roll the attempt back
+    /// and build it once more with every vertex placed on the corner where
+    /// its edges' carriers meet (see [`Self::carrier_corner`]).
+    ///
+    /// A solid that builds pays nothing. A refused one pays one rebuild, and
+    /// when that rebuild moves no vertex the original refusal is returned
+    /// unchanged. Budgets are not refunded: both attempts draw on the one
+    /// import budget, so a hostile file gets no extra work from the retry.
+    fn build_solid_placing_vertices(&mut self, brep_id: u64) -> Result<SolidId, IoError> {
+        let snapshot = remus_topology::transaction::RollbackSnapshot::capture(self.topo);
+        let diagnostics = self.diagnostics.len();
+        let face_origins = self.face_origin_log.len();
+        let error = match self.build_solid(brep_id) {
+            Err(error @ IoError::ParseError { .. }) => error,
+            built => {
+                snapshot.commit(self.topo);
+                return built;
+            }
+        };
+        snapshot.restore(self.topo);
+        self.diagnostics.truncate(diagnostics);
+        self.rewind_face_origins(face_origins);
+        self.vertex_cache.clear();
+        self.edge_cache.clear();
+        let placed = self.vertices_placed;
+        self.vertex_incidence = Some(self.solid_vertex_incidence(brep_id)?);
+        self.placing_vertices_on_carriers = true;
+        let rebuilt = self.build_solid(brep_id);
+        self.placing_vertices_on_carriers = false;
+        self.vertex_incidence = None;
+        self.corner_carriers.clear();
+        if rebuilt.is_err() && self.vertices_placed == placed {
+            return Err(error);
+        }
+        rebuilt
+    }
+
+    /// Undo `face_origins` changes logged after `mark`, newest first.
+    fn rewind_face_origins(&mut self, mark: usize) {
+        let Some(origins) = self.face_origins.as_mut() else {
+            self.face_origin_log.truncate(mark);
+            return;
+        };
+        while self.face_origin_log.len() > mark {
+            match self.face_origin_log.pop() {
+                Some(FaceOriginChange::Pushed(face_ref)) => {
+                    if let Some(faces) = origins.get_mut(&face_ref) {
+                        faces.pop();
+                        if faces.is_empty() {
+                            origins.remove(&face_ref);
+                        }
+                    }
+                }
+                Some(FaceOriginChange::Replaced(face_ref, previous)) => {
+                    if let Some(previous) = previous {
+                        origins.insert(face_ref, previous);
+                    } else {
+                        origins.remove(&face_ref);
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// The point a `VERTEX_POINT` takes when it misses the carriers of the
+    /// edges that end at it.
+    ///
+    /// Some exporters write a vertex a few micrometres off the corner where
+    /// its edges' curves meet (#2027: 2.5e-3 mm off three curves that meet
+    /// exactly, in a context declaring 5e-3 mm). An edge can absorb no more
+    /// than the local recovery cap, so such a file is refused edge by edge.
+    /// Here the vertex is placed on the corner instead: averaged projections
+    /// onto every incident carrier (`LINE` geometry included, though a line
+    /// edge itself keeps only its ends) find the point nearest all of them,
+    /// and it is taken only when every carrier passes within the recovery
+    /// cap of it and it lies within the context's declared uncertainty of
+    /// the stored point. Each move is disclosed. Otherwise the stored point
+    /// is kept and the edge refuses as before; stored tolerances never grow.
+    fn carrier_corner(&mut self, vp_ref: u64, stored: Point3) -> Point3 {
+        let incident = match self
+            .vertex_incidence
+            .as_ref()
+            .and_then(|incidence| incidence.get(&vp_ref))
+        {
+            // A real corner joins a handful of curves; a vertex claimed by
+            // more is not placed, so placement work stays linear in the
+            // solid's vertices.
+            Some(incident) if incident.len() <= MAX_CORNER_CARRIERS => incident.clone(),
+            _ => return stored,
+        };
+        let mut carriers = Vec::with_capacity(incident.len());
+        for &(ec_ref, curve_ref) in &incident {
+            let Some(carrier) = self.corner_carrier(curve_ref) else {
+                return stored;
+            };
+            carriers.push((ec_ref, carrier));
+        }
+        let recovery_cap = MAX_UNTRIMMED_NURBS_RECOVERY_TOLERANCE_MM
+            .min(self.model_tolerance_cap)
+            .max(Tolerance::new().linear);
+        let farthest = |point: Point3| -> Option<(f64, u64)> {
+            let mut worst = (0.0, incident.first()?.0);
+            for (ec_ref, carrier) in &carriers {
+                let distance = (carrier.foot(point)? - point).length();
+                if !distance.is_finite() {
+                    return None;
+                }
+                if distance > worst.0 {
+                    worst = (distance, *ec_ref);
+                }
+            }
+            Some(worst)
+        };
+        let Some((stored_residual, worst_edge)) = farthest(stored) else {
+            return stored;
+        };
+        if stored_residual <= recovery_cap {
+            return stored;
+        }
+        let mut corner = stored;
+        for _ in 0..MAX_CORNER_STEPS {
+            let mut offset = Vec3::new(0.0, 0.0, 0.0);
+            for (_, carrier) in &carriers {
+                let Some(foot) = carrier.foot(corner) else {
+                    return stored;
+                };
+                offset += foot - corner;
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let step = offset * (1.0 / carriers.len() as f64);
+            corner = corner + step;
+            if step.length() <= recovery_cap * 1e-6 {
+                break;
+            }
+        }
+        let Some((corner_residual, _)) = farthest(corner) else {
+            return stored;
+        };
+        let moved = (corner - stored).length();
+        if !(corner_residual <= recovery_cap && moved <= self.model_tolerance_cap) {
+            return stored;
+        }
+        self.vertices_placed += 1;
+        self.diagnostics
+            .push(StepImportDiagnostic::VertexMovedToCarrierCorner {
+                vertex_point_entity: vp_ref,
+                edge_curve_entity: worst_edge,
+                moved_mm: moved,
+                stored_residual_mm: stored_residual,
+                carrier_residual_mm: corner_residual,
+                declared_uncertainty_mm: self.model_tolerance_cap,
+            });
+        corner
+    }
+
+    /// The `EDGE_CURVE`s of solid root `brep_id` and their curves, by the
+    /// `VERTEX_POINT`s they end at: one `(edge, curve)` per distinct curve,
+    /// the lowest-numbered edge naming it.
+    ///
+    /// Only edges the root reaches vote on a corner: an unreferenced or
+    /// other root's `EDGE_CURVE` naming the same vertex is not this solid's,
+    /// and must neither block nor steer a placement. Every entity the root
+    /// reaches is walked once, whatever its type (the builder reads a face
+    /// or bound by position, so `FACE_SURFACE` faces count as
+    /// `ADVANCED_FACE`s do), except geometry, which leads to no edge;
+    /// references are read outside string literals only, so a name such as
+    /// `'#9003'` refers to nothing. The walk and the sort are linear and
+    /// `n log n` in what the root reaches.
+    fn solid_vertex_incidence(&self, brep_id: u64) -> Result<VertexIncidence, IoError> {
+        let mut seen = HashSet::from([brep_id]);
+        let mut stack = vec![brep_id];
+        let mut uses = Vec::new();
+        while let Some(id) = stack.pop() {
+            let attrs = &self.get_entity(id)?.attrs;
+            for child in parse_refs_outside_strings(attrs) {
+                if !seen.insert(child) {
+                    continue;
+                }
+                // A dangling reference is the build's to report.
+                let Ok(entity) = self.get_entity(child) else {
+                    continue;
+                };
+                match entity.kind {
+                    EntityKind::EdgeCurve => {
+                        let slots = split_attr_slots(&entity.attrs);
+                        if let (
+                            Some(AttrSlot::Ref(start)),
+                            Some(AttrSlot::Ref(end)),
+                            Some(AttrSlot::Ref(curve)),
+                        ) = (slots.get(1), slots.get(2), slots.get(3))
+                        {
+                            uses.push((*start, *curve, child));
+                            if end != start {
+                                uses.push((*end, *curve, child));
+                            }
+                        }
+                    }
+                    // Geometry and vertices reference no edge.
+                    EntityKind::CartesianPoint
+                    | EntityKind::Direction
+                    | EntityKind::Vector
+                    | EntityKind::Axis1Placement
+                    | EntityKind::Axis2Placement2d
+                    | EntityKind::Axis2Placement3d
+                    | EntityKind::VertexPoint
+                    | EntityKind::Line
+                    | EntityKind::Circle
+                    | EntityKind::Ellipse
+                    | EntityKind::Hyperbola
+                    | EntityKind::Parabola
+                    | EntityKind::Polyline
+                    | EntityKind::TrimmedCurve
+                    | EntityKind::BSplineCurve
+                    | EntityKind::BSplineCurveWithKnots
+                    | EntityKind::RationalBSplineCurve
+                    | EntityKind::Pcurve
+                    | EntityKind::SurfaceCurve
+                    | EntityKind::SeamCurve
+                    | EntityKind::IntersectionCurve
+                    | EntityKind::Plane
+                    | EntityKind::CylindricalSurface
+                    | EntityKind::ConicalSurface
+                    | EntityKind::SphericalSurface
+                    | EntityKind::ToroidalSurface
+                    | EntityKind::DegenerateToroidalSurface
+                    | EntityKind::BSplineSurface
+                    | EntityKind::BSplineSurfaceWithKnots
+                    | EntityKind::RationalBSplineSurface
+                    | EntityKind::BoundedSurface
+                    | EntityKind::SurfaceOfLinearExtrusion
+                    | EntityKind::SurfaceOfRevolution => {}
+                    _ => stack.push(child),
+                }
+            }
+        }
+        uses.sort_unstable();
+        uses.dedup_by_key(|&mut (vertex, curve, _)| (vertex, curve));
+        let mut incidence = VertexIncidence::new();
+        for (vertex, curve, edge) in uses {
+            incidence.entry(vertex).or_default().push((edge, curve));
+        }
+        Ok(incidence)
+    }
+
+    /// The carrier of curve entity `curve_ref` for the corner placement:
+    /// a `LINE`'s own geometry (through any `SURFACE_CURVE`-style wrapper),
+    /// otherwise the edge geometry the importer builds. Built once per
+    /// solid; `None` for a curve it cannot read or project onto.
+    fn corner_carrier(&mut self, curve_ref: u64) -> Option<CornerCarrier> {
+        if let Some(carrier) = self.corner_carriers.get(&curve_ref) {
+            return carrier.clone();
+        }
+        let mut basis = curve_ref;
+        for _ in 0..=MAX_CURVE_INDIRECTION {
+            let entity = self.get_entity(basis).ok()?;
+            match entity.kind.as_str() {
+                "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" => {
+                    let slots = split_attr_slots(&entity.attrs);
+                    let Some(AttrSlot::Ref(next)) = slots.get(1) else {
+                        break;
+                    };
+                    basis = *next;
+                }
+                _ => break,
+            }
+        }
+        let carrier = match self.get_entity(basis).ok().map(|entity| entity.kind) {
+            Some(EntityKind::Line) => {
+                let attrs = self.get_entity(basis).ok()?.attrs.clone();
+                self.build_line(basis, &attrs).ok().map(CornerCarrier::Line)
+            }
+            _ => match self.build_curve_geometry(curve_ref).ok() {
+                Some(EdgeCurve::Line) | None => None,
+                Some(curve) => Some(CornerCarrier::Curve(curve)),
+            },
+        };
+        self.corner_carriers.insert(curve_ref, carrier.clone());
+        carrier
+    }
+
     fn build_vertex_point(
         &mut self,
         vp_ref: u64,
@@ -9088,7 +9499,10 @@ impl<'a> StepBuilder<'a> {
         let cp_ref =
             required_reference_attribute("VERTEX_POINT", vp_ref, &slots, 1, "vertex_geometry")?;
 
-        let point = self.build_cartesian_point(cp_ref)?;
+        let mut point = self.build_cartesian_point(cp_ref)?;
+        if self.placing_vertices_on_carriers {
+            point = self.carrier_corner(vp_ref, point);
+        }
         self.reserve_entities(1)?;
         let vid = self
             .topo
@@ -12551,6 +12965,39 @@ fn context_model_tolerance(
     Ok(declared
         .unwrap_or(Tolerance::new().linear)
         .max(Tolerance::new().linear))
+}
+
+/// Every `#NNN` reference in an attribute string outside its string
+/// literals (`'...'`, with `''` for a quote), in order: a name such as
+/// `'#12'` refers to nothing.
+fn parse_refs_outside_strings(attrs: &str) -> Vec<u64> {
+    let mut refs = Vec::new();
+    let bytes = attrs.as_bytes();
+    let mut in_string = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            // A doubled quote inside a string closes and reopens it.
+            b'\'' => {
+                in_string = !in_string;
+                i += 1;
+            }
+            b'#' if !in_string => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i > start
+                    && let Ok(num) = attrs[start..i].parse::<u64>()
+                {
+                    refs.push(num);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    refs
 }
 
 /// Extract all `#NNN` references from an attribute string.
