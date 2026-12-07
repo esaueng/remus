@@ -663,6 +663,10 @@ const MAX_UNTRIMMED_NURBS_RECOVERY_DEGREE: usize = 32;
 /// re-seated at its edge's vertex (see `vertex_lifts_in_bounds`).
 const MAX_CLOSED_PCURVE_VERTEX_LIFTS: usize = 64;
 const MAX_UNTRIMMED_NURBS_RECOVERY_SPANS: usize = 4_096;
+/// Referring entities read, at most, when deciding whether a band may move
+/// a closed circle's vertex (`circle_bounds_only_planes_besides`). A circle
+/// shared by a band and a plane is reached through eight.
+const MAX_RESEAT_REFERRERS: usize = 64;
 const MAX_UNTRIMMED_NURBS_RECOVERY_SAMPLES: usize = 65_536;
 const MAX_UNTRIMMED_NURBS_RECOVERY_WORK: usize = 50_000_000;
 const MAX_UNTRIMMED_NURBS_RECOVERY_TOLERANCE_MM: f64 = 1.0e-4;
@@ -736,6 +740,23 @@ pub enum StepImportDiagnostic {
         /// An `EDGE_CURVE` of the bound taken as the outer bound.
         edge_curve_entity: u64,
     },
+    /// A face bounded by two whole circles winding its cylinder or torus
+    /// (no seam in the file) needs a seam between the circles' vertices
+    /// along one generator; the circles' vertices did not share one, so one
+    /// circle's vertex, which nothing else in the file references, was moved
+    /// along that circle to the generator through the other's. The circle,
+    /// and so every face it bounds, is unchanged; only where the closed edge
+    /// starts moved.
+    ClosedCircleVertexReseated {
+        /// STEP `ADVANCED_FACE` entity number of the band.
+        face_entity: u64,
+        /// STEP `EDGE_CURVE` entity number of the circle.
+        edge_curve_entity: u64,
+        /// STEP `VERTEX_POINT` the circle started at.
+        vertex_point_entity: u64,
+        /// Distance from the file's vertex to the new one, in millimetres.
+        moved_mm: f64,
+    },
     /// The file carries no exact body root the import reads
     /// (`MANIFOLD_SOLID_BREP`, `BREP_WITH_VOIDS`, or for a body-aware import
     /// `SHELL_BASED_SURFACE_MODEL`), only tessellated bodies
@@ -766,6 +787,9 @@ impl StepImportDiagnostic {
                 edge_curve_entity, ..
             }
             | Self::OuterBoundRetagged {
+                edge_curve_entity, ..
+            }
+            | Self::ClosedCircleVertexReseated {
                 edge_curve_entity, ..
             } => *edge_curve_entity,
         }
@@ -850,6 +874,28 @@ impl remus_math::diagnostic::ToDiagnostic for StepImportDiagnostic {
                 .with_detail("taggedOuterBoundEntity", entity(tagged_outer_bound_entity))
                 .with_detail("outerBoundEntity", entity(outer_bound_entity))
                 .with_detail("edgeCurveEntity", entity(edge_curve_entity))
+            }
+            Self::ClosedCircleVertexReseated {
+                face_entity,
+                edge_curve_entity,
+                vertex_point_entity,
+                moved_mm,
+            } => {
+                let entity = |id: &u64| usize::try_from(*id).unwrap_or(usize::MAX);
+                Diagnostic::new(
+                    FailureCategory::InvalidInput,
+                    "step_closed_circle_vertex_reseated",
+                    format!(
+                        "ADVANCED_FACE #{face_entity}: the closed circle EDGE_CURVE \
+                         #{edge_curve_entity} now starts {moved_mm:.3e} mm along itself from \
+                         VERTEX_POINT #{vertex_point_entity}, on the generator through the \
+                         other bounding circle's vertex, so one seam joins them"
+                    ),
+                )
+                .with_detail("faceEntity", entity(face_entity))
+                .with_detail("edgeCurveEntity", entity(edge_curve_entity))
+                .with_detail("vertexPointEntity", entity(vertex_point_entity))
+                .with_detail("movedMm", *moved_mm)
             }
             Self::TessellatedBodiesOnly {
                 tessellated_entity,
@@ -3729,6 +3775,25 @@ struct StepBuilder<'a> {
     brep_tolerance_caps: HashMap<u64, f64>,
     vertex_cache: HashMap<u64, remus_topology::vertex::VertexId>,
     edge_cache: HashMap<u64, remus_topology::edge::EdgeId>,
+    /// Vertices an edge the reader synthesized (a band's seam) ends at: a
+    /// closed circle starting at one is never re-seated.
+    seam_vertices: HashSet<remus_topology::vertex::VertexId>,
+    /// The circles a period-winding band was closed between. A band picks
+    /// its region from their senses, so a later planar face never reverses
+    /// one ([`Self::normalize_planar_inner_winding`]).
+    band_rims: HashSet<remus_topology::edge::EdgeId>,
+    /// The closed edges a planar face reversed to repair its own winding
+    /// ([`Self::normalize_planar_inner_winding`]). A torus band never takes
+    /// its region from one.
+    repaired_circles: HashSet<remus_topology::edge::EdgeId>,
+    /// Whether each `ADVANCED_FACE` asked about lies on a `PLANE`, read once
+    /// per face ([`Self::circle_bounds_only_planes_besides`]).
+    planar_faces: HashMap<u64, bool>,
+    /// The entities that refer to each `VERTEX_POINT`, `EDGE_CURVE`,
+    /// `ORIENTED_EDGE`, `EDGE_LOOP` and face bound in the file, each
+    /// referrer listed once, gathered in one pass on first need
+    /// (re-seating a closed circle's vertex).
+    boundary_referrers: Option<HashMap<u64, Vec<u64>>>,
     diagnostics: Vec<StepImportDiagnostic>,
     /// The faces each `ADVANCED_FACE` became, recorded only when a caller
     /// asks (the structure reader's presentation pass); `None` otherwise.
@@ -3845,6 +3910,11 @@ impl<'a> StepBuilder<'a> {
             brep_tolerance_caps,
             vertex_cache: HashMap::new(),
             edge_cache: HashMap::new(),
+            seam_vertices: HashSet::new(),
+            band_rims: HashSet::new(),
+            repaired_circles: HashSet::new(),
+            planar_faces: HashMap::new(),
+            boundary_referrers: None,
             diagnostics: Vec::new(),
             face_origins: None,
             face_origin_log: Vec::new(),
@@ -3967,6 +4037,9 @@ impl<'a> StepBuilder<'a> {
             // whichever solid happened to be visited first.
             self.vertex_cache.clear();
             self.edge_cache.clear();
+            self.seam_vertices.clear();
+            self.band_rims.clear();
+            self.repaired_circles.clear();
             let solid_id = self.build_solid_placing_vertices(brep_id)?;
             solid_ids.push((brep_id, solid_id));
         }
@@ -4000,6 +4073,9 @@ impl<'a> StepBuilder<'a> {
                 })?;
             self.vertex_cache.clear();
             self.edge_cache.clear();
+            self.seam_vertices.clear();
+            self.band_rims.clear();
+            self.repaired_circles.clear();
 
             let slots = split_attr_slots(&self.get_entity(model_id)?.attrs);
             let shell_refs = match slots.get(1) {
@@ -4137,6 +4213,9 @@ impl<'a> StepBuilder<'a> {
         let solid_id = self.topo.add_solid(Solid::new(shell_id, inner_shells));
         if self.apex_closures.len() > apex_closures {
             self.check_apex_closures(brep_id, solid_id, apex_closures)?;
+        }
+        if !self.band_rims.is_empty() {
+            self.check_band_rims(brep_id, solid_id)?;
         }
         let name_attrs = if is_complex {
             find_exact_composite_component(&attrs, "REPRESENTATION_ITEM")
@@ -4741,6 +4820,47 @@ impl<'a> StepBuilder<'a> {
         Ok(face_id)
     }
 
+    /// Checks that each circle a period-winding band was closed between
+    /// while `solid` was built is used exactly twice in the solid, once each
+    /// way, in one pass over its coedges.
+    ///
+    /// A band takes its region from its circles' senses and adds a seam of
+    /// the reader's own, so what it adds is certified here, as for a cone
+    /// closed at its apex: the faces on either side of each circle agree on
+    /// the shell's orientation. A cap whose two bounds both run the wrong
+    /// way round, for one, refuses here. The work is linear in the solid's
+    /// coedges, which the import's entity budget bounds.
+    fn check_band_rims(&self, brep_id: u64, solid: SolidId) -> Result<(), IoError> {
+        let mut rim_uses: HashMap<_, [usize; 2]> =
+            self.band_rims.iter().map(|&rim| (rim, [0, 0])).collect();
+        for face_id in remus_topology::explorer::solid_faces(self.topo, solid)? {
+            let face = self.topo.face(face_id)?;
+            for &loop_id in face.boundary_loops() {
+                for &coedge_id in self.topo.face_loop(loop_id)?.coedges() {
+                    let coedge = self.topo.coedge(coedge_id)?;
+                    if let Some(uses) = rim_uses.get_mut(&coedge.edge()) {
+                        uses[usize::from(coedge.is_forward() == face.is_reversed())] += 1;
+                    }
+                }
+            }
+        }
+        // Report the offending rim built first, whatever the map's order.
+        match rim_uses
+            .into_iter()
+            .filter(|(_, uses)| *uses != [1, 1])
+            .min_by_key(|(rim, _)| rim.index())
+        {
+            Some((_, uses)) => Err(IoError::UnsupportedEntity {
+                entity: format!(
+                    "MANIFOLD_SOLID_BREP #{brep_id}: a circle bounding a period-winding band is \
+                     used {} times forward and {} times reversed in the solid, not once each way",
+                    uses[0], uses[1]
+                ),
+            }),
+            None => Ok(()),
+        }
+    }
+
     /// Checks the cone faces closed at their apex while `solid` was built
     /// (`self.apex_closures[from..]`), in one pass over its coedges.
     ///
@@ -4999,6 +5119,7 @@ impl<'a> StepBuilder<'a> {
         let seam = self
             .topo
             .add_edge(Edge::new(circle_vertex, apex_vertex, EdgeCurve::Line));
+        self.seam_vertices.extend([circle_vertex, apex_vertex]);
         let wire = Wire::new(
             vec![
                 circle_use,
@@ -5136,6 +5257,20 @@ impl<'a> StepBuilder<'a> {
             ) {
                 continue;
             }
+            // A band already built between this circle and another took its
+            // region from the circle's sense; reversing the circle now would
+            // leave that band bounded the wrong way round. Built after the
+            // cap, the band reads the reversed circle and refuses unless
+            // that makes it whole (the circle itself ran backwards), so a
+            // cap never turns a built band's rim.
+            if self.band_rims.contains(&edge_id) {
+                return Err(IoError::ParseError {
+                    reason: format!(
+                        "ADVANCED_FACE #{face_ref} has a hole wound the same way as its outer \
+                         bound on a circle that already bounds a period-winding band"
+                    ),
+                });
+            }
             let start = self.topo.vertex(edge.start())?;
             let end = self.topo.vertex(edge.end())?;
             let vertex_tolerance = start.tolerance().max(end.tolerance());
@@ -5159,6 +5294,7 @@ impl<'a> StepBuilder<'a> {
                 vertex_tolerance,
             )?;
             *self.topo.edge_mut(edge_id)? = replacement;
+            self.repaired_circles.insert(edge_id);
             reversed_an_edge = true;
         }
 
@@ -5856,7 +5992,17 @@ impl<'a> StepBuilder<'a> {
             ));
         }
 
-        let (lower, upper) = if first
+        // The circles' senses say which region between them the face is.
+        // On a cylinder the other region is unbounded, so only one order of
+        // the circles bounds a band. On a torus both regions are bands: the
+        // band then runs from the circle whose sense opens forward, across
+        // the period when that circle has the larger coordinate.
+        let (orthogonal_period, orthogonal_scale, expected_lower, expected_upper) = match first.axis
+        {
+            PeriodicWindingAxis::U => (domain.scaled_periods().1, domain.v_scale, 1, -1),
+            PeriodicWindingAxis::V => (domain.scaled_periods().0, domain.u_scale, -1, 1),
+        };
+        let (mut lower, mut upper) = if first
             .constant_coordinate
             .total_cmp(&second.constant_coordinate)
             .is_lt()
@@ -5865,12 +6011,17 @@ impl<'a> StepBuilder<'a> {
         } else {
             (second, first)
         };
-        let margin = FACE_BOUND_CLASSIFICATION_DEFLECTION + Tolerance::new().linear;
-        let separation = upper.constant_coordinate - lower.constant_coordinate;
-        let (orthogonal_period, expected_lower, expected_upper) = match lower.axis {
-            PeriodicWindingAxis::U => (domain.scaled_periods().1, 1, -1),
-            PeriodicWindingAxis::V => (domain.scaled_periods().0, -1, 1),
+        let upper_coordinate = if let Some(period) = orthogonal_period
+            && lower.direction == expected_upper
+            && upper.direction == expected_lower
+        {
+            std::mem::swap(&mut lower, &mut upper);
+            upper.constant_coordinate + period
+        } else {
+            upper.constant_coordinate
         };
+        let margin = FACE_BOUND_CLASSIFICATION_DEFLECTION + Tolerance::new().linear;
+        let separation = upper_coordinate - lower.constant_coordinate;
         if !separation.is_finite()
             || separation <= margin
             || orthogonal_period.is_some_and(|period| separation >= period - margin)
@@ -5904,71 +6055,180 @@ impl<'a> StepBuilder<'a> {
         };
         let lower_pending = source_pending(lower_candidate)?;
         let upper_pending = source_pending(upper_candidate)?;
-        let lower_oriented = self
-            .topo
-            .wire(lower_candidate.wire)
-            .map_err(|error| reject(&format!("lower bound wire is unreadable: {error}")))?
-            .edges()[0];
-        let upper_oriented = self
-            .topo
-            .wire(upper_candidate.wire)
-            .map_err(|error| reject(&format!("upper bound wire is unreadable: {error}")))?
-            .edges()[0];
-        let lower_edge = self
-            .topo
-            .edge(lower_oriented.edge())
-            .map_err(|error| reject(&format!("lower bound edge is unreadable: {error}")))?;
-        let upper_edge = self
-            .topo
-            .edge(upper_oriented.edge())
-            .map_err(|error| reject(&format!("upper bound edge is unreadable: {error}")))?;
-        let lower_vertex = lower_oriented.oriented_start(lower_edge);
-        let upper_vertex = upper_oriented.oriented_start(upper_edge);
-        let lower_point = self
-            .topo
-            .vertex(lower_vertex)
-            .map_err(|error| reject(&format!("lower seam vertex is unreadable: {error}")))?
-            .point();
-        let upper_point = self
-            .topo
-            .vertex(upper_vertex)
-            .map_err(|error| reject(&format!("upper seam vertex is unreadable: {error}")))?
-            .point();
-
-        let (lower_u, lower_v) = surface
-            .project_point(lower_point)
-            .ok_or_else(|| reject("the lower seam vertex cannot be projected onto the carrier"))?;
-        let (upper_u, upper_v) = surface
-            .project_point(upper_point)
-            .ok_or_else(|| reject("the upper seam vertex cannot be projected onto the carrier"))?;
-        let angular_close = |left: f64, right: f64, metric: f64| {
-            let delta = (left - right + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
-                - std::f64::consts::PI;
-            delta.abs() * metric <= FACE_BOUND_SURFACE_RESIDUAL + Tolerance::new().linear
+        // Each circle's one use and the vertex it starts at.
+        let circle_start = |topo: &Topology, wire: WireId, label: &str| {
+            let oriented = topo
+                .wire(wire)
+                .map_err(|error| reject(&format!("{label} bound wire is unreadable: {error}")))?
+                .edges()[0];
+            let edge = topo
+                .edge(oriented.edge())
+                .map_err(|error| reject(&format!("{label} bound edge is unreadable: {error}")))?;
+            let vertex = oriented.oriented_start(edge);
+            let point = topo
+                .vertex(vertex)
+                .map_err(|error| reject(&format!("{label} seam vertex is unreadable: {error}")))?
+                .point();
+            Ok::<_, IoError>((oriented, vertex, point))
         };
+        let (lower_oriented, mut lower_vertex, mut lower_point) =
+            circle_start(self.topo, lower_candidate.wire, "lower")?;
+        let (upper_oriented, mut upper_vertex, mut upper_point) =
+            circle_start(self.topo, upper_candidate.wire, "upper")?;
+        // A torus band takes its region from its circles' senses. A circle
+        // a planar face reversed to repair its own winding no longer runs as
+        // the file wrote it, and a torus band built before that face would
+        // have read it the other way: refuse it in every order. A cylinder
+        // has one bounded region either way.
+        if matches!(surface, FaceSurface::Torus(_))
+            && [lower_oriented, upper_oriented]
+                .iter()
+                .any(|oriented| self.repaired_circles.contains(&oriented.edge()))
+        {
+            return Err(reject(
+                "a planar face reversed one of its circles to repair its own winding",
+            ));
+        }
 
-        let seam_curve = match (surface, lower.axis) {
-            (FaceSurface::Cylinder(cylinder), PeriodicWindingAxis::U) => {
-                if !angular_close(lower_u, upper_u, cylinder.radius()) {
-                    return Err(reject(
-                        "the two circle seam vertices do not share one cylinder generator",
-                    ));
-                }
-                EdgeCurve::Line
+        // The seam runs along one generator of the band: a cylinder ruling or
+        // a torus meridian for circles winding `u`, a torus parallel for
+        // circles winding `v`. `on_generator(from, to)` is the point of
+        // `to`'s circle on the generator through `from`.
+        let winding_axis = lower.axis;
+        let project = |point: Point3, label: &str| {
+            surface.project_point(point).ok_or_else(|| {
+                reject(&format!(
+                    "the {label} seam vertex cannot be projected onto the carrier"
+                ))
+            })
+        };
+        let on_generator = |from: (f64, f64), to: (f64, f64)| {
+            match winding_axis {
+                PeriodicWindingAxis::U => surface.evaluate(from.0, to.1),
+                PeriodicWindingAxis::V => surface.evaluate(to.0, from.1),
             }
-            (FaceSurface::Torus(torus), PeriodicWindingAxis::V) => {
-                if !angular_close(lower_v, upper_v, torus.minor_radius()) {
+            .ok_or_else(|| reject("the carrier cannot be evaluated on the seam generator"))
+        };
+        let residual = FACE_BOUND_SURFACE_RESIDUAL + Tolerance::new().linear;
+        let mut lower_uv = project(lower_point, "lower")?;
+        let mut upper_uv = project(upper_point, "upper")?;
+        let generator = match (surface, winding_axis) {
+            (FaceSurface::Cylinder(_), PeriodicWindingAxis::U) => "cylinder generator",
+            (FaceSurface::Torus(_), PeriodicWindingAxis::U) => "torus meridian",
+            (FaceSurface::Torus(_), PeriodicWindingAxis::V) => "torus tube angle",
+            (
+                FaceSurface::Plane { .. }
+                | FaceSurface::Nurbs(_)
+                | FaceSurface::Cone(_)
+                | FaceSurface::Sphere(_),
+                _,
+            )
+            | (FaceSurface::Cylinder(_), PeriodicWindingAxis::V) => "generator",
+        };
+        // Whether the seam from the lower vertex meets the upper one. A
+        // straight cylinder seam joins its two vertices exactly: it is kept
+        // while it stays on the cylinder (its sagitta, `2 r sin²(Δ/4)` for
+        // vertices `Δ` apart round the axis, within the linear tolerance)
+        // and the arc between them is within the bound residual, as before.
+        // A torus seam is a circle through the lower vertex: it is kept
+        // while it passes the upper vertex within the linear tolerance,
+        // the gap the rim repair holds it to.
+        let linear = Tolerance::new().linear;
+        let seam_meets = |lower_uv: (f64, f64), upper_uv: (f64, f64), upper_point: Point3| {
+            Ok::<_, IoError>(match (surface, winding_axis) {
+                (FaceSurface::Cylinder(cylinder), PeriodicWindingAxis::U) => {
+                    let angle = ((lower_uv.0 - upper_uv.0 + std::f64::consts::PI)
+                        .rem_euclid(std::f64::consts::TAU)
+                        - std::f64::consts::PI)
+                        .abs();
+                    let sagitta = 2.0 * cylinder.radius() * (angle / 4.0).sin().powi(2);
+                    sagitta <= linear && angle * cylinder.radius() <= residual
+                }
+                (FaceSurface::Torus(_), _) => {
+                    (on_generator(lower_uv, upper_uv)? - upper_point).length() <= linear
+                }
+                (
+                    FaceSurface::Plane { .. }
+                    | FaceSurface::Nurbs(_)
+                    | FaceSurface::Cone(_)
+                    | FaceSurface::Sphere(_),
+                    _,
+                )
+                | (FaceSurface::Cylinder(_), PeriodicWindingAxis::V) => {
                     return Err(reject(
-                        "the two circle seam vertices do not share one torus tube angle",
+                        "the winding axis has no supported exact seam construction",
                     ));
                 }
-                let (sin_v, cos_v) = lower_v.sin_cos();
+            })
+        };
+        if !seam_meets(lower_uv, upper_uv, upper_point)? {
+            // The file's circles start at different generators. A closed
+            // circle that starts at a vertex nothing else holds may start
+            // anywhere along itself: move one onto the other's generator.
+            let reseated = match self.reseat_closed_circle(
+                face_ref,
+                upper_oriented,
+                upper_pending,
+                on_generator(lower_uv, upper_uv)?,
+            )? {
+                Some(vertex) => {
+                    upper_vertex = vertex;
+                    upper_point = self.topo.vertex(vertex)?.point();
+                    true
+                }
+                None => match self.reseat_closed_circle(
+                    face_ref,
+                    lower_oriented,
+                    lower_pending,
+                    on_generator(upper_uv, lower_uv)?,
+                )? {
+                    Some(vertex) => {
+                        lower_vertex = vertex;
+                        lower_point = self.topo.vertex(vertex)?.point();
+                        true
+                    }
+                    None => false,
+                },
+            };
+            lower_uv = project(lower_point, "lower")?;
+            upper_uv = project(upper_point, "upper")?;
+            if !(reseated && seam_meets(lower_uv, upper_uv, upper_point)?) {
+                return Err(reject(&format!(
+                    "the two circle seam vertices do not share one {generator}"
+                )));
+            }
+        }
+
+        let seam_curve = match (surface, winding_axis) {
+            (FaceSurface::Cylinder(_), PeriodicWindingAxis::U) => EdgeCurve::Line,
+            (FaceSurface::Torus(torus), PeriodicWindingAxis::V) => {
+                // A parallel at the lower vertex's tube angle, run with `u`.
+                let (sin_v, cos_v) = lower_uv.1.sin_cos();
                 let center = torus.center() + torus.z_axis() * (torus.minor_radius() * sin_v);
                 let radius = torus.minor_radius().mul_add(cos_v, torus.major_radius());
                 let circle = Circle3D::new_with_ref(center, torus.z_axis(), radius, torus.x_axis())
                     .map_err(|error| {
                         reject(&format!("cannot construct an exact torus seam: {error}"))
                     })?;
+                EdgeCurve::Circle(circle)
+            }
+            (FaceSurface::Torus(torus), PeriodicWindingAxis::U) => {
+                // The meridian at the lower vertex's major angle, run with
+                // `v`: centred on the tube's core circle, in the plane of the
+                // axis, `cos v` along the radial direction and `sin v` along
+                // the axis.
+                let (sin_u, cos_u) = lower_uv.0.sin_cos();
+                let radial = torus.x_axis() * cos_u + torus.y_axis() * sin_u;
+                let center = torus.center() + radial * torus.major_radius();
+                let circle = Circle3D::new_with_ref(
+                    center,
+                    radial.cross(torus.z_axis()),
+                    torus.minor_radius(),
+                    radial,
+                )
+                .map_err(|error| {
+                    reject(&format!("cannot construct an exact torus seam: {error}"))
+                })?;
                 EdgeCurve::Circle(circle)
             }
             (
@@ -5978,8 +6238,7 @@ impl<'a> StepBuilder<'a> {
                 | FaceSurface::Sphere(_),
                 _,
             )
-            | (FaceSurface::Cylinder(_), PeriodicWindingAxis::V)
-            | (FaceSurface::Torus(_), PeriodicWindingAxis::U) => {
+            | (FaceSurface::Cylinder(_), PeriodicWindingAxis::V) => {
                 return Err(reject(
                     "the winding axis has no supported exact seam construction",
                 ));
@@ -5995,10 +6254,20 @@ impl<'a> StepBuilder<'a> {
             {
                 return Err(reject("the exact seam has an empty or full-period span"));
             }
+            // The seam runs from the lower circle to the upper one across the
+            // band, never round the complementary region.
+            if (span * orthogonal_scale - separation).abs() > 4.0 * margin {
+                return Err(reject(
+                    "the exact seam would run round the complementary region",
+                ));
+            }
             seam.set_trim(Some((start, start + span)));
         }
         self.reserve_entities(1)?;
         let seam_id = self.topo.add_edge(seam);
+        self.seam_vertices.extend([lower_vertex, upper_vertex]);
+        self.band_rims
+            .extend([lower_oriented.edge(), upper_oriented.edge()]);
         let wire = Wire::new(
             vec![
                 lower_oriented,
@@ -6020,6 +6289,176 @@ impl<'a> StepBuilder<'a> {
             vec![lower_pending, synthesized, upper_pending, synthesized],
         );
         Ok((wire_id, Vec::new()))
+    }
+
+    /// Moves a closed circle edge's start along its own circle to the point
+    /// nearest `target`, when nothing else holds the vertex it starts at.
+    ///
+    /// A band bounded by two whole circles needs one seam between their
+    /// vertices along a generator; when the file starts the circles at
+    /// different generators, one circle may start at the other's. That is
+    /// exact: the circle, its trim span and every face it bounds are
+    /// unchanged, only where the closed edge starts moves. Accepted only
+    /// when the circle is a bare `CIRCLE` (no `SURFACE_CURVE` carrying
+    /// pcurves placed by the vertex), its `VERTEX_POINT` is referenced by
+    /// that one `EDGE_CURVE` alone, every other face it bounds is planar
+    /// ([`Self::circle_bounds_only_planes_besides`]), no edge the reader
+    /// synthesized ends at it, its edge is one whole turn, and `target` lies
+    /// on the circle within the linear tolerance.
+    ///
+    /// A circle another curved face shares never moves: that face may be a
+    /// band that needs the circle where it is, and which of the two is built
+    /// first would decide the import. A plane takes its circle wherever it
+    /// starts.
+    /// Returns the new vertex, or `None` when the circle cannot move.
+    fn reseat_closed_circle(
+        &mut self,
+        face_ref: u64,
+        oriented: OrientedEdge,
+        pending: PendingPcurveUse,
+        target: Point3,
+    ) -> Result<Option<remus_topology::vertex::VertexId>, IoError> {
+        let (Some(edge_curve_ref), None) = (pending.edge_curve_ref, pending.pcurve_ref) else {
+            return Ok(None);
+        };
+        let attrs = self.get_entity(edge_curve_ref)?.attrs.clone();
+        let slots = split_attr_slots(&attrs);
+        let start_ref =
+            required_reference_attribute("EDGE_CURVE", edge_curve_ref, &slots, 1, "edge_start")?;
+        let curve_ref =
+            required_reference_attribute("EDGE_CURVE", edge_curve_ref, &slots, 3, "edge_geometry")?;
+        if self.get_entity(curve_ref)?.kind != EntityKind::Circle
+            || self.boundary_referrers(start_ref).len() != 1
+            || !self.circle_bounds_only_planes_besides(face_ref, edge_curve_ref)
+        {
+            return Ok(None);
+        }
+        let edge_id = oriented.edge();
+        let edge = self.topo.edge(edge_id)?;
+        let vertex = edge.start();
+        let (EdgeCurve::Circle(circle), Some((start, end))) = (edge.curve(), edge.trim()) else {
+            return Ok(None);
+        };
+        let span = end - start;
+        if edge.end() != vertex
+            || self.seam_vertices.contains(&vertex)
+            || (span.abs() - std::f64::consts::TAU).abs() > 1e-9
+        {
+            return Ok(None);
+        }
+        let parameter = circle.project(target);
+        let point = circle.evaluate(parameter);
+        if (point - target).length() > Tolerance::new().linear {
+            return Ok(None);
+        }
+        let old = self.topo.vertex(vertex)?;
+        let (old_point, tolerance) = (old.point(), old.tolerance());
+        let mut replacement = edge.clone();
+        self.reserve_entities(1)?;
+        let reseated = self.topo.add_vertex(Vertex::new(point, tolerance));
+        replacement.set_start(reseated);
+        replacement.set_end(reseated);
+        replacement.set_trim(Some((parameter, parameter + span)));
+        *self.topo.edge_mut(edge_id)? = replacement;
+        self.vertex_cache.insert(start_ref, reseated);
+        self.diagnostics
+            .push(StepImportDiagnostic::ClosedCircleVertexReseated {
+                face_entity: face_ref,
+                edge_curve_entity: edge_curve_ref,
+                vertex_point_entity: start_ref,
+                moved_mm: (point - old_point).length(),
+            });
+        Ok(Some(reseated))
+    }
+
+    /// Whether every face `edge_curve` bounds, other than `face_ref`, lies
+    /// on a `PLANE`, read up the file's references: the `EDGE_CURVE` used
+    /// only by `ORIENTED_EDGE`s, those only by `EDGE_LOOP`s, those only by
+    /// face bounds, and those only by `ADVANCED_FACE`s. Any other referrer,
+    /// a face on another surface, or more than [`MAX_RESEAT_REFERRERS`]
+    /// entities on the way answers `false`, so the circle stays put.
+    fn circle_bounds_only_planes_besides(&mut self, face_ref: u64, edge_curve: u64) -> bool {
+        let entities = self.entities;
+        let mut level = vec![edge_curve];
+        let mut visited = 0usize;
+        for expected in [
+            &[EntityKind::OrientedEdge][..],
+            &[EntityKind::EdgeLoop],
+            &[EntityKind::FaceBound, EntityKind::FaceOuterBound],
+            &[EntityKind::AdvancedFace],
+        ] {
+            let mut next = Vec::new();
+            for id in level {
+                for &referrer in self.boundary_referrers(id) {
+                    visited += 1;
+                    if visited > MAX_RESEAT_REFERRERS
+                        || entities
+                            .get(&referrer)
+                            .is_none_or(|entity| !expected.contains(&entity.kind))
+                    {
+                        return false;
+                    }
+                    if !next.contains(&referrer) {
+                        next.push(referrer);
+                    }
+                }
+            }
+            level = next;
+        }
+        level
+            .into_iter()
+            .filter(|&face| face != face_ref)
+            .all(|face| {
+                *self.planar_faces.entry(face).or_insert_with(|| {
+                    entities.get(&face).is_some_and(|entity| {
+                        let slots = split_attr_slots(entity.attrs_str());
+                        matches!(slots.get(2), Some(AttrSlot::Ref(surface))
+                            if entities.get(surface)
+                                .is_some_and(|surface| surface.kind == EntityKind::Plane))
+                    })
+                })
+            })
+    }
+
+    /// The entities that refer to `id`, each listed once, when `id` is a
+    /// `VERTEX_POINT`, `EDGE_CURVE`, `ORIENTED_EDGE`, `EDGE_LOOP` or face
+    /// bound; empty otherwise. Gathered for the whole file in one pass on
+    /// first use, references read outside string literals.
+    fn boundary_referrers(&mut self, id: u64) -> &[u64] {
+        let entities = self.entities;
+        self.boundary_referrers
+            .get_or_insert_with(|| {
+                let mut referrers: HashMap<u64, Vec<u64>> = entities
+                    .iter()
+                    .filter(|(_, entity)| {
+                        matches!(
+                            entity.kind,
+                            EntityKind::VertexPoint
+                                | EntityKind::EdgeCurve
+                                | EntityKind::OrientedEdge
+                                | EntityKind::EdgeLoop
+                                | EntityKind::FaceBound
+                                | EntityKind::FaceOuterBound
+                        )
+                    })
+                    .map(|(&id, _)| (id, Vec::new()))
+                    .collect();
+                for (&referrer, entity) in entities {
+                    for id in parse_refs_outside_strings(entity.attrs_str()) {
+                        // An entity naming `id` twice (a closed edge's start
+                        // and end) is listed once: its references are read
+                        // together, so it is the last one listed.
+                        if let Some(list) = referrers.get_mut(&id)
+                            && list.last() != Some(&referrer)
+                        {
+                            list.push(referrer);
+                        }
+                    }
+                }
+                referrers
+            })
+            .get(&id)
+            .map_or(&[], Vec::as_slice)
     }
 
     fn sample_periodic_bound(
@@ -9731,6 +10170,9 @@ impl<'a> StepBuilder<'a> {
         self.rewind_face_origins(face_origins);
         self.vertex_cache.clear();
         self.edge_cache.clear();
+        self.seam_vertices.clear();
+        self.band_rims.clear();
+        self.repaired_circles.clear();
         let placed = self.vertices_placed;
         self.vertex_incidence = Some(self.solid_vertex_incidence(brep_id)?);
         self.placing_vertices_on_carriers = true;
