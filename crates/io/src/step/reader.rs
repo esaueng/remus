@@ -7795,6 +7795,8 @@ impl<'a> StepBuilder<'a> {
         };
         let start_point = self.topo.vertex(start_vertex)?.point();
         let end_point = self.topo.vertex(end_vertex)?.point();
+        let start_ball = (start_point, self.topo.vertex(start_vertex)?.tolerance());
+        let end_ball = (end_point, self.topo.vertex(end_vertex)?.tolerance());
         let surface = self.topo.face(face_id)?.surface();
         let principal_start = Self::surface_uv(surface, start_point)?;
         let principal_end = Self::surface_uv(surface, end_point)?;
@@ -7841,6 +7843,19 @@ impl<'a> StepBuilder<'a> {
                 |point| Self::surface_uv(surface, point).ok(),
             )
         };
+        // Whether the surface point at `uv` lies on the use's start (`true`)
+        // or end vertex: within the vertex's own ball, read at least at the
+        // linear tolerance, plus the rounding of its coordinates.
+        let on_vertex = |uv: Point2, at_start: bool| {
+            let (point, vertex_tolerance) = if at_start { start_ball } else { end_ball };
+            surface.evaluate(uv.x(), uv.y()).is_some_and(|on_surface| {
+                let gap = (on_surface - point).length();
+                let scale = point.0.iter().fold(1.0_f64, |m, c| m.max(c.abs()));
+                let ball =
+                    vertex_tolerance.max(Tolerance::new().linear) + 128.0 * f64::EPSILON * scale;
+                gap.is_finite() && gap <= ball
+            })
+        };
         let range = match declared_range {
             Some(range) => match select_full_turn_cylinder_pcurve_range(
                 surface,
@@ -7860,6 +7875,7 @@ impl<'a> StepBuilder<'a> {
                     periodic,
                     loop_winding,
                     pcurve_ref,
+                    on_vertex,
                 )?,
             },
             None => derive_pcurve_range(
@@ -7872,6 +7888,7 @@ impl<'a> StepBuilder<'a> {
                 periodic,
                 loop_winding,
                 pcurve_ref,
+                on_vertex,
                 |points, knots| {
                     self.reserve_geometry(points, std::mem::size_of::<Point3>(), knots, 0)
                 },
@@ -11708,10 +11725,16 @@ fn select_pcurve_range(
     periodic: (bool, bool),
     loop_winding: Option<Vec2>,
     pcurve_ref: u64,
+    on_vertex: impl Fn(Point2, bool) -> bool,
 ) -> Result<(f64, f64), IoError> {
     let tolerance = pcurve_uv_tolerance(&[expected_start, expected_end]);
-    let hits = |parameter: f64, expected: Point2| {
-        periodic_difference(curve.evaluate(parameter), expected, periodic).length() <= tolerance
+    // An end is on its vertex in UV, or else in model space (see
+    // `derive_pcurve_range`): a vertex can project far off in UV where the
+    // surface moves slowly along one axis.
+    let hits = |parameter: f64, expected: Point2, at_start: bool| {
+        let on_curve = curve.evaluate(parameter);
+        periodic_difference(on_curve, expected, periodic).length() <= tolerance
+            || on_vertex(on_curve, at_start)
     };
     // Whole periods between an end and its lifted vertex. Both ends must sit
     // the same number of periods away, so the declared trace sweeps the same
@@ -11733,8 +11756,8 @@ fn select_pcurve_range(
             && (tb.y().round() - ta.y().round() - winding.y()).abs() < 0.5
     };
     let matches = |start: f64, end: f64| {
-        hits(start, expected_start)
-            && hits(end, expected_end)
+        hits(start, expected_start, true)
+            && hits(end, expected_end, false)
             && same_turns((start, expected_start), (end, expected_end))
     };
     if matches(range.0, range.1) {
@@ -11778,6 +11801,14 @@ fn select_pcurve_range(
 /// both ends lifted by the same whole periods, every lift the curve's
 /// control points bound, each projection charged; the sweep between the
 /// ends never changes.
+/// An open NURBS use's end is held to its vertex in model space, not in
+/// UV: the vertex's own UV (`expected_start`, `expected_end`) comes from
+/// projecting it onto the surface, and where the surface moves slowly
+/// along one axis that projection can land far off in UV while staying
+/// within the vertex's tolerance in model space. So an end that misses in
+/// UV is still taken when `on_vertex(uv, at_start)` says the surface point
+/// at the nearest point of the curve lies on the use's start (`true`) or
+/// end vertex; that point then stands for the vertex's UV.
 /// `reserve` charges constructed geometry (control points, knots) against
 /// the import budget. The result is never empty.
 #[allow(clippy::too_many_arguments)]
@@ -11791,6 +11822,7 @@ fn derive_pcurve_range(
     periodic: (bool, bool),
     loop_winding: Option<Vec2>,
     pcurve_ref: u64,
+    on_vertex: impl Fn(Point2, bool) -> bool,
     mut reserve: impl FnMut(usize, usize) -> Result<(), IoError>,
 ) -> Result<(f64, f64), IoError> {
     let mut reserve_projection =
@@ -11893,14 +11925,33 @@ fn derive_pcurve_range(
                     (end, start)
                 }
             } else {
+                // An end held to its vertex: in UV, or else in model space
+                // at the curve's nearest point, which then stands for the
+                // vertex's UV.
+                let mut project_end = |point: Point2, at_start: bool| {
+                    reserve_projection(nurbs)?;
+                    let (parameter, distance) =
+                        nearest_nurbs2d(nurbs, point, tolerance, pcurve_ref)?;
+                    if distance.is_finite() && distance <= tolerance {
+                        return Ok((parameter, point));
+                    }
+                    let on_curve = nurbs.evaluate(parameter);
+                    if on_vertex(on_curve, at_start) {
+                        Ok((parameter, on_curve))
+                    } else {
+                        Err(nurbs2d_miss(pcurve_ref, distance, tolerance))
+                    }
+                };
                 let mut project_ends = |start: Point2, end: Point2| {
-                    reserve_projection(nurbs)?;
-                    let start = project_nurbs2d(nurbs, start, tolerance, pcurve_ref)?;
-                    reserve_projection(nurbs)?;
-                    Ok::<_, IoError>((start, project_nurbs2d(nurbs, end, tolerance, pcurve_ref)?))
+                    let (start, start_uv) = project_end(start, true)?;
+                    let (end, end_uv) = project_end(end, false)?;
+                    Ok::<_, IoError>(((start, end), (start_uv, end_uv)))
                 };
                 match project_ends(expected_start, expected_end) {
-                    Ok(range) => range,
+                    Ok((range, ends)) => {
+                        (expected_start, expected_end) = ends;
+                        range
+                    }
                     // Only a miss is retried: a spent import budget is
                     // returned as it is.
                     Err(miss @ IoError::ParseError { .. }) if periodic.0 || periodic.1 => {
@@ -11918,8 +11969,8 @@ fn derive_pcurve_range(
                                 continue;
                             }
                             match project_ends(lifted, expected_end + shift) {
-                                Ok(range) => {
-                                    (expected_start, expected_end) = (lifted, expected_end + shift);
+                                Ok((range, ends)) => {
+                                    (expected_start, expected_end) = ends;
                                     found = Ok(range);
                                     break;
                                 }
@@ -11975,6 +12026,7 @@ fn derive_pcurve_range(
             (false, false),
             None,
             pcurve_ref,
+            &on_vertex,
         )?
     };
     // Both ends on one parameter is no trim at all; the writer refuses it,
@@ -12226,6 +12278,30 @@ fn project_nurbs2d(
     tolerance: f64,
     pcurve_ref: u64,
 ) -> Result<f64, IoError> {
+    let (parameter, distance) = nearest_nurbs2d(curve, point, tolerance, pcurve_ref)?;
+    if !distance.is_finite() || distance > tolerance {
+        return Err(nurbs2d_miss(pcurve_ref, distance, tolerance));
+    }
+    Ok(parameter)
+}
+
+fn nurbs2d_miss(pcurve_ref: u64, distance: f64, tolerance: f64) -> IoError {
+    IoError::ParseError {
+        reason: format!(
+            "PCURVE #{pcurve_ref} NURBS misses its endpoint by {distance} (tolerance {tolerance})"
+        ),
+    }
+}
+
+/// The parameter of the point of `curve` nearest `point` in UV, and its UV
+/// distance from `point`. Fails only when the projection cannot be set up
+/// or run.
+fn nearest_nurbs2d(
+    curve: &NurbsCurve2D,
+    point: Point2,
+    tolerance: f64,
+    pcurve_ref: u64,
+) -> Result<(f64, f64), IoError> {
     let control_points: Vec<Point3> = curve
         .control_points()
         .iter()
@@ -12248,15 +12324,7 @@ fn project_nurbs2d(
     .map_err(|error| IoError::ParseError {
         reason: format!("PCURVE #{pcurve_ref} endpoint projection failed: {error}"),
     })?;
-    if !projected.distance.is_finite() || projected.distance > tolerance {
-        return Err(IoError::ParseError {
-            reason: format!(
-                "PCURVE #{pcurve_ref} NURBS misses its endpoint by {} (tolerance {tolerance})",
-                projected.distance
-            ),
-        });
-    }
-    Ok(projected.parameter)
+    Ok((projected.parameter, projected.distance))
 }
 
 fn project_ellipse2d(ellipse: &Ellipse2D, point: Point2) -> f64 {
@@ -15953,6 +16021,7 @@ mod tests {
                 (false, false),
                 Some(Vec2::new(0.0, 0.0)),
                 7,
+                |_, _| false,
                 |_, _| Ok(()),
             )
             .unwrap();
@@ -16002,6 +16071,7 @@ mod tests {
                 (false, false),
                 Some(Vec2::new(0.0, 0.0)),
                 7,
+                |_, _| false,
                 |_, _| Ok(()),
             )
             .unwrap();
@@ -16083,6 +16153,7 @@ mod tests {
             (true, false),
             Some(Vec2::new(1.0, 0.0)),
             7,
+            |_, _| false,
             |_, _| Ok(()),
         )
         .unwrap();
@@ -16118,6 +16189,7 @@ mod tests {
             (false, false),
             Some(Vec2::new(0.0, 0.0)),
             7,
+            |_, _| false,
             |_, _| Ok(()),
         )
         .unwrap_err();
@@ -16136,15 +16208,42 @@ mod tests {
         let curve = Curve2D::Line(Line2D::new(Point2::new(TAU, 0.0), Vec2::new(1.0, 0.0)).unwrap());
         let expected = (Point2::new(0.0, 0.0), Point2::new(FRAC_PI_2, 0.0));
         assert_eq!(
-            select_pcurve_range(&curve, (0.0, FRAC_PI_2), expected, (true, false), None, 7)
-                .unwrap(),
+            select_pcurve_range(
+                &curve,
+                (0.0, FRAC_PI_2),
+                expected,
+                (true, false),
+                None,
+                7,
+                |_, _| false
+            )
+            .unwrap(),
             (0.0, FRAC_PI_2)
         );
         assert!(
-            select_pcurve_range(&curve, (0.0, FRAC_PI_2), expected, (false, false), None, 7)
-                .is_err()
+            select_pcurve_range(
+                &curve,
+                (0.0, FRAC_PI_2),
+                expected,
+                (false, false),
+                None,
+                7,
+                |_, _| false
+            )
+            .is_err()
         );
-        assert!(select_pcurve_range(&curve, (0.0, 1.0), expected, (true, false), None, 7).is_err());
+        assert!(
+            select_pcurve_range(
+                &curve,
+                (0.0, 1.0),
+                expected,
+                (true, false),
+                None,
+                7,
+                |_, _| false
+            )
+            .is_err()
+        );
         // A quarter-turn edge declared with an extra revolution, either way.
         assert!(
             select_pcurve_range(
@@ -16153,7 +16252,8 @@ mod tests {
                 expected,
                 (true, false),
                 None,
-                7
+                7,
+                |_, _| false
             )
             .is_err()
         );
@@ -16164,14 +16264,23 @@ mod tests {
                 expected,
                 (true, false),
                 None,
-                7
+                7,
+                |_, _| false
             )
             .is_err()
         );
         // The same trace declared end first is still accepted, reoriented.
         assert_eq!(
-            select_pcurve_range(&curve, (FRAC_PI_2, 0.0), expected, (true, false), None, 7)
-                .unwrap(),
+            select_pcurve_range(
+                &curve,
+                (FRAC_PI_2, 0.0),
+                expected,
+                (true, false),
+                None,
+                7,
+                |_, _| false
+            )
+            .unwrap(),
             (0.0, FRAC_PI_2)
         );
         // A closed edge whose ends lift to one point may be a loop round the
@@ -16182,22 +16291,76 @@ mod tests {
         let once = Some(Vec2::new(1.0, 0.0));
         let torus = (true, true);
         assert_eq!(
-            select_pcurve_range(&curve, (-TAU, 0.0), vertex, (true, false), once, 7).unwrap(),
+            select_pcurve_range(
+                &curve,
+                (-TAU, 0.0),
+                vertex,
+                (true, false),
+                once,
+                7,
+                |_, _| false
+            )
+            .unwrap(),
             (-TAU, 0.0)
         );
         assert_eq!(
-            select_pcurve_range(&curve, (0.0, -TAU), vertex, (true, false), once, 7).unwrap(),
+            select_pcurve_range(
+                &curve,
+                (0.0, -TAU),
+                vertex,
+                (true, false),
+                once,
+                7,
+                |_, _| false
+            )
+            .unwrap(),
             (-TAU, 0.0)
         );
         let back = Some(Vec2::new(-1.0, 0.0));
         assert_eq!(
-            select_pcurve_range(&curve, (-TAU, 0.0), vertex, (true, false), back, 7).unwrap(),
+            select_pcurve_range(
+                &curve,
+                (-TAU, 0.0),
+                vertex,
+                (true, false),
+                back,
+                7,
+                |_, _| false
+            )
+            .unwrap(),
             (0.0, -TAU)
         );
-        assert!(select_pcurve_range(&curve, (-TAU, 0.0), vertex, (true, false), None, 7).is_err());
-        assert!(select_pcurve_range(&curve, (-TAU, TAU), vertex, (true, false), once, 7).is_err());
+        assert!(
+            select_pcurve_range(
+                &curve,
+                (-TAU, 0.0),
+                vertex,
+                (true, false),
+                None,
+                7,
+                |_, _| false
+            )
+            .is_err()
+        );
+        assert!(
+            select_pcurve_range(
+                &curve,
+                (-TAU, TAU),
+                vertex,
+                (true, false),
+                once,
+                7,
+                |_, _| false
+            )
+            .is_err()
+        );
         let meridian = Some(Vec2::new(0.0, 1.0));
-        assert!(select_pcurve_range(&curve, (-TAU, 0.0), vertex, torus, meridian, 7).is_err());
+        assert!(
+            select_pcurve_range(&curve, (-TAU, 0.0), vertex, torus, meridian, 7, |_, _| {
+                false
+            })
+            .is_err()
+        );
     }
 
     /// A closed loop on a cylinder that does not go round the axis, a UV
@@ -16248,6 +16411,7 @@ mod tests {
                 (true, false),
                 Some(winding),
                 7,
+                |_, _| false,
                 |_, _| Ok(()),
             )
         };
