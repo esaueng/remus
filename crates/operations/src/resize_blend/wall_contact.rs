@@ -83,16 +83,21 @@ impl WallContactLimit {
     }
 }
 
-/// Rounding of a coordinate one unit from a carrier's origin, with room
-/// for the handful of operations between a stored origin and a distance.
+/// Rounding of a coordinate of size one, with room for the handful of
+/// operations between stored coordinates and a distance.
 const ROUNDING: f64 = 64.0 * f64::EPSILON;
 
-/// Whether coordinates `far` from a carrier's origin still resolve inside
-/// the linear tolerance. A carrier may keep its origin anywhere along its
-/// axis; one kept so far away that a point by the faces is no longer
-/// placed to that resolution states nothing.
-fn resolves(far: f64) -> bool {
-    far.is_finite() && ROUNDING * far <= Tolerance::new().linear
+/// Whether coordinates of size `scale` still resolve inside the linear
+/// tolerance. A carrier may keep its origin anywhere along its axis, and a
+/// part may sit anywhere in the world; where either puts the numbers a
+/// limit is computed from beyond that resolution, nothing is stated.
+fn resolves(scale: f64) -> bool {
+    scale.is_finite() && ROUNDING * scale <= Tolerance::new().linear
+}
+
+/// The largest world coordinate of `point`, in magnitude.
+fn coordinate(point: remus_math::vec::Point3) -> f64 {
+    point.x().abs().max(point.y().abs()).max(point.z().abs())
 }
 
 /// `vector` at unit length, or `None` when it has no direction.
@@ -300,8 +305,26 @@ pub(super) fn wall_contact_limit(
                     else {
                         continue;
                     };
+                    // Every number below is built from world coordinates:
+                    // the plane's offset, the axis points at both ends of
+                    // the stretch, the ball's centre and the radii. Where
+                    // the largest of them no longer resolves the linear
+                    // tolerance (a part far from the world origin, or from
+                    // the wall's own), the difference of two of them does
+                    // not either, and nothing is stated.
                     let far = low.abs().max(high.abs());
-                    if !resolves(far) {
+                    let scale = [
+                        far,
+                        offset.abs(),
+                        reach,
+                        coordinate(wall_origin + axis * low),
+                        coordinate(wall_origin + axis * high),
+                        coordinate(wall_origin),
+                        coordinate(centre),
+                    ]
+                    .into_iter()
+                    .fold(0.0_f64, f64::max);
+                    if !resolves(scale) {
                         continue;
                     }
                     let plane_from_axis = |station: f64| {
@@ -324,9 +347,10 @@ pub(super) fn wall_contact_limit(
                     // Past the limit by more than the kernel resolves: the
                     // linear tolerance, what the angular tolerance lets the
                     // carriers turn over that stretch, and the rounding of
-                    // coordinates that far from the wall's origin.
-                    let margin =
-                        tolerance.linear + 2.0 * tolerance.angular * (high - low) + ROUNDING * far;
+                    // coordinates of that size.
+                    let margin = tolerance.linear
+                        + 2.0 * tolerance.angular * (high - low)
+                        + ROUNDING * scale;
                     // The request is in the stored normal's own length, and
                     // a route may carry the face by that vector or by its
                     // unit: both travels must be past the limit, and the
@@ -724,6 +748,55 @@ mod tests {
             } else {
                 assert_eq!(past, None);
             }
+        }
+    }
+
+    /// Review of #2249: far from the world origin, coordinates stop
+    /// resolving the linear tolerance (near 4.3e9 a coordinate steps by
+    /// about 1e-6), so a limit computed from them is not known to it. With
+    /// the corner boss carried that far along y and the wall's axis turned
+    /// 5e-13, a request of 3.00000012 was refused as a limit at 3 although
+    /// the round still fits up the boss. Nothing is stated there.
+    #[test]
+    fn a_part_too_far_from_the_world_origin_states_no_limit() {
+        let mut topo = Topology::new();
+        let solid = corner_boss(&mut topo);
+        let lift = 4_294_967_312.0;
+        crate::transform::transform_solid(&mut topo, solid, &Mat4::translation(0.0, lift, 0.0))
+            .unwrap();
+        let front = planar(&topo, solid, [0.0, -1.0, 0.0]);
+        let turned = remus_math::surfaces::CylindricalSurface::new(
+            remus_math::vec::Point3::new(0.0, lift, 320_000.0),
+            remus_math::vec::Vec3::new(0.0, 5e-13, 1.0),
+            6.0,
+        )
+        .unwrap();
+        let walls: Vec<FaceId> = remus_topology::explorer::solid_faces(&topo, solid)
+            .unwrap()
+            .into_iter()
+            .filter(|&face| {
+                matches!(topo.face(face).unwrap().surface(),
+                    FaceSurface::Cylinder(cylinder) if near(cylinder.radius(), 6.0))
+            })
+            .collect();
+        assert!(!walls.is_empty());
+        for wall in walls {
+            topo.face_mut(wall)
+                .unwrap()
+                .set_surface(FaceSurface::Cylinder(turned.clone()));
+        }
+
+        for distance in [3.000_000_12, 4.0, -12.0] {
+            assert_eq!(
+                wall_contact_limit(&topo, solid, &[front], distance).unwrap(),
+                None,
+                "{distance}"
+            );
+        }
+        let mut trial = topo.clone();
+        if let Err(error) = crate::push_pull::move_faces(&mut trial, solid, &[front], 3.000_000_12)
+        {
+            assert_ne!(error.refusal_kind(), crate::RefusalKind::Limit, "{error}");
         }
     }
 
