@@ -1441,7 +1441,8 @@ fn finish_shell(
     planar_fold_sources: &HashSet<usize>,
 ) -> Result<(SolidId, crate::evolution::EvolutionMap), crate::OperationsError> {
     if planar_fold_sources.is_empty() {
-        return Ok((gate(topo, solid)?, evolution));
+        let cavity = cavity_skin(topo, &evolution);
+        return Ok((gate(topo, solid, &cavity)?, evolution));
     }
     let removable_faces: Vec<_> = evolution
         .generated
@@ -1458,7 +1459,8 @@ fn finish_shell(
     )
     .map_err(|error| unsupported(format!("self-intersection removal failed: {error}")))?;
     if removal.removed_faces.is_empty() {
-        return Ok((gate(topo, removal.solid)?, evolution));
+        let cavity = cavity_skin(topo, &evolution);
+        return Ok((gate(topo, removal.solid, &cavity)?, evolution));
     }
 
     let removed: HashSet<_> = removal
@@ -1479,7 +1481,19 @@ fn finish_shell(
         .unresolved
         .retain(|output, _| !removed.contains(output));
 
-    Ok((gate(topo, removal.solid)?, evolution))
+    let cavity = cavity_skin(topo, &evolution);
+    Ok((gate(topo, removal.solid, &cavity)?, evolution))
+}
+
+/// The inner-skin faces of a shell result, by construction: the faces the
+/// evolution records as `generated` from a source face.
+fn cavity_skin(topo: &Topology, evolution: &crate::evolution::EvolutionMap) -> Vec<FaceId> {
+    evolution
+        .generated
+        .values()
+        .flatten()
+        .filter_map(|output| topo.face_id_from_index(*output))
+        .collect()
 }
 
 /// Conservative upper bound for both pairwise containment passes.
@@ -1541,14 +1555,31 @@ fn point_in_loop(poly: &[Point3], p: Point3, u: Vec3, v: Vec3) -> bool {
 /// rim broken into loops that were then stitched into one impossible face.
 /// Both leave free edges, and free edges are what this refuses.
 ///
-/// The manifold count is taken here rather than through
-/// [`crate::validate::validate_solid`] so that the Euler identity
-/// `V - E + F = 2 + L` is not applied: a hollow body is TWO closed surfaces,
-/// its outside and its cavity, and that identity describes one. It rejects
-/// the shell of a plain box as readily as anything else. Everything else
-/// `validate_solid` would check is checked, by way of its relaxed form plus
-/// the edge-sharing count that form leaves out.
-fn gate(topo: &Topology, solid: SolidId) -> Result<SolidId, crate::OperationsError> {
+/// The edge-sharing count is taken first so a leak is named as one. The
+/// result must then pass the strict validator, which checks what the relaxed
+/// form skips: every edge-connected component closed and Euler-consistent,
+/// shell orientation, and a planar face's inner loops inside its outer loop
+/// with the winding their nesting requires. A closed hollow keeps its cavity
+/// skin in the outer shell, as a second component of it, so `cavity_skin`
+/// (the generated inner faces) is declared as cavity: the validator reads it
+/// as it reads a cavity shell, exempt only from the veto on one outer
+/// component nested inside another (see
+/// [`crate::validate::validate_solid_with_cavity_faces`]).
+///
+/// Those are the checks a cavity skin that crosses itself fails. Each inner
+/// face is built from the miter positions of its own vertices and knows
+/// nothing of the faces it might cross, so where a wall is thinner than twice
+/// the thickness (B365: a blind pocket 0.228 from a cylinder's side shelled
+/// at 0.25, or a box arm 1 wide shelled at 0.6) the offset faces pass through
+/// each other. The edges still pair up, so the edge count and the relaxed
+/// validator accept the result, while its mesh is open: a hole of the
+/// cavity's cap crosses the cap's outer loop, or an inner wire breaks the
+/// cap's nesting parity, and the cavity component is not a closed surface.
+fn gate(
+    topo: &Topology,
+    solid: SolidId,
+    cavity_skin: &[FaceId],
+) -> Result<SolidId, crate::OperationsError> {
     let edge_uses = remus_topology::explorer::edge_to_face_map(topo, solid)?;
     let free = edge_uses.values().filter(|f| f.len() < 2).count();
     let non_manifold = edge_uses.values().filter(|f| f.len() > 2).count();
@@ -1559,7 +1590,7 @@ fn gate(topo: &Topology, solid: SolidId) -> Result<SolidId, crate::OperationsErr
         )));
     }
 
-    let report = crate::validate::validate_solid_relaxed(topo, solid)?;
+    let report = crate::validate::validate_solid_with_cavity_faces(topo, solid, cavity_skin)?;
     if !report.is_valid() {
         let detail: Vec<&str> = report
             .issues
@@ -1568,7 +1599,8 @@ fn gate(topo: &Topology, solid: SolidId) -> Result<SolidId, crate::OperationsErr
             .map(|i| i.description.as_str())
             .collect();
         return Err(unsupported(format!(
-            "the shelled body failed validation ({})",
+            "the shelled body failed strict validation ({}); a cavity skin that crosses \
+             itself, where a wall is thinner than twice the thickness, fails it this way",
             detail.join("; ")
         )));
     }

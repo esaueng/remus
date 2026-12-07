@@ -45,11 +45,19 @@ retained as historical records. See [Remus versioning](../../docs/VERSIONING.md)
   `"geometry"`/`"inferred"`. A member of several faces, members that share
   their supports and selections whose fillet keeps no record still report
   inferred history. A consumer that persisted names under the inferred
-  history can tell these edits apart by the new `route` field below.
+  history can tell these edits apart by the new `route` field above.
 * A fillet over several touching features (built a step at a time) reports
   its face evolution from the composed records of its steps, as
   construction history, where it was read back from carriers.
-
+* A blend refused for overflowing its support face
+  (`details.kernelCode = "cliff-encountered"`) now reports
+  `category: "unsupported"` instead of `"internal"` in the structured
+  envelopes: the `executeBatchV2` blend ops and the `*Detailed` blend
+  methods and their batch twins. `code`, `details.kernelCode`,
+  `details.refusalKind` and the message are unchanged. **Contract change:**
+  a caller that matched `category === "internal"` for this refusal no
+  longer does; match `details.kernelCode` instead. Legacy direct methods,
+  which throw a plain message, are unaffected.
 * `chamferV2Detailed` and `chamferDistanceAngleDetailed` (direct, and the
   `executeBatch` / `executeBatchV2` ops of the same names) report the
   requested edges they left out because they have no dihedral to bevel (a

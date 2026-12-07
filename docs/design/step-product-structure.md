@@ -52,12 +52,37 @@ or historical order, exactly one). The local transform is
 `parent_frame * inverse(child_frame)`, composed parent before child. Units are
 the file's one resolved length factor, applied to geometry and placements once.
 
+`MAPPED_ITEM(name, REPRESENTATION_MAP(origin, mapped), target)` is read by the
+representation that lists it ([#2141](https://github.com/esaueng/remus/issues/2141)):
+
+- In a presentation (a `DRAUGHTING_MODEL`; Shapr3D/HOOPS Exchange writes one
+  per product, mapping that product's shape) or in no representation, it
+  places nothing. The relationship a `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION`
+  names is an occurrence's, never an untransformed link between frames.
+- In a representation of a product's shape, it places `mapped` by
+  `target * inverse(origin)`. When `mapped` belongs to another product's
+  shape, it is the placement of one occurrence of that product in the listing
+  product (the mapped-item assembly method): the parent's occurrences of that
+  child with no transformed relationship (none, or an untransformed
+  `SHAPE_REPRESENTATION_RELATIONSHIP` that joins the two shapes) are paired
+  with its mapped items in entity order. Such occurrences are
+  interchangeable, so the order only decides which node each placement
+  names. Counts that differ (a component both mapped and placed by a
+  transformation, for example) are refused.
+- When no product owns `mapped`, it is body geometry of the listing product:
+  its solids, and those of nested mapped items composed outside in, are
+  placed in that product's frame. A product mapped from inside such geometry
+  has no occurrence and is refused (`UnsupportedEntity("MAPPED_ITEM")`).
+  Nesting is limited to depth 256 and every visited map is charged to the
+  expansion budget.
+
 Refusals are typed and atomic (the caller's topology is restored): an
 occurrence that places geometry without a placement, a relationship that does
 not join its child and parent shapes, placement items owned ambiguously or not
-at all, a cyclic or unreachable occurrence graph, mapped-item assemblies
-(`UnsupportedEntity("MAPPED_ITEM")`), mixed units, depth beyond 256 and
-expanded occurrences or names beyond the import budgets.
+at all, a cyclic or unreachable occurrence graph, mapped items that do not
+pair one to one with untransformed occurrences, a mapped item that maps its
+own product's shape or a representation several products share, mixed units,
+depth beyond 256 and expanded occurrences or names beyond the import budgets.
 
 ## Presentation
 

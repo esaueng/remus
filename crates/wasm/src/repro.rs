@@ -120,12 +120,21 @@ pub enum ReproError {
     },
 }
 
+// Serde's default Option handling treats an explicit null like a missing
+// field. Here the field's presence is part of the expectation.
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
 /// One per-operation expectation. See the module docs for the JSON forms.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Expectation {
-    /// Exact expected success value.
-    #[serde(default)]
+    /// Exact expected success value, including JSON null.
+    #[serde(default, deserialize_with = "deserialize_present_value")]
     pub ok: Option<serde_json::Value>,
     /// Expected numeric success value, compared within `tol`.
     #[serde(default)]
@@ -331,6 +340,30 @@ mod tests {
     fn parses_and_replays_minimal_bundle() {
         let bundle = ReproBundle::from_json(&minimal(1, r#", "expect": [{"ok": 0}]"#)).unwrap();
         bundle.run().unwrap();
+    }
+
+    #[test]
+    fn replays_exact_null_and_distinguishes_omitted_ok() {
+        let bundle = ReproBundle::from_json(
+            r#"{"schema": 1, "name": "analytic surface", "operations": [
+                {"op": "makeBox", "args": {"width": 1, "height": 1, "depth": 1}},
+                {"op": "getNurbsSurfaceDataParity", "args": {"face": 0}}
+            ], "expect": [null, {"ok": null}]}"#,
+        )
+        .unwrap();
+        bundle.run().unwrap();
+        let missing = ReproBundle::from_json(&minimal(1, r#", "expect": [{}]"#)).unwrap_err();
+        assert!(matches!(
+            missing,
+            ReproError::InvalidExpectation { index: 0, .. }
+        ));
+        let ambiguous =
+            ReproBundle::from_json(&minimal(1, r#", "expect": [{"ok": null, "okNear": 0}]"#))
+                .unwrap_err();
+        assert!(matches!(
+            ambiguous,
+            ReproError::InvalidExpectation { index: 0, .. }
+        ));
     }
 
     #[test]

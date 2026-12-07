@@ -237,7 +237,8 @@ impl StructuredWasmError {
             None
         };
         let boundary_unproved = code == "unsupported-variable-boundary";
-        let unsupported = code == "unsupported-face-face-blend" || boundary_unproved;
+        let unsupported =
+            overflow.is_some() || code == "unsupported-face-face-blend" || boundary_unproved;
         let mut structured = if boundary_unproved {
             Self::operation_failed(error.to_string())
         } else {
