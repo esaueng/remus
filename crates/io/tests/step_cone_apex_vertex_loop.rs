@@ -441,10 +441,10 @@ fn assert_refused(step: &str, label: &str, detail: &str) {
 }
 
 /// What a closed cone adds to its solid is checked: a rim bound written the
-/// wrong way round (the rim then runs the same way in both its faces), and
-/// a shell of two copies of the cone face (one reversed) sharing the apex
-/// loop (two seams end at the apex), refuse typed instead of returning an
-/// invalid solid.
+/// wrong way round (the rim then runs the same way in both its faces), two
+/// copies of the cone face closed at one apex vertex, and a face of the
+/// file with a corner on the apex vertex (its edges end there beside the
+/// seam), refuse typed instead of returning an invalid solid.
 #[test]
 fn a_cone_closed_at_its_apex_lands_only_in_a_valid_solid() {
     let (step, map) = cone_with_apex_loop();
@@ -473,26 +473,89 @@ fn a_cone_closed_at_its_apex_lands_only_in_a_valid_solid() {
     assert_refused(
         &doubled,
         "two cone faces on one apex loop",
-        "its rim circle is used 2 times forward",
+        "closed at the same apex vertex",
     );
-    // The copy keeps the face's sense and reverses its rim bound instead:
-    // the rim is then used once each way, and the second seam at the apex
-    // refuses.
-    let reversed_bound = map[&rim_bound].replacen(".T.)", ".F.)", 1);
-    let copy = map[&face].replacen(&format!("#{rim_bound}"), "#9011", 1);
-    let doubled = replace_entity(
-        &append_entities(
-            &step,
-            &format!("#9010 = {copy};\n#9011 = {reversed_bound};\n"),
-        ),
+
+    // A triangle in the plane `x = 0` above the cone, one corner on the
+    // apex vertex #33 at (0, 0, 3): its two edges from that corner end at
+    // the apex beside the seam.
+    let (apex_point, apex_vertex) = (32, 33);
+    assert_eq!(refs(&map[&9001]), [apex_vertex]);
+    assert_eq!(refs(&map[&apex_vertex]), [apex_point]);
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let triangle = format!(
+        "#9100 = CARTESIAN_POINT('', (0., 1., 4.));
+#9101 = VERTEX_POINT('', #9100);
+#9102 = CARTESIAN_POINT('', (0., -1., 4.));
+#9103 = VERTEX_POINT('', #9102);
+#9110 = DIRECTION('', (0., {s:?}, {s:?}));
+#9111 = VECTOR('', #9110, 1.);
+#9112 = LINE('', #{apex_point}, #9111);
+#9113 = EDGE_CURVE('', #{apex_vertex}, #9101, #9112, .T.);
+#9120 = DIRECTION('', (0., -1., 0.));
+#9121 = VECTOR('', #9120, 1.);
+#9122 = LINE('', #9100, #9121);
+#9123 = EDGE_CURVE('', #9101, #9103, #9122, .T.);
+#9130 = DIRECTION('', (0., {s:?}, -{s:?}));
+#9131 = VECTOR('', #9130, 1.);
+#9132 = LINE('', #9102, #9131);
+#9133 = EDGE_CURVE('', #9103, #{apex_vertex}, #9132, .T.);
+#9140 = ORIENTED_EDGE('', *, *, #9113, .T.);
+#9141 = ORIENTED_EDGE('', *, *, #9123, .T.);
+#9142 = ORIENTED_EDGE('', *, *, #9133, .T.);
+#9143 = EDGE_LOOP('', (#9140, #9141, #9142));
+#9144 = FACE_OUTER_BOUND('', #9143, .T.);
+#9150 = CARTESIAN_POINT('', (0., 0., 0.));
+#9151 = DIRECTION('', (1., 0., 0.));
+#9152 = DIRECTION('', (0., 1., 0.));
+#9153 = AXIS2_PLACEMENT_3D('', #9150, #9151, #9152);
+#9154 = PLANE('', #9153);
+#9155 = ADVANCED_FACE('', (#9144), #9154, .T.);
+"
+    );
+    let touching = replace_entity(
+        &append_entities(&step, &triangle),
         shell,
-        &format!("CLOSED_SHELL('', (#{face}, #9010))"),
+        &shell_body.replacen("))", ", #9155))", 1),
     );
     assert_refused(
-        &doubled,
-        "two cone faces on one apex loop, the rim reversed",
+        &touching,
+        "a face with a corner on the apex",
         "another edge of the solid ends at its apex vertex",
     );
+}
+
+/// Two cone faces closed at their apexes may share one rim: a double cone,
+/// the solid cone's base disc replaced by a second cone face (apex at
+/// `(0, 0, -3)`) bounded by the disc's reversed rim and its own vertex
+/// loop, imports as one valid solid of volume `32 pi`.
+#[test]
+fn two_cones_closed_at_their_apexes_share_one_rim() {
+    let (step, map) = cone_with_apex_loop();
+    let (disc, disc_body) = find(&map, "ADVANCED_FACE('', (#46), #22");
+    assert_eq!(disc, 47, "{disc_body}");
+    let lower = "#9020 = CARTESIAN_POINT('', (0., 0., -3.));
+#9021 = DIRECTION('', (0., 0., 1.));
+#9022 = DIRECTION('', (0., 1., 0.));
+#9023 = AXIS2_PLACEMENT_3D('', #9020, #9021, #9022);
+#9024 = CONICAL_SURFACE('', #9023, 0.0E0, 9.27295218001612187E-1);
+#9025 = VERTEX_POINT('', #9020);
+#9026 = VERTEX_LOOP('', #9025);
+#9027 = FACE_BOUND('', #9026, .T.);
+";
+    let bicone = replace_entity(
+        &append_entities(&step, lower),
+        disc,
+        "ADVANCED_FACE('', (#46, #9027), #9024, .T.)",
+    );
+    let (topo, solid) = import_one(&bicone);
+    let cones = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cone(_)))
+        .count();
+    assert_eq!(cones, 2);
+    assert_sound(&topo, solid, PI * 32.0);
 }
 
 /// Each reading may be within the tolerance and their sum not: a rim

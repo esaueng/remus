@@ -4719,29 +4719,47 @@ impl<'a> StepBuilder<'a> {
         from: usize,
     ) -> Result<(), IoError> {
         let closures = &self.apex_closures[from..];
-        let mut rim_uses = vec![[0_usize; 2]; closures.len()];
-        let mut apex_edges = vec![0_usize; closures.len()];
+        // Keyed lookups keep the pass linear in the solid's coedges however
+        // many closures it holds. Two closures may share a rim (a double
+        // cone), never an apex vertex.
+        let mut rim_uses: HashMap<_, [usize; 2]> = closures
+            .iter()
+            .map(|closure| (closure.rim, [0, 0]))
+            .collect();
+        let mut apex_edges: HashMap<_, (remus_topology::edge::EdgeId, usize)> = HashMap::new();
+        for closure in closures {
+            if apex_edges.insert(closure.apex, (closure.seam, 0)).is_some() {
+                return Err(IoError::UnsupportedEntity {
+                    entity: format!(
+                        "VERTEX_LOOP #{} bounding ADVANCED_FACE #{}: another cone face of \
+                         MANIFOLD_SOLID_BREP #{brep_id} is closed at the same apex vertex",
+                        closure.loop_ref, closure.face_ref
+                    ),
+                });
+            }
+        }
         for face_id in remus_topology::explorer::solid_faces(self.topo, solid)? {
             let face = self.topo.face(face_id)?;
             for &loop_id in face.boundary_loops() {
                 for &coedge_id in self.topo.face_loop(loop_id)?.coedges() {
                     let coedge = self.topo.coedge(coedge_id)?;
+                    if let Some(uses) = rim_uses.get_mut(&coedge.edge()) {
+                        uses[usize::from(coedge.is_forward() == face.is_reversed())] += 1;
+                    }
                     let edge = self.topo.edge(coedge.edge())?;
-                    for (index, closure) in closures.iter().enumerate() {
-                        if coedge.edge() == closure.rim {
-                            rim_uses[index]
-                                [usize::from(coedge.is_forward() == face.is_reversed())] += 1;
-                        }
-                        if coedge.edge() != closure.seam
-                            && (edge.start() == closure.apex || edge.end() == closure.apex)
+                    for vertex in [edge.start(), edge.end()] {
+                        if let Some((seam, others)) = apex_edges.get_mut(&vertex)
+                            && coedge.edge() != *seam
                         {
-                            apex_edges[index] += 1;
+                            *others += 1;
                         }
                     }
                 }
             }
         }
-        for ((closure, uses), others) in closures.iter().zip(&rim_uses).zip(&apex_edges) {
+        for closure in closures {
+            let uses = rim_uses[&closure.rim];
+            let others = apex_edges[&closure.apex].1;
             let refuse = |detail: &str| IoError::UnsupportedEntity {
                 entity: format!(
                     "VERTEX_LOOP #{} bounding ADVANCED_FACE #{}: the cone face closed at its apex \
@@ -4749,14 +4767,14 @@ impl<'a> StepBuilder<'a> {
                     closure.loop_ref, closure.face_ref
                 ),
             };
-            if *uses != [1, 1] {
+            if uses != [1, 1] {
                 return Err(refuse(&format!(
                     "its rim circle is used {} times forward and {} times reversed in the solid, \
                      not once each way",
                     uses[0], uses[1]
                 )));
             }
-            if *others != 0 {
+            if others != 0 {
                 return Err(refuse("another edge of the solid ends at its apex vertex"));
             }
         }
