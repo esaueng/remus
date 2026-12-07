@@ -4004,3 +4004,109 @@ volume, the eight corners) at the origin, 1e3 and 1e6. A fresh 0..1000 generator
 run gives the same verdict and reason as main for all 6,000 cases (3,537
 passes, 581 gaps, 398 limits, wrong 0); the regenerated baseline is
 byte-identical to the committed one.
+
+## Witnesses through a tangent block side
+
+After #2128 the largest gap class was still `boss_radius` `unproven`
+"partial-wall sweep may contact a source edge", 81 cases in the committed
+baseline (on main at `edfecf13`). Each was replayed with the ladder's
+declines traced:
+
+| Where the boolean rung stopped | Cases | Seeds |
+| --- | ---: | --- |
+| witness strip or cutter refused: a boss tangent to a block side | 58 | 31, 78, 170, 441, 561, 594, 749, 778, 903, 992 |
+| a wall neighbour is a blend (#2074, [B319](../kernel-maturity/roadmap.md#b319)) | 18 | 45, 67, 266, 388, 415, 565, 691, 860 |
+| a surface point could not be measured (#2075, [B363](../kernel-maturity/roadmap.md#b363)) | 3 | 347 |
+| the built candidate's volume differs from the reading's | 1 | 449 (rung 5) |
+| a face the new wall reaches is not a block face | 1 | 665 (rung 0) |
+
+### Root cause and fix
+
+All 58 of the first bucket are bosses whose wall is tangent to a block side
+and which rise above the block. Unifying the fused source merges the
+partial wall below the block top and the full turn above it into one face
+whose boundary runs up the wall's sides, along the arcs where it meets the
+block top, round the top rim by a seam slit, and back down. Its tangent
+side pinches the block top to a point there. The witness's strip (the old
+boss cut away outside the prism behind the side planes) puts a cap on that
+pinched top, and the face splitter discards an incomplete loop. Splitting
+the wall back is not enough: the strip still fails on the non-unified
+body, because its cap meets the top at the tangency.
+
+The witness (`push_pull/wall_witness.rs`) now builds the same body another
+way when the engine refuses the strip and fuse, on a private copy of the
+source:
+
+- **The wall is split back** (`split_wall_at`) at the level where its
+  sides stop. Every boundary edge must be a line, or an arc across the axis,
+  that lies wholly above or wholly below the level. The boundary must
+  alternate between upper and lower runs, and each upper run must start and
+  end on the circle at that level. Gap arcs on that circle close the runs.
+  Together the arcs and gaps must make exactly one turn, and the split solid
+  must validate strictly. Where the seam runs through the partial wall
+  (seeds 561, 594, 749 and 778) there are two lower runs and two gaps.
+- **A wall that grows** contains the old boss, so the edit's reading
+  `(S \ X) ∪ N` is `S ∪ N`, and the fuse with the new cylinder is the
+  construction.
+- **A wall that shrinks** is first grown by 1 % of its radius, which moves
+  it off every plane it touched. That body is then stripped, with the plan's
+  own reach (2 %), and fused at the new radius. The grown wall's sides are
+  its crossings with the planes it touched, so the strip takes everything
+  the growth added outside them.
+
+Neither path changes what a rung accepts. The boolean rung still accepts
+the candidate only against the edit's own reading, point by point, and the
+rebuild rung only against the witness with `bodies_agree`.
+
+### Results
+
+Measured with the generator, seeds `0..1000`, 6,000 cases, release build,
+3 workers, against the committed baseline:
+
+| Verdict | Baseline | With the fix |
+| --- | ---: | ---: |
+| `pass` | 3,606 | 3,663 |
+| `gap` | 601 | 544 |
+| `wrong` | 0 | 0 |
+
+The gate passes. All 57 changed cases are `boss_radius` gaps that now pass;
+no case that passed before stops passing, and no other class changes. Every
+new pass matches its twin's census, validates and meshes watertight.
+
+| Class (`boss_radius`, `gap`, `unproven`) | Baseline | With the fix | Newly passing |
+| --- | ---: | ---: | --- |
+| partial-wall sweep may contact a source edge | 81 | 26 | seeds 78, 170 (rungs 0–3), 441, 561, 594, 749, 778, 903, 992 (all rungs), 31 (rungs 3–5) |
+| partial-wall vertex does not slide along an outward edge | 6 | 4 | seed 170 (rungs 4–5) |
+
+The newly passing cases take 677 ms per edit (median, p90 851 ms), almost
+all of it the witness and the rung's check. The detour runs only after the
+strip has been refused, so a case that built before is not slowed. Of the
+cases still refused, only seed 31's three (below) reach the detour, which
+adds about 200 ms to their refusal.
+
+### Tests
+
+- `crates/operations/tests/regress_boss_tangent_witness_booleans.rs`:
+  - Seed 31 at r9.5 and r10.75, seed 441 at r11.25, and seed 561 (whose seam
+    runs through the partial wall) at r7.75 and r11 build through
+    `resize_cylindrical_face`. Each is checked against closed-form volumes,
+    the face census and volume of the part built fresh at the new radius
+    (to `1e-9`), strict validation, a watertight mesh and material probes.
+  - Seed 31 at r5.5 still refuses as `unproven`, with the source unchanged.
+- `crates/operations/tests/regress_boss_resize_wall_contact.rs`: the pinned
+  refusal with the arena's image unchanged moves from seed 561 rung 2
+  (which now builds) to seed 31 rung 1.
+
+### Follow-ups
+
+The 26 cases that remain:
+
+- **Blend neighbours (18, #2074, B319).** A seam chamfer or a chamfer run
+  into the wall. The rung declines until blend-aware witnesses exist.
+- **Seed 31's shrinks (3, rungs 0–2).** The boss is tangent to `x_min` and
+  stands near the block's corner. The 1 % growth fuse crosses near that
+  corner, and the engine refuses it. Growth factors of 0.5 % and 1.5 % fail
+  the same way.
+- **Unmeasurable points (3, seed 347, #2075, B363).**
+- **Seed 449 rung 5 (1).** The candidate's volume differs from the reading.
+- **Seed 665 rung 0 (1).** A face the new wall reaches is not a block face.
