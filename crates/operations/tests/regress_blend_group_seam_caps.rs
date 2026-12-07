@@ -15,6 +15,10 @@
 //!   (esaueng/remus#2132); the band route now does the same. Where a second
 //!   seam round's cap continues the same block face, that cap is told apart
 //!   from the face the caps continue and left as it stands.
+//!   A boss wall strip left outside the block between two seam rounds is
+//!   tangent to both along a ruling, as a band is to its supports, and was
+//!   read as a third band with no support of its own; it is now their
+//!   support (the rounds' carriers never meet, so it rounded no edge).
 //! - **Face moves through boss seam rounds.** The same caps stopped the
 //!   move through the group; the move route now retries the same way.
 //! - **Face moves beside a round that the boss does not touch.** A block
@@ -192,6 +196,19 @@ const PAST_THE_BOSS: Part = Part {
     radius: 4.75,
     height: 11.5,
     rounds: &[(Target::Seams, 1.0)],
+};
+
+/// Seed 318 after its side move, shrunk: an r9.25 boss level with the block
+/// standing through its `x_min` and `y_min` sides, all four seams rounded
+/// R1.5. Outside each side the boss wall is a strip under a half turn
+/// between two rounds.
+const THROUGH_TWO_SIDES: Part = Part {
+    min: [0.0, 0.0],
+    size: [40.0, 36.0, 12.0],
+    centre: [9.0, 5.25],
+    radius: 9.25,
+    height: 12.0,
+    rounds: &[(Target::Seams, 1.5)],
 };
 
 fn sharp(topo: &mut Topology, part: Part) -> SolidId {
@@ -426,6 +443,63 @@ fn seam_rounds_ending_in_shared_caps_resize_through_their_group() {
     for to in [1.0, 1.875, 3.0] {
         assert_band_resize_matches_twin(TALL_CORNER, 2.0, to);
     }
+}
+
+/// A boss wall strip between two seam rounds is their support, not a third
+/// round: the group route refused every round beside one ("no band ends at
+/// the corner, so its sharp vertex is unknown"), and with it the edit.
+#[test]
+fn seam_rounds_either_side_of_a_wall_strip_resize_through_their_group() {
+    let part = THROUGH_TWO_SIDES;
+    for to in [0.75, 2.0] {
+        assert_band_resize_matches_twin(part, 1.5, to);
+        // The twin is the same fillet engine; the closed form is not.
+        let mut topo = Topology::new();
+        let body = build(&mut topo, part);
+        let result = resize_every_band(&mut topo, body, part, 1.5, to);
+        let (volume, expected) = (
+            solid_volume(&topo, result, 1e-3).unwrap(),
+            through_two_sides_volume(part, to),
+        );
+        assert!(
+            (volume - expected).abs() <= 1e-9 * expected,
+            "r1.5 -> r{to}: volume {volume} against the closed form {expected}"
+        );
+    }
+}
+
+/// The volume of [`THROUGH_TWO_SIDES`] with its seams rounded at `round`,
+/// in closed form: the block, the two segments of the boss outside its
+/// `x_min` and `y_min` sides (which do not overlap: the block's corner is
+/// outside the boss), and the four seam rounds' fills.
+fn through_two_sides_volume(part: Part, round: f64) -> f64 {
+    let radius = part.radius;
+    // A side at distance `c` from the boss axis cuts the segment
+    // `R² acos(c / R) − c √(R² − c²)` off the boss. Each of its two seams is
+    // filled between the side, the wall and the round: with the axis at
+    // `(0, c)` and the side on `y = 0`, the round's axis is at
+    // `(√((R + r)² − (c + r)²), −r)`, and the fill is the quadrilateral
+    // axis, seam, round's foot on the side, round's axis, less the wall's
+    // sector and the round's sector inside it.
+    let side = |c: f64| {
+        let seam = radius.mul_add(radius, -c * c).sqrt();
+        let segment = (radius * radius).mul_add((c / radius).acos(), -c * seam);
+        let foot = ((radius + round).powi(2) - (c + round).powi(2)).sqrt();
+        // Shoelace over (0, c), (seam, 0), (foot, 0), (foot, −round).
+        let quad = 0.5 * c.mul_add(foot - seam, -foot * round).abs();
+        let to_seam = (seam, -c);
+        let to_round = (foot, -round - c);
+        let wall_turn = (to_seam.0 * to_round.1 - to_seam.1 * to_round.0)
+            .abs()
+            .atan2(to_seam.0 * to_round.0 + to_seam.1 * to_round.1);
+        // Between the round's radius to its foot, `(0, round)`, and its
+        // radius toward the boss axis, `(−foot, c + round)`.
+        let round_turn = foot.atan2(c + round);
+        let fill = quad - 0.5 * radius * radius * wall_turn - 0.5 * round * round * round_turn;
+        2.0f64.mul_add(fill, segment)
+    };
+    let [x_side, y_side] = [part.centre[0] - part.min[0], part.centre[1] - part.min[1]];
+    part.size[2] * (part.size[0] * part.size[1] + side(x_side) + side(y_side))
 }
 
 #[test]

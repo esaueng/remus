@@ -34,7 +34,17 @@
 //! one operand that meet only at the tangent point, through the cutter's
 //! coplanar face that overlaps both, and drops the cusp as a copy of the
 //! top, so the shell comes out open. Nothing proves two faces apart where
-//! they touch, so seeds 31 and 441 still refuse.
+//! they touch, so the strips of seeds 31 and 441 still refuse.
+//!
+//! Their resizes build all the same: when the strip refuses, the witness is
+//! built again on a copy whose unified boss wall is split back at the
+//! block's top, by the fuse with the new cylinder for a wall that grows and,
+//! for one that shrinks, by the strip and fuse after first growing the wall
+//! 1 % off the side it was tangent to, so the strip's cap meets no pinch
+//! (`wall_witness.rs`, `detour`). The boolean rung still accepts the result
+//! only against the edit's reading. Seed 561's wall, whose seam runs through
+//! its partial turn, splits at two gaps; seed 31's shrinks, whose 1 % growth
+//! crosses the block's side next to its corner, still refuse.
 //!
 //! Every outcome is pinned: each scale of each strip and each resize
 //! either refuses with its typed error, leaving the source byte for byte
@@ -117,6 +127,16 @@ const SEED_441: Part = Part {
     centre: [20.25, 87.25],
     radius: 18.75,
     height: 43.5,
+};
+
+/// Seed 561: an r9.25 boss over the block's `x_max` side and tangent to its
+/// `y_min` side, its seam (`+x`) on the partial turn outside the block.
+const SEED_561: Part = Part {
+    min: [38.5, 36.5],
+    size: [38.0, 47.0, 16.0],
+    centre: [72.5, 45.75],
+    radius: 9.25,
+    height: 23.0,
 };
 
 /// Seed 514: an r9.25 boss centred on the block's `y_min` side and tangent
@@ -1264,6 +1284,36 @@ fn resize_case(
         ..part
     };
     assert_material(&topo, resized, grown, true, label);
+    assert_like_fresh(&topo, resized, grown, label);
+}
+
+/// `solid` has the face census (faces by surface type) and the volume, to
+/// 1e-9 of it, of `part` built fresh.
+fn assert_like_fresh(topo: &Topology, solid: SolidId, part: Part, label: &str) {
+    let mut fresh_topo = Topology::new();
+    let fresh = build(&mut fresh_topo, part);
+    let census = |topo: &Topology, solid: SolidId| {
+        let mut types = std::collections::BTreeMap::<&'static str, usize>::new();
+        for face in explorer::solid_faces(topo, solid).unwrap() {
+            *types
+                .entry(topo.face(face).unwrap().surface().type_tag())
+                .or_default() += 1;
+        }
+        types
+    };
+    assert_eq!(
+        census(topo, solid),
+        census(&fresh_topo, fresh),
+        "{label}: face census against the part built fresh"
+    );
+    let volume = |topo: &Topology, solid: SolidId| {
+        remus_operations::measure::solid_volume(topo, solid, 1e-4).unwrap()
+    };
+    let (got, want) = (volume(topo, solid), volume(&fresh_topo, fresh));
+    assert!(
+        (got - want).abs() <= 1e-9 * want,
+        "{label}: volume {got}, the part built fresh {want}"
+    );
 }
 
 /// `part`'s boss resized to `new_radius` must refuse with an error `refusal`
@@ -1292,18 +1342,103 @@ fn sweep_may_contact(error: &OperationsError) -> bool {
     )
 }
 
-/// Seed 31, rung 3: the boss grown from r9 to r9.5, past the side it was
-/// tangent to, refuses: the witness strip refuses here.
+/// Seed 31, rungs 3 and 4: the boss grown from r9 to r9.5 and r10.75, past
+/// the side it was tangent to. The witness strip refuses; the witness is
+/// the source, its wall split at the block's top, fused with the new wall.
 #[test]
 fn seed_31_boss_grows_past_its_tangent_side() {
-    resize_refuses(SEED_31, 9.5, sweep_may_contact, "seed 31 rung 3");
+    for (r, label) in [(9.5, "seed 31 rung 3"), (10.75, "seed 31 rung 4")] {
+        resize_case(
+            SEED_31,
+            r,
+            // x ≥ 31 and y ≤ 70.5 about the centre (the second reflected).
+            disc_quadrant(r, 31.0 - 32.25, 61.5 - 70.5),
+            &[
+                ([32.25, 61.5 + r - 0.2, 14.0], Inside),
+                ([32.25, 61.5 + r + 0.2, 14.0], Outside),
+                ([32.25 - r + 0.2, 61.5, 14.0], Inside),
+                ([32.25, 61.5, 39.0], Inside),
+                ([32.25, 61.5 + r - 0.2, 41.0], Outside),
+                ([50.0, 50.0, 27.0], Inside),
+            ],
+            label,
+        );
+    }
+}
+
+/// Seed 31, rung 0: the boss shrunk from r9 to r5.5, off the side it was
+/// tangent to, still refuses. Growing the wall 1 % off that side first
+/// crosses the block's `y_max` side 0.02 from its corner on `x_min`, and the
+/// boolean engine refuses that fuse; the source is left untouched.
+#[test]
+fn seed_31_boss_shrinks_off_its_tangent_side_and_refuses() {
+    resize_refuses(SEED_31, 5.5, sweep_may_contact, "seed 31 rung 0");
 }
 
 /// Seed 441, rung 0: the boss shrunk from r18.75 to r11.25, off the side it
-/// was tangent to, refuses: the witness strip refuses here.
+/// was tangent to. The witness strip refuses; the witness grows the split
+/// wall 1 % past the tangent side, then strips and fuses that.
 #[test]
 fn seed_441_boss_shrinks_off_its_tangent_side() {
-    resize_refuses(SEED_441, 11.25, sweep_may_contact, "seed 441 rung 0");
+    let r = 11.25;
+    resize_case(
+        SEED_441,
+        r,
+        // x ≥ 11.5 about the centre; y ≤ 106 lies beyond the disc.
+        disc_quadrant(r, 11.5 - 20.25, -r - 1.0),
+        &[
+            ([20.25, 87.25 + r - 0.2, 14.0], Inside),
+            ([20.25, 87.25 + r + 0.2, 35.0], Outside),
+            ([20.25 - r + 0.2, 87.25, 14.0], Inside),
+            ([20.25 - r - 0.2, 87.25, 14.0], Outside),
+            // Where the old boss stood outside the block and above it.
+            ([20.25 - 15.0, 87.25, 14.0], Outside),
+            ([20.25, 87.25 + 15.0, 35.0], Outside),
+            ([20.25, 87.25 + 15.0, 14.0], Inside),
+        ],
+        "seed 441 rung 0",
+    );
+}
+
+/// Seed 561, rungs 1 and 4: the boss shrunk from r9.25 to r7.75, off the
+/// `y_min` side it was tangent to, and grown to r11, past it. The wall's
+/// seam runs through its partial turn outside the block, so splitting it at
+/// the block's top adds two arcs, one either side of the seam.
+#[test]
+fn seed_561_boss_shrinks_and_grows_through_its_tangent_side() {
+    let r = 7.75;
+    resize_case(
+        SEED_561,
+        r,
+        // x ≤ 76.5 about the centre (reflected); y ≥ 36.5 lies beyond the
+        // disc.
+        disc_quadrant(r, 72.5 - 76.5, -r - 1.0),
+        &[
+            ([72.5 + r - 0.2, 45.75, 20.0], Inside),
+            ([72.5 + r + 0.2, 45.75, 8.0], Outside),
+            ([72.5, 45.75 - r + 0.2, 20.0], Inside),
+            ([72.5, 45.75 - 9.0, 20.0], Outside),
+            ([72.5, 45.75 - 9.0, 8.0], Inside),
+            ([80.5, 45.75, 8.0], Outside),
+        ],
+        "seed 561 rung 1",
+    );
+    let r = 11.0;
+    resize_case(
+        SEED_561,
+        r,
+        // x ≤ 76.5 and y ≥ 36.5 about the centre (the first reflected).
+        disc_quadrant(r, 72.5 - 76.5, 36.5 - 45.75),
+        &[
+            ([72.5, 45.75 - r + 0.2, 8.0], Inside),
+            ([72.5, 45.75 - r - 0.2, 8.0], Outside),
+            ([72.5 + r - 0.2, 45.75, 8.0], Inside),
+            ([72.5 + r + 0.2, 45.75, 20.0], Outside),
+            ([72.5, 45.75, 22.0], Inside),
+            ([50.0, 70.0, 20.0], Outside),
+        ],
+        "seed 561 rung 4",
+    );
 }
 
 /// Seed 514, rungs 0 and 4: the boss shrinks to r5.5, off the corner it
