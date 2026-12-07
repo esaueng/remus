@@ -426,12 +426,12 @@ fn pocket_holding_the_pole_meshes_within_its_chord_slab() {
 const TILT: f64 = 0.08;
 
 /// The ball between `z = 3` and the plane `n . p = sqrt(35)`, `n` the axis
-/// tilted by [`TILT`] about `y`, at scale `s`, placed by `place`: one sphere
-/// band whose upper rim (radius 1, its centre 0.473 off the axis) winds the
-/// axis but passes within 0.527 of it. Built as the ball meet a slab above
+/// tilted by `tilt` about `y` ([`TILT`] in most tests), at scale `s`, placed by `place`: one sphere
+/// band whose upper rim (radius 1; at [`TILT`] its centre 0.473 off the axis)
+/// winds the axis but passes within 0.527 of it. Built as the ball meet a slab above
 /// `z = 3`, less the cap: cutting the part below `z = 3` away from the ball
 /// with a box refuses as exact-only unattainable (B369).
-fn build_tilted_band(s: f64, place: &Mat4) -> (Topology, SolidId) {
+fn build_tilted_band(tilt: f64, s: f64, place: &Mat4) -> (Topology, SolidId) {
     let mut topo = Topology::new();
     let sphere = make_sphere(&mut topo, R * s, 8).unwrap();
     let slab = make_box(&mut topo, 14.0 * s, 14.0 * s, 4.0 * s).unwrap();
@@ -446,7 +446,7 @@ fn build_tilted_band(s: f64, place: &Mat4) -> (Topology, SolidId) {
     transform_solid(
         &mut topo,
         cap,
-        &(Mat4::rotation_y(TILT) * Mat4::translation(-7.0 * s, -7.0 * s, 35.0_f64.sqrt() * s)),
+        &(Mat4::rotation_y(tilt) * Mat4::translation(-7.0 * s, -7.0 * s, 35.0_f64.sqrt() * s)),
     )
     .unwrap();
     let body = boolean(&mut topo, BooleanOp::Cut, body, cap).unwrap();
@@ -463,7 +463,14 @@ fn tilted_band_volume() -> f64 {
 
 /// The tilted band's B-rep: strictly valid, one sphere band and two planes,
 /// and the material of the band at lattice probes clear of its boundary.
-fn check_tilted_band_brep(s: f64, place: &Mat4, topo: &Topology, body: SolidId, what: &str) {
+fn check_tilted_band_brep(
+    tilt: f64,
+    s: f64,
+    place: &Mat4,
+    topo: &Topology,
+    body: SolidId,
+    what: &str,
+) {
     let report = validate_solid(topo, body).unwrap();
     assert!(
         report.is_valid(),
@@ -477,7 +484,7 @@ fn check_tilted_band_brep(s: f64, place: &Mat4, topo: &Topology, body: SolidId, 
         .count();
     assert_eq!((spheres, faces.len()), (1, 3), "{what}: census");
 
-    let normal = [TILT.sin(), 0.0, TILT.cos()];
+    let normal = [tilt.sin(), 0.0, tilt.cos()];
     let (offset, margin) = (35.0_f64.sqrt(), 0.1);
     let mut probes = 0;
     for i in 0..=8 {
@@ -524,8 +531,8 @@ fn tilted_collar_rim_near_the_axis_meshes_closed() {
     for s in SCALES {
         for (p, place) in placements(s).iter().enumerate() {
             let what = format!("tilted collar at scale {s:e}, placement {p}");
-            let (topo, body) = build_tilted_band(s, place);
-            check_tilted_band_brep(s, place, &topo, body, &what);
+            let (topo, body) = build_tilted_band(TILT, s, place);
+            check_tilted_band_brep(TILT, s, place, &topo, body, &what);
 
             let bbox = solid_bounding_box(&topo, body).unwrap();
             let diag = (bbox.max - bbox.min).length();
@@ -543,6 +550,44 @@ fn tilted_collar_rim_near_the_axis_meshes_closed() {
     }
 }
 
+/// A tilt that brings the band's rim about 4e-4 from the axis.
+const NEAR_AXIS_TILT: f64 = 0.167_398_079_219_668_5;
+
+/// The same collar far from the origin (re-check of #2228): tilted 0.1674,
+/// its rim winds the axis about 2.3e-4 clear of it at deflection 1e-4, and
+/// placed 1e5 out. A clearance read back from the latitude (`asin` near the
+/// pole, `sqrt(2 r e)` with `e` the rounding at the placement: 5.2e-4 here)
+/// declined it, and the meshers after the collar left 730 open half-edges;
+/// read from the sample's position, the clearance is about 1e-9, and the
+/// band meshes as before B366 at every placement. That mesh is closed and
+/// inscribed but encloses about half the band; coarser deflections leave it
+/// open (B371, the same before B366).
+#[test]
+fn tilted_collar_rim_near_the_axis_meshes_closed_far_out() {
+    let tilt = NEAR_AXIS_TILT;
+    let expected = tilted_band_volume();
+    for (p, place) in [
+        Mat4::identity(),
+        Mat4::translation(1.0e5, 0.0, 0.0),
+        Mat4::translation(-7.0e4, 3.0e4, 6.0e4) * Mat4::rotation_z(0.3) * Mat4::rotation_x(0.7),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let what = format!("collar tilted {tilt}, placement {p}");
+        let (topo, body) = build_tilted_band(tilt, 1.0, place);
+        check_tilted_band_brep(tilt, 1.0, place, &topo, body, &what);
+        let centre = place.mul_point(Point3::new(0.0, 0.0, 0.0));
+        for deflection in [3e-4, 1e-4] {
+            let enclosed = check_mesh(&topo, body, centre, deflection, None, &what);
+            assert!(
+                enclosed > 0.0 && enclosed <= expected * (1.0 + 1e-9),
+                "{what}: mesh at {deflection:e} encloses {enclosed:e}, closed form {expected:e}"
+            );
+        }
+    }
+}
+
 /// The tilted band's mesh against its chord slab. At unit scale it encloses
 /// 138.68 at deflection 1e-2 against the closed form's 141.24 (slab 1.97),
 /// and 140.96 at 1e-3 (slab 0.20): the collar's columns stand only at the
@@ -551,7 +596,7 @@ fn tilted_collar_rim_near_the_axis_meshes_closed() {
 #[test]
 #[ignore = "B367: collar columns under-sample longitude near the axis; ready repro"]
 fn tilted_collar_meshes_within_its_chord_slab() {
-    let (topo, body) = build_tilted_band(1.0, &Mat4::identity());
+    let (topo, body) = build_tilted_band(TILT, 1.0, &Mat4::identity());
     let expected = tilted_band_volume();
     for deflection in [1e-2, 1e-3] {
         check_mesh(
@@ -572,13 +617,33 @@ fn tilted_collar_meshes_within_its_chord_slab() {
 #[test]
 #[ignore = "B368: solid_volume short on a sphere band trimmed near its pole; ready repro"]
 fn tilted_collar_solid_volume_reads_the_closed_form() {
-    let (topo, body) = build_tilted_band(1.0, &Mat4::identity());
+    let (topo, body) = build_tilted_band(TILT, 1.0, &Mat4::identity());
     let expected = tilted_band_volume();
     for tolerance in [1e-2, 1e-4] {
         let volume = solid_volume(&topo, body, tolerance).unwrap();
         assert!(
             (volume - expected).abs() <= 1e-6 * expected,
             "solid_volume({tolerance:e}) {volume:e}, closed form {expected:e}"
+        );
+    }
+}
+
+/// The band tilted [`NEAR_AXIS_TILT`] meshes open at deflections 1e-2, 3e-3
+/// and 1e-3 (74, 134 and 232 open half-edges at unit scale), and at 3e-4 and
+/// 1e-4 closes but encloses 71.46 and 72.77 against the closed form's
+/// 141.24, wherever it is placed; the same before B366.
+#[test]
+#[ignore = "B371: sphere band with a rim near the axis meshes open or half empty; ready repro"]
+fn near_axis_collar_meshes_within_its_chord_slab() {
+    let (topo, body) = build_tilted_band(NEAR_AXIS_TILT, 1.0, &Mat4::identity());
+    for deflection in [1e-2, 3e-3, 1e-3, 3e-4, 1e-4] {
+        check_mesh(
+            &topo,
+            body,
+            Point3::new(0.0, 0.0, 0.0),
+            deflection,
+            Some(tilted_band_volume()),
+            "near-axis collar",
         );
     }
 }

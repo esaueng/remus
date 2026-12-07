@@ -1882,29 +1882,36 @@ pub(super) fn tessellate_latitude_band_shared(
     } else {
         return Ok(false);
     };
-    // Distance of a boundary sample from the carrier's axis, from its
-    // latitude alone: the variable ring must wind that axis (B366). The ring
-    // must clear the axis by more than the error of reading that distance
-    // back from a sample: the latitude is read as `asin` of a height near the
-    // pole, so a height off by `e` moves the distance by up to `sqrt(2 r e)`,
-    // `r` the circle the latitude runs on and `e` a generous count of
-    // roundings at the carrier's placement.
+    // A boundary sample's offset from the carrier's axis, in the plane normal
+    // to it: the variable ring must wind that axis (B366). The offset is read
+    // from the sample's position, not back from its latitude (`asin` of a
+    // height near the pole turns a rounding `e` of the height into an offset
+    // error of `sqrt(2 r e)`, 5e-4 for an r6 sphere 1e5 out), so the
+    // clearance only has to cover a few roundings of a coordinate at the
+    // carrier's placement.
     let roundings = |centre: Point3, extent: f64| {
         let magnitude = centre.x().abs().max(centre.y().abs()).max(centre.z().abs()) + extent;
-        1024.0 * f64::EPSILON * magnitude
+        64.0 * f64::EPSILON * magnitude
     };
-    let (axis_distance, clearance): (Box<dyn Fn(f64) -> f64>, f64) = match face_data.surface() {
+    let (axis_offset, clearance): (ProjectFn, f64) = match face_data.surface() {
         FaceSurface::Sphere(s) => {
-            let radius = s.radius();
-            let clearance = (2.0 * radius * roundings(s.center(), radius)).sqrt();
-            (Box::new(move |v: f64| radius * v.cos()), clearance)
+            let (centre, x_axis, y_axis) = (s.center(), s.x_axis(), s.y_axis());
+            (
+                Box::new(move |p: Point3| {
+                    let d = p - centre;
+                    (x_axis.dot(d), y_axis.dot(d))
+                }),
+                roundings(centre, s.radius()),
+            )
         }
         FaceSurface::Torus(t) => {
-            let (major, minor) = (t.major_radius(), t.minor_radius());
-            let clearance = (2.0 * minor * roundings(t.center(), major.abs() + minor)).sqrt();
+            let (centre, x_axis, y_axis) = (t.center(), t.x_axis(), t.y_axis());
             (
-                Box::new(move |v: f64| minor.mul_add(v.cos(), major)),
-                clearance,
+                Box::new(move |p: Point3| {
+                    let d = p - centre;
+                    (x_axis.dot(d), y_axis.dot(d))
+                }),
+                roundings(centre, t.major_radius().abs() + t.minor_radius()),
             )
         }
         FaceSurface::Plane { .. }
@@ -1916,7 +1923,7 @@ pub(super) fn tessellate_latitude_band_shared(
         topo,
         variable_wid,
         project.as_ref(),
-        axis_distance.as_ref(),
+        axis_offset.as_ref(),
         clearance,
         edge_global_indices,
         merged,
@@ -2187,14 +2194,15 @@ type VarRing = Vec<(f64, f64, u32)>;
 /// sections). Unlike [`collect_constant_v_ring`], the latitude may vary with
 /// longitude.
 ///
-/// `axis_distance` maps a sample's latitude `v` to its distance from the axis.
-/// The samples, in wire order, must wind the axis once with every step turning
-/// the same way, and every sample and chord between consecutive samples must
-/// stay more than `clearance` from the axis. The collar is built from these
-/// samples, so the chord polygon through them is the boundary that matters,
-/// and its winding number about the axis is exact when no chord meets it;
-/// `clearance` only covers the error of reading a sample's distance from the
-/// axis back from its latitude. It is not the deflection: a rim that passes
+/// `axis_offset` maps a sample's position to its offset from the axis in the
+/// plane normal to it. The samples, in wire order, must wind the axis once,
+/// every sample clear of it and every step turning the same way by less than
+/// a half turn, each beyond the rounding of reading the offsets (`clearance`
+/// a few roundings of a coordinate). The collar is built by sorting the
+/// samples by longitude, which keeps their wire order exactly when their
+/// longitudes advance monotonically once round; a chord between two samples
+/// may still pass near or across the axis at a coarse deflection, as it
+/// could before B366. The clearance is not the deflection: a rim that passes
 /// within the deflection of the axis but winds it still bounds a collar, and
 /// the meshers after this one cannot all carry its trim. A loop through the
 /// pole (a box wall through a sphere's axis, B366) has no defined longitude
@@ -2204,7 +2212,7 @@ fn collect_var_v_ring(
     topo: &Topology,
     wire_id: remus_topology::wire::WireId,
     project: &dyn Fn(Point3) -> (f64, f64),
-    axis_distance: &dyn Fn(f64) -> f64,
+    axis_offset: &dyn Fn(Point3) -> (f64, f64),
     clearance: f64,
     edge_global_indices: &DetHashMap<usize, Vec<u32>>,
     merged: &TriangleMesh,
@@ -2249,7 +2257,11 @@ fn collect_var_v_ring(
     // Sorting by longitude keeps the boundary only for a loop that winds the
     // axis once and monotonically; sorting a reversing seam, or a loop that
     // never winds the axis, would invent a different boundary.
-    if !var_ring_winds_axis_once(&ring, axis_distance, clearance) {
+    let offsets: Vec<(f64, f64)> = ring
+        .iter()
+        .map(|&(_, _, g)| axis_offset(merged.positions[g as usize]))
+        .collect();
+    if !ring_winds_axis_once(&offsets, clearance) {
         return Ok(None);
     }
     ring.compact_sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -2269,49 +2281,36 @@ fn collect_var_v_ring(
     Ok(Some(ring))
 }
 
-/// Whether a wire-ordered [`VarRing`] winds its carrier's axis exactly once,
-/// turning the same way at every step, with every sample and chord farther
-/// than `clearance` from the axis (see [`collect_var_v_ring`]).
-fn var_ring_winds_axis_once(
-    ring: &VarRing,
-    axis_distance: &dyn Fn(f64) -> f64,
-    clearance: f64,
-) -> bool {
-    if !clearance.is_finite() || clearance <= 0.0 {
+/// Whether a [`VarRing`]'s samples, given in wire order by their offsets from
+/// the carrier's axis, wind the axis exactly once: every sample farther than
+/// `clearance` from it, and every step between consecutive samples turning
+/// the same way, by more than the rounding of the two samples' longitudes
+/// and by less than a half turn by more than it (see [`collect_var_v_ring`]).
+/// A sample `d` from the axis reads its longitude within `clearance / d`.
+fn ring_winds_axis_once(planar: &[(f64, f64)], clearance: f64) -> bool {
+    if !clearance.is_finite() || clearance <= 0.0 || planar.len() < 3 {
         return false;
     }
-    // Each sample in the plane normal to the axis, centred on it.
-    let planar: Vec<(f64, f64)> = ring
-        .iter()
-        .map(|&(u, v, _)| {
-            let r = axis_distance(v);
-            let (sin_u, cos_u) = u.sin_cos();
-            (r * cos_u, r * sin_u)
-        })
-        .collect();
     let mut winding = 0.0_f64;
-    let mut travel = 0.0_f64;
+    let mut positive: Option<bool> = None;
     for (i, &(ax, ay)) in planar.iter().enumerate() {
         let (bx, by) = planar[(i + 1) % planar.len()];
-        let (dx, dy) = (bx - ax, by - ay);
-        let length_sq = dx.mul_add(dx, dy * dy);
-        // Closest point of the chord to the axis.
-        let t = if length_sq > 0.0 {
-            (-(ax.mul_add(dx, ay * dy)) / length_sq).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let distance = t.mul_add(dx, ax).hypot(t.mul_add(dy, ay));
-        if !distance.is_finite() || distance <= clearance {
+        let (da, db) = (ax.hypot(ay), bx.hypot(by));
+        if !(da > clearance && db > clearance) {
             return false;
         }
-        // The turn of this chord about the axis, in (-pi, pi): exact for a
-        // chord that does not meet the axis.
+        // The turn from one sample to the next about the axis, in (-pi, pi].
         let delta = ax.mul_add(by, -(ay * bx)).atan2(ax.mul_add(bx, ay * by));
+        let rounding = clearance / da + clearance / db + 8.0 * f64::EPSILON;
+        if !(delta.abs() > rounding && delta.abs() < std::f64::consts::PI - rounding) {
+            return false;
+        }
+        if *positive.get_or_insert(delta > 0.0) != (delta > 0.0) {
+            return false;
+        }
         winding += delta;
-        travel += delta.abs();
     }
-    (winding.abs() - TAU).abs() <= 1e-6 && travel - winding.abs() <= 1e-6
+    (winding.abs() - TAU).abs() <= 1e-6
 }
 
 /// Build an interior latitude row of `n` evenly-spaced new vertices at constant
