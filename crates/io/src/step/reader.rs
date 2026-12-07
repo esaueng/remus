@@ -2556,7 +2556,7 @@ fn canonical_tokens(text: &str) -> String {
             // the empty form keeps balanced.
             in_string = !in_string;
             visible.push(c);
-        } else if !in_string && !(c == ' ' || c.is_ascii_control()) {
+        } else if !(in_string || c == ' ' || c.is_ascii_control()) {
             visible.push(c.to_ascii_uppercase());
         }
     }
