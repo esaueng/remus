@@ -11788,8 +11788,9 @@ const MAX_RECTANGLE_DEGREE: usize = 16;
 /// only the spans it meets, the rows and columns between them kept. With
 /// positive weights the surface over the rectangle lies in their convex
 /// hull. `None` past the parameter domain, [`MAX_RECTANGLE_SPANS`] or
-/// [`MAX_RECTANGLE_DEGREE`], where a side or two knots lie closer than
-/// knot insertion tells apart without being equal, or when `reserve`
+/// [`MAX_RECTANGLE_DEGREE`], where two knots lie closer than knot
+/// insertion tells apart without being equal (a side that close to a knot
+/// is moved outward first, by [`clear_of_knots`]), or when `reserve`
 /// refuses the refinement's charge.
 fn rectangle_control_net(
     surface: &NurbsSurface,
