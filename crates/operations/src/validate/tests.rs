@@ -1534,6 +1534,28 @@ fn declared_cavity_faces_are_read_as_a_cavity_shell() {
     let wrong = validate_solid_with_cavity_faces(&topo, hollow, &outer_faces[..1]).unwrap();
     assert!(disconnected(&wrong), "{:?}", wrong.issues);
 
+    // A declared component still has to face inward: the same nested box
+    // left wound outward validates no better than it would as a cavity shell.
+    let outward_faces = remus_topology::explorer::solid_faces(&topo, inner).unwrap();
+    let mut both = outer_faces.clone();
+    both.extend(&outward_faces);
+    let both_shell = topo.add_shell(Shell::new(both).unwrap());
+    let solid_inside_solid = topo.add_solid(Solid::new(both_shell, Vec::new()));
+    let report =
+        validate_solid_with_cavity_faces(&topo, solid_inside_solid, &outward_faces).unwrap();
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|i| i.severity == Severity::Error && i.description.contains("wound outward")),
+        "{:?}",
+        report.issues
+    );
+    let as_cavity_shell = topo.add_shell(Shell::new(outward_faces.clone()).unwrap());
+    let outer_only = topo.add_shell(Shell::new(outer_faces.clone()).unwrap());
+    let stored = topo.add_solid(Solid::new(outer_only, vec![as_cavity_shell]));
+    assert!(!validate_solid(&topo, stored).unwrap().is_valid());
+
     // A declared component still has to be closed.
     let mut open = outer_faces.clone();
     open.extend(&inner_faces[1..]);

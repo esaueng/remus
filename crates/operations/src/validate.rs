@@ -643,6 +643,7 @@ fn shell_orientation_issues(
     topo: &Topology,
     solid: SolidId,
     check: OrientationCheck,
+    cavity_components: &[&[FaceId]],
     observe: &mut impl FnMut(ShellOrientationProbe),
 ) -> Result<Vec<ValidationIssue>, crate::OperationsError> {
     let OrientationCheck::Order(order) = check else {
@@ -697,6 +698,49 @@ fn shell_orientation_issues(
         }
     }
 
+    // Cavity components stored in the outer shell (see
+    // `validate_solid_with_cavity_faces`) are read as cavity shells are: each
+    // must face inward, and what remains of the outer shell outward. Summed
+    // into the outer shell, an outward-wound cavity only adds to a positive
+    // total, and the check above cannot see it.
+    if !cavity_components.is_empty() {
+        let mut cavity_faces = std::collections::HashSet::new();
+        for (index, component) in cavity_components.iter().enumerate() {
+            cavity_faces.extend(component.iter().map(|f| f.index()));
+            let Some(signed) = crate::measure::faces_signed_volume(topo, component, order) else {
+                continue;
+            };
+            if signed > floor {
+                issues.push(ValidationIssue {
+                    severity: Severity::Error,
+                    description: format!(
+                        "declared cavity component {index} is wound outward: it encloses a \
+                         signed volume of {signed}, so the void adds to the body instead of \
+                         removing from it"
+                    ),
+                });
+            }
+        }
+        let rest: Vec<FaceId> = topo
+            .shell(solid_data.outer_shell())?
+            .faces()
+            .iter()
+            .copied()
+            .filter(|f| !cavity_faces.contains(&f.index()))
+            .collect();
+        if let Some(signed) = crate::measure::faces_signed_volume(topo, &rest, order)
+            && signed < -floor
+        {
+            issues.push(ValidationIssue {
+                severity: Severity::Error,
+                description: format!(
+                    "the outer shell less its declared cavity is inside out: it encloses a \
+                     signed volume of {signed}, so every face points into the body"
+                ),
+            });
+        }
+    }
+
     Ok(issues)
 }
 
@@ -719,7 +763,7 @@ pub(crate) fn orientation_error_count(
     solid: SolidId,
 ) -> Result<usize, crate::OperationsError> {
     let check = ValidationOptions::default().orientation;
-    Ok(shell_orientation_issues(topo, solid, check, &mut |_| {})?.len())
+    Ok(shell_orientation_issues(topo, solid, check, &[], &mut |_| {})?.len())
 }
 
 /// Validate a solid, returning a report of all issues found.
@@ -1011,11 +1055,15 @@ pub fn validate_solid_with_options(
 /// of one shell, and the check that vetoes one outer component nested inside
 /// another (a boolean's tool fragment left floating in the stock) reports the
 /// correct hollow as a disconnected shell. Each face in `cavity_faces` is read
-/// as if it were stored in an inner shell: a component of such faces is
-/// exempt from that veto and from the internal-wall check, as a cavity shell's
-/// components are. Every other check runs unchanged on every face, the
-/// declared ones included: each component closed and Euler-consistent, shell
-/// orientation, loop containment and nesting parity, edge and wire checks.
+/// as if it were stored in an inner shell. A component made wholly of such
+/// faces is exempt from that veto and from the internal-wall check, as a
+/// cavity shell's components are, and its signed volume must be inward on its
+/// own, as a cavity shell's must (summed into the outer shell, an outward
+/// cavity would only add to a positive total); the rest of the outer shell
+/// must be outward. Declaring part of a component exempts nothing. Every
+/// other check runs unchanged on every face, the declared ones included:
+/// each component closed and Euler-consistent, loop containment and nesting
+/// parity, edge and wire checks.
 ///
 /// # Errors
 ///
@@ -1155,10 +1203,23 @@ fn validate_solid_observed(
         });
     }
 
+    // Components made wholly of declared cavity faces.
+    let cavity_components: Vec<&[FaceId]> = if cavity_faces.is_empty() {
+        Vec::new()
+    } else {
+        let declared: std::collections::HashSet<usize> =
+            cavity_faces.iter().map(|f| f.index()).collect();
+        components
+            .iter()
+            .filter(|c| c.iter().all(|f| declared.contains(&f.index())))
+            .map(Vec::as_slice)
+            .collect()
+    };
     issues.extend(shell_orientation_issues(
         topo,
         solid,
         options.orientation,
+        &cavity_components,
         observe,
     )?);
 

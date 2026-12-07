@@ -2913,11 +2913,21 @@ pub fn shell_signed_volume(
     shell: remus_topology::shell::ShellId,
     gauss_order: usize,
 ) -> Option<f64> {
-    let faces = topo.shell(shell).ok()?.faces().to_vec();
+    faces_signed_volume(topo, topo.shell(shell).ok()?.faces(), gauss_order)
+}
+
+/// [`shell_signed_volume`] over an explicit set of faces: one closed
+/// component of a shell that stores several (a `shell` hollow's cavity skin
+/// beside its outside skin), about the faces' own reference.
+pub(crate) fn faces_signed_volume(
+    topo: &Topology,
+    faces: &[remus_topology::face::FaceId],
+    gauss_order: usize,
+) -> Option<f64> {
     // B58 contract: about the shell's own reference, never the origin.
     let mut lo: Option<Point3> = None;
     let mut hi: Option<Point3> = None;
-    for &fid in &faces {
+    for &fid in faces {
         let face = topo.face(fid).ok()?;
         for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
             for oe in topo.wire(wid).ok()?.edges() {
@@ -2949,7 +2959,7 @@ pub fn shell_signed_volume(
         _ => Point3::new(0.0, 0.0, 0.0),
     };
     let mut total = 0.0;
-    for &fid in &faces {
+    for &fid in faces {
         // Orientation probes need fixed-order signs, not adaptive moment
         // convergence. Through the thread's face-integral cache when an
         // application enabled it: a face integrated before — about another
