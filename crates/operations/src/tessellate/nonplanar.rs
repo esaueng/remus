@@ -1883,15 +1883,29 @@ pub(super) fn tessellate_latitude_band_shared(
         return Ok(false);
     };
     // Distance of a boundary sample from the carrier's axis, from its
-    // latitude alone: the variable ring must wind that axis (B366).
-    let axis_distance: Box<dyn Fn(f64) -> f64> = match face_data.surface() {
+    // latitude alone: the variable ring must wind that axis (B366). The ring
+    // must clear the axis by more than the error of reading that distance
+    // back from a sample: the latitude is read as `asin` of a height near the
+    // pole, so a height off by `e` moves the distance by up to `sqrt(2 r e)`,
+    // `r` the circle the latitude runs on and `e` a generous count of
+    // roundings at the carrier's placement.
+    let roundings = |centre: Point3, extent: f64| {
+        let magnitude = centre.x().abs().max(centre.y().abs()).max(centre.z().abs()) + extent;
+        1024.0 * f64::EPSILON * magnitude
+    };
+    let (axis_distance, clearance): (Box<dyn Fn(f64) -> f64>, f64) = match face_data.surface() {
         FaceSurface::Sphere(s) => {
             let radius = s.radius();
-            Box::new(move |v: f64| radius * v.cos())
+            let clearance = (2.0 * radius * roundings(s.center(), radius)).sqrt();
+            (Box::new(move |v: f64| radius * v.cos()), clearance)
         }
         FaceSurface::Torus(t) => {
             let (major, minor) = (t.major_radius(), t.minor_radius());
-            Box::new(move |v: f64| minor.mul_add(v.cos(), major))
+            let clearance = (2.0 * minor * roundings(t.center(), major.abs() + minor)).sqrt();
+            (
+                Box::new(move |v: f64| minor.mul_add(v.cos(), major)),
+                clearance,
+            )
         }
         FaceSurface::Plane { .. }
         | FaceSurface::Nurbs(_)
@@ -1903,7 +1917,7 @@ pub(super) fn tessellate_latitude_band_shared(
         variable_wid,
         project.as_ref(),
         axis_distance.as_ref(),
-        deflection,
+        clearance,
         edge_global_indices,
         merged,
     )?
@@ -2176,19 +2190,22 @@ type VarRing = Vec<(f64, f64, u32)>;
 /// `axis_distance` maps a sample's latitude `v` to its distance from the axis.
 /// The samples, in wire order, must wind the axis once with every step turning
 /// the same way, and every sample and chord between consecutive samples must
-/// stay more than `deflection` from the axis. The samples bound the chord
-/// polygon the collar is built from, and its winding number about the axis is
-/// exact when no chord meets it. The sampled curve lies within `deflection`
-/// of its chords, so with that clearance it winds the axis as the polygon
-/// does. A loop through the pole (a box wall through a sphere's axis, B366)
-/// has no defined longitude there: it does not bound a collar, and a sort by
-/// longitude invents a boundary its neighbours do not share.
+/// stay more than `clearance` from the axis. The collar is built from these
+/// samples, so the chord polygon through them is the boundary that matters,
+/// and its winding number about the axis is exact when no chord meets it;
+/// `clearance` only covers the error of reading a sample's distance from the
+/// axis back from its latitude. It is not the deflection: a rim that passes
+/// within the deflection of the axis but winds it still bounds a collar, and
+/// the meshers after this one cannot all carry its trim. A loop through the
+/// pole (a box wall through a sphere's axis, B366) has no defined longitude
+/// there: it does not bound a collar, and a sort by longitude invents a
+/// boundary its neighbours do not share.
 fn collect_var_v_ring(
     topo: &Topology,
     wire_id: remus_topology::wire::WireId,
     project: &dyn Fn(Point3) -> (f64, f64),
     axis_distance: &dyn Fn(f64) -> f64,
-    deflection: f64,
+    clearance: f64,
     edge_global_indices: &DetHashMap<usize, Vec<u32>>,
     merged: &TriangleMesh,
 ) -> Result<Option<VarRing>, crate::OperationsError> {
@@ -2232,7 +2249,7 @@ fn collect_var_v_ring(
     // Sorting by longitude keeps the boundary only for a loop that winds the
     // axis once and monotonically; sorting a reversing seam, or a loop that
     // never winds the axis, would invent a different boundary.
-    if !var_ring_winds_axis_once(&ring, axis_distance, deflection) {
+    if !var_ring_winds_axis_once(&ring, axis_distance, clearance) {
         return Ok(None);
     }
     ring.compact_sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
