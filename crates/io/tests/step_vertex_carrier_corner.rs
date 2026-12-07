@@ -9,6 +9,8 @@
 //! circle and its seam line, and its context's uncertainty raised.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::fmt::Write;
+
 use remus_io::step::{self, StepImportDiagnostic, read_step_with_report};
 use remus_math::diagnostic::ToDiagnostic;
 use remus_operations::measure::solid_volume;
@@ -121,6 +123,60 @@ fn a_vertex_off_its_carriers_within_the_declared_uncertainty_moves_onto_their_co
     let structure = step::read_step_structure(&text, &mut topo).unwrap();
     assert_eq!(structure.solids.len(), 1);
     assert_exact_cylinder(&topo, structure.solids[0]);
+}
+
+/// `count` `EDGE_CURVE`s no face uses, from the moved vertex `#22` to the
+/// bottom vertex `#56`, each on its own line along y.
+fn with_unreferenced_edges(text: &str, count: u64) -> String {
+    let mut extra = String::from(
+        "#9000 = CARTESIAN_POINT('',(0.,0.,0.));\n\
+         #9001 = DIRECTION('',(0.,1.,0.));\n\
+         #9002 = VECTOR('',#9001,1.);\n",
+    );
+    for index in 0..count {
+        let line = 10_000 + 2 * index;
+        let edge = line + 1;
+        writeln!(
+            extra,
+            "#{line} = LINE('',#9000,#9002);\n#{edge} = EDGE_CURVE('',#22,#56,#{line},.T.);"
+        )
+        .unwrap();
+    }
+    let with = text.replacen("ENDSEC;\nEND-ISO", &format!("{extra}ENDSEC;\nEND-ISO"), 1);
+    assert_ne!(with, text);
+    with
+}
+
+/// Review of #2231: only the solid's own edges vote on its corners. An
+/// `EDGE_CURVE` no face uses that names the moved vertex (on a line the
+/// corner is nowhere near) neither blocks the placement nor costs work per
+/// edge at that vertex, however many there are.
+#[test]
+fn edges_outside_the_solid_do_not_vote_on_its_corners() {
+    for count in [1, 20_000] {
+        let text = with_unreferenced_edges(&displaced("5.E-03"), count);
+        let start = std::time::Instant::now();
+        let mut topo = Topology::new();
+        let result = read_step_with_report(&text, &mut topo).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(result.solids().len(), 1);
+        assert_exact_cylinder(&topo, result.solids()[0]);
+        let [
+            StepImportDiagnostic::VertexMovedToCarrierCorner {
+                vertex_point_entity: 22,
+                moved_mm,
+                ..
+            },
+        ] = result.diagnostics()
+        else {
+            panic!("{count}: {:?}", result.diagnostics());
+        };
+        assert!((moved_mm - MOVED).abs() < 1e-9, "{moved_mm}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "{count} unreferenced edges took {elapsed:?}"
+        );
+    }
 }
 
 #[test]
