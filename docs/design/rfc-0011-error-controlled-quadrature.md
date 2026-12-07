@@ -679,5 +679,6 @@ contract. It raised one blocking finding:
    the text.
 
 The §5 tables were re-measured on the revision-4 prototype, except the
-rows marked revision 2. The revision-5 change affects only non-finite
-bounds, which no holder or oracle face reaches.
+rows marked revision 2. The revision-5 prototype reads the holder with
+the same lines and the same shift from `main`; no holder face has a
+non-finite bound.
