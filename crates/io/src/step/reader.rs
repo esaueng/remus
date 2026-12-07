@@ -4249,15 +4249,37 @@ impl<'a> StepBuilder<'a> {
             }
             face_ids.extend(hemispheres);
         } else {
-            for face_ref in face_refs {
+            // Torus bands between two whole circles are built first, in
+            // entity order: a band aligns its circles by moving one circle's
+            // vertex, and a cylinder band's straight seam, which tolerates a
+            // small skew, would otherwise lock a shared torus rim before the
+            // torus, which does not, could align it. Building in this order
+            // makes the result independent of the order the shell lists its
+            // faces; the shell keeps that order.
+            let band = face_refs
+                .iter()
+                .map(|&face_ref| self.is_torus_band_candidate(face_ref))
+                .collect::<Vec<_>>();
+            let mut order = (0..face_refs.len()).collect::<Vec<_>>();
+            order.sort_unstable_by_key(|&index| {
+                (
+                    !band[index],
+                    if band[index] { face_refs[index] } else { 0 },
+                    index,
+                )
+            });
+            let mut built = vec![None; face_refs.len()];
+            for index in order {
+                let face_ref = face_refs[index];
                 let face_id = self.build_face(face_ref, flip)?;
                 if let Some(origins) = self.face_origins.as_mut() {
                     origins.entry(face_ref).or_default().push(face_id);
                     self.face_origin_log
                         .push(FaceOriginChange::Pushed(face_ref));
                 }
-                face_ids.push(face_id);
+                built[index] = Some(face_id);
             }
+            face_ids.extend(built.into_iter().flatten());
         }
 
         let shell = Shell::new(face_ids).map_err(|e| IoError::ParseError {
@@ -4265,6 +4287,58 @@ impl<'a> StepBuilder<'a> {
         })?;
         let shell_id = self.topo.add_shell(shell);
         Ok(shell_id)
+    }
+
+    /// Whether `face_ref` is an `ADVANCED_FACE` on a `TOROIDAL_SURFACE`
+    /// bounded by exactly two plain `FACE_BOUND`s, each an `EDGE_LOOP` of
+    /// one edge: the layout [`Self::resolve_periodic_winding_band`] may
+    /// close with a meridian or parallel seam. A structural read of a few
+    /// entities; anything unreadable is not a candidate.
+    fn is_torus_band_candidate(&self, face_ref: u64) -> bool {
+        let Some(face) = self.entities.get(&face_ref) else {
+            return false;
+        };
+        if face.kind != EntityKind::AdvancedFace {
+            return false;
+        }
+        let slots = split_attr_slots(face.attrs_str());
+        let (Some(AttrSlot::List(bounds)), Some(AttrSlot::Ref(surface_ref))) =
+            (slots.get(1), slots.get(2))
+        else {
+            return false;
+        };
+        if self
+            .entities
+            .get(surface_ref)
+            .is_none_or(|surface| surface.kind != EntityKind::ToroidalSurface)
+        {
+            return false;
+        }
+        let Ok(bound_refs) = exact_reference_list(bounds) else {
+            return false;
+        };
+        bound_refs.len() == 2
+            && bound_refs.iter().all(|bound_ref| {
+                let Some(bound) = self.entities.get(bound_ref) else {
+                    return false;
+                };
+                if bound.kind != EntityKind::FaceBound {
+                    return false;
+                }
+                let bound_slots = split_attr_slots(bound.attrs_str());
+                let Some(AttrSlot::Ref(loop_ref)) = bound_slots.get(1) else {
+                    return false;
+                };
+                let Some(edge_loop) = self.entities.get(loop_ref) else {
+                    return false;
+                };
+                if edge_loop.kind != EntityKind::EdgeLoop {
+                    return false;
+                }
+                let loop_slots = split_attr_slots(edge_loop.attrs_str());
+                matches!(loop_slots.get(1), Some(AttrSlot::List(edges))
+                    if exact_reference_list(edges).is_ok_and(|edges| edges.len() == 1))
+            })
     }
 
     /// Build a whole-sphere shell emitted as one `ADVANCED_FACE` on a
@@ -5986,48 +6060,32 @@ impl<'a> StepBuilder<'a> {
             )
             | (FaceSurface::Cylinder(_), PeriodicWindingAxis::V) => "generator",
         };
-        // How far the upper vertex lies from the lower one's generator,
-        // measured along the upper circle (its arc, not its chord, so
-        // vertices half a turn apart on a tiny circle are never close).
-        let skew = |lower_uv: (f64, f64), upper_uv: (f64, f64)| {
-            let wrapped = |delta: f64| {
-                ((delta + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
-                    - std::f64::consts::PI)
-                    .abs()
-            };
-            match (surface, winding_axis) {
+        // Whether the seam from the lower vertex meets the upper one. A
+        // straight cylinder seam joins its two vertices exactly: it is kept
+        // while it stays on the cylinder (its sagitta, `2 r sin²(Δ/4)` for
+        // vertices `Δ` apart round the axis, within the linear tolerance)
+        // and the arc between them is within the bound residual, as before.
+        // A torus seam is a circle through the lower vertex: it is kept
+        // while it passes the upper vertex within the linear tolerance,
+        // the gap the rim repair holds it to.
+        let linear = Tolerance::new().linear;
+        let seam_meets = |lower_uv: (f64, f64), upper_uv: (f64, f64), upper_point: Point3| {
+            Ok::<_, IoError>(match (surface, winding_axis) {
                 (FaceSurface::Cylinder(cylinder), PeriodicWindingAxis::U) => {
-                    wrapped(lower_uv.0 - upper_uv.0) * cylinder.radius()
+                    let angle = ((lower_uv.0 - upper_uv.0 + std::f64::consts::PI)
+                        .rem_euclid(std::f64::consts::TAU)
+                        - std::f64::consts::PI)
+                        .abs();
+                    let sagitta = 2.0 * cylinder.radius() * (angle / 4.0).sin().powi(2);
+                    sagitta <= linear && angle * cylinder.radius() <= residual
                 }
-                (FaceSurface::Torus(torus), PeriodicWindingAxis::U) => {
-                    wrapped(lower_uv.0 - upper_uv.0)
-                        * torus
-                            .minor_radius()
-                            .mul_add(upper_uv.1.cos(), torus.major_radius())
-                            .abs()
-                }
-                (FaceSurface::Torus(torus), PeriodicWindingAxis::V) => {
-                    wrapped(lower_uv.1 - upper_uv.1) * torus.minor_radius()
-                }
-                // Refused below: no exact seam.
-                _ => f64::INFINITY,
-            }
+                _ => (on_generator(lower_uv, upper_uv)? - upper_point).length() <= linear,
+            })
         };
-        // A straight cylinder seam joins its two vertices exactly, so it
-        // keeps a skew within the bound residual, as before. A torus seam
-        // is a circle through the lower vertex, which meets the upper one
-        // only within the linear tolerance.
-        let movable_skew = if matches!(surface, FaceSurface::Cylinder(_)) {
-            residual
-        } else {
-            Tolerance::new().linear
-        };
-        if skew(lower_uv, upper_uv) > movable_skew {
+        if !seam_meets(lower_uv, upper_uv, upper_point)? {
             // The file's circles start at different generators. A closed
             // circle that starts at a vertex nothing else holds may start
             // anywhere along itself: move one onto the other's generator.
-            // When neither can move, a skew within the bound residual is
-            // kept as before.
             let reseated = match self.reseat_closed_circle(
                 face_ref,
                 upper_oriented,
@@ -6055,7 +6113,7 @@ impl<'a> StepBuilder<'a> {
             };
             lower_uv = project(lower_point, "lower")?;
             upper_uv = project(upper_point, "upper")?;
-            if !reseated && skew(lower_uv, upper_uv) > residual {
+            if !(reseated && seam_meets(lower_uv, upper_uv, upper_point)?) {
                 return Err(reject(&format!(
                     "the two circle seam vertices do not share one {generator}"
                 )));

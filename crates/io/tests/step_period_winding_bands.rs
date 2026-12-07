@@ -488,21 +488,32 @@ fn circles_skewed_by_less_than_the_residual_are_moved_on_a_torus() {
 /// Length of each cylinder band above and below the stacked torus band.
 const STACK_LENGTH: f64 = 3.0;
 
+/// Face orders the stacked fixtures are listed in: every face first and
+/// last at least once, the torus before and after its neighbours.
+const STACK_ORDERS: [[usize; 6]; 6] = [
+    [0, 1, 2, 3, 4, 5],
+    [0, 2, 3, 4, 5, 1],
+    [1, 0, 2, 3, 4, 5],
+    [5, 4, 3, 2, 1, 0],
+    [2, 0, 4, 5, 3, 1],
+    [3, 4, 0, 5, 2, 1],
+];
+
 /// A ring whose outer wall is a cylinder band, the torus band across the
 /// tube's outer equator, and another cylinder band, stacked on the torus's
-/// two parallels; one cylinder bore and two annular caps. The torus
-/// circles start at `+x`; the free bottom circle at `bottom_start`. Faces
-/// are listed in `order`, indices into (lower cylinder, torus, upper
-/// cylinder, bore, bottom cap, top cap).
-fn stacked_ring(bottom_start: f64, order: [usize; 6]) -> (String, f64) {
+/// two parallels; one cylinder bore and two annular caps. `starts` are the
+/// free bottom, lower torus, upper torus and free top circles'. Faces are
+/// listed in `order`, indices into (lower cylinder, torus, upper cylinder,
+/// bore, bottom cap, top cap).
+fn stacked_ring(starts: [f64; 4], order: [usize; 6]) -> (String, f64) {
     let h = MINOR * HALF_SPAN.sin();
     let radius = MAJOR + MINOR * HALF_SPAN.cos();
     let (bottom, top) = (-h - STACK_LENGTH, h + STACK_LENGTH);
     let mut step = Step::default();
-    let free_bottom = step.circle(radius, bottom, bottom_start);
-    let lower_torus = step.circle(radius, -h, 0.0);
-    let upper_torus = step.circle(radius, h, 0.0);
-    let free_top = step.circle(radius, top, 0.0);
+    let free_bottom = step.circle(radius, bottom, starts[0]);
+    let lower_torus = step.circle(radius, -h, starts[1]);
+    let upper_torus = step.circle(radius, h, starts[2]);
+    let free_top = step.circle(radius, top, starts[3]);
     let bore_bottom = step.circle(RING_BORE, bottom, 0.0);
     let bore_top = step.circle(RING_BORE, top, 0.0);
     let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
@@ -525,40 +536,101 @@ fn stacked_ring(bottom_start: f64, order: [usize; 6]) -> (String, f64) {
     (step.file(&order.map(|index| faces[index])), volume)
 }
 
-/// A torus band between two cylinder bands that share its parallels, the
-/// free bottom circle 1e-6 rad round (1.1e-5 mm along it): the lower
-/// cylinder keeps its straight seam and never moves the torus's lower
-/// rim, so the torus's meridian seam meets both its vertices whichever
-/// face comes first. Nothing is moved.
+/// A torus band between two cylinder bands that share its parallels, in
+/// every listed face order. With the free bottom circle 1e-6 rad round
+/// (1.1e-5 mm along it), the lower cylinder keeps its straight seam and
+/// never moves the torus's rim: nothing is moved. With the torus's own
+/// lower rim 1e-6 rad round, the torus, built before the cylinders, moves
+/// one of its rims onto the other's meridian, and the cylinders keep their
+/// straight seams: one vertex is moved.
 #[test]
-fn a_cylinder_band_does_not_move_a_torus_rim_it_shares_within_the_residual() {
-    let orders = [
-        [0, 1, 2, 3, 4, 5],
-        [0, 2, 3, 4, 5, 1],
-        [1, 0, 2, 3, 4, 5],
-        [5, 4, 3, 2, 1, 0],
-        [2, 0, 4, 5, 3, 1],
-    ];
-    for order in orders {
-        let (step, volume) = stacked_ring(1e-6, order);
+fn a_torus_band_between_cylinder_bands_imports_in_any_face_order() {
+    for order in STACK_ORDERS {
+        let (step, volume) = stacked_ring([1e-6, 0.0, 0.0, 0.0], order);
         let diagnostics = assert_imports(&step, [2, 3, 1], volume);
         assert!(diagnostics.is_empty(), "{order:?}: {diagnostics:?}");
+
+        let (step, volume) = stacked_ring([0.0, 1e-6, 0.0, 0.0], order);
+        let moves = reseated(&assert_imports(&step, [2, 3, 1], volume));
+        assert_eq!(moves.len(), 1, "{order:?}: {moves:?}");
     }
 }
 
-/// A rod of radius 9.9e-5 mm whose wall circles start half a turn apart,
-/// both vertices held by another entity: the two vertices are 2r apart in
-/// a straight line, within the bound residual, but πr apart along the
-/// circle, past it. The band refuses, as before; a straight seam between
-/// them would run through the axis.
-#[test]
-fn circles_half_a_turn_apart_on_a_thin_rod_refuse() {
-    const RADIUS: f64 = 9.9e-5;
+/// `∫ (R - √(r² - z²))² dz` over `[-h, h]`, `h = r sin a`: the squared
+/// radius of a torus's inner side between two parallels `a` either side of
+/// its inner equator.
+fn inner_torus_integral(major: f64, minor: f64, a: f64) -> f64 {
+    let h = minor * a.sin();
+    let root = h * minor * a.cos() + minor * minor * a;
+    2.0 * h * major * major - 2.0 * major * root + 2.0 * h * minor * minor - 2.0 * h.powi(3) / 3.0
+}
+
+/// An hourglass: a torus of major radius 1 + 1.1e-7 mm and minor radius
+/// 1 mm whose inner side, split at its inner equator (a circle of radius
+/// 1.1e-7 mm), forms two bands between parallels 0.4 rad either side; a
+/// cylinder bore 1 mm long below the lower band; a radius-3 outer cylinder
+/// and two annular caps. The upper parallel starts at `+x`, the equator,
+/// lower parallel and bore at 0.92 rad: on the equator that is a 9.77e-8
+/// mm chord, within the linear tolerance, though 1.01e-7 mm along it.
+/// Faces are listed in `order`, indices into (bore, upper band, lower
+/// band, outer cylinder, top cap, bottom cap).
+fn hourglass(order: [usize; 6]) -> (String, f64) {
+    const MAJOR: f64 = 1.0 + 1.1e-7;
+    const MINOR: f64 = 1.0;
+    const SPAN: f64 = 0.4;
+    const OUTSIDE: f64 = 3.0;
+    let h = MINOR * SPAN.sin();
+    let rim = MAJOR - MINOR * SPAN.cos();
+    let bottom = -h - 1.0;
     let mut step = Step::default();
-    let lower = step.circle(RADIUS, 0.0, 0.0);
-    let upper = step.circle(RADIUS, 1.0, PI);
+    let top_rim = step.circle(rim, h, 0.0);
+    let equator = step.circle(MAJOR - MINOR, 0.0, 0.92);
+    let bottom_rim = step.circle(rim, -h, 0.92);
+    let bore_bottom = step.circle(rim, bottom, 0.92);
+    let outer_top = step.circle(OUTSIDE, h, 0.0);
+    let outer_bottom = step.circle(OUTSIDE, bottom, 0.0);
     let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
-    let wall = step.add(&format!("CYLINDRICAL_SURFACE('',#{axis},{RADIUS:?})"));
+    let torus = step.add(&format!("TOROIDAL_SURFACE('',#{axis},{MAJOR:?},{MINOR:?})"));
+    let axis = step.placement([0.0, 0.0, bottom], [0.0, 0.0, 1.0]);
+    let bore = step.add(&format!("CYLINDRICAL_SURFACE('',#{axis},{rim:?})"));
+    let axis = step.placement([0.0, 0.0, bottom], [0.0, 0.0, 1.0]);
+    let outside = step.add(&format!("CYLINDRICAL_SURFACE('',#{axis},{OUTSIDE:?})"));
+    let faces = [
+        step.wall(bore, false, bore_bottom, bottom_rim, false, false),
+        step.wall(torus, true, equator, top_rim, false, false),
+        step.wall(torus, true, bottom_rim, equator, false, false),
+        step.wall(outside, true, outer_bottom, outer_top, true, false),
+        step.cap(h, true, outer_top, top_rim),
+        step.cap(bottom, false, outer_bottom, bore_bottom),
+    ];
+    let volume = PI
+        * (2.0 * h * OUTSIDE * OUTSIDE - inner_torus_integral(MAJOR, MINOR, SPAN)
+            + OUTSIDE * OUTSIDE
+            - rim * rim);
+    (step.file(&order.map(|index| faces[index])), volume)
+}
+
+/// Two torus bands sharing a tiny inner equator whose circles start
+/// 9.77e-8 mm apart, within the linear tolerance their meridian seam is
+/// held to, below a cylinder bore: the shared equator is never moved, so
+/// the lower band meets the bore's rim, in every listed face order. Only
+/// the upper parallel, half a radian round, is moved.
+#[test]
+fn torus_bands_sharing_a_rim_within_the_tolerance_import_in_any_face_order() {
+    for order in STACK_ORDERS {
+        let (step, volume) = hourglass(order);
+        let moves = reseated(&assert_imports(&step, [2, 2, 2], volume));
+        assert!(moves.len() <= 1, "{order:?}: {moves:?}");
+    }
+}
+
+/// A rod of `radius` whose wall circles start half a turn apart.
+fn rod(radius: f64) -> (String, Circle, Circle) {
+    let mut step = Step::default();
+    let lower = step.circle(radius, 0.0, 0.0);
+    let upper = step.circle(radius, 1.0, PI);
+    let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let wall = step.add(&format!("CYLINDRICAL_SURFACE('',#{axis},{radius:?})"));
     let wall = step.wall(wall, true, lower, upper, true, false);
     let placement = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
     let plane = step.add(&format!("PLANE('',#{placement})"));
@@ -568,14 +640,50 @@ fn circles_half_a_turn_apart_on_a_thin_rod_refuse() {
     let plane = step.add(&format!("PLANE('',#{placement})"));
     let bound = step.bound("FACE_OUTER_BOUND", upper, true);
     let roof = step.face(&[bound], plane, true);
-    let rod = step.file(&[wall, floor, roof]);
-    let held = hold(&hold(&rod, lower.vertex, 9001), upper.vertex, 9101);
-    let error = refusal(&held);
-    assert!(
-        matches!(&error, IoError::ParseError { reason }
-            if reason.contains("do not share one cylinder generator")),
-        "{error:?}"
-    );
+    (step.file(&[wall, floor, roof]), lower, upper)
+}
+
+/// Thin rods whose wall circles start half a turn apart: the two vertices
+/// are 2r apart in a straight line and πr along the circle, both within
+/// the bound residual for r = 5e-5 mm, but a straight seam between them
+/// would run through the axis, r off the cylinder. With the vertices free,
+/// one is moved and the seam is a ruling of the cylinder; with both held,
+/// the band refuses, as at r = 9.9e-5 mm.
+#[test]
+fn circles_half_a_turn_apart_on_a_thin_rod_never_join_through_the_axis() {
+    const RADIUS: f64 = 5e-5;
+    let (free, _, _) = rod(RADIUS);
+    let mut topo = Topology::new();
+    let result = read_step_with_report(&free, &mut topo).unwrap();
+    let [solid] = result.solids() else {
+        panic!("one solid: {:?}", result.solids())
+    };
+    assert_eq!(reseated(result.diagnostics()).len(), 1);
+    let report = validate_solid(&topo, *solid).unwrap();
+    assert!(report.is_valid(), "{:?}", report.issues);
+    let mut seams = 0;
+    for edge in remus_topology::explorer::solid_edges(&topo, *solid).unwrap() {
+        let edge = topo.edge(edge).unwrap();
+        if matches!(edge.curve(), remus_topology::edge::EdgeCurve::Line) {
+            let [a, b] = [edge.start(), edge.end()].map(|v| topo.vertex(v).unwrap().point());
+            let middle = a + (b - a) * 0.5;
+            let off = (middle.x().hypot(middle.y()) - RADIUS).abs();
+            assert!(off <= 1e-12, "the seam's middle is {off} off the cylinder");
+            seams += 1;
+        }
+    }
+    assert_eq!(seams, 1);
+
+    for radius in [RADIUS, 9.9e-5] {
+        let (step, lower, upper) = rod(radius);
+        let held = hold(&hold(&step, lower.vertex, 9001), upper.vertex, 9101);
+        let error = refusal(&held);
+        assert!(
+            matches!(&error, IoError::ParseError { reason }
+                if reason.contains("do not share one cylinder generator")),
+            "{error:?}"
+        );
+    }
 }
 
 type Counts = (usize, usize, usize, usize, usize, usize);
