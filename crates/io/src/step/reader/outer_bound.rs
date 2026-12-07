@@ -16,8 +16,21 @@
 //!   their control hull).
 //! - [`loop_is_simple`]: the reader certifies loops apart from each other,
 //!   never a loop apart from itself. The bound taken as outer is certified
-//!   to be a simple closed curve. Only lines and circular arcs are read;
-//!   any other edge on that bound keeps the tags.
+//!   to be a simple closed curve up to its tolerance. Only lines and
+//!   circular arcs are read; any other edge on that bound keeps the tags.
+//!
+//! "Simple up to its tolerance": edges that share no vertex never come within
+//! their margins of each other, and edges that share a vertex meet only near
+//! it. Where two edges leave a vertex at an angle, near means within a few
+//! margins. Where they leave tangent (a slot's arcs, a line run into a
+//! round), no `f64` reading can place a second meeting that close: carriers
+//! tangent within their rounding `e` may cross again anywhere within
+//! `√(4 e / κ)` of the vertex (`κ` their relative curvature), microns for
+//! ordinary parts. Such a junction is accepted when the carriers are
+//! certified not to reach across each other by more than that rounding, so
+//! any second meeting it hides lies where the two curves are still within
+//! their margins of each other, which is a tangency, not a fold of the
+//! bound.
 
 use std::f64::consts::{FRAC_PI_4, TAU};
 
@@ -582,7 +595,9 @@ fn cusp_radius(a: &Edge2, b: &Edge2, margin: f64) -> Option<f64> {
 
 /// Whether the carriers of a line and an arc, or of two arcs of different
 /// circles, are certified not to cross: tangent up to rounding, or apart.
-/// They then meet at most at their tangency.
+/// They then meet at most at their tangency, up to rounding: a crossing the
+/// rounding hides stays where the carriers are within that rounding of each
+/// other (see the module notes on simplicity up to tolerance).
 fn carriers_do_not_cross(a: &Edge2, b: &Edge2) -> bool {
     carrier_depth(a, b).is_some_and(|(depth, error, _)| depth <= error)
 }
