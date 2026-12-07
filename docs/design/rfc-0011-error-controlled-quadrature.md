@@ -11,7 +11,8 @@ needs an error-controlled rule, not a partition change.
 
 Baseline: `main` at `7d6f7cf`. Measurements come from a prototype kept out of
 the tree (§7). Timings are native `profiling` medians on the deep dive's
-machine. Revision 2 answers a design review (§10).
+machine. Revision 2 answered a design review, revision 3 its re-check
+(§10).
 
 ## 1. Problem
 
@@ -141,18 +142,39 @@ value and its curved value. Cuts are sorted and classified (in or out,
 pocket parity, band strands) on the chord values exactly as on `main`.
 The accepted spans then end at the curved values.
 
-**Reorder fallback.** A monotone cubic still deviates from its chord, so
-another loop passing within that deviation can change the curved order.
-When any abscissa of a cell sees the curved cuts out of the chord order,
-the whole cell is read by `main`'s rule:
+**Clearance certificate.** A monotone cubic still deviates from its chord,
+so another loop passing within that deviation could change the curved
+order. Checking the order at the evaluated abscissas is not enough: two
+limits can swap and swap back between Kronrod nodes (re-check finding 2).
+So the order is proven per segment, once per face, before any row is
+read:
 
-- chord limits;
-- every polygon vertex inside the cell as a break;
-- the fixed Gauss order.
+- A curved segment of `u` length `h` stays within `d = |h| · M / 4` of its
+  chord, where `M` is the larger of its two end slopes' departures from
+  the secant `s`. The cubic's departure from the chord is
+  `h · (t(1 − t)² (m₀ − s) − t²(1 − t) (m₁ − s))`, and the two weights'
+  magnitudes sum to `t(1 − t) ≤ 1/4`.
+- A segment keeps its curved limit only if, over every `u` interval it
+  shares with another segment (of any loop, at every period shift), the
+  two chords keep one sign apart and their least gap exceeds both
+  deviation bounds plus a rounding margin of `64 ε` times the largest `|v|`.
+- Two segments sharing a vertex and overlapping in `u` (a `u` extremum)
+  compare their secant slopes against the sum of their slope departures
+  instead.
+- A segment that fails is read on its chord. Its end vertices then become
+  breaks, since `F` kinks there.
 
-That reading is exact for the polygon and needs no estimate. The review's
-strip, 1e-3 thick over a sampled curve, takes this path in 12 cells. No
-span is negative and no hole is erased.
+Curved order then equals chord order at every `u`, not just at the nodes.
+No cell needs a fallback for order, and the per-row reorder check of
+revision 2 goes. A segment whose deviation bound is zero (a straight run)
+is its chord already and joins its neighbours with their own vertex
+slopes, so it adds no breaks. The check is a sweep over segments sorted by
+`u` extent; it is `O(n log n + k)` for `k` overlapping pairs. The
+prototype checks all pairs.
+
+On the holder no segment fails. The review's strip, 1e-3 thick over a
+sampled curve, keeps its close segments on their chords; no span is
+negative and no hole is erased.
 
 Wrapping loops keep chord limits on their first and last segments, as the
 prototype does; the period shift there is not interpolated.
@@ -173,11 +195,16 @@ by the (2m+1)-point Kronrod rule that extends it.
   where `M` is the cell's Kronrod integral of the field's absolute value.
   A difference at the rounding level of the cell's own magnitude is not
   error.
-- **Budget.** For each moment, take `S` as the absolute magnitude summed
-  over the initial cells. A vector or tensor moment uses the largest of
-  its components' `S`, so the criterion is frame-independent. A component
-  that is zero in this frame (the holder's `ny` and `qyz` read about
-  1e-23) is not held to a zero budget.
+- **Budget.** The moments form six groups: area, volume, the first
+  moment, the second-moment tensor, the centroid flux and the vector area.
+  Each group's size is a rotation-invariant norm: the absolute value for
+  the scalars, the Euclidean norm for vectors, the Frobenius norm
+  `√(qxx² + qyy² + qzz² + 2(qxy² + qxz² + qyz²))` for the tensor. A
+  group's `S` is its norm summed over the rows and Kronrod weights of the
+  initial cells, and a cell's estimate is the norm of `G − K` less the
+  rounding floor. The criterion is then the same in every frame (re-check
+  finding 4), and a component that is zero in this frame (the holder's
+  `ny` and `qyz` read about 1e-23) is not held to a zero budget.
 - **Global refinement**, as QUADPACK's QAG does it. Refinement stops when,
   for every moment, the sum of `e` over all live cells is at most `τ · S`.
   Until then, the cell with the largest normalized estimate is bisected.
@@ -189,24 +216,36 @@ absolute error to the sum and are never split. A real jump halves its
 error with every split. A per-cell budget proportional to the cell's width
 fails both ways (§5.4).
 
-**Work.**
+**Work.** The rule refuses exactly the faces `main` refuses, and a
+fallback always fits.
 
-- The initial cells' lines are counted before any row is evaluated, as
-  `main`'s preflight counts them. Above `MAX_KNOT_ALIGNED_CELLS`'s line
-  budget, the face takes the same refusal and `knot_axis::retry` as on
-  `main`, at no evaluation cost. The review's 520 × 520-span face refuses
-  with 0 lines on both.
-- Refinement lines count against the same budget.
+- First, `main`'s own line count `L_main` for the face is taken, counted
+  without evaluation as `main`'s preflight counts. Above the line budget
+  `B` (`MAX_KNOT_ALIGNED_CELLS` × order), the face takes `main`'s refusal
+  and `knot_axis::retry`, at no evaluation cost. Where `main`'s static
+  bound already proves `L_main ≤ B`, the bound stands in for the count, as
+  it does on `main`. The review's 520 × 520-span face refuses with 0 lines
+  on both.
+- The Kronrod attempt may spend at most `B − L_main`. Its initial cells are
+  counted first; if they exceed that, the face is read by `main`'s rule
+  directly (re-check finding 1: a 450 × 450-span face at order 5 is 1.01 M
+  lines on `main`, under its 1.31 M budget, but 1.42 M with Kronrod rows).
+- Before each bisection, the two children's lines are counted. A split
+  that would pass `B − L_main` caps the attempt (re-check finding 3).
+  Spent plus fallback lines therefore never exceed `B`.
 - Caps: depth 30, and live cells at most 16·n₀ + 1024, where n₀ is the
   number of initial cells. The constant lets small faces with few initial
-  cells converge; the order-3 steep holes need up to 289 cells.
+  cells converge; the order-3 steep holes need up to 293 cells.
 
 **Cap fallback.** If refinement reaches either cap or the line budget, the
-face is read again by `main`'s rule: vertex breaks, chord limits and fixed
-order, under `main`'s own work policy. A reading is never accepted
-silently at a cap. The fallback is counted and disclosed, for example
-through the existing `ReadingCertificate`, and its rate over the fixture
-corpus is reported. No holder face reaches a cap.
+face is read again by `main`'s rule: `main`'s breaks, chord limits and
+fixed order. `main`'s breaks are computed on the chords exactly as on
+`main`, not taken from the curved reading: a knot crossing found on a
+cubic is not where the chord crosses (re-check finding 5). The fallback
+reads bit for bit as `main`. A reading is never accepted silently at a
+cap. The fallback is counted and disclosed, for example through the
+existing `ReadingCertificate`, and its rate over the fixture corpus is
+reported. No holder face reaches a cap.
 
 **Tolerance.** τ = 1e-8. On the holder, τ = 1e-9 reads every face, volume
 and mass identically (§5.1). The remaining shift from `main` is the
@@ -234,6 +273,14 @@ Two consequences:
 
 A carrier-conditioning check (the weight ratio within a span) would catch
 the witness's family. It is separate work: `main` has the same blind spot.
+
+The same holds for the limits. Curvature confined to segments much
+shorter than the node spacing, beside long straight ones, can sit between
+the nodes. The re-check's slit (§5.3) shows it: at τ = 1e-14 its order-5
+reading still differs from the curved reading by 5.4e-10. What can be
+missed is of the order of `Σ |h| · d` over such segments (3.3e-9 there),
+the same order as the polygon's own sampling error, and the result stays
+within τ of both the curved and the polygon reading at τ = 1e-8.
 
 ### 3.5 Kronrod tables
 
@@ -278,8 +325,8 @@ Gauss lines:
 |---|---:|---:|---:|---:|
 | `main` | 451 094 | 721 747 | 721 762 | 451 094 |
 | Breaks of §3.1 only, chord limits, no control | 63 756 | 102 005 | 102 024 | 63 756 |
-| Proposed, τ = 1e-8 | 98 437 | 348 727 | 140 964 | 98 661 |
-| Proposed, τ = 1e-9 | 144 852 | 619 638 | 156 100 | 144 670 |
+| Proposed, τ = 1e-8 | 98 437 | 347 667 | 140 964 | 98 661 |
+| Proposed, τ = 1e-9 (revision 2) | 144 852 | 619 638 | 156 100 | 144 670 |
 
 Notes:
 
@@ -287,14 +334,17 @@ Notes:
   move, and 5.1× on mass.
 - Volume is 2.1× fewer only. Its order-3 guard reading refines with a
   degree-2 pair; that is the stage-3 item.
-- No face reached a cap. No cell needed the reorder fallback.
-- Wall time followed lines for breaks alone in the first prototype, whose
-  breaks were within 1 % of these: 2.46× on validation, 2.34× on volume,
-  2.75× on mass and 2.22× on the move. Both builds carried the prototype's
-  switches, so `main` read slower than in the deep dive; only the ratios
-  are quoted.
-- The prototype's Kronrod path is unoptimized: fresh accumulators per row,
-  and environment switches read per call. Its wall times are not quoted.
+- No face reached a cap, and no segment failed the clearance certificate,
+  so revision 3 reads validation, mass and the move exactly as revision 2.
+  Volume moved by 0.3 % with the norm-based groups.
+- Wall time, prototype against `main` in the same build (both carry the
+  prototype's switches, so `main` reads slower than in the deep dive;
+  only the ratios are quoted): validation 311 → 188 ms (1.66×), mass
+  692 → 340 ms (2.03×).
+- That includes the `L_main` count on every face, 5 % of the proposed
+  time (178 and 324 ms without it), which the static bound removes on
+  most faces. The Kronrod path is otherwise unoptimized: fresh
+  accumulators per row, and environment switches read per call.
 
 Shift from `main`:
 
@@ -302,7 +352,7 @@ Shift from `main`:
 |---|---:|---:|---:|---:|---:|
 | Breaks only | 8.5e-10 | 2.1e-11 | 1.2e-12 | 6.3e-12 | 4.4e-13 |
 | Proposed, τ = 1e-8 | 3.8e-8 | 1.5e-7 | 1.5e-7 | 1.0e-7 | 5.4e-9 |
-| Proposed, τ = 1e-9 | 3.8e-8 | 1.5e-7 | 1.5e-7 | 1.0e-7 | 5.4e-9 |
+| Proposed, τ = 1e-9 (revision 2) | 3.8e-8 | 1.5e-7 | 1.5e-7 | 1.0e-7 | 5.4e-9 |
 
 `main`'s own spread between orders 5 and 16 is 2.9e-10 per face.
 
@@ -329,18 +379,18 @@ Relative area error (lines):
 
 | Case | Order | `main` | Breaks only | + monotone limits | Proposed, τ = 1e-8 |
 |---|---:|---:|---:|---:|---:|
-| w = 1, c = 0.5, r = 0.3 | 3 | 1.6e-4 (3 483) | | | 3.7e-6 (19 250) |
-| | 5 | 1.6e-4 (5 813) | 1.3e-4 (707) | 1.5e-5 (705) | 3.7e-6 (21 879) |
+| w = 1, c = 0.5, r = 0.3 | 3 | 1.6e-4 (3 483) | | | 3.7e-6 (18 575) |
+| | 5 | 1.6e-4 (5 813) | 1.3e-4 (707) | 1.5e-5 (705) | 3.7e-6 (21 731) |
 | | 8 | 1.6e-4 (9 300) | 1.5e-4 (1 130) | 2.0e-6 (1 130) | 3.6e-6 (22 101) |
-| w = 100, c = 0.12, r = 0.1 | 3 | 2.3e-3 (5 159) | | | 1.4e-6 (40 138) |
+| w = 100, c = 0.12, r = 0.1 | 3 | 2.3e-3 (5 159) | | | 1.4e-6 (40 838) |
 | | 5 | 1.1e-5 (8 597) | 6.1e-5 (864) | 7.9e-5 (864) | 1.4e-6 (23 564) |
-| | 8 | 3.0e-5 (13 752) | 1.5e-5 (1 384) | 1.8e-5 (1 384) | 1.4e-6 (19 677) |
-| w = 100, c = 0.2, r = 0.15 | 3 | 3.7e-2 (4 756) | | | 8.1e-7 (34 765) |
-| | 5 | 1.9e-3 (7 926) | 1.9e-3 (906) | 1.9e-3 (906) | 8.1e-7 (17 039) |
+| | 8 | 3.0e-5 (13 752) | 1.5e-5 (1 384) | 1.8e-5 (1 384) | 1.4e-6 (18 577) |
+| w = 100, c = 0.2, r = 0.15 | 3 | 3.7e-2 (4 756) | | | 8.1e-7 (36 105) |
+| | 5 | 1.9e-3 (7 926) | 1.9e-3 (906) | 1.9e-3 (906) | 8.1e-7 (17 431) |
 | | 8 | 3.5e-6 (12 680) | 3.1e-6 (1 452) | 2.2e-5 (1 452) | 8.1e-7 (15 628) |
-| w = 1000, c = 0.1, r = 0.08 | 3 | 3.4e-1 (5 248) | | | 1.7e-7 (45 082) |
-| | 5 | 9.9e-2 (8 746) | 9.9e-2 (792) | 9.9e-2 (863) | 1.7e-7 (19 357) |
-| | 8 | 1.1e-2 (13 996) | 1.1e-2 (1 270) | 1.1e-2 (1 382) | 1.7e-7 (15 338) |
+| w = 1000, c = 0.1, r = 0.08 | 3 | 3.4e-1 (5 248) | | | 1.7e-7 (45 712) |
+| | 5 | 9.9e-2 (8 746) | 9.9e-2 (792) | 9.9e-2 (863) | 1.7e-7 (17 746) |
+| | 8 | 1.1e-2 (13 996) | 1.1e-2 (1 270) | 1.1e-2 (1 382) | 1.7e-7 (13 556) |
 
 - The proposed rule reads every case, at every order, to 1.7e-7 to 3.7e-6.
   That floor is the monotone limits' interpolation error at 128 samples,
@@ -349,7 +399,7 @@ Relative area error (lines):
 - Breaks alone, or breaks with monotone limits, are no better than `main`
   in kind (within 2–7× of it either way). Neither is a safe change without
   control.
-- The proposed rule costs 1.1× to 8.6× `main`'s lines on these small
+- The proposed rule costs 1.0× to 8.7× `main`'s lines on these small
   adversarial faces (§6).
 
 #2191's counterexamples, `|area − closed form|`, proposed rule at τ = 1e-8
@@ -357,7 +407,7 @@ Relative area error (lines):
 
 | Case | Order | `main` | Proposed |
 |---|---:|---:|---:|
-| Rational 1 : 100, step above the knot | 3 | 1.1e-3 (291) | 3.3e-16 (20 105) |
+| Rational 1 : 100, step above the knot | 3 | 1.1e-3 (291) | 3.3e-16 (20 035) |
 | | 5 | 6.0e-6 (485) | 1.1e-16 (5 439) |
 | | 8 | 2.0e-9 (776) | 4.4e-16 (2 365) |
 | Folded density `√((u − ½)² + 1e-8)` | 3 | 4.0e-8 (378) | 8.0e-13 (2 870) |
@@ -377,11 +427,21 @@ review recomputed the antiderivative at 50 digits and it agrees within
 |---|---|---|
 | Weights 1 : 1e12 hide half of `x` in `u < 1e-12` (area 0.75) | 0.5 at every order | 0.5 at every order (§3.4) |
 | A straight-edged peak 1.5e-4 high, every turn below 0.15 rad (area 0.50000075) | exact to 1.2e-14 | exact to 6.7e-16 |
-| Sampled curve under a flat top, `v` knot at 0.501 | the polygon | the monotone curve through the samples; it never reaches the knot, and nothing is reordered |
-| Sampled curve 1e-3 below a straight top, within the interpolant's deviation | the polygon | 12 cells read as the polygon, the rest on the curve; 1.5e-5 from the polygon, no negative span |
+| Sampled curve under a flat top, `v` knot at 0.501 | the polygon | the polygon to 4e-16: the segments within their deviation of the top keep their chords, and nothing reaches the knot |
+| Sampled curve 1e-3 below a straight top, within the interpolant's deviation | the polygon | the polygon to 4e-16: the close segments keep their chords; no negative span |
 | 520 × 520 spans, a rectangle over the whole domain | refused, 0 lines | refused, 0 lines |
 
-All five are prototype tests and become regression tests in stage 2.
+The re-check's witnesses:
+
+| Witness | `main` | Proposed |
+|---|---|---|
+| 450 × 450 spans at order 5, under `main`'s budget only (finding 1) | admitted, 1 012 500 lines | admitted: Kronrod rows do not fit, read by `main`'s rule, 1 012 500 lines, bit for bit |
+| 396 × 396 spans at order 3, a steeper first column (finding 3) | 470 448 lines | read by `main`'s rule, 470 448 lines; refinement never starts past the budget |
+| A slit 3.1e-6 wide over a sampled curve with two dips, limits that would swap between nodes (finding 2) | 1 − 3.515625e-7, the polygon | the close segments stay on their chords; nothing is reordered; 0 to 1.8e-9 from the polygon at orders 3, 5, 8 (§3.4) |
+| The same slit with a `v` knot between the chord's and the cubic's crossing, forced to fall back (finding 5) | the polygon | bit for bit as `main` at orders 5 and 8 |
+| A degree-5 graph face, plain and turned 45° (finding 4) | 384 lines | 880 lines and 3 splits in both frames; area exact to 1e-16 |
+
+All ten are prototype tests and become regression tests in stage 2.
 
 ### 5.4 What did not work
 
@@ -396,12 +456,16 @@ All five are prototype tests and become regression tests in stage 2.
 | Corners by turn angle only (revision 1) | a 1.5e-4 peak read as 0 | Shallow straight-edged corners are dropped (review finding 2) |
 | Three-point slopes without limiting (revision 1) | limits cross other loops | Overshoot changes order and membership (review finding 3) |
 | Junctions by geometric vertex matching only | holder faces shifted 7.6e-6 | Domain corners not matched; the angle test is kept as a second line |
+| Order checked at the evaluated abscissas, reordered cells read as the polygon (revision 2) | a slit's limits swap between nodes unseen | Order must hold between nodes too (re-check finding 2); replaced by the clearance certificate |
+| A group's size as its largest component (revision 2) | different splits in a turned frame | Not rotation-invariant (re-check finding 4) |
+| Kronrod lines counted against the whole budget (revision 2) | faces `main` admits refused; refinement past the budget | The attempt must fit in what `main` leaves (re-check findings 1, 3) |
+| Zero-deviation segments read as chord-only | 1.68 M holder validation lines, 18 375 corners | Straight runs became breaks at every vertex; they are curved readings already |
 
 ## 6. Risks
 
 - **Cost on adversarial faces.** Steep carriers and near-singular densities
   refine. That is the point, but on a small face it costs more than `main`:
-  - the steep holes, 1.1–8.6×;
+  - the steep holes, 1.0–8.7×;
   - the folded face, 4.7–7.6×;
   - the rational counterexample, 3–69×.
 
@@ -448,11 +512,11 @@ None of it is production code.
    and an exactness test (degree 3m + 1, positive weights, the Gauss subset
    bit-equal to the existing Gauss tables).
 2. **The rule** in `integrate_knot_aligned`: §3.1–3.3 with sampler
-   provenance, the reorder fallback, the counting preflight, the caps and
+   provenance, the clearance certificate, the work policy, the caps and
    the cap fallback with its disclosure. Oracles:
    - the §5.2 steep holes against the true curve;
    - #2191's counterexamples;
-   - the §5.3 review witnesses;
+   - the §5.3 review and re-check witnesses;
    - exact-limit fixtures (iso-line trims) bit for bit or to rounding;
    - the existing closed-form suites;
    - holder lines and accuracy.
@@ -499,3 +563,23 @@ findings and one non-blocking were raised; all were accepted.
    `main`'s quadrature, not the closed form.
 
 Every number in §5 was re-measured on the revised prototype.
+
+Revision 2 was re-checked by `gpt-6.2-sol` at high effort, scoped to those
+fixes. Five blocking findings were raised; all were accepted, and each
+has a witness in §5.3.
+
+1. **The Kronrod preflight refused faces `main` admits.** The attempt now
+   runs inside what `main`'s own count leaves, and a face whose Kronrod
+   rows do not fit is read by `main`'s rule (§3.3).
+2. **A reorder between Kronrod nodes went unseen.** Order is now proven
+   per segment by the clearance certificate, between nodes as well (§3.2).
+3. **Refinement could spend past the budget before capping.** Children are
+   counted before each split, within the same allowance (§3.3).
+4. **The largest-component budget depended on the frame.** Groups are now
+   sized by rotation-invariant norms (§3.3).
+5. **The fallback inherited a knot crossing found on the cubic.** `main`'s
+   breaks are computed on the chords, so the fallback reads bit for bit as
+   `main` (§3.3).
+
+The §5 tables were re-measured on the revision-3 prototype, except the
+rows marked revision 2.
