@@ -16,9 +16,11 @@
 //! radius, and the round's radius. The round's measured place only says
 //! which side of the plane and of the wall it rolls on; a rebuilt round
 //! sits where the supports put it, not where the source's carrier was
-//! within tolerance. At the limit itself a round may still exist (a half
+//! within tolerance. The plane's distance from the wall's axis is taken
+//! over the stretch of axis the faces span, wherever the wall's carrier
+//! keeps its origin. At the limit itself a round may still exist (a half
 //! turn between a side and a wall `2r` apart), so the limit is stated only
-//! for a move past it by more than the linear tolerance.
+//! for a move past it by more than the kernel resolves.
 //!
 //! The limit is the round's, not the sharp edge's. Pulled into the body, a
 //! side leaves the wall's cylinder `2r` before the round does: in between,
@@ -34,7 +36,7 @@
 use remus_math::compact_sort::CompactSort;
 use remus_math::tolerance::Tolerance;
 use remus_topology::Topology;
-use remus_topology::explorer::face_edges;
+use remus_topology::explorer::{face_edges, face_vertices};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
@@ -109,7 +111,11 @@ fn outward_plane(
 /// plus or minus `r`. The ball has a position while `|t| <= D`, so the
 /// limits are `D - t` outward and `-D - t` inward, and a move passes one
 /// when it is beyond it by more than the linear tolerance: a move short of
-/// the reported limit, at it, or within tolerance of it states none.
+/// the reported limit, at it, or within tolerance of it states none. `t`
+/// is read at both ends of the stretch of the wall's axis the three faces
+/// span and the farther limit kept, so an axis that drifts from the plane
+/// within the angular tolerance, or a wall origin far along it, moves no
+/// limit nearer.
 ///
 /// A blend the reading does not describe states no limit: one that is not a
 /// cylinder along the wall, whose centre is not at its radius from the
@@ -143,6 +149,12 @@ pub(super) fn wall_contact_limit(
         {
             return Ok(None);
         }
+    }
+    // Distances along the normal are in its own length; a carrier whose
+    // normal is not a unit vector states nothing.
+    let unit = normal.length();
+    if !tolerance.approx_eq(unit, 1.0) {
+        return Ok(None);
     }
     let adjacency = solid_adjacency(topo, solid)?;
     let mut nearest: Option<WallContactLimit> = None;
@@ -202,29 +214,60 @@ pub(super) fn wall_contact_limit(
                     // Where the ball rolls is read from the band; how far
                     // from the axis that puts its centre is the supports'.
                     let measured = across.length();
-                    let reach = if tolerance.approx_eq(measured, radius + blend_radius) {
-                        radius + blend_radius
-                    } else if tolerance.approx_eq(measured, (radius - blend_radius).abs()) {
-                        (radius - blend_radius).abs()
-                    } else {
-                        continue;
+                    let outside = tolerance.approx_eq(measured, radius + blend_radius);
+                    let inside = tolerance.approx_eq(measured, (radius - blend_radius).abs());
+                    // A radius too small to tell the two apart states none.
+                    let reach = match (outside, inside) {
+                        (true, false) => radius + blend_radius,
+                        (false, true) => (radius - blend_radius).abs(),
+                        _ => continue,
                     };
                     if reach <= tolerance.linear {
                         continue;
                     }
-                    let plane_from_axis = offset
-                        - (normal.x() * wall_origin.x()
-                            + normal.y() * wall_origin.y()
-                            + normal.z() * wall_origin.z());
-                    let along = plane_from_axis + blend_radius.copysign(from_plane);
-                    if along.abs() >= reach {
+                    // The plane's coordinate from the axis is taken where
+                    // the faces are, not at the wall's stored origin: an
+                    // axis within the angular tolerance of the plane drifts
+                    // from it along its length, and the origin may sit
+                    // anywhere on it. Over the stretch of axis the three
+                    // faces span, the ball must have no position at either
+                    // end for the move to have none.
+                    let mut low = f64::INFINITY;
+                    let mut high = f64::NEG_INFINITY;
+                    for face in [band, wall, moved] {
+                        for vertex in face_vertices(topo, face)? {
+                            let station = (topo.vertex(vertex)?.point() - wall_origin).dot(axis);
+                            low = low.min(station);
+                            high = high.max(station);
+                        }
+                    }
+                    if !(low.is_finite() && high.is_finite()) {
                         continue;
                     }
-                    let outward = reach - along;
-                    let inward = -reach - along;
-                    let limit = if distance > outward + tolerance.linear {
+                    let plane_from_axis = |station: f64| {
+                        let foot = wall_origin + axis * station;
+                        (offset
+                            - (normal.x() * foot.x()
+                                + normal.y() * foot.y()
+                                + normal.z() * foot.z()))
+                            / unit
+                    };
+                    let side = blend_radius.copysign(from_plane);
+                    let (first, second) =
+                        (plane_from_axis(low) + side, plane_from_axis(high) + side);
+                    let (nearest_in, nearest_out) = (first.min(second), first.max(second));
+                    if nearest_in.abs() >= reach || nearest_out.abs() >= reach {
+                        continue;
+                    }
+                    let outward = reach - nearest_in;
+                    let inward = -reach - nearest_out;
+                    // Past the limit by more than the kernel resolves: the
+                    // linear tolerance, and what the angular tolerance lets
+                    // the carriers turn over that stretch.
+                    let margin = tolerance.linear + 2.0 * tolerance.angular * (high - low);
+                    let limit = if distance > outward + margin {
                         outward
-                    } else if distance < inward - tolerance.linear {
+                    } else if distance < inward - margin {
                         inward
                     } else {
                         continue;
@@ -464,6 +507,61 @@ mod tests {
             wall_contact_limit(&topo, solid, &[front], -10.999_999_97).unwrap(),
             None
         );
+    }
+
+    /// Review of #2249: the limit does not depend on where along its axis a
+    /// wall's carrier keeps its origin. With the axis turned 5e-13 towards
+    /// the front's normal (inside the angular tolerance), an origin a
+    /// million units down the axis is the same wall, and quotes the same
+    /// limit as one at the foot of the boss: a move just short of -11
+    /// states none for either.
+    #[test]
+    fn a_wall_origin_far_along_a_drifting_axis_moves_no_limit() {
+        let mut quoted = Vec::new();
+        for far in [false, true] {
+            let mut topo = Topology::new();
+            let solid = corner_boss(&mut topo);
+            let front = planar(&topo, solid, [0.0, -1.0, 0.0]);
+            let wall = wall_contact_limit(&topo, solid, &[front], -12.0)
+                .unwrap()
+                .expect("the front round")
+                .wall;
+            let tilt = 5e-13;
+            let origin = if far {
+                remus_math::vec::Point3::new(0.0, -1e6 * tilt, -1e6)
+            } else {
+                remus_math::vec::Point3::new(0.0, 0.0, 0.0)
+            };
+            let turned = remus_math::surfaces::CylindricalSurface::new(
+                origin,
+                remus_math::vec::Vec3::new(0.0, tilt, 1.0),
+                6.0,
+            )
+            .unwrap();
+            topo.face_mut(wall)
+                .unwrap()
+                .set_surface(FaceSurface::Cylinder(turned));
+
+            assert_eq!(
+                wall_contact_limit(&topo, solid, &[front], -10.999_999_8).unwrap(),
+                None,
+                "far origin: {far}"
+            );
+            let mut trial = topo.clone();
+            if let Err(error) =
+                crate::push_pull::move_faces(&mut trial, solid, &[front], -10.999_999_8)
+            {
+                assert_ne!(error.refusal_kind(), crate::RefusalKind::Limit, "{error}");
+            }
+            quoted.push(
+                wall_contact_limit(&topo, solid, &[front], -12.0)
+                    .unwrap()
+                    .expect("the round still runs out past -11")
+                    .limit,
+            );
+        }
+        assert!((quoted[0] - quoted[1]).abs() < 1e-9, "{quoted:?}");
+        assert!((quoted[0] + 11.0).abs() < 1e-9, "{quoted:?}");
     }
 
     /// Review of #2249: the wall limit stands in for one translation
