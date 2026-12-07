@@ -1,0 +1,4 @@
+---
+row: B304
+---
+Edge gaps (`nist_ftc_11_asme1_ap242-e2.stp`, `nist_stc_07_asme1_ap242-e3.stp`): a vertex point written off the corner where its edges' carriers meet (2.5e-3 and 8e-4 mm, in contexts declaring 5e-3 mm) is placed on that corner when every carrier passes within the edge recovery cap of it and the move lies within the declared uncertainty. Each move is disclosed as `VertexMovedToCarrierCorner`, and stored tolerances do not grow, so arena and STL export are unaffected (B302). A refused solid is rebuilt once with the placement, and the original refusal stands when nothing moves (`crates/io/tests/step_vertex_carrier_corner.rs`). STC 07 now imports as one valid solid of 1 726 245 mm³ with 14 vertices moved; FTC 07, an independent export of the same part, reads 1 726 248 mm³. FTC 11 now reaches its separate period-winding torus band refusal (`ADVANCED_FACE #1195`).

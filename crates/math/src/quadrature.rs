@@ -1,14 +1,19 @@
 //! Gauss-Legendre quadrature for numerical integration.
 //!
 //! Provides pre-computed quadrature points and weights for orders 1–20,
-//! plus tensor-product surface integration functions for area and volume
-//! computation via the divergence theorem.
+//! the Gauss–Kronrod extensions of those rules (an error estimate from the
+//! same evaluations), plus tensor-product surface integration functions for
+//! area and volume computation via the divergence theorem.
 //!
 //! Instead of tessellating a face and summing triangle contributions,
 //! we integrate the surface directly in parametric space using Gauss
 //! quadrature.
 
 use crate::vec::{Point3, Vec3};
+
+mod kronrod_table;
+
+use kronrod_table::KRONROD_TABLES;
 
 /// Maximum supported Gauss-Legendre order.
 pub const MAX_ORDER: usize = 20;
@@ -34,6 +39,43 @@ pub struct GaussPoint {
 pub fn gauss_legendre_points(order: usize) -> &'static [GaussPoint] {
     let n = order.clamp(1, MAX_ORDER);
     GAUSS_TABLES[n - 1]
+}
+
+/// A Gauss–Kronrod pair on [-1, 1]: the `m`-point Gauss-Legendre rule and
+/// its `(2m + 1)`-point Kronrod extension, which reuses every Gauss node.
+///
+/// One set of `2m + 1` evaluations gives both the Kronrod value and the
+/// Gauss value; their difference estimates the error of the cruder one. The
+/// estimate is not a bound. The mathematical rules are exact for polynomials
+/// of degree `3m + 1` and `2m - 1`; the tabulated `f64` rules are exact to
+/// rounding (the Gauss nodes keep the kernel's 15-digit literals, which
+/// costs up to about `5e-16` on the highest monomials).
+#[derive(Debug, Clone, Copy)]
+pub struct KronrodRule {
+    /// The `2m + 1` Kronrod nodes in increasing order, with Kronrod weights.
+    /// Every weight is positive.
+    pub kronrod: &'static [GaussPoint],
+    /// The `m`-point Gauss rule, the slice [`gauss_legendre_points`] returns.
+    /// Its nodes are the Kronrod nodes at odd indices, bit for bit:
+    /// `gauss[i].x == kronrod[2 * i + 1].x`.
+    pub gauss: &'static [GaussPoint],
+}
+
+/// Return the Gauss–Kronrod pair extending the Gauss-Legendre rule of the
+/// given order `m`.
+///
+/// Supported range: 1..=20. Orders outside this range are clamped, as in
+/// [`gauss_legendre_points`]. The tables are generated in exact and 90-digit
+/// arithmetic by `scripts/generate-kronrod-tables.py`; the Kronrod-only nodes
+/// and every Kronrod weight are the exact values rounded to the nearest
+/// `f64`, and the Gauss nodes are the kernel's Gauss tables unchanged.
+#[must_use]
+pub fn gauss_kronrod_points(order: usize) -> KronrodRule {
+    let m = order.clamp(1, MAX_ORDER);
+    KronrodRule {
+        kronrod: KRONROD_TABLES[m - 1],
+        gauss: GAUSS_TABLES[m - 1],
+    }
 }
 
 /// Integrate a scalar function over a parametric surface patch using
@@ -1111,6 +1153,173 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Every Kronrod rule has `2m + 1` increasing, symmetric nodes inside
+    /// (-1, 1), positive weights summing to 2, and the Gauss rule's nodes
+    /// at its odd indices bit for bit.
+    #[test]
+    fn kronrod_rules_extend_the_gauss_tables() {
+        for m in 1..=MAX_ORDER {
+            let rule = gauss_kronrod_points(m);
+            let (k, g) = (rule.kronrod, rule.gauss);
+            assert!(std::ptr::eq(g, gauss_legendre_points(m)), "m = {m}");
+            assert_eq!(k.len(), 2 * m + 1, "m = {m}");
+            assert_eq!(g.len(), m, "m = {m}");
+            assert!(k[0].x > -1.0 && k[2 * m].x < 1.0, "m = {m}");
+            for pair in k.windows(2) {
+                assert!(pair[0].x < pair[1].x, "m = {m}: nodes not increasing");
+            }
+            for (i, p) in k.iter().enumerate() {
+                let mirror = k[2 * m - i];
+                // The centre node is 0.0 and mirrors to -0.0.
+                assert!(
+                    p.x.to_bits() == (-mirror.x).to_bits() || (i == m && p.x == 0.0),
+                    "m = {m}, node {i}"
+                );
+                assert_eq!(p.w.to_bits(), mirror.w.to_bits(), "m = {m}, weight {i}");
+                assert!(p.w > 0.0, "m = {m}: weight {i} = {}", p.w);
+            }
+            for (i, gp) in g.iter().enumerate() {
+                assert_eq!(
+                    gp.x.to_bits(),
+                    k[2 * i + 1].x.to_bits(),
+                    "m = {m}, Gauss node {i}"
+                );
+            }
+            let sum: f64 = k.iter().map(|p| p.w).sum();
+            assert!((sum - 2.0).abs() < 1e-14, "m = {m}: weight sum {sum}");
+        }
+    }
+
+    /// The Kronrod rule of order `m` integrates every monomial of degree
+    /// `<= 3m + 1` over [-1, 1] to rounding; the Gauss rule it extends does
+    /// not reach that degree.
+    #[test]
+    fn kronrod_rules_are_exact_to_degree_3m_plus_1() {
+        for m in 1..=MAX_ORDER {
+            let rule = gauss_kronrod_points(m);
+            for d in 0..=(3 * m + 1) {
+                let exact = if d % 2 == 0 {
+                    2.0 / (d as f64 + 1.0)
+                } else {
+                    0.0
+                };
+                let power = i32::try_from(d).unwrap();
+                let k: f64 = rule.kronrod.iter().map(|p| p.w * p.x.powi(power)).sum();
+                assert!(
+                    (k - exact).abs() < 1e-14,
+                    "m = {m}, degree {d}: {k} vs {exact}"
+                );
+            }
+            // The Gauss rule misses x^(2m) by its closed-form error
+            // 2^(2m+1) (m!)^4 / ((2m+1) ((2m)!)^2) = 2/(2m+1) Π (k/(2k-1))².
+            let power = i32::try_from(2 * m).unwrap();
+            let exact = 2.0 / (2.0 * m as f64 + 1.0);
+            let miss = (1..=m).fold(exact, |e, k| {
+                let r = k as f64 / (2.0 * k as f64 - 1.0);
+                e * r * r
+            });
+            let g: f64 = rule.gauss.iter().map(|p| p.w * p.x.powi(power)).sum();
+            assert!(
+                ((exact - g) / miss - 1.0).abs() < 1e-3,
+                "m = {m}: Gauss error {} vs closed form {miss}",
+                exact - g
+            );
+        }
+    }
+
+    /// Every Legendre polynomial `P_k`, `1 <= k <= 3m + 1`, integrates to
+    /// zero under the Kronrod rule of order `m`. Unlike the monomials, whose
+    /// high powers are tiny inside the interval, `P_k` stays of order one
+    /// there, so a weight perturbation the monomial test cannot see (say
+    /// `1e-11 × [1, -4, 6, -4, 1]` on the central weights of `m = 20`) shows.
+    #[test]
+    fn kronrod_rules_integrate_legendre_polynomials() {
+        for m in 1..=MAX_ORDER {
+            let rule = gauss_kronrod_points(m);
+            let mut worst = 0.0_f64;
+            for k in 1..=(3 * m + 1) {
+                let integral: f64 = rule
+                    .kronrod
+                    .iter()
+                    .map(|p| {
+                        let (mut low, mut high) = (1.0, p.x);
+                        for j in 1..k {
+                            let j = j as f64;
+                            (low, high) =
+                                (high, ((2.0 * j + 1.0) * p.x * high - j * low) / (j + 1.0));
+                        }
+                        p.w * high
+                    })
+                    .sum();
+                worst = worst.max(integral.abs());
+            }
+            assert!(worst < 1e-14, "m = {m}: a Legendre integral is {worst:e}");
+        }
+    }
+
+    /// The 15-point rule matches QUADPACK's published G7–K15 abscissas and
+    /// weights (Piessens et al., `qk15`) to the last bit `f64` can hold.
+    #[test]
+    // The published constants are kept as printed, past f64's precision.
+    #[allow(clippy::excessive_precision)]
+    fn kronrod_15_matches_quadpack() {
+        const XGK: [f64; 8] = [
+            0.991_455_371_120_812_639_206_854_697_526_329,
+            0.949_107_912_342_758_524_526_189_684_047_851,
+            0.864_864_423_359_769_072_789_712_788_640_926,
+            0.741_531_185_599_394_439_863_864_773_280_788,
+            0.586_087_235_467_691_130_294_144_845_693_013,
+            0.405_845_151_377_397_166_906_606_412_076_961,
+            0.207_784_955_007_898_467_600_689_403_773_245,
+            0.0,
+        ];
+        const WGK: [f64; 8] = [
+            0.022_935_322_010_529_224_963_732_008_058_970,
+            0.063_092_092_629_978_553_290_700_663_189_204,
+            0.104_790_010_322_250_183_839_876_322_541_518,
+            0.140_653_259_715_525_918_745_189_590_510_238,
+            0.169_004_726_639_267_902_826_583_426_598_550,
+            0.190_350_578_064_785_409_913_256_402_421_014,
+            0.204_432_940_075_298_892_414_161_999_234_649,
+            0.209_482_141_084_727_828_012_999_174_891_714,
+        ];
+        let k = gauss_kronrod_points(7).kronrod;
+        for i in 0..8 {
+            // Gauss nodes keep the kernel's 15-digit literals.
+            let tol = if i % 2 == 1 { 1e-15 } else { 0.0 };
+            assert!(
+                (-k[i].x - XGK[i]).abs() <= tol,
+                "node {i}: {} vs {}",
+                -k[i].x,
+                XGK[i]
+            );
+            assert_eq!(k[i].w.to_bits(), WGK[i].to_bits(), "weight {i}");
+        }
+    }
+
+    /// One set of evaluations yields both values; the Kronrod value is far
+    /// closer, and the difference tracks the Gauss rule's error.
+    #[test]
+    fn kronrod_difference_estimates_the_gauss_error() {
+        let rule = gauss_kronrod_points(5);
+        // ∫_{-1}^{1} e^{3x} dx
+        let exact = ((3.0f64).exp() - (-3.0f64).exp()) / 3.0;
+        let f = |x: f64| (3.0 * x).exp();
+        let k: f64 = rule.kronrod.iter().map(|p| p.w * f(p.x)).sum();
+        let g: f64 = rule.gauss.iter().map(|p| p.w * f(p.x)).sum();
+        let (k_err, g_err) = ((k - exact).abs(), (g - exact).abs());
+        assert!(k_err < 1e-13, "Kronrod error {k_err}");
+        assert!(g_err > 1e-9, "Gauss error {g_err}");
+        assert!((k - g).abs() > 0.5 * g_err && (k - g).abs() < 2.0 * g_err);
+    }
+
+    /// Orders outside 1..=20 clamp as the Gauss tables do.
+    #[test]
+    fn kronrod_orders_clamp() {
+        assert_eq!(gauss_kronrod_points(0).kronrod.len(), 3);
+        assert_eq!(gauss_kronrod_points(99).kronrod.len(), 41);
     }
 
     /// Integrate x^2 over [-1,1] = 2/3. Exact for order >= 2.

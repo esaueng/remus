@@ -105,7 +105,11 @@ The planar fillet and chamfer builders now retain the face associated with each
 assembly specification. Assembly refinement carries that association forward,
 and rolling-fillet same-surface unification records each pre-unification face's
 actual final face. Walking fillet/chamfer builders keep their existing stripe,
-trim, and closed-rim construction records.
+trim, and closed-rim construction records. A fillet selection of several
+touching features, which is built a step at a time, reports its steps'
+records composed (`BlendFaceOrigins::then`): a later step trims or removes
+what an earlier one built, so a face it builds names the selection's input
+faces. Steps whose records do not chain report no history.
 
 No stable fillet/chamfer claim is inferred from proximity, traversal position,
 or approximate geometric matching. The WASM evolution entry points do not run

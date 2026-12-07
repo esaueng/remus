@@ -7,6 +7,11 @@ retained as historical records. See [Remus versioning](../../docs/VERSIONING.md)
 
 ### Added
 
+* `resizeCylindricalFaceJournaled`, `resizeBlendJournaled` and
+  `commitPreparedGroupEditJournaled` (direct and batch) return
+  `"route"` beside `"solid"` and `"op"`: `"local"` when the face was
+  rebuilt in place, `"group"` when its blend group was removed, the sharp
+  body edited and the group rebuilt.
 * `filletVariable` (and its detailed and batch forms) accepts
   `"ballCorners": true` on any spec: every corner where three or more
   selected edges meet is closed with the exact ball tangent to their planar
@@ -32,6 +37,27 @@ retained as historical records. See [Remus versioning](../../docs/VERSIONING.md)
 
 ### Changed
 
+* A wall or blend resize that goes through its blend group
+  (`resizeCylindricalFaceJournaled`, `resizeBlendJournaled`,
+  `resizeBlendWithEvolution`, `commitPreparedGroupEditJournaled`) reports
+  construction history (`origin`/`provenance` `"construction"`) when the
+  group's own records name every rebuilt member, where it always reported
+  `"geometry"`/`"inferred"`. A member of several faces, members that share
+  their supports and selections whose fillet keeps no record still report
+  inferred history. A consumer that persisted names under the inferred
+  history can tell these edits apart by the new `route` field above.
+* A fillet over several touching features (built a step at a time) reports
+  its face evolution from the composed records of its steps, as
+  construction history, where it was read back from carriers.
+* A blend refused for overflowing its support face
+  (`details.kernelCode = "cliff-encountered"`) now reports
+  `category: "unsupported"` instead of `"internal"` in the structured
+  envelopes: the `executeBatchV2` blend ops and the `*Detailed` blend
+  methods and their batch twins. `code`, `details.kernelCode`,
+  `details.refusalKind` and the message are unchanged. **Contract change:**
+  a caller that matched `category === "internal"` for this refusal no
+  longer does; match `details.kernelCode` instead. Legacy direct methods,
+  which throw a plain message, are unaffected.
 * `chamferV2Detailed` and `chamferDistanceAngleDetailed` (direct, and the
   `executeBatch` / `executeBatchV2` ops of the same names) report the
   requested edges they left out because they have no dihedral to bevel (a

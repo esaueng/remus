@@ -48,7 +48,7 @@ wasm    prepareResizeBlend(solid, face, expectedRadius) -> handle
         prepareResizeCylindricalFace(solid, face) -> handle
         previewPreparedGroupEdit(handle, value) -> solid
         commitPreparedGroupEdit(handle, value) -> solid
-        commitPreparedGroupEditJournaled(handle, value) -> "{solid, op}"
+        commitPreparedGroupEditJournaled(handle, value) -> "{solid, op, route}"
         releasePreparedGroupEdit(handle) -> bool
         (batch: previewPreparedGroupEdit, commitPreparedGroupEdit,
          commitPreparedGroupEditJournaled with {prepared, value})

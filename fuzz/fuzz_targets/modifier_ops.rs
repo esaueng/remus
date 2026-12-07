@@ -489,6 +489,30 @@ mod tests {
         assert_eq!(run_case(&case), Outcome::Judged);
     }
 
+    /// A local run at the CI budget, 2026-12-06 (B366): an r6 sphere (8
+    /// segments) cut by the box `[0, 3] x [-4, 1.5] x [2.5, 7.5]`, then an
+    /// r0.05 fillet on one box edge. The box's `x = 0` wall runs through the
+    /// north pole, and the latitude-band mesher took the holed hemisphere for
+    /// a polar collar: the base body meshed open at every deflection, so the
+    /// watertightness oracle failed after the fillet, which was not at fault.
+    /// The kernel side (closed-form volume, probes, closed outward meshes at
+    /// three scales and placements) is pinned in
+    /// `crates/operations/tests/regress_sphere_box_pole_collar.rs`. `Judged`
+    /// proves the fillet returned a solid and it went through the battery.
+    #[test]
+    fn fillet_after_a_sphere_cut_through_its_pole_is_judged() {
+        let case = decode(include_bytes!(
+            "../corpus/modifier_ops/fillet-after-sphere-cut-by-box-wall-through-the-pole"
+        ));
+        assert!(matches!(case.modifier, Modifier::Fillet { .. }));
+        let mut topo = Topology::new();
+        let body = case.body.build(&mut topo).ok().unwrap();
+        let aabb = remus_operations::measure::solid_bounding_box(&topo, body.solid).unwrap();
+        let deflection = inv::volume_deflection((aabb.max - aabb.min).length()) * 4.0;
+        inv::assert_watertight_mesh("base body", &topo, body.solid, deflection);
+        assert_eq!(run_case(&case), Outcome::Judged);
+    }
+
     /// Fuzz Smoke 2026-12-06 (run 47648369998): a box fused with a cylinder
     /// turned 45° about Y, one vertical box edge and the cylinder's free base
     /// rim chamfered at 0.05. The walking chamfer builder gave the box edge's
@@ -505,6 +529,41 @@ mod tests {
         ));
         assert!(matches!(case.modifier, Modifier::Chamfer { .. }));
         assert_eq!(run_case(&case), Outcome::Judged);
+    }
+
+    /// B365, found 2026-12-06 by a local run at the CI budget: closed shells
+    /// whose cavity skin crosses itself where a wall is thinner than twice the
+    /// thickness (an r6 cylinder with a blind pocket 0.228 from its side at
+    /// 0.25; a 1-wide box arm fused with a turned box at 0.6). `shell` returned
+    /// both, and both meshed open; it now refuses them, typed. The kernel side
+    /// (refusals with the source unchanged, closed-form hollows short of the
+    /// crossing) is pinned in
+    /// `crates/operations/tests/regress_b365_shell_hollow_validation.rs`.
+    /// `Modified` proves the modifier ran and returned nothing to judge.
+    #[test]
+    fn shells_whose_cavity_skin_crosses_are_refused() {
+        let seeds: [(&str, &[u8]); 2] = [
+            (
+                "shell-cylinder-with-blind-pocket-beside-the-wall-cavity-skin-crossing",
+                include_bytes!(
+                    "../corpus/modifier_ops/shell-cylinder-with-blind-pocket-beside-the-wall-cavity-skin-crossing"
+                ),
+            ),
+            (
+                "shell-box-fused-with-turned-box-thin-arm-cavity-skin-crossing",
+                include_bytes!(
+                    "../corpus/modifier_ops/shell-box-fused-with-turned-box-thin-arm-cavity-skin-crossing"
+                ),
+            ),
+        ];
+        for (name, data) in seeds {
+            let case = decode(data);
+            assert!(
+                matches!(case.modifier, Modifier::Shell { open_count, .. } if open_count % 2 == 0),
+                "{name}: a closed shell"
+            );
+            assert_eq!(run_case(&case), Outcome::Modified, "{name}");
+        }
     }
 
     /// `boolean_tree`'s `fuse(a, a)` idempotence check compares the per-patch
@@ -904,7 +963,7 @@ mod tests {
     /// committed seed whose base body builds stays under it.
     #[test]
     fn other_committed_seeds_stay_under_the_trimmed_curved_limit() {
-        let seeds: [(&str, &[u8]); 8] = [
+        let seeds: [(&str, &[u8]); 9] = [
             (
                 "chamfer-box-edge-with-tilted-boss-rim",
                 include_bytes!("../corpus/modifier_ops/chamfer-box-edge-with-tilted-boss-rim"),
@@ -945,6 +1004,12 @@ mod tests {
                 "shell-box-fused-with-rotated-disjoint-sphere",
                 include_bytes!(
                     "../corpus/modifier_ops/shell-box-fused-with-rotated-disjoint-sphere"
+                ),
+            ),
+            (
+                "fillet-after-sphere-cut-by-box-wall-through-the-pole",
+                include_bytes!(
+                    "../corpus/modifier_ops/fillet-after-sphere-cut-by-box-wall-through-the-pole"
                 ),
             ),
         ];

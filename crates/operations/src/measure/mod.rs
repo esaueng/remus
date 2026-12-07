@@ -47,7 +47,8 @@ pub use reuse::{
     measurement_reuse_stats, set_measurement_reuse_enabled, set_measurement_reuse_limits,
 };
 pub(crate) use volume::{
-    gauss_unqualified_face, negligible_volume, shell_signed_volume, volume_tessellation_deflection,
+    faces_signed_volume, gauss_unqualified_face, negligible_volume, shell_signed_volume,
+    volume_tessellation_deflection,
 };
 pub use volume::{
     mass_properties, oriented_solid_volume, solid_center_of_mass, solid_is_inverted, solid_volume,

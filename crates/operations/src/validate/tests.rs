@@ -1190,7 +1190,7 @@ fn overlap_veto_bounds_component_pair_checks() {
     let genus = vec![0; components.len()];
 
     assert!(
-        outer_components_materially_overlap(&topo, solid, &components, &genus).unwrap(),
+        outer_components_materially_overlap(&topo, solid, &components, &genus, &[]).unwrap(),
         "exhausting the pair budget must fail closed"
     );
 }
@@ -1484,4 +1484,83 @@ fn tilted_face_clear_of_its_neighbour_is_not_an_internal_wall() {
         "a 1e-5 gap is not a wall: {:?}",
         report.issues
     );
+}
+
+/// A closed hollow stores its cavity skin in the outer shell. Declaring the
+/// skin as cavity exempts it from the nested-component veto alone: the
+/// correct hollow validates, and a nested component that is not declared, or
+/// a declared one with a defect of its own, is still reported.
+#[test]
+fn declared_cavity_faces_are_read_as_a_cavity_shell() {
+    use remus_math::mat::Mat4;
+    use remus_topology::shell::Shell;
+    use remus_topology::solid::Solid;
+
+    let mut topo = Topology::new();
+    let outer = crate::primitives::make_box(&mut topo, 4.0, 4.0, 4.0).unwrap();
+    let inner = crate::primitives::make_box(&mut topo, 2.0, 2.0, 2.0).unwrap();
+    crate::transform::transform_solid(&mut topo, inner, &Mat4::translation(1.0, 1.0, 1.0)).unwrap();
+    let outer_faces = remus_topology::explorer::solid_faces(&topo, outer).unwrap();
+    // The cavity skin faces into the cavity: reversed copies of the box's
+    // faces, on the same wires.
+    let inner_faces: Vec<FaceId> = remus_topology::explorer::solid_faces(&topo, inner)
+        .unwrap()
+        .into_iter()
+        .map(|face| {
+            let mut copy = topo.face(face).unwrap().clone();
+            copy.set_reversed(!copy.is_reversed());
+            topo.add_face(copy)
+        })
+        .collect();
+    let mut all = outer_faces.clone();
+    all.extend(&inner_faces);
+    let shell = topo.add_shell(Shell::new(all).unwrap());
+    let hollow = topo.add_solid(Solid::new(shell, Vec::new()));
+
+    let disconnected = |report: &ValidationReport| {
+        report
+            .issues
+            .iter()
+            .any(|i| i.description.starts_with("shell is disconnected"))
+    };
+    let plain = validate_solid(&topo, hollow).unwrap();
+    assert!(disconnected(&plain), "{:?}", plain.issues);
+    let declared = validate_solid_with_cavity_faces(&topo, hollow, &inner_faces).unwrap();
+    assert!(declared.is_valid(), "{:?}", declared.issues);
+    // Declaring part of a component, or the wrong one, exempts nothing that
+    // the nested pair needs.
+    let part = validate_solid_with_cavity_faces(&topo, hollow, &inner_faces[1..]).unwrap();
+    assert!(disconnected(&part), "{:?}", part.issues);
+    let wrong = validate_solid_with_cavity_faces(&topo, hollow, &outer_faces[..1]).unwrap();
+    assert!(disconnected(&wrong), "{:?}", wrong.issues);
+
+    // A declared component still has to face inward: the same nested box
+    // left wound outward validates no better than it would as a cavity shell.
+    let outward_faces = remus_topology::explorer::solid_faces(&topo, inner).unwrap();
+    let mut both = outer_faces.clone();
+    both.extend(&outward_faces);
+    let both_shell = topo.add_shell(Shell::new(both).unwrap());
+    let solid_inside_solid = topo.add_solid(Solid::new(both_shell, Vec::new()));
+    let report =
+        validate_solid_with_cavity_faces(&topo, solid_inside_solid, &outward_faces).unwrap();
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|i| i.severity == Severity::Error && i.description.contains("wound outward")),
+        "{:?}",
+        report.issues
+    );
+    let as_cavity_shell = topo.add_shell(Shell::new(outward_faces.clone()).unwrap());
+    let outer_only = topo.add_shell(Shell::new(outer_faces.clone()).unwrap());
+    let stored = topo.add_solid(Solid::new(outer_only, vec![as_cavity_shell]));
+    assert!(!validate_solid(&topo, stored).unwrap().is_valid());
+
+    // A declared component still has to be closed.
+    let mut open = outer_faces;
+    open.extend(&inner_faces[1..]);
+    let open_shell = topo.add_shell(Shell::new(open).unwrap());
+    let leaky = topo.add_solid(Solid::new(open_shell, Vec::new()));
+    let report = validate_solid_with_cavity_faces(&topo, leaky, &inner_faces).unwrap();
+    assert!(!report.is_valid(), "an open cavity skin must fail");
 }

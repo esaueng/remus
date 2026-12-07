@@ -616,15 +616,19 @@ export const runOpenZcadGeckoEditRegression = ({ RemusKernel, RemusIo }) => {
           : run(k, 'resizeBlendJournaled', { solid: source, face, expectedRadius: 4, newRadius: 1.5 }));
         qualify(k, edited.solid);
         assert.deepEqual(bytes(k, source), original);
-        assert.equal(JSON.parse(k.journalSummary()).at(-1).detail.origin, 'geometry');
+        // The group's own records name every rebuilt round, so the edit is
+        // construction history, not an inference from the result.
+        assert.equal(JSON.parse(k.journalSummary()).at(-1).detail.origin, 'construction');
         const evolved = k.resizeBlendWithEvolution(source, face, 4, 1.9);
         assertCompleteEvolution(evolved, 'Gecko convex resize');
-        // V1 exposes construction claims only. Group correspondences remain
-        // explicitly unavailable here; clients needing inferred identities use
-        // resizeBlendJournaled and its persistent-reference journal instead.
-        assert.equal(evolved.evolution.provenance, 'unavailable');
-        assert.equal(evolved.evolution.modified.length, 0);
-        assert.equal(evolved.evolution.unresolvedSources.length, 15);
+        // V1 exposes construction claims only, and the group route now has
+        // them: every face of the part is carried, one to one.
+        assert.equal(evolved.evolution.provenance, 'construction');
+        assert.equal(evolved.evolution.modified.length, 15);
+        assert.equal(evolved.evolution.generated.length, 0);
+        assert.equal(evolved.evolution.deleted.length, 0);
+        assert.equal(evolved.evolution.unresolvedSources.length, 0);
+        assert.equal(evolved.evolution.unresolvedResults.length, 0);
         qualify(k, evolved.result.solid);
         let solid = source;
         let wallRefs;
@@ -636,12 +640,14 @@ export const runOpenZcadGeckoEditRegression = ({ RemusKernel, RemusIo }) => {
             ? JSON.parse(k.resizeCylindricalFaceJournaled(solid, wall, diameter / 2))
             : run(k, 'resizeCylindricalFaceJournaled', { solid, face: wall, radius: diameter / 2 }));
           qualify(k, result.solid);
+          // The wall stands in a blend group: removed, resized and rebuilt.
+          assert.equal(result.route, 'group');
           if (wallRefs) {
             const live = new Set(k.getSolidFaces(result.solid));
             for (const ref of wallRefs) {
               const resolved = JSON.parse(k.resolveRef(ref));
               assert.equal(resolved.status, 'bound', JSON.stringify(resolved));
-              assert.equal(resolved.provenance, 'inferred');
+              assert.equal(resolved.provenance, 'construction');
               assert.ok(live.has(resolved.entities[0].handle));
             }
           }

@@ -2792,6 +2792,9 @@ fn fillet_touching_features_in_steps(
         runs.into_iter().map(|(_, members)| members).collect();
     let mut current = solid;
     let mut engine: Option<BlendEngine> = None;
+    // The steps' face records, composed: `None` once a step kept none, or
+    // once two do not chain.
+    let mut origins: Option<Option<BlendFaceOrigins>> = None;
     let mut waiting = 0_usize;
     while let Some(group) = queue.pop_front() {
         // What is left of each edge on the current solid.
@@ -2823,6 +2826,12 @@ fn fillet_touching_features_in_steps(
                     Some(seen) => seen,
                     None => step.engine,
                 });
+                origins = Some(match origins {
+                    None => step.face_origins,
+                    Some(before) => before
+                        .zip(step.face_origins)
+                        .and_then(|(before, step)| before.then(&step)),
+                });
                 current = step.solid;
                 waiting = 0;
             }
@@ -2848,8 +2857,9 @@ fn fillet_touching_features_in_steps(
         is_partial: false,
         skipped: Vec::new(),
         // A band built by one step is trimmed by the next, so the steps'
-        // records do not compose by concatenation; see `fillet_by_feature`.
-        face_origins: None,
+        // records are composed, not concatenated
+        // ([`BlendFaceOrigins::then`]).
+        face_origins: origins.flatten(),
         engine: engine.unwrap_or(BlendEngine::Mixed),
     };
     validate_complete_blend(

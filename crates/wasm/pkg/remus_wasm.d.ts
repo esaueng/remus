@@ -1531,7 +1531,7 @@ export class RemusKernel {
     commitPreparedGroupEdit(prepared: number, value: number): number;
     /**
      * Keep a prepared group edit at `value` with its evolution entry: the
-     * JSON `{"solid", "op"}` and the journal entry `resizeBlendJournaled` or
+     * JSON `{"solid", "op", "route"}` and the journal entry `resizeBlendJournaled` or
      * `resizeCylindricalFaceJournaled` returns and records for the prepared
      * source, face and value.
      *
@@ -4478,8 +4478,10 @@ export class RemusKernel {
     /**
      * Resize one cylindrical blend between planar supports with total history.
      *
-     * Returns JSON `{"solid", "op"}`. Zero removes the band with explicit
-     * merges and deletions; ambiguous correspondence refuses atomically.
+     * Returns JSON `{"solid", "op", "route"}`. Zero removes the band with
+     * explicit merges and deletions; ambiguous correspondence refuses
+     * atomically. `route` is `"local"` when the band was rebuilt in place and
+     * `"group"` when its blend group was removed, edited and rebuilt.
      * Batch arguments use `expectedRadius` and `newRadius`.
      */
     resizeBlendJournaled(solid: number, face: number, expected_radius: number, new_radius: number): string;
@@ -4551,9 +4553,13 @@ export class RemusKernel {
     /**
      * Resize a cylindrical wall and record its construction history.
      *
-     * Returns JSON `{"solid", "op"}`. Qualified bore and quarter-wall
-     * replacements retain all boundary identities. Boss edits track cap
-     * subdivisions and their removal; ambiguous boundaries remain unresolved.
+     * Returns JSON `{"solid", "op", "route"}`. Qualified bore and
+     * quarter-wall replacements retain all boundary identities. Boss edits
+     * track cap subdivisions and their removal; ambiguous boundaries remain
+     * unresolved. `route` is `"local"` when the wall was rebuilt in place and
+     * `"group"` when its blend group was removed, the sharp wall resized and
+     * the group rebuilt: a group edit journals construction history when
+     * its records name every rebuilt member, and inferred history otherwise.
      * Batch calls pass the new radius as `args.radius`.
      */
     resizeCylindricalFaceJournaled(solid: number, face: number, radius: number): string;
