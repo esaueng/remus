@@ -7,7 +7,9 @@
 //! the cylinder; the reader moves one circle's vertex along its circle onto
 //! the other's generator, where nothing else holds it, and discloses the
 //! move (`ClosedCircleVertexReseated`). FTC 11 bounds a torus fillet by two
-//! parallels, whose seam is a meridian arc of the tube.
+//! parallels, whose seam is a meridian arc of the tube. The FTC 11 AP203
+//! export (#2251) tags one parallel of each bead `FACE_OUTER_BOUND`; the tag
+//! cannot pick a torus band, so the circles' senses do there too.
 //!
 //! The NIST files are not committed. The fixtures are hand-written STEP
 //! solids in the same entity pattern: a tube whose two walls are cylinder
@@ -84,6 +86,30 @@ impl Step {
         Circle { edge, vertex }
     }
 
+    /// A whole circle of `radius` about `center` in the plane normal to
+    /// `normal`, its parameter measured from `reference`, as one closed
+    /// `EDGE_CURVE` starting at `start`.
+    fn framed_circle(
+        &mut self,
+        center: [f64; 3],
+        normal: [f64; 3],
+        reference: [f64; 3],
+        radius: f64,
+        start: [f64; 3],
+    ) -> Circle {
+        let point = self.point(start);
+        let vertex = self.add(&format!("VERTEX_POINT('',#{point})"));
+        let center = self.point(center);
+        let normal = self.direction(normal);
+        let reference = self.direction(reference);
+        let placement = self.add(&format!(
+            "AXIS2_PLACEMENT_3D('',#{center},#{normal},#{reference})"
+        ));
+        let curve = self.add(&format!("CIRCLE('',#{placement},{radius:?})"));
+        let edge = self.add(&format!("EDGE_CURVE('',#{vertex},#{vertex},#{curve},.T.)"));
+        Circle { edge, vertex }
+    }
+
     /// A bound holding one use of `circle`.
     fn bound(&mut self, kind: &str, circle: Circle, forward: bool) -> u64 {
         let sense = if forward { ".T." } else { ".F." };
@@ -125,8 +151,39 @@ impl Step {
         outward: bool,
         upper_first: bool,
     ) -> u64 {
-        let lower = self.bound("FACE_BOUND", lower, outward);
-        let upper = self.bound("FACE_BOUND", upper, !outward);
+        self.tagged_wall(
+            surface,
+            same_sense,
+            lower,
+            upper,
+            outward,
+            upper_first,
+            None,
+        )
+    }
+
+    /// [`Self::wall`] with one bound tagged `FACE_OUTER_BOUND`: the upper
+    /// one (`Some(true)`) or the lower one (`Some(false)`).
+    #[allow(clippy::too_many_arguments)]
+    fn tagged_wall(
+        &mut self,
+        surface: u64,
+        same_sense: bool,
+        lower: Circle,
+        upper: Circle,
+        outward: bool,
+        upper_first: bool,
+        tagged_upper: Option<bool>,
+    ) -> u64 {
+        let kind = |upper: bool| {
+            if tagged_upper == Some(upper) {
+                "FACE_OUTER_BOUND"
+            } else {
+                "FACE_BOUND"
+            }
+        };
+        let lower = self.bound(kind(false), lower, outward);
+        let upper = self.bound(kind(true), upper, !outward);
         let bounds = if upper_first {
             [upper, lower]
         } else {
@@ -246,6 +303,12 @@ fn torus_section_integral(sign: f64) -> f64 {
 /// inside; or its inner wall the band across the tube's inner equator, a
 /// cylinder outside. Two annular caps close it.
 fn ring(outer: bool, layout: Layout) -> (String, f64) {
+    tagged_ring(outer, layout, None)
+}
+
+/// [`ring`] with one of the torus band's circles tagged
+/// `FACE_OUTER_BOUND` (see [`Step::tagged_wall`]).
+fn tagged_ring(outer: bool, layout: Layout, tagged_upper: Option<bool>) -> (String, f64) {
     let h = MINOR * HALF_SPAN.sin();
     let torus_radius = if outer {
         MAJOR + MINOR * HALF_SPAN.cos()
@@ -267,13 +330,14 @@ fn ring(outer: bool, layout: Layout) -> (String, f64) {
     ));
     let (outer_wall, inner_wall) = if outer {
         (
-            step.wall(
+            step.tagged_wall(
                 torus,
                 true,
                 lower_torus,
                 upper_torus,
                 true,
                 layout.upper_first,
+                tagged_upper,
             ),
             step.wall(
                 cylinder,
@@ -294,13 +358,14 @@ fn ring(outer: bool, layout: Layout) -> (String, f64) {
                 true,
                 layout.upper_first,
             ),
-            step.wall(
+            step.tagged_wall(
                 torus,
                 true,
                 lower_torus,
                 upper_torus,
                 false,
                 layout.upper_first,
+                tagged_upper,
             ),
         )
     };
@@ -458,6 +523,481 @@ fn torus_walls_between_two_parallels_import_as_bands() {
     }
 }
 
+/// #2251 (NIST FTC 11 AP203 export): a torus band whose two parallels are
+/// tagged `FACE_OUTER_BOUND` and `FACE_BOUND` is the band its circles'
+/// senses enclose, whichever circle carries the tag and in either bound
+/// order. Read as an outer circle and a hole, the face became the other
+/// band and the solid a valid one of the wrong volume.
+#[test]
+fn a_torus_band_with_a_tagged_outer_bound_is_read_from_its_senses() {
+    for outer in [true, false] {
+        for upper_first in [false, true] {
+            for tagged_upper in [false, true] {
+                let (step, volume) = tagged_ring(
+                    outer,
+                    Layout {
+                        upper_first,
+                        ..ALIGNED
+                    },
+                    Some(tagged_upper),
+                );
+                let diagnostics = assert_imports(&step, [2, 1, 1], volume);
+                assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            }
+        }
+    }
+}
+
+/// #2266 review: a tagged torus face the band resolution cannot read, and
+/// refuses before it changes anything, keeps the explicit reading it
+/// always had, which these files import correctly with: a tagged band
+/// between cylinder bands whose rims start 0.01 rad apart (no band may move
+/// a rim another band holds), a band whose rims are too long to sample at
+/// the classification deflection (a 1000 mm torus), and a torus split
+/// along two Villarceau circles, which wind both of its periods.
+#[test]
+fn a_tagged_torus_face_the_band_resolution_cannot_read_keeps_its_explicit_bounds() {
+    for tagged_upper in [false, true] {
+        let (step, volume) = stacked_ring_split(
+            [0.0, 0.01, 0.0, 0.0],
+            false,
+            &STACK_ORDERS[0],
+            Some(tagged_upper),
+        );
+        assert_sound(&step, volume);
+    }
+
+    let (step, volume) = large_ring(1000.0, false);
+    assert_sound(&step, volume);
+
+    let mut step = Step::default();
+    let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let torus = step.add(&format!("TOROIDAL_SURFACE('',#{axis},{MAJOR:?},{MINOR:?})"));
+    let tilt = MINOR / MAJOR;
+    let cosine = tilt.mul_add(-tilt, 1.0).sqrt();
+    let first = step.framed_circle(
+        [MINOR, 0.0, 0.0],
+        [0.0, -tilt, cosine],
+        [1.0, 0.0, 0.0],
+        MAJOR,
+        [MAJOR + MINOR, 0.0, 0.0],
+    );
+    let second = step.framed_circle(
+        [0.0, MINOR, 0.0],
+        [tilt, 0.0, cosine],
+        [0.0, 1.0, 0.0],
+        MAJOR,
+        [0.0, MAJOR + MINOR, 0.0],
+    );
+    let mut faces = Vec::new();
+    for forward in [false, true] {
+        let outer = step.bound("FACE_OUTER_BOUND", first, forward);
+        let inner = step.bound("FACE_BOUND", second, !forward);
+        faces.push(step.face(&[outer, inner], torus, true));
+    }
+    assert_sound(&step.file(&faces), 2.0 * PI * PI * MAJOR * MINOR * MINOR);
+}
+
+/// #2266 re-check: the explicit reading is kept only for a layout the band
+/// resolution cannot read, never for a defect it found. A ring whose top
+/// cap holds its bore circle wound like its outline, with the torus bore's
+/// lower parallel tagged `FACE_OUTER_BOUND`, is refused in every face
+/// order (by the band, its circles wound alike once the cap listed first
+/// turns the rim, or by the cap when it comes later); a tagged band whose
+/// torus is 0.05 mm larger than its rims are on is refused, either
+/// parallel tagged. A refusal for a layout the band cannot read may come
+/// before it checked every rim, so the explicit reading is checked too:
+/// the 1000 mm ring's rims, too long to sample, are refused on a torus
+/// 0.05 mm larger and wound alike, and a parallel with a meridian is
+/// refused on a torus of either size.
+#[test]
+fn a_tagged_torus_band_the_resolution_finds_defective_is_refused() {
+    for order in orders_of_four() {
+        let (step, _) = faulty_cap(true, CapFault::SameWoundHole, order);
+        let step = tag_torus_first_bound(&step);
+        let error = read_step(&step, &mut Topology::new()).expect_err("wound alike");
+        let reason = error.to_string();
+        assert!(
+            reason.contains("opposite directions") || reason.contains("wound the same way"),
+            "{order:?}: {error}"
+        );
+    }
+    for tagged_upper in [false, true] {
+        let (step, _) = stacked_ring_split([0.0; 4], false, &STACK_ORDERS[0], Some(tagged_upper));
+        let step = step
+            .lines()
+            .map(|line| {
+                if line.contains("TOROIDAL_SURFACE") {
+                    line.replace(&format!(",{MAJOR:?},"), &format!(",{:?},", MAJOR + 0.05))
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let error = read_step(&step, &mut Topology::new()).expect_err("off the torus");
+        assert!(
+            error.to_string().contains("leaves its torus surface"),
+            "{error}"
+        );
+    }
+    // Rims too long to sample keep the explicit reading only when they lie
+    // on the torus and are wound as a band's rims are.
+    let (step, _) = large_ring(1000.05, false);
+    let error = read_step(&step, &mut Topology::new()).expect_err("off the large torus");
+    assert!(
+        error.to_string().contains("leaves its torus surface"),
+        "{error}"
+    );
+    let (step, _) = large_ring(1000.0, true);
+    read_step(&step, &mut Topology::new()).expect_err("wound alike on the large torus");
+    // A parallel and a meridian bound no band, however large the torus
+    // that puts the parallel past the sampling limit.
+    for major in [MAJOR, 1000.0] {
+        read_step(&parallel_and_meridian(major), &mut Topology::new())
+            .expect_err("a parallel with a meridian");
+    }
+}
+
+/// #2266 re-check 2: the explicit reading's rims are read from their
+/// geometry, not from samples. A torus of major radius 10 mm and minor
+/// radius 9.999 mm, whose Villarceau circles pass 0.001 mm from its axis,
+/// imports split along two of them wherever they start (sampled, a turn
+/// about the axis was lost between two samples); Villarceau circles of the
+/// two families, which cross, are refused; so are two faces using both
+/// rims the same way (the solid uses each rim once each way, as a band's),
+/// two closed edges on one equator, and an outer equator 0.0002002 mm off
+/// the torus wherever its samples fall about the deviation's peak. Two
+/// parallels 0.00015 mm apart, closer than the surface residual, import as
+/// a narrow band's rims when they are apart along the torus, and are
+/// refused as one boundary when apart along its normal; two circles
+/// crossing at a 1e-6 tilt are refused 1e10 mm from the origin too.
+#[test]
+fn tagged_torus_rims_are_read_from_their_geometry() {
+    let (horn_major, horn_minor) = (10.0, 9.999);
+    let horn_volume = 2.0 * PI * PI * horn_major * horn_minor * horn_minor;
+    for starts in [[0.0, PI / 64.0], [PI / 64.0, PI / 64.0], [0.3, 1.1]] {
+        let step = villarceau_split(horn_major, horn_minor, starts, false, false);
+        assert_sound(&step, horn_volume);
+    }
+    for (major, minor) in [(horn_major, horn_minor), (MAJOR, MINOR)] {
+        for starts in [[0.0, 0.0], [PI / 64.0, PI / 64.0]] {
+            refusal(&villarceau_split(major, minor, starts, true, false));
+        }
+        let error = refusal(&villarceau_split(major, minor, [0.0, 0.0], false, true));
+        assert!(error.to_string().contains("not once each way"), "{error}");
+    }
+    for major in [MAJOR, 1000.0] {
+        refusal(&coincident_equators(major));
+    }
+    // Rims a fraction of the surface residual apart along the torus are a
+    // narrow band's, on the tube's outer equator and across its top; apart
+    // along its normal (in the plane of the outer equator, or stacked over
+    // the top), they are one boundary.
+    let large_volume = 2.0 * PI * PI * 1000.0 * MINOR * MINOR;
+    let half = 0.000_075;
+    let side = (MINOR * MINOR - half * half).sqrt();
+    assert_sound(
+        &parallel_pair(1000.0, (1000.0 + side, half), (1000.0 + side, -half)),
+        large_volume,
+    );
+    let top = (MINOR * MINOR - half * half).sqrt();
+    assert_sound(
+        &parallel_pair(1000.0, (1000.0 + half, top), (1000.0 - half, top)),
+        large_volume,
+    );
+    refusal(&parallel_pair(
+        1000.0,
+        (1000.0 + MINOR + 0.000_15, 0.0),
+        (1000.0 + MINOR, 0.0),
+    ));
+    refusal(&parallel_pair(
+        1000.0,
+        (1000.0, MINOR + 0.000_15),
+        (1000.0, MINOR),
+    ));
+    // Two circles crossing at a 1e-6 tilt, near the origin and 1e10 mm out.
+    for centre in [[0.0, 0.0, 0.0], [1e10, 1e10, 0.0]] {
+        refusal(&tilted_equators(centre));
+    }
+    for start in [0.0, PI / 2048.0, PI / 64.0] {
+        let error = refusal(&shifted_equator(start));
+        assert!(
+            error.to_string().contains("leaves its torus surface"),
+            "{start}: {error}"
+        );
+    }
+}
+
+/// A torus of major radius `major` and minor radius `minor` split into two
+/// faces along two Villarceau circles, the first tagged `FACE_OUTER_BOUND`,
+/// each starting `starts[i]` radians along its own parameter; the second
+/// of the other family when `crossed`. Each face uses both circles once,
+/// the other face the opposite way, or the same way when `alike`.
+fn villarceau_split(
+    major: f64,
+    minor: f64,
+    starts: [f64; 2],
+    crossed: bool,
+    alike: bool,
+) -> String {
+    let mut step = Step::default();
+    let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let torus = step.add(&format!("TOROIDAL_SURFACE('',#{axis},{major:?},{minor:?})"));
+    let tilt = minor / major;
+    let cosine = tilt.mul_add(-tilt, 1.0).sqrt();
+    let [a, b] = starts;
+    let first = step.framed_circle(
+        [minor, 0.0, 0.0],
+        [0.0, -tilt, cosine],
+        [1.0, 0.0, 0.0],
+        major,
+        [
+            major.mul_add(a.cos(), minor),
+            major * cosine * a.sin(),
+            major * tilt * a.sin(),
+        ],
+    );
+    // The second circle is the first turned a quarter about the axis, or
+    // that circle mirrored in the equatorial plane (the other family).
+    let lean = if crossed { -1.0 } else { 1.0 };
+    let second = step.framed_circle(
+        [0.0, minor, 0.0],
+        [lean * tilt, 0.0, cosine],
+        [0.0, 1.0, 0.0],
+        major,
+        [
+            -major * cosine * b.sin(),
+            major.mul_add(b.cos(), minor),
+            lean * major * tilt * b.sin(),
+        ],
+    );
+    let mut faces = Vec::new();
+    for forward in [false, true] {
+        let forward = forward && !alike;
+        let outer = step.bound("FACE_OUTER_BOUND", first, forward);
+        let inner = step.bound("FACE_BOUND", second, !forward);
+        faces.push(step.face(&[outer, inner], torus, true));
+    }
+    step.file(&faces)
+}
+
+/// A torus of major radius `major` split into two faces by two closed
+/// edges on its outer equator, the first tagged `FACE_OUTER_BOUND`, each
+/// face using both once, the other the opposite way.
+fn coincident_equators(major: f64) -> String {
+    let mut step = Step::default();
+    let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let torus = step.add(&format!("TOROIDAL_SURFACE('',#{axis},{major:?},{MINOR:?})"));
+    let first = step.circle(major + MINOR, 0.0, 0.0);
+    let second = step.circle(major + MINOR, 0.0, 1.0);
+    let mut faces = Vec::new();
+    for forward in [false, true] {
+        let outer = step.bound("FACE_OUTER_BOUND", first, forward);
+        let inner = step.bound("FACE_BOUND", second, !forward);
+        faces.push(step.face(&[outer, inner], torus, true));
+    }
+    step.file(&faces)
+}
+
+/// A torus of major radius `major` split into two faces by two parallels,
+/// each given as its radius and height, the first tagged
+/// `FACE_OUTER_BOUND`, each face using both once, the other the opposite
+/// way (#2266 re-checks 3 and 4).
+fn parallel_pair(major: f64, upper: (f64, f64), lower: (f64, f64)) -> String {
+    let mut step = Step::default();
+    let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let torus = step.add(&format!("TOROIDAL_SURFACE('',#{axis},{major:?},{MINOR:?})"));
+    let upper = step.circle(upper.0, upper.1, 0.0);
+    let lower = step.circle(lower.0, lower.1, 0.0);
+    let mut faces = Vec::new();
+    for forward in [false, true] {
+        let outer = step.bound("FACE_OUTER_BOUND", upper, forward);
+        let inner = step.bound("FACE_BOUND", lower, !forward);
+        faces.push(step.face(&[outer, inner], torus, true));
+    }
+    step.file(&faces)
+}
+
+/// A torus of major radius 1000 mm about `centre` split into two faces by
+/// its outer equator, tagged `FACE_OUTER_BOUND`, and a circle of the same
+/// centre and radius tilted 1e-6 off it, which crosses it twice; each face
+/// uses both once, the other the opposite way (#2266 re-check 4).
+fn tilted_equators(centre: [f64; 3]) -> String {
+    let (major, radius) = (1000.0, 1000.0 + MINOR);
+    let length = 8e-7_f64.hypot(6e-7).hypot(1.0);
+    let normal = [8e-7 / length, -6e-7 / length, 1.0 / length];
+    // The reference `+x` made square to the normal.
+    let reference = [
+        1.0 - normal[0] * normal[0],
+        -normal[0] * normal[1],
+        -normal[0] * normal[2],
+    ];
+    let reach = reference.iter().map(|c| c * c).sum::<f64>().sqrt();
+    let at = |direction: [f64; 3], scale: f64| {
+        [0, 1, 2].map(|i| centre[i] + radius * direction[i] / scale)
+    };
+    let mut step = Step::default();
+    let axis = step.placement(centre, [0.0, 0.0, 1.0]);
+    let torus = step.add(&format!("TOROIDAL_SURFACE('',#{axis},{major:?},{MINOR:?})"));
+    let first = step.framed_circle(
+        centre,
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        radius,
+        at([1.0, 0.0, 0.0], 1.0),
+    );
+    let second = step.framed_circle(
+        centre,
+        normal,
+        [1.0, 0.0, 0.0],
+        radius,
+        at(reference, reach),
+    );
+    let mut faces = Vec::new();
+    for forward in [false, true] {
+        let outer = step.bound("FACE_OUTER_BOUND", first, forward);
+        let inner = step.bound("FACE_BOUND", second, !forward);
+        faces.push(step.face(&[outer, inner], torus, true));
+    }
+    step.file(&faces)
+}
+
+/// A torus of major radius 1000 mm split into two faces by its inner
+/// equator and a circle of its outer equator's radius whose centre lies
+/// 0.0002002 mm along `+x` (off the torus by that much at its `+x` point,
+/// just past the residual the classification accepts), starting `start`
+/// radians from `+x` and tagged `FACE_OUTER_BOUND`.
+fn shifted_equator(start: f64) -> String {
+    let major = 1000.0;
+    let shift = 0.000_200_2;
+    let radius = major + MINOR;
+    let mut step = Step::default();
+    let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let torus = step.add(&format!("TOROIDAL_SURFACE('',#{axis},{major:?},{MINOR:?})"));
+    let outer_equator = step.framed_circle(
+        [shift, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        radius,
+        [
+            radius.mul_add(start.cos(), shift),
+            radius * start.sin(),
+            0.0,
+        ],
+    );
+    let inner_equator = step.circle(major - MINOR, 0.0, 0.0);
+    let mut faces = Vec::new();
+    for forward in [false, true] {
+        let outer = step.bound("FACE_OUTER_BOUND", outer_equator, forward);
+        let inner = step.bound("FACE_BOUND", inner_equator, !forward);
+        faces.push(step.face(&[outer, inner], torus, true));
+    }
+    step.file(&faces)
+}
+
+/// A torus of major radius `major` split into two faces by its outer
+/// equator, tagged `FACE_OUTER_BOUND`, and a meridian, each face using
+/// both circles once, the other the opposite way (#2266 re-check).
+fn parallel_and_meridian(major: f64) -> String {
+    let mut step = Step::default();
+    let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let torus = step.add(&format!("TOROIDAL_SURFACE('',#{axis},{major:?},{MINOR:?})"));
+    let rim = [major + MINOR, 0.0, 0.0];
+    let equator = step.framed_circle(
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        major + MINOR,
+        rim,
+    );
+    let meridian = step.framed_circle(
+        [major, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0],
+        MINOR,
+        rim,
+    );
+    let mut faces = Vec::new();
+    for forward in [false, true] {
+        let outer = step.bound("FACE_OUTER_BOUND", equator, forward);
+        let inner = step.bound("FACE_BOUND", meridian, !forward);
+        faces.push(step.face(&[outer, inner], torus, true));
+    }
+    step.file(&faces)
+}
+
+/// A ring whose outer wall is a torus band of major radius 1000 mm (its
+/// rims too long to sample at the classification deflection) between two
+/// parallels, the lower tagged `FACE_OUTER_BOUND`, about a bore; the rims
+/// on a torus of major radius `torus_major`, and wound alike when
+/// `same_wound`. With the closed-form volume of the sound ring.
+fn large_ring(torus_major: f64, same_wound: bool) -> (String, f64) {
+    let major = 1000.0;
+    let h = MINOR * HALF_SPAN.sin();
+    let radius = MINOR.mul_add(HALF_SPAN.cos(), major);
+    let mut step = Step::default();
+    let lower = step.circle(radius, -h, 0.0);
+    let upper = step.circle(radius, h, 0.0);
+    let lower_bore = step.circle(RING_BORE, -h, 0.0);
+    let upper_bore = step.circle(RING_BORE, h, 0.0);
+    let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let torus = step.add(&format!(
+        "TOROIDAL_SURFACE('',#{axis},{torus_major:?},{MINOR:?})"
+    ));
+    let bore = step.add(&format!("CYLINDRICAL_SURFACE('',#{axis},{RING_BORE:?})"));
+    let outer_lower = step.bound("FACE_OUTER_BOUND", lower, true);
+    let outer_upper = step.bound("FACE_BOUND", upper, same_wound);
+    let faces = [
+        step.face(&[outer_lower, outer_upper], torus, true),
+        step.wall(bore, false, lower_bore, upper_bore, false, false),
+        step.cap(-h, false, lower, lower_bore),
+        step.cap(h, true, upper, upper_bore),
+    ];
+    let root = h * MINOR * HALF_SPAN.cos() + MINOR * MINOR * HALF_SPAN;
+    let volume = PI
+        * (2.0 * h * (major * major + MINOR * MINOR - RING_BORE * RING_BORE) + 2.0 * major * root
+            - 2.0 * h.powi(3) / 3.0);
+    (step.file(&faces), volume)
+}
+
+/// `step` with the first bound of its torus face tagged `FACE_OUTER_BOUND`.
+fn tag_torus_first_bound(step: &str) -> String {
+    let torus = step
+        .lines()
+        .find(|line| line.contains("TOROIDAL_SURFACE"))
+        .and_then(|line| line.split(' ').next())
+        .expect("a torus");
+    let face = step
+        .lines()
+        .find(|line| line.contains("ADVANCED_FACE") && line.contains(&format!("),{torus},")))
+        .expect("a torus face");
+    let bound = face
+        .split("',(")
+        .nth(1)
+        .and_then(|bounds| bounds.split([',', ')']).next())
+        .expect("a bound");
+    step.replace(
+        &format!("{bound} = FACE_BOUND("),
+        &format!("{bound} = FACE_OUTER_BOUND("),
+    )
+}
+
+/// Imports `step` as one validator-clean solid of `volume`.
+fn assert_sound(step: &str, volume: f64) {
+    let mut topo = Topology::new();
+    let [solid] = read_step(step, &mut topo).unwrap()[..] else {
+        panic!("one solid")
+    };
+    let report = validate_solid(&topo, solid).unwrap();
+    assert!(report.is_valid(), "{:?}", report.issues);
+    let measured = solid_volume(&topo, solid, 0.005).unwrap();
+    assert!(
+        (measured - volume).abs() <= 1e-9 * volume,
+        "{measured} vs {volume}"
+    );
+}
+
 /// Circles skewed by far less than the bound residual, but more than the
 /// linear tolerance a torus seam is held to: the upper torus circle
 /// starting 1e-6 rad round (1.1e-5 mm along it) has its vertex moved by
@@ -506,12 +1046,19 @@ const STACK_ORDERS: [[usize; 6]; 6] = [
 /// listed in `order`, indices into (lower cylinder, torus, upper cylinder,
 /// bore, bottom cap, top cap).
 fn stacked_ring(starts: [f64; 4], order: [usize; 6]) -> (String, f64) {
-    stacked_ring_split(starts, false, &order)
+    stacked_ring_split(starts, false, &order, None)
 }
 
 /// [`stacked_ring`], its lower cylinder band split, when `split`, into two
-/// bands at its middle by a circle starting at `+x`, listed as face 6.
-fn stacked_ring_split(starts: [f64; 4], split: bool, order: &[usize]) -> (String, f64) {
+/// bands at its middle by a circle starting at `+x`, listed as face 6, and
+/// one of the torus band's parallels tagged `FACE_OUTER_BOUND` as
+/// [`Step::tagged_wall`] says.
+fn stacked_ring_split(
+    starts: [f64; 4],
+    split: bool,
+    order: &[usize],
+    tagged_upper: Option<bool>,
+) -> (String, f64) {
     let h = MINOR * HALF_SPAN.sin();
     let radius = MAJOR + MINOR * HALF_SPAN.cos();
     let (bottom, top) = (-h - STACK_LENGTH, h + STACK_LENGTH);
@@ -538,7 +1085,15 @@ fn stacked_ring_split(starts: [f64; 4], split: bool, order: &[usize]) -> (String
             true,
             false,
         ),
-        step.wall(torus, true, lower_torus, upper_torus, true, false),
+        step.tagged_wall(
+            torus,
+            true,
+            lower_torus,
+            upper_torus,
+            true,
+            false,
+            tagged_upper,
+        ),
         step.wall(wall, true, upper_torus, free_top, true, false),
         step.wall(bore, false, bore_bottom, bore_top, false, false),
         step.cap(bottom, false, free_bottom, bore_bottom),
@@ -588,7 +1143,7 @@ fn a_torus_band_between_cylinder_bands_imports_in_any_face_order() {
         for at in [0, 6] {
             let mut order = order.to_vec();
             order.insert(at, 6);
-            let (step, _) = stacked_ring_split([0.0, 0.01, 0.0, 0.0], true, &order);
+            let (step, _) = stacked_ring_split([0.0, 0.01, 0.0, 0.0], true, &order, None);
             let error = refusal(&step);
             assert!(
                 matches!(&error, IoError::ParseError { reason }
