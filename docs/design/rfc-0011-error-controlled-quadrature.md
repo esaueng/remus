@@ -827,10 +827,20 @@ under a hole into the reading, overflowed where a sum fitted, and, retried
 in units of a power of two, returned zero for a volume of `−3.3e-171`
 about `(1e160, 0, 1e-170)` and `NaN` for a mixed moment about
 `(4e154, 0.55, 0)`. Summing about the caller's reference has no move to
-go wrong: a sum is finite exactly where the fixed rule's is, sample for
-sample, and is that sum to the rule's accuracy. The second witness's
-mixed moment, `−4e307`, is `NaN` in the fixed rule too (`pₓ²` overflows
-in every sample), so it stays `NaN`.
+go wrong. Its abscissae are not the fixed rule's, though, so a sum can
+still overflow where the fixed rule's does not (a Kronrod abscissa near
+`u = 0` on `(2u / (1 + u), v, 0)`, where the Jacobian nears 2, about
+`z = 9.05e307`), or lose its value to subnormal offsets (about
+`z = 1.3e-320`). Such a sum is the fixed rule's: after the error-controlled
+reading, the fixed rule reads the face again, and each sum that is not
+finite, or every sum after a sample's offset was subnormal, takes its
+value. The area, vector area and every decision stay the error-controlled
+rule's. A sum is therefore finite wherever the fixed rule's is, and where
+the error-controlled rule cannot form it, it is `main`'s. Where the true
+value is past `f64` and the fixed rule's reading of it is not, that
+reading stands, as on `main`. The second witness's mixed moment, `−4e307`,
+is `NaN` in the fixed rule too (`pₓ²` overflows in every sample), so it
+stays `NaN`.
 
 `R₀` decides only the refinement, so a poor `R₀` costs at most a fallback
 to the fixed rule. It was first the carrier's point at the middle of the
@@ -840,10 +850,12 @@ and then a trim vertex clamped into the box: a pocket written from
 high inside the pocket, and the face fell back. The vertex is now first
 brought a whole period into the box.
 
-The face cache moves a fixed-rule volume term to another reference as
-`V − d · N / 3`, which can overflow where both volumes fit (about
-`z = −3e307` and `+3e307` on a face of area 16). This is the cache's
-existing behaviour on `main` for every rule and is left as it is.
+The face cache moves a volume term to another reference as
+`V − d · N / 3`. Where that overflows, it forms `d · N / 3` in units of a
+power of two near `d`'s size and scales it back, which serves the cold
+volume about `z = −1e307` from an entry about `+1e307`. Where `d` itself
+overflows (`z = −3e307` to `+3e307`) the cache still serves infinity, as
+`main` does.
 
 **The counting pass counts the chords' lines too.** `main` counted the
 lines its chord spans need and refused a face over the budget. The curved
@@ -913,7 +925,10 @@ windows start two periods apart (at `6.2` and `0.2 − 2π`), which read one
 row two periods apart, where the sweep compares copies a period apart
 only. Each loop's segments are now moved by the whole periods that bring
 its window within half a period of the first loop's, so any two loops
-read one row at most a period apart.
+read one row at most a period apart. A segment keeps the shape it has
+where its loop reads it; one shorter than the rounding where it is moved
+collapses onto one `u` and is then taken to conflict with whatever it
+meets.
 
 On the holder, the first change moves no NURBS face's reading by more
 than 3.2e-16 and the volume by 5.1e-12; the later ones move none by more

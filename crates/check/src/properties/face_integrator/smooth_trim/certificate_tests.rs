@@ -363,3 +363,77 @@ fn sweep_matches_every_pair_with_windows_periods_apart() {
     }
     assert!(with_conflicts > 30, "{with_conflicts}");
 }
+
+/// Round 3 of the re-check, finding 1: a pocket segment `2⁻⁵²` long near
+/// `u = 0.125`, moved a period up into the outer loop's window, rounds to
+/// one `u`. It was then left out of the certificate, so the outer loop's
+/// cubic, `0.575` at the row, crossed the pocket's chord at `0.54` while its
+/// own chord read `0.5`. The segment keeps its shape, and once collapsed
+/// conflicts with whatever it meets.
+#[test]
+fn a_segment_collapsed_by_its_period_move_still_counts() {
+    let points = |p: &[(f64, f64)]| {
+        p.iter()
+            .map(|&(u, v)| Point2::new(u, v))
+            .collect::<Vec<_>>()
+    };
+    let tiny = f64::EPSILON;
+    let mut outer = UvLoop::new(
+        points(&[
+            (TAU + 0.025, 0.0),
+            (TAU + 0.225, 1.0),
+            (TAU + 0.325, 1.1),
+            (TAU + 0.325, 2.0),
+            (TAU + 0.025, 2.0),
+        ]),
+        false,
+        false,
+    );
+    outer.corners = (0..5).map(|i| i != 1).collect();
+    let hole = UvLoop::new(
+        points(&[
+            (0.125, 0.54),
+            (0.125 + tiny, 0.54),
+            (0.125 + tiny, 0.7),
+            (0.125, 0.7),
+        ]),
+        false,
+        false,
+    );
+    let loops = [(&outer, false), (&hole, false)];
+    let mut slopes: Vec<Vec<Option<(f64, f64)>>> = loops
+        .iter()
+        .map(|&(l, wraps)| {
+            (0..l.points.len())
+                .map(|i| l.hermite_slopes(i, wraps))
+                .collect()
+        })
+        .collect();
+    assert!(slopes[0][0].is_some());
+    let failed = conflicts(&loops, &slopes, true);
+    assert!(failed.contains(&(0, 0)), "{failed:?}");
+    for (l, i) in failed {
+        slopes[l][i] = None;
+    }
+    let row = 0.125 + tiny / 2.0;
+    let read = |k: usize| {
+        let (l, wraps) = loops[k];
+        let curves = LoopCurves {
+            slopes: slopes[k].clone(),
+        };
+        let mut cuts = Vec::new();
+        l.for_each_curved_crossing(None, &curves, row, true, wraps, |chord, limit| {
+            cuts.push((chord, limit));
+        });
+        cuts
+    };
+    let low = |cuts: &[(f64, f64)]| {
+        cuts.iter()
+            .copied()
+            .find(|c| c.0 < 0.6)
+            .expect("the loop crosses the row below 0.6")
+    };
+    let (outer_cut, hole_cut) = (low(&read(0)), low(&read(1)));
+    assert!(outer_cut.0 < hole_cut.0, "{outer_cut:?} {hole_cut:?}");
+    assert!(outer_cut.1 < hole_cut.1, "{outer_cut:?} {hole_cut:?}");
+}

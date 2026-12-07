@@ -470,13 +470,10 @@ fn certificate_segments(
             _ => 0.0,
         };
         for i in 0..l.points.len() {
-            let (mut a, mut b) = l.crossing_segment(i, wraps);
+            let (a, b) = l.crossing_segment(i, wraps);
             u_max = u_max.max(a.x().abs()).max(b.x().abs());
-            if periods != 0.0 {
-                a = Point2::new(TAU.fma(-periods, a.x()), a.y());
-                b = Point2::new(TAU.fma(-periods, b.x()), b.y());
-            }
             v_max = v_max.max(a.y().abs()).max(b.y().abs());
+            // The segment's shape, read where the loop reads it.
             let h = b.x() - a.x();
             if h == 0.0 {
                 // Never crossed (each segment is half-open in `u`).
@@ -485,6 +482,17 @@ fn certificate_segments(
             let secant = (b.y() - a.y()) / h;
             let departure =
                 slopes[li][i].map_or(0.0, |(ma, mb)| (ma - secant).abs().max((mb - secant).abs()));
+            // Moved by whole periods, a segment shorter than the rounding
+            // there collapses to one `u`: its chord then reads `NaN`, which
+            // [`conflict`] takes as a conflict with any segment it meets.
+            let (a, b) = if periods == 0.0 {
+                (a, b)
+            } else {
+                (
+                    Point2::new(TAU.fma(-periods, a.x()), a.y()),
+                    Point2::new(TAU.fma(-periods, b.x()), b.y()),
+                )
+            };
             segments.push(Segment {
                 owner: (li, i),
                 a,
@@ -568,7 +576,11 @@ fn pair_conflicts(
         return false;
     }
     let ((p_lo, p_hi), (q_lo, q_hi)) = (p.u_extent(), q.u_extent());
-    let (overlap, margin) = if p.owner.0 == q.owner.0 || reach == 0.0 {
+    // A segment moved by whole periods onto one `u` (see
+    // `certificate_segments`) is compared over the reach too, as one of
+    // another loop is.
+    let collapsed = !(p_hi > p_lo && q_hi > q_lo);
+    let (overlap, margin) = if (p.owner.0 == q.owner.0 && !collapsed) || reach == 0.0 {
         ((p_lo.max(q_lo), p_hi.min(q_hi)), margin)
     } else {
         let drift = reach * (p.secant.abs() + q.secant.abs());

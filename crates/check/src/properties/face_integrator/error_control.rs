@@ -69,6 +69,12 @@ pub(super) struct Outcome {
     pub(super) lines: usize,
     /// Cells bisected.
     pub(super) splits: usize,
+    /// Whether the fixed rule must read some of the reading's caller's sums
+    /// (`Accumulator::out`): one is not finite (the fixed rule then reads
+    /// those), or a sample's offset from the caller's reference was
+    /// subnormal (it reads them all). Its area, vector area and decisions
+    /// stand.
+    pub(super) caller_sums_unread: bool,
 }
 
 /// One attempt's inputs besides its rows.
@@ -300,6 +306,7 @@ fn read_cell(
         for (sum, term) in kronrod.out.iter_mut().zip(reading.out) {
             *sum += term;
         }
+        kronrod.out_subnormal |= reading.out_subnormal;
         let bound = row_magnitude(&reading, requested);
         for (m, b) in magnitude.iter_mut().zip(bound) {
             *m += node.w * h.abs() * b;

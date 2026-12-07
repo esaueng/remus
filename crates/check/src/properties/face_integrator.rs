@@ -5181,6 +5181,11 @@ macro_rules! accumulate_normal {
     };
 }
 
+/// Whether any component of `v` is subnormal.
+fn has_subnormal(v: Vec3) -> bool {
+    v.0.iter().any(|c| c.is_subnormal())
+}
+
 /// Running totals of a face's contribution over quadrature abscissae.
 #[derive(Clone, Default)]
 struct Accumulator {
@@ -5232,6 +5237,9 @@ struct Accumulator {
     /// Kronrod weight times the cell's half width), folded into the sample
     /// as the fixed rule folds its `u` weight.
     out_weight: f64,
+    /// Whether a sample's offset from [`Self::out_reference`] had a
+    /// subnormal component, whose products [`Self::out`] may have lost.
+    out_subnormal: bool,
 }
 
 impl Accumulator {
@@ -5265,6 +5273,7 @@ impl Accumulator {
         for (sum, term) in self.out.iter_mut().zip(other.out) {
             *sum += term;
         }
+        self.out_subnormal |= other.out_subnormal;
     }
 
     /// Add one abscissa's contribution, weighted by `w` (which already carries
@@ -5304,7 +5313,9 @@ impl Accumulator {
         self.track_offset(p);
         self.bound_n += w.abs() * error_control::scaled_length(n);
         if let Some(reference) = self.out_reference {
-            self.out[0] += w * self.out_weight * (point - reference).dot(n) / 3.0;
+            let p = point - reference;
+            self.out_subnormal |= has_subnormal(p);
+            self.out[0] += w * self.out_weight * p.dot(n) / 3.0;
         }
     }
 
@@ -5328,6 +5339,7 @@ impl Accumulator {
         // them whatever the request, so a volume-only reading takes a full
         // reading's volume bit for bit.
         let p = point - reference;
+        self.out_subnormal |= has_subnormal(p);
         let w = w * self.out_weight;
         let out = &mut self.out;
         out[0] += w * p.dot(n) / 3.0;
@@ -6303,6 +6315,8 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
     // `main`'s lines: counted by the preflight, or bounded by the bound
     // that let it skip the count.
     let mut main_lines = None;
+    // An error-controlled reading whose caller's sums the fixed rule reads.
+    let mut caller_sums_of: Option<Accumulator> = None;
     for preflight in [true, false] {
         // The counting pass only decides the refusal; a face whose lines
         // are bounded under the budget cannot be refused.
@@ -6339,10 +6353,15 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
                 crate::perf::add_knot_aligned_lines(outcome.lines);
                 crate::perf::add_error_controlled_face(outcome.reading.is_none(), outcome.splits);
                 if let Some(reading) = outcome.reading {
-                    if !AREA_ONLY {
-                        rule.record_flux(reading.flux(sign));
+                    if !outcome.caller_sums_unread {
+                        if !AREA_ONLY {
+                            rule.record_flux(reading.flux(sign));
+                        }
+                        return Ok(Some(reading.finish(sign)));
                     }
-                    return Ok(Some(reading.finish(sign)));
+                    // Its area, vector area and every decision stand; the
+                    // fixed rule below reads the caller's sums.
+                    caller_sums_of = Some(reading);
                 }
             }
         }
@@ -6480,6 +6499,34 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
             crate::perf::add_knot_aligned_lines(lines);
         }
     }
+    // A sum the error-controlled rule could not form takes the fixed rule's;
+    // after a subnormal offset, every sum does.
+    let acc = match caller_sums_of {
+        Some(mut reading) => {
+            let all = reading.out_subnormal;
+            for (sum, fixed) in [
+                (&mut reading.vol, acc.vol),
+                (&mut reading.mx, acc.mx),
+                (&mut reading.my, acc.my),
+                (&mut reading.mz, acc.mz),
+                (&mut reading.qxx, acc.qxx),
+                (&mut reading.qyy, acc.qyy),
+                (&mut reading.qzz, acc.qzz),
+                (&mut reading.qxy, acc.qxy),
+                (&mut reading.qxz, acc.qxz),
+                (&mut reading.qyz, acc.qyz),
+                (&mut reading.cx, acc.cx),
+                (&mut reading.cy, acc.cy),
+                (&mut reading.cz, acc.cz),
+            ] {
+                if all || !sum.is_finite() {
+                    *sum = fixed;
+                }
+            }
+            reading
+        }
+        None => acc,
+    };
     if !AREA_ONLY {
         rule.record_flux(acc.flux(sign));
     }
@@ -6813,10 +6860,18 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
     if !AREA_ONLY && let Some(reading) = outcome.reading.as_mut() {
         // The reading about `R₀` is finite (the rule returns none
         // otherwise), so whether the face falls back is settled there. The
-        // caller's sums overflow only where the fixed rule's do, sample by
-        // sample.
+        // caller's sums are summed at other abscissae than the fixed rule's,
+        // so where one of them is not finite, or a sample's offset from the
+        // caller's reference was subnormal, the caller reads those sums from
+        // the fixed rule ([`error_control::Outcome::caller_sums_unread`]):
+        // those that are not finite, or all of them after a subnormal
+        // offset. The test reads every sum whatever the request, so a
+        // volume-only reading still takes a full reading's volume.
+        outcome.caller_sums_unread =
+            reading.out_subnormal || !reading.out.iter().all(|x| x.is_finite());
         let [vol, mx, my, mz, qxx, qyy, qzz, qxy, qxz, qyz, cx, cy, cz] = reading.out;
         let (area, nx, ny, nz) = (reading.area, reading.nx, reading.ny, reading.nz);
+        let out_subnormal = reading.out_subnormal;
         *reading = if rule.moments == MomentRequest::Full {
             Accumulator {
                 moments: rule.moments,
@@ -6837,6 +6892,7 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
                 nx,
                 ny,
                 nz,
+                out_subnormal,
                 ..Accumulator::default()
             }
         } else {
@@ -6847,6 +6903,7 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
                 nx,
                 ny,
                 nz,
+                out_subnormal,
                 ..Accumulator::default()
             }
         };
@@ -7077,7 +7134,9 @@ fn add_ruled_generator(
         acc.track_offset(p1 - reference);
         acc.bound_n += weight.abs() * length;
         if let Some(out_reference) = acc.out_reference {
-            acc.out[0] += weight * acc.out_weight * (p0 - out_reference).dot(n) / 3.0;
+            let p = p0 - out_reference;
+            acc.out_subnormal |= has_subnormal(p);
+            acc.out[0] += weight * acc.out_weight * p.dot(n) / 3.0;
         }
     }
     acc.vol += weight * (p0 - reference).dot(n) / 3.0;

@@ -940,8 +940,8 @@ fn read_near_and_far(
 /// reading reads it alike, its `|p|³` moments overflowing as the fixed
 /// rule's do. About references 1e308 away the face-wide sums would
 /// overflow; the rule refines about a point of the face instead, so it
-/// reads these faces as it reads them nearby, and the moved volume
-/// overflows only where it does not fit.
+/// reads these faces as it reads them nearby (the same area), and a sum
+/// it cannot form about the caller's reference is the fixed rule's.
 #[test]
 fn non_finite_values_fall_back_to_the_fixed_rule() {
     // x = u / (0.05 + 0.95 u), z = u, y = v.
@@ -1045,10 +1045,16 @@ fn non_finite_values_fall_back_to_the_fixed_rule() {
     .unwrap();
     let uv = uv_of(&[(0.0, 0.0), (d, 0.0), (d, 1.0), (0.0, 1.0)]);
     // Vector area `(1, 0, 0.001) × (0, 5.4, 0)`: about `z = −1e308` the
-    // volume is `1e308 · 5.4 / 3`, past `f64`, and only it overflows.
-    let (near, far) = read_near_and_far(&s, &uv, Point3::new(0.0, 0.0, -1e308));
+    // volume is `1e308 · 5.4 / 3`, past `f64`, and the error-controlled sum
+    // overflows. A sum it cannot form is the fixed rule's, as on `main`:
+    // here a finite reading of that rule's own accuracy.
+    let far_reference = Point3::new(0.0, 0.0, -1e308);
+    let (near, far) = read_near_and_far(&s, &uv, far_reference);
     assert_eq!(far.area.to_bits(), near.area.to_bits());
-    assert!(far.volume.is_infinite(), "volume {:e}", far.volume);
+    let fixed = with_fixed_rule(|| read(&s, &uv, 3, MomentRequest::SignedVolume, far_reference))
+        .unwrap()
+        .unwrap();
+    assert_eq!(far.volume.to_bits(), fixed.volume.to_bits());
 }
 
 /// A full reading and a volume-only one refine alike, so the full reading
@@ -1823,5 +1829,94 @@ fn a_vertex_a_period_away_is_read_on_the_face() {
         ("centroid_x", c.centroid_x),
     ] {
         assert!(value.abs() < 1e-12, "{name} {value:e}");
+    }
+}
+
+/// A circular hole of radius `0.125` about `(0.5, 0.5)`, marked as the
+/// sampler marks it.
+fn centred_hole() -> FaceUv {
+    let mut uv = unit_square();
+    uv.pockets = vec![marked(
+        &(0..64)
+            .map(|k| {
+                let t = std::f64::consts::TAU * f64::from(k) / 64.0;
+                (
+                    0.125f64.mul_add(t.cos(), 0.5),
+                    0.125f64.mul_add(t.sin(), 0.5),
+                    k == 0,
+                )
+            })
+            .collect::<Vec<_>>(),
+    )];
+    smooth_trim::mark_turns(&mut uv);
+    uv
+}
+
+/// Round 3 of the re-check, findings 2 and 4: the error-controlled rule's
+/// abscissae are not the fixed rule's, so its own sums of the caller's
+/// reading can overflow or underflow where the fixed rule's do not. On
+/// `(2u / (1 + u), v, 0)` about `(0, 0, 9.05e307)` a Kronrod abscissa near
+/// `u = 0`, where the Jacobian nears 2, overflowed `p · n` while the fixed
+/// rule read `−2.87e307`; on a uniform sheet about `(0, 0, 1.3e-320)` the
+/// subnormal offsets lost the whole volume. Where a sum is not finite or an
+/// offset is subnormal, the caller's sums are the fixed rule's, bit for bit;
+/// the area and every decision stay the error-controlled rule's.
+#[test]
+fn caller_sums_out_of_range_are_read_by_the_fixed_rule() {
+    let rational = NurbsSurface::new(
+        1,
+        1,
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        [0.0, 1.0]
+            .iter()
+            .map(|&x| {
+                [0.0, 0.5, 1.0]
+                    .iter()
+                    .map(|&y| Point3::new(x, y, 0.0))
+                    .collect()
+            })
+            .collect(),
+        vec![vec![1.0; 3], vec![2.0; 3]],
+    )
+    .unwrap();
+    let uniform = sheet(
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+    );
+    let uv = centred_hole();
+    for (k, (s, reference)) in [
+        (&rational, Point3::new(0.0, 0.0, 9.05e307)),
+        (&uniform, Point3::new(0.0, 0.0, 1.3e-320)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let near = read(s, &uv, 5, MomentRequest::Full, Point3::new(0.0, 0.0, -1.0))
+            .unwrap()
+            .unwrap();
+        for (name, moments) in [
+            ("signed volume", MomentRequest::SignedVolume),
+            ("full", MomentRequest::Full),
+        ] {
+            let (c, work) = counted(|| read(s, &uv, 5, moments, reference));
+            let c = c.unwrap().unwrap();
+            if let Some(work) = work {
+                assert_eq!((work.faces, work.fallbacks), (1, 0), "{k} {name}");
+            }
+            assert_eq!(c.area.to_bits(), near.area.to_bits(), "{k} {name}");
+            let fixed = with_fixed_rule(|| read(s, &uv, 5, moments, reference))
+                .unwrap()
+                .unwrap();
+            assert!(
+                c.volume.is_finite() && c.volume != 0.0,
+                "{k} {name}: {:e}, fixed {:e}",
+                c.volume,
+                fixed.volume
+            );
+            assert_eq!(c.volume.to_bits(), fixed.volume.to_bits(), "{k} {name}");
+            assert_eq!(finite_sums(&c)[1..], finite_sums(&fixed)[1..], "{k} {name}");
+        }
     }
 }

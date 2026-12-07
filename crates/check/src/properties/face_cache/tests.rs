@@ -546,6 +546,11 @@ fn anchor_of(topo: &Topology, face: FaceId) -> Point3 {
 /// The plane `z = 0` over the unit square on the steep rational carrier
 /// `(100u / (1 + 99u), v, 0)`, `v` knot at ½ (review of RFC 0011 stage 2).
 fn steep_plane(topo: &mut Topology, size: f64) -> FaceId {
+    weighted_plane(topo, size, 100.0)
+}
+
+/// [`steep_plane`] with the far side's weight `far`.
+fn weighted_plane(topo: &mut Topology, size: f64, far: f64) -> FaceId {
     let cps = (0..2)
         .map(|i| {
             [0.0, 0.5, 1.0]
@@ -560,7 +565,7 @@ fn steep_plane(topo: &mut Topology, size: f64) -> FaceId {
         vec![0.0, 0.0, 1.0, 1.0],
         vec![0.0, 0.0, 0.5, 1.0, 1.0],
         cps,
-        vec![vec![1.0; 3], vec![100.0; 3]],
+        vec![vec![1.0; 3], vec![far; 3]],
     )
     .unwrap();
     let corners = [
@@ -662,6 +667,41 @@ fn far_references_keep_the_area_cold_and_cached() {
         );
         assert_eq!(cold.area.to_bits(), cold_near.area.to_bits());
         assert_eq!(served.area.to_bits(), cold.area.to_bits());
+    });
+}
+
+/// A uniform `size × size` NURBS sheet in `z = 0`.
+fn flat_sheet(topo: &mut Topology, size: f64) -> FaceId {
+    weighted_plane(topo, size, 1.0)
+}
+
+/// Round 3 of the RFC 0011 re-check, finding 3: a volume term cached about
+/// `z = +1e307` and served about `z = −1e307`. Both cold volumes fit
+/// (`∓5.3e307`), but the move's `2e307 · 16` does not: the cache forms it
+/// in units of a power of two and serves the cold volume.
+#[test]
+fn opposite_far_references_serve_the_cold_volume() {
+    face_integrator::with_error_control_forced(|| {
+        let mut topo = Topology::new();
+        let face = flat_sheet(&mut topo, 4.0);
+        let (up, down) = (Point3::new(0.0, 0.0, 1e307), Point3::new(0.0, 0.0, -1e307));
+        let cold = cold_volume(&topo, face, down);
+        assert!(cold.volume.is_finite(), "{:e}", cold.volume);
+        let mut cache = FaceIntegralCache::new();
+        cache
+            .integrate_face_volume_about(&topo, face, 5, up)
+            .unwrap();
+        let served = cache
+            .integrate_face_volume_about(&topo, face, 5, down)
+            .unwrap();
+        assert_eq!(cache.stats().rereferenced, 1);
+        assert_eq!(served.area.to_bits(), cold.area.to_bits());
+        assert!(
+            ((served.volume - cold.volume) / cold.volume).abs() < 1e-14,
+            "{:e} vs {:e}",
+            served.volume,
+            cold.volume
+        );
     });
 }
 
