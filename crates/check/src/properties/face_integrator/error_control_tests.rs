@@ -62,7 +62,21 @@ fn rule(
     }
 }
 
+/// One face's reading by the error-controlled rule wherever it can read it,
+/// even where its row count would leave the face to the fixed rule: these
+/// tests are of the rule itself. [`read_gated`] reads as production does.
 fn read(
+    s: &NurbsSurface,
+    uv: &FaceUv,
+    order: usize,
+    moments: MomentRequest,
+    reference: Point3,
+) -> Reading {
+    with_error_control_forced(|| read_gated(s, uv, order, moments, reference))
+}
+
+/// One face's reading as production reads it.
+fn read_gated(
     s: &NurbsSurface,
     uv: &FaceUv,
     order: usize,
@@ -1199,6 +1213,68 @@ fn orders_past_the_tables_read_as_the_largest() {
         );
         let past = read(&s, &unit_square(), usize::MAX, moments, reference);
         assert_eq!(bits(&past), bits(&largest));
+    }
+}
+
+/// Error control reads a face only where its first pass needs fewer `u` rows
+/// than the fixed rule: on a sampled hole, whose every sample breaks the
+/// fixed rule's `u`. A face read as its parameter rectangle, or trimmed by a
+/// polygon of a few vertices, needs `2m + 1` Kronrod rows per cell against
+/// `order` Gauss rows, and is read by the fixed rule bit for bit (a helical
+/// gear's volume took 1.6 times `main`'s time before this gate).
+#[test]
+fn error_control_reads_only_where_it_reads_fewer_rows() {
+    let reference = Point3::new(0.13, -0.27, 0.41);
+    let polygon = uv_of(&[
+        (0.0, 0.0),
+        (1.0, 0.0),
+        (1.0, 0.51),
+        (0.06, 0.51),
+        (0.06, 1.0),
+        (0.015, 1.0),
+        (0.015, 0.51),
+        (0.0, 0.51),
+    ]);
+    for (label, s, uv) in [
+        ("rectangle, 8 x 8 spans", grid(8, 8, 1.0), unit_square()),
+        ("rectangle, steep", steep(100.0), unit_square()),
+        ("few-vertex polygon", steep(100.0), polygon),
+    ] {
+        for order in [3, 5, 8] {
+            let (fixed, _) = counted(|| {
+                with_fixed_rule(|| read_gated(&s, &uv, order, MomentRequest::Full, reference))
+            });
+            let (gated, work) =
+                counted(|| read_gated(&s, &uv, order, MomentRequest::Full, reference));
+            assert_eq!(bits(&gated), bits(&fixed), "{label}, order {order}");
+            if let Some(work) = work {
+                assert_eq!(work.faces, 0, "{label}, order {order}");
+            }
+        }
+    }
+
+    let s = steep(1.0);
+    let mut uv = unit_square();
+    uv.pockets = vec![marked(
+        &(0..128)
+            .map(|k| {
+                let t = std::f64::consts::TAU * f64::from(k) / 128.0;
+                (
+                    0.3f64.mul_add(t.cos(), 0.5),
+                    0.3f64.mul_add(t.sin(), 0.42),
+                    k == 0,
+                )
+            })
+            .collect::<Vec<_>>(),
+    )];
+    smooth_trim::mark_turns(&mut uv);
+    for order in [3, 5, 8] {
+        let forced = read(&s, &uv, order, MomentRequest::Full, reference);
+        let (gated, work) = counted(|| read_gated(&s, &uv, order, MomentRequest::Full, reference));
+        assert_eq!(bits(&gated), bits(&forced), "sampled hole, order {order}");
+        if let Some(work) = work {
+            assert_eq!((work.faces, work.fallbacks), (1, 0), "order {order}");
+        }
     }
 }
 

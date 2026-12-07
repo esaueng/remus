@@ -35,6 +35,9 @@ use remus_math::vec::Point2;
 use super::loop_index::IntervalIndex;
 use super::{FaceUv, UvLoop, UvTrim};
 
+#[cfg(test)]
+mod certificate_tests;
+
 /// A sample whose polygon turns by more than this many radians, in the face's
 /// `(u, v)` normalized to its bounding box, is a corner even when the sampler
 /// reports no junction there: a second line of defence for a junction the
@@ -383,47 +386,24 @@ fn conflicts(
     slopes: &[Vec<Option<(f64, f64)>>],
     u_periodic: bool,
 ) -> Vec<(usize, usize)> {
-    let mut segments = Vec::new();
-    let mut v_max = 0.0_f64;
-    for (li, &(l, wraps)) in loops.iter().enumerate() {
-        if l.points.len() < 2 {
-            continue;
-        }
-        for i in 0..l.points.len() {
-            let (a, b) = l.crossing_segment(i, wraps);
-            v_max = v_max.max(a.y().abs()).max(b.y().abs());
-            let h = b.x() - a.x();
-            if h == 0.0 {
-                // Never crossed (each segment is half-open in `u`).
-                continue;
-            }
-            let secant = (b.y() - a.y()) / h;
-            let departure =
-                slopes[li][i].map_or(0.0, |(ma, mb)| (ma - secant).abs().max((mb - secant).abs()));
-            segments.push(Segment {
-                owner: (li, i),
-                a,
-                b,
-                secant,
-                departure,
-                deviation: h.abs() * departure / 4.0,
-            });
-        }
-    }
-    let margin = 64.0 * f64::EPSILON * v_max.max(1.0);
-    let shifts: &[f64] = if u_periodic {
+    let (segments, margin) = certificate_segments(loops, slopes);
+    // A copy a period away meets an unshifted segment only when the
+    // segments span more than a period: otherwise every copy starts past
+    // every unshifted end (or ends before every start), rounding included,
+    // since the copies' ends are those same sums. Copies of one shift only
+    // repeat the unshifted pairs.
+    let (u_lo, u_hi) = segments
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), s| {
+            let (a, b) = s.u_extent();
+            (lo.min(a), hi.max(b))
+        });
+    let shifts: &[f64] = if u_periodic && !(u_lo + TAU >= u_hi && u_hi - TAU <= u_lo) {
         &[0.0, TAU, -TAU]
     } else {
         &[0.0]
     };
-    // (segment, shift) entries ordered by the start of their `u` extent.
-    let mut entries: Vec<(usize, f64)> = (0..segments.len())
-        .flat_map(|k| shifts.iter().map(move |&shift| (k, shift)))
-        .collect();
-    entries.compact_sort_by(|x, y| {
-        let start = |&(k, shift): &(usize, f64)| segments[k].u_extent().0 + shift;
-        start(x).total_cmp(&start(y))
-    });
+    let entries = entries_by_start(&segments, shifts);
     let mut failed = vec![false; segments.len()];
     let mut active: Vec<(usize, f64)> = Vec::new();
     for &(k, shift) in &entries {
@@ -463,6 +443,80 @@ fn conflicts(
         .zip(failed)
         .filter_map(|(segment, failed)| failed.then_some(segment.owner))
         .collect()
+}
+
+/// Every segment the certificate compares (each crossed in `u`), with the
+/// margin it allows for rounding.
+fn certificate_segments(
+    loops: &[(&UvLoop, bool)],
+    slopes: &[Vec<Option<(f64, f64)>>],
+) -> (Vec<Segment>, f64) {
+    let mut segments = Vec::new();
+    let mut v_max = 0.0_f64;
+    for (li, &(l, wraps)) in loops.iter().enumerate() {
+        if l.points.len() < 2 {
+            continue;
+        }
+        for i in 0..l.points.len() {
+            let (a, b) = l.crossing_segment(i, wraps);
+            v_max = v_max.max(a.y().abs()).max(b.y().abs());
+            let h = b.x() - a.x();
+            if h == 0.0 {
+                // Never crossed (each segment is half-open in `u`).
+                continue;
+            }
+            let secant = (b.y() - a.y()) / h;
+            let departure =
+                slopes[li][i].map_or(0.0, |(ma, mb)| (ma - secant).abs().max((mb - secant).abs()));
+            segments.push(Segment {
+                owner: (li, i),
+                a,
+                b,
+                secant,
+                departure,
+                deviation: h.abs() * departure / 4.0,
+            });
+        }
+    }
+    (segments, 64.0 * f64::EPSILON * v_max.max(1.0))
+}
+
+/// Every `(segment, shift)` copy ordered by the start of its `u` extent.
+///
+/// The segments are sorted once by start, and the copies merged: adding one
+/// shift to every start keeps their order (rounding is monotone), so each
+/// copy is already sorted. Copies with equal starts may come in any order;
+/// [`conflicts`] compares every overlapping pair whatever the order.
+fn entries_by_start(segments: &[Segment], shifts: &[f64]) -> Vec<(usize, f64)> {
+    let mut base: Vec<(f64, usize)> = segments
+        .iter()
+        .enumerate()
+        .map(|(k, segment)| (segment.u_extent().0, k))
+        .collect();
+    // hot: once per sampled trim read, over every segment; the comparator
+    // sort was most of a helical gear's certification. Keys are distinct
+    // (the index breaks ties), so the unstable sort's order is determined.
+    #[allow(clippy::disallowed_methods)]
+    base.sort_unstable_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+    let mut entries = Vec::with_capacity(base.len() * shifts.len());
+    let mut cursors = vec![0_usize; shifts.len()];
+    loop {
+        let mut best: Option<(usize, f64)> = None;
+        for (j, &shift) in shifts.iter().enumerate() {
+            if let Some(&(start, _)) = base.get(cursors[j]) {
+                let key = start + shift;
+                if best.is_none_or(|(_, b)| key.total_cmp(&b).is_lt()) {
+                    best = Some((j, key));
+                }
+            }
+        }
+        let Some((j, _)) = best else {
+            break;
+        };
+        entries.push((base[cursors[j]].1, shifts[j]));
+        cursors[j] += 1;
+    }
+    entries
 }
 
 /// Whether two segments overlapping in `u` over `overlap` could swap order
@@ -587,7 +641,12 @@ impl UvTrim<'_> {
         for c in pairs.iter_mut() {
             c.1 = c.1.clamp(v0, v1);
         }
-        pairs.compact_sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        // hot: every row of every sampled trim's reading (the chord path's
+        // `v_spans_into` sort, as hot); `compact_sort_by` took a fifth of a
+        // helical gear's cylinder face reading. The std stable sort orders
+        // exactly as `compact_sort_by` does.
+        #[allow(clippy::disallowed_methods)]
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
 
         // The fixed rule's merge width, on the chord values that decide
         // membership.

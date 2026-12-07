@@ -595,6 +595,12 @@ fn steep_plane(topo: &mut Topology) -> FaceId {
 /// 5: the signed volume and the full reading agree bit for bit.
 #[test]
 fn far_volume_terms_read_alike_cold_and_cached() {
+    // The face is read as its parameter rectangle, which production leaves
+    // to the fixed rule; force the error-controlled rule this is about.
+    face_integrator::with_error_control_forced(far_volume_terms_read_alike);
+}
+
+fn far_volume_terms_read_alike() {
     let mut topo = Topology::new();
     let face = steep_plane(&mut topo);
     let (near, far) = (Point3::new(0.0, 0.0, -1.0), Point3::new(0.0, 0.0, -1e104));

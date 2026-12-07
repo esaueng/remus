@@ -845,6 +845,36 @@ images on two carriers differ at `O(h²)`. This is within the accuracy the
 holder measurements state and is left as it is; a shared limit per edge
 would need the limits fitted in model space, outside this stage.
 
+**Error control runs only where it reads fewer rows.** The design ran it
+on every knot-aligned face. The operations suite's helical gear guard then
+failed: its 120 flank faces are untrimmed rectangles, whose fixed rule
+already reads one row set per knot cell, and the Kronrod pairing read
+`2m + 1` rows per cell where the fixed rule read `m`, 280 320 lines against
+`main`'s 163 840. The rule now returns no reading, before any row is read,
+for a face whose trim does not split its parameter box, and for any face
+whose first Kronrod rows (`2m + 1` per cell over its smooth breaks) are no
+fewer than the fixed rule's rows (`m` per cell over its own breaks). Such a
+face is read by the fixed rule as before, and counted neither as an
+error-controlled face nor as a fallback. The gate reads only break counts,
+so it depends on neither the reference nor the request. On the holder it
+leaves 23 of 32 faces to error control; the fixed rule reads the other
+nine in fewer lines, and the shift from `main` stays within the bounds
+below (worst face area 3.8e-8, volume 1.5e-7).
+
+**The curved limits' own cost.** Reading every sampled trim on its limits
+(the first change) cost the gear's 40 cylinder lands, which are read by
+the fixed rule on sampled helix trims, more than half again of their
+reading: the certificate sorted every segment three times with a boxed
+comparator on every reading, the row reading's tuple sort went through the
+same comparator, and the sample loop lost an inlining boundary. The
+certificate now sorts its segments once and merges the period copies
+(and leaves out copies that cannot meet an unshifted segment, on a trim
+spanning less than a period), and the hot sorts use the standard library.
+A differential oracle compares the sweep with every pair of segments at
+every period shift. What remains is reading two values per crossing: the
+gear's volume reads about 5% slower than on `main` (see the timing table
+below).
+
 On the holder, the first change moves no NURBS face's reading by more
 than 3.2e-16 and the volume by 5.1e-12; the later ones move none by more
 than the volume's 1.2e-12. The shift from `main` is that of §5.1. Gauss
@@ -852,23 +882,25 @@ lines, `main` against stage 2:
 
 | Workload | `main` | Stage 2 | Ratio |
 |---|---:|---:|---:|
-| Validation | 451 094 | 104 087 | 4.3× |
-| Volume | 721 747 | 400 033 | 1.8× |
-| Mass | 721 762 | 140 272 | 5.1× |
-| Face move | 451 094 | 104 087 | 4.3× |
+| Validation | 451 094 | 101 495 | 4.4× |
+| Volume | 721 747 | 359 889 | 2.0× |
+| Mass | 721 762 | 136 384 | 5.3× |
+| Face move | 451 094 | 101 495 | 4.4× |
+| Helical gear volume | 163 840 | 163 840 | 1.0× |
 
 Volume and validation read more lines than §5.1's prototype because their
 volume-only readings now refine on every group.
 
-Holder wall time, native `release` medians, `main` at `4f37486` against
-stage 2 on the same machine:
+Wall time, native `release` medians, `main` at `a201c38` against stage 2
+on the same machine, run interleaved:
 
 | Workload | `main` | Stage 2 | Ratio |
 |---|---:|---:|---:|
-| Validation | 269.1 ms | 173.8 ms | 1.55× |
-| Volume | 383.3 ms | 314.6 ms | 1.22× |
-| Mass | 645.7 ms | 357.8 ms | 1.80× |
-| Face move | 291.1 ms | 197.1 ms | 1.48× |
+| Holder validation | 266.2 ms | 144.0 ms | 1.85× |
+| Holder volume | 381.6 ms | 267.7 ms | 1.43× |
+| Holder mass | 646.5 ms | 298.3 ms | 2.17× |
+| Holder face move | 288.2 ms | 166.4 ms | 1.73× |
+| Helical gear volume | 105.1 ms | 111.0 ms | 0.95× |
 
 Volume still pays for `solid_volume`'s order-3/5 guard (§4); stage 3
 removes it.

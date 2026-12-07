@@ -5137,16 +5137,18 @@ fn sample_normal(du: Vec3, dv: Vec3) -> (Vec3, f64) {
 macro_rules! accumulate_normal {
     ($acc:ident, $point:ident, $n:ident, $n_len:ident, $w:ident, $reference:ident, $area_only:ident) => {
         $acc.area += $w * $n_len;
-        if $acc.bounds {
-            $acc.bound_n += $w.abs() * $n_len;
-        }
 
         if $area_only {
+            // The error-controlled rule's bounds, out of line so the fixed
+            // rule's sample path stays as small as it was.
+            if $acc.bounds {
+                $acc.record_area_bound($n_len, $w);
+            }
             return;
         }
         let p = $point - $reference;
         if $acc.bounds {
-            $acc.track_offset(p);
+            $acc.record_bounds(p, $n, $n_len, $w);
         }
 
         // Volume: (1/3) P dot N (unnormalized N includes Jacobian)
@@ -5180,18 +5182,6 @@ macro_rules! accumulate_normal {
         // The error-controlled rule reads about a point of the face and
         // moves the reading to the caller's reference
         // (`Accumulator::rereferenced`), which needs these sums too.
-        if $acc.bounds {
-            let wn = $n * $w;
-            $acc.extra[0] += p.x() * wn.x();
-            $acc.extra[1] += p.y() * wn.y();
-            $acc.extra[2] += p.z() * wn.z();
-            $acc.extra[3] += p.x() * p.y() * wn.x();
-            $acc.extra[4] += p.x() * p.z() * wn.x();
-            $acc.extra[5] += p.y() * p.z() * wn.y();
-            $acc.extra[6] += p.y() * wn.x();
-            $acc.extra[7] += p.z() * wn.x();
-            $acc.extra[8] += p.z() * wn.y();
-        }
     };
 }
 
@@ -5280,6 +5270,11 @@ impl Accumulator {
     /// `scratch` is thread-local reuse storage for the NURBS derivative
     /// solve; other surfaces ignore it. Callers must not share one scratch
     /// across threads.
+    // Measured: left to the compiler, the per-sample call stays out of
+    // line in the fixed rule's row loop, which cost a helical gear's
+    // cylinder faces a tenth of their reading.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn add<S: ParametricSurface + ?Sized, const AREA_ONLY: bool>(
         &mut self,
         surface: &S,
@@ -5298,9 +5293,46 @@ impl Accumulator {
         self.add_sample::<AREA_ONLY>(p, du, dv, w, reference);
     }
 
+    /// Record a signed-volume sample in the error-controlled rule's bounds,
+    /// its normal's length taken without overflow.
+    #[inline(never)]
+    fn record_volume_bounds(&mut self, p: Vec3, n: Vec3, w: f64) {
+        self.track_offset(p);
+        self.bound_n += w.abs() * error_control::scaled_length(n);
+    }
+
+    /// Record an area-only sample in the error-controlled rule's bounds.
+    #[inline(never)]
+    fn record_area_bound(&mut self, n_len: f64, w: f64) {
+        self.bound_n += w.abs() * n_len;
+    }
+
+    /// Record a sample in the error-controlled rule's bounds and, on a full
+    /// reading, in the sums [`Self::extra`] holds.
+    #[inline(never)]
+    fn record_bounds(&mut self, p: Vec3, n: Vec3, n_len: f64, w: f64) {
+        self.bound_n += w.abs() * n_len;
+        self.track_offset(p);
+        if self.moments != MomentRequest::Full {
+            return;
+        }
+        let wn = n * w;
+        self.extra[0] += p.x() * wn.x();
+        self.extra[1] += p.y() * wn.y();
+        self.extra[2] += p.z() * wn.z();
+        self.extra[3] += p.x() * p.y() * wn.x();
+        self.extra[4] += p.x() * p.z() * wn.x();
+        self.extra[5] += p.y() * p.z() * wn.y();
+        self.extra[6] += p.y() * wn.x();
+        self.extra[7] += p.z() * wn.x();
+        self.extra[8] += p.z() * wn.y();
+    }
+
     /// [`Self::add`] for an abscissa whose position and partials are already
     /// solved.
-    #[inline]
+    // Measured, as for `add`: every rule's sample path.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn add_sample<const AREA_ONLY: bool>(
         &mut self,
         p: Point3,
@@ -5321,8 +5353,7 @@ impl Accumulator {
             // does not consume a Jacobian length, vector area or moments.
             self.vol += w * (p - reference).dot(n) / 3.0;
             if self.bounds {
-                self.track_offset(p - reference);
-                self.bound_n += w.abs() * error_control::scaled_length(n);
+                self.record_volume_bounds(p - reference, n, w);
             }
             return;
         }
@@ -6285,14 +6316,17 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
                     scratch: &mut scratch,
                 },
                 (budget.saturating_sub(main_lines), row_bound),
+                &breaks,
             );
-            crate::perf::add_knot_aligned_lines(outcome.lines);
-            crate::perf::add_error_controlled_face(outcome.reading.is_none(), outcome.splits);
-            if let Some(reading) = outcome.reading {
-                if !AREA_ONLY {
-                    rule.record_flux(reading.flux(sign));
+            if let Some(outcome) = outcome {
+                crate::perf::add_knot_aligned_lines(outcome.lines);
+                crate::perf::add_error_controlled_face(outcome.reading.is_none(), outcome.splits);
+                if let Some(reading) = outcome.reading {
+                    if !AREA_ONLY {
+                        rule.record_flux(reading.flux(sign));
+                    }
+                    return Ok(Some(reading.finish(sign)));
                 }
-                return Ok(Some(reading.finish(sign)));
             }
         }
         let mut lines = 0usize;
@@ -6435,6 +6469,33 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
     Ok(Some(acc.finish(sign)))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Read with error control even where the fixed rule needs no more rows
+    /// (tests of the error-controlled rule on small trims).
+    pub(super) static FORCE_ERROR_CONTROL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the error-controlled rule reads a face that its row count would
+/// leave to the fixed rule (tests only).
+fn error_control_forced() -> bool {
+    #[cfg(test)]
+    if FORCE_ERROR_CONTROL.get() {
+        return true;
+    }
+    false
+}
+
+/// Run `f` with the error-controlled rule reading every knot-aligned face it
+/// can, whatever its row count (tests).
+#[cfg(test)]
+pub(crate) fn with_error_control_forced<T>(f: impl FnOnce() -> T) -> T {
+    let forced = FORCE_ERROR_CONTROL.replace(true);
+    let result = f();
+    FORCE_ERROR_CONTROL.set(forced);
+    result
+}
+
 /// Whether [`integrate_knot_aligned`] tries the error-controlled rule
 /// (RFC 0011) before its fixed rule. Tests that compare the fixed rule with
 /// a verbatim copy of it turn it off.
@@ -6523,14 +6584,21 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
     (cell_u, cell_v): (f64, f64),
     reuse: KnotAlignedReuse<'_, '_>,
     (budget, row_bound): (usize, Option<usize>),
-) -> error_control::Outcome {
+    fixed_breaks: &[f64],
+) -> Option<error_control::Outcome> {
     let KnotAlignedReuse {
         rows,
         ruled_axis,
         scratch,
     } = reuse;
+    let splits = trim.splits_domain();
+    // A face read as its parameter rectangle breaks `u` at its knots alone in
+    // either rule, so error control would read more rows; see the gate below.
+    if !splits && !error_control_forced() {
+        return None;
+    }
     let Some(row_bound) = row_bound else {
-        return error_control::Outcome::default();
+        return Some(error_control::Outcome::default());
     };
     // Refine about a point of the face, not the caller's reference, and move
     // the reading there after: which cells split and whether the attempt
@@ -6545,15 +6613,14 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
             f64::midpoint(v_range.0, v_range.1),
         );
         if !local.0.into_iter().all(f64::is_finite) {
-            return error_control::Outcome::default();
+            return Some(error_control::Outcome::default());
         }
         local
     };
-    let splits = trim.splits_domain();
     let breaks = if splits {
         let Some(breaks) = trim.smooth_u_breaks(u_range, knots_u, knots_v, MAX_KNOT_ALIGNED_CELLS)
         else {
-            return error_control::Outcome::default();
+            return Some(error_control::Outcome::default());
         };
         breaks
     } else {
@@ -6564,6 +6631,18 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
         breaks
     };
     let gauss_pts = gauss_legendre_points(rule.order);
+    // Error control pays where the fixed rule breaks `u` at every trim
+    // sample. Where it breaks at about as many `u` values as error control
+    // does (a face read as its parameter rectangle, a trim of a few
+    // vertices) each cell reads `2m + 1` Kronrod rows against `order` Gauss
+    // rows, and a helical gear's volume took 1.6 times `main`'s time: such a
+    // face is left to the fixed rule, which reads it as `main` does.
+    let kronrod_rows = knot_aligned_rows(&breaks, cell_u)
+        .saturating_mul(2 * error_control::kronrod_order(rule.order) + 1);
+    let fixed_rows = knot_aligned_rows(fixed_breaks, cell_u).saturating_mul(gauss_pts.len());
+    if kronrod_rows >= fixed_rows && !error_control_forced() {
+        return None;
+    }
     let whole = (v_range.0.min(v_range.1), v_range.0.max(v_range.1));
     // The pieces of one row: its accepted spans, cut at the `v` knots.
     let for_each_piece =
@@ -6706,7 +6785,7 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
             }
         });
     }
-    outcome
+    Some(outcome)
 }
 
 /// The Gauss lines [`integrate_knot_aligned`]'s fixed rule reads on the span
