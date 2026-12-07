@@ -4029,11 +4029,15 @@ blend's own carrier: for every cylindrical blend band tangent to a moved
 face whose other support is a cylinder with a parallel axis along the
 face's plane, the ball's centre sits at `t` along the face's outward
 normal, measured from the wall's axis, and has a position only while
-`|t| < D`. A move reaches the limit at `D - t` outward and `-D - t` inward.
-When no route built the move and it reaches that distance, the refusal is a
-typed `limit` naming the nearest one and nothing else: `the blend leaves
-the wall at a move of 3, and 4 was asked`. The comparison is with the
-number as quoted, so a request short of it by any amount states no limit.
+`|t| <= D`. The limits are `D - t` outward and `-D - t` inward, with `D`
+and `t` taken from the supports (the plane, the wall's axis and radius)
+and the blend's radius; the band's measured place only says which side of
+each it rolls on. When no route built the move and it is past a limit by
+more than the linear tolerance, the refusal is a typed `limit` naming the
+nearest one and nothing else: `the blend leaves the wall at a move of 3,
+and 4 was asked`. A request short of the limit, at it, or within tolerance
+of it states none: at the limit itself a fillet can still exist (a half
+turn between a side and a wall `2r` apart).
 
 The limit is the fillet's, not the sharp edge's. Pushed out, both end
 together, where the plane is tangent to the wall. Pulled into the body, the
@@ -4043,12 +4047,15 @@ them leave a neck between the boss and the block), and a body built there
 keeps every face. The routes go through the sharp body and cannot build
 it, so they refuse; the refusal stays `unproven` there and the verify-after
 ladder still runs. A first version put the limit at the plane's tangent
-position on both sides, and review showed the inward one `2r` early.
+position on both sides, and review showed the inward one `2r` early; the
+re-check showed the endpoint itself, and a limit read from the band's
+measured carrier, still too early.
 
-A request the move refuses as given states no wall limit either: a
-distance that is not finite, selected faces that do not share one outward
-plane, or any translation refusal typed `invalid_input`. Those keep their
-own words.
+The limit stands in for one translation refusal only: a carried blend
+reaching a cylindrical support the move does not carry (`blend face #
+reaches non-invariant cylinder support face #`). Any other translation
+refusal keeps its own words: a distance that is not finite, selected faces
+that do not move together, a collision.
 
 The three-route refusal itself was typed `unproven` whatever its routes
 said. It is now a `limit` when the rigid translation proved that a carried

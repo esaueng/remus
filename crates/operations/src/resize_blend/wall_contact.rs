@@ -6,11 +6,19 @@
 //! plane and at a fixed distance `D` from the wall's axis (`R + r` rolling
 //! on the outside of a wall of radius `R`, `R - r` on its inside). Seen
 //! along the axis, the centre's coordinate along the side's outward normal
-//! is `t`, and the ball has a place only while `|t| < D`. Moving the side
+//! is `t`, and the ball has a place only while `|t| <= D`. Moving the side
 //! by `m` takes `t` to `t + m`, so the round has no position tangent to
-//! both supports from `D - t` outward and from `-D - t` inward, whichever
+//! both supports past `D - t` outward and past `-D - t` inward, whichever
 //! route rebuilds the move. That is a limit of the edit, at a distance read
 //! in closed form from the source.
+//!
+//! The numbers are the supports' own: the side's plane, the wall's axis and
+//! radius, and the round's radius. The round's measured place only says
+//! which side of the plane and of the wall it rolls on; a rebuilt round
+//! sits where the supports put it, not where the source's carrier was
+//! within tolerance. At the limit itself a round may still exist (a half
+//! turn between a side and a wall `2r` apart), so the limit is stated only
+//! for a move past it by more than the linear tolerance.
 //!
 //! The limit is the round's, not the sharp edge's. Pulled into the body, a
 //! side leaves the wall's cylinder `2r` before the round does: in between,
@@ -49,9 +57,8 @@ pub(super) struct WallContactLimit {
     pub(super) radius: f64,
     /// The blend's radius.
     pub(super) blend_radius: f64,
-    /// The signed move, along the face's outward normal, from which the
-    /// blend has no position: a move reaches the limit exactly when it is
-    /// this far or farther the same way.
+    /// The signed move, along the face's outward normal, past which the
+    /// blend has no position.
     pub(super) limit: f64,
 }
 
@@ -91,17 +98,18 @@ fn outward_plane(
 }
 
 /// The nearest wall-contact limit a move of the planar `faces` by
-/// `distance` reaches, or `None` when it reaches none.
+/// `distance` passes, or `None` when it passes none.
 ///
 /// Read for every cylindrical blend face tangent to a moved face whose
 /// other support is a cylinder with a parallel axis lying along the face's
-/// plane. The blend's own carrier gives the rolling ball: its radius `r`,
-/// its centre's distance `D` from the wall's axis and that centre's
-/// coordinate `t` along the face's outward normal, measured from the wall's
-/// axis. The ball has a position while `|t| < D`, so the move reaches the
-/// limit at `D - t` outward and `-D - t` inward, compared with `distance`
-/// as those numbers stand: a move short of the reported limit, by however
-/// little, states none.
+/// plane. The blend's carrier gives the ball's radius `r` and says where it
+/// rolls: outside the wall (`D = R + r`) or inside it (`D = |R - r|`), and
+/// on which side of the face's plane. The centre's coordinate `t` along the
+/// face's outward normal, from the wall's axis, is then the plane's own
+/// plus or minus `r`. The ball has a position while `|t| <= D`, so the
+/// limits are `D - t` outward and `-D - t` inward, and a move passes one
+/// when it is beyond it by more than the linear tolerance: a move short of
+/// the reported limit, at it, or within tolerance of it states none.
 ///
 /// A blend the reading does not describe states no limit: one that is not a
 /// cylinder along the wall, whose centre is not at its radius from the
@@ -188,24 +196,35 @@ pub(super) fn wall_contact_limit(
                         continue;
                     }
                     let radius = cylinder.radius();
-                    let across = centre - cylinder.origin();
+                    let wall_origin = cylinder.origin();
+                    let across = centre - wall_origin;
                     let across = across - axis * across.dot(axis);
-                    let reach = across.length();
-                    if reach <= tolerance.linear
-                        || !(tolerance.approx_eq(reach, radius + blend_radius)
-                            || tolerance.approx_eq(reach, (radius - blend_radius).abs()))
-                    {
+                    // Where the ball rolls is read from the band; how far
+                    // from the axis that puts its centre is the supports'.
+                    let measured = across.length();
+                    let reach = if tolerance.approx_eq(measured, radius + blend_radius) {
+                        radius + blend_radius
+                    } else if tolerance.approx_eq(measured, (radius - blend_radius).abs()) {
+                        (radius - blend_radius).abs()
+                    } else {
+                        continue;
+                    };
+                    if reach <= tolerance.linear {
                         continue;
                     }
-                    let along = normal.dot(across);
-                    if along.abs() >= reach - tolerance.linear {
+                    let plane_from_axis = offset
+                        - (normal.x() * wall_origin.x()
+                            + normal.y() * wall_origin.y()
+                            + normal.z() * wall_origin.z());
+                    let along = plane_from_axis + blend_radius.copysign(from_plane);
+                    if along.abs() >= reach {
                         continue;
                     }
                     let outward = reach - along;
                     let inward = -reach - along;
-                    let limit = if distance >= outward {
+                    let limit = if distance > outward + tolerance.linear {
                         outward
-                    } else if distance <= inward {
+                    } else if distance < inward - tolerance.linear {
                         inward
                     } else {
                         continue;
@@ -323,14 +342,17 @@ mod tests {
         assert!(near(found.limit, 3.0), "limit {}", found.limit);
         assert!(near(found.radius, 6.0));
         assert!(near(found.blend_radius, 1.0));
-        // Review of #2249: a move short of the quoted limit states none,
-        // however little it is short by.
-        assert_eq!(
-            wall_contact_limit(&topo, solid, &[front], found.limit - 5e-8).unwrap(),
-            None
-        );
+        // Review of #2249: a move short of the quoted limit, at it, or
+        // within the linear tolerance of it states none.
+        for distance in [found.limit - 5e-8, found.limit, found.limit + 5e-8] {
+            assert_eq!(
+                wall_contact_limit(&topo, solid, &[front], distance).unwrap(),
+                None,
+                "{distance}"
+            );
+        }
         assert!(
-            wall_contact_limit(&topo, solid, &[front], found.limit)
+            wall_contact_limit(&topo, solid, &[front], found.limit + 1e-6)
                 .unwrap()
                 .is_some()
         );
@@ -374,6 +396,21 @@ mod tests {
             }
         }
 
+        // Review of #2249: at -11 itself the round is a half turn between
+        // the side at y = 8 and the wall at y = 6, tangent to each at its
+        // own point. A body exists there, so the limit is only past it.
+        for distance in [-11.0, -11.0 - 5e-8] {
+            assert_eq!(
+                wall_contact_limit(&topo, solid, &[front], distance).unwrap(),
+                None,
+                "{distance}"
+            );
+        }
+        let mut trial = topo.clone();
+        if let Err(error) = crate::push_pull::move_faces(&mut trial, solid, &[front], -11.0) {
+            assert_ne!(error.refusal_kind(), crate::RefusalKind::Limit, "{error}");
+        }
+
         let found = wall_contact_limit(&topo, solid, &[front], -12.0)
             .unwrap()
             .expect("the round runs out of wall on the far side");
@@ -383,6 +420,114 @@ mod tests {
         let reason = limit_of(&error);
         assert!(near(quoted_limit(reason), -11.0), "{reason}");
         assert!(reason.ends_with(", and -12 was asked"), "{reason}");
+    }
+
+    /// Review of #2249: the limit is the supports' own, not the source
+    /// round's measured place. A round whose carrier sits a few 1e-8 nearer
+    /// the wall's axis (inside every recognition tolerance) still quotes
+    /// -11, and a move just short of that states none, although it is past
+    /// where the measured carrier alone would put the limit.
+    #[test]
+    fn a_round_placed_within_tolerance_quotes_the_supports_limit() {
+        let mut topo = Topology::new();
+        let solid = corner_boss(&mut topo);
+        let front = planar(&topo, solid, [0.0, -1.0, 0.0]);
+        let band = wall_contact_limit(&topo, solid, &[front], -12.0)
+            .unwrap()
+            .expect("the front round")
+            .band;
+        let FaceSurface::Cylinder(carrier) = topo.face(band).unwrap().surface().clone() else {
+            panic!("the front round is a cylinder");
+        };
+        // Along the front's plane and towards the axis: the centre keeps its
+        // radius from the plane and comes 5e-8 nearer the wall.
+        let origin = carrier.origin();
+        let step = -6e-8 * origin.x().signum();
+        let nearer = remus_math::surfaces::CylindricalSurface::new(
+            remus_math::vec::Point3::new(origin.x() + step, origin.y(), origin.z()),
+            carrier.axis(),
+            carrier.radius(),
+        )
+        .unwrap();
+        let measured = (origin.x() + step).hypot(origin.y());
+        assert!(measured < 7.0 - 4e-8 && measured > 7.0 - 6e-8, "{measured}");
+        topo.face_mut(band)
+            .unwrap()
+            .set_surface(FaceSurface::Cylinder(nearer));
+
+        let found = wall_contact_limit(&topo, solid, &[front], -12.0)
+            .unwrap()
+            .expect("the shifted round is still read");
+        assert!((found.limit + 11.0).abs() < 1e-12, "limit {}", found.limit);
+        // Past -(measured + 4), short of -11.
+        assert_eq!(
+            wall_contact_limit(&topo, solid, &[front], -10.999_999_97).unwrap(),
+            None
+        );
+    }
+
+    /// Review of #2249: the wall limit stands in for one translation
+    /// refusal only, a carried blend reaching a cylindrical wall the move
+    /// does not carry. A selection the translation refuses as mismatched
+    /// keeps every route's own words, even at a distance past the limit.
+    #[test]
+    fn only_the_walls_own_translation_refusal_yields_the_limit() {
+        use super::super::{TranslationVerdict, blend_move_refusal, reconstruction};
+
+        let mut topo = Topology::new();
+        let solid = corner_boss(&mut topo);
+        let front = planar(&topo, solid, [0.0, -1.0, 0.0]);
+        assert!(
+            wall_contact_limit(&topo, solid, &[front], 4.0)
+                .unwrap()
+                .is_some()
+        );
+
+        let wall = reconstruction(
+            "blend face 1 reaches non-invariant cylinder support face 2 across edge 3",
+        );
+        let verdict = TranslationVerdict::of(&wall);
+        let refusal = blend_move_refusal(
+            &topo,
+            solid,
+            &[front],
+            4.0,
+            &"first",
+            (&wall, verdict),
+            None,
+        );
+        assert!(near(quoted_limit(limit_of(&refusal)), 3.0), "{refusal}");
+
+        let others: [OperationsError; 3] = [
+            remus_offset::OffsetError::MoveGroupMismatch {
+                reference: front,
+                face: front,
+                reason: "selected faces are not coplanar with the same outward normal".into(),
+            }
+            .into(),
+            reconstruction("blend face 1 reaches non-invariant plane support face 2 across edge 3"),
+            reconstruction("boundary edge 3 reaches non-invariant unmoved face 2"),
+        ];
+        for other in others {
+            let verdict = TranslationVerdict::of(&other);
+            let refusal = blend_move_refusal(
+                &topo,
+                solid,
+                &[front],
+                4.0,
+                &"first",
+                (&other, verdict),
+                None,
+            );
+            assert_eq!(
+                refusal.refusal_kind(),
+                crate::RefusalKind::Unproven,
+                "{refusal}"
+            );
+            let text = refusal.to_string();
+            assert!(text.contains(&other.to_string()), "{text}");
+            assert!(!text.contains("leaves the wall"), "{text}");
+        }
     }
 
     #[test]

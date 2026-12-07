@@ -1642,18 +1642,32 @@ fn reaches_non_invariant_support(refusal: &str) -> bool {
 struct TranslationVerdict {
     /// The refusal is a limit of the move itself ([`reaches_fixed_rim`]).
     fixed_rim: bool,
-    /// The refusal is of the request as given (`invalid_input`): a distance
-    /// that is not finite, faces that do not move together.
-    invalid_request: bool,
+    /// The refusal is a carried blend reaching a cylindrical wall the move
+    /// does not carry ([`reaches_cylindrical_wall`]): the one refusal a
+    /// wall-contact limit may stand in for. Any other (a request refused as
+    /// given, a selection that does not move together, a collision) is the
+    /// move's answer as it stands.
+    cylindrical_wall: bool,
 }
 
 impl TranslationVerdict {
     fn of(error: &OperationsError) -> Self {
         Self {
             fixed_rim: reaches_fixed_rim(error),
-            invalid_request: error.refusal_kind() == crate::RefusalKind::InvalidInput,
+            cylindrical_wall: reaches_cylindrical_wall(error),
         }
     }
+}
+
+/// Whether a translation refusal is its blend chain reaching a cylindrical
+/// support the move does not carry: [`NON_INVARIANT_SUPPORT`] naming a
+/// cylinder support face.
+fn reaches_cylindrical_wall(error: &OperationsError) -> bool {
+    matches!(
+        error,
+        OperationsError::ResizeBlend(ResizeBlendError::ReconstructionFailed { reason, .. })
+            if reason.contains(NON_INVARIANT_SUPPORT) && reason.contains(" cylinder support face ")
+    )
 }
 
 /// A translation refusal as the prepared move keeps it: its words and its
@@ -1690,7 +1704,8 @@ fn reaches_fixed_rim(error: &OperationsError) -> bool {
 /// A move past the last position of a blend between a moved face and a
 /// cylindrical wall refuses as that typed limit alone
 /// ([`wall_contact::wall_contact_limit`], read from the untouched source),
-/// unless the translation refused the request as given: that refusal
+/// and only when the translation refused for that wall
+/// ([`reaches_cylindrical_wall`]): any other translation refusal
 /// stands. Every other refusal names each route's own, and is a `limit`
 /// only when the rigid translation proved the one limit that holds for
 /// every route ([`reaches_fixed_rim`]); it is `unproven` otherwise.
@@ -1703,7 +1718,7 @@ fn blend_move_refusal(
     (translation, verdict): (&dyn std::fmt::Display, TranslationVerdict),
     group: Option<&OperationsError>,
 ) -> OperationsError {
-    if !verdict.invalid_request
+    if verdict.cylindrical_wall
         && let Ok(Some(limit)) = wall_contact::wall_contact_limit(topo, solid, faces, distance)
     {
         return limit.refusal(distance);

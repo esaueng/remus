@@ -40,10 +40,11 @@ retained as historical records. See [Remus versioning](../../docs/VERSIONING.md)
 * Moving a planar face past the reach of a fillet between it and a
   cylindrical wall (a block side rounded into a boss, pushed past the boss
   or pulled through it) now refuses as a typed limit
-  (`details.refusalKind = "limit"`) that names the move from which the
+  (`details.refusalKind = "limit"`) that names the move past which the
   fillet has no position tangent to both, for example `the blend leaves the
   wall at a move of 3, and 4 was asked`. It refused as `unproven` with
-  every route's own failure before. Moves short of that are unchanged.
+  every route's own failure before. Moves up to that distance are
+  unchanged.
 * A face move through blends that no route builds now reports
   `details.refusalKind = "limit"` when a blend it carries would reach a
   fixed rim of the wall it rolls on (`moving blend reaches fixed rim
