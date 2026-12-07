@@ -944,6 +944,8 @@ fn variable_fillet_spec_refusals_match_legacy_batch_v2() {
         assert_eq!(direct["status"], "error", "{label}: {direct}");
         if label == "oversized radius" {
             assert_eq!(direct["code"], "cliff-encountered", "{direct}");
+            // A support-face overflow is a capability boundary, not a fault.
+            assert_eq!(direct["category"], "unsupported", "{direct}");
             // The measured limit travels as data beside the sentence.
             assert_eq!(
                 direct["details"]["kernelCode"], "cliff-encountered",
