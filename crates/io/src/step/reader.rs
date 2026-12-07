@@ -9174,18 +9174,22 @@ impl<'a> StepBuilder<'a> {
     /// `VERTEX_POINT`s they end at: one `(edge, curve)` per distinct curve,
     /// the lowest-numbered edge naming it.
     ///
-    /// Only edges the root's own topology reaches (its shells, faces, bounds,
-    /// loops and oriented edges, each walked once) vote on a corner: an
-    /// unreferenced or other root's `EDGE_CURVE` naming the same vertex is
-    /// not this solid's, and must neither block nor steer a placement. The
-    /// walk and the sort are linear and `n log n` in what the root reaches.
+    /// Only edges the root reaches vote on a corner: an unreferenced or
+    /// other root's `EDGE_CURVE` naming the same vertex is not this solid's,
+    /// and must neither block nor steer a placement. Every entity the root
+    /// reaches is walked once, whatever its type (the builder reads a face
+    /// or bound by position, so `FACE_SURFACE` faces count as
+    /// `ADVANCED_FACE`s do), except geometry, which leads to no edge;
+    /// references are read outside string literals only, so a name such as
+    /// `'#9003'` refers to nothing. The walk and the sort are linear and
+    /// `n log n` in what the root reaches.
     fn solid_vertex_incidence(&self, brep_id: u64) -> Result<VertexIncidence, IoError> {
         let mut seen = HashSet::from([brep_id]);
         let mut stack = vec![brep_id];
         let mut uses = Vec::new();
         while let Some(id) = stack.pop() {
             let attrs = &self.get_entity(id)?.attrs;
-            for child in parse_refs(attrs) {
+            for child in parse_refs_outside_strings(attrs) {
                 if !seen.insert(child) {
                     continue;
                 }
@@ -9208,15 +9212,41 @@ impl<'a> StepBuilder<'a> {
                             }
                         }
                     }
-                    EntityKind::ClosedShell
-                    | EntityKind::OpenShell
-                    | EntityKind::OrientedClosedShell
-                    | EntityKind::AdvancedFace
-                    | EntityKind::FaceOuterBound
-                    | EntityKind::FaceBound
-                    | EntityKind::EdgeLoop
-                    | EntityKind::OrientedEdge => stack.push(child),
-                    _ => {}
+                    // Geometry and vertices reference no edge.
+                    EntityKind::CartesianPoint
+                    | EntityKind::Direction
+                    | EntityKind::Vector
+                    | EntityKind::Axis1Placement
+                    | EntityKind::Axis2Placement2d
+                    | EntityKind::Axis2Placement3d
+                    | EntityKind::VertexPoint
+                    | EntityKind::Line
+                    | EntityKind::Circle
+                    | EntityKind::Ellipse
+                    | EntityKind::Hyperbola
+                    | EntityKind::Parabola
+                    | EntityKind::Polyline
+                    | EntityKind::TrimmedCurve
+                    | EntityKind::BSplineCurve
+                    | EntityKind::BSplineCurveWithKnots
+                    | EntityKind::RationalBSplineCurve
+                    | EntityKind::Pcurve
+                    | EntityKind::SurfaceCurve
+                    | EntityKind::SeamCurve
+                    | EntityKind::IntersectionCurve
+                    | EntityKind::Plane
+                    | EntityKind::CylindricalSurface
+                    | EntityKind::ConicalSurface
+                    | EntityKind::SphericalSurface
+                    | EntityKind::ToroidalSurface
+                    | EntityKind::DegenerateToroidalSurface
+                    | EntityKind::BSplineSurface
+                    | EntityKind::BSplineSurfaceWithKnots
+                    | EntityKind::RationalBSplineSurface
+                    | EntityKind::BoundedSurface
+                    | EntityKind::SurfaceOfLinearExtrusion
+                    | EntityKind::SurfaceOfRevolution => {}
+                    _ => stack.push(child),
                 }
             }
         }
@@ -12744,6 +12774,39 @@ fn context_model_tolerance(
     Ok(declared
         .unwrap_or(Tolerance::new().linear)
         .max(Tolerance::new().linear))
+}
+
+/// Every `#NNN` reference in an attribute string outside its string
+/// literals (`'...'`, with `''` for a quote), in order: a name such as
+/// `'#12'` refers to nothing.
+fn parse_refs_outside_strings(attrs: &str) -> Vec<u64> {
+    let mut refs = Vec::new();
+    let bytes = attrs.as_bytes();
+    let mut in_string = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            // A doubled quote inside a string closes and reopens it.
+            b'\'' => {
+                in_string = !in_string;
+                i += 1;
+            }
+            b'#' if !in_string => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i > start
+                    && let Ok(num) = attrs[start..i].parse::<u64>()
+                {
+                    refs.push(num);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    refs
 }
 
 /// Extract all `#NNN` references from an attribute string.

@@ -179,6 +179,67 @@ fn edges_outside_the_solid_do_not_vote_on_its_corners() {
     }
 }
 
+/// Review of #2231: a reference inside a string is no reference. The shell
+/// is named `'#9003'`, and `#9003` is an `EDGE_CURVE` no face uses, from the
+/// moved vertex along a line the corner is nowhere near: it does not vote.
+#[test]
+fn a_name_that_looks_like_a_reference_does_not_vote() {
+    let text = displaced("5.E-03").replacen(
+        "#16 = CLOSED_SHELL('',",
+        "#16 = CLOSED_SHELL('it''s #9003',",
+        1,
+    );
+    assert!(text.contains("CLOSED_SHELL('it''s #9003'"));
+    let text = text.replacen(
+        "ENDSEC;\nEND-ISO",
+        "#9000 = CARTESIAN_POINT('',(0.,0.,0.));\n\
+         #9001 = DIRECTION('',(0.,1.,0.));\n\
+         #9002 = VECTOR('',#9001,1.);\n\
+         #9004 = LINE('',#9000,#9002);\n\
+         #9003 = EDGE_CURVE('',#22,#56,#9004,.T.);\n\
+         ENDSEC;\nEND-ISO",
+        1,
+    );
+    let mut topo = Topology::new();
+    let result = read_step_with_report(&text, &mut topo).unwrap();
+    assert_eq!(result.solids().len(), 1);
+    assert_exact_cylinder(&topo, result.solids()[0]);
+    let [
+        StepImportDiagnostic::VertexMovedToCarrierCorner {
+            vertex_point_entity: 22,
+            moved_mm,
+            ..
+        },
+    ] = result.diagnostics()
+    else {
+        panic!("{:?}", result.diagnostics());
+    };
+    assert!((moved_mm - MOVED).abs() < 1e-9, "{moved_mm}");
+}
+
+/// Review of #2231: the builder reads a `FACE_SURFACE` as it reads an
+/// `ADVANCED_FACE`, so its edges vote on the corner too.
+#[test]
+fn a_face_surface_face_votes_like_an_advanced_face() {
+    let text = displaced("5.E-03").replacen("#17 = ADVANCED_FACE(", "#17 = FACE_SURFACE(", 1);
+    assert!(text.contains("#17 = FACE_SURFACE("));
+    let mut topo = Topology::new();
+    let result = read_step_with_report(&text, &mut topo).unwrap();
+    assert_eq!(result.solids().len(), 1);
+    assert_exact_cylinder(&topo, result.solids()[0]);
+    let [
+        StepImportDiagnostic::VertexMovedToCarrierCorner {
+            vertex_point_entity: 22,
+            moved_mm,
+            ..
+        },
+    ] = result.diagnostics()
+    else {
+        panic!("{:?}", result.diagnostics());
+    };
+    assert!((moved_mm - MOVED).abs() < 1e-9, "{moved_mm}");
+}
+
 #[test]
 fn a_vertex_off_its_carriers_beyond_the_declared_uncertainty_still_refuses() {
     // A 1e-3 mm uncertainty does not cover a 2.69e-3 mm move.
