@@ -665,11 +665,11 @@ fn a_shape_listed_map_of_a_non_representation_is_refused() {
 
 #[test]
 fn a_shape_listed_map_of_an_unread_representation_type_is_refused() {
-    // A representation type this reader does not list items of would be read
-    // as empty, so its solids would never be placed.
+    // A complex instance has no item list this reader reads, so its solids
+    // would never be placed: the map is refused.
     let text = part_with_mapped_ball().replace(
         "#9200 = SHAPE_REPRESENTATION('',(#11,#345),#357);",
-        "#9200 = UNKNOWN_SOLID_SHAPE_REPRESENTATION('',(#11,#345),#357);",
+        "#9200 = ( REPRESENTATION('',(#11,#345),#357) SHAPE_REPRESENTATION() );",
     );
     let error = refuses_atomically(&text);
     assert!(
@@ -678,6 +678,48 @@ fn a_shape_listed_map_of_an_unread_representation_type_is_refused() {
             .contains("maps #9200, which is not a shape representation"),
         "{error}"
     );
+    // A shape representation type the body reader does not read: its items
+    // are listed, and the solid it alone holds is refused by the body reader
+    // rather than dropped.
+    let text = part_with_mapped_ball().replace(
+        "#9200 = SHAPE_REPRESENTATION('',(#11,#345),#357);",
+        "#9200 = UNKNOWN_SOLID_SHAPE_REPRESENTATION('',(#11,#345),#357);",
+    );
+    let error = refuses_atomically(&text);
+    assert!(
+        error.to_string().contains("#345 is not an item of"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_map_of_an_elementary_brep_representation_places_its_solid() {
+    // Review of #2224: an `ELEMENTARY_BREP_SHAPE_REPRESENTATION` is a shape
+    // representation whose items this reader lists; mapping it places the
+    // ball exactly as mapping a plain `SHAPE_REPRESENTATION` does. An
+    // advanced B-Rep representation of the same ball gives the body reader
+    // its tolerance context in both files.
+    let advanced = "#9240 = ADVANCED_BREP_SHAPE_REPRESENTATION('',(#11,#345),#357);";
+    let plain = append_entities(&part_with_mapped_ball(), advanced);
+    let text = plain.replace(
+        "#9200 = SHAPE_REPRESENTATION('',(#11,#345),#357);",
+        "#9200 = ELEMENTARY_BREP_SHAPE_REPRESENTATION('',(#11,#345),#357);",
+    );
+    assert_ne!(text, plain);
+    let mut reference = Topology::new();
+    let expected = step::read_step_structure(&plain, &mut reference).unwrap();
+    let mut topo = Topology::new();
+    let result = step::read_step_structure(&text, &mut topo).unwrap();
+    assert_eq!(result.solid_nodes, expected.solid_nodes);
+    assert_eq!(result.solids.len(), 3);
+    for (&solid, &want) in result.solids.iter().zip(&expected.solids) {
+        let (volume, centre) = volume_and_centre(&topo, solid);
+        let (want_volume, want_centre) = volume_and_centre(&reference, want);
+        assert_near(volume, want_volume, "volume");
+        for axis in 0..3 {
+            assert_near(centre[axis], want_centre[axis], "centre");
+        }
+    }
 }
 
 #[test]

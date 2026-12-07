@@ -966,16 +966,24 @@ impl ProductGraph {
     }
 }
 
+/// Whether this reader lists the items of `entity`: a simple instance of any
+/// shape representation type (`SHAPE_REPRESENTATION`,
+/// `ADVANCED_BREP_SHAPE_REPRESENTATION`, `ELEMENTARY_BREP_SHAPE_REPRESENTATION`
+/// and the like), never a `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION`.
+fn is_shape_representation(entity: &StepEntity<'_>) -> bool {
+    let kind = entity.type_str();
+    !entity.is_complex()
+        && kind.to_ascii_uppercase().ends_with("SHAPE_REPRESENTATION")
+        && !kind.eq_ignore_ascii_case("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")
+}
+
 /// The item list of a shape representation, or `None` for other entities.
 fn representation_items(entity: &StepEntity<'_>) -> Option<Result<Vec<u64>, IoError>> {
-    let kind = entity.type_str();
-    if !kind.to_ascii_uppercase().ends_with("SHAPE_REPRESENTATION")
-        || kind.eq_ignore_ascii_case("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")
-    {
+    if !is_shape_representation(entity) {
         return None;
     }
     let slots = split_attr_slots(&entity.attrs);
-    Some(references(&slots, 1, kind))
+    Some(references(&slots, 1, entity.type_str()))
 }
 
 /// The solids and mapped items one shape representation lists.
@@ -1009,14 +1017,12 @@ fn mapped_item(entities: &HashMap<u64, StepEntity<'_>>, id: u64) -> Result<Mappe
     let slots = split_attr_slots(&typed(entities, map, "REPRESENTATION_MAP")?.attrs);
     let mapped = reference(&slots, 1, "REPRESENTATION_MAP")?;
     // Listed in a product's shape, the map places geometry: what it maps
-    // must be a shape representation whose items this reader lists (the two
-    // the body reader reads), or its geometry would vanish unread. A type
+    // must be a shape representation whose items this reader lists, or its
+    // geometry would vanish unread. The test is the one `representation_items`
+    // applies, so no target passes it and goes unlisted; a solid the body
+    // reader finds in no representation it reads is refused there. A type
     // check only: many maps may share one large representation.
-    if !entities.get(&mapped).is_some_and(|entity| {
-        !entity.is_complex()
-            && (is_type(entity, "SHAPE_REPRESENTATION")
-                || is_type(entity, "ADVANCED_BREP_SHAPE_REPRESENTATION"))
-    }) {
+    if !entities.get(&mapped).is_some_and(is_shape_representation) {
         return Err(invalid(format!(
             "mapped item #{id} maps #{mapped}, which is not a shape representation"
         )));
