@@ -6034,7 +6034,21 @@ impl<'a> StepBuilder<'a> {
                     let sagitta = 2.0 * cylinder.radius() * (angle / 4.0).sin().powi(2);
                     sagitta <= linear && angle * cylinder.radius() <= residual
                 }
-                _ => (on_generator(lower_uv, upper_uv)? - upper_point).length() <= linear,
+                (FaceSurface::Torus(_), _) => {
+                    (on_generator(lower_uv, upper_uv)? - upper_point).length() <= linear
+                }
+                (
+                    FaceSurface::Plane { .. }
+                    | FaceSurface::Nurbs(_)
+                    | FaceSurface::Cone(_)
+                    | FaceSurface::Sphere(_),
+                    _,
+                )
+                | (FaceSurface::Cylinder(_), PeriodicWindingAxis::V) => {
+                    return Err(reject(
+                        "the winding axis has no supported exact seam construction",
+                    ));
+                }
             })
         };
         if !seam_meets(lower_uv, upper_uv, upper_point)? {
