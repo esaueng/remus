@@ -3449,6 +3449,11 @@ const FACE_BOUND_RELATIVE_DEFLECTION: f64 = 1e-6;
 /// rejected rather than silently snapping the topology onto the surface.
 const FACE_BOUND_SURFACE_RESIDUAL: f64 = 2.0 * FACE_BOUND_CLASSIFICATION_DEFLECTION;
 
+/// Points along each whole circle a tagged torus face keeps its explicit
+/// reading with, checked on the surface and for the way it winds (see
+/// `StepBuilder::tagged_circles_sound`).
+const TAGGED_CIRCLE_SAMPLES: u32 = 64;
+
 /// Maximum adaptive subdivisions per seeded curve interval.  Every curved
 /// edge starts with eight intervals, so periodic curves cannot hide a whole
 /// revolution behind coincident endpoints or a zero midpoint deviation.
@@ -5418,10 +5423,18 @@ impl<'a> StepBuilder<'a> {
                     pending_by_wire,
                 ) {
                     Ok((outer, inner)) => return Ok((outer, inner, None)),
-                    Err(IoError::ParseError { .. })
+                    Err(error @ IoError::ParseError { .. })
                         if self.periodic_layout_unread.get()
                             && self.generated_entities.get() == generated
-                            && self.diagnostics.len() == diagnostics => {}
+                            && self.diagnostics.len() == diagnostics =>
+                    {
+                        // The refusal may come before the band checked every
+                        // rim: check them here, on the surface and, for two
+                        // parallels, wound opposite ways.
+                        if !self.tagged_circles_sound(face_ref, candidates, surface)? {
+                            return Err(error);
+                        }
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -5461,6 +5474,88 @@ impl<'a> StepBuilder<'a> {
     }
 
     /// Whether every bound is one closed circle edge.
+    /// Whether the two whole circles of a tagged torus face the band
+    /// resolution could not read may keep their explicit reading: each one,
+    /// sampled at [`TAGGED_CIRCLE_SAMPLES`] points along its use, lies on
+    /// the surface (an error naming the rim otherwise, as the band's own
+    /// classification reports it), and two circles that each wind one
+    /// period of the same axis and none of the other wind it opposite ways,
+    /// as the two rims of a band do.
+    fn tagged_circles_sound(
+        &self,
+        face_ref: u64,
+        candidates: &[FaceBoundCandidate],
+        surface: &FaceSurface,
+    ) -> Result<bool, IoError> {
+        let Some(domain) = periodic_uv_domain(surface) else {
+            return Ok(false);
+        };
+        let (u_period, v_period) = domain.scaled_periods();
+        let mut windings = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            let wire = self.topo.wire(candidate.wire)?;
+            let [oriented] = wire.edges() else {
+                return Ok(false);
+            };
+            let edge = self.topo.edge(oriented.edge())?;
+            let Ok((t_start, t_end)) = edge.strict_domain() else {
+                return Ok(false);
+            };
+            let point = self.topo.vertex(edge.start())?.point();
+            let mut uvs = (0..TAGGED_CIRCLE_SAMPLES)
+                .map(|index| {
+                    let t = t_start
+                        + (t_end - t_start) * f64::from(index) / f64::from(TAGGED_CIRCLE_SAMPLES);
+                    Self::project_periodic_bound_point(
+                        face_ref,
+                        candidate.bound_ref,
+                        surface,
+                        domain,
+                        edge.curve().evaluate_with_endpoints(t, point, point),
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if !oriented.is_forward() {
+                uvs.reverse();
+            }
+            let wrap = |delta: f64, period: Option<f64>| {
+                period.map_or(delta, |period| delta - (delta / period).round() * period)
+            };
+            let mut turn = (0.0, 0.0);
+            for (index, at) in uvs.iter().enumerate() {
+                let next = uvs[(index + 1) % uvs.len()];
+                turn.0 += wrap(next.x() - at.x(), u_period);
+                turn.1 += wrap(next.y() - at.y(), v_period);
+            }
+            // Whole turns about each periodic axis (none about an axis with
+            // no period); a total a quarter period or more off a whole
+            // number of turns is no closed circle on the surface.
+            let whole = |total: f64, period: Option<f64>| {
+                period.map_or(Some(0.0), |period| {
+                    let turns = total / period;
+                    ((turns - turns.round()).abs() <= 0.25).then(|| turns.round())
+                })
+            };
+            let (Some(along_u), Some(along_v)) = (whole(turn.0, u_period), whole(turn.1, v_period))
+            else {
+                return Ok(false);
+            };
+            windings.push((along_u, along_v));
+        }
+        let same = |a: f64, b: f64| (a - b).abs() < 0.5;
+        let parallel_u = windings
+            .iter()
+            .all(|&(u, v)| same(u.abs(), 1.0) && same(v, 0.0));
+        let parallel_v = windings
+            .iter()
+            .all(|&(u, v)| same(v.abs(), 1.0) && same(u, 0.0));
+        Ok(match windings[..] {
+            [first, second] if parallel_u => same(first.0, -second.0),
+            [first, second] if parallel_v => same(first.1, -second.1),
+            _ => true,
+        })
+    }
+
     fn bounds_are_whole_circles(&self, candidates: &[FaceBoundCandidate]) -> Result<bool, IoError> {
         for candidate in candidates {
             let wire = self.topo.wire(candidate.wire)?;

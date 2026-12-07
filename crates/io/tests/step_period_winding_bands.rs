@@ -567,28 +567,8 @@ fn a_tagged_torus_face_the_band_resolution_cannot_read_keeps_its_explicit_bounds
         assert_sound(&step, volume);
     }
 
-    let major = 1000.0;
-    let h = MINOR * HALF_SPAN.sin();
-    let radius = MINOR.mul_add(HALF_SPAN.cos(), major);
-    let mut step = Step::default();
-    let lower = step.circle(radius, -h, 0.0);
-    let upper = step.circle(radius, h, 0.0);
-    let lower_bore = step.circle(RING_BORE, -h, 0.0);
-    let upper_bore = step.circle(RING_BORE, h, 0.0);
-    let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
-    let torus = step.add(&format!("TOROIDAL_SURFACE('',#{axis},{major:?},{MINOR:?})"));
-    let bore = step.add(&format!("CYLINDRICAL_SURFACE('',#{axis},{RING_BORE:?})"));
-    let faces = [
-        step.tagged_wall(torus, true, lower, upper, true, false, Some(false)),
-        step.wall(bore, false, lower_bore, upper_bore, false, false),
-        step.cap(-h, false, lower, lower_bore),
-        step.cap(h, true, upper, upper_bore),
-    ];
-    let root = h * MINOR * HALF_SPAN.cos() + MINOR * MINOR * HALF_SPAN;
-    let volume = PI
-        * (2.0 * h * (major * major + MINOR * MINOR - RING_BORE * RING_BORE) + 2.0 * major * root
-            - 2.0 * h.powi(3) / 3.0);
-    assert_sound(&step.file(&faces), volume);
+    let (step, volume) = large_ring(1000.0, false);
+    assert_sound(&step, volume);
 
     let mut step = Step::default();
     let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
@@ -623,8 +603,12 @@ fn a_tagged_torus_face_the_band_resolution_cannot_read_keeps_its_explicit_bounds
 /// cap holds its bore circle wound like its outline, with the torus bore's
 /// lower parallel tagged `FACE_OUTER_BOUND`, is refused in every face
 /// order (by the band, its circles wound alike once the cap listed first
-/// turns the rim, or by the cap when it comes later); a tagged band whose torus is 0.05 mm larger than its rims
-/// are on is refused, either parallel tagged.
+/// turns the rim, or by the cap when it comes later); a tagged band whose
+/// torus is 0.05 mm larger than its rims are on is refused, either
+/// parallel tagged. A refusal for a layout the band cannot read may come
+/// before it checked every rim, so the explicit reading is checked too:
+/// the 1000 mm ring's rims, too long to sample, are refused on a torus
+/// 0.05 mm larger and wound alike.
 #[test]
 fn a_tagged_torus_band_the_resolution_finds_defective_is_refused() {
     for order in orders_of_four() {
@@ -656,6 +640,50 @@ fn a_tagged_torus_band_the_resolution_finds_defective_is_refused() {
             "{error}"
         );
     }
+    // Rims too long to sample keep the explicit reading only when they lie
+    // on the torus and are wound as a band's rims are.
+    let (step, _) = large_ring(1000.05, false);
+    let error = read_step(&step, &mut Topology::new()).expect_err("off the large torus");
+    assert!(
+        error.to_string().contains("leaves its torus surface"),
+        "{error}"
+    );
+    let (step, _) = large_ring(1000.0, true);
+    read_step(&step, &mut Topology::new()).expect_err("wound alike on the large torus");
+}
+
+/// A ring whose outer wall is a torus band of major radius 1000 mm (its
+/// rims too long to sample at the classification deflection) between two
+/// parallels, the lower tagged `FACE_OUTER_BOUND`, about a bore; the rims
+/// on a torus of major radius `torus_major`, and wound alike when
+/// `same_wound`. With the closed-form volume of the sound ring.
+fn large_ring(torus_major: f64, same_wound: bool) -> (String, f64) {
+    let major = 1000.0;
+    let h = MINOR * HALF_SPAN.sin();
+    let radius = MINOR.mul_add(HALF_SPAN.cos(), major);
+    let mut step = Step::default();
+    let lower = step.circle(radius, -h, 0.0);
+    let upper = step.circle(radius, h, 0.0);
+    let lower_bore = step.circle(RING_BORE, -h, 0.0);
+    let upper_bore = step.circle(RING_BORE, h, 0.0);
+    let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let torus = step.add(&format!(
+        "TOROIDAL_SURFACE('',#{axis},{torus_major:?},{MINOR:?})"
+    ));
+    let bore = step.add(&format!("CYLINDRICAL_SURFACE('',#{axis},{RING_BORE:?})"));
+    let outer_lower = step.bound("FACE_OUTER_BOUND", lower, true);
+    let outer_upper = step.bound("FACE_BOUND", upper, same_wound);
+    let faces = [
+        step.face(&[outer_lower, outer_upper], torus, true),
+        step.wall(bore, false, lower_bore, upper_bore, false, false),
+        step.cap(-h, false, lower, lower_bore),
+        step.cap(h, true, upper, upper_bore),
+    ];
+    let root = h * MINOR * HALF_SPAN.cos() + MINOR * MINOR * HALF_SPAN;
+    let volume = PI
+        * (2.0 * h * (major * major + MINOR * MINOR - RING_BORE * RING_BORE) + 2.0 * major * root
+            - 2.0 * h.powi(3) / 3.0);
+    (step.file(&faces), volume)
 }
 
 /// `step` with the first bound of its torus face tagged `FACE_OUTER_BOUND`.
