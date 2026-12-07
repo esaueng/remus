@@ -14,8 +14,14 @@ use std::f64::consts::PI;
 
 use remus_io::{ImportLimits, IoError, arena_io::serialize_solid, step};
 use remus_math::mat::Mat4;
+use remus_operations::tessellate::{
+    boundary_edge_count, non_manifold_edge_count, tessellate_solid,
+};
+use remus_operations::validate::validate_solid;
 use remus_operations::{assembly::Assembly, measure, primitives::make_box};
-use remus_topology::{Topology, attributes::ColorRgb, explorer::solid_faces, solid::SolidId};
+use remus_topology::{
+    Topology, attributes::ColorRgb, explorer::solid_faces, face::FaceSurface, solid::SolidId,
+};
 
 const AP214: &str = include_str!("data/step_structure/nested_assembly_ap214.step");
 const AP242: &str = include_str!("data/step_structure/nested_assembly_ap242.step");
@@ -264,14 +270,292 @@ fn a_cyclic_product_graph_is_refused() {
     );
 }
 
+// ── Mapped items (#2141) ────────────────────────────────────────────
+
+/// A real Shapr3D (HOOPS Exchange) export: one part under a `root` product,
+/// placed by an ordinary transformed relationship, with a `MAPPED_ITEM` of
+/// each product's shape in a `DRAUGHTING_MODEL` presentation. Its vendor
+/// volume is 50 240.4828 mm³.
+const HAMMER_HOLDER: &str = include_str!("../tests/data/shapr3d_hammer_holder.step");
+const WALKING_STICK_FOOT: &str = include_str!("../tests/data/shapr3d_walking_stick_foot.step");
+
+fn face_census(topo: &Topology, solid: SolidId) -> Vec<&'static str> {
+    let mut census: Vec<_> = solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .map(|face| match topo.face(face).unwrap().surface() {
+            FaceSurface::Plane { .. } => "plane",
+            FaceSurface::Cylinder(_) => "cylinder",
+            FaceSurface::Cone(_) => "cone",
+            FaceSurface::Sphere(_) => "sphere",
+            FaceSurface::Torus(_) => "torus",
+            FaceSurface::Nurbs(_) => "nurbs",
+        })
+        .collect();
+    census.sort_unstable();
+    census
+}
+
+fn bounds(topo: &Topology, solid: SolidId) -> [f64; 6] {
+    let aabb = measure::solid_bounding_box(topo, solid).unwrap();
+    [
+        aabb.min.x(),
+        aabb.min.y(),
+        aabb.min.z(),
+        aabb.max.x(),
+        aabb.max.y(),
+        aabb.max.z(),
+    ]
+}
+
 #[test]
-fn mapped_item_assemblies_are_refused_by_name() {
+fn shapr3d_presentation_mapped_items_read_with_their_product_tree() {
+    let mut flat = Topology::new();
+    let reference = step::read_step(HAMMER_HOLDER, &mut flat).unwrap();
+    assert_eq!(reference.len(), 1);
+
+    let mut topo = Topology::new();
+    let result = step::read_step_structure(HAMMER_HOLDER, &mut topo).unwrap();
+    assert_eq!(
+        node_names(&result),
+        vec![("root", None), ("Hammer Holder 46mm v4.step", Some(0))]
+    );
+    assert_eq!(result.solid_nodes, vec![Some(1)]);
+    let solid = result.solids[0];
+    // The identity occurrence is the definition itself: the same faces and
+    // carriers, the same bounds, the vendor's volume and the part colour.
+    assert_eq!(face_census(&topo, solid), face_census(&flat, reference[0]));
+    assert!(face_census(&topo, solid).contains(&"cylinder"));
+    assert_eq!(
+        bounds(&topo, solid).map(f64::to_bits),
+        bounds(&flat, reference[0]).map(f64::to_bits)
+    );
+    let volume = measure::solid_volume(&topo, solid, 0.01).unwrap();
+    assert!(
+        (volume - 50_240.482_8).abs() <= 50_240.482_8 * 1e-3,
+        "volume {volume}"
+    );
+    assert!(colour(&topo, solid).is_some());
+    let mesh = tessellate_solid(&topo, solid, 0.1).unwrap();
+    assert_eq!(boundary_edge_count(&mesh), 0);
+    assert_eq!(non_manifold_edge_count(&mesh), 0);
+}
+
+#[test]
+fn shapr3d_occurrence_placement_still_moves_the_part() {
+    // Move the root's placement item `#48` to (10, 20, 30): the part moves
+    // by exactly that, and keeps its analytic carriers.
+    let moved = HAMMER_HOLDER.replacen(
+        "#45=CARTESIAN_POINT('',(0.,0.,0.));",
+        "#45=CARTESIAN_POINT('',(10.,20.,30.));",
+        1,
+    );
+    assert_ne!(moved, HAMMER_HOLDER);
+    let mut flat = Topology::new();
+    let reference = step::read_step(HAMMER_HOLDER, &mut flat).unwrap()[0];
+    let mut topo = Topology::new();
+    let result = step::read_step_structure(&moved, &mut topo).unwrap();
+    assert_eq!(result.solids.len(), 1);
+    let solid = result.solids[0];
+    let expected = bounds(&flat, reference);
+    let actual = bounds(&topo, solid);
+    for axis in 0..6 {
+        let shift = [10.0, 20.0, 30.0][axis % 3];
+        assert_near(actual[axis], expected[axis] + shift, "moved bounds");
+    }
+    assert_eq!(face_census(&topo, solid), face_census(&flat, reference));
+}
+
+#[test]
+fn shapr3d_single_part_reads_as_one_named_root() {
+    let mut topo = Topology::new();
+    let result = step::read_step_structure(WALKING_STICK_FOOT, &mut topo).unwrap();
+    assert_eq!(node_names(&result), vec![("root", None)]);
+    assert_eq!(result.solid_nodes, vec![Some(0)]);
+    let solid = result.solids[0];
+    let report = validate_solid(&topo, solid).unwrap();
+    assert!(report.is_valid(), "{:?}", report.issues);
+    let mesh = tessellate_solid(&topo, solid, 0.05).unwrap();
+    assert_eq!(boundary_edge_count(&mesh), 0);
+    assert_eq!(non_manifold_edge_count(&mesh), 0);
+}
+
+#[test]
+fn presentation_mapped_items_place_nothing() {
+    // A draughting model mapping the root's shape, and a map no
+    // representation lists: the assembly reads exactly as before.
     let text = append_entities(
         AP214,
-        "#9001 = REPRESENTATION_MAP(#11,#40);\n#9002 = MAPPED_ITEM('',#9001,#15);",
+        "#9001 = REPRESENTATION_MAP(#11,#10);\n#9002 = MAPPED_ITEM('',#9001,#15);\n\
+         #9003 = DRAUGHTING_MODEL('',(#9002),#27);\n\
+         #9004 = REPRESENTATION_MAP(#11,#40);\n#9005 = MAPPED_ITEM('',#9004,#15);",
+    );
+    check_nested_assembly(&text);
+}
+
+/// The fixture's root-level occurrences re-expressed by the mapped-item
+/// method: the root shape lists a `MAPPED_ITEM` per component instance, and
+/// each occurrence's contextual relationship carries no transformation.
+fn mapped_root(text: &str) -> String {
+    let mut text = replace_entity(
+        text,
+        10,
+        "#10 = SHAPE_REPRESENTATION('',(#11,#9101,#9102,#9103),#27);",
+    );
+    for (id, child) in [(377, 40), (404, 389), (532, 389)] {
+        text = replace_entity(
+            &text,
+            id,
+            &format!("#{id} = SHAPE_REPRESENTATION_RELATIONSHIP('','',#{child},#10);"),
+        );
+    }
+    append_entities(
+        &text,
+        "#9001 = REPRESENTATION_MAP(#11,#40);\n#9002 = REPRESENTATION_MAP(#11,#389);\n\
+         #9101 = MAPPED_ITEM('',#9001,#15);\n#9102 = MAPPED_ITEM('',#9002,#19);\n\
+         #9103 = MAPPED_ITEM('',#9002,#23);",
+    )
+}
+
+#[test]
+fn mapped_item_assembly_places_like_transformed_relationships() {
+    check_nested_assembly(&mapped_root(AP214));
+}
+
+#[test]
+fn nested_mapped_item_assembly_without_contextual_relationships() {
+    // The pin pair's pins are mapped too, and their occurrences have no
+    // contextual shape representation at all.
+    let mut text = replace_entity(
+        &mapped_root(AP214),
+        389,
+        "#389 = SHAPE_REPRESENTATION('',(#11,#390,#394,#9104,#9105),#398);",
+    );
+    for id in [520, 526] {
+        text = replace_entity(
+            &text,
+            id,
+            &format!("#{id} = DRAUGHTING_MODEL('',(#11),#27);"),
+        );
+    }
+    let text = append_entities(
+        &text,
+        "#9003 = REPRESENTATION_MAP(#11,#416);\n\
+         #9104 = MAPPED_ITEM('',#9003,#390);\n#9105 = MAPPED_ITEM('',#9003,#394);",
+    );
+    check_nested_assembly(&text);
+}
+
+#[test]
+fn a_component_both_mapped_and_transformed_is_refused() {
+    // The plate keeps its transformed placement and is also mapped.
+    let text = replace_entity(
+        AP214,
+        10,
+        "#10 = SHAPE_REPRESENTATION('',(#11,#15,#19,#23,#9101),#27);",
+    );
+    let text = append_entities(
+        &text,
+        "#9001 = REPRESENTATION_MAP(#11,#40);\n#9101 = MAPPED_ITEM('',#9001,#15);",
+    );
+    let error = refuses_atomically(&text);
+    assert!(
+        error
+            .to_string()
+            .contains("1 mapped items place product definition #35 in #5, which has 0"),
+        "{error}"
+    );
+}
+
+#[test]
+fn mapped_items_must_match_their_occurrences_one_to_one() {
+    let text = replace_entity(
+        &mapped_root(AP214),
+        10,
+        "#10 = SHAPE_REPRESENTATION('',(#11,#9101,#9102,#9103,#9104),#27);",
+    );
+    let text = append_entities(&text, "#9104 = MAPPED_ITEM('',#9001,#19);");
+    let error = refuses_atomically(&text);
+    assert!(
+        error
+            .to_string()
+            .contains("2 mapped items place product definition #35 in #5, which has 1"),
+        "{error}"
+    );
+}
+
+/// The part with its ball moved out of the product shape into a
+/// representation `#9200` that no product owns, mapped back in twice: at
+/// (30, 0, 0), and turned 90° about Z at (0, 40, 0) through a second
+/// representation `#9230` that maps `#9200` at (30, 0, 0) in turn.
+fn part_with_mapped_ball() -> String {
+    let text = replace_entity(
+        PART,
+        10,
+        "#10 = SHAPE_REPRESENTATION('',(#11,#15,#9203,#9204),#357);",
+    );
+    append_entities(
+        &text,
+        "#9200 = SHAPE_REPRESENTATION('',(#11,#345),#357);\n\
+         #9201 = REPRESENTATION_MAP(#11,#9200);\n\
+         #9211 = CARTESIAN_POINT('',(30.,0.,0.));\n\
+         #9210 = AXIS2_PLACEMENT_3D('',#9211,#13,#14);\n\
+         #9221 = CARTESIAN_POINT('',(0.,40.,0.));\n\
+         #9222 = DIRECTION('',(0.,1.,0.));\n\
+         #9220 = AXIS2_PLACEMENT_3D('',#9221,#13,#9222);\n\
+         #9203 = MAPPED_ITEM('',#9201,#9210);\n\
+         #9230 = SHAPE_REPRESENTATION('',(#11,#9205),#357);\n\
+         #9205 = MAPPED_ITEM('',#9201,#9210);\n\
+         #9202 = REPRESENTATION_MAP(#11,#9230);\n\
+         #9204 = MAPPED_ITEM('',#9202,#9220);",
+    )
+}
+
+#[test]
+fn mapped_body_geometry_is_placed_and_nested_maps_compose() {
+    let mut topo = Topology::new();
+    let reference = step::read_step_structure(PART, &mut topo).unwrap();
+    let (_, ball) = volume_and_centre(&topo, reference.solids[1]);
+
+    let mut topo = Topology::new();
+    let result = step::read_step_structure(&part_with_mapped_ball(), &mut topo).unwrap();
+    assert_eq!(node_names(&result), vec![("Bracket", None)]);
+    assert_eq!(result.solid_nodes, vec![Some(0); 3]);
+    assert_near(
+        volume_and_centre(&topo, result.solids[0]).0,
+        1000.0,
+        "block volume",
+    );
+    // Turned 90° about Z: (x, y, z) -> (-y, x, z).
+    let expected = [
+        [ball[0] + 30.0, ball[1], ball[2]],
+        [-ball[1], ball[0] + 30.0 + 40.0, ball[2]],
+    ];
+    for (&solid, centre) in result.solids[1..].iter().zip(expected) {
+        let (volume, actual) = volume_and_centre(&topo, solid);
+        assert_near(volume, 4.0 / 3.0 * PI * 64.0, "ball volume");
+        for axis in 0..3 {
+            assert_near(actual[axis], centre[axis], "ball centroid");
+        }
+        assert!(
+            face_census(&topo, solid)
+                .iter()
+                .all(|kind| *kind == "sphere")
+        );
+    }
+    assert_ne!(result.solids[1], result.solids[2]);
+}
+
+#[test]
+fn self_mapping_body_geometry_refuses_with_a_limit() {
+    // `#9200` maps itself: expansion never ends without the depth limit.
+    let text = replace_entity(
+        &part_with_mapped_ball(),
+        9200,
+        "#9200 = SHAPE_REPRESENTATION('',(#11,#345,#9203),#357);",
     );
     match refuses_atomically(&text) {
-        IoError::UnsupportedEntity { entity } => assert_eq!(entity, "MAPPED_ITEM"),
+        IoError::LimitExceeded { .. } => {}
         other => panic!("{other}"),
     }
 }
