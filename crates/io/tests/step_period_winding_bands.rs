@@ -608,7 +608,8 @@ fn a_tagged_torus_face_the_band_resolution_cannot_read_keeps_its_explicit_bounds
 /// parallel tagged. A refusal for a layout the band cannot read may come
 /// before it checked every rim, so the explicit reading is checked too:
 /// the 1000 mm ring's rims, too long to sample, are refused on a torus
-/// 0.05 mm larger and wound alike.
+/// 0.05 mm larger and wound alike, and a parallel with a meridian is
+/// refused on a torus of either size.
 #[test]
 fn a_tagged_torus_band_the_resolution_finds_defective_is_refused() {
     for order in orders_of_four() {
@@ -650,6 +651,37 @@ fn a_tagged_torus_band_the_resolution_finds_defective_is_refused() {
     );
     let (step, _) = large_ring(1000.0, true);
     read_step(&step, &mut Topology::new()).expect_err("wound alike on the large torus");
+    // A parallel and a meridian bound no band, however large the torus
+    // that puts the parallel past the sampling limit.
+    for major in [MAJOR, 1000.0] {
+        read_step(&parallel_and_meridian(major), &mut Topology::new())
+            .expect_err("a parallel with a meridian");
+    }
+}
+
+/// A torus of major radius `major` split into two faces by its outer
+/// equator, tagged `FACE_OUTER_BOUND`, and a meridian, each face using
+/// both circles once, the other the opposite way (#2266 re-check).
+fn parallel_and_meridian(major: f64) -> String {
+    let mut step = Step::default();
+    let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let torus = step.add(&format!("TOROIDAL_SURFACE('',#{axis},{major:?},{MINOR:?})"));
+    let rim = [major + MINOR, 0.0, 0.0];
+    let equator = step.framed_circle(
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        major + MINOR,
+        rim,
+    );
+    let meridian = step.framed_circle([major, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], MINOR, rim);
+    let mut faces = Vec::new();
+    for forward in [false, true] {
+        let outer = step.bound("FACE_OUTER_BOUND", equator, forward);
+        let inner = step.bound("FACE_BOUND", meridian, !forward);
+        faces.push(step.face(&[outer, inner], torus, true));
+    }
+    step.file(&faces)
 }
 
 /// A ring whose outer wall is a torus band of major radius 1000 mm (its

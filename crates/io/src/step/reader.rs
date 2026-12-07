@@ -5473,14 +5473,15 @@ impl<'a> StepBuilder<'a> {
         }
     }
 
-    /// Whether every bound is one closed circle edge.
     /// Whether the two whole circles of a tagged torus face the band
     /// resolution could not read may keep their explicit reading: each one,
     /// sampled at [`TAGGED_CIRCLE_SAMPLES`] points along its use, lies on
     /// the surface (an error naming the rim otherwise, as the band's own
-    /// classification reports it), and two circles that each wind one
-    /// period of the same axis and none of the other wind it opposite ways,
-    /// as the two rims of a band do.
+    /// classification reports it), and the two wind round the surface as
+    /// the two rims of a band do: both one period of the same axis and none
+    /// of the other (two parallels, or two meridians), or both one period
+    /// of each (Villarceau circles), and opposite ways. Any other pair (a
+    /// parallel with a meridian, circles wound alike) is refused.
     fn tagged_circles_sound(
         &self,
         face_ref: u64,
@@ -5542,20 +5543,36 @@ impl<'a> StepBuilder<'a> {
             };
             windings.push((along_u, along_v));
         }
+        // The windings are whole numbers of turns: no turn about an axis,
+        // or one either way.
         let same = |a: f64, b: f64| (a - b).abs() < 0.5;
-        let parallel_u = windings
-            .iter()
-            .all(|&(u, v)| same(u.abs(), 1.0) && same(v, 0.0));
-        let parallel_v = windings
-            .iter()
-            .all(|&(u, v)| same(v.abs(), 1.0) && same(u, 0.0));
+        let shape = |(u, v): (f64, f64)| {
+            let turns = |x: f64| {
+                if same(x, 0.0) {
+                    Some(false)
+                } else if same(x.abs(), 1.0) {
+                    Some(true)
+                } else {
+                    None
+                }
+            };
+            match (turns(u)?, turns(v)?) {
+                (false, false) => None,
+                axes => Some(axes),
+            }
+        };
         Ok(match windings[..] {
-            [first, second] if parallel_u => same(first.0, -second.0),
-            [first, second] if parallel_v => same(first.1, -second.1),
-            _ => true,
+            [first, second] => {
+                shape(first).is_some()
+                    && shape(first) == shape(second)
+                    && same(first.0, -second.0)
+                    && same(first.1, -second.1)
+            }
+            _ => false,
         })
     }
 
+    /// Whether every bound is one closed circle edge.
     fn bounds_are_whole_circles(&self, candidates: &[FaceBoundCandidate]) -> Result<bool, IoError> {
         for candidate in candidates {
             let wire = self.topo.wire(candidate.wire)?;
