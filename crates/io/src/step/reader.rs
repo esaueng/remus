@@ -2383,15 +2383,37 @@ fn resolve_unit_scale(
     // cannot conflict with one that does (#2027: an inch geometry context
     // beside an unused millimetre one). Only files whose contexts disagree
     // pay for the reference scan; any disagreement left among referenced
-    // contexts is still refused.
+    // contexts is still refused. The scan decides only when every 3D
+    // geometric context in use is one whose length unit was read here: a
+    // context in use that this pass could not read leaves the conflict
+    // refused, since its unit is unknown.
     let (length, angle) = match merge_declared_units(&declared, |_| true) {
         Ok(units) => units,
         Err(conflict) => {
-            let referenced = referenced_ids(entities, &context_ids);
-            if referenced.is_empty() || referenced.len() == context_ids.len() {
+            let geometric = geometric_3d_contexts(entities);
+            let mut candidates = context_ids.clone();
+            candidates.extend(geometric.iter().copied());
+            let referenced = referenced_ids(entities, &candidates);
+            let referenced_units: HashSet<u64> = context_ids
+                .iter()
+                .copied()
+                .filter(|id| referenced.contains(id))
+                .collect();
+            let with_length: HashSet<u64> = declared
+                .iter()
+                .filter(|(_, kind, _)| *kind == UnitKind::Length)
+                .map(|&(id, _, _)| id)
+                .collect();
+            let unread_in_use = geometric
+                .iter()
+                .any(|id| referenced.contains(id) && !with_length.contains(id));
+            if unread_in_use
+                || referenced_units.is_empty()
+                || referenced_units.len() == context_ids.len()
+            {
                 return Err(conflict);
             }
-            merge_declared_units(&declared, |ctx_id| referenced.contains(&ctx_id))?
+            merge_declared_units(&declared, |ctx_id| referenced_units.contains(&ctx_id))?
         }
     };
 
@@ -2454,13 +2476,49 @@ fn merge_declared_units(
     Ok((length.map(|(_, f)| f), angle.map(|(_, f)| f)))
 }
 
-/// The ids among `candidates` that some other entity's attributes reference.
-/// A `#n` inside a string literal counts too, which can only keep a context
-/// in play, never drop one.
+/// Every 3D `GEOMETRIC_REPRESENTATION_CONTEXT`, simple or one component of a
+/// complex instance.
+fn geometric_3d_contexts(entities: &HashMap<u64, StepEntity<'_>>) -> Vec<u64> {
+    const MARKER: &str = "GEOMETRIC_REPRESENTATION_CONTEXT";
+    let mut found: Vec<u64> = entities
+        .iter()
+        .filter(|(_, entity)| {
+            if entity.is_complex() {
+                entity.attrs_str().contains(MARKER)
+            } else {
+                entity.type_str().eq_ignore_ascii_case(MARKER)
+            }
+        })
+        .filter(|(_, entity)| {
+            // The dimension is the subtype's own (last) attribute: the
+            // whole group of a complex component, the third attribute of a
+            // simple instance.
+            let dimension = |attrs: &str| {
+                matches!(
+                    split_attr_slots(attrs).last(),
+                    Some(AttrSlot::Other(value)) if value.trim() == "3"
+                )
+            };
+            if entity.is_complex() {
+                balanced_group_after(entity.attrs_str(), MARKER).is_some_and(dimension)
+            } else {
+                dimension(entity.attrs_str())
+            }
+        })
+        .map(|(&id, _)| id)
+        .collect();
+    found.sort_unstable();
+    found
+}
+
+/// The ids among `candidates` that an entity's attributes reference,
+/// including an entity's reference to itself (a complex representation
+/// that is its own context). A `#n` inside a string literal counts too,
+/// which can only keep a context in play, never drop one.
 fn referenced_ids(entities: &HashMap<u64, StepEntity<'_>>, candidates: &[u64]) -> HashSet<u64> {
     let wanted: HashSet<u64> = candidates.iter().copied().collect();
     let mut found = HashSet::new();
-    for (&owner, entity) in entities {
+    for entity in entities.values() {
         let bytes = entity.attrs_str().as_bytes();
         let mut at = 0;
         while let Some(offset) = bytes[at..].iter().position(|&b| b == b'#') {
@@ -2472,7 +2530,6 @@ fn referenced_ids(entities: &HashMap<u64, StepEntity<'_>>, candidates: &[u64]) -
             if let Some(id) = std::str::from_utf8(&bytes[start..end])
                 .ok()
                 .and_then(|digits| digits.parse::<u64>().ok())
-                && id != owner
                 && wanted.contains(&id)
             {
                 found.insert(id);
@@ -21856,6 +21913,61 @@ REPRESENTATION_CONTEXT('','') );\n\
             err.contains("conflicting length units") && err.contains("#4") && err.contains("#6"),
             "unexpected error: {err}"
         );
+    }
+
+    /// Review of #2225: a complex instance that is both a representation and
+    /// its own context references itself, and that reference keeps it in use.
+    #[test]
+    fn a_representation_that_is_its_own_context_is_in_use() {
+        let body = "\
+#1 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.) );\n\
+#2 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.54),#1);\n\
+#3 = ( CONVERSION_BASED_UNIT('INCH',#2) LENGTH_UNIT() NAMED_UNIT(*) );\n\
+#4 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#3)) \
+REPRESENTATION_CONTEXT('','') );\n\
+#5 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#6 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#5)) \
+REPRESENTATION('',(),#6) REPRESENTATION_CONTEXT('','') SHAPE_REPRESENTATION() );\n\
+#7 = SHAPE_REPRESENTATION('',(),#4);";
+        let text = step_file(body);
+        let entities = parse_step_entities(&text, ImportLimits::default()).unwrap();
+        let err = required_unit_scale(&entities).unwrap_err().to_string();
+        assert!(
+            err.contains("conflicting length units"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Review of #2225: when a 3D geometric context in use declares no unit
+    /// this pass could read, the conflict between the others is not resolved
+    /// by dropping an unused one; the context's own unit is unknown.
+    #[test]
+    fn an_unread_geometric_context_in_use_keeps_the_conflict() {
+        let body = "\
+#1 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.) );\n\
+#2 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.54),#1);\n\
+#3 = ( CONVERSION_BASED_UNIT('INCH',#2) LENGTH_UNIT() NAMED_UNIT(*) );\n\
+#4 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#3)) \
+REPRESENTATION_CONTEXT('','') );\n\
+#5 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#6 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#5)) \
+REPRESENTATION_CONTEXT('','') );\n\
+#7 = SHAPE_REPRESENTATION('',(),#4);\n\
+#8 = GEOMETRIC_REPRESENTATION_CONTEXT('','',3);\n\
+#9 = SHAPE_REPRESENTATION('',(),#8);";
+        let text = step_file(body);
+        let entities = parse_step_entities(&text, ImportLimits::default()).unwrap();
+        let err = required_unit_scale(&entities).unwrap_err().to_string();
+        assert!(
+            err.contains("conflicting length units"),
+            "unexpected error: {err}"
+        );
+
+        // Without the unread context the unused millimetre one is dropped.
+        let resolved = step_file(&body.replace("#9 = SHAPE_REPRESENTATION('',(),#8);", ""));
+        let entities = parse_step_entities(&resolved, ImportLimits::default()).unwrap();
+        let scale = required_unit_scale(&entities).unwrap();
+        assert!((scale.length - 25.4).abs() < 1e-12, "{scale:?}");
     }
 
     #[test]
