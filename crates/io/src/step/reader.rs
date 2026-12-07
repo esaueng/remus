@@ -12830,8 +12830,7 @@ fn is_sheet_model(entity: &StepEntity) -> bool {
 }
 
 /// ISO 10303-42 tessellated body items: whole tessellated solids and shells,
-/// and triangulated surface sets. Tessellated curve and geometric sets are
-/// annotation (PMI) geometry and are not bodies.
+/// and triangulated surface sets.
 const TESSELLATED_BODY_TYPES: [&str; 4] = [
     "TESSELLATED_SOLID",
     "TESSELLATED_SHELL",
@@ -12839,29 +12838,70 @@ const TESSELLATED_BODY_TYPES: [&str; 4] = [
     "COMPLEX_TRIANGULATED_SURFACE_SET",
 ];
 
+/// Whether `entity` is an instance of `name`: its type for a simple
+/// instance, one of its components for a complex one (an AP242
+/// `REPOSITIONED_TESSELLATED_ITEM` shell is written as a complex instance).
+fn is_instance_of(entity: &StepEntity<'_>, name: &str) -> bool {
+    match entity.kind {
+        EntityKind::Unknown => entity.type_str().eq_ignore_ascii_case(name),
+        EntityKind::Complex => find_exact_composite_component(entity.attrs_str(), name).is_some(),
+        _ => false,
+    }
+}
+
 /// The diagnostic for a file whose only bodies are tessellated, read when
 /// the file has no exact body root the import reads: the lowest-numbered
 /// tessellated body entity and how many there are, or `None` when the file
 /// has none.
+///
+/// A tessellated item a `TESSELLATED_GEOMETRIC_SET` holds is annotation
+/// geometry (a PMI fill is a triangulated surface set in such a set), not a
+/// body, and is not counted. A `#n` inside a string literal of a set counts
+/// as held, which can only leave an item out, never count one.
 fn tessellated_bodies_only(
     entities: &HashMap<u64, StepEntity<'_>>,
 ) -> Option<StepImportDiagnostic> {
-    let mut first = None;
-    let mut count = 0;
-    for (&id, entity) in entities {
-        if entity.kind == EntityKind::Unknown
-            && TESSELLATED_BODY_TYPES
+    let candidates: HashSet<u64> = entities
+        .iter()
+        .filter(|(_, entity)| {
+            TESSELLATED_BODY_TYPES
                 .iter()
-                .any(|name| entity.type_str().eq_ignore_ascii_case(name))
-        {
-            count += 1;
-            first = Some(first.map_or(id, |first: u64| first.min(id)));
+                .any(|name| is_instance_of(entity, name))
+        })
+        .map(|(&id, _)| id)
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut annotation = HashSet::new();
+    for entity in entities.values() {
+        if !is_instance_of(entity, "TESSELLATED_GEOMETRIC_SET") {
+            continue;
+        }
+        let bytes = entity.attrs_str().as_bytes();
+        let mut at = 0;
+        while let Some(offset) = bytes[at..].iter().position(|&b| b == b'#') {
+            let start = at + offset + 1;
+            let end = bytes[start..]
+                .iter()
+                .position(|b| !b.is_ascii_digit())
+                .map_or(bytes.len(), |len| start + len);
+            if let Some(id) = std::str::from_utf8(&bytes[start..end])
+                .ok()
+                .and_then(|digits| digits.parse::<u64>().ok())
+                && candidates.contains(&id)
+            {
+                annotation.insert(id);
+            }
+            at = end.max(start);
         }
     }
-    first.map(
-        |tessellated_entity| StepImportDiagnostic::TessellatedBodiesOnly {
+    let bodies = candidates.iter().filter(|id| !annotation.contains(id));
+    let tessellated_body_count = bodies.clone().count();
+    bodies.min().map(
+        |&tessellated_entity| StepImportDiagnostic::TessellatedBodiesOnly {
             tessellated_entity,
-            tessellated_body_count: count,
+            tessellated_body_count,
         },
     )
 }

@@ -105,8 +105,9 @@ fn a_tessellated_only_file_imports_nothing_and_says_so() {
 
 /// A file with an exact B-rep beside its tessellated copy (AP242's dual
 /// representation) imports the B-rep and says nothing about the
-/// tessellation; annotation tessellation alone (PMI curve sets) is no body
-/// and adds no diagnostic.
+/// tessellation; annotation tessellation alone (a PMI curve set, and a
+/// filled annotation whose triangulated surface set a tessellated geometric
+/// set holds) is no body and adds no diagnostic.
 #[test]
 fn tessellation_beside_a_brep_or_as_annotation_adds_no_diagnostic() {
     let mut source = Topology::new();
@@ -129,18 +130,57 @@ fn tessellation_beside_a_brep_or_as_annotation_adds_no_diagnostic() {
     assert_eq!(structure.solids.len(), 1);
     assert!(structure.diagnostics.is_empty());
 
-    let annotation = file(&format!(
-        "{UNITS}#11 = COORDINATES_LIST('',2,((0.,0.,0.),(10.,0.,0.)));
+    for annotation in [
+        "#11 = COORDINATES_LIST('',2,((0.,0.,0.),(10.,0.,0.)));
 #12 = TESSELLATED_CURVE_SET('',#11,((1,2)));
 #13 = TESSELLATED_GEOMETRIC_SET('',(#12));
+",
+        // A filled annotation: CAx-IF PMI practice writes the fill as a
+        // triangulated surface set held by the annotation's geometric set.
+        "#11 = COORDINATES_LIST('',3,((0.,0.,0.),(10.,0.,0.),(0.,10.,0.)));
+#12 = COMPLEX_TRIANGULATED_SURFACE_SET('',#11,0,(),$,(),((1,2,3)),());
+#13 = TESSELLATED_GEOMETRIC_SET('',(#12));
+#14 = TESSELLATED_ANNOTATION_OCCURRENCE('',(),#13);
+",
+    ] {
+        let step = file(&format!("{UNITS}{annotation}"));
+        let mut topo = Topology::new();
+        let result = read_step_with_report(&step, &mut topo).unwrap();
+        assert!(result.solids().is_empty());
+        assert!(
+            result.diagnostics().is_empty(),
+            "{:?}",
+            result.diagnostics()
+        );
+        let structure = read_step_structure(&step, &mut topo).unwrap();
+        assert!(structure.diagnostics.is_empty());
+    }
+}
+
+/// A tessellated shell written as a complex instance (AP242's
+/// `REPOSITIONED_TESSELLATED_ITEM`, which places it) is a tessellated body.
+#[test]
+fn a_repositioned_tessellated_shell_is_a_tessellated_body() {
+    let step = file(&format!(
+        "{UNITS}#11 = COORDINATES_LIST('',4,((0.,0.,0.),(10.,0.,0.),(0.,10.,0.),(0.,0.,10.)));
+#12 = TRIANGULATED_FACE('',#11,0,(),$,(),((1,3,2),(1,2,4),(2,3,4),(1,4,3)));
+#20 = CARTESIAN_POINT('',(5.,0.,0.));
+#21 = AXIS2_PLACEMENT_3D('',#20,$,$);
+#13 = ( GEOMETRIC_REPRESENTATION_ITEM() REPOSITIONED_TESSELLATED_ITEM(#21) \
+REPRESENTATION_ITEM('tet') TESSELLATED_ITEM() TESSELLATED_SHELL((#12),$) );
+#15 = TESSELLATED_SHAPE_REPRESENTATION('tet',(#13),#94);
 "
     ));
+    let expected = StepImportDiagnostic::TessellatedBodiesOnly {
+        tessellated_entity: 13,
+        tessellated_body_count: 1,
+    };
     let mut topo = Topology::new();
-    let result = read_step_with_report(&annotation, &mut topo).unwrap();
-    assert!(result.solids().is_empty());
-    assert!(
-        result.diagnostics().is_empty(),
-        "{:?}",
-        result.diagnostics()
-    );
+    let flat = read_step_with_report(&step, &mut topo).unwrap();
+    assert!(flat.solids().is_empty());
+    assert_eq!(flat.diagnostics(), std::slice::from_ref(&expected));
+    let bodies = read_step_bodies(&step, &mut topo).unwrap();
+    assert_eq!(bodies.diagnostics(), std::slice::from_ref(&expected));
+    let structure = read_step_structure(&step, &mut topo).unwrap();
+    assert_eq!(structure.diagnostics, [expected]);
 }
