@@ -1541,7 +1541,10 @@ pub(crate) fn move_planar_faces_with_blends(
                     faces,
                     distance,
                     &remove_rebuild_error,
-                    (&translation_error, reaches_fixed_rim(&translation_error)),
+                    (
+                        &translation_error,
+                        TranslationVerdict::of(&translation_error),
+                    ),
                     group_error.as_ref(),
                 )),
             }
@@ -1633,12 +1636,32 @@ fn reaches_non_invariant_support(refusal: &str) -> bool {
         && (refusal.contains("support face") || refusal.contains("unmoved face"))
 }
 
-/// A translation refusal as the prepared move keeps it: its words, and
-/// whether it is a limit of the move itself ([`reaches_fixed_rim`]).
-type TranslationRefusal = (String, bool);
+/// What the combined refusal reads from a translation refusal beside its
+/// words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TranslationVerdict {
+    /// The refusal is a limit of the move itself ([`reaches_fixed_rim`]).
+    fixed_rim: bool,
+    /// The refusal is of the request as given (`invalid_input`): a distance
+    /// that is not finite, faces that do not move together.
+    invalid_request: bool,
+}
+
+impl TranslationVerdict {
+    fn of(error: &OperationsError) -> Self {
+        Self {
+            fixed_rim: reaches_fixed_rim(error),
+            invalid_request: error.refusal_kind() == crate::RefusalKind::InvalidInput,
+        }
+    }
+}
+
+/// A translation refusal as the prepared move keeps it: its words and its
+/// [`TranslationVerdict`].
+type TranslationRefusal = (String, TranslationVerdict);
 
 fn translation_refusal(error: OperationsError) -> TranslationRefusal {
-    (error.to_string(), reaches_fixed_rim(&error))
+    (error.to_string(), TranslationVerdict::of(&error))
 }
 
 /// Whether a translation refusal is the proven limit of a carried blend
@@ -1664,28 +1687,31 @@ fn reaches_fixed_rim(error: &OperationsError) -> bool {
 
 /// The refusal of a blend-aware planar move no route built.
 ///
-/// A move that takes a face off a cylindrical wall its blend rolls on
-/// refuses as that typed limit alone
-/// ([`wall_contact::wall_contact_limit`], read from the untouched source).
-/// Every other refusal names each route's own, and is a `limit` only when
-/// the rigid translation proved the one limit that holds for every route
-/// (`fixed_rim`, [`reaches_fixed_rim`]); it is `unproven` otherwise.
+/// A move past the last position of a blend between a moved face and a
+/// cylindrical wall refuses as that typed limit alone
+/// ([`wall_contact::wall_contact_limit`], read from the untouched source),
+/// unless the translation refused the request as given: that refusal
+/// stands. Every other refusal names each route's own, and is a `limit`
+/// only when the rigid translation proved the one limit that holds for
+/// every route ([`reaches_fixed_rim`]); it is `unproven` otherwise.
 fn blend_move_refusal(
     topo: &Topology,
     solid: SolidId,
     faces: &[FaceId],
     distance: f64,
     remove_rebuild: &dyn std::fmt::Display,
-    (translation, fixed_rim): (&dyn std::fmt::Display, bool),
+    (translation, verdict): (&dyn std::fmt::Display, TranslationVerdict),
     group: Option<&OperationsError>,
 ) -> OperationsError {
-    if let Ok(Some(limit)) = wall_contact::wall_contact_limit(topo, solid, faces, distance) {
+    if !verdict.invalid_request
+        && let Ok(Some(limit)) = wall_contact::wall_contact_limit(topo, solid, faces, distance)
+    {
         return limit.refusal(distance);
     }
     let group = group.map_or_else(String::new, |group| {
         format!("; blend group route failed ({group})")
     });
-    let kind = if fixed_rim {
+    let kind = if verdict.fixed_rim {
         crate::RefusalKind::Limit
     } else {
         crate::RefusalKind::Unproven
@@ -1783,7 +1809,7 @@ impl PreparedBlendMove {
         });
         match translated {
             Ok(result) => Ok(result),
-            Err((translation_error, fixed_rim)) => {
+            Err((translation_error, verdict)) => {
                 let through_group = if reaches_non_invariant_support(&translation_error) {
                     move_through_group(topo, solid, faces, distance)
                 } else {
@@ -1796,7 +1822,7 @@ impl PreparedBlendMove {
                         faces,
                         distance,
                         &remove_rebuild_error,
-                        (&translation_error, fixed_rim),
+                        (&translation_error, verdict),
                         group_error.as_ref(),
                     )
                 })

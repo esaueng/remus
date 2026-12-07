@@ -977,14 +977,17 @@ fn a_merged_group_route_refusal_is_named_in_the_move_refusal() {
     assert_eq!(serialize_solid(&topo, body).unwrap(), before);
 }
 
-/// Past the wall's radius the side no longer cuts the boss, so its seam
-/// rounds have no wall to roll on: the move refuses as a typed limit that
-/// names the distance at which the side leaves the wall, outward and
-/// inward, in place of every route's own refusal, and leaves the source
-/// byte for byte as it was.
+/// The seam rounds roll on the boss wall only while a ball of their radius
+/// fits against both the side and the wall: its centre is 13.75 from the
+/// axis and half a unit out, so the rounds run out 13.25 outward and 14.25
+/// inward. A move that far refuses as a typed limit that names that
+/// distance, in place of every route's own refusal, and leaves the source
+/// byte for byte as it was. Between 13.25 and 14.25 inward the side has
+/// left the wall's cylinder while the rounds still bridge the two; the
+/// routes refuse there, and that is not a limit (review of #2249).
 #[test]
-fn a_side_moved_off_the_boss_wall_refuses_as_a_limit_at_the_wall_radius() {
-    for (distance, limit) in [(14.0, "13.25"), (13.25, "13.25"), (-14.0, "-13.25")] {
+fn a_side_moved_past_its_seam_rounds_reach_refuses_as_a_limit() {
+    for (distance, limit) in [(14.0, 13.25), (-15.0, -14.25)] {
         let mut topo = Topology::new();
         let body = build(&mut topo, LEVEL);
         let faces = side_faces(&topo, body, LEVEL, Side::XMax);
@@ -997,13 +1000,24 @@ fn a_side_moved_off_the_boss_wall_refuses_as_a_limit_at_the_wall_radius() {
             "{error}"
         );
         let text = error.to_string();
+        let (_, quoted) = text
+            .split_once("the blend leaves the wall at a move of ")
+            .unwrap_or_else(|| panic!("unexpected refusal: {text}"));
+        let quoted: f64 = quoted.split(',').next().unwrap().parse().unwrap();
+        assert!((quoted - limit).abs() < 1e-9, "{text}");
         assert!(
-            text.contains(&format!(
-                "leaves the wall at a move of {limit}, and {distance} was asked"
-            )),
-            "unexpected refusal: {text}"
+            text.ends_with(&format!(", and {distance} was asked")),
+            "{text}"
         );
         assert!(!text.contains("route failed"), "{text}");
         assert_eq!(serialize_solid(&topo, body).unwrap(), before);
     }
+
+    let mut topo = Topology::new();
+    let body = build(&mut topo, LEVEL);
+    let faces = side_faces(&topo, body, LEVEL, Side::XMax);
+    let before = serialize_solid(&topo, body).unwrap();
+    let error = move_faces(&mut topo, body, &faces, -14.0).unwrap_err();
+    assert_ne!(error.refusal_kind(), RefusalKind::Limit, "{error}");
+    assert_eq!(serialize_solid(&topo, body).unwrap(), before);
 }

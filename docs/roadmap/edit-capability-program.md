@@ -4011,29 +4011,44 @@ Tier: core: the refusal is the blend-aware planar move's own
 (`resize_blend::move_planar_faces_with_blends` and its prepared form), so
 every face-move entry point reports it.
 
-A block side rounded into a boss wall (a seam fillet) keeps that round only
-while its plane cuts the wall's cylinder. Moved along its normal, the side
-is tangent to the wall at a signed axis-to-plane distance of plus or minus
-the wall's radius; from there on plane and wall share no edge, and the
-round has nothing to roll on. All three routes of the blend-aware move
-(remove and rebuild, rigid translation, the blend group) refused such a
-move `unproven`, each with its own reason: the open plane/cylinder contact,
-the non-invariant wall, and the sharp move's `support-surface intersection
-produced # records and # replacement edges`.
+A block side rounded into a boss wall carries a seam fillet: a ball of the
+fillet's radius `r` rolled along both, its centre at `r` from the side's
+plane and at a fixed distance `D` from the wall's axis (`R + r` on the
+outside of a wall of radius `R`, `R - r` on its inside). Moved along its
+normal far enough, the side takes that centre farther than `D` from the
+axis, and no ball of that radius touches both. All three routes of the
+blend-aware move (remove and rebuild, rigid translation, the blend group)
+refused such a move `unproven`, each with its own reason: the open
+plane/cylinder contact, the non-invariant wall, and the sharp move's
+`support-surface intersection produced # records and # replacement edges`.
 
 ### Fix
 
 `resize_blend/wall_contact.rs` reads the distance in closed form from the
-source: for every blend band tangent to a moved face whose other support is
-a cylinder with its axis along the face's plane, the move reaches the wall's
-tangent position at `R - s` outward and `-R - s` inward (`s` the signed
-distance from the axis to the plane along the face's outward normal, `R`
-the wall's radius). When no route built the move and it reaches that
-position, the refusal is a typed `limit` naming the nearest such distance:
-`the face leaves the wall at a move of 4, and 6.5 was asked`. A move short
-of it keeps its three-route refusal: the round may stop fitting, or reach
-another face, before the plane leaves the wall, and that is not measured
-here.
+blend's own carrier: for every cylindrical blend band tangent to a moved
+face whose other support is a cylinder with a parallel axis along the
+face's plane, the ball's centre sits at `t` along the face's outward
+normal, measured from the wall's axis, and has a position only while
+`|t| < D`. A move reaches the limit at `D - t` outward and `-D - t` inward.
+When no route built the move and it reaches that distance, the refusal is a
+typed `limit` naming the nearest one and nothing else: `the blend leaves
+the wall at a move of 3, and 4 was asked`. The comparison is with the
+number as quoted, so a request short of it by any amount states no limit.
+
+The limit is the fillet's, not the sharp edge's. Pushed out, both end
+together, where the plane is tangent to the wall. Pulled into the body, the
+side leaves the wall's cylinder `2r` before the fillet does: in between,
+plane and wall share no line, yet the fillet still bridges them (two of
+them leave a neck between the boss and the block), and a body built there
+keeps every face. The routes go through the sharp body and cannot build
+it, so they refuse; the refusal stays `unproven` there and the verify-after
+ladder still runs. A first version put the limit at the plane's tangent
+position on both sides, and review showed the inward one `2r` early.
+
+A request the move refuses as given states no wall limit either: a
+distance that is not finite, selected faces that do not share one outward
+plane, or any translation refusal typed `invalid_input`. Those keep their
+own words.
 
 The three-route refusal itself was typed `unproven` whatever its routes
 said. It is now a `limit` when the rigid translation proved that a carried
@@ -4059,7 +4074,10 @@ were limits already (`boss_detached`, refused `unproven`), and 10 were
 gaps whose twin builds with another topology (the side past the boss: the
 seam and its round are gone), which the oracle reads as a limit
 (`twin_topology_changes`). No other case changes verdict or refusal kind
-(3,606 passes, wrong 0). The baseline moves by those three class counts.
+(3,606 passes, 408 limits, 591 gaps, wrong 0, no `mislabelled_limit`). The
+baseline moves by those three class counts. Moving the inward limit to the
+fillet's own reach changed the quoted distances and no verdict: the family
+has no inward case that stops inside the `2r` stretch.
 
 ### Follow-ups
 
@@ -4069,9 +4087,13 @@ seam and its round are gone), which the oracle reads as a limit
   exists the limit also keeps the verify-after ladder (which runs only on
   `unproven`) from these moves, and its boolean rung declines every blend
   beside the moved face today.
-- **The round's own reach.** Short of the tangent position a round stops
-  fitting first (the R0.5 seam rounds of the seam-cap fixture refuse a
-  quarter short of it). That distance is not read in closed form yet, so
+- **The neck.** A side pulled past the wall's cylinder by less than `2r`
+  has a body with every face, and no route builds it. It refuses
+  `unproven`; `resize_blend::wall_contact` pins the stretch on its fixture
+  (the side 3 from an r6 wall's axis, r1 fillets: -9 to just short of
+  -11).
+- **Another face reached first.** Short of the limit a fillet can run into
+  a face other than its wall. That distance is not read in closed form, so
   those moves keep the `unproven` three-route refusal.
 - **Moves that keep the junction and are still refused.** A side through
   the boss's axis whose corner lies on the wall's seam edge (`moved source

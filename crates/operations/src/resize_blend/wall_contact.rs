@@ -1,20 +1,27 @@
 //! The travel limit of a planar face whose blend rolls on a cylindrical wall
 //! standing across the move.
 //!
-//! A block side rounded into a boss wall keeps that round only while its
-//! plane cuts the wall's cylinder: the sharp edge the round replaces is the
-//! line where the two meet. Moving the side along its normal slides that
-//! line round the wall until the plane is tangent to the cylinder, at a
-//! signed axis-to-plane distance of plus or minus the wall's radius. From
-//! there on plane and wall share no edge and the round has nothing to roll
-//! on, whichever route rebuilds the move: the contact chain of the blend
-//! has changed. That is a limit of the edit, at a distance read in closed
-//! form from the source.
+//! A block side rounded into a boss wall carries a seam round: a ball of the
+//! round's radius `r` rolled along both, its centre at `r` from the side's
+//! plane and at a fixed distance `D` from the wall's axis (`R + r` rolling
+//! on the outside of a wall of radius `R`, `R - r` on its inside). Seen
+//! along the axis, the centre's coordinate along the side's outward normal
+//! is `t`, and the ball has a place only while `|t| < D`. Moving the side
+//! by `m` takes `t` to `t + m`, so the round has no position tangent to
+//! both supports from `D - t` outward and from `-D - t` inward, whichever
+//! route rebuilds the move. That is a limit of the edit, at a distance read
+//! in closed form from the source.
 //!
-//! Only that statement is made. A move short of the tangent position that
-//! no route builds keeps its own refusal: the round may stop fitting, or
-//! reach another face, before the plane leaves the wall, and this module
-//! does not measure those.
+//! The limit is the round's, not the sharp edge's. Pulled into the body, a
+//! side leaves the wall's cylinder `2r` before the round does: in between,
+//! plane and wall share no line, yet the round still bridges them (two such
+//! rounds leave a neck between a boss and the block it has left), and a body
+//! built there keeps every face. Routes that go through the sharp body
+//! cannot build it and refuse `unproven`; this module states nothing there.
+//!
+//! Only that statement is made. A move short of the limit that no route
+//! builds keeps its own refusal: the round may reach another face first, and
+//! this module does not measure that.
 
 use remus_math::compact_sort::CompactSort;
 use remus_math::tolerance::Tolerance;
@@ -28,19 +35,23 @@ use super::{
 };
 use crate::OperationsError;
 
-/// Where a moved planar face leaves a cylindrical wall its blend rolls on.
+/// Where the blend between a moved planar face and a cylindrical wall runs
+/// out of positions tangent to both.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct WallContactLimit {
     /// The moved planar face.
     pub(super) moved: FaceId,
-    /// A face of the blend between [`Self::moved`] and [`Self::wall`].
+    /// The cylindrical blend face between [`Self::moved`] and [`Self::wall`].
     pub(super) band: FaceId,
     /// The cylindrical support the blend rolls on.
     pub(super) wall: FaceId,
     /// The wall's radius.
     pub(super) radius: f64,
-    /// The signed move, along the face's outward normal, at which the face's
-    /// plane is tangent to the wall.
+    /// The blend's radius.
+    pub(super) blend_radius: f64,
+    /// The signed move, along the face's outward normal, from which the
+    /// blend has no position: a move reaches the limit exactly when it is
+    /// this far or farther the same way.
     pub(super) limit: f64,
 }
 
@@ -50,11 +61,12 @@ impl WallContactLimit {
         ResizeBlendError::ReconstructionFailed {
             kind: crate::RefusalKind::Limit,
             reason: format!(
-                "blend face {} rolls on cylindrical wall face {} (radius {}) only while moved face {} cuts that wall: the face leaves the wall at a move of {}, and {distance} was asked",
+                "blend face {} (radius {}) has no position tangent to both moved face {} and cylindrical wall face {} (radius {}) past it: the blend leaves the wall at a move of {}, and {distance} was asked",
                 self.band.index(),
+                self.blend_radius,
+                self.moved.index(),
                 self.wall.index(),
                 self.radius,
-                self.moved.index(),
                 self.limit,
             ),
         }
@@ -62,45 +74,77 @@ impl WallContactLimit {
     }
 }
 
+/// The outward equation `n · x = offset` of a planar face.
+fn outward_plane(
+    topo: &Topology,
+    face: FaceId,
+) -> Result<Option<(remus_math::vec::Vec3, f64)>, OperationsError> {
+    let data = topo.face(face)?;
+    let FaceSurface::Plane { normal, d } = data.surface() else {
+        return Ok(None);
+    };
+    Ok(Some(if data.is_reversed() {
+        (-*normal, -*d)
+    } else {
+        (*normal, *d)
+    }))
+}
+
 /// The nearest wall-contact limit a move of the planar `faces` by
 /// `distance` reaches, or `None` when it reaches none.
 ///
-/// Read for every blend band tangent to a moved face whose other support is
-/// a cylinder with its axis along the face's plane: with `s` the signed
-/// distance from the axis to the plane along the face's outward normal and
-/// `R` the cylinder's radius, the plane cuts the cylinder exactly while
-/// `|s| < R`, so the move reaches the limit at `R - s` outward and `-R - s`
-/// inward. A support the plane does not cut in the source (tangent to it
-/// already, as a round riding on the face is) states no limit.
+/// Read for every cylindrical blend face tangent to a moved face whose
+/// other support is a cylinder with a parallel axis lying along the face's
+/// plane. The blend's own carrier gives the rolling ball: its radius `r`,
+/// its centre's distance `D` from the wall's axis and that centre's
+/// coordinate `t` along the face's outward normal, measured from the wall's
+/// axis. The ball has a position while `|t| < D`, so the move reaches the
+/// limit at `D - t` outward and `-D - t` inward, compared with `distance`
+/// as those numbers stand: a move short of the reported limit, by however
+/// little, states none.
+///
+/// A blend the reading does not describe states no limit: one that is not a
+/// cylinder along the wall, whose centre is not at its radius from the
+/// face's plane, or does not roll on the wall (`D` neither `R + r` nor
+/// `R - r`). Nor does a request the move refuses as given: a distance that
+/// is not finite, or faces that do not share one outward plane.
 pub(super) fn wall_contact_limit(
     topo: &Topology,
     solid: SolidId,
     faces: &[FaceId],
     distance: f64,
 ) -> Result<Option<WallContactLimit>, OperationsError> {
+    if !distance.is_finite() {
+        return Ok(None);
+    }
     let tolerance = Tolerance::new();
-    let adjacency = solid_adjacency(topo, solid)?;
     let mut ordered = faces.to_vec();
     ordered.compact_sort_unstable_by_key(|face| face.index());
+    let Some(&first) = ordered.first() else {
+        return Ok(None);
+    };
+    let Some((normal, offset)) = outward_plane(topo, first)? else {
+        return Ok(None);
+    };
+    for &other in &ordered[1..] {
+        let Some((other_normal, other_offset)) = outward_plane(topo, other)? else {
+            return Ok(None);
+        };
+        if (other_normal - normal).length() > tolerance.angular
+            || !tolerance.approx_eq(other_offset, offset)
+        {
+            return Ok(None);
+        }
+    }
+    let adjacency = solid_adjacency(topo, solid)?;
     let mut nearest: Option<WallContactLimit> = None;
+    let mut seen: Vec<FaceId> = Vec::new();
     for &moved in &ordered {
-        let face = topo.face(moved)?;
-        let FaceSurface::Plane { normal, d } = face.surface() else {
-            continue;
-        };
-        // The outward equation `n · x = offset`.
-        let (normal, offset) = if face.is_reversed() {
-            (-*normal, -*d)
-        } else {
-            (*normal, *d)
-        };
-        let mut seen: Vec<FaceId> = Vec::new();
         for edge in face_edges(topo, moved)? {
             let mut neighbours = distinct_faces(adjacency.faces_for_edge(edge));
             neighbours.compact_sort_unstable_by_key(|face| face.index());
             for band in neighbours {
-                if band == moved
-                    || ordered.contains(&band)
+                if ordered.contains(&band)
                     || seen.contains(&band)
                     || blend_surface(topo.face(band)?.surface()).is_none()
                     || !tangent_across(topo, edge, moved, band)?
@@ -108,6 +152,20 @@ pub(super) fn wall_contact_limit(
                     continue;
                 }
                 seen.push(band);
+                let FaceSurface::Cylinder(ball) = topo.face(band)?.surface() else {
+                    continue;
+                };
+                let blend_radius = ball.radius();
+                // The ball's centre at its radius from the moved plane.
+                let centre = ball.origin();
+                let from_plane =
+                    normal.x() * centre.x() + normal.y() * centre.y() + normal.z() * centre.z()
+                        - offset;
+                if normal.dot(ball.axis()).abs() > tolerance.angular
+                    || !tolerance.approx_eq(from_plane.abs(), blend_radius)
+                {
+                    continue;
+                }
                 let Ok(description) = describe_band(topo, solid, band) else {
                     continue;
                 };
@@ -115,29 +173,40 @@ pub(super) fn wall_contact_limit(
                     continue;
                 }
                 for &wall in &description.supports {
-                    if wall == moved {
+                    if ordered.contains(&wall) {
                         continue;
                     }
                     let FaceSurface::Cylinder(cylinder) = topo.face(wall)?.surface() else {
                         continue;
                     };
-                    // The axis must lie along the plane: only then does the
-                    // move change the plane's distance from it.
-                    if normal.dot(cylinder.axis()).abs() > tolerance.angular {
+                    let axis = cylinder.axis();
+                    // The axes must be parallel and lie along the plane:
+                    // only then is the ball's path a line across the wall.
+                    if axis.cross(ball.axis()).length() > tolerance.angular
+                        || normal.dot(axis).abs() > tolerance.angular
+                    {
                         continue;
                     }
                     let radius = cylinder.radius();
-                    let origin = cylinder.origin();
-                    let on_axis =
-                        normal.x() * origin.x() + normal.y() * origin.y() + normal.z() * origin.z();
-                    let reach = offset - on_axis;
-                    if reach.abs() >= radius - tolerance.linear {
+                    let across = centre - cylinder.origin();
+                    let across = across - axis * across.dot(axis);
+                    let reach = across.length();
+                    if reach <= tolerance.linear
+                        || !(tolerance.approx_eq(reach, radius + blend_radius)
+                            || tolerance.approx_eq(reach, (radius - blend_radius).abs()))
+                    {
                         continue;
                     }
-                    let limit = if reach + distance >= radius - tolerance.linear {
-                        radius - reach
-                    } else if reach + distance <= -radius + tolerance.linear {
-                        -radius - reach
+                    let along = normal.dot(across);
+                    if along.abs() >= reach - tolerance.linear {
+                        continue;
+                    }
+                    let outward = reach - along;
+                    let inward = -reach - along;
+                    let limit = if distance >= outward {
+                        outward
+                    } else if distance <= inward {
+                        inward
                     } else {
                         continue;
                     };
@@ -147,6 +216,7 @@ pub(super) fn wall_contact_limit(
                             band,
                             wall,
                             radius,
+                            blend_radius,
                             limit,
                         });
                     }
@@ -173,8 +243,9 @@ mod tests {
     /// A block `[2, 32] x [-3, 15] x [0, 24]` with an r6 boss, 28 tall, on
     /// the z axis: the boss stands in the block's corner, cut by its front
     /// (`y = -3`) and left (`x = 2`) sides, and both seams are rounded at r1.
-    /// The front plane is 3 short of the wall's axis along its own normal,
-    /// so it leaves the wall 3 further out and 9 further in.
+    /// The front plane is 3 past the wall's axis along its own normal, and
+    /// the front round's centre one further out, 7 from the axis: the round
+    /// runs out of wall 3 further out and 11 further in.
     fn corner_boss(topo: &mut Topology) -> SolidId {
         let boss = make_cylinder(topo, 6.0, 28.0).unwrap();
         let block = make_box(topo, 30.0, 18.0, 24.0).unwrap();
@@ -231,20 +302,35 @@ mod tests {
         }
     }
 
+    /// The limit a refusal quotes: the number after `at a move of`.
+    fn quoted_limit(reason: &str) -> f64 {
+        let (_, rest) = reason
+            .split_once("the blend leaves the wall at a move of ")
+            .unwrap_or_else(|| panic!("no quoted limit in: {reason}"));
+        rest.split(',').next().unwrap().parse().unwrap()
+    }
+
     #[test]
-    fn a_side_pushed_off_the_wall_refuses_at_the_tangent_distance() {
+    fn a_side_pushed_off_the_wall_refuses_where_the_round_runs_out() {
         let mut topo = Topology::new();
         let solid = corner_boss(&mut topo);
         let front = planar(&topo, solid, [0.0, -1.0, 0.0]);
 
+        // The ball's centre is 7 from the axis and 4 out along the normal.
         let found = wall_contact_limit(&topo, solid, &[front], 4.0)
             .unwrap()
-            .expect("the front leaves the wall");
+            .expect("the round runs out of wall");
         assert!(near(found.limit, 3.0), "limit {}", found.limit);
         assert!(near(found.radius, 6.0));
-        // At the tangent position itself the plane no longer cuts the wall.
+        assert!(near(found.blend_radius, 1.0));
+        // Review of #2249: a move short of the quoted limit states none,
+        // however little it is short by.
+        assert_eq!(
+            wall_contact_limit(&topo, solid, &[front], found.limit - 5e-8).unwrap(),
+            None
+        );
         assert!(
-            wall_contact_limit(&topo, solid, &[front], 3.0)
+            wall_contact_limit(&topo, solid, &[front], found.limit)
                 .unwrap()
                 .is_some()
         );
@@ -252,10 +338,8 @@ mod tests {
         let error = crate::push_pull::move_faces(&mut topo, solid, &[front], 4.0)
             .expect_err("a move past the wall has no round to carry");
         let reason = limit_of(&error);
-        assert!(
-            reason.contains("leaves the wall at a move of 3, and 4 was asked"),
-            "{reason}"
-        );
+        assert!(near(quoted_limit(reason), 3.0), "{reason}");
+        assert!(reason.ends_with(", and 4 was asked"), "{reason}");
         assert!(
             crate::validate::validate_solid(&topo, solid)
                 .unwrap()
@@ -263,28 +347,46 @@ mod tests {
         );
     }
 
+    /// Review of #2249: pulled into the body, the side leaves the wall's
+    /// cylinder at -9, but the R1 round still bridges the two until -11
+    /// (its centre 7 from the axis on the far side). Only that is a limit;
+    /// in between the sharp routes refuse, and must not claim one.
     #[test]
-    fn a_side_pulled_through_the_wall_refuses_at_the_far_tangent_distance() {
+    fn a_side_pulled_through_the_wall_refuses_only_where_the_round_runs_out() {
         let mut topo = Topology::new();
         let solid = corner_boss(&mut topo);
         let front = planar(&topo, solid, [0.0, -1.0, 0.0]);
 
-        let found = wall_contact_limit(&topo, solid, &[front], -10.0)
-            .unwrap()
-            .expect("the front leaves the wall on its far side");
-        assert!(near(found.limit, -9.0), "limit {}", found.limit);
+        for distance in [-9.0, -9.5, -10.0, -10.9] {
+            assert_eq!(
+                wall_contact_limit(&topo, solid, &[front], distance).unwrap(),
+                None,
+                "{distance}"
+            );
+            let mut trial = topo.clone();
+            if let Err(error) = crate::push_pull::move_faces(&mut trial, solid, &[front], distance)
+            {
+                assert_ne!(
+                    error.refusal_kind(),
+                    crate::RefusalKind::Limit,
+                    "{distance}: {error}"
+                );
+            }
+        }
 
-        let error = crate::push_pull::move_faces(&mut topo, solid, &[front], -10.0)
-            .expect_err("a move through the wall detaches the boss");
+        let found = wall_contact_limit(&topo, solid, &[front], -12.0)
+            .unwrap()
+            .expect("the round runs out of wall on the far side");
+        assert!(near(found.limit, -11.0), "limit {}", found.limit);
+        let error = crate::push_pull::move_faces(&mut topo, solid, &[front], -12.0)
+            .expect_err("a move through the wall leaves the round no position");
         let reason = limit_of(&error);
-        assert!(
-            reason.contains("leaves the wall at a move of -9, and -10 was asked"),
-            "{reason}"
-        );
+        assert!(near(quoted_limit(reason), -11.0), "{reason}");
+        assert!(reason.ends_with(", and -12 was asked"), "{reason}");
     }
 
     #[test]
-    fn a_move_that_keeps_the_wall_contact_states_no_limit_and_builds() {
+    fn a_move_that_keeps_the_round_states_no_limit_and_builds() {
         let mut topo = Topology::new();
         let solid = corner_boss(&mut topo);
         let front = planar(&topo, solid, [0.0, -1.0, 0.0]);
@@ -327,6 +429,37 @@ mod tests {
                 wall_contact_limit(&topo, solid, &[bottom], distance).unwrap(),
                 None
             );
+        }
+    }
+
+    /// Review of #2249: a request the move refuses as given keeps that
+    /// refusal. Two faces that share no plane, or a distance that is not
+    /// finite, state no wall limit although the front alone would.
+    #[test]
+    fn a_request_refused_as_given_states_no_wall_limit() {
+        let mut topo = Topology::new();
+        let solid = corner_boss(&mut topo);
+        let front = planar(&topo, solid, [0.0, -1.0, 0.0]);
+        let left = planar(&topo, solid, [-1.0, 0.0, 0.0]);
+
+        assert_eq!(
+            wall_contact_limit(&topo, solid, &[front, left], 4.0).unwrap(),
+            None
+        );
+        let error = crate::push_pull::move_faces(&mut topo, solid, &[front, left], 4.0)
+            .expect_err("perpendicular faces do not move together");
+        assert_ne!(error.refusal_kind(), crate::RefusalKind::Limit, "{error}");
+        assert!(!error.to_string().contains("leaves the wall"), "{error}");
+
+        for distance in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert_eq!(
+                wall_contact_limit(&topo, solid, &[front], distance).unwrap(),
+                None
+            );
+            let error = crate::push_pull::move_faces(&mut topo, solid, &[front], distance)
+                .expect_err("a distance that is not finite is refused");
+            assert_ne!(error.refusal_kind(), crate::RefusalKind::Limit, "{error}");
+            assert!(!error.to_string().contains("leaves the wall"), "{error}");
         }
     }
 }
