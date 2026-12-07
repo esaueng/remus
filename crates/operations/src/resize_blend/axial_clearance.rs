@@ -13,6 +13,9 @@ use remus_topology::face::{FaceId, FaceSurface};
 
 use crate::OperationsError;
 
+/// The opening words of [`AxialBlendClearance::check`]'s refusal.
+pub(super) const REACHES_FIXED_RIM: &str = "moving blend reaches fixed rim face";
+
 pub(super) struct AxialBlendClearance {
     moving: FaceId,
     fixed: FaceId,
@@ -52,7 +55,7 @@ impl AxialBlendClearance {
                 face: Some(self.moving),
                 edge: None,
                 reason: format!(
-                    "moving blend reaches fixed rim face {} before completing the move",
+                    "{REACHES_FIXED_RIM} {} before completing the move",
                     self.fixed.index()
                 ),
             }

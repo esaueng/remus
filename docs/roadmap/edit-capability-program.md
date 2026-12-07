@@ -4004,3 +4004,77 @@ volume, the eight corners) at the origin, 1e3 and 1e6. A fresh 0..1000 generator
 run gives the same verdict and reason as main for all 6,000 cases (3,537
 passes, 581 gaps, 398 limits, wrong 0); the regenerated baseline is
 byte-identical to the committed one.
+
+## Face moves off a rounded boss wall
+
+Tier: core: the refusal is the blend-aware planar move's own
+(`resize_blend::move_planar_faces_with_blends` and its prepared form), so
+every face-move entry point reports it.
+
+A block side rounded into a boss wall (a seam fillet) keeps that round only
+while its plane cuts the wall's cylinder. Moved along its normal, the side
+is tangent to the wall at a signed axis-to-plane distance of plus or minus
+the wall's radius; from there on plane and wall share no edge, and the
+round has nothing to roll on. All three routes of the blend-aware move
+(remove and rebuild, rigid translation, the blend group) refused such a
+move `unproven`, each with its own reason: the open plane/cylinder contact,
+the non-invariant wall, and the sharp move's `support-surface intersection
+produced # records and # replacement edges`.
+
+### Fix
+
+`resize_blend/wall_contact.rs` reads the distance in closed form from the
+source: for every blend band tangent to a moved face whose other support is
+a cylinder with its axis along the face's plane, the move reaches the wall's
+tangent position at `R - s` outward and `-R - s` inward (`s` the signed
+distance from the axis to the plane along the face's outward normal, `R`
+the wall's radius). When no route built the move and it reaches that
+position, the refusal is a typed `limit` naming the nearest such distance:
+`the face leaves the wall at a move of 4, and 6.5 was asked`. A move short
+of it keeps its three-route refusal: the round may stop fitting, or reach
+another face, before the plane leaves the wall, and that is not measured
+here.
+
+The three-route refusal itself was typed `unproven` whatever its routes
+said. It is now a `limit` when the rigid translation proved that a carried
+blend reaches a fixed rim of the wall it rolls on (`axial_clearance`, on an
+exact gap): past that rim the wall has no strip left for the blend,
+whichever route carries it. The words are unchanged. The blended union (a
+block and corner boss with the five junction edges rounded) shows it: its
+top raised 4 or more runs the junction's toroidal band into the boss's top
+rim, and refused `unproven` behind the remove/rebuild route's
+`curved-carrier sharp termination ... is not implemented`
+(`tests/regress_blend_move_limit.rs`).
+
+The translation's other limit is not carried over. An edge with one moving
+end that would collapse or turn round does so under the rigid carry; a
+first version typed those refusals `limit` too, and seed 950 (rungs 0 and
+1, a block top lowered through a seam round's reach, whose twin builds
+with every face) became `mislabelled_limit`.
+
+### Results
+
+A fresh `0..1000` run: 25 cases are typed `limit` with the distance. 15
+were limits already (`boss_detached`, refused `unproven`), and 10 were
+gaps whose twin builds with another topology (the side past the boss: the
+seam and its round are gone), which the oracle reads as a limit
+(`twin_topology_changes`). No other case changes verdict or refusal kind
+(3,606 passes, wrong 0). The baseline moves by those three class counts.
+
+### Follow-ups
+
+- **A reading that re-solves the blend.** The 10 former gaps have a result
+  when the part is built fresh: the twin drops the round with its seam. A
+  route that builds that result would lift this limit for them; until one
+  exists the limit also keeps the verify-after ladder (which runs only on
+  `unproven`) from these moves, and its boolean rung declines every blend
+  beside the moved face today.
+- **The round's own reach.** Short of the tangent position a round stops
+  fitting first (the R0.5 seam rounds of the seam-cap fixture refuse a
+  quarter short of it). That distance is not read in closed form yet, so
+  those moves keep the `unproven` three-route refusal.
+- **Moves that keep the junction and are still refused.** A side through
+  the boss's axis whose corner lies on the wall's seam edge (`moved source
+  vertex # does not lie on every rebuilt incident edge`), and a boss level
+  with the block top beside a later top-edge round (the group does not
+  re-fillet), stay gaps.

@@ -17,6 +17,7 @@ pub(crate) use radial_resize::resize_cylindrical_strip;
 mod axial_rim_join;
 mod sphere_seam;
 mod translation_shadow;
+mod wall_contact;
 pub(crate) use axial_rim_join::move_with_cap_reblend;
 pub use sphere_seam::{
     ReblendPolicy, ReblendQuality, ReblendedResize, resize_cylindrical_face_reblended,
@@ -1535,8 +1536,12 @@ pub(crate) fn move_planar_faces_with_blends(
             match through_group {
                 Ok(result) => Ok(Some(result)),
                 Err(group_error) => Err(blend_move_refusal(
+                    topo,
+                    solid,
+                    faces,
+                    distance,
                     &remove_rebuild_error,
-                    &translation_error,
+                    (&translation_error, reaches_fixed_rim(&translation_error)),
                     group_error.as_ref(),
                 )),
             }
@@ -1628,17 +1633,70 @@ fn reaches_non_invariant_support(refusal: &str) -> bool {
         && (refusal.contains("support face") || refusal.contains("unmoved face"))
 }
 
+/// A translation refusal as the prepared move keeps it: its words, and
+/// whether it is a limit of the move itself ([`reaches_fixed_rim`]).
+type TranslationRefusal = (String, bool);
+
+fn translation_refusal(error: OperationsError) -> TranslationRefusal {
+    (error.to_string(), reaches_fixed_rim(&error))
+}
+
+/// Whether a translation refusal is the proven limit of a carried blend
+/// reaching a fixed rim of the wall it rolls on
+/// ([`axial_clearance::AxialBlendClearance::check`], typed `limit` only on
+/// an exact gap). Past that rim the wall has no strip left for the blend,
+/// whichever route carries it, so this limit is the move's own.
+///
+/// The translation's other limits are not: an edge with one moving end
+/// that would collapse or turn round does so under the rigid carry, and a
+/// route that re-solves the blends can keep it (a block top lowered through
+/// a seam round's reach builds fresh with every face).
+fn reaches_fixed_rim(error: &OperationsError) -> bool {
+    matches!(
+        error,
+        OperationsError::Offset(remus_offset::OffsetError::TopologyChange {
+            kind: crate::RefusalKind::Limit,
+            reason,
+            ..
+        }) if reason.starts_with(axial_clearance::REACHES_FIXED_RIM)
+    )
+}
+
+/// The refusal of a blend-aware planar move no route built.
+///
+/// A move that takes a face off a cylindrical wall its blend rolls on
+/// refuses as that typed limit alone
+/// ([`wall_contact::wall_contact_limit`], read from the untouched source).
+/// Every other refusal names each route's own, and is a `limit` only when
+/// the rigid translation proved the one limit that holds for every route
+/// (`fixed_rim`, [`reaches_fixed_rim`]); it is `unproven` otherwise.
 fn blend_move_refusal(
+    topo: &Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    distance: f64,
     remove_rebuild: &dyn std::fmt::Display,
-    translation: &dyn std::fmt::Display,
+    (translation, fixed_rim): (&dyn std::fmt::Display, bool),
     group: Option<&OperationsError>,
 ) -> OperationsError {
+    if let Ok(Some(limit)) = wall_contact::wall_contact_limit(topo, solid, faces, distance) {
+        return limit.refusal(distance);
+    }
     let group = group.map_or_else(String::new, |group| {
         format!("; blend group route failed ({group})")
     });
-    reconstruction(format!(
-        "remove/rebuild failed ({remove_rebuild}); exact prismatic blend translation failed ({translation}){group}"
-    ))
+    let kind = if fixed_rim {
+        crate::RefusalKind::Limit
+    } else {
+        crate::RefusalKind::Unproven
+    };
+    ResizeBlendError::ReconstructionFailed {
+        kind,
+        reason: format!(
+            "remove/rebuild failed ({remove_rebuild}); exact prismatic blend translation failed ({translation}){group}"
+        ),
+    }
+    .into()
 }
 
 /// [`move_planar_faces_with_blends`] for one face selection, prepared from
@@ -1654,7 +1712,7 @@ pub(crate) struct PreparedBlendMove {
     /// later calls go straight to the translation.
     prefix_refusal: Option<String>,
     /// The translation's distance-independent analysis, or its refusal.
-    translation: Result<TranslationAnalysis, String>,
+    translation: Result<TranslationAnalysis, TranslationRefusal>,
 }
 
 impl PreparedBlendMove {
@@ -1672,7 +1730,7 @@ impl PreparedBlendMove {
         }
         Ok(Some(Self {
             prefix_refusal: None,
-            translation: analyze_translation(topo, solid, faces).map_err(|error| error.to_string()),
+            translation: analyze_translation(topo, solid, faces).map_err(translation_refusal),
         }))
     }
 
@@ -1716,16 +1774,16 @@ impl PreparedBlendMove {
             }
         };
         let translated = crate::performance::timed("move_faces.blend.translation", || {
-            check_translation_distance(distance).map_err(|error| error.to_string())?;
+            check_translation_distance(distance).map_err(translation_refusal)?;
             match &self.translation {
                 Ok(analysis) => execute_translation(topo, solid, analysis, distance)
-                    .map_err(|error| error.to_string()),
+                    .map_err(translation_refusal),
                 Err(refusal) => Err(refusal.clone()),
             }
         });
         match translated {
             Ok(result) => Ok(result),
-            Err(translation_error) => {
+            Err((translation_error, fixed_rim)) => {
                 let through_group = if reaches_non_invariant_support(&translation_error) {
                     move_through_group(topo, solid, faces, distance)
                 } else {
@@ -1733,8 +1791,12 @@ impl PreparedBlendMove {
                 };
                 through_group.map_err(|group_error| {
                     blend_move_refusal(
+                        topo,
+                        solid,
+                        faces,
+                        distance,
                         &remove_rebuild_error,
-                        &translation_error,
+                        (&translation_error, fixed_rim),
                         group_error.as_ref(),
                     )
                 })

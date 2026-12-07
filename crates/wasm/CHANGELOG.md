@@ -37,6 +37,19 @@ retained as historical records. See [Remus versioning](../../docs/VERSIONING.md)
 
 ### Changed
 
+* Moving a planar face off a cylindrical wall its fillet rolls on (a block
+  side rounded into a boss, pushed past the boss or pulled through it) now
+  refuses as a typed limit (`details.refusalKind = "limit"`) that names the
+  move at which the face leaves the wall, for example `the face leaves the
+  wall at a move of 3, and 4 was asked`. It refused as `unproven` with
+  every route's own failure before. Moves that keep the face on the wall
+  are unchanged.
+* A face move through blends that no route builds now reports
+  `details.refusalKind = "limit"` when a blend it carries would reach a
+  fixed rim of the wall it rolls on (`moving blend reaches fixed rim
+  face`, proven on an exact gap). The message still names every route's
+  refusal; only the kind changes, from `unproven`.
+
 * A wall or blend resize that goes through its blend group
   (`resizeCylindricalFaceJournaled`, `resizeBlendJournaled`,
   `resizeBlendWithEvolution`, `commitPreparedGroupEditJournaled`) reports
