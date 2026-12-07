@@ -187,11 +187,19 @@ pub(super) fn wall_contact_limit(
     let Some((normal, offset)) = outward_plane(topo, first)? else {
         return Ok(None);
     };
+    // The selection moves as one, by a vector a route takes from whichever
+    // selected face it reads first. A request means one travel to every
+    // route only when every selected normal is a unit vector to rounding;
+    // one that is not leaves the whole selection without a stated limit.
+    if (normal.length() - 1.0).abs() > ROUNDING {
+        return Ok(None);
+    }
     for &other in &ordered[1..] {
         let Some((other_normal, other_offset)) = outward_plane(topo, other)? else {
             return Ok(None);
         };
-        if (other_normal - normal).length() > tolerance.angular
+        if (other_normal.length() - 1.0).abs() > ROUNDING
+            || (other_normal - normal).length() > tolerance.angular
             || !tolerance.approx_eq(other_offset, offset)
         {
             return Ok(None);
@@ -352,7 +360,7 @@ pub(super) fn wall_contact_limit(
                     // coordinates of that size.
                     let margin = tolerance.linear
                         + 2.0 * tolerance.angular * (high - low)
-                        + ROUNDING * scale.max(distance.abs());
+                        + 2.0 * ROUNDING * scale.max(distance.abs());
                     let limit = if distance > outward + margin {
                         outward
                     } else if distance < inward - margin {
@@ -708,6 +716,87 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    /// A block `[-15, 15] x [-3, 15] x [0, 24]` with an r6 boss, 28 tall,
+    /// on the z axis: the boss stands through the block's front, which it
+    /// splits into two coplanar patches, and both seams are rounded at r1.
+    fn through_boss(topo: &mut Topology) -> (SolidId, Vec<FaceId>) {
+        let boss = make_cylinder(topo, 6.0, 28.0).unwrap();
+        let block = make_box(topo, 30.0, 18.0, 24.0).unwrap();
+        crate::transform::transform_solid(topo, block, &Mat4::translation(-15.0, -3.0, 0.0))
+            .unwrap();
+        let fused = crate::compound_ops::fuse_solids(topo, &[boss, block]).unwrap();
+        crate::heal::unify_faces_checked(topo, fused).unwrap();
+        let seams: Vec<EdgeId> = remus_topology::explorer::solid_edges(topo, fused)
+            .unwrap()
+            .into_iter()
+            .filter(|&edge| {
+                let data = topo.edge(edge).unwrap();
+                let a = topo.vertex(data.start()).unwrap().point();
+                let b = topo.vertex(data.end()).unwrap().point();
+                let on_wall = near(a.x().hypot(a.y()), 6.0) && near(b.x().hypot(b.y()), 6.0);
+                let vertical = near(a.x(), b.x()) && near(a.y(), b.y()) && !near(a.z(), b.z());
+                on_wall && vertical && near(a.y(), -3.0) && a.z().max(b.z()) <= 24.0 + 1e-6
+            })
+            .collect();
+        assert_eq!(seams.len(), 2);
+        let solid = crate::blend_ops::fillet_cascade(topo, fused, &seams, 1.0)
+            .unwrap()
+            .solid;
+        let fronts: Vec<FaceId> = remus_topology::explorer::solid_faces(topo, solid)
+            .unwrap()
+            .into_iter()
+            .filter(|&face| {
+                topo.face(face)
+                    .unwrap()
+                    .effective_plane_normal()
+                    .is_some_and(|n| near(n.x(), 0.0) && near(n.y(), -1.0) && near(n.z(), 0.0))
+            })
+            .collect();
+        assert_eq!(fronts.len(), 2, "the boss splits the front in two");
+        (solid, fronts)
+    }
+
+    /// Review of #2249: a selection moves as one, by a vector a route takes
+    /// from the selected face it reads first. With one of two coplanar
+    /// front patches kept at a normal 9e-13 short of unit length, the other
+    /// patch's round still stated a limit, for a travel the selection may
+    /// not make. One such normal leaves the whole selection without a
+    /// stated limit, whichever patch is named first.
+    #[test]
+    fn one_selected_normal_that_is_not_a_unit_vector_states_no_limit_for_the_selection() {
+        let mut topo = Topology::new();
+        let (solid, fronts) = through_boss(&mut topo);
+        let found = wall_contact_limit(&topo, solid, &fronts, 4.0)
+            .unwrap()
+            .expect("both patches' rounds run out of wall");
+        assert!(near(found.limit, 3.0), "limit {}", found.limit);
+
+        let FaceSurface::Plane { normal, d } = topo.face(fronts[1]).unwrap().surface().clone()
+        else {
+            panic!("a front patch is a plane");
+        };
+        let scale = 1.0 - 9e-13;
+        topo.face_mut(fronts[1])
+            .unwrap()
+            .set_surface(FaceSurface::Plane {
+                normal: normal * scale,
+                d: d * scale,
+            });
+        for selection in [[fronts[0], fronts[1]], [fronts[1], fronts[0]]] {
+            for distance in [4.0, -12.0] {
+                assert_eq!(
+                    wall_contact_limit(&topo, solid, &selection, distance).unwrap(),
+                    None,
+                    "{distance}"
+                );
+            }
+            let mut trial = topo.clone();
+            if let Err(error) = crate::push_pull::move_faces(&mut trial, solid, &selection, 4.0) {
+                assert_ne!(error.refusal_kind(), crate::RefusalKind::Limit, "{error}");
+            }
+        }
     }
 
     /// Review of #2249: a blend carrier may keep its origin anywhere along
