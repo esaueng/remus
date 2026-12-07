@@ -4475,6 +4475,7 @@ impl<'a> StepBuilder<'a> {
         let mut candidates = Vec::with_capacity(list_refs.len());
         let mut pending_by_wire = HashMap::<WireId, Vec<PendingPcurveUse>>::new();
         let mut pcurve_cursors = HashMap::<(u64, u64), usize>::new();
+        let mut vertex_loops = Vec::new();
 
         for (source_position, &bound_ref) in list_refs.iter().enumerate() {
             let bound_entity = self.get_entity(bound_ref)?;
@@ -4512,13 +4513,8 @@ impl<'a> StepBuilder<'a> {
                 "orientation",
             )?;
             if self.get_entity(loop_ref)?.kind == EntityKind::VertexLoop {
-                return Err(IoError::UnsupportedEntity {
-                    entity: format!(
-                        "VERTEX_LOOP #{loop_ref} bounding ADVANCED_FACE #{face_ref}: a vertex-loop \
-                         bound is supported only as the sole bound of a closed shell's only face, \
-                         on a SPHERICAL_SURFACE (a whole sphere)"
-                    ),
-                });
+                vertex_loops.push(loop_ref);
+                continue;
             }
             let (wire, pending) = self.build_edge_loop(
                 loop_ref,
@@ -4536,6 +4532,15 @@ impl<'a> StepBuilder<'a> {
         }
 
         self.validate_pcurve_consumption(face_ref, surface_ref, &pcurve_cursors)?;
+        if !vertex_loops.is_empty() {
+            self.close_cone_at_apex_vertex(
+                face_ref,
+                &surface,
+                &vertex_loops,
+                &mut candidates,
+                &mut pending_by_wire,
+            )?;
+        }
 
         if self.get_entity(surface_ref)?.kind.as_str() == "DEGENERATE_TOROIDAL_SURFACE" {
             if pending_by_wire
@@ -4674,6 +4679,158 @@ impl<'a> StepBuilder<'a> {
             &pending_by_wire,
         )?;
         Ok(face_id)
+    }
+
+    /// Closes a pointed cone face written with its apex as a `VERTEX_LOOP`.
+    ///
+    /// A drill point is commonly exported as one `ADVANCED_FACE` on a
+    /// `CONICAL_SURFACE` bounded by one closed circle edge and a
+    /// `VERTEX_LOOP` at the cone's apex: ISO 10303-42 lets a vertex loop
+    /// bound a face, and the apex is where the face pinches to a point.
+    /// Remus's own pointed cone ([`remus_operations::primitives::make_cone`],
+    /// which the STEP writer exports as is) has no vertex-loop bound: its
+    /// one wire runs the circle, then a straight seam generator to the apex
+    /// and back. This builds that wire from the file's circle, its apex
+    /// vertex and one new seam line from the circle's vertex, so the face
+    /// keeps its exact cone carrier and the apex vertex stays the file's.
+    ///
+    /// Accepted only when the face has exactly one vertex loop and exactly
+    /// one other bound, that bound is one closed circle edge lying on the
+    /// cone (centre on its axis, plane square to it, radius the cone's at
+    /// that height, a whole turn), and the loop vertex lies on the apex,
+    /// each within the linear tolerance. Every other vertex-loop bound is
+    /// refused, typed and naming the loop.
+    fn close_cone_at_apex_vertex(
+        &mut self,
+        face_ref: u64,
+        surface: &FaceSurface,
+        vertex_loops: &[u64],
+        candidates: &mut [FaceBoundCandidate],
+        pending_by_wire: &mut HashMap<WireId, Vec<PendingPcurveUse>>,
+    ) -> Result<(), IoError> {
+        let loop_ref = vertex_loops[0];
+        let refuse = |detail: &str| IoError::UnsupportedEntity {
+            entity: format!(
+                "VERTEX_LOOP #{loop_ref} bounding ADVANCED_FACE #{face_ref}: a vertex-loop \
+                 bound is supported only as the sole bound of a closed shell's only face, \
+                 on a SPHERICAL_SURFACE (a whole sphere), or at the apex of a CONICAL_SURFACE \
+                 face whose one other bound is a whole circle on the cone; {detail}"
+            ),
+        };
+        if vertex_loops.len() != 1 {
+            return Err(refuse("this face has more than one vertex loop"));
+        }
+        let FaceSurface::Cone(cone) = surface else {
+            return Err(refuse("this face's carrier is not a cone"));
+        };
+        let [candidate] = candidates else {
+            return Err(refuse(
+                "this face does not have exactly one bound besides the vertex loop",
+            ));
+        };
+        let tolerance = Tolerance::new().linear;
+        let wire = self.topo.wire(candidate.wire)?;
+        let [circle_use] = wire.edges() else {
+            return Err(refuse("the other bound is not one closed circle edge"));
+        };
+        let circle_use = *circle_use;
+        let circle_edge = self.topo.edge(circle_use.edge())?;
+        let EdgeCurve::Circle(circle) = circle_edge.curve() else {
+            return Err(refuse("the other bound is not one closed circle edge"));
+        };
+        // A whole turn, to the linear tolerance along the rim.
+        let whole_turn = circle.radius() > tolerance
+            && circle_edge.trim().is_none_or(|(start, end)| {
+                ((end - start).abs() - std::f64::consts::TAU).abs() * circle.radius() <= tolerance
+            });
+        if !wire.is_closed() || circle_edge.start() != circle_edge.end() || !whole_turn {
+            return Err(refuse("the other bound is not one closed circle edge"));
+        }
+        let circle_vertex = circle_edge.start();
+
+        let apex = cone.apex();
+        let axis = cone.axis();
+        let offset = circle.center() - apex;
+        let height = offset.dot(axis);
+        let off_axis = (offset - axis * height).length();
+        let tilt = circle.normal().cross(axis).length();
+        let cone_radius = height.abs() / cone.half_angle().tan();
+        let on_cone = off_axis <= tolerance
+            && tilt * circle.radius() <= tolerance
+            && (circle.radius() - cone_radius).abs() <= tolerance
+            && circle.radius() > tolerance;
+        if !on_cone {
+            return Err(refuse(
+                "the circle is not a whole parallel of the cone (centre on its axis, \
+                 plane square to it, radius the cone's at that height)",
+            ));
+        }
+
+        let loop_attrs = self.get_entity(loop_ref)?.attrs.clone();
+        let loop_slots = split_attr_slots(&loop_attrs);
+        let vertex_ref =
+            required_reference_attribute("VERTEX_LOOP", loop_ref, &loop_slots, 1, "loop_vertex")?;
+        let vertex = self.get_entity(vertex_ref)?;
+        if vertex.kind != EntityKind::VertexPoint {
+            return Err(IoError::UnsupportedEntity {
+                entity: format!(
+                    "{} as VERTEX_LOOP #{loop_ref} loop_vertex (expected VERTEX_POINT)",
+                    diagnostic_entity_type(vertex)
+                ),
+            });
+        }
+        let apex_vertex = self.build_vertex_point(vertex_ref)?;
+        let off_apex = (self.topo.vertex(apex_vertex)?.point() - apex).length();
+        if !off_apex.is_finite() || off_apex > tolerance {
+            return Err(refuse(&format!(
+                "its vertex #{vertex_ref} lies {off_apex:e} mm from the cone's apex \
+                 (tolerance {tolerance:e} mm)"
+            )));
+        }
+
+        let pending =
+            pending_by_wire
+                .remove(&candidate.wire)
+                .ok_or_else(|| IoError::ParseError {
+                    reason: format!(
+                        "ADVANCED_FACE #{face_ref} bound #{} lost its positional PCURVE metadata",
+                        candidate.bound_ref
+                    ),
+                })?;
+        let [circle_pending] = pending.as_slice() else {
+            return Err(IoError::ParseError {
+                reason: format!(
+                    "ADVANCED_FACE #{face_ref} bound #{} must have exactly one positional PCURVE entry",
+                    candidate.bound_ref
+                ),
+            });
+        };
+        let circle_pending = *circle_pending;
+
+        // One seam edge and one wire.
+        self.reserve_entities(2)?;
+        let seam = self
+            .topo
+            .add_edge(Edge::new(circle_vertex, apex_vertex, EdgeCurve::Line));
+        let wire = Wire::new(
+            vec![
+                circle_use,
+                OrientedEdge::new(seam, true),
+                OrientedEdge::new(seam, false),
+            ],
+            true,
+        )
+        .map_err(|error| IoError::ParseError {
+            reason: format!("ADVANCED_FACE #{face_ref} pointed cone wire: {error}"),
+        })?;
+        let wire = self.topo.add_wire(wire);
+        let synthesized = PendingPcurveUse {
+            edge_curve_ref: None,
+            pcurve_ref: None,
+        };
+        pending_by_wire.insert(wire, vec![circle_pending, synthesized, synthesized]);
+        candidate.wire = wire;
+        Ok(())
     }
 
     /// Repairs the legacy single-edge form of a same-wound planar hole.

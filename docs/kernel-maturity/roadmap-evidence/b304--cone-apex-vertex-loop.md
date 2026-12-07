@@ -1,0 +1,4 @@
+---
+row: B304
+---
+Cone apexes bounded by a `VERTEX_LOOP` (`nist_ctc_05_asme1_ap242-e1.stp`, `nist_stc_06_asme1_ap242-e3.stp`): drill-point cones are written as a face bounded by one whole circle on the cone and a vertex loop at the apex, and the reader refused every vertex loop except a whole sphere's. Such a face now imports with the seam the native cone carries, a straight edge from the circle's vertex to the apex used both ways, once the circle is certified a whole parallel of the cone (centre on the axis, normal along it, radius at its height, each within the linear tolerance) and the vertex certified at the apex. Every other vertex loop still refuses atomically (`crates/io/tests/step_cone_apex_vertex_loop.rs`). CTC 05 AP242 now imports as one valid solid of 12 694 903 mm³. With the outer-bound retag (#2232), STC 06 imports as one valid solid of 3 323 541 mm³.
