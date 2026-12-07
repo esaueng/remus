@@ -83,6 +83,44 @@ impl WallContactLimit {
     }
 }
 
+/// Rounding of a coordinate one unit from a carrier's origin, with room
+/// for the handful of operations between a stored origin and a distance.
+const ROUNDING: f64 = 64.0 * f64::EPSILON;
+
+/// Whether coordinates `far` from a carrier's origin still resolve inside
+/// the linear tolerance. A carrier may keep its origin anywhere along its
+/// axis; one kept so far away that a point by the faces is no longer
+/// placed to that resolution states nothing.
+fn resolves(far: f64) -> bool {
+    far.is_finite() && ROUNDING * far <= Tolerance::new().linear
+}
+
+/// `vector` at unit length, or `None` when it has no direction.
+fn unit_vector(vector: remus_math::vec::Vec3) -> Option<remus_math::vec::Vec3> {
+    let length = vector.length();
+    (length.is_finite() && length > 0.0).then(|| vector * (1.0 / length))
+}
+
+/// The stretch of the line through `origin` along the unit `axis` that the
+/// vertices of `faces` span, as signed distances from `origin`.
+fn stations(
+    topo: &Topology,
+    faces: &[FaceId],
+    origin: remus_math::vec::Point3,
+    axis: remus_math::vec::Vec3,
+) -> Result<Option<(f64, f64)>, OperationsError> {
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    for &face in faces {
+        for vertex in face_vertices(topo, face)? {
+            let station = (topo.vertex(vertex)?.point() - origin).dot(axis);
+            low = low.min(station);
+            high = high.max(station);
+        }
+    }
+    Ok((low.is_finite() && high.is_finite()).then_some((low, high)))
+}
+
 /// The outward equation `n · x = offset` of a planar face.
 fn outward_plane(
     topo: &Topology,
@@ -115,7 +153,11 @@ fn outward_plane(
 /// is read at both ends of the stretch of the wall's axis the three faces
 /// span and the farther limit kept, so an axis that drifts from the plane
 /// within the angular tolerance, or a wall origin far along it, moves no
-/// limit nearer.
+/// limit nearer. The ball's centre is likewise read on the blend's axis
+/// where the band is, and a carrier whose origin is too far from its faces
+/// to resolve them states nothing. The request is measured both as given
+/// and scaled by the stored normal's length, since a route may carry the
+/// face by either.
 ///
 /// A blend the reading does not describe states no limit: one that is not a
 /// cylinder along the wall, whose centre is not at its radius from the
@@ -150,16 +192,22 @@ pub(super) fn wall_contact_limit(
             return Ok(None);
         }
     }
-    // Distances along the normal are in its own length; a carrier whose
-    // normal is not a unit vector states nothing.
-    let unit = normal.length();
-    if !tolerance.approx_eq(unit, 1.0) {
-        return Ok(None);
-    }
     let adjacency = solid_adjacency(topo, solid)?;
     let mut nearest: Option<WallContactLimit> = None;
     let mut seen: Vec<FaceId> = Vec::new();
     for &moved in &ordered {
+        // Each face by its own carrier: selected faces agree on their plane
+        // only within tolerance.
+        let Some((normal, offset)) = outward_plane(topo, moved)? else {
+            continue;
+        };
+        // Distances from the plane are in its normal's own length; a
+        // carrier whose normal is not a unit vector within tolerance states
+        // nothing.
+        let unit = normal.length();
+        if !tolerance.approx_eq(unit, 1.0) {
+            continue;
+        }
         for edge in face_edges(topo, moved)? {
             let mut neighbours = distinct_faces(adjacency.faces_for_edge(edge));
             neighbours.compact_sort_unstable_by_key(|face| face.index());
@@ -176,12 +224,25 @@ pub(super) fn wall_contact_limit(
                     continue;
                 };
                 let blend_radius = ball.radius();
-                // The ball's centre at its radius from the moved plane.
-                let centre = ball.origin();
+                let Some(ball_axis) = unit_vector(ball.axis()) else {
+                    continue;
+                };
+                // The ball's centre where the band is: its axis at the
+                // middle of the band's own stretch, not at the carrier's
+                // stored origin, which may sit anywhere along that axis.
+                let Some((band_low, band_high)) =
+                    stations(topo, &[band], ball.origin(), ball_axis)?
+                else {
+                    continue;
+                };
+                if !resolves(band_low.abs().max(band_high.abs())) {
+                    continue;
+                }
+                let centre = ball.origin() + ball_axis * (0.5 * (band_low + band_high));
                 let from_plane =
                     normal.x() * centre.x() + normal.y() * centre.y() + normal.z() * centre.z()
                         - offset;
-                if normal.dot(ball.axis()).abs() > tolerance.angular
+                if normal.dot(ball_axis).abs() > tolerance.angular
                     || !tolerance.approx_eq(from_plane.abs(), blend_radius)
                 {
                     continue;
@@ -199,10 +260,12 @@ pub(super) fn wall_contact_limit(
                     let FaceSurface::Cylinder(cylinder) = topo.face(wall)?.surface() else {
                         continue;
                     };
-                    let axis = cylinder.axis();
+                    let Some(axis) = unit_vector(cylinder.axis()) else {
+                        continue;
+                    };
                     // The axes must be parallel and lie along the plane:
                     // only then is the ball's path a line across the wall.
-                    if axis.cross(ball.axis()).length() > tolerance.angular
+                    if axis.cross(ball_axis).length() > tolerance.angular
                         || normal.dot(axis).abs() > tolerance.angular
                     {
                         continue;
@@ -232,16 +295,13 @@ pub(super) fn wall_contact_limit(
                     // anywhere on it. Over the stretch of axis the three
                     // faces span, the ball must have no position at either
                     // end for the move to have none.
-                    let mut low = f64::INFINITY;
-                    let mut high = f64::NEG_INFINITY;
-                    for face in [band, wall, moved] {
-                        for vertex in face_vertices(topo, face)? {
-                            let station = (topo.vertex(vertex)?.point() - wall_origin).dot(axis);
-                            low = low.min(station);
-                            high = high.max(station);
-                        }
-                    }
-                    if !(low.is_finite() && high.is_finite()) {
+                    let Some((low, high)) =
+                        stations(topo, &[band, wall, moved], wall_origin, axis)?
+                    else {
+                        continue;
+                    };
+                    let far = low.abs().max(high.abs());
+                    if !resolves(far) {
                         continue;
                     }
                     let plane_from_axis = |station: f64| {
@@ -262,13 +322,20 @@ pub(super) fn wall_contact_limit(
                     let outward = reach - nearest_in;
                     let inward = -reach - nearest_out;
                     // Past the limit by more than the kernel resolves: the
-                    // linear tolerance, and what the angular tolerance lets
-                    // the carriers turn over that stretch.
-                    let margin = tolerance.linear + 2.0 * tolerance.angular * (high - low);
-                    let limit = if distance > outward + margin {
-                        outward
-                    } else if distance < inward - margin {
-                        inward
+                    // linear tolerance, what the angular tolerance lets the
+                    // carriers turn over that stretch, and the rounding of
+                    // coordinates that far from the wall's origin.
+                    let margin =
+                        tolerance.linear + 2.0 * tolerance.angular * (high - low) + ROUNDING * far;
+                    // The request is in the stored normal's own length, and
+                    // a route may carry the face by that vector or by its
+                    // unit: both travels must be past the limit, and the
+                    // limit is quoted in the farther reading.
+                    let travels = [distance, distance * unit];
+                    let limit = if travels.iter().all(|&travel| travel > outward + margin) {
+                        outward.max(outward / unit)
+                    } else if travels.iter().all(|&travel| travel < inward - margin) {
+                        inward.min(inward / unit)
                     } else {
                         continue;
                     };
@@ -562,6 +629,102 @@ mod tests {
         }
         assert!((quoted[0] - quoted[1]).abs() < 1e-9, "{quoted:?}");
         assert!((quoted[0] + 11.0).abs() < 1e-9, "{quoted:?}");
+    }
+
+    /// Review of #2249: a plane kept with a normal just short of unit
+    /// length (inside tolerance, the same plane) is carried by that stored
+    /// vector, so a request of 3.00000018 travels 2.99999991, short of the
+    /// limit at 3. No limit is stated until both readings of the request
+    /// are past it, and the quoted limit is the farther one.
+    #[test]
+    fn a_normal_short_of_unit_length_states_no_limit_short_of_it() {
+        let mut topo = Topology::new();
+        let solid = corner_boss(&mut topo);
+        let front = planar(&topo, solid, [0.0, -1.0, 0.0]);
+        let FaceSurface::Plane { normal, d } = topo.face(front).unwrap().surface().clone() else {
+            panic!("the front is a plane");
+        };
+        let scale = 0.999_999_91;
+        topo.face_mut(front)
+            .unwrap()
+            .set_surface(FaceSurface::Plane {
+                normal: normal * scale,
+                d: d * scale,
+            });
+
+        assert_eq!(
+            wall_contact_limit(&topo, solid, &[front], 3.000_000_18).unwrap(),
+            None
+        );
+        let mut trial = topo.clone();
+        if let Err(error) = crate::push_pull::move_faces(&mut trial, solid, &[front], 3.000_000_18)
+        {
+            assert_ne!(error.refusal_kind(), crate::RefusalKind::Limit, "{error}");
+        }
+        let found = wall_contact_limit(&topo, solid, &[front], 4.0)
+            .unwrap()
+            .expect("well past the wall the round still runs out");
+        assert!(found.limit >= 3.0 / scale - 1e-12, "limit {}", found.limit);
+        assert!(found.limit < 3.000_001, "limit {}", found.limit);
+    }
+
+    /// Review of #2249: a blend carrier may keep its origin anywhere along
+    /// its axis. Beside a wall whose axis is turned 5e-13 from the blend's,
+    /// an origin 5.5e12 up that axis read the ball two units nearer the
+    /// wall's axis (inside rolling, 5, for outside, 7) and a move of -10
+    /// was refused as a limit at -9. The centre is read where the band is,
+    /// and an origin too far to resolve states nothing; one a thousand
+    /// units up still quotes -11.
+    #[test]
+    fn a_blend_origin_far_along_its_axis_does_not_turn_the_ball_inside() {
+        for (shift, quotes) in [(5.489_125_293_052e12, false), (1.0e3, true)] {
+            let mut topo = Topology::new();
+            let solid = corner_boss(&mut topo);
+            let front = planar(&topo, solid, [0.0, -1.0, 0.0]);
+            let found = wall_contact_limit(&topo, solid, &[front], -12.0)
+                .unwrap()
+                .expect("the front round");
+            let turned = remus_math::surfaces::CylindricalSurface::new(
+                remus_math::vec::Point3::new(0.0, 0.0, 0.0),
+                remus_math::vec::Vec3::new(5e-13, 0.0, 1.0),
+                6.0,
+            )
+            .unwrap();
+            topo.face_mut(found.wall)
+                .unwrap()
+                .set_surface(FaceSurface::Cylinder(turned));
+            let FaceSurface::Cylinder(carrier) = topo.face(found.band).unwrap().surface().clone()
+            else {
+                panic!("the front round is a cylinder");
+            };
+            let origin = carrier.origin();
+            let lifted = remus_math::surfaces::CylindricalSurface::new(
+                remus_math::vec::Point3::new(origin.x(), origin.y(), origin.z() + shift),
+                remus_math::vec::Vec3::new(0.0, 0.0, 1.0),
+                carrier.radius(),
+            )
+            .unwrap();
+            topo.face_mut(found.band)
+                .unwrap()
+                .set_surface(FaceSurface::Cylinder(lifted));
+
+            assert_eq!(
+                wall_contact_limit(&topo, solid, &[front], -10.0).unwrap(),
+                None,
+                "shift {shift}"
+            );
+            let mut trial = topo.clone();
+            if let Err(error) = crate::push_pull::move_faces(&mut trial, solid, &[front], -10.0) {
+                assert_ne!(error.refusal_kind(), crate::RefusalKind::Limit, "{error}");
+            }
+            let past = wall_contact_limit(&topo, solid, &[front], -12.0).unwrap();
+            if quotes {
+                let past = past.expect("an origin near the band still reads the round");
+                assert!((past.limit + 11.0).abs() < 1e-6, "limit {}", past.limit);
+            } else {
+                assert_eq!(past, None);
+            }
+        }
     }
 
     /// Review of #2249: the wall limit stands in for one translation
