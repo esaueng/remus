@@ -4108,6 +4108,14 @@ adds about 200 ms to their refusal.
     the old wall's front lies inside the prism.
   - Seed 441 on a flange whose top is the wall's lower level: the detour
     declines rather than strip the flange beyond the added side.
+  - Seed 441 moved 1e8 from the origin, where the level band is 1e-4 wide:
+    a flange reaching 5e-5 past the added side, and a pocket 5e-5 deep in
+    the block top within the growth, are each declined. Both fail when the
+    guard reads its regions with the level band.
+  - Seed 441 at the origin, 1e3 to 1e10 out, turned off the coordinate
+    axes, and turned and moved: the guard passes it, read with the side its
+    grown wall adds. The turned part fails when planar faces are read by
+    their boxes.
 
 ### Review
 
@@ -4158,6 +4166,23 @@ defect, fixed with the regression test above.
   detour or the comparison; the boss-over-a-narrow-block test reads the
   guard by itself, because the boolean engine refuses that part's detour
   fuse.
+- **Second re-check** (`gpt-6.2-sol`, high) found one blocking hole and one
+  non-blocking one:
+  - The level band grows with the part's distance from the origin
+    (`1e-12` of it), so 1e8 out it hid a 5e-5 sliver of a flange beyond
+    the added side and a pocket 5e-5 deep in the growth.
+  - A ruling turned off the coordinate axes swelled into a box that
+    declined a safe detour.
+
+  The guard now reads its regions with the rounding band
+  (`64 ε` of the part's scale plus the linear tolerance), not the level
+  band. Lines are read by their ends, circles about the axis as discs
+  (their side of a plane is exact), and planar faces by their outer
+  wire's edges, not their boxes. A face's level is no longer grown by the
+  band its region is shrunk by, which tied the block top with the growth's
+  top level once the part was turned. The two far-out holes and the turned
+  part are regression tests; the guard is read by itself there, with the
+  added side given.
 
 ### Follow-ups
 
@@ -4172,3 +4197,8 @@ The 26 cases that remain:
 - **Unmeasurable points (3, seed 347, #2075, B363).**
 - **Seed 449 rung 5 (1).** The candidate's volume differs from the reading.
 - **Seed 665 rung 0 (1).** A face the new wall reaches is not a block face.
+
+Outside the generator, the witness planner reads a side plane's normal from
+its face at the angular tolerance (1e-12). A part both turned off the
+coordinate axes and moved 1e6 out has side normals off by more, so the
+planner declines it before the detour runs. That is a safe refusal.

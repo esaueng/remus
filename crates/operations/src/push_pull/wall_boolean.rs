@@ -1716,8 +1716,9 @@ mod tests {
             crate::classify::PointClassification::Outside,
             "air lies outside the old wall's front"
         );
-        let declined = super::super::wall_witness::detour_guard(&topo, body, wall, &cylinder, 8.0)
-            .expect_err("the old wall runs inside the prism the growth keeps");
+        let declined =
+            super::super::wall_witness::detour_guard(&topo, body, wall, &cylinder, 8.0, &[])
+                .expect_err("the old wall runs inside the prism the growth keeps");
         assert!(
             declined.0.contains("not all source material"),
             "{declined:?}"
@@ -1753,5 +1754,140 @@ mod tests {
             declined.contains("what the grown wall's sides strip"),
             "{declined}"
         );
+    }
+
+    /// The seed-441 block and boss joined by `join` (which may add more),
+    /// the part moved `out` along `x`, its wall and the wall's cylinder.
+    fn seed_441_far_out(
+        out: f64,
+        join: impl FnOnce(&mut Topology, SolidId, SolidId) -> SolidId,
+    ) -> (
+        Topology,
+        SolidId,
+        FaceId,
+        remus_math::surfaces::CylindricalSurface,
+    ) {
+        seed_441_placed(Mat4::translation(out, 0.0, 0.0), join)
+    }
+
+    /// The block's far side (`y = 106`), the side the grown seed-441 wall
+    /// adds, placed by `place`.
+    fn seed_441_far_side(place: Mat4) -> (remus_math::vec::Vec3, remus_math::vec::Point3) {
+        let on = place.mul_point(remus_math::vec::Point3::new(20.25, 106.0, 0.0));
+        let ahead = place.mul_point(remus_math::vec::Point3::new(20.25, 107.0, 0.0));
+        (ahead - on, on)
+    }
+
+    /// [`seed_441_far_out`] with the part placed by `place`.
+    fn seed_441_placed(
+        place: Mat4,
+        join: impl FnOnce(&mut Topology, SolidId, SolidId) -> SolidId,
+    ) -> (
+        Topology,
+        SolidId,
+        FaceId,
+        remus_math::surfaces::CylindricalSurface,
+    ) {
+        let mut topo = Topology::new();
+        let block = make_box(&mut topo, 70.0, 71.0, 28.5).unwrap();
+        transform_solid(&mut topo, block, &Mat4::translation(11.5, 35.0, 0.0)).unwrap();
+        let boss = make_cylinder(&mut topo, 18.75, 43.5).unwrap();
+        transform_solid(&mut topo, boss, &Mat4::translation(20.25, 87.25, 0.0)).unwrap();
+        let body = join(&mut topo, block, boss);
+        crate::heal::unify_faces_checked(&mut topo, body).unwrap();
+        transform_solid(&mut topo, body, &place).unwrap();
+        let wall = solid_faces(&topo, body)
+            .unwrap()
+            .into_iter()
+            .find(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cylinder(_)))
+            .unwrap();
+        let FaceSurface::Cylinder(cylinder) = topo.face(wall).unwrap().surface().clone() else {
+            unreachable!()
+        };
+        (topo, body, wall, cylinder)
+    }
+
+    /// 1e8 from the origin the level band is 1e-4 wide. The seed-441 part
+    /// on a flange under it reaching 5e-5 past the block's far side
+    /// (`y = 106`), the side the grown wall adds: that sliver is material
+    /// the detour's strip would take below the wall. The guard reads its
+    /// regions to the rounding, not the level band, and declines.
+    #[test]
+    fn the_witness_detour_reads_a_sliver_beyond_an_added_side_far_out() {
+        let (topo, body, wall, cylinder) = seed_441_far_out(1e8, |topo, block, boss| {
+            let flange = make_box(topo, 120.0, 86.000_05, 5.0).unwrap();
+            transform_solid(topo, flange, &Mat4::translation(-20.0, 20.0, -5.0)).unwrap();
+            crate::compound_ops::fuse_solids(topo, &[block, boss, flange]).unwrap()
+        });
+        let far_side = seed_441_far_side(Mat4::translation(1e8, 0.0, 0.0));
+        let declined = super::super::wall_witness::detour_guard(
+            &topo,
+            body,
+            wall,
+            &cylinder,
+            11.25,
+            &[far_side],
+        )
+        .expect_err("the sliver lies beyond the added side");
+        assert!(
+            declined.0.contains("what the grown wall's sides strip"),
+            "{declined:?}"
+        );
+    }
+
+    /// 1e8 from the origin, a pocket 5e-5 deep in the block top within the
+    /// growth ring lies within the 1e-4 level band of the top; the growth
+    /// would fill it and the strip keep the fill. The guard reads it and
+    /// declines.
+    #[test]
+    fn the_witness_detour_reads_a_shallow_pocket_far_out() {
+        let (topo, body, wall, cylinder) = seed_441_far_out(1e8, |topo, block, boss| {
+            let fused = crate::compound_ops::fuse_solids(topo, &[block, boss]).unwrap();
+            crate::heal::unify_faces_checked(topo, fused).unwrap();
+            let pocket = make_box(topo, 0.1, 0.1, 0.000_05).unwrap();
+            transform_solid(topo, pocket, &Mat4::translation(20.2, 68.35, 28.499_95)).unwrap();
+            boolean(topo, BooleanOp::Cut, fused, pocket).unwrap()
+        });
+        let far_side = seed_441_far_side(Mat4::translation(1e8, 0.0, 0.0));
+        let declined = super::super::wall_witness::detour_guard(
+            &topo,
+            body,
+            wall,
+            &cylinder,
+            11.25,
+            &[far_side],
+        )
+        .expect_err("the pocket lies in the growth kept");
+        assert!(
+            declined.0.contains("growth the strip keeps"),
+            "{declined:?}"
+        );
+    }
+
+    /// The seed-441 part, read with the side its grown wall adds, at the
+    /// origin and up to 1e10 out, and turned off the coordinate axes (its
+    /// rulings leaning across them): the guard reads it the same, with no
+    /// region a source face meets, wherever it lies.
+    #[test]
+    fn the_witness_detour_guard_reads_seed_441_wherever_it_lies() {
+        let turned = Mat4::rotation_z(0.4) * Mat4::rotation_x(0.3);
+        let placements = [0.0, 1e3, 1e6, 1e8, 1e10]
+            .map(|out| Mat4::translation(out, 0.0, 0.0))
+            .into_iter()
+            .chain([turned, Mat4::translation(1e3, -2e2, 3e2) * turned]);
+        for place in placements {
+            let (topo, body, wall, cylinder) = seed_441_placed(place, |topo, block, boss| {
+                crate::compound_ops::fuse_solids(topo, &[block, boss]).unwrap()
+            });
+            super::super::wall_witness::detour_guard(
+                &topo,
+                body,
+                wall,
+                &cylinder,
+                11.25,
+                &[seed_441_far_side(place)],
+            )
+            .unwrap_or_else(|declined| panic!("{place:?}: {declined:?}"));
+        }
     }
 }
