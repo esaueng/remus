@@ -918,12 +918,30 @@ fn frames_refine_without_a_cap() {
     }
 }
 
+/// The order-3 signed volume of `uv` about `(0, 0, −1)` and about `far`,
+/// both read by the error-controlled rule.
+fn read_near_and_far(
+    s: &NurbsSurface,
+    uv: &FaceUv,
+    far: Point3,
+) -> (FaceContribution, FaceContribution) {
+    let read_about = |reference| {
+        let (reading, work) = counted(|| read(s, uv, 3, MomentRequest::SignedVolume, reference));
+        if let Some(work) = work {
+            assert_eq!((work.faces, work.fallbacks), (1, 0));
+        }
+        reading.unwrap().unwrap()
+    };
+    (read_about(Point3::new(0.0, 0.0, -1.0)), read_about(far))
+}
+
 /// Re-checks 3 to 5: nothing that is not finite is accepted. A reference
 /// 1e160 away reads the signed volume through scaled bounds, and a full
 /// reading reads it alike, its `|p|³` moments overflowing as the fixed
-/// rule's do; references 1e308 away, where the face-wide sums or the
-/// assembled reading overflow, fall back. Every fallback reads as the fixed
-/// rule, bit for bit.
+/// rule's do. About references 1e308 away the face-wide sums would
+/// overflow; the rule refines about a point of the face instead, so it
+/// reads these faces as it reads them nearby, and the moved volume
+/// overflows only where it does not fit.
 #[test]
 fn non_finite_values_fall_back_to_the_fixed_rule() {
     // x = u / (0.05 + 0.95 u), z = u, y = v.
@@ -992,17 +1010,17 @@ fn non_finite_values_fall_back_to_the_fixed_rule() {
     )
     .unwrap();
     let uv = uv_of(&[(0.0, 0.0), (256.0, 0.0), (256.0, 1.0), (0.0, 1.0)]);
-    let (_, work) = assert_reads_as_fixed(
-        "face sums overflow",
-        &s,
-        &uv,
-        3,
-        MomentRequest::SignedVolume,
-        Point3::new(0.0, 0.0, -1e308),
+    // The face's vector area is `(1, 0, 3) × (0, 2, 0) = (−6, 0, 2)`, so
+    // about `z = −1e308` its volume is `1e308 · 2 / 3` give or take its
+    // own (unit-sized) volume.
+    let (near, far) = read_near_and_far(&s, &uv, Point3::new(0.0, 0.0, -1e308));
+    assert_eq!(far.area.to_bits(), near.area.to_bits());
+    let exact = 2.0 * (1e308 / 3.0);
+    assert!(
+        ((far.volume.abs() - exact) / exact).abs() < 1e-12,
+        "volume {:e}",
+        far.volume
     );
-    if let Some(work) = work {
-        assert_eq!(work.fallbacks, 1);
-    }
 
     // x = t / (0.004 + 0.996 t), y = 5.4 v, z = 0.001 t, t = u / 65536:
     // every cell and the sums finite, the assembled volume not.
@@ -1026,17 +1044,11 @@ fn non_finite_values_fall_back_to_the_fixed_rule() {
     )
     .unwrap();
     let uv = uv_of(&[(0.0, 0.0), (d, 0.0), (d, 1.0), (0.0, 1.0)]);
-    let (_, work) = assert_reads_as_fixed(
-        "assembled reading overflows",
-        &s,
-        &uv,
-        3,
-        MomentRequest::SignedVolume,
-        Point3::new(0.0, 0.0, -1e308),
-    );
-    if let Some(work) = work {
-        assert_eq!(work.fallbacks, 1);
-    }
+    // Vector area `(1, 0, 0.001) × (0, 5.4, 0)`: about `z = −1e308` the
+    // volume is `1e308 · 5.4 / 3`, past `f64`, and only it overflows.
+    let (near, far) = read_near_and_far(&s, &uv, Point3::new(0.0, 0.0, -1e308));
+    assert_eq!(far.area.to_bits(), near.area.to_bits());
+    assert!(far.volume.is_infinite(), "volume {:e}", far.volume);
 }
 
 /// A full reading and a volume-only one refine alike, so the full reading
@@ -1462,4 +1474,160 @@ fn faces_main_refused_on_their_chords_stay_refused() {
         let proposed = read(&s, &uv, 1, moments, reference);
         assert!(refused(&proposed), "proposed: {}", bits(&proposed));
     }
+}
+
+/// A flat unit square in `x = 0` whose carrier rises to a bump of height
+/// `height` (in `x`) over `[0.4, 0.6]²`, and a marked circular hole of
+/// radius 0.2 around the bump: the face itself is flat.
+fn bump_under_a_hole(height: f64) -> (NurbsSurface, FaceUv) {
+    let at = [0.0, 0.4, 0.5, 0.6, 1.0];
+    let s = NurbsSurface::new(
+        1,
+        1,
+        vec![0.0, 0.0, 0.4, 0.5, 0.6, 1.0, 1.0],
+        vec![0.0, 0.0, 0.4, 0.5, 0.6, 1.0, 1.0],
+        at.iter()
+            .enumerate()
+            .map(|(i, &y)| {
+                at.iter()
+                    .enumerate()
+                    .map(|(j, &z)| {
+                        let x = if (i, j) == (2, 2) { height } else { 0.0 };
+                        Point3::new(x, y, z)
+                    })
+                    .collect()
+            })
+            .collect(),
+        vec![vec![1.0; 5]; 5],
+    )
+    .unwrap();
+    let mut uv = unit_square();
+    uv.pockets = vec![marked(
+        &(0..64)
+            .map(|k| {
+                let t = std::f64::consts::TAU * f64::from(k) / 64.0;
+                (
+                    0.2f64.mul_add(t.cos(), 0.5),
+                    0.2f64.mul_add(t.sin(), 0.5),
+                    k == 0,
+                )
+            })
+            .collect::<Vec<_>>(),
+    )];
+    smooth_trim::mark_turns(&mut uv);
+    (s, uv)
+}
+
+/// Re-check finding 1 of RFC 0011 stage 2: the rule refined about the middle
+/// of the parameter box, which here lies on a bump the hole cuts away, so
+/// moving the reading back to the origin cancelled the bump's height away:
+/// a flat face read `volume_second_x = -832` at height 1e6 and volume 0.25
+/// at 1e15. Refined about a vertex of its trim, every sum of `x` vanishes.
+#[test]
+fn excluded_carrier_does_not_reach_the_reading() {
+    for height in [1e6, 1e15] {
+        let (s, uv) = bump_under_a_hole(height);
+        let c = read(&s, &uv, 5, MomentRequest::Full, Point3::new(0.0, 0.0, 0.0))
+            .unwrap()
+            .unwrap();
+        let hole = std::f64::consts::PI * 0.04;
+        assert!(
+            (c.area - (1.0 - hole)).abs() < 1e-3,
+            "{height:e}: area {}",
+            c.area
+        );
+        for (name, value) in [
+            ("volume", c.volume),
+            ("volume_moment_x", c.volume_moment_x),
+            ("volume_second_x", c.volume_second_x),
+            ("volume_product_xy", c.volume_product_xy),
+            ("volume_product_xz", c.volume_product_xz),
+            ("centroid_x", c.centroid_x),
+        ] {
+            assert!(value.abs() < 1e-12, "{height:e}: {name} {value:e}");
+        }
+    }
+}
+
+/// A `4 × 4` plane in `x = 0` on a steep rational carrier with a marked
+/// hole: its vector area is `(±area, 0, 0)` exactly.
+fn steep_square_in_x() -> (NurbsSurface, FaceUv) {
+    let s = NurbsSurface::new(
+        1,
+        1,
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        (0..2)
+            .map(|i| {
+                [0.0, 2.0, 4.0]
+                    .iter()
+                    .map(|&z| Point3::new(0.0, 4.0 * f64::from(i), z))
+                    .collect()
+            })
+            .collect(),
+        vec![vec![1.0; 3], vec![100.0; 3]],
+    )
+    .unwrap();
+    let mut uv = unit_square();
+    uv.pockets = vec![marked(
+        &(0..64)
+            .map(|k| {
+                let t = std::f64::consts::TAU * f64::from(k) / 64.0;
+                (
+                    0.1f64.mul_add(t.cos(), 0.5),
+                    0.1f64.mul_add(t.sin(), 0.4),
+                    k == 0,
+                )
+            })
+            .collect::<Vec<_>>(),
+    )];
+    smooth_trim::mark_turns(&mut uv);
+    (s, uv)
+}
+
+/// Re-check findings 2 and 4: a moved sum whose terms overflow before their
+/// division by three although the sum fits. About `x = -3e307` the volume
+/// `3e307 · Nₓ / 3` fits while `3e307 · Nₓ` does not, and the move used to
+/// overflow, the face fell back, and its area depended on the reference;
+/// about `x = -3e102` the third moment `(3e102)³ Nₓ / 3` fits while
+/// `(3e102)³ Nₓ` does not, and the full reading returned infinity. Every
+/// reference now reads the one refinement, moved in units the terms fit.
+#[test]
+fn moved_sums_overflow_only_where_they_do_not_fit() {
+    let (s, uv) = steep_square_in_x();
+    let near = read(&s, &uv, 5, MomentRequest::Full, Point3::new(-1.0, 0.0, 0.0))
+        .unwrap()
+        .unwrap();
+    assert!(near.area > 15.0 && near.area < 16.0, "area {}", near.area);
+    for (name, moments) in [
+        ("signed volume", MomentRequest::SignedVolume),
+        ("full", MomentRequest::Full),
+    ] {
+        let far = read(&s, &uv, 5, moments, Point3::new(-3e307, 0.0, 0.0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(far.area.to_bits(), near.area.to_bits(), "{name}");
+        let exact = 1e307 * near.area;
+        assert!(
+            ((far.volume.abs() - exact) / exact).abs() < 1e-14,
+            "{name}: volume {:e}",
+            far.volume
+        );
+    }
+    let c = read(
+        &s,
+        &uv,
+        5,
+        MomentRequest::Full,
+        Point3::new(-3e102, 0.0, 0.0),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(c.area.to_bits(), near.area.to_bits());
+    let exact = 9e306 * near.area;
+    assert!(
+        ((c.volume_second_x.abs() - exact) / exact).abs() < 1e-14,
+        "volume_second_x {:e}",
+        c.volume_second_x
+    );
 }

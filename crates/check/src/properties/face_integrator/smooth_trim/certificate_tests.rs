@@ -6,7 +6,7 @@ use std::f64::consts::TAU;
 
 use remus_math::vec::Point2;
 
-use super::{UvLoop, certificate_segments, conflict, conflicts};
+use super::{LoopCurves, UvLoop, certificate_segments, conflicts, pair_conflicts};
 
 /// Deterministic uniform numbers in `[0, 1)` (SplitMix64).
 struct Rng(u64);
@@ -73,7 +73,7 @@ fn all_pairs(
     slopes: &[Vec<Option<(f64, f64)>>],
     u_periodic: bool,
 ) -> Vec<(usize, usize)> {
-    let (segments, margin) = certificate_segments(loops, slopes);
+    let (segments, margin, reach) = certificate_segments(loops, slopes, u_periodic);
     let shifts: &[f64] = if u_periodic {
         &[0.0, TAU, -TAU]
     } else {
@@ -91,24 +91,8 @@ fn all_pairs(
                         continue;
                     }
                     let (p, q_seg) = (p.shifted(shift), q_seg.shifted(q_shift));
-                    if p.deviation == 0.0 && q_seg.deviation == 0.0 {
-                        continue;
-                    }
-                    let overlap = (
-                        p.u_extent().0.max(q_seg.u_extent().0),
-                        p.u_extent().1.min(q_seg.u_extent().1),
-                    );
-                    if overlap.1 <= overlap.0 {
-                        continue;
-                    }
-                    if conflict(
-                        loops,
-                        &p,
-                        &q_seg,
-                        q_shift.to_bits() == shift.to_bits(),
-                        overlap,
-                        margin,
-                    ) {
+                    let same_shift = q_shift.to_bits() == shift.to_bits();
+                    if pair_conflicts(loops, &p, &q_seg, same_shift, reach, margin) {
                         failed[k] = true;
                         failed[q] = true;
                     }
@@ -184,4 +168,90 @@ fn sweep_finds_the_conflicts_every_pair_finds() {
     // Neither outcome is vacuous.
     assert!(with_conflicts > cases / 10, "{with_conflicts} of {cases}");
     assert!(clear > cases / 10, "{clear} of {cases}");
+}
+
+/// The re-check's witness: a band and a hole whose segments, `ulp(2π)`
+/// long, both sit near `u = 0`. The band reads a row there through its
+/// window starting at `-3`, so at `u = 0.81 e` it reads `1 e`, where its
+/// cubic stands above the hole's chord although its chord stands below.
+/// The certificate must keep both on their chords, so the limits read at
+/// that row keep the chords' order.
+#[test]
+fn loops_read_through_different_windows_keep_their_order() {
+    let e = TAU.next_up() - TAU;
+    let points = |p: &[(f64, f64)]| {
+        p.iter()
+            .map(|&(u, v)| Point2::new(u, v))
+            .collect::<Vec<_>>()
+    };
+    let mut band = UvLoop::new(
+        points(&[
+            (-3.0, -1.0),
+            (-2.0, -1.0),
+            (-1.0, -1.0),
+            (-16.0 * e, -1.0),
+            (0.49 * e, 0.0),
+            (2.49 * e, 1.0),
+            (4.49 * e, 1.5),
+            (1.0, -1.0),
+            (2.0, -1.0),
+            (3.0, -1.0),
+        ]),
+        false,
+        false,
+    );
+    band.corners = (0..band.points.len()).map(|i| i != 5).collect();
+    let hole = UvLoop::new(
+        points(&[
+            (0.51 * e, 0.1),
+            (2.4 * e, 1.1),
+            (2.4 * e, 1.6),
+            (0.51 * e, 0.6),
+        ]),
+        false,
+        false,
+    );
+    let loops = [(&hole, false), (&band, true)];
+    let mut slopes: Vec<Vec<Option<(f64, f64)>>> = loops
+        .iter()
+        .map(|&(l, wraps)| {
+            (0..l.points.len())
+                .map(|i| l.hermite_slopes(i, wraps))
+                .collect()
+        })
+        .collect();
+    assert!(slopes[1][4].is_some() && slopes[1][5].is_some());
+    let failed = conflicts(&loops, &slopes, true);
+    assert!(failed.contains(&(1, 4)), "{failed:?}");
+    assert_eq!(
+        sorted(failed.clone()),
+        sorted(all_pairs(&loops, &slopes, true))
+    );
+    for (l, i) in failed {
+        slopes[l][i] = None;
+    }
+    let read = |k: usize| {
+        let (l, wraps) = loops[k];
+        let curves = LoopCurves {
+            slopes: slopes[k].clone(),
+        };
+        let mut cuts = Vec::new();
+        l.for_each_curved_crossing(None, &curves, 0.81 * e, true, wraps, |chord, limit| {
+            cuts.push((chord, limit));
+        });
+        cuts
+    };
+    let (hole_cuts, band_cuts) = (read(0), read(1));
+    let band_low = band_cuts
+        .iter()
+        .copied()
+        .find(|c| c.0 < 0.5)
+        .expect("the band crosses the row");
+    let hole_low = hole_cuts
+        .iter()
+        .copied()
+        .find(|c| c.0 < 0.5)
+        .expect("the hole crosses the row");
+    assert!(band_low.0 < hole_low.0, "{band_low:?} {hole_low:?}");
+    assert!(band_low.1 < hole_low.1, "{band_low:?} {hole_low:?}");
 }

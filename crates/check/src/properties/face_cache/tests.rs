@@ -545,12 +545,12 @@ fn anchor_of(topo: &Topology, face: FaceId) -> Point3 {
 
 /// The plane `z = 0` over the unit square on the steep rational carrier
 /// `(100u / (1 + 99u), v, 0)`, `v` knot at ½ (review of RFC 0011 stage 2).
-fn steep_plane(topo: &mut Topology) -> FaceId {
+fn steep_plane(topo: &mut Topology, size: f64) -> FaceId {
     let cps = (0..2)
         .map(|i| {
             [0.0, 0.5, 1.0]
                 .iter()
-                .map(|&y| Point3::new(f64::from(i), y, 0.0))
+                .map(|&y| Point3::new(size * f64::from(i), size * y, 0.0))
                 .collect()
         })
         .collect();
@@ -565,9 +565,9 @@ fn steep_plane(topo: &mut Topology) -> FaceId {
     .unwrap();
     let corners = [
         Point3::new(0.0, 0.0, 0.0),
-        Point3::new(1.0, 0.0, 0.0),
-        Point3::new(1.0, 1.0, 0.0),
-        Point3::new(0.0, 1.0, 0.0),
+        Point3::new(size, 0.0, 0.0),
+        Point3::new(size, size, 0.0),
+        Point3::new(0.0, size, 0.0),
     ];
     let vertices: Vec<_> = corners
         .iter()
@@ -602,7 +602,7 @@ fn far_volume_terms_read_alike_cold_and_cached() {
 
 fn far_volume_terms_read_alike() {
     let mut topo = Topology::new();
-    let face = steep_plane(&mut topo);
+    let face = steep_plane(&mut topo, 1.0);
     let (near, far) = (Point3::new(0.0, 0.0, -1.0), Point3::new(0.0, 0.0, -1e104));
     let cold = cold_volume(&topo, face, far);
     let mut cache = FaceIntegralCache::new();
@@ -631,6 +631,40 @@ fn far_volume_terms_read_alike() {
         let full = face_integrator::integrate_face_about(&topo, face, &options, reference).unwrap();
         assert_eq!(light.to_bits(), full.volume.to_bits(), "{reference:?}");
     }
+}
+
+/// Re-check finding 2 of RFC 0011 stage 2: about `z = -3e307` a `4 × 4`
+/// face's volume `3e307 · 16 / 3` fits in `f64` but `3e307 · 16` does not.
+/// The integrator's move overflowed and the face fell back (area off the
+/// error-controlled reading's), and the cache's move returned infinity:
+/// both now form the term in smaller units, so cold and served readings
+/// agree.
+#[test]
+fn volume_terms_that_fit_read_alike_cold_and_cached() {
+    face_integrator::with_error_control_forced(|| {
+        let mut topo = Topology::new();
+        let face = steep_plane(&mut topo, 4.0);
+        let (near, far) = (Point3::new(0.0, 0.0, -1.0), Point3::new(0.0, 0.0, -3e307));
+        let cold = cold_volume(&topo, face, far);
+        let cold_near = cold_volume(&topo, face, near);
+        let mut cache = FaceIntegralCache::new();
+        cache
+            .integrate_face_volume_about(&topo, face, 5, near)
+            .unwrap();
+        let served = cache
+            .integrate_face_volume_about(&topo, face, 5, far)
+            .unwrap();
+        assert_eq!(cache.stats().rereferenced, 1);
+        assert_eq!(cold.area.to_bits(), cold_near.area.to_bits());
+        assert_eq!(served.area.to_bits(), cold.area.to_bits());
+        let exact = 1e307 * 16.0;
+        for volume in [cold.volume, served.volume] {
+            assert!(
+                ((volume.abs() - exact) / exact).abs() < 1e-13,
+                "volume {volume:e}"
+            );
+        }
+    });
 }
 
 /// Re-expressing a cached volume term about another reference matches

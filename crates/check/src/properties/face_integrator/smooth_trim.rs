@@ -386,7 +386,7 @@ fn conflicts(
     slopes: &[Vec<Option<(f64, f64)>>],
     u_periodic: bool,
 ) -> Vec<(usize, usize)> {
-    let (segments, margin) = certificate_segments(loops, slopes);
+    let (segments, margin, reach) = certificate_segments(loops, slopes, u_periodic);
     // A copy a period away meets an unshifted segment only when the
     // segments span more than a period: otherwise every copy starts past
     // every unshifted end (or ends before every start), rounding included,
@@ -398,7 +398,8 @@ fn conflicts(
             let (a, b) = s.u_extent();
             (lo.min(a), hi.max(b))
         });
-    let shifts: &[f64] = if u_periodic && !(u_lo + TAU >= u_hi && u_hi - TAU <= u_lo) {
+    let gap = 4.0 * reach;
+    let shifts: &[f64] = if u_periodic && !(u_lo + TAU >= u_hi + gap && u_hi - TAU <= u_lo - gap) {
         &[0.0, TAU, -TAU]
     } else {
         &[0.0]
@@ -408,8 +409,8 @@ fn conflicts(
     let mut active: Vec<(usize, f64)> = Vec::new();
     for &(k, shift) in &entries {
         let p = segments[k].shifted(shift);
-        let (lo, hi) = p.u_extent();
-        active.retain(|&(q, q_shift)| segments[q].u_extent().1 + q_shift > lo);
+        let lo = p.u_extent().0;
+        active.retain(|&(q, q_shift)| segments[q].u_extent().1 + q_shift + gap > lo);
         for &(q, q_shift) in &active {
             // Copies two periods apart, and a segment against its own copy,
             // never meet.
@@ -417,21 +418,8 @@ fn conflicts(
                 continue;
             }
             let q_seg = segments[q].shifted(q_shift);
-            if p.deviation == 0.0 && q_seg.deviation == 0.0 {
-                continue;
-            }
-            let overlap = (lo.max(q_seg.u_extent().0), hi.min(q_seg.u_extent().1));
-            if overlap.1 <= overlap.0 {
-                continue;
-            }
-            if conflict(
-                loops,
-                &p,
-                &q_seg,
-                q_shift.to_bits() == shift.to_bits(),
-                overlap,
-                margin,
-            ) {
+            let same_shift = q_shift.to_bits() == shift.to_bits();
+            if pair_conflicts(loops, &p, &q_seg, same_shift, reach, margin) {
                 failed[k] = true;
                 failed[q] = true;
             }
@@ -446,11 +434,13 @@ fn conflicts(
 }
 
 /// Every segment the certificate compares (each crossed in `u`), with the
-/// margin it allows for rounding.
+/// margin it allows for rounding in `v` and the reach in `u` (see
+/// [`pair_conflicts`]).
 fn certificate_segments(
     loops: &[(&UvLoop, bool)],
     slopes: &[Vec<Option<(f64, f64)>>],
-) -> (Vec<Segment>, f64) {
+    u_periodic: bool,
+) -> (Vec<Segment>, f64, f64) {
     let mut segments = Vec::new();
     let mut v_max = 0.0_f64;
     for (li, &(l, wraps)) in loops.iter().enumerate() {
@@ -478,7 +468,18 @@ fn certificate_segments(
             });
         }
     }
-    (segments, 64.0 * f64::EPSILON * v_max.max(1.0))
+    // Each loop brings a row's `u` into its own period window, rounding
+    // a few times at the magnitude of the window's centre, the row's `u`
+    // and a period: two loops may read one row up to this far apart.
+    let u_max = segments
+        .iter()
+        .fold(0.0_f64, |m, s| m.max(s.a.x().abs()).max(s.b.x().abs()));
+    let reach = if u_periodic {
+        16.0 * f64::EPSILON * (2.0 * u_max + 2.0 * TAU)
+    } else {
+        0.0
+    };
+    (segments, 64.0 * f64::EPSILON * v_max.max(1.0), reach)
 }
 
 /// Every `(segment, shift)` copy ordered by the start of its `u` extent.
@@ -517,6 +518,41 @@ fn entries_by_start(segments: &[Segment], shifts: &[f64]) -> Vec<(usize, f64)> {
         cursors[j] += 1;
     }
     entries
+}
+
+/// Whether two segment copies could swap order once each is read on its
+/// cubic.
+///
+/// A loop reads a row's `u` through its own period window, so segments of
+/// two loops may be read up to `reach` apart in `u` (a band reads a row
+/// near `0` at `-3 + (u + 3)`, a pocket there at `u` itself): their
+/// extents reach that much further, and their gap must also clear what
+/// their chords move over it. Segments of one loop are read at one `u`.
+fn pair_conflicts(
+    loops: &[(&UvLoop, bool)],
+    p: &Segment,
+    q: &Segment,
+    same_shift: bool,
+    reach: f64,
+    margin: f64,
+) -> bool {
+    if p.deviation == 0.0 && q.deviation == 0.0 {
+        return false;
+    }
+    let ((p_lo, p_hi), (q_lo, q_hi)) = (p.u_extent(), q.u_extent());
+    let (overlap, margin) = if p.owner.0 == q.owner.0 || reach == 0.0 {
+        ((p_lo.max(q_lo), p_hi.min(q_hi)), margin)
+    } else {
+        let drift = reach * (p.secant.abs() + q.secant.abs());
+        (
+            (p_lo.max(q_lo) - reach, p_hi.min(q_hi) + reach),
+            margin + drift,
+        )
+    };
+    if overlap.1 <= overlap.0 {
+        return false;
+    }
+    conflict(loops, p, q, same_shift, overlap, margin)
 }
 
 /// Whether two segments overlapping in `u` over `overlap` could swap order

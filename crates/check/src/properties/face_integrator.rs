@@ -6608,10 +6608,31 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
     let reference = if AREA_ONLY {
         rule.reference
     } else {
-        let local = surface.evaluate(
-            f64::midpoint(u_range.0, u_range.1),
-            f64::midpoint(v_range.0, v_range.1),
-        );
+        // A point of the face: the first vertex of its trim, which lies on
+        // its boundary. The middle of the parameter box may lie on a part
+        // of the carrier the trim cuts away, as far from the face as that
+        // part reaches, and the move would cancel that distance away.
+        let (u, v) = trim
+            .outer
+            .into_iter()
+            .chain(trim.pockets)
+            .chain(trim.bands)
+            .find_map(|l| l.points.first())
+            .map_or_else(
+                || {
+                    (
+                        f64::midpoint(u_range.0, u_range.1),
+                        f64::midpoint(v_range.0, v_range.1),
+                    )
+                },
+                |p| {
+                    (
+                        p.x().max(u_range.0).min(u_range.1),
+                        p.y().max(v_range.0).min(v_range.1),
+                    )
+                },
+            );
+        let local = surface.evaluate(u, v);
         if !local.0.into_iter().all(f64::is_finite) {
             return Some(error_control::Outcome::default());
         }
@@ -6763,25 +6784,22 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
         row,
     );
     if !AREA_ONLY && let Some(reading) = outcome.reading.take() {
+        // The reading about `R₀` is finite (the rule returns none
+        // otherwise), so whether the face falls back is settled there; the
+        // move only rounds, and overflows only where a moved sum does not
+        // fit in `f64`.
         let full = reading.rereferenced(rule.reference - reference);
-        // The sums a volume reading is moved by must stay finite; moments
-        // that overflow do so where the fixed rule's own sums overflow.
-        let finite = [full.area, full.vol, full.nx, full.ny, full.nz]
-            .iter()
-            .all(|x| x.is_finite());
-        outcome.reading = finite.then(|| {
-            if rule.moments == MomentRequest::Full {
-                full
-            } else {
-                Accumulator {
-                    moments: rule.moments,
-                    area: full.area,
-                    vol: full.vol,
-                    nx: full.nx,
-                    ny: full.ny,
-                    nz: full.nz,
-                    ..Accumulator::default()
-                }
+        outcome.reading = Some(if rule.moments == MomentRequest::Full {
+            full
+        } else {
+            Accumulator {
+                moments: rule.moments,
+                area: full.area,
+                vol: full.vol,
+                nx: full.nx,
+                ny: full.ny,
+                nz: full.nz,
+                ..Accumulator::default()
             }
         });
     }

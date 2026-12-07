@@ -807,19 +807,37 @@ patch `(100u / (1 + 99u), v, 0)` at order 5:
   reading, while the full request fell back, so the two public entry points
   returned different volumes.
 
-The rule now refines about `R₀`, the carrier's point at the middle of the
-face's parameter box, always on the full groups, so which cells split and
+The rule now refines about `R₀`, the carrier's point at the first vertex
+of the face's trim, always on the full groups, so which cells split and
 whether it falls back depend on neither the reference nor the request. It
 also sums nine products of `p = P − R₀` and the normal (`Σ w pₓ nₓ`,
 `Σ w pₓ p_y nₓ` and their kin), which with the stored moments expand
 every sum about `R₀ + d` exactly: volume `V − d · N / 3`, first moments
 `Mₓ − dₓ Aₓₓ + dₓ² Nₓ / 2`, second moments to third order in `d`,
 centroid flux `Cₓ − dₓ A`. The move rounds as regrouping a sum does,
-which is how the face cache already moves a volume term. Area, volume and
-vector area must be finite after the move or the face falls back; moments
-that overflow (a reference 1e160 away cubes past `f64`) overflow where the
-fixed rule's own `Σ w p³ n` would. Area-only readings refine about the
-caller's reference as before: their one group does not depend on it.
+which is how the face cache already moves a volume term. Area-only
+readings refine about the caller's reference as before: their one group
+does not depend on it.
+
+The re-check of these fixes found three more ways for the reference to
+reach the reading, now closed:
+
+- `R₀` was first the carrier's point at the middle of the parameter box,
+  which may lie on a part of the carrier the trim cuts away. A flat face
+  in `x = 0` whose carrier rises `1e15` under its hole read volume 0.25
+  about the origin: the move cancelled the bump's height away. A vertex of
+  the trim lies on the face's boundary, so the move cancels no more than
+  the face's own extent.
+- A term can overflow before its division although the moved sum fits:
+  about `x = −3e307` a face of area 16 has volume `3e307 · 16 / 3`, but
+  `3e307 · 16` overflows, and about `x = −3e102` the same holds for
+  `(3e102)³ Nₓ / 3`. The move, and the face cache's move of a volume term,
+  now retry such a sum with `d` in units of a power of two near its size,
+  which rounds exactly as the plain move wherever that does not overflow.
+- The face fell back when the moved area, volume or vector area was not
+  finite, which made the area depend on the reference. Whether the face
+  falls back is now settled about `R₀` alone; a moved sum overflows only
+  where its value does not fit in `f64`, as the fixed rule's do.
 
 **The counting pass counts the chords' lines too.** `main` counted the
 lines its chord spans need and refused a face over the budget. The curved
@@ -872,8 +890,19 @@ certificate now sorts its segments once and merges the period copies
 spanning less than a period), and the hot sorts use the standard library.
 A differential oracle compares the sweep with every pair of segments at
 every period shift. What remains is reading two values per crossing: the
-gear's volume reads about 5% slower than on `main` (see the timing table
+gear's volume reads about 6% slower than on `main` (see the timing table
 below).
+
+The re-check found that the certificate compared segments of different
+loops at one `u`, while each loop brings a row's `u` into its own period
+window and rounds it there. A band whose window starts at `−3` reads a row
+at `0.81 ulp(2π)` as `1 ulp(2π)`, and with segments `ulp(2π)` long its
+cubic rose above a hole's chord that its own chord stayed below. Segments
+of different loops on a periodic axis are now compared over extents a
+reach `16 ε (2 max|u| + 4π)` wider, and their gap must also clear what
+their chords move over that reach; segments of one loop are read at one
+`u` and compared as before. The allowance is `ε`-sized for any segment
+not itself a few `ε` long.
 
 On the holder, the first change moves no NURBS face's reading by more
 than 3.2e-16 and the volume by 5.1e-12; the later ones move none by more
@@ -882,10 +911,10 @@ lines, `main` against stage 2:
 
 | Workload | `main` | Stage 2 | Ratio |
 |---|---:|---:|---:|
-| Validation | 451 094 | 101 495 | 4.4× |
-| Volume | 721 747 | 359 889 | 2.0× |
+| Validation | 451 094 | 97 379 | 4.6× |
+| Volume | 721 747 | 327 833 | 2.2× |
 | Mass | 721 762 | 136 384 | 5.3× |
-| Face move | 451 094 | 101 495 | 4.4× |
+| Face move | 451 094 | 97 379 | 4.6× |
 | Helical gear volume | 163 840 | 163 840 | 1.0× |
 
 Volume and validation read more lines than §5.1's prototype because their
@@ -896,11 +925,11 @@ on the same machine, run interleaved:
 
 | Workload | `main` | Stage 2 | Ratio |
 |---|---:|---:|---:|
-| Holder validation | 266.2 ms | 144.0 ms | 1.85× |
-| Holder volume | 381.6 ms | 267.7 ms | 1.43× |
-| Holder mass | 646.5 ms | 298.3 ms | 2.17× |
-| Holder face move | 288.2 ms | 166.4 ms | 1.73× |
-| Helical gear volume | 105.1 ms | 111.0 ms | 0.95× |
+| Holder validation | 266.5 ms | 143.2 ms | 1.86× |
+| Holder volume | 382.0 ms | 259.6 ms | 1.47× |
+| Holder mass | 647.0 ms | 301.0 ms | 2.15× |
+| Holder face move | 288.2 ms | 166.0 ms | 1.74× |
+| Helical gear volume | 105.3 ms | 111.9 ms | 0.94× |
 
 Volume still pays for `solid_volume`'s order-3/5 guard (§4); stage 3
 removes it.
