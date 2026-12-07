@@ -664,6 +664,59 @@ fn a_shape_listed_map_of_a_non_representation_is_refused() {
 }
 
 #[test]
+fn a_shape_listed_map_of_an_unread_representation_type_is_refused() {
+    // A representation type this reader does not list items of would be read
+    // as empty, so its solids would never be placed.
+    let text = part_with_mapped_ball().replace(
+        "#9200 = SHAPE_REPRESENTATION('',(#11,#345),#357);",
+        "#9200 = UNKNOWN_SOLID_SHAPE_REPRESENTATION('',(#11,#345),#357);",
+    );
+    let error = refuses_atomically(&text);
+    assert!(
+        error
+            .to_string()
+            .contains("maps #9200, which is not a shape representation"),
+        "{error}"
+    );
+}
+
+#[test]
+fn many_maps_of_one_large_representation_are_read_in_linear_work() {
+    // 20 000 maps listed in the product's shape all name one representation
+    // of 20 000 items (and no solids). Its item list is read once per linked
+    // group, never once per map. Measured locally: 0.1 s linear, 12.8 s
+    // when every map re-parsed the list, so 3 s leaves wide margin.
+    const COUNT: usize = 20_000;
+    let maps: Vec<String> = (0..COUNT).map(|i| format!("#{}", 100_000 + i)).collect();
+    let text = replace_entity(
+        PART,
+        10,
+        &format!(
+            "#10 = SHAPE_REPRESENTATION('',(#11,#15,#345,{}),#357);",
+            maps.join(",")
+        ),
+    );
+    let mut lines = format!(
+        "#9500 = SHAPE_REPRESENTATION('',({}),#357);\n#9501 = REPRESENTATION_MAP(#11,#9500);\n",
+        vec!["#11"; COUNT].join(",")
+    );
+    for id in &maps {
+        lines.push_str(id);
+        lines.push_str(" = MAPPED_ITEM('',#9501,#11);\n");
+    }
+    let text = append_entities(&text, &lines);
+    let started = std::time::Instant::now();
+    let mut topo = Topology::new();
+    let result = step::read_step_structure(&text, &mut topo).unwrap();
+    assert_eq!(result.solid_nodes, vec![Some(0), Some(0)]);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
 fn reversed_transformation_items_and_relationship_order_place_identically() {
     let mut topo = Topology::new();
     let reference = step::read_step_structure(AP214, &mut topo).unwrap();

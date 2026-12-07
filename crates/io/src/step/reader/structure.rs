@@ -1009,12 +1009,14 @@ fn mapped_item(entities: &HashMap<u64, StepEntity<'_>>, id: u64) -> Result<Mappe
     let slots = split_attr_slots(&typed(entities, map, "REPRESENTATION_MAP")?.attrs);
     let mapped = reference(&slots, 1, "REPRESENTATION_MAP")?;
     // Listed in a product's shape, the map places geometry: what it maps
-    // must be a shape representation, or its geometry would vanish unread.
-    if entities
-        .get(&mapped)
-        .and_then(representation_items)
-        .is_none()
-    {
+    // must be a shape representation whose items this reader lists (the two
+    // the body reader reads), or its geometry would vanish unread. A type
+    // check only: many maps may share one large representation.
+    if !entities.get(&mapped).is_some_and(|entity| {
+        !entity.is_complex()
+            && (is_type(entity, "SHAPE_REPRESENTATION")
+                || is_type(entity, "ADVANCED_BREP_SHAPE_REPRESENTATION"))
+    }) {
         return Err(invalid(format!(
             "mapped item #{id} maps #{mapped}, which is not a shape representation"
         )));
