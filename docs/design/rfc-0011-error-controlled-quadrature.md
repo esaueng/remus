@@ -512,7 +512,7 @@ reference 1e160 below (closed-form signed volume `1e160 / 3`):
 
 The fourth re-check's witness, `x = t / (0.1 + 0.9 t)`, `y = 2 v`,
 `z = 3 t` with `t = u / 256` over `u ∈ [0, 256]` (small normals, large
-area), order 3, signed volume, reference 1e308 below (closed form
+area), a `v` knot at ½, order 3, signed volume, reference 1e308 below (closed form
 `2 · 1e308 / 3`): every cell's magnitude is finite, `S` is not.
 
 | Reading | `main` | Proposed |
@@ -521,8 +521,8 @@ area), order 3, signed volume, reference 1e308 below (closed form
 | Revision 6 (face sums checked) | | caps and reads as `main`, 2.4e-4 off, 1 024 lines |
 
 The fifth re-check's witness, `x = t / (0.004 + 0.996 t)`, `y = 5.4 v`,
-`z = 0.001 t` with `t = u / 65536`, order 3, signed volume, reference
-1e308 below: every cell and `S` stay finite, the assembled volume does
+`z = 0.001 t` with `t = u / 65536` over `u ∈ [0, 65536]`, a `v` knot at
+½, order 3, signed volume, reference 1e308 below: every cell and `S` stay finite, the assembled volume does
 not.
 
 | Reading | `main` | Proposed |
@@ -735,6 +735,13 @@ non-blocking finding:
 2. **Non-blocking: a scaled norm can still overflow when multiplied back
    by its scale.** Accepted as a wording fix; that case already takes the
    non-finite path (§3.3).
+
+Revision 7 was re-checked by `gpt-6.2-sol` at high effort, scoped to that
+fix. No blocking findings: the invariant covers non-finite intermediates
+before a clamp or comparison can hide them, and overflow in the final
+assembly, and the fallback stays within the reserved budget. One
+non-blocking note was accepted: the witnesses now state their interior
+`v` knot, without which the integrator does not take this path.
 
 The §5 tables were re-measured on the revision-4 prototype, except the
 rows marked revision 2. The revision-5 prototype reads the holder with
