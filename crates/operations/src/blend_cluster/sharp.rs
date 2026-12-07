@@ -398,17 +398,17 @@ impl Carrier {
 }
 
 /// Whether two carriers along one axis, read in one local frame, stay clear
-/// of each other by more than `relative` of the larger radius (of one, at
-/// least): a plane farther from a cylinder's axis than its radius, or two
-/// cylinders farther apart than their radii reach, or one inside the other
-/// without touching. Two planes are never called clear (parallel only
-/// within a tolerance, they still meet somewhere), nor is a sphere.
-pub(super) fn clear(first: Carrier, second: Carrier, relative: f64) -> bool {
-    let margin = |scale: f64| relative * scale.max(1.0);
+/// of each other by more than `margin`: a plane farther from a cylinder's
+/// axis than its radius, or two cylinders farther apart than their radii
+/// reach, or one inside the other without touching. Two planes are never
+/// called clear (parallel only within a tolerance, they still meet
+/// somewhere), nor is a sphere. The caller's `margin` carries everything
+/// the stored carriers leave open; nothing is added here.
+pub(super) fn clear(first: Carrier, second: Carrier, margin: f64) -> bool {
     match (first, second) {
         (Carrier::Plane { normal, d, .. }, Carrier::Cylinder { origin, radius, .. })
         | (Carrier::Cylinder { origin, radius, .. }, Carrier::Plane { normal, d, .. }) => {
-            (normal.dot(position(origin)) - d).abs() > radius + margin(radius)
+            (normal.dot(position(origin)) - d).abs() > radius + margin
         }
         (
             Carrier::Cylinder {
@@ -423,7 +423,6 @@ pub(super) fn clear(first: Carrier, second: Carrier, relative: f64) -> bool {
             },
         ) => {
             let distance = radial(o2 - o1, axis).length();
-            let margin = margin(r1.max(r2));
             distance > r1 + r2 + margin || distance < (r1 - r2).abs() - margin
         }
         (Carrier::Plane { .. }, Carrier::Plane { .. })
@@ -1373,13 +1372,17 @@ mod tests {
             assert_eq!(forward, clear(b, a, MARGIN), "order");
             forward
         };
-        // Two r1.5 cylinders: apart, touching, crossing.
+        // Two r1.5 cylinders: apart, apart by less than and by just more
+        // than the margin, touching, crossing.
         assert!(both(upright(0.0, 0.0, 1.5), upright(4.0, 0.0, 1.5)));
-        assert!(!both(upright(0.0, 0.0, 1.5), upright(3.0, 0.0, 1.5)));
         assert!(!both(upright(0.0, 0.0, 1.5), upright(3.0 + 5e-8, 0.0, 1.5)));
+        assert!(both(upright(0.0, 0.0, 1.5), upright(3.0 + 2e-7, 0.0, 1.5)));
+        assert!(!both(upright(0.0, 0.0, 1.5), upright(3.0, 0.0, 1.5)));
         assert!(!both(upright(0.0, 0.0, 1.5), upright(2.0, 0.0, 1.5)));
-        // One inside the other: free, touching from inside, the same one.
+        // One inside the other: free, free by less than the margin, touching
+        // from inside, the same one.
         assert!(both(upright(0.0, 0.0, 5.0), upright(1.0, 0.0, 1.5)));
+        assert!(!both(upright(0.0, 0.0, 5.0), upright(3.5 - 5e-8, 0.0, 1.5)));
         assert!(!both(upright(0.0, 0.0, 5.0), upright(3.5, 0.0, 1.5)));
         assert!(!both(upright(0.0, 0.0, 5.0), upright(0.0, 0.0, 5.0)));
         // A plane beside, tangent to and through a cylinder, on either side
@@ -1388,6 +1391,7 @@ mod tests {
             let plane = |d: f64| wall(Vec3::new(scale, 0.0, 0.0), scale * d);
             assert!(both(plane(2.0), upright(0.0, 0.0, 1.5)), "{scale}");
             assert!(both(plane(-2.0), upright(0.0, 0.0, 1.5)), "{scale}");
+            assert!(!both(plane(1.5 + 5e-8), upright(0.0, 0.0, 1.5)), "{scale}");
             assert!(!both(plane(1.5), upright(0.0, 0.0, 1.5)), "{scale}");
             assert!(!both(plane(0.5), upright(0.0, 0.0, 1.5)), "{scale}");
         }

@@ -1635,8 +1635,8 @@ impl<'a> Recognizer<'a> {
         // either side of it roll on (a boss wall between two seam fillets),
         // which reads as a rolling contact from both sides.
         if verdict.is_ok()
-            && let Form::Cylinder { axis, .. } = &form
-            && self.rounds_no_edge(face, *axis, &contacts)?
+            && let Form::Cylinder { axis, radius, .. } = &form
+            && self.rounds_no_edge(face, *axis, *radius, &contacts)?
         {
             verdict = Err(format!(
                 "the {} supports it is tangent to never meet, so it rounds no edge of theirs",
@@ -1678,31 +1678,52 @@ impl<'a> Recognizer<'a> {
         })
     }
 
-    /// Whether the supports a cylinder strip along `axis` is tangent to can
-    /// have met in no edge it rounded: each a plane or cylinder along that
-    /// axis, and every two of them [`sharp::clear`] of each other at each of the
-    /// strip's vertices. Each pair is read in the frame of the vertex
-    /// ([`Carrier::local`]), so a carrier stored far along an axis that
-    /// drifts within [`EXACT_ANGLE`] is placed where the strip is, not where
-    /// its origin happens to be. Any other support, or a pair that is not
-    /// clear at some vertex, leaves the strip a band as before.
+    /// Whether the supports a cylinder strip of `radius` along `axis` is
+    /// tangent to can have met in no edge it rounded: each a plane or
+    /// cylinder along that axis, and every two of them [`sharp::clear`] of
+    /// each other at each of the strip's vertices. Each pair is read in the
+    /// frame of the vertex ([`Carrier::local`]), so a carrier stored far
+    /// along an axis that drifts within [`EXACT_ANGLE`] is placed where the
+    /// strip is, not where its origin happens to be. Any other support, or
+    /// a pair that is not clear at some vertex, leaves the strip a band as
+    /// before.
+    ///
+    /// Clear means certainly clear: by more than everything the stored
+    /// surfaces leave open. Each support was proven tangent to the strip
+    /// only to the strip's exact-form tolerance, so it may sit that far from
+    /// where the strip puts it (twice, for a pair); each is itself an exact
+    /// form only to its own tolerance, and tangent only to [`EXACT_ANGLE`],
+    /// which turns its axis about the contact by that angle times its
+    /// radius; and the pair is read in place, within the linear tolerance
+    /// the placement envelope keeps every rounding under. The margin is the
+    /// same wherever the part lies. A pair nearer than that is not called
+    /// clear, and the strip keeps its old reading (a refusal).
     fn rounds_no_edge(
         &self,
         face: FaceId,
         axis: Vec3,
+        radius: f64,
         contacts: &BTreeSet<FaceId>,
     ) -> Result<bool, OperationsError> {
         if contacts.len() < 2 {
             return Ok(false);
         }
         let mut carriers = Vec::with_capacity(contacts.len());
+        let mut widest = 1.0_f64;
         for contact in contacts {
             let Some(carrier) = Carrier::of(self.topo.face(*contact)?.surface()) else {
                 return Ok(false);
             };
             let along = match carrier {
                 Carrier::Plane { normal, .. } => normal.dot(axis).abs() <= EXACT_ANGLE,
-                Carrier::Cylinder { axis: other, .. } => other.cross(axis).length() <= EXACT_ANGLE,
+                Carrier::Cylinder {
+                    axis: other,
+                    radius,
+                    ..
+                } => {
+                    widest = widest.max(radius);
+                    other.cross(axis).length() <= EXACT_ANGLE
+                }
                 Carrier::Sphere { .. } => false,
             };
             if !along {
@@ -1710,6 +1731,9 @@ impl<'a> Recognizer<'a> {
             }
             carriers.push(carrier);
         }
+        let margin = 2.0 * EXACT_DISTANCE * radius.max(1.0)
+            + 2.0 * (EXACT_DISTANCE + EXACT_ANGLE) * widest
+            + 16.0 * sharp::budget();
         let mut stations = Vec::new();
         for edge in face_edges(self.topo, face)? {
             let data = self.topo.edge(edge)?;
@@ -1721,11 +1745,7 @@ impl<'a> Recognizer<'a> {
             && stations.iter().all(|station| {
                 carriers.iter().enumerate().all(|(index, first)| {
                     carriers[index + 1..].iter().all(|second| {
-                        sharp::clear(
-                            first.local(*station),
-                            second.local(*station),
-                            EXACT_DISTANCE,
-                        )
+                        sharp::clear(first.local(*station), second.local(*station), margin)
                     })
                 })
             }))

@@ -4141,13 +4141,25 @@ wall's line on the block side.
 
 The supports are read in the frame of each of the strip's vertices
 (`sharp::Carrier::local`), so a carrier stored far along its axis is
-placed where the strip is. Clear means clear by more than the
-exact-distance tolerance at every vertex; two planes are never called
-clear. Anything else leaves the strip's reading as it was. In particular a
+placed where the strip is. Two planes are never called clear.
+
+Clear means certainly clear, at every vertex, by more than everything the
+stored surfaces leave open: each support was proven tangent to the strip
+only to the strip's exact-form tolerance (twice, for a pair); each is an
+exact form to its own tolerance and tangent to the exact angle, which
+turns its axis by that angle times its radius; and the pair is read in
+place, within the linear tolerance the placement envelope keeps every
+rounding under. For an r9.25 strip between r1.5 rounds that is 2.55e-6.
+The margin does not depend on where the part lies. A first version used
+the rounds' own tolerance alone (1.5e-7), and review showed rounds that
+cross by 1e-8 as built, stored 9e-8 farther out each, read as clear, and
+a gap of 1.51e-7 read clear at the origin and not 2e7 out.
+
+Anything else leaves the strip's reading as it was. In particular a
 strip so narrow that its rounds' cylinders cross (a boss r9.25 standing
 0.08 past the side, rounds r1.5) could be the round of the edge they cross
-in, so that group is refused as before rather than guessed
-(`tests/blend_cluster.rs`).
+in, so that group is refused as before rather than guessed, and so is one
+whose rounds are apart by less than the margin (`tests/blend_cluster.rs`).
 
 ### Results
 

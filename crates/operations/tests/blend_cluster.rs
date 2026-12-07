@@ -1795,3 +1795,113 @@ fn a_strip_whose_rounds_cross_is_not_called_a_support() {
         );
     }
 }
+
+/// How far the boss of [`boss_through_a_side`] must stand out for its two
+/// rounds' cylinders to be `gap` apart (crossing when negative).
+fn out_for_round_gap(gap: f64, round: f64) -> f64 {
+    let reach = 9.25 + round;
+    let half = round + 0.5 * gap;
+    reach - reach.mul_add(reach, -half * half).sqrt()
+}
+
+/// Measured gap between the two rounds' stored cylinders.
+fn round_gap(topo: &Topology, rounds: &[FaceId]) -> f64 {
+    let [a, b] = [rounds[0], rounds[1]].map(|face| {
+        let FaceSurface::Cylinder(cylinder) = topo.face(face).unwrap().surface().clone() else {
+            panic!("a round is a cylinder");
+        };
+        cylinder
+    });
+    let between = b.origin() - a.origin();
+    (between - a.axis() * between.dot(a.axis())).length() - a.radius() - b.radius()
+}
+
+fn strip_is_a_support(topo: &Topology, rounded: SolidId, strip: FaceId) -> bool {
+    match recognize_blend_cluster(topo, rounded, strip) {
+        Ok(group) => {
+            assert_eq!(group.members.len(), 2);
+            assert!(group.member_of(strip).is_none());
+            true
+        }
+        Err(OperationsError::BlendCluster(BlendClusterError::NoSharpForm { .. })) => false,
+        Err(other) => panic!("unexpected refusal: {other}"),
+    }
+}
+
+/// The strip is a support only when its rounds are certainly clear of each
+/// other. Each round is proven tangent to the strip only to the strip's
+/// exact-form tolerance, so rounds a few tenths of a micron apart as stored
+/// may cross as built: a strip between them keeps its refusal, and so does
+/// one whose rounds cross as built and are stored a little apart. Review
+/// of the first version found both read as supports (the margin was the
+/// rounds' own tolerance alone), and the answer changing with the part's
+/// place.
+#[test]
+fn a_strip_whose_rounds_are_not_certainly_clear_keeps_its_refusal() {
+    for gap in [1.7e-7, 1.0e-6] {
+        let (topo, _, rounded, strip, rounds) =
+            boss_through_a_side(out_for_round_gap(gap, 1.5), 1.5);
+        let measured = round_gap(&topo, &rounds);
+        assert!(
+            (measured - gap).abs() < 1e-9,
+            "built {measured:e} for {gap:e}"
+        );
+        assert!(!strip_is_a_support(&topo, rounded, strip), "gap {gap:e}");
+    }
+
+    // Rounds that cross by 1e-8 as built, each stored 9e-8 farther out: the
+    // trims are the same, and the stored cylinders are 1.7e-7 apart.
+    let (mut topo, _, rounded, strip, rounds) =
+        boss_through_a_side(out_for_round_gap(-1.0e-8, 1.5), 1.5);
+    assert!(round_gap(&topo, &rounds) < 0.0);
+    assert!(!strip_is_a_support(&topo, rounded, strip), "crossing");
+    for &round in &rounds {
+        let FaceSurface::Cylinder(stored) = topo.face(round).unwrap().surface().clone() else {
+            panic!("a round is a cylinder");
+        };
+        let outward = if stored.origin().y() > 18.0 {
+            9.0e-8
+        } else {
+            -9.0e-8
+        };
+        let moved = remus_math::surfaces::CylindricalSurface::new(
+            stored.origin() + Vec3::new(0.0, outward, 0.0),
+            stored.axis(),
+            stored.radius(),
+        )
+        .unwrap();
+        topo.face_mut(round)
+            .unwrap()
+            .set_surface(FaceSurface::Cylinder(moved));
+    }
+    let stored = round_gap(&topo, &rounds);
+    assert!((stored - 1.7e-7).abs() < 1e-9, "stored {stored:e}");
+    assert!(!strip_is_a_support(&topo, rounded, strip), "stored apart");
+}
+
+/// The strip reads the same wherever the part lies: refused beside rounds
+/// 1.51e-7 apart, a support beside rounds a tenth of a millimetre apart, at
+/// the origin and 2e7 out along the block.
+#[test]
+fn a_strip_reads_the_same_wherever_the_part_lies() {
+    for (gap, support) in [(1.51e-7, false), (1.0e-4, true)] {
+        let (mut topo, _, rounded, strip, _) =
+            boss_through_a_side(out_for_round_gap(gap, 1.5), 1.5);
+        assert_eq!(
+            strip_is_a_support(&topo, rounded, strip),
+            support,
+            "gap {gap:e} at the origin"
+        );
+        remus_operations::transform::transform_solid(
+            &mut topo,
+            rounded,
+            &remus_math::mat::Mat4::translation(2.0e7, 0.0, 0.0),
+        )
+        .unwrap();
+        assert_eq!(
+            strip_is_a_support(&topo, rounded, strip),
+            support,
+            "gap {gap:e} 2e7 out"
+        );
+    }
+}
