@@ -549,106 +549,54 @@ fn a_cone_with_a_negative_reference_radius_is_not_closed() {
     let negative = replace_entity(&step, surface, &body.replacen("0.0E0", "-4.", 1));
     assert_ne!(negative, step);
     assert_refused(&negative, "negative radius", "negative reference radius");
-}
-
-/// The rim with a `SURFACE_CURVE` whose cone pcurve is the line `v = v_step`
-/// running down in `u` from `3π/2` (where the writer's circle starts, read
-/// in the cone's frame), as the file would write it.
-fn with_rim_pcurve(step: &str, map: &BTreeMap<u64, String>, v_step: f64) -> String {
-    let (surface, _) = find(map, "CONICAL_SURFACE(");
-    let (circle, _) = find(map, "CIRCLE(");
-    let (&rim_edge, rim_body) = map
-        .iter()
-        .find(|(_, body)| body.starts_with("EDGE_CURVE(") && refs(body)[2] == circle)
-        .unwrap();
-    let text = append_entities(
-        step,
-        &format!(
-            "#9010 = CARTESIAN_POINT('', ({:.17e}, {v_step:.17e}));\n\
-             #9011 = DIRECTION('', (-1., 0.));\n\
-             #9012 = VECTOR('', #9011, 1.);\n\
-             #9013 = LINE('', #9010, #9012);\n\
-             #9014 = ( GEOMETRIC_REPRESENTATION_CONTEXT(2) PARAMETRIC_REPRESENTATION_CONTEXT() \
-             REPRESENTATION_CONTEXT('2D SPACE','') );\n\
-             #9015 = DEFINITIONAL_REPRESENTATION('', (#9013), #9014);\n\
-             #9016 = PCURVE('', #{surface}, #9015);\n\
-             #9017 = SURFACE_CURVE('', #{circle}, (#9016), .PCURVE_S1.);\n",
-            1.5 * PI
-        ),
+    // In micrometres, `-1e-323` rounds to `-0.0` mm: the sign is read before
+    // the unit conversion.
+    let tiny = replace_entity(&step, surface, &body.replacen("0.0E0", "-1.E-323", 1)).replacen(
+        "SI_UNIT(.MILLI.,.METRE.)",
+        "SI_UNIT(.MICRO.,.METRE.)",
+        1,
     );
-    replace_entity(
-        &text,
-        rim_edge,
-        &rim_body.replacen(&format!("#{circle},"), "#9017,", 1),
-    )
+    assert!(tiny.contains(".MICRO."));
+    assert_refused(
+        &tiny,
+        "negative radius in micrometres",
+        "negative reference radius",
+    );
 }
 
-/// A rim pcurve is read in the kernel's cone chart: ISO 10303-42 reads `v`
-/// along the axis from the placement, the kernel along the generator from
-/// the apex. The rim lies at STEP `v = 3` on the writer's cone, placed at
-/// its apex, and at `v = 0` on the same cone placed at the rim with
-/// radius 4; both read as the kernel's `v = 5`. A pcurve off the rim still
-/// refuses.
+/// The validation a closed cone triggers is bounded: a solid of more than
+/// 16 384 faces (here the cone and 16 384 copies of its base) refuses with a
+/// typed limit before the validator runs.
 #[test]
-fn a_rim_pcurve_reads_in_the_kernels_cone_chart() {
+fn validating_a_closed_cone_is_bounded_by_the_solids_face_count() {
     let (step, map) = cone_with_apex_loop();
-    let (surface, body) = find(&map, "CONICAL_SURFACE(");
-    let placement = refs(&body)[0];
-    let origin = refs(&map[&placement])[0];
-    let semi_angle = body.rsplit_once(", ").unwrap().1.trim_end_matches(')');
-    let at_rim = replace_entity(
-        &replace_entity(
-            &step,
-            surface,
-            &format!("CONICAL_SURFACE('', #{placement}, 4., {semi_angle})"),
-        ),
-        origin,
-        "CARTESIAN_POINT('', (0., 0., 0.))",
+    let (face, _) = cone_face(&map);
+    let (plane, _) = find(&map, "PLANE(");
+    let (&base, base_body) = map
+        .iter()
+        .find(|(_, body)| body.starts_with("ADVANCED_FACE(") && refs(body).last() == Some(&plane))
+        .unwrap();
+    let (shell, _) = find(&map, "CLOSED_SHELL(");
+    let copies: Vec<u64> = (0..16_384).map(|index| 20_000 + index).collect();
+    let extra = copies
+        .iter()
+        .map(|id| format!("#{id} = {base_body};\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    let faces: Vec<String> = [face, base]
+        .iter()
+        .chain(&copies)
+        .map(|id| format!("#{id}"))
+        .collect();
+    let large = replace_entity(
+        &append_entities(&step, &extra),
+        shell,
+        &format!("CLOSED_SHELL('', ({}))", faces.join(", ")),
     );
-    for (label, text, v_step) in [("apex placed", &step, 3.0), ("rim placed", &at_rim, 0.0)] {
-        let with_pcurve = with_rim_pcurve(text, &map, v_step);
-        let (topo, solid) = import_one(&with_pcurve);
-        assert_sound(&topo, solid, PI * 16.0);
-        let cone = solid_faces(&topo, solid)
-            .unwrap()
-            .into_iter()
-            .find(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cone(_)))
-            .unwrap();
-        let pcurves = topo.pcurves_for_face(cone);
-        assert_eq!(pcurves.len(), 1, "{label}: only the rim carries one");
-        let pcurve = pcurves[0].2;
-        for t in [pcurve.t_start(), pcurve.t_end()] {
-            let uv = pcurve.evaluate(t);
-            assert!((uv.y() - 5.0).abs() < 1e-12, "{label}: v = {}", uv.y());
-            let point = topo
-                .face(cone)
-                .unwrap()
-                .surface()
-                .evaluate(uv.x(), uv.y())
-                .unwrap();
-            assert!(
-                (point - Point3::new(4.0, 0.0, 0.0)).length() < 1e-9,
-                "{label}: {point:?}"
-            );
-        }
-
-        let off = with_rim_pcurve(text, &map, v_step + 1.0);
-        assert!(
-            matches!(refusal(&off), IoError::ParseError { .. }),
-            "{label}: a pcurve off the rim"
-        );
-    }
-}
-
-/// The same chart reading on the writer's own pointed cone, whose face
-/// carries the seam and no vertex loop: a cone pcurve at STEP `v = 3` reads
-/// as the kernel's `v = 5` there too.
-#[test]
-fn a_rim_pcurve_on_a_seamed_cone_reads_in_the_kernels_cone_chart() {
-    let mut source = Topology::new();
-    let cone = make_cone(&mut source, 4.0, 0.0, 3.0).unwrap();
-    let written = write_step(&source, &[cone]).unwrap();
-    let map = entities(&written);
-    let (topo, solid) = import_one(&with_rim_pcurve(&written, &map, 3.0));
-    assert_sound(&topo, solid, PI * 16.0);
+    let error = refusal(&large);
+    assert!(
+        matches!(&error, IoError::LimitExceeded { resource, limit: 16_384, actual: 16_386 }
+            if resource.contains("closing a cone at its apex")),
+        "{error:?}"
+    );
 }

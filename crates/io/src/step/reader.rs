@@ -678,6 +678,11 @@ const MAX_PROJECTED_NURBS_RECOVERY_TOLERANCE_MM: f64 = 1.0e-6;
 const UNTRIMMED_RECOVERY_FOOT_SEPARATION_FRACTION: f64 = 1.0e-9;
 #[cfg(test)]
 const NURBS_DOMAIN_BISECTION_STEPS: usize = 96;
+/// Faces a solid may have when it is strictly validated because it gained a
+/// cone face closed at its apex. Some of the validator's passes compare
+/// faces pairwise; this keeps that work bounded on hostile input (about
+/// `1.3e8` cheap comparisons at the cap). A larger such solid refuses.
+const MAX_APEX_VALIDATED_FACES: usize = 16_384;
 
 /// A non-fatal, machine-actionable diagnostic produced during STEP import.
 #[derive(Debug, Clone, PartialEq)]
@@ -4090,6 +4095,14 @@ impl<'a> StepBuilder<'a> {
             // the file's: the solid it closes is returned only when it passes
             // strict validation (a rim bound written the wrong way round, or
             // two faces sharing one apex loop, refuse here).
+            let faces = remus_topology::explorer::solid_faces(self.topo, solid_id)?.len();
+            if faces > MAX_APEX_VALIDATED_FACES {
+                return Err(IoError::LimitExceeded {
+                    resource: "faces of a STEP solid validated after closing a cone at its apex",
+                    limit: MAX_APEX_VALIDATED_FACES,
+                    actual: faces,
+                });
+            }
             let report = validate_solid(self.topo, solid_id)?;
             if let Some(issue) = report
                 .issues
@@ -4760,8 +4773,7 @@ impl<'a> StepBuilder<'a> {
         let FaceSurface::Cone(cone) = surface else {
             return Err(refuse("this face's carrier is not a cone"));
         };
-        let base_radius = self.conical_base_radius(surface_ref)?;
-        if base_radius.is_nan() || base_radius < 0.0 {
+        if self.conical_radius_is_negative(surface_ref)? {
             return Err(refuse(&format!(
                 "its CONICAL_SURFACE #{surface_ref} has a negative reference radius"
             )));
@@ -7385,10 +7397,16 @@ impl<'a> StepBuilder<'a> {
         ))
     }
 
-    /// [`Self::conical_radius_slots`]'s radius, read from the entity.
-    fn conical_base_radius(&self, surface_ref: u64) -> Result<f64, IoError> {
+    /// Whether a `CONICAL_SURFACE` states a negative reference radius, read
+    /// in the file's own units so that no unit conversion can round it to
+    /// zero.
+    fn conical_radius_is_negative(&self, surface_ref: u64) -> Result<bool, IoError> {
         let slots = split_attr_slots(&self.get_entity(surface_ref)?.attrs);
-        Ok(self.conical_radius_slots(surface_ref, &slots)?.0)
+        if slots.get(3).is_none() {
+            return Ok(false);
+        }
+        let radius = required_real_attribute("CONICAL_SURFACE", surface_ref, &slots, 2, "radius")?;
+        Ok(radius.is_nan() || radius < 0.0)
     }
 
     fn pcurve_transform(
@@ -7436,26 +7454,10 @@ impl<'a> StepBuilder<'a> {
                     ),
                 })
             }
-            FaceSurface::Cylinder(_) => Ok(PcurveTransform::diagonal(
+            FaceSurface::Cylinder(_) | FaceSurface::Cone(_) => Ok(PcurveTransform::diagonal(
                 self.units.angle,
                 self.units.length,
             )),
-            FaceSurface::Cone(cone) => {
-                // ISO 10303-42 reads a cone's `v` along its axis from the
-                // placement, where the radius is the reference radius; the
-                // kernel reads it along the generator from the apex. With
-                // `h` the kernel's half-angle (from the radial plane), the
-                // apex lies `cone_apex_offset` behind the placement and
-                // `v_kernel = (v_step + offset) / sin h`, on either nappe.
-                let base_radius = self.conical_base_radius(surface_ref)?;
-                let sine = cone.half_angle().sin();
-                let offset = cone_apex_offset(base_radius, cone.half_angle());
-                Ok(PcurveTransform {
-                    origin: Point2::new(0.0, offset / sine),
-                    x_axis: Vec2::new(self.units.angle, 0.0),
-                    y_axis: Vec2::new(0.0, self.units.length / sine),
-                })
-            }
             FaceSurface::Sphere(_) | FaceSurface::Torus(_) => Ok(PcurveTransform::diagonal(
                 self.units.angle,
                 self.units.angle,
@@ -10892,26 +10894,19 @@ fn face_bound_loop_geometry_cmp(left: &FaceBoundLoop, right: &FaceBoundLoop) -> 
 ///
 /// A large but finite offset is honoured: that apex is where the file puts it.
 fn cone_apex(origin: Point3, axis: Vec3, base_radius: f64, half_angle: f64) -> Point3 {
-    let offset = cone_apex_offset(base_radius, half_angle);
-    if offset == 0.0 {
+    // NaN is named explicitly: it compares false against every bound, so a
+    // plain `<= 0.0` would let it through and put NaN in the apex.
+    if base_radius.is_nan() || base_radius <= 0.0 {
         return origin;
     }
     let Ok(unit_axis) = axis.normalize() else {
         return origin;
     };
-    origin - unit_axis * offset
-}
-
-/// How far [`cone_apex`] puts the apex behind the placement along the axis:
-/// zero in every case it returns the origin for a reason of the radius.
-fn cone_apex_offset(base_radius: f64, half_angle: f64) -> f64 {
-    // NaN is named explicitly: it compares false against every bound, so a
-    // plain `<= 0.0` would let it through and put NaN in the apex.
-    if base_radius.is_nan() || base_radius <= 0.0 {
-        return 0.0;
-    }
     let offset = base_radius * half_angle.tan();
-    if offset.is_finite() { offset } else { 0.0 }
+    if !offset.is_finite() {
+        return origin;
+    }
+    origin - unit_axis * offset
 }
 
 // ── Placement frames ────────────────────────────────────────────────
