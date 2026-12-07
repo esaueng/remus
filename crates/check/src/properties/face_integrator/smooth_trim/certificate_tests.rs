@@ -255,3 +255,111 @@ fn loops_read_through_different_windows_keep_their_order() {
     assert!(band_low.0 < hole_low.0, "{band_low:?} {hole_low:?}");
     assert!(band_low.1 < hole_low.1, "{band_low:?} {hole_low:?}");
 }
+
+/// Round 2 of the re-check, finding 3: two bands whose windows start two
+/// periods apart, at `6.2` and `0.2 − 2π`, read the row `u = 5.9` at
+/// `5.9 + 2π` and `5.9 − 2π`. The first band's middle sample there is
+/// smoothed: its chord reads `0.5` and its cubic about `0.575`, while the
+/// second band, the same profile `0.04` higher on its chords, reads `0.54`.
+/// The sweep compared copies a period apart only, so it never met this pair
+/// and let the limits cross. Each loop's segments are now taken in a window
+/// within half a period of the first loop's, so the pair meets and the
+/// limits keep the chords' order.
+#[test]
+fn bands_periods_apart_keep_their_order() {
+    let lift = |du: f64, dv: f64| {
+        UvLoop::new(
+            [
+                (0.2, 1.2),
+                (2.0, -1.0),
+                (4.0, -1.0),
+                (5.8, 0.0),
+                (6.0, 1.0),
+                (6.1, 1.1),
+            ]
+            .iter()
+            .map(|&(u, v)| Point2::new(u + du, v + dv))
+            .collect(),
+            false,
+            false,
+        )
+    };
+    let mut first = lift(TAU, 0.0);
+    // Its window starts at its first sample, `6.2`.
+    first.points[0] = Point2::new(6.2, 1.2);
+    first.corners = (0..first.points.len()).map(|i| i != 4).collect();
+    let mut second = lift(-TAU, 0.04);
+    second.corners = vec![true; second.points.len()];
+    let loops = [(&first, true), (&second, true)];
+    let mut slopes: Vec<Vec<Option<(f64, f64)>>> = loops
+        .iter()
+        .map(|&(l, wraps)| {
+            (0..l.points.len())
+                .map(|i| l.hermite_slopes(i, wraps))
+                .collect()
+        })
+        .collect();
+    assert!(slopes[0][3].is_some());
+    let failed = conflicts(&loops, &slopes, true);
+    assert!(failed.contains(&(0, 3)), "{failed:?}");
+    for (l, i) in failed {
+        slopes[l][i] = None;
+    }
+    let read = |k: usize| {
+        let (l, wraps) = loops[k];
+        let curves = LoopCurves {
+            slopes: slopes[k].clone(),
+        };
+        let mut cuts = Vec::new();
+        l.for_each_curved_crossing(None, &curves, 5.9, true, wraps, |chord, limit| {
+            cuts.push((chord, limit));
+        });
+        cuts
+    };
+    let near = |cuts: &[(f64, f64)]| {
+        cuts.iter()
+            .copied()
+            .find(|c| (c.0 - 0.5).abs() < 0.1)
+            .expect("the band crosses the row near 0.5")
+    };
+    let (first_cut, second_cut) = (near(&read(0)), near(&read(1)));
+    assert!(first_cut.0 < second_cut.0, "{first_cut:?} {second_cut:?}");
+    assert!(first_cut.1 < second_cut.1, "{first_cut:?} {second_cut:?}");
+}
+
+/// The sweep against every pair, with each band placed in a window up to
+/// two periods from the first loop's and each blob moved by whole periods.
+#[test]
+fn sweep_matches_every_pair_with_windows_periods_apart() {
+    let mut rng = Rng(0x2253_0003);
+    let mut with_conflicts = 0;
+    for case in 0..300 {
+        let mut owned = trim(&mut rng, true, case % 2 == 0);
+        for (l, wraps) in &mut owned {
+            let periods = (rng.next() * 5.0).floor() - 2.0;
+            for p in &mut l.points {
+                *p = Point2::new(TAU.mul_add(periods, p.x()), p.y());
+            }
+            if !*wraps {
+                l.u_center = TAU.mul_add(periods, l.u_center);
+            }
+        }
+        let loops: Vec<(&UvLoop, bool)> = owned.iter().map(|(l, w)| (l, *w)).collect();
+        let slopes: Vec<Vec<Option<(f64, f64)>>> = loops
+            .iter()
+            .map(|&(l, wraps)| {
+                (0..l.points.len())
+                    .map(|i| l.hermite_slopes(i, wraps))
+                    .collect()
+            })
+            .collect();
+        let swept = sorted(conflicts(&loops, &slopes, true));
+        assert_eq!(
+            swept,
+            sorted(all_pairs(&loops, &slopes, true)),
+            "case {case}"
+        );
+        with_conflicts += usize::from(!swept.is_empty());
+    }
+    assert!(with_conflicts > 30, "{with_conflicts}");
+}

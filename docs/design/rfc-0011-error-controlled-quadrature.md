@@ -793,7 +793,7 @@ flank's own 7.8e-6 chord error shows.
 keeps `main`'s breaks, order and line count, on the curved limits above.
 
 **Every reading but an area-only one refines as a full reading about a
-point of the face, and is moved to the caller's reference after.** The
+point of the face, and sums the caller's reading beside it.** The
 design refined about the caller's reference, on the groups the request
 asked for. The face cache re-references a volume term affinely and serves
 a volume request from a full entry, on the premise that the quadrature
@@ -808,36 +808,42 @@ patch `(100u / (1 + 99u), v, 0)` at order 5:
   returned different volumes.
 
 The rule now refines about `R₀`, the carrier's point at the first vertex
-of the face's trim, always on the full groups, so which cells split and
-whether it falls back depend on neither the reference nor the request. It
-also sums nine products of `p = P − R₀` and the normal (`Σ w pₓ nₓ`,
-`Σ w pₓ p_y nₓ` and their kin), which with the stored moments expand
-every sum about `R₀ + d` exactly: volume `V − d · N / 3`, first moments
-`Mₓ − dₓ Aₓₓ + dₓ² Nₓ / 2`, second moments to third order in `d`,
-centroid flux `Cₓ − dₓ A`. The move rounds as regrouping a sum does,
-which is how the face cache already moves a volume term. Area-only
+of the face's trim (on a periodic axis, that vertex's image in the
+parameter box), always on the full groups, so which cells split and
+whether it falls back depend on neither the reference nor the request.
+Every sample also adds the caller's reading about the caller's reference,
+by the fixed rule's own sample expressions and with its row's Kronrod
+weight folded in at the sample, as the fixed rule folds its `u` weight.
+Those sums decide nothing; the reading returned is theirs, with the area
+and vector area of the refinement, which do not depend on the reference.
+A volume-only reading takes a full reading's volume bit for bit. Area-only
 readings refine about the caller's reference as before: their one group
 does not depend on it.
 
-The re-check of these fixes found three more ways for the reference to
-reach the reading, now closed:
+Two earlier versions of this fix moved the reading from `R₀` to the
+caller's reference after, by expanding each sum in `d = R − R₀`. The
+re-checks found the move itself to be the problem: it cancelled a bump
+under a hole into the reading, overflowed where a sum fitted, and, retried
+in units of a power of two, returned zero for a volume of `−3.3e-171`
+about `(1e160, 0, 1e-170)` and `NaN` for a mixed moment about
+`(4e154, 0.55, 0)`. Summing about the caller's reference has no move to
+go wrong: a sum is finite exactly where the fixed rule's is, sample for
+sample, and is that sum to the rule's accuracy. The second witness's
+mixed moment, `−4e307`, is `NaN` in the fixed rule too (`pₓ²` overflows
+in every sample), so it stays `NaN`.
 
-- `R₀` was first the carrier's point at the middle of the parameter box,
-  which may lie on a part of the carrier the trim cuts away. A flat face
-  in `x = 0` whose carrier rises `1e15` under its hole read volume 0.25
-  about the origin: the move cancelled the bump's height away. A vertex of
-  the trim lies on the face's boundary, so the move cancels no more than
-  the face's own extent.
-- A term can overflow before its division although the moved sum fits:
-  about `x = −3e307` a face of area 16 has volume `3e307 · 16 / 3`, but
-  `3e307 · 16` overflows, and about `x = −3e102` the same holds for
-  `(3e102)³ Nₓ / 3`. The move, and the face cache's move of a volume term,
-  now retry such a sum with `d` in units of a power of two near its size,
-  which rounds exactly as the plain move wherever that does not overflow.
-- The face fell back when the moved area, volume or vector area was not
-  finite, which made the area depend on the reference. Whether the face
-  falls back is now settled about `R₀` alone; a moved sum overflows only
-  where its value does not fit in `f64`, as the fixed rule's do.
+`R₀` decides only the refinement, so a poor `R₀` costs at most a fallback
+to the fixed rule. It was first the carrier's point at the middle of the
+parameter box, which may lie on a part of the carrier the trim cuts away,
+and then a trim vertex clamped into the box: a pocket written from
+`u = 2.8` on a face read over `[3, 3 + 2π]` put `R₀` on a bump `1e110`
+high inside the pocket, and the face fell back. The vertex is now first
+brought a whole period into the box.
+
+The face cache moves a fixed-rule volume term to another reference as
+`V − d · N / 3`, which can overflow where both volumes fit (about
+`z = −3e307` and `+3e307` on a face of area 16). This is the cache's
+existing behaviour on `main` for every rule and is left as it is.
 
 **The counting pass counts the chords' lines too.** `main` counted the
 lines its chord spans need and refused a face over the budget. The curved
@@ -902,7 +908,12 @@ of different loops on a periodic axis are now compared over extents a
 reach `16 ε (2 max|u| + 4π)` wider, and their gap must also clear what
 their chords move over that reach; segments of one loop are read at one
 `u` and compared as before. The allowance is `ε`-sized for any segment
-not itself a few `ε` long.
+not itself a few `ε` long. The second re-check found two bands whose
+windows start two periods apart (at `6.2` and `0.2 − 2π`), which read one
+row two periods apart, where the sweep compares copies a period apart
+only. Each loop's segments are now moved by the whole periods that bring
+its window within half a period of the first loop's, so any two loops
+read one row at most a period apart.
 
 On the holder, the first change moves no NURBS face's reading by more
 than 3.2e-16 and the volume by 5.1e-12; the later ones move none by more

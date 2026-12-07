@@ -498,7 +498,7 @@ impl Request {
                 // entry's face reads about `reference − δ`.
                 let delta = key.anchor - entry.key.anchor;
                 let shift = (reference - value.reference) - delta;
-                let volume = moved_volume(value.contribution.volume, shift, flux);
+                let volume = value.contribution.volume - shift.dot(flux) / 3.0;
                 let rank = if found == Match::Exact {
                     Rank::Rereferenced
                 } else {
@@ -517,21 +517,6 @@ impl Request {
             }
         }
     }
-}
-
-/// `volume − shift · flux / 3`: a volume term moved to a reference `shift`
-/// away. When the product overflows although the moved volume fits, the
-/// shift is taken in units of a power of two near its size and the term
-/// scaled back exactly, as the integrator moves its readings.
-fn moved_volume(volume: f64, shift: Vec3, flux: Vec3) -> f64 {
-    let plain = volume - shift.dot(flux) / 3.0;
-    let m = shift.x().abs().max(shift.y().abs()).max(shift.z().abs());
-    if plain.is_finite() || !m.is_normal() {
-        return plain;
-    }
-    let scale = f64::from_bits(m.to_bits() & 0x7ff0_0000_0000_0000);
-    let unit = Vec3::new(shift.x() / scale, shift.y() / scale, shift.z() / scale);
-    volume - unit.dot(flux) / 3.0 * scale
 }
 
 /// How a retained reading answered, best first.

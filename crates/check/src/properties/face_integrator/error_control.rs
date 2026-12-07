@@ -286,6 +286,10 @@ fn read_cell(
     for (i, node) in rule.kronrod.iter().enumerate() {
         let mut reading = plan.template.clone();
         reading.bounds = true;
+        // The caller's sums take the row's Kronrod weight at each sample,
+        // as the fixed rule weights its samples: a row's sum at unit weight
+        // could overflow where the weighted total does not.
+        reading.out_weight = node.w * h;
         let lines = row(h.fma(node.x, mid), &mut reading).ok()?;
         outcome.lines = outcome.lines.saturating_add(lines);
         let gauss_weight = gauss_weight(rule.gauss, i);
@@ -293,6 +297,9 @@ fn read_cell(
             gauss.add_scaled(gauss_weight * h, &reading);
         }
         kronrod.add_scaled(node.w * h, &reading);
+        for (sum, term) in kronrod.out.iter_mut().zip(reading.out) {
+            *sum += term;
+        }
         let bound = row_magnitude(&reading, requested);
         for (m, b) in magnitude.iter_mut().zip(bound) {
             *m += node.w * h.abs() * b;
@@ -419,7 +426,8 @@ impl Accumulator {
         ]
     }
 
-    /// `self += w · other`, sum for sum.
+    /// `self += w · other`, sum for sum: the sums the refinement reads (the
+    /// caller's are weighted at their samples, [`Accumulator::out_weight`]).
     fn add_scaled(&mut self, w: f64, other: &Self) {
         self.area = w.fma(other.area, self.area);
         self.vol = w.fma(other.vol, self.vol);
@@ -438,88 +446,13 @@ impl Accumulator {
         self.nx = w.fma(other.nx, self.nx);
         self.ny = w.fma(other.ny, self.ny);
         self.nz = w.fma(other.nz, self.nz);
-        for (sum, term) in self.extra.iter_mut().zip(other.extra) {
-            *sum = w.fma(term, *sum);
-        }
     }
 
-    /// Whether every sum is finite, the translation sums included.
+    /// Whether every sum the refinement reads is finite. The caller's
+    /// reading ([`Accumulator::out`]) decides nothing: it overflows where
+    /// the fixed rule's would.
     fn is_finite(&self) -> bool {
-        self.fields()
-            .iter()
-            .chain(&self.extra)
-            .all(|x| x.is_finite())
-    }
-
-    /// This full reading, taken about `R₀`, as read about `R₀ + d`.
-    ///
-    /// Each sum is a polynomial in `p = P − R`, so with `p = p₀ − d` it
-    /// expands into sums about `R₀`: `extra` holds the ones the stored
-    /// moments do not. The expansion is exact; it rounds as regrouping a sum
-    /// does, which is how the face cache moves a volume term
-    /// (`face_cache.rs`). A term too large for `f64` before its division
-    /// (`d³ Nₓ`, with `d³ Nₓ / 3` representable) is formed in smaller units,
-    /// so a moved sum overflows only where its value does not fit.
-    pub(super) fn rereferenced(&self, d: Vec3) -> Self {
-        let plain = self.moved(d, 1.0);
-        let m = d.x().abs().max(d.y().abs()).max(d.z().abs());
-        if plain.fields().iter().all(|x| x.is_finite()) || !m.is_normal() {
-            return plain;
-        }
-        // A term can overflow before its division although the moved sum
-        // fits: take `d` in units of a power of two near its size, so each
-        // term is formed small and scaled up exactly. Without overflow or
-        // underflow that rounds exactly as the plain move.
-        let scale = f64::from_bits(m.to_bits() & 0x7ff0_0000_0000_0000);
-        self.moved(d, scale)
-    }
-
-    /// The move of [`Self::rereferenced`] with `d` taken in units of
-    /// `scale`, a power of two: each term of degree `j` in `d` is formed
-    /// from `d / scale` and multiplied by `scale` `j` times.
-    fn moved(&self, d: Vec3, scale: f64) -> Self {
-        let (dx, dy, dz) = (d.x() / scale, d.y() / scale, d.z() / scale);
-        let up = |mut term: f64, degree: u32| {
-            for _ in 0..degree {
-                term *= scale;
-            }
-            term
-        };
-        let [axx, ayy, azz, bxy, bxz, byz, cyx, czx, czy] = self.extra;
-        let half = 0.5;
-        Self {
-            moments: self.moments,
-            area: self.area,
-            vol: self.vol - up((dx * self.nx + dy * self.ny + dz * self.nz) / 3.0, 1),
-            mx: self.mx - up(dx * axx, 1) + up(half * dx * dx * self.nx, 2),
-            my: self.my - up(dy * ayy, 1) + up(half * dy * dy * self.ny, 2),
-            mz: self.mz - up(dz * azz, 1) + up(half * dz * dz * self.nz, 2),
-            qxx: self.qxx - up(2.0 * dx * self.mx, 1) + up(dx * dx * axx, 2)
-                - up(dx * dx * dx * self.nx / 3.0, 3),
-            qyy: self.qyy - up(2.0 * dy * self.my, 1) + up(dy * dy * ayy, 2)
-                - up(dy * dy * dy * self.ny / 3.0, 3),
-            qzz: self.qzz - up(2.0 * dz * self.mz, 1) + up(dz * dz * azz, 2)
-                - up(dz * dz * dz * self.nz / 3.0, 3),
-            qxy: self.qxy - up(dy * self.mx, 1) - up(dx * bxy, 1)
-                + up(dx * dy * axx, 2)
-                + up(half * dx * dx * cyx, 2)
-                - up(half * dx * dx * dy * self.nx, 3),
-            qxz: self.qxz - up(dz * self.mx, 1) - up(dx * bxz, 1)
-                + up(dx * dz * axx, 2)
-                + up(half * dx * dx * czx, 2)
-                - up(half * dx * dx * dz * self.nx, 3),
-            qyz: self.qyz - up(dz * self.my, 1) - up(dy * byz, 1)
-                + up(dy * dz * ayy, 2)
-                + up(half * dy * dy * czy, 2)
-                - up(half * dy * dy * dz * self.ny, 3),
-            cx: self.cx - up(dx * self.area, 1),
-            cy: self.cy - up(dy * self.area, 1),
-            cz: self.cz - up(dz * self.area, 1),
-            nx: self.nx,
-            ny: self.ny,
-            nz: self.nz,
-            ..Self::default()
-        }
+        self.fields().iter().all(|x| x.is_finite())
     }
 
     /// Record a sample's offset `p − R` in the row's magnitude bound.

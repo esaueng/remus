@@ -5148,7 +5148,7 @@ macro_rules! accumulate_normal {
         }
         let p = $point - $reference;
         if $acc.bounds {
-            $acc.record_bounds(p, $n, $n_len, $w);
+            $acc.record_bounds($point, p, $n, $n_len, $w);
         }
 
         // Volume: (1/3) P dot N (unnormalized N includes Jacobian)
@@ -5178,10 +5178,6 @@ macro_rules! accumulate_normal {
         $acc.cx += $w * p.x() * $n_len;
         $acc.cy += $w * p.y() * $n_len;
         $acc.cz += $w * p.z() * $n_len;
-
-        // The error-controlled rule reads about a point of the face and
-        // moves the reading to the caller's reference
-        // (`Accumulator::rereferenced`), which needs these sums too.
     };
 }
 
@@ -5221,13 +5217,21 @@ struct Accumulator {
     bound_p2: f64,
     /// `Σ |w| |n|`.
     bound_n: f64,
-    /// On the error-controlled rule's full readings, the sums that move a
-    /// reading to another reference (`Accumulator::rereferenced`), with
-    /// `p = P − R` and `n` the unnormalised normal: `Σ w pₓ nₓ`,
-    /// `Σ w p_y n_y`, `Σ w p_z n_z`, `Σ w pₓ p_y nₓ`, `Σ w pₓ p_z nₓ`,
-    /// `Σ w p_y p_z n_y`, `Σ w p_y nₓ`, `Σ w p_z nₓ`, `Σ w p_z n_y`. Zero on
-    /// every other path.
-    extra: [f64; 9],
+    /// The caller's reference on the error-controlled rule's readings that
+    /// are not area-only, which refine about a point of the face (`R₀`, the
+    /// reference the sums above are taken about). `None` on every other
+    /// path.
+    out_reference: Option<Point3>,
+    /// The reading the caller asked for, about [`Self::out_reference`]:
+    /// `vol`, `mx`, `my`, `mz`, `qxx`, `qyy`, `qzz`, `qxy`, `qxz`, `qyz`,
+    /// `cx`, `cy`, `cz`, each sample added by the fixed rule's own
+    /// expressions (area and vector area do not depend on the reference).
+    /// Only the sums above decide the refinement.
+    out: [f64; 13],
+    /// The weight of the row a sample of [`Self::out`] lies on (its
+    /// Kronrod weight times the cell's half width), folded into the sample
+    /// as the fixed rule folds its `u` weight.
+    out_weight: f64,
 }
 
 impl Accumulator {
@@ -5258,7 +5262,7 @@ impl Accumulator {
         self.nx += other.nx;
         self.ny += other.ny;
         self.nz += other.nz;
-        for (sum, term) in self.extra.iter_mut().zip(other.extra) {
+        for (sum, term) in self.out.iter_mut().zip(other.out) {
             *sum += term;
         }
     }
@@ -5296,9 +5300,12 @@ impl Accumulator {
     /// Record a signed-volume sample in the error-controlled rule's bounds,
     /// its normal's length taken without overflow.
     #[inline(never)]
-    fn record_volume_bounds(&mut self, p: Vec3, n: Vec3, w: f64) {
+    fn record_volume_bounds(&mut self, point: Point3, p: Vec3, n: Vec3, w: f64) {
         self.track_offset(p);
         self.bound_n += w.abs() * error_control::scaled_length(n);
+        if let Some(reference) = self.out_reference {
+            self.out[0] += w * self.out_weight * (point - reference).dot(n) / 3.0;
+        }
     }
 
     /// Record an area-only sample in the error-controlled rule's bounds.
@@ -5307,25 +5314,35 @@ impl Accumulator {
         self.bound_n += w.abs() * n_len;
     }
 
-    /// Record a sample in the error-controlled rule's bounds and, on a full
-    /// reading, in the sums [`Self::extra`] holds.
+    /// Record a sample at `point` (`p` from the refinement's reference) in
+    /// the error-controlled rule's bounds and, where it reads for a caller's
+    /// reference, in [`Self::out`].
     #[inline(never)]
-    fn record_bounds(&mut self, p: Vec3, n: Vec3, n_len: f64, w: f64) {
+    fn record_bounds(&mut self, point: Point3, p: Vec3, n: Vec3, n_len: f64, w: f64) {
         self.bound_n += w.abs() * n_len;
         self.track_offset(p);
-        if self.moments != MomentRequest::Full {
+        let Some(reference) = self.out_reference else {
             return;
-        }
-        let wn = n * w;
-        self.extra[0] += p.x() * wn.x();
-        self.extra[1] += p.y() * wn.y();
-        self.extra[2] += p.z() * wn.z();
-        self.extra[3] += p.x() * p.y() * wn.x();
-        self.extra[4] += p.x() * p.z() * wn.x();
-        self.extra[5] += p.y() * p.z() * wn.y();
-        self.extra[6] += p.y() * wn.x();
-        self.extra[7] += p.z() * wn.x();
-        self.extra[8] += p.z() * wn.y();
+        };
+        // The fixed rule's expressions (`accumulate_normal`), every one of
+        // them whatever the request, so a volume-only reading takes a full
+        // reading's volume bit for bit.
+        let p = point - reference;
+        let w = w * self.out_weight;
+        let out = &mut self.out;
+        out[0] += w * p.dot(n) / 3.0;
+        out[1] += w * 0.5 * p.x() * p.x() * n.x();
+        out[2] += w * 0.5 * p.y() * p.y() * n.y();
+        out[3] += w * 0.5 * p.z() * p.z() * n.z();
+        out[4] += w * p.x().powi(3) * n.x() / 3.0;
+        out[5] += w * p.y().powi(3) * n.y() / 3.0;
+        out[6] += w * p.z().powi(3) * n.z() / 3.0;
+        out[7] += w * 0.5 * p.x().powi(2) * p.y() * n.x();
+        out[8] += w * 0.5 * p.x().powi(2) * p.z() * n.x();
+        out[9] += w * 0.5 * p.y().powi(2) * p.z() * n.y();
+        out[10] += w * p.x() * n_len;
+        out[11] += w * p.y() * n_len;
+        out[12] += w * p.z() * n_len;
     }
 
     /// [`Self::add`] for an abscissa whose position and partials are already
@@ -5353,7 +5370,7 @@ impl Accumulator {
             // does not consume a Jacobian length, vector area or moments.
             self.vol += w * (p - reference).dot(n) / 3.0;
             if self.bounds {
-                self.record_volume_bounds(p - reference, n, w);
+                self.record_volume_bounds(p, p - reference, n, w);
             }
             return;
         }
@@ -6600,18 +6617,21 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
     let Some(row_bound) = row_bound else {
         return Some(error_control::Outcome::default());
     };
-    // Refine about a point of the face, not the caller's reference, and move
-    // the reading there after: which cells split and whether the attempt
-    // falls back then depend on neither the reference nor the request. The
-    // face cache re-references a volume term on that premise, and a
-    // volume-only reading must refine as a full one does.
+    // Refine about a point of the face, not the caller's reference, while
+    // every sample also adds the caller's reading about its own reference
+    // (`Accumulator::out`): which cells split and whether the attempt falls
+    // back then depend on neither the reference nor the request. The face
+    // cache re-references a volume term on that premise, and a volume-only
+    // reading must refine as a full one does.
     let reference = if AREA_ONLY {
         rule.reference
     } else {
         // A point of the face: the first vertex of its trim, which lies on
         // its boundary. The middle of the parameter box may lie on a part
         // of the carrier the trim cuts away, as far from the face as that
-        // part reaches, and the move would cancel that distance away.
+        // part reaches, and the bounds would be set by that distance. A
+        // vertex a period away on a periodic axis is the same point, read
+        // in the parameter box.
         let (u, v) = trim
             .outer
             .into_iter()
@@ -6626,8 +6646,14 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
                     )
                 },
                 |p| {
+                    let u = if trim.u_periodic && p.x().is_finite() {
+                        let (d, tau) = (p.x() - u_range.0, std::f64::consts::TAU);
+                        u_range.0 + tau.fma(-(d / tau).floor(), d)
+                    } else {
+                        p.x()
+                    };
                     (
-                        p.x().max(u_range.0).min(u_range.1),
+                        u.max(u_range.0).min(u_range.1),
                         p.y().max(v_range.0).min(v_range.1),
                     )
                 },
@@ -6768,6 +6794,7 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
     };
     let template = Accumulator {
         moments,
+        out_reference: (!AREA_ONLY).then_some(rule.reference),
         ..Accumulator::default()
     };
     let mut outcome = error_control::integrate(
@@ -6783,25 +6810,46 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
         count,
         row,
     );
-    if !AREA_ONLY && let Some(reading) = outcome.reading.take() {
+    if !AREA_ONLY && let Some(reading) = outcome.reading.as_mut() {
         // The reading about `R₀` is finite (the rule returns none
-        // otherwise), so whether the face falls back is settled there; the
-        // move only rounds, and overflows only where a moved sum does not
-        // fit in `f64`.
-        let full = reading.rereferenced(rule.reference - reference);
-        outcome.reading = Some(if rule.moments == MomentRequest::Full {
-            full
+        // otherwise), so whether the face falls back is settled there. The
+        // caller's sums overflow only where the fixed rule's do, sample by
+        // sample.
+        let [vol, mx, my, mz, qxx, qyy, qzz, qxy, qxz, qyz, cx, cy, cz] = reading.out;
+        let (area, nx, ny, nz) = (reading.area, reading.nx, reading.ny, reading.nz);
+        *reading = if rule.moments == MomentRequest::Full {
+            Accumulator {
+                moments: rule.moments,
+                area,
+                vol,
+                mx,
+                my,
+                mz,
+                qxx,
+                qyy,
+                qzz,
+                qxy,
+                qxz,
+                qyz,
+                cx,
+                cy,
+                cz,
+                nx,
+                ny,
+                nz,
+                ..Accumulator::default()
+            }
         } else {
             Accumulator {
                 moments: rule.moments,
-                area: full.area,
-                vol: full.vol,
-                nx: full.nx,
-                ny: full.ny,
-                nz: full.nz,
+                area,
+                vol,
+                nx,
+                ny,
+                nz,
                 ..Accumulator::default()
             }
-        });
+        };
     }
     Some(outcome)
 }
@@ -7028,6 +7076,9 @@ fn add_ruled_generator(
         acc.track_offset(p0 - reference);
         acc.track_offset(p1 - reference);
         acc.bound_n += weight.abs() * length;
+        if let Some(out_reference) = acc.out_reference {
+            acc.out[0] += weight * acc.out_weight * (p0 - out_reference).dot(n) / 3.0;
+        }
     }
     acc.vol += weight * (p0 - reference).dot(n) / 3.0;
     acc.nx += weight * n.x();

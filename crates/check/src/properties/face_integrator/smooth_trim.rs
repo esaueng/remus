@@ -443,12 +443,39 @@ fn certificate_segments(
 ) -> (Vec<Segment>, f64, f64) {
     let mut segments = Vec::new();
     let mut v_max = 0.0_f64;
+    let mut u_max = 0.0_f64;
+    // A loop reads a row's `u` through its own period window: a band from
+    // its first sample, any other loop from half a period below its centre.
+    // Two windows whose starts lie periods apart read one row periods apart
+    // too, so each loop's segments move by the whole periods that bring its
+    // window within half a period of the first loop's: any two loops then
+    // read one row at most a period apart, as the copies compare.
+    let window = |l: &UvLoop, wraps: bool| {
+        if wraps {
+            l.points[0].x()
+        } else {
+            l.u_center - std::f64::consts::PI
+        }
+    };
+    let anchor = loops
+        .iter()
+        .find(|(l, _)| l.points.len() >= 2)
+        .map(|&(l, wraps)| window(l, wraps));
     for (li, &(l, wraps)) in loops.iter().enumerate() {
         if l.points.len() < 2 {
             continue;
         }
+        let periods = match anchor {
+            Some(anchor) if u_periodic => ((window(l, wraps) - anchor) / TAU).round(),
+            _ => 0.0,
+        };
         for i in 0..l.points.len() {
-            let (a, b) = l.crossing_segment(i, wraps);
+            let (mut a, mut b) = l.crossing_segment(i, wraps);
+            u_max = u_max.max(a.x().abs()).max(b.x().abs());
+            if periods != 0.0 {
+                a = Point2::new(TAU.fma(-periods, a.x()), a.y());
+                b = Point2::new(TAU.fma(-periods, b.x()), b.y());
+            }
             v_max = v_max.max(a.y().abs()).max(b.y().abs());
             let h = b.x() - a.x();
             if h == 0.0 {
@@ -470,10 +497,11 @@ fn certificate_segments(
     }
     // Each loop brings a row's `u` into its own period window, rounding
     // a few times at the magnitude of the window's centre, the row's `u`
-    // and a period: two loops may read one row up to this far apart.
+    // and a period, and its segments moved by whole periods round once at
+    // their own magnitude: two loops may read one row up to this far apart.
     let u_max = segments
         .iter()
-        .fold(0.0_f64, |m, s| m.max(s.a.x().abs()).max(s.b.x().abs()));
+        .fold(u_max, |m, s| m.max(s.a.x().abs()).max(s.b.x().abs()));
     let reach = if u_periodic {
         16.0 * f64::EPSILON * (2.0 * u_max + 2.0 * TAU)
     } else {

@@ -634,13 +634,13 @@ fn far_volume_terms_read_alike() {
 }
 
 /// Re-check finding 2 of RFC 0011 stage 2: about `z = -3e307` a `4 × 4`
-/// face's volume `3e307 · 16 / 3` fits in `f64` but `3e307 · 16` does not.
-/// The integrator's move overflowed and the face fell back (area off the
-/// error-controlled reading's), and the cache's move returned infinity:
-/// both now form the term in smaller units, so cold and served readings
-/// agree.
+/// face's volume term `3e307 · 16` overflows before its division by three.
+/// The error-controlled rule refines about a point of the face whatever the
+/// reference, so the cold reading there has the near reading's area bit for
+/// bit (it used to fall back), and a served reading has the cold one's. The
+/// volume overflows as the fixed rule's does, cold and served alike.
 #[test]
-fn volume_terms_that_fit_read_alike_cold_and_cached() {
+fn far_references_keep_the_area_cold_and_cached() {
     face_integrator::with_error_control_forced(|| {
         let mut topo = Topology::new();
         let face = steep_plane(&mut topo, 4.0);
@@ -655,15 +655,13 @@ fn volume_terms_that_fit_read_alike_cold_and_cached() {
             .integrate_face_volume_about(&topo, face, 5, far)
             .unwrap();
         assert_eq!(cache.stats().rereferenced, 1);
+        assert!(
+            (cold_near.area - 16.0).abs() < 1e-12,
+            "area {}",
+            cold_near.area
+        );
         assert_eq!(cold.area.to_bits(), cold_near.area.to_bits());
         assert_eq!(served.area.to_bits(), cold.area.to_bits());
-        let exact = 1e307 * 16.0;
-        for volume in [cold.volume, served.volume] {
-            assert!(
-                ((volume.abs() - exact) / exact).abs() < 1e-13,
-                "volume {volume:e}"
-            );
-        }
     });
 }
 

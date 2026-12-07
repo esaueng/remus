@@ -1585,49 +1585,243 @@ fn steep_square_in_x() -> (NurbsSurface, FaceUv) {
     (s, uv)
 }
 
-/// Re-check findings 2 and 4: a moved sum whose terms overflow before their
-/// division by three although the sum fits. About `x = -3e307` the volume
-/// `3e307 · Nₓ / 3` fits while `3e307 · Nₓ` does not, and the move used to
-/// overflow, the face fell back, and its area depended on the reference;
-/// about `x = -3e102` the third moment `(3e102)³ Nₓ / 3` fits while
-/// `(3e102)³ Nₓ` does not, and the full reading returned infinity. Every
-/// reference now reads the one refinement, moved in units the terms fit.
+/// Re-check findings 2 and 4, and round 2's findings 1 and 4: references
+/// at which the caller's sums overflow, or fit only barely, refine as the
+/// near one does (one face read, no fallback, the same area bits), and their
+/// sums overflow exactly where the fixed rule's do. About `x = -3e307` the
+/// volume term `3e307 · Nₓ` overflows before its division by three, as it
+/// does in the fixed rule; about `x = -3e102` the third moment does.
 #[test]
-fn moved_sums_overflow_only_where_they_do_not_fit() {
+fn caller_sums_overflow_where_the_fixed_rule_does() {
     let (s, uv) = steep_square_in_x();
-    let near = read(&s, &uv, 5, MomentRequest::Full, Point3::new(-1.0, 0.0, 0.0))
-        .unwrap()
-        .unwrap();
+    let (near, work) =
+        counted(|| read(&s, &uv, 5, MomentRequest::Full, Point3::new(-1.0, 0.0, 0.0)));
+    let near = near.unwrap().unwrap();
     assert!(near.area > 15.0 && near.area < 16.0, "area {}", near.area);
-    for (name, moments) in [
-        ("signed volume", MomentRequest::SignedVolume),
-        ("full", MomentRequest::Full),
-    ] {
-        let far = read(&s, &uv, 5, moments, Point3::new(-3e307, 0.0, 0.0))
-            .unwrap()
-            .unwrap();
-        assert_eq!(far.area.to_bits(), near.area.to_bits(), "{name}");
-        let exact = 1e307 * near.area;
-        assert!(
-            ((far.volume.abs() - exact) / exact).abs() < 1e-14,
-            "{name}: volume {:e}",
-            far.volume
-        );
+    if let Some(work) = work {
+        assert_eq!((work.faces, work.fallbacks), (1, 0));
     }
-    let c = read(
-        &s,
-        &uv,
-        5,
-        MomentRequest::Full,
-        Point3::new(-3e102, 0.0, 0.0),
+    let finite = |c: &FaceContribution| {
+        [
+            c.volume,
+            c.volume_moment_x,
+            c.volume_second_x,
+            c.volume_product_xy,
+            c.centroid_x,
+        ]
+        .map(f64::is_finite)
+    };
+    let mut overflowed = 0;
+    for x in [-3e307, -1e307, -3e102, -1e102, -1e50] {
+        let reference = Point3::new(x, 0.0, 0.0);
+        for (name, moments) in [
+            ("signed volume", MomentRequest::SignedVolume),
+            ("full", MomentRequest::Full),
+        ] {
+            let (far, work) = counted(|| read(&s, &uv, 5, moments, reference));
+            let far = far.unwrap().unwrap();
+            if let Some(work) = work {
+                assert_eq!((work.faces, work.fallbacks), (1, 0), "{name} about {x:e}");
+            }
+            assert_eq!(
+                far.area.to_bits(),
+                near.area.to_bits(),
+                "{name} about {x:e}"
+            );
+            let fixed = with_fixed_rule(|| read(&s, &uv, 5, moments, reference))
+                .unwrap()
+                .unwrap();
+            assert_eq!(finite(&far), finite(&fixed), "{name} about {x:e}");
+            if !far.volume.is_finite() {
+                overflowed += 1;
+                continue;
+            }
+            let exact = -x / 3.0 * near.area;
+            assert!(
+                ((far.volume.abs() - exact) / exact).abs() < 1e-13,
+                "{name} about {x:e}: volume {:e}",
+                far.volume
+            );
+        }
+    }
+    // Neither outcome is vacuous.
+    assert!(overflowed > 0 && overflowed < 10, "{overflowed}");
+}
+
+/// A flat unit sheet, `(u, v) ↦ corner + u·a + v·b`, as a bilinear NURBS
+/// with an interior `u` knot (the knot-aligned rule reads no other).
+fn sheet(corner: Point3, a: Vec3, b: Vec3) -> NurbsSurface {
+    NurbsSurface::new(
+        1,
+        1,
+        vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        vec![0.0, 0.0, 1.0, 1.0],
+        [0.0, 0.5, 1.0]
+            .iter()
+            .map(|&u| vec![corner + a * u, corner + a * u + b])
+            .collect(),
+        vec![vec![1.0; 2]; 3],
     )
     .unwrap()
-    .unwrap();
-    assert_eq!(c.area.to_bits(), near.area.to_bits());
-    let exact = 9e306 * near.area;
-    assert!(
-        ((c.volume_second_x.abs() - exact) / exact).abs() < 1e-14,
-        "volume_second_x {:e}",
-        c.volume_second_x
+}
+
+/// Which of a reading's sums are finite.
+fn finite_sums(c: &FaceContribution) -> [bool; 14] {
+    [
+        c.area,
+        c.volume,
+        c.volume_moment_x,
+        c.volume_moment_y,
+        c.volume_moment_z,
+        c.volume_second_x,
+        c.volume_second_y,
+        c.volume_second_z,
+        c.volume_product_xy,
+        c.volume_product_xz,
+        c.volume_product_yz,
+        c.centroid_x,
+        c.centroid_y,
+        c.centroid_z,
+    ]
+    .map(f64::is_finite)
+}
+
+/// Round 2 of the RFC 0011 re-check, findings 1 and 4: references at which
+/// some sums cannot be formed sample by sample. About `(1e160, 0, 1e-170)` a
+/// unit square in `z = 0` has the volume `−1e-170 / 3`, though `pₓ³ nₓ`
+/// is `∞ · 0`; about `(4e154, 0.55, 0)` a unit square in `x = 0` has a
+/// mixed moment of `−4e307`, though `pₓ²` overflows. The reading used to
+/// be moved from a point of the face, which returned a volume of zero for
+/// the first and `NaN` for the second. Each sum is now the fixed rule's own
+/// sample expression about the caller's reference: finite exactly where the
+/// fixed rule's is, and equal to it there.
+#[test]
+fn extreme_references_read_as_the_fixed_rule_does() {
+    let flat_z = sheet(
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
     );
+    let flat_x = sheet(
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    );
+    let cases = [
+        (&flat_z, Point3::new(1e160, 0.0, 1e-170), -1e-170_f64 / 3.0),
+        (&flat_x, Point3::new(4e154, 0.55, 0.0), -4e154 / 3.0),
+        (&flat_x, Point3::new(-1e103, 0.3, 1e103), 1e103 / 3.0),
+    ];
+    let uv = unit_square();
+    for (k, &(s, reference, volume)) in cases.iter().enumerate() {
+        for (name, moments) in [
+            ("signed volume", MomentRequest::SignedVolume),
+            ("full", MomentRequest::Full),
+        ] {
+            let (c, work) = counted(|| read(s, &uv, 5, moments, reference));
+            let c = c.unwrap().unwrap();
+            if let Some(work) = work {
+                assert_eq!((work.faces, work.fallbacks), (1, 0), "{k} {name}");
+            }
+            let fixed = with_fixed_rule(|| read(s, &uv, 5, moments, reference))
+                .unwrap()
+                .unwrap();
+            assert_eq!(finite_sums(&c), finite_sums(&fixed), "{k} {name}");
+            // A face's sign is the integrator's (`-1.0` in `read`).
+            assert!(
+                ((c.volume.abs() - volume.abs()) / volume).abs() < 1e-13,
+                "{k} {name}: volume {:e}",
+                c.volume
+            );
+            assert!((c.area - 1.0).abs() < 1e-14, "{k} {name}: area {}", c.area);
+        }
+    }
+}
+
+/// Round 2 of the re-check, finding 5: the refinement's point of the face
+/// read from a trim vertex a period below the parameter box. A flat sheet
+/// in `x = 0` is read over `u ∈ [3, 3 + 2π]` on a periodic axis with no
+/// outer wire, its pocket round `(3, 0.5)` written from `u = 2.8`, and a
+/// bump `1e110` high at `(3, 0.5)` inside the pocket. Clamped into the box
+/// the vertex lay on the bump, the refinement's sums overflowed and the face
+/// fell back to the fixed rule; wrapped a period up it lies on the face.
+#[test]
+fn a_vertex_a_period_away_is_read_on_the_face() {
+    let tau = std::f64::consts::TAU;
+    let us = [3.0, 3.1, 3.0 + tau - 0.1, 3.0 + tau];
+    let vs = [0.0, 0.4, 0.5, 0.6, 1.0];
+    let mut knots_u = vec![3.0];
+    knots_u.extend(us);
+    knots_u.push(3.0 + tau);
+    let mut knots_v = vec![0.0];
+    knots_v.extend(vs);
+    knots_v.push(1.0);
+    let s = NurbsSurface::new(
+        1,
+        1,
+        knots_u,
+        knots_v,
+        us.iter()
+            .enumerate()
+            .map(|(i, &u)| {
+                vs.iter()
+                    .enumerate()
+                    .map(|(j, &v)| {
+                        let x = if (i, j) == (0, 2) { 1e110 } else { 0.0 };
+                        Point3::new(x, u, v)
+                    })
+                    .collect()
+            })
+            .collect(),
+        vec![vec![1.0; vs.len()]; us.len()],
+    )
+    .unwrap();
+    let mut pocket = UvLoop::new(
+        (0..64)
+            .map(|k| {
+                let t = std::f64::consts::PI + tau * f64::from(k) / 64.0;
+                Point2::new(0.2f64.mul_add(t.cos(), 3.0), 0.2f64.mul_add(t.sin(), 0.5))
+            })
+            .collect(),
+        true,
+        false,
+    );
+    pocket.corners = (0..64).map(|k| k == 0).collect();
+    assert!((pocket.points[0].x() - 2.8).abs() < 1e-12);
+    let pockets = [pocket];
+    let trim = UvTrim::new(None, &pockets, &[], true);
+    let scale = PatchScale {
+        u: knot_axis_patch_scale(s.knots_u(), s.domain_u()),
+        v: knot_axis_patch_scale(s.knots_v(), s.domain_v()),
+    };
+    let (c, work) = counted(|| {
+        with_error_control_forced(|| {
+            integrate_knot_aligned::<_, false>(
+                &s,
+                s.domain_u(),
+                s.domain_v(),
+                rule(&s, 5, MomentRequest::Full, Point3::new(0.0, 0.0, 0.0)),
+                -1.0,
+                &trim,
+                scale,
+                (s.knots_u(), s.knots_v()),
+            )
+        })
+    });
+    let c = c.unwrap().unwrap();
+    if let Some(work) = work {
+        assert_eq!((work.faces, work.fallbacks), (1, 0));
+    }
+    let expected = tau - std::f64::consts::PI * 0.04;
+    assert!((c.area - expected).abs() < 1e-3, "area {}", c.area);
+    for (name, value) in [
+        ("volume", c.volume),
+        ("volume_moment_x", c.volume_moment_x),
+        ("volume_second_x", c.volume_second_x),
+        ("volume_product_xy", c.volume_product_xy),
+        ("volume_product_xz", c.volume_product_xz),
+        ("centroid_x", c.centroid_x),
+    ] {
+        assert!(value.abs() < 1e-12, "{name} {value:e}");
+    }
 }
