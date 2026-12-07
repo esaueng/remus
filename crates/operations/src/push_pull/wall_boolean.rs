@@ -1796,10 +1796,16 @@ mod tests {
         let body = join(&mut topo, block, boss);
         crate::heal::unify_faces_checked(&mut topo, body).unwrap();
         transform_solid(&mut topo, body, &place).unwrap();
+        // The boss's wall: the widest cylinder (a pad may add a smaller one).
         let wall = solid_faces(&topo, body)
             .unwrap()
             .into_iter()
-            .find(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cylinder(_)))
+            .find(|&face| {
+                matches!(
+                    topo.face(face).unwrap().surface(),
+                    FaceSurface::Cylinder(c) if c.radius() > 18.0
+                )
+            })
             .unwrap();
         let FaceSurface::Cylinder(cylinder) = topo.face(wall).unwrap().surface().clone() else {
             unreachable!()
@@ -1807,19 +1813,20 @@ mod tests {
         (topo, body, wall, cylinder)
     }
 
-    /// 1e8 from the origin the level band is 1e-4 wide. The seed-441 part
-    /// on a flange under it reaching 5e-5 past the block's far side
-    /// (`y = 106`), the side the grown wall adds: that sliver is material
-    /// the detour's strip would take below the wall. The guard reads its
-    /// regions to the rounding, not the level band, and declines.
+    /// 1e6 from the origin, inside the placement envelope, the level band is
+    /// 1.1e-6 wide. The seed-441 part on a flange under it reaching 5e-7
+    /// past the block's far side (`y = 106`), the side the grown wall adds:
+    /// that sliver is material the detour's strip would take below the wall.
+    /// The guard reads its regions to the rounding, not the level band, and
+    /// declines.
     #[test]
     fn the_witness_detour_reads_a_sliver_beyond_an_added_side_far_out() {
-        let (topo, body, wall, cylinder) = seed_441_far_out(1e8, |topo, block, boss| {
-            let flange = make_box(topo, 120.0, 86.000_05, 5.0).unwrap();
+        let (topo, body, wall, cylinder) = seed_441_far_out(1e6, |topo, block, boss| {
+            let flange = make_box(topo, 120.0, 86.000_000_5, 5.0).unwrap();
             transform_solid(topo, flange, &Mat4::translation(-20.0, 20.0, -5.0)).unwrap();
             crate::compound_ops::fuse_solids(topo, &[block, boss, flange]).unwrap()
         });
-        let far_side = seed_441_far_side(Mat4::translation(1e8, 0.0, 0.0));
+        let far_side = seed_441_far_side(Mat4::translation(1e6, 0.0, 0.0));
         let declined = super::super::wall_witness::detour_guard(
             &topo,
             body,
@@ -1835,20 +1842,20 @@ mod tests {
         );
     }
 
-    /// 1e8 from the origin, a pocket 5e-5 deep in the block top within the
-    /// growth ring lies within the 1e-4 level band of the top; the growth
+    /// 1e6 from the origin, a pocket 5e-7 deep in the block top within the
+    /// growth ring lies within the 1.1e-6 level band of the top; the growth
     /// would fill it and the strip keep the fill. The guard reads it and
     /// declines.
     #[test]
     fn the_witness_detour_reads_a_shallow_pocket_far_out() {
-        let (topo, body, wall, cylinder) = seed_441_far_out(1e8, |topo, block, boss| {
+        let (topo, body, wall, cylinder) = seed_441_far_out(1e6, |topo, block, boss| {
             let fused = crate::compound_ops::fuse_solids(topo, &[block, boss]).unwrap();
             crate::heal::unify_faces_checked(topo, fused).unwrap();
-            let pocket = make_box(topo, 0.1, 0.1, 0.000_05).unwrap();
-            transform_solid(topo, pocket, &Mat4::translation(20.2, 68.35, 28.499_95)).unwrap();
+            let pocket = make_box(topo, 0.1, 0.1, 0.000_000_5).unwrap();
+            transform_solid(topo, pocket, &Mat4::translation(20.2, 68.35, 28.499_999_5)).unwrap();
             boolean(topo, BooleanOp::Cut, fused, pocket).unwrap()
         });
-        let far_side = seed_441_far_side(Mat4::translation(1e8, 0.0, 0.0));
+        let far_side = seed_441_far_side(Mat4::translation(1e6, 0.0, 0.0));
         let declined = super::super::wall_witness::detour_guard(
             &topo,
             body,
@@ -1865,17 +1872,19 @@ mod tests {
     }
 
     /// The seed-441 part, read with the side its grown wall adds, at the
-    /// origin and up to 1e10 out, and turned off the coordinate axes (its
+    /// origin and up to 1e6 out, and turned off the coordinate axes (its
     /// rulings leaning across them): the guard reads it the same, with no
-    /// region a source face meets, wherever it lies.
+    /// region a source face meets, wherever it lies within the placement
+    /// envelope. 1e8 and 1e10 out, where a feature the band hides could be
+    /// real material, it declines.
     #[test]
     fn the_witness_detour_guard_reads_seed_441_wherever_it_lies() {
         let turned = Mat4::rotation_z(0.4) * Mat4::rotation_x(0.3);
-        let placements = [0.0, 1e3, 1e6, 1e8, 1e10]
+        let placements = [0.0, 1e3, 1e6]
             .map(|out| Mat4::translation(out, 0.0, 0.0))
             .into_iter()
             .chain([turned, Mat4::translation(1e3, -2e2, 3e2) * turned]);
-        for place in placements {
+        let guard = |place: Mat4| {
             let (topo, body, wall, cylinder) = seed_441_placed(place, |topo, block, boss| {
                 crate::compound_ops::fuse_solids(topo, &[block, boss]).unwrap()
             });
@@ -1887,7 +1896,82 @@ mod tests {
                 11.25,
                 &[seed_441_far_side(place)],
             )
-            .unwrap_or_else(|declined| panic!("{place:?}: {declined:?}"));
+        };
+        for place in placements {
+            guard(place).unwrap_or_else(|declined| panic!("{place:?}: {declined:?}"));
         }
+        for out in [1e8, 1e10] {
+            let declined = guard(Mat4::translation(out, 0.0, 0.0)).expect_err("past the envelope");
+            assert!(
+                declined.0.contains("too far from the origin"),
+                "{declined:?}"
+            );
+        }
+    }
+
+    /// A planar face is read at its stored plane, not at a vertex: with the
+    /// seed-441 block top's first vertex lifted 9e-8 (within the linear
+    /// tolerance), the top is still read at `z = 28.5`, the level of the
+    /// region the growth keeps.
+    #[test]
+    fn the_witness_detour_reads_a_planar_face_at_its_plane() {
+        let (mut topo, body, wall, cylinder) = seed_441_far_out(0.0, |topo, block, boss| {
+            crate::compound_ops::fuse_solids(topo, &[block, boss]).unwrap()
+        });
+        let top = solid_faces(&topo, body)
+            .unwrap()
+            .into_iter()
+            .find(|&face| {
+                matches!(
+                    topo.face(face).unwrap().surface(),
+                    FaceSurface::Plane { normal, d }
+                        if normal.z().abs() > 0.5 && (d.abs() - 28.5).abs() < 1e-9
+                )
+            })
+            .unwrap();
+        let first = topo
+            .wire(topo.face(top).unwrap().outer_wire())
+            .unwrap()
+            .edges()[0]
+            .edge();
+        let vertex = topo.edge(first).unwrap().start();
+        let point = topo.vertex(vertex).unwrap().point();
+        topo.vertex_mut(vertex)
+            .unwrap()
+            .set_point(remus_math::vec::Point3::new(
+                point.x(),
+                point.y(),
+                point.z() + 9e-8,
+            ));
+        let levels =
+            super::super::wall_witness::detour_face_levels(&topo, body, wall, &cylinder, top)
+                .unwrap();
+        assert!(levels[0] <= 28.5 && levels[1] >= 28.5, "{levels:?}");
+    }
+
+    /// A half-disc pad under the seed-441 part, its arc on a circle of
+    /// radius 1 about `(20.25, 105.5)` that would reach `y = 106.5`, the arc
+    /// itself and its chord no further than `y = 105`: wholly behind the
+    /// side the grown wall adds (`y = 106`). The guard reads the arc by its
+    /// box as well as its disc, so the pad strips nothing and it passes.
+    #[test]
+    fn the_witness_detour_reads_an_arc_by_its_box() {
+        let (topo, body, wall, cylinder) = seed_441_far_out(0.0, |topo, block, boss| {
+            let pad = make_cylinder(topo, 1.0, 1.0).unwrap();
+            transform_solid(topo, pad, &Mat4::translation(20.25, 105.5, -1.0)).unwrap();
+            let half = make_box(topo, 4.0, 2.0, 3.0).unwrap();
+            transform_solid(topo, half, &Mat4::translation(18.25, 105.0, -2.0)).unwrap();
+            let pad = boolean(topo, BooleanOp::Cut, pad, half).unwrap();
+            crate::compound_ops::fuse_solids(topo, &[block, boss, pad]).unwrap()
+        });
+        super::super::wall_witness::detour_guard(
+            &topo,
+            body,
+            wall,
+            &cylinder,
+            11.25,
+            &[seed_441_far_side(Mat4::identity())],
+        )
+        .unwrap();
     }
 }

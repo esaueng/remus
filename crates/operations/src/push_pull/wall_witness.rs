@@ -195,6 +195,23 @@ pub(super) fn detour_guard(
     )
 }
 
+/// The levels [`detour_keeps_the_reading`] reads `probe`, a face of the
+/// source, at, in the frame of the wall `face`'s reading.
+#[cfg(test)]
+pub(super) fn detour_face_levels(
+    source: &Topology,
+    solid: SolidId,
+    face: FaceId,
+    cylinder: &CylindricalSurface,
+    probe: FaceId,
+) -> Result<[f64; 2], Disagreement> {
+    let plan = plan_witness(source, solid, face, cylinder, cylinder.radius())?;
+    let frame = Frame {
+        reading: &plan.reading,
+    };
+    Ok(frame.face_extent(source, probe)?.levels)
+}
+
 /// A witness one rung built, kept for the next rung of the same edit. The
 /// construction reads only the untouched source and the edit, and runs on a
 /// fresh arena, so a second build would repeat the first exactly, failure
@@ -439,10 +456,12 @@ fn detour(
 ///   one of its points must classify outside the source.
 ///
 /// Each region is read shrunk by the rounding band ([`rounding_band`]), not
-/// the level band, which far from the origin is wider than a real feature.
-/// A face is read from points and discs whose hull holds it (a planar face
-/// from its outer wire's edges and its plane, any other from its
-/// conservative box), so a face near a region declines rather than passes.
+/// the level band, which far from the origin is wider than a real feature;
+/// past the placement envelope, where the rounding passes the linear
+/// tolerance, the detour declines. A face is read from pieces whose hull
+/// holds it (a planar face from its outer wire's edges and its stored
+/// plane, any other from its conservative box), so a face near a region
+/// declines rather than passes.
 fn detour_keeps_the_reading(
     source: &Topology,
     solid: SolidId,
@@ -463,6 +482,11 @@ fn detour_keeps_the_reading(
         return Ok(());
     };
     let on = rounding_band(reading);
+    if on > 2.0 * Tolerance::new().linear {
+        // Past the placement envelope a feature the band hides could be
+        // real material; nearer, the band is within twice the tolerance.
+        return refuse("detour: the part lies too far from the origin to read to its tolerance");
+    }
     if added
         .iter()
         .any(|&[nu, nv, offset]| offset < reading.radius * nu.hypot(nv) - on)
@@ -588,16 +612,41 @@ struct Region {
 }
 
 /// What [`Region::may_meet`] reads of a face or an edge, in the wall's
-/// frame: points and discs (`[x, y, radius]` across the axis) whose hull
-/// holds it, its levels, a lower bound on its distance from the axis and,
-/// for a planar face, its plane `n_u x + n_v y + n_w w = offset` with
-/// `[n_u, n_v, n_w]` unit.
+/// frame: the pieces whose hull holds it, its levels, a lower bound on its
+/// distance from the axis and, for a planar face, its plane
+/// `n_u x + n_v y + n_w w = offset` with `[n_u, n_v, n_w]` unit.
 struct Extent {
-    corners: Vec<[f64; 3]>,
-    discs: Vec<[f64; 3]>,
+    pieces: Vec<Piece>,
     levels: [f64; 2],
     radial: f64,
     plane: Option<[f64; 4]>,
+}
+
+/// One edge (or box) of an [`Extent`] in the wall's frame, held by the hull
+/// of `points` and, for a circle about the axis, by its `disc`
+/// (`[x, y, radius]` across the axis) too: either proves it on one side of
+/// a plane. It may lie `slack` past them (its stated tolerance beyond the
+/// linear one, which the regions' band already takes).
+struct Piece {
+    points: Option<Vec<[f64; 3]>>,
+    disc: Option<[f64; 3]>,
+    levels: [f64; 2],
+    slack: f64,
+}
+
+impl Piece {
+    /// Whether the piece lies on the outer side of `plane`, past `-on`.
+    fn outside(&self, plane: [f64; 3], on: f64) -> bool {
+        let length = plane[0].hypot(plane[1]);
+        let allowance = self.slack.mul_add(length, -on);
+        self.points.as_ref().is_some_and(|points| {
+            points
+                .iter()
+                .all(|&[x, y, _]| side(plane, [x, y]) >= allowance)
+        }) || self
+            .disc
+            .is_some_and(|[x, y, radius]| radius.mul_add(-length, side(plane, [x, y])) >= allowance)
+    }
 }
 
 fn side([nu, nv, offset]: [f64; 3], [x, y]: [f64; 2]) -> f64 {
@@ -618,15 +667,7 @@ impl Region {
         let tallest = self.levels[0].abs().max(self.levels[1].abs());
         !self.planes.iter().any(|&plane| {
             let [nu, nv, _] = plane;
-            let length = nu.hypot(nv);
-            extent
-                .corners
-                .iter()
-                .all(|&[x, y, _]| side(plane, [x, y]) >= -on)
-                && extent
-                    .discs
-                    .iter()
-                    .all(|&[x, y, radius]| radius.mul_add(-length, side(plane, [x, y])) >= -on)
+            extent.pieces.iter().all(|piece| piece.outside(plane, on))
                 || extent.plane.is_some_and(|[fu, fv, fw, offset]| {
                     // The face's plane within the region lies within the
                     // band of this one, taken either way round.
@@ -748,61 +789,57 @@ impl Frame<'_> {
                 ))
             })
             .collect();
-        hull_extent(Hull {
-            points: corners,
-            discs: Vec::new(),
-        })
+        hull_extent(vec![points_piece(corners, 0.0)])
     }
 
     /// A face's extent: a planar face's from the hull of its outer wire's
     /// edges (it lies in that hull, which a box turned off the wall's frame
     /// would swell), else from its conservative box; a planar face is also
-    /// read by its plane, which narrows the levels of one across the axis.
+    /// read by its stored plane (never a vertex, which may lie off it by its
+    /// tolerance), which narrows the levels of one across the axis.
     fn face_extent(&self, topo: &Topology, face: FaceId) -> Result<Extent, Disagreement> {
         let data = topo.face(face)?;
-        let FaceSurface::Plane { normal, .. } = data.surface() else {
+        let FaceSurface::Plane { normal, d } = data.surface() else {
             let bounds = crate::measure::conservative_face_set_bounding_box(topo, &[face])?;
             return Ok(self.box_extent(bounds.min, bounds.max));
         };
-        let normal = unit(*normal)?;
-        let wire = topo.wire(data.outer_wire())?;
-        let Some(oriented) = wire.edges().first().copied() else {
-            let bounds = crate::measure::conservative_face_set_bounding_box(topo, &[face])?;
-            return Ok(self.box_extent(bounds.min, bounds.max));
-        };
-        let mut hull = Some(Hull {
-            points: Vec::new(),
-            discs: Vec::new(),
-        });
-        for edge in wire.edges() {
-            let (Some(whole), Some(piece)) = (hull.as_mut(), self.edge_hull(topo, edge.edge())?)
+        let length = normal.length();
+        let unit_normal = unit(*normal)?;
+        let mut pieces = Some(Vec::new());
+        for edge in topo.wire(data.outer_wire())?.edges() {
+            let (Some(whole), Some(piece)) = (pieces.as_mut(), self.edge_hull(topo, edge.edge())?)
             else {
-                hull = None;
+                pieces = None;
                 break;
             };
-            whole.points.extend(piece.points);
-            whole.discs.extend(piece.discs);
+            whole.push(piece);
         }
-        let mut extent = if let Some(hull) = hull {
-            hull_extent(hull)
-        } else {
-            let bounds = crate::measure::conservative_face_set_bounding_box(topo, &[face])?;
-            self.box_extent(bounds.min, bounds.max)
+        let mut extent = match pieces {
+            Some(pieces) if !pieces.is_empty() => hull_extent(pieces),
+            _ => {
+                let bounds = crate::measure::conservative_face_set_bounding_box(topo, &[face])?;
+                self.box_extent(bounds.min, bounds.max)
+            }
         };
-        let [x, y, w] = self.local(topo.vertex(topo.edge(oriented.edge())?.start())?.point());
         let [nu, nv, nw] = [
-            normal.dot(self.reading.u),
-            normal.dot(self.reading.v),
-            normal.dot(self.reading.axis),
+            unit_normal.dot(self.reading.u),
+            unit_normal.dot(self.reading.v),
+            unit_normal.dot(self.reading.axis),
         ];
-        let offset = nu.mul_add(x, nv.mul_add(y, nw * w));
+        let origin = self.reading.origin;
+        let offset = (d - normal.dot(Vec3::new(origin.x(), origin.y(), origin.z()))) / length;
         if nw.abs() > 0.5 {
             // Across the axis: within the reach its level departs from the
-            // level on the axis by at most the tilt times the reach. (Its
-            // rounding is the band the regions are shrunk by: grown by it
-            // too, a face on a region's level would meet it on a tie.)
+            // level on the axis by at most the tilt times the reach, and its
+            // edges lie off it by at most their slack. (Its rounding is the
+            // band the regions are shrunk by: grown by it too, a face on a
+            // region's level would meet it on a tie.)
             let level = offset / nw;
-            let spread = nu.hypot(nv) * self.reading.reach / nw.abs();
+            let slack = extent
+                .pieces
+                .iter()
+                .fold(0.0_f64, |a, piece| a.max(piece.slack));
+            let spread = (nu.hypot(nv) * self.reading.reach).mul_add(1.0 / nw.abs(), slack);
             extent.levels = [
                 extent.levels[0].max(level - spread),
                 extent.levels[1].min(level + spread),
@@ -820,87 +857,132 @@ impl Frame<'_> {
         edge: remus_topology::edge::EdgeId,
     ) -> Result<Extent, Disagreement> {
         match self.edge_hull(topo, edge)? {
-            Some(hull) => Ok(hull_extent(hull)),
+            Some(piece) => Ok(hull_extent(vec![piece])),
             None => refuse("detour: an edge of the old wall has no certified bound"),
         }
     }
 
-    /// A hull of the edge in the wall's frame: a segment's ends; a circle
-    /// about a line along the axis, the disc of its whole circle (its tilt
-    /// off the frame bounding its levels); any other edge, its certified
-    /// span box's corners. `None` when the edge has no certified bound.
+    /// The edge as a [`Piece`]: a segment by its ends; a circle about a
+    /// line along the axis by its whole circle's disc (its tilt off the
+    /// frame bounding its levels) and its certified span box; any other
+    /// edge by its certified span box. `None` when it has neither.
     fn edge_hull(
         &self,
         topo: &Topology,
         edge: remus_topology::edge::EdgeId,
-    ) -> Result<Option<Hull>, Disagreement> {
+    ) -> Result<Option<Piece>, Disagreement> {
         let data = topo.edge(edge)?;
-        match data.curve() {
-            EdgeCurve::Line => {
-                return Ok(Some(Hull {
-                    points: vec![
-                        self.local(topo.vertex(data.start())?.point()),
-                        self.local(topo.vertex(data.end())?.point()),
-                    ],
-                    discs: Vec::new(),
-                }));
-            }
-            EdgeCurve::Circle(circle)
-                if circle.normal().cross(self.reading.axis).length() <= 1e-9 =>
-            {
+        let (start, end) = (topo.vertex(data.start())?, topo.vertex(data.end())?);
+        let stated = data
+            .tolerance()
+            .unwrap_or(0.0)
+            .max(start.tolerance())
+            .max(end.tolerance());
+        let slack = (stated - Tolerance::new().linear).max(0.0);
+        if matches!(data.curve(), EdgeCurve::Line) {
+            let ends = vec![self.local(start.point()), self.local(end.point())];
+            return Ok(Some(points_piece(ends, slack)));
+        }
+        let bound = remus_check::distance::face_bounds::edge_span_bound(topo, edge)
+            .map_err(|error| Disagreement(format!("witness: edge bound failed: {error}")))?;
+        let boxed = bound.is_prunable().then(|| {
+            let aabb = bound.aabb();
+            self.box_extent(aabb.min, aabb.max)
+        });
+        if let EdgeCurve::Circle(circle) = data.curve() {
+            let tilt = circle.normal().cross(self.reading.axis).length();
+            if tilt <= 1e-9 {
                 // Its projection on the frame's plane lies within the disc of
                 // its radius about its centre's.
                 let [x, y, level] = self.local(circle.center());
                 let radius = circle.radius();
-                let spread = circle.normal().cross(self.reading.axis).length() * radius;
-                return Ok(Some(Hull {
-                    points: Vec::new(),
-                    discs: vec![([x, y, radius], [level - spread, level + spread])],
+                let spread = tilt.mul_add(radius, slack);
+                let levels = [level - spread, level + spread];
+                let (levels, points) = boxed.map_or((levels, None), |boxed| {
+                    (
+                        [
+                            levels[0].max(boxed.levels[0]),
+                            levels[1].min(boxed.levels[1]),
+                        ],
+                        boxed
+                            .pieces
+                            .into_iter()
+                            .next()
+                            .and_then(|piece| piece.points),
+                    )
+                });
+                return Ok(Some(Piece {
+                    points,
+                    disc: Some([x, y, radius]),
+                    levels,
+                    slack,
                 }));
             }
-            _ => {}
         }
-        let bound = remus_check::distance::face_bounds::edge_span_bound(topo, edge)
-            .map_err(|error| Disagreement(format!("witness: edge bound failed: {error}")))?;
-        if !bound.is_prunable() {
-            return Ok(None);
-        }
-        let aabb = bound.aabb();
-        Ok(Some(Hull {
-            points: self.box_extent(aabb.min, aabb.max).corners,
-            discs: Vec::new(),
-        }))
+        Ok(boxed
+            .and_then(|boxed| boxed.pieces.into_iter().next())
+            .map(|mut piece| {
+                piece.slack = slack;
+                piece.levels = [piece.levels[0] - slack, piece.levels[1] + slack];
+                piece
+            }))
     }
 }
 
-/// Points and discs (`[x, y, radius]` across the axis, with their levels)
-/// in the wall's frame whose hull holds a face or an edge.
-struct Hull {
-    points: Vec<[f64; 3]>,
-    discs: Vec<([f64; 3], [f64; 2])>,
+/// A [`Piece`] held by the hull of `points`, `slack` past them.
+fn points_piece(points: Vec<[f64; 3]>, slack: f64) -> Piece {
+    let levels = points
+        .iter()
+        .fold([f64::INFINITY, f64::NEG_INFINITY], |[a, b], c| {
+            [a.min(c[2]), b.max(c[2])]
+        });
+    Piece {
+        points: Some(points),
+        disc: None,
+        levels: [levels[0] - slack, levels[1] + slack],
+        slack,
+    }
 }
 
-/// The extent of `hull`; its distance from the axis is read from the points
-/// and the discs' boxes, whose hull holds it.
-fn hull_extent(hull: Hull) -> Extent {
-    let mut levels = [f64::INFINITY, f64::NEG_INFINITY];
-    for point in &hull.points {
-        levels = [levels[0].min(point[2]), levels[1].max(point[2])];
-    }
-    let mut boxed = hull.points.clone();
-    for &([x, y, radius], [low, high]) in &hull.discs {
-        levels = [levels[0].min(low), levels[1].max(high)];
-        for w in [low, high] {
+/// The extent of `pieces`. Its distance from the axis is read twice, from
+/// each piece's points and from its disc's box where it has one, either
+/// holding it, and the larger bound kept, less the pieces' slack.
+fn hull_extent(pieces: Vec<Piece>) -> Extent {
+    let levels = pieces
+        .iter()
+        .fold([f64::INFINITY, f64::NEG_INFINITY], |[a, b], piece| {
+            [a.min(piece.levels[0]), b.max(piece.levels[1])]
+        });
+    let slack = pieces.iter().fold(0.0_f64, |a, piece| a.max(piece.slack));
+    let disc_box = |piece: &Piece| -> Option<Vec<[f64; 3]>> {
+        let [x, y, radius] = piece.disc?;
+        let mut corners = Vec::with_capacity(8);
+        for w in piece.levels {
             for (du, dv) in [(-1.0_f64, -1.0_f64), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                boxed.push([du.mul_add(radius, x), dv.mul_add(radius, y), w]);
+                corners.push([du.mul_add(radius, x), dv.mul_add(radius, y), w]);
             }
         }
-    }
+        Some(corners)
+    };
+    let read = |prefer_disc: bool| -> f64 {
+        let mut corners = Vec::new();
+        for piece in &pieces {
+            let chosen = if prefer_disc {
+                disc_box(piece).or_else(|| piece.points.clone())
+            } else {
+                piece.points.clone().or_else(|| disc_box(piece))
+            };
+            match chosen {
+                Some(more) => corners.extend(more),
+                None => return 0.0,
+            }
+        }
+        super::wall_boolean::hull_distance_from_axis(&corners)
+    };
     Extent {
-        corners: hull.points,
-        discs: hull.discs.iter().map(|&(disc, _)| disc).collect(),
+        radial: read(false).max(read(true)) - slack,
+        pieces,
         levels,
-        radial: super::wall_boolean::hull_distance_from_axis(&boxed),
         plane: None,
     }
 }
