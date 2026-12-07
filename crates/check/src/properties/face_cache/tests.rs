@@ -543,6 +543,90 @@ fn anchor_of(topo: &Topology, face: FaceId) -> Point3 {
     key_of(topo, face, fixed(5, origin())).anchor
 }
 
+/// The plane `z = 0` over the unit square on the steep rational carrier
+/// `(100u / (1 + 99u), v, 0)`, `v` knot at ½ (review of RFC 0011 stage 2).
+fn steep_plane(topo: &mut Topology) -> FaceId {
+    let cps = (0..2)
+        .map(|i| {
+            [0.0, 0.5, 1.0]
+                .iter()
+                .map(|&y| Point3::new(f64::from(i), y, 0.0))
+                .collect()
+        })
+        .collect();
+    let surface = NurbsSurface::new(
+        1,
+        1,
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        cps,
+        vec![vec![1.0; 3], vec![100.0; 3]],
+    )
+    .unwrap();
+    let corners = [
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(1.0, 0.0, 0.0),
+        Point3::new(1.0, 1.0, 0.0),
+        Point3::new(0.0, 1.0, 0.0),
+    ];
+    let vertices: Vec<_> = corners
+        .iter()
+        .map(|&p| topo.add_vertex(Vertex::new(p, 1e-7)))
+        .collect();
+    let edges: Vec<_> = (0..4)
+        .map(|k| {
+            let edge = topo.add_edge(Edge::new(
+                vertices[k],
+                vertices[(k + 1) % 4],
+                EdgeCurve::Line,
+            ));
+            OrientedEdge::new(edge, true)
+        })
+        .collect();
+    let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+    topo.add_face(Face::new(wire, vec![], FaceSurface::Nurbs(surface)))
+}
+
+/// Review finding 1 of RFC 0011 stage 2: a volume term served about a far
+/// reference from an entry read about a near one matches reading about the
+/// far one cold. The error-controlled rule used to refine about the caller's
+/// reference, so a cold reading 1e104 away fell back and read area 0.964,
+/// and the answer depended on which reference the cache saw first. Finding
+/// 5: the signed volume and the full reading agree bit for bit.
+#[test]
+fn far_volume_terms_read_alike_cold_and_cached() {
+    let mut topo = Topology::new();
+    let face = steep_plane(&mut topo);
+    let (near, far) = (Point3::new(0.0, 0.0, -1.0), Point3::new(0.0, 0.0, -1e104));
+    let cold = cold_volume(&topo, face, far);
+    let mut cache = FaceIntegralCache::new();
+    cache
+        .integrate_face_volume_about(&topo, face, 5, near)
+        .unwrap();
+    let served = cache
+        .integrate_face_volume_about(&topo, face, 5, far)
+        .unwrap();
+    assert_eq!(cache.stats().rereferenced, 1);
+    assert!((cold.area - 1.0).abs() < 1e-13, "cold area {}", cold.area);
+    assert_eq!(served.area.to_bits(), cold.area.to_bits());
+    let exact = 1e104 / 3.0;
+    for volume in [cold.volume, served.volume] {
+        assert!(
+            ((volume.abs() - exact) / exact).abs() < 1e-13,
+            "volume {volume:e}"
+        );
+    }
+    assert!(((served.volume - cold.volume) / exact).abs() < 1e-15);
+
+    let options = crate::properties::PropertiesOptions::default();
+    for reference in [near, far] {
+        let light =
+            face_integrator::integrate_face_volume_about(&topo, face, &options, reference).unwrap();
+        let full = face_integrator::integrate_face_about(&topo, face, &options, reference).unwrap();
+        assert_eq!(light.to_bits(), full.volume.to_bits(), "{reference:?}");
+    }
+}
+
 /// Re-expressing a cached volume term about another reference matches
 /// integrating about that reference afresh to rounding (~1e-13 of the
 /// face's own scale), on every integration path, and so does the area; a

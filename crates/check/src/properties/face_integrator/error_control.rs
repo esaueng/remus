@@ -51,8 +51,11 @@ const SECOND_MOMENT_BOUND: f64 = 1.354_006_400_772_498_3;
 
 /// The Kronrod pairing for a requested Gauss order `p`: the `m` whose
 /// `(2m + 1)`-point Kronrod rule, exact to degree `3m + 1`, is at least as
-/// exact as the `p`-point Gauss rule, `m = max(2, ⌈(2p − 2)/3⌉)`.
+/// exact as the `p`-point Gauss rule, `m = max(2, ⌈(2p − 2)/3⌉)`. `p` is
+/// clamped first to the orders the Gauss tables hold, as the fixed rule
+/// clamps it ([`remus_math::quadrature::gauss_legendre_points`]).
 pub(super) fn kronrod_order(order: usize) -> usize {
+    let order = order.clamp(1, remus_math::quadrature::MAX_ORDER);
     (2 * order).saturating_sub(2).div_ceil(3).clamp(2, 20)
 }
 
@@ -236,7 +239,7 @@ pub(super) fn integrate(
     for cell in cells.iter().flatten() {
         reading.absorb(&cell.kronrod);
     }
-    if reading.fields().iter().all(|x| x.is_finite()) {
+    if reading.is_finite() {
         outcome.reading = Some(reading);
     }
     outcome
@@ -248,8 +251,8 @@ thread_local! {
     pub(super) static FORCE_CAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The groups a reading requests. A volume-only reading arrives here as a
-/// full one (see `integrate_error_controlled`).
+/// The groups a reading requests. Every reading but an area-only one
+/// arrives here as a full one (see `integrate_error_controlled`).
 const fn requested_groups(moments: MomentRequest, area_only: bool) -> [bool; GROUPS] {
     if area_only {
         return [true, false, false, false, false, false];
@@ -295,12 +298,7 @@ fn read_cell(
             *m += node.w * h.abs() * b;
         }
     }
-    let finite = magnitude
-        .iter()
-        .chain(&gauss.fields())
-        .chain(&kronrod.fields())
-        .all(|x| x.is_finite());
-    if !finite {
+    if !(magnitude.iter().all(|x| x.is_finite()) && gauss.is_finite() && kronrod.is_finite()) {
         return None;
     }
     let difference = group_norms(&gauss, &kronrod);
@@ -440,6 +438,55 @@ impl Accumulator {
         self.nx = w.fma(other.nx, self.nx);
         self.ny = w.fma(other.ny, self.ny);
         self.nz = w.fma(other.nz, self.nz);
+        for (sum, term) in self.extra.iter_mut().zip(other.extra) {
+            *sum = w.fma(term, *sum);
+        }
+    }
+
+    /// Whether every sum is finite, the translation sums included.
+    fn is_finite(&self) -> bool {
+        self.fields()
+            .iter()
+            .chain(&self.extra)
+            .all(|x| x.is_finite())
+    }
+
+    /// This full reading, taken about `R₀`, as read about `R₀ + d`.
+    ///
+    /// Each sum is a polynomial in `p = P − R`, so with `p = p₀ − d` it
+    /// expands into sums about `R₀`: `extra` holds the ones the stored
+    /// moments do not. The expansion is exact; it rounds as regrouping a sum
+    /// does, which is how the face cache moves a volume term
+    /// (`face_cache.rs`). A reference far enough away overflows the moments
+    /// exactly where the fixed rule's own sums `Σ w p³ n` overflow.
+    pub(super) fn rereferenced(&self, d: Vec3) -> Self {
+        let (dx, dy, dz) = (d.x(), d.y(), d.z());
+        let [axx, ayy, azz, bxy, bxz, byz, cyx, czx, czy] = self.extra;
+        let half = 0.5;
+        Self {
+            moments: self.moments,
+            area: self.area,
+            vol: self.vol - (dx * self.nx + dy * self.ny + dz * self.nz) / 3.0,
+            mx: self.mx - dx * axx + half * dx * dx * self.nx,
+            my: self.my - dy * ayy + half * dy * dy * self.ny,
+            mz: self.mz - dz * azz + half * dz * dz * self.nz,
+            qxx: self.qxx - 2.0 * dx * self.mx + dx * dx * axx - dx * dx * dx * self.nx / 3.0,
+            qyy: self.qyy - 2.0 * dy * self.my + dy * dy * ayy - dy * dy * dy * self.ny / 3.0,
+            qzz: self.qzz - 2.0 * dz * self.mz + dz * dz * azz - dz * dz * dz * self.nz / 3.0,
+            qxy: self.qxy - dy * self.mx - dx * bxy + dx * dy * axx + half * dx * dx * cyx
+                - half * dx * dx * dy * self.nx,
+            qxz: self.qxz - dz * self.mx - dx * bxz + dx * dz * axx + half * dx * dx * czx
+                - half * dx * dx * dz * self.nx,
+            qyz: self.qyz - dz * self.my - dy * byz + dy * dz * ayy + half * dy * dy * czy
+                - half * dy * dy * dz * self.ny,
+            cx: self.cx - dx * self.area,
+            cy: self.cy - dy * self.area,
+            cz: self.cz - dz * self.area,
+            nx: self.nx,
+            ny: self.ny,
+            nz: self.nz,
+            ..Self::default()
+        }
     }
 
     /// Record a sample's offset `p − R` in the row's magnitude bound.

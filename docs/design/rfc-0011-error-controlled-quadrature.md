@@ -751,7 +751,8 @@ are finite there.
 
 ## 11. Implementation (stage 2)
 
-Stage 2 implements §3 with three changes from the design above.
+Stage 2 implements §3 with the changes below from the design above. The
+last four answer the implementation review.
 
 **Every reading of a sampled trim ends on the curved limits.** The design
 curved only the error-controlled rule. The operations suite then failed
@@ -791,25 +792,88 @@ flank's own 7.8e-6 chord error shows.
 **The cap fallback reads the fixed rule, not `main`, bit for bit.** It
 keeps `main`'s breaks, order and line count, on the curved limits above.
 
-**Volume-only readings run as full readings.** The face cache serves a
-volume request from a full entry. A volume-only error-controlled reading
-would refine on fewer groups and split differently, so the two would
-differ in their last bits. The volume-only request reads as a full one and
-returns the requested fields, matching full readings bit for bit.
+**Every reading but an area-only one refines as a full reading about a
+point of the face, and is moved to the caller's reference after.** The
+design refined about the caller's reference, on the groups the request
+asked for. The face cache re-references a volume term affinely and serves
+a volume request from a full entry, on the premise that the quadrature
+depends on neither. The review found both premises broken on the unit
+patch `(100u / (1 + 99u), v, 0)` at order 5:
+
+- About `(0, 0, −1e104)` the volume group's magnitude bound overflowed, the
+  attempt fell back, and the face read area 0.964 and volume 3.214e103. A
+  cache primed about `(0, 0, −1)` served area 1 and volume 3.333e103.
+- A signed-volume request refined on the volume group alone and kept its
+  reading, while the full request fell back, so the two public entry points
+  returned different volumes.
+
+The rule now refines about `R₀`, the carrier's point at the middle of the
+face's parameter box, always on the full groups, so which cells split and
+whether it falls back depend on neither the reference nor the request. It
+also sums nine products of `p = P − R₀` and the normal (`Σ w pₓ nₓ`,
+`Σ w pₓ p_y nₓ` and their kin), which with the stored moments expand
+every sum about `R₀ + d` exactly: volume `V − d · N / 3`, first moments
+`Mₓ − dₓ Aₓₓ + dₓ² Nₓ / 2`, second moments to third order in `d`,
+centroid flux `Cₓ − dₓ A`. The move rounds as regrouping a sum does,
+which is how the face cache already moves a volume term. Area, volume and
+vector area must be finite after the move or the face falls back; moments
+that overflow (a reference 1e160 away cubes past `f64`) overflow where the
+fixed rule's own `Σ w p³ n` would. Area-only readings refine about the
+caller's reference as before: their one group does not depend on it.
+
+**The counting pass counts the chords' lines too.** `main` counted the
+lines its chord spans need and refused a face over the budget. The curved
+limits keep the chords' cuts, but a span's knot pieces can differ by one
+on a row where the limit and the chord fall either side of a `v` knot. The
+review built a face `main` counted at 262 145 lines, one past its cap,
+that the curved count admitted at 262 144. The pass now counts both and
+refuses when either is over, so every face `main` refused is refused.
+
+**Orders past the Gauss tables are clamped before the Kronrod pairing,**
+as the fixed rule clamps them; `usize::MAX` overflowed `2p` in debug
+builds.
+
+**Limits are fitted in each face's own chart.** Two faces sharing a
+sampled edge read it on the same limit when both chart it along the same
+parameter. When one face charts the edge as `v(u)` and the other as
+`u(v)`, each fits its own monotone cubic, and the two agree only to their
+deviation from the chords, `O(h³)`. The review's witness, a unit square at
+`z = 1` split along `y = (x + 127x²)/128` on affine carriers `(u, v, 1)`
+and `(v, u, 1)`, overcounts the square's volume by 2.6e-8 where chords
+agree to rounding. On curved carriers chords do not agree either: their
+images on two carriers differ at `O(h²)`. This is within the accuracy the
+holder measurements state and is left as it is; a shared limit per edge
+would need the limits fitted in model space, outside this stage.
 
 On the holder, the first change moves no NURBS face's reading by more
-than 3.2e-16 and the volume by 5.1e-12. Lines and the shift from `main` are
-those of §5.1.
+than 3.2e-16 and the volume by 5.1e-12; the later ones move none by more
+than the volume's 1.2e-12. The shift from `main` is that of §5.1. Gauss
+lines, `main` against stage 2:
+
+| Workload | `main` | Stage 2 | Ratio |
+|---|---:|---:|---:|
+| Validation | 451 094 | 104 087 | 4.3× |
+| Volume | 721 747 | 400 033 | 1.8× |
+| Mass | 721 762 | 140 272 | 5.1× |
+| Face move | 451 094 | 104 087 | 4.3× |
+
+Volume and validation read more lines than §5.1's prototype because their
+volume-only readings now refine on every group.
 
 Holder wall time, native `release` medians, `main` at `4f37486` against
 stage 2 on the same machine:
 
 | Workload | `main` | Stage 2 | Ratio |
 |---|---:|---:|---:|
-| Validation | 269.0 ms | 164.0 ms | 1.64× |
-| Volume | 384.6 ms | 283.6 ms | 1.36× |
-| Mass | 646.6 ms | 350.0 ms | 1.85× |
-| Face move | 290.7 ms | 189.5 ms | 1.53× |
+| Validation | 269.1 ms | 173.8 ms | 1.55× |
+| Volume | 383.3 ms | 314.6 ms | 1.22× |
+| Mass | 645.7 ms | 357.8 ms | 1.80× |
+| Face move | 291.1 ms | 197.1 ms | 1.48× |
 
 Volume still pays for `solid_volume`'s order-3/5 guard (§4); stage 3
 removes it.
+
+The error estimates are estimates. On a hole of radius 0.1 on the steep
+carrier with weights `1 : 2`, the order-5 reading passes its estimates
+6.6e-8 off in area against the order-20 fixed rule on the same limits;
+orders 3 and 8 read it within 3.3e-10.

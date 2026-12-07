@@ -905,10 +905,11 @@ fn frames_refine_without_a_cap() {
 }
 
 /// Re-checks 3 to 5: nothing that is not finite is accepted. A reference
-/// 1e160 away reads the signed volume through scaled bounds, while its full
-/// moments (`|p|³` overflows) fall back; references 1e308 away, where the
-/// face-wide sums or the assembled reading overflow, fall back too. Every
-/// fallback reads as the fixed rule, bit for bit.
+/// 1e160 away reads the signed volume through scaled bounds, and a full
+/// reading reads it alike, its `|p|³` moments overflowing as the fixed
+/// rule's do; references 1e308 away, where the face-wide sums or the
+/// assembled reading overflow, fall back. Every fallback reads as the fixed
+/// rule, bit for bit.
 #[test]
 fn non_finite_values_fall_back_to_the_fixed_rule() {
     // x = u / (0.05 + 0.95 u), z = u, y = v.
@@ -938,14 +939,23 @@ fn non_finite_values_fall_back_to_the_fixed_rule() {
     let err = ((volume(&proposed) - exact) / exact).abs();
     assert!(err < 1e-7, "{err:e}");
     assert!(((volume(&fixed) - exact) / exact).abs() > 1e-3);
-    assert_reads_as_fixed(
-        "|p|³ overflows",
-        &s,
-        &unit_square(),
-        3,
-        MomentRequest::Full,
-        far,
+    // A full reading refines as the signed volume does and is moved to the
+    // reference after, so its area and volume are the signed volume's bit
+    // for bit; its third-order moments overflow as the fixed rule's do.
+    let full = read(&s, &unit_square(), 3, MomentRequest::Full, far);
+    let (light, heavy) = (
+        proposed.as_ref().unwrap().as_ref().unwrap(),
+        full.as_ref().unwrap().as_ref().unwrap(),
     );
+    assert_eq!(heavy.area.to_bits(), light.area.to_bits());
+    assert_eq!(heavy.volume.to_bits(), light.volume.to_bits());
+    assert!(
+        !heavy.volume_second_z.is_finite(),
+        "{}",
+        heavy.volume_second_z
+    );
+    let fixed_full = with_fixed_rule(|| read(&s, &unit_square(), 3, MomentRequest::Full, far));
+    assert!(!fixed_full.unwrap().unwrap().volume_second_z.is_finite());
 
     // x = t / (0.1 + 0.9 t), y = 2 v, z = 3 t, t = u / 256: every cell's
     // magnitude finite, their sum not.
@@ -1050,6 +1060,145 @@ fn volume_only_readings_match_full_ones() {
             "order {order}"
         );
         assert_eq!(light.volume_moment_x, 0.0, "order {order}");
+    }
+}
+
+/// Review findings 1 and 5: on the unit patch `(100u / (1 + 99u), v, 0)`
+/// an order-5 reading about `(0, 0, −1e104)` used to refine about that
+/// reference: its volume bounds overflowed, the attempt fell back, and the
+/// face read area 0.964 where one about `(0, 0, −1)` read 1, while a
+/// signed-volume request refined otherwise again. Every request now refines
+/// about a point of the face and moves the reading to the reference, so the
+/// requests agree bit for bit and every reference reads the closed form.
+#[test]
+fn every_request_and_reference_refines_alike() {
+    let s = NurbsSurface::new(
+        1,
+        1,
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        (0..2)
+            .map(|i| {
+                [0.0, 0.5, 1.0]
+                    .iter()
+                    .map(|&y| Point3::new(f64::from(i), y, 0.0))
+                    .collect()
+            })
+            .collect(),
+        vec![vec![1.0; 3], vec![100.0; 3]],
+    )
+    .unwrap();
+    for height in [1.0, 1e104] {
+        let reference = Point3::new(0.0, 0.0, -height);
+        let readings = [
+            MomentRequest::SignedVolume,
+            MomentRequest::VolumeAreaAndFlux,
+            MomentRequest::Full,
+        ]
+        .map(|moments| {
+            read(&s, &unit_square(), 5, moments, reference)
+                .unwrap()
+                .unwrap()
+        });
+        for c in &readings {
+            assert!((c.area - 1.0).abs() < 1e-13, "{height:e}: area {}", c.area);
+            let exact = height / 3.0;
+            assert!(
+                ((c.volume.abs() - exact) / exact).abs() < 1e-13,
+                "{height:e}: volume {:e}",
+                c.volume
+            );
+            assert_eq!(c.area.to_bits(), readings[2].area.to_bits(), "{height:e}");
+            assert_eq!(
+                c.volume.to_bits(),
+                readings[2].volume.to_bits(),
+                "{height:e}"
+            );
+        }
+    }
+}
+
+/// A full reading moved to the caller's reference matches the order-20 fixed
+/// rule read about it on the same limits: every moment of a holed face on a
+/// moderately steep carrier, about references near and far. Order 8 reads
+/// this face within 1e-9 of that rule about its own point, so what is left
+/// is the move. (At order 5 the error estimates pass on a reading 7e-8 off
+/// in area: they estimate the error, they do not bound it.)
+#[test]
+fn moved_readings_match_fresh_ones() {
+    let s = steep(2.0);
+    let mut uv = unit_square();
+    uv.pockets = vec![marked(
+        &(0..64)
+            .map(|k| {
+                let t = std::f64::consts::TAU * f64::from(k) / 64.0;
+                (
+                    0.1f64.mul_add(t.cos(), 0.2),
+                    0.1f64.mul_add(t.sin(), 0.42),
+                    k == 0,
+                )
+            })
+            .collect::<Vec<_>>(),
+    )];
+    smooth_trim::mark_turns(&mut uv);
+    let values = |r: Reading| {
+        let c = r.unwrap().unwrap();
+        [
+            c.volume,
+            c.volume_moment_x,
+            c.volume_moment_y,
+            c.volume_moment_z,
+            c.volume_second_x,
+            c.volume_second_y,
+            c.volume_second_z,
+            c.volume_product_xy,
+            c.volume_product_xz,
+            c.volume_product_yz,
+            c.centroid_x,
+            c.centroid_y,
+            c.centroid_z,
+        ]
+    };
+    for reference in [
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(0.13, -0.27, 0.41),
+        Point3::new(-3.0, 5.0, 2.0),
+        Point3::new(400.0, -900.0, 250.0),
+    ] {
+        let moved = values(read(&s, &uv, 8, MomentRequest::Full, reference));
+        let fixed = values(with_fixed_rule(|| {
+            read(&s, &uv, 20, MomentRequest::Full, reference)
+        }));
+        let d = (reference - Point3::new(0.0, 0.0, 0.0)).length() + 1.0;
+        // Each field's degree in the reference's distance.
+        let degrees = [1, 2, 2, 2, 3, 3, 3, 3, 3, 3, 1, 1, 1];
+        for (k, ((a, b), degree)) in moved.iter().zip(fixed).zip(degrees).enumerate() {
+            let scale = d.powi(degree);
+            assert!(
+                (a - b).abs() <= 1e-9 * scale,
+                "{reference:?}, field {k}: {a:e} vs fixed {b:e}"
+            );
+        }
+    }
+}
+
+/// Review finding 4: an order past the Gauss tables reads as the largest
+/// order the tables hold, as the fixed rule clamps it, instead of
+/// overflowing.
+#[test]
+fn orders_past_the_tables_read_as_the_largest() {
+    let s = steep(3.0);
+    let reference = Point3::new(0.0, 0.0, -1.0);
+    for moments in [MomentRequest::SignedVolume, MomentRequest::Full] {
+        let largest = read(
+            &s,
+            &unit_square(),
+            remus_math::quadrature::MAX_ORDER,
+            moments,
+            reference,
+        );
+        let past = read(&s, &unit_square(), usize::MAX, moments, reference);
+        assert_eq!(bits(&past), bits(&largest));
     }
 }
 
@@ -1187,4 +1336,54 @@ fn monotone_limits_stay_within_their_bounds() {
     // The ends, the seam (u = 0.8, also the u maximum), the u minimum, and
     // the vertices of the few segments next to them.
     assert!(breaks.len() < 12, "{breaks:?}");
+}
+
+/// Review finding 2: a face at the line budget whose chords cross a `v`
+/// knot on one more row than its curved limit. `main` counted its chords and
+/// refused it; the counting pass counts both, so the face is refused still.
+#[test]
+fn faces_main_refused_on_their_chords_stay_refused() {
+    let mut ku = vec![0.0, 0.0];
+    ku.extend(
+        (1..512)
+            .filter(|k| k % 4 != 0)
+            .map(|k| f64::from(k) / 512.0),
+    );
+    ku.extend([1.0, 1.0]);
+    let mut kv = vec![0.0, 0.0];
+    kv.extend((1..=510).map(|k| 0.79 * f64::from(k) / 510.0));
+    kv.push(0.819_941_528_916_015_7);
+    kv.extend([1.0, 1.0]);
+    let us = ku[1..ku.len() - 1].to_vec();
+    let vs = kv[1..kv.len() - 1].to_vec();
+    let ctrl = us
+        .iter()
+        .map(|&u| vs.iter().map(|&v| Point3::new(u, v, 0.0)).collect())
+        .collect();
+    let s = NurbsSurface::new(1, 1, ku, kv, ctrl, vec![vec![1.0; vs.len()]; us.len()]).unwrap();
+    // v = 0.8 + 0.01 u + 0.01 u², sampled at 129 points from u = 1 to 0.
+    let n = 128;
+    let mut points = vec![(0.0, 0.0, true), (1.0, 0.0, true)];
+    points.extend((0..=n).map(|k| {
+        let u = 1.0 - f64::from(k) / f64::from(n);
+        (
+            u,
+            0.01f64.mul_add(u * u, 0.01f64.mul_add(u, 0.8)),
+            k == 0 || k == n,
+        )
+    }));
+    let uv = FaceUv {
+        boundary: marked(&points),
+        ..FaceUv::default()
+    };
+    let reference = Point3::new(0.0, 0.0, -1.0);
+    let refused = |r: &Reading| matches!(r, Err(e) if is_knot_aligned_work_refusal(e));
+    for moments in [MomentRequest::SignedVolume, MomentRequest::Full] {
+        let main = with_main_rule(|| read(&s, &uv, 1, moments, reference));
+        assert!(refused(&main), "main: {}", bits(&main));
+        let fixed = with_fixed_rule(|| read(&s, &uv, 1, moments, reference));
+        assert!(refused(&fixed), "fixed: {}", bits(&fixed));
+        let proposed = read(&s, &uv, 1, moments, reference);
+        assert!(refused(&proposed), "proposed: {}", bits(&proposed));
+    }
 }

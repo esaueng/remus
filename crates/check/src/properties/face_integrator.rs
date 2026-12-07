@@ -5176,6 +5176,22 @@ macro_rules! accumulate_normal {
         $acc.cx += $w * p.x() * $n_len;
         $acc.cy += $w * p.y() * $n_len;
         $acc.cz += $w * p.z() * $n_len;
+
+        // The error-controlled rule reads about a point of the face and
+        // moves the reading to the caller's reference
+        // (`Accumulator::rereferenced`), which needs these sums too.
+        if $acc.bounds {
+            let wn = $n * $w;
+            $acc.extra[0] += p.x() * wn.x();
+            $acc.extra[1] += p.y() * wn.y();
+            $acc.extra[2] += p.z() * wn.z();
+            $acc.extra[3] += p.x() * p.y() * wn.x();
+            $acc.extra[4] += p.x() * p.z() * wn.x();
+            $acc.extra[5] += p.y() * p.z() * wn.y();
+            $acc.extra[6] += p.y() * wn.x();
+            $acc.extra[7] += p.z() * wn.x();
+            $acc.extra[8] += p.z() * wn.y();
+        }
     };
 }
 
@@ -5215,6 +5231,13 @@ struct Accumulator {
     bound_p2: f64,
     /// `Σ |w| |n|`.
     bound_n: f64,
+    /// On the error-controlled rule's full readings, the sums that move a
+    /// reading to another reference (`Accumulator::rereferenced`), with
+    /// `p = P − R` and `n` the unnormalised normal: `Σ w pₓ nₓ`,
+    /// `Σ w p_y n_y`, `Σ w p_z n_z`, `Σ w pₓ p_y nₓ`, `Σ w pₓ p_z nₓ`,
+    /// `Σ w p_y p_z n_y`, `Σ w p_y nₓ`, `Σ w p_z nₓ`, `Σ w p_z n_y`. Zero on
+    /// every other path.
+    extra: [f64; 9],
 }
 
 impl Accumulator {
@@ -5245,6 +5268,9 @@ impl Accumulator {
         self.nx += other.nx;
         self.ny += other.ny;
         self.nz += other.nz;
+        for (sum, term) in self.extra.iter_mut().zip(other.extra) {
+            *sum += term;
+        }
     }
 
     /// Add one abscissa's contribution, weighted by `w` (which already carries
@@ -6197,6 +6223,12 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
             (params, axis)
         });
     let (mut cuts, mut spans) = (Vec::new(), Vec::new());
+    // `main` counted its chords' spans. The curved limits keep the chords'
+    // cuts, so they have as many spans per row (the bound below holds for
+    // both), but a span's knot pieces can differ by a row where a limit
+    // crosses a knot. The counting pass counts both, so it refuses every face
+    // `main` refused and admits none whose reading overruns the budget.
+    let (mut chord_cuts, mut chord_spans) = (Vec::new(), Vec::new());
     let count_first = knot_aligned_lines_may_pass(
         &breaks,
         (cell_u, cell_v),
@@ -6264,6 +6296,7 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
             }
         }
         let mut lines = 0usize;
+        let mut chord_lines = 0usize;
         for w in breaks.windows(2) {
             let (u0, u1) = (w[0], w[1]);
             let nu = knot_aligned_cells(u1 - u0, cell_u);
@@ -6287,6 +6320,26 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
                     } else {
                         spans.clear();
                         spans.push((v_range.0.min(v_range.1), v_range.0.max(v_range.1)));
+                    }
+                    if preflight && splits {
+                        trim.v_spans_into(u, v_range, &mut chord_cuts, &mut chord_spans);
+                        for &(a, b) in &chord_spans {
+                            chord_lines = chord_lines.saturating_add(knot_aligned_piece_lines(
+                                (a, b),
+                                &knots_v,
+                                cell_v,
+                            ));
+                        }
+                        if chord_lines > budget {
+                            return knot_axis::retry::<_, AREA_ONLY>(
+                                surface,
+                                (u_range, v_range),
+                                rule,
+                                sign,
+                                trim,
+                                scale,
+                            );
+                        }
                     }
                     for &(a, b) in &spans {
                         let first = knots_v.partition_point(|&k| k <= a);
@@ -6479,6 +6532,23 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
     let Some(row_bound) = row_bound else {
         return error_control::Outcome::default();
     };
+    // Refine about a point of the face, not the caller's reference, and move
+    // the reading there after: which cells split and whether the attempt
+    // falls back then depend on neither the reference nor the request. The
+    // face cache re-references a volume term on that premise, and a
+    // volume-only reading must refine as a full one does.
+    let reference = if AREA_ONLY {
+        rule.reference
+    } else {
+        let local = surface.evaluate(
+            f64::midpoint(u_range.0, u_range.1),
+            f64::midpoint(v_range.0, v_range.1),
+        );
+        if !local.0.into_iter().all(f64::is_finite) {
+            return error_control::Outcome::default();
+        }
+        local
+    };
     let splits = trim.splits_domain();
     let breaks = if splits {
         let Some(breaks) = trim.smooth_u_breaks(u_range, knots_u, knots_v, MAX_KNOT_ALIGNED_CELLS)
@@ -6559,7 +6629,7 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
                     nurbs,
                     (u, 1.0),
                     (p0, p1),
-                    rule.reference,
+                    reference,
                     scratch,
                     GeneratorReuse {
                         axes,
@@ -6574,7 +6644,7 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
                     acc,
                     (u, 1.0, 1.0),
                     (p0, p1, nv, span),
-                    rule.reference,
+                    reference,
                     scratch,
                 );
                 return;
@@ -6585,25 +6655,16 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
                 let v_mid = dv_patch.fma(iv as f64, p0) + v_scale;
                 for gpv in gauss_pts {
                     let v = v_scale.fma(gpv.x, v_mid);
-                    acc.add::<_, AREA_ONLY>(
-                        surface,
-                        u,
-                        v,
-                        gpv.w * v_scale,
-                        rule.reference,
-                        scratch,
-                    );
+                    acc.add::<_, AREA_ONLY>(surface, u, v, gpv.w * v_scale, reference, scratch);
                 }
             }
         });
         result.map(|()| lines)
     };
-    // A volume-only request reads and refines exactly as a full one, so a
-    // full reading answers it bit for bit (the face cache serves volume
-    // requests from full entries); its moments are dropped after.
-    let moments = match rule.moments {
-        MomentRequest::VolumeAreaAndFlux => MomentRequest::Full,
-        moments => moments,
+    let moments = if AREA_ONLY {
+        rule.moments
+    } else {
+        MomentRequest::Full
     };
     let template = Accumulator {
         moments,
@@ -6622,20 +6683,44 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
         count,
         row,
     );
-    if rule.moments == MomentRequest::VolumeAreaAndFlux
-        && let Some(reading) = outcome.reading.as_mut()
-    {
-        *reading = Accumulator {
-            moments: rule.moments,
-            area: reading.area,
-            vol: reading.vol,
-            nx: reading.nx,
-            ny: reading.ny,
-            nz: reading.nz,
-            ..Accumulator::default()
-        };
+    if !AREA_ONLY && let Some(reading) = outcome.reading.take() {
+        let full = reading.rereferenced(rule.reference - reference);
+        // The sums a volume reading is moved by must stay finite; moments
+        // that overflow do so where the fixed rule's own sums overflow.
+        let finite = [full.area, full.vol, full.nx, full.ny, full.nz]
+            .iter()
+            .all(|x| x.is_finite());
+        outcome.reading = finite.then(|| {
+            if rule.moments == MomentRequest::Full {
+                full
+            } else {
+                Accumulator {
+                    moments: rule.moments,
+                    area: full.area,
+                    vol: full.vol,
+                    nx: full.nx,
+                    ny: full.ny,
+                    nz: full.nz,
+                    ..Accumulator::default()
+                }
+            }
+        });
     }
     outcome
+}
+
+/// The Gauss lines [`integrate_knot_aligned`]'s fixed rule reads on the span
+/// `(a, b)` at one `u` abscissa: one per sub-cell of each piece the interior
+/// `v` knots cut it into, counted as its reading loop counts them.
+fn knot_aligned_piece_lines((a, b): (f64, f64), knots_v: &[f64], cell_v: f64) -> usize {
+    let first = knots_v.partition_point(|&k| k <= a);
+    let last = knots_v.partition_point(|&k| k < b);
+    let inner = knots_v.get(first..last).unwrap_or(&[]);
+    let lows = std::iter::once(a).chain(inner.iter().copied());
+    let highs = inner.iter().copied().chain(std::iter::once(b));
+    lows.zip(highs).fold(0usize, |lines, (p0, p1)| {
+        lines.saturating_add(knot_aligned_cells(p1 - p0, cell_v))
+    })
 }
 
 /// The `u` rows [`integrate_knot_aligned`]'s fixed rule reads per Gauss
