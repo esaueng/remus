@@ -5387,18 +5387,33 @@ impl<'a> StepBuilder<'a> {
             });
         }
         if let Some(&outer_index) = explicit.first() {
-            // Two whole circles on a torus bound two bands, and neither
+            // Two whole circles on a torus can bound two bands, and neither
             // contains the other, so a `FACE_OUTER_BOUND` tag cannot say
             // which band the face is: its circles' senses do, as for
             // generic bounds. Kept as an outer circle and a hole, the face
-            // read as either band (#2251).
+            // could read as the other band (#2251). A face the band
+            // resolution cannot read (Villarceau circles, rims it cannot
+            // join with one seam, a rim too long to sample), refused before
+            // it reserved anything or reported a diagnostic, keeps the
+            // explicit reading as before.
             if matches!(surface, FaceSurface::Torus(_))
                 && candidates.len() == 2
                 && self.bounds_are_whole_circles(candidates)?
             {
-                return self
-                    .resolve_generic_periodic_bounds(face_ref, candidates, surface, pending_by_wire)
-                    .map(|(outer, inner)| (outer, inner, None));
+                let generated = self.generated_entities.get();
+                let diagnostics = self.diagnostics.len();
+                match self.resolve_generic_periodic_bounds(
+                    face_ref,
+                    candidates,
+                    surface,
+                    pending_by_wire,
+                ) {
+                    Ok((outer, inner)) => return Ok((outer, inner, None)),
+                    Err(IoError::ParseError { .. })
+                        if self.generated_entities.get() == generated
+                            && self.diagnostics.len() == diagnostics => {}
+                    Err(error) => return Err(error),
+                }
             }
             let outer = candidates[outer_index].wire;
             let inner = candidates

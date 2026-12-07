@@ -86,6 +86,30 @@ impl Step {
         Circle { edge, vertex }
     }
 
+    /// A whole circle of `radius` about `center` in the plane normal to
+    /// `normal`, its parameter measured from `reference`, as one closed
+    /// `EDGE_CURVE` starting at `start`.
+    fn framed_circle(
+        &mut self,
+        center: [f64; 3],
+        normal: [f64; 3],
+        reference: [f64; 3],
+        radius: f64,
+        start: [f64; 3],
+    ) -> Circle {
+        let point = self.point(start);
+        let vertex = self.add(&format!("VERTEX_POINT('',#{point})"));
+        let center = self.point(center);
+        let normal = self.direction(normal);
+        let reference = self.direction(reference);
+        let placement = self.add(&format!(
+            "AXIS2_PLACEMENT_3D('',#{center},#{normal},#{reference})"
+        ));
+        let curve = self.add(&format!("CIRCLE('',#{placement},{radius:?})"));
+        let edge = self.add(&format!("EDGE_CURVE('',#{vertex},#{vertex},#{curve},.T.)"));
+        Circle { edge, vertex }
+    }
+
     /// A bound holding one use of `circle`.
     fn bound(&mut self, kind: &str, circle: Circle, forward: bool) -> u64 {
         let sense = if forward { ".T." } else { ".F." };
@@ -524,6 +548,91 @@ fn a_torus_band_with_a_tagged_outer_bound_is_read_from_its_senses() {
     }
 }
 
+/// #2266 review: a tagged torus face the band resolution cannot read, and
+/// refuses before it changes anything, keeps the explicit reading it
+/// always had, which these files import correctly with: a tagged band
+/// between cylinder bands whose rims start 0.01 rad apart (no band may move
+/// a rim another band holds), a band whose rims are too long to sample at
+/// the classification deflection (a 1000 mm torus), and a torus split
+/// along two Villarceau circles, which wind both of its periods.
+#[test]
+fn a_tagged_torus_face_the_band_resolution_cannot_read_keeps_its_explicit_bounds() {
+    for tagged_upper in [false, true] {
+        let (step, volume) = stacked_ring_split(
+            [0.0, 0.01, 0.0, 0.0],
+            false,
+            &STACK_ORDERS[0],
+            Some(tagged_upper),
+        );
+        assert_sound(&step, volume);
+    }
+
+    let major = 1000.0;
+    let h = MINOR * HALF_SPAN.sin();
+    let radius = MINOR.mul_add(HALF_SPAN.cos(), major);
+    let mut step = Step::default();
+    let lower = step.circle(radius, -h, 0.0);
+    let upper = step.circle(radius, h, 0.0);
+    let lower_bore = step.circle(RING_BORE, -h, 0.0);
+    let upper_bore = step.circle(RING_BORE, h, 0.0);
+    let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let torus = step.add(&format!("TOROIDAL_SURFACE('',#{axis},{major:?},{MINOR:?})"));
+    let bore = step.add(&format!("CYLINDRICAL_SURFACE('',#{axis},{RING_BORE:?})"));
+    let faces = [
+        step.tagged_wall(torus, true, lower, upper, true, false, Some(false)),
+        step.wall(bore, false, lower_bore, upper_bore, false, false),
+        step.cap(-h, false, lower, lower_bore),
+        step.cap(h, true, upper, upper_bore),
+    ];
+    let root = h * MINOR * HALF_SPAN.cos() + MINOR * MINOR * HALF_SPAN;
+    let volume = PI
+        * (2.0 * h * (major * major + MINOR * MINOR - RING_BORE * RING_BORE) + 2.0 * major * root
+            - 2.0 * h.powi(3) / 3.0);
+    assert_sound(&step.file(&faces), volume);
+
+    let mut step = Step::default();
+    let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let torus = step.add(&format!("TOROIDAL_SURFACE('',#{axis},{MAJOR:?},{MINOR:?})"));
+    let tilt = MINOR / MAJOR;
+    let cosine = tilt.mul_add(-tilt, 1.0).sqrt();
+    let first = step.framed_circle(
+        [MINOR, 0.0, 0.0],
+        [0.0, -tilt, cosine],
+        [1.0, 0.0, 0.0],
+        MAJOR,
+        [MAJOR + MINOR, 0.0, 0.0],
+    );
+    let second = step.framed_circle(
+        [0.0, MINOR, 0.0],
+        [tilt, 0.0, cosine],
+        [0.0, 1.0, 0.0],
+        MAJOR,
+        [0.0, MAJOR + MINOR, 0.0],
+    );
+    let mut faces = Vec::new();
+    for forward in [false, true] {
+        let outer = step.bound("FACE_OUTER_BOUND", first, forward);
+        let inner = step.bound("FACE_BOUND", second, !forward);
+        faces.push(step.face(&[outer, inner], torus, true));
+    }
+    assert_sound(&step.file(&faces), 2.0 * PI * PI * MAJOR * MINOR * MINOR);
+}
+
+/// Imports `step` as one validator-clean solid of `volume`.
+fn assert_sound(step: &str, volume: f64) {
+    let mut topo = Topology::new();
+    let [solid] = read_step(step, &mut topo).unwrap()[..] else {
+        panic!("one solid")
+    };
+    let report = validate_solid(&topo, solid).unwrap();
+    assert!(report.is_valid(), "{:?}", report.issues);
+    let measured = solid_volume(&topo, solid, 0.005).unwrap();
+    assert!(
+        (measured - volume).abs() <= 1e-9 * volume,
+        "{measured} vs {volume}"
+    );
+}
+
 /// Circles skewed by far less than the bound residual, but more than the
 /// linear tolerance a torus seam is held to: the upper torus circle
 /// starting 1e-6 rad round (1.1e-5 mm along it) has its vertex moved by
@@ -572,12 +681,19 @@ const STACK_ORDERS: [[usize; 6]; 6] = [
 /// listed in `order`, indices into (lower cylinder, torus, upper cylinder,
 /// bore, bottom cap, top cap).
 fn stacked_ring(starts: [f64; 4], order: [usize; 6]) -> (String, f64) {
-    stacked_ring_split(starts, false, &order)
+    stacked_ring_split(starts, false, &order, None)
 }
 
 /// [`stacked_ring`], its lower cylinder band split, when `split`, into two
-/// bands at its middle by a circle starting at `+x`, listed as face 6.
-fn stacked_ring_split(starts: [f64; 4], split: bool, order: &[usize]) -> (String, f64) {
+/// bands at its middle by a circle starting at `+x`, listed as face 6, and
+/// one of the torus band's parallels tagged `FACE_OUTER_BOUND` as
+/// [`Step::tagged_wall`] says.
+fn stacked_ring_split(
+    starts: [f64; 4],
+    split: bool,
+    order: &[usize],
+    tagged_upper: Option<bool>,
+) -> (String, f64) {
     let h = MINOR * HALF_SPAN.sin();
     let radius = MAJOR + MINOR * HALF_SPAN.cos();
     let (bottom, top) = (-h - STACK_LENGTH, h + STACK_LENGTH);
@@ -604,7 +720,15 @@ fn stacked_ring_split(starts: [f64; 4], split: bool, order: &[usize]) -> (String
             true,
             false,
         ),
-        step.wall(torus, true, lower_torus, upper_torus, true, false),
+        step.tagged_wall(
+            torus,
+            true,
+            lower_torus,
+            upper_torus,
+            true,
+            false,
+            tagged_upper,
+        ),
         step.wall(wall, true, upper_torus, free_top, true, false),
         step.wall(bore, false, bore_bottom, bore_top, false, false),
         step.cap(bottom, false, free_bottom, bore_bottom),
@@ -654,7 +778,7 @@ fn a_torus_band_between_cylinder_bands_imports_in_any_face_order() {
         for at in [0, 6] {
             let mut order = order.to_vec();
             order.insert(at, 6);
-            let (step, _) = stacked_ring_split([0.0, 0.01, 0.0, 0.0], true, &order);
+            let (step, _) = stacked_ring_split([0.0, 0.01, 0.0, 0.0], true, &order, None);
             let error = refusal(&step);
             assert!(
                 matches!(&error, IoError::ParseError { reason }
