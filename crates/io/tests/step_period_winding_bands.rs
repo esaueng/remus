@@ -667,9 +667,11 @@ fn a_tagged_torus_band_the_resolution_finds_defective_is_refused() {
 /// two families, which cross, are refused; so are two faces using both
 /// rims the same way (the solid uses each rim once each way, as a band's),
 /// two closed edges on one equator, and an outer equator 0.0002002 mm off
-/// the torus wherever its samples fall about the deviation's peak; two
-/// parallels 0.00015 mm apart, closer than the surface residual, still
-/// import as a narrow band's rims.
+/// the torus wherever its samples fall about the deviation's peak. Two
+/// parallels 0.00015 mm apart, closer than the surface residual, import as
+/// a narrow band's rims when they are apart along the torus, and are
+/// refused as one boundary when apart along its normal; two circles
+/// crossing at a 1e-6 tilt are refused 1e10 mm from the origin too.
 #[test]
 fn tagged_torus_rims_are_read_from_their_geometry() {
     let (horn_major, horn_minor) = (10.0, 9.999);
@@ -688,10 +690,36 @@ fn tagged_torus_rims_are_read_from_their_geometry() {
     for major in [MAJOR, 1000.0] {
         refusal(&coincident_equators(major));
     }
-    // Rims a fraction of the surface residual apart are a narrow band's,
-    // not one circle.
-    let step = narrow_band(1000.0, 0.000_075);
-    assert_sound(&step, 2.0 * PI * PI * 1000.0 * MINOR * MINOR);
+    // Rims a fraction of the surface residual apart along the torus are a
+    // narrow band's, on the tube's outer equator and across its top; apart
+    // along its normal (in the plane of the outer equator, or stacked over
+    // the top), they are one boundary.
+    let large_volume = 2.0 * PI * PI * 1000.0 * MINOR * MINOR;
+    let half = 0.000_075;
+    let side = (MINOR * MINOR - half * half).sqrt();
+    assert_sound(
+        &parallel_pair(1000.0, (1000.0 + side, half), (1000.0 + side, -half)),
+        large_volume,
+    );
+    let top = (MINOR * MINOR - half * half).sqrt();
+    assert_sound(
+        &parallel_pair(1000.0, (1000.0 + half, top), (1000.0 - half, top)),
+        large_volume,
+    );
+    refusal(&parallel_pair(
+        1000.0,
+        (1000.0 + MINOR + 0.000_15, 0.0),
+        (1000.0 + MINOR, 0.0),
+    ));
+    refusal(&parallel_pair(
+        1000.0,
+        (1000.0, MINOR + 0.000_15),
+        (1000.0, MINOR),
+    ));
+    // Two circles crossing at a 1e-6 tilt, near the origin and 1e10 mm out.
+    for centre in [[0.0, 0.0, 0.0], [1e10, 1e10, 0.0]] {
+        refusal(&tilted_equators(centre));
+    }
     for start in [0.0, PI / 2048.0, PI / 64.0] {
         let error = refusal(&shifted_equator(start));
         assert!(
@@ -772,21 +800,64 @@ fn coincident_equators(major: f64) -> String {
     step.file(&faces)
 }
 
-/// A torus of major radius `major` split into two faces by its parallels
-/// at `z = ±half` on the outer side of the tube, the upper tagged
+/// A torus of major radius `major` split into two faces by two parallels,
+/// each given as its radius and height, the first tagged
 /// `FACE_OUTER_BOUND`, each face using both once, the other the opposite
-/// way (#2266 re-check 3).
-fn narrow_band(major: f64, half: f64) -> String {
-    let radius = major + half.mul_add(-half, MINOR * MINOR).sqrt();
+/// way (#2266 re-checks 3 and 4).
+fn parallel_pair(major: f64, upper: (f64, f64), lower: (f64, f64)) -> String {
     let mut step = Step::default();
     let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
     let torus = step.add(&format!("TOROIDAL_SURFACE('',#{axis},{major:?},{MINOR:?})"));
-    let upper = step.circle(radius, half, 0.0);
-    let lower = step.circle(radius, -half, 0.0);
+    let upper = step.circle(upper.0, upper.1, 0.0);
+    let lower = step.circle(lower.0, lower.1, 0.0);
     let mut faces = Vec::new();
     for forward in [false, true] {
         let outer = step.bound("FACE_OUTER_BOUND", upper, forward);
         let inner = step.bound("FACE_BOUND", lower, !forward);
+        faces.push(step.face(&[outer, inner], torus, true));
+    }
+    step.file(&faces)
+}
+
+/// A torus of major radius 1000 mm about `centre` split into two faces by
+/// its outer equator, tagged `FACE_OUTER_BOUND`, and a circle of the same
+/// centre and radius tilted 1e-6 off it, which crosses it twice; each face
+/// uses both once, the other the opposite way (#2266 re-check 4).
+fn tilted_equators(centre: [f64; 3]) -> String {
+    let (major, radius) = (1000.0, 1000.0 + MINOR);
+    let length = 8e-7_f64.hypot(6e-7).hypot(1.0);
+    let normal = [8e-7 / length, -6e-7 / length, 1.0 / length];
+    // The reference `+x` made square to the normal.
+    let reference = [
+        1.0 - normal[0] * normal[0],
+        -normal[0] * normal[1],
+        -normal[0] * normal[2],
+    ];
+    let reach = reference.iter().map(|c| c * c).sum::<f64>().sqrt();
+    let at = |direction: [f64; 3], scale: f64| {
+        [0, 1, 2].map(|i| centre[i] + radius * direction[i] / scale)
+    };
+    let mut step = Step::default();
+    let axis = step.placement(centre, [0.0, 0.0, 1.0]);
+    let torus = step.add(&format!("TOROIDAL_SURFACE('',#{axis},{major:?},{MINOR:?})"));
+    let first = step.framed_circle(
+        centre,
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        radius,
+        at([1.0, 0.0, 0.0], 1.0),
+    );
+    let second = step.framed_circle(
+        centre,
+        normal,
+        [1.0, 0.0, 0.0],
+        radius,
+        at(reference, reach),
+    );
+    let mut faces = Vec::new();
+    for forward in [false, true] {
+        let outer = step.bound("FACE_OUTER_BOUND", first, forward);
+        let inner = step.bound("FACE_BOUND", second, !forward);
         faces.push(step.face(&[outer, inner], torus, true));
     }
     step.file(&faces)

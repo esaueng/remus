@@ -5490,7 +5490,8 @@ impl<'a> StepBuilder<'a> {
     /// two rims of a band do: both one period of the same axis and none of
     /// the other (two parallels, or two meridians), or both one period of
     /// each (Villarceau circles of one family), and opposite ways; and they
-    /// do not meet. Any other pair (a parallel with a meridian, circles
+    /// do not meet, in space or on the torus (see [`circles_meet`]). Any
+    /// other pair (a parallel with a meridian, circles
     /// wound alike, Villarceau circles of the two families, two uses of one
     /// circle) is refused.
     ///
@@ -5546,12 +5547,19 @@ impl<'a> StepBuilder<'a> {
             return Ok(false);
         };
         let shape = |(u, v): (i32, i32)| (u != 0, v != 0);
-        // Rims meet only within the linear tolerance: two parallels a
-        // fraction of the surface residual apart are a narrow band's rims.
+        // Rims meet within the linear tolerance, in space or once projected
+        // onto the torus: two parallels a fraction of the surface residual
+        // apart along it are a narrow band's rims, and two such circles
+        // apart along its normal are one boundary.
         let touch = Tolerance::new().linear;
+        let on_surface = |point: Point3| {
+            surface
+                .project_point(point)
+                .and_then(|(u, v)| surface.evaluate(u, v))
+        };
         Ok(shape(first_turns) != (false, false)
             && first_turns == (-second_turns.0, -second_turns.1)
-            && !circles_meet(first, second, touch))
+            && !circles_meet(first, second, touch, on_surface))
     }
 
     /// Whether every bound is one closed circle edge.
@@ -10987,35 +10995,73 @@ fn circle_torus_turns(
     (about_axis, about_core)
 }
 
-/// Whether two whole circles come within `touch` of each other where one
-/// crosses the other's plane, or, lying within `touch` of one plane, where
-/// their discs' rims meet or coincide.
+/// Whether two whole circles meet: come within `touch` of each other, or
+/// land within `touch` of each other on the surface they bound a face of
+/// (`on_surface` maps a point to its projection on that surface).
 ///
-/// Two circles meet only on both planes, so circle `a` is checked where it
-/// crosses `b`'s plane (where it comes nearest the plane, when it only
-/// grazes it within `touch`).
-fn circles_meet(a: &Circle3D, b: &Circle3D, touch: f64) -> bool {
+/// A rim may lie off its surface by up to the classification residual, so
+/// two circles a residual apart are one boundary when the offset between
+/// them is along the surface normal (both project onto one curve), and a
+/// narrow band's two rims when it is along the surface. Each circle is read
+/// relative to `b`'s centre, so the test keeps its precision far from the
+/// origin. Two circles come together only on both planes or, where the
+/// planes are parallel, along the line of centres, so `a` is checked where
+/// it crosses `b`'s plane (where it comes nearest it, when it does not), or
+/// at both ends of its diameter along that line, against the nearest point
+/// of `b`; circles in one plane whose discs' rims cross meet.
+fn circles_meet(
+    a: &Circle3D,
+    b: &Circle3D,
+    touch: f64,
+    on_surface: impl Fn(Point3) -> Option<Point3>,
+) -> bool {
     let normal = b.u_axis().cross(b.v_axis());
     let x = a.u_axis() * a.radius();
     let y = a.v_axis() * a.radius();
-    let d = (a.center() - b.center()).dot(normal);
+    let apart = a.center() - b.center();
+    let d = apart.dot(normal);
     let (p, q) = (x.dot(normal), y.dot(normal));
     let amplitude = p.hypot(q);
-    if amplitude <= touch && d.abs() <= touch {
-        let apart = (a.center() - b.center()).length();
-        return apart >= (a.radius() - b.radius()).abs() - touch
-            && apart <= a.radius() + b.radius() + touch;
-    }
-    if d.abs() > amplitude + touch {
-        return false;
-    }
-    let middle = q.atan2(p);
-    let half = (-d / amplitude).clamp(-1.0, 1.0).acos();
-    [middle + half, middle - half].into_iter().any(|theta| {
-        let offset = a.center() + x * theta.cos() + y * theta.sin() - b.center();
+    // Points of `a`, relative to `b`'s centre, where the two come nearest.
+    let nearest = if amplitude <= touch {
+        let across = apart - normal * d;
+        let spread = across.length();
+        if d.abs() <= touch
+            && spread >= (a.radius() - b.radius()).abs() - touch
+            && spread <= a.radius() + b.radius() + touch
+        {
+            return true;
+        }
+        let toward = if spread > touch {
+            across * (1.0 / spread)
+        } else {
+            a.u_axis()
+        };
+        [apart + toward * a.radius(), apart - toward * a.radius()]
+    } else {
+        let middle = q.atan2(p);
+        let half = (-d / amplitude).clamp(-1.0, 1.0).acos();
+        [middle + half, middle - half].map(|theta| apart + x * theta.cos() + y * theta.sin())
+    };
+    nearest.into_iter().any(|offset| {
         let height = offset.dot(normal);
-        let across = (offset - normal * height).length() - b.radius();
-        height.hypot(across) <= touch
+        let radial = offset - normal * height;
+        let toward = if radial.length() > 0.0 {
+            radial * (1.0 / radial.length())
+        } else {
+            b.u_axis()
+        };
+        let on_b = toward * b.radius();
+        if (offset - on_b).length() <= touch {
+            return true;
+        }
+        match (
+            on_surface(b.center() + offset),
+            on_surface(b.center() + on_b),
+        ) {
+            (Some(from_a), Some(from_b)) => (from_a - from_b).length() <= touch,
+            _ => false,
+        }
     })
 }
 
