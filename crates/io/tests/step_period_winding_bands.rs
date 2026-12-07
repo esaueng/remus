@@ -458,6 +458,36 @@ fn torus_walls_between_two_parallels_import_as_bands() {
     }
 }
 
+/// Circles skewed by far less than the bound residual, but more than the
+/// linear tolerance the seam is held to, still have a vertex moved: the
+/// upper torus circle starting 1e-6 rad round (1.1e-5 mm), and the upper
+/// outer cylinder circle 1e-6 rad round (5e-6 mm), each import with that
+/// one vertex moved by the chord.
+#[test]
+fn circles_skewed_by_less_than_the_residual_are_moved() {
+    for upper_first in [false, true] {
+        let layout = Layout {
+            starts: [0.0, 1e-6, 0.0, 0.0],
+            upper_first,
+        };
+        let (ring, volume) = ring(true, layout);
+        let moves = reseated(&assert_imports(&ring, [2, 1, 1], volume));
+        assert_eq!(moves.len(), 1, "{moves:?}");
+        let radius = MAJOR + MINOR * HALF_SPAN.cos();
+        assert!(
+            (moves[0].1 - chord(radius, 0.0, 1e-6)).abs() < 1e-9,
+            "{moves:?}"
+        );
+
+        let moves = reseated(&assert_imports(&tube(layout), [2, 2, 0], TUBE_VOLUME));
+        assert_eq!(moves.len(), 1, "{moves:?}");
+        assert!(
+            (moves[0].1 - chord(OUTER, 0.0, 1e-6)).abs() < 1e-9,
+            "{moves:?}"
+        );
+    }
+}
+
 type Counts = (usize, usize, usize, usize, usize, usize);
 
 fn counts(topo: &Topology) -> Counts {
@@ -483,7 +513,8 @@ fn refusal(step: &str) -> IoError {
 }
 
 /// A loose edge from `vertex` to itself on a line, in no face, appended to
-/// `step`: an entity other than the circle's own edge that holds it.
+/// `step`: an entity other than the circle's own edge that holds it, numbered
+/// from `id`, its `EDGE_CURVE` `#(id + 4)`.
 fn hold(step: &str, vertex: u64, id: u64) -> String {
     let extra = format!(
         "#{id} = CARTESIAN_POINT('',(0.,0.,0.));\n#{} = DIRECTION('',(1.,0.,0.));\n\
@@ -517,14 +548,19 @@ fn a_circle_vertex_another_entity_holds_is_not_moved() {
     assert!(skewed.contains(&format!("#{} = VERTEX_POINT", lower.vertex)));
     assert!(skewed.contains(&format!("#{} = VERTEX_POINT", upper.vertex)));
 
-    for (held, free) in [(lower, upper), (upper, lower)] {
-        let moves = reseated(&assert_imports(
-            &hold(&skewed, held.vertex, 9001),
-            [2, 2, 0],
-            TUBE_VOLUME,
-        ));
-        assert_eq!(moves.len(), 1, "{moves:?}");
-        assert_eq!(moves[0].0, free.vertex);
+    // The holding edge numbered 9005, and numbered `u64::MAX`, an id the
+    // reference count must not mistake for "no referrer yet". Whether that
+    // id is visited before the circle's own edge depends on the entity
+    // map's order, which differs per import: read it many times.
+    for (edge_id, reads) in [(9005, 1), (u64::MAX, 16)] {
+        for (held, free) in [(lower, upper), (upper, lower)] {
+            let step = hold(&skewed, held.vertex, edge_id - 4);
+            for _ in 0..reads {
+                let moves = reseated(&assert_imports(&step, [2, 2, 0], TUBE_VOLUME));
+                assert_eq!(moves.len(), 1, "{moves:?}");
+                assert_eq!(moves[0].0, free.vertex);
+            }
+        }
     }
 
     let both = hold(&hold(&skewed, lower.vertex, 9001), upper.vertex, 9101);

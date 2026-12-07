@@ -5986,10 +5986,14 @@ impl<'a> StepBuilder<'a> {
             )
             | (FaceSurface::Cylinder(_), PeriodicWindingAxis::V) => "generator",
         };
-        if (on_generator(lower_uv, upper_uv)? - upper_point).length() > residual {
+        let skew = (on_generator(lower_uv, upper_uv)? - upper_point).length();
+        if skew > Tolerance::new().linear {
             // The file's circles start at different generators. A closed
             // circle that starts at a vertex nothing else holds may start
-            // anywhere along itself: move one onto the other's generator.
+            // anywhere along itself: move one onto the other's generator,
+            // however small the skew, so the seam meets both vertices
+            // within the linear tolerance. When neither can move, a skew
+            // within the bound residual is kept as before.
             let reseated = match self.reseat_closed_circle(
                 face_ref,
                 upper_oriented,
@@ -6017,7 +6021,8 @@ impl<'a> StepBuilder<'a> {
             };
             lower_uv = project(lower_point, "lower")?;
             upper_uv = project(upper_point, "upper")?;
-            if !reseated || (on_generator(lower_uv, upper_uv)? - upper_point).length() > residual {
+            let remaining = (on_generator(lower_uv, upper_uv)? - upper_point).length();
+            if !reseated && remaining > residual {
                 return Err(reject(&format!(
                     "the two circle seam vertices do not share one {generator}"
                 )));
@@ -6125,7 +6130,8 @@ impl<'a> StepBuilder<'a> {
     /// when the circle is a bare `CIRCLE` (no `SURFACE_CURVE` carrying
     /// pcurves placed by the vertex), its `VERTEX_POINT` is referenced by
     /// that one `EDGE_CURVE` alone, no edge the reader synthesized ends at
-    /// it, its edge is one whole turn, and `target` lies on the circle.
+    /// it, its edge is one whole turn, and `target` lies on the circle within
+    /// the linear tolerance.
     /// Returns the new vertex, or `None` when the circle cannot move.
     fn reseat_closed_circle(
         &mut self,
@@ -6163,7 +6169,7 @@ impl<'a> StepBuilder<'a> {
         }
         let parameter = circle.project(target);
         let point = circle.evaluate(parameter);
-        if (point - target).length() > FACE_BOUND_SURFACE_RESIDUAL + Tolerance::new().linear {
+        if (point - target).length() > Tolerance::new().linear {
             return Ok(None);
         }
         let old = self.topo.vertex(vertex)?;
@@ -6195,18 +6201,18 @@ impl<'a> StepBuilder<'a> {
             // Per vertex point: the entities referring to it, and the last
             // one counted, so an entity naming it twice (a closed edge's
             // start and end) counts once.
-            let mut counts: HashMap<u64, (usize, u64)> = entities
+            let mut counts: HashMap<u64, (usize, Option<u64>)> = entities
                 .iter()
                 .filter(|(_, entity)| entity.kind == EntityKind::VertexPoint)
-                .map(|(&id, _)| (id, (0, u64::MAX)))
+                .map(|(&id, _)| (id, (0, None)))
                 .collect();
             for (&referrer, entity) in entities {
                 for id in parse_refs_outside_strings(entity.attrs_str()) {
                     if let Some((count, last)) = counts.get_mut(&id)
-                        && *last != referrer
+                        && *last != Some(referrer)
                     {
                         *count += 1;
-                        *last = referrer;
+                        *last = Some(referrer);
                     }
                 }
             }
