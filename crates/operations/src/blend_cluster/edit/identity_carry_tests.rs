@@ -23,7 +23,7 @@ use crate::blend_cluster::{
 use crate::evolution::EvolutionMap;
 
 /// A unit hexagonal prism: (solid, top, bottom, sides in angular order).
-fn prism(topo: &mut Topology) -> (SolidId, FaceId, FaceId, Vec<FaceId>) {
+pub(super) fn prism(topo: &mut Topology) -> (SolidId, FaceId, FaceId, Vec<FaceId>) {
     let points: Vec<Point3> = (0..6)
         .map(|k| {
             let (sin, cos) = (f64::from(k) * std::f64::consts::FRAC_PI_3).sin_cos();
@@ -62,7 +62,7 @@ fn prism(topo: &mut Topology) -> (SolidId, FaceId, FaceId, Vec<FaceId>) {
     )
 }
 
-fn band(faces: Vec<FaceId>, supports: Vec<FaceId>) -> BlendMember {
+pub(super) fn band(faces: Vec<FaceId>, supports: Vec<FaceId>) -> BlendMember {
     let mut faces = faces;
     faces.compact_sort_unstable_by_key(|face| face.index());
     let mut supports = supports;

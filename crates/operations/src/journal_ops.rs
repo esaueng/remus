@@ -1061,8 +1061,11 @@ pub(crate) fn record_qualified_face_move(
     })
 }
 
-/// Resizes a cylindrical wall with construction history where available,
-/// or explicitly inferred face/boundary history through a recognized group.
+/// Resizes a cylindrical wall with construction history where available.
+///
+/// Through a recognized blend group the history is construction-derived
+/// when the group's own records name every rebuilt member, and explicitly
+/// inferred face/boundary history otherwise.
 ///
 /// Geometry validation and history recording form one transaction. Unsupported
 /// or ambiguous construction lineage remains explicitly unresolved.
@@ -1187,8 +1190,10 @@ pub fn replace_surface_journaled(
 /// Positive radii preserve uniquely proven face, edge and vertex correspondence.
 /// Zero removes the band with explicit merges and deletions. Multi-face regions
 /// and ambiguous boundaries refuse atomically on the local route. A recognized
-/// dependent group can instead rebuild with explicitly inferred member history;
-/// ambiguous boundary identities remain unresolved in that journal entry.
+/// dependent group can instead rebuild: with construction history when the
+/// group's own records name every rebuilt member, else with explicitly
+/// inferred member history. Ambiguous boundary identities remain unresolved
+/// in that journal entry.
 ///
 /// # Errors
 ///
@@ -1278,9 +1283,11 @@ pub(crate) fn resize_blend_journaled_with(
     })
 }
 
-// Group re-filleting infers face identities from qualified carriers and
-// support incidence. Boundary claims inherit that provenance; ambiguous
-// incidence is recorded explicitly instead of inventing an edge identity.
+// A group edit's face map is construction-derived when its records name
+// every rebuilt member, and otherwise infers member identities from
+// qualified carriers and support incidence (`blend_cluster::edit`). Boundary
+// claims inherit the map's provenance; ambiguous incidence is recorded
+// explicitly instead of inventing an edge identity.
 fn record_group_edit(
     topo: &mut Topology,
     pending: PendingOp,

@@ -46,10 +46,21 @@
 //! group that is not recognized, or cannot be removed to sharp, is not the
 //! route's to answer: it returns `None` and the caller keeps its own refusal.
 //!
-//! Face evolution is composed source to sharp to edited to result: member
-//! faces with a unique recognized successor retain their identity by support
-//! incidence. These correspondences are geometric inferences, never claimed
-//! as construction history. Ambiguous members remain deleted/generated.
+//! Face evolution is composed source to sharp to edited to result, which
+//! leaves every member deleted and every rebuilt blend generated. A member
+//! keeps its identity in one of two ways:
+//!
+//! - by record: when every step kept its construction record, a member is
+//!   the one face the re-blend built between that member's root supports
+//!   (`members_by_record`). Nothing of the result is read, and the map
+//!   stays construction history;
+//! - by support incidence, read from the result's adjacency and carriers
+//!   (`carry_member_identities`). That is a geometric inference, never
+//!   claimed as construction history.
+//!
+//! The records stand only when they name every identity the incidence
+//! reading carries; otherwise the map is the inferred one, as a whole.
+//! Ambiguous members remain deleted/generated either way.
 //!
 //! WASM module tier: `core` (reached from `resizeBlend` and
 //! `resizeCylindricalFace`).
@@ -1907,6 +1918,10 @@ mod source_cluster_tests;
 mod identity_carry_tests;
 
 #[cfg(test)]
+#[path = "edit/record_carry_tests.rs"]
+mod record_carry_tests;
+
+#[cfg(test)]
 #[path = "edit/cap_merge_tests.rs"]
 mod cap_merge_tests;
 
@@ -1917,8 +1932,10 @@ mod concave_chamfer_refusal_tests;
 /// Copy `built` from `work` into `topo` (inside a transaction), translating
 /// its face evolution from copy indices to the caller's through `inputs`
 /// (`(copy face index, source face index)`, ascending) and carrying member
-/// identities by support incidence. `before` is the group recognized on the
-/// source `solid` from the seed; `None` recognizes it here.
+/// identities: from the route's records where they prove every identity the
+/// support-incidence reading finds, else by that reading, as an inference
+/// (see the module docs). `before` is the group recognized on the source
+/// `solid` from the seed; `None` recognizes it here.
 pub(super) fn copy_out(
     topo: &mut Topology,
     solid: SolidId,
@@ -1954,7 +1971,23 @@ pub(super) fn copy_out(
             recognized.as_ref()
         };
         if let Some(before) = before {
-            carry_member_identities(topo, before, solid, output.solid, &mut evolution)?;
+            // What incidence infers, as before; and what the route's own
+            // records prove. The records stand, as construction history,
+            // only when they carry everything incidence would have.
+            let recorded = evolution
+                .origin
+                .is_exact()
+                .then(|| members_by_record(topo, before, &evolution));
+            let mut inferred = evolution.clone();
+            carry_member_identities(topo, before, solid, output.solid, &mut inferred)?;
+            match recorded {
+                Some(pairs) if covers(&pairs, &evolution, &inferred) => {
+                    for (source, target) in pairs {
+                        carry(&mut evolution, source, target);
+                    }
+                }
+                _ => evolution = inferred,
+            }
         }
         Ok::<_, OperationsError>((output, evolution))
     })?;
@@ -1966,9 +1999,137 @@ pub(super) fn copy_out(
     })
 }
 
+/// Member faces whose successor the route's own records name, as
+/// `(source face, result face)` pairs in ascending source order.
+///
+/// `map` is the route's composed construction record, before any member is
+/// carried: every member face deleted (the removal), every rebuilt blend
+/// face generated from the source faces its builder was told to build it
+/// between (the re-blend, read back through the removal and the edit). A
+/// member is the blend of one sharp feature, which lies on its root
+/// supports: the supports that are not members, with each support that is
+/// one (a band a corner patch rolls on) read as that band's own. The
+/// re-blend rounds exactly the sharp features the removal restored, so when
+/// one member has a set of root supports and one rebuilt face was built
+/// between exactly that set, the face is that member, rebuilt. No result
+/// geometry, adjacency or carrier is read.
+///
+/// A member of several curved faces, a set of root supports two members
+/// share, and a set two rebuilt faces share name nothing here.
+fn members_by_record(
+    topo: &Topology,
+    before: &BlendCluster,
+    map: &EvolutionMap,
+) -> Vec<(usize, usize)> {
+    // The root supports of each member, or `None` when its supports do not
+    // resolve to faces outside the group.
+    let roots: Vec<Option<BTreeSet<usize>>> = (0..before.members.len())
+        .map(|member| root_supports(before, member, &mut vec![member]))
+        .collect();
+    // Rebuilt faces by the source faces they were built between.
+    let mut sources_of: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for (&source, outputs) in &map.generated {
+        for &output in outputs {
+            sources_of.entry(output).or_default().insert(source);
+        }
+    }
+    let carried: BTreeSet<usize> = map.modified.values().flatten().copied().collect();
+    let mut built_between: BTreeMap<&BTreeSet<usize>, Vec<usize>> = BTreeMap::new();
+    for (&output, sources) in &sources_of {
+        if !carried.contains(&output) && !map.unresolved.contains_key(&output) {
+            built_between.entry(sources).or_default().push(output);
+        }
+    }
+    let mut pairs = Vec::new();
+    for (member, key) in before.members.iter().zip(&roots) {
+        let Some(key) = key else {
+            continue;
+        };
+        if roots
+            .iter()
+            .filter(|other| other.as_ref() == Some(key))
+            .count()
+            != 1
+        {
+            continue;
+        }
+        // A two-stripe corner's planar ledge is regenerated with its ball
+        // patch, which carries the corner (see `carry_member_identities`).
+        let mut curved = member.faces.iter().copied().filter(|&face| {
+            member.kind != BlendMemberKind::CornerPatch
+                || topo
+                    .face(face)
+                    .is_ok_and(|data| !matches!(data.surface(), FaceSurface::Plane { .. }))
+        });
+        let (Some(source), None) = (curved.next(), curved.next()) else {
+            continue;
+        };
+        if !map.deleted.contains(&source.index()) {
+            continue;
+        }
+        if let Some([target]) = built_between.get(key).map(Vec::as_slice) {
+            pairs.push((source.index(), *target));
+        }
+    }
+    pairs.compact_sort_unstable();
+    pairs
+}
+
+/// The faces outside the group that member `member`'s sharp feature lies
+/// on, reading a support that is itself a member as that member's own.
+/// `None` when a support leads back to a member already being read.
+fn root_supports(
+    before: &BlendCluster,
+    member: usize,
+    reading: &mut Vec<usize>,
+) -> Option<BTreeSet<usize>> {
+    let mut roots = BTreeSet::new();
+    for &support in &before.members.get(member)?.supports {
+        match before.member_of(support) {
+            None => {
+                roots.insert(support.index());
+            }
+            Some(inner) if reading.contains(&inner) => return None,
+            Some(inner) => {
+                reading.push(inner);
+                roots.extend(root_supports(before, inner, reading)?);
+                reading.pop();
+            }
+        }
+    }
+    (!roots.is_empty()).then_some(roots)
+}
+
+/// Whether `pairs` holds every member identity `inferred` carries beyond
+/// `composed`.
+fn covers(pairs: &[(usize, usize)], composed: &EvolutionMap, inferred: &EvolutionMap) -> bool {
+    inferred.modified.iter().all(|(source, images)| {
+        composed.modified.get(source) == Some(images)
+            || images
+                .iter()
+                .all(|image| pairs.binary_search(&(*source, *image)).is_ok())
+    })
+}
+
+/// Record that deleted member face `source` is rebuilt face `target`.
+fn carry(map: &mut EvolutionMap, source: usize, target: usize) {
+    map.generated
+        .values_mut()
+        .for_each(|outputs| outputs.retain(|&out| out != target));
+    map.generated.retain(|_, outputs| !outputs.is_empty());
+    map.unresolved.remove(&target);
+    map.deleted.remove(&source);
+    map.add_modified(source, target);
+}
+
 /// Match recognized members by their carrier kind and mapped supports.
 /// Radius and proximity are deliberately not identity keys: this operation
 /// edits radii, and neighbouring corner patches may be very close together.
+///
+/// This reads the result's adjacency and carriers, so whatever it binds is
+/// an inference and the map is marked as one. [`copy_out`] keeps the map
+/// construction-derived when the route's records prove the same identities
+/// (`members_by_record`).
 pub(super) fn carry_member_identities(
     topo: &Topology,
     before: &BlendCluster,
@@ -2129,13 +2290,7 @@ pub(super) fn carry_member_identities(
             if matches.iter().filter(|(_, image)| *image == target).count() != 1 {
                 continue;
             }
-            map.generated
-                .values_mut()
-                .for_each(|outputs| outputs.retain(|&out| out != target));
-            map.generated.retain(|_, outputs| !outputs.is_empty());
-            map.unresolved.remove(&target);
-            map.deleted.remove(&source);
-            map.add_modified(source, target);
+            carry(map, source, target);
             map.origin = crate::evolution::EvolutionOrigin::Geometry;
             changed = true;
         }
