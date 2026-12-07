@@ -220,6 +220,7 @@ Quick reference — find the right file for any task:
 | Oriented bounding box (PCA + SAT) | `obb.rs` |
 | Chord deviation arc discretization | `chord.rs` |
 | Gauss-Legendre quadrature | `quadrature.rs` |
+| Gauss–Kronrod rules (`gauss_kronrod_points`): the `(2m + 1)`-point extension of every Gauss order 1–20, its Gauss nodes the Gauss tables' bit for bit, generated in exact and 90-digit arithmetic by `scripts/generate-kronrod-tables.py` (`--check` verifies the committed table) | `quadrature/kronrod_table.rs` |
 | Operation tolerance and resource policy | `context.rs` |
 | Owned cache scopes: type-indexed cache parts and the thread's ambient scope (RFC 0009) | `context/cache.rs` |
 | Deterministic hashing (seed-stable maps/sets) | `det_hash.rs` |
