@@ -748,3 +748,245 @@ rows marked revision 2. The revision-5 prototype reads the holder with
 the same lines and the same shift from `main`; no holder face has a
 non-finite bound, and revisions 6 and 7 only add checks on values that
 are finite there.
+
+## 11. Implementation (stage 2)
+
+Stage 2 implements §3 with the changes below from the design above. The
+last four answer the implementation review.
+
+**Every reading of a sampled trim ends on the curved limits.** The design
+curved only the error-controlled rule. The operations suite then failed
+one oracle: a throated worm wheel read 2.9e-6 off its section integral,
+where `main` read 7e-9. Each of its 30 tooth flanks read its throat edge on
+the curved limit, 0.0019 lower in volume than on the chords. The torus tip
+patch across that edge, read by the analytic faces' trimmed rule, kept its
+chords. On `main` both sides read chords, and their chord errors cancel in
+the divergence sum. Curving one side removes the flank's error and leaves
+the torus's. The per-face oracles of §5 cannot see this.
+
+The knot-aligned fixed rule and the analytic faces' trimmed rule
+(`integrate_with_trimming`) now end their spans on the same limits, with
+their breaks, orders and line counts unchanged. Loops without sampler
+provenance still read their chords. The exact boundary readings
+(`cylinder_green`, `cone_green`, planar Green) are unchanged. They read
+the true edge, which the limits approximate better than the chords: the
+holder's NURBS edges mostly bound planes, whose Green reading is exact
+for polynomial NURBS edges, so there curving the NURBS side was already a
+gain.
+
+Closed-form volume oracles in the operations suite, relative error:
+
+| Body | `main` | Error-controlled rule curved alone | Every reading curved |
+|---|---:|---:|---:|
+| Throated worm wheel, 1 and 2 starts (worst) | 1.0e-7 | 2.9e-6 | 1.6e-7 |
+| Hindley wheel | 7.0e-8 | 7.3e-7 | 2.5e-8 |
+| Enveloping worm | 6.7e-7 | 3.7e-7 | 3.7e-7 |
+
+Ten other closed-form bodies (twisted, tapered and conical extrusions;
+spur, helical, herringbone, bevel and worm gears) read the same in all
+three columns. The worm wheel's worse start moves from 1.0e-7 to 1.6e-7;
+its other start moves from 7e-9 to 4.4e-8. Both stay well inside the
+test's 1e-6. `main`'s 7e-9 there owes something to cancellation, as the
+flank's own 7.8e-6 chord error shows.
+
+**The cap fallback reads the fixed rule, not `main`, bit for bit.** It
+keeps `main`'s breaks, order and line count, on the curved limits above.
+
+**Every reading but an area-only one refines as a full reading about a
+point of the face, and sums the caller's reading beside it.** The
+design refined about the caller's reference, on the groups the request
+asked for. The face cache re-references a volume term affinely and serves
+a volume request from a full entry, on the premise that the quadrature
+depends on neither. The review found both premises broken on the unit
+patch `(100u / (1 + 99u), v, 0)` at order 5:
+
+- About `(0, 0, −1e104)` the volume group's magnitude bound overflowed, the
+  attempt fell back, and the face read area 0.964 and volume 3.214e103. A
+  cache primed about `(0, 0, −1)` served area 1 and volume 3.333e103.
+- A signed-volume request refined on the volume group alone and kept its
+  reading, while the full request fell back, so the two public entry points
+  returned different volumes.
+
+The rule now refines about `R₀`, the carrier's point at the first vertex
+of the face's trim (on a periodic axis, that vertex's image in the
+parameter box), always on the full groups, so which cells split and
+whether it falls back depend on neither the reference nor the request.
+Every sample also adds the caller's reading about the caller's reference,
+by the fixed rule's own sample expressions and with its row's Kronrod
+weight folded in at the sample, as the fixed rule folds its `u` weight.
+Those sums decide nothing; the reading returned is theirs, with the area
+and vector area of the refinement, which do not depend on the reference.
+A volume-only reading takes a full reading's volume bit for bit. Area-only
+readings refine about the caller's reference as before: their one group
+does not depend on it.
+
+Two earlier versions of this fix moved the reading from `R₀` to the
+caller's reference after, by expanding each sum in `d = R − R₀`. The
+re-checks found the move itself to be the problem: it cancelled a bump
+under a hole into the reading, overflowed where a sum fitted, and, retried
+in units of a power of two, returned zero for a volume of `−3.3e-171`
+about `(1e160, 0, 1e-170)` and `NaN` for a mixed moment about
+`(4e154, 0.55, 0)`. Summing about the caller's reference has no move to
+go wrong. Its abscissae are not the fixed rule's, though, so a sum can
+still overflow where the fixed rule's does not (a Kronrod abscissa near
+`u = 0` on `(2u / (1 + u), v, 0)`, where the Jacobian nears 2, about
+`z = 9.05e307`), or lose its value to subnormal offsets (about
+`z = 1.3e-320`).
+
+Such a volume is the one read about `R₀`, moved to the caller's reference
+as `V₀ − (R − R₀) · N / 3` with the refinement's own vector area `N`, in
+units of a power of two near the shift's size where the plain product
+overflows (as the face cache moves a volume term, below). The volume is
+always this rule's: a third version of the fix took a volume it could not
+sum from the fixed rule, and the fourth re-check found that the face cache
+then moved the fixed rule's volume by this rule's vector area. On
+`(10u / (1 + 9u), v, 0)` with a sampled hole at order 2, the error-controlled
+rule sums its volume about `z = 1.61e307` but not about `z = 2.07e307`, so a
+cache primed about one and served about the other differed from the cold
+reading by 0.56% (`main`: 1.2e-14). One rule and one vector area now agree
+to rounding in either order. The moved volume is finite wherever the true
+volume fits (about `x = −3e307` on a `4 × 4` face, where the fixed rule's
+product overflows before its division), carries the digits a subnormal
+reference has (`4.12e-321` about `z = 1.3e-320`, where the fixed rule
+reads `4.74e-322`), and overflows where the true volume is past `f64`.
+
+A full request's other moments the rule cannot sum are the fixed rule's:
+after the error-controlled reading, the fixed rule reads the face again,
+and each moment that is not finite, or every moment after a sample's
+offset was subnormal, takes its value. The cache never moves those
+moments: it serves a full reading only from an identical entry. The area,
+vector area, volume and every decision stay the error-controlled rule's.
+A moment is therefore finite wherever the fixed rule's is, and where the
+error-controlled rule cannot form it, it is `main`'s. The second witness's
+mixed moment, `−4e307`, is `NaN` in the fixed rule too (`pₓ²` overflows in
+every sample), so it stays `NaN`.
+
+`R₀` decides only the refinement, so a poor `R₀` costs at most a fallback
+to the fixed rule. It was first the carrier's point at the middle of the
+parameter box, which may lie on a part of the carrier the trim cuts away,
+and then a trim vertex clamped into the box: a pocket written from
+`u = 2.8` on a face read over `[3, 3 + 2π]` put `R₀` on a bump `1e110`
+high inside the pocket, and the face fell back. The vertex is now first
+brought a whole period into the box.
+
+The face cache moves a volume term to another reference as
+`V − d · N / 3`. Where that overflows, it forms `d · N / 3` in units of a
+power of two near `d`'s size and scales it back, which serves the cold
+volume about `z = −1e307` from an entry about `+1e307`. Where the
+correction itself is past `f64` (`z = −3e307` to `+3e307` on a `4 × 4`
+sheet: `d · N / 3 ≈ 3.2e308`), the move is not finite. The cache serves a
+moved volume only when it is finite and otherwise integrates the request
+afresh. The fifth re-check primed a cache
+where the holed sheet's volume is past `f64` (`z = 9.453e307` on the sheet
+scaled by `√6`), and moving `−∞` served `−∞` about `z = 3e307`, where the
+volume is `−5.7e307`; the sixth moved a finite entry across a shift whose
+`x` overflows (`1e308` to `−1e308`), which read `∞ · 0 = NaN` against the
+zero `x` component of the vector area.
+
+**The counting pass counts the chords' lines too.** `main` counted the
+lines its chord spans need and refused a face over the budget. The curved
+limits keep the chords' cuts, but a span's knot pieces can differ by one
+on a row where the limit and the chord fall either side of a `v` knot. The
+review built a face `main` counted at 262 145 lines, one past its cap,
+that the curved count admitted at 262 144. The pass now counts both and
+refuses when either is over, so every face `main` refused is refused.
+
+**Orders past the Gauss tables are clamped before the Kronrod pairing,**
+as the fixed rule clamps them; `usize::MAX` overflowed `2p` in debug
+builds.
+
+**Limits are fitted in each face's own chart.** Two faces sharing a
+sampled edge read it on the same limit when both chart it along the same
+parameter. When one face charts the edge as `v(u)` and the other as
+`u(v)`, each fits its own monotone cubic, and the two agree only to their
+deviation from the chords, `O(h³)`. The review's witness, a unit square at
+`z = 1` split along `y = (x + 127x²)/128` on affine carriers `(u, v, 1)`
+and `(v, u, 1)`, overcounts the square's volume by 2.6e-8 where chords
+agree to rounding. On curved carriers chords do not agree either: their
+images on two carriers differ at `O(h²)`. This is within the accuracy the
+holder measurements state and is left as it is; a shared limit per edge
+would need the limits fitted in model space, outside this stage.
+
+**Error control runs only where it reads fewer rows.** The design ran it
+on every knot-aligned face. The operations suite's helical gear guard then
+failed: its 120 flank faces are untrimmed rectangles, whose fixed rule
+already reads one row set per knot cell, and the Kronrod pairing read
+`2m + 1` rows per cell where the fixed rule read `m`, 280 320 lines against
+`main`'s 163 840. The rule now returns no reading, before any row is read,
+for a face whose trim does not split its parameter box, and for any face
+whose first Kronrod rows (`2m + 1` per cell over its smooth breaks) are no
+fewer than the fixed rule's rows (`m` per cell over its own breaks). Such a
+face is read by the fixed rule as before, and counted neither as an
+error-controlled face nor as a fallback. The gate reads only break counts,
+so it depends on neither the reference nor the request. On the holder it
+leaves 23 of 32 faces to error control; the fixed rule reads the other
+nine in fewer lines, and the shift from `main` stays within the bounds
+below (worst face area 3.8e-8, volume 1.5e-7).
+
+**The curved limits' own cost.** Reading every sampled trim on its limits
+(the first change) cost the gear's 40 cylinder lands, which are read by
+the fixed rule on sampled helix trims, more than half again of their
+reading: the certificate sorted every segment three times with a boxed
+comparator on every reading, the row reading's tuple sort went through the
+same comparator, and the sample loop lost an inlining boundary. The
+certificate now sorts its segments once and merges the period copies
+(and leaves out copies that cannot meet an unshifted segment, on a trim
+spanning less than a period), and the hot sorts use the standard library.
+A differential oracle compares the sweep with every pair of segments at
+every period shift. What remains is reading two values per crossing: the
+gear's volume reads about 6% slower than on `main` (see the timing table
+below).
+
+The re-check found that the certificate compared segments of different
+loops at one `u`, while each loop brings a row's `u` into its own period
+window and rounds it there. A band whose window starts at `−3` reads a row
+at `0.81 ulp(2π)` as `1 ulp(2π)`, and with segments `ulp(2π)` long its
+cubic rose above a hole's chord that its own chord stayed below. Segments
+of different loops on a periodic axis are now compared over extents a
+reach `16 ε (2 max|u| + 4π)` wider, and their gap must also clear what
+their chords move over that reach; segments of one loop are read at one
+`u` and compared as before. The allowance is `ε`-sized for any segment
+not itself a few `ε` long. The second re-check found two bands whose
+windows start two periods apart (at `6.2` and `0.2 − 2π`), which read one
+row two periods apart, where the sweep compares copies a period apart
+only. Each loop's segments are now moved by the whole periods that bring
+its window within half a period of the first loop's, so any two loops
+read one row at most a period apart. A segment keeps the shape it has
+where its loop reads it; one shorter than the rounding where it is moved
+collapses onto one `u` and is then taken to conflict with whatever it
+meets.
+
+On the holder, the first change moves no NURBS face's reading by more
+than 3.2e-16 and the volume by 5.1e-12; the later ones move none by more
+than the volume's 1.2e-12. The shift from `main` is that of §5.1. Gauss
+lines, `main` against stage 2:
+
+| Workload | `main` | Stage 2 | Ratio |
+|---|---:|---:|---:|
+| Validation | 451 094 | 97 379 | 4.6× |
+| Volume | 721 747 | 327 833 | 2.2× |
+| Mass | 721 762 | 136 384 | 5.3× |
+| Face move | 451 094 | 97 379 | 4.6× |
+| Helical gear volume | 163 840 | 163 840 | 1.0× |
+
+Volume and validation read more lines than §5.1's prototype because their
+volume-only readings now refine on every group.
+
+Wall time, native `release` medians, `main` at `a201c38` against stage 2
+on the same machine, run interleaved:
+
+| Workload | `main` | Stage 2 | Ratio |
+|---|---:|---:|---:|
+| Holder validation | 266.5 ms | 143.2 ms | 1.86× |
+| Holder volume | 382.0 ms | 259.6 ms | 1.47× |
+| Holder mass | 647.0 ms | 301.0 ms | 2.15× |
+| Holder face move | 288.2 ms | 166.0 ms | 1.74× |
+| Helical gear volume | 105.3 ms | 111.9 ms | 0.94× |
+
+Volume still pays for `solid_volume`'s order-3/5 guard (§4); stage 3
+removes it.
+
+The error estimates are estimates. On a hole of radius 0.1 on the steep
+carrier with weights `1 : 2`, the order-5 reading passes its estimates
+6.6e-8 off in area against the order-20 fixed rule on the same limits;
+orders 3 and 8 read it within 3.3e-10.
