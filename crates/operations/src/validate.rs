@@ -196,6 +196,43 @@ fn face_connectivity_components<V: std::ops::Deref<Target = [remus_topology::fac
     components
 }
 
+/// Which edge-connected components the component checks read as outer
+/// material, as opposed to cavity.
+///
+/// A component is cavity when it carries a face of an inner shell, or when
+/// every one of its faces is in `declared` (see
+/// [`validate_solid_with_cavity_faces`]). Declaring part of a component
+/// exempts nothing.
+struct OuterComponents {
+    outer_shell: std::collections::HashSet<usize>,
+    declared: std::collections::HashSet<usize>,
+}
+
+impl OuterComponents {
+    fn new(
+        topo: &Topology,
+        solid: SolidId,
+        declared: &[FaceId],
+    ) -> Result<Self, crate::OperationsError> {
+        Ok(Self {
+            outer_shell: topo
+                .shell(topo.solid(solid)?.outer_shell())?
+                .faces()
+                .iter()
+                .map(|f| f.index())
+                .collect(),
+            declared: declared.iter().map(|f| f.index()).collect(),
+        })
+    }
+
+    fn is_outer(&self, component: &[FaceId]) -> bool {
+        component
+            .iter()
+            .all(|f| self.outer_shell.contains(&f.index()))
+            && !component.iter().all(|f| self.declared.contains(&f.index()))
+    }
+}
+
 /// Whether any two OUTER-shell face components materially overlap in space.
 ///
 /// The hazard is NESTING — a tool fragment left closed but floating inside the
@@ -233,9 +270,8 @@ fn outer_components_materially_overlap(
     solid: SolidId,
     components: &[Vec<remus_topology::face::FaceId>],
     component_genus_2: &[i64],
+    cavity_faces: &[FaceId],
 ) -> Result<bool, crate::OperationsError> {
-    use std::collections::HashSet;
-
     // Keep strict validation safe for untrusted models. A spatial index alone
     // cannot bound the worst case because arbitrarily many component AABBs can
     // be mutually nested. Exceeding this budget fails closed, preserving the
@@ -243,18 +279,12 @@ fn outer_components_materially_overlap(
     // time on a crafted solid.
     const MAX_COMPONENT_PAIR_CHECKS: usize = 4_096;
 
-    let solid_data = topo.solid(solid)?;
-    let outer_faces: HashSet<usize> = topo
-        .shell(solid_data.outer_shell())?
-        .faces()
-        .iter()
-        .map(|f| f.index())
-        .collect();
+    let outer = OuterComponents::new(topo, solid, cavity_faces)?;
 
     // (index into `components`, AABB, genus*2) for each outer-shell component.
     let mut boxes: Vec<(usize, remus_math::aabb::Aabb3, i64)> = Vec::new();
     for (ci, comp) in components.iter().enumerate() {
-        if !comp.iter().all(|f| outer_faces.contains(&f.index())) {
+        if !outer.is_outer(comp) {
             continue; // cavity component — containment is expected
         }
         let genus_2 = component_genus_2.get(ci).copied().unwrap_or(0);
@@ -400,9 +430,9 @@ fn outer_components_internal_wall(
     topo: &Topology,
     solid: SolidId,
     components: &[Vec<FaceId>],
+    cavity_faces: &[FaceId],
 ) -> Result<Option<(FaceId, FaceId)>, crate::OperationsError> {
     use remus_check::distance::PlanarTrim;
-    use std::collections::HashSet;
 
     const MAX_FACE_PAIR_CHECKS: usize = 4_096;
     const MAX_SAMPLES_PER_FACE: usize = 256;
@@ -416,17 +446,11 @@ fn outer_components_internal_wall(
     }
 
     let tol = Tolerance::new().linear;
-    let solid_data = topo.solid(solid)?;
-    let outer_faces: HashSet<usize> = topo
-        .shell(solid_data.outer_shell())?
-        .faces()
-        .iter()
-        .map(|f| f.index())
-        .collect();
+    let outer = OuterComponents::new(topo, solid, cavity_faces)?;
 
     let mut planar = Vec::new();
     for (ci, comp) in components.iter().enumerate() {
-        if !comp.iter().all(|f| outer_faces.contains(&f.index())) {
+        if !outer.is_outer(comp) {
             continue;
         }
         for &fid in comp {
@@ -957,7 +981,8 @@ pub fn validate_solid_with_budget_probes(
     options: &ValidationOptions,
 ) -> Result<(ValidationReport, ValidateBudgetProbes), crate::OperationsError> {
     let mut shells = Vec::new();
-    let report = validate_solid_observed(topo, solid, options, &mut |probe| shells.push(probe))?;
+    let report =
+        validate_solid_observed(topo, solid, options, &[], &mut |probe| shells.push(probe))?;
     Ok((report, ValidateBudgetProbes { shells }))
 }
 
@@ -976,7 +1001,37 @@ pub fn validate_solid_with_options(
     solid: SolidId,
     options: &ValidationOptions,
 ) -> Result<ValidationReport, crate::OperationsError> {
-    validate_solid_observed(topo, solid, options, &mut |_| {})
+    validate_solid_observed(topo, solid, options, &[], &mut |_| {})
+}
+
+/// [`validate_solid`] for a solid that stores cavity faces in its outer shell.
+///
+/// `shell` keeps the closed hollow's cavity skin in the outer shell beside
+/// the outside skin, so the two skins are separate edge-connected components
+/// of one shell, and the check that vetoes one outer component nested inside
+/// another (a boolean's tool fragment left floating in the stock) reports the
+/// correct hollow as a disconnected shell. Each face in `cavity_faces` is read
+/// as if it were stored in an inner shell: a component of such faces is
+/// exempt from that veto and from the internal-wall check, as a cavity shell's
+/// components are. Every other check runs unchanged on every face, the
+/// declared ones included: each component closed and Euler-consistent, shell
+/// orientation, loop containment and nesting parity, edge and wire checks.
+///
+/// # Errors
+///
+/// Returns an error if topology lookups fail.
+pub(crate) fn validate_solid_with_cavity_faces(
+    topo: &Topology,
+    solid: SolidId,
+    cavity_faces: &[FaceId],
+) -> Result<ValidationReport, crate::OperationsError> {
+    validate_solid_observed(
+        topo,
+        solid,
+        &ValidationOptions::default(),
+        cavity_faces,
+        &mut |_| {},
+    )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -984,6 +1039,7 @@ fn validate_solid_observed(
     topo: &Topology,
     solid: SolidId,
     options: &ValidationOptions,
+    cavity_faces: &[FaceId],
     observe: &mut impl FnMut(ShellOrientationProbe),
 ) -> Result<ValidationReport, crate::OperationsError> {
     let mut issues = Vec::new();
@@ -1322,8 +1378,13 @@ fn validate_solid_observed(
     // per-component Euler evaluation already accepts for higher-genus
     // components.
     if components.len() > 1 {
-        let overlapping =
-            outer_components_materially_overlap(topo, solid, &components, &component_genus_2)?;
+        let overlapping = outer_components_materially_overlap(
+            topo,
+            solid,
+            &components,
+            &component_genus_2,
+            cavity_faces,
+        )?;
         if !(components_euler_ok && boundary_edges == 0 && !overlapping) {
             let unreachable = faces.len() - components.first().map_or(0, Vec::len);
             issues.push(ValidationIssue {
@@ -1332,7 +1393,9 @@ fn validate_solid_observed(
                     "shell is disconnected: {unreachable} face(s) not reachable from first face"
                 ),
             });
-        } else if let Some((fa, fb)) = outer_components_internal_wall(topo, solid, &components)? {
+        } else if let Some((fa, fb)) =
+            outer_components_internal_wall(topo, solid, &components, cavity_faces)?
+        {
             // Components that meet face to face are not a tangent union: the
             // shell carries a zero-thickness internal wall (#1738).
             issues.push(ValidationIssue {
