@@ -440,10 +440,11 @@ fn assert_refused(step: &str, label: &str, detail: &str) {
     );
 }
 
-/// The solid a closed cone lands in is strictly validated: a rim bound
-/// written the wrong way round, and a shell of two copies of the cone face
-/// (one reversed) sharing the apex loop, refuse typed instead of returning
-/// an invalid solid.
+/// What a closed cone adds to its solid is checked: a rim bound written the
+/// wrong way round (the rim then runs the same way in both its faces), and
+/// a shell of two copies of the cone face (one reversed) sharing the apex
+/// loop (two seams end at the apex), refuse typed instead of returning an
+/// invalid solid.
 #[test]
 fn a_cone_closed_at_its_apex_lands_only_in_a_valid_solid() {
     let (step, map) = cone_with_apex_loop();
@@ -456,7 +457,7 @@ fn a_cone_closed_at_its_apex_lands_only_in_a_valid_solid() {
         rim_bound,
         &map[&rim_bound].replacen(".T.)", ".F.)", 1),
     );
-    assert_refused(&flipped, "flipped rim bound", "strict validation");
+    assert_refused(&flipped, "flipped rim bound", "not once each way");
 
     let (shell, shell_body) = find(&map, "CLOSED_SHELL(");
     let copy = match map[&face].strip_suffix(".T.)") {
@@ -472,7 +473,25 @@ fn a_cone_closed_at_its_apex_lands_only_in_a_valid_solid() {
     assert_refused(
         &doubled,
         "two cone faces on one apex loop",
-        "strict validation",
+        "its rim circle is used 2 times forward",
+    );
+    // The copy keeps the face's sense and reverses its rim bound instead:
+    // the rim is then used once each way, and the second seam at the apex
+    // refuses.
+    let reversed_bound = map[&rim_bound].replacen(".T.)", ".F.)", 1);
+    let copy = map[&face].replacen(&format!("#{rim_bound}"), "#9011", 1);
+    let doubled = replace_entity(
+        &append_entities(
+            &step,
+            &format!("#9010 = {copy};\n#9011 = {reversed_bound};\n"),
+        ),
+        shell,
+        &format!("CLOSED_SHELL('', (#{face}, #9010))"),
+    );
+    assert_refused(
+        &doubled,
+        "two cone faces on one apex loop, the rim reversed",
+        "another edge of the solid ends at its apex vertex",
     );
 }
 
@@ -562,41 +581,47 @@ fn a_cone_with_a_negative_reference_radius_is_not_closed() {
         "negative radius in micrometres",
         "negative reference radius",
     );
+    // Below the smallest subnormal, the literal parses to `-0.0`.
+    let below = replace_entity(&step, surface, &body.replacen("0.0E0", "-1.E-400", 1));
+    assert_refused(&below, "radius parsed as -0", "negative reference radius");
 }
 
-/// The validation a closed cone triggers is bounded: a solid of more than
-/// 16 384 faces (here the cone and 16 384 copies of its base) refuses with a
-/// typed limit before the validator runs.
+/// The writer's cone with its axis reversed, so the rim lies on the
+/// carrier's lower nappe, closes at its apex. A rim pcurve there is refused:
+/// cone pcurves are read in the kernel's chart, which would bind it half a
+/// turn from the rim's vertex (#2244).
 #[test]
-fn validating_a_closed_cone_is_bounded_by_the_solids_face_count() {
+fn a_lower_nappe_rim_closes_but_its_pcurve_is_refused() {
     let (step, map) = cone_with_apex_loop();
-    let (face, _) = cone_face(&map);
-    let (plane, _) = find(&map, "PLANE(");
-    let (&base, base_body) = map
+    let (surface, body) = find(&map, "CONICAL_SURFACE(");
+    let placement = refs(&body)[0];
+    let axis = refs(&map[&placement])[1];
+    let lower = replace_entity(&step, axis, "DIRECTION('', (0., 0., 1.))");
+    let (topo, solid) = import_one(&lower);
+    assert_sound(&topo, solid, PI * 16.0);
+
+    let (circle, _) = find(&map, "CIRCLE(");
+    let (&rim_edge, rim_body) = map
         .iter()
-        .find(|(_, body)| body.starts_with("ADVANCED_FACE(") && refs(body).last() == Some(&plane))
+        .find(|(_, body)| body.starts_with("EDGE_CURVE(") && refs(body)[2] == circle)
         .unwrap();
-    let (shell, _) = find(&map, "CLOSED_SHELL(");
-    let copies: Vec<u64> = (0..16_384).map(|index| 20_000 + index).collect();
-    let extra = copies
-        .iter()
-        .map(|id| format!("#{id} = {base_body};\n"))
-        .collect::<Vec<_>>()
-        .concat();
-    let faces: Vec<String> = [face, base]
-        .iter()
-        .chain(&copies)
-        .map(|id| format!("#{id}"))
-        .collect();
-    let large = replace_entity(
-        &append_entities(&step, &extra),
-        shell,
-        &format!("CLOSED_SHELL('', ({}))", faces.join(", ")),
+    let with_pcurve = replace_entity(
+        &append_entities(
+            &lower,
+            &format!(
+                "#9010 = CARTESIAN_POINT('', (0., -5.));\n\
+                 #9011 = DIRECTION('', (1., 0.));\n\
+                 #9012 = VECTOR('', #9011, 1.);\n\
+                 #9013 = LINE('', #9010, #9012);\n\
+                 #9014 = ( GEOMETRIC_REPRESENTATION_CONTEXT(2) \
+                 PARAMETRIC_REPRESENTATION_CONTEXT() REPRESENTATION_CONTEXT('2D SPACE','') );\n\
+                 #9015 = DEFINITIONAL_REPRESENTATION('', (#9013), #9014);\n\
+                 #9016 = PCURVE('', #{surface}, #9015);\n\
+                 #9017 = SURFACE_CURVE('', #{circle}, (#9016), .PCURVE_S1.);\n"
+            ),
+        ),
+        rim_edge,
+        &rim_body.replacen(&format!("#{circle},"), "#9017,", 1),
     );
-    let error = refusal(&large);
-    assert!(
-        matches!(&error, IoError::LimitExceeded { resource, limit: 16_384, actual: 16_386 }
-            if resource.contains("closing a cone at its apex")),
-        "{error:?}"
-    );
+    assert_refused(&with_pcurve, "lower-nappe rim pcurve", "lower nappe");
 }

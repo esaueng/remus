@@ -642,7 +642,7 @@ use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point2, Point3, Vec2, Vec3};
 use remus_operations::heal::merge_split_rim_arcs;
 use remus_operations::measure::{mass_properties, solid_bounding_box, solid_surface_area};
-use remus_operations::validate::{InnerLoopNesting, validate_solid, wire_loop_nesting_report};
+use remus_operations::validate::{InnerLoopNesting, wire_loop_nesting_report};
 use remus_topology::coedge::CoedgeId;
 use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::face::{Face, FaceSurface};
@@ -678,11 +678,6 @@ const MAX_PROJECTED_NURBS_RECOVERY_TOLERANCE_MM: f64 = 1.0e-6;
 const UNTRIMMED_RECOVERY_FOOT_SEPARATION_FRACTION: f64 = 1.0e-9;
 #[cfg(test)]
 const NURBS_DOMAIN_BISECTION_STEPS: usize = 96;
-/// Faces a solid may have when it is strictly validated because it gained a
-/// cone face closed at its apex. Some of the validator's passes compare
-/// faces pairwise; this keeps that work bounded on hostile input (about
-/// `1.3e8` cheap comparisons at the cap). A larger such solid refuses.
-const MAX_APEX_VALIDATED_FACES: usize = 16_384;
 
 /// A non-fatal, machine-actionable diagnostic produced during STEP import.
 #[derive(Debug, Clone, PartialEq)]
@@ -3483,6 +3478,17 @@ struct PendingPcurveUse {
     pcurve_ref: Option<u64>,
 }
 
+/// A cone face the reader closed at its apex vertex loop, for
+/// [`StepBuilder::check_apex_closures`].
+#[derive(Clone, Copy)]
+struct ApexClosure {
+    loop_ref: u64,
+    face_ref: u64,
+    rim: remus_topology::edge::EdgeId,
+    seam: remus_topology::edge::EdgeId,
+    apex: VertexId,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PcurveTransform {
     origin: Point2,
@@ -3692,10 +3698,9 @@ struct StepBuilder<'a> {
     face_origin_log: Vec<FaceOriginChange>,
     /// Vertices the corner placement moved so far.
     vertices_placed: usize,
-    /// `(VERTEX_LOOP, ADVANCED_FACE)` of every cone face closed at its apex
-    /// so far; a solid that gains one is strictly validated before it is
-    /// returned (see [`Self::close_cone_at_apex_vertex`]).
-    apex_closures: Vec<(u64, u64)>,
+    /// Every cone face closed at its apex so far; a solid that gains one is
+    /// checked by [`Self::check_apex_closures`] before it is returned.
+    apex_closures: Vec<ApexClosure>,
     /// Whether vertex points are being placed on their carriers' corners
     /// (the one rebuild of a solid whose edge import failed).
     placing_vertices_on_carriers: bool,
@@ -4090,34 +4095,8 @@ impl<'a> StepBuilder<'a> {
         }
 
         let solid_id = self.topo.add_solid(Solid::new(shell_id, inner_shells));
-        if let Some(&(loop_ref, face_ref)) = self.apex_closures.get(apex_closures) {
-            // A cone closed at its apex is the reader's own construction, not
-            // the file's: the solid it closes is returned only when it passes
-            // strict validation (a rim bound written the wrong way round, or
-            // two faces sharing one apex loop, refuse here).
-            let faces = remus_topology::explorer::solid_faces(self.topo, solid_id)?.len();
-            if faces > MAX_APEX_VALIDATED_FACES {
-                return Err(IoError::LimitExceeded {
-                    resource: "faces of a STEP solid validated after closing a cone at its apex",
-                    limit: MAX_APEX_VALIDATED_FACES,
-                    actual: faces,
-                });
-            }
-            let report = validate_solid(self.topo, solid_id)?;
-            if let Some(issue) = report
-                .issues
-                .iter()
-                .find(|issue| issue.severity == remus_operations::validate::Severity::Error)
-            {
-                return Err(IoError::UnsupportedEntity {
-                    entity: format!(
-                        "VERTEX_LOOP #{loop_ref} bounding ADVANCED_FACE #{face_ref}: the cone \
-                         face closed at its apex leaves MANIFOLD_SOLID_BREP #{brep_id} failing \
-                         strict validation ({})",
-                        issue.description
-                    ),
-                });
-            }
+        if self.apex_closures.len() > apex_closures {
+            self.check_apex_closures(brep_id, solid_id, apex_closures)?;
         }
         let name_attrs = if is_complex {
             find_exact_composite_component(&attrs, "REPRESENTATION_ITEM")
@@ -4722,6 +4701,68 @@ impl<'a> StepBuilder<'a> {
         Ok(face_id)
     }
 
+    /// Checks the cone faces closed at their apex while `solid` was built
+    /// (`self.apex_closures[from..]`), in one pass over its coedges.
+    ///
+    /// The face, its seam and its apex vertex are the reader's own
+    /// construction, not the file's, so what they add to the solid is
+    /// certified here: the rim circle is used exactly twice in the solid,
+    /// once each way (its two faces agree on the shell's orientation), and
+    /// the apex vertex lies on no edge but the new seam (no other face meets
+    /// the point). A rim bound written the wrong way round, or two faces
+    /// closed on one apex loop, refuse here. The work is linear in the
+    /// solid's coedges, which the import's entity budget bounds.
+    fn check_apex_closures(
+        &self,
+        brep_id: u64,
+        solid: SolidId,
+        from: usize,
+    ) -> Result<(), IoError> {
+        let closures = &self.apex_closures[from..];
+        let mut rim_uses = vec![[0_usize; 2]; closures.len()];
+        let mut apex_edges = vec![0_usize; closures.len()];
+        for face_id in remus_topology::explorer::solid_faces(self.topo, solid)? {
+            let face = self.topo.face(face_id)?;
+            for &loop_id in face.boundary_loops() {
+                for &coedge_id in self.topo.face_loop(loop_id)?.coedges() {
+                    let coedge = self.topo.coedge(coedge_id)?;
+                    let edge = self.topo.edge(coedge.edge())?;
+                    for (index, closure) in closures.iter().enumerate() {
+                        if coedge.edge() == closure.rim {
+                            rim_uses[index]
+                                [usize::from(coedge.is_forward() == face.is_reversed())] += 1;
+                        }
+                        if coedge.edge() != closure.seam
+                            && (edge.start() == closure.apex || edge.end() == closure.apex)
+                        {
+                            apex_edges[index] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for ((closure, uses), others) in closures.iter().zip(&rim_uses).zip(&apex_edges) {
+            let refuse = |detail: &str| IoError::UnsupportedEntity {
+                entity: format!(
+                    "VERTEX_LOOP #{} bounding ADVANCED_FACE #{}: the cone face closed at its apex \
+                     does not close MANIFOLD_SOLID_BREP #{brep_id}: {detail}",
+                    closure.loop_ref, closure.face_ref
+                ),
+            };
+            if *uses != [1, 1] {
+                return Err(refuse(&format!(
+                    "its rim circle is used {} times forward and {} times reversed in the solid, \
+                     not once each way",
+                    uses[0], uses[1]
+                )));
+            }
+            if *others != 0 {
+                return Err(refuse("another edge of the solid ends at its apex vertex"));
+            }
+        }
+        Ok(())
+    }
+
     /// Closes a pointed cone face written with its apex as a `VERTEX_LOOP`.
     ///
     /// A drill point is commonly exported as one `ADVANCED_FACE` on a
@@ -4746,9 +4787,11 @@ impl<'a> StepBuilder<'a> {
     /// rim's vertex, each within the tolerance of a generator's ends). The
     /// cone's STEP reference radius must not be negative (ISO 10303-42
     /// forbids it; elsewhere the reader reads it as zero). Every other
-    /// vertex-loop bound is refused, typed and naming the loop, and the
-    /// solid a closed face lands in is strictly validated before it is
-    /// returned ([`Self::build_solid`]).
+    /// vertex-loop bound is refused, typed and naming the loop, and what the
+    /// closed face adds to its solid is checked before the solid is returned
+    /// ([`Self::check_apex_closures`]). A rim with a pcurve on the cone's
+    /// lower nappe is refused: cone pcurves are read in the kernel's chart,
+    /// which binds them half a turn away there (#2244).
     fn close_cone_at_apex_vertex(
         &mut self,
         face_ref: u64,
@@ -4886,6 +4929,12 @@ impl<'a> StepBuilder<'a> {
             });
         };
         let circle_pending = *circle_pending;
+        if height < 0.0 && circle_pending.pcurve_ref.is_some() {
+            return Err(refuse(
+                "the circle lies on the cone's lower nappe and carries a pcurve, which the \
+                 reader cannot yet place there",
+            ));
+        }
 
         // One seam edge and one wire.
         self.reserve_entities(2)?;
@@ -4910,7 +4959,13 @@ impl<'a> StepBuilder<'a> {
         };
         pending_by_wire.insert(wire, vec![circle_pending, synthesized, synthesized]);
         candidate.wire = wire;
-        self.apex_closures.push((loop_ref, face_ref));
+        self.apex_closures.push(ApexClosure {
+            loop_ref,
+            face_ref,
+            rim: circle_use.edge(),
+            seam,
+            apex: apex_vertex,
+        });
         Ok(())
     }
 
@@ -7406,7 +7461,9 @@ impl<'a> StepBuilder<'a> {
             return Ok(false);
         }
         let radius = required_real_attribute("CONICAL_SURFACE", surface_ref, &slots, 2, "radius")?;
-        Ok(radius.is_nan() || radius < 0.0)
+        // The sign bit, so a negative radius that parses to `-0.0` (a
+        // literal below the smallest subnormal) is still negative.
+        Ok(radius.is_nan() || radius.is_sign_negative())
     }
 
     fn pcurve_transform(
