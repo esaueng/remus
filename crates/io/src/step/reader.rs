@@ -12838,13 +12838,29 @@ const TESSELLATED_BODY_TYPES: [&str; 4] = [
     "COMPLEX_TRIANGULATED_SURFACE_SET",
 ];
 
-/// Whether `entity` is an instance of `name`: its type for a simple
-/// instance, one of its components for a complex one (an AP242
-/// `REPOSITIONED_TESSELLATED_ITEM` shell is written as a complex instance).
-fn is_instance_of(entity: &StepEntity<'_>, name: &str) -> bool {
+/// Whether `entity` is an instance of one of `names` (upper case): its
+/// type for a simple instance, one of its components for a complex one (an
+/// AP242 `REPOSITIONED_TESSELLATED_ITEM` shell is written as a complex
+/// instance). Type names are read without regard to case, in a complex
+/// instance as in a simple one.
+fn is_instance_of_any(entity: &StepEntity<'_>, names: &[&str]) -> bool {
     match entity.kind {
-        EntityKind::Unknown => entity.type_str().eq_ignore_ascii_case(name),
-        EntityKind::Complex => find_exact_composite_component(entity.attrs_str(), name).is_some(),
+        EntityKind::Unknown => names
+            .iter()
+            .any(|name| entity.type_str().eq_ignore_ascii_case(name)),
+        EntityKind::Complex => {
+            let attrs = entity.attrs_str();
+            let upper;
+            let attrs = if attrs.bytes().any(|byte| byte.is_ascii_lowercase()) {
+                upper = attrs.to_ascii_uppercase();
+                upper.as_str()
+            } else {
+                attrs
+            };
+            names
+                .iter()
+                .any(|name| find_exact_composite_component(attrs, name).is_some())
+        }
         _ => false,
     }
 }
@@ -12854,46 +12870,43 @@ fn is_instance_of(entity: &StepEntity<'_>, name: &str) -> bool {
 /// tessellated body entity and how many there are, or `None` when the file
 /// has none.
 ///
-/// A tessellated item a `TESSELLATED_GEOMETRIC_SET` holds is annotation
-/// geometry (a PMI fill is a triangulated surface set in such a set), not a
-/// body, and is not counted. A `#n` inside a string literal of a set counts
-/// as held, which can only leave an item out, never count one.
+/// A tessellated item that annotation geometry holds is not a body and is
+/// not counted: a PMI fill is a triangulated surface set in a
+/// `TESSELLATED_GEOMETRIC_SET` that a `TESSELLATED_ANNOTATION_OCCURRENCE`
+/// presents. Only sets reached from an annotation occurrence (directly or
+/// through sets they hold) count as annotation; any other set, such as the
+/// one CAx-IF's tessellated assemblies place their solids in, holds bodies.
+/// References are read outside string literals, so a name such as
+/// `'view #13'` holds nothing.
 fn tessellated_bodies_only(
     entities: &HashMap<u64, StepEntity<'_>>,
 ) -> Option<StepImportDiagnostic> {
+    const SET: [&str; 1] = ["TESSELLATED_GEOMETRIC_SET"];
     let candidates: HashSet<u64> = entities
         .iter()
-        .filter(|(_, entity)| {
-            TESSELLATED_BODY_TYPES
-                .iter()
-                .any(|name| is_instance_of(entity, name))
-        })
+        .filter(|(_, entity)| is_instance_of_any(entity, &TESSELLATED_BODY_TYPES))
         .map(|(&id, _)| id)
         .collect();
     if candidates.is_empty() {
         return None;
     }
+    let mut pending: Vec<u64> = entities
+        .values()
+        .filter(|entity| is_instance_of_any(entity, &["TESSELLATED_ANNOTATION_OCCURRENCE"]))
+        .flat_map(|entity| parse_refs_outside_strings(entity.attrs_str()))
+        .collect();
+    let mut visited_sets = HashSet::new();
     let mut annotation = HashSet::new();
-    for entity in entities.values() {
-        if !is_instance_of(entity, "TESSELLATED_GEOMETRIC_SET") {
+    while let Some(id) = pending.pop() {
+        if candidates.contains(&id) {
+            annotation.insert(id);
             continue;
         }
-        let bytes = entity.attrs_str().as_bytes();
-        let mut at = 0;
-        while let Some(offset) = bytes[at..].iter().position(|&b| b == b'#') {
-            let start = at + offset + 1;
-            let end = bytes[start..]
-                .iter()
-                .position(|b| !b.is_ascii_digit())
-                .map_or(bytes.len(), |len| start + len);
-            if let Some(id) = std::str::from_utf8(&bytes[start..end])
-                .ok()
-                .and_then(|digits| digits.parse::<u64>().ok())
-                && candidates.contains(&id)
-            {
-                annotation.insert(id);
-            }
-            at = end.max(start);
+        let Some(entity) = entities.get(&id) else {
+            continue;
+        };
+        if is_instance_of_any(entity, &SET) && visited_sets.insert(id) {
+            pending.extend(parse_refs_outside_strings(entity.attrs_str()));
         }
     }
     let bodies = candidates.iter().filter(|id| !annotation.contains(id));

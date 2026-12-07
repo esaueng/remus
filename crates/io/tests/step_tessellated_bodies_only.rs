@@ -184,3 +184,87 @@ REPRESENTATION_ITEM('tet') TESSELLATED_ITEM() TESSELLATED_SHELL((#12),$) );
     let structure = read_step_structure(&step, &mut topo).unwrap();
     assert_eq!(structure.diagnostics, [expected]);
 }
+
+fn assert_one_body(step: &str, entity: u64) {
+    let expected = StepImportDiagnostic::TessellatedBodiesOnly {
+        tessellated_entity: entity,
+        tessellated_body_count: 1,
+    };
+    let mut topo = Topology::new();
+    let flat = read_step_with_report(step, &mut topo).unwrap();
+    assert!(flat.solids().is_empty());
+    assert_eq!(flat.diagnostics(), std::slice::from_ref(&expected));
+    let structure = read_step_structure(step, &mut topo).unwrap();
+    assert_eq!(structure.diagnostics, [expected]);
+}
+
+const TET: &str = "#11 = COORDINATES_LIST('',4,((0.,0.,0.),(10.,0.,0.),(0.,10.,0.),(0.,0.,10.)));
+#12 = TRIANGULATED_FACE('',#11,0,(),$,(),((1,3,2),(1,2,4),(2,3,4),(1,4,3)));
+#20 = CARTESIAN_POINT('',(5.,0.,0.));
+#21 = AXIS2_PLACEMENT_3D('',#20,$,$);
+";
+
+/// Only geometric sets that annotation presents hold annotation: CAx-IF's
+/// tessellated assemblies place their solids in a (repositioned)
+/// `TESSELLATED_GEOMETRIC_SET`, and those solids are bodies; a `#n` inside
+/// a set's name refers to nothing.
+#[test]
+fn a_solid_in_a_geometric_set_no_annotation_presents_is_a_body() {
+    for set in [
+        // An assembly's repositioned set holding its part.
+        "#16 = ( GEOMETRIC_REPRESENTATION_ITEM() REPOSITIONED_TESSELLATED_ITEM(#21) \
+REPRESENTATION_ITEM('part 1') TESSELLATED_GEOMETRIC_SET((#13)) TESSELLATED_ITEM() );
+#15 = TESSELLATED_SHAPE_REPRESENTATION('asm',(#16),#94);
+",
+        // A plain set holding it.
+        "#16 = TESSELLATED_GEOMETRIC_SET('part 1',(#13));
+#15 = TESSELLATED_SHAPE_REPRESENTATION('asm',(#16),#94);
+",
+        // An annotation's set naming the solid only in its name.
+        "#15 = TESSELLATED_SHAPE_REPRESENTATION('tet',(#13),#94);
+#16 = COORDINATES_LIST('',2,((0.,0.,0.),(10.,0.,0.)));
+#17 = TESSELLATED_CURVE_SET('',#16,((1,2)));
+#18 = TESSELLATED_GEOMETRIC_SET('view #13',(#17));
+#19 = TESSELLATED_ANNOTATION_OCCURRENCE('note #13',(),#18);
+",
+    ] {
+        let step = file(&format!(
+            "{UNITS}{TET}#13 = TESSELLATED_SOLID('tet',(#12),$);\n{set}"
+        ));
+        assert_one_body(&step, 13);
+    }
+}
+
+/// Type names in a complex instance are read without regard to case, as in
+/// a simple one: a repositioned `Tessellated_Shell` is a body, and a fill
+/// under a complex `Tessellated_Geometric_Set` that annotation presents is
+/// not.
+#[test]
+fn complex_instance_components_match_in_any_case() {
+    let shell = file(&format!(
+        "{UNITS}{TET}#13 = ( Geometric_Representation_Item() Repositioned_Tessellated_Item(#21) \
+Representation_Item('tet') Tessellated_Item() Tessellated_Shell((#12),$) );
+#15 = TESSELLATED_SHAPE_REPRESENTATION('tet',(#13),#94);
+"
+    ));
+    assert_one_body(&shell, 13);
+
+    let fill = file(&format!(
+        "{UNITS}#11 = COORDINATES_LIST('',3,((0.,0.,0.),(10.,0.,0.),(0.,10.,0.)));
+#12 = COMPLEX_TRIANGULATED_SURFACE_SET('',#11,0,(),$,(),((1,2,3)),());
+#20 = CARTESIAN_POINT('',(5.,0.,0.));
+#21 = AXIS2_PLACEMENT_3D('',#20,$,$);
+#13 = ( Geometric_Representation_Item() Repositioned_Tessellated_Item(#21) \
+Representation_Item('fill') Tessellated_Geometric_Set((#12)) Tessellated_Item() );
+#14 = Tessellated_Annotation_Occurrence('',(),#13);
+"
+    ));
+    let mut topo = Topology::new();
+    let result = read_step_with_report(&fill, &mut topo).unwrap();
+    assert!(result.solids().is_empty());
+    assert!(
+        result.diagnostics().is_empty(),
+        "{:?}",
+        result.diagnostics()
+    );
+}
