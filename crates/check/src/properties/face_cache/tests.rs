@@ -543,6 +543,327 @@ fn anchor_of(topo: &Topology, face: FaceId) -> Point3 {
     key_of(topo, face, fixed(5, origin())).anchor
 }
 
+/// The plane `z = 0` over the unit square on the steep rational carrier
+/// `(100u / (1 + 99u), v, 0)`, `v` knot at ½ (review of RFC 0011 stage 2).
+fn steep_plane(topo: &mut Topology, size: f64) -> FaceId {
+    weighted_plane(topo, size, 100.0)
+}
+
+/// [`steep_plane`] with the far side's weight `far`.
+fn weighted_plane(topo: &mut Topology, size: f64, far: f64) -> FaceId {
+    let cps = (0..2)
+        .map(|i| {
+            [0.0, 0.5, 1.0]
+                .iter()
+                .map(|&y| Point3::new(size * f64::from(i), size * y, 0.0))
+                .collect()
+        })
+        .collect();
+    let surface = NurbsSurface::new(
+        1,
+        1,
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        cps,
+        vec![vec![1.0; 3], vec![far; 3]],
+    )
+    .unwrap();
+    let corners = [
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(size, 0.0, 0.0),
+        Point3::new(size, size, 0.0),
+        Point3::new(0.0, size, 0.0),
+    ];
+    let vertices: Vec<_> = corners
+        .iter()
+        .map(|&p| topo.add_vertex(Vertex::new(p, 1e-7)))
+        .collect();
+    let edges: Vec<_> = (0..4)
+        .map(|k| {
+            let edge = topo.add_edge(Edge::new(
+                vertices[k],
+                vertices[(k + 1) % 4],
+                EdgeCurve::Line,
+            ));
+            OrientedEdge::new(edge, true)
+        })
+        .collect();
+    let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+    topo.add_face(Face::new(wire, vec![], FaceSurface::Nurbs(surface)))
+}
+
+/// Review finding 1 of RFC 0011 stage 2: a volume term served about a far
+/// reference from an entry read about a near one matches reading about the
+/// far one cold. The error-controlled rule used to refine about the caller's
+/// reference, so a cold reading 1e104 away fell back and read area 0.964,
+/// and the answer depended on which reference the cache saw first. Finding
+/// 5: the signed volume and the full reading agree bit for bit.
+#[test]
+fn far_volume_terms_read_alike_cold_and_cached() {
+    // The face is read as its parameter rectangle, which production leaves
+    // to the fixed rule; force the error-controlled rule this is about.
+    face_integrator::with_error_control_forced(far_volume_terms_read_alike);
+}
+
+fn far_volume_terms_read_alike() {
+    let mut topo = Topology::new();
+    let face = steep_plane(&mut topo, 1.0);
+    let (near, far) = (Point3::new(0.0, 0.0, -1.0), Point3::new(0.0, 0.0, -1e104));
+    let cold = cold_volume(&topo, face, far);
+    let mut cache = FaceIntegralCache::new();
+    cache
+        .integrate_face_volume_about(&topo, face, 5, near)
+        .unwrap();
+    let served = cache
+        .integrate_face_volume_about(&topo, face, 5, far)
+        .unwrap();
+    assert_eq!(cache.stats().rereferenced, 1);
+    assert!((cold.area - 1.0).abs() < 1e-13, "cold area {}", cold.area);
+    assert_eq!(served.area.to_bits(), cold.area.to_bits());
+    let exact = 1e104 / 3.0;
+    for volume in [cold.volume, served.volume] {
+        assert!(
+            ((volume.abs() - exact) / exact).abs() < 1e-13,
+            "volume {volume:e}"
+        );
+    }
+    assert!(((served.volume - cold.volume) / exact).abs() < 1e-15);
+
+    let options = crate::properties::PropertiesOptions::default();
+    for reference in [near, far] {
+        let light =
+            face_integrator::integrate_face_volume_about(&topo, face, &options, reference).unwrap();
+        let full = face_integrator::integrate_face_about(&topo, face, &options, reference).unwrap();
+        assert_eq!(light.to_bits(), full.volume.to_bits(), "{reference:?}");
+    }
+}
+
+/// Re-check finding 2 of RFC 0011 stage 2: about `z = -3e307` a `4 × 4`
+/// face's volume term `3e307 · 16` overflows before its division by three.
+/// The error-controlled rule refines about a point of the face whatever the
+/// reference, so the cold reading there has the near reading's area bit for
+/// bit (it used to fall back), and a served reading has the cold one's. The
+/// volume overflows as the fixed rule's does, cold and served alike.
+#[test]
+fn far_references_keep_the_area_cold_and_cached() {
+    face_integrator::with_error_control_forced(|| {
+        let mut topo = Topology::new();
+        let face = steep_plane(&mut topo, 4.0);
+        let (near, far) = (Point3::new(0.0, 0.0, -1.0), Point3::new(0.0, 0.0, -3e307));
+        let cold = cold_volume(&topo, face, far);
+        let cold_near = cold_volume(&topo, face, near);
+        let mut cache = FaceIntegralCache::new();
+        cache
+            .integrate_face_volume_about(&topo, face, 5, near)
+            .unwrap();
+        let served = cache
+            .integrate_face_volume_about(&topo, face, 5, far)
+            .unwrap();
+        assert_eq!(cache.stats().rereferenced, 1);
+        assert!(
+            (cold_near.area - 16.0).abs() < 1e-12,
+            "area {}",
+            cold_near.area
+        );
+        assert_eq!(cold.area.to_bits(), cold_near.area.to_bits());
+        assert_eq!(served.area.to_bits(), cold.area.to_bits());
+    });
+}
+
+/// A uniform `size × size` NURBS sheet in `z = 0`.
+fn flat_sheet(topo: &mut Topology, size: f64) -> FaceId {
+    weighted_plane(topo, size, 1.0)
+}
+
+/// Round 3 of the RFC 0011 re-check, finding 3: a volume term cached about
+/// `z = +1e307` and served about `z = −1e307`. Both cold volumes fit
+/// (`∓5.3e307`), but the move's `2e307 · 16` does not: the cache forms it
+/// in units of a power of two and serves the cold volume.
+#[test]
+fn opposite_far_references_serve_the_cold_volume() {
+    face_integrator::with_error_control_forced(|| {
+        let mut topo = Topology::new();
+        let face = flat_sheet(&mut topo, 4.0);
+        let (up, down) = (Point3::new(0.0, 0.0, 1e307), Point3::new(0.0, 0.0, -1e307));
+        let cold = cold_volume(&topo, face, down);
+        assert!(cold.volume.is_finite(), "{:e}", cold.volume);
+        let mut cache = FaceIntegralCache::new();
+        cache
+            .integrate_face_volume_about(&topo, face, 5, up)
+            .unwrap();
+        let served = cache
+            .integrate_face_volume_about(&topo, face, 5, down)
+            .unwrap();
+        assert_eq!(cache.stats().rereferenced, 1);
+        assert_eq!(served.area.to_bits(), cold.area.to_bits());
+        assert!(
+            ((served.volume - cold.volume) / cold.volume).abs() < 1e-14,
+            "{:e} vs {:e}",
+            served.volume,
+            cold.volume
+        );
+    });
+}
+
+/// [`weighted_plane`] with a circular hole of radius `0.125 · size` about
+/// `(0.7, 0.5) · size`, so its trim is sampled.
+fn holed_weighted_plane(topo: &mut Topology, size: f64, far: f64) -> FaceId {
+    let plain = weighted_plane(topo, size, far);
+    let (outer, surface) = {
+        let face = topo.face(plain).unwrap();
+        (face.outer_wire(), face.surface().clone())
+    };
+    let center = Point3::new(0.7 * size, 0.5 * size, 0.0);
+    let radius = 0.125 * size;
+    let circle = Circle3D::new_with_ref(
+        center,
+        Vec3::new(0.0, 0.0, 1.0),
+        radius,
+        Vec3::new(1.0, 0.0, 0.0),
+    )
+    .unwrap();
+    let vertex = topo.add_vertex(Vertex::new(center + Vec3::new(radius, 0.0, 0.0), 1e-7));
+    let mut edge = Edge::new(vertex, vertex, EdgeCurve::Circle(circle));
+    edge.set_trim(Some((0.0, TAU)));
+    let edge = topo.add_edge(edge);
+    let inner = topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, false)], true).unwrap());
+    topo.add_face(Face::new(outer, vec![inner], surface))
+}
+
+/// Round 4 of the RFC 0011 re-check: on `(10u / (1 + 9u), v, 0)` with a
+/// sampled hole, an order-2 reading about `z = 2.07e307` cannot sum its
+/// volume while one about `z = 1.61e307` can. The cold reading's volume
+/// used to come from the fixed rule there, and the cache moved it by the
+/// error-controlled rule's vector area, so the served and cold volumes
+/// differed by 0.56% (`main`: 1.2e-14). The volume now always comes from the
+/// error-controlled rule, so they agree to rounding in either order.
+#[test]
+fn volumes_the_rule_cannot_sum_serve_alike_in_either_order() {
+    face_integrator::with_error_control_forced(|| {
+        let mut topo = Topology::new();
+        let face = holed_weighted_plane(&mut topo, 1.0, 10.0);
+        let (a, b) = (
+            Point3::new(0.0, 0.0, 2.07e307),
+            Point3::new(0.0, 0.0, 1.61e307),
+        );
+        for (first, second) in [(a, b), (b, a)] {
+            let cold = FaceIntegralCache::disabled()
+                .integrate_face_volume_about(&topo, face, 2, second)
+                .unwrap();
+            let mut cache = FaceIntegralCache::new();
+            cache
+                .integrate_face_volume_about(&topo, face, 2, first)
+                .unwrap();
+            let served = cache
+                .integrate_face_volume_about(&topo, face, 2, second)
+                .unwrap();
+            assert_eq!(cache.stats().rereferenced, 1);
+            assert_eq!(served.area.to_bits(), cold.area.to_bits());
+            // `−z · A / 3` for a sheet in `z = 0`, to the rule's accuracy.
+            let exact = second.z() * cold.area / 3.0;
+            assert!(
+                ((cold.volume.abs() - exact) / exact).abs() < 1e-12,
+                "{second:?}: cold {:e} against {exact:e}",
+                cold.volume
+            );
+            assert!(
+                ((served.volume - cold.volume) / cold.volume).abs() < 1e-14,
+                "{first:?} -> {second:?}: served {:e}, cold {:e}",
+                served.volume,
+                cold.volume
+            );
+        }
+    });
+}
+
+/// Round 5 of the RFC 0011 re-check: on the holed sheet scaled by `√6`
+/// (area `6 (1 − π / 64)`), the volume about `z = 9.453e307` is past `f64`
+/// and about `z = 3e307` it is `−5.7e307`. An entry primed about the first,
+/// volume or full, stored `−∞`, and moving infinity served `−∞` about the
+/// second. Only a finite move is served: otherwise the cache integrates the
+/// request afresh.
+#[test]
+fn only_finite_moved_volume_terms_are_served() {
+    face_integrator::with_error_control_forced(|| {
+        let mut topo = Topology::new();
+        let face = holed_weighted_plane(&mut topo, 6f64.sqrt(), 10.0);
+        let (past, fits) = (
+            Point3::new(0.0, 0.0, 9.453e307),
+            Point3::new(0.0, 0.0, 3e307),
+        );
+        let cold = cold_volume_at(&topo, face, 2, fits);
+        let exact = fits.z() * cold.area / 3.0;
+        assert!(
+            ((cold.volume.abs() - exact) / exact).abs() < 1e-12,
+            "cold {:e} against {exact:e}",
+            cold.volume
+        );
+        for full in [false, true] {
+            let mut cache = FaceIntegralCache::new();
+            let primed = if full {
+                cache
+                    .integrate_face_fixed_about(&topo, face, 2, past)
+                    .unwrap()
+                    .volume
+            } else {
+                cache
+                    .integrate_face_volume_about(&topo, face, 2, past)
+                    .unwrap()
+                    .volume
+            };
+            assert!(primed.is_infinite(), "full {full}: primed {primed:e}");
+            let served = cache
+                .integrate_face_volume_about(&topo, face, 2, fits)
+                .unwrap();
+            assert_eq!(cache.stats().rereferenced, 0, "full {full}");
+            assert_eq!(
+                served.volume.to_bits(),
+                cold.volume.to_bits(),
+                "full {full}: served {:e}, cold {:e}",
+                served.volume,
+                cold.volume
+            );
+            assert_eq!(served.area.to_bits(), cold.area.to_bits(), "full {full}");
+        }
+
+        // Round 6: a finite entry about a reference whose shift to the next
+        // overflows (`x` from `1e308` to `−1e308`) read `∞ · 0 = NaN`
+        // against the zero `x` component of the vector area. The cache
+        // integrates it afresh, as cold: past `f64`.
+        let mut cache = FaceIntegralCache::new();
+        for reference in [
+            past,
+            Point3::new(1e308, 0.0, 3e307),
+            Point3::new(-1e308, 0.0, 9.5e307),
+        ] {
+            let served = cache
+                .integrate_face_volume_about(&topo, face, 2, reference)
+                .unwrap();
+            let cold = cold_volume_at(&topo, face, 2, reference);
+            assert_eq!(
+                served.volume.to_bits(),
+                cold.volume.to_bits(),
+                "{reference:?}: served {:e}, cold {:e}",
+                served.volume,
+                cold.volume
+            );
+        }
+        assert_eq!(cache.stats().rereferenced, 0);
+    });
+}
+
+/// [`cold_volume`] at `order`.
+fn cold_volume_at(
+    topo: &Topology,
+    face: FaceId,
+    order: usize,
+    reference: Point3,
+) -> FaceVolumeTerm {
+    FaceIntegralCache::disabled()
+        .integrate_face_volume_about(topo, face, order, reference)
+        .unwrap()
+}
+
 /// Re-expressing a cached volume term about another reference matches
 /// integrating about that reference afresh to rounding (~1e-13 of the
 /// face's own scale), on every integration path, and so does the area; a

@@ -32,7 +32,13 @@
 //! their own boundary: its eight such faces had read 128-sample trim
 //! polygons, 9e-5 to 2.3e-3 off an independent quadrature of their stored
 //! boundary that they now meet to 3e-12 (checked below); every other face's
-//! term is unchanged.
+//! term is unchanged. It was re-recorded again (50 245.217 741 724 84
+//! before, 7.4e-3 higher) when every reading of a sampled trim began ending
+//! its spans on smooth limits through the samples rather than their chords
+//! (RFC 0011 stage 2). Read at 256 to 2048 trim samples, both the chord and
+//! the limit readings converge to 50 245.236 12; at the 128 samples the
+//! probe reads, the chords sat 3.7e-7 below it and the limits sit 2.2e-7
+//! below.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -56,7 +62,7 @@ const FIXTURES: [(&str, &str, usize, f64); 4] = [
         "hammer holder",
         include_str!("data/shapr3d_hammer_holder.step"),
         160,
-        50_245.217_741_724_84,
+        50_245.225_159_181_03,
     ),
     (
         "bored plate",

@@ -32,6 +32,9 @@ mod cone_nappe_tests;
 #[cfg(test)]
 mod cylinder_band_tests;
 mod cylinder_green;
+mod error_control;
+#[cfg(test)]
+mod error_control_tests;
 pub use cylinder_green::with_fitted_edge_readings;
 mod fan_bound;
 #[cfg(test)]
@@ -57,6 +60,7 @@ mod parametric_split_oracle_tests;
 pub(super) mod point_edge_tests;
 #[cfg(test)]
 mod seamless_wrap_tests;
+mod smooth_trim;
 mod sphere_latitude;
 
 pub use fan_bound::PlanarFanBound;
@@ -1016,7 +1020,7 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
             if polar_notch {
                 if let Some(polar) = outline.and_then(|outline| {
                     crate::classify::boundary::insert_pole_segments(
-                        &outline,
+                        &outline.points,
                         0.0,
                         Some(std::f64::consts::TAU),
                     )
@@ -1146,7 +1150,7 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
                 full,
                 partition_samples
                     .as_ref()
-                    .map(|samples| samples.outer.as_slice()),
+                    .map(|samples| (samples.outer.as_slice(), &[][..])),
             )?;
             let mut uv = build_face_uv_with_holes(
                 topo,
@@ -1470,7 +1474,7 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
             let prepared = if iso_edges.is_empty() {
                 None
             } else {
-                Some(crate::util::wire_polygon_curve_sampled_except(
+                Some(crate::util::wire_polygon_curve_sampled_with_junctions(
                     topo,
                     face.outer_wire(),
                     TRIM_SAMPLES,
@@ -1485,7 +1489,9 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
                 periodic_u,
                 periodic_v,
                 full,
-                prepared.as_deref(),
+                prepared
+                    .as_ref()
+                    .map(|(points, junctions)| (points.as_slice(), junctions.as_slice())),
             )?;
             let uv = build_face_uv(topo, face_id, project, outline, periodic_u, false, false)?;
             integrate_with_trimming::<_, AREA_ONLY>(
@@ -1528,7 +1534,18 @@ type UvBounds = ((f64, f64), (f64, f64));
 
 /// [`face_uv_bounds`]' bounds, with the projected outer-wire samples they
 /// were read from when the wire was sampled.
-type BoundsAndOutline = (UvBounds, Option<Vec<(f64, f64)>>);
+type BoundsAndOutline = (UvBounds, Option<Outline>);
+
+/// A face's outer wire, sampled and projected into its surface's `(u, v)`.
+#[derive(Debug, Clone, Default)]
+struct Outline {
+    /// The projected samples, exactly as projected (before any unwrapping).
+    points: Vec<(f64, f64)>,
+    /// Indices into `points` where the sampler began each boundary edge (its
+    /// edge junctions); empty when the samples came without them, which
+    /// makes every point a junction (RFC 0011 §3.1).
+    junctions: Vec<usize>,
+}
 
 /// Samples taken along each boundary edge when measuring a face's own extent.
 const EXTENT_SAMPLES: usize = 8;
@@ -2088,6 +2105,12 @@ fn integrate_torus_tube_band<const AREA_ONLY: bool>(
 struct UvLoop {
     points: Vec<Point2>,
     u_center: f64,
+    /// Which points are corners of the trim, where the error-controlled rule
+    /// breaks `u` (see `smooth_trim`): sampler edge junctions and sharp
+    /// turns. Empty for a loop built without sampler provenance, in which
+    /// every point is a corner and the loop reads as the fixed rule reads it.
+    /// A point past its end is a corner too.
+    corners: Vec<bool>,
 }
 
 impl UvLoop {
@@ -2126,7 +2149,11 @@ impl UvLoop {
         } else {
             f64::midpoint(u_min, u_max)
         };
-        Self { points, u_center }
+        Self {
+            points,
+            u_center,
+            corners: Vec::new(),
+        }
     }
 
     /// Absolute shoelace area. Near zero means the loop has collapsed onto a
@@ -2295,6 +2322,11 @@ impl UvLoop {
     fn oriented_along_u(mut self) -> Self {
         if self.u_winding() < 0.0 {
             self.points.reverse();
+            if self.corners.len() == self.points.len() {
+                self.corners.reverse();
+            } else {
+                self.corners.clear();
+            }
         }
         self
     }
@@ -2528,6 +2560,7 @@ fn torus_pocket_image(
     Ok(UvLoop {
         points,
         u_center: pocket.u_center + offset.0,
+        corners: Vec::new(),
     })
 }
 
@@ -2558,7 +2591,7 @@ fn build_face_uv<F>(
     topo: &Topology,
     face_id: FaceId,
     project: F,
-    outline: Option<Vec<(f64, f64)>>,
+    outline: Option<Outline>,
     u_periodic: bool,
     v_periodic: bool,
     v_unbounded: bool,
@@ -2583,7 +2616,7 @@ fn build_face_uv_with_holes<F>(
     topo: &Topology,
     face_id: FaceId,
     project: F,
-    outline: Option<Vec<(f64, f64)>>,
+    outline: Option<Outline>,
     u_periodic: bool,
     v_periodic: bool,
     v_unbounded: bool,
@@ -2607,43 +2640,56 @@ where
 
     let face = topo.face(face_id)?;
     let boundary = match outline {
-        Some(outline) if outline.len() < 3 => UvLoop::default(),
-        Some(outline) => UvLoop::new(
-            outline
-                .into_iter()
-                .map(|(u, v)| Point2::new(u, v))
-                .collect(),
-            u_periodic,
-            v_periodic,
-        ),
+        Some(outline) if outline.points.len() < 3 => UvLoop::default(),
+        Some(outline) => {
+            let mut boundary = UvLoop::new(
+                outline
+                    .points
+                    .into_iter()
+                    .map(|(u, v)| Point2::new(u, v))
+                    .collect(),
+                u_periodic,
+                v_periodic,
+            );
+            boundary.mark_junctions(&outline.junctions);
+            boundary
+        }
         None => {
-            let outer = crate::util::wire_polygon_curve_sampled(
+            let (outer, junctions) = crate::util::wire_polygon_curve_sampled_with_junctions(
                 topo,
                 face.outer_wire(),
                 TRIM_SAMPLES,
                 TRIM_SAMPLES,
+                &[],
             )?;
             if outer.len() < 3 {
                 UvLoop::default()
             } else {
-                to_loop(&outer)
+                let mut boundary = to_loop(&outer);
+                boundary.mark_junctions(&junctions);
+                boundary
             }
         }
     };
 
     let mut pockets = Vec::new();
     let mut bands = Vec::new();
+    // Prepared holes carry no sampler provenance: they stay unmarked.
     let hole_polygons = match prepared_holes {
-        Some(holes) => holes.to_vec(),
-        None => crate::util::face_hole_polygons_curve_sampled(
+        Some(holes) => holes
+            .iter()
+            .map(|hole| (hole.clone(), Vec::new()))
+            .collect(),
+        None => crate::util::face_hole_polygons_curve_sampled_with_junctions(
             topo,
             face_id,
             TRIM_SAMPLES,
             TRIM_SAMPLES,
         )?,
     };
-    for hole in hole_polygons {
-        let loop_ = to_loop(&hole);
+    for (hole, junctions) in hole_polygons {
+        let mut loop_ = to_loop(&hole);
+        loop_.mark_junctions(&junctions);
         let wraps = u_periodic && loop_.u_winding().abs() >= std::f64::consts::TAU - WRAP_EPS;
         if wraps {
             if v_unbounded {
@@ -2663,14 +2709,16 @@ where
             .all(|other| other.edge() != oriented.edge())
     });
 
-    Ok(FaceUv {
+    let mut uv = FaceUv {
         boundary,
         pockets,
         bands,
         u_periodic,
         hole_vs: Vec::new(),
         seamless_outer,
-    })
+    };
+    smooth_trim::mark_turns(&mut uv);
+    Ok(uv)
 }
 
 /// Where a quadrature abscissa must lie to belong to the face.
@@ -2694,6 +2742,9 @@ struct UvTrim<'a> {
     /// For an untrimmed knot-aligned domain: the fewest `u` cells it is cut
     /// into, 0 for no floor (see [`Self::with_min_u_cells`]).
     min_u_cells: usize,
+    /// The limits the error-controlled rule reads, certified on first use
+    /// (see `smooth_trim`).
+    curves: std::cell::OnceCell<smooth_trim::TrimCurves>,
 }
 
 /// [`IntervalIndex`]es for one loop: crossing segments by `u` and winding
@@ -2751,6 +2802,7 @@ impl<'a> UvTrim<'a> {
             u_periodic,
             index,
             min_u_cells: 0,
+            curves: std::cell::OnceCell::new(),
         }
     }
 
@@ -3139,7 +3191,7 @@ fn face_uv_bounds_with_outline(
     periodic_u: bool,
     periodic_v: bool,
     full_domain: UvBounds,
-    prepared_outline: Option<&[Point3]>,
+    prepared_outline: Option<(&[Point3], &[usize])>,
 ) -> Result<BoundsAndOutline, CheckError> {
     let face = topo.face(face_id)?;
     let outer_has_edge = |curved: fn(&EdgeCurve) -> bool| -> Result<bool, CheckError> {
@@ -3168,17 +3220,24 @@ fn face_uv_bounds_with_outline(
             && outer_has_edge(|c| !matches!(c, EdgeCurve::Line))?)
     {
         // A quadric section can bulge far beyond its edge endpoints.
-        let points = match prepared_outline {
-            Some(points) => points.to_vec(),
-            None => crate::util::wire_polygon_curve_sampled(
+        let (points, junctions) = match prepared_outline {
+            Some((points, junctions)) => (points.to_vec(), junctions.to_vec()),
+            None => crate::util::wire_polygon_curve_sampled_with_junctions(
                 topo,
                 face.outer_wire(),
                 TRIM_SAMPLES,
                 TRIM_SAMPLES,
+                &[],
             )?,
         };
         let projected: Vec<(f64, f64)> = points.into_iter().map(project).collect();
-        (projected.clone(), Some(projected))
+        (
+            projected.clone(),
+            Some(Outline {
+                points: projected,
+                junctions,
+            }),
+        )
     } else {
         let wire = topo.wire(face.outer_wire())?;
         let mut uvs = Vec::new();
@@ -5080,9 +5139,17 @@ macro_rules! accumulate_normal {
         $acc.area += $w * $n_len;
 
         if $area_only {
+            // The error-controlled rule's bounds, out of line so the fixed
+            // rule's sample path stays as small as it was.
+            if $acc.bounds {
+                $acc.record_area_bound($n_len, $w);
+            }
             return;
         }
         let p = $point - $reference;
+        if $acc.bounds {
+            $acc.record_bounds($point, p, $n, $n_len, $w);
+        }
 
         // Volume: (1/3) P dot N (unnormalized N includes Jacobian)
         $acc.add_volume_and_flux(p.dot($n), $n, $w);
@@ -5114,6 +5181,11 @@ macro_rules! accumulate_normal {
     };
 }
 
+/// Whether any component of `v` is subnormal.
+fn has_subnormal(v: Vec3) -> bool {
+    v.0.iter().any(|c| c.is_subnormal())
+}
+
 /// Running totals of a face's contribution over quadrature abscissae.
 #[derive(Clone, Default)]
 struct Accumulator {
@@ -5140,6 +5212,34 @@ struct Accumulator {
     nx: f64,
     ny: f64,
     nz: f64,
+    /// Whether the samples also record the row magnitude bounds below, for
+    /// the error-controlled rule (`error_control`). Off on every other path.
+    bounds: bool,
+    /// The largest `|p − R|` among samples whose square is not a normal
+    /// number, by a scaled norm.
+    bound_p: f64,
+    /// The largest `|p − R|²` among the other samples.
+    bound_p2: f64,
+    /// `Σ |w| |n|`.
+    bound_n: f64,
+    /// The caller's reference on the error-controlled rule's readings that
+    /// are not area-only, which refine about a point of the face (`R₀`, the
+    /// reference the sums above are taken about). `None` on every other
+    /// path.
+    out_reference: Option<Point3>,
+    /// The reading the caller asked for, about [`Self::out_reference`]:
+    /// `vol`, `mx`, `my`, `mz`, `qxx`, `qyy`, `qzz`, `qxy`, `qxz`, `qyz`,
+    /// `cx`, `cy`, `cz`, each sample added by the fixed rule's own
+    /// expressions (area and vector area do not depend on the reference).
+    /// Only the sums above decide the refinement.
+    out: [f64; 13],
+    /// The weight of the row a sample of [`Self::out`] lies on (its
+    /// Kronrod weight times the cell's half width), folded into the sample
+    /// as the fixed rule folds its `u` weight.
+    out_weight: f64,
+    /// Whether a sample's offset from [`Self::out_reference`] had a
+    /// subnormal component, whose products [`Self::out`] may have lost.
+    out_subnormal: bool,
 }
 
 impl Accumulator {
@@ -5170,6 +5270,10 @@ impl Accumulator {
         self.nx += other.nx;
         self.ny += other.ny;
         self.nz += other.nz;
+        for (sum, term) in self.out.iter_mut().zip(other.out) {
+            *sum += term;
+        }
+        self.out_subnormal |= other.out_subnormal;
     }
 
     /// Add one abscissa's contribution, weighted by `w` (which already carries
@@ -5179,6 +5283,11 @@ impl Accumulator {
     /// `scratch` is thread-local reuse storage for the NURBS derivative
     /// solve; other surfaces ignore it. Callers must not share one scratch
     /// across threads.
+    // Measured: left to the compiler, the per-sample call stays out of
+    // line in the fixed rule's row loop, which cost a helical gear's
+    // cylinder faces a tenth of their reading.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn add<S: ParametricSurface + ?Sized, const AREA_ONLY: bool>(
         &mut self,
         surface: &S,
@@ -5197,9 +5306,62 @@ impl Accumulator {
         self.add_sample::<AREA_ONLY>(p, du, dv, w, reference);
     }
 
+    /// Record a signed-volume sample in the error-controlled rule's bounds,
+    /// its normal's length taken without overflow.
+    #[inline(never)]
+    fn record_volume_bounds(&mut self, point: Point3, p: Vec3, n: Vec3, w: f64) {
+        self.track_offset(p);
+        self.bound_n += w.abs() * error_control::scaled_length(n);
+        if let Some(reference) = self.out_reference {
+            let p = point - reference;
+            self.out_subnormal |= has_subnormal(p);
+            self.out[0] += w * self.out_weight * p.dot(n) / 3.0;
+        }
+    }
+
+    /// Record an area-only sample in the error-controlled rule's bounds.
+    #[inline(never)]
+    fn record_area_bound(&mut self, n_len: f64, w: f64) {
+        self.bound_n += w.abs() * n_len;
+    }
+
+    /// Record a sample at `point` (`p` from the refinement's reference) in
+    /// the error-controlled rule's bounds and, where it reads for a caller's
+    /// reference, in [`Self::out`].
+    #[inline(never)]
+    fn record_bounds(&mut self, point: Point3, p: Vec3, n: Vec3, n_len: f64, w: f64) {
+        self.bound_n += w.abs() * n_len;
+        self.track_offset(p);
+        let Some(reference) = self.out_reference else {
+            return;
+        };
+        // The fixed rule's expressions (`accumulate_normal`), every one of
+        // them whatever the request, so a volume-only reading takes a full
+        // reading's volume bit for bit.
+        let p = point - reference;
+        self.out_subnormal |= has_subnormal(p);
+        let w = w * self.out_weight;
+        let out = &mut self.out;
+        out[0] += w * p.dot(n) / 3.0;
+        out[1] += w * 0.5 * p.x() * p.x() * n.x();
+        out[2] += w * 0.5 * p.y() * p.y() * n.y();
+        out[3] += w * 0.5 * p.z() * p.z() * n.z();
+        out[4] += w * p.x().powi(3) * n.x() / 3.0;
+        out[5] += w * p.y().powi(3) * n.y() / 3.0;
+        out[6] += w * p.z().powi(3) * n.z() / 3.0;
+        out[7] += w * 0.5 * p.x().powi(2) * p.y() * n.x();
+        out[8] += w * 0.5 * p.x().powi(2) * p.z() * n.x();
+        out[9] += w * 0.5 * p.y().powi(2) * p.z() * n.y();
+        out[10] += w * p.x() * n_len;
+        out[11] += w * p.y() * n_len;
+        out[12] += w * p.z() * n_len;
+    }
+
     /// [`Self::add`] for an abscissa whose position and partials are already
     /// solved.
-    #[inline]
+    // Measured, as for `add`: every rule's sample path.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn add_sample<const AREA_ONLY: bool>(
         &mut self,
         p: Point3,
@@ -5219,6 +5381,9 @@ impl Accumulator {
             // Same volume term and order as accumulate_normal; the caller
             // does not consume a Jacobian length, vector area or moments.
             self.vol += w * (p - reference).dot(n) / 3.0;
+            if self.bounds {
+                self.record_volume_bounds(p, p - reference, n, w);
+            }
             return;
         }
         let n_len = n.length();
@@ -5616,7 +5781,7 @@ fn $name<S: ParametricSurface, const AREA_ONLY: bool>(
                 let u_mid = du_patch.fma(iu as f64, u0) + u_scale;
                 for gpu in gauss_pts {
                     let u = u_scale.fma(gpu.x, u_mid);
-                    trim.v_spans_into(u, v_range, &mut cuts, &mut spans);
+                    trim.v_spans_limits_into(u, v_range, &mut cuts, &mut spans);
                     // `nurbs` is a constant `None` in the analytic
                     // instantiations, which drops the row path from them;
                     // `rows` alone lives in memory across the loop and does
@@ -6118,6 +6283,12 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
             (params, axis)
         });
     let (mut cuts, mut spans) = (Vec::new(), Vec::new());
+    // `main` counted its chords' spans. The curved limits keep the chords'
+    // cuts, so they have as many spans per row (the bound below holds for
+    // both), but a span's knot pieces can differ by a row where a limit
+    // crosses a knot. The counting pass counts both, so it refuses every face
+    // `main` refused and admits none whose reading overruns the budget.
+    let (mut chord_cuts, mut chord_spans) = (Vec::new(), Vec::new());
     let count_first = knot_aligned_lines_may_pass(
         &breaks,
         (cell_u, cell_v),
@@ -6125,6 +6296,11 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
         (v_range, knots_v.len()),
         splits.then(|| trim.point_count()),
         budget,
+    );
+    let row_bound = knot_aligned_row_bound(
+        cell_v,
+        (v_range, knots_v.len()),
+        splits.then(|| trim.point_count()),
     );
     // Gauss lines integrated so far, each one `v` sub-cell at one `u`
     // abscissa: `order` of them make one tensor cell.
@@ -6136,6 +6312,11 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
     // spends the entire cap again on every validation of the same carrier.
     // Both passes use identical abscissas, trim spans and budget arithmetic;
     // the admitted pass retains its original sample/accumulation order.
+    // `main`'s lines: counted by the preflight, or bounded by the bound
+    // that let it skip the count.
+    let mut main_lines = None;
+    // An error-controlled reading whose caller's sums the fixed rule reads.
+    let mut caller_sums_of: Option<Accumulator> = None;
     for preflight in [true, false] {
         // The counting pass only decides the refusal; a face whose lines
         // are bounded under the budget cannot be refused.
@@ -6144,8 +6325,48 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
                 continue;
             }
             crate::perf::bump_knot_aligned_preflight();
+        } else if error_control_enabled() {
+            // RFC 0011: read the face with error control inside what the
+            // fixed rule leaves of the budget; on a cap, the fixed rule
+            // below reads it as before.
+            let main_lines = main_lines.unwrap_or_else(|| {
+                knot_aligned_rows(&breaks, cell_u)
+                    .saturating_mul(gauss_pts.len())
+                    .saturating_mul(row_bound.unwrap_or(usize::MAX))
+            });
+            let outcome = integrate_error_controlled::<_, AREA_ONLY>(
+                surface,
+                (u_range, v_range),
+                &rule,
+                trim,
+                (&knots_u, &knots_v),
+                (cell_u, cell_v),
+                KnotAlignedReuse {
+                    rows: &mut rows,
+                    ruled_axis: ruled_axis.as_ref(),
+                    scratch: &mut scratch,
+                },
+                (budget.saturating_sub(main_lines), row_bound),
+                &breaks,
+            );
+            if let Some(outcome) = outcome {
+                crate::perf::add_knot_aligned_lines(outcome.lines);
+                crate::perf::add_error_controlled_face(outcome.reading.is_none(), outcome.splits);
+                if let Some(reading) = outcome.reading {
+                    if !outcome.caller_sums_unread {
+                        if !AREA_ONLY {
+                            rule.record_flux(reading.flux(sign));
+                        }
+                        return Ok(Some(reading.finish(sign)));
+                    }
+                    // Its area, vector area and every decision stand; the
+                    // fixed rule below reads the caller's sums.
+                    caller_sums_of = Some(reading);
+                }
+            }
         }
         let mut lines = 0usize;
+        let mut chord_lines = 0usize;
         for w in breaks.windows(2) {
             let (u0, u1) = (w[0], w[1]);
             let nu = knot_aligned_cells(u1 - u0, cell_u);
@@ -6165,10 +6386,30 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
                             .flatten()
                     });
                     if splits {
-                        trim.v_spans_into(u, v_range, &mut cuts, &mut spans);
+                        trim.v_spans_limits_into(u, v_range, &mut cuts, &mut spans);
                     } else {
                         spans.clear();
                         spans.push((v_range.0.min(v_range.1), v_range.0.max(v_range.1)));
+                    }
+                    if preflight && splits {
+                        trim.v_spans_into(u, v_range, &mut chord_cuts, &mut chord_spans);
+                        for &(a, b) in &chord_spans {
+                            chord_lines = chord_lines.saturating_add(knot_aligned_piece_lines(
+                                (a, b),
+                                &knots_v,
+                                cell_v,
+                            ));
+                        }
+                        if chord_lines > budget {
+                            return knot_axis::retry::<_, AREA_ONLY>(
+                                surface,
+                                (u_range, v_range),
+                                rule,
+                                sign,
+                                trim,
+                                scale,
+                            );
+                        }
                     }
                     for &(a, b) in &spans {
                         let first = knots_v.partition_point(|&k| k <= a);
@@ -6252,14 +6493,473 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
                 }
             }
         }
-        if !preflight {
+        if preflight {
+            main_lines = Some(lines);
+        } else {
             crate::perf::add_knot_aligned_lines(lines);
         }
     }
+    // A full request's moment the error-controlled rule could not form takes
+    // the fixed rule's; after a subnormal offset, every moment does. The
+    // volume stays the error-controlled rule's (moved from `R₀`), so it
+    // agrees with the vector area the face cache moves it by.
+    let acc = match caller_sums_of {
+        Some(mut reading) => {
+            let all = reading.out_subnormal;
+            for (sum, fixed) in [
+                (&mut reading.mx, acc.mx),
+                (&mut reading.my, acc.my),
+                (&mut reading.mz, acc.mz),
+                (&mut reading.qxx, acc.qxx),
+                (&mut reading.qyy, acc.qyy),
+                (&mut reading.qzz, acc.qzz),
+                (&mut reading.qxy, acc.qxy),
+                (&mut reading.qxz, acc.qxz),
+                (&mut reading.qyz, acc.qyz),
+                (&mut reading.cx, acc.cx),
+                (&mut reading.cy, acc.cy),
+                (&mut reading.cz, acc.cz),
+            ] {
+                if all || !sum.is_finite() {
+                    *sum = fixed;
+                }
+            }
+            reading
+        }
+        None => acc,
+    };
     if !AREA_ONLY {
         rule.record_flux(acc.flux(sign));
     }
     Ok(Some(acc.finish(sign)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Read with error control even where the fixed rule needs no more rows
+    /// (tests of the error-controlled rule on small trims).
+    pub(super) static FORCE_ERROR_CONTROL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the error-controlled rule reads a face that its row count would
+/// leave to the fixed rule (tests only).
+fn error_control_forced() -> bool {
+    #[cfg(test)]
+    if FORCE_ERROR_CONTROL.get() {
+        return true;
+    }
+    false
+}
+
+/// Run `f` with the error-controlled rule reading every knot-aligned face it
+/// can, whatever its row count (tests).
+#[cfg(test)]
+pub(crate) fn with_error_control_forced<T>(f: impl FnOnce() -> T) -> T {
+    let forced = FORCE_ERROR_CONTROL.replace(true);
+    let result = f();
+    FORCE_ERROR_CONTROL.set(forced);
+    result
+}
+
+/// Whether [`integrate_knot_aligned`] tries the error-controlled rule
+/// (RFC 0011) before its fixed rule. Tests that compare the fixed rule with
+/// a verbatim copy of it turn it off.
+fn error_control_enabled() -> bool {
+    #[cfg(test)]
+    if FIXED_RULE_ONLY.get() {
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Read knot-aligned faces by the fixed rule alone (tests).
+    static FIXED_RULE_ONLY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While alive, [`integrate_knot_aligned`] reads by its fixed rule alone
+/// on this thread (tests).
+#[cfg(test)]
+struct FixedRuleScope(bool);
+
+#[cfg(test)]
+impl FixedRuleScope {
+    fn enter() -> Self {
+        Self(FIXED_RULE_ONLY.replace(true))
+    }
+}
+
+#[cfg(test)]
+impl Drop for FixedRuleScope {
+    fn drop(&mut self) {
+        FIXED_RULE_ONLY.set(self.0);
+    }
+}
+
+/// Run `f` with [`integrate_knot_aligned`] reading by its fixed rule alone.
+#[cfg(test)]
+fn with_fixed_rule<T>(f: impl FnOnce() -> T) -> T {
+    let _scope = FixedRuleScope::enter();
+    f()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Read every sampled trim on its chords, as `main` did before RFC 0011
+    /// (tests).
+    static CHORD_LIMITS_ONLY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `f` reading as `main` did before RFC 0011: the fixed rule alone, every
+/// sampled trim on its chords (tests).
+#[cfg(test)]
+fn with_main_rule<T>(f: impl FnOnce() -> T) -> T {
+    let _scope = FixedRuleScope::enter();
+    let chords = CHORD_LIMITS_ONLY.replace(true);
+    let result = f();
+    CHORD_LIMITS_ONLY.set(chords);
+    result
+}
+
+/// The fixed rule's evaluation state that the error-controlled rule shares.
+struct KnotAlignedReuse<'r, 's> {
+    rows: &'r mut Option<NurbsRows<'s>>,
+    ruled_axis: Option<&'r (Vec<f64>, FirstOrderAxis<'s>)>,
+    scratch: &'r mut DerivativeScratch,
+}
+
+/// The error-controlled reading of a knot-aligned face (RFC 0011): `u`
+/// broken only where the row integral loses smoothness
+/// ([`UvTrim::smooth_u_breaks`]), each row read on the trim's certified
+/// limits ([`UvTrim::v_spans_curved_into`]) and cut at the `v` knots as the
+/// fixed rule cuts it, and the `u` integral refined by `error_control`
+/// within `budget` lines. Its reading is `None` when the attempt capped.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::cast_precision_loss
+)]
+fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
+    surface: &S,
+    (u_range, v_range): ((f64, f64), (f64, f64)),
+    rule: &IntegrationRule<'_>,
+    trim: &UvTrim<'_>,
+    (knots_u, knots_v): (&[f64], &[f64]),
+    (cell_u, cell_v): (f64, f64),
+    reuse: KnotAlignedReuse<'_, '_>,
+    (budget, row_bound): (usize, Option<usize>),
+    fixed_breaks: &[f64],
+) -> Option<error_control::Outcome> {
+    let KnotAlignedReuse {
+        rows,
+        ruled_axis,
+        scratch,
+    } = reuse;
+    let splits = trim.splits_domain();
+    // A face read as its parameter rectangle breaks `u` at its knots alone in
+    // either rule, so error control would read more rows; see the gate below.
+    if !splits && !error_control_forced() {
+        return None;
+    }
+    let Some(row_bound) = row_bound else {
+        return Some(error_control::Outcome::default());
+    };
+    // Refine about a point of the face, not the caller's reference, while
+    // every sample also adds the caller's reading about its own reference
+    // (`Accumulator::out`): which cells split and whether the attempt falls
+    // back then depend on neither the reference nor the request. The face
+    // cache re-references a volume term on that premise, and a volume-only
+    // reading must refine as a full one does.
+    let reference = if AREA_ONLY {
+        rule.reference
+    } else {
+        // A point of the face: the first vertex of its trim, which lies on
+        // its boundary. The middle of the parameter box may lie on a part
+        // of the carrier the trim cuts away, as far from the face as that
+        // part reaches, and the bounds would be set by that distance. A
+        // vertex a period away on a periodic axis is the same point, read
+        // in the parameter box.
+        let (u, v) = trim
+            .outer
+            .into_iter()
+            .chain(trim.pockets)
+            .chain(trim.bands)
+            .find_map(|l| l.points.first())
+            .map_or_else(
+                || {
+                    (
+                        f64::midpoint(u_range.0, u_range.1),
+                        f64::midpoint(v_range.0, v_range.1),
+                    )
+                },
+                |p| {
+                    let u = if trim.u_periodic && p.x().is_finite() {
+                        let (d, tau) = (p.x() - u_range.0, std::f64::consts::TAU);
+                        u_range.0 + tau.fma(-(d / tau).floor(), d)
+                    } else {
+                        p.x()
+                    };
+                    (
+                        u.max(u_range.0).min(u_range.1),
+                        p.y().max(v_range.0).min(v_range.1),
+                    )
+                },
+            );
+        let local = surface.evaluate(u, v);
+        if !local.0.into_iter().all(f64::is_finite) {
+            return Some(error_control::Outcome::default());
+        }
+        local
+    };
+    let breaks = if splits {
+        let Some(breaks) = trim.smooth_u_breaks(u_range, knots_u, knots_v, MAX_KNOT_ALIGNED_CELLS)
+        else {
+            return Some(error_control::Outcome::default());
+        };
+        breaks
+    } else {
+        let mut breaks = vec![u_range.0, u_range.1];
+        breaks.extend_from_slice(knots_u);
+        breaks.compact_sort_by(f64::total_cmp);
+        breaks.dedup();
+        breaks
+    };
+    let gauss_pts = gauss_legendre_points(rule.order);
+    // Error control pays where the fixed rule breaks `u` at every trim
+    // sample. Where it breaks at about as many `u` values as error control
+    // does (a face read as its parameter rectangle, a trim of a few
+    // vertices) each cell reads `2m + 1` Kronrod rows against `order` Gauss
+    // rows, and a helical gear's volume took 1.6 times `main`'s time: such a
+    // face is left to the fixed rule, which reads it as `main` does.
+    let kronrod_rows = knot_aligned_rows(&breaks, cell_u)
+        .saturating_mul(2 * error_control::kronrod_order(rule.order) + 1);
+    let fixed_rows = knot_aligned_rows(fixed_breaks, cell_u).saturating_mul(gauss_pts.len());
+    if kronrod_rows >= fixed_rows && !error_control_forced() {
+        return None;
+    }
+    let whole = (v_range.0.min(v_range.1), v_range.0.max(v_range.1));
+    // The pieces of one row: its accepted spans, cut at the `v` knots.
+    let for_each_piece =
+        |spans: &[(f64, f64)], f: &mut dyn FnMut(f64, f64, usize, Option<usize>)| {
+            for &(a, b) in spans {
+                let first = knots_v.partition_point(|&k| k <= a);
+                let last = knots_v.partition_point(|&k| k < b);
+                let inner = knots_v.get(first..last).unwrap_or(&[]);
+                let lows = std::iter::once(a).chain(inner.iter().copied());
+                let highs = inner.iter().copied().chain(std::iter::once(b));
+                for (piece, (p0, p1)) in lows.zip(highs).enumerate() {
+                    let span = (piece > 0 && piece < inner.len()).then_some(first + piece);
+                    f(p0, p1, knot_aligned_cells(p1 - p0, cell_v), span);
+                }
+            }
+        };
+    let (mut count_pairs, mut count_spans) = (Vec::new(), Vec::new());
+    let count = |u: f64| {
+        if splits {
+            trim.v_spans_curved_into(u, v_range, &mut count_pairs, &mut count_spans);
+        } else {
+            count_spans.clear();
+            count_spans.push(whole);
+        }
+        let mut lines = 0usize;
+        for_each_piece(&count_spans, &mut |_, _, nv, _| {
+            lines = lines.saturating_add(nv);
+        });
+        lines
+    };
+    let (mut pairs, mut spans) = (Vec::new(), Vec::new());
+    let row = |u: f64, acc: &mut Accumulator| -> Result<usize, CheckError> {
+        if splits {
+            trim.v_spans_curved_into(u, v_range, &mut pairs, &mut spans);
+        } else {
+            spans.clear();
+            spans.push(whole);
+        }
+        if let Some(rows) = rows.as_mut() {
+            rows.u_axis.refill(&[u]);
+        }
+        let mut ruled_previous = None;
+        let quadratic = surface
+            .as_nurbs()
+            .and_then(|s| rule.ruled_guard.then(|| QuadraticRow::new(s, u)).flatten());
+        let mut lines = 0usize;
+        let mut result = Ok(());
+        for_each_piece(&spans, &mut |p0, p1, nv, span| {
+            lines = lines.saturating_add(nv);
+            if result.is_err() {
+                return;
+            }
+            if rule.ruled_guard
+                && let Some(nurbs) = surface.as_nurbs()
+                && nurbs.degree_v() == 1
+            {
+                let axes = rows
+                    .as_ref()
+                    .zip(ruled_axis)
+                    .map(|(rows, (params, axis))| (&rows.u_axis, params.as_slice(), axis));
+                result = add_ruled_generator(
+                    acc,
+                    nurbs,
+                    (u, 1.0),
+                    (p0, p1),
+                    reference,
+                    scratch,
+                    GeneratorReuse {
+                        axes,
+                        quadratic,
+                        previous: &mut ruled_previous,
+                    },
+                );
+                return;
+            }
+            if let Some(rows) = rows.as_mut() {
+                rows.add_window::<AREA_ONLY>(
+                    acc,
+                    (u, 1.0, 1.0),
+                    (p0, p1, nv, span),
+                    reference,
+                    scratch,
+                );
+                return;
+            }
+            let dv_patch = (p1 - p0) / nv as f64;
+            let v_scale = dv_patch / 2.0;
+            for iv in 0..nv {
+                let v_mid = dv_patch.fma(iv as f64, p0) + v_scale;
+                for gpv in gauss_pts {
+                    let v = v_scale.fma(gpv.x, v_mid);
+                    acc.add::<_, AREA_ONLY>(surface, u, v, gpv.w * v_scale, reference, scratch);
+                }
+            }
+        });
+        result.map(|()| lines)
+    };
+    let moments = if AREA_ONLY {
+        rule.moments
+    } else {
+        MomentRequest::Full
+    };
+    let template = Accumulator {
+        moments,
+        out_reference: (!AREA_ONLY).then_some(rule.reference),
+        ..Accumulator::default()
+    };
+    let mut outcome = error_control::integrate(
+        &error_control::Plan {
+            breaks: &breaks,
+            cell_u,
+            order: rule.order,
+            template: &template,
+            area_only: AREA_ONLY,
+            budget,
+            row_bound,
+        },
+        count,
+        row,
+    );
+    if !AREA_ONLY && let Some(reading) = outcome.reading.as_mut() {
+        // The reading about `R₀` is finite (the rule returns none
+        // otherwise), so whether the face falls back is settled there. The
+        // caller's sums are summed at other abscissae than the fixed rule's.
+        // The volume always comes from this rule, with the vector area the
+        // face cache moves it by: where its sum is not finite, or a sample's
+        // offset from the caller's reference was subnormal, the volume read
+        // about `R₀` is moved to the caller's reference. A full request's
+        // other sums are then read from the fixed rule
+        // ([`error_control::Outcome::caller_sums_unread`]): those that are
+        // not finite, or all of them after a subnormal offset.
+        let (nx, ny, nz) = (reading.nx, reading.ny, reading.nz);
+        let out_subnormal = reading.out_subnormal;
+        outcome.caller_sums_unread = rule.moments == MomentRequest::Full
+            && (out_subnormal || !reading.out[1..].iter().all(|x| x.is_finite()));
+        let [vol, mx, my, mz, qxx, qyy, qzz, qxy, qxz, qyz, cx, cy, cz] = reading.out;
+        let vol = if !out_subnormal && vol.is_finite() {
+            vol
+        } else {
+            moved_volume(
+                reading.vol,
+                rule.reference - reference,
+                Vec3::new(nx, ny, nz),
+            )
+        };
+        let area = reading.area;
+        *reading = if rule.moments == MomentRequest::Full {
+            Accumulator {
+                moments: rule.moments,
+                area,
+                vol,
+                mx,
+                my,
+                mz,
+                qxx,
+                qyy,
+                qzz,
+                qxy,
+                qxz,
+                qyz,
+                cx,
+                cy,
+                cz,
+                nx,
+                ny,
+                nz,
+                out_subnormal,
+                ..Accumulator::default()
+            }
+        } else {
+            Accumulator {
+                moments: rule.moments,
+                area,
+                vol,
+                nx,
+                ny,
+                nz,
+                out_subnormal,
+                ..Accumulator::default()
+            }
+        };
+    }
+    Some(outcome)
+}
+
+/// `volume − shift · flux / 3`: a volume term moved to a reference `shift`
+/// away. When the product overflows although the moved volume fits, the
+/// shift is taken in units of a power of two near its size and the term
+/// scaled back exactly. The error-controlled rule moves a volume it could
+/// not sum about the caller's reference this way, and the face cache moves
+/// a retained volume term with it, so both read one rule's volume.
+pub(super) fn moved_volume(volume: f64, shift: Vec3, flux: Vec3) -> f64 {
+    let plain = volume - shift.dot(flux) / 3.0;
+    let m = shift.x().abs().max(shift.y().abs()).max(shift.z().abs());
+    if plain.is_finite() || !m.is_normal() {
+        return plain;
+    }
+    let scale = f64::from_bits(m.to_bits() & 0x7ff0_0000_0000_0000);
+    let unit = Vec3::new(shift.x() / scale, shift.y() / scale, shift.z() / scale);
+    volume - unit.dot(flux) / 3.0 * scale
+}
+
+/// The Gauss lines [`integrate_knot_aligned`]'s fixed rule reads on the span
+/// `(a, b)` at one `u` abscissa: one per sub-cell of each piece the interior
+/// `v` knots cut it into, counted as its reading loop counts them.
+fn knot_aligned_piece_lines((a, b): (f64, f64), knots_v: &[f64], cell_v: f64) -> usize {
+    let first = knots_v.partition_point(|&k| k <= a);
+    let last = knots_v.partition_point(|&k| k < b);
+    let inner = knots_v.get(first..last).unwrap_or(&[]);
+    let lows = std::iter::once(a).chain(inner.iter().copied());
+    let highs = inner.iter().copied().chain(std::iter::once(b));
+    lows.zip(highs).fold(0usize, |lines, (p0, p1)| {
+        lines.saturating_add(knot_aligned_cells(p1 - p0, cell_v))
+    })
+}
+
+/// The `u` rows [`integrate_knot_aligned`]'s fixed rule reads per Gauss
+/// node over `breaks`.
+fn knot_aligned_rows(breaks: &[f64], cell_u: f64) -> usize {
+    breaks.windows(2).fold(0usize, |rows, w| {
+        rows.saturating_add(knot_aligned_cells(w[1] - w[0], cell_u))
+    })
 }
 
 /// Whether [`integrate_knot_aligned`] could count more than `budget` Gauss
@@ -6288,6 +6988,21 @@ fn knot_aligned_lines_may_pass(
     if FORCE_KNOT_ALIGNED_PREFLIGHT.get() {
         return true;
     }
+    let Some(row) = knot_aligned_row_bound(cell_v, (v_range, knots_v), trim_points) else {
+        return true;
+    };
+    let rows = knot_aligned_rows(breaks, cell_u).saturating_mul(order);
+    rows.saturating_mul(row) > budget
+}
+
+/// [`knot_aligned_lines_may_pass`]'s bound on one row's lines, or `None`
+/// when the `v` axis holds no finite count of cells.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn knot_aligned_row_bound(
+    cell_v: f64,
+    (v_range, knots_v): ((f64, f64), usize),
+    trim_points: Option<usize>,
+) -> Option<usize> {
     let v_cells = (v_range.1 - v_range.0).abs() / cell_v;
     let v_cells = if cell_v.is_nan() || cell_v <= 0.0 {
         // A degenerate `v` axis tiles each piece as one cell.
@@ -6296,20 +7011,15 @@ fn knot_aligned_lines_may_pass(
         // Saturates for a quotient past `usize::MAX`.
         v_cells.ceil() as usize
     } else {
-        return true;
+        return None;
     };
     let spans = trim_points.map_or(1, |points| points.saturating_add(1));
-    let row = v_cells
-        .saturating_add(1)
-        .saturating_add(spans)
-        .saturating_add(knots_v);
-    let rows = breaks
-        .windows(2)
-        .fold(0usize, |rows, w| {
-            rows.saturating_add(knot_aligned_cells(w[1] - w[0], cell_u))
-        })
-        .saturating_mul(order);
-    rows.saturating_mul(row) > budget
+    Some(
+        v_cells
+            .saturating_add(1)
+            .saturating_add(spans)
+            .saturating_add(knots_v),
+    )
 }
 
 #[cfg(test)]
@@ -6445,7 +7155,19 @@ fn add_ruled_generator(
     let (p1, du1) = endpoint(b);
     *reuse.previous = Some((b.to_bits(), p1, du1));
     let n = ((du0 + du1) * 0.5).cross(p1 - p0);
-    acc.area += weight * n.length();
+    let length = n.length();
+    acc.area += weight * length;
+    if acc.bounds {
+        // `|p − R|` is convex along the generator: its ends bound it.
+        acc.track_offset(p0 - reference);
+        acc.track_offset(p1 - reference);
+        acc.bound_n += weight.abs() * length;
+        if let Some(out_reference) = acc.out_reference {
+            let p = p0 - out_reference;
+            acc.out_subnormal |= has_subnormal(p);
+            acc.out[0] += weight * acc.out_weight * p.dot(n) / 3.0;
+        }
+    }
     acc.vol += weight * (p0 - reference).dot(n) / 3.0;
     acc.nx += weight * n.x();
     acc.ny += weight * n.y();
@@ -7662,7 +8384,7 @@ mod tests {
                     .collect()
             };
             let fresh: Vec<_> = sampled.into_iter().map(project).collect();
-            assert_eq!(bits(outline), bits(&fresh), "{what}: outline");
+            assert_eq!(bits(&outline.points), bits(&fresh), "{what}: outline");
         }
         let handed = outline.is_some();
         let reused = build_face_uv(
@@ -8239,16 +8961,20 @@ mod tests {
             };
             FORCE_KNOT_ALIGNED_PREFLIGHT.set(forced);
             NORMAL_EVALUATIONS.with(|count| count.set(0));
-            let result = integrate_knot_aligned::<_, false>(
-                &cylinder,
-                (0.0, 1.0),
-                (0.0, 1.0),
-                rule,
-                1.0,
-                &trim,
-                PatchScale::ANGULAR,
-                knots,
-            );
+            // The fixed rule's two forms; the error-controlled rule's budget
+            // is what the fixed rule leaves, so it differs between them.
+            let result = with_fixed_rule(|| {
+                integrate_knot_aligned::<_, false>(
+                    &cylinder,
+                    (0.0, 1.0),
+                    (0.0, 1.0),
+                    rule,
+                    1.0,
+                    &trim,
+                    PatchScale::ANGULAR,
+                    knots,
+                )
+            });
             FORCE_KNOT_ALIGNED_PREFLIGHT.set(false);
             (result, NORMAL_EVALUATIONS.with(Cell::get))
         };
