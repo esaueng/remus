@@ -9,6 +9,8 @@
 //! tessellated tetrahedron in the same entity pattern.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::fmt::Write as _;
+
 use remus_io::step::{
     StepImportDiagnostic, read_step, read_step_bodies, read_step_structure, read_step_with_report,
     write_step,
@@ -285,10 +287,12 @@ Representation_Item('view') Tessellated_Geometric_Set(({})) Tessellated_Item() )
         vec!["#20"; HELD].join(",")
     );
     for id in 0..OCCURRENCES {
-        data.push_str(&format!(
-            "#{} = TESSELLATED_ANNOTATION_OCCURRENCE('',(),#16);\n",
+        writeln!(
+            data,
+            "#{} = TESSELLATED_ANNOTATION_OCCURRENCE('',(),#16);",
             100_000 + id
-        ));
+        )
+        .unwrap();
     }
     let step = file(&data);
     let started = std::time::Instant::now();
