@@ -659,6 +659,146 @@ fn a_tagged_torus_band_the_resolution_finds_defective_is_refused() {
     }
 }
 
+/// #2266 re-check 2: the explicit reading's rims are read from their
+/// geometry, not from samples. A torus of major radius 10 mm and minor
+/// radius 9.999 mm, whose Villarceau circles pass 0.001 mm from its axis,
+/// imports split along two of them wherever they start (sampled, a turn
+/// about the axis was lost between two samples); Villarceau circles of the
+/// two families, which cross, are refused; so are two faces using both
+/// rims the same way (the solid uses each rim once each way, as a band's),
+/// two closed edges on one equator, and an outer equator 0.0002002 mm off
+/// the torus wherever its samples fall about the deviation's peak.
+#[test]
+fn tagged_torus_rims_are_read_from_their_geometry() {
+    let (horn_major, horn_minor) = (10.0, 9.999);
+    let horn_volume = 2.0 * PI * PI * horn_major * horn_minor * horn_minor;
+    for starts in [[0.0, PI / 64.0], [PI / 64.0, PI / 64.0], [0.3, 1.1]] {
+        let step = villarceau_split(horn_major, horn_minor, starts, false, false);
+        assert_sound(&step, horn_volume);
+    }
+    for (major, minor) in [(horn_major, horn_minor), (MAJOR, MINOR)] {
+        for starts in [[0.0, 0.0], [PI / 64.0, PI / 64.0]] {
+            refusal(&villarceau_split(major, minor, starts, true, false));
+        }
+        let error = refusal(&villarceau_split(major, minor, [0.0, 0.0], false, true));
+        assert!(error.to_string().contains("not once each way"), "{error}");
+    }
+    for major in [MAJOR, 1000.0] {
+        refusal(&coincident_equators(major));
+    }
+    for start in [0.0, PI / 2048.0, PI / 64.0] {
+        let error = refusal(&shifted_equator(start));
+        assert!(
+            error.to_string().contains("leaves its torus surface"),
+            "{start}: {error}"
+        );
+    }
+}
+
+/// A torus of major radius `major` and minor radius `minor` split into two
+/// faces along two Villarceau circles, the first tagged `FACE_OUTER_BOUND`,
+/// each starting `starts[i]` radians along its own parameter; the second
+/// of the other family when `crossed`. Each face uses both circles once,
+/// the other face the opposite way, or the same way when `alike`.
+fn villarceau_split(
+    major: f64,
+    minor: f64,
+    starts: [f64; 2],
+    crossed: bool,
+    alike: bool,
+) -> String {
+    let mut step = Step::default();
+    let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let torus = step.add(&format!("TOROIDAL_SURFACE('',#{axis},{major:?},{minor:?})"));
+    let tilt = minor / major;
+    let cosine = tilt.mul_add(-tilt, 1.0).sqrt();
+    let [a, b] = starts;
+    let first = step.framed_circle(
+        [minor, 0.0, 0.0],
+        [0.0, -tilt, cosine],
+        [1.0, 0.0, 0.0],
+        major,
+        [
+            major.mul_add(a.cos(), minor),
+            major * cosine * a.sin(),
+            major * tilt * a.sin(),
+        ],
+    );
+    // The second circle is the first turned a quarter about the axis, or
+    // that circle mirrored in the equatorial plane (the other family).
+    let lean = if crossed { -1.0 } else { 1.0 };
+    let second = step.framed_circle(
+        [0.0, minor, 0.0],
+        [lean * tilt, 0.0, cosine],
+        [0.0, 1.0, 0.0],
+        major,
+        [
+            -major * cosine * b.sin(),
+            major.mul_add(b.cos(), minor),
+            lean * major * tilt * b.sin(),
+        ],
+    );
+    let mut faces = Vec::new();
+    for forward in [false, true] {
+        let forward = forward && !alike;
+        let outer = step.bound("FACE_OUTER_BOUND", first, forward);
+        let inner = step.bound("FACE_BOUND", second, !forward);
+        faces.push(step.face(&[outer, inner], torus, true));
+    }
+    step.file(&faces)
+}
+
+/// A torus of major radius `major` split into two faces by two closed
+/// edges on its outer equator, the first tagged `FACE_OUTER_BOUND`, each
+/// face using both once, the other the opposite way.
+fn coincident_equators(major: f64) -> String {
+    let mut step = Step::default();
+    let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let torus = step.add(&format!("TOROIDAL_SURFACE('',#{axis},{major:?},{MINOR:?})"));
+    let first = step.circle(major + MINOR, 0.0, 0.0);
+    let second = step.circle(major + MINOR, 0.0, 1.0);
+    let mut faces = Vec::new();
+    for forward in [false, true] {
+        let outer = step.bound("FACE_OUTER_BOUND", first, forward);
+        let inner = step.bound("FACE_BOUND", second, !forward);
+        faces.push(step.face(&[outer, inner], torus, true));
+    }
+    step.file(&faces)
+}
+
+/// A torus of major radius 1000 mm split into two faces by its inner
+/// equator and a circle of its outer equator's radius whose centre lies
+/// 0.0002002 mm along `+x` (off the torus by that much at its `+x` point,
+/// just past the residual the classification accepts), starting `start`
+/// radians from `+x` and tagged `FACE_OUTER_BOUND`.
+fn shifted_equator(start: f64) -> String {
+    let major = 1000.0;
+    let shift = 0.000_200_2;
+    let radius = major + MINOR;
+    let mut step = Step::default();
+    let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let torus = step.add(&format!("TOROIDAL_SURFACE('',#{axis},{major:?},{MINOR:?})"));
+    let outer_equator = step.framed_circle(
+        [shift, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        radius,
+        [
+            radius.mul_add(start.cos(), shift),
+            radius * start.sin(),
+            0.0,
+        ],
+    );
+    let inner_equator = step.circle(major - MINOR, 0.0, 0.0);
+    let mut faces = Vec::new();
+    for forward in [false, true] {
+        let outer = step.bound("FACE_OUTER_BOUND", outer_equator, forward);
+        let inner = step.bound("FACE_BOUND", inner_equator, !forward);
+        faces.push(step.face(&[outer, inner], torus, true));
+    }
+    step.file(&faces)
+}
+
 /// A torus of major radius `major` split into two faces by its outer
 /// equator, tagged `FACE_OUTER_BOUND`, and a meridian, each face using
 /// both circles once, the other the opposite way (#2266 re-check).
@@ -674,7 +814,13 @@ fn parallel_and_meridian(major: f64) -> String {
         major + MINOR,
         rim,
     );
-    let meridian = step.framed_circle([major, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], MINOR, rim);
+    let meridian = step.framed_circle(
+        [major, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0],
+        MINOR,
+        rim,
+    );
     let mut faces = Vec::new();
     for forward in [false, true] {
         let outer = step.bound("FACE_OUTER_BOUND", equator, forward);

@@ -3450,9 +3450,10 @@ const FACE_BOUND_RELATIVE_DEFLECTION: f64 = 1e-6;
 const FACE_BOUND_SURFACE_RESIDUAL: f64 = 2.0 * FACE_BOUND_CLASSIFICATION_DEFLECTION;
 
 /// Points along each whole circle a tagged torus face keeps its explicit
-/// reading with, checked on the surface and for the way it winds (see
-/// `StepBuilder::tagged_circles_sound`).
-const TAGGED_CIRCLE_SAMPLES: u32 = 64;
+/// reading with, checked on the surface (see
+/// `StepBuilder::tagged_circles_sound`): as many as the band's own
+/// classification takes on a whole circle at the relative deflection.
+const TAGGED_CIRCLE_SAMPLES: u32 = 2048;
 
 /// Maximum adaptive subdivisions per seeded curve interval.  Every curved
 /// edge starts with eight intervals, so periodic curves cannot hide a whole
@@ -5429,10 +5430,18 @@ impl<'a> StepBuilder<'a> {
                             && self.diagnostics.len() == diagnostics =>
                     {
                         // The refusal may come before the band checked every
-                        // rim: check them here, on the surface and, for two
-                        // parallels, wound opposite ways.
+                        // rim: check them here, on the surface, wound as a
+                        // band's rims are and apart. Kept, they are a band's
+                        // rims as the resolution's are: the solid must use
+                        // each once each way, and no planar face reverses
+                        // one.
                         if !self.tagged_circles_sound(face_ref, candidates, surface)? {
                             return Err(error);
+                        }
+                        for candidate in candidates {
+                            if let [oriented] = self.topo.wire(candidate.wire)?.edges() {
+                                self.band_rims.insert(oriented.edge());
+                            }
                         }
                     }
                     Err(error) => return Err(error),
@@ -5477,99 +5486,70 @@ impl<'a> StepBuilder<'a> {
     /// resolution could not read may keep their explicit reading: each one,
     /// sampled at [`TAGGED_CIRCLE_SAMPLES`] points along its use, lies on
     /// the surface (an error naming the rim otherwise, as the band's own
-    /// classification reports it), and the two wind round the surface as
-    /// the two rims of a band do: both one period of the same axis and none
-    /// of the other (two parallels, or two meridians), or both one period
-    /// of each (Villarceau circles), and opposite ways. Any other pair (a
-    /// parallel with a meridian, circles wound alike) is refused.
+    /// classification reports it); the two wind round the surface as the
+    /// two rims of a band do: both one period of the same axis and none of
+    /// the other (two parallels, or two meridians), or both one period of
+    /// each (Villarceau circles of one family), and opposite ways; and they
+    /// do not meet. Any other pair (a parallel with a meridian, circles
+    /// wound alike, Villarceau circles of the two families, two uses of one
+    /// circle) is refused.
+    ///
+    /// The windings are read from the circles' geometry, not from samples:
+    /// the turns about the torus axis are the circle's linking number with
+    /// that axis, and the turns about the tube its linking number with the
+    /// core circle (see [`circle_torus_turns`]).
     fn tagged_circles_sound(
         &self,
         face_ref: u64,
         candidates: &[FaceBoundCandidate],
         surface: &FaceSurface,
     ) -> Result<bool, IoError> {
-        let Some(domain) = periodic_uv_domain(surface) else {
+        let (Some(domain), FaceSurface::Torus(torus)) = (periodic_uv_domain(surface), surface)
+        else {
             return Ok(false);
         };
-        let (u_period, v_period) = domain.scaled_periods();
-        let mut windings = Vec::with_capacity(candidates.len());
+        let mut rims = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             let wire = self.topo.wire(candidate.wire)?;
             let [oriented] = wire.edges() else {
                 return Ok(false);
             };
             let edge = self.topo.edge(oriented.edge())?;
+            let EdgeCurve::Circle(circle) = edge.curve() else {
+                return Ok(false);
+            };
             let Ok((t_start, t_end)) = edge.strict_domain() else {
                 return Ok(false);
             };
             let point = self.topo.vertex(edge.start())?.point();
-            let mut uvs = (0..TAGGED_CIRCLE_SAMPLES)
-                .map(|index| {
-                    let t = t_start
-                        + (t_end - t_start) * f64::from(index) / f64::from(TAGGED_CIRCLE_SAMPLES);
-                    Self::project_periodic_bound_point(
-                        face_ref,
-                        candidate.bound_ref,
-                        surface,
-                        domain,
-                        edge.curve().evaluate_with_endpoints(t, point, point),
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            if !oriented.is_forward() {
-                uvs.reverse();
+            for index in 0..TAGGED_CIRCLE_SAMPLES {
+                let t = t_start
+                    + (t_end - t_start) * f64::from(index) / f64::from(TAGGED_CIRCLE_SAMPLES);
+                Self::project_periodic_bound_point(
+                    face_ref,
+                    candidate.bound_ref,
+                    surface,
+                    domain,
+                    edge.curve().evaluate_with_endpoints(t, point, point),
+                )?;
             }
-            let wrap = |delta: f64, period: Option<f64>| {
-                period.map_or(delta, |period| delta - (delta / period).round() * period)
+            // The direction the use runs round the circle's own frame.
+            let sense = if (t_end > t_start) == oriented.is_forward() {
+                1
+            } else {
+                -1
             };
-            let mut turn = (0.0, 0.0);
-            for (index, at) in uvs.iter().enumerate() {
-                let next = uvs[(index + 1) % uvs.len()];
-                turn.0 += wrap(next.x() - at.x(), u_period);
-                turn.1 += wrap(next.y() - at.y(), v_period);
-            }
-            // Whole turns about each periodic axis (none about an axis with
-            // no period); a total a quarter period or more off a whole
-            // number of turns is no closed circle on the surface.
-            let whole = |total: f64, period: Option<f64>| {
-                period.map_or(Some(0.0), |period| {
-                    let turns = total / period;
-                    ((turns - turns.round()).abs() <= 0.25).then(|| turns.round())
-                })
-            };
-            let (Some(along_u), Some(along_v)) = (whole(turn.0, u_period), whole(turn.1, v_period))
-            else {
-                return Ok(false);
-            };
-            windings.push((along_u, along_v));
+            let (about_axis, about_core) = circle_torus_turns(circle, torus);
+            rims.push((circle, (sense * about_axis, sense * about_core)));
         }
-        // The windings are whole numbers of turns: no turn about an axis,
-        // or one either way.
-        let same = |a: f64, b: f64| (a - b).abs() < 0.5;
-        let shape = |(u, v): (f64, f64)| {
-            let turns = |x: f64| {
-                if same(x, 0.0) {
-                    Some(false)
-                } else if same(x.abs(), 1.0) {
-                    Some(true)
-                } else {
-                    None
-                }
-            };
-            match (turns(u)?, turns(v)?) {
-                (false, false) => None,
-                axes => Some(axes),
-            }
+        let [(first, first_turns), (second, second_turns)] = rims[..] else {
+            return Ok(false);
         };
-        Ok(match windings[..] {
-            [first, second] => {
-                shape(first).is_some()
-                    && shape(first) == shape(second)
-                    && same(first.0, -second.0)
-                    && same(first.1, -second.1)
-            }
-            _ => false,
-        })
+        let shape = |(u, v): (i32, i32)| (u != 0, v != 0);
+        let touch = FACE_BOUND_SURFACE_RESIDUAL + Tolerance::new().linear;
+        Ok(shape(first_turns) != (false, false)
+            && first_turns == (-second_turns.0, -second_turns.1)
+            && !circles_meet(first, second, touch))
     }
 
     /// Whether every bound is one closed circle edge.
@@ -10945,6 +10925,96 @@ fn point_segment_distance_3d(point: Point3, start: Point3, end: Point3) -> f64 {
     }
     let parameter = ((point - start).dot(segment) / length_sq).clamp(0.0, 1.0);
     (point - (start + segment * parameter)).length()
+}
+
+/// The turns a whole circle makes round a torus, in the direction its
+/// parameter increases: about the torus axis, and about the tube.
+///
+/// Each is a linking number, so it is read from the circle's geometry
+/// alone. The turns about the axis are the axis's crossing of the circle's
+/// disk: `±1` where the axis meets the circle's plane inside the circle,
+/// signed by the circle's turning direction along the axis, `0` elsewhere.
+/// The turns about the tube are the signed crossings of the circle through
+/// the core circle's disk (the disk of the major radius in the torus's
+/// equatorial plane), signed by the direction each crosses that plane in.
+/// For a circle on the torus every decision has a margin: the axis lies at
+/// least `R − r` from the circle (outside a torus's hole the axis never
+/// meets it), and the circle crosses the equatorial plane only on the
+/// equators, `r` either side of the core circle; a circle lying in that
+/// plane (an equator) crosses it nowhere, or at two points of one equator
+/// whose signs cancel.
+fn circle_torus_turns(
+    circle: &Circle3D,
+    torus: &remus_math::surfaces::ToroidalSurface,
+) -> (i32, i32) {
+    let axis = torus.z_axis();
+    let origin = torus.center();
+    let centre = circle.center();
+    let radius = circle.radius();
+    let turning = circle.u_axis().cross(circle.v_axis());
+
+    let along = axis.dot(turning);
+    let lambda = (centre - origin).dot(turning) / along;
+    let about_axis = if lambda.is_finite() && (origin + axis * lambda - centre).length() < radius {
+        if along > 0.0 { 1 } else { -1 }
+    } else {
+        0
+    };
+
+    // Height of the circle over the equatorial plane: `d + a cos θ + b sin θ`.
+    let x = circle.u_axis() * radius;
+    let y = circle.v_axis() * radius;
+    let d = (centre - origin).dot(axis);
+    let (a, b) = (x.dot(axis), y.dot(axis));
+    let amplitude = a.hypot(b);
+    let mut about_core = 0;
+    if amplitude > d.abs() {
+        let middle = b.atan2(a);
+        let half = (-d / amplitude).acos();
+        // The height falls through zero at `middle + half` and rises
+        // through it at `middle − half`.
+        for (theta, sign) in [(middle + half, -1), (middle - half, 1)] {
+            let point = centre + x * theta.cos() + y * theta.sin();
+            let offset = point - origin;
+            let radial = offset - axis * offset.dot(axis);
+            if radial.length() < torus.major_radius() {
+                about_core += sign;
+            }
+        }
+    }
+    (about_axis, about_core)
+}
+
+/// Whether two whole circles come within `touch` of each other where one
+/// crosses the other's plane, or, lying within `touch` of one plane, where
+/// their discs' rims meet or coincide.
+///
+/// Two circles meet only on both planes, so circle `a` is checked where it
+/// crosses `b`'s plane (where it comes nearest the plane, when it only
+/// grazes it within `touch`).
+fn circles_meet(a: &Circle3D, b: &Circle3D, touch: f64) -> bool {
+    let normal = b.u_axis().cross(b.v_axis());
+    let x = a.u_axis() * a.radius();
+    let y = a.v_axis() * a.radius();
+    let d = (a.center() - b.center()).dot(normal);
+    let (p, q) = (x.dot(normal), y.dot(normal));
+    let amplitude = p.hypot(q);
+    if amplitude <= touch && d.abs() <= touch {
+        let apart = (a.center() - b.center()).length();
+        return apart >= (a.radius() - b.radius()).abs() - touch
+            && apart <= a.radius() + b.radius() + touch;
+    }
+    if d.abs() > amplitude + touch {
+        return false;
+    }
+    let middle = q.atan2(p);
+    let half = (-d / amplitude).clamp(-1.0, 1.0).acos();
+    [middle + half, middle - half].into_iter().any(|theta| {
+        let offset = a.center() + x * theta.cos() + y * theta.sin() - b.center();
+        let height = offset.dot(normal);
+        let across = (offset - normal * height).length() - b.radius();
+        height.hypot(across) <= touch
+    })
 }
 
 /// Return a periodic parameter domain together with stable coordinate scales.
