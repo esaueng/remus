@@ -127,7 +127,15 @@ impl Step {
         outward: bool,
         upper_first: bool,
     ) -> u64 {
-        self.tagged_wall(surface, same_sense, lower, upper, outward, upper_first, None)
+        self.tagged_wall(
+            surface,
+            same_sense,
+            lower,
+            upper,
+            outward,
+            upper_first,
+            None,
+        )
     }
 
     /// [`Self::wall`] with one bound tagged `FACE_OUTER_BOUND`: the upper
