@@ -29,6 +29,7 @@
 //! length-valued in it (some are `PRODUCT`/`COLOUR_RGB` only) still imports,
 //! as zero solids.
 
+mod outer_bound;
 #[path = "reader/structure.rs"]
 pub mod structure;
 
@@ -641,6 +642,7 @@ use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point2, Point3, Vec2, Vec3};
 use remus_operations::heal::merge_split_rim_arcs;
 use remus_operations::measure::{mass_properties, solid_bounding_box, solid_surface_area};
+use remus_operations::validate::{InnerLoopNesting, wire_loop_nesting_report};
 use remus_topology::coedge::CoedgeId;
 use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::face::{Face, FaceSurface};
@@ -719,10 +721,26 @@ pub enum StepImportDiagnostic {
         /// the furthest a vertex may move.
         declared_uncertainty_mm: f64,
     },
+    /// A planar face's `FACE_OUTER_BOUND` lies inside another of its bounds,
+    /// which is certified to contain every bound of the face (exact parity
+    /// probes on certified enclosures, the loops certified disjoint); that
+    /// bound was taken as outer instead and the tagged one became a hole.
+    /// No geometry moved.
+    OuterBoundRetagged {
+        /// STEP `ADVANCED_FACE` entity number.
+        face_entity: u64,
+        /// The bound the file tagged `FACE_OUTER_BOUND`.
+        tagged_outer_bound_entity: u64,
+        /// The bound taken as the outer bound.
+        outer_bound_entity: u64,
+        /// An `EDGE_CURVE` of the bound taken as the outer bound.
+        edge_curve_entity: u64,
+    },
 }
 
 impl StepImportDiagnostic {
-    /// STEP `EDGE_CURVE` entity associated with this diagnostic.
+    /// STEP `EDGE_CURVE` entity associated with this diagnostic: for a
+    /// face-level diagnostic, an edge of the bound it concerns.
     #[must_use]
     pub const fn edge_curve_entity(&self) -> u64 {
         match self {
@@ -730,6 +748,9 @@ impl StepImportDiagnostic {
                 edge_curve_entity, ..
             }
             | Self::VertexMovedToCarrierCorner {
+                edge_curve_entity, ..
+            }
+            | Self::OuterBoundRetagged {
                 edge_curve_entity, ..
             } => *edge_curve_entity,
         }
@@ -794,6 +815,27 @@ impl remus_math::diagnostic::ToDiagnostic for StepImportDiagnostic {
             .with_detail("storedResidualMm", *stored_residual_mm)
             .with_detail("carrierResidualMm", *carrier_residual_mm)
             .with_detail("declaredUncertaintyMm", *declared_uncertainty_mm),
+            Self::OuterBoundRetagged {
+                face_entity,
+                tagged_outer_bound_entity,
+                outer_bound_entity,
+                edge_curve_entity,
+            } => {
+                let entity = |id: &u64| usize::try_from(*id).unwrap_or(usize::MAX);
+                Diagnostic::new(
+                    FailureCategory::InvalidInput,
+                    "step_outer_bound_retagged",
+                    format!(
+                        "ADVANCED_FACE #{face_entity}: FACE_OUTER_BOUND #{tagged_outer_bound_entity} \
+                         lies inside bound #{outer_bound_entity}, which contains every bound of \
+                         the face and was taken as the outer bound"
+                    ),
+                )
+                .with_detail("faceEntity", entity(face_entity))
+                .with_detail("taggedOuterBoundEntity", entity(tagged_outer_bound_entity))
+                .with_detail("outerBoundEntity", entity(outer_bound_entity))
+                .with_detail("edgeCurveEntity", entity(edge_curve_entity))
+            }
         }
     }
 }
@@ -4574,6 +4616,18 @@ impl<'a> StepBuilder<'a> {
 
         let (outer, inner_wires, planar_samples) =
             self.resolve_face_bounds(face_ref, &surface, &candidates, &mut pending_by_wire)?;
+        let (outer, inner_wires) = if planar_samples.is_some() {
+            (outer, inner_wires)
+        } else {
+            self.check_explicit_planar_outer(
+                face_ref,
+                &surface,
+                outer,
+                inner_wires,
+                &candidates,
+                &pending_by_wire,
+            )
+        };
         self.normalize_planar_inner_winding(
             face_ref,
             &surface,
@@ -4879,6 +4933,88 @@ impl<'a> StepBuilder<'a> {
                 ),
             }),
         }
+    }
+
+    /// Checks an explicit `FACE_OUTER_BOUND` of a holed planar face against
+    /// the certified nesting of its bounds, and takes the outer bound from it
+    /// when the tag is certainly wrong.
+    ///
+    /// On a valid planar face every other bound lies inside the outer one.
+    /// Some exporters tag a hole `FACE_OUTER_BOUND` and the true perimeter
+    /// `FACE_BOUND` (#2027: NIST STC 06 does so on 23 faces); trusting the
+    /// tag builds a face whose holes lie outside its outer wire. Every bound
+    /// is read as a loop by the certified nesting reader
+    /// ([`wire_loop_nesting_report`]: exact parity probes, every piece of
+    /// every edge enclosed with its chord deviation and evaluation error, the
+    /// loops certified pairwise disjoint). Only when it certifies that
+    /// exactly one bound contains every other, and that bound is not the
+    /// tagged one, is the tag wrong: that bound is taken as outer, the tagged
+    /// one becomes a hole, and the change is disclosed as
+    /// [`StepImportDiagnostic::OuterBoundRetagged`]. Any other answer (the
+    /// tag confirmed, loops side by side, touching or crossing, or a nesting
+    /// the reader cannot certify) leaves the tag standing, as before. So do
+    /// bounds whose extraction would cost too much, bounds not certified in
+    /// the face's plane, and a new outer bound not certified simple (see
+    /// [`outer_bound`]).
+    fn check_explicit_planar_outer(
+        &mut self,
+        face_ref: u64,
+        surface: &FaceSurface,
+        outer: WireId,
+        inner_wires: Vec<WireId>,
+        candidates: &[FaceBoundCandidate],
+        pending_by_wire: &HashMap<WireId, Vec<PendingPcurveUse>>,
+    ) -> (WireId, Vec<WireId>) {
+        let FaceSurface::Plane { normal, d } = surface else {
+            return (outer, inner_wires);
+        };
+        if inner_wires.is_empty() {
+            return (outer, inner_wires);
+        }
+        let wires: Vec<WireId> = candidates.iter().map(|candidate| candidate.wire).collect();
+        let Some(tagged) = wires.iter().position(|&wire| wire == outer) else {
+            return (outer, inner_wires);
+        };
+        // What the nesting reader does not certify: its extraction cost,
+        // and that the bounds lie in the plane it projects them onto.
+        if !outer_bound::bounds_in_budget(self.topo, &wires)
+            || !outer_bound::bounds_in_plane(self.topo, &wires, *normal, *d)
+        {
+            return (outer, inner_wires);
+        }
+        let report = wire_loop_nesting_report(self.topo, &wires, *normal);
+        let (InnerLoopNesting::Nested(_), Some(parents)) = (&report.nesting, &report.parents)
+        else {
+            return (outer, inner_wires);
+        };
+        // One root contains every other loop, through its parent chain.
+        let mut roots = (0..parents.len()).filter(|&index| parents[index].is_none());
+        let (Some(root), None) = (roots.next(), roots.next()) else {
+            return (outer, inner_wires);
+        };
+        // Nor that a loop is apart from itself: the new outer bound must be
+        // a simple closed curve.
+        if root == tagged || !outer_bound::loop_is_simple(self.topo, wires[root], *normal) {
+            return (outer, inner_wires);
+        }
+
+        let retagged = candidates[root];
+        let edge_curve_entity = pending_by_wire
+            .get(&retagged.wire)
+            .and_then(|uses| uses.iter().find_map(|use_| use_.edge_curve_ref))
+            .unwrap_or(0);
+        self.diagnostics
+            .push(StepImportDiagnostic::OuterBoundRetagged {
+                face_entity: face_ref,
+                tagged_outer_bound_entity: candidates[tagged].bound_ref,
+                outer_bound_entity: retagged.bound_ref,
+                edge_curve_entity,
+            });
+        let inner = wires
+            .into_iter()
+            .filter(|&wire| wire != retagged.wire)
+            .collect();
+        (retagged.wire, inner)
     }
 
     fn resolve_generic_planar_bounds(

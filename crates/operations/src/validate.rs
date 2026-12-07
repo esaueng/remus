@@ -2,6 +2,9 @@
 //!
 //! Performs structural and geometric validation on solids.
 
+pub use remus_check::properties::loop_nesting::{
+    InnerLoopNesting, NestingReport, NestingUndecided, wire_loop_nesting_report,
+};
 use remus_math::compact_sort::CompactSort;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
