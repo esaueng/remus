@@ -214,50 +214,48 @@ of evidence. This roadmap adds no competitive ranking or schedule estimate.
 
 ## In-flight work
 
-**Live queue 2026-12-06 (evening):** eight open PRs against `main` at
-`edfecf13e`: [#2221](https://github.com/esaueng/remus/pull/2221) (committed-package refresh `v2026.1.200`, built from
-`edfecf13e`), [#2219](https://github.com/esaueng/remus/pull/2219) (RFC 0011, error-controlled trimmed NURBS quadrature),
-three kernel-review PRs carrying the `hold` label for owner decisions
-([#2200](https://github.com/esaueng/remus/pull/2200) sketch, [B346](#b346), a Rust API break; [#2202](https://github.com/esaueng/remus/pull/2202) topology, [B334](#b334)/[B347](#b347)/[B348](#b348)/[B349](#b349),
-with a disputed review finding on B349; [#2204](https://github.com/esaueng/remus/pull/2204) wasm, [B321](#b321)/[B337](#b337), an error
-category change OpenZCAD must follow) and three Dependabot PRs ([#2038](https://github.com/esaueng/remus/pull/2038)
-actions group, [#2174](https://github.com/esaueng/remus/pull/2174) npm group, [#2175](https://github.com/esaueng/remus/pull/2175) `sevenz-rust2`). #2191 is closed; its
-measurements stay in the [2× program record](../performance/2x-program-2026-12-06.md). The latest merged
-refresh is [#2216](https://github.com/esaueng/remus/pull/2216) (`v2026.1.199`).
+**Live queue 2026-12-07:** seven open PRs against `main` at `18be28d1a`:
+[#2263](https://github.com/esaueng/remus/pull/2263) (committed-package refresh `v2026.1.204`), [#2262](https://github.com/esaueng/remus/pull/2262) (STEP: a pcurve's
+end held to its vertex on slow surfaces), [#2261](https://github.com/esaueng/remus/pull/2261) (a boss wall strip between
+two seam rounds read as their support), [#2253](https://github.com/esaueng/remus/pull/2253) (RFC 0011 stage 2,
+error-controlled knot-aligned face quadrature, failing checks) and three
+Dependabot PRs ([#2038](https://github.com/esaueng/remus/pull/2038) actions group, [#2174](https://github.com/esaueng/remus/pull/2174) npm group, [#2175](https://github.com/esaueng/remus/pull/2175)
+`sevenz-rust2`). The three kernel-review PRs held on 2026-12-06 merged with the
+owner's decisions recorded on each: #2200 ([B346](#b346)), #2202
+([B334](#b334)/[B347](#b347)/[B348](#b348)/[B349](#b349)) and #2204 ([B321](#b321)/[B337](#b337), with OpenZCAD
+updated to match). The latest merged refresh is [#2257](https://github.com/esaueng/remus/pull/2257) (`v2026.1.203`).
 
-Scheduled proof jobs, read 2026-12-06. Three were red that morning:
+Scheduled proof jobs. The three that were red on 2026-12-06 are green on runs
+dispatched on `main` after their fixes; no scheduled run has followed any of
+them yet:
 
-- **OpSeq 8.1 Campaign** is green for the first time since at least
-  2026-10-25: [`47715080708`](https://github.com/esaueng/remus/actions/runs/47715080708), dispatched on `main` after #2212 typed the three
-  untyped offset `AssemblyFailed` findings. No scheduled run has followed yet.
-- **Nightly Coverage** is green: [`47694790983`](https://github.com/esaueng/remus/actions/runs/47694790983), dispatched after #2199 (the
-  `report` job's runner disk and the cancelled runs). No scheduled run has
-  followed yet.
-- **Fuzz Smoke** is still red on its last scheduled run ([`47648369998`](https://github.com/esaueng/remus/actions/runs/47648369998)). #2211
-  fixed the chamfer finding it reported ([B364](#b364)), and no CI fuzz run has
-  followed. A local run at the CI budget found two more, [B365](#b365) and [B366](#b366),
-  so expect the next scheduled run to fail until both land.
+- **OpSeq 8.1 Campaign:** [`47715080708`](https://github.com/esaueng/remus/actions/runs/47715080708), after #2212 typed the three untyped
+  offset `AssemblyFailed` findings. Its first green run since at least
+  2026-10-25.
+- **Nightly Coverage:** [`47694790983`](https://github.com/esaueng/remus/actions/runs/47694790983), after #2199 (the `report` job's runner
+  disk and the cancelled runs).
+- **Fuzz Smoke:** [`47781200377`](https://github.com/esaueng/remus/actions/runs/47781200377), all 19 targets, on `aafcf6200`, after #2211
+  ([B364](#b364)), #2229 ([B365](#b365)) and #2228 ([B366](#b366)).
 
-Green on 2026-12-06: Corpus Gauntlet ([`47650596267`](https://github.com/esaueng/remus/actions/runs/47650596267)), Mutation Testing
-([`47634370766`](https://github.com/esaueng/remus/actions/runs/47634370766)), Direct-Edit Qualification ([`47654587251`](https://github.com/esaueng/remus/actions/runs/47654587251)), Native WASM Parity
-and Benchmark.
+Green on their 2026-12-06 scheduled runs: Corpus Gauntlet ([`47650596267`](https://github.com/esaueng/remus/actions/runs/47650596267)),
+Mutation Testing ([`47634370766`](https://github.com/esaueng/remus/actions/runs/47634370766)), Direct-Edit Qualification ([`47654587251`](https://github.com/esaueng/remus/actions/runs/47654587251)),
+Native WASM Parity and Benchmark.
 
-The #2158 regression is closed by #2205: #2173 and #2187 had already restored
-the cases, and #2205 pins them and records the bisection.
+Landed overnight, with what each left open:
 
-Claimed by sessions started on the evening of 2026-12-06, none with a PR yet;
-check `gh pr list --state open` before working in these areas:
-
-- [B365](#b365), `shell` hollows that fail strict validation (`crates/offset`,
-  `shell_op.rs`).
-- [B366](#b366), a sphere cut by a box that meshes open (`tessellate`, and the
-  serial `crates/algo` lane).
+- [B365](#b365) (#2229): `shell` refuses hollows whose cavity skin crosses
+  itself. Left open: [B367](#b367), [B368](#b368), [B369](#b369).
+- [B366](#b366) (#2228): a sphere hole through the pole meshes closed. Left
+  open: [B370](#b370) to [B374](#b374), each with an ignored repro.
 - The edit-qualify gap class "partial-wall sweep may contact a source edge"
-  (`crates/offset/src/move_faces/`, `crates/operations/src/push_pull/`).
-- STEP import: #2141 (`MAPPED_ITEM` assemblies), then #2027 ([B304](#b304)) and
-  [B303](#b303) (`crates/io`, `crates/wasm-io`).
+  fell from 81 to 26 cases in the committed baseline (#2230).
+- STEP import: #2141 (`MAPPED_ITEM` assemblies) is closed after #2224. Seven
+  more reader fixes merged (#2225, #2231, #2232, #2239, #2246, #2250, #2255);
+  #2027 ([B304](#b304)) is still open.
 
-Re-fetch with `gh pr list --state open` before relying on this section.
+Still claimed by a session started on 2026-12-06: the rest of #2027
+([B304](#b304)) and [B303](#b303) (`crates/io`, `crates/wasm-io`). Re-fetch with
+`gh pr list --state open` before relying on this section.
 
 The table below is a historical snapshot from GitHub on 2026-09-13, retained as integration evidence,
 not the current PR queue. Re-fetch before claiming or changing any row.
