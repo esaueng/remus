@@ -506,6 +506,12 @@ const STACK_ORDERS: [[usize; 6]; 6] = [
 /// listed in `order`, indices into (lower cylinder, torus, upper cylinder,
 /// bore, bottom cap, top cap).
 fn stacked_ring(starts: [f64; 4], order: [usize; 6]) -> (String, f64) {
+    stacked_ring_split(starts, false, &order)
+}
+
+/// [`stacked_ring`], its lower cylinder band split, when `split`, into two
+/// bands at its middle by a circle starting at `+x`, listed as face 6.
+fn stacked_ring_split(starts: [f64; 4], split: bool, order: &[usize]) -> (String, f64) {
     let h = MINOR * HALF_SPAN.sin();
     let radius = MAJOR + MINOR * HALF_SPAN.cos();
     let (bottom, top) = (-h - STACK_LENGTH, h + STACK_LENGTH);
@@ -522,27 +528,45 @@ fn stacked_ring(starts: [f64; 4], order: [usize; 6]) -> (String, f64) {
     let wall = step.add(&format!("CYLINDRICAL_SURFACE('',#{axis},{radius:?})"));
     let axis = step.placement([0.0, 0.0, bottom], [0.0, 0.0, 1.0]);
     let bore = step.add(&format!("CYLINDRICAL_SURFACE('',#{axis},{RING_BORE:?})"));
-    let faces = [
-        step.wall(wall, true, free_bottom, lower_torus, true, false),
+    let middle = split.then(|| step.circle(radius, -h - STACK_LENGTH / 2.0, 0.0));
+    let mut faces = vec![
+        step.wall(
+            wall,
+            true,
+            middle.unwrap_or(free_bottom),
+            lower_torus,
+            true,
+            false,
+        ),
         step.wall(torus, true, lower_torus, upper_torus, true, false),
         step.wall(wall, true, upper_torus, free_top, true, false),
         step.wall(bore, false, bore_bottom, bore_top, false, false),
         step.cap(bottom, false, free_bottom, bore_bottom),
         step.cap(top, true, free_top, bore_top),
     ];
+    if let Some(middle) = middle {
+        faces.push(step.wall(wall, true, free_bottom, middle, true, false));
+    }
     let volume = PI
         * (torus_section_integral(1.0) - 2.0 * h * RING_BORE * RING_BORE
             + 2.0 * STACK_LENGTH * (radius * radius - RING_BORE * RING_BORE));
-    (step.file(&order.map(|index| faces[index])), volume)
+    let listed = order.iter().map(|&index| faces[index]).collect::<Vec<_>>();
+    (step.file(&listed), volume)
 }
 
 /// A torus band between two cylinder bands that share its parallels, in
 /// every listed face order. With the free bottom circle 1e-6 rad round
 /// (1.1e-5 mm along it), the lower cylinder keeps its straight seam and
-/// never moves the torus's rim: nothing is moved. With the torus's own
-/// lower rim 1e-6 rad round, the torus, built before the cylinders, moves
-/// one of its rims onto the other's meridian, and the cylinders keep their
-/// straight seams: one vertex is moved.
+/// nothing is moved.
+///
+/// The torus's rims are each shared with a cylinder band, so no band moves
+/// them: a band that did would decide the other band's seam, and which was
+/// built first would decide the import. With the torus's lower rim 1e-6 rad
+/// round, its meridian seam misses the upper rim and the file is refused
+/// in every order. So it is at 0.01 rad round, past the cylinder's residual
+/// too, with the lower cylinder whole (it moves its free bottom circle,
+/// which only a cap shares) or split in two bands at a circle on the bottom
+/// circle's generator (both its rims are then shared).
 #[test]
 fn a_torus_band_between_cylinder_bands_imports_in_any_face_order() {
     for order in STACK_ORDERS {
@@ -550,9 +574,28 @@ fn a_torus_band_between_cylinder_bands_imports_in_any_face_order() {
         let diagnostics = assert_imports(&step, [2, 3, 1], volume);
         assert!(diagnostics.is_empty(), "{order:?}: {diagnostics:?}");
 
-        let (step, volume) = stacked_ring([0.0, 1e-6, 0.0, 0.0], order);
-        let moves = reseated(&assert_imports(&step, [2, 3, 1], volume));
-        assert_eq!(moves.len(), 1, "{order:?}: {moves:?}");
+        for skew in [1e-6, 0.01] {
+            let (step, _) = stacked_ring([0.0, skew, 0.0, 0.0], order);
+            let error = refusal(&step);
+            assert!(
+                matches!(&error, IoError::ParseError { reason }
+                    if reason.contains("do not share one torus meridian")),
+                "{order:?} {skew}: {error:?}"
+            );
+        }
+    }
+    for order in STACK_ORDERS {
+        for at in [0, 6] {
+            let mut order = order.to_vec();
+            order.insert(at, 6);
+            let (step, _) = stacked_ring_split([0.0, 0.01, 0.0, 0.0], true, &order);
+            let error = refusal(&step);
+            assert!(
+                matches!(&error, IoError::ParseError { reason }
+                    if reason.contains("do not share one")),
+                "{order:?}: {error:?}"
+            );
+        }
     }
 }
 
@@ -843,6 +886,109 @@ fn a_vertex_ending_a_seam_is_not_moved() {
                 assert_eq!(moves[0].0, top.vertex, "axis up {axis_up}");
             } else {
                 assert!([rim.vertex, top.vertex].contains(&moves[0].0));
+            }
+        }
+    }
+}
+
+/// A ring about `z`: a cylinder wall outside and a bore inside, which is
+/// the torus band across the tube's inner equator (`torus`) or a cylinder
+/// band through the same two circles; two annular caps. The top cap's hole
+/// is wound the same way as its outline. With `consistent`, the bore uses
+/// that circle the other way round too, so each edge is still used once
+/// each way, as when the circle itself runs backwards. Faces are listed in
+/// `order`, indices into (outside, bore, bottom cap, top cap).
+fn same_wound_cap(torus: bool, consistent: bool, order: [usize; 4]) -> (String, f64) {
+    let h = MINOR * HALF_SPAN.sin();
+    let bore_radius = MAJOR - MINOR * HALF_SPAN.cos();
+    let mut step = Step::default();
+    let lower_bore = step.circle(bore_radius, -h, 0.0);
+    let upper_bore = step.circle(bore_radius, h, 0.0);
+    let lower_out = step.circle(RING_OUTER, -h, 0.0);
+    let upper_out = step.circle(RING_OUTER, h, 0.0);
+    let axis = step.placement([0.0, 0.0, -h], [0.0, 0.0, 1.0]);
+    let outside = step.add(&format!("CYLINDRICAL_SURFACE('',#{axis},{RING_OUTER:?})"));
+    let bore = if torus {
+        let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        step.add(&format!("TOROIDAL_SURFACE('',#{axis},{MAJOR:?},{MINOR:?})"))
+    } else {
+        let axis = step.placement([0.0, 0.0, -h], [0.0, 0.0, 1.0]);
+        step.add(&format!("CYLINDRICAL_SURFACE('',#{axis},{bore_radius:?})"))
+    };
+    let outside_wall = step.wall(outside, true, lower_out, upper_out, true, false);
+    let lower = step.bound("FACE_BOUND", lower_bore, false);
+    let upper = step.bound("FACE_BOUND", upper_bore, !consistent);
+    let bore_wall = step.face(&[lower, upper], bore, torus);
+    let bottom = step.cap(-h, false, lower_out, lower_bore);
+    let placement = step.placement([0.0, 0.0, h], [0.0, 0.0, 1.0]);
+    let plane = step.add(&format!("PLANE('',#{placement})"));
+    let outline = step.bound("FACE_OUTER_BOUND", upper_out, true);
+    let hole = step.bound("FACE_BOUND", upper_bore, true);
+    let top = step.face(&[outline, hole], plane, true);
+    let faces = [outside_wall, bore_wall, bottom, top];
+    let volume = if torus {
+        PI * (2.0 * h * RING_OUTER * RING_OUTER - torus_section_integral(-1.0))
+    } else {
+        PI * 2.0 * h * (RING_OUTER * RING_OUTER - bore_radius * bore_radius)
+    };
+    (step.file(&order.map(|index| faces[index])), volume)
+}
+
+/// Every order of four faces.
+fn orders_of_four() -> Vec<[usize; 4]> {
+    let mut orders = Vec::new();
+    for a in 0..4 {
+        for b in (0..4).filter(|&b| b != a) {
+            for c in (0..4).filter(|&c| c != a && c != b) {
+                orders.push([a, b, c, 6 - a - b - c]);
+            }
+        }
+    }
+    orders
+}
+
+/// A cap whose hole is wound like its outline never turns a band's rim
+/// after the band is built. The cap reverses that circle to repair itself,
+/// but a band already built on it took its region from the circle's sense.
+///
+/// With only the cap's use flipped, the band refuses when the cap comes
+/// first (its circles then wind the same way) and the cap refuses when the
+/// band comes first: refused in every order. Before, a cylinder bore listed
+/// first imported as an invalid solid with no diagnostic. With the circle
+/// itself running backwards (the bore's use flipped too), the cap's repair
+/// makes the ring whole when the cap comes first, and the band refuses
+/// otherwise, as for a cylinder bore before.
+#[test]
+fn a_cap_hole_wound_like_its_outline_never_turns_a_band_rim() {
+    for torus in [true, false] {
+        let carriers = if torus { [2, 1, 1] } else { [2, 2, 0] };
+        for order in orders_of_four() {
+            let position = |face| order.iter().position(|&index| index == face).unwrap();
+            let cap_first = position(3) < position(1);
+
+            let (step, _) = same_wound_cap(torus, false, order);
+            let error = refusal(&step);
+            let expected = if cap_first {
+                "in opposite directions"
+            } else {
+                "already bounds a period-winding band"
+            };
+            assert!(
+                matches!(&error, IoError::ParseError { reason } if reason.contains(expected)),
+                "torus {torus} {order:?}: {error:?}"
+            );
+
+            let (step, volume) = same_wound_cap(torus, true, order);
+            if cap_first {
+                let diagnostics = assert_imports(&step, carriers, volume);
+                assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            } else {
+                let error = refusal(&step);
+                assert!(
+                    matches!(&error, IoError::ParseError { reason }
+                        if reason.contains("in opposite directions")),
+                    "torus {torus} {order:?}: {error:?}"
+                );
             }
         }
     }

@@ -663,6 +663,10 @@ const MAX_UNTRIMMED_NURBS_RECOVERY_DEGREE: usize = 32;
 /// re-seated at its edge's vertex (see `vertex_lifts_in_bounds`).
 const MAX_CLOSED_PCURVE_VERTEX_LIFTS: usize = 64;
 const MAX_UNTRIMMED_NURBS_RECOVERY_SPANS: usize = 4_096;
+/// Referring entities read, at most, when deciding whether a band may move
+/// a closed circle's vertex (`circle_bounds_only_planes_besides`). A circle
+/// shared by a band and a plane is reached through eight.
+const MAX_RESEAT_REFERRERS: usize = 64;
 const MAX_UNTRIMMED_NURBS_RECOVERY_SAMPLES: usize = 65_536;
 const MAX_UNTRIMMED_NURBS_RECOVERY_WORK: usize = 50_000_000;
 const MAX_UNTRIMMED_NURBS_RECOVERY_TOLERANCE_MM: f64 = 1.0e-4;
@@ -3734,9 +3738,15 @@ struct StepBuilder<'a> {
     /// Vertices an edge the reader synthesized (a band's seam) ends at: a
     /// closed circle starting at one is never re-seated.
     seam_vertices: HashSet<remus_topology::vertex::VertexId>,
-    /// How many entities refer to each `VERTEX_POINT` in the file, counted
-    /// once on first need (re-seating a closed circle's vertex).
-    vertex_point_references: Option<HashMap<u64, usize>>,
+    /// The circles a period-winding band was closed between. A band picks
+    /// its region from their senses, so a later planar face never reverses
+    /// one ([`Self::normalize_planar_inner_winding`]).
+    band_rims: HashSet<remus_topology::edge::EdgeId>,
+    /// The entities that refer to each `VERTEX_POINT`, `EDGE_CURVE`,
+    /// `ORIENTED_EDGE`, `EDGE_LOOP` and face bound in the file, each
+    /// referrer listed once, gathered in one pass on first need
+    /// (re-seating a closed circle's vertex).
+    boundary_referrers: Option<HashMap<u64, Vec<u64>>>,
     diagnostics: Vec<StepImportDiagnostic>,
     /// The faces each `ADVANCED_FACE` became, recorded only when a caller
     /// asks (the structure reader's presentation pass); `None` otherwise.
@@ -3854,7 +3864,8 @@ impl<'a> StepBuilder<'a> {
             vertex_cache: HashMap::new(),
             edge_cache: HashMap::new(),
             seam_vertices: HashSet::new(),
-            vertex_point_references: None,
+            band_rims: HashSet::new(),
+            boundary_referrers: None,
             diagnostics: Vec::new(),
             face_origins: None,
             face_origin_log: Vec::new(),
@@ -3977,6 +3988,8 @@ impl<'a> StepBuilder<'a> {
             // whichever solid happened to be visited first.
             self.vertex_cache.clear();
             self.edge_cache.clear();
+            self.seam_vertices.clear();
+            self.band_rims.clear();
             let solid_id = self.build_solid_placing_vertices(brep_id)?;
             solid_ids.push((brep_id, solid_id));
         }
@@ -4010,6 +4023,8 @@ impl<'a> StepBuilder<'a> {
                 })?;
             self.vertex_cache.clear();
             self.edge_cache.clear();
+            self.seam_vertices.clear();
+            self.band_rims.clear();
 
             let slots = split_attr_slots(&self.get_entity(model_id)?.attrs);
             let shell_refs = match slots.get(1) {
@@ -4249,37 +4264,15 @@ impl<'a> StepBuilder<'a> {
             }
             face_ids.extend(hemispheres);
         } else {
-            // Torus bands between two whole circles are built first, in
-            // entity order: a band aligns its circles by moving one circle's
-            // vertex, and a cylinder band's straight seam, which tolerates a
-            // small skew, would otherwise lock a shared torus rim before the
-            // torus, which does not, could align it. Building in this order
-            // makes the result independent of the order the shell lists its
-            // faces; the shell keeps that order.
-            let band = face_refs
-                .iter()
-                .map(|&face_ref| self.is_torus_band_candidate(face_ref))
-                .collect::<Vec<_>>();
-            let mut order = (0..face_refs.len()).collect::<Vec<_>>();
-            order.sort_unstable_by_key(|&index| {
-                (
-                    !band[index],
-                    if band[index] { face_refs[index] } else { 0 },
-                    index,
-                )
-            });
-            let mut built = vec![None; face_refs.len()];
-            for index in order {
-                let face_ref = face_refs[index];
+            for face_ref in face_refs {
                 let face_id = self.build_face(face_ref, flip)?;
                 if let Some(origins) = self.face_origins.as_mut() {
                     origins.entry(face_ref).or_default().push(face_id);
                     self.face_origin_log
                         .push(FaceOriginChange::Pushed(face_ref));
                 }
-                built[index] = Some(face_id);
+                face_ids.push(face_id);
             }
-            face_ids.extend(built.into_iter().flatten());
         }
 
         let shell = Shell::new(face_ids).map_err(|e| IoError::ParseError {
@@ -4287,58 +4280,6 @@ impl<'a> StepBuilder<'a> {
         })?;
         let shell_id = self.topo.add_shell(shell);
         Ok(shell_id)
-    }
-
-    /// Whether `face_ref` is an `ADVANCED_FACE` on a `TOROIDAL_SURFACE`
-    /// bounded by exactly two plain `FACE_BOUND`s, each an `EDGE_LOOP` of
-    /// one edge: the layout [`Self::resolve_periodic_winding_band`] may
-    /// close with a meridian or parallel seam. A structural read of a few
-    /// entities; anything unreadable is not a candidate.
-    fn is_torus_band_candidate(&self, face_ref: u64) -> bool {
-        let Some(face) = self.entities.get(&face_ref) else {
-            return false;
-        };
-        if face.kind != EntityKind::AdvancedFace {
-            return false;
-        }
-        let slots = split_attr_slots(face.attrs_str());
-        let (Some(AttrSlot::List(bounds)), Some(AttrSlot::Ref(surface_ref))) =
-            (slots.get(1), slots.get(2))
-        else {
-            return false;
-        };
-        if self
-            .entities
-            .get(surface_ref)
-            .is_none_or(|surface| surface.kind != EntityKind::ToroidalSurface)
-        {
-            return false;
-        }
-        let Ok(bound_refs) = exact_reference_list(bounds) else {
-            return false;
-        };
-        bound_refs.len() == 2
-            && bound_refs.iter().all(|bound_ref| {
-                let Some(bound) = self.entities.get(bound_ref) else {
-                    return false;
-                };
-                if bound.kind != EntityKind::FaceBound {
-                    return false;
-                }
-                let bound_slots = split_attr_slots(bound.attrs_str());
-                let Some(AttrSlot::Ref(loop_ref)) = bound_slots.get(1) else {
-                    return false;
-                };
-                let Some(edge_loop) = self.entities.get(loop_ref) else {
-                    return false;
-                };
-                if edge_loop.kind != EntityKind::EdgeLoop {
-                    return false;
-                }
-                let loop_slots = split_attr_slots(edge_loop.attrs_str());
-                matches!(loop_slots.get(1), Some(AttrSlot::List(edges))
-                    if exact_reference_list(edges).is_ok_and(|edges| edges.len() == 1))
-            })
     }
 
     /// Build a whole-sphere shell emitted as one `ADVANCED_FACE` on a
@@ -5220,6 +5161,20 @@ impl<'a> StepBuilder<'a> {
                 EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_)
             ) {
                 continue;
+            }
+            // A band already built between this circle and another took its
+            // region from the circle's sense; reversing the circle now would
+            // leave that band bounded the wrong way round. Built after the
+            // cap, the band reads the reversed circle and refuses unless
+            // that makes it whole (the circle itself ran backwards), so a
+            // cap never turns a built band's rim.
+            if self.band_rims.contains(&edge_id) {
+                return Err(IoError::ParseError {
+                    reason: format!(
+                        "ADVANCED_FACE #{face_ref} has a hole wound the same way as its outer \
+                         bound on a circle that already bounds a period-winding band"
+                    ),
+                });
             }
             let start = self.topo.vertex(edge.start())?;
             let end = self.topo.vertex(edge.end())?;
@@ -6187,6 +6142,8 @@ impl<'a> StepBuilder<'a> {
         self.reserve_entities(1)?;
         let seam_id = self.topo.add_edge(seam);
         self.seam_vertices.extend([lower_vertex, upper_vertex]);
+        self.band_rims
+            .extend([lower_oriented.edge(), upper_oriented.edge()]);
         let wire = Wire::new(
             vec![
                 lower_oriented,
@@ -6220,9 +6177,15 @@ impl<'a> StepBuilder<'a> {
     /// unchanged, only where the closed edge starts moves. Accepted only
     /// when the circle is a bare `CIRCLE` (no `SURFACE_CURVE` carrying
     /// pcurves placed by the vertex), its `VERTEX_POINT` is referenced by
-    /// that one `EDGE_CURVE` alone, no edge the reader synthesized ends at
-    /// it, its edge is one whole turn, and `target` lies on the circle within
-    /// the linear tolerance.
+    /// that one `EDGE_CURVE` alone, every other face it bounds is planar
+    /// ([`Self::circle_bounds_only_planes_besides`]), no edge the reader
+    /// synthesized ends at it, its edge is one whole turn, and `target` lies
+    /// on the circle within the linear tolerance.
+    ///
+    /// A circle another curved face shares never moves: that face may be a
+    /// band that needs the circle where it is, and which of the two is built
+    /// first would decide the import. A plane takes its circle wherever it
+    /// starts.
     /// Returns the new vertex, or `None` when the circle cannot move.
     fn reseat_closed_circle(
         &mut self,
@@ -6241,7 +6204,8 @@ impl<'a> StepBuilder<'a> {
         let curve_ref =
             required_reference_attribute("EDGE_CURVE", edge_curve_ref, &slots, 3, "edge_geometry")?;
         if self.get_entity(curve_ref)?.kind != EntityKind::Circle
-            || self.vertex_point_reference_count(start_ref) != 1
+            || self.boundary_referrers(start_ref).len() != 1
+            || !self.circle_bounds_only_planes_besides(face_ref, edge_curve_ref)
         {
             return Ok(None);
         }
@@ -6283,36 +6247,92 @@ impl<'a> StepBuilder<'a> {
         Ok(Some(reseated))
     }
 
-    /// How many entities refer to `vertex_point` anywhere in the file,
-    /// counted for every `VERTEX_POINT` in one pass on first use, references
-    /// read outside string literals.
-    fn vertex_point_reference_count(&mut self, vertex_point: u64) -> usize {
+    /// Whether every face `edge_curve` bounds, other than `face_ref`, lies
+    /// on a `PLANE`, read up the file's references: the `EDGE_CURVE` used
+    /// only by `ORIENTED_EDGE`s, those only by `EDGE_LOOP`s, those only by
+    /// face bounds, and those only by `ADVANCED_FACE`s. Any other referrer,
+    /// a face on another surface, or more than [`MAX_RESEAT_REFERRERS`]
+    /// entities on the way answers `false`, so the circle stays put.
+    fn circle_bounds_only_planes_besides(&mut self, face_ref: u64, edge_curve: u64) -> bool {
         let entities = self.entities;
-        let counts = self.vertex_point_references.get_or_insert_with(|| {
-            // Per vertex point: the entities referring to it, and the last
-            // one counted, so an entity naming it twice (a closed edge's
-            // start and end) counts once.
-            let mut counts: HashMap<u64, (usize, Option<u64>)> = entities
-                .iter()
-                .filter(|(_, entity)| entity.kind == EntityKind::VertexPoint)
-                .map(|(&id, _)| (id, (0, None)))
-                .collect();
-            for (&referrer, entity) in entities {
-                for id in parse_refs_outside_strings(entity.attrs_str()) {
-                    if let Some((count, last)) = counts.get_mut(&id)
-                        && *last != Some(referrer)
+        let mut level = vec![edge_curve];
+        let mut visited = 0usize;
+        for expected in [
+            &[EntityKind::OrientedEdge][..],
+            &[EntityKind::EdgeLoop],
+            &[EntityKind::FaceBound, EntityKind::FaceOuterBound],
+            &[EntityKind::AdvancedFace],
+        ] {
+            let mut next = Vec::new();
+            for id in level {
+                for &referrer in self.boundary_referrers(id) {
+                    visited += 1;
+                    if visited > MAX_RESEAT_REFERRERS
+                        || entities
+                            .get(&referrer)
+                            .is_none_or(|entity| !expected.contains(&entity.kind))
                     {
-                        *count += 1;
-                        *last = Some(referrer);
+                        return false;
+                    }
+                    if !next.contains(&referrer) {
+                        next.push(referrer);
                     }
                 }
             }
-            counts
-                .into_iter()
-                .map(|(id, (count, _))| (id, count))
-                .collect()
-        });
-        counts.get(&vertex_point).copied().unwrap_or(0)
+            level = next;
+        }
+        level
+            .into_iter()
+            .filter(|&face| face != face_ref)
+            .all(|face| {
+                let Some(entity) = entities.get(&face) else {
+                    return false;
+                };
+                let slots = split_attr_slots(entity.attrs_str());
+                matches!(slots.get(2), Some(AttrSlot::Ref(surface))
+                if entities.get(surface).is_some_and(|surface| surface.kind == EntityKind::Plane))
+            })
+    }
+
+    /// The entities that refer to `id`, each listed once, when `id` is a
+    /// `VERTEX_POINT`, `EDGE_CURVE`, `ORIENTED_EDGE`, `EDGE_LOOP` or face
+    /// bound; empty otherwise. Gathered for the whole file in one pass on
+    /// first use, references read outside string literals.
+    fn boundary_referrers(&mut self, id: u64) -> &[u64] {
+        let entities = self.entities;
+        self.boundary_referrers
+            .get_or_insert_with(|| {
+                let mut referrers: HashMap<u64, Vec<u64>> = entities
+                    .iter()
+                    .filter(|(_, entity)| {
+                        matches!(
+                            entity.kind,
+                            EntityKind::VertexPoint
+                                | EntityKind::EdgeCurve
+                                | EntityKind::OrientedEdge
+                                | EntityKind::EdgeLoop
+                                | EntityKind::FaceBound
+                                | EntityKind::FaceOuterBound
+                        )
+                    })
+                    .map(|(&id, _)| (id, Vec::new()))
+                    .collect();
+                for (&referrer, entity) in entities {
+                    for id in parse_refs_outside_strings(entity.attrs_str()) {
+                        // An entity naming `id` twice (a closed edge's start
+                        // and end) is listed once: its references are read
+                        // together, so it is the last one listed.
+                        if let Some(list) = referrers.get_mut(&id)
+                            && list.last() != Some(&referrer)
+                        {
+                            list.push(referrer);
+                        }
+                    }
+                }
+                referrers
+            })
+            .get(&id)
+            .map_or(&[], Vec::as_slice)
     }
 
     fn sample_periodic_bound(
@@ -10024,6 +10044,8 @@ impl<'a> StepBuilder<'a> {
         self.rewind_face_origins(face_origins);
         self.vertex_cache.clear();
         self.edge_cache.clear();
+        self.seam_vertices.clear();
+        self.band_rims.clear();
         let placed = self.vertices_placed;
         self.vertex_incidence = Some(self.solid_vertex_incidence(brep_id)?);
         self.placing_vertices_on_carriers = true;
