@@ -1728,6 +1728,10 @@ pub(super) fn tessellate_latitude_band_shared(
         return Ok(false);
     }
 
+    // The sphere whose chart the band is meshed in: the stored carrier, or the
+    // one framed about the outer wire's plane. The collar's winding test reads
+    // its offsets about this chart's axis, the one its samples are sorted by.
+    let mut sphere_chart = None;
     let (project, surf_eval, surf_normal): (ProjectFn, EvalFn, NormalFn) = match face_data.surface()
     {
         FaceSurface::Sphere(s) => {
@@ -1763,6 +1767,7 @@ pub(super) fn tessellate_latitude_band_shared(
                         .ok()
                 });
             let s = framed.as_ref().unwrap_or(s);
+            sphere_chart = Some(s.clone());
             let (s1, s2, s3) = (s.clone(), s.clone(), s.clone());
             (
                 Box::new(move |p| s1.project_point(p)),
@@ -1882,10 +1887,52 @@ pub(super) fn tessellate_latitude_band_shared(
     } else {
         return Ok(false);
     };
+    // A boundary sample's offset from the carrier's axis, in the plane normal
+    // to it: the variable ring must wind that axis (B366). The offset is read
+    // from the sample's position, not back from its latitude (`asin` of a
+    // height near the pole turns a rounding `e` of the height into an offset
+    // error of `sqrt(2 r e)`, 5e-4 for an r6 sphere 1e5 out), so the
+    // clearance only has to cover a few roundings of a coordinate at the
+    // carrier's placement. A sphere's offsets are read about the axis of the
+    // chart the band is meshed in (`sphere_chart`): its samples are sorted by
+    // that chart's longitude, which need not be the stored carrier's.
+    let roundings = |centre: Point3, extent: f64| {
+        let magnitude = centre.x().abs().max(centre.y().abs()).max(centre.z().abs()) + extent;
+        64.0 * f64::EPSILON * magnitude
+    };
+    let (axis_offset, clearance): (ProjectFn, f64) = match face_data.surface() {
+        FaceSurface::Sphere(s) => {
+            let s = sphere_chart.as_ref().unwrap_or(s);
+            let (centre, x_axis, y_axis) = (s.center(), s.x_axis(), s.y_axis());
+            (
+                Box::new(move |p: Point3| {
+                    let d = p - centre;
+                    (x_axis.dot(d), y_axis.dot(d))
+                }),
+                roundings(centre, s.radius()),
+            )
+        }
+        FaceSurface::Torus(t) => {
+            let (centre, x_axis, y_axis) = (t.center(), t.x_axis(), t.y_axis());
+            (
+                Box::new(move |p: Point3| {
+                    let d = p - centre;
+                    (x_axis.dot(d), y_axis.dot(d))
+                }),
+                roundings(centre, t.major_radius().abs() + t.minor_radius()),
+            )
+        }
+        FaceSurface::Plane { .. }
+        | FaceSurface::Nurbs(_)
+        | FaceSurface::Cylinder(_)
+        | FaceSurface::Cone(_) => return Ok(false),
+    };
     let Some(floor) = collect_var_v_ring(
         topo,
         variable_wid,
         project.as_ref(),
+        axis_offset.as_ref(),
+        clearance,
         edge_global_indices,
         merged,
     )?
@@ -2150,22 +2197,38 @@ fn collect_constant_v_ring(
 type VarRing = Vec<(f64, f64, u32)>;
 
 /// Collect a wire's shared boundary vertices as a longitude-sorted [`VarRing`],
-/// or `None` if the wire is not a closed full-revolution loop (built only from
-/// lines, circles, or monotone NURBS sections). Unlike
-/// [`collect_constant_v_ring`], the latitude may vary with longitude.
+/// or `None` if the wire is not a closed loop winding the carrier's axis once,
+/// monotonically in longitude (built only from lines, circles, or NURBS
+/// sections). Unlike [`collect_constant_v_ring`], the latitude may vary with
+/// longitude.
+///
+/// `axis_offset` maps a sample's position to its offset from the axis in the
+/// plane normal to it. The samples, in wire order, must wind the axis once,
+/// every sample clear of it and every step turning the same way by less than
+/// a half turn, each beyond the rounding of reading the offsets (`clearance`
+/// a few roundings of a coordinate). The collar is built by sorting the
+/// samples by longitude, which keeps their wire order exactly when their
+/// longitudes advance monotonically once round; a chord between two samples
+/// may still pass near or across the axis at a coarse deflection, as it
+/// could before B366. The clearance is not the deflection: a rim that passes
+/// within the deflection of the axis but winds it still bounds a collar, and
+/// the meshers after this one cannot all carry its trim. A loop through the
+/// pole (a box wall through a sphere's axis, B366) has no defined longitude
+/// there: it does not bound a collar, and a sort by longitude invents a
+/// boundary its neighbours do not share.
 fn collect_var_v_ring(
     topo: &Topology,
     wire_id: remus_topology::wire::WireId,
     project: &dyn Fn(Point3) -> (f64, f64),
+    axis_offset: &dyn Fn(Point3) -> (f64, f64),
+    clearance: f64,
     edge_global_indices: &DetHashMap<usize, Vec<u32>>,
     merged: &TriangleMesh,
 ) -> Result<Option<VarRing>, crate::OperationsError> {
     let wire = topo.wire(wire_id)?;
     let mut gids: Vec<u32> = Vec::new();
-    let mut has_nurbs = false;
     for oe in wire.edges() {
         let e = topo.edge(oe.edge())?;
-        has_nurbs |= matches!(e.curve(), EdgeCurve::NurbsCurve(_));
         match e.curve() {
             EdgeCurve::Line | EdgeCurve::Circle(_) | EdgeCurve::NurbsCurve(_) => {}
             // B24: exhaustive over `EdgeCurve` — only
@@ -2199,20 +2262,15 @@ fn collect_var_v_ring(
     if ring.len() < 3 {
         return Ok(None);
     }
-    if has_nurbs {
-        // Sorting a reversing seam would invent a different boundary.
-        let mut winding = 0.0_f64;
-        let mut travel = 0.0_f64;
-        for i in 0..ring.len() {
-            let delta = (ring[(i + 1) % ring.len()].0 - ring[i].0 + std::f64::consts::PI)
-                .rem_euclid(TAU)
-                - std::f64::consts::PI;
-            winding += delta;
-            travel += delta.abs();
-        }
-        if (winding.abs() - TAU).abs() > 1e-6 || travel - winding.abs() > 1e-6 {
-            return Ok(None);
-        }
+    // Sorting by longitude keeps the boundary only for a loop that winds the
+    // axis once and monotonically; sorting a reversing seam, or a loop that
+    // never winds the axis, would invent a different boundary.
+    let offsets: Vec<(f64, f64)> = ring
+        .iter()
+        .map(|&(_, _, g)| axis_offset(merged.positions[g as usize]))
+        .collect();
+    if !ring_winds_axis_once(&offsets, clearance) {
+        return Ok(None);
     }
     ring.compact_sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
@@ -2229,6 +2287,38 @@ fn collect_var_v_ring(
         return Ok(None);
     }
     Ok(Some(ring))
+}
+
+/// Whether a [`VarRing`]'s samples, given in wire order by their offsets from
+/// the carrier's axis, wind the axis exactly once: every sample farther than
+/// `clearance` from it, and every step between consecutive samples turning
+/// the same way, by more than the rounding of the two samples' longitudes
+/// and by less than a half turn by more than it (see [`collect_var_v_ring`]).
+/// A sample `d` from the axis reads its longitude within `clearance / d`.
+fn ring_winds_axis_once(planar: &[(f64, f64)], clearance: f64) -> bool {
+    if !clearance.is_finite() || clearance <= 0.0 || planar.len() < 3 {
+        return false;
+    }
+    let mut winding = 0.0_f64;
+    let mut positive: Option<bool> = None;
+    for (i, &(ax, ay)) in planar.iter().enumerate() {
+        let (bx, by) = planar[(i + 1) % planar.len()];
+        let (da, db) = (ax.hypot(ay), bx.hypot(by));
+        if !(da > clearance && db > clearance) {
+            return false;
+        }
+        // The turn from one sample to the next about the axis, in (-pi, pi].
+        let delta = ax.mul_add(by, -(ay * bx)).atan2(ax.mul_add(bx, ay * by));
+        let rounding = clearance / da + clearance / db + 8.0 * f64::EPSILON;
+        if !(delta.abs() > rounding && delta.abs() < std::f64::consts::PI - rounding) {
+            return false;
+        }
+        if *positive.get_or_insert(delta > 0.0) != (delta > 0.0) {
+            return false;
+        }
+        winding += delta;
+    }
+    (winding.abs() - TAU).abs() <= 1e-6
 }
 
 /// Build an interior latitude row of `n` evenly-spaced new vertices at constant
