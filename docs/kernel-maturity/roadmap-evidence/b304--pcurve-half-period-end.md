@@ -1,0 +1,4 @@
+---
+row: B304
+---
+Untrimmed B-spline pcurves used from half a period off their first pole (`linkrods.step`, `PCURVE #377`): the reader lifts an untrimmed pcurve's vertex ends onto a periodic branch next to the curve's first pole, which ties when the use starts exactly half a period from it. It picked the side the curve does not reach, so the derived trim missed its end by π and the import failed. An open NURBS use whose ends miss is now retried with both ends lifted by the same whole periods, every lift the curve's control points bound, each projection charged to the import budget, so the use's sweep never changes (`crates/io/tests/step_pcurve_half_period_end.rs`, a hand-written half cylinder in the same entity pattern). linkrods now passes that face and stops at its next cause, `PCURVE #7864` on a B-spline surface, whose end lies 8.2e-7 off in parameter space, past the 1e-7 tolerance though within the file's declared 2e-5 mm uncertainty.

@@ -11331,6 +11331,11 @@ fn select_pcurve_range(
 /// the same curve re-seated at the vertex (see [`reseat_closed_nurbs2d`]).
 /// The loop must wind round the surface as the edge's use does
 /// (`loop_winding`, in turns; `None` admits only a loop closed in UV).
+/// An open NURBS use whose ends were lifted onto a branch the curve does
+/// not reach (they tie half a period from its first pole) is retried with
+/// both ends lifted by the same whole periods, every lift the curve's
+/// control points bound, each projection charged; the sweep between the
+/// ends never changes.
 /// `reserve` charges constructed geometry (control points, knots) against
 /// the import budget. The result is never empty.
 #[allow(clippy::too_many_arguments)]
@@ -11338,8 +11343,8 @@ fn derive_pcurve_range(
     curve: &mut Curve2D,
     edge: &Edge,
     forward: bool,
-    expected_start: Point2,
-    expected_end: Point2,
+    mut expected_start: Point2,
+    mut expected_end: Point2,
     leaving: Option<Vec2>,
     periodic: (bool, bool),
     loop_winding: Option<Vec2>,
@@ -11446,13 +11451,44 @@ fn derive_pcurve_range(
                     (end, start)
                 }
             } else {
-                reserve_projection(nurbs)?;
-                let start = project_nurbs2d(nurbs, expected_start, tolerance, pcurve_ref)?;
-                reserve_projection(nurbs)?;
-                (
-                    start,
-                    project_nurbs2d(nurbs, expected_end, tolerance, pcurve_ref)?,
-                )
+                let mut project_ends = |start: Point2, end: Point2| {
+                    reserve_projection(nurbs)?;
+                    let start = project_nurbs2d(nurbs, start, tolerance, pcurve_ref)?;
+                    reserve_projection(nurbs)?;
+                    Ok::<_, IoError>((start, project_nurbs2d(nurbs, end, tolerance, pcurve_ref)?))
+                };
+                match project_ends(expected_start, expected_end) {
+                    Ok(range) => range,
+                    // Only a miss is retried: a spent import budget is
+                    // returned as it is.
+                    Err(miss @ IoError::ParseError { .. }) if periodic.0 || periodic.1 => {
+                        // The ends were lifted next to the curve's first
+                        // pole, which ties when the use starts half a period
+                        // from it. Lifting both ends by the same whole
+                        // periods keeps the use's sweep; try every such lift
+                        // the curve's bounds can reach.
+                        let mut found = Err(miss);
+                        for lifted in
+                            vertex_lifts_in_bounds(nurbs, expected_start, periodic, tolerance)?
+                        {
+                            let shift = lifted - expected_start;
+                            if shift.length() == 0.0 {
+                                continue;
+                            }
+                            match project_ends(lifted, expected_end + shift) {
+                                Ok(range) => {
+                                    (expected_start, expected_end) = (lifted, expected_end + shift);
+                                    found = Ok(range);
+                                    break;
+                                }
+                                Err(IoError::ParseError { .. }) => {}
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        found?
+                    }
+                    Err(miss) => return Err(miss),
+                }
             }
         }
     };
