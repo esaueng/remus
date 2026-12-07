@@ -561,6 +561,109 @@ fn self_mapping_body_geometry_refuses_with_a_limit() {
 }
 
 #[test]
+fn a_mapped_representation_shares_its_linked_group() {
+    // The ball map now names an empty representation linked to the ball's:
+    // both share one frame, so the map places the ball exactly as before.
+    let text = part_with_mapped_ball().replace(
+        "#9201 = REPRESENTATION_MAP(#11,#9200);",
+        "#9201 = REPRESENTATION_MAP(#11,#9250);\n\
+         #9250 = SHAPE_REPRESENTATION('',(#11),#357);\n\
+         #9251 = SHAPE_REPRESENTATION_RELATIONSHIP('','',#9250,#9200);",
+    );
+    let mut reference = Topology::new();
+    let expected = step::read_step_structure(&part_with_mapped_ball(), &mut reference).unwrap();
+    let mut topo = Topology::new();
+    let result = step::read_step_structure(&text, &mut topo).unwrap();
+    assert_eq!(result.solid_nodes, expected.solid_nodes);
+    for (&solid, &reference_solid) in result.solids.iter().zip(&expected.solids) {
+        let (volume, centre) = volume_and_centre(&topo, solid);
+        let (expected_volume, expected_centre) = volume_and_centre(&reference, reference_solid);
+        assert_near(volume, expected_volume, "volume");
+        for axis in 0..3 {
+            assert_near(centre[axis], expected_centre[axis], "centroid");
+        }
+    }
+}
+
+#[test]
+fn wide_self_mapping_refuses_on_the_map_budget_before_the_depth_limit() {
+    // `#9200` maps itself first, then 100 sibling maps: every level pushes
+    // 101 maps. Charged as they are pushed, the map budget refuses long
+    // before the depth limit would.
+    let siblings: Vec<String> = (0..100).map(|i| format!("#{}", 9400 + i)).collect();
+    let mut text = replace_entity(
+        &part_with_mapped_ball(),
+        9200,
+        &format!(
+            "#9200 = SHAPE_REPRESENTATION('',(#11,#345,#9203,{}),#357);",
+            siblings.join(",")
+        ),
+    );
+    let lines = siblings.iter().fold(String::new(), |mut lines, id| {
+        lines.push_str(id);
+        lines.push_str(" = MAPPED_ITEM('',#9201,#9210);\n");
+        lines
+    });
+    text = append_entities(&text, &lines);
+    let mut topo = Topology::new();
+    let limits = ImportLimits {
+        max_model_entities: 5_000,
+        ..ImportLimits::default()
+    };
+    match step::read_step_structure_with_limits(&text, &mut topo, limits).unwrap_err() {
+        IoError::LimitExceeded { resource, .. } => {
+            assert_eq!(resource, "expanded STEP mapped items");
+        }
+        other => panic!("{other}"),
+    }
+    assert_eq!(topo.num_solids(), 0);
+}
+
+#[test]
+fn a_contextual_representation_of_another_relationship_keeps_its_link() {
+    // The part's solids move to a B-Rep representation joined to the
+    // product's placement-only representation by the one relationship a
+    // contextual representation of a (non-assembly) definition relationship
+    // names. That relationship still links the frames: the solids stay on
+    // the product.
+    let text = replace_entity(PART, 10, "#10 = SHAPE_REPRESENTATION('',(#11),#357);");
+    let text = append_entities(
+        &text,
+        "#9300 = ADVANCED_BREP_SHAPE_REPRESENTATION('',(#11,#15,#345),#357);\n\
+         #9301 = SHAPE_REPRESENTATION_RELATIONSHIP('','',#10,#9300);\n\
+         #9304 = PRODUCT_DEFINITION_RELATIONSHIP('','','',#5,#5);\n\
+         #9303 = PRODUCT_DEFINITION_SHAPE('','',#9304);\n\
+         #9302 = CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#9301,#9303);",
+    );
+    let mut topo = Topology::new();
+    let result = step::read_step_structure(&text, &mut topo).unwrap();
+    assert_eq!(node_names(&result), vec![("Bracket", None)]);
+    assert_eq!(result.solid_nodes, vec![Some(0), Some(0)]);
+}
+
+#[test]
+fn a_shape_listed_map_of_a_non_representation_is_refused() {
+    // Silently reading it as empty would drop the geometry it was meant
+    // to place.
+    let text = replace_entity(
+        PART,
+        10,
+        "#10 = SHAPE_REPRESENTATION('',(#11,#15,#345,#9203),#357);",
+    );
+    let text = append_entities(
+        &text,
+        "#9201 = REPRESENTATION_MAP(#11,#12);\n#9203 = MAPPED_ITEM('',#9201,#11);",
+    );
+    let error = refuses_atomically(&text);
+    assert!(
+        error
+            .to_string()
+            .contains("mapped item #9203 maps #12, which is not a shape representation"),
+        "{error}"
+    );
+}
+
+#[test]
 fn reversed_transformation_items_and_relationship_order_place_identically() {
     let mut topo = Topology::new();
     let reference = step::read_step_structure(AP214, &mut topo).unwrap();

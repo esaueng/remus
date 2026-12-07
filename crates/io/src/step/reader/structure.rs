@@ -333,8 +333,10 @@ struct ProductGraph {
     used_as_child: BTreeSet<u64>,
     /// Mapped items that place an occurrence, by id.
     occurrence_maps: BTreeMap<u64, MappedItem>,
-    /// Content of every representation mapped as body geometry.
-    mapped_content: BTreeMap<u64, MappedContent>,
+    /// Content of every linked group of representations mapped as body
+    /// geometry, and the group of each member representation.
+    mapped_content: Vec<MappedContent>,
+    mapped_groups: BTreeMap<u64, usize>,
 }
 
 struct Instance {
@@ -425,7 +427,18 @@ impl ProductGraph {
                 )));
             }
         }
-        let occurrence_relations: BTreeSet<u64> = placements.values().copied().collect();
+        // Only an assembly occurrence's relationship joins two frames; a
+        // contextual representation of another definition relationship
+        // keeps its link.
+        let occurrence_relations: BTreeSet<u64> = placements
+            .iter()
+            .filter(|(occurrence, _)| {
+                entities
+                    .get(occurrence)
+                    .is_some_and(|entity| is_type(entity, "NEXT_ASSEMBLY_USAGE_OCCURRENCE"))
+            })
+            .map(|(_, &relation)| relation)
+            .collect();
 
         // Untransformed representation links, both directions.
         let mut links: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
@@ -549,19 +562,27 @@ impl ProductGraph {
         // Content of every representation mapped as body geometry, nested
         // mapped items included. A product's shape mapped from inside body
         // geometry has no occurrence to name it.
-        let mut mapped_content: BTreeMap<u64, MappedContent> = BTreeMap::new();
+        // Representations joined by untransformed links share one content,
+        // read once per linked group, so memory stays linear in the file.
+        let mut mapped_content: Vec<MappedContent> = Vec::new();
+        let mut mapped_groups: BTreeMap<u64, usize> = BTreeMap::new();
         while let Some(representation) = geometry_reps.pop() {
-            if mapped_content.contains_key(&representation) {
+            if mapped_groups.contains_key(&representation) {
                 continue;
             }
             ensure_limit(
                 "STEP mapped representations",
-                mapped_content.len() + 1,
+                mapped_groups.len() + 1,
                 entities.len(),
             )?;
+            let group = mapped_content.len();
+            let members = linked(representation)?;
             let mut content = MappedContent::default();
             let mut nested = BTreeSet::new();
-            for member in linked(representation)? {
+            for &member in &members {
+                mapped_groups.insert(member, group);
+            }
+            for member in members {
                 if owners.contains_key(&member) {
                     return Err(invalid(format!(
                         "mapped representation #{representation} is linked to a product's shape"
@@ -581,7 +602,7 @@ impl ProductGraph {
                 geometry_reps.push(item.mapped);
                 content.maps.push(item);
             }
-            mapped_content.insert(representation, content);
+            mapped_content.push(content);
         }
 
         let mut children: BTreeMap<u64, Vec<Occurrence>> = BTreeMap::new();
@@ -670,6 +691,7 @@ impl ProductGraph {
             used_as_child,
             occurrence_maps,
             mapped_content,
+            mapped_groups,
         })
     }
 
@@ -706,6 +728,14 @@ impl ProductGraph {
         let mut geometry = BTreeMap::new();
         for (&definition, shape) in &self.shapes {
             let mut placed = Vec::new();
+            // Maps are charged as they are pushed, so the pending stack
+            // never holds more than the budget allows.
+            visited = visited.saturating_add(shape.geometry_maps.len());
+            ensure_limit(
+                "expanded STEP mapped items",
+                visited,
+                limits.max_model_entities,
+            )?;
             let mut stack: Vec<(MappedItem, Mat4, usize)> = shape
                 .geometry_maps
                 .iter()
@@ -714,12 +744,6 @@ impl ProductGraph {
                 .collect();
             while let Some((item, outer, depth)) = stack.pop() {
                 ensure_limit("STEP mapped item depth", depth, MAX_PRODUCT_DEPTH)?;
-                visited = visited.saturating_add(1);
-                ensure_limit(
-                    "expanded STEP mapped items",
-                    visited,
-                    limits.max_model_entities,
-                )?;
                 let local = if let Some(&local) = item_transforms.get(&item.id) {
                     local
                 } else {
@@ -731,7 +755,7 @@ impl ProductGraph {
                 if world.0.iter().flatten().any(|value| !value.is_finite()) {
                     return Err(invalid("non-finite composed mapped item placement"));
                 }
-                let content = &self.mapped_content[&item.mapped];
+                let content = &self.mapped_content[self.mapped_groups[&item.mapped]];
                 for &brep in &content.breps {
                     placed.push((brep, world));
                     ensure_limit(
@@ -740,6 +764,12 @@ impl ProductGraph {
                         limits.max_model_entities,
                     )?;
                 }
+                visited = visited.saturating_add(content.maps.len());
+                ensure_limit(
+                    "expanded STEP mapped items",
+                    visited,
+                    limits.max_model_entities,
+                )?;
                 for &nested in content.maps.iter().rev() {
                     stack.push((nested, world, depth + 1));
                 }
@@ -977,11 +1007,23 @@ fn mapped_item(entities: &HashMap<u64, StepEntity<'_>>, id: u64) -> Result<Mappe
     let map = reference(&slots, 1, "MAPPED_ITEM")?;
     let target = reference(&slots, 2, "MAPPED_ITEM")?;
     let slots = split_attr_slots(&typed(entities, map, "REPRESENTATION_MAP")?.attrs);
+    let mapped = reference(&slots, 1, "REPRESENTATION_MAP")?;
+    // Listed in a product's shape, the map places geometry: what it maps
+    // must be a shape representation, or its geometry would vanish unread.
+    if entities
+        .get(&mapped)
+        .and_then(representation_items)
+        .is_none()
+    {
+        return Err(invalid(format!(
+            "mapped item #{id} maps #{mapped}, which is not a shape representation"
+        )));
+    }
     Ok(MappedItem {
         id,
         origin: reference(&slots, 0, "REPRESENTATION_MAP")?,
         target,
-        mapped: reference(&slots, 1, "REPRESENTATION_MAP")?,
+        mapped,
     })
 }
 
