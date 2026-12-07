@@ -1728,6 +1728,10 @@ pub(super) fn tessellate_latitude_band_shared(
         return Ok(false);
     }
 
+    // The sphere whose chart the band is meshed in: the stored carrier, or the
+    // one framed about the outer wire's plane. The collar's winding test reads
+    // its offsets about this chart's axis, the one its samples are sorted by.
+    let mut sphere_chart = None;
     let (project, surf_eval, surf_normal): (ProjectFn, EvalFn, NormalFn) = match face_data.surface()
     {
         FaceSurface::Sphere(s) => {
@@ -1763,6 +1767,7 @@ pub(super) fn tessellate_latitude_band_shared(
                         .ok()
                 });
             let s = framed.as_ref().unwrap_or(s);
+            sphere_chart = Some(s.clone());
             let (s1, s2, s3) = (s.clone(), s.clone(), s.clone());
             (
                 Box::new(move |p| s1.project_point(p)),
@@ -1888,13 +1893,16 @@ pub(super) fn tessellate_latitude_band_shared(
     // height near the pole turns a rounding `e` of the height into an offset
     // error of `sqrt(2 r e)`, 5e-4 for an r6 sphere 1e5 out), so the
     // clearance only has to cover a few roundings of a coordinate at the
-    // carrier's placement.
+    // carrier's placement. A sphere's offsets are read about the axis of the
+    // chart the band is meshed in (`sphere_chart`): its samples are sorted by
+    // that chart's longitude, which need not be the stored carrier's.
     let roundings = |centre: Point3, extent: f64| {
         let magnitude = centre.x().abs().max(centre.y().abs()).max(centre.z().abs()) + extent;
         64.0 * f64::EPSILON * magnitude
     };
     let (axis_offset, clearance): (ProjectFn, f64) = match face_data.surface() {
         FaceSurface::Sphere(s) => {
+            let s = sphere_chart.as_ref().unwrap_or(s);
             let (centre, x_axis, y_axis) = (s.center(), s.x_axis(), s.y_axis());
             (
                 Box::new(move |p: Point3| {

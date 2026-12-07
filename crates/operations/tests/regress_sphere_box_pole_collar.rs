@@ -647,3 +647,133 @@ fn near_axis_collar_meshes_within_its_chord_slab() {
         );
     }
 }
+
+/// A sphere band built by hand: an octagon of straight edges on the equator
+/// (its vertices on the sphere, its tolerance covering the chords' sagitta)
+/// and a tilted circle of radius `s` at height `sqrt(35) s`, with the
+/// sphere's stored axis tilted `axis_tilt` about `y`. The band mesher frames
+/// a polygonal outer wire about the polygon's own plane, so it sorts this
+/// band's samples about `+z` whatever the stored axis.
+fn build_framed_band(axis_tilt: f64, s: f64, place: &Mat4) -> (Topology, SolidId) {
+    use remus_math::curves::Circle3D;
+    use remus_math::surfaces::SphericalSurface;
+    use remus_topology::edge::{Edge, EdgeCurve};
+    use remus_topology::face::Face;
+    use remus_topology::shell::Shell;
+    use remus_topology::solid::Solid;
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::{OrientedEdge, Wire};
+
+    let tilted = |t: f64| Vec3::new(t.sin(), 0.0, t.cos());
+    let mut topo = Topology::new();
+    let (radius, height) = (R * s, 35.0_f64.sqrt() * s);
+    let centre = Point3::new(0.0, 0.0, 0.0);
+    let normal = tilted(TILT);
+    let circle = Circle3D::new_with_ref(
+        centre + normal * height,
+        normal,
+        s,
+        Vec3::new(0.0, 1.0, 0.0),
+    )
+    .unwrap();
+    let mut wires = Vec::new();
+    for (count, upper) in [(8_usize, false), (4, true)] {
+        let angles: Vec<f64> = (0..=count)
+            .map(|i| 2.0 * PI * i as f64 / count as f64)
+            .collect();
+        let vertices: Vec<_> = angles[..count]
+            .iter()
+            .map(|&a| {
+                let (point, tolerance) = if upper {
+                    (circle.evaluate(a), 1e-7 * s)
+                } else {
+                    let sagitta = radius * (1.0 - (PI / count as f64).cos());
+                    (
+                        Point3::new(radius * a.cos(), radius * a.sin(), 0.0),
+                        2.0 * sagitta,
+                    )
+                };
+                topo.add_vertex(Vertex::new(point, tolerance))
+            })
+            .collect();
+        let edges: Vec<_> = (0..count)
+            .map(|i| {
+                let curve = if upper {
+                    EdgeCurve::Circle(circle.clone())
+                } else {
+                    EdgeCurve::Line
+                };
+                let mut edge = Edge::new(vertices[i], vertices[(i + 1) % count], curve);
+                if upper {
+                    edge.set_trim(Some((angles[i], angles[i + 1])));
+                }
+                topo.add_edge(edge)
+            })
+            .collect();
+        let forward = Wire::new(
+            edges.iter().map(|&e| OrientedEdge::new(e, true)).collect(),
+            true,
+        )
+        .unwrap();
+        let backward = Wire::new(
+            edges
+                .iter()
+                .rev()
+                .map(|&e| OrientedEdge::new(e, false))
+                .collect(),
+            true,
+        )
+        .unwrap();
+        wires.push((topo.add_wire(forward), topo.add_wire(backward)));
+    }
+    let bottom = topo.add_face(Face::new(
+        wires[0].1,
+        vec![],
+        FaceSurface::Plane {
+            normal: Vec3::new(0.0, 0.0, -1.0),
+            d: 0.0,
+        },
+    ));
+    let top = topo.add_face(Face::new(
+        wires[1].0,
+        vec![],
+        FaceSurface::Plane { normal, d: height },
+    ));
+    let sphere = SphericalSurface::with_axis(centre, radius, tilted(axis_tilt)).unwrap();
+    let side = topo.add_face(Face::new(
+        wires[0].0,
+        vec![wires[1].1],
+        FaceSurface::Sphere(sphere),
+    ));
+    let shell = topo.add_shell(Shell::new(vec![side, bottom, top]).unwrap());
+    let body = topo.add_solid(Solid::new(shell, vec![]));
+    transform_solid(&mut topo, body, place).unwrap();
+    (topo, body)
+}
+
+/// Review of #2228, round 3: the collar's winding test read its samples'
+/// offsets about the sphere's stored axis while the mesher sorts them by
+/// longitude about the axis it frames from a polygonal outer wire. With the
+/// stored axis tilted `-0.09` from that frame, the test declined a rim that
+/// winds the framed axis once, and the meshers after the collar left 28 to
+/// 109 open half-edges. The offsets are now read in the chart the samples
+/// are sorted in, so the band meshes as with an untilted stored axis.
+#[test]
+fn framed_collar_reads_its_winding_in_the_meshed_chart() {
+    for s in SCALES {
+        for (p, place) in placements(s).iter().enumerate() {
+            let centre = place.mul_point(Point3::new(0.0, 0.0, 0.0));
+            for axis_tilt in [0.0, -0.03, -0.09, -0.18, -0.5] {
+                let what =
+                    format!("framed band, stored axis {axis_tilt}, scale {s:e}, placement {p}");
+                let (topo, body) = build_framed_band(axis_tilt, s, place);
+                let report = validate_solid(&topo, body).unwrap();
+                assert!(report.is_valid(), "{what}: {:?}", report.issues);
+                for relative in [0.6, 0.1, 1e-2] {
+                    let enclosed = check_mesh(&topo, body, centre, relative * s, None, &what);
+                    assert!(enclosed > 0.0, "{what}: mesh encloses {enclosed:e}");
+                }
+            }
+        }
+    }
+}
