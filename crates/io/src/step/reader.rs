@@ -5387,6 +5387,19 @@ impl<'a> StepBuilder<'a> {
             });
         }
         if let Some(&outer_index) = explicit.first() {
+            // Two whole circles on a torus bound two bands, and neither
+            // contains the other, so a `FACE_OUTER_BOUND` tag cannot say
+            // which band the face is: its circles' senses do, as for
+            // generic bounds. Kept as an outer circle and a hole, the face
+            // read as either band (#2251).
+            if matches!(surface, FaceSurface::Torus(_))
+                && candidates.len() == 2
+                && self.bounds_are_whole_circles(candidates)?
+            {
+                return self
+                    .resolve_generic_periodic_bounds(face_ref, candidates, surface, pending_by_wire)
+                    .map(|(outer, inner)| (outer, inner, None));
+            }
             let outer = candidates[outer_index].wire;
             let inner = candidates
                 .iter()
@@ -5420,6 +5433,21 @@ impl<'a> StepBuilder<'a> {
                 ),
             }),
         }
+    }
+
+    /// Whether every bound is one closed circle edge.
+    fn bounds_are_whole_circles(&self, candidates: &[FaceBoundCandidate]) -> Result<bool, IoError> {
+        for candidate in candidates {
+            let wire = self.topo.wire(candidate.wire)?;
+            let [oriented] = wire.edges() else {
+                return Ok(false);
+            };
+            let edge = self.topo.edge(oriented.edge())?;
+            if edge.start() != edge.end() || !matches!(edge.curve(), EdgeCurve::Circle(_)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Checks an explicit `FACE_OUTER_BOUND` of a holed planar face against

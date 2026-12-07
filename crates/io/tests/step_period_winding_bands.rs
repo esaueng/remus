@@ -7,7 +7,9 @@
 //! the cylinder; the reader moves one circle's vertex along its circle onto
 //! the other's generator, where nothing else holds it, and discloses the
 //! move (`ClosedCircleVertexReseated`). FTC 11 bounds a torus fillet by two
-//! parallels, whose seam is a meridian arc of the tube.
+//! parallels, whose seam is a meridian arc of the tube. The FTC 11 AP203
+//! export (#2251) tags one parallel of each bead `FACE_OUTER_BOUND`; the tag
+//! cannot pick a torus band, so the circles' senses do there too.
 //!
 //! The NIST files are not committed. The fixtures are hand-written STEP
 //! solids in the same entity pattern: a tube whose two walls are cylinder
@@ -125,8 +127,31 @@ impl Step {
         outward: bool,
         upper_first: bool,
     ) -> u64 {
-        let lower = self.bound("FACE_BOUND", lower, outward);
-        let upper = self.bound("FACE_BOUND", upper, !outward);
+        self.tagged_wall(surface, same_sense, lower, upper, outward, upper_first, None)
+    }
+
+    /// [`Self::wall`] with one bound tagged `FACE_OUTER_BOUND`: the upper
+    /// one (`Some(true)`) or the lower one (`Some(false)`).
+    #[allow(clippy::too_many_arguments)]
+    fn tagged_wall(
+        &mut self,
+        surface: u64,
+        same_sense: bool,
+        lower: Circle,
+        upper: Circle,
+        outward: bool,
+        upper_first: bool,
+        tagged_upper: Option<bool>,
+    ) -> u64 {
+        let kind = |upper: bool| {
+            if tagged_upper == Some(upper) {
+                "FACE_OUTER_BOUND"
+            } else {
+                "FACE_BOUND"
+            }
+        };
+        let lower = self.bound(kind(false), lower, outward);
+        let upper = self.bound(kind(true), upper, !outward);
         let bounds = if upper_first {
             [upper, lower]
         } else {
@@ -246,6 +271,12 @@ fn torus_section_integral(sign: f64) -> f64 {
 /// inside; or its inner wall the band across the tube's inner equator, a
 /// cylinder outside. Two annular caps close it.
 fn ring(outer: bool, layout: Layout) -> (String, f64) {
+    tagged_ring(outer, layout, None)
+}
+
+/// [`ring`] with one of the torus band's circles tagged
+/// `FACE_OUTER_BOUND` (see [`Step::tagged_wall`]).
+fn tagged_ring(outer: bool, layout: Layout, tagged_upper: Option<bool>) -> (String, f64) {
     let h = MINOR * HALF_SPAN.sin();
     let torus_radius = if outer {
         MAJOR + MINOR * HALF_SPAN.cos()
@@ -267,13 +298,14 @@ fn ring(outer: bool, layout: Layout) -> (String, f64) {
     ));
     let (outer_wall, inner_wall) = if outer {
         (
-            step.wall(
+            step.tagged_wall(
                 torus,
                 true,
                 lower_torus,
                 upper_torus,
                 true,
                 layout.upper_first,
+                tagged_upper,
             ),
             step.wall(
                 cylinder,
@@ -294,13 +326,14 @@ fn ring(outer: bool, layout: Layout) -> (String, f64) {
                 true,
                 layout.upper_first,
             ),
-            step.wall(
+            step.tagged_wall(
                 torus,
                 true,
                 lower_torus,
                 upper_torus,
                 false,
                 layout.upper_first,
+                tagged_upper,
             ),
         )
     };
@@ -454,6 +487,31 @@ fn torus_walls_between_two_parallels_import_as_bands() {
             );
             let moves = reseated(&assert_imports(&skewed, [2, 1, 1], volume));
             assert_eq!(moves.len(), 2, "{moves:?}");
+        }
+    }
+}
+
+/// #2251 (NIST FTC 11 AP203 export): a torus band whose two parallels are
+/// tagged `FACE_OUTER_BOUND` and `FACE_BOUND` is the band its circles'
+/// senses enclose, whichever circle carries the tag and in either bound
+/// order. Read as an outer circle and a hole, the face became the other
+/// band and the solid a valid one of the wrong volume.
+#[test]
+fn a_torus_band_with_a_tagged_outer_bound_is_read_from_its_senses() {
+    for outer in [true, false] {
+        for upper_first in [false, true] {
+            for tagged_upper in [false, true] {
+                let (step, volume) = tagged_ring(
+                    outer,
+                    Layout {
+                        upper_first,
+                        ..ALIGNED
+                    },
+                    Some(tagged_upper),
+                );
+                let diagnostics = assert_imports(&step, [2, 1, 1], volume);
+                assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            }
         }
     }
 }

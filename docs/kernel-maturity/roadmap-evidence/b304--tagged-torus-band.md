@@ -1,0 +1,4 @@
+---
+row: B304
+---
+Torus bands with a tagged outer bound (`nist_ftc_11_asme1_rb.stp`, #2251): each R1.5 bead of the AP203 ring is a torus face bounded by two parallels, one tagged `FACE_OUTER_BOUND`. The reader took the tag as the face's outer loop and the other circle as a hole, so each bead became the other band of its torus and the ring imported as a validator-clean solid of 2 816.26 mm³ instead of about 5 129.39 mm³, with no diagnostic. Two parallels on a torus bound two bands, neither inside the other, so the tag cannot choose one: such a face now goes through the band resolution that reads the region from its circles' senses, as untagged bounds do (#2250). The file imports at 5 129.386 mm³, valid, and no other NIST file changes outcome (`crates/io/tests/step_period_winding_bands.rs`: hand-written rings with either parallel tagged, in either bound order, across the tube's outer and inner equators).
