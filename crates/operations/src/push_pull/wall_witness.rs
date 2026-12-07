@@ -1219,13 +1219,26 @@ fn split_wall_at(
                     return refuse("split wall: an arc is not across the axis");
                 }
                 let centre = at(circle.center());
-                let (t0, t1) = edge.domain_with_endpoints(start, end);
+                // The stored trim; one reconstructed from the ends only
+                // when none is stored, and an invalid one refused.
+                let (t0, t1) = match edge.strict_domain() {
+                    Ok(domain) => domain,
+                    Err(remus_topology::edge::EdgeDomainError::Missing { .. }) => {
+                        edge.curve().reconstruct_domain_from_endpoints(start, end)
+                    }
+                    Err(_) => return refuse("split wall: an arc's trim is invalid"),
+                };
                 let sense = if oriented.is_forward() { 1.0 } else { -1.0 };
                 let turn =
                     ((centre - level).abs() <= band).then(|| (t1 - t0) * along.signum() * sense);
                 (centre, centre, turn)
             }
-            _ => return refuse("split wall: an edge is neither a line nor an arc"),
+            EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => {
+                return refuse("split wall: an edge is neither a line nor an arc");
+            }
         };
         let is_upper = lo >= level - band;
         if !is_upper && hi > level + band {
