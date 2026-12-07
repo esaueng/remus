@@ -38,6 +38,7 @@ use std::collections::BTreeMap;
 use remus_io::arena_io::serialize_solid;
 use remus_math::mat::Mat4;
 use remus_math::vec::Point3;
+use remus_operations::RefusalKind;
 use remus_operations::blend_cluster::{
     PreparedGroupEdit, recognize_blend_cluster, resize_band_through_group,
 };
@@ -953,22 +954,70 @@ fn a_journaled_group_move_keeps_references_to_untouched_edges_and_vertices() {
 /// Review of #2152: a move through the merged-cap group that the sharp
 /// move or the re-fillet refuses names the group route's refusal in the
 /// move's refusal, as on the plain copy, with the kind and code unchanged
-/// and the source byte for byte as it was.
+/// and the source byte for byte as it was. The side stands on the boss's
+/// axis, so it cuts the wall up to 13.25 either way; 13 into the body the
+/// R0.5 rounds no longer rebuild, a quarter short of that.
 #[test]
 fn a_merged_group_route_refusal_is_named_in_the_move_refusal() {
     let mut topo = Topology::new();
     let body = build(&mut topo, LEVEL);
     let faces = side_faces(&topo, body, LEVEL, Side::XMax);
     let before = serialize_solid(&topo, body).unwrap();
-    let error = move_faces(&mut topo, body, &faces, 14.0).unwrap_err();
+    let error = move_faces(&mut topo, body, &faces, -13.0).unwrap_err();
     assert_eq!(
         resize_blend_failure_code(&error),
         "resize-blend-failed",
         "{error}"
     );
+    assert_eq!(error.refusal_kind(), RefusalKind::Unproven, "{error}");
     assert!(
         error.to_string().contains("; blend group route failed ("),
         "unexpected refusal: {error}"
     );
+    assert_eq!(serialize_solid(&topo, body).unwrap(), before);
+}
+
+/// The seam rounds roll on the boss wall only while a ball of their radius
+/// fits against both the side and the wall: its centre is 13.75 from the
+/// axis and half a unit out, so the rounds run out 13.25 outward and 14.25
+/// inward. A move that far refuses as a typed limit that names that
+/// distance, in place of every route's own refusal, and leaves the source
+/// byte for byte as it was. Between 13.25 and 14.25 inward the side has
+/// left the wall's cylinder while the rounds still bridge the two; the
+/// routes refuse there, and that is not a limit (review of #2249).
+#[test]
+fn a_side_moved_past_its_seam_rounds_reach_refuses_as_a_limit() {
+    for (distance, limit) in [(14.0, 13.25), (-15.0, -14.25)] {
+        let mut topo = Topology::new();
+        let body = build(&mut topo, LEVEL);
+        let faces = side_faces(&topo, body, LEVEL, Side::XMax);
+        let before = serialize_solid(&topo, body).unwrap();
+        let error = move_faces(&mut topo, body, &faces, distance).unwrap_err();
+        assert_eq!(error.refusal_kind(), RefusalKind::Limit, "{error}");
+        assert_eq!(
+            resize_blend_failure_code(&error),
+            "resize-blend-failed",
+            "{error}"
+        );
+        let text = error.to_string();
+        let (_, quoted) = text
+            .split_once("the blend leaves the wall at a move of ")
+            .unwrap_or_else(|| panic!("unexpected refusal: {text}"));
+        let quoted: f64 = quoted.split(',').next().unwrap().parse().unwrap();
+        assert!((quoted - limit).abs() < 1e-9, "{text}");
+        assert!(
+            text.ends_with(&format!(", and {distance} was asked")),
+            "{text}"
+        );
+        assert!(!text.contains("route failed"), "{text}");
+        assert_eq!(serialize_solid(&topo, body).unwrap(), before);
+    }
+
+    let mut topo = Topology::new();
+    let body = build(&mut topo, LEVEL);
+    let faces = side_faces(&topo, body, LEVEL, Side::XMax);
+    let before = serialize_solid(&topo, body).unwrap();
+    let error = move_faces(&mut topo, body, &faces, -14.0).unwrap_err();
+    assert_ne!(error.refusal_kind(), RefusalKind::Limit, "{error}");
     assert_eq!(serialize_solid(&topo, body).unwrap(), before);
 }

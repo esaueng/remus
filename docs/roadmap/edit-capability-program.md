@@ -4004,3 +4004,106 @@ volume, the eight corners) at the origin, 1e3 and 1e6. A fresh 0..1000 generator
 run gives the same verdict and reason as main for all 6,000 cases (3,537
 passes, 581 gaps, 398 limits, wrong 0); the regenerated baseline is
 byte-identical to the committed one.
+
+## Face moves off a rounded boss wall
+
+Tier: core: the refusal is the blend-aware planar move's own
+(`resize_blend::move_planar_faces_with_blends` and its prepared form), so
+every face-move entry point reports it.
+
+A block side rounded into a boss wall carries a seam fillet: a ball of the
+fillet's radius `r` rolled along both, its centre at `r` from the side's
+plane and at a fixed distance `D` from the wall's axis (`R + r` on the
+outside of a wall of radius `R`, `R - r` on its inside). Moved along its
+normal far enough, the side takes that centre farther than `D` from the
+axis, and no ball of that radius touches both. All three routes of the
+blend-aware move (remove and rebuild, rigid translation, the blend group)
+refused such a move `unproven`, each with its own reason: the open
+plane/cylinder contact, the non-invariant wall, and the sharp move's
+`support-surface intersection produced # records and # replacement edges`.
+
+### Fix
+
+`resize_blend/wall_contact.rs` reads the distance in closed form from the
+blend's own carrier: for every cylindrical blend band tangent to a moved
+face whose other support is a cylinder with a parallel axis along the
+face's plane, the ball's centre sits at `t` along the face's outward
+normal, measured from the wall's axis, and has a position only while
+`|t| <= D`. The limits are `D - t` outward and `-D - t` inward, with `D`
+and `t` taken from the supports (the plane, the wall's axis and radius)
+and the blend's radius; the band's measured place only says which side of
+each it rolls on. When no route built the move and it is past a limit by
+more than the linear tolerance, the refusal is a typed `limit` naming the
+nearest one and nothing else: `the blend leaves the wall at a move of 3,
+and 4 was asked`. A request short of the limit, at it, or within tolerance
+of it states none: at the limit itself a fillet can still exist (a half
+turn between a side and a wall `2r` apart).
+
+The limit is the fillet's, not the sharp edge's. Pushed out, both end
+together, where the plane is tangent to the wall. Pulled into the body, the
+side leaves the wall's cylinder `2r` before the fillet does: in between,
+plane and wall share no line, yet the fillet still bridges them (two of
+them leave a neck between the boss and the block), and a body built there
+keeps every face. The routes go through the sharp body and cannot build
+it, so they refuse; the refusal stays `unproven` there and the verify-after
+ladder still runs. A first version put the limit at the plane's tangent
+position on both sides, and review showed the inward one `2r` early; the
+re-check showed the endpoint itself, and a limit read from the band's
+measured carrier, still too early.
+
+The limit stands in for one translation refusal only: a carried blend
+reaching a cylindrical support the move does not carry (`blend face #
+reaches non-invariant cylinder support face #`). Any other translation
+refusal keeps its own words: a distance that is not finite, selected faces
+that do not move together, a collision.
+
+The three-route refusal itself was typed `unproven` whatever its routes
+said. It is now a `limit` when the rigid translation proved that a carried
+blend reaches a fixed rim of the wall it rolls on (`axial_clearance`, on an
+exact gap): past that rim the wall has no strip left for the blend,
+whichever route carries it. The words are unchanged. The blended union (a
+block and corner boss with the five junction edges rounded) shows it: its
+top raised 4 or more runs the junction's toroidal band into the boss's top
+rim, and refused `unproven` behind the remove/rebuild route's
+`curved-carrier sharp termination ... is not implemented`
+(`tests/regress_blend_move_limit.rs`).
+
+The translation's other limit is not carried over. An edge with one moving
+end that would collapse or turn round does so under the rigid carry; a
+first version typed those refusals `limit` too, and seed 950 (rungs 0 and
+1, a block top lowered through a seam round's reach, whose twin builds
+with every face) became `mislabelled_limit`.
+
+### Results
+
+A fresh `0..1000` run: 25 cases are typed `limit` with the distance. 15
+were limits already (`boss_detached`, refused `unproven`), and 10 were
+gaps whose twin builds with another topology (the side past the boss: the
+seam and its round are gone), which the oracle reads as a limit
+(`twin_topology_changes`). No other case changes verdict or refusal kind
+(3,606 passes, 408 limits, 591 gaps, wrong 0, no `mislabelled_limit`). The
+baseline moves by those three class counts. Moving the inward limit to the
+fillet's own reach changed the quoted distances and no verdict: the family
+has no inward case that stops inside the `2r` stretch.
+
+### Follow-ups
+
+- **A reading that re-solves the blend.** The 10 former gaps have a result
+  when the part is built fresh: the twin drops the round with its seam. A
+  route that builds that result would lift this limit for them; until one
+  exists the limit also keeps the verify-after ladder (which runs only on
+  `unproven`) from these moves, and its boolean rung declines every blend
+  beside the moved face today.
+- **The neck.** A side pulled past the wall's cylinder by less than `2r`
+  has a body with every face, and no route builds it. It refuses
+  `unproven`; `resize_blend::wall_contact` pins the stretch on its fixture
+  (the side 3 from an r6 wall's axis, r1 fillets: -9 to just short of
+  -11).
+- **Another face reached first.** Short of the limit a fillet can run into
+  a face other than its wall. That distance is not read in closed form, so
+  those moves keep the `unproven` three-route refusal.
+- **Moves that keep the junction and are still refused.** A side through
+  the boss's axis whose corner lies on the wall's seam edge (`moved source
+  vertex # does not lie on every rebuilt incident edge`), and a boss level
+  with the block top beside a later top-edge round (the group does not
+  re-fillet), stay gaps.

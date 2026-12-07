@@ -17,6 +17,7 @@ pub(crate) use radial_resize::resize_cylindrical_strip;
 mod axial_rim_join;
 mod sphere_seam;
 mod translation_shadow;
+mod wall_contact;
 pub(crate) use axial_rim_join::move_with_cap_reblend;
 pub use sphere_seam::{
     ReblendPolicy, ReblendQuality, ReblendedResize, resize_cylindrical_face_reblended,
@@ -1535,8 +1536,15 @@ pub(crate) fn move_planar_faces_with_blends(
             match through_group {
                 Ok(result) => Ok(Some(result)),
                 Err(group_error) => Err(blend_move_refusal(
+                    topo,
+                    solid,
+                    faces,
+                    distance,
                     &remove_rebuild_error,
-                    &translation_error,
+                    (
+                        &translation_error,
+                        TranslationVerdict::of(&translation_error),
+                    ),
                     group_error.as_ref(),
                 )),
             }
@@ -1628,17 +1636,108 @@ fn reaches_non_invariant_support(refusal: &str) -> bool {
         && (refusal.contains("support face") || refusal.contains("unmoved face"))
 }
 
+/// What the combined refusal reads from a translation refusal beside its
+/// words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TranslationVerdict {
+    /// The refusal is a limit of the move itself ([`reaches_fixed_rim`]).
+    fixed_rim: bool,
+    /// The refusal is a carried blend reaching a cylindrical wall the move
+    /// does not carry ([`reaches_cylindrical_wall`]): the one refusal a
+    /// wall-contact limit may stand in for. Any other (a request refused as
+    /// given, a selection that does not move together, a collision) is the
+    /// move's answer as it stands.
+    cylindrical_wall: bool,
+}
+
+impl TranslationVerdict {
+    fn of(error: &OperationsError) -> Self {
+        Self {
+            fixed_rim: reaches_fixed_rim(error),
+            cylindrical_wall: reaches_cylindrical_wall(error),
+        }
+    }
+}
+
+/// Whether a translation refusal is its blend chain reaching a cylindrical
+/// support the move does not carry: [`NON_INVARIANT_SUPPORT`] naming a
+/// cylinder support face.
+fn reaches_cylindrical_wall(error: &OperationsError) -> bool {
+    matches!(
+        error,
+        OperationsError::ResizeBlend(ResizeBlendError::ReconstructionFailed { reason, .. })
+            if reason.contains(NON_INVARIANT_SUPPORT) && reason.contains(" cylinder support face ")
+    )
+}
+
+/// A translation refusal as the prepared move keeps it: its words and its
+/// [`TranslationVerdict`].
+type TranslationRefusal = (String, TranslationVerdict);
+
+fn translation_refusal(error: OperationsError) -> TranslationRefusal {
+    (error.to_string(), TranslationVerdict::of(&error))
+}
+
+/// Whether a translation refusal is the proven limit of a carried blend
+/// reaching a fixed rim of the wall it rolls on
+/// ([`axial_clearance::AxialBlendClearance::check`], typed `limit` only on
+/// an exact gap). Past that rim the wall has no strip left for the blend,
+/// whichever route carries it, so this limit is the move's own.
+///
+/// The translation's other limits are not: an edge with one moving end
+/// that would collapse or turn round does so under the rigid carry, and a
+/// route that re-solves the blends can keep it (a block top lowered through
+/// a seam round's reach builds fresh with every face).
+fn reaches_fixed_rim(error: &OperationsError) -> bool {
+    matches!(
+        error,
+        OperationsError::Offset(remus_offset::OffsetError::TopologyChange {
+            kind: crate::RefusalKind::Limit,
+            reason,
+            ..
+        }) if reason.starts_with(axial_clearance::REACHES_FIXED_RIM)
+    )
+}
+
+/// The refusal of a blend-aware planar move no route built.
+///
+/// A move past the last position of a blend between a moved face and a
+/// cylindrical wall refuses as that typed limit alone
+/// ([`wall_contact::wall_contact_limit`], read from the untouched source),
+/// and only when the translation refused for that wall
+/// ([`reaches_cylindrical_wall`]): any other translation refusal
+/// stands. Every other refusal names each route's own, and is a `limit`
+/// only when the rigid translation proved the one limit that holds for
+/// every route ([`reaches_fixed_rim`]); it is `unproven` otherwise.
 fn blend_move_refusal(
+    topo: &Topology,
+    solid: SolidId,
+    faces: &[FaceId],
+    distance: f64,
     remove_rebuild: &dyn std::fmt::Display,
-    translation: &dyn std::fmt::Display,
+    (translation, verdict): (&dyn std::fmt::Display, TranslationVerdict),
     group: Option<&OperationsError>,
 ) -> OperationsError {
+    if verdict.cylindrical_wall
+        && let Ok(Some(limit)) = wall_contact::wall_contact_limit(topo, solid, faces, distance)
+    {
+        return limit.refusal(distance);
+    }
     let group = group.map_or_else(String::new, |group| {
         format!("; blend group route failed ({group})")
     });
-    reconstruction(format!(
-        "remove/rebuild failed ({remove_rebuild}); exact prismatic blend translation failed ({translation}){group}"
-    ))
+    let kind = if verdict.fixed_rim {
+        crate::RefusalKind::Limit
+    } else {
+        crate::RefusalKind::Unproven
+    };
+    ResizeBlendError::ReconstructionFailed {
+        kind,
+        reason: format!(
+            "remove/rebuild failed ({remove_rebuild}); exact prismatic blend translation failed ({translation}){group}"
+        ),
+    }
+    .into()
 }
 
 /// [`move_planar_faces_with_blends`] for one face selection, prepared from
@@ -1654,7 +1753,7 @@ pub(crate) struct PreparedBlendMove {
     /// later calls go straight to the translation.
     prefix_refusal: Option<String>,
     /// The translation's distance-independent analysis, or its refusal.
-    translation: Result<TranslationAnalysis, String>,
+    translation: Result<TranslationAnalysis, TranslationRefusal>,
 }
 
 impl PreparedBlendMove {
@@ -1672,7 +1771,7 @@ impl PreparedBlendMove {
         }
         Ok(Some(Self {
             prefix_refusal: None,
-            translation: analyze_translation(topo, solid, faces).map_err(|error| error.to_string()),
+            translation: analyze_translation(topo, solid, faces).map_err(translation_refusal),
         }))
     }
 
@@ -1716,16 +1815,16 @@ impl PreparedBlendMove {
             }
         };
         let translated = crate::performance::timed("move_faces.blend.translation", || {
-            check_translation_distance(distance).map_err(|error| error.to_string())?;
+            check_translation_distance(distance).map_err(translation_refusal)?;
             match &self.translation {
                 Ok(analysis) => execute_translation(topo, solid, analysis, distance)
-                    .map_err(|error| error.to_string()),
+                    .map_err(translation_refusal),
                 Err(refusal) => Err(refusal.clone()),
             }
         });
         match translated {
             Ok(result) => Ok(result),
-            Err(translation_error) => {
+            Err((translation_error, verdict)) => {
                 let through_group = if reaches_non_invariant_support(&translation_error) {
                     move_through_group(topo, solid, faces, distance)
                 } else {
@@ -1733,8 +1832,12 @@ impl PreparedBlendMove {
                 };
                 through_group.map_err(|group_error| {
                     blend_move_refusal(
+                        topo,
+                        solid,
+                        faces,
+                        distance,
                         &remove_rebuild_error,
-                        &translation_error,
+                        (&translation_error, verdict),
                         group_error.as_ref(),
                     )
                 })
