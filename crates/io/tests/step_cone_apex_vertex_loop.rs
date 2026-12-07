@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
+use std::fmt::Write as _;
 
 use remus_io::IoError;
 use remus_io::step::reader::read_step;
@@ -687,4 +688,73 @@ fn a_lower_nappe_rim_closes_but_its_pcurve_is_refused() {
         &rim_body.replacen(&format!("#{circle},"), "#9017,", 1),
     );
     assert_refused(&with_pcurve, "lower-nappe rim pcurve", "lower nappe");
+}
+
+/// One shell holding many solid cones side by side, each closed at its own
+/// apex: the check counts every closure's rim and apex apart (keyed by the
+/// rim edge and the apex vertex), so all of them import, each with its own
+/// seam, and the solid measures their summed volume.
+#[test]
+fn many_cones_closed_in_one_shell_are_each_checked() {
+    const COPIES: u64 = 200;
+    let (step, map) = cone_with_apex_loop();
+    let (shell, _) = find(&map, "CLOSED_SHELL(");
+    let copied: Vec<(u64, &String)> = map
+        .iter()
+        .filter(|&(&id, _)| (13..shell).contains(&id) || id >= 9001)
+        .map(|(&id, body)| (id, body))
+        .collect();
+    let renumber = |body: &str, offset: u64| {
+        let mut out = String::new();
+        let mut rest = body;
+        while let Some(at) = rest.find('#') {
+            out.push_str(&rest[..=at]);
+            rest = &rest[at + 1..];
+            let digits = rest.chars().take_while(char::is_ascii_digit).count();
+            let id: u64 = rest[..digits].parse().unwrap();
+            out.push_str(&(id + offset).to_string());
+            rest = &rest[digits..];
+        }
+        out + rest
+    };
+    let mut extra = String::new();
+    let mut faces = Vec::new();
+    for copy in 0..COPIES {
+        let offset = 100_000 * copy;
+        for &(id, body) in &copied {
+            let mut body = renumber(body, offset);
+            if let Some(coordinates) = body
+                .strip_prefix("CARTESIAN_POINT('', (")
+                .and_then(|tail| tail.strip_suffix("))"))
+            {
+                let (x, yz) = coordinates.split_once(", ").unwrap();
+                let x: f64 = x.parse().unwrap();
+                body = format!("CARTESIAN_POINT('', ({:?}, {yz}))", x + 10.0 * copy as f64);
+            }
+            if body.starts_with("ADVANCED_FACE(") {
+                faces.push(format!("#{}", id + offset));
+            }
+            if copy > 0 {
+                writeln!(extra, "#{} = {body};", id + offset).unwrap();
+            }
+        }
+    }
+    let many = replace_entity(
+        &append_entities(&step, &extra),
+        shell,
+        &format!("CLOSED_SHELL('', ({}))", faces.join(", ")),
+    );
+    let (topo, solid) = import_one(&many);
+    let cones = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cone(_)))
+        .count();
+    assert_eq!(cones, COPIES as usize);
+    let volume = solid_volume(&topo, solid, 0.01).unwrap();
+    let expected = PI * 16.0 * COPIES as f64;
+    assert!(
+        (volume - expected).abs() <= 1e-9 * expected,
+        "{volume} vs {expected}"
+    );
 }
