@@ -6163,6 +6163,66 @@ fn copied_fuse_inward_offset_stays_in_the_x6_cell() {
     );
 }
 
+/// Campaign seeds `3445327923265845438`, `8285370106379019900` and
+/// `12882733980404029808` (seed `8478446`, every weekly run since 2026-11-08):
+/// outward offsets of exact cuts whose faces are bounded by trimmed arcs and
+/// spline sections. They used to fail in offset loop assembly, untyped
+/// (`AssemblyFailed`), so every campaign was red. The intersection-joint
+/// offset has no construction for a trimmed curved edge; it now refuses
+/// before construction as `Unsupported`, rollback intact. Reduced native
+/// fixtures with independent source volumes, every route, scale and
+/// placement are in `regress_opseq_offset_trimmed_arcs.rs`.
+#[test]
+fn finding_trimmed_curved_edge_offsets_refuse_typed() {
+    // Seed 3445327923265845438.
+    let ops: Vec<Value> = serde_json::from_str(
+        r#"[{"args":{"height":3.5,"radius":6.5},"op":"makeCylinder"},{"args":{"height":8.0,"radius":6.5},"op":"makeCylinder"},{"args":{"matrix":[6.123233995736766e-17,-1.0,0.0,-0.5,1.0,6.123233995736766e-17,0.0,-3.5,0.0,0.0,1.0,2.5,0.0,0.0,0.0,1.0],"solid":1},"op":"transform"},{"args":{"matrix":[6.123233995736766e-17,-1.0,0.0,2.0,1.0,6.123233995736766e-17,0.0,1.5,0.0,0.0,1.0,-3.0,0.0,0.0,0.0,1.0],"solid":1},"op":"transform"},{"args":{"exactOnly":true,"operation":"cut","solidA":1,"solidB":0},"op":"booleanWithQuality"},{"args":{"distance":0.25,"solid":2},"op":"offsetSolidV2"},{"args":{"matrix":[0.7071067811865476,0.0,0.7071067811865475,0.0,0.0,1.0,0.0,0.5,-0.7071067811865475,0.0,0.7071067811865476,-1.0,0.0,0.0,0.0,1.0],"solid":3},"op":"transform"}]"#,
+    )
+    .expect("finding bundle parses");
+    assert_trimmed_curved_offset_refused(&ops, "3445327923265845438");
+    // Seed 8285370106379019900.
+    let ops: Vec<Value> = serde_json::from_str(
+        r#"[{"args":{"radius":2.5,"segments":16},"op":"makeSphere"},{"args":{"depth":3.0,"height":4.5,"width":7.0},"op":"makeBox"},{"args":{"exactOnly":true,"operation":"cut","solidA":1,"solidB":0},"op":"booleanWithQuality"},{"args":{"distance":0.25,"solid":2},"op":"offsetSolidV2"},{"args":{"matrix":[1.0,0.0,0.0,1.0,0.0,-1.0,-1.2246467991473532e-16,1.5,0.0,1.2246467991473532e-16,-1.0,0.0,0.0,0.0,0.0,1.0],"solid":3},"op":"transform"}]"#,
+    )
+    .expect("finding bundle parses");
+    assert_trimmed_curved_offset_refused(&ops, "8285370106379019900");
+    // Seed 12882733980404029808.
+    let ops: Vec<Value> = serde_json::from_str(
+        r#"[{"args":{"depth":7.5,"height":5.0,"width":1.0},"op":"makeBox"},{"args":{"majorRadius":8.0,"minorRadius":4.0,"segments":16},"op":"makeTorus"},{"args":{"exactOnly":true,"operation":"cut","solidA":1,"solidB":0},"op":"booleanWithQuality"},{"args":{"distance":0.25,"solid":2},"op":"offsetSolidV2"},{"args":{"solid":2},"op":"copySolid"}]"#,
+    )
+    .expect("finding bundle parses");
+    assert_trimmed_curved_offset_refused(&ops, "12882733980404029808");
+}
+
+fn assert_trimmed_curved_offset_refused(ops: &[Value], seed: &str) {
+    let report = execute_sequence(ops, &SeqLimits::default(), Fault::None);
+    for n in &report.notes {
+        println!(
+            "B81FINDING {seed} op {} {}: {}: {}",
+            n.index, n.op, n.oracle, n.detail
+        );
+    }
+    assert_eq!(
+        report.kind,
+        SeqKind::Refused,
+        "seed {seed}: got {} / {}",
+        report.kind.label(),
+        report.oracle
+    );
+    let offset = report
+        .notes
+        .iter()
+        .find(|n| n.op == "offset")
+        .expect("the offset step ran");
+    assert_eq!(offset.kind, SeqKind::Refused, "seed {seed}");
+    assert!(
+        offset.detail.contains("typed refusal, rollback intact")
+            && offset.detail.contains("no construction for trimmed"),
+        "seed {seed}: {}",
+        offset.detail
+    );
+}
+
 /// 8.1 finding F8: the literal sphere/box union shares F6's repaired
 /// spherical boundary path. Its independent acceptance volume is 1+7π/6;
 /// exterior area is 6+11π/4. Both operand orders are checked by

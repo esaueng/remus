@@ -5,8 +5,11 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-import shutil
 import subprocess
+import tempfile
+
+
+PARTITION_PROFILE = "partition.profdata"
 
 
 def digest(path):
@@ -20,18 +23,29 @@ def identities(inventory):
                   if not case["ignored"] and case["filter-match"]["status"] == "matches")
 
 
+def merge_profiles(inputs, output):
+    # Use the LLVM version that wrote the instrumented counters, as cargo-llvm-cov does.
+    libdir = subprocess.check_output(["rustc", "--print", "target-libdir"], text=True).strip()
+    llvm_profdata = Path(libdir).parent / "bin" / "llvm-profdata"
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as paths:
+        paths.writelines(f"{path}\n" for path in inputs)
+        paths.flush()
+        subprocess.run([llvm_profdata, "merge", "-sparse", "-failure-mode=any",
+                        "-f", paths.name, "-o", output], check=True)
+    print(f"Merged {len(inputs)} profiles into {output.name} ({output.stat().st_size} bytes)")
+
+
 def record(directory, profiles, inventory, source, archive, shard, total):
     tests = identities(inventory)
     files = sorted(profiles.glob("*.profraw"))
     if not tests or not files or not 1 <= shard <= total:
         raise ValueError("Coverage partition has no tests/profiles or an invalid index")
     directory.mkdir(parents=True, exist_ok=False)
-    hashes = {}
-    for profile in files:
-        shutil.copyfile(profile, directory / profile.name)
-        hashes[profile.name] = digest(directory / profile.name)
-    receipt = {"schema": 1, "source": source, "archive": digest(archive),
-               "shard": shard, "total": total, "tests": tests, "profiles": hashes}
+    profile = directory / PARTITION_PROFILE
+    print(f"Partition {shard} raw profiles: {sum(path.stat().st_size for path in files)} bytes")
+    merge_profiles(files, profile)
+    receipt = {"schema": 2, "source": source, "archive": digest(archive),
+               "shard": shard, "total": total, "tests": tests, "profile": digest(profile)}
     (directory / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
 
 
@@ -40,32 +54,41 @@ def verify(directories, inventory, source, archive, total):
         raise ValueError("Missing coverage partition")
     seen_shards, seen_tests = set(), set()
     expected = set(identities(inventory))
+    archive_digest = digest(archive)
     verified = []
     for directory in directories:
         receipt = json.loads((directory / "receipt.json").read_text())
-        if set(receipt) != {"schema", "source", "archive", "shard", "total", "tests", "profiles"}:
+        if set(receipt) != {"schema", "source", "archive", "shard", "total", "tests", "profile"}:
             raise ValueError("Malformed coverage receipt")
         shard = receipt["shard"]
-        if (type(receipt["schema"]) is not int or receipt["schema"] != 1
+        if (type(receipt["schema"]) is not int or receipt["schema"] != 2
                 or type(shard) is not int or not 1 <= shard <= total or shard in seen_shards
                 or type(receipt["total"]) is not int or receipt["total"] != total
-                or receipt["source"] != source or receipt["archive"] != digest(archive)):
+                or receipt["source"] != source or receipt["archive"] != archive_digest):
             raise ValueError("Coverage source, archive or partition does not match")
         tests = receipt["tests"]
         if not isinstance(tests, list) or not tests or len(set(tests)) != len(tests) or seen_tests.intersection(tests):
             raise ValueError("Duplicate or empty coverage test partition")
         seen_tests.update(tests)
         seen_shards.add(shard)
-        hashes = receipt["profiles"]
-        if not isinstance(hashes, dict) or not hashes or set(hashes) != {p.name for p in directory.glob("*.profraw")}:
-            raise ValueError("Missing or extra coverage profile")
-        for name, sha in hashes.items():
-            if Path(name).name != name or not name.endswith(".profraw") or (directory / name).is_symlink() or digest(directory / name) != sha:
-                raise ValueError("Invalid coverage profile content")
-            verified.append((shard, directory / name))
+        profile = directory / PARTITION_PROFILE
+        if profile.is_symlink() or not profile.is_file() or digest(profile) != receipt["profile"]:
+            raise ValueError("Invalid coverage profile content")
+        verified.append(profile)
     if seen_tests != expected:
         raise ValueError("Coverage partitions do not equal the complete runnable suite")
     return verified
+
+
+def merge(directory, artifacts, inventory, source, archive, total, workspace_name):
+    output = directory / f"{workspace_name}.profdata"
+    if output.exists() or any(directory.glob("*.profraw")):
+        raise ValueError("Refusing to merge into stale coverage profiles")
+    profiles = verify(sorted(p for p in artifacts.iterdir() if p.is_dir()),
+                      inventory, source, archive, total)
+    directory.mkdir(parents=True, exist_ok=True)
+    merge_profiles(profiles, output)
+    print(f"Verified {total} partitions covering {len(identities(inventory))} tests")
 
 
 def main():
@@ -83,14 +106,8 @@ def main():
     if args.command == "record":
         record(args.artifacts, args.profiles, inventory, source, args.archive, args.shard, args.total)
     else:
-        directories = sorted(p for p in args.artifacts.iterdir() if p.is_dir())
-        profiles = verify(directories, inventory, source, args.archive, args.total)
-        if list(args.profiles.glob("*.profraw")):
-            raise ValueError("Refusing to merge into stale coverage profiles")
-        args.profiles.mkdir(parents=True, exist_ok=True)
-        for shard, path in profiles:
-            shutil.copyfile(path, args.profiles / f"shard-{shard}-{path.name}")
-        print(f"Verified {args.total} partitions covering {len(identities(inventory))} tests")
+        # With no raw profiles, cargo-llvm-cov report reads <workspace-directory>.profdata.
+        merge(args.profiles, args.artifacts, inventory, source, args.archive, args.total, Path.cwd().name)
 
 
 if __name__ == "__main__":

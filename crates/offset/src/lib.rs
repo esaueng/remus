@@ -74,6 +74,7 @@ pub(crate) mod loops;
 mod move_faces;
 pub(crate) mod offset;
 pub(crate) mod self_int;
+pub(crate) mod trimmed_boundary;
 
 pub use data::{JointType, OffsetOptions};
 pub use error::{OffsetError, RefusalKind, UnsupportedMoveCause};
@@ -271,6 +272,12 @@ fn thick_solid_impl(
     }
 
     offset::build_offset_faces(topo, solid, &mut data)?;
+
+    // Phase 3 keeps every section of two distinct carriers whole; only
+    // straight sections and closed rims can be trimmed into loops. Name a
+    // trimmed curved edge now, typed and before any topology is built,
+    // instead of building the whole offset to fail untyped in phase 6.
+    trimmed_boundary::refuse_trimmed_curved_edges(topo, solid, &data)?;
 
     inter3d::intersect_faces_3d(topo, solid, &mut data)?;
 

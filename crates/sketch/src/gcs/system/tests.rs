@@ -3506,3 +3506,30 @@ fn fixed_parallel_constraint_is_invariant_under_drawing_scale() {
         }
     }
 }
+
+#[test]
+fn rejects_wrong_length_parameter_buffer_before_mutating_geometry() {
+    let mut system = GcsSystem::new();
+    let point = system
+        .add_point(PointData {
+            x: 1.0,
+            y: 2.0,
+            fixed: false,
+        })
+        .unwrap();
+    system.dof().unwrap();
+
+    for params in [&[9.0][..], &[9.0, 8.0, 7.0][..]] {
+        let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            system.write_params(params);
+        }));
+        // Debug builds stop on the invariant breach; release builds refuse
+        // it by writing nothing. Either way the geometry is untouched.
+        assert_eq!(rejected.is_err(), cfg!(debug_assertions));
+        let current = system.point(point).unwrap();
+        assert_eq!((current.x, current.y), (1.0, 2.0));
+    }
+    system.write_params(&[3.0, 4.0]);
+    let point = system.point(point).unwrap();
+    assert_eq!((point.x, point.y), (3.0, 4.0));
+}

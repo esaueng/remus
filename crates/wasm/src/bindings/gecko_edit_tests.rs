@@ -185,7 +185,8 @@ fn repeated_pairs(k: &RemusKernel, solid: u32) -> std::collections::BTreeSet<Vec
 
 /// Every face and edge of the imported `source` (`keys`, recorded by
 /// `anchor`) resolves through the journaled edits to `result`, the output of
-/// edit `op` on `input`: faces to one live face, edges to live edges, or
+/// edit `op` on `input`, with provenance `expected` wherever it binds: faces
+/// to one live face, edges to live edges, or
 /// deleted only where the edit consumed the edge's face incidence, or
 /// unresolved only where the edit's input held the edge's face incidence on
 /// more than one edge (the boundary induction never guesses between them).
@@ -198,6 +199,7 @@ fn assert_journal_history(
     (input, op): (u32, remus_topology::journal::OpId),
     result: u32,
     chain: &mut EdgeChain,
+    expected: Provenance,
     label: &str,
 ) {
     let live = remus_operations::journal_ops::solid_entity_keys(
@@ -264,10 +266,7 @@ fn assert_journal_history(
                     })
                 });
             match &resolution {
-                Resolution::Bound {
-                    entity,
-                    provenance: Provenance::Inferred,
-                } => {
+                Resolution::Bound { entity, provenance } if *provenance == expected => {
                     assert!(live.contains(entity), "{label}: {kind:?} slot {index}");
                     if edge {
                         assert!(
@@ -284,8 +283,8 @@ fn assert_journal_history(
                 }
                 Resolution::BoundMany {
                     entities,
-                    provenance: Provenance::Inferred,
-                } if edge => {
+                    provenance,
+                } if edge && *provenance == expected => {
                     assert!(
                         entities.iter().all(|e| live.contains(e)),
                         "{label}: edge slot {index}"
@@ -415,6 +414,7 @@ fn gecko_a2_journaled_convex_binding() {
         (source, op_of(&out)),
         solid,
         &mut chain,
+        Provenance::Construction,
         "R4 -> R1.5",
     );
     qualify(&k, solid);
@@ -445,7 +445,17 @@ fn gecko_convex_reedit_after_unequal_group_rebuild() {
     );
     let mut severed_at = None;
     let mut solid = source;
-    for (step, (expected, radius)) in [(4.0, 1.5), (1.5, 1.9), (1.9, 4.0)].into_iter().enumerate() {
+    // The first edit's records name every rebuilt member, so it is
+    // construction history. The R1.5 band is several faces (its straight run
+    // and its walked transition), which the records cannot tell apart: the
+    // second edit carries them by support incidence, an inference, and every
+    // reference that crosses it stays inferred.
+    let edits = [
+        (4.0, 1.5, Provenance::Construction),
+        (1.5, 1.9, Provenance::Inferred),
+        (1.9, 4.0, Provenance::Inferred),
+    ];
+    for (step, (expected, radius, provenance)) in edits.into_iter().enumerate() {
         let label = format!("R{expected} -> R{radius}");
         let before = geometry(&k, solid);
         let face = cylinder(&k, solid, true);
@@ -465,6 +475,7 @@ fn gecko_convex_reedit_after_unequal_group_rebuild() {
             (solid, op_of(&out)),
             result,
             &mut chain,
+            provenance,
             &label,
         );
         // The boss-shoulder contact: the first edit splits it at the boss
@@ -477,7 +488,7 @@ fn gecko_convex_reedit_after_unequal_group_rebuild() {
                 0,
                 Resolution::BoundMany {
                     entities,
-                    provenance: Provenance::Inferred,
+                    provenance: Provenance::Construction,
                 },
             ) => {
                 assert_eq!(entities.len(), 2, "{label}: {resolution:?}");

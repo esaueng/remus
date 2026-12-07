@@ -45,7 +45,12 @@ metadata runs the light gates plus Documentation when docs changed. An empty
 diff (a tree identical to its base) runs the light gates only.
 
 Instrumented coverage is not a CI tier: `coverage.yml` runs it nightly on
-`main` and on dispatch.
+`main` and on dispatch from protected `main`. Four partitions each have a
+150-minute runner budget and merge their raw counters into one indexed profile
+before uploading. The report verifies that the four receipts cover the full
+test inventory, merges the indexed profiles, checks the 60% line floor and
+exports LCOV. Its log records starting and ending disk space and the peak
+sampled use.
 
 `CI Pass` (`scripts/ci_gate.py`) fails unless every selected job succeeded.
 A job may be skipped only when its tier was not selected; a failure,

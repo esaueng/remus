@@ -29,6 +29,7 @@
 //! length-valued in it (some are `PRODUCT`/`COLOUR_RGB` only) still imports,
 //! as zero solids.
 
+mod outer_bound;
 #[path = "reader/structure.rs"]
 pub mod structure;
 
@@ -641,6 +642,7 @@ use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point2, Point3, Vec2, Vec3};
 use remus_operations::heal::merge_split_rim_arcs;
 use remus_operations::measure::{mass_properties, solid_bounding_box, solid_surface_area};
+use remus_operations::validate::{InnerLoopNesting, wire_loop_nesting_report};
 use remus_topology::coedge::CoedgeId;
 use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::face::{Face, FaceSurface};
@@ -697,14 +699,73 @@ pub enum StepImportDiagnostic {
         /// Effective local recovery cap, in millimetres.
         recovery_tolerance_cap_mm: f64,
     },
+    /// A vertex point missed the corner where its edges' carriers meet by
+    /// more than an edge may absorb, but by no more than the representation
+    /// context's declared uncertainty; the vertex was placed on that corner.
+    VertexMovedToCarrierCorner {
+        /// STEP `VERTEX_POINT` entity number.
+        vertex_point_entity: u64,
+        /// The incident `EDGE_CURVE` whose carrier the stored point missed
+        /// by the most.
+        edge_curve_entity: u64,
+        /// Distance from the stored point to the placed vertex, in
+        /// millimetres.
+        moved_mm: f64,
+        /// Stored point's largest distance from an incident carrier, in
+        /// millimetres.
+        stored_residual_mm: f64,
+        /// Placed vertex's largest distance from an incident carrier, in
+        /// millimetres.
+        carrier_residual_mm: f64,
+        /// Uncertainty the representation context declares, in millimetres:
+        /// the furthest a vertex may move.
+        declared_uncertainty_mm: f64,
+    },
+    /// A planar face's `FACE_OUTER_BOUND` lies inside another of its bounds,
+    /// which is certified to contain every bound of the face (exact parity
+    /// probes on certified enclosures, the loops certified disjoint); that
+    /// bound was taken as outer instead and the tagged one became a hole.
+    /// No geometry moved.
+    OuterBoundRetagged {
+        /// STEP `ADVANCED_FACE` entity number.
+        face_entity: u64,
+        /// The bound the file tagged `FACE_OUTER_BOUND`.
+        tagged_outer_bound_entity: u64,
+        /// The bound taken as the outer bound.
+        outer_bound_entity: u64,
+        /// An `EDGE_CURVE` of the bound taken as the outer bound.
+        edge_curve_entity: u64,
+    },
+    /// The file carries no exact body root the import reads
+    /// (`MANIFOLD_SOLID_BREP`, `BREP_WITH_VOIDS`, or for a body-aware import
+    /// `SHELL_BASED_SURFACE_MODEL`), only tessellated bodies
+    /// (`TESSELLATED_SOLID`, `TESSELLATED_SHELL`, triangulated surface
+    /// sets), so nothing was imported. A file-level diagnostic: the import
+    /// still succeeds, with no bodies.
+    TessellatedBodiesOnly {
+        /// The lowest-numbered tessellated body entity.
+        tessellated_entity: u64,
+        /// Tessellated body entities in the file.
+        tessellated_body_count: usize,
+    },
 }
 
 impl StepImportDiagnostic {
-    /// STEP `EDGE_CURVE` entity associated with this diagnostic.
+    /// STEP `EDGE_CURVE` entity associated with this diagnostic: for a
+    /// face-level diagnostic, an edge of the bound it concerns; `0` for a
+    /// file-level diagnostic ([`Self::TessellatedBodiesOnly`]), which
+    /// concerns no edge.
     #[must_use]
     pub const fn edge_curve_entity(&self) -> u64 {
         match self {
+            Self::TessellatedBodiesOnly { .. } => 0,
             Self::UntrimmedNurbsDomainRecovered {
+                edge_curve_entity, ..
+            }
+            | Self::VertexMovedToCarrierCorner {
+                edge_curve_entity, ..
+            }
+            | Self::OuterBoundRetagged {
                 edge_curve_entity, ..
             } => *edge_curve_entity,
         }
@@ -740,6 +801,73 @@ impl remus_math::diagnostic::ToDiagnostic for StepImportDiagnostic {
             .with_detail("endpointResidualMm", *endpoint_residual_mm)
             .with_detail("storedEdgeToleranceMm", *stored_edge_tolerance_mm)
             .with_detail("recoveryToleranceCapMm", *recovery_tolerance_cap_mm),
+            Self::VertexMovedToCarrierCorner {
+                vertex_point_entity,
+                edge_curve_entity,
+                moved_mm,
+                stored_residual_mm,
+                carrier_residual_mm,
+                declared_uncertainty_mm,
+            } => Diagnostic::new(
+                FailureCategory::ToleranceViolation,
+                "step_vertex_moved_to_carrier_corner",
+                format!(
+                    "VERTEX_POINT #{vertex_point_entity} missed its edges' carriers by \
+                     {stored_residual_mm:.3e} mm and was moved {moved_mm:.3e} mm onto the \
+                     corner where they meet, within the declared uncertainty \
+                     {declared_uncertainty_mm:.3e} mm"
+                ),
+            )
+            .with_detail(
+                "vertexPointEntity",
+                usize::try_from(*vertex_point_entity).unwrap_or(usize::MAX),
+            )
+            .with_detail(
+                "edgeCurveEntity",
+                usize::try_from(*edge_curve_entity).unwrap_or(usize::MAX),
+            )
+            .with_detail("movedMm", *moved_mm)
+            .with_detail("storedResidualMm", *stored_residual_mm)
+            .with_detail("carrierResidualMm", *carrier_residual_mm)
+            .with_detail("declaredUncertaintyMm", *declared_uncertainty_mm),
+            Self::OuterBoundRetagged {
+                face_entity,
+                tagged_outer_bound_entity,
+                outer_bound_entity,
+                edge_curve_entity,
+            } => {
+                let entity = |id: &u64| usize::try_from(*id).unwrap_or(usize::MAX);
+                Diagnostic::new(
+                    FailureCategory::InvalidInput,
+                    "step_outer_bound_retagged",
+                    format!(
+                        "ADVANCED_FACE #{face_entity}: FACE_OUTER_BOUND #{tagged_outer_bound_entity} \
+                         lies inside bound #{outer_bound_entity}, which contains every bound of \
+                         the face and was taken as the outer bound"
+                    ),
+                )
+                .with_detail("faceEntity", entity(face_entity))
+                .with_detail("taggedOuterBoundEntity", entity(tagged_outer_bound_entity))
+                .with_detail("outerBoundEntity", entity(outer_bound_entity))
+                .with_detail("edgeCurveEntity", entity(edge_curve_entity))
+            }
+            Self::TessellatedBodiesOnly {
+                tessellated_entity,
+                tessellated_body_count,
+            } => Diagnostic::new(
+                FailureCategory::Unsupported,
+                "step_tessellated_bodies_only",
+                format!(
+                    "the file carries {tessellated_body_count} tessellated body entities (the \
+                     first #{tessellated_entity}) and no exact B-rep body this import reads, \
+                     so nothing was imported: tessellated bodies are not imported"
+                ),
+            )
+            .with_detail(
+                "tessellatedEntity",
+                usize::try_from(*tessellated_entity).unwrap_or(usize::MAX),
+            )
+            .with_detail("tessellatedBodyCount", *tessellated_body_count),
         }
     }
 }
@@ -946,12 +1074,18 @@ fn read_step_impl_with_path(
     let has_geometry = entities
         .values()
         .any(|entity| is_solid_brep(entity) || (include_sheets && is_sheet_model(entity)));
+    // A file whose only bodies are tessellated imports nothing; say so.
+    let tessellated_only = if has_geometry {
+        None
+    } else {
+        tessellated_bodies_only(&entities)
+    };
     let Some(units) = resolve_unit_scale(&entities, has_geometry)? else {
         return Ok((
             StepReadResult {
                 solids: Vec::new(),
                 sheets: Vec::new(),
-                diagnostics: Vec::new(),
+                diagnostics: tessellated_only.into_iter().collect(),
                 validation: Vec::new(),
             },
             AppendPath::AppendOnly,
@@ -979,7 +1113,9 @@ fn read_step_impl_with_path(
             } else {
                 Vec::new()
             };
-            (solids, sheets, builder.diagnostics)
+            let mut diagnostics = builder.diagnostics;
+            diagnostics.extend(tessellated_only.clone());
+            (solids, sheets, diagnostics)
         };
         for &(_, solid_id) in &built_solids {
             merge_split_rim_arcs(topo, solid_id, Tolerance::new())?;
@@ -2327,10 +2463,10 @@ fn resolve_unit_scale(
         .collect();
     context_ids.sort_unstable();
 
-    let mut length: Option<f64> = None;
-    let mut angle: Option<f64> = None;
-
-    for ctx_id in context_ids {
+    // Every context's declarations, read (and refused when unreadable)
+    // before any two are compared.
+    let mut declared: Vec<(u64, UnitKind, f64)> = Vec::new();
+    for &ctx_id in &context_ids {
         let entity = entities.get(&ctx_id).ok_or_else(|| IoError::ParseError {
             reason: format!("entity #{ctx_id} not found"),
         })?;
@@ -2351,10 +2487,10 @@ fn resolve_unit_scale(
                 continue;
             }
             let (factor, base) = unit_resolver.factor(unit_ref, 0)?;
-            let (expected_base, to_working, slot, label) = match kind {
+            let (expected_base, to_working, label) = match kind {
                 // SI base for length is the metre; remus works in mm.
-                UnitKind::Length => (".METRE.", factor * 1e3, &mut length, "length"),
-                UnitKind::PlaneAngle => (".RADIAN.", factor, &mut angle, "plane angle"),
+                UnitKind::Length => (".METRE.", factor * 1e3, "length"),
+                UnitKind::PlaneAngle => (".RADIAN.", factor, "plane angle"),
                 UnitKind::Area | UnitKind::Volume | UnitKind::Other => {
                     unreachable!("filtered above")
                 }
@@ -2375,20 +2511,47 @@ fn resolve_unit_scale(
                     ),
                 });
             }
-            match *slot {
-                None => *slot = Some(to_working),
-                Some(existing) if !approx_same_factor(existing, to_working) => {
-                    return Err(IoError::ParseError {
-                        reason: format!(
-                            "STEP file declares conflicting {label} units \
-                             ({existing} vs {to_working}); refusing to guess which applies"
-                        ),
-                    });
-                }
-                Some(_) => {}
-            }
+            declared.push((ctx_id, kind, to_working));
         }
     }
+
+    // A context no entity references assigns its units to nothing, so it
+    // cannot conflict with one that does (#2027: an inch geometry context
+    // beside an unused millimetre one). Only files whose contexts disagree
+    // pay for the reference scan; any disagreement left among referenced
+    // contexts is still refused. The scan decides only when every 3D
+    // geometric context in use is one whose length unit was read here: a
+    // context in use that this pass could not read leaves the conflict
+    // refused, since its unit is unknown.
+    let (length, angle) = match merge_declared_units(&declared, |_| true) {
+        Ok(units) => units,
+        Err(conflict) => {
+            let geometric = geometric_3d_contexts(entities);
+            let mut candidates = context_ids.clone();
+            candidates.extend(geometric.iter().copied());
+            let referenced = referenced_ids(entities, &candidates);
+            let referenced_units: HashSet<u64> = context_ids
+                .iter()
+                .copied()
+                .filter(|id| referenced.contains(id))
+                .collect();
+            let with_length: HashSet<u64> = declared
+                .iter()
+                .filter(|(_, kind, _)| *kind == UnitKind::Length)
+                .map(|&(id, _, _)| id)
+                .collect();
+            let unread_in_use = geometric
+                .iter()
+                .any(|id| referenced.contains(id) && !with_length.contains(id));
+            if unread_in_use
+                || referenced_units.is_empty()
+                || referenced_units.len() == context_ids.len()
+            {
+                return Err(conflict);
+            }
+            merge_declared_units(&declared, |ctx_id| referenced_units.contains(&ctx_id))?
+        }
+    };
 
     let Some(length) = length else {
         if require_length {
@@ -2413,6 +2576,170 @@ fn resolve_unit_scale(
         // the SI base, which is the radian — the only reading available.
         angle: angle.unwrap_or(1.0),
     }))
+}
+
+/// The length and plane-angle factors the selected contexts declare, or the
+/// typed refusal for two of them that disagree.
+fn merge_declared_units(
+    declared: &[(u64, UnitKind, f64)],
+    selected: impl Fn(u64) -> bool,
+) -> Result<(Option<f64>, Option<f64>), IoError> {
+    let mut length: Option<(u64, f64)> = None;
+    let mut angle: Option<(u64, f64)> = None;
+    for &(ctx_id, kind, to_working) in declared {
+        if !selected(ctx_id) {
+            continue;
+        }
+        let (slot, label) = match kind {
+            UnitKind::Length => (&mut length, "length"),
+            UnitKind::PlaneAngle => (&mut angle, "plane angle"),
+            UnitKind::Area | UnitKind::Volume | UnitKind::Other => continue,
+        };
+        match *slot {
+            None => *slot = Some((ctx_id, to_working)),
+            Some((first, existing)) if !approx_same_factor(existing, to_working) => {
+                return Err(IoError::ParseError {
+                    reason: format!(
+                        "STEP file declares conflicting {label} units \
+                         ({existing} in context #{first} vs {to_working} in context \
+                         #{ctx_id}); refusing to guess which applies"
+                    ),
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    Ok((length.map(|(_, f)| f), angle.map(|(_, f)| f)))
+}
+
+/// Every `GEOMETRIC_REPRESENTATION_CONTEXT`, simple or one component of a
+/// complex instance, that may be three-dimensional.
+///
+/// The guard this feeds keeps a unit conflict refused, so it errs towards
+/// including a context. Each candidate is read in its token-canonical form
+/// (see [`canonical_tokens`]), so a keyword split by a line break, a control
+/// character or a print directive, or written in lower case, is still found,
+/// text inside a string literal is never taken for one, and a dimension is excluded only when it reads
+/// as an integer other than 3 (`+3` and `03` are 3; `$` or anything
+/// unreadable stays in).
+fn geometric_3d_contexts(entities: &HashMap<u64, StepEntity<'_>>) -> HashSet<u64> {
+    const MARKER: &str = "GEOMETRIC_REPRESENTATION_CONTEXT";
+    entities
+        .iter()
+        .filter(|(_, entity)| {
+            // Only these kinds can spell the keyword: a known simple type
+            // other than the context has its own exact token.
+            matches!(
+                entity.kind,
+                EntityKind::GeometricRepresentationContext
+                    | EntityKind::Complex
+                    | EntityKind::Unknown
+            )
+        })
+        .filter(|(_, entity)| {
+            let text = canonical_tokens(&entity_text(entity));
+            let mut from = 0;
+            while let Some(offset) = text[from..].find(MARKER) {
+                let at = from + offset;
+                from = at + MARKER.len();
+                // A component starts the text or follows its complex
+                // instance's parenthesis or the component before it.
+                let starts_token = text[..at]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+                if !starts_token || !text[from..].starts_with('(') {
+                    continue;
+                }
+                let Some(group) = balanced_group_after(&text[at..], MARKER) else {
+                    // An unbalanced component cannot be read: keep it.
+                    return true;
+                };
+                // Resume after the group: a marker nested inside it is an
+                // attribute, not a component, and skipping it keeps the scan
+                // linear in the entity's length.
+                from += group.len() + 2;
+                // The dimension is the subtype's own (last) attribute: the
+                // whole group of a complex component, the third attribute of
+                // a simple instance.
+                let two_or_less = matches!(
+                    split_attr_slots(group).last(),
+                    Some(AttrSlot::Other(value))
+                        if value.parse::<i64>().is_ok_and(|dimension| dimension != 3)
+                );
+                if !two_or_less {
+                    return true;
+                }
+            }
+            false
+        })
+        .map(|(&id, _)| id)
+        .collect()
+}
+
+/// `text` as the tokens ISO 10303-21 reads, in one spelling: outside string
+/// literals, spaces and control characters (which may fall anywhere, even
+/// inside a token or a print directive) are dropped first, then
+/// `\N\`-style print directives, and letters are uppercased; each string
+/// literal is emptied to `''`, so its text can never pass for syntax. A
+/// keyword written any way the standard allows reads the same.
+fn canonical_tokens(text: &str) -> String {
+    let mut visible = String::with_capacity(text.len());
+    let mut in_string = false;
+    for c in text.chars() {
+        if c == '\'' {
+            // A doubled `''` inside a literal closes and reopens it, which
+            // the empty form keeps balanced.
+            in_string = !in_string;
+            visible.push(c);
+        } else if !(in_string || c == ' ' || c.is_ascii_control()) {
+            visible.push(c.to_ascii_uppercase());
+        }
+    }
+    // Outside the emptied literals a backslash can only open a print
+    // directive (`\N\`, `\F\`): drop it through its closing backslash, or
+    // just the backslash when there is none.
+    let mut out = String::with_capacity(visible.len());
+    let mut chars = visible.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+        } else if let Some(close) = chars.clone().take(3).position(|c| c == '\\') {
+            for _ in 0..=close {
+                chars.next();
+            }
+        }
+    }
+    out
+}
+
+/// The ids among `candidates` that an entity's attributes reference,
+/// including an entity's reference to itself (a complex representation
+/// that is its own context). A `#n` inside a string literal counts too,
+/// which can only keep a context in play, never drop one.
+fn referenced_ids(entities: &HashMap<u64, StepEntity<'_>>, candidates: &[u64]) -> HashSet<u64> {
+    let wanted: HashSet<u64> = candidates.iter().copied().collect();
+    let mut found = HashSet::new();
+    for entity in entities.values() {
+        let bytes = entity.attrs_str().as_bytes();
+        let mut at = 0;
+        while let Some(offset) = bytes[at..].iter().position(|&b| b == b'#') {
+            let start = at + offset + 1;
+            let end = bytes[start..]
+                .iter()
+                .position(|b| !b.is_ascii_digit())
+                .map_or(bytes.len(), |len| start + len);
+            if let Some(id) = std::str::from_utf8(&bytes[start..end])
+                .ok()
+                .and_then(|digits| digits.parse::<u64>().ok())
+                && wanted.contains(&id)
+            {
+                found.insert(id);
+            }
+            at = end.max(start);
+        }
+    }
+    found
 }
 
 /// Whether every number a surface carries is finite.
@@ -3191,6 +3518,17 @@ struct PendingPcurveUse {
     pcurve_ref: Option<u64>,
 }
 
+/// A cone face the reader closed at its apex vertex loop, for
+/// [`StepBuilder::check_apex_closures`].
+#[derive(Clone, Copy)]
+struct ApexClosure {
+    loop_ref: u64,
+    face_ref: u64,
+    rim: remus_topology::edge::EdgeId,
+    seam: remus_topology::edge::EdgeId,
+    apex: VertexId,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PcurveTransform {
     origin: Point2,
@@ -3395,7 +3733,77 @@ struct StepBuilder<'a> {
     /// The faces each `ADVANCED_FACE` became, recorded only when a caller
     /// asks (the structure reader's presentation pass); `None` otherwise.
     face_origins: Option<HashMap<u64, Vec<remus_topology::face::FaceId>>>,
+    /// Each change to `face_origins`, so a rolled-back attempt at a solid
+    /// can be undone exactly.
+    face_origin_log: Vec<FaceOriginChange>,
+    /// Vertices the corner placement moved so far.
+    vertices_placed: usize,
+    /// Every cone face closed at its apex so far; a solid that gains one is
+    /// checked by [`Self::check_apex_closures`] before it is returned.
+    apex_closures: Vec<ApexClosure>,
+    /// Whether vertex points are being placed on their carriers' corners
+    /// (the one rebuild of a solid whose edge import failed).
+    placing_vertices_on_carriers: bool,
+    /// The `EDGE_CURVE`s (and their curves) of the solid being rebuilt that
+    /// end at each `VERTEX_POINT`; set only during that rebuild.
+    vertex_incidence: Option<VertexIncidence>,
+    /// Carriers built for the corner placement, by curve entity; `None` for
+    /// a curve it cannot project onto.
+    corner_carriers: HashMap<u64, Option<CornerCarrier>>,
 }
+
+/// One change to the builder's `face_origins`, undone in reverse order.
+#[derive(Debug)]
+enum FaceOriginChange {
+    Pushed(u64),
+    Replaced(u64, Option<Vec<remus_topology::face::FaceId>>),
+}
+
+/// A curve the corner placement projects a vertex onto.
+#[derive(Debug, Clone)]
+enum CornerCarrier {
+    Line(remus_math::curves::Line3D),
+    Curve(EdgeCurve),
+}
+
+impl CornerCarrier {
+    /// The closest point of the carrier to `point`, or `None` when it cannot
+    /// be found.
+    fn foot(&self, point: Point3) -> Option<Point3> {
+        let foot = match self {
+            Self::Line(line) => line.evaluate(line.project(point)),
+            Self::Curve(EdgeCurve::Circle(circle)) => circle.evaluate(circle.project(point)),
+            Self::Curve(EdgeCurve::Ellipse(ellipse)) => ellipse.evaluate(ellipse.project(point)),
+            Self::Curve(EdgeCurve::Hyperbola(hyperbola)) => {
+                hyperbola.evaluate(hyperbola.project(point))
+            }
+            Self::Curve(EdgeCurve::Parabola(parabola)) => {
+                parabola.evaluate(parabola.project(point))
+            }
+            Self::Curve(EdgeCurve::NurbsCurve(curve)) => {
+                remus_math::nurbs::projection::project_point_to_curve(
+                    curve,
+                    point,
+                    Tolerance::new().linear * 1e-3,
+                )
+                .ok()?
+                .point
+            }
+            Self::Curve(EdgeCurve::Line) => return None,
+        };
+        foot.0.iter().all(|value| value.is_finite()).then_some(foot)
+    }
+}
+
+/// The `EDGE_CURVE`s (with their curves) ending at each `VERTEX_POINT`.
+type VertexIncidence = HashMap<u64, Vec<(u64, u64)>>;
+
+/// Most averaging steps the corner placement takes.
+const MAX_CORNER_STEPS: usize = 64;
+
+/// Most distinct carriers a vertex may join for the corner placement to
+/// place it; a vertex claimed by more keeps its stored point.
+const MAX_CORNER_CARRIERS: usize = 32;
 
 impl<'a> StepBuilder<'a> {
     fn new(
@@ -3439,6 +3847,12 @@ impl<'a> StepBuilder<'a> {
             edge_cache: HashMap::new(),
             diagnostics: Vec::new(),
             face_origins: None,
+            face_origin_log: Vec::new(),
+            vertices_placed: 0,
+            apex_closures: Vec::new(),
+            placing_vertices_on_carriers: false,
+            vertex_incidence: None,
+            corner_carriers: HashMap::new(),
         })
     }
 
@@ -3553,7 +3967,7 @@ impl<'a> StepBuilder<'a> {
             // whichever solid happened to be visited first.
             self.vertex_cache.clear();
             self.edge_cache.clear();
-            let solid_id = self.build_solid(brep_id)?;
+            let solid_id = self.build_solid_placing_vertices(brep_id)?;
             solid_ids.push((brep_id, solid_id));
         }
         Ok(solid_ids)
@@ -3679,6 +4093,7 @@ impl<'a> StepBuilder<'a> {
         // allocate geometry. A whole-sphere constructor reserves its complete
         // boundary at once and must refuse an undersized budget atomically.
         self.reserve_entities(1)?;
+        let apex_closures = self.apex_closures.len();
         let shell_id = self.build_shell(shell_ref, false)?;
 
         let mut inner_shells = Vec::new();
@@ -3720,6 +4135,9 @@ impl<'a> StepBuilder<'a> {
         }
 
         let solid_id = self.topo.add_solid(Solid::new(shell_id, inner_shells));
+        if self.apex_closures.len() > apex_closures {
+            self.check_apex_closures(brep_id, solid_id, apex_closures)?;
+        }
         let name_attrs = if is_complex {
             find_exact_composite_component(&attrs, "REPRESENTATION_ITEM")
                 .filter(|attrs| leading_name_literal(attrs).is_some())
@@ -3815,7 +4233,9 @@ impl<'a> StepBuilder<'a> {
         if let Some(hemispheres) = whole_sphere {
             if let (Some(origins), [face_ref]) = (self.face_origins.as_mut(), face_refs.as_slice())
             {
-                origins.insert(*face_ref, hemispheres.clone());
+                let previous = origins.insert(*face_ref, hemispheres.clone());
+                self.face_origin_log
+                    .push(FaceOriginChange::Replaced(*face_ref, previous));
             }
             face_ids.extend(hemispheres);
         } else {
@@ -3823,6 +4243,8 @@ impl<'a> StepBuilder<'a> {
                 let face_id = self.build_face(face_ref, flip)?;
                 if let Some(origins) = self.face_origins.as_mut() {
                     origins.entry(face_ref).or_default().push(face_id);
+                    self.face_origin_log
+                        .push(FaceOriginChange::Pushed(face_ref));
                 }
                 face_ids.push(face_id);
             }
@@ -4112,6 +4534,7 @@ impl<'a> StepBuilder<'a> {
         let mut candidates = Vec::with_capacity(list_refs.len());
         let mut pending_by_wire = HashMap::<WireId, Vec<PendingPcurveUse>>::new();
         let mut pcurve_cursors = HashMap::<(u64, u64), usize>::new();
+        let mut vertex_loops = Vec::new();
 
         for (source_position, &bound_ref) in list_refs.iter().enumerate() {
             let bound_entity = self.get_entity(bound_ref)?;
@@ -4149,13 +4572,8 @@ impl<'a> StepBuilder<'a> {
                 "orientation",
             )?;
             if self.get_entity(loop_ref)?.kind == EntityKind::VertexLoop {
-                return Err(IoError::UnsupportedEntity {
-                    entity: format!(
-                        "VERTEX_LOOP #{loop_ref} bounding ADVANCED_FACE #{face_ref}: a vertex-loop \
-                         bound is supported only as the sole bound of a closed shell's only face, \
-                         on a SPHERICAL_SURFACE (a whole sphere)"
-                    ),
-                });
+                vertex_loops.push(loop_ref);
+                continue;
             }
             let (wire, pending) = self.build_edge_loop(
                 loop_ref,
@@ -4173,6 +4591,16 @@ impl<'a> StepBuilder<'a> {
         }
 
         self.validate_pcurve_consumption(face_ref, surface_ref, &pcurve_cursors)?;
+        if !vertex_loops.is_empty() {
+            self.close_cone_at_apex_vertex(
+                face_ref,
+                surface_ref,
+                &surface,
+                &vertex_loops,
+                &mut candidates,
+                &mut pending_by_wire,
+            )?;
+        }
 
         if self.get_entity(surface_ref)?.kind.as_str() == "DEGENERATE_TOROIDAL_SURFACE" {
             if pending_by_wire
@@ -4253,6 +4681,18 @@ impl<'a> StepBuilder<'a> {
 
         let (outer, inner_wires, planar_samples) =
             self.resolve_face_bounds(face_ref, &surface, &candidates, &mut pending_by_wire)?;
+        let (outer, inner_wires) = if planar_samples.is_some() {
+            (outer, inner_wires)
+        } else {
+            self.check_explicit_planar_outer(
+                face_ref,
+                &surface,
+                outer,
+                inner_wires,
+                &candidates,
+                &pending_by_wire,
+            )
+        };
         self.normalize_planar_inner_winding(
             face_ref,
             &surface,
@@ -4299,6 +4739,292 @@ impl<'a> StepBuilder<'a> {
             &pending_by_wire,
         )?;
         Ok(face_id)
+    }
+
+    /// Checks the cone faces closed at their apex while `solid` was built
+    /// (`self.apex_closures[from..]`), in one pass over its coedges.
+    ///
+    /// The face, its seam and its apex vertex are the reader's own
+    /// construction, not the file's, so what they add to the solid is
+    /// certified here: the rim circle is used exactly twice in the solid,
+    /// once each way (its two faces agree on the shell's orientation), and
+    /// the apex vertex lies on no edge but the new seam (no other face meets
+    /// the point). A rim bound written the wrong way round, or two faces
+    /// closed on one apex loop, refuse here. The work is linear in the
+    /// solid's coedges, which the import's entity budget bounds.
+    fn check_apex_closures(
+        &self,
+        brep_id: u64,
+        solid: SolidId,
+        from: usize,
+    ) -> Result<(), IoError> {
+        let closures = &self.apex_closures[from..];
+        // Keyed lookups keep the pass linear in the solid's coedges however
+        // many closures it holds. Two closures may share a rim (a double
+        // cone), never an apex vertex.
+        let mut rim_uses: HashMap<_, [usize; 2]> = closures
+            .iter()
+            .map(|closure| (closure.rim, [0, 0]))
+            .collect();
+        let mut apex_edges: HashMap<_, (remus_topology::edge::EdgeId, usize)> = HashMap::new();
+        for closure in closures {
+            if apex_edges.insert(closure.apex, (closure.seam, 0)).is_some() {
+                return Err(IoError::UnsupportedEntity {
+                    entity: format!(
+                        "VERTEX_LOOP #{} bounding ADVANCED_FACE #{}: another cone face of \
+                         MANIFOLD_SOLID_BREP #{brep_id} is closed at the same apex vertex",
+                        closure.loop_ref, closure.face_ref
+                    ),
+                });
+            }
+        }
+        for face_id in remus_topology::explorer::solid_faces(self.topo, solid)? {
+            let face = self.topo.face(face_id)?;
+            for &loop_id in face.boundary_loops() {
+                for &coedge_id in self.topo.face_loop(loop_id)?.coedges() {
+                    let coedge = self.topo.coedge(coedge_id)?;
+                    if let Some(uses) = rim_uses.get_mut(&coedge.edge()) {
+                        uses[usize::from(coedge.is_forward() == face.is_reversed())] += 1;
+                    }
+                    let edge = self.topo.edge(coedge.edge())?;
+                    for vertex in [edge.start(), edge.end()] {
+                        if let Some((seam, others)) = apex_edges.get_mut(&vertex)
+                            && coedge.edge() != *seam
+                        {
+                            *others += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for closure in closures {
+            let uses = rim_uses[&closure.rim];
+            let others = apex_edges[&closure.apex].1;
+            let refuse = |detail: &str| IoError::UnsupportedEntity {
+                entity: format!(
+                    "VERTEX_LOOP #{} bounding ADVANCED_FACE #{}: the cone face closed at its apex \
+                     does not close MANIFOLD_SOLID_BREP #{brep_id}: {detail}",
+                    closure.loop_ref, closure.face_ref
+                ),
+            };
+            if uses != [1, 1] {
+                return Err(refuse(&format!(
+                    "its rim circle is used {} times forward and {} times reversed in the solid, \
+                     not once each way",
+                    uses[0], uses[1]
+                )));
+            }
+            if others != 0 {
+                return Err(refuse("another edge of the solid ends at its apex vertex"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Closes a pointed cone face written with its apex as a `VERTEX_LOOP`.
+    ///
+    /// A drill point is commonly exported as one `ADVANCED_FACE` on a
+    /// `CONICAL_SURFACE` bounded by one closed circle edge and a
+    /// `VERTEX_LOOP` at the cone's apex: ISO 10303-42 lets a vertex loop
+    /// bound a face, and the apex is where the face pinches to a point.
+    /// Remus's own pointed cone ([`remus_operations::primitives::make_cone`],
+    /// which the STEP writer exports as is) has no vertex-loop bound: its
+    /// one wire runs the circle, then a straight seam generator to the apex
+    /// and back. This builds that wire from the file's circle, its apex
+    /// vertex and one new seam line from the circle's vertex, so the face
+    /// keeps its exact cone carrier and the apex vertex stays the file's.
+    ///
+    /// Accepted only when the face has exactly one vertex loop and exactly
+    /// one other bound, that bound is one closed circle edge lying on the
+    /// cone (centre on its axis, plane square to it, radius the cone's at
+    /// that height, a whole turn), and the loop vertex lies on the apex.
+    /// The tolerance bounds what the face is built from, not each reading:
+    /// every rim point lies within the linear tolerance of the cone (the
+    /// centre's offset, the tilt and the radius error summed), and so does
+    /// every point of the new seam (a chord between the apex vertex and the
+    /// rim's vertex, each within the tolerance of a generator's ends). The
+    /// cone's STEP reference radius must not be negative (ISO 10303-42
+    /// forbids it; elsewhere the reader reads it as zero). Every other
+    /// vertex-loop bound is refused, typed and naming the loop, and what the
+    /// closed face adds to its solid is checked before the solid is returned
+    /// ([`Self::check_apex_closures`]). A rim with a pcurve on the cone's
+    /// lower nappe is refused: cone pcurves are read in the kernel's chart,
+    /// which binds them half a turn away there (#2244).
+    fn close_cone_at_apex_vertex(
+        &mut self,
+        face_ref: u64,
+        surface_ref: u64,
+        surface: &FaceSurface,
+        vertex_loops: &[u64],
+        candidates: &mut [FaceBoundCandidate],
+        pending_by_wire: &mut HashMap<WireId, Vec<PendingPcurveUse>>,
+    ) -> Result<(), IoError> {
+        let loop_ref = vertex_loops[0];
+        let refuse = |detail: &str| IoError::UnsupportedEntity {
+            entity: format!(
+                "VERTEX_LOOP #{loop_ref} bounding ADVANCED_FACE #{face_ref}: a vertex-loop \
+                 bound is supported only as the sole bound of a closed shell's only face, \
+                 on a SPHERICAL_SURFACE (a whole sphere), or at the apex of a CONICAL_SURFACE \
+                 face whose one other bound is a whole circle on the cone; {detail}"
+            ),
+        };
+        if vertex_loops.len() != 1 {
+            return Err(refuse("this face has more than one vertex loop"));
+        }
+        let FaceSurface::Cone(cone) = surface else {
+            return Err(refuse("this face's carrier is not a cone"));
+        };
+        if self.conical_radius_is_negative(surface_ref)? {
+            return Err(refuse(&format!(
+                "its CONICAL_SURFACE #{surface_ref} has a negative reference radius"
+            )));
+        }
+        let [candidate] = candidates else {
+            return Err(refuse(
+                "this face does not have exactly one bound besides the vertex loop",
+            ));
+        };
+        let tolerance = Tolerance::new().linear;
+        let wire = self.topo.wire(candidate.wire)?;
+        let [circle_use] = wire.edges() else {
+            return Err(refuse("the other bound is not one closed circle edge"));
+        };
+        let circle_use = *circle_use;
+        let circle_edge = self.topo.edge(circle_use.edge())?;
+        let EdgeCurve::Circle(circle) = circle_edge.curve() else {
+            return Err(refuse("the other bound is not one closed circle edge"));
+        };
+        // A whole turn, to the linear tolerance along the rim.
+        let whole_turn = circle.radius() > tolerance
+            && circle_edge.trim().is_none_or(|(start, end)| {
+                ((end - start).abs() - std::f64::consts::TAU).abs() * circle.radius() <= tolerance
+            });
+        if !wire.is_closed() || circle_edge.start() != circle_edge.end() || !whole_turn {
+            return Err(refuse("the other bound is not one closed circle edge"));
+        }
+        let circle_vertex = circle_edge.start();
+        let circle = circle.clone();
+
+        let apex = cone.apex();
+        let axis = cone.axis();
+        let offset = circle.center() - apex;
+        let height = offset.dot(axis);
+        let off_axis = (offset - axis * height).length();
+        let tilt = circle.normal().cross(axis).length();
+        let cone_radius = height.abs() / cone.half_angle().tan();
+        // How far any rim point may lie from the cone: moved off the axis,
+        // tilted (along the axis by at most `r sin θ`, across it by
+        // `r (1 − cos θ) ≤ r sin θ`) and off the cone's radius at its height,
+        // each displacement moving it at most its own length off the cone,
+        // plus the rounding of these readings.
+        let rounding = 16.0 * f64::EPSILON * (offset.length() + circle.radius());
+        let rim_error = off_axis
+            + 2.0 * tilt * circle.radius()
+            + (circle.radius() - cone_radius).abs()
+            + rounding;
+        let on_cone =
+            rim_error.is_finite() && rim_error <= tolerance && circle.radius() > tolerance;
+        if !on_cone {
+            return Err(refuse(
+                "the circle is not a whole parallel of the cone (centre on its axis, \
+                 plane square to it, radius the cone's at that height)",
+            ));
+        }
+
+        let loop_attrs = self.get_entity(loop_ref)?.attrs.clone();
+        let loop_slots = split_attr_slots(&loop_attrs);
+        let vertex_ref =
+            required_reference_attribute("VERTEX_LOOP", loop_ref, &loop_slots, 1, "loop_vertex")?;
+        let vertex = self.get_entity(vertex_ref)?;
+        if vertex.kind != EntityKind::VertexPoint {
+            return Err(IoError::UnsupportedEntity {
+                entity: format!(
+                    "{} as VERTEX_LOOP #{loop_ref} loop_vertex (expected VERTEX_POINT)",
+                    diagnostic_entity_type(vertex)
+                ),
+            });
+        }
+        let apex_vertex = self.build_vertex_point(vertex_ref)?;
+        let off_apex = (self.topo.vertex(apex_vertex)?.point() - apex).length();
+        if !off_apex.is_finite() || off_apex > tolerance {
+            return Err(refuse(&format!(
+                "its vertex #{vertex_ref} lies {off_apex:e} mm from the cone's apex \
+                 (tolerance {tolerance:e} mm)"
+            )));
+        }
+        // The seam runs from the rim's vertex to the apex vertex. The
+        // generator through the cone point nearest the rim's vertex runs from
+        // the apex to that point, so the seam, a chord whose ends lie within
+        // `off_apex` and `off_rim + rim_error` of the generator's, lies
+        // within the larger of the two of the cone everywhere.
+        let rim_point = self.topo.vertex(circle_vertex)?.point() - circle.center();
+        let along = rim_point.dot(circle.normal());
+        let across = (rim_point - circle.normal() * along).length() - circle.radius();
+        let off_rim = along.hypot(across);
+        let seam_error = off_rim + rim_error;
+        if !seam_error.is_finite() || seam_error > tolerance {
+            return Err(refuse(&format!(
+                "the circle's vertex lies {off_rim:e} mm from the circle, so the seam to the apex \
+                 may lie {seam_error:e} mm from the cone (tolerance {tolerance:e} mm)"
+            )));
+        }
+
+        let pending =
+            pending_by_wire
+                .remove(&candidate.wire)
+                .ok_or_else(|| IoError::ParseError {
+                    reason: format!(
+                        "ADVANCED_FACE #{face_ref} bound #{} lost its positional PCURVE metadata",
+                        candidate.bound_ref
+                    ),
+                })?;
+        let [circle_pending] = pending.as_slice() else {
+            return Err(IoError::ParseError {
+                reason: format!(
+                    "ADVANCED_FACE #{face_ref} bound #{} must have exactly one positional PCURVE entry",
+                    candidate.bound_ref
+                ),
+            });
+        };
+        let circle_pending = *circle_pending;
+        if height < 0.0 && circle_pending.pcurve_ref.is_some() {
+            return Err(refuse(
+                "the circle lies on the cone's lower nappe and carries a pcurve, which the \
+                 reader cannot yet place there",
+            ));
+        }
+
+        // One seam edge and one wire.
+        self.reserve_entities(2)?;
+        let seam = self
+            .topo
+            .add_edge(Edge::new(circle_vertex, apex_vertex, EdgeCurve::Line));
+        let wire = Wire::new(
+            vec![
+                circle_use,
+                OrientedEdge::new(seam, true),
+                OrientedEdge::new(seam, false),
+            ],
+            true,
+        )
+        .map_err(|error| IoError::ParseError {
+            reason: format!("ADVANCED_FACE #{face_ref} pointed cone wire: {error}"),
+        })?;
+        let wire = self.topo.add_wire(wire);
+        let synthesized = PendingPcurveUse {
+            edge_curve_ref: None,
+            pcurve_ref: None,
+        };
+        pending_by_wire.insert(wire, vec![circle_pending, synthesized, synthesized]);
+        candidate.wire = wire;
+        self.apex_closures.push(ApexClosure {
+            loop_ref,
+            face_ref,
+            rim: circle_use.edge(),
+            seam,
+            apex: apex_vertex,
+        });
+        Ok(())
     }
 
     /// Repairs the legacy single-edge form of a same-wound planar hole.
@@ -4558,6 +5284,88 @@ impl<'a> StepBuilder<'a> {
                 ),
             }),
         }
+    }
+
+    /// Checks an explicit `FACE_OUTER_BOUND` of a holed planar face against
+    /// the certified nesting of its bounds, and takes the outer bound from it
+    /// when the tag is certainly wrong.
+    ///
+    /// On a valid planar face every other bound lies inside the outer one.
+    /// Some exporters tag a hole `FACE_OUTER_BOUND` and the true perimeter
+    /// `FACE_BOUND` (#2027: NIST STC 06 does so on 23 faces); trusting the
+    /// tag builds a face whose holes lie outside its outer wire. Every bound
+    /// is read as a loop by the certified nesting reader
+    /// ([`wire_loop_nesting_report`]: exact parity probes, every piece of
+    /// every edge enclosed with its chord deviation and evaluation error, the
+    /// loops certified pairwise disjoint). Only when it certifies that
+    /// exactly one bound contains every other, and that bound is not the
+    /// tagged one, is the tag wrong: that bound is taken as outer, the tagged
+    /// one becomes a hole, and the change is disclosed as
+    /// [`StepImportDiagnostic::OuterBoundRetagged`]. Any other answer (the
+    /// tag confirmed, loops side by side, touching or crossing, or a nesting
+    /// the reader cannot certify) leaves the tag standing, as before. So do
+    /// bounds whose extraction would cost too much, bounds not certified in
+    /// the face's plane, and a new outer bound not certified simple (see
+    /// [`outer_bound`]).
+    fn check_explicit_planar_outer(
+        &mut self,
+        face_ref: u64,
+        surface: &FaceSurface,
+        outer: WireId,
+        inner_wires: Vec<WireId>,
+        candidates: &[FaceBoundCandidate],
+        pending_by_wire: &HashMap<WireId, Vec<PendingPcurveUse>>,
+    ) -> (WireId, Vec<WireId>) {
+        let FaceSurface::Plane { normal, d } = surface else {
+            return (outer, inner_wires);
+        };
+        if inner_wires.is_empty() {
+            return (outer, inner_wires);
+        }
+        let wires: Vec<WireId> = candidates.iter().map(|candidate| candidate.wire).collect();
+        let Some(tagged) = wires.iter().position(|&wire| wire == outer) else {
+            return (outer, inner_wires);
+        };
+        // What the nesting reader does not certify: its extraction cost,
+        // and that the bounds lie in the plane it projects them onto.
+        if !outer_bound::bounds_in_budget(self.topo, &wires)
+            || !outer_bound::bounds_in_plane(self.topo, &wires, *normal, *d)
+        {
+            return (outer, inner_wires);
+        }
+        let report = wire_loop_nesting_report(self.topo, &wires, *normal);
+        let (InnerLoopNesting::Nested(_), Some(parents)) = (&report.nesting, &report.parents)
+        else {
+            return (outer, inner_wires);
+        };
+        // One root contains every other loop, through its parent chain.
+        let mut roots = (0..parents.len()).filter(|&index| parents[index].is_none());
+        let (Some(root), None) = (roots.next(), roots.next()) else {
+            return (outer, inner_wires);
+        };
+        // Nor that a loop is apart from itself: the new outer bound must be
+        // a simple closed curve.
+        if root == tagged || !outer_bound::loop_is_simple(self.topo, wires[root], *normal) {
+            return (outer, inner_wires);
+        }
+
+        let retagged = candidates[root];
+        let edge_curve_entity = pending_by_wire
+            .get(&retagged.wire)
+            .and_then(|uses| uses.iter().find_map(|use_| use_.edge_curve_ref))
+            .unwrap_or(0);
+        self.diagnostics
+            .push(StepImportDiagnostic::OuterBoundRetagged {
+                face_entity: face_ref,
+                tagged_outer_bound_entity: candidates[tagged].bound_ref,
+                outer_bound_entity: retagged.bound_ref,
+                edge_curve_entity,
+            });
+        let inner = wires
+            .into_iter()
+            .filter(|&wire| wire != retagged.wire)
+            .collect();
+        (retagged.wire, inner)
     }
 
     fn resolve_generic_planar_bounds(
@@ -5677,27 +6485,8 @@ impl<'a> StepBuilder<'a> {
                 // plane. They are complements and coincide only at 45 degrees,
                 // so this conversion is what makes a foreign cone import at
                 // the angle its author actually meant.
-                let (base_radius, semi_angle_slot) = if slots.get(3).is_some() {
-                    (
-                        self.units.length_mm(
-                            required_real_attribute(
-                                "CONICAL_SURFACE",
-                                surface_ref,
-                                &slots,
-                                2,
-                                "radius",
-                            )?,
-                            "CONICAL_SURFACE",
-                            surface_ref,
-                            "radius",
-                        )?,
-                        3,
-                    )
-                } else {
-                    // Preserve the historical tolerance for a truncated
-                    // statement that carries only the semi-angle.
-                    (0.0, 2)
-                };
+                let (base_radius, semi_angle_slot) =
+                    self.conical_radius_slots(surface_ref, &slots)?;
                 let semi_angle = required_real_attribute(
                     "CONICAL_SURFACE",
                     surface_ref,
@@ -5901,7 +6690,7 @@ impl<'a> StepBuilder<'a> {
                 self.build_swept_profile(basis, depth + 1)
             }
             "LINE" => Ok(SweptProfile::Line(self.build_line(curve_ref, &attrs)?)),
-            _ => match self.build_curve_geometry_at(curve_ref, depth)? {
+            _ => match self.build_curve_geometry_at(curve_ref, depth, true)? {
                 EdgeCurve::Circle(circle) => Ok(SweptProfile::Circle(circle)),
                 EdgeCurve::Ellipse(ellipse) => Ok(SweptProfile::Ellipse(ellipse)),
                 EdgeCurve::NurbsCurve(nurbs) => Ok(SweptProfile::Nurbs(nurbs)),
@@ -6699,6 +7488,40 @@ impl<'a> StepBuilder<'a> {
                     ),
                 }),
         }
+    }
+
+    /// A `CONICAL_SURFACE`'s reference radius in millimetres and the slot
+    /// its semi-angle is read from. A truncated statement that carries only
+    /// the semi-angle keeps its historical reading: radius zero, semi-angle
+    /// in slot 2.
+    fn conical_radius_slots(
+        &self,
+        surface_ref: u64,
+        slots: &[AttrSlot<'_>],
+    ) -> Result<(f64, usize), IoError> {
+        if slots.get(3).is_none() {
+            return Ok((0.0, 2));
+        }
+        let radius = required_real_attribute("CONICAL_SURFACE", surface_ref, slots, 2, "radius")?;
+        Ok((
+            self.units
+                .length_mm(radius, "CONICAL_SURFACE", surface_ref, "radius")?,
+            3,
+        ))
+    }
+
+    /// Whether a `CONICAL_SURFACE` states a negative reference radius, read
+    /// in the file's own units so that no unit conversion can round it to
+    /// zero.
+    fn conical_radius_is_negative(&self, surface_ref: u64) -> Result<bool, IoError> {
+        let slots = split_attr_slots(&self.get_entity(surface_ref)?.attrs);
+        if slots.get(3).is_none() {
+            return Ok(false);
+        }
+        let radius = required_real_attribute("CONICAL_SURFACE", surface_ref, &slots, 2, "radius")?;
+        // The sign bit, so a negative radius that parses to `-0.0` (a
+        // literal below the smallest subnormal) is still negative.
+        Ok(radius.is_nan() || radius.is_sign_negative())
     }
 
     fn pcurve_transform(
@@ -8175,7 +8998,10 @@ impl<'a> StepBuilder<'a> {
                     });
                 }
                 let parsed = parse_trimmed_curve(curve_ref, &entity.attrs)?;
-                let basis_curve = self.build_curve_geometry_at(basis, depth + 1)?;
+                let keep_line_spline =
+                    parsed.trim_1.parameter.is_some() || parsed.trim_2.parameter.is_some();
+                let basis_curve =
+                    self.build_curve_geometry_at(basis, depth + 1, keep_line_spline)?;
                 if matches!(basis_curve, EdgeCurve::Line)
                     && (parsed.trim_1.parameter.is_some() || parsed.trim_2.parameter.is_some())
                 {
@@ -8325,13 +9151,19 @@ impl<'a> StepBuilder<'a> {
     /// (`SURFACE_CURVE`, `SEAM_CURVE`, `INTERSECTION_CURVE`) which wrap a
     /// 3-D curve alongside its parametric (pcurve) representations.
     fn build_curve_geometry(&self, curve_ref: u64) -> Result<EdgeCurve, IoError> {
-        self.build_curve_geometry_at(curve_ref, 0)
+        self.build_curve_geometry_at(curve_ref, 0, false)
     }
 
     /// Build curve geometry, tracking how many wrapper entities have been
     /// unwrapped so a cyclic reference chain terminates with a typed error
-    /// instead of overflowing the stack.
-    fn build_curve_geometry_at(&self, curve_ref: u64, depth: u32) -> Result<EdgeCurve, IoError> {
+    /// instead of overflowing the stack. Swept profiles and trimmed bases
+    /// retain the line spline's control points and knot parameterization.
+    fn build_curve_geometry_at(
+        &self,
+        curve_ref: u64,
+        depth: u32,
+        keep_line_spline: bool,
+    ) -> Result<EdgeCurve, IoError> {
         if depth > MAX_CURVE_INDIRECTION {
             return Err(IoError::ParseError {
                 reason: format!(
@@ -8359,7 +9191,7 @@ impl<'a> StepBuilder<'a> {
                     1,
                     "3-D curve",
                 )?;
-                self.build_curve_geometry_at(basis, depth + 1)
+                self.build_curve_geometry_at(basis, depth + 1, keep_line_spline)
             }
             "TRIMMED_CURVE" => self.build_trimmed_curve(curve_ref, &attrs, depth),
             "POLYLINE" => self.build_polyline(curve_ref, &attrs),
@@ -8505,7 +9337,9 @@ impl<'a> StepBuilder<'a> {
                 })?;
                 Ok(EdgeCurve::Parabola(par))
             }
-            "B_SPLINE_CURVE_WITH_KNOTS" => self.build_bspline_curve(curve_ref, &attrs, false),
+            "B_SPLINE_CURVE_WITH_KNOTS" => {
+                self.build_bspline_curve(curve_ref, &attrs, false, keep_line_spline)
+            }
             _ if entity_type == EntityKind::Complex
                 || attrs.contains("B_SPLINE_CURVE_WITH_KNOTS") =>
             {
@@ -8518,7 +9352,7 @@ impl<'a> StepBuilder<'a> {
                     .ok_or_else(|| IoError::UnsupportedEntity {
                         entity: format!("composite curve #{curve_ref}"),
                     })?;
-                self.build_bspline_curve(curve_ref, &bspline_attrs, is_rational)
+                self.build_bspline_curve(curve_ref, &bspline_attrs, is_rational, keep_line_spline)
             }
             _ => Err(IoError::UnsupportedEntity {
                 entity: format!("{} (curve #{curve_ref})", diagnostic_entity_type(entity)),
@@ -8554,9 +9388,11 @@ impl<'a> StepBuilder<'a> {
         let slots = split_attr_slots(attrs);
         let basis_ref =
             required_reference_attribute("TRIMMED_CURVE", curve_ref, &slots, 1, "basis curve")?;
-        let basis = self.build_curve_geometry_at(basis_ref, depth + 1)?;
-        let reverse = trimmed_curve_sense_is_reversed(curve_ref, attrs)?;
         let parsed = parse_trimmed_curve(curve_ref, attrs)?;
+        let keep_line_spline =
+            parsed.trim_1.parameter.is_some() || parsed.trim_2.parameter.is_some();
+        let basis = self.build_curve_geometry_at(basis_ref, depth + 1, keep_line_spline)?;
+        let reverse = trimmed_curve_sense_is_reversed(curve_ref, attrs)?;
         let params = match parsed.master {
             TrimMaster::Cartesian => None,
             TrimMaster::Parameter | TrimMaster::Unspecified => {
@@ -8734,6 +9570,7 @@ impl<'a> StepBuilder<'a> {
         curve_ref: u64,
         attrs: &str,
         is_rational: bool,
+        keep_line_spline: bool,
     ) -> Result<EdgeCurve, IoError> {
         let parsed = parse_bspline_curve_attrs(attrs).ok_or_else(|| IoError::ParseError {
             reason: format!("B_SPLINE_CURVE #{curve_ref} could not parse attributes"),
@@ -8771,7 +9608,9 @@ impl<'a> StepBuilder<'a> {
             })?;
         // A degree-1 two-point B-spline is the segment between its control
         // points, so read it as [`EdgeCurve::Line`], whose geometry the
-        // edge's vertices already determine. Routing it through the NURBS
+        // edge's vertices already determine. Sweeps and trims need the
+        // original knot parameterization, so they keep the spline.
+        // Routing a plain edge through the NURBS
         // domain-recovery adapter instead would project the shared vertices
         // onto the carrier and refuse spacings the identical `LINE`
         // spelling accepts; HOOPS Exchange writes exactly this degenerate
@@ -8782,7 +9621,8 @@ impl<'a> StepBuilder<'a> {
         // intentional, matching the polynomial proof in
         // `uniquely_witnessed_nurbs_domain`: approximate equality cannot
         // certify that rational weights cancel exactly.
-        if nurbs.degree() == 1
+        if !keep_line_spline
+            && nurbs.degree() == 1
             && nurbs.control_points().len() == 2
             && nurbs
                 .weights()
@@ -8867,6 +9707,287 @@ impl<'a> StepBuilder<'a> {
         Ok(FaceSurface::Nurbs(nurbs))
     }
 
+    /// Build one solid; if it is refused as malformed, roll the attempt back
+    /// and build it once more with every vertex placed on the corner where
+    /// its edges' carriers meet (see [`Self::carrier_corner`]).
+    ///
+    /// A solid that builds pays nothing. A refused one pays one rebuild, and
+    /// when that rebuild moves no vertex the original refusal is returned
+    /// unchanged. Budgets are not refunded: both attempts draw on the one
+    /// import budget, so a hostile file gets no extra work from the retry.
+    fn build_solid_placing_vertices(&mut self, brep_id: u64) -> Result<SolidId, IoError> {
+        let snapshot = remus_topology::transaction::RollbackSnapshot::capture(self.topo);
+        let diagnostics = self.diagnostics.len();
+        let face_origins = self.face_origin_log.len();
+        let error = match self.build_solid(brep_id) {
+            Err(error @ IoError::ParseError { .. }) => error,
+            built => {
+                snapshot.commit(self.topo);
+                return built;
+            }
+        };
+        snapshot.restore(self.topo);
+        self.diagnostics.truncate(diagnostics);
+        self.rewind_face_origins(face_origins);
+        self.vertex_cache.clear();
+        self.edge_cache.clear();
+        let placed = self.vertices_placed;
+        self.vertex_incidence = Some(self.solid_vertex_incidence(brep_id)?);
+        self.placing_vertices_on_carriers = true;
+        let rebuilt = self.build_solid(brep_id);
+        self.placing_vertices_on_carriers = false;
+        self.vertex_incidence = None;
+        self.corner_carriers.clear();
+        if rebuilt.is_err() && self.vertices_placed == placed {
+            return Err(error);
+        }
+        rebuilt
+    }
+
+    /// Undo `face_origins` changes logged after `mark`, newest first.
+    fn rewind_face_origins(&mut self, mark: usize) {
+        let Some(origins) = self.face_origins.as_mut() else {
+            self.face_origin_log.truncate(mark);
+            return;
+        };
+        while self.face_origin_log.len() > mark {
+            match self.face_origin_log.pop() {
+                Some(FaceOriginChange::Pushed(face_ref)) => {
+                    if let Some(faces) = origins.get_mut(&face_ref) {
+                        faces.pop();
+                        if faces.is_empty() {
+                            origins.remove(&face_ref);
+                        }
+                    }
+                }
+                Some(FaceOriginChange::Replaced(face_ref, previous)) => {
+                    if let Some(previous) = previous {
+                        origins.insert(face_ref, previous);
+                    } else {
+                        origins.remove(&face_ref);
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// The point a `VERTEX_POINT` takes when it misses the carriers of the
+    /// edges that end at it.
+    ///
+    /// Some exporters write a vertex a few micrometres off the corner where
+    /// its edges' curves meet (#2027: 2.5e-3 mm off three curves that meet
+    /// exactly, in a context declaring 5e-3 mm). An edge can absorb no more
+    /// than the local recovery cap, so such a file is refused edge by edge.
+    /// Here the vertex is placed on the corner instead: averaged projections
+    /// onto every incident carrier (`LINE` geometry included, though a line
+    /// edge itself keeps only its ends) find the point nearest all of them,
+    /// and it is taken only when every carrier passes within the recovery
+    /// cap of it and it lies within the context's declared uncertainty of
+    /// the stored point. Each move is disclosed. Otherwise the stored point
+    /// is kept and the edge refuses as before; stored tolerances never grow.
+    fn carrier_corner(&mut self, vp_ref: u64, stored: Point3) -> Point3 {
+        let incident = match self
+            .vertex_incidence
+            .as_ref()
+            .and_then(|incidence| incidence.get(&vp_ref))
+        {
+            // A real corner joins a handful of curves; a vertex claimed by
+            // more is not placed, so placement work stays linear in the
+            // solid's vertices.
+            Some(incident) if incident.len() <= MAX_CORNER_CARRIERS => incident.clone(),
+            _ => return stored,
+        };
+        let mut carriers = Vec::with_capacity(incident.len());
+        for &(ec_ref, curve_ref) in &incident {
+            let Some(carrier) = self.corner_carrier(curve_ref) else {
+                return stored;
+            };
+            carriers.push((ec_ref, carrier));
+        }
+        let recovery_cap = MAX_UNTRIMMED_NURBS_RECOVERY_TOLERANCE_MM
+            .min(self.model_tolerance_cap)
+            .max(Tolerance::new().linear);
+        let farthest = |point: Point3| -> Option<(f64, u64)> {
+            let mut worst = (0.0, incident.first()?.0);
+            for (ec_ref, carrier) in &carriers {
+                let distance = (carrier.foot(point)? - point).length();
+                if !distance.is_finite() {
+                    return None;
+                }
+                if distance > worst.0 {
+                    worst = (distance, *ec_ref);
+                }
+            }
+            Some(worst)
+        };
+        let Some((stored_residual, worst_edge)) = farthest(stored) else {
+            return stored;
+        };
+        if stored_residual <= recovery_cap {
+            return stored;
+        }
+        let mut corner = stored;
+        for _ in 0..MAX_CORNER_STEPS {
+            let mut offset = Vec3::new(0.0, 0.0, 0.0);
+            for (_, carrier) in &carriers {
+                let Some(foot) = carrier.foot(corner) else {
+                    return stored;
+                };
+                offset += foot - corner;
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let step = offset * (1.0 / carriers.len() as f64);
+            corner = corner + step;
+            if step.length() <= recovery_cap * 1e-6 {
+                break;
+            }
+        }
+        let Some((corner_residual, _)) = farthest(corner) else {
+            return stored;
+        };
+        let moved = (corner - stored).length();
+        if !(corner_residual <= recovery_cap && moved <= self.model_tolerance_cap) {
+            return stored;
+        }
+        self.vertices_placed += 1;
+        self.diagnostics
+            .push(StepImportDiagnostic::VertexMovedToCarrierCorner {
+                vertex_point_entity: vp_ref,
+                edge_curve_entity: worst_edge,
+                moved_mm: moved,
+                stored_residual_mm: stored_residual,
+                carrier_residual_mm: corner_residual,
+                declared_uncertainty_mm: self.model_tolerance_cap,
+            });
+        corner
+    }
+
+    /// The `EDGE_CURVE`s of solid root `brep_id` and their curves, by the
+    /// `VERTEX_POINT`s they end at: one `(edge, curve)` per distinct curve,
+    /// the lowest-numbered edge naming it.
+    ///
+    /// Only edges the root reaches vote on a corner: an unreferenced or
+    /// other root's `EDGE_CURVE` naming the same vertex is not this solid's,
+    /// and must neither block nor steer a placement. Every entity the root
+    /// reaches is walked once, whatever its type (the builder reads a face
+    /// or bound by position, so `FACE_SURFACE` faces count as
+    /// `ADVANCED_FACE`s do), except geometry, which leads to no edge;
+    /// references are read outside string literals only, so a name such as
+    /// `'#9003'` refers to nothing. The walk and the sort are linear and
+    /// `n log n` in what the root reaches.
+    fn solid_vertex_incidence(&self, brep_id: u64) -> Result<VertexIncidence, IoError> {
+        let mut seen = HashSet::from([brep_id]);
+        let mut stack = vec![brep_id];
+        let mut uses = Vec::new();
+        while let Some(id) = stack.pop() {
+            let attrs = &self.get_entity(id)?.attrs;
+            for child in parse_refs_outside_strings(attrs) {
+                if !seen.insert(child) {
+                    continue;
+                }
+                // A dangling reference is the build's to report.
+                let Ok(entity) = self.get_entity(child) else {
+                    continue;
+                };
+                match entity.kind {
+                    EntityKind::EdgeCurve => {
+                        let slots = split_attr_slots(&entity.attrs);
+                        if let (
+                            Some(AttrSlot::Ref(start)),
+                            Some(AttrSlot::Ref(end)),
+                            Some(AttrSlot::Ref(curve)),
+                        ) = (slots.get(1), slots.get(2), slots.get(3))
+                        {
+                            uses.push((*start, *curve, child));
+                            if end != start {
+                                uses.push((*end, *curve, child));
+                            }
+                        }
+                    }
+                    // Geometry and vertices reference no edge.
+                    EntityKind::CartesianPoint
+                    | EntityKind::Direction
+                    | EntityKind::Vector
+                    | EntityKind::Axis1Placement
+                    | EntityKind::Axis2Placement2d
+                    | EntityKind::Axis2Placement3d
+                    | EntityKind::VertexPoint
+                    | EntityKind::Line
+                    | EntityKind::Circle
+                    | EntityKind::Ellipse
+                    | EntityKind::Hyperbola
+                    | EntityKind::Parabola
+                    | EntityKind::Polyline
+                    | EntityKind::TrimmedCurve
+                    | EntityKind::BSplineCurve
+                    | EntityKind::BSplineCurveWithKnots
+                    | EntityKind::RationalBSplineCurve
+                    | EntityKind::Pcurve
+                    | EntityKind::SurfaceCurve
+                    | EntityKind::SeamCurve
+                    | EntityKind::IntersectionCurve
+                    | EntityKind::Plane
+                    | EntityKind::CylindricalSurface
+                    | EntityKind::ConicalSurface
+                    | EntityKind::SphericalSurface
+                    | EntityKind::ToroidalSurface
+                    | EntityKind::DegenerateToroidalSurface
+                    | EntityKind::BSplineSurface
+                    | EntityKind::BSplineSurfaceWithKnots
+                    | EntityKind::RationalBSplineSurface
+                    | EntityKind::BoundedSurface
+                    | EntityKind::SurfaceOfLinearExtrusion
+                    | EntityKind::SurfaceOfRevolution => {}
+                    _ => stack.push(child),
+                }
+            }
+        }
+        uses.sort_unstable();
+        uses.dedup_by_key(|&mut (vertex, curve, _)| (vertex, curve));
+        let mut incidence = VertexIncidence::new();
+        for (vertex, curve, edge) in uses {
+            incidence.entry(vertex).or_default().push((edge, curve));
+        }
+        Ok(incidence)
+    }
+
+    /// The carrier of curve entity `curve_ref` for the corner placement:
+    /// a `LINE`'s own geometry (through any `SURFACE_CURVE`-style wrapper),
+    /// otherwise the edge geometry the importer builds. Built once per
+    /// solid; `None` for a curve it cannot read or project onto.
+    fn corner_carrier(&mut self, curve_ref: u64) -> Option<CornerCarrier> {
+        if let Some(carrier) = self.corner_carriers.get(&curve_ref) {
+            return carrier.clone();
+        }
+        let mut basis = curve_ref;
+        for _ in 0..=MAX_CURVE_INDIRECTION {
+            let entity = self.get_entity(basis).ok()?;
+            match entity.kind.as_str() {
+                "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" => {
+                    let slots = split_attr_slots(&entity.attrs);
+                    let Some(AttrSlot::Ref(next)) = slots.get(1) else {
+                        break;
+                    };
+                    basis = *next;
+                }
+                _ => break,
+            }
+        }
+        let carrier = match self.get_entity(basis).ok().map(|entity| entity.kind) {
+            Some(EntityKind::Line) => {
+                let attrs = self.get_entity(basis).ok()?.attrs.clone();
+                self.build_line(basis, &attrs).ok().map(CornerCarrier::Line)
+            }
+            _ => match self.build_curve_geometry(curve_ref).ok() {
+                Some(EdgeCurve::Line) | None => None,
+                Some(curve) => Some(CornerCarrier::Curve(curve)),
+            },
+        };
+        self.corner_carriers.insert(curve_ref, carrier.clone());
+        carrier
+    }
+
     fn build_vertex_point(
         &mut self,
         vp_ref: u64,
@@ -8880,7 +10001,10 @@ impl<'a> StepBuilder<'a> {
         let cp_ref =
             required_reference_attribute("VERTEX_POINT", vp_ref, &slots, 1, "vertex_geometry")?;
 
-        let point = self.build_cartesian_point(cp_ref)?;
+        let mut point = self.build_cartesian_point(cp_ref)?;
+        if self.placing_vertices_on_carriers {
+            point = self.carrier_corner(vp_ref, point);
+        }
         self.reserve_entities(1)?;
         let vid = self
             .topo
@@ -11705,6 +12829,100 @@ fn is_sheet_model(entity: &StepEntity) -> bool {
     entity.kind.as_str() == "SHELL_BASED_SURFACE_MODEL"
 }
 
+/// ISO 10303-42 tessellated body items: whole tessellated solids and shells,
+/// and triangulated surface sets.
+const TESSELLATED_BODY_TYPES: [&str; 4] = [
+    "TESSELLATED_SOLID",
+    "TESSELLATED_SHELL",
+    "TRIANGULATED_SURFACE_SET",
+    "COMPLEX_TRIANGULATED_SURFACE_SET",
+];
+
+/// Whether `entity` is an instance of one of `names` (upper case): its
+/// type for a simple instance, one of its components for a complex one (an
+/// AP242 `REPOSITIONED_TESSELLATED_ITEM` shell is written as a complex
+/// instance). Type names are read without regard to case, in a complex
+/// instance as in a simple one.
+fn is_instance_of_any(entity: &StepEntity<'_>, names: &[&str]) -> bool {
+    match entity.kind {
+        EntityKind::Unknown => names
+            .iter()
+            .any(|name| entity.type_str().eq_ignore_ascii_case(name)),
+        EntityKind::Complex => {
+            let attrs = entity.attrs_str();
+            let upper;
+            let attrs = if attrs.bytes().any(|byte| byte.is_ascii_lowercase()) {
+                upper = attrs.to_ascii_uppercase();
+                upper.as_str()
+            } else {
+                attrs
+            };
+            names
+                .iter()
+                .any(|name| find_exact_composite_component(attrs, name).is_some())
+        }
+        _ => false,
+    }
+}
+
+/// The diagnostic for a file whose only bodies are tessellated, read when
+/// the file has no exact body root the import reads: the lowest-numbered
+/// tessellated body entity and how many there are, or `None` when the file
+/// has none.
+///
+/// A tessellated item that annotation geometry holds is not a body and is
+/// not counted: a PMI fill is a triangulated surface set in a
+/// `TESSELLATED_GEOMETRIC_SET` that a `TESSELLATED_ANNOTATION_OCCURRENCE`
+/// presents. Only sets reached from an annotation occurrence (directly or
+/// through sets they hold) count as annotation; any other set, such as the
+/// one CAx-IF's tessellated assemblies place their solids in, holds bodies.
+/// References are read outside string literals, so a name such as
+/// `'view #13'` holds nothing.
+fn tessellated_bodies_only(
+    entities: &HashMap<u64, StepEntity<'_>>,
+) -> Option<StepImportDiagnostic> {
+    const SET: [&str; 1] = ["TESSELLATED_GEOMETRIC_SET"];
+    let candidates: HashSet<u64> = entities
+        .iter()
+        .filter(|(_, entity)| is_instance_of_any(entity, &TESSELLATED_BODY_TYPES))
+        .map(|(&id, _)| id)
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut pending: Vec<u64> = entities
+        .values()
+        .filter(|entity| is_instance_of_any(entity, &["TESSELLATED_ANNOTATION_OCCURRENCE"]))
+        .flat_map(|entity| parse_refs_outside_strings(entity.attrs_str()))
+        .collect();
+    // Every entity is read at most once, however many sets or occurrences
+    // refer to it.
+    let mut visited = HashSet::new();
+    let mut annotation = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        if candidates.contains(&id) {
+            annotation.insert(id);
+            continue;
+        }
+        if let Some(entity) = entities.get(&id)
+            && is_instance_of_any(entity, &SET)
+        {
+            pending.extend(parse_refs_outside_strings(entity.attrs_str()));
+        }
+    }
+    let bodies = candidates.iter().filter(|id| !annotation.contains(id));
+    let tessellated_body_count = bodies.clone().count();
+    bodies.min().map(
+        |&tessellated_entity| StepImportDiagnostic::TessellatedBodiesOnly {
+            tessellated_entity,
+            tessellated_body_count,
+        },
+    )
+}
+
 /// Re-express a curve read from a `same_sense = .F.` `EDGE_CURVE` in
 /// remus's own orientation convention.
 ///
@@ -12343,6 +13561,39 @@ fn context_model_tolerance(
     Ok(declared
         .unwrap_or(Tolerance::new().linear)
         .max(Tolerance::new().linear))
+}
+
+/// Every `#NNN` reference in an attribute string outside its string
+/// literals (`'...'`, with `''` for a quote), in order: a name such as
+/// `'#12'` refers to nothing.
+fn parse_refs_outside_strings(attrs: &str) -> Vec<u64> {
+    let mut refs = Vec::new();
+    let bytes = attrs.as_bytes();
+    let mut in_string = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            // A doubled quote inside a string closes and reopens it.
+            b'\'' => {
+                in_string = !in_string;
+                i += 1;
+            }
+            b'#' if !in_string => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i > start
+                    && let Ok(num) = attrs[start..i].parse::<u64>()
+                {
+                    refs.push(num);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    refs
 }
 
 /// Extract all `#NNN` references from an attribute string.
@@ -20306,6 +21557,155 @@ REPRESENTATION_CONTEXT('Context3D','3D Context with UNIT and UNCERTAINTY') );\n"
     }
 
     #[test]
+    fn line_spline_profile_can_be_revolved_about_a_parallel_axis() {
+        let body = format!(
+            "#1=CARTESIAN_POINT('',(5.,0.,2.));
+\
+             #2=CARTESIAN_POINT('',(5.,0.,6.));
+\
+             #4=B_SPLINE_CURVE_WITH_KNOTS('',1,(#1,#2),.UNSPECIFIED.,.F.,.F.,(2,2),(2.,6.),.UNSPECIFIED.);
+\
+             {Z_AXIS1}#20=SURFACE_OF_REVOLUTION('',#4,#12);"
+        );
+        let FaceSurface::Nurbs(surface) = surface_geometry(&body, 20).unwrap() else {
+            panic!("the swept spline must retain its knot-space chart");
+        };
+        for (v, z) in [(2.0, 2.0), (4.0, 4.0), (6.0, 6.0)] {
+            let point = surface.evaluate(0.25, v);
+            assert!(
+                (point - Point3::new(0.0, 5.0, z)).length() < 1e-12,
+                "{point:?}"
+            );
+        }
+    }
+
+    // A rectangle of width 2 and height 1 on the z=6 plane. Its bottom
+    // edge is the inner half of the spline with parameter domain [2, 6].
+    const SPLINE_LINE_SHEET: &str = r"
+        #1=CARTESIAN_POINT('',(0.,0.,6.));
+        #2=CARTESIAN_POINT('',(4.,0.,6.));
+        #4=B_SPLINE_CURVE_WITH_KNOTS('',1,(#1,#2),.UNSPECIFIED.,.F.,.F.,(2,2),(2.,6.),.UNSPECIFIED.);
+        #5=TRIMMED_CURVE('',#4,(PARAMETER_VALUE(3.)),(PARAMETER_VALUE(5.)),.T.,.PARAMETER.);
+        #10=DIRECTION('',(0.,1.,0.));
+        #11=VECTOR('',#10,1.);
+        #12=DIRECTION('',(1.,0.,0.));
+        #13=VECTOR('',#12,1.);
+        #21=CARTESIAN_POINT('',(1.,0.,6.));
+        #22=CARTESIAN_POINT('',(3.,0.,6.));
+        #23=CARTESIAN_POINT('',(3.,1.,6.));
+        #24=CARTESIAN_POINT('',(1.,1.,6.));
+        #31=VERTEX_POINT('',#21);
+        #32=VERTEX_POINT('',#22);
+        #33=VERTEX_POINT('',#23);
+        #34=VERTEX_POINT('',#24);
+        #42=LINE('',#22,#11);
+        #43=LINE('',#23,#13);
+        #44=LINE('',#21,#11);
+        #51=EDGE_CURVE('',#31,#32,#4,.T.);
+        #52=EDGE_CURVE('',#32,#33,#42,.T.);
+        #53=EDGE_CURVE('',#33,#34,#43,.F.);
+        #54=EDGE_CURVE('',#34,#31,#44,.F.);
+        #61=ORIENTED_EDGE('',*,*,#51,.T.);
+        #62=ORIENTED_EDGE('',*,*,#52,.T.);
+        #63=ORIENTED_EDGE('',*,*,#53,.T.);
+        #64=ORIENTED_EDGE('',*,*,#54,.T.);
+        #70=EDGE_LOOP('',(#61,#62,#63,#64));
+        #71=FACE_OUTER_BOUND('',#70,.T.);
+        #72=ADVANCED_FACE('',(#71),#20,.T.);
+        #73=OPEN_SHELL('',(#72));
+        #74=SHELL_BASED_SURFACE_MODEL('',(#73));
+        #75=SHAPE_REPRESENTATION('',(#74),#9005);
+    ";
+
+    #[test]
+    fn imports_a_sheet_with_an_extruded_line_spline_profile() {
+        let body = format!(
+            "{SPLINE_LINE_SHEET}
+#20=SURFACE_OF_LINEAR_EXTRUSION('',#5,#11);"
+        );
+        let mut topo = Topology::new();
+        let imported = read_step_bodies(&step_file(&body), &mut topo).unwrap();
+        let shell = topo.shell(imported.sheets()[0]).unwrap();
+        let face = topo.face(shell.faces()[0]).unwrap();
+        let FaceSurface::Nurbs(surface) = face.surface() else {
+            panic!("the swept spline must retain its knot-space chart");
+        };
+        let point = surface.evaluate(3.0, 0.5);
+        assert!(
+            (point - Point3::new(1.0, 0.5, 6.0)).length() < 1e-12,
+            "{point:?}"
+        );
+        let wire = topo.wire(face.outer_wire()).unwrap();
+        assert!(
+            wire.edges()
+                .iter()
+                .all(|oe| matches!(topo.edge(oe.edge()).unwrap().curve(), EdgeCurve::Line))
+        );
+    }
+
+    #[test]
+    fn imports_a_parameter_trimmed_line_spline_with_its_knot_space_authority() {
+        let body = format!(
+            "{}
+#20=PLANE('',#81);
+#80=DIRECTION('',(0.,0.,1.));
+\
+             #81=AXIS2_PLACEMENT_3D('',#1,#80,#12);",
+            SPLINE_LINE_SHEET.replace("#31,#32,#4,.T.", "#31,#32,#5,.T.")
+        );
+        let mut topo = Topology::new();
+        let imported = read_step_bodies(&step_file(&body), &mut topo).unwrap();
+        let shell = topo.shell(imported.sheets()[0]).unwrap();
+        let wire = topo
+            .wire(topo.face(shell.faces()[0]).unwrap().outer_wire())
+            .unwrap();
+        let edge = wire
+            .edges()
+            .iter()
+            .map(|oe| topo.edge(oe.edge()).unwrap())
+            .find(|edge| matches!(edge.curve(), EdgeCurve::NurbsCurve(_)))
+            .unwrap();
+        assert_eq!(edge.strict_domain().unwrap(), (3.0, 5.0));
+        let EdgeCurve::NurbsCurve(curve) = edge.curve() else {
+            unreachable!()
+        };
+        assert_eq!(curve.evaluate(4.0), Point3::new(2.0, 0.0, 6.0));
+    }
+
+    #[test]
+    fn imports_a_cartesian_trimmed_line_spline_with_declared_anchor_tolerance() {
+        let sheet = SPLINE_LINE_SHEET
+            .replace("(1.,0.,6.)", "(1.,0.00001,6.)")
+            .replace("(3.,0.,6.)", "(3.,0.00001,6.)")
+            .replace("#31,#32,#4,.T.", "#31,#32,#5,.T.")
+            .replace(
+                "(PARAMETER_VALUE(3.)),(PARAMETER_VALUE(5.)),.T.,.PARAMETER.",
+                "(#82),(#83),.T.,.CARTESIAN.",
+            );
+        let units = MM_UNIT_CONTEXT.replace("LENGTH_MEASURE(1.E-07)", "LENGTH_MEASURE(1.E-04)");
+        let body = format!(
+            r"{sheet}
+                #20=PLANE('',#81);
+                #80=DIRECTION('',(0.,0.,1.));
+                #81=AXIS2_PLACEMENT_3D('',#1,#80,#12);
+                #82=CARTESIAN_POINT('',(1.,0.,6.));
+                #83=CARTESIAN_POINT('',(3.,0.,6.));
+                {units}"
+        );
+        let mut topo = Topology::new();
+        let imported = read_step_bodies(&step_file(&body), &mut topo).unwrap();
+        let shell = topo.shell(imported.sheets()[0]).unwrap();
+        let wire = topo
+            .wire(topo.face(shell.faces()[0]).unwrap().outer_wire())
+            .unwrap();
+        assert!(
+            wire.edges()
+                .iter()
+                .all(|oe| matches!(topo.edge(oe.edge()).unwrap().curve(), EdgeCurve::Line))
+        );
+    }
+
+    #[test]
     fn line_revolved_about_a_parallel_axis_is_a_cylinder() {
         let body = format!(
             "{}{Z_AXIS1}#20 = SURFACE_OF_REVOLUTION('',#4,#12);",
@@ -21590,6 +22990,187 @@ REPRESENTATION_CONTEXT('Context3D','3D Context with UNIT and UNCERTAINTY') );\n"
         assert!(
             err.to_string().contains("conflicting length units"),
             "unexpected error: {err}"
+        );
+    }
+
+    /// #2027 (`nist_ftc_07`): an unused millimetre context beside the inch
+    /// context the geometry uses does not conflict with it.
+    #[test]
+    fn an_unreferenced_context_does_not_conflict() {
+        let body = "\
+#1 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.) );\n\
+#2 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.54),#1);\n\
+#3 = ( CONVERSION_BASED_UNIT('INCH',#2) LENGTH_UNIT() NAMED_UNIT(*) );\n\
+#4 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#3)) \
+REPRESENTATION_CONTEXT('','') );\n\
+#5 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#6 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#5)) \
+REPRESENTATION_CONTEXT('','') );\n\
+#7 = SHAPE_REPRESENTATION('',(),#4);";
+        let one = step_file(body);
+        let entities = parse_step_entities(&one, ImportLimits::default()).unwrap();
+        let scale = required_unit_scale(&entities).unwrap();
+        assert!((scale.length - 25.4).abs() < 1e-12, "{scale:?}");
+
+        // Once a representation uses the millimetre context too, the
+        // disagreement is real and still refused, naming both contexts.
+        let both = format!("{body}\n#8 = SHAPE_REPRESENTATION('',(),#6);");
+        let both = step_file(&both);
+        let entities = parse_step_entities(&both, ImportLimits::default()).unwrap();
+        let err = required_unit_scale(&entities).unwrap_err().to_string();
+        assert!(
+            err.contains("conflicting length units") && err.contains("#4") && err.contains("#6"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Review of #2225: a complex instance that is both a representation and
+    /// its own context references itself, and that reference keeps it in use.
+    #[test]
+    fn a_representation_that_is_its_own_context_is_in_use() {
+        let body = "\
+#1 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.) );\n\
+#2 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.54),#1);\n\
+#3 = ( CONVERSION_BASED_UNIT('INCH',#2) LENGTH_UNIT() NAMED_UNIT(*) );\n\
+#4 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#3)) \
+REPRESENTATION_CONTEXT('','') );\n\
+#5 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#6 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#5)) \
+REPRESENTATION('',(),#6) REPRESENTATION_CONTEXT('','') SHAPE_REPRESENTATION() );\n\
+#7 = SHAPE_REPRESENTATION('',(),#4);";
+        let text = step_file(body);
+        let entities = parse_step_entities(&text, ImportLimits::default()).unwrap();
+        let err = required_unit_scale(&entities).unwrap_err().to_string();
+        assert!(
+            err.contains("conflicting length units"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Review of #2225: when a 3D geometric context in use declares no unit
+    /// this pass could read, the conflict between the others is not resolved
+    /// by dropping an unused one; the context's own unit is unknown.
+    #[test]
+    fn an_unread_geometric_context_in_use_keeps_the_conflict() {
+        let body = "\
+#1 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.) );\n\
+#2 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.54),#1);\n\
+#3 = ( CONVERSION_BASED_UNIT('INCH',#2) LENGTH_UNIT() NAMED_UNIT(*) );\n\
+#4 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#3)) \
+REPRESENTATION_CONTEXT('','') );\n\
+#5 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#6 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#5)) \
+REPRESENTATION_CONTEXT('','') );\n\
+#7 = SHAPE_REPRESENTATION('',(),#4);\n\
+#8 = GEOMETRIC_REPRESENTATION_CONTEXT('','',3);\n\
+#9 = SHAPE_REPRESENTATION('',(),#8);";
+        let text = step_file(body);
+        let entities = parse_step_entities(&text, ImportLimits::default()).unwrap();
+        let err = required_unit_scale(&entities).unwrap_err().to_string();
+        assert!(
+            err.contains("conflicting length units"),
+            "unexpected error: {err}"
+        );
+
+        // Without the unread context the unused millimetre one is dropped.
+        let resolved = step_file(&body.replace("#9 = SHAPE_REPRESENTATION('',(),#8);", ""));
+        let entities = parse_step_entities(&resolved, ImportLimits::default()).unwrap();
+        let scale = required_unit_scale(&entities).unwrap();
+        assert!((scale.length - 25.4).abs() < 1e-12, "{scale:?}");
+    }
+
+    #[test]
+    fn an_unread_context_in_use_is_found_in_any_spelling() {
+        // Review of #2225: the inch context in use is unread here because
+        // the conflict guard must also hold for a context whose units this
+        // pass cannot see. Each spelling below is the same 3D context; each
+        // must keep the conflict refused rather than drop to millimetres.
+        let units = "\
+#1 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.) );\n\
+#2 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.54),#1);\n\
+#3 = ( CONVERSION_BASED_UNIT('INCH',#2) LENGTH_UNIT() NAMED_UNIT(*) );\n\
+#4 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#3)) \
+REPRESENTATION_CONTEXT('','') );\n\
+#5 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#6 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#5)) \
+REPRESENTATION_CONTEXT('','') );\n\
+#7 = SHAPE_REPRESENTATION('',(),#4);\n\
+#9 = SHAPE_REPRESENTATION('',(),#8);\n";
+        for context in [
+            "#8 = GEOMETRIC_REPRESENTATION_CONTEXT('','',+3);",
+            "#8 = GEOMETRIC_REPRESENTATION_CONTEXT('','',03);",
+            "#8 = GEOMETRIC_REPRESENTATION_CONTEXT('','',$);",
+            "#8 = GEOMETRIC_REPRESENTATION_\nCONTEXT('','',3);",
+            "#8 = geometric_representation_context('','',3);",
+            "#8 = ( GEOMETRIC_REPRESENTATION_CONTEXT(+3) REPRESENTATION_CONTEXT('','') );",
+            "#8 = ( GEOMETRIC_REPRESENTATION_CONTEXT( 03 ) REPRESENTATION_CONTEXT('','') );",
+            "#8 = ( GEOMETRIC_REPRESENTATION_\r\nCONTEXT(3) REPRESENTATION_CONTEXT('','') );",
+            "#8 = ( REPRESENTATION_CONTEXT('','') geometric_representation_context(3) );",
+            "#8 = GEOMETRIC_REPRESENTATION_\x0BCONTEXT('','',3);",
+            "#8 = GEOMETRIC_REPRESENTATION_\tCONTEXT('','',3);",
+            "#8 = GEOMETRIC_REPRESENTATION_CONTEXT\\N\\('','',3);",
+            "#8 = ( GEOMETRIC_REPRESENTATION_\x0CCONTEXT(3) REPRESENTATION_CONTEXT('','') );",
+            "#8 = ( GEOMETRIC_REPRESENTATION_CONTEXT\\F\\(3) REPRESENTATION_CONTEXT('','') );",
+            "#8 = GEOMETRIC_REPRESENTATION_CONTEXT\\N\r\n\\('','',3);",
+            "#8 = GEOMETRIC_REPRESENTATION_CONTEXT\\\r\nN\\('','',3);",
+            "#8 = ( GEOMETRIC_REPRESENTATION_CONTEXT\\\nF\n\\(3) REPRESENTATION_CONTEXT('','') );",
+        ] {
+            let text = step_file(&format!("{units}{context}"));
+            let entities = parse_step_entities(&text, ImportLimits::default()).unwrap();
+            let err = required_unit_scale(&entities)
+                .map_or_else(|err| err.to_string(), |scale| format!("{scale:?}"));
+            assert!(
+                err.contains("conflicting length units"),
+                "{context:?} resolved past the conflict: {err}"
+            );
+        }
+
+        // A context that reads as two-dimensional is not one the solid's
+        // length unit applies to, so the unused millimetre one is dropped;
+        // a label spelling a 3D context is text, not a component.
+        for context in [
+            "#8 = GEOMETRIC_REPRESENTATION_CONTEXT('','',2);",
+            "#8 = GEOMETRIC_REPRESENTATION_CONTEXT('GEOMETRIC_REPRESENTATION_CONTEXT(3)',\
+             'it''s GEOMETRIC_REPRESENTATION_CONTEXT(3)',2);",
+            "#8 = ( GEOMETRIC_REPRESENTATION_CONTEXT(2) \
+             REPRESENTATION_CONTEXT('x GEOMETRIC_REPRESENTATION_CONTEXT(3)','') );",
+            "#8 = ( GEOMETRIC_REPRESENTATION_CONTEXT(+2) PARAMETRIC_REPRESENTATION_CONTEXT() \
+             REPRESENTATION_CONTEXT('','') );",
+        ] {
+            let text = step_file(&format!("{units}{context}"));
+            let entities = parse_step_entities(&text, ImportLimits::default()).unwrap();
+            let scale = required_unit_scale(&entities).unwrap();
+            assert!(
+                (scale.length - 25.4).abs() < 1e-12,
+                "{context:?}: {scale:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_context_markers_are_scanned_in_linear_work() {
+        // Review of #2225: markers nested inside one component's group are
+        // attributes, skipped with the group, so each byte is read a bounded
+        // number of times. Every level here ends in dimension 2, so a scan
+        // that re-entered each group would read all 20 000 nested levels
+        // again, billions of bytes in all.
+        let depth = 20_000;
+        let nested = format!(
+            "{}2){}",
+            "GEOMETRIC_REPRESENTATION_CONTEXT(".repeat(depth),
+            ",2)".repeat(depth - 1)
+        );
+        let body = format!("#8 = ( {nested} REPRESENTATION_CONTEXT('','') );");
+        let text = step_file(&body);
+        let entities = parse_step_entities(&text, ImportLimits::default()).unwrap();
+        let started = std::time::Instant::now();
+        let found = geometric_3d_contexts(&entities);
+        assert!(!found.contains(&8), "{found:?}");
+        // Measured locally: 5 ms; the re-entering scan took 22 s.
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
         );
     }
 

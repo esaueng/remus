@@ -25,6 +25,7 @@ pub mod bop;
 pub(crate) mod chart_trim;
 pub mod diagnostic;
 pub mod error;
+pub mod exclusion_memo;
 pub mod gfa;
 mod memo;
 pub mod pcurve_memo;

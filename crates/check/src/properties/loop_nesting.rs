@@ -287,6 +287,23 @@ pub fn inner_loop_nesting_report_with_domains(
     }
 }
 
+/// How `wires` nest as loops in a plane with normal `normal`, with no face
+/// built yet.
+///
+/// The wires are read exactly as [`inner_loop_nesting_report`] reads a
+/// face's inner wires, for a caller that holds a planar face's bounds before
+/// it knows which one is outer (a STEP import checking its
+/// `FACE_OUTER_BOUND` tag). Every wire is a loop here, so on a valid face the answer is
+/// [`InnerLoopNesting::Nested`] with one root, the outer bound. Fewer than
+/// two wires nest trivially: [`InnerLoopNesting::Flat`].
+#[must_use]
+pub fn wire_loop_nesting_report(topo: &Topology, wires: &[WireId], normal: Vec3) -> NestingReport {
+    if wires.len() < 2 {
+        return report(InnerLoopNesting::Flat, 0, 0, 0);
+    }
+    nesting_of(topo, wires, normal)
+}
+
 const fn report(
     nesting: InnerLoopNesting,
     pieces: usize,

@@ -6274,6 +6274,8 @@ mod tests {
 #[cfg(test)]
 mod offset_refusal_contract_tests {
     //! Typed F7 refusals share the direct/batch contract and preserve live state.
+    //! The fused box and cylinder have trimmed arcs between a plane and the
+    //! cylinder, so the offset refuses before construction (OpSeq 8.1).
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::super::transaction_tests::{assert_stale, observe, slot_marks};
@@ -6321,7 +6323,7 @@ mod offset_refusal_contract_tests {
                         result["details"]["message"]
                             .as_str()
                             .unwrap()
-                            .contains("wire loop walk")
+                            .contains("no construction for trimmed circle edge")
                     );
                 } else if surface == "direct" && operation != "offsetJournaled" {
                     // Both exports delegate to this fallible body. Actual FFI
@@ -6335,7 +6337,7 @@ mod offset_refusal_contract_tests {
                         details["message"]
                             .as_str()
                             .unwrap()
-                            .contains("wire loop walk")
+                            .contains("no construction for trimmed circle edge")
                     );
                 } else if surface != "direct" {
                     let request =
@@ -6356,14 +6358,14 @@ mod offset_refusal_contract_tests {
                             rows[0]["error"]["message"]
                                 .as_str()
                                 .unwrap()
-                                .contains("wire loop walk")
+                                .contains("no construction for trimmed circle edge")
                         );
                     } else {
                         assert!(
                             rows[0]["error"]
                                 .as_str()
                                 .unwrap()
-                                .contains("assembly failed")
+                                .contains("no construction for trimmed circle edge")
                         );
                         assert!(
                             !rows[0]["error"]
@@ -6377,8 +6379,9 @@ mod offset_refusal_contract_tests {
                     continue;
                 }
                 assert_eq!(observe(&k), before, "{surface}/{operation}");
+                // Refused before construction: no handle slot is spent.
                 let after = slot_marks(k.topo());
-                assert!(after.iter().zip(marks).any(|(a, b)| *a > b));
+                assert_eq!(after, marks, "{surface}/{operation}");
                 assert_stale(k.topo(), marks, after);
                 assert_eq!(k.checkpoint_count(), 1);
             }
