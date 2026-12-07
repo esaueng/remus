@@ -6499,13 +6499,14 @@ fn integrate_knot_aligned<S: ParametricSurface, const AREA_ONLY: bool>(
             crate::perf::add_knot_aligned_lines(lines);
         }
     }
-    // A sum the error-controlled rule could not form takes the fixed rule's;
-    // after a subnormal offset, every sum does.
+    // A full request's moment the error-controlled rule could not form takes
+    // the fixed rule's; after a subnormal offset, every moment does. The
+    // volume stays the error-controlled rule's (moved from `R₀`), so it
+    // agrees with the vector area the face cache moves it by.
     let acc = match caller_sums_of {
         Some(mut reading) => {
             let all = reading.out_subnormal;
             for (sum, fixed) in [
-                (&mut reading.vol, acc.vol),
                 (&mut reading.mx, acc.mx),
                 (&mut reading.my, acc.my),
                 (&mut reading.mz, acc.mz),
@@ -6860,18 +6861,29 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
     if !AREA_ONLY && let Some(reading) = outcome.reading.as_mut() {
         // The reading about `R₀` is finite (the rule returns none
         // otherwise), so whether the face falls back is settled there. The
-        // caller's sums are summed at other abscissae than the fixed rule's,
-        // so where one of them is not finite, or a sample's offset from the
-        // caller's reference was subnormal, the caller reads those sums from
-        // the fixed rule ([`error_control::Outcome::caller_sums_unread`]):
-        // those that are not finite, or all of them after a subnormal
-        // offset. The test reads every sum whatever the request, so a
-        // volume-only reading still takes a full reading's volume.
-        outcome.caller_sums_unread =
-            reading.out_subnormal || !reading.out.iter().all(|x| x.is_finite());
-        let [vol, mx, my, mz, qxx, qyy, qzz, qxy, qxz, qyz, cx, cy, cz] = reading.out;
-        let (area, nx, ny, nz) = (reading.area, reading.nx, reading.ny, reading.nz);
+        // caller's sums are summed at other abscissae than the fixed rule's.
+        // The volume always comes from this rule, with the vector area the
+        // face cache moves it by: where its sum is not finite, or a sample's
+        // offset from the caller's reference was subnormal, the volume read
+        // about `R₀` is moved to the caller's reference. A full request's
+        // other sums are then read from the fixed rule
+        // ([`error_control::Outcome::caller_sums_unread`]): those that are
+        // not finite, or all of them after a subnormal offset.
+        let (nx, ny, nz) = (reading.nx, reading.ny, reading.nz);
         let out_subnormal = reading.out_subnormal;
+        outcome.caller_sums_unread = rule.moments == MomentRequest::Full
+            && (out_subnormal || !reading.out[1..].iter().all(|x| x.is_finite()));
+        let [vol, mx, my, mz, qxx, qyy, qzz, qxy, qxz, qyz, cx, cy, cz] = reading.out;
+        let vol = if !out_subnormal && vol.is_finite() {
+            vol
+        } else {
+            moved_volume(
+                reading.vol,
+                rule.reference - reference,
+                Vec3::new(nx, ny, nz),
+            )
+        };
+        let area = reading.area;
         *reading = if rule.moments == MomentRequest::Full {
             Accumulator {
                 moments: rule.moments,
@@ -6909,6 +6921,23 @@ fn integrate_error_controlled<S: ParametricSurface, const AREA_ONLY: bool>(
         };
     }
     Some(outcome)
+}
+
+/// `volume − shift · flux / 3`: a volume term moved to a reference `shift`
+/// away. When the product overflows although the moved volume fits, the
+/// shift is taken in units of a power of two near its size and the term
+/// scaled back exactly. The error-controlled rule moves a volume it could
+/// not sum about the caller's reference this way, and the face cache moves
+/// a retained volume term with it, so both read one rule's volume.
+pub(super) fn moved_volume(volume: f64, shift: Vec3, flux: Vec3) -> f64 {
+    let plain = volume - shift.dot(flux) / 3.0;
+    let m = shift.x().abs().max(shift.y().abs()).max(shift.z().abs());
+    if plain.is_finite() || !m.is_normal() {
+        return plain;
+    }
+    let scale = f64::from_bits(m.to_bits() & 0x7ff0_0000_0000_0000);
+    let unit = Vec3::new(shift.x() / scale, shift.y() / scale, shift.z() / scale);
+    volume - unit.dot(flux) / 3.0 * scale
 }
 
 /// The Gauss lines [`integrate_knot_aligned`]'s fixed rule reads on the span

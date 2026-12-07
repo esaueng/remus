@@ -1045,16 +1045,15 @@ fn non_finite_values_fall_back_to_the_fixed_rule() {
     .unwrap();
     let uv = uv_of(&[(0.0, 0.0), (d, 0.0), (d, 1.0), (0.0, 1.0)]);
     // Vector area `(1, 0, 0.001) × (0, 5.4, 0)`: about `z = −1e308` the
-    // volume is `1e308 · 5.4 / 3`, past `f64`, and the error-controlled sum
-    // overflows. A sum it cannot form is the fixed rule's, as on `main`:
-    // here a finite reading of that rule's own accuracy.
+    // volume is `1e308 · 5.4 / 3`, past `f64`. The error-controlled sum
+    // overflows, and the volume read about a vertex of the trim and moved
+    // to the reference by the same vector area the face cache moves it by
+    // overflows too: the volume reads infinite, as it is. (The fixed rule's
+    // sum, of its own accuracy, reads finite.)
     let far_reference = Point3::new(0.0, 0.0, -1e308);
     let (near, far) = read_near_and_far(&s, &uv, far_reference);
     assert_eq!(far.area.to_bits(), near.area.to_bits());
-    let fixed = with_fixed_rule(|| read(&s, &uv, 3, MomentRequest::SignedVolume, far_reference))
-        .unwrap()
-        .unwrap();
-    assert_eq!(far.volume.to_bits(), fixed.volume.to_bits());
+    assert!(far.volume.is_infinite(), "volume {:e}", far.volume);
 }
 
 /// A full reading and a volume-only one refine alike, so the full reading
@@ -1594,9 +1593,11 @@ fn steep_square_in_x() -> (NurbsSurface, FaceUv) {
 /// Re-check findings 2 and 4, and round 2's findings 1 and 4: references
 /// at which the caller's sums overflow, or fit only barely, refine as the
 /// near one does (one face read, no fallback, the same area bits), and their
-/// sums overflow exactly where the fixed rule's do. About `x = -3e307` the
-/// volume term `3e307 · Nₓ` overflows before its division by three, as it
-/// does in the fixed rule; about `x = -3e102` the third moment does.
+/// moments overflow exactly where the fixed rule's do. About `x = -3e307`
+/// the volume `3e307 · Nₓ / 3` fits although the fixed rule's product
+/// overflows before its division: the volume read about a vertex of the trim
+/// and moved in units of a power of two reads it (round 4). About
+/// `x = -3e102` the third moment overflows, as the fixed rule's does.
 #[test]
 fn caller_sums_overflow_where_the_fixed_rule_does() {
     let (s, uv) = steep_square_in_x();
@@ -1609,7 +1610,6 @@ fn caller_sums_overflow_where_the_fixed_rule_does() {
     }
     let finite = |c: &FaceContribution| {
         [
-            c.volume,
             c.volume_moment_x,
             c.volume_second_x,
             c.volume_product_xy,
@@ -1638,9 +1638,8 @@ fn caller_sums_overflow_where_the_fixed_rule_does() {
                 .unwrap()
                 .unwrap();
             assert_eq!(finite(&far), finite(&fixed), "{name} about {x:e}");
-            if !far.volume.is_finite() {
+            if finite(&far).contains(&false) {
                 overflowed += 1;
-                continue;
             }
             let exact = -x / 3.0 * near.area;
             assert!(
@@ -1852,17 +1851,19 @@ fn centred_hole() -> FaceUv {
     uv
 }
 
-/// Round 3 of the re-check, findings 2 and 4: the error-controlled rule's
-/// abscissae are not the fixed rule's, so its own sums of the caller's
-/// reading can overflow or underflow where the fixed rule's do not. On
-/// `(2u / (1 + u), v, 0)` about `(0, 0, 9.05e307)` a Kronrod abscissa near
-/// `u = 0`, where the Jacobian nears 2, overflowed `p · n` while the fixed
-/// rule read `−2.87e307`; on a uniform sheet about `(0, 0, 1.3e-320)` the
-/// subnormal offsets lost the whole volume. Where a sum is not finite or an
-/// offset is subnormal, the caller's sums are the fixed rule's, bit for bit;
-/// the area and every decision stay the error-controlled rule's.
+/// Round 3 of the re-check, findings 2 and 4, and round 4: the
+/// error-controlled rule's abscissae are not the fixed rule's, so its own
+/// sums of the caller's reading can overflow or underflow where the fixed
+/// rule's do not. On `(2u / (1 + u), v, 0)` about `(0, 0, 9.05e307)` a
+/// Kronrod abscissa near `u = 0`, where the Jacobian nears 2, overflowed
+/// `p · n`; on a uniform sheet about `(0, 0, 1.3e-320)` the subnormal offsets
+/// lost the whole volume. The volume is then the one read about a vertex of
+/// the trim, moved to the reference by the rule's own vector area (`−z · A / 3`
+/// for these sheets in `z = 0`), and a full request's moments are the fixed
+/// rule's, bit for bit; the area and every decision stay the error-controlled
+/// rule's.
 #[test]
-fn caller_sums_out_of_range_are_read_by_the_fixed_rule() {
+fn caller_sums_out_of_range_move_the_volume_and_read_moments_by_the_fixed_rule() {
     let rational = NurbsSurface::new(
         1,
         1,
@@ -1915,7 +1916,27 @@ fn caller_sums_out_of_range_are_read_by_the_fixed_rule() {
                 c.volume,
                 fixed.volume
             );
-            assert_eq!(c.volume.to_bits(), fixed.volume.to_bits(), "{k} {name}");
+            // About `z = 9.05e307` the fixed rule reads to its own accuracy
+            // (7.5e-10 here). About `z = 1.3e-320` its products underflow
+            // and it reads 4.74e-322, as on `main`; the moved volume carries
+            // the three digits a subnormal reference has.
+            let exact = reference.z() * c.area / 3.0;
+            let err = |v: f64| ((v.abs() - exact) / exact).abs();
+            let (tol, fixed_tol) = if k == 0 {
+                (1e-12, 1e-8)
+            } else {
+                (1e-2, f64::INFINITY)
+            };
+            assert!(
+                err(c.volume) < tol,
+                "{k} {name}: {:e} against {exact:e}",
+                c.volume
+            );
+            assert!(
+                err(fixed.volume) < fixed_tol,
+                "{k} {name}: fixed {:e} against {exact:e}",
+                fixed.volume
+            );
             assert_eq!(finite_sums(&c)[1..], finite_sums(&fixed)[1..], "{k} {name}");
         }
     }

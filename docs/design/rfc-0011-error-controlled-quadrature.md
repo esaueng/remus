@@ -831,16 +831,35 @@ go wrong. Its abscissae are not the fixed rule's, though, so a sum can
 still overflow where the fixed rule's does not (a Kronrod abscissa near
 `u = 0` on `(2u / (1 + u), v, 0)`, where the Jacobian nears 2, about
 `z = 9.05e307`), or lose its value to subnormal offsets (about
-`z = 1.3e-320`). Such a sum is the fixed rule's: after the error-controlled
-reading, the fixed rule reads the face again, and each sum that is not
-finite, or every sum after a sample's offset was subnormal, takes its
-value. The area, vector area and every decision stay the error-controlled
-rule's. A sum is therefore finite wherever the fixed rule's is, and where
-the error-controlled rule cannot form it, it is `main`'s. Where the true
-value is past `f64` and the fixed rule's reading of it is not, that
-reading stands, as on `main`. The second witness's mixed moment, `−4e307`,
-is `NaN` in the fixed rule too (`pₓ²` overflows in every sample), so it
-stays `NaN`.
+`z = 1.3e-320`).
+
+Such a volume is the one read about `R₀`, moved to the caller's reference
+as `V₀ − (R − R₀) · N / 3` with the refinement's own vector area `N`, in
+units of a power of two near the shift's size where the plain product
+overflows (as the face cache moves a volume term, below). The volume is
+always this rule's: a third version of the fix took a volume it could not
+sum from the fixed rule, and the fourth re-check found that the face cache
+then moved the fixed rule's volume by this rule's vector area. On
+`(10u / (1 + 9u), v, 0)` with a sampled hole at order 2, the error-controlled
+rule sums its volume about `z = 1.61e307` but not about `z = 2.07e307`, so a
+cache primed about one and served about the other differed from the cold
+reading by 0.56% (`main`: 1.2e-14). One rule and one vector area now agree
+to rounding in either order. The moved volume is finite wherever the true
+volume fits (about `x = −3e307` on a `4 × 4` face, where the fixed rule's
+product overflows before its division), carries the digits a subnormal
+reference has (`4.12e-321` about `z = 1.3e-320`, where the fixed rule
+reads `4.74e-322`), and overflows where the true volume is past `f64`.
+
+A full request's other moments the rule cannot sum are the fixed rule's:
+after the error-controlled reading, the fixed rule reads the face again,
+and each moment that is not finite, or every moment after a sample's
+offset was subnormal, takes its value. The cache never moves those
+moments: it serves a full reading only from an identical entry. The area,
+vector area, volume and every decision stay the error-controlled rule's.
+A moment is therefore finite wherever the fixed rule's is, and where the
+error-controlled rule cannot form it, it is `main`'s. The second witness's
+mixed moment, `−4e307`, is `NaN` in the fixed rule too (`pₓ²` overflows in
+every sample), so it stays `NaN`.
 
 `R₀` decides only the refinement, so a poor `R₀` costs at most a fallback
 to the fixed rule. It was first the carrier's point at the middle of the

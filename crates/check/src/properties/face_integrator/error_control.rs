@@ -69,11 +69,11 @@ pub(super) struct Outcome {
     pub(super) lines: usize,
     /// Cells bisected.
     pub(super) splits: usize,
-    /// Whether the fixed rule must read some of the reading's caller's sums
-    /// (`Accumulator::out`): one is not finite (the fixed rule then reads
-    /// those), or a sample's offset from the caller's reference was
-    /// subnormal (it reads them all). Its area, vector area and decisions
-    /// stand.
+    /// Whether the fixed rule must read some of a full request's moments
+    /// about the caller's reference (`Accumulator::out`, the volume aside):
+    /// one is not finite (the fixed rule then reads those), or a sample's
+    /// offset from the caller's reference was subnormal (it reads them
+    /// all). Its area, vector area, volume and decisions stand.
     pub(super) caller_sums_unread: bool,
 }
 
