@@ -3478,6 +3478,17 @@ struct PendingPcurveUse {
     pcurve_ref: Option<u64>,
 }
 
+/// A cone face the reader closed at its apex vertex loop, for
+/// [`StepBuilder::check_apex_closures`].
+#[derive(Clone, Copy)]
+struct ApexClosure {
+    loop_ref: u64,
+    face_ref: u64,
+    rim: remus_topology::edge::EdgeId,
+    seam: remus_topology::edge::EdgeId,
+    apex: VertexId,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PcurveTransform {
     origin: Point2,
@@ -3687,6 +3698,9 @@ struct StepBuilder<'a> {
     face_origin_log: Vec<FaceOriginChange>,
     /// Vertices the corner placement moved so far.
     vertices_placed: usize,
+    /// Every cone face closed at its apex so far; a solid that gains one is
+    /// checked by [`Self::check_apex_closures`] before it is returned.
+    apex_closures: Vec<ApexClosure>,
     /// Whether vertex points are being placed on their carriers' corners
     /// (the one rebuild of a solid whose edge import failed).
     placing_vertices_on_carriers: bool,
@@ -3795,6 +3809,7 @@ impl<'a> StepBuilder<'a> {
             face_origins: None,
             face_origin_log: Vec::new(),
             vertices_placed: 0,
+            apex_closures: Vec::new(),
             placing_vertices_on_carriers: false,
             vertex_incidence: None,
             corner_carriers: HashMap::new(),
@@ -4038,6 +4053,7 @@ impl<'a> StepBuilder<'a> {
         // allocate geometry. A whole-sphere constructor reserves its complete
         // boundary at once and must refuse an undersized budget atomically.
         self.reserve_entities(1)?;
+        let apex_closures = self.apex_closures.len();
         let shell_id = self.build_shell(shell_ref, false)?;
 
         let mut inner_shells = Vec::new();
@@ -4079,6 +4095,9 @@ impl<'a> StepBuilder<'a> {
         }
 
         let solid_id = self.topo.add_solid(Solid::new(shell_id, inner_shells));
+        if self.apex_closures.len() > apex_closures {
+            self.check_apex_closures(brep_id, solid_id, apex_closures)?;
+        }
         let name_attrs = if is_complex {
             find_exact_composite_component(&attrs, "REPRESENTATION_ITEM")
                 .filter(|attrs| leading_name_literal(attrs).is_some())
@@ -4475,6 +4494,7 @@ impl<'a> StepBuilder<'a> {
         let mut candidates = Vec::with_capacity(list_refs.len());
         let mut pending_by_wire = HashMap::<WireId, Vec<PendingPcurveUse>>::new();
         let mut pcurve_cursors = HashMap::<(u64, u64), usize>::new();
+        let mut vertex_loops = Vec::new();
 
         for (source_position, &bound_ref) in list_refs.iter().enumerate() {
             let bound_entity = self.get_entity(bound_ref)?;
@@ -4512,13 +4532,8 @@ impl<'a> StepBuilder<'a> {
                 "orientation",
             )?;
             if self.get_entity(loop_ref)?.kind == EntityKind::VertexLoop {
-                return Err(IoError::UnsupportedEntity {
-                    entity: format!(
-                        "VERTEX_LOOP #{loop_ref} bounding ADVANCED_FACE #{face_ref}: a vertex-loop \
-                         bound is supported only as the sole bound of a closed shell's only face, \
-                         on a SPHERICAL_SURFACE (a whole sphere)"
-                    ),
-                });
+                vertex_loops.push(loop_ref);
+                continue;
             }
             let (wire, pending) = self.build_edge_loop(
                 loop_ref,
@@ -4536,6 +4551,16 @@ impl<'a> StepBuilder<'a> {
         }
 
         self.validate_pcurve_consumption(face_ref, surface_ref, &pcurve_cursors)?;
+        if !vertex_loops.is_empty() {
+            self.close_cone_at_apex_vertex(
+                face_ref,
+                surface_ref,
+                &surface,
+                &vertex_loops,
+                &mut candidates,
+                &mut pending_by_wire,
+            )?;
+        }
 
         if self.get_entity(surface_ref)?.kind.as_str() == "DEGENERATE_TOROIDAL_SURFACE" {
             if pending_by_wire
@@ -4674,6 +4699,292 @@ impl<'a> StepBuilder<'a> {
             &pending_by_wire,
         )?;
         Ok(face_id)
+    }
+
+    /// Checks the cone faces closed at their apex while `solid` was built
+    /// (`self.apex_closures[from..]`), in one pass over its coedges.
+    ///
+    /// The face, its seam and its apex vertex are the reader's own
+    /// construction, not the file's, so what they add to the solid is
+    /// certified here: the rim circle is used exactly twice in the solid,
+    /// once each way (its two faces agree on the shell's orientation), and
+    /// the apex vertex lies on no edge but the new seam (no other face meets
+    /// the point). A rim bound written the wrong way round, or two faces
+    /// closed on one apex loop, refuse here. The work is linear in the
+    /// solid's coedges, which the import's entity budget bounds.
+    fn check_apex_closures(
+        &self,
+        brep_id: u64,
+        solid: SolidId,
+        from: usize,
+    ) -> Result<(), IoError> {
+        let closures = &self.apex_closures[from..];
+        // Keyed lookups keep the pass linear in the solid's coedges however
+        // many closures it holds. Two closures may share a rim (a double
+        // cone), never an apex vertex.
+        let mut rim_uses: HashMap<_, [usize; 2]> = closures
+            .iter()
+            .map(|closure| (closure.rim, [0, 0]))
+            .collect();
+        let mut apex_edges: HashMap<_, (remus_topology::edge::EdgeId, usize)> = HashMap::new();
+        for closure in closures {
+            if apex_edges.insert(closure.apex, (closure.seam, 0)).is_some() {
+                return Err(IoError::UnsupportedEntity {
+                    entity: format!(
+                        "VERTEX_LOOP #{} bounding ADVANCED_FACE #{}: another cone face of \
+                         MANIFOLD_SOLID_BREP #{brep_id} is closed at the same apex vertex",
+                        closure.loop_ref, closure.face_ref
+                    ),
+                });
+            }
+        }
+        for face_id in remus_topology::explorer::solid_faces(self.topo, solid)? {
+            let face = self.topo.face(face_id)?;
+            for &loop_id in face.boundary_loops() {
+                for &coedge_id in self.topo.face_loop(loop_id)?.coedges() {
+                    let coedge = self.topo.coedge(coedge_id)?;
+                    if let Some(uses) = rim_uses.get_mut(&coedge.edge()) {
+                        uses[usize::from(coedge.is_forward() == face.is_reversed())] += 1;
+                    }
+                    let edge = self.topo.edge(coedge.edge())?;
+                    for vertex in [edge.start(), edge.end()] {
+                        if let Some((seam, others)) = apex_edges.get_mut(&vertex)
+                            && coedge.edge() != *seam
+                        {
+                            *others += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for closure in closures {
+            let uses = rim_uses[&closure.rim];
+            let others = apex_edges[&closure.apex].1;
+            let refuse = |detail: &str| IoError::UnsupportedEntity {
+                entity: format!(
+                    "VERTEX_LOOP #{} bounding ADVANCED_FACE #{}: the cone face closed at its apex \
+                     does not close MANIFOLD_SOLID_BREP #{brep_id}: {detail}",
+                    closure.loop_ref, closure.face_ref
+                ),
+            };
+            if uses != [1, 1] {
+                return Err(refuse(&format!(
+                    "its rim circle is used {} times forward and {} times reversed in the solid, \
+                     not once each way",
+                    uses[0], uses[1]
+                )));
+            }
+            if others != 0 {
+                return Err(refuse("another edge of the solid ends at its apex vertex"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Closes a pointed cone face written with its apex as a `VERTEX_LOOP`.
+    ///
+    /// A drill point is commonly exported as one `ADVANCED_FACE` on a
+    /// `CONICAL_SURFACE` bounded by one closed circle edge and a
+    /// `VERTEX_LOOP` at the cone's apex: ISO 10303-42 lets a vertex loop
+    /// bound a face, and the apex is where the face pinches to a point.
+    /// Remus's own pointed cone ([`remus_operations::primitives::make_cone`],
+    /// which the STEP writer exports as is) has no vertex-loop bound: its
+    /// one wire runs the circle, then a straight seam generator to the apex
+    /// and back. This builds that wire from the file's circle, its apex
+    /// vertex and one new seam line from the circle's vertex, so the face
+    /// keeps its exact cone carrier and the apex vertex stays the file's.
+    ///
+    /// Accepted only when the face has exactly one vertex loop and exactly
+    /// one other bound, that bound is one closed circle edge lying on the
+    /// cone (centre on its axis, plane square to it, radius the cone's at
+    /// that height, a whole turn), and the loop vertex lies on the apex.
+    /// The tolerance bounds what the face is built from, not each reading:
+    /// every rim point lies within the linear tolerance of the cone (the
+    /// centre's offset, the tilt and the radius error summed), and so does
+    /// every point of the new seam (a chord between the apex vertex and the
+    /// rim's vertex, each within the tolerance of a generator's ends). The
+    /// cone's STEP reference radius must not be negative (ISO 10303-42
+    /// forbids it; elsewhere the reader reads it as zero). Every other
+    /// vertex-loop bound is refused, typed and naming the loop, and what the
+    /// closed face adds to its solid is checked before the solid is returned
+    /// ([`Self::check_apex_closures`]). A rim with a pcurve on the cone's
+    /// lower nappe is refused: cone pcurves are read in the kernel's chart,
+    /// which binds them half a turn away there (#2244).
+    fn close_cone_at_apex_vertex(
+        &mut self,
+        face_ref: u64,
+        surface_ref: u64,
+        surface: &FaceSurface,
+        vertex_loops: &[u64],
+        candidates: &mut [FaceBoundCandidate],
+        pending_by_wire: &mut HashMap<WireId, Vec<PendingPcurveUse>>,
+    ) -> Result<(), IoError> {
+        let loop_ref = vertex_loops[0];
+        let refuse = |detail: &str| IoError::UnsupportedEntity {
+            entity: format!(
+                "VERTEX_LOOP #{loop_ref} bounding ADVANCED_FACE #{face_ref}: a vertex-loop \
+                 bound is supported only as the sole bound of a closed shell's only face, \
+                 on a SPHERICAL_SURFACE (a whole sphere), or at the apex of a CONICAL_SURFACE \
+                 face whose one other bound is a whole circle on the cone; {detail}"
+            ),
+        };
+        if vertex_loops.len() != 1 {
+            return Err(refuse("this face has more than one vertex loop"));
+        }
+        let FaceSurface::Cone(cone) = surface else {
+            return Err(refuse("this face's carrier is not a cone"));
+        };
+        if self.conical_radius_is_negative(surface_ref)? {
+            return Err(refuse(&format!(
+                "its CONICAL_SURFACE #{surface_ref} has a negative reference radius"
+            )));
+        }
+        let [candidate] = candidates else {
+            return Err(refuse(
+                "this face does not have exactly one bound besides the vertex loop",
+            ));
+        };
+        let tolerance = Tolerance::new().linear;
+        let wire = self.topo.wire(candidate.wire)?;
+        let [circle_use] = wire.edges() else {
+            return Err(refuse("the other bound is not one closed circle edge"));
+        };
+        let circle_use = *circle_use;
+        let circle_edge = self.topo.edge(circle_use.edge())?;
+        let EdgeCurve::Circle(circle) = circle_edge.curve() else {
+            return Err(refuse("the other bound is not one closed circle edge"));
+        };
+        // A whole turn, to the linear tolerance along the rim.
+        let whole_turn = circle.radius() > tolerance
+            && circle_edge.trim().is_none_or(|(start, end)| {
+                ((end - start).abs() - std::f64::consts::TAU).abs() * circle.radius() <= tolerance
+            });
+        if !wire.is_closed() || circle_edge.start() != circle_edge.end() || !whole_turn {
+            return Err(refuse("the other bound is not one closed circle edge"));
+        }
+        let circle_vertex = circle_edge.start();
+        let circle = circle.clone();
+
+        let apex = cone.apex();
+        let axis = cone.axis();
+        let offset = circle.center() - apex;
+        let height = offset.dot(axis);
+        let off_axis = (offset - axis * height).length();
+        let tilt = circle.normal().cross(axis).length();
+        let cone_radius = height.abs() / cone.half_angle().tan();
+        // How far any rim point may lie from the cone: moved off the axis,
+        // tilted (along the axis by at most `r sin θ`, across it by
+        // `r (1 − cos θ) ≤ r sin θ`) and off the cone's radius at its height,
+        // each displacement moving it at most its own length off the cone,
+        // plus the rounding of these readings.
+        let rounding = 16.0 * f64::EPSILON * (offset.length() + circle.radius());
+        let rim_error = off_axis
+            + 2.0 * tilt * circle.radius()
+            + (circle.radius() - cone_radius).abs()
+            + rounding;
+        let on_cone =
+            rim_error.is_finite() && rim_error <= tolerance && circle.radius() > tolerance;
+        if !on_cone {
+            return Err(refuse(
+                "the circle is not a whole parallel of the cone (centre on its axis, \
+                 plane square to it, radius the cone's at that height)",
+            ));
+        }
+
+        let loop_attrs = self.get_entity(loop_ref)?.attrs.clone();
+        let loop_slots = split_attr_slots(&loop_attrs);
+        let vertex_ref =
+            required_reference_attribute("VERTEX_LOOP", loop_ref, &loop_slots, 1, "loop_vertex")?;
+        let vertex = self.get_entity(vertex_ref)?;
+        if vertex.kind != EntityKind::VertexPoint {
+            return Err(IoError::UnsupportedEntity {
+                entity: format!(
+                    "{} as VERTEX_LOOP #{loop_ref} loop_vertex (expected VERTEX_POINT)",
+                    diagnostic_entity_type(vertex)
+                ),
+            });
+        }
+        let apex_vertex = self.build_vertex_point(vertex_ref)?;
+        let off_apex = (self.topo.vertex(apex_vertex)?.point() - apex).length();
+        if !off_apex.is_finite() || off_apex > tolerance {
+            return Err(refuse(&format!(
+                "its vertex #{vertex_ref} lies {off_apex:e} mm from the cone's apex \
+                 (tolerance {tolerance:e} mm)"
+            )));
+        }
+        // The seam runs from the rim's vertex to the apex vertex. The
+        // generator through the cone point nearest the rim's vertex runs from
+        // the apex to that point, so the seam, a chord whose ends lie within
+        // `off_apex` and `off_rim + rim_error` of the generator's, lies
+        // within the larger of the two of the cone everywhere.
+        let rim_point = self.topo.vertex(circle_vertex)?.point() - circle.center();
+        let along = rim_point.dot(circle.normal());
+        let across = (rim_point - circle.normal() * along).length() - circle.radius();
+        let off_rim = along.hypot(across);
+        let seam_error = off_rim + rim_error;
+        if !seam_error.is_finite() || seam_error > tolerance {
+            return Err(refuse(&format!(
+                "the circle's vertex lies {off_rim:e} mm from the circle, so the seam to the apex \
+                 may lie {seam_error:e} mm from the cone (tolerance {tolerance:e} mm)"
+            )));
+        }
+
+        let pending =
+            pending_by_wire
+                .remove(&candidate.wire)
+                .ok_or_else(|| IoError::ParseError {
+                    reason: format!(
+                        "ADVANCED_FACE #{face_ref} bound #{} lost its positional PCURVE metadata",
+                        candidate.bound_ref
+                    ),
+                })?;
+        let [circle_pending] = pending.as_slice() else {
+            return Err(IoError::ParseError {
+                reason: format!(
+                    "ADVANCED_FACE #{face_ref} bound #{} must have exactly one positional PCURVE entry",
+                    candidate.bound_ref
+                ),
+            });
+        };
+        let circle_pending = *circle_pending;
+        if height < 0.0 && circle_pending.pcurve_ref.is_some() {
+            return Err(refuse(
+                "the circle lies on the cone's lower nappe and carries a pcurve, which the \
+                 reader cannot yet place there",
+            ));
+        }
+
+        // One seam edge and one wire.
+        self.reserve_entities(2)?;
+        let seam = self
+            .topo
+            .add_edge(Edge::new(circle_vertex, apex_vertex, EdgeCurve::Line));
+        let wire = Wire::new(
+            vec![
+                circle_use,
+                OrientedEdge::new(seam, true),
+                OrientedEdge::new(seam, false),
+            ],
+            true,
+        )
+        .map_err(|error| IoError::ParseError {
+            reason: format!("ADVANCED_FACE #{face_ref} pointed cone wire: {error}"),
+        })?;
+        let wire = self.topo.add_wire(wire);
+        let synthesized = PendingPcurveUse {
+            edge_curve_ref: None,
+            pcurve_ref: None,
+        };
+        pending_by_wire.insert(wire, vec![circle_pending, synthesized, synthesized]);
+        candidate.wire = wire;
+        self.apex_closures.push(ApexClosure {
+            loop_ref,
+            face_ref,
+            rim: circle_use.edge(),
+            seam,
+            apex: apex_vertex,
+        });
+        Ok(())
     }
 
     /// Repairs the legacy single-edge form of a same-wound planar hole.
@@ -6134,27 +6445,8 @@ impl<'a> StepBuilder<'a> {
                 // plane. They are complements and coincide only at 45 degrees,
                 // so this conversion is what makes a foreign cone import at
                 // the angle its author actually meant.
-                let (base_radius, semi_angle_slot) = if slots.get(3).is_some() {
-                    (
-                        self.units.length_mm(
-                            required_real_attribute(
-                                "CONICAL_SURFACE",
-                                surface_ref,
-                                &slots,
-                                2,
-                                "radius",
-                            )?,
-                            "CONICAL_SURFACE",
-                            surface_ref,
-                            "radius",
-                        )?,
-                        3,
-                    )
-                } else {
-                    // Preserve the historical tolerance for a truncated
-                    // statement that carries only the semi-angle.
-                    (0.0, 2)
-                };
+                let (base_radius, semi_angle_slot) =
+                    self.conical_radius_slots(surface_ref, &slots)?;
                 let semi_angle = required_real_attribute(
                     "CONICAL_SURFACE",
                     surface_ref,
@@ -7156,6 +7448,40 @@ impl<'a> StepBuilder<'a> {
                     ),
                 }),
         }
+    }
+
+    /// A `CONICAL_SURFACE`'s reference radius in millimetres and the slot
+    /// its semi-angle is read from. A truncated statement that carries only
+    /// the semi-angle keeps its historical reading: radius zero, semi-angle
+    /// in slot 2.
+    fn conical_radius_slots(
+        &self,
+        surface_ref: u64,
+        slots: &[AttrSlot<'_>],
+    ) -> Result<(f64, usize), IoError> {
+        if slots.get(3).is_none() {
+            return Ok((0.0, 2));
+        }
+        let radius = required_real_attribute("CONICAL_SURFACE", surface_ref, slots, 2, "radius")?;
+        Ok((
+            self.units
+                .length_mm(radius, "CONICAL_SURFACE", surface_ref, "radius")?,
+            3,
+        ))
+    }
+
+    /// Whether a `CONICAL_SURFACE` states a negative reference radius, read
+    /// in the file's own units so that no unit conversion can round it to
+    /// zero.
+    fn conical_radius_is_negative(&self, surface_ref: u64) -> Result<bool, IoError> {
+        let slots = split_attr_slots(&self.get_entity(surface_ref)?.attrs);
+        if slots.get(3).is_none() {
+            return Ok(false);
+        }
+        let radius = required_real_attribute("CONICAL_SURFACE", surface_ref, &slots, 2, "radius")?;
+        // The sign bit, so a negative radius that parses to `-0.0` (a
+        // literal below the smallest subnormal) is still negative.
+        Ok(radius.is_nan() || radius.is_sign_negative())
     }
 
     fn pcurve_transform(
