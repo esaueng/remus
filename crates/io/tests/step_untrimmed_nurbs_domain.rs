@@ -154,23 +154,56 @@ fn excessive_unique_domain_endpoint_error_is_refused_at_the_local_cap() {
 
 #[test]
 fn model_uncertainty_cannot_raise_the_absolute_local_recovery_cap() {
-    // The recovery ceiling is absolute (1e-6), not derived from the model's
-    // declared uncertainty: a 1e-2 model heals nothing more than a 1e-6 one.
-    let step = SYNTHETIC_SHAPR_STYLE
-        .replace(
-            "LENGTH_MEASURE(9.99999999999999955E-7)",
-            "LENGTH_MEASURE(1.E-2)",
-        )
-        .replace(
-            "#13 = CARTESIAN_POINT('', (5.16000500000000018E-1, -1.86000499999999997E-1, 0.));",
-            "#13 = CARTESIAN_POINT('', (5.16500000000000000E-1, -1.86500000000000000E-1, 0.));",
-        );
+    // The edge-local recovery ceiling is absolute (1e-6), not derived from
+    // the model's declared uncertainty: an edge in a 1e-4 model absorbs no
+    // more than one in a 1e-6 model.
+    let displaced = SYNTHETIC_SHAPR_STYLE.replace(
+        "#13 = CARTESIAN_POINT('', (5.16000500000000018E-1, -1.86000499999999997E-1, 0.));",
+        "#13 = CARTESIAN_POINT('', (5.16500000000000000E-1, -1.86500000000000000E-1, 0.));",
+    );
+    let uncertainty = "LENGTH_MEASURE(9.99999999999999955E-7)";
+    let step = displaced.replace(uncertainty, "LENGTH_MEASURE(1.E-4)");
     let error = read_step(&step, &mut Topology::new()).expect_err("absolute healing cap");
     assert!(
         error
             .to_string()
             .contains("misses its carrier by 4.047427e-4 mm (local recovery cap 1.000000e-6 mm)"),
         "unexpected error: {error}"
+    );
+
+    // An uncertainty that covers the 4.05e-4 mm miss moves the vertex
+    // itself onto the corner of its carriers, disclosed (#2027); the edges
+    // still store no more than the absolute cap.
+    let step = displaced.replace(uncertainty, "LENGTH_MEASURE(1.E-2)");
+    let mut topology = Topology::new();
+    let result = read_step_with_report(&step, &mut topology).expect("vertex placed on carriers");
+    assert_eq!(result.solids().len(), 1);
+    let moved: Vec<_> = result
+        .diagnostics()
+        .iter()
+        .filter_map(|diagnostic| match diagnostic {
+            StepImportDiagnostic::VertexMovedToCarrierCorner {
+                vertex_point_entity,
+                moved_mm,
+                ..
+            } => Some((*vertex_point_entity, *moved_mm)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(moved.len(), 1, "{:?}", result.diagnostics());
+    assert_eq!(moved[0].0, 14);
+    assert!(moved[0].1 > 4.0e-4 && moved[0].1 < 1.0e-2, "{moved:?}");
+    for edge in solid_edges(&topology, result.solids()[0]).expect("solid edges") {
+        let tolerance = topology.edge(edge).expect("edge").tolerance();
+        assert!(
+            tolerance.is_none_or(|tolerance| tolerance <= 1.0e-6),
+            "edge tolerance {tolerance:?}"
+        );
+    }
+    assert!(
+        validate_solid(&topology, result.solids()[0])
+            .expect("validation")
+            .is_valid()
     );
 }
 
