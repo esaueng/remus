@@ -637,6 +637,7 @@ use remus_math::aabb::{Aabb2, Aabb3};
 use remus_math::curves::Circle3D;
 use remus_math::curves2d::{Circle2D, Curve2D, Ellipse2D, Line2D, NurbsCurve2D};
 use remus_math::frame::Frame3;
+use remus_math::nurbs::NurbsSurface;
 use remus_math::predicates::{orient2d, point_in_polygon, winding_number};
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point2, Point3, Vec2, Vec3};
@@ -11703,43 +11704,145 @@ const fn periodic_axes(surface: &FaceSurface) -> (bool, bool) {
 /// Only on a surface with no periodic axis: a lift there is another point
 /// of the parameter domain, never a slow one. The ball is the linear
 /// tolerance plus the rounding of the vertex's coordinates, never a
-/// tolerance the file can raise. The step from `expected` to `uv` must stay
-/// in the ball too: `expected` itself and the step's midpoint lie in it, and
-/// the surface's speed at `expected` predicts a chord no longer than its
-/// diameter, so a step across a closed surface's seam or a fold (its
-/// midpoint on the far side) is refused.
+/// tolerance the file can raise, and nothing is held where that rounding
+/// passes the tolerance (past `tol / (128 ε)`, about 3.5 km), so no
+/// placement widens the ball past twice the tolerance. The whole step from
+/// `expected` to `uv` must be certified in the ball, not sampled: on a
+/// plane the image of the step is the chord between its ends; on a NURBS
+/// surface it lies in the convex hull of the control net of the parameter
+/// rectangle the step spans (positive weights), so a step across a fold or
+/// a closed surface's seam, whose net reaches the far side, is refused.
 fn pcurve_end_on_vertex(
     surface: &FaceSurface,
     point: Point3,
     uv: Point2,
     expected: Point2,
 ) -> bool {
-    let periodic = periodic_axes(surface);
-    if periodic.0 || periodic.1 {
+    let linear = Tolerance::new().linear;
+    let scale = point.0.iter().fold(1.0_f64, |m, c| m.max(c.abs()));
+    let rounding = 128.0 * f64::EPSILON * scale;
+    // `scale` is finite or infinite, never NaN (`max` drops a NaN).
+    if rounding > linear {
         return false;
     }
-    let scale = point.0.iter().fold(1.0_f64, |m, c| m.max(c.abs()));
-    let ball = Tolerance::new().linear + 128.0 * f64::EPSILON * scale;
-    let within = |at: Point2| {
-        surface.evaluate(at.x(), at.y()).is_some_and(|on_surface| {
-            let gap = (on_surface - point).length();
-            gap.is_finite() && gap <= ball
-        })
+    let ball = linear + rounding;
+    let inside = |at: Point3| {
+        let gap = (at - point).length();
+        gap.is_finite() && gap <= ball
     };
-    let step = uv - expected;
-    let predicted = surface
-        .partial_u(expected.x(), expected.y())
-        .zip(surface.partial_v(expected.x(), expected.y()))
-        .map(|(along_u, along_v)| (along_u * step.x() + along_v * step.y()).length());
-    // Both ends of the step lie in the ball, so the chord between them is
-    // at most its diameter.
-    within(uv)
-        && within(expected)
-        && within(Point2::new(
-            expected.x() + 0.5 * step.x(),
-            expected.y() + 0.5 * step.y(),
-        ))
-        && predicted.is_some_and(|length| length.is_finite() && length <= 2.0 * ball)
+    match surface {
+        // Affine: the step's image is the chord between its two ends.
+        FaceSurface::Plane { .. } => [uv, expected]
+            .iter()
+            .all(|at| surface.evaluate(at.x(), at.y()).is_some_and(&inside)),
+        FaceSurface::Nurbs(nurbs) => {
+            rectangle_control_net(nurbs, (expected.x(), uv.x()), (expected.y(), uv.y()))
+                .is_some_and(|net| net.into_iter().all(inside))
+        }
+        FaceSurface::Cylinder(_)
+        | FaceSurface::Cone(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_) => false,
+    }
+}
+
+/// Knot spans of each direction a step may cross before
+/// [`rectangle_control_net`] declines: a slow pcurve end's step spans one
+/// or two, and the net it builds grows with their count.
+const MAX_RECTANGLE_SPANS: usize = 16;
+
+/// The control points of `surface` restricted to the parameter rectangle
+/// between `u` and `v`'s two values (either order): the knots at its sides
+/// inserted to full multiplicity in a local copy of the net that covers
+/// only the spans it meets, the rows and columns between them kept. With
+/// positive weights the surface over the rectangle lies in their convex
+/// hull. `None` past the parameter domain or [`MAX_RECTANGLE_SPANS`].
+fn rectangle_control_net(
+    surface: &NurbsSurface,
+    u: (f64, f64),
+    v: (f64, f64),
+) -> Option<Vec<Point3>> {
+    let local = local_patch(surface, u, v)?;
+    let (u0, u1) = (u.0.min(u.1), u.0.max(u.1));
+    let (v0, v1) = (v.0.min(v.1), v.0.max(v.1));
+    let (pu, pv) = (local.degree_u(), local.degree_v());
+    let mut refined = local;
+    for at in [u0, u1] {
+        refined = remus_math::nurbs::knot_ops::surface_knot_insert_u(&refined, at, pu).ok()?;
+    }
+    for at in [v0, v1] {
+        refined = remus_math::nurbs::knot_ops::surface_knot_insert_v(&refined, at, pv).ok()?;
+    }
+    let rows = rectangle_indices(refined.knots_u(), u0, u1)?;
+    let columns = rectangle_indices(refined.knots_v(), v0, v1)?;
+    let net = refined.control_points();
+    let mut points = Vec::new();
+    for row in net.get(rows)? {
+        points.extend_from_slice(row.get(columns.clone())?);
+    }
+    Some(points)
+}
+
+/// Knots closer than this count as one, as knot insertion counts them.
+const RECTANGLE_KNOT_EPS: f64 = 1e-15;
+
+/// The control indices whose basis functions reach `[a, b]` once both ends
+/// are knots of multiplicity at least `degree`: from the point the curve
+/// passes through at `a` to the one at `b`, each one before the first knot
+/// at its value (at a clamped start, the first point). An end whose knot
+/// has multiplicity `degree + 1` inside the domain adds its other side's
+/// point too, which only widens the hull.
+fn rectangle_indices(knots: &[f64], a: f64, b: f64) -> Option<std::ops::RangeInclusive<usize>> {
+    let through = |at: f64| {
+        knots
+            .iter()
+            .filter(|&&knot| knot < at - RECTANGLE_KNOT_EPS)
+            .count()
+            .saturating_sub(1)
+    };
+    let (first, last) = (through(a), through(b));
+    (first <= last).then_some(first..=last)
+}
+
+/// A copy of `surface` over the knot spans the rectangle between `u` and
+/// `v`'s values meets in each direction, with the rows, columns and knots
+/// those spans use (the same surface there); `None` when the rectangle
+/// leaves the parameter domain or meets more than [`MAX_RECTANGLE_SPANS`].
+fn local_patch(surface: &NurbsSurface, u: (f64, f64), v: (f64, f64)) -> Option<NurbsSurface> {
+    let span_range = |knots: &[f64], degree: usize, count: usize, (a, b): (f64, f64)| {
+        let (low, high) = (a.min(b), a.max(b));
+        let (start, end) = (knots[degree], knots[count]);
+        if !(low.is_finite() && high.is_finite() && start <= low && high <= end) {
+            return None;
+        }
+        let first = remus_math::nurbs::basis::find_span(count, degree, low, knots);
+        let last = remus_math::nurbs::basis::find_span(count, degree, high, knots);
+        (last >= first && last - first < MAX_RECTANGLE_SPANS).then(|| (first - degree)..=last)
+    };
+    let net = surface.control_points();
+    let weights = surface.weights();
+    let (pu, pv) = (surface.degree_u(), surface.degree_v());
+    let rows = span_range(surface.knots_u(), pu, net.len(), u)?;
+    let columns = span_range(surface.knots_v(), pv, net.first()?.len(), v)?;
+    let knots_u = surface
+        .knots_u()
+        .get(*rows.start()..=*rows.end() + pu + 1)?
+        .to_vec();
+    let knots_v = surface
+        .knots_v()
+        .get(*columns.start()..=*columns.end() + pv + 1)?
+        .to_vec();
+    let points = net
+        .get(rows.clone())?
+        .iter()
+        .map(|row| row.get(columns.clone()).map(<[Point3]>::to_vec))
+        .collect::<Option<Vec<_>>>()?;
+    let weights = weights
+        .get(rows)?
+        .iter()
+        .map(|row| row.get(columns.clone()).map(<[f64]>::to_vec))
+        .collect::<Option<Vec<_>>>()?;
+    NurbsSurface::new(pu, pv, knots_u, knots_v, points, weights).ok()
 }
 
 /// `a − b`, with each periodic coordinate reduced to its nearest lift.
@@ -16322,8 +16425,8 @@ mod tests {
 
     /// #2262 review: a pcurve end on another sheet of the surface that maps
     /// onto the vertex exactly is not the vertex's UV. On a sheet folded
-    /// back on itself (`x` out to 1 and back), `(0, 0.5)` and `(2, 0.5)` are
-    /// one point, but the step between them crosses the fold; on a cylinder
+    /// back on itself (`x` out to 1 and back, once or twice), the ends of
+    /// the step are one point, but the step crosses the fold; on a cylinder
     /// a whole period is another lift of the parameter domain.
     #[test]
     fn a_pcurve_end_across_a_fold_or_a_period_is_not_held_in_model_space() {
@@ -16343,6 +16446,26 @@ mod tests {
             expected
         ));
 
+        // Re-check: a sheet folded back twice (`x` out to 1, back, out
+        // and back) maps both ends and the step's midpoint onto the vertex
+        // and has no speed at `expected`, so no sample sees the fold; the
+        // control net of the rectangle the step spans reaches `x = 1`.
+        let twice = ruled_sheet(&[0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0], 1.0);
+        for at in [3.0, 6.0] {
+            assert_eq!(
+                twice
+                    .evaluate(at, 0.5)
+                    .map(|point| (point - vertex).length()),
+                Some(0.0)
+            );
+        }
+        assert!(!pcurve_end_on_vertex(
+            &twice,
+            vertex,
+            Point2::new(6.0, 0.5),
+            expected
+        ));
+
         let cylinder = FaceSurface::Cylinder(
             remus_math::surfaces::CylindricalSurface::new(
                 Point3::new(0.0, 0.0, 0.0),
@@ -16358,6 +16481,126 @@ mod tests {
             Point2::new(std::f64::consts::TAU, 0.5),
             expected
         ));
+    }
+
+    /// #2262 re-check: a placement does not widen the ball. On a sheet
+    /// `1e15` out (`x = 1e15 + 16 u / 6`), a step to an end 16 mm along it
+    /// would fit a ball scaled by the coordinates' rounding; past the
+    /// envelope where that rounding passes the tolerance nothing is held.
+    #[test]
+    fn a_pcurve_end_far_past_the_placement_envelope_is_not_held() {
+        let far = ruled_sheet(&[1.0e15, 1.0e15 + 16.0], 6.0);
+        let vertex = Point3::new(1.0e15, 0.0, 0.5);
+        assert!(!pcurve_end_on_vertex(
+            &far,
+            vertex,
+            Point2::new(6.0, 0.5),
+            Point2::new(0.0, 0.5)
+        ));
+        // Just past the envelope (about 3.5e6), even a step of 1e-12 mm.
+        let past = ruled_sheet(&[4.0e6, 4.0e6 + 1.0], 1.0);
+        let vertex = Point3::new(4.0e6, 0.0, 0.5);
+        assert!(!pcurve_end_on_vertex(
+            &past,
+            vertex,
+            Point2::new(1.0e-12, 0.5),
+            Point2::new(0.0, 0.5)
+        ));
+    }
+
+    /// The rectangle's control net bounds the surface over the rectangle:
+    /// on a rational biquadratic surface of several uneven spans, every
+    /// sample of random rectangles (some of zero width, some on the domain's
+    /// ends, some on knots) lies in the box of the net
+    /// [`rectangle_control_net`] returns, and a zero-width rectangle's net
+    /// holds its surface point.
+    #[test]
+    fn the_rectangle_control_net_bounds_the_surface_over_the_rectangle() {
+        let knots_u = vec![0.0, 0.0, 0.0, 0.3, 0.5, 0.5, 1.2, 2.0, 2.0, 2.0];
+        let knots_v = vec![-1.0, -1.0, -1.0, 0.25, 1.0, 1.0, 1.0];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        let control_points: Vec<Vec<Point3>> = (0..7)
+            .map(|i| {
+                (0..4)
+                    .map(|j| Point3::new(i as f64, j as f64, 3.0 * next() - 1.5))
+                    .collect()
+            })
+            .collect();
+        let weights: Vec<Vec<f64>> = (0..7)
+            .map(|_| (0..4).map(|_| 0.2 + 2.0 * next()).collect())
+            .collect();
+        let surface = NurbsSurface::new(2, 2, knots_u, knots_v, control_points, weights).unwrap();
+        let pick = |t: f64, low: f64, high: f64, knots: &[f64]| {
+            if t < 0.15 {
+                low
+            } else if t < 0.3 {
+                knots[(t * 1000.0) as usize % knots.len()]
+            } else {
+                low + (high - low) * t
+            }
+        };
+        for case in 0..400 {
+            let knots_u = surface.knots_u().to_vec();
+            let knots_v = surface.knots_v().to_vec();
+            let u = (
+                pick(next(), 0.0, 2.0, &knots_u),
+                pick(next(), 0.0, 2.0, &knots_u),
+            );
+            let mut v = (
+                pick(next(), -1.0, 1.0, &knots_v),
+                pick(next(), -1.0, 1.0, &knots_v),
+            );
+            let mut u = u;
+            let point = case % 10 == 0;
+            if case % 5 == 0 {
+                v.1 = v.0;
+            }
+            if point {
+                u.1 = u.0;
+            }
+            let net = rectangle_control_net(&surface, u, v).unwrap();
+            let mut low = net[0];
+            let mut high = net[0];
+            for point in &net {
+                low = Point3::new(
+                    low.x().min(point.x()),
+                    low.y().min(point.y()),
+                    low.z().min(point.z()),
+                );
+                high = Point3::new(
+                    high.x().max(point.x()),
+                    high.y().max(point.y()),
+                    high.z().max(point.z()),
+                );
+            }
+            for a in 0..=8 {
+                for b in 0..=8 {
+                    let at_u = u.0 + (u.1 - u.0) * f64::from(a) / 8.0;
+                    let at_v = v.0 + (v.1 - v.0) * f64::from(b) / 8.0;
+                    let point = surface.evaluate(at_u, at_v);
+                    for axis in 0..3 {
+                        assert!(
+                            point.0[axis] >= low.0[axis] - 1e-12
+                                && point.0[axis] <= high.0[axis] + 1e-12,
+                            "case {case}: {u:?} {v:?} at ({at_u}, {at_v})"
+                        );
+                    }
+                }
+            }
+            if point {
+                let point = surface.evaluate(u.0, v.0);
+                assert!(net.iter().any(|corner| (*corner - point).length() <= 1e-12));
+            }
+        }
+        // Past the domain, or across more spans than the cap, no net.
+        assert!(rectangle_control_net(&surface, (-0.1, 0.5), (0.0, 0.0)).is_none());
+        assert!(rectangle_control_net(&surface, (0.5, 0.5), (0.0, 1.5)).is_none());
     }
 
     /// A declared range is the pcurve's own trace: its ends may sit a whole
