@@ -356,7 +356,10 @@ fn loop_is_simple_inner(topo: &Topology, wire: WireId, normal: Vec3) -> Option<b
                     sweep,
                 })
             }
-            _ => return Some(false),
+            EdgeCurve::Ellipse(_)
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::Hyperbola(_) => return Some(false),
         };
         for vertex in [edge.start(), edge.end()] {
             *degree.entry(vertex).or_default() += 1;
