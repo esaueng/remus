@@ -44,10 +44,12 @@ pub fn gauss_legendre_points(order: usize) -> &'static [GaussPoint] {
 /// A Gauss–Kronrod pair on [-1, 1]: the `m`-point Gauss-Legendre rule and
 /// its `(2m + 1)`-point Kronrod extension, which reuses every Gauss node.
 ///
-/// One set of `2m + 1` evaluations gives both the Kronrod value (exact for
-/// polynomials of degree `3m + 1`) and the Gauss value (degree `2m - 1`);
-/// their difference estimates the error of the cruder one. The estimate is
-/// not a bound.
+/// One set of `2m + 1` evaluations gives both the Kronrod value and the
+/// Gauss value; their difference estimates the error of the cruder one. The
+/// estimate is not a bound. The mathematical rules are exact for polynomials
+/// of degree `3m + 1` and `2m - 1`; the tabulated `f64` rules are exact to
+/// rounding (the Gauss nodes keep the kernel's 15-digit literals, which
+/// costs up to about `5e-16` on the highest monomials).
 #[derive(Debug, Clone, Copy)]
 pub struct KronrodRule {
     /// The `2m + 1` Kronrod nodes in increasing order, with Kronrod weights.
@@ -1224,6 +1226,36 @@ mod tests {
                 "m = {m}: Gauss error {} vs closed form {miss}",
                 exact - g
             );
+        }
+    }
+
+    /// Every Legendre polynomial `P_k`, `1 <= k <= 3m + 1`, integrates to
+    /// zero under the Kronrod rule of order `m`. Unlike the monomials, whose
+    /// high powers are tiny inside the interval, `P_k` stays of order one
+    /// there, so a weight perturbation the monomial test cannot see (say
+    /// `1e-11 × [1, -4, 6, -4, 1]` on the central weights of `m = 20`) shows.
+    #[test]
+    fn kronrod_rules_integrate_legendre_polynomials() {
+        for m in 1..=MAX_ORDER {
+            let rule = gauss_kronrod_points(m);
+            let mut worst = 0.0_f64;
+            for k in 1..=(3 * m + 1) {
+                let integral: f64 = rule
+                    .kronrod
+                    .iter()
+                    .map(|p| {
+                        let (mut low, mut high) = (1.0, p.x);
+                        for j in 1..k {
+                            let j = j as f64;
+                            (low, high) =
+                                (high, ((2.0 * j + 1.0) * p.x * high - j * low) / (j + 1.0));
+                        }
+                        p.w * high
+                    })
+                    .sum();
+                worst = worst.max(integral.abs());
+            }
+            assert!(worst < 1e-14, "m = {m}: a Legendre integral is {worst:e}");
         }
     }
 
