@@ -780,10 +780,10 @@ fn volumes_the_rule_cannot_sum_serve_alike_in_either_order() {
 /// (area `6 (1 − π / 64)`), the volume about `z = 9.453e307` is past `f64`
 /// and about `z = 3e307` it is `−5.7e307`. An entry primed about the first,
 /// volume or full, stored `−∞`, and moving infinity served `−∞` about the
-/// second. An entry whose volume is not finite is never moved: the cache
-/// integrates the request afresh.
+/// second. Only a finite move is served: otherwise the cache integrates the
+/// request afresh.
 #[test]
-fn an_infinite_volume_term_is_never_moved() {
+fn only_finite_moved_volume_terms_are_served() {
     face_integrator::with_error_control_forced(|| {
         let mut topo = Topology::new();
         let face = holed_weighted_plane(&mut topo, 6f64.sqrt(), 10.0);
@@ -825,6 +825,30 @@ fn an_infinite_volume_term_is_never_moved() {
             );
             assert_eq!(served.area.to_bits(), cold.area.to_bits(), "full {full}");
         }
+
+        // Round 6: a finite entry about a reference whose shift to the next
+        // overflows (`x` from `1e308` to `−1e308`) read `∞ · 0 = NaN`
+        // against the zero `x` component of the vector area. The cache
+        // integrates it afresh, as cold: past `f64`.
+        let mut cache = FaceIntegralCache::new();
+        for reference in [
+            past,
+            Point3::new(1e308, 0.0, 3e307),
+            Point3::new(-1e308, 0.0, 9.5e307),
+        ] {
+            let served = cache
+                .integrate_face_volume_about(&topo, face, 2, reference)
+                .unwrap();
+            let cold = cold_volume_at(&topo, face, 2, reference);
+            assert_eq!(
+                served.volume.to_bits(),
+                cold.volume.to_bits(),
+                "{reference:?}: served {:e}, cold {:e}",
+                served.volume,
+                cold.volume
+            );
+        }
+        assert_eq!(cache.stats().rereferenced, 0);
     });
 }
 

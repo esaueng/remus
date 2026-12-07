@@ -492,12 +492,6 @@ impl Request {
                 if value.reference_bound {
                     return None;
                 }
-                // A volume past `f64` about the entry's reference may fit
-                // about this one, and infinity cannot be moved: integrate
-                // it afresh.
-                if !value.contribution.volume.is_finite() {
-                    return None;
-                }
                 let flux = value.flux?;
                 // The face is the entry's translated by `δ` (zero for an
                 // exact match), so about `reference` it reads what the
@@ -505,6 +499,13 @@ impl Request {
                 let delta = key.anchor - entry.key.anchor;
                 let shift = (reference - value.reference) - delta;
                 let volume = face_integrator::moved_volume(value.contribution.volume, shift, flux);
+                // Only a finite move is served. An entry past `f64` about its
+                // reference may fit about this one, and infinity cannot be
+                // moved; a shift that overflows reads `∞ · 0 = NaN` against a
+                // zero component of the vector area. Integrate those afresh.
+                if !volume.is_finite() {
+                    return None;
+                }
                 let rank = if found == Match::Exact {
                     Rank::Rereferenced
                 } else {
