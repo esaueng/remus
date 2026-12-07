@@ -2476,39 +2476,83 @@ fn merge_declared_units(
     Ok((length.map(|(_, f)| f), angle.map(|(_, f)| f)))
 }
 
-/// Every 3D `GEOMETRIC_REPRESENTATION_CONTEXT`, simple or one component of a
-/// complex instance.
-fn geometric_3d_contexts(entities: &HashMap<u64, StepEntity<'_>>) -> Vec<u64> {
+/// Every `GEOMETRIC_REPRESENTATION_CONTEXT`, simple or one component of a
+/// complex instance, that may be three-dimensional.
+///
+/// The guard this feeds keeps a unit conflict refused, so it errs towards
+/// including a context. Each candidate is read in its token-canonical form
+/// (see [`canonical_tokens`]), so a keyword split across lines or written in
+/// lower case is still found, and a dimension is excluded only when it reads
+/// as an integer other than 3 (`+3` and `03` are 3; `$` or anything
+/// unreadable stays in).
+fn geometric_3d_contexts(entities: &HashMap<u64, StepEntity<'_>>) -> HashSet<u64> {
     const MARKER: &str = "GEOMETRIC_REPRESENTATION_CONTEXT";
-    let mut found: Vec<u64> = entities
+    entities
         .iter()
         .filter(|(_, entity)| {
-            if entity.is_complex() {
-                entity.attrs_str().contains(MARKER)
-            } else {
-                entity.type_str().eq_ignore_ascii_case(MARKER)
-            }
+            // Only these kinds can spell the keyword: a known simple type
+            // other than the context has its own exact token.
+            matches!(
+                entity.kind,
+                EntityKind::GeometricRepresentationContext
+                    | EntityKind::Complex
+                    | EntityKind::Unknown
+            )
         })
         .filter(|(_, entity)| {
-            // The dimension is the subtype's own (last) attribute: the
-            // whole group of a complex component, the third attribute of a
-            // simple instance.
-            let dimension = |attrs: &str| {
-                matches!(
-                    split_attr_slots(attrs).last(),
-                    Some(AttrSlot::Other(value)) if value.trim() == "3"
-                )
-            };
-            if entity.is_complex() {
-                balanced_group_after(entity.attrs_str(), MARKER).is_some_and(dimension)
-            } else {
-                dimension(entity.attrs_str())
+            let text = canonical_tokens(&entity_text(entity));
+            let mut from = 0;
+            while let Some(offset) = text[from..].find(MARKER) {
+                let at = from + offset;
+                from = at + MARKER.len();
+                // A component starts the text or follows its complex
+                // instance's parenthesis or the component before it.
+                let starts_token = text[..at]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+                if !starts_token || !text[from..].starts_with('(') {
+                    continue;
+                }
+                let Some(group) = balanced_group_after(&text[at..], MARKER) else {
+                    // An unbalanced component cannot be read: keep it.
+                    return true;
+                };
+                // The dimension is the subtype's own (last) attribute: the
+                // whole group of a complex component, the third attribute of
+                // a simple instance.
+                let two_or_less = matches!(
+                    split_attr_slots(group).last(),
+                    Some(AttrSlot::Other(value))
+                        if value.parse::<i64>().is_ok_and(|dimension| dimension != 3)
+                );
+                if !two_or_less {
+                    return true;
+                }
             }
+            false
         })
         .map(|(&id, _)| id)
-        .collect();
-    found.sort_unstable();
-    found
+        .collect()
+}
+
+/// `text` with ASCII whitespace dropped and letters uppercased outside
+/// string literals. ISO 10303-21 lets a line break fall inside a token, so
+/// this is the one reading of a keyword that every spelling shares.
+fn canonical_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_string = false;
+    for c in text.chars() {
+        if c == '\'' {
+            in_string = !in_string;
+            out.push(c);
+        } else if in_string {
+            out.push(c);
+        } else if !c.is_ascii_whitespace() {
+            out.push(c.to_ascii_uppercase());
+        }
+    }
+    out
 }
 
 /// The ids among `candidates` that an entity's attributes reference,
@@ -21968,6 +22012,61 @@ REPRESENTATION_CONTEXT('','') );\n\
         let entities = parse_step_entities(&resolved, ImportLimits::default()).unwrap();
         let scale = required_unit_scale(&entities).unwrap();
         assert!((scale.length - 25.4).abs() < 1e-12, "{scale:?}");
+    }
+
+    #[test]
+    fn an_unread_context_in_use_is_found_in_any_spelling() {
+        // Review of #2225: the inch context in use is unread here because
+        // the conflict guard must also hold for a context whose units this
+        // pass cannot see. Each spelling below is the same 3D context; each
+        // must keep the conflict refused rather than drop to millimetres.
+        let units = "\
+#1 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.CENTI.,.METRE.) );\n\
+#2 = LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.54),#1);\n\
+#3 = ( CONVERSION_BASED_UNIT('INCH',#2) LENGTH_UNIT() NAMED_UNIT(*) );\n\
+#4 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#3)) \
+REPRESENTATION_CONTEXT('','') );\n\
+#5 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n\
+#6 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#5)) \
+REPRESENTATION_CONTEXT('','') );\n\
+#7 = SHAPE_REPRESENTATION('',(),#4);\n\
+#9 = SHAPE_REPRESENTATION('',(),#8);\n";
+        for context in [
+            "#8 = GEOMETRIC_REPRESENTATION_CONTEXT('','',+3);",
+            "#8 = GEOMETRIC_REPRESENTATION_CONTEXT('','',03);",
+            "#8 = GEOMETRIC_REPRESENTATION_CONTEXT('','',$);",
+            "#8 = GEOMETRIC_REPRESENTATION_\nCONTEXT('','',3);",
+            "#8 = geometric_representation_context('','',3);",
+            "#8 = ( GEOMETRIC_REPRESENTATION_CONTEXT(+3) REPRESENTATION_CONTEXT('','') );",
+            "#8 = ( GEOMETRIC_REPRESENTATION_CONTEXT( 03 ) REPRESENTATION_CONTEXT('','') );",
+            "#8 = ( GEOMETRIC_REPRESENTATION_\r\nCONTEXT(3) REPRESENTATION_CONTEXT('','') );",
+            "#8 = ( REPRESENTATION_CONTEXT('','') geometric_representation_context(3) );",
+        ] {
+            let text = step_file(&format!("{units}{context}"));
+            let entities = parse_step_entities(&text, ImportLimits::default()).unwrap();
+            let err = required_unit_scale(&entities)
+                .map_or_else(|err| err.to_string(), |scale| format!("{scale:?}"));
+            assert!(
+                err.contains("conflicting length units"),
+                "{context:?} resolved past the conflict: {err}"
+            );
+        }
+
+        // A context that reads as two-dimensional is not one the solid's
+        // length unit applies to, so the unused millimetre one is dropped.
+        for context in [
+            "#8 = GEOMETRIC_REPRESENTATION_CONTEXT('','',2);",
+            "#8 = ( GEOMETRIC_REPRESENTATION_CONTEXT(+2) PARAMETRIC_REPRESENTATION_CONTEXT() \
+             REPRESENTATION_CONTEXT('','') );",
+        ] {
+            let text = step_file(&format!("{units}{context}"));
+            let entities = parse_step_entities(&text, ImportLimits::default()).unwrap();
+            let scale = required_unit_scale(&entities).unwrap();
+            assert!(
+                (scale.length - 25.4).abs() < 1e-12,
+                "{context:?}: {scale:?}"
+            );
+        }
     }
 
     #[test]
