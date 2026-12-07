@@ -1557,7 +1557,7 @@ fn declared_cavity_faces_are_read_as_a_cavity_shell() {
     assert!(!validate_solid(&topo, stored).unwrap().is_valid());
 
     // A declared component still has to be closed.
-    let mut open = outer_faces.clone();
+    let mut open = outer_faces;
     open.extend(&inner_faces[1..]);
     let open_shell = topo.add_shell(Shell::new(open).unwrap());
     let leaky = topo.add_solid(Solid::new(open_shell, Vec::new()));

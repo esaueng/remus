@@ -2919,7 +2919,7 @@ pub fn shell_signed_volume(
 /// [`shell_signed_volume`] over an explicit set of faces: one closed
 /// component of a shell that stores several (a `shell` hollow's cavity skin
 /// beside its outside skin), about the faces' own reference.
-pub(crate) fn faces_signed_volume(
+pub fn faces_signed_volume(
     topo: &Topology,
     faces: &[remus_topology::face::FaceId],
     gauss_order: usize,

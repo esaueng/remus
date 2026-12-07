@@ -2,6 +2,7 @@
 //!
 //! Performs structural and geometric validation on solids.
 
+use remus_math::compact_sort::CompactSort;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
@@ -1203,23 +1204,33 @@ fn validate_solid_observed(
         });
     }
 
-    // Components made wholly of declared cavity faces.
-    let cavity_components: Vec<&[FaceId]> = if cavity_faces.is_empty() {
+    // Components made wholly of declared cavity faces. `components` comes in
+    // hash order, so each is put in face-index order, and the list by its
+    // first face: the signed volume is summed in that order, and a sum within
+    // a rounding of the floor must not change its verdict from run to run.
+    let cavity_components: Vec<Vec<FaceId>> = if cavity_faces.is_empty() {
         Vec::new()
     } else {
         let declared: std::collections::HashSet<usize> =
             cavity_faces.iter().map(|f| f.index()).collect();
-        components
+        let mut wholly: Vec<Vec<FaceId>> = components
             .iter()
             .filter(|c| c.iter().all(|f| declared.contains(&f.index())))
-            .map(Vec::as_slice)
-            .collect()
+            .map(|c| {
+                let mut c = c.clone();
+                c.compact_sort_unstable_by_key(|f| f.index());
+                c
+            })
+            .collect();
+        wholly.compact_sort_unstable_by_key(|c| c.first().map(|f| f.index()));
+        wholly
     };
+    let cavity_slices: Vec<&[FaceId]> = cavity_components.iter().map(Vec::as_slice).collect();
     issues.extend(shell_orientation_issues(
         topo,
         solid,
         options.orientation,
-        &cavity_components,
+        &cavity_slices,
         observe,
     )?);
 
