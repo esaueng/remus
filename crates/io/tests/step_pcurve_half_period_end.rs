@@ -305,3 +305,53 @@ fn a_pcurve_used_from_half_a_period_off_its_first_pole_imports() {
         assert!((volume - VOLUME).abs() <= 1e-9 * VOLUME, "{volume}");
     }
 }
+
+/// The lift retry spends the same import budget as every projection, and
+/// a budget it runs out of is reported as such: at every entity budget up
+/// to the one the import needs, the half cylinder either imports or
+/// refuses with `LimitExceeded`, never with the first lift's miss. Two
+/// solid roots sharing its shell spend twice the budget.
+#[test]
+fn a_spent_budget_in_the_lift_retry_is_reported_as_a_limit() {
+    use remus_io::step::reader::read_step_with_limits;
+    use remus_io::{ImportLimits, IoError};
+    for reversed in [false, true] {
+        let one = half_cylinder(reversed);
+        // A second `MANIFOLD_SOLID_BREP` root on the same shell.
+        let shell = one
+            .lines()
+            .find_map(|line| {
+                line.split_once(" = CLOSED_SHELL")
+                    .map(|(id, _)| id.to_string())
+            })
+            .unwrap();
+        let two = one.replacen(
+            "ENDSEC;\nEND-ISO",
+            &format!(
+                "#99990 = MANIFOLD_SOLID_BREP('again',{shell});\n\
+#99991 = SHAPE_REPRESENTATION('again',(#99990),#99992);\n\
+#99992 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) REPRESENTATION_CONTEXT('','') );\n\
+ENDSEC;\nEND-ISO"
+            ),
+            1,
+        );
+        for step in [one, two] {
+            let mut imported = false;
+            for budget in 1..=600 {
+                let limits = ImportLimits {
+                    max_model_entities: budget,
+                    ..ImportLimits::default()
+                };
+                match read_step_with_limits(&step, &mut Topology::new(), limits) {
+                    Ok(_) => {
+                        imported = true;
+                        break;
+                    }
+                    Err(IoError::LimitExceeded { .. }) => {}
+                    Err(error) => panic!("budget {budget}: {error}"),
+                }
+            }
+            assert!(imported, "the half cylinder imports within 600 entities");
+        }
+    }
+}

@@ -11459,7 +11459,9 @@ fn derive_pcurve_range(
                 };
                 match project_ends(expected_start, expected_end) {
                     Ok(range) => range,
-                    Err(miss) if periodic.0 || periodic.1 => {
+                    // Only a miss is retried: a spent import budget is
+                    // returned as it is.
+                    Err(miss @ IoError::ParseError { .. }) if periodic.0 || periodic.1 => {
                         // The ends were lifted next to the curve's first
                         // pole, which ties when the use starts half a period
                         // from it. Lifting both ends by the same whole
@@ -11473,10 +11475,14 @@ fn derive_pcurve_range(
                             if shift.length() == 0.0 {
                                 continue;
                             }
-                            if let Ok(range) = project_ends(lifted, expected_end + shift) {
-                                (expected_start, expected_end) = (lifted, expected_end + shift);
-                                found = Ok(range);
-                                break;
+                            match project_ends(lifted, expected_end + shift) {
+                                Ok(range) => {
+                                    (expected_start, expected_end) = (lifted, expected_end + shift);
+                                    found = Ok(range);
+                                    break;
+                                }
+                                Err(IoError::ParseError { .. }) => {}
+                                Err(error) => return Err(error),
                             }
                         }
                         found?
