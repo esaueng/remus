@@ -35,14 +35,15 @@
 //! A boss tangent to a block side needs it: the strip's cap on the block's
 //! top meets that top where the tangency pinches it to a point. The shrink
 //! path is taken only when it builds the source's own reading
-//! ([`detour_keeps_the_reading`]): the growth the strip keeps lies in the
-//! block, and any side the growth adds only narrows the prism over air.
+//! ([`detour_keeps_the_reading`]): the growth the strip keeps lies in
+//! source material, and any side the growth adds strips only air.
 //!
 //! The order matters to the boolean engine: a cutter or tool whose cap plane
 //! meets the old partial wall along its rim leaves the section circle whole
 //! across the wall's angular gap and fails shell assembly, so the witness
 //! never fuses onto the old wall or cuts across it with a plane.
 
+use remus_check::classify::{ClassifyOptions, PointClassification, PreparedSolid};
 use remus_math::compact_sort::CompactSort;
 use remus_math::surfaces::CylindricalSurface;
 use remus_math::tolerance::Tolerance;
@@ -157,6 +158,27 @@ pub(super) fn build_detour(
 ) -> Result<(Topology, SolidId), Disagreement> {
     let plan = plan_witness(source, solid, face, cylinder, new_radius)?;
     detour(source, solid, &plan)
+}
+
+/// The shrink [`detour`]'s guard on `face`'s wall, read as if its grown wall
+/// kept the old wall's sides, without building anything (a part whose
+/// detour fuse the boolean engine refuses still has its guard read).
+#[cfg(test)]
+pub(super) fn detour_guard(
+    source: &Topology,
+    solid: SolidId,
+    face: FaceId,
+    cylinder: &CylindricalSurface,
+    new_radius: f64,
+) -> Result<(), Disagreement> {
+    let plan = plan_witness(source, solid, face, cylinder, new_radius)?;
+    detour_keeps_the_reading(
+        source,
+        solid,
+        &plan,
+        &plan.reading,
+        plan.reading.radius * (1.0 + DETOUR_GROWTH),
+    )
 }
 
 /// A witness one rung built, kept for the next rung of the same edit. The
@@ -382,21 +404,29 @@ fn detour(
 /// Whether the shrink [`detour`] builds the source's own reading. Within the
 /// strip's reach it builds `((S ∪ G) ∩ P') ∪ N`, where `G` is the growth to
 /// `grown` and `P'` the prism the grown wall's sides span (`grown`'s
-/// reading), against the reading's `(S ∩ P) ∪ N`. They agree when:
+/// reading), against the reading's `(S ∩ P) ∪ N`. They agree when `P'`
+/// keeps every side plane of `P` at its levels and adds only planes the old
+/// boss lies wholly behind (a block side the wall was tangent to, or missed,
+/// that the growth crosses), and two regions read as follows:
 ///
-/// - `P' ⊆ P`: `P'` keeps every side plane of `P`, at its levels, and adds
-///   only planes the old boss lies wholly behind (a block side the wall was
-///   tangent to, or missed, that the growth crosses);
-/// - the growth `P'` keeps lies in source material: no source face meets
-///   `G` inside `P'`, but faces on a side plane or a level, so the growth
-///   there lies in the block behind the sides;
-/// - what the added planes cut off holds no source material: no source face
-///   meets `P` beyond an added plane within the strip's reach, but faces on a
-///   side plane or a level, so that region is air, as it is just beyond the
-///   block side on the added plane.
+/// - `D` (what the growth keeps): the points within `grown` of the axis,
+///   inside `P'` and between the levels `G` and `P'` share must all be
+///   source material, so `G` adds nothing there. No source face other than
+///   the old wall may meet `D`, no edge of the old wall may run inside it on
+///   the old radius, and a point just outside the old wall in every arc of
+///   the old radius inside `P'` must classify inside the source. With no
+///   face inside `D` and the wall wholly in or out of each such arc, `D` is
+///   one convex block of material or the wall bounds air in it, and the
+///   points tell which.
+/// - `B_i`, for each added plane: the points within the strip's reach,
+///   inside `P`, beyond the added plane and between the strip's levels must
+///   all be air, so the strip takes nothing of the source there. No source
+///   face other than the old wall (wholly behind the plane) may meet it, and
+///   one of its points must classify outside the source.
 ///
-/// Faces are read from conservative boxes, so a face near either region
-/// declines; the old wall is the reading's own.
+/// Each region is read shrunk by the level band, faces from conservative
+/// boxes (and a planar face from its plane), so a face near a region
+/// declines rather than passes.
 fn detour_keeps_the_reading(
     source: &Topology,
     solid: SolidId,
@@ -419,121 +449,409 @@ fn detour_keeps_the_reading(
     let on = level_band(reading);
     if added
         .iter()
-        .any(|&[_, _, offset]| offset < reading.radius - on)
+        .any(|&[nu, nv, offset]| offset < reading.radius * nu.hypot(nv) - on)
     {
         return refuse("detour: the grown wall's sides cut into the old boss");
     }
     let margin = reading.reach.mul_add(1e-4, 1e-6);
-    let levels = [
-        prism.levels[0],
-        prism.levels[1],
-        reading.levels[0],
-        reading.levels[1],
-    ];
-    let [lo, hi] = [
-        prism.levels[0].max(reading.levels[0] - reading.over),
-        prism.levels[1].min(reading.levels[1] + reading.over),
-    ];
-    let side = |[nu, nv, offset]: [f64; 3], [x, y, _]: [f64; 3]| nu.mul_add(x, nv * y) - offset;
+    let kept = Region {
+        planes: prism.planes.iter().chain(&added).copied().collect(),
+        levels: [
+            prism.levels[0].max(reading.levels[0]),
+            prism.levels[1].min(reading.levels[1]),
+        ],
+        reach: radius + margin,
+    };
+    let stripped: Vec<Region> = added
+        .iter()
+        .map(|&[nu, nv, offset]| Region {
+            planes: prism
+                .planes
+                .iter()
+                .copied()
+                .chain(std::iter::once([-nu, -nv, -offset]))
+                .collect(),
+            levels: [
+                prism.levels[0].max(reading.levels[0] - reading.over),
+                prism.levels[1].min(reading.levels[1] + reading.over),
+            ],
+            reach: reading.reach + margin,
+        })
+        .collect();
+    let reader = Frame { reading, on };
+
     for face in remus_topology::explorer::solid_faces(source, solid)? {
         if face == plan.face {
             continue;
         }
-        let bounds = crate::measure::face_bounding_box(source, face)?;
-        let corners: Vec<[f64; 3]> = (0..8)
-            .map(|corner| {
-                let pick = |bit: usize, low: f64, high: f64| {
-                    if corner & bit == 0 { low } else { high }
-                };
-                let d = Point3::new(
-                    pick(1, bounds.min.x(), bounds.max.x()),
-                    pick(2, bounds.min.y(), bounds.max.y()),
-                    pick(4, bounds.min.z(), bounds.max.z()),
-                ) - reading.origin;
-                [d.dot(reading.u), d.dot(reading.v), d.dot(reading.axis)]
-            })
-            .collect();
-        let (w_min, w_max) = corners
-            .iter()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), c| {
-                (a.min(c[2]), b.max(c[2]))
-            });
-        let on_plane = prism.planes.iter().chain(&added).any(|&plane| {
-            corners
-                .iter()
-                .all(|&corner| side(plane, corner).abs() <= on)
-        });
-        let on_level = levels
-            .iter()
-            .any(|&level| (w_min - level).abs() <= on && (w_max - level).abs() <= on);
-        let outside = w_max < lo - on
-            || w_min > hi + on
-            || prism
-                .planes
-                .iter()
-                .any(|&plane| corners.iter().all(|&corner| side(plane, corner) > on));
-        if on_plane || on_level || outside {
-            continue;
-        }
-        let radial = super::wall_boolean::hull_distance_from_axis(&corners);
-        if radial < radius + margin {
+        let extent = reader.face_extent(source, face)?;
+        if kept.may_meet(&extent, on) {
             return refuse("detour: a source face meets the growth the strip keeps");
         }
-        let beyond_added = added
-            .iter()
-            .any(|&plane| corners.iter().any(|&corner| side(plane, corner) > -on));
-        if radial < reading.reach + margin && beyond_added {
+        if stripped.iter().any(|region| region.may_meet(&extent, on)) {
             return refuse("detour: a source face meets what the grown wall's sides strip");
+        }
+    }
+
+    let classifier = PreparedSolid::prepare(source, solid)
+        .map_err(|error| Disagreement(format!("classifier preparation failed: {error}")))?;
+    let options = ClassifyOptions {
+        tolerance: on,
+        ..ClassifyOptions::default()
+    };
+    let classify = |[x, y, w]: [f64; 3]| {
+        classifier
+            .classify_point(
+                reading.origin + reading.u * x + reading.v * y + reading.axis * w,
+                &options,
+            )
+            .map_err(|error| Disagreement(format!("classification failed: {error}")))
+    };
+
+    if kept.levels[1] - kept.levels[0] > 2.0 * on {
+        let wall = source.face(plan.face)?;
+        for wire in std::iter::once(wall.outer_wire()).chain(wall.inner_wires().iter().copied()) {
+            for oriented in source.wire(wire)?.edges() {
+                let extent = reader.edge_extent(source, oriented.edge())?;
+                if kept.may_meet(&extent, on) {
+                    return refuse("detour: the old wall's boundary runs inside the growth kept");
+                }
+            }
+        }
+        let mid = 0.5 * (kept.levels[0] + kept.levels[1]);
+        let arcs = kept.arcs_inside(reading.radius, on);
+        if arcs.is_empty() {
+            return refuse("detour: no arc of the old wall's circle lies in the prism kept");
+        }
+        for angle in arcs {
+            // Halfway from the old wall to the growth or to the nearest
+            // side ahead along the ray, whichever comes first.
+            let (sin, cos) = angle.sin_cos();
+            let ahead = kept
+                .planes
+                .iter()
+                .filter_map(|&[nu, nv, offset]| {
+                    let rate = nu.mul_add(cos, nv * sin);
+                    (rate > 0.0).then(|| (offset - on) / rate)
+                })
+                .fold(radius, f64::min);
+            let probe = 0.5 * (reading.radius + ahead);
+            let point = [probe * cos, probe * sin];
+            if probe - reading.radius <= 2.0 * on || !kept.strictly_inside(point, on) {
+                return refuse("detour: the growth kept has no probe clear of its sides");
+            }
+            if classify([point[0], point[1], mid])? != PointClassification::Inside {
+                return refuse("detour: the growth kept is not all source material");
+            }
+        }
+    }
+
+    for region in &stripped {
+        if region.levels[1] - region.levels[0] <= 2.0 * on {
+            continue;
+        }
+        let Some(point) = region.beyond_probe(reading.reach, on)? else {
+            continue;
+        };
+        let mid = 0.5 * (region.levels[0] + region.levels[1]);
+        if classify([point[0], point[1], mid])? != PointClassification::Outside {
+            return refuse("detour: the grown wall's sides strip source material");
         }
     }
     Ok(())
 }
 
+/// A region of the wall's frame [`detour_keeps_the_reading`] reads: the
+/// points inside every half-plane `n_u x + n_v y ≤ offset` of `planes`,
+/// between `levels` and nearer the axis than `reach`. Read shrunk by a band:
+/// a point belongs only when it is inside each by more than the band.
+struct Region {
+    planes: Vec<[f64; 3]>,
+    levels: [f64; 2],
+    reach: f64,
+}
+
+/// What [`Region::may_meet`] reads of a face or an edge, in the wall's
+/// frame: its conservative box's corners, its levels, a lower bound on its
+/// distance from the axis and, for a planar face, its plane
+/// `n_u x + n_v y + n_w w = offset` with `[n_u, n_v, n_w]` unit.
+struct Extent {
+    corners: Vec<[f64; 3]>,
+    levels: [f64; 2],
+    radial: f64,
+    plane: Option<[f64; 4]>,
+}
+
+fn side([nu, nv, offset]: [f64; 3], [x, y]: [f64; 2]) -> f64 {
+    nu.mul_add(x, nv * y) - offset
+}
+
+impl Region {
+    /// Whether the face or edge read as `extent` may meet the region shrunk
+    /// by `on`; `false` only when it provably does not.
+    fn may_meet(&self, extent: &Extent, on: f64) -> bool {
+        if extent.radial >= self.reach
+            || extent.levels[1] <= self.levels[0] + on
+            || extent.levels[0] >= self.levels[1] - on
+        {
+            return false;
+        }
+        let reach = self.reach;
+        let tallest = self.levels[0].abs().max(self.levels[1].abs());
+        !self.planes.iter().any(|&plane| {
+            let [nu, nv, _] = plane;
+            extent
+                .corners
+                .iter()
+                .all(|&[x, y, _]| side(plane, [x, y]) >= -on)
+                || extent.plane.is_some_and(|[fu, fv, fw, offset]| {
+                    // The face's plane within the region lies within the
+                    // band of this one, taken either way round.
+                    [1.0, -1.0].iter().any(|&sign: &f64| {
+                        let turn = sign.mul_add(fu, -nu).hypot(sign.mul_add(fv, -nv));
+                        let tilt = fw.abs() * tallest;
+                        turn.mul_add(reach, tilt) + sign.mul_add(offset, -plane[2]).abs() <= on
+                    })
+                })
+        })
+    }
+
+    /// Whether `point` is inside every half-plane by more than `on`.
+    fn strictly_inside(&self, point: [f64; 2], on: f64) -> bool {
+        self.planes.iter().all(|&plane| side(plane, point) < -on)
+    }
+
+    /// One angle in each arc of the circle of `radius` about the axis that
+    /// lies inside every half-plane by more than `on` (more than one in an
+    /// arc where the half-planes' crossings split it).
+    fn arcs_inside(&self, radius: f64, on: f64) -> Vec<f64> {
+        use std::f64::consts::TAU;
+        let mut breaks = Vec::new();
+        for &[nu, nv, offset] in &self.planes {
+            let length = nu.hypot(nv);
+            let bound = (offset - on) / (radius * length);
+            if bound <= -1.0 {
+                return Vec::new();
+            }
+            if bound < 1.0 {
+                let (direction, opening) = (nv.atan2(nu), bound.acos());
+                breaks.push((direction + opening).rem_euclid(TAU));
+                breaks.push((direction - opening).rem_euclid(TAU));
+            }
+        }
+        breaks.compact_sort_by(f64::total_cmp);
+        let middles: Vec<f64> = if breaks.is_empty() {
+            vec![0.0]
+        } else {
+            (0..breaks.len())
+                .map(|index| {
+                    let start = breaks[index];
+                    let end = if index + 1 < breaks.len() {
+                        breaks[index + 1]
+                    } else {
+                        breaks[0] + TAU
+                    };
+                    (start, end)
+                })
+                // Repeated crossings (a side plane read twice) bound no arc.
+                .filter(|&(start, end)| end - start > 1e-9)
+                .map(|(start, end)| 0.5 * (start + end))
+                .collect()
+        };
+        middles
+            .into_iter()
+            .filter(|&angle| {
+                let (sin, cos) = angle.sin_cos();
+                self.strictly_inside([radius * cos, radius * sin], on)
+            })
+            .collect()
+    }
+
+    /// A point inside the region (its last half-plane is the reversed added
+    /// plane): `None` when the region lies within the band of that plane, so
+    /// there is nothing to read; declined when no probe is found.
+    fn beyond_probe(&self, reach: f64, on: f64) -> Result<Option<[f64; 2]>, Disagreement> {
+        let Some(&[nu, nv, offset]) = self.planes.last() else {
+            return Ok(None);
+        };
+        let length = nu.hypot(nv);
+        let (nu, nv, offset) = (-nu / length, -nv / length, -offset / length);
+        if reach - offset <= 2.0 * on {
+            return Ok(None);
+        }
+        let depth = 0.5 * (offset + reach);
+        let half = depth.mul_add(-depth, reach * reach).max(0.0).sqrt();
+        [0.0, 0.5, -0.5, 0.9, -0.9]
+            .iter()
+            .map(|&along| {
+                [
+                    nu.mul_add(depth, -nv * along * half),
+                    nv.mul_add(depth, nu * along * half),
+                ]
+            })
+            .find(|&point| point[0].hypot(point[1]) < reach && self.strictly_inside(point, on))
+            .map_or_else(
+                || refuse("detour: what the grown wall's sides strip has no probe"),
+                |point| Ok(Some(point)),
+            )
+    }
+}
+
+/// Reads faces and edges in the wall's frame for [`Region::may_meet`].
+struct Frame<'a> {
+    reading: &'a Reading,
+    on: f64,
+}
+
+impl Frame<'_> {
+    fn local(&self, point: Point3) -> [f64; 3] {
+        let d = point - self.reading.origin;
+        [
+            d.dot(self.reading.u),
+            d.dot(self.reading.v),
+            d.dot(self.reading.axis),
+        ]
+    }
+
+    fn box_extent(&self, min: Point3, max: Point3) -> Extent {
+        let corners: Vec<[f64; 3]> = (0..8)
+            .map(|corner| {
+                let pick = |bit: usize, low: f64, high: f64| {
+                    if corner & bit == 0 { low } else { high }
+                };
+                self.local(Point3::new(
+                    pick(1, min.x(), max.x()),
+                    pick(2, min.y(), max.y()),
+                    pick(4, min.z(), max.z()),
+                ))
+            })
+            .collect();
+        let levels = corners
+            .iter()
+            .fold([f64::INFINITY, f64::NEG_INFINITY], |[a, b], c| {
+                [a.min(c[2]), b.max(c[2])]
+            });
+        let radial = super::wall_boolean::hull_distance_from_axis(&corners);
+        Extent {
+            corners,
+            levels,
+            radial,
+            plane: None,
+        }
+    }
+
+    /// A face's extent from its conservative box; a planar face also by its
+    /// plane, which narrows the levels of one across the axis.
+    fn face_extent(&self, topo: &Topology, face: FaceId) -> Result<Extent, Disagreement> {
+        let bounds = crate::measure::conservative_face_set_bounding_box(topo, &[face])?;
+        let mut extent = self.box_extent(bounds.min, bounds.max);
+        let data = topo.face(face)?;
+        let FaceSurface::Plane { normal, .. } = data.surface() else {
+            return Ok(extent);
+        };
+        let normal = unit(*normal)?;
+        let Some(oriented) = topo.wire(data.outer_wire())?.edges().first().copied() else {
+            return Ok(extent);
+        };
+        let [x, y, w] = self.local(topo.vertex(topo.edge(oriented.edge())?.start())?.point());
+        let [nu, nv, nw] = [
+            normal.dot(self.reading.u),
+            normal.dot(self.reading.v),
+            normal.dot(self.reading.axis),
+        ];
+        let offset = nu.mul_add(x, nv.mul_add(y, nw * w));
+        if nw.abs() > 0.5 {
+            // Across the axis: within the reach its level departs from the
+            // level on the axis by at most the tilt times the reach.
+            let level = offset / nw;
+            let spread = nu.hypot(nv) * self.reading.reach / nw.abs() + self.on;
+            extent.levels = [
+                extent.levels[0].max(level - spread),
+                extent.levels[1].min(level + spread),
+            ];
+        }
+        extent.plane = Some([nu, nv, nw, offset]);
+        Ok(extent)
+    }
+
+    /// An edge's extent from its certified span bound; a circle about a line
+    /// along the axis lies at the one level of its centre.
+    fn edge_extent(
+        &self,
+        topo: &Topology,
+        edge: remus_topology::edge::EdgeId,
+    ) -> Result<Extent, Disagreement> {
+        let bound = remus_check::distance::face_bounds::edge_span_bound(topo, edge)
+            .map_err(|error| Disagreement(format!("witness: edge bound failed: {error}")))?;
+        if !bound.is_prunable() {
+            return refuse("detour: an edge of the old wall has no certified bound");
+        }
+        let aabb = bound.aabb();
+        let mut extent = self.box_extent(aabb.min, aabb.max);
+        if let EdgeCurve::Circle(circle) = topo.edge(edge)?.curve()
+            && circle.normal().cross(self.reading.axis).length() <= 1e-9
+        {
+            let level = self.local(circle.center())[2];
+            let spread =
+                circle.normal().cross(self.reading.axis).length() * circle.radius() + self.on;
+            extent.levels = [
+                extent.levels[0].max(level - spread),
+                extent.levels[1].min(level + spread),
+            ];
+        }
+        Ok(extent)
+    }
+}
+
 /// The side planes `b`'s prism adds to `a`'s, in `a`'s frame, when it keeps
-/// every plane of `a`'s at the same levels (compared in model space: each
-/// reading has its own frame and origin); `None` when it does not.
+/// every plane of `a`'s at the same levels; `None` when it does not. Each
+/// reading has its own frame and origin, so `b`'s planes and levels are
+/// carried into `a`'s frame, and two planes are the same only when they
+/// stay within the level band of each other over the strip's reach.
 fn added_planes(a: &Reading, b: &Reading) -> Option<Vec<[f64; 3]>> {
     let (pa, pb) = (a.prism.as_ref()?, b.prism.as_ref()?);
     let on = level_band(a).max(level_band(b));
-    // Both frames' unit normals carry a few roundings each.
-    let angular = 1e-9;
-    let zero = Point3::new(0.0, 0.0, 0.0);
-    let world = |reading: &Reading, [nu, nv, offset]: [f64; 3]| {
-        let normal = reading.u * nu + reading.v * nv;
-        (normal, offset + normal.dot(reading.origin - zero))
-    };
-    let levels = |reading: &Reading, prism: &Prism| {
-        let at = (reading.origin - zero).dot(reading.axis);
-        [prism.levels[0] + at, prism.levels[1] + at]
-    };
-    let same = |(n, o): (Vec3, f64), (m, p): (Vec3, f64)| {
-        n.cross(m).length() <= angular && n.dot(m) > 0.0 && (o - p).abs() <= on
-    };
-    if a.axis.dot(b.axis) <= 0.0
-        || levels(a, pa)
-            .iter()
-            .zip(levels(b, pb))
-            .any(|(x, y)| (x - y).abs() > on)
-        || !pa.planes.iter().all(|&plane| {
-            pb.planes
-                .iter()
-                .any(|&other| same(world(a, plane), world(b, other)))
+    let reach = a.reach.max(b.reach);
+    let tallest = pa.levels[0].abs().max(pa.levels[1].abs());
+    let shift = b.origin - a.origin;
+    let carried: Vec<([f64; 3], f64)> = pb
+        .planes
+        .iter()
+        .map(|&[nu, nv, offset]| {
+            let normal = b.u * nu + b.v * nv;
+            (
+                [normal.dot(a.u), normal.dot(a.v), offset + normal.dot(shift)],
+                normal.dot(a.axis),
+            )
         })
+        .collect();
+    let same = |[nu, nv, offset]: [f64; 3], ([mu, mv, other], tilt): ([f64; 3], f64)| {
+        (nu - mu)
+            .hypot(nv - mv)
+            .mul_add(reach, tilt.abs() * tallest)
+            + (offset - other).abs()
+            <= on
+    };
+    let level_shift = shift.dot(a.axis);
+    if a.axis.dot(b.axis) <= 0.0
+        || a.axis.cross(b.axis).length() * reach.max(tallest) > on
+        || pa
+            .levels
+            .iter()
+            .zip(pb.levels)
+            .any(|(x, y)| (x - (y + level_shift)).abs() > on)
+        || !pa
+            .planes
+            .iter()
+            .all(|&plane| carried.iter().any(|&other| same(plane, other)))
     {
         return None;
     }
     Some(
-        pb.planes
+        carried
             .iter()
-            .map(|&plane| world(b, plane))
-            .filter(|&plane| !pa.planes.iter().any(|&own| same(world(a, own), plane)))
-            .map(|(normal, offset)| {
-                [
-                    normal.dot(a.u),
-                    normal.dot(a.v),
-                    offset - normal.dot(a.origin - zero),
-                ]
-            })
+            .filter(|&&other| !pa.planes.iter().any(|&own| same(own, other)))
+            .map(|&(plane, _)| plane)
             .collect(),
     )
 }
@@ -1110,6 +1428,35 @@ mod tests {
         assert_eq!(added_planes(&a, &taller), None);
         let none = reading(Point3::new(5.0, 0.0, 0.0), x, y, None);
         assert_eq!(added_planes(&a, &none), None);
+    }
+
+    /// Far from the model's origin, planes are compared in the wall's own
+    /// frame over the strip's reach: `x ≤ 2` and a plane turned 5e-10 off it
+    /// with offset 1.5 are 0.5 apart at the axis, though their offsets
+    /// measured from the model's origin (1e9 away along `y`) agree.
+    #[test]
+    fn added_planes_tells_turned_planes_apart_far_out() {
+        let far = Point3::new(0.0, 1e9, 0.0);
+        let reading = |planes: Vec<[f64; 3]>| Reading {
+            origin: far,
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            u: Vec3::new(1.0, 0.0, 0.0),
+            v: Vec3::new(0.0, 1.0, 0.0),
+            radius: 10.0,
+            new_radius: 8.0,
+            levels: [0.0, 40.0],
+            reach: 10.2,
+            over: 2.0,
+            prism: Some(Prism {
+                planes,
+                levels: [0.0, 20.0],
+            }),
+        };
+        let (sin, cos) = 5e-10_f64.sin_cos();
+        let a = reading(vec![[1.0, 0.0, 2.0]]);
+        let turned = reading(vec![[cos, sin, 1.5]]);
+        assert_eq!(added_planes(&a, &turned), None);
+        assert_eq!(added_planes(&a, &a), Some(Vec::new()));
     }
 
     /// The unit square clipped by `x ≤ 0.25`, `y ≤ x` and a line missing it.

@@ -4102,7 +4102,12 @@ adds about 200 ms to their refusal.
     Without the guard below, the detour fills it, which the test catches.
     With the guard, the detour declines.
   - `added_planes` compares one prism read in two frames, and an added,
-    moved or missing plane, and other levels.
+    moved or missing plane, and other levels. Far from the model's origin
+    it tells apart a plane turned 5e-10 off another.
+  - A boss of radius 10 over a block `|x| ≤ 2`: the guard declines because
+    the old wall's front lies inside the prism.
+  - Seed 441 on a flange whose top is the wall's lower level: the detour
+    declines rather than strip the flange beyond the added side.
 
 ### Review
 
@@ -4128,6 +4133,31 @@ defect, fixed with the regression test above.
   Faces on a side plane or a level are allowed. Plain equality of the
   prisms was too strict: on seeds 441 and 561 the grown wall crosses the
   side the old wall was tangent to, which adds that plane.
+- **Re-check of the fix** (`gpt-6.2-sol`, high) found two more blocking
+  holes and two non-blocking ones:
+  - Skipping the old wall hid air inside the prism. A boss of radius 10
+    over a block `|x| ≤ 2` has its front (`y = −10`) inside the prism, so
+    growth there fills air.
+  - A face on the wall's lower level was allowed, so it could hide
+    material below the wall, beyond an added side, that the strip takes:
+    a flange under the seed 441 part.
+  - Planes were compared by their offsets from the model's origin, which
+    matched a plane turned 5e-10 off another 1e9 away.
+  - A box straddling its own plane on a rotated part declined a safe
+    detour.
+
+  The guard now reads two kinds of convex region, each shrunk by the level
+  band. The region the growth keeps must hold no source face and no edge
+  of the old wall. A point just outside the old wall in each arc of it the
+  prism keeps must also classify inside the source, so the wall bounds no
+  air there. Each region an added side strips, between the strip's own
+  levels, must hold no source face, and a point in it must classify
+  outside. Planar faces are read by their planes as well as their boxes.
+  Planes are compared in the wall's frame over the strip's reach. Each
+  hole is a regression test: the flange and turned-plane tests run the
+  detour or the comparison; the boss-over-a-narrow-block test reads the
+  guard by itself, because the boolean engine refuses that part's detour
+  fuse.
 
 ### Follow-ups
 

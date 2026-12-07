@@ -1653,4 +1653,105 @@ mod tests {
             "{declined:?}"
         );
     }
+
+    /// The witness detour on `body`'s cylindrical wall at `new_radius`, and
+    /// how the source and the detour's body (when it builds) classify
+    /// `point`.
+    fn detour_reads(
+        topo: &Topology,
+        body: SolidId,
+        new_radius: f64,
+        point: remus_math::vec::Point3,
+    ) -> (
+        crate::classify::PointClassification,
+        Result<crate::classify::PointClassification, String>,
+    ) {
+        let wall = solid_faces(topo, body)
+            .unwrap()
+            .into_iter()
+            .find(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cylinder(_)))
+            .unwrap();
+        let FaceSurface::Cylinder(cylinder) = topo.face(wall).unwrap().surface().clone() else {
+            unreachable!()
+        };
+        let classify = |topo: &Topology, solid: SolidId| {
+            crate::classify::classify_point(topo, solid, point, 1e-7, 1e-9).unwrap()
+        };
+        let built =
+            super::super::wall_witness::build_detour(topo, body, wall, &cylinder, new_radius);
+        (
+            classify(topo, body),
+            built
+                .map(|(witness_topo, witness)| classify(&witness_topo, witness))
+                .map_err(|declined| declined.0),
+        )
+    }
+
+    /// A boss of radius 10 standing over a block narrower than it
+    /// (`|x| ≤ 2`, `0 ≤ y ≤ 25`, below 12): the block's sides give the
+    /// wall's prism, which also holds the old wall's front (`y = −10`),
+    /// air outside it. Shrinking to r8, the detour's growth there would
+    /// fill that air and its strip, which spares the prism, would keep it.
+    /// The boolean engine refuses this part's detour fuse, so the guard is
+    /// read by itself: it declines rather than let the detour build it.
+    #[test]
+    fn the_witness_detour_never_grows_a_wall_inside_its_prism() {
+        let mut topo = Topology::new();
+        let block = make_box(&mut topo, 4.0, 25.0, 12.0).unwrap();
+        transform_solid(&mut topo, block, &Mat4::translation(-2.0, 0.0, 0.0)).unwrap();
+        let boss = make_cylinder(&mut topo, 10.0, 20.0).unwrap();
+        let body = crate::compound_ops::fuse_solids(&mut topo, &[block, boss]).unwrap();
+        crate::heal::unify_faces_checked(&mut topo, body).unwrap();
+        let wall = solid_faces(&topo, body)
+            .unwrap()
+            .into_iter()
+            .find(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cylinder(_)))
+            .unwrap();
+        let FaceSurface::Cylinder(cylinder) = topo.face(wall).unwrap().surface().clone() else {
+            unreachable!()
+        };
+        let front = remus_math::vec::Point3::new(0.0, -10.05, 6.0);
+        assert_eq!(
+            crate::classify::classify_point(&topo, body, front, 1e-7, 1e-9).unwrap(),
+            crate::classify::PointClassification::Outside,
+            "air lies outside the old wall's front"
+        );
+        let declined = super::super::wall_witness::detour_guard(&topo, body, wall, &cylinder, 8.0)
+            .expect_err("the old wall runs inside the prism the growth keeps");
+        assert!(
+            declined.0.contains("not all source material"),
+            "{declined:?}"
+        );
+    }
+
+    /// The seed-441 part on a flange (`−20 ≤ x ≤ 100`, `20 ≤ y ≤ 130`,
+    /// `−5 ≤ z ≤ 0`) whose top is the wall's lower level. The grown wall
+    /// crosses the block's far side (`y = 106`), adding that plane, so the
+    /// detour's strip would take the flange beyond it down to the strip's
+    /// reach below the wall, which the reading keeps. The detour is declined
+    /// rather than take it.
+    #[test]
+    fn the_witness_detour_never_strips_below_its_wall() {
+        let mut topo = Topology::new();
+        let block = make_box(&mut topo, 70.0, 71.0, 28.5).unwrap();
+        transform_solid(&mut topo, block, &Mat4::translation(11.5, 35.0, 0.0)).unwrap();
+        let boss = make_cylinder(&mut topo, 18.75, 43.5).unwrap();
+        transform_solid(&mut topo, boss, &Mat4::translation(20.25, 87.25, 0.0)).unwrap();
+        let flange = make_box(&mut topo, 120.0, 110.0, 5.0).unwrap();
+        transform_solid(&mut topo, flange, &Mat4::translation(-20.0, 20.0, -5.0)).unwrap();
+        let body = crate::compound_ops::fuse_solids(&mut topo, &[block, boss, flange]).unwrap();
+        crate::heal::unify_faces_checked(&mut topo, body).unwrap();
+        let (source, detour) = detour_reads(
+            &topo,
+            body,
+            11.25,
+            remus_math::vec::Point3::new(20.25, 106.2, -1.0),
+        );
+        assert_eq!(source, crate::classify::PointClassification::Inside);
+        let declined = detour.expect_err("the strip reaches the flange beyond the added side");
+        assert!(
+            declined.contains("what the grown wall's sides strip"),
+            "{declined}"
+        );
+    }
 }
