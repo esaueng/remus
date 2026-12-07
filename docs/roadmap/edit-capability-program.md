@@ -4394,7 +4394,12 @@ rounding under. For an r9.25 strip between r1.5 rounds that is 2.55e-6.
 The margin does not depend on where the part lies. A first version used
 the rounds' own tolerance alone (1.5e-7), and review showed rounds that
 cross by 1e-8 as built, stored 9e-8 farther out each, read as clear, and
-a gap of 1.51e-7 read clear at the origin and not 2e7 out.
+a gap of 1.51e-7 read clear at the origin and not 2e7 out. The margin is
+still a threshold: rounds built to within a few picometres of it (a gap of
+2.5499996e-6 at the origin, 2.5500012e-6 as stored 1e4 out) read on either
+side of it, as a contact residual at its tolerance does. Either reading is
+sound there, since the margin already holds a whole linear tolerance for
+rounding; the re-check raised it and it is left as it is.
 
 Anything else leaves the strip's reading as it was. In particular a
 strip so narrow that its rounds' cylinders cross (a boss r9.25 standing
@@ -4407,7 +4412,8 @@ whose rounds are apart by less than the margin (`tests/blend_cluster.rs`).
 A fresh `0..1000` run: the 11 `blend_radius` cases of seeds 318 and 949
 move from gap to pass, each against its twin, and no other case changes
 verdict, refusal kind or refusal text (3,617 passes, 408 limits, 580 gaps,
-wrong 0, no `mislabelled_limit`). The baseline's
+wrong 0, no `mislabelled_limit`; 3,674 passes and 523 gaps once merged
+with the tangent-side boss witness, #2230). The baseline's
 `gap|blend_radius|unproven|resize-blend-failed|-` class drops from 39 to
 28. `tests/regress_blend_group_seam_caps.rs` resizes all four rounds of the
 shrunk part (r1.5 to r0.75 and to r2) and checks the result against its
