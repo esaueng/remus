@@ -214,50 +214,48 @@ of evidence. This roadmap adds no competitive ranking or schedule estimate.
 
 ## In-flight work
 
-**Live queue 2026-12-06 (evening):** eight open PRs against `main` at
-`edfecf13e`: [#2221](https://github.com/esaueng/remus/pull/2221) (committed-package refresh `v2026.1.200`, built from
-`edfecf13e`), [#2219](https://github.com/esaueng/remus/pull/2219) (RFC 0011, error-controlled trimmed NURBS quadrature),
-three kernel-review PRs carrying the `hold` label for owner decisions
-([#2200](https://github.com/esaueng/remus/pull/2200) sketch, [B346](#b346), a Rust API break; [#2202](https://github.com/esaueng/remus/pull/2202) topology, [B334](#b334)/[B347](#b347)/[B348](#b348)/[B349](#b349),
-with a disputed review finding on B349; [#2204](https://github.com/esaueng/remus/pull/2204) wasm, [B321](#b321)/[B337](#b337), an error
-category change OpenZCAD must follow) and three Dependabot PRs ([#2038](https://github.com/esaueng/remus/pull/2038)
-actions group, [#2174](https://github.com/esaueng/remus/pull/2174) npm group, [#2175](https://github.com/esaueng/remus/pull/2175) `sevenz-rust2`). #2191 is closed; its
-measurements stay in the [2× program record](../performance/2x-program-2026-12-06.md). The latest merged
-refresh is [#2216](https://github.com/esaueng/remus/pull/2216) (`v2026.1.199`).
+**Live queue 2026-12-07:** seven open PRs against `main` at `18be28d1a`:
+[#2263](https://github.com/esaueng/remus/pull/2263) (committed-package refresh `v2026.1.204`), [#2262](https://github.com/esaueng/remus/pull/2262) (STEP: a pcurve's
+end held to its vertex on slow surfaces), [#2261](https://github.com/esaueng/remus/pull/2261) (a boss wall strip between
+two seam rounds read as their support), [#2253](https://github.com/esaueng/remus/pull/2253) (RFC 0011 stage 2,
+error-controlled knot-aligned face quadrature, failing checks) and three
+Dependabot PRs ([#2038](https://github.com/esaueng/remus/pull/2038) actions group, [#2174](https://github.com/esaueng/remus/pull/2174) npm group, [#2175](https://github.com/esaueng/remus/pull/2175)
+`sevenz-rust2`). The three kernel-review PRs held on 2026-12-06 merged with the
+owner's decisions recorded on each: #2200 ([B346](#b346)), #2202
+([B334](#b334)/[B347](#b347)/[B348](#b348)/[B349](#b349)) and #2204 ([B321](#b321)/[B337](#b337), with OpenZCAD
+updated to match). The latest merged refresh is [#2257](https://github.com/esaueng/remus/pull/2257) (`v2026.1.203`).
 
-Scheduled proof jobs, read 2026-12-06. Three were red that morning:
+Scheduled proof jobs. The three that were red on 2026-12-06 are green on runs
+dispatched on `main` after their fixes; no scheduled run has followed any of
+them yet:
 
-- **OpSeq 8.1 Campaign** is green for the first time since at least
-  2026-10-25: [`47715080708`](https://github.com/esaueng/remus/actions/runs/47715080708), dispatched on `main` after #2212 typed the three
-  untyped offset `AssemblyFailed` findings. No scheduled run has followed yet.
-- **Nightly Coverage** is green: [`47694790983`](https://github.com/esaueng/remus/actions/runs/47694790983), dispatched after #2199 (the
-  `report` job's runner disk and the cancelled runs). No scheduled run has
-  followed yet.
-- **Fuzz Smoke** is still red on its last scheduled run ([`47648369998`](https://github.com/esaueng/remus/actions/runs/47648369998)). #2211
-  fixed the chamfer finding it reported ([B364](#b364)), and no CI fuzz run has
-  followed. A local run at the CI budget found two more, [B365](#b365) and [B366](#b366),
-  so expect the next scheduled run to fail until both land.
+- **OpSeq 8.1 Campaign:** [`47715080708`](https://github.com/esaueng/remus/actions/runs/47715080708), after #2212 typed the three untyped
+  offset `AssemblyFailed` findings. Its first green run since at least
+  2026-10-25.
+- **Nightly Coverage:** [`47694790983`](https://github.com/esaueng/remus/actions/runs/47694790983), after #2199 (the `report` job's runner
+  disk and the cancelled runs).
+- **Fuzz Smoke:** [`47781200377`](https://github.com/esaueng/remus/actions/runs/47781200377), all 19 targets, on `aafcf6200`, after #2211
+  ([B364](#b364)), #2229 ([B365](#b365)) and #2228 ([B366](#b366)).
 
-Green on 2026-12-06: Corpus Gauntlet ([`47650596267`](https://github.com/esaueng/remus/actions/runs/47650596267)), Mutation Testing
-([`47634370766`](https://github.com/esaueng/remus/actions/runs/47634370766)), Direct-Edit Qualification ([`47654587251`](https://github.com/esaueng/remus/actions/runs/47654587251)), Native WASM Parity
-and Benchmark.
+Green on their 2026-12-06 scheduled runs: Corpus Gauntlet ([`47650596267`](https://github.com/esaueng/remus/actions/runs/47650596267)),
+Mutation Testing ([`47634370766`](https://github.com/esaueng/remus/actions/runs/47634370766)), Direct-Edit Qualification ([`47654587251`](https://github.com/esaueng/remus/actions/runs/47654587251)),
+Native WASM Parity and Benchmark.
 
-The #2158 regression is closed by #2205: #2173 and #2187 had already restored
-the cases, and #2205 pins them and records the bisection.
+Landed overnight, with what each left open:
 
-Claimed by sessions started on the evening of 2026-12-06, none with a PR yet;
-check `gh pr list --state open` before working in these areas:
-
-- [B365](#b365), `shell` hollows that fail strict validation (`crates/offset`,
-  `shell_op.rs`).
-- [B366](#b366), a sphere cut by a box that meshes open (`tessellate`, and the
-  serial `crates/algo` lane).
+- [B365](#b365) (#2229): `shell` refuses hollows whose cavity skin crosses
+  itself. Left open: [B367](#b367), [B368](#b368), [B369](#b369).
+- [B366](#b366) (#2228): a sphere hole through the pole meshes closed. Left
+  open: [B370](#b370) to [B374](#b374), each with an ignored repro.
 - The edit-qualify gap class "partial-wall sweep may contact a source edge"
-  (`crates/offset/src/move_faces/`, `crates/operations/src/push_pull/`).
-- STEP import: #2141 (`MAPPED_ITEM` assemblies), then #2027 ([B304](#b304)) and
-  [B303](#b303) (`crates/io`, `crates/wasm-io`).
+  fell from 81 to 26 cases in the committed baseline (#2230).
+- STEP import: #2141 (`MAPPED_ITEM` assemblies) is closed after #2224. Seven
+  more reader fixes merged (#2225, #2231, #2232, #2239, #2246, #2250, #2255);
+  #2027 ([B304](#b304)) is still open.
 
-Re-fetch with `gh pr list --state open` before relying on this section.
+Still claimed by a session started on 2026-12-06: the rest of #2027
+([B304](#b304)) and [B303](#b303) (`crates/io`, `crates/wasm-io`). Re-fetch with
+`gh pr list --state open` before relying on this section.
 
 The table below is a historical snapshot from GitHub on 2026-09-13, retained as integration evidence,
 not the current PR queue. Re-fetch before claiming or changing any row.
@@ -1027,7 +1025,7 @@ consolidation map below.
 | <a id="b314"></a>B314 | **The planar convex classifier model admits vertices 10·tol off its planes ([#2066](https://github.com/esaueng/remus/issues/2066), found reviewing #2062, 2026-11-30)** — `ConvexPolyhedron` admits solids with vertices up to `10 · tol.linear` outside its planes, then reads Outside past `tol.linear`, so a point the solid holds can read Outside; #2062 fixed the same gap in the curved model (#2063). | `algo/src/classifier/analytic.rs` | S | A misclassification band. Exit: admission at `tol.linear` or an undecided reading in the band, with the issue's regression. | Open |
 | <a id="b315"></a>B315 | **`wall_corners` limits fire on chamfered bodies whose re-solved twin keeps its topology ([#2068](https://github.com/esaueng/remus/issues/2068), direct-edit qualification, 2026-11-30)** — the hidden-corner certificate reads a chamfer's vertex or plane as a block corner or side, so on seam or top-edge chamfers it reports `limit` where the qualifier's twin builds with the same topology (edit-qualify family block-boss). | `offset/src/move_faces/wall_corners.rs` | S–M | Mislabelled limits hide gaps. Exit: the certificate distinguishes chamfer geometry; see the [edit-capability program](../roadmap/edit-capability-program.md). | Open |
 | <a id="b316"></a>B316 | **Precise chamfer history: journal only the faces a chamfer actually touches ([#2070](https://github.com/esaueng/remus/issues/2070), follow-up of #2069, 2026-11-30)** — the chamfer builder journals untouched faces as Modified, so a sharp block side reads as chamfer-touched (`unproven` instead of `limit`); journaled and direct entry points disagree; the seam-chamfer setback tolerance depends on placement. | `blend/src/chamfer_builder.rs`, `operations/src/push_pull/blend_support.rs` | S–M | Refusal classification. Exit: all three cases return `limit`; the edit-qualify baseline keeps zero wrong results. | Open |
-| <a id="b317"></a>B317 | **Witness strip boolean fails on a boss tangent to a block side ([#2072](https://github.com/esaueng/remus/issues/2072), direct-edit qualification, 2026-11-30)** — 74 boss-resize gaps reach the boolean rung (#2076) and decline because the witness boolean fails, mostly a boss wall tangent to a block side and taller than the block. | `operations/src/push_pull/wall_boolean.rs`, `algo` | M | Topology-changing boss resizes refused. Exit: the issue's seeds build through the rung or end as typed limits the twin confirms. | Partial ([#2128](https://github.com/esaueng/remus/pull/2128), `78359aee`, 2026-12-03) — 12 of the tangent-strip cases build; the rest of the 74 stay open |
+| <a id="b317"></a>B317 | **Witness strip boolean fails on a boss tangent to a block side ([#2072](https://github.com/esaueng/remus/issues/2072), direct-edit qualification, 2026-11-30)** — 74 boss-resize gaps reach the boolean rung (#2076) and decline because the witness boolean fails, mostly a boss wall tangent to a block side and taller than the block. | `operations/src/push_pull/wall_boolean.rs`, `algo` | M | Topology-changing boss resizes refused. Exit: the issue's seeds build through the rung or end as typed limits the twin confirms. | Partial ([#2128](https://github.com/esaueng/remus/pull/2128), `78359aee`, 2026-12-03; [#2230](https://github.com/esaueng/remus/pull/2230), 2026-12-06) — #2128 built 12 of the tangent-strip cases; #2230 builds the witness another way when the strip is refused: it splits the unified wall back at the block top, then fuses a growing wall, or grows a shrinking one 1 % before the strip. The sweep-contact class falls from 81 to 26 and the slide-vertex class from 6 to 4 (57 new passes, wrong 0). Not taken: blend neighbours 18 ([B319](#b319)); seed 31 shrinks 3 (the growth fuse fails near the block corner); unmeasurable points 3 ([B363](#b363)); seeds 449/5 and 665/0, 1 each ([program](../roadmap/edit-capability-program.md#witnesses-through-a-tangent-block-side)) |
 | <a id="b318"></a>B318 | **Journaled cylinder resize cannot accept topology-changing results ([#2073](https://github.com/esaueng/remus/issues/2073), direct-edit qualification, 2026-11-30)** — only plain `resize_cylindrical_face` climbs the boolean rung; the journaled resize (also the sharp step in blend-group edits and prepared commits) requires a total one-to-one face map, so `resizeCylindricalFaceJournaled` refuses every case the plain route builds. | `operations` cylinder resize, journal | M | History-carrying consumers lose the new capability. Exit: a history for the boolean candidate and the journaled path takes the rung. | Open |
 | <a id="b319"></a>B319 | **Boss resize with a blend touching the wall: the boolean rung declines ([#2074](https://github.com/esaueng/remus/issues/2074), direct-edit qualification, 2026-11-30)** — the rung declines when a face across a boss-wall edge is not a sharp plane (seam chamfer, a chamfer's end cap, a fillet or chamfer run into the wall): 25 rebuild-failure gaps plus 17 first-rung declines. The decline is needed until blend-aware witnesses exist. | `operations/src/push_pull/wall_boolean.rs` | M–L | Blend-adjacent boss resizes refused. Exit: blend-aware cutters verified by the qualifier, or typed limits. | Open |
 | <a id="b320"></a>B320 | **Reject throated worm wheels whose outside radius crosses the wheel centre ([#2081](https://github.com/esaueng/remus/issues/2081), 2026-12-02 source audit at `2feb1717`)** — `make_throated_worm_wheel` squares a negative `center_distance − outside_radius`, so the issue's input passes the root check and builds an invalid wheel. | `operations/src/gear/worm.rs` | S | Source-audit finding. Exit: the fix and the regression the issue names. | Open |
@@ -1044,7 +1042,7 @@ consolidation map below.
 | <a id="b331"></a>B331 | **Retain nonzero export triangles across squared-area overflow and underflow ([#2092](https://github.com/esaueng/remus/issues/2092), 2026-12-02 source audit at `2feb1717`)** — squaring a finite cross product can overflow or underflow and drop a valid STL/3MF triangle. | `io/src/lib.rs` | S | [#2203](https://github.com/esaueng/remus/pull/2203): The export filter retains finite cross products of magnitudes 1e200 and 1e-200 while still dropping collapsed triangles. | Done |
 | <a id="b332"></a>B332 | **Make the four-lane NURBS contraction match the scalar evaluation order ([#2093](https://github.com/esaueng/remus/issues/2093), 2026-12-02 source audit at `2feb1717`)** — the lane path reassociates sums, breaking the documented bit-identical contract. | `math/src/nurbs/surface.rs` | S | Source-audit finding. Exit: the fix and the regression the issue names. | Open |
 | <a id="b333"></a>B333 | **Use the actual second axial control point for converted cylinder charts ([#2094](https://github.com/esaueng/remus/issues/2094), 2026-12-02 source audit at `2feb1717`)** — `wall_chart_uv` reads the seam copy for the top point, so `h` is zero and every point maps to mid-v. | `algo/src/builder/pcurve_compute.rs` | S | Source-audit finding. Exit: the fix and the regression the issue names. | Open |
-| <a id="b334"></a>B334 | **Validate both endpoints of a closed edge in vertex-ball checks ([#2095](https://github.com/esaueng/remus/issues/2095), 2026-12-02 source audit at `2feb1717`)** — only `d0` is checked when start and end vertex coincide, so a bad end evaluation is missed. | `topology/src/validation.rs` | S | Source-audit finding. Exit: the fix and the regression the issue names. | Open |
+| <a id="b334"></a>B334 | **Validate both endpoints of a closed edge in vertex-ball checks ([#2095](https://github.com/esaueng/remus/issues/2095), 2026-12-02 source audit at `2feb1717`)** — only `d0` is checked when start and end vertex coincide, so a bad end evaluation is missed. | `topology/src/validation.rs` | S | [#2202](https://github.com/esaueng/remus/pull/2202): A shared-vertex NURBS edge reports its end two units outside the ball. | Done |
 | <a id="b335"></a>B335 | **Classify periodic UV rings before rejecting zero-area boundaries ([#2096](https://github.com/esaueng/remus/issues/2096), 2026-12-02 source audit at `2feb1717`)** — a full-turn rim is rejected as degenerate before the ring branch, and the area test is not scale-safe for anisotropic UV. | `check/src/validate/face.rs` | S | Source-audit finding. Exit: the fix and the regression the issue names. | Open |
 | <a id="b336"></a>B336 | **Reject exactly parallel support planes in analytic fillet construction ([#2097](https://github.com/esaueng/remus/issues/2097), 2026-12-02 source audit at `2feb1717`)** — the guard checks only `sin(half_angle)`, so parallel planes enter blend construction. | `blend/src/analytic.rs` | S | Source-audit finding. Exit: the fix and the regression the issue names. | Open |
 | <a id="b337"></a>B337 | **Classify cliff-encountered batch refusals consistently ([#2098](https://github.com/esaueng/remus/issues/2098), 2026-12-02 source audit at `2feb1717`)** — batch `filletV2` refusals carry `kernelCode: cliff-encountered` but category `internal`. | `wasm/src/error.rs` | S | [#2204](https://github.com/esaueng/remus/pull/2204): The radius-50 fillet on a 10 mm box reports unsupported with operation_failed and cliff-encountered. | Done |
@@ -1057,9 +1055,9 @@ consolidation map below.
 | <a id="b344"></a>B344 | **Include the inner branch of accepted spindle tori in exact intersections ([#2105](https://github.com/esaueng/remus/issues/2105), 2026-12-02 source audit at `2feb1717`)** — coaxial torus–torus and torus–cone reductions miss the second branch when the minor radius exceeds the major. | `math/src/analytic_intersection.rs` | S | Source-audit finding. Exit: the fix and the regression the issue names. | Open |
 | <a id="b345"></a>B345 | **Preserve small analytic face trims when detecting full-surface faces ([#2106](https://github.com/esaueng/remus/issues/2106), 2026-12-02 source audit at `2feb1717`)** — an absolute `1e-12` squared-distance test drops the UV boundary of a small valid face, classifying it as full-surface. | `check/src/classify/boundary.rs` | S | Source-audit finding. Exit: the fix and the regression the issue names. | Open |
 | <a id="b346"></a>B346 | **Keep the GCS parameter-write helper crate-private and validate its input length ([#2107](https://github.com/esaueng/remus/issues/2107), 2026-12-02 source audit at `2feb1717`)** — public `GcsSystem::write_params` indexes an unchecked slice (panic or unchecked writes). | `sketch/src/gcs/system.rs` | S | [#2200](https://github.com/esaueng/remus/pull/2200): short and oversized parameter buffers are refused before mutating a free point. Exact-length writes still publish. | Done |
-| <a id="b347"></a>B347 | **Include ellipse axes in persistent edge signatures ([#2108](https://github.com/esaueng/remus/issues/2108), 2026-12-02 source audit at `2feb1717`)** — two ellipses differing only in in-plane axes share a signature and can rebind a reference. | `topology/src/naming.rs` | S | Source-audit finding. Exit: the fix and the regression the issue names. | Open |
-| <a id="b348"></a>B348 | **Clear stale face attributes when journal propagation has no source attributes ([#2109](https://github.com/esaueng/remus/issues/2109), 2026-12-02 source audit at `2feb1717`)** — events that must carry no attributes leave stale ones on the output face. | `topology/src/topology.rs` | S | Source-audit finding. Exit: the fix and the regression the issue names. | Open |
-| <a id="b349"></a>B349 | **Reject collinear wires before constructing a bilinear face ([#2110](https://github.com/esaueng/remus/issues/2110), 2026-12-02 source audit at `2feb1717`)** — the non-planar fallback builds a degenerate NURBS face from a collinear or repeated-point wire. | `topology/src/builder.rs` | S | Source-audit finding. Exit: the fix and the regression the issue names. | Open |
+| <a id="b347"></a>B347 | **Include ellipse axes in persistent edge signatures ([#2108](https://github.com/esaueng/remus/issues/2108), 2026-12-02 source audit at `2feb1717`)** — two ellipses differing only in in-plane axes share a signature and can rebind a reference. | `topology/src/naming.rs` | S | [#2202](https://github.com/esaueng/remus/pull/2202): Reflected ellipses with the same endpoints resolve by canonical axes. Legacy signatures preserve their original candidates. | Done |
+| <a id="b348"></a>B348 | **Clear stale face attributes when journal propagation has no source attributes ([#2109](https://github.com/esaueng/remus/issues/2109), 2026-12-02 source audit at `2feb1717`)** — events that must carry no attributes leave stale ones on the output face. | `topology/src/topology.rs` | S | [#2202](https://github.com/esaueng/remus/pull/2202): Generated, unresolved, and conflicting merge outputs drop pre-existing face attributes. | Done |
+| <a id="b349"></a>B349 | **Reject collinear wires before constructing a bilinear face ([#2110](https://github.com/esaueng/remus/issues/2110), 2026-12-02 source audit at `2feb1717`)** — the non-planar fallback builds a degenerate NURBS face from a collinear or repeated-point wire. | `topology/src/builder.rs` | S | [#2202](https://github.com/esaueng/remus/pull/2202): Axial, oblique, and coincident boundary samples are refused before allocating a face. | Done |
 | <a id="b350"></a>B350 | **Account for inner wires in analytic same-domain overlap ([#2111](https://github.com/esaueng/remus/issues/2111), 2026-12-02 source audit at `2feb1717`)** — only outer wires are sampled, so coaxial regions separated by a hole can be merged. | `algo/src/builder/same_domain.rs` | S | Source-audit finding. Exit: the fix and the regression the issue names. | Open |
 | <a id="b351"></a>B351 | **Roll back pipe topology after an unsupported nonplanar cap ([#2112](https://github.com/esaueng/remus/issues/2112), 2026-12-02 source audit at `2feb1717`)** — `pipe` has no transaction wrapper and leaves topology behind when the cap refuses. | `operations/src/pipe.rs` | S | Source-audit finding. Exit: the fix and the regression the issue names. | Open |
 | <a id="b352"></a>B352 | **Preserve globally shared entities in heal history across solids ([#2113](https://github.com/esaueng/remus/issues/2113), 2026-12-02 source audit at `2feb1717`)** — heal history records global deletion or replacement for entities still live in another solid of the arena. | `heal/src/upgrade/remove_internal_wires.rs`, sewing history | S | [#2207](https://github.com/esaueng/remus/pull/2207): Two-solid removal, sewing, and wireframe regressions preserve shared identities. A journaled hole removal leaves the other solid’s reference bound. | Done |

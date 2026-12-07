@@ -24,7 +24,7 @@
 //! the boss's footprint outside it over the block's height, and the whole
 //! disc above), an exact plane and cylinder census, strict validation, a
 //! watertight mesh and ray-cast probes. A resize the witness still cannot
-//! build (seed 561, rung 2) refuses and leaves the arena byte for byte as it
+//! build (seed 31, rung 1) refuses and leaves the arena byte for byte as it
 //! was.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -249,25 +249,28 @@ fn boss_over_a_side_grows_with_its_cutter_seam_off_the_mirror_line() {
     );
 }
 
-/// Seed 561, rung 2: the boss over the block's `x_max` side, grown from
-/// r9.25 to r8.75, is one the witness still cannot build (its strip fails in
-/// the boolean engine). The resize refuses and leaves the arena, its handle
-/// slots included, as it was.
+/// Seed 31, rung 1: the boss over the block's `x_min` side and tangent to
+/// its `y_max` side, shrunk from r9 to r7.75, is one the witness still
+/// cannot build (its strip fails in the boolean engine, and so does the
+/// fuse that first grows the wall off the tangent side, next to the block's
+/// corner). The resize refuses and leaves the arena, its handle slots
+/// included, as it was. (Seed 561 rung 2, pinned here before, now builds:
+/// `regress_boss_tangent_witness_booleans.rs`.)
 #[test]
 fn a_resize_the_witness_cannot_build_still_refuses_untouched() {
     let mut topo = Topology::new();
     let body = block_with_boss(
         &mut topo,
-        [38.5, 36.5],
-        [38.0, 47.0, 16.0],
-        [72.5, 45.75],
-        9.25,
-        23.0,
+        [31.0, 25.0],
+        [35.5, 45.5, 28.0],
+        [32.25, 61.5],
+        9.0,
+        40.0,
     );
-    let wall = boss_wall(&topo, body, 9.25);
+    let wall = boss_wall(&topo, body, 9.0);
     let image = format!("{:?}", topo.to_image());
-    let error = resize_cylindrical_face(&mut topo, body, wall, 8.75)
-        .expect_err("seed 561 rung 2 must refuse");
+    let error = resize_cylindrical_face(&mut topo, body, wall, 7.75)
+        .expect_err("seed 31 rung 1 must refuse");
     assert_eq!(
         error.refusal_kind(),
         remus_operations::RefusalKind::Unproven,

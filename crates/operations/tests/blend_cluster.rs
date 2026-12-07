@@ -1687,3 +1687,221 @@ fn far_narrow_face_rounds_are_refused_by_the_envelope() {
         }
     }
 }
+
+/// A 40 x 36 x 12 block with an R9.25 boss as tall as it standing `out`
+/// past its `x = 0` side, both seams rounded at `round`: the sharp body, the
+/// rounded one, the boss wall left outside the block and the two rounds.
+///
+/// That wall is one cylinder strip under a half turn, tangent along both
+/// its rulings to the rounds, exactly as a band is tangent to its supports.
+fn boss_through_a_side(out: f64, round: f64) -> (Topology, SolidId, SolidId, FaceId, Vec<FaceId>) {
+    let radius = 9.25;
+    let mut topo = Topology::new();
+    let block = make_box(&mut topo, 40.0, 36.0, 12.0).unwrap();
+    let boss = make_cylinder(&mut topo, radius, 12.0).unwrap();
+    remus_operations::transform::transform_solid(
+        &mut topo,
+        boss,
+        &remus_math::mat::Mat4::translation(radius - out, 18.0, 0.0),
+    )
+    .unwrap();
+    let body = boolean(&mut topo, BooleanOp::Fuse, block, boss).unwrap();
+    let half = radius.mul_add(radius, -(radius - out).powi(2)).sqrt();
+    let p = Point3::new;
+    let seams =
+        [18.0 - half, 18.0 + half].map(|y| find_edge(&topo, body, p(0.0, y, 0.0), p(0.0, y, 12.0)));
+    let rounded = fillet_cascade(&mut topo, body, &seams, round)
+        .unwrap()
+        .solid;
+    let cylinders = |wanted: f64| -> Vec<FaceId> {
+        solid_faces(&topo, rounded)
+            .unwrap()
+            .into_iter()
+            .filter(|&face| {
+                matches!(topo.face(face).unwrap().surface(),
+                    FaceSurface::Cylinder(c) if (c.radius() - wanted).abs() < 1e-9)
+            })
+            .collect()
+    };
+    let (walls, rounds) = (cylinders(radius), cylinders(round));
+    assert_eq!((walls.len(), rounds.len()), (1, 2), "one strip, two rounds");
+    (topo, body, rounded, walls[0], rounds)
+}
+
+/// A boss wall between two seam rounds is a support, not a band.
+///
+/// The strip reads as rolling on both rounds (each is tangent to it along a
+/// ruling, at the wall's own radius from its axis), and the rounds read as
+/// rolling on the strip, so recognition took the strip for a third band
+/// with no support of its own and refused the group: "no band ends at the
+/// corner, so its sharp vertex is unknown". The two rounds' carriers never
+/// meet, so the strip rounded no edge of theirs.
+#[test]
+fn a_boss_wall_between_two_seam_rounds_is_a_support() {
+    let (topo, body, rounded, strip, rounds) = boss_through_a_side(4.0, 1.5);
+    for &seed in &rounds {
+        let group = recognize_blend_cluster(&topo, rounded, seed).unwrap();
+        assert!(group.seed_is_member);
+        assert_eq!(group.members.len(), 1);
+        assert_eq!(group.members[0].faces, vec![seed]);
+        assert_eq!(group.members[0].convexity, Convexity::Concave);
+        assert!(group.supports.contains(&strip), "the wall is a support");
+        assert_sharp_matches(&group, &topo, &topo, body);
+    }
+    // From the wall, both rounds: it carries them, and is not one of them.
+    let group = recognize_blend_cluster(&topo, rounded, strip).unwrap();
+    assert!(!group.seed_is_member);
+    assert_eq!(group.members.len(), 2);
+    assert!(group.member_of(strip).is_none());
+    assert_sharp_matches(&group, &topo, &topo, body);
+}
+
+/// The same strip with the rounds' carriers stored far along their axes is
+/// still read where the strip is.
+#[test]
+fn a_boss_wall_between_rounds_stored_far_along_their_axes_is_a_support() {
+    let (mut topo, body, rounded, strip, rounds) = boss_through_a_side(4.0, 1.5);
+    for &round in &rounds {
+        let FaceSurface::Cylinder(stored) = topo.face(round).unwrap().surface().clone() else {
+            panic!("a round is a cylinder");
+        };
+        let moved = remus_math::surfaces::CylindricalSurface::new(
+            stored.origin() + stored.axis() * 1.0e6,
+            stored.axis(),
+            stored.radius(),
+        )
+        .unwrap();
+        topo.face_mut(round)
+            .unwrap()
+            .set_surface(FaceSurface::Cylinder(moved));
+    }
+    let group = recognize_blend_cluster(&topo, rounded, strip).unwrap();
+    assert_eq!(group.members.len(), 2);
+    assert!(group.member_of(strip).is_none());
+    assert_sharp_matches(&group, &topo, &topo, body);
+}
+
+/// A strip narrow enough that its rounds' carriers cross keeps its old
+/// reading: it could be the round of the edge they cross in, so the group
+/// is refused as before rather than guessed.
+#[test]
+fn a_strip_whose_rounds_cross_is_not_called_a_support() {
+    let (topo, _, rounded, strip, rounds) = boss_through_a_side(0.08, 1.5);
+    for seed in rounds.into_iter().chain([strip]) {
+        let error = refusal(recognize_blend_cluster(&topo, rounded, seed));
+        assert!(
+            matches!(error, BlendClusterError::NoSharpForm { .. }),
+            "{error}"
+        );
+    }
+}
+
+/// How far the boss of [`boss_through_a_side`] must stand out for its two
+/// rounds' cylinders to be `gap` apart (crossing when negative).
+fn out_for_round_gap(gap: f64, round: f64) -> f64 {
+    let reach = 9.25 + round;
+    let half = round + 0.5 * gap;
+    reach - reach.mul_add(reach, -half * half).sqrt()
+}
+
+/// Measured gap between the two rounds' stored cylinders.
+fn round_gap(topo: &Topology, rounds: &[FaceId]) -> f64 {
+    let [a, b] = [rounds[0], rounds[1]].map(|face| {
+        let FaceSurface::Cylinder(cylinder) = topo.face(face).unwrap().surface().clone() else {
+            panic!("a round is a cylinder");
+        };
+        cylinder
+    });
+    let between = b.origin() - a.origin();
+    (between - a.axis() * between.dot(a.axis())).length() - a.radius() - b.radius()
+}
+
+fn strip_is_a_support(topo: &Topology, rounded: SolidId, strip: FaceId) -> bool {
+    match recognize_blend_cluster(topo, rounded, strip) {
+        Ok(group) => {
+            assert_eq!(group.members.len(), 2);
+            assert!(group.member_of(strip).is_none());
+            true
+        }
+        Err(OperationsError::BlendCluster(BlendClusterError::NoSharpForm { .. })) => false,
+        Err(other) => panic!("unexpected refusal: {other}"),
+    }
+}
+
+/// The strip is a support only when its rounds are certainly clear of each
+/// other. Each round is proven tangent to the strip only to the strip's
+/// exact-form tolerance, so rounds a few tenths of a micron apart as stored
+/// may cross as built: a strip between them keeps its refusal, and so does
+/// one whose rounds cross as built and are stored a little apart. Review
+/// of the first version found both read as supports (the margin was the
+/// rounds' own tolerance alone), and the answer changing with the part's
+/// place.
+#[test]
+fn a_strip_whose_rounds_are_not_certainly_clear_keeps_its_refusal() {
+    for gap in [1.7e-7, 1.0e-6] {
+        let (topo, _, rounded, strip, rounds) =
+            boss_through_a_side(out_for_round_gap(gap, 1.5), 1.5);
+        let measured = round_gap(&topo, &rounds);
+        assert!(
+            (measured - gap).abs() < 1e-9,
+            "built {measured:e} for {gap:e}"
+        );
+        assert!(!strip_is_a_support(&topo, rounded, strip), "gap {gap:e}");
+    }
+
+    // Rounds that cross by 1e-8 as built, each stored 9e-8 farther out: the
+    // trims are the same, and the stored cylinders are 1.7e-7 apart.
+    let (mut topo, _, rounded, strip, rounds) =
+        boss_through_a_side(out_for_round_gap(-1.0e-8, 1.5), 1.5);
+    assert!(round_gap(&topo, &rounds) < 0.0);
+    assert!(!strip_is_a_support(&topo, rounded, strip), "crossing");
+    for &round in &rounds {
+        let FaceSurface::Cylinder(stored) = topo.face(round).unwrap().surface().clone() else {
+            panic!("a round is a cylinder");
+        };
+        let outward = if stored.origin().y() > 18.0 {
+            9.0e-8
+        } else {
+            -9.0e-8
+        };
+        let moved = remus_math::surfaces::CylindricalSurface::new(
+            stored.origin() + Vec3::new(0.0, outward, 0.0),
+            stored.axis(),
+            stored.radius(),
+        )
+        .unwrap();
+        topo.face_mut(round)
+            .unwrap()
+            .set_surface(FaceSurface::Cylinder(moved));
+    }
+    let stored = round_gap(&topo, &rounds);
+    assert!((stored - 1.7e-7).abs() < 1e-9, "stored {stored:e}");
+    assert!(!strip_is_a_support(&topo, rounded, strip), "stored apart");
+}
+
+/// The strip reads the same wherever the part lies: refused beside rounds
+/// 1.51e-7 apart, a support beside rounds a tenth of a millimetre apart, at
+/// the origin and 2e7 out along the block.
+#[test]
+fn a_strip_reads_the_same_wherever_the_part_lies() {
+    for (gap, support) in [(1.51e-7, false), (1.0e-4, true)] {
+        let (mut topo, _, rounded, strip, _) =
+            boss_through_a_side(out_for_round_gap(gap, 1.5), 1.5);
+        assert_eq!(
+            strip_is_a_support(&topo, rounded, strip),
+            support,
+            "gap {gap:e} at the origin"
+        );
+        remus_operations::transform::transform_solid(
+            &mut topo,
+            rounded,
+            &remus_math::mat::Mat4::translation(2.0e7, 0.0, 0.0),
+        )
+        .unwrap();
+        assert_eq!(
+            strip_is_a_support(&topo, rounded, strip),
+            support,
+            "gap {gap:e} 2e7 out"
+        );
+    }
+}

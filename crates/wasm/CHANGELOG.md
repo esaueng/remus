@@ -37,6 +37,28 @@ retained as historical records. See [Remus versioning](../../docs/VERSIONING.md)
 
 ### Changed
 
+* Moving a planar face past the reach of a fillet between it and a
+  cylindrical wall (a block side rounded into a boss, pushed past the boss
+  or pulled through it) now refuses as a typed limit
+  (`details.refusalKind = "limit"`) that names the move past which the
+  fillet has no position tangent to both, for example `the blend leaves the
+  wall at a move of 3, and 4 was asked`. It refused as `unproven` with
+  every route's own failure before. Moves up to that distance are
+  unchanged.
+* Resizing a seam fillet beside a boss wall strip now builds where it
+  refused with `resize blend: exact reconstruction refused: plane/cylinder
+  support contacts are not full closed loops`: a boss as tall as its block
+  standing through a block side leaves a wall strip under a half turn
+  between two seam fillets, and blend-group recognition read that strip as
+  a third fillet with no support of its own. It is now their support. A
+  strip so narrow that the two fillets' cylinders cross keeps the old
+  refusal.
+* A face move through blends that no route builds now reports
+  `details.refusalKind = "limit"` when a blend it carries would reach a
+  fixed rim of the wall it rolls on (`moving blend reaches fixed rim
+  face`, proven on an exact gap). The message still names every route's
+  refusal; only the kind changes, from `unproven`.
+
 * A wall or blend resize that goes through its blend group
   (`resizeCylindricalFaceJournaled`, `resizeBlendJournaled`,
   `resizeBlendWithEvolution`, `commitPreparedGroupEditJournaled`) reports

@@ -397,6 +397,40 @@ impl Carrier {
     }
 }
 
+/// Whether two carriers along one axis, read in one local frame, stay clear
+/// of each other by more than `margin`: a plane farther from a cylinder's
+/// axis than its radius, or two cylinders farther apart than their radii
+/// reach, or one inside the other without touching. Two planes are never
+/// called clear (parallel only within a tolerance, they still meet
+/// somewhere), nor is a sphere. The caller's `margin` carries everything
+/// the stored carriers leave open; nothing is added here.
+pub(super) fn clear(first: Carrier, second: Carrier, margin: f64) -> bool {
+    match (first, second) {
+        (Carrier::Plane { normal, d, .. }, Carrier::Cylinder { origin, radius, .. })
+        | (Carrier::Cylinder { origin, radius, .. }, Carrier::Plane { normal, d, .. }) => {
+            (normal.dot(position(origin)) - d).abs() > radius + margin
+        }
+        (
+            Carrier::Cylinder {
+                origin: o1,
+                axis,
+                radius: r1,
+            },
+            Carrier::Cylinder {
+                origin: o2,
+                radius: r2,
+                ..
+            },
+        ) => {
+            let distance = radial(o2 - o1, axis).length();
+            distance > r1 + r2 + margin || distance < (r1 - r2).abs() - margin
+        }
+        (Carrier::Plane { .. }, Carrier::Plane { .. })
+        | (Carrier::Sphere { .. }, _)
+        | (_, Carrier::Sphere { .. }) => false,
+    }
+}
+
 /// The exact section of two supports near a band.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Section {
@@ -1314,6 +1348,64 @@ mod tests {
     ) -> Result<(Section, Branch), String> {
         ranked(first.local(reference), second.local(reference), LOCAL)
             .map(|(section, branch)| (section.moved(reference - LOCAL), branch))
+    }
+
+    fn upright(x: f64, y: f64, radius: f64) -> Carrier {
+        Carrier::Cylinder {
+            origin: Point3::new(x, y, 0.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            radius,
+        }
+    }
+
+    fn wall(normal: Vec3, d: f64) -> Carrier {
+        Carrier::of(&FaceSurface::Plane { normal, d }).unwrap()
+    }
+
+    /// [`clear`]: carriers along one axis that share no line, by more than
+    /// the margin, in either order; a touch or a crossing is not clear.
+    #[test]
+    fn carriers_along_one_axis_are_clear_only_when_they_share_no_line() {
+        const MARGIN: f64 = 1e-7;
+        let both = |a: Carrier, b: Carrier| {
+            let forward = clear(a, b, MARGIN);
+            assert_eq!(forward, clear(b, a, MARGIN), "order");
+            forward
+        };
+        // Two r1.5 cylinders: apart, apart by less than and by just more
+        // than the margin, touching, crossing.
+        assert!(both(upright(0.0, 0.0, 1.5), upright(4.0, 0.0, 1.5)));
+        assert!(!both(upright(0.0, 0.0, 1.5), upright(3.0 + 5e-8, 0.0, 1.5)));
+        assert!(both(upright(0.0, 0.0, 1.5), upright(3.0 + 2e-7, 0.0, 1.5)));
+        assert!(!both(upright(0.0, 0.0, 1.5), upright(3.0, 0.0, 1.5)));
+        assert!(!both(upright(0.0, 0.0, 1.5), upright(2.0, 0.0, 1.5)));
+        // One inside the other: free, free by less than the margin, touching
+        // from inside, the same one.
+        assert!(both(upright(0.0, 0.0, 5.0), upright(1.0, 0.0, 1.5)));
+        assert!(!both(upright(0.0, 0.0, 5.0), upright(3.5 - 5e-8, 0.0, 1.5)));
+        assert!(!both(upright(0.0, 0.0, 5.0), upright(3.5, 0.0, 1.5)));
+        assert!(!both(upright(0.0, 0.0, 5.0), upright(0.0, 0.0, 5.0)));
+        // A plane beside, tangent to and through a cylinder, on either side
+        // and with its normal stored at another length.
+        for scale in [1.0, 2.0, -1.0] {
+            let plane = |d: f64| wall(Vec3::new(scale, 0.0, 0.0), scale * d);
+            assert!(both(plane(2.0), upright(0.0, 0.0, 1.5)), "{scale}");
+            assert!(both(plane(-2.0), upright(0.0, 0.0, 1.5)), "{scale}");
+            assert!(!both(plane(1.5 + 5e-8), upright(0.0, 0.0, 1.5)), "{scale}");
+            assert!(!both(plane(1.5), upright(0.0, 0.0, 1.5)), "{scale}");
+            assert!(!both(plane(0.5), upright(0.0, 0.0, 1.5)), "{scale}");
+        }
+        // Planes meet somewhere unless exactly parallel, which a stored
+        // normal does not prove; a sphere is not along any axis.
+        assert!(!both(
+            wall(Vec3::new(1.0, 0.0, 0.0), 0.0),
+            wall(Vec3::new(1.0, 0.0, 0.0), 5.0)
+        ));
+        let ball = Carrier::Sphere {
+            center: Point3::new(9.0, 0.0, 0.0),
+            radius: 1.0,
+        };
+        assert!(!both(ball, upright(0.0, 0.0, 1.5)));
     }
 
     /// A cylinder whose origin is stored `2⁴⁰` along its axis is, in the
