@@ -2481,8 +2481,9 @@ fn merge_declared_units(
 ///
 /// The guard this feeds keeps a unit conflict refused, so it errs towards
 /// including a context. Each candidate is read in its token-canonical form
-/// (see [`canonical_tokens`]), so a keyword split across lines or written in
-/// lower case is still found, and a dimension is excluded only when it reads
+/// (see [`canonical_tokens`]), so a keyword split by a line break, a control
+/// character or a print directive, or written in lower case, is still found,
+/// text inside a string literal is never taken for one, and a dimension is excluded only when it reads
 /// as an integer other than 3 (`+3` and `03` are 3; `$` or anything
 /// unreadable stays in).
 fn geometric_3d_contexts(entities: &HashMap<u64, StepEntity<'_>>) -> HashSet<u64> {
@@ -2518,6 +2519,10 @@ fn geometric_3d_contexts(entities: &HashMap<u64, StepEntity<'_>>) -> HashSet<u64
                     // An unbalanced component cannot be read: keep it.
                     return true;
                 };
+                // Resume after the group: a marker nested inside it is an
+                // attribute, not a component, and skipping it keeps the scan
+                // linear in the entity's length.
+                from += group.len() + 2;
                 // The dimension is the subtype's own (last) attribute: the
                 // whole group of a complex component, the third attribute of
                 // a simple instance.
@@ -2536,19 +2541,32 @@ fn geometric_3d_contexts(entities: &HashMap<u64, StepEntity<'_>>) -> HashSet<u64
         .collect()
 }
 
-/// `text` with ASCII whitespace dropped and letters uppercased outside
-/// string literals. ISO 10303-21 lets a line break fall inside a token, so
-/// this is the one reading of a keyword that every spelling shares.
+/// `text` as the tokens ISO 10303-21 reads, in one spelling: outside string
+/// literals, spaces and control characters (which may fall inside a token)
+/// and `\N\`-style print directives are dropped and letters uppercased;
+/// each string literal is emptied to `''`, so its text can never pass for
+/// syntax. A keyword written any way the standard allows reads the same.
 fn canonical_tokens(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_string = false;
-    for c in text.chars() {
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
         if c == '\'' {
+            // A doubled `''` inside a literal closes and reopens it, which
+            // the empty form keeps balanced.
             in_string = !in_string;
             out.push(c);
         } else if in_string {
-            out.push(c);
-        } else if !c.is_ascii_whitespace() {
+            // Literal text is never syntax.
+        } else if c == '\\' {
+            // A print directive such as `\N\` or `\F\`: drop it to its
+            // closing backslash, or just the backslash when there is none.
+            if let Some(close) = chars.clone().take(3).position(|c| c == '\\') {
+                for _ in 0..=close {
+                    chars.next();
+                }
+            }
+        } else if !(c == ' ' || c.is_ascii_control()) {
             out.push(c.to_ascii_uppercase());
         }
     }
@@ -22041,6 +22059,11 @@ REPRESENTATION_CONTEXT('','') );\n\
             "#8 = ( GEOMETRIC_REPRESENTATION_CONTEXT( 03 ) REPRESENTATION_CONTEXT('','') );",
             "#8 = ( GEOMETRIC_REPRESENTATION_\r\nCONTEXT(3) REPRESENTATION_CONTEXT('','') );",
             "#8 = ( REPRESENTATION_CONTEXT('','') geometric_representation_context(3) );",
+            "#8 = GEOMETRIC_REPRESENTATION_\x0BCONTEXT('','',3);",
+            "#8 = GEOMETRIC_REPRESENTATION_\tCONTEXT('','',3);",
+            "#8 = GEOMETRIC_REPRESENTATION_CONTEXT\\N\\('','',3);",
+            "#8 = ( GEOMETRIC_REPRESENTATION_\x0CCONTEXT(3) REPRESENTATION_CONTEXT('','') );",
+            "#8 = ( GEOMETRIC_REPRESENTATION_CONTEXT\\F\\(3) REPRESENTATION_CONTEXT('','') );",
         ] {
             let text = step_file(&format!("{units}{context}"));
             let entities = parse_step_entities(&text, ImportLimits::default()).unwrap();
@@ -22053,9 +22076,14 @@ REPRESENTATION_CONTEXT('','') );\n\
         }
 
         // A context that reads as two-dimensional is not one the solid's
-        // length unit applies to, so the unused millimetre one is dropped.
+        // length unit applies to, so the unused millimetre one is dropped;
+        // a label spelling a 3D context is text, not a component.
         for context in [
             "#8 = GEOMETRIC_REPRESENTATION_CONTEXT('','',2);",
+            "#8 = GEOMETRIC_REPRESENTATION_CONTEXT('GEOMETRIC_REPRESENTATION_CONTEXT(3)',\
+             'it''s GEOMETRIC_REPRESENTATION_CONTEXT(3)',2);",
+            "#8 = ( GEOMETRIC_REPRESENTATION_CONTEXT(2) \
+             REPRESENTATION_CONTEXT('x GEOMETRIC_REPRESENTATION_CONTEXT(3)','') );",
             "#8 = ( GEOMETRIC_REPRESENTATION_CONTEXT(+2) PARAMETRIC_REPRESENTATION_CONTEXT() \
              REPRESENTATION_CONTEXT('','') );",
         ] {
@@ -22067,6 +22095,33 @@ REPRESENTATION_CONTEXT('','') );\n\
                 "{context:?}: {scale:?}"
             );
         }
+    }
+
+    #[test]
+    fn nested_context_markers_are_scanned_in_linear_work() {
+        // Review of #2225: markers nested inside one component's group are
+        // attributes, skipped with the group, so each byte is read a bounded
+        // number of times. Every level here ends in dimension 2, so a scan
+        // that re-entered each group would read all 20 000 nested levels
+        // again, billions of bytes in all.
+        let depth = 20_000;
+        let nested = format!(
+            "{}2){}",
+            "GEOMETRIC_REPRESENTATION_CONTEXT(".repeat(depth),
+            ",2)".repeat(depth - 1)
+        );
+        let body = format!("#8 = ( {nested} REPRESENTATION_CONTEXT('','') );");
+        let text = step_file(&body);
+        let entities = parse_step_entities(&text, ImportLimits::default()).unwrap();
+        let started = std::time::Instant::now();
+        let found = geometric_3d_contexts(&entities);
+        assert!(!found.contains(&8), "{found:?}");
+        // Measured locally: 5 ms; the re-entering scan took 22 s.
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

@@ -93,6 +93,8 @@ fn an_unread_geometry_context_keeps_the_conflict_in_any_spelling() {
         "#345 = ( GEOMETRIC_REPRESENTATION_CONTEXT(+3)",
         "#345 = ( GEOMETRIC_REPRESENTATION_CONTEXT(03)",
         "#345 = ( GEOMETRIC_REPRESENTATION_\nCONTEXT(3)",
+        "#345 = ( GEOMETRIC_REPRESENTATION_\x0BCONTEXT(3)",
+        "#345 = ( GEOMETRIC_REPRESENTATION_CONTEXT\\N\\(3)",
     ] {
         let source = unread.replace(CONTEXT, context);
         let text = with_inch_context_in(&source, extra);
