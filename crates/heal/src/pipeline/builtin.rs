@@ -409,21 +409,26 @@ impl HealOperator for SewShellsOp {
             report.declined += shell_report.declined;
             histories.push(history);
         }
-        let live_edges: std::collections::BTreeSet<_> =
-            solid_edges(topo, solid_id)?.into_iter().collect();
-        let live_vertices: std::collections::BTreeSet<_> =
-            solid_vertices(topo, solid_id)?.into_iter().collect();
         let mut replacements = crate::reshape::ReShape::new();
-        // A per-shell redirect does not consume a source still used by another shell.
-        for history in histories {
-            for (source, target) in history.edges {
-                if !live_edges.contains(&source) && live_edges.contains(&target) {
-                    replacements.replace_edge(source, target);
+        if histories
+            .iter()
+            .any(|history| !history.edges.is_empty() || !history.vertices.is_empty())
+        {
+            let (live_edges, live_vertices) = crate::shared::live_boundary_entities(topo)?;
+            let target_edges: std::collections::BTreeSet<_> =
+                solid_edges(topo, solid_id)?.into_iter().collect();
+            let target_vertices: std::collections::BTreeSet<_> =
+                solid_vertices(topo, solid_id)?.into_iter().collect();
+            for history in histories {
+                for (source, target) in history.edges {
+                    if !live_edges.contains(&source) && target_edges.contains(&target) {
+                        replacements.replace_edge(source, target);
+                    }
                 }
-            }
-            for (source, target) in history.vertices {
-                if !live_vertices.contains(&source) && live_vertices.contains(&target) {
-                    replacements.replace_vertex(source, target);
+                for (source, target) in history.vertices {
+                    if !live_vertices.contains(&source) && target_vertices.contains(&target) {
+                        replacements.replace_vertex(source, target);
+                    }
                 }
             }
         }
@@ -603,7 +608,6 @@ impl HealOperator for FixWireframeOp {
         solid_id: SolidId,
         ctx: &mut HealContext,
     ) -> Result<(SolidId, FixResult, crate::reshape::ReShape), HealError> {
-        use remus_topology::explorer::{solid_edges, solid_vertices};
         let config = FixConfig {
             fix_wireframe: crate::fix::FixMode::On,
             ..Default::default()
@@ -620,21 +624,22 @@ impl HealOperator for FixWireframeOp {
             result.merge(&report);
             histories.push(history);
         }
-        let live_edges: std::collections::BTreeSet<_> =
-            solid_edges(topo, solid_id)?.into_iter().collect();
-        let live_vertices: std::collections::BTreeSet<_> =
-            solid_vertices(topo, solid_id)?.into_iter().collect();
         let mut replacements = crate::reshape::ReShape::new();
-        for history in histories {
-            // A shell-local redirect does not consume identities retained by another shell.
-            for (source, target) in history.edges {
-                if !live_edges.contains(&source) {
-                    replacements.replace_edge(source, target);
+        if histories
+            .iter()
+            .any(|history| !history.edges.is_empty() || !history.vertices.is_empty())
+        {
+            let (live_edges, live_vertices) = crate::shared::live_boundary_entities(topo)?;
+            for history in histories {
+                for (source, target) in history.edges {
+                    if !live_edges.contains(&source) {
+                        replacements.replace_edge(source, target);
+                    }
                 }
-            }
-            for (source, target) in history.vertices {
-                if !live_vertices.contains(&source) {
-                    replacements.replace_vertex(source, target);
+                for (source, target) in history.vertices {
+                    if !live_vertices.contains(&source) {
+                        replacements.replace_vertex(source, target);
+                    }
                 }
             }
         }

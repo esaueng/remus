@@ -1,4 +1,4 @@
-/** F7: honest assembly errors and atomic refusal in fresh/installed WASM. */
+/** F7: the typed trimmed-arc offset refusal and atomic rollback in fresh/installed WASM. */
 import assert from 'node:assert/strict';
 
 const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
@@ -37,7 +37,7 @@ function refusal(k, surface, operation, solid, distance, label, invalid = false)
       }, label);
       // Legacy direct exports throw message-only JsError objects. Keep
       // that public shape; typed categories are provided by Detailed/v2.
-      assert.match(error.message, invalid ? /distance/ : /assembly failed: wire loop walk/, label);
+      assert.match(error.message, invalid ? /distance/ : /no construction for trimmed circle edge/, label);
       assert.equal(error.message.includes('invalid input:'), invalid, label);
       return;
     }
@@ -48,7 +48,7 @@ function refusal(k, surface, operation, solid, distance, label, invalid = false)
       error = { ...rows[0].ok, message: rows[0].ok.details.message };
     } else if (surface === 'executeBatch') {
       assert.equal(typeof rows[0].error, 'string', label);
-      assert.match(rows[0].error, invalid ? /invalid input/ : /assembly failed: wire loop walk/, label);
+      assert.match(rows[0].error, invalid ? /invalid input/ : /no construction for trimmed circle edge/, label);
       if (!invalid) assert.ok(!rows[0].error.startsWith('invalid input'), label);
       return;
     } else {
@@ -58,7 +58,7 @@ function refusal(k, surface, operation, solid, distance, label, invalid = false)
   }
   assert.equal(error.code, invalid ? 'invalid_argument' : 'operation_failed', label);
   assert.equal(error.category, invalid ? 'invalid_input' : 'internal', label);
-  assert.match(error.message, invalid ? /distance/ : /assembly failed: wire loop walk/, label);
+  assert.match(error.message, invalid ? /distance/ : /no construction for trimmed circle edge/, label);
 }
 
 export function runOpseqOffsetRefusalPackaged({ RemusKernel }) {
@@ -109,5 +109,5 @@ export function runOpseqOffsetRefusalPackaged({ RemusKernel }) {
       }
     }
   }
-  console.log(`ok - F7 typed offset assembly refusals and retained session across ${passed} neighboring direct/batch cells`);
+  console.log(`ok - F7 typed trimmed-arc offset refusals and retained session across ${passed} neighboring direct/batch cells`);
 }

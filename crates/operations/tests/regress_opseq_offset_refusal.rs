@@ -1,4 +1,12 @@
-//! F7: assembly refusals keep their type and restore the complete live model.
+//! F7: the inward box-cylinder-fuse offset refuses typed and restores the
+//! complete live model.
+//!
+//! The fused body's caps are bounded by arcs of the cylinder's rims, which the
+//! intersection-joint offset has no construction for. It used to build the
+//! whole offset and fail in the wire-loop walk (`AssemblyFailed`); it now
+//! refuses before construction as `UnsupportedTrimmedCurvedEdge`
+//! (`OperationsError::Unsupported` through the operations routes), the same
+//! class as the OpSeq seeds in `regress_opseq_offset_trimmed_arcs.rs`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
@@ -6,7 +14,7 @@ use remus_io::arena_io::serialize_solids;
 use remus_math::context::{FallbackPolicy, OperationContext};
 use remus_math::mat::Mat4;
 use remus_math::vec::Point3;
-use remus_offset::{OffsetError, OffsetOptions};
+use remus_offset::{OffsetError, OffsetOptions, RefusalKind};
 use remus_operations::OperationsError;
 use remus_operations::boolean::{BooleanOp, BooleanQuality, boolean_with_context};
 use remus_operations::offset_v2::{
@@ -95,29 +103,36 @@ fn inward_fuse_offset_refusals_are_typed_and_atomic() {
                         let bytes = serialize_solids(&topology, &sources).unwrap();
                         let slots = topology.allocated_slot_count();
                         let distance = distance * scale;
-                        let error = match route {
-                            0 => remus_offset::offset_solid(
-                                &mut topology,
-                                source,
-                                distance,
-                                OffsetOptions::default(),
-                            )
-                            .unwrap_err(),
-                            1 => remus_offset::thick_solid(
-                                &mut topology,
-                                source,
-                                distance,
-                                &[],
-                                OffsetOptions::default(),
-                            )
-                            .unwrap_err(),
-                            2 => remus_offset::offset_solid_with_face_map(
-                                &mut topology,
-                                source,
-                                distance,
-                                OffsetOptions::default(),
-                            )
-                            .unwrap_err(),
+                        let native = match route {
+                            0 => Some(
+                                remus_offset::offset_solid(
+                                    &mut topology,
+                                    source,
+                                    distance,
+                                    OffsetOptions::default(),
+                                )
+                                .unwrap_err(),
+                            ),
+                            1 => Some(
+                                remus_offset::thick_solid(
+                                    &mut topology,
+                                    source,
+                                    distance,
+                                    &[],
+                                    OffsetOptions::default(),
+                                )
+                                .unwrap_err(),
+                            ),
+                            2 => Some(
+                                remus_offset::offset_solid_with_face_map(
+                                    &mut topology,
+                                    source,
+                                    distance,
+                                    OffsetOptions::default(),
+                                )
+                                .map(|_| ())
+                                .unwrap_err(),
+                            ),
                             _ => {
                                 let error = match route {
                                     3 => {
@@ -138,27 +153,41 @@ fn inward_fuse_offset_refusals_are_typed_and_atomic() {
                                     _ => shell_v2(&mut topology, source, distance, &[]).map(|_| ()),
                                 }
                                 .unwrap_err();
-                                let OperationsError::Offset(error) = error else {
+                                let OperationsError::Unsupported { operation, reason } = error
+                                else {
                                     panic!(
                                         "route={route} width={width} distance={distance} scale={scale} placed={placed}: mistyped {error:?}"
                                     )
                                 };
-                                error
+                                let want = if route == 6 { "shell" } else { "offset" };
+                                assert_eq!(operation, want);
+                                assert!(reason.contains("trimmed circle edge"), "{reason}");
+                                None
                             }
                         };
-                        assert!(
-                            matches!(error, OffsetError::AssemblyFailed { ref reason } if reason.contains("wire loop walk")),
-                            "{error:?}"
-                        );
+                        if let Some(error) = native {
+                            assert!(
+                                matches!(
+                                    error,
+                                    OffsetError::UnsupportedTrimmedCurvedEdge {
+                                        curve: "circle",
+                                        ..
+                                    }
+                                ),
+                                "{error:?}"
+                            );
+                            assert_eq!(error.refusal_kind(), RefusalKind::Unsupported);
+                        }
                         assert_eq!(
                             live_state(&topology),
                             before,
                             "route={route} left live temporary entities"
                         );
                         assert_eq!(serialize_solids(&topology, &sources).unwrap(), bytes);
-                        assert!(
-                            topology.allocated_slot_count() > slots,
-                            "must reach construction before refusing"
+                        assert_eq!(
+                            topology.allocated_slot_count(),
+                            slots,
+                            "refused before construction, so no slot is spent"
                         );
                         // Every allocated solid remains retired; no rejected result
                         // may be discoverable through the public arena iterator.
