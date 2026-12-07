@@ -11,8 +11,8 @@ needs an error-controlled rule, not a partition change.
 
 Baseline: `main` at `7d6f7cf`. Measurements come from a prototype kept out of
 the tree (§7). Timings are native `profiling` medians on the deep dive's
-machine. Revision 2 answered a design review, revision 3 its re-check
-(§10).
+machine. Revision 2 answered a design review, revisions 3 and 4 its
+re-checks (§10).
 
 ## 1. Problem
 
@@ -191,23 +191,49 @@ by the (2m+1)-point Kronrod rule that extends it.
   Kronrod value is reported. K_{2m+1} is exact to degree 3m + 1 ≥ 2p − 1,
   so it is at least as exact as the requested Gauss rule. A cell costs 7
   rows at p = 5 and 11 at p = 8, against 5 and 8.
-- **Estimate.** For each field of a cell, `e = max(0, |G − K| − 64 ε M)`,
-  where `M` is the cell's Kronrod integral of the field's absolute value.
-  A difference at the rounding level of the cell's own magnitude is not
-  error.
-- **Budget.** The moments form six groups: area, volume, the first
-  moment, the second-moment tensor, the centroid flux and the vector area.
-  Each group's size is a rotation-invariant norm: the absolute value for
-  the scalars, the Euclidean norm for vectors, the Frobenius norm
-  `√(qxx² + qyy² + qzz² + 2(qxy² + qxz² + qyz²))` for the tensor. A
-  group's `S` is its norm summed over the rows and Kronrod weights of the
-  initial cells, and a cell's estimate is the norm of `G − K` less the
-  rounding floor. The criterion is then the same in every frame (re-check
-  finding 4), and a component that is zero in this frame (the holder's
-  `ny` and `qyz` read about 1e-23) is not held to a zero budget.
+- **Groups.** The fields form six groups: area, volume, the first
+  moment, the second-moment terms, the centroid flux and the vector area.
+  A group's difference `G − K` is measured by its norm: the absolute value
+  for the scalars, the Euclidean norm for the three-component groups, and
+  `√(qxx² + qyy² + qzz² + 2(qxy² + qxz² + qyz²))` for the second-moment
+  terms.
+- **Magnitudes.** Each group also accumulates a frame-free bound on its
+  integrand's norm, from the sample's offset `p` from the reference and
+  its unnormalized normal `n`: `|n|` for the area and the vector area,
+  `|p| |n| / 3` for the volume, `|p| |n|` for the centroid flux,
+  `|p|² |n| / 2` for the first moment and `√(11/6) |p|³ |n|` for the
+  second-moment terms. These bound the norm of the integrand in every
+  frame; they are the magnitudes of the terms before they cancel. A row
+  bounds them with one square root: `(max |p|²)^(k/2) · Σ w |n|`.
+- **Estimate.** For each group of a cell,
+  `e = max(0, ‖G − K‖ − 64 ε M)`, where `M` is the cell's Kronrod integral
+  of the group's magnitude bound. A difference at the rounding level of
+  the terms that produced it is not error. Measured against the integrand's
+  own absolute value instead, the floor vanishes where terms cancel: a
+  plane through the reference has volume integrand `p · n = 0` up to
+  rounding, its noise never passes the floor, and the face caps
+  (re-check 2, finding 1).
+- **Budget.** A group's `S` is its magnitude bound summed over the initial
+  cells. `S` and the floor are the same in every frame, so the accepted
+  error `Σ e ≤ τ S` is bounded by the same amount in every frame, and a
+  component that is zero in this frame (the holder's `ny` and `qyz` read
+  about 1e-23) is not held to a zero budget.
 - **Global refinement**, as QUADPACK's QAG does it. Refinement stops when,
   for every moment, the sum of `e` over all live cells is at most `τ · S`.
   Until then, the cell with the largest normalized estimate is bisected.
+
+**What stays frame-dependent.** The first- and second-moment fields are
+divergence-theorem fluxes such as `x² nₓ / 2` and `x³ nₓ / 3`. Face by
+face they are not a vector or a tensor; only their sums over a closed
+shell are. A single face's moment integrand therefore differs between
+frames, and so can its refinement. The re-check's witness is the patch
+`(u + u², v, 0)`: unrotated, its moment integrands are zero and it needs
+no split; turned 45° about `y` they are polynomials of degree 5 and 7,
+and it takes 28 splits. Both readings meet the same `τ S`. Making the
+decision itself frame-invariant would need covariant integrands
+(`p (p · n) / 4` and `p pᵀ (p · n) / 5`) everywhere a face contribution is
+produced, including the analytic Green readings and the face cache's
+re-referencing. That is outside this design (§9).
 
 The sum, not each cell, is held to the budget. Accepted estimates therefore
 total at most `τ · S` per moment; an inherited per-cell allowance had no
@@ -219,13 +245,16 @@ fails both ways (§5.4).
 **Work.** The rule refuses exactly the faces `main` refuses, and a
 fallback always fits.
 
-- First, `main`'s own line count `L_main` for the face is taken, counted
+- First, `main`'s whole refusal sequence runs unchanged, on `main`'s own
+  breaks: the cap on the number of breaks and on knot crossings, each with
+  its `knot_axis::retry`, and then `main`'s line count `L_main`, counted
   without evaluation as `main`'s preflight counts. Above the line budget
   `B` (`MAX_KNOT_ALIGNED_CELLS` × order), the face takes `main`'s refusal
-  and `knot_axis::retry`, at no evaluation cost. Where `main`'s static
-  bound already proves `L_main ≤ B`, the bound stands in for the count, as
-  it does on `main`. The review's 520 × 520-span face refuses with 0 lines
-  on both.
+  and retry, at no evaluation cost. Where `main`'s static bound already
+  proves `L_main ≤ B`, the bound stands in for the count, as it does on
+  `main`. The review's 520 × 520-span face refuses with 0 lines on both,
+  and so does the re-check's 2¹⁸-span face, whose lines are exactly `B`
+  but whose breaks pass the break cap (re-check 2, finding 2).
 - The Kronrod attempt may spend at most `B − L_main`. Its initial cells are
   counted first; if they exceed that, the face is read by `main`'s rule
   directly (re-check finding 1: a 450 × 450-span face at order 5 is 1.01 M
@@ -325,7 +354,7 @@ Gauss lines:
 |---|---:|---:|---:|---:|
 | `main` | 451 094 | 721 747 | 721 762 | 451 094 |
 | Breaks of §3.1 only, chord limits, no control | 63 756 | 102 005 | 102 024 | 63 756 |
-| Proposed, τ = 1e-8 | 98 437 | 347 667 | 140 964 | 98 661 |
+| Proposed, τ = 1e-8 | 98 437 | 322 127 | 140 964 | 98 437 |
 | Proposed, τ = 1e-9 (revision 2) | 144 852 | 619 638 | 156 100 | 144 670 |
 
 Notes:
@@ -334,17 +363,19 @@ Notes:
   move, and 5.1× on mass.
 - Volume is 2.1× fewer only. Its order-3 guard reading refines with a
   degree-2 pair; that is the stage-3 item.
-- No face reached a cap, and no segment failed the clearance certificate,
-  so revision 3 reads validation, mass and the move exactly as revision 2.
-  Volume moved by 0.3 % with the norm-based groups.
+- No face reached a cap, and no segment failed the clearance certificate.
+  Validation and mass read exactly as in revision 2; volume and the move
+  changed a little with the magnitude bounds.
 - Wall time, prototype against `main` in the same build (both carry the
-  prototype's switches, so `main` reads slower than in the deep dive;
-  only the ratios are quoted): validation 311 → 188 ms (1.66×), mass
-  692 → 340 ms (2.03×).
-- That includes the `L_main` count on every face, 5 % of the proposed
-  time (178 and 324 ms without it), which the static bound removes on
-  most faces. The Kronrod path is otherwise unoptimized: fresh
-  accumulators per row, and environment switches read per call.
+  prototype's switches, which also slow `main`'s shared sample code, so
+  `main` reads slower than in the deep dive; only the ratios are quoted):
+  validation 335 → 217 ms (1.54×), mass 763 → 431 ms (1.77×).
+- The prototype pays for the magnitude bounds with a square root per
+  sample, where the design needs one per row; without them the ratios
+  were 1.66× and 2.03×. It also counts `L_main` on every face, 5 % of the
+  proposed time, which the static bound removes on most faces. The
+  Kronrod path is otherwise unoptimized: fresh accumulators per row, and
+  environment switches read per call.
 
 Shift from `main`:
 
@@ -379,17 +410,17 @@ Relative area error (lines):
 
 | Case | Order | `main` | Breaks only | + monotone limits | Proposed, τ = 1e-8 |
 |---|---:|---:|---:|---:|---:|
-| w = 1, c = 0.5, r = 0.3 | 3 | 1.6e-4 (3 483) | | | 3.7e-6 (18 575) |
-| | 5 | 1.6e-4 (5 813) | 1.3e-4 (707) | 1.5e-5 (705) | 3.7e-6 (21 731) |
-| | 8 | 1.6e-4 (9 300) | 1.5e-4 (1 130) | 2.0e-6 (1 130) | 3.6e-6 (22 101) |
-| w = 100, c = 0.12, r = 0.1 | 3 | 2.3e-3 (5 159) | | | 1.4e-6 (40 838) |
+| w = 1, c = 0.5, r = 0.3 | 3 | 1.6e-4 (3 483) | | | 3.7e-6 (18 535) |
+| | 5 | 1.6e-4 (5 813) | 1.3e-4 (707) | 1.5e-5 (705) | 3.7e-6 (21 518) |
+| | 8 | 1.6e-4 (9 300) | 1.5e-4 (1 130) | 2.0e-6 (1 130) | 3.6e-6 (21 793) |
+| w = 100, c = 0.12, r = 0.1 | 3 | 2.3e-3 (5 159) | | | 1.4e-6 (40 238) |
 | | 5 | 1.1e-5 (8 597) | 6.1e-5 (864) | 7.9e-5 (864) | 1.4e-6 (23 564) |
-| | 8 | 3.0e-5 (13 752) | 1.5e-5 (1 384) | 1.8e-5 (1 384) | 1.4e-6 (18 577) |
-| w = 100, c = 0.2, r = 0.15 | 3 | 3.7e-2 (4 756) | | | 8.1e-7 (36 105) |
+| | 8 | 3.0e-5 (13 752) | 1.5e-5 (1 384) | 1.8e-5 (1 384) | 1.4e-6 (18 533) |
+| w = 100, c = 0.2, r = 0.15 | 3 | 3.7e-2 (4 756) | | | 8.1e-7 (35 785) |
 | | 5 | 1.9e-3 (7 926) | 1.9e-3 (906) | 1.9e-3 (906) | 8.1e-7 (17 431) |
 | | 8 | 3.5e-6 (12 680) | 3.1e-6 (1 452) | 2.2e-5 (1 452) | 8.1e-7 (15 628) |
-| w = 1000, c = 0.1, r = 0.08 | 3 | 3.4e-1 (5 248) | | | 1.7e-7 (45 712) |
-| | 5 | 9.9e-2 (8 746) | 9.9e-2 (792) | 9.9e-2 (863) | 1.7e-7 (17 746) |
+| w = 1000, c = 0.1, r = 0.08 | 3 | 3.4e-1 (5 248) | | | 1.7e-7 (45 402) |
+| | 5 | 9.9e-2 (8 746) | 9.9e-2 (792) | 9.9e-2 (863) | 1.7e-7 (17 536) |
 | | 8 | 1.1e-2 (13 996) | 1.1e-2 (1 270) | 1.1e-2 (1 382) | 1.7e-7 (13 556) |
 
 - The proposed rule reads every case, at every order, to 1.7e-7 to 3.7e-6.
@@ -407,8 +438,8 @@ Relative area error (lines):
 
 | Case | Order | `main` | Proposed |
 |---|---:|---:|---:|
-| Rational 1 : 100, step above the knot | 3 | 1.1e-3 (291) | 3.3e-16 (20 035) |
-| | 5 | 6.0e-6 (485) | 1.1e-16 (5 439) |
+| Rational 1 : 100, step above the knot | 3 | 1.1e-3 (291) | 3.3e-16 (19 575) |
+| | 5 | 6.0e-6 (485) | 1.1e-16 (5 215) |
 | | 8 | 2.0e-9 (776) | 4.4e-16 (2 365) |
 | Folded density `√((u − ½)² + 1e-8)` | 3 | 4.0e-8 (378) | 8.0e-13 (2 870) |
 | | 5 | 3.2e-8 (630) | 1.3e-12 (3 626) |
@@ -441,7 +472,14 @@ The re-check's witnesses:
 | The same slit with a `v` knot between the chord's and the cubic's crossing, forced to fall back (finding 5) | the polygon | bit for bit as `main` at orders 5 and 8 |
 | A degree-5 graph face, plain and turned 45° (finding 4) | 384 lines | 880 lines and 3 splits in both frames; area exact to 1e-16 |
 
-All ten are prototype tests and become regression tests in stage 2.
+The second re-check's witnesses:
+
+| Witness | `main` | Proposed |
+|---|---|---|
+| `(u + u², v, 0)`, full moments about the origin, plain and turned 45° about `y` (finding 1) | 384 lines in both frames | plain: 640 lines, no split; turned: 5 120 lines, 28 splits, no cap. With the integrand's own absolute value as floor, the turned plane capped after 1 144 splits |
+| 2¹⁸ `u` spans at order 3, lines exactly the budget (finding 2) | refused on its break count, 0 lines | refused on its break count, 0 lines |
+
+All twelve are prototype tests and become regression tests in stage 2.
 
 ### 5.4 What did not work
 
@@ -460,6 +498,7 @@ All ten are prototype tests and become regression tests in stage 2.
 | A group's size as its largest component (revision 2) | different splits in a turned frame | Not rotation-invariant (re-check finding 4) |
 | Kronrod lines counted against the whole budget (revision 2) | faces `main` admits refused; refinement past the budget | The attempt must fit in what `main` leaves (re-check findings 1, 3) |
 | Zero-deviation segments read as chord-only | 1.68 M holder validation lines, 18 375 corners | Straight runs became breaks at every vertex; they are curved readings already |
+| Group norms of the fields as scale and floor (revision 3) | a plane through the reference capped | The volume integrand cancels to rounding noise, and a floor scaled by it vanishes (re-check 2, finding 1) |
 
 ## 6. Risks
 
@@ -467,7 +506,7 @@ All ten are prototype tests and become regression tests in stage 2.
   refine. That is the point, but on a small face it costs more than `main`:
   - the steep holes, 1.0–8.7×;
   - the folded face, 4.7–7.6×;
-  - the rational counterexample, 3–69×.
+  - the rational counterexample, 3–67×.
 
   The cell cap and the line budget bound it, and a capped face falls back
   to `main`'s rule. The implementation reports the fallback rate over the
@@ -536,6 +575,11 @@ None of it is production code.
 2. Report the Kronrod value (proposed) or the Gauss value? The Gauss value
    keeps the m-point rule's numbers but pays for the more accurate value
    without using it.
+3. Covariant moment integrands, `p (p · n) / 4` and `p pᵀ (p · n) / 5`,
+   would make each face's moments a vector and a tensor, and so make the
+   refinement decision frame-invariant (§3.3). They change every producer
+   of face contributions and the face cache's re-referencing, so they are
+   a separate proposal.
 
 Settled by revision 2: τ = 1e-8, since the holder reads identically at
 1e-9; and a capped face falls back to `main`'s rule rather than being
@@ -575,11 +619,30 @@ has a witness in §5.3.
    per segment by the clearance certificate, between nodes as well (§3.2).
 3. **Refinement could spend past the budget before capping.** Children are
    counted before each split, within the same allowance (§3.3).
-4. **The largest-component budget depended on the frame.** Groups are now
-   sized by rotation-invariant norms (§3.3).
+4. **The largest-component budget depended on the frame.** Group errors
+   are now measured by norms, and (revision 4) scaled by frame-free
+   magnitude bounds (§3.3).
 5. **The fallback inherited a knot crossing found on the cubic.** `main`'s
    breaks are computed on the chords, so the fallback reads bit for bit as
    `main` (§3.3).
 
-The §5 tables were re-measured on the revision-3 prototype, except the
+Revision 3 was re-checked by `gpt-6.2-sol` at high effort, scoped to
+those fixes. It confirmed the clearance certificate, the split counting
+and the fallback's breaks, and raised two blocking findings:
+
+1. **The moment groups still change the refinement decision under
+   rotation.** Accepted in part. Testing the witness showed a sharper
+   failure: the turned plane passes through the reference, its volume
+   integrand cancels to rounding noise, and a floor scaled by that
+   integrand never lets the face converge. Scale and floor now use
+   frame-free magnitude bounds, so the accepted error is bounded by the
+   same `τ S` in every frame and the plane converges (§3.3, §5.3). The
+   decision itself cannot be frame-invariant while the per-face moment
+   integrands are not vectors and tensors; that is stated in §3.3 and
+   left as open question 3.
+2. **The line-count gate missed `main`'s break-count refusal.** Accepted.
+   The rule runs `main`'s whole refusal sequence first (§3.3). The
+   prototype already did; the text omitted it.
+
+The §5 tables were re-measured on the revision-4 prototype, except the
 rows marked revision 2.
