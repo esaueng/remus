@@ -377,3 +377,278 @@ fn unqualified_apex_vertex_loops_refuse_atomically() {
     assert_eq!(solids.len(), 1);
     assert_sound(&topo, solids[0], DRILLED_VOLUME);
 }
+
+/// The writer's solid cone (radius 4 at `z = 0`, apex at `(0, 0, 3)`) with
+/// its cone face closed by an apex vertex loop: the text and its entities.
+fn cone_with_apex_loop() -> (String, BTreeMap<u64, String>) {
+    let mut source = Topology::new();
+    let cone = make_cone(&mut source, 4.0, 0.0, 3.0).unwrap();
+    let written = write_step(&source, &[cone]).unwrap();
+    let (step, _, _) = with_apex_vertex_loop(&written, ApexBound::Last);
+    let map = entities(&step);
+    (step, map)
+}
+
+fn find(map: &BTreeMap<u64, String>, prefix: &str) -> (u64, String) {
+    let mut found = map.iter().filter(|(_, body)| body.starts_with(prefix));
+    let (&id, body) = found.next().unwrap_or_else(|| panic!("no {prefix}"));
+    assert!(found.next().is_none(), "more than one {prefix}");
+    (id, body.clone())
+}
+
+/// The cone face's id and its rim bound's id.
+fn cone_face(map: &BTreeMap<u64, String>) -> (u64, u64) {
+    let (surface, _) = find(map, "CONICAL_SURFACE(");
+    let (&face, body) = map
+        .iter()
+        .find(|(_, body)| body.starts_with("ADVANCED_FACE(") && refs(body).last() == Some(&surface))
+        .unwrap();
+    (face, refs(body)[0])
+}
+
+type Counts = (usize, usize, usize, usize, usize, usize, usize);
+
+fn counts(topo: &Topology) -> Counts {
+    (
+        topo.num_vertices(),
+        topo.num_edges(),
+        topo.num_wires(),
+        topo.num_faces(),
+        topo.num_shells(),
+        topo.num_solids(),
+        topo.journal().len(),
+    )
+}
+
+/// Reads `step` into an arena holding another body and returns the refusal,
+/// checking the arena is as it was.
+fn refusal(step: &str) -> IoError {
+    let mut topo = Topology::new();
+    make_box(&mut topo, 1.0, 2.0, 3.0).unwrap();
+    let before = counts(&topo);
+    let error = read_step(step, &mut topo).unwrap_err();
+    assert_eq!(counts(&topo), before, "{error}");
+    error
+}
+
+fn assert_refused(step: &str, label: &str, detail: &str) {
+    let error = refusal(step);
+    assert!(
+        matches!(&error, IoError::UnsupportedEntity { entity }
+            if entity.starts_with("VERTEX_LOOP #9001") && entity.contains(detail)),
+        "{label}: {error:?}"
+    );
+}
+
+/// The solid a closed cone lands in is strictly validated: a rim bound
+/// written the wrong way round, and a shell of two copies of the cone face
+/// (one reversed) sharing the apex loop, refuse typed instead of returning
+/// an invalid solid.
+#[test]
+fn a_cone_closed_at_its_apex_lands_only_in_a_valid_solid() {
+    let (step, map) = cone_with_apex_loop();
+    let (face, rim_bound) = cone_face(&map);
+    let (topo, solid) = import_one(&step);
+    assert_sound(&topo, solid, PI * 16.0);
+
+    let flipped = replace_entity(
+        &step,
+        rim_bound,
+        &map[&rim_bound].replacen(".T.)", ".F.)", 1),
+    );
+    assert_refused(&flipped, "flipped rim bound", "strict validation");
+
+    let (shell, shell_body) = find(&map, "CLOSED_SHELL(");
+    let copy = match map[&face].strip_suffix(".T.)") {
+        Some(head) => format!("{head}.F.)"),
+        None => format!("{}.T.)", map[&face].strip_suffix(".F.)").unwrap()),
+    };
+    let doubled = replace_entity(
+        &append_entities(&step, &format!("#9010 = {copy};\n")),
+        shell,
+        &format!("CLOSED_SHELL('', (#{face}, #9010))"),
+    );
+    assert_ne!(shell_body, format!("CLOSED_SHELL('', (#{face}, #9010))"));
+    assert_refused(
+        &doubled,
+        "two cone faces on one apex loop",
+        "strict validation",
+    );
+}
+
+/// Each reading may be within the tolerance and their sum not: a rim
+/// centre `9e-8` off the axis with a radius `9e-8` too large, or an exact
+/// rim whose vertex lies `2e-6` off it under a declared `1e-5`
+/// uncertainty, would put the rim or the new seam more than `1e-7` off the
+/// cone, and refuse. Sums within the tolerance still close.
+#[test]
+fn a_rim_or_seam_off_the_cone_past_the_tolerance_refuses() {
+    let (step, map) = cone_with_apex_loop();
+    let (circle, circle_body) = find(&map, "CIRCLE(");
+    let placement = refs(&circle_body)[0];
+    let centre = refs(&map[&placement])[0];
+    let (rim_edge, _) = map
+        .iter()
+        .find(|(_, body)| body.starts_with("EDGE_CURVE(") && refs(body)[2] == circle)
+        .map(|(id, body)| (*id, body.clone()))
+        .unwrap();
+    let vertex = refs(&map[&rim_edge])[0];
+    let point = refs(&map[&vertex])[0];
+    // The centre moved `offset` along x and the radius grown by `offset`,
+    // the rim's vertex kept on the moved circle: the rim lies `2 offset`
+    // off the cone at that vertex.
+    let moved = |offset: f64| {
+        let mut text = replace_entity(
+            &step,
+            centre,
+            &format!("CARTESIAN_POINT('', ({offset:e}, 0., 0.))"),
+        );
+        text = replace_entity(
+            &text,
+            point,
+            &format!("CARTESIAN_POINT('', ({:.17e}, 0., 0.))", 4.0 + 2.0 * offset),
+        );
+        replace_entity(
+            &text,
+            circle,
+            &format!("CIRCLE('', #{placement}, {:.17e})", 4.0 + offset),
+        )
+    };
+    assert_refused(
+        &moved(9e-8),
+        "rim off the cone",
+        "whole parallel of the cone",
+    );
+    // A rim 4e-8 off the cone at its vertex closes, a valid solid within
+    // that rim's change of the cone's volume.
+    let (topo, solid) = import_one(&moved(2e-8));
+    assert!(validate_solid(&topo, solid).unwrap().is_valid());
+    let volume = solid_volume(&topo, solid, 0.01).unwrap();
+    assert!((volume - PI * 16.0).abs() < 1e-6, "{volume}");
+
+    let (uncertainty, uncertainty_body) = find(&map, "UNCERTAINTY_MEASURE_WITH_UNIT(");
+    let loose = replace_entity(
+        &step,
+        uncertainty,
+        &uncertainty_body.replacen("1.E-07", "1.E-05", 1),
+    );
+    assert_ne!(loose, step);
+    let off_rim = replace_entity(&loose, point, "CARTESIAN_POINT('', (4.000002, 0., 0.))");
+    let error = refusal(&off_rim);
+    assert!(
+        matches!(&error, IoError::UnsupportedEntity { entity } if entity.contains("seam")),
+        "{error:?}"
+    );
+}
+
+/// The cone's STEP reference radius must not be negative (ISO 10303-42).
+#[test]
+fn a_cone_with_a_negative_reference_radius_is_not_closed() {
+    let (step, map) = cone_with_apex_loop();
+    let (surface, body) = find(&map, "CONICAL_SURFACE(");
+    let negative = replace_entity(&step, surface, &body.replacen("0.0E0", "-4.", 1));
+    assert_ne!(negative, step);
+    assert_refused(&negative, "negative radius", "negative reference radius");
+}
+
+/// The rim with a `SURFACE_CURVE` whose cone pcurve is the line `v = v_step`
+/// running down in `u` from `3π/2` (where the writer's circle starts, read
+/// in the cone's frame), as the file would write it.
+fn with_rim_pcurve(step: &str, map: &BTreeMap<u64, String>, v_step: f64) -> String {
+    let (surface, _) = find(map, "CONICAL_SURFACE(");
+    let (circle, _) = find(map, "CIRCLE(");
+    let (&rim_edge, rim_body) = map
+        .iter()
+        .find(|(_, body)| body.starts_with("EDGE_CURVE(") && refs(body)[2] == circle)
+        .unwrap();
+    let text = append_entities(
+        step,
+        &format!(
+            "#9010 = CARTESIAN_POINT('', ({:.17e}, {v_step:.17e}));\n\
+             #9011 = DIRECTION('', (-1., 0.));\n\
+             #9012 = VECTOR('', #9011, 1.);\n\
+             #9013 = LINE('', #9010, #9012);\n\
+             #9014 = ( GEOMETRIC_REPRESENTATION_CONTEXT(2) PARAMETRIC_REPRESENTATION_CONTEXT() \
+             REPRESENTATION_CONTEXT('2D SPACE','') );\n\
+             #9015 = DEFINITIONAL_REPRESENTATION('', (#9013), #9014);\n\
+             #9016 = PCURVE('', #{surface}, #9015);\n\
+             #9017 = SURFACE_CURVE('', #{circle}, (#9016), .PCURVE_S1.);\n",
+            1.5 * PI
+        ),
+    );
+    replace_entity(
+        &text,
+        rim_edge,
+        &rim_body.replacen(&format!("#{circle},"), "#9017,", 1),
+    )
+}
+
+/// A rim pcurve is read in the kernel's cone chart: ISO 10303-42 reads `v`
+/// along the axis from the placement, the kernel along the generator from
+/// the apex. The rim lies at STEP `v = 3` on the writer's cone, placed at
+/// its apex, and at `v = 0` on the same cone placed at the rim with
+/// radius 4; both read as the kernel's `v = 5`. A pcurve off the rim still
+/// refuses.
+#[test]
+fn a_rim_pcurve_reads_in_the_kernels_cone_chart() {
+    let (step, map) = cone_with_apex_loop();
+    let (surface, body) = find(&map, "CONICAL_SURFACE(");
+    let placement = refs(&body)[0];
+    let origin = refs(&map[&placement])[0];
+    let semi_angle = body.rsplit_once(", ").unwrap().1.trim_end_matches(')');
+    let at_rim = replace_entity(
+        &replace_entity(
+            &step,
+            surface,
+            &format!("CONICAL_SURFACE('', #{placement}, 4., {semi_angle})"),
+        ),
+        origin,
+        "CARTESIAN_POINT('', (0., 0., 0.))",
+    );
+    for (label, text, v_step) in [("apex placed", &step, 3.0), ("rim placed", &at_rim, 0.0)] {
+        let with_pcurve = with_rim_pcurve(text, &map, v_step);
+        let (topo, solid) = import_one(&with_pcurve);
+        assert_sound(&topo, solid, PI * 16.0);
+        let cone = solid_faces(&topo, solid)
+            .unwrap()
+            .into_iter()
+            .find(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cone(_)))
+            .unwrap();
+        let pcurves = topo.pcurves_for_face(cone);
+        assert_eq!(pcurves.len(), 1, "{label}: only the rim carries one");
+        let pcurve = pcurves[0].2;
+        for t in [pcurve.t_start(), pcurve.t_end()] {
+            let uv = pcurve.evaluate(t);
+            assert!((uv.y() - 5.0).abs() < 1e-12, "{label}: v = {}", uv.y());
+            let point = topo
+                .face(cone)
+                .unwrap()
+                .surface()
+                .evaluate(uv.x(), uv.y())
+                .unwrap();
+            assert!(
+                (point - Point3::new(4.0, 0.0, 0.0)).length() < 1e-9,
+                "{label}: {point:?}"
+            );
+        }
+
+        let off = with_rim_pcurve(text, &map, v_step + 1.0);
+        assert!(
+            matches!(refusal(&off), IoError::ParseError { .. }),
+            "{label}: a pcurve off the rim"
+        );
+    }
+}
+
+/// The same chart reading on the writer's own pointed cone, whose face
+/// carries the seam and no vertex loop: a cone pcurve at STEP `v = 3` reads
+/// as the kernel's `v = 5` there too.
+#[test]
+fn a_rim_pcurve_on_a_seamed_cone_reads_in_the_kernels_cone_chart() {
+    let mut source = Topology::new();
+    let cone = make_cone(&mut source, 4.0, 0.0, 3.0).unwrap();
+    let written = write_step(&source, &[cone]).unwrap();
+    let map = entities(&written);
+    let (topo, solid) = import_one(&with_rim_pcurve(&written, &map, 3.0));
+    assert_sound(&topo, solid, PI * 16.0);
+}

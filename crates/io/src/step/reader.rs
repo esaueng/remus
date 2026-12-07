@@ -642,7 +642,7 @@ use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point2, Point3, Vec2, Vec3};
 use remus_operations::heal::merge_split_rim_arcs;
 use remus_operations::measure::{mass_properties, solid_bounding_box, solid_surface_area};
-use remus_operations::validate::{InnerLoopNesting, wire_loop_nesting_report};
+use remus_operations::validate::{InnerLoopNesting, validate_solid, wire_loop_nesting_report};
 use remus_topology::coedge::CoedgeId;
 use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::face::{Face, FaceSurface};
@@ -3687,6 +3687,10 @@ struct StepBuilder<'a> {
     face_origin_log: Vec<FaceOriginChange>,
     /// Vertices the corner placement moved so far.
     vertices_placed: usize,
+    /// `(VERTEX_LOOP, ADVANCED_FACE)` of every cone face closed at its apex
+    /// so far; a solid that gains one is strictly validated before it is
+    /// returned (see [`Self::close_cone_at_apex_vertex`]).
+    apex_closures: Vec<(u64, u64)>,
     /// Whether vertex points are being placed on their carriers' corners
     /// (the one rebuild of a solid whose edge import failed).
     placing_vertices_on_carriers: bool,
@@ -3795,6 +3799,7 @@ impl<'a> StepBuilder<'a> {
             face_origins: None,
             face_origin_log: Vec::new(),
             vertices_placed: 0,
+            apex_closures: Vec::new(),
             placing_vertices_on_carriers: false,
             vertex_incidence: None,
             corner_carriers: HashMap::new(),
@@ -4038,6 +4043,7 @@ impl<'a> StepBuilder<'a> {
         // allocate geometry. A whole-sphere constructor reserves its complete
         // boundary at once and must refuse an undersized budget atomically.
         self.reserve_entities(1)?;
+        let apex_closures = self.apex_closures.len();
         let shell_id = self.build_shell(shell_ref, false)?;
 
         let mut inner_shells = Vec::new();
@@ -4079,6 +4085,27 @@ impl<'a> StepBuilder<'a> {
         }
 
         let solid_id = self.topo.add_solid(Solid::new(shell_id, inner_shells));
+        if let Some(&(loop_ref, face_ref)) = self.apex_closures.get(apex_closures) {
+            // A cone closed at its apex is the reader's own construction, not
+            // the file's: the solid it closes is returned only when it passes
+            // strict validation (a rim bound written the wrong way round, or
+            // two faces sharing one apex loop, refuse here).
+            let report = validate_solid(self.topo, solid_id)?;
+            if let Some(issue) = report
+                .issues
+                .iter()
+                .find(|issue| issue.severity == remus_operations::validate::Severity::Error)
+            {
+                return Err(IoError::UnsupportedEntity {
+                    entity: format!(
+                        "VERTEX_LOOP #{loop_ref} bounding ADVANCED_FACE #{face_ref}: the cone \
+                         face closed at its apex leaves MANIFOLD_SOLID_BREP #{brep_id} failing \
+                         strict validation ({})",
+                        issue.description
+                    ),
+                });
+            }
+        }
         let name_attrs = if is_complex {
             find_exact_composite_component(&attrs, "REPRESENTATION_ITEM")
                 .filter(|attrs| leading_name_literal(attrs).is_some())
@@ -4535,6 +4562,7 @@ impl<'a> StepBuilder<'a> {
         if !vertex_loops.is_empty() {
             self.close_cone_at_apex_vertex(
                 face_ref,
+                surface_ref,
                 &surface,
                 &vertex_loops,
                 &mut candidates,
@@ -4697,12 +4725,21 @@ impl<'a> StepBuilder<'a> {
     /// Accepted only when the face has exactly one vertex loop and exactly
     /// one other bound, that bound is one closed circle edge lying on the
     /// cone (centre on its axis, plane square to it, radius the cone's at
-    /// that height, a whole turn), and the loop vertex lies on the apex,
-    /// each within the linear tolerance. Every other vertex-loop bound is
-    /// refused, typed and naming the loop.
+    /// that height, a whole turn), and the loop vertex lies on the apex.
+    /// The tolerance bounds what the face is built from, not each reading:
+    /// every rim point lies within the linear tolerance of the cone (the
+    /// centre's offset, the tilt and the radius error summed), and so does
+    /// every point of the new seam (a chord between the apex vertex and the
+    /// rim's vertex, each within the tolerance of a generator's ends). The
+    /// cone's STEP reference radius must not be negative (ISO 10303-42
+    /// forbids it; elsewhere the reader reads it as zero). Every other
+    /// vertex-loop bound is refused, typed and naming the loop, and the
+    /// solid a closed face lands in is strictly validated before it is
+    /// returned ([`Self::build_solid`]).
     fn close_cone_at_apex_vertex(
         &mut self,
         face_ref: u64,
+        surface_ref: u64,
         surface: &FaceSurface,
         vertex_loops: &[u64],
         candidates: &mut [FaceBoundCandidate],
@@ -4723,6 +4760,12 @@ impl<'a> StepBuilder<'a> {
         let FaceSurface::Cone(cone) = surface else {
             return Err(refuse("this face's carrier is not a cone"));
         };
+        let base_radius = self.conical_base_radius(surface_ref)?;
+        if base_radius.is_nan() || base_radius < 0.0 {
+            return Err(refuse(&format!(
+                "its CONICAL_SURFACE #{surface_ref} has a negative reference radius"
+            )));
+        }
         let [candidate] = candidates else {
             return Err(refuse(
                 "this face does not have exactly one bound besides the vertex loop",
@@ -4747,6 +4790,7 @@ impl<'a> StepBuilder<'a> {
             return Err(refuse("the other bound is not one closed circle edge"));
         }
         let circle_vertex = circle_edge.start();
+        let circle = circle.clone();
 
         let apex = cone.apex();
         let axis = cone.axis();
@@ -4755,10 +4799,18 @@ impl<'a> StepBuilder<'a> {
         let off_axis = (offset - axis * height).length();
         let tilt = circle.normal().cross(axis).length();
         let cone_radius = height.abs() / cone.half_angle().tan();
-        let on_cone = off_axis <= tolerance
-            && tilt * circle.radius() <= tolerance
-            && (circle.radius() - cone_radius).abs() <= tolerance
-            && circle.radius() > tolerance;
+        // How far any rim point may lie from the cone: moved off the axis,
+        // tilted (along the axis by at most `r sin θ`, across it by
+        // `r (1 − cos θ) ≤ r sin θ`) and off the cone's radius at its height,
+        // each displacement moving it at most its own length off the cone,
+        // plus the rounding of these readings.
+        let rounding = 16.0 * f64::EPSILON * (offset.length() + circle.radius());
+        let rim_error = off_axis
+            + 2.0 * tilt * circle.radius()
+            + (circle.radius() - cone_radius).abs()
+            + rounding;
+        let on_cone =
+            rim_error.is_finite() && rim_error <= tolerance && circle.radius() > tolerance;
         if !on_cone {
             return Err(refuse(
                 "the circle is not a whole parallel of the cone (centre on its axis, \
@@ -4785,6 +4837,22 @@ impl<'a> StepBuilder<'a> {
             return Err(refuse(&format!(
                 "its vertex #{vertex_ref} lies {off_apex:e} mm from the cone's apex \
                  (tolerance {tolerance:e} mm)"
+            )));
+        }
+        // The seam runs from the rim's vertex to the apex vertex. The
+        // generator through the cone point nearest the rim's vertex runs from
+        // the apex to that point, so the seam, a chord whose ends lie within
+        // `off_apex` and `off_rim + rim_error` of the generator's, lies
+        // within the larger of the two of the cone everywhere.
+        let rim_point = self.topo.vertex(circle_vertex)?.point() - circle.center();
+        let along = rim_point.dot(circle.normal());
+        let across = (rim_point - circle.normal() * along).length() - circle.radius();
+        let off_rim = along.hypot(across);
+        let seam_error = off_rim + rim_error;
+        if !seam_error.is_finite() || seam_error > tolerance {
+            return Err(refuse(&format!(
+                "the circle's vertex lies {off_rim:e} mm from the circle, so the seam to the apex \
+                 may lie {seam_error:e} mm from the cone (tolerance {tolerance:e} mm)"
             )));
         }
 
@@ -4830,6 +4898,7 @@ impl<'a> StepBuilder<'a> {
         };
         pending_by_wire.insert(wire, vec![circle_pending, synthesized, synthesized]);
         candidate.wire = wire;
+        self.apex_closures.push((loop_ref, face_ref));
         Ok(())
     }
 
@@ -6291,27 +6360,8 @@ impl<'a> StepBuilder<'a> {
                 // plane. They are complements and coincide only at 45 degrees,
                 // so this conversion is what makes a foreign cone import at
                 // the angle its author actually meant.
-                let (base_radius, semi_angle_slot) = if slots.get(3).is_some() {
-                    (
-                        self.units.length_mm(
-                            required_real_attribute(
-                                "CONICAL_SURFACE",
-                                surface_ref,
-                                &slots,
-                                2,
-                                "radius",
-                            )?,
-                            "CONICAL_SURFACE",
-                            surface_ref,
-                            "radius",
-                        )?,
-                        3,
-                    )
-                } else {
-                    // Preserve the historical tolerance for a truncated
-                    // statement that carries only the semi-angle.
-                    (0.0, 2)
-                };
+                let (base_radius, semi_angle_slot) =
+                    self.conical_radius_slots(surface_ref, &slots)?;
                 let semi_angle = required_real_attribute(
                     "CONICAL_SURFACE",
                     surface_ref,
@@ -7315,6 +7365,32 @@ impl<'a> StepBuilder<'a> {
         }
     }
 
+    /// A `CONICAL_SURFACE`'s reference radius in millimetres and the slot
+    /// its semi-angle is read from. A truncated statement that carries only
+    /// the semi-angle keeps its historical reading: radius zero, semi-angle
+    /// in slot 2.
+    fn conical_radius_slots(
+        &self,
+        surface_ref: u64,
+        slots: &[AttrSlot<'_>],
+    ) -> Result<(f64, usize), IoError> {
+        if slots.get(3).is_none() {
+            return Ok((0.0, 2));
+        }
+        let radius = required_real_attribute("CONICAL_SURFACE", surface_ref, slots, 2, "radius")?;
+        Ok((
+            self.units
+                .length_mm(radius, "CONICAL_SURFACE", surface_ref, "radius")?,
+            3,
+        ))
+    }
+
+    /// [`Self::conical_radius_slots`]'s radius, read from the entity.
+    fn conical_base_radius(&self, surface_ref: u64) -> Result<f64, IoError> {
+        let slots = split_attr_slots(&self.get_entity(surface_ref)?.attrs);
+        Ok(self.conical_radius_slots(surface_ref, &slots)?.0)
+    }
+
     fn pcurve_transform(
         &self,
         surface_ref: u64,
@@ -7360,10 +7436,26 @@ impl<'a> StepBuilder<'a> {
                     ),
                 })
             }
-            FaceSurface::Cylinder(_) | FaceSurface::Cone(_) => Ok(PcurveTransform::diagonal(
+            FaceSurface::Cylinder(_) => Ok(PcurveTransform::diagonal(
                 self.units.angle,
                 self.units.length,
             )),
+            FaceSurface::Cone(cone) => {
+                // ISO 10303-42 reads a cone's `v` along its axis from the
+                // placement, where the radius is the reference radius; the
+                // kernel reads it along the generator from the apex. With
+                // `h` the kernel's half-angle (from the radial plane), the
+                // apex lies `cone_apex_offset` behind the placement and
+                // `v_kernel = (v_step + offset) / sin h`, on either nappe.
+                let base_radius = self.conical_base_radius(surface_ref)?;
+                let sine = cone.half_angle().sin();
+                let offset = cone_apex_offset(base_radius, cone.half_angle());
+                Ok(PcurveTransform {
+                    origin: Point2::new(0.0, offset / sine),
+                    x_axis: Vec2::new(self.units.angle, 0.0),
+                    y_axis: Vec2::new(0.0, self.units.length / sine),
+                })
+            }
             FaceSurface::Sphere(_) | FaceSurface::Torus(_) => Ok(PcurveTransform::diagonal(
                 self.units.angle,
                 self.units.angle,
@@ -10800,19 +10892,26 @@ fn face_bound_loop_geometry_cmp(left: &FaceBoundLoop, right: &FaceBoundLoop) -> 
 ///
 /// A large but finite offset is honoured: that apex is where the file puts it.
 fn cone_apex(origin: Point3, axis: Vec3, base_radius: f64, half_angle: f64) -> Point3 {
-    // NaN is named explicitly: it compares false against every bound, so a
-    // plain `<= 0.0` would let it through and put NaN in the apex.
-    if base_radius.is_nan() || base_radius <= 0.0 {
+    let offset = cone_apex_offset(base_radius, half_angle);
+    if offset == 0.0 {
         return origin;
     }
     let Ok(unit_axis) = axis.normalize() else {
         return origin;
     };
-    let offset = base_radius * half_angle.tan();
-    if !offset.is_finite() {
-        return origin;
-    }
     origin - unit_axis * offset
+}
+
+/// How far [`cone_apex`] puts the apex behind the placement along the axis:
+/// zero in every case it returns the origin for a reason of the radius.
+fn cone_apex_offset(base_radius: f64, half_angle: f64) -> f64 {
+    // NaN is named explicitly: it compares false against every bound, so a
+    // plain `<= 0.0` would let it through and put NaN in the apex.
+    if base_radius.is_nan() || base_radius <= 0.0 {
+        return 0.0;
+    }
+    let offset = base_radius * half_angle.tan();
+    if offset.is_finite() { offset } else { 0.0 }
 }
 
 // ── Placement frames ────────────────────────────────────────────────
