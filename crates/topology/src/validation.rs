@@ -1794,27 +1794,32 @@ pub fn check_vertex_ball(
     let mut reports = Vec::new();
     for (edge_id, edge) in topo.edges().iter() {
         let at_start = edge.start() == vertex_id;
-        if !at_start && edge.end() != vertex_id {
+        let at_end = edge.end() == vertex_id;
+        if !at_start && !at_end {
             continue;
         }
         let start = topo.vertex(edge.start())?.point();
         let end = topo.vertex(edge.end())?.point();
-        let deviation = if let Ok((d0, d1)) = edge.strict_domain() {
-            let t_end = if at_start { d0 } else { d1 };
-            let on_curve = edge.curve().evaluate_with_endpoints(t_end, start, end);
-            if t_end.is_finite() && on_curve.0.iter().all(|value| value.is_finite()) {
-                (on_curve - point).length()
-            } else {
-                f64::MAX
+        let domain = edge.strict_domain().ok();
+        for (incident, is_start) in [(at_start, true), (at_end, false)] {
+            if !incident {
+                continue;
             }
-        } else {
-            f64::MAX
-        };
-        reports.push(VertexBallReport {
-            edge: edge_id,
-            at_start,
-            deviation,
-        });
+            let deviation = domain.map_or(f64::MAX, |(d0, d1)| {
+                let t = if is_start { d0 } else { d1 };
+                let on_curve = edge.curve().evaluate_with_endpoints(t, start, end);
+                if t.is_finite() && on_curve.0.iter().all(|value| value.is_finite()) {
+                    (on_curve - point).length()
+                } else {
+                    f64::MAX
+                }
+            });
+            reports.push(VertexBallReport {
+                edge: edge_id,
+                at_start: is_start,
+                deviation,
+            });
+        }
     }
     reports.compact_sort_by_key(|report| (report.edge.index(), report.at_start));
     Ok(reports)
@@ -4103,6 +4108,29 @@ mod tolerant_checks_tests {
     }
 
     #[test]
+    fn vertex_ball_detects_a_closed_edge_end_outside_the_ball() {
+        let mut topo = Topology::new();
+        let anchor = Point3::new(1.0, 0.0, 0.0);
+        let spline = remus_math::nurbs::NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![anchor, Point3::new(3.0, 0.0, 0.0)],
+            vec![1.0, 1.0],
+        )
+        .unwrap();
+        let vertex = topo.add_vertex(Vertex::new(anchor, 1e-7));
+        let mut edge = Edge::new(vertex, vertex, EdgeCurve::NurbsCurve(spline));
+        edge.set_trim(Some((0.0, 1.0)));
+        assert_eq!(edge.strict_domain().unwrap(), (0.0, 1.0));
+        topo.add_edge(edge);
+
+        assert!(matches!(
+            validate_vertex_ball(&topo, vertex),
+            Err(TopologyError::VertexBallExceeded { deviation, .. }) if deviation == 2.0
+        ));
+    }
+
+    #[test]
     fn vertex_ball_passes_vacuously_for_exact_endpoints() {
         // A full-circle rim anchored at its own zero-angle point: the curve
         // endpoint evaluations land exactly on the vertex point, so the
@@ -4118,8 +4146,10 @@ mod tolerant_checks_tests {
 
         validate_vertex_ball(&topo, v).unwrap();
         let reports = check_vertex_ball(&topo, v).unwrap();
-        assert_eq!(reports.len(), 1);
-        assert!(reports[0].deviation < 1e-12);
+        assert_eq!(reports.len(), 2);
+        assert!(!reports[0].at_start);
+        assert!(reports[1].at_start);
+        assert!(reports.iter().all(|report| report.deviation < 1e-12));
     }
 
     #[test]
@@ -4197,7 +4227,7 @@ mod tolerant_checks_tests {
     #[test]
     fn vertex_ball_checks_each_incident_edge_end() {
         // Two incident edges: one exact (a closed rim anchored on the
-        // vertex), one with a gap. The report carries both ends and the
+        // vertex), one with a gap. The report carries all three ends and the
         // validator fires on the gappy one.
         let (mut topo, v, gappy) = circle_arc_edge(1e-3);
         // The rim must share the gappy edge's frame so its zero-angle point
@@ -4214,11 +4244,13 @@ mod tolerant_checks_tests {
         topo.add_edge(rim);
 
         let reports = check_vertex_ball(&topo, v).unwrap();
-        assert_eq!(reports.len(), 2, "both incident ends are measured");
+        assert_eq!(reports.len(), 3, "all incident ends are measured");
         let gappy_report = reports.iter().find(|r| r.edge == gappy).unwrap();
         assert!((gappy_report.deviation - 2.0 * (5e-4_f64).sin()).abs() < 1e-9);
-        let exact_report = reports.iter().find(|r| r.edge != gappy).unwrap();
-        assert!(exact_report.deviation < 1e-12);
+        let exact_reports: Vec<_> = reports.iter().filter(|r| r.edge != gappy).collect();
+        assert!(!exact_reports[0].at_start);
+        assert!(exact_reports[1].at_start);
+        assert!(exact_reports.iter().all(|r| r.deviation < 1e-12));
         assert!(validate_vertex_ball(&topo, v).is_err());
     }
 

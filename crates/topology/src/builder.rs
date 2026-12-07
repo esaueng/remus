@@ -9,7 +9,7 @@ use remus_math::frame::Frame3;
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::tolerance::Tolerance;
-use remus_math::vec::{Point3, Vec3};
+use remus_math::vec::{Point2, Point3, Vec3};
 
 use crate::Topology;
 use crate::edge::{Edge, EdgeCurve, EdgeId, periodic_curve_domain_is_valid};
@@ -781,7 +781,7 @@ pub fn make_face_from_wire(
     let sampled = sample_wire_for_planarity(topo, edges)?;
     let surface = match verified_plane(&sampled)? {
         Some((normal, d)) => FaceSurface::Plane { normal, d },
-        None => FaceSurface::Nurbs(bilinear_surface(&sampled.points)?),
+        None => FaceSurface::Nurbs(bilinear_surface(&sampled.points, sampled.tol_sq)?),
     };
 
     Ok(topo.add_face(Face::new(wire_id, vec![], surface)))
@@ -906,7 +906,6 @@ fn sample_wire_for_planarity(
             EdgeCurve::Line => {
                 points.push(start_pt);
                 points.push(end_pt);
-                points.push(start_pt + (end_pt - start_pt) * 0.5);
                 ordered.push(start_pt);
             }
             EdgeCurve::Circle(c) => {
@@ -1129,6 +1128,14 @@ fn newell_normal(ordered: &[Point3]) -> Option<Vec3> {
     Vec3::new(nx, ny, nz).normalize().ok()
 }
 
+fn noncollinear(a: Point3, b: Point3, c: Point3) -> bool {
+    [(0, 1), (1, 2), (2, 0)].into_iter().any(|(u, v)| {
+        let project = |point: Point3| Point2::new(point.0[u], point.0[v]);
+        let det = remus_math::predicates::orient2d(project(a), project(b), project(c));
+        det.is_finite() && det != 0.0
+    })
+}
+
 /// Fit a candidate plane from scattered sample points using the most
 /// extreme, least-collinear triple. Returns `None` for degenerate
 /// (coincident) or collinear point sets.
@@ -1158,7 +1165,9 @@ fn fit_plane(points: &[Point3], tol_sq: f64) -> Option<(Vec3, f64)> {
 
     let v2 = p2 - p0;
     let angular = Tolerance::new().angular;
-    if off_sq <= v1.length_squared() * v2.length_squared() * angular * angular {
+    if off_sq <= v1.length_squared() * v2.length_squared() * angular * angular
+        || !noncollinear(p0, p1, p2)
+    {
         return None;
     }
 
@@ -1170,7 +1179,10 @@ fn fit_plane(points: &[Point3], tol_sq: f64) -> Option<(Vec3, f64)> {
 /// Build a degree-1 bilinear NURBS patch spanning the extreme corners of the
 /// sample set, used as a non-planar surface for wires that fail planarity
 /// verification in general construction mode.
-fn bilinear_surface(points: &[Point3]) -> Result<NurbsSurface, crate::TopologyError> {
+///
+/// `tol_sq` is the wire's squared linear tolerance: samples that all lie
+/// within it of one line span no surface, however their rounding falls.
+fn bilinear_surface(points: &[Point3], tol_sq: f64) -> Result<NurbsSurface, crate::TopologyError> {
     if points.len() < 3 {
         return Err(crate::TopologyError::NonManifold {
             reason: "need at least 3 sample points for a non-planar face".into(),
@@ -1195,10 +1207,24 @@ fn bilinear_surface(points: &[Point3]) -> Result<NurbsSurface, crate::TopologyEr
         })
         .unwrap_or(&p0);
 
-    // p3 must be the actual sample farthest off the (p0, p1, p2) plane so the
-    // resulting bilinear patch is genuinely twisted; a parallelogram corner
-    // would be coplanar with p0/p1/p2 and recognized as a plane downstream.
-    let plane_n = v1.cross(p2 - p0).normalize().unwrap_or(v1);
+    let degenerate = || crate::TopologyError::NonManifold {
+        reason: "need noncollinear sample points for a non-planar face".into(),
+    };
+    // A fused cross product can leave a rounding residual for exact
+    // collinearity. Require a nonzero orientation in one coordinate plane,
+    // and the farthest sample off the line through `p0` and `p1` farther
+    // from it than the tolerance.
+    let span_sq = v1.length_squared();
+    if !noncollinear(p0, p1, p2)
+        || span_sq <= tol_sq
+        || v1.cross(p2 - p0).length_squared() <= tol_sq * span_sq
+    {
+        return Err(degenerate());
+    }
+
+    // Use the point farthest off the candidate plane so a twisted boundary
+    // keeps a twisted patch.
+    let plane_n = v1.cross(p2 - p0).normalize().map_err(|_| degenerate())?;
     let p3 = *points
         .iter()
         .max_by(|a, b| {
@@ -2165,6 +2191,68 @@ mod tests {
     }
 
     #[test]
+    fn make_face_from_wire_rejects_collinear_and_coincident_points() {
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        for direction in [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(100_000_001.0, 100_000_003.0, 100_000_007.0),
+        ] {
+            let mut topo = Topology::new();
+            let points = [origin, origin + direction, origin + direction * 2.0];
+            let wire = make_polygon_wire(&mut topo, &points, TOL).unwrap();
+            assert!(make_face_from_wire(&mut topo, wire).is_err(), "{points:?}");
+            assert_eq!(topo.faces().iter().count(), 0);
+        }
+    }
+
+    #[test]
+    fn make_face_from_wire_rejects_points_collinear_within_tolerance() {
+        for points in [
+            // Collinear in decimal; 2.1 != 3 * 0.7 in binary.
+            [
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(0.1, 0.7, 0.0),
+                Point3::new(0.3, 2.1, 0.0),
+            ],
+            // A triangle 1e-12 thick against a 1e-7 tolerance.
+            [
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 1e-12, 0.0),
+                Point3::new(2.0, 0.0, 0.0),
+            ],
+        ] {
+            let mut topo = Topology::new();
+            let wire = make_polygon_wire(&mut topo, &points, TOL).unwrap();
+            assert!(make_face_from_wire(&mut topo, wire).is_err(), "{points:?}");
+            assert_eq!(topo.faces().iter().count(), 0);
+        }
+        // Just past the tolerance it is a face again.
+        let mut topo = Topology::new();
+        let points = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 2.0 * TOL, 0.0),
+            Point3::new(2.0, 0.0, 0.0),
+        ];
+        let wire = make_polygon_wire(&mut topo, &points, TOL).unwrap();
+        assert!(make_face_from_wire(&mut topo, wire).is_ok());
+    }
+
+    #[test]
+    fn make_face_from_wire_does_not_invent_a_plane_from_rounded_line_midpoints() {
+        let mut topo = Topology::new();
+        let x = 2_f64.powi(53);
+        let points = [
+            Point3::new(x, 0.0, 0.0),
+            Point3::new(x + 2.0, 2.0, 0.0),
+            Point3::new(x + 4.0, 4.0, 0.0),
+        ];
+        let wire = make_polygon_wire(&mut topo, &points, TOL).unwrap();
+        assert!(make_face_from_wire(&mut topo, wire).is_err());
+        assert_eq!(topo.faces().iter().count(), 0);
+    }
+
+    #[test]
     fn make_face_from_wire_square() {
         let mut topo = Topology::new();
         let wid = make_polygon_wire(
@@ -2685,11 +2773,9 @@ mod tests {
         topo.add_wire(wire)
     }
 
-    /// Three control points are enough to fit a plane, and three collinear
-    /// ones are enough to fall back to a non-planar patch — the sample-count
-    /// guards are strict minima, not "three or fewer".
+    /// Three noncollinear control points suffice to fit a plane.
     #[test]
-    fn three_sample_points_are_enough_for_both_plane_and_fallback() {
+    fn three_nurbs_control_points_need_a_nondegenerate_plane() {
         let planar = NurbsCurve::new(
             2,
             vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
@@ -2722,12 +2808,11 @@ mod tests {
         .unwrap();
         let mut topo = Topology::new();
         let wid = closed_nurbs_edge_wire(&mut topo, collinear);
-        // Three collinear samples still build a fallback patch.
-        let fid = make_face_from_wire(&mut topo, wid).unwrap();
-        assert!(
-            !matches!(topo.face(fid).unwrap().surface(), FaceSurface::Plane { .. }),
-            "a collinear sample set cannot claim a plane"
-        );
+        assert!(matches!(
+            make_face_from_wire(&mut topo, wid),
+            Err(crate::TopologyError::NonManifold { .. })
+        ));
+        assert_eq!(topo.faces().iter().count(), 0);
     }
 
     /// The non-planar fallback patch is spanned by points that actually lie
