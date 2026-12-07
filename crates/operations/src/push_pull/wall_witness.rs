@@ -33,7 +33,10 @@
 //! grows (which contains the old boss), or, for one that shrinks, the
 //! strip and fuse after first growing the wall off every plane it touched.
 //! A boss tangent to a block side needs it: the strip's cap on the block's
-//! top meets that top where the tangency pinches it to a point.
+//! top meets that top where the tangency pinches it to a point. The shrink
+//! path is taken only when it builds the source's own reading
+//! ([`detour_keeps_the_reading`]): the growth the strip keeps lies in the
+//! block, and any side the growth adds only narrows the prism over air.
 //!
 //! The order matters to the boolean engine: a cutter or tool whose cap plane
 //! meets the old partial wall along its rim leaves the section circle whole
@@ -140,6 +143,20 @@ pub(super) fn build_witness(
     let plan = plan_witness(source, solid, face, cylinder, new_radius)?;
     let (topo, result) = construct_witness(source, solid, &plan)?;
     Ok((topo, result, plan.reading))
+}
+
+/// [`build_witness`] through the [`detour`] alone, whether or not the plain
+/// construction would build.
+#[cfg(test)]
+pub(super) fn build_detour(
+    source: &Topology,
+    solid: SolidId,
+    face: FaceId,
+    cylinder: &CylindricalSurface,
+    new_radius: f64,
+) -> Result<(Topology, SolidId), Disagreement> {
+    let plan = plan_witness(source, solid, face, cylinder, new_radius)?;
+    detour(source, solid, &plan)
 }
 
 /// A witness one rung built, kept for the next rung of the same edit. The
@@ -349,6 +366,7 @@ fn detour(
                 reading.new_radius,
                 reading.reach,
             )?;
+            detour_keeps_the_reading(source, solid, plan, &grown_plan.reading, radius)?;
             strip_and_fuse(&scratch, grown, &grown_plan)
         })();
         match attempt {
@@ -359,6 +377,165 @@ fn detour(
         }
     }
     Err(first.unwrap_or_else(|| Disagreement("witness: no seam direction".into())))
+}
+
+/// Whether the shrink [`detour`] builds the source's own reading. Within the
+/// strip's reach it builds `((S ∪ G) ∩ P') ∪ N`, where `G` is the growth to
+/// `grown` and `P'` the prism the grown wall's sides span (`grown`'s
+/// reading), against the reading's `(S ∩ P) ∪ N`. They agree when:
+///
+/// - `P' ⊆ P`: `P'` keeps every side plane of `P`, at its levels, and adds
+///   only planes the old boss lies wholly behind (a block side the wall was
+///   tangent to, or missed, that the growth crosses);
+/// - the growth `P'` keeps lies in source material: no source face meets
+///   `G` inside `P'`, but faces on a side plane or a level, so the growth
+///   there lies in the block behind the sides;
+/// - what the added planes cut off holds no source material: no source face
+///   meets `P` beyond an added plane within the strip's reach, but faces on a
+///   side plane or a level, so that region is air, as it is just beyond the
+///   block side on the added plane.
+///
+/// Faces are read from conservative boxes, so a face near either region
+/// declines; the old wall is the reading's own.
+fn detour_keeps_the_reading(
+    source: &Topology,
+    solid: SolidId,
+    plan: &WitnessPlan,
+    grown: &Reading,
+    radius: f64,
+) -> Result<(), Disagreement> {
+    let reading = &plan.reading;
+    let added = match (&reading.prism, &grown.prism) {
+        (None, None) => return Ok(()),
+        (Some(_), Some(_)) => match added_planes(reading, grown) {
+            Some(added) => added,
+            None => return refuse("detour: the grown wall's sides do not narrow the wall's"),
+        },
+        _ => return refuse("detour: the grown wall's sides do not narrow the wall's"),
+    };
+    let Some(prism) = reading.prism.as_ref() else {
+        return Ok(());
+    };
+    let on = level_band(reading);
+    if added
+        .iter()
+        .any(|&[_, _, offset]| offset < reading.radius - on)
+    {
+        return refuse("detour: the grown wall's sides cut into the old boss");
+    }
+    let margin = reading.reach.mul_add(1e-4, 1e-6);
+    let levels = [
+        prism.levels[0],
+        prism.levels[1],
+        reading.levels[0],
+        reading.levels[1],
+    ];
+    let [lo, hi] = [
+        prism.levels[0].max(reading.levels[0] - reading.over),
+        prism.levels[1].min(reading.levels[1] + reading.over),
+    ];
+    let side = |[nu, nv, offset]: [f64; 3], [x, y, _]: [f64; 3]| nu.mul_add(x, nv * y) - offset;
+    for face in remus_topology::explorer::solid_faces(source, solid)? {
+        if face == plan.face {
+            continue;
+        }
+        let bounds = crate::measure::face_bounding_box(source, face)?;
+        let corners: Vec<[f64; 3]> = (0..8)
+            .map(|corner| {
+                let pick = |bit: usize, low: f64, high: f64| {
+                    if corner & bit == 0 { low } else { high }
+                };
+                let d = Point3::new(
+                    pick(1, bounds.min.x(), bounds.max.x()),
+                    pick(2, bounds.min.y(), bounds.max.y()),
+                    pick(4, bounds.min.z(), bounds.max.z()),
+                ) - reading.origin;
+                [d.dot(reading.u), d.dot(reading.v), d.dot(reading.axis)]
+            })
+            .collect();
+        let (w_min, w_max) = corners
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), c| {
+                (a.min(c[2]), b.max(c[2]))
+            });
+        let on_plane = prism.planes.iter().chain(&added).any(|&plane| {
+            corners
+                .iter()
+                .all(|&corner| side(plane, corner).abs() <= on)
+        });
+        let on_level = levels
+            .iter()
+            .any(|&level| (w_min - level).abs() <= on && (w_max - level).abs() <= on);
+        let outside = w_max < lo - on
+            || w_min > hi + on
+            || prism
+                .planes
+                .iter()
+                .any(|&plane| corners.iter().all(|&corner| side(plane, corner) > on));
+        if on_plane || on_level || outside {
+            continue;
+        }
+        let radial = super::wall_boolean::hull_distance_from_axis(&corners);
+        if radial < radius + margin {
+            return refuse("detour: a source face meets the growth the strip keeps");
+        }
+        let beyond_added = added
+            .iter()
+            .any(|&plane| corners.iter().any(|&corner| side(plane, corner) > -on));
+        if radial < reading.reach + margin && beyond_added {
+            return refuse("detour: a source face meets what the grown wall's sides strip");
+        }
+    }
+    Ok(())
+}
+
+/// The side planes `b`'s prism adds to `a`'s, in `a`'s frame, when it keeps
+/// every plane of `a`'s at the same levels (compared in model space: each
+/// reading has its own frame and origin); `None` when it does not.
+fn added_planes(a: &Reading, b: &Reading) -> Option<Vec<[f64; 3]>> {
+    let (pa, pb) = (a.prism.as_ref()?, b.prism.as_ref()?);
+    let on = level_band(a).max(level_band(b));
+    // Both frames' unit normals carry a few roundings each.
+    let angular = 1e-9;
+    let zero = Point3::new(0.0, 0.0, 0.0);
+    let world = |reading: &Reading, [nu, nv, offset]: [f64; 3]| {
+        let normal = reading.u * nu + reading.v * nv;
+        (normal, offset + normal.dot(reading.origin - zero))
+    };
+    let levels = |reading: &Reading, prism: &Prism| {
+        let at = (reading.origin - zero).dot(reading.axis);
+        [prism.levels[0] + at, prism.levels[1] + at]
+    };
+    let same = |(n, o): (Vec3, f64), (m, p): (Vec3, f64)| {
+        n.cross(m).length() <= angular && n.dot(m) > 0.0 && (o - p).abs() <= on
+    };
+    if a.axis.dot(b.axis) <= 0.0
+        || levels(a, pa)
+            .iter()
+            .zip(levels(b, pb))
+            .any(|(x, y)| (x - y).abs() > on)
+        || !pa.planes.iter().all(|&plane| {
+            pb.planes
+                .iter()
+                .any(|&other| same(world(a, plane), world(b, other)))
+        })
+    {
+        return None;
+    }
+    Some(
+        pb.planes
+            .iter()
+            .map(|&plane| world(b, plane))
+            .filter(|&plane| !pa.planes.iter().any(|&own| same(world(a, own), plane)))
+            .map(|(normal, offset)| {
+                [
+                    normal.dot(a.u),
+                    normal.dot(a.v),
+                    offset - normal.dot(a.origin - zero),
+                ]
+            })
+            .collect(),
+    )
 }
 
 /// The one face of `solid` on the cylinder of `radius` about the reading's
@@ -875,7 +1052,65 @@ pub(super) fn clip(polygon: &[[f64; 2]], normal: [f64; 2], offset: f64) -> Vec<[
 
 #[cfg(test)]
 mod tests {
-    use super::clip;
+    use super::{Prism, Reading, added_planes, clip};
+    use remus_math::vec::{Point3, Vec3};
+
+    /// One prism read in two frames about the same axis (the detour's grown
+    /// wall has its own seam and origin) adds no planes; an added side plane
+    /// is returned in the first frame; a moved plane, other levels or no
+    /// prism do not narrow it.
+    #[test]
+    fn added_planes_compares_in_model_space() {
+        let reading = |origin: Point3, u: Vec3, v: Vec3, prism: Option<Prism>| Reading {
+            origin,
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            u,
+            v,
+            radius: 10.0,
+            new_radius: 8.0,
+            levels: [0.0, 40.0],
+            reach: 10.2,
+            over: 2.0,
+            prism,
+        };
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        // x ≥ 5 and y ≤ 20 about the origin (5, 0, 0), levels 0 to 20.
+        let a = reading(
+            Point3::new(5.0, 0.0, 0.0),
+            x,
+            y,
+            Some(Prism {
+                planes: vec![[-1.0, 0.0, 0.0], [0.0, 1.0, 20.0]],
+                levels: [0.0, 20.0],
+            }),
+        );
+        // The same, about (5, 0, 3) with the frame turned a quarter turn
+        // (u = y, v = −x) and the planes listed the other way round.
+        let turned = |planes: Vec<[f64; 3]>, levels: [f64; 2]| {
+            reading(
+                Point3::new(5.0, 0.0, 3.0),
+                y,
+                Vec3::new(-1.0, 0.0, 0.0),
+                Some(Prism { planes, levels }),
+            )
+        };
+        let b = turned(vec![[1.0, 0.0, 20.0], [0.0, 1.0, 0.0]], [-3.0, 17.0]);
+        assert_eq!(added_planes(&a, &b), Some(Vec::new()));
+        assert_eq!(added_planes(&b, &a), Some(Vec::new()));
+        // x ≤ 35 added: 30 from a's origin along a's u.
+        let extra = turned(
+            vec![[1.0, 0.0, 20.0], [0.0, 1.0, 0.0], [0.0, -1.0, 30.0]],
+            [-3.0, 17.0],
+        );
+        assert_eq!(added_planes(&a, &extra), Some(vec![[1.0, 0.0, 30.0]]));
+        assert_eq!(added_planes(&extra, &a), None);
+        let moved = turned(vec![[1.0, 0.0, 20.5], [0.0, 1.0, 0.0]], [-3.0, 17.0]);
+        assert_eq!(added_planes(&a, &moved), None);
+        let taller = turned(vec![[1.0, 0.0, 20.0], [0.0, 1.0, 0.0]], [-3.0, 18.0]);
+        assert_eq!(added_planes(&a, &taller), None);
+        let none = reading(Point3::new(5.0, 0.0, 0.0), x, y, None);
+        assert_eq!(added_planes(&a, &none), None);
+    }
 
     /// The unit square clipped by `x ≤ 0.25`, `y ≤ x` and a line missing it.
     #[test]

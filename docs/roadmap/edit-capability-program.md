@@ -4096,6 +4096,38 @@ adds about 200 ms to their refusal.
 - `crates/operations/tests/regress_boss_resize_wall_contact.rs`: the pinned
   refusal with the arena's image unchanged moves from seed 561 rung 2
   (which now builds) to seed 31 rung 1.
+- Unit tests in `push_pull/wall_boolean.rs` and `wall_witness.rs`:
+  - Seed 441 has a 0.1 × 0.1 pocket in the block top, 18.85 from the boss
+    axis: inside the prism, between the old wall and the 1 % growth.
+    Without the guard below, the detour fills it, which the test catches.
+    With the guard, the detour declines.
+  - `added_planes` compares one prism read in two frames, and an added,
+    moved or missing plane, and other levels.
+
+### Review
+
+An independent review (`gpt-6.2-sol`, high effort) found one blocking
+defect, fixed with the regression test above.
+
+- **The shrink detour could fill a recess outside the edit.** The strip
+  removes the growth outside the plan's prism but keeps it inside, so the
+  growth could fill a recess or pocket the source has there. The re-plan
+  on the grown body could also pick up a new side plane. The reviewer's
+  exact fixture (`x_max` moved to 39.08 with a 6e-6 recess) is refused by
+  the boolean engine in the detour's fuse. A 0.1 × 0.1 pocket inside the
+  prism builds and is filled, so the hazard was real.
+- **The fix.** Within the strip's reach the detour builds
+  `((S ∪ G) ∩ P') ∪ N`, against the reading's `(S ∩ P) ∪ N`. Here `G` is
+  the growth and `P'` the prism of the grown wall's sides.
+  `detour_keeps_the_reading` takes the detour only when all of these hold:
+  - `P'` keeps every plane of `P` at its levels and only adds planes the old
+    boss lies wholly behind. A side the wall was tangent to is one.
+  - No source face meets the growth inside `P'`.
+  - No source face meets what the added planes cut off within reach.
+
+  Faces on a side plane or a level are allowed. Plain equality of the
+  prisms was too strict: on seeds 441 and 561 the grown wall crosses the
+  side the old wall was tangent to, which adds that plane.
 
 ### Follow-ups
 

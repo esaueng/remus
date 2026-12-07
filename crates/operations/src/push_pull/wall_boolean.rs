@@ -677,7 +677,7 @@ enum Plane {
 /// A lower bound on the distance from the axis to a box with these corners
 /// (in the wall's frame): the distance from the origin to the convex hull of
 /// their projections across the axis, zero when the hull holds it.
-fn hull_distance_from_axis(corners: &[[f64; 3]]) -> f64 {
+pub(super) fn hull_distance_from_axis(corners: &[[f64; 3]]) -> f64 {
     let points: Vec<[f64; 2]> = corners.iter().map(|&[x, y, _]| [x, y]).collect();
     // Gift wrapping: at most eight points.
     let Some(start) = (0..points.len()).min_by(|&a, &b| {
@@ -1599,5 +1599,58 @@ mod tests {
         assert_eq!(side(-2.0, 1.0), In);
         assert_eq!(side(2.0, 1.0), Out);
         assert_eq!(side(0.5, 1.0), Near);
+    }
+
+    /// Review of #2230: generator seed 441 (an r18.75 boss tangent to the
+    /// block's `y_max` side, taller than the block) with a 0.1 × 0.1 pocket
+    /// 2 deep in the block top, 18.85 from the boss axis inside the block:
+    /// between the old wall and the witness detour's 1 % growth (18.9375),
+    /// behind the wall's sides. Shrinking the boss to r11.25 keeps the pocket
+    /// (it lies outside both walls); the detour's growth would fill it and
+    /// its strip, which spares the block behind the sides, would keep the
+    /// fill. The detour is declined rather than fill it.
+    #[test]
+    fn the_witness_detour_never_fills_a_pocket_its_growth_reaches() {
+        let mut topo = Topology::new();
+        let block = make_box(&mut topo, 70.0, 71.0, 28.5).unwrap();
+        transform_solid(&mut topo, block, &Mat4::translation(11.5, 35.0, 0.0)).unwrap();
+        let boss = make_cylinder(&mut topo, 18.75, 43.5).unwrap();
+        transform_solid(&mut topo, boss, &Mat4::translation(20.25, 87.25, 0.0)).unwrap();
+        let fused = crate::compound_ops::fuse_solids(&mut topo, &[block, boss]).unwrap();
+        crate::heal::unify_faces_checked(&mut topo, fused).unwrap();
+        let pocket = make_box(&mut topo, 0.1, 0.1, 3.0).unwrap();
+        transform_solid(&mut topo, pocket, &Mat4::translation(20.2, 68.35, 26.5)).unwrap();
+        let body = boolean(&mut topo, BooleanOp::Cut, fused, pocket).unwrap();
+        crate::heal::unify_faces_checked(&mut topo, body).unwrap();
+        let wall = solid_faces(&topo, body)
+            .unwrap()
+            .into_iter()
+            .find(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Cylinder(_)))
+            .unwrap();
+        let FaceSurface::Cylinder(cylinder) = topo.face(wall).unwrap().surface().clone() else {
+            unreachable!()
+        };
+        let in_pocket = remus_math::vec::Point3::new(20.25, 68.4, 27.5);
+        let classify = |topo: &Topology, solid: SolidId| {
+            crate::classify::classify_point(topo, solid, in_pocket, 1e-7, 1e-9).unwrap()
+        };
+        assert_eq!(
+            classify(&topo, body),
+            crate::classify::PointClassification::Outside,
+            "the source has the pocket"
+        );
+        let built = super::super::wall_witness::build_detour(&topo, body, wall, &cylinder, 11.25);
+        if let Ok((witness_topo, witness)) = &built {
+            assert_eq!(
+                classify(witness_topo, *witness),
+                crate::classify::PointClassification::Outside,
+                "the witness filled the pocket"
+            );
+        }
+        let declined = built.expect_err("the growth reaches a face the strip keeps");
+        assert!(
+            declined.0.contains("growth the strip keeps"),
+            "{declined:?}"
+        );
     }
 }
