@@ -268,3 +268,34 @@ Representation_Item('fill') Tessellated_Geometric_Set((#12)) Tessellated_Item() 
         result.diagnostics()
     );
 }
+
+/// One large mixed-case complex geometric set that many annotation
+/// occurrences present is read once, not once per occurrence: the scan
+/// stays linear in the file.
+#[test]
+fn scaling_a_shared_annotation_set_is_read_once() {
+    const HELD: usize = 200_000;
+    const OCCURRENCES: usize = 4_000;
+    let mut data = format!(
+        "{UNITS}{TET}#13 = TESSELLATED_SOLID('tet',(#12),$);
+#15 = TESSELLATED_SHAPE_REPRESENTATION('tet',(#13),#94);
+#16 = ( Geometric_Representation_Item() Repositioned_Tessellated_Item(#21) \
+Representation_Item('view') Tessellated_Geometric_Set(({})) Tessellated_Item() );
+",
+        vec!["#20"; HELD].join(",")
+    );
+    for id in 0..OCCURRENCES {
+        data.push_str(&format!(
+            "#{} = TESSELLATED_ANNOTATION_OCCURRENCE('',(),#16);\n",
+            100_000 + id
+        ));
+    }
+    let step = file(&data);
+    let started = std::time::Instant::now();
+    assert_one_body(&step, 13);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+}

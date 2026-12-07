@@ -12895,17 +12895,21 @@ fn tessellated_bodies_only(
         .filter(|entity| is_instance_of_any(entity, &["TESSELLATED_ANNOTATION_OCCURRENCE"]))
         .flat_map(|entity| parse_refs_outside_strings(entity.attrs_str()))
         .collect();
-    let mut visited_sets = HashSet::new();
+    // Every entity is read at most once, however many sets or occurrences
+    // refer to it.
+    let mut visited = HashSet::new();
     let mut annotation = HashSet::new();
     while let Some(id) = pending.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
         if candidates.contains(&id) {
             annotation.insert(id);
             continue;
         }
-        let Some(entity) = entities.get(&id) else {
-            continue;
-        };
-        if is_instance_of_any(entity, &SET) && visited_sets.insert(id) {
+        if let Some(entity) = entities.get(&id)
+            && is_instance_of_any(entity, &SET)
+        {
             pending.extend(parse_refs_outside_strings(entity.attrs_str()));
         }
     }
