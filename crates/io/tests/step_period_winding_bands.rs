@@ -459,12 +459,13 @@ fn torus_walls_between_two_parallels_import_as_bands() {
 }
 
 /// Circles skewed by far less than the bound residual, but more than the
-/// linear tolerance the seam is held to, still have a vertex moved: the
-/// upper torus circle starting 1e-6 rad round (1.1e-5 mm), and the upper
-/// outer cylinder circle 1e-6 rad round (5e-6 mm), each import with that
-/// one vertex moved by the chord.
+/// linear tolerance a torus seam is held to: the upper torus circle
+/// starting 1e-6 rad round (1.1e-5 mm along it) has its vertex moved by
+/// the chord, since the meridian seam through the lower vertex would miss
+/// it. A cylinder's straight seam joins its two vertices exactly, so the
+/// tube's upper outer circle 1e-6 rad round (5e-6 mm) is kept, as before.
 #[test]
-fn circles_skewed_by_less_than_the_residual_are_moved() {
+fn circles_skewed_by_less_than_the_residual_are_moved_on_a_torus() {
     for upper_first in [false, true] {
         let layout = Layout {
             starts: [0.0, 1e-6, 0.0, 0.0],
@@ -479,13 +480,102 @@ fn circles_skewed_by_less_than_the_residual_are_moved() {
             "{moves:?}"
         );
 
-        let moves = reseated(&assert_imports(&tube(layout), [2, 2, 0], TUBE_VOLUME));
-        assert_eq!(moves.len(), 1, "{moves:?}");
-        assert!(
-            (moves[0].1 - chord(OUTER, 0.0, 1e-6)).abs() < 1e-9,
-            "{moves:?}"
-        );
+        let diagnostics = assert_imports(&tube(layout), [2, 2, 0], TUBE_VOLUME);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
+}
+
+/// Length of each cylinder band above and below the stacked torus band.
+const STACK_LENGTH: f64 = 3.0;
+
+/// A ring whose outer wall is a cylinder band, the torus band across the
+/// tube's outer equator, and another cylinder band, stacked on the torus's
+/// two parallels; one cylinder bore and two annular caps. The torus
+/// circles start at `+x`; the free bottom circle at `bottom_start`. Faces
+/// are listed in `order`, indices into (lower cylinder, torus, upper
+/// cylinder, bore, bottom cap, top cap).
+fn stacked_ring(bottom_start: f64, order: [usize; 6]) -> (String, f64) {
+    let h = MINOR * HALF_SPAN.sin();
+    let radius = MAJOR + MINOR * HALF_SPAN.cos();
+    let (bottom, top) = (-h - STACK_LENGTH, h + STACK_LENGTH);
+    let mut step = Step::default();
+    let free_bottom = step.circle(radius, bottom, bottom_start);
+    let lower_torus = step.circle(radius, -h, 0.0);
+    let upper_torus = step.circle(radius, h, 0.0);
+    let free_top = step.circle(radius, top, 0.0);
+    let bore_bottom = step.circle(RING_BORE, bottom, 0.0);
+    let bore_top = step.circle(RING_BORE, top, 0.0);
+    let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let torus = step.add(&format!("TOROIDAL_SURFACE('',#{axis},{MAJOR:?},{MINOR:?})"));
+    let axis = step.placement([0.0, 0.0, bottom], [0.0, 0.0, 1.0]);
+    let wall = step.add(&format!("CYLINDRICAL_SURFACE('',#{axis},{radius:?})"));
+    let axis = step.placement([0.0, 0.0, bottom], [0.0, 0.0, 1.0]);
+    let bore = step.add(&format!("CYLINDRICAL_SURFACE('',#{axis},{RING_BORE:?})"));
+    let faces = [
+        step.wall(wall, true, free_bottom, lower_torus, true, false),
+        step.wall(torus, true, lower_torus, upper_torus, true, false),
+        step.wall(wall, true, upper_torus, free_top, true, false),
+        step.wall(bore, false, bore_bottom, bore_top, false, false),
+        step.cap(bottom, false, free_bottom, bore_bottom),
+        step.cap(top, true, free_top, bore_top),
+    ];
+    let volume = PI
+        * (torus_section_integral(1.0) - 2.0 * h * RING_BORE * RING_BORE
+            + 2.0 * STACK_LENGTH * (radius * radius - RING_BORE * RING_BORE));
+    (step.file(&order.map(|index| faces[index])), volume)
+}
+
+/// A torus band between two cylinder bands that share its parallels, the
+/// free bottom circle 1e-6 rad round (1.1e-5 mm along it): the lower
+/// cylinder keeps its straight seam and never moves the torus's lower
+/// rim, so the torus's meridian seam meets both its vertices whichever
+/// face comes first. Nothing is moved.
+#[test]
+fn a_cylinder_band_does_not_move_a_torus_rim_it_shares_within_the_residual() {
+    let orders = [
+        [0, 1, 2, 3, 4, 5],
+        [0, 2, 3, 4, 5, 1],
+        [1, 0, 2, 3, 4, 5],
+        [5, 4, 3, 2, 1, 0],
+        [2, 0, 4, 5, 3, 1],
+    ];
+    for order in orders {
+        let (step, volume) = stacked_ring(1e-6, order);
+        let diagnostics = assert_imports(&step, [2, 3, 1], volume);
+        assert!(diagnostics.is_empty(), "{order:?}: {diagnostics:?}");
+    }
+}
+
+/// A rod of radius 9.9e-5 mm whose wall circles start half a turn apart,
+/// both vertices held by another entity: the two vertices are 2r apart in
+/// a straight line, within the bound residual, but πr apart along the
+/// circle, past it. The band refuses, as before; a straight seam between
+/// them would run through the axis.
+#[test]
+fn circles_half_a_turn_apart_on_a_thin_rod_refuse() {
+    const RADIUS: f64 = 9.9e-5;
+    let mut step = Step::default();
+    let lower = step.circle(RADIUS, 0.0, 0.0);
+    let upper = step.circle(RADIUS, 1.0, PI);
+    let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let wall = step.add(&format!("CYLINDRICAL_SURFACE('',#{axis},{RADIUS:?})"));
+    let wall = step.wall(wall, true, lower, upper, true, false);
+    let placement = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let plane = step.add(&format!("PLANE('',#{placement})"));
+    let bound = step.bound("FACE_OUTER_BOUND", lower, false);
+    let floor = step.face(&[bound], plane, true);
+    let placement = step.placement([0.0, 0.0, 1.0], [0.0, 0.0, 1.0]);
+    let plane = step.add(&format!("PLANE('',#{placement})"));
+    let bound = step.bound("FACE_OUTER_BOUND", upper, true);
+    let roof = step.face(&[bound], plane, true);
+    let rod = step.file(&[wall, floor, roof]);
+    let held = hold(&hold(&rod, lower.vertex, 9001), upper.vertex, 9101);
+    let error = refusal(&held);
+    assert!(
+        matches!(&error, IoError::ParseError { reason }
+            if reason.contains("do not share one cylinder generator")),
+        "{error:?}"
+    );
 }
 
 type Counts = (usize, usize, usize, usize, usize, usize);

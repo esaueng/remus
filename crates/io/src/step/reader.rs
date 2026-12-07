@@ -5986,14 +5986,48 @@ impl<'a> StepBuilder<'a> {
             )
             | (FaceSurface::Cylinder(_), PeriodicWindingAxis::V) => "generator",
         };
-        let skew = (on_generator(lower_uv, upper_uv)? - upper_point).length();
-        if skew > Tolerance::new().linear {
+        // How far the upper vertex lies from the lower one's generator,
+        // measured along the upper circle (its arc, not its chord, so
+        // vertices half a turn apart on a tiny circle are never close).
+        let skew = |lower_uv: (f64, f64), upper_uv: (f64, f64)| {
+            let wrapped = |delta: f64| {
+                ((delta + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
+                    - std::f64::consts::PI)
+                    .abs()
+            };
+            match (surface, winding_axis) {
+                (FaceSurface::Cylinder(cylinder), PeriodicWindingAxis::U) => {
+                    wrapped(lower_uv.0 - upper_uv.0) * cylinder.radius()
+                }
+                (FaceSurface::Torus(torus), PeriodicWindingAxis::U) => {
+                    wrapped(lower_uv.0 - upper_uv.0)
+                        * torus
+                            .minor_radius()
+                            .mul_add(upper_uv.1.cos(), torus.major_radius())
+                            .abs()
+                }
+                (FaceSurface::Torus(torus), PeriodicWindingAxis::V) => {
+                    wrapped(lower_uv.1 - upper_uv.1) * torus.minor_radius()
+                }
+                // Refused below: no exact seam.
+                _ => f64::INFINITY,
+            }
+        };
+        // A straight cylinder seam joins its two vertices exactly, so it
+        // keeps a skew within the bound residual, as before. A torus seam
+        // is a circle through the lower vertex, which meets the upper one
+        // only within the linear tolerance.
+        let movable_skew = if matches!(surface, FaceSurface::Cylinder(_)) {
+            residual
+        } else {
+            Tolerance::new().linear
+        };
+        if skew(lower_uv, upper_uv) > movable_skew {
             // The file's circles start at different generators. A closed
             // circle that starts at a vertex nothing else holds may start
-            // anywhere along itself: move one onto the other's generator,
-            // however small the skew, so the seam meets both vertices
-            // within the linear tolerance. When neither can move, a skew
-            // within the bound residual is kept as before.
+            // anywhere along itself: move one onto the other's generator.
+            // When neither can move, a skew within the bound residual is
+            // kept as before.
             let reseated = match self.reseat_closed_circle(
                 face_ref,
                 upper_oriented,
@@ -6021,8 +6055,7 @@ impl<'a> StepBuilder<'a> {
             };
             lower_uv = project(lower_point, "lower")?;
             upper_uv = project(upper_point, "upper")?;
-            let remaining = (on_generator(lower_uv, upper_uv)? - upper_point).length();
-            if !reseated && remaining > residual {
+            if !reseated && skew(lower_uv, upper_uv) > residual {
                 return Err(reject(&format!(
                     "the two circle seam vertices do not share one {generator}"
                 )));
