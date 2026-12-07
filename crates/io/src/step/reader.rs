@@ -3742,6 +3742,13 @@ struct StepBuilder<'a> {
     /// its region from their senses, so a later planar face never reverses
     /// one ([`Self::normalize_planar_inner_winding`]).
     band_rims: HashSet<remus_topology::edge::EdgeId>,
+    /// The closed edges a planar face reversed to repair its own winding
+    /// ([`Self::normalize_planar_inner_winding`]). A torus band never takes
+    /// its region from one.
+    repaired_circles: HashSet<remus_topology::edge::EdgeId>,
+    /// Whether each `ADVANCED_FACE` asked about lies on a `PLANE`, read once
+    /// per face ([`Self::circle_bounds_only_planes_besides`]).
+    planar_faces: HashMap<u64, bool>,
     /// The entities that refer to each `VERTEX_POINT`, `EDGE_CURVE`,
     /// `ORIENTED_EDGE`, `EDGE_LOOP` and face bound in the file, each
     /// referrer listed once, gathered in one pass on first need
@@ -3865,6 +3872,8 @@ impl<'a> StepBuilder<'a> {
             edge_cache: HashMap::new(),
             seam_vertices: HashSet::new(),
             band_rims: HashSet::new(),
+            repaired_circles: HashSet::new(),
+            planar_faces: HashMap::new(),
             boundary_referrers: None,
             diagnostics: Vec::new(),
             face_origins: None,
@@ -3990,6 +3999,7 @@ impl<'a> StepBuilder<'a> {
             self.edge_cache.clear();
             self.seam_vertices.clear();
             self.band_rims.clear();
+            self.repaired_circles.clear();
             let solid_id = self.build_solid_placing_vertices(brep_id)?;
             solid_ids.push((brep_id, solid_id));
         }
@@ -4025,6 +4035,7 @@ impl<'a> StepBuilder<'a> {
             self.edge_cache.clear();
             self.seam_vertices.clear();
             self.band_rims.clear();
+            self.repaired_circles.clear();
 
             let slots = split_attr_slots(&self.get_entity(model_id)?.attrs);
             let shell_refs = match slots.get(1) {
@@ -4162,6 +4173,9 @@ impl<'a> StepBuilder<'a> {
         let solid_id = self.topo.add_solid(Solid::new(shell_id, inner_shells));
         if self.apex_closures.len() > apex_closures {
             self.check_apex_closures(brep_id, solid_id, apex_closures)?;
+        }
+        if !self.band_rims.is_empty() {
+            self.check_band_rims(brep_id, solid_id)?;
         }
         let name_attrs = if is_complex {
             find_exact_composite_component(&attrs, "REPRESENTATION_ITEM")
@@ -4766,6 +4780,47 @@ impl<'a> StepBuilder<'a> {
         Ok(face_id)
     }
 
+    /// Checks that each circle a period-winding band was closed between
+    /// while `solid` was built is used exactly twice in the solid, once each
+    /// way, in one pass over its coedges.
+    ///
+    /// A band takes its region from its circles' senses and adds a seam of
+    /// the reader's own, so what it adds is certified here, as for a cone
+    /// closed at its apex: the faces on either side of each circle agree on
+    /// the shell's orientation. A cap whose two bounds both run the wrong
+    /// way round, for one, refuses here. The work is linear in the solid's
+    /// coedges, which the import's entity budget bounds.
+    fn check_band_rims(&self, brep_id: u64, solid: SolidId) -> Result<(), IoError> {
+        let mut rim_uses: HashMap<_, [usize; 2]> =
+            self.band_rims.iter().map(|&rim| (rim, [0, 0])).collect();
+        for face_id in remus_topology::explorer::solid_faces(self.topo, solid)? {
+            let face = self.topo.face(face_id)?;
+            for &loop_id in face.boundary_loops() {
+                for &coedge_id in self.topo.face_loop(loop_id)?.coedges() {
+                    let coedge = self.topo.coedge(coedge_id)?;
+                    if let Some(uses) = rim_uses.get_mut(&coedge.edge()) {
+                        uses[usize::from(coedge.is_forward() == face.is_reversed())] += 1;
+                    }
+                }
+            }
+        }
+        // Report the offending rim built first, whatever the map's order.
+        match rim_uses
+            .into_iter()
+            .filter(|(_, uses)| *uses != [1, 1])
+            .min_by_key(|(rim, _)| rim.index())
+        {
+            Some((_, uses)) => Err(IoError::UnsupportedEntity {
+                entity: format!(
+                    "MANIFOLD_SOLID_BREP #{brep_id}: a circle bounding a period-winding band is \
+                     used {} times forward and {} times reversed in the solid, not once each way",
+                    uses[0], uses[1]
+                ),
+            }),
+            None => Ok(()),
+        }
+    }
+
     /// Checks the cone faces closed at their apex while `solid` was built
     /// (`self.apex_closures[from..]`), in one pass over its coedges.
     ///
@@ -5199,6 +5254,7 @@ impl<'a> StepBuilder<'a> {
                 vertex_tolerance,
             )?;
             *self.topo.edge_mut(edge_id)? = replacement;
+            self.repaired_circles.insert(edge_id);
             reversed_an_edge = true;
         }
 
@@ -5979,6 +6035,20 @@ impl<'a> StepBuilder<'a> {
             circle_start(self.topo, lower_candidate.wire, "lower")?;
         let (upper_oriented, mut upper_vertex, mut upper_point) =
             circle_start(self.topo, upper_candidate.wire, "upper")?;
+        // A torus band takes its region from its circles' senses. A circle
+        // a planar face reversed to repair its own winding no longer runs as
+        // the file wrote it, and a torus band built before that face would
+        // have read it the other way: refuse it in every order. A cylinder
+        // has one bounded region either way.
+        if matches!(surface, FaceSurface::Torus(_))
+            && [lower_oriented, upper_oriented]
+                .iter()
+                .any(|oriented| self.repaired_circles.contains(&oriented.edge()))
+        {
+            return Err(reject(
+                "a planar face reversed one of its circles to repair its own winding",
+            ));
+        }
 
         // The seam runs along one generator of the band: a cylinder ruling or
         // a torus meridian for circles winding `u`, a torus parallel for
@@ -6299,12 +6369,14 @@ impl<'a> StepBuilder<'a> {
             .into_iter()
             .filter(|&face| face != face_ref)
             .all(|face| {
-                let Some(entity) = entities.get(&face) else {
-                    return false;
-                };
-                let slots = split_attr_slots(entity.attrs_str());
-                matches!(slots.get(2), Some(AttrSlot::Ref(surface))
-                if entities.get(surface).is_some_and(|surface| surface.kind == EntityKind::Plane))
+                *self.planar_faces.entry(face).or_insert_with(|| {
+                    entities.get(&face).is_some_and(|entity| {
+                        let slots = split_attr_slots(entity.attrs_str());
+                        matches!(slots.get(2), Some(AttrSlot::Ref(surface))
+                            if entities.get(surface)
+                                .is_some_and(|surface| surface.kind == EntityKind::Plane))
+                    })
+                })
             })
     }
 
@@ -10060,6 +10132,7 @@ impl<'a> StepBuilder<'a> {
         self.edge_cache.clear();
         self.seam_vertices.clear();
         self.band_rims.clear();
+        self.repaired_circles.clear();
         let placed = self.vertices_placed;
         self.vertex_incidence = Some(self.solid_vertex_incidence(brep_id)?);
         self.placing_vertices_on_carriers = true;

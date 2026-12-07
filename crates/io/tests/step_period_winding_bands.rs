@@ -891,14 +891,27 @@ fn a_vertex_ending_a_seam_is_not_moved() {
     }
 }
 
+/// How [`faulty_cap`] writes its top cap wrong.
+#[derive(Clone, Copy, Debug)]
+enum CapFault {
+    /// The cap's hole is wound the same way as its outline.
+    SameWoundHole,
+    /// As `SameWoundHole`, the bore using that circle the other way round
+    /// too, so each edge is still used once each way, as when the circle
+    /// itself runs backwards.
+    BackwardsCircle,
+    /// Both the cap's bounds run the wrong way round: its loops still wind
+    /// against each other, but each circle is used the same way by the cap
+    /// and the wall beside it.
+    BothBoundsReversed,
+}
+
 /// A ring about `z`: a cylinder wall outside and a bore inside, which is
 /// the torus band across the tube's inner equator (`torus`) or a cylinder
-/// band through the same two circles; two annular caps. The top cap's hole
-/// is wound the same way as its outline. With `consistent`, the bore uses
-/// that circle the other way round too, so each edge is still used once
-/// each way, as when the circle itself runs backwards. Faces are listed in
-/// `order`, indices into (outside, bore, bottom cap, top cap).
-fn same_wound_cap(torus: bool, consistent: bool, order: [usize; 4]) -> (String, f64) {
+/// band through the same two circles; two annular caps, the top one
+/// written with `fault`. Faces are listed in `order`, indices into
+/// (outside, bore, bottom cap, top cap).
+fn faulty_cap(torus: bool, fault: CapFault, order: [usize; 4]) -> (String, f64) {
     let h = MINOR * HALF_SPAN.sin();
     let bore_radius = MAJOR - MINOR * HALF_SPAN.cos();
     let mut step = Step::default();
@@ -917,13 +930,18 @@ fn same_wound_cap(torus: bool, consistent: bool, order: [usize; 4]) -> (String, 
     };
     let outside_wall = step.wall(outside, true, lower_out, upper_out, true, false);
     let lower = step.bound("FACE_BOUND", lower_bore, false);
-    let upper = step.bound("FACE_BOUND", upper_bore, !consistent);
+    let backwards = matches!(fault, CapFault::BackwardsCircle);
+    let upper = step.bound("FACE_BOUND", upper_bore, !backwards);
     let bore_wall = step.face(&[lower, upper], bore, torus);
     let bottom = step.cap(-h, false, lower_out, lower_bore);
     let placement = step.placement([0.0, 0.0, h], [0.0, 0.0, 1.0]);
     let plane = step.add(&format!("PLANE('',#{placement})"));
-    let outline = step.bound("FACE_OUTER_BOUND", upper_out, true);
-    let hole = step.bound("FACE_BOUND", upper_bore, true);
+    let (outline_forward, hole_forward) = match fault {
+        CapFault::SameWoundHole | CapFault::BackwardsCircle => (true, true),
+        CapFault::BothBoundsReversed => (false, true),
+    };
+    let outline = step.bound("FACE_OUTER_BOUND", upper_out, outline_forward);
+    let hole = step.bound("FACE_BOUND", upper_bore, hole_forward);
     let top = step.face(&[outline, hole], plane, true);
     let faces = [outside_wall, bore_wall, bottom, top];
     let volume = if torus {
@@ -955,41 +973,65 @@ fn orders_of_four() -> Vec<[usize; 4]> {
 /// first (its circles then wind the same way) and the cap refuses when the
 /// band comes first: refused in every order. Before, a cylinder bore listed
 /// first imported as an invalid solid with no diagnostic. With the circle
-/// itself running backwards (the bore's use flipped too), the cap's repair
-/// makes the ring whole when the cap comes first, and the band refuses
-/// otherwise, as for a cylinder bore before.
+/// itself running backwards, a torus band refuses in every order: built
+/// after the cap, it refuses a circle the cap reversed, since it takes its
+/// region from the circles' senses. A cylinder bore keeps the cap's repair
+/// when the cap comes first, and refuses otherwise, as before.
 #[test]
 fn a_cap_hole_wound_like_its_outline_never_turns_a_band_rim() {
     for torus in [true, false] {
-        let carriers = if torus { [2, 1, 1] } else { [2, 2, 0] };
         for order in orders_of_four() {
             let position = |face| order.iter().position(|&index| index == face).unwrap();
             let cap_first = position(3) < position(1);
 
-            let (step, _) = same_wound_cap(torus, false, order);
-            let error = refusal(&step);
+            let (step, _) = faulty_cap(torus, CapFault::SameWoundHole, order);
             let expected = if cap_first {
                 "in opposite directions"
             } else {
                 "already bounds a period-winding band"
             };
+            let error = refusal(&step);
             assert!(
                 matches!(&error, IoError::ParseError { reason } if reason.contains(expected)),
                 "torus {torus} {order:?}: {error:?}"
             );
 
-            let (step, volume) = same_wound_cap(torus, true, order);
-            if cap_first {
-                let diagnostics = assert_imports(&step, carriers, volume);
+            let (step, volume) = faulty_cap(torus, CapFault::BackwardsCircle, order);
+            if cap_first && !torus {
+                let diagnostics = assert_imports(&step, [2, 2, 0], volume);
                 assert!(diagnostics.is_empty(), "{diagnostics:?}");
             } else {
+                let expected = if cap_first {
+                    "reversed one of its circles to repair its own winding"
+                } else {
+                    "in opposite directions"
+                };
                 let error = refusal(&step);
                 assert!(
-                    matches!(&error, IoError::ParseError { reason }
-                        if reason.contains("in opposite directions")),
+                    matches!(&error, IoError::ParseError { reason } if reason.contains(expected)),
                     "torus {torus} {order:?}: {error:?}"
                 );
             }
+        }
+    }
+}
+
+/// A cap whose two bounds both run the wrong way round still winds its hole
+/// against its outline, so it repairs nothing; but each of its circles is
+/// then used the same way by the cap and the wall beside it. The solid's
+/// band rims are checked once it is built, and the file is refused in every
+/// order, beside a torus band or a cylinder band.
+#[test]
+fn a_cap_with_both_bounds_reversed_is_refused_beside_a_band() {
+    for torus in [true, false] {
+        for order in orders_of_four() {
+            let (step, _) = faulty_cap(torus, CapFault::BothBoundsReversed, order);
+            let error = refusal(&step);
+            assert!(
+                matches!(&error, IoError::UnsupportedEntity { entity }
+                    if entity.contains("not once each way")),
+                "torus {torus} {order:?}: {error:?}"
+            );
         }
     }
 }
