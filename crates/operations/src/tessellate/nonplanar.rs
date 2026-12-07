@@ -1882,10 +1882,28 @@ pub(super) fn tessellate_latitude_band_shared(
     } else {
         return Ok(false);
     };
+    // Distance of a boundary sample from the carrier's axis, from its
+    // latitude alone: the variable ring must wind that axis (B366).
+    let axis_distance: Box<dyn Fn(f64) -> f64> = match face_data.surface() {
+        FaceSurface::Sphere(s) => {
+            let radius = s.radius();
+            Box::new(move |v: f64| radius * v.cos())
+        }
+        FaceSurface::Torus(t) => {
+            let (major, minor) = (t.major_radius(), t.minor_radius());
+            Box::new(move |v: f64| minor.mul_add(v.cos(), major))
+        }
+        FaceSurface::Plane { .. }
+        | FaceSurface::Nurbs(_)
+        | FaceSurface::Cylinder(_)
+        | FaceSurface::Cone(_) => return Ok(false),
+    };
     let Some(floor) = collect_var_v_ring(
         topo,
         variable_wid,
         project.as_ref(),
+        axis_distance.as_ref(),
+        deflection,
         edge_global_indices,
         merged,
     )?
@@ -2150,22 +2168,34 @@ fn collect_constant_v_ring(
 type VarRing = Vec<(f64, f64, u32)>;
 
 /// Collect a wire's shared boundary vertices as a longitude-sorted [`VarRing`],
-/// or `None` if the wire is not a closed full-revolution loop (built only from
-/// lines, circles, or monotone NURBS sections). Unlike
-/// [`collect_constant_v_ring`], the latitude may vary with longitude.
+/// or `None` if the wire is not a closed loop winding the carrier's axis once,
+/// monotonically in longitude (built only from lines, circles, or NURBS
+/// sections). Unlike [`collect_constant_v_ring`], the latitude may vary with
+/// longitude.
+///
+/// `axis_distance` maps a sample's latitude `v` to its distance from the axis.
+/// The samples, in wire order, must wind the axis once with every step turning
+/// the same way, and every sample and chord between consecutive samples must
+/// stay more than `deflection` from the axis. The samples bound the chord
+/// polygon the collar is built from, and its winding number about the axis is
+/// exact when no chord meets it. The sampled curve lies within `deflection`
+/// of its chords, so with that clearance it winds the axis as the polygon
+/// does. A loop through the pole (a box wall through a sphere's axis, B366)
+/// has no defined longitude there: it does not bound a collar, and a sort by
+/// longitude invents a boundary its neighbours do not share.
 fn collect_var_v_ring(
     topo: &Topology,
     wire_id: remus_topology::wire::WireId,
     project: &dyn Fn(Point3) -> (f64, f64),
+    axis_distance: &dyn Fn(f64) -> f64,
+    deflection: f64,
     edge_global_indices: &DetHashMap<usize, Vec<u32>>,
     merged: &TriangleMesh,
 ) -> Result<Option<VarRing>, crate::OperationsError> {
     let wire = topo.wire(wire_id)?;
     let mut gids: Vec<u32> = Vec::new();
-    let mut has_nurbs = false;
     for oe in wire.edges() {
         let e = topo.edge(oe.edge())?;
-        has_nurbs |= matches!(e.curve(), EdgeCurve::NurbsCurve(_));
         match e.curve() {
             EdgeCurve::Line | EdgeCurve::Circle(_) | EdgeCurve::NurbsCurve(_) => {}
             // B24: exhaustive over `EdgeCurve` — only
@@ -2199,20 +2229,11 @@ fn collect_var_v_ring(
     if ring.len() < 3 {
         return Ok(None);
     }
-    if has_nurbs {
-        // Sorting a reversing seam would invent a different boundary.
-        let mut winding = 0.0_f64;
-        let mut travel = 0.0_f64;
-        for i in 0..ring.len() {
-            let delta = (ring[(i + 1) % ring.len()].0 - ring[i].0 + std::f64::consts::PI)
-                .rem_euclid(TAU)
-                - std::f64::consts::PI;
-            winding += delta;
-            travel += delta.abs();
-        }
-        if (winding.abs() - TAU).abs() > 1e-6 || travel - winding.abs() > 1e-6 {
-            return Ok(None);
-        }
+    // Sorting by longitude keeps the boundary only for a loop that winds the
+    // axis once and monotonically; sorting a reversing seam, or a loop that
+    // never winds the axis, would invent a different boundary.
+    if !var_ring_winds_axis_once(&ring, axis_distance, deflection) {
+        return Ok(None);
     }
     ring.compact_sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
@@ -2229,6 +2250,51 @@ fn collect_var_v_ring(
         return Ok(None);
     }
     Ok(Some(ring))
+}
+
+/// Whether a wire-ordered [`VarRing`] winds its carrier's axis exactly once,
+/// turning the same way at every step, with every sample and chord farther
+/// than `clearance` from the axis (see [`collect_var_v_ring`]).
+fn var_ring_winds_axis_once(
+    ring: &VarRing,
+    axis_distance: &dyn Fn(f64) -> f64,
+    clearance: f64,
+) -> bool {
+    if !clearance.is_finite() || clearance <= 0.0 {
+        return false;
+    }
+    // Each sample in the plane normal to the axis, centred on it.
+    let planar: Vec<(f64, f64)> = ring
+        .iter()
+        .map(|&(u, v, _)| {
+            let r = axis_distance(v);
+            let (sin_u, cos_u) = u.sin_cos();
+            (r * cos_u, r * sin_u)
+        })
+        .collect();
+    let mut winding = 0.0_f64;
+    let mut travel = 0.0_f64;
+    for (i, &(ax, ay)) in planar.iter().enumerate() {
+        let (bx, by) = planar[(i + 1) % planar.len()];
+        let (dx, dy) = (bx - ax, by - ay);
+        let length_sq = dx.mul_add(dx, dy * dy);
+        // Closest point of the chord to the axis.
+        let t = if length_sq > 0.0 {
+            (-(ax.mul_add(dx, ay * dy)) / length_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let distance = t.mul_add(dx, ax).hypot(t.mul_add(dy, ay));
+        if !distance.is_finite() || distance <= clearance {
+            return false;
+        }
+        // The turn of this chord about the axis, in (-pi, pi): exact for a
+        // chord that does not meet the axis.
+        let delta = ax.mul_add(by, -(ay * bx)).atan2(ax.mul_add(bx, ay * by));
+        winding += delta;
+        travel += delta.abs();
+    }
+    (winding.abs() - TAU).abs() <= 1e-6 && travel - winding.abs() <= 1e-6
 }
 
 /// Build an interior latitude row of `n` evenly-spaced new vertices at constant

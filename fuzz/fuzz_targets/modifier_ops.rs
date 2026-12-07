@@ -489,6 +489,30 @@ mod tests {
         assert_eq!(run_case(&case), Outcome::Judged);
     }
 
+    /// A local run at the CI budget, 2026-12-06 (B366): an r6 sphere (8
+    /// segments) cut by the box `[0, 3] x [-4, 1.5] x [2.5, 7.5]`, then an
+    /// r0.05 fillet on one box edge. The box's `x = 0` wall runs through the
+    /// north pole, and the latitude-band mesher took the holed hemisphere for
+    /// a polar collar: the base body meshed open at every deflection, so the
+    /// watertightness oracle failed after the fillet, which was not at fault.
+    /// The kernel side (closed-form volume, probes, closed outward meshes at
+    /// three scales and placements) is pinned in
+    /// `crates/operations/tests/regress_sphere_box_pole_collar.rs`. `Judged`
+    /// proves the fillet returned a solid and it went through the battery.
+    #[test]
+    fn fillet_after_a_sphere_cut_through_its_pole_is_judged() {
+        let case = decode(include_bytes!(
+            "../corpus/modifier_ops/fillet-after-sphere-cut-by-box-wall-through-the-pole"
+        ));
+        assert!(matches!(case.modifier, Modifier::Fillet { .. }));
+        let mut topo = Topology::new();
+        let body = case.body.build(&mut topo).ok().unwrap();
+        let aabb = remus_operations::measure::solid_bounding_box(&topo, body.solid).unwrap();
+        let deflection = inv::volume_deflection((aabb.max - aabb.min).length()) * 4.0;
+        inv::assert_watertight_mesh("base body", &topo, body.solid, deflection);
+        assert_eq!(run_case(&case), Outcome::Judged);
+    }
+
     /// Fuzz Smoke 2026-12-06 (run 47648369998): a box fused with a cylinder
     /// turned 45° about Y, one vertical box edge and the cylinder's free base
     /// rim chamfered at 0.05. The walking chamfer builder gave the box edge's
@@ -904,7 +928,7 @@ mod tests {
     /// committed seed whose base body builds stays under it.
     #[test]
     fn other_committed_seeds_stay_under_the_trimmed_curved_limit() {
-        let seeds: [(&str, &[u8]); 8] = [
+        let seeds: [(&str, &[u8]); 9] = [
             (
                 "chamfer-box-edge-with-tilted-boss-rim",
                 include_bytes!("../corpus/modifier_ops/chamfer-box-edge-with-tilted-boss-rim"),
@@ -945,6 +969,12 @@ mod tests {
                 "shell-box-fused-with-rotated-disjoint-sphere",
                 include_bytes!(
                     "../corpus/modifier_ops/shell-box-fused-with-rotated-disjoint-sphere"
+                ),
+            ),
+            (
+                "fillet-after-sphere-cut-by-box-wall-through-the-pole",
+                include_bytes!(
+                    "../corpus/modifier_ops/fillet-after-sphere-cut-by-box-wall-through-the-pole"
                 ),
             ),
         ];

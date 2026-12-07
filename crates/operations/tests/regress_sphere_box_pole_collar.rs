@@ -1,0 +1,414 @@
+//! B366: a sphere cut by a box whose wall passes through the sphere's pole.
+//!
+//! The `modifier_ops` fuzz target cut an r6 sphere (8 equator segments) by
+//! the box `[0, 3] x [-4, 1.5] x [2.5, 7.5]`. The box's `x = 0` wall is a
+//! plane through the sphere's axis, so the hole it leaves in the northern
+//! hemisphere is bounded by an arc through the north pole. The B-rep is
+//! right (strictly valid, closed census, the material of a sphere less a
+//! box), but its display mesh was open: 48 to 136 boundary half-edges
+//! depending on the deflection, on both hemispheres and on four box walls.
+//!
+//! The latitude-band mesher's collar case took the holed hemisphere for a
+//! polar pocket inside the equator. It qualified the hole as a loop winding
+//! the axis only by its largest sorted longitude gap being at most a half
+//! turn, and a loop through the pole covers exactly a half turn on each side
+//! of it, so the gap is exactly `pi`. The collar it built sorted the hole's
+//! samples by longitude, a boundary no neighbour shares. The loop must now
+//! wind the axis once, monotonically, with every chord clear of the axis by
+//! the deflection; this face goes to the holed-hemisphere chart instead.
+//!
+//! Each case runs at three scales, unplaced and rigidly placed, and is read
+//! against the closed form of a ball less a box: the B-rep (strict
+//! validation, census), its material (ray-cast probes), `solid_volume`, and
+//! the display mesh at several deflections including the fuzz harness's
+//! (closed, edge-manifold, every triangle wound outward, enclosing
+//! `solid_volume` to within its chord slab). Two controls bracket the pole:
+//! a pocket clear of it, and a pocket holding it (a true collar, which the
+//! band mesher still takes; an ignored ready repro for B367, whose collar
+//! mesh closes but cuts under the sphere).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::f64::consts::PI;
+
+use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
+use remus_math::chord::DEFAULT_ANGULAR_TOL;
+use remus_math::compact_sort::CompactSort;
+use remus_math::mat::Mat4;
+use remus_math::quadrature::gauss_legendre_points;
+use remus_math::vec::{Point3, Vec3};
+use remus_operations::boolean::{BooleanOp, boolean};
+use remus_operations::measure::{solid_bounding_box, solid_volume};
+use remus_operations::primitives::{make_box, make_sphere};
+use remus_operations::tessellate::{edge_census, tessellate_solid_grouped_with_tolerance};
+use remus_operations::transform::transform_solid;
+use remus_operations::validate::validate_solid;
+use remus_topology::Topology;
+use remus_topology::explorer::solid_faces;
+use remus_topology::face::FaceSurface;
+use remus_topology::solid::SolidId;
+
+/// Sphere radius in the unit frame (the fuzz case's).
+const R: f64 = 6.0;
+
+/// A box cut from the sphere, in the unit frame: `[lo, hi]` per axis.
+#[derive(Clone, Copy, Debug)]
+struct Case {
+    name: &'static str,
+    lo: [f64; 3],
+    hi: [f64; 3],
+}
+
+/// The fuzz input: the `x = 0` wall runs through the north pole.
+const FUZZ: Case = Case {
+    name: "fuzz B366, x wall through the north pole",
+    lo: [0.0, -4.0, 2.5],
+    hi: [3.0, 1.5, 7.5],
+};
+
+/// A `y = 0` wall through the north pole: the hole's arc crosses the pole
+/// along another longitude.
+const Y_WALL: Case = Case {
+    name: "y wall through the north pole",
+    lo: [-4.0, 0.0, 2.5],
+    hi: [1.5, 3.0, 7.5],
+};
+
+/// The same hole on the southern hemisphere.
+const SOUTH: Case = Case {
+    name: "x wall through the south pole",
+    lo: [0.0, -4.0, -7.5],
+    hi: [3.0, 1.5, -2.5],
+};
+
+/// Control: the pocket holds the pole, a true collar about the axis.
+const POLE_INSIDE: Case = Case {
+    name: "pocket holding the pole",
+    lo: [-0.5, -4.0, 2.5],
+    hi: [3.0, 1.5, 7.5],
+};
+
+/// Control: the pocket stops short of the pole.
+const POLE_OUTSIDE: Case = Case {
+    name: "pocket clear of the pole",
+    lo: [0.5, -4.0, 2.5],
+    hi: [3.0, 1.5, 7.5],
+};
+
+const SCALES: [f64; 3] = [1e-2, 1.0, 1e2];
+
+/// Rigid placements applied to the built body, in units of the scale.
+fn placements(s: f64) -> [Mat4; 3] {
+    [
+        Mat4::identity(),
+        Mat4::translation(37.25 * s, -18.5 * s, 11.75 * s),
+        Mat4::translation(-1.0e3 * s, 2.5e2 * s, 7.0e2 * s)
+            * Mat4::rotation_z(0.3)
+            * Mat4::rotation_x(0.7),
+    ]
+}
+
+/// The body for `case` at scale `s`, placed by `place`.
+fn build(case: Case, s: f64, place: &Mat4) -> (Topology, SolidId) {
+    let mut topo = Topology::new();
+    let sphere = make_sphere(&mut topo, R * s, 8).unwrap();
+    let size = [0, 1, 2].map(|k| (case.hi[k] - case.lo[k]) * s);
+    let tool = make_box(&mut topo, size[0], size[1], size[2]).unwrap();
+    transform_solid(
+        &mut topo,
+        tool,
+        &Mat4::translation(case.lo[0] * s, case.lo[1] * s, case.lo[2] * s),
+    )
+    .unwrap();
+    let body = boolean(&mut topo, BooleanOp::Cut, sphere, tool).unwrap();
+    transform_solid(&mut topo, body, place).unwrap();
+    (topo, body)
+}
+
+/// `int_0^x min(c, sqrt(rho^2 - t^2)) dt` for `|x| <= rho`, `c > 0`: odd in
+/// `x`, linear while the chord height exceeds `c`, the circle's area
+/// integral past it.
+fn clipped_chord_integral(c: f64, x: f64, rho: f64) -> f64 {
+    let sign = x.signum();
+    let x = x.abs().min(rho);
+    let area =
+        |t: f64| 0.5 * (t * (rho * rho - t * t).max(0.0).sqrt() + rho * rho * (t / rho).asin());
+    let knee = (rho * rho - c * c).max(0.0).sqrt();
+    let value = if x <= knee {
+        c * x
+    } else {
+        c * knee + area(x) - area(knee)
+    };
+    sign * value
+}
+
+/// Area of the disc of radius `rho` about the axis inside `[x0, x1] x [y0,
+/// y1]`, for `y0 < 0 < y1`: closed form.
+fn disc_in_rectangle(case: Case, rho: f64) -> f64 {
+    let ([x0, y0, _], [x1, y1, _]) = (case.lo, case.hi);
+    assert!(
+        y0 <= 0.0 && y1 >= 0.0,
+        "the oracle needs the axis's y in the box"
+    );
+    let (a, b) = (x0.max(-rho), x1.min(rho));
+    if a >= b {
+        return 0.0;
+    }
+    let column = |c: f64| clipped_chord_integral(c, b, rho) - clipped_chord_integral(c, a, rho);
+    column(y1) + column(-y0)
+}
+
+/// Volume of the unit-frame ball of radius [`R`] less the box: the ball's
+/// volume less the box's share, integrated over height from the closed-form
+/// cross sections. Panels break at every height where the section's form
+/// changes and are graded, so the quadrature is converged to rounding.
+fn closed_form_volume(case: Case) -> f64 {
+    let (z0, z1) = (case.lo[2].max(-R), case.hi[2].min(R));
+    let ([x0, y0, _], [x1, y1, _]) = (case.lo, case.hi);
+    let mut radii = vec![x0.abs(), x1.abs(), y0.abs(), y1.abs()];
+    for x in [x0, x1] {
+        for y in [y0, y1] {
+            radii.push(x.hypot(y));
+        }
+    }
+    let mut breaks = vec![z0, z1];
+    for rho in radii {
+        if rho < R {
+            let z = (R * R - rho * rho).sqrt();
+            breaks.extend([z, -z]);
+        }
+    }
+    breaks.retain(|z| *z >= z0 && *z <= z1);
+    breaks.compact_sort_by(f64::total_cmp);
+    breaks.dedup();
+    let section = |z: f64| disc_in_rectangle(case, (R * R - z * z).max(0.0).sqrt());
+    let mut removed = 0.0;
+    for pair in breaks.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let panels = 256;
+        for k in 0..panels {
+            let (p, q) = (
+                a + (b - a) * f64::from(k) / f64::from(panels),
+                a + (b - a) * f64::from(k + 1) / f64::from(panels),
+            );
+            for g in gauss_legendre_points(20) {
+                removed += 0.5 * (q - p) * g.w * section(0.5 * (q - p).mul_add(g.x, p + q));
+            }
+        }
+    }
+    4.0 / 3.0 * PI * R.powi(3) - removed
+}
+
+/// Signed distance to the unit-frame box (negative inside).
+fn box_gap(case: Case, p: [f64; 3]) -> f64 {
+    let d = [0, 1, 2].map(|k| (case.lo[k] - p[k]).max(p[k] - case.hi[k]));
+    let outside = d.iter().map(|v| v.max(0.0).powi(2)).sum::<f64>().sqrt();
+    outside + d[0].max(d[1]).max(d[2]).min(0.0)
+}
+
+/// The B-rep: strictly valid, two sphere faces and five box walls, and the
+/// material of the ball less the box at lattice probes clear of both.
+fn check_brep(case: Case, s: f64, place: &Mat4, topo: &Topology, body: SolidId, what: &str) {
+    let report = validate_solid(topo, body).unwrap();
+    assert!(
+        report.is_valid(),
+        "{what}: invalid B-rep: {:?}",
+        report.issues
+    );
+    let faces = solid_faces(topo, body).unwrap();
+    let spheres = faces
+        .iter()
+        .filter(|&&f| matches!(topo.face(f).unwrap().surface(), FaceSurface::Sphere(_)))
+        .count();
+    let planes = faces
+        .iter()
+        .filter(|&&f| topo.face(f).unwrap().surface().is_planar())
+        .count();
+    assert_eq!((spheres, planes, faces.len()), (2, 5, 7), "{what}: census");
+
+    let margin = 0.2;
+    let mut probes = 0;
+    for i in 0..=6 {
+        for j in 0..=6 {
+            for k in 0..=6 {
+                let p = [
+                    -1.0 + 5.0 * f64::from(i) / 6.0,
+                    -5.0 + 7.5 * f64::from(j) / 6.0,
+                    (if case.lo[2] > 0.0 { 1.0 } else { -6.5 }) + 5.5 * f64::from(k) / 6.0,
+                ];
+                let sphere_gap = p.iter().map(|v| v * v).sum::<f64>().sqrt() - R;
+                let hole_gap = box_gap(case, p);
+                let expected = if sphere_gap < -margin && hole_gap > margin {
+                    PointClassification::Inside
+                } else if sphere_gap > margin || hole_gap < -margin {
+                    PointClassification::Outside
+                } else {
+                    continue;
+                };
+                let world = place.mul_point(Point3::new(p[0] * s, p[1] * s, p[2] * s));
+                let got = classify_point(topo, body, world, &ClassifyOptions::default()).unwrap();
+                assert_eq!(got, expected, "{what}: probe {p:?}");
+                probes += 1;
+            }
+        }
+    }
+    assert!(probes > 150, "{what}: only {probes} probes read");
+}
+
+/// The display mesh at `deflection`: closed, edge-manifold, every triangle
+/// wound with its face's outward normal, and enclosing `volume` to within
+/// its chord slab. Tetrahedra are summed about the sphere's centre so a
+/// placed body reads like an unplaced one (B56).
+fn check_mesh(
+    topo: &Topology,
+    body: SolidId,
+    centre: Point3,
+    deflection: f64,
+    volume: f64,
+    what: &str,
+) {
+    let (mesh, offsets) =
+        tessellate_solid_grouped_with_tolerance(topo, body, deflection, DEFAULT_ANGULAR_TOL)
+            .unwrap();
+    let census = edge_census(&mesh);
+    assert_eq!(
+        (census.boundary_edges, census.non_manifold_edges),
+        (0, 0),
+        "{what}: open or non-manifold display mesh at deflection {deflection:e}"
+    );
+    let faces = solid_faces(topo, body).unwrap();
+    let corner = |t: usize, k: usize| mesh.positions[mesh.indices[3 * t + k] as usize];
+    let mut inverted = 0;
+    for (index, &face_id) in faces.iter().enumerate() {
+        let face = topo.face(face_id).unwrap();
+        for t in offsets[index] as usize / 3..offsets[index + 1] as usize / 3 {
+            let [a, b, c] = [0, 1, 2].map(|k| corner(t, k));
+            let winding = (b - a).cross(c - a);
+            let centroid = a + ((b - a) + (c - a)) * (1.0 / 3.0);
+            let outward: Vec3 = match face.surface() {
+                FaceSurface::Plane { .. } => face.effective_plane_normal().unwrap(),
+                FaceSurface::Sphere(sphere) => {
+                    let radial = centroid - sphere.center();
+                    if face.is_reversed() { -radial } else { radial }
+                }
+                other => panic!("{what}: unexpected {} face", other.type_tag()),
+            };
+            if winding.dot(outward) <= 0.0 {
+                inverted += 1;
+            }
+        }
+    }
+    assert_eq!(
+        inverted, 0,
+        "{what}: inward triangles at deflection {deflection:e}"
+    );
+    let (mut six, mut twice_area) = (0.0, 0.0);
+    for t in 0..mesh.indices.len() / 3 {
+        let [a, b, c] = [0, 1, 2].map(|k| corner(t, k) - centre);
+        six += a.dot(b.cross(c));
+        twice_area += (b - a).cross(c - a).length();
+    }
+    let (mesh_volume, area) = (six / 6.0, twice_area / 2.0);
+    assert!(
+        (mesh_volume - volume).abs() <= deflection * area + 1e-9 * volume,
+        "{what}: mesh encloses {mesh_volume:e}, solid_volume {volume:e}, slab {:e}",
+        deflection * area
+    );
+}
+
+/// Every check at every scale and placement, the mesh at `relative`
+/// deflections (times the scale) and at the fuzz harness's.
+fn run(case: Case, relative: &[f64]) {
+    for s in SCALES {
+        for (p, place) in placements(s).iter().enumerate() {
+            let what = format!("{} at scale {s:e}, placement {p}", case.name);
+            let (topo, body) = build(case, s, place);
+            check_brep(case, s, place, &topo, body, &what);
+
+            let bbox = solid_bounding_box(&topo, body).unwrap();
+            let diag = (bbox.max - bbox.min).length();
+            let volume = solid_volume(&topo, body, diag * 4e-5).unwrap();
+            let expected = closed_form_volume(case) * s.powi(3);
+            // `solid_volume` reads this body by its per-face Gauss route
+            // (`analytic_faces`), which lands 1.9e-6 to 2.9e-6 low here,
+            // depending on the placement's rotation: within the volume bar,
+            // but not exact, so the bound is 1e-5 rather than rounding.
+            assert!(
+                (volume - expected).abs() <= 1e-5 * expected,
+                "{what}: solid_volume {volume:e}, closed form {expected:e}"
+            );
+
+            let centre = place.mul_point(Point3::new(0.0, 0.0, 0.0));
+            // The modifier_ops harness's watertightness deflection.
+            let harness = diag * 1.6e-4;
+            for deflection in relative.iter().map(|d| d * s).chain([harness]) {
+                check_mesh(&topo, body, centre, deflection, volume, &what);
+            }
+        }
+    }
+}
+
+#[test]
+fn closed_form_oracle_reads_known_volumes() {
+    // A box holding the whole ball removes it; one holding none removes
+    // nothing; a box over the upper half removes half.
+    let all = Case {
+        name: "",
+        lo: [-7.0, -7.0, -7.0],
+        hi: [7.0, 7.0, 7.0],
+    };
+    let none = Case {
+        name: "",
+        lo: [-1.0, -1.0, 6.5],
+        hi: [1.0, 1.0, 7.0],
+    };
+    let half = Case {
+        name: "",
+        lo: [-7.0, -7.0, 0.0],
+        hi: [7.0, 7.0, 7.0],
+    };
+    let ball = 4.0 / 3.0 * PI * R.powi(3);
+    assert!(closed_form_volume(all).abs() <= 1e-9 * ball);
+    assert!((closed_form_volume(none) - ball).abs() <= 1e-12 * ball);
+    assert!((closed_form_volume(half) - 0.5 * ball).abs() <= 1e-9 * ball);
+    // A quarter-space wedge through the axis: half the upper cap above 2.5.
+    let wedge = Case {
+        name: "",
+        lo: [0.0, -7.0, 2.5],
+        hi: [7.0, 7.0, 7.0],
+    };
+    let cap = PI * (R - 2.5).powi(2) * (3.0 * R - (R - 2.5)) / 3.0;
+    assert!((closed_form_volume(wedge) - (ball - 0.5 * cap)).abs() <= 1e-9 * ball);
+}
+
+#[test]
+fn fuzz_case_wall_through_the_north_pole_meshes_closed() {
+    run(FUZZ, &[0.1, 1e-2, 3.3e-3]);
+}
+
+#[test]
+fn y_wall_through_the_north_pole_meshes_closed() {
+    run(Y_WALL, &[0.1, 1e-2]);
+}
+
+#[test]
+fn wall_through_the_south_pole_meshes_closed() {
+    run(SOUTH, &[0.1, 1e-2]);
+}
+
+#[test]
+fn pocket_clear_of_the_pole_meshes_closed() {
+    run(POLE_OUTSIDE, &[0.1, 1e-2]);
+}
+
+/// A pocket holding the pole is a true collar about the axis, and the band
+/// mesher's collar case still takes it. Its mesh is closed and wound
+/// outward, but encloses 798.6 against `solid_volume`'s 849.1 at unit scale
+/// (deflection 0.1, chord slab 49): the collar's interior columns stand only
+/// at the rim samples' longitudes, and a rim this close to the axis spreads
+/// them so far apart that the chords across the equator cut deep under the
+/// sphere. Unchanged by B366.
+#[test]
+#[ignore = "B367: polar-pocket collar columns under-sample longitude; ready repro"]
+fn pocket_holding_the_pole_meshes_within_its_chord_slab() {
+    run(POLE_INSIDE, &[0.1, 1e-2]);
+}
