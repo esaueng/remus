@@ -872,9 +872,11 @@ brought a whole period into the box.
 The face cache moves a volume term to another reference as
 `V − d · N / 3`. Where that overflows, it forms `d · N / 3` in units of a
 power of two near `d`'s size and scales it back, which serves the cold
-volume about `z = −1e307` from an entry about `+1e307`. Where `d` itself
-overflows (`z = −3e307` to `+3e307`) the move is not finite. The cache serves a moved volume only when it is finite and
-otherwise integrates the request afresh. The fifth re-check primed a cache
+volume about `z = −1e307` from an entry about `+1e307`. Where the
+correction itself is past `f64` (`z = −3e307` to `+3e307` on a `4 × 4`
+sheet: `d · N / 3 ≈ 3.2e308`), the move is not finite. The cache serves a
+moved volume only when it is finite and otherwise integrates the request
+afresh. The fifth re-check primed a cache
 where the holed sheet's volume is past `f64` (`z = 9.453e307` on the sheet
 scaled by `√6`), and moving `−∞` served `−∞` about `z = 3e307`, where the
 volume is `−5.7e307`; the sixth moved a finite entry across a shift whose
