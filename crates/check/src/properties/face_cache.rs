@@ -492,6 +492,12 @@ impl Request {
                 if value.reference_bound {
                     return None;
                 }
+                // A volume past `f64` about the entry's reference may fit
+                // about this one, and infinity cannot be moved: integrate
+                // it afresh.
+                if !value.contribution.volume.is_finite() {
+                    return None;
+                }
                 let flux = value.flux?;
                 // The face is the entry's translated by `δ` (zero for an
                 // exact match), so about `reference` it reads what the

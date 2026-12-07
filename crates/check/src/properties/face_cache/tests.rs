@@ -705,23 +705,24 @@ fn opposite_far_references_serve_the_cold_volume() {
     });
 }
 
-/// [`weighted_plane`] with a circular hole of radius `0.125` about
-/// `(0.7, 0.5)`, so its trim is sampled.
-fn holed_weighted_plane(topo: &mut Topology, far: f64) -> FaceId {
-    let plain = weighted_plane(topo, 1.0, far);
+/// [`weighted_plane`] with a circular hole of radius `0.125 · size` about
+/// `(0.7, 0.5) · size`, so its trim is sampled.
+fn holed_weighted_plane(topo: &mut Topology, size: f64, far: f64) -> FaceId {
+    let plain = weighted_plane(topo, size, far);
     let (outer, surface) = {
         let face = topo.face(plain).unwrap();
         (face.outer_wire(), face.surface().clone())
     };
-    let center = Point3::new(0.7, 0.5, 0.0);
+    let center = Point3::new(0.7 * size, 0.5 * size, 0.0);
+    let radius = 0.125 * size;
     let circle = Circle3D::new_with_ref(
         center,
         Vec3::new(0.0, 0.0, 1.0),
-        0.125,
+        radius,
         Vec3::new(1.0, 0.0, 0.0),
     )
     .unwrap();
-    let vertex = topo.add_vertex(Vertex::new(Point3::new(0.825, 0.5, 0.0), 1e-7));
+    let vertex = topo.add_vertex(Vertex::new(center + Vec3::new(radius, 0.0, 0.0), 1e-7));
     let mut edge = Edge::new(vertex, vertex, EdgeCurve::Circle(circle));
     edge.set_trim(Some((0.0, TAU)));
     let edge = topo.add_edge(edge);
@@ -740,7 +741,7 @@ fn holed_weighted_plane(topo: &mut Topology, far: f64) -> FaceId {
 fn volumes_the_rule_cannot_sum_serve_alike_in_either_order() {
     face_integrator::with_error_control_forced(|| {
         let mut topo = Topology::new();
-        let face = holed_weighted_plane(&mut topo, 10.0);
+        let face = holed_weighted_plane(&mut topo, 1.0, 10.0);
         let (a, b) = (
             Point3::new(0.0, 0.0, 2.07e307),
             Point3::new(0.0, 0.0, 1.61e307),
@@ -773,6 +774,70 @@ fn volumes_the_rule_cannot_sum_serve_alike_in_either_order() {
             );
         }
     });
+}
+
+/// Round 5 of the RFC 0011 re-check: on the holed sheet scaled by `√6`
+/// (area `6 (1 − π / 64)`), the volume about `z = 9.453e307` is past `f64`
+/// and about `z = 3e307` it is `−5.7e307`. An entry primed about the first,
+/// volume or full, stored `−∞`, and moving infinity served `−∞` about the
+/// second. An entry whose volume is not finite is never moved: the cache
+/// integrates the request afresh.
+#[test]
+fn an_infinite_volume_term_is_never_moved() {
+    face_integrator::with_error_control_forced(|| {
+        let mut topo = Topology::new();
+        let face = holed_weighted_plane(&mut topo, 6f64.sqrt(), 10.0);
+        let (past, fits) = (
+            Point3::new(0.0, 0.0, 9.453e307),
+            Point3::new(0.0, 0.0, 3e307),
+        );
+        let cold = cold_volume_at(&topo, face, 2, fits);
+        let exact = fits.z() * cold.area / 3.0;
+        assert!(
+            ((cold.volume.abs() - exact) / exact).abs() < 1e-12,
+            "cold {:e} against {exact:e}",
+            cold.volume
+        );
+        for full in [false, true] {
+            let mut cache = FaceIntegralCache::new();
+            let primed = if full {
+                cache
+                    .integrate_face_fixed_about(&topo, face, 2, past)
+                    .unwrap()
+                    .volume
+            } else {
+                cache
+                    .integrate_face_volume_about(&topo, face, 2, past)
+                    .unwrap()
+                    .volume
+            };
+            assert!(primed.is_infinite(), "full {full}: primed {primed:e}");
+            let served = cache
+                .integrate_face_volume_about(&topo, face, 2, fits)
+                .unwrap();
+            assert_eq!(cache.stats().rereferenced, 0, "full {full}");
+            assert_eq!(
+                served.volume.to_bits(),
+                cold.volume.to_bits(),
+                "full {full}: served {:e}, cold {:e}",
+                served.volume,
+                cold.volume
+            );
+            assert_eq!(served.area.to_bits(), cold.area.to_bits(), "full {full}");
+        }
+    });
+}
+
+/// [`cold_volume`] at `order`.
+fn cold_volume_at(
+    topo: &Topology,
+    face: FaceId,
+    order: usize,
+    reference: Point3,
+) -> FaceVolumeTerm {
+    FaceIntegralCache::disabled()
+        .integrate_face_volume_about(topo, face, order, reference)
+        .unwrap()
 }
 
 /// Re-expressing a cached volume term about another reference matches
