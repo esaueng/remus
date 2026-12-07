@@ -28,11 +28,12 @@ impl BlendFaceOrigins {
     ///   attribute leaves the new face unattributed too.
     ///
     /// Returns `None` when the records do not chain: `next` neither carries
-    /// nor deletes a face this record put in the result, it builds on a
-    /// face this record never mentions, or the two together give one result
-    /// face two origins (a new face that is also a carried one, or one built
-    /// twice). A composed record would then claim more than either blend
-    /// recorded.
+    /// nor deletes a face this record put in the result, it carries, deletes
+    /// or builds on a face this record never put there, or the two together
+    /// give one result face two origins (a new face that is also a carried
+    /// one, or one built twice). A composed record would then claim more
+    /// than either blend recorded: a face `next` merged with one this record
+    /// does not know would otherwise read as carried from one face alone.
     #[must_use]
     pub fn then(&self, next: &Self) -> Option<Self> {
         use std::collections::{BTreeMap, BTreeSet};
@@ -65,8 +66,12 @@ impl BlendFaceOrigins {
             carried.entry(to.index()).or_default().push(from);
             let found = follow(to)?;
             *kept.entry(from.index()).or_default() |= !found.is_empty();
-            out.survived
-                .extend(found.iter().map(|&image| (from, image)));
+            // A face split and joined again reaches one image twice.
+            for &image in found {
+                if !out.survived.contains(&(from, image)) {
+                    out.survived.push((from, image));
+                }
+            }
         }
         for &(from, _) in &self.survived {
             if kept.remove(&from.index()) == Some(false) {
@@ -82,6 +87,23 @@ impl BlendFaceOrigins {
         for &face in &self.created_unattributed {
             unattributed.insert(face.index());
             out.created_unattributed.extend(follow(face)?);
+        }
+        // `next` ran on this record's result: a face it carries or deletes
+        // that this record never put there is one the composition cannot
+        // account for.
+        let in_result = |face: &FaceId| {
+            carried.contains_key(&face.index())
+                || made.contains_key(&face.index())
+                || unattributed.contains(&face.index())
+        };
+        if !next
+            .survived
+            .iter()
+            .map(|(from, _)| from)
+            .chain(&next.deleted)
+            .all(in_result)
+        {
+            return None;
         }
         for (face, bases) in &next.created {
             let mut traced: Vec<FaceId> = Vec::new();
@@ -283,5 +305,36 @@ mod tests {
             ..BlendFaceOrigins::default()
         };
         assert!(first.then(&folded).is_none());
+        // The later record merges an input face with one the first never
+        // put in its result: `a` alone is not what the merged face carries.
+        let merged = BlendFaceOrigins {
+            survived: vec![(a, a), (b, b), (p, p), (stray, a)],
+            ..BlendFaceOrigins::default()
+        };
+        assert!(first.then(&merged).is_none());
+        // The later record deletes such a face.
+        let removed = BlendFaceOrigins {
+            survived: vec![(a, a), (b, b), (p, p)],
+            deleted: vec![stray],
+            ..BlendFaceOrigins::default()
+        };
+        assert!(first.then(&removed).is_none());
+    }
+
+    #[test]
+    fn a_face_split_and_joined_again_is_carried_once() {
+        let f = faces(4);
+        let [a, a1, a2, joined] = [f[0], f[1], f[2], f[3]];
+        let first = BlendFaceOrigins {
+            survived: vec![(a, a1), (a, a2)],
+            ..BlendFaceOrigins::default()
+        };
+        let next = BlendFaceOrigins {
+            survived: vec![(a1, joined), (a2, joined)],
+            ..BlendFaceOrigins::default()
+        };
+        let both = first.then(&next).unwrap();
+        assert_eq!(both.survived, vec![(a, joined)]);
+        assert!(both.deleted.is_empty());
     }
 }

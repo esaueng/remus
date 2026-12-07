@@ -29,7 +29,9 @@ use remus_math::compact_sort::CompactSort;
 use remus_math::vec::Vec3;
 use remus_operations::blend_ops::{evolution_from_blend_origins, fillet_cascade};
 use remus_operations::compound_ops::fuse_solids;
-use remus_operations::journal_ops::{resize_cylindrical_face_journaled, solid_entity_keys};
+use remus_operations::journal_ops::{
+    ResizeRoute, resize_cylindrical_face_journaled_routed, solid_entity_keys,
+};
 use remus_operations::primitives::{make_box, make_cylinder};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeId;
@@ -202,8 +204,11 @@ fn a_boss_resize_through_its_blend_group_journals_construction_history() {
         .find(|&face| is_wall(&topo, face, BOSS))
         .unwrap();
 
-    let resized = resize_cylindrical_face_journaled(&mut topo, solid, wall, 4.75).unwrap();
+    let (resized, route) =
+        resize_cylindrical_face_journaled_routed(&mut topo, solid, wall, 4.75).unwrap();
 
+    // A consumer tells this history from a local resize's by the route.
+    assert_eq!(route, ResizeRoute::Group);
     assert!(resized.map.origin.is_exact());
     assert!(resized.map.is_complete());
     let faces = solid_faces(&topo, resized.solid).unwrap();
@@ -242,4 +247,19 @@ fn a_boss_resize_through_its_blend_group_journals_construction_history() {
         }
     }
     assert!(kept * 2 > edge_count, "{kept} of {edge_count} edges kept");
+}
+
+#[test]
+fn a_wall_with_no_blend_group_reports_the_local_route() {
+    let mut topo = Topology::new();
+    let solid = make_cylinder(&mut topo, BOSS, BOSS_TOP).unwrap();
+    let wall = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&face| is_wall(&topo, face, BOSS))
+        .unwrap();
+    let (resized, route) =
+        resize_cylindrical_face_journaled_routed(&mut topo, solid, wall, 4.75).unwrap();
+    assert_eq!(route, ResizeRoute::Local);
+    assert!(resized.map.origin.is_exact());
 }

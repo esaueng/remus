@@ -632,7 +632,7 @@ impl RemusKernel {
             .resolve_solid(solid)
             .map_err(StructuredWasmError::from)?;
         let face_id = self.resolve_face(face).map_err(StructuredWasmError::from)?;
-        let result = journal_ops::resize_blend_journaled(
+        let (result, route) = journal_ops::resize_blend_journaled_routed(
             self.topo_mut(),
             solid_id,
             face_id,
@@ -643,6 +643,7 @@ impl RemusKernel {
         Ok(serde_json::json!({
             "solid": crate::handles::solid_id_to_u32(result.solid),
             "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),
+            "route": route.as_str(),
         }))
     }
 
@@ -678,7 +679,7 @@ impl RemusKernel {
             .resolve_solid(solid)
             .map_err(StructuredWasmError::from)?;
         let face_id = self.resolve_face(face).map_err(StructuredWasmError::from)?;
-        let result = journal_ops::resize_cylindrical_face_journaled(
+        let (result, route) = journal_ops::resize_cylindrical_face_journaled_routed(
             self.topo_mut(),
             solid_id,
             face_id,
@@ -688,6 +689,7 @@ impl RemusKernel {
         Ok(serde_json::json!({
             "solid": crate::handles::solid_id_to_u32(result.solid),
             "op": u32::try_from(result.op.value()).unwrap_or(u32::MAX),
+            "route": route.as_str(),
         }))
     }
 
@@ -1395,8 +1397,10 @@ impl RemusKernel {
 
     /// Resize one cylindrical blend between planar supports with total history.
     ///
-    /// Returns JSON `{"solid", "op"}`. Zero removes the band with explicit
-    /// merges and deletions; ambiguous correspondence refuses atomically.
+    /// Returns JSON `{"solid", "op", "route"}`. Zero removes the band with
+    /// explicit merges and deletions; ambiguous correspondence refuses
+    /// atomically. `route` is `"local"` when the band was rebuilt in place and
+    /// `"group"` when its blend group was removed, edited and rebuilt.
     /// Batch arguments use `expectedRadius` and `newRadius`.
     #[wasm_bindgen(js_name = "resizeBlendJournaled")]
     pub fn resize_blend_journaled_js(
@@ -1429,9 +1433,13 @@ impl RemusKernel {
 
     /// Resize a cylindrical wall and record its construction history.
     ///
-    /// Returns JSON `{"solid", "op"}`. Qualified bore and quarter-wall
-    /// replacements retain all boundary identities. Boss edits track cap
-    /// subdivisions and their removal; ambiguous boundaries remain unresolved.
+    /// Returns JSON `{"solid", "op", "route"}`. Qualified bore and
+    /// quarter-wall replacements retain all boundary identities. Boss edits
+    /// track cap subdivisions and their removal; ambiguous boundaries remain
+    /// unresolved. `route` is `"local"` when the wall was rebuilt in place and
+    /// `"group"` when its blend group was removed, the sharp wall resized and
+    /// the group rebuilt: a group edit journals construction history when
+    /// its records name every rebuilt member, and inferred history otherwise.
     /// Batch calls pass the new radius as `args.radius`.
     #[wasm_bindgen(js_name = "resizeCylindricalFaceJournaled")]
     pub fn resize_cylindrical_face_journaled_js(

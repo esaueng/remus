@@ -640,6 +640,8 @@ export const runOpenZcadGeckoEditRegression = ({ RemusKernel, RemusIo }) => {
             ? JSON.parse(k.resizeCylindricalFaceJournaled(solid, wall, diameter / 2))
             : run(k, 'resizeCylindricalFaceJournaled', { solid, face: wall, radius: diameter / 2 }));
           qualify(k, result.solid);
+          // The wall stands in a blend group: removed, resized and rebuilt.
+          assert.equal(result.route, 'group');
           if (wallRefs) {
             const live = new Set(k.getSolidFaces(result.solid));
             for (const ref of wallRefs) {

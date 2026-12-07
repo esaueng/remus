@@ -1,4 +1,4 @@
-//! Oracles for [`super::members_by_record`] and [`super::covers`]: which
+//! Oracles for [`super::members_by_record`] and [`super::proven`]: which
 //! member identities a group edit's own records prove.
 //!
 //! The topology is synthetic (one hexagonal prism standing for the source,
@@ -11,7 +11,7 @@ use remus_topology::Topology;
 use remus_topology::face::FaceId;
 
 use super::identity_carry_tests::{band, prism};
-use super::{carry, covers, members_by_record};
+use super::{carry, members_by_record, proven};
 use crate::blend_cluster::BlendCluster;
 use crate::evolution::EvolutionMap;
 
@@ -222,10 +222,11 @@ fn only_a_removed_single_face_member_and_an_unclaimed_face_pair() {
     assert!(members_by_record(&part.topo, &single, &unsettled).is_empty());
 }
 
-/// The records stand in for the incidence reading only when they name
-/// every identity it carried, on the same faces.
+/// An identity is construction history only when incidence finds it and
+/// the records name it: the records must name everything incidence carried,
+/// and a pair only the records name is left out.
 #[test]
-fn the_records_cover_an_inference_they_name_in_full() {
+fn only_identities_the_records_and_incidence_both_find_are_proven() {
     let part = part();
     let composed = record(
         &part,
@@ -241,15 +242,27 @@ fn the_records_cover_an_inference_they_name_in_full() {
         }
         inferred
     };
-    // The inference carried nothing, or exactly what the records name.
-    assert!(covers(&named, &composed, &bind(&[])));
-    assert!(covers(&named, &composed, &bind(&[(side(0), side(0))])));
-    // It carried a member the records do not name.
-    assert!(!covers(
-        &named,
-        &composed,
-        &bind(&[(side(0), side(0)), (side(2), side(2))])
-    ));
-    // It carried the named member onto another face.
-    assert!(!covers(&named, &composed, &bind(&[(side(0), side(2))])));
+    // Incidence carried exactly what the records name.
+    assert_eq!(
+        proven(&named, &composed, &bind(&[(side(0), side(0))])),
+        Some(named.clone())
+    );
+    // Incidence carried nothing: the recorded pair is not an identity. A
+    // face a later stage built from a rebuilt band composes to that band's
+    // supports, and only the records would call it the band.
+    assert_eq!(proven(&named, &composed, &bind(&[])), Some(Vec::new()));
+    // Incidence carried a member the records do not name.
+    assert_eq!(
+        proven(
+            &named,
+            &composed,
+            &bind(&[(side(0), side(0)), (side(2), side(2))])
+        ),
+        None
+    );
+    // Incidence carried the named member onto another face.
+    assert_eq!(
+        proven(&named, &composed, &bind(&[(side(0), side(2))])),
+        None
+    );
 }

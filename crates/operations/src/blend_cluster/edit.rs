@@ -52,15 +52,18 @@
 //!
 //! - by record: when every step kept its construction record, a member is
 //!   the one face the re-blend built between that member's root supports
-//!   (`members_by_record`). Nothing of the result is read, and the map
-//!   stays construction history;
+//!   (`members_by_record`), read without the result's geometry;
 //! - by support incidence, read from the result's adjacency and carriers
 //!   (`carry_member_identities`). That is a geometric inference, never
-//!   claimed as construction history.
+//!   claimed as construction history on its own.
 //!
-//! The records stand only when they name every identity the incidence
-//! reading carries; otherwise the map is the inferred one, as a whole.
-//! Ambiguous members remain deleted/generated either way.
+//! The map stays construction history only when the two agree: the
+//! identities carried are the ones incidence finds, each of them named by
+//! the records (`proven`). A pair only the records name is not carried (a
+//! closure built from a rebuilt band reads as built between that band's
+//! supports), and an identity only incidence finds makes the map the
+//! inferred one, as a whole. Ambiguous members remain deleted/generated
+//! either way.
 //!
 //! WASM module tier: `core` (reached from `resizeBlend` and
 //! `resizeCylindricalFace`).
@@ -1932,10 +1935,10 @@ mod concave_chamfer_refusal_tests;
 /// Copy `built` from `work` into `topo` (inside a transaction), translating
 /// its face evolution from copy indices to the caller's through `inputs`
 /// (`(copy face index, source face index)`, ascending) and carrying member
-/// identities: from the route's records where they prove every identity the
-/// support-incidence reading finds, else by that reading, as an inference
-/// (see the module docs). `before` is the group recognized on the source
-/// `solid` from the seed; `None` recognizes it here.
+/// identities: the ones the support-incidence reading finds, as construction
+/// history when the route's records name every one of them and as an
+/// inference otherwise (see the module docs). `before` is the group
+/// recognized on the source `solid` from the seed; `None` recognizes it here.
 pub(super) fn copy_out(
     topo: &mut Topology,
     solid: SolidId,
@@ -1972,21 +1975,22 @@ pub(super) fn copy_out(
         };
         if let Some(before) = before {
             // What incidence infers, as before; and what the route's own
-            // records prove. The records stand, as construction history,
-            // only when they carry everything incidence would have.
+            // records name. An identity is construction history only when
+            // both find it: every one incidence carries must be recorded,
+            // and a pair only the records name is not carried.
             let recorded = evolution
                 .origin
                 .is_exact()
                 .then(|| members_by_record(topo, before, &evolution));
             let mut inferred = evolution.clone();
             carry_member_identities(topo, before, solid, output.solid, &mut inferred)?;
-            match recorded {
-                Some(pairs) if covers(&pairs, &evolution, &inferred) => {
-                    for (source, target) in pairs {
+            match recorded.and_then(|pairs| proven(&pairs, &evolution, &inferred)) {
+                Some(identities) => {
+                    for (source, target) in identities {
                         carry(&mut evolution, source, target);
                     }
                 }
-                _ => evolution = inferred,
+                None => evolution = inferred,
             }
         }
         Ok::<_, OperationsError>((output, evolution))
@@ -2016,6 +2020,11 @@ pub(super) fn copy_out(
 ///
 /// A member of several curved faces, a set of root supports two members
 /// share, and a set two rebuilt faces share name nothing here.
+///
+/// The pairs are a claim to check, not identities to publish: a face a
+/// later re-blend stage built from a rebuilt band (a closure where the band
+/// was consumed) composes to the band's own supports, and is not the band.
+/// [`proven`] keeps only the pairs the incidence reading finds as well.
 fn members_by_record(
     topo: &Topology,
     before: &BlendCluster,
@@ -2100,15 +2109,27 @@ fn root_supports(
     (!roots.is_empty()).then_some(roots)
 }
 
-/// Whether `pairs` holds every member identity `inferred` carries beyond
-/// `composed`.
-fn covers(pairs: &[(usize, usize)], composed: &EvolutionMap, inferred: &EvolutionMap) -> bool {
-    inferred.modified.iter().all(|(source, images)| {
-        composed.modified.get(source) == Some(images)
-            || images
-                .iter()
-                .all(|image| pairs.binary_search(&(*source, *image)).is_ok())
-    })
+/// The member identities `inferred` carries beyond `composed`, in ascending
+/// source order, when the recorded `pairs` (sorted) name every one of them.
+/// `None` when incidence carried an identity the records do not name. A
+/// recorded pair incidence did not find is left out.
+fn proven(
+    pairs: &[(usize, usize)],
+    composed: &EvolutionMap,
+    inferred: &EvolutionMap,
+) -> Option<Vec<(usize, usize)>> {
+    let mut identities = Vec::new();
+    for (source, images) in &inferred.modified {
+        if composed.modified.get(source) == Some(images) {
+            continue;
+        }
+        for image in images {
+            pairs.binary_search(&(*source, *image)).ok()?;
+            identities.push((*source, *image));
+        }
+    }
+    identities.compact_sort_unstable();
+    Some(identities)
 }
 
 /// Record that deleted member face `source` is rebuilt face `target`.
@@ -2128,8 +2149,8 @@ fn carry(map: &mut EvolutionMap, source: usize, target: usize) {
 ///
 /// This reads the result's adjacency and carriers, so whatever it binds is
 /// an inference and the map is marked as one. [`copy_out`] keeps the map
-/// construction-derived when the route's records prove the same identities
-/// (`members_by_record`).
+/// construction-derived when the route's records name the same identities
+/// (`members_by_record`, `proven`).
 pub(super) fn carry_member_identities(
     topo: &Topology,
     before: &BlendCluster,

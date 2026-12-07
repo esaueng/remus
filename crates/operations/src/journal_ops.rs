@@ -685,6 +685,32 @@ pub fn grid_pattern_journaled(
     })
 }
 
+/// How a journaled wall or blend resize reached its result.
+///
+/// A consumer that persisted names under one route's history can tell the
+/// routes apart: a group edit's member identities come from the group's
+/// records and its support incidence (`blend_cluster::edit`), a local
+/// edit's from the faces it rebuilt in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeRoute {
+    /// The face was rebuilt in place and its neighbours re-limited.
+    Local,
+    /// The face's blend group was removed to sharp, the sharp body edited
+    /// and the group rebuilt.
+    Group,
+}
+
+impl ResizeRoute {
+    /// The route's name on the WASM boundary (`"local"` or `"group"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Group => "group",
+        }
+    }
+}
+
 /// A journaled single-solid operation's result.
 #[derive(Debug)]
 pub struct JournaledSolidOp {
@@ -1079,6 +1105,20 @@ pub fn resize_cylindrical_face_journaled(
     face: remus_topology::FaceId,
     new_radius: f64,
 ) -> Result<JournaledSolidOp, OperationsError> {
+    resize_cylindrical_face_journaled_routed(topo, solid, face, new_radius).map(|(op, _)| op)
+}
+
+/// [`resize_cylindrical_face_journaled`], also reporting the route taken.
+///
+/// # Errors
+///
+/// As [`resize_cylindrical_face_journaled`].
+pub fn resize_cylindrical_face_journaled_routed(
+    topo: &mut Topology,
+    solid: SolidId,
+    face: remus_topology::FaceId,
+    new_radius: f64,
+) -> Result<(JournaledSolidOp, ResizeRoute), OperationsError> {
     resize_cylindrical_face_journaled_with(topo, solid, face, new_radius, |topo| {
         crate::blend_cluster::resize_cylinder_through_group(topo, solid, face, new_radius)
     })
@@ -1095,11 +1135,11 @@ pub(crate) fn resize_cylindrical_face_journaled_with(
     group: impl FnOnce(
         &mut Topology,
     ) -> Result<Option<crate::blend_cluster::GroupEdit>, OperationsError>,
-) -> Result<JournaledSolidOp, OperationsError> {
+) -> Result<(JournaledSolidOp, ResizeRoute), OperationsError> {
     let refusal = match remus_topology::transaction::run_transacted(topo, |topo| {
         resize_cylindrical_face_local_journaled(topo, solid, face, new_radius)
     }) {
-        Ok(result) => return Ok(result),
+        Ok(result) => return Ok((result, ResizeRoute::Local)),
         Err(error) => error,
     };
     remus_topology::transaction::run_transacted(topo, |topo| {
@@ -1109,6 +1149,7 @@ pub(crate) fn resize_cylindrical_face_journaled_with(
         };
         record_group_edit(topo, pending, solid, edit.solid, edit.evolution)
     })
+    .map(|op| (op, ResizeRoute::Group))
 }
 
 fn resize_cylindrical_face_local_journaled(
@@ -1206,6 +1247,21 @@ pub fn resize_blend_journaled(
     expected_radius: f64,
     new_radius: f64,
 ) -> Result<JournaledSolidOp, OperationsError> {
+    resize_blend_journaled_routed(topo, solid, face, expected_radius, new_radius).map(|(op, _)| op)
+}
+
+/// [`resize_blend_journaled`], also reporting the route taken.
+///
+/// # Errors
+///
+/// As [`resize_blend_journaled`].
+pub fn resize_blend_journaled_routed(
+    topo: &mut Topology,
+    solid: SolidId,
+    face: remus_topology::FaceId,
+    expected_radius: f64,
+    new_radius: f64,
+) -> Result<(JournaledSolidOp, ResizeRoute), OperationsError> {
     resize_blend_journaled_with(topo, solid, face, expected_radius, new_radius, |topo| {
         crate::blend_cluster::resize_band_through_group(
             topo,
@@ -1234,6 +1290,19 @@ pub fn commit_prepared_group_edit_journaled(
     prepared: &crate::blend_cluster::PreparedGroupEdit,
     value: f64,
 ) -> Result<JournaledSolidOp, OperationsError> {
+    commit_prepared_group_edit_journaled_routed(topo, prepared, value).map(|(op, _)| op)
+}
+
+/// [`commit_prepared_group_edit_journaled`], also reporting the route taken.
+///
+/// # Errors
+///
+/// As [`commit_prepared_group_edit_journaled`].
+pub fn commit_prepared_group_edit_journaled_routed(
+    topo: &mut Topology,
+    prepared: &crate::blend_cluster::PreparedGroupEdit,
+    value: f64,
+) -> Result<(JournaledSolidOp, ResizeRoute), OperationsError> {
     let _span = crate::performance::span("blend_group.commit");
     prepared.require_current(topo)?;
     let (solid, face) = (prepared.solid(), prepared.face());
@@ -1262,11 +1331,11 @@ pub(crate) fn resize_blend_journaled_with(
     group: impl FnOnce(
         &mut Topology,
     ) -> Result<Option<crate::resize_blend::ResizeBlendResult>, OperationsError>,
-) -> Result<JournaledSolidOp, OperationsError> {
+) -> Result<(JournaledSolidOp, ResizeRoute), OperationsError> {
     let refusal = match remus_topology::transaction::run_transacted(topo, |topo| {
         resize_blend_local_journaled(topo, solid, face, expected_radius, new_radius)
     }) {
-        Ok(result) => return Ok(result),
+        Ok(result) => return Ok((result, ResizeRoute::Local)),
         Err(error) => error,
     };
     if !crate::resize_blend::group_route_applies(&refusal)
@@ -1281,6 +1350,7 @@ pub(crate) fn resize_blend_journaled_with(
         };
         record_group_edit(topo, pending, solid, edit.solid, edit.evolution)
     })
+    .map(|op| (op, ResizeRoute::Group))
 }
 
 // A group edit's face map is construction-derived when its records name
