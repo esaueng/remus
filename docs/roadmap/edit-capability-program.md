@@ -4005,6 +4005,247 @@ run gives the same verdict and reason as main for all 6,000 cases (3,537
 passes, 581 gaps, 398 limits, wrong 0); the regenerated baseline is
 byte-identical to the committed one.
 
+## Witnesses through a tangent block side
+
+After #2128 the largest gap class was still `boss_radius` `unproven`
+"partial-wall sweep may contact a source edge", 81 cases in the committed
+baseline (on main at `edfecf13`). Each was replayed with the ladder's
+declines traced:
+
+| Where the boolean rung stopped | Cases | Seeds |
+| --- | ---: | --- |
+| witness strip or cutter refused: a boss tangent to a block side | 58 | 31, 78, 170, 441, 561, 594, 749, 778, 903, 992 |
+| a wall neighbour is a blend (#2074, [B319](../kernel-maturity/roadmap.md#b319)) | 18 | 45, 67, 266, 388, 415, 565, 691, 860 |
+| a surface point could not be measured (#2075, [B363](../kernel-maturity/roadmap.md#b363)) | 3 | 347 |
+| the built candidate's volume differs from the reading's | 1 | 449 (rung 5) |
+| a face the new wall reaches is not a block face | 1 | 665 (rung 0) |
+
+### Root cause and fix
+
+All 58 of the first bucket are bosses whose wall is tangent to a block side
+and which rise above the block. Unifying the fused source merges the
+partial wall below the block top and the full turn above it into one face
+whose boundary runs up the wall's sides, along the arcs where it meets the
+block top, round the top rim by a seam slit, and back down. Its tangent
+side pinches the block top to a point there. The witness's strip (the old
+boss cut away outside the prism behind the side planes) puts a cap on that
+pinched top, and the face splitter discards an incomplete loop. Splitting
+the wall back is not enough: the strip still fails on the non-unified
+body, because its cap meets the top at the tangency.
+
+The witness (`push_pull/wall_witness.rs`) now builds the same body another
+way when the engine refuses the strip and fuse, on a private copy of the
+source:
+
+- **The wall is split back** (`split_wall_at`) at the level where its
+  sides stop. Every boundary edge must be a line, or an arc across the axis,
+  that lies wholly above or wholly below the level. The boundary must
+  alternate between upper and lower runs, and each upper run must start and
+  end on the circle at that level. Gap arcs on that circle close the runs.
+  Together the arcs and gaps must make exactly one turn, and the split solid
+  must validate strictly. Where the seam runs through the partial wall
+  (seeds 561, 594, 749 and 778) there are two lower runs and two gaps.
+- **A wall that grows** contains the old boss, so the edit's reading
+  `(S \ X) ∪ N` is `S ∪ N`, and the fuse with the new cylinder is the
+  construction.
+- **A wall that shrinks** is first grown by 1 % of its radius, which moves
+  it off every plane it touched. That body is then stripped, with the plan's
+  own reach (2 %), and fused at the new radius. The grown wall's sides are
+  its crossings with the planes it touched, so the strip takes everything
+  the growth added outside them.
+
+Neither path changes what a rung accepts. The boolean rung still accepts
+the candidate only against the edit's own reading, point by point, and the
+rebuild rung only against the witness with `bodies_agree`.
+
+### Results
+
+Measured with the generator, seeds `0..1000`, 6,000 cases, release build,
+3 workers, against the committed baseline:
+
+| Verdict | Baseline | With the fix |
+| --- | ---: | ---: |
+| `pass` | 3,606 | 3,663 |
+| `gap` | 601 | 544 |
+| `wrong` | 0 | 0 |
+
+The gate passes. All 57 changed cases are `boss_radius` gaps that now pass;
+no case that passed before stops passing, and no other class changes. Every
+new pass matches its twin's census, validates and meshes watertight.
+
+| Class (`boss_radius`, `gap`, `unproven`) | Baseline | With the fix | Newly passing |
+| --- | ---: | ---: | --- |
+| partial-wall sweep may contact a source edge | 81 | 26 | seeds 78, 170 (rungs 0–3), 441, 561, 594, 749, 778, 903, 992 (all rungs), 31 (rungs 3–5) |
+| partial-wall vertex does not slide along an outward edge | 6 | 4 | seed 170 (rungs 4–5) |
+
+The newly passing cases take 677 ms per edit (median, p90 851 ms), almost
+all of it the witness and the rung's check. The detour runs only after the
+strip has been refused, so a case that built before is not slowed. Of the
+cases still refused, only seed 31's three (below) reach the detour, which
+adds about 200 ms to their refusal.
+
+### Tests
+
+- `crates/operations/tests/regress_boss_tangent_witness_booleans.rs`:
+  - Seed 31 at r9.5 and r10.75, seed 441 at r11.25, and seed 561 (whose seam
+    runs through the partial wall) at r7.75 and r11 build through
+    `resize_cylindrical_face`. Each is checked against closed-form volumes,
+    the face census and volume of the part built fresh at the new radius
+    (to `1e-9`), strict validation, a watertight mesh and material probes.
+  - Seed 31 at r5.5 still refuses as `unproven`, with the source unchanged.
+- `crates/operations/tests/regress_boss_resize_wall_contact.rs`: the pinned
+  refusal with the arena's image unchanged moves from seed 561 rung 2
+  (which now builds) to seed 31 rung 1.
+- Unit tests in `push_pull/wall_boolean.rs` and `wall_witness.rs`:
+  - Seed 441 has a 0.1 × 0.1 pocket in the block top, 18.85 from the boss
+    axis: inside the prism, between the old wall and the 1 % growth.
+    Without the guard below, the detour fills it, which the test catches.
+    With the guard, the detour declines.
+  - `added_planes` compares one prism read in two frames, and an added,
+    moved or missing plane, and other levels. Far from the model's origin
+    it tells apart a plane turned 5e-10 off another.
+  - A boss of radius 10 over a block `|x| ≤ 2`: the guard declines because
+    the old wall's front lies inside the prism.
+  - Seed 441 on a flange whose top is the wall's lower level: the detour
+    declines rather than strip the flange beyond the added side.
+  - Seed 441 moved 4e5 from the origin, where the level band is 5e-7
+    wide: a flange reaching 3e-7 past the added side, and a pocket 3e-7
+    deep in the block top within the growth, are each declined. Both fail
+    when the guard reads its regions with the level band.
+  - Seed 441 at the origin, 1e3 and 4e5 out, turned off the coordinate
+    axes, and turned and moved: the guard passes it, read with the side its
+    grown wall adds; 1e6, 6e6, 1e8 and 1e10 out it declines as past the
+    placement envelope. The turned part fails when planar faces are read
+    by their boxes.
+  - The block top with its first vertex lifted 9e-8 is read at its plane
+    (`z = 28.5`), not at the vertex.
+  - A half-disc pad under the part, whose arc's circle reaches past the
+    added side but whose arc does not, passes: the arc is read by its box
+    as well as its disc.
+  - The boss cap moved 5e-6 up its plane, its rim at `z = 43.5` with a
+    stated tolerance of 1e-5: the cap is read over its plane and its rim,
+    and the rim with its slack either side.
+
+### Review
+
+An independent review (`gpt-6.2-sol`, high effort) found one blocking
+defect, fixed with the regression test above.
+
+- **The shrink detour could fill a recess outside the edit.** The strip
+  removes the growth outside the plan's prism but keeps it inside, so the
+  growth could fill a recess or pocket the source has there. The re-plan
+  on the grown body could also pick up a new side plane. The reviewer's
+  exact fixture (`x_max` moved to 39.08 with a 6e-6 recess) is refused by
+  the boolean engine in the detour's fuse. A 0.1 × 0.1 pocket inside the
+  prism builds and is filled, so the hazard was real.
+- **The fix.** Within the strip's reach the detour builds
+  `((S ∪ G) ∩ P') ∪ N`, against the reading's `(S ∩ P) ∪ N`. Here `G` is
+  the growth and `P'` the prism of the grown wall's sides.
+  `detour_keeps_the_reading` takes the detour only when all of these hold:
+  - `P'` keeps every plane of `P` at its levels and only adds planes the old
+    boss lies wholly behind. A side the wall was tangent to is one.
+  - No source face meets the growth inside `P'`.
+  - No source face meets what the added planes cut off within reach.
+
+  Faces on a side plane or a level are allowed. Plain equality of the
+  prisms was too strict: on seeds 441 and 561 the grown wall crosses the
+  side the old wall was tangent to, which adds that plane.
+- **Re-check of the fix** (`gpt-6.2-sol`, high) found two more blocking
+  holes and two non-blocking ones:
+  - Skipping the old wall hid air inside the prism. A boss of radius 10
+    over a block `|x| ≤ 2` has its front (`y = −10`) inside the prism, so
+    growth there fills air.
+  - A face on the wall's lower level was allowed, so it could hide
+    material below the wall, beyond an added side, that the strip takes:
+    a flange under the seed 441 part.
+  - Planes were compared by their offsets from the model's origin, which
+    matched a plane turned 5e-10 off another 1e9 away.
+  - A box straddling its own plane on a rotated part declined a safe
+    detour.
+
+  The guard now reads two kinds of convex region, each shrunk by the level
+  band. The region the growth keeps must hold no source face and no edge
+  of the old wall. A point just outside the old wall in each arc of it the
+  prism keeps must also classify inside the source, so the wall bounds no
+  air there. Each region an added side strips, between the strip's own
+  levels, must hold no source face, and a point in it must classify
+  outside. Planar faces are read by their planes as well as their boxes.
+  Planes are compared in the wall's frame over the strip's reach. Each
+  hole is a regression test: the flange and turned-plane tests run the
+  detour or the comparison; the boss-over-a-narrow-block test reads the
+  guard by itself, because the boolean engine refuses that part's detour
+  fuse.
+- **Second re-check** (`gpt-6.2-sol`, high) found one blocking hole and one
+  non-blocking one:
+  - The level band grows with the part's distance from the origin
+    (`1e-12` of it), so 1e8 out it hid a 5e-5 sliver of a flange beyond
+    the added side and a pocket 5e-5 deep in the growth.
+  - A ruling turned off the coordinate axes swelled into a box that
+    declined a safe detour.
+
+  The guard now reads its regions with the rounding band
+  (`64 ε` of the part's scale plus the linear tolerance), not the level
+  band. Lines are read by their ends, circles about the axis as discs
+  (their side of a plane is exact), and planar faces by their outer
+  wire's edges, not their boxes. A face's level is no longer grown by the
+  band its region is shrunk by, which tied the block top with the growth's
+  top level once the part was turned. The two far-out holes and the turned
+  part are regression tests; the guard is read by itself there, with the
+  added side given.
+- **Third re-check** (`gpt-6.2-sol`, high) found two more blocking holes and
+  one non-blocking one:
+  - The rounding band still grows with the part's distance, so 1e10 out
+    (band 1.4e-4) a 5e-5 sliver or pocket was still hidden. The detour now
+    declines past the placement envelope, where the rounding passes the
+    linear tolerance.
+  - A planar face's level was read from one vertex, which may lie off the
+    face by its tolerance. It is now read from the stored plane, and edges
+    and vertices whose stated tolerance passes the linear one carry the
+    excess as slack.
+  - A circle read only as its whole disc declined an arc that stays behind
+    an added side. A circle piece is now read by its disc and by its
+    certified box, either proving its side.
+- **Fourth re-check** (`gpt-6.2-sol`, high) found two blocking holes in
+  that fix:
+  - The envelope let the band grow to twice the tolerance, so 6e6 out a
+    pocket 1.8e-7 deep, past the tolerance, was hidden. The envelope now
+    stops where the rounding passes a sixteenth of the tolerance (about
+    4.4e5 from the origin), so the band hides only what lies within the
+    tolerance plus a sixteenth of it of a region's boundary.
+  - A circle's levels were the disc's (with slack) intersected with its
+    box's (without), and a planar face's levels were narrowed to its
+    plane, so a cap stored 5e-6 off a rim whose stated tolerance is 1e-5
+    read as level with the rim. The box now carries the slack too, the
+    two are joined where rounding leaves them disjoint, and a planar face
+    is read over both its edges and its plane.
+- **Fifth re-check** (`gpt-6.2-sol`, high) found nothing blocking. Its
+  note that the loose-rim test did not hold the union of a planar face's
+  readings was taken: the test now asserts both slacks. Its note that a
+  steep face reaching across the strip is read over its plane's whole
+  spread, and may decline a detour that would have held, was left: that
+  is a safe refusal.
+
+### Follow-ups
+
+The 26 cases that remain:
+
+- **Blend neighbours (18, #2074, B319).** A seam chamfer or a chamfer run
+  into the wall. The rung declines until blend-aware witnesses exist.
+- **Seed 31's shrinks (3, rungs 0–2).** The boss is tangent to `x_min` and
+  stands near the block's corner. The 1 % growth fuse crosses near that
+  corner, and the engine refuses it. Growth factors of 0.5 % and 1.5 % fail
+  the same way.
+- **Unmeasurable points (3, seed 347, #2075, B363).**
+- **Seed 449 rung 5 (1).** The candidate's volume differs from the reading.
+- **Seed 665 rung 0 (1).** A face the new wall reaches is not a block face.
+
+Outside the generator, the witness planner reads a side plane's normal from
+its face at the angular tolerance (1e-12). A part both turned off the
+coordinate axes and moved 1e6 out has side normals off by more, so the
+planner declines it before the detour runs. That is a safe refusal. The
+detour itself declines any part past the placement envelope (about 4.4e5
+from the origin), also a safe refusal.
+
 ## Face moves off a rounded boss wall
 
 Tier: core: the refusal is the blend-aware planar move's own
