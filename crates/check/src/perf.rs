@@ -68,6 +68,9 @@ std::thread_local! {
     static PLANAR_FACE_INTEGRATIONS: Cell<u64> = const { Cell::new(0) };
     static KNOT_ALIGNED_PREFLIGHTS: Cell<u64> = const { Cell::new(0) };
     static KNOT_ALIGNED_LINES: Cell<u64> = const { Cell::new(0) };
+    static ERROR_CONTROLLED_FACES: Cell<u64> = const { Cell::new(0) };
+    static ERROR_CONTROLLED_FALLBACKS: Cell<u64> = const { Cell::new(0) };
+    static ERROR_CONTROLLED_SPLITS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Count one planar face integration (the exact boundary integral or its
@@ -96,6 +99,22 @@ pub(crate) fn add_knot_aligned_lines(lines: usize) {
     let _ = lines;
 }
 
+/// Count one face read by the error-controlled knot-aligned rule (RFC 0011),
+/// whether it converged or fell back, and the cell bisections it took.
+#[inline]
+pub(crate) fn add_error_controlled_face(fell_back: bool, splits: usize) {
+    #[cfg(feature = "perf-counters")]
+    {
+        increment(&ERROR_CONTROLLED_FACES);
+        if fell_back {
+            increment(&ERROR_CONTROLLED_FALLBACKS);
+        }
+        ERROR_CONTROLLED_SPLITS.with(|value| value.set(value.get().saturating_add(splits as u64)));
+    }
+    #[cfg(not(feature = "perf-counters"))]
+    let _ = (fell_back, splits);
+}
+
 /// Face-integration work since the last [`reset_integration`]. Only
 /// available with `perf-counters`.
 #[cfg(feature = "perf-counters")]
@@ -105,8 +124,15 @@ pub struct IntegrationSnapshot {
     pub planar_faces: u64,
     /// Counting-only passes of the knot-aligned NURBS rule.
     pub knot_aligned_preflights: u64,
-    /// Gauss lines the knot-aligned NURBS rule evaluated.
+    /// Gauss lines the knot-aligned NURBS rule evaluated, the
+    /// error-controlled attempt's and any fallback's together.
     pub knot_aligned_lines: u64,
+    /// Faces the error-controlled knot-aligned rule attempted.
+    pub error_controlled_faces: u64,
+    /// Of those, faces that reached a cap and were read by the fixed rule.
+    pub error_controlled_fallbacks: u64,
+    /// Cell bisections the error-controlled rule took.
+    pub error_controlled_splits: u64,
 }
 
 /// Reset the face-integration counters. Only available with `perf-counters`.
@@ -115,6 +141,9 @@ pub fn reset_integration() {
     PLANAR_FACE_INTEGRATIONS.set(0);
     KNOT_ALIGNED_PREFLIGHTS.set(0);
     KNOT_ALIGNED_LINES.set(0);
+    ERROR_CONTROLLED_FACES.set(0);
+    ERROR_CONTROLLED_FALLBACKS.set(0);
+    ERROR_CONTROLLED_SPLITS.set(0);
 }
 
 /// Every face-integration counter since the last [`reset_integration`]. Only
@@ -126,6 +155,9 @@ pub fn integration_snapshot() -> IntegrationSnapshot {
         planar_faces: PLANAR_FACE_INTEGRATIONS.get(),
         knot_aligned_preflights: KNOT_ALIGNED_PREFLIGHTS.get(),
         knot_aligned_lines: KNOT_ALIGNED_LINES.get(),
+        error_controlled_faces: ERROR_CONTROLLED_FACES.get(),
+        error_controlled_fallbacks: ERROR_CONTROLLED_FALLBACKS.get(),
+        error_controlled_splits: ERROR_CONTROLLED_SPLITS.get(),
     }
 }
 

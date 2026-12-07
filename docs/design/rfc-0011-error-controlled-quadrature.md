@@ -748,3 +748,68 @@ rows marked revision 2. The revision-5 prototype reads the holder with
 the same lines and the same shift from `main`; no holder face has a
 non-finite bound, and revisions 6 and 7 only add checks on values that
 are finite there.
+
+## 11. Implementation (stage 2)
+
+Stage 2 implements §3 with three changes from the design above.
+
+**Every reading of a sampled trim ends on the curved limits.** The design
+curved only the error-controlled rule. The operations suite then failed
+one oracle: a throated worm wheel read 2.9e-6 off its section integral,
+where `main` read 7e-9. Each of its 30 tooth flanks read its throat edge on
+the curved limit, 0.0019 lower in volume than on the chords. The torus tip
+patch across that edge, read by the analytic faces' trimmed rule, kept its
+chords. On `main` both sides read chords, and their chord errors cancel in
+the divergence sum. Curving one side removes the flank's error and leaves
+the torus's. The per-face oracles of §5 cannot see this.
+
+The knot-aligned fixed rule and the analytic faces' trimmed rule
+(`integrate_with_trimming`) now end their spans on the same limits, with
+their breaks, orders and line counts unchanged. Loops without sampler
+provenance still read their chords. The exact boundary readings
+(`cylinder_green`, `cone_green`, planar Green) are unchanged. They read
+the true edge, which the limits approximate better than the chords: the
+holder's NURBS edges mostly bound planes, whose Green reading is exact
+for polynomial NURBS edges, so there curving the NURBS side was already a
+gain.
+
+Closed-form volume oracles in the operations suite, relative error:
+
+| Body | `main` | Error-controlled rule curved alone | Every reading curved |
+|---|---:|---:|---:|
+| Throated worm wheel, 1 and 2 starts (worst) | 1.0e-7 | 2.9e-6 | 1.6e-7 |
+| Hindley wheel | 7.0e-8 | 7.3e-7 | 2.5e-8 |
+| Enveloping worm | 6.7e-7 | 3.7e-7 | 3.7e-7 |
+
+Ten other closed-form bodies (twisted, tapered and conical extrusions;
+spur, helical, herringbone, bevel and worm gears) read the same in all
+three columns. The worm wheel's worse start moves from 1.0e-7 to 1.6e-7;
+its other start moves from 7e-9 to 4.4e-8. Both stay well inside the
+test's 1e-6. `main`'s 7e-9 there owes something to cancellation, as the
+flank's own 7.8e-6 chord error shows.
+
+**The cap fallback reads the fixed rule, not `main`, bit for bit.** It
+keeps `main`'s breaks, order and line count, on the curved limits above.
+
+**Volume-only readings run as full readings.** The face cache serves a
+volume request from a full entry. A volume-only error-controlled reading
+would refine on fewer groups and split differently, so the two would
+differ in their last bits. The volume-only request reads as a full one and
+returns the requested fields, matching full readings bit for bit.
+
+On the holder, the first change moves no NURBS face's reading by more
+than 3.2e-16 and the volume by 5.1e-12. Lines and the shift from `main` are
+those of §5.1.
+
+Holder wall time, native `release` medians, `main` at `4f37486` against
+stage 2 on the same machine:
+
+| Workload | `main` | Stage 2 | Ratio |
+|---|---:|---:|---:|
+| Validation | 269.0 ms | 164.0 ms | 1.64× |
+| Volume | 384.6 ms | 283.6 ms | 1.36× |
+| Mass | 646.6 ms | 350.0 ms | 1.85× |
+| Face move | 290.7 ms | 189.5 ms | 1.53× |
+
+Volume still pays for `solid_volume`'s order-3/5 guard (§4); stage 3
+removes it.

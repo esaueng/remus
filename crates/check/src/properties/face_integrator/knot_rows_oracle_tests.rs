@@ -88,6 +88,8 @@ fn discontinuous_linear_spans_decline_the_generator_certificate() {
 #[test]
 fn ruled_generators_agree_with_independent_tensor_quadrature() {
     use super::nurbs_rows_oracle_tests::{surface, trims};
+    // The fixed rule against its verbatim copy.
+    let _fixed = FixedRuleScope::enter();
     for rational in [false, true] {
         for u_knots in [&[][..], &[0.3, 0.7][..]] {
             let s = surface(2, 1, u_knots, &[0.2, 0.55, 0.8], rational);
@@ -164,6 +166,8 @@ fn ruled_generators_agree_with_independent_tensor_quadrature() {
 #[test]
 fn knot_aligned_rows_match_every_original_sample_bit_for_bit() {
     use super::nurbs_rows_oracle_tests::{contribution_bits, surface, surfaces, trims};
+    // The fixed rule against its verbatim copy.
+    let _fixed = FixedRuleScope::enter();
     let reference = Point3::new(0.13, -0.27, 0.41);
     let mut cases = 0;
     let multi_span = surface(

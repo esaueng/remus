@@ -1,0 +1,1190 @@
+//! The error-controlled knot-aligned rule (RFC 0011) against closed forms,
+//! the polygon it must keep, and the fixed rule it falls back to: #2191's
+//! counterexamples, steep-carrier holes, the design reviews' witnesses, and
+//! the trim limits' own contracts.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::cast_precision_loss,
+    clippy::float_cmp,
+    clippy::too_many_lines,
+    clippy::cast_possible_wrap
+)]
+
+use super::*;
+
+/// One face's reading by [`integrate_knot_aligned`].
+type Reading = Result<Option<FaceContribution>, CheckError>;
+
+fn uv_of(points: &[(f64, f64)]) -> FaceUv {
+    FaceUv {
+        boundary: UvLoop::new(
+            points.iter().map(|&(u, v)| Point2::new(u, v)).collect(),
+            false,
+            false,
+        ),
+        ..FaceUv::default()
+    }
+}
+
+/// A loop whose points carry the sampler's junction flags.
+fn marked(points: &[(f64, f64, bool)]) -> UvLoop {
+    let mut l = UvLoop::new(
+        points.iter().map(|&(u, v, _)| Point2::new(u, v)).collect(),
+        false,
+        false,
+    );
+    l.corners = points.iter().map(|p| p.2).collect();
+    l
+}
+
+fn unit_square() -> FaceUv {
+    uv_of(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])
+}
+
+fn rule(
+    s: &NurbsSurface,
+    order: usize,
+    moments: MomentRequest,
+    reference: Point3,
+) -> IntegrationRule<'_> {
+    IntegrationRule {
+        order,
+        adaptive: None,
+        knots: Some((s.knots_u(), s.knots_v())),
+        reference,
+        moments,
+        ruled_guard: false,
+        flux: None,
+        cone_apex: None,
+        boundary: None,
+    }
+}
+
+fn read(
+    s: &NurbsSurface,
+    uv: &FaceUv,
+    order: usize,
+    moments: MomentRequest,
+    reference: Point3,
+) -> Reading {
+    let trim = UvTrim::boundary_of(uv);
+    let scale = PatchScale {
+        u: knot_axis_patch_scale(s.knots_u(), s.domain_u()),
+        v: knot_axis_patch_scale(s.knots_v(), s.domain_v()),
+    };
+    integrate_knot_aligned::<_, false>(
+        s,
+        s.domain_u(),
+        s.domain_v(),
+        rule(s, order, moments, reference),
+        -1.0,
+        &trim,
+        scale,
+        (s.knots_u(), s.knots_v()),
+    )
+}
+
+fn area(reading: &Reading) -> f64 {
+    reading.as_ref().unwrap().as_ref().unwrap().area
+}
+
+fn bits(reading: &Reading) -> String {
+    match reading {
+        Ok(Some(c)) => format!(
+            "{:?}",
+            [
+                c.area,
+                c.volume,
+                c.volume_moment_x,
+                c.volume_moment_y,
+                c.volume_moment_z,
+                c.volume_second_x,
+                c.volume_second_y,
+                c.volume_second_z,
+                c.volume_product_xy,
+                c.volume_product_xz,
+                c.volume_product_yz,
+                c.centroid_x,
+                c.centroid_y,
+                c.centroid_z,
+            ]
+            .map(f64::to_bits)
+        ),
+        Ok(None) => "none".into(),
+        Err(e) => format!("error: {e}"),
+    }
+}
+
+/// Work counters of one reading, where the build counts them.
+#[derive(Debug, PartialEq, Eq)]
+struct Work {
+    lines: u64,
+    faces: u64,
+    fallbacks: u64,
+    splits: u64,
+}
+
+/// `f`'s reading and its work.
+fn counted(f: impl FnOnce() -> Reading) -> (Reading, Option<Work>) {
+    #[cfg(feature = "perf-counters")]
+    {
+        crate::perf::reset_integration();
+        let reading = f();
+        let s = crate::perf::integration_snapshot();
+        (
+            reading,
+            Some(Work {
+                lines: s.knot_aligned_lines,
+                faces: s.error_controlled_faces,
+                fallbacks: s.error_controlled_fallbacks,
+                splits: s.error_controlled_splits,
+            }),
+        )
+    }
+    #[cfg(not(feature = "perf-counters"))]
+    (f(), None)
+}
+
+/// Read `uv` by both rules; the proposed reading must be the fixed rule's,
+/// bit for bit. Returns both work counts.
+fn assert_reads_as_fixed(
+    label: &str,
+    s: &NurbsSurface,
+    uv: &FaceUv,
+    order: usize,
+    moments: MomentRequest,
+    reference: Point3,
+) -> (Option<Work>, Option<Work>) {
+    let (fixed, fixed_work) =
+        counted(|| with_fixed_rule(|| read(s, uv, order, moments, reference)));
+    let (proposed, work) = counted(|| read(s, uv, order, moments, reference));
+    assert_eq!(bits(&proposed), bits(&fixed), "{label}, order {order}");
+    (fixed_work, work)
+}
+
+/// The steep rational carrier of #2191: degree 1 in `u` with weights
+/// `1 : w`, so `x = w u / (1 + (w − 1) u)`, and unit `v` speed with a `v`
+/// knot at ½.
+fn steep(weight: f64) -> NurbsSurface {
+    NurbsSurface::new(
+        1,
+        1,
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        (0..2)
+            .map(|i| {
+                [(0.0, 0.0), (0.5, 0.0), (0.5, 0.5)]
+                    .iter()
+                    .map(|&(y, z)| Point3::new(f64::from(i), y, z))
+                    .collect()
+            })
+            .collect(),
+        vec![vec![1.0; 3], vec![weight; 3]],
+    )
+    .unwrap()
+}
+
+/// #2191's counterexamples: the fixed rule broke `u` at the trim's vertices
+/// but still integrated across a carrier's steep or folded density with a
+/// fixed order; the error-controlled rule reads both to rounding (RFC 0011
+/// §5.2: 4.4e-16 and 7.6e-12 at worst).
+#[test]
+fn issue_2191_counterexamples_read_to_rounding() {
+    let s = steep(100.0);
+    let uv = uv_of(&[
+        (0.0, 0.0),
+        (1.0, 0.0),
+        (1.0, 0.51),
+        (0.06, 0.51),
+        (0.06, 1.0),
+        (0.015, 1.0),
+        (0.015, 0.51),
+        (0.0, 0.51),
+    ]);
+    let x = |u: f64| 100.0 * u / (1.0 + 99.0 * u);
+    let exact = 0.51 + 0.49 * (x(0.06) - x(0.015));
+    for order in [3, 5, 8] {
+        let proposed = read(
+            &s,
+            &uv,
+            order,
+            MomentRequest::Full,
+            Point3::new(0.13, -0.27, 0.41),
+        );
+        let main = with_main_rule(|| {
+            read(
+                &s,
+                &uv,
+                order,
+                MomentRequest::Full,
+                Point3::new(0.13, -0.27, 0.41),
+            )
+        });
+        let err = (area(&proposed) - exact).abs();
+        assert!(err < 1e-14, "rational, order {order}: {err:e}");
+        assert!(
+            err <= (area(&main) - exact).abs(),
+            "rational, order {order}"
+        );
+    }
+
+    // A folded polynomial carrier whose density is √((u − ½)² + 1e-8).
+    let (y, z) = ([0.0, 0.25, 0.75, 1.0], [0.125, -0.125, 0.125]);
+    let s = NurbsSurface::new(
+        2,
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+        (0..3)
+            .map(|i| {
+                y.iter()
+                    .map(|&y| Point3::new(f64::from(i) / 20000.0, y, z[i as usize]))
+                    .collect()
+            })
+            .collect(),
+        vec![vec![1.0; 4]; 3],
+    )
+    .unwrap();
+    let uv = uv_of(&[
+        (0.0, 0.0),
+        (1.0, 0.0),
+        (1.0, 0.75),
+        (0.5, 0.75),
+        (0.5, 1.0),
+        (0.0, 1.0),
+        (0.0, 0.25),
+        (1.0 / 9.0, 0.25),
+        (1.0 / 9.0, 0.125),
+        (0.0, 0.125),
+    ]);
+    let c = 1e-8_f64;
+    let anti = |u: f64| {
+        let x = u - 0.5;
+        let r = x.hypot(c.sqrt());
+        0.5 * (x * r + c * (x + r).ln())
+    };
+    let integral = |a: f64, b: f64| anti(b) - anti(a);
+    let exact = integral(0.0, 1.0) - integral(0.0, 1.0 / 9.0) / 8.0 - integral(0.5, 1.0) / 4.0;
+    for order in [3, 5, 8] {
+        let proposed = read(
+            &s,
+            &uv,
+            order,
+            MomentRequest::Full,
+            Point3::new(0.13, -0.27, 0.41),
+        );
+        let main = with_main_rule(|| {
+            read(
+                &s,
+                &uv,
+                order,
+                MomentRequest::Full,
+                Point3::new(0.13, -0.27, 0.41),
+            )
+        });
+        let err = (area(&proposed) - exact).abs();
+        assert!(err < 2e-11, "folded, order {order}: {err:e}");
+        assert!(err <= (area(&main) - exact).abs(), "folded, order {order}");
+    }
+}
+
+/// A circular hole sampled at 128 points with one edge junction (its seam)
+/// on the steep carrier: the fixed rule reads it 3.5e-6 to 3.4e-1 off the
+/// true area, the error-controlled rule 1.7e-7 to 3.7e-6, the monotone
+/// limits' interpolation error, at every order (RFC 0011 §5.2).
+#[test]
+fn steep_carrier_holes_read_to_their_limits() {
+    for (weight, cu, r) in [
+        (1.0_f64, 0.5_f64, 0.3_f64),
+        (100.0, 0.12, 0.1),
+        (100.0, 0.2, 0.15),
+        (1000.0, 0.1, 0.08),
+    ] {
+        let s = steep(weight);
+        let hole = marked(
+            &(0..128)
+                .map(|k| {
+                    let t = std::f64::consts::TAU * f64::from(k) / 128.0;
+                    (r.mul_add(t.cos(), cu), r.mul_add(t.sin(), 0.42), k == 0)
+                })
+                .collect::<Vec<_>>(),
+        );
+        let mut uv = unit_square();
+        uv.pockets = vec![hole];
+        smooth_trim::mark_turns(&mut uv);
+        // `1 − ∫∫_disk dx/du`, the disk's `u` substituted as `c + r sin θ`:
+        // a smooth integrand, summed by Simpson's rule.
+        let density = |u: f64| weight / (1.0 + (weight - 1.0) * u).powi(2);
+        let f = |t: f64| 2.0 * r * r * t.cos().powi(2) * density(r.mul_add(t.sin(), cu));
+        let (a, b, n) = (
+            -std::f64::consts::FRAC_PI_2,
+            std::f64::consts::FRAC_PI_2,
+            20_000,
+        );
+        let h = (b - a) / f64::from(n);
+        let simpson = (0..=n)
+            .map(|i| {
+                let w = if i == 0 || i == n {
+                    1.0
+                } else if i % 2 == 1 {
+                    4.0
+                } else {
+                    2.0
+                };
+                w * f(a + h * f64::from(i))
+            })
+            .sum::<f64>()
+            * h
+            / 3.0;
+        let truth = 1.0 - simpson;
+        for order in [3, 5, 8] {
+            let reference = Point3::new(0.13, -0.27, 0.41);
+            let proposed = read(&s, &uv, order, MomentRequest::Full, reference);
+            let main = with_main_rule(|| read(&s, &uv, order, MomentRequest::Full, reference));
+            let err = ((area(&proposed) - truth) / truth).abs();
+            let main_err = ((area(&main) - truth) / truth).abs();
+            let label = format!("w = {weight}, c = {cu}, r = {r}, order {order}");
+            assert!(err < 5e-6, "{label}: {err:e}");
+            assert!(err <= main_err, "{label}: {err:e} against {main_err:e}");
+        }
+    }
+}
+
+/// Faces on both sides of a sampled edge must read it on one limit, or a
+/// solid's volume keeps the chord error of the side still on chords: a
+/// throated worm wheel read 2.9e-6 off when only the error-controlled rule
+/// read the curved limits. The error-controlled rule, the knot-aligned
+/// fixed rule and the analytic faces' trimmed rule all read a sampled hole
+/// on the same limit, which `main`'s chords are well off.
+#[test]
+fn every_rule_reads_a_sampled_trim_on_one_limit() {
+    let s = steep(1.0);
+    let (cu, cv, r) = (0.5, 0.42, 0.3_f64);
+    let hole = marked(
+        &(0..128)
+            .map(|k| {
+                let t = std::f64::consts::TAU * f64::from(k) / 128.0;
+                (r.mul_add(t.cos(), cu), r.mul_add(t.sin(), cv), k == 0)
+            })
+            .collect::<Vec<_>>(),
+    );
+    let mut uv = unit_square();
+    uv.pockets = vec![hole];
+    smooth_trim::mark_turns(&mut uv);
+    let exact = std::f64::consts::PI.mul_add(-r * r, 1.0);
+    let reference = Point3::new(0.13, -0.27, 0.41);
+    for order in [3, 5, 8] {
+        let proposed = area(&read(&s, &uv, order, MomentRequest::Full, reference));
+        let fixed = area(&with_fixed_rule(|| {
+            read(&s, &uv, order, MomentRequest::Full, reference)
+        }));
+        let scale = PatchScale {
+            u: knot_axis_patch_scale(s.knots_u(), s.domain_u()),
+            v: knot_axis_patch_scale(s.knots_v(), s.domain_v()),
+        };
+        let trimmed = integrate_with_trimming::<_, false>(
+            &s,
+            s.domain_u(),
+            s.domain_v(),
+            rule(&s, order, MomentRequest::Full, reference),
+            -1.0,
+            &uv,
+            scale,
+        )
+        .unwrap()
+        .area;
+        let main = area(&with_main_rule(|| {
+            read(&s, &uv, order, MomentRequest::Full, reference)
+        }));
+        // The fixed rules keep their own `u` quadrature error, far below the
+        // chord error that tells the two limits apart.
+        let (err, main_err) = ((proposed - exact).abs(), (main - exact).abs());
+        let chord = (main - proposed).abs();
+        assert!(chord > 1e-5, "order {order}: {chord:e}");
+        for (label, other) in [("fixed", fixed), ("trimmed", trimmed)] {
+            let gap = (other - proposed).abs();
+            assert!(
+                gap < chord * 1e-4,
+                "{label}, order {order}: {gap:e} against {chord:e}"
+            );
+        }
+        // Monotone limits flatten at the circle's `v` extrema: 40 times
+        // closer to the circle than the chords, not more.
+        assert!(
+            err < main_err / 20.0,
+            "order {order}: {err:e} against {main_err:e}"
+        );
+    }
+}
+
+/// A carrier of degree 1 in `u` with a knot at 0.1, `x` through `xs` with
+/// weights `ws`, and `v` along `y` through `vs` with knots `v_knots`.
+fn bent(xs: [f64; 3], ws: [f64; 3], v_knots: Vec<f64>, vs: &[f64]) -> NurbsSurface {
+    NurbsSurface::new(
+        1,
+        1,
+        vec![0.0, 0.0, 0.1, 1.0, 1.0],
+        v_knots,
+        (0..3)
+            .map(|i| vs.iter().map(|&v| Point3::new(xs[i], v, 0.0)).collect())
+            .collect(),
+        (0..3).map(|i| vec![ws[i]; vs.len()]).collect(),
+    )
+    .unwrap()
+}
+
+fn shoelace(points: &[(f64, f64)]) -> f64 {
+    let n = points.len();
+    (0..n)
+        .map(|i| {
+            let (a, b) = (points[i], points[(i + 1) % n]);
+            a.0 * b.1 - b.0 * a.1
+        })
+        .sum::<f64>()
+        .abs()
+        / 2.0
+}
+
+/// Review finding 1 (§3.4): weights 1 : 1e12 hide half the face's `x` range
+/// in `u < 1e-12`. No sampled rule sees it; the rule reads 0.5, as the fixed
+/// rule does, at every order.
+#[test]
+fn hidden_mass_stays_hidden() {
+    let s = bent(
+        [0.0, 0.5, 1.0],
+        [1.0, 1e12, 1e12],
+        vec![0.0, 0.0, 1.0, 1.0],
+        &[0.0, 1.0],
+    );
+    let uv = uv_of(&[
+        (0.0, 0.0),
+        (1.0, 0.0),
+        (1.0, 1.0),
+        (0.1, 1.0),
+        (0.1, 0.5),
+        (0.0, 0.5),
+    ]);
+    for order in [3, 5, 8] {
+        let proposed = read(
+            &s,
+            &uv,
+            order,
+            MomentRequest::Full,
+            Point3::new(0.0, -1.49999, -1.0),
+        );
+        assert!((area(&proposed) - 0.5).abs() < 1e-9, "order {order}");
+    }
+}
+
+/// Review finding 2: a straight-edged peak 1.5e-4 high whose every turn is
+/// below the corner threshold reads exactly.
+#[test]
+fn flat_peak_reads_exactly() {
+    let s = bent(
+        [0.0, 0.1, 1.0],
+        [1.0; 3],
+        vec![0.0, 0.0, 1.0, 1.0],
+        &[0.0, 1.0],
+    );
+    let uv = uv_of(&[
+        (0.0, 0.0),
+        (1.0, 0.0),
+        (1.0, 0.5),
+        (0.058, 0.5),
+        (0.053, 0.5),
+        (0.048, 0.50015),
+        (0.043, 0.5),
+        (0.038, 0.5),
+        (0.0, 0.5),
+    ]);
+    let exact = 0.5 + 0.5 * 0.01 * 0.00015;
+    for order in [3, 5, 8] {
+        let proposed = read(
+            &s,
+            &uv,
+            order,
+            MomentRequest::Full,
+            Point3::new(0.0, -1.49999, -1.0),
+        );
+        assert!((area(&proposed) - exact).abs() < 1e-14, "order {order}");
+    }
+}
+
+/// Review finding 3: sampled curves within their interpolants' deviation of
+/// another segment keep their chords, so the reading is the polygon's: a
+/// curve under a flat top beside a `v` knot at 0.501, and a strip 1e-3
+/// thick over a concave curve (no negative span, no erased hole).
+#[test]
+fn close_segments_keep_the_polygon() {
+    let s = bent(
+        [0.0, 0.1, 1.0],
+        [1.0; 3],
+        vec![0.0, 0.0, 0.501, 1.0, 1.0],
+        &[0.0, 0.501, 1.0],
+    );
+    let flat_top = [
+        (0.2, 0.48, true),
+        (0.4, 0.5, false),
+        (0.6, 0.5, false),
+        (0.8, 0.48, true),
+        (0.8, 0.5005, true),
+        (0.2, 0.5005, true),
+    ];
+    let strip = [
+        (0.2, 0.30, true),
+        (0.4, 0.40, false),
+        (0.6, 0.48, false),
+        (0.8, 0.54, true),
+        (0.8, 0.541, true),
+        (0.6, 0.481, true),
+        (0.4, 0.401, true),
+        (0.2, 0.301, true),
+    ];
+    for (label, hole) in [("flat top", &flat_top[..]), ("strip", &strip[..])] {
+        let mut uv = unit_square();
+        uv.pockets = vec![marked(hole)];
+        smooth_trim::mark_turns(&mut uv);
+        let polygon: Vec<(f64, f64)> = hole.iter().map(|&(u, v, _)| (u, v)).collect();
+        let exact = 1.0 - shoelace(&polygon);
+        for order in [3, 5, 8] {
+            for moments in [MomentRequest::Full, MomentRequest::SignedVolume] {
+                let reading = read(&s, &uv, order, moments, Point3::new(0.0, -1.49999, -1.0));
+                let c = reading.unwrap().unwrap();
+                // The plane z = 0 about a reference one below: volume is
+                // area / 3.
+                let read_area = if moments == MomentRequest::Full {
+                    c.area
+                } else {
+                    3.0 * c.volume.abs()
+                };
+                assert!(
+                    (read_area - exact).abs() < 1e-13,
+                    "{label}, order {order}: {:e}",
+                    read_area - exact
+                );
+            }
+        }
+    }
+}
+
+fn grid(nu: usize, nv: usize, col0_weight: f64) -> NurbsSurface {
+    let knots = |n: usize| {
+        let mut k = vec![0.0, 0.0];
+        k.extend((1..n).map(|i| i as f64 / n as f64));
+        k.extend([1.0, 1.0]);
+        k
+    };
+    NurbsSurface::new(
+        1,
+        1,
+        knots(nu),
+        knots(nv),
+        (0..=nu)
+            .map(|i| {
+                (0..=nv)
+                    .map(|j| Point3::new(i as f64 / nu as f64, j as f64 / nv as f64, 0.0))
+                    .collect()
+            })
+            .collect(),
+        (0..=nu)
+            .map(|i| vec![if i == 0 { col0_weight } else { 1.0 }; nv + 1])
+            .collect(),
+    )
+    .unwrap()
+}
+
+/// Review finding 4: a 520 × 520-span face passes the line budget before
+/// anything is read; both rules refuse it the same way, reading nothing.
+#[test]
+fn over_budget_faces_take_the_fixed_refusal() {
+    let s = grid(520, 520, 1.0);
+    let (fixed, proposed) = assert_reads_as_fixed(
+        "520 x 520",
+        &s,
+        &unit_square(),
+        5,
+        MomentRequest::Full,
+        Point3::new(0.0, 0.0, -1.0),
+    );
+    if let (Some(fixed), Some(proposed)) = (fixed, proposed) {
+        assert_eq!((fixed.lines, proposed.lines), (0, 0));
+    }
+
+    // Re-check 2, finding 2: 2¹⁸ `u` spans at order 3, exactly the budget,
+    // refused on the break count.
+    let n = 1usize << 18;
+    let mut ku = vec![0.0, 0.0];
+    ku.extend((1..n).map(|i| i as f64 / n as f64));
+    ku.extend([1.0, 1.0]);
+    let ctrl = (0..=n)
+        .map(|i| {
+            let x = i as f64 / n as f64;
+            vec![Point3::new(x, 0.0, 0.0), Point3::new(x, 1.0, 0.0)]
+        })
+        .collect();
+    let s = NurbsSurface::new(
+        1,
+        1,
+        ku,
+        vec![0.0, 0.0, 1.0, 1.0],
+        ctrl,
+        vec![vec![1.0; 2]; n + 1],
+    )
+    .unwrap();
+    let (fixed, proposed) = assert_reads_as_fixed(
+        "2^18 spans",
+        &s,
+        &unit_square(),
+        3,
+        MomentRequest::Full,
+        Point3::new(0.0, 0.0, -1.0),
+    );
+    if let (Some(fixed), Some(proposed)) = (fixed, proposed) {
+        assert_eq!((fixed.lines, proposed.lines), (0, 0));
+    }
+}
+
+/// Re-check findings 1 and 3: faces the fixed rule admits under its budget
+/// whose Kronrod rows do not fit in what it leaves are read by the fixed
+/// rule, bit for bit, and the lines spent with the fallback stay within the
+/// budget.
+#[test]
+fn faces_whose_kronrod_rows_do_not_fit_read_as_fixed() {
+    for (label, s, order, main_lines) in [
+        ("450 x 450", grid(450, 450, 1.0), 5, 1_012_500),
+        (
+            "396 x 396, steep first column",
+            grid(396, 396, 2.0),
+            3,
+            470_448,
+        ),
+    ] {
+        let (fixed, proposed) = assert_reads_as_fixed(
+            label,
+            &s,
+            &unit_square(),
+            order,
+            MomentRequest::Full,
+            Point3::new(0.0, 0.0, -1.0),
+        );
+        if let (Some(fixed), Some(proposed)) = (fixed, proposed) {
+            assert_eq!(fixed.lines, main_lines, "{label}");
+            assert_eq!((proposed.faces, proposed.fallbacks), (1, 1), "{label}");
+            let budget = (MAX_KNOT_ALIGNED_CELLS * order) as u64;
+            assert!(proposed.lines <= budget, "{label}: {}", proposed.lines);
+        }
+    }
+}
+
+/// A slit 3.1e-6 wide over a sampled curve with two dips: limits that would
+/// swap between Kronrod nodes.
+fn slit_face() -> FaceUv {
+    let lower = [0.0, 0.54, 0.55, 0.57, 0.59, 0.61, 0.63, 0.65, 0.66, 1.0];
+    let mut points: Vec<(f64, f64, bool)> = lower
+        .iter()
+        .map(|&x| {
+            let dip = if x == 0.57 || x == 0.63 {
+                0.001 / 16.0
+            } else {
+                0.0
+            };
+            (
+                0.25 + x / 16.0,
+                0.4 + 0.1 * x / 16.0 - dip,
+                x == 0.0 || x == 1.0,
+            )
+        })
+        .collect();
+    points.push((0.25 + 1.0 / 16.0, 0.4 + (0.1 + 0.00005) / 16.0, true));
+    points.push((0.25, 0.4 + 0.00005 / 16.0, true));
+    let mut uv = unit_square();
+    uv.pockets = vec![marked(&points)];
+    smooth_trim::mark_turns(&mut uv);
+    uv
+}
+
+/// Re-check findings 2 and 5: on the slit the close segments stay on their
+/// chords and the reading is the polygon's (area `1 − 3.515625e-7`) to the
+/// limits' error; with a `v` knot between the chord's and the cubic's
+/// crossing, a capped attempt reads as the fixed rule, bit for bit: its
+/// breaks are the fixed rule's, crossings found on the chords.
+#[test]
+fn slit_reads_its_polygon_or_falls_back() {
+    let affine = NurbsSurface::new(
+        1,
+        1,
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![0.0, 0.0, 0.2, 1.0, 1.0],
+        (0..2)
+            .map(|i| {
+                [0.0, 0.2, 1.0]
+                    .iter()
+                    .map(|&y| Point3::new(f64::from(i), y, 0.0))
+                    .collect()
+            })
+            .collect(),
+        vec![vec![1.0; 3]; 2],
+    )
+    .unwrap();
+    let uv = slit_face();
+    for order in [3, 5, 8] {
+        let reading = read(
+            &affine,
+            &uv,
+            order,
+            MomentRequest::Full,
+            Point3::new(0.0, 0.0, -1.0),
+        );
+        let err = (area(&reading) - (1.0 - 3.515_625e-7)).abs();
+        assert!(err < 5e-9, "order {order}: {err:e}");
+    }
+    let k = 0.4 + 0.0587 / 16.0;
+    let speed = NurbsSurface::new(
+        1,
+        1,
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![0.0, 0.0, k, 1.0, 1.0],
+        (0..2)
+            .map(|i| {
+                [0.0, 2.0 * k, 2.0 * k + (1.0 - k)]
+                    .iter()
+                    .map(|&y| Point3::new(f64::from(i), y, 0.0))
+                    .collect()
+            })
+            .collect(),
+        vec![vec![1.0; 3]; 2],
+    )
+    .unwrap();
+    for order in [5, 8] {
+        let reference = Point3::new(0.0, 0.0, -1.0);
+        let unforced = area(&read(&speed, &uv, order, MomentRequest::Full, reference));
+        let fixed = area(&with_fixed_rule(|| {
+            read(&speed, &uv, order, MomentRequest::Full, reference)
+        }));
+        assert!((unforced - fixed).abs() < 1e-8, "order {order}");
+        let restore = error_control::FORCE_CAP.replace(true);
+        let (_, work) = assert_reads_as_fixed(
+            "slit beside a knot",
+            &speed,
+            &uv,
+            order,
+            MomentRequest::Full,
+            reference,
+        );
+        error_control::FORCE_CAP.set(restore);
+        if let Some(work) = work {
+            assert_eq!(work.fallbacks, 1, "order {order}");
+        }
+    }
+}
+
+/// Re-check finding 4: a degree-5 graph face refines alike in two frames,
+/// and re-check 2, finding 1: `(u + u², v, 0)` with full moments about the
+/// origin, plain and turned 45° about `y`, converges in both frames without
+/// a cap, though its moment integrands differ between them.
+#[test]
+fn frames_refine_without_a_cap() {
+    // h on each of 16 spans: 3e-8 / 16 · ∫₀ᵗ P₄(2s − 1) ds, in Bernstein form.
+    let p4 = [3.0 / 8.0, 0.0, -30.0 / 8.0, 0.0, 35.0 / 8.0];
+    let mut q = [0.0_f64; 5];
+    for (k, &c) in p4.iter().enumerate() {
+        for (j, qj) in q.iter_mut().enumerate().take(k + 1) {
+            let binom = (1..=j).fold(1.0, |acc, i| acc * (k + 1 - i) as f64 / i as f64);
+            *qj += c * binom * 2f64.powi(j as i32) * (-1f64).powi((k - j) as i32);
+        }
+    }
+    let mut a = [0.0_f64; 6];
+    for j in 0..5 {
+        a[j + 1] = 3e-8 / 16.0 * q[j] / (j + 1) as f64;
+    }
+    let choose =
+        |n: usize, r: usize| (1..=r).fold(1.0, |acc, i| acc * (n + 1 - i) as f64 / i as f64);
+    let bern: Vec<f64> = (0..6)
+        .map(|j| (0..=j).map(|i| choose(j, i) / choose(5, i) * a[i]).sum())
+        .collect();
+    let mut knots = vec![0.0; 6];
+    for k in 1..16 {
+        knots.extend(std::iter::repeat_n(f64::from(k) / 16.0, 5));
+    }
+    knots.extend([1.0; 6]);
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    let graph = |turned: bool| {
+        let ctrl = (0..81)
+            .map(|i| {
+                let (span, j) = if i == 80 { (15, 5) } else { (i / 5, i % 5) };
+                let x = (span as f64 + j as f64 / 5.0) / 16.0;
+                let z = bern[j];
+                [0.0, 1.0]
+                    .iter()
+                    .map(|&y| {
+                        if turned {
+                            Point3::new(r * (x - y), r * (x + y), z)
+                        } else {
+                            Point3::new(x, y, z)
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        NurbsSurface::new(
+            5,
+            1,
+            knots.clone(),
+            vec![0.0, 0.0, 1.0, 1.0],
+            ctrl,
+            vec![vec![1.0; 2]; 81],
+        )
+        .unwrap()
+    };
+    let mut works = Vec::new();
+    for turned in [false, true] {
+        let (reading, work) = counted(|| {
+            read(
+                &graph(turned),
+                &unit_square(),
+                3,
+                MomentRequest::VolumeAreaAndFlux,
+                Point3::new(0.0, 0.0, -1.0),
+            )
+        });
+        assert!(
+            (area(&reading) - 1.0).abs() < 1e-15,
+            "graph, turned {turned}"
+        );
+        works.extend(work);
+    }
+    if let [plain, turned] = &works[..] {
+        assert_eq!(plain.fallbacks + turned.fallbacks, 0);
+        assert_eq!(plain.splits, turned.splits);
+    }
+
+    for turned in [false, true] {
+        let ctrl = [0.0, 0.5, 2.0]
+            .iter()
+            .map(|&x| {
+                [0.0, 0.5, 1.0]
+                    .iter()
+                    .map(|&y| {
+                        if turned {
+                            Point3::new(r * x, y, -r * x)
+                        } else {
+                            Point3::new(x, y, 0.0)
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let s = NurbsSurface::new(
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            ctrl,
+            vec![vec![1.0; 3]; 3],
+        )
+        .unwrap();
+        let (reading, work) = counted(|| {
+            read(
+                &s,
+                &unit_square(),
+                3,
+                MomentRequest::Full,
+                Point3::new(0.0, 0.0, 0.0),
+            )
+        });
+        assert!(
+            (area(&reading) - 2.0).abs() < 1e-13,
+            "u + u², turned {turned}"
+        );
+        if let Some(work) = work {
+            assert_eq!(work.fallbacks, 0, "u + u², turned {turned}");
+        }
+    }
+}
+
+/// Re-checks 3 to 5: nothing that is not finite is accepted. A reference
+/// 1e160 away reads the signed volume through scaled bounds, while its full
+/// moments (`|p|³` overflows) fall back; references 1e308 away, where the
+/// face-wide sums or the assembled reading overflow, fall back too. Every
+/// fallback reads as the fixed rule, bit for bit.
+#[test]
+fn non_finite_values_fall_back_to_the_fixed_rule() {
+    // x = u / (0.05 + 0.95 u), z = u, y = v.
+    let ctrl = [(0.0, 0.0), (0.5 / 0.525, 0.025 / 0.525), (1.0, 1.0)]
+        .iter()
+        .map(|&(x, z)| {
+            [0.0, 0.5, 1.0]
+                .iter()
+                .map(|&y| Point3::new(x, y, z))
+                .collect()
+        })
+        .collect();
+    let s = NurbsSurface::new(
+        2,
+        1,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        ctrl,
+        vec![vec![0.05; 3], vec![0.525; 3], vec![1.0; 3]],
+    )
+    .unwrap();
+    let far = Point3::new(0.0, 0.0, -1e160);
+    let exact = 1e160 / 3.0;
+    let proposed = read(&s, &unit_square(), 3, MomentRequest::SignedVolume, far);
+    let fixed = with_fixed_rule(|| read(&s, &unit_square(), 3, MomentRequest::SignedVolume, far));
+    let volume = |r: &Reading| r.as_ref().unwrap().as_ref().unwrap().volume.abs();
+    let err = ((volume(&proposed) - exact) / exact).abs();
+    assert!(err < 1e-7, "{err:e}");
+    assert!(((volume(&fixed) - exact) / exact).abs() > 1e-3);
+    assert_reads_as_fixed(
+        "|p|³ overflows",
+        &s,
+        &unit_square(),
+        3,
+        MomentRequest::Full,
+        far,
+    );
+
+    // x = t / (0.1 + 0.9 t), y = 2 v, z = 3 t, t = u / 256: every cell's
+    // magnitude finite, their sum not.
+    let ctrl = [(0.0, 0.0), (0.5 / 0.55, 0.15 / 0.55), (1.0, 3.0)]
+        .iter()
+        .map(|&(x, z)| {
+            [0.0, 1.0, 2.0]
+                .iter()
+                .map(|&y| Point3::new(x, y, z))
+                .collect()
+        })
+        .collect();
+    let s = NurbsSurface::new(
+        2,
+        1,
+        vec![0.0, 0.0, 0.0, 256.0, 256.0, 256.0],
+        vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        ctrl,
+        vec![vec![0.1; 3], vec![0.55; 3], vec![1.0; 3]],
+    )
+    .unwrap();
+    let uv = uv_of(&[(0.0, 0.0), (256.0, 0.0), (256.0, 1.0), (0.0, 1.0)]);
+    let (_, work) = assert_reads_as_fixed(
+        "face sums overflow",
+        &s,
+        &uv,
+        3,
+        MomentRequest::SignedVolume,
+        Point3::new(0.0, 0.0, -1e308),
+    );
+    if let Some(work) = work {
+        assert_eq!(work.fallbacks, 1);
+    }
+
+    // x = t / (0.004 + 0.996 t), y = 5.4 v, z = 0.001 t, t = u / 65536:
+    // every cell and the sums finite, the assembled volume not.
+    let ctrl = [(0.0, 0.0), (0.5 / 0.502, 0.000_002 / 0.502), (1.0, 0.001)]
+        .iter()
+        .map(|&(x, z)| {
+            [0.0, 2.7, 5.4]
+                .iter()
+                .map(|&y| Point3::new(x, y, z))
+                .collect()
+        })
+        .collect();
+    let d = 65536.0;
+    let s = NurbsSurface::new(
+        2,
+        1,
+        vec![0.0, 0.0, 0.0, d, d, d],
+        vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        ctrl,
+        vec![vec![0.004; 3], vec![0.502; 3], vec![1.0; 3]],
+    )
+    .unwrap();
+    let uv = uv_of(&[(0.0, 0.0), (d, 0.0), (d, 1.0), (0.0, 1.0)]);
+    let (_, work) = assert_reads_as_fixed(
+        "assembled reading overflows",
+        &s,
+        &uv,
+        3,
+        MomentRequest::SignedVolume,
+        Point3::new(0.0, 0.0, -1e308),
+    );
+    if let Some(work) = work {
+        assert_eq!(work.fallbacks, 1);
+    }
+}
+
+/// A full reading and a volume-only one refine alike, so the full reading
+/// answers the volume request bit for bit (the face cache serves one from
+/// the other).
+#[test]
+fn volume_only_readings_match_full_ones() {
+    let s = steep(100.0);
+    let mut uv = unit_square();
+    uv.pockets = vec![marked(
+        &(0..64)
+            .map(|k| {
+                let t = std::f64::consts::TAU * f64::from(k) / 64.0;
+                (
+                    0.1f64.mul_add(t.cos(), 0.2),
+                    0.1f64.mul_add(t.sin(), 0.42),
+                    k == 0,
+                )
+            })
+            .collect::<Vec<_>>(),
+    )];
+    smooth_trim::mark_turns(&mut uv);
+    for order in [3, 5, 8] {
+        let reference = Point3::new(0.13, -0.27, 0.41);
+        let full = read(&s, &uv, order, MomentRequest::Full, reference)
+            .unwrap()
+            .unwrap();
+        let light = read(&s, &uv, order, MomentRequest::VolumeAreaAndFlux, reference)
+            .unwrap()
+            .unwrap();
+        assert_eq!(full.area.to_bits(), light.area.to_bits(), "order {order}");
+        assert_eq!(
+            full.volume.to_bits(),
+            light.volume.to_bits(),
+            "order {order}"
+        );
+        assert_eq!(light.volume_moment_x, 0.0, "order {order}");
+    }
+}
+
+/// Zigzag outlines and holes, unmarked: no sampler provenance.
+fn unmarked_trims() -> Vec<FaceUv> {
+    let zigzag = |n: u32, lo: f64| {
+        (0..n)
+            .map(|i| {
+                (
+                    lo + 0.6 * f64::from(i % 2),
+                    0.1 + 0.8 * f64::from(i) / f64::from(n),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut faces = Vec::new();
+    let mut face = uv_of(&zigzag(17, 0.2));
+    faces.push(face.clone());
+    face.boundary = UvLoop::new(
+        [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+            .iter()
+            .map(|&(u, v)| Point2::new(u, v))
+            .collect(),
+        false,
+        false,
+    );
+    face.pockets = vec![UvLoop::new(
+        (0..40)
+            .map(|k| {
+                let t = std::f64::consts::TAU * f64::from(k) / 40.0;
+                Point2::new(0.2f64.mul_add(t.cos(), 0.45), 0.25f64.mul_add(t.sin(), 0.5))
+            })
+            .collect(),
+        false,
+        false,
+    )];
+    faces.push(face);
+    faces
+}
+
+/// An unmarked trim (no sampler provenance) reads exactly as the fixed
+/// rule reads it: the same spans, bit for bit, at every abscissa, and the
+/// same `u` breaks.
+#[test]
+fn unmarked_trims_read_as_the_fixed_rule() {
+    let v_knots = [0.3, 0.5, 0.71];
+    let u_knots = [0.25, 0.6];
+    for (n, uv) in unmarked_trims().iter().enumerate() {
+        let trim = UvTrim::boundary_of(uv);
+        let (mut cuts, mut pairs) = (Vec::new(), Vec::new());
+        let (mut fixed, mut curved) = (Vec::new(), Vec::new());
+        for i in 0..=2000 {
+            let u = f64::from(i) / 2000.0;
+            trim.v_spans_into(u, (0.0, 1.0), &mut cuts, &mut fixed);
+            trim.v_spans_curved_into(u, (0.0, 1.0), &mut pairs, &mut curved);
+            let b = |s: &[(f64, f64)]| {
+                s.iter()
+                    .map(|p| (p.0.to_bits(), p.1.to_bits()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(b(&fixed), b(&curved), "trim {n}, u = {u}");
+        }
+        let mut expected = trim.u_breaks((0.0, 1.0));
+        expected.extend(u_knots);
+        expected.extend(
+            trim.knot_crossing_breaks((0.0, 1.0), &v_knots, usize::MAX)
+                .unwrap(),
+        );
+        expected.compact_sort_by(f64::total_cmp);
+        expected.dedup();
+        let breaks = trim
+            .smooth_u_breaks((0.0, 1.0), &u_knots, &v_knots, usize::MAX)
+            .unwrap();
+        assert_eq!(breaks, expected, "trim {n}");
+    }
+}
+
+/// A sampled circle marked at its seam keeps its interior segments curved,
+/// each within its deviation bound of its chord and monotone between its
+/// end values, and its breaks drop to the seam, its `u` extrema and the
+/// knot crossings.
+#[test]
+fn monotone_limits_stay_within_their_bounds() {
+    let n = 96;
+    let hole = marked(
+        &(0..n)
+            .map(|k| {
+                let t = std::f64::consts::TAU * f64::from(k) / f64::from(n);
+                (
+                    0.3f64.mul_add(t.cos(), 0.5),
+                    0.2f64.mul_add(t.sin(), 0.5),
+                    k == 0,
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    let mut uv = unit_square();
+    uv.pockets = vec![hole];
+    smooth_trim::mark_turns(&mut uv);
+    let trim = UvTrim::boundary_of(&uv);
+    let curves = &trim.curves().pockets[0];
+    let l = &uv.pockets[0];
+    let mut curved = 0;
+    for i in 0..l.points.len() {
+        let (a, b) = l.crossing_segment(i, false);
+        if curves.is_chord(i) {
+            continue;
+        }
+        curved += 1;
+        let h = b.x() - a.x();
+        let secant = (b.y() - a.y()) / h;
+        let mut departure = 0.0_f64;
+        for t in [0.0, 1.0] {
+            // The cubic's end slopes from finite differences of the limit.
+            let e = 1e-6;
+            let (t0, t1) = if t == 0.0 { (0.0, e) } else { (1.0 - e, 1.0) };
+            let slope =
+                (curves.limit(i, a, b, t1).unwrap() - curves.limit(i, a, b, t0).unwrap()) / (h * e);
+            departure = departure.max((slope - secant).abs());
+        }
+        let bound = h.abs() * departure / 4.0 * (1.0 + 1e-4) + 1e-15;
+        let (lo, hi) = (a.y().min(b.y()), a.y().max(b.y()));
+        for k in 0..=64 {
+            let t = f64::from(k) / 64.0;
+            let v = curves.limit(i, a, b, t).unwrap();
+            let chord = (b.y() - a.y()).mul_add(t, a.y());
+            assert!((v - chord).abs() <= bound, "segment {i} at {t}");
+            assert!(v >= lo - 1e-15 && v <= hi + 1e-15, "segment {i} at {t}");
+        }
+    }
+    assert!(curved > n as usize - 8, "{curved} curved segments");
+    let breaks = trim
+        .smooth_u_breaks((0.0, 1.0), &[], &[], usize::MAX)
+        .unwrap();
+    // The ends, the seam (u = 0.8, also the u maximum), the u minimum, and
+    // the vertices of the few segments next to them.
+    assert!(breaks.len() < 12, "{breaks:?}");
+}
