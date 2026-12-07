@@ -2002,7 +2002,12 @@ mod tests {
         let levels =
             super::super::wall_witness::detour_face_levels(&topo, body, wall, &cylinder, cap)
                 .unwrap();
-        assert!(levels[0] <= 43.5 && levels[1] >= 43.500_005, "{levels:?}");
+        // Held over both the rim, with its slack below, and the plane, with
+        // its slack above.
+        assert!(
+            levels[0] <= 43.5 - 9e-6 && levels[1] >= 43.500_005 + 9e-6,
+            "{levels:?}"
+        );
         // The rim itself is read with its slack, below and above its circle.
         for edge in rims {
             let levels =

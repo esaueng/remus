@@ -4218,6 +4218,12 @@ defect, fixed with the regression test above.
     read as level with the rim. The box now carries the slack too, the
     two are joined where rounding leaves them disjoint, and a planar face
     is read over both its edges and its plane.
+- **Fifth re-check** (`gpt-6.2-sol`, high) found nothing blocking. Its
+  note that the loose-rim test did not hold the union of a planar face's
+  readings was taken: the test now asserts both slacks. Its note that a
+  steep face reaching across the strip is read over its plane's whole
+  spread, and may decline a detour that would have held, was left: that
+  is a safe refusal.
 
 ### Follow-ups
 
