@@ -11,7 +11,7 @@ needs an error-controlled rule, not a partition change.
 
 Baseline: `main` at `7d6f7cf`. Measurements come from a prototype kept out of
 the tree (§7). Timings are native `profiling` medians on the deep dive's
-machine. Revision 2 answered a design review, revisions 3 and 4 its
+machine. Revision 2 answered a design review, revisions 3 to 5 its
 re-checks (§10).
 
 ## 1. Problem
@@ -204,7 +204,14 @@ by the (2m+1)-point Kronrod rule that extends it.
   `|p|² |n| / 2` for the first moment and `√(11/6) |p|³ |n|` for the
   second-moment terms. These bound the norm of the integrand in every
   frame; they are the magnitudes of the terms before they cancel. A row
-  bounds them with one square root: `(max |p|²)^(k/2) · Σ w |n|`.
+  bounds them as `c_k · (max |p|)^k · Σ w |n|`, with `|p|` and `|n|` taken
+  as scaled norms (divided by the largest component before squaring), so
+  no intermediate overflows where the bound itself is finite.
+- **Non-finite values.** A magnitude, reading or estimate that is not
+  finite cannot show convergence: an infinite floor would zero every
+  estimate and accept the first reading. Such a cell caps the attempt and
+  the face is read by `main`'s rule (re-check 3: a reference 1e160 away
+  squared `|p|` to infinity in revision 4).
 - **Estimate.** For each group of a cell,
   `e = max(0, ‖G − K‖ − 64 ε M)`, where `M` is the cell's Kronrod integral
   of the group's magnitude bound. A difference at the rounding level of
@@ -226,14 +233,15 @@ by the (2m+1)-point Kronrod rule that extends it.
 divergence-theorem fluxes such as `x² nₓ / 2` and `x³ nₓ / 3`. Face by
 face they are not a vector or a tensor; only their sums over a closed
 shell are. A single face's moment integrand therefore differs between
-frames, and so can its refinement. The re-check's witness is the patch
+frames, and so can its refinement. The second re-check's witness is the patch
 `(u + u², v, 0)`: unrotated, its moment integrands are zero and it needs
 no split; turned 45° about `y` they are polynomials of degree 5 and 7,
-and it takes 28 splits. Both readings meet the same `τ S`. Making the
-decision itself frame-invariant would need covariant integrands
-(`p (p · n) / 4` and `p pᵀ (p · n) / 5`) everywhere a face contribution is
-produced, including the analytic Green readings and the face cache's
-re-referencing. That is outside this design (§9).
+and it takes 28 splits. Both readings meet the same `τ S`, which is the
+contract. A frame-invariant decision would need either a conservative
+auxiliary estimator that bounds the discrepancy over all rotations, or
+covariant integrands (`p (p · n) / 4` and `p pᵀ (p · n) / 5`) everywhere a
+face contribution is produced, including the analytic Green readings and
+the face cache's re-referencing. Both are outside this design (§9).
 
 The sum, not each cell, is held to the budget. Accepted estimates therefore
 total at most `τ · S` per moment; an inherited per-cell allowance had no
@@ -245,10 +253,12 @@ fails both ways (§5.4).
 **Work.** The rule refuses exactly the faces `main` refuses, and a
 fallback always fits.
 
-- First, `main`'s whole refusal sequence runs unchanged, on `main`'s own
-  breaks: the cap on the number of breaks and on knot crossings, each with
-  its `knot_axis::retry`, and then `main`'s line count `L_main`, counted
-  without evaluation as `main`'s preflight counts. Above the line budget
+- First, `main`'s whole refusal sequence runs unchanged, in `main`'s
+  order, on `main`'s own breaks: knot crossings are bounded by the break
+  capacity left, the combined break count is checked before sorting and
+  deduplication, and then `main`'s line count `L_main` is taken, counted
+  without evaluation as `main`'s preflight counts. Each refusal takes the
+  same `knot_axis::retry`. Above the line budget
   `B` (`MAX_KNOT_ALIGNED_CELLS` × order), the face takes `main`'s refusal
   and retry, at no evaluation cost. Where `main`'s static bound already
   proves `L_main ≤ B`, the bound stands in for the count, as it does on
@@ -479,7 +489,16 @@ The second re-check's witnesses:
 | `(u + u², v, 0)`, full moments about the origin, plain and turned 45° about `y` (finding 1) | 384 lines in both frames | plain: 640 lines, no split; turned: 5 120 lines, 28 splits, no cap. With the integrand's own absolute value as floor, the turned plane capped after 1 144 splits |
 | 2¹⁸ `u` spans at order 3, lines exactly the budget (finding 2) | refused on its break count, 0 lines | refused on its break count, 0 lines |
 
-All twelve are prototype tests and become regression tests in stage 2.
+The third re-check's witness, `x = u / (0.05 + 0.95 u)`, `z = u`, order 3,
+reference 1e160 below (closed-form signed volume `1e160 / 3`):
+
+| Reading | `main` | Proposed |
+|---|---|---|
+| Signed volume | 3.3184e159 (4.5e-3 off), 384 lines | 3.3333e159, 103 splits, 17 120 lines |
+| Full moments (`|p|³` overflows) | 384 lines | caps on the non-finite bound and reads as `main`, 464 lines |
+| Revision 4's `(max |p|²)^(k/2)` | | infinite floor, first reading accepted 1.1e-4 high |
+
+All thirteen are prototype tests and become regression tests in stage 2.
 
 ### 5.4 What did not work
 
@@ -499,6 +518,7 @@ All twelve are prototype tests and become regression tests in stage 2.
 | Kronrod lines counted against the whole budget (revision 2) | faces `main` admits refused; refinement past the budget | The attempt must fit in what `main` leaves (re-check findings 1, 3) |
 | Zero-deviation segments read as chord-only | 1.68 M holder validation lines, 18 375 corners | Straight runs became breaks at every vertex; they are curved readings already |
 | Group norms of the fields as scale and floor (revision 3) | a plane through the reference capped | The volume integrand cancels to rounding noise, and a floor scaled by it vanishes (re-check 2, finding 1) |
+| Row bound from `max |p|²` (revision 4) | a far reference accepted its first reading | `|p|²` overflows where `|p|` does not; the infinite floor zeroes every estimate (re-check 3) |
 
 ## 6. Risks
 
@@ -575,11 +595,11 @@ None of it is production code.
 2. Report the Kronrod value (proposed) or the Gauss value? The Gauss value
    keeps the m-point rule's numbers but pays for the more accurate value
    without using it.
-3. Covariant moment integrands, `p (p · n) / 4` and `p pᵀ (p · n) / 5`,
-   would make each face's moments a vector and a tensor, and so make the
-   refinement decision frame-invariant (§3.3). They change every producer
-   of face contributions and the face cache's re-referencing, so they are
-   a separate proposal.
+3. A frame-invariant refinement decision (§3.3): a conservative estimator
+   of the discrepancy over all rotations, or covariant moment integrands
+   `p (p · n) / 4` and `p pᵀ (p · n) / 5`. The second changes every
+   producer of face contributions and the face cache's re-referencing, so
+   either is a separate proposal.
 
 Settled by revision 2: τ = 1e-8, since the holder reads identically at
 1e-9; and a capped face falls back to `main`'s rule rather than being
@@ -644,5 +664,20 @@ and the fallback's breaks, and raised two blocking findings:
    The rule runs `main`'s whole refusal sequence first (§3.3). The
    prototype already did; the text omitted it.
 
+Revision 4 was re-checked by `gpt-6.2-sol` at high effort, scoped to
+those fixes. It confirmed the six magnitude constants (the second-moment
+factor `√(11/6)` included), the row maximum, and the refusal fix, and
+judged the remaining frame dependence not blocking for the stated
+contract. It raised one blocking finding:
+
+1. **The row bound could overflow into an infinite floor and accept an
+   inaccurate first reading.** Accepted. Bounds now use scaled norms and
+   `(max |p|)^k`, and any non-finite magnitude, reading or estimate caps
+   the attempt (§3.3, §5.3). It also corrected the description of `main`'s
+   refusal order and noted that a conservative estimator over all
+   rotations is a second route to frame invariance; both are reflected in
+   the text.
+
 The §5 tables were re-measured on the revision-4 prototype, except the
-rows marked revision 2.
+rows marked revision 2. The revision-5 change affects only non-finite
+bounds, which no holder or oracle face reaches.
