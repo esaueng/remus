@@ -26,11 +26,11 @@
 //! (closed, edge-manifold, every triangle wound outward, enclosing
 //! `solid_volume` to within its chord slab). Two controls bracket the pole:
 //! a pocket clear of it, and a pocket holding it (a true collar, which the
-//! band mesher still takes; an ignored ready repro for B367, whose collar
+//! band mesher still takes; an ignored ready repro for B370, whose collar
 //! mesh closes but cuts under the sphere). A sphere band whose tilted upper
 //! rim passes within the deflection of the axis must stay a collar (review
-//! of #2228), with ready repros for its mesh's slab (B367) and its
-//! `solid_volume` (B368).
+//! of #2228), with ready repros for its mesh's slab (B370) and its
+//! `solid_volume` (B371).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::f64::consts::PI;
@@ -417,7 +417,7 @@ fn pocket_clear_of_the_pole_meshes_closed() {
 /// them so far apart that the chords across the equator cut deep under the
 /// sphere. Unchanged by B366.
 #[test]
-#[ignore = "B367: polar-pocket collar columns under-sample longitude; ready repro"]
+#[ignore = "B370: polar-pocket collar columns under-sample longitude; ready repro"]
 fn pocket_holding_the_pole_meshes_within_its_chord_slab() {
     run(POLE_INSIDE, &[0.1, 1e-2]);
 }
@@ -430,7 +430,7 @@ const TILT: f64 = 0.08;
 /// band whose upper rim (radius 1; at [`TILT`] its centre 0.473 off the axis)
 /// winds the axis but passes within 0.527 of it. Built as the ball meet a slab above
 /// `z = 3`, less the cap: cutting the part below `z = 3` away from the ball
-/// with a box refuses as exact-only unattainable (B369).
+/// with a box refuses as exact-only unattainable (B372).
 fn build_tilted_band(tilt: f64, s: f64, place: &Mat4) -> (Topology, SolidId) {
     let mut topo = Topology::new();
     let sphere = make_sphere(&mut topo, R * s, 8).unwrap();
@@ -523,8 +523,8 @@ fn check_tilted_band_brep(
 /// axis by the deflection and declined this band at 0.6; the meshers after
 /// the collar dropped its tilted trim, leaving 18 boundary edges. The mesh
 /// is inscribed in the band, so it encloses no more than the closed form;
-/// how far it falls short is B367's (its collar columns under-sample
-/// longitude), and `solid_volume` is not read here (B368).
+/// how far it falls short is B370's (its collar columns under-sample
+/// longitude), and `solid_volume` is not read here (B371).
 #[test]
 fn tilted_collar_rim_near_the_axis_meshes_closed() {
     let expected_unit = tilted_band_volume();
@@ -561,7 +561,7 @@ const NEAR_AXIS_TILT: f64 = 0.167_398_079_219_668_5;
 /// read from the sample's position, the clearance is about 1e-9, and the
 /// band meshes as before B366 at every placement. That mesh is closed and
 /// inscribed but encloses about half the band; coarser deflections leave it
-/// open (B371, the same before B366).
+/// open (B374, the same before B366).
 #[test]
 fn tilted_collar_rim_near_the_axis_meshes_closed_far_out() {
     let tilt = NEAR_AXIS_TILT;
@@ -594,7 +594,7 @@ fn tilted_collar_rim_near_the_axis_meshes_closed_far_out() {
 /// tilted rim's samples, a rim near the axis spreads them, and the chords
 /// across the `z = 3` rim cut under the sphere. The same mesh as before B366.
 #[test]
-#[ignore = "B367: collar columns under-sample longitude near the axis; ready repro"]
+#[ignore = "B370: collar columns under-sample longitude near the axis; ready repro"]
 fn tilted_collar_meshes_within_its_chord_slab() {
     let (topo, body) = build_tilted_band(TILT, 1.0, &Mat4::identity());
     let expected = tilted_band_volume();
@@ -615,7 +615,7 @@ fn tilted_collar_meshes_within_its_chord_slab() {
 /// display mesh at deflection 1e-3 encloses (140.96), so the measure, not
 /// the closed form, is short. Unchanged by B366.
 #[test]
-#[ignore = "B368: solid_volume short on a sphere band trimmed near its pole; ready repro"]
+#[ignore = "B371: solid_volume short on a sphere band trimmed near its pole; ready repro"]
 fn tilted_collar_solid_volume_reads_the_closed_form() {
     let (topo, body) = build_tilted_band(TILT, 1.0, &Mat4::identity());
     let expected = tilted_band_volume();
@@ -633,7 +633,7 @@ fn tilted_collar_solid_volume_reads_the_closed_form() {
 /// 1e-4 closes but encloses 71.46 and 72.77 against the closed form's
 /// 141.24, wherever it is placed; the same before B366.
 #[test]
-#[ignore = "B371: sphere band with a rim near the axis meshes open or half empty; ready repro"]
+#[ignore = "B374: sphere band with a rim near the axis meshes open or half empty; ready repro"]
 fn near_axis_collar_meshes_within_its_chord_slab() {
     let (topo, body) = build_tilted_band(NEAR_AXIS_TILT, 1.0, &Mat4::identity());
     for deflection in [1e-2, 3e-3, 1e-3, 3e-4, 1e-4] {

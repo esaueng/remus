@@ -75,7 +75,7 @@ fn output_names_still_obey_the_expanded_byte_budget() {
             id: 99,
             parent: 10,
             child: 11,
-            relation: None,
+            placement: None,
         }],
     );
     graph.used_as_child.insert(11);
@@ -83,7 +83,7 @@ fn output_names_still_obey_the_expanded_byte_budget() {
         max_input_bytes: 4096,
         ..ImportLimits::default()
     };
-    match graph.expand(&BTreeMap::new(), &HashMap::new(), limits) {
+    match graph.expand(&BTreeMap::new(), &no_placements(), limits) {
         Err(IoError::LimitExceeded { resource, .. }) => {
             assert_eq!(resource, "expanded STEP name bytes");
         }
@@ -92,7 +92,7 @@ fn output_names_still_obey_the_expanded_byte_budget() {
     let expanded = graph
         .expand(
             &BTreeMap::new(),
-            &HashMap::new(),
+            &no_placements(),
             ImportLimits {
                 max_input_bytes: 8192,
                 ..limits
@@ -104,4 +104,11 @@ fn output_names_still_obey_the_expanded_byte_budget() {
     assert_eq!(expanded.nodes[1].name, expanded.nodes[0].name);
     assert_eq!(expanded.nodes[0].parent, None);
     assert_eq!(expanded.nodes[1].parent, Some(0));
+}
+
+fn no_placements() -> Placements {
+    Placements {
+        occurrences: HashMap::new(),
+        geometry: BTreeMap::new(),
+    }
 }

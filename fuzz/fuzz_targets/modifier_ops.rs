@@ -531,6 +531,41 @@ mod tests {
         assert_eq!(run_case(&case), Outcome::Judged);
     }
 
+    /// B365, found 2026-12-06 by a local run at the CI budget: closed shells
+    /// whose cavity skin crosses itself where a wall is thinner than twice the
+    /// thickness (an r6 cylinder with a blind pocket 0.228 from its side at
+    /// 0.25; a 1-wide box arm fused with a turned box at 0.6). `shell` returned
+    /// both, and both meshed open; it now refuses them, typed. The kernel side
+    /// (refusals with the source unchanged, closed-form hollows short of the
+    /// crossing) is pinned in
+    /// `crates/operations/tests/regress_b365_shell_hollow_validation.rs`.
+    /// `Modified` proves the modifier ran and returned nothing to judge.
+    #[test]
+    fn shells_whose_cavity_skin_crosses_are_refused() {
+        let seeds: [(&str, &[u8]); 2] = [
+            (
+                "shell-cylinder-with-blind-pocket-beside-the-wall-cavity-skin-crossing",
+                include_bytes!(
+                    "../corpus/modifier_ops/shell-cylinder-with-blind-pocket-beside-the-wall-cavity-skin-crossing"
+                ),
+            ),
+            (
+                "shell-box-fused-with-turned-box-thin-arm-cavity-skin-crossing",
+                include_bytes!(
+                    "../corpus/modifier_ops/shell-box-fused-with-turned-box-thin-arm-cavity-skin-crossing"
+                ),
+            ),
+        ];
+        for (name, data) in seeds {
+            let case = decode(data);
+            assert!(
+                matches!(case.modifier, Modifier::Shell { open_count, .. } if open_count % 2 == 0),
+                "{name}: a closed shell"
+            );
+            assert_eq!(run_case(&case), Outcome::Modified, "{name}");
+        }
+    }
+
     /// `boolean_tree`'s `fuse(a, a)` idempotence check compares the per-patch
     /// count. A self-fuse that unifies the seed's annulus and flush end face
     /// into one disk, modelled here by `unify_faces` on a copy, is the same

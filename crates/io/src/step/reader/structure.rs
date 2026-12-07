@@ -26,10 +26,21 @@
 //! item order proven by representation membership exactly as the flat reader
 //! proves it. Geometry-free intermediate assemblies are ordinary nodes.
 //!
+//! `MAPPED_ITEM`s are read by where they are listed. One in a presentation
+//! (the `DRAUGHTING_MODEL` every Shapr3D export carries per product) or in no
+//! representation at all places nothing. One in a product's shape
+//! representation places its mapped representation by the target frame after
+//! the inverse of the origin frame: another product's shape is a component
+//! occurrence, paired in entity order with the parent's occurrences of that
+//! component that carry no transformation (the mapped-item assembly method);
+//! a representation no product owns is body geometry of the listing product,
+//! nested maps composed.
+//!
 //! Refusals are typed and atomic: a cyclic or unreachable occurrence graph, an
-//! occurrence that places geometry without a placement, mapped-item
-//! assemblies, mixed units and exhausted budgets leave the caller's topology
-//! untouched. Presentation is never a reason to refuse: a style chain this
+//! occurrence that places geometry without a placement, mapped items that do
+//! not pair one to one with untransformed occurrences, a product mapped from
+//! inside body geometry, mixed units and exhausted budgets leave the caller's
+//! topology untouched. Presentation is never a reason to refuse: a style chain this
 //! reader does not apply (a curve style, an occurrence-specific override, a
 //! malformed or out-of-range colour) is counted in [`StepPresentationSummary`]
 //! and the geometry imports unchanged.
@@ -148,7 +159,7 @@ pub fn read_step_structure_with_limits(
     run_append_only(topo, |topo| {
         let mut builder = StepBuilder::new(topo, &entities, units, limits)?;
         builder.face_origins = Some(HashMap::new());
-        let transforms = graph.placements(&builder)?;
+        let placements = graph.placements(&builder, limits)?;
         let definitions = builder.build_all_solids()?;
         let face_origins = builder.face_origins.take().unwrap_or_default();
         let diagnostics = std::mem::take(&mut builder.diagnostics);
@@ -158,7 +169,7 @@ pub fn read_step_structure_with_limits(
         }
         let definitions: BTreeMap<u64, SolidId> = definitions.into_iter().collect();
         let presentation = apply_presentation(topo, &entities, &definitions, &face_origins);
-        let expansion = graph.expand(&definitions, &transforms, limits)?;
+        let expansion = graph.expand(&definitions, &placements, limits)?;
         let mut used = BTreeSet::new();
         // Every copy allocates a whole solid: charge its faces, edges and
         // vertices against the model budget before allocating, so repeated
@@ -260,13 +271,33 @@ fn text(slots: &[AttrSlot<'_>], index: usize) -> Option<String> {
 
 // ── Product graph ───────────────────────────────────────────────────
 
+/// How an occurrence is placed in its parent's coordinates.
+#[derive(Clone, Copy)]
+enum Placement {
+    /// The relationship its `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION` names.
+    Relation(u64),
+    /// A `MAPPED_ITEM` of the parent's shape that maps the child's shape.
+    Mapped(u64),
+}
+
 /// One `NEXT_ASSEMBLY_USAGE_OCCURRENCE`.
 struct Occurrence {
     id: u64,
     parent: u64,
     child: u64,
-    /// The transformed relationship that places it, if any.
-    relation: Option<u64>,
+    /// What places it, if anything does.
+    placement: Option<Placement>,
+}
+
+/// `MAPPED_ITEM(name, REPRESENTATION_MAP(origin, mapped), target)`: the
+/// representation `mapped`, whose frame is `origin`, placed at `target` in the
+/// representation that lists the item.
+#[derive(Clone, Copy)]
+struct MappedItem {
+    id: u64,
+    origin: u64,
+    target: u64,
+    mapped: u64,
 }
 
 /// A product definition's shape: its representations and their solids.
@@ -274,6 +305,22 @@ struct Occurrence {
 struct Shape {
     representations: BTreeSet<u64>,
     breps: BTreeSet<u64>,
+    /// Mapped items that place body geometry no product definition owns.
+    geometry_maps: Vec<MappedItem>,
+}
+
+/// What a representation mapped as body geometry holds: the solids and the
+/// further mapped items of every representation untransformed links reach.
+#[derive(Default)]
+struct MappedContent {
+    breps: BTreeSet<u64>,
+    maps: Vec<MappedItem>,
+}
+
+/// Occurrence transforms and each definition's mapped body geometry.
+struct Placements {
+    occurrences: HashMap<u64, Mat4>,
+    geometry: BTreeMap<u64, Vec<(u64, Mat4)>>,
 }
 
 struct ProductGraph {
@@ -284,6 +331,12 @@ struct ProductGraph {
     children: BTreeMap<u64, Vec<Occurrence>>,
     /// Definitions that are some occurrence's child.
     used_as_child: BTreeSet<u64>,
+    /// Mapped items that place an occurrence, by id.
+    occurrence_maps: BTreeMap<u64, MappedItem>,
+    /// Content of every linked group of representations mapped as body
+    /// geometry, and the group of each member representation.
+    mapped_content: Vec<MappedContent>,
+    mapped_groups: BTreeMap<u64, usize>,
 }
 
 struct Instance {
@@ -302,17 +355,6 @@ impl ProductGraph {
     fn read(entities: &HashMap<u64, StepEntity<'_>>) -> Result<Self, IoError> {
         let ordered: BTreeMap<u64, &StepEntity<'_>> =
             entities.iter().map(|(&id, entity)| (id, entity)).collect();
-        if ordered
-            .values()
-            .any(|entity| is_type(entity, "MAPPED_ITEM") || is_type(entity, "REPRESENTATION_MAP"))
-            && ordered
-                .values()
-                .any(|entity| is_type(entity, "NEXT_ASSEMBLY_USAGE_OCCURRENCE"))
-        {
-            return Err(IoError::UnsupportedEntity {
-                entity: "MAPPED_ITEM".to_string(),
-            });
-        }
 
         // Product names, resolved once per product.
         // Definitions may all refer to one long product name, including
@@ -359,10 +401,51 @@ impl ProductGraph {
             definitions.insert(id, name);
         }
 
+        // Each occurrence's contextual shape representation, read first: the
+        // relationship it names joins a child's frame to its parent's, so it
+        // is never an untransformed link between representations.
+        let mut placements: BTreeMap<u64, u64> = BTreeMap::new();
+        for (&id, entity) in &ordered {
+            if !is_type(entity, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION") {
+                continue;
+            }
+            let slots = split_attr_slots(&entity.attrs);
+            let relation = reference(&slots, 0, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")?;
+            let shape = typed(
+                entities,
+                reference(&slots, 1, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")?,
+                "PRODUCT_DEFINITION_SHAPE",
+            )?;
+            let occurrence = reference(
+                &split_attr_slots(&shape.attrs),
+                2,
+                "PRODUCT_DEFINITION_SHAPE",
+            )?;
+            if placements.insert(occurrence, relation).is_some() {
+                return Err(invalid(format!(
+                    "occurrence #{occurrence} has more than one placement (#{id})"
+                )));
+            }
+        }
+        // Only an assembly occurrence's relationship joins two frames; a
+        // contextual representation of another definition relationship
+        // keeps its link.
+        let occurrence_relations: BTreeSet<u64> = placements
+            .iter()
+            .filter(|(occurrence, _)| {
+                entities
+                    .get(occurrence)
+                    .is_some_and(|entity| is_type(entity, "NEXT_ASSEMBLY_USAGE_OCCURRENCE"))
+            })
+            .map(|(_, &relation)| relation)
+            .collect();
+
         // Untransformed representation links, both directions.
         let mut links: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
-        for entity in ordered.values() {
-            if !is_type(entity, "SHAPE_REPRESENTATION_RELATIONSHIP") {
+        for (&id, entity) in &ordered {
+            if !is_type(entity, "SHAPE_REPRESENTATION_RELATIONSHIP")
+                || occurrence_relations.contains(&id)
+            {
                 continue;
             }
             let slots = split_attr_slots(&entity.attrs);
@@ -371,6 +454,22 @@ impl ProductGraph {
             links.entry(first).or_default().insert(second);
             links.entry(second).or_default().insert(first);
         }
+        let linked = |start: u64| -> Result<BTreeSet<u64>, IoError> {
+            let mut reached = BTreeSet::new();
+            let mut pending = vec![start];
+            while let Some(current) = pending.pop() {
+                if !reached.insert(current) {
+                    continue;
+                }
+                ensure_limit(
+                    "STEP product representations",
+                    reached.len(),
+                    entities.len(),
+                )?;
+                pending.extend(links.get(&current).into_iter().flatten().copied());
+            }
+            Ok(reached)
+        };
 
         let mut shapes: BTreeMap<u64, Shape> = BTreeMap::new();
         for (&id, entity) in &ordered {
@@ -396,62 +495,114 @@ impl ProductGraph {
                 continue;
             }
             let representation = reference(&slots, 1, "SHAPE_DEFINITION_REPRESENTATION")?;
+            // Every representation untransformed links reach shares the
+            // definition's coordinate frame.
+            let reached = linked(representation)?;
             let entry = shapes.entry(definition).or_default();
-            // Walk untransformed links: every representation reached shares
-            // the definition's coordinate frame.
-            let mut pending = vec![representation];
-            while let Some(current) = pending.pop() {
-                if !entry.representations.insert(current) {
-                    continue;
-                }
-                ensure_limit(
-                    "STEP product representations",
-                    entry.representations.len(),
-                    entities.len(),
-                )?;
-                pending.extend(links.get(&current).into_iter().flatten().copied());
+            entry.representations.extend(reached);
+            ensure_limit(
+                "STEP product representations",
+                entry.representations.len(),
+                entities.len(),
+            )?;
+        }
+        // Which definitions own each representation.
+        let mut owners: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for (&definition, shape) in &shapes {
+            for &representation in &shape.representations {
+                owners.entry(representation).or_default().push(definition);
             }
         }
-        for shape in shapes.values_mut() {
+
+        // Solids and mapped items of each definition's shape. A mapped item
+        // in a presentation (a `DRAUGHTING_MODEL`, say) or in a
+        // representation no product reaches places nothing and is ignored;
+        // one in a product's shape representation places either another
+        // product's shape (an occurrence, paired below) or body geometry no
+        // product owns.
+        let mut component_maps: BTreeMap<(u64, u64), Vec<MappedItem>> = BTreeMap::new();
+        let mut geometry_reps: Vec<u64> = Vec::new();
+        for (&definition, shape) in &mut shapes {
+            let mut mapped = BTreeSet::new();
             for &representation in &shape.representations {
-                let Some(entity) = entities.get(&representation) else {
-                    return Err(invalid(format!("missing representation #{representation}")));
-                };
-                let Some(items) = representation_items(entity) else {
-                    continue;
-                };
-                for item in items? {
-                    if entities.get(&item).is_some_and(is_solid_brep) {
-                        shape.breps.insert(item);
+                let (breps, maps) = representation_content(entities, representation)?;
+                shape.breps.extend(breps);
+                mapped.extend(maps);
+            }
+            for id in mapped {
+                let item = mapped_item(entities, id)?;
+                match owners.get(&item.mapped).map(Vec::as_slice) {
+                    None | Some([]) => {
+                        geometry_reps.push(item.mapped);
+                        shape.geometry_maps.push(item);
+                    }
+                    Some(&[child]) if child != definition => {
+                        component_maps
+                            .entry((definition, child))
+                            .or_default()
+                            .push(item);
+                    }
+                    Some(&[_]) => {
+                        return Err(invalid(format!(
+                            "mapped item #{id} maps product definition #{definition}'s \
+                             shape into itself"
+                        )));
+                    }
+                    Some(_) => {
+                        return Err(invalid(format!(
+                            "mapped item #{id} maps representation #{}, which several \
+                             product definitions share",
+                            item.mapped
+                        )));
                     }
                 }
             }
         }
 
-        // Each occurrence's transformed relationship, through its contextual
-        // shape representation.
-        let mut placements: BTreeMap<u64, u64> = BTreeMap::new();
-        for (&id, entity) in &ordered {
-            if !is_type(entity, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION") {
+        // Content of every representation mapped as body geometry, nested
+        // mapped items included. A product's shape mapped from inside body
+        // geometry has no occurrence to name it.
+        // Representations joined by untransformed links share one content,
+        // read once per linked group, so memory stays linear in the file.
+        let mut mapped_content: Vec<MappedContent> = Vec::new();
+        let mut mapped_groups: BTreeMap<u64, usize> = BTreeMap::new();
+        while let Some(representation) = geometry_reps.pop() {
+            if mapped_groups.contains_key(&representation) {
                 continue;
             }
-            let slots = split_attr_slots(&entity.attrs);
-            let relation = reference(&slots, 0, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")?;
-            let shape = typed(
-                entities,
-                reference(&slots, 1, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")?,
-                "PRODUCT_DEFINITION_SHAPE",
+            ensure_limit(
+                "STEP mapped representations",
+                mapped_groups.len() + 1,
+                entities.len(),
             )?;
-            let occurrence = reference(
-                &split_attr_slots(&shape.attrs),
-                2,
-                "PRODUCT_DEFINITION_SHAPE",
-            )?;
-            if placements.insert(occurrence, relation).is_some() {
-                return Err(invalid(format!(
-                    "occurrence #{occurrence} has more than one placement (#{id})"
-                )));
+            let group = mapped_content.len();
+            let members = linked(representation)?;
+            let mut content = MappedContent::default();
+            let mut nested = BTreeSet::new();
+            for &member in &members {
+                mapped_groups.insert(member, group);
             }
+            for member in members {
+                if owners.contains_key(&member) {
+                    return Err(invalid(format!(
+                        "mapped representation #{representation} is linked to a product's shape"
+                    )));
+                }
+                let (breps, maps) = representation_content(entities, member)?;
+                content.breps.extend(breps);
+                nested.extend(maps);
+            }
+            for id in nested {
+                let item = mapped_item(entities, id)?;
+                if owners.contains_key(&item.mapped) {
+                    return Err(IoError::UnsupportedEntity {
+                        entity: "MAPPED_ITEM".to_string(),
+                    });
+                }
+                geometry_reps.push(item.mapped);
+                content.maps.push(item);
+            }
+            mapped_content.push(content);
         }
 
         let mut children: BTreeMap<u64, Vec<Occurrence>> = BTreeMap::new();
@@ -475,41 +626,169 @@ impl ProductGraph {
                 id,
                 parent,
                 child,
-                relation: placements.get(&id).copied(),
+                placement: placements.get(&id).copied().map(Placement::Relation),
             });
+        }
+
+        // Pair the mapped items that place a component with the parent's
+        // occurrences of that component that carry no transformation, in
+        // entity order. Occurrences of one component under one parent are
+        // interchangeable (same product, same subtree), so the order decides
+        // nothing but which of them each placement names.
+        let mut occurrence_maps = BTreeMap::new();
+        for (&(parent, child), items) in &component_maps {
+            let mut open: Vec<&mut Occurrence> = children
+                .get_mut(&parent)
+                .into_iter()
+                .flatten()
+                .filter(|occurrence| occurrence.child == child)
+                .filter(|occurrence| match occurrence.placement {
+                    None => true,
+                    Some(Placement::Relation(relation)) => entities
+                        .get(&relation)
+                        .is_some_and(|entity| !is_transformed(entity)),
+                    Some(Placement::Mapped(_)) => false,
+                })
+                .collect();
+            if open.len() != items.len() {
+                return Err(invalid(format!(
+                    "{} mapped items place product definition #{child} in #{parent}, \
+                     which has {} occurrences of it without a transformed placement",
+                    items.len(),
+                    open.len()
+                )));
+            }
+            for (occurrence, item) in open.iter_mut().zip(items) {
+                if let Some(Placement::Relation(relation)) = occurrence.placement {
+                    // The untransformed relationship must still join the
+                    // child's shape and the parent's.
+                    let slots = split_attr_slots(&entities[&relation].attrs);
+                    let first = reference(&slots, 2, "SHAPE_REPRESENTATION_RELATIONSHIP")?;
+                    let second = reference(&slots, 3, "SHAPE_REPRESENTATION_RELATIONSHIP")?;
+                    let in_shape = |definition: u64, rep: u64| {
+                        shapes
+                            .get(&definition)
+                            .is_some_and(|shape| shape.representations.contains(&rep))
+                    };
+                    if !(in_shape(child, first) && in_shape(parent, second)
+                        || in_shape(child, second) && in_shape(parent, first))
+                    {
+                        return Err(invalid(format!(
+                            "occurrence #{} relationship #{relation} does not join its child \
+                             and parent shapes",
+                            occurrence.id
+                        )));
+                    }
+                }
+                occurrence.placement = Some(Placement::Mapped(item.id));
+                occurrence_maps.insert(item.id, *item);
+            }
         }
         Ok(Self {
             definitions,
             shapes,
             children,
             used_as_child,
+            occurrence_maps,
+            mapped_content,
+            mapped_groups,
         })
     }
 
-    /// Every placed occurrence's transform from child into parent coordinates.
-    fn placements(&self, builder: &StepBuilder<'_>) -> Result<HashMap<u64, Mat4>, IoError> {
-        let mut transforms = HashMap::new();
+    /// Every placed occurrence's transform from child into parent coordinates,
+    /// and every definition's mapped body geometry in its own coordinates.
+    fn placements(
+        &self,
+        builder: &StepBuilder<'_>,
+        limits: ImportLimits,
+    ) -> Result<Placements, IoError> {
+        let mut occurrences = HashMap::new();
         for occurrence in self.children.values().flatten() {
-            let Some(relation) = occurrence.relation else {
-                continue;
+            let transform = match occurrence.placement {
+                None => continue,
+                Some(Placement::Relation(relation)) => occurrence_transform(
+                    builder,
+                    occurrence,
+                    relation,
+                    self.shapes.get(&occurrence.child),
+                    self.shapes.get(&occurrence.parent),
+                )?,
+                Some(Placement::Mapped(item)) => {
+                    mapped_transform(builder, &self.occurrence_maps[&item])?
+                }
             };
-            let transform = occurrence_transform(
-                builder,
-                occurrence,
-                relation,
-                self.shapes.get(&occurrence.child),
-                self.shapes.get(&occurrence.parent),
-            )?;
-            transforms.insert(occurrence.id, transform);
+            occurrences.insert(occurrence.id, transform);
         }
-        Ok(transforms)
+
+        // Mapped body geometry, nested maps composed outside in. Every map
+        // visited is charged, so maps that nest without holding solids
+        // cannot multiply work unboundedly.
+        let mut item_transforms: HashMap<u64, Mat4> = HashMap::new();
+        let mut visited = 0usize;
+        let mut geometry = BTreeMap::new();
+        for (&definition, shape) in &self.shapes {
+            let mut placed = Vec::new();
+            // Maps are charged as they are pushed, so the pending stack
+            // never holds more than the budget allows.
+            visited = visited.saturating_add(shape.geometry_maps.len());
+            ensure_limit(
+                "expanded STEP mapped items",
+                visited,
+                limits.max_model_entities,
+            )?;
+            let mut stack: Vec<(MappedItem, Mat4, usize)> = shape
+                .geometry_maps
+                .iter()
+                .rev()
+                .map(|&item| (item, Mat4::identity(), 1))
+                .collect();
+            while let Some((item, outer, depth)) = stack.pop() {
+                ensure_limit("STEP mapped item depth", depth, MAX_PRODUCT_DEPTH)?;
+                let local = if let Some(&local) = item_transforms.get(&item.id) {
+                    local
+                } else {
+                    let local = mapped_transform(builder, &item)?;
+                    item_transforms.insert(item.id, local);
+                    local
+                };
+                let world = outer * local;
+                if world.0.iter().flatten().any(|value| !value.is_finite()) {
+                    return Err(invalid("non-finite composed mapped item placement"));
+                }
+                let content = &self.mapped_content[self.mapped_groups[&item.mapped]];
+                for &brep in &content.breps {
+                    placed.push((brep, world));
+                    ensure_limit(
+                        "expanded STEP mapped items",
+                        visited.saturating_add(placed.len()),
+                        limits.max_model_entities,
+                    )?;
+                }
+                visited = visited.saturating_add(content.maps.len());
+                ensure_limit(
+                    "expanded STEP mapped items",
+                    visited,
+                    limits.max_model_entities,
+                )?;
+                for &nested in content.maps.iter().rev() {
+                    stack.push((nested, world, depth + 1));
+                }
+            }
+            if !placed.is_empty() {
+                geometry.insert(definition, placed);
+            }
+        }
+        Ok(Placements {
+            occurrences,
+            geometry,
+        })
     }
 
     /// Every definition that holds a solid or has one somewhere below it,
     /// found once by walking occurrences upward from the definitions with
     /// solids: linear in the occurrence count, however often definitions are
     /// shared.
-    fn with_geometry(&self) -> BTreeSet<u64> {
+    fn with_geometry(&self, geometry: &BTreeMap<u64, Vec<(u64, Mat4)>>) -> BTreeSet<u64> {
         let mut parents: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
         for occurrence in self.children.values().flatten() {
             parents
@@ -522,6 +801,7 @@ impl ProductGraph {
             .iter()
             .filter(|(_, shape)| !shape.breps.is_empty())
             .map(|(&id, _)| id)
+            .chain(geometry.keys().copied())
             .collect();
         let mut pending: Vec<u64> = found.iter().copied().collect();
         while let Some(id) = pending.pop() {
@@ -538,7 +818,7 @@ impl ProductGraph {
     fn expand(
         &self,
         definitions: &BTreeMap<u64, SolidId>,
-        transforms: &HashMap<u64, Mat4>,
+        placements: &Placements,
         limits: ImportLimits,
     ) -> Result<Expansion, IoError> {
         struct Frame {
@@ -547,7 +827,8 @@ impl ProductGraph {
             world: Mat4,
             depth: usize,
         }
-        let with_geometry = self.with_geometry();
+        let transforms = &placements.occurrences;
+        let with_geometry = self.with_geometry(&placements.geometry);
         let mut nodes = Vec::new();
         let mut instances = Vec::new();
         let mut reached = BTreeSet::new();
@@ -608,6 +889,31 @@ impl ProductGraph {
                     });
                 }
             }
+            for &(brep, local) in placements
+                .geometry
+                .get(&frame.definition)
+                .into_iter()
+                .flatten()
+            {
+                if !definitions.contains_key(&brep) {
+                    return Err(invalid(format!("solid #{brep} was not built")));
+                }
+                ensure_limit(
+                    "expanded STEP occurrences",
+                    instances.len() + 1,
+                    limits.max_model_entities,
+                )?;
+                let world = frame.world * local;
+                if world.0.iter().flatten().any(|value| !value.is_finite()) {
+                    return Err(invalid("non-finite composed mapped item placement"));
+                }
+                reached.insert(brep);
+                instances.push(Instance {
+                    brep,
+                    node: Some(node),
+                    world,
+                });
+            }
             let occurrences = self.children.get(&frame.definition);
             for occurrence in occurrences.into_iter().flatten().rev() {
                 let local = match transforms.get(&occurrence.id) {
@@ -660,16 +966,107 @@ impl ProductGraph {
     }
 }
 
+/// Whether this reader lists the items of `entity`: a simple instance of any
+/// shape representation type (`SHAPE_REPRESENTATION`,
+/// `ADVANCED_BREP_SHAPE_REPRESENTATION`, `ELEMENTARY_BREP_SHAPE_REPRESENTATION`
+/// and the like), never a `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION`.
+///
+/// Constant work whatever the token's length: many maps may name one
+/// representation, so its type is compared by its fixed-length suffix only.
+fn is_shape_representation(entity: &StepEntity<'_>) -> bool {
+    const SUFFIX: &[u8] = b"SHAPE_REPRESENTATION";
+    let kind = entity.type_str().as_bytes();
+    !entity.is_complex()
+        && kind.len() >= SUFFIX.len()
+        && kind[kind.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
+        && !kind.eq_ignore_ascii_case(b"CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")
+}
+
 /// The item list of a shape representation, or `None` for other entities.
 fn representation_items(entity: &StepEntity<'_>) -> Option<Result<Vec<u64>, IoError>> {
-    let kind = entity.type_str();
-    if !kind.to_ascii_uppercase().ends_with("SHAPE_REPRESENTATION")
-        || kind.eq_ignore_ascii_case("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")
-    {
+    if !is_shape_representation(entity) {
         return None;
     }
     let slots = split_attr_slots(&entity.attrs);
-    Some(references(&slots, 1, kind))
+    Some(references(&slots, 1, entity.type_str()))
+}
+
+/// The solids and mapped items one shape representation lists.
+fn representation_content(
+    entities: &HashMap<u64, StepEntity<'_>>,
+    representation: u64,
+) -> Result<(Vec<u64>, Vec<u64>), IoError> {
+    let Some(entity) = entities.get(&representation) else {
+        return Err(invalid(format!("missing representation #{representation}")));
+    };
+    let mut breps = Vec::new();
+    let mut maps = Vec::new();
+    let Some(items) = representation_items(entity) else {
+        return Ok((breps, maps));
+    };
+    for item in items? {
+        match entities.get(&item) {
+            Some(entity) if is_solid_brep(entity) => breps.push(item),
+            Some(entity) if is_type(entity, "MAPPED_ITEM") => maps.push(item),
+            _ => {}
+        }
+    }
+    Ok((breps, maps))
+}
+
+/// A `MAPPED_ITEM` and its `REPRESENTATION_MAP`, read by reference.
+fn mapped_item(entities: &HashMap<u64, StepEntity<'_>>, id: u64) -> Result<MappedItem, IoError> {
+    let slots = split_attr_slots(&typed(entities, id, "MAPPED_ITEM")?.attrs);
+    let map = reference(&slots, 1, "MAPPED_ITEM")?;
+    let target = reference(&slots, 2, "MAPPED_ITEM")?;
+    let slots = split_attr_slots(&typed(entities, map, "REPRESENTATION_MAP")?.attrs);
+    let mapped = reference(&slots, 1, "REPRESENTATION_MAP")?;
+    // Listed in a product's shape, the map places geometry: what it maps
+    // must be a shape representation whose items this reader lists, or its
+    // geometry would vanish unread. The test is the one `representation_items`
+    // applies, so no target passes it and goes unlisted; a solid the body
+    // reader finds in no representation it reads is refused there. A type
+    // check only: many maps may share one large representation.
+    if !entities.get(&mapped).is_some_and(is_shape_representation) {
+        return Err(invalid(format!(
+            "mapped item #{id} maps #{mapped}, which is not a shape representation"
+        )));
+    }
+    Ok(MappedItem {
+        id,
+        origin: reference(&slots, 0, "REPRESENTATION_MAP")?,
+        target,
+        mapped,
+    })
+}
+
+/// Whether a relationship carries a transformation.
+fn is_transformed(relation: &StepEntity<'_>) -> bool {
+    relation.is_complex()
+        && find_exact_composite_component(
+            &relation.attrs,
+            "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION",
+        )
+        .is_some()
+}
+
+/// A mapped item's rigid transform from the mapped representation's
+/// coordinates into the listing representation's: the target frame after the
+/// inverse of the origin frame.
+fn mapped_transform(builder: &StepBuilder<'_>, item: &MappedItem) -> Result<Mat4, IoError> {
+    let origin = super::assembly::placement(builder, item.origin)?;
+    let target = super::assembly::placement(builder, item.target)?;
+    let inverse = origin
+        .inverse()
+        .map_err(|_| invalid(format!("mapped item #{} has a singular origin", item.id)))?;
+    let result = target * inverse;
+    if result.0.iter().flatten().any(|value| !value.is_finite()) {
+        return Err(invalid(format!(
+            "mapped item #{} has a non-finite transform",
+            item.id
+        )));
+    }
+    Ok(result)
 }
 
 /// One occurrence's rigid transform from child into parent coordinates.

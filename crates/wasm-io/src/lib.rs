@@ -1197,6 +1197,24 @@ mod tests {
         assert_eq!(report["structure"]["nodes"][0]["name"], "Bracket");
     }
 
+    /// #2141: a Shapr3D export maps every product's shape in a draughting
+    /// model; the structure translator reads it with its product tree.
+    #[test]
+    fn step_structure_translator_reads_shapr3d_presentation_mapped_items() {
+        let input = include_bytes!("../../io/tests/data/shapr3d_hammer_holder.step");
+        let result = RemusIo::import_step_structure_impl(input, None, None).unwrap();
+        let report: serde_json::Value = serde_json::from_str(&result.report()).unwrap();
+        assert_eq!(report["solidCount"], 1);
+        let nodes = report["structure"]["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0]["name"], "root");
+        assert_eq!(nodes[1]["name"], "Hammer Holder 46mm v4.step");
+        assert_eq!(nodes[1]["parent"], 0);
+        assert_eq!(report["structure"]["solids"][0]["node"], 1);
+        let actual = volumes(&result.solids());
+        assert!((actual[0] - 50_240.482_8).abs() < 50_240.482_8 * 1e-3);
+    }
+
     #[test]
     fn iges_brep_translator_round_trips_exact_solids() {
         let input = include_bytes!("../../io/tests/data/iges_brep/cavity_brep_in.igs");
