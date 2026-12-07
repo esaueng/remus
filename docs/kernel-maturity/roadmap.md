@@ -214,20 +214,16 @@ of evidence. This roadmap adds no competitive ranking or schedule estimate.
 
 ## In-flight work
 
-**Live queue 2026-12-07:** seven open PRs against `main` at `18be28d1a`:
-[#2263](https://github.com/esaueng/remus/pull/2263) (committed-package refresh `v2026.1.204`), [#2262](https://github.com/esaueng/remus/pull/2262) (STEP: a pcurve's
-end held to its vertex on slow surfaces), [#2261](https://github.com/esaueng/remus/pull/2261) (a boss wall strip between
-two seam rounds read as their support), [#2253](https://github.com/esaueng/remus/pull/2253) (RFC 0011 stage 2,
-error-controlled knot-aligned face quadrature, failing checks) and three
-Dependabot PRs ([#2038](https://github.com/esaueng/remus/pull/2038) actions group, [#2174](https://github.com/esaueng/remus/pull/2174) npm group, [#2175](https://github.com/esaueng/remus/pull/2175)
-`sevenz-rust2`). The three kernel-review PRs held on 2026-12-06 merged with the
-owner's decisions recorded on each: #2200 ([B346](#b346)), #2202
-([B334](#b334)/[B347](#b347)/[B348](#b348)/[B349](#b349)) and #2204 ([B321](#b321)/[B337](#b337), with OpenZCAD
-updated to match). The latest merged refresh is [#2257](https://github.com/esaueng/remus/pull/2257) (`v2026.1.203`).
+**Live queue 2026-12-07 (evening):** no open PRs against `main` at `33a67c2a6`
+apart from three Dependabot PRs ([#2038](https://github.com/esaueng/remus/pull/2038) actions group, [#2174](https://github.com/esaueng/remus/pull/2174) npm group,
+[#2175](https://github.com/esaueng/remus/pull/2175) `sevenz-rust2`). The latest merged refresh is [#2273](https://github.com/esaueng/remus/pull/2273) (`v2026.1.207`).
+The kernel module in that package is 15,631,451 B raw, about 95 KiB under the
+15.00 MiB review limit, so the next kernel changes of ordinary size will need
+a size review.
 
-Scheduled proof jobs. The three that were red on 2026-12-06 are green on runs
-dispatched on `main` after their fixes; no scheduled run has followed any of
-them yet:
+Scheduled proof jobs. Four were red on their last scheduled run and are green
+on runs dispatched on `main` after their fixes; no scheduled run has followed
+any of them yet:
 
 - **OpSeq 8.1 Campaign:** [`47715080708`](https://github.com/esaueng/remus/actions/runs/47715080708), after #2212 typed the three untyped
   offset `AssemblyFailed` findings. Its first green run since at least
@@ -236,12 +232,19 @@ them yet:
   disk and the cancelled runs).
 - **Fuzz Smoke:** [`47781200377`](https://github.com/esaueng/remus/actions/runs/47781200377), all 19 targets, on `aafcf6200`, after #2211
   ([B364](#b364)), #2229 ([B365](#b365)) and #2228 ([B366](#b366)).
+- **Direct-Edit Qualification:** [`47867522562`](https://github.com/esaueng/remus/actions/runs/47867522562) on `33a67c2a6`, 6,000 cases,
+  wrong 0. The 2026-12-07 scheduled run ([`47850293644`](https://github.com/esaueng/remus/actions/runs/47850293644)) failed its gate by
+  one case: seed 214 case 4 left the class "undecided: surface,volume" for
+  "undecided: surface" when its edit and twin volumes came to agree (1.3e-10
+  relative before, 2.3e-12 after), following the face quadrature of #2253.
+  [#2274](https://github.com/esaueng/remus/pull/2274) regenerated the baseline from that run's ledger. A change to volume
+  readings can move cases between the baseline's classes without touching
+  `tools/edit-qualify`, and PR CI does not run the ledger.
 
-Green on their 2026-12-06 scheduled runs: Corpus Gauntlet ([`47650596267`](https://github.com/esaueng/remus/actions/runs/47650596267)),
-Mutation Testing ([`47634370766`](https://github.com/esaueng/remus/actions/runs/47634370766)), Direct-Edit Qualification ([`47654587251`](https://github.com/esaueng/remus/actions/runs/47654587251)),
-Native WASM Parity and Benchmark.
+Green on their latest scheduled runs: Corpus Gauntlet ([`47828543966`](https://github.com/esaueng/remus/actions/runs/47828543966),
+2026-12-07) and Mutation Testing ([`47634370766`](https://github.com/esaueng/remus/actions/runs/47634370766), 2026-12-06).
 
-Landed overnight, with what each left open:
+Landed on 2026-12-07, with what each left open:
 
 - [B365](#b365) (#2229): `shell` refuses hollows whose cavity skin crosses
   itself. Left open: [B367](#b367), [B368](#b368), [B369](#b369).
@@ -249,13 +252,29 @@ Landed overnight, with what each left open:
   open: [B370](#b370) to [B374](#b374), each with an ignored repro.
 - The edit-qualify gap class "partial-wall sweep may contact a source edge"
   fell from 81 to 26 cases in the committed baseline (#2230).
-- STEP import: #2141 (`MAPPED_ITEM` assemblies) is closed after #2224. Seven
-  more reader fixes merged (#2225, #2231, #2232, #2239, #2246, #2250, #2255);
-  #2027 ([B304](#b304)) is still open.
+- RFC 0011 stage 2, the error-controlled knot-aligned face quadrature (#2253).
+- STEP import: #2141 (`MAPPED_ITEM` assemblies) is closed after #2224. Nine
+  more reader fixes merged (#2225, #2231, #2232, #2239, #2246, #2250, #2255,
+  #2262, #2266). Follow-ups filed by their reviews: [#2244](https://github.com/esaueng/remus/issues/2244), [#2252](https://github.com/esaueng/remus/issues/2252),
+  [#2256](https://github.com/esaueng/remus/issues/2256), [#2271](https://github.com/esaueng/remus/issues/2271), [#2272](https://github.com/esaueng/remus/issues/2272).
+- `serde_json` 1.0.157 for RUSTSEC-2026-0649 (#2265).
 
-Still claimed by a session started on 2026-12-06: the rest of #2027
-([B304](#b304)) and [B303](#b303) (`crates/io`, `crates/wasm-io`). Re-fetch with
-`gh pr list --state open` before relying on this section.
+Waiting on the owner:
+
+- #2027 ([B304](#b304)): two files are still refused, and importing either
+  means changing its geometry. NIST STC 10 face `#7042` has a bound 5.15e-3 mm
+  off its cylinder, past the 0.005 mm uncertainty the file declares. linkrods
+  `PCURVE #8025` lies 0.0137 mm off an edge that is itself on both faces; an
+  experiment that dropped every pcurve whose end misses its vertex dropped 58
+  and then stopped on a further failure. The choice is to
+  record both as correctly refused and close the row, or to add a disclosed
+  pcurve-replacement pass for every STEP import. [B303](#b303) follows either
+  way. Neither row is claimed by a running session.
+- The consumer update: the package notifications for `v2026.1.202` to
+  `v2026.1.207` succeeded, but OpenZCAD is still on `v2026.1.201` behind an
+  updater pull request opened for `v2026.1.202`.
+
+Re-fetch with `gh pr list --state open` before relying on this section.
 
 The table below is a historical snapshot from GitHub on 2026-09-13, retained as integration evidence,
 not the current PR queue. Re-fetch before claiming or changing any row.
