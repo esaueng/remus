@@ -226,17 +226,13 @@ fn pocket_hollows_exactly_short_of_the_crossing() {
                 let expected = pocket_hollow_volume(t) * s.powi(3);
                 let m = mass_properties(&topo, hollow).unwrap().mass;
                 assert!((m - expected).abs() < 1e-9 * expected, "{what}: mass {m}");
-                // `solid_volume` reads the inner skin's vertices, which the
-                // miter places from points rounded to a 1e-7 absolute grid,
-                // so below unit scale it drifts (4.5e-5 relative at 1e-3,
-                // B367); `mass_properties` integrates the exact carriers.
-                if s >= 1.0 {
-                    let v = solid_volume(&topo, hollow, 1e-3 * s).unwrap();
-                    assert!(
-                        (v - expected).abs() < 1e-7 * expected,
-                        "{what}: {v} vs {expected}"
-                    );
-                }
+                // `solid_volume` reads the inner skin's vertices, placed
+                // from the exact outer points at every scale since B367.
+                let v = solid_volume(&topo, hollow, 1e-3 * s).unwrap();
+                assert!(
+                    (v - expected).abs() < 1e-7 * expected,
+                    "{what}: {v} vs {expected}"
+                );
 
                 let p = |x: f64, y: f64, z: f64| {
                     Point3::new(x * s + at[0], y * s + at[1], z * s + at[2])

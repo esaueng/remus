@@ -39,12 +39,16 @@ the vertices' centroid, which no rigid placement changes) at every scale:
 each face must reach more than m past the other's carrier along its
 normal. It widens only to twice the two faces' own placement error where
 that is larger (a planar face's vertices off its plane, half the spread of
-a band's rim arcs along its axis). In a turned frame at 1e-3 the shell's
-absolute 1e-7 miter grid ([B367](#b367)) puts rim arcs 7e-8 to 8.4e-8
-apart along the axis and planar vertices 8.6e-8 to 9.2e-8 off their
-planes, so the margin there is about 1.6e-7 absolute between two walls and
-2.5e-7 to 2.7e-7 between a floor and a wall (1.1e-5 to 1.9e-5 of the
-extent); crossings shallower than that pass there until B367 is fixed. The
+a band's rim arcs along its axis), which since [B367](#b367) is fixed in
+this PR is floating-point rounding (under 1.1e-16 at 1e-3, turned), so the
+margin is the same fraction of the body in every placement and there is no
+absolute allowance. Before that fix the shell's absolute 1e-7 miter grid put
+rim arcs 7e-8 to 8.4e-8 apart along the axis, planar vertices 8.6e-8 to
+9.2e-8 off their planes, and inner planes and their boundaries 2e-8 to
+4.3e-8 into cylinders they only touch in turned frames at 1e-3, so the
+check both passed crossings up to 1.5e-4 s there and refused legal
+contacts depending on the turn about z (the third review's bodies below).
+The
 first version compared chordal meshes with an absolute 1.6e-6 floor, and
 its review found side-by-side pockets crossing by 1e-5 to 1e-4 passing
 (depending on the seam) and every t in (0.25, 0.2508] s building at 1e-3.
@@ -70,23 +74,24 @@ holds them; `face_bounding_box` alone cost 2.5 ms on the opposed pockets and
 18 ms on the plate. Witness:
 `regress_b369_shell_opposed_pockets`: the opposed pockets refuse at
 t = 0.2500001, 0.2500005, 0.250002, 0.2505, 0.251, 0.26 and 0.4 (times s)
-at scales 1e-3, 1 and 1e3, in place and translated (turned: from 0.2500005
-at 1, from 0.2502 at 1e-3, the window's edge), the serialized source
+at scales 1e-3, 1 and 1e3, in place, translated and turned, the
+serialized source
 unchanged, and hollow at 0.1 to 0.25 strictly valid beyond B368, closed at
 three deflections, at the closed form, with ray-cast probes; the review's
 side-by-side pockets (r1.5 top pocket to z = 2, bottom pocket from z = 4,
 0.2 web, axes along 0, 0.3 and π/4) refuse at overlaps 3e-7, 1e-6, 1e-5,
-1e-4, 2e-4, 5e-4, 2e-3 and 1e-2 at every scale in place and translated
-(turned where the shell assembles it: from 2e-4 at 1e-3, the window's
-edge, 1.5e-4 still passing) and hollow at overlaps −0.05, −0.01 and 0 to
-the closed form; a crossing of 1e-7 s (about 0.7 of the margin) builds at
-every scale and one of 2e-7 s (1.4 of it) refuses; a rectangular pocket
+1e-4, 2e-4, 5e-4, 2e-3 and 1e-2 at every scale in place, translated and
+turned, and hollow at overlaps −0.05, −0.01 and 0 to the closed form to
+1e-9 in every placement; a crossing of 1e-7 s (about 0.7 of the margin)
+builds at every scale and placement and one of 2e-7 s (1.4 of it) refuses; a rectangular pocket
 over a round one in a cylinder refuses from 0.2500005 and hollows exactly
 to 0.25; a D-shaped pocket (its half-round wall a partial band) over a
 round one refuses from 0.2500005 and hollows at 0.25; two bores on skew
 axes 0.2 apart refuse past half that and hollow up to it. The round-2
-review's legal witnesses build at `main`'s volume (this check switched
-off), turned 0, 0.1, 0.5 and 1.0 about z and, closed, about two skew axes:
+review's legal witnesses build, unturned at `main`'s volume (this check
+switched off) up to B367's rounding there, under 1e-7, and turned 0.1, 0.5
+and 1.0 about z and, closed, about two skew axes at the unturned volume to
+1e-9:
 the drafted enclosure (40 × 40 × 20, sides drafted 2°, r3 bore from the
 bottom to z = 8 at (34, 20), top open, t = 1, 4800.25231), the chamfered
 pocket (10 × 10 × 6, 1 × 1 chamfer on the top edge at x = 10, r1 pocket
@@ -95,19 +100,23 @@ and the skew bores (r1 pocket to z = 4 at (5, 5), r1 bore along x at
 y = 7.5, z = 3 to x = 4, t = 0.25 and 0.3); the chamfered pocket at 0.3
 (its skins cross from t = 0.293) and the skew bores at 0.4 are proven
 crossings and refuse in every placement. Twelve bodies, on each side of
-their crossing, get the same verdict (and volume to 1e-6) as built, turned
-0.1, 0.5, 1.0 and 2.0 about z and about two skew axes, where the shell's
-assembler builds them (#2279 refuses the crossed bores turned 0.5 and 2.0
-about z, before the check). Unit tests pin the oblique and skew proofs.
+their crossing, get the same verdict (and volume to 1e-9) as built, turned
+0.1, 0.5, 1.0 and 2.0 about z and about two skew axes. The third review's
+contacts build in every placement: a 3 × 3 pocket from the top beside an
+r1.5 pocket from the bottom across a 0.2 web (t = 0.1, 0.099999, 0.09999
+and 0.0999) and a 10 × 8 × 8 pocket with r2 corners beside one across a
+1.0 web (t = 0.5), at scales 1e-3, 1 and 1e3, turned 0.1, 0.3, 0.5, 1.0
+and 2.0 about z (and through 63 steps of 0.1 at 1e-3) and about two skew
+axes, each at the volume as built to 1e-9; the same bodies refuse at about
+three times the margin past contact (t = 0.1000002 and 0.5000005) and
+well past it in every placement, the source unchanged. Unit tests pin the
+oblique and skew proofs.
 The wasm contract test
 `shell_twin_refuses_a_crossing_cavity_skin_like_the_legacy_op` pins the
 binding. No fuzz seed: the `modifier_ops` `Case` builds one stock with one
-bore and cannot express two pockets. Measured along the way, not fixed: the
-turned bodies at 1e-3 hollow 1e-5 to 1.8e-5 relative off their closed
-forms and 3.2e-8 at scale 1 (B367's rounding, which a rotation does not
-cancel), and the shell's assembler refuses the turned opposed body at 1e3
-and the turned side-by-side body at 1 (angles 0 and 0.3) and 1e-3 (π/4) at
-every thickness, legal or not
-([#2279](https://github.com/esaueng/remus/issues/2279)). A plain closed
+bore and cannot express two pockets. The assembler refusals of turned
+bodies found along the way
+([#2279](https://github.com/esaueng/remus/issues/2279)) were B367's
+rounding too and go with it. A plain closed
 cylinder is refused by the fold-removal pass before the gate
 ([#2280](https://github.com/esaueng/remus/issues/2280)).

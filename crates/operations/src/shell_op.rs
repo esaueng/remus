@@ -651,15 +651,20 @@ fn shell_with_evolution_impl(
         // with shared topology through the same `inner_pos` pool. All other
         // curved–curved or oblique junctions keep the miter and meet the
         // tolerance gate below.
+        // Both start from the stored outer point: the point rebuilt from
+        // the key carries up to half a grid step (5e-8 absolute) of
+        // rounding, which moved every inner vertex by that much whatever
+        // the part's size and put small hollows off their carriers (B367).
+        let outer_exact = outer_rep.get(&key).copied().unwrap_or(outer_pt);
         let inner = if let Some(exact) = exact_coaxial_bore_inner_point(
             vertex_contributors.get(&key),
-            outer_rep.get(&key).copied().unwrap_or(outer_pt),
+            outer_exact,
             thickness,
             tol.linear,
         ) {
             exact
         } else {
-            compute_miter_offset(outer_pt, &unique, thickness)
+            compute_miter_offset(outer_exact, &unique, thickness)
         };
         inner_pos.insert(key, inner);
     }

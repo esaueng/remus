@@ -34,11 +34,15 @@
 //! The contact margin is 1e-8 of the cavity skin's extent (twice the
 //! farthest skin vertex from their centroid: about 1.45e-7 s on the opposed
 //! pockets, 1.5e-7 s side by side), widened only to twice the faces' own
-//! placement error where that is larger. In the turned frame at 1e-3 the
-//! shell's absolute 1e-7 miter grid (B367) scatters each rim's arcs along
-//! the axis by 7e-8 to 8.4e-8 and planar vertices off their planes by
-//! 8.6e-8 to 9.2e-8, so no crossing shallower than about 1.6e-7 (walls) to
-//! 2.7e-7 (a floor against a wall) absolute is told from a contact there.
+//! placement error where that is larger, which is rounding. The third review
+//! found legal contacts refused at 1e-3 in some turns about z: the shell
+//! placed its inner skin from outer points rounded to an absolute 1e-7 grid
+//! (B367), which moved inner planes and their boundaries 2e-8 to 4e-8 into
+//! cylinders they only touch. B367 is fixed alongside (see
+//! `regress_b367_shell_inner_points_unrounded`), so every body here runs
+//! in place, translated and turned with the same refusal edges and volume
+//! bounds, and the review's two contact bodies build through sweeps of
+//! turns at every scale.
 
 #![allow(
     clippy::unwrap_used,
@@ -54,6 +58,7 @@ use remus_check::classify::{ClassifyOptions, PointClassification, classify_point
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::OperationsError;
+use remus_operations::blend_ops::fillet_v2;
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::chamfer::chamfer;
 use remus_operations::draft::draft;
@@ -94,25 +99,8 @@ impl Place {
     }
 }
 
-/// The placements the opposed pockets run at, scale `s`. The turned body at
-/// 1e3 is left out: the shell's assembler refuses it at every thickness,
-/// legal or not ("cylindrical face boundary is diagonal or degenerate in
-/// parameter space"), before the gate this regression covers (#2279).
-fn places(s: f64) -> &'static [Place] {
-    if s > 1.0 {
-        &[Place::Origin, Place::Moved]
-    } else {
-        &[Place::Origin, Place::Moved, Place::Turned]
-    }
-}
-
-/// Whether the shell assembles the turned side-by-side body at scale `s`
-/// and angle `ang` at all (#2279 refuses the rest at every thickness).
-fn turned_side_by_side_assembles(s: f64, ang: f64) -> bool {
-    let near = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b.abs();
-    let diagonal = near(ang, FRAC_PI_4);
-    (near(s, 1.0) && diagonal) || (near(s, 1e-3) && !diagonal)
-}
+/// Every placement a body runs at.
+const PLACES: [Place; 3] = [Place::Origin, Place::Moved, Place::Turned];
 
 fn moved(topo: &mut Topology, solid: SolidId, m: Mat4) {
     transform_solid(topo, solid, &m).unwrap();
@@ -342,26 +330,16 @@ fn reviewed_input_refuses_with_the_source_unchanged() {
 #[test]
 fn opposed_pockets_refuse_past_half_the_web() {
     for s in SCALES {
-        for &place in places(s) {
-            let ts: &[f64] = match (place, s < 1.0) {
-                // B367's absolute grid widens this frame's margin to about
-                // 2.7e-7 (a floor against a wall): crossings from 2.7e-4 s
-                // refuse, the first pinned at the window's edge.
-                (Place::Turned, true) => &[0.2502, 0.2505, 0.251, 0.26, 0.4],
-                // B367's absolute grid widens the turned frame's margin at
-                // scale 1 too: crossings from 1e-6 s refuse.
-                (Place::Turned, false) => &[0.250_000_5, 0.250_002, 0.2505, 0.251, 0.26, 0.4],
-                _ => &[
-                    0.250_000_1,
-                    0.250_000_5,
-                    0.250_002,
-                    0.2505,
-                    0.251,
-                    0.26,
-                    0.4,
-                ],
-            };
-            for &t in ts {
+        for place in PLACES {
+            for t in [
+                0.250_000_1,
+                0.250_000_5,
+                0.250_002,
+                0.2505,
+                0.251,
+                0.26,
+                0.4,
+            ] {
                 let mut topo = Topology::new();
                 let body = opposed_pockets(&mut topo, s, place);
                 assert_refused(
@@ -381,29 +359,18 @@ fn opposed_pockets_refuse_past_half_the_web() {
 #[test]
 fn opposed_pockets_hollow_exactly_up_to_half_the_web() {
     for s in SCALES {
-        for &place in places(s) {
+        for place in PLACES {
             for t in [0.1, 0.2, 0.24, 0.249, 0.25] {
                 let what = format!("box s={s} {place:?} t={t}");
                 let mut topo = Topology::new();
                 let body = opposed_pockets(&mut topo, s, place);
-                // In the turned frame the inner skin keeps the rounding of
-                // the 1e-7 grid its vertices are placed from (B367): 1.8e-5
-                // relative at 1e-3, 3.2e-8 at 1.
-                let bound = match (place, s < 1.0) {
-                    (Place::Turned, true) => 1e-4,
-                    (Place::Turned, false) => 1e-7,
-                    _ => 1e-9,
-                };
                 let expected = hollow_volume(t) * s.powi(3);
-                let hollow = assert_hollow(&mut topo, body, t * s, s, expected, bound, &what);
-                // `solid_volume` drifts below unit scale (B367).
-                if s >= 1.0 {
-                    let v = solid_volume(&topo, hollow, 1e-3 * s).unwrap();
-                    assert!(
-                        (v - expected).abs() < 1e-7 * expected,
-                        "{what}: {v} vs {expected}"
-                    );
-                }
+                let hollow = assert_hollow(&mut topo, body, t * s, s, expected, 1e-9, &what);
+                let v = solid_volume(&topo, hollow, 1e-3 * s).unwrap();
+                assert!(
+                    (v - expected).abs() < 1e-9 * expected,
+                    "{what}: {v} vs {expected}"
+                );
 
                 let m4 = place.matrix(s);
                 let p = |x: f64, y: f64, z: f64| m4.mul_point(Point3::new(x * s, y * s, z * s));
@@ -445,19 +412,8 @@ fn side_by_side_pockets_refuse_any_overlap_past_the_margin() {
     const OVERLAPS: [f64; 8] = [3e-7, 1e-6, 1e-5, 1e-4, 2e-4, 5e-4, 2e-3, 1e-2];
     for s in SCALES {
         for ang in [0.0, 0.3, FRAC_PI_4] {
-            for place in [Place::Origin, Place::Moved, Place::Turned] {
-                let overlaps: &[f64] = match place {
-                    Place::Turned if !turned_side_by_side_assembles(s, ang) => &[],
-                    // B367's absolute grid widens the margin to about 1.6e-7:
-                    // overlaps from 2e-4 s refuse, pinned at the window's
-                    // edge (1.5e-4 s still passes).
-                    Place::Turned if s < 1.0 => &OVERLAPS[4..],
-                    // B367's absolute grid widens the turned frame's margin
-                    // at scale 1 too: overlaps from 1e-6 s refuse.
-                    Place::Turned => &OVERLAPS[1..],
-                    _ => &OVERLAPS,
-                };
-                for &overlap in overlaps {
+            for place in PLACES {
+                for overlap in OVERLAPS {
                     let mut topo = Topology::new();
                     let body = side_by_side(&mut topo, s, ang, place);
                     assert_refused(
@@ -478,22 +434,14 @@ fn side_by_side_pockets_refuse_any_overlap_past_the_margin() {
 fn side_by_side_pockets_hollow_exactly_up_to_contact() {
     for s in SCALES {
         for ang in [0.0, 0.3, FRAC_PI_4] {
-            for place in [Place::Origin, Place::Moved, Place::Turned] {
-                if place == Place::Turned && !turned_side_by_side_assembles(s, ang) {
-                    continue;
-                }
-                let bound = match (place, s < 1.0) {
-                    (Place::Turned, true) => 1e-4,
-                    (Place::Turned, false) => 1e-7,
-                    _ => 1e-9,
-                };
+            for place in PLACES {
                 for overlap in [-0.05, -0.01, 0.0] {
                     let what = format!("side by side s={s} ang={ang} {place:?} overlap={overlap}");
                     let t = side_thickness(overlap);
                     let mut topo = Topology::new();
                     let body = side_by_side(&mut topo, s, ang, place);
                     let expected = side_hollow_volume(t) * s.powi(3);
-                    assert_hollow(&mut topo, body, t * s, s, expected, bound, &what);
+                    assert_hollow(&mut topo, body, t * s, s, expected, 1e-9, &what);
                 }
             }
         }
@@ -508,7 +456,7 @@ fn side_by_side_pockets_hollow_exactly_up_to_contact() {
 #[test]
 fn a_crossing_within_the_contact_margin_builds_at_every_scale() {
     for s in SCALES {
-        for place in [Place::Origin, Place::Moved] {
+        for place in PLACES {
             let what = format!("box s={s} {place:?} t=0.25000005");
             let t = 0.250_000_05;
             let mut topo = Topology::new();
@@ -741,22 +689,22 @@ fn skew_bores(topo: &mut Topology, m: Mat4) -> SolidId {
     body
 }
 
-/// Rigid placements about skew axes, off the origin. (Others, such as
-/// `rotation_x(0.4) rotation_y(0.7) rotation_z(0.3)`, leave the bores'
-/// and the chamfered body's cylinder faces to the assembler's #2279
-/// refusal, before the crossing check.)
+/// Rigid placements about skew axes, off the origin.
 fn skew_turns() -> [(&'static str, Mat4); 2] {
     [
         (
             "turned about a skew axis",
             Mat4::translation(3.0, -2.0, 1.0)
+                * Mat4::rotation_x(0.4)
+                * Mat4::rotation_y(0.7)
+                * Mat4::rotation_z(0.3),
+        ),
+        (
+            "turned about another skew axis",
+            Mat4::translation(-1.0, 4.0, 2.0)
                 * Mat4::rotation_x(0.2)
                 * Mat4::rotation_y(0.1)
                 * Mat4::rotation_z(0.5),
-        ),
-        (
-            "turned 1.0 about x",
-            Mat4::translation(-1.0, 4.0, 2.0) * Mat4::rotation_x(1.0),
         ),
     ]
 }
@@ -803,41 +751,39 @@ const LEGAL: [(&str, f64, Option<f64>, f64); 7] = [
 
 /// The second fix refused these legal hollows, which `main` builds, as
 /// pairs outside its exact cases, and whether it did depended on how the
-/// body was turned about z. Each now builds, turned or not and about a skew
-/// axis, strictly valid beyond B368, closed, at `main`'s volume (turned
-/// bodies differ from it by B367's rounding, under 1.5e-7 relative).
+/// body was turned about z. Each now builds, turned or not and about two
+/// skew axes, strictly valid beyond B368: unturned at `main`'s volume up to
+/// B367's rounding there (under 1e-7 relative), and turned at the unturned
+/// volume to 1e-9.
 #[test]
 fn legal_hollows_build_at_mains_volume_however_placed() {
-    for (name, t, top, expected) in LEGAL {
-        let mut reached = 0;
+    for (name, t, top, main) in LEGAL {
+        let mut unturned = None;
         for (place, m) in placements(top.is_none()) {
             let what = format!("{name} t={t} open={} {place}", top.is_some());
             let mut topo = Topology::new();
             let body = witness(&mut topo, name, m);
             let open = open_top(&topo, body, top);
-            match outcome(&mut topo, body, t, &open, &what) {
-                Outcome::Hollow(v) => {
-                    assert!(
-                        (v - expected).abs() < 5e-7 * expected,
-                        "{what}: volume {v} vs main's {expected}"
-                    );
-                    reached += 1;
-                }
-                Outcome::Unassembled => assert!(place != UNTURNED, "{what}: unassembled"),
-                Outcome::Crosses => panic!("{what}: a legal hollow refused as crossing"),
-            }
+            let Outcome::Hollow(v) = outcome(&mut topo, body, t, &open, &what) else {
+                panic!("{what}: a legal hollow refused as crossing");
+            };
+            let base = *unturned.get_or_insert(v);
+            assert!(
+                (base - main).abs() < 1e-7 * main,
+                "{what}: unturned {base} vs main's {main}"
+            );
+            assert!(
+                (v - base).abs() < 1e-9 * base,
+                "{what}: volume {v} vs unturned {base}"
+            );
         }
-        assert!(
-            reached >= 3,
-            "{name} t={t}: {reached} placements reach the check"
-        );
     }
 }
 
 /// Past the clearance the review measured, the chamfer's skin and the
 /// pocket's, and the skew bores' skins, do cross (`main` builds both and
 /// counts the overlap twice). The crossing is proven and refused, with the
-/// source unchanged, however the body is turned.
+/// source unchanged, however the body is placed.
 #[test]
 fn crossings_proven_outside_the_exact_cases_refuse_however_placed() {
     for (name, t, top) in [
@@ -845,27 +791,21 @@ fn crossings_proven_outside_the_exact_cases_refuse_however_placed() {
         ("chamfered pocket", 0.3, Some(6.0)),
         ("skew bores", 0.4, None),
     ] {
-        let mut reached = 0;
         for (place, m) in placements(top.is_none()) {
             let what = format!("{name} t={t} open={} {place}", top.is_some());
             let mut topo = Topology::new();
             let body = witness(&mut topo, name, m);
             let open = open_top(&topo, body, top);
-            match outcome(&mut topo, body, t, &open, &what) {
-                Outcome::Crosses => reached += 1,
-                Outcome::Unassembled => assert!(place != UNTURNED, "{what}: unassembled"),
-                Outcome::Hollow(v) => panic!("{what}: a crossing skin built, volume {v}"),
+            if let Outcome::Hollow(v) = outcome(&mut topo, body, t, &open, &what) {
+                panic!("{what}: a crossing skin built, volume {v}");
             }
         }
-        assert!(
-            reached >= 3,
-            "{name} t={t}: {reached} placements reach the check"
-        );
     }
 }
 
 /// The placements the review's witnesses run at: turned about z by each of
-/// [`TURNS`], and, for a closed hollow (no top to find), about a skew axis.
+/// [`TURNS`] (the first, none), and, for a closed hollow (no top to find),
+/// about two skew axes.
 fn placements(closed: bool) -> Vec<(String, Mat4)> {
     let mut all: Vec<(String, Mat4)> = TURNS
         .iter()
@@ -877,19 +817,26 @@ fn placements(closed: bool) -> Vec<(String, Mat4)> {
     all
 }
 
-const UNTURNED: &str = "turned 0 about z";
-
-/// Whether `shell` builds (and to what volume), refuses a crossing, or
-/// never reaches the crossing check: its assembler refuses some turned
-/// cylinder faces at every thickness, legal or not, `main` alike (#2279).
+/// Whether `shell` builds (and to what volume) or refuses a crossing.
 #[derive(Debug)]
 enum Outcome {
     Hollow(f64),
     Crosses,
-    Unassembled,
 }
 
 fn outcome(topo: &mut Topology, body: SolidId, t: f64, open: &[FaceId], what: &str) -> Outcome {
+    outcome_at(topo, body, t, 1.0, open, what)
+}
+
+/// [`outcome`] for a body at scale `s`, its volume measured at `1e-3 s`.
+fn outcome_at(
+    topo: &mut Topology,
+    body: SolidId,
+    t: f64,
+    s: f64,
+    open: &[FaceId],
+    what: &str,
+) -> Outcome {
     let before = remus_io::arena_io::serialize_solid(topo, body).unwrap();
     let result = shell(topo, body, t, open);
     if result.is_err() {
@@ -900,18 +847,12 @@ fn outcome(topo: &mut Topology, body: SolidId, t: f64, open: &[FaceId], what: &s
         Ok(hollow) => {
             let errors = strict_errors_beyond_disconnection(topo, hollow);
             assert!(errors.is_empty(), "{what}: {errors:?}");
-            Outcome::Hollow(solid_volume(topo, hollow, 1e-3).unwrap())
+            Outcome::Hollow(solid_volume(topo, hollow, 1e-3 * s).unwrap())
         }
         Err(OperationsError::Unsupported { reason, .. })
             if reason.contains("cavity skin crosses itself") =>
         {
             Outcome::Crosses
-        }
-        Err(OperationsError::Unsupported { operation, reason })
-            if operation == "assemble_solid_mixed"
-                && reason.contains("diagonal or degenerate in parameter space") =>
-        {
-            Outcome::Unassembled
         }
         Err(e) => panic!("{what}: {e}"),
     }
@@ -919,7 +860,7 @@ fn outcome(topo: &mut Topology, body: SolidId, t: f64, open: &[FaceId], what: &s
 
 /// Every body here, on each side of its crossing, gets the same verdict
 /// placed as built, turned about z through several angles, and turned about
-/// a skew axis off the origin; a hollow keeps its volume.
+/// two skew axes off the origin; a hollow keeps its volume to 1e-9.
 #[test]
 fn verdicts_do_not_depend_on_placement() {
     type Build = fn(&mut Topology) -> SolidId;
@@ -965,29 +906,152 @@ fn verdicts_do_not_depend_on_placement() {
         let mut topo = Topology::new();
         let body = build(&mut topo);
         let base = outcome(&mut topo, body, t, &[], &format!("{name} t={t}"));
-        assert!(
-            !matches!(base, Outcome::Unassembled),
-            "{name} t={t}: unassembled"
-        );
-        let mut reached = 0;
         for (place, m) in placements {
             let what = format!("{name} t={t} {place}");
             let mut topo = Topology::new();
             let body = build(&mut topo);
             moved(&mut topo, body, m);
             match (&base, outcome(&mut topo, body, t, &[], &what)) {
-                (_, Outcome::Unassembled) => continue,
                 (Outcome::Crosses, Outcome::Crosses) => {}
                 (Outcome::Hollow(a), Outcome::Hollow(b)) => {
-                    assert!((a - b).abs() < 1e-6 * a, "{what}: volume {b} vs {a}");
+                    assert!((a - b).abs() < 1e-9 * a, "{what}: volume {b} vs {a}");
                 }
                 (base, turned) => panic!("{what}: {turned:?}, placed as built {base:?}"),
             }
-            reached += 1;
         }
-        assert!(
-            reached >= 3,
-            "{name} t={t}: {reached} placements reach the check"
-        );
+    }
+}
+
+/// The second review's first body at scale `s`: a 3 x 3 pocket from the
+/// top (x 2 to 5, y 3.5 to 6.5, floor at z = 2) beside an r1.5 pocket from
+/// the bottom at (6.7, 5), roof at z = 4: 0.2 of web between the plane
+/// x = 5 and the cylinder, so t = 0.1 is exact contact. Before B367 was
+/// fixed the inner pocket's planes, and their boundaries, sat 2e-8 to 4e-8
+/// into the widened cylinder in some turns about z at 1e-3, and the check
+/// refused the contact there.
+fn rect_beside_round(topo: &mut Topology, s: f64) -> SolidId {
+    let stock = make_box(topo, 10.0 * s, 10.0 * s, 6.0 * s).unwrap();
+    let top = make_box(topo, 3.0 * s, 3.0 * s, 5.0 * s).unwrap();
+    moved(topo, top, Mat4::translation(2.0 * s, 3.5 * s, 2.0 * s));
+    let body = boolean(topo, BooleanOp::Cut, stock, top).unwrap();
+    let bottom = make_cylinder(topo, 1.5 * s, 5.0 * s).unwrap();
+    moved(topo, bottom, Mat4::translation(6.7 * s, 5.0 * s, -s));
+    boolean(topo, BooleanOp::Cut, body, bottom).unwrap()
+}
+
+/// The second review's other body at scale `s`: a 10 x 8 x 8 pocket from
+/// the top of a 20 x 20 x 10 box, its vertical corners filleted r2 (from
+/// (5, 6, 4)), beside an r1.5 pocket from the bottom at (10, 16.5), roof at
+/// z = 5: 1.0 of web between the plane y = 14 and the cylinder, so t = 0.5
+/// is exact contact.
+fn filleted_beside_round(topo: &mut Topology, s: f64) -> SolidId {
+    let tool = make_box(topo, 10.0 * s, 8.0 * s, 8.0 * s).unwrap();
+    let corners: Vec<_> = solid_edges(topo, tool)
+        .unwrap()
+        .into_iter()
+        .filter(|&e| {
+            let edge = topo.edge(e).unwrap();
+            let a = topo.vertex(edge.start()).unwrap().point();
+            let b = topo.vertex(edge.end()).unwrap().point();
+            (a.x() - b.x()).abs() < 1e-9 * s && (a.y() - b.y()).abs() < 1e-9 * s
+        })
+        .collect();
+    let rounded = fillet_v2(topo, tool, &corners, 2.0 * s).unwrap();
+    assert!(rounded.failed.is_empty(), "every corner rounds");
+    let tool = rounded.solid;
+    moved(topo, tool, Mat4::translation(5.0 * s, 6.0 * s, 4.0 * s));
+    let stock = make_box(topo, 20.0 * s, 20.0 * s, 10.0 * s).unwrap();
+    let body = boolean(topo, BooleanOp::Cut, stock, tool).unwrap();
+    let bottom = make_cylinder(topo, 1.5 * s, 6.0 * s).unwrap();
+    moved(topo, bottom, Mat4::translation(10.0 * s, 16.5 * s, -s));
+    boolean(topo, BooleanOp::Cut, body, bottom).unwrap()
+}
+
+/// Where the contact bodies run at scale `s`: as built; turned about z by
+/// 0.1, 0.3, 0.5, 1.0 and 2.0 (and, at 1e-3, through 63 steps of 0.1 from
+/// 0 to 6.2); and about two skew axes.
+fn contact_placements(s: f64) -> Vec<(String, Mat4)> {
+    let mut turns = vec![0.0, 0.1, 0.3, 0.5, 1.0, 2.0];
+    if s < 1.0 {
+        turns.extend((1..63).map(|k| 0.1 * f64::from(k)));
+    }
+    let mut all: Vec<(String, Mat4)> = turns
+        .into_iter()
+        .map(|a| (format!("turned {a:.1} about z"), Mat4::rotation_z(a)))
+        .collect();
+    all.extend(skew_turns().map(|(name, m)| (name.to_owned(), m)));
+    all
+}
+
+type Scaled = fn(&mut Topology, f64) -> SolidId;
+
+/// At exact contact and just short of it the two review bodies build at
+/// every scale, however they are placed, each placement at the volume of
+/// the body as built to 1e-9.
+#[test]
+fn contacts_build_however_placed() {
+    let bodies: [(&str, Scaled, &[f64]); 2] = [
+        (
+            "rect beside round",
+            rect_beside_round,
+            &[0.1, 0.099_999, 0.099_99, 0.0999],
+        ),
+        ("filleted beside round", filleted_beside_round, &[0.5]),
+    ];
+    for s in SCALES {
+        for (name, build, ts) in bodies {
+            for &t in ts {
+                let mut base = None;
+                for (place, m) in contact_placements(s) {
+                    let what = format!("{name} s={s} t={t} {place}");
+                    let mut topo = Topology::new();
+                    let body = build(&mut topo, s);
+                    moved(&mut topo, body, m);
+                    let Outcome::Hollow(v) = outcome_at(&mut topo, body, t * s, s, &[], &what)
+                    else {
+                        panic!("{what}: a contact refused as crossing");
+                    };
+                    let base = *base.get_or_insert(v);
+                    assert!(
+                        (v - base).abs() < 1e-9 * base,
+                        "{what}: volume {v} vs {base} as built"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Just past contact (about three times the margin) and well past it, the
+/// same bodies refuse in every placement at every scale, the source
+/// unchanged.
+#[test]
+fn crossings_just_past_contact_refuse_however_placed() {
+    let bodies: [(&str, Scaled, &[f64]); 2] = [
+        (
+            "rect beside round",
+            rect_beside_round,
+            &[0.100_000_2, 0.101],
+        ),
+        (
+            "filleted beside round",
+            filleted_beside_round,
+            &[0.500_000_5, 0.51],
+        ),
+    ];
+    for s in SCALES {
+        for (name, build, ts) in bodies {
+            for &t in ts {
+                for (place, m) in contact_placements(s) {
+                    let what = format!("{name} s={s} t={t} {place}");
+                    let mut topo = Topology::new();
+                    let body = build(&mut topo, s);
+                    moved(&mut topo, body, m);
+                    if let Outcome::Hollow(v) = outcome_at(&mut topo, body, t * s, s, &[], &what) {
+                        panic!("{what}: a crossing skin built, volume {v}");
+                    }
+                }
+            }
+        }
     }
 }
