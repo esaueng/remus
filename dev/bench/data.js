@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796756730805,
+  "lastUpdate": 1796852538714,
   "repoUrl": "https://github.com/esaueng/remus",
   "entries": {
     "Boolean perf": [
@@ -151559,6 +151559,304 @@ window.BENCHMARK_DATA = {
             "name": "blend_walker/plane_pair_steps",
             "value": 59038,
             "range": "± 152",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Peter",
+            "username": "petertoday",
+            "email": "171875562+petertoday@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "40dc0dee57ecb793685d13517760b821a39232d0",
+          "message": "fix(operations): refuse shell hollows whose cavity faces cross each other (B369) (#2281)\n\nRoadmap bridge row **B369**: `shell` returned a closed hollow whose\ncavity skin passes through itself between two pockets facing each other.\nRound 4 also fixes **B367**, the shell's absolute 1e-7 rounding of inner\npoints, which caused the turned-frame windows and #2279.\n\nRefs #2279 (stays open: two turned placements are still refused before\nthe gate, as on `main`; see the review record).\n\n## Acceptance criteria (bounded)\n\n- [x] **Original witness.** The reviewed input refuses **typed** with\nthe source unchanged for every t past half the web. The input is a 10 ×\n10 × 6 box with an r1.5 pocket from the top to z = 3.25, centred (4.75,\n5), and an r1.5 pocket from the bottom to z = 2.75, centred (5.25, 5).\nBefore this change it returned 183.371 at 0.4; the true hollow is\n180.537.\n- Pinned at t = 0.250 000 1, 0.250 000 5, 0.250 002, 0.2505, 0.251, 0.26\nand 0.4 (× s), at s = 1e-3, 1 and 1e3, **in place, translated, and\nturned** (one list for every placement since B367).\n- [x] **Round 2.** No crossing shallower than the mesh is missed, and\nthe margin scales with the body.\n- The review's side-by-side body (two r1.5 pockets across a 0.2 web,\naxes at angles 0, 0.3 and π/4) refuses at overlaps 3e-7 to 1e-2 × s at\nevery scale, in place, translated and turned, with the source unchanged.\n- [x] **Round 3: no false refusals.** The check refuses **only a proven\ncrossing**. A pair that is neither cleared nor proven to cross passes,\nexactly as on `main`.\n- The review's three legal witnesses build at `main`'s volume, turned 0,\n0.1, 0.5 and 1.0 about z, and (closed) about two skew axes. \"`main`\"\nmeans this check switched off.\n\n    | Witness | Shelled | `main`'s volume |\n    | --- | --- | --- |\n    | Drafted enclosure | top open, t = 1 | 4800.25231 |\n| Chamfered pocket | t = 0.05 and 0.2, closed and top-open | 23.01535 /\n18.60773 / 89.55668 / 73.01174 |\n    | Skew bores | t = 0.25 and 0.3 | 117.76217 / 140.19759 |\n\n- Exact contact builds at every scale: t = 0.25 on the original body,\noverlap 0 side by side.\n- [x] **Round 3: placement-invariant.** No decision depends on the\naxis-aligned box; the margin comes from the skin's rigid-invariant\nextent. `verdicts_do_not_depend_on_placement` covers twelve bodies on\neach side of their crossing: the same verdict, and the same volume **to\n1e-9**, as built, turned 0.1, 0.5, 1.0 and 2.0 about z, and turned about\ntwo skew axes off the origin. **No placement is skipped** any more (the\n#2279 skips are gone).\n- [x] **Round 4: contacts build in every turn.** The review's two\ncontact bodies, at s = 1e-3, 1 and 1e3, through turns 0, 0.1, 0.3, 0.5,\n1.0, 2.0 about z, a 63-step sweep (0.1 to 6.2) at 1e-3, and two skew\naxes:\n- **Body A** (10 × 10 × 6 box, 3 × 3 pocket from the top to z = 2, r1.5\npocket from the bottom at (6.7, 5) to z = 4) builds at t = 0.1 (exact\ncontact), 0.099 999, 0.099 99 and 0.0999, each within 1e-9 of its\nunturned volume.\n- **Body B** (fillet-cornered pocket beside a bottom pocket) builds at t\n= 0.5 (exact contact), within 1e-9 of unturned.\n- Just past contact both refuse in every placement with the source\nunchanged: Body A at 0.100 000 2 and 0.101, Body B at 0.500 000 5 and\n0.51.\n- [x] **B367 exit.** The B365 pocketed cylinder hollowed at 0.05 reads\nits closed form by `solid_volume` (and `mass_properties`) to 1e-9 at s =\n1e-3, 1e-2, 1 and 1e3, in place, moved and turned. It fails without the\nfix (2.406 26e-8 against 2.406 15e-8 at 1e-3).\n- [x] Refusal vocabulary unchanged: no new error code, no\npublic-contract addition. B368, GFA, the face splitter and\n`crates/check/src/properties/face_integrator.rs` are untouched.\n\n## Root cause (confirmed)\n\n**B369.** Each inner face is the offset of one source face, placed from\nthe miter positions of its own vertices; nothing knows about the other\ninner faces.\n\n- Past half the web the top pocket's widened floor (z = 3.25 − t) cuts\nthe bottom pocket's widened wall, and the bottom roof cuts the top wall.\n- Every face, edge pairing and component stays valid, so the B365 gate\npasses.\n- The body then counts the lens where the widened pockets overlap twice:\n9.447 × 0.3 = 2.834 at 0.4.\n\n**B367 (round 4).** Phase 2 of `shell_op.rs` keys each outer vertex by\nits position quantized to an absolute 1e-7 grid, and handed the miter\nthe point **rebuilt from the key** instead of the stored outer point.\nEvery inner vertex therefore moved by up to 5e-8 per coordinate,\nwhatever the part's size. At s = 1e-3 in a turned frame that is 5e-5\nrelative: inner planes and their boundaries landed tens of nanometres\ninto cylinders they only touch, so legal contacts read as crossings, and\nrim arcs drifted far enough apart that the shell's own assembler refused\nsome turned cylinder bodies (#2279).\n\n## Change\n\n**`crates/operations/src/shell_op/cavity_crossing.rs`** (unchanged this\nround). `refuse_crossing_cavity_faces` runs in the shell's closing\n`gate` after strict validation, over pairs of cavity faces that share no\nvertex.\n\n1. **Exact certificates** clear most pairs:\n   - face boxes apart (arcs boxed by their exact extremes);\n   - parallel planes;\n   - cylinders on parallel axes with disjoint or nested sections;\n   - a plane clear of a cylinder it runs along;\n   - a planar face across a cylinder's axis lying wholly inside it;\n   - one face's box wholly on one side of the other's carrier.\n2. **Each remaining pair** is decided, proven, or passed, per the table\nbelow.\n3. **Only `Cross` refuses.** Any other outcome passes.\n\n| Pair | Treatment |\n| --- | --- |\n| plane / plane | **exact**: their common line, reach m / sin(angle)\npast each boundary |\n| plane square to a band's axis | **exact**: a circle |\n| plane along a band's axis | **exact**: two rulings, reach m r / w |\n| bands on parallel axes | **exact**: lens depth, axial overlap, side\nlines of partial bands |\n| plane oblique to a band | **proven where found**: the ellipse at 256\npoints of the band, each checked exactly |\n| bands on skew axes | **proven where found**: 256 rulings of one band\nmeet the other cylinder (a quadratic), each point checked exactly |\n| cone, sphere, torus, NURBS; cylinder face bounded otherwise; planar\nface with a non-circular edge | **not checked**: passes unless a\ncertificate clears it |\n\n- A band is a cylinder face between two rims. It is either whole (closed\nby a seam) or partial (between two axial side lines, as a shelled fillet\ncorner is).\n- A point \"proves\" a crossing when it lies on both carriers and inside\nboth faces, farther than 2 m / sin(angle) from every boundary. No proof\nis attempted where that reach would exceed a quarter of the radius.\n- **Not refused** (the residual wrong-success class, owned by\n**#2284**): the unchecked pair types above; oblique and skew crossings\nthe sampled points miss; crossings shallower than the margin.\n\n**`crates/operations/src/shell_op.rs`.** The `gate` call and doc\ncomments, plus the B367 fix: the miter (and the exact coaxial-bore\nrepair) start from the stored outer point `outer_rep[key]`, not the\npoint rebuilt from the key.\n\n### Round 4: option 2 (fix B367), not an absolute floor\n\nMeasured with the check's own error terms on the review's bodies at s =\n1e-3, turned, before and after the B367 fix:\n\n| Quantity | Before | After |\n| --- | --- | --- |\n| Rim arcs of one rim, spread along the axis | 6.8e-8 – 8.4e-8 | ≤ 7e-17\n|\n| Planar inner vertices off their plane | 8.6e-8 – 9.2e-8 | ≤ 1.1e-16 |\n| Body A, floor boundary to the bore's circle (turned 0.3) | −2.26e-8\n(into it) | 0 |\n| Body A, wall plane to the bore's cylinder (turned 0.3) | −4.3e-8 |\n9e-19 |\n| Body B, plane to cylinder (turned 0.1 / 2.0) | −5.9e-9 / −2.9e-8 |\n~1e-18 |\n\nEvery source of scatter dropped to floating-point rounding, so the check\nneeds **no absolute allowance**. The per-pair widening (twice the faces'\nown placement error) stays, but it is now rounding-level and never\ndecides a verdict in the tests.\n\n### Margins\n\nThe contact margin is **m = 1e-8 × the skin's extent**: twice the\nfarthest skin vertex from the vertices' centroid. That is about 1.45e-7\ns on the opposed pockets and 1.5e-7 s side by side, the same relative\nsize at every scale and placement.\n\nRefused and accepted edges, **the same in place, translated and turned\nat s = 1e-3, 1 and 1e3**:\n\n| Body | Builds | Refuses from |\n| --- | --- | --- |\n| Opposed pockets | t = 0.25 s (contact) and 0.7 m past it | t = 0.250\n000 1 s (a 2e-7 s crossing, 1.4 m) |\n| Side by side | overlap 0 and 0.7 m | overlap 3e-7 s (2 m) |\n| Body A | t = 0.1 s (contact) and below | t = 0.100 000 2 s |\n| Body B | t = 0.5 s (contact) | t = 0.500 000 5 s |\n\nThe round-3 turned window at 1e-3 (side by side passing up to 1.5e-4 s,\nopposed refusing only from 0.2502 s) is gone.\n\n### Volumes\n\nVolumes below are scaled to s = 1; the review measured `main` at s =\n1e-3.\n\n- Body A at t = 0.1 builds 51.823 575, turned and unturned. `main`\nbuilds 51.8237 unturned and 51.8208 turned 0.3; both carry B367's\nrounding.\n- Body B at t = 0.5 builds 880.900 437 in every placement; `main` builds\n880.8896.\n- **No pinned shell or offset volume moved.** Tolerances only tightened:\n- the B365 pocket hollow's `solid_volume` check now runs at every scale\n(it was gated to s ≥ 1);\n  - the B369 turned-placement bounds went from 1e-4 / 1e-7 to 1e-9.\n\n### Elsewhere\n\n- **Refusal.** `OperationsError::Unsupported { operation: \"shell\",\nreason: \"the shelled body's cavity skin crosses itself: …\" }`, B365's\nvocabulary, rolled back by the shell's transaction. Every refusing case\nin the tests asserts that the serialized source is unchanged.\n- **Tests.**\n- `regress_b369_shell_opposed_pockets` (15 tests): the original and\nside-by-side sweeps; the contact margin; the mixed pocket, D pocket and\ncrossed bores; the three round-3 witnesses; the proven crossings; the\nplacement-invariance sweep; the round-4 contact bodies building and\nrefusing just past contact in every placement.\n  - `regress_b367_shell_inner_points_unrounded` (new): the B367 exit.\n- Two unit tests in `cavity_crossing.rs` pin the oblique and skew\nproofs.\n- **Docs.** Evidence fragments for B369 (updated) and B367 (new,\n\"Done\"); the AGENTS.md module-map row and the `offset` skill trap from\nround 3.\n\n## Cost\n\nThe B367 fix is a lookup the code already made, so the check's cost is\nunchanged from round 3. Timed inside the check (`ci-test` profile,\nopt-level 1, three runs on a shared machine):\n\n| Body | Check | Whole shell |\n| --- | --- | --- |\n| 10 mm box | 0.02–0.04 ms | 2–3 ms |\n| Opposed pockets, t = 0.2 | 0.1–0.2 ms | 14–34 ms |\n| Side by side, overlap −0.05 | 0.15–0.3 ms | 13–38 ms |\n| Pocketed cylinder, t = 0.1 | 0.1–0.15 ms | 12–15 ms |\n| 40 × 40 plate, 16 alternating pockets | 0.7–2.9 ms | 86–186 ms |\n| Round-2 witnesses, turned or not (oblique/skew proofs) | 0.06–0.36 ms\n| 6–27 ms |\n\nAt most about 2.5 % of the shell.\n\n## WASM size\n\nNo new dependency. CI \"WASM Binary Size\" on 9a4f86b93:\n\n- kernel raw: +37.9 KiB (15,631,451 → 15,670,310 B, +0.25%), within the\n64 KiB review threshold; raw headroom under the 15.00 MiB review limit\nis about 57 KiB;\n- change since round 3: +5 B over d10bbd4a7 (the B367 fix is one\nargument);\n- gzip: +15.7 KiB;\n- Brotli q11: +12.6 KiB; its review warning predates this PR (base\n4,267,498 B against the 4,194,304 B mark);\n- translator: +0.7 KiB.\n\n## Verification (local, Windows, `ci-test` profile)\n\n- 147 shell- and offset-related `remus-operations` test binaries: 1184\npassed, 0 failed. These include `regress_b369_shell_opposed_pockets`\n15/15, `regress_b367_shell_inner_points_unrounded`,\n`regress_b365_shell_hollow_validation`, and every `shell`, `thick`,\n`hollow`, `offset` and `wall` suite.\n- `remus-operations` lib: 2458 passed, 1 failed, 9 ignored. The failure,\n`tessellate::tests::cone_chord_fold::clean_cone_faces_mesh_bit_for_bit_as_on_main`,\nhashes meshes of standalone cone sheets and never calls the shell; it\npassed in Linux CI on this PR's previous head, so it is a Windows libm\nfingerprint difference.\n- `remus-wasm --lib gridfinity modifier_detailed shell`: 73 passed.\n`remus-offset`: pass.\n- `cargo clippy -p remus-operations -p remus-wasm --all-targets\n--all-features -- -D warnings`: clean. Locally I add `-A\nclippy::missing_const_for_thread_local`, a windows-gnu-only false\npositive in remus-math.\n- rustfmt is clean. `check-det-hash.sh`, `check-wildcard-arms.sh`,\n`check-edge-domain-authority.py` and `roadmap-evidence.py` pass.\n- The commit passed the full pre-commit hook on Linux.\n\n## Found along the way\n\n- **#2284** (open): the residual wrong-success class: pair types the\ncheck does not decide, and oblique and skew crossings the sampled points\nmiss. Its B367 window section no longer applies (commented there).\n- **#2279** (stays open): mostly caused by B367; every turned placement\nin the tests now assembles, but the review found two turned placements\nstill refused before the gate, as on `main`.\n- **#2280** (open): a plain closed cylinder is refused by the\nfold-removal pass before the gate.\n\n## Independent review\n\nReviewer: `claude-opus-5-5`, high effort, read-only, fresh sessions that\ndid not write the change. The first reviewer, `gpt-6.2-sol` at high\neffort, stopped partway with no findings when its cybersecurity\nsafeguard flagged the run; the same brief was rerun on Opus. One review\nof `c2cb75889`, then scoped re-checks of each fix commit.\n\n**Fixed**\n- Blocking (review of `c2cb75889`): crossings shallower than the mesh\nwere missed, and the verdict depended on the cylinder seam. Fixed in\n`7917bacd4`: pairs are decided from carriers, nothing is meshed.\n- Blocking (review of `c2cb75889`): the contact margin was absolute at\nsmall scales, so the original body built for t in about (0.25, 0.2508] s\nat s = 1e-3. Fixed in `7917bacd4`: the margin is relative to the skin's\nsize.\n- Blocking (re-check of `7917bacd4`): the conservative path refused\nlegal hollows `main` builds (a drafted enclosure, a chamfered box with a\npocket, skew bores), depending on rotation. Fixed in `d10bbd4a7`: only a\nproven crossing refuses, and no decision depends on the axis-aligned\nbox. The conservative refusal had been requested by the parent session\nafter the first review; that instruction was withdrawn.\n- Blocking (re-check of `d10bbd4a7`): legal contacts at s = 1e-3 were\nrefused as crossing when turned about z. Fixed in `9a4f86b93` at the\nsource (B367: inner points placed from the stored outer point).\n- Should-fix (re-checks of `7917bacd4` and `d10bbd4a7`): crossings up to\n1.5e-4 s built on turned bodies at 1e-3. Closed by `9a4f86b93`; the\nrefused edge is now the same in every placement.\n- Should-fix (re-check of `9a4f86b93`): the PR and evidence fragments\nclosed #2279 although two turned placements are still refused before the\ngate, on `main` and here alike (skew bores at 1e3 in the turned frame; a\nrounded-rect body with a pocket, top open, about one skew axis). The PR\nno longer closes #2279, the fragments say so, and the two cases are\nrecorded on the issue.\n\n**Declined**\n- None.\n\n**Final re-check (`9a4f86b93`): nothing blocks.** Against the PR's\nparent on 2,976 + 144 probe cases: every head refusal of a body the\nparent builds is a constructed crossing; where both build the face count\nis the same; volume differences scale as 1/s and fit the removed 5e-8\nrounding, with the head on the placement-independent side. The reviewer\nread the `regress_b365` edit as a strengthening (a scale guard removed).\n\n**Left open:** #2284 (crossings in pair types the check does not decide\nstill build, as on `main`), #2280, #2279, B368.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-09T17:20:46Z",
+          "url": "https://github.com/esaueng/remus/commit/40dc0dee57ecb793685d13517760b821a39232d0"
+        },
+        "date": 1796852534996,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "boolean/cut_box_box",
+            "value": 1179514,
+            "range": "± 4273",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/fuse_box_box",
+            "value": 1312679,
+            "range": "± 42419",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/intersect_box_box",
+            "value": 26033,
+            "range": "± 319",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/torus_notch_cut",
+            "value": 8419907,
+            "range": "± 15922",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/torus_notch_fuse",
+            "value": 8412707,
+            "range": "± 50698",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/torus_notch_intersect",
+            "value": 8302324,
+            "range": "± 76797",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/cut_cylinder_through_box",
+            "value": 24981,
+            "range": "± 100",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/cross_drilled_cylinder",
+            "value": 8084077,
+            "range": "± 83046",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/perforated_cut_36",
+            "value": 45616433,
+            "range": "± 505840",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis/degree3",
+            "value": 23,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis_derivatives/degree3",
+            "value": 98,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_evaluate/degree3",
+            "value": 54,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_derivatives/degree3",
+            "value": 180,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_evaluate/degree3",
+            "value": 176,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_derivatives/degree3",
+            "value": 707,
+            "range": "± 19",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis/degree9",
+            "value": 129,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis_derivatives/degree9",
+            "value": 341,
+            "range": "± 5",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_evaluate/degree9",
+            "value": 195,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_derivatives/degree9",
+            "value": 459,
+            "range": "± 12",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_evaluate/degree9",
+            "value": 934,
+            "range": "± 31",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_derivatives/degree9",
+            "value": 2781,
+            "range": "± 30",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/analytic_cylinder_evaluate",
+            "value": 11,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/analytic_cylinder_project_point",
+            "value": 33,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/winding_number_64",
+            "value": 88,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/point_in_polygon_64",
+            "value": 89,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "surface_projection/cached_grid/3",
+            "value": 21822,
+            "range": "± 100",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "surface_projection/cached_grid/9",
+            "value": 122683,
+            "range": "± 680",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/bilinear_hit",
+            "value": 3539,
+            "range": "± 12",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/rational_cylinder_secant",
+            "value": 14150,
+            "range": "± 32",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/rational_cylinder_miss",
+            "value": 101,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/quadratic_hit",
+            "value": 5317,
+            "range": "± 176",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/quadric_seed",
+            "value": 530693,
+            "range": "± 19035",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/quadric_march",
+            "value": 2382275,
+            "range": "± 23085",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/nurbs_seed",
+            "value": 150293,
+            "range": "± 399",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/nurbs_march",
+            "value": 270843,
+            "range": "± 758",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/plane_torus_grid",
+            "value": 345113,
+            "range": "± 669",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "bezier_clip/cubic_pair",
+            "value": 62794,
+            "range": "± 561",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/narrow_bump_flank",
+            "value": 34081,
+            "range": "± 154",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/large_bicubic_hit",
+            "value": 22350,
+            "range": "± 438",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/large_bicubic_miss",
+            "value": 107,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/large_bicubic_grid_build",
+            "value": 186709,
+            "range": "± 1108",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cdt_insertion/1000",
+            "value": 710874,
+            "range": "± 26865",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cdt_insertion/10000",
+            "value": 8449602,
+            "range": "± 67187",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "gfa_phases/box_cylinder_cut",
+            "value": 917263,
+            "range": "± 2365",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "gfa_phases/overlapping_boxes_fuse",
+            "value": 1170003,
+            "range": "± 18433",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "blend_walker/plane_pair_steps",
+            "value": 75197,
+            "range": "± 311",
             "unit": "ns/iter"
           }
         ]
