@@ -33,10 +33,9 @@
 //! read as crossing; the deflection is a small fraction of both the body and
 //! the thickness to keep that band narrow.
 
-use std::collections::{HashMap, HashSet};
-
 use remus_math::aabb::Aabb3;
 use remus_math::compact_sort::CompactSort;
+use remus_math::det_hash::{DetHashMap, DetHashSet};
 use remus_math::surfaces::CylindricalSurface;
 use remus_math::tolerance::Tolerance;
 use remus_math::vec::Point3;
@@ -70,11 +69,11 @@ pub(super) fn refuse_crossing_cavity_faces(
     let cavity = cavity.as_slice();
 
     let mut boxes: Vec<Aabb3> = Vec::with_capacity(cavity.len());
-    let mut vertices: Vec<HashSet<usize>> = Vec::with_capacity(cavity.len());
+    let mut vertices: Vec<DetHashSet<usize>> = Vec::with_capacity(cavity.len());
     for &fid in cavity {
         boxes.push(crate::measure::face_bounding_box(topo, fid)?);
         let face = topo.face(fid)?;
-        let mut set = HashSet::new();
+        let mut set = DetHashSet::default();
         for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
             for oe in topo.wire(wid)?.edges() {
                 let edge = topo.edge(oe.edge())?;
@@ -97,7 +96,7 @@ pub(super) fn refuse_crossing_cavity_faces(
     let eps = 16.0 * tol.linear.max(tol.relative * diag);
     let deflection = (diag * 1e-4).min(thickness * 0.05).max(4.0 * eps);
 
-    let mut meshes: HashMap<usize, FaceMesh> = HashMap::new();
+    let mut meshes: DetHashMap<usize, FaceMesh> = DetHashMap::default();
     for i in 0..cavity.len() {
         for j in (i + 1)..cavity.len() {
             if !boxes_touch(&boxes[i], &boxes[j], eps)
@@ -144,26 +143,47 @@ fn carriers_apart(
     b: FaceId,
     eps: f64,
 ) -> Result<bool, crate::OperationsError> {
-    let (fa, fb) = (topo.face(a)?, topo.face(b)?);
-    Ok(match (fa.surface(), fb.surface()) {
-        (FaceSurface::Plane { normal: n1, d: d1 }, FaceSurface::Plane { normal: n2, d: d2 }) => {
-            n1.cross(*n2).length() <= PARALLEL
-                && (if n1.dot(*n2) > 0.0 { d1 - d2 } else { d1 + d2 }).abs() > eps
-        }
-        (FaceSurface::Cylinder(c1), FaceSurface::Cylinder(c2)) => {
-            let d = axis_distance(c1, c2.origin());
-            let (small, large) = (c1.radius().min(c2.radius()), c1.radius().max(c2.radius()));
-            c1.axis().cross(c2.axis()).length() <= PARALLEL
-                && (d > c1.radius() + c2.radius() + eps || d + small < large - eps)
-        }
-        (FaceSurface::Plane { normal, d }, FaceSurface::Cylinder(c)) => {
-            plane_face_clear_of_cylinder(topo, a, *normal, *d, c, eps)?
-        }
-        (FaceSurface::Cylinder(c), FaceSurface::Plane { normal, d }) => {
-            plane_face_clear_of_cylinder(topo, b, *normal, *d, c, eps)?
-        }
-        _ => false,
-    })
+    let (sa, sb) = (topo.face(a)?.surface(), topo.face(b)?.surface());
+    if let (Some((n1, d1)), Some((n2, d2))) = (plane(sa), plane(sb)) {
+        return Ok(n1.cross(n2).length() <= PARALLEL
+            && (if n1.dot(n2) > 0.0 { d1 - d2 } else { d1 + d2 }).abs() > eps);
+    }
+    if let (Some(c1), Some(c2)) = (cylinder(sa), cylinder(sb)) {
+        let d = axis_distance(c1, c2.origin());
+        let (small, large) = (c1.radius().min(c2.radius()), c1.radius().max(c2.radius()));
+        return Ok(c1.axis().cross(c2.axis()).length() <= PARALLEL
+            && (d > c1.radius() + c2.radius() + eps || d + small < large - eps));
+    }
+    if let (Some((normal, d)), Some(c)) = (plane(sa), cylinder(sb)) {
+        return plane_face_clear_of_cylinder(topo, a, normal, d, c, eps);
+    }
+    if let (Some(c), Some((normal, d))) = (cylinder(sa), plane(sb)) {
+        return plane_face_clear_of_cylinder(topo, b, normal, d, c, eps);
+    }
+    Ok(false)
+}
+
+/// The plane `normal · p = d` a planar carrier lies in.
+fn plane(surface: &FaceSurface) -> Option<(Vec3, f64)> {
+    match surface {
+        FaceSurface::Plane { normal, d } => Some((*normal, *d)),
+        FaceSurface::Cylinder(_)
+        | FaceSurface::Cone(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_)
+        | FaceSurface::Nurbs(_) => None,
+    }
+}
+
+fn cylinder(surface: &FaceSurface) -> Option<&CylindricalSurface> {
+    match surface {
+        FaceSurface::Cylinder(c) => Some(c),
+        FaceSurface::Plane { .. }
+        | FaceSurface::Cone(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_)
+        | FaceSurface::Nurbs(_) => None,
+    }
 }
 
 /// Distance from `p` to the axis of `c`.
@@ -201,7 +221,11 @@ fn plane_face_clear_of_cylinder(
             EdgeCurve::Circle(circle) if circle.normal().cross(c.axis()).length() <= PARALLEL => {
                 axis_distance(c, circle.center()) + circle.radius()
             }
-            _ => return Ok(false),
+            EdgeCurve::Circle(_)
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => return Ok(false),
         };
         reach = reach.max(far);
     }
@@ -236,7 +260,7 @@ fn face_mesh(
             ))
         })?;
     let mut tris = Vec::with_capacity(mesh.indices.len() / 3);
-    let mut uses: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut uses: DetHashMap<(u32, u32), usize> = DetHashMap::default();
     for tri in mesh.indices.chunks_exact(3) {
         tris.push([
             mesh.positions[tri[0] as usize],
