@@ -117,6 +117,7 @@ binding. No fuzz seed: the `modifier_ops` `Case` builds one stock with one
 bore and cannot express two pockets. The assembler refusals of turned
 bodies found along the way
 ([#2279](https://github.com/esaueng/remus/issues/2279)) were B367's
-rounding too and go with it. A plain closed
+rounding too and go with it, except two turned placements the review found
+still refused (recorded on the issue, which stays open). A plain closed
 cylinder is refused by the fold-removal pass before the gate
 ([#2280](https://github.com/esaueng/remus/issues/2280)).

@@ -15,8 +15,11 @@ cylinder they only touch, now 1e-18. The last two were measured on the B369
 review's bodies (a 3 × 3 pocket beside a round one at t = 0.1, and a
 filleted pocket beside a round one at t = 0.5). That displacement made the
 [B369](#b369) crossing check refuse legal contacts at 1e-3, depending on the
-turn about z. The rounding was also the cause of
-[#2279](https://github.com/esaueng/remus/issues/2279), where the assembler
+turn about z. The rounding was also the cause of the refusals reported in
+[#2279](https://github.com/esaueng/remus/issues/2279) (which stays open: the
+review of this change found two turned placements still refused before the
+gate, the skew bores at 1e3 and the rounded-rect body with a pocket, top
+open, about one skew axis, as on `main`), where the assembler
 refused some turned cylinder bodies at every thickness ("cylindrical face
 boundary is diagonal or degenerate in parameter space"). The turned opposed
 pockets at 1e3 and the turned side-by-side pockets at every scale and angle
