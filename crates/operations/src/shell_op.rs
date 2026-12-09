@@ -275,8 +275,10 @@ impl ShellOutcomeWithEvolution {
 /// Returns [`crate::OperationsError::Unsupported`] when the hollow body has
 /// no exact construction: a kept NURBS face, an opened face that is not planar, a free boundary
 /// that lies in none of the opened faces' planes or does not close into a
-/// loop, or a result that comes back open, invalid or enclosing no volume.
-/// Any failure rolls the topology back.
+/// loop, or a result that comes back open, invalid, enclosing no volume, or
+/// with a cavity skin that passes through itself (two walls of the source
+/// closer than twice the thickness, such as pockets facing each other across
+/// a thin web). Any failure rolls the topology back.
 pub fn shell(
     topo: &mut Topology,
     solid: SolidId,
@@ -649,15 +651,20 @@ fn shell_with_evolution_impl(
         // with shared topology through the same `inner_pos` pool. All other
         // curved–curved or oblique junctions keep the miter and meet the
         // tolerance gate below.
+        // Both start from the stored outer point: the point rebuilt from
+        // the key carries up to half a grid step (5e-8 absolute) of
+        // rounding, which moved every inner vertex by that much whatever
+        // the part's size and put small hollows off their carriers (B367).
+        let outer_exact = outer_rep.get(&key).copied().unwrap_or(outer_pt);
         let inner = if let Some(exact) = exact_coaxial_bore_inner_point(
             vertex_contributors.get(&key),
-            outer_rep.get(&key).copied().unwrap_or(outer_pt),
+            outer_exact,
             thickness,
             tol.linear,
         ) {
             exact
         } else {
-            compute_miter_offset(outer_pt, &unique, thickness)
+            compute_miter_offset(outer_exact, &unique, thickness)
         };
         inner_pos.insert(key, inner);
     }
@@ -1575,6 +1582,11 @@ fn point_in_loop(poly: &[Point3], p: Point3, u: Vec3, v: Vec3) -> bool {
 /// validator accept the result, while its mesh is open: a hole of the
 /// cavity's cap crosses the cap's outer loop, or an inner wire breaks the
 /// cap's nesting parity, and the cavity component is not a closed surface.
+///
+/// Two inner faces that share no edge can also pass through each other with
+/// every face and component still valid: two pockets facing each other
+/// across a web thinner than twice the thickness (B369). That crossing is
+/// refused by [`cavity_crossing::refuse_crossing_cavity_faces`].
 fn gate(
     topo: &Topology,
     solid: SolidId,
@@ -1604,6 +1616,7 @@ fn gate(
             detail.join("; ")
         )));
     }
+    cavity_crossing::refuse_crossing_cavity_faces(topo, cavity_skin)?;
 
     let volume = crate::measure::solid_volume(topo, solid, VOLUME_DEFLECTION)?;
     if !volume.is_finite() || volume <= 0.0 {
@@ -1685,6 +1698,7 @@ fn sort_edges_into_loops(
     Ok(loops)
 }
 
+mod cavity_crossing;
 #[cfg(test)]
 mod tests;
 

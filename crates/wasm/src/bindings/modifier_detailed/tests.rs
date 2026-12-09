@@ -594,6 +594,63 @@ fn shell_twin_keeps_the_legacy_exact_only_refusal_and_discloses_opt_in() {
     assert_eq!(batch[1]["ok"], disclosed);
 }
 
+/// A 10 x 10 x 6 box with a blind r1.5 pocket from its top (floor at 3.25)
+/// and one from its bottom (roof at 2.75), 0.5 apart (B369).
+fn opposed_pockets(kernel: &mut RemusKernel) -> u32 {
+    use remus_math::mat::Mat4;
+    use remus_operations::boolean::{BooleanOp, boolean};
+    use remus_operations::primitives::{make_box, make_cylinder};
+    use remus_operations::transform::transform_solid;
+
+    let topo = kernel.topo_mut();
+    let stock = make_box(topo, 10.0, 10.0, 6.0).unwrap();
+    let top = make_cylinder(topo, 1.5, 3.75).unwrap();
+    transform_solid(topo, top, &Mat4::translation(4.75, 5.0, 3.25)).unwrap();
+    let body = boolean(topo, BooleanOp::Cut, stock, top).unwrap();
+    let bottom = make_cylinder(topo, 1.5, 3.75).unwrap();
+    transform_solid(topo, bottom, &Mat4::translation(5.25, 5.0, -1.0)).unwrap();
+    solid_id_to_u32(boolean(topo, BooleanOp::Cut, body, bottom).unwrap())
+}
+
+/// Past half the web the pockets' widened skins cross: the shell twin, the
+/// legacy batch op and the batch twin all refuse alike and roll back, while
+/// a legal thickness still hollows.
+#[test]
+fn shell_twin_refuses_a_crossing_cavity_skin_like_the_legacy_op() {
+    let mut kernel = RemusKernel::new();
+    let solid = opposed_pockets(&mut kernel);
+    let before = live_counts(&kernel);
+
+    let refused = envelope(kernel.shell_detailed_impl(solid, 0.4, &[], None));
+    assert_eq!(refused["status"], "error", "{refused}");
+    assert!(
+        refused["details"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cavity skin crosses itself"),
+        "{refused}"
+    );
+    assert_eq!(live_counts(&kernel), before);
+    let legacy = batch_v2(
+        &mut kernel,
+        &json!([{"op": "shell", "args": {"solid": solid, "thickness": 0.4}}]),
+    );
+    let legacy_error = &legacy[0]["error"];
+    assert_eq!(refused["code"].as_str().unwrap(), v2_code(legacy_error));
+    assert_eq!(refused["category"], legacy_error["category"]);
+    assert_eq!(live_counts(&kernel), before);
+
+    let batch = batch_v2(
+        &mut kernel,
+        &json!([{"op": "shellDetailed", "args": {"solid": solid, "thickness": 0.4}}]),
+    );
+    assert_eq!(batch[0]["ok"], refused);
+    assert_eq!(live_counts(&kernel), before);
+
+    let built = envelope(kernel.shell_detailed_impl(solid, 0.2, &[], None));
+    assert_eq!(built["status"], "ok", "{built}");
+}
+
 #[test]
 fn offset_exact_only_refuses_sampled_nurbs_before_touching_topology() {
     let mut kernel = RemusKernel::new();
