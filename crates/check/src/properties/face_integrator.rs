@@ -3120,15 +3120,21 @@ fn full_revolution_hole_vs<S: ParametricSurface>(
         // Such a ring is no latitude (B371: a sphere band's tilted rim read
         // as the latitude of its seam vertex clipped the band there, and the
         // rim was subtracted again as a pocket, 5e-3 relative short). Its
-        // curve must keep the same `v`, to the same spread; the entry stays
-        // the vertices' mean, so a latitude ring reads as before.
+        // curve must keep one `v`, to the same spread; the entry stays the
+        // vertices' mean, so a latitude ring reads as before. The curve is
+        // judged on its own samples: a vertex may sit off its curve by its
+        // tolerance, which on a small sphere is more than this spread in `v`
+        // (2e-8 on an r 0.006 sphere is 3.8e-6 rad), and counting it would
+        // decline a true latitude ring.
         let Ok(curve) = crate::util::wire_polygon_curve_sampled(topo, wid, 16, 4) else {
             continue;
         };
-        let (lo, hi) = curve.iter().fold((v_min, v_max), |(lo, hi), &p| {
-            let (_, v) = surface.project_point(p);
-            (lo.min(v), hi.max(v))
-        });
+        let (lo, hi) = curve
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &p| {
+                let (_, v) = surface.project_point(p);
+                (lo.min(v), hi.max(v))
+            });
         if hi - lo > 1e-6 {
             continue;
         }

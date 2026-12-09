@@ -839,3 +839,140 @@ fn framed_collar_reads_its_winding_in_the_meshed_chart() {
         }
     }
 }
+
+/// The ball between its equator and the latitude `z = 3 s`, built by hand:
+/// the equator one closed circle edge, the upper rim `arcs` edges of one
+/// circle, each of the rim's vertices lifted `lift` off the curve, inside
+/// the vertex's own tolerance.
+fn build_latitude_segment(arcs: usize, lift: f64, s: f64) -> (Topology, SolidId) {
+    use remus_math::curves::Circle3D;
+    use remus_math::surfaces::SphericalSurface;
+    use remus_topology::edge::{Edge, EdgeCurve};
+    use remus_topology::face::Face;
+    use remus_topology::shell::Shell;
+    use remus_topology::solid::Solid;
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::{OrientedEdge, Wire};
+
+    let mut topo = Topology::new();
+    let (radius, height) = (R * s, 3.0 * s);
+    let axis = Vec3::new(0.0, 0.0, 1.0);
+    let mut wires = Vec::new();
+    for (z, rho, count, dz) in [
+        (0.0, radius, 1, 0.0),
+        (
+            height,
+            (radius * radius - height * height).sqrt(),
+            arcs,
+            lift,
+        ),
+    ] {
+        let circle = Circle3D::new_with_ref(
+            Point3::new(0.0, 0.0, z),
+            axis,
+            rho,
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let angles: Vec<f64> = (0..=count)
+            .map(|i| 2.0 * PI * i as f64 / count as f64)
+            .collect();
+        let vertices: Vec<_> = angles[..count]
+            .iter()
+            .map(|&a| {
+                let on_curve = circle.evaluate(a);
+                topo.add_vertex(Vertex::new(
+                    Point3::new(on_curve.x(), on_curve.y(), on_curve.z() + dz),
+                    1e-7,
+                ))
+            })
+            .collect();
+        let edges: Vec<_> = (0..count)
+            .map(|i| {
+                let mut edge = Edge::new(
+                    vertices[i],
+                    vertices[(i + 1) % count],
+                    EdgeCurve::Circle(circle.clone()),
+                );
+                edge.set_trim(Some((angles[i], angles[i + 1])));
+                topo.add_edge(edge)
+            })
+            .collect();
+        let forward = Wire::new(
+            edges.iter().map(|&e| OrientedEdge::new(e, true)).collect(),
+            true,
+        )
+        .unwrap();
+        let backward = Wire::new(
+            edges
+                .iter()
+                .rev()
+                .map(|&e| OrientedEdge::new(e, false))
+                .collect(),
+            true,
+        )
+        .unwrap();
+        wires.push((topo.add_wire(forward), topo.add_wire(backward)));
+    }
+    let bottom = topo.add_face(Face::new(
+        wires[0].1,
+        vec![],
+        FaceSurface::Plane {
+            normal: Vec3::new(0.0, 0.0, -1.0),
+            d: 0.0,
+        },
+    ));
+    let top = topo.add_face(Face::new(
+        wires[1].0,
+        vec![],
+        FaceSurface::Plane {
+            normal: axis,
+            d: height,
+        },
+    ));
+    let sphere = SphericalSurface::with_axis(Point3::new(0.0, 0.0, 0.0), radius, axis).unwrap();
+    let side = topo.add_face(Face::new(
+        wires[0].0,
+        vec![wires[1].1],
+        FaceSurface::Sphere(sphere),
+    ));
+    let shell = topo.add_shell(Shell::new(vec![side, bottom, top]).unwrap());
+    let body = topo.add_solid(Solid::new(shell, vec![]));
+    (topo, body)
+}
+
+/// Review of #2278: a latitude rim is judged by its curve, not by how far a
+/// vertex sits off it. On an r 0.006 sphere a seam vertex 2e-8 off its rim
+/// (inside the vertex's 1e-7 tolerance) is 3.8e-6 rad of latitude away, and
+/// counting it in the rim's spread declined a true latitude ring: the band
+/// then ran on to the pole, 59 % high. The ring's own samples decide, for a
+/// rim of one closed edge and for one of four arcs alike.
+#[test]
+fn latitude_rim_with_a_seam_vertex_off_its_curve_still_clips_the_band() {
+    for (arcs, s, lift) in [
+        (1, 1e-3, 0.0),
+        (1, 1e-3, 2e-8),
+        (1, 1e-3, -2e-8),
+        (4, 1e-3, 2e-8),
+        (1, 1.0, 2e-8),
+        (4, 1.0, 2e-8),
+    ] {
+        let what =
+            format!("latitude segment, {arcs} arc(s), scale {s:e}, vertices lifted {lift:e}");
+        let (topo, body) = build_latitude_segment(arcs, lift, s);
+        // pi (R^2 h - h^3 / 3) for the segment from the equator to z = h.
+        let expected = PI * (R * R * 3.0 - 9.0) * s.powi(3);
+        for tolerance in [1e-2, 1e-4] {
+            let volume = solid_volume(&topo, body, tolerance * s).unwrap();
+            assert!(
+                (volume - expected).abs() <= 1e-4 * expected,
+                "{what}: solid_volume({tolerance:e}) {volume:e}, closed form {expected:e}"
+            );
+        }
+        let mass = mass_properties(&topo, body).unwrap().mass;
+        assert!(
+            (mass - expected).abs() <= 1e-4 * expected,
+            "{what}: mass_properties {mass:e}, closed form {expected:e}"
+        );
+    }
+}
