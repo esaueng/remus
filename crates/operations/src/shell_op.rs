@@ -1036,15 +1036,8 @@ fn shell_with_evolution_impl(
     if boundary_edge_ids.is_empty() {
         // No open boundary — shell is already closed (no open faces, or all faces present).
         let quality = quality_of(&sampled, approximation);
-        return finish_shell(
-            topo,
-            solid,
-            evolution,
-            tol.linear,
-            thickness,
-            &planar_fold_sources,
-        )
-        .map(|(solid, evolution)| (solid, evolution, quality));
+        return finish_shell(topo, solid, evolution, tol.linear, &planar_fold_sources)
+            .map(|(solid, evolution)| (solid, evolution, quality));
     }
 
     // Determine the oriented direction of each boundary edge relative to its
@@ -1240,15 +1233,8 @@ fn shell_with_evolution_impl(
     *topo.shell_mut(shell_id)? = new_shell;
 
     let quality = quality_of(&sampled, approximation);
-    finish_shell(
-        topo,
-        solid,
-        evolution,
-        tol.linear,
-        thickness,
-        &planar_fold_sources,
-    )
-    .map(|(solid, evolution)| (solid, evolution, quality))
+    finish_shell(topo, solid, evolution, tol.linear, &planar_fold_sources)
+        .map(|(solid, evolution)| (solid, evolution, quality))
 }
 
 /// Largest distance from `points` to `carrier`, via projection + evaluation.
@@ -1454,12 +1440,11 @@ fn finish_shell(
     solid: SolidId,
     mut evolution: crate::evolution::EvolutionMap,
     tolerance: f64,
-    thickness: f64,
     planar_fold_sources: &HashSet<usize>,
 ) -> Result<(SolidId, crate::evolution::EvolutionMap), crate::OperationsError> {
     if planar_fold_sources.is_empty() {
         let cavity = cavity_skin(topo, &evolution);
-        return Ok((gate(topo, solid, &cavity, thickness)?, evolution));
+        return Ok((gate(topo, solid, &cavity)?, evolution));
     }
     let removable_faces: Vec<_> = evolution
         .generated
@@ -1477,7 +1462,7 @@ fn finish_shell(
     .map_err(|error| unsupported(format!("self-intersection removal failed: {error}")))?;
     if removal.removed_faces.is_empty() {
         let cavity = cavity_skin(topo, &evolution);
-        return Ok((gate(topo, removal.solid, &cavity, thickness)?, evolution));
+        return Ok((gate(topo, removal.solid, &cavity)?, evolution));
     }
 
     let removed: HashSet<_> = removal
@@ -1499,7 +1484,7 @@ fn finish_shell(
         .retain(|output, _| !removed.contains(output));
 
     let cavity = cavity_skin(topo, &evolution);
-    Ok((gate(topo, removal.solid, &cavity, thickness)?, evolution))
+    Ok((gate(topo, removal.solid, &cavity)?, evolution))
 }
 
 /// The inner-skin faces of a shell result, by construction: the faces the
@@ -1601,7 +1586,6 @@ fn gate(
     topo: &Topology,
     solid: SolidId,
     cavity_skin: &[FaceId],
-    thickness: f64,
 ) -> Result<SolidId, crate::OperationsError> {
     let edge_uses = remus_topology::explorer::edge_to_face_map(topo, solid)?;
     let free = edge_uses.values().filter(|f| f.len() < 2).count();
@@ -1627,7 +1611,7 @@ fn gate(
             detail.join("; ")
         )));
     }
-    cavity_crossing::refuse_crossing_cavity_faces(topo, cavity_skin, thickness)?;
+    cavity_crossing::refuse_crossing_cavity_faces(topo, cavity_skin)?;
 
     let volume = crate::measure::solid_volume(topo, solid, VOLUME_DEFLECTION)?;
     if !volume.is_finite() || volume <= 0.0 {

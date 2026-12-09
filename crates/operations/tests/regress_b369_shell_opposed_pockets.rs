@@ -16,9 +16,20 @@
 //!
 //! Fix: the shell's closing gate refuses a cavity skin two of whose faces,
 //! sharing no edge, pass through each other (`shell_op/cavity_crossing.rs`),
-//! typed, with the source unchanged. Up to and at half the web (0.25, where
-//! the floor and roof touch in one plane) the hollow still builds, valid and
-//! closed, against its closed form.
+//! typed, with the source unchanged, deciding each pair from its carriers
+//! and exact boundaries. The first fix compared chordal meshes, and its
+//! review found crossings shallower than the chord error passing (two
+//! pockets side by side across a 0.2 web, their walls crossing radially by
+//! 1e-5 to 1e-4, depending on where the cylinder seam fell) and a contact
+//! margin that did not shrink with the body (every t in (0.25, 0.2508] s
+//! built at scale 1e-3). Both witnesses are pinned here at every scale.
+//!
+//! The contact margin is 1e-8 of the cavity skin's box diagonal (about
+//! 1.45e-7 s on the opposed pockets, 1.5e-7 s side by side), widened only to
+//! twice the faces' own placement error where that is larger: in the turned
+//! frame at 1e-3, where the miter grid (B367) scatters the rims of each
+//! pocket wall by about 2e-8 absolute, no crossing shallower than that is
+//! told from a contact.
 
 #![allow(
     clippy::unwrap_used,
@@ -28,7 +39,7 @@
     missing_docs
 )]
 
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
 use remus_math::mat::Mat4;
@@ -46,8 +57,10 @@ use remus_operations::validate::{Severity, validate_solid};
 use remus_topology::Topology;
 use remus_topology::solid::SolidId;
 
+const SCALES: [f64; 3] = [1e-3, 1.0, 1e3];
+
 /// Where a body is put after it is built at scale `s`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Place {
     Origin,
     Moved,
@@ -68,16 +81,24 @@ impl Place {
     }
 }
 
-/// The placements run at scale `s`. The turned body at 1e3 is left out: the
-/// shell's assembler refuses it at every thickness, legal or not ("cylindrical
-/// face boundary is diagonal or degenerate in parameter space"), before the
-/// gate this regression covers is reached (#2279).
+/// The placements the opposed pockets run at, scale `s`. The turned body at
+/// 1e3 is left out: the shell's assembler refuses it at every thickness,
+/// legal or not ("cylindrical face boundary is diagonal or degenerate in
+/// parameter space"), before the gate this regression covers (#2279).
 fn places(s: f64) -> &'static [Place] {
     if s > 1.0 {
         &[Place::Origin, Place::Moved]
     } else {
         &[Place::Origin, Place::Moved, Place::Turned]
     }
+}
+
+/// Whether the shell assembles the turned side-by-side body at scale `s`
+/// and angle `ang` at all (#2279 refuses the rest at every thickness).
+fn turned_side_by_side_assembles(s: f64, ang: f64) -> bool {
+    let near = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b.abs();
+    let diagonal = near(ang, FRAC_PI_4);
+    (near(s, 1.0) && diagonal) || (near(s, 1e-3) && !diagonal)
 }
 
 fn moved(topo: &mut Topology, solid: SolidId, m: Mat4) {
@@ -106,6 +127,49 @@ fn source_volume() -> f64 {
 fn hollow_volume(t: f64) -> f64 {
     let cavity = (10.0 - 2.0 * t).powi(2) * (6.0 - 2.0 * t) - 2.0 * PI * (1.5 + t).powi(2) * 2.75;
     source_volume() - cavity
+}
+
+/// The review's second witness: the box with an r1.5 pocket from its top
+/// (floor at z = 2) and one from its bottom (roof at z = 4), axes 3.2 apart
+/// along the direction at angle `ang` about the box's centre, so a 0.2 web
+/// stands between their walls. Shelled at `(0.2 + overlap) / 2`, the widened
+/// walls cross radially by `overlap` over a height of about 2.2.
+fn side_by_side(topo: &mut Topology, s: f64, ang: f64, place: Place) -> SolidId {
+    let (dx, dy) = (1.6 * ang.cos(), 1.6 * ang.sin());
+    let stock = make_box(topo, 10.0 * s, 10.0 * s, 6.0 * s).unwrap();
+    let top = make_cylinder(topo, 1.5 * s, 5.0 * s).unwrap();
+    moved(
+        topo,
+        top,
+        Mat4::translation((5.0 - dx) * s, (5.0 - dy) * s, 2.0 * s),
+    );
+    let body = boolean(topo, BooleanOp::Cut, stock, top).unwrap();
+    let bottom = make_cylinder(topo, 1.5 * s, 5.0 * s).unwrap();
+    moved(
+        topo,
+        bottom,
+        Mat4::translation((5.0 + dx) * s, (5.0 + dy) * s, -s),
+    );
+    let body = boolean(topo, BooleanOp::Cut, body, bottom).unwrap();
+    moved(topo, body, place.matrix(s));
+    body
+}
+
+fn side_source_volume() -> f64 {
+    600.0 - 2.0 * PI * 1.5f64.powi(2) * 4.0
+}
+
+/// The side-by-side box hollowed at `t` while the widened walls do not
+/// overlap (t <= 0.1): the box shrunk by `t` less both pockets widened to
+/// `1.5 + t`, each 4 deep.
+fn side_hollow_volume(t: f64) -> f64 {
+    let cavity = (10.0 - 2.0 * t).powi(2) * (6.0 - 2.0 * t) - 2.0 * PI * (1.5 + t).powi(2) * 4.0;
+    side_source_volume() - cavity
+}
+
+/// The thickness at which the side-by-side walls overlap by `overlap`.
+fn side_thickness(overlap: f64) -> f64 {
+    f64::midpoint(0.2, overlap)
 }
 
 /// A second witness of the class, not a box with round pockets: an r6 h6
@@ -163,20 +227,46 @@ fn classify(topo: &Topology, solid: SolidId, p: Point3) -> PointClassification {
     classify_point(topo, solid, p, &ClassifyOptions::default()).unwrap()
 }
 
-/// `shell` refuses typed, names the crossing, and leaves the source alone.
-fn assert_refused(topo: &mut Topology, body: SolidId, t: f64, what: &str) {
+/// `shell` refuses typed with `phrase` in its reason and leaves the source
+/// alone.
+fn assert_refused_as(topo: &mut Topology, body: SolidId, t: f64, phrase: &str, what: &str) {
     let before = remus_io::arena_io::serialize_solid(topo, body).unwrap();
     let err = shell(topo, body, t, &[]).expect_err(what);
     let OperationsError::Unsupported { operation, reason } = &err else {
         panic!("{what}: expected a typed Unsupported refusal, got {err}");
     };
     assert_eq!(*operation, "shell", "{what}");
-    assert!(
-        reason.contains("cavity skin crosses itself"),
-        "{what}: {reason}"
-    );
+    assert!(reason.contains(phrase), "{what}: {reason}");
     let after = remus_io::arena_io::serialize_solid(topo, body).unwrap();
     assert_eq!(before, after, "{what}: the refusal changed the source");
+}
+
+/// `shell` refuses typed, names the crossing, and leaves the source alone.
+fn assert_refused(topo: &mut Topology, body: SolidId, t: f64, what: &str) {
+    assert_refused_as(topo, body, t, "cavity skin crosses itself", what);
+}
+
+/// The hollow is strictly valid beyond B368, closed, and of the expected
+/// mass to `bound` (relative).
+fn assert_hollow(
+    topo: &mut Topology,
+    body: SolidId,
+    t: f64,
+    s: f64,
+    expected: f64,
+    bound: f64,
+    what: &str,
+) -> SolidId {
+    let hollow = shell(topo, body, t, &[]).expect(what);
+    let errors = strict_errors_beyond_disconnection(topo, hollow);
+    assert!(errors.is_empty(), "{what}: {errors:?}");
+    assert_closed_mesh(topo, hollow, s, what);
+    let m = mass_properties(topo, hollow).unwrap().mass;
+    assert!(
+        (m - expected).abs() < bound * expected,
+        "{what}: mass {m} vs {expected}"
+    );
+    hollow
 }
 
 /// The base bodies are sound: the defect is the shell's.
@@ -188,6 +278,16 @@ fn base_bodies_are_valid_closed_and_measured() {
     assert_closed_mesh(&topo, body, 1.0, "box base");
     let v = solid_volume(&topo, body, 1e-3).unwrap();
     assert!((v - source_volume()).abs() < 1e-9 * source_volume(), "{v}");
+
+    for ang in [0.0, 0.3, FRAC_PI_4] {
+        let mut topo = Topology::new();
+        let body = side_by_side(&mut topo, 1.0, ang, Place::Origin);
+        assert!(validate_solid(&topo, body).unwrap().is_valid());
+        assert_closed_mesh(&topo, body, 1.0, "side-by-side base");
+        let v = solid_volume(&topo, body, 1e-3).unwrap();
+        let expected = side_source_volume();
+        assert!((v - expected).abs() < 1e-9 * expected, "{ang}: {v}");
+    }
 
     let mut topo = Topology::new();
     let body = mixed_pockets(&mut topo);
@@ -216,12 +316,30 @@ fn reviewed_input_refuses_with_the_source_unchanged() {
     assert_refused(&mut topo, body, 0.251, "box t=0.251");
 }
 
-/// Past half the web the pockets' skins cross at every scale and placement.
+/// Past half the web the pockets' skins cross at every scale and placement,
+/// down to a crossing of 2e-7 s (1.4 times the margin): the floor sits
+/// 2 (t - 0.25) s inside the other pocket's wall.
 #[test]
 fn opposed_pockets_refuse_past_half_the_web() {
-    for s in [1e-3, 1.0, 1e3] {
+    for s in SCALES {
         for &place in places(s) {
-            for t in [0.26, 0.3, 0.4] {
+            let ts: &[f64] = match (place, s < 1.0) {
+                // B367 scatters this frame's rims by about 2e-8 absolute, so
+                // its margin is twice that: crossings from 1e-6 s refuse.
+                (Place::Turned, true) => &[0.2505, 0.251, 0.26, 0.4],
+                // The turned skin's box is wider than the axis-aligned one.
+                (Place::Turned, false) => &[0.250_000_5, 0.250_002, 0.2505, 0.251, 0.26, 0.4],
+                _ => &[
+                    0.250_000_1,
+                    0.250_000_5,
+                    0.250_002,
+                    0.2505,
+                    0.251,
+                    0.26,
+                    0.4,
+                ],
+            };
+            for &t in ts {
                 let mut topo = Topology::new();
                 let body = opposed_pockets(&mut topo, s, place);
                 assert_refused(
@@ -240,19 +358,12 @@ fn opposed_pockets_refuse_past_half_the_web() {
 /// belong.
 #[test]
 fn opposed_pockets_hollow_exactly_up_to_half_the_web() {
-    for s in [1e-3, 1.0, 1e3] {
+    for s in SCALES {
         for &place in places(s) {
             for t in [0.1, 0.2, 0.24, 0.249, 0.25] {
                 let what = format!("box s={s} {place:?} t={t}");
                 let mut topo = Topology::new();
                 let body = opposed_pockets(&mut topo, s, place);
-                let hollow = shell(&mut topo, body, t * s, &[]).expect(&what);
-                let errors = strict_errors_beyond_disconnection(&topo, hollow);
-                assert!(errors.is_empty(), "{what}: {errors:?}");
-                assert_closed_mesh(&topo, hollow, s, &what);
-
-                let expected = hollow_volume(t) * s.powi(3);
-                let m = mass_properties(&topo, hollow).unwrap().mass;
                 // In the turned frame the inner skin keeps the rounding of
                 // the 1e-7 grid its vertices are placed from (B367): 1.8e-5
                 // relative at 1e-3, 3.2e-8 at 1.
@@ -261,7 +372,8 @@ fn opposed_pockets_hollow_exactly_up_to_half_the_web() {
                     (Place::Turned, false) => 1e-7,
                     _ => 1e-9,
                 };
-                assert!((m - expected).abs() < bound * expected, "{what}: mass {m}");
+                let expected = hollow_volume(t) * s.powi(3);
+                let hollow = assert_hollow(&mut topo, body, t * s, s, expected, bound, &what);
                 // `solid_volume` drifts below unit scale (B367).
                 if s >= 1.0 {
                     let v = solid_volume(&topo, hollow, 1e-3 * s).unwrap();
@@ -302,11 +414,115 @@ fn opposed_pockets_hollow_exactly_up_to_half_the_web() {
     }
 }
 
+/// The review's side-by-side witness: walls crossing radially by 3e-7 (twice
+/// the margin) to 1e-2 refuse whatever the angle, so wherever the cylinder
+/// seams fall, at every scale, in place and moved; turned where the shell
+/// assembles the body at all.
+#[test]
+fn side_by_side_pockets_refuse_any_overlap_past_the_margin() {
+    const OVERLAPS: [f64; 7] = [3e-7, 1e-6, 1e-5, 1e-4, 5e-4, 2e-3, 1e-2];
+    for s in SCALES {
+        for ang in [0.0, 0.3, FRAC_PI_4] {
+            for place in [Place::Origin, Place::Moved, Place::Turned] {
+                let overlaps: &[f64] = match place {
+                    Place::Turned if !turned_side_by_side_assembles(s, ang) => &[],
+                    // B367's rim scatter: overlaps from 5e-4 s refuse.
+                    Place::Turned if s < 1.0 => &OVERLAPS[4..],
+                    // The turned skin's box is wider (margin about 3.2e-7 s).
+                    Place::Turned => &OVERLAPS[1..],
+                    _ => &OVERLAPS,
+                };
+                for &overlap in overlaps {
+                    let mut topo = Topology::new();
+                    let body = side_by_side(&mut topo, s, ang, place);
+                    assert_refused(
+                        &mut topo,
+                        body,
+                        side_thickness(overlap) * s,
+                        &format!("side by side s={s} ang={ang} {place:?} overlap={overlap}"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Short of the walls meeting, and exactly at it, the side-by-side box
+/// hollows to its closed form.
+#[test]
+fn side_by_side_pockets_hollow_exactly_up_to_contact() {
+    for s in SCALES {
+        for ang in [0.0, 0.3, FRAC_PI_4] {
+            for place in [Place::Origin, Place::Moved, Place::Turned] {
+                if place == Place::Turned && !turned_side_by_side_assembles(s, ang) {
+                    continue;
+                }
+                let bound = match (place, s < 1.0) {
+                    (Place::Turned, true) => 1e-4,
+                    (Place::Turned, false) => 1e-7,
+                    _ => 1e-9,
+                };
+                for overlap in [-0.05, -0.01, 0.0] {
+                    let what = format!("side by side s={s} ang={ang} {place:?} overlap={overlap}");
+                    let t = side_thickness(overlap);
+                    let mut topo = Topology::new();
+                    let body = side_by_side(&mut topo, s, ang, place);
+                    let expected = side_hollow_volume(t) * s.powi(3);
+                    assert_hollow(&mut topo, body, t * s, s, expected, bound, &what);
+                }
+            }
+        }
+    }
+}
+
+/// The margin itself, the same fraction of the body at every scale: a
+/// crossing of about 0.7 of it (1e-7 s on bodies whose skin diagonal is
+/// about 15 s) is a contact and builds; 1.4 times it refuses (the opposed
+/// pockets at t = 0.250_000_1, above) and so does twice it (side by side at
+/// 3e-7, above).
+#[test]
+fn a_crossing_within_the_contact_margin_builds_at_every_scale() {
+    for s in SCALES {
+        for place in [Place::Origin, Place::Moved] {
+            let what = format!("box s={s} {place:?} t=0.25000005");
+            let t = 0.250_000_05;
+            let mut topo = Topology::new();
+            let body = opposed_pockets(&mut topo, s, place);
+            // The floor and roof overlap by 1e-7 over the lens of the two
+            // widened pockets (about 7.9), counted twice.
+            assert_hollow(
+                &mut topo,
+                body,
+                t * s,
+                s,
+                hollow_volume(t) * s.powi(3),
+                1e-8,
+                &what,
+            );
+
+            let overlap = 1e-7;
+            let what = format!("side by side s={s} {place:?} overlap={overlap}");
+            let t = side_thickness(overlap);
+            let mut topo = Topology::new();
+            let body = side_by_side(&mut topo, s, 0.3, place);
+            assert_hollow(
+                &mut topo,
+                body,
+                t * s,
+                s,
+                side_hollow_volume(t) * s.powi(3),
+                1e-8,
+                &what,
+            );
+        }
+    }
+}
+
 /// A rectangular pocket over a round one in a cylinder: the same class,
 /// refused past half its web and hollowed exactly below it.
 #[test]
 fn mixed_pockets_refuse_past_half_the_web_and_hollow_below_it() {
-    for t in [0.26, 0.4] {
+    for t in [0.250_000_5, 0.26, 0.4] {
         let mut topo = Topology::new();
         let body = mixed_pockets(&mut topo);
         assert_refused(&mut topo, body, t, &format!("cylinder t={t}"));
@@ -315,14 +531,90 @@ fn mixed_pockets_refuse_past_half_the_web_and_hollow_below_it() {
         let what = format!("cylinder t={t}");
         let mut topo = Topology::new();
         let body = mixed_pockets(&mut topo);
+        let expected = mixed_hollow_volume(t);
+        let hollow = assert_hollow(&mut topo, body, t, 1.0, expected, 1e-9, &what);
+        let v = solid_volume(&topo, hollow, 1e-3).unwrap();
+        assert!((v - expected).abs() < 1e-7 * expected, "{what}: {v}");
+    }
+}
+
+/// A D-shaped pocket (half round, half square) over a round one, 0.5 of
+/// material between them: the D's half-round wall is a partial cylinder,
+/// bounded by two axial side lines, which the check decides exactly like a
+/// whole band. Past half the web the skins cross and the shell refuses;
+/// at exactly half the web the floor and roof only touch, and the hollow
+/// builds.
+#[test]
+fn a_partial_cylinder_is_decided_exactly() {
+    let d_pocket = |topo: &mut Topology| {
+        let stock = make_box(topo, 10.0, 10.0, 6.0).unwrap();
+        let round = make_cylinder(topo, 1.5, 3.75).unwrap();
+        moved(topo, round, Mat4::translation(4.75, 5.0, 3.25));
+        let square = make_box(topo, 1.5, 3.0, 3.75).unwrap();
+        moved(topo, square, Mat4::translation(4.75, 3.5, 3.25));
+        let tool = boolean(topo, BooleanOp::Fuse, round, square).unwrap();
+        let body = boolean(topo, BooleanOp::Cut, stock, tool).unwrap();
+        let bottom = make_cylinder(topo, 1.5, 3.75).unwrap();
+        moved(topo, bottom, Mat4::translation(5.25, 5.0, -1.0));
+        boolean(topo, BooleanOp::Cut, body, bottom).unwrap()
+    };
+    for t in [0.250_000_5, 0.26, 0.4] {
+        let mut topo = Topology::new();
+        let body = d_pocket(&mut topo);
+        assert_refused(&mut topo, body, t, &format!("D pocket t={t}"));
+    }
+    for t in [0.1, 0.2, 0.25] {
+        let what = format!("D pocket t={t}");
+        let mut topo = Topology::new();
+        let body = d_pocket(&mut topo);
         let hollow = shell(&mut topo, body, t, &[]).expect(&what);
         let errors = strict_errors_beyond_disconnection(&topo, hollow);
         assert!(errors.is_empty(), "{what}: {errors:?}");
         assert_closed_mesh(&topo, hollow, 1.0, &what);
-        let expected = mixed_hollow_volume(t);
-        let m = mass_properties(&topo, hollow).unwrap().mass;
-        assert!((m - expected).abs() < 1e-9 * expected, "{what}: mass {m}");
-        let v = solid_volume(&topo, hollow, 1e-3).unwrap();
-        assert!((v - expected).abs() < 1e-7 * expected, "{what}: {v}");
+    }
+}
+
+/// A blind bore from the side (r1 along x at y = 5.2, z = 3, ending at
+/// x = 7) beside a round pocket from the bottom (r1 at (5, 3), roof at
+/// z = 5), 0.2 of material between the two walls where they pass closest:
+/// two cylinders on skew axes are outside the pairs the check decides
+/// exactly, so once the two walls' skins come within reach of each other
+/// (from half the web, contact included) the shell refuses typed rather
+/// than passing them on an approximation; short of that it hollows as
+/// before.
+#[test]
+fn a_pair_the_check_cannot_decide_refuses_conservatively() {
+    let crossed = |topo: &mut Topology| {
+        let stock = make_box(topo, 10.0, 10.0, 6.0).unwrap();
+        let bore = make_cylinder(topo, 1.0, 8.0).unwrap();
+        moved(
+            topo,
+            bore,
+            Mat4::translation(-1.0, 5.2, 3.0) * Mat4::rotation_y(FRAC_PI_2),
+        );
+        let body = boolean(topo, BooleanOp::Cut, stock, bore).unwrap();
+        let pocket = make_cylinder(topo, 1.0, 6.0).unwrap();
+        moved(topo, pocket, Mat4::translation(5.0, 3.0, -1.0));
+        boolean(topo, BooleanOp::Cut, body, pocket).unwrap()
+    };
+    for t in [0.15, 0.3] {
+        let mut topo = Topology::new();
+        let body = crossed(&mut topo);
+        assert_refused_as(
+            &mut topo,
+            body,
+            t,
+            "could not be checked for crossing itself",
+            &format!("skew bores t={t}"),
+        );
+    }
+    for t in [0.02, 0.05] {
+        let what = format!("skew bores t={t}");
+        let mut topo = Topology::new();
+        let body = crossed(&mut topo);
+        let hollow = shell(&mut topo, body, t, &[]).expect(&what);
+        let errors = strict_errors_beyond_disconnection(&topo, hollow);
+        assert!(errors.is_empty(), "{what}: {errors:?}");
+        assert_closed_mesh(&topo, hollow, 1.0, &what);
     }
 }

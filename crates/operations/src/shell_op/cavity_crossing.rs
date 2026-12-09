@@ -12,52 +12,162 @@
 //! component) accepts the body, which then counts the overlap of the two
 //! widened pockets twice.
 //!
-//! The check meshes the inner faces that could meet and looks for a mesh
-//! edge of one that pierces a triangle of the other. Only pairs that share
-//! no vertex are compared (neighbours meet along their common edges by
-//! construction, and a fold between neighbours is the strict validator's to
-//! report). A pair is meshed only when its conservative face boxes touch
-//! and its carriers do not already keep it apart (parallel distinct planes,
-//! cylinders on parallel axes with disjoint or nested sections, a plane
-//! clear of a cylinder it runs along, or a planar face across a cylinder's
-//! axis lying wholly inside it), so an ordinary hollow (a box, a pocketed
-//! block or cylinder) meshes nothing here.
+//! Only pairs of inner faces that share no vertex are compared (neighbours
+//! meet along their common edges by construction, and a fold between
+//! neighbours is the strict validator's to report). Exact certificates clear
+//! most pairs first: face boxes apart, parallel planes, one face's box wholly
+//! on one side of the other's plane or wholly inside or outside its cylinder
+//! or sphere, cylinders on parallel axes with disjoint or nested sections.
 //!
-//! A piercing counts only when it is a crossing, not a contact: both ends of
-//! the piercing edge lie off the triangle's plane by more than `eps`, and the
-//! piercing point lies more than `eps` inside the pierced face's own mesh
-//! boundary. Two skins that touch (pocket floor and roof coplanar at exactly
-//! half the web, or a floor resting on the rim of a wall) therefore pass.
-//! The meshes are chordal, so a crossing shallower than the chord error can
-//! go unseen, and two curved skins closer than twice the deflection could be
-//! read as crossing; the deflection is a small fraction of both the body and
-//! the thickness to keep that band narrow.
+//! The pairs left are decided from the carriers and the faces' exact
+//! boundaries, with no meshing: a plane with a plane (their common line), a
+//! plane square to a cylindrical band's axis (a circle), a plane along the
+//! axis (two rulings), and two bands on parallel axes (their sections'
+//! crossing). A band is a cylinder face bounded by two rims, whole (closed by
+//! a seam) or partial (between two axial side lines, as a fillet corner is).
+//! The intersection curve is cut wherever it enters or leaves the
+//! neighbourhood of a boundary edge (lines and coplanar arcs on a plane, the
+//! rims and side lines of a band), and each piece is classified once, so the
+//! answer does not depend on any sampling, mesh or seam.
+//!
+//! A crossing must be deeper than the contact margin `m`, a fixed fraction
+//! ([`CONTACT`]) of the skin's extent: each face must reach more than `m`
+//! past the other's carrier, measured along that carrier's normal. Skins that
+//! only touch (a pocket floor and roof coplanar at exactly half the web, two
+//! widened pocket walls tangent) or overlap by no more than `m` pass; every
+//! deeper overlap refuses. A pair outside those four kinds (a cone, sphere,
+//! torus or NURBS face, a cylinder face bounded otherwise, a plane oblique to
+//! a band, two bands on skew axes) that no certificate clears is refused as
+//! undecidable rather than passed on an approximation.
+
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use remus_math::aabb::Aabb3;
 use remus_math::compact_sort::CompactSort;
 use remus_math::det_hash::{DetHashMap, DetHashSet};
 use remus_math::surfaces::CylindricalSurface;
-use remus_math::tolerance::Tolerance;
-use remus_math::vec::Point3;
-use remus_math::vec::Vec3;
+use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
 use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::wire::WireId;
 
-/// One inner face's mesh: triangles and the face's own boundary segments.
-struct FaceMesh {
-    tris: Vec<[Point3; 3]>,
-    boundary: Vec<(Point3, Point3)>,
+/// Penetration up to this fraction of the cavity skin's box diagonal is a
+/// contact, not a crossing, at every scale.
+const CONTACT: f64 = 1e-8;
+
+/// Rims of one band are told apart, and checked on its axis, to this
+/// fraction of the skin's box diagonal.
+const CLUSTER: f64 = 1e-5;
+
+/// Directions closer than this are parallel for the carrier certificates.
+const PARALLEL: f64 = 1e-12;
+
+const ORIGIN: Point3 = Point3::new(0.0, 0.0, 0.0);
+
+type P2 = [f64; 2];
+
+/// A boundary edge of a planar face, in the face's own 2D frame.
+enum Edge2 {
+    Seg {
+        a: P2,
+        b: P2,
+    },
+    /// The arc from angle `start` counter-clockwise through `sweep`, from `a`
+    /// to `b` (the edge's vertices).
+    Arc {
+        c: P2,
+        r: f64,
+        start: f64,
+        sweep: f64,
+        a: P2,
+        b: P2,
+    },
+}
+
+/// A planar face: its plane `n · p = d`, a 2D frame on it, its boundary.
+struct Planar {
+    n: Vec3,
+    d: f64,
+    origin: Point3,
+    e1: Vec3,
+    e2: Vec3,
+    edges: Vec<Edge2>,
+    /// How far the face's vertices and arc centres stray from its plane.
+    err: f64,
+}
+
+/// A cylindrical band: the surface between two rims at axial heights
+/// `v0 < v1` measured from `origin` along `axis`, over the angles from
+/// `theta0` counter-clockwise through `span` about the axis in the frame
+/// `x`, `y` (a whole turn for a band closed by a seam, less for one bounded
+/// by two axial side lines).
+struct Band {
+    origin: Point3,
+    axis: Vec3,
+    x: Vec3,
+    y: Vec3,
+    r: f64,
+    v0: f64,
+    v1: f64,
+    theta0: f64,
+    span: f64,
+    /// How far the rims stray from one height each, from the axis, and from
+    /// the band's radius, and the side lines from the cylinder.
+    err: f64,
+}
+
+impl Band {
+    fn theta(&self, p: Point3) -> f64 {
+        let w = p - self.origin;
+        w.dot(self.y).atan2(w.dot(self.x))
+    }
+
+    fn point(&self, theta: f64, v: f64) -> Point3 {
+        self.origin
+            + self.axis * v
+            + self.x * (self.r * theta.cos())
+            + self.y * (self.r * theta.sin())
+    }
+
+    fn whole(&self) -> bool {
+        self.span >= TAU
+    }
+
+    /// The distance from a point of the cylinder at angle `theta` to the
+    /// nearer side line, the chord to it (infinite on a whole band), or a
+    /// negative value outside the band's angles.
+    fn side_clearance(&self, theta: f64) -> f64 {
+        if self.whole() {
+            return f64::INFINITY;
+        }
+        let rel = (theta - self.theta0).rem_euclid(TAU);
+        if rel > self.span {
+            return -1.0;
+        }
+        2.0 * self.r * (0.5 * rel.min(self.span - rel)).sin()
+    }
+}
+
+enum Shape {
+    Planar(Planar),
+    Band(Band),
+    /// A face the exact decision does not cover, named for the refusal.
+    Other(&'static str),
+}
+
+enum Verdict {
+    Apart,
+    Cross(Point3),
+    Undecided,
 }
 
 /// Refuse a cavity skin two of whose faces cross each other.
 ///
-/// `cavity` is the generated inner skin; `thickness` sets the meshing
-/// deflection together with the skin's extent.
+/// `cavity` is the generated inner skin.
 pub(super) fn refuse_crossing_cavity_faces(
     topo: &Topology,
     cavity: &[FaceId],
-    thickness: f64,
 ) -> Result<(), crate::OperationsError> {
     if cavity.len() < 2 {
         return Ok(());
@@ -71,10 +181,12 @@ pub(super) fn refuse_crossing_cavity_faces(
     let mut boxes: Vec<Aabb3> = Vec::with_capacity(cavity.len());
     let mut vertices: Vec<DetHashSet<usize>> = Vec::with_capacity(cavity.len());
     for &fid in cavity {
-        boxes.push(crate::measure::face_bounding_box(topo, fid)?);
-        let face = topo.face(fid)?;
+        boxes.push(match boundary_box(topo, fid)? {
+            Some(b) => b,
+            None => crate::measure::face_bounding_box(topo, fid)?,
+        });
         let mut set = DetHashSet::default();
-        for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        for wid in wires(topo, fid)? {
             for oe in topo.wire(wid)?.edges() {
                 let edge = topo.edge(oe.edge())?;
                 set.insert(edge.start().index());
@@ -89,51 +201,132 @@ pub(super) fn refuse_crossing_cavity_faces(
         skin_box = skin_box.union(*b);
     }
     let diag = (skin_box.max - skin_box.min).length();
-    let tol = Tolerance::new();
-    // The inner vertices carry the miter grid's rounding (B367) and the
-    // arithmetic of the placement; a contact is a contact within many times
-    // that, at every scale.
-    let eps = 16.0 * tol.linear.max(tol.relative * diag);
-    let deflection = (diag * 1e-4).min(thickness * 0.05).max(4.0 * eps);
+    let m = (CONTACT * diag).max(f64::MIN_POSITIVE);
 
-    let mut meshes: DetHashMap<usize, FaceMesh> = DetHashMap::default();
+    let mut shapes: DetHashMap<usize, Shape> = DetHashMap::default();
     for i in 0..cavity.len() {
         for j in (i + 1)..cavity.len() {
-            if !boxes_touch(&boxes[i], &boxes[j], eps)
+            let (a, b) = (cavity[i], cavity[j]);
+            if !boxes_touch(&boxes[i], &boxes[j], m)
                 || !vertices[i].is_disjoint(&vertices[j])
-                || carriers_apart(topo, cavity[i], cavity[j], eps)?
+                || carriers_apart(topo, a, b, m)?
+                || box_clear_of_carrier(topo, a, &boxes[j], m)?
+                || box_clear_of_carrier(topo, b, &boxes[i], m)?
             {
                 continue;
             }
             for k in [i, j] {
-                if let std::collections::hash_map::Entry::Vacant(slot) = meshes.entry(k) {
-                    slot.insert(face_mesh(topo, cavity[k], deflection)?);
+                if let std::collections::hash_map::Entry::Vacant(slot) = shapes.entry(k) {
+                    slot.insert(shape(topo, cavity[k], CLUSTER * diag)?);
                 }
             }
-            let (Some(a), Some(b)) = (meshes.get(&i), meshes.get(&j)) else {
+            let (Some(sa), Some(sb)) = (shapes.get(&i), shapes.get(&j)) else {
                 continue;
             };
-            if let Some(p) = meshes_cross(a, &boxes[j], b, &boxes[i], eps) {
-                return Err(super::unsupported(format!(
-                    "the shelled body's cavity skin crosses itself: two inner faces that share \
-                     no edge pass through each other near ({:.6}, {:.6}, {:.6}), so the cavity \
-                     would count the region between them twice; two walls of the source closer \
-                     than twice the thickness meet inside the cavity",
-                    p.x(),
-                    p.y(),
-                    p.z()
-                )));
+            match decide(sa, sb, &boxes[i], &boxes[j], m, diag) {
+                Verdict::Apart => {}
+                Verdict::Cross(p) => {
+                    return Err(super::unsupported(format!(
+                        "the shelled body's cavity skin crosses itself: two inner faces that \
+                         share no edge pass through each other near ({:.6}, {:.6}, {:.6}), so \
+                         the cavity would count the region between them twice; two walls of \
+                         the source closer than twice the thickness meet inside the cavity",
+                        p.x(),
+                        p.y(),
+                        p.z()
+                    )));
+                }
+                Verdict::Undecided => {
+                    return Err(super::unsupported(format!(
+                        "the shelled body's cavity skin could not be checked for crossing \
+                         itself: inner faces {} and {} share no edge and come within reach of \
+                         each other, and a {} with a {} is outside the pairs the check decides \
+                         exactly (planes with planes, a plane square to or along a cylindrical band, bands on \
+                         parallel axes)",
+                        a.index(),
+                        b.index(),
+                        kind(sa),
+                        kind(sb)
+                    )));
+                }
             }
         }
     }
     Ok(())
 }
 
-/// Directions closer than this are parallel for the carrier certificates.
-const PARALLEL: f64 = 1e-12;
+/// The box of a planar or cylindrical face's boundary, its circles taken
+/// whole, when that box holds the face: every point of a planar face, and of
+/// a cylindrical face bounded by axial lines and rims, lies on a segment
+/// between two of its boundary points. `None` for any other face.
+fn boundary_box(topo: &Topology, face: FaceId) -> Result<Option<Aabb3>, crate::OperationsError> {
+    let surface = topo.face(face)?.surface();
+    let axis = match surface {
+        FaceSurface::Plane { .. } => None,
+        FaceSurface::Cylinder(c) => Some(c.axis()),
+        FaceSurface::Cone(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_)
+        | FaceSurface::Nurbs(_) => return Ok(None),
+    };
+    let mut points: Vec<Point3> = Vec::new();
+    for wid in wires(topo, face)? {
+        for oe in topo.wire(wid)?.edges() {
+            let edge = topo.edge(oe.edge())?;
+            match edge.curve() {
+                EdgeCurve::Line => {
+                    points.push(topo.vertex(edge.start())?.point());
+                    points.push(topo.vertex(edge.end())?.point());
+                }
+                EdgeCurve::Circle(circle) => {
+                    if axis.is_some_and(|a| circle.normal().cross(a).length() > 1e-9) {
+                        return Ok(None);
+                    }
+                    // The arc's ends and each axis extreme it passes.
+                    let Ok((t0, t1)) = edge.strict_domain() else {
+                        return Ok(None);
+                    };
+                    let (lo, hi) = (t0.min(t1), t0.max(t1));
+                    let (u, v) = (circle.u_axis(), circle.v_axis());
+                    points.push(circle.evaluate(lo));
+                    points.push(circle.evaluate(hi));
+                    for (ui, vi) in [(u.x(), v.x()), (u.y(), v.y()), (u.z(), v.z())] {
+                        let peak = vi.atan2(ui);
+                        for t in [peak, peak + PI] {
+                            let t = lo + (t - lo).rem_euclid(TAU);
+                            if t <= hi {
+                                points.push(circle.evaluate(t));
+                            }
+                        }
+                    }
+                }
+                EdgeCurve::Ellipse(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::NurbsCurve(_) => return Ok(None),
+            }
+        }
+    }
+    Ok(Aabb3::try_from_points(points))
+}
 
-/// Whether the two faces' carriers alone keep them more than `eps` apart,
-/// so the pair needs no meshing: parallel distinct planes, cylinders on
+fn wires(topo: &Topology, face: FaceId) -> Result<Vec<WireId>, crate::OperationsError> {
+    let face = topo.face(face)?;
+    Ok(std::iter::once(face.outer_wire())
+        .chain(face.inner_wires().iter().copied())
+        .collect())
+}
+
+fn kind(shape: &Shape) -> &'static str {
+    match shape {
+        Shape::Planar(_) => "plane",
+        Shape::Band(_) => "cylindrical band",
+        Shape::Other(what) => what,
+    }
+}
+
+/// Whether the two faces' carriers alone keep them from crossing: parallel
+/// planes (apart, or coplanar and so at most in contact), cylinders on
 /// parallel axes whose sections are disjoint or nested, a plane parallel to
 /// a cylinder's axis and clear of it, or a planar face across a cylinder's
 /// axis lying wholly inside it (a pocket's floor inside the hollow's wall).
@@ -141,26 +334,80 @@ fn carriers_apart(
     topo: &Topology,
     a: FaceId,
     b: FaceId,
-    eps: f64,
+    m: f64,
 ) -> Result<bool, crate::OperationsError> {
     let (sa, sb) = (topo.face(a)?.surface(), topo.face(b)?.surface());
-    if let (Some((n1, d1)), Some((n2, d2))) = (plane(sa), plane(sb)) {
-        return Ok(n1.cross(n2).length() <= PARALLEL
-            && (if n1.dot(n2) > 0.0 { d1 - d2 } else { d1 + d2 }).abs() > eps);
+    if let (Some((n1, _)), Some((n2, _))) = (plane(sa), plane(sb)) {
+        return Ok(n1.cross(n2).length() <= PARALLEL);
     }
     if let (Some(c1), Some(c2)) = (cylinder(sa), cylinder(sb)) {
         let d = axis_distance(c1, c2.origin());
         let (small, large) = (c1.radius().min(c2.radius()), c1.radius().max(c2.radius()));
         return Ok(c1.axis().cross(c2.axis()).length() <= PARALLEL
-            && (d > c1.radius() + c2.radius() + eps || d + small < large - eps));
+            && (d > c1.radius() + c2.radius() + m || d + small < large - m));
     }
     if let (Some((normal, d)), Some(c)) = (plane(sa), cylinder(sb)) {
-        return plane_face_clear_of_cylinder(topo, a, normal, d, c, eps);
+        return plane_face_clear_of_cylinder(topo, a, normal, d, c, m);
     }
     if let (Some(c), Some((normal, d))) = (cylinder(sa), plane(sb)) {
-        return plane_face_clear_of_cylinder(topo, b, normal, d, c, eps);
+        return plane_face_clear_of_cylinder(topo, b, normal, d, c, m);
     }
     Ok(false)
+}
+
+/// Whether the box of another face lies wholly on one side of `face`'s
+/// carrier, farther than `m`: off its plane, or inside or outside its
+/// cylinder or sphere. A face in such a box cannot pass through `face`.
+fn box_clear_of_carrier(
+    topo: &Topology,
+    face: FaceId,
+    other: &Aabb3,
+    m: f64,
+) -> Result<bool, crate::OperationsError> {
+    let corners = (0..8).map(|k| {
+        Point3::new(
+            if k & 1 == 0 {
+                other.min.x()
+            } else {
+                other.max.x()
+            },
+            if k & 2 == 0 {
+                other.min.y()
+            } else {
+                other.max.y()
+            },
+            if k & 4 == 0 {
+                other.min.z()
+            } else {
+                other.max.z()
+            },
+        )
+    });
+    let centre = Point3::new(
+        0.5 * (other.min.x() + other.max.x()),
+        0.5 * (other.min.y() + other.max.y()),
+        0.5 * (other.min.z() + other.max.z()),
+    );
+    let half = 0.5 * (other.max - other.min).length();
+    Ok(match topo.face(face)?.surface() {
+        FaceSurface::Plane { normal, d } => {
+            let side: Vec<f64> = corners.map(|p| normal.dot(p - ORIGIN) - d).collect();
+            side.iter().all(|&s| s > m) || side.iter().all(|&s| s < -m)
+        }
+        FaceSurface::Cylinder(c) => {
+            corners
+                .into_iter()
+                .all(|p| axis_distance(c, p) < c.radius() - m)
+                || axis_distance(c, centre) - half > c.radius() + m
+        }
+        FaceSurface::Sphere(s) => {
+            corners
+                .into_iter()
+                .all(|p| (p - s.center()).length() < s.radius() - m)
+                || (centre - s.center()).length() - half > s.radius() + m
+        }
+        FaceSurface::Cone(_) | FaceSurface::Torus(_) | FaceSurface::Nurbs(_) => false,
+    })
 }
 
 /// The plane `normal · p = d` a planar carrier lies in.
@@ -198,12 +445,10 @@ fn plane_face_clear_of_cylinder(
     normal: Vec3,
     d: f64,
     c: &CylindricalSurface,
-    eps: f64,
+    m: f64,
 ) -> Result<bool, crate::OperationsError> {
     if normal.dot(c.axis()).abs() <= PARALLEL {
-        let o = c.origin();
-        let w = Vec3::new(o.x(), o.y(), o.z());
-        return Ok((normal.dot(w) - d).abs() > c.radius() + eps);
+        return Ok((normal.dot(c.origin() - ORIGIN) - d).abs() > c.radius() + m);
     }
     if normal.cross(c.axis()).length() > PARALLEL {
         return Ok(false);
@@ -229,132 +474,643 @@ fn plane_face_clear_of_cylinder(
         };
         reach = reach.max(far);
     }
-    Ok(reach < c.radius() - eps)
+    Ok(reach < c.radius() - m)
 }
 
-fn boxes_touch(a: &Aabb3, b: &Aabb3, eps: f64) -> bool {
-    a.min.x() <= b.max.x() + eps
-        && b.min.x() <= a.max.x() + eps
-        && a.min.y() <= b.max.y() + eps
-        && b.min.y() <= a.max.y() + eps
-        && a.min.z() <= b.max.z() + eps
-        && b.min.z() <= a.max.z() + eps
+fn boxes_touch(a: &Aabb3, b: &Aabb3, m: f64) -> bool {
+    a.min.x() <= b.max.x() + m
+        && b.min.x() <= a.max.x() + m
+        && a.min.y() <= b.max.y() + m
+        && b.min.y() <= a.max.y() + m
+        && a.min.z() <= b.max.z() + m
+        && b.min.z() <= a.max.z() + m
 }
 
-fn tri_box(t: &[Point3; 3]) -> Aabb3 {
-    Aabb3::from_points(t.iter().copied())
+/// The exact model of a face, or what kind of face it is if it has none.
+fn shape(topo: &Topology, fid: FaceId, cluster: f64) -> Result<Shape, crate::OperationsError> {
+    let wires = wires(topo, fid)?;
+    Ok(match topo.face(fid)?.surface() {
+        FaceSurface::Plane { normal, d } => planar(topo, &wires, *normal, *d)?,
+        FaceSurface::Cylinder(c) => band(topo, &wires, c, cluster)?,
+        FaceSurface::Cone(_) => Shape::Other("cone"),
+        FaceSurface::Sphere(_) => Shape::Other("sphere"),
+        FaceSurface::Torus(_) => Shape::Other("torus"),
+        FaceSurface::Nurbs(_) => Shape::Other("NURBS face"),
+    })
 }
 
-fn face_mesh(
+fn planar(
     topo: &Topology,
-    face: FaceId,
-    deflection: f64,
-) -> Result<FaceMesh, crate::OperationsError> {
-    // A face the check cannot mesh is a skin whose separation is unproven:
-    // refused in the shell's own terms rather than as a meshing error.
-    let mesh = crate::tessellate::tessellate_face_for_measurement(topo, face, deflection)
-        .map_err(|error| {
-            super::unsupported(format!(
-                "inner face {} could not be meshed to check that the cavity skin does not                  cross itself: {error}",
-                face.index()
-            ))
-        })?;
-    let mut tris = Vec::with_capacity(mesh.indices.len() / 3);
-    let mut uses: DetHashMap<(u32, u32), usize> = DetHashMap::default();
-    for tri in mesh.indices.chunks_exact(3) {
-        tris.push([
-            mesh.positions[tri[0] as usize],
-            mesh.positions[tri[1] as usize],
-            mesh.positions[tri[2] as usize],
-        ]);
-        for k in 0..3 {
-            let (a, b) = (tri[k], tri[(k + 1) % 3]);
-            *uses.entry((a.min(b), a.max(b))).or_default() += 1;
+    wires: &[WireId],
+    normal: Vec3,
+    d: f64,
+) -> Result<Shape, crate::OperationsError> {
+    let len = normal.length();
+    let Ok(n) = normal.normalize() else {
+        return Ok(Shape::Other("degenerate plane"));
+    };
+    let d = d / len;
+    let (e1, e2) = super::plane_basis(n);
+    let mut face = Planar {
+        n,
+        d,
+        origin: ORIGIN + n * d,
+        e1,
+        e2,
+        edges: Vec::new(),
+        err: 0.0,
+    };
+    for &wid in wires {
+        for oe in topo.wire(wid)?.edges() {
+            let edge = topo.edge(oe.edge())?;
+            let start_point = topo.vertex(edge.start())?.point();
+            face.err = face.err.max((n.dot(start_point - ORIGIN) - d).abs());
+            let ps = face.to2(start_point);
+            let pe = face.to2(topo.vertex(edge.end())?.point());
+            let e = match edge.curve() {
+                EdgeCurve::Line => Edge2::Seg { a: ps, b: pe },
+                EdgeCurve::Circle(circle) => {
+                    let Ok((t0, t1)) = edge.strict_domain() else {
+                        return Ok(Shape::Other("plane bounded by an untrimmed arc"));
+                    };
+                    if circle.normal().cross(n).length() > 1e-9 {
+                        return Ok(Shape::Other("plane bounded by an arc out of its plane"));
+                    }
+                    face.err = face.err.max((n.dot(circle.center() - ORIGIN) - d).abs());
+                    let c = face.to2(circle.center());
+                    let r = circle.radius();
+                    let angle = |t: f64| {
+                        let p = face.to2(circle.evaluate(t));
+                        (p[1] - c[1]).atan2(p[0] - c[0])
+                    };
+                    let (lo, hi) = (t0.min(t1), t0.max(t1));
+                    // The circle's parameter turns counter-clockwise in the
+                    // face's frame when the normals agree.
+                    let start = if circle.normal().dot(n) > 0.0 {
+                        angle(lo)
+                    } else {
+                        angle(hi)
+                    };
+                    let at = [c[0] + r * start.cos(), c[1] + r * start.sin()];
+                    let (a, b) = if dist(ps, at) <= dist(pe, at) {
+                        (ps, pe)
+                    } else {
+                        (pe, ps)
+                    };
+                    Edge2::Arc {
+                        c,
+                        r,
+                        start,
+                        sweep: (hi - lo).min(TAU),
+                        a,
+                        b,
+                    }
+                }
+                EdgeCurve::Ellipse(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::NurbsCurve(_) => {
+                    return Ok(Shape::Other("plane bounded by a non-circular curve"));
+                }
+            };
+            face.edges.push(e);
         }
     }
-    let boundary: Vec<(Point3, Point3)> = uses
-        .into_iter()
-        .filter(|&(_, n)| n == 1)
-        .map(|((a, b), _)| (mesh.positions[a as usize], mesh.positions[b as usize]))
-        .collect();
-    Ok(FaceMesh { tris, boundary })
+    Ok(Shape::Planar(face))
 }
 
-/// A point where an edge of one mesh pierces a triangle of the other away
-/// from that face's boundary, if any.
-fn meshes_cross(
-    a: &FaceMesh,
-    b_box: &Aabb3,
-    b: &FaceMesh,
-    a_box: &Aabb3,
-    eps: f64,
-) -> Option<Point3> {
-    let near = |mesh: &FaceMesh, other: &Aabb3| -> Vec<([Point3; 3], Aabb3)> {
-        mesh.tris
-            .iter()
-            .map(|t| (*t, tri_box(t)))
-            .filter(|(_, bx)| boxes_touch(bx, other, eps))
-            .collect()
+fn band(
+    topo: &Topology,
+    wires: &[WireId],
+    c: &CylindricalSurface,
+    cluster: f64,
+) -> Result<Shape, crate::OperationsError> {
+    const PARTIAL: Shape = Shape::Other("cylinder bounded other than by rims and axial lines");
+    let (Ok(axis), Ok(x), Ok(y)) = (
+        c.axis().normalize(),
+        c.x_axis().normalize(),
+        c.y_axis().normalize(),
+    ) else {
+        return Ok(Shape::Other("degenerate cylinder"));
     };
-    let a_near = near(a, b_box);
-    if a_near.is_empty() {
-        return None;
-    }
-    let b_near = near(b, a_box);
-    for (ta, ba) in &a_near {
-        for (tb, bb) in &b_near {
-            if !boxes_touch(ba, bb, eps) {
-                continue;
+    let mut band = Band {
+        origin: c.origin(),
+        axis,
+        x,
+        y,
+        r: c.radius(),
+        v0: 0.0,
+        v1: 0.0,
+        theta0: 0.0,
+        span: TAU,
+        err: 0.0,
+    };
+    // Each line's uses and one of its points; each rim arc's height, sweep
+    // and middle.
+    let mut lines: DetHashMap<usize, (usize, Point3)> = DetHashMap::default();
+    let mut rims: Vec<(f64, f64, Point3)> = Vec::new();
+    for &wid in wires {
+        for oe in topo.wire(wid)?.edges() {
+            let edge = topo.edge(oe.edge())?;
+            match edge.curve() {
+                EdgeCurve::Line => {
+                    let p = topo.vertex(edge.start())?.point();
+                    lines.entry(oe.edge().index()).or_insert((0, p)).0 += 1;
+                }
+                EdgeCurve::Circle(circle) => {
+                    let Ok((t0, t1)) = edge.strict_domain() else {
+                        return Ok(PARTIAL);
+                    };
+                    let off =
+                        axis_distance(c, circle.center()).max((circle.radius() - c.radius()).abs());
+                    if circle.normal().cross(axis).length() > 1e-9 || off > cluster {
+                        return Ok(PARTIAL);
+                    }
+                    band.err = band.err.max(off);
+                    rims.push((
+                        (circle.center() - c.origin()).dot(axis),
+                        (t1 - t0).abs(),
+                        circle.evaluate(0.5 * (t0 + t1)),
+                    ));
+                }
+                EdgeCurve::Ellipse(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::NurbsCurve(_) => return Ok(PARTIAL),
             }
-            for (edges, host, host_mesh) in [(ta, tb, b), (tb, ta, a)] {
-                for k in 0..3 {
-                    if let Some(p) = pierce(edges[k], edges[(k + 1) % 3], host, eps)
-                        && clear_of_boundary(p, &host_mesh.boundary, eps)
-                    {
-                        return Some(p);
+        }
+    }
+    // A seam, used twice, bounds nothing; a line used once is a side line.
+    let mut sides: Vec<Point3> = Vec::new();
+    for &(uses, p) in lines.values() {
+        match uses {
+            1 => sides.push(p),
+            2 => {}
+            _ => return Ok(PARTIAL),
+        }
+    }
+    let Some(&(_, _, inside)) = rims.first() else {
+        return Ok(PARTIAL);
+    };
+    match sides.as_slice() {
+        [] => {}
+        [a, b] => {
+            for p in [a, b] {
+                band.err = band.err.max((axis_distance(c, *p) - c.radius()).abs());
+            }
+            // Of the two arcs between the side lines, the one a rim runs on.
+            let (ta, tb) = (band.theta(*a), band.theta(*b));
+            let probe = band.theta(inside);
+            let (start, span) = if (probe - ta).rem_euclid(TAU) <= (tb - ta).rem_euclid(TAU) {
+                (ta, (tb - ta).rem_euclid(TAU))
+            } else {
+                (tb, (ta - tb).rem_euclid(TAU))
+            };
+            band.theta0 = start;
+            band.span = span;
+        }
+        _ => return Ok(PARTIAL),
+    }
+    rims.compact_sort_by(|p, q| p.0.total_cmp(&q.0));
+    // (lowest height, highest height, summed sweep) of each rim.
+    let mut heights: Vec<(f64, f64, f64)> = Vec::new();
+    for (v, sweep, _) in rims {
+        match heights.last_mut() {
+            Some(last) if v - last.1 <= cluster => {
+                last.1 = v;
+                last.2 += sweep;
+            }
+            _ => heights.push((v, v, sweep)),
+        }
+    }
+    let span = if sides.is_empty() { TAU } else { band.span };
+    if heights.len() != 2 || heights.iter().any(|h| (h.2 - span).abs() > 1e-6) {
+        return Ok(PARTIAL);
+    }
+    for h in &heights {
+        band.err = band.err.max(h.1 - h.0);
+    }
+    band.v0 = 0.5 * (heights[0].0 + heights[0].1);
+    band.v1 = 0.5 * (heights[1].0 + heights[1].1);
+    Ok(Shape::Band(band))
+}
+
+/// Decide a pair at the contact margin `m`, widened to twice the two faces'
+/// own placement error where that is larger: no crossing shallower than the
+/// faces are placed can be told from a contact.
+fn decide(a: &Shape, b: &Shape, box_a: &Aabb3, box_b: &Aabb3, m: f64, diag: f64) -> Verdict {
+    let err = |s: &Shape| match s {
+        Shape::Planar(p) => p.err,
+        Shape::Band(c) => c.err,
+        Shape::Other(_) => 0.0,
+    };
+    let m = m.max(2.0 * (err(a) + err(b)));
+    match (a, b) {
+        (Shape::Planar(p), Shape::Planar(q)) => plane_plane(p, q, box_a, box_b, m, diag),
+        (Shape::Planar(p), Shape::Band(c)) | (Shape::Band(c), Shape::Planar(p)) => {
+            plane_band(p, c, m, diag)
+        }
+        (Shape::Band(c), Shape::Band(e)) => band_band(c, e, m, diag),
+        _ => Verdict::Undecided,
+    }
+}
+
+/// Two planes meet along a line; they cross where some point of it lies
+/// inside both faces, farther from both boundaries than `m / sin(angle)`, so
+/// that each face reaches more than `m` past the other's plane.
+fn plane_plane(p: &Planar, q: &Planar, box_a: &Aabb3, box_b: &Aabb3, m: f64, diag: f64) -> Verdict {
+    let dir = p.n.cross(q.n);
+    let s = dir.length();
+    if s * diag <= m {
+        // Parallel within the margin over the whole skin: at most a contact.
+        return Verdict::Apart;
+    }
+    let u = dir * (1.0 / s);
+    let x0 = ORIGIN + (q.n.cross(u) * p.d + u.cross(p.n) * q.d) * (1.0 / p.n.dot(q.n.cross(u)));
+    let reach = m / s;
+    let Some((t0, t1)) = clip(x0, u, &box_a.expanded(reach), &box_b.expanded(reach)) else {
+        return Verdict::Apart;
+    };
+    let mut ts = vec![t0, t1];
+    p.line_breaks(x0, u, reach, &mut ts);
+    q.line_breaks(x0, u, reach, &mut ts);
+    first_clear_piece(ts, t0, t1, |t| {
+        let x = x0 + u * t;
+        (p.clear_inside(p.to2(x), reach) && q.clear_inside(q.to2(x), reach)).then_some(x)
+    })
+}
+
+/// A plane and a band: square to the axis they meet in a circle, along it
+/// in two rulings; obliquely (an ellipse) is left undecided. A point of the
+/// intersection counts only inside the band's angles, farther from its side
+/// lines than the reach the planar face needs.
+fn plane_band(p: &Planar, c: &Band, m: f64, diag: f64) -> Verdict {
+    let along = p.n.dot(c.axis);
+    let o = c.origin - ORIGIN;
+    if p.n.cross(c.axis).length() * diag <= m {
+        // Square to the axis: the circle at the plane's height, which must
+        // be more than `m` inside the band and inside the planar face.
+        let vp = (p.d - p.n.dot(o)) / along;
+        if vp - c.v0 <= m || c.v1 - vp <= m {
+            return Verdict::Apart;
+        }
+        let centre = p.to2(c.origin + c.axis * vp);
+        let mut angles = Vec::new();
+        p.circle_breaks(centre, c.r, m, &mut angles);
+        if !c.whole() {
+            // Where the circle comes `m` (a chord) from a side line.
+            let turn = 2.0 * (0.5 * m / c.r).min(1.0).asin();
+            for theta in [c.theta0 + turn, c.theta0 + c.span - turn] {
+                let q = p.to2(c.point(theta, vp));
+                angles.push((q[1] - centre[1]).atan2(q[0] - centre[0]));
+            }
+        }
+        for a in pieces(angles) {
+            let x = [centre[0] + c.r * a.cos(), centre[1] + c.r * a.sin()];
+            let x3 = p.to3(x);
+            if p.clear_inside(x, m) && c.side_clearance(c.theta(x3)) > m {
+                return Verdict::Cross(x3);
+            }
+        }
+        return Verdict::Apart;
+    }
+    if along.abs() * diag > m {
+        return Verdict::Undecided;
+    }
+    // Along the axis: the plane cuts the cylinder in two rulings when it is
+    // more than `m` inside it. Plane and cylinder meet there at angle
+    // asin(w / r), so each must reach `m r / w` past the ruling, inside its
+    // own boundary, to stand `m` past the other.
+    let h = p.n.dot(o) - p.d;
+    if c.r - h.abs() <= m || c.v1 - c.v0 <= 2.0 * m {
+        return Verdict::Apart;
+    }
+    let w = (c.r * c.r - h * h).sqrt();
+    let reach = m * c.r / w;
+    let side = c.axis.cross(p.n);
+    let (t0, t1) = (c.v0 + m, c.v1 - m);
+    for sign in [1.0, -1.0] {
+        let x0 = c.origin - p.n * h + side * (sign * w);
+        if c.side_clearance(c.theta(x0)) <= reach {
+            continue;
+        }
+        let mut ts = vec![t0, t1];
+        p.line_breaks(x0, c.axis, reach, &mut ts);
+        let found = first_clear_piece(ts, t0, t1, |t| {
+            let x = x0 + c.axis * t;
+            p.clear_inside(p.to2(x), reach).then_some(x)
+        });
+        if let Verdict::Cross(_) = found {
+            return found;
+        }
+    }
+    Verdict::Apart
+}
+
+/// Two bands on parallel axes cross where their sections' circles overlap by
+/// more than `m`, their axial spans share more than `2 m`, and a crossing
+/// line of the sections lies inside both bands' angles, farther from their
+/// side lines than `m / sin(angle)` at which the two cylinders meet there.
+fn band_band(a: &Band, b: &Band, m: f64, diag: f64) -> Verdict {
+    if a.axis.cross(b.axis).length() * diag > m {
+        return Verdict::Undecided;
+    }
+    let w = b.origin - a.origin;
+    let off = w.dot(a.axis);
+    let across = w - a.axis * off;
+    let d = across.length();
+    let depth = (a.r + b.r - d).min(d - (a.r - b.r).abs());
+    if depth <= m {
+        return Verdict::Apart;
+    }
+    let sign = a.axis.dot(b.axis).signum();
+    let (c0, c1) = (off + sign * b.v0, off + sign * b.v1);
+    let (lo, hi) = (a.v0.max(c0.min(c1)), a.v1.min(c0.max(c1)));
+    if hi - lo <= 2.0 * m {
+        return Verdict::Apart;
+    }
+    let e = across * (1.0 / d);
+    let x = (d * d + a.r * a.r - b.r * b.r) / (2.0 * d);
+    let y = (a.r * a.r - x * x).max(0.0).sqrt();
+    let mid = a.origin + a.axis * (0.5 * (lo + hi));
+    for sign in [1.0, -1.0] {
+        let p = mid + e * x + a.axis.cross(e) * (sign * y);
+        // The two cylinders' normals at the crossing line.
+        let na = (e * x + a.axis.cross(e) * (sign * y)) * (1.0 / a.r);
+        let to_b = p - b.origin;
+        let nb = (to_b - b.axis * to_b.dot(b.axis)) * (1.0 / b.r);
+        let sin = na.cross(nb).length();
+        if sin > 0.0 {
+            let need = m / sin;
+            if a.side_clearance(a.theta(p)) > need && b.side_clearance(b.theta(p)) > need {
+                return Verdict::Cross(p);
+            }
+        }
+    }
+    Verdict::Apart
+}
+
+/// The first open piece of `[t0, t1]`, cut at the breaks `ts`, whose middle
+/// `test` accepts.
+fn first_clear_piece(
+    mut ts: Vec<f64>,
+    t0: f64,
+    t1: f64,
+    test: impl Fn(f64) -> Option<Point3>,
+) -> Verdict {
+    ts.retain(|t| (t0..=t1).contains(t));
+    ts.compact_sort_by(f64::total_cmp);
+    ts.windows(2)
+        .filter(|w| w[1] > w[0])
+        .find_map(|w| test(0.5 * (w[0] + w[1])))
+        .map_or(Verdict::Apart, Verdict::Cross)
+}
+
+/// The parameter range of the line `x0 + t u` inside both boxes.
+fn clip(x0: Point3, u: Vec3, a: &Aabb3, b: &Aabb3) -> Option<(f64, f64)> {
+    let (mut t0, mut t1) = (f64::NEG_INFINITY, f64::INFINITY);
+    for bx in [a, b] {
+        for (o, du, lo, hi) in [
+            (x0.x(), u.x(), bx.min.x(), bx.max.x()),
+            (x0.y(), u.y(), bx.min.y(), bx.max.y()),
+            (x0.z(), u.z(), bx.min.z(), bx.max.z()),
+        ] {
+            if du == 0.0 {
+                if o < lo || o > hi {
+                    return None;
+                }
+            } else {
+                let (s0, s1) = ((lo - o) / du, (hi - o) / du);
+                t0 = t0.max(s0.min(s1));
+                t1 = t1.min(s0.max(s1));
+            }
+        }
+    }
+    (t0 < t1).then_some((t0, t1))
+}
+
+/// The middles of the open pieces of a full turn cut at `angles`.
+fn pieces(mut angles: Vec<f64>) -> Vec<f64> {
+    for a in &mut angles {
+        *a = a.rem_euclid(TAU);
+    }
+    angles.compact_sort_by(f64::total_cmp);
+    angles.dedup();
+    match angles.len() {
+        0 => vec![0.0],
+        n => (0..n)
+            .map(|k| {
+                let next = if k + 1 < n {
+                    angles[k + 1]
+                } else {
+                    angles[0] + TAU
+                };
+                0.5 * (angles[k] + next)
+            })
+            .collect(),
+    }
+}
+
+impl Planar {
+    fn to2(&self, p: Point3) -> P2 {
+        let w = p - self.origin;
+        [w.dot(self.e1), w.dot(self.e2)]
+    }
+
+    fn to3(&self, p: P2) -> Point3 {
+        self.origin + self.e1 * p[0] + self.e2 * p[1]
+    }
+
+    /// Where the line `x0 + t u` (in this plane) enters or leaves the
+    /// `reach` neighbourhood of a boundary edge: a segment's neighbourhood is
+    /// bounded by two offset lines and two end circles, an arc's by two
+    /// concentric circles and two end circles.
+    fn line_breaks(&self, x0: Point3, u: Vec3, reach: f64, out: &mut Vec<f64>) {
+        let p0 = self.to2(x0);
+        let du = [u.dot(self.e1), u.dot(self.e2)];
+        let mut lines = Vec::new();
+        let mut circle = |c: P2, rho: f64| {
+            let w = sub(p0, c);
+            let half_b = dot(du, w);
+            let disc = half_b * half_b - (dot(w, w) - rho * rho);
+            if disc >= 0.0 {
+                out.extend([-half_b - disc.sqrt(), -half_b + disc.sqrt()]);
+            }
+        };
+        for e in &self.edges {
+            match *e {
+                Edge2::Seg { a, b } => {
+                    if let Some(nn) = unit_normal(a, b) {
+                        let along = dot(nn, du);
+                        if along != 0.0 {
+                            for k in [reach, -reach] {
+                                lines.push((k - dot(nn, sub(p0, a))) / along);
+                            }
+                        }
+                    }
+                    circle(a, reach);
+                    circle(b, reach);
+                }
+                Edge2::Arc { c, r, a, b, .. } => {
+                    circle(c, r + reach);
+                    if r > reach {
+                        circle(c, r - reach);
+                    }
+                    circle(a, reach);
+                    circle(b, reach);
+                }
+            }
+        }
+        out.extend(lines);
+    }
+
+    /// Angles where the circle `centre`, `rho` (in this plane) enters or
+    /// leaves the `reach` neighbourhood of a boundary edge.
+    fn circle_breaks(&self, centre: P2, rho: f64, reach: f64, out: &mut Vec<f64>) {
+        let mut lines = Vec::new();
+        let mut circle = |c: P2, radius: f64| {
+            let w = sub(c, centre);
+            let dd = dot(w, w).sqrt();
+            if dd > 0.0 {
+                let cos = (rho * rho + dd * dd - radius * radius) / (2.0 * rho * dd);
+                if cos.abs() <= 1.0 {
+                    let g = w[1].atan2(w[0]);
+                    out.extend([g - cos.acos(), g + cos.acos()]);
+                }
+            }
+        };
+        for e in &self.edges {
+            match *e {
+                Edge2::Seg { a, b } => {
+                    if let Some(nn) = unit_normal(a, b) {
+                        let g = nn[1].atan2(nn[0]);
+                        for k in [reach, -reach] {
+                            let cos = (k + dot(nn, sub(a, centre))) / rho;
+                            if cos.abs() <= 1.0 {
+                                lines.extend([g - cos.acos(), g + cos.acos()]);
+                            }
+                        }
+                    }
+                    circle(a, reach);
+                    circle(b, reach);
+                }
+                Edge2::Arc { c, r, a, b, .. } => {
+                    circle(c, r + reach);
+                    if r > reach {
+                        circle(c, r - reach);
+                    }
+                    circle(a, reach);
+                    circle(b, reach);
+                }
+            }
+        }
+        out.extend(lines);
+    }
+
+    /// Whether `p` is inside the face and farther than `reach` from every
+    /// boundary edge.
+    fn clear_inside(&self, p: P2, reach: f64) -> bool {
+        self.edges.iter().all(|e| edge_distance(p, e) > reach) && self.contains(p)
+    }
+
+    /// Even-odd crossing count along +x, each arc cut into pieces monotone
+    /// in y. Called only on points clear of the boundary.
+    fn contains(&self, p: P2) -> bool {
+        let mut inside = false;
+        let mut cross = |a: P2, b: P2, x: &dyn Fn() -> f64| {
+            if (a[1] > p[1]) != (b[1] > p[1]) && x() > p[0] {
+                inside = !inside;
+            }
+        };
+        for e in &self.edges {
+            match *e {
+                Edge2::Seg { a, b } => {
+                    cross(a, b, &|| {
+                        a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1])
+                    });
+                }
+                Edge2::Arc {
+                    c,
+                    r,
+                    start,
+                    sweep,
+                    a,
+                    b,
+                } => {
+                    let end = start + sweep;
+                    let mut cuts = vec![(start, a)];
+                    // A sweep of at most a full turn passes at most three
+                    // of the y-extremes at π/2 + kπ.
+                    let first = ((start - FRAC_PI_2) / PI).floor() + 1.0;
+                    for k in 0..3 {
+                        let t = FRAC_PI_2 + (first + f64::from(k)) * PI;
+                        if t >= end {
+                            break;
+                        }
+                        cuts.push((t, [c[0] + r * t.cos(), c[1] + r * t.sin()]));
+                    }
+                    cuts.push((end, b));
+                    for w in cuts.windows(2) {
+                        let ((t0, p0), (t1, p1)) = (w[0], w[1]);
+                        let right = (0.5 * (t0 + t1)).cos() >= 0.0;
+                        cross(p0, p1, &|| {
+                            let h = (r * r - (p[1] - c[1]).powi(2)).max(0.0).sqrt();
+                            if right { c[0] + h } else { c[0] - h }
+                        });
                     }
                 }
             }
         }
-    }
-    None
-}
-
-/// Where the segment `p q` crosses the triangle `t`, both ends more than
-/// `eps` off its plane on opposite sides and the crossing inside it or
-/// within `eps` of it.
-fn pierce(p: Point3, q: Point3, t: &[Point3; 3], eps: f64) -> Option<Point3> {
-    let n = (t[1] - t[0]).cross(t[2] - t[0]).normalize().ok()?;
-    let dp = n.dot(p - t[0]);
-    let dq = n.dot(q - t[0]);
-    if !((dp > eps && dq < -eps) || (dp < -eps && dq > eps)) {
-        return None;
-    }
-    let x = p + (q - p) * (dp / (dp - dq));
-    let inside = (0..3).all(|k| (t[(k + 1) % 3] - t[k]).cross(x - t[k]).dot(n) >= 0.0);
-    // Outside the triangle, `x` must lie within `eps` of one of its sides: a
-    // per-side slack would admit points far past a sliver's sharp corner.
-    if inside || (0..3).any(|k| segment_distance(x, t[k], t[(k + 1) % 3]) <= eps) {
-        Some(x)
-    } else {
-        None
+        inside
     }
 }
 
-fn segment_distance(p: Point3, a: Point3, b: Point3) -> f64 {
-    let ab = b - a;
-    let len2 = ab.dot(ab);
-    let s = if len2 > 0.0 {
-        ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    (p - (a + ab * s)).length()
+fn sub(a: P2, b: P2) -> P2 {
+    [a[0] - b[0], a[1] - b[1]]
 }
 
-/// Whether `p` lies farther than `eps` from every boundary segment.
-fn clear_of_boundary(p: Point3, boundary: &[(Point3, Point3)], eps: f64) -> bool {
-    boundary
-        .iter()
-        .all(|&(a, b)| segment_distance(p, a, b) > eps)
+fn dot(a: P2, b: P2) -> f64 {
+    a[0] * b[0] + a[1] * b[1]
+}
+
+fn dist(a: P2, b: P2) -> f64 {
+    let w = sub(a, b);
+    dot(w, w).sqrt()
+}
+
+/// The unit normal of the segment `a b`, if it has a length.
+fn unit_normal(a: P2, b: P2) -> Option<P2> {
+    let len = dist(a, b);
+    (len > 0.0).then(|| [(a[1] - b[1]) / len, (b[0] - a[0]) / len])
+}
+
+fn edge_distance(p: P2, e: &Edge2) -> f64 {
+    match *e {
+        Edge2::Seg { a, b } => {
+            let ab = sub(b, a);
+            let len2 = dot(ab, ab);
+            let s = if len2 > 0.0 {
+                (dot(sub(p, a), ab) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            dist(p, [a[0] + ab[0] * s, a[1] + ab[1] * s])
+        }
+        Edge2::Arc {
+            c,
+            r,
+            start,
+            sweep,
+            a,
+            b,
+        } => {
+            let w = sub(p, c);
+            let rel = (w[1].atan2(w[0]) - start).rem_euclid(TAU);
+            if rel <= sweep {
+                (dot(w, w).sqrt() - r).abs()
+            } else {
+                dist(p, a).min(dist(p, b))
+            }
+        }
+    }
 }
