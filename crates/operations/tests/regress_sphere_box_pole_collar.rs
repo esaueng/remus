@@ -844,7 +844,7 @@ fn framed_collar_reads_its_winding_in_the_meshed_chart() {
 /// the equator one closed circle edge, the upper rim `arcs` edges of one
 /// circle, each of the rim's vertices lifted `lift` off the curve, inside
 /// the vertex's own tolerance.
-fn build_latitude_segment(arcs: usize, lift: f64, s: f64) -> (Topology, SolidId) {
+fn build_ring_segment(arcs: usize, lift: f64, s: f64) -> (Topology, SolidId) {
     use remus_math::curves::Circle3D;
     use remus_math::surfaces::SphericalSurface;
     use remus_topology::edge::{Edge, EdgeCurve};
@@ -959,7 +959,7 @@ fn latitude_rim_with_a_seam_vertex_off_its_curve_still_clips_the_band() {
     ] {
         let what =
             format!("latitude segment, {arcs} arc(s), scale {s:e}, vertices lifted {lift:e}");
-        let (topo, body) = build_latitude_segment(arcs, lift, s);
+        let (topo, body) = build_ring_segment(arcs, lift, s);
         // pi (R^2 h - h^3 / 3) for the segment from the equator to z = h.
         let expected = PI * (R * R * 3.0 - 9.0) * s.powi(3);
         for tolerance in [1e-2, 1e-4] {
