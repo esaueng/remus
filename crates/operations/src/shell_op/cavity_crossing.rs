@@ -30,15 +30,22 @@
 //! rims and side lines of a band), and each piece is classified once, so the
 //! answer does not depend on any sampling, mesh or seam.
 //!
+//! A plane oblique to a band and two bands on skew axes have no closed form
+//! here: their intersection curve is visited at evenly spread points, and
+//! the pair is refused only where one of them is a proven crossing. Any
+//! other pair (a cone, sphere, torus or NURBS face, a cylinder face bounded
+//! otherwise, a planar face with a non-circular edge) is not checked. Only
+//! a proven crossing is refused: a pair neither cleared nor proven to cross
+//! passes, so the check never refuses a hollow whose skin does not cross.
+//!
 //! A crossing must be deeper than the contact margin `m`, a fixed fraction
 //! ([`CONTACT`]) of the skin's extent: each face must reach more than `m`
 //! past the other's carrier, measured along that carrier's normal. Skins that
 //! only touch (a pocket floor and roof coplanar at exactly half the web, two
-//! widened pocket walls tangent) or overlap by no more than `m` pass; every
-//! deeper overlap refuses. A pair outside those four kinds (a cone, sphere,
-//! torus or NURBS face, a cylinder face bounded otherwise, a plane oblique to
-//! a band, two bands on skew axes) that no certificate clears is refused as
-//! undecidable rather than passed on an approximation.
+//! widened pocket walls tangent) or overlap by no more than `m` pass. The
+//! extent, the certificates and the decisions are all unchanged by a rigid
+//! placement of the body, so the verdict is too, up to the placement's own
+//! rounding of the skin's vertices.
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -52,13 +59,18 @@ use remus_topology::edge::EdgeCurve;
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::wire::WireId;
 
-/// Penetration up to this fraction of the cavity skin's box diagonal is a
+/// Penetration up to this fraction of the cavity skin's extent is a
 /// contact, not a crossing, at every scale.
 const CONTACT: f64 = 1e-8;
 
 /// Rims of one band are told apart, and checked on its axis, to this
-/// fraction of the skin's box diagonal.
+/// fraction of the skin's extent.
 const CLUSTER: f64 = 1e-5;
+
+/// Points visited on an intersection curve the check has no closed form for
+/// (a plane oblique to a band, two bands on skew axes) when looking for a
+/// proven crossing.
+const WITNESSES: usize = 256;
 
 /// Directions closer than this are parallel for the carrier certificates.
 const PARALLEL: f64 = 1e-12;
@@ -130,6 +142,22 @@ impl Band {
             + self.y * (self.r * theta.sin())
     }
 
+    /// The angles at which the band is visited when looking for a proven
+    /// crossing: [`WITNESSES`] of them, evenly spread over its span.
+    fn witness_angles(&self) -> impl Iterator<Item = f64> + '_ {
+        (0..WITNESSES).map(move |k| {
+            #[allow(clippy::cast_precision_loss)] // k < WITNESSES
+            let at = (k as f64 + 0.5) / WITNESSES as f64;
+            self.theta0 + self.span * at
+        })
+    }
+
+    /// Whether the point at angle `theta` and height `v` lies inside the
+    /// band farther than `reach` from its rims and side lines.
+    fn clear_at(&self, theta: f64, v: f64, reach: f64) -> bool {
+        v - self.v0 > reach && self.v1 - v > reach && self.side_clearance(theta) > reach
+    }
+
     fn whole(&self) -> bool {
         self.span >= TAU
     }
@@ -152,14 +180,16 @@ impl Band {
 enum Shape {
     Planar(Planar),
     Band(Band),
-    /// A face the exact decision does not cover, named for the refusal.
-    Other(&'static str),
+    /// A face the exact decision does not model; a pair with one passes
+    /// unless a certificate clears it first.
+    Other,
 }
 
+/// `Apart` covers both a pair proven clear and one whose crossing could not
+/// be proven: only a proven crossing is refused.
 enum Verdict {
     Apart,
     Cross(Point3),
-    Undecided,
 }
 
 /// Refuse a cavity skin two of whose faces cross each other.
@@ -180,6 +210,9 @@ pub(super) fn refuse_crossing_cavity_faces(
 
     let mut boxes: Vec<Aabb3> = Vec::with_capacity(cavity.len());
     let mut vertices: Vec<DetHashSet<usize>> = Vec::with_capacity(cavity.len());
+    // Every skin vertex once, in the order first met.
+    let mut seen: DetHashSet<usize> = DetHashSet::default();
+    let mut points: Vec<Point3> = Vec::new();
     for &fid in cavity {
         boxes.push(match boundary_box(topo, fid)? {
             Some(b) => b,
@@ -189,18 +222,18 @@ pub(super) fn refuse_crossing_cavity_faces(
         for wid in wires(topo, fid)? {
             for oe in topo.wire(wid)?.edges() {
                 let edge = topo.edge(oe.edge())?;
-                set.insert(edge.start().index());
-                set.insert(edge.end().index());
+                for v in [edge.start(), edge.end()] {
+                    set.insert(v.index());
+                    if seen.insert(v.index()) {
+                        points.push(topo.vertex(v)?.point());
+                    }
+                }
             }
         }
         vertices.push(set);
     }
 
-    let mut skin_box = boxes[0];
-    for b in &boxes[1..] {
-        skin_box = skin_box.union(*b);
-    }
-    let diag = (skin_box.max - skin_box.min).length();
+    let diag = extent(&points);
     let m = (CONTACT * diag).max(f64::MIN_POSITIVE);
 
     let mut shapes: DetHashMap<usize, Shape> = DetHashMap::default();
@@ -236,27 +269,14 @@ pub(super) fn refuse_crossing_cavity_faces(
                         p.z()
                     )));
                 }
-                Verdict::Undecided => {
-                    return Err(super::unsupported(format!(
-                        "the shelled body's cavity skin could not be checked for crossing \
-                         itself: inner faces {} and {} share no edge and come within reach of \
-                         each other, and a {} with a {} is outside the pairs the check decides \
-                         exactly (planes with planes, a plane square to or along a cylindrical band, bands on \
-                         parallel axes)",
-                        a.index(),
-                        b.index(),
-                        kind(sa),
-                        kind(sb)
-                    )));
-                }
             }
         }
     }
     Ok(())
 }
 
-/// The box of a planar or cylindrical face's boundary, its circles taken
-/// whole, when that box holds the face: every point of a planar face, and of
+/// The box of a planar or cylindrical face's boundary, each arc by its
+/// exact extremes, when that box holds the face: every point of a planar face, and of
 /// a cylindrical face bounded by axial lines and rims, lies on a segment
 /// between two of its boundary points. `None` for any other face.
 fn boundary_box(topo: &Topology, face: FaceId) -> Result<Option<Aabb3>, crate::OperationsError> {
@@ -317,12 +337,23 @@ fn wires(topo: &Topology, face: FaceId) -> Result<Vec<WireId>, crate::Operations
         .collect())
 }
 
-fn kind(shape: &Shape) -> &'static str {
-    match shape {
-        Shape::Planar(_) => "plane",
-        Shape::Band(_) => "cylindrical band",
-        Shape::Other(what) => what,
+/// Twice the farthest distance of a skin vertex from the vertices' centroid:
+/// the skin's extent, between its diameter and twice that, and unchanged by
+/// any rigid placement of the body.
+fn extent(points: &[Point3]) -> f64 {
+    let Some(&first) = points.first() else {
+        return 0.0;
+    };
+    let mut sum = Vec3::new(0.0, 0.0, 0.0);
+    for p in points {
+        sum += *p - first;
     }
+    #[allow(clippy::cast_precision_loss)] // vertex counts are far below 2^52
+    let centre = first + sum * (1.0 / points.len() as f64);
+    2.0 * points
+        .iter()
+        .map(|p| (*p - centre).length())
+        .fold(0.0, f64::max)
 }
 
 /// Whether the two faces' carriers alone keep them from crossing: parallel
@@ -492,10 +523,10 @@ fn shape(topo: &Topology, fid: FaceId, cluster: f64) -> Result<Shape, crate::Ope
     Ok(match topo.face(fid)?.surface() {
         FaceSurface::Plane { normal, d } => planar(topo, &wires, *normal, *d)?,
         FaceSurface::Cylinder(c) => band(topo, &wires, c, cluster)?,
-        FaceSurface::Cone(_) => Shape::Other("cone"),
-        FaceSurface::Sphere(_) => Shape::Other("sphere"),
-        FaceSurface::Torus(_) => Shape::Other("torus"),
-        FaceSurface::Nurbs(_) => Shape::Other("NURBS face"),
+        FaceSurface::Cone(_) => Shape::Other,
+        FaceSurface::Sphere(_) => Shape::Other,
+        FaceSurface::Torus(_) => Shape::Other,
+        FaceSurface::Nurbs(_) => Shape::Other,
     })
 }
 
@@ -507,7 +538,7 @@ fn planar(
 ) -> Result<Shape, crate::OperationsError> {
     let len = normal.length();
     let Ok(n) = normal.normalize() else {
-        return Ok(Shape::Other("degenerate plane"));
+        return Ok(Shape::Other);
     };
     let d = d / len;
     let (e1, e2) = super::plane_basis(n);
@@ -531,10 +562,10 @@ fn planar(
                 EdgeCurve::Line => Edge2::Seg { a: ps, b: pe },
                 EdgeCurve::Circle(circle) => {
                     let Ok((t0, t1)) = edge.strict_domain() else {
-                        return Ok(Shape::Other("plane bounded by an untrimmed arc"));
+                        return Ok(Shape::Other);
                     };
                     if circle.normal().cross(n).length() > 1e-9 {
-                        return Ok(Shape::Other("plane bounded by an arc out of its plane"));
+                        return Ok(Shape::Other);
                     }
                     face.err = face.err.max((n.dot(circle.center() - ORIGIN) - d).abs());
                     let c = face.to2(circle.center());
@@ -570,7 +601,7 @@ fn planar(
                 | EdgeCurve::Hyperbola(_)
                 | EdgeCurve::Parabola(_)
                 | EdgeCurve::NurbsCurve(_) => {
-                    return Ok(Shape::Other("plane bounded by a non-circular curve"));
+                    return Ok(Shape::Other);
                 }
             };
             face.edges.push(e);
@@ -585,13 +616,13 @@ fn band(
     c: &CylindricalSurface,
     cluster: f64,
 ) -> Result<Shape, crate::OperationsError> {
-    const PARTIAL: Shape = Shape::Other("cylinder bounded other than by rims and axial lines");
+    const PARTIAL: Shape = Shape::Other;
     let (Ok(axis), Ok(x), Ok(y)) = (
         c.axis().normalize(),
         c.x_axis().normalize(),
         c.y_axis().normalize(),
     ) else {
-        return Ok(Shape::Other("degenerate cylinder"));
+        return Ok(Shape::Other);
     };
     let mut band = Band {
         origin: c.origin(),
@@ -687,8 +718,10 @@ fn band(
     if heights.len() != 2 || heights.iter().any(|h| (h.2 - span).abs() > 1e-6) {
         return Ok(PARTIAL);
     }
+    // Each rim is placed at the middle of its arcs' heights, within half
+    // their spread of every one of them.
     for h in &heights {
-        band.err = band.err.max(h.1 - h.0);
+        band.err = band.err.max(0.5 * (h.1 - h.0));
     }
     band.v0 = 0.5 * (heights[0].0 + heights[0].1);
     band.v1 = 0.5 * (heights[1].0 + heights[1].1);
@@ -702,7 +735,7 @@ fn decide(a: &Shape, b: &Shape, box_a: &Aabb3, box_b: &Aabb3, m: f64, diag: f64)
     let err = |s: &Shape| match s {
         Shape::Planar(p) => p.err,
         Shape::Band(c) => c.err,
-        Shape::Other(_) => 0.0,
+        Shape::Other => 0.0,
     };
     let m = m.max(2.0 * (err(a) + err(b)));
     match (a, b) {
@@ -711,7 +744,7 @@ fn decide(a: &Shape, b: &Shape, box_a: &Aabb3, box_b: &Aabb3, m: f64, diag: f64)
             plane_band(p, c, m, diag)
         }
         (Shape::Band(c), Shape::Band(e)) => band_band(c, e, m, diag),
-        _ => Verdict::Undecided,
+        (Shape::Other, _) | (_, Shape::Other) => Verdict::Apart,
     }
 }
 
@@ -741,7 +774,8 @@ fn plane_plane(p: &Planar, q: &Planar, box_a: &Aabb3, box_b: &Aabb3, m: f64, dia
 }
 
 /// A plane and a band: square to the axis they meet in a circle, along it
-/// in two rulings; obliquely (an ellipse) is left undecided. A point of the
+/// in two rulings, both decided exactly; obliquely in an ellipse, where only
+/// a crossing proven at one of its points is reported. A point of the
 /// intersection counts only inside the band's angles, farther from its side
 /// lines than the reach the planar face needs.
 fn plane_band(p: &Planar, c: &Band, m: f64, diag: f64) -> Verdict {
@@ -775,7 +809,7 @@ fn plane_band(p: &Planar, c: &Band, m: f64, diag: f64) -> Verdict {
         return Verdict::Apart;
     }
     if along.abs() * diag > m {
-        return Verdict::Undecided;
+        return plane_band_oblique(p, c, m);
     }
     // Along the axis: the plane cuts the cylinder in two rulings when it is
     // more than `m` inside it. Plane and cylinder meet there at angle
@@ -813,7 +847,7 @@ fn plane_band(p: &Planar, c: &Band, m: f64, diag: f64) -> Verdict {
 /// side lines than `m / sin(angle)` at which the two cylinders meet there.
 fn band_band(a: &Band, b: &Band, m: f64, diag: f64) -> Verdict {
     if a.axis.cross(b.axis).length() * diag > m {
-        return Verdict::Undecided;
+        return band_band_skew(a, b, m);
     }
     let w = b.origin - a.origin;
     let off = w.dot(a.axis);
@@ -848,6 +882,80 @@ fn band_band(a: &Band, b: &Band, m: f64, diag: f64) -> Verdict {
         }
     }
     Verdict::Apart
+}
+
+/// A plane oblique to a band's axis meets its cylinder in an ellipse, which
+/// is visited at [`WITNESSES`] angles spread over the band. The pair is
+/// refused only where one of those points is a proven crossing (see
+/// [`proven`]); a crossing the visits miss passes, as every pair outside
+/// the exact cases does.
+fn plane_band_oblique(p: &Planar, c: &Band, m: f64) -> Verdict {
+    let along = p.n.dot(c.axis);
+    let (nx, ny) = (p.n.dot(c.x), p.n.dot(c.y));
+    let base = (p.d - p.n.dot(c.origin - ORIGIN)) / along;
+    for theta in c.witness_angles() {
+        let (cos, sin) = (theta.cos(), theta.sin());
+        let v = base - c.r * (nx * cos + ny * sin) / along;
+        let x = c.point(theta, v);
+        let radial = c.x * cos + c.y * sin;
+        if let Some(need) = proven(p.n.cross(radial).length(), m, c.r)
+            && c.clear_at(theta, v, need)
+            && p.clear_inside(p.to2(x), need)
+        {
+            return Verdict::Cross(x);
+        }
+    }
+    Verdict::Apart
+}
+
+/// Two bands on skew axes meet in a space curve, which is visited where
+/// each of [`WITNESSES`] rulings of the first band (a line along its axis)
+/// meets the second cylinder, a quadratic in the height along the ruling.
+/// The pair is refused only where one of those points is a proven crossing.
+fn band_band_skew(a: &Band, b: &Band, m: f64) -> Verdict {
+    let up = a.axis - b.axis * a.axis.dot(b.axis);
+    let qa = up.dot(up);
+    if qa <= 0.0 {
+        return Verdict::Apart;
+    }
+    for theta in a.witness_angles() {
+        let radial = a.x * theta.cos() + a.y * theta.sin();
+        let q = a.origin + radial * a.r;
+        let w = q - b.origin;
+        let wp = w - b.axis * w.dot(b.axis);
+        let (qb, qc) = (2.0 * wp.dot(up), wp.dot(wp) - b.r * b.r);
+        let disc = qb * qb - 4.0 * qa * qc;
+        if disc < 0.0 {
+            continue;
+        }
+        for v in [
+            (-qb - disc.sqrt()) / (2.0 * qa),
+            (-qb + disc.sqrt()) / (2.0 * qa),
+        ] {
+            let x = q + a.axis * v;
+            let to_b = x - b.origin;
+            let vb = to_b.dot(b.axis);
+            let nb = (to_b - b.axis * vb) * (1.0 / b.r);
+            if let Some(need) = proven(radial.cross(nb).length(), m, a.r.min(b.r))
+                && a.clear_at(theta, v, need)
+                && b.clear_at(b.theta(x), vb, need)
+            {
+                return Verdict::Cross(x);
+            }
+        }
+    }
+    Verdict::Apart
+}
+
+/// How far each face must reach past a point of the two carriers'
+/// intersection, where they meet at an angle of sine `sin`, for that point
+/// to prove a crossing deeper than `m`: twice `m / sin`, so that the
+/// curvature of a cylinder of radius `r` over that reach cannot take the
+/// overshoot back. `None` where the reach would be a quarter of `r` or
+/// more (the carriers nearly tangent there): no proof is attempted.
+fn proven(sin: f64, m: f64, r: f64) -> Option<f64> {
+    let need = 2.0 * m / sin;
+    (sin > 0.0 && need < 0.25 * r).then_some(need)
 }
 
 /// The first open piece of `[t0, t1]`, cut at the breaks `ts`, whose middle
@@ -1112,5 +1220,142 @@ fn edge_distance(p: P2, e: &Edge2) -> f64 {
                 dist(p, a).min(dist(p, b))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Band, Edge2, ORIGIN, Planar, Verdict, band_band, plane_band};
+    use remus_math::vec::{Point3, Vec3};
+    use std::f64::consts::TAU;
+
+    const M: f64 = 1e-7;
+    const DIAG: f64 = 20.0;
+
+    /// The square `|u|, |v| <= half` about the foot of the origin on the
+    /// plane `n · p = d`.
+    fn square(n: Vec3, d: f64, half: f64) -> Planar {
+        let n = n.normalize().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+        let (e1, e2) = super::super::plane_basis(n);
+        let corners = [[-half, -half], [half, -half], [half, half], [-half, half]];
+        let edges = (0..4)
+            .map(|k| Edge2::Seg {
+                a: corners[k],
+                b: corners[(k + 1) % 4],
+            })
+            .collect();
+        Planar {
+            n,
+            d,
+            origin: ORIGIN + n * d,
+            e1,
+            e2,
+            edges,
+            err: 0.0,
+        }
+    }
+
+    /// The whole band of radius `r` about `axis` through `origin`, from
+    /// height `v0` to `v1`.
+    fn band(origin: Point3, axis: Vec3, r: f64, v0: f64, v1: f64) -> Band {
+        let axis = axis.normalize().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+        let (x, y) = super::super::plane_basis(axis);
+        Band {
+            origin,
+            axis,
+            x,
+            y,
+            r,
+            v0,
+            v1,
+            theta0: 0.0,
+            span: TAU,
+            err: 0.0,
+        }
+    }
+
+    fn crosses(v: &Verdict) -> bool {
+        matches!(v, Verdict::Cross(_))
+    }
+
+    #[test]
+    fn a_plane_oblique_to_a_band_crosses_only_when_it_cuts_it() {
+        let pipe = band(
+            Point3::new(0.0, 0.0, -3.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1.0,
+            0.0,
+            6.0,
+        );
+        let tilted = Vec3::new(0.3, 0.2, 1.0);
+        assert!(crosses(&plane_band(
+            &square(tilted, 0.0, 5.0),
+            &pipe,
+            M,
+            DIAG
+        )));
+        // Above the band's top rim everywhere around it.
+        assert!(!crosses(&plane_band(
+            &square(tilted, 4.0, 5.0),
+            &pipe,
+            M,
+            DIAG
+        )));
+        // A face wholly inside the cylinder never reaches its wall.
+        assert!(!crosses(&plane_band(
+            &square(tilted, 0.0, 0.5),
+            &pipe,
+            M,
+            DIAG
+        )));
+    }
+
+    #[test]
+    fn bands_on_skew_axes_cross_only_when_their_walls_meet() {
+        let upright = band(
+            Point3::new(0.0, 0.0, -3.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1.0,
+            0.0,
+            6.0,
+        );
+        let along_x = |y: f64, x0: f64, length: f64| {
+            band(
+                Point3::new(x0, y, 0.0),
+                Vec3::new(1.0, 0.0, 0.3),
+                1.0,
+                0.0,
+                length,
+            )
+        };
+        assert!(crosses(&band_band(
+            &upright,
+            &along_x(1.5, -4.0, 8.0),
+            M,
+            DIAG
+        )));
+        // Axes 2.5 apart, radii 1: the walls never meet.
+        assert!(!crosses(&band_band(
+            &upright,
+            &along_x(2.5, -4.0, 8.0),
+            M,
+            DIAG
+        )));
+        // A bore that ends before it reaches the upright wall.
+        assert!(!crosses(&band_band(
+            &upright,
+            &along_x(1.5, 2.0, 1.0),
+            M,
+            DIAG
+        )));
+        // Tangent walls (axes 2 apart, radii 1) touch without crossing.
+        let touching = band(
+            Point3::new(-4.0, 2.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            1.0,
+            0.0,
+            8.0,
+        );
+        assert!(!crosses(&band_band(&upright, &touching, M, DIAG)));
     }
 }
