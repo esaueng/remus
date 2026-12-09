@@ -1165,16 +1165,38 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
                     .map(|samples| samples.holes.as_slice()),
             )?;
             uv.hole_vs = full_revolution_hole_vs(topo, face_id, s);
-            let hole_polygons = match partition_samples.as_ref() {
-                Some(samples) => samples.holes.clone(),
-                None => crate::util::face_hole_polygons_curve_sampled(
-                    topo,
-                    face_id,
-                    TRIM_SAMPLES,
-                    TRIM_SAMPLES,
-                )?,
-            };
-            for hole in hole_polygons {
+            // Each hole with the wire it outlines: the partition samples hold
+            // one polygon per inner wire, in order.
+            let mut hole_polygons = Vec::with_capacity(face.inner_wires().len());
+            match partition_samples.as_ref() {
+                Some(samples) => hole_polygons.extend(
+                    face.inner_wires()
+                        .iter()
+                        .copied()
+                        .zip(samples.holes.iter().cloned()),
+                ),
+                None => {
+                    for &wire in face.inner_wires() {
+                        let polygon = crate::util::wire_polygon_curve_sampled(
+                            topo,
+                            wire,
+                            TRIM_SAMPLES,
+                            TRIM_SAMPLES,
+                        )?;
+                        if polygon.len() >= 3 {
+                            hole_polygons.push((wire, polygon));
+                        }
+                    }
+                }
+            }
+            for (wire, hole) in hole_polygons {
+                // A ring read as a latitude already clips the band there.
+                // Taking it as a pole pocket too removed its cap twice: the
+                // two tests' thresholds overlap, so a rim tilted 4e-7 rad
+                // took both and read 41.6 % short (#2282).
+                if latitude_ring_v(topo, wire, s).is_some() {
+                    continue;
+                }
                 let mut band = UvLoop::new(
                     hole.iter()
                         .map(|&p| {
@@ -3073,94 +3095,100 @@ impl<'a> UvTrim<'a> {
 /// the full u-period and sits at a single v, so the band runs from its outer
 /// latitude to the hole — not on to the pole. Collecting these lets the
 /// integrator clip the band instead of over-integrating the polar cap the hole
-/// removed. Each entry is the mean projected v of one full-revolution hole.
+/// removed. Each entry is the latitude of one full-revolution hole's curve
+/// ([`latitude_ring_v`]); the sphere arm takes such a hole here and nowhere
+/// else.
 fn full_revolution_hole_vs<S: ParametricSurface>(
     topo: &Topology,
     face_id: FaceId,
     surface: &S,
 ) -> Vec<f64> {
-    use std::f64::consts::TAU;
     let Ok(face) = topo.face(face_id) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for &wid in face.inner_wires() {
-        let Ok(wire) = topo.wire(wid) else { continue };
-        let mut us = Vec::new();
-        let mut vs = Vec::new();
-        for oe in wire.edges() {
-            let Ok(edge) = topo.edge(oe.edge()) else {
-                continue;
-            };
-            // Oriented traversal: the wire-ordered start vertex is the edge's
-            // end when the oriented edge is reversed.
-            let vid = if oe.is_forward() {
-                edge.start()
-            } else {
-                edge.end()
-            };
-            let Ok(v) = topo.vertex(vid) else {
-                continue;
-            };
-            let (u, vv) = surface.project_point(v.point());
-            us.push(u);
-            vs.push(vv);
-        }
-        if vs.is_empty() {
-            continue;
-        }
-        let v_min = vs.iter().copied().fold(f64::INFINITY, f64::min);
-        let v_max = vs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        // Constant-v latitude circle.
-        if v_max - v_min > 1e-6 {
-            continue;
-        }
-        // The vertices alone do not establish it: a ring closed by one edge
-        // has one vertex, and a tilted ring's vertices can share a latitude.
-        // Such a ring is no latitude (B371: a sphere band's tilted rim read
-        // as the latitude of its seam vertex clipped the band there, and the
-        // rim was subtracted again as a pocket, 5e-3 relative short). Its
-        // curve must keep one `v`, to the same spread; the entry stays the
-        // vertices' mean, so a latitude ring reads as before. The curve is
-        // judged on its own samples: a vertex may sit off its curve by its
-        // tolerance, which on a small sphere is more than this spread in `v`
-        // (2e-8 on an r 0.006 sphere is 3.8e-6 rad), and counting it would
-        // decline a true latitude ring.
-        let Ok(curve) = crate::util::wire_polygon_curve_sampled(topo, wid, 16, 4) else {
+    face.inner_wires()
+        .iter()
+        .filter_map(|&wid| latitude_ring_v(topo, wid, surface))
+        .collect()
+}
+
+/// The latitude of `wid` when it is a full-revolution ring at one `v` of a
+/// surface periodic in `u`, as [`full_revolution_hole_vs`] collects them.
+fn latitude_ring_v<S: ParametricSurface>(
+    topo: &Topology,
+    wid: remus_topology::wire::WireId,
+    surface: &S,
+) -> Option<f64> {
+    use std::f64::consts::TAU;
+    let wire = topo.wire(wid).ok()?;
+    let mut us = Vec::new();
+    let mut vs = Vec::new();
+    for oe in wire.edges() {
+        let Ok(edge) = topo.edge(oe.edge()) else {
             continue;
         };
-        let (lo, hi) = curve
-            .iter()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &p| {
-                let (_, v) = surface.project_point(p);
-                (lo.min(v), hi.max(v))
-            });
-        if hi - lo > 1e-6 {
-            continue;
-        }
-        // Full revolution in u: the unwrapped per-vertex deltas around the
-        // CLOSED loop (including the closing step back to the first vertex) sum
-        // to ≈ TAU. A single-edge closed circle has one vertex, so also accept
-        // holes whose sole edge is a closed circle curve.
-        let unwrapped_span = {
-            let n = us.len();
-            let mut acc = 0.0;
-            for i in 0..n {
-                let d = us[(i + 1) % n] - us[i];
-                acc += d - TAU * ((d + std::f64::consts::PI) / TAU).floor();
-            }
-            acc.abs()
+        // Oriented traversal: the wire-ordered start vertex is the edge's
+        // end when the oriented edge is reversed.
+        let vid = if oe.is_forward() {
+            edge.start()
+        } else {
+            edge.end()
         };
-        let single_closed_circle = wire.edges().len() == 1
-            && wire.edges().first().is_some_and(|oe| {
-                topo.edge(oe.edge())
-                    .is_ok_and(|e| matches!(e.curve(), EdgeCurve::Circle(_)))
-            });
-        if unwrapped_span >= TAU - 1e-3 || single_closed_circle {
-            out.push(0.5 * (v_min + v_max));
-        }
+        let Ok(v) = topo.vertex(vid) else {
+            continue;
+        };
+        let (u, vv) = surface.project_point(v.point());
+        us.push(u);
+        vs.push(vv);
     }
-    out
+    if vs.is_empty() {
+        return None;
+    }
+    let v_min = vs.iter().copied().fold(f64::INFINITY, f64::min);
+    let v_max = vs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    // Constant-v latitude circle.
+    if v_max - v_min > 1e-6 {
+        return None;
+    }
+    // The vertices alone do not establish it: a ring closed by one edge has
+    // one vertex, and a tilted ring's vertices can share a latitude. Such a
+    // ring is no latitude (B371: a sphere band's tilted rim read as the
+    // latitude of its seam vertex clipped the band there, and the rim was
+    // subtracted again as a pocket, 5e-3 relative short). Its curve must
+    // keep one `v`, to the same spread. The curve is judged on its own
+    // samples, and the latitude is theirs: a vertex may sit off its curve
+    // by its tolerance, which on a small sphere is more than this spread in
+    // `v` (2e-8 on an r 0.006 sphere is 3.8e-6 rad); counting it would
+    // decline a true latitude ring, and clipping at it would move the rim.
+    let curve = crate::util::wire_polygon_curve_sampled(topo, wid, 16, 4).ok()?;
+    let (lo, hi) = curve
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &p| {
+            let (_, v) = surface.project_point(p);
+            (lo.min(v), hi.max(v))
+        });
+    if curve.is_empty() || hi - lo > 1e-6 {
+        return None;
+    }
+    // Full revolution in u: the unwrapped per-vertex deltas around the
+    // CLOSED loop (including the closing step back to the first vertex) sum
+    // to ≈ TAU. A single-edge closed circle has one vertex, so also accept
+    // holes whose sole edge is a closed circle curve.
+    let unwrapped_span = {
+        let n = us.len();
+        let mut acc = 0.0;
+        for i in 0..n {
+            let d = us[(i + 1) % n] - us[i];
+            acc += d - TAU * ((d + std::f64::consts::PI) / TAU).floor();
+        }
+        acc.abs()
+    };
+    let single_closed_circle = wire.edges().len() == 1
+        && wire.edges().first().is_some_and(|oe| {
+            topo.edge(oe.edge())
+                .is_ok_and(|e| matches!(e.curve(), EdgeCurve::Circle(_)))
+        });
+    (unwrapped_span >= TAU - 1e-3 || single_closed_circle).then_some(f64::midpoint(lo, hi))
 }
 
 /// Compute UV bounds for a parametric face by projecting boundary vertices

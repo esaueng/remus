@@ -660,7 +660,7 @@ fn tilted_collar_solid_volume_reads_the_closed_form() {
     ];
     for (name, build_body, expected_unit) in bodies {
         for tilt in [0.0, 0.04, TILT, 0.25] {
-            for s in [1e-3, 1.0, 1e3] {
+            for s in [1e-3_f64, 1.0, 1e3] {
                 let places = [
                     Mat4::identity(),
                     Mat4::translation(-1.0e3 * s, 2.5e2 * s, 7.0e2 * s)
@@ -840,11 +840,13 @@ fn framed_collar_reads_its_winding_in_the_meshed_chart() {
     }
 }
 
-/// The ball between its equator and the latitude `z = 3 s`, built by hand:
-/// the equator one closed circle edge, the upper rim `arcs` edges of one
-/// circle, each of the rim's vertices lifted `lift` off the curve, inside
-/// the vertex's own tolerance.
-fn build_latitude_segment(arcs: usize, lift: f64, s: f64) -> (Topology, SolidId) {
+/// The ball between its equator and a rim plane at distance `3 s`, built by
+/// hand: the equator one closed circle edge, the upper rim `arcs` edges of
+/// one circle. The rim plane's normal is tilted `tilt` from the axis toward
+/// `+x`; the rim's first vertex sits `seam` round from its lowest point, and
+/// each of its vertices is lifted `lift` off the curve, inside the vertex's
+/// own tolerance.
+fn build_rim_segment(arcs: usize, tilt: f64, seam: f64, lift: f64, s: f64) -> (Topology, SolidId) {
     use remus_math::curves::Circle3D;
     use remus_math::surfaces::SphericalSurface;
     use remus_topology::edge::{Edge, EdgeCurve};
@@ -857,25 +859,31 @@ fn build_latitude_segment(arcs: usize, lift: f64, s: f64) -> (Topology, SolidId)
     let mut topo = Topology::new();
     let (radius, height) = (R * s, 3.0 * s);
     let axis = Vec3::new(0.0, 0.0, 1.0);
+    let normal = Vec3::new(tilt.sin(), 0.0, tilt.cos());
     let mut wires = Vec::new();
-    for (z, rho, count, dz) in [
-        (0.0, radius, 1, 0.0),
+    for (centre, about, low, rho, count, from, dz) in [
         (
-            height,
+            Point3::new(0.0, 0.0, 0.0),
+            axis,
+            Vec3::new(1.0, 0.0, 0.0),
+            radius,
+            1,
+            0.0,
+            0.0,
+        ),
+        (
+            Point3::new(0.0, 0.0, 0.0) + normal * height,
+            normal,
+            Vec3::new(tilt.cos(), 0.0, -tilt.sin()),
             (radius * radius - height * height).sqrt(),
             arcs,
+            seam,
             lift,
         ),
     ] {
-        let circle = Circle3D::new_with_ref(
-            Point3::new(0.0, 0.0, z),
-            axis,
-            rho,
-            Vec3::new(1.0, 0.0, 0.0),
-        )
-        .unwrap();
+        let circle = Circle3D::new_with_ref(centre, about, rho, low).unwrap();
         let angles: Vec<f64> = (0..=count)
-            .map(|i| 2.0 * PI * i as f64 / count as f64)
+            .map(|i| from + 2.0 * PI * i as f64 / count as f64)
             .collect();
         let vertices: Vec<_> = angles[..count]
             .iter()
@@ -925,10 +933,7 @@ fn build_latitude_segment(arcs: usize, lift: f64, s: f64) -> (Topology, SolidId)
     let top = topo.add_face(Face::new(
         wires[1].0,
         vec![],
-        FaceSurface::Plane {
-            normal: axis,
-            d: height,
-        },
+        FaceSurface::Plane { normal, d: height },
     ));
     let sphere = SphericalSurface::with_axis(Point3::new(0.0, 0.0, 0.0), radius, axis).unwrap();
     let side = topo.add_face(Face::new(
@@ -941,12 +946,37 @@ fn build_latitude_segment(arcs: usize, lift: f64, s: f64) -> (Topology, SolidId)
     (topo, body)
 }
 
+/// The hemisphere less the cap past a plane at distance 3, whatever the
+/// plane's tilt while it stays clear of the equator: `99 pi` in the unit
+/// frame.
+fn rim_segment_volume() -> f64 {
+    2.0 * PI * R.powi(3) / 3.0 - PI * 9.0 * (3.0 * R - 3.0) / 3.0
+}
+
+/// Both `solid_volume` (two tolerances) and `mass_properties` read `body`
+/// within `relative` of `expected`.
+fn assert_reads(topo: &Topology, body: SolidId, s: f64, expected: f64, relative: f64, what: &str) {
+    for tolerance in [1e-2, 1e-4] {
+        let volume = solid_volume(topo, body, tolerance * s).unwrap();
+        assert!(
+            (volume - expected).abs() <= relative * expected,
+            "{what}: solid_volume({tolerance:e}) {volume:e}, closed form {expected:e}"
+        );
+    }
+    let mass = mass_properties(topo, body).unwrap().mass;
+    assert!(
+        (mass - expected).abs() <= relative * expected,
+        "{what}: mass_properties {mass:e}, closed form {expected:e}"
+    );
+}
+
 /// Review of #2278: a latitude rim is judged by its curve, not by how far a
 /// vertex sits off it. On an r 0.006 sphere a seam vertex 2e-8 off its rim
 /// (inside the vertex's 1e-7 tolerance) is 3.8e-6 rad of latitude away, and
 /// counting it in the rim's spread declined a true latitude ring: the band
-/// then ran on to the pole, 59 % high. The ring's own samples decide, for a
-/// rim of one closed edge and for one of four arcs alike.
+/// then ran on to the pole, 59 % high. The ring's own samples decide, and
+/// give the latitude, for a rim of one closed edge and for one of four arcs
+/// alike.
 #[test]
 fn latitude_rim_with_a_seam_vertex_off_its_curve_still_clips_the_band() {
     for (arcs, s, lift) in [
@@ -959,20 +989,50 @@ fn latitude_rim_with_a_seam_vertex_off_its_curve_still_clips_the_band() {
     ] {
         let what =
             format!("latitude segment, {arcs} arc(s), scale {s:e}, vertices lifted {lift:e}");
-        let (topo, body) = build_latitude_segment(arcs, lift, s);
-        // pi (R^2 h - h^3 / 3) for the segment from the equator to z = h.
-        let expected = PI * (R * R * 3.0 - 9.0) * s.powi(3);
-        for tolerance in [1e-2, 1e-4] {
-            let volume = solid_volume(&topo, body, tolerance * s).unwrap();
-            assert!(
-                (volume - expected).abs() <= 1e-4 * expected,
-                "{what}: solid_volume({tolerance:e}) {volume:e}, closed form {expected:e}"
-            );
-        }
-        let mass = mass_properties(&topo, body).unwrap().mass;
-        assert!(
-            (mass - expected).abs() <= 1e-4 * expected,
-            "{what}: mass_properties {mass:e}, closed form {expected:e}"
+        let (topo, body) = build_rim_segment(arcs, 0.0, 0.0, lift, s);
+        // A vertex 2e-8 off an r 0.006 rim is itself 3e-6 of the body.
+        assert_reads(
+            &topo,
+            body,
+            s,
+            rim_segment_volume() * s.powi(3),
+            1e-5,
+            &what,
         );
+    }
+}
+
+/// #2282 and the re-check of #2278: a rim is trimmed once. A rim tilted
+/// 4e-7 rad spreads 8e-7 rad of latitude, under the latitude ring's 1e-6 and
+/// over the pole pocket's 1e-9, and took both: clipped as a latitude and its
+/// cap subtracted again, 41.6 % short on a thin band. At 5.05e-7 the spread
+/// straddles 1e-6 between the ring test's 16 samples and the pocket's 128,
+/// so a lowered seam vertex, or the seam's place on the rim, chose the
+/// reading. Tilts either side of the threshold read the same closed form.
+#[test]
+fn shallow_tilted_rim_is_trimmed_once() {
+    for s in [1e-3_f64, 1.0, 1e3] {
+        for tilt in [1e-8, 4e-7, 4.9e-7, 5.05e-7, 6e-7, 2e-6, 1e-4] {
+            for (arcs, seam, lift) in [
+                (1, 0.0, 0.0),
+                (1, PI / 16.0, 0.0),
+                (1, PI / 16.0, -8e-8 * s.min(1.0)),
+                (1, PI, 0.0),
+                (4, PI / 16.0, 0.0),
+            ] {
+                let what = format!(
+                    "rim tilted {tilt:e}, {arcs} arc(s), seam {seam:.3}, lift {lift:e}, scale {s:e}"
+                );
+                let (topo, body) = build_rim_segment(arcs, tilt, seam, lift, s);
+                assert_reads(
+                    &topo,
+                    body,
+                    s,
+                    rim_segment_volume() * s.powi(3),
+                    1e-6,
+                    &what,
+                );
+            }
+        }
     }
 }
