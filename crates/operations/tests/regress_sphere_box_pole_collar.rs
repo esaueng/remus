@@ -29,8 +29,8 @@
 //! band mesher still takes; an ignored ready repro for B370, whose collar
 //! mesh closes but cuts under the sphere). A sphere band whose tilted upper
 //! rim passes within the deflection of the axis must stay a collar (review
-//! of #2228), with ready repros for its mesh's slab (B370) and its
-//! `solid_volume` (B371).
+//! of #2228), with a ready repro for its mesh's slab (B370); its
+//! `solid_volume` and `mass_properties` read the closed form (B371).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::f64::consts::PI;
@@ -42,7 +42,7 @@ use remus_math::mat::Mat4;
 use remus_math::quadrature::gauss_legendre_points;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::boolean::{BooleanOp, boolean};
-use remus_operations::measure::{solid_bounding_box, solid_volume};
+use remus_operations::measure::{mass_properties, solid_bounding_box, solid_volume};
 use remus_operations::primitives::{make_box, make_sphere};
 use remus_operations::tessellate::{edge_census, tessellate_solid_grouped_with_tolerance};
 use remus_operations::transform::transform_solid;
@@ -610,21 +610,83 @@ fn tilted_collar_meshes_within_its_chord_slab() {
     }
 }
 
-/// `solid_volume` of the tilted band reads 140.49 at unit scale, at every
-/// tolerance, against the closed form's 141.24: less than the inscribed
-/// display mesh at deflection 1e-3 encloses (140.96), so the measure, not
-/// the closed form, is short. Unchanged by B366.
+/// The r6 ball less the cap past the plane tilted by `tilt` at distance
+/// `sqrt(35)`, at scale `s`, placed by `place`: the northern hemisphere keeps
+/// the tilted rim as a hole.
+fn build_ball_less_tilted_cap(tilt: f64, s: f64, place: &Mat4) -> (Topology, SolidId) {
+    let mut topo = Topology::new();
+    let sphere = make_sphere(&mut topo, R * s, 8).unwrap();
+    let cap = make_box(&mut topo, 14.0 * s, 14.0 * s, 7.0 * s).unwrap();
+    transform_solid(
+        &mut topo,
+        cap,
+        &(Mat4::rotation_y(tilt) * Mat4::translation(-7.0 * s, -7.0 * s, 35.0_f64.sqrt() * s)),
+    )
+    .unwrap();
+    let body = boolean(&mut topo, BooleanOp::Cut, sphere, cap).unwrap();
+    transform_solid(&mut topo, body, place).unwrap();
+    (topo, body)
+}
+
+/// The ball less the tilted cap's volume in the unit frame.
+fn ball_less_tilted_cap_volume() -> f64 {
+    let h = R - 35.0_f64.sqrt();
+    4.0 / 3.0 * PI * R.powi(3) - PI * h * h * (3.0 * R - h) / 3.0
+}
+
+/// B371: `solid_volume` of the tilted band read 140.49 at unit scale, at
+/// every tolerance, against the closed form's 141.24 (and the ball less only
+/// the tilted cap 903.22 against 904.65), with `mass_properties` agreeing:
+/// both sum the per-face integrator. The sphere face's tilted rim, one closed
+/// circle with one vertex, was taken for a latitude hole on that vertex alone,
+/// so the band was clipped at the vertex's latitude and the rim's cap was
+/// subtracted again as a pocket. Both bodies now read their closed forms at
+/// three scales, unplaced and rigidly placed (translated and rotated), by
+/// both routes. Tilt 0 (a true latitude rim) reads as before, and tilt 0.25
+/// (a rim clear of the axis, a closed pocket) read right before the fix and
+/// guards against one tuned to the band's tilt. Tilts 0.04 and 0.08 bring
+/// the rim 0.76 and 0.53 from the axis; past that the pocket's 128-sample
+/// outline costs about 1e-6 relative (B371 evidence).
 #[test]
-#[ignore = "B371: solid_volume short on a sphere band trimmed near its pole; ready repro"]
 fn tilted_collar_solid_volume_reads_the_closed_form() {
-    let (topo, body) = build_tilted_band(TILT, 1.0, &Mat4::identity());
-    let expected = tilted_band_volume();
-    for tolerance in [1e-2, 1e-4] {
-        let volume = solid_volume(&topo, body, tolerance).unwrap();
-        assert!(
-            (volume - expected).abs() <= 1e-6 * expected,
-            "solid_volume({tolerance:e}) {volume:e}, closed form {expected:e}"
-        );
+    type Build = fn(f64, f64, &Mat4) -> (Topology, SolidId);
+    let bodies: [(&str, Build, f64); 2] = [
+        ("tilted band", build_tilted_band, tilted_band_volume()),
+        (
+            "ball less tilted cap",
+            build_ball_less_tilted_cap,
+            ball_less_tilted_cap_volume(),
+        ),
+    ];
+    for (name, build_body, expected_unit) in bodies {
+        for tilt in [0.0, 0.04, TILT, 0.25] {
+            for s in [1e-3, 1.0, 1e3] {
+                let places = [
+                    Mat4::identity(),
+                    Mat4::translation(-1.0e3 * s, 2.5e2 * s, 7.0e2 * s)
+                        * Mat4::rotation_z(0.3)
+                        * Mat4::rotation_x(0.7),
+                ];
+                for (p, place) in places.iter().enumerate() {
+                    let what = format!("{name} tilted {tilt}, scale {s:e}, placement {p}");
+                    let (topo, body) = build_body(tilt, s, place);
+                    let expected = expected_unit * s.powi(3);
+                    for tolerance in [1e-2, 1e-4] {
+                        let volume = solid_volume(&topo, body, tolerance * s).unwrap();
+                        assert!(
+                            (volume - expected).abs() <= 1e-6 * expected,
+                            "{what}: solid_volume({tolerance:e}) {volume:e}, \
+                             closed form {expected:e}"
+                        );
+                    }
+                    let mass = mass_properties(&topo, body).unwrap().mass;
+                    assert!(
+                        (mass - expected).abs() <= 1e-6 * expected,
+                        "{what}: mass_properties {mass:e}, closed form {expected:e}"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -775,5 +837,142 @@ fn framed_collar_reads_its_winding_in_the_meshed_chart() {
                 }
             }
         }
+    }
+}
+
+/// The ball between its equator and the latitude `z = 3 s`, built by hand:
+/// the equator one closed circle edge, the upper rim `arcs` edges of one
+/// circle, each of the rim's vertices lifted `lift` off the curve, inside
+/// the vertex's own tolerance.
+fn build_ring_segment(arcs: usize, lift: f64, s: f64) -> (Topology, SolidId) {
+    use remus_math::curves::Circle3D;
+    use remus_math::surfaces::SphericalSurface;
+    use remus_topology::edge::{Edge, EdgeCurve};
+    use remus_topology::face::Face;
+    use remus_topology::shell::Shell;
+    use remus_topology::solid::Solid;
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::{OrientedEdge, Wire};
+
+    let mut topo = Topology::new();
+    let (radius, height) = (R * s, 3.0 * s);
+    let axis = Vec3::new(0.0, 0.0, 1.0);
+    let mut wires = Vec::new();
+    for (z, rho, count, dz) in [
+        (0.0, radius, 1, 0.0),
+        (
+            height,
+            (radius * radius - height * height).sqrt(),
+            arcs,
+            lift,
+        ),
+    ] {
+        let circle = Circle3D::new_with_ref(
+            Point3::new(0.0, 0.0, z),
+            axis,
+            rho,
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let angles: Vec<f64> = (0..=count)
+            .map(|i| 2.0 * PI * i as f64 / count as f64)
+            .collect();
+        let vertices: Vec<_> = angles[..count]
+            .iter()
+            .map(|&a| {
+                let on_curve = circle.evaluate(a);
+                topo.add_vertex(Vertex::new(
+                    Point3::new(on_curve.x(), on_curve.y(), on_curve.z() + dz),
+                    1e-7,
+                ))
+            })
+            .collect();
+        let edges: Vec<_> = (0..count)
+            .map(|i| {
+                let mut edge = Edge::new(
+                    vertices[i],
+                    vertices[(i + 1) % count],
+                    EdgeCurve::Circle(circle.clone()),
+                );
+                edge.set_trim(Some((angles[i], angles[i + 1])));
+                topo.add_edge(edge)
+            })
+            .collect();
+        let forward = Wire::new(
+            edges.iter().map(|&e| OrientedEdge::new(e, true)).collect(),
+            true,
+        )
+        .unwrap();
+        let backward = Wire::new(
+            edges
+                .iter()
+                .rev()
+                .map(|&e| OrientedEdge::new(e, false))
+                .collect(),
+            true,
+        )
+        .unwrap();
+        wires.push((topo.add_wire(forward), topo.add_wire(backward)));
+    }
+    let bottom = topo.add_face(Face::new(
+        wires[0].1,
+        vec![],
+        FaceSurface::Plane {
+            normal: Vec3::new(0.0, 0.0, -1.0),
+            d: 0.0,
+        },
+    ));
+    let top = topo.add_face(Face::new(
+        wires[1].0,
+        vec![],
+        FaceSurface::Plane {
+            normal: axis,
+            d: height,
+        },
+    ));
+    let sphere = SphericalSurface::with_axis(Point3::new(0.0, 0.0, 0.0), radius, axis).unwrap();
+    let side = topo.add_face(Face::new(
+        wires[0].0,
+        vec![wires[1].1],
+        FaceSurface::Sphere(sphere),
+    ));
+    let shell = topo.add_shell(Shell::new(vec![side, bottom, top]).unwrap());
+    let body = topo.add_solid(Solid::new(shell, vec![]));
+    (topo, body)
+}
+
+/// Review of #2278: a latitude rim is judged by its curve, not by how far a
+/// vertex sits off it. On an r 0.006 sphere a seam vertex 2e-8 off its rim
+/// (inside the vertex's 1e-7 tolerance) is 3.8e-6 rad of latitude away, and
+/// counting it in the rim's spread declined a true latitude ring: the band
+/// then ran on to the pole, 59 % high. The ring's own samples decide, for a
+/// rim of one closed edge and for one of four arcs alike.
+#[test]
+fn latitude_rim_with_a_seam_vertex_off_its_curve_still_clips_the_band() {
+    for (arcs, s, lift) in [
+        (1, 1e-3, 0.0),
+        (1, 1e-3, 2e-8),
+        (1, 1e-3, -2e-8),
+        (4, 1e-3, 2e-8),
+        (1, 1.0, 2e-8),
+        (4, 1.0, 2e-8),
+    ] {
+        let what =
+            format!("latitude segment, {arcs} arc(s), scale {s:e}, vertices lifted {lift:e}");
+        let (topo, body) = build_ring_segment(arcs, lift, s);
+        // pi (R^2 h - h^3 / 3) for the segment from the equator to z = h.
+        let expected = PI * (R * R * 3.0 - 9.0) * s.powi(3);
+        for tolerance in [1e-2, 1e-4] {
+            let volume = solid_volume(&topo, body, tolerance * s).unwrap();
+            assert!(
+                (volume - expected).abs() <= 1e-4 * expected,
+                "{what}: solid_volume({tolerance:e}) {volume:e}, closed form {expected:e}"
+            );
+        }
+        let mass = mass_properties(&topo, body).unwrap().mass;
+        assert!(
+            (mass - expected).abs() <= 1e-4 * expected,
+            "{what}: mass_properties {mass:e}, closed form {expected:e}"
+        );
     }
 }
