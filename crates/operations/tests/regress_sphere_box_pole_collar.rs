@@ -29,8 +29,8 @@
 //! band mesher still takes; an ignored ready repro for B370, whose collar
 //! mesh closes but cuts under the sphere). A sphere band whose tilted upper
 //! rim passes within the deflection of the axis must stay a collar (review
-//! of #2228), with ready repros for its mesh's slab (B370) and its
-//! `solid_volume` (B371).
+//! of #2228), with a ready repro for its mesh's slab (B370); its
+//! `solid_volume` and `mass_properties` read the closed form (B371).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::f64::consts::PI;
@@ -42,7 +42,7 @@ use remus_math::mat::Mat4;
 use remus_math::quadrature::gauss_legendre_points;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::boolean::{BooleanOp, boolean};
-use remus_operations::measure::{solid_bounding_box, solid_volume};
+use remus_operations::measure::{mass_properties, solid_bounding_box, solid_volume};
 use remus_operations::primitives::{make_box, make_sphere};
 use remus_operations::tessellate::{edge_census, tessellate_solid_grouped_with_tolerance};
 use remus_operations::transform::transform_solid;
@@ -610,21 +610,83 @@ fn tilted_collar_meshes_within_its_chord_slab() {
     }
 }
 
-/// `solid_volume` of the tilted band reads 140.49 at unit scale, at every
-/// tolerance, against the closed form's 141.24: less than the inscribed
-/// display mesh at deflection 1e-3 encloses (140.96), so the measure, not
-/// the closed form, is short. Unchanged by B366.
+/// The r6 ball less the cap past the plane tilted by `tilt` at distance
+/// `sqrt(35)`, at scale `s`, placed by `place`: the northern hemisphere keeps
+/// the tilted rim as a hole.
+fn build_ball_less_tilted_cap(tilt: f64, s: f64, place: &Mat4) -> (Topology, SolidId) {
+    let mut topo = Topology::new();
+    let sphere = make_sphere(&mut topo, R * s, 8).unwrap();
+    let cap = make_box(&mut topo, 14.0 * s, 14.0 * s, 7.0 * s).unwrap();
+    transform_solid(
+        &mut topo,
+        cap,
+        &(Mat4::rotation_y(tilt) * Mat4::translation(-7.0 * s, -7.0 * s, 35.0_f64.sqrt() * s)),
+    )
+    .unwrap();
+    let body = boolean(&mut topo, BooleanOp::Cut, sphere, cap).unwrap();
+    transform_solid(&mut topo, body, place).unwrap();
+    (topo, body)
+}
+
+/// The ball less the tilted cap's volume in the unit frame.
+fn ball_less_tilted_cap_volume() -> f64 {
+    let h = R - 35.0_f64.sqrt();
+    4.0 / 3.0 * PI * R.powi(3) - PI * h * h * (3.0 * R - h) / 3.0
+}
+
+/// B371: `solid_volume` of the tilted band read 140.49 at unit scale, at
+/// every tolerance, against the closed form's 141.24 (and the ball less only
+/// the tilted cap 903.22 against 904.65), with `mass_properties` agreeing:
+/// both sum the per-face integrator. The sphere face's tilted rim, one closed
+/// circle with one vertex, was taken for a latitude hole on that vertex alone,
+/// so the band was clipped at the vertex's latitude and the rim's cap was
+/// subtracted again as a pocket. Both bodies now read their closed forms at
+/// three scales, unplaced and rigidly placed (translated and rotated), by
+/// both routes. Tilt 0 (a true latitude rim) reads as before, and tilt 0.25
+/// (a rim clear of the axis, a closed pocket) read right before the fix and
+/// guards against one tuned to the band's tilt. Tilts 0.04 and 0.08 bring
+/// the rim 0.76 and 0.53 from the axis; past that the pocket's 128-sample
+/// outline costs about 1e-6 relative (B371 evidence).
 #[test]
-#[ignore = "B371: solid_volume short on a sphere band trimmed near its pole; ready repro"]
 fn tilted_collar_solid_volume_reads_the_closed_form() {
-    let (topo, body) = build_tilted_band(TILT, 1.0, &Mat4::identity());
-    let expected = tilted_band_volume();
-    for tolerance in [1e-2, 1e-4] {
-        let volume = solid_volume(&topo, body, tolerance).unwrap();
-        assert!(
-            (volume - expected).abs() <= 1e-6 * expected,
-            "solid_volume({tolerance:e}) {volume:e}, closed form {expected:e}"
-        );
+    type Build = fn(f64, f64, &Mat4) -> (Topology, SolidId);
+    let bodies: [(&str, Build, f64); 2] = [
+        ("tilted band", build_tilted_band, tilted_band_volume()),
+        (
+            "ball less tilted cap",
+            build_ball_less_tilted_cap,
+            ball_less_tilted_cap_volume(),
+        ),
+    ];
+    for (name, build_body, expected_unit) in bodies {
+        for tilt in [0.0, 0.04, TILT, 0.25] {
+            for s in [1e-3, 1.0, 1e3] {
+                let places = [
+                    Mat4::identity(),
+                    Mat4::translation(-1.0e3 * s, 2.5e2 * s, 7.0e2 * s)
+                        * Mat4::rotation_z(0.3)
+                        * Mat4::rotation_x(0.7),
+                ];
+                for (p, place) in places.iter().enumerate() {
+                    let what = format!("{name} tilted {tilt}, scale {s:e}, placement {p}");
+                    let (topo, body) = build_body(tilt, s, place);
+                    let expected = expected_unit * s.powi(3);
+                    for tolerance in [1e-2, 1e-4] {
+                        let volume = solid_volume(&topo, body, tolerance * s).unwrap();
+                        assert!(
+                            (volume - expected).abs() <= 1e-6 * expected,
+                            "{what}: solid_volume({tolerance:e}) {volume:e}, \
+                             closed form {expected:e}"
+                        );
+                    }
+                    let mass = mass_properties(&topo, body).unwrap().mass;
+                    assert!(
+                        (mass - expected).abs() <= 1e-6 * expected,
+                        "{what}: mass_properties {mass:e}, closed form {expected:e}"
+                    );
+                }
+            }
+        }
     }
 }
 

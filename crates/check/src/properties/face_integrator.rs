@@ -3115,6 +3115,23 @@ fn full_revolution_hole_vs<S: ParametricSurface>(
         if v_max - v_min > 1e-6 {
             continue;
         }
+        // The vertices alone do not establish it: a ring closed by one edge
+        // has one vertex, and a tilted ring's vertices can share a latitude.
+        // Such a ring is no latitude (B371: a sphere band's tilted rim read
+        // as the latitude of its seam vertex clipped the band there, and the
+        // rim was subtracted again as a pocket, 5e-3 relative short). Its
+        // curve must keep the same `v`, to the same spread; the entry stays
+        // the vertices' mean, so a latitude ring reads as before.
+        let Ok(curve) = crate::util::wire_polygon_curve_sampled(topo, wid, 16, 4) else {
+            continue;
+        };
+        let (lo, hi) = curve.iter().fold((v_min, v_max), |(lo, hi), &p| {
+            let (_, v) = surface.project_point(p);
+            (lo.min(v), hi.max(v))
+        });
+        if hi - lo > 1e-6 {
+            continue;
+        }
         // Full revolution in u: the unwrapped per-vertex deltas around the
         // CLOSED loop (including the closing step back to the first vertex) sum
         // to ≈ TAU. A single-edge closed circle has one vertex, so also accept

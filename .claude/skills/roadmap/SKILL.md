@@ -152,15 +152,20 @@ that does not exist yet; without it, stop.
 
 ## Open items with a repro
 
-The `#[ignore]` inventory (recounted 2026-12-04 on `7ba39088`: 50 actual
-attributes in 29 files, all in `algo`, `operations`, `io`, `heal`, `math`,
+The `#[ignore]` inventory (recounted 2026-12-09 on `76a60bc3` plus B371's
+un-ignore: 53 actual attributes in 30 files, all in `algo`, `operations`, `io`, `heal`, `math`,
 `wasm` and `remus`; the 25 doc-comment mentions of `#[ignore]` filtered out by
 hand) splits by the ignore reason as written. Listed, not re-run.
+Since the 2026-12-04 count at `7ba39088` (50 in 29), B366 added four ready
+repros in `regress_sphere_box_pole_collar.rs`, and B371's `solid_volume`
+witness runs un-ignored.
 Since the 2026-11-23 count at `bccdad52` (53 in 31), B267's two witnesses
 (the G1 chain round the corner arcs and bracket F6, #1968) and B289's
 thread-cone witness (#1973) run un-ignored; since 2026-11-14 the witnesses of
 B264, B265, B266, B269, B270, B274, B275 and B276 to B278 run un-ignored.
-**19 open engine witnesses**, each with an owner row:
+**22 open engine witnesses**, each with an owner row:
+- `regress_sphere_box_pole_collar.rs` ×3: polar-pocket and tilted collars
+  meshing under the sphere (B370 ×2), a rim near the axis meshing open (B374);
 - four B26 property ready-repros in `operations/tests/prop_boolean_invariants.rs`:
   finding 13 sphere–torus ×3 (B38) and finding 20 sphere–cone (B33);
 - `qualify_boolean_anisotropic.rs` (P-Class 2.6);
@@ -333,6 +338,7 @@ harness's own option-honoured floor misreading a correct 0.05 fillet on an
 - **Rigid-motion paths must carry a placed carrier's frame, not rebuild it default-aligned:** re-creating a moved sphere from center + radius silently un-rotated it, tilting the equator against its hemispheres and breaking pole choice and CDT bounds three ways (B41, `crates/operations/tests/regress_sphere_transform_frame.rs`, PR #495).
 - **Adaptive quadrature over sampled trims needs a face-level error budget and knot-aligned cells:** a per-interval relative test starves on sub-ulp slivers next to seams, and NURBS cells straddling knots converge algebraically (one hammer face, 161 s → 10 s once aligned); uniform full-revolution tilings can also be exact by symmetric cancellation, so assert the error envelope, not raw monotonicity (B20, `check/src/properties/face_integrator/adaptive.rs`).
 - **A fixed composite rule capped at N uniform patches straddles the knots of any carrier with more spans, and then no order converges:** align its cells to the knots too, breaking `u` where a trim segment crosses a `v` knot as well, or real faces stall near 1e-7 (B166, `face_integrator.rs::integrate_knot_aligned`).
+- **A ring's vertices cannot certify it a latitude:** a closed circle edge has one vertex, and a tilted ring's vertices can share a `v`; read the curve's own samples before clipping a band at it, or the band is cut at the vertex and the rim subtracted twice (B371, `face_integrator.rs::full_revolution_hole_vs`).
 - **A watertight coarse mesh can be two wrong sides erased:** a pole-holding sphere patch meshed as its complement at every scale, and the boundary weld plus coincident-triangle removal cancelled it against the neighbour; per-face attribution with weld/dedupe off shows the real mismatch (B40, `tessellate/sphere_pole_patch.rs`).
 - **A mesh that closes at preview deflections can be a T-junction the sub-deflection gap filler papered over:** judge closure at the scale-derived deflection too, and give every wall the developed-chart mesher cuts at its seam (cone as well as cylinder) the pool pre-split of seam-crossing hole loops (B51, `tessellate/solid.rs` stage A4, `regress_b51_toruscone_seam_pierce.rs`).
 - **A measurement route chosen because another is known wrong must never fall back to it:** `solid_volume`'s closed-mesh gates fell through to the rectangle on an open mesh, and a width sweep mixing routes carried the whole route error into its differences; the open case now takes the exact Gauss integral or refuses typed (B54, `crates/operations/tests/regress_volume_open_mesh_route.rs`).
