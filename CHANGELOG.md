@@ -6,6 +6,22 @@ historical predecessor-line records, retained for provenance. The
 
 ## Unreleased
 
+### Blend removal: bands ending on a NURBS face
+* **operations:** `resize_blend` (and the band removals of the blend-aware
+  face move and of face deletion) removes a plane-to-plane cylindrical band
+  that ends on a NURBS face, where it used to refuse with `blend end face N is
+  a nurbs surface; … needs a curved-carrier sharp termination …, which is not
+  implemented` (#2298, ask 1). The end face's traces on the two supports must
+  be iso-parametric curves of its carrier, one in each direction: the sharp
+  edge then runs to their crossing, proven on both support planes, and each
+  trace runs on to it along the carrier's exact iso-curve, certified in the
+  support plane by its control net. This also covers an end face tangent to a
+  support, where the sharp line only touches it. Every other NURBS end
+  refuses with `Unsupported` naming the measured reason (for example a trace
+  that is not iso-parametric, which would need a fitted, approximate curve).
+  Rebuilding the band at a new radius is still the fillet engine's work and
+  refuses where that engine does not trim against the end face.
+
 ### Offsets of trimmed curved edges: typed refusal before construction
 * **offset,operations,wasm:** `offset_solid`, `thick_solid` and
   `offset_solid_with_face_map` refuse a body with a curved edge between two

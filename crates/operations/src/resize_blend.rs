@@ -8,6 +8,7 @@
 
 mod axial_clearance;
 mod cap_chamfer;
+mod curved_termination;
 mod planar_travel;
 mod radial_resize;
 mod riding_chamfer;
@@ -4268,7 +4269,9 @@ fn line_plane_intersection(point: Point3, direction: Vec3, normal: Vec3, d: f64)
 /// triple; a transverse-cylinder compound end (one R8 contact plus one
 /// oblique contact sharing a band vertex) resolves to the R8 piercing P2 and
 /// the transverse generatrix/support crossing Q*, with an analytic circle
-/// arc P2→Q* on the support/R8 intersection. Sibling arcs, holes, cone
+/// arc P2→Q* on the support/R8 intersection; a NURBS end resolves to the
+/// crossing of its iso-parametric traces on the sharp line, and those traces
+/// re-cut to it exactly (`curved_termination`). Sibling arcs, holes, cone
 /// shoulders, and every face away from the wound keep their entities
 /// untouched, so unrelated analytic geometry (and any pcurves registered on
 /// surviving uses) survives exactly.
@@ -4279,8 +4282,9 @@ fn line_plane_intersection(point: Point3, direction: Vec3, normal: Vec3, d: f64)
 /// point contacts) so callers fall back to the positional healer, which
 /// still owns those shapes with identical outcomes to before. Definitive
 /// `Err` is reserved for configurations the fallback cannot heal either:
-/// bands ending on curved geometry outside the compound scope, non-planar
-/// wound neighbors, and malformed compound ends.
+/// bands ending on curved geometry outside the compound and NURBS-end
+/// scopes (and any decline once a NURBS end is reached), non-planar wound
+/// neighbors, and malformed compound ends.
 #[allow(clippy::too_many_lines)]
 fn heal_cylinder_plane_band_surgical(
     topo: &mut Topology,
@@ -4328,7 +4332,17 @@ fn heal_cylinder_plane_band_surgical(
     // Isolate only this solid, then publish only an accepted exact result.
     let mut work = Topology::new();
     let input = crate::copy::copy_solid_between_with_entity_map(topo, &mut work, solid)?;
-    let Some(outcome) = heal_cylinder_plane_strip(&mut work, input, band)? else {
+    let mut nurbs_end = None;
+    let Some(outcome) = heal_cylinder_plane_strip(&mut work, input, band, &mut nurbs_end)? else {
+        // No fallback healer terminates a band on a NURBS end face: once
+        // the strip has reached one, a decline is that end's refusal.
+        if let Some(end) = nurbs_end {
+            return Err(nurbs_end_refusal(
+                end,
+                "the band's other boundaries fall outside the exact strip's scope (one \
+                 contact per end face, every band vertex on a three-face corner)",
+            ));
+        }
         return Ok(None);
     };
     let output = crate::copy::copy_solid_between_with_entity_map(&work, topo, outcome.solid)?;
@@ -4382,6 +4396,7 @@ fn heal_cylinder_plane_strip(
     topo: &mut Topology,
     copied_entities: crate::copy::CopiedSolidEntities,
     band: &BandDescription,
+    nurbs_end: &mut Option<FaceId>,
 ) -> Result<Option<crate::defeature::DefeatureOutcome>, OperationsError> {
     let tol = Tolerance::new();
     let band_source = band.faces[0];
@@ -4474,7 +4489,9 @@ fn heal_cylinder_plane_strip(
     // A cross edge ending on curved geometry outside the transverse-cylinder
     // compound scope names the missing construction precisely and refuses: no
     // fallback healer owns curved-carrier sharp terminations either. A single
-    // cylindrical neighbor diverts to the compound-end reconstruction below.
+    // cylindrical neighbor diverts to the compound-end reconstruction below,
+    // and a NURBS neighbor to the curved-carrier termination
+    // (`curved_termination`).
     let mut curved_cylinder_endfaces: Vec<FaceId> = Vec::new();
     for &cross in &crosses {
         for face in adjacency
@@ -4491,6 +4508,10 @@ fn heal_cylinder_plane_strip(
                 if !curved_cylinder_endfaces.contains(&face) {
                     curved_cylinder_endfaces.push(face);
                 }
+                continue;
+            }
+            if matches!(neighbor.surface(), FaceSurface::Nurbs(_)) {
+                nurbs_end.get_or_insert(face);
                 continue;
             }
             return Err(curved_end_refusal(face, topo));
@@ -4526,12 +4547,23 @@ fn heal_cylinder_plane_strip(
     // a second curved neighbor, which no fallback healer owns either.
     let mut curved_endfaces: Vec<FaceId> = Vec::new();
     let mut planar_endfaces: Vec<FaceId> = Vec::new();
+    let mut nurbs_endfaces: Vec<FaceId> = Vec::new();
     for &end in &endfaces {
-        if topo.face(end)?.surface().is_planar() {
+        let surface = topo.face(end)?.surface();
+        if surface.is_planar() {
             planar_endfaces.push(end);
+        } else if matches!(surface, FaceSurface::Nurbs(_)) {
+            nurbs_endfaces.push(end);
         } else {
             curved_endfaces.push(end);
         }
+    }
+    if let (Some(&end), false) = (nurbs_endfaces.first(), curved_endfaces.is_empty()) {
+        return Err(nurbs_end_refusal(
+            end,
+            "the band's other end is a transverse-cylinder compound end, and the two \
+             terminations are not combined",
+        ));
     }
     // Supported end counts: two planar ends (isolated strip), or planar ends
     // plus one transverse-cylinder compound end.
@@ -4940,21 +4972,56 @@ fn heal_cylinder_plane_strip(
     let mut end_keys: Vec<usize> = Vec::new();
     let mut end_corners: Vec<Point3> = Vec::new();
     let mut triples_by_endface: HashMap<usize, Point3> = HashMap::new();
+    // NURBS ends resolve to the curved-carrier termination's corner (the
+    // traces' crossing on the sharp line) and carry their re-cut traces.
+    let mut nurbs_ends: Vec<curved_termination::NurbsEnd> = Vec::new();
     if compound.is_none() {
         if crosses.len() != 2 || endfaces.len() != 2 {
             return Ok(None);
         }
-        let mut planes = Vec::new();
         for &end in &endfaces {
-            planes.push(unit_plane_of(topo.face(end)?)?);
-        }
-        for (i, &end) in endfaces.iter().enumerate() {
-            let Some(point) = sharp_triple_corner(support_plane0, support_plane1, planes[i]) else {
-                return Ok(None);
+            let point = if nurbs_endfaces.contains(&end) {
+                let end_crosses: Vec<EdgeId> = crosses
+                    .iter()
+                    .copied()
+                    .filter(|cross| cross_neighbor.get(cross) == Some(&end))
+                    .collect();
+                let resolved = curved_termination::resolve_nurbs_end(
+                    topo,
+                    &adjacency,
+                    end,
+                    supports,
+                    [support_plane0, support_plane1],
+                    [spring_chains[0].endpoints, spring_chains[1].endpoints],
+                    &end_crosses,
+                )?;
+                let corner = resolved.termination.corner;
+                nurbs_ends.push(resolved);
+                corner
+            } else {
+                let plane = unit_plane_of(topo.face(end)?)?;
+                let Some(point) = sharp_triple_corner(support_plane0, support_plane1, plane) else {
+                    return Ok(None);
+                };
+                point
             };
             end_keys.push(end.index());
             end_corners.push(point);
             triples_by_endface.insert(end.index(), point);
+        }
+        // The restored sharp edge must reach each NURBS end without crossing
+        // its carrier on the way.
+        for resolved in &nurbs_ends {
+            let corner = resolved.termination.corner;
+            let other = end_corners
+                .iter()
+                .copied()
+                .find(|point| (*point - corner).length() > tol.linear)
+                .ok_or_else(|| {
+                    nurbs_end_refusal(resolved.face, "both band ends meet at its corner")
+                })?;
+            curved_termination::sharp_edge_clear(&resolved.surface, corner, other)
+                .map_err(|reason| nurbs_end_refusal(resolved.face, &reason.0))?;
         }
     } else {
         let entry = compound
@@ -5119,9 +5186,12 @@ fn heal_cylinder_plane_strip(
         }
     }
     for &face in &wound_adjacent {
-        // The compound R8 face is rebuilt by the dedicated re-cut below, not
-        // by planar extension.
-        if compound.as_ref().is_some_and(|entry| face == entry.r8) {
+        // The compound R8 face is rebuilt by the dedicated re-cut below, and
+        // a NURBS end face by its resolved trace re-cuts, not by planar
+        // extension.
+        if compound.as_ref().is_some_and(|entry| face == entry.r8)
+            || nurbs_ends.iter().any(|resolved| resolved.face == face)
+        {
             continue;
         }
         let face_data = topo.face(face)?;
@@ -5266,6 +5336,44 @@ fn heal_cylinder_plane_strip(
     // Rebuilt wire IDs are tracked for the abandonment scan below.
     let mut rebuilt_wires: HashSet<WireId> = HashSet::new();
     let mut edge_replacements: HashMap<EdgeId, EdgeId> = HashMap::new();
+    // Re-cut traces of NURBS ends: each kept trace edge runs on from its far
+    // vertex to the corner along the exact iso-curve span, keeping the old
+    // edge's direction so every use keeps its orientation flag.
+    let mut recut_edges: HashSet<EdgeId> = HashSet::new();
+    for resolved in &nurbs_ends {
+        let corner_vertex = corner_vertices
+            .get(&resolved.face.index())
+            .copied()
+            .ok_or_else(|| reconstruction("NURBS end corner has no vertex"))?;
+        for recut in &resolved.recuts {
+            let old = topo.edge(recut.old)?;
+            let far_first = old.start() == recut.far;
+            let (start, end) = if far_first {
+                (recut.far, corner_vertex)
+            } else {
+                (corner_vertex, recut.far)
+            };
+            let edge = match &recut.geometry {
+                curved_termination::TraceGeometry::Line => Edge::new(start, end, EdgeCurve::Line),
+                curved_termination::TraceGeometry::Curve(curve) => {
+                    let curve = if far_first {
+                        curve.clone()
+                    } else {
+                        curve.reversed()
+                    };
+                    let domain = curve.domain();
+                    let mut edge = Edge::new(start, end, EdgeCurve::NurbsCurve(curve));
+                    edge.set_trim(Some(domain));
+                    edge.strict_domain().map_err(|error| {
+                        reconstruction(format!("re-cut trace has no exportable domain: {error}"))
+                    })?;
+                    edge
+                }
+            };
+            edge_replacements.insert(recut.old, topo.add_edge(edge));
+            recut_edges.insert(recut.old);
+        }
+    }
     let mut ordered_adjacent: Vec<FaceId> = wound_adjacent.iter().copied().collect();
     ordered_adjacent.compact_sort_unstable_by_key(|face| face.index());
     for &face in &ordered_adjacent {
@@ -5432,6 +5540,15 @@ fn heal_cylinder_plane_strip(
                 }
                 if new_start == edge.start() && new_end == edge.end() {
                     new_sequence.push(*oriented);
+                    continue;
+                }
+                // A NURBS end's trace: replaced by its certified re-cut.
+                if recut_edges.contains(&oriented.edge()) {
+                    let replacement = edge_replacements
+                        .get(&oriented.edge())
+                        .copied()
+                        .ok_or_else(|| reconstruction("re-cut trace lost its replacement"))?;
+                    new_sequence.push(OrientedEdge::new(replacement, oriented.is_forward()));
                     continue;
                 }
                 // Surviving boundary extended to the recovered corner. Exact
@@ -5647,8 +5764,9 @@ fn heal_cylinder_plane_strip(
 }
 
 /// Typed refusal for a blend band ending on curved geometry outside the
-/// transverse-cylinder compound scope: no fallback healer owns
-/// curved-carrier sharp terminations either.
+/// transverse-cylinder compound scope and the NURBS curved-carrier
+/// termination: no fallback healer owns curved-carrier sharp terminations
+/// either.
 fn curved_end_refusal(face: FaceId, topo: &Topology) -> OperationsError {
     let surface = topo
         .face(face)
@@ -5660,7 +5778,22 @@ fn curved_end_refusal(face: FaceId, topo: &Topology) -> OperationsError {
             "blend end face {} is a {surface} surface; exact removal of a band \
              ending on curved geometry needs a curved-carrier sharp \
              termination (line-surface piercing plus curved wire re-cut), \
-             which is not implemented",
+             which is implemented only for NURBS end faces and transverse \
+             cylinders",
+            face.index(),
+        ),
+    }
+}
+
+/// Typed refusal for a blend band ending on a NURBS face that the
+/// curved-carrier termination (`curved_termination`) cannot close exactly,
+/// naming the measured reason.
+fn nurbs_end_refusal(face: FaceId, reason: &str) -> OperationsError {
+    OperationsError::Unsupported {
+        operation: "resize blend",
+        reason: format!(
+            "blend end face {} is a nurbs surface; the curved-carrier sharp termination \
+             (line-surface piercing plus curved wire re-cut) refused it: {reason}",
             face.index(),
         ),
     }
