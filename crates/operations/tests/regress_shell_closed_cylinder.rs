@@ -15,6 +15,11 @@
 //! also an absolute 1e-7 for bodies under one unit, which read a sound
 //! 1e-4 cavity face of a 1e-3 body (a cube or a slender cylinder) as folded;
 //! it is now a sliver one tolerance wide along the component's own extent.
+//! That still swamps a narrow face of a long component (an r0.005 cap of a
+//! 1000-high cylinder, the ends of a 10:1 box at 1e-3), which refuses as
+//! before (#2294): only compact cavities are claimed here. The area was also
+//! summed about the world origin, and a cap placed at 1e9 lost it all to
+//! cancellation; it is summed about the face's first point now.
 //!
 //! A cylinder that genuinely folds (twice the thickness reaching the height,
 //! or the thickness reaching the radius) still refuses typed with the source
@@ -261,9 +266,10 @@ fn folding_cylinders_still_refuse() {
 
 /// The remover's area threshold followed a unit-floored scale, so a sound
 /// 1e-4 cavity face of a 1e-3 cube read as folded; at scale 1 the same
-/// cube built. It builds at every scale now.
+/// cube built. A compact cavity builds at every scale now; a long thin one
+/// still depends on scale (#2294).
 #[test]
-fn a_small_cube_hollows_like_a_large_one() {
+fn a_small_compact_cavity_hollows_like_a_large_one() {
     for s in SCALES {
         for place in PLACES {
             let what = format!("cube at {s} {place:?}");
@@ -309,4 +315,47 @@ fn the_open_cup_is_unchanged() {
     let expected = PI * (25.0 * 10.0 - 16.0 * 9.0);
     let v = solid_volume(&topo, cup, 1e-4).unwrap();
     assert!((v - expected).abs() < 1e-9 * expected, "{v} vs {expected}");
+}
+
+/// Far from the origin the cap area was lost to cancellation: r5 h10 at
+/// (1e9, -1e9, 5e8) refused while the same body built at 1e6. The hollow is
+/// measured after moving it back near the origin, because `solid_volume` of
+/// a hollow drifts with placement on its own (#2295). Coordinates near 1e9
+/// carry a 1.2e-7 ulp, 2.4e-8 of the radius, so the volume is held to 1e-7.
+/// Turned as well as moved that far, the cavity wall's miter misses its
+/// carrier by more than the 1e-7 bound before this pass runs, as on `main`,
+/// so the turned body is placed at 1e6.
+#[test]
+fn a_cylinder_far_from_the_origin_hollows_and_still_refuses_its_folds() {
+    let placements = [[1e9, -1e9, 5e8, 0.0], [1e6, -1e6, 5e5, 1.0]];
+    for (i, [x, y, z, turn]) in placements.into_iter().enumerate() {
+        let m = Mat4::translation(x, y, z)
+            * Mat4::rotation_x(0.7 * turn)
+            * Mat4::rotation_z(-1.1 * turn);
+        // Back near the origin by the translation alone: volume ignores the turn.
+        let home = Mat4::translation(-x, -y, -z);
+        let what = format!("r5 h10 t1 placement {i}");
+        let mut topo = Topology::new();
+        let c = make_cylinder(&mut topo, 5.0, 10.0).unwrap();
+        transform_solid(&mut topo, c, &m).unwrap();
+        let hollow = shell(&mut topo, c, 1.0, &[]).expect(&what);
+        assert_eq!(census(&topo, hollow), (4, 2, 0), "{what}");
+        let errors = strict_errors_beyond_disconnection(&topo, hollow);
+        assert!(errors.is_empty(), "{what}: {errors:?}");
+        transform_solid(&mut topo, hollow, &home).unwrap();
+        let expected = hollow_volume(5.0, 10.0, 1.0);
+        let v = solid_volume(&topo, hollow, 1e-4).unwrap();
+        assert!(
+            (v - expected).abs() < 1e-7 * expected,
+            "{what}: volume {v} vs {expected}"
+        );
+
+        for (r, h, t) in [(5.0, 4.0, 2.5), (5.0, 10.0, 5.0)] {
+            let what = format!("r{r} h{h} t{t} placement {i}");
+            let mut topo = Topology::new();
+            let c = make_cylinder(&mut topo, r, h).unwrap();
+            transform_solid(&mut topo, c, &m).unwrap();
+            assert_refused(&mut topo, c, t, t >= r, &what);
+        }
+    }
 }

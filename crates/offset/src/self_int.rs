@@ -215,21 +215,41 @@ pub fn remove_folded_uniform_l_prism_region(
 /// This general entry point has no such provenance, so any detected fold
 /// returns a typed error rather than authorizing deletion.
 ///
+/// The detector judges planar faces only, so a component that joins planar
+/// faces to curved ones refuses as unjudged. Such a body can fold with every
+/// face keeping its sense: a cylinder offset inward past half its height
+/// swaps its two caps across its wall, and the rebuilt loops wind each face
+/// to its own normal. `main` refused those only because a cap bounded by one
+/// circle measured no area (#2291 review).
+///
 /// # Errors
 ///
 /// Returns [`OffsetError::SelfIntersection`] when a fold is detected outside
-/// the qualified cell.
+/// the qualified cell, or a component mixes planar and curved faces.
 pub fn remove_self_intersections(
     topo: &mut Topology,
     solid: SolidId,
 ) -> Result<SolidId, OffsetError> {
-    Ok(remove_folded_uniform_l_prism_region(
-        topo,
-        solid,
-        remus_math::tolerance::Tolerance::new().linear,
-        &[],
-    )?
-    .solid)
+    let tolerance = remus_math::tolerance::Tolerance::new().linear;
+    let solid_data = topo.solid(solid)?;
+    for shell_id in
+        std::iter::once(solid_data.outer_shell()).chain(solid_data.inner_shells().iter().copied())
+    {
+        if shell_components(topo, shell_id, tolerance)?
+            .iter()
+            .any(|component| {
+                component.geometry.iter().any(|face| face.is_planar)
+                    && component.geometry.iter().any(|face| !face.is_planar)
+            })
+        {
+            return Err(OffsetError::SelfIntersection {
+                reason: "a component joins planar and curved faces, whose fold the \
+                         planar-face detector cannot rule out"
+                    .into(),
+            });
+        }
+    }
+    Ok(remove_folded_uniform_l_prism_region(topo, solid, tolerance, &[])?.solid)
 }
 
 fn inspect_without_removal(
@@ -318,7 +338,9 @@ fn component_geometry(
     // A face is folded when it encloses no more than a sliver one tolerance
     // wide along the component. Measured on the component's own extent: the
     // unit-floored `scale` made this an absolute 1e-7 below one unit, so a
-    // sound 1e-4 cavity face of a 1e-3 body read as folded (#2280).
+    // sound 1e-4 cavity face of a 1e-3 body read as folded (#2280). A narrow
+    // face of a long component still falls under it (#2294); measuring each
+    // face's own span instead admitted cavities two tolerances thin at 1e-3.
     let extent = bounds.extent();
     let area_tolerance = tolerance.max(extent * 1e-12) * extent;
     let non_positive_faces = geometry
@@ -435,21 +457,20 @@ fn trace_edge(
     Ok(())
 }
 
+/// Signed area of a closed polygon along `normal`. Summed about the first
+/// point, not the world origin: about the origin each term of a body placed
+/// far away is the size of its coordinates squared, and an r5 cap at 1e9
+/// lost its whole area to cancellation.
 fn signed_area_along(points: &[Point3], normal: Vec3) -> f64 {
+    let Some(origin) = points.first().copied() else {
+        return 0.0;
+    };
     if points.len() < 3 {
         return 0.0;
     }
     let mut area = Vec3::new(0.0, 0.0, 0.0);
-    for (point, next) in points
-        .iter()
-        .zip(points.iter().cycle().skip(1))
-        .take(points.len())
-    {
-        area += Vec3::new(
-            point.y() * next.z() - point.z() * next.y(),
-            point.z() * next.x() - point.x() * next.z(),
-            point.x() * next.y() - point.y() * next.x(),
-        );
+    for (point, next) in points.iter().zip(points.iter().skip(1)) {
+        area += (*point - origin).cross(*next - origin);
     }
     0.5 * area.dot(normal)
 }
