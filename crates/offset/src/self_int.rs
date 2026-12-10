@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
-use remus_topology::edge::EdgeCurve;
+use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::shell::{Shell, ShellId};
 use remus_topology::solid::{Solid, SolidId};
@@ -59,11 +59,15 @@ impl Bounds {
     }
 
     fn scale(self) -> f64 {
+        self.extent().max(1.0)
+    }
+
+    /// The largest side of the box, not floored at one unit.
+    fn extent(self) -> f64 {
         (self.max.x() - self.min.x())
             .abs()
             .max((self.max.y() - self.min.y()).abs())
             .max((self.max.z() - self.min.z()).abs())
-            .max(1.0)
     }
 
     fn strictly_inside(self, outer: Self, tolerance: f64) -> bool {
@@ -78,7 +82,11 @@ impl Bounds {
 
 struct FaceGeometry {
     face: FaceId,
+    /// One vertex per outer-wire edge, in the face's effective sense.
     points: Vec<Point3>,
+    /// The outer wire traced with its curved edges sampled; for a
+    /// straight-edged face it equals `points`.
+    traced: Vec<Point3>,
     effective_normal: Vec3,
     signed_area: f64,
     is_planar: bool,
@@ -305,10 +313,14 @@ fn component_geometry(
     for face_id in &faces {
         geometry.push(face_geometry(topo, *face_id)?);
     }
-    let bounds = Bounds::from_points(geometry.iter().flat_map(|face| face.points.iter().copied()))
+    let bounds = Bounds::from_points(geometry.iter().flat_map(|face| face.traced.iter().copied()))
         .ok_or_else(|| unqualified("a shell component has no boundary points"))?;
-    let scale = bounds.scale();
-    let area_tolerance = tolerance.max(scale * 1e-12) * scale;
+    // A face is folded when it encloses no more than a sliver one tolerance
+    // wide along the component. Measured on the component's own extent: the
+    // unit-floored `scale` made this an absolute 1e-7 below one unit, so a
+    // sound 1e-4 cavity face of a 1e-3 body read as folded (#2280).
+    let extent = bounds.extent();
+    let area_tolerance = tolerance.max(extent * 1e-12) * extent;
     let non_positive_faces = geometry
         .iter()
         .enumerate()
@@ -342,11 +354,20 @@ fn face_geometry(topo: &Topology, face_id: FaceId) -> Result<FaceGeometry, Offse
     };
     let wire = topo.wire(face.outer_wire())?;
     let mut points = Vec::with_capacity(wire.edges().len());
+    // The boundary as traced, curved edges included. `points` holds one
+    // vertex per edge, which is the prism topology the cell checks read, but
+    // not the face's shape: a cap bounded by one closed circle is a single
+    // vertex, and a half-disc (a line and an arc) two, so their vertex
+    // polygons enclose nothing and every such sound face read as folded
+    // (#2280: a closed cylinder's caps refused every hollow).
+    let mut traced = Vec::with_capacity(wire.edges().len());
     let mut all_edges_straight = true;
     for oriented in wire.edges() {
         let edge = topo.edge(oriented.edge())?;
         all_edges_straight &= matches!(edge.curve(), EdgeCurve::Line);
-        points.push(topo.vertex(oriented.oriented_start(edge))?.point());
+        let start = topo.vertex(oriented.oriented_start(edge))?.point();
+        points.push(start);
+        trace_edge(topo, edge, oriented.is_forward(), start, &mut traced)?;
     }
     // A wire is stored in its carrier's sense, and `Face::reversed` flips
     // both the normal and the traversal. Measure the area in the face's
@@ -356,14 +377,16 @@ fn face_geometry(topo: &Topology, face_id: FaceId) -> Result<FaceGeometry, Offse
     // traversal reported every such sound face as folded.
     if face.is_reversed() {
         points.reverse();
+        traced.reverse();
     }
     let signed_area = if is_planar {
-        signed_area_along(&points, effective_normal)
+        signed_area_along(&traced, effective_normal)
     } else {
         f64::INFINITY
     };
     Ok(FaceGeometry {
         face: face_id,
+        traced,
         points,
         effective_normal,
         signed_area,
@@ -371,6 +394,45 @@ fn face_geometry(topo: &Topology, face_id: FaceId) -> Result<FaceGeometry, Offse
         has_inner_wires: !face.inner_wires().is_empty(),
         all_edges_straight,
     })
+}
+
+/// Samples taken along each curved edge when tracing a face boundary.
+const CURVED_EDGE_SAMPLES: u32 = 32;
+
+/// Append `edge`, traversed in the wire's sense, to `traced`: its start
+/// vertex, then interior samples of a curved edge. The next edge supplies the
+/// end. A closed edge (one circle bounding a disc) is traced from its own
+/// parameter origin, since its vertex need not sit there.
+fn trace_edge(
+    topo: &Topology,
+    edge: &Edge,
+    forward: bool,
+    start: Point3,
+    traced: &mut Vec<Point3>,
+) -> Result<(), OffsetError> {
+    let curve = edge.curve();
+    if matches!(curve, EdgeCurve::Line) {
+        traced.push(start);
+        return Ok(());
+    }
+    let from = topo.vertex(edge.start())?.point();
+    let to = topo.vertex(edge.end())?.point();
+    let (t0, t1) = edge.domain_with_endpoints(from, to);
+    let closed = edge.start() == edge.end();
+    if !closed {
+        traced.push(start);
+    }
+    let first = u32::from(!closed);
+    traced.extend((first..CURVED_EDGE_SAMPLES).map(|i| {
+        let fraction = f64::from(i) / f64::from(CURVED_EDGE_SAMPLES);
+        let t = if forward {
+            (t1 - t0).mul_add(fraction, t0)
+        } else {
+            (t0 - t1).mul_add(fraction, t1)
+        };
+        curve.evaluate_with_endpoints(t, from, to)
+    }));
+    Ok(())
 }
 
 fn signed_area_along(points: &[Point3], normal: Vec3) -> f64 {
