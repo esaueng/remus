@@ -9,12 +9,17 @@
 //! face of a 1e-4 cube read as folded. Neither body folds: the remover must
 //! hand each back unchanged.
 //!
-//! With the caps measured, `offset_solid` of an r10 h10 cylinder inward past
-//! half its height (d = -5.5, -6, -9) with detection on returned the swapped
-//! caps as a valid solid (63.617, 100.531, 25.133) where `main` had refused.
-//! The rebuilt loops wind each face to its own normal, so no face inverts:
-//! the general entry now refuses a component that joins planar and curved
-//! faces as unjudged.
+//! The general `remove_self_intersections` entry (`offset_solid` with
+//! detection on) must not take that measure: the offset's rebuilt loops wind
+//! every face to its own normal, so a body offset inward until it collapses
+//! shows no folded face at any scale. With the caps measured, an r10 h10
+//! cylinder past half its height returned its swapped caps as a valid solid
+//! (63.617 at -5.5, 100.531 at -6, 25.133 at -9), and with the unit floor
+//! gone a 0.01 x 0.01 x 0.03 box at -0.0051 returned 7.92e-10, all of which
+//! `main` refused. At scales 1 and 1e3 `main` itself returned those boxes
+//! (7.92e-4 s^3; the cube inside out). The entry keeps `main`'s measure, and
+//! `thick_solid` with detection on refuses a certified collapse (the slab
+//! width along a planar normal at most twice the distance) before it builds.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
 
@@ -84,11 +89,8 @@ fn placed_cylinder(r: f64, h: f64, s: f64, turned: bool) -> (Topology, SolidId) 
     (topo, c)
 }
 
-/// Review of #2291: once the caps measured their true area, a cylinder whose
-/// inward offset passes half its height (its two caps swapped sides) came
-/// back from `offset_solid` with detection on as a closed, valid, wrong
-/// solid; `main` had refused it only because the caps read as zero area. The
-/// detector must judge the side wall, which is what inverts.
+/// A cylinder offset inward past half its height swaps its caps; with
+/// detection on it refuses before construction, at every scale and placement.
 #[test]
 fn a_cylinder_offset_past_half_its_height_refuses_with_detection_on() {
     for s in [1e-3, 1.0, 1e3] {
@@ -113,13 +115,12 @@ fn a_cylinder_offset_past_half_its_height_refuses_with_detection_on() {
     }
 }
 
-/// The detector judges planar faces only, so with detection on any body
-/// joining planar and curved faces refuses as unjudged, as `main` refused a
-/// cylinder at every distance (there by the zero-area caps). An all-curved
-/// sphere and an all-planar box build exactly as on `main`; a radial collapse
+/// The general entry keeps `main`'s measure: a cylinder refuses at every
+/// distance with detection on, as it always has (its caps read as zero
+/// area). A sphere and a box build exactly as on `main`; a radial collapse
 /// keeps its own radius guard.
 #[test]
-fn detection_on_refuses_unjudged_mixed_bodies_and_keeps_the_rest() {
+fn detection_on_keeps_mains_verdicts_short_of_a_collapse() {
     for d in [-1.0, -4.0] {
         let (mut topo, c) = placed_cylinder(10.0, 10.0, 1.0, false);
         let before = arena(&topo);
@@ -162,5 +163,64 @@ fn a_cylinder_far_from_the_origin_is_not_folded() {
         let m = remus_math::mat::Mat4::translation(far, -far, far / 2.0);
         remus_operations::transform::transform_solid(&mut topo, c, &m).unwrap();
         assert_unchanged(&mut topo, c, &format!("cylinder at {far}"));
+    }
+}
+
+/// A box offset inward until one, two or all three of its widths close
+/// (1 x 3 x 3, 1 x 1 x 3, 1 x 1 x 1 at -0.51 s) refuses with detection on,
+/// typed and with the arena unchanged, at scales 1e-2, 1 and 1e3, in place
+/// and turned. `main` refused only the 1e-2 ones (through the unit floor) and
+/// returned the rest: 1 x 1 x 3 as a valid 7.92e-4 s^3, the cube inside out.
+#[test]
+fn a_box_that_collapses_refuses_with_detection_on_at_every_scale() {
+    for s in [1e-2, 1.0, 1e3] {
+        for turned in [false, true] {
+            for dims in [[1.0, 3.0, 3.0], [1.0, 1.0, 3.0], [1.0, 1.0, 1.0]] {
+                for d in [-0.5, -0.51, -0.9] {
+                    let what = format!("{dims:?} d{d} at {s} turned {turned}");
+                    let mut topo = Topology::new();
+                    let b = make_box(&mut topo, dims[0] * s, dims[1] * s, dims[2] * s).unwrap();
+                    remus_operations::transform::transform_solid(&mut topo, b, &rigid(s, turned))
+                        .unwrap();
+                    let before = arena(&topo);
+                    let err = remus_offset::offset_solid(&mut topo, b, d * s, detecting())
+                        .expect_err(&what);
+                    assert!(
+                        matches!(err, remus_offset::OffsetError::SelfIntersection { .. }),
+                        "{what}: {err}"
+                    );
+                    assert_eq!(
+                        arena(&topo),
+                        before,
+                        "{what}: the refusal changed the arena"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Just short of the collapse (slab 1 against 2 |d| = 0.998) the box still
+/// builds, exactly. Below one unit `main`'s area floor refuses these thin
+/// results, and the entry keeps that.
+#[test]
+fn a_box_just_short_of_collapse_still_builds_with_detection_on() {
+    for s in [1.0, 1e3] {
+        for turned in [false, true] {
+            for (dims, d) in [([1.0, 1.0, 3.0], -0.499), ([1.0, 3.0, 3.0], -0.49)] {
+                let what = format!("{dims:?} d{d} at {s} turned {turned}");
+                let mut topo = Topology::new();
+                let b = make_box(&mut topo, dims[0] * s, dims[1] * s, dims[2] * s).unwrap();
+                remus_operations::transform::transform_solid(&mut topo, b, &rigid(s, turned))
+                    .unwrap();
+                let r = remus_offset::offset_solid(&mut topo, b, d * s, detecting()).expect(&what);
+                let expected: f64 = dims.iter().map(|w| (w + 2.0 * d) * s).product();
+                let v = remus_operations::measure::solid_volume(&topo, r, 1e-4 * s).unwrap();
+                assert!(
+                    (v - expected).abs() < 1e-9 * expected,
+                    "{what}: volume {v} vs {expected}"
+                );
+            }
+        }
     }
 }

@@ -121,6 +121,32 @@ pub fn remove_folded_uniform_l_prism_region(
     tolerance: f64,
     removable_faces: &[FaceId],
 ) -> Result<SelfIntersectionRemoval, OffsetError> {
+    remove_folded_region(topo, solid, tolerance, removable_faces, AreaRule::Traced)
+}
+
+/// How the detector measures a planar face's signed area.
+#[derive(Clone, Copy)]
+enum AreaRule {
+    /// The traced boundary, curved edges sampled, summed about the face's
+    /// first point, against a strip one tolerance wide along the component's
+    /// own extent (#2280). The shell path, which proves what it removes.
+    Traced,
+    /// One vertex per edge, summed about the world origin, against a strip
+    /// along the component's extent floored at one unit: the measure the
+    /// general entry has always applied. It reads a circle-capped or
+    /// sub-unit face as folded, and so refuses bodies whose folds its
+    /// rebuilt faces never show (#2291 review); kept so that entry refuses
+    /// everything it refused before.
+    Vertices,
+}
+
+fn remove_folded_region(
+    topo: &mut Topology,
+    solid: SolidId,
+    tolerance: f64,
+    removable_faces: &[FaceId],
+    rule: AreaRule,
+) -> Result<SelfIntersectionRemoval, OffsetError> {
     if !tolerance.is_finite() || tolerance <= 0.0 {
         return Err(OffsetError::InvalidInput {
             reason: format!("tolerance must be finite and positive, got {tolerance}"),
@@ -128,7 +154,7 @@ pub fn remove_folded_uniform_l_prism_region(
     }
     let solid_data = topo.solid(solid)?;
     if !solid_data.inner_shells().is_empty() {
-        inspect_without_removal(topo, solid, tolerance)?;
+        inspect_without_removal(topo, solid, tolerance, rule)?;
         return Ok(SelfIntersectionRemoval {
             solid,
             removed_faces: Vec::new(),
@@ -136,7 +162,7 @@ pub fn remove_folded_uniform_l_prism_region(
     }
 
     let shell_id = solid_data.outer_shell();
-    let components = shell_components(topo, shell_id, tolerance)?;
+    let components = shell_components(topo, shell_id, tolerance, rule)?;
     let folded: Vec<_> = components
         .iter()
         .enumerate()
@@ -215,53 +241,41 @@ pub fn remove_folded_uniform_l_prism_region(
 /// This general entry point has no such provenance, so any detected fold
 /// returns a typed error rather than authorizing deletion.
 ///
-/// The detector judges planar faces only, so a component that joins planar
-/// faces to curved ones refuses as unjudged. Such a body can fold with every
-/// face keeping its sense: a cylinder offset inward past half its height
-/// swaps its two caps across its wall, and the rebuilt loops wind each face
-/// to its own normal. `main` refused those only because a cap bounded by one
-/// circle measured no area (#2291 review).
+/// It measures with the vertex rule this entry has always used: a body
+/// offset inward until it collapses rebuilds every face wound to its own
+/// normal, so no face reads folded at any scale, and only that rule's area
+/// floor refused the small ones. `thick_solid` refuses a certified collapse
+/// before construction when detection is on.
 ///
 /// # Errors
 ///
 /// Returns [`OffsetError::SelfIntersection`] when a fold is detected outside
-/// the qualified cell, or a component mixes planar and curved faces.
+/// the qualified cell.
 pub fn remove_self_intersections(
     topo: &mut Topology,
     solid: SolidId,
 ) -> Result<SolidId, OffsetError> {
-    let tolerance = remus_math::tolerance::Tolerance::new().linear;
-    let solid_data = topo.solid(solid)?;
-    for shell_id in
-        std::iter::once(solid_data.outer_shell()).chain(solid_data.inner_shells().iter().copied())
-    {
-        if shell_components(topo, shell_id, tolerance)?
-            .iter()
-            .any(|component| {
-                component.geometry.iter().any(|face| face.is_planar)
-                    && component.geometry.iter().any(|face| !face.is_planar)
-            })
-        {
-            return Err(OffsetError::SelfIntersection {
-                reason: "a component joins planar and curved faces, whose fold the \
-                         planar-face detector cannot rule out"
-                    .into(),
-            });
-        }
-    }
-    Ok(remove_folded_uniform_l_prism_region(topo, solid, tolerance, &[])?.solid)
+    Ok(remove_folded_region(
+        topo,
+        solid,
+        remus_math::tolerance::Tolerance::new().linear,
+        &[],
+        AreaRule::Vertices,
+    )?
+    .solid)
 }
 
 fn inspect_without_removal(
     topo: &Topology,
     solid: SolidId,
     tolerance: f64,
+    rule: AreaRule,
 ) -> Result<(), OffsetError> {
     let solid_data = topo.solid(solid)?;
     for shell_id in
         std::iter::once(solid_data.outer_shell()).chain(solid_data.inner_shells().iter().copied())
     {
-        if shell_components(topo, shell_id, tolerance)?
+        if shell_components(topo, shell_id, tolerance, rule)?
             .iter()
             .any(|component| !component.non_positive_faces.is_empty())
         {
@@ -277,6 +291,7 @@ fn shell_components(
     topo: &Topology,
     shell_id: ShellId,
     tolerance: f64,
+    rule: AreaRule,
 ) -> Result<Vec<Component>, OffsetError> {
     let mut faces = topo.shell(shell_id)?.faces().to_vec();
     faces.compact_sort_unstable_by_key(|face| face.index());
@@ -305,7 +320,7 @@ fn shell_components(
     }
     grouped
         .into_values()
-        .map(|component| component_geometry(topo, component, tolerance))
+        .map(|component| component_geometry(topo, component, tolerance, rule))
         .collect()
 }
 
@@ -328,20 +343,27 @@ fn component_geometry(
     topo: &Topology,
     faces: Vec<FaceId>,
     tolerance: f64,
+    rule: AreaRule,
 ) -> Result<Component, OffsetError> {
     let mut geometry = Vec::with_capacity(faces.len());
     for face_id in &faces {
-        geometry.push(face_geometry(topo, *face_id)?);
+        geometry.push(face_geometry(topo, *face_id, rule)?);
     }
-    let bounds = Bounds::from_points(geometry.iter().flat_map(|face| face.traced.iter().copied()))
-        .ok_or_else(|| unqualified("a shell component has no boundary points"))?;
+    let bounds = Bounds::from_points(geometry.iter().flat_map(|face| match rule {
+        AreaRule::Traced => face.traced.iter().copied(),
+        AreaRule::Vertices => face.points.iter().copied(),
+    }))
+    .ok_or_else(|| unqualified("a shell component has no boundary points"))?;
     // A face is folded when it encloses no more than a sliver one tolerance
     // wide along the component. Measured on the component's own extent: the
     // unit-floored `scale` made this an absolute 1e-7 below one unit, so a
     // sound 1e-4 cavity face of a 1e-3 body read as folded (#2280). A narrow
     // face of a long component still falls under it (#2294); measuring each
     // face's own span instead admitted cavities two tolerances thin at 1e-3.
-    let extent = bounds.extent();
+    let extent = match rule {
+        AreaRule::Traced => bounds.extent(),
+        AreaRule::Vertices => bounds.scale(),
+    };
     let area_tolerance = tolerance.max(extent * 1e-12) * extent;
     let non_positive_faces = geometry
         .iter()
@@ -357,7 +379,11 @@ fn component_geometry(
     })
 }
 
-fn face_geometry(topo: &Topology, face_id: FaceId) -> Result<FaceGeometry, OffsetError> {
+fn face_geometry(
+    topo: &Topology,
+    face_id: FaceId,
+    rule: AreaRule,
+) -> Result<FaceGeometry, OffsetError> {
     let face = topo.face(face_id)?;
     let (effective_normal, is_planar) = match face.surface() {
         FaceSurface::Plane { normal, .. } => (
@@ -402,7 +428,10 @@ fn face_geometry(topo: &Topology, face_id: FaceId) -> Result<FaceGeometry, Offse
         traced.reverse();
     }
     let signed_area = if is_planar {
-        signed_area_along(&traced, effective_normal)
+        match rule {
+            AreaRule::Traced => signed_area_along(&traced, effective_normal),
+            AreaRule::Vertices => signed_area_about_origin(&points, effective_normal),
+        }
     } else {
         f64::INFINITY
     };
@@ -455,6 +484,27 @@ fn trace_edge(
         curve.evaluate_with_endpoints(t, from, to)
     }));
     Ok(())
+}
+
+/// The vertex rule's signed area, summed about the world origin as it
+/// always has been (see [`AreaRule::Vertices`]).
+fn signed_area_about_origin(points: &[Point3], normal: Vec3) -> f64 {
+    if points.len() < 3 {
+        return 0.0;
+    }
+    let mut area = Vec3::new(0.0, 0.0, 0.0);
+    for (point, next) in points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .take(points.len())
+    {
+        area += Vec3::new(
+            point.y() * next.z() - point.z() * next.y(),
+            point.z() * next.x() - point.x() * next.z(),
+            point.x() * next.y() - point.y() * next.x(),
+        );
+    }
+    0.5 * area.dot(normal)
 }
 
 /// Signed area of a closed polygon along `normal`. Summed about the first

@@ -252,6 +252,25 @@ fn thick_solid_impl(
             return Err(OffsetError::ShellInterference(found));
         }
     }
+    // Fold detection judges the rebuilt faces, and the loop builder winds
+    // each of them to its own normal, so a body offset inward past half its
+    // width comes back closed and valid however far it collapsed (a
+    // 1 x 1 x 3 box at -0.51: 7.92e-4, at every scale; `main` refused only
+    // sub-unit bodies, through an absolute area floor). With detection on,
+    // refuse the certified collapse before anything is built.
+    if options.remove_self_intersections && distance < 0.0 && exclude.is_empty() {
+        let outer = topo.solid(solid)?.outer_shell();
+        if let Some(thickness) = interference::shell_slab_thickness(topo, outer)?
+            && 2.0 * distance.abs() >= thickness - linear.max(thickness * 1e-12)
+        {
+            return Err(OffsetError::SelfIntersection {
+                reason: format!(
+                    "an inward offset of {distance} collapses the body: its certified \
+                     slab width {thickness} is at most twice the distance"
+                ),
+            });
+        }
+    }
 
     let linear_tol = options.tolerance.linear;
     let mut data = OffsetData::new(distance, options, exclude.to_vec());
