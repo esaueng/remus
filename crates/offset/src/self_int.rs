@@ -453,7 +453,9 @@ const CURVED_EDGE_SAMPLES: u32 = 32;
 /// Append `edge`, traversed in the wire's sense, to `traced`: its start
 /// vertex, then interior samples of a curved edge. The next edge supplies the
 /// end. A closed edge (one circle bounding a disc) is traced from its own
-/// parameter origin, since its vertex need not sit there.
+/// parameter origin, since its vertex need not sit there. The span is the
+/// edge's stored domain authority (RFC 0002): a curved edge without one is
+/// refused rather than reconstructed from its endpoints.
 fn trace_edge(
     topo: &Topology,
     edge: &Edge,
@@ -468,7 +470,11 @@ fn trace_edge(
     }
     let from = topo.vertex(edge.start())?.point();
     let to = topo.vertex(edge.end())?.point();
-    let (t0, t1) = edge.domain_with_endpoints(from, to);
+    let (t0, t1) = edge
+        .strict_domain()
+        .map_err(|error| OffsetError::AssemblyFailed {
+            reason: format!("fold detector cannot trace a curved edge: {error}"),
+        })?;
     let closed = edge.start() == edge.end();
     if !closed {
         traced.push(start);
