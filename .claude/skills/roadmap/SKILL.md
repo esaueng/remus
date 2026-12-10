@@ -152,18 +152,18 @@ that does not exist yet; without it, stop.
 
 ## Open items with a repro
 
-The `#[ignore]` inventory (recounted 2026-12-09 on `76a60bc3` plus B371's
-un-ignore: 53 actual attributes in 30 files, all in `algo`, `operations`, `io`, `heal`, `math`,
+The `#[ignore]` inventory (recounted 2026-12-09 on `40dc0dee` plus B288's
+un-ignore: 52 actual attributes in 29 files, all in `algo`, `operations`, `io`, `heal`, `math`,
 `wasm` and `remus`; the 25 doc-comment mentions of `#[ignore]` filtered out by
 hand) splits by the ignore reason as written. Listed, not re-run.
 Since the 2026-12-04 count at `7ba39088` (50 in 29), B366 added four ready
 repros in `regress_sphere_box_pole_collar.rs`, and B371's `solid_volume`
-witness runs un-ignored.
+witness and B288's raised parallel cut run un-ignored.
 Since the 2026-11-23 count at `bccdad52` (53 in 31), B267's two witnesses
 (the G1 chain round the corner arcs and bracket F6, #1968) and B289's
 thread-cone witness (#1973) run un-ignored; since 2026-11-14 the witnesses of
 B264, B265, B266, B269, B270, B274, B275 and B276 to B278 run un-ignored.
-**22 open engine witnesses**, each with an owner row:
+**21 open engine witnesses**, each with an owner row:
 - `regress_sphere_box_pole_collar.rs` ×3: polar-pocket and tilted collars
   meshing under the sphere (B370 ×2), a rim near the axis meshing open (B374);
 - four B26 property ready-repros in `operations/tests/prop_boolean_invariants.rs`:
@@ -177,8 +177,6 @@ B264, B265, B266, B269, B270, B274, B275 and B276 to B278 run un-ignored.
   residuals, named in its evidence);
 - `video_parity_full_order.rs` A4 chamfer 5 (B272) and
   `io/tests/video_workflow_baseline.rs` (B273);
-- `regress_parallel_cylinder_thin_lens.rs` raised parallel cut returns the
-  blank whole (B288);
 - STEP audit repros `io/tests/step_roundtrip_mambo_b1_repro.rs` (O1.1d) and
   `step_roundtrip_hammer_holder_repro.rs` (O1.4a);
 - `qualify_offset_interference.rs` ×3 (5.7b): slotted and finned prisms have
@@ -353,6 +351,8 @@ harness's own option-honoured floor misreading a correct 0.05 fillet on an
 - **A gate inside a chain of interval checks shows only when every later check stays decided:** the curved clip's event-order mutants survived because the midpoint, material-sample and native-range checks refused the same near-coincident input; model the chain in a few lines to find a chart (subnormal or 2^60-wide) where only the targeted gate decides, and reach constructor-pre-empted gates through deserialized NURBS (B19 F3c, `crates/algo/src/pave_filler/curved_section_clip/tests.rs`).
 
 - **Periodic seam adjacency needs DCEL twin owners, never close endpoints:** distinct close rulings retain two physical sectors and exact source spans; a single real ruling stays a boundary (`arrangement/oracle_tests.rs::close_distinct_rulings_preserve_topology_area_and_source_spans`).
+
+- **A crossing the engine certifies and then leaves out must reach the result's gate as points to classify, and a chord polygon must never judge a feature thinner than its sagitta:** two parallel cylinders came back from an exact cut as the blank, closed and valid, because the dropped cap circles left nothing a structural gate could see, and the retry that kept them lost the lens again against a 96-chord rim wherever it missed a polygon vertex (B288, `boolean/material_witness.rs::certified_crossings_agree`, `fill_images_faces.rs::MaterialLoop::exact_side`).
 
 ## Subsystem trap notes
 

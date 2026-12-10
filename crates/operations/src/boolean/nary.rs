@@ -456,9 +456,13 @@ fn fuse_group(
         Some(&local_pairs),
         context,
         &mut |store, store_operands, store_regions| {
-            // A section chain dropped building this result, or an
+            // A section chain dropped building this result, a certified
+            // crossing whose section may have been left out, or an
             // uncertified chart, is the exact engine declining.
-            if drops.dropped() > 0 || super::require_chart_certificates(&drops).is_err() {
+            if drops.dropped() > 0
+                || drops.certified_crossings() > 0
+                || super::require_chart_certificates(&drops).is_err()
+            {
                 return Err(AlgoError::UnsupportedNaryFuse {
                     cause: NaryFuseRefusal::ResultUnqualified,
                     reason: "the arrangement dropped a section chain or left a chart uncertified"

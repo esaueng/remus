@@ -7,6 +7,7 @@ use remus_math::compact_sort::CompactSort;
 use remus_math::context::OperationContext;
 use remus_math::det_hash::{DetHashMap, DetHashSet};
 use remus_math::tolerance::Tolerance;
+use remus_math::vec::Point3;
 use remus_topology::BodyClass;
 use remus_topology::Topology;
 use remus_topology::face::{FaceId, FaceSurface};
@@ -26,9 +27,9 @@ use crate::pave_filler;
 pub type FaceOriginIndices = Vec<(usize, Option<usize>)>;
 
 thread_local! {
-    /// One counter per open [`SectionDropScope`] on this thread, innermost
+    /// One record per open [`SectionDropScope`] on this thread, innermost
     /// last.
-    static SECTION_DROP_SCOPES: std::cell::RefCell<Vec<ScopeCounts>> =
+    static SECTION_DROP_SCOPES: std::cell::RefCell<Vec<ScopeState>> =
         const { std::cell::RefCell::new(Vec::new()) };
     /// Open [`ThinCapLensKeep`] guards on this thread.
     static THIN_CAP_LENS_KEEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -78,6 +79,45 @@ impl Drop for ThinCapLensKeep {
     }
 }
 
+/// A point beside a crossing phase FF certified, at which the operation's
+/// result must hold material exactly when the operation says.
+///
+/// Phase FF proves, in closed form, that a closed section circle crosses
+/// into a planar face (see [`SectionDropScope::thin_cap_lenses`]). The two
+/// faces cross there, so the four points a short way off the crossing, on
+/// either side of each face, lie in different combinations of the two
+/// operands, and the result separates them. A result built without that
+/// section keeps them together: two parallel cylinders whose walls overlap
+/// by 0.2, the tool raised 3, came back from an exact cut as the blank
+/// untouched, and every structural gate passed it.
+///
+/// A probe is only a point worth classifying. Nothing is assumed of it: the
+/// reader classifies it in each operand and in the result, and refuses on a
+/// decided disagreement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MaterialProbe {
+    /// The point to classify.
+    pub point: Point3,
+    /// How far the point was taken from the crossing, along each face: the
+    /// distance at which it is expected to clear both of them.
+    pub reach: f64,
+}
+
+/// The most probes one scope keeps (1024 crossings). A crossing past that
+/// goes unrecorded there and is reported as unprobed, never dropped silently
+/// (see [`SectionDropScope::certified_crossing_unprobed`]).
+const MAX_SCOPE_PROBES: usize = 4096;
+
+/// What one open [`SectionDropScope`] has recorded.
+#[derive(Debug, Default)]
+struct ScopeState {
+    counts: ScopeCounts,
+    probes: Vec<MaterialProbe>,
+    /// A certified crossing left no probes here: it yielded none, or the
+    /// scope was full.
+    unprobed: bool,
+}
+
 /// Counts of one open [`SectionDropScope`].
 #[derive(Clone, Copy, Debug, Default)]
 struct ScopeCounts {
@@ -86,6 +126,7 @@ struct ScopeCounts {
     uncertified_rescues: u64,
     unrescued_partitions: u64,
     thin_cap_lenses: u64,
+    certified_crossings: u64,
     #[cfg(any(test, feature = "perf-counters"))]
     splitter_shadow: [SplitterShadowCounts; SplitterShadowEntry::ALL.len()],
 }
@@ -192,7 +233,7 @@ impl SectionDropScope {
     pub fn enter() -> Self {
         SECTION_DROP_SCOPES.with(|scopes| {
             let mut scopes = scopes.borrow_mut();
-            scopes.push(ScopeCounts::default());
+            scopes.push(ScopeState::default());
             Self {
                 depth: scopes.len(),
             }
@@ -252,6 +293,45 @@ impl SectionDropScope {
         self.counts().thin_cap_lenses
     }
 
+    /// The points beside every crossing phase FF certified since this scope
+    /// opened, whether its section was then kept or dropped (see
+    /// [`MaterialProbe`]). An operation that reports an exact result must
+    /// refuse one that contradicts its operands' material at any of them,
+    /// and one built while
+    /// [`certified_crossing_unprobed`](Self::certified_crossing_unprobed)
+    /// holds.
+    #[must_use]
+    pub fn material_probes(&self) -> Vec<MaterialProbe> {
+        SECTION_DROP_SCOPES.with(|scopes| {
+            scopes
+                .borrow()
+                .get(self.depth - 1)
+                .map(|scope| scope.probes.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    /// How many crossings phase FF certified since this scope opened (see
+    /// [`material_probes`](Self::material_probes)).
+    #[must_use]
+    pub fn certified_crossings(&self) -> u64 {
+        self.counts().certified_crossings
+    }
+
+    /// Whether a crossing phase FF certified since this scope opened left
+    /// no probes in it: its points could not be placed, or the scope already
+    /// held as many as it keeps. The result cannot then be held to that
+    /// crossing, and an operation that reports an exact result must refuse.
+    #[must_use]
+    pub fn certified_crossing_unprobed(&self) -> bool {
+        SECTION_DROP_SCOPES.with(|scopes| {
+            scopes
+                .borrow()
+                .get(self.depth - 1)
+                .is_some_and(|scope| scope.unprobed)
+        })
+    }
+
     /// Shadow-differential counts of one legacy splitter entry point since
     /// this scope opened. All zero unless the differential was enabled (see
     /// `builder/face_splitter/shadow.rs`).
@@ -266,7 +346,7 @@ impl SectionDropScope {
             scopes
                 .borrow()
                 .get(self.depth - 1)
-                .copied()
+                .map(|scope| scope.counts)
                 .unwrap_or_default()
         })
     }
@@ -310,6 +390,25 @@ pub(crate) fn note_thin_cap_lens() {
     note(|c| c.thin_cap_lenses = c.thin_cap_lenses.saturating_add(1));
 }
 
+/// Record one crossing phase FF certified and the points beside it, in
+/// every open [`SectionDropScope`] on this thread (see
+/// [`SectionDropScope::material_probes`]). A crossing without points, and
+/// one a scope has no room for (it keeps [`MAX_SCOPE_PROBES`], and never
+/// part of a crossing's set), marks that scope
+/// [unprobed](SectionDropScope::certified_crossing_unprobed).
+pub(crate) fn note_certified_crossing(probes: &[MaterialProbe]) {
+    SECTION_DROP_SCOPES.with(|scopes| {
+        for scope in scopes.borrow_mut().iter_mut() {
+            scope.counts.certified_crossings = scope.counts.certified_crossings.saturating_add(1);
+            if !probes.is_empty() && scope.probes.len() + probes.len() <= MAX_SCOPE_PROBES {
+                scope.probes.extend_from_slice(probes);
+            } else {
+                scope.unprobed = true;
+            }
+        }
+    });
+}
+
 /// Count one shadow-differential run of a legacy splitter entry point (see
 /// [`SectionDropScope::splitter_shadow`]).
 #[cfg(any(test, feature = "perf-counters"))]
@@ -330,8 +429,8 @@ pub(crate) fn note_splitter_shadow(entry: SplitterShadowEntry, outcome: Splitter
 
 fn note(f: impl Fn(&mut ScopeCounts)) {
     SECTION_DROP_SCOPES.with(|scopes| {
-        for count in scopes.borrow_mut().iter_mut() {
-            f(count);
+        for scope in scopes.borrow_mut().iter_mut() {
+            f(&mut scope.counts);
         }
     });
 }
@@ -2340,5 +2439,65 @@ mod drop_scope_tests {
         note_dropped_open_section_chain();
         assert_eq!(outer.dropped(), 1);
         assert_eq!(outer.uncertified_charts(), 2);
+    }
+
+    /// Probes are recorded in every open scope, in order, apart from the
+    /// other counts. A full scope keeps what it has without taking part of
+    /// a crossing's set, and says a crossing went unprobed; so does a
+    /// crossing that brings no points.
+    #[test]
+    fn material_probes_record_in_every_open_scope_up_to_the_cap() {
+        let probe = |x: f64| MaterialProbe {
+            point: Point3::new(x, 0.0, 0.0),
+            reach: 0.5,
+        };
+        let outer = SectionDropScope::enter();
+        note_certified_crossing(&[probe(1.0), probe(2.0)]);
+        {
+            let inner = SectionDropScope::enter();
+            note_certified_crossing(&[probe(3.0)]);
+            assert_eq!(inner.material_probes(), vec![probe(3.0)]);
+            assert_eq!(inner.certified_crossings(), 1);
+            assert_eq!(inner.thin_cap_lenses(), 0);
+        }
+        assert_eq!(
+            outer.material_probes(),
+            vec![probe(1.0), probe(2.0), probe(3.0)]
+        );
+        assert_eq!(outer.certified_crossings(), 2);
+        assert!(!outer.certified_crossing_unprobed());
+        assert_eq!(outer.thin_cap_lenses(), 0);
+        assert_eq!(outer.dropped(), 0);
+
+        let full = SectionDropScope::enter();
+        let four = [probe(0.0); 4];
+        for _ in 0..MAX_SCOPE_PROBES / 4 - 1 {
+            note_certified_crossing(&four);
+        }
+        // Room for one more set of four, not for a set of five.
+        note_certified_crossing(&[probe(9.0); 5]);
+        assert_eq!(full.material_probes().len(), MAX_SCOPE_PROBES - 4);
+        assert!(full.certified_crossing_unprobed());
+        note_certified_crossing(&four);
+        assert_eq!(full.material_probes().len(), MAX_SCOPE_PROBES);
+        note_certified_crossing(&four);
+        assert_eq!(full.material_probes().len(), MAX_SCOPE_PROBES);
+        assert_eq!(
+            full.certified_crossings(),
+            (MAX_SCOPE_PROBES / 4 + 2) as u64
+        );
+        // The scope opened first saw all of it and overflowed too.
+        assert!(outer.certified_crossing_unprobed());
+        drop(full);
+
+        let fresh = SectionDropScope::enter();
+        assert!(fresh.material_probes().is_empty());
+        assert_eq!(fresh.certified_crossings(), 0);
+        assert!(!fresh.certified_crossing_unprobed());
+        // A certified crossing whose points could not be placed.
+        note_certified_crossing(&[]);
+        assert!(fresh.material_probes().is_empty());
+        assert_eq!(fresh.certified_crossings(), 1);
+        assert!(fresh.certified_crossing_unprobed());
     }
 }

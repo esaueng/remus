@@ -53,7 +53,9 @@ mod chart_certificate_gate {
                     solid,
                     candidate,
                     Tolerance::new(),
-                    false,
+                    &material_witness::MaterialChecks::of(
+                        &remus_algo::gfa::SectionDropScope::enter()
+                    ),
                 ));
                 assert!(material_witness::material_witnesses_agree(
                     topo,

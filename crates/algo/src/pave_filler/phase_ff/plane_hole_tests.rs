@@ -20,8 +20,8 @@ use super::plane_section_certificate::certify_hole;
 use super::{
     Aabb3, AlgoError, Edge, EdgeCurve, FaceExtent, FaceId, FaceSurface, GfaArena, LineContact,
     Point3, RawCurve, SectionConic, Tolerance, Topology, Vec3, Vertex,
-    closed_circle_boundary_crossings, emit_split_circle_arcs, plane_hole_crossings,
-    trim_ellipse_to_boundary_crossings,
+    closed_circle_boundary_crossings, closed_circle_enters_plane_face, emit_split_circle_arcs,
+    plane_hole_crossings, trim_ellipse_to_boundary_crossings,
 };
 
 const Z: Vec3 = Vec3::new(0.0, 0.0, 1.0);
@@ -2382,6 +2382,118 @@ fn a_hole_near_tangent_inside_a_disc_cap_is_kept() {
                 kept_at(&kept, &circle, degrees),
                 "forward {forward}: {degrees}° dropped: {kept:?}"
             );
+        }
+    }
+}
+
+// ── Certified crossings and their probes (B288) ─────────────────────────
+
+/// B288: a blank's wall of radius `r` about the z axis meets the bottom cap
+/// of a parallel tool raised 3 in a circle that enters the cap for a short
+/// lens arc. The crossing is certified whichever face comes first, and its
+/// four probes stand, by closed form, one in each combination of the two
+/// solids' material: `reach` off the wall, `reach` off the cap's plane, and
+/// at least `reach` inside the cap's rim. `reach` is half the clearance
+/// proven for the lens's middle, which is over half the wall overlap.
+///
+/// A tangent tool, one that misses, and one whose lens is shallower than
+/// the strict crossing depth (`100 · tol.linear`) certify nothing.
+#[test]
+fn a_certified_cap_crossing_yields_one_probe_in_each_material_combination() {
+    const HEIGHT: f64 = 10.0;
+    const RAISED: f64 = 3.0;
+    let tol = Tolerance::new();
+    let pair = |r: f64, overlap: f64, degrees: f64| {
+        let d = 2.0 * r - overlap;
+        let (sin, cos) = f64::to_radians(degrees).sin_cos();
+        let tool = (d * cos, d * sin);
+        let mut topo = Topology::new();
+        let rim = circle_at(tool, RAISED, r);
+        let outer = circle_wire(&mut topo, &rim, true);
+        let cap_surface = plane_at(RAISED);
+        let cap = topo.add_face(Face::new(outer, vec![], cap_surface.clone()));
+        let (wall, wall_surface) = cylinder_wall(&mut topo, (0.0, 0.0), r, (0.0, HEIGHT));
+        let extent = |face: FaceId, surface: &FaceSurface, band: Option<(f64, f64)>| {
+            FaceExtent::new(&topo, face, surface, band, tol)
+                .unwrap()
+                .expect("an analytic face has an extent")
+        };
+        let cap_extent = extent(cap, &cap_surface, None);
+        let wall_extent = extent(wall, &wall_surface, Some((0.0, HEIGHT)));
+        let raw = section((0.0, 0.0), RAISED, r);
+        let both = [
+            closed_circle_enters_plane_face(
+                &topo,
+                [
+                    (cap, &cap_surface, &cap_extent),
+                    (wall, &wall_surface, &wall_extent),
+                ],
+                &raw,
+                tol,
+            ),
+            closed_circle_enters_plane_face(
+                &topo,
+                [
+                    (wall, &wall_surface, &wall_extent),
+                    (cap, &cap_surface, &cap_extent),
+                ],
+                &raw,
+                tol,
+            ),
+        ];
+        (tool, both)
+    };
+
+    for (r, overlap, degrees) in [
+        (5.0, 1e-4, 0.0),
+        (5.0, 1.01e-5, 90.0),
+        (5.0, 0.2, 37.0),
+        (20.0, 0.34, 181.0),
+        (0.5, 0.01, 1.875),
+    ] {
+        let what = format!("r = {r}, overlap = {overlap:e}, {degrees} degrees");
+        let (tool, both) = pair(r, overlap, degrees);
+        for probes in both {
+            let probes = probes.unwrap_or_else(|| panic!("{what}: the crossing is not certified"));
+            assert_eq!(probes.len(), 4, "{what}");
+            let mut seen = [false; 4];
+            for probe in probes {
+                let (p, reach) = (probe.point, probe.reach);
+                assert!(
+                    reach > 0.25 * overlap && reach <= 0.5 * overlap,
+                    "{what}: reach {reach:e}"
+                );
+                let from_axis = p.x().hypot(p.y());
+                let from_tool = (p.x() - tool.0).hypot(p.y() - tool.1);
+                let slack = 1e-9 * reach + 1e-13 * r;
+                assert!(
+                    ((from_axis - r).abs() - reach).abs() < slack,
+                    "{what}: {p:?} is not {reach:e} off the wall"
+                );
+                assert!(
+                    ((p.z() - RAISED).abs() - reach).abs() < slack,
+                    "{what}: {p:?} is not {reach:e} off the cap's plane"
+                );
+                assert!(
+                    r - from_tool > reach - slack,
+                    "{what}: {p:?} is not {reach:e} inside the cap's rim"
+                );
+                let in_blank = from_axis < r && p.z() > 0.0 && p.z() < HEIGHT;
+                let in_tool = from_tool < r && p.z() > RAISED && p.z() < RAISED + HEIGHT;
+                seen[2 * usize::from(in_blank) + usize::from(in_tool)] = true;
+            }
+            assert_eq!(seen, [true; 4], "{what}: material combinations");
+        }
+    }
+
+    for (name, overlap) in [
+        ("tangent", 0.0),
+        ("missing", -1e-3),
+        ("shallower than the depth", 0.5e-5),
+    ] {
+        let (_, both) = pair(5.0, overlap, 37.0);
+        for probes in both {
+            assert!(probes.is_none(), "{name}: {probes:?}");
         }
     }
 }
