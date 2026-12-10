@@ -278,6 +278,110 @@ fn boss_wall(topo: &Topology, solid: SolidId) -> FaceId {
     found[0]
 }
 
+/// The angle in degrees between two unit-able normals.
+fn degrees(a: Vec3, b: Vec3) -> f64 {
+    let (a, b) = (a.normalize().unwrap(), b.normalize().unwrap());
+    a.cross(b).length().atan2(a.dot(b)).to_degrees()
+}
+
+/// `face`'s outward unit normal at the point of it nearest `point`.
+fn outward(topo: &Topology, face: FaceId, point: Point3) -> Vec3 {
+    let data = topo.face(face).unwrap();
+    let (u, v) = data.surface().project_point(point).unwrap();
+    let normal = data.surface().normal(u, v);
+    if data.is_reversed() { -normal } else { normal }
+}
+
+/// The largest angle (degrees) a walked face's normal turns by across one
+/// of its interior stations: it is linear between them, so each is a
+/// crease of the approximation.
+fn station_crease(topo: &Topology, face: FaceId) -> f64 {
+    let FaceSurface::Nurbs(surface) = topo.face(face).unwrap().surface() else {
+        unreachable!()
+    };
+    let (v0, v1) = surface.domain_v();
+    let mut knots: Vec<f64> = surface
+        .knots_v()
+        .iter()
+        .copied()
+        .filter(|&v| v0 < v && v < v1)
+        .collect();
+    knots.dedup();
+    let mut worst = 0.0f64;
+    for v in knots {
+        for u in [0.05, 0.25, 0.5, 0.75, 0.95] {
+            let before = surface.normal(u, v - 1e-9).unwrap();
+            let after = surface.normal(u, v + 1e-9).unwrap();
+            worst = worst.max(degrees(before, after));
+        }
+    }
+    worst
+}
+
+/// Every circle where a walked piece of an R2 band meets an exact one (a
+/// cylinder or torus of tube radius R2): the largest angle (degrees)
+/// between the two faces' normals over 63 interior stations of it, and the
+/// walked face's own largest crease across a station.
+fn exact_walked_joins(topo: &Topology, solid: SolidId) -> Vec<(f64, f64)> {
+    let adjacency = topo.build_adjacency(solid).unwrap();
+    let mut joins = Vec::new();
+    for edge_id in solid_edges(topo, solid).unwrap() {
+        let edge = topo.edge(edge_id).unwrap();
+        if !matches!(edge.curve(), remus_topology::edge::EdgeCurve::Circle(_)) {
+            continue;
+        }
+        let &[a, b] = adjacency.faces_for_edge(edge_id) else {
+            continue;
+        };
+        let exact_band = |face: FaceId| match topo.face(face).unwrap().surface() {
+            FaceSurface::Cylinder(c) => (c.radius() - SMALL).abs() < 1e-9,
+            FaceSurface::Torus(t) => (t.minor_radius() - SMALL).abs() < 1e-9,
+            _ => false,
+        };
+        let walked =
+            |face: FaceId| matches!(topo.face(face).unwrap().surface(), FaceSurface::Nurbs(_));
+        let (walked_face, exact_face) = if walked(a) && exact_band(b) {
+            (a, b)
+        } else if walked(b) && exact_band(a) {
+            (b, a)
+        } else {
+            continue;
+        };
+        let (start, end) = edge_ends(topo, edge_id);
+        let (t0, t1) = edge.strict_domain().unwrap();
+        let mut angle = 0.0f64;
+        for i in 1..64 {
+            let t = (t1 - t0).mul_add(f64::from(i) / 64.0, t0);
+            let q = edge.curve().evaluate_with_endpoints(t, start, end);
+            angle = angle.max(degrees(
+                outward(topo, walked_face, q),
+                outward(topo, exact_face, q),
+            ));
+        }
+        joins.push((angle, station_crease(topo, walked_face)));
+    }
+    joins
+}
+
+/// Each walked piece meets the exact runs beside it on their shared circle
+/// no more creased than it is itself across any of its stations: its
+/// linear first span leaves the circle along the chord to the next
+/// station, not along the exact face's tangent, so the join turns by about
+/// half a span's turn, as every station inside it turns by one.
+fn assert_joins_no_worse_than_the_walk(topo: &Topology, solid: SolidId, label: &str) -> f64 {
+    let joins = exact_walked_joins(topo, solid);
+    assert!(!joins.is_empty(), "{label}: no exact-walked join");
+    let mut worst = 0.0f64;
+    for &(angle, crease) in &joins {
+        assert!(
+            angle <= crease,
+            "{label}: join creased {angle} degrees, more than the walked face's own {crease}"
+        );
+        worst = worst.max(angle);
+    }
+    worst
+}
+
 /// Offset the far side face by +1 and resize the boss from Ø12 to Ø13:
 /// both must build valid solids.
 fn assert_edits_build(topo: &Topology, solid: SolidId, label: &str) {
@@ -356,6 +460,16 @@ fn a_larger_round_leaves_the_band_it_meets_exact() {
         );
         // One walked climb per top edge, nothing else approximate.
         assert_eq!(nurbs_faces(&topo, solid), 2, "{label}: walked faces");
+        // Every walked piece meets its exact neighbours G1 within the
+        // 0.15 degrees the kernel holds a walked patch to against exact
+        // faces (`fillet_unequal_boss_corner`). The climb leaves the top
+        // edge's cylinder 0.003-0.004 degrees creased; the side band's
+        // straight run, built as before, meets its climb at 0.09 degrees.
+        let worst = assert_joins_no_worse_than_the_walk(&topo, solid, &label);
+        assert!(
+            worst < 0.15,
+            "{label}: exact-walked join creased {worst} degrees"
+        );
     }
 }
 
@@ -376,4 +490,21 @@ fn equal_radius_control_still_builds() {
     let (topo, solid) = late_order(SMALL);
     verify(&topo, solid, "late R2");
     assert_edits_build(&topo, solid, "late R2");
+}
+
+/// The larger round from barely larger than the band to twice it. Close to
+/// R2 the band wraps a round whose end barely turns: the exact runs either
+/// side of it would leave contact edges and section arcs far shorter than
+/// the band is wide, so the band is built as before, a run that starts it
+/// and one walked surface on. Every size gives a valid, watertight,
+/// manifold solid whose walked pieces meet their exact neighbours no more
+/// creased than they are themselves.
+#[test]
+fn a_larger_round_of_any_size_leaves_a_closed_band() {
+    for later in [2.0001, 2.001, 2.01, 2.1, 3.0, 4.0] {
+        let label = format!("R{later} after the R2 band");
+        let (topo, solid) = planner_order(later);
+        verify(&topo, solid, &label);
+        assert_joins_no_worse_than_the_walk(&topo, solid, &label);
+    }
 }

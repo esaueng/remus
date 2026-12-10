@@ -396,72 +396,102 @@ fn blend_one(
     // and a cylinder square to it along their circle, the band is exactly
     // their fillet cylinder or torus: put those sections on it.
     let touch = 1e-5 * size.max(1.0);
-    let mut runs = match blend {
-        RidgeBlend::Fillet(radius) => exact_runs::find(
-            topo,
-            &ridge,
-            spine_edges,
-            &mut switches,
-            &mut sections,
-            radius,
-            touch,
-        )?,
-        RidgeBlend::Chamfer(_) => Vec::new(),
-    };
-    for run in &runs {
-        for section in &mut sections[run.start..=run.end] {
-            run.form.place(section);
-        }
-    }
-    // A run may have gained a section where the spine leaves its edge.
-    let count = sections.len();
-
-    // Every run starts and ends on its face's boundary: an end edge, or the
-    // seam it hands over at. The walker leaves the contact within its own
-    // tolerance of that edge; put it on the edge, so the vertex the trims
-    // split it at is certified.
-    for k in 0..2 {
-        let faces = &ridge.sides[k].faces;
-        let mut stops = vec![(0, faces[0])];
-        for (run, &at) in switches[k].iter().enumerate() {
-            stops.push((at, faces[run]));
-        }
-        if !ridge.runout {
-            stops.push((count - 1, faces[faces.len() - 1]));
-        }
-        for (at, face) in stops {
-            let section = &mut sections[at];
-            let contact = if k == 0 {
-                &mut section.p1
-            } else {
-                &mut section.p2
-            };
-            if let Some(foot) = boundary_foot(topo, face, *contact, touch)? {
-                *contact = foot;
+    let linear = remus_math::tolerance::Tolerance::new().linear;
+    // The march as walked, for the band built with only a run that starts
+    // it when the runs found anywhere leave a sliver of a piece (below).
+    let mut walked = Some((sections.clone(), switches.clone()));
+    let runs = loop {
+        let from_start_only = walked.is_none();
+        let runs = match blend {
+            RidgeBlend::Fillet(radius) => exact_runs::find(
+                topo,
+                &ridge,
+                spine_edges,
+                &mut switches,
+                &mut sections,
+                radius,
+                touch,
+                from_start_only,
+            )?,
+            RidgeBlend::Chamfer(_) => Vec::new(),
+        };
+        for run in &runs {
+            for section in &mut sections[run.start..=run.end] {
+                run.form.place(section);
             }
         }
-    }
-    // Where a run starts or ends on a side's handover, centre that section
-    // on the contact, which now lies on its seam, so the circle the run and
-    // its neighbour share passes through both of its vertices. A run that
-    // starts where the one before it ends takes that run's circle, and is
-    // walked instead when the circle is not one of its own.
-    let linear = remus_math::tolerance::Tolerance::new().linear;
-    let mut settled: Vec<exact_runs::ExactRun> = Vec::with_capacity(runs.len());
-    for run in runs {
-        let handing =
-            |at: usize| -> Vec<usize> { (0..2).filter(|&k| switches[k].contains(&at)).collect() };
-        let holds = if settled.last().is_some_and(|last| last.end == run.start) {
-            run.form.holds(&sections[run.start], linear)
-        } else {
-            run.form
-                .settle(&mut sections[run.start], &handing(run.start))
-        } && run.form.settle(&mut sections[run.end], &handing(run.end));
-        if holds {
-            settled.push(run);
+        // A run may have gained a section where the spine leaves its edge.
+        let count = sections.len();
+
+        // Every run starts and ends on its face's boundary: an end edge, or
+        // the seam it hands over at. The walker leaves the contact within
+        // its own tolerance of that edge; put it on the edge, so the vertex
+        // the trims split it at is certified.
+        for k in 0..2 {
+            let faces = &ridge.sides[k].faces;
+            let mut stops = vec![(0, faces[0])];
+            for (run, &at) in switches[k].iter().enumerate() {
+                stops.push((at, faces[run]));
+            }
+            if !ridge.runout {
+                stops.push((count - 1, faces[faces.len() - 1]));
+            }
+            for (at, face) in stops {
+                let section = &mut sections[at];
+                let contact = if k == 0 {
+                    &mut section.p1
+                } else {
+                    &mut section.p2
+                };
+                if let Some(foot) = boundary_foot(topo, face, *contact, touch)? {
+                    *contact = foot;
+                }
+            }
         }
-    }
-    runs = settled;
+        // Where a run starts or ends on a side's handover, centre that
+        // section on the contact, which now lies on its seam, so the circle
+        // the run and its neighbour share passes through both of its
+        // vertices. A run that starts where the one before it ends takes
+        // that run's circle, and is walked instead when the circle is not
+        // one of its own.
+        let mut settled: Vec<exact_runs::ExactRun> = Vec::with_capacity(runs.len());
+        for run in runs {
+            let handing = |at: usize| -> Vec<usize> {
+                (0..2).filter(|&k| switches[k].contains(&at)).collect()
+            };
+            let holds = if settled.last().is_some_and(|last| last.end == run.start) {
+                run.form.holds(&sections[run.start], linear)
+            } else {
+                run.form
+                    .settle(&mut sections[run.start], &handing(run.start))
+            } && run.form.settle(&mut sections[run.end], &handing(run.end));
+            if holds {
+                settled.push(run);
+            }
+        }
+        // Two runs a sliver of the band apart (a band wrapping a round
+        // barely larger than itself) leave a piece, exact or walked, whose
+        // contact is far shorter than the band is wide, and its contact
+        // edges and section arcs too short to mesh. The band is then built
+        // as it was before runs could sit past the march's start: from the
+        // march as walked, with a run that starts it, if any, and one walked
+        // surface on. The sections the dropped runs placed or inserted go
+        // with them.
+        let sliver = settled.iter().any(|run| run.start > 0)
+            && exact_runs::leaves_short_piece(&settled, &sections, exact_runs::SHORT_PIECE * size);
+        match walked.take() {
+            Some((as_walked, walked_switches)) if sliver => {
+                log::debug!(
+                    "ridge chain: exact runs leave a piece shorter than {} of the band's size; one walked surface on from the march's start",
+                    exact_runs::SHORT_PIECE
+                );
+                sections = as_walked;
+                switches = walked_switches;
+            }
+            _ => break settled,
+        }
+    };
+    let count = sections.len();
     let pieces = band_pieces(&runs, count);
 
     #[allow(clippy::cast_precision_loss)]

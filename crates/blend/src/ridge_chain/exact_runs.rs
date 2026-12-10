@@ -112,6 +112,30 @@ pub(super) fn band_pieces(runs: &[ExactRun], count: usize) -> Vec<Piece> {
     pieces
 }
 
+/// The shortest contact, as a fraction of the blend's size, that a piece of
+/// the band may run along either side when its runs sit past the march's
+/// start.
+pub(super) const SHORT_PIECE: f64 = 0.05;
+
+/// Whether `runs` leave a piece of the band whose contact on either side is
+/// shorter than `min_length`.
+pub(super) fn leaves_short_piece(
+    runs: &[ExactRun],
+    sections: &[CircSection],
+    min_length: f64,
+) -> bool {
+    let contact = |section: &CircSection, k: usize| if k == 0 { section.p1 } else { section.p2 };
+    band_pieces(runs, sections.len()).iter().any(|piece| {
+        (0..2).any(|k| {
+            sections[piece.start..=piece.end]
+                .windows(2)
+                .map(|pair| (contact(&pair[1], k) - contact(&pair[0], k)).length())
+                .sum::<f64>()
+                < min_length
+        })
+    })
+}
+
 /// One run of sections, `start..=end`, on a closed form.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ExactRun {
@@ -606,7 +630,8 @@ fn torus_run(
 /// inserted there and `switches` shifted past it. Every section of a run
 /// must lie on its form within `tolerance` (a run that leaves the form
 /// before then is not one), and a run never reaches the march's last
-/// section. The caller puts the sections exactly on the forms.
+/// section. With `from_start_only`, only a run that starts the march is
+/// looked for. The caller puts the sections exactly on the forms.
 ///
 /// # Errors
 ///
@@ -620,13 +645,14 @@ pub(super) fn find(
     sections: &mut Vec<CircSection>,
     radius: f64,
     tolerance: f64,
+    from_start_only: bool,
 ) -> Result<Vec<ExactRun>, BlendError> {
     let mut runs = Vec::new();
     if ridge.concave {
         return Ok(runs);
     }
     let mut cursor = 0;
-    while cursor + 2 < sections.len() {
+    while cursor + 2 < sections.len() && !(from_start_only && cursor > 0) {
         let next = switches
             .iter()
             .flatten()
@@ -773,6 +799,28 @@ mod tests {
             vec![(0, 2, false), (2, 4, true), (4, 7, true), (7, 8, false)]
         );
         assert_eq!(spans(band_pieces(&[], 5)), vec![(0, 4, false)]);
+    }
+
+    #[test]
+    fn a_sliver_between_runs_is_a_short_piece() {
+        let form = RunForm::Cylinder {
+            origin: Point3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(1.0, 0.0, 0.0),
+            radius: 1.0,
+            normals: [Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)],
+            edge_point: Point3::new(0.0, -1.0, 1.0),
+        };
+        let run = |start, end| ExactRun { start, end, form };
+        let sections: Vec<CircSection> = [0.0, 1.0, 1.01, 3.0, 4.0]
+            .iter()
+            .map(|&x| section(Point3::new(x, 0.0, 0.0)))
+            .collect();
+        // The walked piece between the runs runs 0.01 along both sides.
+        let runs = [run(0, 1), run(2, 3)];
+        assert!(leaves_short_piece(&runs, &sections, 0.1));
+        assert!(!leaves_short_piece(&runs, &sections, 0.005));
+        // Without the second run the walk on from the first is 3 long.
+        assert!(!leaves_short_piece(&[run(0, 1)], &sections, 0.1));
     }
 
     /// A ball of radius 2 inside a convex R4 round standing square on the

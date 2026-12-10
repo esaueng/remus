@@ -171,7 +171,10 @@ historical predecessor-line records, retained for provenance. The
   the seam band is walked; both edits take their exact routes. A band
   whose only exact run starts the march builds as before, and so does the
   report's equal-radius control (R2 made later), which another engine
-  builds.
+  builds. A band wrapping a round barely larger than itself, whose runs
+  would leave a piece shorter than a twentieth of the band's size along
+  either contact, is also built as before from the march as walked: such a
+  sliver's contact edges and section arcs left the mesh open.
 
 * **operations:** `moveFaces` moves an end or side face of a rounded block
   whose foot is chamfered. Rounding a block's top and vertical edges and then
