@@ -277,6 +277,14 @@ fn assert_torus_sharp_ends(topo: &Topology, solid: SolidId, radius: f64, label: 
             && (points[1] - Point3::new(radius, 0.0, TOP)).length() < TOL,
         "{label}: the sharp arc ends on the block's left and front sides: {points:?}"
     );
+    // The quarter between those ends, not the three-quarter arc round the
+    // other side of the boss.
+    let middle = sharp.midpoint;
+    let half = std::f64::consts::FRAC_1_SQRT_2 * radius;
+    assert!(
+        (middle - Point3::new(half, half, TOP)).length() < 1e-3 * radius,
+        "{label}: the sharp arc is the quarter inside the block: midpoint {middle:?}"
+    );
 }
 
 /// The later round lies along the block's far top edge `x = WIDTH`: one

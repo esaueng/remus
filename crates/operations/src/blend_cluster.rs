@@ -2499,23 +2499,24 @@ fn assemble(
                 // A neighbour member that is one face over several corners
                 // (a band refit whole together with the corners at both its
                 // ends, #2298) links members at its far end too, and their
-                // roots can be faces this sharp edge never reaches. Those
-                // faces alone are dropped: only faces the sharp edge
-                // certainly misses (`sharp::misses`), never one it meets or
-                // comes near, so the face it ends on is always kept, and a
-                // face kept that it meets elsewhere predicts another end,
-                // which the count of ends below refuses. Taken only when the
-                // full reading refuses, so every group that reading answers
-                // reads as before, and its refusal stands when this one
-                // refuses too.
+                // roots can be faces this sharp edge never reaches. The
+                // ends are read again without the faces the sharp edge
+                // certainly misses (`sharp::misses`, a coarse margin; never
+                // a face it meets or comes near), and only when exactly one
+                // face is left: the face the edge ends on contains that end,
+                // so it is never missed, and with one face left it is that
+                // face, and no other face is added to the end's vertex.
+                // Taken only when the full reading refuses, so every group
+                // that reading answers reads as before, and its refusal
+                // stands whenever this one does not answer.
                 Err(error) => {
                     let mut reachable = BTreeSet::new();
                     for &third in &thirds {
-                        if !sharp::misses(section, carrier(third)?.local(anchor)) {
+                        if !sharp::misses(section, bound, carrier(third)?.local(anchor)) {
                             reachable.insert(third);
                         }
                     }
-                    if reachable.is_empty() || reachable.len() == thirds.len() {
+                    if reachable.len() != 1 || reachable.len() == thirds.len() {
                         return Err(error);
                     }
                     meet_thirds(&reachable).map_err(|_| error)?
