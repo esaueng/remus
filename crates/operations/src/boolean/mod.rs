@@ -5894,6 +5894,31 @@ fn build_contained_cut_hollow(
         let flipped = !face.is_reversed();
         face.set_reversed(flipped);
     }
+    // A tool can hold several disjoint lumps in its one outer shell (a fuse
+    // of pieces that do not touch). Each lump is a cavity of its own, so each
+    // becomes its own inner shell: one shell holding two cavities is a
+    // disconnected shell, and writes a single void where the body has two.
+    // Only lumps that close on their own are split off. Faces that share no
+    // edge record (a tool that was never sewn) are still one surface, and
+    // stay in the one shell.
+    let lumps = assembly::face_components(topo, tool_copy);
+    if lumps.len() > 1 {
+        let shells = lumps
+            .into_iter()
+            .map(remus_topology::shell::Shell::new)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut closed = true;
+        for shell in &shells {
+            closed &= shell_is_closed_manifold(topo, shell)?;
+        }
+        if closed {
+            for shell in shells {
+                let shell = topo.add_shell(shell);
+                topo.solid_mut(result)?.add_inner_shell(shell);
+            }
+            return Ok(result);
+        }
+    }
     topo.solid_mut(result)?.add_inner_shell(cavity_shell);
     Ok(result)
 }

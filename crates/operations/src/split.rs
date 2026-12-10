@@ -21,6 +21,12 @@
 //! volume-sum gates. What neither route can build is refused by name with
 //! [`OperationsError::Unsupported`], never approximated.
 //!
+//! A sealed cavity is a shell of its own, which the trimmer does not cut. A
+//! cavity the plane is proven to miss is copied whole into the half on its
+//! side. One the plane meets, or is not proven to miss, also goes to the
+//! half-space booleans, which open it onto the section as a pocket of each
+//! half.
+//!
 //! A face is placed by the extent of its surface, not only its boundary
 //! curves. Its boundary curves are bounded in closed form for lines and
 //! circles; beyond them, a face can only reach further along the plane's
@@ -53,6 +59,7 @@ use remus_topology::Topology;
 use remus_topology::compound::{Compound, CompoundId};
 use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
 use remus_topology::face::{Face, FaceId, FaceSurface};
+use remus_topology::shell::ShellId;
 use remus_topology::solid::SolidId;
 use remus_topology::vertex::{Vertex, VertexId};
 use remus_topology::wire::{OrientedEdge, Wire, WireId};
@@ -225,16 +232,20 @@ pub struct SplitEvolution {
 /// the exact half-space booleans instead and pass the same step-5 gates. A
 /// half may then hold more than one disjoint piece, as a boolean result can.
 ///
+/// Steps 1–4 cut the outer shell. A cavity shell the plane is proven to miss
+/// is copied into the half on its side before step 5; one the plane meets, or
+/// is not proven to miss, takes the half-space booleans too.
+///
 /// # Errors
 ///
 /// Returns [`OperationsError::InvalidInput`] if `plane_normal` is zero-length
 /// or the plane leaves the body entirely on one side.
 ///
-/// Returns [`OperationsError::Unsupported`] when the solid has cavity shells,
-/// when the plane does not cross the solid's interior but contains an edge of
-/// it (it only touches the body along an edge or face), or when neither the
-/// trimmer nor the exact half-space booleans can build the halves — the
-/// reason then names the trimmer's refusal and the boolean's.
+/// Returns [`OperationsError::Unsupported`] when the plane does not cross
+/// the solid's interior but contains an edge of it (it only touches the body
+/// along an edge or face), or when neither the trimmer nor the exact
+/// half-space booleans can build the halves — the reason then names the
+/// trimmer's refusal and the boolean's.
 pub fn split(
     topo: &mut Topology,
     solid: SolidId,
@@ -377,15 +388,10 @@ fn split_with_evolution_impl(
     let normal = plane_normal.normalize()?;
     let d = dot_normal_point(normal, plane_point);
 
-    let (cavities, outer_shell) = {
+    let (cavity_shells, outer_shell) = {
         let data = topo.solid(solid)?;
-        (data.inner_shells().len(), data.outer_shell())
+        (data.inner_shells().to_vec(), data.outer_shell())
     };
-    if cavities > 0 {
-        return Err(unsupported(format!(
-            "solid has {cavities} cavity shell(s); split only operates on the outer shell"
-        )));
-    }
     let all_faces: Vec<FaceId> = topo.shell(outer_shell)?.faces().to_vec();
 
     // Scale-relative slack for "is this point on the plane", following the
@@ -424,9 +430,19 @@ fn split_with_evolution_impl(
         });
     }
 
-    let planar = remus_topology::transaction::run_transacted(topo, |topo| {
-        planar_split(topo, solid, &all_faces, normal, d, eps, tol)
-    });
+    // The trimmer cuts the outer shell only. A cavity proven clear of the
+    // plane travels whole with the half on its side; one the plane meets (or
+    // may meet) leaves the cut to the half-space booleans, which open it onto
+    // the section.
+    let planar = match cavity_sides(topo, &cavity_shells, normal, d, eps)? {
+        Some(cavities) => remus_topology::transaction::run_transacted(topo, |topo| {
+            planar_split(topo, solid, &all_faces, &cavities, normal, d, eps, tol)
+        }),
+        None => Err(unsupported(
+            "the cutting plane meets a cavity shell, or is not proven clear of it; \
+             the trimmer cuts only the outer shell",
+        )),
+    };
     match planar {
         Err(OperationsError::Unsupported { reason, .. }) if route == Route::WithFallback => {
             // The trimmer has no exact construction for this cut (a curved
@@ -456,6 +472,36 @@ fn split_with_evolution_impl(
         }
         other => other,
     }
+}
+
+/// The side of the plane each cavity shell lies on, or `None` when one of
+/// them is not proven clear of it.
+///
+/// A cavity is on a side only when the whole range it is proven to lie
+/// within ([`crate::measure::cavity_plane_range`]) is further than `eps` from the
+/// plane. A range the plane passes through proves nothing about a curved
+/// cavity inside it, and an unbounded one never clears.
+fn cavity_sides(
+    topo: &Topology,
+    cavities: &[ShellId],
+    normal: Vec3,
+    d: f64,
+    eps: f64,
+) -> Result<Option<Vec<(ShellId, Side)>>, OperationsError> {
+    let mut sides = Vec::with_capacity(cavities.len());
+    for &cavity in cavities {
+        let (lo, hi) = crate::measure::cavity_plane_range(topo, cavity, normal, d)?;
+        let side = if lo > eps {
+            Side::Pos
+        } else if hi < -eps {
+            Side::Neg
+        } else {
+            // Also where the range is unbounded or not a number.
+            return Ok(None);
+        };
+        sides.push((cavity, side));
+    }
+    Ok(Some(sides))
 }
 
 /// How the body meets the cutting plane: the signed-distance extent over its
@@ -1109,12 +1155,14 @@ fn conserve(
     ))
 }
 
-/// The native topology trimmer: carry, trim and cap the body's own faces.
+/// The native topology trimmer: carry, trim and cap the outer shell's faces,
+/// and copy each cavity shell into the half on its side of the plane.
 #[allow(clippy::too_many_arguments)]
 fn planar_split(
     topo: &mut Topology,
     solid: SolidId,
     all_faces: &[FaceId],
+    cavities: &[(ShellId, Side)],
     normal: Vec3,
     d: f64,
     eps: f64,
@@ -1186,6 +1234,15 @@ fn planar_split(
                 // The cap: synthesised by the operation, not derived from
                 // any one input face.
                 None => evo.add_unresolved(out.index(), Vec::new()),
+            }
+        }
+        // Before the gate, so the half is validated and measured with its
+        // cavities and the two volumes add back up to the body's.
+        for &(cavity, side) in cavities {
+            if side == half.side {
+                for (src, out) in crate::copy::carry_cavity_shell(topo, cavity, assembled)? {
+                    evo.add_modified(src, out.index());
+                }
             }
         }
         let volume = gate(topo, assembled, half.side)?;

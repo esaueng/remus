@@ -21,11 +21,13 @@
 //! * `split` decomposes the body into two validated halves whose volumes sum
 //!   to the input. A plane that misses the body is `InvalidInput`
 //!   ("entirely on one side"). A plane that only touches the body along an
-//!   existing edge or face (it does not cross the interior), or that meets a
-//!   solid with cavity shells, is a typed `Unsupported` refusal naming the
-//!   configuration; refusals roll back transactionally and preserve the
-//!   input solid. A plane through a hole's mouth turns the hole into a notch
-//!   in each half, built by the exact half-space boolean route (#1745).
+//!   existing edge or face (it does not cross the interior) is a typed
+//!   `Unsupported` refusal naming the configuration; refusals roll back
+//!   transactionally and preserve the input solid. A plane through a hole's
+//!   mouth turns the hole into a notch in each half, built by the exact
+//!   half-space boolean route (#1745). A sealed cavity the plane misses stays
+//!   whole in the half on its side; one the plane meets opens onto the
+//!   section as a pocket of each half (#2031).
 //! * Section tolerance bands are fixed physical values (`coplanar 1e-5`,
 //!   endpoint `1e-6`, chain `1e-4` from `Tolerance::linear = 1e-7`); split
 //!   side classification uses the scaled slack
@@ -46,8 +48,8 @@
 //! subset.
 //!
 //! Cell count (native): inputs 18 + transverse sections 30 + empty/coincident
-//! 36 + degenerates 21 + reversed/repeat sections 9 + split successes 18 +
-//! split refusals 15 + split reversed/repeat 6 = 153 cells.
+//! 36 + degenerates 21 + reversed/repeat sections 9 + split successes 30 +
+//! split refusals 12 + split reversed/repeat 6 = 162 cells.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -887,6 +889,28 @@ fn successful_split_cases() -> Vec<SplitCase> {
             expected_neg_unit: 32.0,
             expected_holes: (0, 0),
         },
+        // The cavity (z from 1 to 3) stays whole in the upper half: 16 x 3.5
+        // less its 8 above, a 16 x 0.5 slab below.
+        SplitCase {
+            fixture: Fixture::HollowBox,
+            name: "hollow below cavity z=0.5",
+            point: Point3::new(0.0, 0.0, 0.5),
+            normal: Vec3::new(0.0, 0.0, 1.0),
+            expected_pos_unit: 48.0,
+            expected_neg_unit: 8.0,
+            expected_holes: (0, 0),
+        },
+        // Through the cavity: each half is 16 x 2 less a 2 x 2 x 1 pocket,
+        // whose mouth is the hole in the half's cap.
+        SplitCase {
+            fixture: Fixture::HollowBox,
+            name: "hollow through cavity z=2",
+            point: Point3::new(0.0, 0.0, 2.0),
+            normal: Vec3::new(0.0, 0.0, 1.0),
+            expected_pos_unit: 28.0,
+            expected_neg_unit: 28.0,
+            expected_holes: (1, 1),
+        },
         SplitCase {
             fixture: Fixture::HoledPlate,
             name: "plate clear of hole x=1",
@@ -908,10 +932,12 @@ fn successful_split_cases() -> Vec<SplitCase> {
     ]
 }
 
-/// 18 cells: 3 successful splits x 3 scales x 2 placements. Each half is
+/// 30 cells: 5 successful splits x 3 scales x 2 placements. Each half is
 /// verified for closed-form volume, volume-sum identity, cap holes, material
 /// on the correct side, dual validation, closed B-Rep, watertight welded
 /// mesh with independent volume, all-planar census, and input preservation.
+/// The hollow box's halves also carry the expected shells: the cavity whole
+/// in the half the plane leaves it in, and none where the plane opens it.
 #[test]
 fn splits_decompose_volumes_and_preserve_material() {
     for case in successful_split_cases() {
@@ -992,6 +1018,15 @@ fn splits_decompose_volumes_and_preserve_material() {
                         Point3::new(2.0 * scale, 2.0 * scale, 1.0 * scale),
                         Point3::new(0.5 * scale, 5.0 * scale, 1.0 * scale),
                     ),
+                    // In the wall beside the cavity, above and below.
+                    "hollow below cavity z=0.5" => (
+                        Point3::new(0.5 * scale, 0.5 * scale, 2.0 * scale),
+                        Point3::new(2.0 * scale, 2.0 * scale, 0.25 * scale),
+                    ),
+                    "hollow through cavity z=2" => (
+                        Point3::new(0.5 * scale, 0.5 * scale, 3.0 * scale),
+                        Point3::new(0.5 * scale, 0.5 * scale, 1.0 * scale),
+                    ),
                     _ => (
                         Point3::new(2.0 * scale, 2.0 * scale, 1.5 * scale),
                         Point3::new(2.0 * scale, 2.0 * scale, 0.5 * scale),
@@ -1019,6 +1054,29 @@ fn splits_decompose_volumes_and_preserve_material() {
                     remus_operations::classify::PointClassification::Outside,
                     "{label}: below-plane probe must be outside the positive half"
                 );
+                if case.fixture == Fixture::HollowBox {
+                    // A cavity the plane misses is a shell of the upper half;
+                    // one it meets is a pocket, so neither half has one. The
+                    // cavity's middle is void either way.
+                    let cavities = |half: SolidId| topo.solid(half).unwrap().inner_shells().len();
+                    let whole = usize::from(case.name == "hollow below cavity z=0.5");
+                    assert_eq!(
+                        (cavities(result.positive), cavities(result.negative)),
+                        (whole, 0),
+                        "{label}: cavity shells of (positive, negative)"
+                    );
+                    let centre = Point3::new(2.0 * scale, 2.0 * scale, 2.2 * scale);
+                    let (centre, _) = placement.map_plane(centre, case.normal, scale);
+                    for (half, side) in
+                        [(result.positive, "positive"), (result.negative, "negative")]
+                    {
+                        assert_eq!(
+                            classify(&topo, half, centre, scale),
+                            remus_operations::classify::PointClassification::Outside,
+                            "{label}: the cavity must be void in the {side} half"
+                        );
+                    }
+                }
                 // Input preservation: the source solid is still valid at its
                 // closed-form volume with its entity census intact.
                 assert_input_valid(
@@ -1039,56 +1097,15 @@ fn splits_decompose_volumes_and_preserve_material() {
     }
 }
 
-/// 15 cells: 4 refusal configurations and 1 notch split x 3 scales. Misses
-/// are `InvalidInput`; cavity shells and edge-contained planes are typed
-/// `Unsupported`; a plane through the hole's mouth now splits exactly
-/// (#1745) and leaves the input untouched. Every refusal preserves the full logical session: the
+/// 12 cells: 3 refusal configurations and 1 notch split x 3 scales. Misses
+/// are `InvalidInput`; edge-contained planes are typed `Unsupported`; a
+/// plane through the hole's mouth now splits exactly (#1745) and leaves the
+/// input untouched. Every refusal preserves the full logical session: the
 /// input solid stays valid at its closed-form volume and its handles still
 /// resolve (allocated-slot counts may grow because rollback tombstones).
 #[test]
 fn split_refusals_are_typed_and_preserve_the_session() {
     for scale in SCALES {
-        // Hollow box: cavity shells are outside the qualified split subset.
-        {
-            let label = format!("hollow-box cavity refusal at scale {scale:e}");
-            let mut topo = Topology::new();
-            let (solid, expected_volume) = Fixture::HollowBox.build(&mut topo, scale);
-            let before_entities = solid_entity_counts(&topo, solid).unwrap();
-            let before_volume = solid_volume(&topo, solid, 0.01 * scale).unwrap();
-            let err = remus_operations::split::split(
-                &mut topo,
-                solid,
-                Point3::new(0.0, 0.0, 0.5 * scale),
-                Vec3::new(0.0, 0.0, 1.0),
-            )
-            .unwrap_err();
-            assert!(
-                matches!(
-                    err,
-                    OperationsError::Unsupported {
-                        operation: "split",
-                        ..
-                    }
-                ),
-                "{label}: must be typed split refusal, got {err:?}"
-            );
-            assert!(
-                format!("{err:?}").contains("cavity"),
-                "{label}: refusal must name the cavity, got {err:?}"
-            );
-            assert_input_valid(&topo, solid, expected_volume, 2, &label, scale);
-            assert_eq!(
-                solid_entity_counts(&topo, solid).unwrap(),
-                before_entities,
-                "{label}: input census preserved"
-            );
-            assert_relative(
-                &format!("{label}: input volume preserved"),
-                solid_volume(&topo, solid, 0.01 * scale).unwrap(),
-                before_volume,
-                1e-12,
-            );
-        }
         // Holed plate split through the hole mouth: the hole stops being a
         // hole and becomes a notch in each half. The topology trimmer has no
         // construction for that, so the split takes the exact half-space
