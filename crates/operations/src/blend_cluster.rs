@@ -100,7 +100,9 @@ use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::adjacency::AdjacencyIndex;
 use remus_topology::edge::{EdgeCurve, EdgeId};
-use remus_topology::explorer::{face_edges, solid_edges, solid_faces, solid_vertices};
+use remus_topology::explorer::{
+    face_edges, face_vertices, solid_edges, solid_faces, solid_vertices,
+};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
@@ -2146,6 +2148,11 @@ fn is_corner_ledge(
     Ok(outward.dot(rise) > tolerance && outward.cross(rise).length() <= tolerance)
 }
 
+/// A predicted end of a band's sharp edge: the point, the bound on its
+/// distance from its exact position, the corner member that collapses onto
+/// it, and the faces it lies on.
+type PredictedEnd = (Point3, f64, Option<usize>, BTreeSet<FaceId>);
+
 #[allow(clippy::too_many_lines)]
 fn assemble(
     recognizer: &mut Recognizer<'_>,
@@ -2294,6 +2301,36 @@ fn assemble(
         result
     };
 
+    // [`expanded`] read at the end of the band `faces` where it meets
+    // member `index`: only the members `index` rolls on or continues into
+    // that share a vertex with the band add their roots.
+    let face_vertex_sets = |faces: &[FaceId]| -> Result<BTreeSet<usize>, OperationsError> {
+        let mut set = BTreeSet::new();
+        for &face in faces {
+            set.extend(
+                face_vertices(topo, face)?
+                    .iter()
+                    .map(|vertex| vertex.index()),
+            );
+        }
+        Ok(set)
+    };
+    let expanded_at =
+        |index: usize, faces: &[FaceId]| -> Result<BTreeSet<FaceId>, OperationsError> {
+            let draft = &drafts[index];
+            let at = face_vertex_sets(faces)?;
+            let mut result = roots(draft);
+            for neighbour in &draft.linked {
+                if let Some(&other) = member_of.get(neighbour)
+                    && other != index
+                    && !face_vertex_sets(&drafts[other].faces)?.is_disjoint(&at)
+                {
+                    result.extend(roots(&drafts[other]));
+                }
+            }
+            Ok(result)
+        };
+
     let mut vertices: Vec<SharpVertex> = Vec::new();
     // The bound on each vertex's distance from its exact position: the
     // largest of the predictions joined into it.
@@ -2417,7 +2454,7 @@ fn assemble(
             .map_err(|reason| no_sharp(crate::RefusalKind::Unproven, face, reason))?;
         // Ends: every neighbour that is not one of the two roots names the
         // third face(s) the sharp edge runs into.
-        let mut ends: Vec<(Point3, f64, Option<usize>, BTreeSet<FaceId>)> = Vec::new();
+        let mut ends: Vec<PredictedEnd> = Vec::new();
         for neighbour in &draft.neighbours {
             if root.contains(neighbour) {
                 continue;
@@ -2446,42 +2483,73 @@ fn assemble(
                 )?,
                 anchor,
             );
-            for third in thirds {
-                let third_carrier = carrier(third)?.local(anchor);
-                let (points, met) = sharp::meet_placed(section, bound, third_carrier)
-                    .map_err(|reason| no_sharp(crate::RefusalKind::Unproven, face, reason))?;
-                let Some(point) = points
-                    .iter()
-                    .copied()
-                    .min_by(|a, b| (*a - near).length().total_cmp(&(*b - near).length()))
-                else {
-                    return Err(no_sharp(
-                        crate::RefusalKind::Unproven,
-                        face,
-                        format!("its sharp edge misses face {}", third.index()),
-                    ));
+            let meet_thirds =
+                |thirds: &BTreeSet<FaceId>| -> Result<Vec<PredictedEnd>, OperationsError> {
+                    let mut found = Vec::with_capacity(thirds.len());
+                    for &third in thirds {
+                        let third_carrier = carrier(third)?.local(anchor);
+                        let (points, met) = sharp::meet_placed(section, bound, third_carrier)
+                            .map_err(|reason| {
+                                no_sharp(crate::RefusalKind::Unproven, face, reason)
+                            })?;
+                        let Some(point) = points
+                            .iter()
+                            .copied()
+                            .min_by(|a, b| (*a - near).length().total_cmp(&(*b - near).length()))
+                        else {
+                            return Err(no_sharp(
+                                crate::RefusalKind::Unproven,
+                                face,
+                                format!("its sharp edge misses face {}", third.index()),
+                            ));
+                        };
+                        // The meeting nearest the band must stay nearest whatever
+                        // the rounding of the points compared.
+                        let best = (point - near).length();
+                        if points.iter().any(|other| {
+                            *other != point && (*other - near).length() - best <= 2.0 * met.error
+                        }) {
+                            return Err(no_sharp(
+                                crate::RefusalKind::Unproven,
+                                face,
+                                format!(
+                                    "its sharp edge meets face {} at two points the rounding cannot order",
+                                    third.index()
+                                ),
+                            ));
+                        }
+                        let point = point_in_envelope(placed_back(point, anchor), face)?;
+                        let error = met.error + sharp::placement_rounding(point);
+                        let mut on: BTreeSet<FaceId> = root.clone();
+                        on.insert(third);
+                        found.push((point, error, corner, on));
+                    }
+                    Ok(found)
                 };
-                // The meeting nearest the band must stay nearest whatever
-                // the rounding of the points compared.
-                let best = (point - near).length();
-                if points.iter().any(|other| {
-                    *other != point && (*other - near).length() - best <= 2.0 * met.error
-                }) {
-                    return Err(no_sharp(
-                        crate::RefusalKind::Unproven,
-                        face,
-                        format!(
-                            "its sharp edge meets face {} at two points the rounding cannot order",
-                            third.index()
-                        ),
-                    ));
+            let found = match (meet_thirds(&thirds), member_of.get(neighbour)) {
+                (Ok(found), _) => found,
+                // A neighbour member that is one face over several corners
+                // (a band refit whole together with the corners at both its
+                // ends, #2298) links members at its far end too, whose roots
+                // this sharp edge never reaches. Its third faces are then
+                // read from the members at this end only, those sharing a
+                // vertex with this band. Taken only when the wider reading
+                // refuses, so every group that reading answers reads as
+                // before, and the wider refusal stands when this one refuses
+                // too.
+                (Err(error), Some(&other)) => {
+                    let mut narrow = expanded_at(other, &draft.faces)?;
+                    for face in &root {
+                        narrow.remove(face);
+                    }
+                    if narrow.is_empty() || narrow == thirds {
+                        return Err(error);
+                    }
+                    meet_thirds(&narrow).map_err(|_| error)?
                 }
-                let point = point_in_envelope(placed_back(point, anchor), face)?;
-                let error = met.error + sharp::placement_rounding(point);
-                let mut on: BTreeSet<FaceId> = root.clone();
-                on.insert(third);
-                ends.push((point, error, corner, on));
-            }
+                (Err(error), None) => return Err(error),
+            };
+            ends.extend(found);
         }
         let mut distinct: Vec<usize> = Vec::new();
         let mut distinct_points: Vec<Point3> = Vec::new();

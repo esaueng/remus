@@ -45,6 +45,15 @@ retained as historical records. See [Remus versioning](../../docs/VERSIONING.md)
   wall at a move of 3, and 4 was asked`. It refused as `unproven` with
   every route's own failure before. Moves up to that distance are
   unchanged.
+* Resizing a boss wall now builds where it refused with `move-face does
+  not support face … (torus): face is adjacent to selected move boundary
+  edge …` once a larger fillet met the fillets at the boss's foot: a
+  block-and-boss union rounded R2 at the junction and on the block-top
+  edges beside the boss, then R4 on a block-top edge ending against the R2
+  band, which the R4 fillet refits as one NURBS face reaching from the boss
+  to the R4 band (esaueng/remus#2298). The blend-group route now rebuilds
+  the foot torus there; it declined before, because recognition looked for
+  the end of the torus's sharp circle on the far side of the block.
 * Resizing a seam fillet beside a boss wall strip now builds where it
   refused with `resize blend: exact reconstruction refused: plane/cylinder
   support contacts are not full closed loops`: a boss as tall as its block
