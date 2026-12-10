@@ -81,9 +81,32 @@ const REENTRY_SEEDS: usize = 32;
 /// identity bound is evaluated for; the bound itself decides acceptance.
 const WEIGHT_RELATIVE_LIMIT: f64 = 1e-3;
 
-/// A cut parameter this close to a stored knot is that knot: the band
-/// `curve_knot_insert` counts an existing knot's multiplicity with.
-const KNOT_SNAP: f64 = 1e-15;
+/// Largest ratio between the largest and smallest weight a conditioned net
+/// may carry (see [`weights_conditioned`]).
+pub(super) const MAX_WEIGHT_RATIO: f64 = 1e6;
+
+/// Least gap between distinct knots of a conditioned knot vector, relative
+/// to its domain length (see [`knots_conditioned`]).
+pub(super) const MIN_KNOT_GAP: f64 = 1e-9;
+
+/// Least domain length a conditioned knot vector may have, so its least
+/// knot gap stays well above the absolute band `curve_knot_insert` counts
+/// a knot's multiplicity in (1e-15).
+const MIN_KNOT_DOMAIN: f64 = 1e-5;
+
+/// Least knot gap of a conditioned knot vector in ulps of its largest knot
+/// magnitude, so reflection (`(a + b) − t`, a few ulps of round-off) and
+/// normalization (`(t − a) / L`) can neither merge nor reorder distinct
+/// knots of a domain far from the origin.
+const MIN_KNOT_GAP_ULPS: f64 = 64.0;
+
+/// Largest control-point coordinate magnitude (mm) a conditioned net may
+/// have, so homogeneous products stay far from overflow.
+pub(super) const MAX_COORDINATE: f64 = 1e15;
+
+/// Fraction of the linear tolerance a snapped cut may move the cut point by
+/// (see [`snap_certified`]).
+const SNAP_SLIVER: f64 = 1e-2;
 
 /// Relative round-off (to the span's chord length, capped at a thousandth of
 /// the linear tolerance) under which a re-cut span's control net counts as
@@ -174,6 +197,119 @@ pub(super) struct Termination {
     pub(super) traces: [TraceGeometry; 2],
 }
 
+// ---------------------------------------------------------------------------
+// Conditioning gates.
+//
+// The exact constructions below (contraction, knot insertion, splitting,
+// reversal, the identity bound) are only as good as the floating-point data
+// they read. Rather than repair each extreme, everything they touch must lie
+// in a well-conditioned domain, and anything outside it refuses:
+//
+// - every weight is a normal positive `f64` and the largest is at most
+//   [`MAX_WEIGHT_RATIO`] times the smallest; once rescaled so the largest is
+//   one, every weight is in `[1e-6, 1]`, so no weight or weight sum is
+//   subnormal, and knot insertion (convex combinations of weights) keeps
+//   them in that range. A homogeneous product `N · w · P` can still be
+//   subnormal when the basis value itself is, but its absolute error is
+//   then below 2⁻¹⁰⁷⁴ against a weight sum of at least 1e-6;
+// - every coordinate is finite and at most [`MAX_COORDINATE`];
+// - every knot vector is non-decreasing over a domain at least
+//   [`MIN_KNOT_DOMAIN`] long, and distinct knots are at least
+//   [`MIN_KNOT_GAP`] times the domain length apart (equal knots exactly
+//   equal), a gap that must also be [`MIN_KNOT_GAP_ULPS`] ulps of the
+//   largest knot magnitude, so reflection, normalization and cutting never
+//   merge or reorder distinct knots.
+
+fn weights_conditioned(
+    weights: impl IntoIterator<Item = f64>,
+    what: &str,
+) -> Result<(), TerminationRefusal> {
+    let (mut least, mut most) = (f64::INFINITY, 0.0_f64);
+    for weight in weights {
+        if !(weight.is_normal() && weight > 0.0) {
+            return refuse(format!(
+                "{what} has a weight {weight:e} that is not a normal positive number"
+            ));
+        }
+        least = least.min(weight);
+        most = most.max(weight);
+    }
+    if most / least > MAX_WEIGHT_RATIO {
+        return refuse(format!(
+            "{what}'s weights span a ratio of {:.3e}, over {MAX_WEIGHT_RATIO:.0e}",
+            most / least
+        ));
+    }
+    Ok(())
+}
+
+fn points_conditioned<'a>(
+    points: impl IntoIterator<Item = &'a Point3>,
+    what: &str,
+) -> Result<(), TerminationRefusal> {
+    for point in points {
+        if [point.x(), point.y(), point.z()]
+            .iter()
+            .any(|value| !(value.is_finite() && value.abs() <= MAX_COORDINATE))
+        {
+            return refuse(format!(
+                "{what} has a control point outside ±{MAX_COORDINATE:.0e} mm"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The least gap between distinct knots of `knots`, or the refusal.
+fn knots_conditioned(knots: &[f64], what: &str) -> Result<f64, TerminationRefusal> {
+    let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
+        return refuse(format!("{what} has no knots"));
+    };
+    let length = last - first;
+    if !(length.is_finite() && length >= MIN_KNOT_DOMAIN) {
+        return refuse(format!(
+            "{what}'s knot domain is {length:e} long, under {MIN_KNOT_DOMAIN:.0e}"
+        ));
+    }
+    let gap = MIN_KNOT_GAP * length;
+    let magnitude = first.abs().max(last.abs());
+    if gap < MIN_KNOT_GAP_ULPS * f64::EPSILON * magnitude {
+        return refuse(format!(
+            "{what}'s knot domain [{first}, {last}] is too short for its distance from \
+             zero: its {gap:.3e} knot gap is under {MIN_KNOT_GAP_ULPS} ulps"
+        ));
+    }
+    for pair in knots.windows(2) {
+        let step = pair[1] - pair[0];
+        if step.is_nan() || step < 0.0 {
+            return refuse(format!("{what}'s knots decrease"));
+        }
+        if step != 0.0 && step < gap {
+            return refuse(format!(
+                "{what} has distinct knots {step:.3e} apart, under the {gap:.3e} knot gap"
+            ));
+        }
+    }
+    Ok(gap)
+}
+
+fn curve_conditioned(curve: &NurbsCurve, what: &str) -> Result<f64, TerminationRefusal> {
+    weights_conditioned(curve.weights().iter().copied(), what)?;
+    points_conditioned(curve.control_points(), what)?;
+    knots_conditioned(curve.knots(), what)
+}
+
+/// The whole carrier inside the conditioned domain: weights, coordinates
+/// and both knot vectors.
+pub(super) fn surface_conditioned(surface: &NurbsSurface) -> Result<(), TerminationRefusal> {
+    let what = "the end face's carrier";
+    weights_conditioned(surface.weights().iter().flatten().copied(), what)?;
+    points_conditioned(surface.control_points().iter().flatten(), what)?;
+    knots_conditioned(surface.knots_u(), what)?;
+    knots_conditioned(surface.knots_v(), what)?;
+    Ok(())
+}
+
 /// The carrier's iso-curve `direction = at`, exact: the control net is
 /// contracted against the fixed parameter's basis in homogeneous
 /// coordinates, so the curve is the surface's own parameter line.
@@ -203,6 +339,8 @@ pub(super) fn iso_curve(
             net.len(),
         ),
     };
+    knots_conditioned(fixed_knots, "the end face's carrier")?;
+    knots_conditioned(run_knots, "the end face's carrier")?;
     let span = basis::find_span(fixed_count, fixed_degree, at, fixed_knots);
     let basis_values = basis::basis_funs(span, at, fixed_degree, fixed_knots);
     let mut points = Vec::with_capacity(run_count);
@@ -214,6 +352,28 @@ pub(super) fn iso_curve(
             IsoDirection::V => (net[run][fixed], weights[run][fixed]),
         }
     };
+    // The rows the curve draws on (non-zero basis value) must be conditioned;
+    // rows it does not reach are not read.
+    let active: Vec<usize> = basis_values
+        .iter()
+        .enumerate()
+        .filter(|(_, value)| **value != 0.0)
+        .map(|(offset, _)| offset)
+        .collect();
+    weights_conditioned(
+        (0..run_count)
+            .flat_map(|run| active.iter().map(move |offset| (run, *offset)))
+            .map(|(run, offset)| entry(run, offset).1),
+        "the end face's carrier rows the iso-curve uses",
+    )?;
+    points_conditioned(
+        (0..run_count)
+            .flat_map(|run| active.iter().map(move |offset| (run, *offset)))
+            .map(|(run, offset)| entry(run, offset).0)
+            .collect::<Vec<_>>()
+            .iter(),
+        "the end face's carrier rows the iso-curve uses",
+    )?;
     for run in 0..run_count {
         // Weights matter only up to a common factor per homogeneous point:
         // dividing by the largest weight among the entries this point
@@ -275,20 +435,15 @@ pub(super) fn iso_curve(
 /// keeping its parameterization. A knot already at `at` is raised to the
 /// degree by insertion; one already at full multiplicity (`degree + 1`, a
 /// possible break) is split as it stands. Knot runs are read by exact
-/// equality, so distinct knots however close are never merged; `at` is
-/// snapped to a stored knot only within the band the knot inserter itself
-/// treats as that knot ([`KNOT_SNAP`]).
+/// equality, so distinct knots are never merged; the curve must be
+/// conditioned ([`curve_conditioned`]), and `at` snaps to a stored knot only
+/// as [`snapped`] allows.
 fn split_at(curve: &NurbsCurve, at: f64) -> Result<(NurbsCurve, NurbsCurve), TerminationRefusal> {
     let failed = |error: remus_math::MathError| {
         TerminationRefusal(format!("cutting a trace failed: {error}"))
     };
     let degree = curve.degree();
-    let at = curve
-        .knots()
-        .iter()
-        .copied()
-        .find(|knot| (knot - at).abs() < KNOT_SNAP)
-        .unwrap_or(at);
+    let at = snapped(curve, at)?;
     #[allow(clippy::float_cmp)]
     let existing: Vec<f64> = curve
         .knots()
@@ -344,7 +499,9 @@ fn split_at(curve: &NurbsCurve, at: f64) -> Result<(NurbsCurve, NurbsCurve), Ter
 /// `curve` traversed the other way on the same domain, with its end knots
 /// mirrored exactly (`NurbsCurve::reversed` rounds the repeated end knots it
 /// does not clamp, leaving a span a few ulps long at each end).
-pub(super) fn reversed(curve: &NurbsCurve) -> NurbsCurve {
+pub(super) fn reversed(curve: &NurbsCurve) -> Result<NurbsCurve, TerminationRefusal> {
+    // Conditioned knots keep their gaps, far above an ulp, under reflection.
+    curve_conditioned(curve, "a trace curve")?;
     let (start, end) = (curve.knots()[0], curve.knots()[curve.knots().len() - 1]);
     #[allow(clippy::float_cmp)]
     let knots: Vec<f64> = curve
@@ -363,22 +520,133 @@ pub(super) fn reversed(curve: &NurbsCurve) -> NurbsCurve {
         .collect();
     let points: Vec<Point3> = curve.control_points().iter().rev().copied().collect();
     let weights: Vec<f64> = curve.weights().iter().rev().copied().collect();
-    NurbsCurve::new(curve.degree(), knots, points, weights).unwrap_or_else(|_| curve.reversed())
+    NurbsCurve::new(curve.degree(), knots, points, weights)
+        .map_err(|error| TerminationRefusal(format!("reversing a trace curve failed: {error}")))
 }
 
-/// `curve` cut to `[lo, hi]`, its parameterization kept.
+/// `curve` cut to `[lo, hi]`, its parameterization kept. A bound within the
+/// knot gap of a stored knot (domain ends included) is that knot, by
+/// [`snapped`].
 fn sub_curve(curve: &NurbsCurve, lo: f64, hi: f64) -> Result<NurbsCurve, TerminationRefusal> {
     let mut piece = curve.clone();
-    let (start, end) = piece.domain();
-    let eps = 1e-12 * (end - start).abs().max(1.0);
-    if lo > start + eps {
+    let (start, _) = piece.domain();
+    let lo = snapped(&piece, lo)?;
+    if lo > start {
         piece = split_at(&piece, lo)?.1;
     }
     let (_, end) = piece.domain();
-    if hi < end - eps {
+    let hi = snapped(&piece, hi)?;
+    if hi < end {
         piece = split_at(&piece, hi)?.0;
     }
     Ok(piece)
+}
+
+/// The parameter a cut of `curve` at `at` is made at: the stored knot
+/// (domain ends included) when exactly one distinct knot lies within the
+/// knot gap of `at` and the stretch of curve between them is certified to
+/// stay within [`SNAP_SLIVER`] times the linear tolerance of that knot's point
+/// ([`snap_certified`]); `at` itself when no knot is that close. Two knots
+/// within the gap refuse as ambiguous.
+fn snapped(curve: &NurbsCurve, at: f64) -> Result<f64, TerminationRefusal> {
+    let gap = curve_conditioned(curve, "a trace curve")?;
+    let mut near: Vec<f64> = curve
+        .knots()
+        .iter()
+        .copied()
+        .filter(|knot| (knot - at).abs() < gap)
+        .collect();
+    near.dedup();
+    match near.as_slice() {
+        [] => Ok(at),
+        [knot] => {
+            snap_certified(curve, at, *knot)?;
+            Ok(*knot)
+        }
+        _ => refuse(format!(
+            "cutting a trace at {at} is ambiguous between {} knots within the knot gap",
+            near.len()
+        )),
+    }
+}
+
+/// Certify that moving a cut of `curve` from `at` to the stored knot `knot`
+/// (within the knot gap of it) moves the cut point by at most
+/// [`SNAP_SLIVER`] times the linear tolerance, or refuse.
+///
+/// On the piece of `curve` on `at`'s side of `knot`, clamped at `knot` with
+/// control point `P₀ = C(knot)`, the first span `[knot, knot ± h]` reads
+/// `C − P₀ = Σᵢ₌₁ᵖ Rᵢ (Pᵢ − P₀)`, and
+/// `Σᵢ₌₁ᵖ Rᵢ ≤ (w_max / w_min)(1 − N₀) = (w_max / w_min)(1 − (1 − s)ᵖ)
+/// ≤ (w_max / w_min) · p · s` for `s = |at − knot| / h`, so
+/// `|C(t) − C(knot)| ≤ max |Pᵢ − P₀| · (w_max / w_min) · p · s` over the
+/// whole stretch the snap skips or adds.
+#[allow(clippy::float_cmp)]
+fn snap_certified(curve: &NurbsCurve, at: f64, knot: f64) -> Result<(), TerminationRefusal> {
+    let (start, end) = curve.domain();
+    if at == knot || at <= start || at >= end {
+        // Nothing moves, or the request lies outside the curve: no stretch
+        // of curve is skipped.
+        return Ok(());
+    }
+    let degree = curve.degree();
+    let after = at > knot;
+    let piece = if after {
+        if knot == start {
+            curve.clone()
+        } else {
+            split_at(curve, knot)?.1
+        }
+    } else if knot == end {
+        curve.clone()
+    } else {
+        split_at(curve, knot)?.0
+    };
+    let (knots, points, weights) = (piece.knots(), piece.control_points(), piece.weights());
+    let (count, knot_count) = (points.len(), knots.len());
+    if degree == 0 || count <= degree || knot_count < 2 * (degree + 1) {
+        return refuse("a trace curve is too short to bound a snapped cut on");
+    }
+    let (clamped, neighbour, anchor, others) = if after {
+        (
+            knots[..=degree].iter().all(|value| *value == knot),
+            knots.iter().copied().find(|value| *value > knot),
+            points[0],
+            &points[1..=degree],
+        )
+    } else {
+        (
+            knots[knot_count - 1 - degree..]
+                .iter()
+                .all(|value| *value == knot),
+            knots.iter().rev().copied().find(|value| *value < knot),
+            points[count - 1],
+            &points[count - 1 - degree..count - 1],
+        )
+    };
+    let (true, Some(neighbour)) = (clamped, neighbour) else {
+        return refuse("a trace curve is not clamped where a cut snaps to its end");
+    };
+    let fraction = (at - knot).abs() / (neighbour - knot).abs();
+    let reach = others
+        .iter()
+        .map(|point| (*point - anchor).length())
+        .fold(0.0_f64, f64::max);
+    let (least, most) = weights
+        .iter()
+        .fold((f64::INFINITY, 0.0_f64), |(least, most), weight| {
+            (least.min(*weight), most.max(*weight))
+        });
+    #[allow(clippy::cast_precision_loss)]
+    let bound = reach * (most / least) * degree as f64 * fraction;
+    let limit = SNAP_SLIVER * Tolerance::new().linear;
+    if bound.is_nan() || bound > limit {
+        return refuse(format!(
+            "cutting a trace at {at} would snap to the knot {knot}, past a stretch of curve \
+             up to {bound:.3e} mm long (certified bound), over {limit:.0e} mm"
+        ));
+    }
+    Ok(())
 }
 
 /// `curve` reparameterized affinely onto `[0, 1]` (the same point set and
@@ -394,11 +662,17 @@ fn normalized(curve: &NurbsCurve) -> Result<NurbsCurve, TerminationRefusal> {
         .iter()
         .map(|knot| ((knot - start) / length).clamp(0.0, 1.0))
         .collect();
+    // Weights only matter up to a common factor: bring the largest to one.
+    let largest = curve.weights().iter().copied().fold(0.0_f64, f64::max);
     NurbsCurve::new(
         curve.degree(),
         knots,
         curve.control_points().to_vec(),
-        curve.weights().to_vec(),
+        curve
+            .weights()
+            .iter()
+            .map(|weight| weight / largest)
+            .collect(),
     )
     .map_err(|error| TerminationRefusal(format!("a trace curve does not normalize: {error}")))
 }
@@ -441,12 +715,20 @@ fn same_curve(first: &NurbsCurve, second: &NurbsCurve) -> Result<f64, String> {
             first.degree()
         ));
     }
+    curve_conditioned(first, "the iso span").map_err(|refusal| refusal.0)?;
+    curve_conditioned(second, "the existing trace").map_err(|refusal| refusal.0)?;
     let (first, second) = (
         normalized(first).map_err(|refusal| refusal.0)?,
         normalized(second).map_err(|refusal| refusal.0)?,
     );
     let first = refined_to(&first, second.knots()).map_err(|refusal| refusal.0)?;
     let second = refined_to(&second, first.knots()).map_err(|refusal| refusal.0)?;
+    // Knots of the two that are distinct but closer than the knot gap leave
+    // the shared basis ill-conditioned: refuse rather than compare on it.
+    curve_conditioned(&first, "the iso span and the existing trace together")
+        .map_err(|refusal| refusal.0)?;
+    curve_conditioned(&second, "the iso span and the existing trace together")
+        .map_err(|refusal| refusal.0)?;
     // One basis only: the knot vectors must be equal exactly (the union
     // refinement above inserts each curve's knots into the other).
     #[allow(clippy::float_cmp)]
@@ -613,7 +895,7 @@ fn locate_trace(
             continue;
         }
         let span = sub_curve(&curve, lo, hi)?;
-        let span = if far > near { reversed(&span) } else { span };
+        let span = if far > near { reversed(&span)? } else { span };
         match certify_identity(&span, trace) {
             Ok(()) => located.push(LocatedTrace {
                 direction,
@@ -660,6 +942,7 @@ pub(super) fn terminate(
     line_direction: Vec3,
 ) -> Result<Termination, TerminationRefusal> {
     let tol = Tolerance::new();
+    surface_conditioned(surface)?;
     let located = [
         locate_trace(surface, traces[0], 0)?,
         locate_trace(surface, traces[1], 1)?,
@@ -740,7 +1023,7 @@ pub(super) fn terminate(
             ));
         }
         let piece = if found.far > at_corner {
-            reversed(&piece)
+            reversed(&piece)?
         } else {
             piece
         };
@@ -782,10 +1065,16 @@ pub(super) fn terminate(
 fn stays_line(piece: &NurbsCurve, far: Point3, corner: Point3) -> bool {
     let tol = Tolerance::new().linear;
     let flat = (STRAIGHT_ROUNDOFF * (corner - far).length()).min(1e-3 * tol);
+    let chord = (corner - far).length();
+    if chord <= 0.0 {
+        return false;
+    }
+    // Overhang past either end, in mm: the projection onto the chord's unit
+    // direction.
     piece.control_points().iter().all(|point| {
         super::point_line_distance(*point, far, corner) <= flat
-            && (*point - far).dot(corner - far) >= -flat
-            && (*point - corner).dot(far - corner) >= -flat
+            && (*point - far).dot(corner - far) / chord >= -flat
+            && (*point - corner).dot(far - corner) / chord >= -flat
     })
 }
 
@@ -871,6 +1160,9 @@ fn existing_trace(
             let Ok((t0, t1)) = domain else {
                 return Ok(Err("it has no stored parameter range".to_string()));
             };
+            if let Err(refusal) = curve_conditioned(curve, "its curve") {
+                return Ok(Err(refusal.0));
+            }
             match sub_curve(curve, t0.min(t1), t0.max(t1)) {
                 Ok(piece) => {
                     let (start, end) = piece.domain();
@@ -879,7 +1171,10 @@ fn existing_trace(
                     {
                         piece
                     } else {
-                        reversed(&piece)
+                        match reversed(&piece) {
+                            Ok(piece) => piece,
+                            Err(refusal) => return Ok(Err(refusal.0)),
+                        }
                     };
                     let (start, end) = piece.domain();
                     if (piece.evaluate(start) - far).length() > tol

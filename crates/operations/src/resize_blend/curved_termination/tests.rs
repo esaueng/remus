@@ -116,7 +116,11 @@ fn iso_span(
 ) -> NurbsCurve {
     let curve = iso_curve(surface, direction, at).unwrap();
     let span = sub_curve(&curve, far.min(near), far.max(near)).unwrap();
-    if far > near { reversed(&span) } else { span }
+    if far > near {
+        reversed(&span).unwrap()
+    } else {
+        span
+    }
 }
 
 /// The bulged end's traces for an R1 band along the top edge `y = 0`.
@@ -725,8 +729,22 @@ fn knots_a_hair_apart_are_not_one_basis() {
     assert!(peak(&second) - peak(&first) > 0.2, "the curves differ");
     assert!(certified_apart(&first, &second));
     assert!(certified_apart(&second, &first));
-    // The same curve certifies against itself.
+    // Knots 2⁻³⁶ apart are under the knot gap: refused outright.
+    assert!(same_curve(&first, &first.clone()).is_err());
+    // Conditioned knots certify the same curve against itself, and tell the
+    // two parameterizations apart by their nets.
+    let h = 0.05;
+    let points: Vec<Point3> = (0..7)
+        .map(|i| Point3::new(f64::from(i), 0.0, if i == 3 { 1.0 } else { 0.0 }))
+        .collect();
+    let first = clamped_quadratic(
+        &[a, a + h, a + 2.0 * h, a + 3.0 * h],
+        points.clone(),
+        vec![1.0; 7],
+    );
+    let second = clamped_quadratic(&[a, a + h, a + h, a + 3.0 * h], points, vec![1.0; 7]);
     assert!(same_curve(&first, &first.clone()).unwrap() <= 1e-12);
+    assert!(certified_apart(&first, &second));
 }
 
 #[test]
@@ -749,27 +767,35 @@ fn a_weight_difference_counts_through_its_geometric_effect() {
 }
 
 #[test]
-fn a_cut_at_a_triple_knot_keeps_the_close_spans_after_it() {
+fn a_cut_at_a_triple_knot_beside_close_knots_refuses() {
     // Degree 2: a triple knot at a = ½, then distinct knots a + h and
-    // a + 2h with h = 2⁻⁴²; point 4 at height 1 mm with weight 2.
+    // a + 2h with h = 2⁻⁴²; point 4 at height 1 mm with weight 2. Knots
+    // 2⁻⁴² apart are under the knot gap, so the cut refuses rather than
+    // rely on arithmetic at that scale (round 2 merged them).
     let (a, h) = (0.5, 2.0_f64.powi(-42));
     let points: Vec<Point3> = (0..8)
         .map(|i| Point3::new(f64::from(i), 0.0, if i == 4 { 1.0 } else { 0.0 }))
         .collect();
     let mut weights = vec![1.0; 8];
     weights[4] = 2.0;
-    let curve = clamped_quadratic(&[a, a, a, a + h, a + 2.0 * h], points, weights);
-    let reference = curve.evaluate(a + h);
-    assert!((reference.z() - 2.0 / 3.0).abs() <= 1e-12, "{reference:?}");
-    let piece = sub_curve(&curve, a, 1.0).unwrap();
-    let cut = piece.evaluate(a + h);
-    assert!(
-        (cut - reference).length() <= 1e-12,
-        "{cut:?} against {reference:?}"
+    let curve = clamped_quadratic(
+        &[a, a, a, a + h, a + 2.0 * h],
+        points.clone(),
+        weights.clone(),
     );
-    let (left, right) = split_at(&curve, a).unwrap();
-    assert!((left.evaluate(0.25) - curve.evaluate(0.25)).length() <= 1e-12);
-    assert!((right.evaluate(a + 2.0 * h) - curve.evaluate(a + 2.0 * h)).length() <= 1e-12);
+    let refusal = sub_curve(&curve, a, 1.0).unwrap_err();
+    assert!(refusal.0.contains("under the"), "{refusal}");
+    // The same shape with its close knots a conditioned gap apart cuts
+    // exactly, keeping the spans after the triple knot.
+    let h = 0.01;
+    let curve = clamped_quadratic(&[a, a, a, a + h, a + 2.0 * h], points, weights);
+    let piece = sub_curve(&curve, a, 1.0).unwrap();
+    for t in [a + 0.5 * h, a + h, a + 1.5 * h, 0.9] {
+        assert!(
+            (piece.evaluate(t) - curve.evaluate(t)).length() <= 1e-12,
+            "at {t}"
+        );
+    }
 }
 
 #[test]
@@ -838,4 +864,285 @@ fn a_tiny_active_weight_beside_a_huge_inactive_one_keeps_its_points() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Re-check 2 regressions (remus#2300, third round): the conditioning gates
+// refuse the floating-point extremes, with the reviewer's numbers.
+
+/// The smallest positive `f64` (a subnormal).
+const Q: f64 = f64::from_bits(1);
+
+#[test]
+fn subnormal_weights_are_refused_by_the_certificate() {
+    let points = vec![
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(1.0, 0.0, 1.0),
+        Point3::new(2.0, 0.0, 0.0),
+    ];
+    // (a) [1, 0.75, 1] against [q, q, q]: peaks 3/7 against 1/2 mm.
+    let first = clamped_quadratic(&[], points.clone(), vec![1.0, 0.75, 1.0]);
+    let second = clamped_quadratic(&[], points.clone(), vec![Q, Q, Q]);
+    assert!((first.evaluate(0.5).z() - 3.0 / 7.0).abs() <= 1e-12);
+    let refusal = same_curve(&first, &second).unwrap_err();
+    assert!(
+        refusal.contains("not a normal positive number"),
+        "{refusal}"
+    );
+    // (b) weights 2q, whose 0.25 mm excursion knot insertion would lose.
+    let doubled = clamped_quadratic(&[], points.clone(), vec![2.0 * Q, Q, 2.0 * Q]);
+    let refusal = same_curve(&first, &doubled).unwrap_err();
+    assert!(
+        refusal.contains("not a normal positive number"),
+        "{refusal}"
+    );
+    // The same shapes at normal (if tiny) weights compare correctly: the
+    // uniform net's peak is 1/2 mm, so the bound is at least the 1/14 mm
+    // between the peaks.
+    let tiny = clamped_quadratic(&[], points.clone(), vec![1e-300; 3]);
+    assert!((tiny.evaluate(0.5).z() - 0.5).abs() <= 1e-12);
+    assert!(same_curve(&first, &tiny).map_or(true, |bound| bound >= 0.5 - 3.0 / 7.0));
+    // …and knot insertion keeps the shape of [2, 1, 2] weights scaled to
+    // 1e-300 (peak 1/3 mm): a refined twin certifies as the same curve, the
+    // uniform net (peak 1/2 mm) does not.
+    let doubled = clamped_quadratic(&[], points, vec![2e-300, 1e-300, 2e-300]);
+    assert!((doubled.evaluate(0.5).z() - 1.0 / 3.0).abs() <= 1e-12);
+    let refined = curve_knot_insert(&doubled, 0.25, 2).unwrap();
+    assert!(same_curve(&doubled, &refined).unwrap() <= 1e-12);
+    assert!(same_curve(&refined, &doubled).unwrap() <= 1e-12);
+    assert!(certified_apart(&doubled, &tiny));
+    // A weight ratio past the limit refuses too.
+    let lopsided = clamped_quadratic(&[], first.control_points().to_vec(), vec![1.0, 1e-7, 1.0]);
+    let refusal = same_curve(&first, &lopsided).unwrap_err();
+    assert!(refusal.contains("span a ratio"), "{refusal}");
+}
+
+#[test]
+fn subnormal_carrier_rows_are_refused_by_iso_extraction() {
+    // Active rows [4q, q, 4q] and [4q, 2q, 4q] at basis ½ / ½: the middle
+    // weight should be 1.5q and rounds to 2q (peak 1/3 instead of 3/11).
+    let p = Point3::new;
+    let surface = NurbsSurface::new(
+        1,
+        2,
+        vec![0.0, 0.0, 1.0, 1.0],
+        QUAD.to_vec(),
+        vec![
+            vec![p(0.0, 0.0, 0.0), p(0.0, 1.0, 1.0), p(0.0, 2.0, 0.0)],
+            vec![p(1.0, 0.0, 0.0), p(1.0, 1.0, 1.0), p(1.0, 2.0, 0.0)],
+        ],
+        vec![vec![4.0 * Q, Q, 4.0 * Q], vec![4.0 * Q, 2.0 * Q, 4.0 * Q]],
+    )
+    .unwrap();
+    let refusal = iso_curve(&surface, IsoDirection::U, 0.5).unwrap_err();
+    assert!(
+        refusal.0.contains("not a normal positive number"),
+        "{refusal}"
+    );
+    let refusal = surface_conditioned(&surface).unwrap_err();
+    assert!(
+        refusal.0.contains("not a normal positive number"),
+        "{refusal}"
+    );
+    // The same rows scaled to normal weights give the exact middle weight
+    // 1.5 (relative) and the peak 3/11 mm.
+    let s = 1e-300;
+    let surface = NurbsSurface::new(
+        1,
+        2,
+        vec![0.0, 0.0, 1.0, 1.0],
+        QUAD.to_vec(),
+        surface.control_points().to_vec(),
+        vec![vec![4.0 * s, s, 4.0 * s], vec![4.0 * s, 2.0 * s, 4.0 * s]],
+    )
+    .unwrap();
+    surface_conditioned(&surface).unwrap();
+    let curve = iso_curve(&surface, IsoDirection::U, 0.5).unwrap();
+    let weights = curve.weights();
+    assert!(
+        (weights[1] / weights[0] - 1.5 / 4.0).abs() <= 1e-15,
+        "{weights:?}"
+    );
+    assert!((curve.evaluate(0.5).z() - 3.0 / 11.0).abs() <= 1e-12);
+}
+
+#[test]
+fn knots_an_ulp_apart_are_refused_before_reversal() {
+    // Degree one, interior knots 0.25 and 0.25 + 2⁻⁵⁴: both would reflect to
+    // 0.75 and the vertical segment between them would vanish.
+    let p = Point3::new;
+    let curve = NurbsCurve::new(
+        1,
+        vec![0.0, 0.0, 0.25, 0.25 + 2.0_f64.powi(-54), 1.0, 1.0],
+        vec![
+            p(0.0, 0.0, 0.0),
+            p(1.0, 0.0, 0.0),
+            p(1.0, 0.0, 1.0),
+            p(2.0, 0.0, 1.0),
+        ],
+        vec![1.0; 4],
+    )
+    .unwrap();
+    let refusal = reversed(&curve).unwrap_err();
+    assert!(refusal.0.contains("under the"), "{refusal}");
+    assert!(same_curve(&curve, &curve).is_err());
+    // Knots a conditioned gap apart keep the segment: reversal mirrors it.
+    let curve = NurbsCurve::new(
+        1,
+        vec![0.0, 0.0, 0.25, 0.3, 1.0, 1.0],
+        curve.control_points().to_vec(),
+        vec![1.0; 4],
+    )
+    .unwrap();
+    let back = reversed(&curve).unwrap();
+    for t in [0.0, 0.25, 0.275, 0.3, 0.6, 1.0] {
+        assert!((back.evaluate(1.0 - t) - curve.evaluate(t)).length() <= 1e-14);
+    }
+}
+
+#[test]
+fn knots_too_close_for_their_distance_from_zero_are_refused() {
+    // On [1e9, 1e9 + 1] a knot gap of 1e-9 is far under an ulp of 1e9
+    // (≈ 1.2e-7): reflection could merge neighbouring knots, so the domain
+    // refuses even with knots an ulp apart. On [1e3, 1e3 + 1] the gap is
+    // many ulps and reversal is exact.
+    let p = Point3::new;
+    let points = vec![p(0.0, 0.0, 0.0), p(1.0, 0.0, 1.0), p(2.0, 0.0, 0.0)];
+    let far = NurbsCurve::new(
+        1,
+        vec![1e9, 1e9, 1e9 + 0.5, 1e9 + 1.0, 1e9 + 1.0],
+        points.clone(),
+        vec![1.0; 3],
+    )
+    .unwrap();
+    let refusal = reversed(&far).unwrap_err();
+    assert!(refusal.0.contains("ulps"), "{refusal}");
+    let near = NurbsCurve::new(
+        1,
+        vec![1e3, 1e3, 1e3 + 0.5, 1e3 + 1.0, 1e3 + 1.0],
+        points,
+        vec![1.0; 3],
+    )
+    .unwrap();
+    let back = reversed(&near).unwrap();
+    assert_eq!(back.knots(), near.knots());
+    assert!((back.evaluate(1e3 + 0.25) - near.evaluate(1e3 + 0.75)).length() <= 1e-12);
+}
+
+#[test]
+#[allow(clippy::float_cmp)]
+fn a_cut_between_knots_ulps_apart_refuses_and_a_clear_cut_is_kept() {
+    // Knots a = ½, a + 2⁻⁵² and b = a + 2⁻⁵¹ with a 1 mm detour: a cut at b
+    // used to snap to a.
+    let p = Point3::new;
+    let a = 0.5;
+    let b = a + 2.0_f64.powi(-51);
+    let curve = NurbsCurve::new(
+        1,
+        vec![0.0, 0.0, a, a + 2.0_f64.powi(-52), b, 1.0, 1.0],
+        vec![
+            p(0.0, 0.0, 0.0),
+            p(1.0, 0.0, 0.0),
+            p(1.0, 0.0, 1.0),
+            p(1.0, 0.0, 0.0),
+            p(2.0, 0.0, 0.0),
+        ],
+        vec![1.0; 5],
+    )
+    .unwrap();
+    let refusal = sub_curve(&curve, b, 1.0).unwrap_err();
+    assert!(refusal.0.contains("under the"), "{refusal}");
+    // On a conditioned curve a cut within the knot gap of one knot snaps to
+    // it, and a cut clear of every knot is made where it was asked.
+    let curve = NurbsCurve::new(
+        1,
+        vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        vec![p(0.0, 0.0, 0.0), p(1.0, 0.0, 1.0), p(2.0, 0.0, 0.0)],
+        vec![1.0; 3],
+    )
+    .unwrap();
+    assert_eq!(sub_curve(&curve, 0.5 + 1e-10, 1.0).unwrap().domain().0, 0.5);
+    let clear = sub_curve(&curve, 0.6, 1.0).unwrap();
+    assert_eq!(clear.domain().0, 0.6);
+    assert!((clear.evaluate(0.6) - curve.evaluate(0.6)).length() <= 1e-15);
+    // A bound within the gap of the domain's end is that end.
+    assert_eq!(sub_curve(&curve, 1e-10, 1.0).unwrap().domain(), (0.0, 1.0));
+    // Between two knots 1.5 gaps apart, a cut within the gap of both is
+    // ambiguous and refuses instead of picking one.
+    let (k, gap) = (0.5, MIN_KNOT_GAP);
+    let curve = NurbsCurve::new(
+        1,
+        vec![0.0, 0.0, k, k + 1.5 * gap, 1.0, 1.0],
+        vec![
+            p(0.0, 0.0, 0.0),
+            p(1.0, 0.0, 0.0),
+            p(1.0, 0.0, 1.0),
+            p(2.0, 0.0, 1.0),
+        ],
+        vec![1.0; 4],
+    )
+    .unwrap();
+    let refusal = sub_curve(&curve, k + 0.75 * gap, 1.0).unwrap_err();
+    assert!(refusal.0.contains("ambiguous"), "{refusal}");
+}
+
+#[test]
+fn the_straightness_overhang_is_measured_in_millimetres() {
+    // A 1 µm chord with a control point 1e-14 mm past its end: the flatness
+    // band is 1024 ε of the chord (≈ 2.3e-16 mm). Compared as a dot product
+    // (mm², here 1e-17) the overhang passed; in mm it does not.
+    let (far, corner) = (Point3::new(0.0, 0.0, 0.0), Point3::new(1e-3, 0.0, 0.0));
+    let overhanging = NurbsCurve::new(
+        2,
+        QUAD.to_vec(),
+        vec![far, Point3::new(1e-3 + 1e-14, 0.0, 0.0), corner],
+        vec![1.0; 3],
+    )
+    .unwrap();
+    assert!(!stays_line(&overhanging, far, corner));
+    // A control point inside the chord stays a line.
+    let inside = NurbsCurve::new(
+        2,
+        QUAD.to_vec(),
+        vec![far, Point3::new(0.5e-3, 0.0, 0.0), corner],
+        vec![1.0; 3],
+    )
+    .unwrap();
+    assert!(stays_line(&inside, far, corner));
+}
+
+#[test]
+fn a_snap_across_a_bulging_sliver_refuses() {
+    // Conditioned knots 0.5 and 0.5 + 3e-9 (the gap is 1e-9) carry a 1 mm
+    // detour between them. A cut 0.9e-9 past 0.5 is within the gap of 0.5
+    // only, but snapping there would skip (or keep) 0.3 mm of curve: the
+    // sliver bound refuses either way.
+    let p = Point3::new;
+    let (a, h) = (0.5, 3e-9);
+    let curve = NurbsCurve::new(
+        1,
+        vec![0.0, 0.0, a, a + h, 1.0, 1.0],
+        vec![
+            p(0.0, 0.0, 0.0),
+            p(1.0, 0.0, 0.0),
+            p(1.0, 0.0, 1.0),
+            p(2.0, 0.0, 0.0),
+        ],
+        vec![1.0; 4],
+    )
+    .unwrap();
+    curve_conditioned(&curve, "the test curve").unwrap();
+    let at = a + 0.3 * h;
+    assert!((curve.evaluate(at).z() - 0.3).abs() <= 1e-6);
+    for refusal in [
+        sub_curve(&curve, 0.0, at).unwrap_err(),
+        sub_curve(&curve, at, 1.0).unwrap_err(),
+        split_at(&curve, at).unwrap_err(),
+    ] {
+        assert!(refusal.0.contains("certified bound"), "{refusal}");
+    }
+    // Cut clear of the gap, the detour's point is kept exactly.
+    let piece = sub_curve(&curve, 0.0, a + 0.5 * h).unwrap();
+    let (_, end) = piece.domain();
+    assert!((piece.evaluate(end) - p(1.0, 0.0, 0.5)).length() <= 1e-6);
 }

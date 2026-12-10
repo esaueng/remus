@@ -5359,7 +5359,9 @@ fn heal_cylinder_plane_strip(
                     let curve = if far_first {
                         curve.clone()
                     } else {
-                        curved_termination::reversed(curve)
+                        curved_termination::reversed(curve).map_err(|refusal| {
+                            reconstruction(format!("re-cut trace did not reverse: {refusal}"))
+                        })?
                     };
                     let domain = curve.domain();
                     let mut edge = Edge::new(start, end, EdgeCurve::NurbsCurve(curve));
