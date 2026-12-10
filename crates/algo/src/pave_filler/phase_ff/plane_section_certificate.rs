@@ -1606,12 +1606,24 @@ pub(super) fn certify_hole(
     (!certificate.coincident).then_some(certificate)
 }
 
+/// A point of a closed section inside its plane's face (see
+/// [`points_entered_through_outline`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct EnteredPoint {
+    /// The point, on the section.
+    pub(super) point: Point3,
+    /// A distance the point is proven to lie inside the outline and outside
+    /// every hole by: at least the `depth` asked for, and more than half the
+    /// most that could be proven, up to the section's smaller semi-axis.
+    pub(super) clearance: f64,
+}
+
 /// Points of a closed `section` lying in its plane's face `face`, more than
 /// `depth` clear of every loop: one for each stretch of the section that
 /// runs inside the outline between two of its crossings (a gap of the
 /// outline's certificate decided inside), probed at its middle and kept
 /// when it lies farther than `depth` inside the outline and outside every
-/// hole.
+/// hole. Each comes with the clearance proven for it.
 ///
 /// This is the exact form of "the section enters the face by more than
 /// `depth`". A section that only touches the outline, runs along it, stays
@@ -1624,7 +1636,7 @@ pub(super) fn points_entered_through_outline(
     section: &EdgeCurve,
     depth: f64,
     tol: Tolerance,
-) -> Vec<Point3> {
+) -> Vec<EnteredPoint> {
     let Some(conic) = SectionConic::of_curve(section) else {
         return Vec::new();
     };
@@ -1652,20 +1664,47 @@ pub(super) fn points_entered_through_outline(
     // `loop_side` abstains within its `eps` of a loop, so a side decided at
     // `clearance` is also a proof of that clearance.
     let clearance = depth.max(0.5 * model.band);
+    let clear_by = |uv: Point2, eps: f64| {
+        loop_side(uv, &outline.outline, eps) == Some(true)
+            && holes
+                .iter()
+                .all(|hole| loop_side(uv, hole, eps) == Some(false))
+    };
+    // The clearance reported is the last of `clearance`, `2 clearance`, ...
+    // the point is proven clear by. Past the section's own size there is
+    // nothing for a reader to use, so the doubling stops there.
+    let [(_, a), (_, b)] = conic.axes;
+    let cap = a.min(b);
     outline
         .gaps
         .iter()
         .filter(|gap| gap.side == Some(true))
         .map(|gap| conic.point(f64::midpoint(gap.span.lo, gap.span.hi)))
-        .filter(|&p| {
-            let uv = frame.project(p);
-            loop_side(uv, &outline.outline, clearance) == Some(true)
-                && holes
-                    .iter()
-                    .all(|hole| loop_side(uv, hole, clearance) == Some(false))
+        .filter_map(|point| {
+            let uv = frame.project(point);
+            if !clear_by(uv, clearance) {
+                return None;
+            }
+            let mut proven = clearance;
+            for _ in 0..MAX_CLEARANCE_DOUBLINGS {
+                let next = 2.0 * proven;
+                if !next.is_finite() || next > cap || !clear_by(uv, next) {
+                    break;
+                }
+                proven = next;
+            }
+            Some(EnteredPoint {
+                point,
+                clearance: proven,
+            })
         })
         .collect()
 }
+
+/// The most times [`points_entered_through_outline`] doubles a proven
+/// clearance: from the strict crossing depth at the default tolerance
+/// (`1e-5`) this reaches past any model the tolerances are stated for.
+const MAX_CLEARANCE_DOUBLINGS: usize = 64;
 
 // ── The planar face ─────────────────────────────────────────────────────
 

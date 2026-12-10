@@ -197,7 +197,7 @@ fn exact_result_is_acceptable(
     b: SolidId,
     result: SolidId,
     tol: remus_math::tolerance::Tolerance,
-    dropped_chains: bool,
+    material: &material_witness::MaterialChecks,
 ) -> bool {
     let components = crate::boolean::assembly::face_components(topo, result);
     // As in `boolean`'s gate, the tool-interior probe applies to a result the
@@ -221,8 +221,7 @@ fn exact_result_is_acceptable(
             || (components_are_disjoint_pieces(topo, &components)
                 && (op != BooleanOp::Intersect
                     || intersect_multi_region_semantically_safe(topo, result, a, b, tol))))
-        && (!dropped_chains
-            || material_witness::material_witnesses_agree(topo, op, a, b, &[result], tol))
+        && material.agree(topo, op, a, b, &[result], tol)
         && free_of_tangent_line_contact(topo, a, b, result, tol)
 }
 
@@ -304,9 +303,10 @@ fn require_chart_certificate_counts(
 /// Refuse an exact-only GFA result that fails [`exact_result_is_acceptable`].
 ///
 /// `drops` is the operation's [`remus_algo::gfa::SectionDropScope`], opened
-/// before its GFA call: a result built after a dropped section chain must
-/// also show no material contradiction (see [`material_witness`]). A failed
-/// certificate on an admitted chart always refuses.
+/// before its GFA call: a result built after a dropped section chain, or
+/// beside a crossing phase FF certified, must also show no material
+/// contradiction (see [`material_witness`]). A failed certificate on an
+/// admitted chart always refuses.
 pub(crate) fn require_exact_boolean_result(
     topo: &Topology,
     op: BooleanOp,
@@ -323,11 +323,70 @@ pub(crate) fn require_exact_boolean_result(
         b,
         result,
         remus_math::tolerance::Tolerance::new(),
-        drops.dropped() > 0,
+        &material_witness::MaterialChecks::of(drops),
     ) {
         Ok(())
     } else {
         Err(crate::OperationsError::ExactOnlyUnattainable)
+    }
+}
+
+/// Whether `error` is the caller's own limit or cancellation: a stop that no
+/// other computation may answer for.
+const fn stops_the_operation(error: &crate::OperationsError) -> bool {
+    use remus_algo::error::AlgoError;
+    use remus_math::MathError;
+    matches!(
+        error,
+        crate::OperationsError::Algo(
+            AlgoError::ResourceLimitExceeded { .. }
+                | AlgoError::Math(MathError::Cancelled | MathError::ResourceLimitExceeded { .. })
+        ) | crate::OperationsError::Math(
+            MathError::Cancelled | MathError::ResourceLimitExceeded { .. }
+        )
+    )
+}
+
+/// Run the exact-only boolean `attempt`, and once more with phase FF's thin
+/// cap-lens keep held (see [`remus_algo::gfa::ThinCapLensKeep`]) when it
+/// refuses after dropping a closed circle that crosses into a planar face.
+///
+/// This is [`boolean`]'s own retry for the entry points that return
+/// construction history and so cannot go through it. `attempt` must leave
+/// the topology as it found it when it fails (each caller runs it in a
+/// transaction). The second run's result is held to the same gate; when it
+/// refuses too, the first run's error is returned, so a refusal reads as it
+/// did before the retry. Cancellation and resource limits are never retried,
+/// and one the second run meets is returned as it is: the caller stopped the
+/// operation, which the first run's geometry refusal would not say.
+pub(crate) fn with_thin_cap_lens_retry<T>(
+    topo: &mut Topology,
+    mut attempt: impl FnMut(&mut Topology) -> Result<T, crate::OperationsError>,
+) -> Result<T, crate::OperationsError> {
+    let lenses = remus_algo::gfa::SectionDropScope::enter();
+    let error = match attempt(topo) {
+        Ok(result) => return Ok(result),
+        Err(error) => error,
+    };
+    let retryable = match &error {
+        crate::OperationsError::ExactOnlyUnattainable => true,
+        crate::OperationsError::Algo(_) => !stops_the_operation(&error),
+        _ => false,
+    };
+    if !retryable || lenses.thin_cap_lenses() == 0 || remus_algo::gfa::ThinCapLensKeep::active() {
+        return Err(error);
+    }
+    let _keep = remus_algo::gfa::ThinCapLensKeep::enter();
+    match attempt(topo) {
+        Ok(result) => {
+            log::info!("exact boolean: built after keeping thin cap-lens sections");
+            Ok(result)
+        }
+        Err(retry) if stops_the_operation(&retry) => Err(retry),
+        Err(retry) => {
+            log::debug!("exact boolean: thin cap-lens retry refused too: {retry}");
+            Err(error)
+        }
     }
 }
 
@@ -354,18 +413,20 @@ pub fn boolean_with_entity_evolution(
     solid_a: SolidId,
     solid_b: SolidId,
 ) -> Result<(SolidId, EntityEvolution), crate::OperationsError> {
-    remus_topology::transaction::run_transacted(topo, |topo| {
-        refuse_uncertified_carrier_relation(topo, solid_a, solid_b)?;
-        let algo_op = match op {
-            BooleanOp::Fuse => remus_algo::bop::BooleanOp::Fuse,
-            BooleanOp::Cut => remus_algo::bop::BooleanOp::Cut,
-            BooleanOp::Intersect => remus_algo::bop::BooleanOp::Intersect,
-        };
-        let drops = remus_algo::gfa::SectionDropScope::enter();
-        let (result, evolution) =
-            remus_algo::gfa::boolean_with_entity_evolution(topo, algo_op, solid_a, solid_b)?;
-        require_exact_boolean_result(topo, op, solid_a, solid_b, result, &drops)?;
-        Ok((result, evolution))
+    with_thin_cap_lens_retry(topo, |topo| {
+        remus_topology::transaction::run_transacted(topo, |topo| {
+            refuse_uncertified_carrier_relation(topo, solid_a, solid_b)?;
+            let algo_op = match op {
+                BooleanOp::Fuse => remus_algo::bop::BooleanOp::Fuse,
+                BooleanOp::Cut => remus_algo::bop::BooleanOp::Cut,
+                BooleanOp::Intersect => remus_algo::bop::BooleanOp::Intersect,
+            };
+            let drops = remus_algo::gfa::SectionDropScope::enter();
+            let (result, evolution) =
+                remus_algo::gfa::boolean_with_entity_evolution(topo, algo_op, solid_a, solid_b)?;
+            require_exact_boolean_result(topo, op, solid_a, solid_b, result, &drops)?;
+            Ok((result, evolution))
+        })
     })
 }
 
@@ -386,26 +447,29 @@ pub fn boolean_regions(
     solid_a: SolidId,
     solid_b: SolidId,
 ) -> Result<BooleanRegionsResult, crate::OperationsError> {
-    remus_topology::transaction::run_transacted(topo, |topo| {
-        refuse_uncertified_carrier_relation(topo, solid_a, solid_b)?;
-        let algo_op = match op {
-            BooleanOp::Fuse => remus_algo::bop::BooleanOp::Fuse,
-            BooleanOp::Cut => remus_algo::bop::BooleanOp::Cut,
-            BooleanOp::Intersect => remus_algo::bop::BooleanOp::Intersect,
-        };
-        let drops = remus_algo::gfa::SectionDropScope::enter();
-        let regions = remus_algo::gfa::boolean_regions_with_entity_evolution(
-            topo, algo_op, solid_a, solid_b,
-        )?;
-        require_region_material(topo, op, solid_a, solid_b, &regions, &drops)?;
-        finish_boolean_regions(topo, op, regions)
+    with_thin_cap_lens_retry(topo, |topo| {
+        remus_topology::transaction::run_transacted(topo, |topo| {
+            refuse_uncertified_carrier_relation(topo, solid_a, solid_b)?;
+            let algo_op = match op {
+                BooleanOp::Fuse => remus_algo::bop::BooleanOp::Fuse,
+                BooleanOp::Cut => remus_algo::bop::BooleanOp::Cut,
+                BooleanOp::Intersect => remus_algo::bop::BooleanOp::Intersect,
+            };
+            let drops = remus_algo::gfa::SectionDropScope::enter();
+            let regions = remus_algo::gfa::boolean_regions_with_entity_evolution(
+                topo, algo_op, solid_a, solid_b,
+            )?;
+            require_region_material(topo, op, solid_a, solid_b, &regions, &drops)?;
+            finish_boolean_regions(topo, op, regions)
+        })
     })
 }
 
 /// Refuse the regions of one exact region boolean when a section chain was
-/// dropped building them and they contradict their operands' material (see
-/// [`material_witness`]). An empty region list is checked too: no regions
-/// where both operands hold material is a contradiction like any other.
+/// dropped, or a certified crossing's section left out, building them and
+/// they contradict their operands' material (see [`material_witness`]). An
+/// empty region list is checked too: no regions where both operands hold
+/// material is a contradiction like any other.
 fn require_region_material(
     topo: &Topology,
     op: BooleanOp,
@@ -415,11 +479,12 @@ fn require_region_material(
     drops: &remus_algo::gfa::SectionDropScope,
 ) -> Result<(), crate::OperationsError> {
     require_chart_certificates(drops)?;
-    if drops.dropped() == 0 {
+    let material = material_witness::MaterialChecks::of(drops);
+    if material.is_empty() {
         return Ok(());
     }
     let solids: Vec<SolidId> = regions.iter().map(|region| region.solid).collect();
-    if material_witness::material_witnesses_agree(
+    if material.agree(
         topo,
         op,
         a,
@@ -528,6 +593,18 @@ fn compound_member_solids(
 /// Returns [`crate::OperationsError`] for invalid/overlapping compounds, an
 /// unqualified Cut, an empty result, or any failed exact region operation.
 pub fn boolean_compound_regions(
+    topo: &mut Topology,
+    op: BooleanOp,
+    compound_a: remus_topology::compound::CompoundId,
+    compound_b: remus_topology::compound::CompoundId,
+) -> Result<BooleanRegionsResult, crate::OperationsError> {
+    with_thin_cap_lens_retry(topo, |topo| {
+        boolean_compound_regions_once(topo, op, compound_a, compound_b)
+    })
+}
+
+/// One transacted run of [`boolean_compound_regions`].
+fn boolean_compound_regions_once(
     topo: &mut Topology,
     op: BooleanOp,
     compound_a: remus_topology::compound::CompoundId,
@@ -1554,20 +1631,20 @@ fn boolean_with_context_impl(
             }
             exact_attempt.commit(topo);
             // An open section chain dropped inside a face leaves that face
-            // whole on an incomplete section set; such a result must also
-            // show no material contradiction (see `material_witness`).
-            let dropped_chains = drops.dropped() > 0;
+            // whole on an incomplete section set, and so does a certified
+            // crossing whose section phase FF left out; such a result must
+            // also show no material contradiction (see `material_witness`).
+            let material = material_witness::MaterialChecks::of(&drops);
             let result_faces = remus_topology::explorer::solid_faces(topo, result)?.len();
             // Narrow-phase empty intersect: overlapping AABBs but the engine
             // selected no faces for the common region (e.g. boxes whose boxes
             // overlap by tolerance but whose interiors do not). This is the
             // authoritative witness of an empty intersection — unless a
-            // section chain was dropped, when the empty set must not
-            // contradict material both operands hold either.
+            // section was left out, when the empty set must not contradict
+            // material both operands hold either.
             if op == BooleanOp::Intersect
                 && result_faces == 0
-                && (!dropped_chains
-                    || material_witness::material_witnesses_agree(topo, op, a, b, &[], tol))
+                && material.agree(topo, op, a, b, &[], tol)
             {
                 log::info!(
                     "GFA intersect empty in {:.1}ms (no common faces)",
@@ -1763,17 +1840,7 @@ fn boolean_with_context_impl(
                 let euler_ok = hollow_ok
                     && ((euler_eff == 2 && inner_wire_count == 0)
                         || (euler_balanced(euler_eff, inner_wire_count, 1) && closed_manifold));
-                let material_ok = |topo: &Topology| {
-                    !dropped_chains
-                        || material_witness::material_witnesses_agree(
-                            topo,
-                            op,
-                            a,
-                            b,
-                            &[result],
-                            tol,
-                        )
-                };
+                let material_ok = |topo: &Topology| material.agree(topo, op, a, b, &[result], tol);
                 if euler_ok
                     && open_shell_ok
                     && operands_are_represented(topo, op, result, a, b, tol)
@@ -2416,7 +2483,12 @@ fn fuse_cluster_with_context(
             Some(Ok(fused))
                 if drops.dropped() == 0
                     && validate_boolean_result_with_tolerance(topo, fused, context.tolerance)
-                        .is_ok() =>
+                        .is_ok()
+                    && material_witness::MaterialChecks::of(&drops).union_agrees(
+                        topo,
+                        cluster,
+                        &[fused],
+                    ) =>
             {
                 return Ok(fused);
             }
@@ -2680,7 +2752,15 @@ fn boolean_with_evolution_impl(
             // fall through to boolean()'s full pipeline (fast paths + mesh
             // fallback + validation), matching boolean()'s contract.
             if healed_ok
-                && exact_result_is_acceptable(topo, op, a, b, result, tol, drops.dropped() > 0)
+                && exact_result_is_acceptable(
+                    topo,
+                    op,
+                    a,
+                    b,
+                    result,
+                    tol,
+                    &material_witness::MaterialChecks::of(&drops),
+                )
             {
                 let mut evo = crate::evolution::EvolutionMap::exact();
                 let mut sourced: HashSet<usize> = HashSet::default();

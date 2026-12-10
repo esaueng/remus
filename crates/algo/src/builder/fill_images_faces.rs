@@ -3687,8 +3687,8 @@ fn arc_segment_crossings(
 
 /// A curved boundary edge of the face being clipped: its curve, oriented
 /// start/end points, whether it is closed by vertex identity (a full rim),
-/// and its oriented trim.
-type BoundaryArc = (EdgeCurve, Point3, Point3, bool, Option<(f64, f64)>);
+/// its oriented trim, and whether the wire takes the edge forward.
+type BoundaryArc = (EdgeCurve, Point3, Point3, bool, Option<(f64, f64)>, bool);
 
 /// Whether a section segment lies in a curved face, judged by the boundary
 /// arcs its EXTENSION meets.
@@ -3723,7 +3723,7 @@ fn segment_between_boundary_arcs(
     let reach = boundary_arcs
         .iter()
         .flatten()
-        .filter_map(|(curve, _, _, _, _)| match curve {
+        .filter_map(|(curve, _, _, _, _, _)| match curve {
             EdgeCurve::Circle(c) => Some((c.center() - line_start).length() + c.radius()),
             EdgeCurve::Line
             | EdgeCurve::NurbsCurve(_)
@@ -3741,7 +3741,7 @@ fn segment_between_boundary_arcs(
     let ext_end = line_end + unit * reach;
     let t_eps = tol / line_len;
     let (mut before, mut after) = (false, false);
-    for (curve, asp, aep, closed, trim) in boundary_arcs.iter().flatten() {
+    for (curve, asp, aep, closed, trim, _) in boundary_arcs.iter().flatten() {
         for (p, _) in arc_segment_crossings(
             curve, *asp, *aep, *closed, *trim, ext_start, ext_end, tol, None,
         ) {
@@ -3789,7 +3789,8 @@ fn wire_boundary(topo: &Topology, wire_id: remus_topology::wire::WireId) -> Opti
     // clipped to the TRUE arc rather than its chord.
     let edges = wire.edges();
     let mut boundary_segments: Vec<(Point3, Point3)> = Vec::with_capacity(edges.len());
-    // (curve, oriented start/end points, closed-by-vertex-identity, trim)
+    // (curve, oriented start/end points, closed-by-vertex-identity, trim,
+    // taken forward)
     let mut boundary_arcs: Vec<Option<BoundaryArc>> = Vec::with_capacity(edges.len());
     for oe in edges {
         let edge = topo.edge(oe.edge()).ok()?;
@@ -3802,14 +3803,28 @@ fn wire_boundary(topo: &Topology, wire_id: remus_topology::wire::WireId) -> Opti
                 let trim = edge
                     .trim()
                     .map(|(t0, t1)| if oe.is_forward() { (t0, t1) } else { (t1, t0) });
-                boundary_arcs.push(Some((edge.curve().clone(), sp, ep, closed, trim)));
+                boundary_arcs.push(Some((
+                    edge.curve().clone(),
+                    sp,
+                    ep,
+                    closed,
+                    trim,
+                    oe.is_forward(),
+                )));
             }
             EdgeCurve::NurbsCurve(_) => {
                 let closed = oe.oriented_start(edge) == oe.oriented_end(edge);
                 let trim = edge
                     .trim()
                     .map(|(t0, t1)| if oe.is_forward() { (t0, t1) } else { (t1, t0) });
-                boundary_arcs.push(Some((edge.curve().clone(), sp, ep, closed, trim)));
+                boundary_arcs.push(Some((
+                    edge.curve().clone(),
+                    sp,
+                    ep,
+                    closed,
+                    trim,
+                    oe.is_forward(),
+                )));
             }
             // A straight edge already equals its chord and contributes no
             // beyond-the-chord crossing; the chord segment in
@@ -3835,7 +3850,7 @@ fn wire_arc_polygon(
     let mut poly = Vec::new();
     for (seg_idx, (sp, ep)) in boundary_segments.iter().enumerate() {
         poly.push(frame.project(*sp));
-        if let Some((curve, asp, aep, closed, trim)) = &boundary_arcs[seg_idx] {
+        if let Some((curve, asp, aep, closed, trim, _)) = &boundary_arcs[seg_idx] {
             // Dense sampling: at 12 samples an r=4 quarter-arc's chord
             // sagitta is ~0.14 — larger than the ~0.1 mm groove-mouth
             // slivers this polygon must classify. 96 samples keep the
@@ -3901,7 +3916,81 @@ struct MaterialLoop {
     straight: Vec<bool>,
     /// Boundary band along straight edges: the linear tolerance.
     line_band: f64,
+    /// The wire's own edges, when every one is a line or a circular arc in
+    /// the face's plane: containment is then decided on the arcs themselves
+    /// ([`MaterialLoop::exact_side`]).
+    exact: Option<Vec<crate::builder::classify_2d::PlanarLoopEdge>>,
 }
+
+/// A wire's edges for the exact containment test
+/// ([`crate::builder::classify_2d::point_in_planar_loop`]). `None` when an
+/// edge is neither a line nor a circular arc in the frame's plane, when an
+/// open arc stores no trim, or when an arc read from its trim does not run
+/// between the wire's own vertices within `band`.
+///
+/// A closed circle is one turn in the direction the wire takes it: the test
+/// sums a winding number, so a round hole written into an outline (taken
+/// against the outline's turn, see `face_splitter::outline_touch`) must
+/// count against it. Read in its circle's own sense whichever way the wire
+/// ran, such a hole wound twice and read as material. The direction is the
+/// oriented trim's where the edge stores a whole turn, and the circle's own
+/// sense as the wire takes the edge (forward, or against it) where it stores
+/// none: left to the chord polygon, a section inside such a hole but past
+/// one of its chords read as material. A stored trim that is not a whole
+/// turn within `band` names no direction: the circle is then read only when
+/// it is the whole wire, where the direction decides nothing; otherwise
+/// `None`.
+fn exact_loop_edges(
+    segments: &[(Point3, Point3)],
+    arcs: &[Option<BoundaryArc>],
+    frame: &crate::builder::plane_frame::PlaneFrame,
+    band: f64,
+) -> Option<Vec<crate::builder::classify_2d::PlanarLoopEdge>> {
+    use crate::builder::classify_2d::PlanarLoopEdge;
+    let angular = remus_math::tolerance::Tolerance::new().angular;
+    segments
+        .iter()
+        .zip(arcs)
+        .map(|(&(start, end), arc)| {
+            let Some((curve, arc_start, arc_end, closed, trim, forward)) = arc else {
+                return Some(PlanarLoopEdge::Segment(
+                    frame.project(start),
+                    frame.project(end),
+                ));
+            };
+            let EdgeCurve::Circle(circle) = curve else {
+                return None;
+            };
+            if *closed {
+                use std::f64::consts::TAU;
+                let whole_turn = trim
+                    .filter(|&(t0, t1)| ((t1 - t0).abs() - TAU).abs() * circle.radius() <= band);
+                let turn = match (whole_turn, trim) {
+                    (Some((t0, t1)), _) => TAU.copysign(t1 - t0),
+                    _ if segments.len() == 1 => TAU,
+                    (None, None) => TAU.copysign(if *forward { 1.0 } else { -1.0 }),
+                    (None, Some(_)) => return None,
+                };
+                let seam = circle.project(*arc_start);
+                let at = |t: f64| circle.evaluate(turn.mul_add(t, seam));
+                return PlanarLoopEdge::project(curve, at, true, frame, angular);
+            }
+            let domain = (*trim)?;
+            let at = |t: f64| {
+                super::pcurve_compute::evaluate_edge_at_t(curve, *arc_start, *arc_end, domain, t)
+            };
+            if (at(0.0) - start).length() > band || (at(1.0) - end).length() > band {
+                return None;
+            }
+            PlanarLoopEdge::project(curve, at, false, frame, angular)
+        })
+        .collect()
+}
+
+/// The band of an arc, in linear tolerances, within which
+/// [`MaterialLoop::exact_side`] leaves a point to the polygon: the weld
+/// radius of the section tolerance model.
+const EXACT_ARC_BAND_FACTOR: f64 = 10.0;
 
 impl MaterialLoop {
     fn new(
@@ -3927,7 +4016,48 @@ impl MaterialLoop {
             poly,
             straight,
             line_band,
+            exact: exact_loop_edges(segments, arcs, frame, EXACT_ARC_BAND_FACTOR * line_band),
         }
+    }
+
+    /// Whether `p` lies inside the loop, decided on its lines and arcs
+    /// themselves. `None` when the loop holds another curve, or `p` lies
+    /// within the linear tolerance of a straight edge or
+    /// [`EXACT_ARC_BAND_FACTOR`] times it of an arc, its circle or a vertex:
+    /// the polygon and its bands then decide as before.
+    ///
+    /// The polygon is inscribed in a convex arc, so a point between a chord
+    /// and its arc reads as outside it: 2.7e-3 of a radius-5 rim at 96
+    /// chords. A section arc entering a disc cap by less than that (two
+    /// parallel cylinders whose walls overlap by 1e-4, away from the rim's
+    /// seam vertex) had every sample there and was dropped as missing the
+    /// cap's material (B288).
+    fn exact_side(&self, p: remus_math::vec::Point2) -> Option<bool> {
+        use crate::builder::classify_2d::{distance_to_polygon_boundary, point_in_planar_loop};
+        let edges = self.exact.as_ref()?;
+        let n = self.poly.len();
+        let clear_of_lines = (0..n).all(|i| {
+            !self.straight[i]
+                || distance_to_polygon_boundary(p, &[self.poly[i], self.poly[(i + 1) % n]])
+                    > self.line_band
+        });
+        if !clear_of_lines {
+            return None;
+        }
+        point_in_planar_loop(p, edges, EXACT_ARC_BAND_FACTOR * self.line_band)
+    }
+
+    /// [`MaterialLoop::strictly_in`], on the arcs themselves where
+    /// [`MaterialLoop::exact_side`] decides.
+    fn strictly_in_true(&self, p: remus_math::vec::Point2) -> bool {
+        self.exact_side(p).unwrap_or_else(|| self.strictly_in(p))
+    }
+
+    /// [`MaterialLoop::strictly_out`], on the arcs themselves where
+    /// [`MaterialLoop::exact_side`] decides.
+    fn strictly_out_true(&self, p: remus_math::vec::Point2) -> bool {
+        self.exact_side(p)
+            .map_or_else(|| self.strictly_out(p), |inside| !inside)
     }
 
     /// Clear of the boundary band. Arcs enter the polygon as chords, so near
@@ -3989,16 +4119,18 @@ impl PlaneMaterial {
             .any(|hole| crate::builder::classify_2d::point_in_polygon_2d(p, &hole.poly))
     }
 
-    /// Strictly inside the face's material, off every boundary.
+    /// Strictly inside the face's material, off every boundary. Decided on
+    /// the wires' arcs themselves where they are lines and circular arcs.
     fn strictly_in_material(&self, p: Point3) -> bool {
         let p = self.frame.project(p);
-        self.outer.strictly_in(p) && self.holes.iter().all(|hole| hole.strictly_out(p))
+        self.outer.strictly_in_true(p) && self.holes.iter().all(|hole| hole.strictly_out_true(p))
     }
 
-    /// Strictly outside the face's material, off every boundary.
+    /// Strictly outside the face's material, off every boundary. Decided on
+    /// the wires' arcs themselves where they are lines and circular arcs.
     fn strictly_out_of_material(&self, p: Point3) -> bool {
         let p = self.frame.project(p);
-        self.outer.strictly_out(p) || self.holes.iter().any(|hole| hole.strictly_in(p))
+        self.outer.strictly_out_true(p) || self.holes.iter().any(|hole| hole.strictly_in_true(p))
     }
 
     /// Whether a segment that does not cross the outer wire lies in the
@@ -4055,7 +4187,7 @@ fn clip_line_to_face_extent(
         // chord crossing the existing cases rely on — it only reaches farther
         // out when the arc genuinely does. Arcs the line misses contribute
         // nothing (the lip-cut sections that graze a corner chord keep working).
-        if let Some((curve, asp, aep, closed, trim)) = &boundary_arcs[seg_idx] {
+        if let Some((curve, asp, aep, closed, trim, _)) = &boundary_arcs[seg_idx] {
             // Intersect the arc with the EXTENDED line, not just the segment: a
             // section whose FF-clipped endpoint lies in the sliver between a
             // convex arc and its chord (the slot walls crossing a socket-edge

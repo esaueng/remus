@@ -20,8 +20,8 @@ use super::plane_section_certificate::certify_hole;
 use super::{
     Aabb3, AlgoError, Edge, EdgeCurve, FaceExtent, FaceId, FaceSurface, GfaArena, LineContact,
     Point3, RawCurve, SectionConic, Tolerance, Topology, Vec3, Vertex,
-    closed_circle_boundary_crossings, emit_split_circle_arcs, plane_hole_crossings,
-    trim_ellipse_to_boundary_crossings,
+    closed_circle_boundary_crossings, closed_circle_enters_plane_face, emit_split_circle_arcs,
+    plane_hole_crossings, trim_ellipse_to_boundary_crossings,
 };
 
 const Z: Vec3 = Vec3::new(0.0, 0.0, 1.0);
@@ -2382,6 +2382,221 @@ fn a_hole_near_tangent_inside_a_disc_cap_is_kept() {
                 kept_at(&kept, &circle, degrees),
                 "forward {forward}: {degrees}° dropped: {kept:?}"
             );
+        }
+    }
+}
+
+// ── Certified crossings and their probes (B288) ─────────────────────────
+
+/// B288: a blank's wall of radius `r` about the z axis meets the bottom cap
+/// of a parallel tool raised `raised` in a circle that enters the cap for a
+/// short lens arc. The crossing is certified whichever face comes first,
+/// and the four points of every level of its ladder stand, by closed form,
+/// `reach` off the wall, `reach` off the cap's plane and at least `reach`
+/// inside the cap's rim. The first `reach` is half the clearance proven for
+/// the lens's middle, which is over half the wall overlap; each level halves
+/// it, and the last steps a linear tolerance and a quarter; every point's
+/// band is a quarter of its step and never under one tolerance.
+///
+/// With the tool raised 3 the four points of every level lie one in each
+/// combination of the two solids' material. Raised to within 0.001 of the
+/// blank's top (review of #2288), the first steps leave the material both
+/// hold, and no point of the first levels lies in both solids: the ladder
+/// reaches it at the first step under 0.001, and with 1.5e-5, 3e-6, 6e-7 or
+/// 3e-7 shared (the re-checks: under the ladder's earlier floors of 4e-6
+/// and 4e-7) at the first step under that.
+///
+/// A tangent tool, one that misses, and one whose lens is shallower than
+/// the strict crossing depth certify nothing.
+#[test]
+fn a_certified_cap_crossing_yields_one_probe_in_each_material_combination() {
+    const HEIGHT: f64 = 10.0;
+    let tol = Tolerance::new();
+    let pair = |r: f64, overlap: f64, degrees: f64, raised: f64| {
+        let d = 2.0 * r - overlap;
+        let (sin, cos) = f64::to_radians(degrees).sin_cos();
+        let tool = (d * cos, d * sin);
+        let mut topo = Topology::new();
+        let rim = circle_at(tool, raised, r);
+        let outer = circle_wire(&mut topo, &rim, true);
+        let cap_surface = plane_at(raised);
+        let cap = topo.add_face(Face::new(outer, vec![], cap_surface.clone()));
+        let (wall, wall_surface) = cylinder_wall(&mut topo, (0.0, 0.0), r, (0.0, HEIGHT));
+        let extent = |face: FaceId, surface: &FaceSurface, band: Option<(f64, f64)>| {
+            FaceExtent::new(&topo, face, surface, band, tol)
+                .unwrap()
+                .expect("an analytic face has an extent")
+        };
+        let cap_extent = extent(cap, &cap_surface, None);
+        let wall_extent = extent(wall, &wall_surface, Some((0.0, HEIGHT)));
+        let raw = section((0.0, 0.0), raised, r);
+        let both = [
+            closed_circle_enters_plane_face(
+                &topo,
+                [
+                    (cap, &cap_surface, &cap_extent),
+                    (wall, &wall_surface, &wall_extent),
+                ],
+                &raw,
+                tol,
+            ),
+            closed_circle_enters_plane_face(
+                &topo,
+                [
+                    (wall, &wall_surface, &wall_extent),
+                    (cap, &cap_surface, &cap_extent),
+                ],
+                &raw,
+                tol,
+            ),
+        ];
+        (tool, both)
+    };
+    // The material combinations the four points of one level lie in, each
+    // checked to stand `reach` off the wall and the cap's plane.
+    let combinations = |probes: [crate::gfa::MaterialProbe; 4],
+                        r: f64,
+                        tool: (f64, f64),
+                        raised: f64,
+                        what: &str| {
+        let mut seen = [false; 4];
+        for probe in probes {
+            let (p, reach) = (probe.point, probe.reach);
+            let from_axis = p.x().hypot(p.y());
+            let from_tool = (p.x() - tool.0).hypot(p.y() - tool.1);
+            let slack = 1e-9 * reach + 1e-13 * r;
+            assert!(
+                ((from_axis - r).abs() - reach).abs() < slack,
+                "{what}: {p:?} is not {reach:e} off the wall"
+            );
+            assert!(
+                ((p.z() - raised).abs() - reach).abs() < slack,
+                "{what}: {p:?} is not {reach:e} off the cap's plane"
+            );
+            assert!(
+                r - from_tool > reach - slack,
+                "{what}: {p:?} is not {reach:e} inside the cap's rim"
+            );
+            let in_blank = from_axis < r && p.z() > 0.0 && p.z() < HEIGHT;
+            let in_tool = from_tool < r && p.z() > raised && p.z() < raised + HEIGHT;
+            seen[2 * usize::from(in_blank) + usize::from(in_tool)] = true;
+        }
+        seen
+    };
+    let least_reach = 1.25 * tol.linear;
+
+    for (r, overlap, degrees) in [
+        (5.0, 1e-4, 0.0),
+        (5.0, 1.01e-5, 90.0),
+        (5.0, 0.2, 37.0),
+        (20.0, 0.34, 181.0),
+        (0.5, 0.01, 1.875),
+    ] {
+        let what = format!("r = {r}, overlap = {overlap:e}, {degrees} degrees");
+        let (tool, both) = pair(r, overlap, degrees, 3.0);
+        for crossings in both {
+            let crossings =
+                crossings.unwrap_or_else(|| panic!("{what}: the crossing is not certified"));
+            assert_eq!(crossings.len(), 1, "{what}");
+            let crossing = crossings[0];
+            assert_eq!(
+                crossing.least_reach.to_bits(),
+                least_reach.to_bits(),
+                "{what}"
+            );
+            let first = crossing.level(0).unwrap()[0].reach;
+            assert!(
+                first > 0.25 * overlap && first <= 0.5 * overlap,
+                "{what}: reach {first:e}"
+            );
+            let mut levels = 0;
+            let mut last = first;
+            while let Some(probes) = crossing.level(levels) {
+                let reach = probes[0].reach;
+                // Halving is exact: bit for bit the first step scaled. The
+                // one step that is not a halved one is the least reach.
+                let halved = first * 0.5_f64.powi(levels.try_into().unwrap());
+                if halved >= least_reach {
+                    assert_eq!(reach.to_bits(), halved.to_bits(), "{what}");
+                } else {
+                    assert!(
+                        (reach - least_reach).abs() <= 4.0 * f64::EPSILON * least_reach,
+                        "{what}: {reach:e}"
+                    );
+                }
+                assert!(
+                    reach < last || levels == 0,
+                    "{what}: {reach:e} after {last:e}"
+                );
+                for probe in probes {
+                    assert_eq!(
+                        probe.band.to_bits(),
+                        (0.25 * reach).max(tol.linear).to_bits(),
+                        "{what}: band at level {levels}"
+                    );
+                }
+                assert_eq!(
+                    combinations(probes, r, tool, 3.0, &what),
+                    [true; 4],
+                    "{what}: material combinations at level {levels}"
+                );
+                last = reach;
+                levels += 1;
+            }
+            // The last step read is the least reach.
+            assert!(
+                (last - least_reach).abs() <= 4.0 * f64::EPSILON * least_reach,
+                "{what}: {last:e}"
+            );
+        }
+    }
+
+    // The tool's cap `shared` below the blank's top: both solids hold only
+    // that much above the cap's plane.
+    for shared in [1e-3, 1.5e-5, 3e-6, 6e-7, 3e-7] {
+        let what = format!("{shared:e} shared above the cap");
+        let raised = HEIGHT - shared;
+        let (tool, both) = pair(5.0, 0.02, 0.0, raised);
+        for crossings in both {
+            let crossings =
+                crossings.unwrap_or_else(|| panic!("{what}: the crossing is not certified"));
+            assert_eq!(crossings.len(), 1, "{what}");
+            let crossing = crossings[0];
+            let mut level = 0;
+            let mut found = None;
+            while let Some(probes) = crossing.level(level) {
+                let reach = probes[0].reach;
+                let seen = combinations(probes, 5.0, tool, raised, &what);
+                // In neither, in the tool alone and in the blank alone at
+                // every level (a step past what they share leaves the blank
+                // through its top, into the tool alone); in both exactly
+                // once the step is under what they share.
+                assert_eq!(
+                    seen,
+                    [true, true, true, reach < shared],
+                    "{what}: level {level}, reach {reach:e}"
+                );
+                if seen == [true; 4] && found.is_none() {
+                    found = Some(level);
+                }
+                level += 1;
+            }
+            assert!(
+                crossing.level(0).unwrap()[0].reach > 5.0 * shared,
+                "{what}: the first step already fits"
+            );
+            assert!(found.is_some(), "{what}: no level lies in both solids");
+        }
+    }
+
+    for (name, overlap) in [
+        ("tangent", 0.0),
+        ("missing", -1e-3),
+        ("shallower than the depth", 0.5e-5),
+    ] {
+        let (_, both) = pair(5.0, overlap, 37.0, 3.0);
+        for crossings in both {
+            assert!(crossings.is_none(), "{name}: {crossings:?}");
         }
     }
 }

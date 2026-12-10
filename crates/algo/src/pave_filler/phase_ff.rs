@@ -3573,16 +3573,21 @@ fn restrict_curves_to_faces(
             // split and the fuse was refused (#1742). The circle is kept only
             // under a `ThinCapLensKeep`; otherwise it is counted and dropped
             // as before, so the caller can retry under the keep (see
-            // `crate::gfa::ThinCapLensKeep`).
+            // `crate::gfa::ThinCapLensKeep`). Either way the crossing is
+            // certified, and the points beside it are recorded for the
+            // caller to hold the result to (B288: with the circles dropped,
+            // a cut by a raised parallel cylinder came back as the blank
+            // whole and passed every structural gate).
             if !nurbs_pair
                 && closed
-                && closed_circle_enters_plane_face(
+                && let Some(crossings) = closed_circle_enters_plane_face(
                     topo,
                     [(fa, surf_a, ext_a), (fb, surf_b, ext_b)],
                     &raw,
                     tol,
                 )
             {
+                crate::gfa::note_certified_crossing(&crossings);
                 if crate::gfa::ThinCapLensKeep::active() {
                     out.push(raw);
                     continue;
@@ -5147,14 +5152,18 @@ fn torus_oval_box_arcs(
 /// band, and stays dropped; so does a lens shallower than that depth.
 /// Pairs without exactly one planar face, and circles not lying in that
 /// face's plane, are left to the sampled test.
+///
+/// `None` when the circle is not proven to enter. Otherwise the points
+/// beside each proven crossing at which the operation's result can be held
+/// to its operands ([`crossing_probes`]).
 fn closed_circle_enters_plane_face(
     topo: &Topology,
     faces: [(FaceId, &FaceSurface, &FaceExtent); 2],
     raw: &RawCurve,
     tol: Tolerance,
-) -> bool {
+) -> Option<Vec<crate::gfa::CrossingProbes>> {
     let EdgeCurve::Circle(circle) = &raw.curve else {
-        return false;
+        return None;
     };
     let [first, second] = faces;
     let plane_of = |surface: &FaceSurface| match surface {
@@ -5168,29 +5177,103 @@ fn closed_circle_enters_plane_face(
     let ((plane_face, (normal, d)), partner) = match (plane_of(first.1), plane_of(second.1)) {
         (Some(plane), None) => ((first.0, plane), second.2),
         (None, Some(plane)) => ((second.0, plane), first.2),
-        (Some(_), Some(_)) | (None, None) => return false,
+        (Some(_), Some(_)) | (None, None) => return None,
     };
     let length = normal.length();
     if !length.is_finite() || length <= 0.0 {
-        return false;
+        return None;
     }
+    let unit_normal = normal * (1.0 / length);
     let offset = (normal.dot(circle.center() - Point3::new(0.0, 0.0, 0.0)) - d) / length;
     if offset.is_nan()
         || offset.abs() > tol.linear
-        || circle.normal().cross(normal * (1.0 / length)).length() > tol.angular
+        || circle.normal().cross(unit_normal).length() > tol.angular
     {
-        return false;
+        return None;
     }
     // The strict depth `rescue_corner_crossing` holds a real crossing to. A
     // lens shallower than that (two r5 walls overlapping by 1e-6) is left to
     // the sampled test: kept, it assembled with a periodic-seam warning, or
     // not at all, where the previous handling cut it exactly or refused.
     let depth = tol.linear * 100.0;
-    plane_section_certificate::points_entered_through_outline(
+    let entered: Vec<_> = plane_section_certificate::points_entered_through_outline(
         topo, plane_face, &raw.curve, depth, tol,
     )
     .into_iter()
-    .any(|p| partner.contains(p))
+    .filter(|entered| partner.contains(entered.point))
+    .collect();
+    if entered.is_empty() {
+        return None;
+    }
+    Some(
+        entered
+            .into_iter()
+            .filter_map(|entered| {
+                crossing_probes(
+                    entered.point,
+                    entered.clearance,
+                    circle.center(),
+                    circle.radius(),
+                    unit_normal,
+                    LEAST_REACH_IN_TOLERANCES * tol.linear,
+                    tol.linear,
+                )
+            })
+            .collect(),
+    )
+}
+
+/// The shortest step a certified crossing's points are read at, in linear
+/// tolerances (see [`crate::gfa::CrossingProbes::least_reach`]). A point is
+/// read with an on-boundary band of at least one tolerance, so the last
+/// step stands a quarter of a tolerance past the band, and a slab over two
+/// and a quarter tolerances thick holds a decided point; one under two
+/// holds no point a tolerance clear of both its faces. The crossing
+/// certificate bounds the lens across the wall (the strict depth), not
+/// along the plane's normal, where the partner may end a few tolerances off
+/// the plane: a floor tied to the depth (two fifths of it, `4e-6`) passed
+/// the blank as the cut by a tool sunk `3e-6` into it, and a floor of four
+/// tolerances by one sunk `3e-7`. (Analytic vertices weld at one tolerance,
+/// not ten: a slab three tolerances thick is not a contact.)
+const LEAST_REACH_IN_TOLERANCES: f64 = 1.25;
+
+/// The points beside a certified crossing at which a result is held to its
+/// operands (see [`crate::gfa::CrossingProbes`]).
+///
+/// `point` lies on a section circle (`centre`, `radius`) in a planar face
+/// with unit normal `normal`, proven `clearance` clear of that face's loops.
+/// The circle is where the partner's surface meets the plane, so the two
+/// surfaces cross along it: stepping along the circle's radius leaves the
+/// partner's surface on one side or the other, and stepping along the
+/// plane's normal leaves the planar face (the step along the radius, shorter
+/// than `clearance`, stays over the face). The first steps are half the
+/// smaller of `clearance` and `radius` long. Nothing here bounds either
+/// operand's other faces (a tool whose own cap lies a thousandth off the
+/// plane), which is why the reader halves the steps toward the crossing,
+/// down to `least_reach`, with an on-boundary band of at least `band`.
+/// `None` when the radius direction cannot be read.
+fn crossing_probes(
+    point: Point3,
+    clearance: f64,
+    centre: Point3,
+    radius: f64,
+    normal: Vec3,
+    least_reach: f64,
+    band: f64,
+) -> Option<crate::gfa::CrossingProbes> {
+    let radial = point - centre;
+    let length = radial.length();
+    let reach = 0.5 * clearance.min(radius);
+    if !length.is_finite() || length <= 0.0 || !reach.is_finite() || reach <= 0.0 {
+        return None;
+    }
+    Some(crate::gfa::CrossingProbes {
+        crossing: point,
+        across: radial * (reach / length),
+        off: normal * reach,
+        least_reach,
+        band,
+    })
 }
 
 /// Rescue a real-but-tiny corner crossing from the graze-drop.

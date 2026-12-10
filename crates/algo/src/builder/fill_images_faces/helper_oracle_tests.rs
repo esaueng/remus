@@ -341,6 +341,7 @@ fn wall_rims(origin: Point3, r: f64, z0: f64, z1: f64) -> Vec<Option<BoundaryArc
                 seam,
                 true,
                 Some((0.3, 0.3 + TAU)),
+                true,
             ))
         })
         .collect()
@@ -1311,5 +1312,385 @@ fn signed_zero_knots_do_not_hide_a_gap() {
             2,
             "deleted a section inside the outer curve's gap (1, 3)"
         );
+    }
+}
+
+// ── Plane material on the arcs themselves (B288) ────────────────────────
+
+/// The point at `radius` and geometric angle `angle` about `(cx, cy)` in the
+/// plane `z`.
+fn polar(center: (f64, f64), z: f64, radius: f64, angle: f64) -> Point3 {
+    let (sin, cos) = angle.sin_cos();
+    Point3::new(center.0 + radius * cos, center.1 + radius * sin, z)
+}
+
+/// B288: the lens arc a parallel cylinder's wall cuts in a disc cap of
+/// radius 5 lies inside the cap's rim by at most the walls' overlap. The
+/// rim's 96-chord polygon is inscribed, 2.7e-3 inside the rim between its
+/// vertices, so away from a vertex a lens thinner than that had every sample
+/// between a chord and the rim and read as missing the cap's material. Read
+/// on the rim itself, every sample is in the material (each is, by closed
+/// form, inside the rim by more than the arc band) at any direction.
+#[test]
+fn a_lens_arc_thinner_than_the_rim_polygons_sagitta_is_in_the_caps_material() {
+    const R: f64 = 5.0;
+    const TOL: f64 = 1e-7;
+    for (overlap, degrees) in [
+        (1.01e-5, 37.0),
+        (2e-5, 0.0),
+        (1e-4, 1.875),
+        (1.5e-3, 181.0),
+        (0.2, 37.0),
+    ] {
+        let what = format!("overlap {overlap:e} at {degrees} degrees");
+        let mut topo = Topology::new();
+        let cap = disc(&mut topo, Point3::new(0.0, 0.0, 3.0), R, None);
+        let material = PlaneMaterial::new(&topo, topo.face(cap).unwrap(), TOL).unwrap();
+        // The section circle of radius R about a point `2R - overlap` away;
+        // its lens arc faces back to the cap's centre and spans the angle
+        // `2 acos(d / 2R)` about that direction.
+        let d = 2.0 * R - overlap;
+        let direction = f64::to_radians(degrees);
+        let (sin, cos) = direction.sin_cos();
+        let section = (d * cos, d * sin);
+        let half = (d / (2.0 * R)).acos();
+        let samples: Vec<Point3> = (1..9)
+            .map(|k| {
+                let f = 2.0 * f64::from(k) / 9.0 - 1.0;
+                polar(section, 3.0, R, direction + PI + half * f)
+            })
+            .collect();
+        for &p in &samples {
+            let inside_by = R - p.x().hypot(p.y());
+            assert!(
+                inside_by > 10.0 * TOL,
+                "{what}: fixture sample {inside_by:e} inside the rim"
+            );
+            assert!(material.strictly_in_material(p), "{what}: {p:?}");
+            assert!(!material.strictly_out_of_material(p), "{what}: {p:?}");
+        }
+        assert!(
+            !curved_section_misses_material(&material, &samples),
+            "{what}"
+        );
+
+        // The same arc of a circle 1e-3 short of touching lies outside the
+        // rim by more than 1e-3 and still misses the material.
+        let apart = 2.0 * R + 1e-3;
+        let outside = (apart * cos, apart * sin);
+        let missing: Vec<Point3> = (1..9)
+            .map(|k| {
+                let f = 2.0 * f64::from(k) / 9.0 - 1.0;
+                polar(outside, 3.0, R, direction + PI + 0.01 * f)
+            })
+            .collect();
+        assert!(
+            curved_section_misses_material(&material, &missing),
+            "{what}: a circle clear of the rim"
+        );
+    }
+}
+
+/// A point between a chord of a wire's polygon and its arc is read on the
+/// arc: inside a convex outline (a D of a semicircle and its diameter,
+/// traversed either way), and inside a round hole, where the polygon alone
+/// said the opposite. Points the same distance beyond the arcs, and beyond
+/// the diameter, read as before.
+#[test]
+fn a_point_between_a_chord_and_its_arc_is_read_on_the_arc() {
+    const R: f64 = 5.0;
+    const TOL: f64 = 1e-7;
+    // Midway between two polygon vertices of the semicircle's 96 chords, the
+    // chord lies 6.7e-4 inside the arc.
+    let between = PI * 40.5 / 96.0;
+    for forward in [true, false] {
+        let mut topo = Topology::new();
+        let circle = Circle3D::new(Point3::new(0.0, 0.0, 0.0), Z, R).unwrap();
+        let a = topo.add_vertex(Vertex::new(circle.evaluate(0.0), 1e-7));
+        let b = topo.add_vertex(Vertex::new(circle.evaluate(PI), 1e-7));
+        let mut arc = Edge::with_tolerance(a, b, EdgeCurve::Circle(circle.clone()), Some(1e-7));
+        arc.set_trim(Some((0.0, PI)));
+        let arc = topo.add_edge(arc);
+        let diameter = topo.add_edge(Edge::new(b, a, EdgeCurve::Line));
+        let edges = if forward {
+            vec![
+                OrientedEdge::new(arc, true),
+                OrientedEdge::new(diameter, true),
+            ]
+        } else {
+            vec![
+                OrientedEdge::new(diameter, false),
+                OrientedEdge::new(arc, false),
+            ]
+        };
+        let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+        let face = topo.add_face(Face::new(wire, vec![], z_plane(0.0)));
+        let material = PlaneMaterial::new(&topo, topo.face(face).unwrap(), TOL).unwrap();
+        assert!(material.outer.exact.is_some(), "forward = {forward}");
+        // The circle's own parameter is not assumed to be the geometric
+        // angle: the sample is placed from the arc's evaluated points.
+        let on_arc = circle.evaluate(between);
+        let radial = (on_arc - Point3::new(0.0, 0.0, 0.0)) * (1.0 / R);
+        let inside = on_arc - radial * 1e-4;
+        let outside = on_arc + radial * 1e-4;
+        assert!(material.strictly_in_material(inside), "forward = {forward}");
+        assert!(
+            !material.strictly_out_of_material(inside),
+            "forward = {forward}"
+        );
+        assert!(
+            material.strictly_out_of_material(outside),
+            "forward = {forward}"
+        );
+        assert!(
+            !material.strictly_in_material(outside),
+            "forward = {forward}"
+        );
+        // Beyond the diameter, on the side away from the arc.
+        let mid = circle.evaluate(0.5 * PI);
+        let beyond = Point3::new(-1e-4 * mid.x() / R, -1e-4 * mid.y() / R, 0.0);
+        assert!(
+            material.strictly_out_of_material(beyond),
+            "forward = {forward}"
+        );
+        // Within the linear tolerance of the diameter nothing is decided.
+        let on_line = Point3::new(0.5e-7 * mid.x() / R, 0.5e-7 * mid.y() / R, 0.0);
+        assert!(
+            !material.strictly_in_material(on_line),
+            "forward = {forward}"
+        );
+        assert!(
+            !material.strictly_out_of_material(on_line),
+            "forward = {forward}"
+        );
+    }
+
+    // A round hole of radius 1: a point 1e-5 inside its circle, between a
+    // chord and the arc, is in the hole and so out of the material.
+    let mut topo = Topology::new();
+    let holed = disc(&mut topo, Point3::new(0.0, 0.0, 0.0), R, Some(1.0));
+    let material = PlaneMaterial::new(&topo, topo.face(holed).unwrap(), TOL).unwrap();
+    let hole = Circle3D::new(Point3::new(0.0, 0.0, 0.0), Z, 1.0).unwrap();
+    let on_hole = hole.evaluate(TAU * 40.5 / 96.0);
+    let radial = on_hole - Point3::new(0.0, 0.0, 0.0);
+    let in_hole = on_hole - radial * 1e-5;
+    let in_material = on_hole + radial * 1e-5;
+    assert!(material.strictly_out_of_material(in_hole));
+    assert!(!material.strictly_in_material(in_hole));
+    assert!(material.strictly_in_material(in_material));
+    assert!(!material.strictly_out_of_material(in_material));
+}
+
+/// The exact reading is offered only for wires of lines and circular arcs
+/// whose arcs run between their own vertices: an ellipse edge, an open arc
+/// storing no trim, and an arc whose trim ends off its vertices leave the
+/// wire to its polygon.
+#[test]
+fn only_wires_of_lines_and_trimmed_circular_arcs_are_read_exactly() {
+    const R: f64 = 5.0;
+    let circle = Circle3D::new(Point3::new(0.0, 0.0, 0.0), Z, R).unwrap();
+    let exact_of = |trim: Option<(f64, f64)>, end_at: f64| {
+        let mut topo = Topology::new();
+        let a = topo.add_vertex(Vertex::new(circle.evaluate(0.0), 1e-7));
+        let b = topo.add_vertex(Vertex::new(circle.evaluate(end_at), 1e-7));
+        let mut arc = Edge::with_tolerance(a, b, EdgeCurve::Circle(circle.clone()), Some(1e-7));
+        arc.set_trim(trim);
+        let arc = topo.add_edge(arc);
+        let chord = topo.add_edge(Edge::new(b, a, EdgeCurve::Line));
+        let wire = topo.add_wire(
+            Wire::new(
+                vec![OrientedEdge::new(arc, true), OrientedEdge::new(chord, true)],
+                true,
+            )
+            .unwrap(),
+        );
+        let face = topo.add_face(Face::new(wire, vec![], z_plane(0.0)));
+        PlaneMaterial::new(&topo, topo.face(face).unwrap(), 1e-7)
+            .unwrap()
+            .outer
+            .exact
+            .is_some()
+    };
+    assert!(exact_of(Some((0.0, PI)), PI), "a trimmed semicircle");
+    assert!(!exact_of(None, PI), "an arc storing no trim");
+    assert!(
+        !exact_of(Some((0.0, PI)), PI - 1e-5),
+        "a trim ending 5e-5 off its vertex"
+    );
+    assert!(
+        exact_of(Some((0.0, PI)), PI - 1e-8),
+        "a trim ending within the arc band of its vertex"
+    );
+
+    let mut topo = Topology::new();
+    let ellipse = Ellipse3D::new(Point3::new(0.0, 0.0, 0.0), Z, 4.0, 2.0).unwrap();
+    let seam = ellipse.evaluate(0.0);
+    let wire = closed_wire(&mut topo, EdgeCurve::Ellipse(ellipse), seam, (0.0, TAU));
+    let face = topo.add_face(Face::new(wire, vec![], z_plane(0.0)));
+    let material = PlaneMaterial::new(&topo, topo.face(face).unwrap(), 1e-7).unwrap();
+    assert!(material.outer.exact.is_none(), "an elliptical rim");
+}
+
+/// Review of #2288: a round hole written into the outline (a drilled hole's
+/// rim touching a side at one vertex, see `outline_touch`) is one closed
+/// circle the outer wire runs against the outline's own turn. Read as a turn
+/// in its circle's sense whichever way the wire took it, the hole's inside
+/// wound twice and read as material, so a section lying wholly in the hole
+/// was kept. The square `[0, 10]²` with a radius-1 hole about `(1, 5)`
+/// joined at `(0, 5)`: the hole is void and the rest is material, for the
+/// hole's edge stored either way round and the outline traversed either way,
+/// with its trim ascending, descending or absent. Without a trim the circle
+/// runs in its own sense as the wire takes the edge (the re-check of #2288:
+/// left to its polygon, a section inside the hole but past one of the
+/// polygon's chords was kept as material). A stored trim that is not a whole
+/// turn names no direction, and leaves the wire to its polygon.
+#[test]
+fn a_round_hole_spliced_into_the_outline_is_void() {
+    const TOL: f64 = 1e-7;
+    // (the circle's normal is +z, the wire takes the edge forward, the
+    // stored trim's sweep from the touching vertex, negative for a
+    // descending one); each takes the hole clockwise seen from +z.
+    let layouts: [(bool, bool, Option<f64>); 7] = [
+        (true, false, Some(TAU)),
+        (false, true, Some(TAU)),
+        (true, true, Some(-TAU)),
+        (false, false, Some(-TAU)),
+        // No stored trim.
+        (true, false, None),
+        (false, true, None),
+        // A stored trim that is not a whole turn.
+        (false, true, Some(PI)),
+    ];
+    for (layout, &(plus_z, forward, sweep)) in layouts.iter().enumerate() {
+        for outline_reversed in [false, true] {
+            let what = format!("layout {layout}, outline reversed = {outline_reversed}");
+            let mut topo = Topology::new();
+            let normal = if plus_z { Z } else { Z * -1.0 };
+            let hole = Circle3D::new(Point3::new(1.0, 5.0, 0.0), normal, 1.0).unwrap();
+            let touch = Point3::new(0.0, 5.0, 0.0);
+            // The circle's own parameter at the touching vertex.
+            let seam = hole.project(touch);
+            assert!(
+                (hole.evaluate(seam) - touch).length() < 1e-12,
+                "{what}: fixture seam"
+            );
+            let trim = sweep.map(|sweep| {
+                if sweep > 0.0 {
+                    (seam, seam + sweep)
+                } else {
+                    (seam - sweep, seam)
+                }
+            });
+            let whole_turn = sweep.is_none_or(|sweep| sweep.abs().to_bits() == TAU.to_bits());
+            let corners = [
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(10.0, 10.0, 0.0),
+                Point3::new(0.0, 10.0, 0.0),
+            ];
+            let v: Vec<_> = corners
+                .iter()
+                .map(|&p| topo.add_vertex(Vertex::new(p, TOL)))
+                .collect();
+            let t = topo.add_vertex(Vertex::new(touch, TOL));
+            let mut line = |a, b| topo.add_edge(Edge::new(a, b, EdgeCurve::Line));
+            let sides = [
+                line(v[0], v[1]),
+                line(v[1], v[2]),
+                line(v[2], v[3]),
+                line(v[3], t),
+                line(t, v[0]),
+            ];
+            let mut rim = Edge::with_tolerance(t, t, EdgeCurve::Circle(hole), Some(TOL));
+            rim.set_trim(trim);
+            let rim = topo.add_edge(rim);
+            // Counter-clockwise outline, the hole taken clockwise between
+            // the two halves of the left side.
+            let mut edges = vec![
+                OrientedEdge::new(sides[0], true),
+                OrientedEdge::new(sides[1], true),
+                OrientedEdge::new(sides[2], true),
+                OrientedEdge::new(sides[3], true),
+                OrientedEdge::new(rim, forward),
+                OrientedEdge::new(sides[4], true),
+            ];
+            if outline_reversed {
+                edges = edges
+                    .iter()
+                    .rev()
+                    .map(|oe| OrientedEdge::new(oe.edge(), !oe.is_forward()))
+                    .collect();
+            }
+            let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+            let face = topo.add_face(Face::new(wire, vec![], z_plane(0.0)));
+            let material = PlaneMaterial::new(&topo, topo.face(face).unwrap(), TOL).unwrap();
+            assert_eq!(
+                material.outer.exact.is_some(),
+                whole_turn,
+                "{what}: read on its curves"
+            );
+            for (x, y) in [(1.0, 5.0), (1.5, 5.3), (0.3, 5.0), (1.0, 5.9)] {
+                let p = Point3::new(x, y, 0.0);
+                assert!(
+                    material.strictly_out_of_material(p),
+                    "{what}: {p:?} is in the hole"
+                );
+                assert!(
+                    !material.strictly_in_material(p),
+                    "{what}: {p:?} is in the hole"
+                );
+            }
+            for (x, y) in [(5.0, 5.0), (2.5, 5.0), (1.0, 6.5), (0.2, 2.0), (9.0, 9.0)] {
+                let p = Point3::new(x, y, 0.0);
+                assert!(
+                    material.strictly_in_material(p),
+                    "{what}: {p:?} is material"
+                );
+                assert!(
+                    !material.strictly_out_of_material(p),
+                    "{what}: {p:?} is material"
+                );
+            }
+            // A circular section wholly inside the hole misses the material.
+            let section: Vec<Point3> = (0..8)
+                .map(|k| polar((1.0, 5.0), 0.0, 0.5, TAU * f64::from(k) / 8.0))
+                .collect();
+            assert!(
+                curved_section_misses_material(&material, &section),
+                "{what}: a section in the hole"
+            );
+            // Review of #2288: so does one between the rim and a chord of its
+            // 96-gon. The polygon starts at the touching vertex (angle π
+            // about the hole's centre), so a chord's middle stands 1.875°
+            // from +x, 5.35e-4 inside the rim; the section, of radius 5e-5,
+            // is centred 2e-4 inside it. Left to the polygon it lay in the
+            // material.
+            let middle = (TAU / 192.0).sin_cos();
+            let centre = (
+                (1.0 - 2e-4_f64).mul_add(middle.1, 1.0),
+                (1.0 - 2e-4_f64).mul_add(middle.0, 5.0),
+            );
+            let chord = {
+                let (a, b) = (
+                    Point3::new(2.0, 5.0, 0.0),
+                    Point3::new(1.0 + (TAU / 96.0).cos(), 5.0 + (TAU / 96.0).sin(), 0.0),
+                );
+                Point3::new(0.5 * (a.x() + b.x()), 0.5 * (a.y() + b.y()), 0.0)
+            };
+            let past_the_chord = ((centre.0 - 1.0).hypot(centre.1 - 5.0)
+                - (chord.x() - 1.0).hypot(chord.y() - 5.0))
+            .min(1.0 - (centre.0 - 1.0).hypot(centre.1 - 5.0));
+            assert!(
+                past_the_chord > 1.5e-4,
+                "{what}: fixture, the section stands between the chord and the rim"
+            );
+            let near_the_rim: Vec<Point3> = (0..8)
+                .map(|k| polar(centre, 0.0, 5e-5, TAU * f64::from(k) / 8.0))
+                .collect();
+            assert!(
+                !whole_turn || curved_section_misses_material(&material, &near_the_rim),
+                "{what}: a section between the rim and a chord"
+            );
+        }
     }
 }

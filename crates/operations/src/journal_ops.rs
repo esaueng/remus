@@ -109,25 +109,31 @@ pub fn boolean_journaled(
     solid_a: SolidId,
     solid_b: SolidId,
 ) -> Result<JournaledBoolean, OperationsError> {
-    remus_topology::transaction::run_transacted(topo, |topo| {
-        crate::boolean::refuse_uncertified_carrier_relation(topo, solid_a, solid_b)?;
-        // Pre-operation scope: both operands' entities, so an operand entity
-        // the boolean consumed without a record (the GFA does not record face
-        // deletions) severs instead of resolving to a retired handle.
-        let pending = begin_scoped(topo, boolean_kind(op), &[solid_a, solid_b])?;
-        let drops = gfa::SectionDropScope::enter();
-        let (solid, evolution) = gfa::boolean_with_entity_evolution(topo, op, solid_a, solid_b)?;
-        let gate_op = match op {
-            BooleanOp::Fuse => crate::boolean::BooleanOp::Fuse,
-            BooleanOp::Cut => crate::boolean::BooleanOp::Cut,
-            BooleanOp::Intersect => crate::boolean::BooleanOp::Intersect,
-        };
-        crate::boolean::require_exact_boolean_result(
-            topo, gate_op, solid_a, solid_b, solid, &drops,
-        )?;
-        let draft = draft_from_entity_evolution(&evolution);
-        let op = topo.journal_record_evolution(pending, draft)?;
-        Ok(JournaledBoolean { solid, op })
+    // A refusal rolls back geometry and unpublished history together, so the
+    // thin cap-lens retry starts from the state the first run found.
+    crate::boolean::with_thin_cap_lens_retry(topo, |topo| {
+        remus_topology::transaction::run_transacted(topo, |topo| {
+            crate::boolean::refuse_uncertified_carrier_relation(topo, solid_a, solid_b)?;
+            // Pre-operation scope: both operands' entities, so an operand
+            // entity the boolean consumed without a record (the GFA does not
+            // record face deletions) severs instead of resolving to a retired
+            // handle.
+            let pending = begin_scoped(topo, boolean_kind(op), &[solid_a, solid_b])?;
+            let drops = gfa::SectionDropScope::enter();
+            let (solid, evolution) =
+                gfa::boolean_with_entity_evolution(topo, op, solid_a, solid_b)?;
+            let gate_op = match op {
+                BooleanOp::Fuse => crate::boolean::BooleanOp::Fuse,
+                BooleanOp::Cut => crate::boolean::BooleanOp::Cut,
+                BooleanOp::Intersect => crate::boolean::BooleanOp::Intersect,
+            };
+            crate::boolean::require_exact_boolean_result(
+                topo, gate_op, solid_a, solid_b, solid, &drops,
+            )?;
+            let draft = draft_from_entity_evolution(&evolution);
+            let op = topo.journal_record_evolution(pending, draft)?;
+            Ok(JournaledBoolean { solid, op })
+        })
     })
 }
 

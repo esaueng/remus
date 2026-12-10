@@ -130,6 +130,12 @@ pub(super) fn try_store_local_boolean(
         log::debug!("store-local {op:?} declined: the patch dropped an open section chain");
         return Ok(None);
     }
+    // So does one built beside a crossing phase FF certified and may have
+    // left out (B288): the full route holds its result to those points.
+    if drops.certified_crossings() > 0 {
+        log::debug!("store-local {op:?} declined: phase FF certified a short crossing");
+        return Ok(None);
+    }
     if patch.faces.is_empty() {
         return Ok(None);
     }
