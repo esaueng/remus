@@ -490,20 +490,26 @@ pub(super) struct NurbsEnd {
     pub(super) recuts: [TraceRecut; 2],
 }
 
-/// Interior samples of an edge's own curve over its stored domain.
-fn edge_probes(topo: &Topology, edge: EdgeId) -> Result<Vec<Point3>, OperationsError> {
+/// Interior samples of an edge's own curve over its authoritative domain, or
+/// `None` when the edge carries no parameter authority (a curved edge
+/// without a stored trim).
+fn edge_probes(topo: &Topology, edge: EdgeId) -> Result<Option<Vec<Point3>>, OperationsError> {
     let data = topo.edge(edge)?;
     let start = topo.vertex(data.start())?.point();
     let end = topo.vertex(data.end())?.point();
-    let (t0, t1) = data.domain_with_endpoints(start, end);
-    Ok((1..=TRACE_PROBES)
-        .map(|i| {
-            #[allow(clippy::cast_precision_loss)]
-            let s = i as f64 / (TRACE_PROBES + 1) as f64;
-            data.curve()
-                .evaluate_with_endpoints(t0 + (t1 - t0) * s, start, end)
-        })
-        .collect())
+    let Ok((t0, t1)) = data.strict_domain() else {
+        return Ok(None);
+    };
+    Ok(Some(
+        (1..=TRACE_PROBES)
+            .map(|i| {
+                #[allow(clippy::cast_precision_loss)]
+                let s = i as f64 / (TRACE_PROBES + 1) as f64;
+                data.curve()
+                    .evaluate_with_endpoints(t0 + (t1 - t0) * s, start, end)
+            })
+            .collect(),
+    ))
 }
 
 /// Read the band's end on the NURBS face `end` and resolve its termination.
@@ -606,7 +612,12 @@ pub(super) fn resolve_nurbs_end(
             plane: planes[k],
             near: topo.vertex(*near)?.point(),
             far: topo.vertex(far)?.point(),
-            probes: edge_probes(topo, *trace_edge)?,
+            probes: edge_probes(topo, *trace_edge)?.ok_or_else(|| {
+                refusal(format!(
+                    "its trace edge on support {k} has no stored parameter range to check \
+                     against the carrier"
+                ))
+            })?,
         });
         recuts.push((*trace_edge, far));
     }
