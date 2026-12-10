@@ -30,8 +30,11 @@
  * - `section` coincident => one-face outline success
  * - `section` edge-touch => `InvalidInput` ("no closed cross-section")
  * - `split` miss => `InvalidInput` ("entirely on one side")
- * - `split` cavity / edge-contained => `Unsupported` naming the
- *   configuration; every refusal rolls back and preserves handles
+ * - `split` edge-contained => `Unsupported` naming the configuration; every
+ *   refusal rolls back and preserves handles
+ * - `split` of a body with a sealed cavity keeps the cavity whole in the
+ *   half the plane leaves it in (48 + 8), or opens it into a pocket of each
+ *   half when the plane passes through it (28 + 28) (#2031)
  * - `split` through a hole's mouth turns the hole into a notch in each half,
  *   built by the exact half-space boolean route (#1745): 96 + 96
  *
@@ -425,38 +428,61 @@ export function runB6SectionSplitPackaged({ RemusKernel }) {
     console.log('ok - B6 packaged split: holed-plate clear split 172+20, hole-sensitive volumes');
   }
 
-  // 9a. Typed split refusal: cavity shells are outside the qualified subset (Unsupported).
+  // 9a. Split of the hollow box (#2031). Below the cavity (z from 1 to 3) it
+  // stays whole in the upper half: 16 x 3.5 less its 8, over a 16 x 0.5 slab.
+  // Through it, it opens into a 2 x 2 x 1 pocket of each half. If the cavity
+  // were dropped, the upper half would read 56 instead of 48.
   {
-    const direct = new RemusKernel();
-    const { hollow } = makeHollowDirect(direct);
-    const beforeCounts = Array.from(direct.getEntityCounts(hollow));
-    assert.throws(
-      () => direct.split(hollow, 0, 0, 0.5, 0, 0, 1),
-      /cavity/,
-      'direct cavity split must name the cavity',
-    );
-    assertClose(direct.volume(hollow, DEFLECTION), 56, 'direct hollow preserved');
-    assert.equal(direct.validateSolid(hollow), 0, 'direct hollow still validates');
-    assert.deepEqual(Array.from(direct.getEntityCounts(hollow)), beforeCounts, 'direct census');
-    assert.ok(Array.from(direct.getSolidFaces(hollow)).length > 0, 'direct handles resolve');
+    for (const [pz, positive, negative, cavityInUpper] of [
+      [0.5, 48, 8, 'outside'],
+      [2, 28, 28, 'outside'],
+    ]) {
+      const what = `hollow split at z=${pz}`;
+      const direct = new RemusKernel();
+      const { hollow } = makeHollowDirect(direct);
+      const beforeCounts = Array.from(direct.getEntityCounts(hollow));
+      const halves = Array.from(direct.split(hollow, 0, 0, pz, 0, 0, 1));
+      assert.equal(halves.length, 2, `${what} must return two halves`);
+      const [pos, neg] = halves;
+      assertClose(direct.volume(pos, DEFLECTION), positive, `${what} positive`);
+      assertClose(direct.volume(neg, DEFLECTION), negative, `${what} negative`);
+      assert.equal(direct.validateSolid(pos), 0, `${what} positive validates`);
+      assert.equal(direct.validateSolid(neg), 0, `${what} negative validates`);
+      // The cavity's upper part is void in the upper half; the wall beside it
+      // is material on its own side of the plane only.
+      assert.equal(direct.classifyPoint(pos, 2, 2, 2.5, TOL), cavityInUpper, `${what} cavity is void`);
+      assert.equal(direct.classifyPoint(pos, 0.5, 0.5, 3, TOL), 'inside', `${what} wall above in positive`);
+      assert.equal(direct.classifyPoint(neg, 0.5, 0.5, 3, TOL), 'outside', `${what} wall above not in negative`);
+      assert.equal(direct.classifyPoint(neg, 0.5, 0.5, 0.25, TOL), 'inside', `${what} wall below in negative`);
+      assert.equal(direct.classifyPoint(pos, 0.5, 0.5, 0.25, TOL), 'outside', `${what} wall below not in positive`);
+      assertClose(direct.volume(hollow, DEFLECTION), 56, `${what} input preserved`);
+      assert.equal(direct.validateSolid(hollow), 0, `${what} input still validates`);
+      assert.deepEqual(Array.from(direct.getEntityCounts(hollow)), beforeCounts, `${what} input census`);
 
-    const batch = new RemusKernel();
-    const program = JSON.stringify([
-      { op: 'makeBox', args: { width: 4, height: 4, depth: 4 } },
-      { op: 'makeBox', args: { width: 2, height: 2, depth: 2 } },
-      { op: 'transform', args: { solid: 1, matrix: translationMatrix(1, 1, 1) } },
-      { op: 'cut', args: { solidA: 0, solidB: 1 } },
-      { op: 'split', args: { solid: 2, px: 0, py: 0, pz: 0.5, nx: 0, ny: 0, nz: 1 } },
-      { op: 'volume', args: { solid: 2, deflection: DEFLECTION } },
-      { op: 'validateSolid', args: { solid: 2 } },
-    ]);
-    const response = parseV2(batch.executeBatchV2(program));
-    const err = batchErr(response, 4, 'batch cavity split');
-    assert.match(err.message, /split/, 'cavity refusal names the operation');
-    assert.match(err.message, /cavity/, 'cavity refusal names the configuration');
-    assertClose(batchOk(response, 5, 'hollow volume after refusal'), 56, 'batch session preserved');
-    assert.equal(batchOk(response, 6, 'hollow validates after refusal'), 0, 'batch input validates');
-    console.log('ok - B6 packaged split: cavity Unsupported, session + handles preserved');
+      const batch = new RemusKernel();
+      const program = JSON.stringify([
+        { op: 'makeBox', args: { width: 4, height: 4, depth: 4 } },
+        { op: 'makeBox', args: { width: 2, height: 2, depth: 2 } },
+        { op: 'transform', args: { solid: 1, matrix: translationMatrix(1, 1, 1) } },
+        { op: 'cut', args: { solidA: 0, solidB: 1 } },
+        { op: 'split', args: { solid: 2, px: 0, py: 0, pz, nx: 0, ny: 0, nz: 1 } },
+        { op: 'volume', args: { solid: 2, deflection: DEFLECTION } },
+        { op: 'validateSolid', args: { solid: 2 } },
+      ]);
+      const response = parseV2(batch.executeBatchV2(program));
+      const splitOut = batchOk(response, 4, `batch ${what}`);
+      assert.ok(
+        typeof splitOut.positive === 'number' && typeof splitOut.negative === 'number',
+        `batch ${what} returns handles, got ${JSON.stringify(splitOut)}`,
+      );
+      assertClose(batch.volume(splitOut.positive, DEFLECTION), positive, `batch ${what} positive`);
+      assertClose(batch.volume(splitOut.negative, DEFLECTION), negative, `batch ${what} negative`);
+      assert.equal(batch.validateSolid(splitOut.positive), 0, `batch ${what} positive validates`);
+      assert.equal(batch.validateSolid(splitOut.negative), 0, `batch ${what} negative validates`);
+      assertClose(batchOk(response, 5, 'hollow volume after split'), 56, `batch ${what} input preserved`);
+      assert.equal(batchOk(response, 6, 'hollow validates after split'), 0, `batch ${what} input validates`);
+    }
+    console.log('ok - B6 packaged split: hollow box 48+8 below the cavity, 28+28 through it');
   }
 
   // 9b. Split through the hole mouth: the hole becomes a notch in each half

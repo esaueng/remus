@@ -1074,6 +1074,62 @@ fn expand_cone_patch(
     }
 }
 
+/// The range of signed distances `normal · p − d` that a cavity shell is
+/// proven to lie within.
+///
+/// A shell of planar faces with straight edges is the hull of its vertices,
+/// so the range over them is exact. Any other shell is read from the
+/// conservative box of its faces (whole carriers and authoritative boundary
+/// spans, see [`conservative_face_set_bounding_box`]), which is
+/// wider than the shell wherever the box's axes are not the plane's. Where
+/// that box is unbounded the range is not a number, and no comparison against
+/// it proves anything.
+pub fn cavity_plane_range(
+    topo: &Topology,
+    cavity: ShellId,
+    normal: Vec3,
+    d: f64,
+) -> Result<(f64, f64), crate::OperationsError> {
+    use remus_topology::edge::EdgeCurve;
+
+    let faces = topo.shell(cavity)?.faces();
+    let mut range = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut polyhedral = !faces.is_empty();
+    'faces: for &face_id in faces {
+        let face = topo.face(face_id)?;
+        if !matches!(face.surface(), FaceSurface::Plane { .. }) {
+            polyhedral = false;
+            break;
+        }
+        for wire_id in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
+        {
+            for oriented in topo.wire(wire_id)?.edges() {
+                let edge = topo.edge(oriented.edge())?;
+                if !matches!(edge.curve(), EdgeCurve::Line) {
+                    polyhedral = false;
+                    break 'faces;
+                }
+                for vertex in [edge.start(), edge.end()] {
+                    let at = crate::dot_normal_point(normal, topo.vertex(vertex)?.point()) - d;
+                    range = (range.0.min(at), range.1.max(at));
+                }
+            }
+        }
+    }
+    if polyhedral && range.0 <= range.1 {
+        return Ok(range);
+    }
+
+    let bounds = conservative_face_set_bounding_box(topo, faces)?;
+    let center = bounds.min + (bounds.max - bounds.min) * 0.5;
+    let half = (bounds.max - bounds.min) * 0.5;
+    // The box's support along the normal about its centre.
+    let reach =
+        normal.x().abs() * half.x() + normal.y().abs() * half.y() + normal.z().abs() * half.z();
+    let at = crate::dot_normal_point(normal, center) - d;
+    Ok((at - reach, at + reach))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

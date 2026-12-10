@@ -463,6 +463,11 @@ does not itself promote or demote anything.
 
 - Ledger row: "Cross-section, split by plane" (Stable, blocked). Cavity and
   degeneracy matrices incomplete.
+- Bounded cell: a sealed cavity the plane is proven to miss is copied whole
+  into the half on its side; one the plane meets is opened onto the section
+  by the half-space booleans (#2031; `qualify_section_split.rs`,
+  `regress_sealed_cavity_shells.rs`). That second route still refuses a
+  pocketed half far from the origin (#2286).
 
 ### Construction (fill, sew, untrim), primitives, transforms, patterns
 
@@ -686,10 +691,14 @@ does not itself promote or demote anything.
   one, and a box with its top loop rounded, whose two-stripe corners are a
   ball patch over a planar ledge (#1744). Closed-form volumes, exact bands
   and balls, ray-cast probes, both build orders (`draft/blend_tests.rs`).
+- Bounded cell: a sealed cavity proven clear of the taper (wholly inside
+  each drafted face's new plane, or wholly beyond its old one) is carried
+  through as its own shell (#2031; `qualify_draft.rs`,
+  `regress_sealed_cavity_shells.rs`).
 - Unsupported-typed cells (both-sides tested): zero angle, non-planar target,
-  drafted face carrying a hole rim, cavity-bearing solid, foreign face,
-  parting-plane target, moved inner wires, curved re-trim neighbours that
-  are not recognized blends.
+  drafted face carrying a hole rim, a cavity not proven clear of the taper,
+  foreign face, parting-plane target, moved inner wires, curved re-trim
+  neighbours that are not recognized blends.
 
 ### Defeaturing
 

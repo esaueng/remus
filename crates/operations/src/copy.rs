@@ -1316,6 +1316,44 @@ pub(crate) fn copy_solid_with_entity_map(
     copy_solid_ids(topo, solid_id).map(CopyIds::into_entities)
 }
 
+/// Copy a cavity shell of a live solid and attach the copy to `target` as an
+/// inner shell, for an operation that rebuilds a body's outer shell and
+/// leaves its cavities where they are.
+///
+/// The copy is [`copy_solid`]'s: every face keeps its surface, orientation,
+/// wires and stored pcurves, and the copied faces share their edges and
+/// vertices as the originals do. Returns `(source face index, copied face)`
+/// in shell order, which is the carried faces' construction-derived history.
+///
+/// Nothing here checks that the cavity lies inside `target`: the caller
+/// proves that before carrying it.
+///
+/// # Errors
+///
+/// Returns an error if a topology lookup fails.
+pub(crate) fn carry_cavity_shell(
+    topo: &mut Topology,
+    cavity: ShellId,
+    target: SolidId,
+) -> Result<Vec<(usize, FaceId)>, crate::OperationsError> {
+    // The copy plan walks a solid, so stand the shell up as one. Both
+    // scaffolding solids are retired below; the source shell stays with the
+    // solid that owns it and the copy with `target`.
+    let scaffold = topo.add_solid(Solid::new(cavity, Vec::new()));
+    let copied = copy_solid_ids(topo, scaffold)?;
+    let shell = topo.solid(copied.solid)?.outer_shell();
+    topo.solid_mut(target)?.add_inner_shell(shell);
+    for orphan in [scaffold, copied.solid] {
+        // Best effort, as for the other operations' scaffolding: a
+        // retirement refused over an unrelated session problem only leaves
+        // an unreferenced solid record behind.
+        if let Err(error) = topo.delete_solid(orphan) {
+            log::debug!("carry_cavity_shell: scaffolding solid left in the arena: {error}");
+        }
+    }
+    Ok(copied.faces)
+}
+
 /// Geometry that stands in for a source solid's own in a copy, keyed by
 /// source index.
 #[derive(Default)]

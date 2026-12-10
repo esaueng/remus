@@ -11,8 +11,8 @@
 //! Representative cells (unit scale, origin placement unless noted): box
 //! transverse section, hollow-box cavity section with an explicit hole,
 //! empty miss, edge-touch degenerate refusal, box split halves, hollow-box
-//! cavity-split refusal with session preservation, and plate clear-of-hole
-//! split parity. Full scale/placement matrices live natively.
+//! splits below and through the cavity with the input preserved, and plate
+//! clear-of-hole split parity. Full scale/placement matrices live natively.
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
@@ -324,42 +324,65 @@ fn direct_and_batch_split_box_match_halves() {
     assert_eq!(response[5]["ok"], serde_json::json!(0), "neg validates");
 }
 
-/// Batch cavity-split refusal preserves the session: the hollow input still
-/// measures 56 afterwards.
+/// Batch split of the hollow box (#2031). Below the cavity it stays whole in
+/// the upper half (48 + 8); through it, it opens into a pocket of each half
+/// (28 + 28). The hollow input still measures 56 and validates afterwards.
 #[test]
-fn batch_split_cavity_refuses_typed_and_preserves_session() {
-    let mut kernel = RemusKernel::new();
-    let program = serde_json::json!([
-        {"op": "makeBox", "args": {"width": 4.0, "height": 4.0, "depth": 4.0}},
-        {"op": "makeBox", "args": {"width": 2.0, "height": 2.0, "depth": 2.0}},
-        {"op": "transform", "args": {"solid": 1, "matrix": translation_matrix(1.0, 1.0, 1.0)}},
-        {"op": "cut", "args": {"solidA": 0, "solidB": 1}},
-        {"op": "split", "args": {"solid": 2, "px": 0.0, "py": 0.0, "pz": 0.5, "nx": 0.0, "ny": 0.0, "nz": 1.0}},
-        {"op": "volume", "args": {"solid": 2, "deflection": 0.01}},
-        {"op": "validateSolid", "args": {"solid": 2}},
-    ])
-    .to_string();
-    let response = parse(&kernel.execute_batch_v2(&program));
-    assert!(
-        response[4].get("error").is_some(),
-        "cavity split must refuse, got {response:?}"
-    );
-    let message = response[4]["error"].to_string();
-    assert!(
-        message.contains("split") && message.contains("cavity"),
-        "refusal must name the split cavity contract, got {message}"
-    );
-    assert_relative(
-        "input volume after refused split",
-        response[5]["ok"].as_f64().expect("volume after refusal"),
-        56.0,
-        1e-9,
-    );
-    assert_eq!(
-        response[6]["ok"],
-        serde_json::json!(0),
-        "input still validates"
-    );
+fn batch_split_hollow_box_keeps_or_opens_the_cavity() {
+    for (pz, positive, negative) in [(0.5, 48.0, 8.0), (2.0, 28.0, 28.0)] {
+        let mut kernel = RemusKernel::new();
+        let program = serde_json::json!([
+            {"op": "makeBox", "args": {"width": 4.0, "height": 4.0, "depth": 4.0}},
+            {"op": "makeBox", "args": {"width": 2.0, "height": 2.0, "depth": 2.0}},
+            {"op": "transform", "args": {"solid": 1, "matrix": translation_matrix(1.0, 1.0, 1.0)}},
+            {"op": "cut", "args": {"solidA": 0, "solidB": 1}},
+            {"op": "split", "args": {"solid": 2, "px": 0.0, "py": 0.0, "pz": pz, "nx": 0.0, "ny": 0.0, "nz": 1.0}},
+            {"op": "volume", "args": {"solid": 2, "deflection": 0.01}},
+            {"op": "validateSolid", "args": {"solid": 2}},
+        ])
+        .to_string();
+        let response = parse(&kernel.execute_batch_v2(&program));
+        let halves = &response[4]["ok"];
+        let handle = |side: &str| {
+            u32::try_from(
+                halves[side]
+                    .as_u64()
+                    .unwrap_or_else(|| panic!("split at z={pz} must return handles: {response:?}")),
+            )
+            .expect("handle fits u32")
+        };
+        for (side, expected) in [("positive", positive), ("negative", negative)] {
+            let label = format!("{side} half of the split at z={pz}");
+            let half = kernel.resolve_solid(handle(side)).unwrap();
+            assert_relative(
+                &label,
+                solid_volume(kernel.topo(), half, 0.01).expect("half volume"),
+                expected,
+                1e-9,
+            );
+            let report = remus_operations::validate::validate_solid(kernel.topo(), half).unwrap();
+            assert!(report.is_valid(), "{label}: {:?}", report.issues);
+            // Below the cavity the upper half carries it as a shell of its
+            // own; through it, neither half has one.
+            let cavities = kernel.topo().solid(half).unwrap().inner_shells().len();
+            assert_eq!(
+                cavities,
+                usize::from(side == "positive" && pz < 1.0),
+                "{label}: cavity shells"
+            );
+        }
+        assert_relative(
+            "input volume after the split",
+            response[5]["ok"].as_f64().expect("volume after split"),
+            56.0,
+            1e-9,
+        );
+        assert_eq!(
+            response[6]["ok"],
+            serde_json::json!(0),
+            "input still validates"
+        );
+    }
 }
 
 /// Batch plate split clear of the hole: 172 + 20 with direct parity on the

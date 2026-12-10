@@ -24,6 +24,7 @@ use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
 use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::shell::ShellId;
 use remus_topology::solid::SolidId;
 use remus_topology::vertex::VertexId;
 use remus_topology::wire::WireId;
@@ -120,6 +121,12 @@ impl Plane {
 /// same radius along their new section. A blend the draft does not reach is
 /// carried through untouched.
 ///
+/// A sealed cavity is carried through as it is, in a draft that is proven
+/// to leave it enclosed: every cavity must lie wholly inside each drafted
+/// face's new plane, or wholly beyond its old one, where the taper removes
+/// nothing. A draft that has to go through a blend group is refused on a
+/// body with cavities.
+///
 /// The result is checked with [`crate::validate::validate_solid`] and required
 /// to enclose positive volume before it is returned; a result that went
 /// through a blend group must also mesh watertight with its mesh volume
@@ -132,10 +139,11 @@ impl Plane {
 /// not part of the solid's outer shell, or a selected face is not planar.
 ///
 /// Returns [`OperationsError::Unsupported`] if the taper has no exact
-/// construction here — the solid has cavity shells, a drafted face carries an
-/// inner wire, a drafted face lies on the parting plane, a relocated corner
-/// also lies on a curved face that is not a recognized blend or on fewer
-/// than three distinct planes, a wire that must be rebuilt carries a curved
+/// construction here — a cavity shell is not proven clear of a drafted
+/// face's taper, a drafted face carries an inner wire, a drafted face lies
+/// on the parting plane, a relocated corner also lies on a curved face that
+/// is not a recognized blend or on fewer than three distinct planes, a wire
+/// that must be rebuilt carries a curved
 /// edge that is not a blend's, a relocated corner would leave its own face's
 /// plane or travel implausibly far, the taper slides two corners of a
 /// rebuilt wire past each other (the face would fold over its neighbours),
@@ -289,12 +297,7 @@ fn draft_sharp_inner(
     } = taper;
 
     let solid_data = topo.solid(solid)?;
-    if !solid_data.inner_shells().is_empty() {
-        return Err(unsupported(format!(
-            "solid has {} cavity shell(s); draft only operates on the outer shell",
-            solid_data.inner_shells().len()
-        )));
-    }
+    let cavity_shells = solid_data.inner_shells().to_vec();
     let all_faces: Vec<FaceId> = topo.shell(solid_data.outer_shell())?.faces().to_vec();
 
     let position_of: BTreeMap<usize, usize> = all_faces
@@ -314,6 +317,8 @@ fn draft_sharp_inner(
     }
 
     let mut planes = face_planes(topo, &all_faces)?;
+    // Each drafted face with its plane before and after the taper.
+    let mut tilts: Vec<(FaceId, Plane, Plane)> = Vec::new();
 
     for (pos, &fid) in all_faces.iter().enumerate() {
         if !drafted[pos] {
@@ -336,7 +341,9 @@ fn draft_sharp_inner(
             )));
         }
         require_line_wire(topo, solid, face.outer_wire(), fid, curved)?;
-        planes[pos] = Some(tilt(plane, pull, neutral_d, tan_angle, fid)?);
+        let tilted = tilt(plane, pull, neutral_d, tan_angle, fid)?;
+        tilts.push((fid, plane, tilted));
+        planes[pos] = Some(tilted);
     }
 
     let faces_at = faces_at_vertex(topo, &all_faces)?;
@@ -348,6 +355,8 @@ fn draft_sharp_inner(
     // Scale-relative slack for "is this point still on that plane", following
     // the crate's own `approx_eq` convention. Never loosened to admit a case.
     let eps = tol.linear.max(span * tol.relative);
+
+    require_cavities_clear(topo, &cavity_shells, &tilts, eps)?;
 
     let mut moved: BTreeMap<usize, Point3> = BTreeMap::new();
     let mut resolved: BTreeSet<usize> = BTreeSet::new();
@@ -393,6 +402,14 @@ fn draft_sharp_inner(
             evolution.add_modified(src.index(), out.index());
         }
     }
+    // The draft rebuilt the outer shell only. Each cavity was proven clear of
+    // the material the taper removes, so it is carried as it is — before the
+    // checks below, which then read the body with its cavities.
+    for &cavity in &cavity_shells {
+        for (src, out) in crate::copy::carry_cavity_shell(topo, cavity, result)? {
+            evolution.add_modified(src, out.index());
+        }
+    }
 
     let report = crate::validate::validate_solid(topo, result)?;
     if !report.is_valid() {
@@ -421,6 +438,46 @@ fn draft_sharp_inner(
         evolution,
         moved,
     })
+}
+
+/// Refuse a draft that is not proven to leave every cavity shell enclosed.
+///
+/// Tilting a face about its hinge removes material only between its old and
+/// its new plane, on the inner side of the old one. So a cavity keeps its
+/// wall against a drafted face when it lies wholly inside the face's new
+/// plane, or wholly beyond its old plane (behind a step: the removed wedge
+/// never reaches there). Material the taper adds lies outside the body, where
+/// no cavity is. Neighbouring faces keep their planes and are only re-trimmed
+/// inside those wedges.
+///
+/// Each cavity is read from the range it is proven to lie within
+/// ([`crate::measure::cavity_plane_range`]), further than `eps` from the plane it is
+/// tested against, so a refusal here means "not proven", never "proven to
+/// break through".
+fn require_cavities_clear(
+    topo: &Topology,
+    cavities: &[ShellId],
+    tilts: &[(FaceId, Plane, Plane)],
+    eps: f64,
+) -> Result<(), OperationsError> {
+    for &cavity in cavities {
+        for &(fid, before, after) in tilts {
+            // Signed distances from each plane, outward positive.
+            let inside_new =
+                crate::measure::cavity_plane_range(topo, cavity, after.normal, after.d)?.1 < -eps;
+            let beyond_old =
+                crate::measure::cavity_plane_range(topo, cavity, before.normal, before.d)?.0 > eps;
+            // Also refuses where a range is unbounded or not a number.
+            if !(inside_new || beyond_old) {
+                return Err(unsupported(format!(
+                    "the solid has a cavity shell that the tapered face {} is not proven to \
+                     clear; a draft that would cut into or expose a cavity is not implemented",
+                    fid.index()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Every face's outward plane, or `None` where the face is not planar.

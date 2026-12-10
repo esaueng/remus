@@ -279,23 +279,67 @@ fn drafting_holed_face_refused_typed() {
     );
 }
 
-/// A cavity-bearing solid is refused by name rather than silently drafted
-/// with its cavity left behind.
-#[test]
-fn cavity_solid_refused_typed() {
-    let mut topo = Topology::new();
-    let cube = make_box(&mut topo, 1.0, 1.0, 1.0).unwrap();
-    // A tool strictly inside the blank cuts a sealed cavity: the result
-    // carries the void as an inner shell.
-    let void = make_box(&mut topo, 0.4, 0.4, 0.4).unwrap();
-    transform_solid(&mut topo, void, &Mat4::translation(0.3, 0.3, 0.3)).unwrap();
-    let hollow = boolean(&mut topo, BooleanOp::Cut, cube, void).unwrap();
-    assert!(
-        !topo.solid(hollow).unwrap().inner_shells().is_empty(),
+/// A unit-cube blank at scale `s` with a sealed `0.4 s` cube void at
+/// `(0.3, 0.3, 0.3) s`: a tool strictly inside the blank cuts a cavity, which
+/// the result carries as an inner shell.
+fn hollow_cube(topo: &mut Topology, s: f64) -> SolidId {
+    let cube = make_box(topo, s, s, s).unwrap();
+    let void = make_box(topo, 0.4 * s, 0.4 * s, 0.4 * s).unwrap();
+    transform_solid(topo, void, &Mat4::translation(0.3 * s, 0.3 * s, 0.3 * s)).unwrap();
+    let hollow = boolean(topo, BooleanOp::Cut, cube, void).unwrap();
+    assert_eq!(
+        topo.solid(hollow).unwrap().inner_shells().len(),
+        1,
         "test setup: the cut must carry the void as a cavity shell"
     );
+    hollow
+}
 
-    let wall = planar_faces(&topo, hollow, Vec3::new(1.0, 0.0, 0.0), Some(1.0));
+/// A cavity the taper is proven to stay clear of is carried through, at
+/// model scales 1e-3, 1, 1e3: the +X wall adds its wedge and the void keeps
+/// its volume and its shell (#2031).
+#[test]
+fn cavity_clear_of_the_taper_is_carried() {
+    for s in [1e-3, 1.0, 1e3] {
+        let mut topo = Topology::new();
+        let hollow = hollow_cube(&mut topo, s);
+        let wall = planar_faces(&topo, hollow, Vec3::new(1.0, 0.0, 0.0), None);
+        assert_eq!(wall.len(), 1);
+
+        let result = draft(
+            &mut topo,
+            hollow,
+            &wall,
+            Vec3::new(0.0, 0.0, 1.0),
+            Point3::new(0.0, 0.0, 0.0),
+            ANGLE,
+        )
+        .unwrap_or_else(|e| panic!("scale {s}: a cavity clear of the taper must draft: {e}"));
+
+        let expected = s * s * s * (1.0 + ANGLE.tan() / 2.0 - 0.4_f64.powi(3));
+        let vol = solid_volume(&topo, result, 0.01 * s).unwrap();
+        assert!(
+            ((vol - expected) / expected).abs() < 1e-9,
+            "scale {s}: relative error too large: expected {expected}, got {vol}"
+        );
+        assert_eq!(face_count(&topo, result), 6);
+        let cavities = topo.solid(result).unwrap().inner_shells();
+        assert_eq!(cavities.len(), 1, "scale {s}: the cavity must be carried");
+        assert_eq!(topo.shell(cavities[0]).unwrap().faces().len(), 6);
+        let report = remus_operations::validate::validate_solid(&topo, result).unwrap();
+        assert!(report.is_valid(), "scale {s}: {:?}", report.issues);
+    }
+}
+
+/// A taper not proven to leave the cavity enclosed is refused by name rather
+/// than drafted through it. Leaning the +X wall in by 40 degrees puts it at
+/// `x = 1 - 0.7 tan(40°) ≈ 0.41` at the void's ceiling, inside the void
+/// (`x` from 0.3 to 0.7). The body is left as it was.
+#[test]
+fn cavity_in_reach_of_the_taper_refused_typed() {
+    let mut topo = Topology::new();
+    let hollow = hollow_cube(&mut topo, 1.0);
+    let wall = planar_faces(&topo, hollow, Vec3::new(1.0, 0.0, 0.0), None);
     assert_eq!(wall.len(), 1);
 
     let err = draft(
@@ -304,7 +348,7 @@ fn cavity_solid_refused_typed() {
         &wall,
         Vec3::new(0.0, 0.0, 1.0),
         Point3::new(0.0, 0.0, 0.0),
-        ANGLE,
+        -(40.0_f64.to_radians()),
     )
     .unwrap_err();
     assert!(
@@ -312,6 +356,12 @@ fn cavity_solid_refused_typed() {
             if *operation == "draft" && reason.contains("cavity")),
         "expected a typed cavity refusal, got {err:?}"
     );
+    let vol = solid_volume(&topo, hollow, 0.01).unwrap();
+    assert!(
+        (vol - (1.0 - 0.4_f64.powi(3))).abs() < 1e-9,
+        "the refused body must keep its volume, got {vol}"
+    );
+    assert_eq!(topo.solid(hollow).unwrap().inner_shells().len(), 1);
 }
 
 /// A non-planar target face is invalid input, not a silent approximation.

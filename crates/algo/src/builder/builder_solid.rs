@@ -1730,7 +1730,7 @@ const HEMISPHERE_ARC_SAMPLES: u32 = 8;
 
 /// Equatorial boundaries enclose a hemisphere even though their latitude span
 /// vanishes. Integrate its solid angle and subtract the sampled polar pockets.
-fn spherical_hemisphere_flux(topo: &Topology, face: &Face) -> Option<f64> {
+fn spherical_hemisphere_flux(topo: &Topology, face: &Face, reference: Point3) -> Option<f64> {
     let FaceSurface::Sphere(sphere) = face.surface() else {
         return None;
     };
@@ -1828,8 +1828,7 @@ fn spherical_hemisphere_flux(topo: &Topology, face: &Face) -> Option<f64> {
     }
     let center = sphere.center();
     let radius = sphere.radius();
-    let flux = radius.powi(3) * omega
-        + radius.powi(2) * Vec3::new(center.x(), center.y(), center.z()).dot(vector_area);
+    let flux = radius.powi(3) * omega + radius.powi(2) * about(center, reference).dot(vector_area);
     Some(if face.is_reversed() { -flux } else { flux })
 }
 
@@ -1902,6 +1901,31 @@ fn revolved_strip_uv_polygon(topo: &Topology, face: &Face) -> Option<Vec<Point2>
 /// yields negative and is still rejected. Returns `None` when no face yields a
 /// usable contribution so the caller falls back to the volume sign.
 fn shell_is_outward_oriented(topo: &Topology, faces: &[FaceId]) -> Option<bool> {
+    shell_flux_orientation(topo, faces, Point3::new(0.0, 0.0, 0.0))
+}
+
+/// `p - reference` as a vector, component by component, so the model origin
+/// as the reference reproduces `p` bit for bit.
+fn about(p: Point3, reference: Point3) -> Vec3 {
+    Vec3::new(
+        p.x() - reference.x(),
+        p.y() - reference.y(),
+        p.z() - reference.z(),
+    )
+}
+
+/// [`shell_is_outward_oriented`] with the flux `∮ (P − reference) · n dA`
+/// taken about `reference`.
+///
+/// On a closed shell the exact flux is `3·Volume` about any point, but this
+/// quadrature is not exact: a planar face is read from an inscribed polygon
+/// of its outer wire and a curved face over the parameter box of its boundary
+/// samples. Each face's error is its missed area times its distance from the
+/// reference, so about the model origin a small shell far from the origin can
+/// read with the wrong sign. About a point inside a shell that is star-shaped
+/// from it, every face contributes with the sign of the orientation, and no
+/// quadrature error can change the sign of the total.
+fn shell_flux_orientation(topo: &Topology, faces: &[FaceId], reference: Point3) -> Option<bool> {
     let mut flux = 0.0_f64;
     let mut any = false;
     let trace = std::env::var("BK_FLUX").is_ok();
@@ -1910,7 +1934,7 @@ fn shell_is_outward_oriented(topo: &Topology, faces: &[FaceId]) -> Option<bool> 
         let flux_before = if trace { flux } else { 0.0 };
         let Ok(face) = topo.face(fid) else { continue };
         let surface = face.surface();
-        if let Some(contribution) = spherical_hemisphere_flux(topo, face) {
+        if let Some(contribution) = spherical_hemisphere_flux(topo, face, reference) {
             flux += contribution;
             any = true;
         } else if let FaceSurface::Plane { .. } = surface {
@@ -1955,7 +1979,7 @@ fn shell_is_outward_oriented(topo: &Topology, faces: &[FaceId]) -> Option<bool> 
                 continue;
             };
             let area = newell_normal(&pts).length() * 0.5;
-            flux += area * Vec3::new(centroid.x(), centroid.y(), centroid.z()).dot(normal);
+            flux += area * about(centroid, reference).dot(normal);
             any = true;
         } else {
             // Curved: integrate over the boundary's (u, v) parameter box.
@@ -2038,7 +2062,7 @@ fn shell_is_outward_oriented(topo: &Topology, faces: &[FaceId]) -> Option<bool> 
                     if reversed {
                         n = -n;
                     }
-                    flux += da * Vec3::new(p.x(), p.y(), p.z()).dot(n);
+                    flux += da * about(p, reference).dot(n);
                     any = true;
                 }
             }
@@ -2127,7 +2151,8 @@ fn perform_areas(topo: &Topology, shells: &[Vec<FaceId>]) -> (Vec<Vec<FaceId>>, 
             continue;
         }
 
-        let signed_vol = signed_volume_of_shell(topo, shell);
+        let fan = corner_fan(topo, shell, Point3::new(0.0, 0.0, 0.0));
+        let signed_vol = fan.volume;
 
         // `signed_volume_of_shell` integrates over the outer-wire CORNER vertices
         // only, so it can sign-flip a doubly-curved band whose corners barely
@@ -2139,7 +2164,38 @@ fn perform_areas(topo: &Topology, shells: &[Vec<FaceId>]) -> (Vec<Vec<FaceId>>, 
         // leaves only an INWARD cavity component is still rejected. Multi-shell
         // results keep the volume-sign split (a Cut can leave the tool's interior
         // as a separate negative-volume cavity shell).
-        let is_growth = if signed_vol >= 0.0 {
+        //
+        // Among several shells, a corner fan that is not a closed surface
+        // cannot split them. A face with fewer than three distinct corners (a
+        // full-turn wall between two rims, a disc inside one circle, a whole
+        // torus or sphere) is missing from the fan. With every face missing
+        // the fan reads zero whatever the orientation, and `>= 0.0` filed a
+        // sealed cylindrical cavity (a wall and two caps) as an outer lump:
+        // the cut refused as a disconnected shell, or folded the cavity's
+        // faces into the outer shell. With some faces missing the fan is an
+        // open surface, and its volume about the model origin changes with
+        // the body's position (a box cavity with a cylinder through its wall
+        // read as a hole near the origin and as a lump five metres away).
+        // Such a shell is read about its own centre instead, where a shell
+        // star-shaped from it gets the sign of its orientation from every
+        // face, whatever the quadrature misses. Only a closed shell has an
+        // orientation to read: a lone face left over by a thin-lens selection
+        // reads inward about its own centre, and filing it as a hole drops it
+        // and returns the blank uncut. A shell that is not closed, one that is
+        // inconsistently oriented, or one the centred reading does not decide
+        // keeps the rules below.
+        let centred = if shells.len() > 1
+            && fan.is_unreliable(topo, shell)
+            && shell_is_closed(topo, shell)
+            && shell_orientation_is_consistent(topo, shell)
+        {
+            shell_orientation_about_centre(topo, shell)
+        } else {
+            None
+        };
+        let is_growth = if let Some(outward) = centred {
+            outward
+        } else if signed_vol >= 0.0 {
             // Positive corner-fan volume already reads outward — keep the
             // historical behaviour for every solid that integrates cleanly
             // (planar, and curved shells whose constant-v boundaries the fan
@@ -2199,6 +2255,125 @@ fn perform_areas(topo: &Topology, shells: &[Vec<FaceId>]) -> (Vec<Vec<FaceId>>, 
     (growth, holes)
 }
 
+/// Largest corner-fan volume, as a fraction of the cube of a shell's span,
+/// that is rounding of an exact zero rather than a reading. A fan that sums
+/// exactly cancelling terms leaves a relative error of a few ulps of the
+/// largest term, far below this; a genuine sliver lump one linear tolerance
+/// thick is orders of magnitude above it.
+const BLIND_FAN_VOLUME: f64 = 1e-12;
+
+/// Largest sum of a corner fan's polygon vector areas, as a fraction of their
+/// total area, that is rounding of a closed surface's exact zero. A fan with
+/// one face missing is out by that face's share of the area.
+const OPEN_FAN_AREA: f64 = 1e-6;
+
+/// What the corner fan of [`signed_volume_of_shell`] read from a shell.
+struct CornerFan {
+    /// The signed volume, about the reference the fan was taken from.
+    volume: f64,
+    /// The sum of the fan polygons' oriented vector areas. Zero for a closed
+    /// surface; otherwise `volume` changes by a third of its dot product with
+    /// any shift of the reference.
+    vector_area: Vec3,
+    /// The sum of the fan polygons' areas.
+    area: f64,
+}
+
+impl CornerFan {
+    /// Whether the fan's volume says nothing reliable about the shell's
+    /// orientation: it read no volume (zero, or rounding of zero at the
+    /// shell's size, see [`BLIND_FAN_VOLUME`]), or its polygons do not close
+    /// (see [`OPEN_FAN_AREA`]), so the volume depends on where the reference
+    /// lies.
+    fn is_unreliable(&self, topo: &Topology, faces: &[FaceId]) -> bool {
+        if self.volume == 0.0 || self.vector_area.length() > OPEN_FAN_AREA * self.area {
+            return true;
+        }
+        let span = shell_sample_span(&shell_boundary_samples(topo, faces));
+        self.volume.abs() <= BLIND_FAN_VOLUME * span.powi(3)
+    }
+}
+
+/// Boundary samples of a shell: every edge of every wire at its start and at
+/// three interior parameters.
+fn shell_boundary_samples(topo: &Topology, faces: &[FaceId]) -> Vec<Point3> {
+    let mut points = Vec::new();
+    for &fid in faces {
+        let Ok(face) = topo.face(fid) else { continue };
+        let edges = std::iter::once(face.outer_wire())
+            .chain(face.inner_wires().iter().copied())
+            .filter_map(|wire| topo.wire(wire).ok())
+            .flat_map(remus_topology::wire::Wire::edges);
+        for oe in edges {
+            let Ok(edge) = topo.edge(oe.edge()) else {
+                continue;
+            };
+            let (Ok(sv), Ok(ev)) = (topo.vertex(edge.start()), topo.vertex(edge.end())) else {
+                continue;
+            };
+            let (sp, ep) = (sv.point(), ev.point());
+            let Ok((lo, hi)) = edge.strict_domain() else {
+                points.push(sp);
+                continue;
+            };
+            for k in 0..4 {
+                let f = f64::from(k) / 4.0;
+                points.push(
+                    edge.curve()
+                        .evaluate_with_endpoints((hi - lo).mul_add(f, lo), sp, ep),
+                );
+            }
+        }
+    }
+    points
+}
+
+/// The diagonal of the box of `points`; zero for none.
+fn shell_sample_span(points: &[Point3]) -> f64 {
+    let Some(first) = points.first() else {
+        return 0.0;
+    };
+    let mut lo = [first.x(), first.y(), first.z()];
+    let mut hi = lo;
+    for p in points {
+        for (axis, c) in [p.x(), p.y(), p.z()].into_iter().enumerate() {
+            lo[axis] = lo[axis].min(c);
+            hi[axis] = hi[axis].max(c);
+        }
+    }
+    (0..3)
+        .map(|axis| (hi[axis] - lo[axis]).powi(2))
+        .sum::<f64>()
+        .sqrt()
+}
+
+/// The orientation of a shell read about its own centre (the mean of its
+/// boundary samples, a point inside any convex shell): `Some(true)` outward,
+/// `Some(false)` inward, `None` undecided.
+///
+/// The surface flux is tried first, since it reads every face. Where it
+/// decides nothing, the corner fan about the same centre does, unless it read
+/// no volume there either.
+fn shell_orientation_about_centre(topo: &Topology, faces: &[FaceId]) -> Option<bool> {
+    let points = shell_boundary_samples(topo, faces);
+    if points.is_empty() {
+        return None;
+    }
+    let n = points.len() as f64;
+    let (x, y, z) = points.iter().fold((0.0, 0.0, 0.0), |(x, y, z), p| {
+        (x + p.x(), y + p.y(), z + p.z())
+    });
+    let centre = Point3::new(x / n, y / n, z / n);
+    if !(centre.x().is_finite() && centre.y().is_finite() && centre.z().is_finite()) {
+        return None;
+    }
+    shell_flux_orientation(topo, faces, centre).or_else(|| {
+        let volume = corner_fan(topo, faces, centre).volume;
+        let span = shell_sample_span(&points);
+        (volume.abs() > BLIND_FAN_VOLUME * span.powi(3)).then_some(volume > 0.0)
+    })
+}
+
 /// Whether a shell is closed: every quantized boundary edge is shared by an
 /// even number of the shell's own faces (a watertight, manifold lump).
 fn shell_is_closed(topo: &Topology, faces: &[FaceId]) -> bool {
@@ -2246,7 +2421,16 @@ fn newell_normal(verts: &[Point3]) -> Vec3 {
 /// consumed it got misclassified as a hole and assembly failed. Anchoring the
 /// sign to the surface normal makes the classifier construction-independent.
 fn signed_volume_of_shell(topo: &Topology, faces: &[FaceId]) -> f64 {
+    corner_fan(topo, faces, Point3::new(0.0, 0.0, 0.0)).volume
+}
+
+/// [`signed_volume_of_shell`] taken about `reference`, with what the fan's
+/// polygons add up to. About the model origin the volume is that function's
+/// result, bit for bit.
+fn corner_fan(topo: &Topology, faces: &[FaceId], reference: Point3) -> CornerFan {
     let mut volume = 0.0;
+    let mut vector_area = Vec3::new(0.0, 0.0, 0.0);
+    let mut area = 0.0;
 
     for &fid in faces {
         let Ok(face) = topo.face(fid) else { continue };
@@ -2296,19 +2480,28 @@ fn signed_volume_of_shell(topo: &Topology, faces: &[FaceId]) -> f64 {
                 }
             }
         };
-        let v0 = verts[0];
+        let v0 = about(verts[0], reference);
         for i in 1..verts.len() - 1 {
-            let v1 = verts[i];
-            let v2 = verts[i + 1];
-            // Signed volume of tetrahedron with the origin as apex.
+            let v1 = about(verts[i], reference);
+            let v2 = about(verts[i + 1], reference);
+            // Signed volume of tetrahedron with the reference as apex.
             volume += sign
                 * (v0.x() * (v1.y() * v2.z() - v2.y() * v1.z())
                     + v1.x() * (v2.y() * v0.z() - v0.y() * v2.z())
                     + v2.x() * (v0.y() * v1.z() - v1.y() * v0.z()));
+            // The fan triangle's vector area, from its edges so that it does
+            // not lose digits to the reference's distance.
+            let triangle = (verts[i] - verts[0]).cross(verts[i + 1] - verts[0]) * 0.5;
+            vector_area += triangle * sign;
+            area += triangle.length();
         }
     }
 
-    volume / 6.0
+    CornerFan {
+        volume: volume / 6.0,
+        vector_area,
+        area,
+    }
 }
 
 // ── Phase 4 ──────────────────────────────────────────────────────────
@@ -7165,6 +7358,186 @@ mod tests {
             shell_is_outward_oriented(&topo, &faces),
             Some(false),
             "an all-faces-reversed (inward) cube shell must read inward (rejected)"
+        );
+    }
+
+    /// The three faces of a cylinder of `radius` and `height` on `base`, as
+    /// `make_cylinder` builds them: a wall between two rim circles with one
+    /// seam, and a disc inside each rim. `inward` reverses every face, which
+    /// is how a boolean leaves the shell of a void.
+    fn cylinder_shell(
+        topo: &mut Topology,
+        base: Point3,
+        radius: f64,
+        height: f64,
+        inward: bool,
+    ) -> Vec<FaceId> {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::CylindricalSurface;
+        use remus_topology::{edge::Edge, vertex::Vertex, wire::Wire};
+
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let top = base + axis * height;
+        let rim = |topo: &mut Topology, centre: Point3| {
+            let circle = Circle3D::new(centre, axis, radius).unwrap();
+            let vertex = topo.add_vertex(Vertex::new(circle.evaluate(0.0), MERGE_TOL));
+            let mut edge = Edge::new(vertex, vertex, EdgeCurve::Circle(circle));
+            edge.set_trim(Some((0.0, TAU)));
+            (vertex, topo.add_edge(edge))
+        };
+        let (v_bottom, e_bottom) = rim(topo, base);
+        let (v_top, e_top) = rim(topo, top);
+        let mut seam = Edge::new(v_bottom, v_top, EdgeCurve::Line);
+        seam.set_trim(Some((0.0, 1.0)));
+        let seam = topo.add_edge(seam);
+
+        let wire = |topo: &mut Topology, edges: Vec<OrientedEdge>| {
+            topo.add_wire(Wire::new(edges, true).unwrap())
+        };
+        let wall = wire(
+            topo,
+            vec![
+                OrientedEdge::new(e_bottom, true),
+                OrientedEdge::new(seam, true),
+                OrientedEdge::new(e_top, false),
+                OrientedEdge::new(seam, false),
+            ],
+        );
+        let floor = wire(topo, vec![OrientedEdge::new(e_bottom, false)]);
+        let lid = wire(topo, vec![OrientedEdge::new(e_top, true)]);
+        let plane = |normal: Vec3, on: Point3| FaceSurface::Plane {
+            normal,
+            d: normal.dot(Vec3::new(on.x(), on.y(), on.z())),
+        };
+        [
+            (
+                wall,
+                FaceSurface::Cylinder(CylindricalSurface::new(base, axis, radius).unwrap()),
+            ),
+            (floor, plane(-axis, base)),
+            (lid, plane(axis, top)),
+        ]
+        .into_iter()
+        .map(|(wire, surface)| {
+            let mut face = Face::new(wire, vec![], surface);
+            face.set_reversed(inward);
+            topo.add_face(face)
+        })
+        .collect()
+    }
+
+    /// #2031: a wall between two rims and a disc inside one circle have
+    /// fewer than three corners, so the corner fan reads a whole cylinder as
+    /// exactly zero whichever way it faces. Among several shells that zero
+    /// was filed as an outer lump. The void's shell must be a hole and a
+    /// separate cylinder lump must stay growth, wherever the body is.
+    #[test]
+    fn a_cylinder_among_several_shells_is_filed_by_its_orientation() {
+        for offset in [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(5000.0, -3000.0, 800.0),
+            Vec3::new(-2.0e5, 1.0e5, 3.0e5),
+        ] {
+            let at = |x: f64, y: f64, z: f64| Point3::new(x, y, z) + offset;
+            for inward in [true, false] {
+                let mut topo = Topology::new();
+                let cube = remus_topology::test_utils::make_unit_cube_manifold_at(
+                    &mut topo,
+                    offset.x(),
+                    offset.y(),
+                    offset.z(),
+                );
+                let cube = remus_topology::explorer::solid_faces(&topo, cube).unwrap();
+                // A void inside the cube, or a lump beside it.
+                let base = if inward {
+                    at(0.5, 0.5, 0.25)
+                } else {
+                    at(3.0, 0.5, 0.25)
+                };
+                let cylinder = cylinder_shell(&mut topo, base, 0.2, 0.5, inward);
+
+                assert_eq!(
+                    signed_volume_of_shell(&topo, &cylinder).to_bits(),
+                    0.0_f64.to_bits(),
+                    "the corner fan reads no face of a cylinder"
+                );
+                assert!(shell_is_closed(&topo, &cylinder));
+                assert!(shell_orientation_is_consistent(&topo, &cylinder));
+                assert_eq!(
+                    shell_orientation_about_centre(&topo, &cylinder),
+                    Some(!inward),
+                    "at {offset:?}, inward {inward}"
+                );
+
+                let (growth, holes) = perform_areas(&topo, &[cube.clone(), cylinder.clone()]);
+                if inward {
+                    assert_eq!(growth, [cube], "at {offset:?}: growth shells");
+                    assert_eq!(holes, [cylinder], "at {offset:?}: hole shells");
+                } else {
+                    assert_eq!(
+                        growth,
+                        [cube.clone(), cylinder],
+                        "at {offset:?}: growth shells"
+                    );
+                    assert!(holes.is_empty(), "at {offset:?}: hole shells");
+                }
+            }
+        }
+    }
+
+    /// Only a closed shell has an orientation to read. A lone inward wall
+    /// (what a thin-lens selection can leave beside the body) reads inward
+    /// about its own centre; filed as a hole it would be dropped as an open
+    /// fragment and the blank returned uncut. It keeps the rule it had.
+    #[test]
+    fn an_unclosed_shell_among_several_keeps_the_corner_fan_rule() {
+        let mut topo = Topology::new();
+        let cube = remus_topology::test_utils::make_unit_cube_manifold(&mut topo);
+        let cube = remus_topology::explorer::solid_faces(&topo, cube).unwrap();
+        let cylinder = cylinder_shell(&mut topo, Point3::new(0.5, 0.5, 0.25), 0.2, 0.5, true);
+        let wall = vec![cylinder[0]];
+
+        assert!(!shell_is_closed(&topo, &wall));
+        assert_eq!(
+            shell_orientation_about_centre(&topo, &wall),
+            Some(false),
+            "the wall alone does read inward"
+        );
+        let (growth, holes) = perform_areas(&topo, &[cube.clone(), wall.clone()]);
+        assert_eq!(growth, [cube, wall]);
+        assert!(holes.is_empty());
+    }
+
+    /// A fan that misses some faces is an open surface: its polygons' vector
+    /// areas do not cancel, and its volume moves with the reference. A cube
+    /// closes; a cube with one face left out does not.
+    #[test]
+    fn corner_fan_reports_whether_its_polygons_close() {
+        let mut topo = Topology::new();
+        let cube =
+            remus_topology::test_utils::make_unit_cube_manifold_at(&mut topo, 40.0, 0.0, 0.0);
+        let faces = remus_topology::explorer::solid_faces(&topo, cube).unwrap();
+        let origin = Point3::new(0.0, 0.0, 0.0);
+
+        let whole = corner_fan(&topo, &faces, origin);
+        assert!((whole.volume - 1.0).abs() < 1e-12, "{}", whole.volume);
+        assert!((whole.area - 6.0).abs() < 1e-12, "{}", whole.area);
+        assert!(whole.vector_area.length() < 1e-12);
+        assert!(!whole.is_unreliable(&topo, &faces));
+
+        let open = &faces[1..];
+        let near = corner_fan(&topo, open, Point3::new(40.5, 0.5, 0.5));
+        let far = corner_fan(&topo, open, origin);
+        assert!((near.vector_area.length() - 1.0).abs() < 1e-12);
+        assert!((near.area - 5.0).abs() < 1e-12);
+        assert!(near.is_unreliable(&topo, open));
+        // The missing face's share of the volume depends on the reference.
+        let shift = Vec3::new(40.5, 0.5, 0.5);
+        assert!(
+            (far.volume - near.volume - shift.dot(near.vector_area) / 3.0).abs() < 1e-9,
+            "{} vs {}",
+            far.volume,
+            near.volume
         );
     }
 
