@@ -30,11 +30,15 @@
 //!   that shares its top face, where the sharp line only touches `E`) is
 //!   resolved as well as a transversal one.
 //!
-//! The existing trace edge must lie on the iso-curve it is replaced by
-//! (probed at its vertices and interior samples, within the linear
-//! tolerance): that check is about fidelity to the input only, since the
-//! replacement's exactness never depends on it. A trace whose iso-curve is a
-//! straight segment stays a `Line`.
+//! The existing trace edge must be the iso-curve span it is extended along,
+//! by certificate rather than by sampling, so the kept boundary does not
+//! move: a `Line` against a control net within the linear tolerance of the
+//! segment; a NURBS edge against the iso span by control net, once both are
+//! on one normalized domain and one knot vector (same degree, weights equal
+//! up to a common factor); a circular arc against the iso span as one
+//! rational quadratic segment, by its middle control point and shape
+//! factor. Any other edge, or a different parameterization, refuses. A
+//! re-cut trace whose iso span is straight to round-off stays a `Line`.
 //!
 //! **Refused, with the measured reason** ([`TerminationRefusal`]): a trace
 //! that is not iso-parametric (a general plane section of a NURBS surface is
@@ -42,13 +46,14 @@
 //! approximation), both traces along one parameter direction, a carrier
 //! whose parameterization degenerates at the corner, traces crossing off the
 //! sharp line, a trace that would have to fold back past the band to reach
-//! the corner, and a sharp edge the carrier crosses again before it reaches
-//! the corner.
+//! the corner, an existing trace not certified to be its iso-curve, and a
+//! sharp edge the carrier crosses again before it reaches the corner.
 
 use remus_math::compact_sort::CompactSort;
+use remus_math::curves::Circle3D;
 use remus_math::nurbs::basis;
 use remus_math::nurbs::curve::NurbsCurve;
-use remus_math::nurbs::knot_ops::curve_split;
+use remus_math::nurbs::knot_ops::curve_knot_insert;
 use remus_math::nurbs::projection::{project_point_to_curve, project_point_to_surface};
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::tolerance::Tolerance;
@@ -69,16 +74,27 @@ use crate::OperationsError;
 /// determined to the tolerance the traces are located with.
 pub(super) const MIN_CORNER_CHART_SINE: f64 = 1e-3;
 
-/// Probes per existing trace edge (vertices excluded) for the fidelity check.
-const TRACE_PROBES: usize = 15;
-
 /// Seed grid of the line–surface intersection used for the re-entry check.
 const REENTRY_SEEDS: usize = 32;
 
-/// Fraction of the sharp edge, at each end, inside which a line–surface hit
-/// counts as its end (a grazing contact at the corner is reported as a pair
-/// of nearby roots).
-const REENTRY_END_FRACTION: f64 = 1e-3;
+/// Points (interior, evenly spaced) at which the sharp line is measured
+/// against the carrier between the corner and a hit, to tell the corner's
+/// own grazing contact from a separate crossing.
+const CONTACT_PROBES: usize = 7;
+
+/// Relative tolerance on weights (after a common rescale) for two control
+/// nets to describe the same rational curve.
+const WEIGHT_RELATIVE_TOL: f64 = 1e-9;
+
+/// Knot values closer than this, on a domain normalized to `[0, 1]`, are one
+/// knot.
+const KNOT_MATCH: f64 = 1e-10;
+
+/// Relative round-off (to the coordinates' magnitude) under which a re-cut
+/// span's control net counts as on its chord, so the trace is stored as a
+/// `Line`. Far below the linear tolerance on purpose: a span that bows by
+/// anything measurable keeps its exact curve.
+const STRAIGHT_ROUNDOFF: f64 = 1024.0 * f64::EPSILON;
 
 /// Which parameter an iso-curve holds fixed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,8 +136,27 @@ pub(super) struct SupportTrace {
     pub(super) near: Point3,
     /// The trace edge's other vertex, which the re-cut keeps.
     pub(super) far: Point3,
-    /// Interior points of the existing trace edge.
-    pub(super) probes: Vec<Point3>,
+    /// The existing trace edge's geometry.
+    pub(super) existing: ExistingTrace,
+}
+
+/// The existing trace edge, as the identity certificate reads it.
+#[derive(Debug, Clone)]
+pub(super) enum ExistingTrace {
+    /// The segment from the kept vertex to the band vertex.
+    Line,
+    /// A NURBS curve over exactly the edge's trim, from the kept vertex to
+    /// the band vertex.
+    Curve(NurbsCurve),
+    /// A circular arc from the kept vertex to the band vertex through
+    /// `midpoint`, subtending `angle`.
+    Arc {
+        circle: Circle3D,
+        midpoint: Point3,
+        angle: f64,
+    },
+    /// Any other curve type, named.
+    Other(&'static str),
 }
 
 /// The geometry of a re-cut trace, oriented from its kept vertex to the
@@ -172,6 +207,12 @@ pub(super) fn iso_curve(
             net.len(),
         ),
     };
+    // Weights matter only up to a common factor; dividing by the largest
+    // keeps the homogeneous sums finite for any finite positive net.
+    let max_weight = surface.max_weight();
+    if !(max_weight.is_finite() && max_weight > 0.0) {
+        return refuse("the carrier has no finite positive weight");
+    }
     let span = basis::find_span(fixed_count, fixed_degree, at, fixed_knots);
     let basis_values = basis::basis_funs(span, at, fixed_degree, fixed_knots);
     let mut points = Vec::with_capacity(run_count);
@@ -184,7 +225,7 @@ pub(super) fn iso_curve(
                 IsoDirection::U => (net[fixed][run], weights[fixed][run]),
                 IsoDirection::V => (net[run][fixed], weights[run][fixed]),
             };
-            let scaled = value * weight;
+            let scaled = value * (weight / max_weight);
             x += scaled * point.x();
             y += scaled * point.y();
             z += scaled * point.z();
@@ -207,23 +248,251 @@ pub(super) fn iso_curve(
     })
 }
 
-/// `curve` cut to `[lo, hi]` by knot insertion, its parameterization kept.
-fn sub_curve(curve: &NurbsCurve, lo: f64, hi: f64) -> Result<NurbsCurve, TerminationRefusal> {
-    let split = |curve: &NurbsCurve, at: f64| {
-        curve_split(curve, at)
-            .map_err(|error| TerminationRefusal(format!("cutting a trace failed: {error}")))
+/// `curve` split at the interior parameter `at` into its two pieces, each
+/// keeping its parameterization. A knot already at `at` (to `eps`) is
+/// raised to the degree by insertion; one already at full multiplicity
+/// (`degree + 1`, a possible break) is split as it stands.
+fn split_at(
+    curve: &NurbsCurve,
+    at: f64,
+    eps: f64,
+) -> Result<(NurbsCurve, NurbsCurve), TerminationRefusal> {
+    let failed = |error: remus_math::MathError| {
+        TerminationRefusal(format!("cutting a trace failed: {error}"))
     };
+    let degree = curve.degree();
+    let existing: Vec<f64> = curve
+        .knots()
+        .iter()
+        .copied()
+        .filter(|knot| (knot - at).abs() <= eps)
+        .collect();
+    // Snap to the stored knot so insertion counts it.
+    let at = existing.first().copied().unwrap_or(at);
+    let refined = if existing.len() < degree {
+        curve_knot_insert(curve, at, degree - existing.len()).map_err(failed)?
+    } else {
+        curve.clone()
+    };
+    let knots = refined.knots();
+    let points = refined.control_points();
+    let weights = refined.weights();
+    let Some(first) = knots.iter().position(|knot| (knot - at).abs() <= eps) else {
+        return refuse("cutting a trace lost its knot");
+    };
+    let multiplicity = knots[first..]
+        .iter()
+        .take_while(|knot| (*knot - at).abs() <= eps)
+        .count();
+    if multiplicity < degree || first == 0 || first + multiplicity >= knots.len() {
+        return refuse("cutting a trace left no interior knot of full multiplicity");
+    }
+    // Left: control points before the knot run; right: from the last point
+    // the knot run leaves shared (the point at `at` for multiplicity
+    // `degree`, the next one for `degree + 1`).
+    let right_start = first + multiplicity - degree - 1;
+    let mut left_knots = knots[..first].to_vec();
+    left_knots.extend(std::iter::repeat_n(at, degree + 1));
+    let mut right_knots = vec![at; degree + 1];
+    right_knots.extend_from_slice(&knots[first + multiplicity..]);
+    let left = NurbsCurve::new(
+        degree,
+        left_knots,
+        points[..first].to_vec(),
+        weights[..first].to_vec(),
+    )
+    .map_err(failed)?;
+    let right = NurbsCurve::new(
+        degree,
+        right_knots,
+        points[right_start..].to_vec(),
+        weights[right_start..].to_vec(),
+    )
+    .map_err(failed)?;
+    Ok((left, right))
+}
+
+/// `curve` cut to `[lo, hi]`, its parameterization kept.
+fn sub_curve(curve: &NurbsCurve, lo: f64, hi: f64) -> Result<NurbsCurve, TerminationRefusal> {
     let mut piece = curve.clone();
     let (start, end) = piece.domain();
     let eps = 1e-12 * (end - start).abs().max(1.0);
     if lo > start + eps {
-        piece = split(&piece, lo)?.1;
+        piece = split_at(&piece, lo, eps)?.1;
     }
     let (_, end) = piece.domain();
     if hi < end - eps {
-        piece = split(&piece, hi)?.0;
+        piece = split_at(&piece, hi, eps)?.0;
     }
     Ok(piece)
+}
+
+/// `curve` reparameterized affinely onto `[0, 1]` (the same point set and
+/// speed profile).
+fn normalized(curve: &NurbsCurve) -> Result<NurbsCurve, TerminationRefusal> {
+    let (start, end) = curve.domain();
+    let length = end - start;
+    if !(length.is_finite() && length > 0.0) {
+        return refuse("a trace curve has an empty domain");
+    }
+    let knots = curve
+        .knots()
+        .iter()
+        .map(|knot| ((knot - start) / length).clamp(0.0, 1.0))
+        .collect();
+    NurbsCurve::new(
+        curve.degree(),
+        knots,
+        curve.control_points().to_vec(),
+        curve.weights().to_vec(),
+    )
+    .map_err(|error| TerminationRefusal(format!("a trace curve does not normalize: {error}")))
+}
+
+/// Raise every knot of `curve` to the multiplicity it has in `target`
+/// (matching values to [`KNOT_MATCH`]).
+fn refined_to(curve: &NurbsCurve, target: &[f64]) -> Result<NurbsCurve, TerminationRefusal> {
+    let mut refined = curve.clone();
+    let mut index = 0;
+    while index < target.len() {
+        let value = target[index];
+        let want = target[index..]
+            .iter()
+            .take_while(|knot| (*knot - value).abs() <= KNOT_MATCH)
+            .count();
+        index += want;
+        let existing: Vec<f64> = refined
+            .knots()
+            .iter()
+            .copied()
+            .filter(|knot| (knot - value).abs() <= KNOT_MATCH)
+            .collect();
+        if existing.len() < want {
+            let at = existing.first().copied().unwrap_or(value);
+            refined = curve_knot_insert(&refined, at, want - existing.len()).map_err(|error| {
+                TerminationRefusal(format!("refining a trace curve failed: {error}"))
+            })?;
+        }
+    }
+    Ok(refined)
+}
+
+/// The largest control-point distance between `first` and `second` when
+/// both are one rational curve written on one normalized domain and one
+/// knot vector, or the reason they are not.
+fn same_curve(first: &NurbsCurve, second: &NurbsCurve) -> Result<f64, String> {
+    if first.degree() != second.degree() {
+        return Err(format!(
+            "it has degree {} where the iso-curve has degree {}",
+            second.degree(),
+            first.degree()
+        ));
+    }
+    let (first, second) = (
+        normalized(first).map_err(|refusal| refusal.0)?,
+        normalized(second).map_err(|refusal| refusal.0)?,
+    );
+    let first = refined_to(&first, second.knots()).map_err(|refusal| refusal.0)?;
+    let second = refined_to(&second, first.knots()).map_err(|refusal| refusal.0)?;
+    let knots_match = first.knots().len() == second.knots().len()
+        && first
+            .knots()
+            .iter()
+            .zip(second.knots())
+            .all(|(a, b)| (a - b).abs() <= KNOT_MATCH);
+    if !knots_match {
+        return Err("its knot vector differs from the iso-curve's".to_string());
+    }
+    let (wa, wb) = (first.weights(), second.weights());
+    let (scale_a, scale_b) = (wa[0], wb[0]);
+    let weights_match = wa.iter().zip(wb).all(|(a, b)| {
+        let (a, b) = (a / scale_a, b / scale_b);
+        (a - b).abs() <= WEIGHT_RELATIVE_TOL * a.max(b)
+    });
+    if !weights_match {
+        return Err(
+            "its weights differ from the iso-curve's (another parameterization)".to_string(),
+        );
+    }
+    Ok(first
+        .control_points()
+        .iter()
+        .zip(second.control_points())
+        .map(|(a, b)| (*a - *b).length())
+        .fold(0.0_f64, f64::max))
+}
+
+/// Certify that the existing trace edge is the iso-curve span `piece`
+/// (oriented from the kept vertex to the band vertex), or say why not.
+fn certify_identity(piece: &NurbsCurve, trace: &SupportTrace) -> Result<(), String> {
+    let tol = Tolerance::new().linear;
+    let deviation = match &trace.existing {
+        ExistingTrace::Line => piece
+            .control_points()
+            .iter()
+            .map(|point| {
+                let along = (*point - trace.far).dot(trace.near - trace.far);
+                let beyond = if along < 0.0 {
+                    (*point - trace.far).length()
+                } else if along > (trace.near - trace.far).dot(trace.near - trace.far) {
+                    (*point - trace.near).length()
+                } else {
+                    0.0
+                };
+                super::point_line_distance(*point, trace.far, trace.near).max(beyond)
+            })
+            .fold(0.0_f64, f64::max),
+        ExistingTrace::Curve(existing) => same_curve(piece, existing)?,
+        ExistingTrace::Arc {
+            circle,
+            midpoint,
+            angle,
+        } => {
+            if !(*angle > 0.0 && *angle < std::f64::consts::PI - 1e-6) {
+                return Err(format!(
+                    "it is a circular arc of {angle:.6} rad; only arcs under a half turn are \
+                     compared, as one rational quadratic segment"
+                ));
+            }
+            let (points, weights) = (piece.control_points(), piece.weights());
+            if piece.degree() != 2 || points.len() != 3 {
+                return Err(
+                    "it is a circular arc and its iso-curve span is not one rational quadratic \
+                     segment"
+                        .to_string(),
+                );
+            }
+            // The arc as a rational quadratic with the piece's end weights:
+            // middle point on the bisector at R / cos(θ/2), middle weight
+            // cos(θ/2) · √(w₀ w₂).
+            let half = 0.5 * angle;
+            let bisector = (*midpoint - circle.center())
+                .normalize()
+                .map_err(|error| format!("its arc has no midpoint direction: {error}"))?;
+            let middle = circle.center() + bisector * (circle.radius() / half.cos());
+            let middle_weight = half.cos() * (weights[0] * weights[2]).sqrt();
+            let arc = NurbsCurve::new(
+                2,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                vec![trace.far, middle, trace.near],
+                vec![weights[0], middle_weight, weights[2]],
+            )
+            .map_err(|error| format!("its arc has no rational form: {error}"))?;
+            same_curve(piece, &arc)?
+        }
+        ExistingTrace::Other(kind) => {
+            return Err(format!(
+                "it is a {kind} edge, which is not compared with an iso-curve"
+            ));
+        }
+    };
+    if deviation > tol {
+        return Err(format!(
+            "it departs from the iso-curve through its ends by up to {deviation:.3e} mm \
+             (control net)"
+        ));
+    }
+    Ok(())
 }
 
 /// The iso-curve through the band vertex that carries the whole existing
@@ -255,44 +524,49 @@ fn locate_trace(
     }
     let mut located = Vec::new();
     let mut nearest_miss = f64::INFINITY;
+    let mut uncertified = None;
     for (direction, at, near) in [
         (IsoDirection::U, foot.u, foot.v),
         (IsoDirection::V, foot.v, foot.u),
     ] {
         let curve = iso_curve(surface, direction, at)?;
-        let mut miss: f64 = 0.0;
-        let mut far = None;
-        for (i, point) in std::iter::once(trace.far)
-            .chain(trace.probes.iter().copied())
-            .enumerate()
-        {
-            let Ok(projection) = project_point_to_curve(&curve, point, 1e-12) else {
-                miss = f64::INFINITY;
-                break;
-            };
-            miss = miss.max(projection.distance);
-            if i == 0 {
-                far = Some(projection.parameter);
-            }
+        let Ok(projection) = project_point_to_curve(&curve, trace.far, 1e-12) else {
+            continue;
+        };
+        nearest_miss = nearest_miss.min(projection.distance);
+        if projection.distance > tol.linear {
+            continue;
         }
-        nearest_miss = nearest_miss.min(miss);
-        if let Some(far) = far
-            && miss <= tol.linear
-        {
-            located.push(LocatedTrace {
+        let far = projection.parameter;
+        // The kept trace must be this iso-curve's span from the kept vertex
+        // to the band vertex, by certificate.
+        let (lo, hi) = if far < near { (far, near) } else { (near, far) };
+        if hi - lo <= 1e-12 * (hi.abs().max(lo.abs()).max(1.0)) {
+            continue;
+        }
+        let span = sub_curve(&curve, lo, hi)?;
+        let span = if far > near { span.reversed() } else { span };
+        match certify_identity(&span, trace) {
+            Ok(()) => located.push(LocatedTrace {
                 direction,
                 at,
                 curve,
                 near,
                 far,
-            });
+            }),
+            Err(reason) => uncertified = Some(reason),
         }
     }
     match located.len() {
         1 => Ok(located.remove(0)),
+        0 if nearest_miss <= tol.linear => refuse(format!(
+            "its trace edge on support {index} is not certified to be the iso-curve through \
+             its ends: {}",
+            uncertified.unwrap_or_else(|| "no iso span to compare".to_string())
+        )),
         0 => refuse(format!(
             "its trace on support {index} is not an iso-parametric curve of the carrier (the \
-             nearer iso-curve through the band vertex misses the trace by {nearest_miss:.3e} mm); \
+             nearer iso-curve through the band vertex misses its kept vertex by {nearest_miss:.3e} mm); \
              a general plane section of a NURBS surface has no exact NURBS form, and fitting one \
              would be an approximation"
         )),
@@ -411,10 +685,19 @@ pub(super) fn terminate(
                 start_miss.max(end_miss)
             ));
         }
+        // A span straight to round-off (a ruling, or an iso-line of a
+        // degree-one direction) stays a line; any measurable bow keeps the
+        // exact curve rather than its chord.
+        let scale = 1.0
+            + [trace.far, corner]
+                .iter()
+                .flat_map(|point| [point.x().abs(), point.y().abs(), point.z().abs()])
+                .fold(0.0_f64, f64::max);
+        let flat = STRAIGHT_ROUNDOFF * scale;
         let straight = piece.control_points().iter().all(|point| {
-            super::point_line_distance(*point, trace.far, corner) <= tol.linear
-                && (*point - trace.far).dot(corner - trace.far) >= -tol.linear
-                && (*point - corner).dot(trace.far - corner) >= -tol.linear
+            super::point_line_distance(*point, trace.far, corner) <= flat
+                && (*point - trace.far).dot(corner - trace.far) >= -flat
+                && (*point - corner).dot(trace.far - corner) >= -flat
         });
         geometry.push(if straight {
             TraceGeometry::Line
@@ -461,10 +744,24 @@ pub(super) fn sharp_edge_clear(
             "the sharp line could not be intersected with the end face: {error}"
         ))
     })?;
-    let margin = REENTRY_END_FRACTION * length;
+    let tol = Tolerance::new().linear;
     for hit in hits {
         let along = (hit.point - corner).dot(direction);
-        if along > margin && along < length - margin {
+        // Only the edge's own ends, to the linear tolerance, are not
+        // crossings.
+        if along <= tol || along >= length - tol {
+            continue;
+        }
+        // A root reported beside the corner of an end face the sharp line
+        // grazes (its tangent root, settled a little off): the line stays on
+        // the carrier, to the linear tolerance, all the way from the corner
+        // to it. A separate crossing has the carrier leave the line between.
+        #[allow(clippy::cast_precision_loss)]
+        let grazing = (1..=CONTACT_PROBES).all(|i| {
+            let point = corner + direction * (along * i as f64 / (CONTACT_PROBES + 1) as f64);
+            project_point_to_surface(surface, point, 1e-12).is_ok_and(|foot| foot.distance <= tol)
+        });
+        if !grazing {
             return refuse(format!(
                 "the end face's carrier crosses the restored sharp edge {along:.3e} mm from the \
                  corner, so the edge would pass through it"
@@ -490,26 +787,59 @@ pub(super) struct NurbsEnd {
     pub(super) recuts: [TraceRecut; 2],
 }
 
-/// Interior samples of an edge's own curve over its authoritative domain, or
-/// `None` when the edge carries no parameter authority (a curved edge
-/// without a stored trim).
-fn edge_probes(topo: &Topology, edge: EdgeId) -> Result<Option<Vec<Point3>>, OperationsError> {
+/// The existing trace edge's geometry over its authoritative domain, from
+/// the kept vertex `far` to the band vertex `near`, or why it cannot be
+/// read (a curved edge without a stored trim, or one whose curve does not
+/// run between its vertices).
+fn existing_trace(
+    topo: &Topology,
+    edge: EdgeId,
+    far: Point3,
+    near: Point3,
+) -> Result<Result<ExistingTrace, String>, OperationsError> {
+    let tol = Tolerance::new().linear;
     let data = topo.edge(edge)?;
-    let start = topo.vertex(data.start())?.point();
-    let end = topo.vertex(data.end())?.point();
-    let Ok((t0, t1)) = data.strict_domain() else {
-        return Ok(None);
-    };
-    Ok(Some(
-        (1..=TRACE_PROBES)
-            .map(|i| {
-                #[allow(clippy::cast_precision_loss)]
-                let s = i as f64 / (TRACE_PROBES + 1) as f64;
-                data.curve()
-                    .evaluate_with_endpoints(t0 + (t1 - t0) * s, start, end)
+    let domain = data.strict_domain();
+    Ok(match data.curve() {
+        remus_topology::edge::EdgeCurve::Line => Ok(ExistingTrace::Line),
+        remus_topology::edge::EdgeCurve::NurbsCurve(curve) => {
+            let Ok((t0, t1)) = domain else {
+                return Ok(Err("it has no stored parameter range".to_string()));
+            };
+            match sub_curve(curve, t0.min(t1), t0.max(t1)) {
+                Ok(piece) => {
+                    let (start, end) = piece.domain();
+                    let piece = if (piece.evaluate(start) - far).length()
+                        <= (piece.evaluate(end) - far).length()
+                    {
+                        piece
+                    } else {
+                        piece.reversed()
+                    };
+                    let (start, end) = piece.domain();
+                    if (piece.evaluate(start) - far).length() > tol
+                        || (piece.evaluate(end) - near).length() > tol
+                    {
+                        Err("its curve does not run between its vertices".to_string())
+                    } else {
+                        Ok(ExistingTrace::Curve(piece))
+                    }
+                }
+                Err(refusal) => Err(refusal.0),
+            }
+        }
+        remus_topology::edge::EdgeCurve::Circle(circle) => {
+            let Ok((t0, t1)) = domain else {
+                return Ok(Err("it has no stored parameter range".to_string()));
+            };
+            Ok(ExistingTrace::Arc {
+                circle: circle.clone(),
+                midpoint: circle.evaluate(0.5 * (t0 + t1)),
+                angle: (t1 - t0).abs(),
             })
-            .collect(),
-    ))
+        }
+        other => Ok(ExistingTrace::Other(other.type_tag())),
+    })
 }
 
 /// Read the band's end on the NURBS face `end` and resolve its termination.
@@ -608,16 +938,14 @@ pub(super) fn resolve_nurbs_end(
                 "its trace on support {k} ends on the band at both vertices"
             )));
         }
+        let (near_point, far_point) = (topo.vertex(*near)?.point(), topo.vertex(far)?.point());
+        let existing = existing_trace(topo, *trace_edge, far_point, near_point)?
+            .map_err(|reason| refusal(format!("its trace edge on support {k}: {reason}")))?;
         traces.push(SupportTrace {
             plane: planes[k],
-            near: topo.vertex(*near)?.point(),
-            far: topo.vertex(far)?.point(),
-            probes: edge_probes(topo, *trace_edge)?.ok_or_else(|| {
-                refusal(format!(
-                    "its trace edge on support {k} has no stored parameter range to check \
-                     against the carrier"
-                ))
-            })?,
+            near: near_point,
+            far: far_point,
+            existing,
         });
         recuts.push((*trace_edge, far));
     }

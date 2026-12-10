@@ -15,7 +15,9 @@ historical predecessor-line records, retained for provenance. The
   be iso-parametric curves of its carrier, one in each direction: the sharp
   edge then runs to their crossing, proven on both support planes, and each
   trace runs on to it along the carrier's exact iso-curve, certified in the
-  support plane by its control net. This also covers an end face tangent to a
+  support plane by its control net; the kept trace edge must be that iso
+  span by certificate (control net), not by sampling. This also covers an
+  end face tangent to a
   support, where the sharp line only touches it. Every other NURBS end
   refuses with `Unsupported` naming the measured reason (for example a trace
   that is not iso-parametric, which would need a fitted, approximate curve).
