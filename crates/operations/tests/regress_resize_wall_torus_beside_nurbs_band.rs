@@ -7,9 +7,16 @@
 //! with the block top and the two block-top edges running into it are
 //! rounded R2 in one fillet. An R4 fillet on the block's far top edge
 //! (`x = 60`) then ends against the R2 band along the front top edge
-//! (`y = 0`). The fillet engine refits that whole R2 band, with the corners
-//! at both its ends, as one NURBS face that runs from the boss to the R4
-//! band; the exact R2 cylinder there is gone.
+//! (`y = 0`). The fillet engine of 8edc9cd5 refit that whole R2 band, with
+//! the corners at both its ends, as one NURBS face that runs from the boss
+//! to the R4 band; the exact R2 cylinder there was gone.
+//!
+//! That body is stored as `data/foot_torus_beside_refit_band.arena.json`
+//! (geometry only, built by [`part`] on that engine), so the recognition it
+//! exercises keeps its trigger whatever later fillet engines build there:
+//! keeping the band's straight run exact (esaueng/remus#2301) leaves the
+//! NURBS face local to the boss, and the group reads as before without the
+//! retry below.
 //!
 //! Resizing the boss (Ø45 → Ø46) used to refuse with the plain partial
 //! wall's `move-face does not support face … (torus): face is adjacent to
@@ -24,11 +31,14 @@
 //! which it never reaches.
 //!
 //! With the same edit, an R2 later fillet (equal to the band it meets) and
-//! no later fillet at all both built before; they still do.
+//! no later fillet at all both built before; they still do (built by the
+//! engine as it stands).
 //!
 //! Every resize is checked against the part built from scratch at the new
-//! radius: strict validation, a closed manifold mesh, the same face census,
-//! and the volume to 1e-9.
+//! radius by the engine as it stands: strict validation, a closed manifold
+//! mesh, the same face census, the volume to 1e-9, and every vertex, the
+//! foot torus's trim, its restored sharp arc and the R4 band's side in world
+//! space.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -136,6 +146,16 @@ fn part(topo: &mut Topology, radius: f64, later: Option<f64>) -> SolidId {
         solid = fillet(topo, solid, &far_top, later);
     }
     solid
+}
+
+/// The R4 part as the engine of 8edc9cd5 built it with [`part`]: the
+/// front band refit whole as one NURBS face from the boss to the R4 band.
+fn stored_part(topo: &mut Topology) -> SolidId {
+    remus_io::arena_io::deserialize_solids(
+        include_bytes!("data/foot_torus_beside_refit_band.arena.json"),
+        topo,
+    )
+    .unwrap()[0]
 }
 
 /// The boss wall at `radius`.
@@ -394,12 +414,12 @@ fn assert_matches_fresh(topo: &Topology, resized: SolidId, to: f64, later: Optio
     }
 }
 
-/// The configuration this file is about: after the R4 fillet, a NURBS face
+/// The configuration this file is about: in the stored part, a NURBS face
 /// of the boss's blend group borders both the foot torus and the R4 band.
 #[test]
-fn the_later_fillet_refits_the_band_it_meets_as_nurbs() {
+fn the_stored_part_holds_the_band_refit_whole_as_nurbs() {
     let mut topo = Topology::new();
-    let source = part(&mut topo, RADIUS, Some(LATER));
+    let source = stored_part(&mut topo);
     assert_sound(&topo, source, "source");
     assert_later_band_on_far_side(&topo, source, LATER, "source");
     let [torus] = foot_torus(&topo, source, RADIUS)[..] else {
@@ -425,9 +445,7 @@ fn the_later_fillet_refits_the_band_it_meets_as_nurbs() {
         });
     assert!(
         refit.is_some(),
-        "the R4 fillet no longer refits the R2 band it meets as one NURBS face \
-         reaching from the boss to the R4 band; this file then no longer covers \
-         a NURBS member of the boss's group and needs another way to build one"
+        "the stored part has no NURBS face reaching from the boss to the R4 band"
     );
 }
 
@@ -437,7 +455,7 @@ fn the_later_fillet_refits_the_band_it_meets_as_nurbs() {
 #[test]
 fn the_foot_torus_ends_where_the_wall_meets_the_block_sides() {
     let mut topo = Topology::new();
-    let source = part(&mut topo, RADIUS, Some(LATER));
+    let source = stored_part(&mut topo);
     let wall = boss_wall(&topo, source, RADIUS);
     let cluster = recognize_blend_cluster(&topo, source, wall)
         .unwrap_or_else(|error| panic!("the boss's group is recognized: {error}"));
@@ -460,7 +478,7 @@ fn the_foot_torus_ends_where_the_wall_meets_the_block_sides() {
 fn a_wall_resize_carries_its_foot_torus_beside_the_refit_band() {
     for to in [23.0, 22.0] {
         let mut topo = Topology::new();
-        let source = part(&mut topo, RADIUS, Some(LATER));
+        let source = stored_part(&mut topo);
         let wall = boss_wall(&topo, source, RADIUS);
         let resized = resize_cylindrical_face(&mut topo, source, wall, to)
             .unwrap_or_else(|error| panic!("r{RADIUS} -> r{to} refused: {error}"));
@@ -473,7 +491,7 @@ fn a_wall_resize_carries_its_foot_torus_beside_the_refit_band() {
 fn the_journaled_resize_carries_the_foot_torus_too() {
     let to = 23.0;
     let mut topo = Topology::new();
-    let source = part(&mut topo, RADIUS, Some(LATER));
+    let source = stored_part(&mut topo);
     let wall = boss_wall(&topo, source, RADIUS);
     let resized = resize_cylindrical_face_journaled(&mut topo, source, wall, to)
         .unwrap_or_else(|error| panic!("journaled r{RADIUS} -> r{to} refused: {error}"));
