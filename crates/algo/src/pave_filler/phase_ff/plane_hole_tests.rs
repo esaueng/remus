@@ -2395,13 +2395,14 @@ fn a_hole_near_tangent_inside_a_disc_cap_is_kept() {
 /// `reach` off the wall, `reach` off the cap's plane and at least `reach`
 /// inside the cap's rim. The first `reach` is half the clearance proven for
 /// the lens's middle, which is over half the wall overlap; each level halves
-/// it, down to two fifths of the strict crossing depth (`100 · tol.linear`).
+/// it, and the last steps four linear tolerances.
 ///
 /// With the tool raised 3 the four points of every level lie one in each
 /// combination of the two solids' material. Raised to within 0.001 of the
 /// blank's top (review of #2288), the first steps leave the material both
 /// hold, and no point of the first levels lies in both solids: the ladder
-/// reaches it at the first step under 0.001, and with 1.5e-5 shared at the
+/// reaches it at the first step under 0.001, and with 1.5e-5, 3e-6 (the
+/// re-check: under the first ladder's floor of 4e-6) or 6e-7 shared at the
 /// first step under that.
 ///
 /// A tangent tool, one that misses, and one whose lens is shallower than
@@ -2481,7 +2482,7 @@ fn a_certified_cap_crossing_yields_one_probe_in_each_material_combination() {
         }
         seen
     };
-    let least_reach = 0.4 * 100.0 * tol.linear;
+    let least_reach = 4.0 * tol.linear;
 
     for (r, overlap, degrees) in [
         (5.0, 1e-4, 0.0),
@@ -2508,28 +2509,43 @@ fn a_certified_cap_crossing_yields_one_probe_in_each_material_combination() {
                 "{what}: reach {first:e}"
             );
             let mut levels = 0;
+            let mut last = first;
             while let Some(probes) = crossing.level(levels) {
                 let reach = probes[0].reach;
-                // Halving is exact: bit for bit the first step scaled.
+                // Halving is exact: bit for bit the first step scaled. The
+                // one step that is not a halved one is the least reach.
                 let halved = first * 0.5_f64.powi(levels.try_into().unwrap());
-                assert_eq!(reach.to_bits(), halved.to_bits(), "{what}");
-                assert!(levels == 0 || reach >= least_reach, "{what}: {reach:e}");
+                if halved >= least_reach {
+                    assert_eq!(reach.to_bits(), halved.to_bits(), "{what}");
+                } else {
+                    assert!(
+                        (reach - least_reach).abs() <= 4.0 * f64::EPSILON * least_reach,
+                        "{what}: {reach:e}"
+                    );
+                }
+                assert!(
+                    reach < last || levels == 0,
+                    "{what}: {reach:e} after {last:e}"
+                );
                 assert_eq!(
                     combinations(probes, r, tool, 3.0, &what),
                     [true; 4],
                     "{what}: material combinations at level {levels}"
                 );
+                last = reach;
                 levels += 1;
             }
-            // The last step read is under twice the least reach.
-            let last = first * 0.5_f64.powi((levels - 1).try_into().unwrap());
-            assert!(last < 2.0 * least_reach.max(first), "{what}: {last:e}");
+            // The last step read is the least reach.
+            assert!(
+                (last - least_reach).abs() <= 4.0 * f64::EPSILON * least_reach,
+                "{what}: {last:e}"
+            );
         }
     }
 
     // The tool's cap `shared` below the blank's top: both solids hold only
     // that much above the cap's plane.
-    for shared in [1e-3, 1.5e-5] {
+    for shared in [1e-3, 1.5e-5, 3e-6, 6e-7] {
         let what = format!("{shared:e} shared above the cap");
         let raised = HEIGHT - shared;
         let (tool, both) = pair(5.0, 0.02, 0.0, raised);

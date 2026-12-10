@@ -650,8 +650,9 @@ fn history_returning_cuts_never_hand_back_the_blank() {
 /// for walls overlapping by 0.02), past the 0.001 both cylinders hold, so
 /// none lay in both and the cut came back as the blank again. They are now
 /// read on a ladder toward the crossing. Shared heights run from 0.5 down to
-/// 1e-5, the strict crossing depth; every cut, fuse and intersection is held
-/// to the lens.
+/// 3e-6 (the re-check of #2288: the ladder first stopped at a step of 4e-6,
+/// and cuts sharing 5e-6 and less came back as the blank); every cut, fuse
+/// and intersection is held to the lens.
 #[test]
 fn raised_parallel_booleans_account_for_a_lens_thinner_than_its_width() {
     for (r, overlap, shared, degrees) in [
@@ -662,6 +663,8 @@ fn raised_parallel_booleans_account_for_a_lens_thinner_than_its_width() {
         (5.0, 0.2, 1e-4, 0.0),
         (5.0, 1e-3, 1e-3, 1.875),
         (5.0, 0.02, 1e-5, 0.0),
+        (5.0, 0.02, 5e-6, 0.0),
+        (5.0, 0.02, 3e-6, 0.0),
         (20.0, 0.34, 1e-3, 37.0),
     ] {
         for op in ["cut", "compound_cut", "fuse", "intersect"] {
@@ -679,6 +682,92 @@ fn raised_parallel_booleans_account_for_a_lens_thinner_than_its_width() {
             let result = run_op(&mut topo, op, a, b).unwrap_or_else(|e| panic!("{what}: {e}"));
             assert_no_defect(&topo, result, &what);
             case.check(&topo, result, op, operand, &what);
+        }
+    }
+}
+
+/// The re-check of #2288: the cylinders sharing a slab a few tolerances
+/// thick, down to 6e-7, just over the five tolerances the ladder's last step
+/// decides (under ten, the distance at which assembly welds two vertices,
+/// the slab's two faces cannot both be built). Each entry point builds the
+/// lens or refuses with both operands as they were; none hands back the
+/// blank as the cut, an operand as the union, or a body without the lens as
+/// the intersection.
+#[test]
+fn a_slab_a_few_tolerances_thick_is_built_or_refused() {
+    use remus_operations::boolean::{boolean_with_entity_evolution, boolean_with_evolution};
+    use remus_operations::journal_ops::boolean_journaled_with_operation;
+
+    for (r, overlap, degrees) in [(5.0, 0.02, 0.0), (5.0, 0.2, 181.0), (20.0, 0.34, 37.0)] {
+        for shared in [2e-6, 1e-6, 6e-7] {
+            let mut case = LensCase {
+                r,
+                dz: 0.0,
+                overlap,
+                degrees,
+            };
+            case.dz = case.height() - shared;
+            for op in ["cut", "fuse", "intersect"] {
+                for entry in [
+                    "boolean",
+                    "compound",
+                    "entity evolution",
+                    "face evolution",
+                    "journaled",
+                ] {
+                    let what = format!(
+                        "{entry} {op} r={r} overlap={overlap:e} sharing {shared:e} at {degrees}°"
+                    );
+                    let kind = match op {
+                        "cut" => BooleanOp::Cut,
+                        "fuse" => BooleanOp::Fuse,
+                        _ => BooleanOp::Intersect,
+                    };
+                    let mut topo = Topology::new();
+                    let (a, b) = case.operands(&mut topo);
+                    let operand = mass_properties(&topo, a).unwrap().mass;
+                    let result = match (entry, op) {
+                        ("boolean", _) => run_op(&mut topo, op, a, b),
+                        ("compound", "cut") => run_op(&mut topo, "compound_cut", a, b),
+                        ("compound", "fuse") => run_op(&mut topo, "fuse_solids", a, b),
+                        ("compound", _) => continue,
+                        ("entity evolution", _) => {
+                            boolean_with_entity_evolution(&mut topo, kind, a, b)
+                                .map(|(solid, _)| solid)
+                        }
+                        ("face evolution", _) => {
+                            boolean_with_evolution(&mut topo, kind, a, b).map(|(solid, _)| solid)
+                        }
+                        _ => boolean_journaled_with_operation(&mut topo, kind, a, b)
+                            .map(|journaled| journaled.solid),
+                    };
+                    match result {
+                        Ok(result) => {
+                            let lens_volume = case.lens_volume();
+                            let seen = lens_seen(
+                                op,
+                                operand,
+                                mass_properties(&topo, result).unwrap().mass,
+                            );
+                            assert!(
+                                (seen - lens_volume).abs() <= 0.25 * lens_volume,
+                                "{what}: lens volume {seen:e}, expected {lens_volume:e}"
+                            );
+                            assert_no_defect(&topo, result, &what);
+                        }
+                        Err(_) => {
+                            for (solid, name) in [(a, "blank"), (b, "tool")] {
+                                let volume = mass_properties(&topo, solid).unwrap().mass;
+                                assert!(
+                                    ((volume - operand) / operand).abs() < 1e-12,
+                                    "{what}: the {name} changed under a refusal"
+                                );
+                                assert!(validate_solid(&topo, solid).unwrap().issues.is_empty());
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

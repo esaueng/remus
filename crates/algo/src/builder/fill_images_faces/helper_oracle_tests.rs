@@ -341,6 +341,7 @@ fn wall_rims(origin: Point3, r: f64, z0: f64, z1: f64) -> Vec<Option<BoundaryArc
                 seam,
                 true,
                 Some((0.3, 0.3 + TAU)),
+                true,
             ))
         })
         .collect()
@@ -1538,23 +1539,29 @@ fn only_wires_of_lines_and_trimmed_circular_arcs_are_read_exactly() {
 /// was kept. The square `[0, 10]²` with a radius-1 hole about `(1, 5)`
 /// joined at `(0, 5)`: the hole is void and the rest is material, for the
 /// hole's edge stored either way round and the outline traversed either way,
-/// with its trim ascending, descending or absent (no trim on a closed circle
-/// in a wire of several edges leaves the wire to its polygon).
+/// with its trim ascending, descending or absent. Without a trim the circle
+/// runs in its own sense as the wire takes the edge (the re-check of #2288:
+/// left to its polygon, a section inside the hole but past one of the
+/// polygon's chords was kept as material). A stored trim that is not a whole
+/// turn names no direction, and leaves the wire to its polygon.
 #[test]
 fn a_round_hole_spliced_into_the_outline_is_void() {
     const TOL: f64 = 1e-7;
     // (the circle's normal is +z, the wire takes the edge forward, the
-    // stored trim ascends); each takes the hole clockwise seen from +z.
-    let layouts: [(bool, bool, Option<bool>); 6] = [
-        (true, false, Some(true)),
-        (false, true, Some(true)),
-        (true, true, Some(false)),
-        (false, false, Some(false)),
+    // stored trim's sweep from the touching vertex, negative for a
+    // descending one); each takes the hole clockwise seen from +z.
+    let layouts: [(bool, bool, Option<f64>); 7] = [
+        (true, false, Some(TAU)),
+        (false, true, Some(TAU)),
+        (true, true, Some(-TAU)),
+        (false, false, Some(-TAU)),
         // No stored trim.
         (true, false, None),
         (false, true, None),
+        // A stored trim that is not a whole turn.
+        (false, true, Some(PI)),
     ];
-    for (layout, &(plus_z, forward, ascending)) in layouts.iter().enumerate() {
+    for (layout, &(plus_z, forward, sweep)) in layouts.iter().enumerate() {
         for outline_reversed in [false, true] {
             let what = format!("layout {layout}, outline reversed = {outline_reversed}");
             let mut topo = Topology::new();
@@ -1567,13 +1574,14 @@ fn a_round_hole_spliced_into_the_outline_is_void() {
                 (hole.evaluate(seam) - touch).length() < 1e-12,
                 "{what}: fixture seam"
             );
-            let trim = ascending.map(|ascending| {
-                if ascending {
-                    (seam, seam + TAU)
+            let trim = sweep.map(|sweep| {
+                if sweep > 0.0 {
+                    (seam, seam + sweep)
                 } else {
-                    (seam + TAU, seam)
+                    (seam - sweep, seam)
                 }
             });
+            let whole_turn = sweep.is_none_or(|sweep| sweep.abs().to_bits() == TAU.to_bits());
             let corners = [
                 Point3::new(0.0, 0.0, 0.0),
                 Point3::new(10.0, 0.0, 0.0),
@@ -1618,7 +1626,7 @@ fn a_round_hole_spliced_into_the_outline_is_void() {
             let material = PlaneMaterial::new(&topo, topo.face(face).unwrap(), TOL).unwrap();
             assert_eq!(
                 material.outer.exact.is_some(),
-                trim.is_some(),
+                whole_turn,
                 "{what}: read on its curves"
             );
             for (x, y) in [(1.0, 5.0), (1.5, 5.3), (0.3, 5.0), (1.0, 5.9)] {
@@ -1650,6 +1658,38 @@ fn a_round_hole_spliced_into_the_outline_is_void() {
             assert!(
                 curved_section_misses_material(&material, &section),
                 "{what}: a section in the hole"
+            );
+            // Review of #2288: so does one between the rim and a chord of its
+            // 96-gon. The polygon starts at the touching vertex (angle π
+            // about the hole's centre), so a chord's middle stands 1.875°
+            // from +x, 5.35e-4 inside the rim; the section, of radius 5e-5,
+            // is centred 2e-4 inside it. Left to the polygon it lay in the
+            // material.
+            let middle = (TAU / 192.0).sin_cos();
+            let centre = (
+                (1.0 - 2e-4_f64).mul_add(middle.1, 1.0),
+                (1.0 - 2e-4_f64).mul_add(middle.0, 5.0),
+            );
+            let chord = {
+                let (a, b) = (
+                    Point3::new(2.0, 5.0, 0.0),
+                    Point3::new(1.0 + (TAU / 96.0).cos(), 5.0 + (TAU / 96.0).sin(), 0.0),
+                );
+                Point3::new(0.5 * (a.x() + b.x()), 0.5 * (a.y() + b.y()), 0.0)
+            };
+            let past_the_chord = ((centre.0 - 1.0).hypot(centre.1 - 5.0)
+                - (chord.x() - 1.0).hypot(chord.y() - 5.0))
+            .min(1.0 - (centre.0 - 1.0).hypot(centre.1 - 5.0));
+            assert!(
+                past_the_chord > 1.5e-4,
+                "{what}: fixture, the section stands between the chord and the rim"
+            );
+            let near_the_rim: Vec<Point3> = (0..8)
+                .map(|k| polar(centre, 0.0, 5e-5, TAU * f64::from(k) / 8.0))
+                .collect();
+            assert!(
+                !whole_turn || curved_section_misses_material(&material, &near_the_rim),
+                "{what}: a section between the rim and a chord"
             );
         }
     }

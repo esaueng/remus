@@ -5215,20 +5215,22 @@ fn closed_circle_enters_plane_face(
                     circle.center(),
                     circle.radius(),
                     unit_normal,
-                    LEAST_REACH_OF_DEPTH * depth,
+                    LEAST_REACH_IN_TOLERANCES * tol.linear,
                 )
             })
             .collect(),
     )
 }
 
-/// The shortest step a certified crossing's points are read at, as a
-/// fraction of the strict crossing depth (see
-/// [`crate::gfa::CrossingProbes::least_reach`]). The steps halve, so the
-/// last one read lies between this and twice it: under the depth with room
-/// for the reader's on-boundary band (a quarter of the step), and never
-/// inside material thinner than half the depth.
-const LEAST_REACH_OF_DEPTH: f64 = 0.4;
+/// The shortest step a certified crossing's points are read at, in linear
+/// tolerances (see [`crate::gfa::CrossingProbes::least_reach`]): the reader's
+/// on-boundary band is a quarter of the step, and a band under one tolerance
+/// would decide a point nearer a face than the face is known. The crossing
+/// certificate bounds the lens across the wall (the strict depth), not along
+/// the plane's normal, where the partner may end a few tolerances off the
+/// plane: a floor tied to the depth (two fifths of it, `4e-6`) passed the
+/// blank as the cut by a tool sunk `3e-6` into it.
+const LEAST_REACH_IN_TOLERANCES: f64 = 4.0;
 
 /// The points beside a certified crossing at which a result is held to its
 /// operands (see [`crate::gfa::CrossingProbes`]).

@@ -114,7 +114,7 @@ pub struct MaterialProbe {
 /// The points are therefore read on a ladder ([`CrossingProbes::level`]),
 /// the steps halved toward the crossing until the four lie in four
 /// different combinations of the operands or the step reaches
-/// [`least_reach`](Self::least_reach).
+/// [`least_reach`](Self::least_reach), which is read last.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CrossingProbes {
     /// The certified crossing: a point of both faces.
@@ -124,11 +124,16 @@ pub struct CrossingProbes {
     /// The first step off the planar face, along its normal, as long as
     /// `across`.
     pub off: Vec3,
-    /// The shortest step read: two fifths of the strict crossing depth, so
-    /// material at least that depth thick in every direction beside the
-    /// crossing holds a point of the ladder clear of its faces, and what
-    /// lies thinner (a contact within the section tolerances) is never
-    /// read as material.
+    /// The shortest step read, and the last: four linear tolerances, the
+    /// least at which the reader's on-boundary band (a quarter of the step)
+    /// is still a whole tolerance, so no point is decided nearer a face than
+    /// the faces themselves are known. Material more than five tolerances
+    /// thick in every direction beside the crossing then holds a point of
+    /// the ladder clear of its faces by that band; what lies thinner is a
+    /// contact within the tolerances and is never read as material. (The
+    /// first ladder stopped at two fifths of the strict crossing depth,
+    /// `4e-6`: a tool sunk `3e-6` into the blank's top came back from an
+    /// exact cut as the blank.)
     pub least_reach: f64,
 }
 
@@ -137,22 +142,33 @@ impl CrossingProbes {
     pub const MAX_LEVELS: u32 = 64;
 
     /// The four probes of `level`: the crossing stepped by `across` and by
-    /// `off`, either way each, both steps halved `level` times. `None` past
-    /// the last level, where the step would be shorter than
-    /// [`least_reach`](Self::least_reach), and for steps that are not
-    /// finite. Level 0 always exists for a finite, positive first step.
+    /// `off`, either way each, both steps halved `level` times. Where a
+    /// halved step would be shorter than [`least_reach`](Self::least_reach)
+    /// and the step before it was longer, the level steps the least reach
+    /// itself, and is the last: a ladder that only halved stopped anywhere
+    /// between the least reach and twice it. `None` past the last level and
+    /// for steps that are not finite. Level 0 always exists for a finite,
+    /// positive first step.
     #[must_use]
     pub fn level(&self, level: u32) -> Option<[MaterialProbe; 4]> {
         if level >= Self::MAX_LEVELS {
             return None;
         }
-        let scale = 0.5_f64.powi(i32::try_from(level).ok()?);
+        let halved = |level: u32| Some(0.5_f64.powi(i32::try_from(level).ok()?));
         let (along, normal) = (self.across.length(), self.off.length());
         if !along.is_finite() || !normal.is_finite() {
             return None;
         }
-        let reach = along.min(normal) * scale;
-        if reach <= 0.0 || (level > 0 && reach < self.least_reach) {
+        let first = along.min(normal);
+        let mut scale = halved(level)?;
+        if level > 0 && first * scale < self.least_reach {
+            if first * halved(level - 1)? <= self.least_reach {
+                return None;
+            }
+            scale = self.least_reach / first;
+        }
+        let reach = first * scale;
+        if reach.is_nan() || reach <= 0.0 {
             return None;
         }
         let (across, off) = (self.across * scale, self.off * scale);
@@ -2570,8 +2586,9 @@ mod drop_scope_tests {
     }
 
     /// The ladder of one crossing, by hand: level `k` steps `2⁻ᵏ` of the
-    /// first step either way along each direction, and the last level is
-    /// the last whose step is no shorter than the least reach.
+    /// first step either way along each direction while that is no shorter
+    /// than the least reach, and the last level steps the least reach
+    /// itself.
     #[test]
     fn a_crossings_ladder_halves_its_steps_down_to_the_least_reach() {
         let crossing = CrossingProbes {
@@ -2605,16 +2622,42 @@ mod drop_scope_tests {
                 .map(|probes| probes.map(|p| p.reach.to_bits()));
             assert_eq!(reaches, Some([reach.to_bits(); 4]), "level {level}");
         }
-        // 0.0625 is under the least reach.
-        assert_eq!(crossing.level(3), None);
+        // 0.0625 is under the least reach, which is stepped instead, last.
+        assert_eq!(
+            points(3),
+            Some([
+                Point3::new(3.9, 0.0, 10.1),
+                Point3::new(3.9, 0.0, 9.9),
+                Point3::new(4.1, 0.0, 10.1),
+                Point3::new(4.1, 0.0, 9.9),
+            ])
+        );
+        let last = crossing
+            .level(3)
+            .map(|probes| probes.map(|p| p.reach.to_bits()));
+        assert_eq!(last, Some([0.1_f64.to_bits(); 4]));
+        assert_eq!(crossing.level(4), None);
+        assert_eq!(crossing.level(5), None);
 
-        // A first step already under the least reach is still read once.
-        let short = CrossingProbes {
-            least_reach: 1.0,
+        // A halved step that is the least reach is the last: nothing is
+        // read twice.
+        let exact = CrossingProbes {
+            least_reach: 0.125,
             ..crossing
         };
-        assert!(short.level(0).is_some());
-        assert_eq!(short.level(1), None);
+        assert!(exact.level(2).is_some());
+        assert_eq!(exact.level(3), None);
+
+        // A first step already at or under the least reach is still read
+        // once, and only once.
+        for least_reach in [0.5, 1.0] {
+            let short = CrossingProbes {
+                least_reach,
+                ..crossing
+            };
+            assert!(short.level(0).is_some(), "{least_reach}");
+            assert_eq!(short.level(1), None, "{least_reach}");
+        }
 
         // No level for steps that are not finite or have no length, and
         // none past the level cap however small the least reach.

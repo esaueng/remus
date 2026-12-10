@@ -3687,8 +3687,8 @@ fn arc_segment_crossings(
 
 /// A curved boundary edge of the face being clipped: its curve, oriented
 /// start/end points, whether it is closed by vertex identity (a full rim),
-/// and its oriented trim.
-type BoundaryArc = (EdgeCurve, Point3, Point3, bool, Option<(f64, f64)>);
+/// its oriented trim, and whether the wire takes the edge forward.
+type BoundaryArc = (EdgeCurve, Point3, Point3, bool, Option<(f64, f64)>, bool);
 
 /// Whether a section segment lies in a curved face, judged by the boundary
 /// arcs its EXTENSION meets.
@@ -3723,7 +3723,7 @@ fn segment_between_boundary_arcs(
     let reach = boundary_arcs
         .iter()
         .flatten()
-        .filter_map(|(curve, _, _, _, _)| match curve {
+        .filter_map(|(curve, _, _, _, _, _)| match curve {
             EdgeCurve::Circle(c) => Some((c.center() - line_start).length() + c.radius()),
             EdgeCurve::Line
             | EdgeCurve::NurbsCurve(_)
@@ -3741,7 +3741,7 @@ fn segment_between_boundary_arcs(
     let ext_end = line_end + unit * reach;
     let t_eps = tol / line_len;
     let (mut before, mut after) = (false, false);
-    for (curve, asp, aep, closed, trim) in boundary_arcs.iter().flatten() {
+    for (curve, asp, aep, closed, trim, _) in boundary_arcs.iter().flatten() {
         for (p, _) in arc_segment_crossings(
             curve, *asp, *aep, *closed, *trim, ext_start, ext_end, tol, None,
         ) {
@@ -3789,7 +3789,8 @@ fn wire_boundary(topo: &Topology, wire_id: remus_topology::wire::WireId) -> Opti
     // clipped to the TRUE arc rather than its chord.
     let edges = wire.edges();
     let mut boundary_segments: Vec<(Point3, Point3)> = Vec::with_capacity(edges.len());
-    // (curve, oriented start/end points, closed-by-vertex-identity, trim)
+    // (curve, oriented start/end points, closed-by-vertex-identity, trim,
+    // taken forward)
     let mut boundary_arcs: Vec<Option<BoundaryArc>> = Vec::with_capacity(edges.len());
     for oe in edges {
         let edge = topo.edge(oe.edge()).ok()?;
@@ -3802,14 +3803,28 @@ fn wire_boundary(topo: &Topology, wire_id: remus_topology::wire::WireId) -> Opti
                 let trim = edge
                     .trim()
                     .map(|(t0, t1)| if oe.is_forward() { (t0, t1) } else { (t1, t0) });
-                boundary_arcs.push(Some((edge.curve().clone(), sp, ep, closed, trim)));
+                boundary_arcs.push(Some((
+                    edge.curve().clone(),
+                    sp,
+                    ep,
+                    closed,
+                    trim,
+                    oe.is_forward(),
+                )));
             }
             EdgeCurve::NurbsCurve(_) => {
                 let closed = oe.oriented_start(edge) == oe.oriented_end(edge);
                 let trim = edge
                     .trim()
                     .map(|(t0, t1)| if oe.is_forward() { (t0, t1) } else { (t1, t0) });
-                boundary_arcs.push(Some((edge.curve().clone(), sp, ep, closed, trim)));
+                boundary_arcs.push(Some((
+                    edge.curve().clone(),
+                    sp,
+                    ep,
+                    closed,
+                    trim,
+                    oe.is_forward(),
+                )));
             }
             // A straight edge already equals its chord and contributes no
             // beyond-the-chord crossing; the chord segment in
@@ -3835,7 +3850,7 @@ fn wire_arc_polygon(
     let mut poly = Vec::new();
     for (seg_idx, (sp, ep)) in boundary_segments.iter().enumerate() {
         poly.push(frame.project(*sp));
-        if let Some((curve, asp, aep, closed, trim)) = &boundary_arcs[seg_idx] {
+        if let Some((curve, asp, aep, closed, trim, _)) = &boundary_arcs[seg_idx] {
             // Dense sampling: at 12 samples an r=4 quarter-arc's chord
             // sagitta is ~0.14 — larger than the ~0.1 mm groove-mouth
             // slivers this polygon must classify. 96 samples keep the
@@ -3913,14 +3928,18 @@ struct MaterialLoop {
 /// open arc stores no trim, or when an arc read from its trim does not run
 /// between the wire's own vertices within `band`.
 ///
-/// A closed circle is one turn in the direction the wire takes it, read
-/// from its oriented trim: the test sums a winding number, so a round hole
-/// written into an outline (taken against the outline's turn, see
-/// `face_splitter::outline_touch`) must count against it. Read in its
-/// circle's own sense whichever way the wire ran, such a hole wound twice
-/// and read as material. A closed circle that stores no trim, or one that
-/// is not a whole turn within `band`, is read only when it is the whole
-/// wire, where the direction decides nothing; otherwise `None`.
+/// A closed circle is one turn in the direction the wire takes it: the test
+/// sums a winding number, so a round hole written into an outline (taken
+/// against the outline's turn, see `face_splitter::outline_touch`) must
+/// count against it. Read in its circle's own sense whichever way the wire
+/// ran, such a hole wound twice and read as material. The direction is the
+/// oriented trim's where the edge stores a whole turn, and the circle's own
+/// sense as the wire takes the edge (forward, or against it) where it stores
+/// none: left to the chord polygon, a section inside such a hole but past
+/// one of its chords read as material. A stored trim that is not a whole
+/// turn within `band` names no direction: the circle is then read only when
+/// it is the whole wire, where the direction decides nothing; otherwise
+/// `None`.
 fn exact_loop_edges(
     segments: &[(Point3, Point3)],
     arcs: &[Option<BoundaryArc>],
@@ -3933,7 +3952,7 @@ fn exact_loop_edges(
         .iter()
         .zip(arcs)
         .map(|(&(start, end), arc)| {
-            let Some((curve, arc_start, arc_end, closed, trim)) = arc else {
+            let Some((curve, arc_start, arc_end, closed, trim, forward)) = arc else {
                 return Some(PlanarLoopEdge::Segment(
                     frame.project(start),
                     frame.project(end),
@@ -3946,10 +3965,11 @@ fn exact_loop_edges(
                 use std::f64::consts::TAU;
                 let whole_turn = trim
                     .filter(|&(t0, t1)| ((t1 - t0).abs() - TAU).abs() * circle.radius() <= band);
-                let turn = match whole_turn {
-                    Some((t0, t1)) => TAU.copysign(t1 - t0),
-                    None if segments.len() == 1 => TAU,
-                    None => return None,
+                let turn = match (whole_turn, trim) {
+                    (Some((t0, t1)), _) => TAU.copysign(t1 - t0),
+                    _ if segments.len() == 1 => TAU,
+                    (None, None) => TAU.copysign(if *forward { 1.0 } else { -1.0 }),
+                    (None, Some(_)) => return None,
                 };
                 let seam = circle.project(*arc_start);
                 let at = |t: f64| circle.evaluate(turn.mul_add(t, seam));
@@ -4167,7 +4187,7 @@ fn clip_line_to_face_extent(
         // chord crossing the existing cases rely on — it only reaches farther
         // out when the arc genuinely does. Arcs the line misses contribute
         // nothing (the lip-cut sections that graze a corner chord keep working).
-        if let Some((curve, asp, aep, closed, trim)) = &boundary_arcs[seg_idx] {
+        if let Some((curve, asp, aep, closed, trim, _)) = &boundary_arcs[seg_idx] {
             // Intersect the arc with the EXTENDED line, not just the segment: a
             // section whose FF-clipped endpoint lies in the sliver between a
             // convex arc and its chord (the slot walls crossing a socket-edge
