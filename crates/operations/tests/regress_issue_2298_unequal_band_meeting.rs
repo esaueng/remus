@@ -1,0 +1,379 @@
+//! Issue #2298: a larger round meeting an R2 band on a filleted boss corner.
+//!
+//! The authored part: a 30 × 18 × 18 block with an R6 boss 28 tall standing
+//! on its `x = 0, y = 0` corner edge, filleted at R2 along the boss seam
+//! (both vertical junction lines and the shoulder arc on the block's top)
+//! and along the block's two top edges beside the boss: the five-edge
+//! fillet of the report. A later round on the block's far top edge
+//! (`x = 30`) ends against the front top edge's R2 band.
+//!
+//! Only the larger round's order differs from the R2 bands': the blend-group
+//! route that takes it (`fillet_through_blend_group`) removes the group to
+//! sharp and fillets again in the planner's order (concave first, then
+//! larger radii first), so the front top edge's band is rebuilt after the
+//! larger round and wraps its end: down the block's vertical corner, round
+//! the larger round's end as a torus, along the top edge as a cylinder, and
+//! up onto the seam band. `planner_order` builds that order directly. The
+//! late order itself is refused on this authored part before it gets there:
+//! the group removal cannot restore the seam band's foot on the merged
+//! bottom face ("the sharp parent is ambiguous"), a separate limit.
+//!
+//! The ridge-chain builder walked that whole band as one NURBS surface
+//! except its first straight run (the vertical corner): the exact R2
+//! cylinder along the top edge was gone, a bspline face grown in its place.
+//! Both direct edits of the report were then refused, as reported:
+//!
+//! * `move_faces` on the `x = 30` side face: "blend end face … is a nurbs
+//!   surface; exact removal of a band ending on curved geometry needs a
+//!   curved-carrier sharp termination", the larger round ending on the
+//!   walked band;
+//! * `resize_cylindrical_face` on the boss wall: "move-face does not
+//!   support face … (torus): face is adjacent to selected move boundary
+//!   edge …", the shoulder torus at the boss's foot.
+//!
+//! The band now keeps every run with a closed form exact, wherever it falls
+//! along the march (`remus_blend::ridge_chain`): only the climb onto the
+//! seam band is walked. Both edits then take today's exact routes. With R2
+//! made later in place of the larger round (equal radii, the report's
+//! control) both edits build, as they did.
+
+#![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+
+use remus_math::vec::{Point3, Vec3};
+use remus_operations::blend_ops::{blend_failure_code, fillet_cascade};
+use remus_operations::boolean::{BooleanOp, boolean};
+use remus_operations::measure::solid_volume;
+use remus_operations::primitives::{make_box, make_cylinder};
+use remus_operations::push_pull::{move_faces, resize_cylindrical_face};
+use remus_operations::tessellate::{
+    TriangleMesh, boundary_edge_count, non_manifold_edge_count, tessellate_solid,
+};
+use remus_topology::Topology;
+use remus_topology::edge::EdgeId;
+use remus_topology::explorer::{solid_edges, solid_faces};
+use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::solid::SolidId;
+
+const BOSS: f64 = 6.0;
+const BOSS_HEIGHT: f64 = 28.0;
+const BLOCK: (f64, f64, f64) = (30.0, 18.0, 18.0);
+/// The five-edge fillet's radius.
+const SMALL: f64 = 2.0;
+
+fn edge_ends(topo: &Topology, edge: EdgeId) -> (Point3, Point3) {
+    let data = topo.edge(edge).unwrap();
+    (
+        topo.vertex(data.start()).unwrap().point(),
+        topo.vertex(data.end()).unwrap().point(),
+    )
+}
+
+fn find_edge(topo: &Topology, solid: SolidId, a: Point3, b: Point3) -> EdgeId {
+    solid_edges(topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&edge| {
+            let (start, end) = edge_ends(topo, edge);
+            ((start - a).length() < 1e-6 && (end - b).length() < 1e-6)
+                || ((start - b).length() < 1e-6 && (end - a).length() < 1e-6)
+        })
+        .unwrap_or_else(|| panic!("edge {a:?} -- {b:?}"))
+}
+
+/// The boss on the block's corner edge.
+fn sharp_body(topo: &mut Topology) -> SolidId {
+    let boss = make_cylinder(topo, BOSS, BOSS_HEIGHT).unwrap();
+    let block = make_box(topo, BLOCK.0, BLOCK.1, BLOCK.2).unwrap();
+    boolean(topo, BooleanOp::Fuse, boss, block).unwrap()
+}
+
+/// The boss seam: both vertical junction lines and the shoulder arc.
+fn seam(topo: &Topology, solid: SolidId) -> Vec<EdgeId> {
+    let p = Point3::new;
+    vec![
+        find_edge(topo, solid, p(BOSS, 0.0, 0.0), p(BOSS, 0.0, BLOCK.2)),
+        find_edge(topo, solid, p(BOSS, 0.0, BLOCK.2), p(0.0, BOSS, BLOCK.2)),
+        find_edge(topo, solid, p(0.0, BOSS, BLOCK.2), p(0.0, BOSS, 0.0)),
+    ]
+}
+
+/// The block's top edge at `x = BLOCK.0`, from wherever it now starts.
+fn far_top_edge(topo: &Topology, solid: SolidId) -> EdgeId {
+    let found: Vec<EdgeId> = solid_edges(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&edge| {
+            let (a, b) = edge_ends(topo, edge);
+            [a, b]
+                .iter()
+                .all(|q| (q.x() - BLOCK.0).abs() < 1e-9 && (q.z() - BLOCK.2).abs() < 1e-9)
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "one far top edge");
+    found[0]
+}
+
+fn fillet(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    radius: f64,
+    label: &str,
+) -> SolidId {
+    let result = fillet_cascade(topo, solid, edges, radius)
+        .unwrap_or_else(|e| panic!("{label}: {}: {e}", blend_failure_code(&e)));
+    assert!(result.failed.is_empty(), "{label}: partial fillet");
+    result.solid
+}
+
+/// The report's five-edge R2 fillet round the junction, then `later` on the
+/// far top edge.
+fn late_order(later: f64) -> (Topology, SolidId) {
+    let mut topo = Topology::new();
+    let body = sharp_body(&mut topo);
+    let p = Point3::new;
+    let mut five = seam(&topo, body);
+    five.push(find_edge(
+        &topo,
+        body,
+        p(BOSS, 0.0, BLOCK.2),
+        p(BLOCK.0, 0.0, BLOCK.2),
+    ));
+    five.push(find_edge(
+        &topo,
+        body,
+        p(0.0, BOSS, BLOCK.2),
+        p(0.0, BLOCK.1, BLOCK.2),
+    ));
+    let rounded = fillet(&mut topo, body, &five, SMALL, "five-edge R2");
+    let far = far_top_edge(&topo, rounded);
+    let solid = fillet(&mut topo, rounded, &[far], later, "later round");
+    (topo, solid)
+}
+
+/// The same fillets in the blend group's planner order: the seam, the far
+/// top edge at `later`, then the two top edges beside the boss.
+fn planner_order(later: f64) -> (Topology, SolidId) {
+    let mut topo = Topology::new();
+    let body = sharp_body(&mut topo);
+    let seam = seam(&topo, body);
+    let seamed = fillet(&mut topo, body, &seam, SMALL, "seam");
+    let far = far_top_edge(&topo, seamed);
+    let rounded = fillet(&mut topo, seamed, &[far], later, "far round");
+    let p = Point3::new;
+    let front = find_edge(
+        &topo,
+        rounded,
+        p(BOSS + SMALL, 0.0, BLOCK.2),
+        p(BLOCK.0 - later, 0.0, BLOCK.2),
+    );
+    let side = find_edge(
+        &topo,
+        rounded,
+        p(0.0, BOSS + SMALL, BLOCK.2),
+        p(0.0, BLOCK.1, BLOCK.2),
+    );
+    let solid = fillet(&mut topo, rounded, &[front, side], SMALL, "top edges");
+    (topo, solid)
+}
+
+fn mesh_volume(mesh: &TriangleMesh) -> f64 {
+    let origin = mesh.positions[0];
+    mesh.indices
+        .chunks(3)
+        .map(|tri| {
+            let a = mesh.positions[tri[0] as usize] - origin;
+            let b = mesh.positions[tri[1] as usize] - origin;
+            let c = mesh.positions[tri[2] as usize] - origin;
+            a.dot(b.cross(c)) / 6.0
+        })
+        .sum()
+}
+
+/// Both validators clean, a watertight manifold mesh, and the API volume
+/// within 1e-4 of the mesh's.
+fn verify(topo: &Topology, solid: SolidId, label: &str) {
+    let report = remus_operations::validate::validate_solid(topo, solid).unwrap();
+    assert!(report.is_valid(), "{label}: {:?}", report.issues);
+    let strict = remus_check::validate::validate_solid(
+        topo,
+        solid,
+        &remus_check::validate::ValidateOptions::default(),
+    )
+    .unwrap();
+    assert!(strict.is_valid(), "{label}: {:?}", strict.issues);
+    let volume = solid_volume(topo, solid, 5e-4).unwrap();
+    let mesh = tessellate_solid(topo, solid, 2e-3).unwrap();
+    assert_eq!(boundary_edge_count(&mesh), 0, "{label}: open mesh");
+    assert_eq!(
+        non_manifold_edge_count(&mesh),
+        0,
+        "{label}: non-manifold mesh"
+    );
+    let independent = mesh_volume(&mesh);
+    assert!(
+        (independent - volume).abs() <= 1e-4 * volume,
+        "{label}: mesh volume {independent} vs {volume}"
+    );
+}
+
+fn parallel(a: Vec3, b: Vec3) -> bool {
+    1.0 - a.normalize().unwrap().dot(b.normalize().unwrap()).abs() < 1e-12
+}
+
+/// How many cylinder faces of `radius` have their axis along `axis` through
+/// `through`.
+fn cylinders(topo: &Topology, solid: SolidId, radius: f64, axis: Vec3, through: Point3) -> usize {
+    solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&face| match topo.face(face).unwrap().surface() {
+            FaceSurface::Cylinder(c) => {
+                let off = through - c.origin();
+                let off = off - c.axis() * off.dot(c.axis());
+                (c.radius() - radius).abs() < 1e-9
+                    && parallel(c.axis(), axis)
+                    && off.length() < 1e-9
+            }
+            _ => false,
+        })
+        .count()
+}
+
+fn nurbs_faces(topo: &Topology, solid: SolidId) -> usize {
+    solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Nurbs(_)))
+        .count()
+}
+
+/// The block's planar `x = BLOCK.0` side face.
+fn side_face(topo: &Topology, solid: SolidId) -> FaceId {
+    let found: Vec<FaceId> = solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&face| match topo.face(face).unwrap().surface() {
+            FaceSurface::Plane { normal, d } => {
+                normal.x().abs() > 1.0 - 1e-12 && (d.abs() - BLOCK.0).abs() < 1e-9
+            }
+            _ => false,
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "one far side face");
+    found[0]
+}
+
+/// The boss's cylindrical wall.
+fn boss_wall(topo: &Topology, solid: SolidId) -> FaceId {
+    let found: Vec<FaceId> = solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&face| {
+            matches!(topo.face(face).unwrap().surface(),
+                FaceSurface::Cylinder(c) if (c.radius() - BOSS).abs() < 1e-9)
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "one boss wall");
+    found[0]
+}
+
+/// Offset the far side face by +1 and resize the boss from Ø12 to Ø13:
+/// both must build valid solids.
+fn assert_edits_build(topo: &Topology, solid: SolidId, label: &str) {
+    let mut moved = topo.clone();
+    let side = side_face(&moved, solid);
+    let result = move_faces(&mut moved, solid, &[side], 1.0)
+        .unwrap_or_else(|e| panic!("{label}: side face offset refused: {e}"));
+    verify(&moved, result, &format!("{label}: side face offset"));
+    let mut resized = topo.clone();
+    let wall = boss_wall(&resized, solid);
+    let result = resize_cylindrical_face(&mut resized, solid, wall, BOSS + 0.5)
+        .unwrap_or_else(|e| panic!("{label}: boss resize refused: {e}"));
+    verify(&resized, result, &format!("{label}: boss resize"));
+}
+
+/// The front top edge's band keeps its exact R2 run along the edge, wraps
+/// the larger round's end as an exact torus and runs down the block's corner
+/// as an exact cylinder: only the two climbs onto the seam band are walked.
+#[test]
+fn a_larger_round_leaves_the_band_it_meets_exact() {
+    for later in [4.0, 3.0] {
+        let label = format!("R{later} after the R2 band");
+        let (topo, solid) = planner_order(later);
+        verify(&topo, solid, &label);
+        let p = Point3::new;
+        // The straight run along the front top edge: the cylinder the
+        // five-edge fillet made there.
+        assert_eq!(
+            cylinders(
+                &topo,
+                solid,
+                SMALL,
+                Vec3::new(1.0, 0.0, 0.0),
+                p(0.0, SMALL, BLOCK.2 - SMALL)
+            ),
+            1,
+            "{label}: the R2 cylinder along the front top edge"
+        );
+        // Down the block's vertical corner.
+        assert_eq!(
+            cylinders(
+                &topo,
+                solid,
+                SMALL,
+                Vec3::new(0.0, 0.0, 1.0),
+                p(BLOCK.0 - SMALL, SMALL, 0.0)
+            ),
+            1,
+            "{label}: the R2 cylinder down the corner"
+        );
+        // Round the larger round's end, about its axis.
+        let tori: Vec<_> = solid_faces(&topo, solid)
+            .unwrap()
+            .into_iter()
+            .filter_map(|face| match topo.face(face).unwrap().surface() {
+                FaceSurface::Torus(t) if parallel(t.z_axis(), Vec3::new(0.0, 1.0, 0.0)) => {
+                    Some(t.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tori.len(), 1, "{label}: one torus round the larger round");
+        let torus = &tori[0];
+        assert!(
+            (torus.minor_radius() - SMALL).abs() < 1e-12,
+            "{label}: tube radius"
+        );
+        assert!(
+            (torus.major_radius() - (later - SMALL)).abs() < 1e-9,
+            "{label}: major radius"
+        );
+        let center = torus.center();
+        assert!(
+            (center - p(BLOCK.0 - later, SMALL, BLOCK.2 - later)).length() < 1e-9,
+            "{label}: torus centre {center:?}"
+        );
+        // One walked climb per top edge, nothing else approximate.
+        assert_eq!(nurbs_faces(&topo, solid), 2, "{label}: walked faces");
+    }
+}
+
+/// The report's two direct edits build on the part with the larger round.
+#[test]
+fn direct_edits_build_after_a_larger_round_meets_the_band() {
+    for later in [4.0, 3.0] {
+        let (topo, solid) = planner_order(later);
+        assert_edits_build(&topo, solid, &format!("R{later}"));
+    }
+}
+
+/// The report's control: R2 made later in place of the larger round. The
+/// rolling-ball engine rounds it in the order it was made (no rebuild of the
+/// band it meets), and both edits build.
+#[test]
+fn equal_radius_control_still_builds() {
+    let (topo, solid) = late_order(SMALL);
+    verify(&topo, solid, "late R2");
+    assert_edits_build(&topo, solid, "late R2");
+}

@@ -153,6 +153,26 @@ historical predecessor-line records, retained for provenance. The
 
 ### Fixed
 
+* **blend:** a ridge-chain fillet keeps every run of its band that has a
+  closed form exact, wherever it falls along the march (#2298). A block's
+  top edge rounded into a boss seam band after a larger round was made on
+  the block's next top edge wraps that round's end: down the block's
+  vertical corner, round the larger round as a torus, along the top edge,
+  and up onto the seam band. Only a run at the march's start was kept exact,
+  so the band's straight run along the top edge, the R2 cylinder it had
+  before the larger round was made, was refit with the wrap and the climb
+  as one NURBS surface. The blend-group route builds that order whenever a
+  larger round meets an earlier band, and both direct edits of the report
+  were then refused: offsetting the side face under the larger round (it
+  ended on the NURBS band) and resizing the boss (the shoulder torus beside
+  it). The band now stores the fillet cylinder of two planes along their
+  common edge and the torus round a cylinder square to a plane along their
+  circle as exact faces anywhere along the march, and only the climb onto
+  the seam band is walked; both edits take their exact routes. A band
+  whose only exact run starts the march builds as before, and so does the
+  report's equal-radius control (R2 made later), which another engine
+  builds.
+
 * **operations:** `moveFaces` moves an end or side face of a rounded block
   whose foot is chamfered. Rounding a block's top and vertical edges and then
   chamfering its foot turns a cone round the foot of each vertical round. A

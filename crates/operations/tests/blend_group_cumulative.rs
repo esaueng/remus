@@ -851,9 +851,13 @@ fn a_round_larger_than_the_band_it_crosses_builds_through_the_group() {
     assert_eq!(fingerprint(&topo, a2), before);
     assert!(result.face_origins.is_none(), "rebuilt through the group");
     verify(&topo, result.solid, "R2 after A2");
+    // The R1.9 band, rebuilt after the R2 round, wraps that round's end.
+    // Its runs between two planes and round the R2 round are exact (one more
+    // cylinder and one more torus than when every run after the first was
+    // walked into one NURBS band, #2298); only its climb is walked.
     assert_eq!(
         census(&topo, result.solid),
-        BTreeMap::from([("cylinder", 6), ("nurbs", 2), ("plane", 7), ("torus", 1)])
+        BTreeMap::from([("cylinder", 7), ("nurbs", 2), ("plane", 7), ("torus", 2)])
     );
     // The R2 round removes the corner; the R1.9 band still rounds the x = 0
     // top edge.
