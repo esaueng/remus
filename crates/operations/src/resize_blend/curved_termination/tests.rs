@@ -116,7 +116,7 @@ fn iso_span(
 ) -> NurbsCurve {
     let curve = iso_curve(surface, direction, at).unwrap();
     let span = sub_curve(&curve, far.min(near), far.max(near)).unwrap();
-    if far > near { span.reversed() } else { span }
+    if far > near { reversed(&span) } else { span }
 }
 
 /// The bulged end's traces for an R1 band along the top edge `y = 0`.
@@ -661,6 +661,180 @@ fn cutting_at_a_full_multiplicity_knot_keeps_the_geometry() {
             assert!(
                 (piece.evaluate(t) - curve.evaluate(t)).length() <= 1e-12,
                 "[{lo}, {hi}] at {t}"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Re-check regressions (remus#2300, second round), with the reviewer's
+// numbers.
+
+#[test]
+fn a_shallow_second_crossing_within_tolerance_is_still_a_crossing() {
+    // S(u, v) = (u, v, 1e-4 · u (0.05 − u)): the x-axis meets it at u = 0 and
+    // u = 0.05, and between them the carrier stays within 6.25e-8 mm of the
+    // line. Every hit off the corner is a crossing.
+    let surface = biquadratic(|a, b| {
+        let (u, v) = (-0.1 + 0.3 * a, -0.1 + 0.3 * b);
+        Vec3::new(u, v, 1e-4 * u * (0.05 - u))
+    });
+    let refusal = sharp_edge_clear(
+        &surface,
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(100.0, 0.0, 0.0),
+    )
+    .unwrap_err();
+    assert!(
+        refusal.0.contains("crosses the restored sharp edge"),
+        "{refusal}"
+    );
+}
+
+fn clamped_quadratic(interior: &[f64], points: Vec<Point3>, weights: Vec<f64>) -> NurbsCurve {
+    let mut knots = vec![0.0; 3];
+    knots.extend_from_slice(interior);
+    knots.extend([1.0; 3]);
+    NurbsCurve::new(2, knots, points, weights).unwrap()
+}
+
+fn certified_apart(first: &NurbsCurve, second: &NurbsCurve) -> bool {
+    same_curve(first, second).map_or(true, |bound| bound > Tolerance::new().linear)
+}
+
+#[test]
+fn knots_a_hair_apart_are_not_one_basis() {
+    // Same control points (point 3 at height 1 mm), interior knots
+    // [a, a+h, a+2h, a+3h] against [a, a+h, a+h, a+3h], h = 2⁻³⁶: peaks
+    // 0.75 against 1 mm.
+    let (a, h) = (0.5, 2.0_f64.powi(-36));
+    let points: Vec<Point3> = (0..7)
+        .map(|i| Point3::new(f64::from(i), 0.0, if i == 3 { 1.0 } else { 0.0 }))
+        .collect();
+    let first = clamped_quadratic(
+        &[a, a + h, a + 2.0 * h, a + 3.0 * h],
+        points.clone(),
+        vec![1.0; 7],
+    );
+    let second = clamped_quadratic(&[a, a + h, a + h, a + 3.0 * h], points, vec![1.0; 7]);
+    let peak = |curve: &NurbsCurve| {
+        (0..=64)
+            .map(|i| curve.evaluate(a + 3.0 * h * f64::from(i) / 64.0).z())
+            .fold(0.0_f64, f64::max)
+    };
+    assert!(peak(&second) - peak(&first) > 0.2, "the curves differ");
+    assert!(certified_apart(&first, &second));
+    assert!(certified_apart(&second, &first));
+    // The same curve certifies against itself.
+    assert!(same_curve(&first, &first.clone()).unwrap() <= 1e-12);
+}
+
+#[test]
+fn a_weight_difference_counts_through_its_geometric_effect() {
+    // Middle height 1000 mm, middle weight 1 against 1 + 8e-10: the peaks
+    // differ by about 2e-7 mm, over the linear tolerance.
+    let points = vec![
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(1.0, 0.0, 1000.0),
+        Point3::new(2.0, 0.0, 0.0),
+    ];
+    let first = clamped_quadratic(&[], points.clone(), vec![1.0, 1.0, 1.0]);
+    let second = clamped_quadratic(&[], points, vec![1.0, 1.0 + 8e-10, 1.0]);
+    let gap = (first.evaluate(0.5) - second.evaluate(0.5)).length();
+    assert!(gap > Tolerance::new().linear, "peaks differ by {gap:.3e}");
+    assert!(certified_apart(&first, &second));
+    // A common weight factor is not a difference.
+    let scaled = clamped_quadratic(&[], first.control_points().to_vec(), vec![3.0, 3.0, 3.0]);
+    assert!(same_curve(&first, &scaled).unwrap() <= 1e-9);
+}
+
+#[test]
+fn a_cut_at_a_triple_knot_keeps_the_close_spans_after_it() {
+    // Degree 2: a triple knot at a = ½, then distinct knots a + h and
+    // a + 2h with h = 2⁻⁴²; point 4 at height 1 mm with weight 2.
+    let (a, h) = (0.5, 2.0_f64.powi(-42));
+    let points: Vec<Point3> = (0..8)
+        .map(|i| Point3::new(f64::from(i), 0.0, if i == 4 { 1.0 } else { 0.0 }))
+        .collect();
+    let mut weights = vec![1.0; 8];
+    weights[4] = 2.0;
+    let curve = clamped_quadratic(&[a, a, a, a + h, a + 2.0 * h], points, weights);
+    let reference = curve.evaluate(a + h);
+    assert!((reference.z() - 2.0 / 3.0).abs() <= 1e-12, "{reference:?}");
+    let piece = sub_curve(&curve, a, 1.0).unwrap();
+    let cut = piece.evaluate(a + h);
+    assert!(
+        (cut - reference).length() <= 1e-12,
+        "{cut:?} against {reference:?}"
+    );
+    let (left, right) = split_at(&curve, a).unwrap();
+    assert!((left.evaluate(0.25) - curve.evaluate(0.25)).length() <= 1e-12);
+    assert!((right.evaluate(a + 2.0 * h) - curve.evaluate(a + 2.0 * h)).length() <= 1e-12);
+}
+
+#[test]
+fn a_bowed_span_far_from_the_origin_stays_a_curve() {
+    // A quadratic whose middle control point is 2e-5 mm off its chord (a
+    // 1e-5 mm bow), with its ends near x = 1e9 mm.
+    let (far, corner) = (Point3::new(1e9, 0.0, 0.0), Point3::new(1e9 + 1.0, 0.0, 0.0));
+    let bowed = NurbsCurve::new(
+        2,
+        QUAD.to_vec(),
+        vec![far, Point3::new(1e9 + 0.5, 0.0, 2e-5), corner],
+        vec![1.0; 3],
+    )
+    .unwrap();
+    assert!(!stays_line(&bowed, far, corner));
+    // A span straight to round-off on the same chord still becomes a line.
+    let straight = NurbsCurve::new(
+        2,
+        QUAD.to_vec(),
+        vec![
+            Point3::new(0.0, 0.0, 6.0),
+            Point3::new(0.0, 0.0, 9.0),
+            Point3::new(0.0, 0.0, 12.0),
+        ],
+        vec![1.0; 3],
+    )
+    .unwrap();
+    assert!(stays_line(
+        &straight,
+        Point3::new(0.0, 0.0, 6.0),
+        Point3::new(0.0, 0.0, 12.0)
+    ));
+}
+
+#[test]
+fn a_tiny_active_weight_beside_a_huge_inactive_one_keeps_its_points() {
+    // u is degree one over [0, 2] with three rows: rows 0 and 1 carry weight
+    // 5e-16 and x = 0.5, row 2 carries weight 1e308 and does not reach
+    // u ≤ 1. The iso-curves there must keep x = 0.5.
+    let p = Point3::new;
+    let surface = NurbsSurface::new(
+        1,
+        1,
+        vec![0.0, 0.0, 1.0, 2.0, 2.0],
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![
+            vec![p(0.5, 0.0, 0.0), p(0.5, 0.0, 1.0)],
+            vec![p(0.5, 1.0, 0.0), p(0.5, 1.0, 1.0)],
+            vec![p(7.0, 2.0, 0.0), p(7.0, 2.0, 1.0)],
+        ],
+        vec![vec![5e-16; 2], vec![5e-16; 2], vec![1e308; 2]],
+    )
+    .unwrap();
+    for at in [0.25, 0.5, 1.0] {
+        let curve = iso_curve(&surface, IsoDirection::U, at).unwrap();
+        for point in curve.control_points() {
+            assert!(
+                (point.x() - 0.5).abs() <= 1e-15,
+                "x = {} at u = {at}",
+                point.x()
+            );
+            assert!(
+                (point.y() - at).abs() <= 1e-15,
+                "y = {} at u = {at}",
+                point.y()
             );
         }
     }

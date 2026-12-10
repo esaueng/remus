@@ -77,23 +77,19 @@ pub(super) const MIN_CORNER_CHART_SINE: f64 = 1e-3;
 /// Seed grid of the line–surface intersection used for the re-entry check.
 const REENTRY_SEEDS: usize = 32;
 
-/// Points (interior, evenly spaced) at which the sharp line is measured
-/// against the carrier between the corner and a hit, to tell the corner's
-/// own grazing contact from a separate crossing.
-const CONTACT_PROBES: usize = 7;
+/// Largest relative weight difference (after a common rescale) the
+/// identity bound is evaluated for; the bound itself decides acceptance.
+const WEIGHT_RELATIVE_LIMIT: f64 = 1e-3;
 
-/// Relative tolerance on weights (after a common rescale) for two control
-/// nets to describe the same rational curve.
-const WEIGHT_RELATIVE_TOL: f64 = 1e-9;
+/// A cut parameter this close to a stored knot is that knot: the band
+/// `curve_knot_insert` counts an existing knot's multiplicity with.
+const KNOT_SNAP: f64 = 1e-15;
 
-/// Knot values closer than this, on a domain normalized to `[0, 1]`, are one
-/// knot.
-const KNOT_MATCH: f64 = 1e-10;
-
-/// Relative round-off (to the coordinates' magnitude) under which a re-cut
-/// span's control net counts as on its chord, so the trace is stored as a
-/// `Line`. Far below the linear tolerance on purpose: a span that bows by
-/// anything measurable keeps its exact curve.
+/// Relative round-off (to the span's chord length, capped at a thousandth of
+/// the linear tolerance) under which a re-cut span's control net counts as
+/// on its chord, so the trace is stored as a `Line`. Far below the linear
+/// tolerance on purpose: a span that bows by anything measurable keeps its
+/// exact curve.
 const STRAIGHT_ROUNDOFF: f64 = 1024.0 * f64::EPSILON;
 
 /// Which parameter an iso-curve holds fixed.
@@ -207,38 +203,65 @@ pub(super) fn iso_curve(
             net.len(),
         ),
     };
-    // Weights matter only up to a common factor; dividing by the largest
-    // keeps the homogeneous sums finite for any finite positive net.
-    let max_weight = surface.max_weight();
-    if !(max_weight.is_finite() && max_weight > 0.0) {
-        return refuse("the carrier has no finite positive weight");
-    }
     let span = basis::find_span(fixed_count, fixed_degree, at, fixed_knots);
     let basis_values = basis::basis_funs(span, at, fixed_degree, fixed_knots);
     let mut points = Vec::with_capacity(run_count);
     let mut curve_weights = Vec::with_capacity(run_count);
+    let entry = |run: usize, offset: usize| {
+        let fixed = span - fixed_degree + offset;
+        match direction {
+            IsoDirection::U => (net[fixed][run], weights[fixed][run]),
+            IsoDirection::V => (net[run][fixed], weights[run][fixed]),
+        }
+    };
     for run in 0..run_count {
+        // Weights matter only up to a common factor per homogeneous point:
+        // dividing by the largest weight among the entries this point
+        // actually draws on (non-zero basis value) keeps the sums finite and
+        // the active weights at full relative precision, whatever weights
+        // the rest of the net carries.
+        let scale = basis_values
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| **value != 0.0)
+            .map(|(offset, _)| entry(run, offset).1)
+            .fold(0.0_f64, f64::max);
+        if !(scale.is_finite() && scale > 0.0) {
+            return refuse(format!(
+                "the carrier's {}-iso-curve at {at} has no finite positive weight",
+                direction.name()
+            ));
+        }
         let (mut x, mut y, mut z, mut w) = (0.0, 0.0, 0.0, 0.0);
         for (offset, value) in basis_values.iter().enumerate() {
-            let fixed = span - fixed_degree + offset;
-            let (point, weight) = match direction {
-                IsoDirection::U => (net[fixed][run], weights[fixed][run]),
-                IsoDirection::V => (net[run][fixed], weights[run][fixed]),
-            };
-            let scaled = value * (weight / max_weight);
+            if *value == 0.0 {
+                // An entry the point does not draw on: its weight, divided
+                // by the active scale, could overflow into `0 · ∞`.
+                continue;
+            }
+            let (point, weight) = entry(run, offset);
+            let scaled = value * (weight / scale);
             x += scaled * point.x();
             y += scaled * point.y();
             z += scaled * point.z();
             w += scaled;
         }
-        if !(w.is_finite() && w > 0.0) {
+        let w_scaled = w;
+        let w = w * scale;
+        if !(w_scaled.is_finite() && w_scaled > 0.0 && w.is_finite() && w > 0.0) {
             return refuse(format!(
                 "the carrier's {}-iso-curve at {at} has a non-positive weight",
                 direction.name()
             ));
         }
-        points.push(Point3::new(x / w, y / w, z / w));
+        points.push(Point3::new(x / w_scaled, y / w_scaled, z / w_scaled));
         curve_weights.push(w);
+    }
+    // The curve's weights matter only up to a common factor too: bring the
+    // largest to one so later knot insertion works in range.
+    let largest = curve_weights.iter().copied().fold(0.0_f64, f64::max);
+    for weight in &mut curve_weights {
+        *weight /= largest;
     }
     NurbsCurve::new(run_degree, run_knots.to_vec(), points, curve_weights).map_err(|error| {
         TerminationRefusal(format!(
@@ -249,26 +272,30 @@ pub(super) fn iso_curve(
 }
 
 /// `curve` split at the interior parameter `at` into its two pieces, each
-/// keeping its parameterization. A knot already at `at` (to `eps`) is
-/// raised to the degree by insertion; one already at full multiplicity
-/// (`degree + 1`, a possible break) is split as it stands.
-fn split_at(
-    curve: &NurbsCurve,
-    at: f64,
-    eps: f64,
-) -> Result<(NurbsCurve, NurbsCurve), TerminationRefusal> {
+/// keeping its parameterization. A knot already at `at` is raised to the
+/// degree by insertion; one already at full multiplicity (`degree + 1`, a
+/// possible break) is split as it stands. Knot runs are read by exact
+/// equality, so distinct knots however close are never merged; `at` is
+/// snapped to a stored knot only within the band the knot inserter itself
+/// treats as that knot ([`KNOT_SNAP`]).
+fn split_at(curve: &NurbsCurve, at: f64) -> Result<(NurbsCurve, NurbsCurve), TerminationRefusal> {
     let failed = |error: remus_math::MathError| {
         TerminationRefusal(format!("cutting a trace failed: {error}"))
     };
     let degree = curve.degree();
+    let at = curve
+        .knots()
+        .iter()
+        .copied()
+        .find(|knot| (knot - at).abs() < KNOT_SNAP)
+        .unwrap_or(at);
+    #[allow(clippy::float_cmp)]
     let existing: Vec<f64> = curve
         .knots()
         .iter()
         .copied()
-        .filter(|knot| (knot - at).abs() <= eps)
+        .filter(|knot| *knot == at)
         .collect();
-    // Snap to the stored knot so insertion counts it.
-    let at = existing.first().copied().unwrap_or(at);
     let refined = if existing.len() < degree {
         curve_knot_insert(curve, at, degree - existing.len()).map_err(failed)?
     } else {
@@ -277,12 +304,14 @@ fn split_at(
     let knots = refined.knots();
     let points = refined.control_points();
     let weights = refined.weights();
-    let Some(first) = knots.iter().position(|knot| (knot - at).abs() <= eps) else {
+    #[allow(clippy::float_cmp)]
+    let Some(first) = knots.iter().position(|knot| *knot == at) else {
         return refuse("cutting a trace lost its knot");
     };
+    #[allow(clippy::float_cmp)]
     let multiplicity = knots[first..]
         .iter()
-        .take_while(|knot| (*knot - at).abs() <= eps)
+        .take_while(|knot| **knot == at)
         .count();
     if multiplicity < degree || first == 0 || first + multiplicity >= knots.len() {
         return refuse("cutting a trace left no interior knot of full multiplicity");
@@ -312,17 +341,42 @@ fn split_at(
     Ok((left, right))
 }
 
+/// `curve` traversed the other way on the same domain, with its end knots
+/// mirrored exactly (`NurbsCurve::reversed` rounds the repeated end knots it
+/// does not clamp, leaving a span a few ulps long at each end).
+pub(super) fn reversed(curve: &NurbsCurve) -> NurbsCurve {
+    let (start, end) = (curve.knots()[0], curve.knots()[curve.knots().len() - 1]);
+    #[allow(clippy::float_cmp)]
+    let knots: Vec<f64> = curve
+        .knots()
+        .iter()
+        .rev()
+        .map(|&knot| {
+            if knot == start {
+                end
+            } else if knot == end {
+                start
+            } else {
+                (start + end) - knot
+            }
+        })
+        .collect();
+    let points: Vec<Point3> = curve.control_points().iter().rev().copied().collect();
+    let weights: Vec<f64> = curve.weights().iter().rev().copied().collect();
+    NurbsCurve::new(curve.degree(), knots, points, weights).unwrap_or_else(|_| curve.reversed())
+}
+
 /// `curve` cut to `[lo, hi]`, its parameterization kept.
 fn sub_curve(curve: &NurbsCurve, lo: f64, hi: f64) -> Result<NurbsCurve, TerminationRefusal> {
     let mut piece = curve.clone();
     let (start, end) = piece.domain();
     let eps = 1e-12 * (end - start).abs().max(1.0);
     if lo > start + eps {
-        piece = split_at(&piece, lo, eps)?.1;
+        piece = split_at(&piece, lo)?.1;
     }
     let (_, end) = piece.domain();
     if hi < end - eps {
-        piece = split_at(&piece, hi, eps)?.0;
+        piece = split_at(&piece, hi)?.0;
     }
     Ok(piece)
 }
@@ -349,8 +403,9 @@ fn normalized(curve: &NurbsCurve) -> Result<NurbsCurve, TerminationRefusal> {
     .map_err(|error| TerminationRefusal(format!("a trace curve does not normalize: {error}")))
 }
 
-/// Raise every knot of `curve` to the multiplicity it has in `target`
-/// (matching values to [`KNOT_MATCH`]).
+/// Raise every knot of `curve` to the multiplicity it has in `target`,
+/// values compared exactly (distinct knots are never matched).
+#[allow(clippy::float_cmp)]
 fn refined_to(curve: &NurbsCurve, target: &[f64]) -> Result<NurbsCurve, TerminationRefusal> {
     let mut refined = curve.clone();
     let mut index = 0;
@@ -358,18 +413,16 @@ fn refined_to(curve: &NurbsCurve, target: &[f64]) -> Result<NurbsCurve, Terminat
         let value = target[index];
         let want = target[index..]
             .iter()
-            .take_while(|knot| (*knot - value).abs() <= KNOT_MATCH)
+            .take_while(|knot| **knot == value)
             .count();
         index += want;
-        let existing: Vec<f64> = refined
+        let have = refined
             .knots()
             .iter()
-            .copied()
-            .filter(|knot| (knot - value).abs() <= KNOT_MATCH)
-            .collect();
-        if existing.len() < want {
-            let at = existing.first().copied().unwrap_or(value);
-            refined = curve_knot_insert(&refined, at, want - existing.len()).map_err(|error| {
+            .filter(|knot| **knot == value)
+            .count();
+        if have < want {
+            refined = curve_knot_insert(&refined, value, want - have).map_err(|error| {
                 TerminationRefusal(format!("refining a trace curve failed: {error}"))
             })?;
         }
@@ -394,32 +447,47 @@ fn same_curve(first: &NurbsCurve, second: &NurbsCurve) -> Result<f64, String> {
     );
     let first = refined_to(&first, second.knots()).map_err(|refusal| refusal.0)?;
     let second = refined_to(&second, first.knots()).map_err(|refusal| refusal.0)?;
-    let knots_match = first.knots().len() == second.knots().len()
-        && first
-            .knots()
-            .iter()
-            .zip(second.knots())
-            .all(|(a, b)| (a - b).abs() <= KNOT_MATCH);
+    // One basis only: the knot vectors must be equal exactly (the union
+    // refinement above inserts each curve's knots into the other).
+    #[allow(clippy::float_cmp)]
+    let knots_match = first.knots() == second.knots();
     if !knots_match {
-        return Err("its knot vector differs from the iso-curve's".to_string());
+        return Err("its knot vector cannot be brought to the iso-curve's".to_string());
     }
+    // On one basis N with weights w (first) and w' = s·w·(1 + εᵢ) (second,
+    // s the common factor), the rational bases satisfy
+    // |R'ᵢ − Rᵢ| ≤ Rᵢ · 2ε/(1 − ε) for ε = max |εᵢ| < 1, so for any c
+    //   |C − C'| ≤ max |Pᵢ − P'ᵢ| + 2ε/(1 − ε) · max |P'ᵢ − c|.
     let (wa, wb) = (first.weights(), second.weights());
-    let (scale_a, scale_b) = (wa[0], wb[0]);
-    let weights_match = wa.iter().zip(wb).all(|(a, b)| {
-        let (a, b) = (a / scale_a, b / scale_b);
-        (a - b).abs() <= WEIGHT_RELATIVE_TOL * a.max(b)
-    });
-    if !weights_match {
+    let ratio = wb[0] / wa[0];
+    let epsilon = wa
+        .iter()
+        .zip(wb)
+        .map(|(a, b)| (b / (a * ratio) - 1.0).abs())
+        .fold(0.0_f64, f64::max);
+    if !(epsilon.is_finite() && epsilon < WEIGHT_RELATIVE_LIMIT) {
         return Err(
             "its weights differ from the iso-curve's (another parameterization)".to_string(),
         );
     }
-    Ok(first
-        .control_points()
+    let (pa, pb) = (first.control_points(), second.control_points());
+    let count = pb.len() as f64;
+    let centroid = pb.iter().fold(Vec3::new(0.0, 0.0, 0.0), |sum, point| {
+        sum + (*point - Point3::new(0.0, 0.0, 0.0))
+    }) * (1.0 / count);
+    let center = Point3::new(centroid.x(), centroid.y(), centroid.z());
+    let reach = pb
         .iter()
-        .zip(second.control_points())
+        .map(|point| (*point - center).length())
+        .fold(0.0_f64, f64::max);
+    let points = pa
+        .iter()
+        .zip(pb)
         .map(|(a, b)| (*a - *b).length())
-        .fold(0.0_f64, f64::max))
+        .fold(0.0_f64, f64::max);
+    // A few ulps of slack for evaluating the bound itself.
+    let epsilon = epsilon + 8.0 * f64::EPSILON;
+    Ok(points + 2.0 * epsilon / (1.0 - epsilon) * reach)
 }
 
 /// Certify that the existing trace edge is the iso-curve span `piece`
@@ -489,7 +557,7 @@ fn certify_identity(piece: &NurbsCurve, trace: &SupportTrace) -> Result<(), Stri
     if deviation > tol {
         return Err(format!(
             "it departs from the iso-curve through its ends by up to {deviation:.3e} mm \
-             (control net)"
+             (certified bound)"
         ));
     }
     Ok(())
@@ -545,7 +613,7 @@ fn locate_trace(
             continue;
         }
         let span = sub_curve(&curve, lo, hi)?;
-        let span = if far > near { span.reversed() } else { span };
+        let span = if far > near { reversed(&span) } else { span };
         match certify_identity(&span, trace) {
             Ok(()) => located.push(LocatedTrace {
                 direction,
@@ -672,7 +740,7 @@ pub(super) fn terminate(
             ));
         }
         let piece = if found.far > at_corner {
-            piece.reversed()
+            reversed(&piece)
         } else {
             piece
         };
@@ -688,17 +756,7 @@ pub(super) fn terminate(
         // A span straight to round-off (a ruling, or an iso-line of a
         // degree-one direction) stays a line; any measurable bow keeps the
         // exact curve rather than its chord.
-        let scale = 1.0
-            + [trace.far, corner]
-                .iter()
-                .flat_map(|point| [point.x().abs(), point.y().abs(), point.z().abs()])
-                .fold(0.0_f64, f64::max);
-        let flat = STRAIGHT_ROUNDOFF * scale;
-        let straight = piece.control_points().iter().all(|point| {
-            super::point_line_distance(*point, trace.far, corner) <= flat
-                && (*point - trace.far).dot(corner - trace.far) >= -flat
-                && (*point - corner).dot(trace.far - corner) >= -flat
-        });
+        let straight = stays_line(&piece, trace.far, corner);
         geometry.push(if straight {
             TraceGeometry::Line
         } else {
@@ -713,6 +771,21 @@ pub(super) fn terminate(
     Ok(Termination {
         corner,
         traces: [first, second],
+    })
+}
+
+/// Whether the re-cut span `piece` from `far` to `corner` is straight to
+/// round-off: every control point within [`STRAIGHT_ROUNDOFF`] of the
+/// chord, measured relative to the chord's own length (never to how far the
+/// span sits from the origin) and never above a thousandth of the linear
+/// tolerance. Anything that bows more keeps its exact curve.
+fn stays_line(piece: &NurbsCurve, far: Point3, corner: Point3) -> bool {
+    let tol = Tolerance::new().linear;
+    let flat = (STRAIGHT_ROUNDOFF * (corner - far).length()).min(1e-3 * tol);
+    piece.control_points().iter().all(|point| {
+        super::point_line_distance(*point, far, corner) <= flat
+            && (*point - far).dot(corner - far) >= -flat
+            && (*point - corner).dot(far - corner) >= -flat
     })
 }
 
@@ -744,29 +817,21 @@ pub(super) fn sharp_edge_clear(
             "the sharp line could not be intersected with the end face: {error}"
         ))
     })?;
+    // Only a hit at either end of the edge, to the linear tolerance, is not
+    // a crossing. A grazing end face whose tangent root the solver reports a
+    // little off the corner, on the edge's side, is therefore refused too:
+    // refusing it is conservative, accepting a near-coincident second
+    // crossing would not be.
     let tol = Tolerance::new().linear;
     for hit in hits {
         let along = (hit.point - corner).dot(direction);
-        // Only the edge's own ends, to the linear tolerance, are not
-        // crossings.
         if along <= tol || along >= length - tol {
             continue;
         }
-        // A root reported beside the corner of an end face the sharp line
-        // grazes (its tangent root, settled a little off): the line stays on
-        // the carrier, to the linear tolerance, all the way from the corner
-        // to it. A separate crossing has the carrier leave the line between.
-        #[allow(clippy::cast_precision_loss)]
-        let grazing = (1..=CONTACT_PROBES).all(|i| {
-            let point = corner + direction * (along * i as f64 / (CONTACT_PROBES + 1) as f64);
-            project_point_to_surface(surface, point, 1e-12).is_ok_and(|foot| foot.distance <= tol)
-        });
-        if !grazing {
-            return refuse(format!(
-                "the end face's carrier crosses the restored sharp edge {along:.3e} mm from the \
-                 corner, so the edge would pass through it"
-            ));
-        }
+        return refuse(format!(
+            "the end face's carrier crosses the restored sharp edge {along:.3e} mm from the \
+             corner, so the edge would pass through it"
+        ));
     }
     Ok(())
 }
@@ -814,7 +879,7 @@ fn existing_trace(
                     {
                         piece
                     } else {
-                        piece.reversed()
+                        reversed(&piece)
                     };
                     let (start, end) = piece.domain();
                     if (piece.evaluate(start) - far).length() > tol

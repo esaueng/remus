@@ -5359,7 +5359,7 @@ fn heal_cylinder_plane_strip(
                     let curve = if far_first {
                         curve.clone()
                     } else {
-                        curve.reversed()
+                        curved_termination::reversed(curve)
                     };
                     let domain = curve.domain();
                     let mut edge = Edge::new(start, end, EdgeCurve::NurbsCurve(curve));
