@@ -92,6 +92,10 @@ pub struct MaterialProbe {
     /// How far the point was taken from the crossing, along each face: the
     /// distance at which it is expected to clear both of them.
     pub reach: f64,
+    /// The distance from a boundary within which the reader leaves the
+    /// point undecided: a quarter of `reach`, and never under the
+    /// crossing's [`band`](CrossingProbes::band).
+    pub band: f64,
 }
 
 /// The points beside one crossing phase FF certified, at which a result is
@@ -124,17 +128,22 @@ pub struct CrossingProbes {
     /// The first step off the planar face, along its normal, as long as
     /// `across`.
     pub off: Vec3,
-    /// The shortest step read, and the last: four linear tolerances, the
-    /// least at which the reader's on-boundary band (a quarter of the step)
-    /// is still a whole tolerance, so no point is decided nearer a face than
-    /// the faces themselves are known. Material more than five tolerances
-    /// thick in every direction beside the crossing then holds a point of
-    /// the ladder clear of its faces by that band; what lies thinner is a
-    /// contact within the tolerances and is never read as material. (The
-    /// first ladder stopped at two fifths of the strict crossing depth,
-    /// `4e-6`: a tool sunk `3e-6` into the blank's top came back from an
-    /// exact cut as the blank.)
+    /// The shortest step read, and the last: a tolerance and a quarter. A
+    /// point that far from a face is clear of it by more than the
+    /// [`band`](Self::band), so material more than two and a quarter
+    /// tolerances thick in every direction beside the crossing holds a point
+    /// of the last level the reader decides. Thinner than two tolerances no
+    /// point is a band clear of both its faces, and nothing can be read of
+    /// it. (The first ladder stopped at two fifths of the strict crossing
+    /// depth, `4e-6`, and the second at four tolerances: a tool sunk `3e-6`,
+    /// then `3e-7`, into the blank's top came back from an exact cut as the
+    /// blank.)
     pub least_reach: f64,
+    /// The least on-boundary band a point is read with: the linear
+    /// tolerance. Nearer a face than that a point is not told from lying on
+    /// it, and a result whose faces lie within a tolerance of its operands'
+    /// is not contradicted for it.
+    pub band: f64,
 }
 
 impl CrossingProbes {
@@ -146,9 +155,11 @@ impl CrossingProbes {
     /// halved step would be shorter than [`least_reach`](Self::least_reach)
     /// and the step before it was longer, the level steps the least reach
     /// itself, and is the last: a ladder that only halved stopped anywhere
-    /// between the least reach and twice it. `None` past the last level and
-    /// for steps that are not finite. Level 0 always exists for a finite,
-    /// positive first step.
+    /// between the least reach and twice it. So does the last level the cap
+    /// allows, where the halving has not come down to the least reach by
+    /// then (a first step over `2⁶²` times it). `None` past the last level
+    /// and for steps that are not finite. Level 0 always exists for a
+    /// finite, positive first step.
     #[must_use]
     pub fn level(&self, level: u32) -> Option<[MaterialProbe; 4]> {
         if level >= Self::MAX_LEVELS {
@@ -161,8 +172,12 @@ impl CrossingProbes {
         }
         let first = along.min(normal);
         let mut scale = halved(level)?;
-        if level > 0 && first * scale < self.least_reach {
-            if first * halved(level - 1)? <= self.least_reach {
+        let past = first * scale < self.least_reach;
+        let capped = level + 1 == Self::MAX_LEVELS
+            && self.least_reach > 0.0
+            && first * scale > self.least_reach;
+        if level > 0 && (past || capped) {
+            if past && first * halved(level - 1)? <= self.least_reach {
                 return None;
             }
             scale = self.least_reach / first;
@@ -171,8 +186,9 @@ impl CrossingProbes {
         if reach.is_nan() || reach <= 0.0 {
             return None;
         }
+        let band = (0.25 * reach).max(self.band);
         let (across, off) = (self.across * scale, self.off * scale);
-        let probe = |point: Point3| MaterialProbe { point, reach };
+        let probe = |point: Point3| MaterialProbe { point, reach, band };
         Some([
             probe(self.crossing + across + off),
             probe(self.crossing + across - off),
@@ -2533,7 +2549,8 @@ mod drop_scope_tests {
             crossing: Point3::new(x, 0.0, 0.0),
             across: Vec3::new(0.5, 0.0, 0.0),
             off: Vec3::new(0.0, 0.0, 0.5),
-            least_reach: 4e-6,
+            least_reach: 1.25e-7,
+            band: 1e-7,
         };
         let outer = SectionDropScope::enter();
         note_certified_crossing(&[crossing(1.0), crossing(2.0)]);
@@ -2596,6 +2613,7 @@ mod drop_scope_tests {
             across: Vec3::new(-0.5, 0.0, 0.0),
             off: Vec3::new(0.0, 0.0, 0.5),
             least_reach: 0.1,
+            band: 0.05,
         };
         let points = |level: u32| crossing.level(level).map(|probes| probes.map(|p| p.point));
         assert_eq!(
@@ -2638,6 +2656,14 @@ mod drop_scope_tests {
         assert_eq!(last, Some([0.1_f64.to_bits(); 4]));
         assert_eq!(crossing.level(4), None);
         assert_eq!(crossing.level(5), None);
+        // Each point's band is a quarter of its step, and never under the
+        // crossing's.
+        for (level, band) in [(0, 0.125_f64), (1, 0.0625), (2, 0.05), (3, 0.05)] {
+            let bands = crossing
+                .level(level)
+                .map(|probes| probes.map(|p| p.band.to_bits()));
+            assert_eq!(bands, Some([band.to_bits(); 4]), "level {level}");
+        }
 
         // A halved step that is the least reach is the last: nothing is
         // read twice.
@@ -2679,5 +2705,27 @@ mod drop_scope_tests {
         };
         assert!(endless.level(CrossingProbes::MAX_LEVELS - 1).is_some());
         assert_eq!(endless.level(CrossingProbes::MAX_LEVELS), None);
+
+        // The re-check of #2288: a first step the cap's halvings do not
+        // bring down to the least reach (5e12 over 2⁶³ is 5.4e-7) still ends
+        // on it, at the last level the cap allows.
+        let far = CrossingProbes {
+            across: Vec3::new(5e12, 0.0, 0.0),
+            off: Vec3::new(0.0, 0.0, 5e12),
+            least_reach: 4e-7,
+            ..crossing
+        };
+        let before = far
+            .level(CrossingProbes::MAX_LEVELS - 2)
+            .map(|p| p[0].reach);
+        assert!(before.is_some_and(|reach| reach > 1e-6), "{before:?}");
+        let last = far
+            .level(CrossingProbes::MAX_LEVELS - 1)
+            .map(|p| p[0].reach);
+        assert!(
+            last.is_some_and(|reach| (reach - 4e-7).abs() < 1e-20),
+            "{last:?}"
+        );
+        assert_eq!(far.level(CrossingProbes::MAX_LEVELS), None);
     }
 }

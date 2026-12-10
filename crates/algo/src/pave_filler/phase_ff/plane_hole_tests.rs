@@ -2395,15 +2395,16 @@ fn a_hole_near_tangent_inside_a_disc_cap_is_kept() {
 /// `reach` off the wall, `reach` off the cap's plane and at least `reach`
 /// inside the cap's rim. The first `reach` is half the clearance proven for
 /// the lens's middle, which is over half the wall overlap; each level halves
-/// it, and the last steps four linear tolerances.
+/// it, and the last steps a linear tolerance and a quarter; every point's
+/// band is a quarter of its step and never under one tolerance.
 ///
 /// With the tool raised 3 the four points of every level lie one in each
 /// combination of the two solids' material. Raised to within 0.001 of the
 /// blank's top (review of #2288), the first steps leave the material both
 /// hold, and no point of the first levels lies in both solids: the ladder
-/// reaches it at the first step under 0.001, and with 1.5e-5, 3e-6 (the
-/// re-check: under the first ladder's floor of 4e-6) or 6e-7 shared at the
-/// first step under that.
+/// reaches it at the first step under 0.001, and with 1.5e-5, 3e-6, 6e-7 or
+/// 3e-7 shared (the re-checks: under the ladder's earlier floors of 4e-6
+/// and 4e-7) at the first step under that.
 ///
 /// A tangent tool, one that misses, and one whose lens is shallower than
 /// the strict crossing depth certify nothing.
@@ -2482,7 +2483,7 @@ fn a_certified_cap_crossing_yields_one_probe_in_each_material_combination() {
         }
         seen
     };
-    let least_reach = 4.0 * tol.linear;
+    let least_reach = 1.25 * tol.linear;
 
     for (r, overlap, degrees) in [
         (5.0, 1e-4, 0.0),
@@ -2527,6 +2528,13 @@ fn a_certified_cap_crossing_yields_one_probe_in_each_material_combination() {
                     reach < last || levels == 0,
                     "{what}: {reach:e} after {last:e}"
                 );
+                for probe in probes {
+                    assert_eq!(
+                        probe.band.to_bits(),
+                        (0.25 * reach).max(tol.linear).to_bits(),
+                        "{what}: band at level {levels}"
+                    );
+                }
                 assert_eq!(
                     combinations(probes, r, tool, 3.0, &what),
                     [true; 4],
@@ -2545,7 +2553,7 @@ fn a_certified_cap_crossing_yields_one_probe_in_each_material_combination() {
 
     // The tool's cap `shared` below the blank's top: both solids hold only
     // that much above the cap's plane.
-    for shared in [1e-3, 1.5e-5, 3e-6, 6e-7] {
+    for shared in [1e-3, 1.5e-5, 3e-6, 6e-7, 3e-7] {
         let what = format!("{shared:e} shared above the cap");
         let raised = HEIGHT - shared;
         let (tool, both) = pair(5.0, 0.02, 0.0, raised);

@@ -5216,6 +5216,7 @@ fn closed_circle_enters_plane_face(
                     circle.radius(),
                     unit_normal,
                     LEAST_REACH_IN_TOLERANCES * tol.linear,
+                    tol.linear,
                 )
             })
             .collect(),
@@ -5223,14 +5224,18 @@ fn closed_circle_enters_plane_face(
 }
 
 /// The shortest step a certified crossing's points are read at, in linear
-/// tolerances (see [`crate::gfa::CrossingProbes::least_reach`]): the reader's
-/// on-boundary band is a quarter of the step, and a band under one tolerance
-/// would decide a point nearer a face than the face is known. The crossing
-/// certificate bounds the lens across the wall (the strict depth), not along
-/// the plane's normal, where the partner may end a few tolerances off the
-/// plane: a floor tied to the depth (two fifths of it, `4e-6`) passed the
-/// blank as the cut by a tool sunk `3e-6` into it.
-const LEAST_REACH_IN_TOLERANCES: f64 = 4.0;
+/// tolerances (see [`crate::gfa::CrossingProbes::least_reach`]). A point is
+/// read with an on-boundary band of at least one tolerance, so the last
+/// step stands a quarter of a tolerance past the band, and a slab over two
+/// and a quarter tolerances thick holds a decided point; one under two
+/// holds no point a tolerance clear of both its faces. The crossing
+/// certificate bounds the lens across the wall (the strict depth), not
+/// along the plane's normal, where the partner may end a few tolerances off
+/// the plane: a floor tied to the depth (two fifths of it, `4e-6`) passed
+/// the blank as the cut by a tool sunk `3e-6` into it, and a floor of four
+/// tolerances by one sunk `3e-7`. (Analytic vertices weld at one tolerance,
+/// not ten: a slab three tolerances thick is not a contact.)
+const LEAST_REACH_IN_TOLERANCES: f64 = 1.25;
 
 /// The points beside a certified crossing at which a result is held to its
 /// operands (see [`crate::gfa::CrossingProbes`]).
@@ -5245,7 +5250,8 @@ const LEAST_REACH_IN_TOLERANCES: f64 = 4.0;
 /// smaller of `clearance` and `radius` long. Nothing here bounds either
 /// operand's other faces (a tool whose own cap lies a thousandth off the
 /// plane), which is why the reader halves the steps toward the crossing,
-/// down to `least_reach`. `None` when the radius direction cannot be read.
+/// down to `least_reach`, with an on-boundary band of at least `band`.
+/// `None` when the radius direction cannot be read.
 fn crossing_probes(
     point: Point3,
     clearance: f64,
@@ -5253,6 +5259,7 @@ fn crossing_probes(
     radius: f64,
     normal: Vec3,
     least_reach: f64,
+    band: f64,
 ) -> Option<crate::gfa::CrossingProbes> {
     let radial = point - centre;
     let length = radial.length();
@@ -5265,6 +5272,7 @@ fn crossing_probes(
         across: radial * (reach / length),
         off: normal * reach,
         least_reach,
+        band,
     })
 }
 

@@ -686,20 +686,21 @@ fn raised_parallel_booleans_account_for_a_lens_thinner_than_its_width() {
     }
 }
 
-/// The re-check of #2288: the cylinders sharing a slab a few tolerances
-/// thick, down to 6e-7, just over the five tolerances the ladder's last step
-/// decides (under ten, the distance at which assembly welds two vertices,
-/// the slab's two faces cannot both be built). Each entry point builds the
-/// lens or refuses with both operands as they were; none hands back the
-/// blank as the cut, an operand as the union, or a body without the lens as
-/// the intersection.
+/// The re-checks of #2288: the cylinders sharing a slab a few tolerances
+/// thick, down to 2.5e-7, just over the 2.25 tolerances the ladder's last
+/// step (1.25 tolerances, read with a band of one) decides. A slab of two
+/// tolerances or less holds no point a tolerance clear of both its faces,
+/// and analytic vertices weld at one tolerance, so thinner is contact. Each
+/// entry point builds the lens or refuses with both operands as they were;
+/// none hands back the blank as the cut, an operand as the union, or a body
+/// without the lens as the intersection.
 #[test]
 fn a_slab_a_few_tolerances_thick_is_built_or_refused() {
     use remus_operations::boolean::{boolean_with_entity_evolution, boolean_with_evolution};
     use remus_operations::journal_ops::boolean_journaled_with_operation;
 
     for (r, overlap, degrees) in [(5.0, 0.02, 0.0), (5.0, 0.2, 181.0), (20.0, 0.34, 37.0)] {
-        for shared in [2e-6, 1e-6, 6e-7] {
+        for shared in [2e-6, 1e-6, 6e-7, 3e-7, 2.5e-7] {
             let mut case = LensCase {
                 r,
                 dz: 0.0,

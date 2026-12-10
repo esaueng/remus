@@ -46,13 +46,18 @@
 //! and another face of either operand may bound the material sooner: with
 //! the same tool raised 9.999, both hold 0.001 of height, the first step of
 //! 0.005 leaves it, and the blank passed at all four points (review of
-//! #2288). The last step is four linear tolerances, where the on-boundary
-//! band the points are classified with (a quarter of the step) is one
-//! tolerance: material over five tolerances thick beside a crossing holds a
-//! decided point, and the first ladder's floor of 4e-6 passed the blank as
-//! the cut by a tool sunk 3e-6 into it (the re-check of #2288). A crossing
-//! whose points never separate (a tool standing on the blank's top, its rim
-//! over the cap: nothing lies in both) contradicts nothing and passes.
+//! #2288). Each point is classified with an on-boundary band of a quarter of
+//! its step and never under one linear tolerance, and the last step is a
+//! tolerance and a quarter: material over two and a quarter tolerances
+//! thick beside a crossing holds a decided point, and under two it holds no
+//! point a tolerance clear of both its faces. The ladder's earlier floors,
+//! 4e-6 and then four tolerances, passed the blank as the cut by a tool
+//! sunk 3e-6, then 3e-7, into it (the re-checks of #2288). A point within a
+//! tolerance of a face decides nothing, so a result whose faces lie within
+//! a tolerance of its operands' (a contact built as one plane) is not
+//! contradicted for it. A crossing whose points never separate (a tool
+//! standing on the blank's top, its rim over the cap: nothing lies in both)
+//! contradicts nothing and passes.
 //!
 //! A cluster's union is read down the whole ladder. Its crossings do not say
 //! which two members cross, and four combinations of every member's material
@@ -328,7 +333,7 @@ impl ProbedSolids<'_> {
         // on-boundary band must not swallow it.
         let defaults = ClassifyOptions::default();
         let options = ClassifyOptions {
-            tolerance: defaults.tolerance.min(0.25 * probe.reach),
+            tolerance: defaults.tolerance.min(probe.band),
             ..defaults
         };
         match prepared.classify_point(probe.point, &options) {
@@ -520,6 +525,7 @@ mod certified_crossing_tests {
         MaterialProbe {
             point: Point3::new(x, y, z),
             reach: 0.25,
+            band: 0.0625,
         }
     }
 
@@ -574,6 +580,7 @@ mod certified_crossing_tests {
             across: Vec3::new(0.25, 0.0, 0.0),
             off: Vec3::new(0.0, 0.0, 0.25),
             least_reach: 0.25,
+            band: LINEAR,
         }
     }
 
@@ -586,11 +593,14 @@ mod certified_crossing_tests {
             across: Vec3::new(-reach, 0.0, 0.0),
             off: Vec3::new(0.0, 0.0, reach),
             least_reach: LEAST_REACH,
+            band: LINEAR,
         }
     }
 
-    /// Four linear tolerances: the least reach phase FF records.
-    const LEAST_REACH: f64 = 4e-7;
+    /// The linear tolerance, and a tolerance and a quarter: the band and
+    /// the least reach phase FF records.
+    const LINEAR: f64 = 1e-7;
+    const LEAST_REACH: f64 = 1.25e-7;
 
     const OPS: [BooleanOp; 3] = [BooleanOp::Cut, BooleanOp::Fuse, BooleanOp::Intersect];
 
@@ -745,8 +755,16 @@ mod certified_crossing_tests {
         // on-boundary band of 1e-6, so a probe that claims a wide reach is
         // undecided, and one that states its true reach is decided.
         let point = Point3::new(4.0 + 5e-7, 0.0, 5.0);
-        let wide = MaterialProbe { point, reach: 1.0 };
-        let stated = MaterialProbe { point, reach: 1e-6 };
+        let wide = MaterialProbe {
+            point,
+            reach: 1.0,
+            band: 0.25,
+        };
+        let stated = MaterialProbe {
+            point,
+            reach: 1e-6,
+            band: 2.5e-7,
+        };
         assert!(points_agree(&topo, BooleanOp::Cut, a, b, &[a], &[wide]));
         assert!(!points_agree(&topo, BooleanOp::Cut, a, b, &[a], &[stated]));
     }
@@ -796,6 +814,7 @@ mod certified_crossing_tests {
                 across: Vec3::new(0.005_12, 0.0, 0.0),
                 off: Vec3::new(0.0, 0.0, 0.005_12),
                 least_reach: LEAST_REACH,
+                band: LINEAR,
             },
         ];
         let mut sphere = |x: f64, z: f64| {
@@ -992,13 +1011,14 @@ mod certified_crossing_tests {
     /// slab: no point of the first level lies in both, and the blank agrees
     /// with the cut at all four. Down the ladder the step of 0.000625 puts a
     /// point in both, and the blank is refused. With 1e-5 shared (the strict
-    /// crossing depth) the last levels still reach it; with 3e-6 (the
-    /// re-check of #2288: under the first ladder's floor of 4e-6, where the
-    /// blank passed as the cut and nothing as the intersection) and with
-    /// 6e-7, just over five tolerances, the last step of four does.
+    /// crossing depth) the last levels still reach it; with 3e-6, 6e-7 and
+    /// 3e-7 (the re-checks of #2288: under the ladder's earlier floors of
+    /// 4e-6 and 4e-7, where the blank passed as the cut and nothing as the
+    /// intersection) and with 2.5e-7 the last step, a tolerance and a
+    /// quarter, does: the point there is over a tolerance from both caps.
     #[test]
     fn material_thinner_than_the_first_step_is_found_down_the_ladder() {
-        for shared in [1e-3, 1e-4, 1e-5, 3e-6, 6e-7] {
+        for shared in [1e-3, 1e-4, 1e-5, 3e-6, 6e-7, 3e-7, 2.5e-7] {
             let what = format!("{shared:e} of height shared");
             let (mut topo, a, b) = pair_at(9.98, 10.0 - shared);
             let crossing = top_crossing(9.98, 0.005);
@@ -1051,9 +1071,9 @@ mod certified_crossing_tests {
     /// standing on the blank's top, its rim over the cap, shares no material
     /// with it: no level holds a point in both, the ladder runs out, and the
     /// blank is the cut, both are the union and nothing is the intersection.
-    /// The same for a tool sunk one or two tolerances into the top: a
-    /// contact, which the last step of four tolerances reads from below the
-    /// tool's cap by more than its band.
+    /// The same for a tool sunk one or two tolerances into the top: no
+    /// point of that slab is a tolerance clear of both its faces, so none is
+    /// decided in both cylinders.
     #[test]
     fn a_crossing_whose_points_never_separate_contradicts_nothing() {
         for sunk in [0.0, 1e-7, 2e-7] {
