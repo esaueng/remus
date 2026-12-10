@@ -1529,3 +1529,128 @@ fn only_wires_of_lines_and_trimmed_circular_arcs_are_read_exactly() {
     let material = PlaneMaterial::new(&topo, topo.face(face).unwrap(), 1e-7).unwrap();
     assert!(material.outer.exact.is_none(), "an elliptical rim");
 }
+
+/// Review of #2288: a round hole written into the outline (a drilled hole's
+/// rim touching a side at one vertex, see `outline_touch`) is one closed
+/// circle the outer wire runs against the outline's own turn. Read as a turn
+/// in its circle's sense whichever way the wire took it, the hole's inside
+/// wound twice and read as material, so a section lying wholly in the hole
+/// was kept. The square `[0, 10]²` with a radius-1 hole about `(1, 5)`
+/// joined at `(0, 5)`: the hole is void and the rest is material, for the
+/// hole's edge stored either way round and the outline traversed either way,
+/// with its trim ascending, descending or absent (no trim on a closed circle
+/// in a wire of several edges leaves the wire to its polygon).
+#[test]
+fn a_round_hole_spliced_into_the_outline_is_void() {
+    const TOL: f64 = 1e-7;
+    // (the circle's normal is +z, the wire takes the edge forward, the
+    // stored trim ascends); each takes the hole clockwise seen from +z.
+    let layouts: [(bool, bool, Option<bool>); 6] = [
+        (true, false, Some(true)),
+        (false, true, Some(true)),
+        (true, true, Some(false)),
+        (false, false, Some(false)),
+        // No stored trim.
+        (true, false, None),
+        (false, true, None),
+    ];
+    for (layout, &(plus_z, forward, ascending)) in layouts.iter().enumerate() {
+        for outline_reversed in [false, true] {
+            let what = format!("layout {layout}, outline reversed = {outline_reversed}");
+            let mut topo = Topology::new();
+            let normal = if plus_z { Z } else { Z * -1.0 };
+            let hole = Circle3D::new(Point3::new(1.0, 5.0, 0.0), normal, 1.0).unwrap();
+            let touch = Point3::new(0.0, 5.0, 0.0);
+            // The circle's own parameter at the touching vertex.
+            let seam = hole.project(touch);
+            assert!(
+                (hole.evaluate(seam) - touch).length() < 1e-12,
+                "{what}: fixture seam"
+            );
+            let trim = ascending.map(|ascending| {
+                if ascending {
+                    (seam, seam + TAU)
+                } else {
+                    (seam + TAU, seam)
+                }
+            });
+            let corners = [
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(10.0, 10.0, 0.0),
+                Point3::new(0.0, 10.0, 0.0),
+            ];
+            let v: Vec<_> = corners
+                .iter()
+                .map(|&p| topo.add_vertex(Vertex::new(p, TOL)))
+                .collect();
+            let t = topo.add_vertex(Vertex::new(touch, TOL));
+            let mut line = |a, b| topo.add_edge(Edge::new(a, b, EdgeCurve::Line));
+            let sides = [
+                line(v[0], v[1]),
+                line(v[1], v[2]),
+                line(v[2], v[3]),
+                line(v[3], t),
+                line(t, v[0]),
+            ];
+            let mut rim = Edge::with_tolerance(t, t, EdgeCurve::Circle(hole), Some(TOL));
+            rim.set_trim(trim);
+            let rim = topo.add_edge(rim);
+            // Counter-clockwise outline, the hole taken clockwise between
+            // the two halves of the left side.
+            let mut edges = vec![
+                OrientedEdge::new(sides[0], true),
+                OrientedEdge::new(sides[1], true),
+                OrientedEdge::new(sides[2], true),
+                OrientedEdge::new(sides[3], true),
+                OrientedEdge::new(rim, forward),
+                OrientedEdge::new(sides[4], true),
+            ];
+            if outline_reversed {
+                edges = edges
+                    .iter()
+                    .rev()
+                    .map(|oe| OrientedEdge::new(oe.edge(), !oe.is_forward()))
+                    .collect();
+            }
+            let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+            let face = topo.add_face(Face::new(wire, vec![], z_plane(0.0)));
+            let material = PlaneMaterial::new(&topo, topo.face(face).unwrap(), TOL).unwrap();
+            assert_eq!(
+                material.outer.exact.is_some(),
+                trim.is_some(),
+                "{what}: read on its curves"
+            );
+            for (x, y) in [(1.0, 5.0), (1.5, 5.3), (0.3, 5.0), (1.0, 5.9)] {
+                let p = Point3::new(x, y, 0.0);
+                assert!(
+                    material.strictly_out_of_material(p),
+                    "{what}: {p:?} is in the hole"
+                );
+                assert!(
+                    !material.strictly_in_material(p),
+                    "{what}: {p:?} is in the hole"
+                );
+            }
+            for (x, y) in [(5.0, 5.0), (2.5, 5.0), (1.0, 6.5), (0.2, 2.0), (9.0, 9.0)] {
+                let p = Point3::new(x, y, 0.0);
+                assert!(
+                    material.strictly_in_material(p),
+                    "{what}: {p:?} is material"
+                );
+                assert!(
+                    !material.strictly_out_of_material(p),
+                    "{what}: {p:?} is material"
+                );
+            }
+            // A circular section wholly inside the hole misses the material.
+            let section: Vec<Point3> = (0..8)
+                .map(|k| polar((1.0, 5.0), 0.0, 0.5, TAU * f64::from(k) / 8.0))
+                .collect();
+            assert!(
+                curved_section_misses_material(&material, &section),
+                "{what}: a section in the hole"
+            );
+        }
+    }
+}

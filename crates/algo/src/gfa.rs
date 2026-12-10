@@ -7,7 +7,7 @@ use remus_math::compact_sort::CompactSort;
 use remus_math::context::OperationContext;
 use remus_math::det_hash::{DetHashMap, DetHashSet};
 use remus_math::tolerance::Tolerance;
-use remus_math::vec::Point3;
+use remus_math::vec::{Point3, Vec3};
 use remus_topology::BodyClass;
 use remus_topology::Topology;
 use remus_topology::face::{FaceId, FaceSurface};
@@ -82,15 +82,6 @@ impl Drop for ThinCapLensKeep {
 /// A point beside a crossing phase FF certified, at which the operation's
 /// result must hold material exactly when the operation says.
 ///
-/// Phase FF proves, in closed form, that a closed section circle crosses
-/// into a planar face (see [`SectionDropScope::thin_cap_lenses`]). The two
-/// faces cross there, so the four points a short way off the crossing, on
-/// either side of each face, lie in different combinations of the two
-/// operands, and the result separates them. A result built without that
-/// section keeps them together: two parallel cylinders whose walls overlap
-/// by 0.2, the tool raised 3, came back from an exact cut as the blank
-/// untouched, and every structural gate passed it.
-///
 /// A probe is only a point worth classifying. Nothing is assumed of it: the
 /// reader classifies it in each operand and in the result, and refuses on a
 /// decided disagreement.
@@ -103,17 +94,89 @@ pub struct MaterialProbe {
     pub reach: f64,
 }
 
-/// The most probes one scope keeps (1024 crossings). A crossing past that
+/// The points beside one crossing phase FF certified, at which a result is
+/// held to its operands.
+///
+/// Phase FF proves, in closed form, that a closed section circle crosses
+/// into a planar face (see [`SectionDropScope::thin_cap_lenses`]). The two
+/// faces cross there, so the four points a short way off the crossing, on
+/// either side of each face, lie in different combinations of the two
+/// operands, and the result separates them. A result built without that
+/// section keeps them together: two parallel cylinders whose walls overlap
+/// by 0.2, the tool raised 3, came back from an exact cut as the blank
+/// untouched, and every structural gate passed it.
+///
+/// That holds only as far from the crossing as nothing else bounds either
+/// operand, and phase FF proves the first step clear of the planar face's
+/// own loops alone. With the same tool raised 9.999, the material both hold
+/// is 0.001 high, and a step of 0.005 along the normal leaves it: no point
+/// of the four lies in both operands, and the blank passes at all of them.
+/// The points are therefore read on a ladder ([`CrossingProbes::level`]),
+/// the steps halved toward the crossing until the four lie in four
+/// different combinations of the operands or the step reaches
+/// [`least_reach`](Self::least_reach).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CrossingProbes {
+    /// The certified crossing: a point of both faces.
+    pub crossing: Point3,
+    /// The first step across the partner's surface, in the planar face.
+    pub across: Vec3,
+    /// The first step off the planar face, along its normal, as long as
+    /// `across`.
+    pub off: Vec3,
+    /// The shortest step read: two fifths of the strict crossing depth, so
+    /// material at least that depth thick in every direction beside the
+    /// crossing holds a point of the ladder clear of its faces, and what
+    /// lies thinner (a contact within the section tolerances) is never
+    /// read as material.
+    pub least_reach: f64,
+}
+
+impl CrossingProbes {
+    /// The most levels a ladder has: steps down to `2⁻⁶³` of the first.
+    pub const MAX_LEVELS: u32 = 64;
+
+    /// The four probes of `level`: the crossing stepped by `across` and by
+    /// `off`, either way each, both steps halved `level` times. `None` past
+    /// the last level, where the step would be shorter than
+    /// [`least_reach`](Self::least_reach), and for steps that are not
+    /// finite. Level 0 always exists for a finite, positive first step.
+    #[must_use]
+    pub fn level(&self, level: u32) -> Option<[MaterialProbe; 4]> {
+        if level >= Self::MAX_LEVELS {
+            return None;
+        }
+        let scale = 0.5_f64.powi(i32::try_from(level).ok()?);
+        let (along, normal) = (self.across.length(), self.off.length());
+        if !along.is_finite() || !normal.is_finite() {
+            return None;
+        }
+        let reach = along.min(normal) * scale;
+        if reach <= 0.0 || (level > 0 && reach < self.least_reach) {
+            return None;
+        }
+        let (across, off) = (self.across * scale, self.off * scale);
+        let probe = |point: Point3| MaterialProbe { point, reach };
+        Some([
+            probe(self.crossing + across + off),
+            probe(self.crossing + across - off),
+            probe(self.crossing - across + off),
+            probe(self.crossing - across - off),
+        ])
+    }
+}
+
+/// The most crossings one scope keeps the points of. A crossing past that
 /// goes unrecorded there and is reported as unprobed, never dropped silently
 /// (see [`SectionDropScope::certified_crossing_unprobed`]).
-const MAX_SCOPE_PROBES: usize = 4096;
+const MAX_SCOPE_CROSSINGS: usize = 1024;
 
 /// What one open [`SectionDropScope`] has recorded.
 #[derive(Debug, Default)]
 struct ScopeState {
     counts: ScopeCounts,
-    probes: Vec<MaterialProbe>,
-    /// A certified crossing left no probes here: it yielded none, or the
+    crossings: Vec<CrossingProbes>,
+    /// A certified crossing left no points here: it yielded none, or the
     /// scope was full.
     unprobed: bool,
 }
@@ -295,32 +358,32 @@ impl SectionDropScope {
 
     /// The points beside every crossing phase FF certified since this scope
     /// opened, whether its section was then kept or dropped (see
-    /// [`MaterialProbe`]). An operation that reports an exact result must
+    /// [`CrossingProbes`]). An operation that reports an exact result must
     /// refuse one that contradicts its operands' material at any of them,
     /// and one built while
     /// [`certified_crossing_unprobed`](Self::certified_crossing_unprobed)
     /// holds.
     #[must_use]
-    pub fn material_probes(&self) -> Vec<MaterialProbe> {
+    pub fn crossing_probes(&self) -> Vec<CrossingProbes> {
         SECTION_DROP_SCOPES.with(|scopes| {
             scopes
                 .borrow()
                 .get(self.depth - 1)
-                .map(|scope| scope.probes.clone())
+                .map(|scope| scope.crossings.clone())
                 .unwrap_or_default()
         })
     }
 
     /// How many crossings phase FF certified since this scope opened (see
-    /// [`material_probes`](Self::material_probes)).
+    /// [`crossing_probes`](Self::crossing_probes)).
     #[must_use]
     pub fn certified_crossings(&self) -> u64 {
         self.counts().certified_crossings
     }
 
     /// Whether a crossing phase FF certified since this scope opened left
-    /// no probes in it: its points could not be placed, or the scope already
-    /// held as many as it keeps. The result cannot then be held to that
+    /// no points in it: they could not be placed, or the scope already held
+    /// as many crossings as it keeps. The result cannot then be held to that
     /// crossing, and an operation that reports an exact result must refuse.
     #[must_use]
     pub fn certified_crossing_unprobed(&self) -> bool {
@@ -390,18 +453,21 @@ pub(crate) fn note_thin_cap_lens() {
     note(|c| c.thin_cap_lenses = c.thin_cap_lenses.saturating_add(1));
 }
 
-/// Record one crossing phase FF certified and the points beside it, in
-/// every open [`SectionDropScope`] on this thread (see
-/// [`SectionDropScope::material_probes`]). A crossing without points, and
-/// one a scope has no room for (it keeps [`MAX_SCOPE_PROBES`], and never
-/// part of a crossing's set), marks that scope
+/// Record one closed section phase FF certified as crossing into a planar
+/// face, and the points beside each place it enters, in every open
+/// [`SectionDropScope`] on this thread (see
+/// [`SectionDropScope::crossing_probes`]). A section without points, and one
+/// a scope has no room for (it keeps [`MAX_SCOPE_CROSSINGS`], and never part
+/// of a section's set), marks that scope
 /// [unprobed](SectionDropScope::certified_crossing_unprobed).
-pub(crate) fn note_certified_crossing(probes: &[MaterialProbe]) {
+pub(crate) fn note_certified_crossing(crossings: &[CrossingProbes]) {
     SECTION_DROP_SCOPES.with(|scopes| {
         for scope in scopes.borrow_mut().iter_mut() {
             scope.counts.certified_crossings = scope.counts.certified_crossings.saturating_add(1);
-            if !probes.is_empty() && scope.probes.len() + probes.len() <= MAX_SCOPE_PROBES {
-                scope.probes.extend_from_slice(probes);
+            if !crossings.is_empty()
+                && scope.crossings.len() + crossings.len() <= MAX_SCOPE_CROSSINGS
+            {
+                scope.crossings.extend_from_slice(crossings);
             } else {
                 scope.unprobed = true;
             }
@@ -2441,28 +2507,30 @@ mod drop_scope_tests {
         assert_eq!(outer.uncertified_charts(), 2);
     }
 
-    /// Probes are recorded in every open scope, in order, apart from the
+    /// Crossings are recorded in every open scope, in order, apart from the
     /// other counts. A full scope keeps what it has without taking part of
-    /// a crossing's set, and says a crossing went unprobed; so does a
-    /// crossing that brings no points.
+    /// a section's set, and says a crossing went unprobed; so does a
+    /// section that brings no points.
     #[test]
-    fn material_probes_record_in_every_open_scope_up_to_the_cap() {
-        let probe = |x: f64| MaterialProbe {
-            point: Point3::new(x, 0.0, 0.0),
-            reach: 0.5,
+    fn crossing_probes_record_in_every_open_scope_up_to_the_cap() {
+        let crossing = |x: f64| CrossingProbes {
+            crossing: Point3::new(x, 0.0, 0.0),
+            across: Vec3::new(0.5, 0.0, 0.0),
+            off: Vec3::new(0.0, 0.0, 0.5),
+            least_reach: 4e-6,
         };
         let outer = SectionDropScope::enter();
-        note_certified_crossing(&[probe(1.0), probe(2.0)]);
+        note_certified_crossing(&[crossing(1.0), crossing(2.0)]);
         {
             let inner = SectionDropScope::enter();
-            note_certified_crossing(&[probe(3.0)]);
-            assert_eq!(inner.material_probes(), vec![probe(3.0)]);
+            note_certified_crossing(&[crossing(3.0)]);
+            assert_eq!(inner.crossing_probes(), vec![crossing(3.0)]);
             assert_eq!(inner.certified_crossings(), 1);
             assert_eq!(inner.thin_cap_lenses(), 0);
         }
         assert_eq!(
-            outer.material_probes(),
-            vec![probe(1.0), probe(2.0), probe(3.0)]
+            outer.crossing_probes(),
+            vec![crossing(1.0), crossing(2.0), crossing(3.0)]
         );
         assert_eq!(outer.certified_crossings(), 2);
         assert!(!outer.certified_crossing_unprobed());
@@ -2470,34 +2538,103 @@ mod drop_scope_tests {
         assert_eq!(outer.dropped(), 0);
 
         let full = SectionDropScope::enter();
-        let four = [probe(0.0); 4];
-        for _ in 0..MAX_SCOPE_PROBES / 4 - 1 {
-            note_certified_crossing(&four);
+        let two = [crossing(0.0); 2];
+        for _ in 0..MAX_SCOPE_CROSSINGS / 2 - 1 {
+            note_certified_crossing(&two);
         }
-        // Room for one more set of four, not for a set of five.
-        note_certified_crossing(&[probe(9.0); 5]);
-        assert_eq!(full.material_probes().len(), MAX_SCOPE_PROBES - 4);
+        // Room for one more set of two, not for a set of three.
+        note_certified_crossing(&[crossing(9.0); 3]);
+        assert_eq!(full.crossing_probes().len(), MAX_SCOPE_CROSSINGS - 2);
         assert!(full.certified_crossing_unprobed());
-        note_certified_crossing(&four);
-        assert_eq!(full.material_probes().len(), MAX_SCOPE_PROBES);
-        note_certified_crossing(&four);
-        assert_eq!(full.material_probes().len(), MAX_SCOPE_PROBES);
+        note_certified_crossing(&two);
+        assert_eq!(full.crossing_probes().len(), MAX_SCOPE_CROSSINGS);
+        note_certified_crossing(&two);
+        assert_eq!(full.crossing_probes().len(), MAX_SCOPE_CROSSINGS);
         assert_eq!(
             full.certified_crossings(),
-            (MAX_SCOPE_PROBES / 4 + 2) as u64
+            (MAX_SCOPE_CROSSINGS / 2 + 2) as u64
         );
         // The scope opened first saw all of it and overflowed too.
         assert!(outer.certified_crossing_unprobed());
         drop(full);
 
         let fresh = SectionDropScope::enter();
-        assert!(fresh.material_probes().is_empty());
+        assert!(fresh.crossing_probes().is_empty());
         assert_eq!(fresh.certified_crossings(), 0);
         assert!(!fresh.certified_crossing_unprobed());
         // A certified crossing whose points could not be placed.
         note_certified_crossing(&[]);
-        assert!(fresh.material_probes().is_empty());
+        assert!(fresh.crossing_probes().is_empty());
         assert_eq!(fresh.certified_crossings(), 1);
         assert!(fresh.certified_crossing_unprobed());
+    }
+
+    /// The ladder of one crossing, by hand: level `k` steps `2⁻ᵏ` of the
+    /// first step either way along each direction, and the last level is
+    /// the last whose step is no shorter than the least reach.
+    #[test]
+    fn a_crossings_ladder_halves_its_steps_down_to_the_least_reach() {
+        let crossing = CrossingProbes {
+            crossing: Point3::new(4.0, 0.0, 10.0),
+            across: Vec3::new(-0.5, 0.0, 0.0),
+            off: Vec3::new(0.0, 0.0, 0.5),
+            least_reach: 0.1,
+        };
+        let points = |level: u32| crossing.level(level).map(|probes| probes.map(|p| p.point));
+        assert_eq!(
+            points(0),
+            Some([
+                Point3::new(3.5, 0.0, 10.5),
+                Point3::new(3.5, 0.0, 9.5),
+                Point3::new(4.5, 0.0, 10.5),
+                Point3::new(4.5, 0.0, 9.5),
+            ])
+        );
+        assert_eq!(
+            points(2),
+            Some([
+                Point3::new(3.875, 0.0, 10.125),
+                Point3::new(3.875, 0.0, 9.875),
+                Point3::new(4.125, 0.0, 10.125),
+                Point3::new(4.125, 0.0, 9.875),
+            ])
+        );
+        for (level, reach) in [(0, 0.5_f64), (1, 0.25), (2, 0.125)] {
+            let reaches = crossing
+                .level(level)
+                .map(|probes| probes.map(|p| p.reach.to_bits()));
+            assert_eq!(reaches, Some([reach.to_bits(); 4]), "level {level}");
+        }
+        // 0.0625 is under the least reach.
+        assert_eq!(crossing.level(3), None);
+
+        // A first step already under the least reach is still read once.
+        let short = CrossingProbes {
+            least_reach: 1.0,
+            ..crossing
+        };
+        assert!(short.level(0).is_some());
+        assert_eq!(short.level(1), None);
+
+        // No level for steps that are not finite or have no length, and
+        // none past the level cap however small the least reach.
+        for (across, off) in [
+            (Vec3::new(f64::NAN, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.5)),
+            (Vec3::new(0.5, 0.0, 0.0), Vec3::new(0.0, 0.0, f64::INFINITY)),
+            (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.5)),
+        ] {
+            let broken = CrossingProbes {
+                across,
+                off,
+                ..crossing
+            };
+            assert_eq!(broken.level(0), None, "{across:?} {off:?}");
+        }
+        let endless = CrossingProbes {
+            least_reach: 0.0,
+            ..crossing
+        };
+        assert!(endless.level(CrossingProbes::MAX_LEVELS - 1).is_some());
+        assert_eq!(endless.level(CrossingProbes::MAX_LEVELS), None);
     }
 }

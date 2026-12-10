@@ -3580,14 +3580,14 @@ fn restrict_curves_to_faces(
             // whole and passed every structural gate).
             if !nurbs_pair
                 && closed
-                && let Some(probes) = closed_circle_enters_plane_face(
+                && let Some(crossings) = closed_circle_enters_plane_face(
                     topo,
                     [(fa, surf_a, ext_a), (fb, surf_b, ext_b)],
                     &raw,
                     tol,
                 )
             {
-                crate::gfa::note_certified_crossing(&probes);
+                crate::gfa::note_certified_crossing(&crossings);
                 if crate::gfa::ThinCapLensKeep::active() {
                     out.push(raw);
                     continue;
@@ -5161,7 +5161,7 @@ fn closed_circle_enters_plane_face(
     faces: [(FaceId, &FaceSurface, &FaceExtent); 2],
     raw: &RawCurve,
     tol: Tolerance,
-) -> Option<Vec<crate::gfa::MaterialProbe>> {
+) -> Option<Vec<crate::gfa::CrossingProbes>> {
     let EdgeCurve::Circle(circle) = &raw.curve else {
         return None;
     };
@@ -5215,15 +5215,23 @@ fn closed_circle_enters_plane_face(
                     circle.center(),
                     circle.radius(),
                     unit_normal,
+                    LEAST_REACH_OF_DEPTH * depth,
                 )
             })
-            .flatten()
             .collect(),
     )
 }
 
-/// The four points beside a certified crossing at which a result is held to
-/// its operands (see [`crate::gfa::MaterialProbe`]).
+/// The shortest step a certified crossing's points are read at, as a
+/// fraction of the strict crossing depth (see
+/// [`crate::gfa::CrossingProbes::least_reach`]). The steps halve, so the
+/// last one read lies between this and twice it: under the depth with room
+/// for the reader's on-boundary band (a quarter of the step), and never
+/// inside material thinner than half the depth.
+const LEAST_REACH_OF_DEPTH: f64 = 0.4;
+
+/// The points beside a certified crossing at which a result is held to its
+/// operands (see [`crate::gfa::CrossingProbes`]).
 ///
 /// `point` lies on a section circle (`centre`, `radius`) in a planar face
 /// with unit normal `normal`, proven `clearance` clear of that face's loops.
@@ -5231,31 +5239,31 @@ fn closed_circle_enters_plane_face(
 /// surfaces cross along it: stepping along the circle's radius leaves the
 /// partner's surface on one side or the other, and stepping along the
 /// plane's normal leaves the planar face (the step along the radius, shorter
-/// than `clearance`, stays over the face). The four combinations of the two
-/// steps are the probes, each half the smaller of `clearance` and `radius`
-/// long. `None` when the radius direction cannot be read.
+/// than `clearance`, stays over the face). The first steps are half the
+/// smaller of `clearance` and `radius` long. Nothing here bounds either
+/// operand's other faces (a tool whose own cap lies a thousandth off the
+/// plane), which is why the reader halves the steps toward the crossing,
+/// down to `least_reach`. `None` when the radius direction cannot be read.
 fn crossing_probes(
     point: Point3,
     clearance: f64,
     centre: Point3,
     radius: f64,
     normal: Vec3,
-) -> Option<[crate::gfa::MaterialProbe; 4]> {
+    least_reach: f64,
+) -> Option<crate::gfa::CrossingProbes> {
     let radial = point - centre;
     let length = radial.length();
     let reach = 0.5 * clearance.min(radius);
     if !length.is_finite() || length <= 0.0 || !reach.is_finite() || reach <= 0.0 {
         return None;
     }
-    let across = radial * (reach / length);
-    let off = normal * reach;
-    let probe = |point: Point3| crate::gfa::MaterialProbe { point, reach };
-    Some([
-        probe(point + across + off),
-        probe(point + across - off),
-        probe(point - across + off),
-        probe(point - across - off),
-    ])
+    Some(crate::gfa::CrossingProbes {
+        crossing: point,
+        across: radial * (reach / length),
+        off: normal * reach,
+        least_reach,
+    })
 }
 
 /// Rescue a real-but-tiny corner crossing from the graze-drop.

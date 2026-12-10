@@ -3912,6 +3912,15 @@ struct MaterialLoop {
 /// edge is neither a line nor a circular arc in the frame's plane, when an
 /// open arc stores no trim, or when an arc read from its trim does not run
 /// between the wire's own vertices within `band`.
+///
+/// A closed circle is one turn in the direction the wire takes it, read
+/// from its oriented trim: the test sums a winding number, so a round hole
+/// written into an outline (taken against the outline's turn, see
+/// `face_splitter::outline_touch`) must count against it. Read in its
+/// circle's own sense whichever way the wire ran, such a hole wound twice
+/// and read as material. A closed circle that stores no trim, or one that
+/// is not a whole turn within `band`, is read only when it is the whole
+/// wire, where the direction decides nothing; otherwise `None`.
 fn exact_loop_edges(
     segments: &[(Point3, Point3)],
     arcs: &[Option<BoundaryArc>],
@@ -3934,8 +3943,16 @@ fn exact_loop_edges(
                 return None;
             };
             if *closed {
+                use std::f64::consts::TAU;
+                let whole_turn = trim
+                    .filter(|&(t0, t1)| ((t1 - t0).abs() - TAU).abs() * circle.radius() <= band);
+                let turn = match whole_turn {
+                    Some((t0, t1)) => TAU.copysign(t1 - t0),
+                    None if segments.len() == 1 => TAU,
+                    None => return None,
+                };
                 let seam = circle.project(*arc_start);
-                let at = |t: f64| circle.evaluate(std::f64::consts::TAU.mul_add(t, seam));
+                let at = |t: f64| circle.evaluate(turn.mul_add(t, seam));
                 return PlanarLoopEdge::project(curve, at, true, frame, angular);
             }
             let domain = (*trim)?;

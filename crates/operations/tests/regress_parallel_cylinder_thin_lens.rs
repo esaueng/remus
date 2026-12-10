@@ -568,10 +568,16 @@ fn history_returning_cuts_never_hand_back_the_blank() {
     };
     use remus_operations::journal_ops::boolean_journaled_with_operation;
 
-    for (r, overlap, degrees) in [(5.0, 1e-4, 0.0), (5.0, grid(15), 37.0), (20.0, 0.34, 181.0)] {
+    for (r, dz, overlap, degrees) in [
+        (5.0, 3.0, 1e-4, 0.0),
+        (5.0, 3.0, grid(15), 37.0),
+        (20.0, 3.0, 0.34, 181.0),
+        // 0.001 of height shared (review of #2288).
+        (5.0, 9.999, 0.02, 0.0),
+    ] {
         let case = LensCase {
             r,
-            dz: 3.0,
+            dz,
             overlap,
             degrees,
         };
@@ -582,7 +588,8 @@ fn history_returning_cuts_never_hand_back_the_blank() {
                 BooleanOp::Intersect => "intersect",
             };
             for entry in ["entity evolution", "face evolution", "journaled"] {
-                let what = format!("{entry} {name} r={r} overlap={overlap:e} at {degrees}°");
+                let what =
+                    format!("{entry} {name} r={r} dz={dz} overlap={overlap:e} at {degrees}°");
                 let mut topo = Topology::new();
                 let (a, b) = case.operands(&mut topo);
                 let operand = mass_properties(&topo, a).unwrap().mass;
@@ -602,7 +609,7 @@ fn history_returning_cuts_never_hand_back_the_blank() {
             }
         }
 
-        let what = format!("cellular cut r={r} overlap={overlap:e} at {degrees}°");
+        let what = format!("cellular cut r={r} dz={dz} overlap={overlap:e} at {degrees}°");
         let mut topo = Topology::new();
         let (a, b) = case.operands(&mut topo);
         let operand = mass_properties(&topo, a).unwrap().mass;
@@ -633,6 +640,45 @@ fn history_returning_cuts_never_hand_back_the_blank() {
                     assert!(validate_solid(&topo, solid).unwrap().issues.is_empty());
                 }
             }
+        }
+    }
+}
+
+/// Review of #2288: the tool raised until the cylinders share only a thin
+/// slab of height. The points the result is held to beside a certified
+/// crossing first stood half the lens's clearance off the cap's plane (0.005
+/// for walls overlapping by 0.02), past the 0.001 both cylinders hold, so
+/// none lay in both and the cut came back as the blank again. They are now
+/// read on a ladder toward the crossing. Shared heights run from 0.5 down to
+/// 1e-5, the strict crossing depth; every cut, fuse and intersection is held
+/// to the lens.
+#[test]
+fn raised_parallel_booleans_account_for_a_lens_thinner_than_its_width() {
+    for (r, overlap, shared, degrees) in [
+        (5.0, 0.02, 0.5, 0.0),
+        (5.0, 0.02, 1e-2, 37.0),
+        (5.0, 0.02, 1e-3, 0.0),
+        (5.0, 0.2, 1e-3, 181.0),
+        (5.0, 0.2, 1e-4, 0.0),
+        (5.0, 1e-3, 1e-3, 1.875),
+        (5.0, 0.02, 1e-5, 0.0),
+        (20.0, 0.34, 1e-3, 37.0),
+    ] {
+        for op in ["cut", "compound_cut", "fuse", "intersect"] {
+            let mut case = LensCase {
+                r,
+                dz: 0.0,
+                overlap,
+                degrees,
+            };
+            case.dz = case.height() - shared;
+            let what = format!("{op} r={r} overlap={overlap:e} sharing {shared:e} at {degrees}°");
+            let mut topo = Topology::new();
+            let (a, b) = case.operands(&mut topo);
+            let operand = mass_properties(&topo, a).unwrap().mass;
+            let result = run_op(&mut topo, op, a, b).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_no_defect(&topo, result, &what);
+            case.check(&topo, result, op, operand, &what);
         }
     }
 }

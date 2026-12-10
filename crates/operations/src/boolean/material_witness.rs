@@ -33,13 +33,23 @@
 //! narrower than its spacing if it did: two parallel cylinders whose walls
 //! overlap by 0.2, the tool raised 3, came back from an exact cut as the
 //! blank untouched (B288). For those the engine records where the crossing
-//! is ([`remus_algo::gfa::MaterialProbe`]), and
-//! [`certified_crossings_agree`] classifies exactly those points, with the
+//! is ([`remus_algo::gfa::CrossingProbes`]), and
+//! [`certified_crossings_agree`] classifies the points beside it, with the
 //! analytic ray cast, in each operand and in the result. The check is the
 //! same one-sided detector, aimed where the section set is known to be
 //! incomplete: a decided disagreement refuses, and nothing is assumed of the
 //! points themselves.
-use remus_algo::gfa::{MaterialProbe, SectionDropScope};
+//!
+//! The points are read on a ladder, their steps from the crossing halved
+//! until the four lie in four different combinations of the operands. The
+//! engine proves the first step clear of the planar face's own loops only,
+//! and another face of either operand may bound the material sooner: with
+//! the same tool raised 9.999, both hold 0.001 of height, the first step of
+//! 0.005 leaves it, and the blank passed at all four points (review of
+//! #2288). A crossing whose points never separate (a tool standing on the
+//! blank's top, its rim over the cap: nothing lies in both) contradicts
+//! nothing and passes.
+use remus_algo::gfa::{CrossingProbes, MaterialProbe, SectionDropScope};
 use remus_check::classify::{ClassifyOptions, PreparedSolid};
 use remus_math::aabb::Aabb3;
 use remus_math::tolerance::Tolerance;
@@ -64,7 +74,7 @@ pub(super) struct MaterialChecks {
     /// An open section chain was dropped: the grid check applies.
     dropped_chains: bool,
     /// The points beside the crossings phase FF certified.
-    probes: Vec<MaterialProbe>,
+    crossings: Vec<CrossingProbes>,
     /// A certified crossing left no points to check (see
     /// [`SectionDropScope::certified_crossing_unprobed`]): no result can be
     /// held to it, so none agrees.
@@ -76,14 +86,14 @@ impl MaterialChecks {
     pub(super) fn of(drops: &SectionDropScope) -> Self {
         Self {
             dropped_chains: drops.dropped() > 0,
-            probes: drops.material_probes(),
+            crossings: drops.crossing_probes(),
             unprobed: drops.certified_crossing_unprobed(),
         }
     }
 
     /// Whether nothing was recorded that a result must be checked for.
     pub(super) const fn is_empty(&self) -> bool {
-        !self.dropped_chains && self.probes.is_empty() && !self.unprobed
+        !self.dropped_chains && self.crossings.is_empty() && !self.unprobed
     }
 
     /// Whether `results` (their union) show no contradiction with being `op`
@@ -100,7 +110,7 @@ impl MaterialChecks {
         tol: Tolerance,
     ) -> bool {
         !self.unprobed
-            && certified_crossings_agree(topo, op, a, b, results, &self.probes)
+            && certified_crossings_agree(topo, op, a, b, results, &self.crossings)
             && (!self.dropped_chains || material_witnesses_agree(topo, op, a, b, results, tol))
     }
 
@@ -114,83 +124,181 @@ impl MaterialChecks {
         members: &[SolidId],
         results: &[SolidId],
     ) -> bool {
-        !self.unprobed
-            && probes_agree(
-                topo,
-                results,
-                &self.probes,
-                "Fuse (cluster)",
-                |probe, solids| solids.in_union(members, probe),
-            )
+        !self.unprobed && crossings_agree(topo, results, &self.crossings, &Reading::Union(members))
     }
 }
 
-/// Whether no certified-crossing probe contradicts `results` (their union)
-/// being `op` of `a` and `b`.
+/// Whether no point beside a certified crossing contradicts `results`
+/// (their union) being `op` of `a` and `b`.
 ///
-/// Each probe is classified with the analytic ray cast in `a`, in `b` and in
-/// every result. A probe any of them leaves undecided (on a boundary, or
-/// unreadable) is no witness; a probe decided in all of them must lie in the
+/// Each point is classified with the analytic ray cast in `a`, in `b` and in
+/// every result. A point any of them leaves undecided (on a boundary, or
+/// unreadable) is no witness; a point decided in all of them must lie in the
 /// results exactly when the operation says. An empty `results` is the empty
 /// set.
+///
+/// Each crossing is read down its ladder ([`CrossingProbes::level`]) until
+/// the four points of a level lie in four different combinations of the
+/// operands (in both, in either alone, in neither), which is where a result
+/// built without the crossing's section must differ from one built with it,
+/// and the result decides all four. A level short of that is still held to
+/// the result, and the next is read.
 pub(super) fn certified_crossings_agree(
     topo: &Topology,
     op: BooleanOp,
     a: SolidId,
     b: SolidId,
     results: &[SolidId],
-    probes: &[MaterialProbe],
+    crossings: &[CrossingProbes],
 ) -> bool {
-    let name = match op {
-        BooleanOp::Fuse => "Fuse",
-        BooleanOp::Cut => "Cut",
-        BooleanOp::Intersect => "Intersect",
-    };
-    probes_agree(topo, results, probes, name, |probe, solids| {
-        let in_a = solids.inside(a, probe)?;
-        let in_b = solids.inside(b, probe)?;
-        Some(match op {
-            BooleanOp::Fuse => in_a || in_b,
-            BooleanOp::Cut => in_a && !in_b,
-            BooleanOp::Intersect => in_a && in_b,
-        })
-    })
+    crossings_agree(topo, results, crossings, &Reading::Pair { op, a, b })
 }
 
-/// Whether, at every probe where `expected` decides what the operands call
-/// for, the union of `results` is decided and agrees.
-fn probes_agree(
+/// What a result is read as.
+enum Reading<'a> {
+    /// `op` of `a` and `b`.
+    Pair {
+        op: BooleanOp,
+        a: SolidId,
+        b: SolidId,
+    },
+    /// The union of the members.
+    Union(&'a [SolidId]),
+}
+
+/// What the operands call for at a probe.
+struct Expected {
+    /// Whether the result must hold the point.
+    inside: bool,
+    /// Which operands hold the point, one bit each, when every one of them
+    /// decides it: the combination a ladder level is counted by.
+    held_by: Option<u64>,
+}
+
+impl Reading<'_> {
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Pair {
+                op: BooleanOp::Fuse,
+                ..
+            } => "Fuse",
+            Self::Pair {
+                op: BooleanOp::Cut, ..
+            } => "Cut",
+            Self::Pair {
+                op: BooleanOp::Intersect,
+                ..
+            } => "Intersect",
+            Self::Union(_) => "Fuse (cluster)",
+        }
+    }
+
+    /// What the operands call for at `probe`; `None` when they do not
+    /// decide it.
+    fn expected(&self, probe: &MaterialProbe, solids: &mut ProbedSolids<'_>) -> Option<Expected> {
+        match *self {
+            Self::Pair { op, a, b } => {
+                let in_a = solids.inside(a, probe)?;
+                let in_b = solids.inside(b, probe)?;
+                Some(Expected {
+                    inside: match op {
+                        BooleanOp::Fuse => in_a || in_b,
+                        BooleanOp::Cut => in_a && !in_b,
+                        BooleanOp::Intersect => in_a && in_b,
+                    },
+                    held_by: Some(u64::from(in_a) | u64::from(in_b) << 1),
+                })
+            }
+            Self::Union(members) => {
+                // Inside the union when inside any member, outside it when
+                // decided outside every one.
+                let mut held_by = 0_u64;
+                let mut all_decided = true;
+                for (index, &member) in members.iter().enumerate() {
+                    match solids.inside(member, probe) {
+                        Some(true) => held_by |= 1 << (index % 64),
+                        Some(false) => {}
+                        None => all_decided = false,
+                    }
+                }
+                (held_by != 0 || all_decided).then_some(Expected {
+                    inside: held_by != 0,
+                    held_by: all_decided.then_some(held_by),
+                })
+            }
+        }
+    }
+}
+
+/// Whether no crossing's ladder holds a point that contradicts the union of
+/// `results` under `reading`.
+fn crossings_agree(
     topo: &Topology,
     results: &[SolidId],
-    probes: &[MaterialProbe],
-    operation: &str,
-    expected: impl Fn(&MaterialProbe, &mut ProbedSolids<'_>) -> Option<bool>,
+    crossings: &[CrossingProbes],
+    reading: &Reading<'_>,
 ) -> bool {
-    if probes.is_empty() {
+    if crossings.is_empty() {
         return true;
     }
     let mut solids = ProbedSolids {
         topo,
         prepared: Vec::new(),
     };
+    crossings.iter().all(|crossing| {
+        let mut level = 0;
+        while let Some(probes) = crossing.level(level) {
+            match level_combinations(&mut solids, results, &probes, reading) {
+                None => return false,
+                // The four points separate the operands: the crossing is
+                // held, and a shorter step adds nothing.
+                Some(combinations) if combinations >= probes.len() => return true,
+                Some(_) => level += 1,
+            }
+        }
+        true
+    })
+}
+
+/// How many different combinations of the operands the points of one ladder
+/// level were held to the result in: decided in every operand and in the
+/// union of `results`, and agreeing. A point the result leaves undecided
+/// holds nothing, so its combination does not count and the next level is
+/// read. `None` when a point, decided in the operands and in the union of
+/// `results`, contradicts `reading`.
+fn level_combinations(
+    solids: &mut ProbedSolids<'_>,
+    results: &[SolidId],
+    probes: &[MaterialProbe],
+    reading: &Reading<'_>,
+) -> Option<usize> {
+    let mut combinations: Vec<u64> = Vec::with_capacity(probes.len());
     for probe in probes {
-        let Some(expected) = expected(probe, &mut solids) else {
+        let Some(expected) = reading.expected(probe, solids) else {
             continue;
         };
         let Some(inside) = solids.in_union(results, probe) else {
             continue;
         };
-        if inside != expected {
+        if inside == expected.inside {
+            if let Some(held_by) = expected.held_by
+                && !combinations.contains(&held_by)
+            {
+                combinations.push(held_by);
+            }
+        } else {
             log::debug!(
-                "certified crossing {operation} at {:?} (reach {:e}): result holds material = {inside}, \
-                 operands call for {expected}",
+                "certified crossing {} at {:?} (reach {:e}): result holds material = {inside}, \
+                 operands call for {}",
+                reading.name(),
                 probe.point,
-                probe.reach
+                probe.reach,
+                expected.inside
             );
-            return false;
+            return None;
         }
     }
-    true
+    Some(combinations.len())
 }
 
 /// The solids probes are classified in, each prepared for the analytic ray
@@ -382,6 +490,7 @@ mod certified_crossing_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use remus_math::mat::Mat4;
+    use remus_math::vec::Vec3;
 
     use super::*;
     use crate::boolean::boolean;
@@ -392,10 +501,15 @@ mod certified_crossing_tests {
     /// second raised 3: `a` fills `x² + y² ≤ 25`, `0 ≤ z ≤ 10` and `b` fills
     /// `(x − 9)² + y² ≤ 25`, `3 ≤ z ≤ 13`.
     fn pair() -> (Topology, SolidId, SolidId) {
+        pair_at(9.0, 3.0)
+    }
+
+    /// The same cylinders with `b`'s axis at `x = d`, raised `dz`.
+    fn pair_at(d: f64, dz: f64) -> (Topology, SolidId, SolidId) {
         let mut topo = Topology::new();
         let a = make_cylinder(&mut topo, 5.0, 10.0).unwrap();
         let b = make_cylinder(&mut topo, 5.0, 10.0).unwrap();
-        transform_solid(&mut topo, b, &Mat4::translation(9.0, 0.0, 3.0)).unwrap();
+        transform_solid(&mut topo, b, &Mat4::translation(d, 0.0, dz)).unwrap();
         (topo, a, b)
     }
 
@@ -421,13 +535,64 @@ mod certified_crossing_tests {
         probe(0.0, 0.0, 20.0)
     }
 
+    /// Whether no point of `probes`, read as one ladder level, contradicts
+    /// `results` under `reading`.
+    fn level_agrees(
+        topo: &Topology,
+        reading: &Reading<'_>,
+        results: &[SolidId],
+        probes: &[MaterialProbe],
+    ) -> bool {
+        let mut solids = ProbedSolids {
+            topo,
+            prepared: Vec::new(),
+        };
+        level_combinations(&mut solids, results, probes, reading).is_some()
+    }
+
+    /// [`level_agrees`] for `op` of `a` and `b`.
+    fn points_agree(
+        topo: &Topology,
+        op: BooleanOp,
+        a: SolidId,
+        b: SolidId,
+        results: &[SolidId],
+        probes: &[MaterialProbe],
+    ) -> bool {
+        level_agrees(topo, &Reading::Pair { op, a, b }, results, probes)
+    }
+
+    /// A crossing with one level, whose four points stand 0.25 either way
+    /// along x and z from `probe`'s point: in the same material as it, for a
+    /// point 0.5 from every face.
+    fn around(probe: MaterialProbe) -> CrossingProbes {
+        CrossingProbes {
+            crossing: probe.point,
+            across: Vec3::new(0.25, 0.0, 0.0),
+            off: Vec3::new(0.0, 0.0, 0.25),
+            least_reach: 0.25,
+        }
+    }
+
+    /// The crossing phase FF records where `b`'s wall (axis at `x = d`)
+    /// meets `a`'s top: the point of the wall nearest `a`'s axis, its first
+    /// steps `reach` long, read down to the default depth's least reach.
+    fn top_crossing(d: f64, reach: f64) -> CrossingProbes {
+        CrossingProbes {
+            crossing: Point3::new(d - 5.0, 0.0, 10.0),
+            across: Vec3::new(-reach, 0.0, 0.0),
+            off: Vec3::new(0.0, 0.0, reach),
+            least_reach: 4e-6,
+        }
+    }
+
     const OPS: [BooleanOp; 3] = [BooleanOp::Cut, BooleanOp::Fuse, BooleanOp::Intersect];
 
     #[test]
     fn the_blank_returned_whole_contradicts_a_cut_only_where_the_tool_holds_it() {
         let (topo, a, b) = pair();
         // B288: the cut handed back `a`. It is wrong exactly in `a ∩ b`.
-        assert!(!certified_crossings_agree(
+        assert!(!points_agree(
             &topo,
             BooleanOp::Cut,
             a,
@@ -437,13 +602,13 @@ mod certified_crossing_tests {
         ));
         for elsewhere in [in_a_only(), in_b_only(), in_neither()] {
             assert!(
-                certified_crossings_agree(&topo, BooleanOp::Cut, a, b, &[a], &[elsewhere]),
+                points_agree(&topo, BooleanOp::Cut, a, b, &[a], &[elsewhere]),
                 "the blank is the cut at {:?}",
                 elsewhere.point
             );
         }
         // One contradiction among agreeing probes is enough.
-        assert!(!certified_crossings_agree(
+        assert!(!points_agree(
             &topo,
             BooleanOp::Cut,
             a,
@@ -470,7 +635,7 @@ mod certified_crossing_tests {
             for candidate in [in_both(), in_a_only(), in_b_only(), in_neither()] {
                 let expected = !wrong.contains(&candidate);
                 assert_eq!(
-                    certified_crossings_agree(&topo, op, a, b, results, &[candidate]),
+                    points_agree(&topo, op, a, b, results, &[candidate]),
                     expected,
                     "{op:?} with {} result solid(s) at {:?}",
                     results.len(),
@@ -480,7 +645,7 @@ mod certified_crossing_tests {
         }
         // Operands that both hold the union are the union.
         for candidate in [in_both(), in_a_only(), in_b_only(), in_neither()] {
-            assert!(certified_crossings_agree(
+            assert!(points_agree(
                 &topo,
                 BooleanOp::Fuse,
                 a,
@@ -497,7 +662,7 @@ mod certified_crossing_tests {
             let (mut topo, a, b) = pair();
             let result = boolean(&mut topo, op, a, b).unwrap();
             assert!(
-                certified_crossings_agree(
+                points_agree(
                     &topo,
                     op,
                     a,
@@ -512,7 +677,7 @@ mod certified_crossing_tests {
             for other in OPS {
                 if other != op {
                     assert!(
-                        !certified_crossings_agree(
+                        !points_agree(
                             &topo,
                             other,
                             a,
@@ -539,7 +704,7 @@ mod certified_crossing_tests {
             for op in OPS {
                 for results in [&[a][..], &[b][..], &[][..]] {
                     assert!(
-                        certified_crossings_agree(&topo, op, a, b, results, &[on_boundary]),
+                        points_agree(&topo, op, a, b, results, &[on_boundary]),
                         "{op:?} at {point:?}"
                     );
                 }
@@ -549,7 +714,7 @@ mod certified_crossing_tests {
         // `a`'s axis, offered as the cut. Its top centre is inside `a` and
         // outside `b`, so the operands call for material there and the stub
         // gives no verdict; a point above the stub is decided against it.
-        assert!(certified_crossings_agree(
+        assert!(points_agree(
             &topo,
             BooleanOp::Cut,
             a,
@@ -557,7 +722,7 @@ mod certified_crossing_tests {
             &[stub],
             &[probe(0.0, 0.0, 4.0)]
         ));
-        assert!(!certified_crossings_agree(
+        assert!(!points_agree(
             &topo,
             BooleanOp::Cut,
             a,
@@ -576,46 +741,31 @@ mod certified_crossing_tests {
         let point = Point3::new(4.0 + 5e-7, 0.0, 5.0);
         let wide = MaterialProbe { point, reach: 1.0 };
         let stated = MaterialProbe { point, reach: 1e-6 };
-        assert!(certified_crossings_agree(
-            &topo,
-            BooleanOp::Cut,
-            a,
-            b,
-            &[a],
-            &[wide]
-        ));
-        assert!(!certified_crossings_agree(
-            &topo,
-            BooleanOp::Cut,
-            a,
-            b,
-            &[a],
-            &[stated]
-        ));
+        assert!(points_agree(&topo, BooleanOp::Cut, a, b, &[a], &[wide]));
+        assert!(!points_agree(&topo, BooleanOp::Cut, a, b, &[a], &[stated]));
     }
 
     #[test]
     fn a_cluster_union_is_checked_against_every_member() {
         let (topo, a, b) = pair();
-        let checks = |probes: Vec<MaterialProbe>| MaterialChecks {
+        let checks = |probes: &[MaterialProbe]| MaterialChecks {
             dropped_chains: false,
-            probes,
+            crossings: probes.iter().copied().map(around).collect(),
             unprobed: false,
         };
-        let everywhere = vec![in_both(), in_a_only(), in_b_only(), in_neither()];
-        assert!(checks(everywhere.clone()).union_agrees(&topo, &[a, b], &[a, b]));
-        assert!(!checks(everywhere).union_agrees(&topo, &[a, b], &[a]));
-        assert!(!checks(vec![in_b_only()]).union_agrees(&topo, &[a, b], &[a]));
-        assert!(!checks(vec![in_a_only()]).union_agrees(&topo, &[a, b], &[]));
-        assert!(
-            checks(vec![in_both(), in_a_only(), in_neither()]).union_agrees(&topo, &[a, b], &[a])
-        );
+        let everywhere = [in_both(), in_a_only(), in_b_only(), in_neither()];
+        assert!(checks(&everywhere).union_agrees(&topo, &[a, b], &[a, b]));
+        assert!(!checks(&everywhere).union_agrees(&topo, &[a, b], &[a]));
+        assert!(!checks(&[in_b_only()]).union_agrees(&topo, &[a, b], &[a]));
+        assert!(!checks(&[in_a_only()]).union_agrees(&topo, &[a, b], &[]));
+        assert!(checks(&[in_both(), in_a_only(), in_neither()]).union_agrees(&topo, &[a, b], &[a]));
         // A member the probe is undecided in decides nothing, unless another
         // member holds it.
+        let union = Reading::Union(&[a, b]);
         let on_b = probe(4.0, 0.0, 12.0);
-        assert!(checks(vec![on_b]).union_agrees(&topo, &[a, b], &[]));
+        assert!(level_agrees(&topo, &union, &[], &[on_b]));
         let on_b_in_a = probe(4.0, 0.0, 5.0);
-        assert!(!checks(vec![on_b_in_a]).union_agrees(&topo, &[a, b], &[]));
+        assert!(!level_agrees(&topo, &union, &[], &[on_b_in_a]));
     }
 
     #[test]
@@ -630,11 +780,11 @@ mod certified_crossing_tests {
             }
         }
         // With probes and no dropped chain the grid is not consulted: the
-        // blank passes as the cut at a probe outside the tool, although the
+        // blank passes as the cut at points outside the tool, although the
         // grid would find `a ∩ b` (a region 1 wide) at once.
         let crossing = MaterialChecks {
             dropped_chains: false,
-            probes: vec![in_a_only()],
+            crossings: vec![around(in_a_only())],
             unprobed: false,
         };
         assert!(!crossing.is_empty());
@@ -649,13 +799,13 @@ mod certified_crossing_tests {
         ));
         let both = MaterialChecks {
             dropped_chains: true,
-            probes: vec![in_a_only()],
+            crossings: vec![around(in_a_only())],
             unprobed: false,
         };
         assert!(!both.agree(&topo, BooleanOp::Cut, a, b, &[a], tol));
         let at_the_lens = MaterialChecks {
             dropped_chains: false,
-            probes: vec![in_both()],
+            crossings: vec![around(in_both())],
             unprobed: false,
         };
         assert!(!at_the_lens.agree(&topo, BooleanOp::Cut, a, b, &[a], tol));
@@ -666,20 +816,25 @@ mod certified_crossing_tests {
         for op in OPS {
             let (mut topo, a, b) = pair();
             let result = boolean(&mut topo, op, a, b).unwrap();
-            let probes = vec![in_both(), in_a_only(), in_b_only(), in_neither()];
+            let crossings: Vec<CrossingProbes> =
+                [in_both(), in_a_only(), in_b_only(), in_neither()]
+                    .into_iter()
+                    .map(around)
+                    .chain([top_crossing(9.0, 0.5)])
+                    .collect();
             let probed = MaterialChecks {
                 dropped_chains: false,
-                probes: probes.clone(),
+                crossings: crossings.clone(),
                 unprobed: false,
             };
             let tol = Tolerance::default();
             assert!(probed.agree(&topo, op, a, b, &[result], tol));
             // The same right result, with a crossing no point was kept for
-            // (alone, or among probes that all agree): not vouched for.
-            for probes in [probes, Vec::new()] {
+            // (alone, or among crossings that all agree): not vouched for.
+            for crossings in [crossings, Vec::new()] {
                 let unprobed = MaterialChecks {
                     dropped_chains: false,
-                    probes,
+                    crossings,
                     unprobed: true,
                 };
                 assert!(!unprobed.is_empty());
@@ -687,5 +842,236 @@ mod certified_crossing_tests {
                 assert!(!unprobed.union_agrees(&topo, &[a, b], &[a, b]));
             }
         }
+    }
+
+    /// The four points of a crossing's first level, by closed form one in
+    /// each combination of the pair's material, hold each operation's own
+    /// result and refuse each operand handed back as it.
+    #[test]
+    fn a_crossings_first_level_separates_the_operands() {
+        let crossing = top_crossing(9.0, 0.5);
+        for op in OPS {
+            let (mut topo, a, b) = pair();
+            let result = boolean(&mut topo, op, a, b).unwrap();
+            assert!(
+                certified_crossings_agree(&topo, op, a, b, &[result], &[crossing]),
+                "{op:?}"
+            );
+            for other in OPS {
+                if other != op {
+                    assert!(
+                        !certified_crossings_agree(&topo, other, a, b, &[result], &[crossing]),
+                        "the {op:?} result read as {other:?}"
+                    );
+                }
+            }
+        }
+        let (topo, a, b) = pair();
+        // B288: the blank as the cut. Also the blank as the union, and
+        // nothing as the intersection.
+        assert!(!certified_crossings_agree(
+            &topo,
+            BooleanOp::Cut,
+            a,
+            b,
+            &[a],
+            &[crossing]
+        ));
+        assert!(!certified_crossings_agree(
+            &topo,
+            BooleanOp::Fuse,
+            a,
+            b,
+            &[a],
+            &[crossing]
+        ));
+        assert!(!certified_crossings_agree(
+            &topo,
+            BooleanOp::Intersect,
+            a,
+            b,
+            &[],
+            &[crossing]
+        ));
+    }
+
+    /// Review of #2288: the tool raised 9.999, so both cylinders hold only
+    /// `9.999 ≤ z ≤ 10`. The crossing's first steps of 0.005 leave that
+    /// slab: no point of the first level lies in both, and the blank agrees
+    /// with the cut at all four. Down the ladder the step of 0.000625 puts a
+    /// point in both, and the blank is refused. With 1e-5 shared (the strict
+    /// crossing depth) the last levels still reach it.
+    #[test]
+    fn material_thinner_than_the_first_step_is_found_down_the_ladder() {
+        for shared in [1e-3, 1e-4, 1e-5] {
+            let what = format!("{shared:e} of height shared");
+            let (mut topo, a, b) = pair_at(9.98, 10.0 - shared);
+            let crossing = top_crossing(9.98, 0.005);
+            let first = crossing.level(0).unwrap();
+            // The point inside both walls, below `a`'s top: under `b`'s
+            // bottom at the first step.
+            assert!(
+                points_agree(&topo, BooleanOp::Cut, a, b, &[a], &first),
+                "{what}: the first level alone"
+            );
+            assert!(
+                !certified_crossings_agree(&topo, BooleanOp::Cut, a, b, &[a], &[crossing]),
+                "{what}: the blank as the cut"
+            );
+            assert!(
+                !certified_crossings_agree(&topo, BooleanOp::Intersect, a, b, &[], &[crossing]),
+                "{what}: nothing as the intersection"
+            );
+            // Both operands together are the union at every level, and an
+            // operand alone is not.
+            assert!(
+                certified_crossings_agree(&topo, BooleanOp::Fuse, a, b, &[a, b], &[crossing]),
+                "{what}: both as the union"
+            );
+            assert!(
+                !certified_crossings_agree(&topo, BooleanOp::Fuse, a, b, &[a], &[crossing]),
+                "{what}: the blank as the union"
+            );
+            // The intersection the engine builds is held at every level.
+            let common = boolean(&mut topo, BooleanOp::Intersect, a, b).unwrap();
+            assert!(
+                certified_crossings_agree(
+                    &topo,
+                    BooleanOp::Intersect,
+                    a,
+                    b,
+                    &[common],
+                    &[crossing]
+                ),
+                "{what}: the intersection"
+            );
+        }
+    }
+
+    /// A certified crossing does not mean the solids overlap. A tool
+    /// standing on the blank's top, its rim over the cap, shares no material
+    /// with it: no level holds a point in both, the ladder runs out, and the
+    /// blank is the cut, both are the union and nothing is the intersection.
+    /// The same for a tool sunk 3e-6 into the top: under half the strict
+    /// crossing depth, a contact, which no step is short enough to read.
+    #[test]
+    fn a_crossing_whose_points_never_separate_contradicts_nothing() {
+        for sunk in [0.0, 3e-6] {
+            let what = format!("sunk {sunk:e}");
+            let (topo, a, b) = pair_at(9.98, 10.0 - sunk);
+            let crossing = top_crossing(9.98, 0.005);
+            let mut levels = 0;
+            while crossing.level(levels).is_some() {
+                levels += 1;
+            }
+            assert!(levels > 8, "{what}: the ladder has {levels} levels");
+            assert!(
+                certified_crossings_agree(&topo, BooleanOp::Cut, a, b, &[a], &[crossing]),
+                "{what}: the blank as the cut"
+            );
+            assert!(
+                certified_crossings_agree(&topo, BooleanOp::Fuse, a, b, &[a, b], &[crossing]),
+                "{what}: both as the union"
+            );
+            assert!(
+                certified_crossings_agree(&topo, BooleanOp::Intersect, a, b, &[], &[crossing]),
+                "{what}: nothing as the intersection"
+            );
+            // The points still decide what they can: the tool alone is not
+            // the union.
+            assert!(
+                !certified_crossings_agree(&topo, BooleanOp::Fuse, a, b, &[b], &[crossing]),
+                "{what}: the tool as the union"
+            );
+        }
+    }
+
+    /// A crossing is read to the first level whose points separate the
+    /// operands, and no further: a stub that holds only a second-level point
+    /// outside both cylinders passes beside them as the union. With the
+    /// first level short of four combinations (the stub's point taken there
+    /// instead) the same stub is refused.
+    #[test]
+    fn a_crossing_held_at_one_level_is_not_read_further() {
+        let (mut topo, a, b) = pair();
+        let crossing = top_crossing(9.0, 0.5);
+        // The second level's point outside both: 0.25 outside `b`'s wall and
+        // above `a`'s top, at (3.75, 0, 10.25).
+        let stub = make_cylinder(&mut topo, 0.1, 0.2).unwrap();
+        transform_solid(&mut topo, stub, &Mat4::translation(3.75, 0.0, 10.15)).unwrap();
+        let second = crossing.level(1).unwrap();
+        assert!(
+            !points_agree(&topo, BooleanOp::Fuse, a, b, &[a, b, stub], &second),
+            "the stub holds a second-level point"
+        );
+        assert!(certified_crossings_agree(
+            &topo,
+            BooleanOp::Fuse,
+            a,
+            b,
+            &[a, b, stub],
+            &[crossing]
+        ));
+        // Started at that step, the crossing's first level is the one the
+        // stub contradicts.
+        assert!(!certified_crossings_agree(
+            &topo,
+            BooleanOp::Fuse,
+            a,
+            b,
+            &[a, b, stub],
+            &[top_crossing(9.0, 0.25)]
+        ));
+    }
+
+    /// A level holds a crossing only where the result decides its points.
+    /// `a` turned down to radius 4.5 has its wall through (4.5, 0, 9.5), the
+    /// first level's point in both cylinders, and leaves it undecided: three
+    /// combinations are held there, not four, so the crossing is read on.
+    /// The second level's point in both, (4.25, 0, 9.75), lies inside the
+    /// turned cylinder, where a cut holds nothing, and refuses it.
+    #[test]
+    fn a_level_the_result_leaves_undecided_does_not_hold_the_crossing() {
+        let (mut topo, a, b) = pair();
+        let crossing = top_crossing(9.0, 0.5);
+        let turned = make_cylinder(&mut topo, 4.5, 10.0).unwrap();
+        let reading = Reading::Pair {
+            op: BooleanOp::Cut,
+            a,
+            b,
+        };
+        let held = |probes: &[MaterialProbe], results: &[SolidId]| {
+            let mut solids = ProbedSolids {
+                topo: &topo,
+                prepared: Vec::new(),
+            };
+            level_combinations(&mut solids, results, probes, &reading)
+        };
+        let first = crossing.level(0).unwrap();
+        let second = crossing.level(1).unwrap();
+        assert_eq!(held(&first, &[turned]), Some(3), "the first level");
+        assert_eq!(held(&second, &[turned]), None, "the second level");
+        assert!(!certified_crossings_agree(
+            &topo,
+            BooleanOp::Cut,
+            a,
+            b,
+            &[turned],
+            &[crossing]
+        ));
+
+        // The blank decides all four of the first level and is refused
+        // there; the cut itself holds all four.
+        assert_eq!(held(&first, &[a]), None, "the blank");
+        let cut = boolean(&mut topo, BooleanOp::Cut, a, b).unwrap();
+        let mut solids = ProbedSolids {
+            topo: &topo,
+            prepared: Vec::new(),
+        };
+        assert_eq!(
+            level_combinations(&mut solids, &[cut], &first, &reading),
+            Some(4),
+            "the cut"
+        );
     }
 }

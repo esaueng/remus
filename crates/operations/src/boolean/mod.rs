@@ -331,6 +331,22 @@ pub(crate) fn require_exact_boolean_result(
     }
 }
 
+/// Whether `error` is the caller's own limit or cancellation: a stop that no
+/// other computation may answer for.
+const fn stops_the_operation(error: &crate::OperationsError) -> bool {
+    use remus_algo::error::AlgoError;
+    use remus_math::MathError;
+    matches!(
+        error,
+        crate::OperationsError::Algo(
+            AlgoError::ResourceLimitExceeded { .. }
+                | AlgoError::Math(MathError::Cancelled | MathError::ResourceLimitExceeded { .. })
+        ) | crate::OperationsError::Math(
+            MathError::Cancelled | MathError::ResourceLimitExceeded { .. }
+        )
+    )
+}
+
 /// Run the exact-only boolean `attempt`, and once more with phase FF's thin
 /// cap-lens keep held (see [`remus_algo::gfa::ThinCapLensKeep`]) when it
 /// refuses after dropping a closed circle that crosses into a planar face.
@@ -339,8 +355,10 @@ pub(crate) fn require_exact_boolean_result(
 /// construction history and so cannot go through it. `attempt` must leave
 /// the topology as it found it when it fails (each caller runs it in a
 /// transaction). The second run's result is held to the same gate; when it
-/// fails too, the first run's error is returned, so a refusal reads as it
-/// did before the retry. Cancellation and resource limits are never retried.
+/// refuses too, the first run's error is returned, so a refusal reads as it
+/// did before the retry. Cancellation and resource limits are never retried,
+/// and one the second run meets is returned as it is: the caller stopped the
+/// operation, which the first run's geometry refusal would not say.
 pub(crate) fn with_thin_cap_lens_retry<T>(
     topo: &mut Topology,
     mut attempt: impl FnMut(&mut Topology) -> Result<T, crate::OperationsError>,
@@ -352,11 +370,7 @@ pub(crate) fn with_thin_cap_lens_retry<T>(
     };
     let retryable = match &error {
         crate::OperationsError::ExactOnlyUnattainable => true,
-        crate::OperationsError::Algo(algo) => !matches!(
-            algo,
-            remus_algo::error::AlgoError::ResourceLimitExceeded { .. }
-                | remus_algo::error::AlgoError::Math(remus_math::MathError::Cancelled)
-        ),
+        crate::OperationsError::Algo(_) => !stops_the_operation(&error),
         _ => false,
     };
     if !retryable || lenses.thin_cap_lenses() == 0 || remus_algo::gfa::ThinCapLensKeep::active() {
@@ -368,6 +382,7 @@ pub(crate) fn with_thin_cap_lens_retry<T>(
             log::info!("exact boolean: built after keeping thin cap-lens sections");
             Ok(result)
         }
+        Err(retry) if stops_the_operation(&retry) => Err(retry),
         Err(retry) => {
             log::debug!("exact boolean: thin cap-lens retry refused too: {retry}");
             Err(error)

@@ -11949,3 +11949,160 @@ fn sphere_box_exterior_corner_is_excluded() {
         PointClassification::Inside
     );
 }
+
+/// [`with_thin_cap_lens_retry`], the history-returning entry points' retry
+/// (review of #2288).
+mod thin_cap_lens_retry {
+    use remus_algo::error::AlgoError;
+    use remus_math::MathError;
+    use remus_math::mat::Mat4;
+
+    use super::*;
+    use crate::OperationsError;
+    use crate::primitives::make_cylinder;
+    use crate::transform::transform_solid;
+
+    /// Runs the retry over an attempt that fails with `errors(call)`. With
+    /// `drop_a_lens` the attempt first runs the engine on two parallel r5
+    /// cylinders whose walls overlap by 0.02, the second raised 3 (phase FF
+    /// drops a thin cap lens there), and rolls it back. Returns the retry's
+    /// error and how many times the attempt ran; the topology must be as it
+    /// was.
+    fn run(
+        drop_a_lens: bool,
+        errors: impl Fn(usize) -> OperationsError,
+    ) -> (OperationsError, usize) {
+        let mut topo = Topology::new();
+        let a = make_cylinder(&mut topo, 5.0, 10.0).unwrap();
+        let b = make_cylinder(&mut topo, 5.0, 10.0).unwrap();
+        transform_solid(&mut topo, b, &Mat4::translation(9.98, 0.0, 3.0)).unwrap();
+        let before = (topo.num_solids(), topo.num_faces(), topo.num_vertices());
+        let mut calls = 0;
+        let error = with_thin_cap_lens_retry(&mut topo, |topo| {
+            let error = errors(calls);
+            calls += 1;
+            remus_topology::transaction::run_transacted(topo, |topo| {
+                if drop_a_lens {
+                    remus_algo::gfa::boolean(topo, remus_algo::bop::BooleanOp::Cut, a, b)?;
+                }
+                Err::<(), OperationsError>(error)
+            })
+        })
+        .unwrap_err();
+        assert_eq!(
+            (topo.num_solids(), topo.num_faces(), topo.num_vertices()),
+            before,
+            "the topology changed"
+        );
+        (error, calls)
+    }
+
+    fn limit() -> OperationsError {
+        OperationsError::Algo(AlgoError::ResourceLimitExceeded {
+            resource: "GFA vertex pairs",
+            limit: 1,
+            actual: 2,
+        })
+    }
+
+    /// A refusal after a dropped lens is retried once. A refusal of the
+    /// second run reads as the first run's, as before the retry.
+    #[test]
+    fn a_refused_retry_returns_the_first_runs_refusal() {
+        let (error, calls) = run(true, |call| match call {
+            0 => OperationsError::ExactOnlyUnattainable,
+            _ => OperationsError::Algo(AlgoError::IntersectionFailed("retry".into())),
+        });
+        assert_eq!(calls, 2);
+        assert!(
+            matches!(error, OperationsError::ExactOnlyUnattainable),
+            "{error}"
+        );
+        let (error, calls) = run(true, |call| match call {
+            0 => OperationsError::Algo(AlgoError::IntersectionFailed("first".into())),
+            _ => OperationsError::ExactOnlyUnattainable,
+        });
+        assert_eq!(calls, 2);
+        assert!(
+            matches!(
+                &error,
+                OperationsError::Algo(AlgoError::IntersectionFailed(which)) if which == "first"
+            ),
+            "{error}"
+        );
+    }
+
+    /// A resource limit or a cancellation the second run meets is the
+    /// caller's answer, not the first run's geometry refusal.
+    #[test]
+    fn a_limit_or_cancellation_met_by_the_retry_is_returned() {
+        let (error, calls) = run(true, |call| match call {
+            0 => OperationsError::ExactOnlyUnattainable,
+            _ => limit(),
+        });
+        assert_eq!(calls, 2);
+        assert!(
+            matches!(
+                error,
+                OperationsError::Algo(AlgoError::ResourceLimitExceeded {
+                    resource: "GFA vertex pairs",
+                    limit: 1,
+                    actual: 2,
+                })
+            ),
+            "{error}"
+        );
+        for cancelled in [
+            || OperationsError::Algo(AlgoError::Math(MathError::Cancelled)),
+            || OperationsError::Math(MathError::Cancelled),
+        ] {
+            let (error, calls) = run(true, |call| match call {
+                0 => OperationsError::ExactOnlyUnattainable,
+                _ => cancelled(),
+            });
+            assert_eq!(calls, 2);
+            assert!(
+                matches!(
+                    error,
+                    OperationsError::Algo(AlgoError::Math(MathError::Cancelled))
+                        | OperationsError::Math(MathError::Cancelled)
+                ),
+                "{error}"
+            );
+        }
+    }
+
+    /// A limit or a cancellation on the first run, an error of another
+    /// kind, and a refusal with no lens dropped are returned without a
+    /// second run.
+    #[test]
+    fn only_a_refusal_after_a_dropped_lens_is_retried() {
+        let (error, calls) = run(true, |_| limit());
+        assert_eq!(calls, 1);
+        assert!(
+            matches!(
+                error,
+                OperationsError::Algo(AlgoError::ResourceLimitExceeded { .. })
+            ),
+            "{error}"
+        );
+        let (error, calls) = run(true, |_| OperationsError::Math(MathError::Cancelled));
+        assert_eq!(calls, 1);
+        assert!(
+            matches!(error, OperationsError::Math(MathError::Cancelled)),
+            "{error}"
+        );
+        let (error, calls) = run(true, |_| OperationsError::NonManifoldResult);
+        assert_eq!(calls, 1);
+        assert!(
+            matches!(error, OperationsError::NonManifoldResult),
+            "{error}"
+        );
+        let (error, calls) = run(false, |_| OperationsError::ExactOnlyUnattainable);
+        assert_eq!(calls, 1);
+        assert!(
+            matches!(error, OperationsError::ExactOnlyUnattainable),
+            "{error}"
+        );
+    }
+}
