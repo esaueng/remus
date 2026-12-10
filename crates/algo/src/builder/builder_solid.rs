@@ -2515,7 +2515,8 @@ fn planar_face_flux(topo: &Topology, fid: FaceId, face: &Face, reference: Point3
 /// nappe, and for a face of no area. A lobe that bounds nothing (a spur out
 /// along a ruling and back) adds nothing: summed in floating point its area
 /// is nothing or rounding of either sign, so the wire is read as if the spur
-/// were not there, or not read.
+/// were not there, to the rounding of a wire that reaches as far as the
+/// spur does, or not read.
 fn revolved_face_flux(topo: &Topology, face: &Face, reference: Point3) -> Option<f64> {
     let surface = face.surface();
     let (x_axis, y_axis, axis, offset, radius, slope) = match surface {
@@ -2618,9 +2619,10 @@ fn revolved_face_flux(topo: &Topology, face: &Face, reference: Point3) -> Option
 ///
 /// The apex is the ball of the vertex tolerance about the apex point, the
 /// distance within which two points are one vertex, whatever the size of the
-/// wire: a lobe is never too small beside another to be walked. A parallel
-/// with any sample in that ball is an edge the apex would swallow part of,
-/// and its wire is `None`.
+/// wire: a lobe is never too small beside another to be walked. The apex
+/// swallows nothing longer than that tolerance: a parallel with any sample
+/// in the ball, a line edge with both ends in it that is longer than the
+/// tolerance, and a wire wholly inside it are each `None`.
 ///
 /// Only rulings and parallels are walked: a line edge by its two ends, which
 /// must share an angle (unless one is the apex), and a circle edge in
@@ -2658,6 +2660,11 @@ fn revolved_wire_path(
                 let (from, to) = (at(0.0)?, at(1.0)?);
                 let turn = to.0.0 - from.0.0;
                 if !from.1 && !to.1 && TAU.mul_add(-(turn / TAU).round(), turn).abs() > 1e-9 {
+                    return None;
+                }
+                // Two points in the apex's ball can be further apart than
+                // one vertex is wide: a chord, which is not the apex.
+                if from.1 && to.1 && (ep - sp).length() > MERGE_TOL {
                     return None;
                 }
                 path.extend([from, to]);
@@ -2726,7 +2733,8 @@ fn revolved_wire_path(
             (false, Some((previous, _))) => lobe.push((unwrap(previous, u), v)),
         }
     }
-    Some(lobes)
+    // A wire wholly at the apex is not read as no wire at all.
+    (!lobes.is_empty()).then_some(lobes)
 }
 
 /// Whether a shell is closed: every quantized boundary edge is shared by an
@@ -8747,6 +8755,45 @@ mod tests {
         assert!(
             whole > 0 && declined > 0,
             "{whole} whole, {declined} declined"
+        );
+    }
+
+    /// Review of #2287: the apex swallows what is no longer than the vertex
+    /// tolerance and nothing else. A line edge with both ends in the apex's
+    /// ball but longer than the tolerance is a chord, not the apex, and a
+    /// wire wholly inside the ball is a wire, not nothing: neither is read.
+    #[test]
+    fn the_cone_apex_swallows_nothing_longer_than_the_vertex_tolerance() {
+        let apex = Point3::new(3.0, -2.0, 0.5);
+        let reference = apex + Vec3::new(0.0, 0.0, 3e-7);
+        // Both ends of the lower trim are 0.99e-7 from the apex, 1.3e-7 apart.
+        let chord = [(0.0, 7e-8), (0.0, 3e-7), (2.4, 3e-7), (2.4, 7.000_001e-8)];
+        // The same trim 0.2e-7 long is one vertex, the apex.
+        let point = [(0.0, 7e-8), (0.0, 3e-7), (0.1, 3e-7), (0.1, 7.000_001e-8)];
+        for inward in [false, true] {
+            for turn in 0..4 {
+                let mut topo = Topology::new();
+                let mut corners = chord;
+                corners.rotate_left(turn);
+                let face = cone_fan_face(&mut topo, apex, &corners, true, inward);
+                let flux = revolved_face_flux(&topo, topo.face(face).unwrap(), reference);
+                assert_eq!(flux, None, "chord, turn {turn}, inward {inward}");
+
+                let mut corners = point;
+                corners.rotate_left(turn);
+                let face = cone_fan_face(&mut topo, apex, &corners, true, inward);
+                let flux = revolved_face_flux(&topo, topo.face(face).unwrap(), reference);
+                assert!(flux.is_some(), "point, turn {turn}, inward {inward}");
+            }
+        }
+
+        let mut topo = Topology::new();
+        let inside = [(0.0, 3e-8), (1.0, 3.000_001e-8), (2.0, 3.000_002e-8)];
+        let face = cone_fan_face(&mut topo, apex, &inside, true, false);
+        let face = topo.face(face).unwrap();
+        assert_eq!(
+            revolved_wire_path(&topo, face.surface(), face.outer_wire()),
+            None
         );
     }
 
