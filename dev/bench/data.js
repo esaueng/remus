@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796852538714,
+  "lastUpdate": 1796945313577,
   "repoUrl": "https://github.com/esaueng/remus",
   "entries": {
     "Boolean perf": [
@@ -151857,6 +151857,304 @@ window.BENCHMARK_DATA = {
             "name": "blend_walker/plane_pair_steps",
             "value": 75197,
             "range": "± 311",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Peter",
+            "username": "petertoday",
+            "email": "171875562+petertoday@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "8edc9cd58e21d43f58c16432492680a2612f1250",
+          "message": "fix(offset): measure fold area on traced face boundaries so closed cylinders shell (#2291)\n\nCloses #2280\n\n## Root cause\n\nA closed hollow of a hole-free lump sends its planar faces to\n`remus_offset::remove_folded_uniform_l_prism_region`. The remover calls\na planar face folded when its boundary encloses no area along its\nnormal, but it measured that area on **one vertex per edge**. A cylinder\ncap is bounded by one closed circle edge, so its \"polygon\" was a single\npoint with zero area. Both lumps of the hollow (outer and cavity)\ntherefore read as folded, and the remover refused the layout as outside\nits cell before the closing gate ran. Nothing had folded.\n\nA second false fold sat in the same threshold. `area_tolerance` used a\nscale floored at 1.0, so below one unit it became an absolute 1e-7. A\nsound 1e-4 cavity face of a 1e-3 body read as folded: a 1e-3 cube\nshelled at 0.45e-3 refused on `main`, while the same cube at scale 1\nbuilds.\n\n## Fix (`crates/offset/src/self_int.rs`)\n\n- The face area and the component bounds are measured on the **traced**\nouter wire: curved edges are sampled (32 per edge) over their own\ndomain, and a closed edge is traced from its parameter origin. The\none-vertex-per-edge `points`, which the L-prism topology checks read,\nare unchanged. A straight-edged face traces exactly its vertices, so the\nqualified uniform-L cell behaves exactly as before.\n- The fold threshold is now one tolerance wide along the component's own\n(unfloored) extent. Bodies of a unit or larger see no change.\n\n## Verification\n\nVolumes: `solid_volume` vs closed form, relative tolerance 1e-9.\n\n| Body | `main` | this PR |\n|---|---|---|\n| r5 h10, t=1 (the issue) | refused | 383.27430373795 = π·122 |\n| r5 h10, t=0.5 / 4 / 4.9 | refused | 212.8429 / 779.1150 / 785.3919\n(closed form) |\n| r5 h4 t=1.9, r2 h10 t=1.9 | refused | exact |\n| cube 1e-3, t=0.45e-3 | refused | (1 − 0.001)·1e-9 |\n| r5 h4 t ≥ 2 (2t ≥ h) | refused | refused (`Unsupported`), source\nunchanged |\n| r2 h10 t ≥ 2, r5 h10 t ≥ 5 (t ≥ r) | refused | refused, source\nunchanged |\n\nNew tests:\n- `crates/operations/tests/regress_shell_closed_cylinder.rs`: the\nreported body with ray-cast probes; 5 bodies × scales 1e-3/1/1e3 ×\norigin/moved far/turned off-axis, each with exact volume, census (2\ncylinders + 4 planes, no NURBS), strict validity beyond B368, and a\nclosed mesh at three deflections. Also checks that the cavity wall is\nthe coaxial r−t cylinder; that the folding cylinders (8 thickness cases\n× scales × placements) refuse with the arena bytes unchanged; the\nsmall-cube case; and that the open cup is unchanged.\n- `crates/offset/tests/regress_fold_detector_curved_caps.rs`: the\nremover returns a cylinder (at 1e-3/1/1e3) and a cube (at 1e-4/1e-3/1)\nunchanged.\n- Against `main`'s `self_int.rs`, 6 of the 8 new tests fail. The\nopen-cup and refusal guards pass on both, as intended.\n\nExisting suites pass locally (`--profile ci-test`): all of\n`remus-offset` (lib + 7 test files), `remus-operations --lib shell_op`\n(23), and 34 `remus-operations` targets that call shell or offset. Those\ninclude `regress_b365*`, `regress_b367*`, `regress_b369*`,\n`regress_shell_*`, `qualify_offset_*`, `regress_opseq_offset_*`,\n`regress_offset_*`, `shell_rim_determinism`, `op_seq_81` and\n`prop_boolean_invariants`. 0 failures.\n\nThe WASM `shell` bindings call the same `shell_op::shell`, so they get\nno separate test.\n\n## Sibling closed bodies (one lump, planar faces)\n\n- **Now hollow:** right cylinder (any placement), small cubes.\n- **Already hollowed:** box, sphere.\n- **Still refused (typed, correct, a different cause):** closed cone,\nfrustum, half-cylinder and D-flat cylinder. Each stops at the\noff-carrier gate, because linear miters miss an oblique plane–cone or\nplane–cylinder-along-a-line joint. Filed as #2290.\n- **Pre-existing, unchanged:** at scale 1e3 after a turn, a cylinder\nshelled at t ≥ r refuses with an untyped `Topology` (\"empty wire\") error\ninstead of `Unsupported`. `main` does the same. The refusal test admits\nthat one error kind for t ≥ r only. Filed as #2289.\n\nRoadmap evidence:\n`docs/kernel-maturity/roadmap-evidence/5.7--curved-cap-fold-area.md`.\n\nWASM size: small change, no new dependencies; see the CI size comment.\n\n## Review round (second commit)\n\nFindings from the independent review, each reproduced with a failing\ntest before the fix:\n\n1. **Blocking: wrong success with detection on.**\n`offset_solid(make_cylinder(10, 10), d, { remove_self_intersections:\ntrue })` returned the swapped caps as a closed, valid solid at d = -5.5\n/ -6 / -9 (63.617 / 100.531 / 25.133). `main` refused these, but only\nbecause its caps measured zero area. Cause: the offset loop builder\nwinds every rebuilt wire to its face's own normal, so no face's\norientation inverts, and the planar detector can't see a fold that swaps\nthe caps across the curved wall. I tried judging the wall in its own (u,\nv) parameters; it does not work, because the folded wall also measures\npositive. **Fix (as revised in the third commit):** see the re-check\nround below. The mixed planar/curved guard this commit added was\nreplaced.\n2. **Area cancellation far from the origin.** An r5 h10 cylinder at\n(1e9, -1e9, 5e8) refused because its cap area was summed about the world\norigin. **Fix:** it is now summed about the face's first point. The\nhollow builds exactly; measured after translating it back it is within\n1e-7, the most the 1.2e-7 coordinate ulp honestly allows, and actually\n9e-10. Measured in place, `solid_volume` of a hollow drifts with\nplacement on its own (516.46 at 1e9): #2295. Turned as well as moved to\n1e9, the cylinder still refuses earlier at the off-carrier gate (miss\n3.2e-7 against a 1e-7 bound), as on `main`.\n3. **Threshold along the component's longest side.** A per-face\nthreshold was tried and **not kept**. It builds the r0.005 h1000\ncylinder and the 10:1 box at 1e-3 exactly, but at scale 1e-3 the\nL-bracket at t = 0.4999 then builds 13.999533 s³ where scales 1 and 1e3\ngive 13.998800 s³, which fails the \"no worse below scale 1\" condition. I\nkept the component threshold, narrowed the wording to compact cavities,\nand filed #2294.\n\n| Case | `main` | first commit | this head |\n|---|---|---|---|\n| `offset_solid` r10 h10, detection on, d = -5.5 / -6 / -9 | refused |\n**Ok (wrong)** | refused, `SelfIntersection`, arena unchanged\n(1e-3/1/1e3, moved and turned) |\n| same, d = -1 / -4 (legal) | refused | Ok | refused (unjudged), as on\n`main` |\n| same, detection off, d = -6 | Ok 100.531 (wrong) | same | same,\npre-existing: #2292 (`offset_v2` refuses it) |\n| radial r2 h20, d = -2.5 / -3 | `InvalidInput` (radius guard) | same |\nsame |\n| sphere r5 d=-2 / box 10 d=-1, detection on | Ok 113.097 / 512 | same |\nsame |\n| `shell` r5 h10 t=1 at 1e9 | refused | refused | builds 383.274304\n(moved home) |\n| `shell` r5 h10 at 1e9, t=5 or r5 h4 t=2.5 | refused | refused |\nrefused |\n| `shell` r0.005 h1000 t=0.001; 10:1 box at 1e-3 | refused | refused |\nrefused (#2294) |\n| L-bracket at 1e-3, t = 0.499 | **14 (cavity wrongly excised)** |\n13.987972, 16 faces | 13.987972, 16 faces |\n| L-bracket at 1e-3, t = 0.4999 | 14 (excised) | refused | refused |\n| L-bracket at 1 and 1e3, t = 0.4 … 0.6 | baseline | identical |\nidentical |\n\nNew tests: `l_bracket_fold_boundary_holds_close_to_the_collapse`\n(shell_op unit, closed-form cavity volume);\n`a_cylinder_offset_past_half_its_height_refuses_with_detection_on`,\n`detection_on_refuses_unjudged_mixed_bodies_and_keeps_the_rest` and\n`a_cylinder_far_from_the_origin_is_not_folded` (remus-offset);\n`a_cylinder_far_from_the_origin_hollows_and_still_refuses_its_folds`\n(remus-operations). I renamed `a_small_cube_hollows_like_a_large_one` to\n`a_small_compact_cavity_hollows_like_a_large_one`.\n\nSuites, rerun after the fixes (`--profile ci-test`): all of\n`remus-offset`, `remus-operations --lib shell_op`, and the same 34 shell\nand offset targets. Totals: 44 targets, 499 passed, 0 failed, 13\nignored.\n\nIssues filed: #2289, #2290, #2292, #2294, #2295.\n\n## Re-check round (third commit)\n\n**Blocking: all-planar collapses passed the general entry.** With\ndetection on, `offset_solid(make_box(0.01, 0.01, 0.03), -0.0051)`\nreturned a strictly valid 7.92e-10, and the 0.01 cube an inside-out\nshell. Measured first: `main` refused these only through its absolute\n1e-7 area floor. At scales 1 and 1e3 it returns the same wrong solids,\nand the one-axis collapse at every scale. The offset winds every rebuilt\nface to its own normal, so a collapse shows no folded face at any scale.\n\n**Fix:**\n- `thick_solid` with detection on (inward offset, no excluded faces)\nrefuses before construction when the certified slab width\n(`shell_slab_thickness`, the same certificate `offset_v2` uses) is at\nmost 2|d|. This check is scale-free and placement-free.\n- The general `remove_self_intersections` entry goes back to exactly\n`main`'s measure (vertex polygon, about the origin, unit-floored), so it\nrefuses everything `main` refused.\n- The traced, floor-free measure stays on the shell path\n(`remove_folded_uniform_l_prism_region`). The mixed planar/curved guard\nis removed: the cylinder that swaps its caps now refuses through the\ncertificate, and legal cylinder offsets refuse through `main`'s\nzero-area caps, as before.\n\n| `offset_solid`, detection on | `main` | first commit | second commit |\nthis head |\n|---|---|---|---|---|\n| 1×1×3 at -0.51 s (two-axis), s = 1e-2 | refused (floor) | Ok 7.92e-10,\nwrong | Ok, wrong | **refused** (slab) |\n| same, s = 1 / 1e3 | Ok 7.92e-4 s³, wrong | same | same | **refused** |\n| cube at -0.51 s (three-axis), s = 1e-2 | refused (floor) | Ok, inside\nout | Ok, inside out | **refused** |\n| same, s = 1 / 1e3 | Ok, inside out | same | same | **refused** |\n| 1×3×3 at -0.51 s (one-axis), every s | Ok 7.84e-2 s³, wrong | same |\nsame | **refused** |\n| 1×1×3 at -0.499 s (near miss), s = 1 / 1e3 | Ok 8.008e-6 s³ | same |\nsame | same, exact to 1e-9 |\n| 1×1×3 at -0.499 s, s = 1e-2 | refused (floor) | refused | refused |\nrefused (`main`'s floor kept) |\n| r10 h10 cylinder at -5.5 / -6 / -9 | refused (zero-area caps) | Ok,\nwrong | refused (guard) | refused (slab) |\n| r10 h10 cylinder at -1 / -4 | refused (caps) | Ok | refused (guard) |\nrefused (caps, as `main`) |\n| box 10³ at -1; sphere r5 at -2 | 512; 113.097 | same | same | same |\n\nAll the above hold in place and turned. The shell path (#2280 cylinder,\nthe far placement, the L-bracket table at 1e-3/1/1e3) is unchanged from\nthe second commit.\n\nNew tests:\n- `a_box_that_collapses_refuses_with_detection_on_at_every_scale`: one-,\ntwo- and three-axis collapse at d = -0.5 / -0.51 / -0.9 s, scales\n1e-2/1/1e3, in place and turned, with the arena unchanged. It fails on\nthe second commit.\n- `a_box_just_short_of_collapse_still_builds_with_detection_on`: exact\nvolume.\n- `detection_on_keeps_mains_verdicts_short_of_a_collapse`: replaces the\nguard test.\n\nSuites rerun (`--profile ci-test`, the same 44 targets): 501 passed, 0\nfailed, 13 ignored.\n\n**Not covered, disclosed on #2292:** the certificate proves collapse\nalong a planar normal only. A convex body can empty earlier: a\ntriangular prism between its inradius (0.289 a) and half its altitude\n(0.433 a). A face can also vanish partway, like a chamfer. On those, the\ngeneral entry behaves exactly as `main`. #2292 also tracks the same\nwrong solids with detection off.\n\n## Second re-check (fourth commit)\n\n**Blocking: the collapse check refused a legal thin slab.** A 2^26 x\n(2^26 + 1) x (2^26 + 1) box centred at the origin, offset by -(2^25 -\n2^-16) with detection on, keeps a 3.05e-5 wall. `main` builds it valid,\n2^-15 x (1 + 2^-15)². The third commit refused it because it subtracted\na slab-scaled margin (6.71e-5) before comparing.\n\n**Fix:** the check now refuses only when the slab left (`thickness -\n2|d|`) is at most the linear tolerance. The band above that stays with\nthe detector, which behaves exactly as on `main`.\n\n| `offset_solid`, detection on | slab left | `main` | third commit |\nthis head |\n|---|---|---|---|---|\n| 2^26 box at -(2^25 - 2^-16) | 3.05e-5 | Ok, valid | **refused, wrong**\n| Ok, valid, same extents |\n| exact collapse -0.5 s, 1×3×3 / 1×1×3 / cube, s = 1e-2 / 1 / 1e3, in\nplace and turned | -2.9e-11 to 6.7e-16 | refused (`SelfIntersection` /\n`AssemblyFailed`) | refused | refused (`SelfIntersection`) |\n| 1e6 box, wall 5e-7 / 2e-7, in place and turned | 2e-7 to 5e-7 |\nrefused (detector) | refused (check) | refused (detector) |\n| 1e5, 1e3 and 1 box, wall 5e-8 | 5e-8 | refused | refused | refused |\n| unit box, wall 2e-7, in place and turned | 2e-7 | Ok, valid | Ok | Ok,\nvalid |\n\nThe old margin is larger than the linear tolerance only for slabs over\n1e5. There is no near miss at ordinary scale inside the old band, so the\nnew regression is the reviewer's box.\n\nNew test:\n`a_huge_box_offset_to_a_thin_but_legal_slab_still_builds_with_detection_on`\nchecks validity and extents to 1e-9. It fails on the third commit and\npasses now. `remus-offset` (9 targets): 141 passed, 0 failed.\n`regress_shell_closed_cylinder`: 7 passed.\n\n## Repository policy (fifth commit)\n\nThe edge-domain authority ratchet forbade the new\n`domain_with_endpoints` reader in `trace_edge`. It now reads\n`Edge::strict_domain()`, the stored trim (RFC 0002), and refuses a\ncurved edge without valid authority (`AssemblyFailed`) instead of\nreconstructing its span. The policy is not loosened:\n`check-edge-domain-authority.py` passes with `unknown=0`.\n\nA temporary probe checked that the stored domain equals the old reader's\nresult bit for bit on every edge the suites trace: 6846 curved edges,\n223 of them closed circles. It never fired. The two readers differ only\nfor a curved edge with no trim, or an invalid one: the old reader\nreconstructed or accepted it, the new one refuses. No traced edge hits\nthat. The 44 targets: 502 passed, 0 failed, 13 ignored.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-10T09:14:05Z",
+          "url": "https://github.com/esaueng/remus/commit/8edc9cd58e21d43f58c16432492680a2612f1250"
+        },
+        "date": 1796945309298,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "boolean/cut_box_box",
+            "value": 970492,
+            "range": "± 18825",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/fuse_box_box",
+            "value": 1043262,
+            "range": "± 1747",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/intersect_box_box",
+            "value": 22709,
+            "range": "± 54",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/torus_notch_cut",
+            "value": 7610385,
+            "range": "± 42316",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/torus_notch_fuse",
+            "value": 7597377,
+            "range": "± 18677",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/torus_notch_intersect",
+            "value": 7657120,
+            "range": "± 121909",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/cut_cylinder_through_box",
+            "value": 22682,
+            "range": "± 199",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/cross_drilled_cylinder",
+            "value": 6971531,
+            "range": "± 94126",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "boolean/perforated_cut_36",
+            "value": 39910088,
+            "range": "± 643884",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis/degree3",
+            "value": 30,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis_derivatives/degree3",
+            "value": 89,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_evaluate/degree3",
+            "value": 66,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_derivatives/degree3",
+            "value": 153,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_evaluate/degree3",
+            "value": 168,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_derivatives/degree3",
+            "value": 679,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis/degree9",
+            "value": 124,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/basis_derivatives/degree9",
+            "value": 297,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_evaluate/degree9",
+            "value": 181,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/curve_derivatives/degree9",
+            "value": 389,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_evaluate/degree9",
+            "value": 816,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs/surface_derivatives/degree9",
+            "value": 2748,
+            "range": "± 8",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/analytic_cylinder_evaluate",
+            "value": 15,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/analytic_cylinder_project_point",
+            "value": 26,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/winding_number_64",
+            "value": 79,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "flamegraph_hot/point_in_polygon_64",
+            "value": 82,
+            "range": "± 3",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "surface_projection/cached_grid/3",
+            "value": 18498,
+            "range": "± 57",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "surface_projection/cached_grid/9",
+            "value": 116181,
+            "range": "± 472",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/bilinear_hit",
+            "value": 3680,
+            "range": "± 24",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/rational_cylinder_secant",
+            "value": 12214,
+            "range": "± 157",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/rational_cylinder_miss",
+            "value": 106,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_cached/quadratic_hit",
+            "value": 4767,
+            "range": "± 26",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/quadric_seed",
+            "value": 392115,
+            "range": "± 1489",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/quadric_march",
+            "value": 2047644,
+            "range": "± 3215",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/nurbs_seed",
+            "value": 113007,
+            "range": "± 359",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/nurbs_march",
+            "value": 218763,
+            "range": "± 236",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "ssi/plane_torus_grid",
+            "value": 292640,
+            "range": "± 320",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "bezier_clip/cubic_pair",
+            "value": 47109,
+            "range": "± 125",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/narrow_bump_flank",
+            "value": 28094,
+            "range": "± 116",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/large_bicubic_hit",
+            "value": 19311,
+            "range": "± 43",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/large_bicubic_miss",
+            "value": 109,
+            "range": "± 0",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "nurbs_ray_completion/large_bicubic_grid_build",
+            "value": 152389,
+            "range": "± 507",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cdt_insertion/1000",
+            "value": 515500,
+            "range": "± 42767",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "cdt_insertion/10000",
+            "value": 6715817,
+            "range": "± 113328",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "gfa_phases/box_cylinder_cut",
+            "value": 838011,
+            "range": "± 2741",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "gfa_phases/overlapping_boxes_fuse",
+            "value": 973617,
+            "range": "± 3773",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "blend_walker/plane_pair_steps",
+            "value": 83078,
+            "range": "± 707",
             "unit": "ns/iter"
           }
         ]
