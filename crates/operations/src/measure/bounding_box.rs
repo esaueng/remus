@@ -1075,64 +1075,296 @@ fn expand_cone_patch(
 }
 
 /// The range of signed distances `normal · p − d` that a cavity shell is
-/// proven to lie within.
+/// proven to lie within, or the whole line where nothing is proven.
 ///
-/// A shell of planar faces with straight edges is the hull of its vertices,
-/// so the range over them is exact. Any other shell is read from the
-/// conservative box of its faces (whole carriers and authoritative boundary
-/// spans, see [`conservative_face_set_bounding_box`]), which is
-/// wider than the shell wherever the box's axes are not the plane's. Where
-/// that box is unbounded the range is not a number, and no comparison against
-/// it proves anything.
+/// Each face is bounded by what cannot be wrong about it, never by a trim
+/// domain recovered from samples (a sphere face bounded by one small circle
+/// may be the cap or everything but the cap, and its recovered parameter box
+/// reads the same either way):
+///
+/// * a planar face reaches no further than its boundary;
+/// * a sphere or torus face lies on its whole carrier;
+/// * a cylinder or cone face lies on its carrier between the axial extremes
+///   of its boundary, the axial coordinate having no other extreme on the
+///   surface. A cone's apex is always counted, since a face can close over
+///   it with no edge there;
+/// * a NURBS face lies in its control hull.
+///
+/// A boundary is read from line edges' endpoints, circles' whole carriers
+/// and every other edge's certified span box. An edge without a certified
+/// box, or a range that is not finite, proves nothing.
 pub fn cavity_plane_range(
     topo: &Topology,
     cavity: ShellId,
     normal: Vec3,
     d: f64,
 ) -> Result<(f64, f64), crate::OperationsError> {
+    const UNPROVEN: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
+
+    let mut range = (f64::INFINITY, f64::NEG_INFINITY);
+    for &face_id in topo.shell(cavity)?.faces() {
+        let face = topo.face(face_id)?;
+        let Some(boundary) = face_boundary_reach(topo, face)? else {
+            return Ok(UNPROVEN);
+        };
+        let at = |p: Point3| crate::dot_normal_point(normal, p) - d;
+        let (lo, hi) = match face.surface() {
+            FaceSurface::Plane { .. } => {
+                let Some((lo, hi)) = reach_along(&boundary, normal) else {
+                    return Ok(UNPROVEN);
+                };
+                (lo - d, hi - d)
+            }
+            FaceSurface::Sphere(sphere) => {
+                let reach = sphere.radius() * normal.length();
+                (at(sphere.center()) - reach, at(sphere.center()) + reach)
+            }
+            FaceSurface::Torus(torus) => {
+                let reach = torus.major_radius() * normal.cross(torus.z_axis()).length()
+                    + torus.minor_radius() * normal.length();
+                (at(torus.center()) - reach, at(torus.center()) + reach)
+            }
+            FaceSurface::Cylinder(cylinder) => {
+                let axis = cylinder.axis();
+                let Some((t_lo, t_hi)) = reach_along(&boundary, axis) else {
+                    return Ok(UNPROVEN);
+                };
+                let base = crate::dot_normal_point(axis, cylinder.origin());
+                let axial = normal.dot(axis);
+                let (a, b) = ((t_lo - base) * axial, (t_hi - base) * axial);
+                let radial = cylinder.radius() * normal.cross(axis).length();
+                (
+                    at(cylinder.origin()) + a.min(b) - radial,
+                    at(cylinder.origin()) + a.max(b) + radial,
+                )
+            }
+            FaceSurface::Cone(cone) => {
+                let axis = cone.axis();
+                let Some((t_lo, t_hi)) = reach_along(&boundary, axis) else {
+                    return Ok(UNPROVEN);
+                };
+                let base = crate::dot_normal_point(axis, cone.apex());
+                // Axial offsets from the apex, the apex included; the
+                // radius at offset `t` is `|t| / tan(half_angle)`.
+                let (t_lo, t_hi) = ((t_lo - base).min(0.0), (t_hi - base).max(0.0));
+                let axial = normal.dot(axis);
+                let spread = normal.cross(axis).length() / cone.half_angle().tan();
+                // Both bounds are piecewise linear in `t` and bend the right
+                // way at the apex, so they peak at the ends.
+                let hi = (t_lo * axial + t_lo.abs() * spread).max(t_hi * axial + t_hi * spread);
+                let lo = (t_lo * axial - t_lo.abs() * spread).min(t_hi * axial - t_hi * spread);
+                (at(cone.apex()) + lo, at(cone.apex()) + hi)
+            }
+            FaceSurface::Nurbs(surface) => {
+                let hull =
+                    remus_geometry::bounds::surface::nurbs_surface_bounds(surface, None, None);
+                if !hull.is_prunable() {
+                    return Ok(UNPROVEN);
+                }
+                let (lo, hi) = box_reach(hull.aabb(), normal);
+                (lo - d, hi - d)
+            }
+        };
+        range = (range.0.min(lo), range.1.max(hi));
+    }
+    if range.0.is_finite() && range.1.is_finite() && range.0 <= range.1 {
+        Ok(range)
+    } else {
+        Ok(UNPROVEN)
+    }
+}
+
+/// One piece of a face's boundary, as far as it is certified to reach.
+enum BoundaryReach {
+    /// A point of the boundary.
+    Point(Point3),
+    /// A whole circle: centre, unit normal and radius.
+    Circle(Point3, Vec3, f64),
+    /// A certified box around an edge span.
+    Box(Aabb3),
+}
+
+/// Every edge of every wire of `face` as what bounds it, or `None` when an
+/// edge has no certified bound.
+fn face_boundary_reach(
+    topo: &Topology,
+    face: &remus_topology::face::Face,
+) -> Result<Option<Vec<BoundaryReach>>, crate::OperationsError> {
     use remus_topology::edge::EdgeCurve;
 
-    let faces = topo.shell(cavity)?.faces();
-    let mut range = (f64::INFINITY, f64::NEG_INFINITY);
-    let mut polyhedral = !faces.is_empty();
-    'faces: for &face_id in faces {
-        let face = topo.face(face_id)?;
-        if !matches!(face.surface(), FaceSurface::Plane { .. }) {
-            polyhedral = false;
-            break;
-        }
-        for wire_id in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
-        {
-            for oriented in topo.wire(wire_id)?.edges() {
-                let edge = topo.edge(oriented.edge())?;
-                if !matches!(edge.curve(), EdgeCurve::Line) {
-                    polyhedral = false;
-                    break 'faces;
-                }
-                for vertex in [edge.start(), edge.end()] {
-                    let at = crate::dot_normal_point(normal, topo.vertex(vertex)?.point()) - d;
-                    range = (range.0.min(at), range.1.max(at));
+    let mut reach = Vec::new();
+    for wire_id in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        for oriented in topo.wire(wire_id)?.edges() {
+            let edge = topo.edge(oriented.edge())?;
+            for vertex in [edge.start(), edge.end()] {
+                reach.push(BoundaryReach::Point(topo.vertex(vertex)?.point()));
+            }
+            match edge.curve() {
+                EdgeCurve::Line => {}
+                EdgeCurve::Circle(circle) => reach.push(BoundaryReach::Circle(
+                    circle.center(),
+                    circle.normal(),
+                    circle.radius(),
+                )),
+                EdgeCurve::NurbsCurve(_)
+                | EdgeCurve::Ellipse(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_) => {
+                    let bound =
+                        remus_check::distance::face_bounds::edge_span_bound(topo, oriented.edge())?;
+                    if !bound.is_prunable() {
+                        return Ok(None);
+                    }
+                    reach.push(BoundaryReach::Box(bound.aabb()));
                 }
             }
         }
     }
-    if polyhedral && range.0 <= range.1 {
-        return Ok(range);
-    }
+    Ok(Some(reach))
+}
 
-    let bounds = conservative_face_set_bounding_box(topo, faces)?;
-    let center = bounds.min + (bounds.max - bounds.min) * 0.5;
-    let half = (bounds.max - bounds.min) * 0.5;
-    // The box's support along the normal about its centre.
-    let reach =
-        normal.x().abs() * half.x() + normal.y().abs() * half.y() + normal.z().abs() * half.z();
-    let at = crate::dot_normal_point(normal, center) - d;
-    Ok((at - reach, at + reach))
+/// The range of `direction · p` over a box.
+fn box_reach(aabb: Aabb3, direction: Vec3) -> (f64, f64) {
+    let half = (aabb.max - aabb.min) * 0.5;
+    let at = crate::dot_normal_point(direction, aabb.min + half);
+    let reach = direction.x().abs() * half.x()
+        + direction.y().abs() * half.y()
+        + direction.z().abs() * half.z();
+    (at - reach, at + reach)
+}
+
+/// The range of `direction · p` that a boundary is certified to lie within,
+/// or `None` for an empty boundary.
+fn reach_along(boundary: &[BoundaryReach], direction: Vec3) -> Option<(f64, f64)> {
+    let mut range: Option<(f64, f64)> = None;
+    for piece in boundary {
+        let (lo, hi) = match *piece {
+            BoundaryReach::Point(p) => {
+                let at = crate::dot_normal_point(direction, p);
+                (at, at)
+            }
+            BoundaryReach::Circle(center, normal, radius) => {
+                let at = crate::dot_normal_point(direction, center);
+                let reach = radius * direction.cross(normal).length();
+                (at - reach, at + reach)
+            }
+            BoundaryReach::Box(aabb) => box_reach(aabb, direction),
+        };
+        range = Some(range.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
+    }
+    range
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
+
+    /// [`cavity_plane_range`] of a solid's outer shell, as built and again
+    /// with the solid and the plane moved together.
+    fn outer_shell_ranges(
+        topo: &mut Topology,
+        solid: SolidId,
+        normal: Vec3,
+        d: f64,
+    ) -> [(f64, f64); 2] {
+        use remus_math::mat::Mat4;
+
+        let shell = topo.solid(solid).unwrap().outer_shell();
+        let as_built = cavity_plane_range(topo, shell, normal, d).unwrap();
+
+        let moved = Mat4::translation(120.0, -75.0, 40.0)
+            * Mat4::rotation_z(0.7)
+            * Mat4::rotation_x(-0.4)
+            * Mat4::rotation_y(1.1);
+        crate::transform::transform_solid(topo, solid, &moved).unwrap();
+        let origin = moved.mul_point(Point3::new(0.0, 0.0, 0.0));
+        let turned = moved.mul_point(Point3::new(normal.x(), normal.y(), normal.z())) - origin;
+        let shifted = d + crate::dot_normal_point(turned, origin);
+        [
+            as_built,
+            cavity_plane_range(topo, shell, turned, shifted).unwrap(),
+        ]
+    }
+
+    fn assert_range(got: (f64, f64), expected: (f64, f64), what: &str) {
+        assert!(
+            (got.0 - expected.0).abs() < 1e-9 && (got.1 - expected.1).abs() < 1e-9,
+            "{what}: {got:?} vs {expected:?}"
+        );
+    }
+
+    /// A cylinder is bounded by its rims along its axis and by its radius
+    /// across it, for a plane at any angle and a body placed anywhere.
+    #[test]
+    fn cavity_plane_range_of_a_cylinder_is_its_rims_and_radius() {
+        for (normal, d, expected) in [
+            (Vec3::new(0.0, 0.0, 1.0), 1.0, (-1.0, 4.0)),
+            (Vec3::new(1.0, 0.0, 0.0), 0.0, (-2.0, 2.0)),
+            (Vec3::new(1.0, 0.0, 1.0), 0.0, (-2.0, 7.0)),
+            (Vec3::new(0.0, -3.0, -4.0), 2.0, (-28.0, 4.0)),
+        ] {
+            let mut topo = Topology::new();
+            let solid = crate::primitives::make_cylinder(&mut topo, 2.0, 5.0).unwrap();
+            for (range, placed) in outer_shell_ranges(&mut topo, solid, normal, d)
+                .into_iter()
+                .zip(["as built", "moved"])
+            {
+                assert_range(range, expected, &format!("{normal:?}, {placed}"));
+            }
+        }
+    }
+
+    /// A pointed cone is bounded exactly. A frustum is bounded as the cone
+    /// it was cut from: nothing in its boundary says its wall does not close
+    /// over the apex, so the apex (2 above the top here) is counted.
+    #[test]
+    fn cavity_plane_range_of_a_cone_counts_its_apex() {
+        for (top_radius, height, normal, expected) in [
+            (0.0, 6.0, Vec3::new(0.0, 0.0, 1.0), (0.0, 6.0)),
+            (0.0, 6.0, Vec3::new(1.0, 0.0, 0.0), (-3.0, 3.0)),
+            (0.0, 6.0, Vec3::new(1.0, 0.0, 1.0), (-3.0, 6.0)),
+            (0.0, 6.0, Vec3::new(2.0, 0.0, -1.0), (-6.0, 6.0)),
+            (1.0, 4.0, Vec3::new(0.0, 0.0, 1.0), (0.0, 6.0)),
+            (1.0, 4.0, Vec3::new(1.0, 0.0, 0.0), (-3.0, 3.0)),
+            (1.0, 4.0, Vec3::new(1.0, 0.0, 1.0), (-3.0, 6.0)),
+        ] {
+            let mut topo = Topology::new();
+            let solid = crate::primitives::make_cone(&mut topo, 3.0, top_radius, height).unwrap();
+            for (range, placed) in outer_shell_ranges(&mut topo, solid, normal, 0.0)
+                .into_iter()
+                .zip(["as built", "moved"])
+            {
+                assert_range(
+                    range,
+                    expected,
+                    &format!("top radius {top_radius}, {normal:?}, {placed}"),
+                );
+            }
+        }
+    }
+
+    /// A sphere or torus face is bounded by its whole carrier, whatever part
+    /// of it the face keeps.
+    #[test]
+    fn cavity_plane_range_of_a_sphere_or_torus_is_its_carrier() {
+        let normal = Vec3::new(3.0, 0.0, 4.0);
+        for (torus, expected) in [(false, (-11.0, 9.0)), (true, (-21.0, 19.0))] {
+            let mut topo = Topology::new();
+            let solid = if torus {
+                crate::primitives::make_torus(&mut topo, 5.0, 1.0, 16).unwrap()
+            } else {
+                crate::primitives::make_sphere(&mut topo, 2.0, 16).unwrap()
+            };
+            for (range, placed) in outer_shell_ranges(&mut topo, solid, normal, 1.0)
+                .into_iter()
+                .zip(["as built", "moved"])
+            {
+                assert_range(range, expected, &format!("torus {torus}, {placed}"));
+            }
+        }
+    }
 
     #[test]
     fn nurbs_trim_sampling_is_bounded() {

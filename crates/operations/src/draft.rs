@@ -277,8 +277,13 @@ pub(crate) fn draft_sharp(
     taper: Taper,
 ) -> Result<SharpDraft, SharpRefusal> {
     let mut curved = Vec::new();
-    draft_sharp_inner(topo, solid, draft_faces, taper, &mut curved)
-        .map_err(|error| SharpRefusal { error, curved })
+    // The construction assembles the drafted body, with any cavity it
+    // carries, before its last checks (validation, enclosed volume). A
+    // refusal there is rolled back with everything it built.
+    remus_topology::transaction::run_transacted(topo, |topo| {
+        draft_sharp_inner(topo, solid, draft_faces, taper, &mut curved)
+    })
+    .map_err(|error| SharpRefusal { error, curved })
 }
 
 /// [`draft_sharp`]; a refusal caused by curved faces pushes them to `curved`.

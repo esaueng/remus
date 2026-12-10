@@ -383,6 +383,23 @@ fn conical_and_spherical_cavities_are_filed_as_cavities() {
         );
         check_bore_is_void(&topo, cut, frame, "pocketed − frustum");
 
+        // Pointed cone: base radius 3, height 6. Its wall closes over the
+        // apex, where the angle around the axis means nothing.
+        let pocketed = frame.pocketed(&mut topo);
+        let cone = make_cone(&mut topo, 3.0 * k, 0.0, 6.0 * k).unwrap();
+        let cone = frame.place(&mut topo, cone, BORE.2);
+        let cut = boolean(&mut topo, BooleanOp::Cut, pocketed, cone)
+            .unwrap_or_else(|e| panic!("{}: {e}", frame.label("pocketed − cone")));
+        check(
+            &topo,
+            cut,
+            frame,
+            "pocketed − cone",
+            &[6, 6, 2],
+            STOCK_VOLUME - POCKET_VOLUME - 18.0 * PI,
+        );
+        check_bore_is_void(&topo, cut, frame, "pocketed − cone");
+
         // Sphere: radius 3 about the bore's middle, then a through hole.
         let stock = frame.stock(&mut topo);
         let ball = make_sphere(&mut topo, 3.0 * k, 16).unwrap();
@@ -800,4 +817,219 @@ fn journaled_draft_and_split_keep_the_cavity_in_the_history() {
             assert_eq!(resolved, live, "{label}: every entity of the drafted body");
         }
     }
+}
+
+// ── Cases from the review of this fix's first version ──────────────────
+
+/// A lump with a pocket (an inner wire on its top face) and a tall fin, cut
+/// free of a second lump. Read about its own centre from outer wires alone,
+/// the pocket's mouth counts as a face the lump does not have; with the fin
+/// pulling that centre far above the mouth, the phantom face outweighs the
+/// body. The lump read as a void, and a cut the corner fan had right was
+/// refused. The covered reading takes the pocket out of the top face.
+#[test]
+fn a_pocketed_lump_beside_another_stays_a_lump() {
+    for frame in Frame::all() {
+        let mut topo = Topology::new();
+        let plate = frame.boxed(&mut topo, [40.0, 40.0, 1.0], [0.0, 0.0, 0.0]);
+        let fin = frame.boxed(&mut topo, [0.1, 40.0, 500.0], [0.0, 0.0, 0.0]);
+        let bridge = frame.boxed(&mut topo, [20.0, 20.0, 1.0], [40.0, 10.0, 0.0]);
+        let block = frame.boxed(&mut topo, [20.0, 40.0, 10.0], [60.0, 0.0, 0.0]);
+        let pocket = frame.boxed(&mut topo, [30.0, 30.0, 0.5], [5.0, 5.0, 0.5]);
+        let gap = frame.boxed(&mut topo, [10.0, 60.0, 30.0], [45.0, -10.0, -10.0]);
+
+        let mut body = plate;
+        for (part, what) in [(fin, "fin"), (bridge, "bridge"), (block, "block")] {
+            body = boolean(&mut topo, BooleanOp::Fuse, body, part)
+                .unwrap_or_else(|e| panic!("{}: {e}", frame.label(what)));
+        }
+        let body = boolean(&mut topo, BooleanOp::Cut, body, pocket)
+            .unwrap_or_else(|e| panic!("{}: {e}", frame.label("pocket")));
+        // Plate, fin less its foot in the plate, bridge and block, less the
+        // pocket.
+        let whole = 1600.0 + (2000.0 - 4.0) + 400.0 + 8000.0 - 450.0;
+        check_volume(&topo, body, frame, "pocketed plate and block", whole);
+
+        // The gap takes 10 × 20 × 1 out of the bridge and leaves two lumps.
+        let apart = boolean(&mut topo, BooleanOp::Cut, body, gap)
+            .unwrap_or_else(|e| panic!("{}: {e}", frame.label("plate | block")));
+        check_volume(&topo, apart, frame, "plate | block", whole - 200.0);
+        assert!(
+            topo.solid(apart).unwrap().inner_shells().is_empty(),
+            "{}: neither lump is a void",
+            frame.label("plate | block")
+        );
+        for (p, expected) in [
+            ([20.0, 20.0, 0.25], PointClassification::Inside),
+            ([20.0, 20.0, 0.75], PointClassification::Outside),
+            ([70.0, 20.0, 5.0], PointClassification::Inside),
+            ([50.0, 20.0, 0.5], PointClassification::Outside),
+        ] {
+            assert_eq!(
+                side(&topo, apart, frame, p),
+                expected,
+                "{}: at {p:?}",
+                frame.label("plate | block")
+            );
+        }
+    }
+}
+
+/// A 4-cube about the origin holding a void built by hand: the unit ball
+/// kept where `x <= 0.9`, as one sphere face bounded by one small circle and
+/// the disc inside it. Nothing about that circle says whether the face is
+/// the cap beyond it or the rest of the sphere.
+fn capped_ball_cavity(topo: &mut Topology) -> SolidId {
+    use remus_math::curves::Circle3D;
+    use remus_math::surfaces::SphericalSurface;
+    use remus_topology::edge::{Edge, EdgeCurve};
+    use remus_topology::face::{Face, FaceSurface};
+    use remus_topology::shell::Shell;
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::{OrientedEdge, Wire};
+
+    let blank = make_box(topo, 4.0, 4.0, 4.0).unwrap();
+    transform_solid(topo, blank, &Mat4::translation(-2.0, -2.0, -2.0)).unwrap();
+
+    let x = Vec3::new(1.0, 0.0, 0.0);
+    let circle = Circle3D::new(Point3::new(0.9, 0.0, 0.0), x, (1.0_f64 - 0.81).sqrt()).unwrap();
+    let vertex = topo.add_vertex(Vertex::new(circle.evaluate(0.0), 1e-7));
+    let mut rim = Edge::new(vertex, vertex, EdgeCurve::Circle(circle));
+    rim.set_trim(Some((0.0, 2.0 * PI)));
+    let rim = topo.add_edge(rim);
+    let ball_wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(rim, false)], true).unwrap());
+    let disc_wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(rim, true)], true).unwrap());
+    let ball = SphericalSurface::new(Point3::new(0.0, 0.0, 0.0), 1.0).unwrap();
+    // Both faces turned to look into the void.
+    let ball = Face::new_reversed(ball_wire, vec![], FaceSurface::Sphere(ball));
+    let disc = Face::new_reversed(disc_wire, vec![], FaceSurface::Plane { normal: x, d: 0.9 });
+    let faces = vec![topo.add_face(ball), topo.add_face(disc)];
+    let shell = topo.add_shell(Shell::new(faces).unwrap());
+    topo.solid_mut(blank).unwrap().add_inner_shell(shell);
+    blank
+}
+
+/// The outer shell's faces of `solid` whose outward normal is `direction`.
+fn walls_facing(topo: &Topology, solid: SolidId, direction: Vec3) -> Vec<FaceId> {
+    use remus_topology::face::FaceSurface;
+
+    let outer = topo.solid(solid).unwrap().outer_shell();
+    topo.shell(outer)
+        .unwrap()
+        .faces()
+        .iter()
+        .copied()
+        .filter(|&fid| {
+            let face = topo.face(fid).unwrap();
+            let FaceSurface::Plane { normal, .. } = face.surface() else {
+                return false;
+            };
+            let outward = if face.is_reversed() {
+                -*normal
+            } else {
+                *normal
+            };
+            outward.dot(direction) > 0.99
+        })
+        .collect()
+}
+
+/// A cavity is carried only where it is proven clear, and a sphere face is
+/// proven to lie no further than its whole sphere. Read from the parameter
+/// box of its one rim, the capped ball seemed to lie beyond `x = 0.81`: a
+/// split at `x = 0.5` put the whole void in the far half and left the near
+/// half solid, and a wall leaned in to `x = -0.9` cut into it. Both
+/// validated, the split because the two halves still added up.
+#[test]
+fn a_ball_cavity_behind_one_small_rim_is_bounded_by_its_whole_sphere() {
+    let x = Vec3::new(1.0, 0.0, 0.0);
+    let mut topo = Topology::new();
+    let hollow = capped_ball_cavity(&mut topo);
+    assert!(validate_solid(&topo, hollow).unwrap().is_valid());
+    assert_eq!(shells(&topo, hollow), [6, 2]);
+    let solids = topo.num_solids();
+
+    // Through the ball. The plane is not proven clear, the half-space
+    // booleans do not build this body either, and nothing is left behind.
+    let refusal = split_with_evolution(&mut topo, hollow, Point3::new(0.5, 0.0, 0.0), x)
+        .expect_err("a plane through the ball must not carry the void whole");
+    assert!(
+        matches!(&refusal, OperationsError::Unsupported { reason, .. } if reason.contains("cavity")),
+        "{refusal}"
+    );
+    assert_eq!(topo.num_solids(), solids);
+
+    // Clear of the whole sphere on either side: the void goes with its half.
+    for (at, holder_is_positive) in [(1.5, false), (-1.5, true)] {
+        let (halves, _) = split_with_evolution(&mut topo, hollow, Point3::new(at, 0.0, 0.0), x)
+            .unwrap_or_else(|e| panic!("split at x = {at}: {e}"));
+        let (holder, other) = if holder_is_positive {
+            (halves.positive, halves.negative)
+        } else {
+            (halves.negative, halves.positive)
+        };
+        assert_eq!(shells(&topo, holder), [6, 2], "split at x = {at}");
+        assert_eq!(shells(&topo, other), [6], "split at x = {at}");
+        for half in [holder, other] {
+            assert!(validate_solid(&topo, half).unwrap().is_valid());
+        }
+    }
+
+    // The -X wall hinged at the floor. Leaned in to x = -0.9 at z = 0 it
+    // passes inside the sphere (which reaches x = -1); leaned in a tenth as
+    // far it stays 0.79 clear of it; leaned out it only adds material.
+    let wall = walls_facing(&topo, hollow, -x);
+    assert_eq!(wall.len(), 1);
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let floor = Point3::new(0.0, 0.0, -2.0);
+    let solids = topo.num_solids();
+    let refusal = draft_with_evolution(&mut topo, hollow, &wall, up, floor, -(0.55_f64.atan()))
+        .expect_err("a wall leaned into the ball must not carry the void");
+    assert!(
+        matches!(&refusal, OperationsError::Unsupported { reason, .. } if reason.contains("cavity")),
+        "{refusal}"
+    );
+    assert_eq!(topo.num_solids(), solids);
+    for lean in [-(0.1_f64.atan()), 0.55_f64.atan()] {
+        let (drafted, _) = draft_with_evolution(&mut topo, hollow, &wall, up, floor, lean)
+            .unwrap_or_else(|e| panic!("lean {lean}: {e}"));
+        assert_eq!(shells(&topo, drafted), [6, 2], "lean {lean}");
+        assert!(validate_solid(&topo, drafted).unwrap().is_valid());
+    }
+}
+
+/// A draft refused after its body is assembled leaves nothing in the
+/// session. The fixture is a body no operation returns: a box whose cavity
+/// shell was never turned inside out, which the draft's own validation
+/// refuses once the wall is rebuilt and the cavity carried.
+#[test]
+fn a_draft_refused_after_assembly_leaves_no_solid_behind() {
+    let mut topo = Topology::new();
+    let outer = make_box(&mut topo, 10.0, 10.0, 10.0).unwrap();
+    let inner = make_box(&mut topo, 2.0, 2.0, 2.0).unwrap();
+    transform_solid(&mut topo, inner, &Mat4::translation(4.0, 4.0, 4.0)).unwrap();
+    let outward = topo.solid(inner).unwrap().outer_shell();
+    topo.solid_mut(outer).unwrap().add_inner_shell(outward);
+    let solids = topo.num_solids();
+
+    let wall = walls_facing(&topo, outer, Vec3::new(1.0, 0.0, 0.0));
+    let refusal = draft_with_evolution(
+        &mut topo,
+        outer,
+        &wall,
+        Vec3::new(0.0, 0.0, 1.0),
+        Point3::new(0.0, 0.0, 0.0),
+        3.0_f64.to_radians(),
+    )
+    .expect_err("an outward-wound cavity must fail the drafted body's validation");
+    assert!(
+        matches!(&refusal, OperationsError::Unsupported { reason, .. } if reason.contains("validation")),
+        "{refusal}"
+    );
+    assert_eq!(
+        topo.num_solids(),
+        solids,
+        "the refused body must be rolled back"
+    );
+    assert_eq!(topo.solid(outer).unwrap().inner_shells().len(), 1);
 }
