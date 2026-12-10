@@ -519,7 +519,10 @@ fn torus_run(
         match topo.face(face)?.surface() {
             FaceSurface::Plane { .. } => plane = Some((k, oriented_plane(topo, face)?)),
             FaceSurface::Cylinder(cylinder) => wall = Some(cylinder.clone()),
-            _ => return Ok(None),
+            FaceSurface::Nurbs(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => return Ok(None),
         }
     }
     let (Some((plane_side, Some((normal, offset)))), Some(cylinder)) = (plane, wall) else {
