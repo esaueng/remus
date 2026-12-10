@@ -100,9 +100,7 @@ use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::adjacency::AdjacencyIndex;
 use remus_topology::edge::{EdgeCurve, EdgeId};
-use remus_topology::explorer::{
-    face_edges, face_vertices, solid_edges, solid_faces, solid_vertices,
-};
+use remus_topology::explorer::{face_edges, solid_edges, solid_faces, solid_vertices};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
@@ -2301,36 +2299,6 @@ fn assemble(
         result
     };
 
-    // [`expanded`] read at the end of the band `faces` where it meets
-    // member `index`: only the members `index` rolls on or continues into
-    // that share a vertex with the band add their roots.
-    let face_vertex_sets = |faces: &[FaceId]| -> Result<BTreeSet<usize>, OperationsError> {
-        let mut set = BTreeSet::new();
-        for &face in faces {
-            set.extend(
-                face_vertices(topo, face)?
-                    .iter()
-                    .map(|vertex| vertex.index()),
-            );
-        }
-        Ok(set)
-    };
-    let expanded_at =
-        |index: usize, faces: &[FaceId]| -> Result<BTreeSet<FaceId>, OperationsError> {
-            let draft = &drafts[index];
-            let at = face_vertex_sets(faces)?;
-            let mut result = roots(draft);
-            for neighbour in &draft.linked {
-                if let Some(&other) = member_of.get(neighbour)
-                    && other != index
-                    && !face_vertex_sets(&drafts[other].faces)?.is_disjoint(&at)
-                {
-                    result.extend(roots(&drafts[other]));
-                }
-            }
-            Ok(result)
-        };
-
     let mut vertices: Vec<SharpVertex> = Vec::new();
     // The bound on each vertex's distance from its exact position: the
     // largest of the predictions joined into it.
@@ -2526,28 +2494,32 @@ fn assemble(
                     }
                     Ok(found)
                 };
-            let found = match (meet_thirds(&thirds), member_of.get(neighbour)) {
-                (Ok(found), _) => found,
+            let found = match meet_thirds(&thirds) {
+                Ok(found) => found,
                 // A neighbour member that is one face over several corners
                 // (a band refit whole together with the corners at both its
-                // ends, #2298) links members at its far end too, whose roots
-                // this sharp edge never reaches. Its third faces are then
-                // read from the members at this end only, those sharing a
-                // vertex with this band. Taken only when the wider reading
-                // refuses, so every group that reading answers reads as
-                // before, and the wider refusal stands when this one refuses
-                // too.
-                (Err(error), Some(&other)) => {
-                    let mut narrow = expanded_at(other, &draft.faces)?;
-                    for face in &root {
-                        narrow.remove(face);
+                // ends, #2298) links members at its far end too, and their
+                // roots can be faces this sharp edge never reaches. Those
+                // faces alone are dropped: only faces the sharp edge
+                // certainly misses (`sharp::misses`), never one it meets or
+                // comes near, so the face it ends on is always kept, and a
+                // face kept that it meets elsewhere predicts another end,
+                // which the count of ends below refuses. Taken only when the
+                // full reading refuses, so every group that reading answers
+                // reads as before, and its refusal stands when this one
+                // refuses too.
+                Err(error) => {
+                    let mut reachable = BTreeSet::new();
+                    for &third in &thirds {
+                        if !sharp::misses(section, carrier(third)?.local(anchor)) {
+                            reachable.insert(third);
+                        }
                     }
-                    if narrow.is_empty() || narrow == thirds {
+                    if reachable.is_empty() || reachable.len() == thirds.len() {
                         return Err(error);
                     }
-                    meet_thirds(&narrow).map_err(|_| error)?
+                    meet_thirds(&reachable).map_err(|_| error)?
                 }
-                (Err(error), None) => return Err(error),
             };
             ends.extend(found);
         }

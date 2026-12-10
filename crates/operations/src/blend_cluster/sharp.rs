@@ -783,6 +783,67 @@ pub(super) fn meet_placed(
     Ok((points, bound))
 }
 
+/// Whether `section` certainly misses `carrier`: the closed-form gap
+/// between them ([`clearance`]) is larger than the linear tolerance plus
+/// the rounding of the numbers it is computed from (the section's and the
+/// carrier's, [`rounding`]). A pair with no closed-form gap, or one that
+/// meets, touches or comes within that margin, is not a miss.
+pub(super) fn misses(section: Section, carrier: Carrier) -> bool {
+    let scale = section.scale().max(carrier.magnitude());
+    let margin = remus_math::tolerance::Tolerance::new().linear + rounding(scale);
+    clearance(section, carrier).is_some_and(|gap| gap > margin)
+}
+
+/// The distance between `section` and `carrier` where it has a closed
+/// form, zero when they meet: a line or circle against a plane, a line or
+/// circle against a sphere (zero for a circle inside the sphere, which is
+/// not measured), a line against a cylinder (zero for a line inside the
+/// cylinder). `None` for a circle against a cylinder.
+fn clearance(section: Section, carrier: Carrier) -> Option<f64> {
+    match (section, carrier) {
+        (Section::Line { point, direction }, Carrier::Plane { normal, d, .. }) => {
+            Some(if normal.dot(direction).abs() < PARALLEL {
+                (normal.dot(position(point)) - d).abs()
+            } else {
+                0.0
+            })
+        }
+        (
+            Section::Circle {
+                center,
+                axis,
+                radius,
+            },
+            Carrier::Plane { normal, d, .. },
+        ) => {
+            // The circle's points lie within `radius · |n − (n·a) a|` of its
+            // centre's distance from the plane.
+            let reach = radius * radial(normal, axis).length();
+            Some(((normal.dot(position(center)) - d).abs() - reach).max(0.0))
+        }
+        (Section::Line { .. } | Section::Circle { .. }, Carrier::Sphere { center, radius }) => {
+            Some((section.distance(center) - radius).max(0.0))
+        }
+        (
+            Section::Line { point, direction },
+            Carrier::Cylinder {
+                origin,
+                axis,
+                radius,
+            },
+        ) => {
+            let across = direction.cross(axis);
+            let distance = if across.length() < PARALLEL {
+                radial(point - origin, axis).length()
+            } else {
+                (point - origin).dot(across).abs() / across.length()
+            };
+            Some((distance - radius).max(0.0))
+        }
+        (Section::Circle { .. }, Carrier::Cylinder { .. }) => None,
+    }
+}
+
 /// [`meet_placed`] of an exact section.
 #[cfg(test)]
 pub(super) fn meet(section: Section, carrier: Carrier) -> Result<Vec<Point3>, String> {
@@ -1987,5 +2048,82 @@ mod tests {
         );
         // A carried error past the budget is refused.
         assert!(circle.projected_in_place(point, budget()).is_err());
+    }
+
+    /// [`misses`]: the r22.5 sharp circle at z = 15 of #2298 misses the
+    /// block's far side `x = 60` and a plane just past its reach, and does
+    /// not miss a plane it crosses (`x = 20`, `y = 0`), one it touches, one
+    /// within the margin of touching, or the plane it lies in; lines and
+    /// circles against spheres and lines against cylinders likewise. A
+    /// circle against a cylinder has no closed-form gap and is never a miss.
+    #[test]
+    fn a_section_misses_only_what_it_clears_by_more_than_the_margin() {
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let y = Vec3::new(0.0, 1.0, 0.0);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let circle = Section::Circle {
+            center: Point3::new(0.0, 0.0, 15.0),
+            axis: z,
+            radius: 22.5,
+        };
+        assert!(misses(circle, wall(x, 60.0)));
+        assert!(misses(circle, wall(x, 22.5 + 1e-5)));
+        assert!(!misses(circle, wall(x, 22.5 + 1e-8)), "within the margin");
+        assert!(!misses(circle, wall(x, 22.5)), "a touch");
+        assert!(!misses(circle, wall(x, 20.0)));
+        assert!(!misses(circle, wall(y, 0.0)));
+        assert!(!misses(circle, wall(z, 15.0)), "the plane it lies in");
+        assert!(misses(circle, wall(z, 16.0)), "a parallel plane");
+        let tilted = Vec3::new(1.0, 0.0, 1.0).normalize().unwrap();
+        // The tilted plane through (30, 0, 15) reaches the circle's plane
+        // 30 out, past its radius.
+        let through = tilted.dot(Vec3::new(30.0, 0.0, 15.0));
+        assert!(misses(circle, wall(tilted, through)));
+        assert!(!misses(
+            circle,
+            wall(tilted, tilted.dot(Vec3::new(20.0, 0.0, 15.0)))
+        ));
+
+        let line = Section::Line {
+            point: Point3::new(0.0, 0.0, 15.0),
+            direction: x,
+        };
+        assert!(
+            !misses(line, wall(x, 60.0)),
+            "a line meets a crossing plane"
+        );
+        assert!(misses(line, wall(z, 16.0)));
+        assert!(!misses(line, wall(z, 15.0)));
+        assert!(misses(line, upright(0.0, 5.0, 2.0)));
+        assert!(!misses(line, upright(0.0, 2.0, 2.0)), "a touch");
+        assert!(!misses(line, upright(0.0, 0.0, 2.0)));
+        let along = Section::Line {
+            point: Point3::new(3.0, 0.0, 0.0),
+            direction: z,
+        };
+        assert!(misses(along, upright(0.0, 0.0, 2.0)), "parallel, outside");
+        assert!(!misses(along, upright(0.0, 0.0, 4.0)), "parallel, inside");
+
+        let ball = |c: Point3, r: f64| Carrier::Sphere {
+            center: c,
+            radius: r,
+        };
+        assert!(misses(circle, ball(Point3::new(0.0, 0.0, 30.0), 2.0)));
+        assert!(
+            misses(circle, ball(Point3::new(0.0, 0.0, 15.0), 1.0)),
+            "round its centre"
+        );
+        assert!(!misses(circle, ball(Point3::new(22.5, 0.0, 16.0), 2.0)));
+        assert!(
+            !misses(circle, ball(Point3::new(0.0, 0.0, 15.0), 30.0)),
+            "a circle inside the sphere is not measured"
+        );
+        assert!(misses(line, ball(Point3::new(0.0, 5.0, 15.0), 2.0)));
+        assert!(!misses(line, ball(Point3::new(0.0, 1.0, 15.0), 2.0)));
+
+        assert!(
+            !misses(circle, upright(100.0, 0.0, 1.0)),
+            "no closed-form gap"
+        );
     }
 }

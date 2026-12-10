@@ -51,7 +51,7 @@ use remus_operations::tessellate::{
 use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
-use remus_topology::explorer::{solid_edges, solid_faces};
+use remus_topology::explorer::{face_vertices, solid_edges, solid_faces, solid_vertices};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
@@ -194,16 +194,162 @@ fn assert_sound(topo: &Topology, solid: SolidId, label: &str) {
     );
 }
 
-/// `resized` (in `topo`) against the part built from scratch at `to`.
+/// The points of `vertices`, each matched to one of `others` within
+/// `TOL`, one to one.
+fn assert_same_points(points: &[Point3], others: &[Point3], what: &str) {
+    assert_eq!(points.len(), others.len(), "{what}: vertex count");
+    let mut unused: Vec<Point3> = others.to_vec();
+    for point in points {
+        let at = unused
+            .iter()
+            .position(|other| (*other - *point).length() < TOL)
+            .unwrap_or_else(|| panic!("{what}: vertex {point:?} has no match in {unused:?}"));
+        unused.swap_remove(at);
+    }
+}
+
+fn vertex_points(topo: &Topology, solid: SolidId) -> Vec<Point3> {
+    solid_vertices(topo, solid)
+        .unwrap()
+        .into_iter()
+        .map(|vertex| topo.vertex(vertex).unwrap().point())
+        .collect()
+}
+
+fn face_points(topo: &Topology, face: FaceId) -> Vec<Point3> {
+    face_vertices(topo, face)
+        .unwrap()
+        .into_iter()
+        .map(|vertex| topo.vertex(vertex).unwrap().point())
+        .collect()
+}
+
+/// The foot torus's restored sharp arc: the r`radius` circle round the
+/// boss axis at the block top, ending on the block's left (`x = 0`) and
+/// front (`y = 0`) sides.
+fn assert_torus_sharp_ends(topo: &Topology, solid: SolidId, radius: f64, label: &str) {
+    let wall = boss_wall(topo, solid, radius);
+    let cluster = recognize_blend_cluster(topo, solid, wall)
+        .unwrap_or_else(|error| panic!("{label}: the boss's group is recognized: {error}"));
+    let [torus] = foot_torus(topo, solid, radius)[..] else {
+        panic!("{label}: one foot torus");
+    };
+    let member = cluster
+        .member_of(torus)
+        .unwrap_or_else(|| panic!("{label}: the foot torus is a member"));
+    assert_eq!(
+        cluster.members[member].form,
+        BlendMemberForm::Torus,
+        "{label}"
+    );
+    let sharp = cluster
+        .sharp_edges
+        .iter()
+        .find(|sharp| sharp.member == member)
+        .unwrap_or_else(|| panic!("{label}: the torus restores a sharp edge"));
+    let SharpCarrier::Circle {
+        center,
+        axis,
+        radius: sharp_radius,
+    } = sharp.carrier
+    else {
+        panic!("{label}: the torus restores a circle: {sharp:?}");
+    };
+    assert!(near(sharp_radius, radius), "{label}: {sharp:?}");
+    assert!(
+        (center - Point3::new(0.0, 0.0, TOP)).length() < TOL,
+        "{label}: {sharp:?}"
+    );
+    assert!(
+        axis.cross(Vec3::new(0.0, 0.0, 1.0)).length() < TOL,
+        "{label}: {sharp:?}"
+    );
+    let ends = sharp
+        .ends
+        .unwrap_or_else(|| panic!("{label}: an arc, not a closed circle"));
+    let mut points: Vec<Point3> = ends
+        .iter()
+        .map(|&end| cluster.sharp_vertices[end].point)
+        .collect();
+    points.compact_sort_by(|a, b| a.x().total_cmp(&b.x()));
+    assert!(
+        (points[0] - Point3::new(0.0, radius, TOP)).length() < TOL
+            && (points[1] - Point3::new(radius, 0.0, TOP)).length() < TOL,
+        "{label}: the sharp arc ends on the block's left and front sides: {points:?}"
+    );
+}
+
+/// The later round lies along the block's far top edge `x = WIDTH`: one
+/// cylinder of its radius centred `later` in from the far side and the top,
+/// its axis along `y`, every vertex on that corner's quarter; and none
+/// centred `later` in from `y = WIDTH`, where a part mirrored across
+/// `x = y` would put it.
+fn assert_later_band_on_far_side(topo: &Topology, solid: SolidId, later: f64, label: &str) {
+    let rounds: Vec<FaceId> = solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&face| {
+            matches!(topo.face(face).unwrap().surface(),
+                FaceSurface::Cylinder(cylinder)
+                    if near(cylinder.radius(), later)
+                        && near(cylinder.origin().z(), TOP - later)
+                        && cylinder.axis().z().abs() < TOL)
+        })
+        .collect();
+    let at = |face: FaceId, coordinate: fn(Point3) -> f64| {
+        let FaceSurface::Cylinder(cylinder) = topo.face(face).unwrap().surface() else {
+            unreachable!();
+        };
+        near(coordinate(cylinder.origin()), WIDTH - later)
+    };
+    assert!(
+        !rounds.iter().any(|&face| at(face, Point3::y)),
+        "{label}: an R{later} top round centred at y = {}",
+        WIDTH - later
+    );
+    let bands: Vec<FaceId> = rounds
+        .into_iter()
+        .filter(|&face| at(face, Point3::x))
+        .collect();
+    let [band] = bands[..] else {
+        panic!(
+            "{label}: one R{later} band on the far top edge, found {}",
+            bands.len()
+        );
+    };
+    let FaceSurface::Cylinder(cylinder) = topo.face(band).unwrap().surface() else {
+        unreachable!();
+    };
+    assert!(
+        cylinder.axis().cross(Vec3::new(0.0, 1.0, 0.0)).length() < TOL,
+        "{label}: the R{later} band runs along y: {cylinder:?}"
+    );
+    assert!(
+        near(cylinder.origin().x(), WIDTH - later) && near(cylinder.origin().z(), TOP - later),
+        "{label}: the R{later} band rounds the edge x = {WIDTH}, z = {TOP}: {cylinder:?}"
+    );
+    for point in face_points(topo, band) {
+        assert!(
+            point.x() > WIDTH - later - TOL
+                && point.x() < WIDTH + TOL
+                && point.z() > TOP - later - TOL
+                && point.z() < TOP + TOL,
+            "{label}: R{later} band vertex {point:?} off the far top edge"
+        );
+    }
+}
+
+/// `resized` (in `topo`) against the part built from scratch at `to`: the
+/// same face kinds, volume and vertices in world space, the foot torus
+/// trimmed where the fresh part's is, its restored sharp arc ending on the
+/// block's sides, and the later round on the far top edge.
 fn assert_matches_fresh(topo: &Topology, resized: SolidId, to: f64, later: Option<f64>) {
     let label = format!("later {later:?}, r{RADIUS} -> r{to}");
     assert_sound(topo, resized, &label);
     boss_wall(topo, resized, to);
-    assert_eq!(
-        foot_torus(topo, resized, to).len(),
-        1,
-        "{label}: the foot torus is carried to the new radius"
-    );
+    let [torus] = foot_torus(topo, resized, to)[..] else {
+        panic!("{label}: the foot torus is carried to the new radius");
+    };
 
     let mut fresh_topo = Topology::new();
     let fresh = part(&mut fresh_topo, to, later);
@@ -218,6 +364,26 @@ fn assert_matches_fresh(topo: &Topology, resized: SolidId, to: f64, later: Optio
         (volume - expected).abs() <= 1e-9 * expected,
         "{label}: volume {volume}, built at r{to} {expected}"
     );
+
+    // Placement, which the census and the volume cannot see (a part
+    // mirrored across x = y has both).
+    assert_same_points(
+        &vertex_points(topo, resized),
+        &vertex_points(&fresh_topo, fresh),
+        &format!("{label}: body"),
+    );
+    let [fresh_torus] = foot_torus(&fresh_topo, fresh, to)[..] else {
+        panic!("{label}: one foot torus on the fresh part");
+    };
+    assert_same_points(
+        &face_points(topo, torus),
+        &face_points(&fresh_topo, fresh_torus),
+        &format!("{label}: foot torus trim"),
+    );
+    assert_torus_sharp_ends(topo, resized, to, &label);
+    if let Some(later) = later {
+        assert_later_band_on_far_side(topo, resized, later, &label);
+    }
 }
 
 /// The configuration this file is about: after the R4 fillet, a NURBS face
@@ -227,6 +393,7 @@ fn the_later_fillet_refits_the_band_it_meets_as_nurbs() {
     let mut topo = Topology::new();
     let source = part(&mut topo, RADIUS, Some(LATER));
     assert_sound(&topo, source, "source");
+    assert_later_band_on_far_side(&topo, source, LATER, "source");
     let [torus] = foot_torus(&topo, source, RADIUS)[..] else {
         panic!("one foot torus");
     };
@@ -276,46 +443,7 @@ fn the_foot_torus_ends_where_the_wall_meets_the_block_sides() {
         }),
         "the refit band is a member: {cluster:?}"
     );
-    let [torus] = foot_torus(&topo, source, RADIUS)[..] else {
-        panic!("one foot torus");
-    };
-    let member = cluster
-        .member_of(torus)
-        .expect("the foot torus is a member");
-    assert_eq!(cluster.members[member].form, BlendMemberForm::Torus);
-    let sharp = cluster
-        .sharp_edges
-        .iter()
-        .find(|sharp| sharp.member == member)
-        .expect("the torus restores a sharp edge");
-    let SharpCarrier::Circle {
-        center,
-        axis,
-        radius,
-    } = sharp.carrier
-    else {
-        panic!("the torus restores a circle: {sharp:?}");
-    };
-    assert!(near(radius, RADIUS), "{sharp:?}");
-    assert!(
-        (center - Point3::new(0.0, 0.0, TOP)).length() < TOL,
-        "{sharp:?}"
-    );
-    assert!(
-        axis.cross(Vec3::new(0.0, 0.0, 1.0)).length() < TOL,
-        "{sharp:?}"
-    );
-    let ends = sharp.ends.expect("an arc, not a closed circle");
-    let mut points: Vec<Point3> = ends
-        .iter()
-        .map(|&end| cluster.sharp_vertices[end].point)
-        .collect();
-    points.compact_sort_by(|a, b| a.x().total_cmp(&b.x()));
-    assert!(
-        (points[0] - Point3::new(0.0, RADIUS, TOP)).length() < TOL
-            && (points[1] - Point3::new(RADIUS, 0.0, TOP)).length() < TOL,
-        "the sharp arc ends on the block's left and front sides: {points:?}"
-    );
+    assert_torus_sharp_ends(&topo, source, RADIUS, "source");
 }
 
 /// The wall grown (Ø45 → Ø46) and shrunk (Ø45 → Ø44) with the R4 fillet in

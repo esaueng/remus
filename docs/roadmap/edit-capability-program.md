@@ -4461,13 +4461,24 @@ two corners, so the widened set also held the block's far side (`x = 60`,
 from the R4 band and the vertical round), which the torus's sharp circle
 never reaches.
 
-When that reading refuses, the third faces are now read from the members
-at this end only: the neighbour's roots and those of the members it rolls
-on or continues into that share a vertex with the band. For the torus that
-is the front side, and its sharp arc ends at `(22.5, 0, 15)` as it does
-without the R4 fillet. The narrower reading is taken only when the wider
-one refuses, so every group recognized before reads as before; when the
-narrower one refuses too, the wider refusal stands.
+When that reading refuses, it is read again without the third faces the
+sharp edge certainly misses (`sharp::misses`): a closed-form gap between
+the edge and the face's carrier (a line or circle against a plane or
+sphere, a line against a cylinder) larger than the linear tolerance plus
+the rounding of the numbers it is computed from. For the torus that drops
+the far side (37.5 clear) and keeps the front side, and its sharp arc ends
+at `(22.5, 0, 15)` as it does without the R4 fillet. A face the edge
+meets, touches or comes near is never dropped, so the face it really ends
+on is always kept; a kept face it meets elsewhere predicts another end,
+which the count of ends refuses. The retry is taken only when the full
+reading refuses, so every group recognized before reads as before; when
+the retry refuses too, the full reading's refusal stands.
+
+The first version of this change narrowed to the members sharing a vertex
+with the band. Review (gpt-6.2-sol) pointed out that it could drop a face
+the edge does end on, when the member setting the end is separated from
+the band by a short transition, and report the wrong end. The certain-miss
+rule cannot drop such a face.
 
 ### Results
 
@@ -4476,7 +4487,9 @@ recognized with the NURBS face as a member and the torus's sharp arc ending
 on the block's front and left sides; the wall grown Ø45 → Ø46 and shrunk to
 Ø44 (plain and journaled) builds through the group route and matches the
 part built from scratch at the new radius (strict validation, closed
-manifold mesh, face census, volume to `1e-9`); the issue's controls (a later
+manifold mesh, face census, volume to `1e-9`, and in world space every
+vertex, the foot torus's trim and its restored sharp arc's ends to `1e-6`,
+the R4 band on the far side `x = 60`); the issue's controls (a later
 R2 fillet, and none) still build. The three new route tests fail on main
 with the issue's refusal.
 
