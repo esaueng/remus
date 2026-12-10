@@ -2589,10 +2589,11 @@ fn revolved_face_flux(topo: &Topology, face: &Face, reference: Point3) -> Option
 /// A wire on a cylinder or cone as a closed path of `(u, v)`, the angle `u`
 /// unwrapped so that each sample continues from the one before it.
 ///
-/// On a cone the angle means nothing at the apex, so a sample there keeps
-/// the angle it was reached at, and a path that goes round the axis once and
-/// through the apex is closed by turning back there: the apex stands for a
-/// whole parallel of no length. Any other path that does not return to its
+/// On a cone the angle means nothing at the apex, so the path enters it at
+/// the angle it was reached at and leaves it at the angle of the ruling it
+/// goes out along, and a path that goes round the axis and through the apex
+/// is closed by turning back there: the apex stands for a whole parallel of
+/// no length. Any other path that does not return to its
 /// starting angle is `None`, as is one that leaves a cone's `v >= 0` nappe.
 ///
 /// Only rulings and parallels are walked: a line edge by its two ends, which
@@ -2665,25 +2666,46 @@ fn revolved_wire_path(
         return None;
     }
 
+    // The apex is on every ruling at once. It is entered at the angle it was
+    // reached at and left at the angle of the sample after it, so the step
+    // between the two lies along `v = 0`, where it adds nothing, and the
+    // ruling that leaves the apex keeps one angle from end to end.
     let mut previous = path.iter().find(|&&(_, v)| !at_apex(v))?.0;
     let mut first_apex = None;
-    for (index, (u, v)) in path.iter_mut().enumerate() {
-        if at_apex(*v) {
-            first_apex = first_apex.or(Some(index));
-            *v = 0.0;
+    let mut unwrapped = Vec::with_capacity(path.len() + 2);
+    let mut leaving_apex = false;
+    for (u, v) in path {
+        if at_apex(v) {
+            first_apex = first_apex.or(Some(unwrapped.len()));
+            unwrapped.push((previous, 0.0));
+            leaving_apex = true;
         } else {
-            let turn = *u - previous;
+            let turn = u - previous;
             previous += turn - TAU * (turn / TAU).round();
+            if leaving_apex {
+                unwrapped.push((previous, 0.0));
+                leaving_apex = false;
+            }
+            unwrapped.push((previous, v));
         }
-        *u = previous;
     }
+    let mut path = unwrapped;
 
     let turned = path.last()?.0 - path.first()?.0;
     if turned.abs() > 1e-6 {
-        // Once round the axis and through the apex: turn back at the apex.
-        let apex = first_apex.filter(|_| (turned.abs() - TAU).abs() <= 1e-6)?;
-        for (u, _) in path.iter_mut().skip(apex + 1) {
-            *u -= turned;
+        // The path ends at another angle than it began at, which only the
+        // apex allows. One that starts at the apex ends there too and closes
+        // along `v = 0` whatever its angles. One that passes through it has
+        // gone round the axis whole turns, and turns back at the apex.
+        let apex = first_apex?;
+        if apex > 0 {
+            let turns = turned / TAU;
+            if (turns - turns.round()).abs() > 1e-6 {
+                return None;
+            }
+            for (u, _) in path.iter_mut().skip(apex + 1) {
+                *u -= turned;
+            }
         }
     }
     Some(path)
@@ -8294,6 +8316,105 @@ mod tests {
                     let what = format!("rims {}, inner radius {inner}", rims.name());
                     assert_eq!(covered_shell_flux(&topo, &tube, base), None, "{what}");
                     assert_eq!(shell_orientation_about_centre(&topo, &tube), None, "{what}");
+                }
+            }
+        }
+    }
+
+    /// Review of #2287: a wire through a cone's apex arrives along one
+    /// ruling and leaves along another, and the apex belongs to both. Read
+    /// as one point at the angle it was reached at, the ruling it is left by
+    /// became a slant across the parameter plane from that angle to its own,
+    /// and with rulings read by their two ends that slant was long enough to
+    /// turn the sign of the face's area, and with it the face's flux.
+    ///
+    /// The face is a stepped fan of a 45° cone: out to height 1 for the
+    /// first sixteenth of a half turn, then out to height 1/8 up to a
+    /// quarter turn. Its flux about any point is minus that point's offset
+    /// from the apex times the face's vector area, which is in closed form.
+    #[test]
+    fn a_cone_face_through_its_apex_keeps_its_sense() {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::ConicalSurface;
+        use remus_topology::{edge::Edge, vertex::Vertex, wire::Wire};
+        use std::f64::consts::FRAC_PI_4;
+
+        let apex = Point3::new(3.0, -2.0, 0.5);
+        let (x, y, axis) = (
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        // Heights and the angles each step of the fan spans.
+        let steps = [(1.0, 0.0, PI / 16.0), (0.125, PI / 16.0, PI / 2.0)];
+        // At 45° the radius at a height is that height, and `v² / 2` along
+        // a ruling is the height squared.
+        let (mut along_axis, mut along_x, mut along_y) = (0.0, 0.0, 0.0);
+        for (height, from, to) in steps {
+            along_axis -= 0.5 * height * height * (to - from);
+            along_x += 0.5 * height * height * (to.sin() - from.sin());
+            along_y += 0.5 * height * height * (from.cos() - to.cos());
+        }
+        let vector_area = x * along_x + y * along_y + axis * along_axis;
+
+        for turn in 0..5 {
+            for inward in [false, true] {
+                let mut topo = Topology::new();
+                let vertex = |topo: &mut Topology, height: f64, angle: f64| {
+                    let (sin, cos) = angle.sin_cos();
+                    let point = apex + axis * height + (x * cos + y * sin) * height;
+                    topo.add_vertex(Vertex::new(point, MERGE_TOL))
+                };
+                let top = vertex(&mut topo, 0.0, 0.0);
+                let corners = [
+                    vertex(&mut topo, 1.0, 0.0),
+                    vertex(&mut topo, 1.0, PI / 16.0),
+                    vertex(&mut topo, 0.125, PI / 16.0),
+                    vertex(&mut topo, 0.125, PI / 2.0),
+                ];
+                let arc = |topo: &mut Topology, from, to, (height, start, end): (f64, f64, f64)| {
+                    let circle =
+                        Circle3D::new_with_ref(apex + axis * height, axis, height, x).unwrap();
+                    let mut edge = Edge::new(from, to, EdgeCurve::Circle(circle));
+                    edge.set_trim(Some((start, end)));
+                    topo.add_edge(edge)
+                };
+                let line = |topo: &mut Topology, from, to| {
+                    let mut edge = Edge::new(from, to, EdgeCurve::Line);
+                    edge.set_trim(Some((0.0, 1.0)));
+                    topo.add_edge(edge)
+                };
+                let mut wire = vec![
+                    arc(&mut topo, corners[0], corners[1], steps[0]),
+                    line(&mut topo, corners[1], corners[2]),
+                    arc(&mut topo, corners[2], corners[3], steps[1]),
+                    line(&mut topo, corners[3], top),
+                    line(&mut topo, top, corners[0]),
+                ];
+                wire.rotate_left(turn);
+                let wire = wire
+                    .into_iter()
+                    .map(|edge| OrientedEdge::new(edge, true))
+                    .collect();
+                let wire = topo.add_wire(Wire::new(wire, true).unwrap());
+                let cone = ConicalSurface::new(apex, axis, FRAC_PI_4).unwrap();
+                let mut face = Face::new(wire, vec![], FaceSurface::Cone(cone));
+                face.set_reversed(inward);
+                let face = topo.add_face(face);
+
+                let facing = if inward { -1.0 } else { 1.0 };
+                for offset in [
+                    Vec3::new(0.0, 0.0, 2.0),
+                    Vec3::new(0.7, -1.3, 0.4),
+                    Vec3::new(-40.0, 25.0, 9.0),
+                ] {
+                    let flux =
+                        revolved_face_flux(&topo, topo.face(face).unwrap(), apex + offset).unwrap();
+                    let expected = -facing * offset.dot(vector_area);
+                    assert!(
+                        (flux - expected).abs() < 1e-9,
+                        "turn {turn}, inward {inward}, about apex + {offset:?}: {flux} vs {expected}"
+                    );
                 }
             }
         }
