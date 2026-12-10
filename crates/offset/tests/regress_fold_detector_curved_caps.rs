@@ -224,3 +224,33 @@ fn a_box_just_short_of_collapse_still_builds_with_detection_on() {
         }
     }
 }
+
+/// The collapse check refuses only a collapse: a legal inward offset that
+/// leaves a slab far above the linear tolerance builds as on `main`. A
+/// 2^26 x (2^26 + 1) x (2^26 + 1) box centred at the origin, offset by
+/// -(2^25 - 2^-16), keeps 2^-15 (3.05e-5, over 300 tolerances) along its thin
+/// axis; a margin scaled to the slab (6.71e-5 here) refused it (#2291 re-check).
+#[test]
+fn a_huge_box_offset_to_a_thin_but_legal_slab_still_builds_with_detection_on() {
+    let a = 67_108_864.0_f64;
+    let b = a + 1.0;
+    let mut topo = Topology::new();
+    let solid = make_box(&mut topo, a, b, b).unwrap();
+    let centre = remus_math::mat::Mat4::translation(-a / 2.0, -b / 2.0, -b / 2.0);
+    remus_operations::transform::transform_solid(&mut topo, solid, &centre).unwrap();
+    // -(2^25 - 2^-16) = -33554431.9999847412109375, exact in binary.
+    let d = -(2f64.powi(25) - 2f64.powi(-16));
+    let r = remus_offset::offset_solid(&mut topo, solid, d, detecting()).expect("thin slab");
+    let report = remus_operations::validate::validate_solid(&topo, r).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+    let bbox = remus_operations::measure::solid_bounding_box(&topo, r).unwrap();
+    let thin = 2f64.powi(-15);
+    let wide = 1.0 + thin;
+    for (got, want) in [
+        (bbox.max.x() - bbox.min.x(), thin),
+        (bbox.max.y() - bbox.min.y(), wide),
+        (bbox.max.z() - bbox.min.z(), wide),
+    ] {
+        assert!((got - want).abs() < 1e-9, "extent {got} vs {want}");
+    }
+}
