@@ -1600,6 +1600,56 @@ fn l_bracket_fold_boundary_is_scale_stable_and_partial_fold_refuses() {
 /// fold detector paired their effective normal with the stored traversal,
 /// read every such sound wall as inverted, and refused the hollow as
 /// "outside the qualified uniform-L collapse cell".
+/// The L-bracket fold boundary close up (#2291 review). Just short of the
+/// collapse a cavity survives and builds at its exact volume; past it the
+/// collapsed prism is excised. On `main` a 1e-3 bracket excised its surviving
+/// cavity at t = 0.499 s (returning 14 s^3), because the fold threshold was
+/// an absolute 1e-7 below one unit. A cavity arm 2e-7 wide at 1e-3 (t =
+/// 0.4999 s) is two tolerances thin and refuses typed.
+#[test]
+fn l_bracket_fold_boundary_holds_close_to_the_collapse() {
+    let cavity = |t: f64| {
+        let w = 1.0 - 2.0 * t;
+        (2.0 * (4.0 - 2.0 * t) * w - w * w) * (2.0 - 2.0 * t)
+    };
+    for scale in [1e-3, 1.0, 1e3] {
+        for (t, two_tolerances) in [
+            (0.499, false),
+            (0.4999, true),
+            (0.50001, false),
+            (0.5001, false),
+        ] {
+            let mut topo = Topology::new();
+            let bracket = l_bracket(
+                &mut topo,
+                scale,
+                Point3::new(17.0 * scale, -23.0 * scale, 31.0 * scale),
+            );
+            let result = shell(&mut topo, bracket, t * scale, &[]);
+            if scale < 1.0 && two_tolerances {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(error, crate::OperationsError::Unsupported { .. }),
+                    "scale={scale} t={t}: {error:?}"
+                );
+                continue;
+            }
+            let hollow = result.unwrap_or_else(|e| panic!("scale={scale} t={t}: {e}"));
+            let faces = remus_topology::explorer::solid_faces(&topo, hollow)
+                .unwrap()
+                .len();
+            let expected = if t < 0.5 { 14.0 - cavity(t) } else { 14.0 };
+            assert_eq!(faces, if t < 0.5 { 16 } else { 8 }, "scale={scale} t={t}");
+            let volume =
+                crate::measure::solid_volume(&topo, hollow, 0.01 * scale).unwrap() / scale.powi(3);
+            assert!(
+                (volume - expected).abs() <= expected * 1e-8,
+                "scale={scale} t={t}: volume {volume} vs {expected}"
+            );
+        }
+    }
+}
+
 #[test]
 fn shell_accepts_reversed_planar_walls() {
     let mut topo = Topology::new();
