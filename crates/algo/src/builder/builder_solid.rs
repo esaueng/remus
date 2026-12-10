@@ -2428,12 +2428,6 @@ fn covered_shell_flux(topo: &Topology, faces: &[FaceId], reference: Point3) -> O
 /// decide which turn the angle is on and nothing else.
 const PARALLEL_STEPS: u32 = 32;
 
-/// How much of the parameter area a path swept, strip by strip, the area it
-/// encloses must come to before [`revolved_face_flux`] takes it to enclose
-/// any. A path that encloses none (a spur out along a ruling and back) sums
-/// to its strips' rounding, which is not always nothing.
-const ENCLOSED_AREA_ROUNDING: f64 = 1e-12;
-
 /// The vector area `½ ∮ P × dP` of a wire, and the point of the wire it was
 /// taken about.
 ///
@@ -2518,7 +2512,10 @@ fn planar_face_flux(topo: &Topology, fid: FaceId, face: &Face, reference: Point3
 /// `None` for a wire that does not close in the parameter plane (the rim of
 /// a band with no seam goes once round the axis), for a wire whose lobes at
 /// the apex are walked opposite ways, for a cone face that reaches the other
-/// nappe, and for a face or a lobe of no area.
+/// nappe, and for a face of no area. A lobe that bounds nothing (a spur out
+/// along a ruling and back) adds nothing: summed in floating point its area
+/// is nothing or rounding of either sign, so the wire is read as if the spur
+/// were not there, or not read.
 fn revolved_face_flux(topo: &Topology, face: &Face, reference: Point3) -> Option<f64> {
     let surface = face.surface();
     let (x_axis, y_axis, axis, offset, radius, slope) = match surface {
@@ -2559,17 +2556,16 @@ fn revolved_face_flux(topo: &Topology, face: &Face, reference: Point3) -> Option
     let mut anchor = None;
     let wires = std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied());
     for (index, wire) in wires.enumerate() {
-        let paths = revolved_wire_path(topo, surface, wire, slope.is_some())?;
+        let paths = revolved_wire_path(topo, surface, wire)?;
         let mut wound = None;
         for path in &paths {
-            let (mut area, mut swept, mut line) = (0.0, 0.0, 0.0);
+            let (mut area, mut line) = (0.0, 0.0);
             for (&(u0, v0), &(u1, v1)) in path.iter().zip(path.iter().cycle().skip(1)) {
-                let strip = 0.5 * (u0 + u1) * (v1 - v0);
-                area += strip;
-                swept += strip.abs();
+                area += 0.5 * (u0 + u1) * (v1 - v0);
                 line += 0.5 * (antiderivative(u0, v0) + antiderivative(u1, v1)) * (v1 - v0);
             }
-            if !area.is_finite() || area.abs() <= ENCLOSED_AREA_ROUNDING * swept {
+            // An area of exactly nothing has no sense to give its path.
+            if area == 0.0 || !area.is_finite() {
                 return None;
             }
             // Lobes that meet at a cone's apex are parts of one face only if
@@ -2620,11 +2616,11 @@ fn revolved_face_flux(topo: &Topology, face: &Face, reference: Point3) -> Option
 /// wire is closed across is a step like any other, inside the lobe it falls
 /// in. A wire that leaves a cone's `v >= 0` nappe is `None`.
 ///
-/// What lies within a billionth of the wire's reach of the apex is read as
-/// the apex. A ruling loses nothing by that: it runs on to the apex at its
-/// own angle. A parallel does, being an edge with length that the cut would
-/// drop with the lobe it bounds, so a wire with a parallel that close to the
-/// apex is `None`.
+/// The apex is the ball of the vertex tolerance about the apex point, the
+/// distance within which two points are one vertex, whatever the size of the
+/// wire: a lobe is never too small beside another to be walked. A parallel
+/// with any sample in that ball is an edge the apex would swallow part of,
+/// and its wire is `None`.
 ///
 /// Only rulings and parallels are walked: a line edge by its two ends, which
 /// must share an angle (unless one is the apex), and a circle edge in
@@ -2634,12 +2630,16 @@ fn revolved_wire_path(
     topo: &Topology,
     surface: &FaceSurface,
     wire: WireId,
-    is_cone: bool,
 ) -> Option<Vec<Vec<(f64, f64)>>> {
     use std::f64::consts::TAU;
 
-    let mut path = Vec::new();
-    let mut parallels = Vec::new();
+    let apex = if let FaceSurface::Cone(cone) = surface {
+        Some(cone.apex())
+    } else {
+        None
+    };
+    // Each sample with whether it is the apex.
+    let mut path: Vec<((f64, f64), bool)> = Vec::new();
     for oe in topo.wire(wire).ok()?.edges() {
         let edge = topo.edge(oe.edge()).ok()?;
         let sp = topo.vertex(edge.start()).ok()?.point();
@@ -2650,18 +2650,14 @@ fn revolved_wire_path(
             let p = edge
                 .curve()
                 .evaluate_with_endpoints((hi - lo).mul_add(f, lo), sp, ep);
-            surface.project_point(p)
+            let at_apex = apex.is_some_and(|apex| (p - apex).length() <= MERGE_TOL);
+            Some((surface.project_point(p)?, at_apex))
         };
         match edge.curve() {
             EdgeCurve::Line => {
                 let (from, to) = (at(0.0)?, at(1.0)?);
-                let reach = from.1.abs().max(to.1.abs());
-                let off_apex = |v: f64| !is_cone || v.abs() > 1e-9 * reach;
-                let turn = to.0 - from.0;
-                if off_apex(from.1)
-                    && off_apex(to.1)
-                    && TAU.mul_add(-(turn / TAU).round(), turn).abs() > 1e-9
-                {
+                let turn = to.0.0 - from.0.0;
+                if !from.1 && !to.1 && TAU.mul_add(-(turn / TAU).round(), turn).abs() > 1e-9 {
                     return None;
                 }
                 path.extend([from, to]);
@@ -2671,15 +2667,14 @@ fn revolved_wire_path(
                 for k in 0..=PARALLEL_STEPS {
                     path.push(at(f64::from(k) / f64::from(PARALLEL_STEPS))?);
                 }
-                let height = path[first].1;
+                let height = path[first].0.1;
                 let slack = 1e-9 * (height.abs() + circle.radius());
                 if path[first..]
                     .iter()
-                    .any(|&(_, v)| (v - height).abs() > slack)
+                    .any(|&((_, v), at_apex)| at_apex || (v - height).abs() > slack)
                 {
                     return None;
                 }
-                parallels.push(height);
             }
             EdgeCurve::NurbsCurve(_)
             | EdgeCurve::Ellipse(_)
@@ -2689,15 +2684,11 @@ fn revolved_wire_path(
     }
     let reach = path
         .iter()
-        .fold(0.0_f64, |reach, &(_, v)| reach.max(v.abs()));
+        .fold(0.0_f64, |reach, &((_, v), _)| reach.max(v.abs()));
     if !(reach.is_finite() && reach > 0.0) {
         return None;
     }
-    let at_apex = |v: f64| is_cone && v.abs() <= 1e-9 * reach;
-    if is_cone && path.iter().any(|&(_, v)| v < 0.0 && !at_apex(v)) {
-        return None;
-    }
-    if parallels.into_iter().any(at_apex) {
+    if apex.is_some() && path.iter().any(|&((_, v), at_apex)| v < 0.0 && !at_apex) {
         return None;
     }
 
@@ -2706,8 +2697,9 @@ fn revolved_wire_path(
         let turn = u - previous;
         previous + (turn - TAU * (turn / TAU).round())
     };
-    let Some(apex) = path.iter().position(|&(_, v)| at_apex(v)) else {
-        let mut previous = path.first()?.0;
+    let Some(first_apex) = path.iter().position(|&(_, at_apex)| at_apex) else {
+        let mut previous = path.first()?.0.0;
+        let mut path: Vec<_> = path.into_iter().map(|(sample, _)| sample).collect();
         for (u, _) in &mut path {
             previous = unwrap(previous, *u);
             *u = previous;
@@ -2720,11 +2712,11 @@ fn revolved_wire_path(
     // lobes: the samples between one visit and the next. A lobe starts and
     // ends on `v = 0`, at the angles of its first and last samples, so the
     // rulings it leaves and returns along each keep one angle.
-    path.rotate_left(apex);
+    path.rotate_left(first_apex);
     let mut lobes = Vec::new();
     let mut lobe: Vec<(f64, f64)> = Vec::new();
-    for (u, v) in path.into_iter().chain([(0.0, 0.0)]) {
-        match (at_apex(v), lobe.last().copied()) {
+    for ((u, v), at_apex) in path.into_iter().chain([((0.0, 0.0), true)]) {
+        match (at_apex, lobe.last().copied()) {
             (true, None) => {}
             (true, Some((back, _))) => {
                 lobe.push((back, 0.0));
@@ -8458,15 +8450,28 @@ mod tests {
         closed: bool,
         inward: bool,
     ) -> FaceId {
-        use remus_math::curves::Circle3D;
-        use remus_math::surfaces::ConicalSurface;
-        use remus_topology::{edge::Edge, vertex::Vertex, wire::Wire};
-
-        let (x, y, axis) = (
+        let frame = (
             Vec3::new(1.0, 0.0, 0.0),
             Vec3::new(0.0, 1.0, 0.0),
             Vec3::new(0.0, 0.0, 1.0),
         );
+        cone_fan_face_about(topo, apex, frame, corners, closed, inward)
+    }
+
+    /// [`cone_fan_face`] on the 45° cone about the third vector of `frame`,
+    /// its angles measured from the first towards the second.
+    fn cone_fan_face_about(
+        topo: &mut Topology,
+        apex: Point3,
+        (x, y, axis): (Vec3, Vec3, Vec3),
+        corners: &[(f64, f64)],
+        closed: bool,
+        inward: bool,
+    ) -> FaceId {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::ConicalSurface;
+        use remus_topology::{edge::Edge, vertex::Vertex, wire::Wire};
+
         let top = topo.add_vertex(Vertex::new(apex, MERGE_TOL));
         let vertices: Vec<_> = corners
             .iter()
@@ -8603,67 +8608,167 @@ mod tests {
         }
     }
 
-    /// Review of #2287: what lies within a billionth of a wire's reach of a
-    /// cone's apex is read as the apex. A lobe that small beside a large one
-    /// was dropped whole, before it was asked which way round it ran. A
-    /// parallel that close to the apex is an edge with length, so the wire
-    /// is not read; one just outside the cut is a lobe like any other.
+    /// The lobes a cone face's outer wire is read as, each as the heights of
+    /// its samples off the apex over the highest of them all.
+    fn cone_lobe_heights(topo: &Topology, face: FaceId) -> Option<Vec<Vec<f64>>> {
+        let face = topo.face(face).unwrap();
+        let lobes = revolved_wire_path(topo, face.surface(), face.outer_wire())?;
+        let reach = lobes
+            .iter()
+            .flatten()
+            .fold(0.0_f64, |reach, &(_, v)| reach.max(v));
+        let heights = |lobe: &Vec<(f64, f64)>| {
+            let off_apex = lobe.iter().filter(|&&(_, v)| v != 0.0);
+            off_apex.map(|&(_, v)| v / reach).collect()
+        };
+        Some(lobes.iter().map(heights).collect())
+    }
+
+    /// Review of #2287: the apex was whatever lay within a billionth of the
+    /// wire's reach of it, so a lobe that small beside a large one was
+    /// dropped whole, before it was asked which way round it ran. The apex
+    /// is now the vertex tolerance about the apex point, whatever the wire's
+    /// reach, and a small lobe is a lobe: read with the large one when it
+    /// runs the same way, and the wire not read when it runs the other way.
     #[test]
-    fn a_cone_lobe_too_small_to_tell_from_the_apex_is_not_dropped() {
+    fn a_small_cone_lobe_beside_a_large_one_is_a_lobe_of_its_own() {
         let apex = Point3::new(3.0, -2.0, 0.5);
         let offset = Vec3::new(0.2, -0.3, 1.0);
         let reach = f64::from(1_u32 << 20);
         let (high, low) = (PI / 2.0 + 1.0 / 64.0, PI / 2.0 - 1.0 / 64.0);
         let large = [(0.0, 0.0), (high, reach), (low, reach)];
-        for inward in [false, true] {
-            for (height, within_cut) in [(1.0 / 1024.0, true), (1.0 / 512.0, false)] {
-                for (from, to, same_way) in [
-                    (1.5 * PI, PI, true),
-                    (PI / 2.0 - 1.0 / 128.0, PI / 2.0 + 1.0 / 128.0, false),
-                ] {
-                    let small = [(0.0, 0.0), (from, height), (to, height)];
-                    for turn in 0..6 {
-                        let mut corners = [large, small].concat();
-                        corners.rotate_left(turn);
-                        let mut topo = Topology::new();
-                        let face = cone_fan_face(&mut topo, apex, &corners, true, inward);
-                        let flux =
-                            revolved_face_flux(&topo, topo.face(face).unwrap(), apex + offset);
-                        let what = format!(
-                            "height {height}, same way {same_way}, turn {turn}, inward {inward}"
-                        );
-                        if within_cut || !same_way {
-                            assert_eq!(flux, None, "{what}");
-                            continue;
-                        }
-                        let vector_area = cone_fan_vector_area(&[
-                            (0.0, reach, low, high),
-                            (0.0, height, PI, 1.5 * PI),
-                        ]);
-                        let facing = if inward { -1.0 } else { 1.0 };
-                        let expected = -facing * offset.dot(vector_area);
-                        let flux = flux.unwrap();
-                        assert!(
-                            (flux - expected).abs() < 1e-9 * expected.abs(),
-                            "{what}: {flux} vs {expected}"
-                        );
+        for height in [1.0 / 1024.0, 1.0 / 512.0] {
+            for (from, to, same_way) in [
+                (1.5 * PI, PI, true),
+                (PI / 2.0 - 1.0 / 128.0, PI / 2.0 + 1.0 / 128.0, false),
+            ] {
+                let small = [(0.0, 0.0), (from, height), (to, height)];
+                for turn in 0..6 {
+                    let mut corners = [large, small].concat();
+                    corners.rotate_left(turn);
+                    let mut topo = Topology::new();
+                    let face = cone_fan_face(&mut topo, apex, &corners, true, false);
+                    let what = format!("height {height}, same way {same_way}, turn {turn}");
+
+                    // Both lobes are walked: two rulings and a parallel each.
+                    let lobes = cone_lobe_heights(&topo, face).expect(&what);
+                    assert_eq!(lobes.len(), 2, "{what}");
+                    let small_lobe = lobes.iter().find(|lobe| lobe[0] < 0.5).expect(&what);
+                    assert_eq!(small_lobe.len(), 35, "{what}");
+                    for part in small_lobe {
+                        assert!((part * reach / height - 1.0).abs() < 1e-6, "{what}: {part}");
                     }
+
+                    let flux = revolved_face_flux(&topo, topo.face(face).unwrap(), apex + offset);
+                    assert_eq!(flux.is_some(), same_way, "{what}: {flux:?}");
                 }
             }
         }
     }
 
-    /// Review of #2287: a spur out along a ruling and back bounds a lobe of
-    /// no area, which the wire is not read for. Its area is summed in
-    /// floating point and need not come to nothing exactly, so it is weighed
-    /// against what was summed.
+    /// Review of #2287: a line edge between two rulings a hair apart (inside
+    /// the slack a ruling's two ends are held to) bounds, with the apex, a
+    /// sliver. Beside a lobe ten billion times its height the sliver lay
+    /// inside the old apex and was dropped. It is a lobe, and is read as the
+    /// flat triangle its chord spans with the apex.
     #[test]
-    fn a_cone_spur_of_no_area_is_not_read_whatever_its_rounding() {
-        let offset = Vec3::new(0.0, 0.0, 1.0);
+    fn a_cone_sliver_between_two_close_rulings_is_read_as_its_triangle() {
+        let apex = Point3::new(3.0, -2.0, 0.5);
+        let (first, second) = ((0.5 + 8e-10, 8000.0), (0.5, 6000.0));
+        let sliver = [(0.0, 0.0), first, second];
+        let large = [(0.0, 0.0), (2.0, 1e13), (2.5, 1e13)];
+
+        let mut topo = Topology::new();
+        let face = cone_fan_face(&mut topo, apex, &[large, sliver].concat(), true, false);
+        let lobes = cone_lobe_heights(&topo, face).unwrap();
+        assert_eq!(lobes.len(), 2);
+        assert_eq!(lobes[1].len(), 4, "{:?}", lobes[1]);
+        assert!(
+            (lobes[1][0] * 1e13 / 8000.0 - 1.0).abs() < 1e-6,
+            "{:?}",
+            lobes[1]
+        );
+
+        let spoke = |(angle, height): (f64, f64)| {
+            let (sin, cos) = angle.sin_cos();
+            Vec3::new(height * cos, height * sin, height)
+        };
+        let triangle = spoke(first).cross(spoke(second)) * 0.5;
+        let mut topo = Topology::new();
+        let face = cone_fan_face(&mut topo, apex, &sliver, true, false);
+        for offset in [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.7, -1.3, 0.4)] {
+            let flux = revolved_face_flux(&topo, topo.face(face).unwrap(), apex + offset).unwrap();
+            let expected = -offset.dot(triangle);
+            assert!(
+                (flux - expected).abs() < 1e-5 * expected.abs(),
+                "about apex + {offset:?}: {flux} vs {expected}"
+            );
+        }
+    }
+
+    /// Review of #2287: a parallel whose first sample lay just outside the
+    /// apex and whose others lay inside it lost the part inside, and half
+    /// its flux. A parallel with any sample at the apex is not read, so one
+    /// at the edge of the apex is read whole or not at all: at the edge of
+    /// the old apex (a billionth of the reach, on a tilted cone whose
+    /// heights round sample by sample) and of the new (the vertex
+    /// tolerance).
+    #[test]
+    fn a_cone_parallel_at_the_edge_of_the_apex_is_read_whole_or_not_at_all() {
+        let apex = Point3::new(32.0, 0.0, 0.0);
+        let tilt = 0.5_f64.sqrt();
+        let frame = (
+            Vec3::new(tilt, 0.0, -tilt),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(tilt, 0.0, tilt),
+        );
+        let (mut whole, mut declined) = (0, 0);
+        for (reach, edge, grain) in [
+            (1e6, 1e-3, 1e-12_f64),
+            (1.0, MERGE_TOL / 2.0_f64.sqrt(), 2e-8),
+        ] {
+            let large = [(0.0, 0.0), (0.0, reach), (PI / 4.0, reach)];
+            for step in -40..=40 {
+                let height = edge * grain.mul_add(f64::from(step), 1.0);
+                let small = [(0.0, 0.0), (1.5 * PI + 2e-6, height), (1.5 * PI, height)];
+                let corners = [large, small].concat();
+                let mut topo = Topology::new();
+                let face = cone_fan_face_about(&mut topo, apex, frame, &corners, true, false);
+                let Some(lobes) = cone_lobe_heights(&topo, face) else {
+                    declined += 1;
+                    continue;
+                };
+                // Two ruling ends and the parallel's 33 samples.
+                let low = lobes.iter().flatten().filter(|&&part| part < 0.5).count();
+                assert_eq!(low, 35, "reach {reach}, height {height}: {lobes:?}");
+                whole += 1;
+            }
+        }
+        assert!(
+            whole > 0 && declined > 0,
+            "{whole} whole, {declined} declined"
+        );
+    }
+
+    /// Review of #2287: a spur out along a ruling and back bounds nothing
+    /// and adds nothing. Its area is summed in floating point and is not
+    /// always exactly nothing, so the wire may be read or not; what is read
+    /// is the face without the spur.
+    #[test]
+    fn a_cone_spur_of_no_area_changes_nothing_that_is_read() {
+        let offset = Vec3::new(0.3, -0.2, 1.0);
         let sector = [(0.0, 0.0), (0.0, 1.0), (PI / 4.0, 1.0)];
-        for apex in [Point3::new(0.0, 0.0, 0.0), Point3::new(3.0, -2.0, 0.5)] {
+        for apex in [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(3.0, -2.0, 0.5),
+        ] {
+            let mut topo = Topology::new();
+            let face = cone_fan_face(&mut topo, apex, &sector, true, false);
+            let alone = revolved_face_flux(&topo, topo.face(face).unwrap(), apex + offset).unwrap();
+            let mut read = 0;
             for (far, near) in [(7.0, 3.0), (3.0, 7.0), (11.0, 5.0), (90.0, 13.0)] {
-                for angle in [PI, 2.0, 4.5] {
+                for angle in [PI, 2.0, 4.5, 2e-16, -2e-16] {
                     let spur = [(0.0, 0.0), (angle, far / 137.0), (angle, near / 137.0)];
                     for turn in 0..6 {
                         let mut corners = [sector, spur].concat();
@@ -8672,13 +8777,18 @@ mod tests {
                         let face = cone_fan_face(&mut topo, apex, &corners, true, false);
                         let flux =
                             revolved_face_flux(&topo, topo.face(face).unwrap(), apex + offset);
-                        assert_eq!(
-                            flux, None,
-                            "apex {apex:?}, spur {far} to {near} at {angle}, turn {turn}"
-                        );
+                        if let Some(flux) = flux {
+                            read += 1;
+                            assert!(
+                                (flux - alone).abs() < 1e-12,
+                                "apex {apex:?}, spur {far} to {near} at {angle}, turn {turn}: \
+                                 {flux} vs {alone}"
+                            );
+                        }
                     }
                 }
             }
+            assert!(read > 0, "apex {apex:?}: no spur was read");
         }
     }
 
