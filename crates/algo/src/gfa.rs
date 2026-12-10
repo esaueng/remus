@@ -171,23 +171,31 @@ impl CrossingProbes {
             return None;
         }
         let first = along.min(normal);
-        let mut scale = halved(level)?;
+        let scale = halved(level)?;
         let past = first * scale < self.least_reach;
         let capped = level + 1 == Self::MAX_LEVELS
             && self.least_reach > 0.0
             && first * scale > self.least_reach;
-        if level > 0 && (past || capped) {
+        let (reach, across, off) = if level > 0 && (past || capped) {
             if past && first * halved(level - 1)? <= self.least_reach {
                 return None;
             }
-            scale = self.least_reach / first;
-        }
-        let reach = first * scale;
+            // The least reach itself, along the first steps' directions: the
+            // steps are divided by their length before they are scaled, since
+            // the ratio of the two lengths can underflow where neither does.
+            let unit = 1.0 / first;
+            (
+                self.least_reach,
+                self.across * unit * self.least_reach,
+                self.off * unit * self.least_reach,
+            )
+        } else {
+            (first * scale, self.across * scale, self.off * scale)
+        };
         if reach.is_nan() || reach <= 0.0 {
             return None;
         }
         let band = (0.25 * reach).max(self.band);
-        let (across, off) = (self.across * scale, self.off * scale);
         let probe = |point: Point3| MaterialProbe { point, reach, band };
         Some([
             probe(self.crossing + across + off),
@@ -2727,5 +2735,20 @@ mod drop_scope_tests {
             "{last:?}"
         );
         assert_eq!(far.level(CrossingProbes::MAX_LEVELS), None);
+
+        // The second re-check: the same rung where the least reach over the
+        // first step underflows (1e-200 over 1e150), though the step itself
+        // is representable.
+        let huge = CrossingProbes {
+            crossing: Point3::new(0.0, 0.0, 0.0),
+            across: Vec3::new(1e150, 0.0, 0.0),
+            off: Vec3::new(0.0, 0.0, 1e150),
+            least_reach: 1e-200,
+            band: 0.0,
+        };
+        let last = huge
+            .level(CrossingProbes::MAX_LEVELS - 1)
+            .map(|p| (p[0].reach, p[0].point.x(), p[0].point.z()));
+        assert_eq!(last, Some((1e-200, 1e-200, 1e-200)));
     }
 }
