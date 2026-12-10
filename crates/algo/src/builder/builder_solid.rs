@@ -2356,21 +2356,29 @@ impl SampleBox {
 /// which is three times the enclosed volume whatever `c` is: `Some(true)`
 /// outward, `Some(false)` inward, `None` undecided.
 ///
-/// The reading counts only if two things hold. It must cover every face
+/// The reading counts only if three things hold. It must cover every face
 /// ([`covered_shell_flux`]): a quadrature that reads a face as more or less
-/// than it is integrates some other surface. And it must be the same about
-/// every point of the shell's box. The flux of a quadrature is affine in its
-/// reference, moving by minus the reference's shift times the quadrature's
-/// total vector area, which is zero only where the quadrature closes. So one
-/// step along each axis from the mean of the boundary samples gives the
-/// least the flux can be anywhere in the box, and a reading whose sign would
-/// change inside the box, or that is rounding at the shell's size
-/// ([`BLIND_FAN_VOLUME`]), decides nothing.
+/// than it is integrates some other surface. It must not hang on how finely
+/// its sampled edges are read: the reading is taken at twice
+/// [`COVERED_EDGE_SAMPLES`] and loses twice what it differs by from the one
+/// at half that, several times the error left in a reading that converges
+/// with the square of its step. And it must be the same about every point of
+/// the shell's box. The flux of a quadrature is affine in its reference,
+/// moving by minus the reference's shift times the quadrature's total vector
+/// area, which is zero only where the quadrature closes. So one step along
+/// each axis from the mean of the boundary samples gives the least the flux
+/// can be anywhere in the box, and a reading whose sign would change inside
+/// the box, or that is rounding at the shell's size ([`BLIND_FAN_VOLUME`]),
+/// decides nothing.
 fn shell_orientation_about_centre(topo: &Topology, faces: &[FaceId]) -> Option<bool> {
     let samples = SampleBox::of(&shell_boundary_samples(topo, faces))?;
-    let about_point = |c: [f64; 3]| covered_shell_flux(topo, faces, Point3::new(c[0], c[1], c[2]));
+    let read = |c: [f64; 3], edge_samples: u32| {
+        covered_shell_flux(topo, faces, Point3::new(c[0], c[1], c[2]), edge_samples)
+    };
+    let about_point = |c: [f64; 3]| read(c, 2 * COVERED_EDGE_SAMPLES);
     let flux = about_point(samples.mean)?;
-    let mut least = flux.abs();
+    let coarse = read(samples.mean, COVERED_EDGE_SAMPLES)?;
+    let mut least = 2.0f64.mul_add(-(flux - coarse).abs(), flux.abs());
     for axis in 0..3 {
         let reach =
             (samples.hi[axis] - samples.mean[axis]).max(samples.mean[axis] - samples.lo[axis]);
@@ -2386,78 +2394,125 @@ fn shell_orientation_about_centre(topo: &Topology, faces: &[FaceId]) -> Option<b
 /// The surface flux `∮ (P − reference) · n dA` of a shell, read only where
 /// every face is one the reading covers exactly, else `None`:
 ///
-/// * a planar face, as the polygon of its outer wire less those of its
-///   inner wires;
-/// * a sphere face bounded by a great circle ([`spherical_hemisphere_flux`]);
+/// * a planar face, as the area inside its outer wire less that inside its
+///   inner wires ([`wire_vector_area`]);
+/// * a sphere face that is a whole hemisphere, bounded by a great circle
+///   and nothing else ([`spherical_hemisphere_flux`]);
 /// * a cylinder or cone face, from its boundary ([`revolved_face_flux`]).
+///
+/// Lines, and arcs of circles and ellipses in a planar face, are read in
+/// closed form, as are rulings and parallels of a cylinder or cone. Any
+/// other edge is read at `samples` points, so two sample counts tell how far
+/// the reading is to be trusted.
 ///
 /// [`shell_is_outward_oriented`] reads any face, a planar one from its outer
 /// wire alone and a curved one over the parameter box of its boundary
 /// samples. What that misses or adds is a patch of surface the shell does not
 /// have: a pocket's mouth read as closed, a wall read without its holes. Such
 /// a patch on a side that faces the reference turns the sign of the total.
-fn covered_shell_flux(topo: &Topology, faces: &[FaceId], reference: Point3) -> Option<f64> {
+fn covered_shell_flux(
+    topo: &Topology,
+    faces: &[FaceId],
+    reference: Point3,
+    samples: u32,
+) -> Option<f64> {
     let mut flux = 0.0;
     for &fid in faces {
         let face = topo.face(fid).ok()?;
         flux += match face.surface() {
-            FaceSurface::Plane { .. } => planar_face_flux(topo, fid, face, reference)?,
-            FaceSurface::Sphere(_) => spherical_hemisphere_flux(topo, face, reference)?,
-            FaceSurface::Cylinder(_) | FaceSurface::Cone(_) => {
-                revolved_face_flux(topo, face, reference)?
+            FaceSurface::Plane { .. } => planar_face_flux(topo, fid, face, reference, samples)?,
+            FaceSurface::Sphere(_) if face.inner_wires().is_empty() => {
+                spherical_hemisphere_flux(topo, face, reference)?
             }
-            FaceSurface::Torus(_) | FaceSurface::Nurbs(_) => return None,
+            FaceSurface::Cylinder(_) | FaceSurface::Cone(_) => {
+                revolved_face_flux(topo, face, reference, samples)?
+            }
+            FaceSurface::Sphere(_) | FaceSurface::Torus(_) | FaceSurface::Nurbs(_) => return None,
         };
     }
     Some(flux)
 }
 
-/// Samples per curved edge of a wire polygon in [`covered_shell_flux`]. A
-/// full circle read as one edge is short of its disc by 0.6 % of the area.
+/// Samples per edge, where [`covered_shell_flux`] has to sample one, in the
+/// coarser of the two readings [`shell_orientation_about_centre`] compares.
 const COVERED_EDGE_SAMPLES: u32 = 32;
 
-/// The polygon inscribed in a wire, in traversal order: a line edge by its
-/// start, any other edge at [`COVERED_EDGE_SAMPLES`] points, end excluded.
-fn wire_polygon(topo: &Topology, wire: WireId) -> Option<Vec<Point3>> {
-    let mut points = Vec::new();
-    for oe in topo.wire(wire).ok()?.edges() {
+/// The vector area `½ ∮ P × dP` of a wire, and the point of the wire it was
+/// taken about.
+///
+/// A line edge is its chord. An arc of a circle or an ellipse is its chord
+/// and the segment between the chord and the arc, `½ a b (Δt − sin Δt)` along
+/// the curve's normal, which is exact however many edges the curve is in. A
+/// rim read as a polygon instead loses a share of its area that depends on
+/// its edge count, and two rims of one annulus lose different shares. Any
+/// other edge is read as `samples` chords.
+fn wire_vector_area(topo: &Topology, wire: WireId, samples: u32) -> Option<(Vec3, Point3)> {
+    let wire = topo.wire(wire).ok()?;
+    let first = wire.edges().first()?;
+    let anchor = topo
+        .vertex(first.oriented_start(topo.edge(first.edge()).ok()?))
+        .ok()?
+        .point();
+    let chord = |from: Point3, to: Point3| (from - anchor).cross(to - anchor) * 0.5;
+
+    let mut area = Vec3::new(0.0, 0.0, 0.0);
+    for oe in wire.edges() {
         let edge = topo.edge(oe.edge()).ok()?;
-        if matches!(edge.curve(), EdgeCurve::Line) {
-            points.push(topo.vertex(oe.oriented_start(edge)).ok()?.point());
-            continue;
-        }
         let sp = topo.vertex(edge.start()).ok()?.point();
         let ep = topo.vertex(edge.end()).ok()?.point();
         let (lo, hi) = edge.strict_domain().ok()?;
-        for k in 0..COVERED_EDGE_SAMPLES {
-            let f = f64::from(k) / f64::from(COVERED_EDGE_SAMPLES);
-            let f = if oe.is_forward() { f } else { 1.0 - f };
-            points.push(
-                edge.curve()
-                    .evaluate_with_endpoints((hi - lo).mul_add(f, lo), sp, ep),
-            );
-        }
+        let (from, to) = if oe.is_forward() { (sp, ep) } else { (ep, sp) };
+        // The segment between an arc and its chord, for a curve
+        // `c + a cos t · u + b sin t · v`.
+        let segment = |semi_axes: f64, normal: Vec3| {
+            let turn = if oe.is_forward() { hi - lo } else { lo - hi };
+            normal * (0.5 * semi_axes * (turn - turn.sin()))
+        };
+        area += match edge.curve() {
+            EdgeCurve::Line => chord(from, to),
+            EdgeCurve::Circle(c) => {
+                chord(from, to) + segment(c.radius() * c.radius(), c.u_axis().cross(c.v_axis()))
+            }
+            EdgeCurve::Ellipse(e) => {
+                chord(from, to)
+                    + segment(
+                        e.semi_major() * e.semi_minor(),
+                        e.u_axis().cross(e.v_axis()),
+                    )
+            }
+            EdgeCurve::NurbsCurve(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => {
+                let at = |k: u32| {
+                    let f = f64::from(k) / f64::from(samples);
+                    let f = if oe.is_forward() { f } else { 1.0 - f };
+                    edge.curve()
+                        .evaluate_with_endpoints((hi - lo).mul_add(f, lo), sp, ep)
+                };
+                (0..samples)
+                    .map(|k| chord(at(k), at(k + 1)))
+                    .fold(Vec3::new(0.0, 0.0, 0.0), |sum, piece| sum + piece)
+            }
+        };
     }
-    Some(points)
+    Some((area, anchor))
 }
 
 /// A planar face's share of [`covered_shell_flux`]: its area, holes taken
-/// out, times the signed distance of its plane from `reference`.
-fn planar_face_flux(topo: &Topology, fid: FaceId, face: &Face, reference: Point3) -> Option<f64> {
-    let outer = wire_polygon(topo, face.outer_wire())?;
-    if outer.len() < 3 {
-        return None;
-    }
-    let mut area = newell_normal(&outer).length() * 0.5;
+/// out, times the signed distance of its plane from `reference`. `None` for a
+/// face whose holes leave it no area.
+fn planar_face_flux(
+    topo: &Topology,
+    fid: FaceId,
+    face: &Face,
+    reference: Point3,
+    samples: u32,
+) -> Option<f64> {
+    let (outer, anchor) = wire_vector_area(topo, face.outer_wire(), samples)?;
+    let normal = face_normal_at(topo, fid, anchor)?.normalize().ok()?;
+    let mut area = outer.dot(normal).abs();
     for &inner in face.inner_wires() {
-        let hole = wire_polygon(topo, inner)?;
-        if hole.len() < 3 {
-            return None;
-        }
-        area -= newell_normal(&hole).length() * 0.5;
+        area -= wire_vector_area(topo, inner, samples)?.0.dot(normal).abs();
     }
-    let normal = face_normal_at(topo, fid, outer[0])?;
-    Some(area * about(outer[0], reference).dot(normal))
+    (area > 0.0).then(|| area * about(anchor, reference).dot(normal))
 }
 
 /// A cylinder or cone face's share of [`covered_shell_flux`], read from its
@@ -2473,12 +2528,17 @@ fn planar_face_flux(topo: &Topology, fid: FaceId, face: &Face, reference: Point3
 /// area in the parameter plane rather than trusted to wind one way, and inner
 /// wires are taken out. A parallel adds nothing (`dv` is zero along it) and a
 /// ruling is integrated exactly, so a face bounded by those alone is read to
-/// rounding; any other edge is read at [`REVOLVED_EDGE_SAMPLES`] points.
+/// rounding; any other edge is read at `samples` points.
 ///
 /// `None` for a wire that does not close in the parameter plane (the rim of
 /// a band with no seam goes once round the axis), for a cone face that
 /// reaches the other nappe, and for a face of no area.
-fn revolved_face_flux(topo: &Topology, face: &Face, reference: Point3) -> Option<f64> {
+fn revolved_face_flux(
+    topo: &Topology,
+    face: &Face,
+    reference: Point3,
+    samples: u32,
+) -> Option<f64> {
     let surface = face.surface();
     let (x_axis, y_axis, axis, offset, radius, slope) = match surface {
         FaceSurface::Cylinder(c) => (
@@ -2518,7 +2578,7 @@ fn revolved_face_flux(topo: &Topology, face: &Face, reference: Point3) -> Option
     let mut anchor = None;
     let wires = std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied());
     for (index, wire) in wires.enumerate() {
-        let path = revolved_wire_path(topo, surface, wire, slope.is_some())?;
+        let path = revolved_wire_path(topo, surface, wire, slope.is_some(), samples)?;
         let (mut area, mut line) = (0.0, 0.0);
         for (&(u0, v0), &(u1, v1)) in path.iter().zip(path.iter().cycle().skip(1)) {
             area += 0.5 * (u0 + u1) * (v1 - v0);
@@ -2554,10 +2614,6 @@ fn revolved_face_flux(topo: &Topology, face: &Face, reference: Point3) -> Option
     })
 }
 
-/// Samples per edge of a wire's path in [`revolved_wire_path`]: each step of
-/// a full circle read as one edge turns a thirty-second of the way round.
-const REVOLVED_EDGE_SAMPLES: u32 = 32;
-
 /// A wire on a cylinder or cone as a closed path of `(u, v)`, the angle `u`
 /// unwrapped so that each sample continues from the one before it.
 ///
@@ -2571,6 +2627,7 @@ fn revolved_wire_path(
     surface: &FaceSurface,
     wire: WireId,
     is_cone: bool,
+    samples: u32,
 ) -> Option<Vec<(f64, f64)>> {
     use std::f64::consts::TAU;
 
@@ -2580,8 +2637,8 @@ fn revolved_wire_path(
         let sp = topo.vertex(edge.start()).ok()?.point();
         let ep = topo.vertex(edge.end()).ok()?.point();
         let (lo, hi) = edge.strict_domain().ok()?;
-        for k in 0..=REVOLVED_EDGE_SAMPLES {
-            let f = f64::from(k) / f64::from(REVOLVED_EDGE_SAMPLES);
+        for k in 0..=samples {
+            let f = f64::from(k) / f64::from(samples);
             let f = if oe.is_forward() { f } else { 1.0 - f };
             let p = edge
                 .curve()
@@ -7791,8 +7848,7 @@ mod tests {
     }
 
     /// The covered reading is the divergence theorem: about any point, an
-    /// outward cylinder reads three times its volume (less the 0.6 % its two
-    /// discs lose as 32-gons).
+    /// outward cylinder reads three times its volume.
     #[test]
     fn the_covered_flux_of_a_cylinder_is_three_volumes_about_any_point() {
         let mut topo = Topology::new();
@@ -7804,7 +7860,7 @@ mod tests {
         // area.
         let wall = topo.face(cylinder[0]).unwrap();
         let on_axis = Point3::new(7.0, -3.0, 2.25);
-        let flux = revolved_face_flux(&topo, wall, on_axis).unwrap();
+        let flux = revolved_face_flux(&topo, wall, on_axis, COVERED_EDGE_SAMPLES).unwrap();
         assert!((flux - TAU * r * r * h).abs() < 1e-12, "{flux}");
 
         let three_volumes = 3.0 * PI * r * r * h;
@@ -7813,9 +7869,10 @@ mod tests {
             Point3::new(0.0, 0.0, 0.0),
             Point3::new(-40.0, 25.0, 9.0),
         ] {
-            let flux = covered_shell_flux(&topo, &cylinder, reference).unwrap();
+            let flux =
+                covered_shell_flux(&topo, &cylinder, reference, COVERED_EDGE_SAMPLES).unwrap();
             assert!(
-                ((flux - three_volumes) / three_volumes).abs() < 0.01,
+                ((flux - three_volumes) / three_volumes).abs() < 1e-9,
                 "about {reference:?}: {flux} vs {three_volumes}"
             );
         }
@@ -7908,7 +7965,7 @@ mod tests {
     /// About its own apex a cone wall has no flux at all (every ruling lies
     /// in the surface), so about any point it reads that point's height
     /// above the apex times `π cos²α (v1² − v0²)`. The closed shell reads
-    /// three volumes about its middle, less what its discs lose as 32-gons.
+    /// three volumes.
     #[test]
     fn the_covered_flux_of_a_cone_is_read_from_its_boundary() {
         let half_angle = 1.1_f64;
@@ -7929,7 +7986,9 @@ mod tests {
                         Vec3::new(0.3, -0.2, 0.4),
                         Vec3::new(-40.0, 25.0, 9.0),
                     ] {
-                        let flux = revolved_face_flux(&topo, wall, apex + above).unwrap();
+                        let flux =
+                            revolved_face_flux(&topo, wall, apex + above, COVERED_EDGE_SAMPLES)
+                                .unwrap();
                         let expected = facing * above.z() * per_height;
                         assert!(
                             (flux - expected).abs() < 1e-9,
@@ -7940,9 +7999,10 @@ mod tests {
                     let three_volumes =
                         facing * PI * sin_a * cos_a * cos_a * (v1.powi(3) - v0.powi(3));
                     let middle = apex + Vec3::new(0.0, 0.0, 0.5 * (v0 + v1) * sin_a);
-                    let flux = covered_shell_flux(&topo, &cone, middle).unwrap();
+                    let flux =
+                        covered_shell_flux(&topo, &cone, middle, COVERED_EDGE_SAMPLES).unwrap();
                     assert!(
-                        ((flux - three_volumes) / three_volumes).abs() < 0.01,
+                        ((flux - three_volumes) / three_volumes).abs() < 1e-9,
                         "{what}: {flux} vs {three_volumes}"
                     );
                     assert_eq!(
@@ -7953,6 +8013,288 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// How [`tube_shell`] writes a tube's rims.
+    #[derive(Clone, Copy, PartialEq)]
+    enum TubeRims {
+        /// Circles: the tube is cut square at both ends.
+        Circles,
+        /// The same circles as rational quadratic curves, which the flux
+        /// reading has to sample.
+        Rational,
+        /// Circles below and ellipses above: the top is cut on the plane
+        /// `z = height + slant · x`, so each top rim rises and falls along
+        /// its wall.
+        Slanted(f64),
+    }
+
+    /// A tube about `+z` from `base`: outer wall, inner wall, floor and lid.
+    /// Each outer rim is one whole curve and each inner rim two halves, so a
+    /// rim that is sampled gets twice the samples inside as outside.
+    fn tube_shell(
+        topo: &mut Topology,
+        base: Point3,
+        (inner, outer): (f64, f64),
+        height: f64,
+        inward: bool,
+        rims: TubeRims,
+    ) -> Vec<FaceId> {
+        use remus_math::curves::{Circle3D, Ellipse3D};
+        use remus_math::nurbs::curve::NurbsCurve;
+        use remus_math::surfaces::CylindricalSurface;
+        use remus_topology::{edge::Edge, vertex::Vertex, wire::Wire};
+
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let top = base + axis * height;
+        // One rim as `pieces` equal parts, with the vertex the first starts
+        // at. `slant` tilts its plane about `y`.
+        let rim = |topo: &mut Topology, centre: Point3, radius: f64, pieces: u32, slant: f64| {
+            let lean = Vec3::new(1.0, 0.0, slant);
+            // The curve, and its parameter over one turn.
+            let (curve, turn) = if rims == TubeRims::Rational {
+                // Four quarter arcs from `+x` through `+y`.
+                let s = std::f64::consts::FRAC_1_SQRT_2;
+                let corners = [
+                    (1.0, 0.0),
+                    (1.0, 1.0),
+                    (0.0, 1.0),
+                    (-1.0, 1.0),
+                    (-1.0, 0.0),
+                    (-1.0, -1.0),
+                    (0.0, -1.0),
+                    (1.0, -1.0),
+                    (1.0, 0.0),
+                ];
+                let rational = NurbsCurve::new(
+                    2,
+                    vec![
+                        0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+                    ],
+                    corners
+                        .into_iter()
+                        .map(|(x, y)| centre + Vec3::new(x * radius, y * radius, 0.0))
+                        .collect(),
+                    vec![1.0, s, 1.0, s, 1.0, s, 1.0, s, 1.0],
+                )
+                .unwrap();
+                (EdgeCurve::NurbsCurve(rational), 1.0)
+            } else if slant == 0.0 {
+                let circle = Circle3D::new_with_ref(centre, axis, radius, lean).unwrap();
+                (EdgeCurve::Circle(circle), TAU)
+            } else {
+                let ellipse = Ellipse3D::new_with_ref(
+                    centre,
+                    Vec3::new(-slant, 0.0, 1.0),
+                    radius * lean.length(),
+                    radius,
+                    lean,
+                )
+                .unwrap();
+                (EdgeCurve::Ellipse(ellipse), TAU)
+            };
+            let at = |k: u32| turn * f64::from(k) / f64::from(pieces);
+            let vertices: Vec<_> = (0..pieces)
+                .map(|k| {
+                    let (sin, cos) = (TAU * f64::from(k) / f64::from(pieces)).sin_cos();
+                    let point = centre + lean * (radius * cos) + Vec3::new(0.0, radius * sin, 0.0);
+                    topo.add_vertex(Vertex::new(point, MERGE_TOL))
+                })
+                .collect();
+            let edges: Vec<_> = (0..pieces)
+                .map(|k| {
+                    let (start, end) =
+                        (vertices[k as usize], vertices[((k + 1) % pieces) as usize]);
+                    let mut edge = Edge::new(start, end, curve.clone());
+                    edge.set_trim(Some((at(k), at(k + 1))));
+                    topo.add_edge(edge)
+                })
+                .collect();
+            (vertices[0], edges)
+        };
+        let seam = |topo: &mut Topology, low, high| {
+            let mut seam = Edge::new(low, high, EdgeCurve::Line);
+            seam.set_trim(Some((0.0, 1.0)));
+            topo.add_edge(seam)
+        };
+        let forward = |edges: &[EdgeId]| -> Vec<OrientedEdge> {
+            edges.iter().map(|&e| OrientedEdge::new(e, true)).collect()
+        };
+        let backward = |edges: &[EdgeId]| -> Vec<OrientedEdge> {
+            edges
+                .iter()
+                .rev()
+                .map(|&e| OrientedEdge::new(e, false))
+                .collect()
+        };
+        let wall = |low: &[EdgeId], seam: EdgeId, high: &[EdgeId]| {
+            let mut wire = forward(low);
+            wire.push(OrientedEdge::new(seam, true));
+            wire.extend(backward(high));
+            wire.push(OrientedEdge::new(seam, false));
+            wire
+        };
+
+        let slant = match rims {
+            TubeRims::Slanted(slant) => slant,
+            TubeRims::Circles | TubeRims::Rational => 0.0,
+        };
+        let (v_out_low, out_low) = rim(topo, base, outer, 1, 0.0);
+        let (v_out_high, out_high) = rim(topo, top, outer, 1, slant);
+        let (v_in_low, in_low) = rim(topo, base, inner, 2, 0.0);
+        let (v_in_high, in_high) = rim(topo, top, inner, 2, slant);
+        let out_seam = seam(topo, v_out_low, v_out_high);
+        let in_seam = seam(topo, v_in_low, v_in_high);
+
+        let plane = |normal: Vec3, on: Point3| {
+            let normal = normal.normalize().unwrap();
+            FaceSurface::Plane {
+                normal,
+                d: normal.dot(Vec3::new(on.x(), on.y(), on.z())),
+            }
+        };
+        let cylinder = |radius: f64| {
+            FaceSurface::Cylinder(CylindricalSurface::new(base, axis, radius).unwrap())
+        };
+        // Outer wire, inner wires, surface, and whether the surface's own
+        // normal points out of the tube's material.
+        let faces = [
+            (
+                wall(&out_low, out_seam, &out_high),
+                None,
+                cylinder(outer),
+                true,
+            ),
+            (
+                wall(&in_low, in_seam, &in_high),
+                None,
+                cylinder(inner),
+                false,
+            ),
+            (
+                backward(&out_low),
+                Some(forward(&in_low)),
+                plane(-axis, base),
+                true,
+            ),
+            (
+                forward(&out_high),
+                Some(backward(&in_high)),
+                plane(Vec3::new(-slant, 0.0, 1.0), top),
+                true,
+            ),
+        ];
+        faces
+            .into_iter()
+            .map(|(outer, inner, surface, out_of_material)| {
+                let outer = topo.add_wire(Wire::new(outer, true).unwrap());
+                let inner = inner
+                    .map(|edges| topo.add_wire(Wire::new(edges, true).unwrap()))
+                    .into_iter()
+                    .collect();
+                let mut face = Face::new(outer, inner, surface);
+                face.set_reversed(inward == out_of_material);
+                topo.add_face(face)
+            })
+            .collect()
+    }
+
+    /// Review of #2287: a rim read as a polygon loses a share of its disc
+    /// that depends on how many edges the rim is in. A tube's cap between a
+    /// one-edge outer rim and a two-edge inner rim a ten-thousandth inside it
+    /// came out with less than no area, both caps erred alike so the
+    /// reference test saw nothing, and an outward tube read as a void. Arcs
+    /// in a planar face are now read as arcs.
+    #[test]
+    fn a_thin_tube_is_read_by_its_arcs_not_their_chords() {
+        let (inner, outer, height) = (0.9999, 1.0, 1.0);
+        let three_volumes = 3.0 * PI * (outer * outer - inner * inner) * height;
+        for base in [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(5000.0, -3000.0, 800.0),
+        ] {
+            for inward in [false, true] {
+                let what = format!("at {base:?}, inward {inward}");
+                let facing = if inward { -1.0 } else { 1.0 };
+                let mut topo = Topology::new();
+                let tube = tube_shell(
+                    &mut topo,
+                    base,
+                    (inner, outer),
+                    height,
+                    inward,
+                    TubeRims::Circles,
+                );
+                for reference in [base, base + Vec3::new(0.3, -0.8, 0.5)] {
+                    for samples in [COVERED_EDGE_SAMPLES, 2 * COVERED_EDGE_SAMPLES] {
+                        let flux = covered_shell_flux(&topo, &tube, reference, samples).unwrap();
+                        assert!(
+                            (flux - facing * three_volumes).abs() < 1e-6 * three_volumes,
+                            "{what}, about {reference:?}: {flux} vs {three_volumes}"
+                        );
+                    }
+                }
+                assert_eq!(
+                    shell_orientation_about_centre(&topo, &tube),
+                    Some(!inward),
+                    "{what}"
+                );
+            }
+        }
+    }
+
+    /// Where an edge has to be sampled, the reading is only as good as its
+    /// sampling, and two sample counts say how good.
+    ///
+    /// A tube cut on a slant has ellipses for top rims, which its walls read
+    /// by sampling: about the middle of a tube a ten-thousandth thick the
+    /// two counts differ by more than half the reading, so it decides
+    /// nothing, and a thicker tube still reads. With rims written as
+    /// rational curves the caps are sampled too, and a cap left with no area
+    /// at either count is no reading at all.
+    #[test]
+    fn a_reading_that_hangs_on_its_sampling_decides_nothing() {
+        let base = Point3::new(2.0, -1.0, 0.5);
+        for (rims, inner, decided) in [
+            (TubeRims::Slanted(0.5), 0.9999, false),
+            (TubeRims::Slanted(0.5), 0.999, true),
+            (TubeRims::Slanted(0.5), 0.5, true),
+            (TubeRims::Rational, 0.9999, false),
+            (TubeRims::Rational, 0.999, false),
+            (TubeRims::Rational, 0.99, true),
+        ] {
+            for inward in [false, true] {
+                let mut topo = Topology::new();
+                let tube = tube_shell(&mut topo, base, (inner, 1.0), 1.0, inward, rims);
+                assert_eq!(
+                    shell_orientation_about_centre(&topo, &tube),
+                    decided.then_some(!inward),
+                    "slant or rational {}, inner radius {inner}, inward {inward}",
+                    rims == TubeRims::Rational
+                );
+            }
+        }
+
+        // The thin slanted tube, outward: both counts read, and disagree.
+        let mut topo = Topology::new();
+        let tube = tube_shell(
+            &mut topo,
+            base,
+            (0.9999, 1.0),
+            1.0,
+            false,
+            TubeRims::Slanted(0.5),
+        );
+        let middle = SampleBox::of(&shell_boundary_samples(&topo, &tube))
+            .unwrap()
+            .mean;
+        let middle = Point3::new(middle[0], middle[1], middle[2]);
+        let coarse = covered_shell_flux(&topo, &tube, middle, COVERED_EDGE_SAMPLES).unwrap();
+        let fine = covered_shell_flux(&topo, &tube, middle, 2 * COVERED_EDGE_SAMPLES).unwrap();
+        assert!(
+            (fine - coarse).abs() > 0.5 * fine.abs(),
+            "{coarse} and {fine}"
+        );
     }
 
     /// The fixed cut-off of the flux reading (1e-9 in model units cubed) was
@@ -7998,9 +8340,17 @@ mod tests {
         let shell = vec![holed, cylinder[1], cylinder[2]];
 
         let centre = Point3::new(0.5, 0.5, 0.5);
-        assert!(revolved_face_flux(&topo, topo.face(holed).unwrap(), centre).is_none());
+        assert!(
+            revolved_face_flux(
+                &topo,
+                topo.face(holed).unwrap(),
+                centre,
+                COVERED_EDGE_SAMPLES
+            )
+            .is_none()
+        );
         assert_eq!(
-            covered_shell_flux(&topo, &shell, Point3::new(0.5, 0.5, 0.5)),
+            covered_shell_flux(&topo, &shell, centre, COVERED_EDGE_SAMPLES),
             None
         );
         assert_eq!(shell_orientation_about_centre(&topo, &shell), None);
@@ -8026,8 +8376,20 @@ mod tests {
         let lid = cylinder_shell(&mut topo, Point3::new(0.0, 0.0, 49.5), 2.0, 0.5, false)[2];
         let pair = vec![top, lid];
 
-        let below = covered_shell_flux(&topo, &pair, Point3::new(0.0, 0.0, -10.0)).unwrap();
-        let above = covered_shell_flux(&topo, &pair, Point3::new(0.0, 0.0, 60.0)).unwrap();
+        let below = covered_shell_flux(
+            &topo,
+            &pair,
+            Point3::new(0.0, 0.0, -10.0),
+            COVERED_EDGE_SAMPLES,
+        )
+        .unwrap();
+        let above = covered_shell_flux(
+            &topo,
+            &pair,
+            Point3::new(0.0, 0.0, 60.0),
+            COVERED_EDGE_SAMPLES,
+        )
+        .unwrap();
         assert!(below > 0.0 && above < 0.0, "{below} and {above}");
         assert_eq!(shell_orientation_about_centre(&topo, &pair), None);
     }

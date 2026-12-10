@@ -1093,6 +1093,11 @@ fn expand_cone_patch(
 /// A boundary is read from line edges' endpoints, circles' whole carriers
 /// and every other edge's certified span box. An edge without a certified
 /// box, or a range that is not finite, proves nothing.
+///
+/// The range is of the distance as it is computed, so it is widened by a
+/// bound on the rounding of its own arithmetic ([`PLANE_RANGE_ROUNDING`]):
+/// far from the origin a centre's distance rounds by more than a tolerance,
+/// and a range taken from it alone would clear a plane the cavity crosses.
 pub fn cavity_plane_range(
     topo: &Topology,
     cavity: ShellId,
@@ -1102,11 +1107,31 @@ pub fn cavity_plane_range(
     const UNPROVEN: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
 
     let mut range = (f64::INFINITY, f64::NEG_INFINITY);
+    // The largest coordinate any term below is formed from, and the most a
+    // face's formula multiplies one by beyond the normal itself.
+    let (mut extent, mut gain) = (0.0_f64, 1.0_f64);
     for &face_id in topo.shell(cavity)?.faces() {
         let face = topo.face(face_id)?;
         let Some(boundary) = face_boundary_reach(topo, face)? else {
             return Ok(UNPROVEN);
         };
+        extent = boundary
+            .iter()
+            .fold(extent, |extent, piece| extent.max(piece.extent()));
+        let carrier = match face.surface() {
+            FaceSurface::Plane { .. } => 0.0,
+            FaceSurface::Sphere(sphere) => point_extent(sphere.center()) + sphere.radius(),
+            FaceSurface::Torus(torus) => {
+                point_extent(torus.center()) + torus.major_radius() + torus.minor_radius()
+            }
+            FaceSurface::Cylinder(cylinder) => point_extent(cylinder.origin()) + cylinder.radius(),
+            FaceSurface::Cone(cone) => {
+                gain = gain.max(1.0 + 1.0 / cone.half_angle().tan());
+                point_extent(cone.apex())
+            }
+            FaceSurface::Nurbs(_) => 0.0,
+        };
+        extent = extent.max(carrier);
         let at = |p: Point3| crate::dot_normal_point(normal, p) - d;
         let (lo, hi) = match face.surface() {
             FaceSurface::Plane { .. } => {
@@ -1161,17 +1186,39 @@ pub fn cavity_plane_range(
                 if !hull.is_prunable() {
                     return Ok(UNPROVEN);
                 }
+                extent = extent.max(BoundaryReach::Box(hull.aabb()).extent());
                 let (lo, hi) = box_reach(hull.aabb(), normal);
                 (lo - d, hi - d)
             }
         };
         range = (range.0.min(lo), range.1.max(hi));
     }
+    let normal_reach = normal.x().abs() + normal.y().abs() + normal.z().abs();
+    let rounding =
+        PLANE_RANGE_ROUNDING * f64::EPSILON * gain * normal_reach.mul_add(extent, d.abs());
+    let range = (range.0 - rounding, range.1 + rounding);
     if range.0.is_finite() && range.1.is_finite() && range.0 <= range.1 {
         Ok(range)
     } else {
         Ok(UNPROVEN)
     }
+}
+
+/// Rounding allowed for in [`cavity_plane_range`], in units of the machine
+/// epsilon times the largest product its arithmetic forms (the normal's
+/// absolute sum times the largest coordinate, and the plane's offset).
+///
+/// Every bound there is a few dot products, a difference of two of them, a
+/// product with a factor no larger than the normal (times the cotangent of a
+/// cone's half angle, which is counted separately) and a sum: under twenty
+/// roundings of terms that size. At model scale it comes to parts in 1e13 and
+/// decides nothing; at coordinates where one rounding is as large as a
+/// tolerance it keeps the range honest.
+const PLANE_RANGE_ROUNDING: f64 = 64.0;
+
+/// The largest absolute coordinate of a point.
+fn point_extent(p: Point3) -> f64 {
+    p.x().abs().max(p.y().abs()).max(p.z().abs())
 }
 
 /// One piece of a face's boundary, as far as it is certified to reach.
@@ -1182,6 +1229,17 @@ enum BoundaryReach {
     Circle(Point3, Vec3, f64),
     /// A certified box around an edge span.
     Box(Aabb3),
+}
+
+impl BoundaryReach {
+    /// The largest absolute coordinate the piece reaches.
+    fn extent(&self) -> f64 {
+        match *self {
+            Self::Point(p) => point_extent(p),
+            Self::Circle(center, _, radius) => point_extent(center) + radius,
+            Self::Box(aabb) => point_extent(aabb.min).max(point_extent(aabb.max)),
+        }
+    }
 }
 
 /// Every edge of every wire of `face` as what bounds it, or `None` when an
@@ -1343,6 +1401,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Review of #2287: the range is of the signed distance as the kernel
+    /// computes it, rounding included. A unit ball 2^38 from the origin on
+    /// two axes has a centre whose distance from a slanted plane rounds by
+    /// more than the ball's reach past that plane, so a bound taken from the
+    /// rounded centre alone proved the ball clear of a plane it crosses.
+    #[test]
+    fn cavity_plane_range_far_from_the_origin_allows_for_rounding() {
+        use remus_math::mat::Mat4;
+
+        let far = 2.0_f64.powi(38);
+        let centre = Point3::new(far, -far, -0.000_03);
+        let mut topo = Topology::new();
+        let solid = crate::primitives::make_sphere(&mut topo, 1.0, 16).unwrap();
+        let moved = Mat4::translation(centre.x(), centre.y(), centre.z());
+        crate::transform::transform_solid(&mut topo, solid, &moved).unwrap();
+        let shell = topo.solid(solid).unwrap().outer_shell();
+
+        let normal = Vec3::new(0.5, 0.5, 0.5_f64.sqrt());
+        let d = 0.999_975;
+        let (lo, hi) = cavity_plane_range(&topo, shell, normal, d).unwrap();
+        for side in [1.0, -1.0] {
+            let on_ball = crate::dot_normal_point(normal, centre + normal * side) - d;
+            assert!(
+                lo <= on_ball && on_ball <= hi,
+                "{on_ball} outside {lo}..{hi}"
+            );
+        }
+        assert!(
+            lo < 0.0 && hi > 0.0,
+            "the ball crosses the plane: {lo}..{hi}"
+        );
     }
 
     /// A sphere or torus face is bounded by its whole carrier, whatever part

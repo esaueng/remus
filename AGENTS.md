@@ -347,7 +347,7 @@ Quick reference — find the right file for any task:
 | Bit-identity oracle for the ray-cast plane, cylinder and cone hits routed through `remus_math::ray`: the pre-routing functions kept verbatim, on random, tangent, near-tangent, axis- and generator-parallel and in-plane rays at scales 1e-3 to 1e6 (tests) | `classifier/ray_cast/quadric_policy_oracle_tests.rs` |
 | Trim membership of a ray hit on a sphere face bounded by circular arcs on its sphere | `classifier/sphere_patch.rs` |
 | Recognition of bounded rectangular torus patches | `classifier/torus_patch.rs` |
-| Shell assembly (4-phase `BuilderSolid`; among several shells, a closed shell whose corner-fan volume is blind or does not close is filed growth or hole by its surface flux, read only where that reading covers every face (planar faces less their holes, great-circle sphere faces, cylinder and cone faces from their boundary) and holds its sign about every point of the shell's box) | `builder/builder_solid.rs` |
+| Shell assembly (4-phase `BuilderSolid`; among several shells, a closed shell whose corner-fan volume is blind or does not close is filed growth or hole by its surface flux, read only where that reading covers every face (planar faces less their holes, whole hemispheres, cylinder and cone faces from their boundary), agrees at two sample counts and holds its sign about every point of the shell's box) | `builder/builder_solid.rs` |
 | Boolean preflight diagnostics | `diagnostic.rs` |
 | Isolated GFA shape store (deep-copied operands) | `ds/shape_store.rs` |
 | Spatial hash of pave-block endpoints | `ds/pave_vertex_index.rs` |
