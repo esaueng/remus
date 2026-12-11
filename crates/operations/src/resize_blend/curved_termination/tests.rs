@@ -996,7 +996,7 @@ fn knots_an_ulp_apart_are_refused_before_reversal() {
     .unwrap();
     let back = reversed(&curve).unwrap();
     for t in [0.0, 0.25, 0.275, 0.3, 0.6, 1.0] {
-        assert!((back.evaluate(1.0 - t) - curve.evaluate(t)).length() <= 1e-14);
+        assert!((back.evaluate(-t) - curve.evaluate(t)).length() <= 1e-14);
     }
 }
 
@@ -1025,8 +1025,8 @@ fn knots_too_close_for_their_distance_from_zero_are_refused() {
     )
     .unwrap();
     let back = reversed(&near).unwrap();
-    assert_eq!(back.knots(), near.knots());
-    assert!((back.evaluate(1e3 + 0.25) - near.evaluate(1e3 + 0.75)).length() <= 1e-12);
+    assert_eq!(back.domain(), (-1001.0, -1000.0));
+    assert!((back.evaluate(-(1e3 + 0.75)) - near.evaluate(1e3 + 0.75)).length() <= 1e-12);
 }
 
 #[test]
@@ -1145,4 +1145,72 @@ fn a_snap_across_a_bulging_sliver_refuses() {
     let piece = sub_curve(&curve, 0.0, a + 0.5 * h).unwrap();
     let (_, end) = piece.domain();
     assert!((piece.evaluate(end) - p(1.0, 0.0, 0.5)).length() <= 1e-6);
+}
+
+#[test]
+fn a_nearby_trim_cannot_snap_off_a_discontinuous_span() {
+    let curve = NurbsCurve::new(
+        1,
+        vec![0.0, 0.0, 0.5, 0.5, 1.0, 1.0],
+        (0..4)
+            .map(|x| Point3::new(f64::from(x), 0.0, 0.0))
+            .collect(),
+        vec![1.0; 4],
+    )
+    .unwrap();
+    let refusal = sub_curve(&curve, 0.0, 0.5 + 1e-10).unwrap_err();
+    assert!(
+        refusal.0.contains("fully repeated interior knot"),
+        "{refusal}"
+    );
+    let refusal = sub_curve(&curve, 0.5 - 1e-10, 1.0).unwrap_err();
+    assert!(
+        refusal.0.contains("fully repeated interior knot"),
+        "{refusal}"
+    );
+}
+
+#[test]
+fn reversing_a_translated_domain_preserves_short_nonuniform_spans() {
+    let start = 1000.0;
+    let ulp = 2.0_f64.powi(-43);
+    let first_knot = start + 10000.0 * ulp;
+    let second_knot = start + 20000.0 * ulp;
+    let end = 1001.0 + ulp;
+    let curve = NurbsCurve::new(
+        2,
+        vec![start, start, start, first_knot, second_knot, end, end, end],
+        (0..5)
+            .map(|i| Point3::new(f64::from(i), f64::from(u8::from(i == 1)), 0.0))
+            .collect(),
+        vec![1.0; 5],
+    )
+    .unwrap();
+    let back = reversed(&curve).unwrap();
+    for t in [start, start + 6000.0 * ulp, first_knot, second_knot, end] {
+        assert!((back.evaluate(-t) - curve.evaluate(t)).length() <= 1e-12);
+    }
+}
+
+#[test]
+fn identity_certificate_refuses_nonclamped_knots() {
+    let points = [0.0, -1.0 / 3.0, 4.0 / 3.0, 1.0]
+        .map(|x| Point3::new(x, 0.0, 0.0))
+        .to_vec();
+    let unclamped = NurbsCurve::new(
+        3,
+        vec![-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0],
+        points.clone(),
+        vec![1.0; 4],
+    )
+    .unwrap();
+    let clamped = NurbsCurve::new(
+        3,
+        vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        points,
+        vec![1.0; 4],
+    )
+    .unwrap();
+    let refusal = same_curve(&unclamped, &clamped).unwrap_err();
+    assert!(refusal.contains("must be clamped"), "{refusal}");
 }

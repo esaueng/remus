@@ -95,8 +95,7 @@ pub(super) const MIN_KNOT_GAP: f64 = 1e-9;
 const MIN_KNOT_DOMAIN: f64 = 1e-5;
 
 /// Least knot gap of a conditioned knot vector in ulps of its largest knot
-/// magnitude, so reflection (`(a + b) − t`, a few ulps of round-off) and
-/// normalization (`(t − a) / L`) can neither merge nor reorder distinct
+/// magnitude, so normalization (`(t − a) / L`) can neither merge nor reorder distinct
 /// knots of a domain far from the origin.
 const MIN_KNOT_GAP_ULPS: f64 = 64.0;
 
@@ -496,28 +495,11 @@ fn split_at(curve: &NurbsCurve, at: f64) -> Result<(NurbsCurve, NurbsCurve), Ter
     Ok((left, right))
 }
 
-/// `curve` traversed the other way on the same domain, with its end knots
-/// mirrored exactly (`NurbsCurve::reversed` rounds the repeated end knots it
-/// does not clamp, leaving a span a few ulps long at each end).
+/// Traverse the curve in reverse with the parameter map `t → -t`. Negation
+/// exactly preserves every knot interval, including on translated domains.
 pub(super) fn reversed(curve: &NurbsCurve) -> Result<NurbsCurve, TerminationRefusal> {
-    // Conditioned knots keep their gaps, far above an ulp, under reflection.
     curve_conditioned(curve, "a trace curve")?;
-    let (start, end) = (curve.knots()[0], curve.knots()[curve.knots().len() - 1]);
-    #[allow(clippy::float_cmp)]
-    let knots: Vec<f64> = curve
-        .knots()
-        .iter()
-        .rev()
-        .map(|&knot| {
-            if knot == start {
-                end
-            } else if knot == end {
-                start
-            } else {
-                (start + end) - knot
-            }
-        })
-        .collect();
+    let knots = curve.knots().iter().rev().map(|knot| -knot).collect();
     let points: Vec<Point3> = curve.control_points().iter().rev().copied().collect();
     let weights: Vec<f64> = curve.weights().iter().rev().copied().collect();
     NurbsCurve::new(curve.degree(), knots, points, weights)
@@ -590,6 +572,14 @@ fn snap_certified(curve: &NurbsCurve, at: f64, knot: f64) -> Result<(), Terminat
         return Ok(());
     }
     let degree = curve.degree();
+    if knot > start
+        && knot < end
+        && curve.knots().iter().filter(|&&value| value == knot).count() > degree
+    {
+        // The two one-sided endpoints need not coincide. A bound on the
+        // sliver alone cannot protect a trim retaining the opposite side.
+        return refuse("a cut cannot snap across a fully repeated interior knot");
+    }
     let after = at > knot;
     let piece = if after {
         if knot == start {
@@ -657,11 +647,15 @@ fn normalized(curve: &NurbsCurve) -> Result<NurbsCurve, TerminationRefusal> {
     if !(length.is_finite() && length > 0.0) {
         return refuse("a trace curve has an empty domain");
     }
-    let knots = curve
-        .knots()
-        .iter()
-        .map(|knot| ((knot - start) / length).clamp(0.0, 1.0))
-        .collect();
+    let knots = curve.knots();
+    let order = curve.degree() + 1;
+    #[allow(clippy::float_cmp)]
+    let clamped = knots[..order].iter().all(|knot| *knot == start)
+        && knots[knots.len() - order..].iter().all(|knot| *knot == end);
+    if !clamped {
+        return refuse("a trace curve must be clamped for the identity certificate");
+    }
+    let knots = knots.iter().map(|knot| (knot - start) / length).collect();
     // Weights only matter up to a common factor: bring the largest to one.
     let largest = curve.weights().iter().copied().fold(0.0_f64, f64::max);
     NurbsCurve::new(
