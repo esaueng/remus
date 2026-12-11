@@ -2510,9 +2510,10 @@ fn assemble(
                 // that reading answers reads as before, and its refusal
                 // stands whenever this one does not answer.
                 Err(error) => {
+                    let axial = sharp::has_exact_axis(section, [first, second]);
                     let mut reachable = BTreeSet::new();
                     for &third in &thirds {
-                        if !sharp::misses(section, bound, carrier(third)?.local(anchor)) {
+                        if !sharp::misses(section, bound, carrier(third)?.local(anchor), axial) {
                             reachable.insert(third);
                         }
                     }
