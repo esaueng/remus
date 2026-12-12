@@ -11,7 +11,7 @@ use crate::vec::Point3;
 struct BvhNode {
     /// Bounding box of this node.
     aabb: Aabb3,
-    /// For leaf nodes: the index of the primitive. For internal nodes: `usize::MAX`.
+    /// Caller-supplied primitive ID for leaves. Ignored for internal nodes.
     primitive: usize,
     /// Index of the left child. `usize::MAX` for leaf nodes.
     left: usize,
@@ -19,6 +19,12 @@ struct BvhNode {
     /// followed by their right child, then the left subtree. This keeps
     /// right-first traversal in array order without a per-query stack.
     end: usize,
+}
+
+impl BvhNode {
+    const fn is_leaf(&self) -> bool {
+        self.left == usize::MAX
+    }
 }
 
 /// A flat-array AABB tree for spatial queries.
@@ -69,7 +75,7 @@ impl Bvh {
                 idx = node.end;
                 continue;
             }
-            if node.primitive != usize::MAX {
+            if node.is_leaf() {
                 results.push(node.primitive);
             }
             idx += 1;
@@ -134,7 +140,10 @@ impl Bvh {
             if node_dist >= best_dist {
                 continue;
             }
-            if node.primitive == usize::MAX {
+            if node.is_leaf() {
+                best_id = Some(node.primitive);
+                best_dist = node_dist;
+            } else {
                 // Visit closer child first for better pruning.
                 let dl = self.nodes[node.left].aabb.distance_squared_to_point(point);
                 let dr = self.nodes[idx + 1].aabb.distance_squared_to_point(point);
@@ -145,9 +154,6 @@ impl Bvh {
                     stack.push(node.left);
                     stack.push(idx + 1);
                 }
-            } else {
-                best_id = Some(node.primitive);
-                best_dist = node_dist;
             }
         }
 
@@ -183,7 +189,13 @@ impl Bvh {
             if node_dist >= best_dist {
                 continue;
             }
-            if node.primitive == usize::MAX {
+            if node.is_leaf() {
+                let actual_dist = distance_sq(node.primitive);
+                if actual_dist < best_dist {
+                    best_dist = actual_dist;
+                    best_id = Some(node.primitive);
+                }
+            } else {
                 let dl = self.nodes[node.left].aabb.distance_squared_to_point(point);
                 let dr = self.nodes[idx + 1].aabb.distance_squared_to_point(point);
                 if dl < dr {
@@ -192,12 +204,6 @@ impl Bvh {
                 } else {
                     stack.push(node.left);
                     stack.push(idx + 1);
-                }
-            } else {
-                let actual_dist = distance_sq(node.primitive);
-                if actual_dist < best_dist {
-                    best_dist = actual_dist;
-                    best_id = Some(node.primitive);
                 }
             }
         }
@@ -363,6 +369,23 @@ mod tests {
         assert_eq!(
             bvh.query_closest_with_distance(tie, &|i| boxes[i].1.distance_squared_to_point(tie)),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn primitive_ids_use_the_full_usize_range() {
+        let entry = make_box(usize::MAX, 0.0, 0.0, 0.0, 1.0);
+        let bvh = Bvh::build(&[entry, make_box(0, 3.0, 3.0, 3.0, 1.0)]);
+        let origin = entry.1.center();
+        assert_eq!(bvh.query_overlap(&entry.1), [usize::MAX]);
+        assert_eq!(
+            bvh.query_ray(origin, crate::vec::Vec3::new(1.0, 0.0, 0.0)),
+            [usize::MAX]
+        );
+        assert_eq!(bvh.query_closest(origin), Some(usize::MAX));
+        assert_eq!(
+            bvh.query_closest_with_distance(origin, &|_| 0.0),
+            Some(usize::MAX)
         );
     }
 
