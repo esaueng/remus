@@ -136,6 +136,16 @@ pub(super) fn leaves_short_piece(
     })
 }
 
+/// How far, as a fraction of the step to the next station, the column a
+/// walked piece gains beside an exact run is carried along the run
+/// ([`RunForm::tangent_step`]).
+pub(super) const TANGENT_STEP: f64 = 0.01;
+
+/// The largest turn (radians) round a torus's axis of that column. The
+/// carried column leaves the torus by about half the turn's square,
+/// relative to its size: 5e-9 at most.
+pub(super) const TANGENT_TURN: f64 = 1e-4;
+
 /// One run of sections, `start..=end`, on a closed form.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ExactRun {
@@ -375,6 +385,45 @@ impl RunForm {
                 ..
             } => FaceSurface::Torus(ToroidalSurface::with_axis(center, major, minor, axis)?),
         })
+    }
+
+    /// The direction the band's sections sweep along at `point`: a tangent
+    /// of the band at every point of every one of its sections, across that
+    /// section. It is the cylinder's axis, or for a torus the turn of
+    /// `point` round the axis; either is affine in `point`, so it maps a
+    /// section's rational arc onto its control points with the arc's
+    /// weights (`walked_band`).
+    pub(super) fn march_field(&self, point: Point3) -> Vec3 {
+        match *self {
+            Self::Cylinder { axis, .. } => axis,
+            Self::Torus { center, axis, .. } => axis.cross(point - center),
+        }
+    }
+
+    /// The step along [`Self::march_field`] that carries the section centred
+    /// at `center` [`TANGENT_STEP`] of the way toward `toward`, measured
+    /// along the field, and round a torus by at most [`TANGENT_TURN`]. `None`
+    /// when the field does not run toward `toward` (within 60°) or the move
+    /// would be shorter than ten times `linear`, which the mesh does not
+    /// resolve: a walk whose next station is that close (a band wrapping a
+    /// round barely larger than itself) keeps its chord.
+    pub(super) fn tangent_step(&self, center: Point3, toward: Point3, linear: f64) -> Option<f64> {
+        let field = self.march_field(center);
+        let speed = field.length();
+        let chord = toward - center;
+        if speed <= 0.0 || !speed.is_finite() {
+            return None;
+        }
+        let along = chord.dot(field) / speed;
+        if along.abs() < 0.5 * chord.length() {
+            return None;
+        }
+        let mut step = TANGENT_STEP * along / speed;
+        if matches!(self, Self::Torus { .. }) {
+            // The field's turn round the axis is the step itself.
+            step = step.clamp(-TANGENT_TURN, TANGENT_TURN);
+        }
+        (step.abs() * speed >= 10.0 * linear).then_some(step)
     }
 
     /// The contact edge on side `k` from `from` to `to`, passing `through`
@@ -867,6 +916,148 @@ mod tests {
             assert!(corner.y().abs() < 1e-12);
             assert!(((corner - Point3::new(26.0, 0.0, 14.0)).length() - 4.0).abs() < 1e-12);
         }
+    }
+
+    /// The fillet cylinder of the planes `y = −1` and `z = 1` (outward
+    /// normals −y and +z), its centre line the x axis.
+    fn straight() -> RunForm {
+        RunForm::Cylinder {
+            origin: Point3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(1.0, 0.0, 0.0),
+            radius: 1.0,
+            normals: [Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)],
+            edge_point: Point3::new(0.0, -1.0, 1.0),
+        }
+    }
+
+    /// `form`'s section level with `center`, then moved by `drift` (a
+    /// walked section turning off the run).
+    fn walked(form: &RunForm, center: Point3, drift: Vec3) -> CircSection {
+        let mut placed = section(center);
+        assert!(form.place(&mut placed));
+        placed.p1 = placed.p1 + drift;
+        placed.p2 = placed.p2 + drift;
+        placed.center = placed.center + drift;
+        placed
+    }
+
+    /// The largest angle (radians) between `surface`'s normal at `v` and
+    /// `normal_at` of the point there, over its sections' arc.
+    fn worst_turn(
+        surface: &remus_math::nurbs::surface::NurbsSurface,
+        v: f64,
+        normal_at: impl Fn(Point3) -> Vec3,
+    ) -> f64 {
+        [0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0]
+            .iter()
+            .map(|&u| {
+                let normal = surface.normal(u, v).unwrap();
+                let exact = normal_at(surface.evaluate(u, v)).normalize().unwrap();
+                normal.cross(exact).length()
+            })
+            .fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn a_walked_piece_leaves_a_cylinder_run_along_it() {
+        let form = straight();
+        // The run ends at x = 0; the walk turns off it after that.
+        let span = [
+            walked(&form, Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0)),
+            walked(
+                &form,
+                Point3::new(0.5, 0.0, 0.0),
+                Vec3::new(0.0, 0.01, 0.02),
+            ),
+            walked(
+                &form,
+                Point3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.04, 0.08),
+            ),
+        ];
+        let radial = |point: Point3| Vec3::new(0.0, point.y(), point.z());
+        let linear = crate::walker::approximate_blend_surface_linear_v(&span).unwrap();
+        // The chord to the next station creases against the cylinder.
+        assert!(worst_turn(&linear, 0.0, radial) > 1e-3);
+        let band = super::super::walked_band(&span, [Some(&form), None], 1e-7)
+            .unwrap()
+            .unwrap();
+        assert_eq!((band.lead, band.columns), (1, 4));
+        assert_eq!(
+            [0, 1, 2].map(|local| band.station(local).to_bits()),
+            [0.0_f64, 2.0 / 3.0, 1.0].map(f64::to_bits)
+        );
+        // G1 at the shared circle, contacts included.
+        assert!(worst_turn(&band.surface, 0.0, radial) < 1e-12);
+        // The carried column is the cylinder's own section, a hundredth of
+        // the way to the next station, its contacts on the run's planes.
+        let rows = band.surface.control_points();
+        assert!((rows[0][1] - Point3::new(0.005, -1.0, 0.0)).length() < 1e-15);
+        assert!((rows[2][1] - Point3::new(0.005, 0.0, 1.0)).length() < 1e-15);
+        assert_eq!(
+            band.surface.weights()[1][1].to_bits(),
+            band.surface.weights()[1][0].to_bits()
+        );
+        // The contacts are the surface's boundary rows, through every
+        // section at its station.
+        for (local, section) in span.iter().enumerate() {
+            let at = band.station(local);
+            assert!((band.contacts[0].evaluate(at) - section.p1).length() < 1e-15);
+            assert!((band.contacts[1].evaluate(at) - section.p2).length() < 1e-15);
+        }
+        // Without an exact neighbour the piece is built as before.
+        assert!(
+            super::super::walked_band(&span, [None, None], 1e-7)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_walked_piece_reaches_a_torus_run_along_it() {
+        let form = horn();
+        let hub = Point3::new(26.0, 2.0, 14.0);
+        let axis = Vec3::new(0.0, 1.0, 0.0);
+        // The walk arrives at the run, which starts a quarter turn round.
+        let on = |level: f64| form.at_level(level);
+        let span = [
+            walked(&form, on(2.2), Vec3::new(0.03, -0.01, 0.05)),
+            walked(&form, on(2.6), Vec3::new(0.0, 0.0, 0.01)),
+            walked(&form, on(3.0), Vec3::new(0.0, 0.0, 0.0)),
+        ];
+        // The torus's outward normal: away from the tube's centre circle.
+        let tube = |point: Point3| {
+            let offset = point - hub;
+            let radial = (offset - axis * offset.dot(axis)).normalize().unwrap();
+            point - (hub + radial * 2.0)
+        };
+        let band = super::super::walked_band(&span, [None, Some(&form)], 1e-7)
+            .unwrap()
+            .unwrap();
+        assert_eq!((band.lead, band.columns), (0, 4));
+        assert_eq!(
+            [0, 1, 2].map(|local| band.station(local).to_bits()),
+            [0.0_f64, 1.0 / 3.0, 1.0].map(f64::to_bits)
+        );
+        for (local, section) in span.iter().enumerate() {
+            let at = band.station(local);
+            assert!((band.contacts[0].evaluate(at) - section.p1).length() < 1e-14);
+            assert!((band.contacts[1].evaluate(at) - section.p2).length() < 1e-14);
+            assert!((band.surface.evaluate(0.0, at) - section.p1).length() < 1e-14);
+        }
+        // The last span is 2e-4 long beside coordinates near 30, so its
+        // derivative carries their rounding (3.5e-12 measured).
+        let turn = worst_turn(&band.surface, 1.0, tube);
+        assert!(turn < 1e-10, "{turn}");
+        // The carried column turns 1e-4 round the axis at most, so its
+        // contacts stay within 1e-8 of the plane and the wall.
+        let rows = band.surface.control_points();
+        let plane_contact = rows[0][2];
+        assert!(plane_contact.y().abs() < 1e-12);
+        let wall_contact = rows[2][2] - hub;
+        let wall = wall_contact - axis * wall_contact.dot(axis);
+        assert!((wall.length() - 4.0).abs() < 1e-7);
+        assert!((rows[2][2] - rows[2][3]).length() > 1e-5);
     }
 
     #[test]

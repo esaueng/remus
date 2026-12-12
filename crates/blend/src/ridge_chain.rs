@@ -30,12 +30,16 @@
 //! the ball sweeps round the cylinder's axis. Each such run, wherever it
 //! falls along the march, is stored as that exact face, trimmed along lines
 //! or arcs on its supports, and the walked stretches meet it on the circle
-//! it starts or ends on (`exact_runs`).
+//! it starts or ends on (`exact_runs`). A walked stretch beside a run gains
+//! one station next to that circle, the circle carried a short way along
+//! the run, so it leaves the circle tangent to the exact face (G1) instead
+//! of along the chord to its next station (`walked_band`).
 //!
 //! A chamfer is the ruled surface between the contacts of the ball whose
 //! chord it is, which sets back the requested distance from a right-angled
 //! edge and runs out with the fillet's contacts.
 
+use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::traits::ParametricSurface;
 use remus_math::vec::{Point3, Vec3};
@@ -64,7 +68,7 @@ use crate::rail_chain::{
 use crate::section::CircSection;
 use crate::spine::Spine;
 use crate::trimmer::{self, CutPiece};
-use crate::walker::{Walker, WalkerConfig, approximate_blend_surface_linear_v};
+use crate::walker::{Walker, WalkerConfig, approximate_blend_surface_linear_v, section_arc};
 use crate::{BlendError, BlendFaceOrigins, BlendResult};
 
 mod exact_runs;
@@ -493,6 +497,22 @@ fn blend_one(
     };
     let count = sections.len();
     let pieces = band_pieces(&runs, count);
+    // A walked piece beside an exact run leaves their shared circle along
+    // the run's own tangent (`walked_band`), with contacts of its own; one
+    // with no exact neighbour is built as before, on the band's contact
+    // polylines.
+    let meeting = pieces
+        .iter()
+        .enumerate()
+        .map(|(index, piece)| {
+            let before = index.checked_sub(1).and_then(|i| pieces[i].form.as_ref());
+            let after = pieces.get(index + 1).and_then(|next| next.form.as_ref());
+            if piece.form.is_some() || (before.is_none() && after.is_none()) {
+                return Ok(None);
+            }
+            walked_band(&sections[piece.start..=piece.end], [before, after], linear)
+        })
+        .collect::<Result<Vec<_>, BlendError>>()?;
 
     #[allow(clippy::cast_precision_loss)]
     let station = |index: usize| index as f64 / (count - 1) as f64;
@@ -517,10 +537,11 @@ fn blend_one(
     let current = |replacements: &remus_math::det_hash::DetHashMap<FaceId, FaceId>,
                    face: FaceId| replacements.get(&face).copied().unwrap_or(face);
     let pick = |section: &CircSection, k: usize| if k == 0 { section.p1 } else { section.p2 };
-    let piece_of = |from: usize| -> Option<&Piece> {
+    let piece_of = |from: usize| -> Option<(usize, &Piece)> {
         pieces
             .iter()
-            .find(|piece| piece.start <= from && from < piece.end)
+            .enumerate()
+            .find(|(_, piece)| piece.start <= from && from < piece.end)
     };
 
     // Each side's faces, in march order: each run ends where the next one
@@ -608,7 +629,8 @@ fn blend_one(
                     vertices[k].insert(to, split);
                     split
                 };
-                let piece = piece_of(from).ok_or(BlendError::TrimmingFailure { face: original })?;
+                let (index, piece) =
+                    piece_of(from).ok_or(BlendError::TrimmingFailure { face: original })?;
                 let edge = match &piece.form {
                     Some(form) => form.contact_edge(
                         topo,
@@ -617,13 +639,25 @@ fn blend_one(
                         to_v,
                         pick(&sections[usize::midpoint(from, to)], k),
                     )?,
-                    None => add_certified_curve_edge(
-                        topo,
-                        from_v,
-                        to_v,
-                        EdgeCurve::NurbsCurve(contacts[k].clone()),
-                        (station(from), station(to)),
-                    )?,
+                    None => match &meeting[index] {
+                        Some(band) => add_certified_curve_edge(
+                            topo,
+                            from_v,
+                            to_v,
+                            EdgeCurve::NurbsCurve(band.contacts[k].clone()),
+                            (
+                                band.station(from - piece.start),
+                                band.station(to - piece.start),
+                            ),
+                        )?,
+                        None => add_certified_curve_edge(
+                            topo,
+                            from_v,
+                            to_v,
+                            EdgeCurve::NurbsCurve(contacts[k].clone()),
+                            (station(from), station(to)),
+                        )?,
+                    },
                 };
                 run_edges.push(edge);
                 segments[k].push((from, to, edge, original));
@@ -838,16 +872,24 @@ fn blend_one(
         let (surface, reversed) = match &piece.form {
             None => {
                 let span = &sections[piece.start..=piece.end];
-                let band = match blend {
-                    RidgeBlend::Fillet(_) => {
+                let band = match (blend, &meeting[index]) {
+                    (RidgeBlend::Fillet(_), Some(band)) => FaceSurface::Nurbs(band.surface.clone()),
+                    (RidgeBlend::Fillet(_), None) => {
                         FaceSurface::Nurbs(approximate_blend_surface_linear_v(span)?)
                     }
-                    RidgeBlend::Chamfer(_) => FaceSurface::Nurbs(ruled_band(span)?),
+                    (RidgeBlend::Chamfer(_), _) => FaceSurface::Nurbs(ruled_band(span)?),
                 };
                 let walked = span.len();
                 let middle = &span[walked / 2];
                 #[allow(clippy::cast_precision_loss)]
-                let (u, v) = (0.5, (walked / 2) as f64 / (walked - 1) as f64);
+                let (u, v) = (
+                    0.5,
+                    meeting[index]
+                        .as_ref()
+                        .map_or((walked / 2) as f64 / (walked - 1) as f64, |band| {
+                            band.station(walked / 2)
+                        }),
+                );
                 let point = band.evaluate(u, v).ok_or_else(trim_failure)?;
                 let ridge_point = spine.evaluate(topo, middle.t * length)?;
                 let toward_ridge = band.normal(u, v).dot(ridge_point - point) > 0.0;
@@ -978,6 +1020,137 @@ fn end_edge(
         }
         RidgeBlend::Chamfer(_) => Ok(Some(topo.add_edge(Edge::new(from, to, EdgeCurve::Line)))),
     }
+}
+
+/// A walked piece of a fillet band beside an exact run, with a column
+/// inserted next to each circle it shares with one ([`walked_band`]).
+struct MeetingBand {
+    surface: NurbsSurface,
+    /// Side 0's and side 1's contact curves, the surface's boundary rows.
+    contacts: [NurbsCurve; 2],
+    /// Columns inserted after the piece's first section: 0 or 1.
+    lead: usize,
+    /// The piece's sections.
+    sections: usize,
+    /// The surface's columns in all: the sections and those inserted.
+    columns: usize,
+}
+
+impl MeetingBand {
+    /// The parameter, on the surface and its contacts, of the piece's
+    /// section `local` (counted from the piece's start).
+    #[allow(clippy::cast_precision_loss)]
+    fn station(&self, local: usize) -> f64 {
+        let column = if local == 0 {
+            0
+        } else if local + 1 == self.sections {
+            self.columns - 1
+        } else {
+            local + self.lead
+        };
+        column as f64 / (self.columns - 1) as f64
+    }
+}
+
+/// The walked surface of a fillet band's piece `span` that meets an exact
+/// run where it starts (`meets[0]`), where it ends (`meets[1]`), or both;
+/// `None` when no end gets a column ([`exact_runs::RunForm::tangent_step`]).
+///
+/// A walked surface linear between stations leaves the circle it shares
+/// with a run along the chord to the next station, a crease of about half a
+/// station's turn against the run's exact face, which the public G1 query
+/// reads as a sharp edge. Next to each such circle this one has one more
+/// column: the circle's own control column moved a short step along the
+/// run's [`exact_runs::RunForm::march_field`], with the same weights. The
+/// field is affine, so the moved column is the circle carried along it, and
+/// the span between them leaves every point of the circle along the field
+/// there: a tangent of the exact face across the circle, so the two meet
+/// G1. Along a cylinder the moved column is the cylinder's own section; round
+/// a torus it is a section turned by at most [`exact_runs::TANGENT_TURN`],
+/// sheared off the torus by at most 5e-9 of its size. The crease the chord
+/// made moves to the inserted station, inside the walked face, where it is
+/// no larger than before. The surface stays linear in V and its contact
+/// rows are polylines (side rows weigh 1), the contacts the supports are
+/// trimmed along: the field lies in the run's support planes (a cylinder's
+/// axis in both, a torus's turn in its plane), so the contact stays on a
+/// plane it starts on.
+///
+/// # Errors
+///
+/// Fewer than two sections, or a NURBS construction failure.
+fn walked_band(
+    span: &[CircSection],
+    meets: [Option<&exact_runs::RunForm>; 2],
+    linear: f64,
+) -> Result<Option<MeetingBand>, BlendError> {
+    let n = span.len();
+    if n < 2 {
+        return Err(BlendError::Math(remus_math::MathError::EmptyInput));
+    }
+    // Each section's control column, start / apex / end, with weights.
+    let mut columns: Vec<[(Point3, f64); 3]> = span
+        .iter()
+        .map(|section| {
+            let (start, apex, end, weight) = section_arc(section);
+            [(start, 1.0), (apex, weight), (end, 1.0)]
+        })
+        .collect();
+    // The steps along each end's run, from the end section toward its
+    // neighbour.
+    let steps = [
+        meets[0].and_then(|form| form.tangent_step(span[0].center, span[1].center, linear)),
+        meets[1].and_then(|form| form.tangent_step(span[n - 1].center, span[n - 2].center, linear)),
+    ];
+    let carried = |form: &exact_runs::RunForm, column: &[(Point3, f64); 3], step: f64| {
+        column.map(|(point, weight)| (point + form.march_field(point) * step, weight))
+    };
+    let lead = match (meets[0], steps[0]) {
+        (Some(form), Some(step)) => {
+            let column = carried(form, &columns[0], step);
+            columns.insert(1, column);
+            1
+        }
+        _ => 0,
+    };
+    if let (Some(form), Some(step)) = (meets[1], steps[1]) {
+        let last = columns.len() - 1;
+        let column = carried(form, &columns[last], step);
+        columns.insert(last, column);
+    } else if lead == 0 {
+        return Ok(None);
+    }
+    let count = columns.len();
+    let mut knots = vec![0.0; 2];
+    for i in 1..count - 1 {
+        #[allow(clippy::cast_precision_loss)]
+        knots.push(i as f64 / (count - 1) as f64);
+    }
+    knots.extend([1.0; 2]);
+    let rows: Vec<Vec<Point3>> = (0..3)
+        .map(|row| columns.iter().map(|column| column[row].0).collect())
+        .collect();
+    let weights: Vec<Vec<f64>> = (0..3)
+        .map(|row| columns.iter().map(|column| column[row].1).collect())
+        .collect();
+    let contacts = [
+        NurbsCurve::new(1, knots.clone(), rows[0].clone(), vec![1.0; count])?,
+        NurbsCurve::new(1, knots.clone(), rows[2].clone(), vec![1.0; count])?,
+    ];
+    let surface = NurbsSurface::new(
+        2,
+        1,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        knots,
+        rows,
+        weights,
+    )?;
+    Ok(Some(MeetingBand {
+        surface,
+        contacts,
+        lead,
+        sections: n,
+        columns: count,
+    }))
 }
 
 /// The ruled surface between the two contacts of every section, linear
