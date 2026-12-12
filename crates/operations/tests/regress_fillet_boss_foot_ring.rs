@@ -160,7 +160,6 @@ fn the_front_face_moves_with_the_boss_in_place() {
         let context = format!("move by {distance}");
         let mut topo = Topology::new();
         let solid = part(&mut topo, 0.0);
-        let faces = solid_faces(&topo, solid).unwrap().len();
         let front = front_face(&topo, solid, 0.0).expect("front face");
         let moved = move_faces(&mut topo, solid, &[front], distance)
             .unwrap_or_else(|error| panic!("{context} refused: {error}"));
@@ -171,10 +170,18 @@ fn the_front_face_moves_with_the_boss_in_place() {
         );
         assert_boss_in_place(&topo, moved, &context);
         assert!(front_face(&topo, moved, -distance).is_some(), "{context}");
-        assert_eq!(solid_faces(&topo, moved).unwrap().len(), faces, "{context}");
 
         let mut reference_topo = Topology::new();
         let reference = part(&mut reference_topo, -distance);
+        // As many faces as the part built there: with the front face 10 in,
+        // the top edge's R2 band touches the block top and the front seam's
+        // round together and keeps that run as an exact torus (#2298), a
+        // face the part at the original plane does not have.
+        assert_eq!(
+            solid_faces(&topo, moved).unwrap().len(),
+            solid_faces(&reference_topo, reference).unwrap().len(),
+            "{context}"
+        );
         let expected = solid_volume(&reference_topo, reference, 0.01).unwrap();
         let actual = solid_volume(&topo, moved, 0.01).unwrap();
         assert!(
