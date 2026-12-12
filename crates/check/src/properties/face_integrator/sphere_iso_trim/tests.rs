@@ -616,3 +616,97 @@ fn the_split_octant_was_charged_past_its_certificate_on_sample_longitudes() {
         old.area
     );
 }
+
+// --- The #2318 review. ---
+
+/// Review finding 1: on a unit sphere, the patch `x ≥ 1.65e-12`,
+/// `z ≥ sin(−1.2)`, its latitude edge first. The circle `x = δ` passes for
+/// a meridian, and its arc runs `π + 2.4` over the north pole; snapping it
+/// to `x = 0` adds about 9.1e-12 of area. Charged over `π`, its departure
+/// summed to 5.5e-12 against the 6.07e-12 budget, certifying a 1.5e-12
+/// error; charged over its arc, it falls back.
+#[test]
+fn a_major_arc_is_charged_over_its_length() {
+    let ball = unit();
+    let (delta, low) = (1.65e-12, -1.2f64);
+    let (s, rho) = (low.sin(), low.cos());
+    let y = (rho * rho - delta * delta).sqrt();
+    let (west, east) = (Point3::new(delta, -y, s), Point3::new(delta, y, s));
+    let rim = Circle3D::new(Point3::new(0.0, 0.0, s), Vec3::new(0.0, 0.0, 1.0), rho).unwrap();
+    let wall = Circle3D::new(
+        Point3::new(delta, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        (1.0 - delta * delta).sqrt(),
+    )
+    .unwrap();
+    let (topo, id) = face_on(&ball, &[(west, rim), (east, wall)]);
+    let face = topo.face(id).unwrap();
+    assert!(
+        integrate::<false>(&topo, face, &ball, rule(), 1.0)
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// Its control: the same patch on `x = 0`, the half cap `π (1 + sin 1.2)`.
+#[test]
+fn the_half_cap_on_its_meridian_reads_its_closed_form() {
+    let ball = unit();
+    let low = -1.2f64;
+    let (s, rho) = (low.sin(), low.cos());
+    let (west, east) = (Point3::new(0.0, -rho, s), Point3::new(0.0, rho, s));
+    let rim = Circle3D::new(Point3::new(0.0, 0.0, s), Vec3::new(0.0, 0.0, 1.0), rho).unwrap();
+    let wall = Circle3D::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), 1.0).unwrap();
+    let (topo, id) = face_on(&ball, &[(west, rim), (east, wall)]);
+    let face = topo.face(id).unwrap();
+    let reading = integrate::<false>(&topo, face, &ball, rule(), 1.0)
+        .unwrap()
+        .unwrap();
+    assert_within(reading.area, PI * (1.0 - s), 1e-12, "half cap");
+}
+
+/// The exact unit octant with its incoming meridian (at `π/2`) built with
+/// evaluation axes `+y`, `+z` and the stored normal `+x` turned `turn`
+/// toward `+y`.
+fn octant_with_turned_normal(turn: f64) -> Option<FaceContribution> {
+    let ball = unit();
+    let upright = Circle3D::with_axes(
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(turn.cos(), turn.sin(), 0.0),
+        1.0,
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    )
+    .unwrap();
+    let east = Circle3D::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 1.0).unwrap();
+    let down = Circle3D::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), 1.0).unwrap();
+    let (topo, id) = face_on(
+        &ball,
+        &[
+            (Point3::new(1.0, 0.0, 0.0), east),
+            (Point3::new(0.0, 1.0, 0.0), upright),
+            (Point3::new(0.0, 0.0, 1.0), down),
+        ],
+    );
+    let face = topo.face(id).unwrap();
+    integrate::<false>(&topo, face, &ball, rule(), 1.0).unwrap()
+}
+
+/// Review finding 2: the stored normal turned `1e-8` from the meridian's
+/// evaluation axes. The trim the curve evaluates stays on the meridian at
+/// `π/2`; read from the stored normal, the polygon put it at `π/2 + 1e-8`
+/// and the octant read 6.4e-9 high with no departure charged. The plane is
+/// now the axes' own, and the octant reads `π/2`.
+#[test]
+fn a_meridian_is_read_in_the_plane_it_evaluates() {
+    for turn in [0.0, 1e-8] {
+        let reading = octant_with_turned_normal(turn);
+        assert!(reading.is_some(), "turn {turn:e}: fell back");
+        assert_within(
+            reading.unwrap().area,
+            FRAC_PI_2,
+            1e-12,
+            &format!("turn {turn:e}"),
+        );
+    }
+}

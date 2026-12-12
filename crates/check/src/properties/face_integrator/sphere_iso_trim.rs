@@ -29,9 +29,10 @@
 //!
 //! - Each edge is an exact circle (an ellipse, however round, has an
 //!   eccentricity nothing here measures), a latitude or a meridian of the
-//!   frame, measured on its stored circle. A circle's departure from the iso-line it is read as
-//!   (its normal's tilt, its centre's offset, its radius off the sphere)
-//!   moves the face's area by at most that departure times the line's
+//!   frame, measured on the circle it evaluates (its axes' plane, not its
+//!   stored normal). A circle's departure from the iso-line it is read as
+//!   (its plane's tilt, its centre's offset, its radius off the sphere)
+//!   moves the face's area by at most that departure times the arc's
 //!   angular length, to first order; the polygon's segments that are not
 //!   exactly axis-parallel (sampling rounding) move it by at most
 //!   `|Δu| |Δv|` each, and the rounding of each chart coordinate moves it by
@@ -141,10 +142,16 @@ impl Ring {
 
 /// `curve` as a circle lying on `sphere`, or `None` when it is no such
 /// circle.
+///
+/// The circle is the one the curve evaluates: its plane is its evaluation
+/// axes' span, whatever normal it stores, and axes off orthonormal make it
+/// an ellipse whose radius strays by at most that defect, charged as lying
+/// off the sphere (#2318 review: a stored normal turned `1e-8` from the
+/// axes' read the meridian it bounds `1e-8` off, 6.4e-9 of an octant).
 fn ring(curve: &EdgeCurve, sphere: &SphericalSurface) -> Option<Ring> {
     let reach = sphere.radius();
-    let (centre, normal, radius) = match curve {
-        EdgeCurve::Circle(c) => (c.center(), c.normal(), c.radius()),
+    let (centre, (x, y), radius) = match curve {
+        EdgeCurve::Circle(c) => (c.center(), (c.u_axis(), c.v_axis()), c.radius()),
         // An ellipse, even one whose semiaxes agree to the tolerance, has
         // an eccentricity no departure here measures (#2308 re-check).
         EdgeCurve::Ellipse(_)
@@ -153,12 +160,16 @@ fn ring(curve: &EdgeCurve, sphere: &SphericalSurface) -> Option<Ring> {
         | EdgeCurve::Hyperbola(_)
         | EdgeCurve::Parabola(_) => return None,
     };
-    let normal = normal.normalize().ok()?;
+    let normal = x.cross(y).normalize().ok()?;
+    // The singular values of the axes stray from 1 by at most this.
+    let defect = (x.dot(x) - 1.0).abs() + (y.dot(y) - 1.0).abs() + 2.0 * x.dot(y).abs();
     let offset = (centre - sphere.center()) * reach.recip();
     let radius = radius / reach;
     // On the sphere: centred on the sphere's diameter along its normal, at
     // the radius that diameter's section has there.
-    let off_sphere = offset.cross(normal).length() + (radius.hypot(offset.length()) - 1.0).abs();
+    let off_sphere = offset.cross(normal).length()
+        + (radius.hypot(offset.length()) - 1.0).abs()
+        + radius * defect;
     (off_sphere <= 2.0 * ISO_TOL).then_some(Ring {
         normal,
         offset,
@@ -437,24 +448,32 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
     if !face.inner_wires().is_empty() {
         return Ok(None);
     }
+    // Each edge's circle and its arc's angular extent: one turn where the
+    // edge stores no domain, which no arc exceeds.
     let mut rings = Vec::new();
+    let mut extents = Vec::new();
     for oriented in topo.wire(face.outer_wire())?.edges() {
-        match ring(topo.edge(oriented.edge())?.curve(), sphere) {
+        let edge = topo.edge(oriented.edge())?;
+        match ring(edge.curve(), sphere) {
             Some(r) => rings.push(r),
             None => return Ok(None),
         }
+        extents.push(edge.strict_domain().map_or(TAU, |(t0, t1)| (t1 - t0).abs()));
     }
     let Some(axis) = iso_axis(&rings) else {
         return Ok(None);
     };
-    // Each edge's departure from its iso-line, times that line's angular
-    // length, bounds what reading it as the line moves the area.
+    // Each edge's departure from its iso-line, times its arc's angular
+    // length, bounds what reading it as the line moves the area: a meridian
+    // arc may run past a pole for more than a half turn (#2318 review: an arc
+    // of `π + 2.4` charged over `π` passed a 1.5e-12 error), a latitude's
+    // never exceeds a turn.
     let mut departure = 0.0;
     // Each edge's meridian normal, `None` on a latitude.
     let mut meridians = Vec::with_capacity(rings.len());
-    for r in &rings {
+    for (r, &extent) in rings.iter().zip(&extents) {
         if let Some(d) = r.meridian_departure(axis) {
-            departure += PI * d;
+            departure += extent.max(PI) * d;
             meridians.push(Some(r.normal));
         } else if let Some(d) = r.latitude_departure(axis)
             && r.radius >= MIN_COLATITUDE.sin()
