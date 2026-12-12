@@ -6,6 +6,27 @@ historical predecessor-line records, retained for provenance. The
 
 ## Unreleased
 
+### Box minus sphere: corner slivers above the sphere
+* **algo,check:** A box minus a sphere whose corner edges leave the sphere
+  under the box's top face builds every corner sliver as a lump of its own
+  (#2305). Remus 2026.1.201 returned the part below the sphere alone,
+  reported valid, and 2026.1.209 refused with `exact_only_unattainable`.
+  Phase FF's in-both filter now tests a circle exactly against the box two
+  faces share, as it already did a line, so a wall circle that enters it for
+  an arc shorter than the sample pitch is kept. A hemisphere whose sections
+  close into several separate loops clear of its equator is split with each
+  loop as its own cap instead of coming back whole. The exact circle-arc trim
+  of a sphere face (`classify_point`, `PreparedSolid` and the boolean's
+  material witness) read every patch inside out when exactly one of the
+  patch and its planar neighbour was reversed, as for a sphere cut out of a
+  box: a point in the cut-away ball classified as material. It now reads the
+  side the way the shell validator reads orientation. That misreading, not
+  the missing slivers, is what refused the cut on 2026.1.209: the material
+  witness's points beside a certified crossing stepped along the section
+  circle's radius, and missed the slivers of a sphere meeting the top under
+  45 degrees. They now step across the partner along its surface normal, so a
+  result that loses the slivers is refused rather than returned.
+
 * **operations:** Moving a block face or resizing its corner boss can now
   rebuild two chains of small fillets wrapping opposite ends of a larger
   round. If the combined stage fails at a two-stripe corner, the kernel

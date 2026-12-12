@@ -7,18 +7,29 @@
 //! polygon projected onto one plane, which does not bound a strongly curved
 //! patch.
 //!
-//! The face lies on one side of every one of its loops, looking down its
-//! normal (the outward sphere normal, flipped for a reversed face): the left
-//! for boolean results, the right for some analytic shortcuts (the box-sphere
-//! octant), since no rule fixes a winding. A consistently oriented shell has
-//! one side throughout, so the side is measured exactly on a planar face
-//! sharing an edge, where the loop's Newell normal against the plane normal
-//! gives it; with no planar neighbour the test declines. From the query
-//! point, walk a great circle and find the first boundary arc it crosses:
-//! the point is inside exactly when the walk leaves the face there.
-//! Every crossing is a closed-form circle-circle event on the sphere, so no
-//! chord approximates the boundary. A walk that meets a vertex, touches an arc
-//! tangentially or starts on the boundary proves nothing and the next
+//! The face lies on one side of every one of its loops: the left for boolean
+//! results, the right for some analytic shortcuts (the box-sphere octant),
+//! since no rule fixes a winding. A consistently oriented shell has one side
+//! throughout, so the side is measured exactly on a planar face sharing an
+//! edge, where the loop's Newell normal against the plane normal gives it;
+//! with no planar neighbour the test declines.
+//!
+//! Sides are read the way the shell validator reads orientation: a reversed
+//! face traverses each loop edge the other way and turns its normal over, and
+//! the two flips cancel. So the side a face lies on is the same on its stored
+//! loop looking down its stored surface normal (the outward sphere normal, a
+//! plane's stored normal) whether or not it is reversed. Reading the
+//! neighbour's loop against its effective normal and flipping the sphere's
+//! side for a reversed face, as this did first, turned the side over whenever
+//! exactly one of the two faces was reversed: every patch of a sphere cut out
+//! of a box read inside out, and a point in the cut-away ball read as
+//! material (remus#2305).
+//!
+//! From the query point, walk a great circle and find the first boundary arc
+//! it crosses: the point is inside exactly when the walk leaves the face
+//! there. Every crossing is a closed-form circle-circle event on the sphere,
+//! so no chord approximates the boundary. A walk that meets a vertex, touches
+//! an arc tangentially or starts on the boundary proves nothing and the next
 //! direction is tried; when every direction fails the test declines and the
 //! caller keeps its previous path.
 
@@ -27,7 +38,7 @@ use remus_math::surfaces::SphericalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
-use remus_topology::face::FaceId;
+use remus_topology::face::{FaceId, FaceSurface};
 
 use crate::CheckError;
 
@@ -86,8 +97,8 @@ impl TrimArc {
 pub(super) struct SphereArcTrim {
     center: Point3,
     radius: f64,
-    /// `1` when the face lies left of its loops looking down the outward
-    /// sphere normal, `-1` when it lies right.
+    /// `1` when the face lies left of its stored loops looking down the
+    /// outward sphere normal, `-1` when it lies right, reversed or not.
     sense: f64,
     arcs: Vec<TrimArc>,
 }
@@ -155,11 +166,10 @@ impl SphereArcTrim {
         let Some(left) = shell_winds_left(topo, face_id, &edges)? else {
             return Ok(None);
         };
-        let reversed = if face.is_reversed() { -1.0 } else { 1.0 };
         Ok(Some(Self {
             center: sphere.center(),
             radius: sphere.radius(),
-            sense: if left { reversed } else { -reversed },
+            sense: if left { 1.0 } else { -1.0 },
             arcs,
         }))
     }
@@ -270,11 +280,13 @@ impl SphereArcTrim {
     }
 }
 
-/// Whether faces around `face_id` lie left of their loops looking down their
-/// normals, read off the first planar face that shares one of `edges`: its
-/// loop's Newell normal points along its effective normal exactly when an
-/// outer loop winds the face on its left (an inner loop the other way).
-/// `None` when no planar face shares an edge.
+/// Whether faces around `face_id` lie left of their stored loops looking down
+/// their stored surface normals, read off the first planar face that shares
+/// one of `edges`: its stored loop's Newell normal points along its stored
+/// plane normal exactly when an outer loop winds the face on its left (an
+/// inner loop the other way). The stored normal, not the effective one: a
+/// reversed plane traverses its loop the other way too (see the module
+/// documentation). `None` when no planar face shares an edge.
 fn shell_winds_left(
     topo: &Topology,
     face_id: FaceId,
@@ -284,7 +296,7 @@ fn shell_winds_left(
         if other == face_id {
             continue;
         }
-        let Some(normal) = face.effective_plane_normal() else {
+        let FaceSurface::Plane { normal, .. } = face.surface() else {
             continue;
         };
         for (k, wire) in std::iter::once(face.outer_wire())
@@ -300,7 +312,7 @@ fn shell_winds_left(
                 continue;
             }
             let along =
-                crate::util::polygon_normal(&crate::util::wire_polygon(topo, wire)?).dot(normal);
+                crate::util::polygon_normal(&crate::util::wire_polygon(topo, wire)?).dot(*normal);
             // A degenerate loop's Newell normal is a placeholder.
             if along.abs() < 0.5 {
                 continue;

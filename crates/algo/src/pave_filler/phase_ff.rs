@@ -1192,6 +1192,16 @@ fn perform_seeded(
                     if (0..=N).map(|i| sample(i, N)).any(in_both) {
                         return true;
                     }
+                    // A circle's in-both window can be far shorter than any
+                    // sample pitch too (remus#2305: a wall's corner arc above
+                    // a sphere), and it admits the same exact answer as a
+                    // line. It only adds a keep: a circle it finds clear of
+                    // both boxes still goes through the refinement below.
+                    if let EdgeCurve::Circle(circle) = &raw.curve
+                        && circle_meets_both_boxes(circle, raw.t_range, bb_a, bb_b)
+                    {
+                        return true;
+                    }
                     // If the AABB samples miss a plane×plane line, upgrade the
                     // decision to exact convex face outlines. This stays after
                     // the sampled keep: junction-snapped boundary sections rely
@@ -3371,6 +3381,85 @@ fn segment_meets_both_boxes(p0: Point3, p1: Point3, a: Aabb3, b: Aabb3) -> bool 
     true
 }
 
+/// Exact test: does the circle arc `range` of `circle` meet the intersection
+/// of two AABBs?
+///
+/// The in-both predicate for a circle is the same membership in `a ∩ b` as
+/// for a line, and sampling it aliases the same way: a box minus a sphere
+/// whose corner edges leave the sphere just under the top face sees each wall
+/// circle enter the wall-and-hemisphere box for a 0.3 arc of a 54 circle
+/// (remus#2305), far under any sample pitch, so the wall lost its corner arcs
+/// and the result lost the material above the sphere.
+///
+/// An arc meets a closed box exactly when one of its points that bounds it
+/// on an axis (an end, or an interior axis extremum) lies in the box, or it
+/// crosses one of the box's six face planes at a point inside that face. An
+/// arc wholly inside has its ends inside; one that enters crosses a face.
+/// With `P(t) = c + r(cos t u + sin t v)`, coordinate `k` equals `w` where
+/// `A cos t + B sin t = w − c_k`, `A = r u_k`, `B = r v_k`, two angles
+/// `atan2(B, A) ± acos((w − c_k) / √(A² + B²))`. The crossing lies on the
+/// plane by construction, so only its other two coordinates are tested.
+fn circle_meets_both_boxes(
+    circle: &remus_math::curves::Circle3D,
+    (t0, t1): (f64, f64),
+    a: Aabb3,
+    b: Aabb3,
+) -> bool {
+    use std::f64::consts::TAU;
+    let lo = [
+        a.min.x().max(b.min.x()),
+        a.min.y().max(b.min.y()),
+        a.min.z().max(b.min.z()),
+    ];
+    let hi = [
+        a.max.x().min(b.max.x()),
+        a.max.y().min(b.max.y()),
+        a.max.z().min(b.max.z()),
+    ];
+    if (0..3).any(|k| lo[k] > hi[k]) || !t0.is_finite() || !t1.is_finite() {
+        return false;
+    }
+    let coords = |p: Point3| [p.x(), p.y(), p.z()];
+    let within = |p: [f64; 3], skip: Option<usize>| {
+        (0..3).all(|k| Some(k) == skip || (lo[k] <= p[k] && p[k] <= hi[k]))
+    };
+    let span = (t1 - t0).abs();
+    let start = t0.min(t1);
+    let on_arc = |t: f64| span >= TAU || (t - start).rem_euclid(TAU) <= span;
+    let bounding = [circle.evaluate(t0), circle.evaluate(t1)]
+        .into_iter()
+        .chain(circle_arc_axis_extrema(circle, t0, t1));
+    if bounding.into_iter().any(|p| within(coords(p), None)) {
+        return true;
+    }
+    let (c, r) = (coords(circle.center()), circle.radius());
+    let axis = |d: Vec3| [d.x(), d.y(), d.z()];
+    let (u, v) = (axis(circle.u_axis()), axis(circle.v_axis()));
+    for k in 0..3 {
+        let (ak, bk) = (r * u[k], r * v[k]);
+        let amplitude = ak.hypot(bk);
+        if amplitude == 0.0 {
+            // The arc runs in a plane of constant coordinate `k`, which the
+            // bounding points above already tested against this slab.
+            continue;
+        }
+        let phase = bk.atan2(ak);
+        for w in [lo[k], hi[k]] {
+            let ratio = (w - c[k]) / amplitude;
+            if !(-1.0..=1.0).contains(&ratio) {
+                continue;
+            }
+            let half = ratio.acos();
+            for t in [phase + half, phase - half] {
+                if on_arc(t) && within(coords(circle.evaluate(t)), Some(k)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Restrict surface-surface intersection curves to the region inside BOTH
 /// faces. `compute_raw_curves` works on the unbounded surfaces, so a
 /// plane-analytic or algebraic curve (e.g. a cylinder/tilted-plane ellipse)
@@ -5174,11 +5263,12 @@ fn closed_circle_enters_plane_face(
         | FaceSurface::Sphere(_)
         | FaceSurface::Torus(_) => None,
     };
-    let ((plane_face, (normal, d)), partner) = match (plane_of(first.1), plane_of(second.1)) {
-        (Some(plane), None) => ((first.0, plane), second.2),
-        (None, Some(plane)) => ((second.0, plane), first.2),
-        (Some(_), Some(_)) | (None, None) => return None,
-    };
+    let ((plane_face, (normal, d)), (partner_surface, partner)) =
+        match (plane_of(first.1), plane_of(second.1)) {
+            (Some(plane), None) => ((first.0, plane), (second.1, second.2)),
+            (None, Some(plane)) => ((second.0, plane), (first.1, first.2)),
+            (Some(_), Some(_)) | (None, None) => return None,
+        };
     let length = normal.length();
     if !length.is_finite() || length <= 0.0 {
         return None;
@@ -5215,6 +5305,9 @@ fn closed_circle_enters_plane_face(
                     circle.center(),
                     circle.radius(),
                     unit_normal,
+                    partner_surface
+                        .project_point(entered.point)
+                        .map(|(u, v)| partner_surface.normal(u, v)),
                     LEAST_REACH_IN_TOLERANCES * tol.linear,
                     tol.linear,
                 )
@@ -5243,21 +5336,35 @@ const LEAST_REACH_IN_TOLERANCES: f64 = 1.25;
 /// `point` lies on a section circle (`centre`, `radius`) in a planar face
 /// with unit normal `normal`, proven `clearance` clear of that face's loops.
 /// The circle is where the partner's surface meets the plane, so the two
-/// surfaces cross along it: stepping along the circle's radius leaves the
-/// partner's surface on one side or the other, and stepping along the
-/// plane's normal leaves the planar face (the step along the radius, shorter
-/// than `clearance`, stays over the face). The first steps are half the
-/// smaller of `clearance` and `radius` long. Nothing here bounds either
+/// surfaces cross along it: stepping along the partner's normal there
+/// (`partner_normal`) leaves the partner's surface on one side or the other,
+/// and stepping along the plane's normal leaves the planar face (the steps,
+/// shorter than `clearance`, stay over the face). The first steps are half
+/// the smaller of `clearance` and `radius` long.
+///
+/// Two equal steps along the two normals put the four points one in each of
+/// the four wedges the surfaces make, for any crossing angle: a point's
+/// distance from either surface is `s₁ + s₂ cos θ` with `θ` the angle between
+/// the normals, which keeps the sign of its own step. The circle's radius in
+/// the plane is the partner's normal only where the partner stands square to
+/// the plane (a cylinder along the plane's normal). Stepped along the radius
+/// instead, the points fell on the wrong side of a partner meeting the plane
+/// under 45 degrees: a sphere cut out of a prism under its top face (43.5
+/// degrees, remus#2305) left the top's corner slivers in no point, and a
+/// result without them passed. The radius is kept where the partner's normal
+/// is unread or within a thousandth of the plane's. Nothing here bounds either
 /// operand's other faces (a tool whose own cap lies a thousandth off the
 /// plane), which is why the reader halves the steps toward the crossing,
 /// down to `least_reach`, with an on-boundary band of at least `band`.
 /// `None` when the radius direction cannot be read.
+#[allow(clippy::too_many_arguments)]
 fn crossing_probes(
     point: Point3,
     clearance: f64,
     centre: Point3,
     radius: f64,
     normal: Vec3,
+    partner_normal: Option<Vec3>,
     least_reach: f64,
     band: f64,
 ) -> Option<crate::gfa::CrossingProbes> {
@@ -5267,9 +5374,14 @@ fn crossing_probes(
     if !length.is_finite() || length <= 0.0 || !reach.is_finite() || reach <= 0.0 {
         return None;
     }
+    let across = partner_normal
+        .and_then(|n| n.normalize().ok())
+        .filter(|n| n.x().is_finite() && n.y().is_finite() && n.z().is_finite())
+        .filter(|n| n.dot(normal).abs() < 1.0 - 1e-3)
+        .unwrap_or(radial * (1.0 / length));
     Some(crate::gfa::CrossingProbes {
         crossing: point,
-        across: radial * (reach / length),
+        across: across * reach,
         off: normal * reach,
         least_reach,
         band,
@@ -13680,6 +13792,120 @@ mod tests {
             a,
             b
         ));
+    }
+
+    /// remus#2305: the wall `y = -5` of a 10 × 10 prism topped at 47.25 meets
+    /// a radius-10 sphere at (0, 0, 40) in a circle of radius √75 about
+    /// (0, -5, 40). It enters the box the wall shares with the upper
+    /// hemisphere only at the two corners, for a 0.3 arc each between
+    /// (∓5, 47.07) and (∓4.74, 47.25), and every sample a 16- or 44-point
+    /// scan takes misses both. The exact test finds them, keeps an arc over a
+    /// window and rejects one that stops short of it, the lower half of the
+    /// circle, and a box the circle passes under.
+    #[test]
+    fn circle_meets_corner_window_far_shorter_than_sample_pitch() {
+        use remus_math::curves::Circle3D;
+        use std::f64::consts::{PI, TAU};
+        let circle = Circle3D::new_with_ref(
+            Point3::new(0.0, -5.0, 40.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            75.0_f64.sqrt(),
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let (wall, upper) = boxes(
+            ([-5.0, -5.0, 0.0], [5.0, -5.0, 47.25]),
+            ([-10.0, -10.0, 40.0], [10.0, 10.0, 50.0]),
+        );
+        let (wall, upper) = (wall.expanded(1e-6), upper.expanded(1e-6));
+        let in_both = |t: f64| {
+            let p = circle.evaluate(t);
+            wall.contains_point(p) && upper.contains_point(p)
+        };
+        for n in [16_u32, 44] {
+            assert!(
+                (0..=n).all(|i| !in_both(TAU * f64::from(i) / f64::from(n))),
+                "{n} samples unexpectedly find a window"
+            );
+        }
+        assert!(circle_meets_both_boxes(&circle, (0.0, TAU), wall, upper));
+        // The first window along the circle, from a dense scan.
+        let steps = 400_000_u32;
+        let window = (0..steps)
+            .map(|i| TAU * f64::from(i) / f64::from(steps))
+            .find(|&t| in_both(t))
+            .expect("a dense scan finds a window");
+        assert!(window > PI, "the windows lie on the upper half");
+        assert!(circle_meets_both_boxes(
+            &circle,
+            (window, window + 1e-3),
+            wall,
+            upper
+        ));
+        assert!(!circle_meets_both_boxes(
+            &circle,
+            (window - 0.3, window - 1e-3),
+            wall,
+            upper
+        ));
+        assert!(!circle_meets_both_boxes(&circle, (0.0, PI), wall, upper));
+        // A box over the circle's top (z = 48.66), which it passes under.
+        let (above, _) = boxes(
+            ([-5.0, -6.0, 48.7], [5.0, -4.0, 50.0]),
+            ([0.0; 3], [1.0; 3]),
+        );
+        assert!(!circle_meets_both_boxes(&circle, (0.0, TAU), above, above));
+    }
+
+    /// remus#2305: a sphere of radius 10 at (0, 0, 40) meets the plane
+    /// z = 47.25 at 43.5 degrees. Stepped along the section circle's radius,
+    /// no point of a crossing lies under the plane and outside the ball, where
+    /// a prism's corner sliver stands. Stepped along the sphere's normal, the
+    /// four points lie one on each side of each surface.
+    #[test]
+    fn crossing_probes_step_across_an_oblique_partner_along_its_normal() {
+        let centre = Point3::new(0.0, 0.0, 40.0);
+        let (r, top) = (10.0_f64, 47.25_f64);
+        let r0 = (r * r - (top - 40.0) * (top - 40.0)).sqrt();
+        let crossing = Point3::new(r0 * 0.6, r0 * 0.8, top);
+        let rim_centre = Point3::new(0.0, 0.0, top);
+        let plane_normal = Vec3::new(0.0, 0.0, 1.0);
+        let sides = |probes: &crate::gfa::CrossingProbes| -> Vec<(bool, bool)> {
+            let mut seen: Vec<(bool, bool)> = Vec::new();
+            for probe in probes.level(0).unwrap() {
+                let side = (probe.point.z() > top, (probe.point - centre).length() > r);
+                if !seen.contains(&side) {
+                    seen.push(side);
+                }
+            }
+            seen
+        };
+        let probes = |partner: Option<Vec3>| {
+            // A clearance of 0.02: the ladder's steps come down from there.
+            crossing_probes(
+                crossing,
+                0.02,
+                rim_centre,
+                r0,
+                plane_normal,
+                partner,
+                1.25e-7,
+                1e-7,
+            )
+            .unwrap()
+        };
+        let radial = probes(None);
+        assert!(
+            !sides(&radial).contains(&(false, true)),
+            "the radius steps unexpectedly reach the wedge"
+        );
+        assert_eq!(sides(&probes(Some(crossing - centre))).len(), 4);
+        // A partner normal within a thousandth of the plane's (a tangent
+        // touch) keeps the radius.
+        assert_eq!(
+            probes(Some(Vec3::new(1e-5, 0.0, 1.0))).across,
+            radial.across
+        );
     }
 
     #[test]
