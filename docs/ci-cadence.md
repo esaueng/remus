@@ -33,7 +33,7 @@ as Classify Changes finishes. Nothing waits for Repository Policy.
 | --- | --- | --- |
 | always | Classify Changes, Repository Policy (the policy catalog, then a secrets scan of the run's new commits) | every run |
 | `heavy` | Test (operations, kernel, rest), Native tests (operations 1/6 to 6/6, kernel 1/1, rest 1/2 and 2/2), Doc Tests, Clippy (also links the examples and compiles the fuzz targets), Complexity Guards, Approximation Census, WASM without optional I/O, Software Rendering | a PR or `main` push whose diff is neither only docs and metadata (docs, `.claude/`, `.github/` outside `workflows/`) nor only the committed packages |
-| `wasm` | WASM Build & Validate, WASM runtime suites, W9 Preflight, WASM Size Gate (PRs only) | a heavy run whose diff touches a WASM-affecting path: `crates/` (except top-level `tests/*.rs` in known native crates), `xtask/` or `tools/vs-bench/`, the root manifests and toolchain, the WASM-related workflows and scripts |
+| `wasm` | WASM Build & Validate, WASM runtime suites, W9 Preflight, WASM Size Gate (PRs only) | a heavy run whose diff touches a WASM-affecting path: `crates/` (except on PRs for top-level `tests/*.rs` in known native crates), `xtask/` or `tools/vs-bench/`, the root manifests and toolchain, the WASM-related workflows and scripts |
 | `full` | MSRV (1.88 for all crates except the native gauntlet, 1.93 for the gauntlet), Cargo Deny (licenses, sources and the RustSec advisories) | a heavy run whose diff touches `Cargo.toml`, `Cargo.lock`, `deny.toml`, `clippy.toml`, `rust-toolchain.toml`, `.cargo/`, `.config/` or `.github/workflows/` |
 | `docs` | Documentation (rustdoc and the mdBook) | every heavy run, every merge group with a source change, and a diff that touches docs |
 
@@ -68,7 +68,9 @@ cancellation or missing result fails the gate.
   turn `main` red after merging rather than blocking the queue. Fix that
   forward at once.
 - **Push to `main`:** the tiers selected for the pushed diff. Every `main`
-  commit keeps its own run; nothing cancels it.
+  commit keeps its own run. Native integration test changes still build the
+  packages here so a successful run can publish after an earlier failure
+  and qualify the new tree for package reuse.
 - **Manual dispatch** of `ci.yml`: every tier.
 
 A PR that changes the coverage tooling (`scripts/ci_coverage.py`, its tests,

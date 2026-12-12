@@ -111,10 +111,12 @@ def is_committed_package(path: str) -> bool:
     return PurePosixPath(path).as_posix().startswith(PACKAGE_DIRECTORIES)
 
 
-def affects_wasm(path: str) -> bool:
+def affects_wasm(path: str, event: str) -> bool:
     normalized = PurePosixPath(path).as_posix()
     parsed = PurePosixPath(normalized)
-    if (len(parsed.parts) == 4 and parsed.parts[0] == "crates"
+    # Main must still produce a qualification for this tree and can recover
+    # a skipped publish after an earlier main run failed its native tests.
+    if (event == "pull_request" and len(parsed.parts) == 4 and parsed.parts[0] == "crates"
             and parsed.parts[1] in NATIVE_TEST_CRATES and parsed.parts[2] == "tests"
             and parsed.suffix == ".rs"):
         return False
@@ -163,7 +165,7 @@ def classify(paths: list[str], event: str, force_full: bool = False) -> dict:
         or is_agent_instruction(path)
         for path in paths
     )
-    package_input = any(affects_wasm(path) for path in paths)
+    package_input = any(affects_wasm(path, event) for path in paths)
     if lightweight and not package_input:
         return selection("docs" if has_docs else "ci-only", docs=has_docs)
 

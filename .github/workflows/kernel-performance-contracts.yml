@@ -8,6 +8,7 @@ on:
       - crates/algo/src/perf.rs
       - crates/operations/src/performance.rs
       - scripts/perf/parameter-rebuild/**
+      - docs/performance/evidence/parameter-rebuild-2026-10-20/runs.json
       - scripts/perf/recognition-graph/summarize_wasm_profile.py
       - scripts/perf/filleted-face-edit/wasm_edit_bench.cjs
       - .github/workflows/kernel-performance-contracts.yml
