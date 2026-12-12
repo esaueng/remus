@@ -407,9 +407,13 @@ impl<'a> PreparedSolid<'a> {
         points: &[Point3],
         options: &ClassifyOptions,
     ) -> Result<Vec<PointClassification>, CheckError> {
+        let source = BatchSource {
+            solid: self,
+            candidates: std::cell::RefCell::default(),
+        };
         points
             .iter()
-            .map(|&point| self.classify_point(point, options))
+            .map(|&point| super::classify_point_with_source(&source, point, options))
             .collect()
     }
 
@@ -559,7 +563,7 @@ impl<'a> PreparedSolid<'a> {
     ///
     /// Returns an error if a topology lookup fails.
     pub fn count_ray_crossings(&self, origin: Point3, direction: Vec3) -> Result<u32, CheckError> {
-        self.count_ray_crossings_noting_skips(origin, direction, || {})
+        self.count_ray_crossings_noting_skips(origin, direction, &mut Vec::new(), || {})
     }
 }
 
@@ -578,7 +582,10 @@ impl PreparedSolid<'_> {
         direction: Vec3,
     ) -> Result<(u32, usize), CheckError> {
         let mut skips = 0usize;
-        let crossings = self.count_ray_crossings_noting_skips(origin, direction, || skips += 1)?;
+        let crossings =
+            self.count_ray_crossings_noting_skips(origin, direction, &mut Vec::new(), || {
+                skips += 1;
+            })?;
         Ok((crossings, skips))
     }
 
@@ -590,12 +597,13 @@ impl PreparedSolid<'_> {
         &self,
         origin: Point3,
         direction: Vec3,
+        candidates: &mut Vec<usize>,
         mut skipped: impl FnMut(),
     ) -> Result<u32, CheckError> {
-        let candidates = self.bvh.query_ray(origin, direction);
+        self.bvh.query_ray_into(origin, direction, candidates);
 
         let mut crossings = 0u32;
-        for face_idx in candidates {
+        for &face_idx in candidates.iter() {
             let prepared = &self.prepared_faces[face_idx];
             // A NURBS support the ray provably misses contributes no crossing
             // (see `ray_misses_nurbs_face`).
@@ -670,6 +678,38 @@ impl PreparedSolid<'_> {
             )?;
         }
         Ok(crossings)
+    }
+}
+
+/// The skeleton and face queries run sequentially, so one candidate buffer
+/// serves every ray in this batch. Keep it local to the call, including when
+/// a crossing memo invokes another classification on the same solid.
+struct BatchSource<'s, 't> {
+    solid: &'s PreparedSolid<'t>,
+    candidates: std::cell::RefCell<Vec<usize>>,
+}
+
+impl ClassifySource for BatchSource<'_, '_> {
+    fn check_boundary(&self, point: Point3, tolerance: f64) -> Result<bool, CheckError> {
+        self.solid.is_point_on_boundary(point, tolerance)
+    }
+
+    fn count_crossings(&self, point: Point3, direction: Vec3) -> Result<u32, CheckError> {
+        self.solid.count_ray_crossings_noting_skips(
+            point,
+            direction,
+            &mut self.candidates.borrow_mut(),
+            || {},
+        )
+    }
+
+    fn ray_grazes_boundary(&self, point: Point3, direction: Vec3) -> Result<bool, CheckError> {
+        self.solid.skeleton.grazed_by_into(
+            self.solid.topo,
+            point,
+            direction,
+            &mut self.candidates.borrow_mut(),
+        )
     }
 }
 
