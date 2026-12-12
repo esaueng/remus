@@ -441,6 +441,33 @@ impl RunForm {
         (step.abs() * speed >= 10.0 * linear).then_some(step)
     }
 
+    /// How far the run's level advances from `from` to `to`, two points
+    /// beside it: along the axis for a cylinder, and for a torus the angle
+    /// (radians) round its axis, positive in the march's direction. NaN
+    /// for a point on a torus's axis.
+    pub(super) fn advance(&self, from: Point3, to: Point3) -> f64 {
+        match *self {
+            Self::Cylinder { axis, .. } => (to - from).dot(axis),
+            Self::Torus {
+                center,
+                axis,
+                reference,
+                turn,
+                ..
+            } => {
+                // `turn` follows the march round the axis, whichever way
+                // the axis points.
+                match (
+                    Self::radial(center, axis, from),
+                    Self::radial(center, axis, to),
+                ) {
+                    (Some(a), Some(b)) => reference.cross(turn).dot(a.cross(b)).atan2(a.dot(b)),
+                    _ => f64::NAN,
+                }
+            }
+        }
+    }
+
     /// How far `point` lies off the support side `k` rolls on: a plane, or a
     /// torus's wall, the cylinder round its axis.
     pub(super) fn support_offset(&self, k: usize, point: Point3) -> f64 {
@@ -488,6 +515,10 @@ impl RunForm {
     /// - when a point's move is shorter than [`ROUNDING_HEADROOM`] times
     ///   the rounding of its coordinates, which would turn the surface's
     ///   derivative across the circle beyond the G1 query's threshold.
+    ///
+    /// These checks only size the step and turn down what they can judge
+    /// cheaply, before a band is built. A column they pass is kept only if
+    /// the band built with it passes `join_certificate::certify`.
     pub(super) fn tangent_column(
         &self,
         column: &[(Point3, f64); 3],
@@ -1048,6 +1079,66 @@ mod tests {
         placed
     }
 
+    /// The faces `form` rolls on, side 0's then side 1's: its two planes,
+    /// or its plane and its wall.
+    fn own_supports(form: &RunForm) -> [FaceSurface; 2] {
+        let plane = |normal: Vec3, through: Point3| FaceSurface::Plane {
+            normal,
+            d: (through - Point3::new(0.0, 0.0, 0.0)).dot(normal),
+        };
+        match *form {
+            RunForm::Cylinder {
+                normals,
+                edge_point,
+                ..
+            } => normals.map(|normal| plane(normal, edge_point)),
+            RunForm::Torus {
+                center,
+                axis,
+                minor,
+                wall,
+                plane_side,
+                plane_normal,
+                ..
+            } => {
+                let on_plane = plane(plane_normal, center + plane_normal * minor);
+                let on_wall =
+                    FaceSurface::Cylinder(CylindricalSurface::new(center, axis, wall).unwrap());
+                if plane_side == 0 {
+                    [on_plane, on_wall]
+                } else {
+                    [on_wall, on_plane]
+                }
+            }
+        }
+    }
+
+    /// [`super::super::walked_band`] of `span`, meeting `form` at the ends
+    /// `at` marks, each side trimming the face it rolls on there.
+    fn band_beside(
+        span: &[CircSection],
+        form: &RunForm,
+        at: [bool; 2],
+        linear: f64,
+    ) -> Result<Option<super::super::MeetingBand>, BlendError> {
+        band_on(span, form, at, &own_supports(form), linear)
+    }
+
+    /// [`band_beside`], with each side trimming `supports` instead.
+    fn band_on(
+        span: &[CircSection],
+        form: &RunForm,
+        at: [bool; 2],
+        supports: &[FaceSurface; 2],
+        linear: f64,
+    ) -> Result<Option<super::super::MeetingBand>, BlendError> {
+        let join = super::super::Join {
+            form,
+            supports: [&supports[0], &supports[1]],
+        };
+        super::super::walked_band(span, at.map(|meets| meets.then_some(join)), linear)
+    }
+
     /// The largest angle (radians) between `surface`'s normal at `v` and
     /// `normal_at` of the point there, over its sections' arc.
     fn worst_turn(
@@ -1086,7 +1177,7 @@ mod tests {
         let linear = crate::walker::approximate_blend_surface_linear_v(&span).unwrap();
         // The chord to the next station creases against the cylinder.
         assert!(worst_turn(&linear, 0.0, radial) > 1e-3);
-        let band = super::super::walked_band(&span, [Some(&form), None], 1e-7)
+        let band = band_beside(&span, &form, [true, false], 1e-7)
             .unwrap()
             .unwrap();
         assert_eq!((band.lead, band.columns), (1, 4));
@@ -1114,7 +1205,7 @@ mod tests {
         }
         // Without an exact neighbour the piece is built as before.
         assert!(
-            super::super::walked_band(&span, [None, None], 1e-7)
+            band_beside(&span, &form, [false, false], 1e-7)
                 .unwrap()
                 .is_none()
         );
@@ -1138,7 +1229,7 @@ mod tests {
             let radial = (offset - axis * offset.dot(axis)).normalize().unwrap();
             point - (hub + radial * 2.0)
         };
-        let band = super::super::walked_band(&span, [None, Some(&form)], 1e-7)
+        let band = band_beside(&span, &form, [false, true], 1e-7)
             .unwrap()
             .unwrap();
         assert_eq!((band.lead, band.columns), (0, 4));
@@ -1219,7 +1310,7 @@ mod tests {
             )
             .is_none()
         );
-        let band = super::super::walked_band(&span, [Some(&form), None], 1e-7).unwrap();
+        let band = band_beside(&span, &form, [true, false], 1e-7).unwrap();
         if let Some(band) = band {
             assert!(contacts_run_on(&band.surface));
         }
@@ -1255,7 +1346,7 @@ mod tests {
         let linear = 1e-7;
         // The step is halved until the wall contact is on the wall, so the
         // join keeps its column.
-        let band = super::super::walked_band(&span, [Some(&form), None], linear)
+        let band = band_beside(&span, &form, [true, false], linear)
             .unwrap()
             .expect("a column on the wall");
         assert_eq!(band.lead, 1);
@@ -1306,7 +1397,7 @@ mod tests {
                     Vec3::new(0.0, 0.0, 4e-7),
                 ),
             ];
-            let band = super::super::walked_band(&span, [Some(&form), None], 1e-7).unwrap();
+            let band = band_beside(&span, &form, [true, false], 1e-7).unwrap();
             let Some(band) = band else {
                 continue;
             };
@@ -1317,6 +1408,324 @@ mod tests {
             };
             let turn = worst_turn(&band.surface, 0.0, radial);
             assert!(turn < G1_TURN, "{far}: {turn}");
+        }
+    }
+
+    /// `1 − |cos|` of the angle between the band's and `form`'s normals at
+    /// the public G1 query's samples of `section`'s circle (a quarter, half
+    /// and three quarters along the arc between its contacts), each normal
+    /// found as the query finds it: project, then evaluate. It must be at
+    /// most 1e-10.
+    fn query_misalignment(
+        band: &remus_math::nurbs::surface::NurbsSurface,
+        form: &RunForm,
+        section: &CircSection,
+    ) -> f64 {
+        let exact = form.surface().unwrap();
+        let band = FaceSurface::Nurbs(band.clone());
+        let normal_at = |face: &FaceSurface, point: Point3| {
+            let (u, v) = face.project_point(point).unwrap();
+            face.normal(u, v).normalize().unwrap()
+        };
+        let from = section.p1 - section.center;
+        let to = section.p2 - section.center;
+        let sweep = from.cross(to).length().atan2(from.dot(to));
+        let axis = from.cross(to).normalize().unwrap();
+        [0.25, 0.5, 0.75]
+            .iter()
+            .map(|&fraction| {
+                let angle = sweep * fraction;
+                let point = section.center + from * angle.cos() + axis.cross(from) * angle.sin();
+                1.0 - normal_at(&exact, point).dot(normal_at(&band, point)).abs()
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// Whether two plane segments `[a, b]` and `[p, q]` (in `x`, `y`) cross.
+    fn crossing(a: (f64, f64), b: (f64, f64), p: (f64, f64), q: (f64, f64)) -> bool {
+        let side = |o: (f64, f64), d: (f64, f64), r: (f64, f64)| {
+            (d.0 - o.0).mul_add(r.1 - o.1, -((d.1 - o.1) * (r.0 - o.0)))
+        };
+        side(a, b, p) * side(a, b, q) < 0.0 && side(p, q, a) * side(p, q, b) < 0.0
+    }
+
+    #[test]
+    fn a_contact_trim_that_would_cross_itself_keeps_the_chord() {
+        // Re-check 2 of #2301: in the plane `z = 1` the contacts run (0, 0),
+        // (0.55 s, 0.9 s), (1.3 s, −0.9 s) with s = 1e-5, while the centres
+        // run on 1e-3 a station, so the column carries the contact to
+        // (s, 0). That passes the progress gate (cos 0.521, 0.494 of the
+        // chord), but the trim (0, 0) → (s, 0) → (0.55 s, 0.9 s) →
+        // (1.3 s, −0.9 s) crosses itself at (0.925 s, 0).
+        let form = straight();
+        let s = 1e-5;
+        let station = |x: f64, contact: (f64, f64)| {
+            let mut section = walked(&form, Point3::new(x, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0));
+            section.p2 = Point3::new(contact.0, contact.1, 1.0);
+            section
+        };
+        let span = [
+            station(0.0, (0.0, 0.0)),
+            station(1e-3, (0.55 * s, 0.9 * s)),
+            station(2e-3, (1.3 * s, -0.9 * s)),
+        ];
+        let column = |section: &CircSection| {
+            let (start, apex, end, weight) = crate::walker::section_arc(section);
+            [(start, 1.0), (apex, weight), (end, 1.0)]
+        };
+        // The gates alone take the column.
+        let carried = form
+            .tangent_column(
+                &column(&span[0]),
+                span[0].center,
+                &column(&span[1]),
+                span[1].center,
+                1e-7,
+            )
+            .expect("the gates take the column");
+        assert!((carried[2].0 - Point3::new(s, 0.0, 1.0)).length() < 1e-15);
+        if let Some(band) = band_beside(&span, &form, [true, false], 1e-7).unwrap() {
+            // Kept only if its trim on `z = 1` is simple.
+            let row: Vec<(f64, f64)> = band.surface.control_points()[2]
+                .iter()
+                .map(|point| (point.x(), point.y()))
+                .collect();
+            for j in 0..row.len() - 1 {
+                for i in j + 2..row.len() - 1 {
+                    assert!(
+                        !crossing(row[j], row[j + 1], row[i], row[i + 1]),
+                        "segments {j} and {i} cross"
+                    );
+                }
+            }
+        }
+
+        // A turn back round a torus's wall: the wall contacts run, in arc
+        // length round the wall and height, (0, 0), (0.55 s, 0.9 s),
+        // (1.3 s, −0.9 s) while the centres turn on, so the column carries
+        // the wall contact s round.
+        let form = horn();
+        let (hub, axis) = (Point3::new(26.0, 2.0, 14.0), Vec3::new(0.0, 1.0, 0.0));
+        let RunForm::Torus {
+            reference, turn, ..
+        } = form
+        else {
+            unreachable!()
+        };
+        // Stations 100 carried turns apart, so the step is the turn `s / 4`
+        // that carries the wall contact s round.
+        let carry = 2.5e-6;
+        let s = 4.0 * carry;
+        let on_wall = |round: f64, height: f64| {
+            let angle = round / 4.0;
+            Point3::new(hub.x(), hub.y() + height, hub.z())
+                + (reference * angle.cos() + turn * angle.sin()) * 4.0
+        };
+        let station = |level: f64, contact: (f64, f64)| {
+            let mut section = walked(&form, form.at_level(level), Vec3::new(0.0, 0.0, 0.0));
+            section.p2 = on_wall(contact.0, contact.1);
+            section
+        };
+        // The centres run on the major circle of radius 2: a turn of 100
+        // carried steps is a level of 200 · carry.
+        let span = [
+            station(0.0, (0.0, 0.0)),
+            station(200.0 * carry, (0.55 * s, 0.9 * s)),
+            station(400.0 * carry, (1.3 * s, -0.9 * s)),
+        ];
+        let carried = form
+            .tangent_column(
+                &column(&span[0]),
+                span[0].center,
+                &column(&span[1]),
+                span[1].center,
+                1e-7,
+            )
+            .expect("the gates take the column");
+        let unrolled = |point: Point3| {
+            let offset = point - hub;
+            let radial = offset - axis * offset.dot(axis);
+            (
+                4.0 * radial.dot(turn).atan2(radial.dot(reference)),
+                offset.dot(axis),
+            )
+        };
+        let moved = unrolled(carried[2].0);
+        assert!((moved.0 - s).abs() < 1e-3 * s && moved.1.abs() < 1e-12);
+        if let Some(band) = band_beside(&span, &form, [true, false], 1e-7).unwrap() {
+            let row: Vec<(f64, f64)> = band.surface.control_points()[2]
+                .iter()
+                .map(|&point| unrolled(point))
+                .collect();
+            for j in 0..row.len() - 1 {
+                for i in j + 2..row.len() - 1 {
+                    assert!(
+                        !crossing(row[j], row[j + 1], row[i], row[i + 1]),
+                        "wall segments {j} and {i} cross"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_column_off_the_face_its_trim_hands_over_to_keeps_the_chord() {
+        // Re-check 2 of #2301: an R100 fillet along x leaves the plane
+        // `z = 100` for an R1000 cylinder tangent to it along the join's
+        // contact, its axis tilted 0.1 rad from y toward x. The carried
+        // contact stays on the plane, but the walked contact edge trims the
+        // cylinder there, and the column carries it 2.59e-6 off that.
+        let form = RunForm::Cylinder {
+            origin: Point3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(1.0, 0.0, 0.0),
+            radius: 100.0,
+            normals: [Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)],
+            edge_point: Point3::new(0.0, -100.0, 100.0),
+        };
+        let tilt = 0.1_f64;
+        let wall_axis = Vec3::new(tilt.sin(), tilt.cos(), 0.0);
+        let wall_origin = Point3::new(0.0, 0.0, -900.0);
+        let wall = CylindricalSurface::new(wall_origin, wall_axis, 1000.0).unwrap();
+        // The ball touches `y = −100` and the cylinder: its centre stays in
+        // `y = 0`, 900 from the cylinder's axis.
+        let station = |x: f64| {
+            let reach = x * tilt.cos();
+            let center = Point3::new(x, 0.0, (900.0 * 900.0 - reach * reach).sqrt() - 900.0);
+            let offset = center - wall_origin;
+            let radial = (offset - wall_axis * offset.dot(wall_axis))
+                .normalize()
+                .unwrap();
+            let mut section = walked(&form, Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0));
+            section.center = center;
+            section.p1 = center + Vec3::new(0.0, -100.0, 0.0);
+            section.p2 = center + radial * 100.0;
+            section
+        };
+        let span = [station(0.0), station(7.236), station(14.472)];
+        let supports = [own_supports(&form)[0].clone(), FaceSurface::Cylinder(wall)];
+        let linear = 1e-7;
+        // On the run's own supports the column is kept and G1.
+        let own = band_beside(&span, &form, [true, false], linear)
+            .unwrap()
+            .expect("a column on the plane");
+        let carried = own.surface.control_points()[2][1];
+        assert!((carried - Point3::new(0.07236, 0.0, 100.0)).length() < 1e-12);
+        let off = super::super::join_certificate::segment_deviation(&supports[1], carried, carried)
+            .unwrap();
+        assert!((off - 2.59e-6).abs() < 1e-8, "{off}");
+        // On the face the trim actually runs on, it is kept only if its
+        // contacts lie on it.
+        if let Some(band) = band_on(&span, &form, [true, false], &supports, linear).unwrap() {
+            let rows = band.surface.control_points();
+            for (k, row) in [0, 2].into_iter().enumerate() {
+                let off = super::super::join_certificate::segment_deviation(
+                    &supports[k],
+                    rows[row][1],
+                    rows[row][1],
+                )
+                .unwrap();
+                assert!(off <= SUPPORT_SHARE * linear, "side {k}: {off}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_column_whose_derivative_is_lost_far_out_keeps_the_chord() {
+        // Re-check 2 of #2301: a cylinder along x centred at y = 1e8, of
+        // radius 2^-14, stations 300 apart. A carry of 3 clears the
+        // rounding gate (1e8 roundings of 1e8 is 2.2), but the band's
+        // derivative across the circle, evaluated there, turns its normal
+        // by 7.6e-5 at u = 0.375, past the query's 1.4e-5.
+        let radius = 2.0_f64.powi(-14);
+        let origin = Point3::new(0.0, 1e8, 0.0);
+        let normals = [Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
+        let form = RunForm::Cylinder {
+            origin,
+            axis: Vec3::new(1.0, 0.0, 0.0),
+            radius,
+            normals,
+            edge_point: origin + (normals[0] + normals[1]) * radius,
+        };
+        let span = [
+            walked(&form, origin, Vec3::new(0.0, 0.0, 0.0)),
+            walked(
+                &form,
+                origin + Vec3::new(300.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 0.0),
+            ),
+            walked(
+                &form,
+                origin + Vec3::new(600.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 0.0),
+            ),
+        ];
+        let radial = |point: Point3| Vec3::new(0.0, point.y() - 1e8, point.z());
+        if let Some(band) = band_beside(&span, &form, [true, false], 1e-7).unwrap() {
+            // Kept only if its normal at the circle is the cylinder's,
+            // between the query's samples too.
+            let turn = (0..=16)
+                .map(|i| {
+                    let u = f64::from(i) / 16.0;
+                    let normal = band.surface.normal(u, 0.0).unwrap();
+                    let exact = radial(band.surface.evaluate(u, 0.0)).normalize().unwrap();
+                    normal.cross(exact).length()
+                })
+                .fold(0.0, f64::max);
+            assert!(turn < G1_TURN, "{turn}");
+            assert!(query_misalignment(&band.surface, &form, &span[0]) <= 1e-10);
+        }
+    }
+
+    #[test]
+    fn a_column_the_g1_query_reads_as_creased_keeps_the_chord() {
+        // Re-check 2 of #2301: a ball of radius 0.001 round a wall of radius
+        // 4, the walk on from its end section translated 0.08 and 0.16 along
+        // the run. The column is taken at a 5e-5 turn, but the query's
+        // projection onto the band stops after one Newton step, its
+        // residual 2.47e-8 inside 1e-7, with the normal still 2.47e-5 off.
+        let axis = Vec3::new(0.0, 1.0, 0.0);
+        let reference = Vec3::new(1.0, 0.0, 0.0);
+        let minor = 0.001;
+        let form = RunForm::Torus {
+            center: Point3::new(26.0, minor, 14.0),
+            axis,
+            major: 4.0 - minor,
+            minor,
+            wall: 4.0,
+            plane_side: 0,
+            plane_normal: Vec3::new(0.0, -1.0, 0.0),
+            reference,
+            turn: axis.cross(reference).normalize().unwrap(),
+        };
+        let RunForm::Torus { turn, .. } = form else {
+            unreachable!()
+        };
+        let end = walked(&form, form.at_level(0.0), Vec3::new(0.0, 0.0, 0.0));
+        let span = [
+            end,
+            walked(&form, form.at_level(0.0), turn * 0.08),
+            walked(&form, form.at_level(0.0), turn * 0.16),
+        ];
+        let column = |section: &CircSection| {
+            let (start, apex, end, weight) = crate::walker::section_arc(section);
+            [(start, 1.0), (apex, weight), (end, 1.0)]
+        };
+        let carried = form
+            .tangent_column(
+                &column(&span[0]),
+                span[0].center,
+                &column(&span[1]),
+                span[1].center,
+                1e-7,
+            )
+            .expect("the gates take the column");
+        // Halved once from the 1e-4 cap: a whole step would carry the wall
+        // contact 2e-8 off the wall.
+        let swing = form.advance(column(&span[0])[2].0, carried[2].0);
+        assert!((swing - 5e-5).abs() < 1e-9, "{swing}");
+        if let Some(band) = band_beside(&span, &form, [true, false], 1e-7).unwrap() {
+            let misaligned = query_misalignment(&band.surface, &form, &span[0]);
+            assert!(misaligned <= 1e-10, "{misaligned}");
         }
     }
 

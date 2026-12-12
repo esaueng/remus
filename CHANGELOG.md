@@ -174,10 +174,14 @@ historical predecessor-line records, retained for provenance. The
   as an edge to fillet; linear between stations, it had left along the
   chord to its next station, creased 0.0015-0.0036 degrees on the report's
   part against the query's 0.0008 (and up to 0.6 degrees on the old
-  start-only builder). A join keeps its chord where that tangent column
-  would fold a contact back past its next station, leave a support by more
-  than a tenth of the linear tolerance, or be lost in the rounding of
-  far-out coordinates. A band whose only exact run starts the march keeps
+  start-only builder). That tangent column is kept only where the band
+  built with it is certified: each contact trim still runs on along the
+  run and crosses no other segment of itself, the carried contacts and the
+  new trim segments lie on the faces they actually trim (the next face at
+  a handover), and the G1 query's own test passes at the shared circle,
+  with a direct normal check between its samples. Where any of those
+  fails, that join keeps its chord, the crease it had before, so the join
+  is G1 only where certified. A band whose only exact run starts the march keeps
   the same pieces as before, and the report's equal-radius control (R2
   made later), which another engine builds, is unchanged. A band wrapping
   a round barely larger than itself, whose runs

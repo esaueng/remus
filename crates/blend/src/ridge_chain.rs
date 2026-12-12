@@ -72,8 +72,10 @@ use crate::walker::{Walker, WalkerConfig, approximate_blend_surface_linear_v, se
 use crate::{BlendError, BlendFaceOrigins, BlendResult};
 
 mod exact_runs;
+mod join_certificate;
 
 use exact_runs::{Piece, band_pieces};
+use join_certificate::Join;
 
 /// The blend to put along the ridge.
 #[derive(Debug, Clone, Copy)]
@@ -501,6 +503,21 @@ fn blend_one(
     // the run's own tangent (`walked_band`), with contacts of its own; one
     // with no exact neighbour is built as before, on the band's contact
     // polylines.
+    //
+    // Its column beside each run is certified against the faces its contact
+    // edges trim there: the face each side is on for the segment leaving the
+    // shared circle, which at a handover is the next face, not the run's
+    // support. The faces are read as the trims below assign them.
+    let trimmed = |k: usize, segment: usize| -> Result<&FaceSurface, BlendError> {
+        let face = switches[k].iter().filter(|&&at| at <= segment).count();
+        let face = *ridge.sides[k]
+            .faces
+            .get(face)
+            .ok_or(BlendError::TrimmingFailure {
+                face: ridge.sides[k].faces[0],
+            })?;
+        Ok(topo.face(face)?.surface())
+    };
     let meeting = pieces
         .iter()
         .enumerate()
@@ -510,7 +527,16 @@ fn blend_one(
             if piece.form.is_some() || (before.is_none() && after.is_none()) {
                 return Ok(None);
             }
-            walked_band(&sections[piece.start..=piece.end], [before, after], linear)
+            let mut meets = [None, None];
+            for (end, form, segment) in [(0, before, piece.start), (1, after, piece.end - 1)] {
+                if let Some(form) = form {
+                    meets[end] = Some(Join {
+                        form,
+                        supports: [trimmed(0, segment)?, trimmed(1, segment)?],
+                    });
+                }
+            }
+            walked_band(&sections[piece.start..=piece.end], meets, linear)
         })
         .collect::<Result<Vec<_>, BlendError>>()?;
 
@@ -1054,37 +1080,36 @@ impl MeetingBand {
 
 /// The walked surface of a fillet band's piece `span` that meets an exact
 /// run where it starts (`meets[0]`), where it ends (`meets[1]`), or both;
-/// `None` when no end gets a column ([`exact_runs::RunForm::tangent_column`]).
+/// `None` when no end keeps a column.
 ///
 /// A walked surface linear between stations leaves the circle it shares
 /// with a run along the chord to the next station, a crease of about half a
 /// station's turn against the run's exact face, which the public G1 query
 /// reads as a sharp edge. Next to each such circle this one has one more
 /// column: the circle's own control column moved a short step along the
-/// run's [`exact_runs::RunForm::march_field`], with the same weights. The
-/// field is affine, so the moved column is the circle carried along it, and
-/// the span between them leaves every point of the circle along the field
-/// there: a tangent of the exact face across the circle, so the two meet
-/// G1. Along a cylinder the moved column is the cylinder's own section; round
-/// a torus it is a section turned by at most [`exact_runs::TANGENT_TURN`],
-/// sheared off the torus by at most 5e-9 of its size, and its contacts are
-/// certified on the run's supports within [`exact_runs::SUPPORT_SHARE`] of
-/// the linear tolerance. An end whose carried contacts would not move
-/// forward along the next chord, or whose move is lost in the rounding of
-/// its coordinates, keeps its chord. The crease the chord made moves to the
-/// inserted station, inside the walked face, where it is no larger than
-/// before. The surface stays linear in V and its contact
-/// rows are polylines (side rows weigh 1), the contacts the supports are
-/// trimmed along: the field lies in the run's support planes (a cylinder's
-/// axis in both, a torus's turn in its plane), so the contact stays on a
-/// plane it starts on.
+/// run's [`exact_runs::RunForm::march_field`], with the same weights
+/// ([`exact_runs::RunForm::tangent_column`]). The field is affine, so the
+/// moved column is the circle carried along it, and the span between them
+/// leaves every point of the circle along the field there: a tangent of the
+/// exact face across the circle, so the two meet G1. The surface stays
+/// linear in V and its contact rows are polylines (side rows weigh 1), the
+/// contacts the supports are trimmed along. The crease the chord made moves
+/// to the inserted station, inside the walked face.
+///
+/// `tangent_column` sizes the column and turns down what it can judge
+/// cheaply; the authority is [`join_certificate::certify`], run on the band
+/// actually built. A column is kept only when its contact rows are simple
+/// and run on along the run, its new trims lie on the faces they trim, and
+/// the public G1 query's test passes at the shared circle. Where any of
+/// those fails, that join keeps its chord, the crease the band had before
+/// the column, and is not G1: G1 is guaranteed only where certified.
 ///
 /// # Errors
 ///
 /// Fewer than two sections, or a NURBS construction failure.
 fn walked_band(
     span: &[CircSection],
-    meets: [Option<&exact_runs::RunForm>; 2],
+    meets: [Option<Join<'_>>; 2],
     linear: f64,
 ) -> Result<Option<MeetingBand>, BlendError> {
     let n = span.len();
@@ -1092,7 +1117,7 @@ fn walked_band(
         return Err(BlendError::Math(remus_math::MathError::EmptyInput));
     }
     // Each section's control column, start / apex / end, with weights.
-    let mut columns: Vec<[(Point3, f64); 3]> = span
+    let columns: Vec<[(Point3, f64); 3]> = span
         .iter()
         .map(|section| {
             let (start, apex, end, weight) = section_arc(section);
@@ -1101,9 +1126,9 @@ fn walked_band(
         .collect();
     // The columns carried along each end's run, from the end section toward
     // its neighbour.
-    let carried = [
-        meets[0].and_then(|form| {
-            form.tangent_column(
+    let mut carried = [
+        meets[0].and_then(|join| {
+            join.form.tangent_column(
                 &columns[0],
                 span[0].center,
                 &columns[1],
@@ -1111,8 +1136,8 @@ fn walked_band(
                 linear,
             )
         }),
-        meets[1].and_then(|form| {
-            form.tangent_column(
+        meets[1].and_then(|join| {
+            join.form.tangent_column(
                 &columns[n - 1],
                 span[n - 1].center,
                 &columns[n - 2],
@@ -1121,6 +1146,78 @@ fn walked_band(
             )
         }),
     ];
+    // Build with the columns left, certify each on the band built, and
+    // drop the ones that fail; the band changes with each one dropped, so
+    // the rest are certified again on the new one.
+    loop {
+        let Some(band) = meeting_band(&columns, carried, n)? else {
+            return Ok(None);
+        };
+        let count = band.columns;
+        let inserted: Vec<usize> = [
+            (band.lead == 1).then_some(1),
+            carried[1].is_some().then_some(count - 2),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let ends = [
+            join_certificate::End {
+                join: 0,
+                carried: 1,
+                next: 2,
+                away: 1.0,
+                v: 0.0,
+            },
+            join_certificate::End {
+                join: count - 1,
+                carried: count - 2,
+                next: count - 3,
+                away: -1.0,
+                v: 1.0,
+            },
+        ];
+        let sections = [(&span[0], &span[1]), (&span[n - 1], &span[n - 2])];
+        let mut dropped = false;
+        for end in 0..2 {
+            let (Some(join), Some(_)) = (meets[end], carried[end]) else {
+                continue;
+            };
+            let (section, neighbour) = sections[end];
+            if let Err(failure) = join_certificate::certify(
+                join,
+                ends[end],
+                &band.surface,
+                &inserted,
+                section,
+                neighbour,
+                linear,
+            ) {
+                log::debug!(
+                    "ridge chain: the tangent column at end {end} of a walked piece fails its {failure:?} certificate; that join keeps its chord"
+                );
+                carried[end] = None;
+                dropped = true;
+            }
+        }
+        if !dropped {
+            return Ok(Some(band));
+        }
+    }
+}
+
+/// The band of a walked piece's section `columns` (`sections` of them) with
+/// the `carried` columns inserted beside its ends; `None` when neither end
+/// has one.
+fn meeting_band(
+    columns: &[[(Point3, f64); 3]],
+    carried: [Option<[(Point3, f64); 3]>; 2],
+    sections: usize,
+) -> Result<Option<MeetingBand>, BlendError> {
+    if carried.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let mut columns = columns.to_vec();
     let lead = usize::from(carried[0].is_some());
     if let Some(column) = carried[0] {
         columns.insert(1, column);
@@ -1128,8 +1225,6 @@ fn walked_band(
     if let Some(column) = carried[1] {
         let last = columns.len() - 1;
         columns.insert(last, column);
-    } else if lead == 0 {
-        return Ok(None);
     }
     let count = columns.len();
     let mut knots = vec![0.0; 2];
@@ -1160,7 +1255,7 @@ fn walked_band(
         surface,
         contacts,
         lead,
-        sections: n,
+        sections,
         columns: count,
     }))
 }
