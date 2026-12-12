@@ -25,6 +25,37 @@ pub fn add_certified_curve_edge(
     curve: EdgeCurve,
     domain: (f64, f64),
 ) -> Result<EdgeId, BlendError> {
+    let edge = certified_curve_edge(topo, start, end, curve, domain)?;
+    Ok(topo.add_edge(edge))
+}
+
+/// Give the existing edge `edge` the curve `curve` over `domain`, certified
+/// against its endpoints as [`add_certified_curve_edge`] certifies a new
+/// one. Every face that uses the edge takes the new curve.
+pub fn recurve_certified_edge(
+    topo: &mut Topology,
+    edge: EdgeId,
+    curve: EdgeCurve,
+    domain: (f64, f64),
+) -> Result<(), BlendError> {
+    let (start, end) = {
+        let edge = topo.edge(edge)?;
+        (edge.start(), edge.end())
+    };
+    let certified = certified_curve_edge(topo, start, end, curve, domain)?;
+    *topo.edge_mut(edge)? = certified;
+    Ok(())
+}
+
+/// The edge from `start` to `end` along `curve` over `domain`, once that
+/// span is certified against both endpoints.
+fn certified_curve_edge(
+    topo: &Topology,
+    start: VertexId,
+    end: VertexId,
+    curve: EdgeCurve,
+    domain: (f64, f64),
+) -> Result<Edge, BlendError> {
     if matches!(curve, EdgeCurve::Line) {
         return Err(BlendError::InvalidInput {
             reason: "a generated Line must use its endpoint-local domain".to_string(),
@@ -94,7 +125,7 @@ pub fn add_certified_curve_edge(
         .map_err(|error| BlendError::InvalidInput {
             reason: format!("generated curved edge lacks parameter authority: {error}"),
         })?;
-    Ok(topo.add_edge(edge))
+    Ok(edge)
 }
 
 fn generated_edge(

@@ -17,16 +17,30 @@
 //! - [`join_is_g1`]: the band and the run's exact face pass the public G1
 //!   query's test at the query's own samples of the shared circle, and a
 //!   direct normal check at more points of it.
+//!
+//! Those run before the band is assembled, on the section's own contacts.
+//! Assembly may then place the shared circle's ends on boundary vertices a
+//! short way off them, so [`assembled_join_is_g1`] runs the query's test
+//! again on the circle edge as assembled, and a column that fails it is
+//! dropped there (`blend_one`).
 
 use remus_math::curves::Circle3D;
 use remus_math::nurbs::surface::NurbsSurface;
+use remus_math::surfaces::ToroidalSurface;
 use remus_math::traits::{ParametricCurve, ParametricSurface};
 use remus_math::vec::{Point3, Vec3};
+use remus_topology::Topology;
+use remus_topology::edge::EdgeId;
 use remus_topology::face::FaceSurface;
 
 use super::exact_runs::{RunForm, SUPPORT_SHARE};
+use crate::BlendError;
 use crate::fillet_builder::end_arc_span;
 use crate::section::CircSection;
+
+mod expansion;
+
+use expansion::{ExactVec, Expansion};
 
 /// The public G1 query's threshold on `1 − cos` of the angle between the
 /// two faces' normals (`remus_operations::query::edge_is_g1`).
@@ -121,9 +135,10 @@ pub(super) fn certify(
 ///   run's own contact edge instead of retracing it, and the one after it
 ///   does not turn back past the carried contact.
 /// - No segment the carried columns (`inserted`) start or end comes within
-///   [`SEPARATION`] times `linear` of another segment of the row. Two
-///   neighbouring segments are compared outside that radius of the vertex
-///   they share, where they meet by construction.
+///   [`SEPARATION`] times `linear` of another segment of the row, by a gap
+///   rounding cannot raise ([`segment_gap`]). Two neighbouring segments are
+///   compared outside that radius of the vertex they share, where they
+///   meet by construction.
 pub(super) fn simple_trims(
     form: &RunForm,
     rows: [&[Point3]; 2],
@@ -151,12 +166,12 @@ pub(super) fn simple_trims(
                     let (vertex, far_j, far_i) = if i == j + 1 { (b, a, q) } else { (a, b, p) };
                     match (clipped(vertex, far_j, apart), clipped(vertex, far_i, apart)) {
                         (Some(from_j), Some(from_i)) => {
-                            segment_distance(from_j, far_j, from_i, far_i) > apart
+                            segment_gap(from_j, far_j, from_i, far_i) > apart
                         }
                         _ => true,
                     }
                 } else {
-                    segment_distance(a, b, p, q) > apart
+                    segment_gap(a, b, p, q) > apart
                 }
             })
         })
@@ -171,42 +186,111 @@ fn clipped(vertex: Point3, far: Point3, radius: f64) -> Option<Point3> {
     (length > radius).then(|| vertex + along * (radius / length))
 }
 
-/// The distance between the segments `[a, b]` and `[p, q]`, by the closest
-/// points of their lines clamped to the segments (Ericson, *Real-Time
-/// Collision Detection*, §5.1.9).
-pub(super) fn segment_distance(a: Point3, b: Point3, p: Point3, q: Point3) -> f64 {
-    let d1 = b - a;
-    let d2 = q - p;
-    let r = a - p;
-    let (aa, ee, f) = (d1.length_squared(), d2.length_squared(), d2.dot(r));
-    let (s, t) = if aa <= f64::MIN_POSITIVE && ee <= f64::MIN_POSITIVE {
-        (0.0, 0.0)
-    } else if aa <= f64::MIN_POSITIVE {
-        (0.0, (f / ee).clamp(0.0, 1.0))
+/// How many roundings (`f64::EPSILON` times the size of what is rounded)
+/// [`segment_gap`] allows each quantity it reads: several times the few
+/// each one takes.
+const ROUNDING: f64 = 64.0;
+
+/// A lower bound on the distance between the segments `[a, b]` and
+/// `[p, q]` that rounding cannot raise, so a gap it reports is there.
+///
+/// The distance is the least of the four ends' distances to the other
+/// segment, unless the closest points of the segments' lines lie inside
+/// both segments, when it is the lines' distance `|r · n| / |n|`. Those
+/// closest points are `n · (d₂ × r) / |n|²` along the first and
+/// `n · (d₁ × r) / |n|²` along the second (`d₁ = b − a`, `d₂ = q − p`,
+/// `n = d₁ × d₂`, `r = a − p`).
+///
+/// For nearly parallel segments rounding decides that wrongly: the usual
+/// closed form's determinant `|d₁|²|d₂|² − (d₁ · d₂)²` rounds to zero for
+/// (0, 0) → (64, 0) against (0, −2⁻²²) → (64, 2⁻²²), and it then read
+/// 2⁻²² for two segments that cross at (32, 0). So the decision is filtered
+/// (Shewchuk): taken in rounded arithmetic where it is further from its
+/// boundary than its rounding, and otherwise in exact arithmetic
+/// ([`expansion`]). The lines' distance is then a bound below it, its
+/// rounding taken off, and the result is lowered by the rounding of the
+/// ends' distances.
+pub(super) fn segment_gap(a: Point3, b: Point3, p: Point3, q: Point3) -> f64 {
+    let size = [a, b, p, q]
+        .iter()
+        .flat_map(|point| point.0)
+        .fold(0.0_f64, |size, x| size.max(x.abs()));
+    let gap = |distance: f64| (ROUNDING * f64::EPSILON).mul_add(-size, distance).max(0.0);
+    let ends = point_segment_distance(a, p, q)
+        .min(point_segment_distance(b, p, q))
+        .min(point_segment_distance(p, a, b))
+        .min(point_segment_distance(q, a, b));
+    let (d1, d2, r) = (b - a, q - p, a - p);
+    let (l1, l2, lr) = (d1.length(), d2.length(), r.length());
+    if !(l1 > 0.0 && l2 > 0.0) {
+        // A point against a segment: its ends' distance.
+        return gap(ends);
+    }
+    let slack = ROUNDING * f64::EPSILON;
+    let normal = d1.cross(d2);
+    let length = normal.length();
+    let normal_error = slack * l1 * l2;
+    let square = length * length;
+    let square_error = slack * (l1 * l2) * (l1 * l2);
+    // Each closest point's numerator, against `0` and `|n|²`, beyond its
+    // rounding and the denominator's.
+    let along = [
+        (normal.dot(d2.cross(r)), slack * l1 * l2 * l2 * lr),
+        (normal.dot(d1.cross(r)), slack * l1 * l2 * l1 * lr),
+    ];
+    if along.iter().any(|&(numerator, error)| {
+        numerator + error < 0.0 || numerator - error > square + square_error
+    }) {
+        return gap(ends);
+    }
+    if length > normal_error
+        && along.iter().all(|&(numerator, error)| {
+            numerator - error >= 0.0 && numerator + error <= square - square_error
+        })
+    {
+        let line = (r.dot(normal).abs() - slack * lr * l1 * l2) / (length + normal_error);
+        return gap(ends.min(line));
+    }
+    match exact_line_distance(a, b, p, q) {
+        Some(line) => gap(ends.min(line)),
+        None => gap(ends),
+    }
+}
+
+/// The distance between the lines of `[a, b]` and `[p, q]`, less its
+/// rounding, when their closest points lie inside both segments, decided
+/// exactly; `None` when they do not, or the lines are parallel.
+fn exact_line_distance(a: Point3, b: Point3, p: Point3, q: Point3) -> Option<f64> {
+    let (d1, d2, r) = (
+        ExactVec::between(a, b),
+        ExactVec::between(p, q),
+        ExactVec::between(p, a),
+    );
+    let normal = d1.cross(&d2);
+    let square = normal.dot(&normal);
+    if square.sign() == 0 {
+        return None;
+    }
+    let inside =
+        |numerator: Expansion| numerator.sign() >= 0 && square.minus(&numerator).sign() >= 0;
+    if !(inside(normal.dot(&d2.cross(&r))) && inside(normal.dot(&d1.cross(&r)))) {
+        return None;
+    }
+    // Each estimate is within a few roundings of its exact value.
+    let line = normal.dot(&r).estimate().abs() / square.estimate().sqrt();
+    Some(line * 16.0f64.mul_add(-f64::EPSILON, 1.0))
+}
+
+/// The distance from `point` to the segment `[p, q]`.
+fn point_segment_distance(point: Point3, p: Point3, q: Point3) -> f64 {
+    let along = q - p;
+    let square = along.length_squared();
+    let t = if square > 0.0 {
+        ((point - p).dot(along) / square).clamp(0.0, 1.0)
     } else {
-        let c = d1.dot(r);
-        if ee <= f64::MIN_POSITIVE {
-            ((-c / aa).clamp(0.0, 1.0), 0.0)
-        } else {
-            let bb = d1.dot(d2);
-            let denom = aa.mul_add(ee, -(bb * bb));
-            let mut s = if denom > 0.0 {
-                (bb.mul_add(f, -(c * ee)) / denom).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let mut t = bb.mul_add(s, f) / ee;
-            if t < 0.0 {
-                t = 0.0;
-                s = (-c / aa).clamp(0.0, 1.0);
-            } else if t > 1.0 {
-                t = 1.0;
-                s = ((bb - c) / aa).clamp(0.0, 1.0);
-            }
-            (s, t)
-        }
+        0.0
     };
-    ((a + d1 * s) - (p + d2 * t)).length()
+    (point - (p + along * t)).length()
 }
 
 /// Whether each side's carried contact lies within [`SUPPORT_SHARE`] of
@@ -214,9 +298,13 @@ pub(super) fn segment_distance(a: Point3, b: Point3, p: Point3, q: Point3) -> f6
 /// (`supports`), and the two new trim segments beside it within `linear`
 /// of it, or, on a curved face whose chord to the next station (`chord_to`)
 /// already strayed further, within that chord's own deviation (plus the
-/// carried contact's share). Every deviation is the segment's largest, in
-/// closed form or a bound ([`segment_deviation`]); a face it has none for
-/// is not certified.
+/// carried contact's share). A new segment's deviation is its largest, in
+/// closed form or a bound above it ([`segment_deviation`]); a face it has
+/// none for is not certified. The chord's, which only widens the
+/// allowance, is a bound below it ([`segment_deviation_floor`]): on a
+/// torus the bound above may be several times the chord's true deviation,
+/// and an allowance read from it would pass a segment further off the face
+/// than both `linear` and the chord.
 pub(super) fn trims_on_supports(
     supports: [&FaceSurface; 2],
     rows: [&[Point3]; 2],
@@ -230,7 +318,7 @@ pub(super) fn trims_on_supports(
         let face = supports[k];
         let (Some(at_carried), Some(chord)) = (
             segment_deviation(face, carried, carried),
-            segment_deviation(face, shared, chord_to[k]),
+            segment_deviation_floor(face, shared, chord_to[k]),
         ) else {
             return false;
         };
@@ -273,16 +361,11 @@ pub(super) fn segment_deviation(face: &FaceSurface, a: Point3, b: Point3) -> Opt
             Some(round_deviation(a - sphere.center(), span, sphere.radius()))
         }
         FaceSurface::Torus(torus) => {
-            let axis = torus.z_axis().normalize().ok()?;
             let (major, minor) = (torus.major_radius(), torus.minor_radius());
             // The distance from the torus's centre circle, which is
             // 1-Lipschitz, and whose Hessian's eigenvalues are 0, 1/g round
             // the tube and at most 1/(major − g) along the circle.
-            let core = |point: Point3| {
-                let offset = point - torus.center();
-                let height = offset.dot(axis);
-                ((offset - axis * height).length() - major).hypot(height)
-            };
+            let core = torus_core(torus)?;
             let (from, to) = (core(a), core(b));
             let ends = (from - minor).abs().max((to - minor).abs());
             let length = span.length();
@@ -299,6 +382,40 @@ pub(super) fn segment_deviation(face: &FaceSurface, a: Point3, b: Point3) -> Opt
         }
         FaceSurface::Cone(_) | FaceSurface::Nurbs(_) => None,
     }
+}
+
+/// The distance of a point from `torus`'s centre circle, the circle its
+/// tube's centre runs round; `None` for a torus without an axis.
+fn torus_core(torus: &ToroidalSurface) -> Option<impl Fn(Point3) -> f64 + '_> {
+    let axis = torus.z_axis().normalize().ok()?;
+    let major = torus.major_radius();
+    Some(move |point: Point3| {
+        let offset = point - torus.center();
+        let height = offset.dot(axis);
+        ((offset - axis * height).length() - major).hypot(height)
+    })
+}
+
+/// How many spans [`segment_deviation_floor`] cuts a torus segment into.
+const FLOOR_SPANS: u32 = 16;
+
+/// A bound below the largest distance of the segment `[a, b]` from `face`'s
+/// surface: [`segment_deviation`] itself where that is exact (a plane, a
+/// cylinder or a sphere), and on a torus the largest exact distance from it
+/// of the points that cut the segment into [`FLOOR_SPANS`] equal spans, its
+/// ends included. `None` where [`segment_deviation`] has none.
+pub(super) fn segment_deviation_floor(face: &FaceSurface, a: Point3, b: Point3) -> Option<f64> {
+    let FaceSurface::Torus(torus) = face else {
+        return segment_deviation(face, a, b);
+    };
+    segment_deviation(face, a, b)?;
+    let core = torus_core(torus)?;
+    let minor = torus.minor_radius();
+    Some(
+        (0..=FLOOR_SPANS)
+            .map(|i| (core(a + (b - a) * (f64::from(i) / f64::from(FLOOR_SPANS))) - minor).abs())
+            .fold(0.0, f64::max),
+    )
 }
 
 /// The largest `|ρ − radius|` along `start + t · span`, `t ∈ [0, 1]`, where
@@ -370,11 +487,51 @@ pub(super) fn join_is_g1(
         })
 }
 
+/// Whether the circle edge `edge`, as assembled, joins the run's `exact`
+/// face and the walked `band` G1 as the public G1 query reads it
+/// (`remus_operations::query::edge_is_g1`): at the edge's own samples, a
+/// quarter, half and three quarters along its stored domain between its
+/// vertices, each face's normal found by projecting the sample onto it
+/// (`FaceSurface::project_point`, then `FaceSurface::normal`), the two
+/// within [`G1_SHARE`] of [`G1_QUERY`]. Normals are compared up to sign, as
+/// in [`join_is_g1`]. An edge without an authoritative domain, or a sample
+/// either face cannot place, is not G1.
+///
+/// # Errors
+///
+/// `edge` or one of its vertices is not in `topo`.
+pub(super) fn assembled_join_is_g1(
+    topo: &Topology,
+    edge: EdgeId,
+    exact: &FaceSurface,
+    band: &FaceSurface,
+) -> Result<bool, BlendError> {
+    let edge = topo.edge(edge)?;
+    let start = topo.vertex(edge.start())?.point();
+    let end = topo.vertex(edge.end())?.point();
+    let Ok((t0, t1)) = edge.strict_domain() else {
+        return Ok(false);
+    };
+    let normal = |face: &FaceSurface, point: Point3| -> Option<Vec3> {
+        let (u, v) = face.project_point(point)?;
+        face.normal(u, v).normalize().ok()
+    };
+    Ok([0.25, 0.5, 0.75].iter().all(|&fraction| {
+        let point =
+            edge.curve()
+                .evaluate_with_endpoints((t1 - t0).mul_add(fraction, t0), start, end);
+        match (normal(exact, point), normal(band, point)) {
+            (Some(a), Some(b)) => 1.0 - a.dot(b).abs() <= G1_SHARE * G1_QUERY,
+            _ => false,
+        }
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use remus_math::surfaces::{CylindricalSurface, SphericalSurface, ToroidalSurface};
+    use remus_math::surfaces::{CylindricalSurface, SphericalSurface};
 
     use super::*;
 
@@ -451,51 +608,240 @@ mod tests {
     }
 
     #[test]
-    fn segments_measure_their_closest_points() {
+    fn segment_gaps_sit_just_below_their_closest_points() {
         let p = |x: f64, y: f64, z: f64| Point3::new(x, y, z);
+        // At or below the distance, by no more than the rounding allowed.
+        let below = |gap: f64, distance: f64| gap <= distance && distance - gap < 1e-12;
         // Crossing lines, 2 apart.
-        assert!(
-            (segment_distance(
+        assert!(below(
+            segment_gap(
                 p(-1.0, 0.0, 0.0),
                 p(1.0, 0.0, 0.0),
                 p(0.0, -1.0, 2.0),
                 p(0.0, 1.0, 2.0)
-            ) - 2.0)
-                .abs()
-                < 1e-15
-        );
+            ),
+            2.0
+        ));
         // Parallel, overlapping.
-        assert!(
-            (segment_distance(
+        assert!(below(
+            segment_gap(
                 p(0.0, 0.0, 0.0),
                 p(2.0, 0.0, 0.0),
                 p(1.0, 0.5, 0.0),
                 p(3.0, 0.5, 0.0)
-            ) - 0.5)
-                .abs()
-                < 1e-15
-        );
+            ),
+            0.5
+        ));
         // Apart along their line: end to end.
-        assert!(
-            (segment_distance(
+        assert!(below(
+            segment_gap(
                 p(0.0, 0.0, 0.0),
                 p(1.0, 0.0, 0.0),
                 p(3.0, 0.0, 0.0),
                 p(4.0, 0.0, 0.0)
-            ) - 2.0)
-                .abs()
-                < 1e-15
-        );
+            ),
+            2.0
+        ));
         // A point against a segment.
-        assert!(
-            (segment_distance(
+        assert!(below(
+            segment_gap(
                 p(0.5, 1.0, 0.0),
                 p(0.5, 1.0, 0.0),
                 p(0.0, 0.0, 0.0),
                 p(1.0, 0.0, 0.0)
-            ) - 1.0)
-                .abs()
-                < 1e-15
+            ),
+            1.0
+        ));
+    }
+
+    /// The distance between two segments, its closest point found along
+    /// the first by ternary search: the distance from a point moving along
+    /// one segment to the other is convex.
+    fn searched_distance(a: Point3, b: Point3, p: Point3, q: Point3) -> f64 {
+        let at = |s: f64| point_segment_distance(a + (b - a) * s, p, q);
+        let (mut low, mut high) = (0.0, 1.0);
+        for _ in 0..200 {
+            let (m1, m2) = ((2.0 * low + high) / 3.0, (low + 2.0 * high) / 3.0);
+            if at(m1) <= at(m2) {
+                high = m2;
+            } else {
+                low = m1;
+            }
+        }
+        at(0.5 * (low + high)).min(at(0.0)).min(at(1.0))
+    }
+
+    /// #2306, finding 1: two nearly parallel segments that cross. The
+    /// closed form's determinant `|d₁|²|d₂|² − (d₁·d₂)²` rounds to zero for
+    /// them, and it read the ends' 2⁻²² apart for segments that meet at
+    /// (32, 0).
+    #[test]
+    fn nearly_parallel_segments_that_cross_leave_no_gap() {
+        let p = |x: f64, y: f64, z: f64| Point3::new(x, y, z);
+        let tiny = 2.0_f64.powi(-22);
+        let (a, b) = (p(0.0, 0.0, 0.0), p(64.0, 0.0, 0.0));
+        let (c, d) = (p(0.0, -tiny, 0.0), p(64.0, tiny, 0.0));
+        let (d1, d2) = (b - a, d - c);
+        assert_eq!(
+            d1.length_squared()
+                .mul_add(d2.length_squared(), -(d1.dot(d2) * d1.dot(d2)))
+                .to_bits(),
+            0.0_f64.to_bits(),
+            "the determinant rounds away"
         );
+        for (first, second) in [((a, b), (c, d)), ((c, d), (a, b)), ((b, a), (c, d))] {
+            assert_eq!(
+                segment_gap(first.0, first.1, second.0, second.1).to_bits(),
+                0.0_f64.to_bits()
+            );
+        }
+        // Lifted 1e-9 off each other, they pass that far apart, no
+        // further.
+        let lift = Vec3::new(0.0, 0.0, 1e-9);
+        let gap = segment_gap(a, b, c + lift, d + lift);
+        assert!(gap <= 1e-9, "{gap}");
+    }
+
+    /// The gap stays at or below the distance for segments in every
+    /// relation, nearly parallel ones included, and close below it where
+    /// the segments meet at an angle.
+    #[test]
+    fn segment_gaps_never_exceed_the_distance() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            #[allow(clippy::cast_precision_loss)]
+            let unit = (state >> 11) as f64 / (1_u64 << 53) as f64;
+            2.0f64.mul_add(unit, -1.0)
+        };
+        for case in 0..4000 {
+            let mut point =
+                |scale: f64| Point3::new(scale * next(), scale * next(), scale * next());
+            let (a, b) = (point(50.0), point(50.0));
+            let (p, q) = if case % 2 == 0 {
+                // Nearly parallel to the first, offset and tilted a little.
+                let shift = Vec3::new(next(), next(), next()) * 1e-6;
+                let tilt =
+                    Vec3::new(next(), next(), next()) * 10f64.powf(-3.0 - 9.0 * next().abs());
+                (a + shift + (b - a) * (0.3 * next()), b + shift + tilt)
+            } else {
+                (point(50.0), point(50.0))
+            };
+            let gap = segment_gap(a, b, p, q);
+            let distance = searched_distance(a, b, p, q).min(searched_distance(p, q, a, b));
+            assert!(gap <= distance, "case {case}: gap {gap} above {distance}");
+            let (d1, d2) = (b - a, q - p);
+            let sine = d1.cross(d2).length() / (d1.length() * d2.length());
+            if sine > 1e-3 {
+                assert!(
+                    distance - gap < 1e-9,
+                    "case {case}: gap {gap} far below {distance}"
+                );
+            }
+        }
+    }
+
+    /// A cylinder run along the x axis, for its level.
+    fn along_x() -> RunForm {
+        RunForm::Cylinder {
+            origin: Point3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(1.0, 0.0, 0.0),
+            radius: 1.0,
+            normals: [Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)],
+            edge_point: Point3::new(0.0, -1.0, 1.0),
+        }
+    }
+
+    /// #2306, finding 1, in a contact row: the new segment from the shared
+    /// contact to the carried one crosses the row's return, nearly parallel
+    /// to it, 2⁻²² from its ends. The closed form read that as further apart
+    /// than the linear tolerance (1e-7) and certified the row. Every other
+    /// pair of segments is that far apart or more: the row climbs out of
+    /// the plane before it returns, so it doubles back on nothing else.
+    #[test]
+    fn a_row_crossing_itself_nearly_parallel_is_not_simple() {
+        let p = |x: f64, y: f64, z: f64| Point3::new(x, y, z);
+        let tiny = 2.0_f64.powi(-22);
+        let row = [
+            p(0.0, -tiny, 0.0),
+            p(64.0, tiny, 0.0),
+            p(128.0, 0.0, 0.0),
+            p(128.0, 0.0, 1.0),
+            p(64.0, 0.0, 0.0),
+            p(0.0, 0.0, 0.0),
+        ];
+        let end = End {
+            join: 0,
+            carried: 1,
+            next: 2,
+            away: 1.0,
+            v: 0.0,
+        };
+        assert!(!simple_trims(&along_x(), [&row, &row], end, &[1], 1e-7));
+        // Without the return the same row is simple.
+        assert!(simple_trims(
+            &along_x(),
+            [&row[..3], &row[..3]],
+            end,
+            &[1],
+            1e-7
+        ));
+    }
+
+    /// #2306, finding 3: a torus chord's bound above can be several times
+    /// its true deviation. Read as the allowance, it passed a new trim
+    /// segment 8e-6 off the torus beside a chord only 2.1e-6 off it.
+    #[test]
+    fn a_torus_chord_widens_the_allowance_only_by_its_own_deviation() {
+        let torus = ToroidalSurface::new(Point3::new(0.0, 0.0, 0.0), 5.0, 1.0).unwrap();
+        let face = FaceSurface::Torus(torus);
+        // The chord runs 0.01 round the outer equator, radius 6.
+        let turn = 0.01_f64 / 6.0;
+        let shared = Point3::new(6.0, 0.0, 0.0);
+        let chord_to = Point3::new(6.0 * turn.cos(), 6.0 * turn.sin(), 0.0);
+        let chord_off = 6.0 * (1.0 - (0.5 * turn).cos());
+        let chord_bound = segment_deviation(&face, shared, chord_to).unwrap();
+        assert!(chord_bound > 5.0 * chord_off, "{chord_bound} {chord_off}");
+        let floor = segment_deviation_floor(&face, shared, chord_to).unwrap();
+        assert!((floor - chord_off).abs() < 1e-12, "{floor} {chord_off}");
+        // The carried contact 8e-3 round the tube: on the torus, and its
+        // segment from the shared contact sags 1 − cos 4e-3 ≈ 8e-6 off it.
+        let across = 8e-3_f64;
+        let carried = Point3::new(5.0 + across.cos(), 0.0, across.sin());
+        let sag = 1.0 - (0.5 * across).cos();
+        let bound = segment_deviation(&face, shared, carried).unwrap();
+        assert!(
+            sag > chord_off + 1e-7 && bound < chord_bound,
+            "{sag} {bound}"
+        );
+        let row = [shared, carried, carried];
+        let end = End {
+            join: 0,
+            carried: 1,
+            next: 2,
+            away: 1.0,
+            v: 0.0,
+        };
+        assert!(!trims_on_supports(
+            [&face, &face],
+            [&row, &row],
+            end,
+            [chord_to, chord_to],
+            1e-7
+        ));
+        // A carried contact whose segment sags no more than the chord is
+        // kept.
+        let across = 1e-3_f64;
+        let carried = Point3::new(5.0 + across.cos(), 0.0, across.sin());
+        let row = [shared, carried, carried];
+        assert!(trims_on_supports(
+            [&face, &face],
+            [&row, &row],
+            end,
+            [chord_to, chord_to],
+            1e-7
+        ));
     }
 }

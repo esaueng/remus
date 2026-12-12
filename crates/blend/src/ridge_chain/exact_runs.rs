@@ -1738,4 +1738,169 @@ mod tests {
         assert!(!form.holds(&off, 1e-7));
         assert!(!form.near(&off, 1e-5));
     }
+
+    /// #2306, finding 2: a column certified on its section's contacts must
+    /// also pass the public G1 query on the circle edge assembly builds,
+    /// whose end the trimmer may take from a boundary vertex 4e-8 off the
+    /// contact. Here the band handed to assembly has its column turned off
+    /// the run's tangent, as the query reads a band whose projection
+    /// settles elsewhere: the column is dropped, and the contact edges
+    /// already built along it take the band's chord.
+    #[test]
+    fn a_column_failing_on_its_assembled_circle_keeps_the_chord() {
+        use remus_topology::Topology;
+        use remus_topology::edge::EdgeCurve;
+        use remus_topology::vertex::Vertex;
+
+        use crate::builder_utils::add_certified_curve_edge;
+        use crate::fillet_builder::{make_end_arc, sections_to_contact_curve};
+        use crate::walker::section_arc;
+
+        let form = straight();
+        let still = Vec3::new(0.0, 0.0, 0.0);
+        // The run's sections, then the walked piece's (as in
+        // `a_walked_piece_leaves_a_cylinder_run_along_it`).
+        let sections = [
+            walked(&form, Point3::new(-1.0, 0.0, 0.0), still),
+            walked(&form, Point3::new(-0.5, 0.0, 0.0), still),
+            walked(&form, Point3::new(0.0, 0.0, 0.0), still),
+            walked(
+                &form,
+                Point3::new(0.5, 0.0, 0.0),
+                Vec3::new(0.0, 0.01, 0.02),
+            ),
+            walked(
+                &form,
+                Point3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.04, 0.08),
+            ),
+        ];
+        let pieces = [
+            Piece {
+                start: 0,
+                end: 2,
+                form: Some(form),
+            },
+            Piece {
+                start: 2,
+                end: 4,
+                form: None,
+            },
+        ];
+        let supports = own_supports(&form);
+        let join = super::super::Join {
+            form: &form,
+            supports: [&supports[0], &supports[1]],
+        };
+        let joins = [[None, None], [Some(join), None]];
+        let linear = 1e-7;
+        let span = &sections[2..];
+        let contacts = [
+            sections_to_contact_curve(&sections, |section| section.p1).unwrap(),
+            sections_to_contact_curve(&sections, |section| section.p2).unwrap(),
+        ];
+        // The piece's column as `walked_band` carries it, and the same one
+        // with its apex moved 1e-4 off the run.
+        let columns: Vec<[(Point3, f64); 3]> = span
+            .iter()
+            .map(|section| {
+                let (start, apex, end, weight) = section_arc(section);
+                [(start, 1.0), (apex, weight), (end, 1.0)]
+            })
+            .collect();
+        let carried = form
+            .tangent_column(
+                &columns[0],
+                span[0].center,
+                &columns[1],
+                span[1].center,
+                linear,
+            )
+            .unwrap();
+        let mut turned = carried;
+        turned[1].0 = turned[1].0 + Vec3::new(0.0, -1e-4, 1e-4);
+
+        for (band, kept) in [
+            (
+                super::super::walked_band(span, joins[1], linear).unwrap(),
+                true,
+            ),
+            (
+                super::super::meeting_band(&columns, [Some(turned), None], span.len()).unwrap(),
+                false,
+            ),
+        ] {
+            let band = band.unwrap();
+            assert!(band.carries(0) && !band.carries(1));
+            let mut topo = Topology::new();
+            // Side 0's vertex on the shared circle is a boundary vertex 4e-8
+            // off its contact.
+            let shift = Vec3::new(0.0, 0.0, 4e-8);
+            let at_join = [
+                topo.add_vertex(Vertex::new(span[0].p1 + shift, linear)),
+                topo.add_vertex(Vertex::new(span[0].p2, linear)),
+            ];
+            let at_end = [
+                topo.add_vertex(Vertex::new(span[2].p1, linear)),
+                topo.add_vertex(Vertex::new(span[2].p2, linear)),
+            ];
+            let edges = [0, 1].map(|k| {
+                add_certified_curve_edge(
+                    &mut topo,
+                    at_join[k],
+                    at_end[k],
+                    EdgeCurve::NurbsCurve(band.contacts[k].clone()),
+                    (band.station(0), band.station(2)),
+                )
+                .unwrap()
+            });
+            let circle = make_end_arc(
+                &mut topo,
+                at_join[0],
+                at_join[1],
+                span[0].center,
+                form.section_normal(span[0].center).unwrap(),
+                span[0].radius,
+                form.corner(span[0].center).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+            let circles = std::iter::once((2, circle)).collect();
+            let segments = [vec![(2, 4, edges[0])], vec![(2, 4, edges[1])]];
+            let mut meeting = [None, Some(band)];
+            super::super::settle_assembled_joins(
+                &mut topo,
+                &pieces,
+                &joins,
+                &mut meeting,
+                &circles,
+                &segments,
+                &sections,
+                &contacts,
+                linear,
+            )
+            .unwrap();
+            assert_eq!(meeting[1].is_some(), kept, "kept {kept}");
+            for (k, edge) in edges.into_iter().enumerate() {
+                let edge = topo.edge(edge).unwrap();
+                let curve = match edge.curve() {
+                    EdgeCurve::NurbsCurve(curve) => Some(curve),
+                    _ => None,
+                }
+                .expect("a contact edge is a NURBS curve");
+                // Through the middle section, at its station on the band or
+                // on the chord's polyline.
+                let (trim, middle) = match &meeting[1] {
+                    Some(band) => ((band.station(0), band.station(2)), band.station(1)),
+                    None => ((0.5, 1.0), 0.75),
+                };
+                assert_eq!(edge.trim(), Some(trim));
+                let through = if k == 0 { span[1].p1 } else { span[1].p2 };
+                assert!((curve.evaluate(middle) - through).length() < 1e-15);
+                if meeting[1].is_none() {
+                    assert_eq!(curve, &contacts[k]);
+                }
+            }
+        }
+    }
 }
