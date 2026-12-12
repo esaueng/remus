@@ -29,15 +29,23 @@
 //!
 //! - Each edge is an exact circle (an ellipse, however round, has an
 //!   eccentricity nothing here measures), a latitude or a meridian of the
-//!   frame, measured on its stored circle. A circle's departure from the iso-line it is read as
-//!   (its normal's tilt, its centre's offset, its radius off the sphere)
-//!   moves the face's area by at most that departure times the line's
+//!   frame, measured on the circle it evaluates (its axes' plane, not its
+//!   stored normal). A circle's departure from the iso-line it is read as
+//!   (its plane's tilt, its centre's offset, its radius off the sphere)
+//!   moves the face's area by at most that departure times the arc's
 //!   angular length, to first order; the polygon's segments that are not
 //!   exactly axis-parallel (sampling rounding) move it by at most
 //!   `|Δu| |Δv|` each, and the rounding of each chart coordinate moves it by
 //!   that rounding times the area's first-order sensitivity to it (#2308
 //!   re-check: a wedge `2e-7` wide read 1.6e-9 low on its longitudes'
 //!   rounding alone). Their sum must stay within [`CERTIFIED`] of the area.
+//! - A meridian's samples take their longitude from its plane, which fixes
+//!   it to a few ulps of a unit vector, not from their positions, whose
+//!   rounding turns `u` by that rounding over the sample's distance from the
+//!   axis (#2310: an octant split `2e-7` below its pole was charged 4.3e-12
+//!   for the longitude of the split, which its plane already fixed, and fell
+//!   back to a reading 2.5e-5 low). What reading a circle as its meridian
+//!   moves is its departure, charged above.
 //! - Only a sample of a certified meridian can be a pole: a meridian runs
 //!   through both poles by construction, a latitude never comes within
 //!   [`MIN_COLATITUDE`] of one (#2308 review: a latitude `8e-8` from the
@@ -134,10 +142,16 @@ impl Ring {
 
 /// `curve` as a circle lying on `sphere`, or `None` when it is no such
 /// circle.
+///
+/// The circle is the one the curve evaluates: its plane is its evaluation
+/// axes' span, whatever normal it stores, and axes off orthonormal make it
+/// an ellipse whose radius strays by at most that defect, charged as lying
+/// off the sphere (#2318 review: a stored normal turned `1e-8` from the
+/// axes' read the meridian it bounds `1e-8` off, 6.4e-9 of an octant).
 fn ring(curve: &EdgeCurve, sphere: &SphericalSurface) -> Option<Ring> {
     let reach = sphere.radius();
-    let (centre, normal, radius) = match curve {
-        EdgeCurve::Circle(c) => (c.center(), c.normal(), c.radius()),
+    let (centre, (x, y), radius) = match curve {
+        EdgeCurve::Circle(c) => (c.center(), (c.u_axis(), c.v_axis()), c.radius()),
         // An ellipse, even one whose semiaxes agree to the tolerance, has
         // an eccentricity no departure here measures (#2308 re-check).
         EdgeCurve::Ellipse(_)
@@ -146,12 +160,16 @@ fn ring(curve: &EdgeCurve, sphere: &SphericalSurface) -> Option<Ring> {
         | EdgeCurve::Hyperbola(_)
         | EdgeCurve::Parabola(_) => return None,
     };
-    let normal = normal.normalize().ok()?;
+    let normal = x.cross(y).normalize().ok()?;
+    // The singular values of the axes stray from 1 by at most this.
+    let defect = (x.dot(x) - 1.0).abs() + (y.dot(y) - 1.0).abs() + 2.0 * x.dot(y).abs();
     let offset = (centre - sphere.center()) * reach.recip();
     let radius = radius / reach;
     // On the sphere: centred on the sphere's diameter along its normal, at
     // the radius that diameter's section has there.
-    let off_sphere = offset.cross(normal).length() + (radius.hypot(offset.length()) - 1.0).abs();
+    let off_sphere = offset.cross(normal).length()
+        + (radius.hypot(offset.length()) - 1.0).abs()
+        + radius * defect;
     (off_sphere <= 2.0 * ISO_TOL).then_some(Ring {
         normal,
         offset,
@@ -218,6 +236,26 @@ fn chart_rounding(position: f64, rho: f64, value: f64) -> f64 {
     position / rho + 8.0 * f64::EPSILON * (value.abs() + TAU)
 }
 
+/// The longitude in `frame` of the meridian whose plane has `normal`, on the
+/// side of it where the sample at `(x, y)` (frame coordinates) lies, and the
+/// length of the normal's projection off the axis, which scales the
+/// longitude's rounding as a sample's distance from the axis scales its
+/// position's. `None` when the sample lies more than 60° from either side's
+/// half-plane, which no sample of the meridian can.
+fn meridian_longitude(
+    normal: Vec3,
+    frame: &SphericalSurface,
+    x: f64,
+    y: f64,
+) -> Option<(f64, f64)> {
+    let (a, b) = (frame.x_axis().dot(normal), frame.y_axis().dot(normal));
+    let across = a.hypot(b);
+    // The plane meets the equator along `±(−b, a)`; the sample picks a sign.
+    let side = a * y - b * x;
+    let sign = side.signum();
+    (side.abs() >= 0.5 * across * x.hypot(y)).then(|| ((a * sign).atan2(-b * sign), across))
+}
+
 /// A face's exact `(u, v)` polygon.
 struct ExactLoop {
     points: Vec<Point2>,
@@ -230,17 +268,28 @@ struct ExactLoop {
 }
 
 /// The exact `(u, v)` polygon of a boundary sampled at `points` on `frame`,
-/// every edge of which is a latitude or a meridian there (`on_meridian`
-/// marks the meridians' samples), or `None` when it does not close in one
-/// chart as a counter-clockwise rectilinear polygon whose every side spans
-/// at least [`MIN_EXTENT`].
+/// every edge of which is a latitude or a meridian there (`meridians` gives
+/// each meridian sample its circle's normal), or `None` when it does not
+/// close in one chart as a counter-clockwise rectilinear polygon whose every
+/// side spans at least [`MIN_EXTENT`].
 fn exact_loop(
     points: &[Point3],
-    on_meridian: &[bool],
+    meridians: &[Option<Vec3>],
     frame: &SphericalSurface,
 ) -> Option<ExactLoop> {
+    read_loop(points, meridians, frame, true)
+}
+
+/// [`exact_loop`], its meridians' longitudes read from their planes when
+/// `planes`, otherwise from their samples (the reading #2310 replaced).
+fn read_loop(
+    points: &[Point3],
+    meridians: &[Option<Vec3>],
+    frame: &SphericalSurface,
+    planes: bool,
+) -> Option<ExactLoop> {
     let n = points.len();
-    if on_meridian.len() != n {
+    if meridians.len() != n {
         return None;
     }
     let reach = frame.radius();
@@ -250,34 +299,40 @@ fn exact_loop(
     let position = 16.0
         * f64::EPSILON
         * (2.0 + (frame.center() - Point3::new(0.0, 0.0, 0.0)).length() / reach);
-    // `u`, `v` and the distance from the axis, read with `atan2` so the
-    // latitude keeps its digits near the poles.
-    let chart: Vec<(f64, f64, f64)> = points
-        .iter()
-        .map(|&p| {
-            let d = p - frame.center();
-            let (x, y, z) = (
-                frame.x_axis().dot(d),
-                frame.y_axis().dot(d),
-                frame.z_axis().dot(d),
-            );
-            let rho = x.hypot(y);
-            (y.atan2(x), z.atan2(rho), rho)
-        })
-        .collect();
-    let at_pole = |i: usize| on_meridian[i] && chart[i].2 <= POLE_TOL * reach;
+    // `u`, `v`, the distance from the axis, and what divides the position
+    // error in the rounding of `u`: `v` is read with `atan2` so it keeps its
+    // digits near the poles, `u` from a meridian's plane or a latitude
+    // sample's position.
+    let mut chart: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(n);
+    for (&p, &plane) in points.iter().zip(meridians) {
+        let d = p - frame.center();
+        let (x, y, z) = (
+            frame.x_axis().dot(d),
+            frame.y_axis().dot(d),
+            frame.z_axis().dot(d),
+        );
+        let rho = x.hypot(y);
+        let (u, across) = match plane.filter(|_| planes) {
+            // A pole sample's side is undefined; the walk skips it.
+            Some(normal) if rho > POLE_TOL * reach => meridian_longitude(normal, frame, x, y)?,
+            _ => (y.atan2(x), rho / reach),
+        };
+        chart.push((u, z.atan2(rho), rho, across));
+    }
+    let on_meridian = |i: usize| meridians[i].is_some();
+    let at_pole = |i: usize| on_meridian(i) && chart[i].2 <= POLE_TOL * reach;
     let start = (0..n).find(|&i| !at_pole(i))?;
-    let (u0, v0, _) = chart[start];
+    let (u0, v0, _, _) = chart[start];
     let mut out = vec![Point2::new(u0, v0)];
-    // Each point's distance from the axis, in units of the radius: a pole
-    // point takes the sample whose `u` it copies.
-    let mut rho = vec![chart[start].2 / reach];
-    let mut last_on_meridian = on_meridian[start];
+    // What divides the position error in the rounding of each point's `u`:
+    // a pole point takes that of the sample whose `u` it copies.
+    let mut rho = vec![chart[start].3];
+    let mut last_on_meridian = on_meridian(start);
     // The pole the walk is at, between a regular sample and the next.
     let mut pole: Option<f64> = None;
     for k in 1..=n {
         let i = (start + k) % n;
-        let (u, v, _) = chart[i];
+        let (u, v, _, here) = chart[i];
         let last = *out.last()?;
         if at_pole(i) {
             let here = FRAC_PI_2.copysign(v);
@@ -288,12 +343,11 @@ fn exact_loop(
             continue;
         }
         let step = wrap(u - last.x());
-        let here = chart[i].2 / reach;
         let segment = if let Some(pole_v) = pole.take() {
             Some(pole_segment(last, pole_v, u)?)
         } else if step.abs() >= PI - POLE_PASS_TOL {
             // One meridian passing over a pole between two samples.
-            if !(last_on_meridian && on_meridian[i])
+            if !(last_on_meridian && on_meridian(i))
                 || last.y().signum() != v.signum()
                 || v.abs() < FRAC_PI_2 / 2.0
             {
@@ -313,7 +367,7 @@ fn exact_loop(
         let last = *out.last()?;
         out.push(Point2::new(last.x() + wrap(u - last.x()), v));
         rho.push(here);
-        last_on_meridian = on_meridian[i];
+        last_on_meridian = on_meridian(i);
     }
     // The walk ends on its first sample again: a loop that winds about the
     // axis ends a whole turn away.
@@ -394,35 +448,44 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
     if !face.inner_wires().is_empty() {
         return Ok(None);
     }
+    // Each edge's circle and its arc's angular extent: one turn where the
+    // edge stores no domain, which no arc exceeds.
     let mut rings = Vec::new();
+    let mut extents = Vec::new();
     for oriented in topo.wire(face.outer_wire())?.edges() {
-        match ring(topo.edge(oriented.edge())?.curve(), sphere) {
+        let edge = topo.edge(oriented.edge())?;
+        match ring(edge.curve(), sphere) {
             Some(r) => rings.push(r),
             None => return Ok(None),
         }
+        extents.push(edge.strict_domain().map_or(TAU, |(t0, t1)| (t1 - t0).abs()));
     }
     let Some(axis) = iso_axis(&rings) else {
         return Ok(None);
     };
-    // Each edge's departure from its iso-line, times that line's angular
-    // length, bounds what reading it as the line moves the area.
+    // Each edge's departure from its iso-line, times its arc's angular
+    // length, bounds what reading it as the line moves the area: a meridian
+    // arc may run past a pole for more than a half turn (#2318 review: an arc
+    // of `π + 2.4` charged over `π` passed a 1.5e-12 error), a latitude's
+    // never exceeds a turn.
     let mut departure = 0.0;
+    // Each edge's meridian normal, `None` on a latitude.
     let mut meridians = Vec::with_capacity(rings.len());
-    for r in &rings {
+    for (r, &extent) in rings.iter().zip(&extents) {
         if let Some(d) = r.meridian_departure(axis) {
-            departure += PI * d;
-            meridians.push(true);
+            departure += extent.max(PI) * d;
+            meridians.push(Some(r.normal));
         } else if let Some(d) = r.latitude_departure(axis)
             && r.radius >= MIN_COLATITUDE.sin()
         {
             departure += TAU * d;
-            meridians.push(false);
+            meridians.push(None);
         } else {
             return Ok(None);
         }
     }
     // Latitudes alone bound a cap or a band, whose loop winds about the axis.
-    if !meridians.contains(&true) {
+    if meridians.iter().all(Option::is_none) {
         return Ok(None);
     }
     let frame = SphericalSurface::with_axis(sphere.center(), sphere.radius(), axis)?;
@@ -436,15 +499,16 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
     if junctions.len() != meridians.len() || junctions.first() != Some(&0) {
         return Ok(None);
     }
-    let mut on_meridian = vec![false; points.len()];
+    // Each sample's meridian normal, `None` on a latitude.
+    let mut sample_meridians = vec![None; points.len()];
     for (e, &from) in junctions.iter().enumerate() {
         let to = junctions.get(e + 1).copied().unwrap_or(points.len());
-        let Some(samples) = on_meridian.get_mut(from..to) else {
+        let Some(samples) = sample_meridians.get_mut(from..to) else {
             return Ok(None);
         };
         samples.fill(meridians[e]);
     }
-    let Some(exact) = exact_loop(&points, &on_meridian, &frame) else {
+    let Some(exact) = exact_loop(&points, &sample_meridians, &frame) else {
         return Ok(None);
     };
     // A bound that is not a number certifies nothing.
