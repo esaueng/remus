@@ -6,6 +6,27 @@ historical predecessor-line records, retained for provenance. The
 
 ## Unreleased
 
+* **algo:** A sealed torus cavity survives a boolean that leaves it whole
+  (#2304). A clip, boss or pocket beside a ring-shaped void used to return a
+  valid one-shell body with the void filled in (395 mm³ of material for an
+  R5 × r2 ring), and a through hole beside it refused. The whole torus is one
+  face bounded by two zero-length seam lines at one vertex, which shell
+  assembly read as a sliver and dropped. It is now kept out of the edge
+  cleaning passes, filed as its own shell, read as a cavity or a lump from
+  its face's sense, and bounded by its carrier. The ray-cast classifier read
+  the same face as a flat polygon no ray crosses, so a point in the tube
+  read as material: a clip at the ring's mid-plane kept the section face
+  across the tube and dropped the opened half torus. It now reads it as the
+  whole torus. A whole torus that section arcs cross but the face splitter
+  cannot cut now refuses instead of being kept whole and classified out.
+  A cavity now goes to the region whose outer shell contains it, read by the
+  point classifier, not to the smallest region whose bounding box holds it:
+  a region boolean fusing a bar that holds a cavity with a washer around it
+  gave the washer the cavity and returned the bar solid (this predates the
+  torus fix). A whole torus is bounded by its exact extent rather than its
+  carrier's looser box, and a lone whole torus passes the boolean result's
+  face-count floor (a ring intersected with a box about it is the ring).
+
 * **operations:** Moving a block face or resizing its corner boss can now
   rebuild two chains of small fillets wrapping opposite ends of a larger
   round. If the combined stage fails at a two-stripe corner, the kernel

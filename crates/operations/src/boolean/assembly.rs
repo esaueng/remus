@@ -2052,6 +2052,30 @@ fn is_planar_capped_curved_face(
     Ok(joins > 0)
 }
 
+/// Whether `face` is a whole torus: a toroidal face with no inner wires whose
+/// outer wire is the fundamental polygon of seam `Line` edges, each starting
+/// and ending at the one seam vertex, as `make_torus` builds it.
+fn is_whole_torus_face(
+    topo: &Topology,
+    face: remus_topology::face::FaceId,
+) -> Result<bool, crate::OperationsError> {
+    let face = topo.face(face)?;
+    if !matches!(face.surface(), FaceSurface::Torus(_)) || !face.inner_wires().is_empty() {
+        return Ok(false);
+    }
+    let wire = topo.wire(face.outer_wire())?;
+    if wire.edges().is_empty() {
+        return Ok(false);
+    }
+    for oriented in wire.edges() {
+        let edge = topo.edge(oriented.edge())?;
+        if edge.start() != edge.end() || !matches!(edge.curve(), EdgeCurve::Line) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn validate_boolean_result_lenient_with_tolerance(
     topo: &Topology,
     solid: SolidId,
@@ -2069,7 +2093,10 @@ fn validate_boolean_result_lenient_with_tolerance(
     // faces close on each other with consistent orientation; any other
     // two-face result is still refused.
     let curved_pair = face_count == 2 && is_planar_capped_curved_face(topo, shell.faces())?;
-    if face_count < MIN_SOLID_FACES && !curved_pair {
+    // A whole torus is one face and a closed surface on its own (a ring
+    // intersected with a box about it is the ring).
+    let whole_torus = matches!(shell.faces(), [face] if is_whole_torus_face(topo, *face)?);
+    if face_count < MIN_SOLID_FACES && !curved_pair && !whole_torus {
         return Err(crate::OperationsError::InvalidInput {
             reason: format!(
                 "boolean result has only {face_count} faces (minimum {MIN_SOLID_FACES} required for a closed solid)"
