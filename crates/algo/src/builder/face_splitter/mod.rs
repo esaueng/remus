@@ -2719,6 +2719,46 @@ fn winding_section_chains(
     (!chains.is_empty()).then_some(chains)
 }
 
+/// How many closed chains the sections form among themselves (see
+/// [`sections_form_closed_chains`]): the connected groups of sections that
+/// share endpoints. Zero when they do not all close.
+fn closed_section_chains(sections: &[SectionEdge], tol: f64) -> usize {
+    // Union-find over the sections, joined through their shared endpoints.
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    if !sections_form_closed_chains(sections, tol) {
+        return 0;
+    }
+    let qscale = 1.0 / tol.max(1e-12);
+    let q3 = |p: Point3| -> (i64, i64, i64) {
+        (
+            (p.x() * qscale).round() as i64,
+            (p.y() * qscale).round() as i64,
+            (p.z() * qscale).round() as i64,
+        )
+    };
+    let mut parent: Vec<usize> = (0..sections.len()).collect();
+    let mut owner: DetHashMap<(i64, i64, i64), usize> = DetHashMap::default();
+    for (i, s) in sections.iter().enumerate() {
+        for key in [q3(s.start), q3(s.end)] {
+            if let Some(&j) = owner.get(&key) {
+                let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+                parent[a] = b;
+            } else {
+                owner.insert(key, i);
+            }
+        }
+    }
+    (0..sections.len())
+        .filter(|&i| root(&mut parent, i) == i)
+        .count()
+}
+
 /// Whether every section endpoint is shared by exactly two sections — the
 /// sections form closed chains among themselves and reach nothing else.
 fn sections_form_closed_chains(sections: &[SectionEdge], tol: f64) -> bool {
@@ -7624,7 +7664,26 @@ fn split_face_2d_impl(
         .any(|s| (s.start - s.end).length() > tol.linear);
     let exact_sphere_equator = original_inner_wires.is_empty()
         && special_cases::is_sphere_equator_partition(&surface, &boundary_edges, tol.linear);
-    if (all_boundary_line || exact_sphere_equator) && !is_plane && has_open_section {
+    // So do open arcs that close among themselves into SEVERAL loops, every
+    // end clear of the equator: `split_noseam_face_direct` chains its arcs
+    // into one loop or builds on their boundary crossings, and these have
+    // neither. A box minus a sphere whose corner edges leave the sphere under
+    // the top face cuts four three-arc triangles into the upper hemisphere
+    // (remus#2305); the shortcut kept the hemisphere whole and the corner
+    // slivers came back as open shells. The internal-loops path carves each
+    // loop as its own cap.
+    let separate_interior_loops = exact_sphere_equator
+        && closed_section_chains(sections, tol.linear) > 1
+        && sections.iter().all(|s| {
+            [s.start, s.end]
+                .into_iter()
+                .all(|p| !is_point_on_boundary_uv(p, &surface, &boundary_edges, 0.01))
+        });
+    if (all_boundary_line || exact_sphere_equator)
+        && !is_plane
+        && has_open_section
+        && !separate_interior_loops
+    {
         return split_noseam_face_direct(
             &surface,
             &boundary_edges,

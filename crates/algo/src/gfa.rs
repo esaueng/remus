@@ -123,7 +123,9 @@ pub struct MaterialProbe {
 pub struct CrossingProbes {
     /// The certified crossing: a point of both faces.
     pub crossing: Point3,
-    /// The first step across the partner's surface, in the planar face.
+    /// The first step across the partner's surface: along its normal at the
+    /// crossing, or the section circle's radius in the planar face where
+    /// that normal is unread or nearly the plane's.
     pub across: Vec3,
     /// The first step off the planar face, along its normal, as long as
     /// `across`.
