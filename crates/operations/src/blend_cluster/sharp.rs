@@ -783,6 +783,143 @@ pub(super) fn meet_placed(
     Ok((points, bound))
 }
 
+/// The clearance a face must exceed to be read as missed, in linear
+/// tolerances (with [`MISS_FRACTION`], whichever is larger): deliberately
+/// coarse, so that only a face far from the sharp edge is dropped and
+/// anything near it is kept (and refused downstream).
+const MISS_TOLERANCES: f64 = 1000.0;
+/// The same clearance as a fraction of the scale of the numbers compared.
+const MISS_FRACTION: f64 = 1e-6;
+/// Smallest sine between a line and a cylinder's axis for which their
+/// skew distance is measured. A parallel miss needs an exact axis proof.
+const MISS_ANGLE: f64 = 1e-6;
+
+/// Whether the support carriers prove that a line's direction is exactly
+/// a coordinate axis. The computed direction alone can hide a nonzero
+/// tilt. Verify the zero components against the stored support data.
+pub(super) fn has_exact_axis(section: Section, supports: [Carrier; 2]) -> bool {
+    let Section::Line { direction, .. } = section else {
+        return false;
+    };
+    let Some(axis) = coordinate_axis(direction) else {
+        return false;
+    };
+    supports.into_iter().all(|support| match support {
+        Carrier::Plane { stored, .. } => component(stored, axis) == 0.0,
+        Carrier::Cylinder { axis: cylinder, .. } => coordinate_axis(cylinder) == Some(axis),
+        Carrier::Sphere { .. } => false,
+    })
+}
+
+fn component(vector: Vec3, axis: usize) -> f64 {
+    [vector.x(), vector.y(), vector.z()][axis]
+}
+
+fn coordinate_axis(vector: Vec3) -> Option<usize> {
+    let mut nonzero = [vector.x(), vector.y(), vector.z()]
+        .into_iter()
+        .enumerate()
+        .filter(|(_, value)| *value != 0.0);
+    let (axis, _) = nonzero.next()?;
+    nonzero.next().is_none().then_some(axis)
+}
+
+/// Whether the exact section stays clear of `carrier` everywhere, by the
+/// coarse margin plus the carried error and the gap's amplified rounding.
+/// A parallel line/plane or line/cylinder miss requires exact parallelism
+/// from the stored carriers. A small nonzero tilt can produce an endpoint
+/// arbitrarily far away, including outside the placement envelope.
+pub(super) fn misses(
+    section: Section,
+    carried: Conditioned,
+    carrier: Carrier,
+    axial: bool,
+) -> bool {
+    let scale = section.scale().max(carrier.magnitude());
+    let linear = remus_math::tolerance::Tolerance::new().linear;
+    let coarse = (MISS_TOLERANCES * linear).max(MISS_FRACTION * scale);
+    let tilted = carried.factor.mul_add(rounding(scale), rounding(scale));
+    let axial_gap = match section {
+        Section::Line { point, direction } if axial => {
+            coordinate_axis(direction).and_then(|axis| match carrier {
+                Carrier::Plane {
+                    stored, normal, d, ..
+                } if component(stored, axis) == 0.0 => {
+                    Some((normal.dot(position(point)) - d).abs())
+                }
+                Carrier::Cylinder {
+                    origin,
+                    axis: cylinder,
+                    radius,
+                } if coordinate_axis(cylinder) == Some(axis) => {
+                    Some(radial(point - origin, cylinder).length() - radius)
+                }
+                _ => None,
+            })
+        }
+        _ => None,
+    };
+    if let Some(gap) = axial_gap {
+        return gap > coarse + carried.error + tilted;
+    }
+    clearance(section, carrier)
+        .is_some_and(|(gap, amplification)| gap > coarse + carried.error + amplification * tilted)
+}
+
+/// The distance between `section` and `carrier` where it has a
+/// well-conditioned closed form, zero when they meet, with the factor by
+/// which that closed form amplifies the rounding and tilt of a direction
+/// (one, but `2 / sin θ` for a line's skew distance from a cylinder's axis
+/// at angle `θ`): a circle against a plane or sphere (zero for a circle
+/// inside the sphere, which is not measured), a line against a sphere, a
+/// line against a cylinder whose axis it crosses at a sine of at least
+/// [`MISS_ANGLE`] (zero for a line through the cylinder). `None` for a line
+/// against a plane, a line nearer parallel to a cylinder's axis than
+/// [`MISS_ANGLE`], and a circle against a cylinder.
+fn clearance(section: Section, carrier: Carrier) -> Option<(f64, f64)> {
+    match (section, carrier) {
+        (Section::Line { .. }, Carrier::Plane { .. })
+        | (Section::Circle { .. }, Carrier::Cylinder { .. }) => None,
+        (
+            Section::Circle {
+                center,
+                axis,
+                radius,
+            },
+            Carrier::Plane { normal, d, .. },
+        ) => {
+            // The circle's points lie within `radius · |n − (n·a) a|` of its
+            // centre's distance from the plane.
+            let reach = radius * radial(normal, axis).length();
+            Some((
+                ((normal.dot(position(center)) - d).abs() - reach).max(0.0),
+                1.0,
+            ))
+        }
+        (Section::Line { .. } | Section::Circle { .. }, Carrier::Sphere { center, radius }) => {
+            Some(((section.distance(center) - radius).max(0.0), 1.0))
+        }
+        (
+            Section::Line { point, direction },
+            Carrier::Cylinder {
+                origin,
+                axis,
+                radius,
+            },
+        ) => {
+            let across = direction.cross(axis);
+            let sine = across.length();
+            if sine < MISS_ANGLE {
+                return None;
+            }
+            // Tilting the direction by `δ` turns the unit common normal
+            // by at most `2δ / sin θ`.
+            let distance = (point - origin).dot(across).abs() / sine;
+            Some(((distance - radius).max(0.0), 2.0 / sine))
+        }
+    }
+}
+
 /// [`meet_placed`] of an exact section.
 #[cfg(test)]
 pub(super) fn meet(section: Section, carrier: Carrier) -> Result<Vec<Point3>, String> {
@@ -1987,5 +2124,244 @@ mod tests {
         );
         // A carried error past the budget is refused.
         assert!(circle.projected_in_place(point, budget()).is_err());
+    }
+
+    /// [`misses`]: the r22.5 sharp circle at z = 15 of #2298 misses the
+    /// block's far side `x = 60` (37.5 clear) and a plane well past its
+    /// reach; a plane it crosses (`x = 20`, `y = 0`), touches, clears by
+    /// less than the coarse margin, or lies in is kept. A line misses a
+    /// plane or a cylinder parallel to it only when its direction is proven
+    /// exact, and a cylinder it is
+    /// clearly skew to when its skew distance clears it. A circle against a
+    /// cylinder has no closed-form gap and is never a miss.
+    #[test]
+    fn a_section_misses_only_what_it_clears_by_the_coarse_margin() {
+        let exact =
+            |section: Section, carrier: Carrier| misses(section, EXACT_SECTION, carrier, true);
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let y = Vec3::new(0.0, 1.0, 0.0);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let circle = Section::Circle {
+            center: Point3::new(0.0, 0.0, 15.0),
+            axis: z,
+            radius: 22.5,
+        };
+        assert!(exact(circle, wall(x, 60.0)));
+        assert!(exact(circle, wall(x, 22.5 + 1e-3)));
+        assert!(!exact(circle, wall(x, 22.5 + 1e-5)), "within the margin");
+        assert!(!exact(circle, wall(x, 22.5 + 1e-8)), "within the margin");
+        assert!(!exact(circle, wall(x, 22.5)), "a touch");
+        assert!(!exact(circle, wall(x, 20.0)));
+        assert!(!exact(circle, wall(y, 0.0)));
+        assert!(!exact(circle, wall(z, 15.0)), "the plane it lies in");
+        assert!(exact(circle, wall(z, 16.0)), "a parallel plane");
+        let tilted = Vec3::new(1.0, 0.0, 1.0).normalize().unwrap();
+        // The tilted plane through (30, 0, 15) reaches the circle's plane
+        // 30 out, past its radius.
+        assert!(exact(
+            circle,
+            wall(tilted, tilted.dot(Vec3::new(30.0, 0.0, 15.0)))
+        ));
+        assert!(!exact(
+            circle,
+            wall(tilted, tilted.dot(Vec3::new(20.0, 0.0, 15.0)))
+        ));
+
+        let line = Section::Line {
+            point: Point3::new(0.0, 0.0, 15.0),
+            direction: x,
+        };
+        assert!(!exact(line, wall(x, 60.0)), "a line meets a crossing plane");
+        assert!(exact(line, wall(z, 16.0)), "parallel, clear");
+        assert!(!exact(line, wall(z, 15.0)));
+        // A crossing remains a crossing even outside the placement envelope.
+        let pitched = |slope: f64| {
+            let normal = Vec3::new(0.0, 0.0, 1.0) + x * slope;
+            let length = normal.length();
+            wall(normal * (1.0 / length), 16.0 / length)
+        };
+        assert!(!exact(line, pitched(-1e-7)), "a meeting 1e7 along");
+        assert!(!exact(line, pitched(-1e-9)), "a meeting 1e9 along");
+        assert!(
+            !misses(line, EXACT_SECTION, wall(z, 16.0), false),
+            "unproven axis"
+        );
+        assert!(exact(line, upright(0.0, 5.0, 2.0)), "skew, clear");
+        assert!(!exact(line, upright(0.0, 2.0, 2.0)), "a touch");
+        assert!(!exact(line, upright(0.0, 0.0, 2.0)));
+        let along = Section::Line {
+            point: Point3::new(3.0, 0.0, 0.0),
+            direction: z,
+        };
+        assert!(exact(along, upright(0.0, 0.0, 2.0)), "parallel, outside");
+        // A tilted line meets the cylinder even when the crossing is far away.
+        let lean = |slope: f64| Section::Line {
+            point: Point3::new(3.0, 0.0, 0.0),
+            direction: Vec3::new(-slope, 0.0, 1.0).normalize().unwrap(),
+        };
+        assert!(!exact(lean(1e-7), upright(0.0, 0.0, 2.0)), "reached 1e7 up");
+        assert!(
+            !exact(lean(1e-10), upright(0.0, 0.0, 2.0)),
+            "reached 1e10 up"
+        );
+        assert!(!exact(along, upright(0.0, 0.0, 4.0)), "parallel, inside");
+        let steep = Section::Line {
+            point: Point3::new(3.0, 0.0, 0.0),
+            direction: Vec3::new(0.0, 1e-3, 1.0).normalize().unwrap(),
+        };
+        assert!(exact(steep, upright(0.0, 0.0, 2.0)), "clearly skew, clear");
+        let nearly = Section::Line {
+            point: Point3::new(3.0, 0.0, 0.0),
+            direction: Vec3::new(0.0, 1e-7, 1.0).normalize().unwrap(),
+        };
+        assert!(
+            !exact(nearly, upright(0.0, 0.0, 2.0)),
+            "nearer parallel than the miss angle: kept"
+        );
+
+        let ball = |c: Point3, r: f64| Carrier::Sphere {
+            center: c,
+            radius: r,
+        };
+        assert!(exact(circle, ball(Point3::new(0.0, 0.0, 30.0), 2.0)));
+        assert!(
+            exact(circle, ball(Point3::new(0.0, 0.0, 15.0), 1.0)),
+            "round its centre"
+        );
+        assert!(!exact(circle, ball(Point3::new(22.5, 0.0, 16.0), 2.0)));
+        assert!(
+            !exact(circle, ball(Point3::new(0.0, 0.0, 15.0), 30.0)),
+            "a circle inside the sphere is not measured"
+        );
+        assert!(exact(line, ball(Point3::new(0.0, 5.0, 15.0), 2.0)));
+        assert!(!exact(line, ball(Point3::new(0.0, 1.0, 15.0), 2.0)));
+
+        assert!(
+            !exact(circle, upright(100.0, 0.0, 1.0)),
+            "no closed-form gap"
+        );
+    }
+
+    /// The review's reproducers for [`misses`] (#2299): faces the section
+    /// really reaches, or comes within a tenth of a micrometre of, are
+    /// kept.
+    #[test]
+    fn near_degenerate_sections_never_miss_a_face_they_reach() {
+        // A line along z against the plane x + 5e-13 z = 1e-6: it meets it
+        // at z = 2e6, though it runs 1e-6 from it at the origin.
+        let up = Section::Line {
+            point: Point3::new(0.0, 0.0, 0.0),
+            direction: Vec3::new(0.0, 0.0, 1.0),
+        };
+        let normal = Vec3::new(1.0, 0.0, 5e-13);
+        let length = normal.length();
+        assert!(!misses(
+            up,
+            EXACT_SECTION,
+            wall(normal * (1.0 / length), 1e-6 / length),
+            true,
+        ));
+
+        // A line from (1 + 1e-6, 0, 0) along (-5e-13, 0, 1) reaches the
+        // unit cylinder round z.
+        let leaning = Section::Line {
+            point: Point3::new(1.0 + 1e-6, 0.0, 0.0),
+            direction: Vec3::new(-5e-13, 0.0, 1.0).normalize().unwrap(),
+        };
+        assert!(!misses(
+            leaning,
+            EXACT_SECTION,
+            upright(0.0, 0.0, 1.0),
+            false
+        ));
+
+        // A line along (1, 1 + 4e-12, 1) against the unit cylinder along
+        // (1, 1, 1), offset so that it clears it by about 9.9999e-8: the
+        // skew distance divides by a sine of about 2e-12.
+        let axis = Vec3::new(1.0, 1.0, 1.0).normalize().unwrap();
+        let tube = Carrier::Cylinder {
+            origin: Point3::new(0.0, 0.0, 0.0),
+            axis,
+            radius: 1.0,
+        };
+        let skew = Section::Line {
+            point: Point3::new(0.707_106_851_896_518_5, -0.000_05, -0.707_106_851_896_518_5),
+            direction: Vec3::new(1.0, 1.0 + 4e-12, 1.0).normalize().unwrap(),
+        };
+        assert!(!misses(skew, EXACT_SECTION, tube, false));
+
+        // The circle an R1000 sphere leaves on z = 999.9954998098724 (radius
+        // about 3.00006, computed some 8.5e-12 small) against the plane
+        // x = 3.0000600999807845, within 1e-7 of the exact circle: the
+        // section's own certified error is part of the margin.
+        let sphere = Carrier::Sphere {
+            center: Point3::new(0.0, 0.0, 0.0),
+            radius: 1000.0,
+        };
+        let cap = wall(Vec3::new(0.0, 0.0, 1.0), 999.995_499_809_872_4);
+        let placed = placed(sphere, cap, Point3::new(3.0, 0.0, 999.995_499_809_872_4)).unwrap();
+        assert!(!misses(
+            placed.section,
+            placed.bound,
+            wall(Vec3::new(1.0, 0.0, 0.0), 3.000_060_099_980_784_5),
+            false,
+        ));
+    }
+
+    #[test]
+    fn a_far_crossing_prevents_the_singleton_end_retry() {
+        let first = wall(Vec3::new(1.0, 0.0, 0.0), 0.0);
+        let second = wall(Vec3::new(0.0, 1.0, 0.0), 0.0);
+        let line = placed(first, second, Point3::new(0.0, 0.0, 0.0)).unwrap();
+        let axial = has_exact_axis(line.section, [first, second]);
+        assert!(axial);
+        let pitched = Vec3::new(1.0, 0.0, 1e-9).normalize().unwrap();
+        let thirds = [wall(pitched, 1.0), wall(Vec3::new(0.0, 0.0, 1.0), 10.0)];
+        let plausible = |third: &Carrier| !misses(line.section, line.bound, *third, axial);
+        assert_eq!(thirds.iter().filter(|third| plausible(third)).count(), 2);
+        let parallel = wall(Vec3::new(1.0, 0.0, 0.0), 1.0);
+        assert!(!plausible(&parallel));
+
+        let nearly = placed(wall(pitched, 0.0), second, Point3::new(0.0, 0.0, 0.0)).unwrap();
+        assert!(!has_exact_axis(
+            nearly.section,
+            [wall(pitched, 0.0), second]
+        ));
+    }
+
+    #[test]
+    fn skew_gap_carries_the_common_normal_amplification() {
+        let line = Section::Line {
+            point: Point3::new(1.0002, 2.0, 0.0),
+            direction: Vec3::new(0.0, 2e-6, 1.0).normalize().unwrap(),
+        };
+        let tube = upright(0.0, 0.0, 1.0);
+        let bound = Conditioned {
+            factor: 1e5,
+            error: budget(),
+        };
+        let (gap, _) = clearance(line, tube).unwrap();
+        let scale = line.scale().max(tube.magnitude());
+        let coarse = MISS_TOLERANCES * remus_math::tolerance::Tolerance::new().linear;
+        let unamplified = bound.factor.mul_add(rounding(scale), rounding(scale));
+        assert!(gap > coarse + bound.error + unamplified);
+        assert!(!misses(line, bound, tube, false));
+    }
+
+    #[test]
+    fn a_circle_miss_includes_the_carried_section_error() {
+        let circle = Section::Circle {
+            center: Point3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            radius: 2.0,
+        };
+        let bound = Conditioned {
+            factor: 1.0,
+            error: budget(),
+        };
+        let coarse = MISS_TOLERANCES * remus_math::tolerance::Tolerance::new().linear;
+        let plane = wall(Vec3::new(1.0, 0.0, 0.0), 2.0 + coarse + 0.5 * bound.error);
+        assert!(misses(circle, EXACT_SECTION, plane, false));
+        assert!(!misses(circle, bound, plane, false));
     }
 }
