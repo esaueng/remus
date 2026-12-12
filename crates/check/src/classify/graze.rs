@@ -244,6 +244,16 @@ impl BoundarySkeleton {
         origin: Point3,
         direction: Vec3,
     ) -> Result<bool, CheckError> {
+        self.grazed_by_into(topo, origin, direction, &mut Vec::new())
+    }
+
+    pub(super) fn grazed_by_into(
+        &self,
+        topo: &Topology,
+        origin: Point3,
+        direction: Vec3,
+        candidates: &mut Vec<usize>,
+    ) -> Result<bool, CheckError> {
         // A ray cast from far beyond the skeleton rounds at its own scale.
         let margin = self.margin.max(ROUNDOFF_MARGIN * max_abs(origin));
         let margin_sq = margin * margin;
@@ -273,7 +283,8 @@ impl BoundarySkeleton {
         // (a distant origin) scans them all, each widened to match.
         let widen = margin - self.margin;
         if let Some(bvh) = self.bvh.as_ref().filter(|_| widen <= 0.0) {
-            for i in bvh.query_ray(origin, direction) {
+            bvh.query_ray_into(origin, direction, candidates);
+            for &i in candidates.iter() {
                 if near(&self.edges[i])? {
                     return Ok(true);
                 }
