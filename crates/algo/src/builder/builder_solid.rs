@@ -148,6 +148,31 @@ fn clean_selected_faces_tracked(
         sources.push(Some(sf.source_face));
     }
 
+    // A whole torus (the untrimmed fundamental polygon, whose two seams are
+    // zero-length `Line` loops at one vertex) is a closed surface on its own:
+    // it shares no edge with any other face and none of the passes below has
+    // anything to do for it. They would undo it instead. Its outer wire is
+    // all `Line` edges at one position, which the sliver pass reads as a
+    // face of no area and drops: a sealed torus cavity carried through a
+    // boolean that never touched it vanished from a valid result (#2304).
+    // The zero-length-edge pass would strip both seams, and the duplicate
+    // merge would read the two seams as one edge. Such faces are set aside
+    // here and handed back after the passes, unchanged.
+    let mut whole_tori: Vec<FaceId> = Vec::new();
+    let mut whole_tori_sources: Vec<Option<FaceId>> = Vec::new();
+    let mut index = 0;
+    while index < face_ids.len() {
+        if super::fill_images_faces::closed_torus_face(topo, face_ids[index])? {
+            whole_tori.push(face_ids.remove(index));
+            whole_tori_sources.push(sources.remove(index));
+        } else {
+            index += 1;
+        }
+    }
+    if face_ids.is_empty() {
+        return Ok((whole_tori, whole_tori_sources, Vec::new()));
+    }
+
     // BK_FACES=3 dumps after EVERY assembly step (sliver, zero-len, weld,
     // collinear, arc-split, merge, doubled, spur, cap) to find the step that
     // creates a stray face.
@@ -275,6 +300,8 @@ fn clean_selected_faces_tracked(
         dump_face_wires(topo, &face_ids, "FACES step08-cap");
     }
 
+    face_ids.extend(whole_tori);
+    sources.extend(whole_tori_sources);
     Ok((face_ids, sources, declined))
 }
 
@@ -393,8 +420,25 @@ pub fn build_solids_with_origins(
         log::debug!("FACES pre-assemble face_ids={rows:?}");
     }
 
-    // Phase 2: Build shells via connectivity flood-fill
-    let shells = perform_loops(topo, &face_ids)?;
+    // Phase 2: Build shells via connectivity flood-fill. A whole torus is a
+    // shell by itself. Its seams have no extent, so their adjacency keys are
+    // the one seam point: the flood fill would join it to any other face
+    // with an edge of no length at that point.
+    let mut connected = Vec::with_capacity(face_ids.len());
+    let mut whole_tori = Vec::new();
+    for &face in &face_ids {
+        if super::fill_images_faces::closed_torus_face(topo, face)? {
+            whole_tori.push(vec![face]);
+        } else {
+            connected.push(face);
+        }
+    }
+    let mut shells = if connected.is_empty() {
+        Vec::new()
+    } else {
+        perform_loops(topo, &connected)?
+    };
+    shells.extend(whole_tori);
 
     if shells.is_empty() {
         return Err(AlgoError::AssemblyFailed("no shells formed".into()));
@@ -2180,7 +2224,9 @@ fn perform_areas(topo: &Topology, shells: &[Vec<FaceId>]) -> (Vec<Vec<FaceId>>, 
         } else {
             None
         };
-        let is_growth = if let Some(outward) = centred {
+        let is_growth = if let Some(outward) = whole_torus_orientation(topo, shell) {
+            outward
+        } else if let Some(outward) = centred {
             outward
         } else if signed_vol >= 0.0 {
             // Positive corner-fan volume already reads outward — keep the
@@ -2240,6 +2286,24 @@ fn perform_areas(topo: &Topology, shells: &[Vec<FaceId>]) -> (Vec<Vec<FaceId>>, 
     );
 
     (growth, holes)
+}
+
+/// The orientation of a shell that is one whole torus: `Some(true)` when it
+/// bounds the tube (an outer lump), `Some(false)` when it bounds everything
+/// but the tube (a cavity), `None` for any other shell.
+///
+/// The face is the whole carrier, whose normal points out of the tube, so
+/// its flux is `±3V` with `V = 2π²Rr²` the tube's volume, the sign being the
+/// face's sense. It has no corners, so the corner fan reads exactly zero
+/// whichever way it faces, and `>= 0.0` would file a torus cavity as a lump.
+fn whole_torus_orientation(topo: &Topology, shell: &[FaceId]) -> Option<bool> {
+    let [face_id] = shell else {
+        return None;
+    };
+    if !super::fill_images_faces::closed_torus_face(topo, *face_id).ok()? {
+        return None;
+    }
+    Some(!topo.face(*face_id).ok()?.is_reversed())
 }
 
 /// Largest volume, as a fraction of the cube of a shell's span, that is
@@ -3491,6 +3555,22 @@ fn shell_bounds(topo: &Topology, faces: &[FaceId]) -> Result<([f64; 3], [f64; 3]
     let mut any = false;
     for &face_id in faces {
         let face = topo.face(face_id)?;
+        // A whole torus's boundary is its one seam vertex. Its extent is
+        // its carrier's.
+        if let FaceSurface::Torus(torus) = face.surface()
+            && super::fill_images_faces::closed_torus_face(topo, face_id)?
+        {
+            let carrier = torus.aabb();
+            for point in [carrier.min, carrier.max] {
+                for (axis, coordinate) in [point.x(), point.y(), point.z()].into_iter().enumerate()
+                {
+                    min[axis] = min[axis].min(coordinate);
+                    max[axis] = max[axis].max(coordinate);
+                }
+            }
+            any = true;
+            continue;
+        }
         for wire_id in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
         {
             for oriented in topo.wire(wire_id)?.edges() {

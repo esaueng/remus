@@ -570,19 +570,27 @@ pub fn fill_images_faces(
 
         if split_results.is_empty() {
             log::warn!("fill_images_faces: split_face_2d returned empty for face {face_id:?}");
-            // A complete torus has no boundary of its own, so a closed section
-            // loop running across it must cut it: kept whole, the face is
+            // A complete torus has no boundary of its own, so a section
+            // running across it must cut it: kept whole, the face is
             // classified by one interior point and either survives or is
             // dropped entirely, and the result reads as the untouched other
             // operand (a box cut by a tilted half-embedded torus came back
-            // unchanged). Refuse instead of assembling it.
-            if closed_torus_face(topo, face_id)?
-                && sections
+            // unchanged). That holds for a closed section loop and equally
+            // for open arcs that close up only together (two planes through
+            // a torus cavity met it in eight half circles, the face was
+            // dropped and the cavity came back filled, #2304). Refuse
+            // instead of assembling it.
+            if closed_torus_face(topo, face_id)? {
+                let shape = if sections
                     .iter()
                     .any(|section| closed_section_loop(section, tol.linear))
-            {
+                {
+                    "a closed section loop"
+                } else {
+                    "section arcs"
+                };
                 return Err(AlgoError::FaceSplitFailed(format!(
-                    "closed torus face {face_id:?} is crossed by a closed section loop \
+                    "closed torus face {face_id:?} is crossed by {shape} \
                      the band splitter cannot cut"
                 )));
             }
@@ -6717,7 +6725,7 @@ mod helper_oracle_tests;
 /// Whether `face_id` is a complete torus: a toroidal face with no inner wires
 /// whose outer wire is only the degenerate seam `Line` edges of the
 /// fundamental polygon (each starting and ending at the one seam vertex).
-fn closed_torus_face(topo: &Topology, face_id: FaceId) -> Result<bool, AlgoError> {
+pub fn closed_torus_face(topo: &Topology, face_id: FaceId) -> Result<bool, AlgoError> {
     let face = topo.face(face_id)?;
     if !matches!(face.surface(), FaceSurface::Torus(_)) || !face.inner_wires().is_empty() {
         return Ok(false);

@@ -33,7 +33,7 @@ use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::classify::{PointClassification, classify_point};
 use remus_operations::draft::draft_with_evolution;
 use remus_operations::measure::mass_properties;
-use remus_operations::primitives::{make_box, make_cone, make_cylinder, make_sphere};
+use remus_operations::primitives::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
 use remus_operations::split::split_with_evolution;
 use remus_operations::transform::transform_solid;
 use remus_operations::validate::validate_solid;
@@ -1032,4 +1032,234 @@ fn a_draft_refused_after_assembly_leaves_no_solid_behind() {
         "the refused body must be rolled back"
     );
     assert_eq!(topo.solid(outer).unwrap().inner_shells().len(), 1);
+}
+
+/// The ring: a torus of radii 5 and 2 lying flat about (30, 21, 8), wholly
+/// inside the stock (z from 6 to 10, 3 to 7 from its axis).
+const RING: (f64, f64, [f64; 3]) = (5.0, 2.0, [30.0, 21.0, 8.0]);
+/// `2π²Rr²`.
+const RING_VOLUME: f64 = 2.0 * PI * PI * 5.0 * 4.0;
+/// A point of the ring's tube, beside its axis at x = 25.
+const RING_TUBE: [f64; 3] = [25.0, 21.0, 8.0];
+
+impl Frame {
+    /// The stock with the sealed ring cavity.
+    fn ringed(&self, topo: &mut Topology) -> SolidId {
+        let stock = self.stock(topo);
+        let ring = make_torus(topo, RING.0 * self.k, RING.1 * self.k, 32).unwrap();
+        let ring = self.place(topo, ring, RING.2);
+        boolean(topo, BooleanOp::Cut, stock, ring).unwrap()
+    }
+}
+
+/// The ring's tube is void and the far corner is material.
+fn check_ring_is_void(topo: &Topology, solid: SolidId, frame: Frame, what: &str) {
+    let label = frame.label(what);
+    assert_eq!(
+        side(topo, solid, frame, RING_TUBE),
+        PointClassification::Outside,
+        "{label}: the ring's tube must be void"
+    );
+    assert_eq!(
+        side(topo, solid, frame, MATERIAL),
+        PointClassification::Inside,
+        "{label}: the stock's corner must be material"
+    );
+}
+
+/// Regression (#2304): a whole torus face is the untrimmed fundamental
+/// polygon, its two seams zero-length `Line` loops at one vertex. Shell
+/// assembly read that wire as a sliver of no area and dropped the face, so a
+/// boolean that never touched the ring returned a valid one-shell body with
+/// the ring's volume filled back in. Each result here carries the ring as a
+/// one-face inner shell.
+#[test]
+fn booleans_keep_a_torus_cavity_they_do_not_touch() {
+    for frame in Frame::all() {
+        let mut topo = Topology::new();
+        let ringed_volume = STOCK_VOLUME - RING_VOLUME;
+        let ringed = frame.ringed(&mut topo);
+        check(&topo, ringed, frame, "ringed", &[6, 1], ringed_volume);
+        check_ring_is_void(&topo, ringed, frame, "ringed");
+
+        // The part above z = 3, as an intersection and as a cut. The ring
+        // (z from 6 to 10) is wholly kept.
+        let clipped = 64.0 * 42.0 * 13.0 - RING_VOLUME;
+        let clip = frame.boxed(&mut topo, [84.0, 62.0, 32.0], [-10.0, -10.0, 3.0]);
+        let kept = boolean(&mut topo, BooleanOp::Intersect, ringed, clip)
+            .unwrap_or_else(|e| panic!("{}: {e}", frame.label("ringed ∩ clip")));
+        check(&topo, kept, frame, "ringed ∩ clip", &[6, 1], clipped);
+        check_ring_is_void(&topo, kept, frame, "ringed ∩ clip");
+
+        let under = frame.boxed(&mut topo, [84.0, 62.0, 32.0], [-10.0, -10.0, -29.0]);
+        let kept = boolean(&mut topo, BooleanOp::Cut, ringed, under)
+            .unwrap_or_else(|e| panic!("{}: {e}", frame.label("ringed − under")));
+        check(&topo, kept, frame, "ringed − under", &[6, 1], clipped);
+        check_ring_is_void(&topo, kept, frame, "ringed − under");
+
+        // A 10 mm boss standing 6 mm proud of the top, and a 5 mm pocket
+        // 4 mm deep into it, both well clear of the ring.
+        let boss = frame.boxed(&mut topo, [10.0; 3], [5.0, 5.0, 12.0]);
+        let fused = boolean(&mut topo, BooleanOp::Fuse, ringed, boss)
+            .unwrap_or_else(|e| panic!("{}: {e}", frame.label("ringed ∪ boss")));
+        check(
+            &topo,
+            fused,
+            frame,
+            "ringed ∪ boss",
+            &[11, 1],
+            ringed_volume + 600.0,
+        );
+        check_ring_is_void(&topo, fused, frame, "ringed ∪ boss");
+
+        let pocket = frame.boxed(&mut topo, [5.0; 3], [5.0, 5.0, 12.0]);
+        let cut = boolean(&mut topo, BooleanOp::Cut, ringed, pocket)
+            .unwrap_or_else(|e| panic!("{}: {e}", frame.label("ringed − pocket")));
+        check(
+            &topo,
+            cut,
+            frame,
+            "ringed − pocket",
+            &[11, 1],
+            ringed_volume - 100.0,
+        );
+        check_ring_is_void(&topo, cut, frame, "ringed − pocket");
+
+        // The issue's through hole beside the ring, which refused.
+        let through = frame.cylinder(&mut topo, THROUGH);
+        let drilled = boolean(&mut topo, BooleanOp::Cut, ringed, through)
+            .unwrap_or_else(|e| panic!("{}: {e}", frame.label("ringed − through hole")));
+        check(
+            &topo,
+            drilled,
+            frame,
+            "ringed − through hole",
+            &[7, 1],
+            ringed_volume - THROUGH_VOLUME,
+        );
+        check_ring_is_void(&topo, drilled, frame, "ringed − through hole");
+    }
+}
+
+/// The controls: a clip that reaches the ring opens it (or, tilted, may
+/// refuse; see [`opened_or_refused`]). The body is one shell and the tube is
+/// open to the outside, as much of it as the clip leaves. Before the fix the half torus at the ring's mid-plane was
+/// dropped: the algo ray caster read the whole torus as a planar face of no
+/// area, so the tube read as material and the clip's face across it was
+/// kept. A cut the face splitter cannot make through a whole torus refuses
+/// by name; it kept the torus whole, classified it out, and filled the
+/// cavity in.
+#[test]
+fn a_cut_that_reaches_a_torus_cavity_opens_it_or_refuses() {
+    // The ring's tube below a height `h` above its mid-plane, by Pappus: the
+    // tube section's disc below `h` swept round the axis at radius `R`.
+    let below = |h: f64| {
+        let (big_r, r) = (RING.0, RING.1);
+        let segment_above = r * r * (h / r).acos() - h * (r * r - h * h).sqrt();
+        2.0 * PI * big_r * (PI * r * r - segment_above)
+    };
+    assert!((below(0.0) - RING_VOLUME / 2.0).abs() < 1e-12 * RING_VOLUME);
+
+    for frame in Frame::all() {
+        let mut topo = Topology::new();
+
+        // Clipped at the ring's own mid-plane: the lower half of the tube
+        // is a groove in the top face.
+        let ringed = frame.ringed(&mut topo);
+        let clip = frame.boxed(&mut topo, [84.0, 62.0, 32.0], [-10.0, -10.0, -24.0]);
+        let halved = boolean(&mut topo, BooleanOp::Intersect, ringed, clip);
+        if let Some(halved) = opened_or_refused(halved, frame, "ringed ∩ lower half") {
+            check_open(
+                &topo,
+                halved,
+                frame,
+                "ringed ∩ lower half",
+                64.0 * 42.0 * 8.0 - below(0.0),
+                [25.0, 21.0, 7.0],
+                [60.0, 38.0, 2.0],
+            );
+        }
+
+        // Cut off above z = 9, a millimetre over the mid-plane.
+        let ringed = frame.ringed(&mut topo);
+        let upper = frame.boxed(&mut topo, [84.0, 62.0, 32.0], [-10.0, -10.0, 9.0]);
+        let groove = boolean(&mut topo, BooleanOp::Cut, ringed, upper);
+        if let Some(groove) = opened_or_refused(groove, frame, "ringed − above z = 9") {
+            check_open(
+                &topo,
+                groove,
+                frame,
+                "ringed − above z = 9",
+                64.0 * 42.0 * 9.0 - below(1.0),
+                RING_TUBE,
+                [60.0, 38.0, 2.0],
+            );
+        }
+
+        // A pocket over the quarter of the ring beyond x = 30 and above its
+        // mid-plane meets the whole torus face in eight half circles that
+        // close up only together. The band splitter cannot cut that; the
+        // cut must say so rather than return the stock with the cavity
+        // filled in.
+        let ringed = frame.ringed(&mut topo);
+        let pocket = frame.boxed(&mut topo, [40.0, 62.0, 20.0], [30.0, -10.0, 8.0]);
+        match boolean(&mut topo, BooleanOp::Cut, ringed, pocket) {
+            Err(OperationsError::ExactOnlyUnattainable) => {}
+            Err(other) => panic!(
+                "{}: expected an exact-only refusal, got {other}",
+                frame.label("ringed − quarter pocket")
+            ),
+            Ok(solid) => panic!(
+                "{}: expected a refusal, got {:?} of volume {}",
+                frame.label("ringed − quarter pocket"),
+                shells(&topo, solid),
+                volume(&topo, solid)
+            ),
+        }
+    }
+}
+
+/// The result of a cut through the ring, or `None` for a refusal where one
+/// is allowed. The band splitter cuts the whole torus by the rings of a
+/// plane square to its axis as built and moved far off, and refuses the
+/// same cut tilted, at unit scale and above, by name
+/// (`closed torus face ... crossed by a closed section loop`). A refusal is
+/// what a cut it cannot make must return; a body without the opened tube is
+/// what this pins against.
+fn opened_or_refused(
+    result: Result<SolidId, OperationsError>,
+    frame: Frame,
+    what: &str,
+) -> Option<SolidId> {
+    match result {
+        Ok(solid) => Some(solid),
+        Err(OperationsError::ExactOnlyUnattainable) if frame.name == "rotated" => None,
+        Err(e) => panic!("{}: {e}", frame.label(what)),
+    }
+}
+
+/// One shell, valid, `unit_volume`, `void` open and `material` kept.
+fn check_open(
+    topo: &Topology,
+    solid: SolidId,
+    frame: Frame,
+    what: &str,
+    unit_volume: f64,
+    void: [f64; 3],
+    material: [f64; 3],
+) {
+    let label = frame.label(what);
+    let found = shells(topo, solid);
+    assert_eq!(found.len(), 1, "{label}: one shell, got {found:?}");
+    check_volume(topo, solid, frame, what, unit_volume);
+    assert_eq!(
+        side(topo, solid, frame, void),
+        PointClassification::Outside,
+        "{label}: the opened tube must be void"
+    );
+    assert_eq!(
+        side(topo, solid, frame, material),
+        PointClassification::Inside,
+        "{label}: the stock must be material"
+    );
 }
