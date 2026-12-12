@@ -1,7 +1,7 @@
 name: Coverage tooling
 # Nightly coverage (coverage.yml) exercises the whole pipeline. These jobs
 # check its tooling on the pull request that changes it: the archive
-# integrity and scheduler fixtures, and the one instrumented test whose
+# integrity and scheduler fixtures, and the instrumented replays whose
 # time budget depends on the `coverage` nextest profile.
 on:
   pull_request:
@@ -45,5 +45,5 @@ jobs:
           tool: cargo-llvm-cov@0.9.1,nextest@0.9.150
       - name: Build the real budget-sensitive instrumented test binary
         run: cargo llvm-cov nextest-archive --package remus-operations --test op_seq_81 --cargo-profile ci-test --locked --archive-file "$RUNNER_TEMP/budget-tests.tar.zst"
-      - name: Verify the complete sphere-box oracle within its existing budget
-        run: cargo llvm-cov nextest --archive-file "$RUNNER_TEMP/budget-tests.tar.zst" --workspace-remap "$GITHUB_WORKSPACE" --no-report --test-threads 2 -E 'binary(=op_seq_81) & test(=finding_sphere_minus_box_open_mesh)'
+      - name: Verify both complete replays within their existing budgets
+        run: cargo llvm-cov nextest --archive-file "$RUNNER_TEMP/budget-tests.tar.zst" --workspace-remap "$GITHUB_WORKSPACE" --no-report --test-threads 2 -E 'binary(=op_seq_81) & (test(=finding_sphere_minus_box_open_mesh) | test(=finding_trimmed_curved_edge_offsets_refuse_typed))'
