@@ -1,0 +1,387 @@
+//! The exact sphere trim: its polygon walk, and faces it must read exactly
+//! or leave to the general path (#2303, the #2308 review).
+#![allow(clippy::unwrap_used)]
+
+use super::super::MomentRequest;
+use super::*;
+use remus_math::curves::{Circle3D, Ellipse3D};
+use remus_topology::edge::Edge;
+use remus_topology::face::FaceSurface;
+use remus_topology::vertex::Vertex;
+use remus_topology::wire::{OrientedEdge, Wire};
+
+fn unit() -> SphericalSurface {
+    SphericalSurface::new(Point3::new(0.0, 0.0, 0.0), 1.0).unwrap()
+}
+
+/// Samples of the great circle in the plane through the axis at `u`, from
+/// latitude `from` toward `to` (its end left for the next run), over the
+/// pole when the walk passes it; each marked a meridian sample.
+fn meridian(u: f64, from: f64, to: f64, n: usize) -> Vec<(Point3, bool)> {
+    (0..n)
+        .map(|i| {
+            #[allow(clippy::cast_precision_loss)]
+            let t = from + (to - from) * i as f64 / n as f64;
+            let (s, c) = t.sin_cos();
+            (Point3::new(c * u.cos(), c * u.sin(), s), true)
+        })
+        .collect()
+}
+
+/// Samples of the latitude at `v` from `u = from` toward `to`.
+fn latitude(v: f64, from: f64, to: f64, n: usize) -> Vec<(Point3, bool)> {
+    (0..n)
+        .map(|i| {
+            #[allow(clippy::cast_precision_loss)]
+            let u = from + (to - from) * i as f64 / n as f64;
+            (
+                Point3::new(v.cos() * u.cos(), v.cos() * u.sin(), v.sin()),
+                false,
+            )
+        })
+        .collect()
+}
+
+fn walk(runs: &[Vec<(Point3, bool)>]) -> Option<ExactLoop> {
+    let (points, flags): (Vec<Point3>, Vec<bool>) = runs.iter().flatten().copied().unzip();
+    exact_loop(&points, &flags, &unit())
+}
+
+/// A quarter of the northern hemisphere: the equator from `u = 0` to `π/2`,
+/// up the meridian at `π/2` to the pole sample, down the one at `0`. The
+/// pole becomes the segment from `π/2` back to `0`.
+#[test]
+fn a_pole_vertex_becomes_the_segment_the_face_keeps() {
+    let exact = walk(&[
+        latitude(0.0, 0.0, FRAC_PI_2, 16),
+        meridian(FRAC_PI_2, 0.0, FRAC_PI_2, 16),
+        meridian(0.0, FRAC_PI_2, 0.0, 16),
+    ])
+    .unwrap();
+    // The quarter hemisphere: area π/2 on the unit sphere.
+    assert!((exact.area - FRAC_PI_2).abs() < 1e-12, "{}", exact.area);
+    let top: Vec<_> = exact
+        .points
+        .iter()
+        .filter(|p| (p.y() - FRAC_PI_2).abs() < 1e-12)
+        .collect();
+    assert_eq!(top.len(), 2);
+    assert!((top[0].x() - FRAC_PI_2).abs() < 1e-12 && top[1].x().abs() < 1e-12);
+}
+
+/// The same quarter of the southern hemisphere, wound the other way about
+/// the axis: the pole segment runs toward increasing `u`.
+#[test]
+fn a_south_pole_segment_runs_toward_increasing_u() {
+    let exact = walk(&[
+        latitude(0.0, FRAC_PI_2, 0.0, 16),
+        meridian(0.0, 0.0, -FRAC_PI_2, 16),
+        meridian(FRAC_PI_2, -FRAC_PI_2, 0.0, 16),
+    ])
+    .unwrap();
+    assert!((exact.area - FRAC_PI_2).abs() < 1e-12, "{}", exact.area);
+}
+
+/// One great circle through the poles, sampled off them: the walk passes
+/// each pole between two samples. Up the meridian at `a`, the face lies
+/// toward decreasing `u`, so it is the hemisphere `[a − π, a]`.
+#[test]
+fn a_meridian_passing_over_a_pole_between_samples_gets_its_segment() {
+    let a = 0.3;
+    let from = -FRAC_PI_2 + 0.01;
+    let exact = walk(&[meridian(a, from, from + TAU, 64)]).unwrap();
+    let (lo, hi) = exact
+        .points
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p.x()), hi.max(p.x()))
+        });
+    assert!(
+        (lo - (a - PI)).abs() < 1e-12 && (hi - a).abs() < 1e-12,
+        "spans {lo}..{hi}"
+    );
+    assert!((exact.area - TAU).abs() < 1e-12, "{}", exact.area);
+}
+
+/// A boundary that winds about the axis (a polar cap's rim) or runs
+/// clockwise is left to the general path.
+#[test]
+fn winding_and_clockwise_loops_are_declined() {
+    assert!(walk(&[latitude(0.5, 0.0, TAU, 64)]).is_none());
+    let runs = vec![
+        latitude(0.0, 0.0, FRAC_PI_2, 16),
+        meridian(FRAC_PI_2, 0.0, 1.0, 16),
+        latitude(1.0, FRAC_PI_2, 0.0, 16),
+        meridian(0.0, 1.0, 0.0, 16),
+    ];
+    assert!(walk(&runs).is_some());
+    let mut reversed: Vec<(Point3, bool)> = runs.into_iter().flatten().collect();
+    reversed.reverse();
+    assert!(walk(&[reversed]).is_none());
+}
+
+// --- Faces: authored sphere patches read through `integrate`. ---
+
+const R: f64 = 3.0;
+
+fn sphere() -> SphericalSurface {
+    SphericalSurface::new(Point3::new(0.0, 0.0, 0.0), R).unwrap()
+}
+
+/// The sphere's point at longitude `u`, latitude `v` about `z`.
+fn at(u: f64, v: f64) -> Point3 {
+    Point3::new(R * v.cos() * u.cos(), R * v.cos() * u.sin(), R * v.sin())
+}
+
+/// The latitude at `v`, running toward increasing `u` when `east`.
+fn lat(v: f64, east: bool) -> Circle3D {
+    let up = if east { 1.0 } else { -1.0 };
+    Circle3D::new(
+        Point3::new(0.0, 0.0, R * v.sin()),
+        Vec3::new(0.0, 0.0, up),
+        R * v.cos(),
+    )
+    .unwrap()
+}
+
+/// The meridian at `u`, running toward the north pole when `north`.
+fn mer(u: f64, north: bool) -> Circle3D {
+    let normal = Vec3::new(u.sin(), -u.cos(), 0.0);
+    Circle3D::new(
+        Point3::new(0.0, 0.0, 0.0),
+        if north { normal } else { -normal },
+        R,
+    )
+    .unwrap()
+}
+
+/// The face whose outer wire runs from each corner to the next along its
+/// circle, counter-clockwise about the circle's normal.
+fn face(corners: &[(Point3, Circle3D)]) -> (Topology, Face) {
+    let mut topo = Topology::new();
+    let vertices: Vec<_> = corners
+        .iter()
+        .map(|(p, _)| topo.add_vertex(Vertex::new(*p, 1e-9)))
+        .collect();
+    let mut edges = Vec::new();
+    for (i, (from, circle)) in corners.iter().enumerate() {
+        let j = (i + 1) % corners.len();
+        let t0 = circle.project(*from);
+        // Counter-clockwise from `from` to the next corner.
+        let t1 = t0 + (circle.project(corners[j].0) - t0).rem_euclid(TAU);
+        let mut edge = Edge::new(vertices[i], vertices[j], EdgeCurve::Circle(circle.clone()));
+        edge.set_trim(Some((t0, t1)));
+        edges.push(OrientedEdge::new(topo.add_edge(edge), true));
+    }
+    let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+    let id = topo.add_face(Face::new(wire, vec![], FaceSurface::Sphere(sphere())));
+    let face = topo.face(id).unwrap().clone();
+    (topo, face)
+}
+
+fn rule() -> IntegrationRule<'static> {
+    IntegrationRule {
+        order: 5,
+        adaptive: None,
+        knots: None,
+        reference: Point3::new(0.0, 0.0, 0.0),
+        moments: MomentRequest::Full,
+        ruled_guard: false,
+        flux: None,
+        cone_apex: None,
+        boundary: None,
+    }
+}
+
+fn read(corners: &[(Point3, Circle3D)]) -> Option<FaceContribution> {
+    let (topo, face) = face(corners);
+    integrate::<false>(&topo, &face, &sphere(), rule(), 1.0).unwrap()
+}
+
+/// The area and, about the sphere's centre, the volume term `R A / 3`
+/// within `1e-12` of the closed-form area.
+fn assert_exact(reading: &FaceContribution, area: f64, what: &str) {
+    for (name, got, want) in [
+        ("area", reading.area, area),
+        ("volume", reading.volume, R * area / 3.0),
+    ] {
+        assert!(
+            ((got - want) / want).abs() <= 1e-12,
+            "{what}: {name} {got} vs {want}"
+        );
+    }
+}
+
+/// The 90° sector between latitudes `v_lo` and `v_hi`.
+fn sector(v_lo: f64, v_hi: f64) -> Vec<(Point3, Circle3D)> {
+    vec![
+        (at(0.0, v_lo), lat(v_lo, true)),
+        (at(FRAC_PI_2, v_lo), mer(FRAC_PI_2, true)),
+        (at(FRAC_PI_2, v_hi), lat(v_hi, false)),
+        (at(0.0, v_hi), mer(0.0, false)),
+    ]
+}
+
+/// Review finding 1: a sector between colatitudes `8e-8` and `2e-7`. Its
+/// inner latitude lies inside the pole tolerance, and reading its samples
+/// as the pole filled the sector to the pole, 19 % high. It falls back.
+#[test]
+fn a_latitude_within_the_pole_tolerance_falls_back() {
+    let (near, far) = (FRAC_PI_2 - 8e-8, FRAC_PI_2 - 2e-7);
+    assert!(read(&sector(far, near)).is_none());
+}
+
+/// Its control: the same sector between latitudes 0.2 and 1.3 reads its
+/// closed form `R² (π/2) (sin 1.3 − sin 0.2)`.
+#[test]
+fn a_well_conditioned_sector_reads_its_closed_form() {
+    let reading = read(&sector(0.2, 1.3)).unwrap();
+    assert_exact(
+        &reading,
+        R * R * FRAC_PI_2 * (1.3f64.sin() - 0.2f64.sin()),
+        "sector",
+    );
+}
+
+/// The circle in the plane `x = −δR` (a meridian when `δ = 0`), running
+/// north on the `y > 0` side.
+fn shifted(delta: f64) -> Circle3D {
+    Circle3D::new(
+        Point3::new(-delta * R, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        R * (1.0 - delta * delta).sqrt(),
+    )
+    .unwrap()
+}
+
+/// The point at latitude `v` on that circle's `y > 0` side.
+fn on_shifted(delta: f64, v: f64) -> Point3 {
+    let z = R * v.sin();
+    let y = ((R * v.cos()).powi(2) - (delta * R).powi(2)).sqrt();
+    Point3::new(-delta * R, y, z)
+}
+
+/// The face between latitudes 0.1 and 1.5 from the meridian at `u_west`
+/// (running south) east to the circle `x = −δR`.
+fn strip(u_west: f64, delta: f64) -> Vec<(Point3, Circle3D)> {
+    let (lo, hi) = (0.1, 1.5);
+    vec![
+        (at(u_west, lo), lat(lo, true)),
+        (on_shifted(delta, lo), shifted(delta)),
+        (on_shifted(delta, hi), lat(hi, false)),
+        (at(u_west, hi), mer(u_west, false)),
+    ]
+}
+
+/// Review finding 2: the `y > 0` strip between `x = 0` and `x = −9e-11 R`.
+/// The shifted circle passes for a meridian, but its longitude varies with
+/// latitude; read as one, the strip read 1.9e-4 high. It falls back.
+#[test]
+fn a_narrow_strip_beside_a_small_circle_falls_back() {
+    assert!(read(&strip(FRAC_PI_2, 9e-11)).is_none());
+}
+
+/// The same small circle bounding a wide face: classified a meridian, its
+/// departure (`9e-11` over the strip's height) is no certified `1e-12` of
+/// the area, so the face falls back too.
+#[test]
+fn a_small_circle_read_as_a_meridian_is_not_certified() {
+    assert!(read(&strip(0.0, 9e-11)).is_none());
+}
+
+/// Their control: with the circle on the meridian `x = 0`, the face from
+/// `u = 0` to `π/2` reads its closed form `R² (π/2) (sin 1.5 − sin 0.1)`.
+#[test]
+fn a_strip_between_meridians_reads_its_closed_form() {
+    let reading = read(&strip(0.0, 0.0)).unwrap();
+    assert_exact(
+        &reading,
+        R * R * FRAC_PI_2 * (1.5f64.sin() - 0.1f64.sin()),
+        "strip",
+    );
+}
+
+/// The face from the equator to the north pole between the meridians at 0
+/// and `w`.
+fn wedge(w: f64) -> Vec<(Point3, Circle3D)> {
+    vec![
+        (at(0.0, 0.0), lat(0.0, true)),
+        (at(w, 0.0), mer(w, true)),
+        (Point3::new(0.0, 0.0, R), mer(0.0, false)),
+    ]
+}
+
+/// Review finding 3: a wedge `5e-10` wide. Its pole segment rounded to
+/// nothing and a chord cut across the wedge, 2.5e-5 low. It falls back.
+#[test]
+fn a_wedge_narrower_than_the_least_extent_falls_back() {
+    assert!(read(&wedge(5e-10)).is_none());
+}
+
+/// Its control: a wedge 0.3 wide reads its closed form `0.3 R²`.
+#[test]
+fn a_wedge_reads_its_closed_form() {
+    let reading = read(&wedge(0.3)).unwrap();
+    assert_exact(&reading, 0.3 * R * R, "wedge");
+}
+
+/// Re-check finding 1: a wedge `2e-7` wide, above every width gate. Its
+/// chart longitudes round by a few ulps of the angles, which is 1.6e-9 of
+/// its width; uncharged, it read that far low. The rounding is now part of
+/// the certificate, and the wedge falls back.
+#[test]
+fn a_wedge_whose_rounding_is_past_the_certificate_falls_back() {
+    assert!(read(&wedge(2e-7)).is_none());
+}
+
+/// Re-check finding 2: the latitude at `v = π/4` as an ellipse whose
+/// semiaxes `R √0.5` and `R (√0.5 − defect)` agree to the old tolerance. No
+/// departure measured its eccentricity; only exact circles take the exact
+/// reading now, and the sector falls back. The review's `9e-11` defect also
+/// leans past the certificate (7.8e-13 against 4.6e-13); a tenth of it leans
+/// a tenth as much and passes, while its rim still sits about 1e-11 off the
+/// latitude, so only the circle gate holds it.
+#[test]
+fn an_ellipse_read_as_a_latitude_falls_back() {
+    for defect in [9e-11, 9e-12] {
+        assert!(ellipse_sector(defect).is_none(), "defect {defect:e}");
+    }
+}
+
+/// The sector from the latitude ellipse at `v = π/4` (semiaxes `R √0.5` and
+/// `R (√0.5 − defect)`) up to the north pole between the meridians at 0 and
+/// `π/2`, read through `integrate`.
+fn ellipse_sector(defect: f64) -> Option<FaceContribution> {
+    let v = FRAC_PI_2 / 2.0;
+    let half = 0.5f64.sqrt();
+    let rim = Ellipse3D::new(
+        Point3::new(0.0, 0.0, R * half),
+        Vec3::new(0.0, 0.0, 1.0),
+        R * half,
+        R * (half - defect),
+    )
+    .unwrap();
+    let corners = [at(0.0, v), at(FRAC_PI_2, v), Point3::new(0.0, 0.0, R)];
+    let mut topo = Topology::new();
+    let vertices: Vec<_> = corners
+        .iter()
+        .map(|&p| topo.add_vertex(Vertex::new(p, 1e-9)))
+        .collect();
+    let t0 = rim.project(corners[0]);
+    let t1 = t0 + (rim.project(corners[1]) - t0).rem_euclid(TAU);
+    let mut first = Edge::new(vertices[0], vertices[1], EdgeCurve::Ellipse(rim));
+    first.set_trim(Some((t0, t1)));
+    let mut edges = vec![OrientedEdge::new(topo.add_edge(first), true)];
+    for (i, circle) in [(1, mer(FRAC_PI_2, true)), (2, mer(0.0, false))] {
+        let j = (i + 1) % 3;
+        let t0 = circle.project(corners[i]);
+        let t1 = t0 + (circle.project(corners[j]) - t0).rem_euclid(TAU);
+        let mut edge = Edge::new(vertices[i], vertices[j], EdgeCurve::Circle(circle));
+        edge.set_trim(Some((t0, t1)));
+        edges.push(OrientedEdge::new(topo.add_edge(edge), true));
+    }
+    let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+    let id = topo.add_face(Face::new(wire, vec![], FaceSurface::Sphere(sphere())));
+    let face = topo.face(id).unwrap().clone();
+    integrate::<false>(&topo, &face, &sphere(), rule(), 1.0).unwrap()
+}

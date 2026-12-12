@@ -61,6 +61,7 @@ pub(super) mod point_edge_tests;
 #[cfg(test)]
 mod seamless_wrap_tests;
 mod smooth_trim;
+mod sphere_iso_trim;
 mod sphere_latitude;
 
 pub use fan_bound::PlanarFanBound;
@@ -1089,6 +1090,14 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
             cone_boundary_or_sampled::<AREA_ONLY>(topo, face, s, rule, sign, sampled)
         }
         FaceSurface::Sphere(s) => {
+            // A face bounded by latitudes and meridians of one frame is read
+            // on its exact polygon there, poles included (#2303).
+            if partition_samples.is_none()
+                && let Some(exact) =
+                    sphere_iso_trim::integrate::<AREA_ONLY>(topo, face, s, rule, sign)?
+            {
+                return Ok(exact);
+            }
             let mut framed = None;
             for oriented in topo.wire(face.outer_wire())?.edges() {
                 let (center, axis, radius) = match topo.edge(oriented.edge())?.curve() {
