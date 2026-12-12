@@ -1883,9 +1883,10 @@ mod tests {
             assert_eq!(meeting[1].is_some(), kept, "kept {kept}");
             for (k, edge) in edges.into_iter().enumerate() {
                 let edge = topo.edge(edge).unwrap();
-                let curve = match edge.curve() {
-                    EdgeCurve::NurbsCurve(curve) => Some(curve),
-                    _ => None,
+                let curve = if let EdgeCurve::NurbsCurve(curve) = edge.curve() {
+                    Some(curve)
+                } else {
+                    None
                 }
                 .expect("a contact edge is a NURBS curve");
                 // Through the middle section, at its station on the band or
