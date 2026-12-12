@@ -771,33 +771,6 @@ fn wire_traversal_of(topo: &Topology, face: FaceId, edge: EdgeId) -> Option<bool
         .map(|oe| oe.is_forward() != face.is_reversed())
 }
 
-/// The span of `circle` that [`make_end_arc`] gives the arc between `pa` and
-/// `pb` on it: whether it starts at `pa`, its start parameter and its sweep.
-/// Of the two arcs between them it is the one whose midpoint is nearer
-/// `v_pt`.
-pub(crate) fn end_arc_span(
-    circle: &Circle3D,
-    pa: Point3,
-    pb: Point3,
-    v_pt: Point3,
-) -> (bool, f64, f64) {
-    use remus_math::traits::ParametricCurve;
-    const TAU: f64 = std::f64::consts::TAU;
-
-    let span = |from: Point3, to: Point3| -> (f64, f64) {
-        let a0 = circle.project(from);
-        let delta = (circle.project(to) - a0).rem_euclid(TAU);
-        (a0, if delta < 1e-12 { TAU } else { delta })
-    };
-    let mid_of = |from: Point3, to: Point3| -> Point3 {
-        let (a0, delta) = span(from, to);
-        ParametricCurve::evaluate(circle, a0 + delta / 2.0)
-    };
-    let from_a = (mid_of(pa, pb) - v_pt).length() <= (mid_of(pb, pa) - v_pt).length();
-    let (start, delta) = if from_a { span(pa, pb) } else { span(pb, pa) };
-    (from_a, start, delta)
-}
-
 /// Create the circular end-arc edge of a straight-spine fillet, ordered so
 /// the CCW span from the edge's start vertex traces the quarter arc nearest
 /// the removed corner vertex `v_pt` (Circle edges sample the CCW span from
@@ -811,13 +784,29 @@ pub(crate) fn make_end_arc(
     radius: f64,
     v_pt: Point3,
 ) -> Result<Option<EdgeId>, BlendError> {
+    use remus_math::traits::ParametricCurve;
+    const TAU: f64 = std::f64::consts::TAU;
+
     let pa = topo.vertex(c_a)?.point();
     let pb = topo.vertex(c_b)?.point();
     let Ok(circle) = Circle3D::new(center, axis, radius) else {
         return Ok(None);
     };
-    let (from_a, start_parameter, delta) = end_arc_span(&circle, pa, pb, v_pt);
-    let (start, end) = if from_a { (c_a, c_b) } else { (c_b, c_a) };
+    let mid_of = |from: Point3, to: Point3| -> Point3 {
+        let a0 = circle.project(from);
+        let delta = (circle.project(to) - a0).rem_euclid(TAU);
+        let delta = if delta < 1e-12 { TAU } else { delta };
+        ParametricCurve::evaluate(&circle, a0 + delta / 2.0)
+    };
+    let (start, end, start_point, end_point) =
+        if (mid_of(pa, pb) - v_pt).length() <= (mid_of(pb, pa) - v_pt).length() {
+            (c_a, c_b, pa, pb)
+        } else {
+            (c_b, c_a, pb, pa)
+        };
+    let start_parameter = circle.project(start_point);
+    let delta = (circle.project(end_point) - start_parameter).rem_euclid(TAU);
+    let delta = if delta < 1e-12 { TAU } else { delta };
     let edge = add_certified_curve_edge(
         topo,
         start,

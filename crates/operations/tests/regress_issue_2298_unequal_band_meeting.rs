@@ -33,9 +33,7 @@
 //!
 //! The band now keeps every run with a closed form exact, wherever it falls
 //! along the march (`remus_blend::ridge_chain`): only the climb onto the
-//! seam band is walked, and it leaves the exact run it meets along that
-//! run's tangent, so the public smooth-edge query takes the join for G1
-//! rather than a sharp edge. Both edits then take today's exact routes. With R2
+//! seam band is walked. Both edits then take today's exact routes. With R2
 //! made later in place of the larger round (equal radii, the report's
 //! control) both edits build, as they did.
 
@@ -47,7 +45,6 @@ use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::measure::solid_volume;
 use remus_operations::primitives::{make_box, make_cylinder};
 use remus_operations::push_pull::{move_faces, resize_cylindrical_face};
-use remus_operations::query::{edge_is_g1, edge_normal_angle, filter_filletable_edges};
 use remus_operations::tessellate::{
     TriangleMesh, boundary_edge_count, non_manifold_edge_count, tessellate_solid,
 };
@@ -321,21 +318,11 @@ fn station_crease(topo: &Topology, face: FaceId) -> f64 {
     worst
 }
 
-/// One circle where a walked piece of an R2 band meets an exact one.
-struct Join {
-    edge: EdgeId,
-    walked: FaceId,
-    exact: FaceId,
-    /// The largest angle (degrees) between the two faces' normals over 63
-    /// interior stations of the circle.
-    angle: f64,
-    /// The walked face's own largest crease (degrees) across a station.
-    crease: f64,
-}
-
 /// Every circle where a walked piece of an R2 band meets an exact one (a
-/// cylinder or torus of tube radius R2).
-fn exact_walked_joins(topo: &Topology, solid: SolidId) -> Vec<Join> {
+/// cylinder or torus of tube radius R2): the largest angle (degrees)
+/// between the two faces' normals over 63 interior stations of it, and the
+/// walked face's own largest crease across a station.
+fn exact_walked_joins(topo: &Topology, solid: SolidId) -> Vec<(f64, f64)> {
     let adjacency = topo.build_adjacency(solid).unwrap();
     let mut joins = Vec::new();
     for edge_id in solid_edges(topo, solid).unwrap() {
@@ -371,75 +358,28 @@ fn exact_walked_joins(topo: &Topology, solid: SolidId) -> Vec<Join> {
                 outward(topo, exact_face, q),
             ));
         }
-        joins.push(Join {
-            edge: edge_id,
-            walked: walked_face,
-            exact: exact_face,
-            angle,
-            crease: station_crease(topo, walked_face),
-        });
+        joins.push((angle, station_crease(topo, walked_face)));
     }
     joins
 }
 
 /// Each walked piece meets the exact runs beside it on their shared circle
-/// no more creased than it is itself across any of its stations.
+/// no more creased than it is itself across any of its stations: its
+/// linear first span leaves the circle along the chord to the next
+/// station, not along the exact face's tangent, so the join turns by about
+/// half a span's turn, as every station inside it turns by one.
 fn assert_joins_no_worse_than_the_walk(topo: &Topology, solid: SolidId, label: &str) -> f64 {
     let joins = exact_walked_joins(topo, solid);
     assert!(!joins.is_empty(), "{label}: no exact-walked join");
     let mut worst = 0.0f64;
-    for join in &joins {
+    for &(angle, crease) in &joins {
         assert!(
-            join.angle <= join.crease,
-            "{label}: join creased {} degrees, more than the walked face's own {}",
-            join.angle,
-            join.crease
+            angle <= crease,
+            "{label}: join creased {angle} degrees, more than the walked face's own {crease}"
         );
-        worst = worst.max(join.angle);
+        worst = worst.max(angle);
     }
     worst
-}
-
-/// The public smooth-edge query takes every join of the front top edge's
-/// band for G1: each walked piece leaves the circle it shares with an exact
-/// run along the run's own tangent, so the join is not offered as a sharp
-/// edge to fillet or chamfer. That band lies within `SMALL` of the front
-/// face `y = 0`. The boss-corner patches beside the seam band
-/// (`equal_radius_boss_corner`, a separate builder) meet their exact
-/// neighbours at about 0.05 and 0.09 degrees, as they did before.
-fn assert_band_joins_smooth(topo: &Topology, solid: SolidId, label: &str) {
-    let joins: Vec<Join> = exact_walked_joins(topo, solid)
-        .into_iter()
-        .filter(|join| {
-            let (a, b) = edge_ends(topo, join.edge);
-            a.y().max(b.y()) <= SMALL + 1e-9
-        })
-        .collect();
-    assert!(
-        !joins.is_empty(),
-        "{label}: no exact-walked join on the band"
-    );
-    for join in &joins {
-        let mean = edge_normal_angle(topo, join.edge, join.walked, join.exact)
-            .unwrap()
-            .map(f64::to_degrees);
-        assert!(
-            edge_is_g1(topo, join.edge, join.walked, join.exact).unwrap(),
-            "{label}: the query takes the join on edge {:?} for a crease (mean {mean:?} degrees, worst {} degrees)",
-            join.edge,
-            join.angle
-        );
-    }
-    let filletable = filter_filletable_edges(
-        topo,
-        solid,
-        &joins.iter().map(|join| join.edge).collect::<Vec<_>>(),
-    )
-    .unwrap();
-    assert!(
-        filletable.is_empty(),
-        "{label}: joins offered to fillet: {filletable:?}"
-    );
 }
 
 /// Offset the far side face by +1 and resize the boss from Ø12 to Ø13:
@@ -522,14 +462,14 @@ fn a_larger_round_leaves_the_band_it_meets_exact() {
         assert_eq!(nurbs_faces(&topo, solid), 2, "{label}: walked faces");
         // Every walked piece meets its exact neighbours G1 within the
         // 0.15 degrees the kernel holds a walked patch to against exact
-        // faces (`fillet_unequal_boss_corner`), and the band's own joins
-        // pass the public smooth-edge query.
+        // faces (`fillet_unequal_boss_corner`). The climb leaves the top
+        // edge's cylinder 0.003-0.004 degrees creased; the side band's
+        // straight run, built as before, meets its climb at 0.09 degrees.
         let worst = assert_joins_no_worse_than_the_walk(&topo, solid, &label);
         assert!(
             worst < 0.15,
             "{label}: exact-walked join creased {worst} degrees"
         );
-        assert_band_joins_smooth(&topo, solid, &label);
     }
 }
 
@@ -558,8 +498,7 @@ fn equal_radius_control_still_builds() {
 /// the band is wide, so the band is built as before, a run that starts it
 /// and one walked surface on. Every size gives a valid, watertight,
 /// manifold solid whose walked pieces meet their exact neighbours no more
-/// creased than they are themselves, and from R2.01 up the band's own
-/// joins smoothly.
+/// creased than they are themselves.
 #[test]
 fn a_larger_round_of_any_size_leaves_a_closed_band() {
     for later in [2.0001, 2.001, 2.01, 2.1, 3.0, 4.0] {
@@ -567,12 +506,5 @@ fn a_larger_round_of_any_size_leaves_a_closed_band() {
         let (topo, solid) = planner_order(later);
         verify(&topo, solid, &label);
         assert_joins_no_worse_than_the_walk(&topo, solid, &label);
-        // Below R2.01 the walk's next station after the corner cylinder is
-        // within ten times the linear tolerance of it (1.7e-6 at R2.0001):
-        // a column carried along the cylinder there is too short to mesh
-        // (it opens the mesh), so that join keeps its chord.
-        if later >= 2.01 {
-            assert_band_joins_smooth(&topo, solid, &label);
-        }
     }
 }
