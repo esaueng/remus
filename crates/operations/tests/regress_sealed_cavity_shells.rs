@@ -1398,3 +1398,169 @@ fn a_whole_torus_region_passes_the_face_floor() {
         check(&topo, solids[0], frame, what, &[1], RING_VOLUME);
     }
 }
+
+/// A closed cylinder of `radius` and `height` about the z axis, base at
+/// z = 0, built as `make_cylinder` builds it but with each rim split into
+/// four arcs at the points where x = ±`split`, the seam through the first.
+/// Its corner box is then `2·split` wide, far less than the cylinder.
+fn split_rim_cylinder(topo: &mut Topology, radius: f64, height: f64, split: f64) -> SolidId {
+    use remus_math::curves::Circle3D;
+    use remus_math::surfaces::CylindricalSurface;
+    use remus_topology::edge::{Edge, EdgeCurve};
+    use remus_topology::face::{Face, FaceSurface};
+    use remus_topology::shell::Shell;
+    use remus_topology::solid::Solid;
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::{OrientedEdge, Wire};
+
+    let a = (split / radius).acos();
+    let angles = [a, PI - a, PI + a, 2.0 * PI - a, a + 2.0 * PI];
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    let rim = |topo: &mut Topology, h: f64| {
+        let circle = Circle3D::new_with_ref(
+            Point3::new(0.0, 0.0, h),
+            z,
+            radius,
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let vertices: Vec<_> = angles[..4]
+            .iter()
+            .map(|&t| topo.add_vertex(Vertex::new(circle.evaluate(t), 1e-7)))
+            .collect();
+        let arcs: Vec<_> = (0..4)
+            .map(|i| {
+                let mut edge = Edge::new(
+                    vertices[i],
+                    vertices[(i + 1) % 4],
+                    EdgeCurve::Circle(circle.clone()),
+                );
+                edge.set_trim(Some((angles[i], angles[i + 1])));
+                topo.add_edge(edge)
+            })
+            .collect();
+        (vertices[0], arcs)
+    };
+    let (bottom_seam, bottom) = rim(topo, 0.0);
+    let (top_seam, top) = rim(topo, height);
+    let seam = topo.add_edge(Edge::new(bottom_seam, top_seam, EdgeCurve::Line));
+
+    let mut lateral: Vec<_> = bottom.iter().map(|&e| OrientedEdge::new(e, true)).collect();
+    lateral.push(OrientedEdge::new(seam, true));
+    lateral.extend(top.iter().rev().map(|&e| OrientedEdge::new(e, false)));
+    lateral.push(OrientedEdge::new(seam, false));
+    let lateral = topo.add_wire(Wire::new(lateral, true).unwrap());
+    let surface = CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), z, radius).unwrap();
+    let lateral = topo.add_face(Face::new(lateral, vec![], FaceSurface::Cylinder(surface)));
+
+    let floor: Vec<_> = bottom
+        .iter()
+        .rev()
+        .map(|&e| OrientedEdge::new(e, false))
+        .collect();
+    let floor = topo.add_wire(Wire::new(floor, true).unwrap());
+    let floor = topo.add_face(Face::new(
+        floor,
+        vec![],
+        FaceSurface::Plane { normal: -z, d: 0.0 },
+    ));
+    let roof: Vec<_> = top.iter().map(|&e| OrientedEdge::new(e, true)).collect();
+    let roof = topo.add_wire(Wire::new(roof, true).unwrap());
+    let roof = topo.add_face(Face::new(
+        roof,
+        vec![],
+        FaceSurface::Plane {
+            normal: z,
+            d: height,
+        },
+    ));
+    let shell = topo.add_shell(Shell::new(vec![lateral, floor, roof]).unwrap());
+    topo.add_solid(Solid::new(shell, vec![]))
+}
+
+/// Re-check of #2319: of two regions that both hold a cavity, the cavity
+/// goes to the one the other contains, not to the one with the smaller box.
+/// A drum (radius 10, height 20) with a sealed void (radius 8, height 16)
+/// holds a 10-cube in its void, and the cube holds a small ring (radii 0.6
+/// and 0.2). The drum's rims are split where x = ±1 (the void's where
+/// x = ±0.75), so the drum's corner box, 2 × 2√99 × 20 ≈ 796, is smaller
+/// than the cube's 1000. Both hold the ring's tube; read by box size the
+/// ring went to the drum and the cube came back solid.
+#[test]
+fn a_cavity_goes_to_the_innermost_of_nested_regions() {
+    let drum_volume = 20.0 * 100.0 * PI - 16.0 * 64.0 * PI;
+    let ring_volume = 2.0 * PI * PI * 0.6 * 0.04;
+    // The corner boxes are what this pins, and they are the arithmetic
+    // above only as built and moved off the origin; the tilted placement
+    // refuses the hand-built drum's fuse on free boundary edges, which
+    // says nothing about where a cavity goes.
+    for frame in Frame::all().into_iter().filter(|f| f.name != "rotated") {
+        let k = frame.k;
+        let mut topo = Topology::new();
+        let drum = split_rim_cylinder(&mut topo, 10.0 * k, 20.0 * k, 1.0 * k);
+        let drum = frame.place(&mut topo, drum, [0.0; 3]);
+        check_volume(&topo, drum, frame, "split-rim drum", 2000.0 * PI);
+        let void = split_rim_cylinder(&mut topo, 8.0 * k, 16.0 * k, 0.75 * k);
+        let void = frame.place(&mut topo, void, [0.0, 0.0, 2.0]);
+        let drum = boolean(&mut topo, BooleanOp::Cut, drum, void)
+            .unwrap_or_else(|e| panic!("{}: {e}", frame.label("drum − void")));
+        check(&topo, drum, frame, "hollow drum", &[3, 3], drum_volume);
+
+        let cube = frame.boxed(&mut topo, [10.0; 3], [-5.0, -5.0, 5.0]);
+        let ring = make_torus(&mut topo, 0.6 * k, 0.2 * k, 32).unwrap();
+        let ring = frame.place(&mut topo, ring, [0.0, 0.0, 10.0]);
+        let cube = boolean(&mut topo, BooleanOp::Cut, cube, ring).unwrap();
+        check(
+            &topo,
+            cube,
+            frame,
+            "cube − ring",
+            &[6, 1],
+            1000.0 - ring_volume,
+        );
+
+        let what = "drum ∪ cube (regions)";
+        let result = boolean_regions(&mut topo, BooleanOp::Fuse, drum, cube)
+            .unwrap_or_else(|e| panic!("{}: {e}", frame.label(what)));
+        let solids = topo.compound(result.compound).unwrap().solids().to_vec();
+        assert_eq!(solids.len(), 2, "{}: two regions", frame.label(what));
+        let mut found: Vec<(Vec<usize>, f64)> = solids
+            .iter()
+            .map(|&solid| {
+                let report = validate_solid(&topo, solid).unwrap();
+                assert!(
+                    report.is_valid(),
+                    "{}: {:?}",
+                    frame.label(what),
+                    report.issues
+                );
+                (shells(&topo, solid), volume(&topo, solid) / k.powi(3))
+            })
+            .collect();
+        found.compact_sort_by(|a, b| a.1.total_cmp(&b.1));
+        let (cube_shells, cube_volume) = &found[0];
+        let (drum_shells, drum_measured) = &found[1];
+        assert_eq!(
+            cube_shells,
+            &[6, 1],
+            "{}: the cube keeps its ring, got {found:?}",
+            frame.label(what)
+        );
+        assert_eq!(
+            drum_shells,
+            &[3, 3],
+            "{}: the drum keeps only its void, got {found:?}",
+            frame.label(what)
+        );
+        for (measured, expected) in [
+            (*cube_volume, 1000.0 - ring_volume),
+            (*drum_measured, drum_volume),
+        ] {
+            assert!(
+                ((measured - expected) / expected).abs() < 1e-9,
+                "{}: volume {measured}, expected {expected}",
+                frame.label(what)
+            );
+        }
+    }
+}

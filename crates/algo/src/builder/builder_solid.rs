@@ -3557,20 +3557,25 @@ fn shell_bounds(topo: &Topology, faces: &[FaceId]) -> Result<([f64; 3], [f64; 3]
         let face = topo.face(face_id)?;
         // A whole torus's boundary is its one seam vertex. Its extent is
         // the whole surface's, read exactly: along a unit direction `e` the
-        // spine circle reaches `R·√(1 − (a·e)²)` from the centre and the
-        // tube adds `r` whatever the direction. `ToroidalSurface::aabb`
-        // is a looser superset (`(R + r)·√(1 − (a·e)²) + r·|a·e|`), which
-        // for a tilted ring overstates the reach by up to 0.8 mm on an
-        // R5 × r2 ring and kept a region that clears it from holding it.
+        // spine circle reaches `R·|(x·e, y·e)|` from the centre, `x` and
+        // `y` the ring plane's axes, and the tube adds `r` whatever the
+        // direction. `ToroidalSurface::aabb` is a looser superset
+        // (`(R + r)·√(1 − (a·e)²) + r·|a·e|`), which for a tilted ring
+        // overstates the reach by up to 0.8 mm on an R5 × r2 ring and kept
+        // a region that clears it from holding it. The reach is taken from
+        // the ring plane's axes, not as `√(1 − (a·e)²)`: a ring tilted by
+        // 1e-8 has `a·e` round to 1, and the tilt's `R·1e-8` (1e-3 on a ring
+        // of radius 1e5) would be lost.
         if let FaceSurface::Torus(torus) = face.surface()
             && super::fill_images_faces::closed_torus_face(topo, face_id)?
         {
             let centre = torus.center();
-            let axis_dir = torus.z_axis();
+            let (ring_x, ring_y) = (torus.x_axis(), torus.y_axis());
             let centre = [centre.x(), centre.y(), centre.z()];
-            let tilt = [axis_dir.x(), axis_dir.y(), axis_dir.z()];
+            let ring_x = [ring_x.x(), ring_x.y(), ring_x.z()];
+            let ring_y = [ring_y.x(), ring_y.y(), ring_y.z()];
             for axis in 0..3 {
-                let spine = (1.0 - tilt[axis] * tilt[axis]).max(0.0).sqrt();
+                let spine = ring_x[axis].hypot(ring_y[axis]);
                 let reach = torus.major_radius().mul_add(spine, torus.minor_radius());
                 min[axis] = min[axis].min(centre[axis] - reach);
                 max[axis] = max[axis].max(centre[axis] + reach);
@@ -3603,15 +3608,16 @@ fn shell_bounds(topo: &Topology, faces: &[FaceId]) -> Result<([f64; 3], [f64; 3]
     Ok((min, max))
 }
 
-/// A point that lies where a closed hole shell lies: in a region wholly or
-/// not at all, since the hole meets no other shell. For a whole torus, the
-/// middle of its tube; otherwise the first vertex of its first face.
-fn hole_probe(topo: &Topology, hole: &[FaceId]) -> Result<Point3, AlgoError> {
-    let first = *hole
+/// A point that lies where a closed shell lies: inside another shell
+/// wholly or not at all, since the shells of one result do not meet. For a
+/// whole torus, the middle of its tube; otherwise the first vertex of its
+/// first face.
+fn shell_probe(topo: &Topology, shell: &[FaceId]) -> Result<Point3, AlgoError> {
+    let first = *shell
         .first()
-        .ok_or_else(|| AlgoError::AssemblyFailed("cannot probe an empty hole shell".into()))?;
+        .ok_or_else(|| AlgoError::AssemblyFailed("cannot probe an empty shell".into()))?;
     let face = topo.face(first)?;
-    if let ([_], FaceSurface::Torus(torus)) = (hole, face.surface())
+    if let ([_], FaceSurface::Torus(torus)) = (shell, face.surface())
         && super::fill_images_faces::closed_torus_face(topo, first)?
     {
         return Ok(torus.center() + torus.x_axis() * torus.major_radius());
@@ -3620,8 +3626,28 @@ fn hole_probe(topo: &Topology, hole: &[FaceId]) -> Result<Point3, AlgoError> {
     let edge = wire
         .edges()
         .first()
-        .ok_or_else(|| AlgoError::AssemblyFailed("cannot probe a hole face with no edge".into()))?;
+        .ok_or_else(|| AlgoError::AssemblyFailed("cannot probe a face with no edge".into()))?;
     Ok(topo.vertex(topo.edge(edge.edge())?.start())?.point())
+}
+
+/// Whether `region` (a solid of a growth shell alone) contains `probe`, by
+/// the point classifier. A reading that is neither inside nor outside
+/// refuses rather than guesses.
+fn region_contains(topo: &Topology, region: SolidId, probe: Point3) -> Result<bool, AlgoError> {
+    let class = crate::classifier::classify_point_with_tolerance(
+        topo,
+        region,
+        probe,
+        remus_math::tolerance::Tolerance::default(),
+    )?;
+    match class {
+        super::face_class::FaceClass::Inside => Ok(true),
+        super::face_class::FaceClass::Outside => Ok(false),
+        other => Err(AlgoError::AssemblyFailed(format!(
+            "cannot tell which growth region holds a closed shell: a point of it reads \
+             {other:?} against one"
+        ))),
+    }
 }
 
 fn bounds_enclose(outer: ([f64; 3], [f64; 3]), inner: ([f64; 3], [f64; 3])) -> bool {
@@ -3630,18 +3656,14 @@ fn bounds_enclose(outer: ([f64; 3], [f64; 3]), inner: ([f64; 3], [f64; 3])) -> b
     })
 }
 
-fn bounds_volume(bounds: ([f64; 3], [f64; 3])) -> f64 {
-    (0..3)
-        .map(|axis| (bounds.1[axis] - bounds.0[axis]).max(0.0))
-        .product()
-}
-
 /// Assemble each disconnected outward shell as one solid and attach every
-/// cavity shell to the smallest growth region whose bounds contain it.
+/// cavity shell to the innermost growth region that contains it.
 ///
-/// Bounding-box containment is only used to assign an already-classified,
-/// closed hole shell. Ambiguous equal-sized containers fail closed rather than
-/// silently putting a cavity in an arbitrary region.
+/// Bounding boxes only pre-filter the candidates. Containment, of the cavity
+/// in a region and of one region in another, is read by the point
+/// classifier from a point of the inner shell; a reading that is neither
+/// inside nor outside, or holding regions that do not nest in one chain,
+/// fail closed rather than put a cavity in an arbitrary region.
 fn assemble_regions(
     topo: &mut Topology,
     growth_shells: Vec<Vec<FaceId>>,
@@ -3738,12 +3760,11 @@ fn assemble_regions(
             continue;
         }
         let hole_bounds = shell_bounds(topo, hole)?;
-        let mut candidates: Vec<(usize, f64)> = region_bounds
+        let candidates: Vec<usize> = region_bounds
             .iter()
-            .copied()
             .enumerate()
-            .filter(|(_, bounds)| bounds_enclose(*bounds, hole_bounds))
-            .map(|(index, bounds)| (index, bounds_volume(bounds)))
+            .filter(|(_, bounds)| bounds_enclose(**bounds, hole_bounds))
+            .map(|(index, _)| index)
             .collect();
         // A box that holds the cavity is only a pre-filter: two regions'
         // boxes can both hold it while only one of them does (a washer
@@ -3753,42 +3774,51 @@ fn assemble_regions(
         // a point of the cavity, which lies inside a region wholly or not at
         // all since the shells do not meet; a reading that is neither inside
         // nor outside refuses rather than guesses.
-        if !candidates.is_empty() {
-            let probe = hole_probe(topo, hole)?;
-            let mut containing = Vec::with_capacity(candidates.len());
-            for &(region, volume) in &candidates {
-                let class = crate::classifier::classify_point_with_tolerance(
-                    topo,
-                    region_solids[region],
-                    probe,
-                    remus_math::tolerance::Tolerance::default(),
-                )?;
-                if class == super::face_class::FaceClass::Inside {
-                    containing.push((region, volume));
-                } else if class != super::face_class::FaceClass::Outside {
-                    return Err(AlgoError::AssemblyFailed(format!(
-                        "cannot tell which growth region holds a closed hole shell: \
-                         its probe point reads {class:?} against one"
-                    )));
-                }
+        let probe = shell_probe(topo, hole)?;
+        let mut containing = Vec::with_capacity(candidates.len());
+        for &region in &candidates {
+            if region_contains(topo, region_solids[region], probe)? {
+                containing.push(region);
             }
-            candidates = containing;
         }
-        candidates.compact_sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        let Some(&(region, smallest_volume)) = candidates.first() else {
-            return Err(AlgoError::AssemblyFailed(
-                "closed hole shell is not contained by any growth region".into(),
-            ));
+        // Several regions hold the cavity only when they nest (a lump in
+        // another's void, the cavity in the lump). The one it belongs to is
+        // the region every other holding region contains, read the same
+        // way from a point of its outer shell. A box's size says nothing
+        // about nesting: a cylinder's corner box can be smaller than the
+        // cube inside its void, and the cube's cavity went to the cylinder.
+        let region = match containing.as_slice() {
+            [] => {
+                return Err(AlgoError::AssemblyFailed(
+                    "closed hole shell is not contained by any growth region".into(),
+                ));
+            }
+            [only] => *only,
+            several => {
+                let mut innermost = Vec::new();
+                for &inner in several {
+                    let probe = shell_probe(topo, &region_faces[inner])?;
+                    let mut inside_all = true;
+                    for &outer in several {
+                        if outer != inner && !region_contains(topo, region_solids[outer], probe)? {
+                            inside_all = false;
+                            break;
+                        }
+                    }
+                    if inside_all {
+                        innermost.push(inner);
+                    }
+                }
+                let [inner] = innermost.as_slice() else {
+                    return Err(AlgoError::AssemblyFailed(format!(
+                        "closed hole shell lies in {} growth regions whose nesting is not \
+                         one chain",
+                        several.len()
+                    )));
+                };
+                *inner
+            }
         };
-        let equal_volume_tolerance = smallest_volume.abs().max(1.0) * f64::EPSILON * 16.0;
-        if candidates
-            .get(1)
-            .is_some_and(|(_, volume)| (*volume - smallest_volume).abs() <= equal_volume_tolerance)
-        {
-            return Err(AlgoError::AssemblyFailed(
-                "closed hole shell has ambiguous equal-sized growth containers".into(),
-            ));
-        }
         assigned_holes[region].push(hole.clone());
     }
 
@@ -7280,6 +7310,82 @@ mod tests {
 
     use super::*;
     use std::f64::consts::FRAC_PI_2;
+
+    /// A whole torus is bounded by its exact reach, `R·|(x·e, y·e)| + r`
+    /// along each axis `e`. A ring of radius 1e5 tilted by 1e-8 about x
+    /// reaches `R·sin 1e-8 + r = 2.001` above its centre; read as
+    /// `R·√(1 − (a·e)²) + r` the tilt rounded away (`a·e` is 1.0 in floating
+    /// point) and the reach was 2.0, so a cavity near the top of the tube
+    /// fell outside the region's box (#2319 review).
+    #[test]
+    fn a_whole_torus_box_keeps_a_tilt_below_rounding() {
+        use remus_math::surfaces::ToroidalSurface;
+        use remus_topology::vertex::Vertex;
+        use remus_topology::wire::Wire;
+
+        let (big_r, r, tilt) = (1e5, 2.0, 1e-8_f64);
+        let torus = ToroidalSurface::with_axis_and_ref_dir(
+            Point3::new(0.0, 0.0, 0.0),
+            big_r,
+            r,
+            Vec3::new(0.0, -tilt.sin(), tilt.cos()),
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let axis_z = torus.z_axis().z();
+        assert!(
+            1.0 - axis_z * axis_z <= 0.0,
+            "the tilt is below the axis's rounding: √(1 − a_z²) reads no tilt"
+        );
+        let mut topo = Topology::new();
+        let vertex = topo.add_vertex(Vertex::new(torus.evaluate(0.0, 0.0), 1e-7));
+        let a = topo.add_edge(remus_topology::edge::Edge::new(
+            vertex,
+            vertex,
+            EdgeCurve::Line,
+        ));
+        let b = topo.add_edge(remus_topology::edge::Edge::new(
+            vertex,
+            vertex,
+            EdgeCurve::Line,
+        ));
+        let wire = Wire::new(
+            vec![
+                OrientedEdge::new(a, true),
+                OrientedEdge::new(b, true),
+                OrientedEdge::new(a, false),
+                OrientedEdge::new(b, false),
+            ],
+            true,
+        )
+        .unwrap();
+        let wire = topo.add_wire(wire);
+        let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Torus(torus)));
+
+        let (lo, hi) = shell_bounds(&topo, &[face]).unwrap();
+        let reach_z = big_r * tilt.sin() + r;
+        assert!(
+            (hi[2] - reach_z).abs() < 1e-9,
+            "top {} for {reach_z}",
+            hi[2]
+        );
+        assert!(
+            (lo[2] + reach_z).abs() < 1e-9,
+            "bottom {} for {}",
+            lo[2],
+            -reach_z
+        );
+        let reach_y = big_r * tilt.cos() + r;
+        assert!(
+            (hi[1] - reach_y).abs() < 1e-9 * big_r,
+            "y {} for {reach_y}",
+            hi[1]
+        );
+        assert!((hi[0] - (big_r + r)).abs() < 1e-9 * big_r, "x {}", hi[0]);
+        // A 2e-4 box cavity near the top of the tube at y = R lies in it.
+        let cavity = ([-1e-4, big_r - 1e-4, 2.0004], [1e-4, big_r + 1e-4, 2.0006]);
+        assert!(bounds_enclose((lo, hi), cavity));
+    }
 
     #[test]
     fn planar_cap_loop_nesting_distinguishes_holes_and_disjoint_caps() {

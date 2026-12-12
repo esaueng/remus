@@ -19,13 +19,16 @@ historical predecessor-line records, retained for provenance. The
   across the tube and dropped the opened half torus. It now reads it as the
   whole torus. A whole torus that section arcs cross but the face splitter
   cannot cut now refuses instead of being kept whole and classified out.
-  A cavity now goes to the region whose outer shell contains it, read by the
-  point classifier, not to the smallest region whose bounding box holds it:
+  A cavity now goes to the innermost region whose outer shell contains it,
+  read by the point classifier (nesting too, never by box size), not to the
+  smallest region whose bounding box holds it:
   a region boolean fusing a bar that holds a cavity with a washer around it
   gave the washer the cavity and returned the bar solid (this predates the
   torus fix). A whole torus is bounded by its exact extent rather than its
-  carrier's looser box, and a lone whole torus passes the boolean result's
-  face-count floor (a ring intersected with a box about it is the ring).
+  carrier's looser box, read from its ring plane's axes so a tilt below the
+  axis's rounding is kept, and a lone whole ring torus (two distinct seams,
+  major radius over minor) passes the boolean result's face-count floor (a
+  ring intersected with a box about it is the ring).
 
 * **operations:** Moving a block face or resizing its corner boss can now
   rebuild two chains of small fillets wrapping opposite ends of a larger
