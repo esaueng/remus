@@ -26,10 +26,11 @@
 
 use std::f64::consts::PI;
 
+use remus_math::compact_sort::CompactSort;
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::OperationsError;
-use remus_operations::boolean::{BooleanOp, boolean};
+use remus_operations::boolean::{BooleanOp, boolean, boolean_regions};
 use remus_operations::classify::{PointClassification, classify_point};
 use remus_operations::draft::draft_with_evolution;
 use remus_operations::measure::mass_properties;
@@ -1262,4 +1263,138 @@ fn check_open(
         PointClassification::Inside,
         "{label}: the stock must be material"
     );
+}
+
+/// Review of #2319: a cavity goes to the region that contains it, not to the
+/// smallest region whose bounding box does. A 6 × 6 × 200 bar with a sealed
+/// R2 × r0.5 ring at its middle is fused with a 20 × 20 × 2 washer around
+/// it, whose 8 × 8 opening clears the bar by 1. Both regions' boxes hold the
+/// ring and the washer's is the smaller, so the washer was given the ring
+/// and the bar came back solid. The rule predates the torus fix; the torus
+/// cavity is what now reaches it.
+#[test]
+fn a_cavity_goes_to_the_region_that_contains_it() {
+    let ring_volume = 2.0 * PI * PI * 2.0 * 0.25;
+    for frame in Frame::all() {
+        let k = frame.k;
+        let mut topo = Topology::new();
+        let bar = frame.boxed(&mut topo, [6.0, 6.0, 200.0], [0.0; 3]);
+        let ring = make_torus(&mut topo, 2.0 * k, 0.5 * k, 32).unwrap();
+        let ring = frame.place(&mut topo, ring, [3.0, 3.0, 100.0]);
+        let bar = boolean(&mut topo, BooleanOp::Cut, bar, ring).unwrap();
+        check(
+            &topo,
+            bar,
+            frame,
+            "bar − ring",
+            &[6, 1],
+            7200.0 - ring_volume,
+        );
+
+        let plate = frame.boxed(&mut topo, [20.0, 20.0, 2.0], [-7.0, -7.0, 99.0]);
+        let opening = frame.boxed(&mut topo, [8.0, 8.0, 10.0], [-1.0, -1.0, 95.0]);
+        let washer = boolean(&mut topo, BooleanOp::Cut, plate, opening).unwrap();
+        check_volume(&topo, washer, frame, "washer", 800.0 - 128.0);
+
+        let what = "bar ∪ washer (regions)";
+        let result = boolean_regions(&mut topo, BooleanOp::Fuse, bar, washer)
+            .unwrap_or_else(|e| panic!("{}: {e}", frame.label(what)));
+        let solids = topo.compound(result.compound).unwrap().solids().to_vec();
+        assert_eq!(solids.len(), 2, "{}: two regions", frame.label(what));
+        let mut found: Vec<(Vec<usize>, f64)> = solids
+            .iter()
+            .map(|&solid| {
+                let report = validate_solid(&topo, solid).unwrap();
+                assert!(
+                    report.is_valid(),
+                    "{}: {:?}",
+                    frame.label(what),
+                    report.issues
+                );
+                (shells(&topo, solid), volume(&topo, solid) / k.powi(3))
+            })
+            .collect();
+        found.compact_sort_by(|a, b| a.1.total_cmp(&b.1));
+        let (washer_shells, washer_volume) = &found[0];
+        let (bar_shells, bar_volume) = &found[1];
+        assert_eq!(
+            washer_shells.len(),
+            1,
+            "{}: the washer has no cavity",
+            frame.label(what)
+        );
+        // The bar's walls come out of the fuse split at the washer's
+        // heights; what this pins is the one-face ring among its shells.
+        assert!(
+            bar_shells.len() == 2 && bar_shells[1] == 1,
+            "{}: the bar keeps its ring, got {found:?}",
+            frame.label(what)
+        );
+        for (measured, expected) in [(*washer_volume, 672.0), (*bar_volume, 7200.0 - ring_volume)] {
+            assert!(
+                ((measured - expected) / expected).abs() < 1e-9,
+                "{}: volume {measured}, expected {expected}",
+                frame.label(what)
+            );
+        }
+    }
+}
+
+/// Review of #2319: a whole torus is bounded by its exact extent, not by its
+/// carrier's loose box. The ring tilted 45° about x reaches 5/√2 + 2 ≈ 5.536
+/// above its centre, where `ToroidalSurface::aabb` says 6.364. A clip at
+/// z = 14 clears it by 0.464, yet the clipped stock's box did not hold the
+/// loose one and the cut refused (`closed hole shell is not contained by any
+/// growth region`).
+#[test]
+fn a_tilted_torus_cavity_is_bounded_by_its_own_extent() {
+    for frame in Frame::all() {
+        let k = frame.k;
+        let mut topo = Topology::new();
+        let stock = frame.stock(&mut topo);
+        let ring = make_torus(&mut topo, RING.0 * k, RING.1 * k, 32).unwrap();
+        transform_solid(&mut topo, ring, &Mat4::rotation_x(PI / 4.0)).unwrap();
+        let ring = frame.place(&mut topo, ring, RING.2);
+        let tilted = boolean(&mut topo, BooleanOp::Cut, stock, ring).unwrap();
+        check(
+            &topo,
+            tilted,
+            frame,
+            "stock − tilted ring",
+            &[6, 1],
+            STOCK_VOLUME - RING_VOLUME,
+        );
+
+        let clip = frame.boxed(&mut topo, [84.0, 62.0, 30.0], [-10.0, -10.0, -16.0]);
+        let kept = boolean(&mut topo, BooleanOp::Intersect, tilted, clip)
+            .unwrap_or_else(|e| panic!("{}: {e}", frame.label("tilted ring ∩ below z = 14")));
+        check(
+            &topo,
+            kept,
+            frame,
+            "tilted ring ∩ below z = 14",
+            &[6, 1],
+            64.0 * 42.0 * 14.0 - RING_VOLUME,
+        );
+    }
+}
+
+/// Review of #2319: the lone torus a region boolean now assembles is one
+/// face, a closed surface on its own, and passes the result's face-count
+/// floor. A ring inside a box, intersected, is the ring.
+#[test]
+fn a_whole_torus_region_passes_the_face_floor() {
+    for frame in Frame::all() {
+        let k = frame.k;
+        let mut topo = Topology::new();
+        let ring = make_torus(&mut topo, RING.0 * k, RING.1 * k, 32).unwrap();
+        let ring = frame.place(&mut topo, ring, RING.2);
+        let stock = frame.stock(&mut topo);
+        let what = "ring ∩ stock (regions)";
+        let result = boolean_regions(&mut topo, BooleanOp::Intersect, ring, stock)
+            .unwrap_or_else(|e| panic!("{}: {e}", frame.label(what)));
+        let solids = topo.compound(result.compound).unwrap().solids().to_vec();
+        assert_eq!(solids.len(), 1, "{}: one region", frame.label(what));
+        check(&topo, solids[0], frame, what, &[1], RING_VOLUME);
+    }
 }
