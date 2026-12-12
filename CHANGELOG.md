@@ -192,10 +192,28 @@ historical predecessor-line records, retained for provenance. The
   it). The band now stores the fillet cylinder of two planes along their
   common edge and the torus round a cylinder square to a plane along their
   circle as exact faces anywhere along the march, and only the climb onto
-  the seam band is walked; both edits take their exact routes. A band
-  whose only exact run starts the march builds as before, and so does the
-  report's equal-radius control (R2 made later), which another engine
-  builds. A band wrapping a round barely larger than itself, whose runs
+  the seam band is walked; both edits take their exact routes. Each walked
+  piece now leaves the exact run it meets along that run's tangent, so the
+  smooth-edge (G1) query takes the join for smooth instead of offering it
+  as an edge to fillet; linear between stations, it had left along the
+  chord to its next station, creased 0.0015-0.0036 degrees on the report's
+  part against the query's 0.0008 (and up to 0.6 degrees on the old
+  start-only builder). That tangent column is kept only where the band
+  built with it is certified: each contact trim still runs on along the
+  run and crosses no other segment of itself (decided in exact arithmetic
+  where rounding cannot decide it, so two nearly parallel segments that
+  cross are not read as apart), the carried contacts and the new trim
+  segments lie on the faces they actually trim (the next face at a
+  handover; on a torus against a bound below the chord's own deviation,
+  not above it), and the G1 query's own test passes at the shared circle,
+  with a direct normal check between its samples, and again on the circle
+  edge as assembled, whose ends may be boundary vertices a short way off
+  the contacts. Where any of those fails, that join keeps its chord, the
+  crease it had before, so the join is G1 only where certified. A band
+  whose only exact run starts the march keeps the same pieces as before,
+  and the report's equal-radius control (R2 made later), which another
+  engine builds, is unchanged. A band wrapping a round barely larger than
+  itself, whose runs
   would leave a piece shorter than a twentieth of the band's size along
   either contact, is also built as before from the march as walked: such a
   sliver's contact edges and section arcs left the mesh open.
