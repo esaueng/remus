@@ -24,11 +24,26 @@
 //! therefore runs toward decreasing `u`, and near the south pole toward
 //! increasing `u`.
 //!
-//! A face this cannot read exactly keeps the general path: an edge that is
-//! no circle on the sphere, no frame making every edge a latitude or a
-//! meridian, inner wires, a boundary that winds about the axis (a polar cap
-//! or band, which the general path reads exactly), or a polygon that is not
-//! rectilinear, does not close, or runs clockwise.
+//! The reading is taken only where it is certified; every other face keeps
+//! the general path unchanged:
+//!
+//! - Each edge is a latitude or a meridian of the frame, measured on its
+//!   stored circle. A circle's departure from the iso-line it is read as
+//!   (its normal's tilt, its centre's offset, its radius off the sphere)
+//!   moves the face's area by at most that departure times the line's
+//!   angular length, to first order; the polygon's segments that are not
+//!   exactly axis-parallel (sampling rounding) move it by at most
+//!   `|Δu| |Δv|` each. Their sum must stay within [`CERTIFIED`] of the area.
+//! - Only a sample of a certified meridian can be a pole: a meridian runs
+//!   through both poles by construction, a latitude never comes within
+//!   [`MIN_COLATITUDE`] of one (#2308 review: a latitude `8e-8` from the
+//!   pole read as the pole filled its sector to it, 19 % high).
+//! - Every side of the polygon and every pole segment spans at least
+//!   [`MIN_EXTENT`], far above the rounding of the chart (#2308 review: a
+//!   pole wedge `5e-10` wide rounded to nothing and a chord cut across it).
+//! - The face has no inner wires, its boundary does not wind about the axis
+//!   (a polar cap or band, which the general path reads exactly), and its
+//!   polygon closes and runs counter-clockwise.
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -44,59 +59,103 @@ use super::{
 };
 use crate::CheckError;
 
-/// Relative tolerance of the circle tests, as the sphere arm's framing reads
-/// its great circles.
+#[cfg(test)]
+mod tests;
+
+/// Relative tolerance that classifies a circle as a latitude or a meridian,
+/// as the sphere arm's framing reads its great circles. Classification
+/// alone certifies nothing: the departure it admits is charged against
+/// [`CERTIFIED`].
 const ISO_TOL: f64 = 1e-10;
 
-/// A sample within this fraction of the radius of the polar axis is at the
-/// pole. Boundary samples are about a degree apart, so only a vertex at the
-/// pole comes this close.
+/// A meridian sample within this fraction of the radius of the polar axis is
+/// at the pole. Boundary samples are about a degree apart, so only a vertex
+/// at the pole, or a sample on it, comes this close.
 const POLE_TOL: f64 = 1e-7;
 
-/// How far, in radians, a segment of the polygon may turn from `u` or `v`
-/// and still be read as running along it.
+/// How far, in radians, a segment of the polygon may lean from `u` or `v`
+/// and still be read as running along it. What the lean moves is charged
+/// against [`CERTIFIED`].
 const RECTILINEAR_TOL: f64 = 1e-9;
 
 /// Steps in `u` within this of a half turn pass over a pole: two samples of
 /// one meridian on either side of it.
 const POLE_PASS_TOL: f64 = 1e-6;
 
-/// A circle on the sphere: its unit normal, and whether it is a great circle.
+/// The least angular extent, in radians, of any side of the polygon or any
+/// pole segment.
+const MIN_EXTENT: f64 = 1e-8;
+
+/// The least colatitude, in radians, of a latitude edge.
+const MIN_COLATITUDE: f64 = 1e-6;
+
+/// The bound, relative to the face's area, on what the circles' departures
+/// from their iso-lines and the polygon's leaning segments can move it.
+const CERTIFIED: f64 = 1e-12;
+
+/// A circle on the sphere, in units of the sphere's radius.
 struct Ring {
     normal: Vec3,
-    great: bool,
+    /// The circle's centre less the sphere's.
+    offset: Vec3,
+    radius: f64,
+    /// How far the circle lies off the sphere.
+    off_sphere: f64,
 }
 
 impl Ring {
-    /// Whether this circle is a latitude or a meridian about `axis`.
+    fn great(&self) -> bool {
+        self.offset.length() <= ISO_TOL
+    }
+
+    /// This circle's departure from the latitude about `axis` it is read as,
+    /// or `None` when it is no latitude.
+    fn latitude_departure(&self, axis: Vec3) -> Option<f64> {
+        let tilt = self.normal.cross(axis).length();
+        (tilt <= ISO_TOL).then(|| tilt + self.offset.cross(axis).length() + self.off_sphere)
+    }
+
+    /// This circle's departure from the meridian of `axis` it is read as,
+    /// or `None` when it is no meridian.
+    fn meridian_departure(&self, axis: Vec3) -> Option<f64> {
+        let lean = self.normal.dot(axis).abs();
+        (lean <= ISO_TOL && self.great())
+            .then(|| lean + self.offset.length() + (self.radius - 1.0).abs() + self.off_sphere)
+    }
+
     fn is_iso(&self, axis: Vec3) -> bool {
-        self.normal.cross(axis).length() <= ISO_TOL
-            || (self.great && self.normal.dot(axis).abs() <= ISO_TOL)
+        self.meridian_departure(axis).is_some() || self.latitude_departure(axis).is_some()
     }
 }
 
 /// `curve` as a circle lying on `sphere`, or `None` when it is no such
 /// circle.
 fn ring(curve: &EdgeCurve, sphere: &SphericalSurface) -> Option<Ring> {
+    let reach = sphere.radius();
     let (centre, normal, radius) = match curve {
         EdgeCurve::Circle(c) => (c.center(), c.normal(), c.radius()),
-        EdgeCurve::Ellipse(e)
-            if (e.semi_major() - e.semi_minor()).abs() <= sphere.radius() * ISO_TOL =>
-        {
+        EdgeCurve::Ellipse(e) => {
+            if (e.semi_major() - e.semi_minor()).abs() > reach * ISO_TOL {
+                return None;
+            }
             (e.center(), e.normal(), e.semi_major())
         }
-        _ => return None,
+        EdgeCurve::Line
+        | EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_) => return None,
     };
     let normal = normal.normalize().ok()?;
-    let offset = centre - sphere.center();
-    let reach = sphere.radius();
+    let offset = (centre - sphere.center()) * reach.recip();
+    let radius = radius / reach;
     // On the sphere: centred on the sphere's diameter along its normal, at
     // the radius that diameter's section has there.
-    let on_sphere = offset.cross(normal).length() <= ISO_TOL * reach
-        && (radius.hypot(offset.length()) - reach).abs() <= ISO_TOL * reach;
-    on_sphere.then_some(Ring {
+    let off_sphere = offset.cross(normal).length() + (radius.hypot(offset.length()) - 1.0).abs();
+    (off_sphere <= 2.0 * ISO_TOL).then_some(Ring {
         normal,
-        great: offset.length() <= ISO_TOL * reach,
+        offset,
+        radius,
+        off_sphere,
     })
 }
 
@@ -116,8 +175,8 @@ fn iso_axis(rings: &[Ring]) -> Option<Vec3> {
             return Some(r.normal);
         }
     }
-    for (i, a) in rings.iter().enumerate().filter(|(_, r)| r.great) {
-        for b in rings[i + 1..].iter().filter(|r| r.great) {
+    for (i, a) in rings.iter().enumerate().filter(|(_, r)| r.great()) {
+        for b in rings[i + 1..].iter().filter(|r| r.great()) {
             if let Ok(axis) = a.normal.cross(b.normal).normalize()
                 && fits(axis)
             {
@@ -134,25 +193,42 @@ fn wrap(x: f64) -> f64 {
 }
 
 /// Append the pole segment at `pole_v` from `last`'s `u` to the meridian at
-/// `u_next`, the face on its left (see the module notes).
-fn push_pole(out: &mut Vec<Point2>, last: Point2, pole_v: f64, u_next: f64) {
+/// `u_next`, the face on its left (see the module notes), or `None` when the
+/// segment would span less than [`MIN_EXTENT`] of either turn.
+fn push_pole(out: &mut Vec<Point2>, last: Point2, pole_v: f64, u_next: f64) -> Option<()> {
     let ahead = (u_next - last.x()).rem_euclid(TAU);
-    let step = if ahead <= RECTILINEAR_TOL || ahead >= TAU - RECTILINEAR_TOL {
-        0.0
-    } else if pole_v > 0.0 {
-        ahead - TAU
-    } else {
-        ahead
-    };
+    if !(MIN_EXTENT..=TAU - MIN_EXTENT).contains(&ahead) {
+        return None;
+    }
+    let step = if pole_v > 0.0 { ahead - TAU } else { ahead };
     out.push(Point2::new(last.x(), pole_v));
     out.push(Point2::new(last.x() + step, pole_v));
+    Some(())
+}
+
+/// A face's exact `(u, v)` polygon.
+struct ExactLoop {
+    points: Vec<Point2>,
+    /// Its area on the unit sphere.
+    area: f64,
+    /// What its segments' lean off `u` or `v` can move that area.
+    lean: f64,
 }
 
 /// The exact `(u, v)` polygon of a boundary sampled at `points` on `frame`,
-/// every edge of which is a latitude or a meridian there, or `None` when it
-/// does not close in one chart as a counter-clockwise rectilinear polygon.
-fn exact_loop(points: &[Point3], frame: &SphericalSurface) -> Option<Vec<Point2>> {
+/// every edge of which is a latitude or a meridian there (`on_meridian`
+/// marks the meridians' samples), or `None` when it does not close in one
+/// chart as a counter-clockwise rectilinear polygon whose every side spans
+/// at least [`MIN_EXTENT`].
+fn exact_loop(
+    points: &[Point3],
+    on_meridian: &[bool],
+    frame: &SphericalSurface,
+) -> Option<ExactLoop> {
     let n = points.len();
+    if on_meridian.len() != n {
+        return None;
+    }
     let reach = frame.radius();
     // `u`, `v` and the distance from the axis, read with `atan2` so the
     // latitude keeps its digits near the poles.
@@ -169,17 +245,18 @@ fn exact_loop(points: &[Point3], frame: &SphericalSurface) -> Option<Vec<Point2>
             (y.atan2(x), z.atan2(rho), rho)
         })
         .collect();
-    let at_pole = |&(_, _, rho): &(f64, f64, f64)| rho <= POLE_TOL * reach;
-    let start = chart.iter().position(|c| !at_pole(c))?;
+    let at_pole = |i: usize| on_meridian[i] && chart[i].2 <= POLE_TOL * reach;
+    let start = (0..n).find(|&i| !at_pole(i))?;
     let (u0, v0, _) = chart[start];
     let mut out = vec![Point2::new(u0, v0)];
+    let mut last_on_meridian = on_meridian[start];
     // The pole the walk is at, between a regular sample and the next.
     let mut pole: Option<f64> = None;
     for k in 1..=n {
-        let c = chart[(start + k) % n];
-        let (u, v, _) = c;
+        let i = (start + k) % n;
+        let (u, v, _) = chart[i];
         let last = *out.last()?;
-        if at_pole(&c) {
+        if at_pole(i) {
             let here = FRAC_PI_2.copysign(v);
             if pole.is_some_and(|p| p.is_sign_positive() != here.is_sign_positive()) {
                 return None;
@@ -189,18 +266,22 @@ fn exact_loop(points: &[Point3], frame: &SphericalSurface) -> Option<Vec<Point2>
         }
         let step = wrap(u - last.x());
         if let Some(pole_v) = pole.take() {
-            push_pole(&mut out, last, pole_v, u);
+            push_pole(&mut out, last, pole_v, u)?;
         } else if step.abs() >= PI - POLE_PASS_TOL {
             // One meridian passing over a pole between two samples.
-            if last.y().signum() != v.signum() || v.abs() < FRAC_PI_2 / 2.0 {
+            if !(last_on_meridian && on_meridian[i])
+                || last.y().signum() != v.signum()
+                || v.abs() < FRAC_PI_2 / 2.0
+            {
                 return None;
             }
-            push_pole(&mut out, last, FRAC_PI_2.copysign(v), u);
+            push_pole(&mut out, last, FRAC_PI_2.copysign(v), u)?;
         } else if step.abs() > FRAC_PI_2 {
             return None;
         }
         let last = *out.last()?;
         out.push(Point2::new(last.x() + wrap(u - last.x()), v));
+        last_on_meridian = on_meridian[i];
     }
     // The walk ends on its first sample again: a loop that winds about the
     // axis ends a whole turn away.
@@ -209,15 +290,45 @@ fn exact_loop(points: &[Point3], frame: &SphericalSurface) -> Option<Vec<Point2>
         return None;
     }
     let m = out.len();
-    let mut twice_area = 0.0;
+    let (mut area, mut lean) = (0.0, 0.0);
+    // Maximal runs along one axis in one direction: (along `u`, length).
+    let mut sides: Vec<(bool, f64)> = Vec::new();
     for i in 0..m {
         let (p, q) = (out[i], out[(i + 1) % m]);
-        if (q.x() - p.x()).abs() > RECTILINEAR_TOL && (q.y() - p.y()).abs() > RECTILINEAR_TOL {
+        let (du, dv) = (q.x() - p.x(), q.y() - p.y());
+        // Green's theorem on the unit sphere: ∮ −sin v du.
+        area -= du * f64::midpoint(p.y(), q.y()).sin();
+        lean += (du * dv).abs();
+        let (along_u, along_v) = (dv.abs() <= RECTILINEAR_TOL, du.abs() <= RECTILINEAR_TOL);
+        if along_u && along_v {
+            continue;
+        }
+        if !(along_u || along_v) {
             return None;
         }
-        twice_area += p.x() * q.y() - q.x() * p.y();
+        let length = if along_u { du } else { dv };
+        match sides.last_mut() {
+            Some((axis, run)) if *axis == along_u && run.signum() == length.signum() => {
+                *run += length;
+            }
+            _ => sides.push((along_u, length)),
+        }
     }
-    (m >= 4 && twice_area > 0.0).then_some(out)
+    // The walk may start inside a side: join its two ends.
+    if let (Some(&first), Some(&last)) = (sides.first(), sides.last())
+        && sides.len() > 1
+        && first.0 == last.0
+        && first.1.signum() == last.1.signum()
+    {
+        sides[0].1 += last.1;
+        sides.pop();
+    }
+    let wide = sides.len() >= 4 && sides.iter().all(|s| s.1.abs() >= MIN_EXTENT);
+    (wide && area > 0.0).then_some(ExactLoop {
+        points: out,
+        area,
+        lean,
+    })
 }
 
 /// The moments of a sphere face read on its exact `(u, v)` polygon, or
@@ -242,29 +353,59 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
     let Some(axis) = iso_axis(&rings) else {
         return Ok(None);
     };
+    // Each edge's departure from its iso-line, times that line's angular
+    // length, bounds what reading it as the line moves the area.
+    let mut departure = 0.0;
+    let mut meridians = Vec::with_capacity(rings.len());
+    for r in &rings {
+        if let Some(d) = r.meridian_departure(axis) {
+            departure += PI * d;
+            meridians.push(true);
+        } else if let Some(d) = r.latitude_departure(axis)
+            && r.radius >= MIN_COLATITUDE.sin()
+        {
+            departure += TAU * d;
+            meridians.push(false);
+        } else {
+            return Ok(None);
+        }
+    }
     // Latitudes alone bound a cap or a band, whose loop winds about the axis.
-    if rings
-        .iter()
-        .all(|r| r.normal.cross(axis).length() <= ISO_TOL)
-    {
+    if !meridians.contains(&true) {
         return Ok(None);
     }
     let frame = SphericalSurface::with_axis(sphere.center(), sphere.radius(), axis)?;
-    let points = crate::util::wire_polygon_curve_sampled_except(
+    let (points, junctions) = crate::util::wire_polygon_curve_sampled_with_junctions(
         topo,
         face.outer_wire(),
         TRIM_SAMPLES,
         TRIM_SAMPLES,
         &[],
     )?;
-    let Some(points) = exact_loop(&points, &frame) else {
+    if junctions.len() != meridians.len() || junctions.first() != Some(&0) {
+        return Ok(None);
+    }
+    let mut on_meridian = vec![false; points.len()];
+    for (e, &from) in junctions.iter().enumerate() {
+        let to = junctions.get(e + 1).copied().unwrap_or(points.len());
+        let Some(samples) = on_meridian.get_mut(from..to) else {
+            return Ok(None);
+        };
+        samples.fill(meridians[e]);
+    }
+    let Some(exact) = exact_loop(&points, &on_meridian, &frame) else {
         return Ok(None);
     };
+    // A bound that is not a number certifies nothing.
+    let certified = departure + exact.lean <= CERTIFIED * exact.area;
+    if !certified {
+        return Ok(None);
+    }
     let (mut u_range, mut v_range) = (
         (f64::INFINITY, f64::NEG_INFINITY),
         (f64::INFINITY, f64::NEG_INFINITY),
     );
-    for p in &points {
+    for p in &exact.points {
         u_range = (u_range.0.min(p.x()), u_range.1.max(p.x()));
         v_range = (v_range.0.min(p.y()), v_range.1.max(p.y()));
     }
@@ -274,7 +415,7 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
     // No sampler provenance: every vertex is a corner, read on its chords,
     // which are the boundary itself.
     let uv = FaceUv {
-        boundary: UvLoop::new(points, false, false),
+        boundary: UvLoop::new(exact.points, false, false),
         u_periodic: false,
         seamless_outer: true,
         ..FaceUv::default()
@@ -289,119 +430,4 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
         PatchScale::ANGULAR,
     )
     .map(Some)
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    fn frame() -> SphericalSurface {
-        SphericalSurface::new(Point3::new(0.0, 0.0, 0.0), 1.0).unwrap()
-    }
-
-    /// Samples of the great circle in the plane through the axis at `u`,
-    /// from latitude `from` to `to`, over the pole when the walk passes it.
-    fn meridian(u: f64, from: f64, to: f64, n: usize) -> Vec<Point3> {
-        (0..n)
-            .map(|i| {
-                #[allow(clippy::cast_precision_loss)]
-                let t = from + (to - from) * i as f64 / n as f64;
-                // Past the pole the great circle runs down the far meridian.
-                let (s, c) = t.sin_cos();
-                Point3::new(c * u.cos(), c * u.sin(), s)
-            })
-            .collect()
-    }
-
-    fn latitude(v: f64, from: f64, to: f64, n: usize) -> Vec<Point3> {
-        (0..n)
-            .map(|i| {
-                #[allow(clippy::cast_precision_loss)]
-                let u = from + (to - from) * i as f64 / n as f64;
-                Point3::new(v.cos() * u.cos(), v.cos() * u.sin(), v.sin())
-            })
-            .collect()
-    }
-
-    fn twice_area(points: &[Point2]) -> f64 {
-        let m = points.len();
-        (0..m)
-            .map(|i| {
-                let (p, q) = (points[i], points[(i + 1) % m]);
-                p.x() * q.y() - q.x() * p.y()
-            })
-            .sum()
-    }
-
-    /// A quarter of the northern hemisphere: the equator from `u = 0` to
-    /// `π/2`, up the meridian at `π/2` to the pole sample, down the one at
-    /// `0`. The pole becomes the segment from `π/2` back to `0`.
-    #[test]
-    fn a_pole_vertex_becomes_the_segment_the_face_keeps() {
-        let mut points = latitude(0.0, 0.0, FRAC_PI_2, 16);
-        points.extend(meridian(FRAC_PI_2, 0.0, FRAC_PI_2, 16));
-        points.extend(meridian(0.0, FRAC_PI_2, 0.0, 16));
-        let poly = exact_loop(&points, &frame()).unwrap();
-        // The rectangle [0, π/2] × [0, π/2] exactly.
-        assert!((twice_area(&poly) - 2.0 * FRAC_PI_2 * FRAC_PI_2).abs() < 1e-12);
-        let top: Vec<_> = poly
-            .iter()
-            .filter(|p| (p.y() - FRAC_PI_2).abs() < 1e-12)
-            .collect();
-        assert_eq!(top.len(), 2);
-        assert!((top[0].x() - FRAC_PI_2).abs() < 1e-12 && top[1].x().abs() < 1e-12);
-    }
-
-    /// The same quarter of the southern hemisphere, wound the other way
-    /// about the axis: the pole segment runs toward increasing `u`.
-    #[test]
-    fn a_south_pole_segment_runs_toward_increasing_u() {
-        let mut points = latitude(0.0, FRAC_PI_2, 0.0, 16);
-        points.extend(meridian(0.0, 0.0, -FRAC_PI_2, 16));
-        points.extend(meridian(FRAC_PI_2, -FRAC_PI_2, 0.0, 16));
-        let poly = exact_loop(&points, &frame()).unwrap();
-        assert!((twice_area(&poly) - 2.0 * FRAC_PI_2 * FRAC_PI_2).abs() < 1e-12);
-    }
-
-    /// One great circle through the poles, sampled off them: the walk
-    /// passes each pole between two samples. Up the meridian at `a`, the face
-    /// lies toward decreasing `u`, so it is the hemisphere `[a − π, a]`.
-    #[test]
-    fn a_meridian_passing_over_a_pole_between_samples_gets_its_segment() {
-        let a = 0.3;
-        let from = -FRAC_PI_2 + 0.01;
-        let points = meridian(a, from, from + TAU, 64);
-        let poly = exact_loop(&points, &frame()).unwrap();
-        let (lo, hi) = poly
-            .iter()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
-                (lo.min(p.x()), hi.max(p.x()))
-            });
-        assert!(
-            (lo - (a - PI)).abs() < 1e-12 && (hi - a).abs() < 1e-12,
-            "spans {lo}..{hi}"
-        );
-        assert!((twice_area(&poly) - 2.0 * PI * PI).abs() < 1e-12);
-        assert_eq!(
-            poly.iter()
-                .filter(|p| (p.y().abs() - FRAC_PI_2).abs() < 1e-12)
-                .count(),
-            4
-        );
-    }
-
-    /// A boundary that winds about the axis (a polar cap's rim) or runs
-    /// clockwise is left to the general path.
-    #[test]
-    fn winding_and_clockwise_loops_are_declined() {
-        assert!(exact_loop(&latitude(0.5, 0.0, TAU, 64), &frame()).is_none());
-        let mut points = latitude(0.0, 0.0, FRAC_PI_2, 16);
-        points.extend(meridian(FRAC_PI_2, 0.0, 1.0, 16));
-        points.extend(latitude(1.0, FRAC_PI_2, 0.0, 16));
-        points.extend(meridian(0.0, 1.0, 0.0, 16));
-        assert!(exact_loop(&points, &frame()).is_some());
-        points.reverse();
-        assert!(exact_loop(&points, &frame()).is_none());
-    }
 }

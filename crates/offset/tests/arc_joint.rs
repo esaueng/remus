@@ -262,12 +262,16 @@ fn every_joint_patch_carries_the_offset_radius_and_holds_its_own_corners() {
 
 /// The public measurement API has to reach the same answer.
 ///
-/// `remus-offset` measures through `remus-check`'s per-face quadrature,
-/// but callers reach a rounded body through `remus-operations`, which routes
-/// a solid with no bored quadric to a tessellated boundary integral. An
-/// inscribed mesh under-counts a convex patch, so that route is held to a
-/// looser figure than the quadrature — but to the same closed form, and from
-/// below.
+/// `remus-offset` measures through `remus-check`'s per-face quadrature, and
+/// callers reach a rounded body through `remus-operations`. Both read every
+/// face of this body exactly: the planes and the quarter-cylinder walls on
+/// their own boundaries, and the eight corner octants, each three quarter
+/// great circles meeting at the corner's pole, on their exact `(u, v)`
+/// polygon (#2303). Before that, `solid_volume` read the octants on a sampled
+/// trim that cut each one's pole corner off, so it was held to 1e-3 and to
+/// reading below the closed form. It now meets the closed form to the Gauss
+/// rule's error on a smooth integrand (measured +3.4e-13), and
+/// `mass_properties` to rounding (+1.2e-16).
 #[test]
 fn the_operations_measure_api_reaches_the_same_closed_form() {
     let (a, b, c, d) = (3.0, 5.0, 7.0, 0.75);
@@ -276,24 +280,18 @@ fn the_operations_measure_api_reaches_the_same_closed_form() {
     let result = offset_solid(&mut topo, solid, d, arc_opts()).unwrap();
 
     let expected = minkowski_box_volume(a, b, c, d);
-    let tessellated = remus_operations::measure::solid_volume(&topo, result, 0.01).unwrap();
+    let volume = remus_operations::measure::solid_volume(&topo, result, 0.01).unwrap();
     let mass = remus_operations::measure::mass_properties(&topo, result)
         .unwrap()
         .mass;
 
-    assert!(
-        ((tessellated - expected) / expected).abs() < 1e-3,
-        "tessellated volume {tessellated:.9} should be {expected:.9}"
-    );
-    assert!(
-        tessellated <= expected,
-        "an inscribed mesh cannot exceed the convex body it approximates: \
-         {tessellated:.9} vs {expected:.9}"
-    );
-    assert!(
-        ((mass - expected) / expected).abs() < CLOSED_FORM_TOLERANCE,
-        "mass_properties {mass:.9} should be {expected:.9}"
-    );
+    for (route, value) in [("solid_volume", volume), ("mass_properties", mass)] {
+        let relative = (value - expected) / expected;
+        assert!(
+            relative.abs() < 1e-12,
+            "{route} {value:.15} should be {expected:.15} (relative {relative:+.2e})"
+        );
+    }
 }
 
 #[test]
