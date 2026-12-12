@@ -6,6 +6,12 @@ historical predecessor-line records, retained for provenance. The
 
 ## Unreleased
 
+* **operations:** Moving a block face or resizing its corner boss can now
+  rebuild two chains of small fillets wrapping opposite ends of a larger
+  round. If the combined stage fails at a two-stripe corner, the kernel
+  tries the chain connected to the seam first, followed by the other
+  edges, preserving each radius and the usual solid and mesh checks.
+
 ### Blend removal: bands ending on a NURBS face
 * **operations:** `resize_blend` (and the band removals of the blend-aware
   face move and of face deletion) removes a plane-to-plane cylindrical band

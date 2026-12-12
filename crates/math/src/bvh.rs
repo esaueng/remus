@@ -11,12 +11,20 @@ use crate::vec::Point3;
 struct BvhNode {
     /// Bounding box of this node.
     aabb: Aabb3,
-    /// For leaf nodes: the index of the primitive. For internal nodes: `usize::MAX`.
+    /// Caller-supplied primitive ID for leaves. Ignored for internal nodes.
     primitive: usize,
     /// Index of the left child. `usize::MAX` for leaf nodes.
     left: usize,
-    /// Index of the right child. `usize::MAX` for leaf nodes.
-    right: usize,
+    /// First index past this subtree. Internal nodes are immediately
+    /// followed by their right child, then the left subtree. This keeps
+    /// right-first traversal in array order without a per-query stack.
+    end: usize,
+}
+
+impl BvhNode {
+    const fn is_leaf(&self) -> bool {
+        self.left == usize::MAX
+    }
 }
 
 /// A flat-array AABB tree for spatial queries.
@@ -56,21 +64,21 @@ impl Bvh {
     /// called in a tight loop (e.g. compound boolean inner loops).
     pub fn query_overlap_into(&self, test: &Aabb3, results: &mut Vec<usize>) {
         results.clear();
-        if self.nodes.is_empty() {
-            return;
-        }
-        let mut stack = vec![0usize];
-        while let Some(idx) = stack.pop() {
-            let node = &self.nodes[idx];
-            if !node.aabb.intersects(*test) {
+        self.collect_into(results, |aabb| aabb.intersects(*test));
+    }
+
+    /// Walk the same right-first order as pushing left then right on a stack.
+    fn collect_into(&self, results: &mut Vec<usize>, intersects: impl Fn(Aabb3) -> bool) {
+        let mut idx = 0;
+        while let Some(node) = self.nodes.get(idx) {
+            if !intersects(node.aabb) {
+                idx = node.end;
                 continue;
             }
-            if node.primitive == usize::MAX {
-                stack.push(node.left);
-                stack.push(node.right);
-            } else {
+            if node.is_leaf() {
                 results.push(node.primitive);
             }
+            idx += 1;
         }
     }
 
@@ -101,23 +109,10 @@ impl Bvh {
         // original components when zero and reciprocal overflow differ.
         let reciprocal_overflow =
             (0..3).any(|axis| dir.0[axis].abs() > 0.0 && inv_dir.0[axis].is_infinite());
-        let mut stack = vec![0usize];
-        while let Some(idx) = stack.pop() {
-            let node = &self.nodes[idx];
-            let intersects = if reciprocal_overflow {
-                node.aabb.ray_intersects_direction(origin, dir)
-            } else {
-                node.aabb.ray_intersects(origin, inv_dir)
-            };
-            if !intersects {
-                continue;
-            }
-            if node.primitive == usize::MAX {
-                stack.push(node.left);
-                stack.push(node.right);
-            } else {
-                results.push(node.primitive);
-            }
+        if reciprocal_overflow {
+            self.collect_into(results, |aabb| aabb.ray_intersects_direction(origin, dir));
+        } else {
+            self.collect_into(results, |aabb| aabb.ray_intersects(origin, inv_dir));
         }
     }
 
@@ -145,20 +140,20 @@ impl Bvh {
             if node_dist >= best_dist {
                 continue;
             }
-            if node.primitive == usize::MAX {
+            if node.is_leaf() {
+                best_id = Some(node.primitive);
+                best_dist = node_dist;
+            } else {
                 // Visit closer child first for better pruning.
                 let dl = self.nodes[node.left].aabb.distance_squared_to_point(point);
-                let dr = self.nodes[node.right].aabb.distance_squared_to_point(point);
+                let dr = self.nodes[idx + 1].aabb.distance_squared_to_point(point);
                 if dl < dr {
-                    stack.push(node.right);
+                    stack.push(idx + 1);
                     stack.push(node.left);
                 } else {
                     stack.push(node.left);
-                    stack.push(node.right);
+                    stack.push(idx + 1);
                 }
-            } else {
-                best_id = Some(node.primitive);
-                best_dist = node_dist;
             }
         }
 
@@ -194,21 +189,21 @@ impl Bvh {
             if node_dist >= best_dist {
                 continue;
             }
-            if node.primitive == usize::MAX {
-                let dl = self.nodes[node.left].aabb.distance_squared_to_point(point);
-                let dr = self.nodes[node.right].aabb.distance_squared_to_point(point);
-                if dl < dr {
-                    stack.push(node.right);
-                    stack.push(node.left);
-                } else {
-                    stack.push(node.left);
-                    stack.push(node.right);
-                }
-            } else {
+            if node.is_leaf() {
                 let actual_dist = distance_sq(node.primitive);
                 if actual_dist < best_dist {
                     best_dist = actual_dist;
                     best_id = Some(node.primitive);
+                }
+            } else {
+                let dl = self.nodes[node.left].aabb.distance_squared_to_point(point);
+                let dr = self.nodes[idx + 1].aabb.distance_squared_to_point(point);
+                if dl < dr {
+                    stack.push(idx + 1);
+                    stack.push(node.left);
+                } else {
+                    stack.push(node.left);
+                    stack.push(idx + 1);
                 }
             }
         }
@@ -232,7 +227,7 @@ fn build_recursive(
             aabb: aabbs[i].1,
             primitive: aabbs[i].0,
             left: usize::MAX,
-            right: usize::MAX,
+            end: node_idx + 1,
         });
         return node_idx;
     }
@@ -250,12 +245,11 @@ fn build_recursive(
             aabb: combined,
             primitive: usize::MAX,
             left: 0,
-            right: 0,
+            end: 0,
         });
-        let left = build_recursive(aabbs, &mut indices[..1], nodes);
-        let right = build_recursive(aabbs, &mut indices[1..], nodes);
-        nodes[node_idx].left = left;
-        nodes[node_idx].right = right;
+        build_recursive(aabbs, &mut indices[1..], nodes);
+        nodes[node_idx].left = build_recursive(aabbs, &mut indices[..1], nodes);
+        nodes[node_idx].end = nodes.len();
         return node_idx;
     }
 
@@ -314,14 +308,13 @@ fn build_recursive(
         aabb: combined,
         primitive: usize::MAX,
         left: 0,
-        right: 0,
+        end: 0,
     });
 
     let (left_indices, right_indices) = indices.split_at_mut(best_split);
-    let left = build_recursive(aabbs, left_indices, nodes);
-    let right = build_recursive(aabbs, right_indices, nodes);
-    nodes[node_idx].left = left;
-    nodes[node_idx].right = right;
+    build_recursive(aabbs, right_indices, nodes);
+    nodes[node_idx].left = build_recursive(aabbs, left_indices, nodes);
+    nodes[node_idx].end = nodes.len();
 
     node_idx
 }
@@ -347,6 +340,53 @@ mod tests {
                 Point3::new(x + size, y + size, z + size),
             ]),
         )
+    }
+
+    #[test]
+    fn stackless_queries_preserve_order_and_skip_whole_subtrees() {
+        use crate::vec::Vec3;
+
+        let boxes: Vec<_> = (0..33_u32)
+            .map(|i| make_box(i as usize, 2.0 * f64::from(i), 0.0, 0.0, 1.0))
+            .collect();
+        let bvh = Bvh::build(&boxes);
+        let mut hits = vec![99];
+        for i in 0..=33_u32 {
+            let start = Point3::new(2.0 * f64::from(i), 0.0, 1.0);
+            // The old LIFO walk visits the rightmost leaf first, including
+            // a ray exactly on the slab and an overflowing reciprocal.
+            let expected: Vec<_> = (i as usize..33).rev().collect();
+            for y in [0.0, -0.0, f64::from_bits(1)] {
+                bvh.query_ray_into(start, Vec3::new(1.0, y, 0.0), &mut hits);
+                assert_eq!(hits, expected);
+            }
+            let window = Aabb3::from_points([start, Point3::new(70.0, 1.0, 2.0)]);
+            bvh.query_overlap_into(&window, &mut hits);
+            assert_eq!(hits, expected);
+        }
+        let tie = Point3::new(1.5, 0.0, 0.0);
+        assert_eq!(bvh.query_closest(tie), Some(1));
+        assert_eq!(
+            bvh.query_closest_with_distance(tie, &|i| boxes[i].1.distance_squared_to_point(tie)),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn primitive_ids_use_the_full_usize_range() {
+        let entry = make_box(usize::MAX, 0.0, 0.0, 0.0, 1.0);
+        let bvh = Bvh::build(&[entry, make_box(0, 3.0, 3.0, 3.0, 1.0)]);
+        let origin = entry.1.center();
+        assert_eq!(bvh.query_overlap(&entry.1), [usize::MAX]);
+        assert_eq!(
+            bvh.query_ray(origin, crate::vec::Vec3::new(1.0, 0.0, 0.0)),
+            [usize::MAX]
+        );
+        assert_eq!(bvh.query_closest(origin), Some(usize::MAX));
+        assert_eq!(
+            bvh.query_closest_with_distance(origin, &|_| 0.0),
+            Some(usize::MAX)
+        );
     }
 
     #[test]

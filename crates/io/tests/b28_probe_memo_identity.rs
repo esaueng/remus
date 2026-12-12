@@ -37,8 +37,15 @@
 //! its spans on smooth limits through the samples rather than their chords
 //! (RFC 0011 stage 2). Read at 256 to 2048 trim samples, both the chord and
 //! the limit readings converge to 50 245.236 12; at the 128 samples the
-//! probe reads, the chords sat 3.7e-7 below it and the limits sit 2.2e-7
-//! below.
+//! probe reads, the chords sat 3.7e-7 below it and the limits sat 2.2e-7
+//! below. It was re-recorded again (50 245.225 159 181 03 before, 2.2e-3
+//! higher) when sphere faces bounded by latitudes and meridians of one frame
+//! began reading their exact `(u, v)` polygon, poles included (#2303): the
+//! holder's four octant faces, three quarter great circles meeting at right
+//! angles, had read the corner at their pole cut off, 2.5e-5 short of their
+//! closed form πr²/2 = 14.137 166 941 154 07 (r = 3), which they now meet to
+//! 2e-14. Every other face's term is unchanged, and the probe now sits
+//! 1.7e-7 below the converged 50 245.236 12.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -62,7 +69,7 @@ const FIXTURES: [(&str, &str, usize, f64); 4] = [
         "hammer holder",
         include_str!("data/shapr3d_hammer_holder.step"),
         160,
-        50_245.225_159_181_03,
+        50_245.227_377_378_08,
     ),
     (
         "bored plate",
