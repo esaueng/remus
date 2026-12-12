@@ -4433,3 +4433,69 @@ outside it, the four round fills) to `1e-9`.
   radius) is not yet traced.
 - **Strips on tori and spheres.** Only an exact cylinder strip between
   supports along its axis is tested.
+
+## A boss's foot torus beside a band refit as NURBS (#2298, ask 2)
+
+Tier: core: the reading is the blend-cluster recognizer's
+(`blend_cluster::recognize_blend_cluster`), so every route through a blend
+group takes it (band radius, wall diameter, face move).
+
+A block with a corner boss is rounded R2 at the junction (both seams, the
+arc on the block top, the two block-top edges running into the boss), then
+R4 on a block-top edge that ends against the R2 band along the front top
+edge. The fillet engine refits that whole R2 band, together with the corner
+patch at the boss and the corner it makes with the R4 band, as one NURBS
+face. Resizing the boss then refused with the plain partial wall's
+`move-face does not support face … (torus): face is adjacent to selected
+move boundary edge …`: the torus is the R2 round at the boss's foot, which
+only the blend-group route rebuilds, and that route declined.
+
+Recognition already read the NURBS face as a member: a sampled convex R2
+band between the front and top faces, continuing the vertical round at the
+far corner. Assembly then refused the foot torus: `the meeting of the sharp
+edge with a plane has no line or circle form to rounding here`. A band's
+sharp edge ends where it meets each neighbouring member, on that member's
+roots widened by the roots of every member it rolls on or continues into.
+For a corner patch those are the bands at one corner. The refit face spans
+two corners, so the widened set also held the block's far side (`x = 60`,
+from the R4 band and the vertical round), which the torus's sharp circle
+never reaches.
+
+When that reading refuses, it is read again without the third faces the
+sharp edge certainly misses (`sharp::misses`): a closed-form gap between
+the edge and the face's carrier (a line or circle against a plane or
+sphere, a line against a cylinder) larger than the linear tolerance plus
+the rounding of the numbers it is computed from. For the torus that drops
+the far side (37.5 clear) and keeps the front side, and its sharp arc ends
+at `(22.5, 0, 15)` as it does without the R4 fillet. A face the edge
+meets, touches or comes near is never dropped, so the face it really ends
+on is always kept; a kept face it meets elsewhere predicts another end,
+which the count of ends refuses. The retry is taken only when the full
+reading refuses, so every group recognized before reads as before; when
+the retry refuses too, the full reading's refusal stands.
+
+The first version of this change narrowed to the members sharing a vertex
+with the band. Review (gpt-6.2-sol) pointed out that it could drop a face
+the edge does end on, when the member setting the end is separated from
+the band by a short transition, and report the wrong end. The certain-miss
+rule cannot drop such a face.
+
+### Results
+
+`tests/regress_resize_wall_torus_beside_nurbs_band.rs`: the group is
+recognized with the NURBS face as a member and the torus's sharp arc ending
+on the block's front and left sides; the wall grown Ø45 → Ø46 and shrunk to
+Ø44 (plain and journaled) builds through the group route and matches the
+part built from scratch at the new radius (strict validation, closed
+manifold mesh, face census, volume to `1e-9`, and in world space every
+vertex, the foot torus's trim and its restored sharp arc's ends to `1e-6`,
+the R4 band on the far side `x = 60`); the issue's controls (a later
+R2 fillet, and none) still build. The three new route tests fail on main
+with the issue's refusal.
+
+### Follow-ups
+
+- The face move on the side under the R4 band (ask 1, a curved-carrier
+  termination) and the whole-band refit itself (ask 3) are separate.
+- A group route that declines still leaves the caller's own refusal (the
+  plain partial wall's adjacency message), not the group's reason.
