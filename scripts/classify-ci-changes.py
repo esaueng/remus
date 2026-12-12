@@ -61,6 +61,12 @@ PACKAGE_DIRECTORIES = ("crates/wasm/pkg/", "crates/wasm-io/pkg/")
 # it on main).
 # `.cargo/` defines the `cargo xtask` alias the package build runs; Cargo reads
 # `config` as well as `config.toml` there.
+# Cargo integration test sources in these crates are separate native targets.
+# Keep fixtures, bindings and unknown crates conservative.
+NATIVE_TEST_CRATES = {
+    "algo", "blend", "check", "geometry", "heal", "io", "math", "offset",
+    "operations", "render", "sketch", "topology",
+}
 WASM_DIRECTORIES = ("crates/", "xtask/", "tools/vs-bench/", ".cargo/")
 WASM_FILENAMES = {
     "Cargo.lock", "Cargo.toml", "rust-toolchain.toml",
@@ -107,7 +113,12 @@ def is_committed_package(path: str) -> bool:
 
 def affects_wasm(path: str) -> bool:
     normalized = PurePosixPath(path).as_posix()
-    name = PurePosixPath(normalized).name
+    parsed = PurePosixPath(normalized)
+    if (len(parsed.parts) == 4 and parsed.parts[0] == "crates"
+            and parsed.parts[1] in NATIVE_TEST_CRATES and parsed.parts[2] == "tests"
+            and parsed.suffix == ".rs"):
+        return False
+    name = parsed.name
     return (
         normalized.startswith(WASM_DIRECTORIES)
         or normalized in WASM_FILENAMES

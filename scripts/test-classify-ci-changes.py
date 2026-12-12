@@ -112,6 +112,17 @@ class ClassifyCiChangesTests(unittest.TestCase):
                 self.assertTrue(result["wasm"])
         self.assertTrue(self.classify(PR_618_PATHS)["wasm"])
 
+    def test_native_integration_tests_keep_native_checks_without_packaging(self):
+        test = "crates/operations/tests/regress_cut.rs"
+        for event, mode in (("pull_request", "pr"), ("push", "main")):
+            self.assertSelection(self.classify([test, "README.md"], event), mode,
+                                 heavy=True, docs=True)
+            for other in ("crates/operations/src/lib.rs", "crates/io/tests/data/a.step",
+                          "crates/wasm/tests/api.rs", "crates/new/tests/test.rs",
+                          "crates/math/tests/data/helper.rs", "Cargo.lock"):
+                self.assertTrue(self.classify([test, other], event)["wasm"], other)
+        self.assertTrue(self.classify([test], force_full=True)["wasm"])
+
     def test_wasm_affecting_paths_select_the_package_build(self) -> None:
         for path in ("xtask/src/wasm.rs", "tools/vs-bench/workflows/w9-preflight.mjs",
                      "scripts/test-wasm-smoke.mjs", "scripts/test-w9-preflight.sh", "Cargo.lock",

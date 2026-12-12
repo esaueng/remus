@@ -11,7 +11,10 @@ on:
       - scripts/perf/recognition-graph/summarize_wasm_profile.py
       - scripts/perf/filleted-face-edit/wasm_edit_bench.cjs
       - .github/workflows/kernel-performance-contracts.yml
-  merge_group:
+
+concurrency:
+  group: kernel-performance-contracts-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
