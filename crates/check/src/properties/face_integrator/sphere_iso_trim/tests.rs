@@ -4,7 +4,7 @@
 
 use super::super::MomentRequest;
 use super::*;
-use remus_math::curves::Circle3D;
+use remus_math::curves::{Circle3D, Ellipse3D};
 use remus_topology::edge::Edge;
 use remus_topology::face::FaceSurface;
 use remus_topology::vertex::Vertex;
@@ -323,4 +323,65 @@ fn a_wedge_narrower_than_the_least_extent_falls_back() {
 fn a_wedge_reads_its_closed_form() {
     let reading = read(&wedge(0.3)).unwrap();
     assert_exact(&reading, 0.3 * R * R, "wedge");
+}
+
+/// Re-check finding 1: a wedge `2e-7` wide, above every width gate. Its
+/// chart longitudes round by a few ulps of the angles, which is 1.6e-9 of
+/// its width; uncharged, it read that far low. The rounding is now part of
+/// the certificate, and the wedge falls back.
+#[test]
+fn a_wedge_whose_rounding_is_past_the_certificate_falls_back() {
+    assert!(read(&wedge(2e-7)).is_none());
+}
+
+/// Re-check finding 2: the latitude at `v = π/4` as an ellipse whose
+/// semiaxes `R √0.5` and `R (√0.5 − defect)` agree to the old tolerance. No
+/// departure measured its eccentricity; only exact circles take the exact
+/// reading now, and the sector falls back. The review's `9e-11` defect also
+/// leans past the certificate (7.8e-13 against 4.6e-13); a tenth of it leans
+/// a tenth as much and passes, while its rim still sits about 1e-11 off the
+/// latitude, so only the circle gate holds it.
+#[test]
+fn an_ellipse_read_as_a_latitude_falls_back() {
+    for defect in [9e-11, 9e-12] {
+        assert!(ellipse_sector(defect).is_none(), "defect {defect:e}");
+    }
+}
+
+/// The sector from the latitude ellipse at `v = π/4` (semiaxes `R √0.5` and
+/// `R (√0.5 − defect)`) up to the north pole between the meridians at 0 and
+/// `π/2`, read through `integrate`.
+fn ellipse_sector(defect: f64) -> Option<FaceContribution> {
+    let v = FRAC_PI_2 / 2.0;
+    let half = 0.5f64.sqrt();
+    let rim = Ellipse3D::new(
+        Point3::new(0.0, 0.0, R * half),
+        Vec3::new(0.0, 0.0, 1.0),
+        R * half,
+        R * (half - defect),
+    )
+    .unwrap();
+    let corners = [at(0.0, v), at(FRAC_PI_2, v), Point3::new(0.0, 0.0, R)];
+    let mut topo = Topology::new();
+    let vertices: Vec<_> = corners
+        .iter()
+        .map(|&p| topo.add_vertex(Vertex::new(p, 1e-9)))
+        .collect();
+    let t0 = rim.project(corners[0]);
+    let t1 = t0 + (rim.project(corners[1]) - t0).rem_euclid(TAU);
+    let mut first = Edge::new(vertices[0], vertices[1], EdgeCurve::Ellipse(rim));
+    first.set_trim(Some((t0, t1)));
+    let mut edges = vec![OrientedEdge::new(topo.add_edge(first), true)];
+    for (i, circle) in [(1, mer(FRAC_PI_2, true)), (2, mer(0.0, false))] {
+        let j = (i + 1) % 3;
+        let t0 = circle.project(corners[i]);
+        let t1 = t0 + (circle.project(corners[j]) - t0).rem_euclid(TAU);
+        let mut edge = Edge::new(vertices[i], vertices[j], EdgeCurve::Circle(circle));
+        edge.set_trim(Some((t0, t1)));
+        edges.push(OrientedEdge::new(topo.add_edge(edge), true));
+    }
+    let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+    let id = topo.add_face(Face::new(wire, vec![], FaceSurface::Sphere(sphere())));
+    let face = topo.face(id).unwrap().clone();
+    integrate::<false>(&topo, &face, &sphere(), rule(), 1.0).unwrap()
 }

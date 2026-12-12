@@ -27,13 +27,17 @@
 //! The reading is taken only where it is certified; every other face keeps
 //! the general path unchanged:
 //!
-//! - Each edge is a latitude or a meridian of the frame, measured on its
-//!   stored circle. A circle's departure from the iso-line it is read as
+//! - Each edge is an exact circle (an ellipse, however round, has an
+//!   eccentricity nothing here measures), a latitude or a meridian of the
+//!   frame, measured on its stored circle. A circle's departure from the iso-line it is read as
 //!   (its normal's tilt, its centre's offset, its radius off the sphere)
 //!   moves the face's area by at most that departure times the line's
 //!   angular length, to first order; the polygon's segments that are not
 //!   exactly axis-parallel (sampling rounding) move it by at most
-//!   `|Δu| |Δv|` each. Their sum must stay within [`CERTIFIED`] of the area.
+//!   `|Δu| |Δv|` each, and the rounding of each chart coordinate moves it by
+//!   that rounding times the area's first-order sensitivity to it (#2308
+//!   re-check: a wedge `2e-7` wide read 1.6e-9 low on its longitudes'
+//!   rounding alone). Their sum must stay within [`CERTIFIED`] of the area.
 //! - Only a sample of a certified meridian can be a pole: a meridian runs
 //!   through both poles by construction, a latitude never comes within
 //!   [`MIN_COLATITUDE`] of one (#2308 review: a latitude `8e-8` from the
@@ -134,13 +138,10 @@ fn ring(curve: &EdgeCurve, sphere: &SphericalSurface) -> Option<Ring> {
     let reach = sphere.radius();
     let (centre, normal, radius) = match curve {
         EdgeCurve::Circle(c) => (c.center(), c.normal(), c.radius()),
-        EdgeCurve::Ellipse(e) => {
-            if (e.semi_major() - e.semi_minor()).abs() > reach * ISO_TOL {
-                return None;
-            }
-            (e.center(), e.normal(), e.semi_major())
-        }
-        EdgeCurve::Line
+        // An ellipse, even one whose semiaxes agree to the tolerance, has
+        // an eccentricity no departure here measures (#2308 re-check).
+        EdgeCurve::Ellipse(_)
+        | EdgeCurve::Line
         | EdgeCurve::NurbsCurve(_)
         | EdgeCurve::Hyperbola(_)
         | EdgeCurve::Parabola(_) => return None,
@@ -192,18 +193,29 @@ fn wrap(x: f64) -> f64 {
     x - TAU * ((x + PI) / TAU).ceil() + TAU
 }
 
-/// Append the pole segment at `pole_v` from `last`'s `u` to the meridian at
+/// The pole segment at `pole_v` from `last`'s `u` to the meridian at
 /// `u_next`, the face on its left (see the module notes), or `None` when the
 /// segment would span less than [`MIN_EXTENT`] of either turn.
-fn push_pole(out: &mut Vec<Point2>, last: Point2, pole_v: f64, u_next: f64) -> Option<()> {
+fn pole_segment(last: Point2, pole_v: f64, u_next: f64) -> Option<[Point2; 2]> {
     let ahead = (u_next - last.x()).rem_euclid(TAU);
     if !(MIN_EXTENT..=TAU - MIN_EXTENT).contains(&ahead) {
         return None;
     }
     let step = if pole_v > 0.0 { ahead - TAU } else { ahead };
-    out.push(Point2::new(last.x(), pole_v));
-    out.push(Point2::new(last.x() + step, pole_v));
-    Some(())
+    Some([
+        Point2::new(last.x(), pole_v),
+        Point2::new(last.x() + step, pole_v),
+    ])
+}
+
+/// A bound, in radians, on the rounding of a chart coordinate of a sample
+/// whose position (relative to the sphere's centre, in units of its radius)
+/// is off by `position`, at distance `rho` from the axis (also in units of
+/// the radius), that reads `value` after unwrapping: the position error turns
+/// `u` by `position / rho` and `v` by `position`; `atan2`, the unwrap and its
+/// whole-turn shifts each round by a few ulps of the angles involved.
+fn chart_rounding(position: f64, rho: f64, value: f64) -> f64 {
+    position / rho + 8.0 * f64::EPSILON * (value.abs() + TAU)
 }
 
 /// A face's exact `(u, v)` polygon.
@@ -213,6 +225,8 @@ struct ExactLoop {
     area: f64,
     /// What its segments' lean off `u` or `v` can move that area.
     lean: f64,
+    /// What the rounding of its coordinates can move that area.
+    rounding: f64,
 }
 
 /// The exact `(u, v)` polygon of a boundary sampled at `points` on `frame`,
@@ -230,6 +244,12 @@ fn exact_loop(
         return None;
     }
     let reach = frame.radius();
+    // A sample's position error relative to the radius: its evaluation on its
+    // circle, the subtraction of the centre and the frame's dot products,
+    // each a few ulps of the coordinates, which reach `|C| + R`.
+    let position = 16.0
+        * f64::EPSILON
+        * (2.0 + (frame.center() - Point3::new(0.0, 0.0, 0.0)).length() / reach);
     // `u`, `v` and the distance from the axis, read with `atan2` so the
     // latitude keeps its digits near the poles.
     let chart: Vec<(f64, f64, f64)> = points
@@ -249,6 +269,9 @@ fn exact_loop(
     let start = (0..n).find(|&i| !at_pole(i))?;
     let (u0, v0, _) = chart[start];
     let mut out = vec![Point2::new(u0, v0)];
+    // Each point's distance from the axis, in units of the radius: a pole
+    // point takes the sample whose `u` it copies.
+    let mut rho = vec![chart[start].2 / reach];
     let mut last_on_meridian = on_meridian[start];
     // The pole the walk is at, between a regular sample and the next.
     let mut pole: Option<f64> = None;
@@ -265,8 +288,9 @@ fn exact_loop(
             continue;
         }
         let step = wrap(u - last.x());
-        if let Some(pole_v) = pole.take() {
-            push_pole(&mut out, last, pole_v, u)?;
+        let here = chart[i].2 / reach;
+        let segment = if let Some(pole_v) = pole.take() {
+            Some(pole_segment(last, pole_v, u)?)
         } else if step.abs() >= PI - POLE_PASS_TOL {
             // One meridian passing over a pole between two samples.
             if !(last_on_meridian && on_meridian[i])
@@ -275,17 +299,26 @@ fn exact_loop(
             {
                 return None;
             }
-            push_pole(&mut out, last, FRAC_PI_2.copysign(v), u)?;
+            Some(pole_segment(last, FRAC_PI_2.copysign(v), u)?)
         } else if step.abs() > FRAC_PI_2 {
             return None;
+        } else {
+            None
+        };
+        if let Some([arrive, depart]) = segment {
+            let arriving = *rho.last()?;
+            out.extend([arrive, depart]);
+            rho.extend([arriving, here]);
         }
         let last = *out.last()?;
         out.push(Point2::new(last.x() + wrap(u - last.x()), v));
+        rho.push(here);
         last_on_meridian = on_meridian[i];
     }
     // The walk ends on its first sample again: a loop that winds about the
     // axis ends a whole turn away.
     let end = out.pop()?;
+    rho.pop();
     if (end.x() - u0).abs() > RECTILINEAR_TOL || (end.y() - v0).abs() > RECTILINEAR_TOL {
         return None;
     }
@@ -324,10 +357,28 @@ fn exact_loop(
         sides.pop();
     }
     let wide = sides.len() >= 4 && sides.iter().all(|s| s.1.abs() >= MIN_EXTENT);
+    // The area is `−∮ sin v du = Σ uᵢ (sᵢ − sᵢ₋₁)`, with `sᵢ` the sine at the
+    // middle of segment `i`: a point's `u` moves it by `|sᵢ − sᵢ₋₁|` times
+    // its rounding, its `v` by half the `|cos| |Δu|` of its two segments.
+    let segment = |i: usize| {
+        let (p, q) = (out[i % m], out[(i + 1) % m]);
+        (f64::midpoint(p.y(), q.y()), q.x() - p.x())
+    };
+    let mut rounding = 0.0;
+    for i in 0..m {
+        let ((v_before, du_before), (v_after, du_after)) = (segment(i + m - 1), segment(i));
+        let p = out[i];
+        rounding += chart_rounding(position, rho[i], p.x())
+            * (v_after.sin() - v_before.sin()).abs()
+            + chart_rounding(position, 1.0, p.y())
+                * 0.5
+                * (v_before.cos().abs() * du_before.abs() + v_after.cos().abs() * du_after.abs());
+    }
     (wide && area > 0.0).then_some(ExactLoop {
         points: out,
         area,
         lean,
+        rounding,
     })
 }
 
@@ -397,7 +448,7 @@ pub(super) fn integrate<const AREA_ONLY: bool>(
         return Ok(None);
     };
     // A bound that is not a number certifies nothing.
-    let certified = departure + exact.lean <= CERTIFIED * exact.area;
+    let certified = departure + exact.lean + exact.rounding <= CERTIFIED * exact.area;
     if !certified {
         return Ok(None);
     }
