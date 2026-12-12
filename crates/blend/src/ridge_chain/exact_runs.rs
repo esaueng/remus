@@ -143,8 +143,23 @@ pub(super) const TANGENT_STEP: f64 = 0.01;
 
 /// The largest turn (radians) round a torus's axis of that column. The
 /// carried column leaves the torus by about half the turn's square,
-/// relative to its size: 5e-9 at most.
+/// relative to its size: 5e-9 at most. That bounds the drift relative to
+/// the torus only; [`SUPPORT_SHARE`] bounds it absolutely.
 pub(super) const TANGENT_TURN: f64 = 1e-4;
+
+/// The share of the linear tolerance a carried column's contact may lie off
+/// the run's support it rolls on ([`RunForm::tangent_column`]). The contact
+/// edge's pcurve on that support passes through the carried contact, so a
+/// contact further off than its tolerance is not on the face it trims.
+pub(super) const SUPPORT_SHARE: f64 = 0.1;
+
+/// How many times the rounding of its coordinates (`f64::EPSILON` times
+/// their size) a carried column's move must be. The move is the surface's
+/// derivative across the shared circle; the rounding of the stored points
+/// turns it by about their ratio. The G1 query's threshold, `1 − cos ≤
+/// 1e-10`, is a turn of 1.4e-5, and a move 1e8 roundings long turns by
+/// under 1.7e-8, about 1e-3 of it.
+pub(super) const ROUNDING_HEADROOM: f64 = 1e8;
 
 /// One run of sections, `start..=end`, on a closed form.
 #[derive(Debug, Clone, Copy)]
@@ -424,6 +439,98 @@ impl RunForm {
             step = step.clamp(-TANGENT_TURN, TANGENT_TURN);
         }
         (step.abs() * speed >= 10.0 * linear).then_some(step)
+    }
+
+    /// How far `point` lies off the support side `k` rolls on: a plane, or a
+    /// torus's wall, the cylinder round its axis.
+    pub(super) fn support_offset(&self, k: usize, point: Point3) -> f64 {
+        match *self {
+            Self::Cylinder {
+                normals,
+                edge_point,
+                ..
+            } => (point - edge_point).dot(normals[k]).abs(),
+            Self::Torus {
+                center,
+                axis,
+                minor,
+                wall,
+                plane_side,
+                plane_normal,
+                ..
+            } => {
+                if k == plane_side {
+                    (point - (center + plane_normal * minor))
+                        .dot(plane_normal)
+                        .abs()
+                } else {
+                    let offset = point - center;
+                    ((offset - axis * offset.dot(axis)).length() - wall).abs()
+                }
+            }
+        }
+    }
+
+    /// The control `column` (start, apex, end, with weights) of the section
+    /// centred at `center`, carried along [`Self::march_field`] by
+    /// [`Self::tangent_step`] toward the next station's column `next`,
+    /// centred at `next_center`. `None` keeps the chord to `next`:
+    ///
+    /// - when the step is `None`;
+    /// - when a carried contact lies more than [`SUPPORT_SHARE`] of
+    ///   `linear` off the support it rolls on, after the step is halved
+    ///   down to the shortest move [`Self::tangent_step`] accepts;
+    /// - when a carried contact does not move strictly toward its next
+    ///   station's contact (within 60° of it) and less than halfway there,
+    ///   measured along that chord: a contact that moves less, or turns
+    ///   back, while the centre moves on would double the trimmed boundary
+    ///   back on itself;
+    /// - when a point's move is shorter than [`ROUNDING_HEADROOM`] times
+    ///   the rounding of its coordinates, which would turn the surface's
+    ///   derivative across the circle beyond the G1 query's threshold.
+    pub(super) fn tangent_column(
+        &self,
+        column: &[(Point3, f64); 3],
+        center: Point3,
+        next: &[(Point3, f64); 3],
+        next_center: Point3,
+        linear: f64,
+    ) -> Option<[(Point3, f64); 3]> {
+        let mut step = self.tangent_step(center, next_center, linear)?;
+        let speed = self.march_field(center).length();
+        let carried = |step: f64| {
+            column.map(|(point, weight)| (point + self.march_field(point) * step, weight))
+        };
+        let off_support = |moved: &[(Point3, f64); 3]| {
+            (0..2).any(|k| self.support_offset(k, moved[2 * k].0) > SUPPORT_SHARE * linear)
+        };
+        let mut moved = carried(step);
+        while off_support(&moved) {
+            step *= 0.5;
+            if step.abs() * speed < 10.0 * linear {
+                return None;
+            }
+            moved = carried(step);
+        }
+        for row in [0, 2] {
+            let chord = next[row].0 - column[row].0;
+            let carry = moved[row].0 - column[row].0;
+            let along = carry.dot(chord);
+            if !(along > 0.0
+                && along >= 0.5 * carry.length() * chord.length()
+                && along < 0.5 * chord.length_squared())
+            {
+                return None;
+            }
+        }
+        let size = |point: Point3| point.0.iter().fold(0.0_f64, |size, x| size.max(x.abs()));
+        for (&(from, _), &(to, _)) in column.iter().zip(&moved) {
+            let rounding = f64::EPSILON * size(from).max(size(to));
+            if (to - from).length() < ROUNDING_HEADROOM * rounding {
+                return None;
+            }
+        }
+        Some(moved)
     }
 
     /// The contact edge on side `k` from `from` to `to`, passing `through`
@@ -1058,6 +1165,159 @@ mod tests {
         let wall = wall_contact - axis * wall_contact.dot(axis);
         assert!((wall.length() - 4.0).abs() < 1e-7);
         assert!((rows[2][2] - rows[2][3]).length() > 1e-5);
+    }
+
+    /// The G1 query's threshold, `1 − cos ≤ 1e-10`, as the sine of the
+    /// angle [`worst_turn`] measures.
+    const G1_TURN: f64 = 1.414_213_562e-5;
+
+    /// Whether each contact row of `surface` runs on through its columns,
+    /// never turning back on itself.
+    fn contacts_run_on(surface: &remus_math::nurbs::surface::NurbsSurface) -> bool {
+        let rows = surface.control_points();
+        [0, 2].iter().all(|&row| {
+            rows[row]
+                .windows(3)
+                .all(|three| (three[1] - three[0]).dot(three[2] - three[1]) > 0.0)
+        })
+    }
+
+    #[test]
+    fn a_contact_that_lags_its_centre_keeps_the_chord() {
+        // Review of #2301: the next centre is 0.001 along the cylinder, but
+        // its arc tilts 0.057° back round y, so the contact on `z = 1` moves
+        // only 5e-6. A column carried 1e-5 would put the contact past it.
+        let form = straight();
+        let tilt = (0.001 - 5e-6_f64).asin();
+        let tilted = |x: f64, turn: f64| {
+            let mut section = walked(&form, Point3::new(x, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0));
+            section.p2 = section.center + Vec3::new(-turn.sin(), 0.0, turn.cos());
+            section
+        };
+        let span = [
+            tilted(0.0, 0.0),
+            tilted(0.001, tilt),
+            tilted(0.002, 2.0 * tilt),
+        ];
+        assert!((span[1].p2 - Point3::new(5e-6, 0.0, 1.0)).length() < 1e-6);
+        let column = |section: &CircSection| {
+            let (start, apex, end, weight) = crate::walker::section_arc(section);
+            [(start, 1.0), (apex, weight), (end, 1.0)]
+        };
+        // The centre alone would take the step.
+        assert!(
+            form.tangent_step(span[0].center, span[1].center, 1e-7)
+                .is_some()
+        );
+        assert!(
+            form.tangent_column(
+                &column(&span[0]),
+                span[0].center,
+                &column(&span[1]),
+                span[1].center,
+                1e-7
+            )
+            .is_none()
+        );
+        let band = super::super::walked_band(&span, [Some(&form), None], 1e-7).unwrap();
+        if let Some(band) = band {
+            assert!(contacts_run_on(&band.surface));
+        }
+    }
+
+    #[test]
+    fn a_column_round_a_wide_torus_stays_on_its_wall() {
+        // Review of #2301: round a wall of radius 1000 a 1e-4 turn leaves the
+        // carried wall contact 1000 · 1e-8 / 2 = 5e-6 off it, fifty times the
+        // linear tolerance.
+        let axis = Vec3::new(0.0, 1.0, 0.0);
+        let hub = Point3::new(0.0, 2.0, 0.0);
+        let reference = Vec3::new(1.0, 0.0, 0.0);
+        let form = RunForm::Torus {
+            center: hub,
+            axis,
+            major: 998.0,
+            minor: 2.0,
+            wall: 1000.0,
+            plane_side: 0,
+            plane_normal: Vec3::new(0.0, -1.0, 0.0),
+            reference,
+            turn: axis.cross(reference).normalize().unwrap(),
+        };
+        // Stations 20 apart along the centre circle, so the hundredth of
+        // the way is a 2e-4 turn, capped at 1e-4.
+        let on = |level: f64| form.at_level(level);
+        let span = [
+            walked(&form, on(0.0), Vec3::new(0.0, 0.0, 0.0)),
+            walked(&form, on(20.0), Vec3::new(0.0, 0.0, 0.05)),
+            walked(&form, on(40.0), Vec3::new(0.0, 0.0, 0.2)),
+        ];
+        let linear = 1e-7;
+        // The step is halved until the wall contact is on the wall, so the
+        // join keeps its column.
+        let band = super::super::walked_band(&span, [Some(&form), None], linear)
+            .unwrap()
+            .expect("a column on the wall");
+        assert_eq!(band.lead, 1);
+        let rows = band.surface.control_points();
+        let carried_plane = rows[0][1];
+        let carried_wall = rows[2][1] - hub;
+        let radial = carried_wall - axis * carried_wall.dot(axis);
+        assert!(carried_plane.y().abs() <= SUPPORT_SHARE * linear);
+        let off = (radial.length() - 1000.0).abs();
+        assert!(off <= SUPPORT_SHARE * linear, "{off}");
+        assert!(contacts_run_on(&band.surface));
+        // Still G1 against the torus at the shared circle.
+        let tube = |point: Point3| {
+            let offset = point - hub;
+            let radial = (offset - axis * offset.dot(axis)).normalize().unwrap();
+            point - (hub + radial * 998.0)
+        };
+        let turn = worst_turn(&band.surface, 0.0, tube);
+        assert!(turn < 1e-3 * G1_TURN, "{turn}");
+    }
+
+    #[test]
+    fn a_column_lost_in_the_rounding_keeps_the_chord() {
+        // Review of #2301: a cylinder along (0.6, 0.8, 0) far out, stations
+        // 1.0997e-4 apart, so the carried column moves 1.0997e-6. Near
+        // 1e8 its stored increments are tens of ulps and turn the band's
+        // normal by about 0.11°. At 1e7 the support check passes (the
+        // contacts' own rounding is under 1e-9), so only the rounding gate
+        // keeps the chord.
+        for far in [1e7, 1e8] {
+            let axis = Vec3::new(0.6, 0.8, 0.0);
+            let origin = Point3::new(far, far, 0.0);
+            let normals = [Vec3::new(0.0, 0.0, 1.0), Vec3::new(-0.8, 0.6, 0.0)];
+            let form = RunForm::Cylinder {
+                origin,
+                axis,
+                radius: 1.0,
+                normals,
+                edge_point: origin + normals[0] + normals[1],
+            };
+            let gap = 1.0997e-4;
+            let span = [
+                walked(&form, origin, Vec3::new(0.0, 0.0, 0.0)),
+                walked(&form, origin + axis * gap, Vec3::new(0.0, 0.0, 1e-7)),
+                walked(
+                    &form,
+                    origin + axis * (2.0 * gap),
+                    Vec3::new(0.0, 0.0, 4e-7),
+                ),
+            ];
+            let band = super::super::walked_band(&span, [Some(&form), None], 1e-7).unwrap();
+            let Some(band) = band else {
+                continue;
+            };
+            assert!(contacts_run_on(&band.surface));
+            let radial = |point: Point3| {
+                let offset = point - origin;
+                offset - axis * offset.dot(axis)
+            };
+            let turn = worst_turn(&band.surface, 0.0, radial);
+            assert!(turn < G1_TURN, "{far}: {turn}");
+        }
     }
 
     #[test]

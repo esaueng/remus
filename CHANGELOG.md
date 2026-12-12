@@ -174,9 +174,13 @@ historical predecessor-line records, retained for provenance. The
   as an edge to fillet; linear between stations, it had left along the
   chord to its next station, creased 0.0015-0.0036 degrees on the report's
   part against the query's 0.0008 (and up to 0.6 degrees on the old
-  start-only builder). A band whose only exact run starts the march keeps
+  start-only builder). A join keeps its chord where that tangent column
+  would fold a contact back past its next station, leave a support by more
+  than a tenth of the linear tolerance, or be lost in the rounding of
+  far-out coordinates. A band whose only exact run starts the march keeps
   the same pieces as before, and the report's equal-radius control (R2
-  made later), which another engine builds, is unchanged. A band wrapping a round barely larger than itself, whose runs
+  made later), which another engine builds, is unchanged. A band wrapping
+  a round barely larger than itself, whose runs
   would leave a piece shorter than a twentieth of the band's size along
   either contact, is also built as before from the march as walked: such a
   sliver's contact edges and section arcs left the mesh open.

@@ -1054,7 +1054,7 @@ impl MeetingBand {
 
 /// The walked surface of a fillet band's piece `span` that meets an exact
 /// run where it starts (`meets[0]`), where it ends (`meets[1]`), or both;
-/// `None` when no end gets a column ([`exact_runs::RunForm::tangent_step`]).
+/// `None` when no end gets a column ([`exact_runs::RunForm::tangent_column`]).
 ///
 /// A walked surface linear between stations leaves the circle it shares
 /// with a run along the chord to the next station, a crease of about half a
@@ -1067,9 +1067,13 @@ impl MeetingBand {
 /// there: a tangent of the exact face across the circle, so the two meet
 /// G1. Along a cylinder the moved column is the cylinder's own section; round
 /// a torus it is a section turned by at most [`exact_runs::TANGENT_TURN`],
-/// sheared off the torus by at most 5e-9 of its size. The crease the chord
-/// made moves to the inserted station, inside the walked face, where it is
-/// no larger than before. The surface stays linear in V and its contact
+/// sheared off the torus by at most 5e-9 of its size, and its contacts are
+/// certified on the run's supports within [`exact_runs::SUPPORT_SHARE`] of
+/// the linear tolerance. An end whose carried contacts would not move
+/// forward along the next chord, or whose move is lost in the rounding of
+/// its coordinates, keeps its chord. The crease the chord made moves to the
+/// inserted station, inside the walked face, where it is no larger than
+/// before. The surface stays linear in V and its contact
 /// rows are polylines (side rows weigh 1), the contacts the supports are
 /// trimmed along: the field lies in the run's support planes (a cylinder's
 /// axis in both, a torus's turn in its plane), so the contact stays on a
@@ -1095,26 +1099,34 @@ fn walked_band(
             [(start, 1.0), (apex, weight), (end, 1.0)]
         })
         .collect();
-    // The steps along each end's run, from the end section toward its
-    // neighbour.
-    let steps = [
-        meets[0].and_then(|form| form.tangent_step(span[0].center, span[1].center, linear)),
-        meets[1].and_then(|form| form.tangent_step(span[n - 1].center, span[n - 2].center, linear)),
+    // The columns carried along each end's run, from the end section toward
+    // its neighbour.
+    let carried = [
+        meets[0].and_then(|form| {
+            form.tangent_column(
+                &columns[0],
+                span[0].center,
+                &columns[1],
+                span[1].center,
+                linear,
+            )
+        }),
+        meets[1].and_then(|form| {
+            form.tangent_column(
+                &columns[n - 1],
+                span[n - 1].center,
+                &columns[n - 2],
+                span[n - 2].center,
+                linear,
+            )
+        }),
     ];
-    let carried = |form: &exact_runs::RunForm, column: &[(Point3, f64); 3], step: f64| {
-        column.map(|(point, weight)| (point + form.march_field(point) * step, weight))
-    };
-    let lead = match (meets[0], steps[0]) {
-        (Some(form), Some(step)) => {
-            let column = carried(form, &columns[0], step);
-            columns.insert(1, column);
-            1
-        }
-        _ => 0,
-    };
-    if let (Some(form), Some(step)) = (meets[1], steps[1]) {
+    let lead = usize::from(carried[0].is_some());
+    if let Some(column) = carried[0] {
+        columns.insert(1, column);
+    }
+    if let Some(column) = carried[1] {
         let last = columns.len() - 1;
-        let column = carried(form, &columns[last], step);
         columns.insert(last, column);
     } else if lead == 0 {
         return Ok(None);
