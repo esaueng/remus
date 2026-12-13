@@ -53,7 +53,7 @@ name = "w9-native"
 required-features = ["workflow-probes"]
 
 [dev-dependencies]
-remus = {path = "../remus"}
+remus = {path = "../remus", package = "remus-kernel"}
 remus-topology = {workspace = true, features = ["test-utils"]}
 
 [lints]

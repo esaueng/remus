@@ -222,7 +222,7 @@
     "sourceCleanAfterBaselineBuild": true,
     "executableSha256": "19882a27f890c25d213b0270765f19a39a5f9e706ca26e40d36b8eddaca1b236",
     "buildProfile": "profiling (release optimization with symbols; no LTO)",
-    "command": "CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=<owned-target> cargo build --offline --locked --profile profiling -p remus --example recognition_perf",
+    "command": "CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=<owned-target> cargo build --offline --locked --profile profiling -p remus-kernel --example recognition_perf",
     "nativeWorkload": "unmodified maintained recognition_perf example; source STEP direct recognition and relations, default native memo policy disabled; native timings not yet executed",
     "capturedUtc": "2026-10-14T00:19:37.376499+00:00"
   },

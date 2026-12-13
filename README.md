@@ -415,11 +415,13 @@ Until packages exist, build from source.
 
 ```toml
 [dependencies]
-remus = { git = "https://github.com/esaueng/remus" }
+remus = { git = "https://github.com/esaueng/remus", package = "remus-kernel" }
 ```
 
 Pin a revision (`rev = "..."`) for anything you intend to reproduce: no
-first-party package has been published yet, and `main` moves.
+first-party package has been published yet, and `main` moves. The facade
+package is named `remus-kernel` (the `remus` crate on crates.io is an unrelated
+project); its library is still imported as `remus`.
 
 The [Remus versioning policy](docs/VERSIONING.md) defines the
 `YYYY.RELEASE.PATCH` numbers in source manifests and future releases. A version

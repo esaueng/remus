@@ -36,6 +36,20 @@ signing/provenance, rollback, and yanking authority are established. The
 project and its first-party packages are Apache-2.0-only; contributions use the
 same inbound license.
 
+### Package names
+
+Remus will publish under these names. None has been published yet.
+
+| Registry | Names | Note |
+|----------|-------|------|
+| crates.io | `remus-kernel` (the `crates/remus` facade, imported as `remus`) | `remus` belongs to an unrelated crate, so the facade's package is renamed and its library keeps the name `remus` |
+| crates.io | `remus-math`, `remus-geometry`, `remus-topology`, `remus-algo`, `remus-blend`, `remus-check`, `remus-heal`, `remus-offset`, `remus-sketch`, `remus-operations`, `remus-io`, `remus-render`, `remus-wasm`, `remus-wasm-io` | the workspace crates under their own names |
+| npm | `remus-wasm`, `remus-wasm-io` | the kernel and translator packages built from `crates/wasm/pkg` and `crates/wasm-io/pkg` |
+
+On 2026-12-12 the registries returned 404 for every name above, so none of
+them belonged to upstream or anyone else. A name counts as reserved only after
+this project publishes it.
+
 The manual `Build OpenZCAD WASM Candidate` workflow is validation-only: it
 builds and uploads a short-lived workflow artifact, but cannot push commits or
 create releases. The checked-in `crates/wasm/pkg` directory remains a frozen

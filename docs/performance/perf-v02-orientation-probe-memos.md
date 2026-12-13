@@ -204,7 +204,7 @@ identical between the two builds.
 ## Reproduce
 
 ```sh
-cargo build --profile profiling -p remus --example measurement_memo_perf
+cargo build --profile profiling -p remus-kernel --example measurement_memo_perf
 B=target/profiling/examples/measurement_memo_perf
 F=crates/io/tests/data/shapr3d_hammer_holder.step
 $B validate 5 $F   # strict validate_solid, memos off

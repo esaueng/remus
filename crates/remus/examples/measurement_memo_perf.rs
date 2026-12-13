@@ -18,7 +18,7 @@
 //!   the same reads through a WASM build.
 //!
 //! Run with
-//! `cargo run --profile profiling -p remus --example measurement_memo_perf -- <mode> [runs] [step] [distance] [area]`.
+//! `cargo run --profile profiling -p remus-kernel --example measurement_memo_perf -- <mode> [runs] [step] [distance] [area]`.
 
 #![allow(
     clippy::print_stdout,

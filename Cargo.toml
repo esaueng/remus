@@ -56,7 +56,7 @@ zip = {version = "9.0.3", default-features = false, features = ["deflate"]}
 # A caret requirement lets that resolve to a newer crates.io release of the same
 # crate name, which drops this workspace's own API and fails the verify build.
 # Keep the `=`; scripts/pin-sibling-versions.sh restores it after version bumps.
-remus = {path = "crates/remus", version = "=2026.1.0"}
+remus = {path = "crates/remus", version = "=2026.1.0", package = "remus-kernel"}
 remus-algo = {path = "crates/algo", version = "=2026.1.0"}
 remus-blend = {path = "crates/blend", version = "=2026.1.0"}
 remus-check = {path = "crates/check", version = "=2026.1.0"}
