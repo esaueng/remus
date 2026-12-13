@@ -42,6 +42,14 @@ async function check(browser, width) {
   if (process.env.SCREENSHOTS) {
     await page.screenshot({ path: join(process.env.SCREENSHOTS, 'home-' + width + '.png') });
   }
+  const github = page.locator('.nav-gh');
+  await github.hover();
+  const inverted = await github.evaluate(link => {
+    const body = getComputedStyle(document.body);
+    const hover = getComputedStyle(link);
+    return hover.color === body.backgroundColor && hover.backgroundColor === body.color;
+  });
+  assert.ok(inverted, 'GitHub hover should use light text on the dark background');
   const features = page.locator('.features');
   await features.locator('summary').click();
   assert.ok(await features.locator('table').isVisible());
@@ -53,7 +61,9 @@ async function check(browser, width) {
   const pickView = name => page.locator('.art-switch').getByRole('button', { name }).click();
   assert.ok(await solid.isVisible());
   assert.ok(await toggle.isHidden());
-  await pickView('Drawing');
+  await page.locator('.art-switch').getByRole('button', { name: 'Drawing' }).press('Enter');
+  await page.keyboard.press('Tab');
+  assert.ok(await toggle.evaluate(button => button === document.activeElement), 'Tab after Drawing should focus Hidden lines');
   assert.ok(await solid.isHidden());
   assert.ok(await sheet.isVisible());
   if (process.env.SCREENSHOTS && width === 1440) {
