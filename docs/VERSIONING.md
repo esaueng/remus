@@ -32,8 +32,14 @@ moving them to a `2026.x.y` commit requires normal compatibility review.
 
 For a release candidate, update the first-party crate versions, exact sibling
 requirements, lockfiles, and both WASM manifests; rebuild both npm packages
-from the same source. Check that the package pair, release notes, and proposed
-`vYYYY.RELEASE.PATCH` tag agree. Do not create a tag or publish from a version
+from the same source. When changing the Cargo version, choose a patch above
+both the committed Git pair and any pending refresh for the same release line.
+The kernel embeds its Cargo version in the snapshot build identity. Reusing
+a Git patch for a changed kernel makes the package builder advance again.
+Run `scripts/pin-sibling-versions.sh` after updating the crate versions and
+let the package bot regenerate the Git pair. Check that the package pair,
+release notes, and proposed `vYYYY.RELEASE.PATCH` tag agree.
+Do not create a tag or publish from a version
 bump alone: the [release checklist](production-readiness/release-checklist.md)
 and [release ownership policy](production-readiness/fork-maintenance.md) still
 apply.

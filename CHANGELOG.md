@@ -6,7 +6,18 @@ historical predecessor-line records, retained for provenance. The
 
 ## Unreleased
 
-## 2026.2.0 (release candidate)
+## 2026.2.2 (release candidate)
+
+* The first registry candidate now targets `2026.2.2` across all 15 Rust
+  crates and both scoped npm packages. This supersedes the `2026.2.0`
+  rehearsal and the intervening `2026.2.1` Git package proposal.
+* Cross-drilled rims round on the material side (#2332). Volume calculations
+  retain small features on long planar prisms (#2331).
+* Git packages omit the workspace README so consumers can verify the
+  installed files against each manifest (#2334). Rust crates retain it.
+* The kernel build identity changes. Rebuild cached sessions from their
+  modeling history when an older snapshot reports `build_mismatch`. See
+  [kernel snapshots](docs/kernel-snapshots.md).
 
 * **Breaking Cargo manifest change.** The facade package is `remus-kernel`.
   Keep the dependency key `remus` and add `package = "remus-kernel"` to

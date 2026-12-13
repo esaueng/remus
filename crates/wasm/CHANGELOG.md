@@ -5,6 +5,13 @@ retained as historical records. See [Remus versioning](../../docs/VERSIONING.md)
 
 ## Unreleased
 
+## 2026.2.2 (release candidate)
+
+The kernel and translator packages share the Rust release version. The Git
+packages keep their existing names. The registry packages are
+`@esaueng/remus` and `@esaueng/remus-io`. Rebuild sessions from modeling
+history when a cached snapshot belongs to an earlier kernel build.
+
 ### Added
 
 * `resizeCylindricalFaceJournaled`, `resizeBlendJournaled` and
