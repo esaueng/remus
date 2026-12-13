@@ -2918,7 +2918,8 @@ fn corner_fan(topo: &Topology, faces: &[FaceId]) -> CornerFan {
                     .fold(Vec3::new(0.0, 0.0, 0.0), |sum, &p| sum + (p - *anchor));
                 face_normal_at(topo, fid, *anchor + sum * (1.0 / verts.len() as f64))
             });
-            let opposite = outward.map_or(face.is_reversed(), |normal| polygon.dot(normal) < 0.0);
+            let opposite =
+                outward.map_or_else(|| face.is_reversed(), |normal| polygon.dot(normal) < 0.0);
             let is_hole = index > 0;
             if opposite ^ is_hole {
                 polygon = -polygon;
