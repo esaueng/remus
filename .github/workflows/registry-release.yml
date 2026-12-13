@@ -7,6 +7,10 @@ on:
         description: Candidate tag matching all crate versions (vYYYY.RELEASE.PATCH)
         required: true
         type: string
+      rehearsal_sha:
+        description: Optional full main commit for a validation-only rehearsal
+        type: string
+        default: ''
       publish:
         description: Publish the approved, tagged main commit to both registries
         type: boolean
@@ -32,6 +36,20 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Select a previous main commit for rehearsal only
+        if: inputs.rehearsal_sha != ''
+        env:
+          REHEARSAL_SHA: ${{ inputs.rehearsal_sha }}
+          PUBLISH: ${{ inputs.publish }}
+        shell: bash
+        run: |
+          test "$PUBLISH" = false
+          [[ "$REHEARSAL_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git rev-list --first-parent "$GITHUB_SHA" | grep -Fx -- "$REHEARSAL_SHA"
+          git diff --quiet "$GITHUB_SHA" "$REHEARSAL_SHA" -- scripts/registry_release.py scripts/publish_registry.py
+          git switch --detach "$REHEARSAL_SHA"
+          test "$(git rev-parse HEAD)" = "$REHEARSAL_SHA"
+          echo "Rehearsal source $REHEARSAL_SHA" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
@@ -75,7 +93,7 @@ jobs:
 
   publish:
     needs: validate
-    if: inputs.publish && github.ref == 'refs/heads/main' && github.ref_protected
+    if: inputs.publish && github.ref == 'refs/heads/main' && github.ref_protected && inputs.rehearsal_sha == ''
     environment: remus-release
     runs-on: ubuntu-24.04
     timeout-minutes: 240
