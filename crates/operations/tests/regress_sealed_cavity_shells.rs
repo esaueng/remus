@@ -568,15 +568,8 @@ fn split_carries_a_cavity_the_plane_misses_and_opens_one_it_meets() {
                 }
             }
 
-            // Through the cavity. Each half then has the cavity as an open
-            // pocket, and far from the origin the boolean that builds it
-            // misreads a lone shell with a pocket as inside out (#2286,
-            // which is not about cavities), so this cut is pinned as built
-            // and rotated.
-            if frame.name == "far" {
-                check(&topo, body, frame, case.what, &body_shells, body_volume);
-                continue;
-            }
+            // Through the cavity. Each half then has an open pocket whose
+            // mouth must be counted in the shell orientation at every placement.
             let label = frame.label(&format!("split {} at z = 8", case.what));
             let (halves, evolution) =
                 split_with_evolution(&mut topo, body, frame.point([0.0, 0.0, 8.0]), up)

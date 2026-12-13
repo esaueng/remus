@@ -4308,9 +4308,16 @@ fn planar_wire_signed_area2(
     ex: Vec3,
     ey: Vec3,
 ) -> Result<Option<PlanarWireArea>, crate::OperationsError> {
-    let to_2d = |p: Point3| {
-        let v = Vec3::new(p.x(), p.y(), p.z());
-        (v.dot(ex), v.dot(ey))
+    let project = |v: Vec3| (v.dot(ex), v.dot(ey));
+    let wire = topo.wire(wire_id)?;
+    // Green's integral of a closed wire is invariant under translation.
+    // Subtract in model space before projecting so the chord products are
+    // on the scale of the wire, even for a tilted cap far from the origin.
+    let anchor = if let Some(first) = wire.edges().first() {
+        let edge = topo.edge(first.edge())?;
+        topo.vertex(first.oriented_start(edge))?.point()
+    } else {
+        Point3::new(0.0, 0.0, 0.0)
     };
     let tol_lin = remus_math::tolerance::Tolerance::default().linear;
     let mut area2: f64 = 0.0; // accumulates 2·A (Green's ∮(x dy − y dx))
@@ -4318,7 +4325,6 @@ fn planar_wire_signed_area2(
     let mut arc_length = 0.0_f64;
     let mut exact_boundary = true;
     {
-        let wire = topo.wire(wire_id)?;
         for oe in wire.edges() {
             let edge = topo.edge(oe.edge())?;
             let (sv, ev) = if oe.is_forward() {
@@ -4328,9 +4334,9 @@ fn planar_wire_signed_area2(
             };
             let pa = topo.vertex(sv)?.point();
             let pb = topo.vertex(ev)?.point();
-            let (ax, ay) = to_2d(pa);
-            let (bx, by) = to_2d(pb);
-            // Chord term: triangle (origin, a, b) doubled.
+            let (ax, ay) = project(pa - anchor);
+            let (bx, by) = project(pb - anchor);
+            // Chord term: triangle (anchor, a, b) doubled.
             area2 += ax * by - bx * ay;
 
             // A degenerate edge collapsed to a point that is NOT a closed circle
@@ -4416,13 +4422,9 @@ fn planar_wire_signed_area2(
                         nat_start,
                         nat_end,
                     );
-                    let (cx, cy) = to_2d(center);
-                    let (sx, sy) = to_2d(nat_start);
-                    let (ex, ey) = to_2d(nat_end);
-                    let (mx, my) = to_2d(mid_pt);
-                    let va = (sx - cx, sy - cy);
-                    let vm = (mx - cx, my - cy);
-                    let vb = (ex - cx, ey - cy);
+                    let va = project(nat_start - center);
+                    let vm = project(mid_pt - center);
+                    let vb = project(nat_end - center);
                     // Signed sweep start→mid→end (each leg in (−π, π]).
                     let ang = |u: (f64, f64), w: (f64, f64)| -> f64 {
                         (u.0 * w.1 - u.1 * w.0).atan2(u.0 * w.0 + u.1 * w.1)
