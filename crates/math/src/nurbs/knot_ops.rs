@@ -685,6 +685,17 @@ pub fn curve_split(curve: &NurbsCurve, u: f64) -> Result<(NurbsCurve, NurbsCurve
         });
     }
 
+    // A `u` within `KNOT_EPS` of an existing knot is that knot: insertion
+    // counts it toward the multiplicity, and partitioning with the raw `u`
+    // then appended a copy of `u` after the distinct existing knot, leaving
+    // the left half's knot vector decreasing at its end.
+    let u = curve
+        .knots()
+        .iter()
+        .copied()
+        .find(|&k| (k - u).abs() < KNOT_EPS)
+        .unwrap_or(u);
+
     // Insert knot to multiplicity p (C^0 continuity = interpolatory).
     let refined = curve_knot_insert(curve, u, p)?;
     let knots = refined.knots();
@@ -955,6 +966,45 @@ mod tests {
             (r_end.x() - c_end.x()).abs() < 1e-10,
             "right end should match original end"
         );
+    }
+
+    /// A split two ulps below an interior knot: insertion counts the knot
+    /// toward the multiplicity, and the halves once ended `[k−, k−, k, k−]`,
+    /// a decreasing knot vector the chart certificate refused to decompose.
+    #[test]
+    fn curve_split_beside_a_knot_keeps_both_halves_monotone() {
+        let knot = 0.746_227_541_261_496_8;
+        let u = knot - 2.0 * f64::EPSILON * knot;
+        assert!(u < knot && knot - u < KNOT_EPS);
+        let c = NurbsCurve::new(
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 0.4, knot, 1.0, 1.0, 1.0, 1.0],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 2.0, 0.0),
+                Point3::new(2.0, 2.0, 1.0),
+                Point3::new(3.0, 0.0, 1.0),
+                Point3::new(4.0, -1.0, 0.0),
+                Point3::new(5.0, 0.0, 0.0),
+            ],
+            vec![1.0; 6],
+        )
+        .expect("valid curve");
+        let (left, right) = curve_split(&c, u).expect("interior split");
+        for half in [&left, &right] {
+            assert!(
+                half.knots().windows(2).all(|w| w[0] <= w[1]),
+                "knots stay non-decreasing: {:?}",
+                half.knots()
+            );
+        }
+        // The halves meet at the knot, on the original curve.
+        assert_eq!(left.domain().1.to_bits(), knot.to_bits());
+        assert_eq!(right.domain().0.to_bits(), knot.to_bits());
+        let joint = c.evaluate(knot);
+        for p in [left.evaluate(knot), right.evaluate(knot)] {
+            assert!((p - joint).length() < 1e-12);
+        }
     }
 
     #[test]

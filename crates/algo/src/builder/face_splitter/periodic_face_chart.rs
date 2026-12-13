@@ -418,9 +418,23 @@ pub(super) fn curve_pieces(
             }
             #[allow(clippy::cast_precision_loss)]
             let line = lo + TAU * ka.max(kb) as f64;
-            // Ends touching the line are the section's own endpoints.
-            if (i == 0 && (a - line).abs() <= 1e-9) || (i + 1 == n - 1 && (b - line).abs() <= 1e-9)
-            {
+            // Ends touching the line are the section's own endpoints. A vertex
+            // only sits on the seam to within the linear tolerance (the
+            // tunnel-cutter section of the oblique B7 cut ends 4e-8 beside
+            // the cutter's seam, 5e-8 in angle), so read the touch in model
+            // units as well: cutting there would leave a sub-tolerance piece.
+            let touches = |end: usize| {
+                let x = coord(lifted[end]);
+                (x - line).abs() <= 1e-9 || {
+                    let on_line = if axis == 0 {
+                        carrier.evaluate(line, lifted[end].y())
+                    } else {
+                        carrier.evaluate(lifted[end].x(), line)
+                    };
+                    (on_line - pts[end]).length() <= tol
+                }
+            };
+            if (i == 0 && touches(0)) || (i + 1 == n - 1 && touches(n - 1)) {
                 continue;
             }
             let (mut lo_t, mut hi_t) = (ts[i], ts[i + 1]);

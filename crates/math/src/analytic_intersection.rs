@@ -3875,6 +3875,15 @@ pub fn exact_cylinder_cylinder(
     ]))
 }
 
+/// Largest distance a sampled cylinder-cylinder section may keep from either
+/// cylinder. Sections must stay well inside the weld band (`100 · tol`) that
+/// pave attachment reads them by; ten times the linear tolerance leaves an
+/// order of magnitude.
+const CYL_CYL_FIT_TARGET: f64 = 1e-6;
+
+/// Sample-count ceiling of one cylinder-cylinder branch or oval.
+const CYL_CYL_MAX_SAMPLES: usize = 4096;
+
 /// Algebraic cylinder-cylinder intersection for non-coaxial cylinders.
 ///
 /// For two cylinders with axes that are NOT parallel, the intersection
@@ -3888,7 +3897,15 @@ pub fn exact_cylinder_cylinder(
 /// where `α = a₁·a₂`, `q(u)` is the radial point on cylinder 1 minus
 /// cylinder 2's origin, `a₁`/`a₂` are the cylinder axes, and `r₂` is
 /// cylinder 2's radius.
-#[allow(clippy::too_many_lines, clippy::unnecessary_wraps)]
+///
+/// Every branch or oval is interpolated through exact roots, densified until
+/// the interpolant stays within [`CYL_CYL_FIT_TARGET`] of both cylinders (up to
+/// [`CYL_CYL_MAX_SAMPLES`] points).
+#[allow(
+    clippy::too_many_lines,
+    clippy::unnecessary_wraps,
+    clippy::cast_precision_loss
+)]
 fn algebraic_cylinder_cylinder(
     c1: &CylindricalSurface,
     c2: &CylindricalSurface,
@@ -3978,14 +3995,79 @@ fn algebraic_cylinder_cylinder(
     #[allow(clippy::cast_precision_loss)]
     let u_at = |i: usize| u_offset + TAU * i as f64 / n_samples as f64;
     let samples: Vec<Option<(f64, f64)>> = (0..n_samples).map(|i| roots_at(u_at(i))).collect();
+    let step = TAU / n_samples as f64;
 
-    let mut curves = Vec::new();
-    let mut push_curve = |pts: &Vec<Point3>| {
-        if pts.len() < 4 {
-            return;
+    // A gap narrower than the grid step can hide between two samples that both
+    // have roots: a drill grown to within 1e-3 of internal tangency with a
+    // bar leaves the bar's wall over two windows split by 0.028 rad around its
+    // top line, against a 0.049 rad step. Read as one window, the two ovals
+    // were bridged into one loop 1e-3 off the drill. `disc` is a degree-2
+    // trigonometric polynomial in `u`, so a hidden dip shows as a discrete
+    // local minimum among the samples; each such minimum is refined over its
+    // neighbouring steps, and a dip below the same `-tol` the samples are read
+    // by splits the window there. `dip_after[i]` holds the dip's offset past
+    // sample `i`, inside `(0, step)`.
+    let disc_at = |u: f64| quadratic_at(u).1;
+    let discs: Vec<f64> = (0..n_samples).map(|i| disc_at(u_at(i))).collect();
+    let mut dip_after: Vec<Option<f64>> = vec![None; n_samples];
+    for i in 0..n_samples {
+        let (prev, next) = ((i + n_samples - 1) % n_samples, (i + 1) % n_samples);
+        let has = |j: usize| samples[j].is_some();
+        if !has(i) || (has(prev) && discs[prev] < discs[i]) || (has(next) && discs[next] < discs[i])
+        {
+            continue;
         }
-        let ipts: Vec<IntersectionPoint> = pts
-            .iter()
+        // Golden-section search for the minimum over the steps either side
+        // that keep roots.
+        let u_i = u_at(i);
+        let (mut lo, mut hi) = (
+            if has(prev) { u_i - step } else { u_i },
+            if has(next) { u_i + step } else { u_i },
+        );
+        let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
+        for _ in 0..80 {
+            let left = (hi - lo).mul_add(-ratio, hi);
+            let right = (hi - lo).mul_add(ratio, lo);
+            if disc_at(left) < disc_at(right) {
+                hi = right;
+            } else {
+                lo = left;
+            }
+        }
+        let u_min = f64::midpoint(lo, hi);
+        if disc_at(u_min) >= -Tolerance::new().linear {
+            continue;
+        }
+        if u_min < u_i {
+            dip_after[prev] = Some(u_min - (u_i - step));
+        } else if u_min > u_i {
+            dip_after[i] = Some(u_min - u_i);
+        }
+    }
+
+    // Distance of `p` from a cylinder, in closed form: every fit sample is
+    // an exact root, so this measures the interpolant alone.
+    let off_cylinder = |c: &CylindricalSurface, p: Point3| {
+        let q = p - c.origin();
+        let radial = q - c.axis() * q.dot(c.axis());
+        (radial.length() - c.radius()).abs()
+    };
+    // Largest distance of a fitted curve from either cylinder, read between
+    // its fit points (eight probes per point interval).
+    let fit_deviation = |curve: &crate::nurbs::curve::NurbsCurve, n_points: usize| {
+        use crate::traits::ParametricCurve;
+        let (t0, t1) = ParametricCurve::domain(curve);
+        let probes = 8 * n_points;
+        (0..=probes)
+            .map(|i| {
+                let t = (t1 - t0).mul_add(i as f64 / probes as f64, t0);
+                let p = ParametricCurve::evaluate(curve, t);
+                off_cylinder(c1, p).max(off_cylinder(c2, p))
+            })
+            .fold(0.0_f64, f64::max)
+    };
+    let fit_points = |pts: &[Point3]| -> Vec<IntersectionPoint> {
+        pts.iter()
             .map(|&p| {
                 let (u1, v1) = c1.project_point(p);
                 let (u2, v2) = c2.project_point(p);
@@ -3995,17 +4077,12 @@ fn algebraic_cylinder_cylinder(
                     param2: (u2, v2),
                 }
             })
-            .collect();
-        let degree = 3.min(pts.len() - 1);
-        if let Ok(curve) = interpolate(pts, degree) {
-            curves.push(IntersectionCurve {
-                curve,
-                points: ipts,
-            });
-        }
+            .collect()
     };
 
-    if samples.iter().all(Option::is_some) {
+    let mut curves = Vec::new();
+
+    if samples.iter().all(Option::is_some) && dip_after.iter().all(Option::is_none) {
         // Cylinder 2 reaches every angle of cylinder 1 (equal radii, or an
         // axis separation small enough that the sweep never leaves it): the two
         // algebraic branches are each a closed loop over the full period.
@@ -4013,22 +4090,55 @@ fn algebraic_cylinder_cylinder(
         // `exact_cylinder_cylinder` and splits its figure-eight seam at the
         // pinch points before weaving. This sampled branch remains the generic
         // path for every other all-angle cylinder pair.
-        let mut curve_plus: Vec<Point3> = Vec::with_capacity(n_samples + 1);
-        let mut curve_minus: Vec<Point3> = Vec::with_capacity(n_samples + 1);
-        for (i, roots) in samples.iter().enumerate() {
-            let Some((v_plus, v_minus)) = *roots else {
-                continue;
+        //
+        // Each branch is fitted through exact roots at evenly spaced angles,
+        // doubling the count until the fit lies within `CYL_CYL_FIT_TARGET` of
+        // both cylinders. Every grid keeps the half-step offset: the doubled
+        // grid would otherwise land on the frame's quarter angles, where a
+        // primitive keeps its seam and a partner's crossing (a bore's seam
+        // sample became a knot that a pave split 2e-16 away from).
+        let mut density = n_samples;
+        loop {
+            let branch = |plus: bool| -> Vec<Point3> {
+                let mut pts: Vec<Point3> = (0..density)
+                    .filter_map(|i| {
+                        let u = TAU * (i as f64 + 0.5) / density as f64;
+                        roots_at(u).map(|(v_plus, v_minus)| {
+                            c1.evaluate(u, if plus { v_plus } else { v_minus })
+                        })
+                    })
+                    .collect();
+                // Explicitly close the curve by copying the first point (exact
+                // match avoids near-zero chord length in NURBS interpolation).
+                if let Some(&first) = pts.first() {
+                    pts.push(first);
+                }
+                pts
             };
-            curve_plus.push(c1.evaluate(u_at(i), v_plus));
-            curve_minus.push(c1.evaluate(u_at(i), v_minus));
+            let fitted: Vec<(Vec<Point3>, crate::nurbs::curve::NurbsCurve)> =
+                [branch(true), branch(false)]
+                    .into_iter()
+                    .filter(|pts| pts.len() >= 4)
+                    .filter_map(|pts| {
+                        let curve = interpolate(&pts, 3).ok()?;
+                        Some((pts, curve))
+                    })
+                    .collect();
+            let worst = fitted
+                .iter()
+                .map(|(pts, curve)| fit_deviation(curve, pts.len()))
+                .fold(0.0_f64, f64::max);
+            if worst <= CYL_CYL_FIT_TARGET || density >= CYL_CYL_MAX_SAMPLES {
+                for (pts, curve) in fitted {
+                    curves.push(IntersectionCurve {
+                        curve,
+                        points: fit_points(&pts),
+                    });
+                }
+                return Ok(Some(curves));
+            }
+            density *= 2;
         }
-        // Explicitly close each curve by copying the first point (exact match
-        // avoids near-zero chord length in NURBS interpolation).
-        curve_plus.push(curve_plus[0]);
-        curve_minus.push(curve_minus[0]);
-        push_curve(&curve_plus);
-        push_curve(&curve_minus);
-        return Ok(Some(curves));
     }
 
     // Otherwise the roots exist only over one or more angular WINDOWS — a
@@ -4045,9 +4155,13 @@ fn algebraic_cylinder_cylinder(
         return Ok(Some(curves));
     }
     // Rotate so index 0 starts a window, making each window contiguous despite
-    // the period wrap.
+    // the period wrap. A window starts after a sample without roots or after
+    // a hidden dip.
     let start = (0..n_samples)
-        .find(|&i| samples[i].is_some() && samples[(i + n_samples - 1) % n_samples].is_none())
+        .find(|&i| {
+            let prev = (i + n_samples - 1) % n_samples;
+            samples[i].is_some() && (samples[prev].is_none() || dip_after[prev].is_some())
+        })
         .unwrap_or(0);
     let mut i = 0;
     while i < n_samples {
@@ -4056,33 +4170,73 @@ fn algebraic_cylinder_cylinder(
             i += 1;
             continue;
         }
-        // Collect this contiguous window.
-        let mut window = Vec::new();
-        while i < n_samples {
-            let idx = (start + i) % n_samples;
-            let Some(roots) = samples[idx] else { break };
-            window.push((u_at(idx), roots));
+        // Measure this contiguous window on the 128-angle grid, up to the next
+        // sample without roots or hidden dip.
+        let first_u = u_at(idx);
+        let opening_dip = dip_after[(idx + n_samples - 1) % n_samples];
+        let mut count = 0;
+        let mut closing_dip = None;
+        while i < n_samples && samples[(start + i) % n_samples].is_some() {
+            closing_dip = dip_after[(start + i) % n_samples];
+            count += 1;
             i += 1;
+            if closing_dip.is_some() {
+                break;
+            }
         }
-        let (first_u, _) = window[0];
-        let (last_u, _) = window[window.len() - 1];
-        let step = TAU / n_samples as f64;
-        let u_open = tangency_u(first_u, first_u - step);
-        let u_close = tangency_u(last_u, last_u + step);
-        // At a tangency both roots coincide at -b/2a.
-        let tangency_point = |u: f64| c1.evaluate(u, -quadratic_at(u).0 / (2.0 * a_coeff));
-
-        let mut loop_pts: Vec<Point3> = Vec::with_capacity(window.len() * 2 + 3);
-        loop_pts.push(tangency_point(u_open));
-        for &(u, (v_plus, _)) in &window {
-            loop_pts.push(c1.evaluate(u, v_plus));
+        let last_u = first_u + step * (count - 1) as f64;
+        // The bisection's outer end is the dip itself when one bounds the
+        // window (`disc < 0` there), else the neighbouring sample.
+        let u_open = tangency_u(first_u, first_u - step + opening_dip.unwrap_or(0.0));
+        let u_close = tangency_u(last_u, last_u + closing_dip.unwrap_or(step));
+        // Sample the oval by `θ` with `u = mid − half·cos θ`: `θ = 0` and `π`
+        // are the two tangencies, where `v` has a square-root turn in `u`.
+        // There `disc ∝ sin²θ`, so `sign(sin θ)·√disc` is smooth in `θ`
+        // and an even `θ` grid resolves the turn the even `u` grid cut off
+        // (a narrow cutter's oval missed both walls by up to 2e-2). The oval
+        // still starts at the opening tangency and runs plus-branch out,
+        // minus-branch back.
+        let (mid, half) = (f64::midpoint(u_open, u_close), 0.5 * (u_close - u_open));
+        let oval_point = |theta: f64| {
+            let (sin_t, cos_t) = theta.sin_cos();
+            let u = half.mul_add(-cos_t, mid);
+            let (b_coeff, disc) = quadratic_at(u);
+            let root = disc.max(0.0).sqrt().copysign(sin_t);
+            c1.evaluate(u, (root - b_coeff) / (2.0 * a_coeff))
+        };
+        // Uniform `θ` parameters: the interpolant follows the smooth `θ`
+        // parameterization rather than chord length, and the density grows
+        // until the oval lies within `CYL_CYL_FIT_TARGET` of both cylinders.
+        // The count stays `2 mod 4`, so `θ = π/2` and `3π/2` are never fit
+        // parameters (knots). There the oval reaches the partner's generator
+        // through its extreme height, and when the axes meet that generator
+        // is where a primitive cylinder turned onto its side keeps its seam:
+        // the wall's chart certificate then exhausted its pair budget on the
+        // pieces meeting at a seam crossing exactly on a knot (the B7
+        // split-loop control and the oblique tunnel crossing failed on a
+        // 128-knot oval and passed on 130). `θ = 0` and `π`, the
+        // tangencies, stay samples.
+        let mut density = n_samples + 2;
+        loop {
+            let params: Vec<f64> = (0..=density).map(|k| k as f64 / density as f64).collect();
+            let mut pts: Vec<Point3> = params[..density]
+                .iter()
+                .map(|&f| oval_point(TAU * f))
+                .collect();
+            pts.push(pts[0]);
+            let Ok(curve) = crate::nurbs::fitting::interpolate_with_params(&pts, 3, &params) else {
+                break;
+            };
+            let worst = fit_deviation(&curve, pts.len());
+            if worst <= CYL_CYL_FIT_TARGET || density >= CYL_CYL_MAX_SAMPLES {
+                curves.push(IntersectionCurve {
+                    curve,
+                    points: fit_points(&pts),
+                });
+                break;
+            }
+            density = 2 * density - 2;
         }
-        loop_pts.push(tangency_point(u_close));
-        for &(u, (_, v_minus)) in window.iter().rev() {
-            loop_pts.push(c1.evaluate(u, v_minus));
-        }
-        loop_pts.push(loop_pts[0]);
-        push_curve(&loop_pts);
     }
 
     Ok(Some(curves))
@@ -6525,6 +6679,95 @@ mod tests {
                     assert!(
                         (radius - 3.0).abs() < 1e-3,
                         "bore r={bore_r}: breakout point at radius {radius} is off the r=3 shaft"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Every sampled cylinder-cylinder section lies within the B7 weld band
+    /// of both cylinders, so trimming vertices computed on either wall attach
+    /// to it. The 128-angle `u` grid this replaced cut the square-root turn
+    /// at each window's tangency off: the plate repro's bore × tunnel oval
+    /// strayed 2.3e-4 from the walls and a tilted r 0.4 cutter's oval 1.8e-2,
+    /// against a weld band of 1e-5. Both argument orders are read: each
+    /// cylinder is the sampled one once.
+    #[test]
+    fn sampled_cylinder_sections_stay_on_both_walls() {
+        use crate::traits::ParametricCurve;
+        let off = |c: &CylindricalSurface, p: Point3| {
+            let q = p - c.origin();
+            ((q - c.axis() * q.dot(c.axis())).length() - c.radius()).abs()
+        };
+        let cyl = |o: [f64; 3], a: [f64; 3], r: f64| {
+            CylindricalSurface::new(
+                Point3::new(o[0], o[1], o[2]),
+                Vec3::new(a[0], a[1], a[2]),
+                r,
+            )
+            .unwrap()
+        };
+        let bore = cyl([5.0, 5.0, -1.0], [0.0, 0.0, 1.0], 2.0);
+        let (s30, c30) = std::f64::consts::FRAC_PI_6.sin_cos();
+        let pairs = [
+            // Each wall meets the other over an angular window: one oval.
+            (
+                "bore × tunnel",
+                bore.clone(),
+                cyl([-1.0, 6.0, 2.0], [1.0, 0.0, 0.0], 1.2),
+            ),
+            // A tilted narrow cutter: windows on the bore, a full turn on it.
+            (
+                "bore × tilted r 0.4",
+                bore.clone(),
+                cyl([7.0, 3.0, -1.0], [0.0, 0.5f64.sin(), 0.5f64.cos()], 0.4),
+            ),
+            // The oblique r 0.8 cutter: two windows on the bore, two closed
+            // branches on the cutter.
+            (
+                "bore × oblique r 0.8",
+                bore,
+                cyl([5.0, 5.0, 2.3], [c30, s30, 0.0], 0.8),
+            ),
+            (
+                "shaft × r 2.9 bore",
+                cyl([0.0; 3], [0.0, 0.0, 1.0], 3.0),
+                cyl([0.0, 0.0, 15.0], [1.0, 0.0, 0.0], 2.9),
+            ),
+            // A drill 1e-3 short of internal tangency with a bar: two
+            // windows on the bar split by 0.028 rad, under the grid step.
+            (
+                "bar × near-tangent drill",
+                cyl([-30.0, 0.0, 0.0], [1.0, 0.0, 0.0], 10.0),
+                cyl([0.0, 3.0, -30.0], [0.0, 0.0, 1.0], 6.999),
+            ),
+        ];
+        for (name, a, b) in pairs {
+            for (first, second) in [(&a, &b), (&b, &a)] {
+                let curves = algebraic_cylinder_cylinder(first, second)
+                    .unwrap()
+                    .expect("non-parallel axes take the algebraic path");
+                assert!(!curves.is_empty(), "{name}: the cylinders meet");
+                if name == "bar × near-tangent drill" {
+                    // Two ovals on the bar, two closed branches on the drill;
+                    // one bridged loop is the defect.
+                    assert_eq!(curves.len(), 2, "{name}: the two loops stay apart");
+                }
+                for c in &curves {
+                    let (t0, t1) = c.curve.domain();
+                    let start = ParametricCurve::evaluate(&c.curve, t0);
+                    let end = ParametricCurve::evaluate(&c.curve, t1);
+                    assert!((start - end).length() < 1e-12, "{name}: a section closes");
+                    let worst = (0..=4000)
+                        .map(|i| {
+                            let t = (t1 - t0).mul_add(f64::from(i) / 4000.0, t0);
+                            let p = ParametricCurve::evaluate(&c.curve, t);
+                            off(first, p).max(off(second, p))
+                        })
+                        .fold(0.0_f64, f64::max);
+                    assert!(
+                        worst <= 2.0 * CYL_CYL_FIT_TARGET,
+                        "{name}: section strays {worst:e} from the walls"
                     );
                 }
             }
