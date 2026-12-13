@@ -130,6 +130,28 @@ impl Run {
             return None;
         }
         let frame = Frame3::from_normal(origin, axis).ok()?;
+        // A common transverse shift leaves the volume unchanged only
+        // when it slides the far end within its own plane. Keep the
+        // ordinary rounding gate for oblique caps, including stepped
+        // ends where just one of the remote faces is oblique.
+        for &fid in faces {
+            let n = normal(topo, fid)?;
+            if [u, -u, v, -v].contains(&n)
+                || n.normalize().ok()?.cross(frame.z).length() <= 8.0 * f64::EPSILON
+            {
+                continue;
+            }
+            let face = topo.face(fid).ok()?;
+            for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied())
+            {
+                for oe in topo.wire(wid).ok()?.edges() {
+                    let e = topo.edge(oe.edge()).ok()?;
+                    if feet.contains_key(&e.start()) || feet.contains_key(&e.end()) {
+                        common_shift = [false; 3];
+                    }
+                }
+            }
+        }
         Some(Self {
             frame,
             near,
@@ -172,8 +194,8 @@ impl Run {
                         let spacing = |x: f64| x.abs().next_up() - x.abs();
                         let endpoints = 0.5 * (spacing(p.0[i]) + spacing(foot.0[i]));
                         let projection = 8.0 * f64::EPSILON * span.0[i].abs();
-                        // Opposite rounding ties are harmless when all
-                        // rulings carry exactly the same shift on this axis.
+                        // Opposite rounding ties are harmless on perpendicular
+                        // caps with the same shift on every ruling.
                         if self.common_shift[i] {
                             endpoints + projection
                         } else {

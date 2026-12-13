@@ -301,3 +301,29 @@ fn coherent_opposite_rounding_ties_preserve_rigid_volume() {
     let actual = remus_operations::measure::solid_volume(&topo, solid, 0.001).unwrap();
     assert!((actual - 750_001.5).abs() <= 4e-9, "{actual}");
 }
+
+#[test]
+fn common_shift_changes_oblique_cap_volume() {
+    let mut topo = Topology::new();
+    let solid = make_box(&mut topo, 1e6, 1.0 / 128.0, 64.0).unwrap();
+    let delta = 1024.0_f64.next_up() - 1024.0;
+    let shear = 262_144.0;
+    let placement = Mat4([
+        [1.0, shear, 0.0, 0.0],
+        [4.0 * delta / 1e6, 1.0, 0.0, 1024.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    transform_solid(&mut topo, solid, &placement).unwrap();
+    for id in remus_topology::explorer::solid_vertices(&topo, solid).unwrap() {
+        let vertex = topo.vertex_mut(id).unwrap();
+        let p = vertex.point();
+        if p.x() > 0.5e6 {
+            vertex.set_point(Point3::new(p.x(), p.y().next_up(), p.z()));
+        }
+    }
+    // The determinant uses the five-spacing rise of the stored edges.
+    let expected = (1e6 - shear * (5.0 * delta)) * (64.0 / 128.0);
+    let actual = remus_operations::measure::solid_volume(&topo, solid, 0.001).unwrap();
+    assert!((actual - expected).abs() <= 1e-9, "{actual} vs {expected}");
+}
