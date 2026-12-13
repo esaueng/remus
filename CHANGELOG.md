@@ -6,6 +6,20 @@ historical predecessor-line records, retained for provenance. The
 
 ## Unreleased
 
+* **math:** Sphere–torus booleans at small scale find every section loop
+  (B38). The general analytic marcher sized its step, seed-merge radius and
+  fit residual for unit geometry. At 1e-3 the merge radius outgrew a radius
+  8e-3 sphere, so of the two loops where a torus tube pierces it only one
+  was marched: the fuse and sphere − torus cut came back Exact with a
+  same-sense edge and the torus kept whole, and a sibling pair's intersect
+  and cut came back invalid. The fit residual also sat outside the
+  holed-hemisphere mesher's radius-relative tolerance below scale 2e-3, and
+  the mesh opened. All three now follow the smaller carrier's size below
+  0.25 across; larger carriers keep their old values. At 1e-3, 22 of the
+  24 seed matrix cells build and mesh as at unit scale; the rest refuse,
+  typed. Stale ignores on four sphere–box, sphere–cone and sphere–torus
+  regressions that already pass are lifted.
+
 * **algo:** A sealed torus cavity survives a boolean that leaves it whole
   (#2304). A clip, boss or pocket beside a ring-shaped void used to return a
   valid one-shell body with the void filled in (395 mm³ of material for an

@@ -2482,6 +2482,10 @@ impl VRangeHint {
     }
 }
 
+/// Smallest initial march step of the general analytic marcher: ten times
+/// its adaptive minimum step, so the curvature halving keeps room to work.
+const MIN_SEED_MARCH_STEP: f64 = 1e-5;
+
 /// [`intersect_analytic_analytic_bounded`] with explicit band provenance.
 ///
 /// Identical except for one decision: a marched torus × cone/cylinder-wall
@@ -2536,7 +2540,21 @@ pub fn intersect_analytic_analytic_hinted(
         let p11 = surf_b(u_range_b.1, v_range_b.1);
         (p00 - p11).length()
     };
-    let char_size = diag_a.min(diag_b).max(0.1);
+    // The march step, seed-merge radius and fit residual follow the smaller
+    // carrier's own size, so a pair under 0.25 across marches as a scaled
+    // copy of a 0.25 pair. Fixed floors (a 0.1 size, a 0.005 step, a 1e-9
+    // residual) marched a sub-unit pair as unit geometry: at 1e-3 the
+    // seed-merge radius outgrew the whole sphere, so every seed of seed
+    // 1146's two sphere-torus loops collapsed into one and the second loop
+    // was never marched, and the fitted loops sat up to 7e-10 off a sphere
+    // of radius 8e-3, outside the 1.8e-10 the holed-hemisphere mesher
+    // allows (B38). Carriers at least 0.25 across keep every unit value. A
+    // degenerate (zero or non-finite) size keeps the old unit default.
+    let char_size = match diag_a.min(diag_b) {
+        size if size.is_finite() && size > 0.0 => size,
+        _ => 0.1,
+    };
+    let sub_unit = (char_size / 0.25).min(1.0);
 
     // Sample surface A on a grid. For each grid point, project it
     // analytically onto surface B to find the closest point, then check
@@ -2583,7 +2601,11 @@ pub fn intersect_analytic_analytic_hinted(
     // Aggressively deduplicate seeds — we only need 1-2 per intersection
     // branch. Scale dedup radius to ~2% of characteristic surface size
     // (at least 10× the march step size) to avoid redundant marches.
-    let march_step = (char_size * 0.02).clamp(0.005, 0.5);
+    // The floor only guards the marcher's own minimum step (`h_min`); every
+    // carrier at least 0.25 across keeps the step it always had.
+    let march_step = (char_size * 0.02).clamp(MIN_SEED_MARCH_STEP, 0.5);
+    // The fit residual follows the same size, down to the step floor's.
+    let fit_scale = sub_unit.max(MIN_SEED_MARCH_STEP / 0.005);
     let dedup_radius = march_step * 10.0;
     let mut unique_seeds = Vec::new();
     for coarse in &seeds {
@@ -2682,13 +2704,13 @@ pub fn intersect_analytic_analytic_hinted(
                             .max((p - surf_b(ub, vb)).length());
                         max_residual = max_residual.max(residual);
                         // Leave margin for interpolation changes in adjacent spans.
-                        bad |= residual > 0.25e-9;
-                        hard_bad |= residual > 1e-9;
+                        bad |= residual > 0.25e-9 * fit_scale;
+                        hard_bad |= residual > 1e-9 * fit_scale;
                     }
                     splits.push(bad);
                     hard_splits.push(hard_bad);
                 }
-                let accepted = max_residual <= 1e-9;
+                let accepted = max_residual <= 1e-9 * fit_scale;
                 if accepted {
                     let points = fit_points
                         .iter()
@@ -4999,6 +5021,9 @@ mod plane_torus_oracle_tests;
 
 #[cfg(test)]
 mod quartic_cycle_tests;
+
+#[cfg(test)]
+mod marcher_scale_tests;
 
 #[cfg(test)]
 mod torus_norm_tests {

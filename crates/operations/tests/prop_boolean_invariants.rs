@@ -2905,8 +2905,9 @@ fn b26_finding20_spherecone_wires() {
 /// `finding20_cutmesh`). The 2026-09-16 note that the fuse mesh was
 /// watertight no longer holds on main; the validator assert used to fail
 /// first and hid it.
+/// Un-ignored 2026-12-13: every oracle below, the watertight fuse mesh
+/// included, is green on main at `e1ddc04b8`; the ignore had gone stale.
 #[test]
-#[ignore = "open: sphere-cone wider-top fuse mesh opens, 3 boundary edges (B26 finding 20)"]
 fn b26_finding20_spherecone_sibling() {
     use remus_operations::primitives::{make_cone, make_sphere};
     let m = Mat4::translation(-1.0, -2.0, -1.5) * Mat4::rotation_z(std::f64::consts::FRAC_PI_2);
@@ -3391,8 +3392,13 @@ fn b26_finding_small_scale_cut_translation_variant() {
 /// fixes the kernel. Do NOT fix in the B26 proptest PR — filed as a new §B
 /// row.
 /// Minimized from `prop_random_curved_pair_identities` seed `ba404cb3`.
+/// Since 2026-12-13 every leg refuses at 1e-3, as at unit scale: the general
+/// analytic marcher's unit-sized step floors used to merge the section seeds
+/// of this sub-unit pair. No leg returns an invalid body any more
+/// (`b26_finding13_spheretorus_smallscale_refuses_cleanly` holds that); this
+/// test stays ignored until the pair builds.
 #[test]
-#[ignore = "open: small-scale sphere-torus invalid results (B26 finding 13)"]
+#[ignore = "open: small-scale sphere-torus refuses every leg, as at unit scale (B26 finding 13)"]
 fn b26_finding13_spheretorus_smallscale_invalid() {
     use remus_operations::primitives::{make_sphere, make_torus};
     let m =
@@ -3413,6 +3419,93 @@ fn b26_finding13_spheretorus_smallscale_invalid() {
     }
 }
 
+/// Finding 13 at 1e-3, offset (0,1,1): no leg returns Exact with an invalid
+/// body. Each one used to (the intersect and cut with six same-sense edges,
+/// wire self-intersections and a translation-variant volume) because the
+/// general analytic marcher floored its step and seed-merge radius for unit
+/// geometry, and at this scale the merge radius outgrew the whole pair. Every
+/// leg now refuses as it does at unit scale: typed, with the arena and both
+/// operands untouched.
+#[test]
+fn b26_finding13_spheretorus_smallscale_refuses_cleanly() {
+    use remus_operations::primitives::{make_sphere, make_torus};
+    let m =
+        Mat4::translation(0.0, 0.001, 0.001) * Mat4::rotation_x(3.0 * std::f64::consts::FRAC_PI_2);
+    for (scale, tag) in [(1.0, "unit"), (0.001, "1e-3")] {
+        let m = if scale < 1.0 {
+            m
+        } else {
+            Mat4::translation(0.0, 1.0, 1.0) * Mat4::rotation_x(3.0 * std::f64::consts::FRAC_PI_2)
+        };
+        for op in [BooleanOp::Fuse, BooleanOp::Intersect, BooleanOp::Cut] {
+            let label = format!("finding-13 {tag} {op:?}");
+            let mut topo = Topology::new();
+            let a = make_sphere(&mut topo, 2.0 * scale, 8).expect("valid sphere");
+            let b = make_torus(&mut topo, 2.0 * scale, 0.5 * scale, 16).expect("valid torus");
+            remus_operations::transform::transform_solid(&mut topo, b, &m)
+                .expect("placement applies");
+            let operands = remus_io::arena_io::serialize_solids(&topo, &[a, b]).unwrap();
+            let counts = [
+                topo.num_vertices(),
+                topo.num_edges(),
+                topo.num_faces(),
+                topo.num_shells(),
+                topo.num_solids(),
+            ];
+            match exact_boolean(&mut topo, op, a, b) {
+                Err(OperationsError::ExactOnlyUnattainable) => {}
+                other => panic!("{label}: expected a typed refusal, got {other:?}"),
+            }
+            let after = [
+                topo.num_vertices(),
+                topo.num_edges(),
+                topo.num_faces(),
+                topo.num_shells(),
+                topo.num_solids(),
+            ];
+            assert_eq!(after, counts, "{label}: rollback");
+            assert_eq!(
+                remus_io::arena_io::serialize_solids(&topo, &[a, b]).unwrap(),
+                operands,
+                "{label}: operands preserved"
+            );
+        }
+    }
+}
+
+/// Finding 13 at 1e-3, offset (0,2,1), cut leg: once ops-invalid (one
+/// inconsistent edge), it now builds the body unit scale builds: strict
+/// validity, a watertight mesh, translation invariance, and the unit-scale
+/// volume (33.2599) scaled by 1e-9 to a part in 1e5.
+#[test]
+fn b26_finding13_spheretorus_sibling_cut_matches_unit_scale() {
+    use remus_operations::primitives::{make_sphere, make_torus};
+    let mut volumes = Vec::new();
+    for scale in [1.0, 0.001] {
+        let m = Mat4::translation(0.0, 2.0 * scale, scale)
+            * Mat4::rotation_x(3.0 * std::f64::consts::FRAC_PI_2);
+        let mut topo = Topology::new();
+        let a = make_sphere(&mut topo, 2.0 * scale, 8).expect("valid sphere");
+        let b = make_torus(&mut topo, 2.0 * scale, 0.5 * scale, 16).expect("valid torus");
+        remus_operations::transform::transform_solid(&mut topo, b, &m).expect("placement applies");
+        let label = format!("finding-13-sib cut scale={scale}");
+        let c = exact_boolean(&mut topo, BooleanOp::Cut, a, b).expect("exact cut succeeds");
+        check_exact_quality(&c, &label).expect("exact quality");
+        check_valid_closed_oriented(&topo, c.solid, &label).expect("B-Rep fully valid");
+        check_watertight_mesh_scaled(&topo, c.solid, &label).expect("mesh watertight");
+        check_translation_invariant_scaled(&topo, c.solid, &label).expect("translation invariant");
+        let volume = remus_operations::measure::solid_volume(&topo, c.solid, 0.001 * scale)
+            .expect("exact volume");
+        volumes.push(volume / scale.powi(3));
+    }
+    assert!(
+        (volumes[0] - volumes[1]).abs() < 1e-5 * volumes[0],
+        "finding-13-sib cut: unit {} against 1e-3 {}",
+        volumes[0],
+        volumes[1]
+    );
+}
+
 /// Second pinned instance of finding 13 (2026-09-16): the same sphere–torus
 /// shapes at offset (0,2,1), where the legs fail DIFFERENTLY — the fuse
 /// B-Rep is fully valid yet tessellates open (453 boundary edges at the
@@ -3420,8 +3513,13 @@ fn b26_finding13_spheretorus_smallscale_invalid() {
 /// intersect leg refuses, and the cut is ops-invalid (1 inconsistent edge).
 /// Same owner row (B38): the cell, not the placement, is broken. Minimized
 /// from `prop_random_curved_pair_identities` (sibling of seed `ba404cb3`).
+/// Closed 2026-12-13: the general analytic marcher fitted the section loop
+/// to an absolute 1e-9 residual, loose for a 2e-3 sphere against the
+/// radius-relative tolerance its sphere mesher holds. With the residual sized
+/// from the carriers, the fuse meshes triangle for triangle as unit scale.
+/// The cut leg is held by
+/// `b26_finding13_spheretorus_sibling_cut_matches_unit_scale`.
 #[test]
-#[ignore = "open: sphere-torus sibling valid-fuse open mesh (B26 finding 13)"]
 fn b26_finding13_spheretorus_sibling_fuse() {
     use remus_operations::primitives::{make_sphere, make_torus};
     let m =
@@ -3450,8 +3548,9 @@ fn b26_finding13_spheretorus_sibling_fuse() {
 /// owner row (B38): the pair-cell, not the scale, is broken. No persisted
 /// proptest seed (shrinking aborted) — this repro is the retention.
 /// Minimized from `prop_random_curved_pair_identities`.
+/// Un-ignored 2026-12-13: both legs are valid and translation invariant on
+/// main at `e1ddc04b8`; the ignore had gone stale.
 #[test]
-#[ignore = "open: unit-scale sphere-torus invalid fuse/cut (B26 finding 13)"]
 fn b26_finding13_spheretorus_unit_invalid() {
     use remus_operations::primitives::{make_sphere, make_torus};
     let m = Mat4::translation(1.5, 2.0, 1.0) * Mat4::rotation_y(3.0 * std::f64::consts::FRAC_PI_2);
