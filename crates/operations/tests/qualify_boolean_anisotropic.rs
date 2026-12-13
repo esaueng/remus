@@ -287,3 +287,17 @@ fn one_spacing_taper_on_translated_sloping_rulings() {
     let expected = 1e6 * (1.0 + delta / 2.0);
     assert!((actual - expected).abs() <= 1e-9, "{actual}");
 }
+
+#[test]
+fn coherent_opposite_rounding_ties_preserve_rigid_volume() {
+    let mut topo = Topology::new();
+    let solid = make_box(&mut topo, 1_000_002.0, 1.0, 0.75).unwrap();
+    transform_solid(&mut topo, solid, &Mat4::translation(1.0, 0.0, 0.0)).unwrap();
+    let delta = 1024.0_f64.next_up() - 1024.0;
+    let placement = Mat4::translation(0.0, 1024.0, 0.0)
+        * Mat4::rotation_y(0.43)
+        * Mat4::rotation_z(delta / 2.0);
+    transform_solid(&mut topo, solid, &placement).unwrap();
+    let actual = remus_operations::measure::solid_volume(&topo, solid, 0.001).unwrap();
+    assert!((actual - 750_001.5).abs() <= 4e-9, "{actual}");
+}

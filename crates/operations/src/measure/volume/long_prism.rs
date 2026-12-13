@@ -75,6 +75,7 @@ struct Run {
     // A distant vertex must have one unambiguous ruling back to a near one.
     feet: BTreeMap<VertexId, Point3>,
     constant: [bool; 3],
+    common_shift: [bool; 3],
 }
 
 impl Run {
@@ -84,6 +85,8 @@ impl Run {
         let mut feet = BTreeMap::new();
         let mut walls = None;
         let mut constant = [true; 3];
+        let mut common_shift = [true; 3];
+        let mut reference = None;
         for eid in solid_edges(topo, solid).ok()? {
             let edge = topo.edge(eid).ok()?;
             let [a, b] = uses.get(&eid.index())?.as_slice() else {
@@ -99,7 +102,14 @@ impl Run {
                 (false, true) => (q, edge.start()),
                 _ => continue,
             };
+            // Compare all rulings in near-to-far order. A common shift of
+            // equal-length rulings translates the end without tapering it.
+            let span = topo.vertex(tip).ok()?.point() - foot;
+            let first = *reference.get_or_insert(span);
+            let same_length =
+                (span.length() - first.length()).abs() <= 8.0 * f64::EPSILON * first.length();
             for (i, fixed) in constant.iter_mut().enumerate() {
+                common_shift[i] &= same_length && (span.0[i] - first.0[i]) == 0.0;
                 *fixed &= (p.0[i] - q.0[i]) == 0.0;
             }
             // Exact equality up to sign and order. A taper, even one
@@ -125,6 +135,7 @@ impl Run {
             near,
             feet,
             constant,
+            common_shift,
         })
     }
 
@@ -161,7 +172,13 @@ impl Run {
                         let spacing = |x: f64| x.abs().next_up() - x.abs();
                         let endpoints = 0.5 * (spacing(p.0[i]) + spacing(foot.0[i]));
                         let projection = 8.0 * f64::EPSILON * span.0[i].abs();
-                        projection.max((endpoints - projection).next_down())
+                        // Opposite rounding ties are harmless when all
+                        // rulings carry exactly the same shift on this axis.
+                        if self.common_shift[i] {
+                            endpoints + projection
+                        } else {
+                            projection.max((endpoints - projection).next_down())
+                        }
                     };
                     !allowance.is_finite()
                         || !residual.0[i].is_finite()
