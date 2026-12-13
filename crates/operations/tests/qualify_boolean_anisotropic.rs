@@ -327,3 +327,20 @@ fn common_shift_changes_oblique_cap_volume() {
     let actual = remus_operations::measure::solid_volume(&topo, solid, 0.001).unwrap();
     assert!((actual - expected).abs() <= 1e-9, "{actual} vs {expected}");
 }
+
+#[test]
+fn shift_along_oblique_cap_keeps_rigid_precision() {
+    let mut topo = Topology::new();
+    let solid = make_box(&mut topo, 4_000_002.0, 1.0, 0.5).unwrap();
+    let delta = 1024.0_f64.next_up() - 1024.0;
+    let mut x_shear = Mat4::translation(1.0, 0.0, 0.0);
+    x_shear.0[0][2] = 8.0;
+    let mut y_shear = Mat4::identity();
+    y_shear.0[1][0] = delta / 2.0;
+    transform_solid(&mut topo, solid, &x_shear).unwrap();
+    let placement = Mat4::translation(0.0, 1024.0, 0.0) * Mat4::rotation_y(0.71) * y_shear;
+    transform_solid(&mut topo, solid, &placement).unwrap();
+    // Both shears have unit determinant. The cap contains the Y axis direction.
+    let actual = remus_operations::measure::solid_volume(&topo, solid, 0.001).unwrap();
+    assert!((actual - 2_000_001.0).abs() <= 4e-9, "{actual}");
+}

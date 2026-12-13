@@ -147,7 +147,12 @@ impl Run {
                 for oe in topo.wire(wid).ok()?.edges() {
                     let e = topo.edge(oe.edge()).ok()?;
                     if feet.contains_key(&e.start()) || feet.contains_key(&e.end()) {
-                        common_shift = [false; 3];
+                        // A shift along a coordinate axis tangent to
+                        // this cap still slides within its plane. Require
+                        // exact tangency on every incident oblique cap.
+                        for (i, shared) in common_shift.iter_mut().enumerate() {
+                            *shared &= n.0[i] == 0.0;
+                        }
                     }
                 }
             }
@@ -194,8 +199,8 @@ impl Run {
                         let spacing = |x: f64| x.abs().next_up() - x.abs();
                         let endpoints = 0.5 * (spacing(p.0[i]) + spacing(foot.0[i]));
                         let projection = 8.0 * f64::EPSILON * span.0[i].abs();
-                        // Opposite rounding ties are harmless on perpendicular
-                        // caps with the same shift on every ruling.
+                        // Allow opposite rounding ties only for a common
+                        // shift compatible with every remote cap.
                         if self.common_shift[i] {
                             endpoints + projection
                         } else {
