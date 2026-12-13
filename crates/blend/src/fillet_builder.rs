@@ -445,8 +445,37 @@ impl<'a> FilletBuilder<'a> {
         let mut blend_face_origins: Vec<(FaceId, Vec<FaceId>)> = Vec::new();
         let mut face_replacements: DetHashMap<FaceId, FaceId> = DetHashMap::default();
         let mut regular_results: Vec<&StripeResult> = Vec::new();
+        // Index possible bore rounds once so batches of unrelated caps
+        // do not have to scan every stripe for each end.
+        let mut walking_by_face: DetHashMap<FaceId, Vec<(&Stripe, FaceId)>> = DetHashMap::default();
+        for sr in &stripe_results {
+            let stripe = &sr.stripe;
+            if stripe.spine.is_closed() && matches!(stripe.surface, FaceSurface::Nurbs(_)) {
+                for (face, other) in [(stripe.face1, stripe.face2), (stripe.face2, stripe.face1)] {
+                    walking_by_face
+                        .entry(face)
+                        .or_default()
+                        .push((stripe, other));
+                }
+            }
+        }
         for sr in &stripe_results {
             if let Some(rim) = closed_rim_info(topo, &sr.stripe)? {
+                // Check the two proposed contacts together before the cap
+                // assembler sees an already rounded opening. Its general
+                // obstruction check alone does not include the bore margin.
+                for &(stripe, other) in walking_by_face.get(&rim.wall_face).into_iter().flatten() {
+                    if let Some(section) = stripe.sections.first() {
+                        crate::closed_walk::cross_drill::recheck_ends(
+                            topo,
+                            stripe,
+                            rim.wall_face,
+                            other,
+                            section.radius,
+                            Some((rim.plate_circle.center(), rim.wall_circle.center())),
+                        )?;
+                    }
+                }
                 match assemble_closed_rim(topo, &sr.stripe, &rim, &mut face_replacements) {
                     Ok(band) => {
                         blend_face_ids.push(band);
@@ -2598,6 +2627,7 @@ pub(crate) fn assemble_closed_walking_rim(
                 current,
                 other,
                 section.radius,
+                None,
             )?;
         }
     }

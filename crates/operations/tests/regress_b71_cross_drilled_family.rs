@@ -634,8 +634,17 @@ fn saddle_fold_refuses_atomically() {
 
 #[test]
 fn cap_and_bore_setbacks_must_fit_together() {
+    check_cap_pair(2.7, false);
+}
+
+#[test]
+fn cap_and_bore_respect_clearance_margin_in_both_orders() {
+    check_cap_pair(3.000_000_1, true);
+}
+
+fn check_cap_pair(height: f64, margin: bool) {
     use remus_topology::edge::EdgeCurve;
-    let (topo, solid) = drilled_shaft(3.0, 2.7, 1.0, 0.0);
+    let (topo, solid) = drilled_shaft(3.0, height, 1.0, 0.0);
     let rim = first_cylinder_rim(&topo, solid);
     let cap = remus_topology::explorer::solid_edges(&topo, solid)
         .unwrap()
@@ -653,8 +662,8 @@ fn cap_and_bore_setbacks_must_fit_together() {
             matches!(
                 err,
                 remus_operations::OperationsError::Blend(
-                    remus_operations::blend_ops::BlendError::CliffEncountered { .. }
-                )
+                    remus_operations::blend_ops::BlendError::CliffEncountered { margin_only, .. }
+                ) if margin_only == margin
             ),
             "{edges:?}: {err}"
         );
@@ -662,8 +671,21 @@ fn cap_and_bore_setbacks_must_fit_together() {
             before,
             remus_io::arena_io::serialize_solid(&live, solid).unwrap()
         );
-        // The same two setbacks at 0.15 leave a 0.05 strip of shaft wall.
+        // The same two setbacks at 0.15 leave at least a 0.05 strip of shaft wall.
         remus_operations::blend_ops::fillet_v2(&mut live, solid, &edges, 0.15)
             .expect("separated cap and bore");
     }
+}
+
+#[test]
+fn regular_saddle_near_fold_still_rounds() {
+    let (mut topo, solid) = drilled_shaft(3.0, 12.0, 1.0, 0.0);
+    let rim = first_cylinder_rim(&topo, solid);
+    let result = remus_operations::blend_ops::fillet_v2(&mut topo, solid, &[rim], 0.877)
+        .expect("regular saddle below fold");
+    assert!(
+        remus_operations::validate::validate_solid(&topo, result.solid)
+            .unwrap()
+            .is_valid()
+    );
 }

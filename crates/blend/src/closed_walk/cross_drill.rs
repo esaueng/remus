@@ -156,6 +156,21 @@ fn regular(net: &Net, depth: u8) -> bool {
     if consistent || depth == 0 {
         return consistent;
     }
+    // The arc spans the whole section, while v initially spans just
+    // one station interval. Refine u first, then alternate both axes.
+    if depth <= 8 && depth.is_multiple_of(2) {
+        let halves = net.map(|[a, b, c, d]| {
+            let ab = midpoint(a, b);
+            let bc = midpoint(b, c);
+            let cd = midpoint(c, d);
+            let abc = midpoint(ab, bc);
+            let bcd = midpoint(bc, cd);
+            let mid = midpoint(abc, bcd);
+            ([a, ab, abc, mid], [mid, bcd, cd, d])
+        });
+        return regular(&halves.map(|h| h.0), depth - 1)
+            && regular(&halves.map(|h| h.1), depth - 1);
+    }
     // Tighten the tangent cones by bisecting the quadratic in u.
     let left = std::array::from_fn(|i| midpoint(net[0][i], net[1][i]));
     let right = std::array::from_fn(|i| midpoint(net[1][i], net[2][i]));
@@ -172,13 +187,25 @@ fn regular_band(fit: &ClosedWalkFit) -> bool {
             return true;
         }
         let origin = points[0][j];
-        let net = std::array::from_fn(|row| {
+        let mut net: Net = std::array::from_fn(|row| {
             std::array::from_fn(|k| {
                 let w = weights[row][j + k];
                 ((points[row][j + k] - origin) * w, w)
             })
         });
-        regular(&net, 5)
+        // This fit uses one uniform cubic segment with doubled interior
+        // knots. Insert each boundary once in homogeneous coordinates:
+        // the shared Bezier endpoint is the midpoint of the adjacent
+        // poles. The two clamped endpoints are already interpolated.
+        for row in &mut net {
+            if j > 0 {
+                row[0] = midpoint(row[0], row[1]);
+            }
+            if j + 4 < points[0].len() {
+                row[3] = midpoint(row[2], row[3]);
+            }
+        }
+        regular(&net, 13)
     })
 }
 
@@ -407,6 +434,7 @@ pub fn recheck_ends(
     current: FaceId,
     other: FaceId,
     radius: f64,
+    cap: Option<(Point3, Point3)>,
 ) -> Result<(), BlendError> {
     let outer = topo.face(current)?;
     let inner = topo.face(other)?;
@@ -428,7 +456,14 @@ pub fn recheck_ends(
         .cross(stock.axis());
     let d = bore.origin() - stock.origin();
     let foot = d - bore.axis() * (d.dot(x) / bore.axis().dot(x));
-    let clearance = end_clearance(topo, outer, stock, foot)?.unwrap_or(0.0);
+    let clearance = if let Some((plate, contact)) = cap {
+        // Measure toward the selected end even if its new contact
+        // has crossed the bore centre. Both seed orders see this cap.
+        let side = (plate - stock.origin() - foot).dot(stock.axis()).signum();
+        side * (contact - stock.origin() - foot).dot(stock.axis())
+    } else {
+        end_clearance(topo, outer, stock, foot)?.unwrap_or(0.0)
+    };
     check_ends(
         stock,
         bore,
