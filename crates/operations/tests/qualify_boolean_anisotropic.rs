@@ -239,3 +239,32 @@ fn translated_vertex_taper_is_still_resolved() {
         "{actual}"
     );
 }
+
+#[test]
+fn constant_coordinate_on_only_one_side_preserves_taper() {
+    let mut topo = Topology::new();
+    let solid = make_box(&mut topo, 1e6, 1.0, 1.0).unwrap();
+    transform_solid(&mut topo, solid, &Mat4::rotation_z(5e-16)).unwrap();
+    for id in remus_topology::explorer::solid_vertices(&topo, solid).unwrap() {
+        let vertex = topo.vertex_mut(id).unwrap();
+        let p = vertex.point();
+        if p.x() > 0.5e6 && p.y() > 0.5 {
+            vertex.set_point(Point3::new(p.x(), 1.0, p.z()));
+        }
+    }
+    let actual = remus_operations::measure::solid_volume(&topo, solid, 0.001).unwrap();
+    // The lower edge rises by 5e-10 while the upper edge stays level.
+    let expected = 1e6 * (1.0 - 5e-10 / 2.0);
+    assert!((actual - expected).abs() <= 1e-9, "{actual}");
+}
+
+#[test]
+fn translated_small_axial_component_keeps_small_feature_precision() {
+    let mut topo = Topology::new();
+    let solid = make_box(&mut topo, 1e6, 1.25, 0.75).unwrap();
+    let placement =
+        Mat4::translation(0.0, 0.0, 3.0) * Mat4::rotation_z(0.71) * Mat4::rotation_y(1e-8);
+    transform_solid(&mut topo, solid, &placement).unwrap();
+    let actual = remus_operations::measure::solid_volume(&topo, solid, 0.001).unwrap();
+    assert!((actual - 937_500.0).abs() <= 4e-9, "{actual}");
+}

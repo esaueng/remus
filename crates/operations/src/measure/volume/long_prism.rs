@@ -74,6 +74,7 @@ struct Run {
     near: f64,
     // A distant vertex must have one unambiguous ruling back to a near one.
     feet: BTreeMap<VertexId, Point3>,
+    constant: [bool; 3],
 }
 
 impl Run {
@@ -82,6 +83,7 @@ impl Run {
         let uses = edge_to_face_map_for_faces(topo, faces).ok()?;
         let mut feet = BTreeMap::new();
         let mut walls = None;
+        let mut constant = [true; 3];
         for eid in solid_edges(topo, solid).ok()? {
             let edge = topo.edge(eid).ok()?;
             let [a, b] = uses.get(&eid.index())?.as_slice() else {
@@ -97,6 +99,9 @@ impl Run {
                 (false, true) => (q, edge.start()),
                 _ => continue,
             };
+            for (i, fixed) in constant.iter_mut().enumerate() {
+                *fixed &= (p.0[i] - q.0[i]) == 0.0;
+            }
             // Exact equality up to sign and order. A taper, even one
             // within angular tolerance, must not become an extrusion.
             let (n, m) = (normal(topo, *a)?, normal(topo, *b)?);
@@ -115,7 +120,12 @@ impl Run {
             return None;
         }
         let frame = Frame3::from_normal(origin, axis).ok()?;
-        Some(Self { frame, near, feet })
+        Some(Self {
+            frame,
+            near,
+            feet,
+            constant,
+        })
     }
 
     fn point(&self, topo: &Topology, id: VertexId) -> Option<Vec3> {
@@ -133,16 +143,25 @@ impl Run {
             let residual = span - f.z * span.dot(f.z);
             if radius(p) < GAIN * radius(foot)
                 || (0..3).any(|i| {
-                    // A translation must not mask a resolved displacement.
-                    // Only an exactly constant coordinate has no displacement
-                    // to lose. There, cancellation in the wall-normal cross
-                    // product can tilt the computed axis by a few ulps.
-                    let scale = if span.0[i] == 0.0 {
-                        span.length()
+                    // Cancellation in the wall-normal cross product can tilt
+                    // an axis out of a coordinate plane. Allow that error only
+                    // if every ruling preserves this coordinate. A single
+                    // level edge opposite a sloping one can be a taper.
+                    let allowance = if self.constant[i] {
+                        8.0 * f64::EPSILON * span.length()
+                    } else if f.z.0[i] == 0.0 {
+                        0.0
                     } else {
-                        span.0[i].abs()
+                        // Subtraction sees the rounding of both stored ends.
+                        // Budget half a spacing per end, separately from the
+                        // relative error of projecting the displacement.
+                        let spacing = |x: f64| x.abs().next_up() - x.abs();
+                        0.5 * (spacing(p.0[i]) + spacing(foot.0[i]))
+                            + 8.0 * f64::EPSILON * span.0[i].abs()
                     };
-                    !residual.0[i].is_finite() || residual.0[i].abs() > 8.0 * f64::EPSILON * scale
+                    !allowance.is_finite()
+                        || !residual.0[i].is_finite()
+                        || residual.0[i].abs() > allowance
                 })
             {
                 return None;
