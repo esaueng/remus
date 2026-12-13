@@ -10,64 +10,138 @@ Exact B-Rep solid modeling kernel for Rust and WebAssembly.
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org/)
 [![unsafe denied](https://img.shields.io/badge/unsafe-denied-success.svg)](#why-a-cad-kernel)
 
-**[Kernel contract](#kernel-contract)** · **[Architecture](#architecture)** · **[Performance](#performance)** · **[Getting started](#getting-started)** · **[Known limitations](#known-limitations)** · **[Contributing](./CONTRIBUTING.md)**
+**[Getting started](#getting-started)** · **[Kernel contract](#kernel-contract)** · **[Architecture](#architecture)** · **[Performance](#performance)** · **[Known limitations](#known-limitations)** · **[Contributing](./CONTRIBUTING.md)**
 
 </div>
 
-One exact-geometry engine, from Rust and from JavaScript. Cut a solid, measure it, export it.
+Build solids, cut and join them, measure the result, and exchange models
+through STEP. Rust and JavaScript use the same geometry engine. You can
+tessellate a solid for display while keeping its exact surfaces for editing.
+
+## Getting Started
+
+The examples use the [2026.2.2 Git snapshot](https://github.com/esaueng/remus/commit/8f5a27161fd0a95d845eceae8b9aefde046bb383).
+Use the Git instructions until your registry lists that version.
+[Registry installation](#packages) uses the same API.
+
+| Component | Git package | Registry package |
+| --- | --- | --- |
+| [Rust](#as-a-rust-dependency) | `remus-kernel` | `remus-kernel` on crates.io |
+| [JavaScript kernel](#javascript-and-webassembly) | `remus-wasm` | `@esaueng/remus` on npm |
+| JavaScript file translators | `remus-wasm-io` | `@esaueng/remus-io` on npm |
+
+Both examples cut a quarter-cylinder from the corner of a 30 × 20 × 10 mm
+block. The cylinder axis passes through the origin at one corner of the
+block. Both programs print the remaining volume, **5803.65 mm³**.
+
+### As a Rust dependency
+
+Add the following dependency to `Cargo.toml`. The package is `remus-kernel`
+and the Rust import is `remus`. The crate named `remus` on crates.io belongs
+to an unrelated project.
+
+```toml
+[dependencies]
+remus = { package = "remus-kernel", git = "https://github.com/esaueng/remus", rev = "8f5a27161fd0a95d845eceae8b9aefde046bb383" }
+```
+
+Save this as `src/main.rs` and run `cargo run`. The STEP document is a string.
 
 ```rust
 use remus::prelude::*;
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let mut model = Model::new();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut model = Model::new();
+    let block = model.make_box(30.0, 20.0, 10.0)?;
+    let cutter = model.make_cylinder(5.0, 15.0)?;
+    let cut = model.cut(block, cutter)?;
+    assert_eq!(cut.quality, BooleanQuality::Exact);
 
-// Primitives are anchored at the origin, so this cylinder rounds off the
-// block's corner. Transform it first to place the cut elsewhere.
-let block = model.make_box(30.0, 20.0, 10.0)?;
-let cutter = model.make_cylinder(5.0, 15.0)?;
-let notched = model.cut(block, cutter)?;
-
-// Every policy-aware boolean discloses whether its result stayed exact.
-assert_eq!(notched.quality, BooleanQuality::Exact);
-let volume = model.volume(notched.solid, 0.1)?;
-let step = model.write_step(&[notched.solid])?;
-
-assert!(volume > 0.0);
-assert!(step.starts_with("ISO-10303-21;"));
-# Ok(())
-# }
+    let volume = model.volume(cut.solid, 0.1)?;
+    let step = model.write_step(&[cut.solid])?;
+    assert!(step.starts_with("ISO-10303-21;"));
+    println!("{volume:.2} mm³");
+    Ok(())
+}
 ```
+
+### JavaScript and WebAssembly
+
+From a Node.js project, fetch the two prebuilt packages into a new sibling
+directory. If you already have that revision checked out in `../remus`,
+run only the `npm install` command.
+
+```sh
+git clone --filter=blob:none --no-checkout --single-branch https://github.com/esaueng/remus.git ../remus
+git -C ../remus sparse-checkout set crates/wasm/pkg crates/wasm-io/pkg
+git -C ../remus checkout --detach 8f5a27161fd0a95d845eceae8b9aefde046bb383
+npm install --install-links ../remus/crates/wasm/pkg ../remus/crates/wasm-io/pkg
+```
+
+Save this as `example.mjs` and run `node example.mjs`. The kernel owns the
+solid. The translator receives its serialized geometry and returns STEP
+bytes as a `Uint8Array`.
 
 ```js
 import { RemusKernel } from 'remus-wasm';
 import { RemusIo } from 'remus-wasm-io';
 
 const kernel = new RemusKernel();
-
-// Primitives are anchored at the origin, so this cylinder rounds off the
-// block's corner. Use `transformSolid` to place it somewhere else.
-const block = kernel.makeBox(30, 20, 10);
-const cutter = kernel.makeCylinder(5, 15);
-const cut = kernel.cutDetailed(block, cutter);
-if (cut.status === 'error') {
-  throw new Error(`${cut.code}: ${cut.details.message}`);
-}
-const notched = cut.value;
-const vol = kernel.volume(notched, 0.1);
-
-// File formats live in a separate translator module, loaded only around
-// import and export. Bodies cross between the two as exact arena documents.
 const io = new RemusIo();
-const step = io.exportStep(kernel.serializeSolids(Uint32Array.of(notched))); // Uint8Array
+try {
+  const block = kernel.makeBox(30, 20, 10);
+  const cutter = kernel.makeCylinder(5, 15);
+  const cut = kernel.cutDetailed(block, cutter);
+  if (cut.status === 'error') {
+    throw new Error(`${cut.code}: ${cut.details.message}`);
+  }
+
+  const volume = kernel.volume(cut.value, 0.1);
+  const bodies = kernel.serializeSolids(Uint32Array.of(cut.value));
+  const step = io.exportStep(bodies);
+  console.log(`${volume.toFixed(2)} mm³`, step.byteLength, 'STEP bytes');
+} finally {
+  io.free();
+  kernel.free();
+}
 ```
+
+For browser builds, enable WebAssembly imports in your bundler. Applications
+that only model and measure solids can omit the translator package.
+
+### Packages
+
+Once crates.io lists `remus-kernel` **2026.2.2**, replace the Git dependency
+in `Cargo.toml` with the following entry.
+
+```toml
+[dependencies]
+remus = { package = "remus-kernel", version = "=2026.2.2" }
+```
+
+Once both npm packages are available, install the matching pair and replace
+the two import lines in the JavaScript example.
+
+```sh
+npm install --save-exact @esaueng/remus@2026.2.2 @esaueng/remus-io@2026.2.2
+```
+
+```js
+import { RemusKernel } from '@esaueng/remus';
+import { RemusIo } from '@esaueng/remus-io';
+```
+
+Keep the kernel and translator at the same version. If a cached snapshot
+reports `build_mismatch` after an upgrade, replay the modeling history.
+See [kernel snapshots](docs/kernel-snapshots.md), the
+[versioning policy](docs/VERSIONING.md), and the [changelog](CHANGELOG.md).
 
 ## Why a CAD kernel?
 
 Remus is a B-Rep solid modeling kernel written from scratch in Rust. It targets
 WebAssembly, so the same kernel runs in the browser and on the desktop.
-`unsafe` is denied by lint, as are `unwrap` and `panic`. Every public operation
-returns a `Result`.
+The workspace denies `unsafe` by lint. Fallible operations in the Rust
+facade return `Result`.
 
 Parametric CAD in the browser has long meant choosing between proprietary
 kernels and large C++ codebases compiled to WASM. Remus exists to be the third
@@ -76,10 +150,10 @@ Apache-2.0 license. It is maintained by Esau Engineering as the Apache-2.0
 continuation of an upstream kernel that relicensed at v3 — see
 [Provenance](#provenance) for how that boundary is enforced.
 
-The geometry is exact. Booleans run on analytic and NURBS surfaces and keep
-those surfaces through the operation, so a cylinder stays a cylinder instead of
-becoming a bag of triangles. That keeps face counts low and round-trips
-lossless.
+Booleans operate on analytic and NURBS surfaces. An exact cut can preserve
+a cylindrical face as a cylinder all the way to STEP export. Check the
+operation’s reported quality and the [known limitations](#known-limitations)
+when deciding which results to accept.
 
 Remus's canonical modeling convention is **millimetres for length** and
 **radians for angle**. The kernel does not attach units to scalar values or
@@ -243,7 +317,7 @@ and CI enforces the boundaries with `scripts/check-boundaries.sh`.
 | L4    | `remus-wasm`       | JavaScript API via wasm-bindgen, with batch execution, checkpoint/restore, and reproduction bundles |
 | L4    | `remus-wasm-io`    | JavaScript file-format translators as a separate module; bodies cross to and from the kernel as exact arena documents |
 | L4    | `remus-render`     | Offscreen wgpu rendering to a color image plus a face-id buffer. Optional, nothing depends on it    |
-| L5    | `remus`            | Native Rust facade: owned model session, explicit operation policy, curated modeling and I/O API  |
+| L5    | `remus-kernel`     | Native Rust facade imported as `remus`, with a model session, operation policy, modeling and I/O API |
 
 The layer DAG is a program invariant: preserving it is a constraint on every
 change, and a violation fails CI (the `Layer boundaries` check of Repository Policy).
@@ -389,41 +463,7 @@ error without changing the model or saved checkpoints. Use
 Existing snapshots remain restorable at the limit, and discarded IDs are
 never reused.
 
-## Getting Started
-
-### Packages
-
-The first coordinated registry release is being prepared. Check the
-[release checklist](docs/production-readiness/release-checklist.md) and
-[release policy](docs/production-readiness/fork-maintenance.md) for the
-publication requirements. Until the registries show the approved version,
-build from source.
-
-| Registry | Package | Purpose |
-| --- | --- | --- |
-| crates.io | `remus-kernel` | Rust facade, imported as `remus` |
-| npm | `@esaueng/remus` | Modeling kernel |
-| npm | `@esaueng/remus-io` | File-format translators |
-
-Use matching versions of both npm packages. The Git snapshots under
-`crates/wasm/pkg` and `crates/wasm-io/pkg` keep their existing names for
-OpenZCAD. The registry build creates scoped copies from the same binaries.
-
-### As a Rust dependency
-
-```toml
-[dependencies]
-remus = { git = "https://github.com/esaueng/remus", package = "remus-kernel" }
-```
-
-Pin a revision (`rev = "..."`) for reproducible builds. Existing Git
-dependencies must add the `package` field shown above. The facade
-package is named `remus-kernel` (the `remus` crate on crates.io is an unrelated
-project); its library is still imported as `remus`.
-
-The [Remus versioning policy](docs/VERSIONING.md) defines the
-`YYYY.RELEASE.PATCH` numbers in source manifests and future releases. A version
-in this repository does not imply that an artifact has been published.
+## Development
 
 ### Building from source
 
@@ -474,8 +514,9 @@ python3 scripts/check-apache-replay-provenance.py   # provenance ledger integrit
 
 Maintainers should use the
 [production-readiness audit](docs/production-readiness/audit.md),
-[stability matrix](docs/production-readiness/stability-matrix.md), and
-[release checklist](docs/production-readiness/release-checklist.md) before
+[stability matrix](docs/production-readiness/stability-matrix.md),
+[release checklist](docs/production-readiness/release-checklist.md), and
+[release policy](docs/production-readiness/fork-maintenance.md) before
 cutting an artifact. The checklist is validation guidance and does not grant
 authority to publish.
 
