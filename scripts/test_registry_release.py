@@ -3,11 +3,13 @@ import base64
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
@@ -200,6 +202,51 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn("timeout-minutes: 240", publish)
         self.assertLess(publish.index("test \"$HAS_NPM\""), publish.index("--publish crates"))
         self.assertLess(publish.index("--publish crates"), publish.index("--publish npm"))
+
+    def test_rehearsal_selects_only_a_reviewed_main_revision(self):
+        workflow = Path(".github/workflows/registry-release.yml").read_text()
+        prepare, publish = workflow.split("\n  publish:\n")
+        self.assertIn("github.ref_protected && inputs.rehearsal_sha == ''", publish)
+        self.assertNotIn("REHEARSAL_SHA", publish)
+        self.assertIn("if: inputs.rehearsal_sha != ''", prepare)
+        self.assertIn("PUBLISH: ${{ inputs.publish }}", prepare)
+        self.assertIn("REHEARSAL_SHA: ${{ inputs.rehearsal_sha }}", prepare)
+        self.assertLess(prepare.index("git switch"), prepare.index("python3 scripts/registry_release.py"))
+        step = prepare.split("        shell: bash\n        run: |\n", 1)[1].split("\n      - ", 1)[0]
+        # Exercise the actual runner script without switching the developer's checkout.
+        git = """
+        git() {
+          case "$*" in
+            "rev-list --first-parent $GITHUB_SHA") printf '%s\\n' "$GITHUB_SHA" "$CANDIDATE" ;;
+            "diff --quiet $GITHUB_SHA $CANDIDATE -- scripts/registry_release.py scripts/publish_registry.py")
+              test "$CHANGED" = no ;;
+            "switch --detach $CANDIDATE") echo switched ;;
+            "rev-parse HEAD") echo "$CHECKED_OUT" ;;
+            *) return 42 ;;
+          esac
+        }
+        """
+        candidate = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary"
+
+            def run(sha, publish="false", changed="no", head=candidate):
+                return subprocess.run(
+                    ["bash", "-eo", "pipefail", "-c", git + textwrap.dedent(step)], cwd=tmp,
+                    env=dict(os.environ, GITHUB_SHA="b"*40, CANDIDATE=candidate, REHEARSAL_SHA=sha,
+                             PUBLISH=publish, CHANGED=changed, CHECKED_OUT=head, GITHUB_STEP_SUMMARY=str(summary)),
+                    capture_output=True, text=True)
+
+            for result in (run("main"), run("c" * 40), run(candidate, publish="true"),
+                           run(candidate, changed="yes")):
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("switched", result.stdout)
+            self.assertNotEqual(run(candidate, head="b" * 40).returncode, 0)
+            self.assertFalse(summary.exists())
+            result = run(candidate)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("switched", result.stdout)
+            self.assertIn(candidate, summary.read_text())
 
 
 class PublicationTest(unittest.TestCase):

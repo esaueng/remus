@@ -140,7 +140,14 @@ can be supplied for rehearsal before the tag exists.
    python3 scripts/publish_registry.py "$TAG_NAME"
    ```
 
-2. Dispatch with publication disabled. Inspect `registry-packages`, its
+2. Dispatch from protected `main` with publication disabled. Leave
+   `rehearsal_sha` empty to validate the dispatch commit. If main advanced
+   after the package refresh, enter the full SHA of the reviewed refresh
+   commit. It must be on main's first-parent history and use the same
+   archive and registry verification scripts. Record the source SHA from
+   the job summary alongside the dispatch SHA. A historical rehearsal
+   cannot publish and does not qualify a newer commit for release.
+   Inspect `registry-packages`, its
    SHA256SUMS, the 15 crate archives and two scoped tarballs. The workspace
    tools are private. Rust archives must include LICENSE-APACHE and NOTICE
    and exclude the generated WASM. Check the installed tarballs in a fresh
@@ -154,7 +161,8 @@ can be supplied for rehearsal before the tag exists.
    arrangements. Check any prior release and record the recovery decision.
    No placeholder uploads.
 4. Only after release authorization, tag that exact commit and dispatch
-   from the same main SHA with publication enabled. Confirm the rebuilt
+   from the same main SHA with publication enabled and `rehearsal_sha`
+   empty. Confirm the rebuilt
    checksums in the new run before approving the environment. The workflow
    verifies the tag, checks the main CI result, compares a fresh Cargo dry run
    byte for byte against the reviewed crates and attests the archive checksums.
