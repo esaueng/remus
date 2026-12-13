@@ -19,7 +19,6 @@ fn anisotropic_through_tool_preserves_local_material() {
 }
 
 #[test]
-#[ignore = "open: world-coordinate volume loses small-feature precision on rotated long bodies"]
 fn anisotropic_world_volume_resolves_small_feature_scale() {
     check_anisotropic_material(true);
 }
@@ -144,4 +143,69 @@ fn check_anisotropic_material(strict_world_volume: bool) {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Isolate measurement from clipping. Check each principal long axis and
+/// compare with the dimensions as authored, before any vertex was rounded.
+#[test]
+fn slender_box_volume_under_independent_rigid_placements() {
+    for s in [1e-3, 1.0, 1e3] {
+        let shift = Mat4::translation(3.0 * s, -7.0 * s, 5.0 * s);
+        let rotation = Mat4::rotation_z(-0.71) * Mat4::rotation_x(0.48) * Mat4::rotation_y(0.29);
+        for placement in [Mat4::identity(), shift, rotation, shift * rotation] {
+            for [x, y, z] in [[1e6, 1.25, 0.75], [0.75, 1e6, 1.25], [1.25, 0.75, 1e6]] {
+                let mut topo = Topology::new();
+                let blank = make_box(&mut topo, x * s, y * s, z * s).unwrap();
+                transform_solid(&mut topo, blank, &placement).unwrap();
+                let actual =
+                    remus_operations::measure::solid_volume(&topo, blank, 0.001 * s).unwrap();
+                let expected = x * y * z * s.powi(3);
+                // Same absolute budget as a 0.001 × 0.4 through-feature.
+                assert!(
+                    (actual - expected).abs() <= 1e-5 * 0.0004 * s.powi(3),
+                    "dims={x},{y},{z} scale={s} placement={placement:?}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+}
+
+/// Place an already-cut or fused solid so that the rotated clipping path
+/// cannot supply the answer. The two tool protrusions together equal the
+/// overlap, and changing the display deflection must preserve that delta.
+#[test]
+fn placed_feature_volume_tracks_the_cube_of_scale() {
+    for (op, sign) in [(BooleanOp::Fuse, 1.0), (BooleanOp::Cut, -1.0)] {
+        let mut topo = Topology::new();
+        let blank = make_box(&mut topo, 5e5, 2.0, 0.625).unwrap();
+        let tool = make_box(&mut topo, 0.002, 0.5, 1.25).unwrap();
+        transform_solid(&mut topo, tool, &Mat4::translation(0.183, 0.75, -0.3125)).unwrap();
+        let result = boolean_with_context(
+            &mut topo,
+            op,
+            blank,
+            tool,
+            &OperationContext::new().with_fallback(FallbackPolicy::ExactOnly),
+        )
+        .unwrap();
+        let overlap = 0.002 * 0.5 * 0.625;
+        for s in [1e-3, 1.0, 1e3] {
+            let mut placed = topo.clone();
+            let placement = Mat4::translation(-5.0 * s, 2.0 * s, 3.0 * s)
+                * Mat4::rotation_y(-0.64)
+                * Mat4::rotation_z(0.8)
+                * Mat4::scale(s, s, s);
+            transform_solid(&mut placed, result.solid, &placement).unwrap();
+            let expected = (5e5 * 2.0 * 0.625 + sign * overlap) * s.powi(3);
+            for deflection in [1e-4 * s, 0.1 * s] {
+                let volume =
+                    remus_operations::measure::solid_volume(&placed, result.solid, deflection)
+                        .unwrap();
+                assert!(
+                    (volume - expected).abs() <= 1e-5 * overlap * s.powi(3),
+                    "{op:?} scale={s} deflection={deflection}: {volume} vs {expected}"
+                );
+            }
+        }
+    }
 }

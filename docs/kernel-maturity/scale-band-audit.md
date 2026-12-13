@@ -45,16 +45,29 @@ bounds margin, derived only from the long result diagonal, hid the missing
 protrusions. Clipping now uses the caller's linear tolerance in model space;
 Fuse acceptance caps its margin by the checked operand's diagonal as well.
 
-World-coordinate volume on a rotated long body has a separate precision
-limit: the untouched 1e6 blank measured 999999.9995026788, while its Fuse
-measured 1000000.0399823142 rather than 1000000.04. Origin-shifted mesh
-summation reduces but does not eliminate the error. The active material
-matrix keeps a 1e-9 whole-volume relative check (or the small-feature absolute
-budget, whichever is larger) for placed bodies, plus the stricter independent
-local-volume check. Unplaced world volumes retain the 1e-5 overlap-relative
-budget. The ignored, runnable `anisotropic_world_volume_resolves_small_feature_scale`
-test preserves the unresolved stricter world-volume target; measurement
-precision is not claimed fixed by this qualification.
+The active native `anisotropic_world_volume_resolves_small_feature_scale`
+test also requires every world volume within 1e-5 of the overlap. Before
+the measurement fix at baseline `e1ddc04b8`, all four rotated length-1e6
+Fuse and Cut cells read about 1.03e-5 low. For width 0.001 the permitted
+error is 4e-9. The untouched blank's far end already measured
+0.9999999999888091 in area against 0.9999999999999986 at the near end.
+Moving the summation origin cannot restore digits lost in stored vertices.
+
+For a closed, consistently oriented planar shell with straight edges,
+`solid_volume` can read a long run in a frame along its rulings. Each
+remote vertex needs a unique edge back to a point at least 256 times
+closer to the origin in max norm. The same two families of parallel wall
+planes must define every such edge, and each displacement must agree
+component by component to roundoff. The transverse coordinates come from
+the better-resolved end. Each vertex retains its own axial coordinate.
+Each wire contributes separately and the existing face-area probe still
+applies. The four errors fall below 1.6e-9. Independent controls cover
+all three long axes, rotation and translation separately and together,
+and Fuse and Cut results placed after construction at scales 1e-3 to 1e3.
+
+Tapers, curves, ambiguous rulings and placements without a better-resolved
+end retain the previous routes. The overlap-relative result is specific to
+this family and to `solid_volume`.
 
 ## Changed bands and refinement
 
@@ -117,7 +130,7 @@ result and unchanged operand geometry; the other refusal/rollback tests remain.
 - Curved and periodic face bands, including the cases where endpoint bounds
   do not represent the carrier's extent.
 - Further anisotropic and embedded-feature families beyond the declared box/tool
-  matrix, plus world-volume precision on rotated long bodies as described above.
+  matrix, including placements where neither end preserves the section.
 - The remaining raw absolute snap/weld/acceptance constants in the other
   pave-filler, arrangement, classifier, and assembly paths.
 
