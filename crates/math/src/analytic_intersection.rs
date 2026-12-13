@@ -2496,17 +2496,6 @@ const SUB_UNIT_SIZE: f64 = 0.25;
 /// Longest adaptive step of [`march_analytic_intersection`], in initial steps.
 const MAX_STEP_RATIO: f64 = 4.0;
 
-/// Smallest radius of curvature of a marched carrier (`INFINITY` where none
-/// bounds it: a plane, or a cone, whose radius runs to zero at its apex).
-fn smallest_radius(surface: &AnalyticSurface<'_>) -> f64 {
-    match surface {
-        AnalyticSurface::Cylinder(cylinder) => cylinder.radius(),
-        AnalyticSurface::Sphere(sphere) => sphere.radius(),
-        AnalyticSurface::Torus(torus) => torus.minor_radius().abs(),
-        AnalyticSurface::Cone(_) | AnalyticSurface::Plane { .. } => f64::INFINITY,
-    }
-}
-
 /// Whether the step from `current` to `next` returns a closed trace to its
 /// `seed`: the seed lies on the step, past `current` and up to `next`, off
 /// its chord by under a quarter of its length (two points of one curve a
@@ -2737,12 +2726,6 @@ pub fn intersect_analytic_analytic_hinted(
     } else {
         (char_size * 0.02).clamp(0.005, 0.5)
     };
-    // Nor a step longer than half the carriers' smallest radius: a loop
-    // round a 1e-4 torus tube is 6e-4 round, two unit-relative steps (3e-4
-    // for its 0.01 torus), which no angle control can follow. Above that
-    // radius the step is unchanged.
-    let march_step = march_step
-        .min((0.5 * smallest_radius(&a).min(smallest_radius(&b))).max(MIN_SEED_MARCH_STEP));
     // Corrected seeds closer than one march step are one seed. Seeds further
     // apart may sit on different loops, however near: a cylinder through a
     // torus's spine cuts the tube in two loops one tube diameter apart, and

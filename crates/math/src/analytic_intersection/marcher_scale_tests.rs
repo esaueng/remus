@@ -431,6 +431,10 @@ fn a_sphere_through_a_tube_marches_each_loop_round_it_once() {
         (1.0, 0.3, Point3::new(2.0, 0.0, 0.75), 1.551),
         (1.0, 0.3, Point3::new(2.0, 0.0, 1.5), 3.053),
         (0.01, 0.0001, Point3::new(0.004, 0.0, 0.003), 0.007_549),
+        // The tube-0.05 pair's sphere, scaled with the tube about its spine
+        // point (1, 0, 0) on the same unit torus.
+        (1.0, 0.01, Point3::new(0.99, 0.0, 0.03), 0.11),
+        (1.0, 0.001, Point3::new(0.999, 0.0, 0.003), 0.011),
     ] {
         let sphere = SphericalSurface::new(centre, radius).unwrap();
         let origin = Point3::new(0.0, 0.0, 0.0);
@@ -460,6 +464,81 @@ fn a_sphere_through_a_tube_marches_each_loop_round_it_once() {
                 major,
                 &label,
             );
+        }
+    }
+}
+
+/// Turns a fitted section curve makes about the z axis (`atan2(y, x)`,
+/// unwrapped over 4096 fitted-spline samples), in whole turns.
+#[allow(clippy::cast_precision_loss)]
+fn axial_winding(curve: &IntersectionCurve) -> f64 {
+    let (t0, t1) = curve.curve.domain();
+    let angle = |p: Point3| p.y().atan2(p.x());
+    let mut previous = angle(curve.curve.evaluate(t0));
+    let mut total = 0.0;
+    for k in 1..=4096 {
+        let t = t0 + (t1 - t0) * f64::from(k) / 4096.0;
+        let next = angle(curve.curve.evaluate(t));
+        let mut step = next - previous;
+        if step > std::f64::consts::PI {
+            step -= TAU;
+        } else if step < -std::f64::consts::PI {
+            step += TAU;
+        }
+        total += step;
+        previous = next;
+    }
+    total / TAU
+}
+
+/// A unit z cylinder through (nearly) the spine of a thin origin torus cuts
+/// the tube along its top and bottom, two long gentle loops round the major
+/// circle; a band [0.8, 1.2]·r on the cylinder keeps only the top one. The
+/// tube's small radius bounds how fast a section may turn round the tube,
+/// not how far a gentle one may step along it: tubes 1e-4 to 0.1, the
+/// cylinder offset a tenth of the tube along x, return one closed loop
+/// winding once round the z axis, inside the band and on both carriers, in
+/// both orders.
+#[test]
+fn a_gentle_loop_along_a_thin_tube_is_not_stepped_at_the_tube_scale() {
+    for minor in [0.0001, 0.001, 0.01, 0.1] {
+        let offset = 0.1 * minor;
+        let band = (0.8 * minor, 1.2 * minor);
+        let cylinder =
+            CylindricalSurface::new(Point3::new(offset, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 1.0)
+                .unwrap();
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let torus = ToroidalSurface::new(origin, 1.0, minor).unwrap();
+        for (order, result) in both_orders(
+            AnalyticSurface::Cylinder(&cylinder),
+            Some(band),
+            AnalyticSurface::Torus(&torus),
+            None,
+        )
+        .into_iter()
+        .enumerate()
+        {
+            let label = format!("tube {minor} order {order}");
+            let curves = result.unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            assert_one_closed_loop(
+                &curves,
+                |p| (p.x() - offset).hypot(p.y()) - 1.0,
+                |p| torus_gap(p, origin, 1.0, minor),
+                1e-9,
+                &label,
+            );
+            let winding = axial_winding(&curves[0]);
+            assert!(
+                (winding.abs() - 1.0).abs() < 1e-6,
+                "{label}: loop winds the axis {winding} times"
+            );
+            for sample in &curves[0].points {
+                let z = sample.point.z();
+                assert!(
+                    z >= band.0 - 1e-9 && z <= band.1 + 1e-9,
+                    "{label}: sample at z = {z} outside the band"
+                );
+            }
         }
     }
 }

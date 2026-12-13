@@ -24,8 +24,8 @@ historical predecessor-line records, retained for provenance. The
   0.014 torus tube cuts it in two loops 0.028 apart) both march; that pair
   had lost one loop at every scale. A trace now closes on the step that
   returns to its seed the way it left it, not within five steps of it, which
-  closed loops round a 0.1 torus tube halfway round. Steps stay under half
-  the carriers' smallest radius (a 1e-4 tube was two steps round), and a
+  closed loops round a 0.1 torus tube halfway round, and loops round a
+  1e-4 tube without going round it. A
   step that turns the section's oriented tangent by over 45 degrees is
   retried at half length, so a trace no longer slides onto a neighbouring
   loop whose facing arc runs the other way. At 1e-3, 22 of the
