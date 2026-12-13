@@ -2486,6 +2486,39 @@ impl VRangeHint {
 /// its adaptive minimum step, so the curvature halving keeps room to work.
 const MIN_SEED_MARCH_STEP: f64 = 1e-5;
 
+/// Distance off each carrier at which [`correct_to_intersection`] stops.
+const CORRECTOR_STOP: f64 = 1e-11;
+
+/// Carrier size under which the general marcher scales its step, seed-merge
+/// radius and fit residual down with the pair.
+const SUB_UNIT_SIZE: f64 = 0.25;
+
+/// Physical size of a marched carrier over its parameter ranges: the corner
+/// diagonal, widened by the carrier's breadth across its axis where a full
+/// period closes the corners onto one meridian (a narrow band of a unit
+/// cylinder has corners one band height apart). A torus closes both periods
+/// and uses its diameter.
+fn marched_carrier_size(
+    surface: &AnalyticSurface<'_>,
+    eval: &dyn Fn(f64, f64) -> Point3,
+    u_range: (f64, f64),
+    v_range: (f64, f64),
+) -> f64 {
+    if let AnalyticSurface::Torus(torus) = surface {
+        return 2.0 * (torus.major_radius() + torus.minor_radius());
+    }
+    let corner = (eval(u_range.0, v_range.0) - eval(u_range.1, v_range.1)).length();
+    if !is_u_periodic(surface) {
+        return corner;
+    }
+    let half_turn = u_range.0 + std::f64::consts::PI;
+    let breadth = [v_range.0, v_range.1]
+        .into_iter()
+        .map(|v| (eval(u_range.0, v) - eval(half_turn, v)).length())
+        .fold(0.0_f64, f64::max);
+    corner.hypot(breadth)
+}
+
 /// [`intersect_analytic_analytic_bounded`] with explicit band provenance.
 ///
 /// Identical except for one decision: a marched torus × cone/cylinder-wall
@@ -2524,6 +2557,8 @@ pub fn intersect_analytic_analytic_hinted(
         || exits_land_on_rims(&b, v_range_b, hint_b.coverage, &a);
 
     // Compute characteristic surface dimensions for adaptive parameters.
+    // (These corner diagonals keep driving the unit-scale step exactly as
+    // before; `sub_unit` below reads the carriers' physical size.)
     let diag_a = if let AnalyticSurface::Torus(torus) = a {
         // Both parameter periods close at the same point, so their corner
         // diagonal is zero even for a large torus. Use its physical diameter.
@@ -2540,21 +2575,27 @@ pub fn intersect_analytic_analytic_hinted(
         let p11 = surf_b(u_range_b.1, v_range_b.1);
         (p00 - p11).length()
     };
-    // The march step, seed-merge radius and fit residual follow the smaller
-    // carrier's own size, so a pair under 0.25 across marches as a scaled
-    // copy of a 0.25 pair. Fixed floors (a 0.1 size, a 0.005 step, a 1e-9
-    // residual) marched a sub-unit pair as unit geometry: at 1e-3 the
-    // seed-merge radius outgrew the whole sphere, so every seed of seed
-    // 1146's two sphere-torus loops collapsed into one and the second loop
-    // was never marched, and the fitted loops sat up to 7e-10 off a sphere
-    // of radius 8e-3, outside the 1.8e-10 the holed-hemisphere mesher
-    // allows (B38). Carriers at least 0.25 across keep every unit value. A
-    // degenerate (zero or non-finite) size keeps the old unit default.
-    let char_size = match diag_a.min(diag_b) {
-        size if size.is_finite() && size > 0.0 => size,
-        _ => 0.1,
+    let char_size = diag_a.min(diag_b).max(0.1);
+    // A pair whose smaller carrier is under `SUB_UNIT_SIZE` across marches
+    // as the same pair scaled up to that size, then scaled back: step,
+    // seed-merge radius and fit residual all shrink with it. The unit
+    // floors (a 0.1 size, a 0.005 step, a 1e-9 residual) marched a sub-unit
+    // pair as unit geometry: at 1e-3 the seed-merge radius outgrew the
+    // whole sphere, so seed 1146's two sphere-torus loops collapsed into one
+    // and the second was never marched, and the fitted loops sat up to
+    // 7e-10 off a sphere of radius 8e-3, outside the 1.8e-10 the
+    // holed-hemisphere mesher allows (B38). The size is physical
+    // (`marched_carrier_size`), so a narrow band of a large carrier is not
+    // small. A pair at least that size, or of degenerate size, keeps every
+    // unit value bit for bit, and no value is ever coarser than unit.
+    let physical = marched_carrier_size(&a, surf_a.as_ref(), u_range_a, v_range_a).min(
+        marched_carrier_size(&b, surf_b.as_ref(), u_range_b, v_range_b),
+    );
+    let sub_unit = if physical.is_finite() && physical > 0.0 {
+        (physical / SUB_UNIT_SIZE).min(1.0)
+    } else {
+        1.0
     };
-    let sub_unit = (char_size / 0.25).min(1.0);
 
     // Sample surface A on a grid. For each grid point, project it
     // analytically onto surface B to find the closest point, then check
@@ -2601,11 +2642,14 @@ pub fn intersect_analytic_analytic_hinted(
     // Aggressively deduplicate seeds — we only need 1-2 per intersection
     // branch. Scale dedup radius to ~2% of characteristic surface size
     // (at least 10× the march step size) to avoid redundant marches.
-    // The floor only guards the marcher's own minimum step (`h_min`); every
-    // carrier at least 0.25 across keeps the step it always had.
-    let march_step = (char_size * 0.02).clamp(MIN_SEED_MARCH_STEP, 0.5);
-    // The fit residual follows the same size, down to the step floor's.
-    let fit_scale = sub_unit.max(MIN_SEED_MARCH_STEP / 0.005);
+    // The unit step of the pair scaled up by `1 / sub_unit`, scaled back;
+    // the floor only guards the marcher's own minimum step (`h_min`).
+    let march_step = if sub_unit < 1.0 {
+        let scaled_size = (diag_a.min(diag_b) / sub_unit).max(0.1);
+        ((scaled_size * 0.02).clamp(0.005, 0.5) * sub_unit).max(MIN_SEED_MARCH_STEP)
+    } else {
+        (char_size * 0.02).clamp(0.005, 0.5)
+    };
     let dedup_radius = march_step * 10.0;
     let mut unique_seeds = Vec::new();
     for coarse in &seeds {
@@ -2669,6 +2713,20 @@ pub fn intersect_analytic_analytic_hinted(
         )?;
 
         if march_result.len() >= 2 {
+            // The unit residual (1e-9) scaled with the pair, but never under
+            // what the corrector delivers (it stops `CORRECTOR_STOP` off each
+            // carrier; the 0.25 refinement margin keeps twice that) nor under
+            // a reserve for the trace's own coordinate rounding, and never
+            // over the unit residual: a small pair far from the origin fits
+            // as loosely as unit geometry did, no looser.
+            let magnitude = march_result
+                .iter()
+                .map(|p| p.x().abs().max(p.y().abs()).max(p.z().abs()))
+                .fold(0.0_f64, f64::max);
+            let fit_tolerance = (1e-9 * sub_unit)
+                .max(8.0 * CORRECTOR_STOP)
+                .max(256.0 * f64::EPSILON * magnitude)
+                .min(1e-9);
             for (sj, other) in unique_seeds.iter().enumerate() {
                 if !used_seeds[sj]
                     && march_result
@@ -2704,13 +2762,13 @@ pub fn intersect_analytic_analytic_hinted(
                             .max((p - surf_b(ub, vb)).length());
                         max_residual = max_residual.max(residual);
                         // Leave margin for interpolation changes in adjacent spans.
-                        bad |= residual > 0.25e-9 * fit_scale;
-                        hard_bad |= residual > 1e-9 * fit_scale;
+                        bad |= residual > 0.25 * fit_tolerance;
+                        hard_bad |= residual > fit_tolerance;
                     }
                     splits.push(bad);
                     hard_splits.push(hard_bad);
                 }
-                let accepted = max_residual <= 1e-9 * fit_scale;
+                let accepted = max_residual <= fit_tolerance;
                 if accepted {
                     let points = fit_points
                         .iter()
@@ -4403,7 +4461,7 @@ fn correct_to_intersection(
         let da = (pv - Vec3::new(pa.x(), pa.y(), pa.z())).dot(na);
         let db = (pv - Vec3::new(pb.x(), pb.y(), pb.z())).dot(nb);
 
-        if da.abs() < 1e-11 && db.abs() < 1e-11 {
+        if da.abs() < CORRECTOR_STOP && db.abs() < CORRECTOR_STOP {
             break;
         }
 

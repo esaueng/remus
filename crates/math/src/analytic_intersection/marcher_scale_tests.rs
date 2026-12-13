@@ -6,7 +6,7 @@
 //! further off a small sphere, relative to its radius, than the
 //! holed-hemisphere mesher accepts (B38, seed 1146 at 1e-3).
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::panic)]
 
 use super::*;
 
@@ -80,6 +80,142 @@ fn off_axis_sphere_torus_finds_both_loops_at_every_scale() {
                 sides.push(positive);
             }
             assert_ne!(sides[0], sides[1], "{label}: both loops on one side");
+        }
+    }
+}
+
+/// Both operand orders of one pair through the bounded entry point.
+fn both_orders<'a>(
+    a: AnalyticSurface<'a>,
+    hint_a: Option<(f64, f64)>,
+    b: AnalyticSurface<'a>,
+    hint_b: Option<(f64, f64)>,
+) -> [Result<Vec<IntersectionCurve>, MathError>; 2] {
+    [
+        intersect_analytic_analytic_bounded(a, b, 32, hint_a, hint_b),
+        intersect_analytic_analytic_bounded(b, a, 32, hint_b, hint_a),
+    ]
+}
+
+/// One closed loop, every sample on both carriers to `tolerance`.
+fn assert_one_closed_loop(
+    curves: &[IntersectionCurve],
+    on_a: impl Fn(Point3) -> f64,
+    on_b: impl Fn(Point3) -> f64,
+    tolerance: f64,
+    label: &str,
+) {
+    assert_eq!(curves.len(), 1, "{label}: loops");
+    let points = &curves[0].points;
+    let (first, last) = (points[0].point, points[points.len() - 1].point);
+    assert!((first - last).length() <= tolerance, "{label}: loop closes");
+    for sample in points {
+        let (da, db) = (on_a(sample.point), on_b(sample.point));
+        assert!(
+            da.abs() <= tolerance && db.abs() <= tolerance,
+            "{label}: sample off carrier by {da:e} / {db:e}"
+        );
+    }
+}
+
+fn torus_gap(p: Point3, centre: Point3, major: f64, minor: f64) -> f64 {
+    let d = p - centre;
+    (d.x().hypot(d.y()) - major).hypot(d.z()) - minor
+}
+
+/// A unit cylinder's narrow axial band: its parameter corners are one band
+/// height apart, which says nothing about its size. A radius-1 z cylinder
+/// offset 0.005 along x, band [0.245, 0.255], against an origin torus R 1,
+/// r 0.25 marches one closed loop, as unit geometry always did.
+#[test]
+fn a_narrow_band_on_a_unit_cylinder_marches_at_unit_size() {
+    let cylinder =
+        CylindricalSurface::new(Point3::new(0.005, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 1.0)
+            .unwrap();
+    let torus = ToroidalSurface::new(Point3::new(0.0, 0.0, 0.0), 1.0, 0.25).unwrap();
+    for (order, result) in both_orders(
+        AnalyticSurface::Cylinder(&cylinder),
+        Some((0.245, 0.255)),
+        AnalyticSurface::Torus(&torus),
+        None,
+    )
+    .into_iter()
+    .enumerate()
+    {
+        let label = format!("order {order}");
+        let curves = result.unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        assert_one_closed_loop(
+            &curves,
+            |p| (p.x() - 0.005).hypot(p.y()) - 1.0,
+            |p| torus_gap(p, Point3::new(0.0, 0.0, 0.0), 1.0, 0.25),
+            1e-9,
+            &label,
+        );
+    }
+}
+
+/// A sphere of radius 6e-4 at (2.34e-3, 0, 0) against an origin torus
+/// R 1.2e-3, r 6e-4 marches one closed loop. Its fit target must stay above
+/// what the intersection corrector delivers (it stops at 1e-11 off each
+/// carrier); a size-relative target alone (4.8e-12 here) refused it.
+#[test]
+fn a_tiny_pair_fits_no_tighter_than_its_corrector() {
+    let sphere = SphericalSurface::new(Point3::new(0.00234, 0.0, 0.0), 0.0006).unwrap();
+    let torus = ToroidalSurface::new(Point3::new(0.0, 0.0, 0.0), 0.0012, 0.0006).unwrap();
+    for (order, result) in both_orders(
+        AnalyticSurface::Sphere(&sphere),
+        None,
+        AnalyticSurface::Torus(&torus),
+        None,
+    )
+    .into_iter()
+    .enumerate()
+    {
+        let label = format!("order {order}");
+        let curves = result.unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        assert_one_closed_loop(
+            &curves,
+            |p| (p - Point3::new(0.00234, 0.0, 0.0)).length() - 0.0006,
+            |p| torus_gap(p, Point3::new(0.0, 0.0, 0.0), 0.0012, 0.0006),
+            1e-9,
+            &label,
+        );
+    }
+}
+
+/// A radius-6e-3 sphere at (0.0225, 0, 0) against an origin torus R 0.012,
+/// r 0.006 marches one loop at the origin and the same loop moved by 1e5 on
+/// every axis: there the coordinates' own rounding (about 1.5e-11 a step)
+/// rules out a size-relative fit target, and the fit falls back towards the
+/// unit 1e-9, never past it.
+#[test]
+fn a_small_pair_far_from_the_origin_marches_as_at_the_origin() {
+    for offset in [0.0, 1e5] {
+        let centre = Point3::new(offset, offset, offset);
+        let sphere_centre = Point3::new(offset + 0.0225, offset, offset);
+        let sphere = SphericalSurface::new(sphere_centre, 0.006).unwrap();
+        let torus = ToroidalSurface::new(centre, 0.012, 0.006).unwrap();
+        for (order, result) in both_orders(
+            AnalyticSurface::Sphere(&sphere),
+            None,
+            AnalyticSurface::Torus(&torus),
+            None,
+        )
+        .into_iter()
+        .enumerate()
+        {
+            let label = format!("offset {offset} order {order}");
+            let curves = result.unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            // Far out, a sample's own coordinates round at ~1.5e-11, and the
+            // gap formulas below add a few such roundings.
+            let tolerance = if offset > 0.0 { 1e-9 } else { 1e-10 };
+            assert_one_closed_loop(
+                &curves,
+                |p| (p - sphere_centre).length() - 0.006,
+                |p| torus_gap(p, centre, 0.012, 0.006),
+                tolerance,
+                &label,
+            );
         }
     }
 }

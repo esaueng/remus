@@ -14,8 +14,11 @@ historical predecessor-line records, retained for provenance. The
   same-sense edge and the torus kept whole, and a sibling pair's intersect
   and cut came back invalid. The fit residual also sat outside the
   holed-hemisphere mesher's radius-relative tolerance below scale 2e-3, and
-  the mesh opened. All three now follow the smaller carrier's size below
-  0.25 across; larger carriers keep their old values. At 1e-3, 22 of the
+  the mesh opened. All three now follow the smaller carrier's physical size
+  below 0.25 across (a narrow band of a large carrier is not small); larger
+  carriers keep their old values, and the fit residual never drops under
+  what the intersection corrector delivers or the coordinates' rounding
+  allows, nor rises over its old 1e-9. At 1e-3, 22 of the
   24 seed matrix cells build and mesh as at unit scale; the rest refuse,
   typed. Stale ignores on four sphere–box, sphere–cone and sphere–torus
   regressions that already pass are lifted.
