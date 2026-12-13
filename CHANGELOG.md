@@ -6,6 +6,17 @@ historical predecessor-line records, retained for provenance. The
 
 ## Unreleased
 
+## 2026.2.0 (release candidate)
+
+* **Breaking Cargo manifest change.** The facade package is `remus-kernel`.
+  Keep the dependency key `remus` and add `package = "remus-kernel"` to
+  existing Git dependencies. Use `cargo test -p remus-kernel`. Rust imports
+  stay `use remus::...`.
+* The registry release pairs `@esaueng/remus` with `@esaueng/remus-io` at the
+  same version. Existing Git consumers keep their package names. The local
+  `wasm-publish` command now requires `--dry-run`. Only the manually approved
+  registry workflow publishes.
+
 * **algo:** A sealed torus cavity survives a boolean that leaves it whole
   (#2304). A clip, boss or pocket beside a ring-shaped void used to return a
   valid one-shell body with the void filled in (395 mm³ of material for an

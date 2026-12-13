@@ -1,11 +1,25 @@
 [package]
+categories.workspace = true
 description = "Native Rust facade for the Remus exact B-Rep modeling kernel"
 edition.workspace = true
+include = [
+  "/src/**/*.rs",
+  "!/src/**/tests/**",
+  "!/src/**/tests.rs",
+  "!/src/**/*_tests.rs",
+  "!/src/**/*_fixtures.rs",
+  "/LICENSE-APACHE",
+  "/NOTICE",
+  "/README.md",
+  "/examples/bracket.rs",
+  "/examples/browser_parity.rs",
+]
+keywords.workspace = true
 license.workspace = true
 name = "remus-kernel"
 repository.workspace = true
 rust-version.workspace = true
-version = "2026.1.0"
+version = "2026.2.0"
 
 # Published as `remus-kernel` (the `remus` name on crates.io belongs to
 # another project); the library keeps the name `remus`, so `use remus::...`

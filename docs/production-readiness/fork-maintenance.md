@@ -38,13 +38,13 @@ same inbound license.
 
 ### Package names
 
-Remus will publish under these names. None has been published yet.
+Remus uses these names for the coordinated registry release.
 
 | Registry | Names | Note |
 |----------|-------|------|
 | crates.io | `remus-kernel` (the `crates/remus` facade, imported as `remus`) | `remus` belongs to an unrelated crate, so the facade's package is renamed and its library keeps the name `remus` |
 | crates.io | `remus-math`, `remus-geometry`, `remus-topology`, `remus-algo`, `remus-blend`, `remus-check`, `remus-heal`, `remus-offset`, `remus-sketch`, `remus-operations`, `remus-io`, `remus-render`, `remus-wasm`, `remus-wasm-io` | the workspace crates under their own names |
-| npm | `@esaueng/remus`, `@esaueng/remus-io` | the kernel and translator packages built from `crates/wasm/pkg` and `crates/wasm-io/pkg`, under the project's npm organization `esaueng` (created 2026-12-12); the build still names them `remus-wasm` and `remus-wasm-io` until the first release renames them |
+| npm | `@esaueng/remus`, `@esaueng/remus-io` | the kernel and translator packages built from `crates/wasm/pkg` and `crates/wasm-io/pkg`, under the project's npm organization `esaueng` (created 2026-12-12); Git builds retain the unscoped names for compatibility |
 
 On 2026-12-12 crates.io returned 404 for every crate name above, and npm for
 both scoped names. Only members of the `esaueng` organization can publish under
@@ -57,10 +57,14 @@ owns the `esaueng` npm organization; publishing requires that account's
 two-factor authentication, and its recovery codes are kept somewhere other than
 the account itself.
 
-Renaming the npm packages to the scoped names is one change: the package
-specifications and publish targets in `xtask/src/wasm.rs`, the consumer
-lookups in `scripts/test-wasm-tarball-consumer.mjs` and the smoke tests, and a
-shared version above the last committed snapshot.
+The sole maintainer owns both registry releases, reviews private reports
+through the repository’s security reporting channel, approves release
+provenance, and decides when to roll back, deprecate or yank a version.
+The Git snapshot refresh has no registry publishing role. The manual
+[registry release workflow](../../.github/workflows/registry-release.yml)
+builds scoped copies, exercises both installed tarballs and verifies the
+Rust crates from the same source. Follow the [release checklist](release-checklist.md)
+before authorizing any upload.
 
 The manual `Build OpenZCAD WASM Candidate` workflow is validation-only: it
 builds and uploads a short-lived workflow artifact, but cannot push commits or

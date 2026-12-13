@@ -393,23 +393,21 @@ never reused.
 
 ### Packages
 
-**Remus publishes nothing yet.** No crates.io releases, no npm packages, no
-GitHub releases. Release ownership — named maintainers, package identity,
-vulnerability intake, signing and provenance, rollback and yank authority —
-has to be established first; the gate is documented in
-[fork maintenance and release policy](docs/production-readiness/fork-maintenance.md).
+The first coordinated registry release is being prepared. Check the
+[release checklist](docs/production-readiness/release-checklist.md) and
+[release policy](docs/production-readiness/fork-maintenance.md) for the
+publication requirements. Until the registries show the approved version,
+build from source.
 
-Two consequences worth stating plainly:
+| Registry | Package | Purpose |
+| --- | --- | --- |
+| crates.io | `remus-kernel` | Rust facade, imported as `remus` |
+| npm | `@esaueng/remus` | Modeling kernel |
+| npm | `@esaueng/remus-io` | File-format translators |
 
-- No package on npm comes from this repository yet. Its packages will be
-  published as `@esaueng/remus` and `@esaueng/remus-io`; anything published
-  under another name, such as an unscoped `remus-wasm`, is not this kernel.
-- The checked-in `crates/wasm/pkg` (kernel) and `crates/wasm-io/pkg`
-  (file-format translators) directories are frozen compatibility snapshots
-  for an existing consumer that installs them by git path, pinned to one
-  commit. They are not a release channel and not the way to adopt Remus.
-
-Until packages exist, build from source.
+Use matching versions of both npm packages. The Git snapshots under
+`crates/wasm/pkg` and `crates/wasm-io/pkg` keep their existing names for
+OpenZCAD. The registry build creates scoped copies from the same binaries.
 
 ### As a Rust dependency
 
@@ -418,8 +416,8 @@ Until packages exist, build from source.
 remus = { git = "https://github.com/esaueng/remus", package = "remus-kernel" }
 ```
 
-Pin a revision (`rev = "..."`) for anything you intend to reproduce: no
-first-party package has been published yet, and `main` moves. The facade
+Pin a revision (`rev = "..."`) for reproducible builds. Existing Git
+dependencies must add the `package` field shown above. The facade
 package is named `remus-kernel` (the `remus` crate on crates.io is an unrelated
 project); its library is still imported as `remus`.
 
