@@ -353,9 +353,13 @@ fn append_class_aliases(pkg: &Path, spec: &PackageSpec) -> Result<()> {
 }
 
 fn copy_package_metadata(root: &Path, pkg: &Path) -> Result<()> {
-    let stale_mit_license = pkg.join("LICENSE-MIT");
-    if stale_mit_license.exists() {
-        fs::remove_file(&stale_mit_license).context("removing stale MIT package license")?;
+    // wasm-pack copies Cargo's workspace README. npm implicitly packs it even
+    // when unlisted, breaking the Git consumer's explicit file inventory.
+    for name in ["LICENSE-MIT", "README.md"] {
+        let path = pkg.join(name);
+        if path.exists() {
+            fs::remove_file(&path).with_context(|| format!("removing {name} from WASM package"))?;
+        }
     }
     for name in PACKAGE_METADATA_FILES {
         fs::copy(root.join(name), pkg.join(name))
@@ -442,7 +446,7 @@ fn patch_package_json(pkg_json: &mut serde_json::Value, spec: &PackageSpec) -> R
             .as_array_mut()
             .context("package.json files is not an array")?;
 
-        files.retain(|entry| entry.as_str() != Some("LICENSE-MIT"));
+        files.retain(|entry| !matches!(entry.as_str(), Some("LICENSE-MIT" | "README.md")));
 
         // Keep a clean package identical to an incremental build, where
         // wasm-pack may already include the previously copied metadata.
@@ -1390,18 +1394,26 @@ export class RemusKernel {
                     format!("{}_bg.js", spec.stem),
                     format!("{}.d.ts", spec.stem),
                 ];
+                fs::write(dir.path().join("README.md"), "workspace guide\n").unwrap();
+                fs::copy(dir.path().join("README.md"), pkg.join("README.md")).unwrap();
                 if existing_license {
                     files.push("LICENSE-APACHE".to_owned());
                     files.push("NOTICE".to_owned());
                     fs::write(pkg.join("LICENSE-APACHE"), "fixture license\n").unwrap();
                     fs::write(pkg.join("NOTICE"), "stale attribution\n").unwrap();
                 }
-                let initial = json!({
+                let mut initial = json!({
                     "name": spec.name,
                     "version": "2026.1.0",
                     "files": files,
                     "module": format!("{}.js", spec.stem),
                 });
+                if existing_license {
+                    initial["files"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!("README.md"));
+                }
                 fs::write(
                     pkg.join("package.json"),
                     serde_json::to_vec(&initial).unwrap(),
@@ -1415,6 +1427,11 @@ export class RemusKernel {
 
                 merge_at(&pkg, &pkg_node, &spec).unwrap();
                 copy_package_metadata(dir.path(), &pkg).unwrap();
+                assert!(!pkg.join("README.md").exists());
+                assert_eq!(
+                    fs::read_to_string(dir.path().join("README.md")).unwrap(),
+                    "workspace guide\n"
+                );
                 let contract = fs::read(pkg.join("package.json")).unwrap();
                 let parsed: serde_json::Value = serde_json::from_slice(&contract).unwrap();
                 for required in [
