@@ -19,10 +19,11 @@ historical predecessor-line records, retained for provenance. The
   carriers keep their old values, and the fit residual never drops under
   what the intersection corrector delivers or the coordinates' rounding
   allows, nor rises over its old 1e-9. Seeds now merge only within one
-  march step, and a marched loop claims only the seeds on its fitted curve,
-  so two loops closer than the old ten-step radius (a cylinder through a
-  0.014 torus tube cuts it in two loops 0.028 apart) both march; that pair
-  had lost one loop at every scale. A trace now closes on the step that
+  march step that a bounded walk along the section joins, and a marched
+  loop claims only the seeds on its fitted curve, so two loops closer than
+  the old ten-step radius, or than one step (a cylinder through a torus
+  tube cuts it in two loops one tube diameter apart), both march; such
+  pairs had lost a loop at every scale. A trace now closes on the step that
   returns to its seed the way it left it, not within five steps of it, which
   closed loops round a 0.1 torus tube halfway round, and loops round a
   1e-4 tube without going round it. A

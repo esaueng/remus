@@ -542,3 +542,58 @@ fn a_gentle_loop_along_a_thin_tube_is_not_stepped_at_the_tube_scale() {
         }
     }
 }
+
+/// A z cylinder through (nearly) the spine of a thin origin torus, its band
+/// spanning the whole tube, cuts it in two gentle loops round the major
+/// circle, along the top and bottom of the tube, one tube diameter apart:
+/// on R 0.1, r 1.25e-3, a 0.1 cylinder offset 1.25e-4 along x keeps both
+/// within |z| in [1.2437e-3, 1.25e-3], 2.5e-3 apart, under the pair's
+/// 4e-3 step. Which loop a seed is on is not a matter of step-sized
+/// distance: both loops come back, closed, winding once round the z axis
+/// on opposite sides of z = 0, in both orders, and so for tubes ten and a
+/// hundred times thinner.
+#[test]
+fn twin_loops_closer_than_a_step_both_survive() {
+    for minor in [1.25e-3, 1.25e-4, 1.25e-5] {
+        let offset = 0.1 * minor;
+        let band = (-1.2 * minor, 1.2 * minor);
+        let cylinder =
+            CylindricalSurface::new(Point3::new(offset, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 0.1)
+                .unwrap();
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let torus = ToroidalSurface::new(origin, 0.1, minor).unwrap();
+        for (order, result) in both_orders(
+            AnalyticSurface::Cylinder(&cylinder),
+            Some(band),
+            AnalyticSurface::Torus(&torus),
+            None,
+        )
+        .into_iter()
+        .enumerate()
+        {
+            let label = format!("tube {minor} order {order}");
+            let curves = result.unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            assert_one_loop_each_side_of_z0(
+                &curves,
+                |p| (p.x() - offset).hypot(p.y()) - 0.1,
+                |p| torus_gap(p, origin, 0.1, minor),
+                1e-9,
+                &label,
+            );
+            for curve in &curves {
+                let winding = axial_winding(curve);
+                assert!(
+                    (winding.abs() - 1.0).abs() < 1e-6,
+                    "{label}: loop winds the axis {winding} times"
+                );
+                for sample in &curve.points {
+                    let z = sample.point.z().abs();
+                    assert!(
+                        z >= 0.99 * minor && z <= minor + 1e-9,
+                        "{label}: sample at |z| = {z} off the tube's top or bottom"
+                    );
+                }
+            }
+        }
+    }
+}

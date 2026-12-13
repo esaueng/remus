@@ -2527,49 +2527,150 @@ fn passes_seed(
     (seed - foot).length() < 0.25 * length_sq.sqrt()
 }
 
-/// Whether `seed` lies on the section branch an accepted fit covers.
-///
-/// `dense` samples the fitted spline at most an eighth of a march step
-/// apart. The fit holds the spline on both carriers to its residual across
-/// every span, however coarse the marched samples, so a seed on this branch
-/// lies within a sixteenth of a step of a sample, and
-/// a seed a quarter step away is on another branch. An open trace (`ends`)
-/// stops up to one longest step short of the band edge it leaves, beyond
-/// the fit; a seed within that reach of an open end is on the branch too.
-fn covers_seed(dense: &[Point3], ends: Option<(Point3, Point3)>, seed: Point3, step: f64) -> bool {
-    if let Some((first, last)) = ends {
-        let reach = MAX_STEP_RATIO * step;
-        if (seed - first).length() <= reach || (seed - last).length() <= reach {
-            return true;
-        }
+/// Distance from `seed` to an accepted fitted section curve, searched near
+/// the fit sample closest to it: over the spans either side of that sample
+/// (and, on a closed curve, either side of the seam its first and last
+/// samples share), by golden-section search, a bounded 48 evaluations a span
+/// pair. The fit holds the spline on both carriers to its residual across
+/// every span, so a seed on this branch lies on it to that residual over the
+/// sine of the carriers' angle, however coarse the samples.
+fn distance_to_fit(
+    curve: &crate::nurbs::NurbsCurve,
+    params: &[f64],
+    points: &[Point3],
+    seed: Point3,
+) -> f64 {
+    let Some(nearest) = points
+        .iter()
+        .enumerate()
+        .map(|(k, p)| (k, (*p - seed).length()))
+        .min_by(|x, y| x.1.total_cmp(&y.1))
+    else {
+        return f64::INFINITY;
+    };
+    let last = points.len() - 1;
+    let mut centres = vec![nearest.0];
+    if points[0] == points[last] && (nearest.0 == 0 || nearest.0 == last) {
+        centres.push(if nearest.0 == 0 { last } else { 0 });
     }
-    dense.iter().any(|p| (*p - seed).length() < 0.25 * step)
+    let gap = |t: f64| (curve.evaluate(t) - seed).length();
+    let mut best = nearest.1;
+    let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
+    for centre in centres {
+        let (mut lo, mut hi) = (
+            params[centre.saturating_sub(1)],
+            params[(centre + 1).min(last)],
+        );
+        let mut x1 = (hi - lo).mul_add(-ratio, hi);
+        let mut x2 = (hi - lo).mul_add(ratio, lo);
+        let (mut g1, mut g2) = (gap(x1), gap(x2));
+        for _ in 0..48 {
+            if g1 < g2 {
+                hi = x2;
+                x2 = x1;
+                g2 = g1;
+                x1 = (hi - lo).mul_add(-ratio, hi);
+                g1 = gap(x1);
+            } else {
+                lo = x1;
+                x1 = x2;
+                g1 = g2;
+                x2 = (hi - lo).mul_add(ratio, lo);
+                g2 = gap(x2);
+            }
+        }
+        best = best.min(g1).min(g2);
+    }
+    best
 }
 
-/// Samples of an accepted fitted section curve, at most `spacing` apart
-/// along it: each span between consecutive fit parameters is split by its
-/// two-chord length through its midpoint.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)]
-fn sample_fitted(curve: &crate::nurbs::NurbsCurve, params: &[f64], spacing: f64) -> Vec<Point3> {
-    let mut dense = Vec::new();
-    for ts in params.windows(2) {
-        let (p0, p1) = (curve.evaluate(ts[0]), curve.evaluate(ts[1]));
-        let pm = curve.evaluate(f64::midpoint(ts[0], ts[1]));
-        let length = (pm - p0).length() + (p1 - pm).length();
-        let pieces = (length / spacing).ceil().clamp(1.0, 1e6) as usize;
-        for k in 0..pieces {
-            let t = (ts[1] - ts[0]).fma(k as f64 / pieces as f64, ts[0]);
-            dense.push(curve.evaluate(t));
+/// Whether `to` lies on the section branch through `from`, both section
+/// points: a bounded walk along the section from `from` towards `to`, in
+/// rounds. Each round steps a sixteenth of the remaining gap along the
+/// section's tangent (`na x nb`, turned towards `to`), corrects every step
+/// onto both carriers, and stops at the closest approach; a step that lands
+/// more than half a step across its prediction, falls back, or turns the
+/// tangent by over 45 degrees has left the branch. On the branch the
+/// closest approach halves the gap many times over each round; on another
+/// branch the walk cannot come nearer than the branches' separation, and a
+/// round that fails to halve the gap ends the walk. At most six rounds of 24
+/// corrected steps, whatever the step of the march.
+#[allow(clippy::too_many_arguments)]
+fn walk_section(
+    a: &AnalyticSurface<'_>,
+    b: &AnalyticSurface<'_>,
+    surf_a: &dyn Fn(f64, f64) -> Point3,
+    norm_a: &dyn Fn(f64, f64) -> Vec3,
+    surf_b: &dyn Fn(f64, f64) -> Point3,
+    norm_b: &dyn Fn(f64, f64) -> Vec3,
+    from: Point3,
+    to: Point3,
+    u_range_a: (f64, f64),
+    v_range_a: (f64, f64),
+    u_range_b: (f64, f64),
+    v_range_b: (f64, f64),
+    tolerance: f64,
+) -> bool {
+    let tangent_at = |p: Point3| -> Option<Vec3> {
+        let (ua, va) = project_analytic(a, p, u_range_a, v_range_a);
+        let (ub, vb) = project_analytic(b, p, u_range_b, v_range_b);
+        let t = norm_a(ua, va).cross(norm_b(ub, vb));
+        let length = t.length();
+        (length > 1e-10).then(|| t * (1.0 / length))
+    };
+    let mut p = from;
+    for _ in 0..6 {
+        let gap = (to - p).length();
+        if gap <= tolerance {
+            return true;
         }
+        let Some(mut t) = tangent_at(p) else {
+            return false;
+        };
+        if t.dot(to - p) < 0.0 {
+            t = -t;
+        }
+        let h = gap / 16.0;
+        let (mut q, mut best, mut best_gap) = (p, p, gap);
+        for _ in 0..24 {
+            let next = Point3::new(
+                h.fma(t.x(), q.x()),
+                h.fma(t.y(), q.y()),
+                h.fma(t.z(), q.z()),
+            );
+            let r = correct_to_intersection(
+                a, b, surf_a, norm_a, surf_b, norm_b, next, u_range_a, v_range_a, u_range_b,
+                v_range_b, 20,
+            );
+            let miss = r - next;
+            let across = (miss - t * miss.dot(t)).length();
+            if across > 0.5 * h || (r - q).dot(t) <= 0.0 {
+                break;
+            }
+            let r_gap = (to - r).length();
+            if r_gap >= best_gap {
+                break;
+            }
+            best = r;
+            best_gap = r_gap;
+            let Some(mut onward) = tangent_at(r) else {
+                break;
+            };
+            if onward.dot(t) < 0.0 {
+                onward = -onward;
+            }
+            if onward.dot(t) < FRAC_1_SQRT_2 {
+                break;
+            }
+            t = onward;
+            q = r;
+        }
+        if best_gap > 0.5 * gap {
+            return false;
+        }
+        p = best;
     }
-    if let Some(&t) = params.last() {
-        dense.push(curve.evaluate(t));
-    }
-    dense
+    (to - p).length() <= tolerance
 }
 
 /// Physical size of a marched carrier over its parameter ranges: the corner
@@ -2726,13 +2827,34 @@ pub fn intersect_analytic_analytic_hinted(
     } else {
         (char_size * 0.02).clamp(0.005, 0.5)
     };
-    // Corrected seeds closer than one march step are one seed. Seeds further
-    // apart may sit on different loops, however near: a cylinder through a
-    // torus's spine cuts the tube in two loops one tube diameter apart, and
-    // a merge radius of ten steps (0.05 at unit size) swallowed one loop of
-    // a 0.014 tube. Which seeds a marched loop accounts for is decided after
-    // marching and fitting, by `covers_seed`.
-    let dedup_radius = march_step;
+    // Which branch a section point is on is no matter of step-sized
+    // distance: a cylinder through a torus's spine cuts the tube in two loops
+    // one tube diameter apart, and a merge radius of ten steps (0.05 at unit
+    // size) swallowed one loop of a 0.014 tube, a radius of one step (4e-3)
+    // one of a 1.25e-3 tube's. Two section points are one branch when a
+    // bounded walk along the section joins them (`walk_section`) or, after a
+    // fit, when one lies on the other's fitted curve (`distance_to_fit`),
+    // each to `branch_tolerance`: a thousandth of a step, never under ten
+    // times the linear tolerance seeds are corrected to. Corrected seeds a
+    // step apart or closer that one walk joins are one seed.
+    let branch_tolerance = (1e-3 * march_step).max(10.0 * Tolerance::new().linear);
+    let same_branch = |from: Point3, to: Point3| {
+        walk_section(
+            &a,
+            &b,
+            surf_a.as_ref(),
+            norm_a.as_ref(),
+            surf_b.as_ref(),
+            norm_b.as_ref(),
+            from,
+            to,
+            u_range_a,
+            v_range_a,
+            u_range_b,
+            v_range_b,
+            branch_tolerance,
+        )
+    };
     let mut unique_seeds = Vec::new();
     for coarse in &seeds {
         let point = correct_to_intersection(
@@ -2760,7 +2882,9 @@ pub fn intersect_analytic_analytic_hinted(
         let seed = &(point, pa, pb);
         let dominated = unique_seeds
             .iter()
-            .any(|s: &(Point3, (f64, f64), (f64, f64))| (s.0 - seed.0).length() < dedup_radius);
+            .any(|s: &(Point3, (f64, f64), (f64, f64))| {
+                (s.0 - seed.0).length() <= march_step && same_branch(s.0, seed.0)
+            });
         if !dominated {
             unique_seeds.push(*seed);
         }
@@ -2825,7 +2949,7 @@ pub fn intersect_analytic_analytic_hinted(
             // bounded refinement cannot qualify every branch.
             let mut fit_points = march_result;
             let mut fitted = false;
-            let mut dense = Vec::new();
+            let mut fitted_curve: Option<(crate::nurbs::NurbsCurve, Vec<f64>, Vec<Point3>)> = None;
             for _ in 0..12 {
                 let mut max_residual = 0.0_f64;
                 let curve = interpolate(&fit_points, 3.min(fit_points.len() - 1))?;
@@ -2852,7 +2976,7 @@ pub fn intersect_analytic_analytic_hinted(
                 }
                 let accepted = max_residual <= fit_tolerance;
                 if accepted {
-                    dense = sample_fitted(&curve, &params, 0.125 * march_step);
+                    fitted_curve = Some((curve.clone(), params.clone(), fit_points.clone()));
                     let points = fit_points
                         .iter()
                         .map(|&point| IntersectionPoint {
@@ -2923,10 +3047,27 @@ pub fn intersect_analytic_analytic_hinted(
             // chords cut corners (a seed sat 0.095 off a 0.07 closing chord
             // of a 0.31 loop round a 0.05 tube, when loops closed within five
             // steps of their seed). Nor is a radius about the trace: ten
-            // steps merged distinct loops 0.028 apart.
-            for (sj, other) in unique_seeds.iter().enumerate() {
-                if !used_seeds[sj] && covers_seed(&dense, ends, other.0, march_step) {
-                    used_seeds[sj] = true;
+            // steps merged distinct loops 0.028 apart, a quarter step would
+            // merge those round a 1.25e-5 tube. A seed is this loop's when it
+            // lies on the fitted curve, or, past an open end (the trace stops
+            // up to one longest step short of the band edge it leaves, beyond
+            // the fit), when the walk from that end reaches it.
+            if let Some((curve, params, points)) = &fitted_curve {
+                let reach = MAX_STEP_RATIO * march_step;
+                for (sj, other) in unique_seeds.iter().enumerate() {
+                    if used_seeds[sj] {
+                        continue;
+                    }
+                    let seed = other.0;
+                    let on_curve = distance_to_fit(curve, params, points, seed) <= branch_tolerance;
+                    let past_end = ends.is_some_and(|(first, last)| {
+                        [first, last]
+                            .into_iter()
+                            .any(|end| (seed - end).length() <= reach && same_branch(end, seed))
+                    });
+                    if on_curve || past_end {
+                        used_seeds[sj] = true;
+                    }
                 }
             }
         }
