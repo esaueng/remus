@@ -57,9 +57,14 @@ const blocks = [...getting.matchAll(/```(\w+)\n([\s\S]*?)```/g)].map((m) => ({ l
 const first = (lang) => blocks.find((b) => b.lang === lang)?.code ?? fail(`README Getting Started has no ${lang} block`);
 const snippets = { toml: first('toml'), rust: first('rust'), sh: first('sh'), js: first('js') };
 const rev = snippets.toml.match(/rev = "([0-9a-f]{40})"/)?.[1] ?? fail('README Cargo snippet has no pinned rev');
-if (!getting.includes(`${VERSION} Git snapshot`)) fail(`README Getting Started does not name the ${VERSION} snapshot`);
+// Package refreshes can advance the live demo independently of the Git
+// revision that the installation examples were written and tested against.
+const snapshot = getting.match(/\[(\d+\.\d+\.\d+) Git snapshot\]\(([^)]+)\)/);
+if (snapshot?.[2] !== `${REPO_URL}/commit/${rev}`) fail('README snapshot link must match the Cargo revision');
+const installVersion = snapshot[1];
 if (!snippets.sh.includes(rev)) fail('README shell snippet pins a different revision than the Cargo snippet');
 const crateReadme = readFileSync(join(REPO, 'crates/remus/README.md'), 'utf8');
+if (!crateReadme.includes(`**${installVersion}** Git snapshot`)) fail('Git snapshot versions differ between READMEs');
 if (!crateReadme.includes(snippets.toml)) fail('crates/remus/README.md Git dependency differs from README.md');
 
 // ---- the demo part, measured and drawn ------------------------------------------
@@ -188,6 +193,7 @@ const values = {
   REPO_URL,
   ASSETS: `/${assetDir}`,
   VERSION: esc(VERSION),
+  INSTALL_VERSION: installVersion,
   REV: rev,
   SOURCE_REV: esc(sourceRev.slice(0, 12)),
   HERO_SVG: hero,

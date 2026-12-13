@@ -99,6 +99,14 @@ const { RemusIo } = require(join(REPO, 'crates/wasm-io/pkg/remus_wasm_io_node.cj
 
 const readme = readFileSync(join(REPO, 'README.md'), 'utf8');
 const getting = readme.slice(readme.indexOf('## Getting Started'));
+const html = readFileSync(join(DIST, 'index.html'), 'utf8');
+const demoVersion = require(join(REPO, 'crates/wasm/pkg/package.json')).version;
+const pin = getting.match(/\[([^\]]+) Git snapshot\]\(([^)]+)\)/);
+expect(pin && html.includes(`href="${pin[2]}">${pin[1]} Git snapshot</a>`) &&
+  html.includes(`until your registry lists ${pin[1]},`), 'install guide uses the documented snapshot and link');
+expect(html.includes(`<dt>Demo kernel</dt><dd>${demoVersion}</dd>`) &&
+  html.includes(`"kernelBase":"/kernel/${demoVersion}/"`) &&
+  kernelDirs[0] === demoVersion, 'demo uses the bundled kernel version');
 const jsExample = getting.match(/```js\n([\s\S]*?)```/)?.[1];
 if (!jsExample) {
   bad('README Getting Started has a js block');

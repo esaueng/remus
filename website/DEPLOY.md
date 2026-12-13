@@ -2,8 +2,9 @@
 
 The site has its own Cloudflare Worker in the Esau account. Only the build
 output in `website/dist` is served. The Worker sends visitors who open the
-homepage on HTTP or www to `https://remuskernel.com/`. Static assets bypass
-the Worker script.
+site on HTTP or www to `https://remuskernel.com/`. Every request invokes the
+Worker so HTML responses, including custom 404 pages, opt out of proxy
+changes. The Worker passes through other assets unchanged.
 
 From a clean checkout of the reviewed commit, run the following in `website/`
 with Node.js 22 or newer, npm, and Wrangler 4.

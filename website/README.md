@@ -25,7 +25,9 @@ says does not hold:
 - runs every AI preset (`src/presets.js`) through `executeBatchV2` and records
   the results shown on the page (the README corner notch must give 5803.65);
 - copies the install snippets from the README's Getting Started section and
-  checks that the pinned rev matches `crates/remus/README.md`;
+  checks the pinned version and revision against `crates/remus/README.md`.
+  The interactive demo uses the checked-in WebAssembly package, which can
+  advance independently of that installation example.
 - copies the kernel's browser files to `dist/kernel/<version>/`. The worker
   instantiates them from bytes, so the `.wasm` loads only when a visitor asks.
 
