@@ -23,6 +23,14 @@
 //! coedges, independent Cartesian membership, a slice-integral intersection
 //! volume with inclusion–exclusion, operand preservation and raw mesh
 //! closure, and refusals to transactional rollback.
+//!
+//! At 1e-3 the general analytic marcher used to march with a step, seed-merge
+//! radius and fit residual sized for unit geometry. Seed 1146's merge radius
+//! outgrew the whole sphere, so its two section loops collapsed into one and
+//! the fuse and sphere − torus cut came back Exact with a same-sense edge and
+//! the torus kept whole; every other 1e-3 cell refused. Sized from the
+//! carriers, 22 of the 24 1e-3 cells now build what unit scale builds, meshed
+//! triangle for triangle the same.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
@@ -442,26 +450,22 @@ enum Outcome {
     Exact,
     /// A typed exact-only refusal that leaves the arena untouched.
     Refused,
-    /// An open B38 cell, witnessed by an ignored test instead.
-    Open,
 }
 
 /// The declared domain. Unit scale is qualified. The three placed seed-1146
 /// cells that keep the outer sphere were typed refusals until #1790: their
 /// lone shell's corner-fan volume reads about zero, and the outward flux that
 /// decides it skipped the kept hemisphere, whose equator is exact great-circle
-/// arcs. The 1e-3 and 1e3 scales refuse, apart from seed 1146's small-scale
-/// fuse and sphere − torus cut, which return wrong bodies (B38's small-scale
-/// class, `small_scale_seed1146_witness`).
-fn outcome(pair: Pair, op: BooleanOp, sphere_first: bool, scale: f64, _placed: bool) -> Outcome {
-    let seed1146 = pair.name == "seed1146";
-    let keeps_outer_sphere = op == BooleanOp::Fuse || (op == BooleanOp::Cut && sphere_first);
+/// arcs. 1e-3 is qualified too, apart from seed 5201's placed sphere-first
+/// intersect and fuse, which refuse there (B38). The 1e3 scale refuses.
+fn outcome(pair: Pair, op: BooleanOp, sphere_first: bool, scale: f64, placed: bool) -> Outcome {
+    let seed5201 = pair.name == "seed5201";
     if (scale - 1.0).abs() < f64::EPSILON {
         Outcome::Exact
-    } else if seed1146 && scale < 1.0 && keeps_outer_sphere {
-        Outcome::Open
-    } else {
+    } else if scale > 1.0 || (seed5201 && placed && sphere_first && op != BooleanOp::Cut) {
         Outcome::Refused
+    } else {
+        Outcome::Exact
     }
 }
 
@@ -504,7 +508,6 @@ fn matrix(pair: Pair) {
                     match outcome(pair, op, sphere_first, scale, placed) {
                         Outcome::Exact => check(pair, op, sphere_first, scale, placed),
                         Outcome::Refused => check_refused(pair, op, sphere_first, scale, placed),
-                        Outcome::Open => {}
                     }
                 }
             }
@@ -513,11 +516,12 @@ fn matrix(pair: Pair) {
 }
 
 /// B38 small-scale class: at 1e-3, seed 1146's fuse and sphere − torus cut
-/// return Exact bodies with wrong material (same-sense edges, a 4 % volume
-/// error, winding probes outside the lattice's expected cells). Unchanged by
-/// the orientation repair. Remove the ignore once the row fixes it.
+/// returned Exact bodies with wrong material (a same-sense edge, the torus
+/// kept whole with one hole, winding probes outside the lattice's expected
+/// cells): the general analytic marcher merged the seeds of both section
+/// loops and marched one. Every oracle of [`check`] holds now, raw mesh
+/// closure at both deflections included.
 #[test]
-#[ignore = "open: seed-1146 sphere-torus fuse and sphere cut misbuild at 1e-3 (B38)"]
 fn small_scale_seed1146_witness() {
     for placed in [false, true] {
         for (op, sphere_first) in [
