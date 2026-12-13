@@ -426,6 +426,15 @@ fn check_ends(
     Ok(())
 }
 
+pub fn transverse(topo: &Topology, wall: FaceId, hole: FaceId) -> Result<bool, BlendError> {
+    let outer = topo.face(wall)?;
+    let inner = topo.face(hole)?;
+    Ok(!outer.is_reversed()
+        && inner.is_reversed()
+        && matches!((outer.surface(), inner.surface()), (FaceSurface::Cylinder(stock), FaceSurface::Cylinder(bore))
+            if stock.axis().dot(bore.axis()).abs() <= Tolerance::new().angular))
+}
+
 // Fitting precedes assembly of all stripes. An earlier end round can
 // shorten the shaft after the initial clearance test.
 pub fn recheck_ends(
@@ -433,8 +442,6 @@ pub fn recheck_ends(
     stripe: &crate::stripe::Stripe,
     current: FaceId,
     other: FaceId,
-    radius: f64,
-    cap: Option<(Point3, Point3)>,
 ) -> Result<(), BlendError> {
     let outer = topo.face(current)?;
     let inner = topo.face(other)?;
@@ -443,10 +450,7 @@ pub fn recheck_ends(
     else {
         return Ok(());
     };
-    if outer.is_reversed()
-        || !inner.is_reversed()
-        || stock.axis().dot(bore.axis()).abs() > Tolerance::new().angular
-    {
+    if !transverse(topo, current, other)? {
         return Ok(());
     }
     let x = stock
@@ -456,21 +460,86 @@ pub fn recheck_ends(
         .cross(stock.axis());
     let d = bore.origin() - stock.origin();
     let foot = d - bore.axis() * (d.dot(x) / bore.axis().dot(x));
-    let clearance = if let Some((plate, contact)) = cap {
-        // Measure toward the selected end even if its new contact
-        // has crossed the bore centre. Both seed orders see this cap.
-        let side = (plate - stock.origin() - foot).dot(stock.axis()).signum();
-        side * (contact - stock.origin() - foot).dot(stock.axis())
+    let curve = if other == stripe.face2 {
+        &stripe.contact1
     } else {
-        end_clearance(topo, outer, stock, foot)?.unwrap_or(0.0)
+        &stripe.contact2
     };
-    check_ends(
-        stock,
-        bore,
-        clearance,
-        x,
-        radius,
-        stripe.spine.edges()[0],
-        current,
-    )
+    let tol = Tolerance::new().linear;
+    if end_clearance(topo, outer, stock, foot)?.is_none() {
+        return Err(BlendError::TrimmingFailure { face: current });
+    }
+    // A varying radius may be largest far from the cap. Bound the actual
+    // stock contact on each side of the bore independently.
+    for oe in topo.wire(outer.outer_wire())?.edges() {
+        let EdgeCurve::Circle(c) = topo.edge(oe.edge())?.curve() else {
+            continue;
+        };
+        let dz = (c.center() - stock.origin() - foot).dot(stock.axis());
+        let axis = stock.axis() * dz.signum();
+        let clearance = dz.abs() - c.normal().cross(axis).length() * c.radius();
+        let gap = |p: Point3| clearance - (p - stock.origin() - foot).dot(axis);
+        if !contact_clear(curve, gap, tol) {
+            let radius = stripe
+                .sections
+                .iter()
+                .map(|s| s.radius)
+                .fold(0.0_f64, f64::max);
+            let available_radius = clearance - bore.radius();
+            return Err(BlendError::CliffEncountered {
+                edge: stripe.spine.edges()[0],
+                face: current,
+                requested_radius: radius,
+                available_radius,
+                margin_only: contact_clear(curve, gap, 0.0),
+            });
+        }
+    }
+    Ok(())
+}
+
+// Positive weights make the control hull a sufficient bound. If it
+// straddles the limit, refine the scalar homogeneous distance, whose
+// sign is the sign of the rational curve's distance to the plane.
+fn contact_clear(
+    curve: &remus_math::nurbs::NurbsCurve,
+    gap: impl Fn(Point3) -> f64,
+    margin: f64,
+) -> bool {
+    if !curve.weights().iter().all(|w| *w > 0.0) {
+        return false;
+    }
+    if curve.control_points().iter().all(|&p| gap(p) > margin) {
+        return true;
+    }
+    let Ok(spans) = remus_math::nurbs::curve_to_bezier_segments(curve) else {
+        return false;
+    };
+    spans.iter().all(|span| {
+        let coeffs: Vec<_> = span
+            .control_points()
+            .iter()
+            .zip(span.weights())
+            .map(|(&p, w)| (gap(p) - margin) * w)
+            .collect();
+        positive(&coeffs, 16)
+    })
+}
+
+fn positive(coeffs: &[f64], depth: u8) -> bool {
+    if coeffs.iter().all(|x| *x > 0.0) {
+        return true;
+    }
+    if depth == 0 || coeffs[0] <= 0.0 || coeffs[coeffs.len() - 1] <= 0.0 {
+        return false;
+    }
+    let mut right = coeffs.to_vec();
+    let mut left = vec![coeffs[0]];
+    for n in (1..coeffs.len()).rev() {
+        for k in 0..n {
+            right[k] = f64::midpoint(right[k], right[k + 1]);
+        }
+        left.push(right[0]);
+    }
+    positive(&left, depth - 1) && positive(&right, depth - 1)
 }

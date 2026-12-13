@@ -48,10 +48,24 @@ fn offset_shaft(
     rot_z: f64,
     offset: f64,
 ) -> (Topology, remus_topology::solid::SolidId) {
+    spun_shaft(stock_r, stock_h, bore, rot_z, offset, 0.0)
+}
+
+fn spun_shaft(
+    stock_r: f64,
+    stock_h: f64,
+    bore: f64,
+    rot_z: f64,
+    offset: f64,
+    spin: f64,
+) -> (Topology, SolidId) {
     let mut topo = Topology::new();
     let shaft = make_cylinder(&mut topo, stock_r, stock_h).unwrap();
     let len = stock_h + 4.0 * stock_r;
     let tool = make_cylinder(&mut topo, bore, len).unwrap();
+    if spin != 0.0 {
+        transform_solid(&mut topo, tool, &Mat4::rotation_z(spin)).unwrap();
+    }
     transform_solid(
         &mut topo,
         tool,
@@ -688,4 +702,43 @@ fn regular_saddle_near_fold_still_rounds() {
             .unwrap()
             .is_valid()
     );
+}
+
+#[test]
+fn variable_bore_and_spun_saddle_clear_the_cap_in_both_orders() {
+    use remus_blend::{fillet_builder::FilletBuilder, radius_law::RadiusLaw};
+    use remus_topology::edge::EdgeCurve;
+    for (height, spin, radius) in [(5.508_000_4, 0.003, 0.877), (3.0, 0.0, 0.25)] {
+        let (topo, solid) = spun_shaft(3.0, height, 1.0, 0.0, 0.0, spin);
+        let rim = first_cylinder_rim(&topo, solid);
+        let cap = remus_topology::explorer::solid_edges(&topo, solid).unwrap().into_iter()
+            .find(|&id| matches!(topo.edge(id).unwrap().curve(), EdgeCurve::Circle(c) if c.center().z() > height/2.0)).unwrap();
+        for cap_first in [false, true] {
+            let mut live = topo.clone();
+            let mut builder = FilletBuilder::new(&mut live, solid);
+            if cap_first {
+                builder.add_edges(&[cap], radius);
+            }
+            if spin == 0.0 {
+                builder.add_edges_with_law(
+                    &[rim],
+                    RadiusLaw::Custom(Box::new(|t| 0.13 + 0.15 * (PI * t).cos().powi(64))),
+                );
+            } else {
+                builder.add_edges(&[rim], radius);
+            }
+            if !cap_first {
+                builder.add_edges(&[cap], radius);
+            }
+            let result = builder
+                .build()
+                .unwrap_or_else(|err| panic!("{height} cap first={cap_first}: {err}"));
+            assert!(!result.is_partial && result.succeeded.len() == 2);
+            assert!(
+                remus_operations::validate::validate_solid(&live, result.solid)
+                    .unwrap()
+                    .is_valid()
+            );
+        }
+    }
 }

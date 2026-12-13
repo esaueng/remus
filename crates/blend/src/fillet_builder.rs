@@ -445,37 +445,40 @@ impl<'a> FilletBuilder<'a> {
         let mut blend_face_origins: Vec<(FaceId, Vec<FaceId>)> = Vec::new();
         let mut face_replacements: DetHashMap<FaceId, FaceId> = DetHashMap::default();
         let mut regular_results: Vec<&StripeResult> = Vec::new();
-        // Index possible bore rounds once so batches of unrelated caps
-        // do not have to scan every stripe for each end.
-        let mut walking_by_face: DetHashMap<FaceId, Vec<(&Stripe, FaceId)>> = DetHashMap::default();
+        // Assemble end rounds before the openings on their wall. Otherwise
+        // a loose control hull of an already installed bore contact can
+        // block the cap even though the entire fitted curve clears it.
+        let mut cap_walls = HashSet::new();
         for sr in &stripe_results {
-            let stripe = &sr.stripe;
-            if stripe.spine.is_closed() && matches!(stripe.surface, FaceSurface::Nurbs(_)) {
-                for (face, other) in [(stripe.face1, stripe.face2), (stripe.face2, stripe.face1)] {
-                    walking_by_face
-                        .entry(face)
-                        .or_default()
-                        .push((stripe, other));
+            let s = &sr.stripe;
+            if matches!(s.surface, FaceSurface::Torus(_)) {
+                for (wall, cap) in [(s.face1, s.face2), (s.face2, s.face1)] {
+                    if matches!(topo.face(cap)?.surface(), FaceSurface::Plane { .. })
+                        && matches!(topo.face(wall)?.surface(), FaceSurface::Cylinder(_))
+                    {
+                        cap_walls.insert(wall);
+                    }
                 }
             }
         }
+        let mut ordered = Vec::with_capacity(stripe_results.len());
+        let mut after_caps = Vec::new();
         for sr in &stripe_results {
+            let s = &sr.stripe;
+            if s.spine.is_closed()
+                && matches!(s.surface, FaceSurface::Nurbs(_))
+                && ((cap_walls.contains(&s.face1)
+                    && crate::closed_walk::cross_drill::transverse(topo, s.face1, s.face2)?)
+                    || (cap_walls.contains(&s.face2)
+                        && crate::closed_walk::cross_drill::transverse(topo, s.face2, s.face1)?))
+            {
+                after_caps.push(sr);
+            } else {
+                ordered.push(sr);
+            }
+        }
+        for sr in ordered.into_iter().chain(after_caps) {
             if let Some(rim) = closed_rim_info(topo, &sr.stripe)? {
-                // Check the two proposed contacts together before the cap
-                // assembler sees an already rounded opening. Its general
-                // obstruction check alone does not include the bore margin.
-                for &(stripe, other) in walking_by_face.get(&rim.wall_face).into_iter().flatten() {
-                    if let Some(section) = stripe.sections.first() {
-                        crate::closed_walk::cross_drill::recheck_ends(
-                            topo,
-                            stripe,
-                            rim.wall_face,
-                            other,
-                            section.radius,
-                            Some((rim.plate_circle.center(), rim.wall_circle.center())),
-                        )?;
-                    }
-                }
                 match assemble_closed_rim(topo, &sr.stripe, &rim, &mut face_replacements) {
                     Ok(band) => {
                         blend_face_ids.push(band);
@@ -512,6 +515,14 @@ impl<'a> FilletBuilder<'a> {
                     }
                 }
             } else if closed_walking_rim_info(topo, &sr.stripe)? {
+                let stripe = &sr.stripe;
+                for (face, other) in [(stripe.face1, stripe.face2), (stripe.face2, stripe.face1)] {
+                    if let Some(&current) = face_replacements.get(&face) {
+                        crate::closed_walk::cross_drill::recheck_ends(
+                            topo, stripe, current, other,
+                        )?;
+                    }
+                }
                 match assemble_closed_walking_rim(topo, &sr.stripe, &mut face_replacements) {
                     Ok(band) => {
                         blend_face_ids.push(band);
@@ -2619,18 +2630,6 @@ pub(crate) fn assemble_closed_walking_rim(
         .sections
         .first()
         .ok_or(BlendError::TrimmingFailure { face: stripe.face1 })?;
-    for (face, other) in [(stripe.face1, stripe.face2), (stripe.face2, stripe.face1)] {
-        if let Some(&current) = face_replacements.get(&face) {
-            crate::closed_walk::cross_drill::recheck_ends(
-                topo,
-                stripe,
-                current,
-                other,
-                section.radius,
-                None,
-            )?;
-        }
-    }
     let curves = [&stripe.contact1, &stripe.contact2];
     let faces = [stripe.face1, stripe.face2];
     let mut vertices = Vec::with_capacity(2);
