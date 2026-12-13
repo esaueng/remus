@@ -76,6 +76,7 @@ struct Run {
     feet: BTreeMap<VertexId, Point3>,
     constant: [bool; 3],
     common_shift: [bool; 3],
+    oblique: bool,
 }
 
 impl Run {
@@ -130,6 +131,7 @@ impl Run {
             return None;
         }
         let frame = Frame3::from_normal(origin, axis).ok()?;
+        let mut oblique = false;
         // A common transverse shift leaves the volume unchanged only
         // when it slides the far end within its own plane. Keep the
         // ordinary rounding gate for oblique caps, including stepped
@@ -147,9 +149,9 @@ impl Run {
                 for oe in topo.wire(wid).ok()?.edges() {
                     let e = topo.edge(oe.edge()).ok()?;
                     if feet.contains_key(&e.start()) || feet.contains_key(&e.end()) {
-                        // A shift along a coordinate axis tangent to
-                        // this cap still slides within its plane. Require
-                        // exact tangency on every incident oblique cap.
+                        oblique = true;
+                        // First require tangency of the world shift. The
+                        // axial part retained by point() is checked there.
                         for (i, shared) in common_shift.iter_mut().enumerate() {
                             *shared &= n.0[i] == 0.0;
                         }
@@ -163,6 +165,7 @@ impl Run {
             feet,
             constant,
             common_shift,
+            oblique,
         })
     }
 
@@ -199,9 +202,18 @@ impl Run {
                         let spacing = |x: f64| x.abs().next_up() - x.abs();
                         let endpoints = 0.5 * (spacing(p.0[i]) + spacing(foot.0[i]));
                         let projection = 8.0 * f64::EPSILON * span.0[i].abs();
-                        // Allow opposite rounding ties only for a common
-                        // shift compatible with every remote cap.
-                        if self.common_shift[i] {
+                        // For a world shift d along a tangent axis i, we
+                        // discard d*(e_i - z_i*z), not d*e_i. The retained
+                        // axial term d*z_i changes the cap separation along
+                        // the ruling. Only allow a shared endpoint tie if
+                        // even its upper bound is below half a spacing of
+                        // the run length. Otherwise use the ordinary gate.
+                        let compatible = !self.oblique || {
+                            let length = span.length();
+                            (endpoints + projection) * f.z.0[i].abs()
+                                < 0.5 * (length - length.next_down())
+                        };
+                        if self.common_shift[i] && compatible {
                             endpoints + projection
                         } else {
                             projection.max((endpoints - projection).next_down())
