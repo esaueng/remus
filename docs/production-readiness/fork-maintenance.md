@@ -44,11 +44,14 @@ Remus will publish under these names. None has been published yet.
 |----------|-------|------|
 | crates.io | `remus-kernel` (the `crates/remus` facade, imported as `remus`) | `remus` belongs to an unrelated crate, so the facade's package is renamed and its library keeps the name `remus` |
 | crates.io | `remus-math`, `remus-geometry`, `remus-topology`, `remus-algo`, `remus-blend`, `remus-check`, `remus-heal`, `remus-offset`, `remus-sketch`, `remus-operations`, `remus-io`, `remus-render`, `remus-wasm`, `remus-wasm-io` | the workspace crates under their own names |
-| npm | `remus-wasm`, `remus-wasm-io` | the kernel and translator packages built from `crates/wasm/pkg` and `crates/wasm-io/pkg` |
+| npm | `@esaueng/remus`, `@esaueng/remus-io` | the kernel and translator packages built from `crates/wasm/pkg` and `crates/wasm-io/pkg`, under the project's npm organization `esaueng` (created 2026-12-12); the build still names them `remus-wasm` and `remus-wasm-io` until the first release renames them |
 
-On 2026-12-12 the registries returned 404 for every name above, so none of
-them belonged to upstream or anyone else. A name counts as reserved only after
-this project publishes it.
+On 2026-12-12 crates.io returned 404 for every crate name above. The npm scope
+belongs to the project's organization, so its names cannot be taken; the
+unscoped `remus` on npm is an unrelated package. A crate name counts as
+reserved only after this project publishes it, and nothing is published only
+to hold a name: npm and crates.io both treat a package with no genuine
+function as squatting.
 
 The manual `Build OpenZCAD WASM Candidate` workflow is validation-only: it
 builds and uploads a short-lived workflow artifact, but cannot push commits or
