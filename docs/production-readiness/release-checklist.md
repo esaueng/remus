@@ -137,6 +137,7 @@ can be supplied for rehearsal before the tag exists.
    cargo publish --workspace --locked --registry crates-io --dry-run
    cargo xtask wasm-publish --dry-run
    python3 scripts/registry_release.py "$TAG_NAME" --collect
+   python3 scripts/publish_registry.py "$TAG_NAME"
    ```
 
 2. Dispatch with publication disabled. Inspect `registry-packages`, its
@@ -157,8 +158,12 @@ can be supplied for rehearsal before the tag exists.
    checksums in the new run before approving the environment. The workflow
    verifies the tag, checks the main CI result, compares a fresh Cargo dry run
    byte for byte against the reviewed crates and attests the archive checksums.
-   Cargo publishes workspace crates in dependency order. npm
-   publishes the tested tarballs with provenance.
+   The workflow inventories both registries before writing. It publishes
+   crates in dependency order and verifies each public checksum before
+   continuing. Allow about 102 minutes of pacing for 15 new names under
+   [crates.io rate limits](https://crates.io/docs/rate-limits), plus build
+   and indexing time. The publish job has four hours. npm publishes the
+   tested tarballs with provenance once all Rust versions match.
 5. Check each registry version and checksum against the release record.
    Verify attestations and npm provenance. Install both npm packages and
    the Rust facade from the registries, run the smoke flow, and record the
@@ -166,10 +171,18 @@ can be supplied for rehearsal before the tag exists.
 
 ### Interrupted publication
 
-Registry uploads are separate operations. Stop on a failure and inventory
-both registries by version and checksum before retrying. Do not overwrite,
-retag or blindly retry an immutable version. For a partial release, keep
-consumers on the last verified build and prepare a new coordinated version
-with updated exact pins and fresh checks. The maintainer decides whether to
-yank affected crates or deprecate npm versions and records the reason. For
-the first release the fallback is the last verified Git commit.
+Keep consumers on the last verified build (the last verified Git commit for
+the first release). Inspect both registries and the original SHA256SUMS.
+For a transient failure, rerun only the failed publish job on the original
+tagged commit while its approved artifact is retained. Review the environment
+approval again. Never move the tag. The job skips exact checksum matches
+and uploads only missing versions. Conflicting, yanked or deprecated versions
+and missing npm provenance metadata stop the run. Verify the attestations
+separately before announcing the release. Cargo retries explicit rate limits
+at most twice after a refill and a fresh registry check. If an upload is
+slow to appear, wait for the registry to settle before resuming.
+
+If the original artifacts cannot be verified or the contents must change,
+prepare a new coordinated version with updated exact pins and fresh checks.
+The maintainer decides whether to yank affected crates or deprecate npm
+versions and records the reason.

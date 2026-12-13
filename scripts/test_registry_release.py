@@ -1,4 +1,6 @@
 """Regression coverage for the public package set and the release gates."""
+import base64
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -7,9 +9,11 @@ import sys
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 sys.dont_write_bytecode = True
+import publish_registry as publisher
 from registry_release import CRATES, collect, scan_contents, validate_versions, verify_archive
 from wasm_notices import attribution_text, license_files
 
@@ -191,7 +195,147 @@ class ReleaseTest(unittest.TestCase):
         self.assertLess(publish.index("--require-tag"), publish.index("cargo publish"))
         self.assertLess(publish.index("sha256sum --strict --check"), publish.index("cargo publish"))
         self.assertLess(publish.index('cmp "$archive"'), publish.index("CARGO_REGISTRY_TOKEN"))
-        self.assertIn("--provenance --access public", publish)
+        self.assertIn('python3 scripts/publish_registry.py "$TAG_NAME"', prepare)
+        self.assertNotIn("--publish ", prepare)
+        self.assertIn("timeout-minutes: 240", publish)
+        self.assertLess(publish.index("test \"$HAS_NPM\""), publish.index("--publish crates"))
+        self.assertLess(publish.index("--publish crates"), publish.index("--publish npm"))
+
+
+class PublicationTest(unittest.TestCase):
+    version = "2026.2.0"
+
+    def setUp(self):
+        self.crates = sorted(CRATES)
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.enterContext(patch.object(publisher, "OUT", Path(self.directory.name)))
+        self.sleep = self.enterContext(patch("publish_registry.time.sleep"))
+        self.run = self.enterContext(patch("publish_registry.subprocess")).run
+        self.request = self.enterContext(patch("publish_registry.urlopen"))
+        self.enterContext(patch("builtins.print"))
+        for name in [*self.crates, *publisher.NPM]:
+            publisher.archive(name, self.version).write_bytes(name.encode())
+
+    def test_order_includes_published_dev_dependencies_only(self):
+        packages = json.loads(subprocess.check_output(
+            ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]))["packages"]
+        order = publisher.crate_order(packages)
+        self.assertCountEqual(order, CRATES)
+        for dependency, consumer in [("remus-math", "remus-topology"), ("remus-check", "remus-algo"),
+                                     ("remus-offset", "remus-operations"), ("remus-operations", "remus-io"),
+                                     ("remus-kernel", "remus-wasm")]:
+            self.assertLess(order.index(dependency), order.index(consumer))
+
+    def test_plan_is_read_only_and_first_release_paces_ten_refills(self):
+        with patch.object(publisher, "status", return_value="new"), patch.object(publisher, "upload") as upload:
+            publisher.release(self.crates, self.version, None)
+            upload.assert_not_called()
+            self.sleep.assert_not_called()
+            events = []
+            upload.side_effect = lambda name, version: events.append(name)
+            self.sleep.side_effect = events.append
+            publisher.release(self.crates, self.version, "crates")
+            self.assertEqual(events, self.crates[:5] + [v for n in self.crates[5:] for v in (610, n)])
+
+    def test_partial_release_and_npm_gate(self):
+        verified = set(self.crates[:5])
+        with patch.object(publisher, "status", side_effect=lambda n, v: "verified" if n in verified else "new"), \
+                patch.object(publisher, "upload") as upload:
+            with self.assertRaisesRegex(ValueError, "incomplete Rust"):
+                publisher.release(self.crates, self.version, "npm")
+            upload.assert_not_called()
+            publisher.release(self.crates, self.version, "crates")
+            self.assertEqual([c.args[0] for c in upload.call_args_list], self.crates[5:])
+            self.assertEqual(self.sleep.call_count, 10)
+            verified.update(self.crates + [publisher.NPM[0]])
+            upload.reset_mock()
+            publisher.release(self.crates, self.version, "npm")
+            upload.assert_called_once_with(publisher.NPM[1], self.version)
+
+    def answer(self, data):
+        response = self.request.return_value.__enter__.return_value
+        response.status = 200
+        response.read.return_value = json.dumps(data).encode()
+
+    def test_registry_checks_content_and_refuses_yanks(self):
+        name = self.crates[0]
+        row = dict(name=name, vers=self.version, yanked=False, cksum=hashlib.sha256(name.encode()).hexdigest())
+        self.answer(row)
+        self.assertEqual(publisher.status(name, self.version), "verified")
+        for change in (dict(yanked=True), dict(cksum="different"), dict(name="wrong")):
+            self.answer(row | change)
+            with self.assertRaises(ValueError):
+                publisher.status(name, self.version)
+        self.answer(row | dict(vers="2026.1.0"))
+        self.assertEqual(publisher.status(name, self.version), "update")
+        self.request.side_effect = HTTPError("url", 404, "", {}, None)
+        self.assertEqual(publisher.status(name, self.version), "new")
+        self.request.side_effect = HTTPError("url", 503, "", {}, None)
+        with self.assertRaises(HTTPError):
+            publisher.status(name, self.version)
+
+    def test_conflict_on_last_npm_package_stops_before_first_crate(self):
+        name = publisher.NPM[-1]
+        integrity = "sha512-" + base64.b64encode(hashlib.sha512(name.encode()).digest()).decode()
+        entry = dict(name=name, version=self.version, dist=dict(integrity=integrity))
+        self.answer(dict(name=name, versions={self.version: entry}))
+        with self.assertRaisesRegex(ValueError, "missing npm provenance"):
+            publisher.status(name, self.version)
+        entry["dist"]["attestations"] = dict(url="https://registry.npmjs.org/example",
+                                            provenance=dict(predicateType="https://slsa.dev/provenance/v1"))
+        self.answer(dict(name=name, versions={self.version: entry}))
+        self.assertEqual(publisher.status(name, self.version), "verified")
+        entry["dist"]["integrity"] = "sha512-changed"
+        self.answer(dict(name=name, versions={self.version: entry}))
+        self.request.side_effect = ([HTTPError("url", 404, "", {}, None)] * 16 + [self.request.return_value])
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            publisher.release(self.crates, self.version, "crates")
+        self.run.assert_not_called()
+
+    def test_npm_provenance_and_delayed_visibility(self):
+        name = publisher.NPM[0]
+        with patch.object(publisher, "status", side_effect=["new", "verified"]):
+            publisher.upload(name, self.version)
+        self.run.assert_called_once_with(
+            ["npm", "publish", str(publisher.archive(name, self.version)), "--ignore-scripts",
+             "--provenance", "--access", "public"], check=True)
+        self.sleep.assert_called_once_with(10)
+
+    def test_cargo_rechecks_after_throttling_and_never_retries_ambiguous_failure(self):
+        name = self.crates[0]
+        limited = Mock(returncode=101, stderr="failed to get a 200 OK response, got 429")
+        success = Mock(returncode=0)
+        with patch("publish_registry.Path.read_bytes", return_value=b"reviewed"), \
+                patch.object(publisher, "status") as status:
+            self.run.side_effect = [success, limited, success]
+            status.side_effect = ["new", "verified"]
+            publisher.upload(name, self.version)
+            self.sleep.assert_called_once_with(610)
+            command = ["cargo", "publish", "--package", name, "--locked", "--registry", "crates-io"]
+            self.assertEqual([c.args[0] for c in self.run.call_args_list],
+                             [command + ["--dry-run"], command, command])
+            self.run.side_effect = [success, limited]
+            status.side_effect = ["verified"]
+            publisher.upload(name, self.version)
+            self.run.side_effect = [success, Mock(returncode=101, stderr="timeout")]
+            with self.assertRaisesRegex(RuntimeError, "Cargo publish failed"):
+                publisher.upload(name, self.version)
+            self.run.side_effect = [success, limited, limited, limited]
+            status.side_effect = ["new", "new"]
+            with self.assertRaisesRegex(RuntimeError, "Cargo publish failed"):
+                publisher.upload(name, self.version)
+
+    def test_changed_repackaging_and_unconfirmed_upload_stop(self):
+        with patch("publish_registry.Path.read_bytes", side_effect=[b"changed", b"reviewed"]):
+            with self.assertRaisesRegex(ValueError, "archive changed"):
+                publisher.upload(self.crates[0], self.version)
+        self.assertEqual(self.run.call_count, 1)
+        self.run.reset_mock()
+        with patch.object(publisher, "status", return_value="new"):
+            with self.assertRaisesRegex(RuntimeError, "not visible"):
+                publisher.upload(publisher.NPM[0], self.version)
+        self.assertEqual(self.run.call_count, 1)
 
 
 if __name__ == "__main__":
