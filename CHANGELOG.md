@@ -6,6 +6,59 @@ historical predecessor-line records, retained for provenance. The
 
 ## Unreleased
 
+* **math:** Sphere–torus booleans at small scale find every section loop
+  (B38). The general analytic marcher sized its step, seed-merge radius and
+  fit residual for unit geometry. At 1e-3 the merge radius outgrew a radius
+  8e-3 sphere, so of the two loops where a torus tube pierces it only one
+  was marched: the fuse and sphere − torus cut came back Exact with a
+  same-sense edge and the torus kept whole, and a sibling pair's intersect
+  and cut came back invalid. The fit residual also sat outside the
+  holed-hemisphere mesher's radius-relative tolerance below scale 2e-3, and
+  the mesh opened. All three now follow the smaller carrier's physical size
+  below 0.25 across (a narrow band of a large carrier is not small); larger
+  carriers keep their old values, and the fit residual never drops under
+  what the intersection corrector delivers or the coordinates' rounding
+  allows, nor rises over its old 1e-9. Seeds now merge only within one
+  march step where both carriers' normals and the section's direction
+  agree (or where both are tangent points), at no extra corrections, and a marched loop claims only the seeds
+  on its fitted curve, so two loops closer than
+  the old ten-step radius, or than one step (a cylinder through a torus
+  tube cuts it in two loops one tube diameter apart), both march; such
+  pairs had lost a loop at every scale. A trace now closes on the step that
+  returns to its seed the way it left it, not within five steps of it, which
+  closed loops round a 0.1 torus tube halfway round, and loops round a
+  1e-4 tube without going round it. A
+  step that turns the section's oriented tangent by over 45 degrees is
+  retried at half length, so a trace no longer slides onto a neighbouring
+  loop whose facing arc runs the other way; so is a step that corrects back
+  behind where it started, which doubled a trace back over its first arm
+  round a tube far thinner than the step and marched that loop twice. At 1e-3, 22 of the
+  24 seed matrix cells build and mesh as at unit scale; the rest refuse,
+  typed. Stale ignores on four sphere–box, sphere–cone and sphere–torus
+  regressions that already pass are lifted.
+
+## 2026.2.2 (release candidate)
+
+* The first registry candidate now targets `2026.2.2` across all 15 Rust
+  crates and both scoped npm packages. This supersedes the `2026.2.0`
+  rehearsal and the intervening `2026.2.1` Git package proposal.
+* Cross-drilled rims round on the material side (#2332). Volume calculations
+  retain small features on long planar prisms (#2331).
+* Git packages omit the workspace README so consumers can verify the
+  installed files against each manifest (#2334). Rust crates retain it.
+* The kernel build identity changes. Rebuild cached sessions from their
+  modeling history when an older snapshot reports `build_mismatch`. See
+  [kernel snapshots](docs/kernel-snapshots.md).
+
+* **Breaking Cargo manifest change.** The facade package is `remus-kernel`.
+  Keep the dependency key `remus` and add `package = "remus-kernel"` to
+  existing Git dependencies. Use `cargo test -p remus-kernel`. Rust imports
+  stay `use remus::...`.
+* The registry release pairs `@esaueng/remus` with `@esaueng/remus-io` at the
+  same version. Existing Git consumers keep their package names. The local
+  `wasm-publish` command now requires `--dry-run`. Only the manually approved
+  registry workflow publishes.
+
 * **algo:** A sealed torus cavity survives a boolean that leaves it whole
   (#2304). A clip, boss or pocket beside a ring-shaped void used to return a
   valid one-shell body with the void filled in (395 mm³ of material for an

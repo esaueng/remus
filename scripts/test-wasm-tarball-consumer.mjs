@@ -5,6 +5,10 @@
  * installed packages.
  *
  * Usage: node scripts/test-wasm-tarball-consumer.mjs
+ *
+ * A release passes the tarballs it will publish instead, keyed
+ * by their registry names:
+ *   REMUS_RELEASE_TARBALLS='{"@esaueng/remus":"/abs/kernel.tgz","@esaueng/remus-io":"/abs/io.tgz"}'
  */
 
 import assert from 'node:assert/strict';
@@ -65,6 +69,16 @@ const packageDirs = {
   'remus-wasm': resolve(projectRoot, 'crates/wasm/pkg'),
   'remus-wasm-io': resolve(projectRoot, 'crates/wasm-io/pkg'),
 };
+// Release tarballs are installed as built: the names a consumer imports are
+// the names they carry.
+const releaseTarballs = process.env.REMUS_RELEASE_TARBALLS
+  ? JSON.parse(process.env.REMUS_RELEASE_TARBALLS)
+  : null;
+const packageNames = releaseTarballs
+  ? ['@esaueng/remus', '@esaueng/remus-io']
+  : Object.keys(packageDirs);
+if (releaseTarballs) assert.deepEqual(Object.keys(releaseTarballs).sort(), packageNames);
+const [kernelName, ioName] = packageNames;
 const temporaryRoot = mkdtempSync(resolve(tmpdir(), 'remus-tarball-consumer-'));
 const consumerDir = resolve(temporaryRoot, 'consumer');
 const npmEnvironment = {
@@ -78,7 +92,9 @@ const npmArgs = args => process.platform === 'win32'
 
 try {
   mkdirSync(consumerDir);
-  const tarballs = Object.values(packageDirs).map((packageDir) => {
+  const tarballs = packageNames.map((name) => {
+    if (releaseTarballs) return resolve(releaseTarballs[name]);
+    const packageDir = packageDirs[name];
     const packOutput = execFileSync(
       npmCommand,
       npmArgs(['pack', packageDir, '--json', '--pack-destination', temporaryRoot]),
@@ -106,7 +122,7 @@ try {
   );
 
   const consumerRequire = createRequire(resolve(consumerDir, 'consumer.cjs'));
-  for (const name of Object.keys(packageDirs)) {
+  for (const name of packageNames) {
     const resolvedEntry = consumerRequire.resolve(name);
     const installedPackageDir = realpathSync(resolve(consumerDir, `node_modules/${name}`));
     assert.ok(
@@ -116,7 +132,7 @@ try {
     console.log(`ok - installed tarball entry resolved from ${resolvedEntry}`);
   }
 
-  const packageExports = consumerRequire('remus-wasm');
+  const packageExports = consumerRequire(kernelName);
   part(() => runSingleEdgeChamferPackaged(packageExports));
   assert.equal(typeof packageExports.RemusKernel, 'function', 'installed RemusKernel export');
   assert.equal(
@@ -129,7 +145,7 @@ try {
     'function',
     'installed decodeEvolutionPayload export',
   );
-  const ioExports = consumerRequire('remus-wasm-io');
+  const ioExports = consumerRequire(ioName);
   assert.equal(typeof ioExports.RemusIo, 'function', 'installed RemusIo export');
 
   part(() => runSecurityResourceRegressions({ ...packageExports, ...ioExports }));
@@ -145,8 +161,8 @@ try {
   part(() => runMixedSeamFilletPackaged(packageExports));
   part(() => runRotationalFaceEditsPackaged({ ...packageExports, ...ioExports }));
   part(() => runPackagedPreviewWorkContract({
-    kernelPackage: realpathSync(resolve(consumerDir, 'node_modules/remus-wasm')),
-    ioPackage: realpathSync(resolve(consumerDir, 'node_modules/remus-wasm-io')),
+    kernelPackage: realpathSync(resolve(consumerDir, `node_modules/${kernelName}`)),
+    ioPackage: realpathSync(resolve(consumerDir, `node_modules/${ioName}`)),
   }));
   runOpenZcadConsumerRegressions({ ...packageExports, ...ioExports }, part);
   part(() => runGridPatternPackaged(packageExports));

@@ -1,5 +1,5 @@
 //! B71 family qualification: cross-drilled bore mesh quality and the
-//! wrong-side rim-fillet refusal across bore/stock sizes, tool placement,
+//! material-removing rim fillet across bore/stock sizes, tool placement,
 //! seam-relative angles, thin retained walls, and scale.
 //!
 //! The B71 witness
@@ -8,13 +8,13 @@
 //! the family around it with independent oracles only: per-face chord sag
 //! against each analytic carrier's implicit equation, indexed and welded
 //! closure, triangle winding, analytic ray-cast material probes, and volume
-//! convergence against a Simpson closed form — plus the typed wrong-side
-//! refusal (with rollback) on a cost-bounded subset, since each refusal pays
-//! a ~6000-sample analytic Monte Carlo.
+//! convergence against a Simpson closed form. For rounded rims also check
+//! both normals, ball centres and radius between stations. Forced wrong-side
+//! candidates are exercised inside `blend_ops` under the transactional guard.
 //!
 //! Nothing here trusts a mesh density: the chord slab bounds the volume from
-//! the measured area, and the refusal rests on the analytic material oracle
-//! in `remus_operations::blend_material`, not on any volume delta.
+//! the measured area, and the material guard uses the analytic oracle
+//! in `remus_operations::blend_material`.
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
@@ -27,6 +27,7 @@ use remus_operations::primitives::make_cylinder;
 use remus_operations::transform::transform_solid;
 use remus_topology::Topology;
 use remus_topology::face::FaceSurface;
+use remus_topology::solid::SolidId;
 
 /// Drill an `x`-directed bore of radius `bore` through a shaft of radius
 /// `stock_r` and height `stock_h` at mid-height, with the tool spun `rot_z`
@@ -37,10 +38,34 @@ fn drilled_shaft(
     bore: f64,
     rot_z: f64,
 ) -> (Topology, remus_topology::solid::SolidId) {
+    offset_shaft(stock_r, stock_h, bore, rot_z, 0.0)
+}
+
+fn offset_shaft(
+    stock_r: f64,
+    stock_h: f64,
+    bore: f64,
+    rot_z: f64,
+    offset: f64,
+) -> (Topology, remus_topology::solid::SolidId) {
+    spun_shaft(stock_r, stock_h, bore, rot_z, offset, 0.0)
+}
+
+fn spun_shaft(
+    stock_r: f64,
+    stock_h: f64,
+    bore: f64,
+    rot_z: f64,
+    offset: f64,
+    spin: f64,
+) -> (Topology, SolidId) {
     let mut topo = Topology::new();
     let shaft = make_cylinder(&mut topo, stock_r, stock_h).unwrap();
     let len = stock_h + 4.0 * stock_r;
     let tool = make_cylinder(&mut topo, bore, len).unwrap();
+    if spin != 0.0 {
+        transform_solid(&mut topo, tool, &Mat4::rotation_z(spin)).unwrap();
+    }
     transform_solid(
         &mut topo,
         tool,
@@ -50,7 +75,7 @@ fn drilled_shaft(
     transform_solid(
         &mut topo,
         tool,
-        &Mat4::translation(-len / 2.0, 0.0, stock_h / 2.0),
+        &Mat4::translation(-len / 2.0, offset, stock_h / 2.0),
     )
     .unwrap();
     transform_solid(&mut topo, tool, &Mat4::rotation_z(rot_z)).unwrap();
@@ -317,27 +342,147 @@ fn first_cylinder_rim(
         .expect("drilled body must have a cylinder-cylinder hole rim")
 }
 
-/// The wrong-side refusal with complete rollback (cost-bounded: analytic MC).
-fn check_refusal(
+/// Recover a ball independently at each contact by stepping into the
+/// material along the cylinder normal. The two centres must coincide,
+/// and the entire circular section must lie on that ball. Sample away
+/// from the fitted stations too.
+fn check_ball(topo: &Topology, sharp: SolidId, solid: SolidId, radius: f64) {
+    use remus_check::classify::{
+        ClassifyOptions,
+        PointClassification::{Inside, Outside},
+        PreparedSolid,
+    };
+    use remus_operations::query::{edge_is_g1, self_seam_is_g1};
+    use remus_topology::explorer::solid_faces;
+    let bands: Vec<_> = solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|f| matches!(topo.face(*f).unwrap().surface(), FaceSurface::Nurbs(_)))
+        .collect();
+    assert_eq!(bands.len(), 1);
+    let id = bands[0];
+    let band = topo.face(id).unwrap();
+    let FaceSurface::Nurbs(surface) = band.surface() else {
+        unreachable!()
+    };
+    let adjacency = topo.build_adjacency(solid).unwrap();
+    let tol = remus_math::tolerance::Tolerance::new().linear;
+    let mut contacts = Vec::new();
+    let mut seams = 0;
+    for oe in topo.wire(band.outer_wire()).unwrap().edges() {
+        let e = oe.edge();
+        let faces = adjacency.faces_for_edge(e);
+        let Some(&f) = faces.iter().find(|&&f| f != id) else {
+            assert!(self_seam_is_g1(topo, e, id).unwrap());
+            seams += 1;
+            continue;
+        };
+        assert!(edge_is_g1(topo, e, id, f).unwrap(), "contact {e:?}");
+        assert!(topo.edge(e).unwrap().tolerance().unwrap() <= tol);
+        let support = topo.face(f).unwrap();
+        assert!(matches!(support.surface(), FaceSurface::Cylinder(_)));
+        let p = topo.vertex(topo.edge(e).unwrap().start()).unwrap().point();
+        let u = if (surface.evaluate(0.0, 0.0) - p).length() <= tol {
+            0.0_f64
+        } else {
+            1.0
+        };
+        contacts.push((u, support));
+    }
+    assert_eq!((contacts.len(), seams), (2, 2));
+    assert!((contacts[0].0 - contacts[1].0).abs() > 0.5);
+    assert_ne!(contacts[0].1.is_reversed(), contacts[1].1.is_reversed());
+    let mut probes = Vec::new();
+    for k in 0..=257 {
+        let v = f64::from(k) / 257.0;
+        let centers = [0, 1].map(|i| {
+            let (u, support) = contacts[i];
+            let p = surface.evaluate(u, v);
+            assert!(carrier_distance(support.surface(), p) <= tol);
+            let radial = carrier_normal(support.surface(), p);
+            let outward = if support.is_reversed() {
+                -radial
+            } else {
+                radial
+            };
+            let n = surface.normal(u, v).unwrap();
+            let n = if band.is_reversed() { -n } else { n };
+            assert!(1.0 - n.dot(outward) <= 1e-10, "G1 at {u}, {v}");
+            p - outward * radius
+        });
+        assert!((centers[0] - centers[1]).length() <= tol);
+        for i in 1..8 {
+            let p = surface.evaluate(f64::from(i) / 8.0, v);
+            assert!(((p - centers[0]).length() - radius).abs() <= tol);
+        }
+        if k % 32 == 0 {
+            // Both points are in the sharp corner. Only the one just
+            // inside the ball should remain after rounding.
+            let mid = surface.evaluate(0.5, v);
+            let step = (mid - centers[0]) * 0.05;
+            probes.extend([mid - step, mid + step]);
+        }
+    }
+    let classify = |body| {
+        PreparedSolid::prepare(topo, body)
+            .unwrap()
+            .classify_points(&probes, &ClassifyOptions::default())
+            .unwrap()
+    };
+    assert_eq!(classify(sharp), vec![Inside; probes.len()]);
+    assert_eq!(classify(solid), [Inside, Outside].repeat(probes.len() / 2));
+}
+
+/// A volume sanity check for the family. A centred bore rim of radius `b` in a
+/// shaft of radius `R` is at least the bore circumference `2πb` long and at
+/// most 1.3 times it (the saddle's axial swing), and its material dihedral
+/// runs from 90° down to `90° − asin(b/R)`, so the rolling-ball section
+/// `r²(cot(φ/2) − (π − φ)/2)` lies between the quarter round `r²(1 − π/4)`
+/// and its value at the smallest dihedral.
+fn check_round(
     topo: &mut Topology,
     solid: remus_topology::solid::SolidId,
-    rim: remus_topology::edge::EdgeId,
+    stock_r: f64,
+    bore: f64,
     radius: f64,
-    what: &str,
+    name: &str,
 ) {
-    let before = remus_io::arena_io::serialize_solid(topo, solid).unwrap();
-    let error = match remus_operations::blend_ops::fillet_v2(topo, solid, &[rim], radius) {
-        Err(error) => error,
-        Ok(_) => panic!("{what}: wrong-side blend must refuse"),
+    use remus_operations::tessellate::{
+        boundary_edge_count, non_manifold_edge_count, tessellate_solid, welded_mesh_quality,
     };
-    assert!(
-        error.to_string().contains("convex edges added"),
-        "{what}: typed refusal, got {error}"
-    );
+    let rim = first_cylinder_rim(topo, solid);
+    let original = remus_io::arena_io::serialize_solid(topo, solid).unwrap();
+    let deflection = 0.01 * stock_r / 3.0;
+    let before = remus_operations::measure::solid_volume(topo, solid, deflection).unwrap();
+    let rounded = remus_operations::blend_ops::fillet_v2(topo, solid, &[rim], radius)
+        .unwrap_or_else(|error| panic!("{name}: rim rounds: {error}"));
+    assert!(!rounded.is_partial);
+    assert_eq!(rounded.succeeded, [rim]);
     assert_eq!(
         remus_io::arena_io::serialize_solid(topo, solid).unwrap(),
-        before,
-        "{what}: rollback must restore the input exactly"
+        original
+    );
+    let report = remus_operations::validate::validate_solid(topo, rounded.solid).unwrap();
+    assert!(report.is_valid(), "{name}: {report:?}");
+    check_ball(topo, solid, rounded.solid, radius);
+    let mesh = tessellate_solid(topo, rounded.solid, deflection).unwrap();
+    assert_eq!(
+        (boundary_edge_count(&mesh), non_manifold_edge_count(&mesh)),
+        (0, 0),
+        "{name}"
+    );
+    let quality = welded_mesh_quality(&mesh);
+    assert!(quality.is_watertight(), "{name}: {quality:?}");
+    let removed =
+        before - remus_operations::measure::solid_volume(topo, rounded.solid, deflection).unwrap();
+    let section =
+        |phi: f64| radius * radius * (1.0 / (phi / 2.0).tan() - (std::f64::consts::PI - phi) / 2.0);
+    let circumference = std::f64::consts::TAU * bore;
+    let low = section(std::f64::consts::FRAC_PI_2) * circumference;
+    let high = section(std::f64::consts::FRAC_PI_2 - (bore / stock_r).asin()) * 1.3 * circumference;
+    assert!(
+        removed > low && removed < high,
+        "{name}: removed {removed} outside [{low}, {high}]"
     );
 }
 
@@ -403,27 +548,23 @@ fn b71_family_scale_invariance() {
             0.0,
             "scaled",
         );
-        let rim = first_cylinder_rim(&topo, solid);
-        check_refusal(
+        check_round(
             &mut topo,
             solid,
-            rim,
+            3.0 * scale,
+            scale,
             0.15 * scale,
-            &format!("scale {scale} refusal"),
+            &format!("scale {scale}"),
         );
     }
 }
 
 #[test]
-fn b71_family_wrong_side_refusals() {
-    // Refusal across meshes (coarse and fine pre-conditioning does not move
-    // the analytic verdict), placement, and bore size.
-    // The off-seam and thin-wall members are no longer refusals: their rim
-    // edges carry descending trims, which the walker used to read backwards
-    // (the ball rolled on the wrong side). They now build the convex round,
-    // checked in `b71_rims_round_on_the_material_side`.
+fn b71_rims_round_on_the_material_side() {
     let members = [
         (3.0, 12.0, 1.0, 0.0, 0.15, "pclass"),
+        (3.0, 12.0, 1.0, 0.37, 0.15, "off-seam"),
+        (3.0, 30.0, 2.5, 0.0, 0.15, "thin retained wall"),
         (3.0, 30.0, 2.0, 0.0, 0.15, "core b=2"),
     ];
     for (stock_r, stock_h, bore, rot_z, radius, name) in members {
@@ -444,46 +585,160 @@ fn b71_family_wrong_side_refusals() {
                 "{name}: closed at {deflection}"
             );
         }
-        let rim = first_cylinder_rim(&topo, solid);
-        check_refusal(&mut topo, solid, rim, radius, name);
+        check_round(&mut topo, solid, stock_r, bore, radius, name);
     }
 }
 
-/// The off-seam (tool spun 0.37 rad) and thin-wall (b 2.5 in r 3) bore
-/// rims round at r 0.15: a valid body that removes material.
-///
-/// BOUNDED INTERVAL for the removed volume. A bore rim of radius `b` in a
-/// shaft of radius `R` is at least the bore circumference `2πb` long and at
-/// most 1.3 times it (the saddle's axial swing), and its material dihedral
-/// runs from 90° down to `90° − asin(b/R)`, so the rolling-ball section
-/// `r²(cot(φ/2) − (π − φ)/2)` lies between the quarter round `r²(1 − π/4)`
-/// and its value at the smallest dihedral.
 #[test]
-fn b71_rims_round_on_the_material_side() {
-    for (stock_r, stock_h, bore, rot_z, name) in [
-        (3.0, 12.0, 1.0, 0.37, "off-seam"),
-        (3.0, 30.0, 2.5, 0.0, "thin retained wall"),
-    ] {
-        let radius = 0.15_f64;
-        let (mut topo, solid) = drilled_shaft(stock_r, stock_h, bore, rot_z);
-        let rim = first_cylinder_rim(&topo, solid);
-        let before = remus_operations::measure::solid_volume(&topo, solid, 0.01).unwrap();
-        let rounded = remus_operations::blend_ops::fillet_v2(&mut topo, solid, &[rim], radius)
-            .unwrap_or_else(|error| panic!("{name}: rim rounds: {error}"));
-        let report = remus_operations::validate::validate_solid(&topo, rounded.solid).unwrap();
-        assert!(report.is_valid(), "{name}: {report:?}");
-        let removed =
-            before - remus_operations::measure::solid_volume(&topo, rounded.solid, 0.01).unwrap();
-        let section = |phi: f64| {
-            radius * radius * (1.0 / (phi / 2.0).tan() - (std::f64::consts::PI - phi) / 2.0)
-        };
-        let circumference = std::f64::consts::TAU * bore;
-        let low = section(std::f64::consts::FRAC_PI_2) * circumference;
-        let high =
-            section(std::f64::consts::FRAC_PI_2 - (bore / stock_r).asin()) * 1.3 * circumference;
+fn transverse_bore_offset_and_cap_clearance() {
+    use remus_operations::OperationsError;
+    use remus_operations::blend_ops::{BlendError, fillet_v2};
+
+    let (mut topo, solid) = offset_shaft(5.0, 20.0, 1.5, 0.37, 0.7);
+    let rim = first_cylinder_rim(&topo, solid);
+    let before = remus_io::arena_io::serialize_solid(&topo, solid).unwrap();
+    // The nearer side of the shaft limits r to (5 - 1.5 - 0.7)/2 = 1.4.
+    let err = fillet_v2(&mut topo, solid, &[rim], 1.45)
+        .err()
+        .expect("offset cylinders miss");
+    assert!(
+        matches!(
+            err,
+            OperationsError::Blend(BlendError::RadiusTooLarge { .. })
+        ),
+        "{err}"
+    );
+    assert_eq!(
+        remus_io::arena_io::serialize_solid(&topo, solid).unwrap(),
+        before
+    );
+    check_round(&mut topo, solid, 5.0, 1.5, 0.3, "off-centre");
+
+    let (mut topo, solid) = drilled_shaft(3.0, 2.2, 1.0, 0.0);
+    let rim = first_cylinder_rim(&topo, solid);
+    let before = remus_io::arena_io::serialize_solid(&topo, solid).unwrap();
+    let err = fillet_v2(&mut topo, solid, &[rim], 0.15)
+        .err()
+        .expect("stock contact runs off cap");
+    assert!(
+        matches!(
+            err,
+            OperationsError::Blend(BlendError::CliffEncountered { .. })
+        ),
+        "{err}"
+    );
+    assert_eq!(
+        remus_io::arena_io::serialize_solid(&topo, solid).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn saddle_fold_refuses_atomically() {
+    let (mut topo, solid) = drilled_shaft(3.0, 12.0, 1.0, 0.0);
+    let rim = first_cylinder_rim(&topo, solid);
+    let before = remus_io::arena_io::serialize_solid(&topo, solid).unwrap();
+    let result = remus_operations::blend_ops::fillet_v2(&mut topo, solid, &[rim], 0.878);
+    assert!(result.is_err(), "accepted folded saddle");
+    assert_eq!(
+        before,
+        remus_io::arena_io::serialize_solid(&topo, solid).unwrap()
+    );
+}
+
+#[test]
+fn cap_and_bore_setbacks_must_fit_together() {
+    check_cap_pair(2.7, false);
+}
+
+#[test]
+fn cap_and_bore_respect_clearance_margin_in_both_orders() {
+    check_cap_pair(3.000_000_1, true);
+}
+
+fn check_cap_pair(height: f64, margin: bool) {
+    use remus_topology::edge::EdgeCurve;
+    let (topo, solid) = drilled_shaft(3.0, height, 1.0, 0.0);
+    let rim = first_cylinder_rim(&topo, solid);
+    let cap = remus_topology::explorer::solid_edges(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&id| {
+            matches!(topo.edge(id).unwrap().curve(), EdgeCurve::Circle(c) if c.center().z() > 2.6)
+        })
+        .unwrap();
+    let before = remus_io::arena_io::serialize_solid(&topo, solid).unwrap();
+    for edges in [[cap, rim], [rim, cap]] {
+        let mut live = topo.clone();
+        let result = remus_operations::blend_ops::fillet_v2(&mut live, solid, &edges, 0.25);
+        let err = result.err().expect("accepted overlapping cap and bore");
         assert!(
-            removed > low && removed < high,
-            "{name}: removed {removed} outside [{low}, {high}]"
+            matches!(
+                err,
+                remus_operations::OperationsError::Blend(
+                    remus_operations::blend_ops::BlendError::CliffEncountered { margin_only, .. }
+                ) if margin_only == margin
+            ),
+            "{edges:?}: {err}"
         );
+        assert_eq!(
+            before,
+            remus_io::arena_io::serialize_solid(&live, solid).unwrap()
+        );
+        // The same two setbacks at 0.15 leave at least a 0.05 strip of shaft wall.
+        remus_operations::blend_ops::fillet_v2(&mut live, solid, &edges, 0.15)
+            .expect("separated cap and bore");
+    }
+}
+
+#[test]
+fn regular_saddle_near_fold_still_rounds() {
+    let (mut topo, solid) = drilled_shaft(3.0, 12.0, 1.0, 0.0);
+    let rim = first_cylinder_rim(&topo, solid);
+    let result = remus_operations::blend_ops::fillet_v2(&mut topo, solid, &[rim], 0.877)
+        .expect("regular saddle below fold");
+    assert!(
+        remus_operations::validate::validate_solid(&topo, result.solid)
+            .unwrap()
+            .is_valid()
+    );
+}
+
+#[test]
+fn variable_bore_and_spun_saddle_clear_the_cap_in_both_orders() {
+    use remus_blend::{fillet_builder::FilletBuilder, radius_law::RadiusLaw};
+    use remus_topology::edge::EdgeCurve;
+    for (height, spin, radius) in [(5.508_000_4, 0.003, 0.877), (3.0, 0.0, 0.25)] {
+        let (topo, solid) = spun_shaft(3.0, height, 1.0, 0.0, 0.0, spin);
+        let rim = first_cylinder_rim(&topo, solid);
+        let cap = remus_topology::explorer::solid_edges(&topo, solid).unwrap().into_iter()
+            .find(|&id| matches!(topo.edge(id).unwrap().curve(), EdgeCurve::Circle(c) if c.center().z() > height/2.0)).unwrap();
+        for cap_first in [false, true] {
+            let mut live = topo.clone();
+            let mut builder = FilletBuilder::new(&mut live, solid);
+            if cap_first {
+                builder.add_edges(&[cap], radius);
+            }
+            if spin == 0.0 {
+                builder.add_edges_with_law(
+                    &[rim],
+                    RadiusLaw::Custom(Box::new(|t| 0.13 + 0.15 * (PI * t).cos().powi(64))),
+                );
+            } else {
+                builder.add_edges(&[rim], radius);
+            }
+            if !cap_first {
+                builder.add_edges(&[cap], radius);
+            }
+            let result = builder
+                .build()
+                .unwrap_or_else(|err| panic!("{height} cap first={cap_first}: {err}"));
+            assert!(!result.is_partial && result.succeeded.len() == 2);
+            assert!(
+                remus_operations::validate::validate_solid(&live, result.solid)
+                    .unwrap()
+                    .is_valid()
+            );
+        }
     }
 }

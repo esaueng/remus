@@ -187,6 +187,7 @@ Quick reference — find the right file for any task:
 | Closed-form oracles for the SSI marcher's private branch geometry (tests) | `nurbs/intersection/surface_marching/oracle_tests.rs` |
 | Analytic-analytic intersection | `analytic_intersection.rs` |
 | Bit-exact oracle for the ray-torus quartic solver's Durand–Kerner cycle jump (tests) | `analytic_intersection/quartic_cycle_tests.rs` |
+| General analytic marcher scale invariance: an off-axis sphere–torus pair finds both section loops, its fitted splines on both carriers relative to their size, at scales 1 to 1e-3 in both operand orders; a narrow band of a unit cylinder, a pair finer than the corrector's precision and a small pair 1e5 out each march one closed loop, as on main; two loops closer than ten march steps (a cylinder through a thin torus tube) both survive in both orders, a seed in a loop's closing gap is not marched again, and a sphere through a torus tube (0.001 to 0.3 on a unit torus, 1e-4 on a 0.01 torus) marches each loop once round the tube, by a winding oracle over the fitted curves, while a gentle loop along a 1e-4 to 0.1 tube still closes once round the axis, and twin loops along the top and bottom of tubes 1.25e-3 to 1.25e-5, closer than a step, both come back, while a thin-tube band seeded at grids 32 and 128 marches its loop within 1.25 times the corrections of `51e96110`, as do coincident cylinder bands, and a 0.18 sphere through a 1.9e-4 tube marches each of its two loops once (tests) | `analytic_intersection/marcher_scale_tests.rs` |
 | Certified line–torus contacts: the exact centre-relative chart (power-of-two scaling, error-free `origin − centre`), plain and double-double ball arithmetic, Bernstein/Descartes root isolation of the unexpanded quartic `G² − 4R²N`, and the one map to the caller's parameter (`Finisher::settle`): windows with `f64` ends whose exact chart images carry certified signs, pairwise disjoint, resolved only when they hold one root; roots the parameter cannot separate fused into one contact of known parity | `analytic_intersection/line_torus.rs` |
 | Ball arithmetic against exact integer arithmetic and cancelling identities, the three round-3 review lines, exact tangencies as unresolved windows, the caller-parameter map against integer arithmetic (and at subnormal and overflowing parameters), every window end's sign read back in the wide quartic (tests) | `analytic_intersection/line_torus/tests.rs` |
 | Line–torus roots from origins up to 10 000 tube sizes away and raw directions 1e-5 to 1e4 long, against a bisection reference; an exact tangent's window holding the contact, set by the torus not the origin's distance (tests) | `math/tests/regress_line_torus_far_origin.rs` |
@@ -387,6 +388,7 @@ Quick reference — find the right file for any task:
 | Blend constraint functions | `blend_func.rs` |
 | Newton-Raphson walking engine | `walker.rs` |
 | Closed walked rims resampled at uniform stations into C¹ cubic contacts, pcurves and band rows, measured on their supports within the recorded linear tolerance | `closed_walk.rs` |
+| Constant-radius fillets on a transverse through-bore, with rolling-ball sections from the offset cylinders and a measured NURBS fit in bore angle | `closed_walk/cross_drill.rs` |
 | Cooperative cancellation and the deterministic walker step budget a governed blend operation answers to (scoped, sticky trips; no-op when ungoverned) | `governor.rs` |
 | Analytic fast paths (plane-plane, plane-cyl, etc.) | `analytic.rs` |
 | Fillet builder (orchestration) | `fillet_builder.rs` |
@@ -735,6 +737,7 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Map-based solid copy paths kept verbatim as differential oracles for `CopyPlan` (tests) | `copy/tests/legacy_oracle.rs` |
 | Spliced copy's aligned coedge-authority restore checked against the per-snapshot search on a drilled plate (tests) | `copy/tests/spliced_authority_oracle.rs` |
 | Measure (bbox, area, volume, CoM) | `measure/` (mod, volume, area, bounding_box, edge_length, helpers) |
+| Volume of a long planar prism with local features, using the better-resolved end of each parallel edge for transverse coordinates | `measure/volume/long_prism.rs` |
 | Opt-in per-thread `solid_volume` memo keyed by topology cache identity and complete solid content | `measure/volume_memo.rs` |
 | Prepared-handle source and sharp-parent per-face guard readings, keyed on exact content, order and reference | `measure/guard_readings.rs` |
 | Exact reusable face-area and handle-independent volume measurements | `measure/reuse.rs`, `measure/reuse/tests.rs` |

@@ -28,9 +28,9 @@ enum Command {
         defer_package_tests: bool,
     },
 
-    /// Build, validate, and publish WASM package to npm.
+    /// Build and test both scoped npm tarballs without publishing.
     WasmPublish {
-        /// Run npm publish with --dry-run.
+        /// Required. Registry writes are reserved for the release workflow.
         #[arg(long)]
         dry_run: bool,
 
@@ -108,8 +108,13 @@ fn main() -> anyhow::Result<()> {
             }
         }
         Command::WasmPublish { dry_run, no_simd } => {
+            anyhow::ensure!(
+                dry_run,
+                "use --dry-run locally, publish via the release workflow"
+            );
+            let tag = wasm::check_release_tag()?;
             build_packages(!no_simd, false, false)?;
-            wasm::publish(dry_run)?;
+            wasm::pack_release(&tag)?;
         }
     }
 

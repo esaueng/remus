@@ -28,8 +28,8 @@
 //! pcurve's image. It doubles the station count until that deviation is
 //! within half the linear tolerance the contact edges record. When
 //! [`MAX_STATIONS`] cannot reach it (a rim whose walk is not smooth
-//! everywhere, such as a cross-drilled hole's), it returns the fit only
-//! within [`recordable_deviation`], for a caller that records the deviation
+//! everywhere), it returns the fit only within [`recordable_deviation`],
+//! for a caller that records the deviation
 //! as the edges' tolerance, and otherwise refuses the stripe. The measurement
 //! samples; it is not an interval certificate. The supports must project
 //! exactly, so callers use it only for analytic supports.
@@ -46,6 +46,8 @@ use crate::BlendError;
 use crate::blend_func::{BlendFunction, BlendParams};
 use crate::section::CircSection;
 use crate::walker::{Walker, section_arc};
+
+pub mod cross_drill;
 
 /// Station count of the first fit.
 const FIRST_STATIONS: usize = 64;
@@ -227,7 +229,6 @@ fn layout(breaks: &[f64], n: usize) -> Layout {
     Layout { stations, segments }
 }
 
-#[allow(clippy::too_many_lines)]
 fn fit_with_stations<F: BlendFunction>(
     walker: &Walker<'_, F>,
     walked: &[CircSection],
@@ -301,13 +302,23 @@ fn fit_with_stations<F: BlendFunction>(
         params.push(solved.0);
         sections.push(solved.1);
     }
-    // The walk closes on its first station.
-    params.push(params[0]);
+    build_fit(walker.spine().edges()[0], supports, &layout, sections)
+}
+
+/// Shared by Newton walks and closed-form rolling-ball stations. The last
+/// station repeats the first exactly, including both contact rows.
+fn build_fit(
+    edge: remus_topology::edge::EdgeId,
+    supports: [Support<'_>; 2],
+    layout: &Layout,
+    mut sections: Vec<CircSection>,
+) -> Result<ClosedWalkFit, BlendError> {
+    let count = layout.stations.len();
     let mut closing = sections[0].clone();
     closing.t = 1.0;
     sections.push(closing);
 
-    let knots = piecewise_knots(&layout);
+    let knots = piecewise_knots(layout);
 
     // Surface rows in homogeneous coordinates.
     let mut rows: [Vec<[f64; 4]>; 3] = [
@@ -329,12 +340,16 @@ fn fit_with_stations<F: BlendFunction>(
     let mut control_points = Vec::with_capacity(3);
     let mut weights = Vec::with_capacity(3);
     for row in &rows {
-        let poles = piecewise_poles(row, &layout);
+        let poles = piecewise_poles(row, layout);
         let mut points = Vec::with_capacity(poles.len());
         let mut row_weights = Vec::with_capacity(poles.len());
         for pole in poles {
             if pole[3].partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-                return Err(walk_failure(walker, 0.0, f64::NAN));
+                return Err(BlendError::WalkingFailure {
+                    edge,
+                    t: 0.0,
+                    residual: f64::NAN,
+                });
             }
             points.push(Point3::new(
                 pole[0] / pole[3],
@@ -362,12 +377,8 @@ fn fit_with_stations<F: BlendFunction>(
     let pcurve = |side: usize| -> Result<NurbsCurve2D, BlendError> {
         let (u_period, v_period) = supports[side].1;
         let mut uv: Vec<[f64; 2]> = Vec::with_capacity(count);
-        for station in &params {
-            let (mut u, mut v) = if side == 0 {
-                (station.u1, station.v1)
-            } else {
-                (station.u2, station.v2)
-            };
+        for section in &sections {
+            let (mut u, mut v) = if side == 0 { section.uv1 } else { section.uv2 };
             if let Some(previous) = uv.last() {
                 if let Some(period) = u_period {
                     u = unwrap_periodic(u, previous[0], period);
@@ -401,7 +412,7 @@ fn fit_with_stations<F: BlendFunction>(
                 }
             }
         }
-        let poles = piecewise_poles(&uv, &layout);
+        let poles = piecewise_poles(&uv, layout);
         let points: Vec<Point2> = poles.iter().map(|p| Point2::new(p[0], p[1])).collect();
         let pole_count = points.len();
         Ok(NurbsCurve2D::new(
