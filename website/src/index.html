@@ -62,7 +62,7 @@
       <a class="btn btn-quiet" href="{{REPO_URL}}">Source<span aria-hidden="true"> ↗</span></a>
     </div>
     <dl class="spec">
-      <div><dt>Snapshot</dt><dd>{{VERSION}}</dd></div>
+      <div><dt>Demo kernel</dt><dd>{{VERSION}}</dd></div>
       <div><dt>Targets</dt><dd>Rust 1.88+, WASM</dd></div>
       <div><dt>Units</dt><dd>mm, radians</dd></div>
       <div><dt>License</dt><dd>Apache-2.0</dd></div>
@@ -358,7 +358,7 @@ export function runCadPlan({ operations }) {
   <header class="section-head">
     <p class="kicker"><span>05</span>Install</p>
     <h2 id="install-title" class="display">Install from&nbsp;Git.</h2>
-    <p class="section-lede">These are the README's examples for the <a href="{{REPO_URL}}/commit/{{REV}}">{{VERSION}} Git snapshot</a>. Both cut a quarter-cylinder from the corner of a 30 × 20 × 10 mm block and print the remaining volume, <b class="mono">5803.65 mm³</b>.</p>
+    <p class="section-lede">These are the README's examples for the <a href="{{REPO_URL}}/commit/{{REV}}">{{INSTALL_VERSION}} Git snapshot</a>. Both cut a quarter-cylinder from the corner of a 30 × 20 × 10 mm block and print the remaining volume, <b class="mono">5803.65 mm³</b>.</p>
   </header>
 
   <div class="install">
@@ -393,7 +393,7 @@ export function runCadPlan({ operations }) {
     </div>
     <aside class="install-side">
       <h3>Before a registry release</h3>
-      <p>The planned registry names are <code>remus-kernel</code> on crates.io, and <code>@esaueng/remus</code> with <code>@esaueng/remus-io</code> on npm. Use the Git instructions until your registry lists {{VERSION}}, and keep the kernel and translator at the same version.</p>
+      <p>The planned registry names are <code>remus-kernel</code> on crates.io, and <code>@esaueng/remus</code> with <code>@esaueng/remus-io</code> on npm. Use the Git instructions until your registry lists {{INSTALL_VERSION}}, and keep the kernel and translator at the same version.</p>
       <h3>Read next</h3>
       <ul class="links">
         <li><a href="{{REPO_URL}}/tree/main/book/src">The book</a>: concepts, operations, tolerances, data exchange, WASM</li>
