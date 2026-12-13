@@ -45,6 +45,13 @@ fn off_axis_sphere_torus_finds_both_loops_at_every_scale() {
             assert!(exact_torus_sphere(&torus, &sphere).unwrap().is_none());
             let curves = intersect_analytic_analytic(a, b, 32).unwrap();
             assert_eq!(curves.len(), 2, "{label}: section loops");
+            assert_each_loop_winds_the_tube_once(
+                &curves,
+                Point3::new(-7.0 * scale, 0.0, -3.0 * scale),
+                Vec3::new(0.0, 0.0, 1.0),
+                4.0 * scale,
+                &label,
+            );
             let mut sides = Vec::new();
             for curve in &curves {
                 let first = curve.points.first().unwrap().point;
@@ -312,6 +319,7 @@ fn a_seed_in_a_loop_closing_gap_is_not_marched_again() {
         let label = format!("order {order}");
         let curves = result.unwrap_or_else(|e| panic!("{label}: {e:?}"));
         assert_eq!(curves.len(), 2, "{label}: loops");
+        assert_each_loop_winds_the_tube_once(&curves, centre, axis, 4.0, &label);
         for curve in &curves {
             let points = &curve.points;
             let (first, last) = (points[0].point, points[points.len() - 1].point);
@@ -362,19 +370,71 @@ fn assert_one_loop_each_side_of_y0(
     assert_ne!(signs[0], signs[1], "{label}: both loops on one side");
 }
 
-/// A sphere straddling a unit torus's tube near x = 1 pierces the tube's
-/// wall twice, once on each side of y = 0. Every seed on either loop is
-/// that loop's: neither may be marched twice, nor a partial loop fitted.
-/// Tube 0.05 with a radius-0.55 sphere at (0.95, 0, 0.15), and tube 0.1 with
-/// a radius-1.4 sphere at (0.95, 0, 0.3), both orders.
+/// Turns a fitted section curve makes round a torus's tube: the angle
+/// `atan2(along, radial - major)` about the tube's centre circle, unwrapped
+/// over 4096 samples of the fitted spline (not its interpolation points),
+/// in whole turns.
+#[allow(clippy::cast_precision_loss)]
+fn tube_winding(curve: &IntersectionCurve, centre: Point3, axis: Vec3, major: f64) -> f64 {
+    let (t0, t1) = curve.curve.domain();
+    let angle = |p: Point3| {
+        let d = p - centre;
+        let along = d.dot(axis);
+        let radial = (d - axis * along).length();
+        along.atan2(radial - major)
+    };
+    let mut previous = angle(curve.curve.evaluate(t0));
+    let mut total = 0.0;
+    for k in 1..=4096 {
+        let t = t0 + (t1 - t0) * f64::from(k) / 4096.0;
+        let next = angle(curve.curve.evaluate(t));
+        let mut step = next - previous;
+        if step > std::f64::consts::PI {
+            step -= TAU;
+        } else if step < -std::f64::consts::PI {
+            step += TAU;
+        }
+        total += step;
+        previous = next;
+    }
+    total / TAU
+}
+
+/// Every curve winds once round the tube (either sense).
+fn assert_each_loop_winds_the_tube_once(
+    curves: &[IntersectionCurve],
+    centre: Point3,
+    axis: Vec3,
+    major: f64,
+    label: &str,
+) {
+    for curve in curves {
+        let winding = tube_winding(curve, centre, axis, major);
+        assert!(
+            (winding.abs() - 1.0).abs() < 1e-6,
+            "{label}: loop winds the tube {winding} times"
+        );
+    }
+}
+
+/// A sphere through the tube of an origin z torus R `major` cuts it in two
+/// loops, each winding once round the tube, one at y > 0 and one at y < 0:
+/// a thin unit tube (0.05, 0.1), a moderate one (0.3) under two spheres, and
+/// a 1e-4 tube on a 0.01 torus, whose loops are narrower than the pair's
+/// unit-relative march step. Every loop must be marched round its whole
+/// tube, once, in both orders.
 #[test]
-fn a_sphere_through_a_thin_tube_marches_each_loop_once() {
-    for (minor, centre, radius) in [
-        (0.05, Point3::new(0.95, 0.0, 0.15), 0.55),
-        (0.1, Point3::new(0.95, 0.0, 0.3), 1.4),
+fn a_sphere_through_a_tube_marches_each_loop_round_it_once() {
+    for (major, minor, centre, radius) in [
+        (1.0, 0.05, Point3::new(0.95, 0.0, 0.15), 0.55),
+        (1.0, 0.1, Point3::new(0.95, 0.0, 0.3), 1.4),
+        (1.0, 0.3, Point3::new(2.0, 0.0, 0.75), 1.551),
+        (1.0, 0.3, Point3::new(2.0, 0.0, 1.5), 3.053),
+        (0.01, 0.0001, Point3::new(0.004, 0.0, 0.003), 0.007_549),
     ] {
         let sphere = SphericalSurface::new(centre, radius).unwrap();
-        let torus = ToroidalSurface::new(Point3::new(0.0, 0.0, 0.0), 1.0, minor).unwrap();
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let torus = ToroidalSurface::new(origin, major, minor).unwrap();
         for (order, result) in both_orders(
             AnalyticSurface::Sphere(&sphere),
             None,
@@ -384,13 +444,20 @@ fn a_sphere_through_a_thin_tube_marches_each_loop_once() {
         .into_iter()
         .enumerate()
         {
-            let label = format!("tube {minor} order {order}");
+            let label = format!("tube {minor} sphere {radius} order {order}");
             let curves = result.unwrap_or_else(|e| panic!("{label}: {e:?}"));
             assert_one_loop_each_side_of_y0(
                 &curves,
                 |p| (p - centre).length() - radius,
-                |p| torus_gap(p, Point3::new(0.0, 0.0, 0.0), 1.0, minor),
+                |p| torus_gap(p, origin, major, minor),
                 1e-9,
+                &label,
+            );
+            assert_each_loop_winds_the_tube_once(
+                &curves,
+                origin,
+                Vec3::new(0.0, 0.0, 1.0),
+                major,
                 &label,
             );
         }

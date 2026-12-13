@@ -2495,17 +2495,55 @@ const SUB_UNIT_SIZE: f64 = 0.25;
 
 /// Longest adaptive step of [`march_analytic_intersection`], in initial steps.
 const MAX_STEP_RATIO: f64 = 4.0;
-/// Distance from its seed, in initial steps, at which
-/// [`march_analytic_intersection`] closes a loop.
-const CLOSURE_RATIO: f64 = 5.0;
+
+/// Smallest radius of curvature of a marched carrier (`INFINITY` where none
+/// bounds it: a plane, or a cone, whose radius runs to zero at its apex).
+fn smallest_radius(surface: &AnalyticSurface<'_>) -> f64 {
+    match surface {
+        AnalyticSurface::Cylinder(cylinder) => cylinder.radius(),
+        AnalyticSurface::Sphere(sphere) => sphere.radius(),
+        AnalyticSurface::Torus(torus) => torus.minor_radius().abs(),
+        AnalyticSurface::Cone(_) | AnalyticSurface::Plane { .. } => f64::INFINITY,
+    }
+}
+
+/// Whether the step from `current` to `next` returns a closed trace to its
+/// `seed`: the seed lies on the step, past `current` and up to `next`, off
+/// its chord by under a quarter of its length (two points of one curve a
+/// step apart bound its arc to well within that), and the step runs the
+/// way the trace left the seed (`departure`). Leaving the seed, the seed is
+/// behind every step; any other pass near it runs across or against the
+/// departure.
+fn passes_seed(
+    current: Point3,
+    next: Point3,
+    seed: Point3,
+    direction: Vec3,
+    departure: Vec3,
+) -> bool {
+    let chord = next - current;
+    let length_sq = chord.dot(chord);
+    if length_sq <= 0.0 || direction.dot(departure) <= 0.0 {
+        return false;
+    }
+    let t = (seed - current).dot(chord) / length_sq;
+    if t <= 0.0 || t > 1.0 {
+        return false;
+    }
+    let foot = Point3::new(
+        t.fma(chord.x(), current.x()),
+        t.fma(chord.y(), current.y()),
+        t.fma(chord.z(), current.z()),
+    );
+    (seed - foot).length() < 0.25 * length_sq.sqrt()
+}
 
 /// Whether `seed` lies on the section branch an accepted fit covers.
 ///
 /// `dense` samples the fitted spline at most an eighth of a march step
 /// apart. The fit holds the spline on both carriers to its residual across
-/// every span, including the jump a closed trace makes from its last sample
-/// back to its seed (up to nine steps of curve, a third of a small loop), so
-/// a seed on this branch lies within a sixteenth of a step of a sample, and
+/// every span, however coarse the marched samples, so a seed on this branch
+/// lies within a sixteenth of a step of a sample, and
 /// a seed a quarter step away is on another branch. An open trace (`ends`)
 /// stops up to one longest step short of the band edge it leaves, beyond
 /// the fit; a seed within that reach of an open end is on the branch too.
@@ -2699,6 +2737,12 @@ pub fn intersect_analytic_analytic_hinted(
     } else {
         (char_size * 0.02).clamp(0.005, 0.5)
     };
+    // Nor a step longer than half the carriers' smallest radius: a loop
+    // round a 1e-4 torus tube is 6e-4 round, two unit-relative steps (3e-4
+    // for its 0.01 torus), which no angle control can follow. Above that
+    // radius the step is unchanged.
+    let march_step = march_step
+        .min((0.5 * smallest_radius(&a).min(smallest_radius(&b))).max(MIN_SEED_MARCH_STEP));
     // Corrected seeds closer than one march step are one seed. Seeds further
     // apart may sit on different loops, however near: a cylinder through a
     // torus's spine cuts the tube in two loops one tube diameter apart, and
@@ -2892,11 +2936,11 @@ pub fn intersect_analytic_analytic_hinted(
             }
             // A seed on the branch just fitted is this loop's, and marching it
             // again would duplicate the loop, or close a partial one that the
-            // fit then refuses. The coarse trace is no measure of that: it
-            // jumps up to nine steps of curve to close a loop, and a seed in
-            // that gap sat 0.095 off a 0.07 closing chord of a 0.31 loop
-            // around a 0.05 tube. Nor is a radius about the trace: ten steps
-            // merged distinct loops 0.028 apart.
+            // fit then refuses. The coarse trace is no measure of that: its
+            // chords cut corners (a seed sat 0.095 off a 0.07 closing chord
+            // of a 0.31 loop round a 0.05 tube, when loops closed within five
+            // steps of their seed). Nor is a radius about the trace: ten
+            // steps merged distinct loops 0.028 apart.
             for (sj, other) in unique_seeds.iter().enumerate() {
                 if !used_seeds[sj] && covers_seed(&dense, ends, other.0, march_step) {
                     used_seeds[sj] = true;
@@ -4678,10 +4722,9 @@ fn march_analytic_intersection(
     let max_steps = 500;
     let h_min = 1e-6;
     let h_max = initial_step * MAX_STEP_RATIO;
-    // Fixed closure threshold: the adaptive step `h` varies with curvature
-    // and can shrink below the actual miss distance at the seed re-approach.
-    // Use `initial_step * 5` to robustly detect closure on the first pass.
-    let closure_dist = initial_step * CLOSURE_RATIO;
+    // A step whose end turns the section's oriented tangent by more than
+    // this is rejected and retried at half the step.
+    let max_turn_cos = 45.0_f64.to_radians().cos();
     // Angular thresholds for curvature-adaptive stepping.
     let max_angle = 10.0_f64.to_radians();
     let min_angle = 2.0_f64.to_radians();
@@ -4697,6 +4740,7 @@ fn march_analytic_intersection(
         let mut current = seed;
         let mut h = initial_step;
         let mut prev_tangent: Option<Vec3> = None;
+        let mut departure: Option<Vec3> = None;
         let mut reached_end = false;
 
         for _ in 0..max_steps {
@@ -4713,6 +4757,7 @@ fn march_analytic_intersection(
                 break;
             }
             let t_dir = tangent * (direction / t_len);
+            let departure = *departure.get_or_insert(t_dir);
 
             // Curvature-adaptive step: check angular deviation from previous tangent.
             if let Some(prev_t) = prev_tangent {
@@ -4726,41 +4771,65 @@ fn march_analytic_intersection(
             }
             prev_tangent = Some(t_dir);
 
-            let next = Point3::new(
-                h.fma(t_dir.x(), current.x()),
-                h.fma(t_dir.y(), current.y()),
-                h.fma(t_dir.z(), current.z()),
-            );
+            // Predict a step along the tangent, correct it onto the section,
+            // and keep it only if the section runs on the same way there.
+            // Where two loops nearly touch, their facing arcs run opposite
+            // ways (the oriented tangent `na x nb` flips across the gap), so
+            // a step that lands on the other loop turns the tangent by up to
+            // half a turn: round a 0.3 torus tube under a sphere 1 degree off
+            // tangent, a step grown to 0.2 slid from one loop onto the other
+            // 0.04 away and circled it for 500 steps. Halve and predict
+            // again. The angle control holds a step's turn near 10 degrees,
+            // far inside the 45 allowed, so other traces are unchanged. A
+            // prediction leaving a band is left to the exit handling below.
+            let (mid, out_a, out_b) = loop {
+                let next = Point3::new(
+                    h.fma(t_dir.x(), current.x()),
+                    h.fma(t_dir.y(), current.y()),
+                    h.fma(t_dir.z(), current.z()),
+                );
 
-            let (ua2, va2) = project_analytic(a, next, u_range_a, v_range_a);
-            let (ub2, vb2) = project_analytic(b, next, u_range_b, v_range_b);
+                let (ua2, va2) = project_analytic(a, next, u_range_a, v_range_a);
+                let (ub2, vb2) = project_analytic(b, next, u_range_b, v_range_b);
 
-            let pa = surf_a(ua2, va2);
-            let pb = surf_b(ub2, vb2);
-            let mid = correct_to_intersection(
-                a,
-                b,
-                surf_a,
-                norm_a,
-                surf_b,
-                norm_b,
-                Point3::new(
-                    (pa.x() + pb.x()) * 0.5,
-                    (pa.y() + pb.y()) * 0.5,
-                    (pa.z() + pb.z()) * 0.5,
-                ),
-                u_range_a,
-                v_range_a,
-                u_range_b,
-                v_range_b,
-                10,
-            );
-            let out_a = (!u_periodic_a && (ua2 <= u_range_a.0 || ua2 >= u_range_a.1))
-                || va2 <= v_range_a.0
-                || va2 >= v_range_a.1;
-            let out_b = (!u_periodic_b && (ub2 <= u_range_b.0 || ub2 >= u_range_b.1))
-                || vb2 <= v_range_b.0
-                || vb2 >= v_range_b.1;
+                let pa = surf_a(ua2, va2);
+                let pb = surf_b(ub2, vb2);
+                let mid = correct_to_intersection(
+                    a,
+                    b,
+                    surf_a,
+                    norm_a,
+                    surf_b,
+                    norm_b,
+                    Point3::new(
+                        (pa.x() + pb.x()) * 0.5,
+                        (pa.y() + pb.y()) * 0.5,
+                        (pa.z() + pb.z()) * 0.5,
+                    ),
+                    u_range_a,
+                    v_range_a,
+                    u_range_b,
+                    v_range_b,
+                    10,
+                );
+                let out_a = (!u_periodic_a && (ua2 <= u_range_a.0 || ua2 >= u_range_a.1))
+                    || va2 <= v_range_a.0
+                    || va2 >= v_range_a.1;
+                let out_b = (!u_periodic_b && (ub2 <= u_range_b.0 || ub2 >= u_range_b.1))
+                    || vb2 <= v_range_b.0
+                    || vb2 >= v_range_b.1;
+                if !(out_a || out_b) && h > h_min {
+                    let (ua3, va3) = project_analytic(a, mid, u_range_a, v_range_a);
+                    let (ub3, vb3) = project_analytic(b, mid, u_range_b, v_range_b);
+                    let onward = norm_a(ua3, va3).cross(norm_b(ub3, vb3)) * direction;
+                    let onward_len = onward.length();
+                    if onward_len > 1e-10 && onward.dot(t_dir) < max_turn_cos * onward_len {
+                        h = (h * 0.5).max(h_min);
+                        continue;
+                    }
+                }
+                break (mid, out_a, out_b);
+            };
 
             if out_a || out_b {
                 // The trace is bounded to the carriers' parametric bands, so
@@ -4805,24 +4874,14 @@ fn march_analytic_intersection(
                 break;
             }
 
-            // Check for loop closure — if we've collected enough points and
-            // the current point is close to the seed, the curve is closed.
-            // Require ≥10 steps to avoid premature closure near the seed.
-            // The closing jump must also be short along the curve: a loop
-            // narrower than the closure distance (a 0.2-wide loop round a
-            // 0.1 torus tube against 0.22) is within it everywhere, and
-            // closing there skipped half the loop, a jump no fit could
-            // bridge. The section's point nearest the jump's midpoint sits
-            // off it by the arc's sag, at most an eighth of the jump for an
-            // arc of up to about 55 degrees.
-            let dist_to_seed = (mid - seed).length();
-            if points.len() > 10
-                && dist_to_seed < closure_dist
-                && closing_sag(
-                    a, b, surf_a, norm_a, surf_b, norm_b, mid, seed, u_range_a, v_range_a,
-                    u_range_b, v_range_b,
-                ) <= 0.125 * dist_to_seed
-            {
+            // The loop closes on the step that returns to the seed, going
+            // the way the trace left it (`passes_seed`), so the closed trace
+            // ends a part-step from its seed and the step's far end, past
+            // the seed, is dropped. Closing on distance to the seed (five
+            // steps) closed any loop narrower than that wherever the trace
+            // stood after eleven steps: half a loop round a 0.1 torus tube,
+            // a jump no fit could bridge.
+            if points.len() >= 3 && passes_seed(current, mid, seed, t_dir, departure) {
                 let mut closed = vec![seed];
                 closed.append(points);
                 closed.push(seed);
@@ -4856,36 +4915,6 @@ fn march_analytic_intersection(
     }
 
     Ok(result)
-}
-
-/// Distance from the midpoint of the chord `from`-`to` to the section point
-/// the intersection corrector finds from it: the sag of the section arc the
-/// chord spans, when it is the arc between them.
-#[allow(clippy::too_many_arguments)]
-fn closing_sag(
-    a: &AnalyticSurface<'_>,
-    b: &AnalyticSurface<'_>,
-    surf_a: &dyn Fn(f64, f64) -> Point3,
-    norm_a: &dyn Fn(f64, f64) -> Vec3,
-    surf_b: &dyn Fn(f64, f64) -> Point3,
-    norm_b: &dyn Fn(f64, f64) -> Vec3,
-    from: Point3,
-    to: Point3,
-    u_range_a: (f64, f64),
-    v_range_a: (f64, f64),
-    u_range_b: (f64, f64),
-    v_range_b: (f64, f64),
-) -> f64 {
-    let chord_mid = Point3::new(
-        f64::midpoint(from.x(), to.x()),
-        f64::midpoint(from.y(), to.y()),
-        f64::midpoint(from.z(), to.z()),
-    );
-    let on_section = correct_to_intersection(
-        a, b, surf_a, norm_a, surf_b, norm_b, chord_mid, u_range_a, v_range_a, u_range_b,
-        v_range_b, 20,
-    );
-    (on_section - chord_mid).length()
 }
 
 /// Last in-band point of a marched trace whose next step left a carrier's
