@@ -2812,14 +2812,26 @@ fn try_algebraic_intersection(
             if let Some(curves) = algebraic_cylinder_cylinder(c1, c2)? {
                 return Ok(Some(curves));
             }
-            Ok(algebraic_cylinder_cylinder(c2, c1)?.map(|mut curves| {
+            if let Some(mut curves) = algebraic_cylinder_cylinder(c2, c1)? {
                 for curve in &mut curves {
                     for point in &mut curve.points {
                         std::mem::swap(&mut point.param1, &mut point.param2);
                     }
                 }
-                curves
-            }))
+                return Ok(Some(curves));
+            }
+            // Both orders refused a section of non-parallel axes. Without a
+            // v range the marcher searches `|v| <= 1` only, so an empty
+            // result there is no reading of the section: refuse explicitly.
+            let parallel = c1.axis().cross(c2.axis()).length_squared() < 1e-12;
+            if !parallel && v_range_a.is_none() && v_range_b.is_none() {
+                return Err(MathError::ResourceLimitExceeded {
+                    resource: "cylinder-cylinder section fit samples",
+                    limit: CYL_CYL_MAX_SAMPLES,
+                    actual: 2 * CYL_CYL_MAX_SAMPLES,
+                });
+            }
+            Ok(None)
         }
         // Sphere-cylinder (both orderings).
         (AnalyticSurface::Sphere(s), AnalyticSurface::Cylinder(c))
@@ -3923,14 +3935,6 @@ fn algebraic_cylinder_cylinder(
     c1: &CylindricalSurface,
     c2: &CylindricalSurface,
 ) -> Result<Option<Vec<IntersectionCurve>>, MathError> {
-    let alpha = c1.axis().dot(c2.axis());
-    let a_coeff = 1.0 - alpha * alpha;
-
-    // Should only be called for non-parallel axes.
-    if a_coeff.abs() < 1e-12 {
-        return Ok(None);
-    }
-
     let r1 = c1.radius();
     let r2 = c2.radius();
     let o1 = c1.origin();
@@ -3939,11 +3943,23 @@ fn algebraic_cylinder_cylinder(
     let a2 = c2.axis();
     let x1 = c1.x_axis();
     let y1 = c1.y_axis();
+    let cross = a1.cross(a2);
+    // `1 − α²` and the other coefficients below are read off cross products:
+    // for nearly parallel axes `1 − α²` loses every digit `α` shares with 1
+    // (2e-8 relative at sine 1e-4), and `disc` cancels down to a few parts in
+    // a thousand of `b²`, so the subtraction alone put roots at `|v| ~ 2e5`
+    // 0.04 off. `a₁ − α a₂ = a₂ × (a₁ × a₂)` and `|q|² − (q·a₂)² = |q × a₂|²`.
+    let a_coeff = cross.length_squared();
+    let a1_off_a2 = a2.cross(cross);
+
+    // Should only be called for non-parallel axes.
+    if a_coeff < 1e-12 {
+        return Ok(None);
+    }
 
     // Separation check: distance between axes vs sum of radii.
     // Closest approach of two skew lines:
     let delta = Vec3::new(o1.x() - o2.x(), o1.y() - o2.y(), o1.z() - o2.z());
-    let cross = a1.cross(a2);
     let cross_len = cross.length();
     if cross_len > 1e-12 {
         let axis_dist = delta.dot(cross).abs() / cross_len;
@@ -3968,13 +3984,10 @@ fn algebraic_cylinder_cylinder(
         let qx = o1.x() + r1 * (cos_u * x1.x() + sin_u * y1.x()) - o2.x();
         let qy = o1.y() + r1 * (cos_u * x1.y() + sin_u * y1.y()) - o2.y();
         let qz = o1.z() + r1 * (cos_u * x1.z() + sin_u * y1.z()) - o2.z();
+        let q = Vec3::new(qx, qy, qz);
 
-        let q_dot_a1 = qx * a1.x() + qy * a1.y() + qz * a1.z();
-        let q_dot_a2 = qx * a2.x() + qy * a2.y() + qz * a2.z();
-        let q_sq = qx * qx + qy * qy + qz * qz;
-
-        let b_coeff = 2.0 * (q_dot_a1 - alpha * q_dot_a2);
-        let c_coeff = q_sq - q_dot_a2 * q_dot_a2 - r2 * r2;
+        let b_coeff = 2.0 * q.dot(a1_off_a2);
+        let c_coeff = q.cross(a2).length_squared() - r2 * r2;
         (b_coeff, b_coeff.fma(b_coeff, -(4.0 * a_coeff * c_coeff)))
     };
     // Distance of `p` from a cylinder, in closed form.
@@ -4133,7 +4146,12 @@ fn algebraic_cylinder_cylinder(
         //
         // Each branch is fitted through exact roots at evenly spaced angles,
         // doubling the count until the fit lies within `CYL_CYL_FIT_TARGET` of
-        // both cylinders. Every grid keeps the half-step offset: the doubled
+        // both cylinders. The fit parameters are the angles themselves
+        // (uniform), not chord lengths: `v` is smooth in `u`, but nearly
+        // parallel axes stretch a branch to `|dv/du| ~ r / sine` with a
+        // stationary height at its axial extrema, and chord lengths spanning
+        // four orders of magnitude left the radii 1 and 20 pair at sine 1e-4
+        // 1e-5 off at the sample ceiling. Every grid keeps the half-step offset: the doubled
         // grid would otherwise land on the frame's quarter angles, where a
         // primitive keeps its seam and a partner's crossing (a bore's seam
         // sample became a knot that a pave split 2e-16 away from).
@@ -4165,12 +4183,14 @@ fn algebraic_cylinder_cylinder(
                 pts.push(pts[0]);
                 pts
             };
+            let params: Vec<f64> = (0..=density).map(|k| k as f64 / density as f64).collect();
             let mut fitted: Vec<(Vec<Point3>, crate::nurbs::curve::NurbsCurve)> =
                 Vec::with_capacity(2);
             for pts in [branch(true), branch(false)] {
                 // Both branches or none: a section missing one is not a
                 // partial success.
-                let Ok(curve) = interpolate(&pts, 3) else {
+                let Ok(curve) = crate::nurbs::fitting::interpolate_with_params(&pts, 3, &params)
+                else {
                     return Ok(None);
                 };
                 fitted.push((pts, curve));
@@ -6911,6 +6931,90 @@ mod tests {
             }
         }
         assert_eq!(counts, [2, 2], "both orders give the two branches");
+    }
+
+    /// Radii 1 and 20, axes through the origin along `z` and at sine 1e-4 to
+    /// it: the walls meet only in two closed loops near `z = ±2e5`,
+    /// `z = (cos u · cos φ ± √(400 − sin² u)) / sin φ` over the narrow wall's
+    /// angle `u`. Each loop climbs 1e4 along the axis per unit of radius.
+    /// Chord-length fit parameters left the narrow-first fit 1e-5 off at the
+    /// sample ceiling, and `1 − α²` cancellation put the wide-first roots
+    /// 0.04 off; both orders refused and the marcher, searching `|v| <= 1`,
+    /// returned no section at all. Both orders now give two distinct complete
+    /// loops on both walls.
+    #[test]
+    fn far_loops_of_nearly_parallel_cylinders_are_both_found() {
+        use crate::traits::ParametricCurve;
+        let sine = 1e-4_f64;
+        let narrow =
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 1.0)
+                .unwrap();
+        let wide = CylindricalSurface::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(sine, 0.0, sine.mul_add(-sine, 1.0).sqrt()),
+            20.0,
+        )
+        .unwrap();
+        let off = |c: &CylindricalSurface, p: Point3| {
+            let q = p - c.origin();
+            ((q - c.axis() * q.dot(c.axis())).length() - c.radius()).abs()
+        };
+        let check =
+            |curves: &[IntersectionCurve], a: &CylindricalSurface, b: &CylindricalSurface| {
+                assert_eq!(curves.len(), 2, "two loops");
+                let mut heights = Vec::new();
+                for c in curves {
+                    let (t0, t1) = c.curve.domain();
+                    let pts: Vec<Point3> = (0..=8000)
+                        .map(|i| {
+                            ParametricCurve::evaluate(
+                                &c.curve,
+                                (t1 - t0).mul_add(f64::from(i) / 8000.0, t0),
+                            )
+                        })
+                        .collect();
+                    let worst = pts
+                        .iter()
+                        .map(|&p| off(a, p).max(off(b, p)))
+                        .fold(0.0_f64, f64::max);
+                    assert!(worst <= 2.0 * CYL_CYL_FIT_TARGET, "loop strays {worst:e}");
+                    assert!(
+                        (pts[0] - pts[8000]).length() < 1e-9,
+                        "the loop closes: {:?} {:?}",
+                        pts[0],
+                        pts[8000]
+                    );
+                    // Complete: the loop winds once around the narrow axis.
+                    let winding: f64 = pts
+                        .windows(2)
+                        .map(|w| {
+                            let d = w[1].y().atan2(w[1].x()) - w[0].y().atan2(w[0].x());
+                            (d + std::f64::consts::PI).rem_euclid(TAU) - std::f64::consts::PI
+                        })
+                        .sum();
+                    assert!((winding.abs() - TAU).abs() < 1e-6, "winding {winding}");
+                    let z_mid = pts.iter().map(|p| p.z()).sum::<f64>() / pts.len() as f64;
+                    heights.push(z_mid);
+                }
+                heights.sort_by(f64::total_cmp);
+                assert!(
+                    heights[0] < -1.9e5 && heights[1] > 1.9e5,
+                    "one loop near each end: {heights:?}"
+                );
+            };
+        for (first, second) in [(&narrow, &wide), (&wide, &narrow)] {
+            let sampled = algebraic_cylinder_cylinder(first, second)
+                .unwrap()
+                .expect("each sampling order qualifies the section");
+            check(&sampled, first, second);
+            let curves = intersect_analytic_analytic(
+                AnalyticSurface::Cylinder(first),
+                AnalyticSurface::Cylinder(second),
+                32,
+            )
+            .unwrap();
+            check(&curves, first, second);
+        }
     }
 
     // ── Coaxial exact ring routes (issue #260) ───────────────────────────
