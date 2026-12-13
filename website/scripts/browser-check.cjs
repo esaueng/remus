@@ -42,6 +42,34 @@ async function check(browser, width) {
   if (process.env.SCREENSHOTS) {
     await page.screenshot({ path: join(process.env.SCREENSHOTS, 'home-' + width + '.png') });
   }
+  const features = page.locator('.features');
+  await features.locator('summary').click();
+  assert.ok(await features.locator('table').isVisible());
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+  await features.locator('summary').click();
+  const toggle = page.locator('#toggle-hidden');
+  const solid = page.locator('#solid-art');
+  const sheet = page.locator('#sheet');
+  const pickView = name => page.locator('.art-switch').getByRole('button', { name }).click();
+  assert.ok(await solid.isVisible());
+  assert.ok(await toggle.isHidden());
+  await pickView('Drawing');
+  assert.ok(await solid.isHidden());
+  assert.ok(await sheet.isVisible());
+  if (process.env.SCREENSHOTS && width === 1440) {
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.screenshot({ path: join(process.env.SCREENSHOTS, 'drawing.png') });
+  }
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+  await toggle.click();
+  assert.ok(await sheet.locator('.dw-hidden').first().isHidden());
+  await pickView('Solid');
+  assert.ok(await toggle.isHidden());
+  await pickView('Drawing');
+  assert.equal(await toggle.getAttribute('aria-pressed'), 'false');
+  await toggle.click();
+  assert.ok(await sheet.locator('.dw-hidden path').first().isVisible());
+  await pickView('Solid');
   assert.equal(wasmRequests, 0);
   const run = page.locator('#run-plan');
   if (width === 1440) {
@@ -81,6 +109,12 @@ async function check(browser, width) {
     await (await loaded).finished();
     assert.ok(liveImage.equals(await view.screenshot()), 'late preview replaced live geometry');
   }
+  if (process.env.SCREENSHOTS && width === 1440) {
+    for (const id of ['demo', 'kernel', 'zcad']) {
+      await page.locator('#' + id).evaluate(section => section.scrollIntoView());
+      await page.screenshot({ path: join(process.env.SCREENSHOTS, id + '.png') });
+    }
+  }
   assert.equal(wasmRequests, 1);
   assert.deepEqual(errors, []);
   console.log(width, 'px passed');
@@ -90,7 +124,7 @@ async function check(browser, width) {
 (async () => {
   const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL });
   try {
-    for (const width of [1440, 390, 320]) await check(browser, width);
+    for (const width of [1440, 1024, 768, 390, 320]) await check(browser, width);
   } finally {
     await browser.close();
   }

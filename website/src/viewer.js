@@ -13,8 +13,8 @@ precision mediump float;
 in vec3 vN; in float vKind; uniform float uHighlight; out vec4 o;
 void main() {
   vec3 n = normalize(gl_FrontFacing ? vN : -vN);
-  vec3 plane = vec3(0.86, 0.835, 0.78);
-  vec3 cyl = vec3(0.47, 0.70, 0.76);
+  vec3 plane = vec3(0.84, 0.875, 0.89);
+  vec3 cyl = vec3(0.51, 0.62, 0.66);
   vec3 other = vec3(0.86, 0.72, 0.50);
   vec3 base = vKind < 0.5 ? plane : (vKind < 1.5 ? cyl : other);
   if (uHighlight >= 0.0) {
