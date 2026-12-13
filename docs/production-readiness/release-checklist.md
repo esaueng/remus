@@ -95,9 +95,30 @@ Run development tests and performance probes from the full checkout.
 In particular, both `cargo test --lib` and plain `cargo bench` compile the
 `remus-operations` library test harness, which uses sibling STEP fixtures
 and a path-only dependency on `remus-io`. Those inputs are available only
-in the workspace. The archives also omit workspace-only examples, the
-operations integration suite and two related benchmarks. Verify the packaged
-library by building a separate consumer against it.
+in the workspace. Use a separate consumer to verify the packaged library.
+
+### Package privacy review
+
+The Rust manifests include library source, required renderer shaders, a
+small set of standalone examples, notices and documentation. Cargo adds
+package metadata. Keep geometry files, binary captures, replay data, test
+trees, profiling examples and benchmark targets in the checkout. Review any
+change to the file lists against source provenance and redistribution rights.
+Review inline source examples and third-party notices as well.
+The scoped tarballs add `THIRD-PARTY-NOTICES.txt` from each module's
+locked WASM dependency tree. Verify that the selected licenses and any
+upstream notices match those dependencies. A new license expression may
+require review in `scripts/wasm_notices.py`.
+
+Run the collector with Python 3.11 or newer and Gitleaks 8.30.1 on PATH.
+It checks each archive member, including the two generated WASM modules,
+for unexpected files, local home paths and email addresses. Gitleaks sees
+the text files and printable WASM strings. Findings stop artifact upload.
+Keep diagnostic values out of public logs. Inspect the full file inventories
+and metadata privately before approval. Automated checks cannot establish
+ownership or permission to redistribute a model.
+
+### Release procedure
 
 The sole maintainer runs **Release Remus packages** on protected `main`.
 Merging code and refreshing Git packages never publish to either registry.
@@ -125,7 +146,8 @@ can be supplied for rehearsal before the tag exists.
    browser bundler and Node project. Retain the release record separately
    before the workflow artifact expires.
 3. The maintainer configures the `remus-release` environment for protected
-   main only, with approval and the two registry bindings
+   main only, with the sole maintainer as required reviewer, self-approval
+   permitted, administrator bypass disabled and the two registry bindings
    `CARGO_REGISTRY_TOKEN` and `NPM_TOKEN`. Confirm first-publication rights,
    package ownership, npm account two-factor authentication and recovery
    arrangements. Check any prior release and record the recovery decision.
@@ -133,8 +155,9 @@ can be supplied for rehearsal before the tag exists.
 4. Only after release authorization, tag that exact commit and dispatch
    from the same main SHA with publication enabled. Confirm the rebuilt
    checksums in the new run before approving the environment. The workflow
-   verifies the tag, checks the main CI result and attests the archive
-   checksums. Cargo publishes workspace crates in dependency order. npm
+   verifies the tag, checks the main CI result, compares a fresh Cargo dry run
+   byte for byte against the reviewed crates and attests the archive checksums.
+   Cargo publishes workspace crates in dependency order. npm
    publishes the tested tarballs with provenance.
 5. Check each registry version and checksum against the release record.
    Verify attestations and npm provenance. Install both npm packages and

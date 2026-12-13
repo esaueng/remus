@@ -2,13 +2,16 @@
 categories = ["wasm", "mathematics", "science"]
 description = "WebAssembly bindings for remus — browser-native B-Rep solid modeling"
 edition.workspace = true
-# Keep workspace-only profiling examples that embed sibling fixtures out of Cargo archives.
-exclude = [
-  "examples/face_drag_loop.rs",
-  "examples/kernel_perf_probe.rs",
-  "examples/performance_baseline.rs",
-  "examples/performance_baseline/",
-  "pkg/",
+include = [
+  "/src/**/*.rs",
+  "!/src/**/tests/**",
+  "!/src/**/tests.rs",
+  "!/src/**/*_tests.rs",
+  "!/src/**/*_fixtures.rs",
+  "/LICENSE-APACHE",
+  "/NOTICE",
+  "/README.md",
+  "/examples/w9-native.rs",
 ]
 keywords = ["cad", "brep", "wasm", "geometry", "solid-modeling"]
 license.workspace = true

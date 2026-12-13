@@ -20,6 +20,7 @@ export function releaseManifest(pkg, directory, tag) {
   const files = [stem + '.js', stem + '_bg.js', stem + '_bg.wasm', stem + '.d.ts',
     stem + '_node.cjs', 'LICENSE-APACHE', 'NOTICE'];
   assert.deepEqual([...pkg.files].sort(), [...files].sort(), 'unexpected package contents');
+  files.push('THIRD-PARTY-NOTICES.txt');
   return { ...pkg, name, files, repository: { type: 'git', url: 'git+https://github.com/esaueng/remus.git' } };
 }
 
@@ -32,7 +33,13 @@ function pack(tag) {
     const pkg = releaseManifest(JSON.parse(readFileSync(join(source, 'package.json'))), dir, tag);
     const stage = mkdtempSync(join(out, 'stage-'));
     try {
-      for (const file of pkg.files) copyFileSync(join(source, file), join(stage, file));
+      for (const file of pkg.files) {
+        if (file === 'THIRD-PARTY-NOTICES.txt') {
+          writeFileSync(join(stage, file), execFileSync('python3', ['scripts/wasm_notices.py', 'remus-' + dir]));
+        } else {
+          copyFileSync(join(source, file), join(stage, file));
+        }
+      }
       writeFileSync(join(stage, 'package.json'), JSON.stringify(pkg, null, 2) + '\n');
       const [result] = JSON.parse(execFileSync('npm', [
         'pack', '--ignore-scripts', '--json', '--pack-destination', out,

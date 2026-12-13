@@ -2,6 +2,17 @@
 categories.workspace = true
 description = "Offscreen GPU renderer for remus B-Rep solids"
 edition.workspace = true
+include = [
+  "/src/**/*.rs",
+  "!/src/**/tests/**",
+  "!/src/**/tests.rs",
+  "!/src/**/*_tests.rs",
+  "!/src/**/*_fixtures.rs",
+  "/LICENSE-APACHE",
+  "/NOTICE",
+  "/README.md",
+  "/shaders/*.wgsl",
+]
 keywords.workspace = true
 license.workspace = true
 name = "remus-render"

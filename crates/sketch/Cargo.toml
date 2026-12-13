@@ -2,6 +2,16 @@
 categories.workspace = true
 description = "2D parametric constraint solver (GCS) for remus sketch mode"
 edition.workspace = true
+include = [
+  "/src/**/*.rs",
+  "!/src/**/tests/**",
+  "!/src/**/tests.rs",
+  "!/src/**/*_tests.rs",
+  "!/src/**/*_fixtures.rs",
+  "/LICENSE-APACHE",
+  "/NOTICE",
+  "/README.md",
+]
 keywords.workspace = true
 license.workspace = true
 name = "remus-sketch"

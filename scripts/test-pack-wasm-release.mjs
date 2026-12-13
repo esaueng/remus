@@ -11,7 +11,7 @@ for (const [dir, scoped] of [['wasm', '@esaueng/remus'], ['wasm-io', '@esaueng/r
     const manifest = releaseManifest(source, dir, tag);
     assert.equal(manifest.name, scoped);
     assert.deepEqual(manifest.exports, before.exports);
-    assert.deepEqual(manifest.files.sort(), [...before.files].sort());
+    assert.deepEqual(manifest.files.sort(), [...before.files, 'THIRD-PARTY-NOTICES.txt'].sort());
     assert.deepEqual(source, before);
   });
   test(scoped + ' rejects mismatched names, tags, incomplete and extra contents', () => {

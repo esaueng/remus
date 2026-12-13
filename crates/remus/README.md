@@ -27,7 +27,9 @@ assert!(step.starts_with("ISO-10303-21;"));
 # }
 ```
 
-Runnable workflows live in `examples/`:
+The source checkout has three walkthroughs in `examples/`. The registry
+archive includes `bracket` and `browser_parity`. Run `import_repair` in the
+checkout because its STEP fixture stays there.
 
 - `bracket` solves a constrained sketch, extrudes and fillets it, verifies the
   analytic volume and mesh, then writes STEP.
@@ -36,5 +38,5 @@ Runnable workflows live in `examples/`:
 - `browser_parity` replays the native equivalent of the committed WASM
   cross-drilled-shaft contract fixture.
 
-Run one with `cargo run -p remus-kernel --example bracket` or pin all three with
+From the checkout, run `cargo run -p remus-kernel --example bracket` or pin all three with
 `cargo test -p remus-kernel --examples`.

@@ -2,6 +2,16 @@
 categories.workspace = true
 description = "Walking-based fillet and chamfer engine for remus"
 edition.workspace = true
+include = [
+  "/src/**/*.rs",
+  "!/src/**/tests/**",
+  "!/src/**/tests.rs",
+  "!/src/**/*_tests.rs",
+  "!/src/**/*_fixtures.rs",
+  "/LICENSE-APACHE",
+  "/NOTICE",
+  "/README.md",
+]
 keywords.workspace = true
 license.workspace = true
 name = "remus-blend"
