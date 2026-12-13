@@ -2052,6 +2052,42 @@ fn is_planar_capped_curved_face(
     Ok(joins > 0)
 }
 
+/// Whether `face` is a whole ring torus as `make_torus` builds it: a face on
+/// a torus whose major radius exceeds its minor one (a spindle or horn
+/// carrier passes through its own axis), with no inner wires and an outer
+/// wire that is the fundamental polygon `a b a⁻¹ b⁻¹` of two distinct seam
+/// `Line` edges, both starting and ending at the one seam vertex. A wire
+/// that runs one seam out and back lacks the other seam and bounds nothing.
+fn is_whole_torus_face(
+    topo: &Topology,
+    face: remus_topology::face::FaceId,
+) -> Result<bool, crate::OperationsError> {
+    let face = topo.face(face)?;
+    let FaceSurface::Torus(torus) = face.surface() else {
+        return Ok(false);
+    };
+    if torus.major_radius() <= torus.minor_radius() || !face.inner_wires().is_empty() {
+        return Ok(false);
+    }
+    let wire = topo.wire(face.outer_wire())?;
+    let [a, b, a_back, b_back] = wire.edges() else {
+        return Ok(false);
+    };
+    if a.edge() == b.edge()
+        || a_back.edge() != a.edge()
+        || b_back.edge() != b.edge()
+        || a_back.is_forward() == a.is_forward()
+        || b_back.is_forward() == b.is_forward()
+    {
+        return Ok(false);
+    }
+    let (seam_a, seam_b) = (topo.edge(a.edge())?, topo.edge(b.edge())?);
+    let vertex = seam_a.start();
+    Ok([seam_a, seam_b].iter().all(|seam| {
+        seam.start() == vertex && seam.end() == vertex && matches!(seam.curve(), EdgeCurve::Line)
+    }))
+}
+
 fn validate_boolean_result_lenient_with_tolerance(
     topo: &Topology,
     solid: SolidId,
@@ -2069,7 +2105,10 @@ fn validate_boolean_result_lenient_with_tolerance(
     // faces close on each other with consistent orientation; any other
     // two-face result is still refused.
     let curved_pair = face_count == 2 && is_planar_capped_curved_face(topo, shell.faces())?;
-    if face_count < MIN_SOLID_FACES && !curved_pair {
+    // A whole torus is one face and a closed surface on its own (a ring
+    // intersected with a box about it is the ring).
+    let whole_torus = matches!(shell.faces(), [face] if is_whole_torus_face(topo, *face)?);
+    if face_count < MIN_SOLID_FACES && !curved_pair && !whole_torus {
         return Err(crate::OperationsError::InvalidInput {
             reason: format!(
                 "boolean result has only {face_count} faces (minimum {MIN_SOLID_FACES} required for a closed solid)"
@@ -3714,3 +3753,82 @@ fn pcurve_binormal(
 
 #[cfg(test)]
 mod span_tests;
+
+#[cfg(test)]
+mod whole_torus_floor_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use remus_math::surfaces::ToroidalSurface;
+
+    /// A one-face solid on a torus of radii `major` and `minor` whose outer
+    /// wire runs `seams` (indices into two seam lines at one vertex) with
+    /// the given senses.
+    fn one_face_torus(major: f64, minor: f64, seams: &[(usize, bool)]) -> (Topology, SolidId) {
+        let mut topo = Topology::new();
+        let torus = ToroidalSurface::new(Point3::new(0.0, 0.0, 0.0), major, minor).unwrap();
+        let vertex = topo.add_vertex(Vertex::new(torus.evaluate(0.0, 0.0), 1e-7));
+        let lines = [
+            topo.add_edge(Edge::new(vertex, vertex, EdgeCurve::Line)),
+            topo.add_edge(Edge::new(vertex, vertex, EdgeCurve::Line)),
+        ];
+        let oriented = seams
+            .iter()
+            .map(|&(seam, forward)| OrientedEdge::new(lines[seam], forward))
+            .collect();
+        let wire = topo.add_wire(Wire::new(oriented, true).unwrap());
+        let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Torus(torus)));
+        let shell = topo.add_shell(Shell::new(vec![face]).unwrap());
+        let solid = topo.add_solid(Solid::new(shell, vec![]));
+        (topo, solid)
+    }
+
+    fn passes_floor(topo: &Topology, solid: SolidId) -> bool {
+        let face = topo
+            .shell(topo.solid(solid).unwrap().outer_shell())
+            .unwrap()
+            .faces()[0];
+        is_whole_torus_face(topo, face).unwrap()
+    }
+
+    const POLYGON: [(usize, bool); 4] = [(0, true), (1, true), (0, false), (1, false)];
+
+    /// The ring `make_torus` builds passes the face-count floor; a wire with
+    /// one seam out and back, and a spindle or horn carrier, do not.
+    #[test]
+    fn only_a_whole_ring_torus_passes_the_face_floor() {
+        let (topo, ring) = one_face_torus(5.0, 2.0, &POLYGON);
+        assert!(passes_floor(&topo, ring));
+        assert!(
+            validate_boolean_result_lenient_with_tolerance(&topo, ring, Tolerance::default())
+                .is_ok()
+        );
+
+        for (what, (topo, solid)) in [
+            (
+                "one seam out and back",
+                one_face_torus(5.0, 2.0, &[(0, true), (0, false)]),
+            ),
+            (
+                "the same seam twice",
+                one_face_torus(5.0, 2.0, &[(0, true), (0, true), (0, false), (0, false)]),
+            ),
+            (
+                "a seam not run back",
+                one_face_torus(5.0, 2.0, &[(0, true), (1, true), (0, true), (1, false)]),
+            ),
+            ("a spindle carrier", one_face_torus(2.0, 3.0, &POLYGON)),
+            ("a horn carrier", one_face_torus(3.0, 3.0, &POLYGON)),
+        ] {
+            assert!(!passes_floor(&topo, solid), "{what}");
+            let refused =
+                validate_boolean_result_lenient_with_tolerance(&topo, solid, Tolerance::default());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.to_string().contains("only 1 faces")),
+                "{what}: {refused:?}"
+            );
+        }
+    }
+}

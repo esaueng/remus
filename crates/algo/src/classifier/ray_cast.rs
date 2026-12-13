@@ -1677,6 +1677,20 @@ fn collect_face_geoms(topo: &Topology, solid: SolidId) -> Result<Vec<FaceGeom>, 
             && face.inner_wires().is_empty()
         {
             use std::f64::consts::TAU;
+            // The untrimmed fundamental polygon `a b a⁻¹ b⁻¹` of zero-length
+            // seam lines at one vertex. Its polygon lists that one point once
+            // per seam end, enough points to pass as a planar face of no area
+            // that no ray crosses: a point in the tube of a torus cavity read
+            // as material, the section face across the tube was kept, and the
+            // opened half of the cavity was dropped from the result (#2304).
+            if crate::builder::fill_images_faces::closed_torus_face(topo, fid)? {
+                result.push(FaceGeom::Torus {
+                    surface: t.clone(),
+                    v_band: None,
+                    u_band: None,
+                });
+                continue;
+            }
             if let Some((u_band, v_band)) =
                 super::rectangular_torus_domain(topo, fid, Tolerance::default())
             {
@@ -3463,6 +3477,69 @@ mod tests {
         // Above the tube.
         let above = classify_ray_cast(&topo, solid, Point3::new(3.0, 0.0, 2.0)).unwrap();
         assert_eq!(above, crate::builder::face_class::FaceClass::Outside);
+    }
+
+    /// The whole torus as `make_torus` builds it: the fundamental polygon
+    /// `a b a⁻¹ b⁻¹` of two zero-length seam lines at one vertex. Its polygon
+    /// is that one point listed four times, which passed for a planar face
+    /// of no area: no ray crossed it, and a point in the tube of a torus
+    /// cavity read as material (#2304). Inside the stock and as a cavity of
+    /// it, the tube reads as the tube.
+    #[test]
+    fn seam_polygon_torus_classifies_its_tube() {
+        use crate::builder::face_class::FaceClass;
+        use remus_math::surfaces::ToroidalSurface;
+        let mut topo = Topology::default();
+        let t = ToroidalSurface::new(Point3::new(0.0, 0.0, 0.0), 3.0, 1.0).unwrap();
+        let v0 = topo.add_vertex(Vertex::new(t.evaluate(0.0, 0.0), 1e-7));
+        let a = topo.add_edge(Edge::new(v0, v0, EdgeCurve::Line));
+        let b = topo.add_edge(Edge::new(v0, v0, EdgeCurve::Line));
+        let wire = Wire::new(
+            vec![
+                OrientedEdge::new(a, true),
+                OrientedEdge::new(b, true),
+                OrientedEdge::new(a, false),
+                OrientedEdge::new(b, false),
+            ],
+            true,
+        )
+        .unwrap();
+        let wire = topo.add_wire(wire);
+        let face = topo.add_face(Face::new(wire, vec![], FaceSurface::Torus(t.clone())));
+        let shell = topo.add_shell(Shell::new(vec![face]).unwrap());
+        let ring = topo.add_solid(Solid::new(shell, vec![]));
+
+        let tube = Point3::new(3.0, 0.0, 0.0);
+        let classify = |topo: &Topology, solid, p| classify_ray_cast(topo, solid, p).unwrap();
+        assert_eq!(classify(&topo, ring, tube), FaceClass::Inside);
+        assert_eq!(
+            classify(&topo, ring, Point3::new(0.0, 0.0, 0.0)),
+            FaceClass::Outside
+        );
+        assert_eq!(
+            classify(&topo, ring, Point3::new(3.0, 0.0, 1.5)),
+            FaceClass::Outside
+        );
+
+        // The same torus face reversed, as the cavity of a box about it.
+        let stock = make_box(&mut topo, [-6.0, -6.0, -3.0], [6.0, 6.0, 3.0]);
+        let cavity_face = topo.add_face(Face::new_reversed(wire, vec![], FaceSurface::Torus(t)));
+        let cavity = topo.add_shell(Shell::new(vec![cavity_face]).unwrap());
+        let outer = topo.solid(stock).unwrap().outer_shell();
+        let ringed = topo.add_solid(Solid::new(outer, vec![cavity]));
+        assert_eq!(classify(&topo, ringed, tube), FaceClass::Outside);
+        assert_eq!(
+            classify(&topo, ringed, Point3::new(-3.0, 0.5, 0.2)),
+            FaceClass::Outside
+        );
+        assert_eq!(
+            classify(&topo, ringed, Point3::new(0.0, 0.0, 0.0)),
+            FaceClass::Inside
+        );
+        assert_eq!(
+            classify(&topo, ringed, Point3::new(5.0, 5.0, 2.0)),
+            FaceClass::Inside
+        );
     }
 
     /// A closed cylinder (r = 2, h = 1 about (0.5, −1.5)) whose two rims are
