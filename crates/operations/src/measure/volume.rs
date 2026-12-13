@@ -12,6 +12,7 @@ use crate::tessellate;
 
 use super::helpers::{collect_solid_vertex_points, compute_angular_range};
 
+mod long_prism;
 mod perforated_plate;
 mod planar_outline;
 
@@ -3032,8 +3033,10 @@ pub fn solid_is_inverted(topo: &Topology, solid: SolidId) -> Result<bool, crate:
 ///
 /// Exact analytic and Gauss-quadrature paths are tried first (closed-form
 /// primitives, per-face quadrature over analytic surfaces, surfaces of
-/// revolution); only solids outside those families fall through to the
-/// signed-tetrahedra method on a surface tessellation, where for each
+/// revolution). Straight-edged planar solids with a long run of parallel
+/// edges can also integrate their wires in a common frame along the run,
+/// reading each ruling's transverse coordinates at its better-resolved end.
+/// Other solids can fall through to signed tetrahedra on a mesh, where for each
 /// triangle `(v0, v1, v2)` the signed volume of the tetrahedron it forms
 /// with a reference point `r` is `(v0 - r) . ((v1 - r) x (v2 - r)) / 6`. For
 /// a closed mesh the reference is the centre of the mesh's bounding box
@@ -3302,10 +3305,16 @@ fn solid_volume_uncached(
         return Ok(v);
     }
 
-    // Planar polygon volume (Newell area) is disabled: GFA boolean results
-    // go through merge_duplicate_edges which can create crossed polygon
-    // winding, making Newell area wrong. Always use tessellation-based
-    // volume which handles all cases correctly.
+    // A long straight run carries its cross-section more precisely at
+    // its near end. Keep this ahead of both planar paths (holed or plain).
+    if let Some(v) = long_prism::volume(topo, solid, deflection) {
+        vol_trace(|| format!("long prism -> {v}"));
+        return Ok(v);
+    }
+
+    // Unchecked planar polygon sums stay disabled: merge_duplicate_edges
+    // can create crossed polygons. The run above requires the same area
+    // probe as the exact face integrals below.
 
     // For solids with faces that have inner wires (holes from boolean ops)
     // or reversed non-planar faces (inner walls from shell/boolean operations),
@@ -5341,7 +5350,13 @@ fn exact_analytic_face_volume(
             FaceSurface::Plane { .. } => {
                 let exact = planar_face_signed_volume_about(topo, fid, reference).ok()??;
                 if !exact.exact_boundary
-                    || !planar_face_area_is_consistent(topo, fid, &exact, deflection)
+                    || !planar_face_area_is_consistent(
+                        topo,
+                        fid,
+                        exact.area,
+                        exact.arc_length,
+                        deflection,
+                    )
                 {
                     return None;
                 }
@@ -5401,7 +5416,8 @@ fn exact_analytic_face_volume(
 fn planar_face_area_is_consistent(
     topo: &Topology,
     face_id: FaceId,
-    exact: &PlanarFaceExact,
+    area: f64,
+    arc_length: f64,
     deflection: f64,
 ) -> bool {
     /// Multiple of the ideal chord budget allowed before the closed form is
@@ -5416,22 +5432,21 @@ fn planar_face_area_is_consistent(
     // same polygon at every deflection, so it needs no floor — and its budget
     // then collapses to round-off, which is right: a polygon's mesh area IS its
     // Green's-theorem area.
-    let probe = if exact.arc_length > 0.0 {
-        deflection.max(exact.arc_length * 1e-3)
+    let probe = if arc_length > 0.0 {
+        deflection.max(arc_length * 1e-3)
     } else {
         deflection
     };
-    let budget =
-        SLACK * (2.0 / 3.0) * exact.arc_length * probe.max(0.0) + 1e-9 * exact.area.abs().max(1.0);
+    let budget = SLACK * (2.0 / 3.0) * arc_length * probe.max(0.0) + 1e-9 * area.abs().max(1.0);
     // A small straight-edged outline in a coordinate plane is proven to pass
     // the mesh comparison below without building the mesh (see
     // `planar_outline`); anything it cannot certify is meshed as before.
-    if planar_outline::outline_area_is_certified(topo, face_id, exact.area, budget)
-        || perforated_plate::sampled_area_agrees(topo, face_id, exact.area, probe, budget)
+    if planar_outline::outline_area_is_certified(topo, face_id, area, budget)
+        || perforated_plate::sampled_area_agrees(topo, face_id, area, probe, budget)
     {
         return true;
     }
-    face_mesh_area_agrees(topo, face_id, exact.area, probe, budget)
+    face_mesh_area_agrees(topo, face_id, area, probe, budget)
 }
 
 /// The mesh half of [`planar_face_area_is_consistent`]: whether the face's

@@ -390,8 +390,8 @@ scale witnesses, not the entire band inventory: see [the audit](scale-band-audit
 for changed bands and remaining dimensional, curved, and anisotropic cases.
 The additional 36-cell anisotropic box/tool matrix preserves small-feature
 material under rigid placement through point, local-volume, and watertightness
-oracles. The stricter world-volume precision target for rotated long bodies
-remains an explicit runnable measurement regression.
+oracles. Its active native measurement regression also checks rotated world
+volumes within 1e-5 of the overlap volume.
 
 > **Exit gate:** `boolean_scale_gap.rs` exact from 1e-5 to 1e6 — or a typed
 > refusal; never a silent wrong volume at any scale. The rollback fixture in
