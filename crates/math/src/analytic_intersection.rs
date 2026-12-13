@@ -2809,16 +2809,21 @@ fn try_algebraic_intersection(
             // different cylinder's angle; where one refuses (its roots or fit
             // miss the target: nearly parallel axes put the roots of the
             // wider cylinder's sweep at `|v| ~ 1/sin`), the other is tried.
-            if let Some(curves) = algebraic_cylinder_cylinder(c1, c2)? {
-                return Ok(Some(curves));
-            }
-            if let Some(mut curves) = algebraic_cylinder_cylinder(c2, c1)? {
-                for curve in &mut curves {
-                    for point in &mut curve.points {
-                        std::mem::swap(&mut point.param1, &mut point.param2);
-                    }
+            // The direct form goes first in both orders, so every section it
+            // qualifies reads exactly as before; the stable form only takes a
+            // pair it refuses.
+            for fit in [CylCylFit::Direct, CylCylFit::Stable] {
+                if let Some(curves) = sample_cylinder_cylinder(c1, c2, fit)? {
+                    return Ok(Some(curves));
                 }
-                return Ok(Some(curves));
+                if let Some(mut curves) = sample_cylinder_cylinder(c2, c1, fit)? {
+                    for curve in &mut curves {
+                        for point in &mut curve.points {
+                            std::mem::swap(&mut point.param1, &mut point.param2);
+                        }
+                    }
+                    return Ok(Some(curves));
+                }
             }
             // Both orders refused a section of non-parallel axes. Without a
             // v range the marcher searches `|v| <= 1` only, so an empty
@@ -3926,15 +3931,48 @@ const CYL_CYL_MAX_SAMPLES: usize = 4096;
 /// Every branch or oval is interpolated through exact roots, densified until
 /// the interpolant stays within [`CYL_CYL_FIT_TARGET`] of both cylinders (up to
 /// [`CYL_CYL_MAX_SAMPLES`] points).
+///
+/// This is the [`CylCylFit::Direct`] formulation, the one every qualified
+/// section is read with first.
+#[cfg(test)]
+fn algebraic_cylinder_cylinder(
+    c1: &CylindricalSurface,
+    c2: &CylindricalSurface,
+) -> Result<Option<Vec<IntersectionCurve>>, MathError> {
+    sample_cylinder_cylinder(c1, c2, CylCylFit::Direct)
+}
+
+/// How [`sample_cylinder_cylinder`] forms the quadratic and fits the
+/// all-angle branches.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CylCylFit {
+    /// `1 − α²`, `q·a₁ − α q·a₂` and `|q|² − (q·a₂)²` as written, and
+    /// chord-length parameters on the all-angle branches. Every section this
+    /// qualifies is kept exactly as it reads.
+    Direct,
+    /// The same coefficients read off cross products, and uniform angle
+    /// parameters on the all-angle branches. Only for a pair the direct form
+    /// refuses in both orders: nearly parallel axes, where `1 − α²` loses
+    /// every digit `α` shares with 1 (2e-8 relative at sine 1e-4) and `disc`
+    /// cancels to a few parts in a thousand of `b²`, which put roots at
+    /// `|v| ~ 2e5` 0.04 off; and where a branch climbs `r / sine` per radian
+    /// with stationary axial extrema, so chord lengths spanning four orders
+    /// of magnitude left the fit 1e-5 off at the sample ceiling.
+    Stable,
+}
+
 #[allow(
     clippy::too_many_lines,
     clippy::unnecessary_wraps,
     clippy::cast_precision_loss
 )]
-fn algebraic_cylinder_cylinder(
+fn sample_cylinder_cylinder(
     c1: &CylindricalSurface,
     c2: &CylindricalSurface,
+    fit: CylCylFit,
 ) -> Result<Option<Vec<IntersectionCurve>>, MathError> {
+    let stable = fit == CylCylFit::Stable;
+    let alpha = c1.axis().dot(c2.axis());
     let r1 = c1.radius();
     let r2 = c2.radius();
     let o1 = c1.origin();
@@ -3944,16 +3982,17 @@ fn algebraic_cylinder_cylinder(
     let x1 = c1.x_axis();
     let y1 = c1.y_axis();
     let cross = a1.cross(a2);
-    // `1 − α²` and the other coefficients below are read off cross products:
-    // for nearly parallel axes `1 − α²` loses every digit `α` shares with 1
-    // (2e-8 relative at sine 1e-4), and `disc` cancels down to a few parts in
-    // a thousand of `b²`, so the subtraction alone put roots at `|v| ~ 2e5`
-    // 0.04 off. `a₁ − α a₂ = a₂ × (a₁ × a₂)` and `|q|² − (q·a₂)² = |q × a₂|²`.
-    let a_coeff = cross.length_squared();
+    // Stable: `1 − α² = |a₁ × a₂|²`, `a₁ − α a₂ = a₂ × (a₁ × a₂)` and
+    // `|q|² − (q·a₂)² = |q × a₂|²`.
+    let a_coeff = if stable {
+        cross.length_squared()
+    } else {
+        1.0 - alpha * alpha
+    };
     let a1_off_a2 = a2.cross(cross);
 
     // Should only be called for non-parallel axes.
-    if a_coeff < 1e-12 {
+    if a_coeff.abs() < 1e-12 {
         return Ok(None);
     }
 
@@ -3984,10 +4023,21 @@ fn algebraic_cylinder_cylinder(
         let qx = o1.x() + r1 * (cos_u * x1.x() + sin_u * y1.x()) - o2.x();
         let qy = o1.y() + r1 * (cos_u * x1.y() + sin_u * y1.y()) - o2.y();
         let qz = o1.z() + r1 * (cos_u * x1.z() + sin_u * y1.z()) - o2.z();
-        let q = Vec3::new(qx, qy, qz);
-
-        let b_coeff = 2.0 * q.dot(a1_off_a2);
-        let c_coeff = q.cross(a2).length_squared() - r2 * r2;
+        let (b_coeff, c_coeff) = if stable {
+            let q = Vec3::new(qx, qy, qz);
+            (
+                2.0 * q.dot(a1_off_a2),
+                q.cross(a2).length_squared() - r2 * r2,
+            )
+        } else {
+            let q_dot_a1 = qx * a1.x() + qy * a1.y() + qz * a1.z();
+            let q_dot_a2 = qx * a2.x() + qy * a2.y() + qz * a2.z();
+            let q_sq = qx * qx + qy * qy + qz * qz;
+            (
+                2.0 * (q_dot_a1 - alpha * q_dot_a2),
+                q_sq - q_dot_a2 * q_dot_a2 - r2 * r2,
+            )
+        };
         (b_coeff, b_coeff.fma(b_coeff, -(4.0 * a_coeff * c_coeff)))
     };
     // Distance of `p` from a cylinder, in closed form.
@@ -4146,12 +4196,8 @@ fn algebraic_cylinder_cylinder(
         //
         // Each branch is fitted through exact roots at evenly spaced angles,
         // doubling the count until the fit lies within `CYL_CYL_FIT_TARGET` of
-        // both cylinders. The fit parameters are the angles themselves
-        // (uniform), not chord lengths: `v` is smooth in `u`, but nearly
-        // parallel axes stretch a branch to `|dv/du| ~ r / sine` with a
-        // stationary height at its axial extrema, and chord lengths spanning
-        // four orders of magnitude left the radii 1 and 20 pair at sine 1e-4
-        // 1e-5 off at the sample ceiling. Every grid keeps the half-step offset: the doubled
+        // both cylinders, on chord-length parameters (`Direct`) or on the
+        // angles themselves (`Stable`). Every grid keeps the half-step offset: the doubled
         // grid would otherwise land on the frame's quarter angles, where a
         // primitive keeps its seam and a partner's crossing (a bore's seam
         // sample became a knot that a pave split 2e-16 away from).
@@ -4189,8 +4235,12 @@ fn algebraic_cylinder_cylinder(
             for pts in [branch(true), branch(false)] {
                 // Both branches or none: a section missing one is not a
                 // partial success.
-                let Ok(curve) = crate::nurbs::fitting::interpolate_with_params(&pts, 3, &params)
-                else {
+                let fitted_curve = if stable {
+                    crate::nurbs::fitting::interpolate_with_params(&pts, 3, &params)
+                } else {
+                    interpolate(&pts, 3)
+                };
+                let Ok(curve) = fitted_curve else {
                     return Ok(None);
                 };
                 fitted.push((pts, curve));
@@ -6940,8 +6990,9 @@ mod tests {
     /// Chord-length fit parameters left the narrow-first fit 1e-5 off at the
     /// sample ceiling, and `1 − α²` cancellation put the wide-first roots
     /// 0.04 off; both orders refused and the marcher, searching `|v| <= 1`,
-    /// returned no section at all. Both orders now give two distinct complete
-    /// loops on both walls.
+    /// returned no section at all. The stable form, tried once the direct one
+    /// refuses in both orders, gives two distinct complete loops on both
+    /// walls in either order.
     #[test]
     fn far_loops_of_nearly_parallel_cylinders_are_both_found() {
         use crate::traits::ParametricCurve;
@@ -7003,7 +7054,14 @@ mod tests {
                 );
             };
         for (first, second) in [(&narrow, &wide), (&wide, &narrow)] {
-            let sampled = algebraic_cylinder_cylinder(first, second)
+            // The direct form refuses the pair; the stable form qualifies it
+            // in either sampling order.
+            assert!(
+                algebraic_cylinder_cylinder(first, second)
+                    .unwrap()
+                    .is_none()
+            );
+            let sampled = sample_cylinder_cylinder(first, second, CylCylFit::Stable)
                 .unwrap()
                 .expect("each sampling order qualifies the section");
             check(&sampled, first, second);
