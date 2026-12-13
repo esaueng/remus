@@ -143,7 +143,7 @@ python3 scripts/perf/recognition-graph/test_summarize_wasm_profile.py
 ```
 
 The report's native workload uses the unchanged
-`cargo build --profile profiling -p remus-kernel --example recognition_perf` executable,
+`cargo build --profile profiling -p remus --example recognition_perf` executable,
 then two serial processes with `RECOG_PERF_RUNS=8` and separate `RECOG_PERF_DUMP`
 directories. Retain the first two readings as warmup evidence and exclude them
 from each API's six retained readings. Its native default memos are disabled,
