@@ -3949,8 +3949,9 @@ fn curve_distance(curve: &crate::nurbs::curve::NurbsCurve, point: Point3) -> f64
 /// cannot carry them; each ellipse is returned whole and exact as a rational
 /// quadratic NURBS.
 ///
-/// Only true crossings take this arm: radii equal to a few ulps, axes
-/// meeting to a few ulps of the pair's scale, and every sample within
+/// Only true crossings take this arm: radii equal to a few ulps, axis lines
+/// whose closest points coincide along the common normal to within the
+/// rounding of the coordinates that place them, and every sample within
 /// [`CYL_CYL_FIT_TARGET`] of both walls. Nearly equal radii or skew axes
 /// split the crossings into separate loops, which the sampled path answers
 /// or refuses. The crossing point is anchored on the origin nearer to it,
@@ -3974,20 +3975,35 @@ fn equal_radius_crossing_ellipses(
     let w = cross * (1.0 / cross_len);
     let delta = c2.origin() - c1.origin();
     let delta = Vec3::new(delta.x(), delta.y(), delta.z());
-    // Skew guard: the axis lines must meet to rounding of the pair's scale.
-    if delta.dot(w).abs() > 64.0 * f64::EPSILON * (r + delta.length()) {
-        return Ok(None);
-    }
-    // Crossing point, from whichever origin lies nearer to it: the line
-    // parameters `((o₂ − o₁) × a₂)·(a₁ × a₂) / |a₁ × a₂|²` and its mirror
-    // carry no `1 − (a₁·a₂)²` cancellation.
+    // Closest points of the axis lines, each anchored on its own origin: the
+    // line parameters `((o₂ − o₁) × a₂)·(a₁ × a₂) / |a₁ × a₂|²` and its
+    // mirror carry no `1 − (a₁·a₂)²` cancellation.
     let t1 = delta.cross(a2).dot(cross) / cross_sq;
     let t2 = delta.cross(a1).dot(cross) / cross_sq;
-    let p0 = if t1.abs() <= t2.abs() {
-        c1.origin() + a1 * t1
-    } else {
-        c2.origin() + a2 * t2
+    let (o1, o2) = (c1.origin(), c2.origin());
+    let (p1, p2) = (o1 + a1 * t1, o2 + a2 * t2);
+    // Skew guard: the closest points must coincide along the common normal
+    // `ŵ` to within the rounding of the coordinates that place them there.
+    // The bound weighs each coordinate by `|ŵᵢ|`, so origins far along
+    // their own axes (whose coordinates `ŵ` does not see) cannot hide a
+    // resolved offset; an error in `t` moves a point along its axis, which
+    // `ŵ` is orthogonal to, and an error of `ŵ` itself (`ε / |a₁ × a₂|`)
+    // only acts on the small `p₂ − p₁`.
+    let gap = p2 - p1;
+    let placed = |i: usize| {
+        let (o1, o2) = ([o1.x(), o1.y(), o1.z()][i], [o2.x(), o2.y(), o2.z()][i]);
+        let (e1, e2) = ([a1.x(), a1.y(), a1.z()][i], [a2.x(), a2.y(), a2.z()][i]);
+        o1.abs() + (e1 * t1).abs() + o2.abs() + (e2 * t2).abs()
     };
+    let rounding = w.x().abs() * placed(0)
+        + w.y().abs() * placed(1)
+        + w.z().abs() * placed(2)
+        + gap.length() / cross_len;
+    if gap.dot(w).abs() > 16.0 * f64::EPSILON * rounding {
+        return Ok(None);
+    }
+    // Crossing point, from whichever origin lies nearer to it.
+    let p0 = if t1.abs() <= t2.abs() { p1 } else { p2 };
     let off = |c: &CylindricalSurface, p: Point3| {
         let q = p - c.origin();
         ((q - c.axis() * q.dot(c.axis())).length() - c.radius()).abs()
@@ -7303,8 +7319,9 @@ mod tests {
     /// Radii 10000 and 10000.000009 at 10° with axes through the origin pass
     /// a relative `1e-9` equality test, but the section is two disjoint loops:
     /// the crossing ellipses stayed 9e-6 from the wider wall. Only true equal
-    /// radii take the shortcut; the public answer stays on both walls or
-    /// refuses.
+    /// radii take the shortcut; the public answer is the two loops, closed,
+    /// on both walls, each about 1.02 from the would-be crossings
+    /// `(0, ±10000, 0)` and about 2.04 from the other.
     #[test]
     fn nearly_equal_radii_never_take_the_crossing_shortcut() {
         let tilt = 10.0_f64.to_radians();
@@ -7326,14 +7343,96 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            if let Ok(curves) = intersect_analytic_analytic(
+            let curves = intersect_analytic_analytic(
+                AnalyticSurface::Cylinder(first),
+                AnalyticSurface::Cylinder(second),
+                32,
+            )
+            .unwrap();
+            assert_eq!(curves.len(), 2, "two loops");
+            let crossings = [
+                Point3::new(0.0, 10_000.0, 0.0),
+                Point3::new(0.0, -10_000.0, 0.0),
+            ];
+            for c in &curves {
+                let worst = crossing_wall_error(first, second, c);
+                assert!(worst <= CYL_CYL_FIT_TARGET, "off the walls by {worst:e}");
+                let ends = c.points[0].point - c.points[c.points.len() - 1].point;
+                assert!(ends.length() < 1e-9, "loop not closed");
+                for &x in &crossings {
+                    let miss = curve_distance(&c.curve, x);
+                    assert!(miss > 0.5, "passes {miss:e} from the crossing {x:?}");
+                }
+            }
+            for (one, other) in [(&curves[0], &curves[1]), (&curves[1], &curves[0])] {
+                // The other loop's samples nearest to this loop's samples,
+                // then their distance to this loop's curve.
+                let mut near: Vec<(f64, Point3)> = other
+                    .points
+                    .iter()
+                    .map(|ip| {
+                        let d = one
+                            .points
+                            .iter()
+                            .map(|jp| (jp.point - ip.point).length())
+                            .fold(f64::INFINITY, f64::min);
+                        (d, ip.point)
+                    })
+                    .collect();
+                near.sort_by(|x, y| x.0.total_cmp(&y.0));
+                let apart = near[..16]
+                    .iter()
+                    .map(|&(_, p)| curve_distance(&one.curve, p))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(apart > 1.0, "loops only {apart:e} apart");
+            }
+        }
+    }
+
+    /// Radius-5 axes `z` through `(0, 0, 1e8)` and `(s, 0, √(1 − s²))`,
+    /// `s = 1e-4`, through `(0, 1e-7, 0)`: the common normal is `y` and the
+    /// axes miss by 1e-7, so the walls share no crossing. A skew bound scaled
+    /// by the whole origin separation allowed 1.42e-6 and returned two
+    /// crossing ellipses. Weighed only by the coordinates the common normal
+    /// sees, the guard refuses, and the public answer is an explicit refusal
+    /// or loops on both walls, never a section through the crossings nor an
+    /// empty success.
+    #[test]
+    fn far_origins_do_not_hide_a_skew_of_equal_radius_axes() {
+        let s = 1e-4_f64;
+        let z_axis =
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 1e8), Vec3::new(0.0, 0.0, 1.0), 5.0)
+                .unwrap();
+        let skew = CylindricalSurface::new(
+            Point3::new(0.0, 1e-7, 0.0),
+            Vec3::new(s, 0.0, s.mul_add(-s, 1.0).sqrt()),
+            5.0,
+        )
+        .unwrap();
+        let crossings = [Point3::new(0.0, 5.0, 0.0), Point3::new(0.0, -5.0, 0.0)];
+        for (first, second) in [(&z_axis, &skew), (&skew, &z_axis)] {
+            assert!(
+                equal_radius_crossing_ellipses(first, second)
+                    .unwrap()
+                    .is_none()
+            );
+            match intersect_analytic_analytic(
                 AnalyticSurface::Cylinder(first),
                 AnalyticSurface::Cylinder(second),
                 32,
             ) {
-                for c in &curves {
-                    let worst = crossing_wall_error(first, second, c);
-                    assert!(worst <= CYL_CYL_FIT_TARGET, "off the walls by {worst:e}");
+                Err(MathError::ResourceLimitExceeded { .. }) => {}
+                Err(e) => panic!("unexpected error {e:?}"),
+                Ok(curves) => {
+                    assert!(!curves.is_empty(), "empty success");
+                    for c in &curves {
+                        let worst = crossing_wall_error(first, second, c);
+                        assert!(worst <= CYL_CYL_FIT_TARGET, "off the walls by {worst:e}");
+                        let through = crossings
+                            .iter()
+                            .all(|&x| curve_distance(&c.curve, x) < 1e-9);
+                        assert!(!through, "a section through both crossings");
+                    }
                 }
             }
         }
