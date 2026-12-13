@@ -18,7 +18,11 @@ historical predecessor-line records, retained for provenance. The
   below 0.25 across (a narrow band of a large carrier is not small); larger
   carriers keep their old values, and the fit residual never drops under
   what the intersection corrector delivers or the coordinates' rounding
-  allows, nor rises over its old 1e-9. At 1e-3, 22 of the
+  allows, nor rises over its old 1e-9. Seeds now merge only within one
+  march step, and a marched loop claims only the seeds its trace passes
+  through, so two loops closer than the old ten-step radius (a cylinder
+  through a 0.014 torus tube cuts it in two loops 0.028 apart) both march;
+  that pair had lost one loop at every scale. At 1e-3, 22 of the
   24 seed matrix cells build and mesh as at unit scale; the rest refuse,
   typed. Stale ignores on four sphere–box, sphere–cone and sphere–torus
   regressions that already pass are lifted.

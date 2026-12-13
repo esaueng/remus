@@ -2493,6 +2493,50 @@ const CORRECTOR_STOP: f64 = 1e-11;
 /// radius and fit residual down with the pair.
 const SUB_UNIT_SIZE: f64 = 0.25;
 
+/// Longest adaptive step of [`march_analytic_intersection`], in initial steps.
+const MAX_STEP_RATIO: f64 = 4.0;
+/// Distance from its seed, in initial steps, at which
+/// [`march_analytic_intersection`] closes a loop.
+const CLOSURE_RATIO: f64 = 5.0;
+
+/// Whether `seed` lies on the marched `trace`: within `step`, or a quarter of
+/// the segment's length, of one of its segments; or in one of the trace's two
+/// kinds of gap. Past an open end the curve runs on for up to the longest
+/// step the marcher may stop short of its band edge. Across a closed loop's
+/// last segment it runs one step to the probe that closed the loop and up
+/// to the closure distance back to the seed, so a point of it lies within
+/// half that of one of the segment's ends.
+fn on_trace(trace: &[Point3], seed: Point3, step: f64) -> bool {
+    let (Some(&first), Some(&last)) = (trace.first(), trace.last()) else {
+        return false;
+    };
+    let (gap_start, reach) = if first == last {
+        let before = trace.len().checked_sub(2).map_or(last, |i| trace[i]);
+        (before, 0.5 * (MAX_STEP_RATIO + CLOSURE_RATIO) * step)
+    } else {
+        (first, MAX_STEP_RATIO * step)
+    };
+    if (seed - gap_start).length() <= reach || (seed - last).length() <= reach {
+        return true;
+    }
+    trace.windows(2).any(|segment| {
+        let (start, end) = (segment[0], segment[1]);
+        let chord = end - start;
+        let length_sq = chord.dot(chord);
+        let t = if length_sq > 0.0 {
+            ((seed - start).dot(chord) / length_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let foot = Point3::new(
+            t.fma(chord.x(), start.x()),
+            t.fma(chord.y(), start.y()),
+            t.fma(chord.z(), start.z()),
+        );
+        (seed - foot).length() < step.max(0.25 * length_sq.sqrt())
+    })
+}
+
 /// Physical size of a marched carrier over its parameter ranges: the corner
 /// diagonal, widened by the carrier's breadth across its axis where a full
 /// period closes the corners onto one meridian (a narrow band of a unit
@@ -2639,9 +2683,6 @@ pub fn intersect_analytic_analytic_hinted(
         return Ok(vec![]);
     }
 
-    // Aggressively deduplicate seeds — we only need 1-2 per intersection
-    // branch. Scale dedup radius to ~2% of characteristic surface size
-    // (at least 10× the march step size) to avoid redundant marches.
     // The unit step of the pair scaled up by `1 / sub_unit`, scaled back;
     // the floor only guards the marcher's own minimum step (`h_min`).
     let march_step = if sub_unit < 1.0 {
@@ -2650,7 +2691,13 @@ pub fn intersect_analytic_analytic_hinted(
     } else {
         (char_size * 0.02).clamp(0.005, 0.5)
     };
-    let dedup_radius = march_step * 10.0;
+    // Corrected seeds closer than one march step are one seed. Seeds further
+    // apart may sit on different loops, however near: a cylinder through a
+    // torus's spine cuts the tube in two loops one tube diameter apart, and
+    // a merge radius of ten steps (0.05 at unit size) swallowed one loop of
+    // a 0.014 tube. Which seeds a marched loop accounts for is decided after
+    // marching, by `on_trace`.
+    let dedup_radius = march_step;
     let mut unique_seeds = Vec::new();
     for coarse in &seeds {
         let point = correct_to_intersection(
@@ -2727,12 +2774,22 @@ pub fn intersect_analytic_analytic_hinted(
                 .max(8.0 * CORRECTOR_STOP)
                 .max(256.0 * f64::EPSILON * magnitude)
                 .min(1e-9);
+            // A seed the trace passes through is this loop's, and marching it
+            // again would duplicate the loop. Seeds are corrected onto the
+            // section, so one on this loop lies on the trace polyline to its
+            // chord sag; the marcher turns at most ~10 degrees a step, which
+            // keeps that sag under a tenth of a step. An open trace stops up
+            // to one (longest) step short of the band edge it leaves, and a
+            // closed one jumps from its last sample to its seed across up to
+            // nine steps of curve (the closing step and the closure
+            // distance), however much the curve bends there; a seed in
+            // either gap would march the loop again (a bogus 13-sample loop
+            // on finding 13's unit sphere-torus pair). A seed off the trace
+            // by more than a step, or a quarter of the chord there, and in
+            // neither gap, is on another loop. Every seed claimed here was
+            // also claimed by the old ten-step radius.
             for (sj, other) in unique_seeds.iter().enumerate() {
-                if !used_seeds[sj]
-                    && march_result
-                        .iter()
-                        .any(|p| (*p - other.0).length() < dedup_radius)
-                {
+                if !used_seeds[sj] && on_trace(&march_result, other.0, march_step) {
                     used_seeds[sj] = true;
                 }
             }
@@ -4609,11 +4666,11 @@ fn march_analytic_intersection(
     );
     let max_steps = 500;
     let h_min = 1e-6;
-    let h_max = initial_step * 4.0;
+    let h_max = initial_step * MAX_STEP_RATIO;
     // Fixed closure threshold: the adaptive step `h` varies with curvature
     // and can shrink below the actual miss distance at the seed re-approach.
     // Use `initial_step * 5` to robustly detect closure on the first pass.
-    let closure_dist = initial_step * 5.0;
+    let closure_dist = initial_step * CLOSURE_RATIO;
     // Angular thresholds for curvature-adaptive stepping.
     let max_angle = 10.0_f64.to_radians();
     let min_angle = 2.0_f64.to_radians();

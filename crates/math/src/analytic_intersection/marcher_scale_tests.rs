@@ -219,3 +219,115 @@ fn a_small_pair_far_from_the_origin_marches_as_at_the_origin() {
         }
     }
 }
+
+/// Two closed loops, one wholly above z = 0 and one wholly below, every
+/// sample on both carriers to `tolerance`.
+fn assert_one_loop_each_side_of_z0(
+    curves: &[IntersectionCurve],
+    on_a: impl Fn(Point3) -> f64,
+    on_b: impl Fn(Point3) -> f64,
+    tolerance: f64,
+    label: &str,
+) {
+    assert_eq!(curves.len(), 2, "{label}: loops");
+    let mut signs = Vec::new();
+    for curve in curves {
+        let points = &curve.points;
+        let (first, last) = (points[0].point, points[points.len() - 1].point);
+        assert!((first - last).length() <= tolerance, "{label}: loop closes");
+        let above = points.iter().all(|s| s.point.z() > 0.0);
+        let below = points.iter().all(|s| s.point.z() < 0.0);
+        assert!(above != below, "{label}: a loop crosses z = 0");
+        signs.push(above);
+        for sample in points {
+            let (da, db) = (on_a(sample.point), on_b(sample.point));
+            assert!(
+                da.abs() <= tolerance && db.abs() <= tolerance,
+                "{label}: sample off carrier by {da:e} / {db:e}"
+            );
+        }
+    }
+    assert_ne!(signs[0], signs[1], "{label}: both loops on one side");
+}
+
+/// A z cylinder through (nearly) a torus's spine circle cuts its tube in two
+/// loops, at the top and bottom of the tube, one tube diameter apart. With a
+/// radius-0.14 cylinder offset 0.001 along x, band [-0.019, 0.019], against
+/// an origin torus R 0.14, r 0.014, they are 0.028 apart: closer than the
+/// unit seed-merge radius (0.05), but many march steps (0.005). Seeds of
+/// one loop near the other, and seeds within that radius of the first
+/// marched loop, must not count as that loop; both orders return both
+/// loops. Tubes from 0.01 to 0.05 bracket the old merge radius.
+#[test]
+fn loops_closer_than_the_seed_merge_radius_both_survive() {
+    for minor in [0.014, 0.01, 0.02, 0.03, 0.05] {
+        let half_band = minor + 0.005;
+        let cylinder =
+            CylindricalSurface::new(Point3::new(0.001, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 0.14)
+                .unwrap();
+        let torus = ToroidalSurface::new(Point3::new(0.0, 0.0, 0.0), 0.14, minor).unwrap();
+        for (order, result) in both_orders(
+            AnalyticSurface::Cylinder(&cylinder),
+            Some((-half_band, half_band)),
+            AnalyticSurface::Torus(&torus),
+            None,
+        )
+        .into_iter()
+        .enumerate()
+        {
+            let label = format!("tube {minor} order {order}");
+            let curves = result.unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            assert_one_loop_each_side_of_z0(
+                &curves,
+                |p| (p.x() - 0.001).hypot(p.y()) - 0.14,
+                |p| torus_gap(p, Point3::new(0.0, 0.0, 0.0), 0.14, minor),
+                1e-9,
+                &label,
+            );
+        }
+    }
+}
+
+/// The unit sphere (r 3) and torus (R 4, r 0.5, axis -x, centre
+/// (1.5, 2, 1)) of B26 finding 13 cut in two closed loops. Each closes with a
+/// jump of up to nine steps from its last sample back to its seed, and a
+/// seed on the curve in that gap is the same loop: marching it again closed
+/// a bogus 13-sample loop that refused the fit. Exactly two loops, in both
+/// orders.
+#[test]
+fn a_seed_in_a_loop_closing_gap_is_not_marched_again() {
+    let sphere = SphericalSurface::new(Point3::new(0.0, 0.0, 0.0), 3.0).unwrap();
+    let centre = Point3::new(1.5, 2.0, 1.0);
+    let axis = Vec3::new(-1.0, 0.0, 0.0);
+    let torus = ToroidalSurface::with_axis(centre, 4.0, 0.5, axis).unwrap();
+    for (order, result) in both_orders(
+        AnalyticSurface::Sphere(&sphere),
+        None,
+        AnalyticSurface::Torus(&torus),
+        None,
+    )
+    .into_iter()
+    .enumerate()
+    {
+        let label = format!("order {order}");
+        let curves = result.unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        assert_eq!(curves.len(), 2, "{label}: loops");
+        for curve in &curves {
+            let points = &curve.points;
+            let (first, last) = (points[0].point, points[points.len() - 1].point);
+            assert!((first - last).length() <= 1e-9, "{label}: loop closes");
+            for sample in points {
+                let p = sample.point;
+                let d = p - centre;
+                let along = d.dot(axis);
+                let radial = (d - axis * along).length();
+                let on_torus = (radial - 4.0).hypot(along) - 0.5;
+                let on_sphere = (p - Point3::new(0.0, 0.0, 0.0)).length() - 3.0;
+                assert!(
+                    on_torus.abs() <= 1e-9 && on_sphere.abs() <= 1e-9,
+                    "{label}: sample off carrier by {on_sphere:e} / {on_torus:e}"
+                );
+            }
+        }
+    }
+}
