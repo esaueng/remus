@@ -347,8 +347,22 @@ fn shift_along_oblique_cap_keeps_rigid_precision() {
 
 #[test]
 fn oblique_cap_shift_with_axial_component_keeps_determinant() {
+    check_axial_shift(16.0, 13);
+}
+
+#[test]
+fn thin_prism_shift_keeps_determinant() {
+    check_axial_shift(0.1, 13);
+}
+
+#[test]
+fn smaller_prism_shift_keeps_determinant() {
+    check_axial_shift(16.0, 12);
+}
+
+fn check_axial_shift(width: f64, steps: usize) {
     let mut topo = Topology::new();
-    let solid = make_box(&mut topo, 1_048_576.0, 16.0, 16.0).unwrap();
+    let solid = make_box(&mut topo, 1_048_576.0, width, 16.0).unwrap();
     let placement = Mat4([
         [0.54, -1.0, 0.0, 0.0],
         [1.0, 0.0, 0.0, 0.0],
@@ -360,12 +374,13 @@ fn oblique_cap_shift_with_axial_component_keeps_determinant() {
         let vertex = topo.vertex_mut(id).unwrap();
         let p = vertex.point();
         if p.y() > 0.0 {
-            let x = (0..13).fold(p.x(), |x, _| x.next_up());
+            let x = (0..steps).fold(p.x(), |x, _| x.next_up());
             vertex.set_point(Point3::new(x, p.y(), p.z()));
         }
     }
     // X is in the cap plane, but its projection along the ruling is not.
     // The cap area and its Y separation are unchanged by the X shift.
     let actual = remus_operations::measure::solid_volume(&topo, solid, 0.001).unwrap();
-    assert!((actual - 268_435_456.0).abs() <= 1e-9, "{actual}");
+    let expected = 1_048_576.0 * width * 16.0;
+    assert!((actual - expected).abs() <= 1e-9, "{actual}");
 }

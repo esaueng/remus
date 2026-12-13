@@ -60,6 +60,10 @@ closer to the origin in max norm. The same two families of parallel wall
 planes must define every such edge, and each displacement must agree
 component by component to roundoff. The transverse coordinates come from
 the better-resolved end. Each vertex retains its own axial coordinate.
+For a simple oblique prism with four matching rulings and two quadrilateral
+ends, the volume instead uses the near cap area vector dotted with the
+mean measured displacement. This retains the full shift, since projecting
+a shift tangent to an oblique end onto the ruling can change the volume.
 Each wire contributes separately and the existing face-area probe still
 applies. The four errors fall below 1.6e-9. Independent controls cover
 all three long axes, rotation and translation separately and together,

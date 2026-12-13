@@ -10,7 +10,9 @@
 //! such edge. Read them at the better-resolved end, retaining each vertex's
 //! own axial coordinate. Only one coordinate of any determinant is now large.
 //! Integrate each wire separately so a small hole never shares a triangle
-//! with the remote end. No geometry or topology is changed.
+//! with the remote end. For a simple oblique prism, integrate the near cap
+//! against the measured translation directly, including any component
+//! tangential to an oblique end. No geometry or topology is changed.
 
 use std::collections::BTreeMap;
 
@@ -69,6 +71,72 @@ fn normal(topo: &Topology, fid: FaceId) -> Option<Vec3> {
     Some(*normal)
 }
 
+/// A single straight extrusion sweeps its oriented cap area through
+/// the full translation. Projecting the shift onto the wall direction
+/// first would change the determinant for an oblique cap. Verify the
+/// correspondence around both ends before using this formula. The
+/// ordinary per-ruling, shell and area checks below still apply.
+fn cap_sweep(
+    topo: &Topology,
+    faces: &[FaceId],
+    feet: &BTreeMap<VertexId, Point3>,
+    near: f64,
+) -> Option<f64> {
+    if faces.len() != 6 || feet.len() != 4 {
+        return None;
+    }
+    let mut base = None;
+    let mut end = None;
+    for &fid in faces {
+        let face = topo.face(fid).ok()?;
+        if !face.inner_wires().is_empty() {
+            return None;
+        }
+        let edges = topo.wire(face.outer_wire()).ok()?.edges();
+        if edges.len() != 4 {
+            return None;
+        }
+        let mut points = [Point3::new(0.0, 0.0, 0.0); 4];
+        let mut remote = 0;
+        for (i, oe) in edges.iter().enumerate() {
+            let id = oe.oriented_start(topo.edge(oe.edge()).ok()?);
+            let p = topo.vertex(id).ok()?.point();
+            points[i] = if radius(p) > near {
+                remote += 1;
+                *feet.get(&id)?
+            } else {
+                p
+            };
+        }
+        match remote {
+            0 if base.is_none() => base = Some(points),
+            4 if end.is_none() => end = Some(points),
+            2 => (),
+            _ => return None,
+        }
+    }
+    let a = base?;
+    let b = end?;
+    let start = b.iter().position(|p| *p == a[0])?;
+    if !(0..4).all(|i| a[i] == b[(start + 4 - i) % 4]) {
+        return None;
+    }
+    // The crossed diagonals give twice the quadrilateral's area vector.
+    let area = (a[2] - a[0]).cross(a[3] - a[1]) * 0.5;
+    let mut sum = 0.0;
+    let mut first = None;
+    for (&tip, &foot) in feet {
+        let span = topo.vertex(tip).ok()?.point() - foot;
+        let reference = *first.get_or_insert(span);
+        if (span - reference).length() > 8.0 * f64::EPSILON * reference.length() {
+            return None;
+        }
+        sum += area.dot(span);
+    }
+    let volume = sum.abs() * 0.25;
+    (volume.is_finite() && volume > 0.0).then_some(volume)
+}
+
 struct Run {
     frame: Frame3,
     near: f64,
@@ -76,6 +144,7 @@ struct Run {
     feet: BTreeMap<VertexId, Point3>,
     constant: [bool; 3],
     common_shift: [bool; 3],
+    prism_volume: Option<f64>,
     oblique: bool,
 }
 
@@ -132,6 +201,7 @@ impl Run {
         }
         let frame = Frame3::from_normal(origin, axis).ok()?;
         let mut oblique = false;
+        let mut tangent = [true; 3];
         // A common transverse shift leaves the volume unchanged only
         // when it slides the far end within its own plane. Keep the
         // ordinary rounding gate for oblique caps, including stepped
@@ -152,11 +222,23 @@ impl Run {
                         oblique = true;
                         // First require tangency of the world shift. The
                         // axial part retained by point() is checked there.
-                        for (i, shared) in common_shift.iter_mut().enumerate() {
+                        for (i, shared) in tangent.iter_mut().enumerate() {
                             *shared &= n.0[i] == 0.0;
                         }
                     }
                 }
+            }
+        }
+        // Only the projected reconstruction discards transverse motion.
+        // A direct cap sweep retains the full measured displacement.
+        let prism_volume = if oblique {
+            cap_sweep(topo, faces, &feet, near)
+        } else {
+            None
+        };
+        if prism_volume.is_none() {
+            for (shared, allowed) in common_shift.iter_mut().zip(tangent) {
+                *shared &= allowed;
             }
         }
         Some(Self {
@@ -165,7 +247,8 @@ impl Run {
             feet,
             constant,
             common_shift,
-            oblique,
+            prism_volume,
+            oblique: oblique && prism_volume.is_none(),
         })
     }
 
@@ -304,7 +387,9 @@ pub(super) fn volume(topo: &Topology, solid: SolidId, deflection: f64) -> Option
         }
         total += if face.is_reversed() { -six } else { six };
     }
-    total.is_finite().then_some(total.abs() / 6.0)
+    total
+        .is_finite()
+        .then_some(run.prism_volume.unwrap_or_else(|| total.abs() / 6.0))
 }
 
 #[cfg(test)]
