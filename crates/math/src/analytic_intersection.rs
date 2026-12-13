@@ -2545,14 +2545,20 @@ fn seed_frame(na: Vec3, nb: Vec3) -> Option<[Vec3; 3]> {
 /// Two distinct branches close together differ in one of them: the top and
 /// bottom of a thin torus tube face opposite ways, and the facing arcs of
 /// two loops that nearly touch run opposite ways (the difference of the
-/// carriers changes sign across the gap between them). Tangent carriers
-/// (no frame) are never merged.
+/// carriers changes sign across the gap between them). Two points where the
+/// carriers are tangent (no frame) merge, as all seeds a step apart did
+/// before branches were told apart: coincident carriers are tangent at every
+/// seed, and keeping each one marched the whole grid. A tangent point and a
+/// transverse one never merge.
 fn compatible_frames(kept: Option<[Vec3; 3]>, seed: Option<[Vec3; 3]>) -> bool {
-    let (Some(kept), Some(seed)) = (kept, seed) else {
-        return false;
-    };
-    let near = 20.0_f64.to_radians().cos();
-    kept.iter().zip(&seed).all(|(x, y)| x.dot(*y) >= near)
+    match (kept, seed) {
+        (Some(kept), Some(seed)) => {
+            let near = 20.0_f64.to_radians().cos();
+            kept.iter().zip(&seed).all(|(x, y)| x.dot(*y) >= near)
+        }
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// Distance from `seed` to an accepted fitted section curve, searched near
@@ -4949,9 +4955,17 @@ fn march_analytic_intersection(
             // half a turn: round a 0.3 torus tube under a sphere 1 degree off
             // tangent, a step grown to 0.2 slid from one loop onto the other
             // 0.04 away and circled it for 500 steps. Halve and predict
-            // again. The angle control holds a step's turn near 10 degrees,
-            // far inside the 45 allowed, so other traces are unchanged. A
-            // prediction leaving a band is left to the exit handling below.
+            // again. A step far longer than a small loop can also correct
+            // back behind where it started, onto the same arc with the
+            // tangent unturned: round a 1.9e-4 torus tube under a 0.18
+            // sphere, the first steps (4e-3 and 8e-3) landed behind the seed
+            // and the trace doubled back over its first arm, so the fitted
+            // loop missed a seed on that arm and the loop was marched twice.
+            // A step whose chord runs over 45 degrees off the tangent is
+            // halved too. The angle control holds a step's turn near 10
+            // degrees, far inside the 45 allowed, so other traces are
+            // unchanged. A prediction leaving a band is left to the exit
+            // handling below.
             let (mid, out_a, out_b) = loop {
                 let next = Point3::new(
                     h.fma(t_dir.x(), current.x()),
@@ -4993,7 +5007,11 @@ fn march_analytic_intersection(
                     let (ub3, vb3) = project_analytic(b, mid, u_range_b, v_range_b);
                     let onward = norm_a(ua3, va3).cross(norm_b(ub3, vb3)) * direction;
                     let onward_len = onward.length();
-                    if onward_len > 1e-10 && onward.dot(t_dir) < max_turn_cos * onward_len {
+                    let chord = mid - current;
+                    let turned =
+                        onward_len > 1e-10 && onward.dot(t_dir) < max_turn_cos * onward_len;
+                    let fell_back = chord.dot(t_dir) < max_turn_cos * chord.length();
+                    if turned || fell_back {
                         h = (h * 0.5).max(h_min);
                         continue;
                     }

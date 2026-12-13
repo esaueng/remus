@@ -20,7 +20,7 @@ historical predecessor-line records, retained for provenance. The
   what the intersection corrector delivers or the coordinates' rounding
   allows, nor rises over its old 1e-9. Seeds now merge only within one
   march step where both carriers' normals and the section's direction
-  agree, at no extra corrections, and a marched loop claims only the seeds
+  agree (or where both are tangent points), at no extra corrections, and a marched loop claims only the seeds
   on its fitted curve, so two loops closer than
   the old ten-step radius, or than one step (a cylinder through a torus
   tube cuts it in two loops one tube diameter apart), both march; such
@@ -30,7 +30,9 @@ historical predecessor-line records, retained for provenance. The
   1e-4 tube without going round it. A
   step that turns the section's oriented tangent by over 45 degrees is
   retried at half length, so a trace no longer slides onto a neighbouring
-  loop whose facing arc runs the other way. At 1e-3, 22 of the
+  loop whose facing arc runs the other way; so is a step that corrects back
+  behind where it started, which doubled a trace back over its first arm
+  round a tube far thinner than the step and marched that loop twice. At 1e-3, 22 of the
   24 seed matrix cells build and mesh as at unit scale; the rest refuse,
   typed. Stale ignores on four sphere–box, sphere–cone and sphere–torus
   regressions that already pass are lifted.

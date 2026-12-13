@@ -435,6 +435,15 @@ fn a_sphere_through_a_tube_marches_each_loop_round_it_once() {
         // point (1, 0, 0) on the same unit torus.
         (1.0, 0.01, Point3::new(0.99, 0.0, 0.03), 0.11),
         (1.0, 0.001, Point3::new(0.999, 0.0, 0.003), 0.011),
+        // A 1.9e-4 tube on a 0.1 torus, crossed by a sphere much larger than
+        // the tube: seeds round the tube within a step of each other face
+        // every way, so none merges before marching.
+        (
+            0.1,
+            0.000_190_034_490_447_528_84,
+            Point3::new(0.103_812_084_315_735_44, 0.0, 0.112_963_442_852_223_19),
+            0.179_959_792_555_734_13,
+        ),
     ] {
         let sphere = SphericalSurface::new(centre, radius).unwrap();
         let origin = Point3::new(0.0, 0.0, 0.0);
@@ -638,5 +647,46 @@ fn merging_nearby_seeds_costs_no_corrections() {
             calls * 4 <= before * 5,
             "{label}: {calls} corrections, {before} before"
         );
+    }
+}
+
+/// Two coincident cylinders (one axis, one radius, carriers tangent at
+/// every seed) have no transverse section. Their seeds merge by distance,
+/// as before branches were told apart, so the march list stays short:
+/// keeping every tangent seed (`4f06e3b7`) marched the whole band, 3072
+/// corrections at grid 32 and 49152 at grid 128 against 1088 and 16640 on
+/// `51e96110`. The work stays within a quarter over that earlier count.
+#[test]
+fn coincident_bands_merge_their_seeds() {
+    let low =
+        CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 0.1).unwrap();
+    let high = CylindricalSurface::new(Point3::new(0.0, 0.0, 0.001), Vec3::new(0.0, 0.0, 1.0), 0.1)
+        .unwrap();
+    // Corrections `51e96110` ran at each grid, most of them correcting the
+    // grid's seeds.
+    for (grid, before) in [(32, 1088_u64), (128, 16_640)] {
+        for order in 0..2 {
+            let label = format!("grid {grid} order {order}");
+            let (a, b, hint_a, hint_b) = if order == 0 {
+                (&low, &high, (-5e-6, 5e-6), (-0.001_005, -0.000_995))
+            } else {
+                (&high, &low, (-0.001_005, -0.000_995), (-5e-6, 5e-6))
+            };
+            CORRECTOR_CALLS.with(|c| c.set(0));
+            let result = intersect_analytic_analytic_bounded(
+                AnalyticSurface::Cylinder(a),
+                AnalyticSurface::Cylinder(b),
+                grid,
+                Some(hint_a),
+                Some(hint_b),
+            );
+            let calls = CORRECTOR_CALLS.with(std::cell::Cell::get);
+            let curves = result.unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            assert!(curves.is_empty(), "{label}: {} sections", curves.len());
+            assert!(
+                calls * 4 <= before * 5,
+                "{label}: {calls} corrections, {before} before"
+            );
+        }
     }
 }
