@@ -233,10 +233,15 @@ does not itself promote or demote anything.
   local-limit boundaries, an analytic ruled-surface plus closed-form linear
   volume oracle, and sampled S-curve radius/incidence/tangency invariants.
   In-review PR #228 qualifies constant-radius closed curved-support assembly
-  for coaxial cylinder/cone, cylinder/sphere, and cone/cone. The segmented
-  orthogonal cylinder/cylinder rim of a cross-drilled shaft now refuses
-  wrong-side material addition: correcting #278's malformed input winding
-  restores the volume-sign gate. Correct-side assembly remains unqualified. The analytic
+  for coaxial cylinder/cone, cylinder/sphere, and cone/cone. For a cylindrical
+  shaft with circular ends and a single transverse through-bore, the ball
+  centre follows the intersection of the inward shaft offset and the
+  enlarged bore. Either complete rim can be rounded. The NURBS fit uses
+  circular sections and cubic interpolation in bore angle. Contact error
+  and tangency are sampled between stations. Touching offset branches and
+  setbacks reaching an end cap refuse. Native regressions cover centred
+  and eccentric bores, material removal, G1 contacts, mesh closure and
+  rollback of a forced wrong-side candidate. The analytic
   cylinder/cone cell is recovered as an exact torus; other closed walks use a
   periodic degree-1 NURBS band tessellated from shared contact-edge vertices.
   The native matrix pins solid validation, zero free/non-manifold edges,

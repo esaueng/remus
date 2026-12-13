@@ -4026,6 +4026,88 @@ mod tests {
         ));
     }
 
+    /// Force the external common tangent on a convex rim. This is a
+    /// deliberately wrong candidate, independent of normal branch choice.
+    /// Exercise the same speculative rebuild and material check as `fillet_v2`.
+    #[test]
+    fn cross_drilled_hole_rim_fillet_refuses_wrong_side_material() {
+        use crate::boolean::{BooleanOp, boolean};
+        use crate::primitives::make_cylinder;
+        use crate::transform::transform_solid;
+        use remus_io::arena_io::serialize_solid;
+        use remus_math::mat::Mat4;
+
+        let live = |t: &Topology| {
+            [
+                t.num_vertices(),
+                t.num_edges(),
+                t.num_wires(),
+                t.num_faces(),
+                t.num_shells(),
+                t.num_solids(),
+                t.num_loops(),
+                t.num_coedges(),
+                t.num_pcurves(),
+            ]
+        };
+        for (scale, bore, height) in [
+            (1.0, 1.0, 12.0),
+            (0.1, 1.0, 12.0),
+            (10.0, 1.0, 12.0),
+            (1.0, 2.0, 30.0),
+        ] {
+            let mut topo = Topology::new();
+            let shaft = make_cylinder(&mut topo, 3.0 * scale, height * scale).unwrap();
+            let tool = make_cylinder(&mut topo, bore * scale, 10.0 * scale).unwrap();
+            transform_solid(
+                &mut topo,
+                tool,
+                &Mat4::rotation_y(std::f64::consts::FRAC_PI_2),
+            )
+            .unwrap();
+            transform_solid(
+                &mut topo,
+                tool,
+                &Mat4::translation(-5.0 * scale, 0.0, height * scale / 2.0),
+            )
+            .unwrap();
+            let solid = boolean(&mut topo, BooleanOp::Cut, shaft, tool).unwrap();
+            let adj = topo.build_adjacency(solid).unwrap();
+            let edge = remus_topology::explorer::solid_edges(&topo, solid)
+                .unwrap()
+                .into_iter()
+                .find(|e| {
+                    let faces = adj.faces_for_edge(*e);
+                    faces.len() == 2
+                        && faces[0] != faces[1]
+                        && faces.iter().all(|f| {
+                            matches!(topo.face(*f).unwrap().surface(), FaceSurface::Cylinder(_))
+                        })
+                })
+                .unwrap();
+            let before = (serialize_solid(&topo, solid).unwrap(), live(&topo));
+            let radius = 0.15 * scale;
+            let err = attempt_with_lazy_material_guard(&mut topo, solid, &[edge], radius, |t| {
+                let mut builder = FilletBuilder::new(t, solid);
+                builder
+                    .use_external_support_side()
+                    .add_edges(&[edge], radius);
+                Ok(builder.build()?)
+            })
+            .err()
+            .unwrap();
+            assert!(
+                err.to_string().contains("convex edges added")
+                    && err.to_string().contains("outside the input"),
+                "scale {scale}, bore {bore}: {err}"
+            );
+            assert_eq!(
+                (serialize_solid(&topo, solid).unwrap(), live(&topo)),
+                before
+            );
+        }
+    }
+
     #[test]
     fn convex_nurbs_guard_refuses_reach_below_ray_resolution() {
         let mut live = Topology::new();
