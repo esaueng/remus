@@ -3908,89 +3908,6 @@ pub fn exact_cylinder_cylinder(
     ]))
 }
 
-/// One closed cylinder-cylinder branch or oval fitted arc by arc between the
-/// periodic parameters (period `2π`) where its two root branches meet.
-/// `samples` holds the parameter and point of every grid sample; `node`
-/// gives the exact meeting point at a break. Each arc runs from one meeting
-/// point to the next through the samples between them, on parameters
-/// proportional to the periodic parameter, and the arcs join with
-/// full-multiplicity knots: the curve passes through every meeting point,
-/// where the ordered root has a corner. Returns the fit points (closed) and
-/// the joined curve, or `None` when an arc has too few samples or will not
-/// fit.
-fn fit_arcs_through_meetings(
-    breaks: &[f64],
-    samples: &[(f64, Point3)],
-    node: impl Fn(f64) -> Point3,
-) -> Option<(Vec<Point3>, crate::nurbs::curve::NurbsCurve)> {
-    const DEGREE: usize = 3;
-    let k = breaks.len();
-    let mut all_pts: Vec<Point3> = Vec::new();
-    let mut pieces = Vec::with_capacity(k);
-    for j in 0..k {
-        let from = breaks[j];
-        let to = if j + 1 < k {
-            breaks[j + 1]
-        } else {
-            breaks[0] + TAU
-        };
-        let span = to - from;
-        let mut inner: Vec<(f64, Point3)> = samples
-            .iter()
-            .filter_map(|&(t, p)| {
-                let mut w = from + (t - from).rem_euclid(TAU);
-                if w <= from {
-                    w += TAU;
-                }
-                // Clear of both meeting points, so no two fit points nearly
-                // coincide.
-                (w > from + 1e-6 * span && w < to - 1e-6 * span).then_some((w, p))
-            })
-            .collect();
-        inner.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
-        if inner.len() + 2 <= DEGREE {
-            return None;
-        }
-        let mut pts = vec![node(from)];
-        let mut params = vec![0.0];
-        for &(w, p) in &inner {
-            pts.push(p);
-            params.push((w - from) / span);
-        }
-        pts.push(node(to));
-        params.push(1.0);
-        let piece = crate::nurbs::fitting::interpolate_with_params(&pts, DEGREE, &params).ok()?;
-        if all_pts.is_empty() {
-            all_pts.extend_from_slice(&pts);
-        } else {
-            all_pts.extend_from_slice(&pts[1..]);
-        }
-        pieces.push((from, to, piece));
-    }
-    // Join on parameters proportional to the periodic parameter from the
-    // first break.
-    let origin = breaks[0];
-    let mut knots = vec![0.0; DEGREE + 1];
-    let mut control_points: Vec<Point3> = Vec::new();
-    for (j, (from, to, piece)) in pieces.iter().enumerate() {
-        let (s0, s1) = ((from - origin) / TAU, (to - origin) / TAU);
-        let piece_knots = piece.knots();
-        let interior = &piece_knots[DEGREE + 1..piece_knots.len() - DEGREE - 1];
-        knots.extend(interior.iter().map(|&t| (s1 - s0).mul_add(t, s0)));
-        let last = j + 1 == pieces.len();
-        knots.extend(std::iter::repeat_n(
-            if last { 1.0 } else { s1 },
-            if last { DEGREE + 1 } else { DEGREE },
-        ));
-        let cps = piece.control_points();
-        control_points.extend_from_slice(if j == 0 { cps } else { &cps[1..] });
-    }
-    let weights = vec![1.0; control_points.len()];
-    let curve =
-        crate::nurbs::curve::NurbsCurve::new(DEGREE, knots, control_points, weights).ok()?;
-    Some((all_pts, curve))
-}
-
 #[cfg(test)]
 /// Distance from `point` to a fitted curve: the nearest of 64 probes per
 /// knot span, refined by golden-section search over the probes either side.
@@ -4404,31 +4321,19 @@ fn sample_cylinder_cylinder(
         // grid would otherwise land on the frame's quarter angles, where a
         // primitive keeps its seam and a partner's crossing (a bore's seam
         // sample became a knot that a pave split 2e-16 away from).
-        // Angles where the two branches meet: a `disc` minimum whose root
-        // points lie within the weld band. The walls are tangent there, so
-        // distance from them no longer bounds distance from the section, and
-        // the ordered roots swap branches through a corner. A single fit
-        // rounds the corner: at the tangent touch of a radius-3 drill with an
-        // R4 fillet's cylinder it passed 2.2e-3 from the touch point at the
-        // sample ceiling, and with equal radii and crossing axes 2.8e-3 from
-        // each crossing while staying 6.9e-7 from both walls. Each branch is
-        // then fitted arc by arc between the meeting points, through them
-        // exactly, and joined there with a corner. Branches that only pass
-        // close keep the single fit, so every section without a meeting reads
-        // exactly as before.
-        let meeting_point = |u_m: f64| {
-            let (b_coeff, _) = quadratic_at(u_m);
-            c1.evaluate(u_m, -b_coeff / (2.0 * a_coeff))
-        };
-        let mut meetings: Vec<f64> = disc_minima
-            .iter()
-            .filter(|&&u_m| branches_meet(u_m))
-            .map(|&u_m| u_m.rem_euclid(TAU))
-            .collect();
-        meetings.compact_sort_by(f64::total_cmp);
-        meetings.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
-        if meetings.len() > 1 && meetings[0] + TAU - meetings[meetings.len() - 1] <= 1e-9 {
-            meetings.pop();
+        // Where the two branches meet (a `disc` minimum whose root points lie
+        // within the weld band) the walls are tangent, so distance from them
+        // no longer bounds distance from the section, and the ordered roots
+        // swap branches through a corner that a single fit rounds: with equal
+        // radii and crossing axes it stayed 6.9e-7 from both walls but 2.8e-3
+        // from each crossing. The stable form never qualifies such a section.
+        // The direct form keeps the reading every operation has been built
+        // on: a section through a meeting point is a pinched face (a drill
+        // grown to internal tangency with a bar, a hole touching a fillet's
+        // cylinder), which the builder does not yet carry through, and the
+        // rounded fit is what those cuts were qualified with.
+        if stable && disc_minima.iter().any(|&u_m| branches_meet(u_m)) {
+            return Ok(None);
         }
         let mut density = n_samples;
         loop {
@@ -4461,35 +4366,18 @@ fn sample_cylinder_cylinder(
             let params: Vec<f64> = (0..=density).map(|k| k as f64 / density as f64).collect();
             let mut fitted: Vec<(Vec<Point3>, crate::nurbs::curve::NurbsCurve)> =
                 Vec::with_capacity(2);
-            if meetings.is_empty() {
-                for pts in [branch(true), branch(false)] {
-                    // Both branches or none: a section missing one is not a
-                    // partial success.
-                    let fitted_curve = if stable {
-                        crate::nurbs::fitting::interpolate_with_params(&pts, 3, &params)
-                    } else {
-                        interpolate(&pts, 3)
-                    };
-                    let Ok(curve) = fitted_curve else {
-                        return Ok(None);
-                    };
-                    fitted.push((pts, curve));
-                }
-            } else {
-                for plus in [true, false] {
-                    let branch_samples: Vec<(f64, Point3)> = roots
-                        .iter()
-                        .map(|&(u, (v_plus, v_minus))| {
-                            (u, c1.evaluate(u, if plus { v_plus } else { v_minus }))
-                        })
-                        .collect();
-                    let Some(arc_fit) =
-                        fit_arcs_through_meetings(&meetings, &branch_samples, meeting_point)
-                    else {
-                        return Ok(None);
-                    };
-                    fitted.push(arc_fit);
-                }
+            for pts in [branch(true), branch(false)] {
+                // Both branches or none: a section missing one is not a
+                // partial success.
+                let fitted_curve = if stable {
+                    crate::nurbs::fitting::interpolate_with_params(&pts, 3, &params)
+                } else {
+                    interpolate(&pts, 3)
+                };
+                let Ok(curve) = fitted_curve else {
+                    return Ok(None);
+                };
+                fitted.push((pts, curve));
             }
             let worst = fitted
                 .iter()
@@ -4587,59 +4475,26 @@ fn sample_cylinder_cylinder(
         // split-loop control and the oblique tunnel crossing failed on a
         // 128-knot oval and passed on 130). `θ = 0` and `π`, the
         // tangencies, stay samples.
-        //
-        // A meeting of the branches inside the window is a corner of the oval
-        // on each half (`θ_m` and `2π − θ_m`); there the oval is fitted arc by
-        // arc through the exact meeting point, as the all-angle branches are.
-        let theta_breaks: Vec<f64> = {
-            let mut breaks = Vec::new();
-            for &u_m in &disc_minima {
-                if !branches_meet(u_m) {
-                    continue;
-                }
-                let mut w = u_open + (u_m - u_open).rem_euclid(TAU);
-                if w <= u_open {
-                    w += TAU;
-                }
-                let inside = (w - u_open).min(u_close - w);
-                if inside > 1e-9 * half && w < u_close {
-                    let theta = ((mid - w) / half).clamp(-1.0, 1.0).acos();
-                    breaks.extend([theta, TAU - theta]);
-                }
-            }
-            breaks.compact_sort_by(f64::total_cmp);
-            breaks.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
-            breaks
-        };
-        let oval_node = |theta: f64| {
-            let u = half.mul_add(-theta.cos(), mid);
-            let (b_coeff, _) = quadratic_at(u);
-            c1.evaluate(u, -b_coeff / (2.0 * a_coeff))
-        };
+        // A meeting of the branches inside the window is a corner of the oval:
+        // as for the all-angle branches, the stable form refuses it.
+        if stable
+            && disc_minima.iter().any(|&u_m| {
+                let w = u_open + (u_m - u_open).rem_euclid(TAU);
+                w > u_open && w < u_close && branches_meet(u_m)
+            })
+        {
+            return Ok(None);
+        }
         let mut density = n_samples + 2;
         loop {
             let params: Vec<f64> = (0..=density).map(|k| k as f64 / density as f64).collect();
-            let (pts, curve) = if theta_breaks.is_empty() {
-                let mut pts: Vec<Point3> = params[..density]
-                    .iter()
-                    .map(|&f| oval_point(TAU * f))
-                    .collect();
-                pts.push(pts[0]);
-                let Ok(curve) = crate::nurbs::fitting::interpolate_with_params(&pts, 3, &params)
-                else {
-                    return Ok(None);
-                };
-                (pts, curve)
-            } else {
-                let oval_samples: Vec<(f64, Point3)> = params[..density]
-                    .iter()
-                    .map(|&f| (TAU * f, oval_point(TAU * f)))
-                    .collect();
-                let Some(fit) = fit_arcs_through_meetings(&theta_breaks, &oval_samples, oval_node)
-                else {
-                    return Ok(None);
-                };
-                fit
+            let mut pts: Vec<Point3> = params[..density]
+                .iter()
+                .map(|&f| oval_point(TAU * f))
+                .collect();
+            pts.push(pts[0]);
+            let Ok(curve) = crate::nurbs::fitting::interpolate_with_params(&pts, 3, &params) else {
+                return Ok(None);
             };
             let worst = fit_deviation(&curve, &pts);
             if worst <= CYL_CYL_FIT_TARGET {
@@ -7394,11 +7249,14 @@ mod tests {
     /// A radius-3 drill along `z` at `(35, 10)` touches the cylinder of an R4
     /// fillet (axis along `y` through `x = 36, z = 6`) at `(32, 10, 6)`,
     /// where the walls are tangent and the two root branches meet. A single
-    /// fit through the drill's angles rounded that corner and passed 2.2e-3
-    /// from the touch point at the sample ceiling while staying on both
-    /// walls. In either sampling order the section now passes through it.
+    /// fit rounds that corner: the direct form's section passes 2.2e-3 from
+    /// the touch point while staying on both walls, the reading the tangent
+    /// hole cuts are qualified with (a section through the touch is a
+    /// pinched face the builder does not yet carry). The stable form, which
+    /// only answers pairs the direct form refuses, never qualifies such a
+    /// section in either order.
     #[test]
-    fn a_tangent_touch_stays_on_the_section() {
+    fn the_stable_form_refuses_a_meeting_of_the_branches() {
         let drill = CylindricalSurface::new(
             Point3::new(35.0, 10.0, -10.0),
             Vec3::new(0.0, 0.0, 1.0),
@@ -7408,37 +7266,12 @@ mod tests {
         let fillet =
             CylindricalSurface::new(Point3::new(36.0, 0.0, 6.0), Vec3::new(0.0, 1.0, 0.0), 4.0)
                 .unwrap();
-        let touch = Point3::new(32.0, 10.0, 6.0);
-        let off = |c: &CylindricalSurface, p: Point3| {
-            let q = p - c.origin();
-            ((q - c.axis() * q.dot(c.axis())).length() - c.radius()).abs()
-        };
         for (first, second) in [(&drill, &fillet), (&fillet, &drill)] {
-            let curves = algebraic_cylinder_cylinder(first, second)
-                .unwrap()
-                .expect("the direct form qualifies the section");
-            let nearest = curves
-                .iter()
-                .map(|c| curve_distance(&c.curve, touch))
-                .fold(f64::INFINITY, f64::min);
             assert!(
-                nearest <= CYL_CYL_FIT_TARGET,
-                "the section misses the touch by {nearest:e}"
+                sample_cylinder_cylinder(first, second, CylCylFit::Stable)
+                    .unwrap()
+                    .is_none()
             );
-            for c in &curves {
-                use crate::traits::ParametricCurve;
-                let (t0, t1) = c.curve.domain();
-                let worst = (0..=8000)
-                    .map(|i| {
-                        let p = ParametricCurve::evaluate(
-                            &c.curve,
-                            (t1 - t0).mul_add(f64::from(i) / 8000.0, t0),
-                        );
-                        off(first, p).max(off(second, p))
-                    })
-                    .fold(0.0_f64, f64::max);
-                assert!(worst <= CYL_CYL_FIT_TARGET, "section strays {worst:e}");
-            }
         }
     }
 
