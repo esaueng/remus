@@ -21,6 +21,23 @@ const KNOT_EPS: f64 = 1e-15;
 ///
 /// Returns an error if the resulting curve cannot be constructed.
 pub fn curve_knot_insert(curve: &NurbsCurve, u: f64, r: usize) -> Result<NurbsCurve, MathError> {
+    // Count existing multiplicity of u.
+    let s = curve
+        .knots()
+        .iter()
+        .filter(|&&kv| (kv - u).abs() < KNOT_EPS)
+        .count();
+    insert_with_multiplicity(curve, u, r, s)
+}
+
+/// [`curve_knot_insert`] with the existing multiplicity `s` of `u` supplied
+/// by the caller.
+fn insert_with_multiplicity(
+    curve: &NurbsCurve,
+    u: f64,
+    r: usize,
+    s: usize,
+) -> Result<NurbsCurve, MathError> {
     if r == 0 {
         return Ok(curve.clone());
     }
@@ -29,12 +46,6 @@ pub fn curve_knot_insert(curve: &NurbsCurve, u: f64, r: usize) -> Result<NurbsCu
     let knots = curve.knots();
     let cps = curve.control_points();
     let ws = curve.weights();
-
-    // Count existing multiplicity of u.
-    let s = knots
-        .iter()
-        .filter(|&&kv| (kv - u).abs() < KNOT_EPS)
-        .count();
 
     let r = r.min(p.saturating_sub(s)); // Can't insert beyond full multiplicity
     if r == 0 {
@@ -685,31 +696,38 @@ pub fn curve_split(curve: &NurbsCurve, u: f64) -> Result<(NurbsCurve, NurbsCurve
         });
     }
 
-    // A `u` within `KNOT_EPS` of an existing knot is that knot: insertion
-    // counts it toward the multiplicity, and partitioning with the raw `u`
-    // then appended a copy of `u` after the distinct existing knot, leaving
-    // the left half's knot vector decreasing at its end.
+    // A `u` within `KNOT_EPS` of an existing knot is the nearest such knot:
+    // splitting at the raw `u` appended a copy of it after a distinct knot
+    // just above, leaving the left half's knot vector decreasing at its end.
+    // From here on knots are compared exactly. Two distinct knots both within
+    // `KNOT_EPS` of `u` are two knots: counted as one multiplicity, the split
+    // inserted too few copies and partitioned a left half ending `[k0, k1]`.
     let u = curve
         .knots()
         .iter()
         .copied()
-        .find(|&k| (k - u).abs() < KNOT_EPS)
+        .filter(|&k| (k - u).abs() < KNOT_EPS)
+        .min_by(|a, b| (a - u).abs().total_cmp(&(b - u).abs()))
         .unwrap_or(u);
+    #[allow(clippy::float_cmp)]
+    let existing = curve.knots().iter().filter(|&&k| k == u).count();
 
     // Insert knot to multiplicity p (C^0 continuity = interpolatory).
-    let refined = curve_knot_insert(curve, u, p)?;
+    let refined = insert_with_multiplicity(curve, u, p, existing)?;
     let knots = refined.knots();
     let cps = refined.control_points();
     let ws = refined.weights();
 
     // Find the first and last indices of u in the knot vector.
+    #[allow(clippy::float_cmp)]
     let first_u = knots
         .iter()
-        .position(|&k| (k - u).abs() < KNOT_EPS)
+        .position(|&k| k == u)
         .ok_or(MathError::EmptyInput)?;
 
     let mut last_u = first_u;
-    while last_u + 1 < knots.len() && (knots[last_u + 1] - u).abs() < KNOT_EPS {
+    #[allow(clippy::float_cmp)]
+    while last_u + 1 < knots.len() && knots[last_u + 1] == u {
         last_u += 1;
     }
 
@@ -1004,6 +1022,51 @@ mod tests {
         let joint = c.evaluate(knot);
         for p in [left.evaluate(knot), right.evaluate(knot)] {
             assert!((p - joint).length() < 1e-12);
+        }
+    }
+
+    /// Two distinct knots 8 ULPs apart, both within `KNOT_EPS` of a split
+    /// 10 ULPs above the first: snapping onto the nearer knot and counting
+    /// multiplicity by `KNOT_EPS` read both knots as one, inserted nothing
+    /// and partitioned a left half ending `[k0, k1]` (`InvalidKnotVector`).
+    /// Both halves must be monotone, clamped, evaluable, and on the curve.
+    #[test]
+    fn curve_split_between_two_close_distinct_knots() {
+        let k0 = 0.5_f64;
+        let k1 = f64::from_bits(k0.to_bits() + 8);
+        let u = f64::from_bits(k0.to_bits() + 10);
+        let c = NurbsCurve::new(
+            1,
+            vec![0.0, 0.0, k0, k1, 1.0, 1.0],
+            vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0, 2.0, 0.0),
+                Point3::new(2.0, 2.0, 1.0),
+                Point3::new(3.0, 0.0, 1.0),
+            ],
+            vec![1.0; 4],
+        )
+        .expect("valid curve");
+        let (left, right) = curve_split(&c, u).expect("interior split");
+        for half in [&left, &right] {
+            let k = half.knots();
+            assert!(k.windows(2).all(|w| w[0] <= w[1]), "monotone: {k:?}");
+            assert_eq!(k[0].to_bits(), k[1].to_bits(), "clamped start: {k:?}");
+            assert_eq!(
+                k[k.len() - 1].to_bits(),
+                k[k.len() - 2].to_bits(),
+                "clamped end: {k:?}"
+            );
+        }
+        assert_eq!(left.domain().1.to_bits(), right.domain().0.to_bits());
+        for (half, (a, b)) in [(&left, left.domain()), (&right, right.domain())] {
+            for i in 0..=64 {
+                let t = (b - a).mul_add(f64::from(i) / 64.0, a);
+                assert!(
+                    (half.evaluate(t) - c.evaluate(t)).length() < 1e-12,
+                    "on the curve at {t}"
+                );
+            }
         }
     }
 

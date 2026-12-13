@@ -77,6 +77,11 @@ macro_rules! decline {
 /// line it does not cross. Such contacts are refused early; contacts between
 /// samples are the noding certificate's to refuse.
 const SEAM_GRAZE: f64 = 2e-3;
+
+/// Chords measuring the stretch a seam-touching end would drop: the length
+/// of the curve from that end to the resolved crossing.
+const DROPPED_STRETCH_SAMPLES: usize = 32;
+
 /// Samples per section along its whole trim before refinement.
 const SECTION_SAMPLES: usize = 512;
 /// Samples per emitted piece's chart polyline.
@@ -389,6 +394,10 @@ pub(super) fn curve_pieces(
 
     // Seam crossings, refined on the exact curve. `axis` 0 = u, 1 = v.
     let mut cuts: Vec<f64> = Vec::new();
+    // Chart distance within which each section end (start, end) snaps onto
+    // a seam line, per axis. An end exempted below as its own seam endpoint
+    // snaps from as far as it actually sits.
+    let mut end_snap = [[1e-6_f64; 2]; 2];
     for axis in 0..2 {
         let (periodic, lo) = if axis == 0 {
             (chart.periodic_u, chart.u_lo)
@@ -418,23 +427,10 @@ pub(super) fn curve_pieces(
             }
             #[allow(clippy::cast_precision_loss)]
             let line = lo + TAU * ka.max(kb) as f64;
-            // Ends touching the line are the section's own endpoints. A vertex
-            // only sits on the seam to within the linear tolerance (the
-            // tunnel-cutter section of the oblique B7 cut ends 4e-8 beside
-            // the cutter's seam, 5e-8 in angle), so read the touch in model
-            // units as well: cutting there would leave a sub-tolerance piece.
-            let touches = |end: usize| {
-                let x = coord(lifted[end]);
-                (x - line).abs() <= 1e-9 || {
-                    let on_line = if axis == 0 {
-                        carrier.evaluate(line, lifted[end].y())
-                    } else {
-                        carrier.evaluate(lifted[end].x(), line)
-                    };
-                    (on_line - pts[end]).length() <= tol
-                }
-            };
-            if (i == 0 && touches(0)) || (i + 1 == n - 1 && touches(n - 1)) {
+            // An end within 1e-9 of the line in angle is the section's own
+            // endpoint on the seam.
+            let end_on_line = |end: usize| (coord(lifted[end]) - line).abs() <= 1e-9;
+            if (i == 0 && end_on_line(0)) || (i + 1 == n - 1 && end_on_line(n - 1)) {
                 continue;
             }
             let (mut lo_t, mut hi_t) = (ts[i], ts[i + 1]);
@@ -453,7 +449,51 @@ pub(super) fn curve_pieces(
                     hi_t = mid;
                 }
             }
-            cuts.push(0.5 * (lo_t + hi_t));
+            let crossing = 0.5 * (lo_t + hi_t);
+            // A vertex only sits on the seam to within the linear tolerance
+            // (the tunnel-cutter section of the oblique B7 cut ends 4e-8
+            // beside the cutter's seam, 5e-8 in angle), so an end that close
+            // in model units may also be the section's own seam endpoint. It
+            // is exempt from the cut only when the stretch it would drop, from
+            // the end to the resolved crossing, is itself within the
+            // tolerance; a curve that leaves the seam line slowly may still
+            // run far along it before crossing (a real piece).
+            let end = if i == 0 {
+                Some(0)
+            } else {
+                (i + 1 == n - 1).then_some(n - 1)
+            };
+            if let Some(end) = end {
+                let on_line = if axis == 0 {
+                    carrier.evaluate(line, lifted[end].y())
+                } else {
+                    carrier.evaluate(lifted[end].x(), line)
+                };
+                if (on_line - pts[end]).length() <= tol {
+                    let (from, to) = (ts[end], crossing);
+                    #[allow(clippy::cast_precision_loss)]
+                    let stretch: f64 = (1..=DROPPED_STRETCH_SAMPLES)
+                        .map(|j| {
+                            let f = |k: usize| {
+                                at((to - from)
+                                    .mul_add(k as f64 / DROPPED_STRETCH_SAMPLES as f64, from))
+                            };
+                            (f(j) - f(j - 1)).length()
+                        })
+                        .sum();
+                    if stretch <= tol {
+                        // The section's own seam end: the samples beside it
+                        // meet the seam there, they do not graze it, and its
+                        // chart point snaps onto the line it sits beside.
+                        let slot = &mut end_snap[usize::from(end != 0)][axis];
+                        *slot = slot.max((coord(lifted[end]) - line).abs() + 1e-12);
+                        crossing_at[i] = true;
+                        crossing_at[i + 1] = true;
+                        continue;
+                    }
+                }
+            }
+            cuts.push(crossing);
             crossing_at[i] = true;
             crossing_at[i + 1] = true;
         }
@@ -505,24 +545,24 @@ pub(super) fn curve_pieces(
         let mut poly = back;
         poly.extend_from_slice(&fwd[1..]);
         // Cut ends lie on a seam line exactly; snap them onto it.
-        let snap = |p: Point2| {
+        let snap = |p: Point2, within: [f64; 2]| {
             let mut x = p.x();
             let mut y = p.y();
             for s in [chart.u_lo, chart.u_hi] {
-                if (x - s).abs() <= 1e-6 {
+                if (x - s).abs() <= within[0] {
                     x = s;
                 }
             }
             for s in [chart.v_lo, chart.v_hi] {
-                if (y - s).abs() <= 1e-6 {
+                if (y - s).abs() <= within[1] {
                     y = s;
                 }
             }
             Point2::new(x, y)
         };
         let last = poly.len() - 1;
-        poly[0] = snap(poly[0]);
-        poly[last] = snap(poly[last]);
+        poly[0] = snap(poly[0], if k == 0 { end_snap[0] } else { [1e-6; 2] });
+        poly[last] = snap(poly[last], if last_piece { end_snap[1] } else { [1e-6; 2] });
         if !poly.iter().all(|&p| chart.contains(p, 1e-9)) {
             decline!();
         }
@@ -1062,7 +1102,7 @@ fn circles_coincide(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
-    use std::f64::consts::{FRAC_PI_3, PI};
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, PI};
 
     use remus_math::curves::Circle3D;
     use remus_math::curves2d::{Curve2D, Line2D};
@@ -1171,6 +1211,100 @@ mod tests {
             super::super::chart_arrangement::tests::dummy_face(),
             1e-7,
         )
+    }
+
+    /// On a cylinder of radius 1e-4, the exact ellipse `z = k·y` (local
+    /// frame) from angle `−0.0005` to `0.4`: its start lies 5e-8 from the
+    /// seam ruling, inside the 1e-7 tolerance, and it crosses the seam at
+    /// angle 0. With `k = 1e5` the curve climbs 0.005 before the crossing, a
+    /// real piece; with `k = 1` the stretch is 7e-8, under the tolerance.
+    fn seam_start_pieces(k: f64) -> Vec<Piece> {
+        let r = 1e-4_f64;
+        let carrier = ChartCarrier::Cylinder(
+            CylindricalSurface::with_ref_dir(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                r,
+                Vec3::new(1.0, 0.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let chart = PeriodicChart {
+            u_lo: 0.0,
+            u_hi: TAU,
+            v_lo: -20.0,
+            v_hi: 20.0,
+            periodic_u: true,
+            periodic_v: false,
+            v_angular: false,
+        };
+        // `P(u) = r cos u x + r sin u y + k r sin u z` is the ellipse with
+        // major axis along `(0, r, k r)` at `t = u − π/2`.
+        let major = Vec3::new(0.0, r, k * r);
+        let a = major.length();
+        let along = major * (1.0 / a);
+        let normal = along.cross(Vec3::new(-1.0, 0.0, 0.0));
+        let ellipse = remus_math::curves::Ellipse3D::new_with_ref(
+            Point3::new(0.0, 0.0, 0.0),
+            normal,
+            a,
+            r,
+            along,
+        )
+        .unwrap();
+        let curve = EdgeCurve::Ellipse(ellipse);
+        let (t0, t1) = (-0.0005 - FRAC_PI_2, 0.4 - FRAC_PI_2);
+        let o = Point3::new(0.0, 0.0, 0.0);
+        let (start, end) = (
+            curve.evaluate_with_endpoints(t0, o, o),
+            curve.evaluate_with_endpoints(t1, o, o),
+        );
+        let on = |u: f64| Point3::new(r * u.cos(), r * u.sin(), k * r * u.sin());
+        assert!(
+            (start - on(-0.0005)).length() < 1e-12 && (end - on(0.4)).length() < 1e-12,
+            "{:?} {:?} / {:?} {:?}",
+            start,
+            on(-0.0005),
+            end,
+            on(0.4)
+        );
+        curve_pieces(
+            &carrier,
+            &chart,
+            &CurveSpan {
+                curve: &curve,
+                t0,
+                t1,
+                start,
+                end,
+                pave_block_id: None,
+            },
+            1e-7,
+        )
+        .unwrap()
+    }
+
+    /// An end within tolerance of the seam is exempt from a cut only when
+    /// the stretch it would drop is itself under the tolerance: a curve that
+    /// leaves the seam line slowly but climbs 0.005 along it before crossing
+    /// keeps that crossing (two pieces), while a 7e-8 stretch is dropped.
+    #[test]
+    fn a_seam_touch_drops_only_a_sub_tolerance_stretch() {
+        let steep = seam_start_pieces(1e5);
+        assert_eq!(steep.len(), 2, "the crossing 0.005 along the curve is cut");
+        let (a, b) = (steep[0].p3_a, steep[0].p3_b);
+        assert!(
+            (a - b).length() > 4e-3,
+            "the first piece is the climb to the seam"
+        );
+        let gentle = seam_start_pieces(1.0);
+        assert_eq!(gentle.len(), 1, "a sub-tolerance stretch is no piece");
+        let first = gentle[0].poly[0];
+        // The snap writes the seam coordinate itself.
+        assert!(
+            [0.0, TAU].contains(&first.x()),
+            "the exempt end sits on the seam line in the chart: {first:?}"
+        );
     }
 
     #[test]

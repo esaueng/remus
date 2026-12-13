@@ -2805,8 +2805,21 @@ fn try_algebraic_intersection(
                     return Ok(Some(vec![])); // Coaxial, different radii
                 }
             }
-            // Non-coaxial: algebraic quadratic in v.
-            algebraic_cylinder_cylinder(c1, c2)
+            // Non-coaxial: algebraic quadratic in v. Each order samples a
+            // different cylinder's angle; where one refuses (its roots or fit
+            // miss the target: nearly parallel axes put the roots of the
+            // wider cylinder's sweep at `|v| ~ 1/sin`), the other is tried.
+            if let Some(curves) = algebraic_cylinder_cylinder(c1, c2)? {
+                return Ok(Some(curves));
+            }
+            Ok(algebraic_cylinder_cylinder(c2, c1)?.map(|mut curves| {
+                for curve in &mut curves {
+                    for point in &mut curve.points {
+                        std::mem::swap(&mut point.param1, &mut point.param2);
+                    }
+                }
+                curves
+            }))
         }
         // Sphere-cylinder (both orderings).
         (AnalyticSurface::Sphere(s), AnalyticSurface::Cylinder(c))
@@ -3964,17 +3977,38 @@ fn algebraic_cylinder_cylinder(
         let c_coeff = q_sq - q_dot_a2 * q_dot_a2 - r2 * r2;
         (b_coeff, b_coeff.fma(b_coeff, -(4.0 * a_coeff * c_coeff)))
     };
+    // Distance of `p` from a cylinder, in closed form.
+    let off_cylinder = |c: &CylindricalSurface, p: Point3| {
+        let q = p - c.origin();
+        let radial = q - c.axis() * q.dot(c.axis());
+        (radial.length() - c.radius()).abs()
+    };
     let roots_at = |u: f64| -> Option<(f64, f64)> {
         let (b_coeff, disc) = quadratic_at(u);
         // Clamp tiny negative discriminant (floating-point noise near tangent
         // crossing points where disc → 0) rather than dropping the sample.
-        (disc >= -Tolerance::new().linear).then(|| {
-            let sqrt_disc = disc.max(0.0).sqrt();
-            (
-                (-b_coeff + sqrt_disc) / (2.0 * a_coeff),
-                (-b_coeff - sqrt_disc) / (2.0 * a_coeff),
-            )
-        })
+        if disc < -Tolerance::new().linear {
+            return None;
+        }
+        let sqrt_disc = disc.max(0.0).sqrt();
+        let roots = (
+            (-b_coeff + sqrt_disc) / (2.0 * a_coeff),
+            (-b_coeff - sqrt_disc) / (2.0 * a_coeff),
+        );
+        // The clamp is in `disc` units, which scale with `1 − α²`: nearly
+        // parallel axes admit a non-real pair whose clamped double root lies
+        // far off cylinder 2. Keep a clamped root only where it lies on it.
+        if disc < 0.0 && off_cylinder(c2, c1.evaluate(u, roots.0)) > CYL_CYL_FIT_TARGET {
+            return None;
+        }
+        Some(roots)
+    };
+    // Whether both roots at `u` lie on cylinder 2 within the fit target. The
+    // quadratic loses them to cancellation when the axes are nearly parallel
+    // (the roots run to `|v| ~ 1/sin`); a sampled section is then refused.
+    let roots_on_partner = |u: f64, (v_plus, v_minus): (f64, f64)| {
+        off_cylinder(c2, c1.evaluate(u, v_plus)) <= CYL_CYL_FIT_TARGET
+            && off_cylinder(c2, c1.evaluate(u, v_minus)) <= CYL_CYL_FIT_TARGET
     };
     // Bisect for the tangency angle where `disc` changes sign. `u_in` has real
     // roots, `u_out` does not; the returned angle is the branch turning point,
@@ -3996,6 +4030,15 @@ fn algebraic_cylinder_cylinder(
     let u_at = |i: usize| u_offset + TAU * i as f64 / n_samples as f64;
     let samples: Vec<Option<(f64, f64)>> = (0..n_samples).map(|i| roots_at(u_at(i))).collect();
     let step = TAU / n_samples as f64;
+    // Inaccurate roots are a refusal (`None`: the marcher decides), never a
+    // section: dropping the samples would read as a gap or as no crossing.
+    if samples
+        .iter()
+        .enumerate()
+        .any(|(i, roots)| roots.is_some_and(|r| !roots_on_partner(u_at(i), r)))
+    {
+        return Ok(None);
+    }
 
     // A gap narrower than the grid step can hide between two samples that both
     // have roots: a drill grown to within 1e-3 of internal tangency with a
@@ -4045,26 +4088,23 @@ fn algebraic_cylinder_cylinder(
         }
     }
 
-    // Distance of `p` from a cylinder, in closed form: every fit sample is
-    // an exact root, so this measures the interpolant alone.
-    let off_cylinder = |c: &CylindricalSurface, p: Point3| {
-        let q = p - c.origin();
-        let radial = q - c.axis() * q.dot(c.axis());
-        (radial.length() - c.radius()).abs()
-    };
-    // Largest distance of a fitted curve from either cylinder, read between
-    // its fit points (eight probes per point interval).
-    let fit_deviation = |curve: &crate::nurbs::curve::NurbsCurve, n_points: usize| {
+    // Largest distance of a fitted curve from either cylinder: at its fit
+    // points and between them (eight probes per point interval).
+    let fit_deviation = |curve: &crate::nurbs::curve::NurbsCurve, pts: &[Point3]| {
         use crate::traits::ParametricCurve;
+        let at_points = pts
+            .iter()
+            .map(|&p| off_cylinder(c1, p).max(off_cylinder(c2, p)))
+            .fold(0.0_f64, f64::max);
         let (t0, t1) = ParametricCurve::domain(curve);
-        let probes = 8 * n_points;
+        let probes = 8 * pts.len();
         (0..=probes)
             .map(|i| {
                 let t = (t1 - t0).mul_add(i as f64 / probes as f64, t0);
                 let p = ParametricCurve::evaluate(curve, t);
                 off_cylinder(c1, p).max(off_cylinder(c2, p))
             })
-            .fold(0.0_f64, f64::max)
+            .fold(at_points, f64::max)
     };
     let fit_points = |pts: &[Point3]| -> Vec<IntersectionPoint> {
         pts.iter()
@@ -4099,36 +4139,51 @@ fn algebraic_cylinder_cylinder(
         // sample became a knot that a pave split 2e-16 away from).
         let mut density = n_samples;
         loop {
+            // Every angle must keep its roots on the finer grid too: one
+            // without them is a gap the coarse grid missed, and the branches
+            // are not closed loops.
+            let Some(roots): Option<Vec<(f64, (f64, f64))>> = (0..density)
+                .map(|i| {
+                    let u = TAU * (i as f64 + 0.5) / density as f64;
+                    roots_at(u)
+                        .filter(|&r| roots_on_partner(u, r))
+                        .map(|r| (u, r))
+                })
+                .collect()
+            else {
+                return Ok(None);
+            };
             let branch = |plus: bool| -> Vec<Point3> {
-                let mut pts: Vec<Point3> = (0..density)
-                    .filter_map(|i| {
-                        let u = TAU * (i as f64 + 0.5) / density as f64;
-                        roots_at(u).map(|(v_plus, v_minus)| {
-                            c1.evaluate(u, if plus { v_plus } else { v_minus })
-                        })
+                let mut pts: Vec<Point3> = roots
+                    .iter()
+                    .map(|&(u, (v_plus, v_minus))| {
+                        c1.evaluate(u, if plus { v_plus } else { v_minus })
                     })
                     .collect();
                 // Explicitly close the curve by copying the first point (exact
                 // match avoids near-zero chord length in NURBS interpolation).
-                if let Some(&first) = pts.first() {
-                    pts.push(first);
-                }
+                pts.push(pts[0]);
                 pts
             };
-            let fitted: Vec<(Vec<Point3>, crate::nurbs::curve::NurbsCurve)> =
-                [branch(true), branch(false)]
-                    .into_iter()
-                    .filter(|pts| pts.len() >= 4)
-                    .filter_map(|pts| {
-                        let curve = interpolate(&pts, 3).ok()?;
-                        Some((pts, curve))
-                    })
-                    .collect();
+            let mut fitted: Vec<(Vec<Point3>, crate::nurbs::curve::NurbsCurve)> =
+                Vec::with_capacity(2);
+            for pts in [branch(true), branch(false)] {
+                // Both branches or none: a section missing one is not a
+                // partial success.
+                let Ok(curve) = interpolate(&pts, 3) else {
+                    return Ok(None);
+                };
+                fitted.push((pts, curve));
+            }
             let worst = fitted
                 .iter()
-                .map(|(pts, curve)| fit_deviation(curve, pts.len()))
+                .map(|(pts, curve)| fit_deviation(curve, pts))
                 .fold(0.0_f64, f64::max);
-            if worst <= CYL_CYL_FIT_TARGET || density >= CYL_CYL_MAX_SAMPLES {
+            if worst > CYL_CYL_FIT_TARGET && density >= CYL_CYL_MAX_SAMPLES {
+                // The ceiling never admits an over-target fit.
+                return Ok(None);
+            }
+            if worst <= CYL_CYL_FIT_TARGET {
                 for (pts, curve) in fitted {
                     curves.push(IntersectionCurve {
                         curve,
@@ -4225,15 +4280,20 @@ fn algebraic_cylinder_cylinder(
                 .collect();
             pts.push(pts[0]);
             let Ok(curve) = crate::nurbs::fitting::interpolate_with_params(&pts, 3, &params) else {
-                break;
+                return Ok(None);
             };
-            let worst = fit_deviation(&curve, pts.len());
-            if worst <= CYL_CYL_FIT_TARGET || density >= CYL_CYL_MAX_SAMPLES {
+            let worst = fit_deviation(&curve, &pts);
+            if worst <= CYL_CYL_FIT_TARGET {
                 curves.push(IntersectionCurve {
                     curve,
                     points: fit_points(&pts),
                 });
                 break;
+            }
+            if density >= CYL_CYL_MAX_SAMPLES {
+                // The ceiling never admits an over-target oval, and the other
+                // windows' ovals are no section without it.
+                return Ok(None);
             }
             density = 2 * density - 2;
         }
@@ -6772,6 +6832,85 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Nearly parallel axes (sine 1e-4) meeting at the origin, radii 3 and 1:
+    /// sampled around the r 3 cylinder the quadratic's discriminant clamp
+    /// admitted non-real pairs, and that order returned two curves up to
+    /// 0.846 off the r 1 cylinder; sampled around the r 1 cylinder the fit
+    /// stopped at the sample ceiling over target and was accepted anyway.
+    /// Clamped roots off the partner are now no roots, an over-target fit is
+    /// refused whole, and the public intersection takes the order that
+    /// holds: in either argument order every curve lies on both walls.
+    #[test]
+    fn nearly_parallel_cylinders_never_return_an_off_wall_section() {
+        use crate::traits::ParametricCurve;
+        let sine = 1e-4_f64;
+        let wide =
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 3.0)
+                .unwrap();
+        let narrow = CylindricalSurface::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(sine, 0.0, sine.mul_add(-sine, 1.0).sqrt()),
+            1.0,
+        )
+        .unwrap();
+        let off = |c: &CylindricalSurface, p: Point3| {
+            let q = p - c.origin();
+            ((q - c.axis() * q.dot(c.axis())).length() - c.radius()).abs()
+        };
+        let worst_of = |c: &IntersectionCurve, a: &CylindricalSurface, b: &CylindricalSurface| {
+            let (t0, t1) = c.curve.domain();
+            (0..=4000)
+                .map(|i| {
+                    let t = (t1 - t0).mul_add(f64::from(i) / 4000.0, t0);
+                    let p = ParametricCurve::evaluate(&c.curve, t);
+                    off(a, p).max(off(b, p))
+                })
+                .fold(0.0_f64, f64::max)
+        };
+        // Sampled in either order the section is on both walls or refused
+        // whole.
+        let mut held = 0;
+        for (first, second) in [(&wide, &narrow), (&narrow, &wide)] {
+            if let Some(curves) = algebraic_cylinder_cylinder(first, second).unwrap() {
+                held += 1;
+                assert_eq!(curves.len(), 2, "both branches or none");
+                for c in &curves {
+                    let worst = worst_of(c, first, second);
+                    assert!(
+                        worst <= 2.0 * CYL_CYL_FIT_TARGET,
+                        "sampled section strays {worst:e}"
+                    );
+                }
+            }
+        }
+        assert!(held > 0, "one sampling order holds");
+        let mut counts = Vec::new();
+        for (first, second) in [(&wide, &narrow), (&narrow, &wide)] {
+            let curves = intersect_analytic_analytic(
+                AnalyticSurface::Cylinder(first),
+                AnalyticSurface::Cylinder(second),
+                32,
+            )
+            .unwrap();
+            counts.push(curves.len());
+            for c in &curves {
+                let worst = worst_of(c, first, second);
+                assert!(
+                    worst <= 2.0 * CYL_CYL_FIT_TARGET,
+                    "section strays {worst:e}"
+                );
+                // The points' parameters belong to the surfaces in the
+                // caller's order, whichever order was sampled.
+                for ip in &c.points {
+                    let p1 = first.evaluate(ip.param1.0, ip.param1.1);
+                    let p2 = second.evaluate(ip.param2.0, ip.param2.1);
+                    assert!((p1 - ip.point).length() < 1e-6 && (p2 - ip.point).length() < 1e-6);
+                }
+            }
+        }
+        assert_eq!(counts, [2, 2], "both orders give the two branches");
     }
 
     // ── Coaxial exact ring routes (issue #260) ───────────────────────────
