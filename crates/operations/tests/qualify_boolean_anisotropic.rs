@@ -209,3 +209,33 @@ fn placed_feature_volume_tracks_the_cube_of_scale() {
         }
     }
 }
+
+#[test]
+fn ruling_in_coordinate_plane_keeps_small_feature_precision() {
+    let mut topo = Topology::new();
+    let solid = make_box(&mut topo, 1e6, 1.25, 0.75).unwrap();
+    let rotation = Mat4::rotation_z(0.71) * Mat4::rotation_x(0.48);
+    transform_solid(&mut topo, solid, &rotation).unwrap();
+    let actual = remus_operations::measure::solid_volume(&topo, solid, 0.001).unwrap();
+    assert!((actual - 937_500.0).abs() <= 4e-9, "{actual}");
+}
+
+#[test]
+fn translated_vertex_taper_is_still_resolved() {
+    let mut topo = Topology::new();
+    let solid = make_box(&mut topo, 1e6, 1.0, 1.0).unwrap();
+    transform_solid(&mut topo, solid, &Mat4::translation(0.0, 1024.0, 0.0)).unwrap();
+    let delta = 2.0_f64.powi(-40);
+    for id in remus_topology::explorer::solid_vertices(&topo, solid).unwrap() {
+        let vertex = topo.vertex_mut(id).unwrap();
+        let p = vertex.point();
+        if p.x() > 0.0 && p.y() > 1024.0 {
+            vertex.set_point(p + remus_math::vec::Vec3::new(0.0, delta, 0.0));
+        }
+    }
+    let actual = remus_operations::measure::solid_volume(&topo, solid, 0.001).unwrap();
+    assert!(
+        (actual - 1e6 * (1.0 + delta / 2.0)).abs() <= 1e-9,
+        "{actual}"
+    );
+}

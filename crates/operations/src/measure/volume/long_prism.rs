@@ -133,7 +133,15 @@ impl Run {
             let residual = span - f.z * span.dot(f.z);
             if radius(p) < GAIN * radius(foot)
                 || (0..3).any(|i| {
-                    let scale = p.0[i].abs().max(foot.0[i].abs());
+                    // A translation must not mask a resolved displacement.
+                    // Only an exactly constant coordinate has no displacement
+                    // to lose. There, cancellation in the wall-normal cross
+                    // product can tilt the computed axis by a few ulps.
+                    let scale = if span.0[i] == 0.0 {
+                        span.length()
+                    } else {
+                        span.0[i].abs()
+                    };
                     !residual.0[i].is_finite() || residual.0[i].abs() > 8.0 * f64::EPSILON * scale
                 })
             {
