@@ -1,0 +1,18 @@
+{
+  "name": "remuskernel-site",
+  "compatibility_date": "2026-12-01",
+  "main": "edge.mjs",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "remuskernel.com", "custom_domain": true },
+    { "pattern": "www.remuskernel.com", "custom_domain": true }
+  ],
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "404-page",
+    // Canonicalize the landing page. Serve JS, fonts and model data directly.
+    "run_worker_first": ["/", "/index.html"]
+  }
+}
