@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "models": 1000,
+  "passed": 166,
+  "failed": 834,
+  "stages": {
+    "boolean": {
+      "passed": 167,
+      "failed": 833
+    },
+    "read": {
+      "passed": 192,
+      "failed": 808
+    },
+    "round_trip": {
+      "passed": 166,
+      "failed": 834
+    },
+    "tessellate": {
+      "passed": 166,
+      "failed": 834
+    },
+    "validate": {
+      "passed": 192,
+      "failed": 808
+    }
+  },
+  "failure_categories": {
+    "invalid_input": 775,
+    "invalid_topology": 8,
+    "resource_limit": 11,
+    "tolerance_violation": 1,
+    "unsupported": 39
+  },
+  "failure_details": {
+    "first_failure_codes": {
+      "boolean": {
+        "operation_invalid_input": 17,
+        "operation_invalid_topology": 8
+      },
+      "read": {
+        "import_limit_exceeded": 10,
+        "model_wall_clock_budget_exceeded": 1,
+        "step_contains_no_solids": 10,
+        "step_parse_error": 748,
+        "unsupported_step_entity": 39
+      },
+      "tessellate": {
+        "tessellation_not_watertight": 1
+      }
+    },
+    "import_families": {
+      "resource_limit": 11,
+      "endpoint_authority": 39,
+      "unsupported_entity": 39,
+      "no_solids": 10,
+      "unknown": 709
+    }
+  },
+  "boolean_exact": 653,
+  "boolean_approximate": 50
+}
