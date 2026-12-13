@@ -201,7 +201,7 @@ on. [Known Limitations](#known-limitations) covers the gaps.
 A few areas are still maturing. Worth knowing before you build on them:
 
 - **Boolean fallback.** Most booleans run on an exact path that preserves analytic and NURBS surfaces. Hard configurations may use a bounded mesh-based fallback, which tessellates curved faces. If its input/work budgets are exceeded or the welded result is open, non-manifold, or invalid, the operation returns an error instead of a partial solid. Bounded off-axis cone-sphere, sphere-cylinder, and torus-sphere configurations are now exact for fuse, cut, and intersect across three scales and rigid placement, but general quartic seam arrangements are not. Exact tangency and sliver crossings are the two contact configurations that still fall over to that path rather than being answered analytically.
-- **Walking fillet/chamfer and offset.** The v2 modifier APIs validate completed topology and reject partial results. Unsupported/no-op trimming and offsetting a solid that already contains cavity shells return explicit errors; they do not silently drop faces or cavities. Radii the rolling ball cannot fit are refused as typed errors naming the edge and the limit, not delivered as a partial result. Constant-radius closed rims on cylinder/cone, cylinder/sphere, and cone/cone supports assemble; the cross-drilled cylinder/cylinder rim refuses rather than adding material on the wrong side, and correct-side assembly there is still unqualified.
+- **Walking fillet/chamfer and offset.** The v2 modifier APIs validate completed topology and reject partial results. Unsupported/no-op trimming and offsetting a solid that already contains cavity shells return explicit errors; they do not silently drop faces or cavities. Radii the rolling ball cannot fit are refused as typed errors naming the edge and the limit, not delivered as a partial result. Constant-radius closed rims on cylinder/cone, cylinder/sphere, and cone/cone supports assemble. On a cylindrical shaft with a single transverse through-bore, either complete rim can be rounded with a measured NURBS fit to rolling-ball sections. The material guard rejects candidates that add material at the convex lip.
 - **Torus booleans.** Box-with-torus, coaxial-torus, plane-through-centre, and coaxial-cylinder cases give correct volumes; coaxial torus×cylinder / axis-centred torus×sphere sections are exact circles; a box notch partitions the torus into winding-correct annuli; and a bounded off-axis torus×sphere matrix is exact for fuse, cut, and intersect across three scales and two placements. Broader quartic torus pairs and tangent contacts are unqualified and resolve through the bounded mesh fallback, an oversized torus×sphere witness refuses on its march budget, and general torus-to-torus intersections have known gaps.
 - **Non-planar profiles.** Loft, sweep, and pipe close non-planar section boundaries with bilinear (4-sided) or Coons (5-or-more-sided) caps whose boundary iso-curves are exactly the ring chords. Sweep and pipe also preserve disjoint rectangular iso-parametric holes on bilinear and Coons caps as single trimmed faces (B12 annular-Coons cell); off-surface, curved, touching/overlapping, and multi-span-straddling hole trims refuse typed. Loft profiles with holes now refuse instead of discarding their inner wires. Revolve accepts non-planar profile surfaces; a full revolution takes any boundary, and a partial revolution closes non-planar polygonal boundaries with the same caps (curved-edge non-planar boundaries and holes stay typed refusals). Only the miter-corner sweep variant still requires planar profiles (its bisector-plane joint faces would otherwise be non-planar).
 - **Evolution coverage.** Face provenance is exact and construction-derived for booleans, the walking and planar blend builders, qualified direct face moves, the default offset builder, patterns, draft, defeature, plane split, and shell. Arc-joint and self-intersection-removal offsets and direct edits outside the qualified cells still journal as explicit barriers, and edge/vertex provenance beyond the boolean path is roadmap work.
@@ -393,23 +393,21 @@ never reused.
 
 ### Packages
 
-**Remus publishes nothing yet.** No crates.io releases, no npm packages, no
-GitHub releases. Release ownership — named maintainers, package identity,
-vulnerability intake, signing and provenance, rollback and yank authority —
-has to be established first; the gate is documented in
-[fork maintenance and release policy](docs/production-readiness/fork-maintenance.md).
+The first coordinated registry release is being prepared. Check the
+[release checklist](docs/production-readiness/release-checklist.md) and
+[release policy](docs/production-readiness/fork-maintenance.md) for the
+publication requirements. Until the registries show the approved version,
+build from source.
 
-Two consequences worth stating plainly:
+| Registry | Package | Purpose |
+| --- | --- | --- |
+| crates.io | `remus-kernel` | Rust facade, imported as `remus` |
+| npm | `@esaueng/remus` | Modeling kernel |
+| npm | `@esaueng/remus-io` | File-format translators |
 
-- No package on npm comes from this repository yet. Its packages will be
-  published as `@esaueng/remus` and `@esaueng/remus-io`; anything published
-  under another name, such as an unscoped `remus-wasm`, is not this kernel.
-- The checked-in `crates/wasm/pkg` (kernel) and `crates/wasm-io/pkg`
-  (file-format translators) directories are frozen compatibility snapshots
-  for an existing consumer that installs them by git path, pinned to one
-  commit. They are not a release channel and not the way to adopt Remus.
-
-Until packages exist, build from source.
+Use matching versions of both npm packages. The Git snapshots under
+`crates/wasm/pkg` and `crates/wasm-io/pkg` keep their existing names for
+OpenZCAD. The registry build creates scoped copies from the same binaries.
 
 ### As a Rust dependency
 
@@ -418,8 +416,8 @@ Until packages exist, build from source.
 remus = { git = "https://github.com/esaueng/remus", package = "remus-kernel" }
 ```
 
-Pin a revision (`rev = "..."`) for anything you intend to reproduce: no
-first-party package has been published yet, and `main` moves. The facade
+Pin a revision (`rev = "..."`) for reproducible builds. Existing Git
+dependencies must add the `package` field shown above. The facade
 package is named `remus-kernel` (the `remus` crate on crates.io is an unrelated
 project); its library is still imported as `remus`.
 

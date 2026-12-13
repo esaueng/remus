@@ -1,11 +1,24 @@
 [package]
+categories.workspace = true
 description = "Solid offset engine for remus"
 edition.workspace = true
+include = [
+  "/src/**/*.rs",
+  "!/src/**/tests/**",
+  "!/src/**/tests.rs",
+  "!/src/**/*_tests.rs",
+  "!/src/**/*_fixtures.rs",
+  "/LICENSE-APACHE",
+  "/NOTICE",
+  "/README.md",
+]
+keywords.workspace = true
 license.workspace = true
 name = "remus-offset"
+readme.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-version = "2026.1.0"
+version = "2026.2.2"
 
 [dependencies]
 remus-geometry.workspace = true

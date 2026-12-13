@@ -20,6 +20,28 @@ historical predecessor-line records, retained for provenance. The
   typed. Stale ignores on four sphere–box, sphere–cone and sphere–torus
   regressions that already pass are lifted.
 
+## 2026.2.2 (release candidate)
+
+* The first registry candidate now targets `2026.2.2` across all 15 Rust
+  crates and both scoped npm packages. This supersedes the `2026.2.0`
+  rehearsal and the intervening `2026.2.1` Git package proposal.
+* Cross-drilled rims round on the material side (#2332). Volume calculations
+  retain small features on long planar prisms (#2331).
+* Git packages omit the workspace README so consumers can verify the
+  installed files against each manifest (#2334). Rust crates retain it.
+* The kernel build identity changes. Rebuild cached sessions from their
+  modeling history when an older snapshot reports `build_mismatch`. See
+  [kernel snapshots](docs/kernel-snapshots.md).
+
+* **Breaking Cargo manifest change.** The facade package is `remus-kernel`.
+  Keep the dependency key `remus` and add `package = "remus-kernel"` to
+  existing Git dependencies. Use `cargo test -p remus-kernel`. Rust imports
+  stay `use remus::...`.
+* The registry release pairs `@esaueng/remus` with `@esaueng/remus-io` at the
+  same version. Existing Git consumers keep their package names. The local
+  `wasm-publish` command now requires `--dry-run`. Only the manually approved
+  registry workflow publishes.
+
 * **algo:** A sealed torus cavity survives a boolean that leaves it whole
   (#2304). A clip, boss or pocket beside a ring-shaped void used to return a
   valid one-shell body with the void filled in (395 mm³ of material for an

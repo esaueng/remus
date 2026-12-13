@@ -119,7 +119,13 @@ fn cross_drilled_shaft(topo: &mut Topology) -> (remus_topology::solid::SolidId, 
 }
 
 #[test]
-fn cross_drilled_hole_rim_fillet_refuses_wrong_side_material() {
+fn cross_drilled_hole_rim_fillet_only_removes_selected_material() {
+    use remus_check::classify::{
+        ClassifyOptions,
+        PointClassification::{Inside, Outside},
+        classify_point,
+    };
+
     let mut topo = Topology::new();
     let (solid, rim) = cross_drilled_shaft(&mut topo);
     assert_eq!(
@@ -148,15 +154,109 @@ fn cross_drilled_hole_rim_fillet_refuses_wrong_side_material() {
         }
     }
     let before = remus_io::arena_io::serialize_solid(&topo, solid).unwrap();
-    let error = fillet_v2(&mut topo, solid, &[rim], 0.15)
-        .err()
-        .expect("wrong-side blend must refuse");
-    assert!(error.to_string().contains("convex edges added"), "{error}");
-    assert_eq!(
-        remus_io::arena_io::serialize_solid(&topo, solid).unwrap(),
-        before
-    );
+    // A through bore has two disjoint mouths. Exercise either selection,
+    // starting with the original B71 edge. In the central plane each
+    // section is a quarter circle. At equal depth d from both supports
+    // material starts at d = r (1 - 1/√2).
+    let adjacency = topo.build_adjacency(solid).unwrap();
+    let side = |topo: &Topology, edge| {
+        topo.vertex(topo.edge(edge).unwrap().start())
+            .unwrap()
+            .point()
+            .x()
+            .is_sign_positive()
+    };
+    let other = solid_edges(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&e| {
+            let faces = adjacency.faces_for_edge(e);
+            faces.len() == 2
+                && faces[0] != faces[1]
+                && faces
+                    .iter()
+                    .all(|f| matches!(topo.face(*f).unwrap().surface(), FaceSurface::Cylinder(_)))
+                && side(&topo, e) != side(&topo, rim)
+        })
+        .unwrap();
+    for edge in [rim, other] {
+        let rounded = fillet_v2(&mut topo, solid, &[edge], 0.15).unwrap();
+        assert!(!rounded.is_partial);
+        assert_eq!(rounded.succeeded, [edge]);
+        assert_ne!(rounded.solid, solid);
+        assert_watertight_with_mesh_oracle(&topo, rounded.solid);
+        assert!(
+            remus_operations::measure::solid_volume(&topo, rounded.solid, 0.01).unwrap()
+                < remus_operations::measure::solid_volume(&topo, solid, 0.01).unwrap()
+        );
+        for sign in [-1.0_f64, 1.0] {
+            for dz in [-1.0, 1.0] {
+                for (dx, dr) in [
+                    (0.02_f64, 0.02),
+                    (0.07, 0.07),
+                    (-0.02, 0.02),
+                    (0.02, -0.02),
+                    (-0.02, -0.02),
+                ] {
+                    let p =
+                        remus_math::vec::Point3::new(sign * (3.0 - dx), 0.0, 6.0 + dz * (1.0 + dr));
+                    let material = dx > 0.0 && dr > 0.0;
+                    let removed = sign.is_sign_positive() == side(&topo, edge)
+                        && (0.15 - dx).hypot(0.15 - dr) > 0.15;
+                    for (body, inside) in [(solid, material), (rounded.solid, material && !removed)]
+                    {
+                        assert_eq!(
+                            classify_point(&topo, body, p, &ClassifyOptions::default()).unwrap(),
+                            if inside { Inside } else { Outside },
+                            "edge {edge:?}, point {p:?}, body {body:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            remus_io::arena_io::serialize_solid(&topo, solid).unwrap(),
+            before
+        );
+    }
     assert_watertight_with_mesh_oracle(&topo, solid);
+}
+
+#[test]
+fn cross_drilled_fillet_rejects_touching_or_missing_offset_branches_atomically() {
+    use remus_operations::blend_ops::BlendError;
+    let mut topo = Topology::new();
+    let (solid, rim) = cross_drilled_shaft(&mut topo);
+    let before = remus_io::arena_io::serialize_solid(&topo, solid).unwrap();
+    let live = |t: &Topology| {
+        (
+            t.num_vertices(),
+            t.num_edges(),
+            t.num_wires(),
+            t.num_faces(),
+            t.num_solids(),
+        )
+    };
+    let counts = live(&topo);
+    // At r = 1 the two offset radii are equal. At larger r there are
+    // entire angular intervals with no rolling-ball centre.
+    for radius in [1.0, 1.05, 3.0] {
+        let error = fillet_v2(&mut topo, solid, &[rim], radius)
+            .err()
+            .expect("an impossible ball must refuse");
+        let remus_operations::OperationsError::Blend(BlendError::RadiusTooLarge {
+            max_radius, ..
+        }) = error
+        else {
+            panic!("unexpected refusal: {error}");
+        };
+        assert!((max_radius - 1.0).abs() < 1e-12);
+        assert_eq!(live(&topo), counts);
+        assert_eq!(
+            remus_io::arena_io::serialize_solid(&topo, solid).unwrap(),
+            before
+        );
+    }
 }
 
 #[test]

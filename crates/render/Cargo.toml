@@ -1,11 +1,25 @@
 [package]
+categories.workspace = true
 description = "Offscreen GPU renderer for remus B-Rep solids"
 edition.workspace = true
+include = [
+  "/src/**/*.rs",
+  "!/src/**/tests/**",
+  "!/src/**/tests.rs",
+  "!/src/**/*_tests.rs",
+  "!/src/**/*_fixtures.rs",
+  "/LICENSE-APACHE",
+  "/NOTICE",
+  "/README.md",
+  "/shaders/*.wgsl",
+]
+keywords.workspace = true
 license.workspace = true
 name = "remus-render"
+readme.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-version = "2026.1.0"
+version = "2026.2.2"
 
 [features]
 default = []

@@ -445,7 +445,39 @@ impl<'a> FilletBuilder<'a> {
         let mut blend_face_origins: Vec<(FaceId, Vec<FaceId>)> = Vec::new();
         let mut face_replacements: DetHashMap<FaceId, FaceId> = DetHashMap::default();
         let mut regular_results: Vec<&StripeResult> = Vec::new();
+        // Assemble end rounds before the openings on their wall. Otherwise
+        // a loose control hull of an already installed bore contact can
+        // block the cap even though the entire fitted curve clears it.
+        let mut cap_walls = HashSet::new();
         for sr in &stripe_results {
+            let s = &sr.stripe;
+            if matches!(s.surface, FaceSurface::Torus(_)) {
+                for (wall, cap) in [(s.face1, s.face2), (s.face2, s.face1)] {
+                    if matches!(topo.face(cap)?.surface(), FaceSurface::Plane { .. })
+                        && matches!(topo.face(wall)?.surface(), FaceSurface::Cylinder(_))
+                    {
+                        cap_walls.insert(wall);
+                    }
+                }
+            }
+        }
+        let mut ordered = Vec::with_capacity(stripe_results.len());
+        let mut after_caps = Vec::new();
+        for sr in &stripe_results {
+            let s = &sr.stripe;
+            if s.spine.is_closed()
+                && matches!(s.surface, FaceSurface::Nurbs(_))
+                && ((cap_walls.contains(&s.face1)
+                    && crate::closed_walk::cross_drill::transverse(topo, s.face1, s.face2)?)
+                    || (cap_walls.contains(&s.face2)
+                        && crate::closed_walk::cross_drill::transverse(topo, s.face2, s.face1)?))
+            {
+                after_caps.push(sr);
+            } else {
+                ordered.push(sr);
+            }
+        }
+        for sr in ordered.into_iter().chain(after_caps) {
             if let Some(rim) = closed_rim_info(topo, &sr.stripe)? {
                 match assemble_closed_rim(topo, &sr.stripe, &rim, &mut face_replacements) {
                     Ok(band) => {
@@ -483,6 +515,14 @@ impl<'a> FilletBuilder<'a> {
                     }
                 }
             } else if closed_walking_rim_info(topo, &sr.stripe)? {
+                let stripe = &sr.stripe;
+                for (face, other) in [(stripe.face1, stripe.face2), (stripe.face2, stripe.face1)] {
+                    if let Some(&current) = face_replacements.get(&face) {
+                        crate::closed_walk::cross_drill::recheck_ends(
+                            topo, stripe, current, other,
+                        )?;
+                    }
+                }
                 match assemble_closed_walking_rim(topo, &sr.stripe, &mut face_replacements) {
                     Ok(band) => {
                         blend_face_ids.push(band);
@@ -3037,6 +3077,32 @@ fn compute_stripe_for_spine(
         )? {
             return Ok(result);
         }
+    }
+
+    if let RadiusLaw::Constant(radius) = law
+        && !external_support_side
+        && spine.is_closed()
+        && let Some(fit) =
+            crate::closed_walk::cross_drill::fit(topo, &spine, face1, face2, *radius)?
+    {
+        log::debug!(
+            target: "remus_approx",
+            "fillet: transverse bore rolling-ball sections (measured NURBS fit)"
+        );
+        return Ok(StripeResult {
+            stripe: Stripe {
+                spine,
+                surface: FaceSurface::Nurbs(fit.surface),
+                pcurve1: fit.pcurve1,
+                pcurve2: fit.pcurve2,
+                contact1: fit.contact1,
+                contact2: fit.contact2,
+                face1,
+                face2,
+                sections: fit.sections,
+            },
+            new_edges: Vec::new(),
+        });
     }
 
     log::debug!(
