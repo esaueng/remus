@@ -384,3 +384,25 @@ fn check_axial_shift(width: f64, steps: usize) {
     let expected = 1_048_576.0 * width * 16.0;
     assert!((actual - expected).abs() <= 1e-9, "{actual}");
 }
+
+#[test]
+fn unequal_oblique_cap_edges_preserve_area() {
+    // Unit X sweep, with a transverse map of determinant -2.
+    // Crossing the almost parallel cap diagonals loses the short edge.
+    for (width, height) in [(4096.0, 1.0 / 32768.0), (1.0 / 32768.0, 4096.0)] {
+        let mut topo = Topology::new();
+        let solid = make_box(&mut topo, 4_194_304.0, width, height).unwrap();
+        let placement = Mat4([
+            [1.0, 0.0, 1.0, 0.0],
+            [0.0, 1.0, 1.0, 0.0],
+            [0.0, 1.0, -1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]);
+        transform_solid(&mut topo, solid, &placement).unwrap();
+        let actual = remus_operations::measure::solid_volume(&topo, solid, 0.001).unwrap();
+        assert!(
+            (actual - 1_048_576.0).abs() <= 1e-9,
+            "{width} x {height}: {actual}"
+        );
+    }
+}

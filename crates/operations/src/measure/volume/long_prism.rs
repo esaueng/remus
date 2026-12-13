@@ -121,8 +121,12 @@ fn cap_sweep(
     if !(0..4).all(|i| a[i] == b[(start + 4 - i) % 4]) {
         return None;
     }
-    // The crossed diagonals give twice the quadrilateral's area vector.
-    let area = (a[2] - a[0]).cross(a[3] - a[1]) * 0.5;
+    // Split along 1--3 and form both triangles from adjacent sides.
+    // For a thin cap the diagonals are nearly parallel, so crossing
+    // them subtracts products on the scale of the long side squared.
+    let at_zero = (a[1] - a[0]).cross(a[3] - a[0]);
+    let at_two = (a[3] - a[2]).cross(a[1] - a[2]);
+    let area = (at_zero + at_two) * 0.5;
     let mut sum = 0.0;
     let mut first = None;
     for (&tip, &foot) in feet {
