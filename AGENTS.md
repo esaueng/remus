@@ -387,6 +387,7 @@ Quick reference — find the right file for any task:
 | Blend constraint functions | `blend_func.rs` |
 | Newton-Raphson walking engine | `walker.rs` |
 | Closed walked rims resampled at uniform stations into C¹ cubic contacts, pcurves and band rows, measured on their supports within the recorded linear tolerance | `closed_walk.rs` |
+| Constant-radius fillets on a transverse through-bore, with rolling-ball sections from the offset cylinders and a measured NURBS fit in bore angle | `closed_walk/cross_drill.rs` |
 | Cooperative cancellation and the deterministic walker step budget a governed blend operation answers to (scoped, sticky trips; no-op when ungoverned) | `governor.rs` |
 | Analytic fast paths (plane-plane, plane-cyl, etc.) | `analytic.rs` |
 | Fillet builder (orchestration) | `fillet_builder.rs` |

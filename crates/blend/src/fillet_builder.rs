@@ -3039,6 +3039,32 @@ fn compute_stripe_for_spine(
         }
     }
 
+    if let RadiusLaw::Constant(radius) = law
+        && !external_support_side
+        && spine.is_closed()
+        && let Some(fit) =
+            crate::closed_walk::cross_drill::fit(topo, &spine, face1, face2, *radius)?
+    {
+        log::debug!(
+            target: "remus_approx",
+            "fillet: transverse bore rolling-ball sections (measured NURBS fit)"
+        );
+        return Ok(StripeResult {
+            stripe: Stripe {
+                spine,
+                surface: FaceSurface::Nurbs(fit.surface),
+                pcurve1: fit.pcurve1,
+                pcurve2: fit.pcurve2,
+                contact1: fit.contact1,
+                contact2: fit.contact2,
+                face1,
+                face2,
+                sections: fit.sections,
+            },
+            new_edges: Vec::new(),
+        });
+    }
+
     log::debug!(
         target: "remus_approx",
         "fillet: analytic fast-path unavailable for {}+{} ({} radius) — using Newton-Raphson walker (approximate NURBS blend surface)",
