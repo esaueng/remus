@@ -152,12 +152,16 @@ impl Run {
                     } else if f.z.0[i] == 0.0 {
                         0.0
                     } else {
-                        // Subtraction sees the rounding of both stored ends.
-                        // Budget half a spacing per end, separately from the
-                        // relative error of projecting the displacement.
+                        // When endpoint rounding dominates, require the
+                        // projected span strictly inside the open interval
+                        // of possible differences. At its boundary a full
+                        // spacing of taper is indistinguishable from two
+                        // opposite rounding ties. Reserve projection error
+                        // inside that interval instead of extending it.
                         let spacing = |x: f64| x.abs().next_up() - x.abs();
-                        0.5 * (spacing(p.0[i]) + spacing(foot.0[i]))
-                            + 8.0 * f64::EPSILON * span.0[i].abs()
+                        let endpoints = 0.5 * (spacing(p.0[i]) + spacing(foot.0[i]));
+                        let projection = 8.0 * f64::EPSILON * span.0[i].abs();
+                        projection.max((endpoints - projection).next_down())
                     };
                     !allowance.is_finite()
                         || !residual.0[i].is_finite()
