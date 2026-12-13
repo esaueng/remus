@@ -41,6 +41,8 @@ CHECKS = (
     Check("Documentation module map", ("./scripts/check-doc-module-map.py",)),
     Check("Product naming", ("./scripts/check-remus-rename.sh",)),
     Check("Publish workflow contract", ("./scripts/test-publish-credentials.sh",)),
+    Check("Registry release", ("python3", "scripts/test_registry_release.py")),
+    Check("Scoped npm packages", ("node", "--test", "scripts/test-pack-wasm-release.mjs")),
     Check("Gauntlet workflow contract", ("python3", "scripts/test-gauntlet-workflow.py")),
     Check("CI classifier tests", ("python3", "scripts/test-classify-ci-changes.py")),
     Check("CI gate and native runner tests", ("python3", "scripts/test_ci_native.py")),

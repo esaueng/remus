@@ -3,6 +3,7 @@ description = "Native runner for Remus cross-target operation parity"
 edition.workspace = true
 license.workspace = true
 name = "remus-parity"
+publish = false
 repository.workspace = true
 rust-version.workspace = true
 version = "0.1.0"

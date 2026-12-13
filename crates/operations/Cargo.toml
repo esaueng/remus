@@ -1,11 +1,22 @@
 [package]
+categories.workspace = true
 description = "CAD modeling operations (booleans, fillets, extrusions) for remus"
 edition.workspace = true
+# These workspace probes require the path-only remus-io dev-dependency below.
+exclude = [
+  "benches/perf_d01_quantity.rs",
+  "benches/prepared_group_edit.rs",
+  "examples/blend_group_edit_profile.rs",
+  "examples/perf_pattern_copy.rs",
+  "tests/",
+]
+keywords.workspace = true
 license.workspace = true
 name = "remus-operations"
+readme.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-version = "2026.1.0"
+version = "2026.2.0"
 
 [features]
 # Pass-through to the deterministic work counters, enabled by the

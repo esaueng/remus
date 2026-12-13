@@ -1,11 +1,14 @@
 [package]
+categories.workspace = true
 description = "GFA boolean algorithm engine for remus"
 edition.workspace = true
+keywords.workspace = true
 license.workspace = true
 name = "remus-algo"
+readme.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-version = "2026.1.0"
+version = "2026.2.0"
 
 [dependencies]
 remus-math.workspace = true

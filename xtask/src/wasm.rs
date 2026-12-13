@@ -901,45 +901,26 @@ pub fn run_package_tests(simd: bool) -> Result<()> {
     }
 }
 
-/// Publish the kernel WASM package to npm.
-pub fn publish(dry_run: bool) -> Result<()> {
-    let pkg = KERNEL.pkg_dir()?;
-
-    let tag_name =
-        std::env::var("TAG_NAME").context("TAG_NAME env var not set — required for publish")?;
-    let tag_version = tag_name.strip_prefix('v').unwrap_or(&tag_name);
-
-    let pkg_json: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(pkg.join("package.json"))
-            .context("reading package.json for version check")?,
-    )?;
-    let pkg_version = pkg_json
-        .get("version")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-
-    if pkg_version != tag_version {
-        bail!("Version mismatch: package.json={pkg_version}, tag={tag_version}");
+/// The release workflow alone can write to the registries. Keep the local
+/// dry run on exactly the same pack and consumer path.
+pub fn check_release_tag() -> Result<String> {
+    let tag = std::env::var("TAG_NAME").context("TAG_NAME must be set for the release dry run")?;
+    let manifest = fs::read_to_string(project_root()?.join(KERNEL.crate_dir).join("Cargo.toml"))?;
+    let version = manifest_version(&manifest).context("missing kernel version")?;
+    if tag != format!("v{version}") {
+        bail!("Expected TAG_NAME=v{version}, got {tag}");
     }
+    Ok(tag)
+}
 
-    println!("\nPublishing remus-wasm@{pkg_version}...");
-
-    let mut cmd = Command::new("npm");
-    cmd.args(["publish", "--provenance", "--access", "public"]);
-    if dry_run {
-        cmd.arg("--dry-run");
-    }
-    cmd.current_dir(&pkg);
-
-    run_cmd(&mut cmd).context("npm publish failed")?;
-
-    if dry_run {
-        println!("  Dry run complete (nothing published)");
-    } else {
-        println!("  Published remus-wasm@{pkg_version}");
-    }
-
-    Ok(())
+pub fn pack_release(tag: &str) -> Result<()> {
+    let root = project_root()?;
+    run_cmd(
+        Command::new("node")
+            .current_dir(&root)
+            .arg("scripts/pack-wasm-release.mjs")
+            .arg(tag),
+    )
 }
 
 // ---------------------------------------------------------------------------

@@ -88,3 +88,65 @@ The existing bot app needs repository contents and pull-request write permission
 the workflow does not grant those permissions or bypass protection. Check the
 recorded source SHA before merging a refresh PR. If package-producing source
 has changed, rebuild from that source instead of transplanting older output.
+
+## Coordinated registry release
+
+Run development tests and performance probes from the full checkout.
+In particular, both `cargo test --lib` and plain `cargo bench` compile the
+`remus-operations` library test harness, which uses sibling STEP fixtures
+and a path-only dependency on `remus-io`. Those inputs are available only
+in the workspace. The archives also omit workspace-only examples, the
+operations integration suite and two related benchmarks. Verify the packaged
+library by building a separate consumer against it.
+
+The sole maintainer runs **Release Remus packages** on protected `main`.
+Merging code and refreshing Git packages never publish to either registry.
+The workflow defaults to validation. A candidate tag such as `v2026.2.0`
+can be supplied for rehearsal before the tag exists.
+
+1. Run the checks above. Confirm the main push CI run succeeded for the
+   proposed SHA. Check all publishable manifests, dependencies and release
+   notes against that version. Complete the Git package refresh first when
+   one is pending. Run the following on a clean checkout before local WASM
+   builds modify the Git packages.
+
+   ```sh
+   export TAG_NAME=v2026.2.0
+   python3 scripts/registry_release.py "$TAG_NAME"
+   cargo publish --workspace --locked --registry crates-io --dry-run
+   cargo xtask wasm-publish --dry-run
+   python3 scripts/registry_release.py "$TAG_NAME" --collect
+   ```
+
+2. Dispatch with publication disabled. Inspect `registry-packages`, its
+   SHA256SUMS, the 15 crate archives and two scoped tarballs. The workspace
+   tools are private. Rust archives must include LICENSE-APACHE and NOTICE
+   and exclude the generated WASM. Check the installed tarballs in a fresh
+   browser bundler and Node project. Retain the release record separately
+   before the workflow artifact expires.
+3. The maintainer configures the `remus-release` environment for protected
+   main only, with approval and the two registry bindings
+   `CARGO_REGISTRY_TOKEN` and `NPM_TOKEN`. Confirm first-publication rights,
+   package ownership, npm account two-factor authentication and recovery
+   arrangements. Check any prior release and record the recovery decision.
+   No placeholder uploads.
+4. Only after release authorization, tag that exact commit and dispatch
+   from the same main SHA with publication enabled. Confirm the rebuilt
+   checksums in the new run before approving the environment. The workflow
+   verifies the tag, checks the main CI result and attests the archive
+   checksums. Cargo publishes workspace crates in dependency order. npm
+   publishes the tested tarballs with provenance.
+5. Check each registry version and checksum against the release record.
+   Verify attestations and npm provenance. Install both npm packages and
+   the Rust facade from the registries, run the smoke flow, and record the
+   results before announcing the release.
+
+### Interrupted publication
+
+Registry uploads are separate operations. Stop on a failure and inventory
+both registries by version and checksum before retrying. Do not overwrite,
+retag or blindly retry an immutable version. For a partial release, keep
+consumers on the last verified build and prepare a new coordinated version
+with updated exact pins and fresh checks. The maintainer decides whether to
+yank affected crates or deprecate npm versions and records the reason. For
+the first release the fallback is the last verified Git commit.

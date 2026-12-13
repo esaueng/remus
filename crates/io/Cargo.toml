@@ -1,11 +1,14 @@
 [package]
+categories.workspace = true
 description = "Multi-format B-Rep data exchange for remus (STEP, IGES, STL, 3MF, OBJ, PLY, glTF)"
 edition.workspace = true
+keywords.workspace = true
 license.workspace = true
 name = "remus-io"
+readme.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-version = "2026.1.0"
+version = "2026.2.0"
 
 [features]
 default = ["formats"]
