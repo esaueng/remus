@@ -163,7 +163,7 @@ class NativeBuildTests(unittest.TestCase):
         for package in packages:
             if package["name"] in kernel:
                 needs = {dependency["name"] for dependency in package["dependencies"]}
-                self.assertEqual(needs & {"remus-operations", "remus-io", "remus"}, set(), package["name"])
+                self.assertEqual(needs & {"remus-operations", "remus-io", "remus", "remus-kernel"}, set(), package["name"])
 
     def test_a_harness_cargo_does_not_discover_fails_the_build(self):
         with tempfile.TemporaryDirectory() as tmp:

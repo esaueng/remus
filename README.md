@@ -401,9 +401,9 @@ has to be established first; the gate is documented in
 
 Two consequences worth stating plainly:
 
-- A `remus-wasm` package on npm does **not** come from this repository. It
-  belongs to the historical upstream line, which is no longer permissively
-  licensed. Installing it does not get you this kernel.
+- No package on npm comes from this repository yet. Its packages will be
+  published as `@esaueng/remus` and `@esaueng/remus-io`; anything published
+  under another name, such as an unscoped `remus-wasm`, is not this kernel.
 - The checked-in `crates/wasm/pkg` (kernel) and `crates/wasm-io/pkg`
   (file-format translators) directories are frozen compatibility snapshots
   for an existing consumer that installs them by git path, pinned to one

@@ -27,6 +27,7 @@ CHECKS = (
     Check("Apache lineage", ("./scripts/check-apache-lineage.sh",)),
     Check("Rust format", ("cargo", "fmt", "--all", "--", "--check")),
     Check("Layer boundaries", ("./scripts/check-boundaries.sh",)),
+    Check("Layer boundary tests", ("bash", "scripts/test-check-boundaries.sh")),
     Check("Deterministic hashing ratchet", ("./scripts/check-det-hash.sh",)),
     Check("Wildcard-arm ratchet", ("./scripts/check-wildcard-arms.sh",)),
     Check("Wildcard ratchet tests", ("python3", "scripts/test-wildcard-arms.py")),

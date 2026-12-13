@@ -43,7 +43,7 @@ check_deps() {
   # RFC 0007 split of remus-operations; none exists yet.
   for dep in remus remus-kernel remus-math remus-topology remus-algo remus-blend remus-heal remus-check remus-geometry remus-offset remus-sketch remus-operations remus-io remus-render \
     remus-ops-core remus-transform remus-tessellate remus-measure remus-construct remus-boolean remus-features; do
-    if echo "$deps_section" | grep -Eq "^${dep}[[:space:]]*="; then
+    if echo "$deps_section" | grep -Eq "^${dep}([[:space:]]*=|\.workspace[[:space:]]*=)"; then
       local is_allowed=false
       for a in "${allowed[@]}"; do
         if [ "$dep" = "$a" ]; then
