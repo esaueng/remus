@@ -6,7 +6,7 @@
 <title>Remus — exact B-Rep solid modeling kernel for Rust and WebAssembly</title>
 <meta name="description" content="Remus is an exact B-Rep solid modeling kernel written in Rust. Build solids, cut and join them, measure the result and exchange STEP, with the same engine in Rust and in the browser through WebAssembly. Apache-2.0.">
 <link rel="canonical" href="{{SITE_URL}}/">
-<meta name="theme-color" content="#ebe7dd">
+<meta name="theme-color" content="#f8f8f5">
 <meta property="og:type" content="website">
 <meta property="og:url" content="{{SITE_URL}}/">
 <meta property="og:title" content="Remus — exact B-Rep solid modeling kernel">
@@ -21,28 +21,22 @@
 <a class="skip" href="#main">Skip to content</a>
 
 <svg class="defs" aria-hidden="true" focusable="false">
-  <symbol id="wordmark" viewBox="-1.5 -1.5 63 17">
-    <g fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M0 14V0H5.5A4 4 0 0 1 5.5 8H0M4.5 8L9 14"/>
-      <path d="M13 0H22M13 0V14H22M13 7H20"/>
-      <path d="M26 14V0L31.5 9L37 0V14"/>
-      <path d="M41 0V9.5A4.5 4.5 0 0 0 50 9.5V0"/>
-      <path d="M61.2 2.4C60.2 0.8 58.7 0 56.8 0C54.4 0 52.7 1.5 52.7 3.6C52.7 8.4 61.5 5.6 61.5 10.4C61.5 12.6 59.6 14 57.2 14C55 14 53.3 13 52.3 11.3"/>
-    </g>
+  <symbol id="mark" viewBox="0 0 36 40">
+    <path fill="#ed501d" d="M18 0 35 9.5 18 19 1 9.5Z"/>
+    <path fill="currentColor" d="M1 12.7 16.5 21.4V40L1 31.2ZM19.5 21.4 35 12.7V21l-15.5 8.7ZM19.5 32.9l9.5-5.3 6 3.6L19.5 40Z"/>
   </symbol>
 </svg>
 
 <header class="masthead">
   <div class="masthead-inner">
     <a class="brand" href="#top" aria-label="Remus, back to top">
-      <svg class="brand-mark" aria-hidden="true"><use href="#wordmark"/></svg>
-      <span class="brand-tag">kernel</span>
+      <svg class="brand-mark" aria-hidden="true"><use href="#mark"/></svg>Remus
     </a>
     <nav class="nav" aria-label="Sections">
+      <a href="#demo">Live demo</a>
       <a href="#kernel">Kernel</a>
-      <a href="#demo">Demo</a>
       <a href="#zcad">ZCAD</a>
-      <a href="#ai">AI tools</a>
+      <a href="#ai">AI CAD</a>
       <a href="#install">Install</a>
       <a class="nav-gh" href="{{REPO_URL}}">GitHub<span aria-hidden="true"> ↗</span></a>
     </nav>
@@ -53,101 +47,43 @@
 
 <section class="hero" id="top" aria-labelledby="hero-title">
   <div class="hero-copy">
-    <p class="eyebrow">Exact B-Rep solid modeling · Rust + WebAssembly · Apache-2.0</p>
-    <h1 id="hero-title" class="display">Exact solids for Rust and the&nbsp;browser.</h1>
-    <p class="lede">Build a CAD tool in Rust or JavaScript with Remus. Cut and join solids, measure the result, and export STEP files with the same open-source geometry kernel.</p>
+    <p class="eyebrow">Open-source B-Rep kernel</p>
+    <h1 id="hero-title" class="display">Exact geometry<br>for CAD<span>.</span></h1>
+    <p class="lede">Build solid models in Rust or JavaScript with Remus. Cut, join, measure, and export parts to STEP on desktop and in the browser.</p>
     <div class="cta-row">
-      <a class="btn btn-primary" href="#demo">Try the kernel</a>
-      <a class="btn" href="#install">Install from Git</a>
-      <a class="btn btn-quiet" href="{{REPO_URL}}">Source<span aria-hidden="true"> ↗</span></a>
+      <a class="btn btn-primary" href="#demo">Try the demo <span aria-hidden="true">↓</span></a>
+      <a class="btn" href="#install"><span class="terminal" aria-hidden="true">&gt;_</span> Install from Git</a>
     </div>
-    <dl class="spec">
-      <div><dt>Demo kernel</dt><dd>{{VERSION}}</dd></div>
-      <div><dt>Targets</dt><dd>Rust 1.88+, WASM</dd></div>
-      <div><dt>Units</dt><dd>mm, radians</dd></div>
-      <div><dt>License</dt><dd>Apache-2.0</dd></div>
-    </dl>
   </div>
   <figure class="sheet-wrap">
-    <div class="sheet" id="sheet">{{HERO_SVG}}</div>
+    <div class="artboard">
+      <div id="solid-art">{{PART_ART}}</div>
+      <div class="sheet" id="sheet" hidden>{{HERO_SVG}}</div>
+    </div>
     <figcaption class="sheet-caption">
-      <span><b>Drawn by Remus.</b> The kernel projects the edges and silhouettes of the bearing block below. Toggle hidden lines to see the bore and bolt holes.</span>
-      <button class="chip needs-js" type="button" id="toggle-hidden" aria-pressed="true">Hidden lines</button>
+      <div class="art-switch needs-js" role="group" aria-label="Bearing block view">
+        <button type="button" aria-controls="solid-art" aria-pressed="true">Solid</button>
+        <button type="button" aria-controls="sheet" aria-pressed="false">Drawing</button>
+      </div>
+      <div class="part-info">
+        <span class="part-name">Bearing block</span>
+        <button type="button" class="chip" id="toggle-hidden" aria-controls="sheet" aria-pressed="true" hidden>Hidden lines</button>
+      </div>
     </figcaption>
   </figure>
-</section>
-
-<section class="section" id="kernel" aria-labelledby="kernel-title">
-  <header class="section-head">
-    <p class="kicker"><span>01</span>Kernel</p>
-    <h2 id="kernel-title" class="display">From a precise cut to a STEP&nbsp;file.</h2>
-    <p class="section-lede">Booleans operate on analytic and NURBS surfaces. An exact cut can preserve a cylindrical face as a cylinder all the way to STEP export, and you can tessellate a solid for display while keeping its exact surfaces for editing.</p>
-  </header>
-
-  <div class="cards">
-    <article class="card">
-      <p class="card-n">A</p>
-      <h3>Exact surfaces end to end</h3>
-      <p>Remus can keep planes, cylinders, cones, spheres, tori and NURBS as surface entities in a STEP file. A downstream CAD editor can use that geometry for further work.</p>
-    </article>
-    <article class="card">
-      <p class="card-n">B</p>
-      <h3>One engine, two languages</h3>
-      <p>The Rust facade <code>remus-kernel</code> (imported as <code>remus</code>) and the JavaScript package <code>remus-wasm</code> drive the same kernel. File translators ship as a separate module, <code>remus-wasm-io</code>, so apps that never touch files never download them.</p>
-    </article>
-    <article class="card">
-      <p class="card-n">C</p>
-      <h3>Check the result</h3>
-      <p>Inspect the quality returned by a detailed boolean operation. Your app can require an exact result, handle a fallback or show a diagnostic when the operation fails.</p>
-    </article>
-    <article class="card">
-      <p class="card-n">D</p>
-      <h3>Measure what you built</h3>
-      <p>Volume, area, center of mass, inertia, bounding boxes, point classification and distances. Validation reports what is wrong with a solid, and hidden-line projection makes drawings like the one above.</p>
-    </article>
-    <article class="card">
-      <p class="card-n">E</p>
-      <h3>Rust checks in CI</h3>
-      <p>The workspace denies <code>unsafe</code> by lint, and fallible operations in the Rust facade return <code>Result</code>. Layer boundaries are checked in CI, and new regressions land as replayable reproduction bundles.</p>
-    </article>
-    <article class="card">
-      <p class="card-n">F</p>
-      <h3>Apache-2.0, permanently</h3>
-      <p>Remus is maintained by Esau Engineering as the Apache-2.0 continuation of an upstream kernel that relicensed at v3. Nothing from v3 or later is merged, and CI enforces that boundary.</p>
-    </article>
-  </div>
-
-  <div class="ledger">
-    <div class="ledger-head">
-      <h3>Feature status</h3>
-      <p>Each label comes from the <a href="{{REPO_URL}}/blob/main/docs/production-readiness/stability-matrix.md">stability matrix</a>, which records the evidence behind it. Remus is in active development. Read the <a href="{{REPO_URL}}#known-limitations">known limitations</a> before you build on a beta or experimental row.</p>
-    </div>
-    <table class="status">
-      <caption class="sr-only">Selected features and their stability labels</caption>
-      <thead><tr><th scope="col">Area</th><th scope="col">Feature</th><th scope="col">Label</th></tr></thead>
-      <tbody>
-        <tr><td>Booleans</td><td>Union, cut, intersect on plane, cylinder, cone, sphere, NURBS</td><td><span class="tag tag-stable">Stable</span></td></tr>
-        <tr><td>Booleans</td><td>Torus booleans (box ± torus, coaxial torus)</td><td><span class="tag tag-beta">Beta</span></td></tr>
-        <tr><td>Modifiers</td><td>Validated planar fillet/chamfer and axisymmetric closed-rim fillet</td><td><span class="tag tag-stable">Stable</span></td></tr>
-        <tr><td>Modifiers</td><td>Variable-radius, curved-support and N-way vertex blends</td><td><span class="tag tag-exp">Experimental</span></td></tr>
-        <tr><td>Modifiers</td><td>Shell, offset, thicken, mirror, pattern, draft (planar faces)</td><td><span class="tag tag-stable">Stable</span></td></tr>
-        <tr><td>Sweeps</td><td>Extrude, revolve, sweep, loft, pipe, helical sweep</td><td><span class="tag tag-stable">Stable</span></td></tr>
-        <tr><td>Measurement</td><td>Bounding box, area, volume, center of mass, inertia tensor</td><td><span class="tag tag-stable">Stable</span></td></tr>
-        <tr><td>Drawing</td><td>Hidden-line edge projection</td><td><span class="tag tag-stable">Stable</span></td></tr>
-        <tr><td>Sketching</td><td>2D constraint solver (DogLeg)</td><td><span class="tag tag-stable">Stable</span></td></tr>
-        <tr><td>I/O</td><td>STEP import/export, analytic-preserving round trip</td><td><span class="tag tag-stable">Stable</span></td></tr>
-        <tr><td>I/O</td><td>STL, 3MF, OBJ, PLY, glTF (<code>.glb</code>)</td><td><span class="tag tag-stable">Stable</span></td></tr>
-        <tr><td>I/O</td><td>IGES import/export</td><td><span class="tag tag-exp">Experimental</span></td></tr>
-      </tbody>
-    </table>
-  </div>
+  <dl class="spec">
+    <div><dt>Demo kernel</dt><dd>{{VERSION}}</dd></div>
+    <div><dt>Targets</dt><dd>Rust 1.88+ · WASM</dd></div>
+    <div><dt>Units</dt><dd>mm · radians</dd></div>
+    <div><dt>License</dt><dd>Apache-2.0</dd></div>
+  </dl>
 </section>
 
 <section class="section section-dark" id="demo" aria-labelledby="demo-title">
   <header class="section-head">
-    <p class="kicker"><span>02</span>Try it</p>
-    <h2 id="demo-title" class="display">Change a dimension. The kernel rebuilds the&nbsp;solid.</h2>
-    <p class="section-lede">Start with a filleted plate, add a boss and cut five holes. Load Remus to change the dimensions, then compare the volume it measures with the value calculated from the dimensions. All edits run in your browser.</p>
+    <p class="kicker"><span>01</span>Live demo</p>
+    <h2 id="demo-title" class="display">Model a bearing block.</h2>
+    <p class="section-lede">Orbit the part, then load Remus to change its dimensions. The kernel rebuilds the solid in your browser and checks its volume against the formula.</p>
   </header>
 
   <div class="bench">
@@ -167,7 +103,7 @@
         <div class="viewport-badge" id="viewport-badge">Default part</div>
       </div>
       <p class="stage-help" id="viewport-help">Drag to orbit · pinch or focused scroll to zoom · arrows, <kbd>+</kbd> <kbd>−</kbd>, <kbd>1</kbd>–<kbd>4</kbd>, <kbd>H</kbd></p>
-      <noscript><p class="stage-help">JavaScript is off, so the live demo cannot run. The drawing at the top of the page was made by the kernel.</p></noscript>
+      <noscript><p class="stage-help">JavaScript is off, so the live demo cannot run. Remus generated the drawing above when the site was built.</p></noscript>
     </div>
 
     <div class="panel">
@@ -231,6 +167,75 @@
   </div>
 </section>
 
+<section class="section" id="kernel" aria-labelledby="kernel-title">
+  <header class="section-head">
+    <p class="kicker"><span>02</span>Kernel</p>
+    <h2 id="kernel-title" class="display">Keep surfaces exact.</h2>
+    <p class="section-lede">Cut a hole and keep the cylindrical face editable through STEP export. Generate a separate triangle mesh for display.</p>
+  </header>
+
+  <div class="cards">
+    <article class="card">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8Q7 4 12 8T21 8V18Q17 22 12 18T3 18ZM3 13Q7 9 12 13T21 13M8 6.6V16.6M16 9.5V19.5"/></svg>
+      <h3>Exact surfaces end to end</h3>
+      <p>Remus can keep planes, cylinders, cones, spheres, tori and NURBS as surface entities in a STEP file. Other CAD tools can edit those surfaces.</p>
+    </article>
+    <article class="card">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6 1 12l5 6M18 6l5 6-5 6M14 3l-4 18"/></svg>
+      <h3>One engine, two languages</h3>
+      <p>Rust and JavaScript use the same modeling engine. Browser apps can load the separate <code>remus-wasm-io</code> translator only when they need to exchange files.</p>
+    </article>
+    <article class="card">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14v16H5ZM8 12l3 3 5-6"/></svg>
+      <h3>Check the result</h3>
+      <p>Inspect the quality returned by a detailed boolean operation. Your app can require an exact result, handle a fallback or show a diagnostic when the operation fails.</p>
+    </article>
+    <article class="card">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 16 16 2l6 6L8 22ZM6 12l3 3M10 8l2 2M14 4l3 3"/></svg>
+      <h3>Measure what you built</h3>
+      <p>Volume, area, center of mass, inertia, bounding boxes, point classification and distances. Validation reports what is wrong with a solid, and hidden-line projection makes drawings like the one above.</p>
+    </article>
+    <article class="card">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 21 7v10l-9 5-9-5V7ZM3 7l9 5 9-5M12 12v10"/></svg>
+      <h3>Rust checks in CI</h3>
+      <p>The workspace denies <code>unsafe</code> by lint, and fallible operations in the Rust facade return <code>Result</code>. Layer boundaries are checked in CI, and new regressions land as replayable reproduction bundles.</p>
+    </article>
+    <article class="card">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3 6v6q0 6 9 10 9-4 9-10V6ZM8 12l3 3 5-6"/></svg>
+      <h3>Apache-2.0, permanently</h3>
+      <p>Remus is maintained by Esau Engineering as the Apache-2.0 continuation of an upstream kernel that relicensed at v3. Nothing from v3 or later is merged, and CI enforces that boundary.</p>
+    </article>
+  </div>
+
+  <details class="features">
+    <summary>Explore feature status and limitations</summary>
+    <div class="ledger">
+      <div class="ledger-head">
+        <h3>Feature status</h3>
+        <p>Each label comes from the <a href="{{REPO_URL}}/blob/main/docs/production-readiness/stability-matrix.md">stability matrix</a>, which records the evidence behind it. Remus is in active development. Read the <a href="{{REPO_URL}}#known-limitations">known limitations</a> before you build on a beta or experimental row.</p>
+      </div>
+      <table class="status">
+        <caption class="sr-only">Selected features and their stability labels</caption>
+        <thead><tr><th scope="col">Area</th><th scope="col">Feature</th><th scope="col">Label</th></tr></thead>
+        <tbody>
+          <tr><td>Booleans</td><td>Union, cut, intersect on plane, cylinder, cone, sphere, NURBS</td><td><span class="tag tag-stable">Stable</span></td></tr>
+          <tr><td>Booleans</td><td>Torus booleans (box ± torus, coaxial torus)</td><td><span class="tag tag-beta">Beta</span></td></tr>
+          <tr><td>Modifiers</td><td>Validated planar fillet/chamfer and axisymmetric closed-rim fillet</td><td><span class="tag tag-stable">Stable</span></td></tr>
+          <tr><td>Modifiers</td><td>Variable-radius, curved-support and N-way vertex blends</td><td><span class="tag tag-exp">Experimental</span></td></tr>
+          <tr><td>Modifiers</td><td>Shell, offset, thicken, mirror, pattern, draft (planar faces)</td><td><span class="tag tag-stable">Stable</span></td></tr>
+          <tr><td>Sweeps</td><td>Extrude, revolve, sweep, loft, pipe, helical sweep</td><td><span class="tag tag-stable">Stable</span></td></tr>
+          <tr><td>Measurement</td><td>Bounding box, area, volume, center of mass, inertia tensor</td><td><span class="tag tag-stable">Stable</span></td></tr>
+          <tr><td>Drawing</td><td>Hidden-line edge projection</td><td><span class="tag tag-stable">Stable</span></td></tr>
+          <tr><td>Sketching</td><td>2D constraint solver (DogLeg)</td><td><span class="tag tag-stable">Stable</span></td></tr>
+          <tr><td>I/O</td><td>STEP import/export, analytic-preserving round trip</td><td><span class="tag tag-stable">Stable</span></td></tr>
+          <tr><td>I/O</td><td>STL, 3MF, OBJ, PLY, glTF (<code>.glb</code>)</td><td><span class="tag tag-stable">Stable</span></td></tr>
+          <tr><td>I/O</td><td>IGES import/export</td><td><span class="tag tag-exp">Experimental</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </details>
+</section>
+
 <section class="section" id="zcad" aria-labelledby="zcad-title">
   <header class="section-head">
     <p class="kicker"><span>03</span>In use</p>
@@ -280,9 +285,9 @@
 <section class="section section-ink" id="ai" aria-labelledby="ai-title">
   <header class="section-head">
     <p class="kicker"><span>04</span>For AI CAD builders</p>
-    <h2 id="ai-title" class="display">From a prompt to operations you can&nbsp;check.</h2>
-    <p class="section-lede">An AI assistant can propose a sequence of CAD operations. Remus runs the plan and returns measurements and errors your app can check before accepting an edit.</p>
-    <p class="honesty"><b>Try a preset.</b> Each prompt comes with an editable JSON plan and a recorded result. Run it locally with <code>executeBatchV2</code>, or change a dimension and compare the results. These examples use the Remus library directly, with no live AI model or hosted service.</p>
+    <h2 id="ai-title" class="display">Check an AI CAD plan.</h2>
+    <p class="section-lede">Test a proposed edit before accepting it. Remus runs a sequence of CAD operations and returns measurements or errors for each step.</p>
+    <p class="honesty"><b>Try a preset.</b> Edit a handwritten JSON plan and compare the local result with the recorded one. These examples run without a live AI model or hosted service.</p>
   </header>
 
 
@@ -426,7 +431,7 @@ export function runCadPlan({ operations }) {
 <footer class="footer">
   <div class="footer-inner">
     <div class="footer-brand">
-      <svg class="brand-mark" aria-hidden="true"><use href="#wordmark"/></svg>
+      <span class="brand"><svg class="brand-mark" aria-hidden="true"><use href="#mark"/></svg>Remus</span>
       <p>Exact B-Rep solid modeling for Rust and WebAssembly. Apache-2.0, maintained by Esau Engineering.</p>
     </div>
     <ul class="footer-links">

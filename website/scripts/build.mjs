@@ -16,6 +16,7 @@ import { gzipSync } from 'node:zlib';
 import { DEFAULTS, buildPart, closedFormVolume, codeFor, constrain, fmt, measurePart } from '../src/part.js';
 import { displayMesh, packMesh } from '../src/mesh-prep.js';
 import { PRESETS, formatOps, formatResult } from '../src/presets.js';
+import { illustration } from './illustration.mjs';
 import { drawSheet } from './drawing.mjs';
 
 const SITE = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -197,6 +198,7 @@ const values = {
   REV: rev,
   SOURCE_REV: esc(sourceRev.slice(0, 12)),
   HERO_SVG: hero,
+  PART_ART: illustration(params),
   WASM_MB: mb(wasm.length),
   WASM_GZ_MB: mb(wasmGzip),
   BAKED_VOLUME: group(measured.volume),

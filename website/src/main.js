@@ -51,6 +51,16 @@ document.addEventListener('click', async (e) => {
 // ---- hero drawing ---------------------------------------------------------------
 
 const toggleHidden = $('toggle-hidden');
+const views = document.querySelectorAll('.art-switch button');
+for (const view of views) {
+  view.addEventListener('click', () => {
+    for (const button of views) {
+      button.setAttribute('aria-pressed', String(button === view));
+      $(button.getAttribute('aria-controls')).hidden = button !== view;
+    }
+    toggleHidden.hidden = $('sheet').hidden;
+  });
+}
 toggleHidden?.addEventListener('click', () => {
   const on = toggleHidden.getAttribute('aria-pressed') !== 'true';
   toggleHidden.setAttribute('aria-pressed', String(on));
@@ -158,7 +168,7 @@ const kernel = new KernelClient();
 
 // ---- demo ------------------------------------------------------------------------
 
-const KIND_SWATCH = { plane: '#dbd5c7', cylinder: '#78b3c2' };
+const KIND_SWATCH = { plane: '#d6dfe3', cylinder: '#829ea9' };
 const OTHER_SWATCH = '#dbb880';
 
 const demo = {

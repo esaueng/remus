@@ -69,6 +69,7 @@ See [deployment instructions](DEPLOY.md) for the Cloudflare Worker.
 | `src/presets.js` | Preset prompts and batch plans |
 | `scripts/build.mjs` | Build |
 | `scripts/drawing.mjs` | Hero drawing sheet from kernel projections |
+| `scripts/illustration.mjs` | Shaded SVG illustration based on the default part dimensions |
 | `scripts/check.mjs` | Post-build checks |
 
 ## Browser regression checks
@@ -76,5 +77,6 @@ See [deployment instructions](DEPLOY.md) for the Cloudflare Worker.
 With Playwright and its Chromium browser available locally, run
 `node scripts/browser-check.cjs` after the build. Set `CHROME_CHANNEL=chrome`
 to use installed Chrome. The optional test intercepts requests in an isolated
-browser context. It checks desktop and mobile layouts, a delayed kernel load
+browser context. It checks desktop and mobile layouts, solid and drawing views, hidden lines,
+the expandable feature table, a delayed kernel load
 during a preset switch, all four plans, malformed input and a dimension change.
