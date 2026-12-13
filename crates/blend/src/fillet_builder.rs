@@ -2590,6 +2590,17 @@ pub(crate) fn assemble_closed_walking_rim(
         .sections
         .first()
         .ok_or(BlendError::TrimmingFailure { face: stripe.face1 })?;
+    for (face, other) in [(stripe.face1, stripe.face2), (stripe.face2, stripe.face1)] {
+        if let Some(&current) = face_replacements.get(&face) {
+            crate::closed_walk::cross_drill::recheck_ends(
+                topo,
+                stripe,
+                current,
+                other,
+                section.radius,
+            )?;
+        }
+    }
     let curves = [&stripe.contact1, &stripe.contact2];
     let faces = [stripe.face1, stripe.face2];
     let mut vertices = Vec::with_capacity(2);

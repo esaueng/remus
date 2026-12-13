@@ -117,6 +117,71 @@ fn end_clearance(
     Ok((seam.is_none() && clearance.is_finite()).then_some(clearance))
 }
 
+// A single cubic span uses four consecutive columns, with one rational
+// quadratic across the ball arc. Keep homogeneous coordinates local.
+type Pole = (Vec3, f64);
+type Net = [[Pole; 4]; 3];
+
+fn midpoint(a: Pole, b: Pole) -> Pole {
+    ((a.0 + b.0) * 0.5, f64::midpoint(a.1, b.1))
+}
+
+// For H = (X,w), each rational tangent is a positive combination of
+// w*dX - X*dw, where dH ranges over adjacent control differences in
+// its direction. H itself is a convex combination of the active poles.
+// Require every pair of tangent generators at each pole to have the
+// same projected orientation. The scalar triple product with H is
+// linear in H (the cross product of the tangents has one extra positive
+// factor w), so this covers the entire span, including between stations.
+fn regular(net: &Net, depth: u8) -> bool {
+    let tangent = |p: Pole, a: Pole, b: Pole| (b.0 - a.0) * p.1 - p.0 * (b.1 - a.1);
+    let anchor = net[0][0];
+    let axis = tangent(anchor, anchor, net[1][0]).cross(tangent(anchor, anchor, net[0][1]));
+    let Ok(axis) = axis.normalize() else {
+        return false;
+    };
+    let consistent = net.iter().flatten().all(|&p| {
+        let du: [Vec3; 8] =
+            std::array::from_fn(|i| tangent(p, net[i / 4][i % 4], net[i / 4 + 1][i % 4]));
+        net.iter().all(|row| {
+            row.windows(2).all(|pair| {
+                let dv = tangent(p, pair[0], pair[1]);
+                du.iter().all(|u| {
+                    let projected = u.cross(dv).dot(axis);
+                    projected > 1e-10 * u.length() * dv.length()
+                })
+            })
+        })
+    });
+    if consistent || depth == 0 {
+        return consistent;
+    }
+    // Tighten the tangent cones by bisecting the quadratic in u.
+    let left = std::array::from_fn(|i| midpoint(net[0][i], net[1][i]));
+    let right = std::array::from_fn(|i| midpoint(net[1][i], net[2][i]));
+    let middle = std::array::from_fn(|i| midpoint(left[i], right[i]));
+    regular(&[net[0], left, middle], depth - 1) && regular(&[middle, right, net[2]], depth - 1)
+}
+
+fn regular_band(fit: &ClosedWalkFit) -> bool {
+    let points = fit.surface.control_points();
+    let weights = fit.surface.weights();
+    let knots = fit.surface.knots_v();
+    (0..=points[0].len() - 4).all(|j| {
+        if knots[j + 3] >= knots[j + 4] {
+            return true;
+        }
+        let origin = points[0][j];
+        let net = std::array::from_fn(|row| {
+            std::array::from_fn(|k| {
+                let w = weights[row][j + k];
+                ((points[row][j + k] - origin) * w, w)
+            })
+        });
+        regular(&net, 5)
+    })
+}
+
 struct Roll<'a> {
     stock: &'a CylindricalSurface,
     bore: &'a CylindricalSurface,
@@ -215,7 +280,10 @@ impl Roll<'_> {
                 sections.push(self.section(t));
             }
             let fit = build_fit(edge, supports, &layout, sections)?;
-            if fit.deviation <= budget && self.matches(&fit, &layout.stations, budget) {
+            if fit.deviation <= budget
+                && self.matches(&fit, &layout.stations, budget)
+                && regular_band(&fit)
+            {
                 return Ok(fit);
             }
             if n >= MAX_STATIONS {
@@ -279,20 +347,15 @@ pub fn fit(
     if max_radius - radius <= tol.linear {
         return Err(BlendError::RadiusTooLarge { edge, max_radius });
     }
-    // The centre rises at most b+r above the bore axis, with a
-    // possible extra rise across the stock for a tilt within angular
-    // tolerance. No part of the minor arc extends further axially.
-    let tilt = stock.axis().dot(bore.axis()).abs() / bore.axis().dot(x).abs();
-    let available_radius = clearance - bore.radius() - 2.0 * stock.radius() * tilt;
-    if available_radius - radius <= tol.linear {
-        return Err(BlendError::CliffEncountered {
-            edge,
-            face: if stock_first { face1 } else { face2 },
-            requested_radius: radius,
-            available_radius,
-            margin_only: radius < available_radius,
-        });
-    }
+    check_ends(
+        stock,
+        bore,
+        clearance,
+        x,
+        radius,
+        edge,
+        if stock_first { face1 } else { face2 },
+    )?;
     let p = spine.evaluate(topo, 0.0)?;
     let radial = bore.normal(bore.project_point(p).0, 0.0);
     let direction = spine.tangent(topo, 0.0)?.dot(bore.axis().cross(radial));
@@ -308,4 +371,71 @@ pub fn fit(
         sweep: direction.signum() * TAU,
     };
     roll.fit(edge).map(Some)
+}
+
+fn check_ends(
+    stock: &CylindricalSurface,
+    bore: &CylindricalSurface,
+    clearance: f64,
+    x: Vec3,
+    radius: f64,
+    edge: EdgeId,
+    face: FaceId,
+) -> Result<(), BlendError> {
+    // The centre rises at most b+r above the bore axis, with a
+    // possible extra rise across the stock for a tilt within angular
+    // tolerance. No part of the minor arc extends further axially.
+    let tilt = stock.axis().dot(bore.axis()).abs() / bore.axis().dot(x).abs();
+    let available_radius = clearance - bore.radius() - 2.0 * stock.radius() * tilt;
+    if available_radius - radius <= Tolerance::new().linear {
+        return Err(BlendError::CliffEncountered {
+            edge,
+            face,
+            requested_radius: radius,
+            available_radius,
+            margin_only: radius < available_radius,
+        });
+    }
+    Ok(())
+}
+
+// Fitting precedes assembly of all stripes. An earlier end round can
+// shorten the shaft after the initial clearance test.
+pub fn recheck_ends(
+    topo: &Topology,
+    stripe: &crate::stripe::Stripe,
+    current: FaceId,
+    other: FaceId,
+    radius: f64,
+) -> Result<(), BlendError> {
+    let outer = topo.face(current)?;
+    let inner = topo.face(other)?;
+    let (FaceSurface::Cylinder(stock), FaceSurface::Cylinder(bore)) =
+        (outer.surface(), inner.surface())
+    else {
+        return Ok(());
+    };
+    if outer.is_reversed()
+        || !inner.is_reversed()
+        || stock.axis().dot(bore.axis()).abs() > Tolerance::new().angular
+    {
+        return Ok(());
+    }
+    let x = stock
+        .axis()
+        .cross(bore.axis())
+        .normalize()?
+        .cross(stock.axis());
+    let d = bore.origin() - stock.origin();
+    let foot = d - bore.axis() * (d.dot(x) / bore.axis().dot(x));
+    let clearance = end_clearance(topo, outer, stock, foot)?.unwrap_or(0.0);
+    check_ends(
+        stock,
+        bore,
+        clearance,
+        x,
+        radius,
+        stripe.spine.edges()[0],
+        current,
+    )
 }

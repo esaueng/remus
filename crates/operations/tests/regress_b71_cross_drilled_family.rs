@@ -618,3 +618,52 @@ fn transverse_bore_offset_and_cap_clearance() {
         before
     );
 }
+
+#[test]
+fn saddle_fold_refuses_atomically() {
+    let (mut topo, solid) = drilled_shaft(3.0, 12.0, 1.0, 0.0);
+    let rim = first_cylinder_rim(&topo, solid);
+    let before = remus_io::arena_io::serialize_solid(&topo, solid).unwrap();
+    let result = remus_operations::blend_ops::fillet_v2(&mut topo, solid, &[rim], 0.878);
+    assert!(result.is_err(), "accepted folded saddle");
+    assert_eq!(
+        before,
+        remus_io::arena_io::serialize_solid(&topo, solid).unwrap()
+    );
+}
+
+#[test]
+fn cap_and_bore_setbacks_must_fit_together() {
+    use remus_topology::edge::EdgeCurve;
+    let (topo, solid) = drilled_shaft(3.0, 2.7, 1.0, 0.0);
+    let rim = first_cylinder_rim(&topo, solid);
+    let cap = remus_topology::explorer::solid_edges(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&id| {
+            matches!(topo.edge(id).unwrap().curve(), EdgeCurve::Circle(c) if c.center().z() > 2.6)
+        })
+        .unwrap();
+    let before = remus_io::arena_io::serialize_solid(&topo, solid).unwrap();
+    for edges in [[cap, rim], [rim, cap]] {
+        let mut live = topo.clone();
+        let result = remus_operations::blend_ops::fillet_v2(&mut live, solid, &edges, 0.25);
+        let err = result.err().expect("accepted overlapping cap and bore");
+        assert!(
+            matches!(
+                err,
+                remus_operations::OperationsError::Blend(
+                    remus_operations::blend_ops::BlendError::CliffEncountered { .. }
+                )
+            ),
+            "{edges:?}: {err}"
+        );
+        assert_eq!(
+            before,
+            remus_io::arena_io::serialize_solid(&live, solid).unwrap()
+        );
+        // The same two setbacks at 0.15 leave a 0.05 strip of shaft wall.
+        remus_operations::blend_ops::fillet_v2(&mut live, solid, &edges, 0.15)
+            .expect("separated cap and bore");
+    }
+}
