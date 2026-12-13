@@ -3947,7 +3947,17 @@ fn curve_distance(curve: &crate::nurbs::curve::NurbsCurve, point: Point3) -> f64
 /// `ŵ = a₁ × a₂ / |a₁ × a₂|`, which are their minor-axis ends. The ordered
 /// roots of the sampled quadratic swap branches there, so the sampled path
 /// cannot carry them; each ellipse is returned whole and exact as a rational
-/// quadratic NURBS. `None` for unequal radii, parallel axes, or skew axes.
+/// quadratic NURBS.
+///
+/// Only true crossings take this arm: radii equal to a few ulps, axes
+/// meeting to a few ulps of the pair's scale, and every sample within
+/// [`CYL_CYL_FIT_TARGET`] of both walls. Nearly equal radii or skew axes
+/// split the crossings into separate loops, which the sampled path answers
+/// or refuses. The crossing point is anchored on the origin nearer to it,
+/// with cross-product line parameters, and each semi-major is `r / sin` of
+/// the angle between its major axis (a half-angle bisector of the axes) and
+/// the axes, read as a cross-product length, so neither cancels at small
+/// angles or far origins. `None` otherwise.
 /// The public [`exact_cylinder_cylinder`] arm stays perpendicular-only.
 fn equal_radius_crossing_ellipses(
     c1: &CylindricalSurface,
@@ -3957,26 +3967,39 @@ fn equal_radius_crossing_ellipses(
     let cross = a1.cross(a2);
     let cross_sq = cross.length_squared();
     let r = c1.radius();
-    if cross_sq < 1e-12 || (r - c2.radius()).abs() > 1e-9 * r.max(c2.radius()) {
+    if cross_sq < 1e-12 || (r - c2.radius()).abs() > 4.0 * f64::EPSILON * r.max(c2.radius()) {
         return Ok(None);
     }
     let cross_len = cross_sq.sqrt();
-    let delta = c1.origin() - c2.origin();
+    let w = cross * (1.0 / cross_len);
+    let delta = c2.origin() - c1.origin();
     let delta = Vec3::new(delta.x(), delta.y(), delta.z());
-    if delta.dot(cross).abs() / cross_len > 1e-9 * r {
+    // Skew guard: the axis lines must meet to rounding of the pair's scale.
+    if delta.dot(w).abs() > 64.0 * f64::EPSILON * (r + delta.length()) {
         return Ok(None);
     }
-    // Crossing point: the closest point on axis 1 to axis 2.
-    let b = a1.dot(a2);
-    let p0 = c1.origin() + a1 * ((b * delta.dot(a2) - delta.dot(a1)) / cross_sq);
-    let w = cross * (1.0 / cross_len);
+    // Crossing point, from whichever origin lies nearer to it: the line
+    // parameters `((o₂ − o₁) × a₂)·(a₁ × a₂) / |a₁ × a₂|²` and its mirror
+    // carry no `1 − (a₁·a₂)²` cancellation.
+    let t1 = delta.cross(a2).dot(cross) / cross_sq;
+    let t2 = delta.cross(a1).dot(cross) / cross_sq;
+    let p0 = if t1.abs() <= t2.abs() {
+        c1.origin() + a1 * t1
+    } else {
+        c2.origin() + a2 * t2
+    };
+    let off = |c: &CylindricalSurface, p: Point3| {
+        let q = p - c.origin();
+        ((q - c.axis() * q.dot(c.axis())).length() - c.radius()).abs()
+    };
     let mut curves = Vec::with_capacity(2);
-    for normal in [a1 - a2, a1 + a2] {
-        let n = normal * (1.0 / normal.length());
-        let major = n.cross(w);
-        let along = major.dot(a1);
-        let semi_major = r / along.mul_add(-along, 1.0).sqrt();
-        let (ma, mb) = (major * semi_major, w * r);
+    // Plane normal `a₁ − a₂` has major axis along `a₁ + a₂`, and vice versa;
+    // signs keep the orientation `n̂ × ŵ` of each plane.
+    for (sum, sign) in [(a1 + a2, -1.0), (a1 - a2, 1.0)] {
+        let major = sum * (sign / sum.length());
+        // `sin` of the half-angle between this bisector and the axes.
+        let sine = 0.5 * (major.cross(a1).length() + major.cross(a2).length());
+        let (ma, mb) = (major * (r / sine), w * r);
         let control_points = vec![
             p0 + ma,
             p0 + ma + mb,
@@ -3995,18 +4018,27 @@ fn equal_radius_crossing_ellipses(
             0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
         ];
         let curve = crate::nurbs::curve::NurbsCurve::new(2, knots, control_points, weights)?;
-        #[allow(clippy::cast_precision_loss)]
-        let points = (0..=128)
-            .map(|k| {
-                let theta = TAU * k as f64 / 128.0;
-                let p = p0 + ma * theta.cos() + mb * theta.sin();
-                IntersectionPoint {
-                    point: p,
-                    param1: c1.project_point(p),
-                    param2: c2.project_point(p),
-                }
-            })
-            .collect();
+        let mut points = Vec::with_capacity(129);
+        for k in 0..=128_u32 {
+            // Quarter turns are exact, so the crossings `p0 ± r·ŵ` are
+            // sample points even where the semi-major dwarfs `r`.
+            let theta = TAU * f64::from(k % 32) / 128.0;
+            let (cos, sin) = match k / 32 % 4 {
+                0 => (theta.cos(), theta.sin()),
+                1 => (-theta.sin(), theta.cos()),
+                2 => (-theta.cos(), -theta.sin()),
+                _ => (theta.sin(), -theta.cos()),
+            };
+            let p = p0 + ma * cos + mb * sin;
+            if off(c1, p).max(off(c2, p)) > CYL_CYL_FIT_TARGET {
+                return Ok(None);
+            }
+            points.push(IntersectionPoint {
+                point: p,
+                param1: c1.project_point(p),
+                param2: c2.project_point(p),
+            });
+        }
         curves.push(IntersectionCurve { curve, points });
     }
     Ok(Some(curves))
@@ -7243,6 +7275,175 @@ mod tests {
             }
             planes_hit.sort_unstable();
             assert_eq!(planes_hit, [0, 1], "one ellipse per plane");
+        }
+    }
+
+    /// Largest distance from either wall over the curve (4000 evaluations)
+    /// and its sample points, measured as `|q − a(q·a)| − r`.
+    fn crossing_wall_error(
+        first: &CylindricalSurface,
+        second: &CylindricalSurface,
+        c: &IntersectionCurve,
+    ) -> f64 {
+        use crate::traits::ParametricCurve;
+        let off = |cyl: &CylindricalSurface, p: Point3| {
+            let q = p - cyl.origin();
+            ((q - cyl.axis() * q.dot(cyl.axis())).length() - cyl.radius()).abs()
+        };
+        let (t0, t1) = c.curve.domain();
+        (0..=4000)
+            .map(|i| {
+                ParametricCurve::evaluate(&c.curve, (t1 - t0).mul_add(f64::from(i) / 4000.0, t0))
+            })
+            .chain(c.points.iter().map(|ip| ip.point))
+            .map(|p| off(first, p).max(off(second, p)))
+            .fold(0.0_f64, f64::max)
+    }
+
+    /// Radii 10000 and 10000.000009 at 10° with axes through the origin pass
+    /// a relative `1e-9` equality test, but the section is two disjoint loops:
+    /// the crossing ellipses stayed 9e-6 from the wider wall. Only true equal
+    /// radii take the shortcut; the public answer stays on both walls or
+    /// refuses.
+    #[test]
+    fn nearly_equal_radii_never_take_the_crossing_shortcut() {
+        let tilt = 10.0_f64.to_radians();
+        let z_axis = CylindricalSurface::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            10_000.0,
+        )
+        .unwrap();
+        let tilted = CylindricalSurface::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(tilt.sin(), 0.0, tilt.cos()),
+            10_000.000_009,
+        )
+        .unwrap();
+        for (first, second) in [(&z_axis, &tilted), (&tilted, &z_axis)] {
+            assert!(
+                equal_radius_crossing_ellipses(first, second)
+                    .unwrap()
+                    .is_none()
+            );
+            if let Ok(curves) = intersect_analytic_analytic(
+                AnalyticSurface::Cylinder(first),
+                AnalyticSurface::Cylinder(second),
+                32,
+            ) {
+                for c in &curves {
+                    let worst = crossing_wall_error(first, second, c);
+                    assert!(worst <= CYL_CYL_FIT_TARGET, "off the walls by {worst:e}");
+                }
+            }
+        }
+    }
+
+    /// Equal-radius axes `1e-9` apart in the skew direction at radius 5,
+    /// inside the old `1e-9·r` gate, do not meet: the crossing shortcut is
+    /// limited to axes meeting to rounding of the pair's scale.
+    #[test]
+    fn skew_equal_radius_axes_never_take_the_crossing_shortcut() {
+        let tilt = 10.0_f64.to_radians();
+        let z_axis =
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 5.0)
+                .unwrap();
+        let skew = CylindricalSurface::new(
+            Point3::new(0.0, 1e-9, 0.0),
+            Vec3::new(tilt.sin(), 0.0, tilt.cos()),
+            5.0,
+        )
+        .unwrap();
+        for (first, second) in [(&z_axis, &skew), (&skew, &z_axis)] {
+            assert!(
+                equal_radius_crossing_ellipses(first, second)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    /// Radius-5 axes `z` and `(s, 0, √(1 − s²))`, `s = 1.01e-6`, with origins
+    /// one unit along each axis from their crossing at the origin. The
+    /// semi-major `r / √(1 − (m̂·a₁)²)` cancelled to 1.29e-3 off the walls;
+    /// read as `r / |m̂ × a|` the ellipses stay on both walls and through the
+    /// crossings `(0, ±5, 0)`, in both orders.
+    #[test]
+    fn equal_radius_crossing_at_a_tiny_angle_stays_on_both_walls() {
+        let s = 1.01e-6_f64;
+        let tilt = Vec3::new(s, 0.0, s.mul_add(-s, 1.0).sqrt());
+        let z_axis =
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, 1.0), 5.0)
+                .unwrap();
+        let tilted = CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0) + tilt, tilt, 5.0).unwrap();
+        let crossings = [Point3::new(0.0, 5.0, 0.0), Point3::new(0.0, -5.0, 0.0)];
+        for (first, second) in [(&z_axis, &tilted), (&tilted, &z_axis)] {
+            let curves = equal_radius_crossing_ellipses(first, second)
+                .unwrap()
+                .expect("true crossing");
+            assert_eq!(curves.len(), 2);
+            for c in &curves {
+                let worst = crossing_wall_error(first, second, c);
+                assert!(worst <= CYL_CYL_FIT_TARGET, "off the walls by {worst:e}");
+                for &x in &crossings {
+                    let miss = c
+                        .points
+                        .iter()
+                        .map(|ip| (ip.point - x).length())
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(miss < 1e-9, "misses the crossing {x:?} by {miss:e}");
+                }
+            }
+            let public = intersect_analytic_analytic(
+                AnalyticSurface::Cylinder(first),
+                AnalyticSurface::Cylinder(second),
+                32,
+            )
+            .unwrap();
+            assert_eq!(public.len(), 2);
+        }
+    }
+
+    /// Radius-5 axes `z` through `(0, 0, 1e8)` and `(s, 0, √(1 − s²))`,
+    /// `s = 1e-4`, through the origin cross at the origin, so the crossings
+    /// are `(0, ±5, 0)`. The `1 − (a₁·a₂)²` line parameter put them at
+    /// `z ≈ 2.98` with `z` first; anchored on the nearer origin with
+    /// cross-product parameters, both orders hit them.
+    #[test]
+    fn equal_radius_crossing_far_from_one_origin_keeps_the_crossings() {
+        let s = 1e-4_f64;
+        let z_axis =
+            CylindricalSurface::new(Point3::new(0.0, 0.0, 1e8), Vec3::new(0.0, 0.0, 1.0), 5.0)
+                .unwrap();
+        let tilted = CylindricalSurface::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(s, 0.0, s.mul_add(-s, 1.0).sqrt()),
+            5.0,
+        )
+        .unwrap();
+        let crossings = [Point3::new(0.0, 5.0, 0.0), Point3::new(0.0, -5.0, 0.0)];
+        for (first, second) in [(&z_axis, &tilted), (&tilted, &z_axis)] {
+            let curves = intersect_analytic_analytic(
+                AnalyticSurface::Cylinder(first),
+                AnalyticSurface::Cylinder(second),
+                32,
+            )
+            .unwrap();
+            assert_eq!(curves.len(), 2);
+            for c in &curves {
+                let worst = crossing_wall_error(first, second, c);
+                assert!(worst <= CYL_CYL_FIT_TARGET, "off the walls by {worst:e}");
+                for &x in &crossings {
+                    let miss = c
+                        .points
+                        .iter()
+                        .map(|ip| (ip.point - x).length())
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(miss < 1e-9, "misses the crossing {x:?} by {miss:e}");
+                    let miss = curve_distance(&c.curve, x);
+                    assert!(miss < 1e-9, "curve misses the crossing {x:?} by {miss:e}");
+                }
+            }
         }
     }
 
