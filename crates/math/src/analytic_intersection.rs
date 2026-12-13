@@ -4405,10 +4405,11 @@ fn two_product(a: f64, b: f64) -> [f64; 2] {
 /// far from the origin cannot hide a resolved offset, and a rounding-level
 /// skew counts as skew.
 ///
-/// A product is exact only while its rounding error stays representable:
-/// `None` (undecided) when any product of nonzero factors falls below
-/// `2⁻⁹⁶⁰` or above `2¹⁰⁰⁰`, or an origin difference overflows, so an
-/// underflowed offset is never read as zero.
+/// A product is exact only while its rounding error stays representable.
+/// Terms whose origin difference is zero are skipped as exactly zero;
+/// otherwise the result is `None` (undecided) when any product of nonzero
+/// factors falls below `2⁻⁹⁶⁰` or above `2¹⁰⁰⁰`, or an origin difference
+/// overflows, so an underflowed offset is never read as zero.
 fn axes_coplanarity(o1: Point3, a1: Vec3, o2: Point3, a2: Vec3) -> Option<bool> {
     let two_diff = |x: f64, y: f64| {
         let d = x - y;
@@ -4451,6 +4452,12 @@ fn axes_coplanarity(o1: Point3, a1: Vec3, o2: Point3, a2: Vec3) -> Option<bool> 
         expansion = next;
     };
     for i in 0..3 {
+        // A zero origin difference (both parts) makes this term exactly
+        // zero, whatever its direction products; skipping it keeps their
+        // range check from refusing a provably zero product.
+        if delta[i].iter().all(|d| d.abs() <= 0.0) {
+            continue;
+        }
         // `(a₁ × a₂)ᵢ = u_j·v_k − u_k·v_j` for the cyclic `(i, j, k)`.
         let (j, k) = ((i + 1) % 3, (i + 2) % 3);
         for (sign, x, y) in [(1.0, u[j], v[k]), (-1.0, u[k], v[j])] {
@@ -8096,6 +8103,67 @@ mod tests {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Radius-5 cylinders through one origin with axes
+    /// `(f64::from_bits(1), 0, 1)` and `(1e-4, 0, √(1 − 1e-8))`: the axes
+    /// meet at the origin, so the triple product is exactly zero, but the
+    /// subnormal direction product (checked before its zero origin
+    /// multiplier) left the predicate undecided and both orders refused. The
+    /// zero origin difference now skips its terms: both orders return the two
+    /// exact crossing ellipses through `(0, ±5, 0)`, while a nonzero
+    /// subnormal skew stays undecided.
+    #[test]
+    fn shared_origin_with_a_subnormal_direction_keeps_both_ellipses() {
+        let s = 1e-4_f64;
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let near_z = Vec3::new(f64::from_bits(1), 0.0, 1.0);
+        let tilt = Vec3::new(s, 0.0, s.mul_add(-s, 1.0).sqrt());
+        let first_axis = CylindricalSurface::new(origin, near_z, 5.0).unwrap();
+        let tilted = CylindricalSurface::new(origin, tilt, 5.0).unwrap();
+        assert_eq!(
+            axes_coplanarity(origin, first_axis.axis(), origin, tilted.axis()),
+            Some(true)
+        );
+        let skew = Point3::new(0.0, f64::from_bits(1), 0.0);
+        assert_eq!(
+            axes_coplanarity(origin, first_axis.axis(), skew, tilted.axis()),
+            None
+        );
+        let crossings = [Point3::new(0.0, 5.0, 0.0), Point3::new(0.0, -5.0, 0.0)];
+        for (first, second) in [(&first_axis, &tilted), (&tilted, &first_axis)] {
+            assert!(
+                equal_radius_crossing_ellipses(first, second)
+                    .unwrap()
+                    .is_some()
+            );
+            let curves = intersect_analytic_analytic(
+                AnalyticSurface::Cylinder(first),
+                AnalyticSurface::Cylinder(second),
+                32,
+            )
+            .unwrap();
+            assert_eq!(curves.len(), 2, "two ellipses");
+            for c in &curves {
+                let worst = crossing_wall_error(first, second, c);
+                assert!(worst <= CYL_CYL_FIT_TARGET, "off the walls by {worst:e}");
+                for &x in &crossings {
+                    let miss = c
+                        .points
+                        .iter()
+                        .map(|ip| (ip.point - x).length())
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(miss < 1e-9, "misses {x:?} by {miss:e}");
+                    let miss = curve_distance(&c.curve, x);
+                    assert!(miss < 1e-9, "curve misses {x:?} by {miss:e}");
+                }
+                for ip in &c.points {
+                    let p1 = first.evaluate(ip.param1.0, ip.param1.1);
+                    let p2 = second.evaluate(ip.param2.0, ip.param2.1);
+                    assert!((p1 - ip.point).length() < 1e-9 && (p2 - ip.point).length() < 1e-9);
                 }
             }
         }
