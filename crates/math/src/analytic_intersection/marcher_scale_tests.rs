@@ -597,3 +597,46 @@ fn twin_loops_closer_than_a_step_both_survive() {
         }
     }
 }
+
+/// Merging nearby seeds costs no corrections. A band of a thin torus tube
+/// seeded on a fine grid gives hundreds of corrected seeds on one loop;
+/// telling them apart by walking between each pair (as `c3fe3c67` did) ran
+/// 13.6 times the corrections of `51e96110` at grid 32 and 17 times at grid
+/// 128 for the same loop. The march's work stays within a quarter over that
+/// earlier count on both grids.
+#[test]
+fn merging_nearby_seeds_costs_no_corrections() {
+    let cylinder = CylindricalSurface::new(
+        Point3::new(0.003_75, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        0.1,
+    )
+    .unwrap();
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let torus = ToroidalSurface::new(origin, 0.1, 0.0125).unwrap();
+    // Corrections `51e96110` ran for this loop at each grid.
+    for (grid, before) in [(32, 1339_u64), (128, 16_699)] {
+        let label = format!("grid {grid}");
+        CORRECTOR_CALLS.with(|c| c.set(0));
+        let curves = intersect_analytic_analytic_bounded(
+            AnalyticSurface::Cylinder(&cylinder),
+            AnalyticSurface::Torus(&torus),
+            grid,
+            Some((0.003_75, 0.015)),
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let calls = CORRECTOR_CALLS.with(std::cell::Cell::get);
+        assert_one_closed_loop(
+            &curves,
+            |p| (p.x() - 0.003_75).hypot(p.y()) - 0.1,
+            |p| torus_gap(p, origin, 0.1, 0.0125),
+            1e-9,
+            &label,
+        );
+        assert!(
+            calls * 4 <= before * 5,
+            "{label}: {calls} corrections, {before} before"
+        );
+    }
+}

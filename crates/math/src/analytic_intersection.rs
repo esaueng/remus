@@ -2527,6 +2527,34 @@ fn passes_seed(
     (seed - foot).length() < 0.25 * length_sq.sqrt()
 }
 
+/// The carriers' unit normals and the section's unit tangent `na x nb` at a
+/// section point, or `None` where the carriers are tangent there.
+fn seed_frame(na: Vec3, nb: Vec3) -> Option<[Vec3; 3]> {
+    let (la, lb) = (na.length(), nb.length());
+    if la <= 0.0 || lb <= 0.0 {
+        return None;
+    }
+    let (na, nb) = (na * (1.0 / la), nb * (1.0 / lb));
+    let t = na.cross(nb);
+    let lt = t.length();
+    (lt > 1e-10).then(|| [na, nb, t * (1.0 / lt)])
+}
+
+/// Whether two nearby section points can be one branch: each carrier's
+/// normal, and the section's oriented tangent, within 20 degrees at both.
+/// Two distinct branches close together differ in one of them: the top and
+/// bottom of a thin torus tube face opposite ways, and the facing arcs of
+/// two loops that nearly touch run opposite ways (the difference of the
+/// carriers changes sign across the gap between them). Tangent carriers
+/// (no frame) are never merged.
+fn compatible_frames(kept: Option<[Vec3; 3]>, seed: Option<[Vec3; 3]>) -> bool {
+    let (Some(kept), Some(seed)) = (kept, seed) else {
+        return false;
+    };
+    let near = 20.0_f64.to_radians().cos();
+    kept.iter().zip(&seed).all(|(x, y)| x.dot(*y) >= near)
+}
+
 /// Distance from `seed` to an accepted fitted section curve, searched near
 /// the fit sample closest to it: over the spans either side of that sample
 /// (and, on a closed curve, either side of the seam its first and last
@@ -2832,11 +2860,16 @@ pub fn intersect_analytic_analytic_hinted(
     // one tube diameter apart, and a merge radius of ten steps (0.05 at unit
     // size) swallowed one loop of a 0.014 tube, a radius of one step (4e-3)
     // one of a 1.25e-3 tube's. Two section points are one branch when a
-    // bounded walk along the section joins them (`walk_section`) or, after a
-    // fit, when one lies on the other's fitted curve (`distance_to_fit`),
+    // bounded walk along the section joins them (`walk_section`, run only
+    // from an open end, after a fit) or, after a fit, when one lies on the
+    // other's fitted curve (`distance_to_fit`),
     // each to `branch_tolerance`: a thousandth of a step, never under ten
-    // times the linear tolerance seeds are corrected to. Corrected seeds a
-    // step apart or closer that one walk joins are one seed.
+    // times the linear tolerance seeds are corrected to. Before marching,
+    // corrected seeds a step apart or closer are one seed only when both
+    // carriers' normals and the section's oriented tangent agree at both
+    // (`compatible_frames`): no walk, so merging costs no corrections. That
+    // only thins the march list; a seed it keeps that lies on a loop already
+    // fitted is retired after that fit, before it would be marched.
     let branch_tolerance = (1e-3 * march_step).max(10.0 * Tolerance::new().linear);
     let same_branch = |from: Point3, to: Point3| {
         walk_section(
@@ -2856,6 +2889,7 @@ pub fn intersect_analytic_analytic_hinted(
         )
     };
     let mut unique_seeds = Vec::new();
+    let mut seed_frames: Vec<Option<[Vec3; 3]>> = Vec::new();
     for coarse in &seeds {
         let point = correct_to_intersection(
             &a,
@@ -2880,13 +2914,17 @@ pub fn intersect_analytic_analytic_hinted(
             continue;
         }
         let seed = &(point, pa, pb);
-        let dominated = unique_seeds
-            .iter()
-            .any(|s: &(Point3, (f64, f64), (f64, f64))| {
-                (s.0 - seed.0).length() <= march_step && same_branch(s.0, seed.0)
-            });
+        let frame = seed_frame(norm_a(pa.0, pa.1), norm_b(pb.0, pb.1));
+        let dominated =
+            unique_seeds
+                .iter()
+                .zip(&seed_frames)
+                .any(|(s, kept): (&(Point3, _, _), &_)| {
+                    (s.0 - seed.0).length() <= march_step && compatible_frames(*kept, frame)
+                });
         if !dominated {
             unique_seeds.push(*seed);
+            seed_frames.push(frame);
         }
     }
 
@@ -4664,6 +4702,12 @@ fn algebraic_sphere_sphere(
     Ok(vec![IntersectionCurve { curve, points }])
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Corrections run on this thread, so tests can bound a march's work.
+    pub(crate) static CORRECTOR_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Newton correction: project a point back onto the intersection curve
 /// of two analytic surfaces. Solves the 3×3 system:
 ///   δ · na = -da  (eliminate distance to surface A)
@@ -4684,6 +4728,8 @@ fn correct_to_intersection(
     v_range_b: (f64, f64),
     max_iters: usize,
 ) -> Point3 {
+    #[cfg(test)]
+    CORRECTOR_CALLS.with(|c| c.set(c.get() + 1));
     let mut p = point;
     for _ in 0..max_iters {
         let (ua, va) = project_analytic(a, p, u_range_a, v_range_a);
