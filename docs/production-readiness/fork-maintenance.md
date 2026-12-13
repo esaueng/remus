@@ -36,6 +36,32 @@ signing/provenance, rollback, and yanking authority are established. The
 project and its first-party packages are Apache-2.0-only; contributions use the
 same inbound license.
 
+### Package names
+
+Remus will publish under these names. None has been published yet.
+
+| Registry | Names | Note |
+|----------|-------|------|
+| crates.io | `remus-kernel` (the `crates/remus` facade, imported as `remus`) | `remus` belongs to an unrelated crate, so the facade's package is renamed and its library keeps the name `remus` |
+| crates.io | `remus-math`, `remus-geometry`, `remus-topology`, `remus-algo`, `remus-blend`, `remus-check`, `remus-heal`, `remus-offset`, `remus-sketch`, `remus-operations`, `remus-io`, `remus-render`, `remus-wasm`, `remus-wasm-io` | the workspace crates under their own names |
+| npm | `@esaueng/remus`, `@esaueng/remus-io` | the kernel and translator packages built from `crates/wasm/pkg` and `crates/wasm-io/pkg`, under the project's npm organization `esaueng` (created 2026-12-12); the build still names them `remus-wasm` and `remus-wasm-io` until the first release renames them |
+
+On 2026-12-12 crates.io returned 404 for every crate name above, and npm for
+both scoped names. Only members of the `esaueng` organization can publish under
+its scope; the unscoped `remus` on npm is an unrelated package. A name is held
+only once this project publishes a working package under it, and nothing is
+published only to hold a name: npm's dispute policy treats packages and
+organizations with no genuine function as squatting, and crates.io's usage
+policy does the same for crates. The project has one named maintainer, who
+owns the `esaueng` npm organization; publishing requires that account's
+two-factor authentication, and its recovery codes are kept somewhere other than
+the account itself.
+
+Renaming the npm packages to the scoped names is one change: the package
+specifications and publish targets in `xtask/src/wasm.rs`, the consumer
+lookups in `scripts/test-wasm-tarball-consumer.mjs` and the smoke tests, and a
+shared version above the last committed snapshot.
+
 The manual `Build OpenZCAD WASM Candidate` workflow is validation-only: it
 builds and uploads a short-lived workflow artifact, but cannot push commits or
 create releases. The checked-in `crates/wasm/pkg` directory remains a frozen

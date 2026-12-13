@@ -12,7 +12,7 @@
 //! an ignored test that starts passing:
 //!
 //! ```text
-//! cargo test --profile ci-test -p remus --test bracket_campaign -- --ignored
+//! cargo test --profile ci-test -p remus-kernel --test bracket_campaign -- --ignored
 //! ```
 //!
 //! `current_refusals_are_typed_and_atomic` pins today's refusal codes. When a

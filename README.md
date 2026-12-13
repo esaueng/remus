@@ -401,9 +401,9 @@ has to be established first; the gate is documented in
 
 Two consequences worth stating plainly:
 
-- A `remus-wasm` package on npm does **not** come from this repository. It
-  belongs to the historical upstream line, which is no longer permissively
-  licensed. Installing it does not get you this kernel.
+- No package on npm comes from this repository yet. Its packages will be
+  published as `@esaueng/remus` and `@esaueng/remus-io`; anything published
+  under another name, such as an unscoped `remus-wasm`, is not this kernel.
 - The checked-in `crates/wasm/pkg` (kernel) and `crates/wasm-io/pkg`
   (file-format translators) directories are frozen compatibility snapshots
   for an existing consumer that installs them by git path, pinned to one
@@ -415,11 +415,13 @@ Until packages exist, build from source.
 
 ```toml
 [dependencies]
-remus = { git = "https://github.com/esaueng/remus" }
+remus = { git = "https://github.com/esaueng/remus", package = "remus-kernel" }
 ```
 
 Pin a revision (`rev = "..."`) for anything you intend to reproduce: no
-first-party package has been published yet, and `main` moves.
+first-party package has been published yet, and `main` moves. The facade
+package is named `remus-kernel` (the `remus` crate on crates.io is an unrelated
+project); its library is still imported as `remus`.
 
 The [Remus versioning policy](docs/VERSIONING.md) defines the
 `YYYY.RELEASE.PATCH` numbers in source manifests and future releases. A version

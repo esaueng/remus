@@ -8,7 +8,7 @@
 //! compared with the cold one vertex for vertex.
 //!
 //! Run with
-//! `cargo run --profile profiling -p remus --example tessellation_reuse_perf -- [step] [distance] [area]`.
+//! `cargo run --profile profiling -p remus-kernel --example tessellation_reuse_perf -- [step] [distance] [area]`.
 //! `TESS_DEFLECTION`, `TESS_ANGULAR` and `TESS_REPEAT` override the display
 //! tolerances (0.0148, 0.06) and the repeat count (3); `TESS_PROFILE_WARM=n`
 //! only times n warm source meshes (for a profiler).

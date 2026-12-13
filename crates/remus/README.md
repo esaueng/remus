@@ -36,5 +36,5 @@ Runnable workflows live in `examples/`:
 - `browser_parity` replays the native equivalent of the committed WASM
   cross-drilled-shaft contract fixture.
 
-Run one with `cargo run -p remus --example bracket` or pin all three with
-`cargo test -p remus --examples`.
+Run one with `cargo run -p remus-kernel --example bracket` or pin all three with
+`cargo test -p remus-kernel --examples`.

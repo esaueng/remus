@@ -2,10 +2,16 @@
 description = "Native Rust facade for the Remus exact B-Rep modeling kernel"
 edition.workspace = true
 license.workspace = true
-name = "remus"
+name = "remus-kernel"
 repository.workspace = true
 rust-version.workspace = true
 version = "2026.1.0"
+
+# Published as `remus-kernel` (the `remus` name on crates.io belongs to
+# another project); the library keeps the name `remus`, so `use remus::...`
+# and the workspace dependency key are unchanged.
+[lib]
+name = "remus"
 
 [dependencies]
 remus-check.workspace = true

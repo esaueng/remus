@@ -5,7 +5,7 @@
 //! kernel stage the application path touches.
 //!
 //! Run with
-//! `cargo run --profile profiling -p remus --example offset_face_perf -- [step] [distance] [area]`.
+//! `cargo run --profile profiling -p remus-kernel --example offset_face_perf -- [step] [distance] [area]`.
 
 #![allow(
     clippy::print_stdout,

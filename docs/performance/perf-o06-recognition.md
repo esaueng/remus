@@ -199,7 +199,7 @@ native 154–180 ms and 75–81 ms over two interleaved rounds at higher load.
 ## Reproduce
 
 ```sh
-cargo build --profile profiling -p remus --example recognition_perf
+cargo build --profile profiling -p remus-kernel --example recognition_perf
 RECOG_PERF_RUNS=5 RECOG_PERF_DUMP=/tmp/o06 \
   target/profiling/examples/recognition_perf \
   crates/io/tests/data/shapr3d_hammer_holder.step 0.08

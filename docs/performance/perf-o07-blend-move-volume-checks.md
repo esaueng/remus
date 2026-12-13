@@ -111,7 +111,7 @@ same evaluator. Both are the next row, not this one.
 ## Reproduce
 
 ```sh
-cargo build --profile profiling -p remus --example offset_face_perf
+cargo build --profile profiling -p remus-kernel --example offset_face_perf
 BK_VOL_TRACE=1 OFFSET_PERF_ONLY_MOVE=5 \
   target/profiling/examples/offset_face_perf \
   crates/io/tests/data/shapr3d_hammer_holder.step -6 1045.93
