@@ -3175,11 +3175,24 @@ fn try_algebraic_intersection(
             if let Some(curves) = equal_radius_crossing_ellipses(c1, c2)? {
                 return Ok(Some(curves));
             }
+            // Pairs near an equal-radius crossing (the band a tolerance-based
+            // crossing test once accepted) have walls nearly tangent where
+            // their loops pass closest; there a fit within the target of both
+            // walls can still round the section by 1e-3. Their sampled
+            // sections must lie on the section itself, or are refused.
+            let near_crossing = near_equal_radius_crossing(c1, c2);
+            let qualified = |curves: &[IntersectionCurve]| {
+                !near_crossing || on_cylinder_section(c1, c2, curves)
+            };
             for fit in [CylCylFit::Direct, CylCylFit::Stable] {
-                if let Some(curves) = sample_cylinder_cylinder(c1, c2, fit)? {
+                if let Some(curves) = sample_cylinder_cylinder(c1, c2, fit)?
+                    && qualified(&curves)
+                {
                     return Ok(Some(curves));
                 }
-                if let Some(mut curves) = sample_cylinder_cylinder(c2, c1, fit)? {
+                if let Some(mut curves) = sample_cylinder_cylinder(c2, c1, fit)?
+                    && qualified(&curves)
+                {
                     for curve in &mut curves {
                         for point in &mut curve.points {
                             std::mem::swap(&mut point.param1, &mut point.param2);
@@ -4300,6 +4313,81 @@ fn curve_distance(curve: &crate::nurbs::curve::NurbsCurve, point: Point3) -> f64
     dist(f64::midpoint(lo, hi)).min(dist(at(nearest)))
 }
 
+/// Whether `c1` and `c2` lie near an equal-radius crossing: non-parallel
+/// axes, radii within `1e-9` relative and axes within `1e-9·r` of meeting,
+/// the band the crossing shortcut once took by tolerance. Only selects pairs
+/// whose sampled sections are checked against the section itself
+/// ([`on_cylinder_section`]); it never decides a crossing.
+fn near_equal_radius_crossing(c1: &CylindricalSurface, c2: &CylindricalSurface) -> bool {
+    let cross = c1.axis().cross(c2.axis());
+    let cross_sq = cross.length_squared();
+    let r = c1.radius().max(c2.radius());
+    if cross_sq < 1e-12 || (c1.radius() - c2.radius()).abs() > 1e-9 * r {
+        return false;
+    }
+    let delta = c2.origin() - c1.origin();
+    let delta = Vec3::new(delta.x(), delta.y(), delta.z());
+    delta.dot(cross).abs() / cross_sq.sqrt() <= 1e-9 * r
+}
+
+/// Distance from `p` to a point of the section of `c1` and `c2` reached by
+/// minimum-norm Gauss-Newton steps on both wall residuals, an upper bound
+/// on the distance to the section. `None` when the steps do not settle on
+/// both walls (walls tangent or nearly so along the way).
+fn distance_to_cylinder_section(
+    c1: &CylindricalSurface,
+    c2: &CylindricalSurface,
+    p: Point3,
+) -> Option<f64> {
+    let wall = |c: &CylindricalSurface, x: Point3| {
+        let q = x - c.origin();
+        let radial = q - c.axis() * q.dot(c.axis());
+        let len = radial.length();
+        (len - c.radius(), radial * (1.0 / len))
+    };
+    let settled = 1e-12 * c1.radius().max(c2.radius());
+    let mut x = p;
+    for _ in 0..64 {
+        let ((g1, n1), (g2, n2)) = (wall(c1, x), wall(c2, x));
+        if g1.abs().max(g2.abs()) <= settled {
+            return Some((x - p).length());
+        }
+        let c = n1.dot(n2);
+        let det = c.mul_add(-c, 1.0);
+        if det.is_nan() || det <= 1e-24 {
+            return None;
+        }
+        let alpha = c.mul_add(g2, -g1) / det;
+        let beta = c.mul_add(g1, -g2) / det;
+        x = x + n1 * alpha + n2 * beta;
+    }
+    None
+}
+
+/// Whether every point of `curves` (its samples and 8 evaluations per
+/// sample along the curve) lies within [`CYL_CYL_FIT_TARGET`] of the actual
+/// section of `c1` and `c2`, not merely of both walls: near tangency of the
+/// walls a fit can keep under the target from each while rounding the
+/// section by far more.
+fn on_cylinder_section(
+    c1: &CylindricalSurface,
+    c2: &CylindricalSurface,
+    curves: &[IntersectionCurve],
+) -> bool {
+    use crate::traits::ParametricCurve;
+    curves.iter().all(|c| {
+        let (t0, t1) = c.curve.domain();
+        let n = 8 * c.points.len().max(16);
+        #[allow(clippy::cast_precision_loss)]
+        let along = (0..=n).map(|i| {
+            ParametricCurve::evaluate(&c.curve, (t1 - t0).mul_add(i as f64 / n as f64, t0))
+        });
+        c.points.iter().map(|ip| ip.point).chain(along).all(|p| {
+            distance_to_cylinder_section(c1, c2, p).is_some_and(|d| d <= CYL_CYL_FIT_TARGET)
+        })
+    })
+}
+
 /// `a·b` as the exact pair `(product, rounding error)`.
 fn two_product(a: f64, b: f64) -> [f64; 2] {
     let p = a * b;
@@ -4315,9 +4403,13 @@ fn two_product(a: f64, b: f64) -> [f64; 2] {
 /// (Shewchuk's grow-expansion with zero elimination), which is zero only if
 /// all its components are. No tolerance stands in for equality: coordinates
 /// far from the origin cannot hide a resolved offset, and a rounding-level
-/// skew counts as skew. Exact barring underflow of the error terms, which
-/// needs inputs below about `1e-150`.
-fn axes_exactly_coplanar(o1: Point3, a1: Vec3, o2: Point3, a2: Vec3) -> bool {
+/// skew counts as skew.
+///
+/// A product is exact only while its rounding error stays representable:
+/// `None` (undecided) when any product of nonzero factors falls below
+/// `2⁻⁹⁶⁰` or above `2¹⁰⁰⁰`, or an origin difference overflows, so an
+/// underflowed offset is never read as zero.
+fn axes_coplanarity(o1: Point3, a1: Vec3, o2: Point3, a2: Vec3) -> Option<bool> {
     let two_diff = |x: f64, y: f64| {
         let d = x - y;
         let (xv, yv) = (d + y, d - x);
@@ -4328,6 +4420,17 @@ fn axes_exactly_coplanar(o1: Point3, a1: Vec3, o2: Point3, a2: Vec3) -> bool {
         two_diff(o2.y(), o1.y()),
         two_diff(o2.z(), o1.z()),
     ];
+    if delta.iter().flatten().any(|d| !d.is_finite()) {
+        return None;
+    }
+    // `a·b` exactly, or `None` where its rounding error would underflow or
+    // the product overflow.
+    let (tiny, huge) = (2.0_f64.powi(-960), 2.0_f64.powi(1000));
+    let exact_product = |a: f64, b: f64| {
+        let [p, e] = two_product(a, b);
+        let zero = a.abs() <= 0.0 || b.abs() <= 0.0;
+        (zero || (p.abs() >= tiny && p.abs() <= huge)).then_some([p, e])
+    };
     let (u, v) = ([a1.x(), a1.y(), a1.z()], [a2.x(), a2.y(), a2.z()]);
     let mut expansion: Vec<f64> = Vec::with_capacity(49);
     let mut grow = |b: f64| {
@@ -4351,16 +4454,16 @@ fn axes_exactly_coplanar(o1: Point3, a1: Vec3, o2: Point3, a2: Vec3) -> bool {
         // `(a₁ × a₂)ᵢ = u_j·v_k − u_k·v_j` for the cyclic `(i, j, k)`.
         let (j, k) = ((i + 1) % 3, (i + 2) % 3);
         for (sign, x, y) in [(1.0, u[j], v[k]), (-1.0, u[k], v[j])] {
-            for part in two_product(x, y) {
+            for part in exact_product(x, y)? {
                 for d in delta[i] {
-                    for term in two_product(d, sign * part) {
+                    for term in exact_product(d, sign * part)? {
                         grow(term);
                     }
                 }
             }
         }
     }
-    expansion.is_empty()
+    Some(expansion.is_empty())
 }
 
 /// Equal-radius cylinders whose axes cross, at any angle: the section is the
@@ -4372,8 +4475,8 @@ fn axes_exactly_coplanar(o1: Point3, a1: Vec3, o2: Point3, a2: Vec3) -> bool {
 /// cannot carry them; each ellipse is returned whole and exact as a rational
 /// quadratic NURBS.
 ///
-/// Only true crossings take this arm: bit-equal radii, axis lines that are
-/// exactly coplanar as stored ([`axes_exactly_coplanar`]), and every sample
+/// Only true crossings take this arm: bit-equal radii, axis lines decided
+/// exactly coplanar as stored ([`axes_coplanarity`]), and every sample
 /// within [`CYL_CYL_FIT_TARGET`] of both walls. Nearly equal radii or skew axes
 /// split the crossings into separate loops, which the sampled path answers
 /// or refuses. The crossing point is anchored on the origin nearer to it,
@@ -4396,7 +4499,7 @@ fn equal_radius_crossing_ellipses(
         return Ok(None);
     }
     let (o1, o2) = (c1.origin(), c2.origin());
-    if !axes_exactly_coplanar(o1, a1, o2, a2) {
+    if axes_coplanarity(o1, a1, o2, a2) != Some(true) {
         return Ok(None);
     }
     let cross_len = cross_sq.sqrt();
@@ -7776,12 +7879,59 @@ mod tests {
             .fold(0.0_f64, f64::max)
     }
 
+    /// Public answer for a pair near an equal-radius crossing that the
+    /// shortcut must not take: an explicit refusal, or non-empty loops that
+    /// lie on the actual section (not only on both walls) and pass through
+    /// no crossing `xs`. Never an empty success.
+    fn assert_near_crossing_refused_or_on_section(
+        first: &CylindricalSurface,
+        second: &CylindricalSurface,
+        crossings: &[Point3],
+        label: &str,
+    ) {
+        assert!(
+            equal_radius_crossing_ellipses(first, second)
+                .unwrap()
+                .is_none(),
+            "{label}: crossing shortcut"
+        );
+        match intersect_analytic_analytic(
+            AnalyticSurface::Cylinder(first),
+            AnalyticSurface::Cylinder(second),
+            32,
+        ) {
+            Err(MathError::ResourceLimitExceeded { .. }) => {}
+            Err(e) => panic!("{label}: unexpected error {e:?}"),
+            Ok(curves) => {
+                assert!(!curves.is_empty(), "{label}: empty success");
+                assert!(
+                    on_cylinder_section(first, second, &curves),
+                    "{label}: off the section"
+                );
+                for c in &curves {
+                    let worst = crossing_wall_error(first, second, c);
+                    assert!(
+                        worst <= CYL_CYL_FIT_TARGET,
+                        "{label}: off the walls {worst:e}"
+                    );
+                    let through = crossings
+                        .iter()
+                        .all(|&x| curve_distance(&c.curve, x) < 1e-9);
+                    assert!(!through, "{label}: through both crossings");
+                }
+            }
+        }
+    }
+
     /// Radii 10000 and 10000.000009 at 10° with axes through the origin pass
     /// a relative `1e-9` equality test, but the section is two disjoint loops:
-    /// the crossing ellipses stayed 9e-6 from the wider wall. Only true equal
-    /// radii take the shortcut; the public answer is the two loops, closed,
-    /// on both walls, each about 1.02 from the would-be crossings
-    /// `(0, ±10000, 0)` and about 2.04 from the other.
+    /// the crossing ellipses stayed 9e-6 from the wider wall. The sampled
+    /// loops stay 1.7e-7 from both walls, yet near their closest approach,
+    /// where the walls are nearly tangent, the fit passes 4.79e-4 from the
+    /// actual section (checked against the closed-form roots in
+    /// `section_distance_matches_the_closed_form_roots`). Neither is
+    /// qualified: both orders refuse explicitly or return loops on the
+    /// section.
     #[test]
     fn nearly_equal_radii_never_take_the_crossing_shortcut() {
         let tilt = 10.0_f64.to_radians();
@@ -7797,54 +7947,73 @@ mod tests {
             10_000.000_009,
         )
         .unwrap();
+        let crossings = [
+            Point3::new(0.0, 10_000.0, 0.0),
+            Point3::new(0.0, -10_000.0, 0.0),
+        ];
         for (first, second) in [(&z_axis, &tilted), (&tilted, &z_axis)] {
-            assert!(
-                equal_radius_crossing_ellipses(first, second)
-                    .unwrap()
-                    .is_none()
-            );
-            let curves = intersect_analytic_analytic(
-                AnalyticSurface::Cylinder(first),
-                AnalyticSurface::Cylinder(second),
-                32,
-            )
-            .unwrap();
-            assert_eq!(curves.len(), 2, "two loops");
-            let crossings = [
-                Point3::new(0.0, 10_000.0, 0.0),
-                Point3::new(0.0, -10_000.0, 0.0),
-            ];
-            for c in &curves {
-                let worst = crossing_wall_error(first, second, c);
-                assert!(worst <= CYL_CYL_FIT_TARGET, "off the walls by {worst:e}");
-                let ends = c.points[0].point - c.points[c.points.len() - 1].point;
-                assert!(ends.length() < 1e-9, "loop not closed");
-                for &x in &crossings {
-                    let miss = curve_distance(&c.curve, x);
-                    assert!(miss > 0.5, "passes {miss:e} from the crossing {x:?}");
-                }
-            }
-            for (one, other) in [(&curves[0], &curves[1]), (&curves[1], &curves[0])] {
-                // The other loop's samples nearest to this loop's samples,
-                // then their distance to this loop's curve.
-                let mut near: Vec<(f64, Point3)> = other
-                    .points
-                    .iter()
-                    .map(|ip| {
-                        let d = one
-                            .points
-                            .iter()
-                            .map(|jp| (jp.point - ip.point).length())
-                            .fold(f64::INFINITY, f64::min);
-                        (d, ip.point)
-                    })
-                    .collect();
-                near.sort_by(|x, y| x.0.total_cmp(&y.0));
-                let apart = near[..16]
-                    .iter()
-                    .map(|&(_, p)| curve_distance(&one.curve, p))
-                    .fold(f64::INFINITY, f64::min);
-                assert!(apart > 1.0, "loops only {apart:e} apart");
+            assert_near_crossing_refused_or_on_section(first, second, &crossings, "1e4 at 10°");
+        }
+    }
+
+    /// The section distance used to qualify near-crossing fits agrees with
+    /// the closed form: on the 10° pair of radii 10000 and 10000.000009, the
+    /// point `wp` of the sampled loop (1.7e-7 from both walls) lies 4.787e-4
+    /// from the section, found independently by scanning the exact roots
+    /// `v(θ)` of `sin²α·v² − 2r·cosθ·sinα·cosα·v + (r − R)(r + R) −
+    /// r²cos²θ·sin²α = 0` over `θ` in steps of `1e-10`.
+    #[test]
+    fn section_distance_matches_the_closed_form_roots() {
+        let tilt = 10.0_f64.to_radians();
+        let z_axis = CylindricalSurface::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            10_000.0,
+        )
+        .unwrap();
+        let tilted = CylindricalSurface::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(tilt.sin(), 0.0, tilt.cos()),
+            10_000.000_009,
+        )
+        .unwrap();
+        let wp = Point3::new(
+            -0.410_381_654_486_029_8,
+            9_999.999_991_655_737,
+            1.070_881_813_987_737_2,
+        );
+        for (first, second) in [(&z_axis, &tilted), (&tilted, &z_axis)] {
+            let d = distance_to_cylinder_section(first, second, wp).unwrap();
+            assert!((d - 4.787e-4).abs() < 2e-6, "section distance {d:e}");
+        }
+    }
+
+    /// Radius-5 axes `z` and `(s, 0, √(1 − s²))`, `s = 1e-4`, through the
+    /// origin. Radii 5 and `5.next_up()` (one ulp apart): the sampled loops
+    /// kept 7.9e-8 from both walls but passed 1.3e-3 and more from the
+    /// section. Equal radii 5 with the tilted origin at
+    /// `(0, f64::from_bits(1), 0)`: the offset times `s` underflowed to zero
+    /// in the exact triple product, which read the skew axes as crossing.
+    /// Both orders now refuse explicitly or return loops on the section.
+    #[test]
+    fn near_crossing_one_ulp_radius_and_underflowed_skew_are_not_crossings() {
+        let s = 1e-4_f64;
+        let tilt = Vec3::new(s, 0.0, s.mul_add(-s, 1.0).sqrt());
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let crossings = [Point3::new(0.0, 5.0, 0.0), Point3::new(0.0, -5.0, 0.0)];
+        let z_axis = CylindricalSurface::new(origin, up, 5.0).unwrap();
+        let wider = CylindricalSurface::new(origin, tilt, 5.0_f64.next_up()).unwrap();
+        let denormal =
+            CylindricalSurface::new(Point3::new(0.0, f64::from_bits(1), 0.0), tilt, 5.0).unwrap();
+        assert_eq!(
+            axes_coplanarity(origin, up, denormal.origin(), tilt),
+            None,
+            "an underflowed offset stays undecided"
+        );
+        for (label, other) in [("one ulp of radius", &wider), ("denormal skew", &denormal)] {
+            for (first, second) in [(&z_axis, other), (other, &z_axis)] {
+                assert_near_crossing_refused_or_on_section(first, second, &crossings, label);
             }
         }
     }
@@ -7932,6 +8101,11 @@ mod tests {
         }
     }
 
+    /// [`axes_coplanarity`], which must decide.
+    fn decided_coplanar(o1: Point3, a1: Vec3, o2: Point3, a2: Vec3) -> bool {
+        axes_coplanarity(o1, a1, o2, a2).expect("decided")
+    }
+
     /// The coplanarity predicate is exact: one ulp of offset at `1e8` is
     /// skew, a triple product whose naive evaluation cancels to zero still
     /// reports skew, and lines in one stored plane report coplanar.
@@ -7940,12 +8114,12 @@ mod tests {
         let z = Vec3::new(0.0, 0.0, 1.0);
         let x = Vec3::new(1.0, 0.0, 0.0);
         let o = Point3::new(0.0, 1e8, 0.0);
-        assert!(axes_exactly_coplanar(o, z, o, x));
+        assert!(decided_coplanar(o, z, o, x));
         // One ulp of `1e8` along the common normal.
         let ulp = 1e8_f64.next_up() - 1e8;
         let skew = Point3::new(0.0, 1e8 + ulp, 0.0);
-        assert!(!axes_exactly_coplanar(o, z, skew, x));
-        assert!(!axes_exactly_coplanar(skew, x, o, z));
+        assert!(!decided_coplanar(o, z, skew, x));
+        assert!(!decided_coplanar(skew, x, o, z));
         // Lines along `x` through `(0, 1e8, 0)` and along `(0, 1, −1)`
         // through `(0, 1e-9, 1e8)` miss by `1e-9 / √2`. The triple product
         // is `δ_y + δ_z`; `δ_y = 1e-9 − 1e8` rounds to `−1e8`, so the naive
@@ -7955,18 +8129,13 @@ mod tests {
         let naive = o2 - o1;
         let naive = Vec3::new(naive.x(), naive.y(), naive.z()).dot(u.cross(v));
         assert!(naive.abs() <= 0.0, "naive triple product {naive:e}");
-        assert!(!axes_exactly_coplanar(o1, u, o2, v));
-        assert!(!axes_exactly_coplanar(o2, v, o1, u));
+        assert!(!decided_coplanar(o1, u, o2, v));
+        assert!(!decided_coplanar(o2, v, o1, u));
         // Oblique lines in the plane `y = 1e8` are coplanar; one ulp off it
         // they are not.
         let (u, v) = (Vec3::new(0.1, 0.0, 0.3), Vec3::new(0.7, 0.0, 0.2));
-        assert!(axes_exactly_coplanar(
-            o,
-            u,
-            o + Vec3::new(5.0, 0.0, -3.0),
-            v
-        ));
-        assert!(!axes_exactly_coplanar(o, u, skew, v));
+        assert!(decided_coplanar(o, u, o + Vec3::new(5.0, 0.0, -3.0), v));
+        assert!(!decided_coplanar(o, u, skew, v));
     }
 
     /// Equal-radius axes `1e-9` apart in the skew direction at radius 5,
