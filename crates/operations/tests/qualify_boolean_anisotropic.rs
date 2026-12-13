@@ -406,3 +406,23 @@ fn unequal_oblique_cap_edges_preserve_area() {
         );
     }
 }
+
+#[test]
+fn oblique_cap_area_components_cancel_in_sweep() {
+    let mut topo = Topology::new();
+    let length = 2.0_f64.powi(35);
+    let solid = make_box(&mut topo, length, 1.0, 1.0).unwrap();
+    let shear = 2.0_f64.powi(25);
+    let delta = 5.0 * 2.0_f64.powi(-28);
+    let placement = Mat4([
+        [1.0, shear, -3.0, 0.0],
+        [1.0, shear + 2.0, -5.0, 0.0],
+        [0.0, 1.0 + delta, 1.0 - 2.0 * delta, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]);
+    transform_solid(&mut topo, solid, &placement).unwrap();
+    // Subtracting the first row from the second eliminates the shear.
+    let expected = length * (4.0 - 2.0 * delta);
+    let actual = remus_operations::measure::solid_volume(&topo, solid, 0.001).unwrap();
+    assert!((actual - expected).abs() <= 1e-9, "{actual} vs {expected}");
+}

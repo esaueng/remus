@@ -121,24 +121,80 @@ fn cap_sweep(
     if !(0..4).all(|i| a[i] == b[(start + 4 - i) % 4]) {
         return None;
     }
-    // Split along 1--3 and form both triangles from adjacent sides.
-    // For a thin cap the diagonals are nearly parallel, so crossing
-    // them subtracts products on the scale of the long side squared.
-    let at_zero = (a[1] - a[0]).cross(a[3] - a[0]);
-    let at_two = (a[3] - a[2]).cross(a[1] - a[2]);
-    let area = (at_zero + at_two) * 0.5;
-    let mut sum = 0.0;
+    // The diagonal cross is twice the oriented cap area. Keep the
+    // entire scalar triple product expanded: cancellation can happen
+    // both within the cross and between components in the final dot.
+    let u = difference(a[2], a[0]);
+    let v = difference(a[3], a[1]);
+    let mut sum = Expansion::default();
     let mut first = None;
     for (&tip, &foot) in feet {
-        let span = topo.vertex(tip).ok()?.point() - foot;
+        let point = topo.vertex(tip).ok()?.point();
+        let span = point - foot;
         let reference = *first.get_or_insert(span);
         if (span - reference).length() > 8.0 * f64::EPSILON * reference.length() {
             return None;
         }
-        sum += area.dot(span);
+        let w = difference(point, foot);
+        for (i, j, k) in [(0, 1, 2), (1, 2, 0), (2, 0, 1)] {
+            sum.add_product(u[i], v[j], w[k]);
+            sum.add_product(u[j], v[i], w[k].map(|x| -x));
+        }
     }
-    let volume = sum.abs() * 0.25;
+    let volume = sum.0.iter().sum::<f64>().abs() * 0.125;
     (volume.is_finite() && volume > 0.0).then_some(volume)
+}
+
+// Error-free sum, least significant component first.
+fn two_sum(a: f64, b: f64) -> [f64; 2] {
+    let high = a + b;
+    let part = high - a;
+    [(a - (high - part)) + (b - part), high]
+}
+
+fn difference(a: Point3, b: Point3) -> [[f64; 2]; 3] {
+    std::array::from_fn(|i| two_sum(a.0[i], -b.0[i]))
+}
+
+#[derive(Default)]
+struct Expansion(Vec<f64>);
+
+impl Expansion {
+    // Grow a non-overlapping expansion in place, discarding zero terms.
+    fn add(&mut self, mut value: f64) {
+        let mut written = 0;
+        for i in 0..self.0.len() {
+            let [low, high] = two_sum(value, self.0[i]);
+            if low != 0.0 {
+                self.0[written] = low;
+                written += 1;
+            }
+            value = high;
+        }
+        self.0.truncate(written);
+        if value != 0.0 {
+            self.0.push(value);
+        }
+    }
+
+    fn add_product(&mut self, a: [f64; 2], b: [f64; 2], c: [f64; 2]) {
+        use remus_math::fma::fma;
+        for x in a.into_iter().filter(|x| *x != 0.0) {
+            for y in b.into_iter().filter(|y| *y != 0.0) {
+                let xy = x * y;
+                for part in [fma(x, y, -xy), xy] {
+                    if part == 0.0 {
+                        continue;
+                    }
+                    for z in c.into_iter().filter(|z| *z != 0.0) {
+                        let product = part * z;
+                        self.add(fma(part, z, -product));
+                        self.add(product);
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct Run {
