@@ -3940,6 +3940,69 @@ fn curve_distance(curve: &crate::nurbs::curve::NurbsCurve, point: Point3) -> f64
     dist(f64::midpoint(lo, hi)).min(dist(at(nearest)))
 }
 
+/// `a·b` as the exact pair `(product, rounding error)`.
+fn two_product(a: f64, b: f64) -> [f64; 2] {
+    let p = a * b;
+    [p, a.mul_add(b, -p)]
+}
+
+/// Whether the stored axis lines `o₁ + t·a₁` and `o₂ + t·a₂` lie in one
+/// plane: the scalar triple product `(o₂ − o₁)·(a₁ × a₂)` is exactly zero.
+///
+/// Every step is exact: the origin difference is kept as the pair
+/// `(difference, subtraction error)`, each product as `(product, error)`,
+/// and the 48 resulting terms are summed into a nonoverlapping expansion
+/// (Shewchuk's grow-expansion with zero elimination), which is zero only if
+/// all its components are. No tolerance stands in for equality: coordinates
+/// far from the origin cannot hide a resolved offset, and a rounding-level
+/// skew counts as skew. Exact barring underflow of the error terms, which
+/// needs inputs below about `1e-150`.
+fn axes_exactly_coplanar(o1: Point3, a1: Vec3, o2: Point3, a2: Vec3) -> bool {
+    let two_diff = |x: f64, y: f64| {
+        let d = x - y;
+        let (xv, yv) = (d + y, d - x);
+        [d, (x - xv) - (y + yv)]
+    };
+    let delta = [
+        two_diff(o2.x(), o1.x()),
+        two_diff(o2.y(), o1.y()),
+        two_diff(o2.z(), o1.z()),
+    ];
+    let (u, v) = ([a1.x(), a1.y(), a1.z()], [a2.x(), a2.y(), a2.z()]);
+    let mut expansion: Vec<f64> = Vec::with_capacity(49);
+    let mut grow = |b: f64| {
+        let mut q = b;
+        let mut next = Vec::with_capacity(expansion.len() + 1);
+        for &e in &expansion {
+            let sum = q + e;
+            let bv = sum - q;
+            let err = (q - (sum - bv)) + (e - bv);
+            q = sum;
+            if err != 0.0 {
+                next.push(err);
+            }
+        }
+        if q != 0.0 {
+            next.push(q);
+        }
+        expansion = next;
+    };
+    for i in 0..3 {
+        // `(a₁ × a₂)ᵢ = u_j·v_k − u_k·v_j` for the cyclic `(i, j, k)`.
+        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+        for (sign, x, y) in [(1.0, u[j], v[k]), (-1.0, u[k], v[j])] {
+            for part in two_product(x, y) {
+                for d in delta[i] {
+                    for term in two_product(d, sign * part) {
+                        grow(term);
+                    }
+                }
+            }
+        }
+    }
+    expansion.is_empty()
+}
+
 /// Equal-radius cylinders whose axes cross, at any angle: the section is the
 /// two plane ellipses `p·(a₁ − a₂) = 0` and `p·(a₁ + a₂) = 0` through the
 /// crossing point (subtracting the cylinder equations leaves
@@ -3949,10 +4012,9 @@ fn curve_distance(curve: &crate::nurbs::curve::NurbsCurve, point: Point3) -> f64
 /// cannot carry them; each ellipse is returned whole and exact as a rational
 /// quadratic NURBS.
 ///
-/// Only true crossings take this arm: radii equal to a few ulps, axis lines
-/// whose closest points coincide along the common normal to within the
-/// rounding of the coordinates that place them, and every sample within
-/// [`CYL_CYL_FIT_TARGET`] of both walls. Nearly equal radii or skew axes
+/// Only true crossings take this arm: bit-equal radii, axis lines that are
+/// exactly coplanar as stored ([`axes_exactly_coplanar`]), and every sample
+/// within [`CYL_CYL_FIT_TARGET`] of both walls. Nearly equal radii or skew axes
 /// split the crossings into separate loops, which the sampled path answers
 /// or refuses. The crossing point is anchored on the origin nearer to it,
 /// with cross-product line parameters, and each semi-major is `r / sin` of
@@ -3968,42 +4030,29 @@ fn equal_radius_crossing_ellipses(
     let cross = a1.cross(a2);
     let cross_sq = cross.length_squared();
     let r = c1.radius();
-    if cross_sq < 1e-12 || (r - c2.radius()).abs() > 4.0 * f64::EPSILON * r.max(c2.radius()) {
+    // Equal radii and meeting axes are decided exactly: any difference,
+    // however small, splits the crossings into separate loops.
+    if cross_sq < 1e-12 || r.total_cmp(&c2.radius()).is_ne() {
+        return Ok(None);
+    }
+    let (o1, o2) = (c1.origin(), c2.origin());
+    if !axes_exactly_coplanar(o1, a1, o2, a2) {
         return Ok(None);
     }
     let cross_len = cross_sq.sqrt();
     let w = cross * (1.0 / cross_len);
-    let delta = c2.origin() - c1.origin();
+    let delta = o2 - o1;
     let delta = Vec3::new(delta.x(), delta.y(), delta.z());
-    // Closest points of the axis lines, each anchored on its own origin: the
-    // line parameters `((o₂ − o₁) × a₂)·(a₁ × a₂) / |a₁ × a₂|²` and its
-    // mirror carry no `1 − (a₁·a₂)²` cancellation.
+    // Crossing point, from whichever origin lies nearer to it: the line
+    // parameters `((o₂ − o₁) × a₂)·(a₁ × a₂) / |a₁ × a₂|²` and its mirror
+    // carry no `1 − (a₁·a₂)²` cancellation.
     let t1 = delta.cross(a2).dot(cross) / cross_sq;
     let t2 = delta.cross(a1).dot(cross) / cross_sq;
-    let (o1, o2) = (c1.origin(), c2.origin());
-    let (p1, p2) = (o1 + a1 * t1, o2 + a2 * t2);
-    // Skew guard: the closest points must coincide along the common normal
-    // `ŵ` to within the rounding of the coordinates that place them there.
-    // The bound weighs each coordinate by `|ŵᵢ|`, so origins far along
-    // their own axes (whose coordinates `ŵ` does not see) cannot hide a
-    // resolved offset; an error in `t` moves a point along its axis, which
-    // `ŵ` is orthogonal to, and an error of `ŵ` itself (`ε / |a₁ × a₂|`)
-    // only acts on the small `p₂ − p₁`.
-    let gap = p2 - p1;
-    let placed = |i: usize| {
-        let (o1, o2) = ([o1.x(), o1.y(), o1.z()][i], [o2.x(), o2.y(), o2.z()][i]);
-        let (e1, e2) = ([a1.x(), a1.y(), a1.z()][i], [a2.x(), a2.y(), a2.z()][i]);
-        o1.abs() + (e1 * t1).abs() + o2.abs() + (e2 * t2).abs()
+    let p0 = if t1.abs() <= t2.abs() {
+        o1 + a1 * t1
+    } else {
+        o2 + a2 * t2
     };
-    let rounding = w.x().abs() * placed(0)
-        + w.y().abs() * placed(1)
-        + w.z().abs() * placed(2)
-        + gap.length() / cross_len;
-    if gap.dot(w).abs() > 16.0 * f64::EPSILON * rounding {
-        return Ok(None);
-    }
-    // Crossing point, from whichever origin lies nearer to it.
-    let p0 = if t1.abs() <= t2.abs() { p1 } else { p2 };
     let off = |c: &CylindricalSurface, p: Point3| {
         let q = p - c.origin();
         ((q - c.axis() * q.dot(c.axis())).length() - c.radius()).abs()
@@ -7389,53 +7438,124 @@ mod tests {
         }
     }
 
-    /// Radius-5 axes `z` through `(0, 0, 1e8)` and `(s, 0, √(1 − s²))`,
-    /// `s = 1e-4`, through `(0, 1e-7, 0)`: the common normal is `y` and the
-    /// axes miss by 1e-7, so the walls share no crossing. A skew bound scaled
-    /// by the whole origin separation allowed 1.42e-6 and returned two
-    /// crossing ellipses. Weighed only by the coordinates the common normal
-    /// sees, the guard refuses, and the public answer is an explicit refusal
-    /// or loops on both walls, never a section through the crossings nor an
-    /// empty success.
+    /// Radius-5 axes `z` and `(s, 0, √(1 − s²))`, `s = 1e-4`, the tilted
+    /// one offset along the common normal `y` by `g`, placed at the origin,
+    /// far along `z` (`(0, 0, 1e8)`), translated to `(0, 1e8, 0)` and to
+    /// `(3e7, 1e8, −2e7)`. A skew bound scaled by the whole origin
+    /// separation, then by the coordinates the normal sees, allowed 1.42e-6
+    /// and 7.1e-7 and returned two crossing ellipses for `g = 1e-7` (stored
+    /// as 1.04e-7 at `y = 1e8`). Decided exactly, every `g = 1e-7` pair
+    /// refuses the shortcut and the public answer is an explicit refusal or
+    /// loops on both walls, never a section through the crossings nor an
+    /// empty success; every `g = 0` control keeps both ellipses through the
+    /// crossings `p₀ ± 5·ŷ`. Both orders.
     #[test]
-    fn far_origins_do_not_hide_a_skew_of_equal_radius_axes() {
+    fn crossing_skew_is_decided_exactly_at_the_origin_and_translated() {
         let s = 1e-4_f64;
-        let z_axis =
-            CylindricalSurface::new(Point3::new(0.0, 0.0, 1e8), Vec3::new(0.0, 0.0, 1.0), 5.0)
-                .unwrap();
-        let skew = CylindricalSurface::new(
-            Point3::new(0.0, 1e-7, 0.0),
-            Vec3::new(s, 0.0, s.mul_add(-s, 1.0).sqrt()),
-            5.0,
-        )
-        .unwrap();
-        let crossings = [Point3::new(0.0, 5.0, 0.0), Point3::new(0.0, -5.0, 0.0)];
-        for (first, second) in [(&z_axis, &skew), (&skew, &z_axis)] {
-            assert!(
-                equal_radius_crossing_ellipses(first, second)
-                    .unwrap()
-                    .is_none()
-            );
-            match intersect_analytic_analytic(
-                AnalyticSurface::Cylinder(first),
-                AnalyticSurface::Cylinder(second),
-                32,
-            ) {
-                Err(MathError::ResourceLimitExceeded { .. }) => {}
-                Err(e) => panic!("unexpected error {e:?}"),
-                Ok(curves) => {
-                    assert!(!curves.is_empty(), "empty success");
-                    for c in &curves {
-                        let worst = crossing_wall_error(first, second, c);
-                        assert!(worst <= CYL_CYL_FIT_TARGET, "off the walls by {worst:e}");
-                        let through = crossings
-                            .iter()
-                            .all(|&x| curve_distance(&c.curve, x) < 1e-9);
-                        assert!(!through, "a section through both crossings");
+        let tilt = Vec3::new(s, 0.0, s.mul_add(-s, 1.0).sqrt());
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        // (z-axis origin, tilted origin before the offset, crossing point)
+        let placements = [
+            (Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 0.0, 0.0)),
+            (Point3::new(0.0, 0.0, 1e8), Point3::new(0.0, 0.0, 0.0)),
+            (Point3::new(0.0, 1e8, 0.0), Point3::new(0.0, 1e8, 0.0)),
+            (Point3::new(3e7, 1e8, -2e7), Point3::new(3e7, 1e8, -2e7)),
+        ];
+        for (z_origin, tilted_origin) in placements {
+            let crossings = [5.0, -5.0].map(|y| tilted_origin + Vec3::new(0.0, y, 0.0));
+            for gap in [0.0, 1e-7] {
+                let z_axis = CylindricalSurface::new(z_origin, up, 5.0).unwrap();
+                let tilted =
+                    CylindricalSurface::new(tilted_origin + Vec3::new(0.0, gap, 0.0), tilt, 5.0)
+                        .unwrap();
+                for (first, second) in [(&z_axis, &tilted), (&tilted, &z_axis)] {
+                    let label = format!("{z_origin:?} gap {gap:e}");
+                    let shortcut = equal_radius_crossing_ellipses(first, second).unwrap();
+                    let public = intersect_analytic_analytic(
+                        AnalyticSurface::Cylinder(first),
+                        AnalyticSurface::Cylinder(second),
+                        32,
+                    );
+                    if gap > 0.0 {
+                        assert!(shortcut.is_none(), "{label}: shortcut on skew axes");
+                        match public {
+                            Err(MathError::ResourceLimitExceeded { .. }) => {}
+                            Err(e) => panic!("{label}: unexpected error {e:?}"),
+                            Ok(curves) => {
+                                assert!(!curves.is_empty(), "{label}: empty success");
+                                for c in &curves {
+                                    let worst = crossing_wall_error(first, second, c);
+                                    assert!(
+                                        worst <= CYL_CYL_FIT_TARGET,
+                                        "{label}: off the walls by {worst:e}"
+                                    );
+                                    let through = crossings
+                                        .iter()
+                                        .all(|&x| curve_distance(&c.curve, x) < 1e-9);
+                                    assert!(!through, "{label}: through both crossings");
+                                }
+                            }
+                        }
+                    } else {
+                        assert!(shortcut.is_some(), "{label}: control refused");
+                        let curves = public.unwrap();
+                        assert_eq!(curves.len(), 2, "{label}: two ellipses");
+                        for c in &curves {
+                            let worst = crossing_wall_error(first, second, c);
+                            assert!(
+                                worst <= CYL_CYL_FIT_TARGET,
+                                "{label}: off the walls by {worst:e}"
+                            );
+                            for &x in &crossings {
+                                let miss = c
+                                    .points
+                                    .iter()
+                                    .map(|ip| (ip.point - x).length())
+                                    .fold(f64::INFINITY, f64::min);
+                                assert!(miss < 1e-9, "{label}: misses {x:?} by {miss:e}");
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+
+    /// The coplanarity predicate is exact: one ulp of offset at `1e8` is
+    /// skew, a triple product whose naive evaluation cancels to zero still
+    /// reports skew, and lines in one stored plane report coplanar.
+    #[test]
+    fn axes_coplanarity_is_exact() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let o = Point3::new(0.0, 1e8, 0.0);
+        assert!(axes_exactly_coplanar(o, z, o, x));
+        // One ulp of `1e8` along the common normal.
+        let ulp = 1e8_f64.next_up() - 1e8;
+        let skew = Point3::new(0.0, 1e8 + ulp, 0.0);
+        assert!(!axes_exactly_coplanar(o, z, skew, x));
+        assert!(!axes_exactly_coplanar(skew, x, o, z));
+        // Lines along `x` through `(0, 1e8, 0)` and along `(0, 1, −1)`
+        // through `(0, 1e-9, 1e8)` miss by `1e-9 / √2`. The triple product
+        // is `δ_y + δ_z`; `δ_y = 1e-9 − 1e8` rounds to `−1e8`, so the naive
+        // evaluation cancels to zero. The subtraction error keeps it skew.
+        let (o1, o2) = (Point3::new(0.0, 1e8, 0.0), Point3::new(0.0, 1e-9, 1e8));
+        let (u, v) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, -1.0));
+        let naive = o2 - o1;
+        let naive = Vec3::new(naive.x(), naive.y(), naive.z()).dot(u.cross(v));
+        assert!(naive.abs() <= 0.0, "naive triple product {naive:e}");
+        assert!(!axes_exactly_coplanar(o1, u, o2, v));
+        assert!(!axes_exactly_coplanar(o2, v, o1, u));
+        // Oblique lines in the plane `y = 1e8` are coplanar; one ulp off it
+        // they are not.
+        let (u, v) = (Vec3::new(0.1, 0.0, 0.3), Vec3::new(0.7, 0.0, 0.2));
+        assert!(axes_exactly_coplanar(
+            o,
+            u,
+            o + Vec3::new(5.0, 0.0, -3.0),
+            v
+        ));
+        assert!(!axes_exactly_coplanar(o, u, skew, v));
     }
 
     /// Equal-radius axes `1e-9` apart in the skew direction at radius 5,
