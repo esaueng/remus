@@ -2499,42 +2499,50 @@ const MAX_STEP_RATIO: f64 = 4.0;
 /// [`march_analytic_intersection`] closes a loop.
 const CLOSURE_RATIO: f64 = 5.0;
 
-/// Whether `seed` lies on the marched `trace`: within `step`, or a quarter of
-/// the segment's length, of one of its segments; or in one of the trace's two
-/// kinds of gap. Past an open end the curve runs on for up to the longest
-/// step the marcher may stop short of its band edge. Across a closed loop's
-/// last segment it runs one step to the probe that closed the loop and up
-/// to the closure distance back to the seed, so a point of it lies within
-/// half that of one of the segment's ends.
-fn on_trace(trace: &[Point3], seed: Point3, step: f64) -> bool {
-    let (Some(&first), Some(&last)) = (trace.first(), trace.last()) else {
-        return false;
-    };
-    let (gap_start, reach) = if first == last {
-        let before = trace.len().checked_sub(2).map_or(last, |i| trace[i]);
-        (before, 0.5 * (MAX_STEP_RATIO + CLOSURE_RATIO) * step)
-    } else {
-        (first, MAX_STEP_RATIO * step)
-    };
-    if (seed - gap_start).length() <= reach || (seed - last).length() <= reach {
-        return true;
+/// Whether `seed` lies on the section branch an accepted fit covers.
+///
+/// `dense` samples the fitted spline at most an eighth of a march step
+/// apart. The fit holds the spline on both carriers to its residual across
+/// every span, including the jump a closed trace makes from its last sample
+/// back to its seed (up to nine steps of curve, a third of a small loop), so
+/// a seed on this branch lies within a sixteenth of a step of a sample, and
+/// a seed a quarter step away is on another branch. An open trace (`ends`)
+/// stops up to one longest step short of the band edge it leaves, beyond
+/// the fit; a seed within that reach of an open end is on the branch too.
+fn covers_seed(dense: &[Point3], ends: Option<(Point3, Point3)>, seed: Point3, step: f64) -> bool {
+    if let Some((first, last)) = ends {
+        let reach = MAX_STEP_RATIO * step;
+        if (seed - first).length() <= reach || (seed - last).length() <= reach {
+            return true;
+        }
     }
-    trace.windows(2).any(|segment| {
-        let (start, end) = (segment[0], segment[1]);
-        let chord = end - start;
-        let length_sq = chord.dot(chord);
-        let t = if length_sq > 0.0 {
-            ((seed - start).dot(chord) / length_sq).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let foot = Point3::new(
-            t.fma(chord.x(), start.x()),
-            t.fma(chord.y(), start.y()),
-            t.fma(chord.z(), start.z()),
-        );
-        (seed - foot).length() < step.max(0.25 * length_sq.sqrt())
-    })
+    dense.iter().any(|p| (*p - seed).length() < 0.25 * step)
+}
+
+/// Samples of an accepted fitted section curve, at most `spacing` apart
+/// along it: each span between consecutive fit parameters is split by its
+/// two-chord length through its midpoint.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn sample_fitted(curve: &crate::nurbs::NurbsCurve, params: &[f64], spacing: f64) -> Vec<Point3> {
+    let mut dense = Vec::new();
+    for ts in params.windows(2) {
+        let (p0, p1) = (curve.evaluate(ts[0]), curve.evaluate(ts[1]));
+        let pm = curve.evaluate(f64::midpoint(ts[0], ts[1]));
+        let length = (pm - p0).length() + (p1 - pm).length();
+        let pieces = (length / spacing).ceil().clamp(1.0, 1e6) as usize;
+        for k in 0..pieces {
+            let t = (ts[1] - ts[0]).fma(k as f64 / pieces as f64, ts[0]);
+            dense.push(curve.evaluate(t));
+        }
+    }
+    if let Some(&t) = params.last() {
+        dense.push(curve.evaluate(t));
+    }
+    dense
 }
 
 /// Physical size of a marched carrier over its parameter ranges: the corner
@@ -2696,7 +2704,7 @@ pub fn intersect_analytic_analytic_hinted(
     // torus's spine cuts the tube in two loops one tube diameter apart, and
     // a merge radius of ten steps (0.05 at unit size) swallowed one loop of
     // a 0.014 tube. Which seeds a marched loop accounts for is decided after
-    // marching, by `on_trace`.
+    // marching and fitting, by `covers_seed`.
     let dedup_radius = march_step;
     let mut unique_seeds = Vec::new();
     for coarse in &seeds {
@@ -2774,25 +2782,14 @@ pub fn intersect_analytic_analytic_hinted(
                 .max(8.0 * CORRECTOR_STOP)
                 .max(256.0 * f64::EPSILON * magnitude)
                 .min(1e-9);
-            // A seed the trace passes through is this loop's, and marching it
-            // again would duplicate the loop. Seeds are corrected onto the
-            // section, so one on this loop lies on the trace polyline to its
-            // chord sag; the marcher turns at most ~10 degrees a step, which
-            // keeps that sag under a tenth of a step. An open trace stops up
-            // to one (longest) step short of the band edge it leaves, and a
-            // closed one jumps from its last sample to its seed across up to
-            // nine steps of curve (the closing step and the closure
-            // distance), however much the curve bends there; a seed in
-            // either gap would march the loop again (a bogus 13-sample loop
-            // on finding 13's unit sphere-torus pair). A seed off the trace
-            // by more than a step, or a quarter of the chord there, and in
-            // neither gap, is on another loop. Every seed claimed here was
-            // also claimed by the old ten-step radius.
-            for (sj, other) in unique_seeds.iter().enumerate() {
-                if !used_seeds[sj] && on_trace(&march_result, other.0, march_step) {
-                    used_seeds[sj] = true;
-                }
-            }
+            let ends = (march_result.first() != march_result.last())
+                .then(|| {
+                    march_result
+                        .first()
+                        .copied()
+                        .zip(march_result.last().copied())
+                })
+                .flatten();
 
             // Interpolating on-carrier samples does not keep the spline on
             // either carrier between them. Refine offending spans to a tighter
@@ -2801,6 +2798,7 @@ pub fn intersect_analytic_analytic_hinted(
             // bounded refinement cannot qualify every branch.
             let mut fit_points = march_result;
             let mut fitted = false;
+            let mut dense = Vec::new();
             for _ in 0..12 {
                 let mut max_residual = 0.0_f64;
                 let curve = interpolate(&fit_points, 3.min(fit_points.len() - 1))?;
@@ -2827,6 +2825,7 @@ pub fn intersect_analytic_analytic_hinted(
                 }
                 let accepted = max_residual <= fit_tolerance;
                 if accepted {
+                    dense = sample_fitted(&curve, &params, 0.125 * march_step);
                     let points = fit_points
                         .iter()
                         .map(|&point| IntersectionPoint {
@@ -2890,6 +2889,18 @@ pub fn intersect_analytic_analytic_hinted(
             }
             if !fitted {
                 return Err(MathError::ConvergenceFailure { iterations: 12 });
+            }
+            // A seed on the branch just fitted is this loop's, and marching it
+            // again would duplicate the loop, or close a partial one that the
+            // fit then refuses. The coarse trace is no measure of that: it
+            // jumps up to nine steps of curve to close a loop, and a seed in
+            // that gap sat 0.095 off a 0.07 closing chord of a 0.31 loop
+            // around a 0.05 tube. Nor is a radius about the trace: ten steps
+            // merged distinct loops 0.028 apart.
+            for (sj, other) in unique_seeds.iter().enumerate() {
+                if !used_seeds[sj] && covers_seed(&dense, ends, other.0, march_step) {
+                    used_seeds[sj] = true;
+                }
             }
         }
     }
@@ -4797,8 +4808,21 @@ fn march_analytic_intersection(
             // Check for loop closure — if we've collected enough points and
             // the current point is close to the seed, the curve is closed.
             // Require ≥10 steps to avoid premature closure near the seed.
+            // The closing jump must also be short along the curve: a loop
+            // narrower than the closure distance (a 0.2-wide loop round a
+            // 0.1 torus tube against 0.22) is within it everywhere, and
+            // closing there skipped half the loop, a jump no fit could
+            // bridge. The section's point nearest the jump's midpoint sits
+            // off it by the arc's sag, at most an eighth of the jump for an
+            // arc of up to about 55 degrees.
             let dist_to_seed = (mid - seed).length();
-            if points.len() > 10 && dist_to_seed < closure_dist {
+            if points.len() > 10
+                && dist_to_seed < closure_dist
+                && closing_sag(
+                    a, b, surf_a, norm_a, surf_b, norm_b, mid, seed, u_range_a, v_range_a,
+                    u_range_b, v_range_b,
+                ) <= 0.125 * dist_to_seed
+            {
                 let mut closed = vec![seed];
                 closed.append(points);
                 closed.push(seed);
@@ -4832,6 +4856,36 @@ fn march_analytic_intersection(
     }
 
     Ok(result)
+}
+
+/// Distance from the midpoint of the chord `from`-`to` to the section point
+/// the intersection corrector finds from it: the sag of the section arc the
+/// chord spans, when it is the arc between them.
+#[allow(clippy::too_many_arguments)]
+fn closing_sag(
+    a: &AnalyticSurface<'_>,
+    b: &AnalyticSurface<'_>,
+    surf_a: &dyn Fn(f64, f64) -> Point3,
+    norm_a: &dyn Fn(f64, f64) -> Vec3,
+    surf_b: &dyn Fn(f64, f64) -> Point3,
+    norm_b: &dyn Fn(f64, f64) -> Vec3,
+    from: Point3,
+    to: Point3,
+    u_range_a: (f64, f64),
+    v_range_a: (f64, f64),
+    u_range_b: (f64, f64),
+    v_range_b: (f64, f64),
+) -> f64 {
+    let chord_mid = Point3::new(
+        f64::midpoint(from.x(), to.x()),
+        f64::midpoint(from.y(), to.y()),
+        f64::midpoint(from.z(), to.z()),
+    );
+    let on_section = correct_to_intersection(
+        a, b, surf_a, norm_a, surf_b, norm_b, chord_mid, u_range_a, v_range_a, u_range_b,
+        v_range_b, 20,
+    );
+    (on_section - chord_mid).length()
 }
 
 /// Last in-band point of a marched trace whose next step left a carrier's

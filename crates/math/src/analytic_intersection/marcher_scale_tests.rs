@@ -331,3 +331,68 @@ fn a_seed_in_a_loop_closing_gap_is_not_marched_again() {
         }
     }
 }
+
+/// Two closed loops, one wholly at y > 0 and one wholly at y < 0, every
+/// sample on both carriers to `tolerance`.
+fn assert_one_loop_each_side_of_y0(
+    curves: &[IntersectionCurve],
+    on_a: impl Fn(Point3) -> f64,
+    on_b: impl Fn(Point3) -> f64,
+    tolerance: f64,
+    label: &str,
+) {
+    assert_eq!(curves.len(), 2, "{label}: loops");
+    let mut signs = Vec::new();
+    for curve in curves {
+        let points = &curve.points;
+        let (first, last) = (points[0].point, points[points.len() - 1].point);
+        assert!((first - last).length() <= tolerance, "{label}: loop closes");
+        let above = points.iter().all(|s| s.point.y() > 0.0);
+        let below = points.iter().all(|s| s.point.y() < 0.0);
+        assert!(above != below, "{label}: a loop crosses y = 0");
+        signs.push(above);
+        for sample in points {
+            let (da, db) = (on_a(sample.point), on_b(sample.point));
+            assert!(
+                da.abs() <= tolerance && db.abs() <= tolerance,
+                "{label}: sample off carrier by {da:e} / {db:e}"
+            );
+        }
+    }
+    assert_ne!(signs[0], signs[1], "{label}: both loops on one side");
+}
+
+/// A sphere straddling a unit torus's tube near x = 1 pierces the tube's
+/// wall twice, once on each side of y = 0. Every seed on either loop is
+/// that loop's: neither may be marched twice, nor a partial loop fitted.
+/// Tube 0.05 with a radius-0.55 sphere at (0.95, 0, 0.15), and tube 0.1 with
+/// a radius-1.4 sphere at (0.95, 0, 0.3), both orders.
+#[test]
+fn a_sphere_through_a_thin_tube_marches_each_loop_once() {
+    for (minor, centre, radius) in [
+        (0.05, Point3::new(0.95, 0.0, 0.15), 0.55),
+        (0.1, Point3::new(0.95, 0.0, 0.3), 1.4),
+    ] {
+        let sphere = SphericalSurface::new(centre, radius).unwrap();
+        let torus = ToroidalSurface::new(Point3::new(0.0, 0.0, 0.0), 1.0, minor).unwrap();
+        for (order, result) in both_orders(
+            AnalyticSurface::Sphere(&sphere),
+            None,
+            AnalyticSurface::Torus(&torus),
+            None,
+        )
+        .into_iter()
+        .enumerate()
+        {
+            let label = format!("tube {minor} order {order}");
+            let curves = result.unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            assert_one_loop_each_side_of_y0(
+                &curves,
+                |p| (p - centre).length() - radius,
+                |p| torus_gap(p, Point3::new(0.0, 0.0, 0.0), 1.0, minor),
+                1e-9,
+                &label,
+            );
+        }
+    }
+}
