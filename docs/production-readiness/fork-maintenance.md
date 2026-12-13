@@ -52,9 +52,10 @@ its scope; the unscoped `remus` on npm is an unrelated package. A name is held
 only once this project publishes a working package under it, and nothing is
 published only to hold a name: npm's dispute policy treats packages and
 organizations with no genuine function as squatting, and crates.io's usage
-policy does the same for crates. Before the first npm release, the
-organization requires two-factor authentication for its members and has a
-second owner.
+policy does the same for crates. The project has one named maintainer, who
+owns the `esaueng` npm organization; publishing requires that account's
+two-factor authentication, and its recovery codes are kept somewhere other than
+the account itself.
 
 Renaming the npm packages to the scoped names is one change: the package
 specifications and publish targets in `xtask/src/wasm.rs`, the consumer
