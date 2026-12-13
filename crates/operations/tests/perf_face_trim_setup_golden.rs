@@ -247,10 +247,11 @@ fn cross_drilled_shaft_integrals_are_pinned() {
     .unwrap();
     let tool = translated(&mut topo, tool, -5.0, 0.0, 6.0);
     let solid = boolean(&mut topo, BooleanOp::Cut, shaft, tool).unwrap();
-    // Both walls carry the fitted bore rims, which sit up to 3e-4 off the
+    // Both walls carry the fitted bore rims, which sit within 1e-6 of the
     // exact section, so the faces the B-rep stores differ from the ideal
-    // drilled shaft by that fit (the shaft wall reads 8e-7 under its ideal
-    // `72π − 2 ∫ 2 cos²φ / √(1 − sin²φ / 9) dφ`). Their oracle is the stored
+    // drilled shaft only by that fit (the shaft wall reads 9e-8 over its
+    // ideal `72π − 2 ∫ 2 cos²φ / √(1 − sin²φ / 9) dφ`, 1.8e-4 under it when
+    // the rims were fitted on an even 128-angle grid). Their oracle is the stored
     // trims themselves: each wall's chart `(angle, axial)` has the constant
     // area element `r`, so `A = r |∮ h dθ|` over the trims densely sampled.
     // About the origin `P·n` is 3 on the shaft wall, so its volume term is

@@ -349,6 +349,15 @@ pub fn chart_loop(
     loop_from_points(surface, pts, sagitta)
 }
 
+/// Chord certificates one exclusion outline may examine before it declines
+/// (KEEP). At the section-pave error (`tol · WELD_FACTOR / 8`, 1.25e-6) one
+/// full r 1.2 rim already takes 8,192 and an r 10 rim about 16,000; the plate
+/// repro's tunnel-wall bay (a rim, two marched loop pieces and two seams)
+/// takes about 32,000, so the former 32,768 left it at the mercy of the loop
+/// pieces' knot layout. Four times that bounds the work without making a
+/// moderate wire's outline a coin toss.
+pub const EXCLUSION_WORK_LIMIT: usize = 131_072;
+
 /// Refine ONLY the section-exclusion outline. Classifier and boundary-riding
 /// samples remain unchanged. Each accepted chord bounds its complete native
 /// interval; knot spans are seeded explicitly, so parameter compression cannot
@@ -428,7 +437,7 @@ fn refined_loop(
         let mut samples = Vec::new();
         while let Some((a, b)) = pending.pop() {
             work += 1;
-            if work > 32768 {
+            if work > EXCLUSION_WORK_LIMIT {
                 return None;
             }
             let (pa, pb) = (at(a), at(b));

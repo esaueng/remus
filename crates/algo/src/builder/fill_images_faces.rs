@@ -3714,11 +3714,22 @@ type BoundaryArc = (EdgeCurve, Point3, Point3, bool, Option<(f64, f64)>, bool);
 /// one on at most one. Any true-arc crossing strictly INSIDE the segment
 /// means the caller's crossing scan should have split it, so that is never
 /// claimed as in-face.
+///
+/// `ruling` is the face's exact generator direction at the segment, when the
+/// face has one (a cylinder's axis, a cone's apex ray). The reach can be
+/// several times the segment's length, so extending the CHORD multiplies its
+/// endpoints' sub-tolerance noise: a bore-wall generator from the bottom rim
+/// to a vertex 3e-8 off the ruling, 1.05 long, passed 1.2e-7 beside the top
+/// rim 4 high and read as outside, dropping the cap section that bounds the
+/// cut (the coaxial half tunnel's open bore-wall chain). A chord that lies
+/// along the ruling to within its endpoints' tolerance is therefore extended
+/// along the ruling itself, through the chord's midpoint.
 fn segment_between_boundary_arcs(
     boundary_arcs: &[Option<BoundaryArc>],
     line_start: Point3,
     line_end: Point3,
     tol: f64,
+    ruling: Option<remus_math::vec::Vec3>,
 ) -> bool {
     let line_dir = line_end - line_start;
     let line_len2 = line_dir.length_squared();
@@ -3745,8 +3756,23 @@ fn segment_between_boundary_arcs(
         return false;
     }
     let unit = line_dir * (1.0 / line_len);
-    let ext_start = line_start - unit * reach;
-    let ext_end = line_end + unit * reach;
+    // Both endpoints lie within `tol` of the true generator, so a chord along
+    // it drifts by at most `2 · tol` across its own length.
+    let along_ruling = ruling
+        .and_then(|r| {
+            let r_len = r.length();
+            (r_len > 0.0).then(|| r * (1.0 / r_len))
+        })
+        .map(|r| if r.dot(unit) < 0.0 { r * -1.0 } else { r })
+        .filter(|r| r.cross(unit).length() * line_len <= 2.0 * tol);
+    let (ext_start, ext_end) = match along_ruling {
+        Some(r) => {
+            let mid = line_start + line_dir * 0.5;
+            let half = 0.5f64.mul_add(line_len, reach);
+            (mid - r * half, mid + r * half)
+        }
+        None => (line_start - unit * reach, line_end + unit * reach),
+    };
     let t_eps = tol / line_len;
     let (mut before, mut after) = (false, false);
     for (curve, asp, aep, closed, trim, _) in boundary_arcs.iter().flatten() {
@@ -4317,9 +4343,17 @@ fn clip_line_to_face_extent(
         let only_endpoint_crossings = crossings
             .iter()
             .all(|t| t.abs() <= t_eps || (t - 1.0).abs() <= t_eps);
+        let ruling = match face.surface() {
+            FaceSurface::Cylinder(cylinder) => Some(cylinder.axis()),
+            FaceSurface::Cone(cone) => Some(line_start + line_dir * 0.5 - cone.apex()),
+            FaceSurface::Plane { .. }
+            | FaceSurface::Nurbs(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => None,
+        };
         if only_endpoint_crossings
             && !matches!(face.surface(), FaceSurface::Plane { .. })
-            && segment_between_boundary_arcs(&boundary_arcs, line_start, line_end, tol)
+            && segment_between_boundary_arcs(&boundary_arcs, line_start, line_end, tol, ruling)
         {
             return Some(vec![(line_start, line_end)]);
         }

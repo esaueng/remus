@@ -373,14 +373,70 @@ fn a_generator_segment_is_in_a_wall_exactly_when_it_lies_between_the_rims() {
             (-0.5, 2.5, false),
         ] {
             assert_eq!(
-                segment_between_boundary_arcs(&arcs, on(a), on(b), tol),
+                segment_between_boundary_arcs(&arcs, on(a), on(b), tol, None),
                 inside,
                 "r = {r}: generator z {a} -> {b} against the band [{z0}, {z1}]"
             );
         }
         // A degenerate segment classifies as nothing.
-        assert!(!segment_between_boundary_arcs(&arcs, on(1.0), on(1.0), tol));
+        assert!(!segment_between_boundary_arcs(
+            &arcs,
+            on(1.0),
+            on(1.0),
+            tol,
+            None
+        ));
     }
+}
+
+/// A generator ending on a vertex a sub-tolerance step off the ruling still
+/// reads as in the wall when its extension follows the wall's ruling. The
+/// chord's own extension multiplies that step by the reach (the coaxial B7
+/// cut's bore-wall ruling, 1.05 long from the bottom rim to a hole vertex
+/// 3e-8 off it, passed 1.2e-7 beside the top rim 4 high), so it reads as
+/// outside and the wall loses the section bounding the cut.
+#[test]
+fn a_generator_extends_along_the_ruling_not_its_noisy_chord() {
+    let tol = 1e-7;
+    let origin = Point3::new(5.0, 5.0, 0.0);
+    let (r, z0, z1) = (2.0, 0.0, 4.0);
+    let arcs = wall_rims(origin, r, z0, z1);
+    let theta: f64 = std::f64::consts::FRAC_PI_3;
+    let radial = remus_math::vec::Vec3::new(theta.cos(), theta.sin(), 0.0);
+    let tangent = remus_math::vec::Vec3::new(-theta.sin(), theta.cos(), 0.0);
+    let on = |z: f64| origin + radial * r + remus_math::vec::Vec3::new(0.0, 0.0, z);
+    let axis = Some(Z);
+    // From the bottom rim to a vertex 3e-8 off the ruling, radially (a
+    // tangential step keeps the extension on the rim circle to first order).
+    let (a, b) = (on(z0), on(1.05) + radial * 3e-8);
+    assert!(
+        !segment_between_boundary_arcs(&arcs, a, b, tol, None),
+        "the chord's own extension misses the top rim"
+    );
+    assert!(segment_between_boundary_arcs(&arcs, a, b, tol, axis));
+    assert!(segment_between_boundary_arcs(&arcs, b, a, tol, axis));
+    // Controls: the ruling extension changes no in/out reading of an exact
+    // generator, and a chord leaving the ruling by more than its endpoints'
+    // tolerance keeps its own extension.
+    for (za, zb, inside) in [
+        (0.9, 1.1, true),
+        (z0, z1, true),
+        (2.5, 3.5, true),
+        (4.5, 5.5, false),
+        (-1.5, -0.5, false),
+        (3.5, 4.5, false),
+    ] {
+        assert_eq!(
+            segment_between_boundary_arcs(&arcs, on(za), on(zb), tol, axis),
+            inside,
+            "generator z {za} -> {zb}"
+        );
+    }
+    let slanted = on(1.05) + tangent * 1e-3;
+    assert_eq!(
+        segment_between_boundary_arcs(&arcs, a, slanted, tol, axis),
+        segment_between_boundary_arcs(&arcs, a, slanted, tol, None)
+    );
 }
 
 // ── Winding-loop ordering: fmod-free wrap and nearest-sample fold ─────────

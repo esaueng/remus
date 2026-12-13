@@ -101,6 +101,18 @@ fn plate_bore_tunnel(topo: &mut Topology) -> SolidId {
     remus_algo::gfa::boolean(topo, BooleanOp::Cut, s, tunnel).unwrap()
 }
 
+/// Plate minus the horizontal tunnel alone, through the raw GFA.
+fn plate_tunnel(topo: &mut Topology) -> SolidId {
+    let plate = make_box(topo, 10.0, 10.0, 4.0).unwrap();
+    let tunnel = make_cylinder(topo, 1.2, 12.0).unwrap();
+    let tunnel = placed(
+        topo,
+        tunnel,
+        &(Mat4::translation(-1.0, 6.0, 2.0) * Mat4::rotation_y(FRAC_PI_2)),
+    );
+    remus_algo::gfa::boolean(topo, BooleanOp::Cut, plate, tunnel).unwrap()
+}
+
 /// The step-2 body minus `third`.
 fn chain(topo: &mut Topology, third: SolidId) -> SolidId {
     let s = plate_bore_tunnel(topo);
@@ -117,6 +129,20 @@ fn oblique_cutter(topo: &mut Topology) -> SolidId {
             * Mat4::rotation_z(FRAC_PI_6)
             * Mat4::translation(-8.0, 0.0, 0.0)
             * Mat4::rotation_y(FRAC_PI_2)),
+    )
+}
+
+/// The oblique cutter entered from its other end: the same solid, with its
+/// axis, seam and parameter directions reversed.
+fn reversed_oblique_cutter(topo: &mut Topology) -> SolidId {
+    let third = make_cylinder(topo, 0.8, 16.0).unwrap();
+    placed(
+        topo,
+        third,
+        &(Mat4::translation(5.0, 5.0, 2.3)
+            * Mat4::rotation_z(FRAC_PI_6)
+            * Mat4::translation(8.0, 0.0, 0.0)
+            * Mat4::rotation_y(-FRAC_PI_2)),
     )
 }
 
@@ -191,6 +217,27 @@ fn edge_readings(topo: &Topology, solid: SolidId) -> (usize, usize, usize) {
     (bad_id, bad_pos, split_keys)
 }
 
+/// Edges whose uses are not one forward and one reversed in the faces'
+/// effective orientation (a wire use flipped by a reversed face): the two
+/// faces at an edge must bound the material from opposite sides.
+fn misoriented_edges(topo: &Topology, solid: SolidId) -> usize {
+    let mut uses: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+    for fid in solid_faces(topo, solid).unwrap() {
+        let face = topo.face(fid).unwrap();
+        for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            for oe in topo.wire(wid).unwrap().edges() {
+                let entry = uses.entry(oe.edge().index()).or_default();
+                if oe.is_forward() == face.is_reversed() {
+                    entry.1 += 1;
+                } else {
+                    entry.0 += 1;
+                }
+            }
+        }
+    }
+    uses.values().filter(|&&counts| counts != (1, 1)).count()
+}
+
 fn volume_of(topo: &Topology, solid: SolidId) -> f64 {
     // An open shell can make the face integration fail; record that as a
     // non-finite reading rather than a setup panic.
@@ -212,9 +259,9 @@ fn assert_review_measurements(topo: &Topology, solid: SolidId, volume: f64, tag:
 }
 
 /// The desired result: every edge used exactly twice, by id and by position,
-/// every probe classified as expected, and the volume within 2e-4 of the
-/// independent reference. Every oracle is evaluated before the single
-/// assertion, so a failure reports every reading.
+/// once in each direction, every probe classified as expected, and the volume
+/// within 2e-4 of the independent reference. Every oracle is evaluated before
+/// the single assertion, so a failure reports every reading.
 fn assert_desired(
     topo: &Topology,
     solid: SolidId,
@@ -223,6 +270,7 @@ fn assert_desired(
     tag: &str,
 ) {
     let (bad_id, bad_pos, _) = edge_readings(topo, solid);
+    let misoriented = misoriented_edges(topo, solid);
     let wrong_probes: Vec<String> = probes
         .iter()
         .filter_map(|&([x, y, z], want)| {
@@ -234,10 +282,11 @@ fn assert_desired(
     let volume = volume_of(topo, solid);
     let rel = (volume - expected_volume).abs() / expected_volume;
     assert!(
-        bad_id == 0 && bad_pos == 0 && wrong_probes.is_empty() && rel < 2e-4,
+        bad_id == 0 && bad_pos == 0 && misoriented == 0 && wrong_probes.is_empty() && rel < 2e-4,
         "{tag}: edges not used twice = {bad_id}, unpaired position-keyed edges = \
-         {bad_pos}, wrong probes = {wrong_probes:?}, volume {volume:.6} vs reference \
-         {expected_volume} (rel {rel:.2e}); want 0, 0, [], rel < 2e-4"
+         {bad_pos}, misoriented edges = {misoriented}, wrong probes = {wrong_probes:?}, \
+         volume {volume:.6} vs reference {expected_volume} (rel {rel:.2e}); want 0, 0, 0, \
+         [], rel < 2e-4"
     );
 }
 
@@ -462,7 +511,7 @@ fn coaxial_wider_half_tunnel() {
         &(Mat4::translation(-1.0, 6.0, 2.0) * Mat4::rotation_y(FRAC_PI_2)),
     );
     let result = chain(&mut topo, third);
-    assert_review_measurements(&topo, result, 308.386_536, "coaxial wider half tunnel");
+    assert_review_measurements(&topo, result, 308.386_509, "coaxial wider half tunnel");
     assert_desired(
         &topo,
         result,
@@ -507,7 +556,7 @@ fn oblique_tunnel_crossing() {
     let mut topo = Topology::new();
     let third = oblique_cutter(&mut topo);
     let result = chain(&mut topo, third);
-    assert_review_measurements(&topo, result, 307.567_421, "oblique tunnel crossing");
+    assert_review_measurements(&topo, result, 307.567_427, "oblique tunnel crossing");
     assert_desired(
         &topo,
         result,
@@ -545,4 +594,206 @@ fn oblique_tunnel_crossing() {
         ],
         "oblique tunnel crossing",
     );
+}
+
+/// Watertight display meshes at both review deflections.
+fn assert_watertight(topo: &Topology, solid: SolidId, tag: &str) {
+    use remus_operations::tessellate::{edge_census, is_watertight, tessellate_solid};
+    for deflection in [0.05, 0.01] {
+        let mesh = tessellate_solid(topo, solid, deflection).unwrap();
+        let census = edge_census(&mesh);
+        assert!(is_watertight(&mesh), "{tag}: {deflection}, {census:?}");
+    }
+}
+
+/// The third cut keeps `y < 5.5`. Its face meets the bore wall in two rulings
+/// that run through the hole (the bore × tunnel loop spans y ∈ [4.8, 7]), and
+/// the tunnel wall in two lines through its bay. Before the fix the bore ×
+/// tunnel loop, sampled on an even 128-angle grid, strayed 2.3e-4 from both
+/// walls near its tangencies, twenty times the weld band the section-pave
+/// pass attaches trimming vertices within: the pass kept the rulings' pieces,
+/// yet the bore wall received no section and survived whole.
+///
+/// Reference, closed form: the plate's kept half minus the bore's and the
+/// tunnel's parts in it (a disc segment of each, the bore's chord 0.5 above
+/// its axis, the tunnel's 0.5 below), plus their overlap integrated over y as
+/// the product of the bore's x chord and the tunnel's z chord, with
+/// `y = 4.8 + 0.7 (1 − cos φ)` smoothing the square-root end.
+#[test]
+fn half_space_through_the_hole_and_the_bay() {
+    let bore_part = 4.0 * (2.0 * PI + 0.5 * 3.75f64.sqrt() + 4.0 * 0.25f64.asin());
+    let tunnel_part = 10.0 * (1.44 * (0.5f64 / 1.2).acos() - 0.5 * 1.19f64.sqrt());
+    let overlap = simpson(
+        |phi| {
+            let y = 0.7f64.mul_add(1.0 - phi.cos(), 4.8);
+            let bore_chord = 2.0 * (4.0 - (y - 5.0).powi(2)).max(0.0).sqrt();
+            let tunnel_chord = 2.0 * (1.44 - (y - 6.0).powi(2)).max(0.0).sqrt();
+            bore_chord * tunnel_chord * 0.7 * phi.sin()
+        },
+        0.0,
+        FRAC_PI_2,
+        4000,
+    );
+    let reference = 220.0 - bore_part - tunnel_part + overlap;
+    let mut topo = Topology::new();
+    let third = make_box(&mut topo, 12.0, 5.5, 6.0).unwrap();
+    let third = placed(&mut topo, third, &Mat4::translation(-1.0, 5.5, -1.0));
+    let result = chain(&mut topo, third);
+    let tag = "half space through the hole and the bay";
+    assert_desired(
+        &topo,
+        result,
+        reference,
+        &[
+            ([8.0, 3.0, 2.0], PointClassification::Inside),
+            ([8.0, 6.0, 3.5], PointClassification::Outside),
+            ([5.0, 4.0, 1.0], PointClassification::Outside),
+        ],
+        tag,
+    );
+    assert_material(
+        &topo,
+        result,
+        &[
+            // Below the tunnel beside the cut plane: material.
+            ((8.0, 5.2, 0.3), true),
+            // In the tunnel, and in the bore, on the kept side: void.
+            ((8.0, 5.2, 2.0), false),
+            ((5.0, 5.4, 3.5), false),
+            // Past the cut plane, clear of both: removed.
+            ((8.0, 8.0, 3.5), false),
+            ((1.0, 1.0, 2.0), true),
+        ],
+        tag,
+    );
+    // The measurement itself agrees with the closed form far inside the
+    // assert_desired band (3e-9 relative when recorded).
+    let volume = volume_of(&topo, result);
+    assert!(
+        (volume - reference).abs() < 1e-5,
+        "{tag}: {volume:.9} vs {reference:.9}"
+    );
+    assert_watertight(&topo, result, tag);
+}
+
+/// Area of a convex polygon clipped to the half-plane `keep(p) >= 0`.
+fn clip_polygon(poly: &[(f64, f64)], keep: impl Fn((f64, f64)) -> f64) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    for (i, &p) in poly.iter().enumerate() {
+        let q = poly[(i + 1) % poly.len()];
+        let (fp, fq) = (keep(p), keep(q));
+        if fp >= 0.0 {
+            out.push(p);
+        }
+        if (fp >= 0.0) != (fq >= 0.0) {
+            let t = fp / (fp - fq);
+            out.push((t.mul_add(q.0 - p.0, p.0), t.mul_add(q.1 - p.1, p.1)));
+        }
+    }
+    out
+}
+
+fn polygon_area(poly: &[(f64, f64)]) -> f64 {
+    let twice: f64 = (0..poly.len())
+        .map(|i| {
+            let (p, q) = (poly[i], poly[(i + 1) % poly.len()]);
+            p.0 * q.1 - q.0 * p.1
+        })
+        .sum();
+    0.5 * twice.abs()
+}
+
+/// Plate − tunnel − the oblique cutter entered from its other end. Each of the
+/// cutter's loops on the tunnel wall starts at a turning point of the sampled
+/// tunnel-angle branches, which lies on the cutter's seam; the x = 10 face
+/// cuts the exit loop, leaving an open piece that ends at that turning point.
+/// Once the section curves were accurate, the open cylinder-section refit
+/// qualified that piece and then refused it ("untrusted endpoint has no unique
+/// finite cap"): no regular branch station reaches a turning point. That
+/// point lies outside the refit's regular-branch domain, which now declines
+/// it and keeps the sampled section.
+///
+/// Reference: plate − tunnel − the cutter's part in the plate (it crosses the
+/// plate whole, π r² · 10 / cos 30°) + tunnel ∩ cutter. Each horizontal slice
+/// of the overlap is the parallelogram where the tunnel's y strip crosses the
+/// cutter's oblique strip, clipped to the plate's x extent; it is integrated
+/// over z with `z = 2.3 − 0.8 cos φ` smoothing the cutter's square-root ends.
+#[test]
+fn tunnel_with_a_reversed_oblique_cutter() {
+    let (s30, c30) = FRAC_PI_6.sin_cos();
+    let slice = |z: f64| {
+        let (t2, w2) = (1.44 - (z - 2.0).powi(2), 0.64 - (z - 2.3).powi(2));
+        if t2 <= 0.0 || w2 <= 0.0 {
+            return 0.0;
+        }
+        let (t, w) = (t2.sqrt(), w2.sqrt());
+        // The corner on tunnel side `sy` and cutter side `sw`: on the line
+        // y = 6 + sy·t where (p − (5, 5))·(−sin 30°, cos 30°) = sw·w.
+        let corner = |sy: f64, sw: f64| {
+            let y = sy.mul_add(t, 6.0);
+            (5.0 + ((y - 5.0) * c30 - sw * w) / s30, y)
+        };
+        let poly = [
+            corner(-1.0, -1.0),
+            corner(-1.0, 1.0),
+            corner(1.0, 1.0),
+            corner(1.0, -1.0),
+        ];
+        let poly = clip_polygon(&poly, |p| 10.0 - p.0);
+        let poly = clip_polygon(&poly, |p| p.0);
+        if poly.len() < 3 {
+            0.0
+        } else {
+            polygon_area(&poly)
+        }
+    };
+    let overlap = simpson(
+        |phi| slice(0.8f64.mul_add(-phi.cos(), 2.3)) * 0.8 * phi.sin(),
+        0.0,
+        PI,
+        20000,
+    );
+    let reference = 400.0 - 14.4 * PI - 6.4 * PI / c30 + overlap;
+    let mut topo = Topology::new();
+    let third = reversed_oblique_cutter(&mut topo);
+    let body = plate_tunnel(&mut topo);
+    let result = remus_algo::gfa::boolean(&mut topo, BooleanOp::Cut, body, third)
+        .expect("the reversed cutter cuts");
+    let tag = "tunnel with a reversed oblique cutter";
+    let axis = |s: f64, dz: f64| [5.0 + s * c30, 5.0 + s * s30, 2.3 + dz];
+    assert_desired(
+        &topo,
+        result,
+        reference,
+        &[
+            (axis(-3.0, 0.0), PointClassification::Outside),
+            (axis(-3.0, 1.0), PointClassification::Inside),
+            ([1.0, 1.0, 2.0], PointClassification::Inside),
+        ],
+        tag,
+    );
+    let axis = |s: f64, dz: f64| {
+        let [x, y, z] = axis(s, dz);
+        (x, y, z)
+    };
+    assert_material(
+        &topo,
+        result,
+        &[
+            // Where the cutter crosses the tunnel, and past it (0.4 outside
+            // the tunnel wall there): void; 1.0 above that: material.
+            (axis(1.0, 0.0), false),
+            (axis(4.5, 0.0), false),
+            (axis(4.5, 1.0), true),
+            ((1.0, 6.0, 2.0), false),
+            ((1.0, 1.0, 2.0), true),
+        ],
+        tag,
+    );
+    let volume = volume_of(&topo, result);
+    assert!(
+        (volume - reference).abs() < 1e-5,
+        "{tag}: {volume:.9} vs {reference:.9}"
+    );
+    assert_watertight(&topo, result, tag);
 }
