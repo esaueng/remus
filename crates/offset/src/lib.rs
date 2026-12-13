@@ -116,6 +116,9 @@ struct ThickSolidResult {
 /// Offset all faces of a solid by the given signed distance.
 ///
 /// Positive distance offsets outward (enlarges), negative inward (shrinks).
+/// Inward intersection joints check for slab collapse and for straight
+/// edges lost between three-plane corners of a planar shell, even with
+/// self-intersection removal off. These checks do not detect every fold.
 ///
 /// # Errors
 ///
@@ -252,26 +255,33 @@ fn thick_solid_impl(
             return Err(OffsetError::ShellInterference(found));
         }
     }
-    // Fold detection judges the rebuilt faces, and the loop builder winds
-    // each of them to its own normal, so a body offset inward past half its
-    // width comes back closed and valid however far it collapsed (a
-    // 1 x 1 x 3 box at -0.51: 7.92e-4, at every scale; `main` refused only
-    // sub-unit bodies, through an absolute area floor). With detection on,
-    // refuse the certified collapse before anything is built. Only a slab
-    // left at most the linear tolerance wide counts: a margin scaled to the
-    // slab refused a 2^26 box offset to a legal 3.05e-5 wall, and the band
-    // above the tolerance stays with the detector, as on `main`.
-    if options.remove_self_intersections && distance < 0.0 && exclude.is_empty() {
+    // Rewinding each loop to its own normal can hide a collapse even from
+    // fold detection. Check the source before construction, independently
+    // of that option. An excluded face stays put, so these uniform bounds
+    // do not apply to an opening. Keep the existing order of refusals for
+    // arc joints, which do not support inward offsets.
+    if distance < 0.0
+        && exclude.is_empty()
+        && (options.joint == JointType::Intersection || options.remove_self_intersections)
+    {
         let outer = topo.solid(solid)?.outer_shell();
+        // Use only the linear tolerance on the remaining width. Scaling
+        // the margin to the original slab can reject a legal thin result.
         if let Some(thickness) = interference::shell_slab_thickness(topo, outer)?
             && thickness - 2.0 * distance.abs() <= linear
         {
+            if !options.remove_self_intersections {
+                return Err(OffsetError::CollapsedSolid);
+            }
             return Err(OffsetError::SelfIntersection {
                 reason: format!(
                     "an inward offset of {distance} collapses the body: its certified \
                      slab width {thickness} is at most twice the distance"
                 ),
             });
+        }
+        if options.joint == JointType::Intersection {
+            interference::check_planar_edge_survival(topo, outer, distance, options.tolerance)?;
         }
     }
 

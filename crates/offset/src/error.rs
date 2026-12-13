@@ -154,7 +154,7 @@ pub enum OffsetError {
         curve: &'static str,
     },
 
-    /// The offset distance exceeds the local curvature, collapsing the solid.
+    /// The offset distance leaves no solid thickness within tolerance.
     #[error("offset distance collapses the solid")]
     CollapsedSolid,
 }

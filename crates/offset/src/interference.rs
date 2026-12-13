@@ -41,12 +41,15 @@
 //! that does not clear `K` leaves the separation unproven, not refuted.
 
 use remus_math::aabb::Aabb3;
+use remus_math::det_hash::DetHashMap;
+use remus_math::tolerance::Tolerance;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::shell::ShellId;
 use remus_topology::solid::SolidId;
+use remus_topology::vertex::VertexId;
 
 use crate::cavity;
 use crate::error::OffsetError;
@@ -405,6 +408,71 @@ pub fn shell_slab_thickness(topo: &Topology, shell: ShellId) -> Result<Option<f6
         thickness = Some(thickness.map_or(width, |t: f64| t.min(width)));
     }
     Ok(thickness)
+}
+
+/// A prism can empty before its narrowest slab closes (a triangle at its
+/// inradius), or lose just one face (a chamfer). The intersection builder
+/// keeps the source adjacencies. If two corners meet or exchange order
+/// along their common edge, that construction is no longer possible.
+///
+/// Check straight-edged polyhedra at corners fixed by three independent
+/// planes. Leave other corners to the ordinary construction. Use local
+/// displacements throughout so placement does not enter the plane solve.
+pub(crate) fn check_planar_edge_survival(
+    topo: &Topology,
+    shell: ShellId,
+    distance: f64,
+    tolerance: Tolerance,
+) -> Result<(), OffsetError> {
+    let faces = topo.shell(shell)?.faces();
+    let mut normals: DetHashMap<VertexId, Vec<Vec3>> = DetHashMap::default();
+    for &face in faces {
+        let Some((normal, _)) = outward_plane(topo, face)? else {
+            return Ok(());
+        };
+        for vertex in remus_topology::explorer::face_vertices(topo, face)? {
+            normals.entry(vertex).or_default().push(normal);
+        }
+    }
+
+    // Each plane requires n · shift = distance. Subtracting the first
+    // equation from the others gives two vectors orthogonal to the shift.
+    let shift = |vertex| {
+        let &[a, b, c] = normals.get(&vertex)?.as_slice() else {
+            return None;
+        };
+        let direction = (b - a).cross(c - a);
+        let determinant = a.dot(direction);
+        (determinant.abs() > tolerance.angular).then(|| direction * (distance / determinant))
+    };
+    for &face in faces {
+        for id in face_edges(topo, face)? {
+            let edge = topo.edge(id)?;
+            if !matches!(edge.curve(), EdgeCurve::Line) {
+                continue;
+            }
+            let (Some(start), Some(end)) = (shift(edge.start()), shift(edge.end())) else {
+                continue;
+            };
+            let span = topo.vertex(edge.end())?.point() - topo.vertex(edge.start())?.point();
+            let Some(axis) = unit(span) else {
+                continue;
+            };
+            let remaining = span.length() + (end - start).dot(axis);
+            if remaining <= tolerance.linear {
+                return Err(OffsetError::TopologyChange {
+                    kind: crate::RefusalKind::Limit,
+                    face: Some(face),
+                    edge: Some(id),
+                    reason: format!(
+                        "inward offset of {distance} collapses edge {} (remaining signed length {remaining})",
+                        id.index()
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Predict, before construction, a shell interference the offset would
