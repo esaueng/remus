@@ -23,7 +23,7 @@ pub use remus_algo::error::NaryFuseRefusal;
 pub use remus_algo::gfa::{EdgeEvent, EntityEvolution, VertexEvent};
 use remus_math::compact_sort::CompactSort;
 pub use store_local::{set_thread_store_local_cuts, thread_store_local_cuts_enabled};
-pub use types::{BooleanOp, BooleanOptions, FaceSpec};
+pub use types::{BooleanOp, BooleanOptions, FaceSpec, WireSpan};
 
 /// Exact cellular boolean output: a Compound plus per-region construction
 /// history in the same stable order as the Compound's solid list.

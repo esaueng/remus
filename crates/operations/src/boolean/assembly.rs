@@ -20,7 +20,7 @@ use remus_topology::vertex::{Vertex, VertexId};
 use remus_topology::wire::{OrientedEdge, Wire, WireId};
 
 use super::face_polygon;
-use super::types::{FaceSpec, MIN_SOLID_FACES};
+use super::types::{FaceSpec, MIN_SOLID_FACES, WireSpan};
 
 /// Compute the centroid of a polygon.
 ///
@@ -679,6 +679,111 @@ fn clone_existing_face(
     })
 }
 
+/// Materialise a [`FaceSpec::ExistingRewired`]: copy the source face's
+/// surface, orientation and inner wires, and build its outer wire span by
+/// span — a kept source edge is copied with its curve (from the same memo as
+/// every other copied face), a joined span takes the edge already minted
+/// between its two vertices, else the published boundary curve joining them,
+/// else a straight line.
+///
+/// # Errors
+///
+/// `Unsupported` when a span joins a vertex to itself or the spans do not
+/// close into one loop.
+fn rewire_existing_face(
+    topo: &mut Topology,
+    source: FaceId,
+    outer: &[WireSpan],
+    maps: &mut CopyMaps<'_>,
+) -> Result<FaceId, crate::OperationsError> {
+    let refuse = |reason: &str| crate::OperationsError::Unsupported {
+        operation: "assemble_solid_mixed",
+        reason: reason.into(),
+    };
+    let (surface, reversed, source_inner) = {
+        let f = topo.face(source)?;
+        (
+            f.surface().clone(),
+            f.is_reversed(),
+            f.inner_wires().to_vec(),
+        )
+    };
+    let mut oriented: Vec<OrientedEdge> = Vec::with_capacity(outer.len());
+    // Where the loop stands after each span, to hold the spans to one loop.
+    let mut ends: Vec<(VertexId, VertexId)> = Vec::with_capacity(outer.len());
+    for span in outer {
+        match span {
+            WireSpan::Source { edge, forward } => {
+                let source_start = topo.edge(*edge)?.start();
+                let new_edge = copy_edge(topo, *edge, maps)?;
+                let (new_start, new_end) = {
+                    let e = topo.edge(new_edge)?;
+                    (e.start(), e.end())
+                };
+                // As in `copy_wire`: a memoised copy may run the other way.
+                let same_direction = new_start == copy_vertex(topo, source_start, maps)?;
+                let is_forward = *forward == same_direction;
+                oriented.push(OrientedEdge::new(new_edge, is_forward));
+                ends.push(if is_forward {
+                    (new_start, new_end)
+                } else {
+                    (new_end, new_start)
+                });
+            }
+            WireSpan::Joined { start, end } => {
+                let mut vertex_at = |topo: &mut Topology, p: Point3| {
+                    let key = quantize_point(p, maps.resolution);
+                    *maps
+                        .vertex_map
+                        .entry(key)
+                        .or_insert_with(|| topo.add_vertex(Vertex::new(p, maps.tol.linear)))
+                };
+                let from = vertex_at(topo, *start);
+                let to = vertex_at(topo, *end);
+                if from == to {
+                    return Err(refuse("rewired face joins a vertex to itself"));
+                }
+                let (a, b) = (from.index(), to.index());
+                let key = if a <= b { (a, b) } else { (b, a) };
+                let edge_id = if let Some(&existing) = maps.edge_map.get(&key) {
+                    existing
+                } else {
+                    let edge = override_edge(
+                        topo,
+                        maps.boundary_curves,
+                        (*start, from),
+                        (*end, to),
+                        maps.tol,
+                    )?
+                    .unwrap_or_else(|| Edge::new(from, to, EdgeCurve::Line));
+                    let minted = topo.add_edge(edge);
+                    maps.edge_map.insert(key, minted);
+                    minted
+                };
+                let is_forward = topo.edge(edge_id)?.start() == from;
+                oriented.push(OrientedEdge::new(edge_id, is_forward));
+                ends.push((from, to));
+            }
+        }
+    }
+    let closes =
+        !ends.is_empty() && (0..ends.len()).all(|i| ends[i].1 == ends[(i + 1) % ends.len()].0);
+    if !closes {
+        return Err(refuse("rewired face spans do not close into one loop"));
+    }
+    let outer_wire =
+        topo.add_wire(Wire::new(oriented, true).map_err(crate::OperationsError::Topology)?);
+    let mut inner_wires = Vec::with_capacity(source_inner.len());
+    for wid in source_inner {
+        inner_wires.push(copy_wire(topo, wid, maps)?);
+    }
+    Ok(if reversed {
+        topo.add_face(Face::new_reversed(outer_wire, inner_wires, surface))
+    } else {
+        topo.add_face(Face::new(outer_wire, inner_wires, surface))
+    })
+}
+
 /// Build inner wire topology from vertex position lists.
 ///
 /// For each inner wire (a closed loop of vertex positions), creates vertices
@@ -908,6 +1013,14 @@ fn assemble_solid_mixed_traced(
     for spec in face_specs {
         let face = match spec {
             FaceSpec::Existing { face, .. } | FaceSpec::ExistingTrimmedInners { face, .. } => *face,
+            FaceSpec::ExistingRewired { face, outer } => {
+                for span in outer {
+                    if let WireSpan::Joined { start, end } = span {
+                        existing_points.extend([*start, *end]);
+                    }
+                }
+                *face
+            }
             _ => continue,
         };
         let f = topo.face(face)?;
@@ -967,7 +1080,9 @@ fn assemble_solid_mixed_traced(
     // first, or that edge is fixed as a chord for everyone.
     //
     // 1. Faces copied whole, carrying the exact curves — hole rims, bore
-    //    seams — that no positional spec can express at all.
+    //    seams — that no positional spec can express at all. A rewired face
+    //    goes with them: its kept edges are copies too, and a copy never
+    //    looks for an edge a positional spec minted before it.
     // 2. Arc-minting specs, so a face bounded by circles (a cylindrical wall, a
     //    blend stripe's end sections, a corner ball patch) publishes them.
     // 3. Copied faces whose outer wire is REBUILT: the trimmed boundary they
@@ -981,6 +1096,7 @@ fn assemble_solid_mixed_traced(
             s,
             FaceSpec::Existing { outer: None, .. }
                 | FaceSpec::ExistingTrimmedInners { outer: None, .. }
+                | FaceSpec::ExistingRewired { .. }
         )
     };
     let arc_minting = |s: &FaceSpec| {
@@ -1052,6 +1168,19 @@ fn assemble_solid_mixed_traced(
                 };
                 let new_face =
                     clone_existing_face(topo, *face, outer.as_deref(), inner, &mut maps)?;
+                face_ids.push(new_face);
+                face_spec_indices.push(spec_index);
+            }
+            FaceSpec::ExistingRewired { face, outer } => {
+                let mut maps = CopyMaps {
+                    vertex_map: &mut vertex_map,
+                    edge_map: &mut edge_map,
+                    edge_copies: &mut edge_copies,
+                    boundary_curves,
+                    resolution,
+                    tol,
+                };
+                let new_face = rewire_existing_face(topo, *face, outer, &mut maps)?;
                 face_ids.push(new_face);
                 face_spec_indices.push(spec_index);
             }
@@ -1429,7 +1558,8 @@ fn assemble_solid_mixed_traced(
                     FaceSpec::CylindricalFace { .. }
                     | FaceSpec::SphereCapFace { .. }
                     | FaceSpec::Existing { .. }
-                    | FaceSpec::ExistingTrimmedInners { .. } => {
+                    | FaceSpec::ExistingTrimmedInners { .. }
+                    | FaceSpec::ExistingRewired { .. } => {
                         // Filtered out of `cylindrical_first` above.
                         continue;
                     }
@@ -1546,6 +1676,22 @@ fn assemble_solid_mixed_traced(
                         }
                         wires.extend(inner_points);
                         wires
+                    }
+                    FaceSpec::ExistingRewired { face, outer } => {
+                        let (_, inner_points) =
+                            existing_spec_wire_points(topo, *face).unwrap_or_default();
+                        let outer_points = outer
+                            .iter()
+                            .filter_map(|span| match span {
+                                WireSpan::Source { edge, forward } => {
+                                    let edge = topo.edge(*edge).ok()?;
+                                    let vertex = if *forward { edge.start() } else { edge.end() };
+                                    Some(topo.vertex(vertex).ok()?.point())
+                                }
+                                WireSpan::Joined { start, .. } => Some(*start),
+                            })
+                            .collect();
+                        std::iter::once(outer_points).chain(inner_points).collect()
                     }
                     _ => std::iter::once(spec.vertices().to_vec())
                         .chain(spec.inner_wires().iter().cloned())
