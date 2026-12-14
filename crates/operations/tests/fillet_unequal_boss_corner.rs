@@ -23,6 +23,12 @@
 //! patches are sampled). Each corner patch's boundaries are measured for G1
 //! continuity against the face across them. Group edits match a fresh
 //! construction from the sharp part in the planner's stage order.
+//!
+//! An equal-radius corner is a smooth carrier (cubic across its exact
+//! stations, G1 everywhere): it is held to a far tighter continuity bar
+//! than the ruled unequal patches, and measured against the true
+//! rolling-ball surface (the pipe of the ball radius about the spine,
+//! computed here independently of the kernel) to the modeling tolerance.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -32,7 +38,9 @@ use remus_check::classify::{ClassifyOptions, PointClassification, classify_point
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::blend_cluster::{Convexity, recognize_blend_cluster};
 use remus_operations::blend_ops::{fillet_cascade, fillet_cascade_radii};
+use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::measure::solid_volume;
+use remus_operations::primitives::{make_box, make_cylinder};
 use remus_operations::resize_blend::{resize_blend, resize_blend_failure_code};
 use remus_operations::tessellate::{
     TriangleMesh, boundary_edge_count, non_manifold_edge_count, tessellate_solid,
@@ -374,11 +382,25 @@ fn assert_corners(topo: &Topology, solid: SolidId, corners: usize, label: &str) 
         }
         found += 1;
         assert!(rows.len() >= 4, "{label}: {rows:?}");
+        if is_smooth(topo, patch) {
+            // An equal-radius corner: cubic across its stations, so G1
+            // to the deviation's order everywhere.
+            for (kind, angle, gap) in &rows {
+                assert!(
+                    *angle < SMOOTH_ANGLE,
+                    "{label}: G1 against {kind}: {angle} degrees"
+                );
+                assert!(*gap < SMOOTH_GAP, "{label}: boundary off {kind} by {gap}");
+            }
+            assert_on_rolling_ball(topo, patch, 6.0, 4.0, 24.0, label);
+            check_sides(topo, solid, patch, label);
+            continue;
+        }
         // The patch is ruled between 513 exact sections, so its normal
-        // turns in steps of about 0.09 degrees along every boundary: the
-        // same as the equal-radius corner (measured 0.04-0.11 degrees and
-        // 5e-6 against the very same neighbours); these corners measure
-        // 0.02-0.13 degrees.
+        // turns in steps of about 0.09 degrees along every boundary
+        // (measured 0.04-0.11 degrees and 5e-6 against the very same
+        // neighbours on the former ruled equal-radius corner); these
+        // corners measure 0.02-0.13 degrees.
         for (kind, angle, gap) in &rows {
             assert!(*angle < 0.15, "{label}: G1 against {kind}: {angle} degrees");
             assert!(*gap < 1e-5, "{label}: boundary off {kind} by {gap}");
@@ -415,6 +437,94 @@ fn check_sides(topo: &Topology, solid: SolidId, patch: FaceId, label: &str) {
             );
         }
     }
+}
+
+/// Largest normal angle (degrees) across a smooth corner patch's boundary.
+const SMOOTH_ANGLE: f64 = 1e-3;
+/// Largest distance of a smooth corner patch's boundary off either face.
+const SMOOTH_GAP: f64 = 2e-7;
+/// The modeling tolerance a smooth corner patch is held to against the
+/// true rolling-ball surface.
+const SMOOTH_DEVIATION: f64 = 1e-7;
+
+/// Whether `patch` is a smooth corner carrier (cubic across its stations)
+/// rather than a ruled one.
+fn is_smooth(topo: &Topology, patch: FaceId) -> bool {
+    matches!(topo.face(patch).unwrap().surface(), FaceSurface::Nurbs(n) if n.degree_v() == 3)
+}
+
+/// Distance of `point` from the true surface of a ball of radius `ball`
+/// rolling on a boss of radius `boss` (axis Z through the origin) over a
+/// convex round of the same radius under the block top `top`, on either
+/// side: `| |point - spine| - ball |`, the spine's ball centres lying on
+/// the boss offset and the round's offset, found by scan and golden
+/// section over the quarter turn (and a little past it).
+fn off_rolling_ball(point: Point3, boss: f64, ball: f64, top: f64) -> f64 {
+    let spine = |a: f64, swap: bool| {
+        let across = ball.mul_add(2.0 * a.sin(), ball);
+        let z = (2.0 * ball).mul_add(a.cos(), top - ball);
+        let along = ((boss + ball).powi(2) - across * across).sqrt();
+        if swap {
+            Point3::new(across, along, z)
+        } else {
+            Point3::new(along, across, z)
+        }
+    };
+    let mut best = f64::INFINITY;
+    for swap in [false, true] {
+        let distance = |a: f64| (point - spine(a, swap)).length();
+        let (lo, hi) = (-std::f64::consts::FRAC_PI_2 - 0.1, 0.1);
+        let steps = 400;
+        let mut seed = (f64::INFINITY, lo);
+        for k in 0..=steps {
+            let a = (hi - lo).mul_add(f64::from(k) / f64::from(steps), lo);
+            if distance(a) < seed.0 {
+                seed = (distance(a), a);
+            }
+        }
+        let step = (hi - lo) / f64::from(steps);
+        let (mut a, mut b) = (seed.1 - step, seed.1 + step);
+        let phi = 0.5 * (5.0f64.sqrt() - 1.0);
+        for _ in 0..100 {
+            let c = b - phi * (b - a);
+            let d = a + phi * (b - a);
+            if distance(c) < distance(d) {
+                b = d;
+            } else {
+                a = c;
+            }
+        }
+        best = best.min((distance(0.5 * (a + b)) - ball).abs());
+    }
+    best
+}
+
+/// A smooth corner patch lies on the true rolling-ball surface to the
+/// modeling tolerance, on a 65 x 9 grid.
+fn assert_on_rolling_ball(
+    topo: &Topology,
+    patch: FaceId,
+    boss: f64,
+    ball: f64,
+    top: f64,
+    label: &str,
+) {
+    let FaceSurface::Nurbs(nurbs) = topo.face(patch).unwrap().surface() else {
+        unreachable!()
+    };
+    let ((u0, u1), (v0, v1)) = (nurbs.domain_u(), nurbs.domain_v());
+    let mut worst = 0.0f64;
+    for i in 0..=64 {
+        let v = (v1 - v0).mul_add(f64::from(i) / 64.0, v0);
+        for k in 0..=8 {
+            let u = (u1 - u0).mul_add(f64::from(k) / 8.0, u0);
+            worst = worst.max(off_rolling_ball(nurbs.evaluate(u, v), boss, ball, top));
+        }
+    }
+    assert!(
+        worst <= SMOOTH_DEVIATION,
+        "{label}: corner patch {worst} off the rolling-ball surface"
+    );
 }
 
 /// A point beside the wall at mid height, near the sharp seam: filled by
@@ -524,12 +634,13 @@ fn concave_runs_of_different_radii_mitre_in_one_call() {
     }
 }
 
-/// Seam R2 (either side, then both) and R2.6 under the R4 shoulder, with R4
-/// top rounds and the R1 cap rim, and with R1.9 top rounds: every corner is
-/// a G1 patch and every band stays exact.
+/// All R4 (both corners smooth), seam R2 (either side, then both) and R2.6
+/// under the R4 shoulder, with R4 top rounds and the R1 cap rim, and with
+/// R1.9 top rounds: every corner is a G1 patch and every band stays exact.
 #[test]
 fn unequal_seam_and_shoulder_corners_build_from_the_sharp_part() {
     for (seams, round, rim) in [
+        ([4.0, 4.0], 4.0, false),
         ([2.0, 4.0], 4.0, true),
         ([4.0, 2.0], 4.0, true),
         ([2.0, 2.0], 4.0, true),
@@ -764,4 +875,89 @@ fn video_a2_edits_rebuild_through_the_group_in_sequence() {
         "{error}"
     );
     assert_eq!(fingerprint(&topo, solid), before, "refused seam edit");
+}
+
+// ---------------------------------------------------------------------------
+// An equal-radius corner on a large boss.
+
+/// A 30 x 18 x 24 block with an R12, 40 tall boss on its x = 0, y = 0 edge,
+/// the straight top edge on the y = 0 face and the two concave edges where
+/// the boss meets the block (up the wall and across the top) rounded R1 in
+/// one call: the seam blend builds the concave run exactly, and the convex
+/// edge closes the corner with one smooth patch, the only sampled face. The
+/// patch is G1 to its neighbours (the boss, the seam cylinder, the round
+/// and the shoulder torus), lies on the true rolling-ball surface to the
+/// modeling tolerance, and the solid is closed and validator-clean.
+#[test]
+fn equal_radius_corner_on_a_large_boss_is_smooth() {
+    let mut topo = Topology::new();
+    let boss = make_cylinder(&mut topo, 12.0, 40.0).unwrap();
+    let block = make_box(&mut topo, 30.0, 18.0, 24.0).unwrap();
+    let body = boolean(&mut topo, BooleanOp::Fuse, boss, block).unwrap();
+    let edge = |topo: &Topology, a: Point3, b: Point3| -> EdgeId {
+        solid_edges(topo, body)
+            .unwrap()
+            .into_iter()
+            .find(|&edge| {
+                let (p, q) = edge_ends(topo, edge);
+                ((p - a).length() < 1e-6 && (q - b).length() < 1e-6)
+                    || ((p - b).length() < 1e-6 && (q - a).length() < 1e-6)
+            })
+            .unwrap_or_else(|| panic!("edge {a:?} -- {b:?}"))
+    };
+    let edges = vec![
+        edge(
+            &topo,
+            Point3::new(12.0, 0.0, 24.0),
+            Point3::new(30.0, 0.0, 24.0),
+        ),
+        edge(
+            &topo,
+            Point3::new(12.0, 0.0, 24.0),
+            Point3::new(0.0, 12.0, 24.0),
+        ),
+        edge(
+            &topo,
+            Point3::new(12.0, 0.0, 24.0),
+            Point3::new(12.0, 0.0, 0.0),
+        ),
+    ];
+    let edges = remus_operations::query::filter_filletable_edges(&topo, body, &edges).unwrap();
+    let solid = fillet_cascade(&mut topo, body, &edges, 1.0).unwrap().solid;
+    let label = "R12 boss, R1 corner";
+    verify(&topo, solid, label);
+    assert!(
+        remus_topology::validation::validate_shell_closed(
+            topo.shell(topo.solid(solid).unwrap().outer_shell())
+                .unwrap(),
+            &topo
+        )
+        .is_ok(),
+        "{label}: closed shell"
+    );
+    let mut expected = BTreeMap::new();
+    expected.insert("plane".to_owned(), 10);
+    expected.insert("sampled".to_owned(), 1);
+    expected.insert("torus 13.000/1.000".to_owned(), 1);
+    expected.insert("cylinder 1.000".to_owned(), 2);
+    expected.insert("cylinder 12.000".to_owned(), 1);
+    assert_eq!(census(&topo, solid), expected, "{label}");
+    let patches = corner_patches(&topo, solid);
+    assert_eq!(patches.len(), 1, "{label}");
+    let patch = patches[0];
+    assert!(is_smooth(&topo, patch), "{label}: smooth carrier");
+    let rows = boundary_continuity(&topo, solid, patch);
+    let kinds: Vec<&str> = rows.iter().map(|(kind, _, _)| kind.as_str()).collect();
+    for kind in ["cylinder R12", "cylinder R1", "torus 13/1"] {
+        assert!(kinds.contains(&kind), "{label}: {rows:?}");
+    }
+    for (kind, angle, gap) in &rows {
+        assert!(
+            *angle < SMOOTH_ANGLE,
+            "{label}: G1 against {kind}: {angle} degrees"
+        );
+        assert!(*gap < SMOOTH_GAP, "{label}: boundary off {kind} by {gap}");
+    }
+    assert_on_rolling_ball(&topo, patch, 12.0, 1.0, 24.0, label);
+    check_sides(&topo, solid, patch, label);
 }

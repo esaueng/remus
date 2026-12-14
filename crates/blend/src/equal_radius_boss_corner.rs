@@ -38,6 +38,8 @@ use remus_math::vec::Vec3;
 use crate::BlendError;
 use crate::section::CircSection;
 
+mod smooth_patch;
+
 #[derive(Clone, Copy)]
 pub struct CornerFrame {
     origin: Point3,
@@ -575,6 +577,112 @@ fn contact_curve(points: Vec<Point3>) -> Result<NurbsCurve, BlendError> {
     knots.extend([1.0, 1.0]);
     Ok(NurbsCurve::new(1, knots, points, vec![1.0; n])?)
 }
+/// Most spans the smooth equal-radius carrier may take.
+const SMOOTH_MAX_SPANS: usize = 1024;
+
+/// The corner patch's carrier, its contact curves and the sections the
+/// rest of the corner is cut along.
+struct Carrier {
+    surface: remus_math::nurbs::surface::NurbsSurface,
+    /// Contact along the boss (the carrier's `u = 0` row).
+    boss: NurbsCurve,
+    /// Contact along the round (the carrier's `u = 1` row).
+    strip: NurbsCurve,
+    /// The seam cylinder's latitude section.
+    first: CircSection,
+    /// The shoulder torus's meridian section.
+    last: CircSection,
+    /// A section in the middle of the corner (orients the face).
+    middle: CircSection,
+    /// The boss seam's crossing: its parameter on the boss contact and its
+    /// point there.
+    seam: Option<(f64, Point3)>,
+}
+
+/// Deviation an equal-radius carrier is held to: the modeling tolerance,
+/// or the rounding of coordinates this far out where that is larger.
+fn smooth_target(source: &Sources, radius: f64) -> f64 {
+    let o = source.frame.origin;
+    let reach = o.x().abs().max(o.y().abs()).max(o.z().abs())
+        + source.boss_radius
+        + source.far_x
+        + 3.0 * radius;
+    remus_math::tolerance::Tolerance::new()
+        .linear
+        .max(reach * 1e-11)
+}
+
+/// The corner's carrier. Equal radii take the smooth patch (cubic Hermite
+/// across exact stations, G1, deviation measured and disclosed); unequal
+/// radii keep the sampled degree-(2, 1) band through 513 exact sections,
+/// whose stations the blend group reads back as a variable-radius carrier.
+fn carrier(source: &Sources, radius: f64, seam: Option<f64>) -> Result<Carrier, BlendError> {
+    let (frame, boss_radius) = (source.frame, source.boss_radius);
+    if source.radii.is_equal() {
+        let section = |t: f64| Ok(section_at(frame, boss_radius, radius, t));
+        let patch = smooth_patch::fit(
+            section,
+            seam.as_slice(),
+            smooth_target(source, radius),
+            SMOOTH_MAX_SPANS,
+        )?;
+        log::debug!(
+            target: "remus_approx",
+            "fillet: equal-radius boss corner is a G1 cubic carrier through {} closed-form rolling sections, measured deviation {:.3e} (contacts {:.3e}) <= {:.3e}",
+            patch.stations.len(),
+            patch.deviation,
+            patch.contact_deviation,
+            patch.target
+        );
+        return Ok(Carrier {
+            boss: patch.contact(true)?,
+            strip: patch.contact(false)?,
+            surface: patch.surface,
+            first: section_at(frame, boss_radius, radius, 0.0),
+            last: section_at(frame, boss_radius, radius, 1.0),
+            middle: section_at(frame, boss_radius, radius, 0.5),
+            seam: seam.map(|t| (t, section_at(frame, boss_radius, radius, t).p1)),
+        });
+    }
+    let mut samples = sections_with_radii(frame, boss_radius, source.radii, 513)?;
+    if folds(&samples) {
+        return Err(invalid(format!(
+            "boss corner envelope folds: a ball growing from R{} to R{} cannot ride an R{} round",
+            source.radii.seam, source.radii.shoulder, source.radii.convex
+        )));
+    }
+    let seam_station = if let Some(parameter) = seam {
+        samples.push(section_with_radii(
+            frame,
+            boss_radius,
+            source.radii,
+            parameter,
+        )?);
+        samples.compact_sort_by(|a, b| a.t.total_cmp(&b.t));
+        samples.dedup_by(|a, b| (a.t - b.t).abs() < 1e-12);
+        Some(
+            samples
+                .iter()
+                .position(|section| (section.t - parameter).abs() < 1e-12)
+                .ok_or_else(|| invalid("boss seam station missing"))?,
+        )
+    } else {
+        None
+    };
+    log::debug!(target:"remus_approx","fillet: unequal-radius boss corner uses {} closed-form rolling sections and a sampled NURBS band",samples.len());
+    #[allow(clippy::cast_precision_loss)]
+    let seam =
+        seam_station.map(|index| (index as f64 / (samples.len() - 1) as f64, samples[index].p1));
+    Ok(Carrier {
+        surface: crate::walker::approximate_blend_surface_linear_v(&samples)?,
+        boss: contact_curve(samples.iter().map(|section| section.p1).collect())?,
+        strip: contact_curve(samples.iter().map(|section| section.p2).collect())?,
+        first: samples[0].clone(),
+        last: samples[samples.len() - 1].clone(),
+        middle: samples[samples.len() / 2].clone(),
+        seam,
+    })
+}
 fn minor_arc(
     topo: &mut Topology,
     a: VertexId,
@@ -726,31 +834,8 @@ pub fn blend(
     );
     let original = solid_faces(topo, solid)?;
     let seam = crossed_seam(topo, adjacency, &source, radius)?;
-    let mut samples = sections_with_radii(source.frame, source.boss_radius, source.radii, 513)?;
-    if !source.radii.is_equal() && folds(&samples) {
-        return Err(invalid(format!(
-            "boss corner envelope folds: a ball growing from R{} to R{} cannot ride an R{} round",
-            source.radii.seam, source.radii.shoulder, source.radii.convex
-        )));
-    }
-    let seam_station = if let Some((_, _, parameter)) = seam {
-        samples.push(if source.radii.is_equal() {
-            section_at(source.frame, source.boss_radius, radius, parameter)
-        } else {
-            section_with_radii(source.frame, source.boss_radius, source.radii, parameter)?
-        });
-        samples.compact_sort_by(|a, b| a.t.total_cmp(&b.t));
-        samples.dedup_by(|a, b| (a.t - b.t).abs() < 1e-12);
-        Some(
-            samples
-                .iter()
-                .position(|section| (section.t - parameter).abs() < 1e-12)
-                .ok_or_else(|| invalid("boss seam station missing"))?,
-        )
-    } else {
-        None
-    };
-    let (first, last) = (&samples[0], &samples[samples.len() - 1]);
+    let carrier = carrier(&source, radius, seam.map(|(_, _, parameter)| parameter))?;
+    let (first, last) = (&carrier.first, &carrier.last);
     let frame = source.frame;
     let ew = frame.origin + frame.x * source.far_x;
     let et = ew + frame.y * radius + frame.z * radius;
@@ -788,11 +873,9 @@ pub fn blend(
     let end = minor_arc(topo, ew, et, far_center, radius)?;
     let wall = topo.add_edge(Edge::new(a, ew, EdgeCurve::Line));
     let flat = topo.add_edge(Edge::new(b, et, EdgeCurve::Line));
-    let boss_curve = contact_curve(samples.iter().map(|section| section.p1).collect())?;
-    let (boss_edges, seam_vertex) = if let Some(index) = seam_station {
-        let point = samples[index].p1;
+    let boss_curve = carrier.boss;
+    let (boss_edges, seam_vertex) = if let Some((parameter, point)) = carrier.seam {
         let vertex = topo.add_vertex(remus_topology::vertex::Vertex::new(point, 1e-7));
-        let parameter = index as f64 / (samples.len() - 1) as f64;
         let before = add_certified_curve_edge(
             topo,
             c,
@@ -820,13 +903,8 @@ pub fn blend(
             None,
         )
     };
-    let strip = add_certified_curve_edge(
-        topo,
-        a,
-        b,
-        EdgeCurve::NurbsCurve(contact_curve(samples.iter().map(|s| s.p2).collect())?),
-        (0.0, 1.0),
-    )?;
+    let strip =
+        add_certified_curve_edge(topo, a, b, EdgeCurve::NurbsCurve(carrier.strip), (0.0, 1.0))?;
     cut(topo, &mut map, source.wall, a, ew, wall, &[source.line])?;
     cut(topo, &mut map, source.top, b, et, flat, &[source.line])?;
     let avoid = incident_edges(topo, current(&map, source.end), source.far)?;
@@ -871,8 +949,8 @@ pub fn blend(
         wall,
         current(&map, source.wall),
     )?;
-    let surface = FaceSurface::Nurbs(crate::walker::approximate_blend_surface_linear_v(&samples)?);
-    let mid = &samples[samples.len() / 2];
+    let surface = FaceSurface::Nurbs(carrier.surface);
+    let mid = &carrier.middle;
     let probe = surface
         .evaluate(0.5, 0.5)
         .ok_or_else(|| invalid("boss corner midpoint missing"))?;
@@ -907,7 +985,6 @@ pub fn blend(
         .collect();
     let shell = topo.add_shell(Shell::new(faces)?);
     let result = topo.add_solid(Solid::new(shell, vec![]));
-    log::debug!(target:"remus_approx","fillet: equal-radius boss corner uses {} closed-form rolling sections and a sampled NURBS band",samples.len());
     Ok(Some(BlendResult {
         solid: result,
         succeeded: spine.edges().to_vec(),

@@ -50,7 +50,50 @@ plane `(X - c)·c' = -r r'`.
 
 Everything else stays exact: 7 planes, the seam, round and boss cylinders, the
 shoulder torus. Only the corner patch is sampled (a rational degree-(2,1)
-carrier through 513 exact sections, as the equal-radius corner).
+carrier through 513 exact sections). The equal-radius corner is a smooth
+carrier instead (below); the unequal corner keeps its ruled stations, which
+the blend group reads back as a variable-radius carrier.
+
+### The equal-radius corner's smooth carrier
+
+No NURBS patch is exact here: the ball-centre spine is where the offsets of
+two perpendicular cylinders whose axes do not meet cross, a quartic of genus
+one, with no rational parametrisation. The equal-radius corner
+(`equal_radius_boss_corner/smooth_patch.rs`) keeps every exact section's
+rational quadratic arc in U and joins them in V by cubic Hermite pieces of
+the section's homogeneous control net, through the closed-form net and its
+derivative at each station (double interior knots). The carrier is then:
+
+- C1 across stations, hence G1, in the interior;
+- the exact seam-cylinder latitude at `v = 0` and torus meridian at `v = 1`,
+  with the exact derivative there, so G1 to both bands to rounding;
+- bounded by its own contact rows: the contact edges are those cubic curves
+  (no polyline), so the patch boundary and its edges agree exactly, and the
+  boss seam's crossing is a station whose contact is the exact one.
+
+Stations are placed adaptively: a span is halved until the patch over it is
+within half the target of the closed-form sections (7 x 17 samples per span,
+each sample's distance from the exact section circle at its own `v`, which
+bounds its distance from the true surface, and each contact's distance from
+the exact contact). The assembled carrier is measured again at 31 x 17
+samples per span, and that value, the station count and the target are logged
+under `remus_approx`. The target is the modeling tolerance (1e-7), or
+coordinate rounding (1e-11 of the corner's reach from the origin) where that
+is larger.
+
+| Corner | Stations before / after | Deviation from the rolling-ball surface, before / after |
+|---|---|---|
+| R12 boss, R1 rounds | 514 / 33 | 1.2e-6 / 3.5e-8 |
+| R6 boss, R4 rounds (Gentle-Gecko) | 514 / 79 | 5.5e-6 / 4.9e-8 |
+| R3 boss, R0.4 rounds | 514 / 33 | - / 1.7e-8 |
+| R0.006 boss, R0.005 rounds | 514 / 17 | - / 2.5e-8 |
+| R6000 boss, R5000 rounds | 514 / 426 | - / below 3.2e-7 |
+
+"Before" is the ruled carrier through 514 exact sections, measured the same
+way against the pipe of the ball radius about the spine. On the R12 / R1
+corner the patch now meets the boss, the seam cylinder, the round and the
+torus within 3.2e-5 degrees (before: steps of about 0.09 degrees) and its
+edges lie within 9e-8 of both faces (before: about 5e-6).
 
 ### Alternatives considered
 
@@ -110,13 +153,14 @@ G1 across every corner-patch boundary, measured at 63 stations per edge
 
 | Corner | Seam cylinder | Round | Torus | Boss | Gap |
 |---|---|---|---|---|---|
-| Equal R4 (existing) | 0.087° | 0.085-0.088° | 0.108° | 0.039-0.076° | 4.8e-6 |
+| Equal R4 (former ruled corner) | 0.087° | 0.085-0.088° | 0.108° | 0.039-0.076° | 4.8e-6 |
 | Seam R2, round R4 | 0.086° | 0.085° | 0.127° | 0.021-0.067° | 5.0e-6 |
 | Seam R2.6, round R4 | 0.087° | 0.085° | 0.121° | 0.023-0.070° | 5.2e-6 |
 | Seam R2, round R1.9 | 0.086° | 0.085° | 0.118° | 0.023-0.052° | 2.5e-6 |
 
 The patch is ruled between its exact sections, so its normal turns in steps
-of about 0.09° along every boundary, the same as the equal-radius corner.
+of about 0.09° along every boundary, as the equal-radius corner's did before
+it became a smooth carrier (now under 1e-3° and 2e-7 in the fixtures).
 Between sections the patch stays within `2e-5` of the radius scale of the
 exact section (unit test).
 
