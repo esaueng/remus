@@ -355,10 +355,8 @@ fn chamfer_core(
                 positions,
                 wire_edge_ids,
                 normal,
-                // A face's outer wire winds CCW about its *stored* surface
-                // normal whether or not the face is reversed, so `normal`
-                // stays the reference for in-plane constructions while
-                // `outward` is what the bevel must face away from.
+                // Reversing a face flips its outward direction without
+                // changing the support plane or the stored wire.
                 outward: if face.is_reversed() { -normal } else { normal },
             },
         );
@@ -496,6 +494,19 @@ fn chamfer_core(
     }
     .run(&shell_face_ids, &face_polygons, tol)?;
 
+    // For a lone bevel the support, not the end face, determines which
+    // way to slide along their common edge. Record that choice once for
+    // both uses. Keep the conservative length check above on both ends.
+    let mut extensions = BTreeSet::new();
+    if let [edge] = filtered_edges.as_slice() {
+        for &face in &edge_to_faces[&edge.index()] {
+            let poly = &face_polygons[&face.index()];
+            if topo.face(face)?.inner_wires().is_empty() {
+                poly.rim_extensions(*edge, &mut extensions, tol)?;
+            }
+        }
+    }
+
     let mut chamfer_data: HashMap<usize, ChamferEdgeData> = HashMap::new();
     let mut result_specs: Vec<FaceSpec> = Vec::new();
     let mut result_spec_origins: Vec<FaceSpecOrigin> = Vec::new();
@@ -614,6 +625,7 @@ fn chamfer_core(
         require_line_outer_wire(topo, face_id)?;
         let n = poly.positions.len();
         let mut new_verts: Vec<Point3> = Vec::with_capacity(n + target_set.len());
+        let mut contacts = Vec::new();
 
         for i in 0..n {
             let prev_i = if i == 0 { n - 1 } else { i - 1 };
@@ -631,6 +643,12 @@ fn chamfer_core(
             let at_chamfer_endpoint =
                 vertex_chamfer_endpoints.contains(&poly.vertex_ids[i].index());
 
+            let first = new_verts.len();
+            let slide = |j: usize, toward: Point3, dist: f64| -> Result<Point3, OperationsError> {
+                let dir = (toward - pos).normalize()?;
+                let extend = extensions.contains(&(poly.vertex_ids[i], poly.wire_edge_ids[j]));
+                Ok(pos + dir * if extend { -dist } else { dist })
+            };
             match (before_chamfered, after_chamfered, at_chamfer_endpoint) {
                 (false, false, false) => {
                     // No chamfer at this vertex — keep as-is.
@@ -664,21 +682,21 @@ fn chamfer_core(
                         .unwrap_or(fallback)
                     };
 
-                    let dir_prev = (prev_pos - pos).normalize()?;
-                    new_verts.push(pos + dir_prev * side_dist(poly.wire_edge_ids[prev_i]));
-
-                    let dir_next = (next_pos - pos).normalize()?;
-                    new_verts.push(pos + dir_next * side_dist(poly.wire_edge_ids[i]));
+                    new_verts.push(slide(
+                        prev_i,
+                        prev_pos,
+                        side_dist(poly.wire_edge_ids[prev_i]),
+                    )?);
+                    new_verts.push(slide(i, next_pos, side_dist(poly.wire_edge_ids[i]))?);
                 }
                 (true, false, _) => {
-                    // Only the edge before is chamfered. Offset toward V[next].
+                    // Only the edge before is chamfered. Slide on the line to V[next].
                     let dist = distances.distance_for(
                         poly.wire_edge_ids[prev_i].index(),
                         face_id,
                         &edge_to_faces,
                     );
-                    let dir = (next_pos - pos).normalize()?;
-                    let c = pos + dir * dist;
+                    let c = slide(i, next_pos, dist)?;
                     new_verts.push(c);
 
                     record_chamfer_point(
@@ -690,14 +708,13 @@ fn chamfer_core(
                     );
                 }
                 (false, true, _) => {
-                    // Only the edge after is chamfered. Offset toward V[prev].
+                    // Only the edge after is chamfered. Slide on the line to V[prev].
                     let dist = distances.distance_for(
                         poly.wire_edge_ids[i].index(),
                         face_id,
                         &edge_to_faces,
                     );
-                    let dir = (prev_pos - pos).normalize()?;
-                    let c = pos + dir * dist;
+                    let c = slide(prev_i, prev_pos, dist)?;
                     new_verts.push(c);
 
                     record_chamfer_point(
@@ -851,6 +868,9 @@ fn chamfer_core(
                         .push((face_id, intersection));
                 }
             }
+            if at_chamfer_endpoint && !extensions.is_empty() {
+                contacts.extend(first..new_verts.len());
+            }
         }
 
         if new_verts.len() < 3 {
@@ -873,6 +893,7 @@ fn chamfer_core(
                 )));
             }
         }
+        require_clear_contacts(&new_verts, &contacts, eps)?;
         require_holes_clear_of_trim(topo, face_id, poly, &new_verts, eps)?;
         // Replacement outer wire; inner wires copied verbatim, holes and all.
         push_face_spec(
@@ -886,6 +907,7 @@ fn chamfer_core(
         );
     }
 
+    let mut twisted_bevel = false;
     for &edge_id in &filtered_edges {
         let data = chamfer_data.get(&edge_id.index()).ok_or_else(|| {
             crate::OperationsError::InvalidInput {
@@ -961,6 +983,12 @@ fn chamfer_core(
             (-raw_normal).normalize()?
         };
 
+        // Three corners determine this plane. A closed shell alone cannot
+        // certify the fourth, especially on multiply trimmed supports where
+        // extending a rim through other boundaries is not qualified here.
+        if filtered_edges.len() == 1 && normal.dot(c2_end - c1_start).abs() > eps {
+            twisted_bevel = true;
+        }
         let d = dot_normal_point(normal, quad[0]);
         push_face_spec(
             &mut result_specs,
@@ -1090,6 +1118,10 @@ fn chamfer_core(
             detail.join("; ")
         )));
     }
+    // Keep the existing structural diagnostics ahead of the geometry check.
+    if twisted_bevel {
+        return Err(unsupported("the bevel contacts are not coplanar"));
+    }
     // A shell can pass the structural checks and still be turned inside out,
     // and a chamfer that comes back no smaller than its input did not cut a
     // bevel — it folded, or it filled something in.
@@ -1162,13 +1194,44 @@ struct FacePolygon {
     /// The `EdgeId` for each wire edge: `wire_edge_ids[i]` connects
     /// `vertex_ids[i]` to `vertex_ids[(i+1) % n]`.
     wire_edge_ids: Vec<EdgeId>,
-    /// The face's *stored* surface normal. The outer wire winds CCW about this
-    /// vector whether or not the face is reversed, so every in-plane
-    /// construction below (`inward = normal x direction`) refers to it.
+    /// The face's stored surface normal, independent of face reversal.
     normal: Vec3,
     /// The face's outward normal — [`Self::normal`] flipped when the face is
     /// reversed. What the bevel has to face away from.
     outward: Vec3,
+}
+
+impl FacePolygon {
+    /// At a reflex corner, following the neighbouring edge heads *out* of
+    /// the support across the selected rim. Its extension intersects the
+    /// inward trim instead. Use the wire's own winding: a Boolean can
+    /// reverse the face and an extrusion can start with a clockwise wire.
+    fn rim_extensions(
+        &self,
+        rim: EdgeId,
+        extensions: &mut BTreeSet<(VertexId, EdgeId)>,
+        tol: Tolerance,
+    ) -> Result<(), OperationsError> {
+        let Some(i) = self.wire_edge_ids.iter().position(|&edge| edge == rim) else {
+            return Err(unsupported("the rim is missing from its support"));
+        };
+        let n = self.positions.len();
+        let j = (i + 1) % n;
+        let prev = (i + n - 1) % n;
+        let wire_normal = if crate::winding::is_cw_winding(&self.positions, &self.normal) {
+            -self.normal
+        } else {
+            self.normal
+        };
+        let inward = wire_normal.cross((self.positions[j] - self.positions[i]).normalize()?);
+        for (end, other, side) in [(i, prev, prev), (j, (j + 1) % n, j)] {
+            let along = (self.positions[other] - self.positions[end]).normalize()?;
+            if inward.dot(along) < -tol.angular {
+                extensions.insert((self.vertex_ids[end], self.wire_edge_ids[side]));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Bounding-box diagonal over every planar face corner, used to scale the
@@ -1287,6 +1350,38 @@ fn polylines_cross(a: &[(f64, f64)], b: &[(f64, f64)]) -> bool {
         }
     }
     false
+}
+
+/// The endpoint length test cannot see a bay cutting across the new rim.
+/// Check only the segments incident to the new contacts (constant in
+/// number for a lone bevel) against non-neighbours in this outer wire.
+fn require_clear_contacts(
+    points: &[Point3],
+    contacts: &[usize],
+    eps: f64,
+) -> Result<(), OperationsError> {
+    let n = points.len();
+    for &contact in contacts {
+        for i in [(contact + n - 1) % n, contact] {
+            let next = (i + 1) % n;
+            for j in 0..n {
+                let end = (j + 1) % n;
+                if i == j || next == j || end == i {
+                    continue;
+                }
+                let (gap, _, _) = remus_geometry::extrema::segment_segment_distance(
+                    points[i],
+                    points[next],
+                    points[j],
+                    points[end],
+                );
+                if !gap.is_finite() || gap <= eps {
+                    return Err(unsupported("the extended bevel crosses the face boundary"));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Refuse a bevel that would cut into a hole in the face it trims.
