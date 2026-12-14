@@ -2743,6 +2743,12 @@ fn fillet_on_merged_boss(
 /// walk as its only wire: the same oriented edges, so the same region. Faces
 /// with a cycle that does not splice are left as stored. Only faces the merge
 /// built are touched, never the input's.
+///
+/// The cycles a face gives up are handed to a holder face of the same carrier
+/// in a scratch solid of its own, never left as standalone wires (which
+/// solid deletion keeps as roots, with their edges and vertices). The retry's
+/// cleanup deletes that solid with its other scratch solids, and a retry that
+/// does not stand rolls it back with everything else.
 fn splice_merged_boss_cycles(
     topo: &mut Topology,
     modified: &[(FaceId, FaceId)],
@@ -2763,8 +2769,21 @@ fn splice_merged_boss_cycles(
         if !walks.spliced || !walks.holes.is_empty() {
             continue;
         }
+        let (outer, inner, surface) = (
+            data.outer_wire(),
+            data.inner_wires().to_vec(),
+            data.surface().clone(),
+        );
+        let holder = if data.is_reversed() {
+            remus_topology::face::Face::new_reversed(outer, inner, surface)
+        } else {
+            remus_topology::face::Face::new(outer, inner, surface)
+        };
         let wire = topo.add_wire(remus_topology::wire::Wire::new(walks.outer, true)?);
         topo.set_face_boundary_wires(face, wire, Vec::new())?;
+        let holder = topo.add_face(holder);
+        let shell = topo.add_shell(remus_topology::shell::Shell::new(vec![holder])?);
+        topo.add_solid(remus_topology::solid::Solid::new(shell, Vec::new()));
     }
     Ok(())
 }

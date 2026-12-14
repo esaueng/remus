@@ -148,6 +148,56 @@ fn live_solids(topo: &Topology) -> usize {
     topo.solids().iter().count()
 }
 
+/// Live wires no live face holds as a boundary.
+fn standalone_wires(topo: &Topology) -> usize {
+    let held: BTreeSet<usize> = topo
+        .faces()
+        .iter()
+        .flat_map(|(_, face)| {
+            std::iter::once(face.outer_wire())
+                .chain(face.inner_wires().iter().copied())
+                .map(remus_topology::wire::WireId::index)
+        })
+        .collect();
+    topo.wires()
+        .iter()
+        .filter(|(wire, _)| !held.contains(&wire.index()))
+        .count()
+}
+
+/// Deletes every live solid, then counts what is still live: faces and
+/// wires (loose faces the blend engine leaves, at every seam angle), and
+/// edges no live wire uses and vertices no live edge uses, which nothing
+/// can reach any more.
+fn left_after_deleting_every_solid(topo: &mut Topology) -> [usize; 4] {
+    let solids: Vec<SolidId> = topo.solids().iter().map(|(id, _)| id).collect();
+    for solid in solids {
+        topo.delete_solid(solid).unwrap();
+    }
+    let used_edges: BTreeSet<usize> = topo
+        .wires()
+        .iter()
+        .flat_map(|(_, wire)| wire.edges().iter().map(|edge| edge.edge().index()))
+        .collect();
+    let used_vertices: BTreeSet<usize> = topo
+        .edges()
+        .iter()
+        .flat_map(|(_, edge)| [edge.start().index(), edge.end().index()])
+        .collect();
+    [
+        topo.faces().len(),
+        topo.wires().len(),
+        topo.edges()
+            .iter()
+            .filter(|(edge, _)| !used_edges.contains(&edge.index()))
+            .count(),
+        topo.vertices()
+            .iter()
+            .filter(|(vertex, _)| !used_vertices.contains(&vertex.index()))
+            .count(),
+    ]
+}
+
 /// The face sources each built face must name, by its surface: the faces
 /// bordering the selected edges its run lies along.
 fn expected_sources(
@@ -216,6 +266,11 @@ struct Built {
     inside: Vec<Option<bool>>,
     /// Solids the fillet left live besides the inputs.
     left_live: usize,
+    /// Wires the fillet left live with no face holding them.
+    standalone_wires: usize,
+    /// Once every solid is deleted: faces and wires left, and edges and
+    /// vertices left that nothing uses.
+    left_after_delete: [usize; 4],
 }
 
 fn build(seam_deg: f64, radius: f64) -> Built {
@@ -329,11 +384,16 @@ fn build(seam_deg: f64, radius: f64) -> Built {
             }
         })
         .collect();
+    let census = census(&topo, solid);
+    let standalone_wires = standalone_wires(&topo);
+    let left_after_delete = left_after_deleting_every_solid(&mut topo);
     Built {
-        census: census(&topo, solid),
+        census,
         volume,
         inside,
         left_live,
+        standalone_wires,
+        left_after_delete,
     }
 }
 
@@ -352,6 +412,14 @@ fn boss_corner_builds_the_same_wherever_the_seam_lies() {
             assert_eq!(
                 built.left_live, reference.left_live,
                 "{label}: solids left live"
+            );
+            assert_eq!(
+                built.standalone_wires, reference.standalone_wires,
+                "{label}: standalone wires left live"
+            );
+            assert_eq!(
+                built.left_after_delete, reference.left_after_delete,
+                "{label}: faces, wires, unused edges, unused vertices after deleting every solid"
             );
             assert!(
                 ((built.volume - reference.volume) / reference.volume).abs() < 1e-7,
@@ -407,7 +475,20 @@ fn a_partial_arc_selection_stays_refused() {
             input_faces,
             "{label}: input faces"
         );
+        assert_no_strays(&mut topo, label);
     }
+}
+
+/// A refused selection leaves no wire without a face, and once every solid
+/// is deleted no edge or vertex that nothing uses.
+fn assert_no_strays(topo: &mut Topology, label: &str) {
+    assert_eq!(standalone_wires(topo), 0, "{label}: standalone wires");
+    let [.., edges, vertices] = left_after_deleting_every_solid(topo);
+    assert_eq!(
+        (edges, vertices),
+        (0, 0),
+        "{label}: unused edges and vertices after deleting every solid"
+    );
 }
 
 /// A selection the retry builds only through a route that keeps no face
@@ -429,4 +510,6 @@ fn a_retry_without_a_face_record_stands_down() {
     if let Ok(result) = fillet_cascade(&mut topo, input, &edges, 1.0) {
         assert!(result.face_origins.is_some(), "built without a face record");
     }
+    // The retry spliced the merged boss's cycles before it stood down.
+    assert_no_strays(&mut topo, "seam 180°, R1, with the block edge");
 }
