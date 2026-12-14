@@ -1450,8 +1450,9 @@ pub fn gauss_unqualified_face(
 /// each edge is sampled along its domain and projected onto the carrier, and
 /// two neighbouring samples clear of the seam (by `1e-6` of the period, so
 /// a point on it, which projects to either image, never counts) more than
-/// half the period apart are a crossing. A sample that does not project
-/// declines the face too: the closed mesh measures it.
+/// half the period apart are a crossing. An edge with no authoritative
+/// domain ([`remus_topology::edge::Edge::strict_domain`]) or a sample that
+/// does not project declines the face too: the closed mesh measures it.
 fn nurbs_trim_crosses_parameter_seam(
     topo: &Topology,
     fid: FaceId,
@@ -1480,9 +1481,14 @@ fn nurbs_trim_crosses_parameter_seam(
     for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
         for oriented in topo.wire(wire)?.edges() {
             let edge = topo.edge(oriented.edge())?;
+            // An edge without established parameter authority cannot be
+            // sampled along its own span: decline, as for a sample that does
+            // not project.
+            let Ok((t0, t1)) = edge.strict_domain() else {
+                return Ok(true);
+            };
             let start = topo.vertex(edge.start())?.point();
             let end = topo.vertex(edge.end())?.point();
-            let (t0, t1) = edge.domain_with_endpoints(start, end);
             let mut previous: Option<f64> = None;
             for k in 0..=EDGE_SAMPLES + 1 {
                 #[allow(clippy::cast_precision_loss)]
