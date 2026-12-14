@@ -486,6 +486,98 @@ fn cap_join_respects_rigid_placement_and_uniform_scale() {
     }
 }
 
+/// The faces of `solid` whose carrier keeps its generating record.
+fn recorded_faces(topo: &Topology, solid: SolidId) -> Vec<FaceId> {
+    solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&face| match topo.face(face).unwrap().surface() {
+            remus_topology::face::FaceSurface::Nurbs(nurbs) => nurbs.generator().is_some(),
+            _ => false,
+        })
+        .collect()
+}
+
+#[test]
+fn corner_records_follow_mirrors_and_drop_with_their_shape() {
+    use remus_math::mat::Mat4;
+    use remus_topology::face::FaceSurface;
+    let (source_topo, source, _) = shoulder_at(19.1, 28.5);
+    // Both corners where the shoulder meets the block's edges are recorded.
+    assert_eq!(recorded_faces(&source_topo, source).len(), 2);
+    let bytes = remus_io::arena_io::serialize_solid(&source_topo, source).unwrap();
+    let permission = Some(FaceMoveApproximation { stations: 256 });
+
+    // A reflection, alone and scaled, keeps the record; the cap edits as
+    // the unmirrored one does.
+    for (matrix, scale) in [
+        (Mat4::scale(-1.0, 1.0, 1.0), 1.0),
+        (
+            Mat4::translation(5.0, -3.0, 2.0) * Mat4::scale(2.0, 2.0, -2.0),
+            2.0,
+        ),
+    ] {
+        let mut topo = Topology::new();
+        let source = remus_io::arena_io::deserialize_solid(&bytes, &mut topo).unwrap();
+        let selected = top_at(&topo, source, 19.1);
+        remus_operations::transform::transform_solid(&mut topo, source, &matrix).unwrap();
+        assert_eq!(recorded_faces(&topo, source).len(), 2);
+        for (distance, count) in [(2.6, 16), (5.0, 19)] {
+            let moved = move_faces_with_quality(
+                &mut topo,
+                source,
+                &[selected],
+                distance * scale,
+                permission,
+            )
+            .unwrap_or_else(|error| panic!("scale {scale}, offset {distance}: {error}"));
+            assert!(
+                validate_solid(&topo, moved.result.solid)
+                    .unwrap()
+                    .is_valid()
+            );
+            assert_eq!(solid_faces(&topo, moved.result.solid).unwrap().len(), count);
+        }
+    }
+
+    // A stretch leaves no rolling ball, so no record.
+    let mut topo = Topology::new();
+    let stretched = remus_io::arena_io::deserialize_solid(&bytes, &mut topo).unwrap();
+    remus_operations::transform::transform_solid(&mut topo, stretched, &Mat4::scale(1.0, 1.0, 1.5))
+        .unwrap();
+    assert!(recorded_faces(&topo, stretched).is_empty());
+
+    // A corner rebuilt in place, even onto the same net, loses its record,
+    // and the cap edit that needs it refuses rather than guessing.
+    let mut topo = Topology::new();
+    let source = remus_io::arena_io::deserialize_solid(&bytes, &mut topo).unwrap();
+    let selected = top_at(&topo, source, 19.1);
+    for corner in recorded_faces(&topo, source) {
+        let FaceSurface::Nurbs(nurbs) = topo.face(corner).unwrap().surface() else {
+            panic!("a recorded corner is a NURBS face")
+        };
+        let rebuilt = nurbs
+            .with_control_points(nurbs.control_points().to_vec())
+            .unwrap();
+        topo.face_mut(corner)
+            .unwrap()
+            .set_surface(FaceSurface::Nurbs(rebuilt));
+    }
+    assert!(recorded_faces(&topo, source).is_empty());
+    let before = remus_io::arena_io::serialize_solid(&topo, source).unwrap();
+    // The 5.0 move is the one whose cap joins the corners.
+    let error = move_faces_with_quality(&mut topo, source, &[selected], 5.0, permission)
+        .expect_err("an unrecorded corner refuses the cap edit");
+    assert!(
+        error.to_string().contains("generating record"),
+        "unexpected refusal: {error}"
+    );
+    assert_eq!(
+        remus_io::arena_io::serialize_solid(&topo, source).unwrap(),
+        before
+    );
+}
+
 /// Volume of `solid`'s mesh at `deflection`, refusing an open or
 /// non-manifold mesh.
 fn closed_mesh_volume(topo: &Topology, solid: SolidId, deflection: f64) -> f64 {

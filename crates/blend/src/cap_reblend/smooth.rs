@@ -1,73 +1,41 @@
-//! Strict reads of the equal-radius boss corner's smooth carrier.
+//! Strict reads of the equal-radius boss corner's smooth carrier, from the
+//! record its builder attaches.
 //!
 //! The corner is a degree-(2, 3) carrier: every exact section's rational
 //! quadratic arc in U, joined in V by cubic Hermite pieces through the
-//! exact section at each station (double interior knots). The cap
-//! reconstruction works on the ruled station family (degree 2 x 1, one
-//! span per station), so a strict read sees the smooth carrier through that
-//! family: stations at the carrier's own stations and evenly between them,
-//! each the circle of the carrier's radius through the carrier's two
-//! contacts there, on the side of its apex. At the carrier's stations that
-//! is the exact section; between them the carrier is within its disclosed
-//! deviation of the exact section, so the circle is too. The ruled read
-//! keeps the carrier's `v` (its knots are the station parameters), so a
-//! point projected onto the stored face reads back at the same station.
+//! exact section at each station (double interior knots). No NURBS patch is
+//! the rolling-ball surface exactly, so the builder attaches the closed
+//! form's parameters to the carrier ([`BossCornerBall`]), and the cap
+//! reconstruction regenerates the exact sections from them instead of
+//! inferring them from the fitted net. It works on the ruled station family
+//! (degree 2 x 1, one span per station): stations at the carrier's own and
+//! evenly between them, each the exact section there. The ruled read keeps
+//! the carrier's `v` (its knots are the station parameters), so a point
+//! projected onto the stored face reads back at the same station.
 //!
-//! The read lies within the ruled family's own chord error (as the corner
-//! was stored before it became smooth) of the carrier.
-//!
-//! The shape checks alone do not make a carrier a rolling-ball corner (a
-//! quarter cone, degree-elevated to cubic in V, passes them), so the
-//! carrier is verified at every station and inside every span, as densely
-//! as the fit sampled it, before it is snapped: the carrier's own section
-//! there must lie on the circle of the first section's radius through its
-//! contacts, and the carrier's normal must pass through that circle's
-//! centre at both contacts and between them, within tolerances scaled by
-//! the target the carrier was fitted to. A carrier is also refused where it
-//! folds, by the builder's own measure read from its derivatives, and where
-//! its target is too large against its radius for these checks to tell it
-//! from a cone. A carrier of one radius whose
-//! normals all meet the section centres is the pipe about those centres,
-//! the rolling ball's surface; anything else is refused.
+//! The record travels with the surface: clones keep it, the arena and
+//! snapshot codecs store it, rigid and uniformly scaled placements carry
+//! it, and any rebuilt net (an edit, a refit, a STEP import) starts
+//! without it. A carrier is checked against its record (the same stations,
+//! and a few regenerated sections on the stored surface within the target
+//! it was fitted to); a smooth carrier without one is refused with
+//! [`BlendError::UnrecordedCorner`]. Degree-1 carriers keep their own read.
 
-use remus_math::nurbs::curve::NurbsCurve;
+use remus_math::nurbs::generator::{BossCornerBall, SurfaceGenerator};
 use remus_math::nurbs::surface::NurbsSurface;
-use remus_math::vec::{Point3, Vec3};
+use remus_math::vec::Point3;
 
-use super::refusal;
 use crate::BlendError;
-use crate::equal_radius_boss_corner::carrier_target;
+use crate::equal_radius_boss_corner::recorded_section;
 use crate::section::CircSection;
 
 /// Ruled stations a smooth carrier is read through, at least.
 const STATIONS: usize = 512;
-/// How far a verified section may lie off its rolling circle, in targets
-/// ([`carrier_target`], the deviation the carrier was fitted to): its
-/// sampled deviation is at most half of one.
-const SECTION_TOLERANCE: f64 = 10.0;
-/// How far (sine of the angle) the carrier's normal may lean off a verified
-/// section's radius: this, or [`NORMAL_PER_TARGET`] targets over the
-/// radius where larger. The carrier's normal follows the true surface's to
-/// about 1e-5 near the origin (under 2e-5 on a 0.005 ball); a cone of the
-/// same contacts leans by its half angle.
-const NORMAL_TOLERANCE: f64 = 1e-3;
-/// The normal's lean allowed per target over the radius. A carrier's
-/// normal error grows with its target against its radius; an R0.005 corner
-/// fitted at (1e5, 1e5, 1e5), where rounding sets the target near 1e-6,
-/// leans by up to 1.7e-3, about 8 targets over its radius.
-const NORMAL_PER_TARGET: f64 = 40.0;
-/// The largest normal allowance a carrier may need: one whose target is so
-/// large against its radius that it would need more cannot be told from a
-/// cone (both checks stop discriminating as the allowance nears one), so
-/// it is refused rather than read.
-const NORMAL_LIMIT: f64 = 1e-2;
-/// Golden-section steps refining the carrier's least fold margin.
-const FOLD_REFINE: u32 = 40;
-/// Points checked across each section.
-const SECTION_SAMPLES: u32 = 8;
-/// Interior sections verified in each carrier span, as the fit samples it:
-/// a carrier exact only at its stations is refused.
-const SPAN_SAMPLES: u32 = 32;
+/// Points checked across each spot-checked section, as the fit samples it.
+const SPOT_U: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+/// Rounding allowed on top of the target, relative to the coordinates: a
+/// placed carrier and its placed record are each rounded once.
+const SPOT_ROUNDING: f64 = 1e-12;
 
 /// Whether `surface` has the smooth corner carrier's shape: degree (2, 3),
 /// three rows over a clamped `[0, 1]` U domain, unit weights on both
@@ -105,268 +73,105 @@ fn is_smooth_carrier(surface: &NurbsSurface) -> bool {
         && interior
             .chunks(2)
             .all(|pair| pair[0].to_bits() == pair[1].to_bits())
-        && interior
-            .chunks(2)
-            .map(|pair| pair[0])
-            .chain([knots[n - 1]])
-            .try_fold(knots[0], |last, k| (k > last).then_some(k))
-            .is_some()
         && rows.iter().all(|row| row.len() == n - 4)
 }
 
-/// The rows' points and the apex row's weight at `v`.
-struct Rows {
-    start: NurbsCurve,
-    apex: NurbsCurve,
-    apex_weight: NurbsCurve,
-    end: NurbsCurve,
-}
-
-impl Rows {
-    fn new(surface: &NurbsSurface) -> Result<Self, BlendError> {
-        let knots = surface.knots_v().to_vec();
-        let rows = surface.control_points();
-        let weights = surface.weights();
-        let curve =
-            |row: usize| NurbsCurve::new(3, knots.clone(), rows[row].clone(), weights[row].clone());
-        // Sum N_i w_i, read as the x of a non-rational curve through the
-        // weights.
-        let weight = NurbsCurve::new(
-            3,
-            knots.clone(),
-            weights[1]
-                .iter()
-                .map(|&w| Point3::new(w, 0.0, 0.0))
-                .collect(),
-            vec![1.0; weights[1].len()],
-        );
-        Ok(Self {
-            start: curve(0)?,
-            apex: curve(1)?,
-            apex_weight: weight?,
-            end: curve(2)?,
-        })
-    }
-
-    /// The carrier's section net at `v`: start, apex, end, apex weight.
-    fn at(&self, v: f64) -> (Point3, Point3, Point3, f64) {
-        (
-            self.start.evaluate(v),
-            self.apex.evaluate(v),
-            self.end.evaluate(v),
-            self.apex_weight.evaluate(v).x(),
-        )
-    }
-}
-
-/// The circle of `radius` through `start` and `end`, on `apex`'s side.
-fn snapped(
-    start: Point3,
-    apex: Point3,
-    end: Point3,
-    radius: f64,
-    v: f64,
-) -> Result<CircSection, BlendError> {
-    let middle = start + (end - start) * 0.5;
-    let chord = end - start;
-    let half = 0.5 * chord.length();
-    let toward = apex - middle;
-    let along = chord.normalize()?;
-    let normal = (toward - along * toward.dot(along)).normalize()?;
-    let depth = radius.mul_add(radius, -half * half);
-    if depth <= 0.0 || !depth.is_finite() {
-        return Err(refusal(
-            "smooth cap corner section is wider than its radius",
-        ));
-    }
-    Ok(CircSection {
-        p1: start,
-        p2: end,
-        center: middle - normal * depth.sqrt(),
-        radius,
-        uv1: (0.0, 0.0),
-        uv2: (0.0, 0.0),
-        t: v,
-    })
-}
-
-/// Refuses unless `surface`'s own section at `section.t` lies on `section`
-/// within `tolerance` and its normal passes through `section`'s centre;
-/// returns the section's fold margin.
-///
-/// The margin is the least of `1 - r k (d . N)` over the section's arc, the
-/// pipe's regularity factor (`k` the spine's curvature, `N` its principal
-/// normal, `d` the unit radius): it is the carrier's `v` rate along the
-/// section's axis over that rate at the spine, affine in `d`, so its value
-/// at both contacts and the middle gives it across the arc. A pipe folds
-/// where it reaches zero; the builder refuses such corners by the same
-/// measure in closed form.
-fn verify(
-    surface: &NurbsSurface,
-    section: &CircSection,
-    (tolerance, lean): (f64, f64),
-) -> Result<f64, BlendError> {
-    let axis = (section.p1 - section.center)
-        .cross(section.p2 - section.center)
-        .normalize()?;
-    let mut rates = [(Vec3::new(0.0, 0.0, 0.0), 0.0); 3];
-    for k in 0..=SECTION_SAMPLES {
-        let u = f64::from(k) / f64::from(SECTION_SAMPLES);
-        let offset = surface.evaluate(u, section.t) - section.center;
-        let height = offset.dot(axis);
-        let planar = offset - axis * height;
-        let off = (planar.length() - section.radius).hypot(height);
-        if off.is_nan() || off > tolerance {
-            return Err(refusal(
-                "smooth cap corner section leaves its rolling circle",
-            ));
-        }
-        if k % 4 == 0 {
-            let partials = surface.derivatives(u, section.t, 1);
-            let normal = partials[1][0].cross(partials[0][1]).normalize()?;
-            if normal.cross(offset.normalize()?).length() > lean {
-                return Err(refusal(
-                    "smooth cap corner normal leaves its rolling section",
-                ));
-            }
-            rates[(k / 4) as usize] = (planar.normalize()?, partials[0][1].dot(axis));
-        }
-    }
-    // The rate g(d) = a + b . d through the three samples, in the section's
-    // plane (x along the first contact).
-    let [(x_axis, g0), (d1, g1), (d2, g2)] = rates;
-    let y_axis = axis.cross(x_axis);
-    let (x1, y1, x2, y2) = (
-        d1.dot(x_axis),
-        d1.dot(y_axis),
-        d2.dot(x_axis),
-        d2.dot(y_axis),
-    );
-    // Rows (1, x, y): (1, 1, 0), (1, x1, y1), (1, x2, y2).
-    let det = (x1 - 1.0).mul_add(y2, -(x2 - 1.0) * y1);
-    let bx = ((g1 - g0) * y2 - (g2 - g0) * y1) / det;
-    let by = ((x1 - 1.0) * (g2 - g0) - (x2 - 1.0) * (g1 - g0)) / det;
-    let a = g0 - bx;
-    // The least of g / a over the arc, which runs from angle 0 to `end`
-    // about the axis: at `-b / a` where that points into it, else at the
-    // nearer contact.
-    let (bx, by) = (bx / a, by / a);
-    let end = y2.atan2(x2);
-    let toward = (-by).atan2(-bx);
-    let margin = if (0.0..=end).contains(&toward) {
-        1.0 - bx.hypot(by)
-    } else {
-        (g0 / a).min(g2 / a)
-    };
-    if margin.is_nan() {
-        return Err(refusal("smooth cap corner has a degenerate section"));
-    }
-    Ok(margin)
-}
-
-/// The ruled station read of a smooth corner carrier, or `None` when
-/// `surface` is not one.
-///
-/// # Errors
-/// A carrier whose sections are not all circles of one radius about
-/// centres its normals pass through, or that a ruled read cannot
-/// represent.
-#[allow(clippy::cast_precision_loss)]
-pub(super) fn ruled_read(surface: &NurbsSurface) -> Result<Option<NurbsSurface>, BlendError> {
-    if !is_smooth_carrier(surface) {
-        return Ok(None);
-    }
-    let rows = Rows::new(surface)?;
+/// The carrier's stations: its distinct `v` knots.
+fn stations(surface: &NurbsSurface) -> Vec<f64> {
     let knots = surface.knots_v();
     let n = knots.len();
     let mut stations = vec![knots[0]];
     stations.extend(knots[4..n - 4].iter().step_by(2).copied());
     stations.push(knots[n - 1]);
-    // The radius is the first station's: an exact section.
-    let (start, apex, end, weight) = rows.at(stations[0]);
-    let middle = start + (end - start) * 0.5;
-    let square = weight * weight;
-    if !(0.0..1.0).contains(&square) {
-        return Err(refusal("smooth cap corner has a degenerate section"));
+    stations
+}
+
+/// Distance of `point` from `section`'s circle.
+fn off_circle(section: &CircSection, point: Point3) -> Result<f64, BlendError> {
+    let axis = (section.p1 - section.center)
+        .cross(section.p2 - section.center)
+        .normalize()?;
+    let offset = point - section.center;
+    let height = offset.dot(axis);
+    let planar = (offset - axis * height).length();
+    Ok((planar - section.radius).hypot(height))
+}
+
+/// Refuses unless `surface` is the carrier `record` describes: the same
+/// stations, and the regenerated sections at the first, middle and last
+/// stations and in the middle of the first, middle and last spans on the
+/// surface within the record's target (the fit holds half of it there:
+/// these are points of its own sample grid).
+fn check(surface: &NurbsSurface, record: &BossCornerBall) -> Result<(), BlendError> {
+    let mismatch = |reason| BlendError::UnrecordedCorner { reason };
+    if !is_smooth_carrier(surface) {
+        return Err(mismatch("its record describes a smooth carrier"));
     }
-    let centre = middle + (middle - apex) * (square / (1.0 - square));
-    let radius = (start - centre).length();
-    if !radius.is_finite() || radius <= 0.0 {
-        return Err(refusal("smooth cap corner has a degenerate section"));
+    let own = stations(surface);
+    if own.len() != record.stations.len()
+        || own
+            .iter()
+            .zip(&record.stations)
+            .any(|(a, b)| a.to_bits() != b.to_bits())
+    {
+        return Err(mismatch("the carrier's stations are not its record's"));
     }
-    // The target the carrier was fitted to, from its exact end contacts.
-    let points = surface.control_points();
-    let n_points = points[0].len();
-    let target = carrier_target(
-        &[
-            points[0][0],
-            points[2][0],
-            points[0][n_points - 1],
-            points[2][n_points - 1],
-        ],
-        radius,
-    );
-    let lean = NORMAL_TOLERANCE.max(NORMAL_PER_TARGET * target / radius);
-    if lean.is_nan() || lean > NORMAL_LIMIT {
-        return Err(refusal(
-            "smooth cap corner is too small against its tolerance to verify",
-        ));
+    let spans = own.len() - 1;
+    let middle = spans / 2;
+    let mut spots = vec![own[0], own[middle], own[spans]];
+    for span in [0, middle, spans - 1] {
+        spots.push(f64::midpoint(own[span], own[span + 1]));
     }
-    let limits = (SECTION_TOLERANCE * target, lean);
-    let margin_at = |v: f64| -> Result<f64, BlendError> {
-        let (start, apex, end, _) = rows.at(v);
-        verify(surface, &snapped(start, apex, end, radius, v)?, limits)
-    };
-    // Every span verified at its stations and inside, as the fit sampled it,
-    // and the least fold margin found there refined.
-    let mut least = (f64::INFINITY, 0.0, 0.0);
-    for pair in stations.windows(2) {
-        let step = (pair[1] - pair[0]) / f64::from(SPAN_SAMPLES);
-        for k in 0..SPAN_SAMPLES {
-            let v = step.mul_add(f64::from(k), pair[0]);
-            let margin = margin_at(v)?;
-            if margin < least.0 {
-                least = (margin, v, step);
+    for v in spots {
+        let section = recorded_section(record, v);
+        for u in SPOT_U {
+            let point = surface.evaluate(u, v);
+            let size = point.x().abs().max(point.y().abs()).max(point.z().abs());
+            let allowed = SPOT_ROUNDING.mul_add(size.max(record.radius), record.target);
+            let off = off_circle(&section, point)?;
+            if off.is_nan() || off > allowed {
+                return Err(mismatch("the carrier leaves its recorded sections"));
             }
         }
     }
-    let (mut lo, mut hi) = (
-        (least.1 - least.2).max(knots[0]),
-        (least.1 + least.2).min(knots[n - 1]),
-    );
-    let phi = 0.5 * (5.0f64.sqrt() - 1.0);
-    for _ in 0..FOLD_REFINE {
-        let (c, d) = ((hi - lo).mul_add(-phi, hi), (hi - lo).mul_add(phi, lo));
-        if margin_at(c)? < margin_at(d)? {
-            hi = d;
-        } else {
-            lo = c;
+    Ok(())
+}
+
+/// The ruled station read of a recorded smooth corner carrier; `None` for
+/// a degree-1 carrier, which keeps its own read.
+///
+/// # Errors
+/// [`BlendError::UnrecordedCorner`] for a smooth carrier without a record,
+/// or one its record does not describe.
+#[allow(clippy::cast_precision_loss)]
+pub(super) fn recorded_read(surface: &NurbsSurface) -> Result<Option<NurbsSurface>, BlendError> {
+    let record = match surface.generator() {
+        Some(SurfaceGenerator::BossCornerBall(record)) => record,
+        Some(_) => {
+            return Err(BlendError::UnrecordedCorner {
+                reason: "its record is not a boss corner's",
+            });
         }
-    }
-    let least = least
-        .0
-        .min(margin_at(f64::midpoint(lo, hi))?)
-        .min(margin_at(knots[n - 1])?);
-    if least <= 0.0 {
-        return Err(refusal("smooth cap corner folds"));
-    }
+        None if is_smooth_carrier(surface) => {
+            return Err(BlendError::UnrecordedCorner {
+                reason: "imported or rebuilt since it was fitted",
+            });
+        }
+        None => return Ok(None),
+    };
+    check(surface, record)?;
+    let stations = &record.stations;
     let spans = stations.len() - 1;
     let per_span = STATIONS.div_ceil(spans).max(1);
     let mut sections = Vec::with_capacity(spans * per_span + 1);
     for pair in stations.windows(2) {
         for step in 0..per_span {
             let v = (pair[1] - pair[0]).mul_add(step as f64 / per_span as f64, pair[0]);
-            let (start, apex, end, _) = rows.at(v);
-            let section = snapped(start, apex, end, radius, v)?;
-            verify(surface, &section, limits)?;
-            sections.push(section);
+            sections.push(recorded_section(record, v));
         }
     }
     let last = stations[spans];
-    let (start, apex, end, _) = rows.at(last);
-    let section = snapped(start, apex, end, radius, last)?;
-    verify(surface, &section, limits)?;
-    sections.push(section);
+    sections.push(recorded_section(record, last));
     let mut knots_v = Vec::with_capacity(sections.len() + 2);
     knots_v.push(sections[0].t);
     knots_v.extend(sections.iter().map(|section| section.t));
@@ -380,6 +185,13 @@ pub(super) fn ruled_read(surface: &NurbsSurface) -> Result<Option<NurbsSurface>,
             weights[row].push(weight);
         }
     }
+    // The read runs its arcs the way the carrier does: a mirrored placement
+    // reverses the carrier's `u`, and its mirrored record its sections' sense.
+    let start = surface.evaluate(surface.domain_u().0, stations[0]);
+    if (start - points[2][0]).length() < (start - points[0][0]).length() {
+        points.reverse();
+        weights.reverse();
+    }
     Ok(Some(NurbsSurface::new(
         2,
         1,
@@ -392,39 +204,65 @@ pub(super) fn ruled_read(surface: &NurbsSurface) -> Result<Option<NurbsSurface>,
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::panic)]
 
     use super::*;
-    use crate::equal_radius_boss_corner::{CornerFrame, carrier_target, smooth_carrier};
+    use crate::equal_radius_boss_corner::{CornerFrame, recorded_carrier, smooth_carrier};
     use remus_math::frame::Frame3;
+    use remus_math::vec::Vec3;
 
-    /// A smooth corner carrier reads through ruled stations that keep its
-    /// `v`: at every station the ruled read meets the carrier's contacts,
-    /// each station is a circle of the carrier's radius, the read stays
-    /// within the ruled family's chord error of the carrier, and a ruled
-    /// carrier is not read again.
+    fn frame(origin: [f64; 3]) -> CornerFrame {
+        Frame3::from_normal(
+            Point3::new(origin[0], origin[1], origin[2]),
+            Vec3::new(1.0, 2.0, 3.0),
+        )
+        .unwrap()
+        .into()
+    }
+
+    fn unrecorded(surface: &NurbsSurface) -> bool {
+        matches!(
+            recorded_read(surface),
+            Err(BlendError::UnrecordedCorner { .. })
+        )
+    }
+
+    /// A recorded carrier reads through ruled stations that keep its `v`,
+    /// each the exact section its record regenerates: on the carrier's
+    /// contacts within its target, of the ball's radius, and within the
+    /// ruled family's chord error (plus the carrier's target) of the carrier
+    /// between stations. The two
+    /// tiny corners the round-3 review found refused by the former
+    /// geometric reader's tolerance cap read too, and a ruled carrier keeps
+    /// its own read.
     #[test]
-    fn smooth_carrier_reads_through_ruled_stations() {
-        let frame: CornerFrame =
-            Frame3::from_normal(Point3::new(3.0, -7.0, 2.0), Vec3::new(1.0, 2.0, 3.0))
-                .unwrap()
-                .into();
-        for (boss, radius) in [(12.0, 1.0), (6.0, 4.0), (0.006, 0.005)] {
-            let carrier = smooth_carrier(frame, boss, radius).unwrap();
-            let ruled = ruled_read(&carrier).unwrap().unwrap();
+    fn a_recorded_carrier_reads_through_its_exact_sections() {
+        for (boss, radius, origin) in [
+            (12.0, 1.0, [3.0, -7.0, 2.0]),
+            (6.0, 4.0, [3.0, -7.0, 2.0]),
+            (0.006, 0.005, [3.0, -7.0, 2.0]),
+            (0.0036, 0.0003, [0.0, 0.0, 0.0]),
+            (0.006, 0.005, [2e5, 2e5, 2e5]),
+        ] {
+            let what = format!("R{boss}/r{radius} at {origin:?}");
+            let carrier = recorded_carrier(frame(origin), boss, radius).unwrap();
+            let Some(SurfaceGenerator::BossCornerBall(record)) = carrier.generator() else {
+                panic!("{what}: no record");
+            };
+            let ruled = recorded_read(&carrier).unwrap().unwrap();
             let rows = ruled.control_points();
             let n = rows[0].len();
-            assert!(n > STATIONS, "R{boss}/r{radius}: {n} stations");
+            assert!(n > STATIONS, "{what}: {n} stations");
             let knots = ruled.knots_v();
             assert_eq!(knots.len(), n + 2);
-            let scale = radius * 1e-12 + 1e-15;
+            let rounding = SPOT_ROUNDING * (origin[0].abs() + 4.0 * radius);
             for index in 0..n {
                 let v = knots[index + 1];
                 for u in [0.0, 1.0] {
                     let gap = (ruled.evaluate(u, v) - carrier.evaluate(u, v)).length();
                     assert!(
-                        gap < 1e3 * scale,
-                        "R{boss}/r{radius}: contact at {v}: {gap}"
+                        gap <= record.target + rounding,
+                        "{what}: contact at {v}: {gap}"
                     );
                 }
                 let (start, end) = (rows[0][index], rows[2][index]);
@@ -432,10 +270,11 @@ mod tests {
                 let middle = start + (end - start) * 0.5;
                 let square = weight * weight;
                 let centre = middle + (middle - rows[1][index]) * (square / (1.0 - square));
+                let tolerance = radius * 1e-9 + rounding;
                 assert!(
-                    ((start - centre).length() - radius).abs() < 1e4 * scale
-                        && ((end - centre).length() - radius).abs() < 1e4 * scale,
-                    "R{boss}/r{radius}: station radius at {v}"
+                    ((start - centre).length() - radius).abs() < tolerance
+                        && ((end - centre).length() - radius).abs() < tolerance,
+                    "{what}: station radius at {v}"
                 );
             }
             let mut worst = 0.0f64;
@@ -446,70 +285,224 @@ mod tests {
                     worst = worst.max((ruled.evaluate(u, v) - carrier.evaluate(u, v)).length());
                 }
             }
-            assert!(worst < 2e-5 * radius, "R{boss}/r{radius}: {worst}");
-            assert!(ruled_read(&ruled).unwrap().is_none());
+            assert!(
+                worst < 2e-5f64.mul_add(radius, record.target + rounding),
+                "{what}: {worst}"
+            );
+            assert!(recorded_read(&ruled).unwrap().is_none(), "{what}");
         }
     }
 
-    /// An R0.006 boss under R0.005 rounds fitted at (1e5, 1e5, 1e5), where
-    /// coordinate rounding sets the carrier's target near 1e-6 (its sampled
-    /// deviation 3.9e-7), reads strictly: the reader derives the same
-    /// target from the carrier's end contacts and scales its limits with
-    /// it. At a fixed 1e-3 normal limit it was refused. Its normals lean
-    /// off the section radii by at most a quarter of the scaled limit.
+    /// A carrier placed by a similarity, its record placed with it, reads
+    /// as the placed corner: rotated and scaled, and mirrored, whose
+    /// carrier runs its `u` the other way (as a reflecting transform
+    /// stores it). The read follows the carrier's `u`.
     #[test]
-    fn a_tiny_corner_far_from_the_origin_reads() {
-        let frame: CornerFrame =
-            Frame3::from_normal(Point3::new(1e5, 1e5, 1e5), Vec3::new(1.0, 2.0, 3.0))
-                .unwrap()
-                .into();
-        let (boss, radius) = (0.006, 0.005);
-        let carrier = smooth_carrier(frame, boss, radius).unwrap();
-        let points = carrier.control_points();
-        let n = points[0].len();
-        let target = carrier_target(
-            &[
-                points[0][0],
-                points[2][0],
-                points[0][n - 1],
-                points[2][n - 1],
-            ],
-            radius,
-        );
-        assert!(target > 9e-7 && target < 2e-6, "{target}");
-        let ruled = ruled_read(&carrier).unwrap().unwrap();
-        assert!(ruled.control_points()[0].len() > STATIONS);
-        // The carrier's own lean, measured as the reader does.
-        let rows = Rows::new(&carrier).unwrap();
-        let mut lean = 0.0f64;
-        for i in 0..=2048 {
-            let v = f64::from(i) / 2048.0;
-            let (start, apex, end, _) = rows.at(v);
-            let section = snapped(start, apex, end, radius, v).unwrap();
-            for u in [0.0, 0.5, 1.0] {
-                let normal = carrier.normal(u, v).unwrap().normalize().unwrap();
-                let radial = (carrier.evaluate(u, v) - section.center)
-                    .normalize()
-                    .unwrap();
-                lean = lean.max(normal.cross(radial).length());
+    fn a_placed_record_reads_its_placed_carrier() {
+        let carrier = recorded_carrier(frame([3.0, -7.0, 2.0]), 6.0, 4.0).unwrap();
+        let record = carrier.generator().unwrap();
+        let (c, s) = (0.6f64, 0.8f64);
+        for (linear, shift) in [
+            (
+                [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]],
+                [5.0, 1.0, -2.0],
+            ),
+            (
+                [[-2.5, 0.0, 0.0], [0.0, 2.5, 0.0], [0.0, 0.0, 2.5]],
+                [0.0, 0.0, 0.0],
+            ),
+            (
+                [[0.0, 0.5, 0.0], [0.5, 0.0, 0.0], [0.0, 0.0, 0.5]],
+                [-1e3, 2e3, 7.0],
+            ),
+        ] {
+            let vector = |v: Vec3| {
+                let row = |r: [f64; 3]| r[0] * v.x() + r[1] * v.y() + r[2] * v.z();
+                Vec3::new(row(linear[0]), row(linear[1]), row(linear[2]))
+            };
+            let point = |p: Point3| {
+                let image = vector(Vec3::new(p.x(), p.y(), p.z()));
+                Point3::new(
+                    image.x() + shift[0],
+                    image.y() + shift[1],
+                    image.z() + shift[2],
+                )
+            };
+            let a = vector(Vec3::new(1.0, 0.0, 0.0));
+            let b = vector(Vec3::new(0.0, 1.0, 0.0));
+            let mirrored = a.cross(b).dot(vector(Vec3::new(0.0, 0.0, 1.0))) < 0.0;
+            let mut rows: Vec<Vec<Point3>> = carrier
+                .control_points()
+                .iter()
+                .map(|row| row.iter().map(|&p| point(p)).collect())
+                .collect();
+            let mut weights = carrier.weights().to_vec();
+            if mirrored {
+                rows.reverse();
+                weights.reverse();
+            }
+            let placed = NurbsSurface::new(
+                carrier.degree_u(),
+                carrier.degree_v(),
+                carrier.knots_u().to_vec(),
+                carrier.knots_v().to_vec(),
+                rows,
+                weights,
+            )
+            .unwrap();
+            // Without its record, or with the unplaced one, it is refused.
+            assert!(unrecorded(&placed));
+            let stale = placed.clone().with_generator(record.clone());
+            assert!(unrecorded(&stale));
+            let moved = record.placed(point, vector).unwrap();
+            let SurfaceGenerator::BossCornerBall(ball) = &moved else {
+                panic!("a boss corner record")
+            };
+            let placed = placed.with_generator(moved.clone());
+            let ruled = recorded_read(&placed).unwrap().unwrap();
+            let rounding = SPOT_ROUNDING * 1e4;
+            // At the stations the read holds the exact sections.
+            for &v in &ball.stations {
+                for u in [0.0, 1.0] {
+                    let gap = (ruled.evaluate(u, v) - placed.evaluate(u, v)).length();
+                    assert!(
+                        gap <= ball.target + rounding,
+                        "mirrored {mirrored}: ({u}, {v}) {gap}"
+                    );
+                }
             }
         }
-        let limit = NORMAL_TOLERANCE.max(NORMAL_PER_TARGET * target / radius);
-        assert!(
-            lean > NORMAL_TOLERANCE && lean < 0.5 * limit,
-            "lean {lean} vs {limit}"
-        );
     }
 
-    /// A sweep that is exact only at its knots, assembled as the fit
-    /// assembles a carrier (512 cubic Hermite spans, double interior knots):
-    /// every knot holds the exact unit quarter circle at height `v`, and its
-    /// net's rate lifts it while turning it about its axis, one way at even
-    /// knots and back at odd ones. A turn about the axis keeps each knot's
-    /// section and its radial normals exact, but the span's inner columns
-    /// turn by linear extrapolation, which also scales them, so inside
-    /// each span the sections are circles of radius about 1.1. A reader
-    /// that verified the knots alone read it as radius 1.
+    /// A record is checked against the face it travels with: a carrier
+    /// whose net moved, or that holds another corner's record, is refused.
+    #[test]
+    fn a_record_that_does_not_describe_its_carrier_is_refused() {
+        let carrier = recorded_carrier(frame([0.0, 0.0, 0.0]), 12.0, 1.0).unwrap();
+        let record = carrier.generator().unwrap().clone();
+        // A moved net drops the record itself...
+        let mut net = carrier.control_points().to_vec();
+        let n = net[1].len();
+        net[1][n / 2] = net[1][n / 2] + Vec3::new(0.0, 0.0, 1e-3);
+        let moved = carrier.with_control_points(net).unwrap();
+        assert!(moved.generator().is_none());
+        assert!(unrecorded(&moved));
+        // ...and handed it back, the spot check sees the move.
+        assert!(unrecorded(&moved.with_generator(record)));
+        // Another corner's record on this carrier.
+        let other = recorded_carrier(frame([0.0, 0.0, 0.0]), 12.0, 1.1).unwrap();
+        let foreign = carrier
+            .with_control_points(carrier.control_points().to_vec())
+            .unwrap()
+            .with_generator(other.generator().unwrap().clone());
+        assert!(unrecorded(&foreign));
+    }
+
+    /// Carriers no builder qualified carry no record and are refused, the
+    /// reader no longer judging their shape: the smooth fit of a valid
+    /// corner rebuilt without its record (as a STEP import is), the R0.099
+    /// / R1 and R0.000495481 / R0.005 corners that fold (the builder
+    /// refuses them before fitting), and the bad surfaces of earlier review
+    /// rounds below.
+    #[test]
+    fn carriers_without_a_record_are_refused() {
+        let frame = frame([3.0, -7.0, 2.0]);
+        assert!(unrecorded(&smooth_carrier(frame, 12.0, 1.0).unwrap()));
+        for (boss, radius) in [(0.099, 1.0), (0.000_495_481, 0.005)] {
+            assert!(
+                recorded_carrier(frame, boss, radius).is_err(),
+                "R{boss}/r{radius}"
+            );
+            let folded = smooth_carrier(frame, boss, radius).unwrap();
+            assert!(unrecorded(&folded), "R{boss}/r{radius}");
+        }
+    }
+
+    /// A quarter cone whose section radius runs from `scale` to `1.2 *
+    /// scale`, its linear net degree-elevated to cubic in V, has the smooth
+    /// carrier's shape (degree (2, 3), unit contact weights, clamped knots).
+    /// The former reader snapped it to one radius at scale 1, and at scale
+    /// 1e-6 its scaled tolerances accepted it. Without a record it is
+    /// refused at both.
+    #[test]
+    fn a_cone_of_carrier_shape_is_refused() {
+        for scale in [1.0, 1e-6] {
+            let cone = cone(scale);
+            for v in [0.0, 0.5, 1.0] {
+                let p = cone.evaluate(0.3, v);
+                let r = scale * 0.2f64.mul_add(v, 1.0);
+                assert!((p.x().hypot(p.y()) - r).abs() < 1e-12 * scale);
+            }
+            assert!(is_smooth_carrier(&cone));
+            assert!(unrecorded(&cone), "scale {scale}");
+        }
+    }
+
+    fn cone(scale: f64) -> NurbsSurface {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let net = |v: f64| {
+            let r = scale * 0.2f64.mul_add(v, 1.0);
+            [
+                Point3::new(r, 0.0, scale * v),
+                Point3::new(r, r, scale * v),
+                Point3::new(0.0, r, scale * v),
+            ]
+        };
+        // A linear net's cubic Bezier points sit at thirds.
+        let at = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0];
+        let points: Vec<Vec<Point3>> = (0..3)
+            .map(|row| at.iter().map(|&v| net(v)[row]).collect())
+            .collect();
+        NurbsSurface::new(
+            2,
+            3,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            points,
+            vec![vec![1.0; 4], vec![w; 4], vec![1.0; 4]],
+        )
+        .unwrap()
+    }
+
+    /// The exact unit quarter cylinder along Z whose height runs back on
+    /// itself (`z' = (v - 0.2)(v - 0.4)`), so it folds over at `v = 0.2`
+    /// and `v = 0.4`: the former reader's fold margin flipped sign with its
+    /// divisor and read it. Without a record it is refused.
+    #[test]
+    fn a_cylinder_folding_back_on_itself_is_refused() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        // z(v) = v³/3 - 0.3 v² + 0.08 v as one cubic Bezier piece.
+        let z = [
+            0.0,
+            0.08 / 3.0,
+            0.08 * 2.0 / 3.0 - 0.1,
+            1.0 / 3.0 - 0.3 + 0.08,
+        ];
+        let row = |x: f64, y: f64| z.iter().map(|&h| Point3::new(x, y, h)).collect::<Vec<_>>();
+        let folded = NurbsSurface::new(
+            2,
+            3,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            vec![row(1.0, 0.0), row(1.0, 1.0), row(0.0, 1.0)],
+            vec![vec![1.0; 4], vec![w; 4], vec![1.0; 4]],
+        )
+        .unwrap();
+        let height = |v: f64| folded.evaluate(0.5, v).z();
+        let exact = |v: f64| (v * v * v) / 3.0 - 0.3 * v * v + 0.08 * v;
+        for v in [0.1, 0.3, 0.7] {
+            assert!((height(v) - exact(v)).abs() < 1e-14, "{v}");
+        }
+        assert!(height(0.3) < height(0.2) && height(0.4) < height(0.3));
+        assert!(is_smooth_carrier(&folded));
+        assert!(unrecorded(&folded));
+    }
+
+    /// A sweep assembled as the fit assembles a carrier (512 cubic Hermite
+    /// spans, double interior knots), exact unit quarter circles at every
+    /// knot but swelling to radius 1.1 inside its spans: the former reader,
+    /// checking knots alone, read it as radius 1. Without a record it is
+    /// refused.
     #[test]
     fn a_sweep_exact_only_at_its_knots_is_refused() {
         type Net = [[f64; 4]; 3];
@@ -566,95 +559,15 @@ mod tests {
         )
         .unwrap();
         assert!(is_smooth_carrier(&sweep));
-        let rows = Rows::new(&sweep).unwrap();
         let mut bulge = 0.0f64;
-        for k in 0..=spans {
+        for k in 0..spans {
             let knot = f64::from(k) * step;
-            // Exact at the knot, in position and normal.
-            let (start, apex, end, _) = rows.at(knot);
-            let section = snapped(start, apex, end, 1.0, knot).unwrap();
-            verify(&sweep, &section, (1e-9, 1e-9)).unwrap();
-            if k < spans {
-                let p = sweep.evaluate(0.5, (0.5f64).mul_add(step, knot));
-                bulge = bulge.max(p.x().hypot(p.y()) - 1.0);
-            }
+            let p = sweep.evaluate(0.5, knot);
+            assert!((p.x().hypot(p.y()) - 1.0).abs() < 1e-12, "knot {k}");
+            let p = sweep.evaluate(0.5, (0.5f64).mul_add(step, knot));
+            bulge = bulge.max(p.x().hypot(p.y()) - 1.0);
         }
         assert!(bulge > 0.05, "{bulge}");
-        assert!(ruled_read(&sweep).is_err());
-    }
-
-    /// A quarter cone whose section radius runs from 1 to 1.2, its linear
-    /// net degree-elevated to cubic in V, has the smooth carrier's shape
-    /// (degree (2, 3), unit contact weights, clamped knots), and a reader
-    /// that took the first section's radius for all of them snapped its
-    /// last section to a circle of radius 1 about (0.2258, 0.2258, 1)
-    /// instead of its own of radius 1.2 about (0, 0, 1). It is refused, and
-    /// so is the same cone scaled to radius 1e-6, whose target (the 1e-7
-    /// floor) would allow a normal lean of 4 and a section 1e-6 off its
-    /// circle, checks no cone could fail.
-    #[test]
-    fn a_cone_of_carrier_shape_is_refused() {
-        for scale in [1.0, 1e-6] {
-            let cone = cone(scale);
-            for v in [0.0, 0.5, 1.0] {
-                let p = cone.evaluate(0.3, v);
-                let r = scale * 0.2f64.mul_add(v, 1.0);
-                assert!((p.x().hypot(p.y()) - r).abs() < 1e-12 * scale);
-            }
-            assert!(is_smooth_carrier(&cone));
-            let refusal = ruled_read(&cone).unwrap_err();
-            let reason = if scale < 1e-3 {
-                "too small"
-            } else {
-                "normal leaves"
-            };
-            assert!(format!("{refusal:?}").contains(reason), "{refusal:?}");
-        }
-    }
-
-    /// The quarter cone of radius `scale` at `v = 0` growing to `1.2 *
-    /// scale` at `v = 1`, height `scale`, in the carrier's shape.
-    fn cone(scale: f64) -> NurbsSurface {
-        let w = std::f64::consts::FRAC_1_SQRT_2;
-        let net = |v: f64| {
-            let r = scale * 0.2f64.mul_add(v, 1.0);
-            [
-                Point3::new(r, 0.0, scale * v),
-                Point3::new(r, r, scale * v),
-                Point3::new(0.0, r, scale * v),
-            ]
-        };
-        // A linear net's cubic Bezier points sit at thirds.
-        let at = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0];
-        let points: Vec<Vec<Point3>> = (0..3)
-            .map(|row| at.iter().map(|&v| net(v)[row]).collect())
-            .collect();
-        NurbsSurface::new(
-            2,
-            3,
-            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
-            points,
-            vec![vec![1.0; 4], vec![w; 4], vec![1.0; 4]],
-        )
-        .unwrap()
-    }
-
-    /// A corner just past the fold threshold (an R0.099 boss under an R1
-    /// ball, whose carrier's normal turns over in a sliver near the
-    /// shoulder) is refused by the reader as by the builder
-    /// (`equal_envelopes_fold_below_a_tenth_of_the_ball`); one just short
-    /// of it (R0.1) reads.
-    #[test]
-    fn a_corner_past_the_fold_threshold_is_refused() {
-        let frame: CornerFrame =
-            Frame3::from_normal(Point3::new(3.0, -7.0, 2.0), Vec3::new(1.0, 2.0, 3.0))
-                .unwrap()
-                .into();
-        let folded = smooth_carrier(frame, 0.099, 1.0).unwrap();
-        let refusal = ruled_read(&folded).unwrap_err();
-        assert!(format!("{refusal:?}").contains("folds"), "{refusal:?}");
-        let regular = smooth_carrier(frame, 0.1, 1.0).unwrap();
-        assert!(ruled_read(&regular).unwrap().is_some());
+        assert!(unrecorded(&sweep));
     }
 }

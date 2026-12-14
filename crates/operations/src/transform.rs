@@ -1519,6 +1519,7 @@ pub(crate) fn transform_face_surface_recorded(
                 s_clone.weights().to_vec(),
             );
             let oriented = orient_nurbs_for_map(&new_surface?, recorder.orientation_reversing)?;
+            let oriented = placed_generator(s, oriented, matrix);
             topo.face_mut(fid)?
                 .set_surface(FaceSurface::Nurbs(oriented));
             // Reflected NURBS charts are reversed in u; their pcurves are
@@ -1806,6 +1807,34 @@ fn orient_nurbs_for_map(
         control_points,
         weights,
     )?)
+}
+
+/// `placed` with `source`'s generating record placed by `matrix`, where the
+/// record survives the map. A similarity carries the closed form onto the
+/// placed carrier exactly: the frame maps with the linear part (a
+/// reflection leaves it left-handed, which the sections follow, being
+/// linear in it), and the lengths and the fit's target scale by the map's
+/// factor. Any other map has no rolling ball, so it leaves `placed`
+/// without a record, as a rebuilt net is.
+fn placed_generator(source: &NurbsSurface, placed: NurbsSurface, matrix: &Mat4) -> NurbsSurface {
+    let Some(generator) = source.generator() else {
+        return placed;
+    };
+    if !is_uniform_scale(matrix) {
+        return placed;
+    }
+    let m = &matrix.0;
+    let linear = |v: Vec3| {
+        Vec3::new(
+            m[0][0].mul_add(v.x(), m[0][1].mul_add(v.y(), m[0][2] * v.z())),
+            m[1][0].mul_add(v.x(), m[1][1].mul_add(v.y(), m[1][2] * v.z())),
+            m[2][0].mul_add(v.x(), m[2][1].mul_add(v.y(), m[2][2] * v.z())),
+        )
+    };
+    match generator.placed(|p| matrix.mul_point(p), linear) {
+        Some(generator) => placed.with_generator(generator),
+        None => placed,
+    }
 }
 
 /// Control-point footprint of a NURBS surface: deterministic output-size

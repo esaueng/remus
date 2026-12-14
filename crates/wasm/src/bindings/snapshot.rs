@@ -40,7 +40,7 @@ pub fn build_identity() -> String {
     )
 }
 
-/// Session words in format 1, in order.
+/// Session words in snapshot formats 1 and 2, in order.
 const SESSION_WORDS: usize = 4;
 
 /// Why a snapshot was refused. The message starts `snapshot:<code>:`.

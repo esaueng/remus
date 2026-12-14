@@ -699,7 +699,8 @@ impl OperationsError {
                 | BlendError::UnsupportedSetbackCorner { .. }
                 | BlendError::UnsupportedSeamCrossing { .. }
                 | BlendError::UnsupportedVariableSupport { .. }
-                | BlendError::UnsupportedSurface { .. } => RefusalKind::Unsupported,
+                | BlendError::UnsupportedSurface { .. }
+                | BlendError::UnrecordedCorner { .. } => RefusalKind::Unsupported,
                 BlendError::StartSolutionFailure { .. }
                 | BlendError::WalkingFailure { .. }
                 | BlendError::TwistedSurface { .. }

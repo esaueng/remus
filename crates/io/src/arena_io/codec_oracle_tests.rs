@@ -22,6 +22,8 @@ use remus_topology::attributes::{ColorRgb, EntityAttributes};
 use remus_topology::explorer::{solid_edges, solid_faces};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
+use remus_math::nurbs::generator::{BossCornerBall, SurfaceGenerator};
+
 use super::*;
 use crate::json::mutation::{apply, mutation};
 
@@ -237,6 +239,10 @@ fn fixture_documents() -> Vec<(String, Vec<u8>)> {
 }
 
 fn nurbs_sheet(topo: &mut Topology) -> ShellId {
+    nurbs_sheet_with(topo, None)
+}
+
+fn nurbs_sheet_with(topo: &mut Topology, record: Option<SurfaceGenerator>) -> ShellId {
     let surface = NurbsSurface::new(
         2,
         1,
@@ -256,6 +262,10 @@ fn nurbs_sheet(topo: &mut Topology) -> ShellId {
         vec![vec![1.0, 1.0], vec![0.7, 0.7], vec![1.0, 1.0]],
     )
     .unwrap();
+    let surface = match record {
+        Some(record) => surface.with_generator(record),
+        None => surface,
+    };
     let face = remus_topology::builder::make_nurbs_face(topo, surface, 3.25e-8).unwrap();
     make_sheet_body(topo, &[face]).unwrap()
 }
@@ -720,6 +730,112 @@ fn edge_cases() -> Vec<String> {
         )));
     }
     cases
+}
+
+/// A generating record; the arena checks its form, not its geometry.
+fn record() -> SurfaceGenerator {
+    SurfaceGenerator::BossCornerBall(BossCornerBall {
+        origin: Point3::new(3.0, -7.0, 2.0),
+        x: remus_math::vec::Vec3::new(1.0, 0.0, 0.0),
+        y: remus_math::vec::Vec3::new(0.0, 1.0, 0.0),
+        z: remus_math::vec::Vec3::new(0.0, 0.0, 1.0),
+        boss_radius: 6.0,
+        radius: 4.0,
+        target: 1e-7,
+        stations: vec![0.0, 0.25, 0.5, 1.0],
+    })
+}
+
+/// The sheet document with and without a generating record on its face.
+fn recorded_documents() -> (Vec<u8>, Vec<u8>) {
+    let mut topo = Topology::new();
+    let plain = nurbs_sheet_with(&mut topo, None);
+    let recorded = nurbs_sheet_with(&mut topo, Some(record()));
+    (
+        serialize_sheet(&topo, plain).unwrap(),
+        serialize_sheet(&topo, recorded).unwrap(),
+    )
+}
+
+/// The `,"generator":[...]` text of a document.
+fn generator_key(bytes: &[u8]) -> (usize, usize) {
+    let text = std::str::from_utf8(bytes).unwrap();
+    let start = text.find(",\"generator\":[").expect("a generator key");
+    let end = start + text[start..].find(']').unwrap() + 1;
+    assert_eq!(text.matches("\"generator\"").count(), 1);
+    (start, end)
+}
+
+fn sheet_generators(bytes: &[u8]) -> Vec<Option<SurfaceGenerator>> {
+    let mut topo = Topology::new();
+    deserialize_sheet(bytes, &mut topo).unwrap();
+    topo.faces()
+        .iter()
+        .filter_map(|(_, face)| match face.surface() {
+            FaceSurface::Nurbs(nurbs) => Some(nurbs.generator().cloned()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn generating_records_round_trip_as_an_optional_key() {
+    let (plain, recorded) = recorded_documents();
+    assert!(!String::from_utf8_lossy(&plain).contains("generator"));
+    // The key is the only difference: written only when present.
+    let (start, end) = generator_key(&recorded);
+    assert_eq!([&recorded[..start], &recorded[end..]].concat(), plain);
+
+    assert_eq!(sheet_generators(&recorded), vec![Some(record())]);
+    assert_eq!(sheet_generators(&plain), vec![None]);
+    let mut topo = Topology::new();
+    let sheet = deserialize_sheet(&recorded, &mut topo).unwrap();
+    assert_eq!(serialize_sheet(&topo, sheet).unwrap(), recorded);
+}
+
+#[test]
+fn readers_without_generating_records_skip_the_key() {
+    // The pre-codec reader stands in for a build that predates the key: it
+    // reads the recorded document as the plain one.
+    let (plain, recorded) = recorded_documents();
+    let limits = ImportLimits::default();
+    assert_eq!(
+        outcome(oracle_parse_document(&recorded, limits)),
+        outcome(parse_document(&plain, limits))
+    );
+    assert_same_read(&plain, limits);
+}
+
+#[test]
+fn unrecognized_generating_records_are_dropped() {
+    let (plain, recorded) = recorded_documents();
+    let (start, end) = generator_key(&recorded);
+    let key = std::str::from_utf8(&recorded[start..end]).unwrap();
+    let first = key.find('[').unwrap() + 1;
+    let tag_end = first + key[first..].find(',').unwrap();
+    for replacement in [
+        // Another record kind, a later build's.
+        format!("{}99.0{}", &key[..first], &key[tag_end..]),
+        // Too short to be a record.
+        ",\"generator\":[1.0,2.0]".to_owned(),
+        ",\"generator\":[]".to_owned(),
+    ] {
+        let edited = [&recorded[..start], replacement.as_bytes(), &recorded[end..]].concat();
+        assert_eq!(sheet_generators(&edited), vec![None], "{replacement}");
+        let limits = ImportLimits::default();
+        assert_eq!(
+            outcome(parse_document(&edited, limits)),
+            outcome(parse_document(&plain, limits))
+        );
+    }
+    // A key that is not a list of numbers is malformed.
+    let edited = [
+        &recorded[..start],
+        b",\"generator\":\"x\"",
+        &recorded[end..],
+    ]
+    .concat();
+    assert!(parse_document(&edited, ImportLimits::default()).is_err());
 }
 
 #[test]

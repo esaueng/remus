@@ -65,11 +65,9 @@ const MERGE: f64 = 1e-3;
 /// Every point of an equal-radius corner lies within four ball radii of its
 /// end contacts in each coordinate, so the reach is the end contacts'
 /// largest coordinate plus that: the patch's own, not its edges' (a round
-/// run out far from the corner does not loosen it). The contacts are the
-/// carrier's first and last points on its two contact rows, which the
-/// carrier stores exactly, so its readers derive the same target from the
-/// carrier alone.
-pub fn carrier_target(contacts: &[Point3; 4], radius: f64) -> f64 {
+/// run out far from the corner does not loosen it). The carrier's record
+/// keeps the target it was fitted to.
+pub(super) fn carrier_target(contacts: &[Point3; 4], radius: f64) -> f64 {
     let reach = contacts.iter().fold(0.0f64, |m, p| {
         m.max(p.x().abs()).max(p.y().abs()).max(p.z().abs())
     }) + 4.0 * radius;

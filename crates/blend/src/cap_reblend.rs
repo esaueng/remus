@@ -339,8 +339,8 @@ fn detach_cap_detours(
 /// section's centre. Reading this continuous field avoids differentiating
 /// across the sampled band's C0 station knots.
 struct CanalNormal<'a> {
-    /// The stored carrier, or the ruled station read of a smooth one
-    /// ([`smooth::ruled_read`]).
+    /// The stored carrier, or the ruled station read of a smooth one,
+    /// regenerated from its record ([`smooth::recorded_read`]).
     surface: std::borrow::Cow<'a, remus_math::nurbs::surface::NurbsSurface>,
     /// The face's own smooth corner carrier when `surface` is its ruled
     /// read: contours are solved on it, so their contacts lie on the face
@@ -546,10 +546,10 @@ impl<'a> CanalNormal<'a> {
             return Err(refusal("expected circular-section corner"));
         };
         // A strict read sees an equal-radius boss corner's smooth carrier
-        // through its ruled stations; a measured read (recognition) reads
-        // the carrier as it is stored.
+        // through the ruled stations its record regenerates; a measured
+        // read (recognition) reads the carrier as it is stored.
         let (carrier, smooth_source) = match check {
-            StationCheck::Strict => match smooth::ruled_read(stored)? {
+            StationCheck::Strict => match smooth::recorded_read(stored)? {
                 Some(ruled) => (std::borrow::Cow::Owned(ruled), Some(stored)),
                 None => (std::borrow::Cow::Borrowed(stored), None),
             },
@@ -1963,7 +1963,7 @@ mod tests {
 
     use super::*;
     use crate::equal_radius_boss_corner::{
-        CornerRadii, ball_at, sections_with_radii, smooth_carrier,
+        CornerRadii, ball_at, recorded_carrier, sections_with_radii,
     };
     use remus_math::frame::Frame3;
 
@@ -2013,7 +2013,7 @@ mod tests {
     fn smooth_corner_contour_lies_on_the_stored_carrier() {
         let frame =
             Frame3::from_normal(Point3::new(0.0, 0.0, 20.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
-        let carrier = smooth_carrier(frame.into(), 6.0, 4.0).unwrap();
+        let carrier = recorded_carrier(frame.into(), 6.0, 4.0).unwrap();
         let mut solved = 0;
         for reversed in [false, true] {
             let mut topo = Topology::new();

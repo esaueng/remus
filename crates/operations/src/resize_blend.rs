@@ -3006,14 +3006,22 @@ fn translated_face_surface(
                 .iter()
                 .map(|row| row.iter().map(|point| *point + delta).collect())
                 .collect();
-            FaceSurface::Nurbs(remus_math::nurbs::surface::NurbsSurface::new(
+            let translated = remus_math::nurbs::surface::NurbsSurface::new(
                 surface.degree_u(),
                 surface.degree_v(),
                 surface.knots_u().to_vec(),
                 surface.knots_v().to_vec(),
                 control_points,
                 surface.weights().to_vec(),
-            )?)
+            )?;
+            // A translation carries a fitted corner's generating record.
+            let record = surface
+                .generator()
+                .and_then(|record| record.placed(|point| point + delta, |vector| vector));
+            FaceSurface::Nurbs(match record {
+                Some(record) => translated.with_generator(record),
+                None => translated,
+            })
         }
     })
 }

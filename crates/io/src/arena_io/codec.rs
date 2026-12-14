@@ -29,6 +29,13 @@
 //! internally tagged events and flattened payload, which are decoded from a
 //! buffered [`Content`] tree exactly as `serde` buffers them.
 //!
+//! One key has no mirror-type counterpart: a NURBS face surface that carries
+//! a generating record ([`SurfaceGenerator`]) is written with an extra
+//! `generator` key after its `weights`, the record's flat numbers. It is
+//! written only when present, so a document without records is byte for
+//! byte as before; readers that predate it skip it as an unknown key, and
+//! this reader accepts documents without it.
+//!
 //! The math carriers keep private fields and no unchecked constructors, so
 //! their values are decoded here and handed to their derived `Deserialize`
 //! impls through a tiny in-memory deserializer ([`Shape`]), which populates
@@ -51,6 +58,7 @@ use crate::limits::ensure_input_size;
 use remus_math::curves::{Circle3D, Ellipse3D, Hyperbola3D, Parabola3D};
 use remus_math::curves2d::Curve2D;
 use remus_math::nurbs::curve::NurbsCurve;
+use remus_math::nurbs::generator::SurfaceGenerator;
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::surfaces::{ConicalSurface, CylindricalSurface, SphericalSurface, ToroidalSurface};
 use remus_math::vec::{Point2, Point3, Position, Vector};
@@ -1218,6 +1226,52 @@ pub const NURBS_SURFACE: &[(&str, Kind)] = &[
     ("control_points", Kind::Grid3),
     ("weights", Kind::Grid),
 ];
+/// The optional key after a NURBS surface's fields holding its generating
+/// record as [`SurfaceGenerator::to_values`] writes it. Written only when
+/// the surface has one; readers that predate it skip it as an unknown key.
+const GENERATOR: &str = "generator";
+
+/// Reads a NURBS face surface: its fields, then its generating record when
+/// the document holds one. A record this build does not recognize (a later
+/// build's) is dropped rather than refusing the document: the surface is
+/// whole without it, and a consumer that needs it refuses that face alone.
+#[inline(never)]
+fn read_nurbs_surface(reader: &mut Reader<'_>) -> Res<NurbsSurface> {
+    let (mut names, count) = names_of(NURBS_SURFACE);
+    names[count] = GENERATOR;
+    let mut parts: [Option<Part>; 6] = Default::default();
+    let mut generator = None;
+    reader.read_struct(
+        names.get(..=count).unwrap_or_default(),
+        (1 << count) - 1,
+        count,
+        &mut |reader, index| {
+            if index == count {
+                generator = Some(reader.read_f64_vec()?);
+                return Ok(());
+            }
+            let (Some(&(_, kind)), Some(slot)) = (NURBS_SURFACE.get(index), parts.get_mut(index))
+            else {
+                return Err(reader.error("unknown field"));
+            };
+            *slot = Some(read_part(reader, kind)?);
+            Ok(())
+        },
+    )?;
+    let parts = parts
+        .into_iter()
+        .map(|slot| slot.ok_or_else(|| reader.error("missing field")))
+        .collect::<Res<Vec<_>>>()?;
+    let surface: NurbsSurface =
+        carrier_from_parts(&parts).ok_or_else(|| reader.error("invalid geometry carrier"))?;
+    Ok(
+        match generator.as_deref().and_then(SurfaceGenerator::from_values) {
+            Some(generator) => surface.with_generator(generator),
+            None => surface,
+        },
+    )
+}
+
 pub const CYLINDER: &[(&str, Kind)] = &[
     ("origin", Kind::Coords3),
     ("axis", Kind::Coords3),
@@ -1312,7 +1366,7 @@ fn read_face_surface(reader: &mut Reader<'_>) -> Res<SerFaceSurface> {
                 _ => return Err(reader.error("missing field")),
             }
         }
-        1 => SerFaceSurface::Nurbs(read_carrier::<NurbsSurface>(reader, NURBS_SURFACE)?),
+        1 => SerFaceSurface::Nurbs(read_nurbs_surface(reader)?),
         2 => SerFaceSurface::Cylinder(read_carrier::<CylindricalSurface>(reader, CYLINDER)?),
         3 => SerFaceSurface::Cone(read_carrier::<ConicalSurface>(reader, CONE)?),
         4 => SerFaceSurface::Sphere(read_carrier::<SphericalSurface>(reader, SPHERE)?),
@@ -1936,6 +1990,9 @@ fn write_surface(w: &mut Writer, surface: SerFaceSurfaceView<'_>) {
             });
             w.raw(b",\"weights\":");
             list(w, surface.weights(), |w, row| w.f64s(row));
+            if let Some(generator) = surface.generator() {
+                w.key_f64s(b",\"generator\":", &generator.to_values());
+            }
         }
         SerFaceSurfaceView::Cylinder(cylinder) => {
             w.key_f64s(b"{\"Cylinder\":{\"origin\":", &cylinder.origin().0);

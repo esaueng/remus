@@ -128,29 +128,42 @@ samples; the former ruled corner built every one.
 Readers of the corner: the blend group reads the carrier as a lofted
 circular-section carrier (sections off the surface, one radius to 1e-3),
 so group edits recognize it as before. The cap reconstruction (joined caps
-and the shoulder it moves through) works on ruled stations; its strict read
-(`cap_reblend/smooth.rs`) sees the smooth carrier through at least 512 ruled
-stations at the carrier's own `v`, each the circle of the carrier's radius
-through its contacts there, within the ruled family's chord error (2e-5 of
-the radius) of the carrier, as the stored corner was before. The shape alone
-does not qualify a carrier (a quarter cone degree-elevated to cubic passes
-it), so the carrier is verified first, at its stations and at 32 sections
-inside every span as the fit sampled it (a sweep exact only at its knots,
-whose sections swell to radius 1.1 between them, is refused): the carrier's
-own section must lie on the circle within ten targets, and its normal must
-pass through the circle's centre within 1e-3, or 40 targets over the
-radius where larger. Both scale with the carrier's own target, so an R0.006
-/ R0.005 corner at (1e5, 1e5, 1e5) (target 1e-6, normal lean 1.6e-3) reads;
-a carrier whose normal allowance would pass 1e-2 (target over radius above
-2.5e-4, so a radius under 4e-4 at the 1e-7 floor) is refused, since a cone
-that small passes both checks. The reader also takes the carrier's own fold
-margin, the pipe's regularity factor `1 - r k (d . N)`: it is the carrier's
-`v` rate along each section's axis over that rate at the spine, affine in
-`d`, so its values at both contacts and the middle give its least over the
-arc, and the least over the carrier is refined by golden section. A corner
-whose margin is not positive is refused, so the reader and the builder agree
-at the threshold (R0.099 / R1 reads -8.4e-5 and is refused, R0.1 / R1 reads
-6.2e-4, both matching the closed form). Cap contours are solved on the stored carrier itself, with its own
+and the shoulder it moves through) works on ruled stations. The builder
+attaches the corner's generating record to its carrier (the frame, both
+radii, the fit's target and the stations), and the strict read
+(`cap_reblend/smooth.rs`) regenerates the ruled stations from that closed
+form: at least 512 of them, at the record's stations and evenly between
+them, each the exact section, within the ruled family's chord error (2e-5
+of the radius) of the carrier, as the stored corner was before. Before it
+does, the carrier is checked against its record: the same stations, bit for
+bit, and the record's sections at the first, middle and last stations and
+spans within the record's target of the carrier. So the read depends on no
+tolerance relative to the corner's size, and no fold test: a corner that
+folds is refused when it is built and never carries a record.
+
+An earlier reader inferred the closed form from the net (its sections, its
+normals and its fold margin, all checked against tolerances scaled by the
+carrier's target). Its review found it both too strict and too lenient:
+valid corners of R0.0036 / R0.0003 and of R0.006 / R0.005 at (2e5, 2e5,
+2e5) were refused by its tolerance cap, and an exact quarter cylinder whose
+`v` folds back on itself, and a corner (R0.000495481 / R0.005) folding by
+a margin of 1.57e-11, read. A record removes the inference.
+
+The record travels with the surface wherever the surface is kept whole:
+clones keep it, and a placement by a similarity (rigid motions, uniform
+scales, reflections, and the translations the cap move itself makes) places
+it with the carrier. Its sections are linear in its frame, so a mirrored
+record, its frame left-handed, describes the mirrored corner; the read runs
+its arcs the way the stored carrier's `u` does. Any new net drops it: an
+edit, a refit, a non-uniform scale, a STEP import. A smooth corner without
+its record refuses the cap edit with a typed `UnrecordedCorner`
+(`Unsupported`) rather than guessing; a degree-1 ruled carrier, such as a
+corner built before the smooth carrier, keeps its own read. The arena
+document stores the record as an optional `generator` key of its NURBS
+surface and the session snapshot as format 2 (format 1 snapshots still
+read).
+
+Cap contours are solved on the stored carrier itself, with its own
 normal, so the contacts lie on the face the trim cuts (solved on the ruled
 read they stood 1.7e-6 and more off it, against a tolerance of 1e-7).
 

@@ -40,7 +40,9 @@ use crate::section::CircSection;
 
 mod smooth_patch;
 
-pub use smooth_patch::carrier_target;
+use remus_math::nurbs::generator::{BossCornerBall, SurfaceGenerator};
+
+use smooth_patch::carrier_target;
 
 #[derive(Clone, Copy)]
 pub struct CornerFrame {
@@ -204,7 +206,19 @@ pub fn ball_at(frame: CornerFrame, boss_radius: f64, radii: CornerRadii, t: f64)
     (frame.origin + frame.x * x + frame.y * y + frame.z * z, r)
 }
 
-/// The smooth carrier of an equal-radius corner held to its target.
+/// The smooth carrier of an equal-radius corner as the builder makes it:
+/// refused where the corner folds, its generating record attached.
+#[cfg(test)]
+pub fn recorded_carrier(
+    frame: CornerFrame,
+    boss_radius: f64,
+    radius: f64,
+) -> Result<remus_math::nurbs::surface::NurbsSurface, BlendError> {
+    Ok(recorded_patch(frame, boss_radius, radius, None)?.surface)
+}
+
+/// The fit alone, with no fold guard and no record: a carrier no builder
+/// would have qualified, for the reader's refusals.
 #[cfg(test)]
 pub fn smooth_carrier(
     frame: CornerFrame,
@@ -732,6 +746,58 @@ fn fold_measure_at(boss_radius: f64, r: f64, t: f64) -> f64 {
     r * curvature * along
 }
 
+/// The exact rolling section of a recorded corner at `t` (see
+/// [`BossCornerBall`]).
+pub fn recorded_section(record: &BossCornerBall, t: f64) -> CircSection {
+    let frame = CornerFrame {
+        origin: record.origin,
+        x: record.x,
+        y: record.y,
+        z: record.z,
+    };
+    section_at(frame, record.boss_radius, record.radius, t)
+}
+
+/// The equal-radius corner's smooth carrier, with the record cap
+/// reconstruction regenerates its sections from: refused where the corner
+/// folds.
+fn recorded_patch(
+    frame: CornerFrame,
+    boss_radius: f64,
+    radius: f64,
+    seam: Option<f64>,
+) -> Result<smooth_patch::SmoothPatch, BlendError> {
+    // A boss small against the ball bends the spine tighter than the
+    // ball: the rolling-ball surface itself folds, and no patch through
+    // its sections rides it.
+    if equal_fold_measure(boss_radius, radius) >= 1.0 {
+        return Err(invalid(format!(
+            "boss corner envelope folds: an R{radius} ball cannot roll round an R{boss_radius} boss"
+        )));
+    }
+    let section = |t: f64| Ok(rolling_section(frame, boss_radius, radius, t));
+    let mut patch = smooth_patch::fit(
+        section,
+        seam.as_slice(),
+        smooth_target(frame, boss_radius, radius),
+        SMOOTH_MAX_SPANS,
+    )?;
+    let record = BossCornerBall {
+        origin: frame.origin,
+        x: frame.x,
+        y: frame.y,
+        z: frame.z,
+        boss_radius,
+        radius,
+        target: patch.target,
+        stations: patch.stations.clone(),
+    };
+    patch.surface = patch
+        .surface
+        .with_generator(SurfaceGenerator::BossCornerBall(record));
+    Ok(patch)
+}
+
 /// The corner's carrier. Equal radii take the smooth patch (cubic Hermite
 /// across exact stations, G1, deviation measured and disclosed); unequal
 /// radii keep the sampled degree-(2, 1) band through 513 exact sections,
@@ -739,21 +805,7 @@ fn fold_measure_at(boss_radius: f64, r: f64, t: f64) -> f64 {
 fn carrier(source: &Sources, radius: f64, seam: Option<f64>) -> Result<Carrier, BlendError> {
     let (frame, boss_radius) = (source.frame, source.boss_radius);
     if source.radii.is_equal() {
-        // A boss small against the ball bends the spine tighter than the
-        // ball: the rolling-ball surface itself folds, and no patch through
-        // its sections rides it.
-        if equal_fold_measure(boss_radius, radius) >= 1.0 {
-            return Err(invalid(format!(
-                "boss corner envelope folds: an R{radius} ball cannot roll round an R{boss_radius} boss"
-            )));
-        }
-        let section = |t: f64| Ok(rolling_section(frame, boss_radius, radius, t));
-        let patch = smooth_patch::fit(
-            section,
-            seam.as_slice(),
-            smooth_target(frame, boss_radius, radius),
-            SMOOTH_MAX_SPANS,
-        )?;
+        let patch = recorded_patch(frame, boss_radius, radius, seam)?;
         log::debug!(
             target: "remus_approx",
             "fillet: equal-radius boss corner is a G1 cubic carrier through {} closed-form rolling sections, sampled max deviation {:.3e} (contacts {:.3e}), target {:.3e}",
