@@ -724,10 +724,13 @@ fn check_duplicate_shell_face(step: &str, expected_solids: usize, layout: Duplic
         assert!(validation.is_valid(), "{:?}", validation.issues);
     }
 
+    assert_duplicate_shell_rejected(&duplicate_shell_face(step, layout));
+}
+
+fn assert_duplicate_shell_rejected(malformed: &str) {
     let (mut topo, solids) = seeded_doc(1);
     let before = capture_state(&topo, &solids);
-    let malformed = duplicate_shell_face(step, layout);
-    let error = read_step_with_report(&malformed, &mut topo).unwrap_err();
+    let error = remus_io::step::read_step_with_report(malformed, &mut topo).unwrap_err();
     assert!(
         matches!(&error, IoError::Topology(remus_topology::TopologyError::NonManifold { reason })
         if reason.contains("CLOSED_SHELL #")),
@@ -779,5 +782,54 @@ fn duplicate_full_torus_face_cannot_share_a_seam() {
         &remus_io::step::write_step(&source, &[torus]).unwrap(),
         1,
         DuplicateFace::AppendCopy,
+    );
+}
+
+// The reference box stores #17 against its surface sense. Flipping
+// same_sense also flips the stored wire, so its effective traversal stays
+// the same. A fresh FACE_BOUND can name the very same loop as well.
+fn check_reference_box_copy(copy: &str) {
+    let step = include_str!("data/reference_box_20x16x12.step");
+    let shell = "CLOSED_SHELL('',(#17,#137,#237,#284,#331,#338));";
+    let mut control = Topology::new();
+    let clean = remus_io::step::read_step_with_report(step, &mut control).unwrap();
+    assert_eq!(clean.solids().len(), 1);
+    assert!(clean.diagnostics().is_empty());
+    assert!(
+        remus_operations::validate::validate_solid(&control, clean.solids()[0])
+            .unwrap()
+            .is_valid()
+    );
+    let bad = step.replace(shell, &format!("CLOSED_SHELL('',(#17,#90001));\n{copy}"));
+    assert_ne!(bad, step);
+    assert_duplicate_shell_rejected(&bad);
+
+    // Also build the original box first, sharing the file's face entities.
+    let two = bad.replace("(#11,#15)", "(#11,#15,#90003)").replace(
+        "#15 = MANIFOLD_SOLID_BREP('',#16);",
+        &format!("#15 = MANIFOLD_SOLID_BREP('',#90004);\n#90004 = {shell}\n#90003 = MANIFOLD_SOLID_BREP('',#16);"),
+    );
+    assert!(two.contains("#90003 = MANIFOLD_SOLID_BREP"));
+    assert_duplicate_shell_rejected(&two);
+}
+
+#[test]
+fn duplicate_boundary_with_flipped_surface_sense_is_rejected_atomically() {
+    check_reference_box_copy("#90001 = ADVANCED_FACE('',(#18),#32,.T.);");
+}
+
+#[test]
+fn duplicate_boundary_under_a_fresh_bound_is_rejected_atomically() {
+    check_reference_box_copy(
+        "#90001 = ADVANCED_FACE('',(#90002),#32,.F.);\n#90002 = FACE_BOUND('',#19,.F.);",
+    );
+}
+
+#[test]
+fn duplicate_boundary_with_a_rotated_loop_is_rejected_atomically() {
+    check_reference_box_copy(
+        "#90001 = ADVANCED_FACE('',(#90002),#32,.T.);\n\
+         #90002 = FACE_BOUND('',#90005,.F.);\n\
+         #90005 = EDGE_LOOP('',(#83,#111,#20,#55));",
     );
 }

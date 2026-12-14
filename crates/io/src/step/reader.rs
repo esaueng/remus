@@ -4332,26 +4332,8 @@ impl<'a> StepBuilder<'a> {
             }
             face_ids.extend(hemispheres);
         } else {
-            let mut face_bounds = HashSet::new();
             for face_ref in face_refs {
-                let (face_id, mut bounds) = self.build_face(face_ref, flip)?;
-                if entity.kind == EntityKind::ClosedShell {
-                    // With only two copies of a face, no edge gets a third
-                    // use. Compare whole sets of directed bounds, independent
-                    // of the face entity number, name and bound order. Each
-                    // list is limited to MAX_FACE_BOUND_CANDIDATES.
-                    bounds.sort_unstable();
-                    bounds.dedup();
-                    let reversed = self.topo.face(face_id)?.is_reversed();
-                    if !face_bounds.insert((reversed, bounds)) {
-                        return Err(TopologyError::NonManifold {
-                            reason: format!(
-                                "CLOSED_SHELL #{shell_ref} repeats the bounds and sense of ADVANCED_FACE #{face_ref}"
-                            ),
-                        }
-                        .into());
-                    }
-                }
+                let face_id = self.build_face(face_ref, flip)?;
                 if let Some(origins) = self.face_origins.as_mut() {
                     origins.entry(face_ref).or_default().push(face_id);
                     self.face_origin_log
@@ -4378,15 +4360,32 @@ impl<'a> StepBuilder<'a> {
     /// resolution. As before, separate unsewn edges can have just one use.
     fn check_shell_edge_uses(&self, shell_ref: u64, shell: &Shell) -> Result<(), IoError> {
         let mut uses = HashMap::new();
-        for &face_id in shell.faces() {
-            for &loop_id in self.topo.face(face_id)?.boundary_loops() {
+        let mut sizes = Vec::with_capacity(shell.faces().len());
+        for (index, &face_id) in shell.faces().iter().enumerate() {
+            let face = self.topo.face(face_id)?;
+            let mut size = 0;
+            let mut matching_face = None;
+            for &loop_id in face.boundary_loops() {
                 for &coedge_id in self.topo.face_loop(loop_id)?.coedges() {
                     let coedge = self.topo.coedge(coedge_id)?;
-                    let side = (face_id, coedge.is_forward());
+                    // STEP same_sense changes both the wire traversal and
+                    // the face sense. Compare their composition in the shell.
+                    let forward = coedge.is_forward() != face.is_reversed();
+                    let side = (index, forward);
                     let sides = uses.entry(coedge.edge()).or_insert([None; 2]);
                     if sides.contains(&Some(side)) {
                         continue;
                     }
+                    // At most one earlier face can own this directed edge
+                    // without a third use. A duplicate must match the same
+                    // owner on every distinct side, in any loop or order.
+                    let owner = sides[0].and_then(|(other, dir)| (dir == forward).then_some(other));
+                    if size == 0 {
+                        matching_face = owner;
+                    } else if matching_face != owner {
+                        matching_face = None;
+                    }
+                    size += 1;
                     let Some(slot) = sides.iter_mut().find(|slot| slot.is_none()) else {
                         return Err(TopologyError::NonManifold {
                             reason: format!(
@@ -4398,6 +4397,17 @@ impl<'a> StepBuilder<'a> {
                     *slot = Some(side);
                 }
             }
+            // Equal cardinality rules out a proper subset, such as one
+            // rim of a face with holes. Opposite uses never matched above.
+            if matching_face.is_some_and(|other| sizes[other] == size) {
+                return Err(TopologyError::NonManifold {
+                    reason: format!(
+                        "CLOSED_SHELL #{shell_ref} uses a complete face boundary twice in the same direction, not once each way"
+                    ),
+                }
+                .into());
+            }
+            sizes.push(size);
         }
         Ok(())
     }
@@ -4635,14 +4645,12 @@ impl<'a> StepBuilder<'a> {
         Ok(Some((a.min(b), a.max(b))))
     }
 
-    /// Return the source bound references alongside the built face so the
-    /// shell can detect a second copy without parsing the face again.
     #[allow(clippy::too_many_lines)]
     fn build_face(
         &mut self,
         face_ref: u64,
         flip: bool,
-    ) -> Result<(remus_topology::face::FaceId, Vec<u64>), IoError> {
+    ) -> Result<remus_topology::face::FaceId, IoError> {
         let attrs = self.get_entity(face_ref)?.attrs.clone();
         let imported_name = self.imported_name(&attrs)?;
         let slots = split_attr_slots(&attrs);
@@ -4885,7 +4893,7 @@ impl<'a> StepBuilder<'a> {
             &boundary_wires,
             &pending_by_wire,
         )?;
-        Ok((face_id, list_refs))
+        Ok(face_id)
     }
 
     /// Checks that each circle a period-winding band was closed between
