@@ -18,6 +18,9 @@ Build solids, cut and join them, measure the result, and exchange models
 through STEP. Rust and JavaScript use the same geometry engine. You can
 tessellate a solid for display while keeping its exact surfaces for editing.
 
+[Try the browser demo](https://remuskernel.com/#demo) to change a bearing
+block's dimensions and see how its volume and surface area change.
+
 ## Getting Started
 
 The examples use the [2026.2.2 Git snapshot](https://github.com/esaueng/remus/commit/8f5a27161fd0a95d845eceae8b9aefde046bb383).
