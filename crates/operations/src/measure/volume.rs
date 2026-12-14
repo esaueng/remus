@@ -1380,9 +1380,10 @@ fn open_mesh_exact_volume(
 ///   period (the wavy band of a circle-outside cone/box fuse) — with no closed
 ///   outline the integrator falls back to the analytic rectangle (see
 ///   [`quadric_wall_boundary_winds_period`]);
-/// * a NURBS face closed in `u` on a parameter range other than `2π` with an
-///   edge whose interior crosses the carrier's parameter seam — the
-///   integrator unwraps `u` by `2π`, so it never lifts that crossing (see
+/// * a NURBS face closed in `u` on a parameter range other than `2π` whose
+///   boundary crosses the carrier's parameter seam, inside an edge or at a
+///   vertex — the integrator unwraps `u` by `2π`, so it never lifts that
+///   crossing (see
 ///   [`nurbs_trim_crosses_parameter_seam`]).
 ///
 /// Planes (Green's theorem on the real boundary), NURBS patches, closing
@@ -1432,83 +1433,46 @@ pub fn gauss_unqualified_face(
 }
 
 /// Whether a NURBS face closed in `u` on a parameter range other than `2π`
-/// has a boundary edge whose interior crosses the carrier's parameter seam.
+/// has a boundary the face integrator would read across the carrier's
+/// parameter seam.
 ///
 /// The face integrator unwraps a periodic `u` by `2π`, which the analytic
-/// surfaces satisfy and a unit-range NURBS does not: an edge that runs from
-/// `u = 0.97` through the seam to `0.03` is never lifted, and a full-turn
-/// band whose rims cross the seam mid-edge reads as the band traversed both
+/// surfaces satisfy and a unit-range NURBS does not: a boundary that runs
+/// from `u = 0.97` through the seam to `0.03` is never lifted, and a
+/// full-turn band whose rims cross the seam reads as the band traversed both
 /// ways round. A converted cylinder halved by a slab (its seam ruling a
 /// quarter turn from the carrier's seam, where `convert_to_bspline` leaves
 /// it) read a third of its volume, its wall's term cancelling to nothing
-/// (review of #2366).
+/// (review of #2366), and so did the same wall with its rims split where
+/// they cross the seam and its parameterization reversed (re-check of
+/// #2366).
 ///
-/// A band whose seam edge lies on the carrier's own seam is read exactly:
-/// its outline steps across the period only at seam vertices, whose two
-/// images bound the parameter rectangle (the periodic shaft of
-/// `periodic_shaft_measurement`). So only an edge's own samples are compared:
-/// each edge is sampled along its domain and projected onto the carrier, and
-/// two neighbouring samples clear of the seam (by `1e-6` of the period, so
-/// a point on it, which projects to either image, never counts) more than
-/// half the period apart are a crossing. An edge with no authoritative
-/// domain ([`remus_topology::edge::Edge::strict_domain`]) or a sample that
-/// does not project declines the face too: the closed mesh measures it.
+/// The integrator's own certificate decides,
+/// [`remus_check::properties::face_integrator::nurbs_trim_steps_across_period`].
+/// Every edge must first have an authoritative domain
+/// ([`remus_topology::edge::Edge::strict_domain`]); an edge without one
+/// declines the face, before any reading that rests on its span (the
+/// full-turn band's structural reading among them). The certificate then
+/// reads each wire with the integrator's sampler and projection, so the
+/// image of the seam a boundary point lands on is the one the integrator
+/// reads. It declines the face when two neighbouring samples off the seam
+/// lie more than half the period apart, when a sample has no foot within
+/// the tolerance contract's reach (the projection's linear tolerance plus
+/// the tolerances the face's edges and vertices state plus coordinate
+/// rounding), and when a sample within that reach of the seam, which may
+/// land on either image, lies anywhere but on a seam edge the face uses once
+/// each way (read on one image by both uses) or at its ends.
 fn nurbs_trim_crosses_parameter_seam(
     topo: &Topology,
     fid: FaceId,
     surface: &remus_math::nurbs::surface::NurbsSurface,
 ) -> Result<bool, crate::OperationsError> {
-    use remus_math::nurbs::projection::{SurfaceSeedGrid, project_point_to_surface_with_grid};
-    /// Interior samples per edge, besides its two ends.
-    const EDGE_SAMPLES: usize = 16;
-    if !surface.is_periodic_u() {
+    if !surface.is_periodic_u()
+        || (surface.domain_u().1 - surface.domain_u().0 - std::f64::consts::TAU).abs() <= 1e-12
+    {
         return Ok(false);
     }
-    let (u0, u1) = surface.domain_u();
-    let period = u1 - u0;
-    if (period - std::f64::consts::TAU).abs() <= 1e-12 {
-        return Ok(false);
-    }
-    // A whole full-turn band (two whole rims, one seam used each way) is
-    // integrated as its carrier's untrimmed parameter rectangle, read from
-    // structure alone: no trim is projected, so no seam can be misread.
-    if remus_check::properties::face_integrator::nurbs_face_is_full_turn_band(topo, fid)? {
-        return Ok(false);
-    }
-    let seam_band = 1e-6 * period;
-    let face = topo.face(fid)?;
-    let grid = SurfaceSeedGrid::for_surface(surface);
-    for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
-        for oriented in topo.wire(wire)?.edges() {
-            let edge = topo.edge(oriented.edge())?;
-            // An edge without established parameter authority cannot be
-            // sampled along its own span: decline, as for a sample that does
-            // not project.
-            let Ok((t0, t1)) = edge.strict_domain() else {
-                return Ok(true);
-            };
-            let start = topo.vertex(edge.start())?.point();
-            let end = topo.vertex(edge.end())?.point();
-            let mut previous: Option<f64> = None;
-            for k in 0..=EDGE_SAMPLES + 1 {
-                #[allow(clippy::cast_precision_loss)]
-                let t = t0 + (t1 - t0) * (k as f64 / (EDGE_SAMPLES + 1) as f64);
-                let point = edge.curve().evaluate_with_endpoints(t, start, end);
-                let Ok(foot) = project_point_to_surface_with_grid(surface, point, 1e-7, &grid)
-                else {
-                    return Ok(true);
-                };
-                if (foot.u - u0).min(u1 - foot.u) <= seam_band {
-                    continue;
-                }
-                if previous.is_some_and(|u| (foot.u - u).abs() > 0.5 * period) {
-                    return Ok(true);
-                }
-                previous = Some(foot.u);
-            }
-        }
-    }
-    Ok(false)
+    Ok(remus_check::properties::face_integrator::nurbs_trim_steps_across_period(topo, fid)?)
 }
 
 /// Whether a quadric wall's boundary carries a NURBS trim — an intersection

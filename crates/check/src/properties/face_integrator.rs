@@ -459,6 +459,231 @@ pub(crate) fn integrate_face_fixed_volume_flux_about(
         .map(|reading| (reading.contribution, reading.vector_area))
 }
 
+/// Whether the trimmed rule would misread a NURBS face closed in `u` on a
+/// parameter range other than `2π` across its carrier's parameter seam.
+///
+/// The rule lifts a periodic trim's `u` with a `2π` unwrap, which an
+/// angular carrier satisfies and a unit-range spline does not: a boundary
+/// running from `u = 0.97` through the seam to `0.03` is read as running
+/// back across the whole chart, and a step of more than `π` is lifted by
+/// `2π` whatever the period. This reads every wire exactly as the rule does
+/// (its sampler, [`TRIM_SAMPLES`] per edge, and its projection
+/// [`NurbsTrimProjector`]; an iso edge the rule lays down as a chord between
+/// its two ends is read along its samples instead, which the chord follows
+/// in the chart) and returns `true`, declining the face, unless:
+///
+/// * every sample has a foot within the seam reach of it, the tolerance
+///   contract: the projection's own linear tolerance, plus the largest
+///   tolerance any of the face's edges and vertices states (an edge lies on
+///   its face within it), plus 64 roundings of the sample's largest
+///   coordinate (so a part far from the origin widens it as its coordinates
+///   lose digits). A foot further off is a stationary point other than the
+///   nearest, whose `u` is not the boundary's;
+/// * every two neighbouring samples, read round the closed wire, that lie
+///   further than the seam reach from the carrier's seam ruling are at most
+///   half the period (or `π`, if less) apart in raw `u`: a boundary that
+///   crosses the seam, inside an edge or at a vertex between two, steps
+///   across the chart there;
+/// * every sample within the seam reach of the ruling, which projects to
+///   either image of it, lies on a seam edge the face uses exactly once each
+///   way (a band's closing seam, the periodic shaft of
+///   `periodic_shaft_measurement`) or is one of that edge's two ends; the
+///   two uses read every pair of corresponding samples on the same image,
+///   so they cancel in the rule's reading whichever image that is; and each
+///   run of such samples joins neighbours that both lie within half the
+///   period of one image. Any other sample on the seam (a boundary touching
+///   it, a vertex where a rim split at the seam, an edge along it used once)
+///   is ambiguous, and declines the face.
+///
+/// A wider reach only declines more faces. A sample misread on the wrong
+/// image just outside the reach is caught by the step test, since its
+/// neighbours lie on the other.
+///
+/// Every edge must first have an authoritative domain
+/// ([`remus_topology::edge::Edge::strict_domain`]); an edge without one
+/// declines the face before any reading that rests on its span. A face the
+/// rule integrates as its whole parameter rectangle (complete, iso-bounded,
+/// or a full-turn band), which reads no trim, then returns `false`, as does
+/// any face that is not a NURBS face closed in `u` on a range other than
+/// `2π`.
+///
+/// # Errors
+///
+/// Topology lookups and edge sampling.
+#[allow(clippy::too_many_lines)]
+pub fn nurbs_trim_steps_across_period(topo: &Topology, face: FaceId) -> Result<bool, CheckError> {
+    let face_data = topo.face(face)?;
+    let FaceSurface::Nurbs(s) = face_data.surface() else {
+        return Ok(false);
+    };
+    if !s.is_periodic_u() {
+        return Ok(false);
+    }
+    let (u0, u1) = s.domain_u();
+    let period = u1 - u0;
+    if (period - std::f64::consts::TAU).abs() <= 1e-12 {
+        return Ok(false);
+    }
+    let wires: Vec<_> = std::iter::once(face_data.outer_wire())
+        .chain(face_data.inner_wires().iter().copied())
+        .collect();
+    // Parameter authority first, so neither the rectangle readings below
+    // nor the samples rest on a span the topology has not established.
+    for &wire in &wires {
+        for oriented in topo.wire(wire)?.edges() {
+            if topo.edge(oriented.edge())?.strict_domain().is_err() {
+                return Ok(true);
+            }
+        }
+    }
+    if natural_rectangle::is_complete(topo, face, s)?
+        || natural_rectangle::iso_bounded_is_complete(topo, face, s)?
+        || natural_rectangle::periodic_band_is_complete(topo, face, s)?
+    {
+        return Ok(false);
+    }
+    // The tolerance the face's boundary states, and the edges it uses once
+    // each way (a seam).
+    let mut stated = remus_math::tolerance::Tolerance::new().linear;
+    let mut uses: Vec<(remus_topology::edge::EdgeId, [usize; 2])> = Vec::new();
+    for &wire in &wires {
+        for oriented in topo.wire(wire)?.edges() {
+            let edge = topo.edge(oriented.edge())?;
+            stated = stated
+                .max(edge.tolerance().unwrap_or(0.0))
+                .max(topo.vertex(edge.start())?.tolerance())
+                .max(topo.vertex(edge.end())?.tolerance());
+            let way = usize::from(!oriented.is_forward());
+            if let Some((_, counts)) = uses.iter_mut().find(|(id, _)| *id == oriented.edge()) {
+                counts[way] += 1;
+            } else {
+                let mut counts = [0, 0];
+                counts[way] = 1;
+                uses.push((oriented.edge(), counts));
+            }
+        }
+    }
+    let used_each_way_once = |id| uses.iter().any(|&(e, counts)| e == id && counts == [1, 1]);
+    let mut loops = vec![(
+        face_data.outer_wire(),
+        crate::util::wire_polygon_curve_sampled_with_junctions(
+            topo,
+            face_data.outer_wire(),
+            TRIM_SAMPLES,
+            TRIM_SAMPLES,
+            &[],
+        )?,
+    )];
+    let holes = crate::util::face_hole_polygons_curve_sampled_with_junctions(
+        topo,
+        face,
+        TRIM_SAMPLES,
+        TRIM_SAMPLES,
+    )?;
+    if holes.len() != face_data.inner_wires().len() {
+        return Ok(true);
+    }
+    loops.extend(face_data.inner_wires().iter().copied().zip(holes));
+    let projector = NurbsTrimProjector::new(s);
+    let projection = remus_math::tolerance::Tolerance::new().linear;
+    let step_limit = (0.5 * period).min(std::f64::consts::PI);
+    // Samples of each seam use, in the order the wire runs it, ends included.
+    let mut seam_runs: Vec<(remus_topology::edge::EdgeId, bool, Vec<f64>)> = Vec::new();
+    for (wire, (points, junctions)) in loops {
+        let edges = topo.wire(wire)?.edges();
+        let n = points.len();
+        if n == 0 || junctions.len() != edges.len() || junctions.first() != Some(&0) {
+            return Ok(true);
+        }
+        // `(u, on the seam)` for every sample.
+        let mut read = Vec::with_capacity(n);
+        for p in points {
+            let Some(foot) = projector.project(p) else {
+                return Ok(true);
+            };
+            let magnitude = p.x().abs().max(p.y().abs()).max(p.z().abs());
+            let reach = projection + stated + 64.0 * f64::EPSILON * magnitude;
+            // A NaN distance is no foot either.
+            if foot.distance.is_nan() || foot.distance > reach {
+                return Ok(true);
+            }
+            read.push((foot.u, (p - s.evaluate(u0, foot.v)).length() <= reach));
+        }
+        // Which samples a seam use owns: its own and its end, the next
+        // edge's first.
+        let mut owned = vec![false; n];
+        for (j, oriented) in edges.iter().enumerate() {
+            let first = junctions[j];
+            let next = junctions.get(j + 1).copied().unwrap_or(n);
+            if next <= first || next > n {
+                return Ok(true);
+            }
+            let span: Vec<usize> = (first..=next).map(|i| i % n).collect();
+            if used_each_way_once(oriented.edge()) && span.iter().all(|&i| read[i].1) {
+                for &i in &span {
+                    owned[i] = true;
+                }
+                seam_runs.push((
+                    oriented.edge(),
+                    oriented.is_forward(),
+                    span.iter().map(|&i| read[i].0).collect(),
+                ));
+            }
+        }
+        if (0..n).any(|i| read[i].1 && !owned[i]) {
+            return Ok(true);
+        }
+        // Off-seam neighbours step less than half the period; each run on
+        // the seam joins neighbours that agree on one image.
+        let Some(anchor) = (0..n).find(|&i| !read[i].1) else {
+            return Ok(true);
+        };
+        let mut previous = read[anchor].0;
+        let mut in_run = false;
+        for k in 1..=n {
+            let (u, on_seam) = read[(anchor + k) % n];
+            if on_seam {
+                in_run = true;
+                continue;
+            }
+            let consistent = if in_run {
+                [u0, u1]
+                    .iter()
+                    .any(|&w| (previous - w).abs() <= step_limit && (u - w).abs() <= step_limit)
+            } else {
+                (u - previous).abs() <= step_limit
+            };
+            if !consistent {
+                return Ok(true);
+            }
+            previous = u;
+            in_run = false;
+        }
+    }
+    // Both uses of each seam edge read corresponding samples on one image.
+    for (k, (edge, forward, run)) in seam_runs.iter().enumerate() {
+        let Some((_, _, other)) = seam_runs
+            .iter()
+            .skip(k + 1)
+            .find(|(e, f, _)| e == edge && f != forward)
+        else {
+            if seam_runs.iter().take(k).any(|(e, _, _)| e == edge) {
+                continue;
+            }
+            return Ok(true);
+        };
+        if other.len() != run.len()
+            || run
+                .iter()
+                .zip(other.iter().rev())
+                .any(|(a, b)| (a - b).abs() > step_limit)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether a NURBS face is a whole full-turn band: closed in one parameter
 /// direction, bounded by two whole rims and one seam used each way.
 ///
@@ -1405,33 +1630,9 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
             }
             let periodic_u = s.is_periodic_u();
             let periodic_v = s.is_periodic_v();
-            // One seed grid serves every trim projection on this face. The
-            // grid depends only on the surface, so a shared grid returns
-            // exactly what per-point grid searches would — same nearest
-            // node, same Newton seed — bit for bit (see
-            // `project_point_to_surface_with_grid`). The surface outlives
-            // this call by construction (it is borrowed from the topology).
-            let grid = remus_math::nurbs::projection::SurfaceSeedGrid::for_surface(s);
-            // The coarse grid's nine nodes per axis can seed a trim point in
-            // the wrong basin of a many-span carrier, and a misplaced trim
-            // vertex bends the polygon the quadrature is exact for. A point
-            // the coarse seed leaves farther off than any edge plausibly
-            // stands is reseeded from every knot span; the closer foot wins.
-            let span_grid = std::cell::OnceCell::new();
-            let retry = TRIM_PROJECTION_RETRY * control_box_diagonal(s);
+            let projector = NurbsTrimProjector::new(s);
             let project = |p: Point3| {
-                use remus_math::nurbs::projection::{
-                    SurfaceSeedGrid, project_point_to_surface_with_grid,
-                };
-                let mut found = project_point_to_surface_with_grid(s, p, 1e-7, &grid).ok();
-                if found.is_none_or(|proj| proj.distance.is_nan() || proj.distance > retry) {
-                    let fine = span_grid.get_or_init(|| SurfaceSeedGrid::for_surface_spans(s));
-                    if let Ok(reseeded) = project_point_to_surface_with_grid(s, p, 1e-7, fine)
-                        && found.is_none_or(|proj| reseeded.distance < proj.distance)
-                    {
-                        found = Some(reseeded);
-                    }
-                }
+                let found = projector.project(p);
                 let (u, v) = found.map_or(
                     ((full.0.0 + full.0.1) * 0.5, (full.1.0 + full.1.1) * 0.5),
                     |proj| (proj.u, proj.v),
@@ -1516,6 +1717,55 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
                 },
             )
         }
+    }
+}
+
+/// The projection the trimmed NURBS rule reads its boundary samples with,
+/// shared with [`nurbs_trim_steps_across_period`] so the certificate reads
+/// exactly the `(u, v)` the rule integrates.
+struct NurbsTrimProjector<'a> {
+    surface: &'a NurbsSurface,
+    /// One seed grid serves every trim projection on this face. The grid
+    /// depends only on the surface, so a shared grid returns exactly what
+    /// per-point grid searches would — same nearest node, same Newton seed —
+    /// bit for bit (see `project_point_to_surface_with_grid`).
+    grid: remus_math::nurbs::projection::SurfaceSeedGrid,
+    /// The coarse grid's nine nodes per axis can seed a trim point in the
+    /// wrong basin of a many-span carrier, and a misplaced trim vertex bends
+    /// the polygon the quadrature is exact for. A point the coarse seed
+    /// leaves farther off than any edge plausibly stands is reseeded from
+    /// every knot span; the closer foot wins.
+    span_grid: std::cell::OnceCell<remus_math::nurbs::projection::SurfaceSeedGrid>,
+    retry: f64,
+}
+
+impl<'a> NurbsTrimProjector<'a> {
+    fn new(surface: &'a NurbsSurface) -> Self {
+        Self {
+            surface,
+            grid: remus_math::nurbs::projection::SurfaceSeedGrid::for_surface(surface),
+            span_grid: std::cell::OnceCell::new(),
+            retry: TRIM_PROJECTION_RETRY * control_box_diagonal(surface),
+        }
+    }
+
+    /// The foot the trimmed rule reads for `p`, or `None` when no
+    /// projection converged (the rule then reads the domain's centre).
+    fn project(&self, p: Point3) -> Option<remus_math::nurbs::projection::SurfaceProjection> {
+        use remus_math::nurbs::projection::{SurfaceSeedGrid, project_point_to_surface_with_grid};
+        let s = self.surface;
+        let mut found = project_point_to_surface_with_grid(s, p, 1e-7, &self.grid).ok();
+        if found.is_none_or(|proj| proj.distance.is_nan() || proj.distance > self.retry) {
+            let fine = self
+                .span_grid
+                .get_or_init(|| SurfaceSeedGrid::for_surface_spans(s));
+            if let Ok(reseeded) = project_point_to_surface_with_grid(s, p, 1e-7, fine)
+                && found.is_none_or(|proj| reseeded.distance < proj.distance)
+            {
+                found = Some(reseeded);
+            }
+        }
+        found
     }
 }
 

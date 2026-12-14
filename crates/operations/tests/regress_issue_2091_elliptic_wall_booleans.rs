@@ -746,3 +746,303 @@ fn mass_properties_of_a_halved_unit_range_wall() {
         );
     }
 }
+
+/// The converted cylinder of radius `radius` and height `tall`, placed by
+/// `place`, halved by a slab across its axis (the true wall of the review of
+/// #2366): its NURBS wall, closed in `u` on a unit range, keeps the lower
+/// half, `π r² tall / 2`.
+fn halved_wall(radius: f64, tall: f64, place: Mat4) -> (Topology, SolidId) {
+    let mut topo = Topology::new();
+    let blank = make_cylinder(&mut topo, radius, tall).unwrap();
+    convert_to_bspline(&mut topo, blank).unwrap();
+    transform_solid(&mut topo, blank, &place).unwrap();
+    let slab = make_box(&mut topo, 3.0 * radius, 3.0 * radius, 1.0).unwrap();
+    let slab_frame = Mat4::translation(-1.5 * radius, -1.5 * radius, 0.5 * tall);
+    transform_solid(&mut topo, slab, &(place * slab_frame)).unwrap();
+    let result = boolean_with_context(
+        &mut topo,
+        BooleanOp::Cut,
+        blank,
+        slab,
+        &OperationContext::new(),
+    )
+    .unwrap();
+    (topo, result.solid)
+}
+
+/// The solid's one NURBS face and its carrier.
+fn nurbs_wall(topo: &Topology, solid: SolidId) -> (FaceId, NurbsSurface) {
+    for face in solid_faces(topo, solid).unwrap() {
+        if let FaceSurface::Nurbs(s) = topo.face(face).unwrap().surface() {
+            return (face, s.clone());
+        }
+    }
+    panic!("the halved wall stays NURBS");
+}
+
+/// Splits every curved edge of the wall's outer wire where it crosses the
+/// carrier's parameter seam, moved along the edge by `offset` of its
+/// parameter range, in every face that uses it: the crossing found on 256
+/// samples and bisected on the projected `u`, the new vertex on the curve
+/// and both pieces keeping the curve, its tolerance and their share of its
+/// trim. Returns how many edges it split.
+fn split_rims_at_the_seam(topo: &mut Topology, solid: SolidId, offset: f64) -> usize {
+    use remus_math::nurbs::projection::project_point_to_surface;
+    use remus_topology::edge::{Edge, EdgeCurve};
+    use remus_topology::vertex::Vertex;
+    let (wall, carrier) = nurbs_wall(topo, solid);
+    let (u0, u1) = carrier.domain_u();
+    let period = u1 - u0;
+    let outer = topo.face(wall).unwrap().outer_wire();
+    let edges: Vec<_> = topo
+        .wire(outer)
+        .unwrap()
+        .edges()
+        .iter()
+        .map(OrientedEdge::edge)
+        .collect();
+    let mut replaced = Vec::new();
+    for id in edges {
+        let edge = topo.edge(id).unwrap().clone();
+        if matches!(edge.curve(), EdgeCurve::Line) {
+            continue;
+        }
+        let (t0, t1) = edge.strict_domain().unwrap();
+        let a = topo.vertex(edge.start()).unwrap().point();
+        let b = topo.vertex(edge.end()).unwrap().point();
+        let u = |t: f64| {
+            let point = edge.curve().evaluate_with_endpoints(t, a, b);
+            project_point_to_surface(&carrier, point, 1e-9).unwrap().u
+        };
+        let steps = 256;
+        let Some((mut lo, mut hi)) = (1..steps - 1)
+            .map(|k| {
+                let at = |k: i32| t0 + (t1 - t0) * f64::from(k) / f64::from(steps);
+                (at(k), at(k + 1))
+            })
+            .find(|&(ta, tb)| (u(tb) - u(ta)).abs() > 0.5 * period)
+        else {
+            continue;
+        };
+        let u_lo = u(lo);
+        for _ in 0..80 {
+            let mid = 0.5 * (lo + hi);
+            if (u(mid) - u_lo).abs() > 0.5 * period {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        let split = 0.5 * (lo + hi) + offset * (t1 - t0);
+        let point = edge.curve().evaluate_with_endpoints(split, a, b);
+        let middle = topo.add_vertex(Vertex::new(point, 1e-7));
+        let mut first = Edge::new(edge.start(), middle, edge.curve().clone());
+        first.set_trim(Some((t0, split)));
+        first.set_tolerance(edge.tolerance()).unwrap();
+        let mut second = Edge::new(middle, edge.end(), edge.curve().clone());
+        second.set_trim(Some((split, t1)));
+        second.set_tolerance(edge.tolerance()).unwrap();
+        replaced.push((id, topo.add_edge(first), topo.add_edge(second)));
+    }
+    for face in solid_faces(topo, solid).unwrap() {
+        let data = topo.face(face).unwrap();
+        let wires: Vec<_> = std::iter::once(data.outer_wire())
+            .chain(data.inner_wires().iter().copied())
+            .collect();
+        let mut changed = false;
+        let mut rebuilt = Vec::new();
+        for wire in wires {
+            let stored = topo.wire(wire).unwrap();
+            let closed = stored.is_closed();
+            let mut uses = Vec::new();
+            let mut hit = false;
+            for oriented in stored.edges() {
+                match replaced.iter().find(|r| r.0 == oriented.edge()) {
+                    Some(&(_, first, second)) => {
+                        hit = true;
+                        if oriented.is_forward() {
+                            uses.push(OrientedEdge::new(first, true));
+                            uses.push(OrientedEdge::new(second, true));
+                        } else {
+                            uses.push(OrientedEdge::new(second, false));
+                            uses.push(OrientedEdge::new(first, false));
+                        }
+                    }
+                    None => uses.push(*oriented),
+                }
+            }
+            if hit {
+                changed = true;
+                rebuilt.push(topo.add_wire(Wire::new(uses, closed).unwrap()));
+            } else {
+                rebuilt.push(wire);
+            }
+        }
+        if changed {
+            topo.set_face_boundary_wires(face, rebuilt[0], rebuilt[1..].to_vec())
+                .unwrap();
+        }
+    }
+    replaced.len()
+}
+
+/// Reverses the wall's `v` parameterization, its wires' traversal and its
+/// face orientation together: the same surface, wound the same way.
+fn reverse_wall_parameterization(topo: &mut Topology, solid: SolidId) {
+    let (wall, s) = nurbs_wall(topo, solid);
+    let (a, b) = s.domain_v();
+    let reversed = NurbsSurface::new(
+        s.degree_u(),
+        s.degree_v(),
+        s.knots_u().to_vec(),
+        s.knots_v().iter().rev().map(|k| a + b - k).collect(),
+        s.control_points()
+            .iter()
+            .map(|row| row.iter().rev().copied().collect())
+            .collect(),
+        s.weights()
+            .iter()
+            .map(|row| row.iter().rev().copied().collect())
+            .collect(),
+    )
+    .unwrap();
+    let flag = topo.face(wall).unwrap().is_reversed();
+    topo.face_mut(wall)
+        .unwrap()
+        .set_surface(FaceSurface::Nurbs(reversed));
+    topo.face_mut(wall).unwrap().set_reversed(!flag);
+    let data = topo.face(wall).unwrap();
+    let wires: Vec<_> = std::iter::once(data.outer_wire())
+        .chain(data.inner_wires().iter().copied())
+        .collect();
+    let mut rebuilt = Vec::new();
+    for wire in wires {
+        let stored = topo.wire(wire).unwrap();
+        let closed = stored.is_closed();
+        let uses = stored
+            .edges()
+            .iter()
+            .rev()
+            .map(|oriented| OrientedEdge::new(oriented.edge(), !oriented.is_forward()))
+            .collect();
+        rebuilt.push(topo.add_wire(Wire::new(uses, closed).unwrap()));
+    }
+    topo.set_face_boundary_wires(wall, rebuilt[0], rebuilt[1..].to_vec())
+        .unwrap();
+}
+
+/// The halved wall with both rims split where they cross the carrier's
+/// seam (the NURBS rim near a quarter of its range, the circle near `3π/2`),
+/// as built and with its `v`, wires and orientation reversed together, at
+/// the split and at near-seam splits either side of it (from 1e-12 of the
+/// rim's range, inside the tolerance contract's reach of the seam, out to
+/// 1e-4), at three scales, placed a thousand radii out and not, read at a
+/// millionth of the radius (0.001 at radius 1000, the re-check's fixture,
+/// which must read 47123.88980 to 1e-5). Each is a valid solid of the same
+/// half. `solid_volume` read the reversed wall's split at the seam as a
+/// third of it (15707.96 placed, 47096.36 unplaced, re-check of #2366): its
+/// seam gate skipped samples on the seam and compared samples within each
+/// edge only. Every reading must now be the half: from the face integrals
+/// where they read the boundary as it is, from the closed mesh otherwise.
+#[test]
+fn rims_split_at_the_seam_read_their_half() {
+    let turn = Mat4::rotation_x(0.6) * Mat4::rotation_z(-0.3);
+    for (radius, tall) in [(1000.0, 0.03), (1.0, 0.25), (0.01, 0.002)] {
+        let half = std::f64::consts::PI * radius * radius * 0.5 * tall;
+        let deflection = 1e-6 * radius;
+        // At radius 1000 the closed mesh reads the half to 6e-7. The smaller
+        // walls' split rims mesh open at this deflection and the mesh clamps
+        // coarser: 2.4502e-5 short at radius 1, 3.0639e-5 (1.9501e-5
+        // unplaced) at radius 0.01, bit for bit what 739093bed reads on the
+        // same fixtures where its gate sent them to the mesh too. Its
+        // misreads of the reversed splits were 5.84e-4 and two thirds short.
+        let bound = if radius >= 1000.0 { 1e-5 } else { 5e-5 };
+        // Placed a thousand radii out, as the radius-1000 wall is at 1e6:
+        // further out, a small wall's split rims mesh open at a deflection of
+        // a millionth of its radius and the mesh clamps coarser.
+        let far = 1e3 * radius;
+        for (place_label, place) in [
+            (
+                "far, turned",
+                Mat4::translation(far, -far, 0.5 * far) * turn,
+            ),
+            ("unplaced", Mat4::identity()),
+        ] {
+            for (offset, reversals) in [
+                (0.0, [false, true].as_slice()),
+                (1e-12, &[true]),
+                (-1e-9, &[true]),
+                (1e-6, &[false]),
+                (-1e-4, &[true]),
+            ] {
+                for &reverse in reversals {
+                    let label = format!(
+                        "radius {radius}, {place_label}, offset {offset:e}, reversed {reverse}"
+                    );
+                    let (mut topo, solid) = halved_wall(radius, tall, place);
+                    assert_eq!(
+                        split_rims_at_the_seam(&mut topo, solid, offset),
+                        2,
+                        "{label}"
+                    );
+                    if reverse {
+                        reverse_wall_parameterization(&mut topo, solid);
+                    }
+                    assert!(
+                        remus_operations::validate::validate_solid(&topo, solid)
+                            .unwrap()
+                            .is_valid(),
+                        "{label}: the fixture is a valid solid"
+                    );
+                    let volume = solid_volume(&topo, solid, deflection).unwrap();
+                    assert!(
+                        relative(volume, half) <= bound,
+                        "{label}: solid_volume {volume}, expected {half}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The unit-range sheared sweep with its straight seam's stored trim set to
+/// `[0, 0.5]`: `strict_domain` refuses it (a line's span is `[0, 1]`), so the
+/// seam certificate declines the side face before the full-turn band's
+/// structural reading, which once took it as a whole band and read `40π`
+/// through a seam the topology no longer establishes (re-check of #2366).
+/// Before the corruption the side passes.
+#[test]
+fn a_seam_without_an_authoritative_domain_is_declined_first() {
+    use remus_check::properties::face_integrator::nurbs_trim_steps_across_period;
+    use remus_topology::edge::EdgeCurve;
+    let mut topo = Topology::new();
+    let profile = circle_face(
+        &mut topo,
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        2.0,
+    );
+    let path = make_line_edge(
+        &mut topo,
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(10.0, 5.0, 0.0),
+        1e-7,
+    )
+    .unwrap();
+    let solid = sweep_exact(&mut topo, profile, &[path]).unwrap();
+    assert_eq!(rescale_closed_u_to_unit_range(&mut topo, solid), 1);
+    let (side, _) = nurbs_wall(&topo, solid);
+    assert!(!nurbs_trim_steps_across_period(&topo, side).unwrap());
+    let outer = topo.face(side).unwrap().outer_wire();
+    let seam = topo
+        .wire(outer)
+        .unwrap()
+        .edges()
+        .iter()
+        .map(OrientedEdge::edge)
+        .find(|&e| matches!(topo.edge(e).unwrap().curve(), EdgeCurve::Line))
+        .unwrap();
+    topo.edge_mut(seam).unwrap().set_trim(Some((0.0, 0.5)));
+    assert!(topo.edge(seam).unwrap().strict_domain().is_err());
+    assert!(nurbs_trim_steps_across_period(&topo, side).unwrap());
+}
