@@ -36,12 +36,18 @@
 //! sphere face (a circle, or the quartic where a band meets a sphere). A
 //! sphere face is a [`Cap`]: the sphere cut by the planes of its boundary
 //! arcs, each plane's side read from the face's winding and confirmed by its
-//! tessellation. A sphere centred on a band's axis meets it in circles. The
-//! parameter range is cut at every root of every clearance condition (a
-//! condition that cannot vary, such as a constant sine along a circle, has
-//! none), each piece is tested once, and any point clear of both faces'
-//! boundaries by twice the reach its meeting angle needs is found, wherever
-//! on the curve it lies. A pair the search passes, or which runs out of its
+//! tessellation. A sphere centred on a band's axis (to a quarter of the
+//! margin, measured however the band is parameterised along it) meets it in
+//! circles. The parameter range is cut at every root of every clearance
+//! condition (a condition that cannot vary, such as a constant sine along a
+//! circle, has none), each piece is tested once, and any point clear of both
+//! faces' boundaries by twice the reach its meeting angle needs is found,
+//! wherever on the curve it lies. A circle of constant angle (plane or
+//! sphere against a sphere, a sphere about a band's axis) is searched at
+//! the exact reach within which each face passes `m` beyond the other on
+//! both sides, with no linearisation. Each condition has its own share of
+//! the budget: one that hugs zero leaves the trims' conditions to cut, and
+//! the pieces they cut are still tested. A pair the search passes, or which runs out of its
 //! bounded budget, is also visited at [`WITNESSES`] evenly spread points
 //! (the old sampler for an oblique or skew pair, its own curve for a sphere
 //! pair), so a crossing those witnesses prove is refused as before. Only a
@@ -60,10 +66,11 @@
 //!   twice the reach its meeting angle needs and lies between witnesses
 //!   (the search's levels halve the sine, so the guarantee holds within
 //!   that factor of two);
-//! - a crossing of curved carriers so near tangency that no point of it
-//!   meets at a sine of `sqrt(6 m / r)` (see [`proven`]): a sphere dipping
-//!   less than about `3 m` through a plane, whose curvature turns it back
-//!   before either face is `m` past the other.
+//! - on a curve of varying angle with a curved carrier (an oblique or skew
+//!   band, a band against an off-axis sphere), a crossing so near tangency
+//!   that no point of it meets at a sine of `sqrt(6 m / r)` (see
+//!   [`proven`]): one deeper than `m` but within about `3 m`. Circles of
+//!   constant angle are exact down to `m`.
 //!
 //! In the bodies probed for #2284, cone and torus pockets, elliptic-rim
 //! cylinders and spherical dimples are refused before this check (by the
@@ -147,6 +154,7 @@ struct Planar {
 /// `theta0` counter-clockwise through `span` about the axis in the frame
 /// `x`, `y` (a whole turn for a band closed by a seam, less for one bounded
 /// by two axial side lines).
+#[derive(Clone)]
 struct Band {
     origin: Point3,
     axis: Vec3,
@@ -214,6 +222,7 @@ impl Band {
 /// plane, that lies on the inner side of every one of those planes (a ball
 /// end's cap, or a lune of it between two meridians): the face is the part
 /// of the sphere on that side of all of them.
+#[derive(Clone)]
 struct Cap {
     c: Point3,
     r: f64,

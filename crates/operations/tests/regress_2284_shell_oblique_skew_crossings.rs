@@ -478,3 +478,36 @@ fn ball_meeting_a_roof_at_a_level_sine_refuses() {
         }
     }
 }
+
+/// The ball over a roof refuses from the margin up, and hollows below it:
+/// the skin's margin here is 1.46e-7 of the scale, and the overlap is twice
+/// the overshoot past t = 0.25. Near tangency the sphere and roof meet at a
+/// sine of a few 1e-4; the exact depth along each face, not the linearised
+/// reach, decides them, so an overlap of 1.7e-7 refuses (as e58f2be2b did)
+/// and one of 1.3e-7 passes.
+#[test]
+fn ball_over_roof_refuses_exactly_from_the_margin() {
+    for s in BALL_SCALES {
+        for place in PLACES {
+            let before = place.ball_refused_before_the_gate(s);
+            for past in [8.5e-8, 1e-7, 2e-7] {
+                let t = BALL_CONTACT + past;
+                let what = format!("ball over roof s={s} {place:?} t=0.25+{past}");
+                let mut topo = Topology::new();
+                let body = ball_over_roof(&mut topo, s, place);
+                assert_refused(&mut topo, body, t * s, before, &what);
+            }
+            if before.is_some() {
+                continue;
+            }
+            for past in [5e-8, 6.5e-8] {
+                let t = BALL_CONTACT + past;
+                let what = format!("ball over roof s={s} {place:?} t=0.25+{past}");
+                let mut topo = Topology::new();
+                let body = ball_over_roof(&mut topo, s, place);
+                let expected = ball_hollow_volume(t) * s.powi(3);
+                assert_hollow(&mut topo, body, t * s, s, expected, &what);
+            }
+        }
+    }
+}

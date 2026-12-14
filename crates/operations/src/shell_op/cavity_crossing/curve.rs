@@ -35,9 +35,14 @@
 //! hide a crossing, and the bound rules that out.
 //!
 //! A condition that cannot vary (its bound has no derivative: a constant
-//! sine along a circle) has no root to cut at and is skipped. The work is
-//! bounded ([`BUDGET`] evaluations per pair). A pair that runs out is
-//! undecided, and a pair the search passes may still hold a point clear by
+//! sine along a circle) has no root to cut at and is skipped. A circle of
+//! constant angle needs no levels: it is searched once at the exact reach
+//! its carriers need ([`Circle::walk`]). Bands are first re-parameterised
+//! near the other carrier ([`rebased`]). The work is bounded ([`BUDGET`]
+//! evaluations per pair, [`SHARE`] per condition and level). A condition
+//! that runs out of its share leaves the pieces the others cut to be
+//! tested (so a narrow trim is still found where the sine condition hugs
+//! zero), and a pair that passes after that is undecided, and a pair the search passes may still hold a point clear by
 //! between one and two times its need, so both are also visited at evenly
 //! spread witnesses: the old sampler for an oblique or skew pair, and
 //! [`WITNESSES`] angles of its own curve for a sphere pair. Only a proven
@@ -58,6 +63,11 @@ const RESOLUTION: f64 = 1e-10;
 
 /// Function evaluations one pair may spend isolating roots.
 const BUDGET: usize = 600_000;
+
+/// Function evaluations one condition may spend at one level: a condition
+/// that hugs zero (a nearly constant sine on a level) runs out of its own
+/// share and leaves the rest to the others.
+const SHARE: usize = 100_000;
 
 /// Arithmetic over which the curve's functions are written once and
 /// evaluated twice: at a point with derivatives ([`Jet`]), and as a bound
@@ -364,6 +374,92 @@ struct Conic<'a> {
     caps: Vec<&'a Cap>,
     /// The smallest radius of the curved carriers, for [`proven`].
     radius: f64,
+    /// For a circle of constant meeting angle, the carriers it joins, from
+    /// which the exact reach a proof needs follows (see [`Circle::walk`]).
+    circle: Option<Circle>,
+    /// How far the carriers searched may stand from the faces' own (a
+    /// sphere snapped onto a band's axis): added to every clearance, and
+    /// twice to the margin.
+    slack: f64,
+}
+
+/// A circle along which a sphere meets another carrier at a constant
+/// angle, by that carrier, as needed for the exact reach of a proof there.
+#[derive(Clone, Copy)]
+enum Circle {
+    /// A plane `a` from a sphere's centre, cutting it in a circle of radius
+    /// `rho`.
+    Plane { a: f64, r: f64, rho: f64 },
+    /// Two spheres with centres `d` apart.
+    Sphere { ra: f64, rb: f64, d: f64 },
+    /// A cylinder of radius `r` and a sphere of radius `big` centred on its
+    /// axis, the circle `dv` along the axis from the centre.
+    Band { r: f64, big: f64, dv: f64 },
+}
+
+impl Circle {
+    /// The reach, around a point of the circle, within which each face
+    /// passes more than `m` beyond the other's carrier on both sides of
+    /// it, walking square across the circle (a straight line on a plane
+    /// and on a ruling, a great circle on a sphere, none longer than the
+    /// reach): `None` where some side is never `m` deep (a dip, or a bulge,
+    /// no deeper than `m`), so no point of the circle proves a crossing.
+    /// Exact, with no linearisation, however shallow the meeting.
+    fn walk(self, m: f64) -> Option<f64> {
+        let acos = |c: f64| (c <= 1.0).then(|| c.max(-1.0).acos());
+        let asin = |c: f64| (c <= 1.0).then(|| c.max(-1.0).asin());
+        let root = |x: f64| (x > 0.0).then(|| x.sqrt());
+        let walks = match self {
+            Self::Plane { a, r, rho } => {
+                // On the sphere, at angle b from its pole beyond the plane,
+                // r cos b - a beyond it; on the plane, at distance t from
+                // the centre's foot, r - √(a² + t²) inside the sphere.
+                let bx = (a / r).min(1.0).acos();
+                [
+                    r * (bx - acos((a + m) / r)?),
+                    r * (acos((a - m) / r)? - bx),
+                    rho - root((r - m).powi(2) - a * a)?,
+                    root((r + m).powi(2) - a * a)? - rho,
+                ]
+            }
+            Self::Sphere { ra, rb, d } => {
+                // On sphere A, at angle g from the direction of B's centre,
+                // |y - c_B|² = ra² + d² - 2 ra d cos g; likewise on B.
+                let side = |ra: f64, rb: f64| -> Option<[f64; 2]> {
+                    let cos = |rho: f64| (ra * ra + d * d - rho * rho) / (2.0 * ra * d);
+                    let gx = cos(rb).clamp(-1.0, 1.0).acos();
+                    // Nearer B's centre, then farther from it, by `m`.
+                    let (near, far) = (cos(rb - m), cos(rb + m));
+                    if near > 1.0 || far < -1.0 {
+                        return None;
+                    }
+                    Some([
+                        ra * (gx - near.max(-1.0).acos()),
+                        ra * (far.min(1.0).acos() - gx),
+                    ])
+                };
+                let [p, q] = side(ra, rb)?;
+                let [u, w] = side(rb, ra)?;
+                [p, q, u, w]
+            }
+            Self::Band { r, big, dv } => {
+                // Along the ruling, √(r² + h²) from the centre at height h;
+                // on the sphere, at angle f from its pole, R sin f from the
+                // axis.
+                let fx = asin(r / big)?;
+                [
+                    dv - root((big - m).powi(2) - r * r)?,
+                    root((big + m).powi(2) - r * r)? - dv,
+                    big * (fx - asin((r - m) / big)?),
+                    big * (asin((r + m) / big)? - fx),
+                ]
+            }
+        };
+        walks
+            .iter()
+            .all(|w| w.is_finite())
+            .then(|| walks.iter().fold(0.0_f64, |a, &w| a.max(w)))
+    }
 }
 
 enum ConicCond {
@@ -430,6 +526,8 @@ impl<'a> Conic<'a> {
             band: Some(c),
             caps: Vec::new(),
             radius: c.r,
+            circle: None,
+            slack: 0.0,
         }
         .on_plane(p)
     }
@@ -451,6 +549,12 @@ impl<'a> Conic<'a> {
                 band: None,
                 caps: vec![cap],
                 radius: cap.r,
+                circle: Some(Circle::Plane {
+                    a: h.abs(),
+                    r: cap.r,
+                    rho,
+                }),
+                slack: 0.0,
             }
             .on_plane(p)
         })
@@ -479,6 +583,12 @@ impl<'a> Conic<'a> {
             band: None,
             caps: vec![a, b],
             radius: a.r.min(b.r),
+            circle: Some(Circle::Sphere {
+                ra: a.r,
+                rb: b.r,
+                d,
+            }),
+            slack: 0.0,
         })
     }
 
@@ -492,6 +602,7 @@ impl<'a> Conic<'a> {
     /// Whether `x`, at `phi`, lies inside every face farther than `reach`
     /// from its boundary.
     fn clear(&self, phi: f64, x: Point3, reach: f64) -> bool {
+        let reach = reach + self.slack;
         self.plane
             .is_none_or(|(p, ..)| p.clear_inside(p.to2(x), reach))
             && self
@@ -509,7 +620,7 @@ impl<'a> Conic<'a> {
     /// The conditions that cut the range at sine level `s` and reach
     /// `reach`, and the fixed angles that do (a band's side lines).
     fn conds(&self, s: f64, reach: f64) -> (Vec<ConicCond>, Vec<f64>) {
-        let mut conds = vec![ConicCond::Sine2(s * s)];
+        let mut conds = Vec::new();
         let rims = self
             .band
             .map(band_rims)
@@ -552,6 +663,8 @@ impl<'a> Conic<'a> {
             }
             _ => Vec::new(),
         };
+        // Last: the one condition that may hug zero all along.
+        conds.push(ConicCond::Sine2(s * s));
         (conds, fixed)
     }
 
@@ -563,22 +676,42 @@ impl<'a> Conic<'a> {
         })
     }
 
-    /// The search's crossing, or else the witnesses' along the curve.
+    /// The search's crossing, or else the witnesses' along the curve. A
+    /// circle of constant meeting angle is searched once, at the exact reach
+    /// its carriers need ([`Circle::walk`]), with no levels.
     fn settle(&self, m: f64) -> Verdict {
-        match self.decide(m, 0.0) {
+        let found = match self.circle {
+            Some(circle) => match circle.walk(m + 2.0 * self.slack) {
+                // Never `m` deep on some side: no point proves anything.
+                None => return Verdict::Apart,
+                Some(reach) => {
+                    let (conds, fixed) = self.conds(1.0, reach + self.slack);
+                    fixed_search(self, &[self.span()], &conds, &fixed, m)
+                }
+            },
+            None => self.decide(m, 0.0),
+        };
+        match found {
             Some(found @ Verdict::Cross(_)) => found,
             Some(Verdict::Apart) | None => witnesses(self, &[self.span()], m),
         }
     }
 
-    /// The circles where a sphere centred on a band's axis meets it,
-    /// traced by the band's angle; `None` if the centre is off the axis
-    /// by more than rounding (the general trace, [`Ruled`], applies).
-    fn coaxial(c: &'a Band, cap: &'a Cap) -> Option<Vec<Self>> {
+    /// The circles where a sphere centred on a band's axis, or within a
+    /// quarter of the margin `m` of it, meets the band, traced by the band's
+    /// angle; `None` if the centre is farther off (the general trace,
+    /// [`Ruled`], applies). A centre off the axis is snapped onto it, and
+    /// its offset kept as the circles' slack: within the ball the slackened
+    /// reach clears, the faces' own sphere passes `m` beyond the band, and
+    /// the band beyond it, wherever the snapped one passes `m` plus twice
+    /// the offset. The offset is measured square to the axis from the
+    /// band's origin moved to the centre's height ([`rebased`]), so it does
+    /// not depend on where along its axis the band is parameterised.
+    fn coaxial(c: &'a Band, cap: &'a Cap, m: f64) -> Option<Vec<Self>> {
         let w = cap.c - c.origin;
         let vc = w.dot(c.axis);
-        let off = (w - c.axis * vc).length();
-        if off > 64.0 * f64::EPSILON * (w.length() + c.r + cap.r) {
+        let off = w.cross(c.axis).length();
+        if off.is_nan() || off > 0.25 * m {
             return None;
         }
         let gap = cap.r * cap.r - c.r * c.r;
@@ -602,6 +735,12 @@ impl<'a> Conic<'a> {
                     band: Some(c),
                     caps: vec![cap],
                     radius: c.r.min(cap.r),
+                    circle: Some(Circle::Band {
+                        r: c.r,
+                        big: cap.r,
+                        dv,
+                    }),
+                    slack: off,
                 })
                 .collect(),
         )
@@ -611,7 +750,10 @@ impl<'a> Conic<'a> {
 impl Trace for Conic<'_> {
     fn proof(&self, phi: f64, m: f64) -> Option<Point3> {
         let (x, sine) = self.at(phi);
-        let need = proven(sine, m, self.radius)?;
+        let need = match self.circle {
+            Some(circle) => circle.walk(m + 2.0 * self.slack)?,
+            None => proven(sine, m, self.radius)?,
+        };
         self.clear(phi, x, need).then_some(x)
     }
 
@@ -624,8 +766,9 @@ impl Trace for Conic<'_> {
 /// Decide a plane oblique to a band exactly (up to the factor-two window of
 /// the levels); `None` when the budget runs out.
 pub(super) fn plane_band(p: &Planar, c: &Band, m: f64) -> Option<Verdict> {
+    let c = rebased(c, p.origin);
     // The meeting angle's sine is |n × radial|, at least |n · axis|.
-    Conic::plane_band(p, c).decide(m, p.n.dot(c.axis).abs())
+    Conic::plane_band(p, &c).decide(m, p.n.dot(c.axis).abs())
 }
 
 /// Decide a plane against a cap along their circle.
@@ -664,6 +807,30 @@ trait Trace: Family {
     fn steeper(&self, theta: f64, level: f64, reach: f64) -> bool;
 }
 
+/// Cut each of `spans` at the roots of every condition in `list` and at
+/// `fixed`, adding to its `cuts`, each condition with its own [`SHARE`] of
+/// `budget`; `false` if some condition ran out (its cuts so far are kept:
+/// extra cuts only add pieces).
+fn cut<F: Family>(
+    curve: &F,
+    spans: &[(f64, f64)],
+    cuts: &mut [Vec<f64>],
+    list: &[F::Cond],
+    fixed: &[f64],
+    budget: &mut usize,
+) -> bool {
+    let mut complete = true;
+    for (&(lo, hi), cuts) in spans.iter().zip(cuts.iter_mut()) {
+        for cond in list {
+            let mut share = SHARE.min(*budget);
+            complete &= isolate(curve, cond, lo, hi, cuts, &mut share);
+            *budget -= SHARE.min(*budget) - share;
+        }
+        cuts.extend(fixed.iter().copied());
+    }
+    complete
+}
+
 /// Search `curve` over the angle intervals `spans`, level by level from a
 /// sine of one half down to `floor`. `conds(s, reach)` gives the conditions
 /// whose roots cut the range at a level, and fixed angles that cut it too.
@@ -671,7 +838,10 @@ trait Trace: Family {
 /// At each level every piece is tested: a proof refuses at once, and when no
 /// piece has a point that meets more steeply than the level while clear by
 /// its reach, no lower level can prove anything the levels above did not,
-/// and the pair passes.
+/// and the pair passes. A condition that runs out of its share does not
+/// stop the search: the pieces the others cut are still tested (a narrow
+/// trim is its own conditions' to cut), but a pass is then `None`,
+/// undecided.
 fn search<F: Trace>(
     curve: &F,
     spans: &[(f64, f64)],
@@ -683,18 +853,14 @@ fn search<F: Trace>(
         return Some(Verdict::Apart);
     }
     let mut budget = BUDGET;
+    let mut complete = true;
     let mut cuts: Vec<Vec<f64>> = vec![Vec::new(); spans.len()];
     for s in levels(1.0, floor) {
         let reach = 2.0 * m / s;
         let (list, fixed) = conds(s, reach);
+        complete &= cut(curve, spans, &mut cuts, &list, &fixed, &mut budget);
         let mut steeper = false;
-        for (&(lo, hi), cuts) in spans.iter().zip(cuts.iter_mut()) {
-            for cond in &list {
-                if !isolate(curve, cond, lo, hi, cuts, &mut budget) {
-                    return None;
-                }
-            }
-            cuts.extend(fixed.iter().copied());
+        for (&(lo, hi), cuts) in spans.iter().zip(&cuts) {
             for theta in middles(cuts.clone(), lo, hi) {
                 if let Some(x) = curve.proof(theta, m) {
                     return Some(Verdict::Cross(x));
@@ -706,7 +872,43 @@ fn search<F: Trace>(
             break;
         }
     }
-    Some(Verdict::Apart)
+    complete.then_some(Verdict::Apart)
+}
+
+/// Search `curve` once at a fixed reach: cut at the roots of `list` and at
+/// `fixed`, and test the middle of every piece. `None` when a pass is
+/// undecided (some condition ran out of its share).
+fn fixed_search<F: Trace>(
+    curve: &F,
+    spans: &[(f64, f64)],
+    list: &[F::Cond],
+    fixed: &[f64],
+    m: f64,
+) -> Option<Verdict> {
+    let mut budget = BUDGET;
+    let mut cuts: Vec<Vec<f64>> = vec![Vec::new(); spans.len()];
+    let complete = cut(curve, spans, &mut cuts, list, fixed, &mut budget);
+    for (&(lo, hi), cuts) in spans.iter().zip(cuts) {
+        for theta in middles(cuts, lo, hi) {
+            if let Some(x) = curve.proof(theta, m) {
+                return Some(Verdict::Cross(x));
+            }
+        }
+    }
+    complete.then_some(Verdict::Apart)
+}
+
+/// The band `c` with its origin moved along its axis to the height of
+/// `near`, its rims' heights moved with it: the same face, parameterised
+/// so that the search's coordinates stay the size of the geometry around
+/// `near`, wherever along the axis `c` was parameterised.
+fn rebased(c: &Band, near: Point3) -> Band {
+    let shift = c.axis.dot(near - c.origin);
+    let mut out = c.clone();
+    out.origin = c.origin + c.axis * shift;
+    out.v0 = c.v0 - shift;
+    out.v1 = c.v1 - shift;
+    out
 }
 
 /// The second face of a ruled trace: a band or a cap.
@@ -862,15 +1064,18 @@ impl<'a> Ruled<'a> {
     /// branch points and keep the arcs where the discriminant is not
     /// negative (and any undecided sliver).
     fn decide(&self, m: f64) -> Option<Verdict> {
-        let (a, other) = (self.a, self.other);
+        let a = self.a;
         if self.w1.dot(self.w1) <= 0.0 {
             return Some(Verdict::Apart);
         }
         let (lo, hi) = (a.theta0, a.theta0 + a.span);
-        let mut budget = BUDGET;
+        let mut share = SHARE;
         let mut branch = Vec::new();
-        if !isolate(self, &RuledCond::Branch, lo, hi, &mut branch, &mut budget) {
-            return None;
+        if !isolate(self, &RuledCond::Branch, lo, hi, &mut branch, &mut share) {
+            // The branch points are not all known: search the whole range
+            // (the curve's points are found where it exists), undecided.
+            let found = self.search_spans(&[(lo, hi)], m);
+            return found.filter(|v| matches!(v, Verdict::Cross(_)));
         }
         branch.retain(|t| *t > lo && *t < hi);
         branch.extend([lo, hi]);
@@ -894,6 +1099,13 @@ impl<'a> Ruled<'a> {
             }
             joined = true;
         }
+        self.search_spans(&spans, m)
+    }
+
+    /// Search the curve over the band angles `spans`.
+    fn search_spans(&self, spans: &[(f64, f64)], m: f64) -> Option<Verdict> {
+        let (a, other) = (self.a, self.other);
+        let (lo, hi) = (a.theta0, a.theta0 + a.span);
         let mut rims: Vec<Rim> = band_rims(a).to_vec();
         // The second band's side lines, as planes through its axis.
         let mut sides: Vec<Vec3> = Vec::new();
@@ -910,31 +1122,27 @@ impl<'a> Ruled<'a> {
             }
             Second::Cap(c) => rims.extend(c.rims.iter().copied()),
         }
-        search(
-            self,
-            &spans,
-            min_sine(m, a.r.min(self.r2)),
-            m,
-            |s, reach| {
-                let mut conds = vec![RuledCond::Sine2(s * s)];
-                conds.extend(
-                    rims.iter()
-                        .map(|&(n, k)| RuledCond::Rim { n, k: k + reach }),
-                );
-                let k = self.r2 * side_turn(reach, self.r2).sin();
-                for &perp in &sides {
-                    conds.push(RuledCond::Side { perp, k });
-                    conds.push(RuledCond::Side { perp, k: -k });
-                }
-                let fixed = if a.whole() {
-                    Vec::new()
-                } else {
-                    let turn = side_turn(reach, a.r);
-                    vec![lo + turn, hi - turn]
-                };
-                (conds, fixed)
-            },
-        )
+        search(self, spans, min_sine(m, a.r.min(self.r2)), m, |s, reach| {
+            let mut conds = Vec::new();
+            conds.extend(
+                rims.iter()
+                    .map(|&(n, k)| RuledCond::Rim { n, k: k + reach }),
+            );
+            let k = self.r2 * side_turn(reach, self.r2).sin();
+            for &perp in &sides {
+                conds.push(RuledCond::Side { perp, k });
+                conds.push(RuledCond::Side { perp, k: -k });
+            }
+            // Last: the one condition that may hug zero all along.
+            conds.push(RuledCond::Sine2(s * s));
+            let fixed = if a.whole() {
+                Vec::new()
+            } else {
+                let turn = side_turn(reach, a.r);
+                vec![lo + turn, hi - turn]
+            };
+            (conds, fixed)
+        })
     }
 }
 
@@ -957,7 +1165,14 @@ impl Trace for Ruled<'_> {
 /// Decide two bands on skew axes exactly (up to the factor-two window of the
 /// levels); `None` when the budget runs out.
 pub(super) fn band_band(a: &Band, b: &Band, m: f64) -> Option<Verdict> {
-    Ruled::new(a, Second::Band(b)).decide(m)
+    // Each origin near the other's axis: a few alternations bring both to
+    // the size of the axes' closest approach.
+    let (mut a, mut b) = (a.clone(), b.clone());
+    for _ in 0..3 {
+        a = rebased(&a, b.origin);
+        b = rebased(&b, a.origin);
+    }
+    Ruled::new(&a, Second::Band(&b)).decide(m)
 }
 
 /// Decide a band against a cap along the curve the band's rulings trace on
@@ -965,7 +1180,8 @@ pub(super) fn band_band(a: &Band, b: &Band, m: f64) -> Option<Verdict> {
 /// the band's axis, otherwise a quartic. Witnesses along the curve back the
 /// search up.
 pub(super) fn band_cap(a: &Band, cap: &Cap, m: f64) -> Verdict {
-    if let Some(circles) = Conic::coaxial(a, cap) {
+    let a = &rebased(a, cap.c);
+    if let Some(circles) = Conic::coaxial(a, cap, m) {
         return circles
             .iter()
             .map(|c| c.settle(m))
@@ -1353,5 +1569,121 @@ mod tests {
             super::super::band_band(&b, &a, M, 10.0),
             Verdict::Cross(_)
         ));
+    }
+
+    /// The depth sweep about the margin for every circle of constant angle:
+    /// a plane, a coaxial band and a sphere against a sphere, each dipping
+    /// or bulging by just under and just over `M`. Exact walks, not the
+    /// linearised reach, decide them: a dip of 1.2 M refuses, 0.9 M passes.
+    #[test]
+    fn circles_refuse_exactly_from_the_margin() {
+        let cap = lower_cap(Point3::new(0.0, 0.0, 4.0), 1.75);
+        let bottom = 4.0 - 1.75;
+        let pipe = band(
+            Point3::new(0.0, 0.0, -3.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1.0,
+            0.0,
+            6.0,
+        );
+        let below = |c: Point3, r: f64| Cap {
+            c,
+            r,
+            rims: vec![(Vec3::new(0.0, 0.0, -1.0), -(c.z() + 0.5 * r))],
+            err: 0.0,
+        };
+        let one = below(ORIGIN, 1.0);
+        for (depth, crossed) in [
+            (2e-9, false),
+            (5e-8, false),
+            (0.9 * M, false),
+            (1.2 * M, true),
+            (2.0 * M, true),
+            (4.0 * M, true),
+        ] {
+            let p = square(Vec3::new(0.0, 0.0, 1.0), bottom + depth, 3.0);
+            let v = plane_cap(&p, &cap, M);
+            assert_eq!(matches!(v, Verdict::Cross(_)), crossed, "plane {depth}");
+            // A sphere about the pipe's axis bulging `depth` past its wall.
+            let ball = lower_cap(ORIGIN, 1.0 + depth);
+            let v = band_cap(&pipe, &ball, M);
+            assert_eq!(matches!(v, Verdict::Cross(_)), crossed, "coaxial {depth}");
+            let ball = below(Point3::new(1.5 - depth, 0.0, 0.0), 0.5);
+            let v = cap_cap(&one, &ball, M);
+            assert_eq!(matches!(v, Verdict::Cross(_)), crossed, "caps {depth}");
+        }
+    }
+
+    /// A band set with its origin far along its axis is the same face: a
+    /// sphere just off its axis, whose cap stays inside the cylinder, passes
+    /// whether the band is parameterised from z = -3 or from 1e11 away (the
+    /// coaxial test used to scale with that distance and snap the sphere
+    /// onto the axis), and the same sphere centred on the axis, bulging
+    /// through the wall, refuses either way, at any angular origin.
+    #[test]
+    fn a_band_is_decided_the_same_however_parameterised() {
+        let trimmed = |c: Point3| Cap {
+            c,
+            r: 1.0001,
+            rims: vec![(Vec3::new(-1.0, 0.0, 0.0), 0.9998)],
+            err: 0.0,
+        };
+        for from in [3.0, 1e6, 1e11] {
+            for turn in [0.0, 1.3, -2.9] {
+                let mut c = band(
+                    Point3::new(0.0, 0.0, -from),
+                    Vec3::new(0.0, 0.0, 1.0),
+                    1.0,
+                    from - 3.0,
+                    from + 3.0,
+                );
+                c.theta0 = turn;
+                let off = trimmed(Point3::new(0.0002, 0.0, 0.0));
+                let v = band_cap(&c, &off, M);
+                assert!(
+                    matches!(v, Verdict::Apart),
+                    "off axis from {from} turn {turn}"
+                );
+                let on = trimmed(ORIGIN);
+                let v = band_cap(&c, &on, M);
+                assert!(
+                    matches!(v, Verdict::Cross(_)),
+                    "on axis from {from} turn {turn}"
+                );
+            }
+        }
+    }
+
+    /// A sphere nearly centred on a band's axis meets it at a nearly
+    /// constant sine of one half, the first level, and its cap is trimmed
+    /// to a sliver 3e-3 wide in angle: snapped onto the axis (1e-9 off) or
+    /// traced in general (1e-6 and 1e-4 off), where the sine condition runs
+    /// out of its share, the sliver's own trim conditions still cut it out
+    /// and its middle proves the crossing, whatever the band's angular
+    /// origin. Evenly spread witnesses alone miss it.
+    #[test]
+    fn a_narrow_trim_on_a_near_constant_sine_is_found() {
+        let r = 2.0 / 3f64.sqrt();
+        for off in [0.0, 1e-9, 1e-6, 1e-4] {
+            for turn in [0.0, 0.7, -2.0, std::f64::consts::PI] {
+                let mut c = band(
+                    Point3::new(0.0, 0.0, -3.0),
+                    Vec3::new(0.0, 0.0, 1.0),
+                    1.0,
+                    0.0,
+                    6.0,
+                );
+                (c.x, c.y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+                c.theta0 = turn;
+                let cap = Cap {
+                    c: Point3::new(off, 0.0, 0.0),
+                    r,
+                    rims: vec![(Vec3::new(1.0, 0.0, 0.0), 0.999_995)],
+                    err: 0.0,
+                };
+                let v = band_cap(&c, &cap, M);
+                assert!(matches!(v, Verdict::Cross(_)), "off {off} turn {turn}");
+            }
+        }
     }
 }

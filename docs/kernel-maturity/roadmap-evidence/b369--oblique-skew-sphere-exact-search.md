@@ -61,6 +61,28 @@ Review hardening (same PR):
 All three were reproduced on e58f2be2b and are covered by the regressions
 below.
 
+Scoped recheck hardening (same PR), each reproduced on 2031a0a5a:
+
+- The `sqrt(6 m / r)` floor passed the ball over a roof at t = 0.25 +
+  8.5e-8 to 2e-7, an overlap of 1.7e-7 to 4e-7 against a margin of
+  1.46e-7. Circles of constant angle (plane or sphere against a sphere, a
+  sphere about a band's axis) are now searched at the exact reach within
+  which each face passes `m` beyond the other on both sides. The depth
+  along a straight line or a great circle is computed in closed form, so
+  they refuse from the margin; the 2e-9 control still passes.
+- The coaxial tolerance grew with the band's distance from its origin
+  (1.4e-3 at 1e11), so a sphere 2e-4 off the axis was snapped and falsely
+  refused. Bands are re-parameterised near the other carrier, the offset
+  is measured square to the axis, and only a centre within a quarter of
+  the margin is snapped. The offset is added to the clearance, and twice
+  to the margin.
+- A sphere 1e-9 off a band's axis with a sliver trim exhausted the budget
+  on the near-constant sine, and the 256 witnesses missed the sliver. Each
+  condition now has its own share (100k per level). A condition that runs
+  out leaves the pieces the trims' own conditions cut to be tested, and a
+  ruled curve whose branch points are not all found is searched over the
+  whole range.
+
 **Tests:** `regress_2284_shell_oblique_skew_crossings.rs` covers all three
 bodies at scales 1e-3, 1 and 1e3 (the ball at 1e-2, because the boolean
 that builds it fails at 1e-3), placed at the origin, moved, turned and
@@ -75,6 +97,9 @@ tilted.
   refused.
 - Past contact within the margin (ball + 1e-9, groove and bores + 1e-8),
   every body still hollows exactly.
+- The ball over a roof refuses at overlaps of 1.7e-7, 2e-7 and 4e-7 and
+  hollows at 1e-7 and 1.3e-7 (margin 1.46e-7), at every scale and
+  placement.
 - Some cells are refused by the assembler before the gate, typed: #2279's
   arc tolerance for the groove and bores turned at 1e3, and "cylindrical
   face boundary is diagonal" for the ball turned at 1 and 1e3 and tilted
@@ -85,7 +110,7 @@ found and that no gap or contact is refused. They also cover a constant
 sine on a level (plane × sphere and a coaxial band × sphere), dips of
 2e-9 and 5e-8 that pass against deeper ones that refuse (plane, band and
 sphere against a sphere), and witness-proven oblique and skew crossings
-inside the levels' window. On 120 random pairs, the
+inside the levels' window. The recheck adds a depth sweep at 0.9 and 1.2 times the margin for plane, coaxial band and sphere against a sphere. It also covers a band parameterised from z = -3, 1e6 and 1e11 at three angular origins, and a sliver trim on a sphere 0, 1e-9, 1e-6 and 1e-4 off the axis at four angular origins. On 120 random pairs, the
 search crosses wherever a 50,000-point scan proves a crossing.
 
 **Limits that remain:**
@@ -95,7 +120,10 @@ search crosses wherever a 50,000-point scan proves a crossing.
   edges, and sphere faces whose witnesses disagree are not checked;
 - the guarantee holds within the factor of two from the sine levels, away
   from the witnesses;
-- near tangency, curved crossings shallower than about 3m pass.
+- near tangency, crossings on curves of varying angle with a curved
+  carrier (oblique or skew bands, a band against an off-axis sphere) pass
+  if they are deeper than m but within about 3m; circles of constant angle
+  are exact down to m.
 
 In the probes, cone and torus pockets, elliptic-rim cylinders and
 spherical dimples were refused earlier, by the miter construction or the
