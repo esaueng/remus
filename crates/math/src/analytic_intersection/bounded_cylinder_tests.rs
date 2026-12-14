@@ -1704,3 +1704,111 @@ fn far_and_one_band_readings_are_proved_or_refused() {
         }
     }
 }
+
+/// The recheck of #2370 at `522400c2`, grid 32, both operand orders:
+///
+/// 1. The `2⁵²` pair of [`far_and_one_band_readings_are_proved_or_refused`]
+///    with the diagonal cylinder through `(0, 0.75, 0.01799549228044306)`,
+///    band `[−1.062, −1.059]`: an oval through
+///    `(−0.75 ± 0.000232490850599, 0, 0.015)`. The coverage proof read its
+///    cells about the stored origin, `2⁵²` out, where every parameter and
+///    midpoint rounds to a grid of half a unit; a ball sized for an exact
+///    midpoint missed the oval, and the first order returned nothing.
+/// 2. The one-band sliver of the same test with the round's origin at
+///    `x = 2⁵²⁰`, along its own axis: the section's extent does not round
+///    to finite values there, and the qualification read the missing band
+///    as the marcher's default `[−1, 1]`; the hole first returned nothing
+///    where both arms cross `y = 24`.
+///
+/// Each is now refused, or every probe on the section and every witness
+/// traced. The section is read in closed form as in that test.
+#[test]
+fn rounded_cells_and_unread_extents_are_refused_or_exact() {
+    // Case 1.
+    let far = 2f64.powi(52);
+    let thin = cyl([far, 0.0, 0.0], [1.0, 0.0, 0.0], 0.015);
+    let (y_b, z_b) = (0.75, 0.017_995_492_280_443_06);
+    let diagonal = cyl([0.0, y_b, z_b], [1.0, 1.0, 0.0], 0.003);
+    let at = |phi: f64, side: f64| {
+        let (sin, cos) = phi.sin_cos();
+        let (y, z) = (0.015 * cos, 0.015 * sin);
+        let dz = Dd::of(z).sub(Dd::of(z_b));
+        let reach = Dd::of(2.0 * 0.003 * 0.003).sub(Dd::of(2.0).mul(dz.mul(dz)));
+        (reach.0 >= 0.0).then(|| {
+            let x = Dd::of(y)
+                .sub(Dd::of(y_b))
+                .add(Dd::of(side).mul(reach.sqrt()));
+            Point3::new(x.value(), y, z)
+        })
+    };
+    let distance = |p: Point3| {
+        let to = |phi: f64| {
+            [-1.0, 1.0]
+                .into_iter()
+                .filter_map(|side| at(phi, side))
+                .map(|w| (w - p).length())
+                .fold(f64::INFINITY, f64::min)
+        };
+        let phi0 = p.z().atan2(p.y());
+        let step = 1e-5;
+        let (mut best, mut at_phi) = (to(phi0), phi0);
+        for k in -2000..=2000 {
+            let phi = f64::from(k).mul_add(step, phi0);
+            if to(phi) < best {
+                (best, at_phi) = (to(phi), phi);
+            }
+        }
+        golden(to, at_phi - step, at_phi + step).min(best)
+    };
+    let witnesses: Vec<Point3> = [-1.0, 1.0]
+        .map(|side| at(std::f64::consts::FRAC_PI_2, side).unwrap())
+        .to_vec();
+    for w in &witnesses {
+        assert!((w.x() + 0.75).abs() > 2.3e-4 && (w.x() + 0.75).abs() < 2.4e-4);
+        // On the diagonal's band, which holds the whole oval.
+        let v = (w.x() + w.y() - y_b) / 2f64.sqrt();
+        assert!(v > -1.062 && v < -1.059, "witness at {v}");
+    }
+    let (band_thin, band_diagonal) = ((-far - 8.0, -far + 8.0), (-1.062, -1.059));
+    for (a, b, band_a, band_b) in [
+        (&thin, &diagonal, band_thin, band_diagonal),
+        (&diagonal, &thin, band_diagonal, band_thin),
+    ] {
+        match intersect_analytic_analytic_bounded(
+            AnalyticSurface::Cylinder(a),
+            AnalyticSurface::Cylinder(b),
+            32,
+            Some(band_a),
+            Some(band_b),
+        ) {
+            Err(MathError::ConvergenceFailure { .. }) => {}
+            Err(e) => panic!("unexpected error {e:?}"),
+            Ok(curves) => assert_probes_and_witnesses(&curves, &distance, &witnesses, "2⁵² pair"),
+        }
+    }
+
+    // Case 2.
+    let round = cyl([2f64.powi(520), 21.5, 47.5], [-1.0, 0.0, 0.0], 15.0);
+    let hole = cyl([-17.0, -29_983.0, 59.499_999], [0.0, -1.0, 0.0], 3.0);
+    let band_hole = (-30_007.000_06, -30_006.999_94);
+    let witnesses = [-1.0, 1.0].map(|side| perp_witness(&round, &hole, 24.0, side).unwrap());
+    let distance = |p: Point3| perp_distance(&round, &hole, p, 1.0);
+    for (a, b, band_a, band_b) in [
+        (&round, &hole, None, Some(band_hole)),
+        (&hole, &round, Some(band_hole), None),
+    ] {
+        match intersect_analytic_analytic_bounded(
+            AnalyticSurface::Cylinder(a),
+            AnalyticSurface::Cylinder(b),
+            32,
+            band_a,
+            band_b,
+        ) {
+            Err(MathError::ConvergenceFailure { .. }) => {}
+            Err(e) => panic!("unexpected error {e:?}"),
+            Ok(curves) => {
+                assert_probes_and_witnesses(&curves, &distance, &witnesses, "2⁵²⁰ sliver");
+            }
+        }
+    }
+}

@@ -2786,18 +2786,21 @@ pub fn intersect_analytic_analytic_hinted(
         // the section beyond it. Read such a wall over the section's whole
         // extent along its axis instead, so a section the march did not
         // reach is refused, never certified away.
+        // Where that extent cannot be read (an origin so far out that the
+        // closest points do not round to finite values), no band bounds the
+        // wall and the reading is refused.
         let extent = cylinder_section_extent(c1, c2);
-        let range = |hint: Option<(f64, f64)>, marched: (f64, f64), side: usize| {
-            hint.map_or_else(|| extent.map_or(marched, |e| e[side]), |_| marched)
+        let range = |hint: Option<(f64, f64)>, marched: (f64, f64), side: usize| match hint {
+            Some(_) => Some(marched),
+            None => extent.map(|e| e[side]),
         };
-        qualify_bounded_cylinder_section(
-            c1,
-            c2,
-            &marched.curves,
+        let (Some(range_a), Some(range_b)) = (
             range(v_range_hint_a, marched.v_range_a, 0),
             range(v_range_hint_b, marched.v_range_b, 1),
-            marched.reach,
-        )?;
+        ) else {
+            return Err(MathError::ConvergenceFailure { iterations: 0 });
+        };
+        qualify_bounded_cylinder_section(c1, c2, &marched.curves, range_a, range_b, marched.reach)?;
     }
     Ok(marched.curves)
 }
@@ -4842,8 +4845,10 @@ fn walk_stub(
 ///   walls. Any branch with a resolvable stretch must still be traced there.
 ///
 /// An inverted band is empty; a band of zero width is a circle of cells.
-/// `false` once [`SECTION_COVER_CELLS`] cells are spent, or a cell falls
-/// under an eighth of [`SECTION_NEAR`] (or a millionth of the radius).
+/// `false` once [`SECTION_COVER_CELLS`] cells are spent, a cell falls
+/// under an eighth of [`SECTION_NEAR`] (or a millionth of the radius), or a
+/// cell's midpoint rounds onto one of its ends. Each ball is sized from the
+/// rounded midpoint and widened by the rounding of the cell's centre.
 fn covers_bounded_section(
     field: &CylinderSectionField,
     c1: &CylindricalSurface,
@@ -4881,12 +4886,28 @@ fn covers_bounded_section(
     if hi < lo || v_range_2.1 < v_range_2.0 {
         return true;
     }
+    // Cells are read about the field's origin, `c1`'s axis point at the
+    // band's middle, by their offset `w = v − mid` from it: about the stored
+    // origin a far band's parameters, and every cell's midpoint, round to a
+    // grid coarser than the section (half a unit at `2⁵²`), and a ball sized
+    // for an exact midpoint misses what the rounding moved out of it. What
+    // is left is charged to each ball: the field origin's own offset from
+    // the axis (exact), the rounding of the band's offsets from its middle
+    // and of the cell's centre, and `v₂`'s rounding in the band test.
+    let eps = f64::EPSILON;
+    let mid = f64::midpoint(lo, hi);
+    let (w_lo, w_hi) = (lo - mid, hi - mid);
+    let (o1, a1, x1, y1) = (field.o1, c1.axis(), c1.x_axis(), c1.y_axis());
+    let o1_len = Vec3::new(o1.x(), o1.y(), o1.z()).length();
+    let o2 = c2.origin();
+    let o2_len = Vec3::new(o2.x(), o2.y(), o2.z()).length();
+    let slack = field.offsets[0] + 2.0 * eps * w_lo.abs().max(w_hi.abs());
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         clippy::cast_precision_loss
     )]
-    let rows = ((hi - lo) / (TAU * r1 / 32.0)).ceil().clamp(1.0, 256.0) as usize;
+    let rows = ((w_hi - w_lo) / (TAU * r1 / 32.0)).ceil().clamp(1.0, 256.0) as usize;
     let mut cells: Vec<[f64; 4]> = Vec::with_capacity(32 * rows);
     for i in 0..32_u32 {
         for j in 0..rows {
@@ -4895,8 +4916,8 @@ fn covers_bounded_section(
             cells.push([
                 TAU * f64::from(i) / 32.0,
                 TAU * f64::from(i + 1) / 32.0,
-                (hi - lo).mul_add(j0, lo),
-                (hi - lo).mul_add(j1, lo),
+                (w_hi - w_lo).mul_add(j0, w_lo),
+                (w_hi - w_lo).mul_add(j1, w_lo),
             ]);
         }
     }
@@ -4907,11 +4928,18 @@ fn covers_bounded_section(
         if spent > SECTION_COVER_CELLS {
             return false;
         }
+        let (um, vm) = (f64::midpoint(u0, u1), f64::midpoint(v0, v1));
         let (du, dv) = (r1 * (u1 - u0), v1 - v0);
-        let rho = 0.5 * du.hypot(dv);
-        let c = c1.evaluate(f64::midpoint(u0, u1), f64::midpoint(v0, v1));
-        let v2 = (c - c2.origin()).dot(c2.axis());
-        if v2 + rho < v_range_2.0 || v2 - rho > v_range_2.1 {
+        // The half diagonal from the rounded midpoint, not half the cell's.
+        let half = (r1 * (u1 - um).max(um - u0)).hypot((v1 - vm).max(vm - v0));
+        let (sin_u, cos_u) = um.sin_cos();
+        let c = o1 + x1 * (r1 * cos_u) + y1 * (r1 * sin_u) + a1 * vm;
+        let rounding = 8.0 * eps * (o1_len + r1 + vm.abs()) + slack;
+        let rho = half.mul_add(1.0 + 4.0 * eps, rounding);
+        let c_len = Vec3::new(c.x(), c.y(), c.z()).length();
+        let v2 = (c - o2).dot(c2.axis());
+        let v2_reach = (8.0 * eps).mul_add(c_len + o2_len, rho);
+        if v2 + v2_reach < v_range_2.0 || v2 - v2_reach > v_range_2.1 {
             continue;
         }
         // A fogged ball beside a walk that stopped at the fog: the stretch
@@ -4925,15 +4953,22 @@ fn covers_bounded_section(
         if field.clear(c, rho) || covered(c, rho) || fog() {
             continue;
         }
-        if rho < floor {
+        // A cell under the floor is refused, as is one whose halving would
+        // not shrink it (its midpoint rounded onto an end): no subdivision
+        // that makes no progress.
+        if half < floor {
             return false;
         }
         if du >= dv {
-            let um = f64::midpoint(u0, u1);
+            if !(u0 < um && um < u1) {
+                return false;
+            }
             cells.push([u0, um, v0, v1]);
             cells.push([um, u1, v0, v1]);
         } else {
-            let vm = f64::midpoint(v0, v1);
+            if !(v0 < vm && vm < v1) {
+                return false;
+            }
             cells.push([u0, u1, v0, vm]);
             cells.push([u0, u1, vm, v1]);
         }
