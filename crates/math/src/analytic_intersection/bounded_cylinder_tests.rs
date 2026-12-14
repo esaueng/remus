@@ -632,36 +632,69 @@ fn hammer_pair(lift: f64) -> (CylindricalSurface, CylindricalSurface) {
     )
 }
 
-/// The hammer pair's section point at height `y` on the top of both walls
-/// and on the `side` of the hole's axis, in closed form and double-double:
-/// `z` from the round, `(y − 21.5)² + (z − 47.5)² = 225`, then `x` from the
-/// hole, `(x + 17)² + (z − z₀)² = 9`. `None` where either root is not real.
-fn hammer_witness(hole: &CylindricalSurface, y: f64, side: f64) -> Option<Point3> {
-    let dy = Dd::of(y).sub(Dd::of(21.5));
-    let rise = Dd::of(225.0).sub(dy.mul(dy));
+/// The section point at height `y` on the top of both walls and on the
+/// `side` of the hole's axis, of a round about a line along `±x` and a hole
+/// about a line along `±y`, read from the stored surfaces wherever their
+/// origins lie along their axes, in closed form and double-double: `z` from
+/// the round, `(y − y_r)² + (z − z_r)² = R²`, then `x` from the hole,
+/// `(x − x_h)² + (z − z_h)² = r²`. `None` where either root is not real.
+fn perp_witness(
+    round: &CylindricalSurface,
+    hole: &CylindricalSurface,
+    y: f64,
+    side: f64,
+) -> Option<Point3> {
+    let (ra, ha) = (round.axis(), hole.axis());
+    assert!(
+        ra.x().abs() == 1.0 && ha.y().abs() == 1.0,
+        "a round along x and a hole along y"
+    );
+    let (ro, ho) = (round.origin(), hole.origin());
+    let dy = Dd::of(y).sub(Dd::of(ro.y()));
+    let big = Dd::of(round.radius());
+    let rise = big.mul(big).sub(dy.mul(dy));
     (rise.0 >= 0.0).then_some(())?;
-    let z = Dd::of(47.5).add(rise.sqrt());
-    let dz = z.sub(Dd::of(hole.origin().z()));
-    let reach = Dd::of(9.0).sub(dz.mul(dz));
+    let z = Dd::of(ro.z()).add(rise.sqrt());
+    let dz = z.sub(Dd::of(ho.z()));
+    let small = Dd::of(hole.radius());
+    let reach = small.mul(small).sub(dz.mul(dz));
     (reach.0 >= 0.0).then_some(())?;
-    let x = Dd::of(-17.0).add(Dd::of(side).mul(reach.sqrt()));
+    let x = Dd::of(ho.x()).add(Dd::of(side).mul(reach.sqrt()));
     Some(Point3::new(x.value(), y, z.value()))
 }
 
-/// An upper bound on `p`'s distance to the hammer pair's section: to the
-/// nearest closed-form point at heights within `1e-3` of `p`'s own (sampled
-/// at `1e-6`, refined by golden section), so a turning point of the section
-/// in `y` is measured across, not along a line of constant height.
-fn hammer_distance(hole: &CylindricalSurface, p: Point3) -> f64 {
+/// The hammer pair's section point at height `y` on the top of both walls
+/// and on the `side` of the hole's axis ([`perp_witness`] with the hammer
+/// round: `(y − 21.5)² + (z − 47.5)² = 225`, then `(x + 17)² + (z − z₀)² =
+/// 9`).
+fn hammer_witness(hole: &CylindricalSurface, y: f64, side: f64) -> Option<Point3> {
+    perp_witness(&hammer_pair(0.0).0, hole, y, side)
+}
+
+/// An upper bound on `p`'s distance to the section of a [`perp_witness`]
+/// pair: the closed-form point at `p`'s own height when that already lies
+/// within a sixteenth of the fit target, else the nearest closed-form point
+/// at heights within `1e-3·scale` of `p`'s own (sampled at `1e-6·scale`,
+/// refined by golden section), so a turning point of the section in `y` is
+/// measured across, not along a line of constant height.
+fn perp_distance(
+    round: &CylindricalSurface,
+    hole: &CylindricalSurface,
+    p: Point3,
+    scale: f64,
+) -> f64 {
     let at = |y: f64| {
         [-1.0, 1.0]
             .into_iter()
-            .filter_map(|side| hammer_witness(hole, y, side))
+            .filter_map(|side| perp_witness(round, hole, y, side))
             .map(|w| (w - p).length())
             .fold(f64::INFINITY, f64::min)
     };
-    let h = 1e-6;
     let (mut best, mut y0) = (at(p.y()), p.y());
+    if best <= CYL_CYL_FIT_TARGET / 16.0 {
+        return best;
+    }
+    let h = 1e-6 * scale;
     for k in -1000..=1000 {
         let y = f64::from(k).mul_add(h, p.y());
         let d = at(y);
@@ -669,7 +702,46 @@ fn hammer_distance(hole: &CylindricalSurface, p: Point3) -> f64 {
             (best, y0) = (d, y);
         }
     }
-    golden(at, y0 - h, y0 + h).min(best)
+    let by_height = golden(at, y0 - h, y0 + h).min(best);
+    // Where the section turns in `y` (the hole's top or bottom generator)
+    // `x` moves as the square root of the height: read it by the hole's
+    // angle there, smooth in it, within `1e-3` of `p`'s own.
+    let (ho, hr) = (hole.origin(), hole.radius());
+    let (ro, rr) = (round.origin(), round.radius());
+    let on_angle = |phi: f64| {
+        let (sin, cos) = phi.sin_cos();
+        let (x, z) = (hr.mul_add(cos, ho.x()), hr.mul_add(sin, ho.z()));
+        let dz = Dd::of(z).sub(Dd::of(ro.z()));
+        let big = Dd::of(rr);
+        let rise = big.mul(big).sub(dz.mul(dz));
+        if rise.0 < 0.0 {
+            return f64::INFINITY;
+        }
+        [-1.0, 1.0]
+            .into_iter()
+            .map(|side| {
+                let y = Dd::of(ro.y()).add(Dd::of(side).mul(rise.sqrt())).value();
+                (Point3::new(x, y, z) - p).length()
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let phi0 = (p.z() - ho.z()).atan2(p.x() - ho.x());
+    let (mut best_phi, mut at_phi) = (on_angle(phi0), phi0);
+    let step = 1e-6;
+    for k in -1000..=1000 {
+        let phi = f64::from(k).mul_add(step, phi0);
+        let d = on_angle(phi);
+        if d < best_phi {
+            (best_phi, at_phi) = (d, phi);
+        }
+    }
+    let by_angle = golden(on_angle, at_phi - step, at_phi + step).min(best_phi);
+    by_height.min(by_angle)
+}
+
+/// [`perp_distance`] for the hammer pair.
+fn hammer_distance(hole: &CylindricalSurface, p: Point3) -> f64 {
+    perp_distance(&hammer_pair(0.0).0, hole, p, 1.0)
 }
 
 /// Both orders of a bounded hammer-pair intersection are refused, or exact
@@ -682,9 +754,24 @@ fn assert_hammer_exact_or_refused(
     band_hole: (f64, f64),
     witnesses: &[Point3],
 ) {
+    assert_perp_exact_or_refused(round, hole, band_round, band_hole, witnesses, 1.0);
+}
+
+/// [`assert_hammer_exact_or_refused`] for any [`perp_witness`] pair, its
+/// distances read at `scale`. Returns each order's outcome, round first:
+/// `None` refused, else the number of curves.
+fn assert_perp_exact_or_refused(
+    round: &CylindricalSurface,
+    hole: &CylindricalSurface,
+    band_round: (f64, f64),
+    band_hole: (f64, f64),
+    witnesses: &[Point3],
+    scale: f64,
+) -> [Option<usize>; 2] {
+    let mut outcomes = [None; 2];
     for w in witnesses {
         assert!(
-            hammer_distance(hole, *w) < 1e-12,
+            perp_distance(round, hole, *w, scale) < 1e-12 * scale.max(1.0),
             "witness {w:?} off the section"
         );
         assert!(
@@ -696,10 +783,13 @@ fn assert_hammer_exact_or_refused(
             "{w:?}"
         );
     }
-    for (a, b, band_a, band_b) in [
+    for (order, (a, b, band_a, band_b)) in [
         (round, hole, band_round, band_hole),
         (hole, round, band_hole, band_round),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let result = intersect_analytic_analytic_bounded(
             AnalyticSurface::Cylinder(a),
             AnalyticSurface::Cylinder(b),
@@ -712,6 +802,7 @@ fn assert_hammer_exact_or_refused(
             Err(e) => panic!("unexpected error {e:?}"),
             Ok(curves) => curves,
         };
+        outcomes[order] = Some(curves.len());
         let mut points = Vec::new();
         for c in &curves {
             let (t0, t1) = c.curve.domain();
@@ -723,7 +814,7 @@ fn assert_hammer_exact_or_refused(
             }));
         }
         for p in &points {
-            let d = hammer_distance(hole, *p);
+            let d = perp_distance(round, hole, *p, scale);
             assert!(
                 d <= CYL_CYL_FIT_TARGET,
                 "curve point {p:?} lies {d:e} off the section"
@@ -764,6 +855,7 @@ fn assert_hammer_exact_or_refused(
             );
         }
     }
+    outcomes
 }
 
 /// The hammer pair with the hole lifted `1e-10` and both bands cut to a
@@ -934,4 +1026,338 @@ fn the_replay_pair_far_along_the_axis_is_exact_or_refused() {
         (-17.5, -4.5),
         &witnesses,
     );
+}
+
+/// A round (radius `15k`) about a line along `x` through `(·, 21.5k,
+/// 47.5k)` and a hole (radius `3k`) about a line along `y` through
+/// `(−17k, ·, z_h)`, each origin moved along its axis (`round_x`,
+/// `hole_y`) and each axis turned round when `reversed`: the same walls.
+fn placed_perp_pair(
+    k: f64,
+    z_h: f64,
+    (round_x, hole_y): (f64, f64),
+    reversed: bool,
+) -> (CylindricalSurface, CylindricalSurface) {
+    let turn = if reversed { 1.0 } else { -1.0 };
+    (
+        cyl([round_x, 21.5 * k, 47.5 * k], [turn, 0.0, 0.0], 15.0 * k),
+        cyl([-17.0 * k, hole_y, z_h], [0.0, turn, 0.0], 3.0 * k),
+    )
+}
+
+/// The `[v0, v1]` band of `c` holding the points whose coordinate along the
+/// axis' line (`x` for the round, `y` for the hole) lies in `[lo, hi]`.
+fn band_along(c: &CylindricalSurface, (lo, hi): (f64, f64)) -> (f64, f64) {
+    let p = |t: f64| {
+        let o = c.origin();
+        if c.axis().x() == 0.0 {
+            Point3::new(o.x(), t, o.z())
+        } else {
+            Point3::new(t, o.y(), o.z())
+        }
+    };
+    let (a, b) = (height(c, p(lo)), height(c, p(hi)));
+    (a.min(b), a.max(b))
+}
+
+/// The deferred review witness of #2359: the hammer pair's arms beside its
+/// tangency, with the round's origin moved `30 000` along its axis and the
+/// hole's to `(−17, −29983, 59.5)`, its band moved with it. Read about the
+/// stored origins, the hole-first algebraic sampler's `disc` rounded by
+/// `1e-6`, read the tangency node as a gap and returned an oval 2.9e-6 from
+/// the right arm at `y = 21.58`, before any qualification. Every placement
+/// along either axis, either way round, with either axis reversed, now
+/// reads as the pair at its section: refused, or exact through every
+/// in-band witness, the same outcome in each operand order.
+#[test]
+fn the_hammer_pair_reads_alike_wherever_its_origins_lie() {
+    // The round's band read as `x` in `[−17 − 41 + …]`: the three trims of
+    // `an_axial_origin_does_not_widen_the_fog`, as world coordinates.
+    let cases: [TrimCase; 3] = [
+        (
+            (57.45, 58.027_727_006_065),
+            (-4.6, -4.56),
+            &[(21.561, -1.0), (21.58, 1.0)],
+        ),
+        (
+            (57.4, 58.03),
+            (-4.61, -4.55),
+            &[(21.558, -1.0), (21.58, 1.0)],
+        ),
+        ((57.45, 58.02), (-4.58, -4.56), &[(21.57, 1.0)]),
+    ];
+    let placements = [
+        (0.0, 0.0),
+        (30_000.0, 30_000.0),
+        (-30_000.0, -30_000.0),
+        (30_000.0, -30_000.0),
+        (0.0, 30_000.0),
+    ];
+    for (round_band, hole_band, heights) in &cases {
+        // At the origins of the hammer pair: `x = 41 − v` and `y = 17 − v`.
+        let x_range = (41.0 - round_band.1, 41.0 - round_band.0);
+        let y_range = (17.0 - hole_band.1, 17.0 - hole_band.0);
+        let mut at_section = None;
+        for reversed in [false, true] {
+            for &(dr, dh) in &placements {
+                let (round, hole) = placed_perp_pair(1.0, 59.5, (41.0 + dr, 17.0 - dh), reversed);
+                let witnesses: Vec<Point3> = heights
+                    .iter()
+                    .map(|&(y, side)| perp_witness(&round, &hole, y, side).unwrap())
+                    .collect();
+                let outcome = assert_perp_exact_or_refused(
+                    &round,
+                    &hole,
+                    band_along(&round, x_range),
+                    band_along(&hole, y_range),
+                    &witnesses,
+                    1.0,
+                );
+                let first = *at_section.get_or_insert(outcome);
+                assert_eq!(
+                    outcome, first,
+                    "placed ({dr}, {dh}), reversed {reversed}: {outcome:?} where the pair at its section reads {first:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Every probe of `curves` (its samples and eight evaluations per sample)
+/// lies within `limit` of the section of the [`perp_witness`] pair.
+fn assert_on_perp_section(
+    round: &CylindricalSurface,
+    hole: &CylindricalSurface,
+    curves: &[IntersectionCurve],
+    (scale, limit): (f64, f64),
+    what: &str,
+) {
+    for c in curves {
+        let (t0, t1) = c.curve.domain();
+        let n = 8 * c.points.len();
+        #[allow(clippy::cast_precision_loss)]
+        let along = (0..=n).map(|i| {
+            ParametricCurve::evaluate(&c.curve, (t1 - t0).mul_add(i as f64 / n as f64, t0))
+        });
+        for p in c.points.iter().map(|ip| ip.point).chain(along) {
+            let d = perp_distance(round, hole, p, scale);
+            assert!(d <= limit, "{what}: {p:?} lies {d:e} off the section");
+        }
+    }
+}
+
+/// A conditioned pair (the hammer hole lowered to cross the round's wall
+/// transversally) is read by the algebraic sampler wherever its origins lie
+/// along their axes: the same walls give the same number of curves, every
+/// probe on the section, in both orders and forms, at scales `1e-2` to
+/// `1e2` and origins moved up to `1e6` along either axis. (Samples may
+/// slide along the section: an oval's ends are bisected tangencies, which
+/// the placement's rounding moves along it.) Only placements whose
+/// stored-origin rounding reaches the clamp are read about the axes'
+/// closest points (a bounded call): at the section the stored origins are
+/// kept.
+#[test]
+fn transverse_readings_do_not_depend_on_where_the_origins_lie() {
+    for k in [1e-2, 1.0, 1e2] {
+        let at = |shift: (f64, f64)| {
+            placed_perp_pair(
+                k,
+                52.0 * k,
+                (41.0f64.mul_add(k, shift.0), 17.0f64.mul_add(k, -shift.1)),
+                false,
+            )
+        };
+        let (round, hole) = at((0.0, 0.0));
+        assert!(cylinder_section_anchor(&round, &hole).is_none() || k > 1.0);
+        for hole_first in [false, true] {
+            let ordered = |(r, h): (CylindricalSurface, CylindricalSurface)| {
+                if hole_first { (h, r) } else { (r, h) }
+            };
+            for fit in [CylCylFit::Direct, CylCylFit::Stable] {
+                let (a, b) = ordered((round.clone(), hole.clone()));
+                let reference = sample_cylinder_cylinder(&a, &b, fit, Some([None, None]))
+                    .unwrap()
+                    .expect("a transverse section");
+                assert_on_perp_section(
+                    &round,
+                    &hole,
+                    &reference,
+                    (k, CYL_CYL_FIT_TARGET),
+                    "at its section",
+                );
+                for shift in [(30_000.0, 30_000.0), (-30_000.0, 0.0), (1e6, -1e6)] {
+                    let (a, b) = ordered(at(shift));
+                    let reading = sample_cylinder_cylinder(&a, &b, fit, Some([None, None]))
+                        .unwrap()
+                        .expect("a transverse section, moved");
+                    assert_eq!(reading.len(), reference.len(), "k {k}, {shift:?}, {fit:?}");
+                    assert_on_perp_section(
+                        &round,
+                        &hole,
+                        &reading,
+                        (k, CYL_CYL_FIT_TARGET),
+                        &format!("k {k}, {shift:?}, {fit:?}"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Whether any probe of `curves` (samples and eight evaluations per sample)
+/// lies farther than the fit target from the [`perp_witness`] pair's section.
+fn any_off_perp_section(
+    round: &CylindricalSurface,
+    hole: &CylindricalSurface,
+    curves: &[IntersectionCurve],
+    scale: f64,
+) -> bool {
+    curves.iter().any(|c| {
+        let (t0, t1) = c.curve.domain();
+        let n = 8 * c.points.len();
+        #[allow(clippy::cast_precision_loss)]
+        let mut along = (0..=n).map(|i| {
+            ParametricCurve::evaluate(&c.curve, (t1 - t0).mul_add(i as f64 / n as f64, t0))
+        });
+        c.points
+            .iter()
+            .map(|ip| ip.point)
+            .chain(&mut along)
+            .any(|p| perp_distance(round, hole, p, scale) > CYL_CYL_FIT_TARGET)
+    })
+}
+
+/// The hammer pair with its hole raised or lowered `lift` against the
+/// round's crest (a touch at `lift = 0`), at scales `1e-2` to `1e2`, both
+/// origins moved `±30 000` along their axes. Read about the stored origins
+/// (as on `main`), a bounded call's sampled sections there are up to
+/// `1.2e-3` off the section, or refused, as the placement's rounding falls;
+/// read about the closest points they are the pair's own readings at its
+/// section, which near tangency can miss it as far. Held to the section,
+/// every such reading, in either order and form, and every algebraic answer
+/// a bounded call returns, lies within the fit target of the section or is
+/// refused: no placement adds a reading off the section, and some readings
+/// `main` returned off it are now on it or refused.
+#[test]
+fn far_bounded_readings_add_no_reading_off_the_section() {
+    let lifts = [
+        1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 0.0, -1e-10, -1e-8, -1e-6, -1e-4, -1e-3,
+    ];
+    let wide = Some([Some((-1e9, 1e9)), Some((-1e9, 1e9))]);
+    let (mut main_off, mut read) = (0, 0);
+    for k in [1e-2, 1.0, 1e2] {
+        for lift in lifts {
+            for shift in [30_000.0, -30_000.0] {
+                let (round, hole) = placed_perp_pair(
+                    k,
+                    59.5f64.mul_add(k, lift * k),
+                    (41.0f64.mul_add(k, shift), 17.0f64.mul_add(k, -shift)),
+                    false,
+                );
+                assert!(cylinder_section_anchor(&round, &hole).is_some());
+                for (a, b) in [(&round, &hole), (&hole, &round)] {
+                    for fit in [CylCylFit::Direct, CylCylFit::Stable] {
+                        let what = format!("k {k}, lift {lift:e}, shift {shift}, {fit:?}");
+                        if let Some(curves) = sample_cylinder_cylinder(a, b, fit, wide).unwrap() {
+                            read += 1;
+                            assert!(
+                                !any_off_perp_section(&round, &hole, &curves, k),
+                                "{what}: a reading off the section"
+                            );
+                        }
+                        if with_stored_origins(|| sample_cylinder_cylinder(a, b, fit, wide))
+                            .unwrap()
+                            .is_some_and(|c| any_off_perp_section(&round, &hole, &c, k))
+                        {
+                            main_off += 1;
+                        }
+                    }
+                    if let Some(curves) = try_algebraic_intersection(
+                        &AnalyticSurface::Cylinder(a),
+                        &AnalyticSurface::Cylinder(b),
+                        Some((-1e9, 1e9)),
+                        Some((-1e9, 1e9)),
+                    )
+                    .unwrap()
+                    {
+                        assert!(
+                            !any_off_perp_section(&round, &hole, &curves, k),
+                            "k {k}, lift {lift:e}, shift {shift}: a bounded answer off the section"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // The family reaches both: readings kept on the section, and stored-origin
+    // readings off it.
+    assert!(read > 0 && main_off > 0, "read {read}, main off {main_off}");
+}
+
+/// Wherever the stored origins' rounding stays within a sixteenth of the
+/// clamp, and for every unbounded call wherever the origins lie, the
+/// sampler reads exactly as before the closest-point form: the hammer pair
+/// touching and either side of the touch, the drill touching a fillet's
+/// cylinder (#1739's tangent holes) and a drill at and either side of
+/// internal tangency with a bar (the cross-drill breakout family), in both
+/// orders and forms, bit for bit, through the sampler and the algebraic
+/// answer of bounded and unbounded calls.
+#[test]
+fn readings_about_the_stored_origins_are_unchanged() {
+    let mut pairs = vec![
+        (
+            cyl([35.0, 10.0, -10.0], [0.0, 0.0, 1.0], 3.0),
+            cyl([36.0, 0.0, 6.0], [0.0, 1.0, 0.0], 4.0),
+            true,
+        ),
+        // Far along the axes: the stored origins cost the clamp its
+        // digits, but an unbounded call reads them as it always has.
+        (
+            cyl([35.0, 10.0, -30_010.0], [0.0, 0.0, 1.0], 3.0),
+            cyl([36.0, 30_000.0, 6.0], [0.0, 1.0, 0.0], 4.0),
+            false,
+        ),
+    ];
+    for r in [6.999, 7.0, 7.001] {
+        pairs.push((
+            cyl([-30.0, 0.0, 0.0], [1.0, 0.0, 0.0], 10.0),
+            cyl([0.0, 3.0, -30.0], [0.0, 0.0, 1.0], r),
+            true,
+        ));
+    }
+    for lift in [1e-6, 1e-9, 0.0, -1e-9, -1e-6] {
+        let (round, hole) = hammer_pair(lift);
+        pairs.push((round, hole, true));
+    }
+    let band = Some([Some((-100.0, 100.0)), Some((-100.0, 100.0))]);
+    for (c1, c2, ordinary) in &pairs {
+        assert_eq!(cylinder_section_anchor(c1, c2).is_none(), *ordinary);
+        for (a, b) in [(c1, c2), (c2, c1)] {
+            for fit in [CylCylFit::Direct, CylCylFit::Stable] {
+                let main = with_stored_origins(|| sample_cylinder_cylinder(a, b, fit, None));
+                let unbounded = sample_cylinder_cylinder(a, b, fit, None);
+                assert_eq!(format!("{unbounded:?}"), format!("{main:?}"));
+                if *ordinary {
+                    let bounded = sample_cylinder_cylinder(a, b, fit, band);
+                    assert_eq!(format!("{bounded:?}"), format!("{main:?}"));
+                }
+            }
+            let algebraic = |ranges: Option<(f64, f64)>| {
+                format!(
+                    "{:?}",
+                    try_algebraic_intersection(
+                        &AnalyticSurface::Cylinder(a),
+                        &AnalyticSurface::Cylinder(b),
+                        ranges,
+                        ranges,
+                    )
+                )
+            };
+            assert_eq!(algebraic(None), with_stored_origins(|| algebraic(None)));
+            if *ordinary {
+                let range = Some((-100.0, 100.0));
+                assert_eq!(algebraic(range), with_stored_origins(|| algebraic(range)));
+            }
+        }
+    }
 }
