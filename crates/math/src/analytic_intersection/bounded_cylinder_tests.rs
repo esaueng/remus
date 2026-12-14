@@ -245,6 +245,18 @@ fn assert_exact(
     c2: &CylindricalSurface,
     curves: &[IntersectionCurve],
 ) -> f64 {
+    assert_exact_in(c1, c2, [BAND, BAND], 0.2, curves)
+}
+
+/// [`assert_exact`] over `bands` (on `c1`, then `c2`), section points
+/// within `margin` of a band edge left out of the coverage check.
+fn assert_exact_in(
+    c1: &CylindricalSurface,
+    c2: &CylindricalSurface,
+    bands: [(f64, f64); 2],
+    margin: f64,
+    curves: &[IntersectionCurve],
+) -> f64 {
     let oracle = SectionOracle::new(c1, c2);
     let tol = CYL_CYL_FIT_TARGET;
     let mut worst = 0.0f64;
@@ -267,10 +279,10 @@ fn assert_exact(
         {
             let d = oracle.distance(p);
             assert!(d <= tol, "curve point {p:?} lies {d:e} off the section");
-            for c in [c1, c2] {
+            for (c, band) in [c1, c2].into_iter().zip(bands) {
                 let v = height(c, p);
                 assert!(
-                    (BAND.0 - tol..=BAND.1 + tol).contains(&v),
+                    (band.0 - tol..=band.1 + tol).contains(&v),
                     "curve point {p:?} outside a band"
                 );
             }
@@ -278,7 +290,6 @@ fn assert_exact(
         }
         dense.push(evals);
     }
-    let reach = 0.2;
     let to_curves = |s: Point3| {
         let mut best = f64::INFINITY;
         for (c, evals) in curves.iter().zip(&dense) {
@@ -306,9 +317,9 @@ fn assert_exact(
     for k in 0..4000 {
         let u = TAU * f64::from(k) / 4000.0;
         for s in oracle.at(u) {
-            let inside = [c1, c2].iter().all(|c| {
+            let inside = [c1, c2].into_iter().zip(bands).all(|(c, band)| {
                 let v = height(c, s);
-                v > BAND.0 + reach && v < BAND.1 - reach
+                v > band.0 + margin && v < band.1 - margin
             });
             if inside {
                 let d = to_curves(s);
@@ -420,5 +431,182 @@ fn unbounded_result_is_unchanged() {
             let unbounded = intersect_analytic_analytic(sa, sb, 32);
             assert_eq!(format!("{unbounded:?}"), format!("{expected:?}"));
         }
+    }
+}
+
+/// What the bounded call returned before any qualification: the algebraic
+/// reading, or else the marcher's section.
+fn unqualified(
+    a: &CylindricalSurface,
+    b: &CylindricalSurface,
+) -> Result<Vec<IntersectionCurve>, MathError> {
+    let (sa, sb) = (AnalyticSurface::Cylinder(a), AnalyticSurface::Cylinder(b));
+    match try_algebraic_intersection(&sa, &sb, Some(BAND), Some(BAND)) {
+        Ok(Some(curves)) => Ok(curves),
+        Err(e) => Err(e),
+        Ok(None) => {
+            let hint = VRangeHint::from_width(Some(BAND));
+            march_analytic_section(&sa, &sb, 32, hint, hint).map(|m| m.curves)
+        }
+    }
+}
+
+/// Axes at sine `9e-7`, the second through `(0, 2e-5, 0)`: both algebraic
+/// readings decline and the marcher finds nothing, yet the section crosses
+/// both bands (at `z = 0` near `x = ±5`, `y ≈ 9.49e-6`). Never an empty
+/// result: exact or refused, in either order.
+#[test]
+fn near_parallel_section_is_never_dropped() {
+    let (c1, c2) = pair(9e-7, 2e-5, 5.0f64.next_up());
+    let oracle = SectionOracle::new(&c1, &c2);
+    let inside = [0.0, std::f64::consts::PI]
+        .iter()
+        .flat_map(|&u| oracle.at(u))
+        .any(|p| {
+            [&c1, &c2]
+                .iter()
+                .all(|c| (BAND.0..=BAND.1).contains(&height(c, p)))
+        });
+    assert!(inside, "the oracle's section must cross both bands");
+    for (a, b) in [(&c1, &c2), (&c2, &c1)] {
+        match bounded(a, b) {
+            Ok(curves) => {
+                assert_exact(&c1, &c2, &curves);
+            }
+            Err(MathError::ConvergenceFailure { .. }) => {}
+            Err(e) => panic!("unexpected error {e:?}"),
+        }
+    }
+}
+
+/// Axes at sine `0.01`, the second through `(0, 1e-4, 0)`: the marcher's
+/// two branches are accurate, but their single-arc radius (about `0.156`)
+/// is under the longest step the marcher allows (`0.16`). Their actual
+/// steps are far shorter, so both are kept unchanged, in either order.
+#[test]
+fn accurate_branches_are_kept_by_their_own_steps() {
+    let (c1, c2) = pair(0.01, 1e-4, 5.0f64.next_up());
+    for (a, b) in [(&c1, &c2), (&c2, &c1)] {
+        let curves = bounded(a, b).unwrap();
+        assert_eq!(curves.len(), 2);
+        assert_eq!(
+            format!("{curves:?}"),
+            format!("{:?}", unqualified(a, b).unwrap())
+        );
+        let worst = assert_exact(&c1, &c2, &curves);
+        assert!(worst <= CYL_CYL_FIT_TARGET, "worst {worst:e}");
+    }
+}
+
+/// Parallel axes (to rounding) are left to the marcher as before, and a
+/// near-parallel pair whose section misses the bands stays empty: each
+/// result is the unqualified one, bit for bit.
+#[test]
+fn parallel_and_empty_controls_are_unchanged() {
+    let z = |o: [f64; 3], a: [f64; 3], r: f64| (cyl([0.0; 3], [0.0, 0.0, 1.0], 5.0), cyl(o, a, r));
+    let cases = [
+        z([20.0, 0.0, 0.0], [0.0, 0.0, 1.0], 5.0),
+        z([3.0, 0.0, 0.0], [0.0, 0.0, 1.0], 5.0),
+        z([10.0, 0.0, 0.0], [0.0, 0.0, 1.0], 5.0),
+        z([0.0; 3], [0.0, 0.0, 1.0], 5.0),
+        z([0.0; 3], [1e-17, 0.0, 1.0], 5.0),
+        pair(9e-7, 2.0, 2.0),
+    ];
+    for (c1, c2) in &cases {
+        for (a, b) in [(c1, c2), (c2, c1)] {
+            assert_eq!(
+                format!("{:?}", bounded(a, b)),
+                format!("{:?}", unqualified(a, b))
+            );
+        }
+    }
+    let (c1, c2) = pair(9e-7, 2.0, 2.0);
+    assert!(bounded(&c1, &c2).unwrap().is_empty());
+}
+
+/// The marched section of `a` and `b` over their bands.
+fn marched(
+    a: &CylindricalSurface,
+    b: &CylindricalSurface,
+    band_a: (f64, f64),
+    band_b: (f64, f64),
+) -> MarchedSection {
+    march_analytic_section(
+        &AnalyticSurface::Cylinder(a),
+        &AnalyticSurface::Cylinder(b),
+        32,
+        VRangeHint::from_width(Some(band_a)),
+        VRangeHint::from_width(Some(band_b)),
+    )
+    .unwrap()
+}
+
+/// Bands trimmed through the section, and narrower than two march steps
+/// (`0.32`): the accurate crossing of
+/// [`accurate_branches_are_kept_by_their_own_steps`] (its section within
+/// `0.03` of both bands' middles) cut by a trim at `0.02`, and a crossing
+/// at sine `0.05` over bands `0.2` and `0.24` wide, marched in four
+/// branches (the qualification read directly: an algebraic reading answers
+/// that pair). Each marched section is kept exact, in either order; with
+/// any one branch left out, or all of them, the rest is refused, so no
+/// search domain is shrunk around a trim or a narrow band.
+#[test]
+fn trimmed_and_narrow_bands_keep_every_branch() {
+    let cases = [
+        ((0.01, 1e-4), [BAND, (-1.0, 0.02)]),
+        ((0.01, 1e-4), [BAND, BAND]),
+        ((0.05, 1e-3), [(-0.3, 0.3), (-0.1, 0.1)]),
+        ((0.05, 1e-3), [(-0.12, 0.12), BAND]),
+    ];
+    for ((s, dy), bands) in cases {
+        let (c1, c2) = pair(s, dy, 5.0f64.next_up());
+        for swap in [false, true] {
+            let (a, b, band_a, band_b) = if swap {
+                (&c2, &c1, bands[1], bands[0])
+            } else {
+                (&c1, &c2, bands[0], bands[1])
+            };
+            let m = marched(a, b, band_a, band_b);
+            assert!(m.curves.len() >= 2, "{bands:?}: {} curves", m.curves.len());
+            let qualify = |curves: &[IntersectionCurve]| {
+                qualify_bounded_cylinder_section(a, b, curves, m.v_range_a, m.v_range_b, m.reach)
+            };
+            assert!(qualify(&m.curves).is_ok(), "{bands:?} swap {swap}: refused");
+            assert_exact_in(&c1, &c2, bands, m.reach, &m.curves);
+            for k in 0..m.curves.len() {
+                let mut kept = m.curves.clone();
+                kept.remove(k);
+                assert!(
+                    qualify(&kept).is_err(),
+                    "{bands:?}: branch {k} dropped silently"
+                );
+            }
+            assert!(qualify(&[]).is_err(), "{bands:?}: empty section accepted");
+        }
+    }
+}
+
+/// A hole's wall touching a perpendicular round's crest on the hole face's
+/// trim (the hammer holder's opening): the radius-3 wall's top meets the
+/// radius-15 wall's top at `(−17, 21.5, 62.5)`, on the edge `y = 21.5` of
+/// the hole's band, where the section's two branches meet at a tangency.
+/// The marched section is kept unchanged, in either order.
+#[test]
+fn tangency_on_a_trim_keeps_the_marched_section() {
+    let round = cyl([41.0, 21.5, 47.5], [-1.0, 0.0, 0.0], 15.0);
+    let hole = cyl([-17.0, 17.0, 59.5], [0.0, -1.0, 0.0], 3.0);
+    let (band_round, band_hole) = ((56.0, 59.0), (-17.5, -4.5));
+    for (a, b, band_a, band_b) in [
+        (&round, &hole, band_round, band_hole),
+        (&hole, &round, band_hole, band_round),
+    ] {
+        let (sa, sb) = (AnalyticSurface::Cylinder(a), AnalyticSurface::Cylinder(b));
+        let alg = try_algebraic_intersection(&sa, &sb, Some(band_a), Some(band_b));
+        assert!(matches!(alg, Ok(None)), "the pair must reach the marcher");
+        let m = marched(a, b, band_a, band_b);
+        assert!(!m.curves.is_empty());
+        let result =
+            intersect_analytic_analytic_bounded(sa, sb, 32, Some(band_a), Some(band_b)).unwrap();
+        assert_eq!(format!("{result:?}"), format!("{:?}", m.curves));
     }
 }
