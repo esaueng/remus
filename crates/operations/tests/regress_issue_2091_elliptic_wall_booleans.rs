@@ -1046,3 +1046,206 @@ fn a_seam_without_an_authoritative_domain_is_declined_first() {
     assert!(topo.edge(seam).unwrap().strict_domain().is_err());
     assert!(nurbs_trim_steps_across_period(&topo, side).unwrap());
 }
+
+/// A cylinder of radius 1000 and height 0.015 whose side face is put on a
+/// unit-range NURBS carrier twice as tall as the side reaches either way
+/// (`CylindricalSurface::to_nurbs(−0.03, 0.03)`), its frame's reference
+/// direction turned `seam_turn` about the axis from the side's own seam
+/// ruling, keeping the side's rims and seam, the seam ruling then split
+/// into `segments` lines used each way, and the solid placed by `place`.
+fn band_on_a_taller_carrier(
+    place: Mat4,
+    seam_turn: f64,
+    segments: usize,
+) -> (Topology, SolidId, FaceId) {
+    use remus_math::surfaces::CylindricalSurface;
+    use remus_topology::edge::{Edge, EdgeCurve};
+    use remus_topology::vertex::Vertex;
+    let mut topo = Topology::new();
+    let solid = make_cylinder(&mut topo, 1000.0, 0.015).unwrap();
+    let carrier = CylindricalSurface::with_ref_dir(
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        1000.0,
+        Vec3::new(seam_turn.cos(), seam_turn.sin(), 0.0),
+    )
+    .unwrap()
+    .to_nurbs(-0.03, 0.03)
+    .unwrap();
+    let side = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&f| matches!(topo.face(f).unwrap().surface(), FaceSurface::Cylinder(_)))
+        .unwrap();
+    topo.face_mut(side)
+        .unwrap()
+        .set_surface(FaceSurface::Nurbs(carrier));
+    if segments > 1 {
+        let stored = topo
+            .wire(topo.face(side).unwrap().outer_wire())
+            .unwrap()
+            .clone();
+        let seam = stored
+            .edges()
+            .iter()
+            .map(OrientedEdge::edge)
+            .find(|&e| matches!(topo.edge(e).unwrap().curve(), EdgeCurve::Line))
+            .unwrap();
+        let (a, b) = {
+            let edge = topo.edge(seam).unwrap();
+            (edge.start(), edge.end())
+        };
+        let (pa, pb) = (
+            topo.vertex(a).unwrap().point(),
+            topo.vertex(b).unwrap().point(),
+        );
+        let mut vertices = vec![a];
+        for k in 1..segments {
+            #[allow(clippy::cast_precision_loss)]
+            let t = k as f64 / segments as f64;
+            vertices.push(topo.add_vertex(Vertex::new(pa + (pb - pa) * t, 1e-7)));
+        }
+        vertices.push(b);
+        let pieces: Vec<_> = vertices
+            .windows(2)
+            .map(|w| topo.add_edge(Edge::new(w[0], w[1], EdgeCurve::Line)))
+            .collect();
+        let mut uses = Vec::new();
+        for oriented in stored.edges() {
+            if oriented.edge() != seam {
+                uses.push(*oriented);
+            } else if oriented.is_forward() {
+                uses.extend(pieces.iter().map(|&e| OrientedEdge::new(e, true)));
+            } else {
+                uses.extend(pieces.iter().rev().map(|&e| OrientedEdge::new(e, false)));
+            }
+        }
+        let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+        topo.set_face_boundary_wires(side, wire, vec![]).unwrap();
+    }
+    transform_solid(&mut topo, solid, &place).unwrap();
+    (topo, solid, side)
+}
+
+/// The re-check of d498eec7: the side of a radius-1000 cylinder 0.015 tall
+/// on a carrier reaching 0.03 past it either way, its rims and paired seam
+/// kept, placed by `T(1e6, −1e6, 5e5) · Rx(0.6) · Rz(−0.3)` and not, as
+/// built and with `v`, wires and orientation reversed together. Its seam
+/// samples all read `u = 0`, so the rule's outline runs back across the
+/// chart from each rim's end: placed, it encloses a sliver and the rule read
+/// the side as empty (`solid_volume` 15707.96355 and 15707.96363 reversed,
+/// a third of the solid); unplaced, it collapses and the rule integrated
+/// the window it spans, `u ∈ [0, 0.992]` (2.1e-6 short). The certificate,
+/// which compared seam neighbours with an image instead of the rule's
+/// samples, passed both. It now reads the rule's own outline and window and
+/// declines the side, whose closed mesh reads the solid to 6.2e-7.
+#[test]
+fn a_band_on_a_taller_carrier_is_read_whole_or_declined() {
+    use remus_check::properties::face_integrator::nurbs_trim_steps_across_period;
+    let exact = std::f64::consts::PI * 1e6 * 0.015;
+    let turn = Mat4::rotation_x(0.6) * Mat4::rotation_z(-0.3);
+    for (label, place) in [
+        ("placed", Mat4::translation(1e6, -1e6, 5e5) * turn),
+        ("unplaced", Mat4::identity()),
+    ] {
+        for reverse in [false, true] {
+            let (mut topo, solid, _) = band_on_a_taller_carrier(place, 0.0, 1);
+            if reverse {
+                reverse_wall_parameterization(&mut topo, solid);
+            }
+            let (side, _) = nurbs_wall(&topo, solid);
+            assert!(
+                remus_operations::validate::validate_solid(&topo, solid)
+                    .unwrap()
+                    .is_valid(),
+                "{label}, reversed {reverse}: the fixture is a valid solid"
+            );
+            assert!(
+                nurbs_trim_steps_across_period(&topo, side).unwrap(),
+                "{label}, reversed {reverse}: the rule's reading is not the band"
+            );
+            let volume = solid_volume(&topo, solid, 1e-3).unwrap();
+            assert!(
+                relative(volume, exact) <= 1e-5,
+                "{label}, reversed {reverse}: solid_volume {volume}, expected {exact}"
+            );
+        }
+    }
+}
+
+/// The same band with its carrier's seam turned 0.3 into the rims, so the
+/// rims cross it: the certificate declines the side, and the closed mesh
+/// reads the solid to 6.2e-7 (main, c54111273, read 47111.48, 2.6e-4 short).
+/// With the stored seam ruling split into 2048 lines, past the rule's
+/// 4096-point trim budget once used each way, it is declined before any
+/// reading (re-check of d498eec7); that solid's volume is the ignored ready
+/// repro below.
+#[test]
+fn a_seam_turned_into_the_rims_is_declined() {
+    use remus_check::properties::face_integrator::nurbs_trim_steps_across_period;
+    let exact = std::f64::consts::PI * 1e6 * 0.015;
+    for segments in [1, 2048] {
+        let (topo, solid, side) = band_on_a_taller_carrier(Mat4::identity(), 0.3, segments);
+        assert!(
+            nurbs_trim_steps_across_period(&topo, side).unwrap(),
+            "{segments} pieces"
+        );
+        if segments == 1 {
+            let volume = solid_volume(&topo, solid, 1e-3).unwrap();
+            assert!(
+                relative(volume, exact) <= 1e-5,
+                "solid_volume {volume}, expected {exact}"
+            );
+        }
+    }
+}
+
+/// The band with its seam ruling in 1000 or 2048 lines meshes watertight
+/// at 0.001 yet `solid_volume` reads 40660.82 and 40660.71 (40650.19 with
+/// the carrier's seam on the ruling), 13.7 % short, bit for bit as main
+/// (c54111273) and d498eec7 read it: the face integral is declined (past the
+/// trim budget, or across the turned seam) and the mesh path misreads it.
+#[test]
+#[ignore = "ready repro: a seam ruling in many pieces measures 13.7 % short on the mesh path, as on main"]
+fn a_seam_ruling_in_many_pieces_measures_its_solid() {
+    let exact = std::f64::consts::PI * 1e6 * 0.015;
+    for (turn, segments) in [(0.3, 1000), (0.3, 2048), (0.0, 2048)] {
+        let (topo, solid, _) = band_on_a_taller_carrier(Mat4::identity(), turn, segments);
+        let volume = solid_volume(&topo, solid, 1e-3).unwrap();
+        assert!(
+            relative(volume, exact) <= 1e-5,
+            "turn {turn}, {segments} pieces: solid_volume {volume}, expected {exact}"
+        );
+    }
+}
+
+/// The certificate's work on the turned-seam band, by the trimmed rule's
+/// projections: a face past the rule's trim budget (its ruling in 2048 or
+/// 8192 pieces, each used twice, beside 256 rim samples) is declined before
+/// any, where d498eec7 projected every sample and scanned the edge uses and
+/// seam runs pairwise (109 ms and 861 ms in a debug build, against 0.13 ms
+/// now); within the budget it projects each sample of the rule's outline
+/// once, one per line use and 128 per rim, never more than the budget.
+#[cfg(feature = "perf-counters")]
+#[test]
+fn scaling_seam_certificate_work_is_bounded_by_the_trim_budget() {
+    use remus_check::properties::face_integrator::nurbs_trim_steps_across_period;
+    for (segments, projections) in [(1, 2 + 256), (1000, 2000 + 256), (1900, 3800 + 256)] {
+        let (topo, _, side) = band_on_a_taller_carrier(Mat4::identity(), 0.3, segments);
+        let _ = remus_check::perf::take_nurbs_trim_projections();
+        assert!(nurbs_trim_steps_across_period(&topo, side).unwrap());
+        let taken = remus_check::perf::take_nurbs_trim_projections();
+        assert_eq!(taken, projections, "{segments} pieces");
+        assert!(taken <= 4096, "{segments} pieces");
+    }
+    for segments in [2048, 8192] {
+        let (topo, _, side) = band_on_a_taller_carrier(Mat4::identity(), 0.3, segments);
+        let _ = remus_check::perf::take_nurbs_trim_projections();
+        assert!(nurbs_trim_steps_across_period(&topo, side).unwrap());
+        assert_eq!(
+            remus_check::perf::take_nurbs_trim_projections(),
+            0,
+            "{segments} pieces"
+        );
+    }
+}

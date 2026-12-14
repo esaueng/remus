@@ -463,50 +463,51 @@ pub(crate) fn integrate_face_fixed_volume_flux_about(
 /// Whether the trimmed rule would misread a NURBS face closed in `u` on a
 /// parameter range other than `2π` across its carrier's parameter seam.
 ///
-/// The rule lifts a periodic trim's `u` with a `2π` unwrap, which an
-/// angular carrier satisfies and a unit-range spline does not: a boundary
-/// running from `u = 0.97` through the seam to `0.03` is read as running
-/// back across the whole chart, and a step of more than `π` is lifted by
-/// `2π` whatever the period. This reads every wire exactly as the rule does
-/// (its sampler, `TRIM_SAMPLES` per edge, and its projection
-/// `NurbsTrimProjector`; an iso edge the rule lays down as a chord between
-/// its two ends is read along its samples instead, which the chord follows
-/// in the chart) and returns `true`, declining the face, unless:
+/// The rule lifts a periodic trim's `u` with a `2π` unwrap and reads
+/// wrapping outlines over `2π` windows, which an angular carrier satisfies
+/// and a unit-range spline does not: a boundary running from `u = 0.97`
+/// through the seam to `0.03` is read as running back across the whole
+/// chart. This takes the rule's own reading of the face (its sampler,
+/// `TRIM_SAMPLES` per edge, its projection `NurbsTrimProjector`, its
+/// outline and unwrapping, and the branch `trimmed_branch` it integrates
+/// by) and returns `false`, accepting the face, only where that reading is
+/// the face:
 ///
-/// * every sample has a foot within the seam reach of it, the tolerance
-///   contract: the projection's own linear tolerance, plus the largest
-///   tolerance any of the face's edges and vertices states (an edge lies on
-///   its face within it), plus 64 roundings of the sample's largest
-///   coordinate (so a part far from the origin widens it as its coordinates
-///   lose digits). A foot further off is a stationary point other than the
-///   nearest, whose `u` is not the boundary's;
-/// * every two neighbouring samples, read round the closed wire, that lie
-///   further than the seam reach from the carrier's seam ruling are at most
-///   half the period (or `π`, if less) apart in raw `u`: a boundary that
-///   crosses the seam, inside an edge or at a vertex between two, steps
-///   across the chart there;
-/// * every sample within the seam reach of the ruling, which projects to
-///   either image of it, lies on a seam edge the face uses exactly once each
-///   way (a band's closing seam, the periodic shaft of
-///   `periodic_shaft_measurement`) or is one of that edge's two ends; the
-///   two uses read every pair of corresponding samples on the same image,
-///   so they cancel in the rule's reading whichever image that is; and each
-///   run of such samples joins neighbours that both lie within half the
-///   period of one image. Any other sample on the seam (a boundary touching
-///   it, a vertex where a rim split at the seam, an edge along it used once)
-///   is ambiguous, and declines the face.
+/// * every foot the rule reads lies within the seam reach of its sample,
+///   the tolerance contract (`seam_reach`): a foot further off is a
+///   stationary point other than the nearest, whose `u` is not the
+///   boundary's;
+/// * read as a trimmed window, the outline and every hole the rule keeps
+///   (it must keep every inner wire) step at most half the period, or `π`
+///   if less, between every two neighbouring samples round each loop, the
+///   closing step included, and span at most `π` in `u`, so that neither
+///   the rule's `2π` unwrap nor its abscissa wrapping moves any of them:
+///   the loops it trims by are the face's, in the carrier's own chart. A
+///   boundary that crosses the seam, inside an edge, at a vertex or along a
+///   seam edge read on the far image, steps across the chart there;
+/// * read as a collapsed outline (no enclosed area, so the rule integrates
+///   its window), the face is the whole band between two rims: no inner
+///   wire, the window exactly the carrier's period in `u` and inside its
+///   domain in `v`, and every edge of the outer wire either a seam edge
+///   (every sample within the seam reach of the carrier's seam ruling, used
+///   exactly once each way) or a rim edge lying within the reach of the
+///   window's bottom or top iso line, the edges on each line going once
+///   round the period, the two lines opposite ways (the periodic shaft of
+///   `periodic_shaft_measurement`, whose seam samples read either image).
 ///
-/// A wider reach only declines more faces. A sample misread on the wrong
-/// image just outside the reach is caught by the step test, since its
-/// neighbours lie on the other.
+/// Every other reading of such a face, which reads `2π` windows, declines
+/// it.
 ///
-/// Every edge must first have an authoritative domain
-/// ([`remus_topology::edge::Edge::strict_domain`]); an edge without one
-/// declines the face before any reading that rests on its span. A face the
-/// rule integrates as its whole parameter rectangle (complete, iso-bounded,
-/// or a full-turn band), which reads no trim, then returns `false`, as does
-/// any face that is not a NURBS face closed in `u` on a range other than
-/// `2π`.
+/// Before reading, the face must fit the rule's own trim-point budget
+/// (beyond which the rule refuses it, so this declines it without reading)
+/// and every edge must have an authoritative domain
+/// ([`remus_topology::edge::Edge::strict_domain`]); a face the rule
+/// integrates as its whole parameter rectangle (complete, iso-bounded, or a
+/// full-turn band), which reads no trim, then returns `false`, as does any
+/// face that is not a NURBS face closed in `u` on a range other than `2π`.
+/// A carrier also closed in `v` declines. The work before the reading is
+/// linear in the face's edge uses, and the reading itself is the rule's,
+/// bounded by its budget.
 ///
 /// # Errors
 ///
@@ -525,16 +526,32 @@ pub fn nurbs_trim_steps_across_period(topo: &Topology, face: FaceId) -> Result<b
     if (period - std::f64::consts::TAU).abs() <= 1e-12 {
         return Ok(false);
     }
+    // The rule refuses a face past its trim budget before any reading; so
+    // does this, before any work beyond counting the edge uses.
+    if check_trim_point_budget(topo, face_data).is_err() {
+        return Ok(true);
+    }
     let wires: Vec<_> = std::iter::once(face_data.outer_wire())
         .chain(face_data.inner_wires().iter().copied())
         .collect();
-    // Parameter authority first, so neither the rectangle readings below
-    // nor the samples rest on a span the topology has not established.
+    // Parameter authority next, so neither the rectangle readings below nor
+    // the samples rest on a span the topology has not established. The
+    // tolerance the boundary states, and how often each edge is used each
+    // way, in the same pass.
+    let mut stated = remus_math::tolerance::Tolerance::new().linear;
+    let mut uses: remus_math::det_hash::DetHashMap<remus_topology::edge::EdgeId, [usize; 2]> =
+        remus_math::det_hash::DetHashMap::default();
     for &wire in &wires {
         for oriented in topo.wire(wire)?.edges() {
-            if topo.edge(oriented.edge())?.strict_domain().is_err() {
+            let edge = topo.edge(oriented.edge())?;
+            if edge.strict_domain().is_err() {
                 return Ok(true);
             }
+            stated = stated
+                .max(edge.tolerance().unwrap_or(0.0))
+                .max(topo.vertex(edge.start())?.tolerance())
+                .max(topo.vertex(edge.end())?.tolerance());
+            uses.entry(oriented.edge()).or_default()[usize::from(!oriented.is_forward())] += 1;
         }
     }
     if natural_rectangle::is_complete(topo, face, s)?
@@ -543,146 +560,128 @@ pub fn nurbs_trim_steps_across_period(topo: &Topology, face: FaceId) -> Result<b
     {
         return Ok(false);
     }
-    // The tolerance the face's boundary states, and the edges it uses once
-    // each way (a seam).
-    let mut stated = remus_math::tolerance::Tolerance::new().linear;
-    let mut uses: Vec<(remus_topology::edge::EdgeId, [usize; 2])> = Vec::new();
-    for &wire in &wires {
-        for oriented in topo.wire(wire)?.edges() {
-            let edge = topo.edge(oriented.edge())?;
-            stated = stated
-                .max(edge.tolerance().unwrap_or(0.0))
-                .max(topo.vertex(edge.start())?.tolerance())
-                .max(topo.vertex(edge.end())?.tolerance());
-            let way = usize::from(!oriented.is_forward());
-            if let Some((_, counts)) = uses.iter_mut().find(|(id, _)| *id == oriented.edge()) {
-                counts[way] += 1;
-            } else {
-                let mut counts = [0, 0];
-                counts[way] = 1;
-                uses.push((oriented.edge(), counts));
-            }
-        }
+    if s.is_periodic_v() {
+        return Ok(true);
     }
-    let used_each_way_once = |id| uses.iter().any(|&(e, counts)| e == id && counts == [1, 1]);
-    let mut loops = vec![(
-        face_data.outer_wire(),
-        crate::util::wire_polygon_curve_sampled_with_junctions(
-            topo,
-            face_data.outer_wire(),
-            TRIM_SAMPLES,
-            TRIM_SAMPLES,
-            &[],
-        )?,
-    )];
-    // Each hole the rule reads, with its own wire (a hole sampled to fewer
-    // than three points is left out by the rule and here alike).
-    loops.extend(
-        crate::util::face_hole_polygons_curve_sampled_with_junctions(
-            topo,
-            face,
-            TRIM_SAMPLES,
-            TRIM_SAMPLES,
-        )?,
-    );
-    let projector = NurbsTrimProjector::new(s);
-    let projection = remus_math::tolerance::Tolerance::new().linear;
+    let projector = NurbsTrimProjector::audited(s, stated);
+    let ((u_range, v_range), uv) = nurbs_trimmed_reading(topo, face, s, &projector)?;
+    if projector.audit_failed() {
+        return Ok(true);
+    }
     let step_limit = (0.5 * period).min(std::f64::consts::PI);
-    // Samples of each seam use, in the order the wire runs it, ends included.
-    let mut seam_runs: Vec<(remus_topology::edge::EdgeId, bool, Vec<f64>)> = Vec::new();
-    for (wire, (points, junctions)) in loops {
-        let edges = topo.wire(wire)?.edges();
-        let n = points.len();
-        if n == 0 || junctions.len() != edges.len() || junctions.first() != Some(&0) {
-            return Ok(true);
-        }
-        // `(u, on the seam)` for every sample.
-        let mut read = Vec::with_capacity(n);
-        for p in points {
-            let Some(foot) = projector.project(p) else {
-                return Ok(true);
-            };
-            let magnitude = p.x().abs().max(p.y().abs()).max(p.z().abs());
-            let reach = projection + stated + 64.0 * f64::EPSILON * magnitude;
-            // A NaN distance is no foot either.
-            if foot.distance.is_nan() || foot.distance > reach {
+    match trimmed_branch(&uv, false) {
+        TrimmedBranch::Boundary => {
+            if uv.pockets.len() != face_data.inner_wires().len() || !uv.bands.is_empty() {
                 return Ok(true);
             }
-            read.push((foot.u, (p - s.evaluate(u0, foot.v)).length() <= reach));
-        }
-        // Which samples a seam use owns: its own and its end, the next
-        // edge's first.
-        let mut owned = vec![false; n];
-        for (j, oriented) in edges.iter().enumerate() {
-            let first = junctions[j];
-            let next = junctions.get(j + 1).copied().unwrap_or(n);
-            if next <= first || next > n {
-                return Ok(true);
-            }
-            let span: Vec<usize> = (first..=next).map(|i| i % n).collect();
-            if used_each_way_once(oriented.edge()) && span.iter().all(|&i| read[i].1) {
-                for &i in &span {
-                    owned[i] = true;
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for loop_ in std::iter::once(&uv.boundary).chain(&uv.pockets) {
+                let points = &loop_.points;
+                let n = points.len();
+                for (i, p) in points.iter().enumerate() {
+                    if (points[(i + 1) % n].x() - p.x()).abs() > step_limit {
+                        return Ok(true);
+                    }
+                    lo = lo.min(p.x());
+                    hi = hi.max(p.x());
                 }
-                seam_runs.push((
-                    oriented.edge(),
-                    oriented.is_forward(),
-                    span.iter().map(|&i| read[i].0).collect(),
-                ));
             }
+            Ok(!(u0 <= lo && hi <= u1 && hi - lo <= std::f64::consts::PI))
         }
-        if (0..n).any(|i| read[i].1 && !owned[i]) {
-            return Ok(true);
-        }
-        // Off-seam neighbours step less than half the period; each run on
-        // the seam joins neighbours that agree on one image.
-        let Some(anchor) = (0..n).find(|&i| !read[i].1) else {
-            return Ok(true);
-        };
-        let mut previous = read[anchor].0;
-        let mut in_run = false;
-        for k in 1..=n {
-            let (u, on_seam) = read[(anchor + k) % n];
-            if on_seam {
-                in_run = true;
-                continue;
-            }
-            let consistent = if in_run {
-                [u0, u1]
-                    .iter()
-                    .any(|&w| (previous - w).abs() <= step_limit && (u - w).abs() <= step_limit)
-            } else {
-                (u - previous).abs() <= step_limit
-            };
-            if !consistent {
-                return Ok(true);
-            }
-            previous = u;
-            in_run = false;
-        }
+        TrimmedBranch::Collapsed => Ok(!collapsed_band_reads_the_face(
+            topo, face, s, &projector, stated, &uses, u_range, v_range,
+        )?),
+        _ => Ok(true),
     }
-    // Both uses of each seam edge read corresponding samples on one image.
-    for (k, (edge, forward, run)) in seam_runs.iter().enumerate() {
-        let Some((_, _, other)) = seam_runs
-            .iter()
-            .skip(k + 1)
-            .find(|(e, f, _)| e == edge && f != forward)
+}
+
+/// Whether a face the trimmed rule reads as a collapsed outline over the
+/// window `u_range × v_range` is that window: the whole band between two
+/// rims on its bottom and top iso lines, closed by seam edges (see
+/// [`nurbs_trim_steps_across_period`]).
+#[allow(clippy::too_many_arguments)]
+fn collapsed_band_reads_the_face(
+    topo: &Topology,
+    face: FaceId,
+    s: &NurbsSurface,
+    projector: &NurbsTrimProjector<'_>,
+    stated: f64,
+    uses: &remus_math::det_hash::DetHashMap<remus_topology::edge::EdgeId, [usize; 2]>,
+    u_range: (f64, f64),
+    v_range: (f64, f64),
+) -> Result<bool, CheckError> {
+    let face_data = topo.face(face)?;
+    let (u0, u1) = s.domain_u();
+    let (d0, d1) = s.domain_v();
+    let period = u1 - u0;
+    // Written so a NaN bound declines.
+    let v_inside = d0 <= v_range.0 && v_range.0 < v_range.1 && v_range.1 <= d1;
+    if !face_data.inner_wires().is_empty()
+        || u_range.0.total_cmp(&u0).is_ne()
+        || u_range.1.total_cmp(&u1).is_ne()
+        || !v_inside
+    {
+        return Ok(false);
+    }
+    let (points, junctions) = crate::util::wire_polygon_curve_sampled_with_junctions(
+        topo,
+        face_data.outer_wire(),
+        TRIM_SAMPLES,
+        TRIM_SAMPLES,
+        &[],
+    )?;
+    let edges = topo.wire(face_data.outer_wire())?.edges();
+    let n = points.len();
+    if n == 0 || junctions.len() != edges.len() || junctions.first() != Some(&0) {
+        return Ok(false);
+    }
+    // `(u, on the seam, on the bottom line, on the top line)` per sample.
+    let mut read = Vec::with_capacity(n);
+    for &p in &points {
+        let Some(foot) = projector.project(p) else {
+            return Ok(false);
+        };
+        let reach = seam_reach(p, stated);
+        let near = |q: Point3| (p - q).length() <= reach;
+        read.push((
+            foot.u,
+            near(s.evaluate(u0, foot.v)),
+            near(s.evaluate(foot.u, v_range.0)),
+            near(s.evaluate(foot.u, v_range.1)),
+        ));
+    }
+    if projector.audit_failed() {
+        return Ok(false);
+    }
+    // The `u` each line's rims travel, by their shortest steps.
+    let mut travel = [0.0_f64; 2];
+    for (j, oriented) in edges.iter().enumerate() {
+        let first = junctions[j];
+        let next = junctions.get(j + 1).copied().unwrap_or(n);
+        if next <= first || next > n {
+            return Ok(false);
+        }
+        let span = || (first..=next).map(|i| read[i % n]);
+        if span().all(|r| r.1) && uses.get(&oriented.edge()) == Some(&[1, 1]) {
+            continue;
+        }
+        let Some(line) = [2, 3]
+            .into_iter()
+            .position(|k| span().all(|r| if k == 2 { r.2 } else { r.3 }))
         else {
-            if seam_runs.iter().take(k).any(|(e, _, _)| e == edge) {
-                continue;
-            }
-            return Ok(true);
+            return Ok(false);
         };
-        if other.len() != run.len()
-            || run
-                .iter()
-                .zip(other.iter().rev())
-                .any(|(a, b)| (a - b).abs() > step_limit)
-        {
-            return Ok(true);
-        }
+        travel[line] += (first..next)
+            .map(|i| {
+                let d = read[(i + 1) % n].0 - read[i].0;
+                d - period * (d / period).round()
+            })
+            .sum::<f64>();
     }
-    Ok(false)
+    Ok(travel
+        .iter()
+        .all(|t| (t.abs() - period).abs() <= 0.25 * period)
+        && travel[0] * travel[1] < 0.0)
 }
 
 /// Whether a NURBS face is a whole full-turn band: closed in one parameter
@@ -1538,82 +1537,8 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
                     },
                 );
             }
-            let periodic_u = s.is_periodic_u();
-            let periodic_v = s.is_periodic_v();
-            let projector = NurbsTrimProjector::new(s);
-            let project = |p: Point3| {
-                let found = projector.project(p);
-                let (u, v) = found.map_or(
-                    ((full.0.0 + full.0.1) * 0.5, (full.1.0 + full.1.1) * 0.5),
-                    |proj| (proj.u, proj.v),
-                );
-                // A point on the seam of a surface closed in `u` projects to
-                // either image of it. The boundary unwraps from its first
-                // sample, so a loop that starts on the seam's far image
-                // (`u = hi`, a contact edge starting at its seam vertex)
-                // would put the whole face a period past the knot domain,
-                // where the surface clamps. Read the seam as its near image
-                // only in the angular chart that the trim unwrapping uses.
-                // A unit-knot spline's two end images bound its rectangle:
-                // collapsing the far one to zero would cut a wedge from it,
-                // since `unwrap_angle` cannot lift that unit-sized jump.
-                let angular_u = ((full.0.1 - full.0.0) - std::f64::consts::TAU).abs() <= 1e-12;
-                let seam_eps = 1e-9 * (full.0.1 - full.0.0);
-                if periodic_u && angular_u && u >= full.0.1 - seam_eps {
-                    (full.0.0, v)
-                } else {
-                    (u, v)
-                }
-            };
-            // Edges along the carrier's own boundary iso curves (a throated
-            // worm wheel's flank keeps three of its four sides and is cut
-            // along the fourth) are straight in the carrier's rectangle. Laid
-            // down as chords, they add no vertices to the projected outline,
-            // so no `u` break the trimmed rule must integrate a Gauss row on,
-            // and no projection noise either.
-            //
-            // A chord is laid down only when both of its vertices project to
-            // the parameters its side gives them. A vertex on a pole or a
-            // collapsed iso line (`(u v, v)` at `v = 0`) projects anywhere
-            // along it; dense samples keep that to a sliver, a chord to it
-            // would cut the face across.
-            let agree = |p: Point3, (u, v): (f64, f64)| {
-                let (pu, pv) = project(p);
-                (pu - u).abs() <= ISO_EDGE_PARAMETER_TOLERANCE * (full.0.1 - full.0.0).abs()
-                    && (pv - v).abs() <= ISO_EDGE_PARAMETER_TOLERANCE * (full.1.1 - full.1.0).abs()
-            };
-            let mut iso_edges = Vec::new();
-            for iso in natural_rectangle::outer_iso_edges(topo, face_id, s)? {
-                let edge = topo.edge(iso.edge)?;
-                if agree(topo.vertex(edge.start())?.point(), iso.start)
-                    && agree(topo.vertex(edge.end())?.point(), iso.end)
-                {
-                    iso_edges.push(iso.edge);
-                }
-            }
-            let prepared = if iso_edges.is_empty() {
-                None
-            } else {
-                Some(crate::util::wire_polygon_curve_sampled_with_junctions(
-                    topo,
-                    face.outer_wire(),
-                    TRIM_SAMPLES,
-                    TRIM_SAMPLES,
-                    &iso_edges,
-                )?)
-            };
-            let ((u_range, v_range), outline) = face_uv_bounds_with_outline(
-                topo,
-                face_id,
-                &project,
-                periodic_u,
-                periodic_v,
-                full,
-                prepared
-                    .as_ref()
-                    .map(|(points, junctions)| (points.as_slice(), junctions.as_slice())),
-            )?;
-            let uv = build_face_uv(topo, face_id, project, outline, periodic_u, false, false)?;
+            let ((u_range, v_range), uv) =
+                nurbs_trimmed_reading(topo, face_id, s, &NurbsTrimProjector::new(s))?;
             integrate_with_trimming::<_, AREA_ONLY>(
                 s,
                 u_range,
@@ -1628,6 +1553,96 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
             )
         }
     }
+}
+
+/// The trimmed rule's reading of a NURBS face: the `(u, v)` window it
+/// integrates and the trim it integrates there, from its own projection,
+/// outline and unwrapping. [`nurbs_trim_steps_across_period`] reads the same
+/// result the rule integrates.
+fn nurbs_trimmed_reading(
+    topo: &Topology,
+    face_id: FaceId,
+    s: &NurbsSurface,
+    projector: &NurbsTrimProjector<'_>,
+) -> Result<(UvBounds, FaceUv), CheckError> {
+    let face = topo.face(face_id)?;
+    let full = (s.domain_u(), s.domain_v());
+    let periodic_u = s.is_periodic_u();
+    let periodic_v = s.is_periodic_v();
+    let project = |p: Point3| {
+        let found = projector.project(p);
+        let (u, v) = found.map_or(
+            ((full.0.0 + full.0.1) * 0.5, (full.1.0 + full.1.1) * 0.5),
+            |proj| (proj.u, proj.v),
+        );
+        // A point on the seam of a surface closed in `u` projects to
+        // either image of it. The boundary unwraps from its first
+        // sample, so a loop that starts on the seam's far image
+        // (`u = hi`, a contact edge starting at its seam vertex)
+        // would put the whole face a period past the knot domain,
+        // where the surface clamps. Read the seam as its near image
+        // only in the angular chart that the trim unwrapping uses.
+        // A unit-knot spline's two end images bound its rectangle:
+        // collapsing the far one to zero would cut a wedge from it,
+        // since `unwrap_angle` cannot lift that unit-sized jump.
+        let angular_u = ((full.0.1 - full.0.0) - std::f64::consts::TAU).abs() <= 1e-12;
+        let seam_eps = 1e-9 * (full.0.1 - full.0.0);
+        if periodic_u && angular_u && u >= full.0.1 - seam_eps {
+            (full.0.0, v)
+        } else {
+            (u, v)
+        }
+    };
+    // Edges along the carrier's own boundary iso curves (a throated
+    // worm wheel's flank keeps three of its four sides and is cut
+    // along the fourth) are straight in the carrier's rectangle. Laid
+    // down as chords, they add no vertices to the projected outline,
+    // so no `u` break the trimmed rule must integrate a Gauss row on,
+    // and no projection noise either.
+    //
+    // A chord is laid down only when both of its vertices project to
+    // the parameters its side gives them. A vertex on a pole or a
+    // collapsed iso line (`(u v, v)` at `v = 0`) projects anywhere
+    // along it; dense samples keep that to a sliver, a chord to it
+    // would cut the face across.
+    let agree = |p: Point3, (u, v): (f64, f64)| {
+        let (pu, pv) = project(p);
+        (pu - u).abs() <= ISO_EDGE_PARAMETER_TOLERANCE * (full.0.1 - full.0.0).abs()
+            && (pv - v).abs() <= ISO_EDGE_PARAMETER_TOLERANCE * (full.1.1 - full.1.0).abs()
+    };
+    let mut iso_edges = Vec::new();
+    for iso in natural_rectangle::outer_iso_edges(topo, face_id, s)? {
+        let edge = topo.edge(iso.edge)?;
+        if agree(topo.vertex(edge.start())?.point(), iso.start)
+            && agree(topo.vertex(edge.end())?.point(), iso.end)
+        {
+            iso_edges.push(iso.edge);
+        }
+    }
+    let prepared = if iso_edges.is_empty() {
+        None
+    } else {
+        Some(crate::util::wire_polygon_curve_sampled_with_junctions(
+            topo,
+            face.outer_wire(),
+            TRIM_SAMPLES,
+            TRIM_SAMPLES,
+            &iso_edges,
+        )?)
+    };
+    let ((u_range, v_range), outline) = face_uv_bounds_with_outline(
+        topo,
+        face_id,
+        &project,
+        periodic_u,
+        periodic_v,
+        full,
+        prepared
+            .as_ref()
+            .map(|(points, junctions)| (points.as_slice(), junctions.as_slice())),
+    )?;
+    let uv = build_face_uv(topo, face_id, project, outline, periodic_u, false, false)?;
+    Ok(((u_range, v_range), uv))
 }
 
 /// The projection the trimmed NURBS rule reads its boundary samples with,
@@ -1647,6 +1662,11 @@ struct NurbsTrimProjector<'a> {
     /// every knot span; the closer foot wins.
     span_grid: std::cell::OnceCell<remus_math::nurbs::projection::SurfaceSeedGrid>,
     retry: f64,
+    /// The seam certificate's audit: the tolerance the face's boundary
+    /// states, and whether any foot this projector returned lay outside the
+    /// tolerance contract's reach of its sample (or none converged). `None`
+    /// for the rule, which never pays for it.
+    audit: Option<(f64, std::cell::Cell<bool>)>,
 }
 
 impl<'a> NurbsTrimProjector<'a> {
@@ -1656,7 +1676,22 @@ impl<'a> NurbsTrimProjector<'a> {
             grid: remus_math::nurbs::projection::SurfaceSeedGrid::for_surface(surface),
             span_grid: std::cell::OnceCell::new(),
             retry: TRIM_PROJECTION_RETRY * control_box_diagonal(surface),
+            audit: None,
         }
+    }
+
+    /// The rule's projector, auditing every foot against the seam reach
+    /// [`seam_reach`] of a boundary stating `stated`.
+    fn audited(surface: &'a NurbsSurface, stated: f64) -> Self {
+        Self {
+            audit: Some((stated, std::cell::Cell::new(false))),
+            ..Self::new(surface)
+        }
+    }
+
+    /// Whether the audit saw a foot outside its sample's reach.
+    fn audit_failed(&self) -> bool {
+        self.audit.as_ref().is_some_and(|(_, far)| far.get())
     }
 
     /// The foot the trimmed rule reads for `p`, or `None` when no
@@ -1675,8 +1710,28 @@ impl<'a> NurbsTrimProjector<'a> {
                 found = Some(reseeded);
             }
         }
+        crate::perf::bump_nurbs_trim_projection();
+        if let Some((stated, far)) = &self.audit
+            && found.is_none_or(|foot| {
+                // A NaN distance is no foot either.
+                foot.distance.is_nan() || foot.distance > seam_reach(p, *stated)
+            })
+        {
+            far.set(true);
+        }
         found
     }
+}
+
+/// How far a boundary sample `p` may lie from its foot on the carrier, or
+/// from the carrier's seam ruling to count as on it, under the tolerance
+/// contract: the projection's own linear tolerance, plus `stated`, the
+/// largest tolerance the face's edges and vertices state (an edge lies on its
+/// face within it), plus 64 roundings of the sample's largest coordinate (so
+/// a part far from the origin widens it as its coordinates lose digits).
+fn seam_reach(p: Point3, stated: f64) -> f64 {
+    let magnitude = p.x().abs().max(p.y().abs()).max(p.z().abs());
+    remus_math::tolerance::Tolerance::new().linear + stated + 64.0 * f64::EPSILON * magnitude
 }
 
 /// Fraction of a NURBS carrier's control-box diagonal past which a trim
@@ -7559,35 +7614,11 @@ macro_rules! define_trimmed_integrator {
                 .iter()
                 .map(|p| p.y())
                 .fold(f64::NEG_INFINITY, f64::max);
-
-            // Winding number of the boundary around the periodic u-axis: ±TAU for a
-            // face that wraps a full revolution, ~0 for a partially-trimmed face.
             let tau = std::f64::consts::TAU;
             let winding = uv.boundary.u_winding();
-            let full_revolution = uv.u_periodic && winding.abs() >= tau - WRAP_EPS;
-            let v_degenerate = (v_max - v_min) <= 1e-9;
-            // Whether the face's wrapping loops are the strands of its boundary
-            // (see the strand branch below): a seamless outer wire that wraps,
-            // climbing and falling itself, or a latitude with an inner wire
-            // that wraps and climbs and falls.
-            let wavy_band = uv.bands.iter().any(|band| {
-                let (lo, hi) = band
-                    .points
-                    .iter()
-                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
-                        (lo.min(p.y()), hi.max(p.y()))
-                    });
-                hi - lo > 1e-9
-            });
-            let strands = full_revolution
-                && uv.seamless_outer
-                && if v_degenerate {
-                    wavy_band
-                } else {
-                    apex_v.is_some() || !uv.bands.is_empty()
-                };
+            let branch = trimmed_branch(uv, apex_v.is_some());
 
-            if full_revolution && v_degenerate && !strands {
+            if branch == TrimmedBranch::PolarCap {
                 // Polar cap (e.g. a sphere hemisphere bounded only by one latitude
                 // circle): the cap runs from that latitude to a pole. The winding sign
                 // (CCW vs CW boundary) selects which pole — the boundary's interior
@@ -7617,7 +7648,7 @@ macro_rules! define_trimmed_integrator {
                     &UvTrim::pockets_of(uv),
                     scale,
                 )
-            } else if strands {
+            } else if branch == TrimmedBranch::Strands {
                 // An outer wire that wraps the axis with no seam and climbs and
                 // falls (an oblique section's rim), or a latitude outer wire
                 // over an inner one that does: the face runs from the rim to
@@ -7661,7 +7692,7 @@ macro_rules! define_trimmed_integrator {
                     &UvTrim::wrapping_boundary(&uv.pockets, &bands),
                     scale,
                 )
-            } else if full_revolution {
+            } else if branch == TrimmedBranch::FullRevolution {
                 // A lone wrapping loop on a cylinder bounds no finite face on
                 // its own: integrate the whole revolution over its v-extent,
                 // as this path always has.
@@ -7674,7 +7705,7 @@ macro_rules! define_trimmed_integrator {
                     &UvTrim::holes_of(uv),
                     scale,
                 )
-            } else if uv.boundary.area() <= DEGENERATE_UV_AREA {
+            } else if branch == TrimmedBranch::Collapsed {
                 // Collapsed polygon (e.g. a closed torus whose seam projects to a
                 // point): trust the analytic full-domain range from `face_uv_bounds`.
                 $integrate::<_, AREA_ONLY>(
@@ -7686,7 +7717,7 @@ macro_rules! define_trimmed_integrator {
                     &UvTrim::holes_of(uv),
                     scale,
                 )
-            } else if let Some(u_max) = wider_than_one_turn(uv, u_min) {
+            } else if let TrimmedBranch::WiderThanOneTurn(u_max) = branch {
                 // The outline closes without winding (it climbs a seam and
                 // comes back down it) yet spans more than one period: a full
                 // rim plus a tab beyond it, as on a thread's chamfer cone.
@@ -7716,6 +7747,80 @@ macro_rules! define_trimmed_integrator {
             }
         }
     };
+}
+
+/// The reading `define_trimmed_integrator` takes of a face's projected
+/// trim, decided once here for the integrator and for
+/// [`nurbs_trim_steps_across_period`] alike.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TrimmedBranch {
+    /// Fewer than three boundary points: the window less the holes.
+    NoBoundary,
+    /// A wrapping boundary at one `v`, closed at a pole.
+    PolarCap,
+    /// Wrapping loops read as the strands of the boundary.
+    Strands,
+    /// A lone wrapping loop: the whole revolution over its `v` extent.
+    FullRevolution,
+    /// A boundary enclosing no area: the window less the holes.
+    Collapsed,
+    /// An outline spanning more than one turn, read unwrapped to this `u`.
+    WiderThanOneTurn(f64),
+    /// The window, trimmed to the boundary and its holes.
+    Boundary,
+}
+
+/// Which [`TrimmedBranch`] the trimmed rule reads `uv` by; `apex` says the
+/// carrier has an apex (a cone).
+fn trimmed_branch(uv: &FaceUv, apex: bool) -> TrimmedBranch {
+    let points = &uv.boundary.points;
+    if points.len() < 3 {
+        return TrimmedBranch::NoBoundary;
+    }
+    let u_min = points.iter().map(|p| p.x()).fold(f64::INFINITY, f64::min);
+    let (v_min, v_max) = points
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p.y()), hi.max(p.y()))
+        });
+    // Winding number of the boundary around the periodic u-axis: ±TAU for a
+    // face that wraps a full revolution, ~0 for a partially-trimmed face.
+    let winding = uv.boundary.u_winding();
+    let full_revolution = uv.u_periodic && winding.abs() >= std::f64::consts::TAU - WRAP_EPS;
+    let v_degenerate = (v_max - v_min) <= 1e-9;
+    // Whether the face's wrapping loops are the strands of its boundary
+    // (see the strand branch of `define_trimmed_integrator`): a seamless
+    // outer wire that wraps, climbing and falling itself, or a latitude with
+    // an inner wire that wraps and climbs and falls.
+    let wavy_band = uv.bands.iter().any(|band| {
+        let (lo, hi) = band
+            .points
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p.y()), hi.max(p.y()))
+            });
+        hi - lo > 1e-9
+    });
+    let strands = full_revolution
+        && uv.seamless_outer
+        && if v_degenerate {
+            wavy_band
+        } else {
+            apex || !uv.bands.is_empty()
+        };
+    if full_revolution && v_degenerate && !strands {
+        TrimmedBranch::PolarCap
+    } else if strands {
+        TrimmedBranch::Strands
+    } else if full_revolution {
+        TrimmedBranch::FullRevolution
+    } else if uv.boundary.area() <= DEGENERATE_UV_AREA {
+        TrimmedBranch::Collapsed
+    } else if let Some(u_max) = wider_than_one_turn(uv, u_min) {
+        TrimmedBranch::WiderThanOneTurn(u_max)
+    } else {
+        TrimmedBranch::Boundary
+    }
 }
 
 /// The far end of `uv`'s outer outline in `u` when the outline, unwrapped
