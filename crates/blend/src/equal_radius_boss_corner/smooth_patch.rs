@@ -19,18 +19,28 @@
 //! the derivative's rounding. Its two contact rows (weight one) are cubic
 //! curves; the contact edges are those very curves.
 //!
+//! The derivative at each station is the closed form's own: the section's
+//! contacts and centre come with their exact rates, and the net's rate
+//! follows from the arc's construction (see [`station`]). A finite
+//! difference of the net was not enough: on a boss much smaller than the
+//! ball (R0.01 under R1) the spine turns so sharply at the shoulder that a
+//! one-sided difference tilted the patch 0.018 degrees off the torus there,
+//! and halving the span did not change the end derivative.
+//!
 //! Stations are placed adaptively: a span is halved until the patch over
 //! it lies within half the target of the exact sections, measured on a
 //! sample grid against the closed form (each sample's distance from the
 //! exact section circle at its own `v`, which bounds its distance from the
 //! true surface, and each contact's distance from the exact contact). The
-//! assembled patch is then measured once more on a finer grid; that value
-//! is the reported deviation.
+//! largest sample over the accepted spans is the reported deviation: a
+//! sampled maximum, not a bound. The gaps between samples are covered by
+//! the factor two between it and the target (the dense checks below find
+//! the true maximum within a few percent of the sampled one).
 
 use remus_math::compact_sort::CompactSort;
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::nurbs::surface::NurbsSurface;
-use remus_math::vec::Point3;
+use remus_math::vec::{Point3, Vec3};
 
 use crate::BlendError;
 use crate::section::CircSection;
@@ -41,14 +51,10 @@ const INITIAL_SPANS: usize = 8;
 /// A span is accepted when its sampled deviation is at most this share of
 /// the target, leaving room for the sample grid's own gaps.
 const ACCEPT_SHARE: f64 = 0.5;
-/// `v` samples inside each span while fitting, and `u` samples per section.
-const FIT_SAMPLES: usize = 8;
-/// `v` samples inside each span for the reported deviation.
-const REPORT_SAMPLES: usize = 32;
+/// `v` sample intervals across each span (the samples are interior).
+const V_SAMPLES: usize = 32;
 /// `u` samples across each section.
 const U_SAMPLES: usize = 16;
-/// Finite-difference step of the net's derivative, in `t`.
-const STEP: f64 = 1e-3;
 /// Required stations closer than this to a uniform one replace it.
 const MERGE: f64 = 1e-3;
 
@@ -63,9 +69,10 @@ pub(super) struct SmoothPatch {
     pub surface: NurbsSurface,
     /// Station parameters, increasing, from 0 to 1.
     pub stations: Vec<f64>,
-    /// Largest measured distance of the patch from the exact sections.
+    /// Largest sampled distance of the patch from the exact sections (a
+    /// sampled maximum, at most half the target).
     pub deviation: f64,
-    /// Largest measured distance of a contact row from the exact contact.
+    /// Largest sampled distance of a contact row from the exact contact.
     pub contact_deviation: f64,
     /// The deviation the fit was held to.
     pub target: f64,
@@ -83,6 +90,14 @@ impl SmoothPatch {
             self.surface.weights()[row].clone(),
         )?)
     }
+}
+
+/// The rates of a section's contacts and centre along the corner, `d/dt`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SectionRate {
+    pub p1: Vec3,
+    pub p2: Vec3,
+    pub center: Vec3,
 }
 
 #[derive(Clone, Copy)]
@@ -122,32 +137,44 @@ fn combine(terms: &[(f64, &Net)]) -> Net {
     out
 }
 
+/// The station at `t`: the section's net and the net's exact rate.
+///
+/// The net is `section_arc`'s: the contacts at weight one and the apex
+/// `c + (m - c) / w²` at weight `w = sqrt(1 - d² / 4r²)`, `m` the chord's
+/// middle and `d` its length. With the radius constant, its rate is
+/// `w' = -s s' / w` (`s = d / 2r`) and
+/// `apex' = c' + (m' - c') / w² - 2 (m - c) w' / w³`.
 fn station<F>(section: &F, t: f64) -> Result<Station, BlendError>
 where
-    F: Fn(f64) -> Result<CircSection, BlendError>,
+    F: Fn(f64) -> Result<(CircSection, SectionRate), BlendError>,
 {
-    let at = |t: f64| section(t).map(|s| net_of(&s));
-    let net = at(t)?;
-    let h = STEP;
-    // Fourth-order differences: central inside, one-sided at the ends, so
-    // the closed form is never read outside the corner.
-    let slope = if t - 2.0 * h >= 0.0 && t + 2.0 * h <= 1.0 {
-        let (a, b, c, d) = (at(t - 2.0 * h)?, at(t - h)?, at(t + h)?, at(t + 2.0 * h)?);
-        combine(&[(1.0, &a), (-8.0, &b), (8.0, &c), (-1.0, &d)])
-    } else {
-        let sign: f64 = if t - 2.0 * h < 0.0 { 1.0 } else { -1.0 };
-        let f: Vec<Net> = (1..=4)
-            .map(|k| at(sign.mul_add(h * f64::from(k), t)))
-            .collect::<Result<_, _>>()?;
-        combine(&[
-            (-25.0 * sign, &net),
-            (48.0 * sign, &f[0]),
-            (-36.0 * sign, &f[1]),
-            (16.0 * sign, &f[2]),
-            (-3.0 * sign, &f[3]),
-        ])
+    let invalid = |reason: &str| BlendError::InvalidInput {
+        reason: reason.into(),
     };
-    let slope = combine(&[(1.0 / (12.0 * h), &slope)]);
+    let (exact, rate) = section(t)?;
+    let net = net_of(&exact);
+    let chord = exact.p1 - exact.p2;
+    let d = chord.length();
+    let s = d / (2.0 * exact.radius);
+    let w = (1.0 - s * s).sqrt();
+    if !w.is_finite() || w <= 1e-12 || d <= 0.0 {
+        return Err(invalid("boss corner section is degenerate"));
+    }
+    let ds = chord.dot(rate.p1 - rate.p2) / (d * 2.0 * exact.radius);
+    let dw = -s * ds / w;
+    let o = Point3::new(0.0, 0.0, 0.0);
+    let middle = exact.p1 + (exact.p2 - exact.p1) * 0.5;
+    let dm = (rate.p1 + rate.p2) * 0.5;
+    let offset = middle - exact.center;
+    let apex = exact.center + offset * (1.0 / (w * w));
+    let dapex =
+        rate.center + (dm - rate.center) * (1.0 / (w * w)) - offset * (2.0 * dw / (w * w * w));
+    let weighted = (apex - o) * dw + dapex * w;
+    let slope = [
+        [rate.p1.x(), rate.p1.y(), rate.p1.z(), 0.0],
+        [weighted.x(), weighted.y(), weighted.z(), dw],
+        [rate.p2.x(), rate.p2.y(), rate.p2.z(), 0.0],
+    ];
     Ok(Station { t, net, slope })
 }
 
@@ -202,13 +229,13 @@ fn measure<F, S>(
     samples: usize,
 ) -> Result<(f64, f64), BlendError>
 where
-    F: Fn(f64) -> Result<CircSection, BlendError>,
+    F: Fn(f64) -> Result<(CircSection, SectionRate), BlendError>,
     S: Fn(f64, f64) -> Point3,
 {
     let (mut surface, mut contact) = (0.0f64, 0.0f64);
     for j in 1..samples {
         let v = (t1 - t0).mul_add(j as f64 / samples as f64, t0);
-        let exact = section(v)?;
+        let (exact, _) = section(v)?;
         for i in 0..=U_SAMPLES {
             let u = i as f64 / U_SAMPLES as f64;
             surface = surface.max(off_circle(&exact, at(u, v))?);
@@ -222,7 +249,9 @@ where
 
 /// Fits the corner carrier through the closed-form `section`, with a
 /// station at each of `required` (strictly inside the corner), to within
-/// `target` of the exact sections, in at most `max_spans` spans.
+/// half the `target` of the exact sections on its sample grid, in at most
+/// `max_spans` spans. `section` gives each closed-form section with its
+/// exact rate.
 ///
 /// # Errors
 /// A section the closed form refuses, a net whose weight is not positive,
@@ -235,7 +264,7 @@ pub(super) fn fit<F>(
     max_spans: usize,
 ) -> Result<SmoothPatch, BlendError>
 where
-    F: Fn(f64) -> Result<CircSection, BlendError>,
+    F: Fn(f64) -> Result<(CircSection, SectionRate), BlendError>,
 {
     let invalid = |reason: &str| BlendError::InvalidInput {
         reason: reason.into(),
@@ -275,7 +304,7 @@ where
                 &section,
                 |u, v| evaluate(&nets, u, (v - here.t) / span),
                 (here.t, next.t),
-                FIT_SAMPLES,
+                V_SAMPLES,
             )?
             .0
         } else {
@@ -302,12 +331,14 @@ where
             &section,
             |u, v| surface.evaluate(u, v),
             (pair[0], pair[1]),
-            REPORT_SAMPLES,
+            V_SAMPLES,
         )?;
         deviation = deviation.max(whole);
         contact_deviation = contact_deviation.max(contact);
     }
-    if deviation > target {
+    // The assembled carrier, sampled as the spans were: the same half of
+    // the target, up to the rounding between the two evaluations.
+    if deviation > target * ACCEPT_SHARE * (1.0 + 1e-6) {
         return Err(invalid("boss corner patch exceeds its deviation target"));
     }
     Ok(SmoothPatch {
@@ -358,20 +389,28 @@ fn assemble(stations: &[Station]) -> Result<NurbsSurface, BlendError> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::cast_precision_loss)]
 
-    use super::super::{CornerFrame, section_at};
+    use super::super::{CornerFrame, rolling_section, section_at};
     use super::*;
     use remus_math::frame::Frame3;
     use remus_math::vec::Vec3;
 
     /// (boss radius, ball radius, frame origin): the issue's R12 boss under
-    /// R1 rounds, the Gentle-Gecko R6 / R4, and a tiny and a huge corner.
-    const CASES: [(f64, f64, [f64; 3]); 5] = [
+    /// R1 rounds, the Gentle-Gecko R6 / R4, a tiny and a huge corner, and
+    /// a boss five times smaller than the ball, near the smallest whose
+    /// rolling-ball surface does not fold.
+    const CASES: [(f64, f64, [f64; 3]); 6] = [
         (12.0, 1.0, [0.0, 0.0, 23.0]),
         (6.0, 4.0, [3.0, -7.0, 2.0]),
         (3.0, 0.4, [0.0, 0.0, 0.0]),
         (0.006, 0.005, [0.01, 0.0, 0.02]),
         (6000.0, 5000.0, [0.0, 0.0, 0.0]),
+        (0.2, 1.0, [0.0, 0.0, 0.0]),
     ];
+    /// A boss a hundred times smaller than the ball: the spine turns so
+    /// hard at the shoulder that the rolling-ball surface folds (the corner
+    /// refuses it), but the patch through its sections is still fitted G1,
+    /// so the fit's own continuity is checked there too.
+    const EXTREME: (f64, f64, [f64; 3]) = (0.01, 1.0, [0.0, 0.0, 0.0]);
 
     fn frame(origin: [f64; 3]) -> CornerFrame {
         Frame3::from_normal(
@@ -390,7 +429,7 @@ mod tests {
     fn fitted(boss: f64, radius: f64, origin: [f64; 3], required: &[f64]) -> SmoothPatch {
         let frame = frame(origin);
         fit(
-            |t| Ok(section_at(frame, boss, radius, t)),
+            |t| Ok(rolling_section(frame, boss, radius, t)),
             required,
             target(boss, radius, origin),
             1024,
@@ -475,7 +514,7 @@ mod tests {
     /// contact is the boss's and the round's.
     #[test]
     fn smooth_patch_is_g1_across_stations_and_at_its_boundaries() {
-        for (boss, radius, origin) in CASES {
+        for (boss, radius, origin) in CASES.into_iter().chain([EXTREME]) {
             let frame = frame(origin);
             let patch = fitted(boss, radius, origin, &[]);
             let surface = &patch.surface;
@@ -527,6 +566,78 @@ mod tests {
                 along < 1e-5f64.max(4.0 * patch.target / radius),
                 "R{boss}/r{radius}: contact normal {along}"
             );
+        }
+    }
+
+    /// The net's rate at a station is the closed form's derivative: it
+    /// agrees with a central difference of the net, step 1e-6, to that
+    /// difference's own error, on every case and at both ends.
+    #[test]
+    fn station_rates_are_the_closed_form_derivative() {
+        for (boss, radius, origin) in CASES.into_iter().chain([EXTREME]) {
+            let frame = frame(origin);
+            let section = |t: f64| Ok(rolling_section(frame, boss, radius, t));
+            let net = |t: f64| net_of(&section_at(frame, boss, radius, t));
+            let h = 1e-6;
+            for t in [0.0, 0.1, 0.5, 0.9, 1.0] {
+                let exact = station(&section, t).unwrap().slope;
+                // Central where it fits, else second-order one-sided.
+                let numeric = if t - h >= 0.0 && t + h <= 1.0 {
+                    combine(&[(0.5 / h, &net(t + h)), (-0.5 / h, &net(t - h))])
+                } else {
+                    let s = if t < 0.5 { 1.0 } else { -1.0 };
+                    combine(&[
+                        (-1.5 * s / h, &net(t)),
+                        (2.0 * s / h, &net(t + s * h)),
+                        (-0.5 * s / h, &net(t + 2.0 * s * h)),
+                    ])
+                };
+                let scale = exact
+                    .iter()
+                    .flatten()
+                    .fold(0.0f64, |m, value| m.max(value.abs()));
+                for (a, b) in exact.iter().flatten().zip(numeric.iter().flatten()) {
+                    assert!(
+                        (a - b).abs() <= 1e-4 * scale,
+                        "R{boss}/r{radius} at {t}: {a} vs {b}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The reported deviation is the sampled maximum, at most half the
+    /// target; a grid four times denser in both directions finds the true
+    /// maximum within a few percent of it, and well within the target.
+    #[test]
+    fn reported_deviation_is_a_sampled_maximum_inside_the_target() {
+        for (boss, radius, origin) in CASES {
+            let frame = frame(origin);
+            let patch = fitted(boss, radius, origin, &[]);
+            let goal = target(boss, radius, origin);
+            assert!(
+                patch.deviation <= goal * ACCEPT_SHARE * (1.0 + 1e-6),
+                "R{boss}/r{radius}: {} vs {goal}",
+                patch.deviation
+            );
+            let mut dense = 0.0f64;
+            for pair in patch.stations.windows(2) {
+                for j in 1..4 * V_SAMPLES {
+                    let v = (pair[1] - pair[0]).mul_add(j as f64 / (4 * V_SAMPLES) as f64, pair[0]);
+                    let exact = section_at(frame, boss, radius, v);
+                    for i in 0..=4 * U_SAMPLES {
+                        let u = i as f64 / (4 * U_SAMPLES) as f64;
+                        dense =
+                            dense.max(off_circle(&exact, patch.surface.evaluate(u, v)).unwrap());
+                    }
+                }
+            }
+            assert!(
+                dense <= patch.deviation * 1.05 + goal * 1e-6,
+                "R{boss}/r{radius}: dense {dense} vs sampled {}",
+                patch.deviation
+            );
+            assert!(dense <= goal, "R{boss}/r{radius}: dense {dense} vs {goal}");
         }
     }
 

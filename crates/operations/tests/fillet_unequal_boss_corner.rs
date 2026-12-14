@@ -35,6 +35,7 @@
 use std::collections::BTreeMap;
 
 use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
+use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::blend_cluster::{Convexity, recognize_blend_cluster};
 use remus_operations::blend_ops::{fillet_cascade, fillet_cascade_radii};
@@ -45,6 +46,7 @@ use remus_operations::resize_blend::{resize_blend, resize_blend_failure_code};
 use remus_operations::tessellate::{
     TriangleMesh, boundary_edge_count, non_manifold_edge_count, tessellate_solid,
 };
+use remus_operations::transform::transform_solid;
 use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::explorer::{solid_edges, solid_entity_counts, solid_faces};
@@ -880,19 +882,14 @@ fn video_a2_edits_rebuild_through_the_group_in_sequence() {
 // ---------------------------------------------------------------------------
 // An equal-radius corner on a large boss.
 
-/// A 30 x 18 x 24 block with an R12, 40 tall boss on its x = 0, y = 0 edge,
-/// the straight top edge on the y = 0 face and the two concave edges where
-/// the boss meets the block (up the wall and across the top) rounded R1 in
-/// one call: the seam blend builds the concave run exactly, and the convex
-/// edge closes the corner with one smooth patch, the only sampled face. The
-/// patch is G1 to its neighbours (the boss, the seam cylinder, the round
-/// and the shoulder torus), lies on the true rolling-ball surface to the
-/// modeling tolerance, and the solid is closed and validator-clean.
-#[test]
-fn equal_radius_corner_on_a_large_boss_is_smooth() {
+/// A `length` x 18 x 24 block with an R12, 40 tall boss on its x = 0,
+/// y = 0 edge, the straight top edge on the y = 0 face and the two concave
+/// edges where the boss meets the block (up the wall and across the top)
+/// rounded R1 in one call.
+fn large_boss_corner(length: f64) -> (Topology, SolidId) {
     let mut topo = Topology::new();
     let boss = make_cylinder(&mut topo, 12.0, 40.0).unwrap();
-    let block = make_box(&mut topo, 30.0, 18.0, 24.0).unwrap();
+    let block = make_box(&mut topo, length, 18.0, 24.0).unwrap();
     let body = boolean(&mut topo, BooleanOp::Fuse, boss, block).unwrap();
     let edge = |topo: &Topology, a: Point3, b: Point3| -> EdgeId {
         solid_edges(topo, body)
@@ -909,7 +906,7 @@ fn equal_radius_corner_on_a_large_boss_is_smooth() {
         edge(
             &topo,
             Point3::new(12.0, 0.0, 24.0),
-            Point3::new(30.0, 0.0, 24.0),
+            Point3::new(length, 0.0, 24.0),
         ),
         edge(
             &topo,
@@ -924,29 +921,41 @@ fn equal_radius_corner_on_a_large_boss_is_smooth() {
     ];
     let edges = remus_operations::query::filter_filletable_edges(&topo, body, &edges).unwrap();
     let solid = fillet_cascade(&mut topo, body, &edges, 1.0).unwrap().solid;
-    let label = "R12 boss, R1 corner";
-    verify(&topo, solid, label);
+    (topo, solid)
+}
+
+fn assert_closed(topo: &Topology, solid: SolidId, label: &str) {
     assert!(
         remus_topology::validation::validate_shell_closed(
             topo.shell(topo.solid(solid).unwrap().outer_shell())
                 .unwrap(),
-            &topo
+            topo
         )
         .is_ok(),
         "{label}: closed shell"
     );
+}
+
+/// The census of the R12 / R1 body: everything exact but the corner.
+fn large_boss_census() -> BTreeMap<String, usize> {
     let mut expected = BTreeMap::new();
     expected.insert("plane".to_owned(), 10);
     expected.insert("sampled".to_owned(), 1);
     expected.insert("torus 13.000/1.000".to_owned(), 1);
     expected.insert("cylinder 1.000".to_owned(), 2);
     expected.insert("cylinder 12.000".to_owned(), 1);
-    assert_eq!(census(&topo, solid), expected, "{label}");
-    let patches = corner_patches(&topo, solid);
+    expected
+}
+
+/// The smooth corner patch of the R12 / R1 body meets its neighbours (the
+/// boss, the seam cylinder, the round and the shoulder torus) G1 and on
+/// both surfaces, and lies on the true rolling-ball surface.
+fn assert_large_boss_patch(topo: &Topology, solid: SolidId, label: &str) -> FaceId {
+    let patches = corner_patches(topo, solid);
     assert_eq!(patches.len(), 1, "{label}");
     let patch = patches[0];
-    assert!(is_smooth(&topo, patch), "{label}: smooth carrier");
-    let rows = boundary_continuity(&topo, solid, patch);
+    assert!(is_smooth(topo, patch), "{label}: smooth carrier");
+    let rows = boundary_continuity(topo, solid, patch);
     let kinds: Vec<&str> = rows.iter().map(|(kind, _, _)| kind.as_str()).collect();
     for kind in ["cylinder R12", "cylinder R1", "torus 13/1"] {
         assert!(kinds.contains(&kind), "{label}: {rows:?}");
@@ -958,6 +967,120 @@ fn equal_radius_corner_on_a_large_boss_is_smooth() {
         );
         assert!(*gap < SMOOTH_GAP, "{label}: boundary off {kind} by {gap}");
     }
-    assert_on_rolling_ball(&topo, patch, 12.0, 1.0, 24.0, label);
+    assert_on_rolling_ball(topo, patch, 12.0, 1.0, 24.0, label);
+    patch
+}
+
+/// The R12 / R1 body on a 30 long block: the seam blend builds the concave
+/// run exactly, and the convex edge closes the corner with one smooth
+/// patch, the only sampled face. The patch is G1 to its neighbours, lies on
+/// the true rolling-ball surface to the modeling tolerance, and the solid
+/// is closed and validator-clean.
+#[test]
+fn equal_radius_corner_on_a_large_boss_is_smooth() {
+    let (topo, solid) = large_boss_corner(30.0);
+    let label = "R12 boss, R1 corner";
+    verify(&topo, solid, label);
+    assert_closed(&topo, solid, label);
+    assert_eq!(census(&topo, solid), large_boss_census(), "{label}");
+    let patch = assert_large_boss_patch(&topo, solid, label);
     check_sides(&topo, solid, patch, label);
+}
+
+/// The corner's deviation target follows the patch's own coordinates, not
+/// the edges it closes: with the round's straight edge run out to x = 1e7,
+/// a target taken from the whole edge rose to about 1e-4, the fit stopped
+/// at 8 spans and the shared boss edge stood 4.2e-6 off the boss. The patch
+/// is held to the same bar as on the short block.
+#[test]
+fn a_far_reaching_round_keeps_the_corner_on_the_boss() {
+    let (topo, solid) = large_boss_corner(1e7);
+    let label = "R12 boss, R1 corner, block 1e7 long";
+    let report = remus_operations::validate::validate_solid(&topo, solid).unwrap();
+    assert!(report.is_valid(), "{label}: {:?}", report.issues);
+    assert_closed(&topo, solid, label);
+    // The long block splits its planes differently (nine rather than ten);
+    // the curved faces and the one sampled corner are the same.
+    let curved = |counts: BTreeMap<String, usize>| {
+        counts
+            .into_iter()
+            .filter(|(kind, _)| kind != "plane")
+            .collect::<BTreeMap<_, _>>()
+    };
+    assert_eq!(
+        curved(census(&topo, solid)),
+        curved(large_boss_census()),
+        "{label}"
+    );
+    assert_large_boss_patch(&topo, solid, label);
+}
+
+/// A notch cut through the smooth corner (x 12.2 to 13.2, y below 0.5,
+/// z above 23.3: across the patch, the round, the seam band and the boss
+/// contact).
+///
+/// The exact pipeline refuses it, as it refused the same notch, and slabs
+/// above z = 23.5 and in front of y = 0.4, through the former ruled corner
+/// (checked with the ruled carrier forced back in): a boolean through a
+/// sampled boss corner is not exact today. The refusal leaves the body as
+/// it was. The disclosed approximate fallback cuts it into a closed,
+/// validator-clean, watertight solid that loses at most the notch's
+/// volume.
+#[test]
+fn a_cut_through_the_smooth_corner_is_valid_and_closed() {
+    use remus_math::context::{FallbackPolicy, OperationContext};
+    use remus_operations::boolean::{BooleanQuality, boolean_with_context};
+    let (mut topo, solid) = large_boss_corner(30.0);
+    let label = "R12 / R1 corner, notched";
+    let before = verify(&topo, solid, "R12 / R1 corner");
+    let notch = make_box(&mut topo, 1.0, 1.5, 2.0).unwrap();
+    transform_solid(&mut topo, notch, &Mat4::translation(12.2, -1.0, 23.3)).unwrap();
+    let exact = boolean(&mut topo, BooleanOp::Cut, solid, notch);
+    assert!(
+        matches!(
+            exact,
+            Err(remus_operations::OperationsError::ExactOnlyUnattainable)
+        ),
+        "{label}: {exact:?}"
+    );
+    // The refusal rolls back: the body reads bit for bit as before.
+    assert_eq!(
+        verify(&topo, solid, "R12 / R1 corner after the refusal").to_bits(),
+        before.to_bits()
+    );
+    let context =
+        OperationContext::new().with_fallback(FallbackPolicy::AllowApproximate { budget: 0.01 });
+    let outcome = boolean_with_context(&mut topo, BooleanOp::Cut, solid, notch, &context).unwrap();
+    assert_eq!(
+        outcome.quality,
+        BooleanQuality::Approximate { deflection: 0.01 },
+        "{label}"
+    );
+    let after = verify(&topo, outcome.solid, label);
+    assert_closed(&topo, outcome.solid, label);
+    assert!(
+        after < before && before - after < 1.0 * 1.5 * 2.0,
+        "{label}: volume {before} -> {after}"
+    );
+}
+
+/// A STEP export and import of the R12 / R1 body keeps the smooth corner:
+/// the same census, a valid closed solid of the same volume, and a patch
+/// that still meets its neighbours G1 on the rolling-ball surface.
+#[test]
+fn the_smooth_corner_survives_a_step_round_trip() {
+    let (topo, solid) = large_boss_corner(30.0);
+    let volume = verify(&topo, solid, "R12 / R1 corner");
+    let text = remus_io::step::writer::write_step(&topo, &[solid]).unwrap();
+    let (back, read) = import(&text);
+    let label = "R12 / R1 corner after STEP";
+    let again = verify(&back, read, label);
+    assert_closed(&back, read, label);
+    assert!(
+        (again - volume).abs() <= 1e-9 * volume,
+        "{label}: volume {volume} -> {again}"
+    );
+    assert_eq!(census(&back, read), large_boss_census(), "{label}");
+    let patch = assert_large_boss_patch(&back, read, label);
+    check_sides(&back, read, patch, label);
 }

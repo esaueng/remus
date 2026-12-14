@@ -202,15 +202,21 @@ pub fn ball_at(frame: CornerFrame, boss_radius: f64, radii: CornerRadii, t: f64)
     (frame.origin + frame.x * x + frame.y * y + frame.z * z, r)
 }
 
-/// The smooth carrier of an equal-radius corner held to `1e-7`.
+/// The smooth carrier of an equal-radius corner held to its target.
 #[cfg(test)]
 pub fn smooth_carrier(
     frame: CornerFrame,
     boss_radius: f64,
     radius: f64,
 ) -> Result<remus_math::nurbs::surface::NurbsSurface, BlendError> {
-    let section = |t: f64| Ok(section_at(frame, boss_radius, radius, t));
-    Ok(smooth_patch::fit(section, &[], 1e-7, SMOOTH_MAX_SPANS)?.surface)
+    let section = |t: f64| Ok(rolling_section(frame, boss_radius, radius, t));
+    Ok(smooth_patch::fit(
+        section,
+        &[],
+        smooth_target(frame, boss_radius, radius),
+        SMOOTH_MAX_SPANS,
+    )?
+    .surface)
 }
 
 /// Local (x, y, z) of the ball centre at `t` and its derivative.
@@ -279,7 +285,19 @@ fn section_with_radii(
 }
 
 fn section_at(frame: CornerFrame, boss_radius: f64, radius: f64, t: f64) -> CircSection {
+    rolling_section(frame, boss_radius, radius, t).0
+}
+
+/// The equal-radius section at `t` and the exact rates of its contacts
+/// and centre.
+fn rolling_section(
+    frame: CornerFrame,
+    boss_radius: f64,
+    radius: f64,
+    t: f64,
+) -> (CircSection, smooth_patch::SectionRate) {
     let point = |x, y, z| frame.origin + frame.x * x + frame.y * y + frame.z * z;
+    let vector = |x: f64, y: f64, z: f64| frame.x * x + frame.y * y + frame.z * z;
     let offset = boss_radius + radius;
     let angle = (t - 1.0) * FRAC_PI_2;
     let (sin, cos) = angle.sin_cos();
@@ -287,7 +305,11 @@ fn section_at(frame: CornerFrame, boss_radius: f64, radius: f64, t: f64) -> Circ
     let z = 2.0 * radius * cos;
     let x = offset.mul_add(offset, -y * y).sqrt();
     let boss = boss_radius / offset;
-    CircSection {
+    // The angle turns a quarter turn over the corner.
+    let dy = 2.0 * radius * cos * FRAC_PI_2;
+    let dz = -2.0 * radius * sin * FRAC_PI_2;
+    let dx = -y * dy / x;
+    let section = CircSection {
         p1: point(x * boss, y * boss, z),
         p2: point(x, radius.mul_add(sin, radius), radius * cos),
         center: point(x, y, z),
@@ -295,7 +317,13 @@ fn section_at(frame: CornerFrame, boss_radius: f64, radius: f64, t: f64) -> Circ
         uv1: (0.0, 0.0),
         uv2: (0.0, 0.0),
         t,
-    }
+    };
+    let rate = smooth_patch::SectionRate {
+        p1: vector(dx * boss, dy * boss, dz),
+        p2: vector(dx, radius * cos * FRAC_PI_2, -radius * sin * FRAC_PI_2),
+        center: vector(dx, dy, dz),
+    };
+    (section, rate)
 }
 
 use remus_math::curves::Circle3D;
@@ -611,13 +639,15 @@ struct Carrier {
 }
 
 /// Deviation an equal-radius carrier is held to: the modeling tolerance,
-/// or the rounding of coordinates this far out where that is larger.
-fn smooth_target(source: &Sources, radius: f64) -> f64 {
-    let o = source.frame.origin;
-    let reach = o.x().abs().max(o.y().abs()).max(o.z().abs())
-        + source.boss_radius
-        + source.far_x
-        + 3.0 * radius;
+/// or the rounding of the patch's own coordinates where that is larger.
+///
+/// The reach is the patch's, not its edges': every patch point lies within
+/// `R + 3r` of the frame origin (locally `|x| <= R + r`, `|y| <= r` and
+/// `0 <= z <= 2r`), so an edge running far from the corner does not loosen
+/// the target.
+fn smooth_target(frame: CornerFrame, boss_radius: f64, radius: f64) -> f64 {
+    let o = frame.origin;
+    let reach = o.x().abs().max(o.y().abs()).max(o.z().abs()) + boss_radius + 3.0 * radius;
     remus_math::tolerance::Tolerance::new()
         .linear
         .max(reach * 1e-11)
@@ -630,16 +660,24 @@ fn smooth_target(source: &Sources, radius: f64) -> f64 {
 fn carrier(source: &Sources, radius: f64, seam: Option<f64>) -> Result<Carrier, BlendError> {
     let (frame, boss_radius) = (source.frame, source.boss_radius);
     if source.radii.is_equal() {
-        let section = |t: f64| Ok(section_at(frame, boss_radius, radius, t));
+        // A boss small against the ball bends the spine tighter than the
+        // ball: the rolling-ball surface itself folds, and no patch through
+        // its sections rides it.
+        if folds(&sections(frame, boss_radius, radius, 513)?) {
+            return Err(invalid(format!(
+                "boss corner envelope folds: an R{radius} ball cannot roll round an R{boss_radius} boss"
+            )));
+        }
+        let section = |t: f64| Ok(rolling_section(frame, boss_radius, radius, t));
         let patch = smooth_patch::fit(
             section,
             seam.as_slice(),
-            smooth_target(source, radius),
+            smooth_target(frame, boss_radius, radius),
             SMOOTH_MAX_SPANS,
         )?;
         log::debug!(
             target: "remus_approx",
-            "fillet: equal-radius boss corner is a G1 cubic carrier through {} closed-form rolling sections, measured deviation {:.3e} (contacts {:.3e}) <= {:.3e}",
+            "fillet: equal-radius boss corner is a G1 cubic carrier through {} closed-form rolling sections, sampled max deviation {:.3e} (contacts {:.3e}), target {:.3e}",
             patch.stations.len(),
             patch.deviation,
             patch.contact_deviation,
@@ -1357,6 +1395,25 @@ mod tests {
         for radius in [1.0, 4.0] {
             let sections = sections(frame.into(), 6.0, radius, 513).unwrap();
             assert!(!folds(&sections), "equal R{radius}");
+        }
+        // An equal ball folds too once the boss is small against it. Below
+        // a boss of about 0.155 ball radii the spine bends tighter than the
+        // ball (3.56 over the radius on an R0.01 boss under R1) and the pipe
+        // about it turns inside out on its inner side; the corner folds
+        // once that reaches the arc between the contacts. Sampled
+        // independently, the R0.01 and R0.05 corners' arcs run 0.017 and
+        // 0.0045 into neighbouring balls; R0.1 and larger stay out.
+        for (boss, radius, fold) in [
+            (0.01, 1.0, true),
+            (0.05, 1.0, true),
+            (0.1, 1.0, false),
+            (0.2, 1.0, false),
+            (0.5, 1.0, false),
+            (12.0, 1.0, false),
+            (0.006, 0.005, false),
+        ] {
+            let sections = sections(frame.into(), boss, radius, 513).unwrap();
+            assert_eq!(folds(&sections), fold, "equal R{boss}/r{radius}");
         }
     }
 

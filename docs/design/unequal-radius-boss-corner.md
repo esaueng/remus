@@ -66,34 +66,54 @@ derivative at each station (double interior knots). The carrier is then:
 
 - C1 across stations, hence G1, in the interior;
 - the exact seam-cylinder latitude at `v = 0` and torus meridian at `v = 1`,
-  with the exact derivative there, so G1 to both bands to rounding;
+  with the exact derivative there, so G1 to both bands to rounding. The
+  derivative is the closed form's own (the contacts' and centre's exact
+  rates carried through the arc's construction), not a finite difference:
+  on an R0.01 boss under R1 rounds a one-sided difference tilted the patch
+  0.018 degrees off the torus at the shoulder, and halving the span did not
+  change it;
 - bounded by its own contact rows: the contact edges are those cubic curves
   (no polyline), so the patch boundary and its edges agree exactly, and the
   boss seam's crossing is a station whose contact is the exact one.
 
 Stations are placed adaptively: a span is halved until the patch over it is
-within half the target of the closed-form sections (7 x 17 samples per span,
-each sample's distance from the exact section circle at its own `v`, which
-bounds its distance from the true surface, and each contact's distance from
-the exact contact). The assembled carrier is measured again at 31 x 17
-samples per span, and that value, the station count and the target are logged
-under `remus_approx`. The target is the modeling tolerance (1e-7), or
-coordinate rounding (1e-11 of the corner's reach from the origin) where that
-is larger.
+within half the target of the closed-form sections on 31 x 17 samples per
+span (each sample's distance from the exact section circle at its own `v`,
+which bounds its distance from the true surface, and each contact's distance
+from the exact contact). The assembled carrier is sampled the same way, and
+its largest sample, the station count and the target are logged under
+`remus_approx`. That figure is a **sampled maximum, not a bound**: the factor
+two between it and the target covers the gaps between samples (a grid four
+times denser in both directions finds the true maximum within 5 % of the
+sampled one on every test corner). The target is the modeling tolerance
+(1e-7), or coordinate rounding (1e-11 of the patch's own reach from the
+origin, `R + 3r` past the frame origin) where that is larger. The reach is
+the patch's, not its edges': a round run out to x = 1e7 once loosened the
+target to 1e-4 and left the boss edge 4.2e-6 off the boss.
 
-| Corner | Stations before / after | Deviation from the rolling-ball surface, before / after |
+| Corner | Stations before / after | Deviation from the rolling-ball surface (sampled max), before / after |
 |---|---|---|
 | R12 boss, R1 rounds | 514 / 33 | 1.2e-6 / 3.5e-8 |
 | R6 boss, R4 rounds (Gentle-Gecko) | 514 / 79 | 5.5e-6 / 4.9e-8 |
+| R6 boss, R5 rounds | 514 / 100 | - / 4.9e-8 |
 | R3 boss, R0.4 rounds | 514 / 33 | - / 1.7e-8 |
+| R0.2 boss, R1 rounds | 514 / 91 | - / 4.9e-8 |
 | R0.006 boss, R0.005 rounds | 514 / 17 | - / 2.5e-8 |
-| R6000 boss, R5000 rounds | 514 / 426 | - / below 3.2e-7 |
+| R6000 boss, R5000 rounds | 514 / 491 | - / 1.0e-7 (target 2.1e-7, rounding-floored) |
 
 "Before" is the ruled carrier through 514 exact sections, measured the same
 way against the pipe of the ball radius about the spine. On the R12 / R1
 corner the patch now meets the boss, the seam cylinder, the round and the
 torus within 3.2e-5 degrees (before: steps of about 0.09 degrees) and its
 edges lie within 9e-8 of both faces (before: about 5e-6).
+
+A boss small against the ball bends the spine tighter than the ball (below
+a boss of about 0.155 ball radii): the pipe about it turns inside out on its
+inner side, and once that reaches the arc between the contacts the corner
+folds into its neighbouring balls (R0.01 and R0.05 bosses under R1 rounds, by
+0.017 and 0.0045). The equal-radius corner is refused there by the same fold
+test as the unequal one; the former ruled corner built it anyway. R0.1 and
+larger bosses under R1 build.
 
 Readers of the corner: the blend group reads the carrier as a lofted
 circular-section carrier (sections off the surface, one radius to 1e-3),
@@ -102,7 +122,19 @@ and the shoulder it moves through) works on ruled stations; its strict read
 (`cap_reblend/smooth.rs`) sees the smooth carrier through at least 512 ruled
 stations at the carrier's own `v`, each the circle of the carrier's radius
 through its contacts there, within the ruled family's chord error (2e-5 of
-the radius) of the carrier, as the stored corner was before.
+the radius) of the carrier, as the stored corner was before. The shape alone
+does not qualify a carrier (a quarter cone degree-elevated to cubic passes
+it), so every station is verified first: the carrier's own section must lie
+on that circle within 1e-6 and its normal must pass through the circle's
+centre. Cap contours are solved on the stored carrier itself, with its own
+normal, so the contacts lie on the face the trim cuts (solved on the ruled
+read they stood 1.7e-6 and more off it, against a tolerance of 1e-7).
+
+Booleans through the corner: the exact pipeline refuses a notch or slab
+through it (`ExactOnlyUnattainable`), as it refused the same cuts through
+the former ruled corner; the disclosed approximate fallback cuts it into a
+valid closed solid. STEP export and import keep the carrier, its census
+and its continuity.
 
 ### Alternatives considered
 

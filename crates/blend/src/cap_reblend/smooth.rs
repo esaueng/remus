@@ -15,6 +15,15 @@
 //!
 //! The read lies within the ruled family's own chord error (as the corner
 //! was stored before it became smooth) of the carrier.
+//!
+//! The shape checks alone do not make a carrier a rolling-ball corner (a
+//! quarter cone, degree-elevated to cubic in V, passes them), so every
+//! station is verified before it is snapped: the carrier's own section
+//! there must lie on the circle of the first section's radius through its
+//! contacts, and the carrier's normal must pass through that circle's
+//! centre at both contacts and between them. A carrier of one radius whose
+//! normals all meet the section centres is the pipe about those centres,
+//! the rolling ball's surface; anything else is refused.
 
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::nurbs::surface::NurbsSurface;
@@ -26,6 +35,17 @@ use crate::section::CircSection;
 
 /// Ruled stations a smooth carrier is read through, at least.
 const STATIONS: usize = 512;
+/// How far a verified section may lie off its rolling circle: ten times the
+/// modeling tolerance the carrier is fitted to (or its coordinates'
+/// rounding, far from the origin).
+const SECTION_TOLERANCE: f64 = 1e-6;
+/// How far (sine of the angle) the carrier's normal may lean off a verified
+/// section's radius. The carrier's normal follows the true surface's to
+/// about 1e-5 (under 2e-5 on a 0.005 ball); a cone of the same contacts
+/// leans by its half angle.
+const NORMAL_TOLERANCE: f64 = 1e-3;
+/// Points checked across each section.
+const SECTION_SAMPLES: u32 = 8;
 
 /// Whether `surface` has the smooth corner carrier's shape: degree (2, 3),
 /// three rows over a clamped `[0, 1]` U domain, unit weights on both
@@ -148,12 +168,42 @@ fn snapped(
     })
 }
 
+/// Refuses unless `surface`'s own section at `section.t` lies on `section`
+/// within `tolerance` and its normal passes through `section`'s centre.
+fn verify(surface: &NurbsSurface, section: &CircSection, tolerance: f64) -> Result<(), BlendError> {
+    let axis = (section.p1 - section.center)
+        .cross(section.p2 - section.center)
+        .normalize()?;
+    for k in 0..=SECTION_SAMPLES {
+        let u = f64::from(k) / f64::from(SECTION_SAMPLES);
+        let offset = surface.evaluate(u, section.t) - section.center;
+        let height = offset.dot(axis);
+        let planar = (offset - axis * height).length();
+        let off = (planar - section.radius).hypot(height);
+        if off.is_nan() || off > tolerance {
+            return Err(refusal(
+                "smooth cap corner section leaves its rolling circle",
+            ));
+        }
+        if k % 4 == 0 {
+            let normal = surface.normal(u, section.t)?.normalize()?;
+            if normal.cross(offset.normalize()?).length() > NORMAL_TOLERANCE {
+                return Err(refusal(
+                    "smooth cap corner normal leaves its rolling section",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The ruled station read of a smooth corner carrier, or `None` when
 /// `surface` is not one.
 ///
 /// # Errors
-/// A carrier whose sections do not keep one radius, or that a ruled read
-/// cannot represent.
+/// A carrier whose sections are not all circles of one radius about
+/// centres its normals pass through, or that a ruled read cannot
+/// represent.
 #[allow(clippy::cast_precision_loss)]
 pub(super) fn ruled_read(surface: &NurbsSurface) -> Result<Option<NurbsSurface>, BlendError> {
     if !is_smooth_carrier(surface) {
@@ -174,6 +224,17 @@ pub(super) fn ruled_read(surface: &NurbsSurface) -> Result<Option<NurbsSurface>,
     }
     let centre = middle + (middle - apex) * (square / (1.0 - square));
     let radius = (start - centre).length();
+    if !radius.is_finite() || radius <= 0.0 {
+        return Err(refusal("smooth cap corner has a degenerate section"));
+    }
+    let scale = surface
+        .control_points()
+        .iter()
+        .flatten()
+        .fold(0.0f64, |m, p| {
+            m.max(p.x().abs()).max(p.y().abs()).max(p.z().abs())
+        });
+    let tolerance = SECTION_TOLERANCE.max(scale * 1e-10);
     let spans = stations.len() - 1;
     let per_span = STATIONS.div_ceil(spans).max(1);
     let mut sections = Vec::with_capacity(spans * per_span + 1);
@@ -181,12 +242,16 @@ pub(super) fn ruled_read(surface: &NurbsSurface) -> Result<Option<NurbsSurface>,
         for step in 0..per_span {
             let v = (pair[1] - pair[0]).mul_add(step as f64 / per_span as f64, pair[0]);
             let (start, apex, end, _) = rows.at(v);
-            sections.push(snapped(start, apex, end, radius, v)?);
+            let section = snapped(start, apex, end, radius, v)?;
+            verify(surface, &section, tolerance)?;
+            sections.push(section);
         }
     }
     let last = stations[spans];
     let (start, apex, end, _) = rows.at(last);
-    sections.push(snapped(start, apex, end, radius, last)?);
+    let section = snapped(start, apex, end, radius, last)?;
+    verify(surface, &section, tolerance)?;
+    sections.push(section);
     let mut knots_v = Vec::with_capacity(sections.len() + 2);
     knots_v.push(sections[0].t);
     knots_v.extend(sections.iter().map(|section| section.t));
@@ -270,5 +335,44 @@ mod tests {
             assert!(worst < 2e-5 * radius, "R{boss}/r{radius}: {worst}");
             assert!(ruled_read(&ruled).unwrap().is_none());
         }
+    }
+
+    /// A quarter cone whose section radius runs from 1 to 1.2, its linear
+    /// net degree-elevated to cubic in V, has the smooth carrier's shape
+    /// (degree (2, 3), unit contact weights, clamped knots), and a reader
+    /// that took the first section's radius for all of them snapped its
+    /// last section to a circle of radius 1 about (0.2258, 0.2258, 1)
+    /// instead of its own of radius 1.2 about (0, 0, 1). It is refused.
+    #[test]
+    fn a_cone_of_carrier_shape_is_refused() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let net = |v: f64| {
+            let r = 0.2f64.mul_add(v, 1.0);
+            [
+                Point3::new(r, 0.0, v),
+                Point3::new(r, r, v),
+                Point3::new(0.0, r, v),
+            ]
+        };
+        // A linear net's cubic Bezier points sit at thirds.
+        let at = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0];
+        let points: Vec<Vec<Point3>> = (0..3)
+            .map(|row| at.iter().map(|&v| net(v)[row]).collect())
+            .collect();
+        let cone = NurbsSurface::new(
+            2,
+            3,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            points,
+            vec![vec![1.0; 4], vec![w; 4], vec![1.0; 4]],
+        )
+        .unwrap();
+        for v in [0.0, 0.5, 1.0] {
+            let p = cone.evaluate(0.3, v);
+            assert!((p.x().hypot(p.y()) - 0.2f64.mul_add(v, 1.0)).abs() < 1e-12);
+        }
+        assert!(is_smooth_carrier(&cone));
+        assert!(ruled_read(&cone).is_err());
     }
 }
