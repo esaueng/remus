@@ -2781,14 +2781,26 @@ pub fn intersect_analytic_analytic_hinted(
         && (v_range_hint_a.is_some() || v_range_hint_b.is_some())
         && c1.axis().cross(c2.axis()).length() > PARALLEL_AXES_SINE
     {
-        qualify_bounded_cylinder_section(
-            c1,
-            c2,
-            &marched.curves,
-            marched.v_range_a,
-            marched.v_range_b,
-            marched.reach,
-        )?;
+        // A band left out bounds nothing on that wall: the marcher's default
+        // range is no face's, and coverage proved over it proves nothing of
+        // the section beyond it. Read such a wall over the section's whole
+        // extent along its axis instead, so a section the march did not
+        // reach is refused, never certified away.
+        // Where that extent cannot be read (an origin so far out that the
+        // closest points do not round to finite values), no band bounds the
+        // wall and the reading is refused.
+        let extent = cylinder_section_extent(c1, c2);
+        let range = |hint: Option<(f64, f64)>, marched: (f64, f64), side: usize| match hint {
+            Some(_) => Some(marched),
+            None => extent.map(|e| e[side]),
+        };
+        let (Some(range_a), Some(range_b)) = (
+            range(v_range_hint_a, marched.v_range_a, 0),
+            range(v_range_hint_b, marched.v_range_b, 1),
+        ) else {
+            return Err(MathError::ConvergenceFailure { iterations: 0 });
+        };
+        qualify_bounded_cylinder_section(c1, c2, &marched.curves, range_a, range_b, marched.reach)?;
     }
     Ok(marched.curves)
 }
@@ -3251,13 +3263,18 @@ fn try_algebraic_intersection(
             let qualified = |curves: &[IntersectionCurve]| {
                 !near_crossing || on_cylinder_section(c1, c2, curves)
             };
+            // A bounded call's bands, for a reading the sampler forms about
+            // the axes' closest points (see `cylinder_section_anchor`).
+            let bands =
+                (v_range_a.is_some() || v_range_b.is_some()).then_some([v_range_a, v_range_b]);
+            let swapped = bands.map(|[a, b]| [b, a]);
             for fit in [CylCylFit::Direct, CylCylFit::Stable] {
-                if let Some(curves) = sample_cylinder_cylinder(c1, c2, fit)?
+                if let Some(curves) = sample_cylinder_cylinder(c1, c2, fit, bands)?
                     && qualified(&curves)
                 {
                     return Ok(Some(curves));
                 }
-                if let Some(mut curves) = sample_cylinder_cylinder(c2, c1, fit)?
+                if let Some(mut curves) = sample_cylinder_cylinder(c2, c1, fit, swapped)?
                     && qualified(&curves)
                 {
                     for curve in &mut curves {
@@ -4431,6 +4448,50 @@ fn distance_to_cylinder_section(
     None
 }
 
+/// An upper bound on the distance from `p` to the section of `c1` and `c2`,
+/// for a section read by its wall residuals: minimum-norm Gauss-Newton
+/// steps on both residuals, as in [`distance_to_cylinder_section`], settled
+/// once the residuals reach the rounding of the points they are measured
+/// at, plus how far the settled point may still lie from the section
+/// across both walls, `(|g₁| + |g₂|) / sin θ` to first order (`θ` the angle
+/// between the walls' normals there): near tangency a residual of `1e-15`
+/// is no point of the section. `None` when the steps do not settle or the
+/// walls are tangent to rounding.
+fn cylinder_section_distance_bound(
+    c1: &CylindricalSurface,
+    c2: &CylindricalSurface,
+    p: Point3,
+) -> Option<f64> {
+    let wall = |c: &CylindricalSurface, x: Point3| {
+        let q = x - c.origin();
+        let q = Vec3::new(q.x(), q.y(), q.z());
+        let radial = q - c.axis() * q.dot(c.axis());
+        let len = radial.length();
+        (len - c.radius(), radial * (1.0 / len), q.length())
+    };
+    let floor = 1e-12 * c1.radius().max(c2.radius());
+    let mut x = p;
+    for _ in 0..64 {
+        let ((g1, n1, l1), (g2, n2, l2)) = (wall(c1, x), wall(c2, x));
+        let c = n1.dot(n2);
+        let det = c.mul_add(-c, 1.0);
+        if det.is_nan() || det <= 1e-24 {
+            return None;
+        }
+        // A residual is rounded at the size of `x − oᵢ`, not of the radius:
+        // far along an axis it cannot settle below that.
+        let settled = floor.max(8.0 * f64::EPSILON * (l1 + l2));
+        if g1.abs().max(g2.abs()) <= settled {
+            let across = (g1.abs() + g2.abs()) / det.sqrt();
+            return Some((x - p).length() + across);
+        }
+        let alpha = c.mul_add(g2, -g1) / det;
+        let beta = c.mul_add(g1, -g2) / det;
+        x = x + n1 * alpha + n2 * beta;
+    }
+    None
+}
+
 /// Whether every point of `curves` (its samples and 8 evaluations per
 /// sample along the curve) lies within [`CYL_CYL_FIT_TARGET`] of the actual
 /// section of `c1` and `c2`, not merely of both walls: near tangency of the
@@ -4784,8 +4845,10 @@ fn walk_stub(
 ///   walls. Any branch with a resolvable stretch must still be traced there.
 ///
 /// An inverted band is empty; a band of zero width is a circle of cells.
-/// `false` once [`SECTION_COVER_CELLS`] cells are spent, or a cell falls
-/// under an eighth of [`SECTION_NEAR`] (or a millionth of the radius).
+/// `false` once [`SECTION_COVER_CELLS`] cells are spent, a cell falls
+/// under an eighth of [`SECTION_NEAR`] (or a millionth of the radius), or a
+/// cell's midpoint rounds onto one of its ends. Each ball is sized from the
+/// rounded midpoint and widened by the rounding of the cell's centre.
 fn covers_bounded_section(
     field: &CylinderSectionField,
     c1: &CylindricalSurface,
@@ -4823,12 +4886,28 @@ fn covers_bounded_section(
     if hi < lo || v_range_2.1 < v_range_2.0 {
         return true;
     }
+    // Cells are read about the field's origin, `c1`'s axis point at the
+    // band's middle, by their offset `w = v − mid` from it: about the stored
+    // origin a far band's parameters, and every cell's midpoint, round to a
+    // grid coarser than the section (half a unit at `2⁵²`), and a ball sized
+    // for an exact midpoint misses what the rounding moved out of it. What
+    // is left is charged to each ball: the field origin's own offset from
+    // the axis (exact), the rounding of the band's offsets from its middle
+    // and of the cell's centre, and `v₂`'s rounding in the band test.
+    let eps = f64::EPSILON;
+    let mid = f64::midpoint(lo, hi);
+    let (w_lo, w_hi) = (lo - mid, hi - mid);
+    let (o1, a1, x1, y1) = (field.o1, c1.axis(), c1.x_axis(), c1.y_axis());
+    let o1_len = Vec3::new(o1.x(), o1.y(), o1.z()).length();
+    let o2 = c2.origin();
+    let o2_len = Vec3::new(o2.x(), o2.y(), o2.z()).length();
+    let slack = field.offsets[0] + 2.0 * eps * w_lo.abs().max(w_hi.abs());
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         clippy::cast_precision_loss
     )]
-    let rows = ((hi - lo) / (TAU * r1 / 32.0)).ceil().clamp(1.0, 256.0) as usize;
+    let rows = ((w_hi - w_lo) / (TAU * r1 / 32.0)).ceil().clamp(1.0, 256.0) as usize;
     let mut cells: Vec<[f64; 4]> = Vec::with_capacity(32 * rows);
     for i in 0..32_u32 {
         for j in 0..rows {
@@ -4837,8 +4916,8 @@ fn covers_bounded_section(
             cells.push([
                 TAU * f64::from(i) / 32.0,
                 TAU * f64::from(i + 1) / 32.0,
-                (hi - lo).mul_add(j0, lo),
-                (hi - lo).mul_add(j1, lo),
+                (w_hi - w_lo).mul_add(j0, w_lo),
+                (w_hi - w_lo).mul_add(j1, w_lo),
             ]);
         }
     }
@@ -4849,11 +4928,18 @@ fn covers_bounded_section(
         if spent > SECTION_COVER_CELLS {
             return false;
         }
+        let (um, vm) = (f64::midpoint(u0, u1), f64::midpoint(v0, v1));
         let (du, dv) = (r1 * (u1 - u0), v1 - v0);
-        let rho = 0.5 * du.hypot(dv);
-        let c = c1.evaluate(f64::midpoint(u0, u1), f64::midpoint(v0, v1));
-        let v2 = (c - c2.origin()).dot(c2.axis());
-        if v2 + rho < v_range_2.0 || v2 - rho > v_range_2.1 {
+        // The half diagonal from the rounded midpoint, not half the cell's.
+        let half = (r1 * (u1 - um).max(um - u0)).hypot((v1 - vm).max(vm - v0));
+        let (sin_u, cos_u) = um.sin_cos();
+        let c = o1 + x1 * (r1 * cos_u) + y1 * (r1 * sin_u) + a1 * vm;
+        let rounding = 8.0 * eps * (o1_len + r1 + vm.abs()) + slack;
+        let rho = half.mul_add(1.0 + 4.0 * eps, rounding);
+        let c_len = Vec3::new(c.x(), c.y(), c.z()).length();
+        let v2 = (c - o2).dot(c2.axis());
+        let v2_reach = (8.0 * eps).mul_add(c_len + o2_len, rho);
+        if v2 + v2_reach < v_range_2.0 || v2 - v2_reach > v_range_2.1 {
             continue;
         }
         // A fogged ball beside a walk that stopped at the fog: the stretch
@@ -4867,15 +4953,22 @@ fn covers_bounded_section(
         if field.clear(c, rho) || covered(c, rho) || fog() {
             continue;
         }
-        if rho < floor {
+        // A cell under the floor is refused, as is one whose halving would
+        // not shrink it (its midpoint rounded onto an end): no subdivision
+        // that makes no progress.
+        if half < floor {
             return false;
         }
         if du >= dv {
-            let um = f64::midpoint(u0, u1);
+            if !(u0 < um && um < u1) {
+                return false;
+            }
             cells.push([u0, um, v0, v1]);
             cells.push([um, u1, v0, v1]);
         } else {
-            let vm = f64::midpoint(v0, v1);
+            if !(v0 < vm && vm < v1) {
+                return false;
+            }
             cells.push([u0, u1, v0, vm]);
             cells.push([u0, u1, vm, v1]);
         }
@@ -5308,7 +5401,7 @@ fn algebraic_cylinder_cylinder(
     c1: &CylindricalSurface,
     c2: &CylindricalSurface,
 ) -> Result<Option<Vec<IntersectionCurve>>, MathError> {
-    sample_cylinder_cylinder(c1, c2, CylCylFit::Direct)
+    sample_cylinder_cylinder(c1, c2, CylCylFit::Direct, None)
 }
 
 /// How [`sample_cylinder_cylinder`] forms the quadratic and fits the
@@ -5330,6 +5423,123 @@ enum CylCylFit {
     Stable,
 }
 
+/// A conservative range along each axis (`c1`'s then `c2`'s, read from its
+/// stored origin as `v` is) holding every point of the section of two
+/// cylinders whose axes cross: within `(r₁ + r₂ + |d|) / sin θ` of the axes'
+/// closest points `t₁`, `t₂` (`q = (v − t₁)a₁ + r₁e + d` is `r₂` from `c2`'s
+/// axis, and `|q × a₂| ≥ |v − t₁| sin θ − r₁ − |d|`), widened by a thousandth
+/// and by a bound on the rounding of `t₁`, `t₂` and `d`, which grows with the
+/// stored origins' magnitudes and `1 / sin θ`: two origins `2⁵²` out read
+/// `t₂` `0.35` off, which an unwidened range turned into a proof that a
+/// band holding the section was empty. `None` for axes parallel to
+/// rounding or values that are not finite.
+fn cylinder_section_extent(
+    c1: &CylindricalSurface,
+    c2: &CylindricalSurface,
+) -> Option<[(f64, f64); 2]> {
+    let (o1, o2) = (c1.origin(), c2.origin());
+    let (a1, a2) = (c1.axis(), c2.axis());
+    let (r1, r2) = (c1.radius(), c2.radius());
+    let cross = a1.cross(a2);
+    let cross_sq = cross.length_squared();
+    let sine = cross_sq.sqrt();
+    if sine <= PARALLEL_AXES_SINE {
+        return None;
+    }
+    let delta = Vec3::new(o1.x() - o2.x(), o1.y() - o2.y(), o1.z() - o2.z());
+    let t1 = -delta.cross(a2).dot(cross) / cross_sq;
+    let d = cross * (delta.dot(cross) / cross_sq);
+    let t2 = (delta + a1 * t1).dot(a2);
+    let position = |p: Point3| Vec3::new(p.x(), p.y(), p.z()).length();
+    // Every quantity above is a short sum of products of magnitudes at most
+    // `m`, divided by at most `sin² θ`: a generous bound on its rounding.
+    let m = position(o1) + position(o2) + t1.abs() + t2.abs() + r1 + r2;
+    let rounding = 64.0 * f64::EPSILON * m / cross_sq;
+    let half = 1.001f64.mul_add((r1 + r2 + d.length()) / sine, rounding * (1.0 + 1.0 / sine));
+    let range = |t: f64| (t - half, t + half);
+    [t1, t2, half]
+        .iter()
+        .all(|x| x.is_finite())
+        .then(|| [range(t1), range(t2)])
+}
+
+/// Where [`sample_cylinder_cylinder`] forms its quadratic for `c1`'s
+/// angle: `None` to keep the stored origins, or `(d, t₁)` to form it about
+/// the axes' closest points, `o₁ + t₁a₁` on `c1`'s axis and `o₁ + t₁a₁ − d`
+/// on `c2`'s, `d = ŵ((o₁ − o₂)·ŵ)`, `ŵ = a₁ × a₂ / |a₁ × a₂|`.
+///
+/// About the stored origins, `q` (a point of `c1` less `c2`'s origin) is as
+/// long as the origins lie apart, and `disc = b² − 4ac` rounds by about
+/// `ε|q|²`. The hammer holder's round and hole with their origins `30 000`
+/// along their axes read `disc` 1e-6 off, ten times the `-tol` clamp it is
+/// held to: the tangency node where the hole's top touches the round's
+/// crest read as a gap, and the oval through it missed the section by
+/// 2.9e-6 while staying within 1e-8 of both walls. About the closest points
+/// `q` is as long as `c1`'s radius and the axes' separation, wherever the
+/// origins lie, so the pair reads as it does placed at its section.
+///
+/// The stored origins are kept, and the quadratic, its roots and every
+/// section read from them stay bit for bit as they were, while a
+/// first-order estimate of their rounding of `disc`, `512 ε (S·P + S² +
+/// r₂²)` (`S = |o₁ − o₂| + r₁` bounds `|q|`, `P = |o₁| + |o₂| + r₁` the
+/// magnitudes `q` is rounded at), stays within a sixteenth of the clamp.
+/// Past it the closest points are taken where they shorten `q` (their
+/// estimate, `P = S = |d| + r₁`, is smaller).
+fn cylinder_section_anchor(
+    c1: &CylindricalSurface,
+    c2: &CylindricalSurface,
+) -> Option<(Vec3, f64)> {
+    #[cfg(test)]
+    if STORED_ORIGINS_ONLY.with(std::cell::Cell::get) {
+        return None;
+    }
+    let (o1, o2) = (c1.origin(), c2.origin());
+    let (a1, a2) = (c1.axis(), c2.axis());
+    let (r1, r2) = (c1.radius(), c2.radius());
+    let position = |p: Point3| Vec3::new(p.x(), p.y(), p.z()).length();
+    let delta = Vec3::new(o1.x() - o2.x(), o1.y() - o2.y(), o1.z() - o2.z());
+    let estimate = |s: f64, p: f64| 512.0 * f64::EPSILON * s.mul_add(p, s.mul_add(s, r2 * r2));
+    let stored = delta.length() + r1;
+    let stored_error = estimate(stored, position(o1) + position(o2) + r1);
+    if stored_error <= Tolerance::new().linear / 16.0 {
+        return None;
+    }
+    let cross = a1.cross(a2);
+    let cross_sq = cross.length_squared();
+    // `t₁ = ((o₂ − o₁) × a₂)·(a₁ × a₂) / |a₁ × a₂|²`, as for the crossing
+    // ellipses: no `1 − (a₁·a₂)²` cancellation.
+    let t1 = -delta.cross(a2).dot(cross) / cross_sq;
+    let d = cross * (delta.dot(cross) / cross_sq);
+    let anchored = d.length() + r1;
+    (t1.is_finite() && estimate(anchored, anchored) < stored_error).then_some((d, t1))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Test-only: read every cylinder pair about its stored origins, as
+    /// before [`cylinder_section_anchor`], for differential oracles.
+    static STORED_ORIGINS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with [`cylinder_section_anchor`] off: the sampler then reads
+/// every pair about its stored origins, exactly as before it (test only).
+#[cfg(test)]
+fn with_stored_origins<T>(f: impl FnOnce() -> T) -> T {
+    STORED_ORIGINS_ONLY.with(|off| off.set(true));
+    let out = f();
+    STORED_ORIGINS_ONLY.with(|off| off.set(false));
+    out
+}
+
+/// The section of two cylinders with non-parallel axes, sampled around
+/// `c1`'s angle and fitted as the direct or stable form `fit` reads it.
+/// `bands` (a bounded call's, `c1`'s then `c2`'s, either possibly absent)
+/// lets a pair whose stored origins cost the clamp its digits be read about
+/// the axes' closest points (see [`cylinder_section_anchor`]), that reading
+/// kept only once both its directions are proved within the bands, each
+/// read within the section's extent along its axis
+/// ([`qualify_bounded_cylinder_section`]); `None` reads every pair about its
+/// stored origins.
 #[allow(
     clippy::too_many_lines,
     clippy::unnecessary_wraps,
@@ -5339,6 +5549,7 @@ fn sample_cylinder_cylinder(
     c1: &CylindricalSurface,
     c2: &CylindricalSurface,
     fit: CylCylFit,
+    bands: Option<[Option<(f64, f64)>; 2]>,
 ) -> Result<Option<Vec<IntersectionCurve>>, MathError> {
     let stable = fit == CylCylFit::Stable;
     let alpha = c1.axis().dot(c2.axis());
@@ -5376,6 +5587,52 @@ fn sample_cylinder_cylinder(
         }
     }
 
+    // Where the quadratic is formed: about the stored origins, or, for a
+    // bounded call, about the axes' closest points where the stored origins
+    // lie far enough apart to cost the decisions below their digits (see
+    // `cylinder_section_anchor`). `v` is still read from `c1`'s stored
+    // origin. An unbounded call reads every pair as it always has.
+    let anchor = bands.and_then(|_| cylinder_section_anchor(c1, c2));
+    // A reading about the closest points is new: kept only once both of its
+    // directions are proved within the bands by the marcher's own
+    // qualification (every sample and evaluation on the section, every
+    // section point in the bands traced, by a bounded cell subdivision), an
+    // empty reading included; refused to the marcher otherwise.
+    let qualified_reading = |curves: Vec<IntersectionCurve>| {
+        let (Some(_), Some([band_1, band_2])) = (anchor, bands) else {
+            return Some(curves);
+        };
+        // Each band read within the section's conservative extent along
+        // its axis (a missing band, that extent): no section point is lost,
+        // and the cells the coverage is proved over stay finite.
+        let [extent_1, extent_2] = cylinder_section_extent(c1, c2)?;
+        let within = |band: Option<(f64, f64)>, (lo, hi): (f64, f64)| {
+            band.map_or((lo, hi), |(a, b)| (a.min(b).max(lo), a.max(b).min(hi)))
+        };
+        // The cells' lookup bucket: no less than the longest step between
+        // samples, so a sample's nearest neighbours lie in the buckets
+        // beside it.
+        let bucket = curves
+            .iter()
+            .flat_map(|c| {
+                c.points
+                    .windows(2)
+                    .map(|w| (w[1].point - w[0].point).length())
+            })
+            .fold(0.05 * r1.min(r2), f64::max);
+        qualify_bounded_cylinder_section(
+            c1,
+            c2,
+            &curves,
+            within(band_1, extent_1),
+            within(band_2, extent_2),
+            2.0 * bucket,
+        )
+        .ok()
+        .map(|()| curves)
+    };
+    let along = |v_local: f64| anchor.map_or(v_local, |(_, t1)| t1 + v_local);
+
     // Sample u from 0 to 2π on cylinder 1. Offset by half a step to avoid
     // landing exactly on crossing points where disc=0 and both curves coincide.
     // This ensures the two algebraic branches have distinct sample endpoints,
@@ -5389,9 +5646,22 @@ fn sample_cylinder_cylinder(
         let (sin_u, cos_u) = u.sin_cos();
         // Radial point on c1 at angle u, height v=0:
         // q = c1.origin + r1*(cos(u)*x1 + sin(u)*y1) - c2.origin
-        let qx = o1.x() + r1 * (cos_u * x1.x() + sin_u * y1.x()) - o2.x();
-        let qy = o1.y() + r1 * (cos_u * x1.y() + sin_u * y1.y()) - o2.y();
-        let qz = o1.z() + r1 * (cos_u * x1.z() + sin_u * y1.z()) - o2.z();
+        let (qx, qy, qz) = if let Some((d, _)) = anchor {
+            // About the anchor: `d` runs from `c2`'s axis to `c1`'s, square
+            // to both, so `q` stays the size of the section, not of the
+            // placement.
+            (
+                d.x() + r1 * (cos_u * x1.x() + sin_u * y1.x()),
+                d.y() + r1 * (cos_u * x1.y() + sin_u * y1.y()),
+                d.z() + r1 * (cos_u * x1.z() + sin_u * y1.z()),
+            )
+        } else {
+            (
+                o1.x() + r1 * (cos_u * x1.x() + sin_u * y1.x()) - o2.x(),
+                o1.y() + r1 * (cos_u * x1.y() + sin_u * y1.y()) - o2.y(),
+                o1.z() + r1 * (cos_u * x1.z() + sin_u * y1.z()) - o2.z(),
+            )
+        };
         let (b_coeff, c_coeff) = if stable {
             let q = Vec3::new(qx, qy, qz);
             (
@@ -5424,8 +5694,8 @@ fn sample_cylinder_cylinder(
         }
         let sqrt_disc = disc.max(0.0).sqrt();
         let roots = (
-            (-b_coeff + sqrt_disc) / (2.0 * a_coeff),
-            (-b_coeff - sqrt_disc) / (2.0 * a_coeff),
+            along((-b_coeff + sqrt_disc) / (2.0 * a_coeff)),
+            along((-b_coeff - sqrt_disc) / (2.0 * a_coeff)),
         );
         // The clamp is in `disc` units, which scale with `1 − α²`: nearly
         // parallel axes admit a non-real pair whose clamped double root lies
@@ -5494,7 +5764,7 @@ fn sample_cylinder_cylinder(
     let branches_meet = |u: f64| {
         let (b_coeff, disc) = quadratic_at(u);
         let root = disc.max(0.0).sqrt();
-        let on = |signed: f64| c1.evaluate(u, (signed - b_coeff) / (2.0 * a_coeff));
+        let on = |signed: f64| c1.evaluate(u, along((signed - b_coeff) / (2.0 * a_coeff)));
         (on(root) - on(-root)).length() <= weld_band
     };
     for i in 0..n_samples {
@@ -5550,6 +5820,49 @@ fn sample_cylinder_cylinder(
                 off_cylinder(c1, p).max(off_cylinder(c2, p))
             })
             .fold(at_points, f64::max)
+    };
+    // A reading about the closest points is new: it is the reading the pair
+    // has placed at its section, which near tangency a fit can keep within
+    // the target of both walls while missing the section itself by far more
+    // (a hole lowered `1e-10` under a round's crest, 1.2e-3). Its fits are
+    // read denser while their probes inside both bands (widened by the weld
+    // band) miss the section itself ([`cylinder_section_distance_bound`]),
+    // and refused when a root does: `Ok(())`, or `Err(at_points)`, whether a
+    // fit point (a root, which no denser grid reads better) is off. Only a
+    // guide: what is kept is decided by `qualified_reading`. A reading about
+    // the stored origins is kept as it always was.
+    let held = |curve: &crate::nurbs::curve::NurbsCurve, pts: &[Point3]| {
+        use crate::traits::ParametricCurve;
+        let (Some(_), Some(bands)) = (anchor, bands) else {
+            return Ok(());
+        };
+        let weld = 100.0 * Tolerance::new().linear;
+        let in_band = |c: &CylindricalSurface, band: Option<(f64, f64)>, p: Point3| {
+            band.is_none_or(|(lo, hi)| {
+                let q = p - c.origin();
+                let v = Vec3::new(q.x(), q.y(), q.z()).dot(c.axis());
+                v >= lo.min(hi) - weld && v <= lo.max(hi) + weld
+            })
+        };
+        let within = |p: Point3| {
+            !(in_band(c1, bands[0], p) && in_band(c2, bands[1], p))
+                || cylinder_section_distance_bound(c1, c2, p)
+                    .is_some_and(|d| d <= CYL_CYL_FIT_TARGET)
+        };
+        if !pts.iter().all(|&p| within(p)) {
+            return Err(true);
+        }
+        let (t0, t1) = ParametricCurve::domain(curve);
+        let probes = 8 * pts.len();
+        (0..=probes)
+            .all(|i| {
+                within(ParametricCurve::evaluate(
+                    curve,
+                    (t1 - t0).mul_add(i as f64 / probes as f64, t0),
+                ))
+            })
+            .then_some(())
+            .ok_or(false)
     };
     let fit_points = |pts: &[Point3]| -> Vec<IntersectionPoint> {
         pts.iter()
@@ -5650,13 +5963,28 @@ fn sample_cylinder_cylinder(
                 return Ok(None);
             }
             if worst <= CYL_CYL_FIT_TARGET {
+                // A root off the section is a refusal, a fit off it between
+                // roots reads denser.
+                match fitted
+                    .iter()
+                    .map(|(pts, curve)| held(curve, pts))
+                    .find(Result::is_err)
+                {
+                    Some(Err(true)) => return Ok(None),
+                    Some(_) if density >= CYL_CYL_MAX_SAMPLES => return Ok(None),
+                    Some(_) => {
+                        density *= 2;
+                        continue;
+                    }
+                    None => {}
+                }
                 for (pts, curve) in fitted {
                     curves.push(IntersectionCurve {
                         curve,
                         points: fit_points(&pts),
                     });
                 }
-                return Ok(Some(curves));
+                return Ok(qualified_reading(curves));
             }
             density *= 2;
         }
@@ -5673,7 +6001,7 @@ fn sample_cylinder_cylinder(
     // `v_plus == v_minus`), so the window's real breakout is the single closed
     // oval: plus-branch out, minus-branch back.
     if samples.iter().all(Option::is_none) {
-        return Ok(Some(curves));
+        return Ok(qualified_reading(curves));
     }
     // Rotate so index 0 starts a window, making each window contiguous despite
     // the period wrap. A window starts after a sample without roots or after
@@ -5723,7 +6051,7 @@ fn sample_cylinder_cylinder(
             let u = half.mul_add(-cos_t, mid);
             let (b_coeff, disc) = quadratic_at(u);
             let root = disc.max(0.0).sqrt().copysign(sin_t);
-            c1.evaluate(u, (root - b_coeff) / (2.0 * a_coeff))
+            c1.evaluate(u, along((root - b_coeff) / (2.0 * a_coeff)))
         };
         // Uniform `θ` parameters: the interpolant follows the smooth `θ`
         // parameterization rather than chord length, and the density grows
@@ -5759,7 +6087,16 @@ fn sample_cylinder_cylinder(
                 return Ok(None);
             };
             let worst = fit_deviation(&curve, &pts);
-            if worst <= CYL_CYL_FIT_TARGET {
+            // As for the all-angle branches: a root off the section refused.
+            let section = if worst <= CYL_CYL_FIT_TARGET {
+                held(&curve, &pts)
+            } else {
+                Err(false)
+            };
+            if section == Err(true) {
+                return Ok(None);
+            }
+            if section.is_ok() {
                 curves.push(IntersectionCurve {
                     curve,
                     points: fit_points(&pts),
@@ -5775,7 +6112,7 @@ fn sample_cylinder_cylinder(
         }
     }
 
-    Ok(Some(curves))
+    Ok(qualified_reading(curves))
 }
 
 /// Algebraic cone-cylinder intersection for PARALLEL (or antiparallel) axes.
@@ -8491,7 +8828,7 @@ mod tests {
             // The sampled quadratic alone never reports a fit that misses the
             // crossings: it qualifies one through them or refuses.
             for fit in [CylCylFit::Direct, CylCylFit::Stable] {
-                if let Some(curves) = sample_cylinder_cylinder(first, second, fit).unwrap() {
+                if let Some(curves) = sample_cylinder_cylinder(first, second, fit, None).unwrap() {
                     for c in &curves {
                         for &x in &crossings {
                             let miss = curve_distance(&c.curve, x);
@@ -9034,7 +9371,7 @@ mod tests {
                 .unwrap();
         for (first, second) in [(&drill, &fillet), (&fillet, &drill)] {
             assert!(
-                sample_cylinder_cylinder(first, second, CylCylFit::Stable)
+                sample_cylinder_cylinder(first, second, CylCylFit::Stable, None)
                     .unwrap()
                     .is_none()
             );
@@ -9109,7 +9446,7 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            let sampled = sample_cylinder_cylinder(first, second, CylCylFit::Stable)
+            let sampled = sample_cylinder_cylinder(first, second, CylCylFit::Stable, None)
                 .unwrap()
                 .expect("each sampling order qualifies the section");
             check(&sampled, first, second);
