@@ -58,8 +58,11 @@ pub(super) struct LiftedNurbsTrim {
 impl LiftedNurbsTrim {
     /// Lift neighbouring samples using the carrier's period. Require a
     /// closed outline spanning at most one turn, so each vertical slice
-    /// represents the face once. Ordinary in-domain outlines keep their
-    /// established quadrature.
+    /// represents the face once.
+    ///
+    /// A seam-aligned ruling can move from one end of the native window to
+    /// the other without widening the bounds. Use the sample's turn to
+    /// decide whether the outline needed lifting.
     pub(super) fn new(outline: &Outline, domain: (f64, f64)) -> Option<Self> {
         let period = domain.1 - domain.0;
         if !period.is_finite() || period <= 0.0 || outline.points.len() < 3 {
@@ -67,6 +70,7 @@ impl LiftedNurbsTrim {
         }
         let (first_u, first_v) = outline.points[0];
         let mut turns = 0.0;
+        let mut moved = false;
         let mut previous = first_u;
         let mut points = Vec::with_capacity(outline.points.len());
         let mut bounds = ((first_u, first_u), (first_v, first_v));
@@ -80,6 +84,7 @@ impl LiftedNurbsTrim {
                 return None;
             }
             turns -= turn;
+            moved |= turns != 0.0;
             previous = u;
             let lifted = turns.mul_add(period, u);
             bounds.0 = (bounds.0.0.min(lifted), bounds.0.1.max(lifted));
@@ -87,8 +92,8 @@ impl LiftedNurbsTrim {
             points.push(Point2::new(lifted, v));
         }
         let ((lo, hi), (bottom, top)) = bounds;
-        if (lo >= domain.0 && hi <= domain.1)
-            || !((points.last()?.x() - first_u).abs() < period * 0.5 && bottom < top)
+        let closed = (points.last()?.x() - first_u).abs() < period * 0.5;
+        if !(moved && closed && bottom < top)
             || hi - lo > period * (1.0 + super::ISO_EDGE_PARAMETER_TOLERANCE)
         {
             return None;

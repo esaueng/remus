@@ -1186,13 +1186,71 @@ fn a_band_on_a_taller_carrier_is_read_whole_or_declined() {
     }
 }
 
+/// A seam-aligned ruling can project to the same image on both traversals.
+/// Lifting one use restores the band even when the resulting outline fits
+/// entirely inside the native knot domain.
+#[test]
+fn a_band_on_a_taller_carrier_preserves_mass_centroid_and_inertia() {
+    let (radius, height) = (1000.0_f64, 0.015_f64);
+    let volume_exact = std::f64::consts::PI * radius.powi(2) * height;
+    let axial = volume_exact * radius.powi(2) * 0.5;
+    let transverse = volume_exact * (3.0 * radius.powi(2) + height.powi(2)) / 12.0;
+    let translation = Mat4::translation(1e6, -1e6, 5e5);
+    let rotation = Mat4::rotation_x(0.6) * Mat4::rotation_z(-0.3);
+    let mut failures = Vec::new();
+    for (placement, place) in [
+        ("origin", Mat4::identity()),
+        ("rotated", rotation),
+        ("translated", translation),
+        ("translated and rotated", translation * rotation),
+    ] {
+        let center = place.mul_point(Point3::new(0.0, 0.0, height * 0.5));
+        let axis = [place.0[0][2], place.0[1][2], place.0[2][2]];
+        for (turn, segments) in [(0.0, 1), (0.0, 2), (0.0, 3), (0.3, 1), (0.3, 3)] {
+            for reversed in [false, true] {
+                let (mut topo, solid, _) = band_on_a_taller_carrier(place, turn, segments);
+                if reversed {
+                    reverse_wall_parameterization(&mut topo, solid);
+                }
+                let props = remus_operations::measure::mass_properties(&topo, solid).unwrap();
+                let volume = solid_volume(&topo, solid, 1e-3).unwrap();
+                let center_error = (props.center - center).length();
+                let mut inertia_error = 0.0_f64;
+                // Rotate the analytic cylinder's inertia tensor into the
+                // placed frame, including the cross terms.
+                for (i, row) in props.matrix_of_inertia().iter().enumerate() {
+                    for (j, &entry) in row.iter().enumerate() {
+                        assert!(entry.is_finite());
+                        let diagonal = if i == j { transverse } else { 0.0 };
+                        let expected = diagonal + (axial - transverse) * axis[i] * axis[j];
+                        inertia_error = inertia_error.max((entry - expected).abs() / axial);
+                    }
+                }
+                if !(relative(props.mass, volume_exact) <= 1e-5
+                    && relative(volume, volume_exact) <= 1e-5
+                    && center_error <= 2e-4 * height
+                    && inertia_error <= 1e-5)
+                {
+                    failures.push(format!(
+                        "{placement}, turn {turn}, {segments} pieces, reversed {reversed}: \
+                         mass {}, volume {volume}, expected {volume_exact}, \
+                         centroid error {center_error:e}, relative inertia error {inertia_error:e}",
+                        props.mass
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// The same band with its carrier's seam turned 0.3 into the rims, so the
 /// rims cross it: the certificate declines the side, and the closed mesh
 /// reads the solid to 6.2e-7 (main, c54111273, read 47111.48, 2.6e-4 short).
 /// With the stored seam ruling split into 2048 lines, past the rule's
 /// 4096-point trim budget once used each way, it is declined before any
-/// reading (re-check of d498eec7); that solid's volume is the ignored ready
-/// repro below.
+/// reading (re-check of d498eec7). The subdivided band's volume and mesh
+/// winding are checked below.
 #[test]
 fn a_seam_turned_into_the_rims_is_declined() {
     use remus_check::properties::face_integrator::nurbs_trim_steps_across_period;
