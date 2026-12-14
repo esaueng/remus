@@ -350,24 +350,57 @@ fn cylinder_seam_pcurves_round_trip_by_loop_position() {
     );
 }
 
-/// The K0.1 "spline accuracy" question, resolved: Remus reports the FILE, not
-/// the design intent. The corpus's `e-nurbs-fillet-plate` encodes its four
-/// corner fillet bands as degree-2 NON-RATIONAL B-splines — a quadratic
-/// Bezier cannot carry a circular arc, and with its middle control point at
-/// the corner-tangent intersection each band is a parabola. Per corner the
-/// parabola removes 1.5 mm² (tangent triangle 4.5 minus the parabola-chord
-/// area (2/3)·4.5 = 3) where the true r=3 arc removes 9·(1 − π/4) ≈ 1.9314
-/// mm², so the file's exact content is 40·24·10 − 4·1.5·10 = 9540.0 mm³ —
-/// +0.181% above the closed-form intent 9522.7433388. The corpus pin's
-/// +0.16% for Remus is this file deviation minus a small inscribed-mesh
-/// undercount; OCCT's 9500.0 matches neither the file nor the intent.
+/// The K0.1 "spline accuracy" question: what Remus measures for this file,
+/// and why no reading of it is "the file's volume".
+///
+/// The corpus's `e-nurbs-fillet-plate` encodes its four corner fillet bands
+/// as degree-2 NON-RATIONAL B-splines — a quadratic Bezier cannot carry a
+/// circular arc, and with its middle control point at the corner-tangent
+/// intersection each band is a parabola. The cap faces disagree with them:
+/// each cap's corner edge (`#69` for the bottom of band `#257`) is a straight
+/// LINE chord, shared with the band and given no pcurve on it. The chord
+/// lies on its cap's plane but not on the band — the parabola's midpoint is
+/// 0.75·√2 ≈ 1.06066 mm from the chord's (certified by
+/// `tests/step_edge_surface_consistency.rs`) — so the boundary is not closed
+/// geometrically and its "volume" depends on which faces a reader trusts:
+///
+/// - bands as parabolas (they remove 1.5 mm² per corner: tangent triangle
+///   4.5 minus the parabola-chord area (2/3)·4.5 = 3): 40·24·10 − 4·1.5·10 =
+///   9540.0 mm³ — what Remus's mesh and `solid_volume` read;
+/// - caps as chord-bounded (942 mm² each): 9420.0 mm³;
+/// - the mixed-boundary flux (1/3)∮x·n dA, summed over the faces as they
+///   stand, takes 2/3 of its value from the lateral faces and 1/3 from the
+///   caps: (2/3)·9540 + (1/3)·9420 = 9500.0 mm³.
+///
+/// The flux figure is a property of the formula, not of the file: over a
+/// boundary that does not close, the divergence theorem gives no volume.
+/// It is translation-invariant here only because the vector area ∮n dA
+/// still vanishes (the lateral section closes and the two caps are equal
+/// and opposite), and other fields read other values (∮x·n_x dA gives the
+/// band reading, ∮z·n_z dA the cap reading). The 9500.0 another reader
+/// records for this file coincides with it; that the reader computes this
+/// blend is inferred from the coincidence, not verified.
+///
+/// None is the design intent, 9522.7433388 (true r=3 arcs remove
+/// 9·(1 − π/4) ≈ 1.9314 mm² per corner). This test pins the parabolic-band
+/// reading as the one Remus reports, and that it stays distinct from the
+/// intent (a value near 9522.74 would mean the reader refit the bands to
+/// arcs).
 #[test]
-fn openzcad_nurbs_fillet_plate_volume_reports_the_files_parabolic_content() {
+fn openzcad_nurbs_fillet_plate_volume_reads_its_parabolic_bands() {
     use remus_operations::tessellate::tessellate_solid_with_tolerance;
     use remus_topology::face::FaceSurface;
 
-    const FILE_CONTENT: f64 = 9_540.0; // 9600 − 4 corners · 1.5 mm² · 10 mm
+    const PARABOLIC_BAND_READING: f64 = 9_540.0; // 9600 − 4 corners · 1.5 mm² · 10 mm
+    const CHORD_CAP_READING: f64 = 9_420.0; // 10 mm · (960 − 4 corners · 4.5 mm²)
     const CLOSED_FORM_INTENT: f64 = 9_522.743_338_8;
+    // The mixed-boundary flux is a blend of the two readings, not a third
+    // geometry.
+    let mixed_boundary_flux = 2.0f64.mul_add(PARABOLIC_BAND_READING, CHORD_CAP_READING) / 3.0;
+    assert!(
+        (mixed_boundary_flux - 9_500.0).abs() < 1e-9,
+        "{mixed_boundary_flux}"
+    );
 
     let (topo, solid) = import_one(NURBS_PLATE);
     let expected: BTreeMap<_, _> = [("nurbs", 4), ("plane", 6)].into_iter().collect();
@@ -395,7 +428,7 @@ fn openzcad_nurbs_fillet_plate_volume_reports_the_files_parabolic_content() {
         }
     }
 
-    // Fine mesh converges on the file's content...
+    // Fine mesh converges on the parabolic-band reading...
     let mesh = tessellate_solid_with_tolerance(&topo, solid, 1e-3, 0.5).expect("mesh");
     let mut fine = 0.0;
     for tri in mesh.indices.chunks(3) {
@@ -408,20 +441,20 @@ fn openzcad_nurbs_fillet_plate_volume_reports_the_files_parabolic_content() {
         fine += a.dot(b.cross(c)) / 6.0;
     }
     assert!(
-        (fine - FILE_CONTENT).abs() <= FILE_CONTENT * 3e-4,
-        "fine-mesh volume {fine:.4} strayed from the file's exact content {FILE_CONTENT}"
+        (fine - PARABOLIC_BAND_READING).abs() <= PARABOLIC_BAND_READING * 3e-4,
+        "fine-mesh volume {fine:.4} strayed from the parabolic-band reading {PARABOLIC_BAND_READING}"
     );
     // ...which is distinctly ABOVE the design intent: measuring ~9522.74 here
-    // would mean the reader refit the bands to arcs instead of keeping the file.
+    // would mean the reader refit the bands to arcs instead of keeping them.
     assert!(
         fine > CLOSED_FORM_INTENT + 10.0,
-        "volume {fine:.4} no longer separates file content from design intent"
+        "volume {fine:.4} no longer separates the parabolic bands from design intent"
     );
 
-    // The wasm-facing measure path stays within 0.05% of the file content.
+    // The wasm-facing measure path stays within 0.05% of that reading.
     let measured = solid_volume(&topo, solid, 0.01).expect("solid_volume");
     assert!(
-        (measured - FILE_CONTENT).abs() <= FILE_CONTENT * 5e-4,
-        "solid_volume {measured:.4} strayed from the file content {FILE_CONTENT}"
+        (measured - PARABOLIC_BAND_READING).abs() <= PARABOLIC_BAND_READING * 5e-4,
+        "solid_volume {measured:.4} strayed from the parabolic-band reading {PARABOLIC_BAND_READING}"
     );
 }
