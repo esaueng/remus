@@ -2810,7 +2810,7 @@ fn apply_unify<V: std::ops::Deref<Target = [FaceId]>>(
 
         // A seam that would stop short inside the merged face: leave the
         // group as it stands.
-        if !gd.surface.is_planar() && seam_dead_ends(topo, &replaced_edges)? {
+        if seam_dead_ends(topo, &gd.surface, &replaced_edges)? {
             log::debug!(
                 "unify_faces: skipping a merge group of {} faces whose seam would end inside it",
                 gd.face_ids.len()
@@ -3099,8 +3099,28 @@ fn quantize_vertex(p: Point3) -> QVPos {
     )
 }
 
-/// Whether a seam of the merged boundary `edges` stops where nothing else
-/// of that boundary passes.
+/// How near a seam's end must be to a singular point of its surface to
+/// count as standing on it.
+const SEAM_ON_SINGULARITY: f64 = 1e-6;
+
+/// The points of `surface` where all its meridians meet (a cone's apex, a
+/// sphere's poles), or `None` for a surface whose seams are not judged: a
+/// plane has none, and a NURBS surface may collapse a boundary to a point
+/// that is not read here.
+fn seam_singularities(surface: &FaceSurface) -> Option<Vec<Point3>> {
+    match surface {
+        FaceSurface::Cylinder(_) | FaceSurface::Torus(_) => Some(Vec::new()),
+        FaceSurface::Cone(cone) => Some(vec![cone.apex()]),
+        FaceSurface::Sphere(sphere) => {
+            let to_pole = sphere.z_axis() * sphere.radius();
+            Some(vec![sphere.center() + to_pole, sphere.center() - to_pole])
+        }
+        FaceSurface::Plane { .. } | FaceSurface::Nurbs(_) => None,
+    }
+}
+
+/// Whether a seam of the merged boundary `edges` on `surface` stops where
+/// nothing else of that boundary passes.
 ///
 /// A seam is an edge the boundary runs both ways. Merging a seamed wall with
 /// a neighbour of the same surface that reaches past the seam's foot drops
@@ -3109,7 +3129,18 @@ fn quantize_vertex(p: Point3) -> QVPos {
 /// demoted to an inner wire. The shell still validates, but the periodic
 /// tessellator emits nothing for the face and ray casts miscount it (a bore
 /// wall grown under its own seam by a fillet running into it).
-fn seam_dead_ends(topo: &Topology, edges: &[OrientedEdge]) -> Result<bool, crate::OperationsError> {
+///
+/// A seam that ends on a singular point of the surface ends where it
+/// should: at a cone's apex or a sphere's pole it turns back on itself with
+/// nothing else there (a pointed cone's two bands merging back into one).
+fn seam_dead_ends(
+    topo: &Topology,
+    surface: &FaceSurface,
+    edges: &[OrientedEdge],
+) -> Result<bool, crate::OperationsError> {
+    let Some(singular) = seam_singularities(surface) else {
+        return Ok(false);
+    };
     let mut uses: HashMap<usize, (bool, bool)> = HashMap::new();
     for oe in edges {
         let slot = uses.entry(oe.edge().index()).or_insert((false, false));
@@ -3135,8 +3166,14 @@ fn seam_dead_ends(topo: &Topology, edges: &[OrientedEdge]) -> Result<bool, crate
         }
         let edge = topo.edge(oe.edge())?;
         for vertex in [edge.start(), edge.end()] {
-            let at = quantize_vertex(topo.vertex(vertex)?.point());
-            if passes.get(&at).is_none_or(|through| through.len() < 2) {
+            let point = topo.vertex(vertex)?.point();
+            let alone = passes
+                .get(&quantize_vertex(point))
+                .is_none_or(|through| through.len() < 2);
+            let on_singularity = singular
+                .iter()
+                .any(|&at| (point - at).length() <= SEAM_ON_SINGULARITY);
+            if alone && !on_singularity {
                 return Ok(true);
             }
         }

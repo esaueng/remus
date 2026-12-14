@@ -361,6 +361,29 @@ fn faces_along(topo: &Topology, solid: SolidId, edge: EdgeId) -> BTreeSet<usize>
         .collect()
 }
 
+/// Where the vertices of `face` stand.
+fn face_points(topo: &Topology, face: FaceId) -> Vec<Point3> {
+    face_edges(topo, face)
+        .into_iter()
+        .flat_map(|edge| {
+            let edge = topo.edge(edge).unwrap();
+            [edge.start(), edge.end()]
+        })
+        .map(|vertex| topo.vertex(vertex).unwrap().point())
+        .collect()
+}
+
+/// Whether `surface` is the round wall `run` ends on.
+fn is_round_wall(surface: &FaceSurface, run: &Run) -> bool {
+    matches!(
+        surface,
+        FaceSurface::Cylinder(cylinder)
+            if (cylinder.radius() - run.wall).abs() < 1e-9
+                && cylinder.axis().cross(Vec3::new(0.0, 0.0, 1.0)).length() < 1e-9
+                && run.radial_distance(cylinder.origin()) < 1e-6
+    )
+}
+
 fn face_edges(topo: &Topology, face: FaceId) -> Vec<EdgeId> {
     let face = topo.face(face).unwrap();
     std::iter::once(face.outer_wire())
@@ -518,15 +541,7 @@ fn assert_exact_fillet(
     let walls = solid_faces(&topo, result.solid)
         .unwrap()
         .into_iter()
-        .filter(|&face| {
-            let on_wall = |p: Point3| (runs[0].radial_distance(p) - runs[0].wall).abs() < 1e-6;
-            matches!(
-                topo.face(face).unwrap().surface(),
-                FaceSurface::Cylinder(cylinder)
-                    if (cylinder.radius() - runs[0].wall).abs() < 1e-9
-                        && on_wall(cylinder.origin() + Vec3::new(runs[0].wall, 0.0, 0.0))
-            )
-        })
+        .filter(|&face| is_round_wall(topo.face(face).unwrap().surface(), &runs[0]))
         .count();
     Checked {
         standing: standing_issues,
@@ -539,6 +554,11 @@ fn assert_exact_fillet(
 /// every face of the body before is carried by a face of the result on the
 /// same surface, the wall that grew among them; and the result has no face
 /// beyond those.
+///
+/// Two faces of the one round wall lie on the same surface, so each is
+/// also held to its own rim: every vertex it had that the result still has
+/// stands on the face that carries it. The wall beside the block keeps its
+/// foot and the wall above keeps its top, which the other never had.
 fn assert_lineage(
     topo: &Topology,
     result: &BlendResult,
@@ -597,6 +617,12 @@ fn assert_lineage(
         input_faces.len(),
         "{label}: a face is carried twice"
     );
+    let result_points: Vec<Point3> = solid_vertices(topo, result.solid)
+        .unwrap()
+        .into_iter()
+        .map(|vertex| topo.vertex(vertex).unwrap().point())
+        .collect();
+    let among = |points: &[Point3], p: Point3| points.iter().any(|q| (*q - p).length() < 1e-6);
     let mut grown = BTreeSet::new();
     for &(from, to) in &origins.survived {
         assert!(
@@ -619,17 +645,33 @@ fn assert_lineage(
             to.index()
         );
         accounted.insert(to.index());
+        let is_wall = is_round_wall(surface, &runs[0]);
+        if is_wall {
+            let carried = face_points(topo, to);
+            let kept: Vec<Point3> = face_points(topo, from)
+                .into_iter()
+                .filter(|&p| among(&result_points, p))
+                .collect();
+            assert!(
+                !kept.is_empty(),
+                "{label}: wall {} kept no vertex",
+                from.index()
+            );
+            for p in kept {
+                assert!(
+                    among(&carried, p),
+                    "{label}: wall {} is carried by {}, which does not reach its vertex {p:?}",
+                    from.index(),
+                    to.index()
+                );
+            }
+        }
         // The wall: it carries the round wall it was, and now ends on the
         // band's end boundary.
         if face_edges(topo, to)
             .iter()
             .any(|edge| end_edges.contains(edge))
         {
-            let is_wall = matches!(
-                surface,
-                FaceSurface::Cylinder(cylinder)
-                    if (cylinder.radius() - runs[0].wall).abs() < 1e-9
-            );
             assert!(
                 is_wall,
                 "{label}: face {} took the end boundary",
