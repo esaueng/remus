@@ -302,7 +302,9 @@ fn thick_solid_impl(
         if !data.options.remove_self_intersections && collapsed_slab()?.is_some() {
             return Err(OffsetError::CollapsedSolid);
         }
-        interference::check_planar_edge_survival(topo, topo.solid(solid)?.outer_shell(), &data)?;
+        let outer = topo.solid(solid)?.outer_shell();
+        interference::check_cylinder_caps(topo, outer, &data)?;
+        interference::check_planar_edge_survival(topo, outer, &data)?;
     }
 
     // Phase 3 keeps every section of two distinct carriers whole; only

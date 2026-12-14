@@ -42,6 +42,7 @@
 //! that does not clear `K` leaves the separation unproven, not refuted.
 
 use remus_math::aabb::Aabb3;
+use remus_math::surfaces::CylindricalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::adjacency::AdjacencyIndex;
@@ -369,6 +370,27 @@ fn outward_plane(topo: &Topology, face_id: FaceId) -> Result<Option<(Vec3, f64)>
     Ok(Some((*normal * (sign / length), sign * d / length)))
 }
 
+/// Project the whole plane/cylinder section onto n. For a radial vector
+/// u, the ruling through origin + u hits the plane m.x = d at station
+/// (d - m.(origin + u)) / m.axis. Its projection is affine in u, with
+/// the linear part perpendicular to the axis, so its extrema on the disk
+/// are the centre value plus and minus the radius times that part's norm.
+fn cylinder_section_support(
+    wall: &CylindricalSurface,
+    (m, d): (Vec3, f64),
+    n: Vec3,
+) -> Option<(f64, f64)> {
+    let axial = m.dot(wall.axis());
+    if axial == 0.0 {
+        return None;
+    }
+    let origin = vec(wall.origin());
+    let ratio = n.dot(wall.axis()) / axial;
+    let centre = n.dot(origin) + ratio * (d - m.dot(origin));
+    let reach = wall.radius() * (n - m * ratio).length();
+    Some((centre - reach, centre + reach))
+}
+
 /// A certified upper bound on a shell's smallest width, or `None` when the
 /// shell is outside the bounded class.
 ///
@@ -383,9 +405,14 @@ fn outward_plane(topo: &Topology, face_id: FaceId) -> Result<Option<(Vec3, f64)>
 /// Returns [`OffsetError::Topology`] if the shell references missing
 /// topology.
 pub fn shell_slab_thickness(topo: &Topology, shell: ShellId) -> Result<Option<f64>, OffsetError> {
-    let faces = topo.shell(shell)?.faces().to_vec();
+    let faces = topo.shell(shell)?.faces();
     let mut directions: Vec<Vec3> = Vec::new();
-    for &face_id in &faces {
+    let mut walls = Vec::new();
+    for &face_id in faces {
+        if let FaceSurface::Cylinder(wall) = topo.face(face_id)?.surface() {
+            walls.push((face_id, wall));
+            continue;
+        }
         let Some((normal, _)) = outward_plane(topo, face_id)? else {
             continue;
         };
@@ -397,10 +424,37 @@ pub fn shell_slab_thickness(topo: &Topology, shell: ShellId) -> Result<Option<f6
             directions.push(normal);
         }
     }
+    // A tolerant rim can be displaced along a ruling. Include the plane
+    // and cylinder intersection in every direction, not just along that
+    // cap's normal. A straight ruling does not define a cap section.
+    let mut sections = Vec::new();
+    if !walls.is_empty() {
+        let index = AdjacencyIndex::build_from_faces(topo, faces)?;
+        for (face, wall) in walls {
+            for edge in face_edges(topo, face)? {
+                if !matches!(
+                    topo.edge(edge)?.curve(),
+                    EdgeCurve::Circle(_) | EdgeCurve::Ellipse(_)
+                ) {
+                    continue;
+                }
+                for &other in index.faces_for_edge(edge) {
+                    if let Some(plane) = outward_plane(topo, other)? {
+                        sections.push((wall, plane));
+                    }
+                }
+            }
+        }
+    }
     let mut thickness: Option<f64> = None;
     for n in directions {
         let mut interval = None;
-        for &face_id in &faces {
+        for &(wall, plane) in &sections {
+            if let Some((lo, hi)) = cylinder_section_support(wall, plane, n) {
+                widen(&mut interval, lo, hi);
+            }
+        }
+        for &face_id in faces {
             // A cylinder's rulings run between boundary points. Project
             // those directly: combining independent radial and axial
             // bounds loses the actual spacing of oblique elliptic caps.
@@ -433,6 +487,71 @@ pub fn shell_slab_thickness(topo: &Topology, shell: ShellId) -> Result<Option<f6
         thickness = Some(thickness.map_or(width, |t: f64| t.min(width)));
     }
     Ok(thickness)
+}
+
+/// A slab bounds the *source* width. On a capped cylinder the radius
+/// also shrinks, so tilted caps can cross even before that bound closes.
+/// Test the translated first rim against the other cap's inward half-space.
+/// The extrema over the whole offset disk are attained on the rim.
+pub(crate) fn check_cylinder_caps(
+    topo: &Topology,
+    shell: ShellId,
+    data: &crate::data::OffsetData,
+) -> Result<(), OffsetError> {
+    let faces = topo.shell(shell)?.faces();
+    if faces.len() != 3 {
+        return Ok(());
+    }
+    let mut cylinder = None;
+    let mut caps = Vec::new();
+    for &face in faces {
+        let Some(offset) = data.offset_faces.get(&face) else {
+            return Ok(());
+        };
+        let reversed = topo.face(face)?.is_reversed();
+        if let FaceSurface::Cylinder(wall) = &offset.surface {
+            if reversed {
+                return Ok(());
+            }
+            cylinder = Some(wall);
+        } else if let FaceSurface::Plane { normal, d } = offset.surface {
+            // A wedge may already have an edge shared by its two planes.
+            // The whole-disk test is only for two complete cap rims.
+            let &[rim] = face_edges(topo, face)?.as_slice() else {
+                return Ok(());
+            };
+            let edge = topo.edge(rim)?;
+            if edge.start() != edge.end() {
+                return Ok(());
+            }
+            let sign = if reversed { -1.0 } else { 1.0 };
+            caps.push((face, rim, normal * sign, d * sign));
+        }
+    }
+    let (Some(wall), &[(face, rim, m, d), (_, _, n, bound)]) = (cylinder, caps.as_slice()) else {
+        return Ok(());
+    };
+    if m.dot(wall.axis()) * n.dot(wall.axis()) >= 0.0 {
+        return Ok(());
+    }
+    let Some((lo, hi)) = cylinder_section_support(wall, (m, d), n) else {
+        return Ok(());
+    };
+    // Compare the gap along a ruling in model units, independently of
+    // which cap was first in the shell.
+    let projected_tolerance = data.options.tolerance.linear * n.dot(wall.axis()).abs();
+    if bound - lo <= projected_tolerance {
+        return Err(OffsetError::CollapsedSolid);
+    }
+    if bound - hi <= projected_tolerance {
+        return Err(OffsetError::TopologyChange {
+            kind: crate::RefusalKind::Limit,
+            face: Some(face),
+            edge: Some(rim),
+            reason: "inward offset makes the cylinder caps meet along the rim".into(),
+        });
+    }
+    Ok(())
 }
 
 /// A prism can empty before its narrowest slab closes (a triangle at its

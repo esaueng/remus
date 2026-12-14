@@ -538,3 +538,95 @@ fn tolerant_vertices_do_not_narrow_the_cap_spacing() {
         );
     }
 }
+
+fn tilted_cap(topo: &mut Topology, slope: f64, dz: f64) -> SolidId {
+    use remus_topology::{edge::EdgeCurve, face::FaceSurface};
+    let solid = make_cylinder(topo, 3.0, 2.0).unwrap();
+    for face in remus_topology::explorer::solid_faces(topo, solid).unwrap() {
+        let FaceSurface::Plane { normal, .. } = topo.face(face).unwrap().surface() else {
+            continue;
+        };
+        if normal.z() <= 0.0 {
+            continue;
+        }
+        let factor = slope.hypot(1.0);
+        let normal = Vec3::new(-slope, 0.0, 1.0) * (1.0 / factor);
+        topo.face_mut(face)
+            .unwrap()
+            .set_surface(FaceSurface::Plane {
+                normal,
+                d: 2.0 / factor,
+            });
+        let edge = remus_topology::explorer::face_edges(topo, face).unwrap()[0];
+        let rim = remus_math::curves::Ellipse3D::new_with_ref(
+            Point3::new(0.0, 0.0, 2.0 + dz),
+            normal,
+            3.0 * factor,
+            3.0,
+            Vec3::new(1.0, 0.0, slope),
+        )
+        .unwrap();
+        let start = topo.edge(edge).unwrap().start();
+        let v = topo.vertex_mut(start).unwrap();
+        v.set_point(Point3::new(3.0, 0.0, 2.0 + dz + 3.0 * slope));
+        v.set_tolerance(0.001).unwrap();
+        let e = topo.edge_mut(edge).unwrap();
+        e.set_curve(EdgeCurve::Ellipse(rim));
+        e.set_trim(Some((0.0, 2.0 * PI)));
+        e.set_tolerance(Some(0.001)).unwrap();
+    }
+    solid
+}
+
+/// The top carrier is z = 2 + slope*x. The stored rim can be slightly
+/// above or below that plane, still within its modelling tolerance.
+#[test]
+fn tilted_cap_spacing_uses_the_carriers_even_with_a_tolerant_rim() {
+    let slope = 0.0001_f64;
+    let factor = slope.hypot(1.0);
+    for dz in [-0.0009, 0.0, 0.0009] {
+        let mut topo = Topology::new();
+        let solid = tilted_cap(&mut topo, slope, dz);
+        assert!(validate_solid(&topo, solid).unwrap().is_valid());
+        let shell = topo.solid(solid).unwrap().outer_shell();
+        let slab = remus_offset::shell_slab_thickness(&topo, shell)
+            .unwrap()
+            .unwrap();
+        // The narrower of the two face-normal widths is along the tilt.
+        assert!(slab >= (2.0 + 3.0 * slope) / factor - 1e-14, "{slab}");
+
+        // At radius 3 - d, the two cap heights differ by
+        // 2 - (1 + factor)*d ± slope*(3 - d). The first contact loses
+        // a complete rim. At the last contact no volume remains.
+        let first = (2.0 - 3.0 * slope) / (1.0 + factor - slope);
+        let last = (2.0 + 3.0 * slope) / (1.0 + factor + slope);
+        for d in [first, 0.99991, 1.0] {
+            refuse(&mut topo, solid, -d, false);
+        }
+        for d in [last, 1.00011, 1.0002, 1.001] {
+            refuse(&mut topo, solid, -d, true);
+        }
+
+        let d = 0.9998;
+        let radius = 3.0 - d;
+        let height = 2.0 - (1.0 + factor) * d;
+        assert!(height - slope * radius > 0.00019);
+        // The linear part integrates to zero on the centered disk.
+        for mapped in [false, true] {
+            let result = run(&mut topo, solid, -d, OffsetOptions::default(), mapped).unwrap();
+            check_material(
+                &topo,
+                result,
+                1.0,
+                Mat4::identity(),
+                PI * radius * radius * height,
+                [-1.5, 0.0, d + 0.0001],
+                &[
+                    [-1.5, 0.0, d + 0.0003],
+                    [0.0, 0.0, d - 0.0001],
+                    [2.1, 0.0, d + 0.0001],
+                ],
+            );
+        }
+    }
+}
