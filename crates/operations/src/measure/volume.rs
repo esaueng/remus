@@ -66,6 +66,17 @@ fn sphere_outer_wire_constant_v(
     Ok((v_max - v_min) <= 1e-7)
 }
 
+/// Whether the face integrator can measure the sphere collar on its own
+/// boundary. Circular bands may tilt away from the stored sphere axis.
+fn sphere_band_supported(
+    topo: &Topology,
+    fid: FaceId,
+    sphere: &remus_math::surfaces::SphericalSurface,
+) -> Result<bool, crate::OperationsError> {
+    Ok(sphere_outer_wire_constant_v(topo, fid, sphere)?
+        || remus_check::properties::face_integrator::is_circular_sphere_band(topo, fid)?)
+}
+
 /// Whether the solid has at least one sphere face that is a scalloped collar
 /// (a bored quadric whose outer wire varies in `v`, e.g. a box ∩ sphere patch).
 fn solid_has_scalloped_sphere_collar(
@@ -76,7 +87,7 @@ fn solid_has_scalloped_sphere_collar(
         let face = topo.face(fid)?;
         if let FaceSurface::Sphere(sphere) = face.surface()
             && !face.inner_wires().is_empty()
-            && !sphere_outer_wire_constant_v(topo, fid, sphere)?
+            && !sphere_band_supported(topo, fid, sphere)?
         {
             return Ok(true);
         }
@@ -1372,8 +1383,8 @@ fn open_mesh_exact_volume(
 /// and each is already routed around it elsewhere in this module:
 ///
 /// * a sphere face with holes whose outer wire leaves its latitude (a
-///   scalloped box ∩ sphere collar) — its hole-clipping models only a band
-///   between two latitudes (see [`analytic_faces_solid_volume`]);
+///   scalloped box ∩ sphere collar) and the circular-band integrator
+///   declines it (see [`analytic_faces_solid_volume`]);
 /// * a torus face with holes or a tube-wrapping rim that the qualified
 ///   two-rim band integrator declines;
 /// * a cylinder/cone wall notched at three or more levels whose rim winds the
@@ -1391,7 +1402,7 @@ pub fn gauss_unqualified_face(
     let face = topo.face(fid)?;
     Ok(match face.surface() {
         FaceSurface::Sphere(sphere) => (!face.inner_wires().is_empty()
-            && !sphere_outer_wire_constant_v(topo, fid, sphere)?)
+            && !sphere_band_supported(topo, fid, sphere)?)
         .then_some("scalloped sphere collar"),
         FaceSurface::Torus(torus) => {
             // A mixed-notch corner patch (outer-only four-circle loop) is
@@ -1816,12 +1827,11 @@ fn analytic_faces_solid_volume(
             // over-integrate, so defer it to tessellation until torus
             // hole-clipping lands (with the torus−box analytic split).
             FaceSurface::Sphere(s) if !face.inner_wires().is_empty() => {
-                // The integrator's hole-clipping models a band between two
-                // constant-v latitudes. A collar whose OUTER wire varies in v
-                // (great-circle/seam arcs, e.g. a box ∩ sphere patch) is not
-                // that shape — its scalloped floor and lune bites would be
-                // mis-integrated, so defer the whole solid to tessellation.
-                if !sphere_outer_wire_constant_v(topo, fid, s)? {
+                // A band between nested circular sections integrates on
+                // its own rims even when the outer one tilts. The legacy
+                // latitude-floor case can also use the face integrator.
+                // Other collars still need the shared whole-solid mesh.
+                if !sphere_band_supported(topo, fid, s)? {
                     return Ok(None);
                 }
                 has_bored_quadric = true;
@@ -3282,7 +3292,7 @@ fn solid_volume_uncached(
         for fid in remus_topology::explorer::solid_faces(topo, solid)? {
             let face = topo.face(fid)?;
             if let FaceSurface::Sphere(sphere) = face.surface()
-                && !sphere_outer_wire_constant_v(topo, fid, sphere)?
+                && !sphere_band_supported(topo, fid, sphere)?
             {
                 found = true;
                 break;
