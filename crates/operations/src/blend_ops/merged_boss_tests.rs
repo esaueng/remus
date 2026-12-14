@@ -97,6 +97,11 @@ fn census(topo: &Topology) -> [usize; 6] {
     ]
 }
 
+/// The indices of the live solids.
+fn live_solid_ids(topo: &Topology) -> std::collections::BTreeSet<usize> {
+    topo.solids().iter().map(|(id, _)| id.index()).collect()
+}
+
 /// Live wires no live face holds as a boundary.
 fn standalone_wires(topo: &Topology) -> usize {
     let held: std::collections::BTreeSet<usize> = topo
@@ -179,21 +184,29 @@ fn a_withdrawn_retry_leaves_the_arena_as_it_found_it() {
     }
 }
 
-/// A retry that stands leaves its result and nothing else: one more solid,
-/// no holder of the cycles the splice displaced, no wire without a face.
+/// A retry that stands leaves its result and nothing else: the live solids
+/// are the caller's and the result, with no holder of the cycles the splice
+/// displaced and no wire without a face.
 #[test]
 fn a_standing_retry_leaves_only_its_result() {
     for seam in [180.0, -135.0, 30.0] {
         let mut topo = Topology::new();
         let input = body(&mut topo, seam);
         let edges = selection(&topo, input, |_, _| true);
-        let solids = topo.solids().len();
+        let solids = live_solid_ids(&topo);
         assert_eq!(standalone_wires(&topo), 0, "{seam}°: input");
         let result = fillet_on_merged_boss(&mut topo, input, &edges, 1.0)
             .unwrap()
             .unwrap_or_else(|| panic!("{seam}°: the retry stood down"));
-        assert!(topo.solid(result.solid).is_ok());
-        assert_eq!(topo.solids().len(), solids + 1, "{seam}°: live solids");
+        assert!(
+            !solids.contains(&result.solid.index()),
+            "{seam}°: a new result"
+        );
+        let mut expected = solids;
+        expected.insert(result.solid.index());
+        // Exactly the caller's solids and the result: no caller-owned solid
+        // retired, no scratch body left live.
+        assert_eq!(live_solid_ids(&topo), expected, "{seam}°: live solids");
         assert_eq!(one_face_solids(&topo), 0, "{seam}°: holder left live");
         assert_eq!(standalone_wires(&topo), 0, "{seam}°: standalone wires");
     }
