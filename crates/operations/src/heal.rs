@@ -3276,16 +3276,7 @@ fn order_edges_into_loops(
 
         let max_steps = edges.len();
         for _ in 1..=max_steps {
-            // Back at the start, the loop closes unless a seam leaves from
-            // here unwalked: a walk that began at a seam's foot (a merged
-            // boss side whose notched bottom starts where the seam rises)
-            // must go up the seam and back before it closes, or the seam
-            // and the rim above come back as bogus inner wires.
-            if current_end == chain_start
-                && !start_map
-                    .get(&current_end)
-                    .is_some_and(|leaving| leaving.iter().any(|&idx| !used[idx] && doubled(idx)))
-            {
+            if current_end == chain_start {
                 break; // loop closed
             }
             let candidates = match start_map.get(&current_end) {

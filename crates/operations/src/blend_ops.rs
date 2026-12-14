@@ -2667,6 +2667,10 @@ fn fillet_on_merged_boss(
                 .collect()
         })
     })?;
+    if let Err(error) = splice_merged_boss_cycles(topo, &history.modified) {
+        scaffold.restore(topo);
+        return Err(error);
+    }
     // A selected edge between two pieces is gone; that selection is not this.
     let merged = topo.build_adjacency(work)?;
     if history.faces_merged == 0
@@ -2727,6 +2731,44 @@ fn fillet_on_merged_boss(
     Ok(Some(result))
 }
 
+/// Give each merged boss wall one boundary walk.
+///
+/// Unification stores a cylinder wall that stands partly outside the block
+/// and rises above its top as touching cycles (the part beside the block,
+/// the seam slit and the ring above it, meeting at the seam's vertices; see
+/// [`remus_topology::touching_cycles`]), and chart readers splice them on
+/// read. The boss-corner construction reads the stored wires and refuses a
+/// boss face with inner wires, so on the retry's private merged body each
+/// merged cylinder face whose cycles all splice into its outer walk gets that
+/// walk as its only wire: the same oriented edges, so the same region. Faces
+/// with a cycle that does not splice are left as stored. Only faces the merge
+/// built are touched, never the input's.
+fn splice_merged_boss_cycles(
+    topo: &mut Topology,
+    modified: &[(FaceId, FaceId)],
+) -> Result<(), OperationsError> {
+    let mut merged: Vec<FaceId> = modified
+        .iter()
+        .filter(|(from, into)| from != into)
+        .map(|&(_, into)| into)
+        .collect();
+    merged.compact_sort_unstable_by_key(|face| face.index());
+    merged.dedup();
+    for face in merged {
+        let data = topo.face(face)?;
+        if data.inner_wires().is_empty() || !matches!(data.surface(), FaceSurface::Cylinder(_)) {
+            continue;
+        }
+        let walks = remus_topology::touching_cycles::chart_walks(topo, data, true)?;
+        if !walks.spliced || !walks.holes.is_empty() {
+            continue;
+        }
+        let wire = topo.add_wire(remus_topology::wire::Wire::new(walks.outer, true)?);
+        topo.set_face_boundary_wires(face, wire, Vec::new())?;
+    }
+    Ok(())
+}
+
 /// Whether a selected edge runs on, past one of its ends, into an edge that
 /// is not selected but lies on the same line or circle between the same two
 /// faces of the merged body: the selection stops partway along an edge the
@@ -2769,30 +2811,57 @@ fn stops_partway(
     Ok(false)
 }
 
-/// Whether two edges lie on one line or one circle.
+/// Whether two edges may lie on one carrier curve, for [`stops_partway`].
+///
+/// Lines and circles are compared exactly. Every other pairing that could
+/// share a carrier answers `true`: a wrong `false` here would let
+/// [`stops_partway`] accept a selection that stops partway along a cut edge,
+/// whereas a wrong `true` only stands the merged-boss retry down and keeps
+/// the original refusal. Only pairings that can never share a carrier (a
+/// line beside a conic, a circle beside a line or an open conic) answer
+/// `false`.
 fn same_carrier(topo: &Topology, a: EdgeId, b: EdgeId) -> Result<bool, OperationsError> {
     let tolerance = remus_math::tolerance::Tolerance::new().linear * 100.0;
     let (ea, eb) = (topo.edge(a)?, topo.edge(b)?);
-    Ok(match (ea.curve(), eb.curve()) {
-        (EdgeCurve::Line, EdgeCurve::Line) => {
-            let p = topo.vertex(ea.start())?.point();
-            let q = topo.vertex(ea.end())?.point();
-            let Ok(along) = (q - p).normalize() else {
-                return Ok(false);
-            };
-            let mut on = true;
-            for vertex in [eb.start(), eb.end()] {
-                let d = topo.vertex(vertex)?.point() - p;
-                on &= (d - along * d.dot(along)).length() <= tolerance;
+    Ok(match ea.curve() {
+        EdgeCurve::Line => match eb.curve() {
+            EdgeCurve::Line => {
+                let p = topo.vertex(ea.start())?.point();
+                let q = topo.vertex(ea.end())?.point();
+                let Ok(along) = (q - p).normalize() else {
+                    return Ok(true);
+                };
+                let mut on = true;
+                for vertex in [eb.start(), eb.end()] {
+                    let d = topo.vertex(vertex)?.point() - p;
+                    on &= (d - along * d.dot(along)).length() <= tolerance;
+                }
+                on
             }
-            on
-        }
-        (EdgeCurve::Circle(ca), EdgeCurve::Circle(cb)) => {
-            (ca.center() - cb.center()).length() <= tolerance
-                && (ca.radius() - cb.radius()).abs() <= tolerance
-                && ca.normal().cross(cb.normal()).length() <= 1e-9
-        }
-        _ => false,
+            EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => false,
+            // A NURBS curve may be a straight line in disguise.
+            EdgeCurve::NurbsCurve(_) => true,
+        },
+        EdgeCurve::Circle(ca) => match eb.curve() {
+            EdgeCurve::Circle(cb) => {
+                (ca.center() - cb.center()).length() <= tolerance
+                    && (ca.radius() - cb.radius()).abs() <= tolerance
+                    && ca.normal().cross(cb.normal()).length() <= 1e-9
+            }
+            EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => false,
+            // An ellipse with equal axes or a rational NURBS may be this
+            // circle in another form.
+            EdgeCurve::Ellipse(_) | EdgeCurve::NurbsCurve(_) => true,
+        },
+        // Carriers not compared here: assume the selection may run on, so
+        // the retry stands down rather than widen it.
+        EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_) => true,
     })
 }
 
