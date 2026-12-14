@@ -524,6 +524,12 @@ fn assert_exact_fillet(
     } = fillet(topo, solid, runs, r, label);
     assert_eq!(result.engine, BlendEngine::RollingBall, "{label}");
     let issues = assert_valid(&topo, result.solid, label);
+    // The walls stay the faces they were, so the fillet adds no note of its
+    // own: a body with clean rims keeps them.
+    assert!(
+        issues <= standing_issues,
+        "{label}: {issues} validator issues, {standing_issues} before"
+    );
     assert_exact_faces(&topo, result.solid, label);
     assert_meshes_closed(&topo, result.solid, label);
     assert_material(&topo, result.solid, runs, r, label);
