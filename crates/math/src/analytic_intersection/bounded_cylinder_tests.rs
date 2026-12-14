@@ -649,13 +649,27 @@ fn hammer_witness(hole: &CylindricalSurface, y: f64, side: f64) -> Option<Point3
 }
 
 /// An upper bound on `p`'s distance to the hammer pair's section: to the
-/// nearer closed-form point at `p`'s own height.
+/// nearest closed-form point at heights within `1e-3` of `p`'s own (sampled
+/// at `1e-6`, refined by golden section), so a turning point of the section
+/// in `y` is measured across, not along a line of constant height.
 fn hammer_distance(hole: &CylindricalSurface, p: Point3) -> f64 {
-    [-1.0, 1.0]
-        .into_iter()
-        .filter_map(|side| hammer_witness(hole, p.y(), side))
-        .map(|w| (w - p).length())
-        .fold(f64::INFINITY, f64::min)
+    let at = |y: f64| {
+        [-1.0, 1.0]
+            .into_iter()
+            .filter_map(|side| hammer_witness(hole, y, side))
+            .map(|w| (w - p).length())
+            .fold(f64::INFINITY, f64::min)
+    };
+    let h = 1e-6;
+    let (mut best, mut y0) = (at(p.y()), p.y());
+    for k in -1000..=1000 {
+        let y = f64::from(k).mul_add(h, p.y());
+        let d = at(y);
+        if d < best {
+            (best, y0) = (d, y);
+        }
+    }
+    golden(at, y0 - h, y0 + h).min(best)
 }
 
 /// Both orders of a bounded hammer-pair intersection are refused, or exact
@@ -715,11 +729,35 @@ fn assert_hammer_exact_or_refused(
                 "curve point {p:?} lies {d:e} off the section"
             );
         }
+        // Distance from a witness to the curves themselves: the nearest
+        // evaluation on each, refined by golden section over the parameter
+        // steps either side of it.
+        let to_curves = |w: Point3| {
+            let mut best = f64::INFINITY;
+            for c in &curves {
+                let (t0, t1) = c.curve.domain();
+                let n = 64 * c.points.len().max(16);
+                #[allow(clippy::cast_precision_loss)]
+                let t = |i: usize| (t1 - t0).mul_add(i as f64 / n as f64, t0);
+                let Some(i) = (0..=n).min_by(|&i, &j| {
+                    let di = (ParametricCurve::evaluate(&c.curve, t(i)) - w).length();
+                    let dj = (ParametricCurve::evaluate(&c.curve, t(j)) - w).length();
+                    di.total_cmp(&dj)
+                }) else {
+                    continue;
+                };
+                let (lo, hi) = (t(i.saturating_sub(1)), t((i + 1).min(n)));
+                let d = golden(
+                    |s| (ParametricCurve::evaluate(&c.curve, s) - w).length(),
+                    lo,
+                    hi,
+                );
+                best = best.min(d);
+            }
+            best
+        };
         for w in witnesses {
-            let d = points
-                .iter()
-                .map(|p| (*p - *w).length())
-                .fold(f64::INFINITY, f64::min);
+            let d = to_curves(*w);
             assert!(
                 d <= CYL_CYL_FIT_TARGET,
                 "witness {w:?} lies {d:e} from the result"
@@ -805,4 +843,95 @@ fn a_zero_width_band_is_not_empty() {
             }
         }
     }
+}
+
+/// The hammer pair with the round's origin moved `shift` along its own
+/// axis: the same walls, its band read `shift` further along.
+fn shifted_hammer_pair(shift: f64) -> (CylindricalSurface, CylindricalSurface) {
+    let (_, hole) = hammer_pair(0.0);
+    (
+        cyl([41.0 + shift, 21.5, 47.5], [-1.0, 0.0, 0.0], 15.0),
+        hole,
+    )
+}
+
+/// A round band, a hole band, and in-band witnesses as `(height, side)`.
+type TrimCase = ((f64, f64), (f64, f64), &'static [(f64, f64)]);
+
+/// Both arms of the hammer pair beside its tangency, in a round band
+/// `[57.45, 58.027727006065]` (read from the origin at `x = 41`) and a hole
+/// band `[−4.6, −4.56]`, with the round's origin at `x = 41` and moved
+/// `30 000` along its axis. Where its origin lies must not widen what the
+/// field leaves unresolved: with the hole first, one arm was traced and the
+/// one through `(−17.0272798, 21.561, 62.4998760)` let through as fog. Each
+/// placement, and trims either side, refused or traced through both arms.
+#[test]
+fn an_axial_origin_does_not_widen_the_fog() {
+    // Each case's bands and the heights of in-band witnesses on the left
+    // arm (`x < −17`, inside the round band only near the hole band's
+    // lower edge) and the right one.
+    let cases: [TrimCase; 3] = [
+        (
+            (57.45, 58.027_727_006_065),
+            (-4.6, -4.56),
+            &[(21.561, -1.0), (21.58, 1.0)],
+        ),
+        (
+            (57.4, 58.03),
+            (-4.61, -4.55),
+            &[(21.558, -1.0), (21.58, 1.0)],
+        ),
+        ((57.45, 58.02), (-4.58, -4.56), &[(21.57, 1.0)]),
+    ];
+    for shift in [0.0, 30_000.0] {
+        let (round, hole) = shifted_hammer_pair(shift);
+        for (round_band, hole_band, heights) in &cases {
+            let witnesses: Vec<Point3> = heights
+                .iter()
+                .map(|&(y, side)| hammer_witness(&hole, y, side).unwrap())
+                .collect();
+            assert_hammer_exact_or_refused(
+                &round,
+                &hole,
+                (round_band.0 + shift, round_band.1 + shift),
+                *hole_band,
+                &witnesses,
+            );
+        }
+    }
+}
+
+/// The hammer replay's pair with the round's origin moved `30 000` along its
+/// axis: refused or exact against the closed-form section in either order,
+/// through in-band witnesses on both branches. A sample 2e-11 below the
+/// section's turning point at `y = 33.5` reads `1.011e-6` off at its own
+/// height but `1.45e-10` from `(−17.000011806, 33.499999999983,
+/// 56.500000000023)`, on both walls and in both bands: the oracle measures
+/// across that turning point.
+#[test]
+fn the_replay_pair_far_along_the_axis_is_exact_or_refused() {
+    let shift = 30_000.0;
+    let (round, hole) = shifted_hammer_pair(shift);
+    // Both in-band branches on the traced stretch, and across the turning
+    // point at y = 33.5 where the hole's bottom meets the round (the left
+    // branch leaves the round's band below y ≈ 33.2).
+    let witnesses = [
+        (22.0, -1.0),
+        (22.0, 1.0),
+        (22.5, -1.0),
+        (22.5, 1.0),
+        (23.0, -1.0),
+        (23.0, 1.0),
+        (33.0, 1.0),
+        (33.4, -1.0),
+        (33.4, 1.0),
+    ]
+    .map(|(y, side)| hammer_witness(&hole, y, side).unwrap());
+    assert_hammer_exact_or_refused(
+        &round,
+        &hole,
+        (56.0 + shift, 59.0 + shift),
+        (-17.5, -4.5),
+        &witnesses,
+    );
 }

@@ -4474,6 +4474,14 @@ fn on_cylinder_section(
 /// `2 sin θ` (`θ` the angle between the axes), so `D` is known exactly about
 /// any point to within `|∇D| ρ + sin θ ρ²` over a ball of radius `ρ`; along
 /// `c1` the wall's curvature adds at most `|∇D| / r₁` to the Hessian.
+///
+/// Any point of an axis serves as its origin, and the rounding of `D` grows
+/// with the distance from it: `c1`'s is taken at the middle of its band and
+/// `c2`'s at the foot of that point on its axis, so where a stored origin
+/// lies along its axis (30 000 out, say) widens nothing. Placing them
+/// rounds; how far each lands off its axis is found exactly (error-free
+/// transformations) and charged to the rounding bound, nothing at all for
+/// axes along a coordinate direction.
 struct CylinderSectionField {
     o1: Point3,
     a1: Vec3,
@@ -4485,6 +4493,27 @@ struct CylinderSectionField {
     e_perp_sq: f64,
     delta: f64,
     sine: f64,
+    /// How far the chosen origins lie off `c1`'s and `c2`'s axes.
+    offsets: [f64; 2],
+}
+
+/// `o + a t`, rounded, and the exact length of what the rounding left out
+/// (each coordinate's product and sum errors, by error-free transformation).
+fn along_axis(o: Point3, a: Vec3, t: f64) -> (Point3, f64) {
+    let shift = |o: f64, a: f64| {
+        let p = a * t;
+        let product_error = a.mul_add(t, -p);
+        let s = o + p;
+        let bb = s - o;
+        let sum_error = (o - (s - bb)) + (p - bb);
+        (s, product_error + sum_error)
+    };
+    let (x, ex) = shift(o.x(), a.x());
+    let (y, ey) = shift(o.y(), a.y());
+    let (z, ez) = shift(o.z(), a.z());
+    // The errors' own sum and norm round at a relative 2⁻⁵¹; charge it.
+    let err = ex.hypot(ey).hypot(ez) * (1.0 + 4.0 * f64::EPSILON);
+    (Point3::new(x, y, z), err)
 }
 
 /// A point of the section reached from a query point
@@ -4507,13 +4536,21 @@ struct SectionFoot {
 }
 
 impl CylinderSectionField {
-    fn new(c1: &CylindricalSurface, c2: &CylindricalSurface) -> Self {
+    /// The field of `c1` and `c2`, its origins placed at `c1`'s axial
+    /// coordinate `anchor` (the middle of its band) and that point's foot on
+    /// `c2`'s axis.
+    fn new(c1: &CylindricalSurface, c2: &CylindricalSurface, anchor: f64) -> Self {
         let (a1, a2) = (c1.axis(), c2.axis());
-        let e = c2.origin() - c1.origin();
+        let (o1, off1) = along_axis(c1.origin(), a1, anchor);
+        let back = o1 - c2.origin();
+        let t2 = Vec3::new(back.x(), back.y(), back.z()).dot(a2);
+        let (o2, off2) = along_axis(c2.origin(), a2, t2);
+        let e = o2 - o1;
         let e = Vec3::new(e.x(), e.y(), e.z());
         let e_perp = e - a2 * e.dot(a2);
         Self {
-            o1: c1.origin(),
+            offsets: [off1, off2],
+            o1,
             a1,
             r1: c1.radius(),
             d: a2 - a1,
@@ -4541,7 +4578,15 @@ impl CylinderSectionField {
         let product = 8.0 * eps * q_len * (qm.abs() + qd.abs());
         let offset = 16.0 * eps * self.e_len * 2.0f64.mul_add(q_len, self.e_perp.length());
         let sum = 4.0 * eps * (2.0f64.mul_add(qe.abs(), (qd * qm).abs()) + self.e_perp_sq);
-        let bound = 8.0 * (product + offset + sum + 6.0 * eps * self.delta.abs());
+        // The origins' offsets from the axes move `F₁` by at most twice the
+        // distance from its axis times the offset (and its square), `F₂` the
+        // same with the distance from its own axis.
+        let [off1, off2] = self.offsets;
+        let shifted = 2.0f64.mul_add(
+            off1.mul_add(q_len, off2 * (q_len + self.e_len)),
+            off1.mul_add(off1, off2 * off2),
+        );
+        let bound = 8.0 * (product + offset + sum + shifted + 6.0 * eps * self.delta.abs());
         (value, gradient, bound)
     }
 
@@ -4892,7 +4937,7 @@ fn qualify_bounded_cylinder_section(
 ) -> Result<(), MathError> {
     use crate::traits::ParametricCurve;
     let refuse = Err(MathError::ConvergenceFailure { iterations: 0 });
-    let field = CylinderSectionField::new(c1, c2);
+    let field = CylinderSectionField::new(c1, c2, f64::midpoint(v_range_1.0, v_range_1.1));
     let bands = [(c1, v_range_1), (c2, v_range_2)];
     let height = |c: &CylindricalSurface, p: Point3| (p - c.origin()).dot(c.axis());
     // Each open trace must end within one march step of a band edge.
