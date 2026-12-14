@@ -15,6 +15,12 @@
 //! The review of #2366 added a true wall the certificate must keep: a
 //! converted cylinder far wider than tall, placed far from the origin,
 //! halved by a slab across its axis.
+//!
+//! `solid_volume` declines a NURBS face closed in `u` on a range other than
+//! `2π` with an edge crossing the parameter seam (the slab's halved wall);
+//! the re-check of #2366 added the faces it must keep reading exactly: a
+//! sheared sweep and a spring whose closed direction is rescaled to a unit
+//! range, both whole bands whose seam lies on the carrier's own.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -22,18 +28,24 @@ use std::f64::consts::FRAC_1_SQRT_2;
 
 use remus_math::context::{FallbackPolicy, OperationContext};
 use remus_math::mat::Mat4;
+use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::OperationsError;
 use remus_operations::boolean::{BooleanOp, BooleanQuality, boolean_with_context};
 use remus_operations::classify::{PointClassification, classify_point};
+use remus_operations::exact_sweep::sweep_exact;
 use remus_operations::heal::convert_to_bspline;
+use remus_operations::helix::helical_sweep_in_place;
 use remus_operations::measure::solid_volume;
 use remus_operations::primitives::{make_box, make_cylinder};
 use remus_operations::tessellate::{is_watertight, tessellate_solid};
 use remus_operations::transform::transform_solid;
 use remus_topology::Topology;
-use remus_topology::face::FaceSurface;
+use remus_topology::builder::{make_circle_edge, make_line_edge};
+use remus_topology::explorer::solid_faces;
+use remus_topology::face::{Face, FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
+use remus_topology::wire::{OrientedEdge, Wire};
 
 const STRETCH: f64 = 2.0;
 const HEIGHT: f64 = 3.0;
@@ -567,4 +579,170 @@ fn approximate_results_are_closed_and_measured_where_they_stand() {
         }
     }
     assert_eq!(air_fuses, 6, "the air-tool fuses must all be answered");
+}
+
+/// A planar disc of `radius` about `center`, square to `normal`, bounded by
+/// one whole circle edge.
+fn circle_face(topo: &mut Topology, center: Point3, normal: Vec3, radius: f64) -> FaceId {
+    let edge = make_circle_edge(topo, center, normal, radius, 1e-7).unwrap();
+    let wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], true).unwrap());
+    let normal = normal.normalize().unwrap();
+    topo.add_face(Face::new(
+        wire,
+        vec![],
+        FaceSurface::Plane {
+            normal,
+            d: normal.dot(Vec3::new(center.x(), center.y(), center.z())),
+        },
+    ))
+}
+
+/// Divides the `u` knots of every NURBS face of `solid` closed in `u` over
+/// `[0, 2π]` by `2π`, keeping its poles, weights and edges: the same surface
+/// on a unit range, as a translator writing normalised knots leaves it.
+/// Returns how many faces it rescaled.
+fn rescale_closed_u_to_unit_range(topo: &mut Topology, solid: SolidId) -> usize {
+    let tau = std::f64::consts::TAU;
+    let mut rescaled = 0;
+    for face in solid_faces(topo, solid).unwrap() {
+        let FaceSurface::Nurbs(s) = topo.face(face).unwrap().surface() else {
+            continue;
+        };
+        let (u0, u1) = s.domain_u();
+        if !s.is_periodic_u() || u0.abs() > 1e-12 || (u1 - tau).abs() > 1e-12 {
+            continue;
+        }
+        let unit = NurbsSurface::new(
+            s.degree_u(),
+            s.degree_v(),
+            s.knots_u().iter().map(|k| k / tau).collect(),
+            s.knots_v().to_vec(),
+            s.control_points().to_vec(),
+            s.weights().to_vec(),
+        )
+        .unwrap();
+        assert!(
+            unit.is_periodic_u(),
+            "the rescaled carrier stays closed in u"
+        );
+        topo.face_mut(face)
+            .unwrap()
+            .set_surface(FaceSurface::Nurbs(unit));
+        rescaled += 1;
+    }
+    rescaled
+}
+
+fn relative(measured: f64, exact: f64) -> f64 {
+    (measured - exact).abs() / exact.abs()
+}
+
+/// A radius-2 circle square to x swept along `(0, 0, 0) → (10, 5, 0)`: one
+/// sheared NURBS side, a whole band whose seam lies on its carrier's own,
+/// rescaled to a unit `u` range. The face integrals read it at every
+/// deflection as `40π` (the disc times the run along its normal); the seam
+/// gate once sent it to the mesh, 5e-6 short at deflection 0.05 (re-check
+/// of #2366).
+#[test]
+fn a_unit_range_sheared_sweep_reads_its_closed_form() {
+    let mut topo = Topology::new();
+    let profile = circle_face(
+        &mut topo,
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        2.0,
+    );
+    let path = make_line_edge(
+        &mut topo,
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(10.0, 5.0, 0.0),
+        1e-7,
+    )
+    .unwrap();
+    let solid = sweep_exact(&mut topo, profile, &[path]).unwrap();
+    assert_eq!(rescale_closed_u_to_unit_range(&mut topo, solid), 1);
+    let exact = 40.0 * std::f64::consts::PI;
+    for deflection in [0.05, 0.01, 1e-3] {
+        let volume = solid_volume(&topo, solid, deflection).unwrap();
+        assert!(
+            relative(volume, exact) < 1e-12,
+            "deflection {deflection}: {volume} vs {exact}"
+        );
+    }
+}
+
+/// The spring of the in-place helical sweep's own tests (a radius-1.5 wire
+/// 12 from the axis, pitch 5, three turns), its closed direction rescaled
+/// to a unit range: `162π²` (the wire's section times its centre's three
+/// turns) at every deflection, where the seam gate once read 1598.4961.
+#[test]
+fn a_unit_range_spring_reads_its_closed_form() {
+    let mut topo = Topology::new();
+    let profile = circle_face(
+        &mut topo,
+        Point3::new(12.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        1.5,
+    );
+    let solid = helical_sweep_in_place(
+        &mut topo,
+        profile,
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        5.0,
+        3.0,
+    )
+    .unwrap();
+    let before = solid_volume(&topo, solid, 0.05).unwrap();
+    assert_eq!(rescale_closed_u_to_unit_range(&mut topo, solid), 1);
+    let exact = 162.0 * std::f64::consts::PI * std::f64::consts::PI;
+    assert!(relative(before, exact) < 1e-9, "{before} vs {exact}");
+    for deflection in [0.05, 0.01] {
+        let volume = solid_volume(&topo, solid, deflection).unwrap();
+        assert!(
+            relative(volume, exact) < 1e-9,
+            "deflection {deflection}: {volume} vs {exact}"
+        );
+    }
+}
+
+/// Ready repro, not yet fixed: `mass_properties` reads the slab's halved
+/// wall through the check face integrator with no seam gate, and that
+/// integrator unwraps the wall's unit `u` range by `2π`, so the rims crossing
+/// the parameter seam mid-edge are never lifted. Placed, it reads a third of
+/// the half (15707.96 for 47123.89); unplaced, 46905.89. `main` reads the
+/// same (its recognition leaves the cut wall NURBS too); `solid_volume`
+/// declines the face and reads the half to 1.1e-6. The fix belongs in the
+/// integrator: lift a periodic `u` by the carrier's own period.
+#[test]
+#[ignore = "ready repro: check's face integrator unwraps a unit-range periodic NURBS trim by 2π"]
+fn mass_properties_of_a_halved_unit_range_wall() {
+    const RADIUS: f64 = 1000.0;
+    const TALL: f64 = 0.03;
+    let half = std::f64::consts::PI * RADIUS * RADIUS * 0.5 * TALL;
+    let turn = Mat4::rotation_x(0.6) * Mat4::rotation_z(-0.3);
+    for place in [Mat4::translation(1e6, -1e6, 5e5) * turn, Mat4::identity()] {
+        let mut topo = Topology::new();
+        let blank = make_cylinder(&mut topo, RADIUS, TALL).unwrap();
+        convert_to_bspline(&mut topo, blank).unwrap();
+        transform_solid(&mut topo, blank, &place).unwrap();
+        let slab = make_box(&mut topo, 3.0 * RADIUS, 3.0 * RADIUS, 1.0).unwrap();
+        let slab_frame = Mat4::translation(-1.5 * RADIUS, -1.5 * RADIUS, 0.5 * TALL);
+        transform_solid(&mut topo, slab, &(place * slab_frame)).unwrap();
+        let result = boolean_with_context(
+            &mut topo,
+            BooleanOp::Cut,
+            blank,
+            slab,
+            &OperationContext::new(),
+        )
+        .unwrap();
+        let mass = remus_operations::measure::mass_properties(&topo, result.solid)
+            .unwrap()
+            .mass;
+        assert!(
+            (mass - half).abs() <= 1e-5 * half,
+            "mass_properties {mass}, expected {half}"
+        );
+    }
 }
