@@ -1393,8 +1393,7 @@ fn open_mesh_exact_volume(
 ///   [`quadric_wall_boundary_winds_period`]);
 /// * a NURBS face closed in `u` on a parameter range other than `2π` whose
 ///   boundary crosses the carrier's parameter seam, inside an edge or at a
-///   vertex — the integrator unwraps `u` by `2π`, so it never lifts that
-///   crossing (see
+///   vertex, where the legacy trim chart cannot qualify the reading (see
 ///   [`nurbs_trim_crosses_parameter_seam`]).
 ///
 /// Planes (Green's theorem on the real boundary), NURBS patches, closing
@@ -1444,10 +1443,10 @@ pub fn gauss_unqualified_face(
 }
 
 /// Whether a NURBS face closed in `u` on a parameter range other than `2π`
-/// has a boundary the face integrator would read across the carrier's
-/// parameter seam.
+/// has a boundary the legacy trim chart would misread across the carrier's
+/// parameter seam. This still sends such faces to the closed mesh.
 ///
-/// The face integrator unwraps a periodic `u` by `2π`, which the analytic
+/// The legacy trim chart unwraps a periodic `u` by `2π`, which the analytic
 /// surfaces satisfy and a unit-range NURBS does not: a boundary that runs
 /// from `u = 0.97` through the seam to `0.03` is never lifted, and a
 /// full-turn band whose rims cross the seam reads as the band traversed both

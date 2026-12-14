@@ -117,9 +117,8 @@ fn assert_golden(name: &str, actual: &str) {
     }
 }
 
-/// FNV-1a over the bits of every field, in declaration order.
-fn digest(c: &FaceContribution) -> String {
-    let fields = [
+fn contribution_fields(c: &FaceContribution) -> [f64; 14] {
+    [
         c.area,
         c.volume,
         c.volume_moment_x,
@@ -134,9 +133,13 @@ fn digest(c: &FaceContribution) -> String {
         c.centroid_x,
         c.centroid_y,
         c.centroid_z,
-    ];
+    ]
+}
+
+/// FNV-1a over the bits of every field, in declaration order.
+fn digest(c: &FaceContribution) -> String {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for field in fields {
+    for field in contribution_fields(c) {
         for byte in field.to_bits().to_le_bytes() {
             hash ^= u64::from(byte);
             hash = hash.wrapping_mul(0x0100_0000_01b3);
@@ -533,6 +536,105 @@ fn torus_patch_integrals_are_pinned() {
     assert_golden("torus_patch.golden", &rendered);
 }
 
+/// The converted bore is a full circular cylinder with radius 2, height
+/// 10, axis through (5, 5), and inward normals. All face terms follow by
+/// integrating the trigonometric polynomials against `r dθ dz`.
+fn assert_bore_matches_closed_form(topo: &Topology, solid: SolidId) {
+    let walls: Vec<_> = solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&face| {
+            matches!(topo.face(face).unwrap().surface(), FaceSurface::Nurbs(s) if s.is_periodic_u())
+        })
+        .collect();
+    let [wall] = walls.as_slice() else {
+        panic!("the converted block has one periodic bore wall");
+    };
+    let (r, height, center) = (2.0_f64, 10.0_f64, 5.0_f64);
+    let area = TAU * r * height;
+    let bore_volume = PI * r.powi(2) * height;
+    let first = -bore_volume * center;
+    let second = -bore_volume * (center.powi(2) + r.powi(2) / 4.0);
+    let product = -bore_volume * center.powi(2);
+    let exact = FaceContribution {
+        area,
+        volume: -2.0 * bore_volume / 3.0,
+        volume_moment_x: first,
+        volume_moment_y: first,
+        volume_moment_z: 0.0,
+        volume_second_x: second,
+        volume_second_y: second,
+        volume_second_z: 0.0,
+        volume_product_xy: product,
+        volume_product_xz: first * height * 0.5,
+        volume_product_yz: first * height * 0.5,
+        centroid_x: area * center,
+        centroid_y: area * center,
+        centroid_z: area * height * 0.5,
+    };
+    let assert_close = |actual: f64, expected: f64, relative: f64, reading: &str| {
+        let error = (actual - expected).abs();
+        assert!(
+            error <= relative * expected.abs().max(1.0),
+            "{reading}: {actual} vs {expected}, error {error:e}, relative bound {relative:e}"
+        );
+    };
+    let assert_terms = |actual: FaceContribution, relative, rule: &str| {
+        for (i, (actual, expected)) in contribution_fields(&actual)
+            .into_iter()
+            .zip(contribution_fields(&exact))
+            .enumerate()
+        {
+            assert_close(
+                actual,
+                expected,
+                relative,
+                &format!("{rule} bore field {i}"),
+            );
+        }
+    };
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    for (order, relative) in [(1, 1.2e-4), (5, 1e-10), (8, 1e-10)] {
+        assert_terms(
+            integrate_face_fixed_about(topo, *wall, order, origin).unwrap(),
+            relative,
+            &format!("order {order}"),
+        );
+        assert_close(
+            integrate_face_area(topo, *wall, order).unwrap(),
+            area,
+            relative,
+            &format!("order {order} bore area only"),
+        );
+    }
+    let defaults = PropertiesOptions::default();
+    let refined = PropertiesOptions {
+        adaptive_eps: 1e-8,
+        ..PropertiesOptions::default()
+    };
+    for (label, options) in [("default", &defaults), ("refined", &refined)] {
+        assert_terms(
+            integrate_face_with_options(topo, *wall, options).unwrap(),
+            1e-10,
+            label,
+        );
+    }
+    // The two converted planar caps retain the residual of their sampled
+    // circular trims. Allow for that residual in the whole-solid readings.
+    assert_close(
+        remus_check::properties::solid_area(topo, solid, &defaults).unwrap(),
+        6.0 * height.powi(2) - 2.0 * PI * r.powi(2) + area,
+        5e-7,
+        "bored block area",
+    );
+    assert_close(
+        remus_check::properties::solid_volume(topo, solid, &defaults).unwrap(),
+        height.powi(3) - bore_volume,
+        5e-7,
+        "bored block volume",
+    );
+}
+
 /// The bored block with every surface and curve converted to B-splines:
 /// NURBS faces bounded by NURBS rims take the sampled-outline path.
 #[test]
@@ -540,6 +642,7 @@ fn nurbs_bounded_faces_integrals_are_pinned() {
     let mut topo = Topology::new();
     let solid = box_minus_through_cylinder(&mut topo);
     assert!(convert_to_bspline(&mut topo, solid).unwrap() > 0);
+    assert_bore_matches_closed_form(&topo, solid);
     assert_golden("nurbs_bounded_faces.golden", &render(&topo, solid));
 }
 

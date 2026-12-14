@@ -10,7 +10,7 @@ use remus_topology::face::FaceId;
 
 use crate::CheckError;
 
-fn clamped(knots: &[f64], degree: usize, range: (f64, f64)) -> bool {
+pub(super) fn clamped(knots: &[f64], degree: usize, range: (f64, f64)) -> bool {
     knots
         .iter()
         .take(degree + 1)

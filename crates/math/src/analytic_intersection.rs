@@ -6737,6 +6737,19 @@ fn march_analytic_intersection(
             // stood after eleven steps: half a loop round a 0.1 torus tube,
             // a jump no fit could bridge.
             if points.len() >= 3 && passes_seed(current, mid, seed, t_dir, departure) {
+                // That part-step can be any fraction of a step. A last sample
+                // within half its own step of the seed is a near-duplicate of
+                // it, and the closing span it leaves cannot be refined away:
+                // the fit only splits spans. Round a tilted r 7 cylinder
+                // through an r 73.5 sphere, the trace stopped 9.3e-5 short of
+                // its seed after steps of 0.499, and the interpolant rang about
+                // that span at 1e-8, ten times the fit residual, however
+                // often it was split (#2374). Drop that sample, so the loop
+                // closes on a span of one to one and a half steps.
+                let previous = points.len().checked_sub(2).map_or(seed, |i| points[i]);
+                if (seed - current).length() < 0.5 * (current - previous).length() {
+                    points.pop();
+                }
                 let mut closed = vec![seed];
                 closed.append(points);
                 closed.push(seed);
@@ -7077,6 +7090,9 @@ mod quartic_cycle_tests;
 
 #[cfg(test)]
 mod marcher_scale_tests;
+
+#[cfg(test)]
+mod marcher_closure_tests;
 
 #[cfg(test)]
 mod bounded_cylinder_tests;

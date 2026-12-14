@@ -4,8 +4,9 @@ use remus_math::compact_sort::CompactSort;
 use remus_math::det_hash::{DetHashMap, DetHashSet};
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
-use remus_topology::edge::EdgeCurve;
+use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::wire::OrientedEdge;
 
 use std::f64::consts::TAU;
 
@@ -2507,19 +2508,10 @@ fn stitch_rings(
     }
 }
 
-/// Tessellate a recognized exact-rational cylinder wall carried as NURBS
-/// (`convert_to_bspline` output: degree (2,1), 9×2 net, quarter-arc knots)
-/// whose outer wire is a wall band: one closed NURBS rim + seam-up + one
-/// closed section circle + seam-down (the doubled-seam canonical band the GFA
-/// wall splitter emits).
-///
-/// The generic CDT path cannot mesh this face: its boundary walks a full
-/// chart period across the knot-domain seam, and the interior grid evaluates
-/// through the clamped NURBS chart. Instead sweep the band directly from the
-/// two shared rim polylines in the pool (watertight by construction):
-/// order each rim's global ids by the exact wall-chart angle, stitch the two
-/// rings with [`stitch_rings`], and orient via the recovered cylinder normal.
-/// Anything but the exact band shape returns `Ok(false)` and defers.
+/// Tessellate a converted cylinder bounded by two full shared rims and a
+/// straight ruling traversed once each way. The ruling can be a chain of
+/// line edges. Stitch the ordered rim samples and keep those ruling vertices
+/// on the two strips' shared edge.
 pub(super) fn tessellate_converted_wall_band_shared(
     topo: &Topology,
     face_data: &remus_topology::face::Face,
@@ -2529,144 +2521,207 @@ pub(super) fn tessellate_converted_wall_band_shared(
     let FaceSurface::Nurbs(nurbs) = face_data.surface() else {
         return Ok(false);
     };
-    let Some(wall) = remus_algo::wall_chart(face_data.surface()) else {
-        return Ok(false);
-    };
     if !face_data.inner_wires().is_empty() {
         return Ok(false);
     }
-    let wall_nurbs = nurbs.clone();
-    let wall_geom = wall;
-    // Exact wire shape: [closed NURBS rim, Line, closed Circle, Line].
+    let Some(wall) = remus_algo::wall_chart(face_data.surface()) else {
+        return Ok(false);
+    };
     let wire = topo.wire(face_data.outer_wire())?;
-    let oes = wire.edges();
-    if oes.len() != 4 {
-        return Ok(false);
-    }
-    let is_closed_rim = |eid: remus_topology::edge::EdgeId| -> bool {
-        topo.edge(eid).is_ok_and(|e| e.start() == e.end())
-    };
-    let kinds: Vec<bool> = oes
-        .iter()
-        .map(|oe| {
-            let Ok(e) = topo.edge(oe.edge()) else {
-                return false;
-            };
-            match e.curve() {
-                EdgeCurve::NurbsCurve(_) | EdgeCurve::Circle(_) => is_closed_rim(oe.edge()),
-                EdgeCurve::Line => !is_closed_rim(oe.edge()),
-                // B24: exhaustive over `EdgeCurve` — only NURBS,
-                // circle, and line edges match the band wire shape;
-                // ellipses and open conics are not rims.
-                EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => false,
-            }
-        })
-        .collect();
-    if kinds != [true, true, true, true] {
-        return Ok(false);
-    }
-    // Positions 0 and 2 must be the closed rims (NURBS bottom, Circle
-    // section), 1 and 3 the seam lines — in either rim order.
-    let rim_kind = |i: usize| -> Option<u8> {
-        let e = topo.edge(oes[i].edge()).ok()?;
-        match e.curve() {
-            EdgeCurve::NurbsCurve(_) => Some(0),
-            EdgeCurve::Circle(_) => Some(1),
-            EdgeCurve::Line => Some(2),
-            // B24: exhaustive over `EdgeCurve` — only NURBS,
-            // circle, and line edges classify; ellipses and open
-            // conics are unclassified.
-            EdgeCurve::Ellipse(_) | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => None,
-        }
-    };
-    let order_ok = matches!(
-        (rim_kind(0), rim_kind(1), rim_kind(2), rim_kind(3)),
-        (Some(0), Some(2), Some(1), Some(2)) | (Some(1), Some(2), Some(0), Some(2))
-    );
-    if !order_ok {
-        return Ok(false);
-    }
-    // Both rims at constant chart-v (bottom rim at the wall base, section
-    // circle at its plane height), on the carrier within the fit band.
-    let chart_v = |p: Point3| -> f64 {
-        remus_algo::wall_chart_uv(&wall_geom, &wall_nurbs, p)
-            .unwrap_or((0.0, f64::NAN))
-            .1
-    };
-    let rim_level = |eid: remus_topology::edge::EdgeId| -> Option<f64> {
-        let gids = edge_global_indices.get(&eid.index())?;
-        let mut lo = f64::INFINITY;
-        let mut hi = f64::NEG_INFINITY;
-        for &gid in gids {
-            let v = chart_v(merged.positions[gid as usize]);
-            if !v.is_finite() {
-                return None;
-            }
-            lo = lo.min(v);
-            hi = hi.max(v);
-        }
-        if hi - lo > 1e-4 {
-            None
-        } else {
-            Some(f64::midpoint(lo, hi))
-        }
-    };
-    let lo_eid = oes[0].edge();
-    let hi_eid = oes[2].edge();
-    let (Some(_v_lo), Some(_v_hi)) = (rim_level(lo_eid), rim_level(hi_eid)) else {
+    let Some(boundary) = converted_wall_boundary(topo, wire.edges())? else {
         return Ok(false);
     };
-    // Order each rim's shared global ids by exact chart angle (the pool
-    // polyline starts at the seam vertex and walks one direction; sorting by
-    // angle restores the ring order the stitcher needs).
-    let mut rings: Vec<LatRing> = Vec::with_capacity(2);
-    for eid in [lo_eid, hi_eid] {
-        let Some(pool) = edge_global_indices.get(&eid.index()) else {
+    let mut ruling = Vec::new();
+    for oe in boundary.ruling {
+        let Some(ids) = edge_global_indices.get(&oe.edge().index()) else {
             return Ok(false);
         };
-        let mut gids = pool.clone();
-        if gids.len() > 2
-            && (gids.first() == gids.last()
-                || (merged.positions[*gids.first().unwrap_or(&0) as usize]
-                    - merged.positions[*gids.last().unwrap_or(&0) as usize])
-                    .length()
-                    < 1e-10)
-        {
-            gids.pop();
-        }
-        let mut unique = DetHashSet::default();
-        gids.retain(|gid| unique.insert(*gid));
-        if gids.len() < 3 {
+        let join = if oe.is_forward() {
+            ids.first()
+        } else {
+            ids.last()
+        };
+        if join.is_none() || (!ruling.is_empty() && ruling.last() != join) {
             return Ok(false);
         }
-        let mut ring: LatRing = gids
-            .into_iter()
-            .map(|gid| {
-                let p = merged.positions[gid as usize];
-                let (u, _) =
-                    remus_algo::wall_chart_uv(&wall_geom, &wall_nurbs, p).unwrap_or((0.0, 0.0));
-                (u * TAU, gid)
-            })
-            .collect();
-        ring.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
+        let skip = usize::from(!ruling.is_empty());
+        if oe.is_forward() {
+            ruling.extend(ids.iter().skip(skip).copied());
+        } else {
+            ruling.extend(ids.iter().rev().skip(skip).copied());
+        }
+    }
+    let (Some(&start), Some(&end)) = (ruling.first(), ruling.last()) else {
+        return Ok(false);
+    };
+    let (reference_angle, start_v) = wall.project_point(merged.positions[start as usize]);
+    let end_v = wall.project_point(merged.positions[end as usize]).1;
+    let height = end_v - start_v;
+    if !height.is_finite() || height.abs() <= 0.0 {
+        return Ok(false);
+    }
+    let sign_v = height.signum();
+    let reach = |p: Point3| {
+        boundary.tolerance + 64.0 * f64::EPSILON * p.x().abs().max(p.y().abs()).max(p.z().abs())
+    };
+    let mut previous = None;
+    for &gid in &ruling {
+        let p = merged.positions[gid as usize];
+        let (_, v) = wall.project_point(p);
+        if (p - wall.evaluate(reference_angle, v)).length() > reach(p)
+            || previous.is_some_and(|prev| sign_v * (v - prev) <= 0.0)
+        {
+            return Ok(false);
+        }
+        previous = Some(v);
+    }
+    let poles = nurbs.control_points();
+    let axis0 = wall.project_point(poles[0][0]).1;
+    let axis1 = wall.project_point(poles[0][1]).1;
+    let mut rings = Vec::with_capacity(2);
+    for (rim, seam, level) in [
+        (boundary.rims[0], start, start_v),
+        (boundary.rims[1], end, end_v),
+    ] {
+        let Some(pool) = edge_global_indices.get(&rim.index()) else {
+            return Ok(false);
+        };
+        let seam_reach = reach(merged.positions[seam as usize]);
+        if level < axis0.min(axis1) - seam_reach || level > axis0.max(axis1) + seam_reach {
+            return Ok(false);
+        }
+        let Some(ring) = converted_wall_rim(
+            pool,
+            seam,
+            (reference_angle, level),
+            &wall,
+            reach,
+            &merged.positions,
+        ) else {
+            return Ok(false);
+        };
         rings.push(ring);
     }
-    let project = {
-        let (w, n) = (wall_geom.clone(), wall_nurbs.clone());
-        move |point: Point3| remus_algo::wall_chart_uv(&w, &n, point).unwrap_or((0.5, 0.5))
-    };
-    let normal = {
-        let (w, n) = (wall_geom.clone(), wall_nurbs.clone());
-        move |u: f64, _v: f64| {
-            // Chart-u is the normalized angle; recover the cylinder angle.
-            let ang = u * TAU;
-            let _ = &n;
-            w.normal(ang, 0.0)
+    // The chart's u direction may wind against the axis recovered from v.
+    // Use the carrier's orientation here; the caller applies the face flag.
+    let orientation = (poles[0][0] - poles[4][0])
+        .cross(poles[2][0] - poles[6][0])
+        .dot(wall.axis())
+        .signum();
+    let project = |point| wall.project_point(point);
+    let normal = |u, v| wall.normal(u, v) * orientation;
+    let emit = make_band_emit(&project, &normal);
+    let subdivide = |mesh: &mut TriangleMesh, a, b, c| {
+        let vertices = [a, b, c];
+        if vertices.contains(&start) && vertices.contains(&end) {
+            if let Some(&other) = vertices.iter().find(|&&id| id != start && id != end) {
+                for pair in ruling.windows(2) {
+                    emit(mesh, pair[0], pair[1], other);
+                }
+            }
+        } else {
+            emit(mesh, a, b, c);
         }
     };
-    let emit = make_band_emit(&project, &normal);
-    stitch_rings(merged, &rings[0], &rings[1], &emit);
+    stitch_rings(merged, &rings[0], &rings[1], &subdivide);
     Ok(true)
+}
+
+struct ConvertedWallBoundary<'a> {
+    rims: [EdgeId; 2],
+    ruling: &'a [OrientedEdge],
+    tolerance: f64,
+}
+
+fn converted_wall_boundary<'a>(
+    topo: &Topology,
+    uses: &'a [OrientedEdge],
+) -> Result<Option<ConvertedWallBoundary<'a>>, crate::OperationsError> {
+    let mut rims = Vec::with_capacity(2);
+    let mut has_circle = false;
+    let mut tolerance = remus_math::tolerance::Tolerance::new().linear;
+    for (i, oe) in uses.iter().enumerate() {
+        let edge = topo.edge(oe.edge())?;
+        if edge.strict_domain().is_err() {
+            return Ok(None);
+        }
+        match edge.curve() {
+            EdgeCurve::Circle(_) | EdgeCurve::NurbsCurve(_) if edge.start() == edge.end() => {
+                if rims.len() == 2 {
+                    return Ok(None);
+                }
+                rims.push(i);
+                has_circle |= matches!(edge.curve(), EdgeCurve::Circle(_));
+            }
+            EdgeCurve::Line if edge.start() != edge.end() => {}
+            EdgeCurve::Line
+            | EdgeCurve::Circle(_)
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => return Ok(None),
+        }
+        tolerance = tolerance
+            .max(edge.tolerance().unwrap_or(0.0))
+            .max(topo.vertex(edge.start())?.tolerance())
+            .max(topo.vertex(edge.end())?.tolerance());
+    }
+    // The primitive with two NURBS rims and a single seam keeps its normal
+    // CDT path. Subdividing the ruling does not change the two-rim band.
+    let [i, j] = rims.as_slice() else {
+        return Ok(None);
+    };
+    if !has_circle && uses.len() == 4 {
+        return Ok(None);
+    }
+    let forward = &uses[i + 1..*j];
+    let backward = uses[j + 1..].iter().chain(&uses[..*i]);
+    if forward.is_empty()
+        || forward.len() != uses.len() - 2 - forward.len()
+        || !backward
+            .zip(forward.iter().rev())
+            .all(|(a, b)| a.edge() == b.edge() && a.is_forward() != b.is_forward())
+    {
+        return Ok(None);
+    }
+    Ok(Some(ConvertedWallBoundary {
+        rims: [uses[*i].edge(), uses[*j].edge()],
+        ruling: forward,
+        tolerance,
+    }))
+}
+
+/// Verify one monotone turn using the stored sample order before sorting.
+fn converted_wall_rim(
+    pool: &[u32],
+    seam: u32,
+    (reference_angle, level): (f64, f64),
+    wall: &remus_math::surfaces::CylindricalSurface,
+    reach: impl Fn(Point3) -> f64,
+    positions: &[Point3],
+) -> Option<LatRing> {
+    if pool.first() != Some(&seam) || pool.last() != Some(&seam) || pool.len() < 4 {
+        return None;
+    }
+    let mut ring = Vec::with_capacity(pool.len() - 1);
+    for &gid in &pool[..pool.len() - 1] {
+        let p = positions[gid as usize];
+        let (angle, _) = wall.project_point(p);
+        if !angle.is_finite() || (p - wall.evaluate(angle, level)).length() > reach(p) {
+            return None;
+        }
+        ring.push(((angle - reference_angle).rem_euclid(TAU), gid));
+    }
+    let (winding, travel) = (0..ring.len()).fold((0.0, 0.0), |(winding, travel), k| {
+        let step = ring[(k + 1) % ring.len()].0 - ring[k].0;
+        let step = (step + TAU / 2.0).rem_euclid(TAU) - TAU / 2.0;
+        (winding + step, travel + step.abs())
+    });
+    if (winding.abs() - TAU).abs() > 1e-6 || travel - winding.abs() > 1e-6 {
+        return None;
+    }
+    ring.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
+    Some(ring)
 }
 
 /// Tessellate a periodic-v NURBS band from its two shared closed rims.
