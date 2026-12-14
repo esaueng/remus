@@ -1566,3 +1566,141 @@ fn closest_point_readings_are_proved_both_ways_or_refused() {
         }
     }
 }
+
+/// Every probe of `curves` (samples and eight evaluations per sample) lies
+/// within the fit target of the section `distance` measures, and every
+/// witness within the fit target of the curves.
+fn assert_probes_and_witnesses(
+    curves: &[IntersectionCurve],
+    distance: &dyn Fn(Point3) -> f64,
+    witnesses: &[Point3],
+    what: &str,
+) {
+    for c in curves {
+        let (t0, t1) = c.curve.domain();
+        let n = 8 * c.points.len().max(16);
+        #[allow(clippy::cast_precision_loss)]
+        let along = (0..=n).map(|i| {
+            ParametricCurve::evaluate(&c.curve, (t1 - t0).mul_add(i as f64 / n as f64, t0))
+        });
+        for p in c.points.iter().map(|ip| ip.point).chain(along) {
+            let d = distance(p);
+            assert!(
+                d <= CYL_CYL_FIT_TARGET,
+                "{what}: {p:?} lies {d:e} off the section"
+            );
+        }
+    }
+    for w in witnesses {
+        let d = curves
+            .iter()
+            .map(|c| curve_distance(&c.curve, *w))
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            d <= CYL_CYL_FIT_TARGET,
+            "{what}: witness {w:?} lies {d:e} from the result"
+        );
+    }
+}
+
+/// The recheck of #2370 at `929b5dea`, grid 32, both operand orders:
+///
+/// 1. A radius-`0.015` cylinder along `+x` with its origin at `2⁵²`, band
+///    `[−2⁵² − 8, −2⁵² + 8]`, and a radius-`0.003` one along `(1, 1, 0)/√2`
+///    through `(0, 0.5, 0.01799549228044306)`, band `[−0.708, −0.706]`: an
+///    oval through `(−0.5 ± 0.000232490850599, 0, 0.015)`. The closest points'
+///    parameters, read `2⁵²` out, put `t₂` `0.35` off, the band clipped to an
+///    unwidened extent inverted, and the first order returned nothing.
+/// 2. The sliver pair with the round's band left out and the hole's band at
+///    `y ∈ [23.99994, 24.00006]`: the marcher searched its default `[−1, 1]`
+///    along the round and the qualification proved that range, not the
+///    section, empty, so both orders returned nothing where two arms cross.
+///
+/// Each is now refused, or every probe on the section and every witness
+/// traced. The section is read in closed form: on the first cylinder at
+/// angle `φ`, the second holds `x = y_A − 0.5 ± √(2r_B² − 2(z_A − z_B)²)`.
+#[test]
+fn far_and_one_band_readings_are_proved_or_refused() {
+    // Case 1.
+    let far = 2f64.powi(52);
+    let thin = cyl([far, 0.0, 0.0], [1.0, 0.0, 0.0], 0.015);
+    let z_b = 0.017_995_492_280_443_06;
+    let diagonal = cyl([0.0, 0.5, z_b], [1.0, 1.0, 0.0], 0.003);
+    let at = |phi: f64, side: f64| {
+        let (sin, cos) = phi.sin_cos();
+        let (y, z) = (0.015 * cos, 0.015 * sin);
+        let dz = Dd::of(z).sub(Dd::of(z_b));
+        let reach = Dd::of(2.0 * 0.003 * 0.003).sub(Dd::of(2.0).mul(dz.mul(dz)));
+        (reach.0 >= 0.0).then(|| {
+            let x = Dd::of(y)
+                .sub(Dd::of(0.5))
+                .add(Dd::of(side).mul(reach.sqrt()));
+            Point3::new(x.value(), y, z)
+        })
+    };
+    let distance = |p: Point3| {
+        let to = |phi: f64| {
+            [-1.0, 1.0]
+                .into_iter()
+                .filter_map(|side| at(phi, side))
+                .map(|w| (w - p).length())
+                .fold(f64::INFINITY, f64::min)
+        };
+        let phi0 = p.z().atan2(p.y());
+        let step = 1e-5;
+        let (mut best, mut at_phi) = (to(phi0), phi0);
+        for k in -2000..=2000 {
+            let phi = f64::from(k).mul_add(step, phi0);
+            if to(phi) < best {
+                (best, at_phi) = (to(phi), phi);
+            }
+        }
+        golden(to, at_phi - step, at_phi + step).min(best)
+    };
+    let witnesses: Vec<Point3> = [-1.0, 1.0]
+        .map(|side| at(std::f64::consts::FRAC_PI_2, side).unwrap())
+        .to_vec();
+    for w in &witnesses {
+        assert!((w.x() + 0.5).abs() > 2.3e-4 && (w.x() + 0.5).abs() < 2.4e-4);
+    }
+    let (band_thin, band_diagonal) = ((-far - 8.0, -far + 8.0), (-0.708, -0.706));
+    for (a, b, band_a, band_b) in [
+        (&thin, &diagonal, band_thin, band_diagonal),
+        (&diagonal, &thin, band_diagonal, band_thin),
+    ] {
+        match intersect_analytic_analytic_bounded(
+            AnalyticSurface::Cylinder(a),
+            AnalyticSurface::Cylinder(b),
+            32,
+            Some(band_a),
+            Some(band_b),
+        ) {
+            Err(MathError::ConvergenceFailure { .. }) => {}
+            Err(e) => panic!("unexpected error {e:?}"),
+            Ok(curves) => assert_probes_and_witnesses(&curves, &distance, &witnesses, "2⁵² pair"),
+        }
+    }
+
+    // Case 2.
+    let round = cyl([30_041.0, 21.5, 47.5], [-1.0, 0.0, 0.0], 15.0);
+    let hole = cyl([-17.0, -29_983.0, 59.499_999], [0.0, -1.0, 0.0], 3.0);
+    let band_hole = (-30_007.000_06, -30_006.999_94);
+    let witnesses = [-1.0, 1.0].map(|side| perp_witness(&round, &hole, 24.0, side).unwrap());
+    let distance = |p: Point3| perp_distance(&round, &hole, p, 1.0);
+    for (a, b, band_a, band_b) in [
+        (&round, &hole, None, Some(band_hole)),
+        (&hole, &round, Some(band_hole), None),
+    ] {
+        match intersect_analytic_analytic_bounded(
+            AnalyticSurface::Cylinder(a),
+            AnalyticSurface::Cylinder(b),
+            32,
+            band_a,
+            band_b,
+        ) {
+            Err(MathError::ConvergenceFailure { .. }) => {}
+            Err(e) => panic!("unexpected error {e:?}"),
+            Ok(curves) => assert_probes_and_witnesses(&curves, &distance, &witnesses, "one band"),
+        }
+    }
+}

@@ -2781,12 +2781,21 @@ pub fn intersect_analytic_analytic_hinted(
         && (v_range_hint_a.is_some() || v_range_hint_b.is_some())
         && c1.axis().cross(c2.axis()).length() > PARALLEL_AXES_SINE
     {
+        // A band left out bounds nothing on that wall: the marcher's default
+        // range is no face's, and coverage proved over it proves nothing of
+        // the section beyond it. Read such a wall over the section's whole
+        // extent along its axis instead, so a section the march did not
+        // reach is refused, never certified away.
+        let extent = cylinder_section_extent(c1, c2);
+        let range = |hint: Option<(f64, f64)>, marched: (f64, f64), side: usize| {
+            hint.map_or_else(|| extent.map_or(marched, |e| e[side]), |_| marched)
+        };
         qualify_bounded_cylinder_section(
             c1,
             c2,
             &marched.curves,
-            marched.v_range_a,
-            marched.v_range_b,
+            range(v_range_hint_a, marched.v_range_a, 0),
+            range(v_range_hint_b, marched.v_range_b, 1),
             marched.reach,
         )?;
     }
@@ -5379,6 +5388,46 @@ enum CylCylFit {
     Stable,
 }
 
+/// A conservative range along each axis (`c1`'s then `c2`'s, read from its
+/// stored origin as `v` is) holding every point of the section of two
+/// cylinders whose axes cross: within `(r₁ + r₂ + |d|) / sin θ` of the axes'
+/// closest points `t₁`, `t₂` (`q = (v − t₁)a₁ + r₁e + d` is `r₂` from `c2`'s
+/// axis, and `|q × a₂| ≥ |v − t₁| sin θ − r₁ − |d|`), widened by a thousandth
+/// and by a bound on the rounding of `t₁`, `t₂` and `d`, which grows with the
+/// stored origins' magnitudes and `1 / sin θ`: two origins `2⁵²` out read
+/// `t₂` `0.35` off, which an unwidened range turned into a proof that a
+/// band holding the section was empty. `None` for axes parallel to
+/// rounding or values that are not finite.
+fn cylinder_section_extent(
+    c1: &CylindricalSurface,
+    c2: &CylindricalSurface,
+) -> Option<[(f64, f64); 2]> {
+    let (o1, o2) = (c1.origin(), c2.origin());
+    let (a1, a2) = (c1.axis(), c2.axis());
+    let (r1, r2) = (c1.radius(), c2.radius());
+    let cross = a1.cross(a2);
+    let cross_sq = cross.length_squared();
+    let sine = cross_sq.sqrt();
+    if sine <= PARALLEL_AXES_SINE {
+        return None;
+    }
+    let delta = Vec3::new(o1.x() - o2.x(), o1.y() - o2.y(), o1.z() - o2.z());
+    let t1 = -delta.cross(a2).dot(cross) / cross_sq;
+    let d = cross * (delta.dot(cross) / cross_sq);
+    let t2 = (delta + a1 * t1).dot(a2);
+    let position = |p: Point3| Vec3::new(p.x(), p.y(), p.z()).length();
+    // Every quantity above is a short sum of products of magnitudes at most
+    // `m`, divided by at most `sin² θ`: a generous bound on its rounding.
+    let m = position(o1) + position(o2) + t1.abs() + t2.abs() + r1 + r2;
+    let rounding = 64.0 * f64::EPSILON * m / cross_sq;
+    let half = 1.001f64.mul_add((r1 + r2 + d.length()) / sine, rounding * (1.0 + 1.0 / sine));
+    let range = |t: f64| (t - half, t + half);
+    [t1, t2, half]
+        .iter()
+        .all(|x| x.is_finite())
+        .then(|| [range(t1), range(t2)])
+}
+
 /// Where [`sample_cylinder_cylinder`] forms its quadratic for `c1`'s
 /// angle: `None` to keep the stored origins, or `(d, t₁)` to form it about
 /// the axes' closest points, `o₁ + t₁a₁` on `c1`'s axis and `o₁ + t₁a₁ − d`
@@ -5515,21 +5564,14 @@ fn sample_cylinder_cylinder(
     // section point in the bands traced, by a bounded cell subdivision), an
     // empty reading included; refused to the marcher otherwise.
     let qualified_reading = |curves: Vec<IntersectionCurve>| {
-        let (Some((d, t1)), Some([band_1, band_2])) = (anchor, bands) else {
+        let (Some(_), Some([band_1, band_2])) = (anchor, bands) else {
             return Some(curves);
         };
-        // The section lies within `(r₁ + r₂ + |d|) / sin θ` of the closest
-        // points along each axis (`q = (v − t₁)a₁ + r₁e + d` is `r₂` from
-        // `c2`'s axis, and `|q × a₂| ≥ |v − t₁| sin θ − r₁ − |d|`), so each
-        // band, or a missing one, is read within that extent, widened by a
-        // thousandth and the rounding of the closest points: no section
-        // point is lost, and the cells it is proved over stay finite.
-        let sine = a1.cross(a2).length();
-        let reach = 1.001 * (r1 + r2 + d.length()) / sine;
-        let t2 = (Vec3::new(o1.x() - o2.x(), o1.y() - o2.y(), o1.z() - o2.z()) + a1 * t1).dot(a2);
-        let within = |band: Option<(f64, f64)>, centre: f64| {
-            let slack = reach + 1e-9 * centre.abs();
-            let (lo, hi) = (centre - slack, centre + slack);
+        // Each band read within the section's conservative extent along
+        // its axis (a missing band, that extent): no section point is lost,
+        // and the cells the coverage is proved over stay finite.
+        let [extent_1, extent_2] = cylinder_section_extent(c1, c2)?;
+        let within = |band: Option<(f64, f64)>, (lo, hi): (f64, f64)| {
             band.map_or((lo, hi), |(a, b)| (a.min(b).max(lo), a.max(b).min(hi)))
         };
         // The cells' lookup bucket: no less than the longest step between
@@ -5547,8 +5589,8 @@ fn sample_cylinder_cylinder(
             c1,
             c2,
             &curves,
-            within(band_1, t1),
-            within(band_2, t2),
+            within(band_1, extent_1),
+            within(band_2, extent_2),
             2.0 * bucket,
         )
         .ok()
