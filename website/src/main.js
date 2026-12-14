@@ -168,8 +168,9 @@ const kernel = new KernelClient();
 
 // ---- demo ------------------------------------------------------------------------
 
-const KIND_SWATCH = { plane: '#d6dfe3', cylinder: '#829ea9' };
-const OTHER_SWATCH = '#dbb880';
+// Match the viewer's face colours: steel planes, iris cylinders.
+const KIND_SWATCH = { plane: '#dbe2e6', cylinder: '#8092ff' };
+const OTHER_SWATCH = '#9edbcc';
 
 const demo = {
   params: { ...DEFAULTS },

@@ -3,16 +3,23 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Remus — exact B-Rep solid modeling kernel for Rust and WebAssembly</title>
+<title>remus — exact B-Rep solid modeling kernel for Rust and WebAssembly</title>
 <meta name="description" content="Remus is an exact B-Rep solid modeling kernel written in Rust. Build solids, cut and join them, measure the result and exchange STEP, with the same engine in Rust and in the browser through WebAssembly. Apache-2.0.">
 <link rel="canonical" href="{{SITE_URL}}/">
-<meta name="theme-color" content="#f8f8f5">
+<meta name="theme-color" content="#FAF9F0">
+<meta name="color-scheme" content="light">
 <meta property="og:type" content="website">
+<meta property="og:site_name" content="remus">
 <meta property="og:url" content="{{SITE_URL}}/">
-<meta property="og:title" content="Remus — exact B-Rep solid modeling kernel">
+<meta property="og:title" content="remus — exact geometry for CAD">
 <meta property="og:description" content="An exact B-Rep kernel in Rust and WebAssembly: booleans, blends, measurement and STEP, one engine for native and browser. Apache-2.0.">
-<meta name="twitter:card" content="summary">
+<meta property="og:image" content="{{SITE_URL}}/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The remus logo beside a machined bearing block with an iris bore.">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="stylesheet" href="{{ASSETS}}/styles.css">
 <link rel="modulepreload" href="{{ASSETS}}/main.js">
 <script type="module" src="{{ASSETS}}/main.js"></script>
@@ -21,19 +28,17 @@
 <a class="skip" href="#main">Skip to content</a>
 
 <svg class="defs" aria-hidden="true" focusable="false">
-  <symbol id="mark" viewBox="0 0 36 40">
-    <path fill="#ed501d" d="M18 0 35 9.5 18 19 1 9.5Z"/>
-    <path fill="currentColor" d="M1 12.7 16.5 21.4V40L1 31.2ZM19.5 21.4 35 12.7V21l-15.5 8.7ZM19.5 32.9l9.5-5.3 6 3.6L19.5 40Z"/>
-  </symbol>
+  {{BRAND_SYMBOLS}}
 </svg>
 
 <header class="masthead">
   <div class="masthead-inner">
-    <a class="brand" href="#top" aria-label="Remus, back to top">
-      <svg class="brand-mark" aria-hidden="true"><use href="#mark"/></svg>Remus
+    <a class="brand" href="#top" aria-label="remus, back to top">
+      <svg class="brand-mark" viewBox="0 0 100 100" aria-hidden="true"><use href="#mark"/></svg>
+      <svg class="brand-word" viewBox="{{WORDMARK_VIEWBOX}}" aria-hidden="true"><use href="#wordmark"/></svg>
     </a>
     <nav class="nav" aria-label="Sections">
-      <a href="#demo">Live demo</a>
+      <a href="#demo">Demo</a>
       <a href="#kernel">Kernel</a>
       <a href="#zcad">ZCAD</a>
       <a href="#ai">AI CAD</a>
@@ -47,8 +52,8 @@
 
 <section class="hero" id="top" aria-labelledby="hero-title">
   <div class="hero-copy">
-    <p class="eyebrow">Open-source B-Rep kernel</p>
-    <h1 id="hero-title" class="display">Exact geometry<br>for CAD<span>.</span></h1>
+    <p class="eyebrow"><span class="eyebrow-mark" aria-hidden="true"></span>Open-source B-Rep kernel</p>
+    <h1 id="hero-title" class="display"><span class="nobr">Exact geometry</span> <span class="nobr">for CAD<span class="dot">.</span></span></h1>
     <p class="lede">Build solid models in Rust or JavaScript with Remus. Cut, join, measure, and export parts to STEP on desktop and in the browser.</p>
     <div class="cta-row">
       <a class="btn btn-primary" href="#demo">Try the demo <span aria-hidden="true">↓</span></a>
@@ -66,7 +71,7 @@
         <button type="button" aria-controls="sheet" aria-pressed="false">Drawing</button>
       </div>
       <div class="part-info">
-        <span class="part-name">Bearing block</span>
+        <span class="part-name">Bearing block · built by the kernel</span>
         <button type="button" class="chip" id="toggle-hidden" aria-controls="sheet" aria-pressed="true" hidden>Hidden lines</button>
       </div>
     </figcaption>
@@ -101,6 +106,7 @@
         <canvas id="viewport" hidden tabindex="0" aria-label="3D view of the part. Drag to orbit. Keys: arrows orbit, plus and minus zoom, 1 to 4 pick a view, H toggles hidden edges." aria-describedby="viewport-help"></canvas>
         <img class="viewport-fallback" id="viewport-fallback" src="{{ASSETS}}/part-iso.svg" alt="Isometric line drawing of the default bearing block, made by the kernel at build time." width="420" height="420">
         <div class="viewport-badge" id="viewport-badge">Default part</div>
+        <span class="viewport-axes" aria-hidden="true"><i class="ax-x">x</i><i class="ax-y">y</i><i class="ax-z">z</i></span>
       </div>
       <p class="stage-help" id="viewport-help">Drag to orbit · pinch or focused scroll to zoom · arrows, <kbd>+</kbd> <kbd>−</kbd>, <kbd>1</kbd>–<kbd>4</kbd>, <kbd>H</kbd></p>
       <noscript><p class="stage-help">JavaScript is off, so the live demo cannot run. Remus generated the drawing above when the site was built.</p></noscript>
@@ -108,7 +114,7 @@
 
     <div class="panel">
       <div class="loader needs-js" id="loader">
-        <button type="button" class="btn btn-primary btn-wide" id="load-kernel">Load the kernel <span class="btn-sub">{{WASM_MB}} MB · about {{WASM_GZ_MB}} MB gzip</span></button>
+        <button type="button" class="btn btn-mint btn-wide" id="load-kernel">Load the kernel <span class="btn-sub">{{WASM_MB}} MB · about {{WASM_GZ_MB}} MB gzip</span></button>
         <div class="progress" id="load-progress" hidden><div class="progress-bar" id="load-bar"></div></div>
         <p class="loader-note">Nothing loads until you ask. The WebAssembly module is served from this site; no account, no server-side modeling.</p>
       </div>
@@ -174,34 +180,66 @@
     <p class="section-lede">Cut a hole and keep the cylindrical face editable through STEP export. Generate a separate triangle mesh for display.</p>
   </header>
 
+  <figure class="exact" aria-labelledby="exact-caption">
+    <div class="exact-flow">
+      <div class="x-node x-brep">
+        <p class="x-k">B-Rep · exact</p>
+        <svg class="x-cyl" viewBox="-4 -16 150 146" aria-hidden="true">
+          <path class="xd-wall" d="M0 22v68a71 22 0 0 0 142 0V22"/>
+          <ellipse class="xd-cap" cx="71" cy="22" rx="71" ry="22"/>
+          <ellipse class="xd-bore" cx="71" cy="22" rx="30" ry="9.3"/>
+          <path class="xd-axis" d="M71 -12V128"/>
+        </svg>
+        <p class="x-n">{{CYLINDER_FACES}} cylindrical faces in the demo part</p>
+      </div>
+      <div class="x-links" aria-hidden="true">
+        <span class="x-link"><code>exportStep</code></span>
+        <span class="x-link"><code>tessellate</code></span>
+      </div>
+      <div class="x-outs">
+        <div class="x-node x-step">
+          <p class="x-k">STEP · editable in other CAD</p>
+          <p class="x-code"><code>{{STEP_SAMPLE}}</code></p>
+          <p class="x-n">{{STEP_CYLINDERS}} written as <code>CYLINDRICAL_SURFACE</code>, none as B-splines</p>
+        </div>
+        <div class="x-node x-mesh">
+          <p class="x-k">Mesh · for display only</p>
+          <svg class="x-tri" viewBox="0 0 92 30" aria-hidden="true"><path d="M2 28l18-26 18 26zM20 2l18 26 18-26zM38 28l18-26 18 26zM56 2l18 26 18-26z"/></svg>
+          <p class="x-n">{{MESH_TRIANGLES}} triangles at 0.05 mm deflection</p>
+        </div>
+      </div>
+    </div>
+    <figcaption id="exact-caption">Recorded when this site was built: the kernel exported the default bearing block with <code>remus-wasm-io</code> and meshed it for the viewer above.</figcaption>
+  </figure>
+
   <div class="cards">
     <article class="card">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8Q7 4 12 8T21 8V18Q17 22 12 18T3 18ZM3 13Q7 9 12 13T21 13M8 6.6V16.6M16 9.5V19.5"/></svg>
+      <svg viewBox="0 0 32 32" aria-hidden="true"><ellipse class="i-fill-iris" cx="16" cy="9" rx="10" ry="4"/><path d="M6 9v14c0 2.2 4.5 4 10 4s10-1.8 10-4V9"/><ellipse cx="16" cy="9" rx="10" ry="4"/></svg>
       <h3>Exact surfaces end to end</h3>
       <p>Remus can keep planes, cylinders, cones, spheres, tori and NURBS as surface entities in a STEP file. Other CAD tools can edit those surfaces.</p>
     </article>
     <article class="card">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6 1 12l5 6M18 6l5 6-5 6M14 3l-4 18"/></svg>
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect class="i-fill-mint" x="4" y="6" width="11" height="20" rx="3"/><rect x="4" y="6" width="11" height="20" rx="3"/><rect x="17" y="6" width="11" height="20" rx="3"/><path d="M9.5 12v8M22.5 12v8"/></svg>
       <h3>One engine, two languages</h3>
       <p>Rust and JavaScript use the same modeling engine. Browser apps can load the separate <code>remus-wasm-io</code> translator only when they need to exchange files.</p>
     </article>
     <article class="card">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14v16H5ZM8 12l3 3 5-6"/></svg>
+      <svg viewBox="0 0 32 32" aria-hidden="true"><circle class="i-fill-mint" cx="16" cy="16" r="11"/><circle cx="16" cy="16" r="11"/><path d="M11 16.5l3.5 3.5 7-8"/></svg>
       <h3>Check the result</h3>
       <p>Inspect the quality returned by a detailed boolean operation. Your app can require an exact result, handle a fallback or show a diagnostic when the operation fails.</p>
     </article>
     <article class="card">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 16 16 2l6 6L8 22ZM6 12l3 3M10 8l2 2M14 4l3 3"/></svg>
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path class="i-fill-iris" d="M4 22 22 4l6 6-18 18z"/><path d="M4 22 22 4l6 6-18 18zM9 17l3 3M13 13l2 2M17 9l3 3"/></svg>
       <h3>Measure what you built</h3>
       <p>Volume, area, center of mass, inertia, bounding boxes, point classification and distances. Validation reports what is wrong with a solid, and hidden-line projection makes drawings like the one above.</p>
     </article>
     <article class="card">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 21 7v10l-9 5-9-5V7ZM3 7l9 5 9-5M12 12v10"/></svg>
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path class="i-fill-mint" d="M16 3 27 9v14l-11 6-11-6V9z"/><path d="M16 3 27 9v14l-11 6-11-6V9zM5 9l11 6 11-6M16 15v14"/></svg>
       <h3>Rust checks in CI</h3>
       <p>The workspace denies <code>unsafe</code> by lint, and fallible operations in the Rust facade return <code>Result</code>. Layer boundaries are checked in CI, and new regressions land as replayable reproduction bundles.</p>
     </article>
     <article class="card">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3 6v6q0 6 9 10 9-4 9-10V6ZM8 12l3 3 5-6"/></svg>
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path class="i-fill-iris" d="M16 3 5 7.5v8c0 6.5 5 11 11 13.5 6-2.5 11-7 11-13.5v-8z"/><path d="M16 3 5 7.5v8c0 6.5 5 11 11 13.5 6-2.5 11-7 11-13.5v-8zM11 16l3.5 3.5 6.5-7"/></svg>
       <h3>Apache-2.0, permanently</h3>
       <p>Remus is maintained by Esau Engineering as the Apache-2.0 continuation of an upstream kernel that relicensed at v3. Nothing from v3 or later is merged, and CI enforces that boundary.</p>
     </article>
@@ -236,7 +274,7 @@
   </details>
 </section>
 
-<section class="section" id="zcad" aria-labelledby="zcad-title">
+<section class="section section-tint" id="zcad" aria-labelledby="zcad-title">
   <header class="section-head">
     <p class="kicker"><span>03</span>In use</p>
     <h2 id="zcad-title" class="display">ZCAD runs on&nbsp;Remus.</h2>
@@ -244,29 +282,30 @@
   </header>
 
   <div class="zcad">
-    <figure class="stack-diagram" aria-labelledby="stack-caption">
-      <svg viewBox="0 0 520 360" role="img" aria-labelledby="stack-title stack-desc" xmlns="http://www.w3.org/2000/svg">
-        <title id="stack-title">How ZCAD and Remus divide the work</title>
-        <desc id="stack-desc">ZCAD, the application, owns scheduling, transport and rendering. It calls the remus-wasm kernel with handles and receives meshes and measurements. For files, the kernel serializes solids to exact arena documents for the remus-wasm-io translator, which reads and writes STEP.</desc>
-        <g class="sd-box sd-app"><rect x="20" y="20" width="480" height="92" rx="4"/>
-          <text class="sd-h" x="40" y="52">ZCAD</text>
-          <text class="sd-s" x="40" y="74">application · zcad.app</text>
-          <text class="sd-s" x="40" y="94">scheduling · transport · rendering · feature history</text></g>
-        <g class="sd-link"><path d="M150 112V168"/><path d="M370 168V112"/>
-          <path class="sd-head" d="M150 168l-5-9h10z"/><path class="sd-head" d="M370 112l-5 9h10z"/>
-          <text class="sd-l" x="160" y="146">handles, edits</text>
-          <text class="sd-l" x="380" y="146">meshes, measures</text></g>
-        <g class="sd-box sd-kernel"><rect x="20" y="168" width="480" height="84" rx="4"/>
-          <text class="sd-h" x="40" y="200">remus-wasm</text>
-          <text class="sd-s" x="40" y="222">kernel · exact geometry and numerical policy</text>
-          <text class="sd-s" x="40" y="240">checkpoints · prepared edits · snapshots</text></g>
-        <g class="sd-link"><path d="M260 252V292"/><path class="sd-head" d="M260 292l-5-9h10z"/>
-          <text class="sd-l" x="270" y="277">exact arena documents</text></g>
-        <g class="sd-box sd-io"><rect x="110" y="292" width="300" height="52" rx="4"/>
-          <text class="sd-h sd-h-sm" x="130" y="318">remus-wasm-io</text>
-          <text class="sd-s" x="130" y="335">STEP and mesh formats, loaded on demand</text></g>
-      </svg>
-      <figcaption id="stack-caption">The application owns scheduling, transport and rendering. Remus keeps exact geometry and numerical policy authoritative.</figcaption>
+    <figure class="stack" aria-labelledby="stack-caption">
+      <div class="stack-box stack-app">
+        <p class="stack-h">ZCAD</p>
+        <p class="stack-s">application · zcad.app</p>
+        <p class="stack-s">scheduling · transport · rendering · feature history</p>
+      </div>
+      <div class="stack-links">
+        <span class="stack-link stack-down">handles, edits</span>
+        <span class="stack-link stack-up">meshes, measures</span>
+      </div>
+      <div class="stack-box stack-kernel">
+        <svg class="stack-mark" viewBox="0 0 100 100" aria-hidden="true"><use href="#mark"/></svg>
+        <p class="stack-h">remus-wasm</p>
+        <p class="stack-s">kernel · exact geometry and numerical policy</p>
+        <p class="stack-s">checkpoints · prepared edits · snapshots</p>
+      </div>
+      <div class="stack-links stack-links-one">
+        <span class="stack-link stack-down">exact arena documents</span>
+      </div>
+      <div class="stack-box stack-io">
+        <p class="stack-h stack-h-sm">remus-wasm-io</p>
+        <p class="stack-s">STEP and mesh formats, loaded on demand</p>
+      </div>
+      <figcaption id="stack-caption">How ZCAD and Remus divide the work. The application owns scheduling, transport and rendering. Remus keeps exact geometry and numerical policy authoritative.</figcaption>
     </figure>
 
     <div class="zcad-notes">
@@ -290,6 +329,12 @@
     <p class="honesty"><b>Try a preset.</b> Edit a handwritten JSON plan and compare the local result with the recorded one. These examples run without a live AI model or hosted service.</p>
   </header>
 
+  <ol class="loop" aria-label="The checking loop">
+    <li><span class="loop-n">1</span><b>Plan</b><span>Your model proposes JSON operations.</span></li>
+    <li><span class="loop-n">2</span><b>Run</b><span><code>executeBatchV2</code> runs them in order.</span></li>
+    <li><span class="loop-n">3</span><b>Check</b><span>Each step returns <code>ok</code> or a typed error.</span></li>
+    <li><span class="loop-n">4</span><b>Correct</b><span>The model fixes the step that failed.</span></li>
+  </ol>
 
   <div class="ai">
     <div class="ai-main">
@@ -313,7 +358,7 @@
         <div class="io">
           <div class="io-row">
             <p class="io-label" id="result-label">Kernel result · recorded at build</p>
-            <button type="button" class="btn btn-primary btn-sm needs-js" id="run-plan">Run in your browser</button>
+            <button type="button" class="btn btn-mint btn-sm needs-js" id="run-plan">Run in your browser</button>
           </div>
           <pre class="result" id="plan-result" aria-labelledby="result-label" aria-live="polite">{{FIRST_RESULT}}</pre>
         </div>
@@ -431,17 +476,22 @@ export function runCadPlan({ operations }) {
 <footer class="footer">
   <div class="footer-inner">
     <div class="footer-brand">
-      <span class="brand"><svg class="brand-mark" aria-hidden="true"><use href="#mark"/></svg>Remus</span>
+      <a class="brand brand-lg" href="#top" aria-label="remus, back to top">
+        <svg class="brand-mark" viewBox="0 0 100 100" aria-hidden="true"><use href="#mark"/></svg>
+        <svg class="brand-word" viewBox="{{WORDMARK_VIEWBOX}}" aria-hidden="true"><use href="#wordmark"/></svg>
+      </a>
       <p>Exact B-Rep solid modeling for Rust and WebAssembly. Apache-2.0, maintained by Esau Engineering.</p>
     </div>
-    <ul class="footer-links">
-      <li><a href="{{REPO_URL}}">Source on GitHub</a></li>
-      <li><a href="{{REPO_URL}}/blob/main/docs/production-readiness/stability-matrix.md">Stability matrix</a></li>
-      <li><a href="{{REPO_URL}}#provenance">Provenance</a></li>
-      <li><a href="{{REPO_URL}}/blob/main/AI-DISCLOSURE-ETHICS.md">AI disclosure</a></li>
-      <li><a href="{{REPO_URL}}/blob/main/SECURITY.md">Security</a></li>
-      <li><a href="https://zcad.app">ZCAD</a></li>
-    </ul>
+    <nav class="footer-nav" aria-label="Project">
+      <ul class="footer-links">
+        <li><a href="{{REPO_URL}}">Source on GitHub</a></li>
+        <li><a href="{{REPO_URL}}/blob/main/docs/production-readiness/stability-matrix.md">Stability matrix</a></li>
+        <li><a href="{{REPO_URL}}#provenance">Provenance</a></li>
+        <li><a href="{{REPO_URL}}/blob/main/AI-DISCLOSURE-ETHICS.md">AI disclosure</a></li>
+        <li><a href="{{REPO_URL}}/blob/main/SECURITY.md">Security</a></li>
+        <li><a href="https://zcad.app">ZCAD</a></li>
+      </ul>
+    </nav>
     <p class="footer-fine">This site sets no cookies and loads nothing from third parties. Kernel {{VERSION}} · Site revision <code>{{SOURCE_REV}}</code>.</p>
   </div>
 </footer>
