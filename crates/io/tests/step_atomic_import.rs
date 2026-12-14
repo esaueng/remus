@@ -672,3 +672,198 @@ fn import_after_checkpoint_restore_is_atomic() {
     assert_eq!(after2.journal_len, before2.journal_len);
     assert_eq!(after2.volumes, before2.volumes);
 }
+
+#[derive(Clone, Copy)]
+enum DuplicateFace {
+    AppendCopy,
+    OnlyRepeatedRef,
+    OnlyFaceAndCopy,
+}
+
+// #2252: repeat a face in the last shell. A fresh ADVANCED_FACE entity
+// shares all the original's bounds even though its reference is distinct.
+fn duplicate_shell_face(step: &str, layout: DuplicateFace) -> String {
+    let shell = step
+        .lines()
+        .rfind(|line| line.contains("CLOSED_SHELL("))
+        .unwrap();
+    let (prefix, refs) = shell.rsplit_once('(').unwrap();
+    let first = refs.split([',', ')']).next().unwrap().trim();
+    let face = step
+        .lines()
+        .find(|line| {
+            line.split_once('=')
+                .is_some_and(|(id, _)| id.trim() == first)
+        })
+        .unwrap();
+    let definition = face.split_once('=').unwrap().1;
+    assert!(definition.contains("ADVANCED_FACE("));
+    let original = match layout {
+        DuplicateFace::AppendCopy => refs.strip_suffix("));").unwrap(),
+        DuplicateFace::OnlyRepeatedRef => {
+            return step.replace(shell, &format!("{prefix}({first},{first}));"));
+        }
+        DuplicateFace::OnlyFaceAndCopy => first,
+    };
+    step.replace(
+        shell,
+        &format!("#90001={definition}\n{prefix}({original},#90001));"),
+    )
+}
+
+fn check_duplicate_shell_face(step: &str, expected_solids: usize, layout: DuplicateFace) {
+    use remus_io::step::read_step_with_report;
+    use remus_operations::validate::validate_solid;
+
+    let mut control = Topology::new();
+    let clean = read_step_with_report(step, &mut control).unwrap();
+    assert_eq!(clean.solids().len(), expected_solids);
+    assert!(clean.diagnostics().is_empty(), "{:?}", clean.diagnostics());
+    for &solid in clean.solids() {
+        let validation = validate_solid(&control, solid).unwrap();
+        assert!(validation.is_valid(), "{:?}", validation.issues);
+    }
+
+    assert_duplicate_shell_rejected(&duplicate_shell_face(step, layout));
+}
+
+fn assert_duplicate_shell_rejected(malformed: &str) {
+    let (mut topo, solids) = seeded_doc(1);
+    let before = capture_state(&topo, &solids);
+    let error = remus_io::step::read_step_with_report(malformed, &mut topo).unwrap_err();
+    assert!(
+        matches!(&error, IoError::Topology(remus_topology::TopologyError::NonManifold { reason })
+        if reason.contains("CLOSED_SHELL #")),
+        "{error}"
+    );
+    assert_state_unchanged(&topo, &solids, &before, "duplicate shell face");
+}
+
+#[test]
+fn duplicate_box_face_is_rejected_atomically() {
+    check_box_duplicates(DuplicateFace::AppendCopy);
+}
+
+#[test]
+fn shell_with_only_one_box_face_referenced_twice_is_rejected_atomically() {
+    check_box_duplicates(DuplicateFace::OnlyRepeatedRef);
+}
+
+#[test]
+fn shell_with_only_one_box_face_and_a_copy_is_rejected_atomically() {
+    check_box_duplicates(DuplicateFace::OnlyFaceAndCopy);
+}
+
+fn check_box_duplicates(layout: DuplicateFace) {
+    let (source, solids) = seeded_doc(2);
+    check_duplicate_shell_face(&box_step(2.0, 3.0, 4.0), 1, layout);
+    check_duplicate_shell_face(
+        &remus_io::step::write_step(&source, &solids).unwrap(),
+        2,
+        layout,
+    );
+}
+
+#[test]
+fn duplicate_torus_band_is_rejected_atomically() {
+    check_duplicate_shell_face(
+        include_str!("data/mambo_b12_period_winding_torus.step"),
+        1,
+        DuplicateFace::AppendCopy,
+    );
+}
+
+#[test]
+fn duplicate_full_torus_face_cannot_share_a_seam() {
+    // The two directions of each seam already belong to the same face.
+    let mut source = Topology::new();
+    let torus = remus_operations::primitives::make_torus(&mut source, 3.0, 1.0, 8).unwrap();
+    check_duplicate_shell_face(
+        &remus_io::step::write_step(&source, &[torus]).unwrap(),
+        1,
+        DuplicateFace::AppendCopy,
+    );
+}
+
+// The reference box stores #17 against its surface sense. Flipping
+// same_sense also flips the stored wire, so its effective traversal stays
+// the same. A fresh FACE_BOUND can name the very same loop as well.
+fn check_reference_box_copy(copy: &str) {
+    let step = include_str!("data/reference_box_20x16x12.step");
+    let shell = "CLOSED_SHELL('',(#17,#137,#237,#284,#331,#338));";
+    let mut control = Topology::new();
+    let clean = remus_io::step::read_step_with_report(step, &mut control).unwrap();
+    assert_eq!(clean.solids().len(), 1);
+    assert!(clean.diagnostics().is_empty());
+    assert!(
+        remus_operations::validate::validate_solid(&control, clean.solids()[0])
+            .unwrap()
+            .is_valid()
+    );
+    let bad = step.replace(shell, &format!("CLOSED_SHELL('',(#17,#90001));\n{copy}"));
+    assert_ne!(bad, step);
+    assert_duplicate_shell_rejected(&bad);
+
+    // Also build the original box first, sharing the file's face entities.
+    let two = bad.replace("(#11,#15)", "(#11,#15,#90003)").replace(
+        "#15 = MANIFOLD_SOLID_BREP('',#16);",
+        &format!("#15 = MANIFOLD_SOLID_BREP('',#90004);\n#90004 = {shell}\n#90003 = MANIFOLD_SOLID_BREP('',#16);"),
+    );
+    assert!(two.contains("#90003 = MANIFOLD_SOLID_BREP"));
+    assert_duplicate_shell_rejected(&two);
+}
+
+#[test]
+fn duplicate_boundary_with_flipped_surface_sense_is_rejected_atomically() {
+    check_reference_box_copy("#90001 = ADVANCED_FACE('',(#18),#32,.T.);");
+}
+
+#[test]
+fn duplicate_boundary_under_a_fresh_bound_is_rejected_atomically() {
+    check_reference_box_copy(
+        "#90001 = ADVANCED_FACE('',(#90002),#32,.F.);\n#90002 = FACE_BOUND('',#19,.F.);",
+    );
+}
+
+#[test]
+fn duplicate_boundary_with_a_rotated_loop_is_rejected_atomically() {
+    check_reference_box_copy(
+        "#90001 = ADVANCED_FACE('',(#90002),#32,.T.);\n\
+         #90002 = FACE_BOUND('',#90005,.F.);\n\
+         #90005 = EDGE_LOOP('',(#83,#111,#20,#55));",
+    );
+}
+
+// A closed shell must stop building as soon as its second face repeats
+// the first. Retired slots survive rollback and measure the work done.
+#[test]
+fn duplicate_face_refusal_does_not_build_the_rest_of_the_shell() {
+    let retired_slots = |copies| {
+        let step = include_str!("data/reference_box_20x16x12.step");
+        let faces = std::iter::repeat_n("#17", copies)
+            .collect::<Vec<_>>()
+            .join(",");
+        let bad = step.replace(
+            "#16 = CLOSED_SHELL('',(#17,#137,#237,#284,#331,#338));",
+            &format!("#16 = CLOSED_SHELL('',({faces}));"),
+        );
+        assert_ne!(bad, step);
+        let (mut topo, solids) = seeded_doc(1);
+        let before = capture_state(&topo, &solids);
+        let limits = ImportLimits {
+            max_model_entities: 500,
+            ..ImportLimits::default()
+        };
+        let error = read_step_with_limits_and_report(&bad, &mut topo, limits).unwrap_err();
+        let retired = topo.allocated_slot_count() - before.allocated_slots;
+        assert_state_unchanged(&topo, &solids, &before, "repeated face budget");
+        assert!(
+            matches!(&error, IoError::Topology(remus_topology::TopologyError::NonManifold { reason })
+                if reason.contains("CLOSED_SHELL #16")),
+            "{copies} copies, {retired} slots retired: {error}"
+        );
+        retired
+    };
+    let pair = retired_slots(2);
+    assert_eq!(retired_slots(100), pair);
+}
