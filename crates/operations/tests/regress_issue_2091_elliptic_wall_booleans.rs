@@ -706,44 +706,57 @@ fn a_unit_range_spring_reads_its_closed_form() {
     }
 }
 
-/// Ready repro, not yet fixed: `mass_properties` reads the slab's halved
-/// wall through the check face integrator with no seam gate, and that
-/// integrator unwraps the wall's unit `u` range by `2π`, so the rims crossing
-/// the parameter seam mid-edge are never lifted. Placed, it reads a third of
-/// the half (15707.96 for 47123.89); unplaced, 46905.89. `main` reads the
-/// same (its recognition leaves the cut wall NURBS too); `solid_volume`
-/// declines the face and reads the half to 1.1e-6. The fix belongs in the
-/// integrator: lift a periodic `u` by the carrier's own period.
+/// The periodic wall of a shallow converted cylinder cut in half by a
+/// slab. The whole rim crosses the carrier's seam in the middle of an
+/// edge. Check the integrated mass, centroid and principal moments against
+/// a cylinder of half the height, including a reversed carrier chart.
 #[test]
-#[ignore = "ready repro: check's face integrator unwraps a unit-range periodic NURBS trim by 2π"]
 fn mass_properties_of_a_halved_unit_range_wall() {
     const RADIUS: f64 = 1000.0;
     const TALL: f64 = 0.03;
-    let half = std::f64::consts::PI * RADIUS * RADIUS * 0.5 * TALL;
+    let height = TALL * 0.5;
+    let half = std::f64::consts::PI * RADIUS * RADIUS * height;
+    let axial = half * RADIUS * RADIUS * 0.5;
+    let transverse = half * (3.0 * RADIUS * RADIUS + height * height) / 12.0;
     let turn = Mat4::rotation_x(0.6) * Mat4::rotation_z(-0.3);
     for place in [Mat4::translation(1e6, -1e6, 5e5) * turn, Mat4::identity()] {
-        let mut topo = Topology::new();
-        let blank = make_cylinder(&mut topo, RADIUS, TALL).unwrap();
-        convert_to_bspline(&mut topo, blank).unwrap();
-        transform_solid(&mut topo, blank, &place).unwrap();
-        let slab = make_box(&mut topo, 3.0 * RADIUS, 3.0 * RADIUS, 1.0).unwrap();
-        let slab_frame = Mat4::translation(-1.5 * RADIUS, -1.5 * RADIUS, 0.5 * TALL);
-        transform_solid(&mut topo, slab, &(place * slab_frame)).unwrap();
-        let result = boolean_with_context(
-            &mut topo,
-            BooleanOp::Cut,
-            blank,
-            slab,
-            &OperationContext::new(),
-        )
-        .unwrap();
-        let mass = remus_operations::measure::mass_properties(&topo, result.solid)
-            .unwrap()
-            .mass;
-        assert!(
-            (mass - half).abs() <= 1e-5 * half,
-            "mass_properties {mass}, expected {half}"
-        );
+        for reversed in [false, true] {
+            let (mut topo, solid) = halved_wall(RADIUS, TALL, place);
+            if reversed {
+                reverse_wall_parameterization(&mut topo, solid);
+            }
+            #[cfg(feature = "perf-counters")]
+            let _ = remus_check::perf::take_nurbs_trim_projections();
+            let props = remus_operations::measure::mass_properties(&topo, solid).unwrap();
+            #[cfg(feature = "perf-counters")]
+            {
+                let projections = remus_check::perf::take_nurbs_trim_projections();
+                // The two 128-sample rims and the doubled seam, plus
+                // endpoint checks for any chorded carrier iso edges.
+                assert!(
+                    (256..=266).contains(&projections),
+                    "{projections} projections"
+                );
+            }
+            let mass = props.mass;
+            assert!(
+                (mass - half).abs() <= 1e-5 * half,
+                "mass_properties {mass}, expected {half}"
+            );
+            let center = place.mul_point(Point3::new(0.0, 0.0, height * 0.5));
+            // The first moments cancel terms on the scale of the radius
+            // to recover the centroid of this 0.015-high solid.
+            let center_error = (props.center - center).length();
+            assert!(
+                center_error <= 2e-4 * height,
+                "center {:?}, expected {center:?}, error {center_error:e}, reversed {reversed}",
+                props.center
+            );
+            let (moments, _) = props.principal_inertia();
+            for (moment, expected) in moments.into_iter().zip([transverse, transverse, axial]) {
+                assert!(relative(moment, expected) <= 1e-5, "{moment} vs {expected}");
+            }
+        }
     }
 }
 
@@ -1200,22 +1213,51 @@ fn a_seam_turned_into_the_rims_is_declined() {
     }
 }
 
-/// The band with its seam ruling in 1000 or 2048 lines meshes watertight
-/// at 0.001 yet `solid_volume` reads 40660.82 and 40660.71 (40650.19 with
-/// the carrier's seam on the ruling), 13.7 % short, bit for bit as main
-/// (c54111273) and d498eec7 read it: the face integral is declined (past the
-/// trim budget, or across the turned seam) and the mesh path misreads it.
+/// Splitting the doubled ruling must preserve the shared rim facets and
+/// the oriented volume of the mesh, even when the face integrator declines
+/// the trim or its sample budget.
 #[test]
-#[ignore = "ready repro: a seam ruling in many pieces measures 13.7 % short on the mesh path, as on main"]
 fn a_seam_ruling_in_many_pieces_measures_its_solid() {
     let exact = std::f64::consts::PI * 1e6 * 0.015;
-    for (turn, segments) in [(0.3, 1000), (0.3, 2048), (0.0, 2048)] {
-        let (topo, solid, _) = band_on_a_taller_carrier(Mat4::identity(), turn, segments);
-        let volume = solid_volume(&topo, solid, 1e-3).unwrap();
-        assert!(
-            relative(volume, exact) <= 1e-5,
-            "turn {turn}, {segments} pieces: solid_volume {volume}, expected {exact}"
-        );
+    let deflection = 1e-3;
+    let turn = Mat4::rotation_x(0.6) * Mat4::rotation_z(-0.3);
+    for place in [Mat4::identity(), Mat4::translation(1e6, -1e6, 5e5) * turn] {
+        for reversed in [false, true] {
+            for (turn, segments) in [(0.3, 1000), (0.3, 2048), (0.0, 2048)] {
+                let (mut topo, solid, _) = band_on_a_taller_carrier(place, turn, segments);
+                if reversed {
+                    reverse_wall_parameterization(&mut topo, solid);
+                }
+                let volume = solid_volume(&topo, solid, deflection).unwrap();
+                assert!(
+                    relative(volume, exact) <= 1e-5,
+                    "turn {turn}, {segments} pieces: solid_volume {volume}, expected {exact}"
+                );
+                let mesh = tessellate_solid(&topo, solid, deflection).unwrap();
+                assert!(is_watertight(&mesh));
+                let (_, _, imbalance, signed_volume) = mesh_census(&mesh);
+                assert_eq!(imbalance, 0, "the stitched mesh is consistently oriented");
+                assert!(
+                    relative(signed_volume, exact) <= 1e-5,
+                    "turn {turn}, {segments} pieces: signed mesh volume {signed_volume}"
+                );
+            }
+        }
+    }
+}
+
+/// The two triangles incident to the ruling add one triangle per interior
+/// vertex on each side. The work on the rim sampling stays independent of
+/// the number of ruling pieces.
+#[test]
+fn scaling_seam_ruling_only_subdivides_its_incident_triangles() {
+    let triangles = |pieces| {
+        let (topo, solid, _) = band_on_a_taller_carrier(Mat4::identity(), 0.3, pieces);
+        tessellate_solid(&topo, solid, 1e-3).unwrap().indices.len() / 3
+    };
+    let single = triangles(1);
+    for pieces in [1000, 2048, 8192] {
+        assert_eq!(triangles(pieces), single + 2 * (pieces - 1));
     }
 }
 
@@ -1417,27 +1459,37 @@ fn a_segment_across_the_seam_of_a_period_seven_carrier_is_declined() {
     }
 }
 
-/// The segment on a carrier whose `u` runs over `[0, 2π]` with its seam on
-/// the wall: the certificate leaves `2π` ranges to the rule, which reads
-/// the solid as 4.42527 (9.3 % short), bit for bit as main (c54111273)
-/// does. A converted carrier's `u` is not its angle, and this range is out
-/// of #2091's scope.
+/// A converted carrier's parameter can span `2π` even though it is a
+/// rational parameter and the evaluator clamps outside its knot domain.
 #[test]
-#[ignore = "ready repro: a 2π-range converted carrier whose trim crosses its seam reads 9.3 % short, as on main"]
 fn a_segment_across_the_seam_of_a_tau_range_carrier_measures_its_solid() {
     let exact = segment_volume();
     let deflection = 1e-3;
     let slab = deflection * 2000.0 * 0.97_f64.acos() * 0.0005;
-    let (topo, solid, _) = segment_on_a_rescaled_carrier(
-        Vec3::new(1.0, 0.0, 0.0),
-        std::f64::consts::TAU,
-        (-0.03, 0.03),
-        false,
-        Mat4::identity(),
-    );
-    let volume = solid_volume(&topo, solid, deflection).unwrap();
-    assert!(
-        (volume - exact).abs() <= slab,
-        "solid_volume {volume}, expected {exact} within {slab}"
-    );
+    let turn = Mat4::rotation_x(0.6) * Mat4::rotation_z(-0.3);
+    for place in [Mat4::identity(), Mat4::translation(1e6, -1e6, 5e5) * turn] {
+        for reversed in [false, true] {
+            let (mut topo, solid, _) = segment_on_a_rescaled_carrier(
+                Vec3::new(1.0, 0.0, 0.0),
+                std::f64::consts::TAU,
+                (-0.03, 0.03),
+                reversed,
+                place,
+            );
+            if reversed {
+                reverse_wall_parameterization(&mut topo, solid);
+            }
+            let volume = solid_volume(&topo, solid, deflection).unwrap();
+            assert!(
+                (volume - exact).abs() <= slab,
+                "solid_volume {volume}, expected {exact} within {slab}"
+            );
+            let props = remus_operations::measure::mass_properties(&topo, solid).unwrap();
+            assert!(
+                relative(props.mass, exact) <= 1e-5,
+                "mass_properties {}, expected {exact}",
+                props.mass
+            );
+        }
+    }
 }

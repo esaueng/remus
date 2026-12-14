@@ -3016,43 +3016,26 @@ pub(super) fn tessellate_face_with_shared_edges(
             )?;
         }
     } else if matches!(face_data.surface(), FaceSurface::Nurbs(_)) {
-        // The converted-wall band mesher only fires on the GFA band wire
-        // shape ([closed NURBS rim, Line, closed Circle, Line]); a converted
-        // PRIMITIVE wall (two NURBS rims + two seam lines, no section) must
-        // keep the established CDT path the seam-wall regression test pins.
-        let is_gfa_band = remus_algo::wall_chart(face_data.surface()).is_some_and(|_| {
-            topo.wire(face_data.outer_wire()).is_ok_and(|w| {
-                w.edges().iter().any(|oe| {
-                    topo.edge(oe.edge())
-                        .is_ok_and(|e| matches!(e.curve(), EdgeCurve::Circle(_)))
-                })
-            })
-        });
-        let handled = (is_gfa_band
-            && tessellate_converted_wall_band_shared(
-                topo,
-                face_data,
-                edge_global_indices,
-                merged,
-            )?)
-            || tessellate_nurbs_pole_cap_shared(
-                topo,
-                face_data,
-                deflection,
-                angular_tol,
-                edge_global_indices,
-                merged,
-                point_to_global,
-            )?
-            || tessellate_nurbs_blend_band_shared(
-                topo,
-                face_data,
-                deflection,
-                angular_tol,
-                edge_global_indices,
-                merged,
-                point_to_global,
-            )?;
+        let handled =
+            tessellate_converted_wall_band_shared(topo, face_data, edge_global_indices, merged)?
+                || tessellate_nurbs_pole_cap_shared(
+                    topo,
+                    face_data,
+                    deflection,
+                    angular_tol,
+                    edge_global_indices,
+                    merged,
+                    point_to_global,
+                )?
+                || tessellate_nurbs_blend_band_shared(
+                    topo,
+                    face_data,
+                    deflection,
+                    angular_tol,
+                    edge_global_indices,
+                    merged,
+                    point_to_global,
+                )?;
         if !handled {
             let pos_save = merged.positions.len();
             let nrm_save = merged.normals.len();
