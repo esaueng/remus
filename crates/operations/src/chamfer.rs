@@ -1515,8 +1515,12 @@ fn perpendicular_candidate(
     use std::f64::consts::FRAC_PI_2;
 
     let edge = edge.normalize().ok()?;
-    let y = edge.cross(differences.clone().next()?).normalize().ok()?;
-    let x = y.cross(edge);
+    // With a nearly parallel seed, normalizing the first cross product
+    // amplifies its axial roundoff. Project the seed onto the normal plane
+    // first, then build both unit axes from well-separated directions.
+    let transverse = edge.cross(differences.clone().next()?);
+    let x = transverse.cross(edge).normalize().ok()?;
+    let y = edge.cross(x);
     let (mut low, mut high) = (-FRAC_PI_2, FRAC_PI_2);
     for d in differences {
         let (u, v) = (x.dot(d), y.dot(d));
@@ -1888,6 +1892,73 @@ mod tests {
     use remus_topology::validation::validate_shell_manifold;
 
     use super::*;
+
+    #[test]
+    fn chamfer_clearance_is_independent_of_a_nearly_parallel_first_difference() {
+        use remus_math::{aabb::Aabb3, mat::Mat4};
+
+        let p = Point3::new;
+        let s = 200.0;
+        let tol = Tolerance::new();
+        let n = Vec3::new(0.0, 1.0, 1.0).normalize().unwrap();
+        let w = Vec3::new(0.0, -1.0, 1.0).normalize().unwrap();
+        let wedge = [
+            p(0.0, 0.0, 0.0),
+            p(0.0, 4.0 * s, 0.0),
+            p(-s, 0.0, 0.0),
+            p(-s, 4.0 * s, 0.0),
+            p(0.0, 0.0, s),
+            p(0.0, 4.0 * s, s),
+        ];
+        // For a positive gap, -n separates the two hulls. The midpoint
+        // of the triangle's base is exactly that far from (-s/2, 0, 0)
+        // on the wedge. At a negative gap the midpoint is inside it.
+        for (gap, clear) in [
+            (2.0 * tol.linear, true),
+            (0.5 * tol.linear, false),
+            (0.0, false),
+            (-2.0 * tol.linear, false),
+        ] {
+            let triangle = [
+                p(s, 0.0, 0.0) - n * (5.0 * gap) + w * (2.0 * gap),
+                p(-0.5 * s, 0.0, 0.0) - n * gap + w * (0.4 * s),
+                p(-0.5 * s, 0.0, 0.0) - n * gap - w * (0.4 * s),
+            ];
+            for pose in [
+                Mat4::identity(),
+                Mat4::rotation_z(0.28) * Mat4::rotation_y(0.84) * Mat4::rotation_x(0.23),
+                Mat4::rotation_x(-0.91) * Mat4::rotation_y(0.38),
+            ] {
+                let wedge = wedge.map(|v| pose.mul_point(v));
+                let mut poly = triangle.map(|v| pose.mul_point(v));
+                let bounds = Aabb3::from_points(wedge.into_iter().chain(poly));
+                let eps = tol
+                    .linear
+                    .max(tol.relative * (bounds.max - bounds.min).length());
+                let axis = (pose.mul_point(p(0.0, -1.0, -1.0)) - p(0.0, 0.0, 0.0))
+                    .normalize()
+                    .unwrap();
+                assert_eq!(
+                    poly.iter()
+                        .all(|&v| wedge.iter().all(|&q| axis.dot(v - q) > eps)),
+                    clear
+                );
+                let bevel = pose.mul_point(p(1.0, 0.0, -1.0)) - p(0.0, 0.0, 0.0);
+                for start in 0..3 {
+                    let normal = (poly[1] - poly[0])
+                        .cross(poly[2] - poly[0])
+                        .normalize()
+                        .unwrap();
+                    assert_eq!(
+                        wedge_separated_from_polygon(&wedge, bevel, normal, poly.into_iter(), eps),
+                        clear,
+                        "gap {gap}, eps {eps}, start {start}, pose {pose:?}"
+                    );
+                    poly.rotate_left(1);
+                }
+            }
+        }
+    }
 
     #[test]
     fn scaling_chamfer_clearance_scans_a_bounded_number_of_times() {
