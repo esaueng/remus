@@ -1180,7 +1180,7 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
                     .as_ref()
                     .map(|samples| (samples.outer.as_slice(), &[][..])),
             )?;
-            let mut uv = build_face_uv_with_holes(
+            let (mut uv, align_polar_pockets) = build_face_uv_with_holes(
                 topo,
                 face_id,
                 |p| s.project_point(p),
@@ -1193,18 +1193,13 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
                     .map(|samples| samples.holes.as_slice()),
             )?;
             let winding = uv.boundary.u_winding();
-            let (lo, hi) = uv
-                .boundary
-                .points
-                .iter()
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
-                    (lo.min(p.y()), hi.max(p.y()))
-                });
+            let (lo, hi) = uv.boundary.v_extent();
             if winding.abs() >= std::f64::consts::TAU - WRAP_EPS && hi - lo > 1e-9 {
                 let u_bounds = uv.boundary.close_to_pole(winding, false)?;
-                // Each pocket has its own cut on the same periodic chart.
-                uv.u_periodic = !uv.pockets.is_empty();
-                uv.align_pockets_u(u_bounds);
+                uv.u_periodic = align_polar_pockets;
+                if align_polar_pockets {
+                    uv.align_pockets_u(u_bounds);
+                }
                 return integrate_parametric::<_, AREA_ONLY>(
                     s,
                     u_bounds,
@@ -1215,7 +1210,7 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
                     PatchScale::ANGULAR,
                 );
             }
-            if winding.abs() >= std::f64::consts::TAU - WRAP_EPS && !uv.pockets.is_empty() {
+            if winding.abs() >= std::f64::consts::TAU - WRAP_EPS && align_polar_pockets {
                 let u_min = uv
                     .boundary
                     .points
@@ -2112,61 +2107,72 @@ impl UvLoop {
             .sum()
     }
 
-    /// Close a winding sphere rim at the pole on its material side. A hole
-    /// uses the opposite side from an outer wire of the same winding.
-    /// Choose a seam away from a longitude reversal so the vertical closure
-    /// cannot cross the sampled rim.
+    fn v_extent(&self) -> (f64, f64) {
+        self.points
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), point| {
+                (lo.min(point.y()), hi.max(point.y()))
+            })
+    }
+
+    /// Close a winding sphere rim at its pole. Keep an outer rim's cut away
+    /// from a longitude reversal so the closure cannot cross the outline.
     fn close_to_pole(&mut self, winding: f64, hole: bool) -> Result<(f64, f64), CheckError> {
         use std::f64::consts::{FRAC_PI_2, TAU};
 
-        if (winding.abs() - TAU).abs() > WRAP_EPS {
-            return Err(CheckError::IntegrationFailed(
-                "polar boundary wraps more than once".into(),
-            ));
-        }
-        let turn = TAU.copysign(winding);
-        let mut suffix = vec![(f64::INFINITY, f64::NEG_INFINITY); self.points.len() + 1];
-        for (i, point) in self.points.iter().enumerate().rev() {
-            suffix[i] = (
-                suffix[i + 1].0.min(point.x()),
-                suffix[i + 1].1.max(point.x()),
+        if !hole {
+            let original = &self.points;
+            let mut suffix = vec![(f64::INFINITY, f64::NEG_INFINITY); original.len() + 1];
+            for (i, point) in original.iter().enumerate().rev() {
+                suffix[i] = (
+                    suffix[i + 1].0.min(point.x()),
+                    suffix[i + 1].1.max(point.x()),
+                );
+            }
+            let (mut prefix_min, mut prefix_max) = (f64::INFINITY, f64::NEG_INFINITY);
+            let cut = original
+                .iter()
+                .enumerate()
+                .find_map(|(i, point)| {
+                    let lo = suffix[i].0.min(prefix_min + winding);
+                    let hi = suffix[i].1.max(prefix_max + winding);
+                    if hi - lo <= TAU {
+                        return Some(i);
+                    }
+                    prefix_min = prefix_min.min(point.x());
+                    prefix_max = prefix_max.max(point.x());
+                    None
+                })
+                .ok_or_else(|| {
+                    CheckError::IntegrationFailed(
+                        "polar boundary cannot be represented in one longitude chart".into(),
+                    )
+                })?;
+            *self = Self::new(
+                original[cut..]
+                    .iter()
+                    .chain(&original[..cut])
+                    .copied()
+                    .collect(),
+                true,
+                false,
             );
         }
-        let (mut prefix_min, mut prefix_max) = (f64::INFINITY, f64::NEG_INFINITY);
-        let cut = self
-            .points
-            .iter()
-            .enumerate()
-            .find_map(|(i, point)| {
-                let lo = suffix[i].0.min(prefix_min + turn);
-                let hi = suffix[i].1.max(prefix_max + turn);
-                if hi - lo <= TAU {
-                    return Some(i);
-                }
-                prefix_min = prefix_min.min(point.x());
-                prefix_max = prefix_max.max(point.x());
-                None
-            })
-            .ok_or_else(|| {
-                CheckError::IntegrationFailed(
-                    "polar boundary cannot be represented in one longitude chart".into(),
-                )
-            })?;
-        for point in &mut self.points[..cut] {
-            *point = Point2::new(point.x() + turn, point.y());
-        }
-        self.points.rotate_left(cut);
         let first = self.points[0];
-        let end = first.x() + turn;
+        let end = first.x() + winding;
         let pole = FRAC_PI_2.copysign(if hole { -winding } else { winding });
         self.points.extend([
             Point2::new(end, first.y()),
             Point2::new(end, pole),
             Point2::new(first.x(), pole),
         ]);
-        // The polyline closes with three synthetic edges at the cut and pole.
         self.corners.clear();
-        let bounds = (first.x().min(end), first.x().max(end));
+        let bounds = self
+            .points
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p.x()), hi.max(p.x()))
+            });
         self.u_center = f64::midpoint(bounds.0, bounds.1);
         Ok(bounds)
     }
@@ -2612,6 +2618,7 @@ where
         },
         None,
     )
+    .map(|(uv, _)| uv)
 }
 
 enum WrappingHoles {
@@ -2630,7 +2637,7 @@ fn build_face_uv_with_holes<F>(
     v_periodic: bool,
     wrapping_holes: WrappingHoles,
     prepared_holes: Option<&[Vec<Point3>]>,
-) -> Result<FaceUv, CheckError>
+) -> Result<(FaceUv, bool), CheckError>
 where
     F: Fn(Point3) -> (f64, f64),
 {
@@ -2683,11 +2690,23 @@ where
 
     let mut pockets = Vec::new();
     let mut bands = Vec::new();
+    let mut hole_vs = Vec::new();
+    let mut align_polar_pockets = false;
+    let flat_outer = if matches!(wrapping_holes, WrappingHoles::Polar) {
+        let winding = boundary.u_winding();
+        let (lo, hi) = boundary.v_extent();
+        (winding.abs() >= std::f64::consts::TAU - WRAP_EPS && hi - lo <= 1e-9)
+            .then_some((lo, winding))
+    } else {
+        None
+    };
     // Prepared holes carry no sampler provenance: they stay unmarked.
     let hole_polygons = match prepared_holes {
-        Some(holes) => holes
+        Some(holes) => face
+            .inner_wires()
             .iter()
-            .map(|hole| (hole.clone(), Vec::new()))
+            .copied()
+            .zip(holes.iter().map(|hole| (hole.clone(), Vec::new())))
             .collect(),
         None => crate::util::face_hole_polygons_curve_sampled_with_junctions(
             topo,
@@ -2696,7 +2715,7 @@ where
             TRIM_SAMPLES,
         )?,
     };
-    for (hole, junctions) in hole_polygons {
+    for (wire, (hole, junctions)) in hole_polygons {
         let mut loop_ = to_loop(&hole);
         loop_.mark_junctions(&junctions);
         let winding = if u_periodic { loop_.u_winding() } else { 0.0 };
@@ -2704,8 +2723,23 @@ where
             match wrapping_holes {
                 WrappingHoles::Bands => bands.push(loop_.oriented_along_u()),
                 WrappingHoles::Polar => {
-                    loop_.close_to_pole(winding, true)?;
-                    pockets.push(loop_);
+                    let (lo, hi) = loop_.v_extent();
+                    // Preserve the latitude rectangle when both boundaries
+                    // are flat. Every other winding hole is a pole pocket.
+                    if let Some((outer_v, outer_winding)) = flat_outer
+                        && hi - lo <= 1e-9
+                        && let Some(v) = full_revolution_vertex_v(topo, wire, &project)
+                        && (v - outer_v) * outer_winding > 0.0
+                        && (v - outer_v).abs() > 1e-9
+                    {
+                        hole_vs.push(v);
+                    } else {
+                        loop_.close_to_pole(winding, true)?;
+                        pockets.push(loop_);
+                        // A former latitude candidate needs its own seam
+                        // aligned so the newly retained pocket covers a turn.
+                        align_polar_pockets |= hi - lo <= 1e-6;
+                    }
                 }
                 WrappingHoles::Ignore => {}
             }
@@ -2728,11 +2762,11 @@ where
         pockets,
         bands,
         u_periodic,
-        hole_vs: Vec::new(),
+        hole_vs,
         seamless_outer,
     };
     smooth_trim::mark_turns(&mut uv);
-    Ok(uv)
+    Ok((uv, align_polar_pockets))
 }
 
 /// Where a quadrature abscissa must lie to belong to the face.
@@ -3087,82 +3121,68 @@ fn full_revolution_hole_vs<S: ParametricSurface>(
     face_id: FaceId,
     surface: &S,
 ) -> Vec<f64> {
-    use std::f64::consts::TAU;
     let Ok(face) = topo.face(face_id) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for &wid in face.inner_wires() {
-        let Ok(wire) = topo.wire(wid) else { continue };
-        let mut us = Vec::new();
-        let mut vs = Vec::new();
-        for oe in wire.edges() {
-            let Ok(edge) = topo.edge(oe.edge()) else {
-                continue;
-            };
-            // Oriented traversal: the wire-ordered start vertex is the edge's
-            // end when the oriented edge is reversed.
-            let vid = if oe.is_forward() {
-                edge.start()
-            } else {
-                edge.end()
-            };
-            let Ok(v) = topo.vertex(vid) else {
-                continue;
-            };
-            let (u, vv) = surface.project_point(v.point());
-            us.push(u);
-            vs.push(vv);
-        }
-        if vs.is_empty() {
-            continue;
-        }
-        let v_min = vs.iter().copied().fold(f64::INFINITY, f64::min);
-        let v_max = vs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        // Constant-v latitude circle.
-        if v_max - v_min > 1e-6 {
-            continue;
-        }
-        // The vertices alone do not establish it: a ring closed by one edge
-        // has one vertex, and a tilted ring's vertices can share a latitude.
-        // The curve must keep one `v` to the same spread. Measure its
-        // samples independently because a vertex may sit off its curve
-        // within its own tolerance.
-        let Ok(curve) = crate::util::wire_polygon_curve_sampled(topo, wid, 16, 4) else {
+    let project = |point| surface.project_point(point);
+    face.inner_wires()
+        .iter()
+        .filter_map(|&wire| {
+            let v = full_revolution_vertex_v(topo, wire, &project)?;
+            // A ring on one closed edge has one vertex, and several vertices
+            // can lie at the same height even when their arcs do not.
+            let curve = crate::util::wire_polygon_curve_sampled(topo, wire, 16, 4).ok()?;
+            let (lo, hi) =
+                curve
+                    .iter()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &point| {
+                        let (_, v) = project(point);
+                        (lo.min(v), hi.max(v))
+                    });
+            (hi - lo <= 1e-6).then_some(v)
+        })
+        .collect()
+}
+
+/// The historical latitude reading, used only after the curve's own
+/// projection has qualified it as flat.
+fn full_revolution_vertex_v(
+    topo: &Topology,
+    wire: remus_topology::wire::WireId,
+    project: &impl Fn(Point3) -> (f64, f64),
+) -> Option<f64> {
+    use std::f64::consts::{PI, TAU};
+
+    let wire = topo.wire(wire).ok()?;
+    let mut us = Vec::new();
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for oriented in wire.edges() {
+        let Ok(edge) = topo.edge(oriented.edge()) else {
             continue;
         };
-        let (lo, hi) = curve
-            .iter()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &p| {
-                let (_, v) = surface.project_point(p);
-                (lo.min(v), hi.max(v))
-            });
-        if hi - lo > 1e-6 {
+        let Ok(vertex) = topo.vertex(oriented.oriented_start(edge)) else {
             continue;
-        }
-        // Full revolution in u: the unwrapped per-vertex deltas around the
-        // CLOSED loop (including the closing step back to the first vertex) sum
-        // to ≈ TAU. A single-edge closed circle has one vertex, so also accept
-        // holes whose sole edge is a closed circle curve.
-        let unwrapped_span = {
-            let n = us.len();
-            let mut acc = 0.0;
-            for i in 0..n {
-                let d = us[(i + 1) % n] - us[i];
-                acc += d - TAU * ((d + std::f64::consts::PI) / TAU).floor();
-            }
-            acc.abs()
         };
-        let single_closed_circle = wire.edges().len() == 1
-            && wire.edges().first().is_some_and(|oe| {
-                topo.edge(oe.edge())
-                    .is_ok_and(|e| matches!(e.curve(), EdgeCurve::Circle(_)))
-            });
-        if unwrapped_span >= TAU - 1e-3 || single_closed_circle {
-            out.push(0.5 * (v_min + v_max));
-        }
+        let (u, v) = project(vertex.point());
+        us.push(u);
+        lo = lo.min(v);
+        hi = hi.max(v);
     }
-    out
+    if us.is_empty() || hi - lo > 1e-6 {
+        return None;
+    }
+    let mut winding = 0.0;
+    for i in 0..us.len() {
+        let d = us[(i + 1) % us.len()] - us[i];
+        winding += d - TAU * ((d + PI) / TAU).floor();
+    }
+    let single_circle = wire.edges().len() == 1
+        && wire.edges().first().is_some_and(|oriented| {
+            topo.edge(oriented.edge())
+                .is_ok_and(|edge| matches!(edge.curve(), EdgeCurve::Circle(_)))
+        });
+    (winding.abs() >= TAU - 1e-3 || single_circle).then_some(0.5 * (lo + hi))
 }
 
 /// Compute UV bounds for a parametric face by projecting boundary vertices
@@ -4926,9 +4946,9 @@ fn integrate_planar_face_exact(
     let outer_wire = face.outer_wire();
     let inner: Vec<_> = face.inner_wires().to_vec();
 
-    // Anchor a complete circle in its own plane, even when its sole vertex
-    // lies off the curve within its tolerance. Other loops keep the first
-    // boundary vertex as the frame origin. The frame's
+    // Usually anchor the frame at the first boundary vertex. A closed
+    // circle's seam can lie off its plane within its vertex tolerance, so
+    // use the circle's centre when the displacement exceeds roundoff. The frame's
     // normal is derived from the boundary geometry itself (Newell), NOT the
     // face's stored plane normal: a malformed face whose stored normal is
     // inconsistent with its boundary would otherwise project to a collapsed
@@ -4940,14 +4960,21 @@ fn integrate_planar_face_exact(
         return Ok(None);
     };
     let first_edge = topo.edge(first_edge.edge())?;
-    let origin = if let EdgeCurve::Circle(circle) = first_edge.curve()
+    let mut origin = topo.vertex(first_edge.start())?.point();
+    if let EdgeCurve::Circle(circle) = first_edge.curve()
         && first_edge.is_closed()
         && wire.edges().len() == 1
     {
-        circle.center()
-    } else {
-        topo.vertex(first_edge.start())?.point()
-    };
+        let scale = origin
+            .0
+            .iter()
+            .fold(circle.radius(), |scale, value| scale.max(value.abs()));
+        let offset = origin - circle.center();
+        let normal = circle.u_axis().cross(circle.v_axis());
+        if offset.dot(normal).abs() > 32.0 * f64::EPSILON * scale {
+            origin = circle.center();
+        }
+    }
     let Some(boundary_normal) = wire_newell_normal(topo, outer_wire)? else {
         return Ok(None);
     };

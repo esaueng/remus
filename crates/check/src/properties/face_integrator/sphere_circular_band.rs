@@ -160,6 +160,11 @@ impl Band {
         // Require clearance above the departures from the ideal sections.
         let alignment = outer.axis.dot(inner.axis);
         let tilt = outer.axis.cross(inner.axis).length();
+        // Coaxial sections keep the existing latitude rectangle and its
+        // quadrature arithmetic. The two-frame rule serves oblique cuts.
+        if alignment > 0.0 && tilt <= 64.0 * f64::EPSILON {
+            return Ok(None);
+        }
         let minimum = inner.height * alignment - inner.radial * tilt;
         let margin = 64.0 * (outer.departure + inner.departure + f64::EPSILON);
         if -alignment >= inner.height - margin || minimum <= outer.height + margin {

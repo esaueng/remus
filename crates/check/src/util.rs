@@ -584,8 +584,8 @@ pub fn face_hole_polygons_sampled(
 /// A sampled wire polygon with the index where each edge's samples begin.
 pub(crate) type JunctionPolygon = (Vec<Point3>, Vec<usize>);
 
-/// [`face_hole_polygons_curve_sampled`] with each hole's edge junctions, as
-/// [`wire_polygon_curve_sampled_with_junctions`] reports them.
+/// Sample each hole with its wire ID and the edge junctions reported by
+/// [`wire_polygon_curve_sampled_with_junctions`].
 ///
 /// # Errors
 ///
@@ -595,7 +595,7 @@ pub(crate) fn face_hole_polygons_curve_sampled_with_junctions(
     face_id: FaceId,
     closed_samples: usize,
     open_samples: usize,
-) -> Result<Vec<JunctionPolygon>, CheckError> {
+) -> Result<Vec<(remus_topology::wire::WireId, JunctionPolygon)>, CheckError> {
     let face = topo.face(face_id)?;
     let mut holes = Vec::with_capacity(face.inner_wires().len());
     for &wire_id in face.inner_wires() {
@@ -607,7 +607,7 @@ pub(crate) fn face_hole_polygons_curve_sampled_with_junctions(
             &[],
         )?;
         if poly.len() >= 3 {
-            holes.push((poly, junctions));
+            holes.push((wire_id, (poly, junctions)));
         }
     }
     Ok(holes)
