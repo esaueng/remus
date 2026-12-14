@@ -833,3 +833,37 @@ fn duplicate_boundary_with_a_rotated_loop_is_rejected_atomically() {
          #90005 = EDGE_LOOP('',(#83,#111,#20,#55));",
     );
 }
+
+// A closed shell must stop building as soon as its second face repeats
+// the first. Retired slots survive rollback and measure the work done.
+#[test]
+fn duplicate_face_refusal_does_not_build_the_rest_of_the_shell() {
+    let retired_slots = |copies| {
+        let step = include_str!("data/reference_box_20x16x12.step");
+        let faces = std::iter::repeat_n("#17", copies)
+            .collect::<Vec<_>>()
+            .join(",");
+        let bad = step.replace(
+            "#16 = CLOSED_SHELL('',(#17,#137,#237,#284,#331,#338));",
+            &format!("#16 = CLOSED_SHELL('',({faces}));"),
+        );
+        assert_ne!(bad, step);
+        let (mut topo, solids) = seeded_doc(1);
+        let before = capture_state(&topo, &solids);
+        let limits = ImportLimits {
+            max_model_entities: 500,
+            ..ImportLimits::default()
+        };
+        let error = read_step_with_limits_and_report(&bad, &mut topo, limits).unwrap_err();
+        let retired = topo.allocated_slot_count() - before.allocated_slots;
+        assert_state_unchanged(&topo, &solids, &before, "repeated face budget");
+        assert!(
+            matches!(&error, IoError::Topology(remus_topology::TopologyError::NonManifold { reason })
+                if reason.contains("CLOSED_SHELL #16")),
+            "{copies} copies, {retired} slots retired: {error}"
+        );
+        retired
+    };
+    let pair = retired_slots(2);
+    assert_eq!(retired_slots(100), pair);
+}

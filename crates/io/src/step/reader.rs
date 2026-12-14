@@ -3759,6 +3759,76 @@ impl PeriodicUvDomain {
     }
 }
 
+/// Counts distinct directed uses as each face of a `CLOSED_SHELL` is built.
+/// A seam occupies both sides on one face. Repeating the same directed
+/// bound within a face adds no incident face and remains a matter for
+/// bound resolution. Separate unsewn edges can still have just one use.
+#[derive(Default)]
+struct ClosedShellEdgeUses {
+    uses: HashMap<remus_topology::edge::EdgeId, [Option<(usize, bool)>; 2]>,
+    face_sizes: Vec<usize>,
+}
+
+impl ClosedShellEdgeUses {
+    /// Check only the new face and reject duplicates (#2252) before
+    /// building the rest of the shell can exhaust the import budget.
+    fn add_face(
+        &mut self,
+        topo: &Topology,
+        shell_ref: u64,
+        face_id: remus_topology::face::FaceId,
+    ) -> Result<(), IoError> {
+        let index = self.face_sizes.len();
+        let face = topo.face(face_id)?;
+        let mut size = 0;
+        let mut matching_face = None;
+        for &loop_id in face.boundary_loops() {
+            for &coedge_id in topo.face_loop(loop_id)?.coedges() {
+                let coedge = topo.coedge(coedge_id)?;
+                // STEP same_sense changes both the wire traversal and
+                // the face sense. Compare their composition in the shell.
+                let forward = coedge.is_forward() != face.is_reversed();
+                let side = (index, forward);
+                let sides = self.uses.entry(coedge.edge()).or_insert([None; 2]);
+                if sides.contains(&Some(side)) {
+                    continue;
+                }
+                // At most one earlier face can own this directed edge
+                // without a third use. A duplicate must match the same
+                // owner on every distinct side, in any loop or order.
+                let owner = sides[0].and_then(|(other, dir)| (dir == forward).then_some(other));
+                if size == 0 {
+                    matching_face = owner;
+                } else if matching_face != owner {
+                    matching_face = None;
+                }
+                size += 1;
+                let Some(slot) = sides.iter_mut().find(|slot| slot.is_none()) else {
+                    return Err(TopologyError::NonManifold {
+                        reason: format!(
+                            "CLOSED_SHELL #{shell_ref} has more than two incident face sides on one edge"
+                        ),
+                    }
+                    .into());
+                };
+                *slot = Some(side);
+            }
+        }
+        // Equal cardinality rules out a proper subset, such as one
+        // rim of a face with holes. Opposite uses never matched above.
+        if matching_face.is_some_and(|other| self.face_sizes[other] == size) {
+            return Err(TopologyError::NonManifold {
+                reason: format!(
+                    "CLOSED_SHELL #{shell_ref} uses a complete face boundary twice in the same direction, not once each way"
+                ),
+            }
+            .into());
+        }
+        self.face_sizes.push(size);
+        Ok(())
+    }
+}
+
 /// Reconstructs topology from parsed STEP entities.
 struct StepBuilder<'a> {
     topo: &'a mut Topology,
@@ -4317,6 +4387,7 @@ impl<'a> StepBuilder<'a> {
         // face allocation cannot consume the shell's remaining entity slot.
         self.reserve_entities(1)?;
         let mut face_ids = Vec::new();
+        let mut edge_uses = ClosedShellEdgeUses::default();
         let whole_sphere = match face_refs.as_slice() {
             [face_ref] if entity.kind == EntityKind::ClosedShell => {
                 self.build_vertex_loop_sphere(*face_ref, flip)?
@@ -4324,6 +4395,9 @@ impl<'a> StepBuilder<'a> {
             _ => None,
         };
         if let Some(hemispheres) = whole_sphere {
+            for &face_id in &hemispheres {
+                edge_uses.add_face(self.topo, shell_ref, face_id)?;
+            }
             if let (Some(origins), [face_ref]) = (self.face_origins.as_mut(), face_refs.as_slice())
             {
                 let previous = origins.insert(*face_ref, hemispheres.clone());
@@ -4334,6 +4408,9 @@ impl<'a> StepBuilder<'a> {
         } else {
             for face_ref in face_refs {
                 let face_id = self.build_face(face_ref, flip)?;
+                if entity.kind == EntityKind::ClosedShell {
+                    edge_uses.add_face(self.topo, shell_ref, face_id)?;
+                }
                 if let Some(origins) = self.face_origins.as_mut() {
                     origins.entry(face_ref).or_default().push(face_id);
                     self.face_origin_log
@@ -4346,70 +4423,8 @@ impl<'a> StepBuilder<'a> {
         let shell = Shell::new(face_ids).map_err(|e| IoError::ParseError {
             reason: format!("failed to build shell from STEP: {e}"),
         })?;
-        if entity.kind == EntityKind::ClosedShell {
-            self.check_shell_edge_uses(shell_ref, &shell)?;
-        }
         let shell_id = self.topo.add_shell(shell);
         Ok(shell_id)
-    }
-
-    /// Distinct ADVANCED_FACEs can repeat the same bounds (#2252). Count
-    /// incident face sides in one pass over the shell's coedges. A seam
-    /// occupies both sides on one face. Repeating the same directed bound
-    /// within a face adds no incident face and remains a matter for bound
-    /// resolution. As before, separate unsewn edges can have just one use.
-    fn check_shell_edge_uses(&self, shell_ref: u64, shell: &Shell) -> Result<(), IoError> {
-        let mut uses = HashMap::new();
-        let mut sizes = Vec::with_capacity(shell.faces().len());
-        for (index, &face_id) in shell.faces().iter().enumerate() {
-            let face = self.topo.face(face_id)?;
-            let mut size = 0;
-            let mut matching_face = None;
-            for &loop_id in face.boundary_loops() {
-                for &coedge_id in self.topo.face_loop(loop_id)?.coedges() {
-                    let coedge = self.topo.coedge(coedge_id)?;
-                    // STEP same_sense changes both the wire traversal and
-                    // the face sense. Compare their composition in the shell.
-                    let forward = coedge.is_forward() != face.is_reversed();
-                    let side = (index, forward);
-                    let sides = uses.entry(coedge.edge()).or_insert([None; 2]);
-                    if sides.contains(&Some(side)) {
-                        continue;
-                    }
-                    // At most one earlier face can own this directed edge
-                    // without a third use. A duplicate must match the same
-                    // owner on every distinct side, in any loop or order.
-                    let owner = sides[0].and_then(|(other, dir)| (dir == forward).then_some(other));
-                    if size == 0 {
-                        matching_face = owner;
-                    } else if matching_face != owner {
-                        matching_face = None;
-                    }
-                    size += 1;
-                    let Some(slot) = sides.iter_mut().find(|slot| slot.is_none()) else {
-                        return Err(TopologyError::NonManifold {
-                            reason: format!(
-                                "CLOSED_SHELL #{shell_ref} has more than two incident face sides on one edge"
-                            ),
-                        }
-                        .into());
-                    };
-                    *slot = Some(side);
-                }
-            }
-            // Equal cardinality rules out a proper subset, such as one
-            // rim of a face with holes. Opposite uses never matched above.
-            if matching_face.is_some_and(|other| sizes[other] == size) {
-                return Err(TopologyError::NonManifold {
-                    reason: format!(
-                        "CLOSED_SHELL #{shell_ref} uses a complete face boundary twice in the same direction, not once each way"
-                    ),
-                }
-                .into());
-            }
-            sizes.push(size);
-        }
-        Ok(())
     }
 
     /// Build a whole-sphere shell emitted as one `ADVANCED_FACE` on a
