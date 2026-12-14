@@ -2844,7 +2844,8 @@ fn cone_walls(topo: &Topology, solid: SolidId) -> usize {
 
 /// The two bands of a split pointed cone merge back into its one wall. The
 /// merged seam runs up to the apex and turns back there with nothing else
-/// passing: that is where a cone's seam ends, not a seam left hanging.
+/// of the boundary passing, which is where a cone's seam ends: a merge that
+/// must not be mistaken for one that leaves a seam hanging inside a face.
 #[test]
 fn unify_merges_a_pointed_cone_split_at_half_height() {
     let mut topo = Topology::new();
@@ -2873,81 +2874,4 @@ fn unify_merges_a_pointed_cone_split_at_half_height() {
         (after - before).abs() < 1e-6 * closed_form,
         "{after} against {before}"
     );
-}
-
-/// A seam may end alone on a singular point of its surface, a cone's apex
-/// or either pole of a sphere, and nowhere else. The check reads where the
-/// boundary's edges end, not their curves, so the seams here are plain
-/// lines.
-#[test]
-fn a_seam_may_end_alone_only_on_a_singular_point() {
-    use remus_topology::vertex::Vertex;
-
-    let mut topo = Topology::new();
-    let mut vertex =
-        |x: f64, y: f64, z: f64| topo.add_vertex(Vertex::new(Point3::new(x, y, z), 1e-7));
-    let on_rim = vertex(5.0, 0.0, 0.0);
-    let north = vertex(0.0, 0.0, 5.0);
-    let south = vertex(0.0, 0.0, -5.0);
-    let short = vertex(3.0, 0.0, 4.0);
-    let top = vertex(5.0, 0.0, 5.0);
-    let rim = remus_math::curves::Circle3D::new(
-        Point3::new(0.0, 0.0, 0.0),
-        Vec3::new(0.0, 0.0, 1.0),
-        5.0,
-    )
-    .unwrap();
-    let mut rim = Edge::new(on_rim, on_rim, EdgeCurve::Circle(rim));
-    rim.set_trim(Some((0.0, std::f64::consts::TAU)));
-    let rim = topo.add_edge(rim);
-    let mut bounded_by_seam_to = |end| {
-        let seam = topo.add_edge(Edge::new(on_rim, end, EdgeCurve::Line));
-        vec![
-            OrientedEdge::new(rim, true),
-            OrientedEdge::new(seam, true),
-            OrientedEdge::new(seam, false),
-        ]
-    };
-    let (to_north, to_south, to_short, to_top) = (
-        bounded_by_seam_to(north),
-        bounded_by_seam_to(south),
-        bounded_by_seam_to(short),
-        bounded_by_seam_to(top),
-    );
-
-    let sphere = FaceSurface::Sphere(
-        remus_math::surfaces::SphericalSurface::new(Point3::new(0.0, 0.0, 0.0), 5.0).unwrap(),
-    );
-    assert!(!seam_dead_ends(&topo, &sphere, &to_north).unwrap());
-    assert!(!seam_dead_ends(&topo, &sphere, &to_south).unwrap());
-    assert!(seam_dead_ends(&topo, &sphere, &to_short).unwrap());
-
-    // A cone on the same rim with its apex at the sphere's north pole.
-    let cone = FaceSurface::Cone(
-        remus_math::surfaces::ConicalSurface::new(
-            Point3::new(0.0, 0.0, 5.0),
-            Vec3::new(0.0, 0.0, -1.0),
-            std::f64::consts::FRAC_PI_4,
-        )
-        .unwrap(),
-    );
-    assert!(!seam_dead_ends(&topo, &cone, &to_north).unwrap());
-    assert!(seam_dead_ends(&topo, &cone, &to_south).unwrap());
-
-    // A cylinder has no such point: its seam runs rim to rim.
-    let cylinder = FaceSurface::Cylinder(
-        remus_math::surfaces::CylindricalSurface::new(
-            Point3::new(0.0, 0.0, 0.0),
-            Vec3::new(0.0, 0.0, 1.0),
-            5.0,
-        )
-        .unwrap(),
-    );
-    assert!(seam_dead_ends(&topo, &cylinder, &to_top).unwrap());
-    // A plane's slit is not a seam and is left to the planar paths.
-    let plane = FaceSurface::Plane {
-        normal: Vec3::new(0.0, 0.0, 1.0),
-        d: 0.0,
-    };
-    assert!(!seam_dead_ends(&topo, &plane, &to_top).unwrap());
 }

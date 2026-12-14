@@ -6377,7 +6377,41 @@ pub fn fillet_rolling_ball_with_origins(
         // Merge co-surface faces that the fillet may have split. This keeps the
         // face count minimal, preventing the downstream boolean from triggering
         // the mesh boolean fallback on moderate-complexity filleted solids.
-        let unify_history = crate::heal::unify_faces_with_history(topo, solid_id).ok();
+        //
+        // A wall some stripe runs end-on into is left out of that merge. Where
+        // it has grown under the foot of its neighbour's seam, the two walls of
+        // the one cylinder would merge into a face whose seam stops short
+        // inside it: the shell still validates, but the face meshes to nothing
+        // and ray casts read the uncovered sliver as material. The restated
+        // walls stay the faces the body had; every other group, and every
+        // fillet without such a wall, merges exactly as before.
+        let restated: HashSet<FaceId> = all_specs
+            .iter()
+            .zip(&assembly.faces_by_spec)
+            .filter_map(|(spec, made)| {
+                if let FaceSpec::Existing { face, outer: None } = spec
+                    && rewired_outers.contains_key(&face.index())
+                {
+                    *made
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let unify_history = if restated.is_empty() {
+            crate::heal::unify_faces_with_history(topo, solid_id)
+        } else {
+            crate::heal::unify_faces_with_history_selecting(topo, solid_id, |_, faces| {
+                Some(
+                    faces
+                        .iter()
+                        .copied()
+                        .filter(|face| !restated.contains(face))
+                        .collect(),
+                )
+            })
+        }
+        .ok();
         // Reject a geometrically-degenerate assembly. This engine is built around
         // polygonal wires with distinct corner vertices; a closed circular edge
         // (a cylinder/cone rim, where start vertex == end vertex) collapses its

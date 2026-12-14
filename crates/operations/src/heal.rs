@@ -2808,16 +2808,6 @@ fn apply_unify<V: std::ops::Deref<Target = [FaceId]>>(
             })
             .collect();
 
-        // A seam that would stop short inside the merged face: leave the
-        // group as it stands.
-        if seam_dead_ends(topo, &gd.surface, &replaced_edges)? {
-            log::debug!(
-                "unify_faces: skipping a merge group of {} faces whose seam would end inside it",
-                gd.face_ids.len()
-            );
-            continue;
-        }
-
         let mut loops = order_edges_into_loops(topo, &replaced_edges)?;
         // A seam-bearing band's boundary is one loop that the position-walk
         // cannot trace, because each closed rim looks like a finished loop on
@@ -3097,88 +3087,6 @@ fn quantize_vertex(p: Point3) -> QVPos {
         (p.y() * scale).round() as i64,
         (p.z() * scale).round() as i64,
     )
-}
-
-/// How near a seam's end must be to a singular point of its surface to
-/// count as standing on it.
-const SEAM_ON_SINGULARITY: f64 = 1e-6;
-
-/// The points of `surface` where all its meridians meet (a cone's apex, a
-/// sphere's poles), or `None` for a surface whose seams are not judged: a
-/// plane has none, and a NURBS surface may collapse a boundary to a point
-/// that is not read here.
-fn seam_singularities(surface: &FaceSurface) -> Option<Vec<Point3>> {
-    match surface {
-        FaceSurface::Cylinder(_) | FaceSurface::Torus(_) => Some(Vec::new()),
-        FaceSurface::Cone(cone) => Some(vec![cone.apex()]),
-        FaceSurface::Sphere(sphere) => {
-            let to_pole = sphere.z_axis() * sphere.radius();
-            Some(vec![sphere.center() + to_pole, sphere.center() - to_pole])
-        }
-        FaceSurface::Plane { .. } | FaceSurface::Nurbs(_) => None,
-    }
-}
-
-/// Whether a seam of the merged boundary `edges` on `surface` stops where
-/// nothing else of that boundary passes.
-///
-/// A seam is an edge the boundary runs both ways. Merging a seamed wall with
-/// a neighbour of the same surface that reaches past the seam's foot drops
-/// the rim the foot stood on, and the seam is left hanging into the merged
-/// face from one end: its far rim closes on it as a loop of its own and is
-/// demoted to an inner wire. The shell still validates, but the periodic
-/// tessellator emits nothing for the face and ray casts miscount it (a bore
-/// wall grown under its own seam by a fillet running into it).
-///
-/// A seam that ends on a singular point of the surface ends where it
-/// should: at a cone's apex or a sphere's pole it turns back on itself with
-/// nothing else there (a pointed cone's two bands merging back into one).
-fn seam_dead_ends(
-    topo: &Topology,
-    surface: &FaceSurface,
-    edges: &[OrientedEdge],
-) -> Result<bool, crate::OperationsError> {
-    let Some(singular) = seam_singularities(surface) else {
-        return Ok(false);
-    };
-    let mut uses: HashMap<usize, (bool, bool)> = HashMap::new();
-    for oe in edges {
-        let slot = uses.entry(oe.edge().index()).or_insert((false, false));
-        if oe.is_forward() {
-            slot.0 = true;
-        } else {
-            slot.1 = true;
-        }
-    }
-    let mut passes: HashMap<QVPos, HashSet<usize>> = HashMap::new();
-    for oe in edges {
-        let edge = topo.edge(oe.edge())?;
-        for vertex in [edge.start(), edge.end()] {
-            passes
-                .entry(quantize_vertex(topo.vertex(vertex)?.point()))
-                .or_default()
-                .insert(oe.edge().index());
-        }
-    }
-    for oe in edges {
-        if uses.get(&oe.edge().index()) != Some(&(true, true)) {
-            continue;
-        }
-        let edge = topo.edge(oe.edge())?;
-        for vertex in [edge.start(), edge.end()] {
-            let point = topo.vertex(vertex)?.point();
-            let alone = passes
-                .get(&quantize_vertex(point))
-                .is_none_or(|through| through.len() < 2);
-            let on_singularity = singular
-                .iter()
-                .any(|&at| (point - at).length() <= SEAM_ON_SINGULARITY);
-            if alone && !on_singularity {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
 }
 
 /// Edge info for wire ordering: oriented edge with quantized vertex positions.

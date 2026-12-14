@@ -255,9 +255,8 @@ fn has_vertex(topo: &Topology, solid: SolidId, at: Point3) -> bool {
 
 /// The filleted body is closed, valid, and carries no issue but the
 /// validator's standing note on a seamed wall whose foot is not a whole rim
-/// (a body with its seam on the corner has it before any fillet, and the
-/// rebuild's face merge leaves it on any fillet of one whose seam crosses
-/// the block). Returns how many issues it carries.
+/// (a body with its seam on the corner has it before any fillet). Returns
+/// how many issues it carries.
 fn assert_valid(topo: &Topology, solid: SolidId, label: &str) -> usize {
     let shell = topo
         .shell(topo.solid(solid).unwrap().outer_shell())
@@ -785,8 +784,9 @@ fn seam_inside_the_uncovered_sliver_stays_where_it_is() {
         let done = boss_fillet(seam, &[run], r);
         assert_eq!(done.issues, 0, "seam {seam}° {run:?} r={r}");
         // The wall beside the block has grown under the seam's foot: one
-        // face with the band above it would have a seam that stops short
-        // inside it, so the two stay two.
+        // face with the wall above it would have a seam that stops short
+        // inside it. The rebuild merges no wall it restated, so the two
+        // stay two.
         assert_eq!(done.walls, 2, "seam {seam}° {run:?} r={r}");
     }
     // On the band's own contact.
@@ -849,15 +849,15 @@ fn both_tongue_edges_into_the_bore_fillet_together() {
 /// sliver at small radii, inside it once the band is wider than half the
 /// tongue.
 ///
-/// Beside it, the wall under the tongue's top and the wall above merge into
-/// one face whose seam reaches the rim the band left. Inside it, the lower
-/// wall has grown under the seam's foot; merged, the seam would stop short
-/// inside the face (it meshed to nothing and read its removed sliver as
-/// material), so the walls stay two faces.
+/// Either way the wall under the tongue's top and the wall above stay the
+/// two faces the body had: the rebuild keeps the walls it restated out of
+/// its face merge. Inside the sliver the lower wall has grown under the
+/// seam's foot, and merged there the seam would stop short inside the face
+/// (it meshed to nothing and read its removed sliver as material).
 #[test]
 fn bore_seam_on_the_tongue_stays_where_it_is() {
-    for (which, r, walls) in [(0, 1.0, 1), (1, 2.0, 1), (0, 3.5, 2), (1, 4.5, 2)] {
+    for (which, r) in [(0, 1.0), (1, 2.0), (0, 3.5), (1, 4.5)] {
         let done = bore_fillet(0.0, EVEN, &[which], r);
-        assert_eq!(done.walls, walls, "edge {which} r={r}");
+        assert_eq!(done.walls, 2, "edge {which} r={r}");
     }
 }
