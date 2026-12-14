@@ -24,6 +24,7 @@
 use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
+use remus_math::curves::Circle3D;
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::blend_ops::{BlendEngine, BlendResult, fillet_cascade};
@@ -35,11 +36,14 @@ use remus_operations::tessellate::{edge_census, tessellate, tessellate_solid};
 use remus_operations::transform::transform_solid;
 use remus_operations::validate::{Severity, validate_solid};
 use remus_topology::Topology;
-use remus_topology::edge::{EdgeCurve, EdgeId};
+use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
 use remus_topology::explorer::{solid_edges, solid_faces, solid_vertices};
-use remus_topology::face::{FaceId, FaceSurface};
+use remus_topology::face::{Face, FaceId, FaceSurface};
+use remus_topology::shell::Shell;
 use remus_topology::solid::SolidId;
 use remus_topology::validation::validate_shell_closed;
+use remus_topology::vertex::{Vertex, VertexId};
+use remus_topology::wire::{OrientedEdge, Wire};
 
 const MEASURE_DEFLECTION: f64 = 0.002;
 /// The deflection the result is meshed at to see that it closes.
@@ -865,5 +869,290 @@ fn bore_seam_on_the_tongue_stays_where_it_is() {
     for (which, r) in [(0, 1.0), (1, 2.0), (0, 3.5), (1, 4.5)] {
         let done = bore_fillet(0.0, EVEN, &[which], r);
         assert_eq!(done.walls, 2, "edge {which} r={r}");
+    }
+}
+
+/// Put `pieces` in place of `face` in the solid's shell.
+fn replace_face(topo: &mut Topology, solid: SolidId, face: FaceId, pieces: &[FaceId]) {
+    let shell = topo.solid(solid).unwrap().outer_shell();
+    let faces: Vec<FaceId> = topo
+        .shell(shell)
+        .unwrap()
+        .faces()
+        .iter()
+        .flat_map(|&held| {
+            if held == face {
+                pieces.to_vec()
+            } else {
+                vec![held]
+            }
+        })
+        .collect();
+    *topo.shell_mut(shell).unwrap() = Shell::new(faces).unwrap();
+}
+
+/// A face on `face`'s surface, facing as it does, bounded by `edges`.
+fn face_like(topo: &mut Topology, face: FaceId, edges: Vec<OrientedEdge>) -> FaceId {
+    let (surface, reversed) = {
+        let face = topo.face(face).unwrap();
+        (face.surface().clone(), face.is_reversed())
+    };
+    let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+    topo.add_face(if reversed {
+        Face::new_reversed(wire, vec![], surface)
+    } else {
+        Face::new(wire, vec![], surface)
+    })
+}
+
+/// Where an oriented edge starts and ends.
+fn oriented_ends(topo: &Topology, oe: OrientedEdge) -> (VertexId, VertexId) {
+    let edge = topo.edge(oe.edge()).unwrap();
+    if oe.is_forward() {
+        (edge.start(), edge.end())
+    } else {
+        (edge.end(), edge.start())
+    }
+}
+
+/// Split the straight edge `edge` at height `z`: every face of the solid
+/// that runs it is restated with the two pieces in its place. None of the
+/// bodies here has such a face with a hole.
+fn split_ruling(topo: &mut Topology, solid: SolidId, edge: EdgeId, z: f64) {
+    let (start, end) = {
+        let edge = topo.edge(edge).unwrap();
+        (edge.start(), edge.end())
+    };
+    let (from, to) = (
+        topo.vertex(start).unwrap().point(),
+        topo.vertex(end).unwrap().point(),
+    );
+    let middle = from + (to - from) * ((z - from.z()) / (to.z() - from.z()));
+    let middle = topo.add_vertex(Vertex::new(middle, 1e-7));
+    let first = topo.add_edge(Edge::new(start, middle, EdgeCurve::Line));
+    let second = topo.add_edge(Edge::new(middle, end, EdgeCurve::Line));
+    for face in solid_faces(topo, solid).unwrap() {
+        let (edges, holes) = {
+            let face = topo.face(face).unwrap();
+            (
+                topo.wire(face.outer_wire()).unwrap().edges().to_vec(),
+                face.inner_wires().len(),
+            )
+        };
+        if !edges.iter().any(|oe| oe.edge() == edge) {
+            continue;
+        }
+        assert_eq!(holes, 0);
+        let edges: Vec<OrientedEdge> = edges
+            .into_iter()
+            .flat_map(|oe| {
+                if oe.edge() != edge {
+                    vec![oe]
+                } else if oe.is_forward() {
+                    vec![
+                        OrientedEdge::new(first, true),
+                        OrientedEdge::new(second, true),
+                    ]
+                } else {
+                    vec![
+                        OrientedEdge::new(second, false),
+                        OrientedEdge::new(first, false),
+                    ]
+                }
+            })
+            .collect();
+        let restated = face_like(topo, face, edges);
+        replace_face(topo, solid, face, &[restated]);
+    }
+}
+
+/// Split every face of the boss's wall that spans height `z` into the band
+/// below it and the band above, along the wall's circle there.
+fn split_boss_wall(topo: &mut Topology, solid: SolidId, z: f64) {
+    let height = |topo: &Topology, vertex: VertexId| topo.vertex(vertex).unwrap().point().z();
+    let spanning = |topo: &Topology| {
+        solid_faces(topo, solid).unwrap().into_iter().find(|&face| {
+            matches!(topo.face(face).unwrap().surface(), FaceSurface::Cylinder(_)) && {
+                let heights: Vec<f64> = face_points(topo, face).iter().map(|p| p.z()).collect();
+                heights.iter().any(|&h| h < z - 1e-6) && heights.iter().any(|&h| h > z + 1e-6)
+            }
+        })
+    };
+    while let Some(wall) = spanning(topo) {
+        // The rulings that cross the height: two, or the one seam.
+        let crossing: BTreeSet<EdgeId> = face_edges(topo, wall)
+            .into_iter()
+            .filter(|&edge| {
+                let edge = topo.edge(edge).unwrap();
+                let (a, b) = (height(topo, edge.start()), height(topo, edge.end()));
+                matches!(edge.curve(), EdgeCurve::Line) && (a - z) * (b - z) < 0.0
+            })
+            .collect();
+        for edge in crossing {
+            split_ruling(topo, solid, edge, z);
+        }
+        // The wall as its rulings' split restated it.
+        let wall = spanning(topo).unwrap();
+        // The loop from its first step below the height that follows one
+        // above it: the lower run, then the upper.
+        let mut edges = topo
+            .wire(topo.face(wall).unwrap().outer_wire())
+            .unwrap()
+            .edges()
+            .to_vec();
+        let below = |topo: &Topology, oe: OrientedEdge| {
+            let (a, b) = oriented_ends(topo, oe);
+            height(topo, a).max(height(topo, b)) < z + 1e-6
+        };
+        let first = (0..edges.len())
+            .find(|&at| {
+                below(topo, edges[at]) && !below(topo, edges[(at + edges.len() - 1) % edges.len()])
+            })
+            .unwrap();
+        edges.rotate_left(first);
+        let upper = edges.iter().position(|&oe| !below(topo, oe)).unwrap();
+        let (low, high) = edges.split_at(upper);
+        let (from, to) = (
+            oriented_ends(topo, low[0]).0,
+            oriented_ends(topo, high[0]).0,
+        );
+        // Which way round the lower run takes the wall's rim.
+        let turns_left = low
+            .iter()
+            .find_map(|&oe| {
+                let edge = topo.edge(oe.edge()).unwrap();
+                let EdgeCurve::Circle(circle) = edge.curve() else {
+                    return None;
+                };
+                let (t0, t1) = edge.trim().unwrap();
+                let (p, q) = (circle.evaluate(t0), circle.evaluate(0.5 * (t0 + t1)));
+                Some((p.x() * q.y() - p.y() * q.x() > 0.0) == oe.is_forward())
+            })
+            .unwrap();
+        // The wall's circle at the height, run the way the lower rim is.
+        let (start, end) = if turns_left { (from, to) } else { (to, from) };
+        let circle =
+            Circle3D::new(Point3::new(0.0, 0.0, z), Vec3::new(0.0, 0.0, 1.0), BOSS).unwrap();
+        let t0 = circle.project(topo.vertex(start).unwrap().point());
+        let mut t1 = circle.project(topo.vertex(end).unwrap().point());
+        if t1 < t0 + 1e-9 {
+            t1 += 2.0 * PI;
+        }
+        let mut cut = Edge::new(start, end, EdgeCurve::Circle(circle));
+        cut.set_trim(Some((t0, t1)));
+        let cut = topo.add_edge(cut);
+        let mut low = low.to_vec();
+        let mut high = high.to_vec();
+        low.push(OrientedEdge::new(cut, !turns_left));
+        high.push(OrientedEdge::new(cut, turns_left));
+        let pieces = [face_like(topo, wall, low), face_like(topo, wall, high)];
+        replace_face(topo, solid, wall, &pieces);
+    }
+}
+
+/// Whether `face` is the block's far end.
+fn is_far_end(topo: &Topology, face: FaceId) -> bool {
+    face_points(topo, face)
+        .iter()
+        .all(|p| (p.x() - BLOCK.0).abs() < 1e-9)
+}
+
+/// Divide the block's far end, a rectangle, into two triangles.
+fn split_far_end(topo: &mut Topology, solid: SolidId) {
+    let far = solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&face| is_far_end(topo, face))
+        .unwrap();
+    let edges = topo
+        .wire(topo.face(far).unwrap().outer_wire())
+        .unwrap()
+        .edges()
+        .to_vec();
+    assert_eq!(edges.len(), 4);
+    let (corner, opposite) = (
+        oriented_ends(topo, edges[0]).0,
+        oriented_ends(topo, edges[2]).0,
+    );
+    let diagonal = topo.add_edge(Edge::new(opposite, corner, EdgeCurve::Line));
+    let pieces = [
+        face_like(
+            topo,
+            far,
+            vec![edges[0], edges[1], OrientedEdge::new(diagonal, true)],
+        ),
+        face_like(
+            topo,
+            far,
+            vec![edges[2], edges[3], OrientedEdge::new(diagonal, false)],
+        ),
+    ];
+    replace_face(topo, solid, far, &pieces);
+}
+
+/// The rebuild merges the faces it may have split, and leaves the walls it
+/// restated out of that merge. Leaving them out must not cost any other
+/// merge: with the wall cut into bands above and below the two restated
+/// ones, what was left of the wall's group no longer hung together, and
+/// merged as one face it failed validation and took every other merge of
+/// the pass back with it, the far end's two triangles among them. The
+/// wall's whole group now stays as it stands, bands included.
+#[test]
+fn restated_walls_do_not_hold_up_other_merges() {
+    // The seam is inside the sliver, so the wall beside the block and the
+    // band above it are both restated. One cut on each side leaves a lone
+    // band below and a lone band above; two leave a pair on each side.
+    for cuts in [&[12.0, 32.0][..], &[6.0, 12.0, 32.0, 36.0]] {
+        let mut topo = Topology::new();
+        let solid = boss_body(&mut topo, 2.0);
+        for &z in cuts {
+            split_boss_wall(&mut topo, solid, z);
+        }
+        split_far_end(&mut topo, solid);
+        assert_eq!(
+            validate_solid(&topo, solid).unwrap().issues.len(),
+            0,
+            "cuts {cuts:?}: the cut body"
+        );
+        let label = format!("boss, seam 2°, wall cut at {cuts:?}, r=1");
+        let Filleted {
+            topo,
+            result,
+            input_faces,
+            between,
+            volumes: (before, after),
+            ..
+        } = fillet(topo, solid, &[FRONT], 1.0, &label);
+        assert_eq!(result.engine, BlendEngine::RollingBall, "{label}");
+        assert_eq!(assert_valid(&topo, result.solid, &label), 0, "{label}");
+        assert_exact_faces(&topo, result.solid, &label);
+        assert_meshes_closed(&topo, result.solid, &label);
+        assert_material(&topo, result.solid, &[FRONT], 1.0, &label);
+        assert!(
+            (before - after - FRONT.removed_volume(1.0)).abs() < 2e-3,
+            "{label}: removed {}",
+            before - after
+        );
+        assert_lineage(
+            &topo,
+            &result,
+            &[FRONT],
+            1.0,
+            &input_faces,
+            &between,
+            &label,
+        );
+        let faces = solid_faces(&topo, result.solid).unwrap();
+        let far_ends = faces
+            .iter()
+            .filter(|&&face| is_far_end(&topo, face))
+            .count();
+        assert_eq!(far_ends, 1, "{label}: the far end's triangles");
+        // The two restated walls and every band the body had beside them.
+        let walls = faces
+            .iter()
+            .filter(|&&face| is_round_wall(topo.face(face).unwrap().surface(), &FRONT))
+            .count();
+        assert_eq!(walls, cuts.len() + 2, "{label}: wall faces");
     }
 }

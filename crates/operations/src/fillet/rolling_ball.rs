@@ -6383,8 +6383,13 @@ pub fn fillet_rolling_ball_with_origins(
         // the one cylinder would merge into a face whose seam stops short
         // inside it: the shell still validates, but the face meshes to nothing
         // and ray casts read the uncovered sliver as material. The restated
-        // walls stay the faces the body had; every other group, and every
-        // fillet without such a wall, merges exactly as before.
+        // walls stay the faces the body had, and so does every face the
+        // merge groups with one: the whole group is left as it stands.
+        // Taking only the restated walls out of a group can leave faces
+        // that no longer touch (bands above and below the walls); merged as
+        // one face they fail validation, which takes every other merge of
+        // the pass back with them. Every other group, and every fillet
+        // without such a wall, merges exactly as before.
         let restated: HashSet<FaceId> = all_specs
             .iter()
             .zip(&assembly.faces_by_spec)
@@ -6402,13 +6407,7 @@ pub fn fillet_rolling_ball_with_origins(
             crate::heal::unify_faces_with_history(topo, solid_id)
         } else {
             crate::heal::unify_faces_with_history_selecting(topo, solid_id, |_, faces| {
-                Some(
-                    faces
-                        .iter()
-                        .copied()
-                        .filter(|face| !restated.contains(face))
-                        .collect(),
-                )
+                (!faces.iter().any(|face| restated.contains(face))).then(|| faces.to_vec())
             })
         }
         .ok();
