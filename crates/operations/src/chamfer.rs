@@ -355,10 +355,8 @@ fn chamfer_core(
                 positions,
                 wire_edge_ids,
                 normal,
-                // A face's outer wire winds CCW about its *stored* surface
-                // normal whether or not the face is reversed, so `normal`
-                // stays the reference for in-plane constructions while
-                // `outward` is what the bevel must face away from.
+                // Reversing a face flips its outward direction without
+                // changing the support plane or the stored wire.
                 outward: if face.is_reversed() { -normal } else { normal },
             },
         );
@@ -496,6 +494,19 @@ fn chamfer_core(
     }
     .run(&shell_face_ids, &face_polygons, tol)?;
 
+    // For a lone bevel the support, not the end face, determines which
+    // way to slide along their common edge. Record that choice once for
+    // both uses. Keep the conservative length check above on both ends.
+    let mut extensions = BTreeSet::new();
+    if let [edge] = filtered_edges.as_slice() {
+        for &face in &edge_to_faces[&edge.index()] {
+            let poly = &face_polygons[&face.index()];
+            if topo.face(face)?.inner_wires().is_empty() {
+                poly.rim_extensions(*edge, &mut extensions, tol)?;
+            }
+        }
+    }
+
     let mut chamfer_data: HashMap<usize, ChamferEdgeData> = HashMap::new();
     let mut result_specs: Vec<FaceSpec> = Vec::new();
     let mut result_spec_origins: Vec<FaceSpecOrigin> = Vec::new();
@@ -614,6 +625,7 @@ fn chamfer_core(
         require_line_outer_wire(topo, face_id)?;
         let n = poly.positions.len();
         let mut new_verts: Vec<Point3> = Vec::with_capacity(n + target_set.len());
+        let mut contacts = Vec::new();
 
         for i in 0..n {
             let prev_i = if i == 0 { n - 1 } else { i - 1 };
@@ -631,6 +643,12 @@ fn chamfer_core(
             let at_chamfer_endpoint =
                 vertex_chamfer_endpoints.contains(&poly.vertex_ids[i].index());
 
+            let first = new_verts.len();
+            let slide = |j: usize, toward: Point3, dist: f64| -> Result<Point3, OperationsError> {
+                let dir = (toward - pos).normalize()?;
+                let extend = extensions.contains(&(poly.vertex_ids[i], poly.wire_edge_ids[j]));
+                Ok(pos + dir * if extend { -dist } else { dist })
+            };
             match (before_chamfered, after_chamfered, at_chamfer_endpoint) {
                 (false, false, false) => {
                     // No chamfer at this vertex — keep as-is.
@@ -664,21 +682,21 @@ fn chamfer_core(
                         .unwrap_or(fallback)
                     };
 
-                    let dir_prev = (prev_pos - pos).normalize()?;
-                    new_verts.push(pos + dir_prev * side_dist(poly.wire_edge_ids[prev_i]));
-
-                    let dir_next = (next_pos - pos).normalize()?;
-                    new_verts.push(pos + dir_next * side_dist(poly.wire_edge_ids[i]));
+                    new_verts.push(slide(
+                        prev_i,
+                        prev_pos,
+                        side_dist(poly.wire_edge_ids[prev_i]),
+                    )?);
+                    new_verts.push(slide(i, next_pos, side_dist(poly.wire_edge_ids[i]))?);
                 }
                 (true, false, _) => {
-                    // Only the edge before is chamfered. Offset toward V[next].
+                    // Only the edge before is chamfered. Slide on the line to V[next].
                     let dist = distances.distance_for(
                         poly.wire_edge_ids[prev_i].index(),
                         face_id,
                         &edge_to_faces,
                     );
-                    let dir = (next_pos - pos).normalize()?;
-                    let c = pos + dir * dist;
+                    let c = slide(i, next_pos, dist)?;
                     new_verts.push(c);
 
                     record_chamfer_point(
@@ -690,14 +708,13 @@ fn chamfer_core(
                     );
                 }
                 (false, true, _) => {
-                    // Only the edge after is chamfered. Offset toward V[prev].
+                    // Only the edge after is chamfered. Slide on the line to V[prev].
                     let dist = distances.distance_for(
                         poly.wire_edge_ids[i].index(),
                         face_id,
                         &edge_to_faces,
                     );
-                    let dir = (prev_pos - pos).normalize()?;
-                    let c = pos + dir * dist;
+                    let c = slide(prev_i, prev_pos, dist)?;
                     new_verts.push(c);
 
                     record_chamfer_point(
@@ -851,6 +868,9 @@ fn chamfer_core(
                         .push((face_id, intersection));
                 }
             }
+            if at_chamfer_endpoint && !extensions.is_empty() {
+                contacts.extend(first..new_verts.len());
+            }
         }
 
         if new_verts.len() < 3 {
@@ -873,6 +893,7 @@ fn chamfer_core(
                 )));
             }
         }
+        require_clear_contacts(&new_verts, &contacts, eps)?;
         require_holes_clear_of_trim(topo, face_id, poly, &new_verts, eps)?;
         // Replacement outer wire; inner wires copied verbatim, holes and all.
         push_face_spec(
@@ -886,6 +907,7 @@ fn chamfer_core(
         );
     }
 
+    let mut twisted_bevel = false;
     for &edge_id in &filtered_edges {
         let data = chamfer_data.get(&edge_id.index()).ok_or_else(|| {
             crate::OperationsError::InvalidInput {
@@ -961,6 +983,29 @@ fn chamfer_core(
             (-raw_normal).normalize()?
         };
 
+        // Three corners determine this plane. A closed shell alone cannot
+        // certify the fourth, especially on multiply trimmed supports where
+        // extending a rim through other boundaries is not qualified here.
+        if filtered_edges.len() == 1 && normal.dot(c2_end - c1_start).abs() > eps {
+            twisted_bevel = true;
+        }
+        if !extensions.is_empty() {
+            require_clear_extension(
+                topo,
+                &result_specs,
+                &face_polygons,
+                [
+                    topo.vertex(v_start)?.point(),
+                    topo.vertex(v_end)?.point(),
+                    c1_start,
+                    c1_end,
+                    c2_start,
+                    c2_end,
+                ],
+                normal,
+                eps,
+            )?;
+        }
         let d = dot_normal_point(normal, quad[0]);
         push_face_spec(
             &mut result_specs,
@@ -1090,6 +1135,10 @@ fn chamfer_core(
             detail.join("; ")
         )));
     }
+    // Keep the existing structural diagnostics ahead of the geometry check.
+    if twisted_bevel {
+        return Err(unsupported("the bevel contacts are not coplanar"));
+    }
     // A shell can pass the structural checks and still be turned inside out,
     // and a chamfer that comes back no smaller than its input did not cut a
     // bevel — it folded, or it filled something in.
@@ -1162,13 +1211,44 @@ struct FacePolygon {
     /// The `EdgeId` for each wire edge: `wire_edge_ids[i]` connects
     /// `vertex_ids[i]` to `vertex_ids[(i+1) % n]`.
     wire_edge_ids: Vec<EdgeId>,
-    /// The face's *stored* surface normal. The outer wire winds CCW about this
-    /// vector whether or not the face is reversed, so every in-plane
-    /// construction below (`inward = normal x direction`) refers to it.
+    /// The face's stored surface normal, independent of face reversal.
     normal: Vec3,
     /// The face's outward normal — [`Self::normal`] flipped when the face is
     /// reversed. What the bevel has to face away from.
     outward: Vec3,
+}
+
+impl FacePolygon {
+    /// At a reflex corner, following the neighbouring edge heads *out* of
+    /// the support across the selected rim. Its extension intersects the
+    /// inward trim instead. Use the wire's own winding: a Boolean can
+    /// reverse the face and an extrusion can start with a clockwise wire.
+    fn rim_extensions(
+        &self,
+        rim: EdgeId,
+        extensions: &mut BTreeSet<(VertexId, EdgeId)>,
+        tol: Tolerance,
+    ) -> Result<(), OperationsError> {
+        let Some(i) = self.wire_edge_ids.iter().position(|&edge| edge == rim) else {
+            return Err(unsupported("the rim is missing from its support"));
+        };
+        let n = self.positions.len();
+        let j = (i + 1) % n;
+        let prev = (i + n - 1) % n;
+        let wire_normal = if crate::winding::is_cw_winding(&self.positions, &self.normal) {
+            -self.normal
+        } else {
+            self.normal
+        };
+        let inward = wire_normal.cross((self.positions[j] - self.positions[i]).normalize()?);
+        for (end, other, side) in [(i, prev, prev), (j, (j + 1) % n, j)] {
+            let along = (self.positions[other] - self.positions[end]).normalize()?;
+            if inward.dot(along) < -tol.angular {
+                extensions.insert((self.vertex_ids[end], self.wire_edge_ids[side]));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Bounding-box diagonal over every planar face corner, used to scale the
@@ -1287,6 +1367,177 @@ fn polylines_cross(a: &[(f64, f64)], b: &[(f64, f64)]) -> bool {
         }
     }
     false
+}
+
+/// The endpoint length test cannot see a bay cutting across the new rim.
+/// Check only the segments incident to the new contacts (constant in
+/// number for a lone bevel) against non-neighbours in this outer wire.
+fn require_clear_contacts(
+    points: &[Point3],
+    contacts: &[usize],
+    eps: f64,
+) -> Result<(), OperationsError> {
+    let n = points.len();
+    for &contact in contacts {
+        for i in [(contact + n - 1) % n, contact] {
+            let next = (i + 1) % n;
+            for j in 0..n {
+                let end = (j + 1) % n;
+                if i == j || next == j || end == i {
+                    continue;
+                }
+                let (gap, _, _) = remus_geometry::extrema::segment_segment_distance(
+                    points[i],
+                    points[next],
+                    points[j],
+                    points[end],
+                );
+                if !gap.is_finite() || gap <= eps {
+                    return Err(unsupported("the extended bevel crosses the face boundary"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A blind pocket can enter the bevel between the contact wires. The convex
+/// hull of the old edge and the four contacts encloses the entire wedge.
+/// A face carried over verbatim must be provably separate from that hull,
+/// otherwise leave the intersection and re-trimming to the analytic cut.
+fn require_clear_extension(
+    topo: &Topology,
+    specs: &[FaceSpec],
+    polygons: &HashMap<usize, FacePolygon>,
+    wedge: [Point3; 6],
+    normal: Vec3,
+    eps: f64,
+) -> Result<(), OperationsError> {
+    let reach = remus_math::aabb::Aabb3::from_points(wedge).expanded(eps);
+    for spec in specs {
+        let FaceSpec::Existing { face, outer: None } = spec else {
+            continue;
+        };
+        if let Ok(Some(bounds)) = crate::blend_ops::face_containment_box(topo, *face)
+            && !reach.intersects(bounds)
+        {
+            continue;
+        }
+        // Overlapping boxes need not mean contact. Only a straight-edged
+        // planar face is enclosed by the hull of its outer vertices.
+        if let Some(poly) = polygons.get(&face.index())
+            && require_line_outer_wire(topo, *face).is_ok()
+            && wedge_separated_from_polygon(
+                &wedge,
+                normal,
+                poly.normal,
+                poly.positions.iter().copied(),
+                eps,
+            )
+        {
+            continue;
+        }
+        return Err(unsupported(format!(
+            "cannot establish clearance between the extended bevel and face {}",
+            face.index()
+        )));
+    }
+    Ok(())
+}
+
+/// Test separating axes in the part's frame. Every candidate has to
+/// separate *all* vertices of the two hulls by more than the linear tolerance.
+/// An inconclusive search only declines the bevel.
+fn wedge_separated_from_polygon(
+    wedge: &[Point3; 6],
+    bevel: Vec3,
+    face_normal: Vec3,
+    vertices: impl Iterator<Item = Point3> + Clone,
+    eps: f64,
+) -> bool {
+    let differences = vertices.flat_map(|v| wedge.iter().map(move |&p| v - p));
+    let separates = |direction: Vec3| {
+        let Ok(axis) = direction.normalize() else {
+            return false;
+        };
+        [axis, -axis]
+            .into_iter()
+            .any(|axis| differences.clone().all(|d| axis.dot(d) > eps))
+    };
+    let [start, end, a, b, c, d] = *wedge;
+    let rim = end - start;
+    // The gap may run along the rim, even when the world boxes overlap.
+    // Also test the face, bevel, both supports and both (possibly skew) ends.
+    if [
+        rim,
+        face_normal,
+        bevel,
+        rim.cross(a - start),
+        rim.cross(c - start),
+        (a - start).cross(c - start),
+        (b - end).cross(d - end),
+    ]
+    .into_iter()
+    .any(separates)
+    {
+        return true;
+    }
+    // A separating axis from a skew edge pair is perpendicular to one
+    // of these nine edges. Find one candidate per edge, regardless of
+    // how many distinct directions occur in the polygon.
+    let edges = [
+        rim,
+        b - a,
+        d - c,
+        a - start,
+        c - start,
+        c - a,
+        b - end,
+        d - end,
+        d - b,
+    ];
+    edges
+        .into_iter()
+        .filter_map(|edge| perpendicular_candidate(edge, differences.clone(), eps))
+        .any(separates)
+}
+
+/// In the plane normal to `edge`, each vertex difference `d` allows
+/// directions within acos(eps / |projected d|) of its projection. Measure
+/// angles from the first projection. Its open half-circle excludes the
+/// angle wrap, so each constraint clips a single interval. Only the caller's
+/// original 3D dot-product check can certify the resulting direction.
+fn perpendicular_candidate(
+    edge: Vec3,
+    differences: impl Iterator<Item = Vec3> + Clone,
+    eps: f64,
+) -> Option<Vec3> {
+    use std::f64::consts::FRAC_PI_2;
+
+    let edge = edge.normalize().ok()?;
+    // With a nearly parallel seed, normalizing the first cross product
+    // amplifies its axial roundoff. Project the seed onto the normal plane
+    // first, then build both unit axes from well-separated directions.
+    let transverse = edge.cross(differences.clone().next()?);
+    let x = transverse.cross(edge).normalize().ok()?;
+    let y = edge.cross(x);
+    let (mut low, mut high) = (-FRAC_PI_2, FRAC_PI_2);
+    for d in differences {
+        let (u, v) = (x.dot(d), y.dot(d));
+        let radius = u.hypot(v);
+        if !radius.is_finite() || radius <= eps {
+            return None;
+        }
+        let centre = v.atan2(u);
+        let half = (eps / radius).acos();
+        low = low.max(centre - half);
+        high = high.min(centre + half);
+        if low >= high {
+            return None;
+        }
+    }
+    let (sin, cos) = ((low + high) * 0.5).sin_cos();
+    Some(x * cos + y * sin)
 }
 
 /// Refuse a bevel that would cut into a hole in the face it trims.
@@ -1641,6 +1892,120 @@ mod tests {
     use remus_topology::validation::validate_shell_manifold;
 
     use super::*;
+
+    #[test]
+    fn chamfer_clearance_is_independent_of_a_nearly_parallel_first_difference() {
+        use remus_math::{aabb::Aabb3, mat::Mat4};
+
+        let p = Point3::new;
+        let s = 200.0;
+        let tol = Tolerance::new();
+        let n = Vec3::new(0.0, 1.0, 1.0).normalize().unwrap();
+        let w = Vec3::new(0.0, -1.0, 1.0).normalize().unwrap();
+        let wedge = [
+            p(0.0, 0.0, 0.0),
+            p(0.0, 4.0 * s, 0.0),
+            p(-s, 0.0, 0.0),
+            p(-s, 4.0 * s, 0.0),
+            p(0.0, 0.0, s),
+            p(0.0, 4.0 * s, s),
+        ];
+        // For a positive gap, -n separates the two hulls. The midpoint
+        // of the triangle's base is exactly that far from (-s/2, 0, 0)
+        // on the wedge. At a negative gap the midpoint is inside it.
+        for (gap, clear) in [
+            (2.0 * tol.linear, true),
+            (0.5 * tol.linear, false),
+            (0.0, false),
+            (-2.0 * tol.linear, false),
+        ] {
+            let triangle = [
+                p(s, 0.0, 0.0) - n * (5.0 * gap) + w * (2.0 * gap),
+                p(-0.5 * s, 0.0, 0.0) - n * gap + w * (0.4 * s),
+                p(-0.5 * s, 0.0, 0.0) - n * gap - w * (0.4 * s),
+            ];
+            for pose in [
+                Mat4::identity(),
+                Mat4::rotation_z(0.28) * Mat4::rotation_y(0.84) * Mat4::rotation_x(0.23),
+                Mat4::rotation_x(-0.91) * Mat4::rotation_y(0.38),
+            ] {
+                let wedge = wedge.map(|v| pose.mul_point(v));
+                let mut poly = triangle.map(|v| pose.mul_point(v));
+                let bounds = Aabb3::from_points(wedge.into_iter().chain(poly));
+                let eps = tol
+                    .linear
+                    .max(tol.relative * (bounds.max - bounds.min).length());
+                let axis = (pose.mul_point(p(0.0, -1.0, -1.0)) - p(0.0, 0.0, 0.0))
+                    .normalize()
+                    .unwrap();
+                assert_eq!(
+                    poly.iter()
+                        .all(|&v| wedge.iter().all(|&q| axis.dot(v - q) > eps)),
+                    clear
+                );
+                let bevel = pose.mul_point(p(1.0, 0.0, -1.0)) - p(0.0, 0.0, 0.0);
+                for start in 0..3 {
+                    let normal = (poly[1] - poly[0])
+                        .cross(poly[2] - poly[0])
+                        .normalize()
+                        .unwrap();
+                    assert_eq!(
+                        wedge_separated_from_polygon(&wedge, bevel, normal, poly.into_iter(), eps),
+                        clear,
+                        "gap {gap}, eps {eps}, start {start}, pose {pose:?}"
+                    );
+                    poly.rotate_left(1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scaling_chamfer_clearance_scans_a_bounded_number_of_times() {
+        // The crossing pocket floor in #2021, starting on its far edge.
+        // Every extra segment used to cause another scan of this long prefix.
+        let p = Point3::new;
+        let wedge = [
+            p(15.0, 3.0, 0.0),
+            p(15.0, 7.0, 0.0),
+            p(14.0, 3.0, 0.0),
+            p(14.0, 7.0, 0.0),
+            p(15.0, 3.0, 1.0),
+            p(15.0, 7.0, 1.0),
+        ];
+        let eps = Tolerance::new().linear;
+        for segments in [2_000, 8_000] {
+            // Both a straight subdivision and a bowed polyline with distinct sides.
+            for bow in [0.0, 0.25] {
+                let mut floor = Vec::new();
+                for i in 0..=segments {
+                    let t = f64::from(i) / f64::from(segments);
+                    floor.push(p(bow * t * (1.0 - t), 4.0 + 2.0 * t, 0.1));
+                }
+                floor.extend([p(14.8, 6.0, 0.1), p(14.8, 4.0, 0.1)]);
+                let visits = std::cell::Cell::new(0);
+                let vertices = floor
+                    .iter()
+                    .copied()
+                    .inspect(|_| visits.set(visits.get() + 1));
+                assert!(!wedge_separated_from_polygon(
+                    &wedge,
+                    Vec3::new(1.0, 0.0, -1.0),
+                    Vec3::new(0.0, 0.0, 1.0),
+                    vertices,
+                    eps,
+                ));
+                // Seven fixed axes in both senses. For each of nine wedge edges,
+                // one seed, one interval scan and at most two verification scans.
+                let bound = (2 * 7 + 3 * 9) * floor.len() + 9;
+                assert!(
+                    (floor.len()..=bound).contains(&visits.get()),
+                    "{} vertex visits for {segments} segments",
+                    visits.get()
+                );
+            }
+        }
+    }
 
     /// Helper: get all unique edge IDs from a solid's outer shell.
     fn solid_edge_ids(topo: &Topology, solid_id: SolidId) -> Vec<EdgeId> {
