@@ -12,6 +12,10 @@
 //! on their own boundary (see `remus_check`'s `cylinder_green`). The
 //! OpenZCAD K10 matrix met this as a union of the two grown to r 7 reading
 //! 2.145 mm³ high.
+//!
+//! At r 7 exactly the drill touches the bar's top line from inside, and the
+//! cut would leave two wedges meeting at that point: it is refused by name
+//! (#2375, `remus_algo`'s pinched-cut gate). The union there still builds.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -82,6 +86,16 @@ fn breakout_cross_drill_measures_its_closed_form_at_any_seam() {
             ] {
                 let mut topo = Topology::new();
                 let (bar, drill) = bar_and_drill(&mut topo, r, seam_turn);
+                if op == BooleanOp::Cut && (r - 7.0_f64).abs() < 1e-12 {
+                    assert!(
+                        matches!(
+                            boolean(&mut topo, op, bar, drill),
+                            Err(crate::OperationsError::ExactOnlyUnattainable)
+                        ),
+                        "seam {seam_turn}°: the pinched cut at r 7 must be refused"
+                    );
+                    continue;
+                }
                 let result = boolean(&mut topo, op, bar, drill).unwrap();
                 let volume = solid_volume(&topo, result, 1e-4).unwrap();
                 assert!(

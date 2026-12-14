@@ -637,6 +637,9 @@ fn boolean_with_context_impl(
     // intersection phases learn these conics.
     reject_unsupported_curves(topo, solid_a)?;
     reject_unsupported_curves(topo, solid_b)?;
+    // A cut that would leave two wedges meeting at a point, refused by name
+    // (see `pinched_cut`).
+    crate::pinched_cut::reject_pinching_cut(topo, op, solid_a, None, solid_b, context.tolerance)?;
 
     // Create an isolated shape store with deep-copied input solids.
     // The GFA pipeline operates entirely within the store, avoiding
@@ -740,6 +743,7 @@ pub fn boolean_patch(
     context.check_cancelled()?;
     reject_unsupported_curves(topo, a)?;
     reject_unsupported_curves(topo, b)?;
+    crate::pinched_cut::reject_pinching_cut(topo, op, a, Some(faces_a), b, context.tolerance)?;
     let mut store = crate::ds::GfaShapeStore::with_face_subset(topo, faces_a, b)?;
 
     context.check_cancelled()?;
@@ -1233,6 +1237,7 @@ fn boolean_with_face_origins_impl(
     reject_unsupported_curves(topo, solid_b)?;
 
     let tol = Tolerance::default();
+    crate::pinched_cut::reject_pinching_cut(topo, op, solid_a, None, solid_b, tol)?;
     let mut store = crate::ds::GfaShapeStore::new(topo, solid_a, solid_b)?;
 
     let mut arena = GfaArena::new();
@@ -1866,6 +1871,7 @@ fn boolean_with_entity_evolution_impl(
     reject_unsupported_curves(topo, solid_b)?;
 
     let tol = Tolerance::default();
+    crate::pinched_cut::reject_pinching_cut(topo, op, solid_a, None, solid_b, tol)?;
     let mut store = crate::ds::GfaShapeStore::new(topo, solid_a, solid_b)?;
 
     let mut arena = GfaArena::new();
