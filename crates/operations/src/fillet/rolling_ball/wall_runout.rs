@@ -29,7 +29,9 @@
 //! that a full-turn band keeps whole rims; the other keeps its region and
 //! has its edge split at the contact, the piece from there to `V` becoming
 //! a boundary between the two walls. A seam of that other wall ending on
-//! the piece stays where it is.
+//! the piece stays where it is, and the two walls then stay two faces:
+//! merged, the seam would stop short inside the wall, which the rebuild's
+//! face merge (`heal::unify_faces`) leaves alone.
 //!
 //! Walls are restated edge by edge (`boolean::RewiredOuters`) rather
 //! than as polygons: they keep every rim, ruling and seam they had, closed

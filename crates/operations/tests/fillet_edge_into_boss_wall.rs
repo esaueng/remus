@@ -21,14 +21,17 @@
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-use std::f64::consts::{FRAC_PI_2, PI};
+use std::collections::BTreeSet;
+use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::blend_ops::{BlendEngine, BlendResult, fillet_cascade};
 use remus_operations::boolean::{BooleanOp, boolean};
+use remus_operations::classify::{PointClassification, classify_points};
 use remus_operations::measure::solid_volume;
 use remus_operations::primitives::{make_box, make_cylinder};
+use remus_operations::tessellate::{edge_census, tessellate, tessellate_solid};
 use remus_operations::transform::transform_solid;
 use remus_operations::validate::{Severity, validate_solid};
 use remus_topology::Topology;
@@ -39,6 +42,10 @@ use remus_topology::solid::SolidId;
 use remus_topology::validation::validate_shell_closed;
 
 const MEASURE_DEFLECTION: f64 = 0.002;
+/// The deflection the result is meshed at to see that it closes.
+const MESH_DEFLECTION: f64 = 0.01;
+/// How near a face a point still counts as on it, for the material probes.
+const ON_BOUNDARY: f64 = 1e-7;
 
 /// How far the band's fitted end may stray from either cylinder: a tenth of
 /// the kernel's linear tolerance.
@@ -104,6 +111,34 @@ impl Run {
     /// Its contact down the edge's own wall.
     fn wall_contact(&self, r: f64) -> Point3 {
         Point3::new(self.corner.x(), self.corner.y(), self.corner.z() - r)
+    }
+
+    /// The point `across` the top from the edge and `down` its wall,
+    /// `along` the edge past its corner.
+    fn at(&self, across: f64, down: f64, along: f64) -> Point3 {
+        self.corner + self.across * across - Vec3::new(0.0, 0.0, down) + self.along() * along
+    }
+
+    /// Points a fillet of radius `r` leaves in the open, and points it
+    /// leaves in material.
+    ///
+    /// Both sets sit on the section's diagonal: the open ones halfway through
+    /// what the ball takes off the corner, the others a fifth of the radius
+    /// inside the band. Each is read at the middle of the edge, level with
+    /// its corner, and at half and nine tenths of the way on from there to
+    /// the wall, where the wall has grown over the sliver. One more point
+    /// stands behind the wall, past the open ones.
+    fn probes(&self, r: f64) -> (Vec<Point3>, Vec<Point3>) {
+        let open = r * (1.0 - (1.0 + SQRT_2) / (2.0 * SQRT_2));
+        let kept = r * (1.0 - 0.8 / SQRT_2);
+        let middle = -(self.corner - self.far).length() / 2.0;
+        let stations = |offset: f64| {
+            let reach = self.wall_past_corner(offset);
+            [middle, 0.0, 0.5 * reach, 0.9 * reach].map(|along| self.at(offset, offset, along))
+        };
+        let mut in_material = stations(kept).to_vec();
+        in_material.push(self.at(open, open, self.wall_past_corner(open) + 0.05));
+        (stations(open).to_vec(), in_material)
     }
 
     /// The material a fillet of radius `r` takes off the edge: the corner's
@@ -259,6 +294,82 @@ fn assert_exact_faces(topo: &Topology, solid: SolidId, label: &str) {
     }
 }
 
+/// The body meshes closed at a fine deflection: every face gives triangles
+/// and no triangle edge is left unmatched.
+fn assert_meshes_closed(topo: &Topology, solid: SolidId, label: &str) {
+    for face in solid_faces(topo, solid).unwrap() {
+        let mesh = tessellate(topo, face, MESH_DEFLECTION)
+            .unwrap_or_else(|error| panic!("{label}: face {}: {error}", face.index()));
+        assert!(
+            !mesh.indices.is_empty(),
+            "{label}: face {} ({}) meshes to nothing",
+            face.index(),
+            topo.face(face).unwrap().surface().type_tag()
+        );
+    }
+    let mesh = tessellate_solid(topo, solid, MESH_DEFLECTION).unwrap();
+    let census = edge_census(&mesh);
+    assert!(
+        census.boundary_edges == 0 && census.non_manifold_edges == 0,
+        "{label}: the mesh has {} open and {} branching edges",
+        census.boundary_edges,
+        census.non_manifold_edges
+    );
+}
+
+/// What each band took off is open, and what it left is material.
+fn assert_material(topo: &Topology, solid: SolidId, runs: &[Run], r: f64, label: &str) {
+    for run in runs {
+        let (open, in_material) = run.probes(r);
+        for (points, expected) in [
+            (open, PointClassification::Outside),
+            (in_material, PointClassification::Inside),
+        ] {
+            let found = classify_points(topo, solid, &points, MESH_DEFLECTION, ON_BOUNDARY)
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+            for (point, class) in points.iter().zip(found) {
+                assert_eq!(class, expected, "{label}: {point:?} of {run:?}");
+            }
+        }
+    }
+}
+
+/// Whether `p` lies on `surface`, a plane or a cylinder.
+fn lies_on(surface: &FaceSurface, p: Point3) -> bool {
+    match surface {
+        FaceSurface::Plane { normal, d } => {
+            let height = normal
+                .x()
+                .mul_add(p.x(), normal.y().mul_add(p.y(), normal.z() * p.z()));
+            (height - d).abs() < 1e-6
+        }
+        FaceSurface::Cylinder(cylinder) => {
+            let from_axis = (p - cylinder.origin()).cross(cylinder.axis()).length();
+            (from_axis - cylinder.radius()).abs() < 1e-6
+        }
+        _ => false,
+    }
+}
+
+/// The faces of `solid` with `edge` in their boundary.
+fn faces_along(topo: &Topology, solid: SolidId, edge: EdgeId) -> BTreeSet<usize> {
+    solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&face| face_edges(topo, face).contains(&edge))
+        .map(FaceId::index)
+        .collect()
+}
+
+fn face_edges(topo: &Topology, face: FaceId) -> Vec<EdgeId> {
+    let face = topo.face(face).unwrap();
+    std::iter::once(face.outer_wire())
+        .chain(face.inner_wires().iter().copied())
+        .flat_map(|wire| topo.wire(wire).unwrap().edges().to_vec())
+        .map(|oe| oe.edge())
+        .collect()
+}
+
 /// The band of `run`: the one cylinder of radius `r` whose axis is the
 /// rolling ball's path along the edge.
 fn band(topo: &Topology, solid: SolidId, run: &Run, r: f64, label: &str) -> FaceId {
@@ -330,6 +441,10 @@ fn assert_band_ends_on_the_wall(topo: &Topology, solid: SolidId, run: &Run, r: f
 struct Filleted {
     topo: Topology,
     result: BlendResult,
+    /// The body's faces before the fillet, and for each run the two its edge
+    /// lay between.
+    input_faces: Vec<FaceId>,
+    between: Vec<BTreeSet<usize>>,
     /// Volume before, and after.
     volumes: (f64, f64),
     /// Issues the body carried before the fillet.
@@ -340,6 +455,11 @@ fn fillet(mut topo: Topology, solid: SolidId, runs: &[Run], r: f64, label: &str)
     let standing_issues = validate_solid(&topo, solid).unwrap().issues.len();
     let before = solid_volume(&topo, solid, MEASURE_DEFLECTION).unwrap();
     let ids: Vec<EdgeId> = runs.iter().map(|run| edge_of(&topo, solid, run)).collect();
+    let input_faces = solid_faces(&topo, solid).unwrap();
+    let between: Vec<BTreeSet<usize>> = ids
+        .iter()
+        .map(|&edge| faces_along(&topo, solid, edge))
+        .collect();
     let result = fillet_cascade(&mut topo, solid, &ids, r)
         .unwrap_or_else(|error| panic!("{label}: {error}"));
     assert_eq!(result.succeeded, ids, "{label}");
@@ -348,29 +468,43 @@ fn fillet(mut topo: Topology, solid: SolidId, runs: &[Run], r: f64, label: &str)
     Filleted {
         topo,
         result,
+        input_faces,
+        between,
         volumes: (before, after),
         standing_issues,
     }
 }
 
-/// Everything one fillet is held to. Returns the issues the body carried
-/// before, and those the result validates with.
+/// What a checked fillet left behind.
+struct Checked {
+    /// Issues the body carried before, and those the result validates with.
+    standing: usize,
+    issues: usize,
+    /// Faces of the result on the round wall.
+    walls: usize,
+}
+
+/// Everything one fillet is held to.
 fn assert_exact_fillet(
     topo: Topology,
     solid: SolidId,
     runs: &[Run],
     r: f64,
     label: &str,
-) -> (usize, usize) {
+) -> Checked {
     let Filleted {
         topo,
         result,
+        input_faces,
+        between,
         volumes: (before, after),
         standing_issues,
     } = fillet(topo, solid, runs, r, label);
     assert_eq!(result.engine, BlendEngine::RollingBall, "{label}");
     let issues = assert_valid(&topo, result.solid, label);
     assert_exact_faces(&topo, result.solid, label);
+    assert_meshes_closed(&topo, result.solid, label);
+    assert_material(&topo, result.solid, runs, r, label);
     for run in runs {
         assert_band_ends_on_the_wall(&topo, result.solid, run, r, label);
     }
@@ -380,25 +514,149 @@ fn assert_exact_fillet(
         "{label}: removed {} of {removed}",
         before - after
     );
-    // Each band is a new face owed to its edge's two walls; nothing else is
-    // new and nothing is orphaned.
-    let origins = result.face_origins.expect("the rebuild reports lineage");
-    assert!(origins.created_unattributed.is_empty(), "{label}");
-    assert_eq!(origins.created.len(), runs.len(), "{label}");
-    for (_, sources) in &origins.created {
-        assert_eq!(sources.len(), 2, "{label}: a band's sources");
+    assert_lineage(&topo, &result, runs, r, &input_faces, &between, label);
+    let walls = solid_faces(&topo, result.solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&face| {
+            let on_wall = |p: Point3| (runs[0].radial_distance(p) - runs[0].wall).abs() < 1e-6;
+            matches!(
+                topo.face(face).unwrap().surface(),
+                FaceSurface::Cylinder(cylinder)
+                    if (cylinder.radius() - runs[0].wall).abs() < 1e-9
+                        && on_wall(cylinder.origin() + Vec3::new(runs[0].wall, 0.0, 0.0))
+            )
+        })
+        .count();
+    Checked {
+        standing: standing_issues,
+        issues,
+        walls,
     }
-    (standing_issues, issues)
 }
 
-fn boss_fillet(seam_degrees: f64, runs: &[Run], r: f64) -> (usize, usize) {
+/// Each band is a new face owed to the two faces its own edge lay between;
+/// every face of the body before is carried by a face of the result on the
+/// same surface, the wall that grew among them; and the result has no face
+/// beyond those.
+fn assert_lineage(
+    topo: &Topology,
+    result: &BlendResult,
+    runs: &[Run],
+    r: f64,
+    input_faces: &[FaceId],
+    between: &[BTreeSet<usize>],
+    label: &str,
+) {
+    let origins = result
+        .face_origins
+        .as_ref()
+        .expect("the rebuild reports lineage");
+    let result_faces: BTreeSet<usize> = solid_faces(topo, result.solid)
+        .unwrap()
+        .into_iter()
+        .map(FaceId::index)
+        .collect();
+    assert!(origins.created_unattributed.is_empty(), "{label}");
+    assert!(origins.deleted.is_empty(), "{label}: {:?}", origins.deleted);
+
+    assert_eq!(origins.created.len(), runs.len(), "{label}");
+    let mut accounted = BTreeSet::new();
+    let mut end_edges = Vec::new();
+    for (run, expected) in runs.iter().zip(between) {
+        let face = band(topo, result.solid, run, r, label);
+        let sources: Vec<BTreeSet<usize>> = origins
+            .created
+            .iter()
+            .filter(|(created, _)| *created == face)
+            .map(|(_, sources)| sources.iter().map(|source| source.index()).collect())
+            .collect();
+        assert_eq!(
+            sources.as_slice(),
+            std::slice::from_ref(expected),
+            "{label}: the band of {run:?}"
+        );
+        assert_eq!(expected.len(), 2, "{label}: faces along {run:?}");
+        accounted.insert(face.index());
+        end_edges.extend(
+            face_edges(topo, face).into_iter().filter(|&edge| {
+                matches!(topo.edge(edge).unwrap().curve(), EdgeCurve::NurbsCurve(_))
+            }),
+        );
+    }
+
+    let carried: BTreeSet<usize> = origins
+        .survived
+        .iter()
+        .map(|(from, _)| from.index())
+        .collect();
+    let expected: BTreeSet<usize> = input_faces.iter().map(|face| face.index()).collect();
+    assert_eq!(carried, expected, "{label}: faces carried over");
+    assert_eq!(
+        origins.survived.len(),
+        input_faces.len(),
+        "{label}: a face is carried twice"
+    );
+    let mut grown = BTreeSet::new();
+    for &(from, to) in &origins.survived {
+        assert!(
+            result_faces.contains(&to.index()),
+            "{label}: face {} is carried by {}, which is not in the result",
+            from.index(),
+            to.index()
+        );
+        let surface = topo.face(from).unwrap().surface();
+        let stays = face_edges(topo, to).into_iter().all(|edge| {
+            let edge = topo.edge(edge).unwrap();
+            [edge.start(), edge.end()]
+                .into_iter()
+                .all(|vertex| lies_on(surface, topo.vertex(vertex).unwrap().point()))
+        });
+        assert!(
+            stays && surface.type_tag() == topo.face(to).unwrap().surface().type_tag(),
+            "{label}: face {} is carried by {}, which lies elsewhere",
+            from.index(),
+            to.index()
+        );
+        accounted.insert(to.index());
+        // The wall: it carries the round wall it was, and now ends on the
+        // band's end boundary.
+        if face_edges(topo, to)
+            .iter()
+            .any(|edge| end_edges.contains(edge))
+        {
+            let is_wall = matches!(
+                surface,
+                FaceSurface::Cylinder(cylinder)
+                    if (cylinder.radius() - runs[0].wall).abs() < 1e-9
+            );
+            assert!(
+                is_wall,
+                "{label}: face {} took the end boundary",
+                from.index()
+            );
+            grown.insert(to.index());
+        }
+    }
+    assert_eq!(accounted, result_faces, "{label}: faces of the result");
+    // Every end boundary lies between its band and a wall.
+    for edge in end_edges {
+        let holders = faces_along(topo, result.solid, edge);
+        assert!(
+            holders.len() == 2 && holders.iter().any(|face| grown.contains(face)),
+            "{label}: an end boundary lies between {holders:?}"
+        );
+    }
+}
+
+fn boss_fillet(seam_degrees: f64, runs: &[Run], r: f64) -> Checked {
     let mut topo = Topology::new();
     let solid = boss_body(&mut topo, seam_degrees);
     let label = format!("boss, seam {seam_degrees}°, {} edge(s), r={r}", runs.len());
     assert_exact_fillet(topo, solid, runs, r, &label)
 }
 
-fn bore_fillet(seam_degrees: f64, walls: [f64; 2], edges: &[usize], r: f64) -> (usize, usize) {
+fn bore_fillet(seam_degrees: f64, walls: [f64; 2], edges: &[usize], r: f64) -> Checked {
     let mut topo = Topology::new();
     let solid = bore_body(&mut topo, seam_degrees, walls);
     let runs: Vec<Run> = edges
@@ -434,8 +692,11 @@ fn closed_form_checks_out_by_hand() {
 fn edge_into_a_primitive_boss_fillets_exactly_at_each_radius() {
     for r in [0.5, 1.0, 2.0, 3.0] {
         for run in [FRONT, SIDE] {
-            let (standing, issues) = boss_fillet(0.0, &[run], r);
-            assert!(issues <= standing, "{run:?} r={r}: new validator issues");
+            let done = boss_fillet(0.0, &[run], r);
+            assert!(
+                done.issues <= done.standing,
+                "{run:?} r={r}: new validator issues"
+            );
         }
     }
 }
@@ -444,9 +705,9 @@ fn edge_into_a_primitive_boss_fillets_exactly_at_each_radius() {
 fn both_edges_into_the_boss_fillet_together() {
     for r in [1.0, 3.0] {
         for seam in [0.0, 2.0, 200.0] {
-            let (standing, issues) = boss_fillet(seam, &[FRONT, SIDE], r);
+            let done = boss_fillet(seam, &[FRONT, SIDE], r);
             assert!(
-                issues <= standing,
+                done.issues <= done.standing,
                 "seam {seam}° r={r}: new validator issues"
             );
         }
@@ -463,8 +724,8 @@ fn seam_elsewhere_on_the_boss_changes_nothing() {
     }
     // Clear of the block the wall keeps whole rims: nothing to note at all.
     for seam in [180.0, 357.0] {
-        let (_, issues) = boss_fillet(seam, &[FRONT], 2.0);
-        assert_eq!(issues, 0, "seam {seam}°");
+        let done = boss_fillet(seam, &[FRONT], 2.0);
+        assert_eq!(done.issues, 0, "seam {seam}°");
     }
 }
 
@@ -479,8 +740,12 @@ fn seam_inside_the_uncovered_sliver_stays_where_it_is() {
         (88.0, SIDE, 1.0),
         (80.0, SIDE, 3.0),
     ] {
-        let (_, issues) = boss_fillet(seam, &[run], r);
-        assert_eq!(issues, 0, "seam {seam}° {run:?} r={r}");
+        let done = boss_fillet(seam, &[run], r);
+        assert_eq!(done.issues, 0, "seam {seam}° {run:?} r={r}");
+        // The wall beside the block has grown under the seam's foot: one
+        // face with the band above it would have a seam that stops short
+        // inside it, so the two stay two.
+        assert_eq!(done.walls, 2, "seam {seam}° {run:?} r={r}");
     }
     // On the band's own contact.
     let at_contact = (1.0_f64 / BOSS).asin().to_degrees();
@@ -541,9 +806,16 @@ fn both_tongue_edges_into_the_bore_fillet_together() {
 /// The bore's seam stands on the tongue's top, at its middle: beside the
 /// sliver at small radii, inside it once the band is wider than half the
 /// tongue.
+///
+/// Beside it, the wall under the tongue's top and the wall above merge into
+/// one face whose seam reaches the rim the band left. Inside it, the lower
+/// wall has grown under the seam's foot; merged, the seam would stop short
+/// inside the face (it meshed to nothing and read its removed sliver as
+/// material), so the walls stay two faces.
 #[test]
 fn bore_seam_on_the_tongue_stays_where_it_is() {
-    for (which, r) in [(0, 1.0), (1, 2.0), (0, 3.5), (1, 4.5)] {
-        bore_fillet(0.0, EVEN, &[which], r);
+    for (which, r, walls) in [(0, 1.0, 1), (1, 2.0, 1), (0, 3.5, 2), (1, 4.5, 2)] {
+        let done = bore_fillet(0.0, EVEN, &[which], r);
+        assert_eq!(done.walls, walls, "edge {which} r={r}");
     }
 }

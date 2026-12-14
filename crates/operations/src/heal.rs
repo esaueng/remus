@@ -2808,6 +2808,16 @@ fn apply_unify<V: std::ops::Deref<Target = [FaceId]>>(
             })
             .collect();
 
+        // A seam that would stop short inside the merged face: leave the
+        // group as it stands.
+        if !gd.surface.is_planar() && seam_dead_ends(topo, &replaced_edges)? {
+            log::debug!(
+                "unify_faces: skipping a merge group of {} faces whose seam would end inside it",
+                gd.face_ids.len()
+            );
+            continue;
+        }
+
         let mut loops = order_edges_into_loops(topo, &replaced_edges)?;
         // A seam-bearing band's boundary is one loop that the position-walk
         // cannot trace, because each closed rim looks like a finished loop on
@@ -3087,6 +3097,51 @@ fn quantize_vertex(p: Point3) -> QVPos {
         (p.y() * scale).round() as i64,
         (p.z() * scale).round() as i64,
     )
+}
+
+/// Whether a seam of the merged boundary `edges` stops where nothing else
+/// of that boundary passes.
+///
+/// A seam is an edge the boundary runs both ways. Merging a seamed wall with
+/// a neighbour of the same surface that reaches past the seam's foot drops
+/// the rim the foot stood on, and the seam is left hanging into the merged
+/// face from one end: its far rim closes on it as a loop of its own and is
+/// demoted to an inner wire. The shell still validates, but the periodic
+/// tessellator emits nothing for the face and ray casts miscount it (a bore
+/// wall grown under its own seam by a fillet running into it).
+fn seam_dead_ends(topo: &Topology, edges: &[OrientedEdge]) -> Result<bool, crate::OperationsError> {
+    let mut uses: HashMap<usize, (bool, bool)> = HashMap::new();
+    for oe in edges {
+        let slot = uses.entry(oe.edge().index()).or_insert((false, false));
+        if oe.is_forward() {
+            slot.0 = true;
+        } else {
+            slot.1 = true;
+        }
+    }
+    let mut passes: HashMap<QVPos, HashSet<usize>> = HashMap::new();
+    for oe in edges {
+        let edge = topo.edge(oe.edge())?;
+        for vertex in [edge.start(), edge.end()] {
+            passes
+                .entry(quantize_vertex(topo.vertex(vertex)?.point()))
+                .or_default()
+                .insert(oe.edge().index());
+        }
+    }
+    for oe in edges {
+        if uses.get(&oe.edge().index()) != Some(&(true, true)) {
+            continue;
+        }
+        let edge = topo.edge(oe.edge())?;
+        for vertex in [edge.start(), edge.end()] {
+            let at = quantize_vertex(topo.vertex(vertex)?.point());
+            if passes.get(&at).is_none_or(|through| through.len() < 2) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Edge info for wire ordering: oriented edge with quantized vertex positions.
