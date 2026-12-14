@@ -192,16 +192,16 @@
         </svg>
         <p class="x-n">{{CYLINDER_FACES}} cylindrical faces in the demo part</p>
       </div>
-      <div class="x-links" aria-hidden="true">
-        <span class="x-link"><code>exportStep</code></span>
-        <span class="x-link"><code>tessellate</code></span>
-      </div>
-      <div class="x-outs">
+      <div class="x-branch">
+        <span class="x-link">STEP export</span>
         <div class="x-node x-step">
           <p class="x-k">STEP · editable in other CAD</p>
           <p class="x-code"><code>{{STEP_SAMPLE}}</code></p>
           <p class="x-n">{{STEP_CYLINDERS}} written as <code>CYLINDRICAL_SURFACE</code>, none as B-splines</p>
         </div>
+      </div>
+      <div class="x-branch">
+        <span class="x-link">Tessellation</span>
         <div class="x-node x-mesh">
           <p class="x-k">Mesh · for display only</p>
           <svg class="x-tri" viewBox="0 0 92 30" aria-hidden="true"><path d="M2 28l18-26 18 26zM20 2l18 26 18-26zM38 28l18-26 18 26zM56 2l18 26 18-26z"/></svg>
@@ -288,7 +288,8 @@
         <p class="stack-s">application · zcad.app</p>
         <p class="stack-s">scheduling · transport · rendering · feature history</p>
       </div>
-      <div class="stack-links">
+      <p class="sr-only">ZCAD sends handles and edits to remus-wasm. The kernel returns meshes and measurements to ZCAD.</p>
+      <div class="stack-links" aria-hidden="true">
         <span class="stack-link stack-down">handles, edits</span>
         <span class="stack-link stack-up">meshes, measures</span>
       </div>
@@ -298,7 +299,8 @@
         <p class="stack-s">kernel · exact geometry and numerical policy</p>
         <p class="stack-s">checkpoints · prepared edits · snapshots</p>
       </div>
-      <div class="stack-links stack-links-one">
+      <p class="sr-only">For export, remus-wasm sends exact arena documents to the remus-wasm-io translator.</p>
+      <div class="stack-links stack-links-one" aria-hidden="true">
         <span class="stack-link stack-down">exact arena documents</span>
       </div>
       <div class="stack-box stack-io">

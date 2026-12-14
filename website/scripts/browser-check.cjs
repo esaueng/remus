@@ -103,6 +103,24 @@ async function check(browser, width) {
     }
   }
   assert.deepEqual(await contrastFailures(page, CONTRAST_SELECTORS), []);
+  // Each output comes from the B-Rep, including when the cards stack.
+  for (const [card, label] of [['.x-step', 'STEP export'], ['.x-mesh', 'Tessellation']]) {
+    const branch = page.locator('.x-branch').filter({ has: page.locator(card) });
+    const link = branch.locator('.x-link');
+    assert.equal(await link.textContent(), label);
+    const a = await link.boundingBox();
+    const b = await branch.locator(card).boundingBox();
+    if (width <= 760) {
+      assert.match(await link.evaluate(el => getComputedStyle(el, '::before').content), /B-Rep →/);
+      assert.ok(a.y + a.height <= b.y + 1 && Math.abs(a.x - b.x) < 1, label);
+    } else {
+      assert.ok(a.x + a.width <= b.x && Math.abs(a.y + a.height / 2 - b.y - b.height / 2) < 1, label);
+    }
+  }
+  const flow = await page.locator('.stack').ariaSnapshot();
+  assert.match(flow, /ZCAD sends handles and edits to remus-wasm/);
+  assert.match(flow, /kernel returns meshes and measurements to ZCAD/);
+  assert.match(flow, /remus-wasm sends exact arena documents to the remus-wasm-io translator/);
   const github = page.locator('.nav-gh');
   await github.hover();
   const inverted = await github.evaluate(link => {

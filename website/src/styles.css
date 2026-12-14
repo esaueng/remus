@@ -280,10 +280,10 @@ h3 { font: 650 1.04rem/1.32 var(--sans); margin: 0 0 0.55rem; letter-spacing: -0
 
 .exact { margin: 0 0 clamp(28px, 4vw, 48px); padding: clamp(18px, 2.6vw, 32px); background: var(--sheet); border: 1px solid var(--rule); border-radius: var(--radius); }
 .exact figcaption { font-size: 0.86rem; color: var(--ink-3); margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--rule); }
-.exact-flow { display: grid; grid-template-columns: minmax(0, 4fr) minmax(120px, 2fr) minmax(0, 6fr); align-items: stretch; }
+.exact-flow { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); row-gap: 12px; }
 .x-node { border: 1px solid var(--rule-strong); border-radius: var(--radius); padding: 18px 20px; background: var(--paper); min-width: 0; }
 .x-node p { margin: 0; }
-.x-brep { display: flex; flex-direction: column; }
+.x-brep { grid-row: span 2; display: flex; flex-direction: column; }
 .x-k { font: 600 0.7rem/1.4 var(--mono); letter-spacing: 0.12em; text-transform: uppercase; color: var(--ink-3); }
 .x-n { font: 600 0.98rem/1.4 var(--sans); color: var(--ink); margin-top: 8px !important; }
 .x-n code { font-size: 0.8em; }
@@ -292,12 +292,10 @@ h3 { font: 650 1.04rem/1.32 var(--sans); margin: 0 0 0.55rem; letter-spacing: -0
 .xd-cap { fill: var(--sheet); stroke: var(--ink); stroke-width: 1.5; }
 .xd-bore { fill: var(--iris); stroke: var(--ink); stroke-width: 1.2; }
 .xd-axis { stroke: var(--iris-ink); stroke-width: 1.2; stroke-dasharray: 12 4 2 4; fill: none; }
-.x-links { display: grid; grid-template-rows: 1fr 1fr; align-items: center; padding: 0 10px; }
-.x-link { position: relative; display: flex; justify-content: center; padding-bottom: 14px; font-size: 0.82rem; color: var(--ink-2); }
-.x-link code { background: transparent !important; padding: 0 !important; font-weight: 600; }
+.x-branch { display: grid; grid-template-columns: minmax(120px, 1fr) minmax(0, 3fr); }
+.x-link { position: relative; align-self: center; margin: 0 10px; text-align: center; padding-bottom: 14px; font: 600 0.82rem/1.4 var(--mono); color: var(--ink-2); }
 .x-link::before { content: ""; position: absolute; left: 0; right: 8px; bottom: 6px; border-top: 1.5px solid var(--ink); }
 .x-link::after { content: ""; position: absolute; right: 0; bottom: 2px; border: 5px solid transparent; border-left: 9px solid var(--ink); border-right: 0; }
-.x-outs { display: grid; gap: 12px; }
 .x-step { background: var(--iris-soft); border-color: var(--iris); }
 .x-mesh { background: var(--mint-soft); border-color: var(--mint); display: grid; grid-template-columns: auto 1fr; column-gap: 16px; align-items: center; }
 .x-mesh .x-k { grid-column: 1 / -1; }
@@ -307,11 +305,11 @@ h3 { font: 650 1.04rem/1.32 var(--sans); margin: 0 0 0.55rem; letter-spacing: -0
 .x-tri { width: 92px; height: 30px; margin-top: 10px; }
 .x-tri path { fill: rgba(61, 227, 193, 0.35); stroke: var(--mint-ink); stroke-width: 1.2; stroke-linejoin: round; }
 @media (max-width: 760px) {
-  .exact-flow { grid-template-columns: minmax(0, 1fr); }
-  .x-links { grid-template-rows: none; grid-template-columns: 1fr 1fr; padding: 6px 0; }
-  .x-link { padding: 12px 0 12px 18px; justify-content: flex-start; }
-  .x-link::before { left: 6px; right: auto; top: 4px; bottom: 8px; border-top: 0; border-left: 1.5px solid var(--ink); }
-  .x-link::after { left: 1px; right: auto; bottom: 0; border: 5.5px solid transparent; border-top: 9px solid var(--ink); border-bottom: 0; }
+  .exact-flow, .x-branch { grid-template-columns: minmax(0, 1fr); }
+  .x-brep { grid-row: auto; }
+  .x-link { margin: 0; padding: 4px 0 8px; text-align: left; }
+  .x-link::before { content: "B-Rep → "; position: static; border: 0; }
+  .x-link::after { content: none; }
 }
 
 .cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
