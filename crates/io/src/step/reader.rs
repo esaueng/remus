@@ -653,7 +653,7 @@ use remus_topology::solid::{Solid, SolidId};
 use remus_topology::transaction::{AppendPath, run_append_only};
 use remus_topology::vertex::{Vertex, VertexId};
 use remus_topology::wire::{OrientedEdge, Wire, WireId};
-use remus_topology::{BodyClass, PeriodicWinding, Topology};
+use remus_topology::{BodyClass, PeriodicWinding, Topology, TopologyError};
 
 use crate::IoError;
 use crate::limits::{ImportLimits, ensure_input_size, ensure_limit};
@@ -4346,8 +4346,42 @@ impl<'a> StepBuilder<'a> {
         let shell = Shell::new(face_ids).map_err(|e| IoError::ParseError {
             reason: format!("failed to build shell from STEP: {e}"),
         })?;
+        if entity.kind == EntityKind::ClosedShell {
+            self.check_shell_edge_uses(shell_ref, &shell)?;
+        }
         let shell_id = self.topo.add_shell(shell);
         Ok(shell_id)
+    }
+
+    /// Distinct ADVANCED_FACEs can repeat the same bounds (#2252). Count
+    /// incident face sides in one pass over the shell's coedges. A seam
+    /// occupies both sides on one face. Repeating the same directed bound
+    /// within a face adds no incident face and remains a matter for bound
+    /// resolution. As before, separate unsewn edges can have just one use.
+    fn check_shell_edge_uses(&self, shell_ref: u64, shell: &Shell) -> Result<(), IoError> {
+        let mut uses = HashMap::new();
+        for &face_id in shell.faces() {
+            for &loop_id in self.topo.face(face_id)?.boundary_loops() {
+                for &coedge_id in self.topo.face_loop(loop_id)?.coedges() {
+                    let coedge = self.topo.coedge(coedge_id)?;
+                    let side = (face_id, coedge.is_forward());
+                    let sides = uses.entry(coedge.edge()).or_insert([None; 2]);
+                    if sides.contains(&Some(side)) {
+                        continue;
+                    }
+                    let Some(slot) = sides.iter_mut().find(|slot| slot.is_none()) else {
+                        return Err(TopologyError::NonManifold {
+                            reason: format!(
+                                "CLOSED_SHELL #{shell_ref} has more than two incident face sides on one edge"
+                            ),
+                        }
+                        .into());
+                    };
+                    *slot = Some(side);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Build a whole-sphere shell emitted as one `ADVANCED_FACE` on a

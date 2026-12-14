@@ -672,3 +672,79 @@ fn import_after_checkpoint_restore_is_atomic() {
     assert_eq!(after2.journal_len, before2.journal_len);
     assert_eq!(after2.volumes, before2.volumes);
 }
+
+// #2252: copy an entire ADVANCED_FACE under a fresh id. The shell's face
+// references are distinct, but the copy reuses all the original's bounds.
+fn duplicate_shell_face(step: &str) -> String {
+    let shell = step
+        .lines()
+        .rfind(|line| line.contains("CLOSED_SHELL("))
+        .unwrap();
+    let first = shell
+        .rsplit_once('(')
+        .unwrap()
+        .1
+        .split([',', ')'])
+        .next()
+        .unwrap()
+        .trim();
+    let face = step
+        .lines()
+        .find(|line| {
+            line.split_once('=')
+                .is_some_and(|(id, _)| id.trim() == first)
+        })
+        .unwrap();
+    let definition = face.split_once('=').unwrap().1;
+    assert!(definition.contains("ADVANCED_FACE("));
+    let shell_start = shell.strip_suffix("));").unwrap();
+    step.replace(
+        shell,
+        &format!("#90001={definition}\n{shell_start},#90001));"),
+    )
+}
+
+fn check_duplicate_shell_face(step: &str, expected_solids: usize) {
+    use remus_io::step::read_step_with_report;
+    use remus_operations::validate::validate_solid;
+
+    let mut control = Topology::new();
+    let clean = read_step_with_report(step, &mut control).unwrap();
+    assert_eq!(clean.solids().len(), expected_solids);
+    assert!(clean.diagnostics().is_empty(), "{:?}", clean.diagnostics());
+    for &solid in clean.solids() {
+        let validation = validate_solid(&control, solid).unwrap();
+        assert!(validation.is_valid(), "{:?}", validation.issues);
+    }
+
+    let (mut topo, solids) = seeded_doc(1);
+    let before = capture_state(&topo, &solids);
+    let malformed = duplicate_shell_face(step);
+    let error = read_step_with_report(&malformed, &mut topo).unwrap_err();
+    assert!(
+        matches!(&error, IoError::Topology(remus_topology::TopologyError::NonManifold { reason })
+        if reason.contains("CLOSED_SHELL #")),
+        "{error}"
+    );
+    assert_state_unchanged(&topo, &solids, &before, "duplicate shell face");
+}
+
+#[test]
+fn duplicate_box_face_is_rejected_atomically() {
+    check_duplicate_shell_face(&box_step(2.0, 3.0, 4.0), 1);
+    let (source, solids) = seeded_doc(2);
+    check_duplicate_shell_face(&remus_io::step::write_step(&source, &solids).unwrap(), 2);
+}
+
+#[test]
+fn duplicate_torus_band_is_rejected_atomically() {
+    check_duplicate_shell_face(include_str!("data/mambo_b12_period_winding_torus.step"), 1);
+}
+
+#[test]
+fn duplicate_full_torus_face_cannot_share_a_seam() {
+    // The two directions of each seam already belong to the same face.
+    let mut source = Topology::new();
+    let torus = remus_operations::primitives::make_torus(&mut source, 3.0, 1.0, 8).unwrap();
+    check_duplicate_shell_face(&remus_io::step::write_step(&source, &[torus]).unwrap(), 1);
+}
