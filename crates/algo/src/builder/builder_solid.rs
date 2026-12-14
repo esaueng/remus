@@ -1933,18 +1933,29 @@ fn revolved_strip_uv_polygon(topo: &Topology, face: &Face) -> Option<Vec<Point2>
 /// curvature and wire winding.
 ///
 /// `signed_volume_of_shell` signs each face by its surface normal but integrates
-/// the magnitude over the outer-wire CORNER vertices only — a fan that
+/// the magnitude over CORNER vertices only — a fan that
 /// under-samples (and can sign-flip) a doubly-curved band whose corners barely
 /// bound the wrapped surface (the torus−box notch band reads negative despite
-/// being outward). This computes the divergence-theorem flux `∮ P · n dA` per
-/// face with a curvature-aware quadrature — a planar face from its corner fan
-/// (exact), a curved face from a `(u, v)` GRID over its boundary's parameter box
+/// being outward). This computes the divergence-theorem flux `∮ (P − r) · n dA` per
+/// face with a curvature-aware quadrature — a planar face from its wire areas,
+/// a curved face from a `(u, v)` GRID over its boundary's parameter box
 /// with the local area element `|∂P/∂u × ∂P/∂v|` — so a wrapped band integrates
 /// correctly. A closed outward shell yields a positive total (≈ 3·Volume); a
 /// genuinely inward-oriented lone shell (a Cut leaving only a cavity component)
 /// yields negative and is still rejected. Returns `None` when no face yields a
 /// usable contribution so the caller falls back to the volume sign.
 fn shell_is_outward_oriented(topo: &Topology, faces: &[FaceId]) -> Option<bool> {
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    // A sampled pocket rim and its adjoining wall may not match exactly.
+    // Read them about the shell so that the residual cannot grow with placement.
+    let reference = if has_holed_plane(topo, faces) {
+        shell_boundary_samples(topo, faces)
+            .first()
+            .copied()
+            .unwrap_or(origin)
+    } else {
+        origin
+    };
     let mut flux = 0.0_f64;
     let mut any = false;
     let trace = std::env::var("BK_FLUX").is_ok();
@@ -1953,54 +1964,14 @@ fn shell_is_outward_oriented(topo: &Topology, faces: &[FaceId]) -> Option<bool> 
         let flux_before = if trace { flux } else { 0.0 };
         let Ok(face) = topo.face(fid) else { continue };
         let surface = face.surface();
-        if let Some(contribution) =
-            spherical_hemisphere_flux(topo, face, Point3::new(0.0, 0.0, 0.0))
-        {
+        if let Some(contribution) = spherical_hemisphere_flux(topo, face, reference) {
             flux += contribution;
             any = true;
         } else if let FaceSurface::Plane { .. } = surface {
-            // Planar: corner fan from sampled boundary points is exact.
-            let Ok(wire) = topo.wire(face.outer_wire()) else {
+            let Some(contribution) = sampled_planar_face_flux(topo, face, reference) else {
                 continue;
             };
-            let mut pts: Vec<Point3> = Vec::new();
-            for oe in wire.edges() {
-                let Ok(edge) = topo.edge(oe.edge()) else {
-                    continue;
-                };
-                let (Ok(sv), Ok(ev)) = (topo.vertex(edge.start()), topo.vertex(edge.end())) else {
-                    continue;
-                };
-                let (sp, ep) = (sv.point(), ev.point());
-                let Ok((lo, hi)) = edge.strict_domain() else {
-                    continue;
-                };
-                for k in 0..4 {
-                    let f = f64::from(k) / 4.0;
-                    let f = if oe.is_forward() { f } else { 1.0 - f };
-                    pts.push(edge.curve().evaluate_with_endpoints(
-                        (hi - lo).mul_add(f, lo),
-                        sp,
-                        ep,
-                    ));
-                }
-            }
-            if pts.len() < 3 {
-                continue;
-            }
-            let centroid = {
-                let n = pts.len() as f64;
-                let mut c = Vec3::new(0.0, 0.0, 0.0);
-                for p in &pts {
-                    c += Vec3::new(p.x(), p.y(), p.z());
-                }
-                Point3::new(c.x() / n, c.y() / n, c.z() / n)
-            };
-            let Some(normal) = face_normal_at(topo, fid, centroid) else {
-                continue;
-            };
-            let area = newell_normal(&pts).length() * 0.5;
-            flux += area * Vec3::new(centroid.x(), centroid.y(), centroid.z()).dot(normal);
+            flux += contribution;
             any = true;
         } else {
             // Curved: integrate over the boundary's (u, v) parameter box.
@@ -2083,7 +2054,7 @@ fn shell_is_outward_oriented(topo: &Topology, faces: &[FaceId]) -> Option<bool> 
                     if reversed {
                         n = -n;
                     }
-                    flux += da * Vec3::new(p.x(), p.y(), p.z()).dot(n);
+                    flux += da * about(p, reference).dot(n);
                     any = true;
                 }
             }
@@ -2107,6 +2078,48 @@ fn shell_is_outward_oriented(topo: &Topology, faces: &[FaceId]) -> Option<bool> 
         );
     }
     Some(flux > 0.0)
+}
+
+fn has_holed_plane(topo: &Topology, faces: &[FaceId]) -> bool {
+    faces.iter().any(|&fid| {
+        topo.face(fid).is_ok_and(|face| {
+            matches!(face.surface(), FaceSurface::Plane { .. }) && !face.inner_wires().is_empty()
+        })
+    })
+}
+
+/// The sampled reading used when a curved shell needs the fallback flux.
+/// Take out the pocket mouth by area even if its wire has the same winding.
+fn sampled_planar_face_flux(topo: &Topology, face: &Face, reference: Point3) -> Option<f64> {
+    let wire_area = |id| {
+        let mut points = Vec::new();
+        for oe in topo.wire(id).ok()?.edges() {
+            let edge = topo.edge(oe.edge()).ok()?;
+            let sp = topo.vertex(edge.start()).ok()?.point();
+            let ep = topo.vertex(edge.end()).ok()?.point();
+            let (lo, hi) = edge.strict_domain().ok()?;
+            for k in 0..4 {
+                let f = f64::from(k) / 4.0;
+                let f = if oe.is_forward() { f } else { 1.0 - f };
+                points.push(
+                    edge.curve()
+                        .evaluate_with_endpoints((hi - lo).mul_add(f, lo), sp, ep),
+                );
+            }
+        }
+        let &anchor = points.first()?;
+        let area = points[1..]
+            .windows(2)
+            .map(|pair| (pair[0] - anchor).cross(pair[1] - anchor) * 0.5)
+            .fold(Vec3::new(0.0, 0.0, 0.0), |sum, triangle| sum + triangle);
+        Some((area.length(), anchor))
+    };
+    let normal = face.effective_plane_normal()?;
+    let (mut area, anchor) = wire_area(face.outer_wire())?;
+    for &inner in face.inner_wires() {
+        area -= wire_area(inner)?.0;
+    }
+    (area > 0.0).then(|| area * about(anchor, reference).dot(normal))
 }
 
 /// `p - reference` as a vector, component by component, so the model origin
@@ -2185,7 +2198,7 @@ fn perform_areas(topo: &Topology, shells: &[Vec<FaceId>]) -> (Vec<Vec<FaceId>>, 
         let fan = corner_fan(topo, shell);
         let signed_vol = fan.volume;
 
-        // `signed_volume_of_shell` integrates over the outer-wire CORNER vertices
+        // `signed_volume_of_shell` integrates over the CORNER vertices
         // only, so it can sign-flip a doubly-curved band whose corners barely
         // bound the wrapped surface (the torus−box notch band reads negative
         // despite being outward). For a LONE shell — the result's outer boundary,
@@ -2197,7 +2210,8 @@ fn perform_areas(topo: &Topology, shells: &[Vec<FaceId>]) -> (Vec<Vec<FaceId>>, 
         // as a separate negative-volume cavity shell).
         //
         // Among several shells, a corner fan that is not a closed surface
-        // cannot split them. A face with fewer than three distinct corners (a
+        // cannot split them. A lone shell with a curved pocket rim can also
+        // leave a gap in the fan. A face with fewer than three distinct corners (a
         // full-turn wall between two rims, a disc inside one circle, a whole
         // torus or sphere) is missing from the fan. With every face missing
         // the fan reads zero whatever the orientation, and `>= 0.0` filed a
@@ -2215,7 +2229,7 @@ fn perform_areas(topo: &Topology, shells: &[Vec<FaceId>]) -> (Vec<Vec<FaceId>>, 
         // returns the blank uncut. A shell that is not closed, one that is
         // inconsistently oriented, or one the covered reading does not
         // decide keeps the rules below.
-        let centred = if shells.len() > 1
+        let centred = if (shells.len() > 1 || fan.has_holed_plane)
             && fan.is_unreliable(topo, shell)
             && shell_is_closed(topo, shell)
             && shell_orientation_is_consistent(topo, shell)
@@ -2320,7 +2334,7 @@ const OPEN_FAN_AREA: f64 = 1e-6;
 
 /// What the corner fan of [`signed_volume_of_shell`] read from a shell.
 struct CornerFan {
-    /// The signed volume about the model origin.
+    /// The signed volume, taken about a point on closed fans and pocketed shells.
     volume: f64,
     /// The sum of the fan polygons' oriented vector areas. Zero for a closed
     /// surface; otherwise `volume` changes by a third of its dot product with
@@ -2328,16 +2342,21 @@ struct CornerFan {
     vector_area: Vec3,
     /// The sum of the fan polygons' areas.
     area: f64,
+    /// A planar inner wire can leave a gap if it contains curved edges.
+    has_holed_plane: bool,
 }
 
 impl CornerFan {
+    fn is_open(&self) -> bool {
+        self.vector_area.length() > OPEN_FAN_AREA * self.area
+    }
+
     /// Whether the fan's volume says nothing reliable about the shell's
     /// orientation: it read no volume (zero, or rounding of zero at the
     /// shell's size, see [`BLIND_FAN_VOLUME`]), or its polygons do not close
-    /// (see [`OPEN_FAN_AREA`]), so the volume depends on where the body
-    /// lies.
+    /// (see [`OPEN_FAN_AREA`]), so the volume depends on the reference.
     fn is_unreliable(&self, topo: &Topology, faces: &[FaceId]) -> bool {
-        if self.volume == 0.0 || self.vector_area.length() > OPEN_FAN_AREA * self.area {
+        if self.volume == 0.0 || self.is_open() {
             return true;
         }
         let span = SampleBox::of(&shell_boundary_samples(topo, faces)).map_or(0.0, |b| b.span());
@@ -2464,11 +2483,9 @@ fn shell_orientation_about_centre(topo: &Topology, faces: &[FaceId]) -> Option<b
 /// number of samples reads a curve whose knot spans crowd a quarter turn
 /// into a sliver of its parameter.
 ///
-/// [`shell_is_outward_oriented`] reads any face, a planar one from its outer
-/// wire alone and a curved one over the parameter box of its boundary
-/// samples. What that misses or adds is a patch of surface the shell does not
-/// have: a pocket's mouth read as closed, a wall read without its holes. Such
-/// a patch on a side that faces the reference turns the sign of the total.
+/// [`shell_is_outward_oriented`] samples planar wires and uses the parameter
+/// box of boundary samples on curved faces. The samples can miss a patch or
+/// fill a trim the shell does not have, changing the sign of the total.
 fn covered_shell_flux(topo: &Topology, faces: &[FaceId], reference: Point3) -> Option<f64> {
     let mut flux = 0.0;
     for &fid in faces {
@@ -2838,95 +2855,91 @@ fn newell_normal(verts: &[Point3]) -> Vec3 {
 /// Positive = outward-oriented normals (growth shell).
 /// Negative = inward-oriented normals (hole shell).
 ///
-/// Each face's fan-triangulation contribution is oriented by the face's actual
-/// geometric surface normal (which already accounts for `is_reversed`), not by
-/// the raw outer-wire winding. The two agree for solids built with a
-/// CCW-against-the-outward-normal convention (e.g. `make_box`), but diverge for
-/// equally valid solids whose wires were wound the other way (e.g. a profile
-/// extruded *opposite* its face normal). Trusting the wire winding alone made
-/// such a solid read as negative volume, so every shell of a fuse that
-/// consumed it got misclassified as a hole and assembly failed. Anchoring the
-/// sign to the surface normal makes the classifier construction-independent.
+/// Orient each fan by the face's effective geometric normal so the sign is
+/// independent of how the wires were wound. Planar inner wires subtract from
+/// the face.
 fn signed_volume_of_shell(topo: &Topology, faces: &[FaceId]) -> f64 {
     corner_fan(topo, faces).volume
 }
 
 /// [`signed_volume_of_shell`] with what the fan's polygons add up to.
 fn corner_fan(topo: &Topology, faces: &[FaceId]) -> CornerFan {
-    let mut volume = 0.0;
-    let mut vector_area = Vec3::new(0.0, 0.0, 0.0);
-    let mut area = 0.0;
+    let mut fan = CornerFan {
+        volume: 0.0,
+        vector_area: Vec3::new(0.0, 0.0, 0.0),
+        area: 0.0,
+        has_holed_plane: false,
+    };
+    let mut reference = None;
 
     for &fid in faces {
         let Ok(face) = topo.face(fid) else { continue };
-        let Ok(wire) = topo.wire(face.outer_wire()) else {
-            continue;
+        let planar_normal = face.effective_plane_normal();
+        // The fan can subtract planar holes by their corner polygons. Inner
+        // wires on a curved face do not generally bound a coplanar patch.
+        let holes = if planar_normal.is_some() {
+            face.inner_wires()
+        } else {
+            &[]
         };
-
-        let mut verts = Vec::new();
-        for oe in wire.edges() {
-            let Ok(edge) = topo.edge(oe.edge()) else {
+        fan.has_holed_plane |= !holes.is_empty();
+        for (index, id) in std::iter::once(face.outer_wire())
+            .chain(holes.iter().copied())
+            .enumerate()
+        {
+            let Ok(wire) = topo.wire(id) else {
                 continue;
             };
-            let vid = oe.oriented_start(edge);
-            if let Ok(v) = topo.vertex(vid) {
-                verts.push(v.point());
+            let verts: Vec<_> = wire
+                .edges()
+                .iter()
+                .filter_map(|oe| {
+                    let edge = topo.edge(oe.edge()).ok()?;
+                    Some(topo.vertex(oe.oriented_start(edge)).ok()?.point())
+                })
+                .collect();
+            let [anchor, rest @ ..] = verts.as_slice() else {
+                continue;
+            };
+            if rest.len() < 2 {
+                continue;
             }
-        }
 
-        if verts.len() < 3 {
-            continue;
-        }
-
-        // Sign the contribution by the face's outward geometric normal rather
-        // than the wire winding. Use the wire's centroid as the projection
-        // point so curved-surface normals are evaluated near the face interior.
-        let centroid = {
-            let mut c = Vec3::new(0.0, 0.0, 0.0);
-            for v in &verts {
-                c = Vec3::new(c.x() + v.x(), c.y() + v.y(), c.z() + v.z());
+            let mut polygon = Vec3::new(0.0, 0.0, 0.0);
+            for pair in rest.windows(2) {
+                let triangle = (pair[0] - *anchor).cross(pair[1] - *anchor) * 0.5;
+                polygon += triangle;
+                fan.area += triangle.length();
             }
-            let inv = 1.0 / verts.len() as f64;
-            Point3::new(c.x() * inv, c.y() * inv, c.z() * inv)
-        };
-        let wound_normal = newell_normal(&verts);
-        let sign = match face_normal_at(topo, fid, centroid) {
-            // Flip when the wire winds opposite the outward normal so the
-            // fan tets are consistent with the divergence-theorem convention.
-            Some(outward) if wound_normal.dot(outward) < 0.0 => -1.0,
-            Some(_) => 1.0,
-            // No geometric normal available (degenerate face): fall back to the
-            // legacy is_reversed sign.
-            None => {
-                if face.is_reversed() {
-                    -1.0
-                } else {
-                    1.0
-                }
+            let outward = planar_normal.or_else(|| {
+                // Evaluate curved-surface normals near the face interior.
+                let sum = rest
+                    .iter()
+                    .fold(Vec3::new(0.0, 0.0, 0.0), |sum, &p| sum + (p - *anchor));
+                face_normal_at(topo, fid, *anchor + sum * (1.0 / verts.len() as f64))
+            });
+            let opposite =
+                outward.map_or_else(|| face.is_reversed(), |normal| polygon.dot(normal) < 0.0);
+            let is_hole = index > 0;
+            if opposite ^ is_hole {
+                polygon = -polygon;
             }
-        };
-        let v0 = verts[0];
-        for i in 1..verts.len() - 1 {
-            let v1 = verts[i];
-            let v2 = verts[i + 1];
-            // Signed volume of tetrahedron with the origin as apex.
-            volume += sign
-                * (v0.x() * (v1.y() * v2.z() - v2.y() * v1.z())
-                    + v1.x() * (v2.y() * v0.z() - v0.y() * v2.z())
-                    + v2.x() * (v0.y() * v1.z() - v1.y() * v0.z()));
-            // The fan triangle's vector area, from its edges so that it does
-            // not lose digits to the body's distance from the origin.
-            let triangle = (v1 - v0).cross(v2 - v0) * 0.5;
-            vector_area += triangle * sign;
-            area += triangle.length();
+            // Factoring the triple product through the vector area avoids
+            // multiplying world coordinates together.
+            let centre = *reference.get_or_insert(*anchor);
+            fan.volume += (*anchor - centre).dot(polygon);
+            fan.vector_area += polygon;
         }
     }
 
-    CornerFan {
-        volume: volume / 6.0,
-        vector_area,
-        area,
+    if let Some(centre) = reference.filter(|_| fan.is_open() && !fan.has_holed_plane) {
+        // Keep the historical origin-anchored reading for open fans without
+        // planar holes. A pocket whose curved rim leaves the fan open is read
+        // locally so the gap contributes the same error at any placement.
+        fan.volume += about(centre, Point3::new(0.0, 0.0, 0.0)).dot(fan.vector_area);
     }
+    fan.volume /= 3.0;
+    fan
 }
 
 // ── Phase 4 ──────────────────────────────────────────────────────────

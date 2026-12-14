@@ -11110,10 +11110,10 @@ fn solid_fingerprint(topo: &Topology, solid: SolidId) -> Fingerprint {
     )
 }
 
-/// Bit-identity pin for the ray-cast vote loop's exact work reductions (the
-/// planar polygon gate and the shared plane evaluation): every workload above
-/// must produce the same solid, bit for bit, as the classifier did before
-/// them. The expected values were recorded on that earlier classifier.
+/// Bit-identity pins for the ray-cast vote loop's planar polygon gate and
+/// shared plane evaluation. The topology pins come from the earlier
+/// classifier. The two perforated volumes include the roundoff change from
+/// taking each planar wire's Green integral about a local point (#2295).
 #[test]
 fn raycast_vote_workloads_keep_their_fingerprints() {
     let expected: [(&str, Fingerprint); 4] = [
@@ -11134,7 +11134,7 @@ fn raycast_vote_workloads_keep_their_fingerprints() {
                 1104,
                 736,
                 5_647_678_859_729_609_957,
-                4_679_920_022_395_773_900,
+                4_679_920_022_395_773_910,
             ),
         ),
         (
@@ -11154,7 +11154,7 @@ fn raycast_vote_workloads_keep_their_fingerprints() {
                 444,
                 296,
                 10_590_237_501_849_657_077,
-                4_647_371_415_974_764_874,
+                4_647_371_415_974_764_872,
             ),
         ),
     ];
@@ -11162,7 +11162,24 @@ fn raycast_vote_workloads_keep_their_fingerprints() {
         .iter()
         .map(|&(name, run)| {
             let (topo, solid) = run();
-            (name, solid_fingerprint(&topo, solid))
+            let fingerprint = solid_fingerprint(&topo, solid);
+            // Every square cut is interior and disjoint. The slab's
+            // remaining area times its thickness gives an independent volume.
+            let exact_volume = match name {
+                "honeycomb_c91" => {
+                    Some(10.0 * (100.0_f64.powi(2) - 91.0 * (3.0 * 1.732_f64).powi(2)))
+                }
+                "perforated_36" => Some(2.0 * ((7.0 * 2.4_f64).powi(2) - 36.0)),
+                _ => None,
+            };
+            if let Some(exact_volume) = exact_volume {
+                let measured = f64::from_bits(fingerprint.4);
+                assert!(
+                    (measured - exact_volume).abs() <= 1e-14 * exact_volume,
+                    "{name}: measured {measured}, expected {exact_volume}"
+                );
+            }
+            (name, fingerprint)
         })
         .collect();
     assert_eq!(got.as_slice(), expected.as_slice());

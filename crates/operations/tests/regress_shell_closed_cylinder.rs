@@ -318,22 +318,26 @@ fn the_open_cup_is_unchanged() {
 }
 
 /// Far from the origin the cap area was lost to cancellation: r5 h10 at
-/// (1e9, -1e9, 5e8) refused while the same body built at 1e6. The hollow is
-/// measured after moving it back near the origin, because `solid_volume` of
-/// a hollow drifts with placement on its own (#2295). Coordinates near 1e9
-/// carry a 1.2e-7 ulp, 2.4e-8 of the radius, so the volume is held to 1e-7.
+/// (1e9, -1e9, 5e8) refused while the same body built at 1e6. Measure the
+/// hollow where it was built to catch the volume drift in #2295. Coordinates
+/// near 1e9 carry a 1.2e-7 ulp, 2.4e-8 of the radius, so the volume is held to
+/// 1e-7 relative.
 /// Turned as well as moved that far, the cavity wall's miter misses its
 /// carrier by more than the 1e-7 bound before this pass runs, as on `main`,
 /// so the turned body is placed at 1e6.
 #[test]
 fn a_cylinder_far_from_the_origin_hollows_and_still_refuses_its_folds() {
-    let placements = [[1e9, -1e9, 5e8, 0.0], [1e6, -1e6, 5e5, 1.0]];
+    let placements = [
+        [1e9, -1e9, 5e8, 0.0],
+        [1e8, -1e8, 5e7, 0.0],
+        [1e7, -1e7, 5e6, 0.0],
+        [1e6, -1e6, 5e5, 0.0],
+        [1e6, -1e6, 5e5, 1.0],
+    ];
     for (i, [x, y, z, turn]) in placements.into_iter().enumerate() {
         let m = Mat4::translation(x, y, z)
             * Mat4::rotation_x(0.7 * turn)
             * Mat4::rotation_z(-1.1 * turn);
-        // Back near the origin by the translation alone: volume ignores the turn.
-        let home = Mat4::translation(-x, -y, -z);
         let what = format!("r5 h10 t1 placement {i}");
         let mut topo = Topology::new();
         let c = make_cylinder(&mut topo, 5.0, 10.0).unwrap();
@@ -342,13 +346,23 @@ fn a_cylinder_far_from_the_origin_hollows_and_still_refuses_its_folds() {
         assert_eq!(census(&topo, hollow), (4, 2, 0), "{what}");
         let errors = strict_errors_beyond_disconnection(&topo, hollow);
         assert!(errors.is_empty(), "{what}: {errors:?}");
-        transform_solid(&mut topo, hollow, &home).unwrap();
         let expected = hollow_volume(5.0, 10.0, 1.0);
         let v = solid_volume(&topo, hollow, 1e-4).unwrap();
         assert!(
             (v - expected).abs() < 1e-7 * expected,
             "{what}: volume {v} vs {expected}"
         );
+        for (point, expected) in [
+            (Point3::new(0.0, 0.0, 5.0), PointClassification::Outside),
+            (Point3::new(4.5, 0.0, 5.0), PointClassification::Inside),
+            (Point3::new(0.0, 0.0, 0.5), PointClassification::Inside),
+        ] {
+            assert_eq!(
+                classify(&topo, hollow, m.mul_point(point)),
+                expected,
+                "{what}: {point:?}"
+            );
+        }
 
         for (r, h, t) in [(5.0, 4.0, 2.5), (5.0, 10.0, 5.0)] {
             let what = format!("r{r} h{h} t{t} placement {i}");
