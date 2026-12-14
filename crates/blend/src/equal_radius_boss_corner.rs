@@ -664,46 +664,7 @@ fn smooth_target(frame: CornerFrame, boss_radius: f64, radius: f64) -> f64 {
 /// refined by golden section beside it.
 fn equal_fold_measure(boss_radius: f64, radius: f64) -> f64 {
     const GRID: u32 = 2048;
-    let r = radius;
-    let measure = |t: f64| -> f64 {
-        let w = FRAC_PI_2;
-        let (sin, cos) = ((t - 1.0) * w).sin_cos();
-        let offset = boss_radius + r;
-        let y = r.mul_add(2.0 * sin, r);
-        let z = 2.0 * r * cos;
-        let x = offset.mul_add(offset, -y * y).sqrt();
-        let (dy, dz) = (2.0 * r * cos * w, -2.0 * r * sin * w);
-        let dx = -y * dy / x;
-        let (ddy, ddz) = (-2.0 * r * sin * w * w, -2.0 * r * cos * w * w);
-        // x² + y² = (R + r)², differentiated twice.
-        let ddx = -dx.mul_add(dx, dy.mul_add(dy, y * ddy)) / x;
-        let (d1, d2) = (Vec3::new(dx, dy, dz), Vec3::new(ddx, ddy, ddz));
-        let speed = d1.length();
-        let Ok(tangent) = d1.normalize() else {
-            return f64::INFINITY;
-        };
-        let curvature = d1.cross(d2).length() / (speed * speed * speed);
-        let Ok(normal) = (d2 - tangent * d2.dot(tangent)).normalize() else {
-            // A straight stretch of spine cannot fold.
-            return 0.0;
-        };
-        let centre = Vec3::new(x, y, z);
-        let boss = boss_radius / offset;
-        let (Ok(a), Ok(b)) = (
-            (Vec3::new(x * boss, y * boss, z) - centre).normalize(),
-            (Vec3::new(x, r.mul_add(sin, r), r * cos) - centre).normalize(),
-        ) else {
-            return f64::INFINITY;
-        };
-        let turn = a.cross(b);
-        let inside = a.cross(normal).dot(turn) >= 0.0 && normal.cross(b).dot(turn) >= 0.0;
-        let along = if inside {
-            1.0
-        } else {
-            a.dot(normal).max(b.dot(normal))
-        };
-        r * curvature * along
-    };
+    let measure = |t: f64| fold_measure_at(boss_radius, radius, t);
     let step = 1.0 / f64::from(GRID);
     let mut best = (f64::NEG_INFINITY, 0.0);
     for i in 0..=GRID {
@@ -727,6 +688,48 @@ fn equal_fold_measure(boss_radius: f64, radius: f64) -> f64 {
         }
     }
     best.0.max(measure(f64::midpoint(lo, hi)))
+}
+
+/// `r κ (d · N)`'s largest over the equal corner's section at `t`
+/// ([`equal_fold_measure`]).
+fn fold_measure_at(boss_radius: f64, r: f64, t: f64) -> f64 {
+    let w = FRAC_PI_2;
+    let (sin, cos) = ((t - 1.0) * w).sin_cos();
+    let offset = boss_radius + r;
+    let y = r.mul_add(2.0 * sin, r);
+    let z = 2.0 * r * cos;
+    let x = offset.mul_add(offset, -y * y).sqrt();
+    let (dy, dz) = (2.0 * r * cos * w, -2.0 * r * sin * w);
+    let dx = -y * dy / x;
+    let (ddy, ddz) = (-2.0 * r * sin * w * w, -2.0 * r * cos * w * w);
+    // x² + y² = (R + r)², differentiated twice.
+    let ddx = -dx.mul_add(dx, dy.mul_add(dy, y * ddy)) / x;
+    let (d1, d2) = (Vec3::new(dx, dy, dz), Vec3::new(ddx, ddy, ddz));
+    let speed = d1.length();
+    let Ok(tangent) = d1.normalize() else {
+        return f64::INFINITY;
+    };
+    let curvature = d1.cross(d2).length() / (speed * speed * speed);
+    let Ok(normal) = (d2 - tangent * d2.dot(tangent)).normalize() else {
+        // A straight stretch of spine cannot fold.
+        return 0.0;
+    };
+    let centre = Vec3::new(x, y, z);
+    let boss = boss_radius / offset;
+    let (Ok(a), Ok(b)) = (
+        (Vec3::new(x * boss, y * boss, z) - centre).normalize(),
+        (Vec3::new(x, r.mul_add(sin, r), r * cos) - centre).normalize(),
+    ) else {
+        return f64::INFINITY;
+    };
+    let turn = a.cross(b);
+    let inside = a.cross(normal).dot(turn) >= 0.0 && normal.cross(b).dot(turn) >= 0.0;
+    let along = if inside {
+        1.0
+    } else {
+        a.dot(normal).max(b.dot(normal))
+    };
+    r * curvature * along
 }
 
 /// The corner's carrier. Equal radii take the smooth patch (cubic Hermite

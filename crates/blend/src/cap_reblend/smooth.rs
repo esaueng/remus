@@ -23,13 +23,16 @@
 //! there must lie on the circle of the first section's radius through its
 //! contacts, and the carrier's normal must pass through that circle's
 //! centre at both contacts and between them, within tolerances scaled by
-//! the target the carrier was fitted to. A carrier of one radius whose
+//! the target the carrier was fitted to. A carrier is also refused where it
+//! folds, by the builder's own measure read from its derivatives, and where
+//! its target is too large against its radius for these checks to tell it
+//! from a cone. A carrier of one radius whose
 //! normals all meet the section centres is the pipe about those centres,
 //! the rolling ball's surface; anything else is refused.
 
 use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::nurbs::surface::NurbsSurface;
-use remus_math::vec::Point3;
+use remus_math::vec::{Point3, Vec3};
 
 use super::refusal;
 use crate::BlendError;
@@ -53,6 +56,13 @@ const NORMAL_TOLERANCE: f64 = 1e-3;
 /// fitted at (1e5, 1e5, 1e5), where rounding sets the target near 1e-6,
 /// leans by up to 1.7e-3, about 8 targets over its radius.
 const NORMAL_PER_TARGET: f64 = 40.0;
+/// The largest normal allowance a carrier may need: one whose target is so
+/// large against its radius that it would need more cannot be told from a
+/// cone (both checks stop discriminating as the allowance nears one), so
+/// it is refused rather than read.
+const NORMAL_LIMIT: f64 = 1e-2;
+/// Golden-section steps refining the carrier's least fold margin.
+const FOLD_REFINE: u32 = 40;
 /// Points checked across each section.
 const SECTION_SAMPLES: u32 = 8;
 /// Interior sections verified in each carrier span, as the fit samples it:
@@ -181,36 +191,77 @@ fn snapped(
 }
 
 /// Refuses unless `surface`'s own section at `section.t` lies on `section`
-/// within `tolerance` and its normal passes through `section`'s centre.
+/// within `tolerance` and its normal passes through `section`'s centre;
+/// returns the section's fold margin.
+///
+/// The margin is the least of `1 - r k (d . N)` over the section's arc, the
+/// pipe's regularity factor (`k` the spine's curvature, `N` its principal
+/// normal, `d` the unit radius): it is the carrier's `v` rate along the
+/// section's axis over that rate at the spine, affine in `d`, so its value
+/// at both contacts and the middle gives it across the arc. A pipe folds
+/// where it reaches zero; the builder refuses such corners by the same
+/// measure in closed form.
 fn verify(
     surface: &NurbsSurface,
     section: &CircSection,
     (tolerance, lean): (f64, f64),
-) -> Result<(), BlendError> {
+) -> Result<f64, BlendError> {
     let axis = (section.p1 - section.center)
         .cross(section.p2 - section.center)
         .normalize()?;
+    let mut rates = [(Vec3::new(0.0, 0.0, 0.0), 0.0); 3];
     for k in 0..=SECTION_SAMPLES {
         let u = f64::from(k) / f64::from(SECTION_SAMPLES);
         let offset = surface.evaluate(u, section.t) - section.center;
         let height = offset.dot(axis);
-        let planar = (offset - axis * height).length();
-        let off = (planar - section.radius).hypot(height);
+        let planar = offset - axis * height;
+        let off = (planar.length() - section.radius).hypot(height);
         if off.is_nan() || off > tolerance {
             return Err(refusal(
                 "smooth cap corner section leaves its rolling circle",
             ));
         }
         if k % 4 == 0 {
-            let normal = surface.normal(u, section.t)?.normalize()?;
+            let partials = surface.derivatives(u, section.t, 1);
+            let normal = partials[1][0].cross(partials[0][1]).normalize()?;
             if normal.cross(offset.normalize()?).length() > lean {
                 return Err(refusal(
                     "smooth cap corner normal leaves its rolling section",
                 ));
             }
+            rates[(k / 4) as usize] = (planar.normalize()?, partials[0][1].dot(axis));
         }
     }
-    Ok(())
+    // The rate g(d) = a + b . d through the three samples, in the section's
+    // plane (x along the first contact).
+    let [(x_axis, g0), (d1, g1), (d2, g2)] = rates;
+    let y_axis = axis.cross(x_axis);
+    let (x1, y1, x2, y2) = (
+        d1.dot(x_axis),
+        d1.dot(y_axis),
+        d2.dot(x_axis),
+        d2.dot(y_axis),
+    );
+    // Rows (1, x, y): (1, 1, 0), (1, x1, y1), (1, x2, y2).
+    let det = (x1 - 1.0).mul_add(y2, -(x2 - 1.0) * y1);
+    let bx = ((g1 - g0) * y2 - (g2 - g0) * y1) / det;
+    let by = ((x1 - 1.0) * (g2 - g0) - (x2 - 1.0) * (g1 - g0)) / det;
+    let a = g0 - bx;
+    // The least of g / a over the arc, which runs from angle 0 to `end`
+    // about the axis: at `-b / a` where that points into it, else at the
+    // nearer contact.
+    let (bx, by) = (bx / a, by / a);
+    let end = y2.atan2(x2);
+    let toward = (-by).atan2(-bx);
+    let margin = if (0.0..=end).contains(&toward) {
+        1.0 - bx.hypot(by)
+    } else {
+        (g0 / a).min(g2 / a)
+    };
+    if margin.is_nan() {
+        return Err(refusal("smooth cap corner has a degenerate section"));
+    }
+    Ok(margin)
 }
 
 /// The ruled station read of a smooth corner carrier, or `None` when
@@ -255,17 +306,49 @@ pub(super) fn ruled_read(surface: &NurbsSurface) -> Result<Option<NurbsSurface>,
         ],
         radius,
     );
-    let limits = (
-        SECTION_TOLERANCE * target,
-        NORMAL_TOLERANCE.max(NORMAL_PER_TARGET * target / radius),
-    );
-    // Every span verified at its stations and inside, as the fit sampled it.
+    let lean = NORMAL_TOLERANCE.max(NORMAL_PER_TARGET * target / radius);
+    if lean.is_nan() || lean > NORMAL_LIMIT {
+        return Err(refusal(
+            "smooth cap corner is too small against its tolerance to verify",
+        ));
+    }
+    let limits = (SECTION_TOLERANCE * target, lean);
+    let margin_at = |v: f64| -> Result<f64, BlendError> {
+        let (start, apex, end, _) = rows.at(v);
+        verify(surface, &snapped(start, apex, end, radius, v)?, limits)
+    };
+    // Every span verified at its stations and inside, as the fit sampled it,
+    // and the least fold margin found there refined.
+    let mut least = (f64::INFINITY, 0.0, 0.0);
     for pair in stations.windows(2) {
-        for step in 0..SPAN_SAMPLES {
-            let v = (pair[1] - pair[0]).mul_add(f64::from(step) / f64::from(SPAN_SAMPLES), pair[0]);
-            let (start, apex, end, _) = rows.at(v);
-            verify(surface, &snapped(start, apex, end, radius, v)?, limits)?;
+        let step = (pair[1] - pair[0]) / f64::from(SPAN_SAMPLES);
+        for k in 0..SPAN_SAMPLES {
+            let v = step.mul_add(f64::from(k), pair[0]);
+            let margin = margin_at(v)?;
+            if margin < least.0 {
+                least = (margin, v, step);
+            }
         }
+    }
+    let (mut lo, mut hi) = (
+        (least.1 - least.2).max(knots[0]),
+        (least.1 + least.2).min(knots[n - 1]),
+    );
+    let phi = 0.5 * (5.0f64.sqrt() - 1.0);
+    for _ in 0..FOLD_REFINE {
+        let (c, d) = ((hi - lo).mul_add(-phi, hi), (hi - lo).mul_add(phi, lo));
+        if margin_at(c)? < margin_at(d)? {
+            hi = d;
+        } else {
+            lo = c;
+        }
+    }
+    let least = least
+        .0
+        .min(margin_at(f64::midpoint(lo, hi))?)
+        .min(margin_at(knots[n - 1])?);
+    if least <= 0.0 {
+        return Err(refusal("smooth cap corner folds"));
     }
     let spans = stations.len() - 1;
     let per_span = STATIONS.div_ceil(spans).max(1);
@@ -314,7 +397,6 @@ mod tests {
     use super::*;
     use crate::equal_radius_boss_corner::{CornerFrame, carrier_target, smooth_carrier};
     use remus_math::frame::Frame3;
-    use remus_math::vec::Vec3;
 
     /// A smooth corner carrier reads through ruled stations that keep its
     /// `v`: at every station the ruled read meets the carrier's contacts,
@@ -506,16 +588,40 @@ mod tests {
     /// (degree (2, 3), unit contact weights, clamped knots), and a reader
     /// that took the first section's radius for all of them snapped its
     /// last section to a circle of radius 1 about (0.2258, 0.2258, 1)
-    /// instead of its own of radius 1.2 about (0, 0, 1). It is refused.
+    /// instead of its own of radius 1.2 about (0, 0, 1). It is refused, and
+    /// so is the same cone scaled to radius 1e-6, whose target (the 1e-7
+    /// floor) would allow a normal lean of 4 and a section 1e-6 off its
+    /// circle, checks no cone could fail.
     #[test]
     fn a_cone_of_carrier_shape_is_refused() {
+        for scale in [1.0, 1e-6] {
+            let cone = cone(scale);
+            for v in [0.0, 0.5, 1.0] {
+                let p = cone.evaluate(0.3, v);
+                let r = scale * 0.2f64.mul_add(v, 1.0);
+                assert!((p.x().hypot(p.y()) - r).abs() < 1e-12 * scale);
+            }
+            assert!(is_smooth_carrier(&cone));
+            let refusal = ruled_read(&cone).unwrap_err();
+            let reason = if scale < 1e-3 {
+                "too small"
+            } else {
+                "normal leaves"
+            };
+            assert!(format!("{refusal:?}").contains(reason), "{refusal:?}");
+        }
+    }
+
+    /// The quarter cone of radius `scale` at `v = 0` growing to `1.2 *
+    /// scale` at `v = 1`, height `scale`, in the carrier's shape.
+    fn cone(scale: f64) -> NurbsSurface {
         let w = std::f64::consts::FRAC_1_SQRT_2;
         let net = |v: f64| {
-            let r = 0.2f64.mul_add(v, 1.0);
+            let r = scale * 0.2f64.mul_add(v, 1.0);
             [
-                Point3::new(r, 0.0, v),
-                Point3::new(r, r, v),
-                Point3::new(0.0, r, v),
+                Point3::new(r, 0.0, scale * v),
+                Point3::new(r, r, scale * v),
+                Point3::new(0.0, r, scale * v),
             ]
         };
         // A linear net's cubic Bezier points sit at thirds.
@@ -523,7 +629,7 @@ mod tests {
         let points: Vec<Vec<Point3>> = (0..3)
             .map(|row| at.iter().map(|&v| net(v)[row]).collect())
             .collect();
-        let cone = NurbsSurface::new(
+        NurbsSurface::new(
             2,
             3,
             vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
@@ -531,12 +637,24 @@ mod tests {
             points,
             vec![vec![1.0; 4], vec![w; 4], vec![1.0; 4]],
         )
-        .unwrap();
-        for v in [0.0, 0.5, 1.0] {
-            let p = cone.evaluate(0.3, v);
-            assert!((p.x().hypot(p.y()) - 0.2f64.mul_add(v, 1.0)).abs() < 1e-12);
-        }
-        assert!(is_smooth_carrier(&cone));
-        assert!(ruled_read(&cone).is_err());
+        .unwrap()
+    }
+
+    /// A corner just past the fold threshold (an R0.099 boss under an R1
+    /// ball, whose carrier's normal turns over in a sliver near the
+    /// shoulder) is refused by the reader as by the builder
+    /// (`equal_envelopes_fold_below_a_tenth_of_the_ball`); one just short
+    /// of it (R0.1) reads.
+    #[test]
+    fn a_corner_past_the_fold_threshold_is_refused() {
+        let frame: CornerFrame =
+            Frame3::from_normal(Point3::new(3.0, -7.0, 2.0), Vec3::new(1.0, 2.0, 3.0))
+                .unwrap()
+                .into();
+        let folded = smooth_carrier(frame, 0.099, 1.0).unwrap();
+        let refusal = ruled_read(&folded).unwrap_err();
+        assert!(format!("{refusal:?}").contains("folds"), "{refusal:?}");
+        let regular = smooth_carrier(frame, 0.1, 1.0).unwrap();
+        assert!(ruled_read(&regular).unwrap().is_some());
     }
 }

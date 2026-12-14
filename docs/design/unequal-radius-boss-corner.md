@@ -140,7 +140,17 @@ whose sections swell to radius 1.1 between them, is refused): the carrier's
 own section must lie on the circle within ten targets, and its normal must
 pass through the circle's centre within 1e-3, or 40 targets over the
 radius where larger. Both scale with the carrier's own target, so an R0.006
-/ R0.005 corner at (1e5, 1e5, 1e5) (target 1e-6, normal lean 1.6e-3) reads. Cap contours are solved on the stored carrier itself, with its own
+/ R0.005 corner at (1e5, 1e5, 1e5) (target 1e-6, normal lean 1.6e-3) reads;
+a carrier whose normal allowance would pass 1e-2 (target over radius above
+2.5e-4, so a radius under 4e-4 at the 1e-7 floor) is refused, since a cone
+that small passes both checks. The reader also takes the carrier's own fold
+margin, the pipe's regularity factor `1 - r k (d . N)`: it is the carrier's
+`v` rate along each section's axis over that rate at the spine, affine in
+`d`, so its values at both contacts and the middle give its least over the
+arc, and the least over the carrier is refined by golden section. A corner
+whose margin is not positive is refused, so the reader and the builder agree
+at the threshold (R0.099 / R1 reads -8.4e-5 and is refused, R0.1 / R1 reads
+6.2e-4, both matching the closed form). Cap contours are solved on the stored carrier itself, with its own
 normal, so the contacts lie on the face the trim cuts (solved on the ruled
 read they stood 1.7e-6 and more off it, against a tolerance of 1e-7).
 
