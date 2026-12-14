@@ -2654,7 +2654,12 @@ fn converted_wall_boundary<'a>(
                 has_circle |= matches!(edge.curve(), EdgeCurve::Circle(_));
             }
             EdgeCurve::Line if edge.start() != edge.end() => {}
-            _ => return Ok(None),
+            EdgeCurve::Line
+            | EdgeCurve::Circle(_)
+            | EdgeCurve::NurbsCurve(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => return Ok(None),
         }
         tolerance = tolerance
             .max(edge.tolerance().unwrap_or(0.0))
