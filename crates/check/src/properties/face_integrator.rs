@@ -478,11 +478,16 @@ pub(crate) fn integrate_face_fixed_volume_flux_about(
 ///   stationary point other than the nearest, whose `u` is not the
 ///   boundary's;
 /// * read as a trimmed window, the outline and every hole the rule keeps
-///   (it must keep every inner wire) step at most half the period, or `π`
-///   if less, between every two neighbouring samples round each loop, the
-///   closing step included, and span at most `π` in `u`, so that neither
-///   the rule's `2π` unwrap nor its abscissa wrapping moves any of them:
-///   the loops it trims by are the face's, in the carrier's own chart. A
+///   (it must keep every inner wire) are the samples' own projections: the
+///   rule's `2π` unwrap lifted none of them by a turn, which on this carrier
+///   moves a sample off every image of its point while keeping it inside the
+///   domain (a boundary crossing the seam of a carrier of period 7 reads its
+///   far side `2π` back, re-check of 0f2c700a); and they step at most half
+///   the period, or `π` if less, between every two neighbouring samples round
+///   each loop, the closing step included, and span at most `π` in `u`, so
+///   that neither the rule's `2π` unwrap nor its abscissa wrapping moves any
+///   of them: the loops it trims by are the face's, in the carrier's own
+///   chart. A
 ///   boundary that crosses the seam, inside an edge, at a vertex or along a
 ///   seam edge read on the far image, steps across the chart there;
 /// * read as a collapsed outline (no enclosed area, so the rule integrates
@@ -571,7 +576,11 @@ pub fn nurbs_trim_steps_across_period(topo: &Topology, face: FaceId) -> Result<b
     let step_limit = (0.5 * period).min(std::f64::consts::PI);
     match trimmed_branch(&uv, false) {
         TrimmedBranch::Boundary => {
-            if uv.pockets.len() != face_data.inner_wires().len() || !uv.bands.is_empty() {
+            if uv.pockets.len() != face_data.inner_wires().len()
+                || !uv.bands.is_empty()
+                || uv.boundary.lifted
+                || uv.pockets.iter().any(|pocket| pocket.lifted)
+            {
                 return Ok(true);
             }
             let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -2335,6 +2344,12 @@ struct UvLoop {
     /// every point is a corner and the loop reads as the fixed rule reads it.
     /// A point past its end is a corner too.
     corners: Vec<bool>,
+    /// Whether unwrapping moved any sample by a whole turn of `2π` off the
+    /// coordinates it was built from. On a carrier whose period is not `2π`
+    /// such a sample is no image of the point it was projected from (see
+    /// [`nurbs_trim_steps_across_period`]); `false` for a loop no unwrap
+    /// lifted, whose samples are its inputs to within one rounding.
+    lifted: bool,
 }
 
 impl UvLoop {
@@ -2350,16 +2365,20 @@ impl UvLoop {
     /// `face_uv_bounds` derived (which does unwrap `v`) is rejected and the
     /// face integrates to zero.
     fn new(mut points: Vec<Point2>, u_periodic: bool, v_periodic: bool) -> Self {
+        let mut lifted = false;
         for i in 1..points.len() {
+            let (prev, next) = (points[i - 1], points[i]);
             let u = if u_periodic {
-                unwrap_angle(points[i - 1].x(), points[i].x())
+                lifted |= unwrap_turns(next.x() - prev.x()) != 0.0;
+                unwrap_angle(prev.x(), next.x())
             } else {
-                points[i].x()
+                next.x()
             };
             let v = if v_periodic {
-                unwrap_angle(points[i - 1].y(), points[i].y())
+                lifted |= unwrap_turns(next.y() - prev.y()) != 0.0;
+                unwrap_angle(prev.y(), next.y())
             } else {
-                points[i].y()
+                next.y()
             };
             points[i] = Point2::new(u, v);
         }
@@ -2377,6 +2396,7 @@ impl UvLoop {
             points,
             u_center,
             corners: Vec::new(),
+            lifted,
         }
     }
 
@@ -2871,6 +2891,7 @@ fn torus_pocket_image(
         points,
         u_center: pocket.u_center + offset.0,
         corners: Vec::new(),
+        lifted: pocket.lifted || offset.0 != 0.0 || offset.1 != 0.0,
     })
 }
 
@@ -3662,9 +3683,14 @@ fn face_uv_bounds_with_outline(
 /// Adjusts `next` so that `next - prev` lies in `(-pi, pi]`, keeping the
 /// sequence monotonic through the 0/2pi seam.
 fn unwrap_angle(prev: f64, next: f64) -> f64 {
-    let tau = std::f64::consts::TAU;
     let diff = next - prev;
-    prev + diff - tau * ((diff + std::f64::consts::PI) / tau).floor()
+    prev + diff - std::f64::consts::TAU * unwrap_turns(diff)
+}
+
+/// The whole turns of `2π` [`unwrap_angle`] takes off a step `diff`: zero
+/// when the step is already in `[-π, π)`, NaN for a NaN step.
+fn unwrap_turns(diff: f64) -> f64 {
+    ((diff + std::f64::consts::PI) / std::f64::consts::TAU).floor()
 }
 
 /// Integrate a planar face using polygon fan triangulation.
@@ -8146,6 +8172,48 @@ mod tests {
             Err(CheckError::IntegrationFailed(_))
         ));
         assert_eq!(format!("{uv:?}"), before);
+    }
+
+    /// A loop records whether its `2π` unwrap lifted a sample by a turn
+    /// (re-check of 0f2c700a): on a carrier of period 7, a trim crossing the
+    /// seam from `u = 0.29` to `6.71` is lifted to `0.43`, inside the domain
+    /// and no image of its point. Steps under `π` either way, the unlifted
+    /// loop's samples (its inputs to within a rounding), a periodic `v`
+    /// lifted alone, a non-periodic axis never lifted, and a NaN sample all
+    /// read as stated.
+    #[test]
+    fn a_loop_records_a_lift_by_its_unwrap() {
+        let loop_of = |us: &[f64], u_periodic: bool| {
+            UvLoop::new(
+                us.iter().map(|&u| Point2::new(u, 0.5)).collect(),
+                u_periodic,
+                false,
+            )
+        };
+        let across = loop_of(&[0.29, 0.1, 6.9, 6.71], true);
+        assert!(across.lifted);
+        assert!((across.points[2].x() - (6.9 - std::f64::consts::TAU)).abs() < 1e-12);
+        let near = [0.29, 0.1, 3.2, 0.2];
+        let kept = loop_of(&near, true);
+        assert!(!kept.lifted, "a step of 3.1 stays under π");
+        for (point, u) in kept.points.iter().zip(near) {
+            assert!((point.x() - u).abs() <= 4.0 * f64::EPSILON, "{u}");
+        }
+        assert!(!loop_of(&[0.29, 0.1, 6.9, 6.71], false).lifted);
+        assert!(loop_of(&[0.29, f64::NAN, 0.3], true).lifted);
+        let v_lift = UvLoop::new(
+            vec![Point2::new(0.0, 0.1), Point2::new(0.1, 6.2)],
+            false,
+            true,
+        );
+        assert!(v_lift.lifted);
+        for diff in [-std::f64::consts::PI, 0.0, 3.1] {
+            assert_eq!(unwrap_turns(diff).to_bits(), 0.0_f64.to_bits(), "{diff}");
+        }
+        assert_eq!(
+            unwrap_turns(std::f64::consts::PI).to_bits(),
+            1.0_f64.to_bits()
+        );
     }
 
     /// A torus band whose `v` extent crosses the period seam must trim in the

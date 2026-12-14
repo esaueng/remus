@@ -1249,3 +1249,195 @@ fn scaling_seam_certificate_work_is_bounded_by_the_trim_budget() {
         );
     }
 }
+
+/// The circular segment of a radius-1000 circle cut off by the chord
+/// `x = 970`, extruded 0.0005 along `z`, its wall on the converted NURBS
+/// carrier `CylindricalSurface::with_ref_dir(0, +Z, 1000, seam)` over `v`
+/// with its `u` knots moved onto `[0, period]`, the
+/// profile's wire starting at positive `y` (its chord first), or traversed
+/// the other way, placed by `place`.
+fn segment_on_a_rescaled_carrier(
+    seam: Vec3,
+    period: f64,
+    v: (f64, f64),
+    reversed: bool,
+    place: Mat4,
+) -> (Topology, SolidId, FaceId) {
+    use remus_math::curves::Circle3D;
+    use remus_math::surfaces::CylindricalSurface;
+    use remus_topology::edge::{Edge, EdgeCurve};
+    use remus_topology::vertex::Vertex;
+    let mut topo = Topology::new();
+    let r = 1000.0;
+    let half = 0.97_f64.acos();
+    let top = topo.add_vertex(Vertex::new(
+        Point3::new(r * half.cos(), r * half.sin(), 0.0),
+        1e-7,
+    ));
+    let bottom = topo.add_vertex(Vertex::new(
+        Point3::new(r * half.cos(), -r * half.sin(), 0.0),
+        1e-7,
+    ));
+    let chord = topo.add_edge(Edge::new(top, bottom, EdgeCurve::Line));
+    let circle = Circle3D::new_with_ref(
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        r,
+        Vec3::new(1.0, 0.0, 0.0),
+    )
+    .unwrap();
+    let mut arc = Edge::new(bottom, top, EdgeCurve::Circle(circle));
+    arc.set_trim(Some((-half, half)));
+    let arc = topo.add_edge(arc);
+    let uses = if reversed {
+        vec![
+            OrientedEdge::new(arc, false),
+            OrientedEdge::new(chord, false),
+        ]
+    } else {
+        vec![OrientedEdge::new(chord, true), OrientedEdge::new(arc, true)]
+    };
+    let wire = topo.add_wire(Wire::new(uses, true).unwrap());
+    let profile = remus_topology::builder::make_planar_face_from_wire(&mut topo, wire).unwrap();
+    let solid =
+        remus_operations::extrude::extrude(&mut topo, profile, Vec3::new(0.0, 0.0, 1.0), 0.0005)
+            .unwrap();
+    let side = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&f| matches!(topo.face(f).unwrap().surface(), FaceSurface::Cylinder(_)))
+        .unwrap();
+    let converted = CylindricalSurface::with_ref_dir(
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        r,
+        seam,
+    )
+    .unwrap()
+    .to_nurbs(v.0, v.1)
+    .unwrap();
+    let (u0, u1) = converted.domain_u();
+    let carrier = NurbsSurface::new(
+        converted.degree_u(),
+        converted.degree_v(),
+        converted
+            .knots_u()
+            .iter()
+            .map(|k| (k - u0) * period / (u1 - u0))
+            .collect(),
+        converted.knots_v().to_vec(),
+        converted.control_points().to_vec(),
+        converted.weights().to_vec(),
+    )
+    .unwrap();
+    assert!(carrier.is_periodic_u(), "the carrier stays closed in u");
+    topo.face_mut(side)
+        .unwrap()
+        .set_surface(FaceSurface::Nurbs(carrier));
+    transform_solid(&mut topo, solid, &place).unwrap();
+    (topo, solid, side)
+}
+
+/// The segment's volume, `R² (θ − sin θ cos θ) h` with `cos θ = 0.97`.
+fn segment_volume() -> f64 {
+    let half = 0.97_f64.acos();
+    1e6 * (half - half.sin() * half.cos()) * 0.0005
+}
+
+/// Re-check of 0f2c700a: the segment's wall crosses the seam of a carrier
+/// whose `u` runs over `[0, 7]`. The rule unwraps its trim by `2π`, so the
+/// samples past the seam (raw `u` near 7) land `2π` back, near 0.7: still
+/// inside the domain, stepping less than half the period, spanning less
+/// than `π`, and on no image of their points. The certificate, which read
+/// only the unwrapped loop, accepted it and `solid_volume` read 3.15423440
+/// (main, c54111273, too; d498eec7 declined it), 35 % short. It now declines
+/// a loop the unwrap lifted by a turn, both ways round, placed by
+/// `T(1e6, −1e6, 5e5) · Rx(0.6) · Rz(−0.3)` and not, on the wall's own
+/// height and on a carrier reaching 0.03 past it, and the closed mesh reads
+/// the solid within the chord slab of its arc at the deflection
+/// (4.87680009, 1.5e-5 short). The same segment with the seam turned to
+/// `−x`, off the wall, keeps the face integrals on periods 7, 1 and 0.5.
+#[test]
+fn a_segment_across_the_seam_of_a_period_seven_carrier_is_declined() {
+    use remus_check::properties::face_integrator::nurbs_trim_steps_across_period;
+    let exact = segment_volume();
+    let deflection = 1e-3;
+    let slab = deflection * 2000.0 * 0.97_f64.acos() * 0.0005;
+    let turn = Mat4::rotation_x(0.6) * Mat4::rotation_z(-0.3);
+    let places = [
+        ("placed", Mat4::translation(1e6, -1e6, 5e5) * turn),
+        ("unplaced", Mat4::identity()),
+    ];
+    for v in [(0.0, 0.0005), (-0.03, 0.03)] {
+        for reversed in [false, true] {
+            for (label, place) in places {
+                let case = format!("{label}, v {v:?}, reversed {reversed}");
+                let (topo, solid, side) = segment_on_a_rescaled_carrier(
+                    Vec3::new(1.0, 0.0, 0.0),
+                    7.0,
+                    v,
+                    reversed,
+                    place,
+                );
+                assert!(
+                    remus_operations::validate::validate_solid(&topo, solid)
+                        .unwrap()
+                        .is_valid(),
+                    "{case}: the fixture is a valid solid"
+                );
+                assert!(
+                    nurbs_trim_steps_across_period(&topo, side).unwrap(),
+                    "{case}: the rule's unwrap lifts the wall's far side off its image"
+                );
+                let volume = solid_volume(&topo, solid, deflection).unwrap();
+                assert!(
+                    (volume - exact).abs() <= slab,
+                    "{case}: solid_volume {volume}, expected {exact} within {slab}"
+                );
+                for period in [7.0, 1.0, 0.5] {
+                    let (topo, solid, side) = segment_on_a_rescaled_carrier(
+                        Vec3::new(-1.0, 0.0, 0.0),
+                        period,
+                        v,
+                        reversed,
+                        place,
+                    );
+                    assert!(
+                        !nurbs_trim_steps_across_period(&topo, side).unwrap(),
+                        "{case}, period {period}: a wall clear of the seam is read"
+                    );
+                    let volume = solid_volume(&topo, solid, deflection).unwrap();
+                    assert!(
+                        relative(volume, exact) <= 1e-6,
+                        "{case}, period {period}: solid_volume {volume}, expected {exact}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The segment on a carrier whose `u` runs over `[0, 2π]` with its seam on
+/// the wall: the certificate leaves `2π` ranges to the rule, which reads
+/// the solid as 4.42527 (9.3 % short), bit for bit as main (c54111273)
+/// does. A converted carrier's `u` is not its angle, and this range is out
+/// of #2091's scope.
+#[test]
+#[ignore = "ready repro: a 2π-range converted carrier whose trim crosses its seam reads 9.3 % short, as on main"]
+fn a_segment_across_the_seam_of_a_tau_range_carrier_measures_its_solid() {
+    let exact = segment_volume();
+    let deflection = 1e-3;
+    let slab = deflection * 2000.0 * 0.97_f64.acos() * 0.0005;
+    let (topo, solid, _) = segment_on_a_rescaled_carrier(
+        Vec3::new(1.0, 0.0, 0.0),
+        std::f64::consts::TAU,
+        (-0.03, 0.03),
+        false,
+        Mat4::identity(),
+    );
+    let volume = solid_volume(&topo, solid, deflection).unwrap();
+    assert!(
+        (volume - exact).abs() <= slab,
+        "solid_volume {volume}, expected {exact} within {slab}"
+    );
+}
