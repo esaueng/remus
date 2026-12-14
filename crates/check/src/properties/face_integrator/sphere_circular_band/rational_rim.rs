@@ -118,6 +118,7 @@ fn fit(points: &[Vec3]) -> Option<Rim> {
     let radius = offset.length();
     Some(Rim {
         centre: first + offset,
+        native_centre: None,
         radius,
         axis,
         u_axis: (-offset).normalize().ok()?,

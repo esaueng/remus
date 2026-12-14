@@ -3,7 +3,7 @@
 
 use std::f64::consts::{PI, TAU};
 
-use remus_check::properties::face_integrator::is_circular_sphere_band;
+use remus_check::properties::face_integrator::{integrate_face_area, is_circular_sphere_band};
 use remus_geometry::convert::curve_to_nurbs::{circle_to_nurbs, ellipse_to_nurbs};
 use remus_math::curves::{Circle3D, Ellipse3D};
 use remus_math::mat::Mat4;
@@ -339,6 +339,65 @@ fn oblique_band_reads_equivalent_rims_in_either_wire_order() {
     }
 }
 
+fn sphere_side(topo: &Topology, body: SolidId) -> remus_topology::face::FaceId {
+    solid_faces(topo, body)
+        .unwrap()
+        .into_iter()
+        .find(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Sphere(_)))
+        .unwrap()
+}
+
+#[test]
+fn exact_rims_keep_very_thin_bands_in_both_wire_orders() {
+    for (height, spacing, tilt) in [(3.0, 3e-10, 3e-11), (5.9, 1e-8, 1e-10)] {
+        for scale in [1e-3, 1.0, 1e3] {
+            let radius = 6.0 * scale;
+            let low = (height - spacing) * scale;
+            let high = height * scale;
+            let expected_volume = band_volume(radius, low, high);
+            let expected_area = TAU * radius * (high - low);
+            for swapped in [false, true] {
+                for seams in [
+                    [0.4, 0.0],
+                    [0.4, PI / 16.0],
+                    [0.4, PI],
+                    [2.5, 0.1],
+                    [0.0, 4.0],
+                ] {
+                    let cuts = [
+                        Cut::new(low, 0.0, seams[0], Rim::Circle),
+                        Cut::new(high, tilt, seams[1], Rim::Circle),
+                    ];
+                    let (topo, body) = circular_band(radius, cuts, swapped, Mat4::identity());
+                    let side = sphere_side(&topo, body);
+                    let case = format!(
+                        "height {height}, scale {scale}, swapped {swapped}, seams {seams:?}"
+                    );
+                    assert!(
+                        is_circular_sphere_band(&topo, side).unwrap(),
+                        "{case}: rejected band"
+                    );
+                    let area = integrate_face_area(&topo, side, 5).unwrap();
+                    assert!(
+                        (area - expected_area).abs() <= 1e-6 * expected_area,
+                        "{case}: area {area:e}, expected {expected_area:e}"
+                    );
+                    let volume = solid_volume(&topo, body, 1e-4 * scale).unwrap();
+                    let mass = mass_properties(&topo, body).unwrap().mass;
+                    let error = (volume - expected_volume)
+                        .abs()
+                        .max((mass - expected_volume).abs());
+                    assert!(
+                        error <= 1e-6 * expected_volume,
+                        "{case}: volume {volume:e}, mass {mass:e}, expected {expected_volume:e}, relative error {:e}",
+                        error / expected_volume
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn circular_band_route_requires_roundness_one_turn_and_small_disk_defect() {
     for (lower, lower_tilt, upper_tilt, rim) in [
@@ -351,17 +410,14 @@ fn circular_band_route_requires_roundness_one_turn_and_small_disk_defect() {
         // The same tolerated radius error as the passing shallow case
         // removes too much of this thinner band's disk-area budget.
         (2.999_999_95, 0.0, 4e-9, Rim::PerturbedCircle(1e-12)),
+        (3.0 - 3e-10, 0.0, 3e-11, Rim::PerturbedCircle(1e-14)),
     ] {
         let cuts = [
             Cut::new(lower, lower_tilt, 0.4, Rim::Circle),
             Cut::new(3.0, upper_tilt, PI, rim),
         ];
         let (topo, body) = circular_band(6.0, cuts, false, Mat4::identity());
-        let side = solid_faces(&topo, body)
-            .unwrap()
-            .into_iter()
-            .find(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Sphere(_)))
-            .unwrap();
+        let side = sphere_side(&topo, body);
         assert!(
             !is_circular_sphere_band(&topo, side).unwrap(),
             "{rim:?} qualified"

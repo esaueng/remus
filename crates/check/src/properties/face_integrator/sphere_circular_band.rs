@@ -2,7 +2,7 @@
 //! section defines a cap in its own frame. Subtracting those caps keeps the
 //! horizontal flux of a tilted rim, even when its latitude barely varies.
 
-use std::f64::consts::{FRAC_1_SQRT_2, TAU};
+use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 use remus_math::quadrature::gauss_legendre_points;
 use remus_math::surfaces::SphericalSurface;
@@ -12,7 +12,7 @@ use remus_topology::edge::EdgeCurve;
 use remus_topology::face::Face;
 use remus_topology::wire::WireId;
 
-use super::{Accumulator, FaceContribution, IntegrationRule};
+use super::{Accumulator, FaceContribution, IntegrationRule, MomentRequest};
 use crate::CheckError;
 
 mod rational_rim;
@@ -30,6 +30,7 @@ const MAX_DISK_DEFECT_RATIO: f64 = 8e-6;
 /// the edge's authoritative parameter interval before wire orientation.
 struct Rim {
     centre: Vec3,
+    native_centre: Option<Point3>,
     axis: Vec3,
     u_axis: Vec3,
     radius: f64,
@@ -55,6 +56,7 @@ impl Rim {
         let frame_error = (u.dot(u) - 1.0).abs() + (v.dot(v) - 1.0).abs() + 2.0 * u.dot(v).abs();
         Some(Self {
             centre: (centre - sphere.center()) * scale.recip(),
+            native_centre: Some(centre),
             axis,
             u_axis: u.normalize().ok()?,
             radius: radial,
@@ -65,6 +67,8 @@ impl Rim {
 }
 
 struct Cap {
+    centre: Vec3,
+    native_centre: Option<Point3>,
     axis: Vec3,
     u_axis: Vec3,
     /// Signed section height in units of the sphere radius.
@@ -163,8 +167,32 @@ impl Cap {
                 return Ok(None);
             }
         }
-        let radial_area_error = radius_error * (rim.radius + radial);
+        let disk_defect = rim.radius.mul_add(rim.radius, -radial_squared).abs();
+        // Roundoff from placing the centre matters only along this rim's
+        // axis. Convert its uncertainty in height to squared radius using
+        // |d(1 − h²)/dh| = 2|h| and allow for rounding the radius and products.
+        // Charge the full defect once it is distinguishable from roundoff.
+        let axial_placement = sphere
+            .center()
+            .0
+            .iter()
+            .zip(axis.0)
+            .map(|(coordinate, direction)| (coordinate * direction).abs() / radius)
+            .sum::<f64>();
+        let height_roundoff = 4.0 * f64::EPSILON * (height.abs() + axial_placement);
+        let disk_roundoff = 2.0 * height.abs() * height_roundoff
+            + 4.0 * f64::EPSILON * (radial_squared + rim.radius.powi(2));
+        if !disk_roundoff.is_finite() {
+            return Ok(None);
+        }
+        let radial_area_error = if disk_defect > disk_roundoff {
+            disk_defect
+        } else {
+            0.0
+        };
         Ok(Some(Self {
+            centre: rim.centre,
+            native_centre: rim.native_centre,
             axis,
             u_axis: rim.u_axis,
             height,
@@ -225,6 +253,8 @@ impl Cap {
 pub(super) struct Band {
     outer: Cap,
     inner: Cap,
+    width: f64,
+    axis_step: Vec3,
 }
 
 impl Band {
@@ -236,10 +266,10 @@ impl Band {
         let [hole] = face.inner_wires() else {
             return Ok(None);
         };
-        let Some(outer) = Cap::read(topo, face.outer_wire(), sphere, false)? else {
+        let Some(mut outer) = Cap::read(topo, face.outer_wire(), sphere, false)? else {
             return Ok(None);
         };
-        let Some(inner) = Cap::read(topo, *hole, sphere, true)? else {
+        let Some(mut inner) = Cap::read(topo, *hole, sphere, true)? else {
             return Ok(None);
         };
         // The farthest inner rim point must be strictly inside the outer
@@ -259,20 +289,49 @@ impl Band {
         if -alignment >= inner.height - margin || minimum <= outer.height + margin {
             return Ok(None);
         }
+        // The difference of two nested caps also equals the difference
+        // of their complements in reverse order. Use the smaller pair for
+        // the higher moments, where subtracting near-whole spheres would
+        // bury a thin band at the pole.
+        if outer.height + inner.height < 0.0 {
+            std::mem::swap(&mut outer, &mut inner);
+            outer.height = -outer.height;
+            outer.axis = -outer.axis;
+            inner.height = -inner.height;
+            inner.axis = -inner.axis;
+        }
+
+        // Compute the height difference before normalizing the centre
+        // displacement. The original native centres can be much closer to
+        // each other than to the sphere centre. For nearby unit axes the
+        // axial component of their difference is quadratic in their angle.
+        let delta = inner.axis - outer.axis;
+        let axis_step =
+            outer.axis.cross(delta.cross(outer.axis)) - outer.axis * (0.5 * delta.length_squared());
+        let centre_step = match (outer.native_centre, inner.native_centre) {
+            (Some(a), Some(b)) => (b - a) * sphere.radius().recip(),
+            _ => inner.centre - outer.centre,
+        };
+        let width = centre_step.dot(outer.axis) + inner.centre.dot(axis_step);
+
         // Compare the disk area defect, in units of πR², to the material
         // volume in units of πR³. A tolerated radius discrepancy on a rim
-        // can be material to a very thin band, even if both circles fit
-        // the carrier to their own edge tolerances.
+        // can be material to a very thin band.
         let area_error = outer.radial_area_error + inner.radial_area_error;
-        let volume = (inner.height - outer.height)
+        let volume = width
             * (outer.radial * outer.radial
                 + inner.radial * inner.radial
                 + (1.0 - outer.height * inner.height))
             / 3.0;
-        if area_error > volume * MAX_DISK_DEFECT_RATIO {
+        if !volume.is_finite() || volume <= 0.0 || area_error > volume * MAX_DISK_DEFECT_RATIO {
             return Ok(None);
         }
-        Ok(Some(Self { outer, inner }))
+        Ok(Some(Self {
+            outer,
+            inner,
+            width,
+            axis_step,
+        }))
     }
 
     pub(super) fn integrate<const AREA_ONLY: bool>(
@@ -281,18 +340,32 @@ impl Band {
         rule: IntegrationRule<'_>,
         sign: f64,
     ) -> FaceContribution {
-        let origin = Point3::new(0.0, 0.0, 0.0);
-        let centre = origin + (sphere.center() - rule.reference);
+        let radius = sphere.radius();
+        let offset = sphere.center() - rule.reference;
         let mut acc = Accumulator {
             moments: rule.moments,
             ..Accumulator::default()
         };
-        self.outer
-            .accumulate::<AREA_ONLY>(&mut acc, sphere.radius(), centre, 1.0);
-        self.inner
-            .accumulate::<AREA_ONLY>(&mut acc, sphere.radius(), centre, -1.0);
+        if !AREA_ONLY && rule.moments == MomentRequest::Full {
+            let centre = Point3::new(0.0, 0.0, 0.0) + offset;
+            self.outer
+                .accumulate::<false>(&mut acc, radius, centre, 1.0);
+            self.inner
+                .accumulate::<false>(&mut acc, radius, centre, -1.0);
+        }
+
+        // A cap has area 2πR²(1 − h) and vector area πR²(1 − h²)a.
+        // Factor their differences before multiplying by the area scale.
+        // Since (p − centre)·n = R, the volume term follows from those
+        // same quantities and stays affine in the caller's reference.
+        let scale = PI * radius * radius;
+        acc.area = scale * (2.0 * self.width);
         if !AREA_ONLY {
-            rule.record_flux(acc.flux(sign));
+            let axial_flux = self.width * (self.outer.height + self.inner.height);
+            let vector_area =
+                (self.outer.axis * axial_flux - self.axis_step * self.inner.radial.powi(2)) * scale;
+            acc.vol = radius.mul_add(acc.area, offset.dot(vector_area)) / 3.0;
+            rule.record_flux(vector_area * sign);
         }
         acc.finish(sign)
     }
