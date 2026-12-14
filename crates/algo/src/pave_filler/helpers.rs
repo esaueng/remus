@@ -219,13 +219,30 @@ pub(super) fn add_pave_to_edge(arena: &mut GfaArena, edge_id: EdgeId, pave: Pave
 /// parallel ring axes, and one common radius. Returns the recovered
 /// analytic cylinder so callers can measure against it exactly.
 ///
-/// Structural gates only — sampled/freeform sheets (cone/sphere/torus
-/// sampled grids, imported freeform) return `None` and keep their previous
-/// handling. In particular the `(9, 2)` grid + `(2, 1)` degree + knot
-/// fingerprint excludes every other `convert_to_bspline` emitter (bilinear
-/// planes are (1,1) 2×2; cone/sphere/torus are 33×9 degree-1 sampled).
-/// Callers must additionally bound the result to the face's trimmed region
-/// (containment/extent); the carrier alone is unbounded in v.
+/// The fingerprint alone does not make a cylinder (#2091): an anisotropic
+/// scale, a leaning or tapered column or a moved odd pole keeps it. So the
+/// whole net is certified before anything is returned: every pole of both
+/// rings must lie within `tol.linear` of the ideal net of the recovered
+/// cylinder (a full circle's square of poles about the recovered centre, in
+/// the plane square to the recovered axis, and the same square translated
+/// by one common column along the axis). A rational surface is a convex
+/// combination of its poles, so the wall then lies within that distance of
+/// the ideal net's surface, which is exactly the cylinder. The weights'
+/// departure from the exact `1, 1/√2` pattern (after their common factor,
+/// which leaves the surface unchanged, and counting the rounding of `1/√2`
+/// itself, which a wall of radius 1e12 turns into 1e-5 of radial error) and
+/// the certificate's own rounding are charged to the same budget. Anything
+/// else returns `None` and stays an unpromoted NURBS. The axis is read from
+/// the columns or from the rings' diameters, whichever is longer, so a short
+/// wall far from the origin is not tilted by its columns' rounding.
+///
+/// Sampled/freeform sheets (cone/sphere/torus sampled grids, imported
+/// freeform) return `None` and keep their previous handling. In particular
+/// the `(9, 2)` grid + `(2, 1)` degree + knot fingerprint excludes every
+/// other `convert_to_bspline` emitter (bilinear planes are (1,1) 2×2;
+/// cone/sphere/torus are 33×9 degree-1 sampled). Callers must additionally
+/// bound the result to the face's trimmed region (containment/extent); the
+/// carrier alone is unbounded in v.
 #[allow(clippy::items_after_statements, clippy::redundant_pub_crate)]
 pub(crate) fn rational_cylinder_wall(
     nurbs: &remus_math::nurbs::surface::NurbsSurface,
@@ -265,6 +282,7 @@ pub(crate) fn rational_cylinder_wall(
     }
     // All nine ring axes parallel: the v-direction column of every row.
     let mut axis_sum = Vec3::new(0.0, 0.0, 0.0);
+    let mut column_length = 0.0;
     for row in cps {
         let v = row[1] - row[0];
         let len = v.length();
@@ -272,8 +290,29 @@ pub(crate) fn rational_cylinder_wall(
             return None;
         }
         axis_sum += v * (1.0 / len);
+        column_length += len;
     }
-    let axis = axis_sum.normalize().ok()?;
+    column_length /= 9.0;
+    let column_axis = axis_sum.normalize().ok()?;
+    // The axis from whichever reading is better conditioned: the columns'
+    // directions, or the normal of the rings' two cardinal diameters. A
+    // short wall far from the origin (radius 1000, height 0.03, 1e6 out)
+    // has columns whose rounded ends tilt them by 1e-9, which the rim
+    // magnifies past the tolerance; its diameters are 60 000 times longer.
+    let across = (cps[0][0] - cps[4][0]) + (cps[0][1] - cps[4][1]);
+    let along = (cps[2][0] - cps[6][0]) + (cps[2][1] - cps[6][1]);
+    // Each sum spans two diameters.
+    let diameter = 0.5 * across.length().min(along.length());
+    let axis = if diameter > column_length {
+        let normal = across.cross(along).normalize().ok()?;
+        if normal.dot(column_axis) < 0.0 {
+            -normal
+        } else {
+            normal
+        }
+    } else {
+        column_axis
+    };
     // Ring centre from the four cardinal bottom points; common radius.
     let bot = {
         let (mut sx, mut sy, mut sz) = (0.0, 0.0, 0.0);
@@ -299,7 +338,120 @@ pub(crate) fn rational_cylinder_wall(
             return None;
         }
     }
+    // The whole net, both rings and every column, must be the recovered
+    // cylinder's (#2091).
+    let deviation = cylinder_wall_net_deviation(cps, ws, bot, axis, radius)?;
+    if deviation > tol.linear {
+        return None;
+    }
     remus_math::surfaces::CylindricalSurface::new(bot, axis, radius).ok()
+}
+
+/// How far a converted-wall net (already past the fingerprint gates of
+/// [`rational_cylinder_wall`]) can put its surface from the cylinder through
+/// `centre` along unit `axis` with `radius`, or `None` when no ideal net can
+/// be built.
+///
+/// The ideal net is the one `CylindricalSurface::to_nurbs` emits, with its
+/// weights taken exactly (`1` and `1/√2`): the bottom ring the full circle's
+/// square of poles `centre + radius·(dx·x + dy·y)`, with `x` toward the first
+/// pole and `y` toward the third, both square to `axis` (so either turning
+/// sense is accepted), and the top ring that ring translated by one common
+/// column `h·axis`, `h` the mean of the columns' axial lengths. The bound is
+/// the sum of
+///
+/// - the largest distance of any pole of either ring from its ideal pole (a
+///   rational surface with positive weights is a convex combination of its
+///   poles, so this bounds the distance at every parameter);
+/// - the move the weights can cause. For each `v` the wall's `u` curve is a
+///   rational curve whose poles lie on the nine columns, weighted
+///   `(1 − v)·w₀ + v·w₁`. Seen along the axis each of those poles lies
+///   within the pole deviation of its ideal square pole, and the weights,
+///   divided by the same blend of the two rings' first weights, within the
+///   worst departure `δ` of either ring's weights (each divided by that
+///   ring's first) from the exact pattern (the rounding of `1/√2` itself and
+///   of the quotients included). A common factor of the weights leaves a
+///   rational curve unchanged, and the rest moves it by at most `δ` times
+///   its poles' diameter over the least ideal weight `1/√2`. So the wall
+///   lies within the sum of the bounds of the cylinder, whatever its height;
+/// - the rounding of these computations, a few units in the last place of
+///   the wall's own size (distances are taken relative to `centre`, an exact
+///   float, so a wall placed far from the origin is measured at its own
+///   scale).
+///
+/// A pole or weight that is not finite, or a weight that is not positive,
+/// gives `None`.
+fn cylinder_wall_net_deviation(
+    cps: &[Vec<Point3>],
+    ws: &[Vec<f64>],
+    centre: Point3,
+    axis: remus_math::vec::Vec3,
+    radius: f64,
+) -> Option<f64> {
+    const DIRS: [(f64, f64); 9] = [
+        (1.0, 0.0),
+        (1.0, 1.0),
+        (0.0, 1.0),
+        (-1.0, 1.0),
+        (-1.0, 0.0),
+        (-1.0, -1.0),
+        (0.0, -1.0),
+        (1.0, -1.0),
+        (1.0, 0.0),
+    ];
+    // Half a unit in the last place of a float in [0.5, 1): the most
+    // `FRAC_1_SQRT_2` can be from `1/√2`, and the most a quotient there
+    // is rounded by.
+    const HALF_ULP_BELOW_ONE: f64 = f64::EPSILON / 4.0;
+    let reject = |v: remus_math::vec::Vec3, n: remus_math::vec::Vec3| v - n * n.dot(v);
+    let x = reject(cps[0][0] - centre, axis).normalize().ok()?;
+    let y = reject(reject(cps[2][0] - centre, axis), x)
+        .normalize()
+        .ok()?;
+    let height = cps.iter().map(|row| axis.dot(row[1] - row[0])).sum::<f64>() / 9.0;
+    let column = axis * height;
+    let mut deviation: f64 = 0.0;
+    for (row, &(dx, dy)) in cps.iter().zip(DIRS.iter()) {
+        let radial = x * (radius * dx) + y * (radius * dy);
+        let bottom = ((row[0] - centre) - radial).length();
+        let top = ((row[1] - centre) - (radial + column)).length();
+        // `max` would drop a NaN.
+        if !bottom.is_finite() || !top.is_finite() {
+            return None;
+        }
+        deviation = deviation.max(bottom).max(top);
+    }
+    let w1 = std::f64::consts::FRAC_1_SQRT_2;
+    let ring_scale = [ws[0][0], ws[0][1]];
+    if ring_scale.iter().any(|c| !c.is_finite() || *c <= 0.0) {
+        return None;
+    }
+    let mut weight_error: f64 = 0.0;
+    for (i, row) in ws.iter().enumerate() {
+        let (expected, expected_rounding) = if i % 2 == 0 {
+            (1.0, 0.0)
+        } else {
+            (w1, HALF_ULP_BELOW_ONE)
+        };
+        for (&w, &scale) in row.iter().zip(ring_scale.iter()) {
+            if !w.is_finite() || w <= 0.0 {
+                return None;
+            }
+            // The quotient is within half a unit in its last place, at most
+            // `2^-53` of it (nothing when `scale` is one, charged anyway).
+            let q = w / scale;
+            let q_rounding = q * HALF_ULP_BELOW_ONE * 2.0;
+            // Exact (Sterbenz) whenever `q` is within a factor two of
+            // `expected`; otherwise charged its own rounding.
+            let difference = (q - expected).abs();
+            weight_error = weight_error
+                .max(difference * (1.0 + f64::EPSILON) + q_rounding + expected_rounding);
+        }
+    }
+    let ring_diameter = 2.0 * std::f64::consts::SQRT_2 * radius + 2.0 * deviation;
+    let weight_move = weight_error * ring_diameter * std::f64::consts::SQRT_2;
+    let rounding = 4.0 * f64::EPSILON * (2.0 * radius + height.abs());
+    Some(deviation + weight_move + rounding)
 }
 
 /// The plane a NURBS surface lies in when its whole control net is coplanar
@@ -703,6 +855,9 @@ fn corners(bbox: Aabb3) -> [Point3; 8] {
         )
     })
 }
+
+#[cfg(test)]
+mod cylinder_wall_tests;
 
 #[cfg(test)]
 mod tests {

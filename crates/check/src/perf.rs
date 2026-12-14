@@ -216,3 +216,25 @@ mod tests {
         assert_eq!(snapshot().bvh_builds, 1);
     }
 }
+
+#[cfg(feature = "perf-counters")]
+std::thread_local! {
+    static NURBS_TRIM_PROJECTIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Count one boundary-sample projection onto a NURBS carrier by the trimmed
+/// rule's projector, whether the rule or the seam certificate
+/// (`nurbs_trim_steps_across_period`) asked for it.
+#[inline]
+pub(crate) fn bump_nurbs_trim_projection() {
+    #[cfg(feature = "perf-counters")]
+    increment(&NURBS_TRIM_PROJECTIONS);
+}
+
+/// The NURBS trim projections since the last call, resetting the count.
+/// Only available with `perf-counters`.
+#[cfg(feature = "perf-counters")]
+#[must_use]
+pub fn take_nurbs_trim_projections() -> u64 {
+    NURBS_TRIM_PROJECTIONS.replace(0)
+}

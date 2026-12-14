@@ -1390,7 +1390,12 @@ fn open_mesh_exact_volume(
 /// * a cylinder/cone wall notched at three or more levels whose rim winds the
 ///   period (the wavy band of a circle-outside cone/box fuse) — with no closed
 ///   outline the integrator falls back to the analytic rectangle (see
-///   [`quadric_wall_boundary_winds_period`]).
+///   [`quadric_wall_boundary_winds_period`]);
+/// * a NURBS face closed in `u` on a parameter range other than `2π` whose
+///   boundary crosses the carrier's parameter seam, inside an edge or at a
+///   vertex — the integrator unwraps `u` by `2π`, so it never lifts that
+///   crossing (see
+///   [`nurbs_trim_crosses_parameter_seam`]).
 ///
 /// Planes (Green's theorem on the real boundary), NURBS patches, closing
 /// quadric trims — NURBS-trimmed countersink cones and cross-drilled bores
@@ -1432,8 +1437,53 @@ pub fn gauss_unqualified_face(
                 && quadric_wall_boundary_winds_period(topo, fid))
             .then_some("notched quadric wall whose rim winds the period")
         }
-        FaceSurface::Plane { .. } | FaceSurface::Nurbs(_) => None,
+        FaceSurface::Nurbs(surface) => nurbs_trim_crosses_parameter_seam(topo, fid, surface)?
+            .then_some("periodic NURBS trim across its parameter seam"),
+        FaceSurface::Plane { .. } => None,
     })
+}
+
+/// Whether a NURBS face closed in `u` on a parameter range other than `2π`
+/// has a boundary the face integrator would read across the carrier's
+/// parameter seam.
+///
+/// The face integrator unwraps a periodic `u` by `2π`, which the analytic
+/// surfaces satisfy and a unit-range NURBS does not: a boundary that runs
+/// from `u = 0.97` through the seam to `0.03` is never lifted, and a
+/// full-turn band whose rims cross the seam reads as the band traversed both
+/// ways round. A converted cylinder halved by a slab (its seam ruling a
+/// quarter turn from the carrier's seam, where `convert_to_bspline` leaves
+/// it) read a third of its volume, its wall's term cancelling to nothing
+/// (review of #2366), and so did the same wall with its rims split where
+/// they cross the seam and its parameterization reversed (re-check of
+/// #2366).
+///
+/// The integrator's own certificate decides,
+/// [`remus_check::properties::face_integrator::nurbs_trim_steps_across_period`].
+/// Every edge must first have an authoritative domain
+/// ([`remus_topology::edge::Edge::strict_domain`]); an edge without one
+/// declines the face, before any reading that rests on its span (the
+/// full-turn band's structural reading among them). The certificate then
+/// reads each wire with the integrator's sampler and projection, so the
+/// image of the seam a boundary point lands on is the one the integrator
+/// reads. It declines the face when two neighbouring samples off the seam
+/// lie more than half the period apart, when a sample has no foot within
+/// the tolerance contract's reach (the projection's linear tolerance plus
+/// the tolerances the face's edges and vertices state plus coordinate
+/// rounding), and when a sample within that reach of the seam, which may
+/// land on either image, lies anywhere but on a seam edge the face uses once
+/// each way (read on one image by both uses) or at its ends.
+fn nurbs_trim_crosses_parameter_seam(
+    topo: &Topology,
+    fid: FaceId,
+    surface: &remus_math::nurbs::surface::NurbsSurface,
+) -> Result<bool, crate::OperationsError> {
+    if !surface.is_periodic_u()
+        || (surface.domain_u().1 - surface.domain_u().0 - std::f64::consts::TAU).abs() <= 1e-12
+    {
+        return Ok(false);
+    }
+    Ok(remus_check::properties::face_integrator::nurbs_trim_steps_across_period(topo, fid)?)
 }
 
 /// Whether a quadric wall's boundary carries a NURBS trim — an intersection

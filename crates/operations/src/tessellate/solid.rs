@@ -1984,17 +1984,16 @@ fn tessellate_faces_core(
             }
         };
 
-        let needs_flip = if let Some(&(i0, i1, i2)) = staged_job.tris.first() {
-            let p0 = pos_of(i0);
-            let p1 = pos_of(i1);
-            let p2 = pos_of(i2);
-            let a = p1 - p0;
-            let b = p2 - p0;
-            let winding_matches = a.cross(b).dot(staged_job.normal) > 0.0;
-            winding_matches == staged_job.is_reversed
-        } else {
-            false
-        };
+        // Decided on the whole triangulation, not its first triangle
+        // (see `winding_opposes_normal`).
+        let needs_flip = !staged_job.tris.is_empty()
+            && super::planar::winding_opposes_normal(
+                staged_job
+                    .tris
+                    .iter()
+                    .map(|&(i0, i1, i2)| (pos_of(i0), pos_of(i1), pos_of(i2))),
+                staged_job.normal,
+            ) != staged_job.is_reversed;
 
         for &(i0, i1, i2) in &staged_job.tris {
             let g0 = gid_of(i0);
@@ -2988,17 +2987,16 @@ pub(super) fn tessellate_face_with_shared_edges(
         if face_data.inner_wires().is_empty() {
             let mut local_indices = cdt_triangulate_simple(&local_positions, normal);
 
-            if local_indices.len() >= 3 {
-                let i0 = local_indices[0] as usize;
-                let i1 = local_indices[1] as usize;
-                let i2 = local_indices[2] as usize;
-                let a = local_positions[i1] - local_positions[i0];
-                let b = local_positions[i2] - local_positions[i0];
-                let tri_normal = a.cross(b);
-                if tri_normal.dot(normal) < 0.0 {
-                    for t in 0..local_indices.len() / 3 {
-                        local_indices.swap(t * 3 + 1, t * 3 + 2);
-                    }
+            let triangles = local_indices.chunks_exact(3).map(|t| {
+                (
+                    local_positions[t[0] as usize],
+                    local_positions[t[1] as usize],
+                    local_positions[t[2] as usize],
+                )
+            });
+            if super::planar::winding_opposes_normal(triangles, normal) {
+                for t in 0..local_indices.len() / 3 {
+                    local_indices.swap(t * 3 + 1, t * 3 + 2);
                 }
             }
 
