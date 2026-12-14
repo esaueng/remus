@@ -2403,7 +2403,10 @@ pub fn intersect_analytic_analytic(
 ///
 /// # Errors
 ///
-/// Returns `MathError` if algebraic intersection fails or marching diverges.
+/// Returns `MathError` if algebraic intersection fails or marching diverges,
+/// and [`MathError::ConvergenceFailure`] when a bounded cylinder pair's
+/// marched section cannot be qualified (see
+/// [`intersect_analytic_analytic_hinted`]).
 pub fn intersect_analytic_analytic_bounded(
     a: AnalyticSurface<'_>,
     b: AnalyticSurface<'_>,
@@ -2744,8 +2747,10 @@ fn marched_carrier_size(
 ///
 /// # Errors
 ///
-/// Returns `MathError` if algebraic intersection fails or marching diverges.
-#[allow(clippy::too_many_lines)]
+/// Returns `MathError` if algebraic intersection fails or marching diverges,
+/// and [`MathError::ConvergenceFailure`] when a bounded cylinder pair that
+/// both algebraic readings refused marches a section it cannot qualify
+/// against the actual section (see [`qualify_bounded_cylinder_section`]).
 pub fn intersect_analytic_analytic_hinted(
     a: AnalyticSurface<'_>,
     b: AnalyticSurface<'_>,
@@ -2762,7 +2767,50 @@ pub fn intersect_analytic_analytic_hinted(
     if let Some(result) = try_algebraic_intersection(&a, &b, v_range_hint_a, v_range_hint_b)? {
         return Ok(result);
     }
+    let marched = march_analytic_section(&a, &b, grid_res, hint_a, hint_b)?;
+    // A cylinder pair reaches the marcher with bands only after both of its
+    // algebraic readings refused; its fits are qualified by wall residuals,
+    // which near tangency say nothing of the section.
+    if let (AnalyticSurface::Cylinder(c1), AnalyticSurface::Cylinder(c2)) = (&a, &b)
+        && (v_range_hint_a.is_some() || v_range_hint_b.is_some())
+        && c1.axis().cross(c2.axis()).length_squared() >= 1e-12
+    {
+        qualify_bounded_cylinder_section(
+            c1,
+            c2,
+            &marched.curves,
+            marched.v_range_a,
+            marched.v_range_b,
+            marched.reach,
+        )?;
+    }
+    Ok(marched.curves)
+}
 
+/// The general marcher's section and what it was marched over.
+struct MarchedSection {
+    curves: Vec<IntersectionCurve>,
+    /// The `v` ranges marched on `a` and `b`.
+    v_range_a: (f64, f64),
+    v_range_b: (f64, f64),
+    /// The longest step a trace takes ([`MAX_STEP_RATIO`] initial steps):
+    /// an open trace stops within it of the band edge it leaves.
+    reach: f64,
+}
+
+/// The general marching path of [`intersect_analytic_analytic_hinted`], for
+/// pairs no algebraic reading answers.
+#[allow(clippy::too_many_lines)]
+fn march_analytic_section(
+    a: &AnalyticSurface<'_>,
+    b: &AnalyticSurface<'_>,
+    grid_res: usize,
+    hint_a: VRangeHint,
+    hint_b: VRangeHint,
+) -> Result<MarchedSection, MathError> {
+    let (a, b) = (*a, *b);
+    let v_range_hint_a = hint_a.range;
+    let v_range_hint_b = hint_b.range;
     let (surf_a, norm_a, u_range_a, default_v_a) = surface_closures(&a);
     let (surf_b, norm_b, u_range_b, default_v_b) = surface_closures(&b);
     let v_range_a = v_range_hint_a.unwrap_or(default_v_a);
@@ -2849,10 +2897,6 @@ pub fn intersect_analytic_analytic_hinted(
         }
     }
 
-    if seeds.is_empty() {
-        return Ok(vec![]);
-    }
-
     // The unit step of the pair scaled up by `1 / sub_unit`, scaled back;
     // the floor only guards the marcher's own minimum step (`h_min`).
     let march_step = if sub_unit < 1.0 {
@@ -2861,6 +2905,14 @@ pub fn intersect_analytic_analytic_hinted(
     } else {
         (char_size * 0.02).clamp(0.005, 0.5)
     };
+    if seeds.is_empty() {
+        return Ok(MarchedSection {
+            curves: Vec::new(),
+            v_range_a,
+            v_range_b,
+            reach: MAX_STEP_RATIO * march_step,
+        });
+    }
     // Which branch a section point is on is no matter of step-sized
     // distance: a cylinder through a torus's spine cuts the tube in two loops
     // one tube diameter apart, and a merge radius of ten steps (0.05 at unit
@@ -3117,7 +3169,12 @@ pub fn intersect_analytic_analytic_hinted(
         }
     }
 
-    Ok(curves)
+    Ok(MarchedSection {
+        curves,
+        v_range_a,
+        v_range_b,
+        reach: MAX_STEP_RATIO * march_step,
+    })
 }
 
 /// Try algebraic (closed-form or semi-algebraic) intersection for known
@@ -4386,6 +4443,346 @@ fn on_cylinder_section(
             distance_to_cylinder_section(c1, c2, p).is_some_and(|d| d <= CYL_CYL_FIT_TARGET)
         })
     })
+}
+
+/// The section of two cylinders read as one curve on the first: the zero set
+/// on `c1` of `D = F₁ − F₂`, `Fᵢ` the squared distance from axis `i` less
+/// `rᵢ²`. Relative to `c1`'s origin, with `q = p − o₁`, `e = o₂ − o₁` and
+/// `e⊥ = e − (e·a₂)a₂`,
+///
+/// `D(q) = (q·(a₂ − a₁))(q·(a₂ + a₁)) + 2q·e⊥ − |e⊥|² + (r₂ − r₁)(r₂ + r₁)`,
+///
+/// the difference of the squared axial terms factored and the radii's
+/// difference taken first, so nothing cancels where the walls are nearly
+/// tangent. There both wall residuals of a point off the section are tiny (a
+/// point `8e-6` off the section of radius-5 cylinders at sine `1e-4` misses
+/// each wall by under `1e-9`), while the gradient of `D` along `c1` stays
+/// transverse to the section, so `|D|` over that gradient measures the
+/// distance itself.
+///
+/// `D` is a quadratic polynomial whose Hessian `2(a₂a₂ᵀ − a₁a₁ᵀ)` has norm
+/// `2 sin θ` (`θ` the angle between the axes), so `D` is known exactly about
+/// any point to within `|∇D| ρ + sin θ ρ²` over a ball of radius `ρ`; along
+/// `c1` the wall's curvature adds at most `|∇D| / r₁` to the Hessian.
+struct CylinderSectionField {
+    o1: Point3,
+    a1: Vec3,
+    r1: f64,
+    d: Vec3,
+    m: Vec3,
+    e_len: f64,
+    e_perp: Vec3,
+    e_perp_sq: f64,
+    delta: f64,
+    sine: f64,
+}
+
+/// A point of the section reached from a query point
+/// ([`CylinderSectionField::foot`]).
+#[derive(Clone, Copy)]
+struct SectionFoot {
+    /// The section point.
+    point: Point3,
+    /// Its distance from the query point: an upper bound on the query
+    /// point's distance to the section.
+    distance: f64,
+    /// Radius about `point` within which the section is this one arc. Over
+    /// `ρ = |∇D along c1| / (3(2 sin θ + |∇D| / r₁))` the gradient along the
+    /// (developable) wall turns by under 27 degrees, so `D` is monotone along
+    /// its direction there and its zero set is a single graph through
+    /// `point`, alone within `0.89 ρ` along the wall; `0.8 ρ` covers the gap
+    /// between chord and geodesic. `ρ` is capped at `r₁`, short of wrapping
+    /// the cylinder.
+    separation: f64,
+}
+
+impl CylinderSectionField {
+    fn new(c1: &CylindricalSurface, c2: &CylindricalSurface) -> Self {
+        let (a1, a2) = (c1.axis(), c2.axis());
+        let e = c2.origin() - c1.origin();
+        let e = Vec3::new(e.x(), e.y(), e.z());
+        let e_perp = e - a2 * e.dot(a2);
+        Self {
+            o1: c1.origin(),
+            a1,
+            r1: c1.radius(),
+            d: a2 - a1,
+            m: a2 + a1,
+            e_len: e.length(),
+            e_perp,
+            e_perp_sq: e_perp.dot(e_perp),
+            delta: (c2.radius() - c1.radius()) * (c2.radius() + c1.radius()),
+            sine: a1.cross(a2).length(),
+        }
+    }
+
+    /// `D` at `x`, its gradient, and a bound on the value's rounding: a
+    /// running error over the formula's terms, the rounding of its inputs'
+    /// differences included, taken eight times over. A conservative
+    /// estimate, not a certified interval.
+    fn evaluate(&self, x: Point3) -> (f64, Vec3, f64) {
+        let q = x - self.o1;
+        let q = Vec3::new(q.x(), q.y(), q.z());
+        let (qd, qm, qe) = (q.dot(self.d), q.dot(self.m), q.dot(self.e_perp));
+        let value = qd.mul_add(qm, 2.0f64.mul_add(qe, -self.e_perp_sq) + self.delta);
+        let gradient = self.d * qm + self.m * qd + self.e_perp * 2.0;
+        let q_len = q.length();
+        let eps = f64::EPSILON;
+        let product = 8.0 * eps * q_len * (qm.abs() + qd.abs());
+        let offset = 16.0 * eps * self.e_len * 2.0f64.mul_add(q_len, self.e_perp.length());
+        let sum = 4.0 * eps * (2.0f64.mul_add(qe.abs(), (qd * qm).abs()) + self.e_perp_sq);
+        let bound = 8.0 * (product + offset + sum + 6.0 * eps * self.delta.abs());
+        (value, gradient, bound)
+    }
+
+    /// `x` moved radially onto `c1`, with the wall's normal there, or `None`
+    /// on its axis.
+    fn onto_wall(&self, x: Point3) -> Option<(Point3, Vec3)> {
+        let q = x - self.o1;
+        let q = Vec3::new(q.x(), q.y(), q.z());
+        let along = q.dot(self.a1);
+        let radial = q - self.a1 * along;
+        let len = radial.length();
+        (len > 0.0 && len.is_finite()).then(|| {
+            let n = radial * (1.0 / len);
+            (self.o1 + self.a1 * along + n * self.r1, n)
+        })
+    }
+
+    /// The section point Newton's method on `D` along `c1` reaches from `p`
+    /// (moved radially onto `c1` first), or `None` where the field cannot
+    /// resolve the section: the gradient along `c1` vanishes, `D`'s rounding
+    /// bound exceeds a sixteenth of `resolution` times that gradient, or 32
+    /// steps do not settle within a thousandth of `resolution`.
+    fn foot(&self, p: Point3, resolution: f64) -> Option<SectionFoot> {
+        let (mut x, mut n) = self.onto_wall(p)?;
+        for _ in 0..32 {
+            let (value, gradient, bound) = self.evaluate(x);
+            let along = gradient - n * n.dot(gradient);
+            let slope = along.length();
+            if !(slope > 0.0 && slope.is_finite()) || bound > resolution / 16.0 * slope {
+                return None;
+            }
+            let step = value / slope;
+            if step.abs() <= 1e-3 * resolution {
+                let curvature = 2.0f64.mul_add(self.sine, gradient.length() / self.r1);
+                let reach = if curvature > 0.0 {
+                    (slope / (3.0 * curvature)).min(self.r1)
+                } else {
+                    self.r1
+                };
+                return Some(SectionFoot {
+                    point: x,
+                    distance: (x - p).length(),
+                    separation: 0.8 * reach,
+                });
+            }
+            (x, n) = self.onto_wall(x - along * (step / slope))?;
+        }
+        None
+    }
+
+    /// Whether `D` is proved nonzero over the ball of radius `rho` about `c`:
+    /// its value there exceeds the exact quadratic remainder and the
+    /// rounding bound.
+    fn clear(&self, c: Point3, rho: f64) -> bool {
+        let (value, gradient, bound) = self.evaluate(c);
+        value.abs() > gradient.length().mul_add(rho, self.sine * rho * rho) + bound
+    }
+}
+
+/// Cells of `c1`'s band examined before [`covers_bounded_section`] gives up.
+const SECTION_COVER_CELLS: usize = 1 << 15;
+
+/// Whether every point of the section of `c1` and `c2` within both bands
+/// lies on an arc the qualified `feet` vouch for. `c1`'s band (every angle,
+/// `v_range_1` along the axis) is cut into cells, each bounded by the ball
+/// of its half diagonal in the developed wall about its centre, and halved
+/// along its longer side until each cell is proved
+///
+/// - off `c2`'s band (`v_range_2`), the axial coordinate being 1-Lipschitz;
+/// - free of the section, `D` nonzero over the ball
+///   ([`CylinderSectionField::clear`]); or
+/// - within a foot's separation radius, so any section point in it lies on
+///   that foot's arc, which a qualified curve traces.
+///
+/// `false` once [`SECTION_COVER_CELLS`] cells are spent, or a cell falls
+/// under a millionth of the radius: a tangency, where `D` and its gradient
+/// vanish together, is never proved either way.
+fn covers_bounded_section(
+    field: &CylinderSectionField,
+    c1: &CylindricalSurface,
+    c2: &CylindricalSurface,
+    v_range_1: (f64, f64),
+    v_range_2: (f64, f64),
+    feet: &[SectionFoot],
+    bucket: f64,
+) -> bool {
+    use std::collections::BTreeMap;
+    #[allow(clippy::cast_possible_truncation)]
+    let key =
+        |p: Point3| [p.x(), p.y(), p.z()].map(|c| (c / bucket).floor().clamp(-1e15, 1e15) as i64);
+    let mut buckets: BTreeMap<[i64; 3], Vec<usize>> = BTreeMap::new();
+    for (i, foot) in feet.iter().enumerate() {
+        buckets.entry(key(foot.point)).or_default().push(i);
+    }
+    let covered = |c: Point3, rho: f64| {
+        let [x, y, z] = key(c);
+        (-1..=1).any(|i| {
+            (-1..=1).any(|j| {
+                (-1..=1).any(|k| {
+                    buckets.get(&[x + i, y + j, z + k]).is_some_and(|ids| {
+                        ids.iter()
+                            .any(|&f| (c - feet[f].point).length() + rho <= feet[f].separation)
+                    })
+                })
+            })
+        })
+    };
+    let r1 = c1.radius();
+    let (lo, hi) = v_range_1;
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    let rows = ((hi - lo) / (TAU * r1 / 32.0)).ceil().clamp(1.0, 256.0) as usize;
+    let mut cells: Vec<[f64; 4]> = Vec::with_capacity(32 * rows);
+    for i in 0..32_u32 {
+        for j in 0..rows {
+            #[allow(clippy::cast_precision_loss)]
+            let (j0, j1) = (j as f64 / rows as f64, (j + 1) as f64 / rows as f64);
+            cells.push([
+                TAU * f64::from(i) / 32.0,
+                TAU * f64::from(i + 1) / 32.0,
+                (hi - lo).mul_add(j0, lo),
+                (hi - lo).mul_add(j1, lo),
+            ]);
+        }
+    }
+    let floor = 1e-6 * r1;
+    let mut spent = 0;
+    while let Some([u0, u1, v0, v1]) = cells.pop() {
+        spent += 1;
+        if spent > SECTION_COVER_CELLS {
+            return false;
+        }
+        let (du, dv) = (r1 * (u1 - u0), v1 - v0);
+        let rho = 0.5 * du.hypot(dv);
+        let c = c1.evaluate(f64::midpoint(u0, u1), f64::midpoint(v0, v1));
+        let v2 = (c - c2.origin()).dot(c2.axis());
+        if v2 + rho < v_range_2.0 || v2 - rho > v_range_2.1 {
+            continue;
+        }
+        if field.clear(c, rho) || covered(c, rho) {
+            continue;
+        }
+        if rho < floor {
+            return false;
+        }
+        if du >= dv {
+            let um = f64::midpoint(u0, u1);
+            cells.push([u0, um, v0, v1]);
+            cells.push([um, u1, v0, v1]);
+        } else {
+            let vm = f64::midpoint(v0, v1);
+            cells.push([u0, u1, v0, vm]);
+            cells.push([u0, u1, vm, v1]);
+        }
+    }
+    true
+}
+
+/// Qualify the marched section of two cylinders whose algebraic readings
+/// both refused, over the bands it was marched in (`v_range_1` on `c1`,
+/// `v_range_2` on `c2`). The marcher qualifies its fits by wall residuals
+/// alone, and where the walls are nearly tangent a point well off the
+/// section misses both walls by less than the fit residual: radius-5
+/// cylinders whose axes cross at sine `1e-4`, radii one ulp apart, marched
+/// two half loops that stalled at the near-crossings (the walls' normals
+/// parallel to `1e-10`), up to `8e-6` off the section, and silently dropped
+/// the branches that run on from there to the band edges; slightly skew
+/// pairs marched nothing at all. The curves are accepted only when
+///
+/// - each sample and eight evaluations per sample lie within
+///   [`CYL_CYL_FIT_TARGET`] of the section, read by its transverse field
+///   ([`CylinderSectionField`]), not by wall residuals;
+/// - at each, the section is one arc over at least `reach` (one longest
+///   march step), so no step could have crossed onto another branch;
+/// - no two curves come within the smallest such radius of each other,
+///   which would be one branch traced twice;
+/// - each end of an open curve lies within `reach` of a band edge of either
+///   cylinder, so no trace stopped inside the bands at a tangency;
+/// - every section point within both bands lies on an arc they trace
+///   ([`covers_bounded_section`]), so no branch or loop is missing, an empty
+///   result included.
+///
+/// Otherwise the section is refused whole with
+/// [`MathError::ConvergenceFailure`], as the marcher refuses a fit it cannot
+/// qualify. Accepted curves are returned unchanged.
+fn qualify_bounded_cylinder_section(
+    c1: &CylindricalSurface,
+    c2: &CylindricalSurface,
+    curves: &[IntersectionCurve],
+    v_range_1: (f64, f64),
+    v_range_2: (f64, f64),
+    reach: f64,
+) -> Result<(), MathError> {
+    use crate::traits::ParametricCurve;
+    let refuse = Err(MathError::ConvergenceFailure { iterations: 0 });
+    let field = CylinderSectionField::new(c1, c2);
+    let mut feet = Vec::new();
+    let mut separation = f64::INFINITY;
+    for c in curves {
+        let (t0, t1) = c.curve.domain();
+        let n = 8 * c.points.len().max(16);
+        #[allow(clippy::cast_precision_loss)]
+        let along = (0..=n).map(|i| {
+            ParametricCurve::evaluate(&c.curve, (t1 - t0).mul_add(i as f64 / n as f64, t0))
+        });
+        for p in c.points.iter().map(|ip| ip.point).chain(along) {
+            let Some(foot) = field.foot(p, CYL_CYL_FIT_TARGET) else {
+                return refuse;
+            };
+            if foot.distance > CYL_CYL_FIT_TARGET || foot.separation < reach {
+                return refuse;
+            }
+            separation = separation.min(foot.separation);
+            feet.push(foot);
+        }
+    }
+    for (i, ci) in curves.iter().enumerate() {
+        for cj in &curves[i + 1..] {
+            let near = ci.points.iter().any(|pi| {
+                cj.points
+                    .iter()
+                    .any(|pj| (pi.point - pj.point).length() < separation)
+            });
+            if near {
+                return refuse;
+            }
+        }
+    }
+    let on_band_edge = |p: Point3| {
+        [(c1, v_range_1), (c2, v_range_2)]
+            .into_iter()
+            .any(|(c, (lo, hi))| {
+                let v = (p - c.origin()).dot(c.axis());
+                (v - lo).abs().min((hi - v).abs()) <= reach
+            })
+    };
+    for c in curves {
+        let (Some(first), Some(last)) = (c.points.first(), c.points.last()) else {
+            return refuse;
+        };
+        if first.point != last.point && !(on_band_edge(first.point) && on_band_edge(last.point)) {
+            return refuse;
+        }
+    }
+    if !covers_bounded_section(&field, c1, c2, v_range_1, v_range_2, &feet, reach) {
+        return refuse;
+    }
+    Ok(())
 }
 
 /// `a·b` as the exact pair `(product, rounding error)`.
@@ -6045,6 +6442,9 @@ mod quartic_cycle_tests;
 
 #[cfg(test)]
 mod marcher_scale_tests;
+
+#[cfg(test)]
+mod bounded_cylinder_tests;
 
 #[cfg(test)]
 mod torus_norm_tests {
