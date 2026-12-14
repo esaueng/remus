@@ -24,6 +24,7 @@ use super::helpers::{FacePolygon, extract_inner_wire_positions};
 use crate::tessellate::surface_normal::face_surface_normal_at;
 
 mod split_runout;
+mod wall_runout;
 
 #[derive(Clone)]
 enum FaceSpecOrigin {
@@ -2509,6 +2510,37 @@ pub fn fillet_rolling_ball_with_origins(
             }
         }
 
+        // Vertices that only split the boundary a cylinder wall shares with one
+        // other face: the feet of the wall's seam standing on that boundary,
+        // and the splits a union leaves along it.
+        let wall_splits: HashSet<usize> = {
+            let mut splits = HashSet::default();
+            for &face_id in &shell_face_ids {
+                let face = topo.face(face_id)?;
+                if !matches!(face.surface(), FaceSurface::Cylinder(_)) {
+                    continue;
+                }
+                for oe in topo.wire(face.outer_wire())?.edges() {
+                    let edge = topo.edge(oe.edge())?;
+                    for vertex in [edge.start(), edge.end()] {
+                        let mut faces: Vec<usize> = vertex_faces
+                            .get(&vertex.index())
+                            .map(|faces| faces.iter().map(|face| face.index()).collect())
+                            .unwrap_or_default();
+                        faces.compact_sort_unstable();
+                        faces.dedup();
+                        if faces.len() == 2 {
+                            splits.insert(vertex.index());
+                        }
+                    }
+                }
+            }
+            splits
+        };
+        // Band-fit refusals that hold unless the stripe ends on a wall whose
+        // boundary split was the obstacle (see `wall_runout`).
+        let mut wall_split_cliffs: Vec<((usize, usize), crate::OperationsError)> = Vec::new();
+
         // Phase 2b: Validate that the fillet band fits within adjacent face geometry.
         // On each planar support face the band's contact line runs one setback
         // from the target edge: `radius · tan(θ/2)` between planes
@@ -2553,47 +2585,70 @@ pub fn fillet_rolling_ball_with_origins(
                     Some(p) => p,
                     None => continue,
                 };
-                for &edge_pt in &[p_start, p_end] {
+                for (edge_pt, end_vertex) in [(p_start, edge.start()), (p_end, edge.end())] {
                     // (the reach the band needs, what the face offers) at the
-                    // tightest adjacent edge sharing this vertex.
-                    let mut tightest: Option<(f64, f64)> = None;
-                    for (i, pos) in poly.positions.iter().enumerate() {
-                        let next_i = (i + 1) % poly.positions.len();
-                        let next_pos = poly.positions[next_i];
-                        // Skip the target edge itself
-                        if target_set.contains(&poly.wire_edge_ids[i].index()) {
-                            continue;
+                    // tightest adjacent edge sharing this vertex. `past_splits`
+                    // reads an adjacent rim arc through the vertices that
+                    // only split it (`wall_splits`).
+                    let tightest_reach = |past_splits: bool| -> Option<(f64, f64)> {
+                        let count = poly.positions.len();
+                        let mut tightest: Option<(f64, f64)> = None;
+                        for (i, pos) in poly.positions.iter().enumerate() {
+                            let next_i = (i + 1) % count;
+                            let next_pos = poly.positions[next_i];
+                            // Skip the target edge itself
+                            if target_set.contains(&poly.wire_edge_ids[i].index()) {
+                                continue;
+                            }
+                            // Only check edges sharing the vertex
+                            let (mut far_i, onward) = if (*pos - edge_pt).length() < tol.linear {
+                                (next_i, true)
+                            } else if (next_pos - edge_pt).length() < tol.linear {
+                                (i, false)
+                            } else {
+                                continue;
+                            };
+                            for _ in 0..count {
+                                if !past_splits
+                                    || !wall_splits.contains(&poly.vertex_ids[far_i].index())
+                                {
+                                    break;
+                                }
+                                let (beyond, across) = if onward {
+                                    ((far_i + 1) % count, far_i)
+                                } else {
+                                    ((far_i + count - 1) % count, (far_i + count - 1) % count)
+                                };
+                                if target_set.contains(&poly.wire_edge_ids[across].index()) {
+                                    break;
+                                }
+                                far_i = beyond;
+                            }
+                            let far = poly.positions[far_i];
+                            let offset = far - edge_pt;
+                            let extent = if edge_len_sq > 0.0 {
+                                (offset - edge_dir * (offset.dot(edge_dir) / edge_len_sq)).length()
+                            } else {
+                                offset.length()
+                            };
+                            // A collinear continuation runs alongside the contact
+                            // line rather than across it; it keeps the legacy bound
+                            // too.
+                            let bound = if straight && extent > tol.linear {
+                                (setback, extent)
+                            } else {
+                                (radius, offset.length())
+                            };
+                            if tightest.is_none_or(|(need, have)| bound.1 - bound.0 < have - need) {
+                                tightest = Some(bound);
+                            }
                         }
-                        // Only check edges sharing the vertex
-                        let far = if (*pos - edge_pt).length() < tol.linear {
-                            next_pos
-                        } else if (next_pos - edge_pt).length() < tol.linear {
-                            *pos
-                        } else {
-                            continue;
-                        };
-                        let offset = far - edge_pt;
-                        let extent = if edge_len_sq > 0.0 {
-                            (offset - edge_dir * (offset.dot(edge_dir) / edge_len_sq)).length()
-                        } else {
-                            offset.length()
-                        };
-                        // A collinear continuation runs alongside the contact
-                        // line rather than across it; it keeps the legacy bound
-                        // too.
-                        let bound = if straight && extent > tol.linear {
-                            (setback, extent)
-                        } else {
-                            (radius, offset.length())
-                        };
-                        if tightest.is_none_or(|(need, have)| bound.1 - bound.0 < have - need) {
-                            tightest = Some(bound);
-                        }
-                    }
-                    if let Some((need, have)) = tightest
+                        tightest
+                    };
+                    if let Some((need, have)) = tightest_reach(false)
                         && need >= have
                     {
-                        return Err(crate::OperationsError::Blend(
+                        let cliff = crate::OperationsError::Blend(
                             remus_blend::BlendError::CliffEncountered {
                                 edge: edge_id,
                                 face: fid,
@@ -2606,7 +2661,15 @@ pub fn fillet_rolling_ball_with_origins(
                                     0.0
                                 },
                             },
-                        ));
+                        );
+                        // Only a stripe that turns out to end on that wall
+                        // may reach past such a split; the refusal waits for the
+                        // wall-runout verdict.
+                        if tightest_reach(true).is_some_and(|(need, have)| need < have) {
+                            wall_split_cliffs.push(((edge_id.index(), end_vertex.index()), cliff));
+                        } else {
+                            return Err(cliff);
+                        }
                     }
                 }
             }
@@ -3719,6 +3782,76 @@ pub fn fillet_rolling_ball_with_origins(
             }
         }
 
+        // Lone convex stripes that run end-on into a cylindrical wall (a
+        // block's top edge dead-ending in a round boss); see `wall_runout`.
+        // Their end contacts land on the wall, and the wall's loop is
+        // restated to follow the stripe's end.
+        let mut wall_wires = wall_runout::WallWires::default();
+        let mut wall_runouts: HashMap<(usize, usize), wall_runout::WallRunout> = HashMap::default();
+        for &edge_id in &filtered_edges {
+            let Some(&side) = planar_edge_sides.get(&edge_id.index()) else {
+                continue;
+            };
+            if side > 0.0 {
+                continue;
+            }
+            let Some(&[f1, f2]) = edge_to_faces.get(&edge_id.index()).map(Vec::as_slice) else {
+                continue;
+            };
+            let (Some(normal1), Some(normal2)) = (
+                topo.face(f1)?.effective_plane_normal(),
+                topo.face(f2)?.effective_plane_normal(),
+            ) else {
+                continue;
+            };
+            let edge = topo.edge(edge_id)?;
+            for vid in [edge.start(), edge.end()] {
+                let vi = vid.index();
+                if vertex_fillet_edges.get(&vi).map_or(0, Vec::len) != 1
+                    || g1_chain_vertices.contains(&vi)
+                    || exact_corner_balls.contains_key(&vi)
+                    || torus_corners.contains_key(&vi)
+                    || split_runouts.contains_key(&vi)
+                    || planar_runout_planes.contains_key(&(edge_id.index(), vi))
+                    || setback_map
+                        .get(&(edge_id.index(), vi))
+                        .is_some_and(|setback| *setback > 0.0)
+                {
+                    continue;
+                }
+                let Some((centre, c1, c2)) = planar_rolling_ball_section(
+                    topo.vertex(vid)?.point(),
+                    normal1,
+                    normal2,
+                    side,
+                    radius,
+                    tol,
+                ) else {
+                    continue;
+                };
+                let end = wall_runout::StripeEnd {
+                    edge: edge_id,
+                    vertex: vid,
+                    supports: [f1, f2],
+                    centre,
+                    section: [c1, c2],
+                    radius,
+                };
+                if let Some(run) =
+                    wall_wires.qualify(topo, &end, &vertex_faces, &edge_to_faces, tol)?
+                {
+                    fillet_contact_map.insert((vi, edge_id.index(), f1.index()), run.contacts[0]);
+                    fillet_contact_map.insert((vi, edge_id.index(), f2.index()), run.contacts[1]);
+                    wall_runouts.insert((edge_id.index(), vi), run);
+                }
+            }
+        }
+        for (end, cliff) in wall_split_cliffs {
+            if !wall_runouts.contains_key(&end) {
+                return Err(cliff);
+            }
+        }
+
         // Arc-runout closure data. When a single arc fillet terminates tangent to a
         // flat neighbour, its strip end cross-section straddles two planes (the two
         // contact-face planes) and cannot be shared by either neighbour alone. The
@@ -4020,8 +4153,28 @@ pub fn fillet_rolling_ball_with_origins(
         // vertex sharing. Declared before Phase 3 so pass-through faces
         // can publish too.
         let mut analytic_boundary_curves: Vec<crate::boolean::BoundaryCurveOverride> = Vec::new();
+        analytic_boundary_curves.extend(wall_wires.take_curves());
+        // The restated loops of the walls stripes run end-on into.
+        let mut rewired_outers = crate::boolean::RewiredOuters::default();
 
         for &face_id in &shell_face_ids {
+            // A wall some stripe runs end-on into: its loop was restated when
+            // the runout qualified.
+            if let Some((outer, curves)) = wall_wires.wall_outer(topo, face_id)? {
+                analytic_boundary_curves.extend(curves);
+                rewired_outers.insert(face_id.index(), outer);
+                push_face_spec(
+                    &mut all_specs,
+                    &mut all_spec_origins,
+                    FaceSpec::Existing {
+                        face: face_id,
+                        outer: None,
+                    },
+                    FaceSpecOrigin::Modified(face_id),
+                );
+                continue;
+            }
+
             // A face the blend never reaches, carrying a loop only topology can
             // express: copy it whole. Its edges join the assembly's shared pool, so
             // the trimmed cap that keeps the same hole reuses the very same rim.
@@ -4544,6 +4697,9 @@ pub fn fillet_rolling_ball_with_origins(
                     }
                 }
             }
+            // A split the stripe's end passed on its way to a wall is no
+            // longer a vertex of this support.
+            new_verts.retain(|&point| !wall_wires.dropped(point, tol));
             // Tangency-split points from torus corners crossing coplanar
             // seams land strictly inside straight boundary spans here.
             let new_verts = insert_tangency_splits(new_verts, &all_qs, tol);
@@ -4819,6 +4975,7 @@ pub fn fillet_rolling_ball_with_origins(
             for (row, vertex) in [(0, edge.start()), (n_v - 1, edge.end())] {
                 let runs_out = planar_runout_planes
                     .contains_key(&(edge_id.index(), vertex.index()))
+                    || wall_runouts.contains_key(&(edge_id.index(), vertex.index()))
                     || split_runouts
                         .get(&vertex.index())
                         .is_some_and(|split| split.edge == edge_id.index());
@@ -4954,6 +5111,13 @@ pub fn fillet_rolling_ball_with_origins(
                             curve,
                             trim,
                         });
+                    } else if let Some(kink) = wall_runouts
+                        .get(&(edge_id.index(), vertex.index()))
+                        .and_then(|run| run.kink)
+                    {
+                        // The wall's seam crosses this end: its foot splits
+                        // the end boundary, whose pieces the wall published.
+                        kinks.push((start, end, kink));
                     }
                 }
                 // `grid[0][1]` is the original sharp-edge point, which sits on the
@@ -5028,6 +5192,18 @@ pub fn fillet_rolling_ball_with_origins(
             }) {
                 return Err(crate::OperationsError::InvalidInput {
                     reason: "two-plane fillet runout needs an exact cylindrical stripe".into(),
+                });
+            }
+            // So is a runout onto a cylindrical wall: its end boundary is
+            // where the two cylinders cross.
+            if [edge.start(), edge.end()]
+                .iter()
+                .any(|vertex| wall_runouts.contains_key(&(edge_id.index(), vertex.index())))
+            {
+                return Err(crate::OperationsError::InvalidInput {
+                    reason:
+                        "fillet runout onto a cylindrical wall needs an exact cylindrical stripe"
+                            .into(),
                 });
             }
 
@@ -6189,10 +6365,11 @@ pub fn fillet_rolling_ball_with_origins(
             tol,
         )?;
 
-        let assembly = crate::boolean::assemble_solid_mixed_with_history_and_curves(
+        let assembly = crate::boolean::assemble_solid_mixed_rewired(
             topo,
             &all_specs,
             &analytic_boundary_curves,
+            &rewired_outers,
             tol,
         )?;
         let solid_id = assembly.solid;
@@ -6200,7 +6377,40 @@ pub fn fillet_rolling_ball_with_origins(
         // Merge co-surface faces that the fillet may have split. This keeps the
         // face count minimal, preventing the downstream boolean from triggering
         // the mesh boolean fallback on moderate-complexity filleted solids.
-        let unify_history = crate::heal::unify_faces_with_history(topo, solid_id).ok();
+        //
+        // A wall some stripe runs end-on into is left out of that merge. Where
+        // it has grown under the foot of its neighbour's seam, the two walls of
+        // the one cylinder would merge into a face whose seam stops short
+        // inside it: the shell still validates, but the face meshes to nothing
+        // and ray casts read the uncovered sliver as material. The restated
+        // walls stay the faces the body had, and so does every face the
+        // merge groups with one: the whole group is left as it stands.
+        // Taking only the restated walls out of a group can leave faces
+        // that no longer touch (bands above and below the walls); merged as
+        // one face they fail validation, which takes every other merge of
+        // the pass back with them. Every other group, and every fillet
+        // without such a wall, merges exactly as before.
+        let restated: HashSet<FaceId> = all_specs
+            .iter()
+            .zip(&assembly.faces_by_spec)
+            .filter_map(|(spec, made)| {
+                if let FaceSpec::Existing { face, outer: None } = spec
+                    && rewired_outers.contains_key(&face.index())
+                {
+                    *made
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let unify_history = if restated.is_empty() {
+            crate::heal::unify_faces_with_history(topo, solid_id)
+        } else {
+            crate::heal::unify_faces_with_history_selecting(topo, solid_id, |_, faces| {
+                (!faces.iter().any(|face| restated.contains(face))).then(|| faces.to_vec())
+            })
+        }
+        .ok();
         // Reject a geometrically-degenerate assembly. This engine is built around
         // polygonal wires with distinct corner vertices; a closed circular edge
         // (a cylinder/cone rim, where start vertex == end vertex) collapses its

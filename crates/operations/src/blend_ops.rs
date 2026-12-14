@@ -2552,6 +2552,440 @@ fn fillet_cascade_attempts(
     edges: &[EdgeId],
     radius: f64,
 ) -> Result<BlendResult, OperationsError> {
+    let refusal = match fillet_cascade_attempts_as_given(topo, solid, edges, radius) {
+        Ok(result) => return Ok(result),
+        Err(error) => error,
+    };
+    // A boss the boolean left in pieces: the same attempts with the pieces
+    // the selection runs along merged into one face. Last, so every
+    // selection that builds as given keeps its result.
+    match preview_checks::optional(|| {
+        transactional(topo, |t| fillet_on_merged_boss(t, solid, edges, radius))
+    }) {
+        Ok(Some(result)) => Ok(result),
+        Ok(None) | Err(_) => Err(refusal),
+    }
+}
+
+/// Whether `face`, a cylinder face, shares an edge with another face on the
+/// same cylinder and of the same orientation: one piece of a face a boolean
+/// left split.
+fn split_cylinder_piece(
+    topo: &Topology,
+    adjacency: &remus_topology::adjacency::AdjacencyIndex,
+    face: FaceId,
+) -> Result<bool, OperationsError> {
+    let data = topo.face(face)?;
+    if !matches!(data.surface(), FaceSurface::Cylinder(_)) {
+        return Ok(false);
+    }
+    for edge in remus_topology::explorer::face_edges(topo, face)? {
+        for &other in adjacency.faces_for_edge(edge) {
+            if other == face {
+                continue;
+            }
+            let neighbour = topo.face(other)?;
+            if neighbour.is_reversed() == data.is_reversed()
+                && crate::heal::surfaces_equivalent_pub(neighbour.surface(), data.surface())
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The cascade with the pieces of a boss the selection runs along merged
+/// into one face first, or `None` when no selected edge borders such a piece
+/// (or merging them changes nothing).
+///
+/// A boolean keeps a fused boss's side in the pieces its trimming left, each
+/// valid on its own. With a cylinder's parameter seam where a block's corner
+/// cuts it, the side comes out as one face; turned so the seam is anywhere
+/// else, the part above the block's top and the part beside the block (split
+/// again at the seam) stay separate faces on one cylinder, and the concave
+/// arc between the boss and the top is cut where they meet. The seam blend
+/// wants one face carrying the whole concave chain, and the boss corner one
+/// boss face bordering both its bands, so a selection that builds on the
+/// first body was refused on the second (`unsupported-vertex-blend`) though
+/// the two are the same solid.
+///
+/// Only the groups of same-cylinder faces that hold a face the selection
+/// runs along are merged, on a new shell over the input's faces: the input
+/// keeps its own faces and shell. The retry stands only when it honours the
+/// selection as given and keeps a usable face record; otherwise everything
+/// it made is rolled back and the selection stays refused:
+///
+/// - a selection that stops partway along an edge the boolean cut in pieces
+///   (part of the top arc) is refused, since on the merged body the band
+///   would run on over the pieces left out;
+/// - the record composes the merge with the blend's, so it reads from the
+///   input's faces, and a face the blend built on the merged boss names only
+///   the pieces bordering the selected edges it was built along
+///   ([`trace_merged_pieces`]); a blend without a record is refused.
+///
+/// The private merged body and the intermediate solids of the retry are
+/// retired once the result stands; if one cannot be, the retry stands down
+/// and is rolled back like any other.
+fn fillet_on_merged_boss(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    radius: f64,
+) -> Result<Option<BlendResult>, OperationsError> {
+    let source = topo.solid(solid)?;
+    if !source.inner_shells().is_empty() {
+        return Ok(None);
+    }
+    let faces = topo.shell(source.outer_shell())?.faces().to_vec();
+    let adjacency = topo.build_adjacency(solid)?;
+    let mut pieces: DetHashSet<FaceId> = DetHashSet::default();
+    for &edge in edges {
+        for &face in adjacency.faces_for_edge(edge) {
+            if split_cylinder_piece(topo, &adjacency, face)? {
+                pieces.insert(face);
+            }
+        }
+    }
+    if pieces.is_empty() {
+        return Ok(None);
+    }
+    // Nothing the retry makes outlives a retry that does not stand.
+    let scaffold = remus_topology::transaction::RollbackSnapshot::capture(topo);
+    match merged_boss_attempt(topo, solid, faces, &pieces, &adjacency, edges, radius) {
+        Ok(Some(result)) => {
+            drop(scaffold);
+            Ok(Some(result))
+        }
+        Ok(None) => {
+            scaffold.restore(topo);
+            Ok(None)
+        }
+        Err(error) => {
+            scaffold.restore(topo);
+            Err(error)
+        }
+    }
+}
+
+/// The body of [`fillet_on_merged_boss`], run under its rollback snapshot:
+/// `Ok(None)` and every error leave the snapshot to restore, and only a
+/// result whose scratch solids are all retired stands.
+fn merged_boss_attempt(
+    topo: &mut Topology,
+    solid: SolidId,
+    faces: Vec<FaceId>,
+    pieces: &DetHashSet<FaceId>,
+    adjacency: &remus_topology::adjacency::AdjacencyIndex,
+    edges: &[EdgeId],
+    radius: f64,
+) -> Result<Option<BlendResult>, OperationsError> {
+    use remus_topology::shell::Shell;
+    use remus_topology::solid::Solid;
+
+    let live_before: DetHashSet<SolidId> = topo.solids().iter().map(|(id, _)| id).collect();
+    let shell = topo.add_shell(Shell::new(faces)?);
+    let work = topo.add_solid(Solid::new(shell, Vec::new()));
+    let history = crate::heal::unify_faces_with_history_selecting(topo, work, |topo, group| {
+        // The merged face keeps the carrier of a piece the selection runs
+        // along; groups the selection does not touch stay as they are.
+        let keep = group.iter().copied().find(|face| pieces.contains(face))?;
+        matches!(topo.face(keep).ok()?.surface(), FaceSurface::Cylinder(_)).then(|| {
+            std::iter::once(keep)
+                .chain(group.iter().copied().filter(|&face| face != keep))
+                .collect()
+        })
+    })?;
+    splice_merged_boss_cycles(topo, &history.modified)?;
+    // A selected edge between two pieces is gone; that selection is not this.
+    let merged = topo.build_adjacency(work)?;
+    if history.faces_merged == 0
+        || edges
+            .iter()
+            .any(|&edge| merged.faces_for_edge(edge).len() != 2)
+        || stops_partway(topo, &merged, edges)?
+    {
+        return Ok(None);
+    }
+    let mut result = fillet_cascade_attempts_as_given(topo, work, edges, radius)?;
+    let merge = BlendFaceOrigins {
+        survived: history.modified.clone(),
+        ..BlendFaceOrigins::default()
+    };
+    let Some(mut origins) = result
+        .face_origins
+        .as_ref()
+        .and_then(|origins| merge.then(origins))
+    else {
+        return Ok(None);
+    };
+    trace_merged_pieces(&mut origins, &history.modified, adjacency, edges);
+    result.face_origins = Some(origins);
+    validate_complete_blend(
+        topo,
+        "fillet",
+        solid,
+        &result,
+        edges,
+        BlendSize::Fillet { radius },
+    )?;
+    // Retire the private merged body and the retry's intermediates; the
+    // result keeps every entity it shares with them.
+    let made: Vec<SolidId> = topo
+        .solids()
+        .iter()
+        .map(|(id, _)| id)
+        .filter(|id| *id != result.solid && !live_before.contains(id))
+        .collect();
+    for scratch in made {
+        // A scratch solid that cannot be retired (an arena problem the
+        // deletion trips over) would stay live beside the result: the
+        // retry does not stand, and its caller rolls everything back.
+        if let Err(error) = topo.delete_solid(scratch) {
+            log::debug!(
+                "fillet_on_merged_boss: scratch solid not retired, retry withdrawn: {error}"
+            );
+            return Ok(None);
+        }
+    }
+    Ok(Some(result))
+}
+
+/// Give each merged boss wall one boundary walk.
+///
+/// Unification stores a cylinder wall that stands partly outside the block
+/// and rises above its top as touching cycles (the part beside the block,
+/// the seam slit and the ring above it, meeting at the seam's vertices; see
+/// [`remus_topology::touching_cycles`]), and chart readers splice them on
+/// read. The boss-corner construction reads the stored wires and refuses a
+/// boss face with inner wires, so on the retry's private merged body each
+/// merged cylinder face whose cycles all splice into its outer walk gets that
+/// walk as its only wire: the same oriented edges, so the same region. Faces
+/// with a cycle that does not splice are left as stored. Only faces the merge
+/// built are touched, never the input's.
+///
+/// The cycles a face gives up are handed to a holder face of the same carrier
+/// in a scratch solid of its own, never left as standalone wires (which
+/// solid deletion keeps as roots, with their edges and vertices). The retry's
+/// cleanup deletes that solid with its other scratch solids, and a retry that
+/// does not stand rolls it back with everything else.
+fn splice_merged_boss_cycles(
+    topo: &mut Topology,
+    modified: &[(FaceId, FaceId)],
+) -> Result<(), OperationsError> {
+    let mut merged: Vec<FaceId> = modified
+        .iter()
+        .filter(|(from, into)| from != into)
+        .map(|&(_, into)| into)
+        .collect();
+    merged.compact_sort_unstable_by_key(|face| face.index());
+    merged.dedup();
+    for face in merged {
+        let data = topo.face(face)?;
+        if data.inner_wires().is_empty() || !matches!(data.surface(), FaceSurface::Cylinder(_)) {
+            continue;
+        }
+        let walks = remus_topology::touching_cycles::chart_walks(topo, data, true)?;
+        if !walks.spliced || !walks.holes.is_empty() {
+            continue;
+        }
+        let (outer, inner, surface) = (
+            data.outer_wire(),
+            data.inner_wires().to_vec(),
+            data.surface().clone(),
+        );
+        let holder = if data.is_reversed() {
+            remus_topology::face::Face::new_reversed(outer, inner, surface)
+        } else {
+            remus_topology::face::Face::new(outer, inner, surface)
+        };
+        let wire = topo.add_wire(remus_topology::wire::Wire::new(walks.outer, true)?);
+        topo.set_face_boundary_wires(face, wire, Vec::new())?;
+        let holder = topo.add_face(holder);
+        let shell = topo.add_shell(remus_topology::shell::Shell::new(vec![holder])?);
+        topo.add_solid(remus_topology::solid::Solid::new(shell, Vec::new()));
+    }
+    Ok(())
+}
+
+/// Whether a selected edge runs on, past one of its ends, into an edge that
+/// is not selected but lies on the same line or circle between the same two
+/// faces of the merged body: the selection stops partway along an edge the
+/// boolean cut in pieces.
+fn stops_partway(
+    topo: &Topology,
+    merged: &remus_topology::adjacency::AdjacencyIndex,
+    edges: &[EdgeId],
+) -> Result<bool, OperationsError> {
+    let mut at_vertex: DetHashMap<usize, Vec<EdgeId>> = DetHashMap::default();
+    for (edge, _) in merged.edge_faces_iter() {
+        let data = topo.edge(edge)?;
+        for vertex in [data.start(), data.end()] {
+            at_vertex.entry(vertex.index()).or_default().push(edge);
+        }
+    }
+    let pair = |edge: EdgeId| {
+        let mut faces = merged.faces_for_edge(edge).to_vec();
+        faces.compact_sort_unstable_by_key(|face| face.index());
+        faces
+    };
+    for &edge in edges {
+        let data = topo.edge(edge)?;
+        let faces = pair(edge);
+        for vertex in [data.start(), data.end()] {
+            for &other in at_vertex
+                .get(&vertex.index())
+                .map_or(&[][..], Vec::as_slice)
+            {
+                if other != edge
+                    && !edges.contains(&other)
+                    && pair(other) == faces
+                    && same_carrier(topo, edge, other)?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether two edges may lie on one carrier curve, for [`stops_partway`].
+///
+/// Lines and circles are compared exactly. Every other pairing that could
+/// share a carrier answers `true`: a wrong `false` here would let
+/// [`stops_partway`] accept a selection that stops partway along a cut edge,
+/// whereas a wrong `true` only stands the merged-boss retry down and keeps
+/// the original refusal. Only pairings that can never share a carrier (a
+/// line beside a conic, a circle beside a line or an open conic) answer
+/// `false`.
+fn same_carrier(topo: &Topology, a: EdgeId, b: EdgeId) -> Result<bool, OperationsError> {
+    let tolerance = remus_math::tolerance::Tolerance::new().linear * 100.0;
+    let (ea, eb) = (topo.edge(a)?, topo.edge(b)?);
+    Ok(match ea.curve() {
+        EdgeCurve::Line => match eb.curve() {
+            EdgeCurve::Line => {
+                let p = topo.vertex(ea.start())?.point();
+                let q = topo.vertex(ea.end())?.point();
+                let Ok(along) = (q - p).normalize() else {
+                    return Ok(true);
+                };
+                let mut on = true;
+                for vertex in [eb.start(), eb.end()] {
+                    let d = topo.vertex(vertex)?.point() - p;
+                    on &= (d - along * d.dot(along)).length() <= tolerance;
+                }
+                on
+            }
+            EdgeCurve::Circle(_)
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => false,
+            // A NURBS curve may be a straight line in disguise.
+            EdgeCurve::NurbsCurve(_) => true,
+        },
+        EdgeCurve::Circle(ca) => match eb.curve() {
+            EdgeCurve::Circle(cb) => {
+                (ca.center() - cb.center()).length() <= tolerance
+                    && (ca.radius() - cb.radius()).abs() <= tolerance
+                    && ca.normal().cross(cb.normal()).length() <= 1e-9
+            }
+            EdgeCurve::Line | EdgeCurve::Hyperbola(_) | EdgeCurve::Parabola(_) => false,
+            // An ellipse with equal axes or a rational NURBS may be this
+            // circle in another form.
+            EdgeCurve::Ellipse(_) | EdgeCurve::NurbsCurve(_) => true,
+        },
+        // Carriers not compared here: assume the selection may run on, so
+        // the retry stands down rather than widen it.
+        EdgeCurve::NurbsCurve(_)
+        | EdgeCurve::Ellipse(_)
+        | EdgeCurve::Hyperbola(_)
+        | EdgeCurve::Parabola(_) => true,
+    })
+}
+
+/// Trace the faces a merged-boss retry built back to the boss pieces they
+/// really meet.
+///
+/// Composed through the merge, a face built on the merged boss names every
+/// piece the merge consumed, including pieces nowhere near it. Each built
+/// face keeps, of each merged group, the pieces that border a selected edge
+/// whose other face is among its own sources (a band's run lies between its
+/// support and those pieces); failing that, the group's pieces that border
+/// any selected edge; failing that, the group's pieces it names.
+fn trace_merged_pieces(
+    origins: &mut BlendFaceOrigins,
+    modified: &[(FaceId, FaceId)],
+    adjacency: &remus_topology::adjacency::AdjacencyIndex,
+    edges: &[EdgeId],
+) {
+    let mut consumed: DetHashMap<usize, usize> = DetHashMap::default();
+    for &(from, into) in modified {
+        if from != into {
+            *consumed.entry(into.index()).or_default() += 1;
+        }
+    }
+    let group_of: DetHashMap<usize, usize> = modified
+        .iter()
+        .filter(|(from, into)| from != into && consumed.get(&into.index()) > Some(&1))
+        .map(|(from, into)| (from.index(), into.index()))
+        .collect();
+    let borders = |piece: FaceId, others: &[FaceId]| {
+        edges.iter().any(|&edge| {
+            let faces = adjacency.faces_for_edge(edge);
+            faces.contains(&piece)
+                && (others.is_empty() || faces.iter().any(|face| others.contains(face)))
+        })
+    };
+    for (_, sources) in &mut origins.created {
+        let others: Vec<FaceId> = sources
+            .iter()
+            .copied()
+            .filter(|face| !group_of.contains_key(&face.index()))
+            .collect();
+        let mut keep: DetHashSet<usize> = DetHashSet::default();
+        let mut groups: Vec<usize> = sources
+            .iter()
+            .filter_map(|face| group_of.get(&face.index()).copied())
+            .collect();
+        groups.compact_sort_unstable();
+        groups.dedup();
+        for group in groups {
+            let members: Vec<FaceId> = sources
+                .iter()
+                .copied()
+                .filter(|face| group_of.get(&face.index()) == Some(&group))
+                .collect();
+            let mut chosen: Vec<FaceId> = members
+                .iter()
+                .copied()
+                .filter(|&piece| !others.is_empty() && borders(piece, &others))
+                .collect();
+            if chosen.is_empty() {
+                chosen = members
+                    .iter()
+                    .copied()
+                    .filter(|&piece| borders(piece, &[]))
+                    .collect();
+            }
+            if chosen.is_empty() {
+                chosen = members;
+            }
+            keep.extend(chosen.iter().map(|face| face.index()));
+        }
+        sources
+            .retain(|face| !group_of.contains_key(&face.index()) || keep.contains(&face.index()));
+    }
+}
+
+/// [`fillet_cascade_attempts`] on the body as it stands: every engine and
+/// reordering, without merging a boss's pieces.
+fn fillet_cascade_attempts_as_given(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    radius: f64,
+) -> Result<BlendResult, OperationsError> {
     let refusal = match fillet_cascade_engines(topo, solid, edges, radius) {
         Ok(result) => return Ok(result),
         Err(error) => error,
@@ -2944,7 +3378,7 @@ fn fillet_carrying_cavities(
 /// peaks on its wire, which their fallback box covers, and the patch never
 /// leaves its carrier: the box around the carrier's discs at those axial
 /// extremes contains it.
-fn face_containment_box(
+pub(super) fn face_containment_box(
     topo: &Topology,
     face: FaceId,
 ) -> Result<Option<remus_math::aabb::Aabb3>, OperationsError> {
@@ -4346,3 +4780,6 @@ mod grouping_oracle_tests;
 
 #[cfg(test)]
 mod governed_fillet_tests;
+
+#[cfg(test)]
+mod merged_boss_tests;
