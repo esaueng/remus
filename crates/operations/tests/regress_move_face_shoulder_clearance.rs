@@ -488,12 +488,17 @@ fn cap_join_respects_rigid_placement_and_uniform_scale() {
 
 /// The faces of `solid` whose carrier keeps its generating record.
 fn recorded_faces(topo: &Topology, solid: SolidId) -> Vec<FaceId> {
+    use remus_topology::face::FaceSurface;
     solid_faces(topo, solid)
         .unwrap()
         .into_iter()
         .filter(|&face| match topo.face(face).unwrap().surface() {
-            remus_topology::face::FaceSurface::Nurbs(nurbs) => nurbs.generator().is_some(),
-            _ => false,
+            FaceSurface::Nurbs(nurbs) => nurbs.generator().is_some(),
+            FaceSurface::Plane { .. }
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => false,
         })
         .collect()
 }

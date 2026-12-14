@@ -121,7 +121,11 @@ fn recorded_session() -> Topology {
             FaceSurface::Nurbs(nurbs) => {
                 Some(FaceSurface::Nurbs(nurbs.clone().with_generator(record())))
             }
-            _ => None,
+            FaceSurface::Plane { .. }
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => None,
         })
         .collect();
     assert_eq!(recorded.len(), 1);
@@ -135,7 +139,11 @@ fn generators(topo: &Topology) -> Vec<Option<SurfaceGenerator>> {
         .iter()
         .filter_map(|(_, face)| match face.surface() {
             FaceSurface::Nurbs(nurbs) => Some(nurbs.generator().cloned()),
-            _ => None,
+            FaceSurface::Plane { .. }
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => None,
         })
         .collect()
 }
@@ -587,7 +595,11 @@ fn generating_records_round_trip_in_format_2() {
         .iter()
         .filter_map(|(_, face)| match face.surface() {
             FaceSurface::Nurbs(nurbs) => Some(nurbs.knots_u().as_ptr()),
-            _ => None,
+            FaceSurface::Plane { .. }
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => None,
         })
         .collect();
     assert_ne!(nurbs[0], nurbs[1]);

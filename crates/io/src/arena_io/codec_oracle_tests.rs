@@ -773,7 +773,11 @@ fn sheet_generators(bytes: &[u8]) -> Vec<Option<SurfaceGenerator>> {
         .iter()
         .filter_map(|(_, face)| match face.surface() {
             FaceSurface::Nurbs(nurbs) => Some(nurbs.generator().cloned()),
-            _ => None,
+            FaceSurface::Plane { .. }
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => None,
         })
         .collect()
 }
