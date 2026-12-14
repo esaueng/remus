@@ -31,7 +31,7 @@ use remus_math::vec::Point3;
 use remus_operations::boolean::{BooleanOp, boolean_with_context};
 use remus_operations::heal::unify_faces;
 use remus_operations::measure::mass_properties;
-use remus_operations::primitives::make_cylinder;
+use remus_operations::primitives::{make_box, make_cylinder};
 use remus_operations::tessellate::{TriangleMesh, tessellate_solid_with_tolerance};
 use remus_operations::transform::transform_solid;
 use remus_operations::validate::validate_solid;
@@ -138,4 +138,60 @@ fn cylinder_faces(topo: &Topology, solid: remus_topology::solid::SolidId) -> usi
         .iter()
         .filter(|f| matches!(topo.face(**f).unwrap().surface(), FaceSurface::Cylinder(_)))
         .count()
+}
+
+/// A boss on a block's corner edge, turned so its seam runs down outside the
+/// block: the fuse keeps the boss's side as the band above the block's top
+/// and two pieces beside the block, split from each other along the seam.
+/// The merged side's boundary starts at the seam's foot on the bottom rim,
+/// and the loop walk used to close there before going up the seam, filing
+/// the seam and the top rim as two bogus inner wires.
+#[test]
+fn unified_boss_side_walks_its_seam_from_its_foot() {
+    let exact = OperationContext::new().with_fallback(FallbackPolicy::ExactOnly);
+    for deg in [180.0_f64, -135.0] {
+        let mut topo = Topology::new();
+        let boss = make_cylinder(&mut topo, 12.0, 40.0).unwrap();
+        transform_solid(&mut topo, boss, &Mat4::rotation_z(deg.to_radians())).unwrap();
+        let block = make_box(&mut topo, 30.0, 18.0, 24.0).unwrap();
+        let fused = boolean_with_context(&mut topo, BooleanOp::Fuse, block, boss, &exact)
+            .unwrap()
+            .solid;
+        let volume_before = mass_properties(&topo, fused).unwrap().mass;
+        assert!(
+            cylinder_faces(&topo, fused) > 1,
+            "{deg}°: the side is whole"
+        );
+
+        assert!(
+            unify_faces(&mut topo, fused).unwrap() > 0,
+            "{deg}°: nothing merged"
+        );
+
+        let report = validate_solid(&topo, fused).unwrap();
+        assert!(report.is_valid(), "{deg}°: {:?}", report.issues);
+        let sides: Vec<_> = remus_topology::explorer::solid_faces(&topo, fused)
+            .unwrap()
+            .into_iter()
+            .filter(|f| matches!(topo.face(*f).unwrap().surface(), FaceSurface::Cylinder(_)))
+            .collect();
+        assert_eq!(sides.len(), 1, "{deg}°: the side pieces did not merge");
+        assert!(
+            topo.face(sides[0]).unwrap().inner_wires().is_empty(),
+            "{deg}°: the merged side has inner wires"
+        );
+        let volume_after = mass_properties(&topo, fused).unwrap().mass;
+        assert!(
+            ((volume_after - volume_before) / volume_before).abs() < 1e-9,
+            "{deg}°: unify changed the exact volume {volume_before} -> {volume_after}"
+        );
+        for deflection in [0.1, 0.02] {
+            let mesh = tessellate_solid_with_tolerance(&topo, fused, deflection, 0.1).unwrap();
+            assert_eq!(
+                mesh_defects(&mesh),
+                (0, 0),
+                "{deg}° at deflection {deflection}"
+            );
+        }
+    }
 }

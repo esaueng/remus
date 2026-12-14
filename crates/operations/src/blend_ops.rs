@@ -2552,6 +2552,148 @@ fn fillet_cascade_attempts(
     edges: &[EdgeId],
     radius: f64,
 ) -> Result<BlendResult, OperationsError> {
+    let refusal = match fillet_cascade_attempts_as_given(topo, solid, edges, radius) {
+        Ok(result) => return Ok(result),
+        Err(error) => error,
+    };
+    // A boss the boolean left in pieces: the same attempts with the pieces
+    // the selection runs along merged into one face. Last, so every
+    // selection that builds as given keeps its result.
+    match preview_checks::optional(|| {
+        transactional(topo, |t| fillet_on_merged_boss(t, solid, edges, radius))
+    }) {
+        Ok(Some(result)) => Ok(result),
+        Ok(None) | Err(_) => Err(refusal),
+    }
+}
+
+/// Whether `face`, a cylinder face, shares an edge with another face on the
+/// same cylinder and of the same orientation: one piece of a face a boolean
+/// left split.
+fn split_cylinder_piece(
+    topo: &Topology,
+    adjacency: &remus_topology::adjacency::AdjacencyIndex,
+    face: FaceId,
+) -> Result<bool, OperationsError> {
+    let data = topo.face(face)?;
+    if !matches!(data.surface(), FaceSurface::Cylinder(_)) {
+        return Ok(false);
+    }
+    for edge in remus_topology::explorer::face_edges(topo, face)? {
+        for &other in adjacency.faces_for_edge(edge) {
+            if other == face {
+                continue;
+            }
+            let neighbour = topo.face(other)?;
+            if neighbour.is_reversed() == data.is_reversed()
+                && crate::heal::surfaces_equivalent_pub(neighbour.surface(), data.surface())
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The cascade with the pieces of a boss the selection runs along merged
+/// into one face first, or `None` when no selected edge borders such a piece
+/// (or merging them changes nothing).
+///
+/// A boolean keeps a fused boss's side in the pieces its trimming left, each
+/// valid on its own. With a cylinder's parameter seam where a block's corner
+/// cuts it, the side comes out as one face; turned so the seam is anywhere
+/// else, the part above the block's top and the part beside the block (split
+/// again at the seam) stay separate faces on one cylinder, and the concave
+/// arc between the boss and the top is cut where they meet. The seam blend
+/// wants one face carrying the whole concave chain, and the boss corner one
+/// boss face bordering both its bands, so a selection that builds on the
+/// first body was refused on the second (`unsupported-vertex-blend`) though
+/// the two are the same solid.
+///
+/// Only the groups of same-cylinder faces that hold a face the selection
+/// runs along are merged, on a new shell over the input's faces: the input
+/// keeps its own faces and shell. The record composes the merge (each piece
+/// carried into the merged face) with the blend's, so it still reads from
+/// the input's faces.
+fn fillet_on_merged_boss(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    radius: f64,
+) -> Result<Option<BlendResult>, OperationsError> {
+    use remus_topology::shell::Shell;
+    use remus_topology::solid::Solid;
+
+    let source = topo.solid(solid)?;
+    if !source.inner_shells().is_empty() {
+        return Ok(None);
+    }
+    let faces = topo.shell(source.outer_shell())?.faces().to_vec();
+    let adjacency = topo.build_adjacency(solid)?;
+    let mut pieces: DetHashSet<FaceId> = DetHashSet::default();
+    for &edge in edges {
+        for &face in adjacency.faces_for_edge(edge) {
+            if split_cylinder_piece(topo, &adjacency, face)? {
+                pieces.insert(face);
+            }
+        }
+    }
+    if pieces.is_empty() {
+        return Ok(None);
+    }
+    // Nothing of the scaffolding outlives a merge that does not apply.
+    let scaffold = remus_topology::transaction::RollbackSnapshot::capture(topo);
+    let shell = topo.add_shell(Shell::new(faces)?);
+    let work = topo.add_solid(Solid::new(shell, Vec::new()));
+    let history = crate::heal::unify_faces_with_history_selecting(topo, work, |topo, group| {
+        // The merged face keeps the carrier of a piece the selection runs
+        // along; groups the selection does not touch stay as they are.
+        let keep = group.iter().copied().find(|face| pieces.contains(face))?;
+        matches!(topo.face(keep).ok()?.surface(), FaceSurface::Cylinder(_)).then(|| {
+            std::iter::once(keep)
+                .chain(group.iter().copied().filter(|&face| face != keep))
+                .collect()
+        })
+    })?;
+    // A selected edge between two pieces is gone; that selection is not this.
+    let merged = topo.build_adjacency(work)?;
+    if history.faces_merged == 0
+        || edges
+            .iter()
+            .any(|&edge| merged.faces_for_edge(edge).len() != 2)
+    {
+        scaffold.restore(topo);
+        return Ok(None);
+    }
+    drop(scaffold);
+    let mut result = fillet_cascade_attempts_as_given(topo, work, edges, radius)?;
+    let merge = BlendFaceOrigins {
+        survived: history.modified,
+        ..BlendFaceOrigins::default()
+    };
+    result.face_origins = result
+        .face_origins
+        .as_ref()
+        .and_then(|origins| merge.then(origins));
+    validate_complete_blend(
+        topo,
+        "fillet",
+        solid,
+        &result,
+        edges,
+        BlendSize::Fillet { radius },
+    )?;
+    Ok(Some(result))
+}
+
+/// [`fillet_cascade_attempts`] on the body as it stands: every engine and
+/// reordering, without merging a boss's pieces.
+fn fillet_cascade_attempts_as_given(
+    topo: &mut Topology,
+    solid: SolidId,
+    edges: &[EdgeId],
+    radius: f64,
+) -> Result<BlendResult, OperationsError> {
     let refusal = match fillet_cascade_engines(topo, solid, edges, radius) {
         Ok(result) => return Ok(result),
         Err(error) => error,
