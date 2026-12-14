@@ -673,21 +673,22 @@ fn import_after_checkpoint_restore_is_atomic() {
     assert_eq!(after2.volumes, before2.volumes);
 }
 
-// #2252: copy an entire ADVANCED_FACE under a fresh id. The shell's face
-// references are distinct, but the copy reuses all the original's bounds.
-fn duplicate_shell_face(step: &str) -> String {
+#[derive(Clone, Copy)]
+enum DuplicateFace {
+    AppendCopy,
+    OnlyRepeatedRef,
+    OnlyFaceAndCopy,
+}
+
+// #2252: repeat a face in the last shell. A fresh ADVANCED_FACE entity
+// shares all the original's bounds even though its reference is distinct.
+fn duplicate_shell_face(step: &str, layout: DuplicateFace) -> String {
     let shell = step
         .lines()
         .rfind(|line| line.contains("CLOSED_SHELL("))
         .unwrap();
-    let first = shell
-        .rsplit_once('(')
-        .unwrap()
-        .1
-        .split([',', ')'])
-        .next()
-        .unwrap()
-        .trim();
+    let (prefix, refs) = shell.rsplit_once('(').unwrap();
+    let first = refs.split([',', ')']).next().unwrap().trim();
     let face = step
         .lines()
         .find(|line| {
@@ -697,14 +698,20 @@ fn duplicate_shell_face(step: &str) -> String {
         .unwrap();
     let definition = face.split_once('=').unwrap().1;
     assert!(definition.contains("ADVANCED_FACE("));
-    let shell_start = shell.strip_suffix("));").unwrap();
+    let original = match layout {
+        DuplicateFace::AppendCopy => refs.strip_suffix("));").unwrap(),
+        DuplicateFace::OnlyRepeatedRef => {
+            return step.replace(shell, &format!("{prefix}({first},{first}));"));
+        }
+        DuplicateFace::OnlyFaceAndCopy => first,
+    };
     step.replace(
         shell,
-        &format!("#90001={definition}\n{shell_start},#90001));"),
+        &format!("#90001={definition}\n{prefix}({original},#90001));"),
     )
 }
 
-fn check_duplicate_shell_face(step: &str, expected_solids: usize) {
+fn check_duplicate_shell_face(step: &str, expected_solids: usize, layout: DuplicateFace) {
     use remus_io::step::read_step_with_report;
     use remus_operations::validate::validate_solid;
 
@@ -719,7 +726,7 @@ fn check_duplicate_shell_face(step: &str, expected_solids: usize) {
 
     let (mut topo, solids) = seeded_doc(1);
     let before = capture_state(&topo, &solids);
-    let malformed = duplicate_shell_face(step);
+    let malformed = duplicate_shell_face(step, layout);
     let error = read_step_with_report(&malformed, &mut topo).unwrap_err();
     assert!(
         matches!(&error, IoError::Topology(remus_topology::TopologyError::NonManifold { reason })
@@ -731,14 +738,36 @@ fn check_duplicate_shell_face(step: &str, expected_solids: usize) {
 
 #[test]
 fn duplicate_box_face_is_rejected_atomically() {
-    check_duplicate_shell_face(&box_step(2.0, 3.0, 4.0), 1);
+    check_box_duplicates(DuplicateFace::AppendCopy);
+}
+
+#[test]
+fn shell_with_only_one_box_face_referenced_twice_is_rejected_atomically() {
+    check_box_duplicates(DuplicateFace::OnlyRepeatedRef);
+}
+
+#[test]
+fn shell_with_only_one_box_face_and_a_copy_is_rejected_atomically() {
+    check_box_duplicates(DuplicateFace::OnlyFaceAndCopy);
+}
+
+fn check_box_duplicates(layout: DuplicateFace) {
     let (source, solids) = seeded_doc(2);
-    check_duplicate_shell_face(&remus_io::step::write_step(&source, &solids).unwrap(), 2);
+    check_duplicate_shell_face(&box_step(2.0, 3.0, 4.0), 1, layout);
+    check_duplicate_shell_face(
+        &remus_io::step::write_step(&source, &solids).unwrap(),
+        2,
+        layout,
+    );
 }
 
 #[test]
 fn duplicate_torus_band_is_rejected_atomically() {
-    check_duplicate_shell_face(include_str!("data/mambo_b12_period_winding_torus.step"), 1);
+    check_duplicate_shell_face(
+        include_str!("data/mambo_b12_period_winding_torus.step"),
+        1,
+        DuplicateFace::AppendCopy,
+    );
 }
 
 #[test]
@@ -746,5 +775,9 @@ fn duplicate_full_torus_face_cannot_share_a_seam() {
     // The two directions of each seam already belong to the same face.
     let mut source = Topology::new();
     let torus = remus_operations::primitives::make_torus(&mut source, 3.0, 1.0, 8).unwrap();
-    check_duplicate_shell_face(&remus_io::step::write_step(&source, &[torus]).unwrap(), 1);
+    check_duplicate_shell_face(
+        &remus_io::step::write_step(&source, &[torus]).unwrap(),
+        1,
+        DuplicateFace::AppendCopy,
+    );
 }

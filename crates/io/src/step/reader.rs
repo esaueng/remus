@@ -4332,8 +4332,26 @@ impl<'a> StepBuilder<'a> {
             }
             face_ids.extend(hemispheres);
         } else {
+            let mut face_bounds = HashSet::new();
             for face_ref in face_refs {
-                let face_id = self.build_face(face_ref, flip)?;
+                let (face_id, mut bounds) = self.build_face(face_ref, flip)?;
+                if entity.kind == EntityKind::ClosedShell {
+                    // With only two copies of a face, no edge gets a third
+                    // use. Compare whole sets of directed bounds, independent
+                    // of the face entity number, name and bound order. Each
+                    // list is limited to MAX_FACE_BOUND_CANDIDATES.
+                    bounds.sort_unstable();
+                    bounds.dedup();
+                    let reversed = self.topo.face(face_id)?.is_reversed();
+                    if !face_bounds.insert((reversed, bounds)) {
+                        return Err(TopologyError::NonManifold {
+                            reason: format!(
+                                "CLOSED_SHELL #{shell_ref} repeats the bounds and sense of ADVANCED_FACE #{face_ref}"
+                            ),
+                        }
+                        .into());
+                    }
+                }
                 if let Some(origins) = self.face_origins.as_mut() {
                     origins.entry(face_ref).or_default().push(face_id);
                     self.face_origin_log
@@ -4617,12 +4635,14 @@ impl<'a> StepBuilder<'a> {
         Ok(Some((a.min(b), a.max(b))))
     }
 
+    /// Return the source bound references alongside the built face so the
+    /// shell can detect a second copy without parsing the face again.
     #[allow(clippy::too_many_lines)]
     fn build_face(
         &mut self,
         face_ref: u64,
         flip: bool,
-    ) -> Result<remus_topology::face::FaceId, IoError> {
+    ) -> Result<(remus_topology::face::FaceId, Vec<u64>), IoError> {
         let attrs = self.get_entity(face_ref)?.attrs.clone();
         let imported_name = self.imported_name(&attrs)?;
         let slots = split_attr_slots(&attrs);
@@ -4865,7 +4885,7 @@ impl<'a> StepBuilder<'a> {
             &boundary_wires,
             &pending_by_wire,
         )?;
-        Ok(face_id)
+        Ok((face_id, list_refs))
     }
 
     /// Checks that each circle a period-winding band was closed between
