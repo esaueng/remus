@@ -1551,17 +1551,16 @@ pub(super) fn tessellate_planar(
         // cdt_triangulate_simple forces CCW in 2D projection, which may
         // disagree with the face normal for faces whose normal opposes
         // the projection direction.
-        if indices.len() >= 3 {
-            let i0 = indices[0] as usize;
-            let i1 = indices[1] as usize;
-            let i2 = indices[2] as usize;
-            let a = positions[i1] - positions[i0];
-            let b = positions[i2] - positions[i0];
-            let tri_normal = a.cross(b);
-            if tri_normal.dot(normal) < 0.0 {
-                for t in 0..indices.len() / 3 {
-                    indices.swap(t * 3 + 1, t * 3 + 2);
-                }
+        let triangles = indices.chunks_exact(3).map(|t| {
+            (
+                positions[t[0] as usize],
+                positions[t[1] as usize],
+                positions[t[2] as usize],
+            )
+        });
+        if winding_opposes_normal(triangles, normal) {
+            for t in 0..indices.len() / 3 {
+                indices.swap(t * 3 + 1, t * 3 + 2);
             }
         }
 
@@ -1573,6 +1572,27 @@ pub(super) fn tessellate_planar(
     } else {
         tessellate_planar_with_holes(topo, face_data, &positions, normal, deflection, angular_tol)
     }
+}
+
+/// Whether a planar face's triangulation runs against `normal`.
+///
+/// Every triangle of one 2D triangulation has the same winding in the
+/// projection, so the face's triangles all agree. This decides on the sum of
+/// their area vectors along `normal`, never on one triangle: the first
+/// triangle can be a sliver between nearly collinear boundary samples whose
+/// 3D winding, read at coordinates far from the origin, is rounding noise,
+/// and reading that one sign wound a whole face backwards (#2091, a thin
+/// planar face 1e3 out). A face whose total vanishes keeps its winding, as
+/// an empty triangulation does.
+pub(super) fn winding_opposes_normal(
+    triangles: impl IntoIterator<Item = (Point3, Point3, Point3)>,
+    normal: Vec3,
+) -> bool {
+    let along: f64 = triangles
+        .into_iter()
+        .map(|(p0, p1, p2)| (p1 - p0).cross(p2 - p0).dot(normal))
+        .sum();
+    along < 0.0
 }
 
 /// Project a 3D point to 2D by dropping the dominant normal axis.
@@ -1743,17 +1763,16 @@ fn tessellate_planar_with_holes(
     }
 
     // Ensure winding matches face normal.
-    if indices_out.len() >= 3 {
-        let i0 = indices_out[0] as usize;
-        let i1 = indices_out[1] as usize;
-        let i2 = indices_out[2] as usize;
-        let a = positions_out[i1] - positions_out[i0];
-        let b = positions_out[i2] - positions_out[i0];
-        let tri_normal = a.cross(b);
-        if tri_normal.dot(normal) < 0.0 {
-            for t in 0..indices_out.len() / 3 {
-                indices_out.swap(t * 3 + 1, t * 3 + 2);
-            }
+    let triangles = indices_out.chunks_exact(3).map(|t| {
+        (
+            positions_out[t[0] as usize],
+            positions_out[t[1] as usize],
+            positions_out[t[2] as usize],
+        )
+    });
+    if winding_opposes_normal(triangles, normal) {
+        for t in 0..indices_out.len() / 3 {
+            indices_out.swap(t * 3 + 1, t * 3 + 2);
         }
     }
 
@@ -2452,16 +2471,16 @@ pub(super) fn tessellate_planar_shared_with_holes(
         }
     }
 
-    let needs_flip = if let Some(&(v0, v1, v2)) = cdt_triangles.first() {
-        let g0 = cdt_to_global[&v0] as usize;
-        let g1 = cdt_to_global[&v1] as usize;
-        let g2 = cdt_to_global[&v2] as usize;
-        let a = merged.positions[g1] - merged.positions[g0];
-        let b = merged.positions[g2] - merged.positions[g0];
-        a.cross(b).dot(normal) < 0.0
-    } else {
-        false
-    };
+    let needs_flip = winding_opposes_normal(
+        cdt_triangles.iter().map(|&(v0, v1, v2)| {
+            (
+                merged.positions[cdt_to_global[&v0] as usize],
+                merged.positions[cdt_to_global[&v1] as usize],
+                merged.positions[cdt_to_global[&v2] as usize],
+            )
+        }),
+        normal,
+    );
 
     for &(v0, v1, v2) in &cdt_triangles {
         let g0 = cdt_to_global[&v0];
@@ -3213,5 +3232,146 @@ mod polygon_oracle_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod winding_tests {
+    use super::{cdt_triangulate_simple, winding_opposes_normal};
+    use remus_math::vec::{Point3, Vec3};
+
+    /// A face of a mesh-fallback fuse (#2091): a 0.24 × 1.46 rectangle
+    /// 2e3 from the origin, its long sides sampled at seven collinear
+    /// points each, and its stored plane normal. The outline runs with the
+    /// normal (positive Newell area along it).
+    // Coordinates as the fallback wrote them, bit for bit.
+    #[allow(clippy::inconsistent_digit_grouping)]
+    fn thin_far_rectangle() -> (Vec<Point3>, Vec3) {
+        let p = |x, y, z| Point3::new(x, y, z);
+        let outline = vec![
+            p(
+                1001.150_572_995_979_6,
+                -2002.342_846_668_141_9,
+                500.668_975_447_733_94,
+            ),
+            p(
+                1001.150_572_995_979_4,
+                -2002.554_587_595_665,
+                500.978_476_303_325_07,
+            ),
+            p(
+                1001.150_572_995_979_6,
+                -2002.766_328_523_188_1,
+                501.287_977_158_916_25,
+            ),
+            p(
+                1000.961_910_313_256_9,
+                -2002.928_629_520_771,
+                501.176_941_072_439_43,
+            ),
+            p(
+                1000.961_910_313_256_8,
+                -2002.716_888_593_247_9,
+                500.867_440_216_848_3,
+            ),
+            p(
+                1000.961_910_313_256_9,
+                -2002.505_147_665_725,
+                500.557_939_361_257_2,
+            ),
+            p(
+                1000.961_910_313_256_8,
+                -2002.293_406_738_201_4,
+                500.248_438_505_665_94,
+            ),
+            p(
+                1000.961_910_313_256_9,
+                -2002.081_665_810_678_7,
+                499.938_937_650_074_9,
+            ),
+            p(
+                1000.961_910_313_256_8,
+                -2001.869_924_883_155_1,
+                499.629_436_794_483_7,
+            ),
+            p(
+                1000.961_910_313_256_9,
+                -2001.658_183_955_631_8,
+                499.319_935_938_892_5,
+            ),
+            p(
+                1001.150_572_995_979_8,
+                -2001.495_882_958_049_6,
+                499.430_972_025_369_44,
+            ),
+            p(
+                1001.150_572_995_979_4,
+                -2001.707_623_885_572_5,
+                499.740_472_880_960_57,
+            ),
+            p(
+                1001.150_572_995_979_6,
+                -2001.919_364_813_095_6,
+                500.049_973_736_551_75,
+            ),
+            p(
+                1001.150_572_995_979_5,
+                -2002.131_105_740_618_5,
+                500.359_474_592_142_7,
+            ),
+        ];
+        let normal = Vec3::new(
+            0.721_607_020_161_612_6,
+            -0.571_382_241_526_379,
+            -0.390_903_623_060_427_86,
+        );
+        (outline, normal)
+    }
+
+    fn along(points: &[Point3], indices: &[u32], normal: Vec3) -> f64 {
+        indices
+            .chunks_exact(3)
+            .map(|t| {
+                let (a, b, c) = (
+                    points[t[0] as usize],
+                    points[t[1] as usize],
+                    points[t[2] as usize],
+                );
+                (b - a).cross(c - a).dot(normal)
+            })
+            .sum()
+    }
+
+    #[test]
+    fn a_thin_far_face_is_wound_by_its_whole_triangulation() {
+        let (outline, normal) = thin_far_rectangle();
+        let indices = cdt_triangulate_simple(&outline, normal);
+        assert_eq!(indices.len(), 3 * (outline.len() - 2));
+        let total = along(&outline, &indices, normal);
+        // The triangulation runs with the normal, as the outline does: its
+        // whole area says so (twice 0.613).
+        assert!(total > 1.0, "total {total}");
+        assert!(!winding_opposes_normal(
+            indices.chunks_exact(3).map(|t| (
+                outline[t[0] as usize],
+                outline[t[1] as usize],
+                outline[t[2] as usize]
+            )),
+            normal
+        ));
+        // Read alone, the first triangle (a sliver between collinear
+        // samples) says the opposite: the reading that wound the face
+        // backwards.
+        let first = along(&outline, &indices[..3], normal);
+        assert!(first < 0.0, "first triangle {first}");
+    }
+
+    #[test]
+    fn an_empty_triangulation_keeps_its_winding() {
+        assert!(!winding_opposes_normal(
+            std::iter::empty(),
+            Vec3::new(0.0, 0.0, 1.0)
+        ));
     }
 }

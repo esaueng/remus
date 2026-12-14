@@ -364,3 +364,144 @@ fn non_finite_poles_stay_unpromoted() {
         }
     }
 }
+
+/// `nurbs` with its poles carried by `shift · rotation`, as
+/// `transform_solid` maps a converted wall, and the cylinder `truth` carried
+/// with them (its axis turned by `rotation` alone, so a far shift does not
+/// round it).
+fn moved(
+    nurbs: &NurbsSurface,
+    truth: &CylindricalSurface,
+    rotation: Mat4,
+    shift: Vec3,
+) -> (NurbsSurface, CylindricalSurface) {
+    let motion = Mat4::translation(shift.x(), shift.y(), shift.z()) * rotation;
+    let net = with_poles(nurbs, |cps| {
+        for row in cps.iter_mut() {
+            for p in row.iter_mut() {
+                *p = motion.mul_point(*p);
+            }
+        }
+    });
+    let origin = motion.mul_point(truth.origin());
+    let axis =
+        rotation.mul_point(Point3::new(0.0, 0.0, 0.0) + truth.axis()) - Point3::new(0.0, 0.0, 0.0);
+    let cyl = CylindricalSurface::new(origin, axis, truth.radius()).unwrap();
+    (net, cyl)
+}
+
+/// `nurbs` with every weight of ring `j` multiplied by `factors[j]`.
+fn with_ring_weight_factors(nurbs: &NurbsSurface, factors: [f64; 2]) -> NurbsSurface {
+    let weights = nurbs
+        .weights()
+        .iter()
+        .map(|row| vec![row[0] * factors[0], row[1] * factors[1]])
+        .collect();
+    NurbsSurface::new(
+        2,
+        1,
+        nurbs.knots_u().to_vec(),
+        nurbs.knots_v().to_vec(),
+        nurbs.control_points().to_vec(),
+        weights,
+    )
+    .unwrap()
+}
+
+#[test]
+fn short_walls_far_from_the_origin_are_recognized() {
+    // A wall far wider than tall, placed far out: its columns' rounded ends
+    // tilt them by about 1e-9, which its rim magnifies past the tolerance,
+    // so the axis is read from the rings' diameters (review of #2366).
+    let motions = [
+        (
+            Mat4::rotation_x(0.6) * Mat4::rotation_z(-0.3),
+            Vec3::new(1e6, -1e6, 5e5),
+        ),
+        (
+            Mat4::rotation_y(1.1) * Mat4::rotation_x(-0.4),
+            Vec3::new(-3e5, 2e6, 1e3),
+        ),
+        (Mat4::identity(), Vec3::new(0.0, 0.0, 0.0)),
+    ];
+    for (radius, height) in [(1000.0, 0.03), (1000.0, 1.0), (50.0, 3e-3), (1.0, 3.0)] {
+        let (cyl, nurbs) = wall(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            radius,
+            0.0,
+            height,
+        );
+        for (k, &(rotation, shift)) in motions.iter().enumerate() {
+            let (net, truth) = moved(&nurbs, &cyl, rotation, shift);
+            assert_recognized(&net, &truth, &format!("r={radius} h={height} motion {k}"));
+        }
+    }
+}
+
+#[test]
+fn walls_too_large_for_the_rounded_weights_stay_unpromoted() {
+    // The stored `1/√2` is half a unit in its last place from the exact
+    // weight; on a wall of radius 1e12 that moves the rational arc 1e-5 off
+    // the circle (review of #2366), far past the tolerance.
+    for origin in [Point3::new(0.0, 0.0, 0.0), Point3::new(1e12, 0.0, -1e12)] {
+        let (_, nurbs) = wall(origin, Vec3::new(0.0, 0.0, 1.0), 1e12, 0.0, 10.0);
+        assert_unpromoted(&nurbs, &format!("radius 1e12 at {origin:?}"));
+    }
+    // Walls whose rounding stays well within it are still recognized.
+    for radius in [1e6, 1e7] {
+        let (cyl, nurbs) = wall(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            radius,
+            0.0,
+            10.0,
+        );
+        assert_recognized(&nurbs, &cyl, &format!("radius {radius}"));
+    }
+}
+
+#[test]
+fn weight_factors_of_a_ring_do_not_count_against_the_wall() {
+    // A common factor of a rational curve's weights leaves it unchanged, and
+    // the wall's distance from its cylinder does not grow with its height
+    // (review of #2366): a unit wall a million long with its weights
+    // rescaled by 1 ± 2⁻⁴¹, on both rings or on one, is still the cylinder.
+    let (cyl, nurbs) = wall(
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        1.0,
+        0.0,
+        1e6,
+    );
+    let up = 1.0 + 2f64.powi(-41);
+    let down = 1.0 - 2f64.powi(-41);
+    for factors in [[up, up], [down, down], [up, 1.0], [1.0, down], [up, down]] {
+        let scaled = with_ring_weight_factors(&nurbs, factors);
+        assert_recognized(&scaled, &cyl, &format!("weights scaled by {factors:?}"));
+    }
+    // A departure from the weight pattern itself still counts: one odd
+    // weight 5e-13 off (inside the fingerprint's 1e-12) on a wall of radius
+    // 1e7 moves its arc by about 1e-6.
+    let (wide_cyl, wide) = wall(
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        1e7,
+        0.0,
+        1.0,
+    );
+    let mut weights = wide.weights().to_vec();
+    weights[3][0] += 5e-13;
+    weights[3][1] += 5e-13;
+    let bent = NurbsSurface::new(
+        2,
+        1,
+        wide.knots_u().to_vec(),
+        wide.knots_v().to_vec(),
+        wide.control_points().to_vec(),
+        weights,
+    )
+    .unwrap();
+    assert!(max_deviation(&bent, &wide_cyl) > 5.0 * Tolerance::new().linear);
+    assert_unpromoted(&bent, "one odd weight 5e-13 off at radius 1e7");
+}
