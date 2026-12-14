@@ -608,5 +608,201 @@ fn tangency_on_a_trim_keeps_the_marched_section() {
         let result =
             intersect_analytic_analytic_bounded(sa, sb, 32, Some(band_a), Some(band_b)).unwrap();
         assert_eq!(format!("{result:?}"), format!("{:?}", m.curves));
+        for p in result
+            .iter()
+            .flat_map(|c| c.points.iter().map(|ip| ip.point))
+        {
+            let d = hammer_distance(&hole, p);
+            assert!(
+                d <= CYL_CYL_FIT_TARGET,
+                "sample {p:?} lies {d:e} off the section"
+            );
+        }
+    }
+}
+
+/// The hammer holder's round (radius 15 about `−x` through
+/// `(41, 21.5, 47.5)`) and hole (radius 3 about `−y` through
+/// `(−17, 17, 59.5 + lift)`): their tops touch at `(−17, 21.5, 62.5)` when
+/// `lift` is zero.
+fn hammer_pair(lift: f64) -> (CylindricalSurface, CylindricalSurface) {
+    (
+        cyl([41.0, 21.5, 47.5], [-1.0, 0.0, 0.0], 15.0),
+        cyl([-17.0, 17.0, 59.5 + lift], [0.0, -1.0, 0.0], 3.0),
+    )
+}
+
+/// The hammer pair's section point at height `y` on the top of both walls
+/// and on the `side` of the hole's axis, in closed form and double-double:
+/// `z` from the round, `(y − 21.5)² + (z − 47.5)² = 225`, then `x` from the
+/// hole, `(x + 17)² + (z − z₀)² = 9`. `None` where either root is not real.
+fn hammer_witness(hole: &CylindricalSurface, y: f64, side: f64) -> Option<Point3> {
+    let dy = Dd::of(y).sub(Dd::of(21.5));
+    let rise = Dd::of(225.0).sub(dy.mul(dy));
+    (rise.0 >= 0.0).then_some(())?;
+    let z = Dd::of(47.5).add(rise.sqrt());
+    let dz = z.sub(Dd::of(hole.origin().z()));
+    let reach = Dd::of(9.0).sub(dz.mul(dz));
+    (reach.0 >= 0.0).then_some(())?;
+    let x = Dd::of(-17.0).add(Dd::of(side).mul(reach.sqrt()));
+    Some(Point3::new(x.value(), y, z.value()))
+}
+
+/// An upper bound on `p`'s distance to the hammer pair's section: to the
+/// nearer closed-form point at `p`'s own height.
+fn hammer_distance(hole: &CylindricalSurface, p: Point3) -> f64 {
+    [-1.0, 1.0]
+        .into_iter()
+        .filter_map(|side| hammer_witness(hole, p.y(), side))
+        .map(|w| (w - p).length())
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// Both orders of a bounded hammer-pair intersection are refused, or exact
+/// (every sample and evaluation within the fit target of the closed-form
+/// section) and pass within the fit target of every `witness`.
+fn assert_hammer_exact_or_refused(
+    round: &CylindricalSurface,
+    hole: &CylindricalSurface,
+    band_round: (f64, f64),
+    band_hole: (f64, f64),
+    witnesses: &[Point3],
+) {
+    for w in witnesses {
+        assert!(
+            hammer_distance(hole, *w) < 1e-12,
+            "witness {w:?} off the section"
+        );
+        assert!(
+            (band_round.0..=band_round.1).contains(&height(round, *w)),
+            "{w:?}"
+        );
+        assert!(
+            (band_hole.0..=band_hole.1).contains(&height(hole, *w)),
+            "{w:?}"
+        );
+    }
+    for (a, b, band_a, band_b) in [
+        (round, hole, band_round, band_hole),
+        (hole, round, band_hole, band_round),
+    ] {
+        let result = intersect_analytic_analytic_bounded(
+            AnalyticSurface::Cylinder(a),
+            AnalyticSurface::Cylinder(b),
+            32,
+            Some(band_a),
+            Some(band_b),
+        );
+        let curves = match result {
+            Err(MathError::ConvergenceFailure { .. }) => continue,
+            Err(e) => panic!("unexpected error {e:?}"),
+            Ok(curves) => curves,
+        };
+        let mut points = Vec::new();
+        for c in &curves {
+            let (t0, t1) = c.curve.domain();
+            let n = 64 * c.points.len().max(16);
+            points.extend(c.points.iter().map(|ip| ip.point));
+            #[allow(clippy::cast_precision_loss)]
+            points.extend((0..=n).map(|i| {
+                ParametricCurve::evaluate(&c.curve, (t1 - t0).mul_add(i as f64 / n as f64, t0))
+            }));
+        }
+        for p in &points {
+            let d = hammer_distance(hole, *p);
+            assert!(
+                d <= CYL_CYL_FIT_TARGET,
+                "curve point {p:?} lies {d:e} off the section"
+            );
+        }
+        for w in witnesses {
+            let d = points
+                .iter()
+                .map(|p| (*p - *w).length())
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                d <= CYL_CYL_FIT_TARGET,
+                "witness {w:?} lies {d:e} from the result"
+            );
+        }
+    }
+}
+
+/// The hammer pair with the hole lifted `1e-10` and both bands cut to a
+/// sliver round the near-tangency: the section crosses both bands on either
+/// side of the hole's axis at `y = 21.50018`, yet the marcher finds
+/// nothing. A ball that may hold a singular point proves nothing about the
+/// regular branches through it: refused, never empty.
+#[test]
+fn branches_beside_a_near_tangency_are_never_excused() {
+    let (round, hole) = hammer_pair(1e-10);
+    let witnesses = [-1.0, 1.0].map(|side| hammer_witness(&hole, 21.500_18, side).unwrap());
+    assert_hammer_exact_or_refused(
+        &round,
+        &hole,
+        (57.9994, 58.0006),
+        (-4.5003, -4.50006),
+        &witnesses,
+    );
+}
+
+/// The hammer pair's two arms in narrow bands beside the tangency: with the
+/// hole first, one arm is marched and the other not. A trace's end near a
+/// band edge vouches only for its own branch: refused or both arms traced.
+#[test]
+fn a_trace_end_does_not_cover_another_branch() {
+    let (round, hole) = hammer_pair(0.0);
+    let witnesses = [
+        hammer_witness(&hole, 21.507, -1.0).unwrap(),
+        hammer_witness(&hole, 21.507, 1.0).unwrap(),
+    ];
+    assert_hammer_exact_or_refused(&round, &hole, (57.96, 58.004), (-4.52, -4.505), &witnesses);
+}
+
+/// A band of zero width still holds section points: the accurate crossing
+/// of [`accurate_branches_are_kept_by_their_own_steps`] over the `z` band
+/// `[0, 0]` meets the section at `(±2.863236, −4.099010, 0)`. Never an
+/// empty result: refused, or a curve through both points, in either order.
+#[test]
+fn a_zero_width_band_is_not_empty() {
+    let (c1, c2) = pair(0.01, 1e-4, 5.0f64.next_up());
+    let oracle = SectionOracle::new(&c1, &c2);
+    let witnesses: Vec<Point3> = [(2.863_236, -4.099_010), (-2.863_236, -4.099_010)]
+        .into_iter()
+        .map(|(x, y): (f64, f64)| {
+            let u = y.atan2(x);
+            let found = (-2000..=2000)
+                .flat_map(|k| oracle.at(f64::from(k).mul_add(1e-7, u)))
+                .min_by(|p, q| p.z().abs().total_cmp(&q.z().abs()))
+                .unwrap();
+            assert!(
+                found.z().abs() < 1e-6,
+                "no section point at z = 0 near {x}, {y}"
+            );
+            assert!((height(&c2, found)).abs() <= 1.0);
+            found
+        })
+        .collect();
+    for (a, b, band_a, band_b) in [(&c1, &c2, (0.0, 0.0), BAND), (&c2, &c1, BAND, (0.0, 0.0))] {
+        let result = intersect_analytic_analytic_bounded(
+            AnalyticSurface::Cylinder(a),
+            AnalyticSurface::Cylinder(b),
+            32,
+            Some(band_a),
+            Some(band_b),
+        );
+        match result {
+            Err(MathError::ConvergenceFailure { .. }) => {}
+            Err(e) => panic!("unexpected error {e:?}"),
+            Ok(curves) => {
+                for w in &witnesses {
+                    let d = curves
+                        .iter()
+                        .flat_map(|c| c.points.iter().map(|ip| (ip.point - *w).length()))
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(d <= 1e-5, "witness {w:?} lies {d:e} from the result");
+                }
+            }
+        }
     }
 }

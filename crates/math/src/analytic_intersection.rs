@@ -4592,21 +4592,34 @@ impl CylinderSectionField {
         None
     }
 
-    /// Whether the ball of radius `rho` about `x` (moved onto `c1`) may hold
-    /// a singular point of the section, where `D` and its gradient along
-    /// `c1` vanish together (a tangency of the walls, such as two branches
-    /// meeting): the gradient along the wall is within the Hessian bound of
-    /// vanishing over the ball, and `D` within its remainder of zero. No
-    /// regular point of the section passes once `rho` is small: there the
-    /// gradient along the wall stays bounded away from zero.
-    fn may_be_singular(&self, x: Point3, rho: f64) -> bool {
-        let Some((x, n)) = self.onto_wall(x) else {
-            return true;
+    /// The unit tangent of the section through `x` (moved onto `c1`): along
+    /// the wall, square to `D`'s gradient along it. `None` where that
+    /// gradient vanishes or `x` lies on the axis.
+    fn tangent(&self, x: Point3) -> Option<Vec3> {
+        let (x, n) = self.onto_wall(x)?;
+        let (_, gradient, _) = self.evaluate(x);
+        let along = gradient - n * n.dot(gradient);
+        let t = n.cross(along);
+        let len = t.length();
+        (len > 0.0 && len.is_finite()).then(|| t * (1.0 / len))
+    }
+
+    /// Whether no point of `c1` within the ball of radius `rho` about `c` can
+    /// resolve a section foot ([`CylinderSectionField::foot`]): even the
+    /// largest slope of `D` along the wall over the ball, times a sixteenth
+    /// of the fit target, stays under `D`'s rounding bound. Only near a
+    /// tangency of the walls, where that slope vanishes, is a ball of any
+    /// size this fogged; there the section's position is not known to the
+    /// fit target from `f64` evaluation. The rounding bound is read at the
+    /// centre (it moves with the coordinates' magnitude, not at this scale).
+    fn fogged(&self, c: Point3, rho: f64) -> bool {
+        let Some((c, n)) = self.onto_wall(c) else {
+            return false;
         };
-        let (value, gradient, bound) = self.evaluate(x);
+        let (_, gradient, bound) = self.evaluate(c);
         let slope = (gradient - n * n.dot(gradient)).length();
         let curvature = 2.0f64.mul_add(self.sine, gradient.length() / self.r1);
-        slope <= curvature * rho && value.abs() <= slope.mul_add(rho, curvature * rho * rho) + bound
+        curvature.mul_add(rho, slope) * (CYL_CYL_FIT_TARGET / 16.0) < bound
     }
 
     /// Whether `D` is proved nonzero on `c1` within the ball of radius `rho`
@@ -4632,6 +4645,77 @@ impl CylinderSectionField {
 /// Cells of `c1`'s band examined before [`covers_bounded_section`] gives up.
 const SECTION_COVER_CELLS: usize = 1 << 15;
 
+/// Distance within which two section points stand for each other: half the
+/// fit target, so a section point this close to a traced one, through
+/// another this close, lies within the target of the traced section.
+const SECTION_NEAR: f64 = 0.5 * CYL_CYL_FIT_TARGET;
+
+/// Single-arc radii about the foot where a walked stub met a tangency's fog
+/// within which fogged cells count as that branch's unresolved stretch. At
+/// the fog's edge the single-arc radius is about a sixteenth of the
+/// distance to the tangency, and the fog about as wide as that distance.
+const FOG_REACH: f64 = 32.0;
+
+/// Steps of one walked stub ([`walk_stub`]).
+const STUB_STEPS: usize = 4096;
+
+/// The section walked from `start`, the foot of an open trace's end, along
+/// its own branch and away from the trace (`away`), until it leaves the
+/// bands (`in_bands`), runs `length`, or comes within [`SECTION_NEAR`] of a
+/// point where no single arc is resolved. Each step is half the single-arc
+/// radius at its start and ends, on its foot, within that radius about both
+/// feet and forward along the tangent, so every foot is on the trace's own
+/// arc: a branch the marcher missed is never reached. The marcher stops a
+/// trace short of a band edge by up to one step; these feet cover that
+/// stretch, and nothing else. Where no step resolves, the walk returns the
+/// foot it stopped at (the edge of a tangency's fog, or a failure).
+fn walk_stub(
+    field: &CylinderSectionField,
+    start: SectionFoot,
+    away: Vec3,
+    in_bands: &dyn Fn(Point3) -> bool,
+    length: f64,
+) -> (Vec<SectionFoot>, Option<SectionFoot>) {
+    let mut feet = Vec::new();
+    let Some(mut t) = field.tangent(start.point) else {
+        return (feet, None);
+    };
+    if t.dot(away) < 0.0 {
+        t = t * -1.0;
+    }
+    let (mut x, mut walked) = (start, 0.0);
+    for _ in 0..STUB_STEPS {
+        if !in_bands(x.point) || x.separation < SECTION_NEAR / 8.0 || walked > length {
+            break;
+        }
+        let mut h = 0.5 * x.separation;
+        let mut next = None;
+        for _ in 0..8 {
+            if let Some(f) = field.foot(x.point + t * h, CYL_CYL_FIT_TARGET) {
+                let d = f.point - x.point;
+                if d.length() < x.separation.min(f.separation) && d.dot(t) > 0.0 {
+                    next = Some(f);
+                    break;
+                }
+            }
+            h *= 0.5;
+        }
+        let Some(f) = next else {
+            // No step resolved: the walk has reached the fog of a tangency
+            // (or failed); the caller reads which.
+            return (feet, Some(x));
+        };
+        let Some(tn) = field.tangent(f.point) else {
+            break;
+        };
+        walked += (f.point - x.point).length();
+        t = if tn.dot(t) < 0.0 { tn * -1.0 } else { tn };
+        feet.push(f);
+        x = f;
+    }
+    (feet, None)
+}
+
 /// Whether every point of the section of `c1` and `c2` within both bands
 /// lies on an arc the qualified `feet` vouch for. `c1`'s band (every angle,
 /// `v_range_1` along the axis) is cut into cells, each bounded by the ball
@@ -4642,21 +4726,29 @@ const SECTION_COVER_CELLS: usize = 1 << 15;
 /// - free of the section, `D` nonzero over the ball
 ///   ([`CylinderSectionField::clear`]); or
 /// - within a foot's separation radius, so any section point in it lies on
-///   that foot's arc, which a qualified curve traces; or
-/// - `excused` by the caller (a small ball that may hold a singular point,
-///   where `D` and its gradient vanish together and nothing is proved
-///   either way).
+///   that foot's arc, which a qualified curve (or its walked stub) traces;
+///   or
+/// - within [`SECTION_NEAR`] of a foot, so any section point in it lies
+///   within the fit target of a traced section point: where the field
+///   resolves no single arc (a tangency of the walls, where `D` and its
+///   gradient vanish together), the traced section must come that close.
 ///
+/// - fogged ([`CylinderSectionField::fogged`]) and within [`FOG_REACH`]
+///   single-arc radii of a foot where a walked stub stopped at the fog: the
+///   stretch of that branch where no foot resolves, at a tangency of the
+///   walls. Any branch with a resolvable stretch must still be traced there.
+///
+/// An inverted band is empty; a band of zero width is a circle of cells.
 /// `false` once [`SECTION_COVER_CELLS`] cells are spent, or a cell falls
-/// under a millionth of the radius.
+/// under an eighth of [`SECTION_NEAR`] (or a millionth of the radius).
 fn covers_bounded_section(
     field: &CylinderSectionField,
     c1: &CylindricalSurface,
     c2: &CylindricalSurface,
     [v_range_1, v_range_2]: [(f64, f64); 2],
     feet: &[SectionFoot],
+    fog_ends: &[SectionFoot],
     bucket: f64,
-    excused: &dyn Fn(Point3, f64) -> bool,
 ) -> bool {
     use std::collections::BTreeMap;
     #[allow(clippy::cast_possible_truncation)]
@@ -4672,8 +4764,10 @@ fn covers_bounded_section(
             (-1..=1).any(|j| {
                 (-1..=1).any(|k| {
                     buckets.get(&[x + i, y + j, z + k]).is_some_and(|ids| {
-                        ids.iter()
-                            .any(|&f| (c - feet[f].point).length() + rho <= feet[f].separation)
+                        ids.iter().any(|&f| {
+                            (c - feet[f].point).length() + rho
+                                <= feet[f].separation.max(SECTION_NEAR)
+                        })
                     })
                 })
             })
@@ -4681,7 +4775,7 @@ fn covers_bounded_section(
     };
     let r1 = c1.radius();
     let (lo, hi) = v_range_1;
-    if !(hi > lo && v_range_2.1 > v_range_2.0) {
+    if hi < lo || v_range_2.1 < v_range_2.0 {
         return true;
     }
     #[allow(
@@ -4703,7 +4797,7 @@ fn covers_bounded_section(
             ]);
         }
     }
-    let floor = 1e-6 * r1;
+    let floor = (1e-6 * r1).min(SECTION_NEAR / 8.0);
     let mut spent = 0;
     while let Some([u0, u1, v0, v1]) = cells.pop() {
         spent += 1;
@@ -4717,7 +4811,15 @@ fn covers_bounded_section(
         if v2 + rho < v_range_2.0 || v2 - rho > v_range_2.1 {
             continue;
         }
-        if field.clear(c, rho) || covered(c, rho) || excused(c, rho) {
+        // A fogged ball beside a walk that stopped at the fog: the stretch
+        // of its own branch no foot resolves.
+        let fog = || {
+            field.fogged(c, rho)
+                && fog_ends
+                    .iter()
+                    .any(|e| (c - e.point).length() + rho <= FOG_REACH * e.separation)
+        };
+        if field.clear(c, rho) || covered(c, rho) || fog() {
             continue;
         }
         if rho < floor {
@@ -4761,19 +4863,21 @@ fn covers_bounded_section(
 ///   cylinder, so no trace stopped inside the bands at a tangency;
 /// - every section point within both bands lies on an arc they trace
 ///   ([`covers_bounded_section`]), so no branch or loop is missing, an empty
-///   result included, except within twice `reach` of both a band edge and
-///   an open trace's end, about the stretch a trace may stop short of the
-///   edge by.
+///   result or a band of zero width included. The stretch an open trace
+///   leaves before a band edge (up to one march step) counts only where a
+///   walk along that trace's own branch from its end ([`walk_stub`], at
+///   most twice `reach`) covers it, so a trace's end never vouches for
+///   another branch.
 ///
 /// Where the walls are tangent at a point (two branches meeting, as a hole
-/// whose rim touches a fillet's crest on a face's trim), `D` and its
-/// gradient along the wall vanish together and nothing resolves. Only
-/// there are points without a foot, steps longer than the single-arc
-/// radius at the finest halving, and undecided cells under `1e-4` of the
-/// radius let through: each only within a ball that may hold such a point
-/// ([`CylinderSectionField::may_be_singular`]), which no regular stretch of
-/// section does, so a branch the marcher missed is refused wherever it
-/// runs.
+/// whose rim touches a fillet's crest on a face's trim), the slope of `D`
+/// along the wall vanishes and, within a small disc, no foot resolves to
+/// the fit target in `f64`. Only there is anything let through unproved:
+/// an unresolved sample or evaluation within the fit target of a resolved
+/// neighbour, and fogged cells ([`CylinderSectionField::fogged`]) beside
+/// the foot where a walk along a traced branch reached the fog. A branch
+/// with any resolvable stretch must be traced, and with no trace there is
+/// no walk, so an empty result over a section is never accepted.
 ///
 /// Otherwise the section is refused whole with
 /// [`MathError::ConvergenceFailure`], as the marcher refuses a fit it cannot
@@ -4789,101 +4893,99 @@ fn qualify_bounded_cylinder_section(
     use crate::traits::ParametricCurve;
     let refuse = Err(MathError::ConvergenceFailure { iterations: 0 });
     let field = CylinderSectionField::new(c1, c2);
-    // How far `p` lies from the nearest band edge of either cylinder.
-    let edge_gap = |p: Point3| {
-        [(c1, v_range_1), (c2, v_range_2)]
-            .into_iter()
-            .map(|(c, (lo, hi))| {
-                let v = (p - c.origin()).dot(c.axis());
-                (v - lo).abs().min((hi - v).abs())
-            })
-            .fold(f64::INFINITY, f64::min)
-    };
+    let bands = [(c1, v_range_1), (c2, v_range_2)];
+    let height = |c: &CylindricalSurface, p: Point3| (p - c.origin()).dot(c.axis());
     // Each open trace must end within one march step of a band edge.
-    let mut ends = Vec::new();
+    let on_band_edge = |p: Point3| {
+        bands.iter().any(|&(c, (lo, hi))| {
+            let v = height(c, p);
+            (v - lo).abs().min((hi - v).abs()) <= reach
+        })
+    };
     for c in curves {
         let (Some(first), Some(last)) = (c.points.first(), c.points.last()) else {
             return refuse;
         };
-        if first.point != last.point {
-            if edge_gap(first.point) > reach || edge_gap(last.point) > reach {
-                return refuse;
-            }
-            ends.extend([first.point, last.point]);
+        if first.point != last.point && !(on_band_edge(first.point) && on_band_edge(last.point)) {
+            return refuse;
         }
     }
-    // The point's section foot; `None` only within the fit target of a
-    // possible singular point, where no foot is resolved.
+    // A point's section foot: `Ok(None)` where the field resolves none, and
+    // an error where the point lies off the section by more than the target.
     let qualify = |p: Point3| -> Result<Option<SectionFoot>, ()> {
         match field.foot(p, CYL_CYL_FIT_TARGET) {
             Some(foot) if foot.distance <= CYL_CYL_FIT_TARGET => Ok(Some(foot)),
-            None if field.may_be_singular(p, CYL_CYL_FIT_TARGET) => Ok(None),
-            _ => Err(()),
+            Some(_) => Err(()),
+            None => Ok(None),
         }
+    };
+    // An unresolved point is let through only within the fit target of a
+    // resolved section point next to it (a trace's last samples at a
+    // tangency of the walls); otherwise nothing bounds its distance.
+    let near = |p: Point3, q: Option<SectionFoot>| {
+        q.is_some_and(|f| (p - f.point).length() <= CYL_CYL_FIT_TARGET)
     };
     let mut feet = Vec::new();
     let mut sample_feet = Vec::with_capacity(curves.len());
     for c in curves {
-        let mut own = Vec::with_capacity(c.points.len());
+        let mut own: Vec<Option<SectionFoot>> = Vec::with_capacity(c.points.len());
         for ip in &c.points {
-            let Ok(foot) = qualify(ip.point) else {
-                return refuse;
-            };
-            feet.extend(foot);
-            own.push(foot);
+            match qualify(ip.point) {
+                Ok(Some(foot)) => {
+                    feet.push(foot);
+                    own.push(Some(foot));
+                }
+                Ok(None) if near(ip.point, own.iter().rev().flatten().next().copied()) => {
+                    own.push(None);
+                }
+                _ => return refuse,
+            }
         }
-        sample_feet.push(own);
         // The curve itself, in parameter order: each step between
         // evaluations must end within the single-arc radius about both of
-        // its ends' section points, so it cannot cross onto another branch.
-        // A longer step is halved at its midpoint, to a depth of ten; one
-        // still longer there is accepted only where its ball may hold a
-        // singular point (a single-arc radius under `1 / 3.75` of the step
-        // bounds the gradient along the wall within the Hessian bound of
-        // vanishing over it), which no regular stretch of section reaches.
+        // its ends' section points, so it cannot cross onto another branch,
+        // or within [`SECTION_NEAR`] of the last, where a crossing could
+        // move nothing past the target. A longer step is halved at its
+        // midpoint, to a depth of ten.
         let (t0, t1) = c.curve.domain();
         let n = 8 * c.points.len().max(16);
         let mut previous: Option<(f64, SectionFoot)> = None;
         for i in 0..=n {
             #[allow(clippy::cast_precision_loss)]
             let t = (t1 - t0).mul_add(i as f64 / n as f64, t0);
-            let foot = match qualify(ParametricCurve::evaluate(&c.curve, t)) {
+            let p = ParametricCurve::evaluate(&c.curve, t);
+            let foot = match qualify(p) {
                 Ok(Some(foot)) => foot,
-                Ok(None) => {
-                    previous = None;
-                    continue;
-                }
-                Err(()) => return refuse,
+                Ok(None) if near(p, previous.map(|(_, f)| f)) => continue,
+                _ => return refuse,
             };
             feet.push(foot);
             if let Some(start) = previous {
                 let mut stack = vec![(start, (t, foot), 0_u32)];
                 while let Some(((ta, fa), (tb, fb), depth)) = stack.pop() {
                     let step = (fb.point - fa.point).length();
-                    let radius = fa.separation.min(fb.separation);
-                    if step < radius {
+                    if step < fa.separation.min(fb.separation) || step <= SECTION_NEAR {
                         continue;
                     }
                     if depth == 10 {
-                        if step >= 3.75 * radius {
-                            continue;
-                        }
                         return refuse;
                     }
                     let tm = f64::midpoint(ta, tb);
-                    match qualify(ParametricCurve::evaluate(&c.curve, tm)) {
+                    let pm = ParametricCurve::evaluate(&c.curve, tm);
+                    match qualify(pm) {
                         Ok(Some(fm)) => {
                             feet.push(fm);
                             stack.push(((ta, fa), (tm, fm), depth + 1));
                             stack.push(((tm, fm), (tb, fb), depth + 1));
                         }
-                        Ok(None) => {}
-                        Err(()) => return refuse,
+                        Ok(None) if near(pm, Some(fa)) && near(pm, Some(fb)) => {}
+                        _ => return refuse,
                     }
                 }
             }
             previous = Some((t, foot));
         }
+        sample_feet.push(own);
     }
     // Two curves on one arc: a sample of one within the single-arc radius
     // about another curve's sample, both resolved.
@@ -4900,27 +5002,36 @@ fn qualify_bounded_cylinder_section(
             }
         }
     }
-    // Cells the subdivision cannot decide are excused only where nothing
-    // could be traced or proved. A trace stops short of a band edge by at
-    // most one march step, so the stretch it leaves untraced lies within
-    // `reach` of its end and of the edge; balls within twice that of both
-    // hold it with room to spare, so the cells there stay large. Elsewhere
-    // a cell is excused only once small, and only where it may hold a
-    // singular point.
-    let floor = 1e-4 * c1.radius();
-    let stub = 2.0 * reach;
-    let excused = |c: Point3, rho: f64| {
-        (edge_gap(c) + rho <= stub && ends.iter().any(|&e| (c - e).length() + rho <= stub))
-            || (rho <= floor && field.may_be_singular(c, rho))
+    // Each open trace's untraced stretch to the band edge, walked along its
+    // own branch from both ends, for at most twice the march step.
+    let in_bands = |p: Point3| {
+        bands
+            .iter()
+            .all(|&(c, (lo, hi))| (lo..=hi).contains(&height(c, p)))
     };
+    let mut fog_ends = Vec::new();
+    for (c, own) in curves.iter().zip(&sample_feet) {
+        let k = c.points.len();
+        if k < 2 || c.points[0].point == c.points[k - 1].point {
+            continue;
+        }
+        for (end, inner) in [(0, 1), (k - 1, k - 2)] {
+            if let Some(start) = own[end] {
+                let away = c.points[end].point - c.points[inner].point;
+                let (walked, stop) = walk_stub(&field, start, away, &in_bands, 2.0 * reach);
+                feet.extend(walked);
+                fog_ends.extend(stop);
+            }
+        }
+    }
     if !covers_bounded_section(
         &field,
         c1,
         c2,
         [v_range_1, v_range_2],
         &feet,
+        &fog_ends,
         reach,
-        &excused,
     ) {
         return refuse;
     }
