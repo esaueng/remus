@@ -13,13 +13,13 @@ precision mediump float;
 in vec3 vN; in float vKind; uniform float uHighlight; out vec4 o;
 void main() {
   vec3 n = normalize(gl_FrontFacing ? vN : -vN);
-  vec3 plane = vec3(0.84, 0.875, 0.89);
-  vec3 cyl = vec3(0.51, 0.62, 0.66);
-  vec3 other = vec3(0.86, 0.72, 0.50);
+  vec3 plane = vec3(0.86, 0.885, 0.9);
+  vec3 cyl = vec3(0.56, 0.62, 0.98);
+  vec3 other = vec3(0.62, 0.86, 0.8);
   vec3 base = vKind < 0.5 ? plane : (vKind < 1.5 ? cyl : other);
   if (uHighlight >= 0.0) {
     bool on = abs(vKind - uHighlight) < 0.5;
-    base = on ? mix(base, vec3(0.894, 0.341, 0.180), 0.55) : mix(base, vec3(0.93, 0.92, 0.89), 0.55);
+    base = on ? mix(base, vec3(0.239, 0.89, 0.757), 0.62) : mix(base, vec3(0.98, 0.976, 0.94), 0.6);
   }
   vec3 key = normalize(vec3(-0.45, 0.65, 0.62));
   float d = max(dot(n, key), 0.0);
@@ -259,13 +259,13 @@ export function createViewer(canvas, { onChange } = {}) {
       gl.depthFunc(gl.GREATER);
       gl.uniform1f(u('uWidth'), 1.1 * dpr);
       gl.uniform1f(u('uDash'), 7 * dpr);
-      gl.uniform4f(u('uColor'), 0.09 * 0.55, 0.094 * 0.55, 0.106 * 0.55, 0.55);
+      gl.uniform4f(u('uColor'), 0.027 * 0.55, 0.071 * 0.55, 0.122 * 0.55, 0.55);
       gl.drawElements(gl.TRIANGLES, edgeIndexCount, gl.UNSIGNED_INT, 0);
     }
     gl.depthFunc(gl.LEQUAL);
     gl.uniform1f(u('uWidth'), 1.7 * dpr);
     gl.uniform1f(u('uDash'), 0);
-    gl.uniform4f(u('uColor'), 0.086, 0.094, 0.106, 1);
+    gl.uniform4f(u('uColor'), 0.027, 0.071, 0.122, 1);
     gl.drawElements(gl.TRIANGLES, edgeIndexCount, gl.UNSIGNED_INT, 0);
     gl.depthMask(true);
     gl.bindVertexArray(null);

@@ -91,6 +91,33 @@ for (const f of ['remus_wasm_bg.js', 'remus_wasm_bg.wasm', 'LICENSE-APACHE', 'NO
 const wasmBytes = statSync(join(DIST, 'kernel', kernelDirs[0], 'remus_wasm_bg.wasm')).size;
 expect(wasmBytes < 25 * 1024 * 1024, `wasm ${(wasmBytes / 1048576).toFixed(1)} MiB, under the 25 MiB static-asset limit`);
 
+// ---- brand -------------------------------------------------------------------
+
+console.log('brand');
+const brandColors = ['#07121F', '#3DE3C1', '#8092FF'];
+const favicon = readFileSync(join(DIST, 'favicon.svg'), 'utf8');
+expect(brandColors.every((c) => favicon.includes(c)), 'favicon.svg draws the mark in midnight, mint and iris');
+for (const f of ['apple-touch-icon.png', 'og.png']) {
+  const png = readFileSync(join(DIST, f));
+  expect(png.subarray(1, 4).toString() === 'PNG', `${f} is a PNG`);
+}
+const ogSize = readFileSync(join(DIST, 'og.png'));
+expect(ogSize.readUInt32BE(16) === 1200 && ogSize.readUInt32BE(20) === 630, 'og.png is 1200 × 630');
+for (const page of pages) {
+  const rel = page.slice(DIST.length);
+  const text = readFileSync(page, 'utf8');
+  expect(/<symbol id="mark"/.test(text) && /<symbol id="wordmark"/.test(text) && /<use href="#wordmark"\/>/.test(text),
+    `${rel}: carries the mark and wordmark`);
+}
+const css = readFileSync(join(DIST, readdirSync(join(DIST, 'assets'))
+  .map((d) => join('assets', d, 'styles.css')).find((f) => existsSync(join(DIST, f)))), 'utf8');
+for (const c of ['#07121f', '#3de3c1', '#8092ff', '#faf9f0']) expect(css.toLowerCase().includes(c), `styles define ${c}`);
+const stale = ['#c84111', '#ed501d', '#eb501a', '#a8330f'].filter((c) => texts.some((f) => readFileSync(f, 'utf8').toLowerCase().includes(c)));
+expect(stale.length === 0, `no colours from the previous identity${stale.length ? ` (${stale.join(', ')})` : ''}`);
+const home = readFileSync(join(DIST, 'index.html'), 'utf8');
+expect(/(\d+) written as <code>CYLINDRICAL_SURFACE<\/code>/.test(home) && /#\d+ = CYLINDRICAL_SURFACE\(/.test(home),
+  'exactness diagram quotes the STEP export');
+
 // ---- 2. README JavaScript example ------------------------------------------
 
 console.log('README example');

@@ -18,12 +18,14 @@ import { displayMesh, packMesh } from '../src/mesh-prep.js';
 import { PRESETS, formatOps, formatResult } from '../src/presets.js';
 import { illustration } from './illustration.mjs';
 import { drawSheet } from './drawing.mjs';
+import { WORDMARK, appIconSvg, brandSymbols, faviconSvg, markGeometry } from './brand.mjs';
 
 const SITE = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const REPO = resolve(SITE, '..');
 const SRC = join(SITE, 'src');
 const DIST = join(SITE, 'dist');
 const PKG = join(REPO, 'crates/wasm/pkg');
+const IO_PKG = join(REPO, 'crates/wasm-io/pkg');
 const SITE_URL = 'https://remuskernel.com';
 const REPO_URL = 'https://github.com/esaueng/remus';
 
@@ -78,6 +80,25 @@ const expected = closedFormVolume(params);
 if (measured.validationErrors !== 0) fail(`demo part has ${measured.validationErrors} validation errors`);
 if (Math.abs(measured.volume - expected) > 1e-6 * expected) fail(`demo volume ${measured.volume} != closed form ${expected}`);
 const mesh = displayMesh(k, solid);
+
+// The kernel section's diagram quotes what this part does on export: its
+// cylindrical faces stay cylinders in STEP, and the viewer gets a mesh.
+if (!existsSync(join(IO_PKG, 'remus_wasm_io_node.cjs'))) fail(`missing ${IO_PKG}/remus_wasm_io_node.cjs`);
+const { RemusIo } = require(join(IO_PKG, 'remus_wasm_io_node.cjs'));
+const io = new RemusIo();
+const stepText = new TextDecoder().decode(io.exportStep(k.serializeSolids(Uint32Array.of(solid))));
+io.free();
+const stepCylinders = (stepText.match(/CYLINDRICAL_SURFACE\s*\(/g) ?? []).length;
+const cylinderFaces = measured.census.cylinder ?? 0;
+if (cylinderFaces === 0 || stepCylinders !== cylinderFaces) {
+  fail(`STEP export wrote ${stepCylinders} CYLINDRICAL_SURFACE entities for ${cylinderFaces} cylindrical faces`);
+}
+if (/B_SPLINE_SURFACE/.test(stepText)) fail('STEP export of the demo part wrote a B-spline surface');
+// Quote one real entity from the file, the bore if its radius is there.
+const cylEntities = [...stepText.matchAll(/#\d+\s*=\s*CYLINDRICAL_SURFACE\s*\([^;]*\)/g)].map((m) => m[0].replace(/\s+/g, ' '));
+const stepSample = cylEntities.find((e) => Number(e.match(/,\s*([-+0-9.Ee]+)\s*\)$/)?.[1]) === params.bore / 2) ?? cylEntities[0];
+if (!stepSample) fail('no CYLINDRICAL_SURFACE entity to quote');
+log(`STEP export: ${stepCylinders} CYLINDRICAL_SURFACE, ${mesh.triangles} display triangles`);
 const census = Object.entries(measured.census)
   .map(([kind, n]) => `${n} ${kind}`)
   .join(' · ');
@@ -189,7 +210,19 @@ const siteData = {
 
 const mb = (n) => (n / 1e6).toFixed(1);
 const group = (v) => Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).replace(/,/g, ' ');
+const mark = markGeometry();
+const NF = { x: 70, y: 70, s: 2.6 };
 const values = {
+  BRAND_SYMBOLS: brandSymbols(),
+  WORDMARK_VIEWBOX: `0 ${WORDMARK.top} ${WORDMARK.width} ${WORDMARK.bottom - WORDMARK.top}`,
+  MARK_SHOULDER: mark.shoulder,
+  NF_CX: String(+(NF.x + NF.s * mark.disc.cx).toFixed(2)),
+  NF_CY: String(+(NF.y + NF.s * mark.disc.cy).toFixed(2)),
+  NF_R: String(+(NF.s * mark.disc.r).toFixed(2)),
+  STEP_CYLINDERS: String(stepCylinders),
+  CYLINDER_FACES: String(cylinderFaces),
+  STEP_SAMPLE: esc(stepSample),
+  MESH_TRIANGLES: mesh.triangles.toLocaleString('en-US').replace(/,/g, ' '),
   SITE_URL,
   REPO_URL,
   ASSETS: `/${assetDir}`,
@@ -231,7 +264,11 @@ function render(template) {
 
 writeFileSync(join(DIST, 'index.html'), render(readFileSync(join(SRC, 'index.html'), 'utf8')));
 writeFileSync(join(DIST, '404.html'), render(readFileSync(join(SRC, '404.html'), 'utf8')));
-cpSync(join(SRC, 'favicon.svg'), join(DIST, 'favicon.svg'));
+writeFileSync(join(DIST, 'favicon.svg'), faviconSvg());
+writeFileSync(join(DIST, 'icon.svg'), appIconSvg());
+// Raster icons for platforms without SVG support, rendered from the same
+// geometry by scripts/render-images.cjs and committed.
+for (const f of ['apple-touch-icon.png', 'og.png']) cpSync(join(SRC, f), join(DIST, f));
 writeFileSync(join(DIST, 'robots.txt'), `User-agent: *\nAllow: /\n\nSitemap: ${SITE_URL}/sitemap.xml\n`);
 writeFileSync(
   join(DIST, 'sitemap.xml'),

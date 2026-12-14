@@ -283,7 +283,7 @@ export function drawSheet(kernel, solid, params, info) {
 
   const hero = `<svg class="drawing" viewBox="0 0 ${SHEET.w} ${SHEET.h}" role="img" aria-labelledby="drawing-title drawing-desc" xmlns="http://www.w3.org/2000/svg"><title id="drawing-title">Engineering drawing of the demo bearing block</title><desc id="drawing-desc">Top, front and isometric views of a ${fmt(p.width)} by ${fmt(p.depth)} millimetre plate with rounded corners, a ${fmt(p.boss)} millimetre boss, a ${fmt(p.bore)} millimetre through-bore and four bolt holes. The model lines were computed by the Remus kernel's hidden-line projection when the site was built.</desc>${body}</svg>`;
 
-  const isoOnly = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${isoBox.x0 - 10} ${isoBox.y0 - 10} ${isoBox.x1 - isoBox.x0 + 20} ${isoBox.y1 - isoBox.y0 + 20}"><style>path{fill:none;stroke:#16181b;stroke-linecap:round;stroke-linejoin:round}.h{stroke-width:.7;stroke-dasharray:4 3;opacity:.5}.v{stroke-width:1.4}</style>${pathFor(iso.hidden, mapIso).map((d) => `<path class="h" d="${d}"/>`).join('')}${pathFor(iso.visible, mapIso).map((d) => `<path class="v" d="${d}"/>`).join('')}</svg>`;
+  const isoOnly = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${isoBox.x0 - 10} ${isoBox.y0 - 10} ${isoBox.x1 - isoBox.x0 + 20} ${isoBox.y1 - isoBox.y0 + 20}"><style>path{fill:none;stroke:#07121f;stroke-linecap:round;stroke-linejoin:round}.h{stroke-width:.7;stroke-dasharray:4 3;opacity:.5}.v{stroke-width:1.4}</style>${pathFor(iso.hidden, mapIso).map((d) => `<path class="h" d="${d}"/>`).join('')}${pathFor(iso.visible, mapIso).map((d) => `<path class="v" d="${d}"/>`).join('')}</svg>`;
 
   return { hero, isoOnly };
 }

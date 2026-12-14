@@ -48,22 +48,22 @@ export function illustration(p) {
       ${gradient('machined', [[0,'8b959b'],[3,'adb9be'],[8,'c3cdd1'],[30,'abb7bd'],[33,'e3e8ea'],[36,'85939b'],[40,'63717b'],[94,'86949d'],[100,'56636d']])}
       ${gradient('turned', [[0,'7d8b94'],[10,'b8c4cb'],[26,'e4eaec'],[43,'b9c3c8'],[69,'6b7983'],[86,'85949e'],[100,'64727c']])}
       ${gradient('drill', [[0,'65737d'],[24,'344049'],[75,'536069'],[100,'99a6aa']])}
-      ${gradient('cut', [[0,'ff8a47'],[25,'f56221'],[70,'d63d09'],[100,'a72b06']])}
+      ${gradient('cut', [[0,'5a6be0'],[30,'7486fb'],[62,'8092ff'],[100,'a9b4ff']])}
       <linearGradient id="face" x2="0.7" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#dce3e6"/></linearGradient>
       <pattern id="grain" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(-24.23)">
-        <path d="M0 0H4" stroke="#354652" stroke-width=".5" opacity=".28"/>
+        <path d="M0 0H4" stroke="#2c3e55" stroke-width=".5" opacity=".28"/>
       </pattern>
       <filter id="soft" x="-35%" y="-60%" width="180%" height="240%"><feGaussianBlur stdDeviation="10"/></filter>
     </defs>
-    <g transform="translate(350 222)" fill="none" stroke="#26323b" stroke-width="1.7" stroke-linejoin="round">
-      <path d="${outline}" transform="translate(5 ${plate+14})" fill="#1d2d36" stroke="none" opacity=".22" filter="url(#soft)"/>
+    <g transform="translate(350 222)" fill="none" stroke="#13243a" stroke-width="1.7" stroke-linejoin="round">
+      <path d="${outline}" transform="translate(5 ${plate+14})" fill="#0b1a2c" stroke="none" opacity=".2" filter="url(#soft)"/>
       <path d="${rim} V${right[1]-plate} L${left[0]-scale*r} ${left[1]-plate}Z" transform="translate(0 ${plate})" fill="url(#machined)" stroke="none"/>
       <path d="${rim}" transform="translate(0 ${plate})"/>
       <path d="M${start}v${plate} M${end}v${plate}"/>
       <path d="${outline}" fill="url(#face)"/>
       <path d="${outline}" fill="url(#grain)" stroke="none"/>
       ${holes}
-      <ellipse cx="14" cy="3" rx="${boss}" ry="${boss*.6}" filter="url(#soft)" opacity=".36" fill="#2a3642" stroke="none"/>
+      <ellipse cx="14" cy="3" rx="${boss}" ry="${boss*.6}" filter="url(#soft)" opacity=".36" fill="#1a2a3c" stroke="none"/>
       <g transform="translate(0 ${-rise})">
         <path d="${wall(boss,rise)}" fill="url(#turned)"/>
         ${ellipse(boss,'face')}
@@ -72,9 +72,9 @@ export function illustration(p) {
       <g class="art-dims" stroke-width="1.1">
         ${dimension([-rx,-ry],[-rx,ry],45,p.depth)}
         ${dimension([-rx,ry],[rx,ry],45,p.width)}
-        <path d="M0 -168V${-rise+20}" stroke-dasharray="15 5 2 5" stroke="#c34310"/>
+        <path d="M0 -168V${-rise+20}" stroke-dasharray="15 5 2 5" stroke="#4a5ad6"/>
         <path d="M${bore} ${-rise}l102 -104h100"/>
-        <circle cx="${bore}" cy="${-rise}" r="4" fill="#d4461c" stroke="none"/>
+        <circle cx="${bore}" cy="${-rise}" r="4" fill="#07121f" stroke="none"/>
         <text x="${bore+110}" y="${-rise-115}">Ø${fmt(p.bore)} THRU</text>
       </g>
     </g>
