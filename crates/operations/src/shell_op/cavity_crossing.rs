@@ -30,13 +30,37 @@
 //! rims and side lines of a band), and each piece is classified once, so the
 //! answer does not depend on any sampling, mesh or seam.
 //!
-//! A plane oblique to a band and two bands on skew axes have no closed form
-//! here: their intersection curve is visited at evenly spread points, and
-//! the pair is refused only where one of them is a proven crossing. Any
-//! other pair (a cone, sphere, torus or NURBS face, a cylinder face bounded
-//! otherwise, a planar face with a non-circular edge) is not checked. Only
-//! a proven crossing is refused: a pair neither cleared nor proven to cross
-//! passes, so the check never refuses a hollow whose skin does not cross.
+//! A plane oblique to a band (an ellipse) and two bands on skew axes (a
+//! quartic space curve) are traced by one band's angle and searched exactly
+//! ([`curve`], #2284), as are a sphere face with a plane, a band or another
+//! sphere face (a circle, or the quartic where a band meets a sphere). A
+//! sphere face is a [`Cap`]: the sphere cut by the planes of its boundary
+//! arcs, each plane's side read from the face's winding and confirmed by its
+//! tessellation. The parameter range is cut at every root of every clearance
+//! condition, each piece is tested once, and any point clear of both faces'
+//! boundaries by twice the reach its meeting angle needs is found, wherever
+//! on the curve it lies. An oblique or skew pair whose search runs out of
+//! its bounded budget falls back to [`WITNESSES`] evenly spread points; a
+//! sphere pair out of budget passes. Only a proven crossing is refused: a
+//! pair neither cleared nor proven to cross passes, so the check never
+//! refuses a hollow whose skin does not cross.
+//!
+//! What is not checked, so a crossing only through it still passes:
+//!
+//! - cone, torus and NURBS faces (the last reach the check only under an
+//!   approximating policy; exact shells refuse them earlier);
+//! - a cylinder face bounded otherwise than by two rims and optional side
+//!   lines, a planar face with an ellipse or NURBS edge, and a sphere face
+//!   with a non-circular edge, whose winding and mesh disagree, or which
+//!   fails to mesh;
+//! - a crossing whose deepest point is clear of the boundaries by less than
+//!   twice the reach its meeting angle needs (the search's levels halve the
+//!   sine, so the guarantee holds within that factor of two).
+//!
+//! In the bodies probed for #2284, cone and torus pockets, elliptic-rim
+//! cylinders and spherical dimples are refused before this check (by the
+//! shell's miter construction or its assembler), so these limits are
+//! reached only by bodies the earlier stages accept.
 //!
 //! A crossing must be deeper than the contact margin `m`, a fixed fraction
 //! ([`CONTACT`]) of the skin's extent: each face must reach more than `m`
@@ -59,6 +83,8 @@ use remus_topology::edge::EdgeCurve;
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::wire::WireId;
 
+mod curve;
+
 /// Penetration up to this fraction of the cavity skin's extent is a
 /// contact, not a crossing, at every scale.
 const CONTACT: f64 = 1e-8;
@@ -67,9 +93,8 @@ const CONTACT: f64 = 1e-8;
 /// fraction of the skin's extent.
 const CLUSTER: f64 = 1e-5;
 
-/// Points visited on an intersection curve the check has no closed form for
-/// (a plane oblique to a band, two bands on skew axes) when looking for a
-/// proven crossing.
+/// Points visited on an oblique or skew intersection curve when its exact
+/// search ([`curve`]) runs out of budget, looking for a proven crossing.
 const WITNESSES: usize = 256;
 
 /// Directions closer than this are parallel for the carrier certificates.
@@ -177,9 +202,33 @@ impl Band {
     }
 }
 
+/// A sphere face bounded by circle arcs, each the sphere's section by a
+/// plane, that lies on the inner side of every one of those planes (a ball
+/// end's cap, or a lune of it between two meridians): the face is the part
+/// of the sphere on that side of all of them.
+struct Cap {
+    c: Point3,
+    r: f64,
+    /// Each boundary arc's plane `n · x = k`, `n` pointing into the face.
+    rims: Vec<(Vec3, f64)>,
+    /// How far the arcs stray from the sphere.
+    err: f64,
+}
+
+impl Cap {
+    /// Whether `x` (on the sphere) lies inside the face farther than
+    /// `reach` from every rim's plane, so from every rim.
+    fn clear(&self, x: Point3, reach: f64) -> bool {
+        self.rims
+            .iter()
+            .all(|&(n, k)| n.dot(x - ORIGIN) - k > reach)
+    }
+}
+
 enum Shape {
     Planar(Planar),
     Band(Band),
+    Cap(Cap),
     /// A face the exact decision does not model; a pair with one passes
     /// unless a certificate clears it first.
     Other,
@@ -524,7 +573,9 @@ fn shape(topo: &Topology, fid: FaceId, cluster: f64) -> Result<Shape, crate::Ope
         FaceSurface::Plane { normal, d } => planar(topo, &wires, *normal, *d)?,
         FaceSurface::Cylinder(c) => band(topo, &wires, c, cluster)?,
         FaceSurface::Cone(_) => Shape::Other,
-        FaceSurface::Sphere(_) => Shape::Other,
+        FaceSurface::Sphere(sphere) => {
+            cap(topo, fid, &wires, sphere.center(), sphere.radius(), cluster)?
+        }
         FaceSurface::Torus(_) => Shape::Other,
         FaceSurface::Nurbs(_) => Shape::Other,
     })
@@ -728,6 +779,125 @@ fn band(
     Ok(Shape::Band(band))
 }
 
+/// The model of a sphere face bounded by circle arcs (see [`Cap`]), or
+/// `Other`. Each arc bounds the face by its circle's plane, and two
+/// independent witnesses must agree on which side of it the face lies:
+///
+/// - the winding: the face's wires run counter-clockwise about the sphere's
+///   own outward normal, whatever the face's `reversed` flag, so at an arc's
+///   middle the face lies along that normal crossed with the direction of
+///   travel;
+/// - the face's tessellation, the authority its area and volume come from:
+///   every mesh vertex lies on that side, within the clustering tolerance,
+///   and some vertex well clear of the plane.
+///
+/// Any disagreement, an arc tangent to its own plane's side, a failed mesh
+/// or an edge other than a circle arc makes the face `Other`, so a cap is
+/// never modelled as the rest of its sphere. A seam (an arc the face uses
+/// twice) bounds nothing; a degenerate edge (a pole) is skipped.
+fn cap(
+    topo: &Topology,
+    fid: FaceId,
+    wires: &[WireId],
+    c: Point3,
+    r: f64,
+    cluster: f64,
+) -> Result<Shape, crate::OperationsError> {
+    let mut uses: DetHashMap<usize, usize> = DetHashMap::default();
+    for &wid in wires {
+        for oe in topo.wire(wid)?.edges() {
+            *uses.entry(oe.edge().index()).or_insert(0) += 1;
+        }
+    }
+    let mut rims: Vec<(Vec3, f64)> = Vec::new();
+    let mut err: f64 = 0.0;
+    for &wid in wires {
+        for oe in topo.wire(wid)?.edges() {
+            let edge = topo.edge(oe.edge())?;
+            let (ps, pe) = (
+                topo.vertex(edge.start())?.point(),
+                topo.vertex(edge.end())?.point(),
+            );
+            match edge.curve() {
+                EdgeCurve::Circle(circle) => {
+                    if uses.get(&oe.edge().index()).copied().unwrap_or(0) > 1 {
+                        continue;
+                    }
+                    let Ok((t0, t1)) = edge.strict_domain() else {
+                        return Ok(Shape::Other);
+                    };
+                    // On the sphere: centre on the normal through `c`, and
+                    // the circle's points at the sphere's radius.
+                    let w = circle.center() - c;
+                    let normal = circle.normal();
+                    let off = (w - normal * w.dot(normal))
+                        .length()
+                        .max(((w.dot(w) + circle.radius().powi(2)).sqrt() - r).abs());
+                    if off > cluster {
+                        return Ok(Shape::Other);
+                    }
+                    err = err.max(off);
+                    let mid = 0.5 * (t0 + t1);
+                    let at = circle.evaluate(mid);
+                    let forward = if oe.is_forward() == (t1 >= t0) {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let inward = (at - c).cross(circle.tangent(mid) * forward);
+                    let side = normal.dot(inward);
+                    if side.abs() <= 1e-9 * inward.length().max(f64::MIN_POSITIVE) {
+                        return Ok(Shape::Other);
+                    }
+                    let n = normal * side.signum();
+                    let k = n.dot(circle.center() - ORIGIN);
+                    match rims.iter().find(|&&(m, j)| {
+                        (m.dot(n).abs() - 1.0).abs() <= 1e-12
+                            && (j - m.dot(n).signum() * k).abs() <= cluster
+                    }) {
+                        // Arcs of one circle must agree on its side.
+                        Some(&(m, _)) if m.dot(n) < 0.0 => return Ok(Shape::Other),
+                        Some(_) => {}
+                        None => rims.push((n, k)),
+                    }
+                }
+                EdgeCurve::Line if edge.start() == edge.end() || (pe - ps).length() <= cluster => {}
+                EdgeCurve::Line
+                | EdgeCurve::Ellipse(_)
+                | EdgeCurve::Hyperbola(_)
+                | EdgeCurve::Parabola(_)
+                | EdgeCurve::NurbsCurve(_) => return Ok(Shape::Other),
+            }
+        }
+    }
+    if rims.is_empty() {
+        return Ok(Shape::Other);
+    }
+    let Ok(mesh) = crate::tessellate::tessellate(topo, fid, 0.02 * r) else {
+        return Ok(Shape::Other);
+    };
+    if !sides_hold(&mesh.positions, &rims, r, cluster) {
+        return Ok(Shape::Other);
+    }
+    Ok(Shape::Cap(Cap { c, r, rims, err }))
+}
+
+/// Whether every point lies on the inner side of every rim, within
+/// `cluster`, and some point is well clear of each: the mesh witness of
+/// [`cap`].
+fn sides_hold(points: &[Point3], rims: &[(Vec3, f64)], r: f64, cluster: f64) -> bool {
+    let clear = (16.0 * cluster).max(1e-6 * r);
+    rims.iter().all(|&(n, k)| {
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for x in points {
+            let s = n.dot(*x - ORIGIN) - k;
+            lo = lo.min(s);
+            hi = hi.max(s);
+        }
+        hi > clear && lo >= -cluster
+    })
+}
+
 /// Decide a pair at the contact margin `m`, widened to twice the two faces'
 /// own placement error where that is larger: no crossing shallower than the
 /// faces are placed can be told from a contact.
@@ -735,6 +905,7 @@ fn decide(a: &Shape, b: &Shape, box_a: &Aabb3, box_b: &Aabb3, m: f64, diag: f64)
     let err = |s: &Shape| match s {
         Shape::Planar(p) => p.err,
         Shape::Band(c) => c.err,
+        Shape::Cap(s) => s.err,
         Shape::Other => 0.0,
     };
     let m = m.max(2.0 * (err(a) + err(b)));
@@ -744,6 +915,14 @@ fn decide(a: &Shape, b: &Shape, box_a: &Aabb3, box_b: &Aabb3, m: f64, diag: f64)
             plane_band(p, c, m, diag)
         }
         (Shape::Band(c), Shape::Band(e)) => band_band(c, e, m, diag),
+        // Spheres have no sampled fallback: a search out of budget passes.
+        (Shape::Planar(p), Shape::Cap(s)) | (Shape::Cap(s), Shape::Planar(p)) => {
+            curve::plane_cap(p, s, m).unwrap_or(Verdict::Apart)
+        }
+        (Shape::Band(c), Shape::Cap(s)) | (Shape::Cap(s), Shape::Band(c)) => {
+            curve::band_cap(c, s, m).unwrap_or(Verdict::Apart)
+        }
+        (Shape::Cap(s), Shape::Cap(t)) => curve::cap_cap(s, t, m).unwrap_or(Verdict::Apart),
         (Shape::Other, _) | (_, Shape::Other) => Verdict::Apart,
     }
 }
@@ -774,8 +953,8 @@ fn plane_plane(p: &Planar, q: &Planar, box_a: &Aabb3, box_b: &Aabb3, m: f64, dia
 }
 
 /// A plane and a band: square to the axis they meet in a circle, along it
-/// in two rulings, both decided exactly; obliquely in an ellipse, where only
-/// a crossing proven at one of its points is reported. A point of the
+/// in two rulings, obliquely in an ellipse, each decided from the exact
+/// curve (the ellipse by [`curve::plane_band`]). A point of the
 /// intersection counts only inside the band's angles, farther from its side
 /// lines than the reach the planar face needs.
 fn plane_band(p: &Planar, c: &Band, m: f64, diag: f64) -> Verdict {
@@ -809,7 +988,7 @@ fn plane_band(p: &Planar, c: &Band, m: f64, diag: f64) -> Verdict {
         return Verdict::Apart;
     }
     if along.abs() * diag > m {
-        return plane_band_oblique(p, c, m);
+        return curve::plane_band(p, c, m).unwrap_or_else(|| plane_band_oblique(p, c, m));
     }
     // Along the axis: the plane cuts the cylinder in two rulings when it is
     // more than `m` inside it. Plane and cylinder meet there at angle
@@ -845,9 +1024,11 @@ fn plane_band(p: &Planar, c: &Band, m: f64, diag: f64) -> Verdict {
 /// more than `m`, their axial spans share more than `2 m`, and a crossing
 /// line of the sections lies inside both bands' angles, farther from their
 /// side lines than `m / sin(angle)` at which the two cylinders meet there.
+/// Bands on skew axes are searched along their common curve
+/// ([`curve::band_band`]).
 fn band_band(a: &Band, b: &Band, m: f64, diag: f64) -> Verdict {
     if a.axis.cross(b.axis).length() * diag > m {
-        return band_band_skew(a, b, m);
+        return curve::band_band(a, b, m).unwrap_or_else(|| band_band_skew(a, b, m));
     }
     let w = b.origin - a.origin;
     let off = w.dot(a.axis);
@@ -884,11 +1065,10 @@ fn band_band(a: &Band, b: &Band, m: f64, diag: f64) -> Verdict {
     Verdict::Apart
 }
 
-/// A plane oblique to a band's axis meets its cylinder in an ellipse, which
-/// is visited at [`WITNESSES`] angles spread over the band. The pair is
-/// refused only where one of those points is a proven crossing (see
-/// [`proven`]); a crossing the visits miss passes, as every pair outside
-/// the exact cases does.
+/// The fallback for a plane oblique to a band whose exact search ran out of
+/// budget: the ellipse is visited at [`WITNESSES`] angles spread over the
+/// band, and the pair is refused only where one of those points is a proven
+/// crossing (see [`proven`]); a crossing the visits miss passes.
 fn plane_band_oblique(p: &Planar, c: &Band, m: f64) -> Verdict {
     let along = p.n.dot(c.axis);
     let (nx, ny) = (p.n.dot(c.x), p.n.dot(c.y));
@@ -908,10 +1088,11 @@ fn plane_band_oblique(p: &Planar, c: &Band, m: f64) -> Verdict {
     Verdict::Apart
 }
 
-/// Two bands on skew axes meet in a space curve, which is visited where
-/// each of [`WITNESSES`] rulings of the first band (a line along its axis)
-/// meets the second cylinder, a quadratic in the height along the ruling.
-/// The pair is refused only where one of those points is a proven crossing.
+/// The fallback for two bands on skew axes whose exact search ran out of
+/// budget: the curve is visited where each of [`WITNESSES`] rulings of the
+/// first band (a line along its axis) meets the second cylinder, a quadratic
+/// in the height along the ruling. The pair is refused only where one of
+/// those points is a proven crossing.
 fn band_band_skew(a: &Band, b: &Band, m: f64) -> Verdict {
     let up = a.axis - b.axis * a.axis.dot(b.axis);
     let qa = up.dot(up);
@@ -1225,6 +1406,8 @@ fn edge_distance(p: P2, e: &Edge2) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
     use super::{Band, Edge2, ORIGIN, Planar, Verdict, band_band, plane_band};
     use remus_math::vec::{Point3, Vec3};
     use std::f64::consts::TAU;
@@ -1357,5 +1540,89 @@ mod tests {
             8.0,
         );
         assert!(!crosses(&band_band(&upright, &touching, M, DIAG)));
+    }
+
+    /// Every sphere face modelled as a [`super::Cap`] lies on the inner side
+    /// of each of its rims' planes: checked on every mesh vertex of the faces
+    /// of a ball, a ball-ended pocket and the same pocket's hollow (whose
+    /// cavity faces are reversed), whose complement fails the mesh witness.
+    /// Independently of any mesh, the pocket's
+    /// bottom pole lies in one of its caps and the pole above the rim, on
+    /// the part of the sphere the cut removed, lies in none: a cap is never
+    /// modelled as the rest of its sphere.
+    #[test]
+    fn sphere_faces_are_modelled_on_their_own_side() {
+        use crate::boolean::{BooleanOp, boolean};
+        use crate::primitives::{make_box, make_cylinder, make_sphere};
+        use crate::transform::transform_solid;
+        use remus_math::mat::Mat4;
+        use remus_topology::Topology;
+        use remus_topology::face::FaceSurface;
+
+        let mut topo = Topology::new();
+        let ball = make_sphere(&mut topo, 1.5, 16).unwrap();
+        let body = make_box(&mut topo, 10.0, 10.0, 6.0).unwrap();
+        let cyl = make_cylinder(&mut topo, 1.5, 3.0).unwrap();
+        transform_solid(&mut topo, cyl, &Mat4::translation(4.75, 5.0, 4.0)).unwrap();
+        let end = make_sphere(&mut topo, 1.5, 16).unwrap();
+        transform_solid(&mut topo, end, &Mat4::translation(4.75, 5.0, 4.0)).unwrap();
+        let tool = boolean(&mut topo, BooleanOp::Fuse, cyl, end).unwrap();
+        let pocketed = boolean(&mut topo, BooleanOp::Cut, body, tool).unwrap();
+        let hollow = crate::shell_op::shell(&mut topo, pocketed, 0.2, &[]).unwrap();
+
+        let mut caps = 0;
+        let mut poles = [0; 3];
+        for (i, solid) in [ball, pocketed, hollow].into_iter().enumerate() {
+            for fid in remus_topology::explorer::solid_faces(&topo, solid).unwrap() {
+                let FaceSurface::Sphere(sphere) = topo.face(fid).unwrap().surface() else {
+                    continue;
+                };
+                let (c, r) = (sphere.center(), sphere.radius());
+                let wires = super::wires(&topo, fid).unwrap();
+                let super::Shape::Cap(cap) = super::cap(&topo, fid, &wires, c, r, 1e-6).unwrap()
+                else {
+                    continue;
+                };
+                caps += 1;
+                if (c - Point3::new(4.75, 5.0, 4.0)).length() < 1e-9 {
+                    let reach = |z: f64| cap.clear(Point3::new(4.75, 5.0, 4.0 + z * r), 0.0);
+                    assert!(!reach(1.0), "face {fid:?} holds the removed pole");
+                    poles[i] += usize::from(reach(-1.0));
+                }
+                let mesh = crate::tessellate::tessellate(&topo, fid, 0.01).unwrap();
+                // The complement, the rest of the sphere, fails the mesh
+                // witness rim by rim.
+                for (i, &(n, k)) in cap.rims.iter().enumerate() {
+                    let mut flipped = cap.rims.clone();
+                    flipped[i] = (-n, -k);
+                    assert!(
+                        !super::sides_hold(&mesh.positions, &flipped, r, 1e-6),
+                        "face {fid:?}"
+                    );
+                }
+                for x in &mesh.positions {
+                    for &(n, k) in &cap.rims {
+                        assert!(
+                            n.dot(*x - ORIGIN) - k > -1e-9,
+                            "face {fid:?} at {x:?}: {} rims {:?}",
+                            n.dot(*x - ORIGIN) - k,
+                            cap.rims
+                        );
+                    }
+                }
+                // A point well inside the face is clear of every rim.
+                let tri = &mesh.indices[..3];
+                let mid = mesh.positions[tri[0] as usize]
+                    + ((mesh.positions[tri[1] as usize] - mesh.positions[tri[0] as usize])
+                        + (mesh.positions[tri[2] as usize] - mesh.positions[tri[0] as usize]))
+                        * (1.0 / 3.0);
+                let on = c + (mid - c) * (r / (mid - c).length());
+                assert!(cap.clear(on, 0.0), "face {fid:?}");
+            }
+        }
+        // Two hemispheres of the ball, the pocket's end, and in the hollow
+        // that end (reversed) and its offset.
+        assert_eq!(caps, 5, "sphere faces modelled");
+        assert_eq!(poles, [0, 1, 2], "bottom poles held by caps");
     }
 }
