@@ -468,8 +468,8 @@ pub(crate) fn integrate_face_fixed_volume_flux_about(
 /// running from `u = 0.97` through the seam to `0.03` is read as running
 /// back across the whole chart, and a step of more than `π` is lifted by
 /// `2π` whatever the period. This reads every wire exactly as the rule does
-/// (its sampler, [`TRIM_SAMPLES`] per edge, and its projection
-/// [`NurbsTrimProjector`]; an iso edge the rule lays down as a chord between
+/// (its sampler, `TRIM_SAMPLES` per edge, and its projection
+/// `NurbsTrimProjector`; an iso edge the rule lays down as a chord between
 /// its two ends is read along its samples instead, which the chord follows
 /// in the chart) and returns `true`, declining the face, unless:
 ///
@@ -575,16 +575,16 @@ pub fn nurbs_trim_steps_across_period(topo: &Topology, face: FaceId) -> Result<b
             &[],
         )?,
     )];
-    let holes = crate::util::face_hole_polygons_curve_sampled_with_junctions(
-        topo,
-        face,
-        TRIM_SAMPLES,
-        TRIM_SAMPLES,
-    )?;
-    if holes.len() != face_data.inner_wires().len() {
-        return Ok(true);
-    }
-    loops.extend(face_data.inner_wires().iter().copied().zip(holes));
+    // Each hole the rule reads, with its own wire (a hole sampled to fewer
+    // than three points is left out by the rule and here alike).
+    loops.extend(
+        crate::util::face_hole_polygons_curve_sampled_with_junctions(
+            topo,
+            face,
+            TRIM_SAMPLES,
+            TRIM_SAMPLES,
+        )?,
+    );
     let projector = NurbsTrimProjector::new(s);
     let projection = remus_math::tolerance::Tolerance::new().linear;
     let step_limit = (0.5 * period).min(std::f64::consts::PI);
