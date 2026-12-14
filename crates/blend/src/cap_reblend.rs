@@ -13,6 +13,7 @@ pub use measured::{
     sampled_section_centre_measured,
 };
 mod restore;
+mod smooth;
 pub use restore::{SupportExtension, restore_joined_support_limits_in_place};
 mod unjoin;
 pub use unjoin::restore_unjoined_cap_in_place;
@@ -338,7 +339,9 @@ fn detach_cap_detours(
 /// section's centre. Reading this continuous field avoids differentiating
 /// across the sampled band's C0 station knots.
 struct CanalNormal<'a> {
-    surface: &'a remus_math::nurbs::surface::NurbsSurface,
+    /// The stored carrier, or the ruled station read of a smooth one
+    /// ([`smooth::ruled_read`]).
+    surface: std::borrow::Cow<'a, remus_math::nurbs::surface::NurbsSurface>,
     sign: f64,
     /// The common radius, or the largest of a variable-radius carrier.
     radius: f64,
@@ -496,7 +499,7 @@ impl<'a> CanalNormal<'a> {
     }
 
     fn centre(&self, v: f64) -> Result<Point3, BlendError> {
-        let surface = self.surface;
+        let surface: &remus_math::nurbs::surface::NurbsSurface = &self.surface;
         let (index, fraction) = self.span(v)?;
         if !self.centres.is_empty() {
             let (a, b) = (self.centres[index], self.centres[index + 1]);
@@ -535,9 +538,18 @@ impl<'a> CanalNormal<'a> {
     }
 
     fn read(face: &'a remus_topology::face::Face, check: StationCheck) -> Result<Self, BlendError> {
-        let FaceSurface::Nurbs(surface) = face.surface() else {
+        let FaceSurface::Nurbs(stored) = face.surface() else {
             return Err(refusal("expected circular-section corner"));
         };
+        // A strict read sees an equal-radius boss corner's smooth carrier
+        // through its ruled stations; a measured read (recognition) reads
+        // the carrier as it is stored.
+        let carrier = match check {
+            StationCheck::Strict => smooth::ruled_read(stored)?
+                .map_or(std::borrow::Cow::Borrowed(stored), std::borrow::Cow::Owned),
+            StationCheck::Measured => std::borrow::Cow::Borrowed(stored),
+        };
+        let surface: &remus_math::nurbs::surface::NurbsSurface = &carrier;
         if surface.degree_u() != 2
             || surface.degree_v() != 1
             || surface.control_points().len() != 3
@@ -642,7 +654,7 @@ impl<'a> CanalNormal<'a> {
             }
         }
         let mut field = Self {
-            surface,
+            surface: carrier.clone(),
             sign: 1.0,
             radius: largest,
             radii,
@@ -852,7 +864,7 @@ pub fn sampled_canal(face: &Face) -> Result<SampledCanal, BlendError> {
 }
 
 fn canal_of(field: &CanalNormal<'_>) -> Result<SampledCanal, BlendError> {
-    let surface = field.surface;
+    let surface: &remus_math::nurbs::surface::NurbsSurface = &field.surface;
     let knots = surface.knots_v();
     let rows = surface.control_points();
     let count = rows[0].len();
@@ -922,7 +934,7 @@ fn contour_root(
         radius,
         ..
     } = contour;
-    let surface = field.surface;
+    let surface: &remus_math::nurbs::surface::NurbsSurface = &field.surface;
     let value = |v| -> Result<(f64, Point3, Vec3), BlendError> {
         let point = surface.evaluate(u, v);
         let normal = field.normal(u, v)?;

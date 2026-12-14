@@ -202,6 +202,17 @@ pub fn ball_at(frame: CornerFrame, boss_radius: f64, radii: CornerRadii, t: f64)
     (frame.origin + frame.x * x + frame.y * y + frame.z * z, r)
 }
 
+/// The smooth carrier of an equal-radius corner held to `1e-7`.
+#[cfg(test)]
+pub fn smooth_carrier(
+    frame: CornerFrame,
+    boss_radius: f64,
+    radius: f64,
+) -> Result<remus_math::nurbs::surface::NurbsSurface, BlendError> {
+    let section = |t: f64| Ok(section_at(frame, boss_radius, radius, t));
+    Ok(smooth_patch::fit(section, &[], 1e-7, SMOOTH_MAX_SPANS)?.surface)
+}
+
 /// Local (x, y, z) of the ball centre at `t` and its derivative.
 fn spine_with_radii(
     boss_radius: f64,

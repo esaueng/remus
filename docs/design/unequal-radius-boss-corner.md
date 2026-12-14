@@ -95,6 +95,15 @@ corner the patch now meets the boss, the seam cylinder, the round and the
 torus within 3.2e-5 degrees (before: steps of about 0.09 degrees) and its
 edges lie within 9e-8 of both faces (before: about 5e-6).
 
+Readers of the corner: the blend group reads the carrier as a lofted
+circular-section carrier (sections off the surface, one radius to 1e-3),
+so group edits recognize it as before. The cap reconstruction (joined caps
+and the shoulder it moves through) works on ruled stations; its strict read
+(`cap_reblend/smooth.rs`) sees the smooth carrier through at least 512 ruled
+stations at the carrier's own `v`, each the circle of the carrier's radius
+through its contacts there, within the ruled family's chord error (2e-5 of
+the radius) of the carrier, as the stored corner was before.
+
 ### Alternatives considered
 
 - **Great circles through the contacts** (the evolving-radius section of a
