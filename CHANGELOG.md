@@ -36,6 +36,15 @@ historical predecessor-line records, retained for provenance. The
   24 seed matrix cells build and mesh as at unit scale; the rest refuse,
   typed. Stale ignores on four sphere–box, sphere–cone and sphere–torus
   regressions that already pass are lifted.
+* **math:** Tilted sphere × cylinder booleans are exact again (#2374).
+  Since the B38 change above, a marched loop closes on the step that passes
+  its seed, and that step can stop any fraction of a step short of it. Round
+  a tilted radius 7 cylinder through a radius 73.5 sphere it stopped 9.3e-5
+  short after steps of 0.5, and the fit, which only splits spans, could not
+  qualify the sliver span left at the seed: fuse, cut and intersect were
+  refused with `exact_only_unattainable`. A last sample within half its
+  step of the seed is now dropped, so the loop closes on a span of one to
+  one and a half steps.
 
 ## 2026.2.2 (release candidate)
 
