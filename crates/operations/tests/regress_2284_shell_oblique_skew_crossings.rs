@@ -177,6 +177,11 @@ const BORES_CONTACT: f64 = 0.1;
 /// r1.5 pocket from its bottom with a flat roof at z = 2 (axis x = 5.25,
 /// y = 5): the ball's bottom hangs 0.5 over the roof, inside its rim.
 fn ball_over_roof(topo: &mut Topology, s: f64, place: Place) -> SolidId {
+    ball_over_roof_at(topo, s, place, 2.0)
+}
+
+/// [`ball_over_roof`] with the roof at height `roof`.
+fn ball_over_roof_at(topo: &mut Topology, s: f64, place: Place, roof: f64) -> SolidId {
     let stock = make_box(topo, 10.0 * s, 10.0 * s, 6.0 * s).unwrap();
     let shank = make_cylinder(topo, 1.5 * s, 3.0 * s).unwrap();
     moved(topo, shank, Mat4::translation(4.75 * s, 5.0 * s, 4.0 * s));
@@ -184,7 +189,7 @@ fn ball_over_roof(topo: &mut Topology, s: f64, place: Place) -> SolidId {
     moved(topo, ball, Mat4::translation(4.75 * s, 5.0 * s, 4.0 * s));
     let tool = boolean(topo, BooleanOp::Fuse, shank, ball).unwrap();
     let body = boolean(topo, BooleanOp::Cut, stock, tool).unwrap();
-    let pocket = make_cylinder(topo, 1.5 * s, 3.0 * s).unwrap();
+    let pocket = make_cylinder(topo, 1.5 * s, (roof + 1.0) * s).unwrap();
     moved(topo, pocket, Mat4::translation(5.25 * s, 5.0 * s, -s));
     let body = boolean(topo, BooleanOp::Cut, body, pocket).unwrap();
     moved(topo, body, place.matrix(s));
@@ -405,6 +410,70 @@ fn ball_over_roof_hollows_up_to_contact_however_placed() {
                 let body = ball_over_roof(&mut topo, s, place);
                 let expected = ball_hollow_volume(t) * s.powi(3);
                 assert_hollow(&mut topo, body, t * s, s, expected, &what);
+            }
+        }
+    }
+}
+
+/// Past contact by less than the margin (1e-8 of the skin's extent) the
+/// skins overlap too thinly to be told from touching, and every body still
+/// hollows exactly: the ball and roof by 2e-9, near tangency, where the
+/// sphere turns back before it is the margin deep; the groove and the bores
+/// by 2.4e-8 and 2e-8.
+#[test]
+fn every_body_hollows_past_contact_within_the_margin() {
+    for s in BALL_SCALES {
+        for place in PLACES {
+            if place.ball_refused_before_the_gate(s).is_none() {
+                let t = BALL_CONTACT + 1e-9;
+                let what = format!("ball over roof s={s} {place:?} t=0.25+1e-9");
+                let mut topo = Topology::new();
+                let body = ball_over_roof(&mut topo, s, place);
+                let expected = ball_hollow_volume(t) * s.powi(3);
+                assert_hollow(&mut topo, body, t * s, s, expected, &what);
+            }
+            if place.refused_before_the_gate(s).is_none() {
+                let t = groove_contact() + 1e-8;
+                let what = format!("grooved tube s={s} {place:?} t=contact+1e-8");
+                let mut topo = Topology::new();
+                let body = grooved_tube(&mut topo, s, place);
+                let expected = groove_hollow_volume(t) * s.powi(3);
+                assert_hollow(&mut topo, body, t * s, s, expected, &what);
+                let t = BORES_CONTACT + 1e-8;
+                let what = format!("crossed bores s={s} {place:?} t=0.1+1e-8");
+                let mut topo = Topology::new();
+                let body = crossed_bores(&mut topo, s, place);
+                let expected = bores_hollow_volume(t) * s.powi(3);
+                assert_hollow(&mut topo, body, t * s, s, expected, &what);
+            }
+        }
+    }
+}
+
+/// With the roof at 2.14115427318801066 and t = 0.3 the widened ball meets
+/// the raised roof in a circle whose meeting sine is exactly one half, the
+/// search's first level, and dips 0.24 through it. The sine condition is
+/// then zero all round the circle, which exhausted the root isolation, and
+/// the exhausted sphere pair passed. Refused at every scale and placement,
+/// with the roof nudged 1e-11 either way too.
+#[test]
+fn ball_meeting_a_roof_at_a_level_sine_refuses() {
+    for s in BALL_SCALES {
+        for place in PLACES {
+            for nudge in [0.0, 1e-11, -1e-11] {
+                // 3.7 - 0.9 √3, rounded: the widened ball (r 1.8) meets the raised
+                // roof 0.9 √3 under its centre, in a circle of radius 0.9.
+                let roof = 2.141_154_273_188_010_7 + nudge;
+                let what = format!("ball over roof s={s} {place:?} roof {roof} t=0.3");
+                let mut topo = Topology::new();
+                let body = ball_over_roof_at(&mut topo, s, place, roof);
+                assert_refused(
+                    &mut topo,
+                    body,
+                    0.3 * s,
+                    place.ball_refused_before_the_gate(s),
+                    &what,
+                );
             }
         }
     }

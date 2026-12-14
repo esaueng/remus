@@ -36,14 +36,17 @@
 //! sphere face (a circle, or the quartic where a band meets a sphere). A
 //! sphere face is a [`Cap`]: the sphere cut by the planes of its boundary
 //! arcs, each plane's side read from the face's winding and confirmed by its
-//! tessellation. The parameter range is cut at every root of every clearance
-//! condition, each piece is tested once, and any point clear of both faces'
+//! tessellation. A sphere centred on a band's axis meets it in circles. The
+//! parameter range is cut at every root of every clearance condition (a
+//! condition that cannot vary, such as a constant sine along a circle, has
+//! none), each piece is tested once, and any point clear of both faces'
 //! boundaries by twice the reach its meeting angle needs is found, wherever
-//! on the curve it lies. An oblique or skew pair whose search runs out of
-//! its bounded budget falls back to [`WITNESSES`] evenly spread points; a
-//! sphere pair out of budget passes. Only a proven crossing is refused: a
-//! pair neither cleared nor proven to cross passes, so the check never
-//! refuses a hollow whose skin does not cross.
+//! on the curve it lies. A pair the search passes, or which runs out of its
+//! bounded budget, is also visited at [`WITNESSES`] evenly spread points
+//! (the old sampler for an oblique or skew pair, its own curve for a sphere
+//! pair), so a crossing those witnesses prove is refused as before. Only a
+//! proven crossing is refused: a pair neither cleared nor proven to cross
+//! passes, so the check never refuses a hollow whose skin does not cross.
 //!
 //! What is not checked, so a crossing only through it still passes:
 //!
@@ -54,8 +57,13 @@
 //!   with a non-circular edge, whose winding and mesh disagree, or which
 //!   fails to mesh;
 //! - a crossing whose deepest point is clear of the boundaries by less than
-//!   twice the reach its meeting angle needs (the search's levels halve the
-//!   sine, so the guarantee holds within that factor of two).
+//!   twice the reach its meeting angle needs and lies between witnesses
+//!   (the search's levels halve the sine, so the guarantee holds within
+//!   that factor of two);
+//! - a crossing of curved carriers so near tangency that no point of it
+//!   meets at a sine of `sqrt(6 m / r)` (see [`proven`]): a sphere dipping
+//!   less than about `3 m` through a plane, whose curvature turns it back
+//!   before either face is `m` past the other.
 //!
 //! In the bodies probed for #2284, cone and torus pockets, elliptic-rim
 //! cylinders and spherical dimples are refused before this check (by the
@@ -915,14 +923,14 @@ fn decide(a: &Shape, b: &Shape, box_a: &Aabb3, box_b: &Aabb3, m: f64, diag: f64)
             plane_band(p, c, m, diag)
         }
         (Shape::Band(c), Shape::Band(e)) => band_band(c, e, m, diag),
-        // Spheres have no sampled fallback: a search out of budget passes.
+        // Sphere pairs fall back to witnesses along their own curve.
         (Shape::Planar(p), Shape::Cap(s)) | (Shape::Cap(s), Shape::Planar(p)) => {
-            curve::plane_cap(p, s, m).unwrap_or(Verdict::Apart)
+            curve::plane_cap(p, s, m)
         }
         (Shape::Band(c), Shape::Cap(s)) | (Shape::Cap(s), Shape::Band(c)) => {
-            curve::band_cap(c, s, m).unwrap_or(Verdict::Apart)
+            curve::band_cap(c, s, m)
         }
-        (Shape::Cap(s), Shape::Cap(t)) => curve::cap_cap(s, t, m).unwrap_or(Verdict::Apart),
+        (Shape::Cap(s), Shape::Cap(t)) => curve::cap_cap(s, t, m),
         (Shape::Other, _) | (_, Shape::Other) => Verdict::Apart,
     }
 }
@@ -988,7 +996,12 @@ fn plane_band(p: &Planar, c: &Band, m: f64, diag: f64) -> Verdict {
         return Verdict::Apart;
     }
     if along.abs() * diag > m {
-        return curve::plane_band(p, c, m).unwrap_or_else(|| plane_band_oblique(p, c, m));
+        // The witnesses still run when the search passes: its levels test
+        // reaches up to twice a point's need, the witnesses the need itself.
+        return match curve::plane_band(p, c, m) {
+            Some(found @ Verdict::Cross(_)) => found,
+            Some(Verdict::Apart) | None => plane_band_oblique(p, c, m),
+        };
     }
     // Along the axis: the plane cuts the cylinder in two rulings when it is
     // more than `m` inside it. Plane and cylinder meet there at angle
@@ -1028,7 +1041,10 @@ fn plane_band(p: &Planar, c: &Band, m: f64, diag: f64) -> Verdict {
 /// ([`curve::band_band`]).
 fn band_band(a: &Band, b: &Band, m: f64, diag: f64) -> Verdict {
     if a.axis.cross(b.axis).length() * diag > m {
-        return curve::band_band(a, b, m).unwrap_or_else(|| band_band_skew(a, b, m));
+        return match curve::band_band(a, b, m) {
+            Some(found @ Verdict::Cross(_)) => found,
+            Some(Verdict::Apart) | None => band_band_skew(a, b, m),
+        };
     }
     let w = b.origin - a.origin;
     let off = w.dot(a.axis);
@@ -1130,13 +1146,27 @@ fn band_band_skew(a: &Band, b: &Band, m: f64) -> Verdict {
 
 /// How far each face must reach past a point of the two carriers'
 /// intersection, where they meet at an angle of sine `sin`, for that point
-/// to prove a crossing deeper than `m`: twice `m / sin`, so that the
-/// curvature of a cylinder of radius `r` over that reach cannot take the
-/// overshoot back. `None` where the reach would be a quarter of `r` or
-/// more (the carriers nearly tangent there): no proof is attempted.
+/// to prove a crossing deeper than `m`: `need = 2 m / sin`, provided the
+/// curvature of the carriers (no radius below `r`) cannot take the overshoot
+/// back over that reach. `None` otherwise: no proof is attempted.
+///
+/// Walk `need` from the point inside one face, square to the curve. The
+/// walk's signed distance `g` from the other carrier starts at zero with
+/// slope `sin`, and bends by at most `K = 1/r + 4/(3r) = 7/(3r)`: the face's
+/// own normal curvature, plus the other carrier's distance Hessian within
+/// `need < r/4` of it. So `g(need) ≥ 2m - K need² / 2 = 2m - (14/3) m² /
+/// (r sin²)`, which is more than `m` (by a fifth) when `r sin² ≥ 6 m`. Near
+/// tangency the carriers part again before either goes `m` deep (a sphere
+/// dipping 2e-9 through a plane meets it at a sine of 5e-5), and the reach
+/// alone proves nothing there.
 fn proven(sin: f64, m: f64, r: f64) -> Option<f64> {
     let need = 2.0 * m / sin;
-    (sin > 0.0 && need < 0.25 * r).then_some(need)
+    (sin >= min_sine(m, r) && need < 0.25 * r).then_some(need)
+}
+
+/// The smallest sine at which [`proven`] can prove a crossing.
+fn min_sine(m: f64, r: f64) -> f64 {
+    (8.0 * m / r).max((6.0 * m / r).sqrt())
 }
 
 /// The first open piece of `[t0, t1]`, cut at the breaks `ts`, whose middle

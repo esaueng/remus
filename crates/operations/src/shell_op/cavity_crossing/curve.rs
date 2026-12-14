@@ -1,6 +1,7 @@
 //! Exact search along the intersection curves the cavity check has no closed
-//! form for (#2284): a plane oblique to a band's axis (an ellipse) and two
-//! bands on skew axes (a quartic space curve).
+//! form for (#2284): a plane oblique to a band's axis (an ellipse), two
+//! bands on skew axes (a quartic space curve), and a sphere face against a
+//! plane, a band or another sphere face (a circle, or a quartic).
 //!
 //! Both curves are traced by the angle `θ` of one band: the plane's ellipse
 //! meets the band's ruling at `θ` once, at a height linear in `cos θ` and
@@ -33,9 +34,14 @@
 //! on both sides. Extra cuts only add pieces; a missed root is what could
 //! hide a crossing, and the bound rules that out.
 //!
-//! The work is bounded ([`BUDGET`] evaluations per pair). A pair that runs
-//! out is undecided and falls back to the evenly spread witnesses, so only a
-//! proven crossing is ever refused.
+//! A condition that cannot vary (its bound has no derivative: a constant
+//! sine along a circle) has no root to cut at and is skipped. The work is
+//! bounded ([`BUDGET`] evaluations per pair). A pair that runs out is
+//! undecided, and a pair the search passes may still hold a point clear by
+//! between one and two times its need, so both are also visited at evenly
+//! spread witnesses: the old sampler for an oblique or skew pair, and
+//! [`WITNESSES`] angles of its own curve for a sphere pair. Only a proven
+//! crossing is ever refused.
 
 use std::f64::consts::TAU;
 use std::ops::{Add, Mul, Sub};
@@ -43,7 +49,9 @@ use std::ops::{Add, Mul, Sub};
 use remus_math::compact_sort::CompactSort;
 use remus_math::vec::{Point3, Vec3};
 
-use super::{Band, Cap, Edge2, ORIGIN, P2, Planar, Verdict, proven, unit_normal};
+use super::{
+    Band, Cap, Edge2, ORIGIN, P2, Planar, Verdict, WITNESSES, min_sine, proven, unit_normal,
+};
 
 /// Angle intervals narrower than this that may hold a root are not split.
 const RESOLUTION: f64 = 1e-10;
@@ -260,6 +268,10 @@ fn isolate<F: Family>(
     let bound = family.eval(cond, Bound::TRIG, Bound::TRIG);
     if !(bound.v.is_finite() && bound.ddd.is_finite()) {
         return false;
+    }
+    if bound.d == 0.0 && bound.dd == 0.0 && bound.ddd == 0.0 {
+        // Constant: its sign never changes, even where it is zero.
+        return true;
     }
     let mut stack = vec![(lo, hi)];
     while let Some((a, b)) = stack.pop() {
@@ -545,10 +557,54 @@ impl<'a> Conic<'a> {
 
     /// Search the curve; `floor` is the lowest sine level worth a proof.
     fn decide(&self, m: f64, floor: f64) -> Option<Verdict> {
-        let floor = floor.max(8.0 * m / self.radius);
+        let floor = floor.max(min_sine(m, self.radius));
         search(self, &[self.span()], floor, m, |s, reach| {
             self.conds(s, reach)
         })
+    }
+
+    /// The search's crossing, or else the witnesses' along the curve.
+    fn settle(&self, m: f64) -> Verdict {
+        match self.decide(m, 0.0) {
+            Some(found @ Verdict::Cross(_)) => found,
+            Some(Verdict::Apart) | None => witnesses(self, &[self.span()], m),
+        }
+    }
+
+    /// The circles where a sphere centred on a band's axis meets it,
+    /// traced by the band's angle; `None` if the centre is off the axis
+    /// by more than rounding (the general trace, [`Ruled`], applies).
+    fn coaxial(c: &'a Band, cap: &'a Cap) -> Option<Vec<Self>> {
+        let w = cap.c - c.origin;
+        let vc = w.dot(c.axis);
+        let off = (w - c.axis * vc).length();
+        if off > 64.0 * f64::EPSILON * (w.length() + c.r + cap.r) {
+            return None;
+        }
+        let gap = cap.r * cap.r - c.r * c.r;
+        if gap <= 0.0 {
+            // Inside the cylinder, or tangent to it all round: no crossing.
+            return Some(Vec::new());
+        }
+        let dv = gap.sqrt();
+        Some(
+            [-dv, dv]
+                .into_iter()
+                .map(|h| Self {
+                    x0: (c.origin - ORIGIN) + c.axis * (vc + h),
+                    xc: c.x * c.r,
+                    xs: c.y * c.r,
+                    // The radial normal against the sphere's: |h| / R.
+                    s0: c.x * (dv / cap.r),
+                    sc: Vec3::new(0.0, 0.0, 0.0),
+                    ss: Vec3::new(0.0, 0.0, 0.0),
+                    plane: None,
+                    band: Some(c),
+                    caps: vec![cap],
+                    radius: c.r.min(cap.r),
+                })
+                .collect(),
+        )
     }
 }
 
@@ -573,13 +629,28 @@ pub(super) fn plane_band(p: &Planar, c: &Band, m: f64) -> Option<Verdict> {
 }
 
 /// Decide a plane against a cap along their circle.
-pub(super) fn plane_cap(p: &Planar, cap: &Cap, m: f64) -> Option<Verdict> {
-    Conic::plane_cap(p, cap).map_or(Some(Verdict::Apart), |c| c.decide(m, 0.0))
+pub(super) fn plane_cap(p: &Planar, cap: &Cap, m: f64) -> Verdict {
+    Conic::plane_cap(p, cap).map_or(Verdict::Apart, |c| c.settle(m))
 }
 
 /// Decide two caps along their circle.
-pub(super) fn cap_cap(a: &Cap, b: &Cap, m: f64) -> Option<Verdict> {
-    Conic::cap_cap(a, b).map_or(Some(Verdict::Apart), |c| c.decide(m, 0.0))
+pub(super) fn cap_cap(a: &Cap, b: &Cap, m: f64) -> Verdict {
+    Conic::cap_cap(a, b).map_or(Verdict::Apart, |c| c.settle(m))
+}
+
+/// The first of [`WITNESSES`] points evenly spread over each of `spans`
+/// that proves a crossing.
+fn witnesses<F: Trace>(curve: &F, spans: &[(f64, f64)], m: f64) -> Verdict {
+    for &(lo, hi) in spans {
+        for k in 0..WITNESSES {
+            #[allow(clippy::cast_precision_loss)] // k < WITNESSES
+            let theta = lo + (hi - lo) * (k as f64 + 0.5) / WITNESSES as f64;
+            if let Some(x) = curve.proof(theta, m) {
+                return Verdict::Cross(x);
+            }
+        }
+    }
+    Verdict::Apart
 }
 
 /// A curve traced by an angle, as the search sees it.
@@ -839,25 +910,31 @@ impl<'a> Ruled<'a> {
             }
             Second::Cap(c) => rims.extend(c.rims.iter().copied()),
         }
-        search(self, &spans, 8.0 * m / a.r.min(self.r2), m, |s, reach| {
-            let mut conds = vec![RuledCond::Sine2(s * s)];
-            conds.extend(
-                rims.iter()
-                    .map(|&(n, k)| RuledCond::Rim { n, k: k + reach }),
-            );
-            let k = self.r2 * side_turn(reach, self.r2).sin();
-            for &perp in &sides {
-                conds.push(RuledCond::Side { perp, k });
-                conds.push(RuledCond::Side { perp, k: -k });
-            }
-            let fixed = if a.whole() {
-                Vec::new()
-            } else {
-                let turn = side_turn(reach, a.r);
-                vec![lo + turn, hi - turn]
-            };
-            (conds, fixed)
-        })
+        search(
+            self,
+            &spans,
+            min_sine(m, a.r.min(self.r2)),
+            m,
+            |s, reach| {
+                let mut conds = vec![RuledCond::Sine2(s * s)];
+                conds.extend(
+                    rims.iter()
+                        .map(|&(n, k)| RuledCond::Rim { n, k: k + reach }),
+                );
+                let k = self.r2 * side_turn(reach, self.r2).sin();
+                for &perp in &sides {
+                    conds.push(RuledCond::Side { perp, k });
+                    conds.push(RuledCond::Side { perp, k: -k });
+                }
+                let fixed = if a.whole() {
+                    Vec::new()
+                } else {
+                    let turn = side_turn(reach, a.r);
+                    vec![lo + turn, hi - turn]
+                };
+                (conds, fixed)
+            },
+        )
     }
 }
 
@@ -884,17 +961,32 @@ pub(super) fn band_band(a: &Band, b: &Band, m: f64) -> Option<Verdict> {
 }
 
 /// Decide a band against a cap along the curve the band's rulings trace on
-/// the sphere.
-pub(super) fn band_cap(a: &Band, cap: &Cap, m: f64) -> Option<Verdict> {
-    Ruled::new(a, Second::Cap(cap)).decide(m)
+/// the sphere: two circles of constant sine when the sphere is centred on
+/// the band's axis, otherwise a quartic. Witnesses along the curve back the
+/// search up.
+pub(super) fn band_cap(a: &Band, cap: &Cap, m: f64) -> Verdict {
+    if let Some(circles) = Conic::coaxial(a, cap) {
+        return circles
+            .iter()
+            .map(|c| c.settle(m))
+            .find(|v| matches!(v, Verdict::Cross(_)))
+            .unwrap_or(Verdict::Apart);
+    }
+    let curve = Ruled::new(a, Second::Cap(cap));
+    match curve.decide(m) {
+        Some(found @ Verdict::Cross(_)) => found,
+        Some(Verdict::Apart) | None => witnesses(&curve, &[(a.theta0, a.theta0 + a.span)], m),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-    use super::super::{Band, Edge2, ORIGIN, Planar, Verdict, band_band_skew, plane_band_oblique};
-    use super::{Conic, Ruled, Second, Trace, band_band, plane_band};
+    use super::super::{
+        Band, Cap, Edge2, ORIGIN, Planar, Verdict, band_band_skew, plane_band_oblique,
+    };
+    use super::{Conic, Ruled, Second, Trace, band_band, band_cap, cap_cap, plane_band, plane_cap};
     use remus_math::vec::{Point3, Vec3};
     use std::f64::consts::{FRAC_PI_2, TAU};
 
@@ -1100,5 +1192,166 @@ mod tests {
             }
         }
         assert!(agreed >= 10, "{agreed} of {found}");
+    }
+
+    /// The lower half of the sphere of radius `r` about `c`: below the
+    /// plane through its centre square to z.
+    fn lower_cap(c: Point3, r: f64) -> Cap {
+        Cap {
+            c,
+            r,
+            rims: vec![(Vec3::new(0.0, 0.0, -1.0), -c.z())],
+            err: 0.0,
+        }
+    }
+
+    /// A plane cutting a sphere in a circle whose constant meeting sine is
+    /// the first level, one half, or within rounding of it: the sine
+    /// condition is zero everywhere, which used to exhaust the root
+    /// isolation and pass a crossing 0.27 deep.
+    #[test]
+    fn a_constant_sine_on_a_level_is_searched() {
+        let cap = lower_cap(ORIGIN, 2.0);
+        for nudge in [0.0, 1e-11, -1e-11] {
+            let p = square(Vec3::new(0.0, 0.0, 1.0), -(3f64.sqrt()) + nudge, 5.0);
+            let curve = Conic::plane_cap(&p, &cap).unwrap();
+            assert!(
+                matches!(curve.decide(M, 0.0), Some(Verdict::Cross(_))),
+                "plane {nudge}"
+            );
+            assert!(
+                matches!(plane_cap(&p, &cap, M), Verdict::Cross(_)),
+                "plane {nudge}"
+            );
+        }
+        // A sphere centred on a band's axis meets it in circles of constant
+        // sine, here one half; off the axis by more than rounding the
+        // general trace takes it.
+        let r = 2.0 / 3f64.sqrt();
+        for off in [0.0, 1e-9, 1e-4] {
+            let c = band(
+                Point3::new(off, 0.0, -3.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                1.0,
+                0.0,
+                6.0,
+            );
+            let cap = lower_cap(ORIGIN, r);
+            assert!(
+                matches!(band_cap(&c, &cap, M), Verdict::Cross(_)),
+                "band {off}"
+            );
+            // The sphere inside the cylinder, and tangent to it all round.
+            for inner in [0.9, 1.0] {
+                let cap = lower_cap(Point3::new(0.0, 0.0, 0.0), inner);
+                let c = band(
+                    Point3::new(0.0, 0.0, -3.0),
+                    Vec3::new(0.0, 0.0, 1.0),
+                    1.0,
+                    0.0,
+                    6.0,
+                );
+                assert!(matches!(band_cap(&c, &cap, M), Verdict::Apart), "{inner}");
+            }
+        }
+    }
+
+    /// A sphere that dips through a plane by less than the margin meets it
+    /// at a shallow angle all round a small circle; the reach that angle
+    /// needs is clear of both faces' boundaries, but the sphere turns back
+    /// before it is the margin deep. Not a crossing; a few margins deep it
+    /// is.
+    #[test]
+    fn a_dip_shallower_than_the_margin_is_not_a_crossing() {
+        let cap = lower_cap(Point3::new(0.0, 0.0, 4.0), 1.75);
+        let bottom = 4.0 - 1.75;
+        for dip in [2e-9, 5e-8, 1e-7] {
+            let p = square(Vec3::new(0.0, 0.0, 1.0), bottom + dip, 3.0);
+            assert!(matches!(plane_cap(&p, &cap, M), Verdict::Apart), "{dip}");
+        }
+        for dip in [5e-7, 1e-5, 0.1] {
+            let p = square(Vec3::new(0.0, 0.0, 1.0), bottom + dip, 3.0);
+            assert!(matches!(plane_cap(&p, &cap, M), Verdict::Cross(_)), "{dip}");
+        }
+        // A sphere dipping through a pipe's wall from outside, and two
+        // spheres overlapping, by the same depths.
+        let c = pipe(0.0);
+        let below = |c: Point3, r: f64| Cap {
+            c,
+            r,
+            rims: vec![(Vec3::new(0.0, 0.0, -1.0), -(c.z() + 0.5 * r))],
+            err: 0.0,
+        };
+        let one = below(ORIGIN, 1.0);
+        for (dip, crossed) in [(2e-9, false), (5e-8, false), (1e-5, true), (0.1, true)] {
+            let ball = below(Point3::new(1.5 - dip, 0.0, 0.0), 0.5);
+            let v = band_cap(&c, &ball, M);
+            assert_eq!(matches!(v, Verdict::Cross(_)), crossed, "band {dip}");
+            let ball = below(Point3::new(1.5 - dip, 0.0, 0.0), 0.5);
+            let v = cap_cap(&one, &ball, M);
+            assert_eq!(matches!(v, Verdict::Cross(_)), crossed, "caps {dip}");
+        }
+    }
+
+    /// A crossing clear of both boundaries by its need but by less than the
+    /// search's reach at its level (the factor-two window): the witnesses
+    /// prove it, and the pair is refused as it was before the search.
+    #[test]
+    fn a_crossing_the_witnesses_prove_is_kept() {
+        let c = band(
+            Point3::new(0.0, 0.0, -3.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1.0,
+            0.0,
+            3.0 + 2.1e-7,
+        );
+        let mut c = c;
+        // The first witness at the crossing's angle.
+        c.theta0 = c.theta(Point3::new(0.0, 1.0, 0.0)) - 0.5 * TAU / 256.0;
+        let n = Vec3::new(0.8, 0.0, 0.6);
+        let u =
+            Vec3::new(-0.6, 0.0, 0.8) * 0.12 + Vec3::new(0.0, 1.0, 0.0) * (1.0 - 0.0144f64).sqrt();
+        let at = Point3::new(0.0, 1.0, 0.0);
+        let (lo, hi, half) = (-2.1e-7, 5.0, 0.05);
+        let corners = [[lo, -half], [hi, -half], [hi, half], [lo, half]];
+        let p = Planar {
+            n,
+            d: n.dot(at - ORIGIN),
+            origin: at,
+            e1: u,
+            e2: n.cross(u),
+            edges: (0..4)
+                .map(|k| Edge2::Seg {
+                    a: corners[k],
+                    b: corners[(k + 1) % 4],
+                })
+                .collect(),
+            err: 0.0,
+        };
+        assert!(witnessed(plane_band_oblique(&p, &c, M)));
+        assert!(matches!(
+            super::super::plane_band(&p, &c, M, 10.0),
+            Verdict::Cross(_)
+        ));
+        // Two bands on perpendicular axes meeting square at one point, each
+        // clear of its rim there by just over the need.
+        let mut a = band(
+            Point3::new(0.0, 0.0, -3.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1.0,
+            0.0,
+            4.0 + 2.1e-7,
+        );
+        a.theta0 = -0.5 * TAU / 256.0;
+        let b = band(ORIGIN + a.x * (1.0 - 2.1e-7), a.x, 1.0, 0.0, 5.0);
+        assert!(witnessed(band_band_skew(&a, &b, M)));
+        assert!(matches!(
+            super::super::band_band(&a, &b, M, 10.0),
+            Verdict::Cross(_)
+        ));
+        assert!(matches!(
+            super::super::band_band(&b, &a, M, 10.0),
+            Verdict::Cross(_)
+        ));
     }
 }
