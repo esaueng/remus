@@ -35,6 +35,44 @@ use crate::data::OffsetData;
 use crate::error::OffsetError;
 use crate::inter3d::surfaces_same_domain;
 
+/// A plane cutting a closed conic has the same sign of normal projection
+/// along every generator pointing away from the apex. Once the cap crosses
+/// the offset apex the section exists only on the opposite nappe. The
+/// general plane/cone sampler also samples negative parameters, so check
+/// this before dispatch. The original solid may still have material while
+/// its small cap disappears.
+fn check_cone_rim(
+    a: &crate::data::OffsetFace,
+    b: &crate::data::OffsetFace,
+    edge: EdgeId,
+    linear: f64,
+) -> Result<(), OffsetError> {
+    let (cap, wall) = if matches!(a.surface, FaceSurface::Plane { .. }) {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let (FaceSurface::Plane { normal, d }, FaceSurface::Cone(cone)) = (&cap.surface, &wall.surface)
+    else {
+        return Ok(());
+    };
+    let (sin, cos) = cone.half_angle().sin_cos();
+    let axial = normal.dot(cone.axis());
+    let least = axial.abs() * sin - normal.cross(cone.axis()).length() * cos;
+    let apex = cone.apex() - remus_math::vec::Point3::new(0.0, 0.0, 0.0);
+    // If even the longest forward generator reaches no farther than
+    // linear from the axis, no resolvable rim survives.
+    if least > 0.0 && (d - normal.dot(apex)) * axial.signum() * cos <= linear * least {
+        return Err(OffsetError::TopologyChange {
+            kind: crate::RefusalKind::Limit,
+            face: Some(cap.original),
+            edge: Some(edge),
+            reason: "inward offset carries the cap to or past the cone apex".into(),
+        });
+    }
+    Ok(())
+}
+
 /// Refuse a source whose phase-3 sections cannot be trimmed into loops (see
 /// the module docs). Runs after phase 2, which builds the offset carriers
 /// without touching topology.
@@ -82,7 +120,11 @@ pub fn refuse_trimmed_curved_edges(
         };
         let edge = topo.edge(edge_id)?;
         if edge.start() == edge.end() {
-            // A whole closed rim: the cap and lateral rim strategies own it.
+            // A whole closed rim belongs to the cap and lateral builders,
+            // but a cone section on the opposite nappe cannot replace it.
+            if data.distance < 0.0 && data.excluded_faces.is_empty() {
+                check_cone_rim(offset_a, offset_b, edge_id, tolerance.linear)?;
+            }
             continue;
         }
         let curve = edge.curve();

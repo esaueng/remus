@@ -4113,12 +4113,9 @@ mod tests {
         )
     }
 
-    /// A 10 mm box offset by -6 used to be this witness, failing its
-    /// inside-out postcondition after construction; it is now certified
-    /// collapsed before construction (below). An L-section prism whose 1 mm
-    /// arms an inward -0.6 erases keeps the post-allocation rollback witness:
-    /// its thinnest face-normal slab (2 mm) certifies nothing, so the engine
-    /// runs, allocates, and fails in assembly.
+    /// A 0.2 inset leaves material in both 1 mm arms. It reaches the
+    /// unsupported concave wire walk and fails after allocating edges.
+    /// At 0.6 the arms would instead vanish before construction (below).
     #[test]
     fn direct_offset_exports_rollback_post_allocation_failure() {
         let mut kernel = RemusKernel::new();
@@ -4129,9 +4126,18 @@ mod tests {
         let slots_before = native_topology.allocated_slot_count();
         let solid_id = kernel.resolve_solid(solid).unwrap();
         let error =
-            remus_operations::offset_v2::offset_solid_v2(&mut native_topology, solid_id, -0.6)
-                .expect_err("the L prism's arms vanish; the offset must fail");
+            remus_operations::offset_v2::offset_solid_v2(&mut native_topology, solid_id, -0.2)
+                .expect_err("the concave wire walk cannot close this L prism");
         assert!(error.to_string().contains("assembly failed"), "{error}");
+        assert!(
+            matches!(
+                &error,
+                remus_operations::OperationsError::Offset(remus_offset::OffsetError::AssemblyFailed { reason })
+                    if reason.contains("wire loop walk")
+            ),
+            "{error:?}"
+        );
+        let message = error.to_string();
         // Native offsets roll back. Retired arena slots prove that this
         // exercises a post-allocation failure rather than merely refusing
         // the input before construction.
@@ -4142,11 +4148,84 @@ mod tests {
         assert_eq!(topology_counts(&native_topology), before);
 
         let error = kernel
-            .offset_solid_impl(solid, -0.6)
+            .offset_solid_impl(solid, -0.2)
             .expect_err("direct offset must surface the assembly refusal");
         assert!(error.to_string().contains("assembly failed"), "{error}");
+        assert_eq!(error.to_string(), message);
+        assert!(kernel.topo().allocated_slot_count() > slots_before);
         assert_eq!(topology_counts(kernel.topo()), before);
         assert!(kernel.resolve_solid(solid).is_ok());
+    }
+
+    /// At -0.6 the two sides of each arm pass through one another.
+    /// Preserve the typed loss of adjacency across the native adapter,
+    /// both direct exports and both batch formats, without allocating.
+    #[test]
+    fn inward_offset_of_vanishing_l_arms_refuses_before_allocation() {
+        let mut kernel = RemusKernel::new();
+        let solid = l_bracket_handle(&mut kernel);
+        let id = kernel.resolve_solid(solid).unwrap();
+        let before = topology_counts(kernel.topo());
+        let slots = kernel.topo().allocated_slot_count();
+        let journal = kernel.topo().journal().snapshot();
+        let distance = -0.6;
+        let error = remus_operations::offset_v2::offset_solid_v2(kernel.topo_mut(), id, distance)
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                remus_operations::OperationsError::Offset(
+                    remus_offset::OffsetError::TopologyChange {
+                        kind: remus_offset::RefusalKind::Limit,
+                        edge: Some(_),
+                        ..
+                    }
+                )
+            ),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("inward offset") && message.contains("collapses edge"),
+            "{message}"
+        );
+        assert_eq!(
+            kernel
+                .offset_solid_impl(solid, distance)
+                .unwrap_err()
+                .to_string(),
+            message
+        );
+        let detailed =
+            serde_json::to_value(kernel.offset_detailed_impl(solid, distance, false)).unwrap();
+        assert_eq!(detailed["code"], "topology_change", "{detailed}");
+        assert_eq!(detailed["category"], "unsupported", "{detailed}");
+        for operation in ["offsetSolidV2", "offsetDetailed"] {
+            let request = serde_json::json!([{
+                "op": operation,
+                "args": { "solid": solid, "distance": distance }
+            }])
+            .to_string();
+            let v1: serde_json::Value =
+                serde_json::from_str(&kernel.execute_batch(&request)).unwrap();
+            let v2: serde_json::Value =
+                serde_json::from_str(&kernel.execute_batch_v2(&request)).unwrap();
+            if operation == "offsetDetailed" {
+                assert_eq!(v1[0]["ok"], detailed);
+                assert_eq!(v2[0]["ok"], detailed);
+            } else {
+                assert_eq!(v1[0]["error"], message);
+                assert_eq!(
+                    v2[0]["error"]["details"]["kernelCode"], "topology_change",
+                    "{v2}"
+                );
+                assert_eq!(v2[0]["error"]["message"], message);
+            }
+        }
+        assert_eq!(kernel.topo().allocated_slot_count(), slots);
+        assert_eq!(topology_counts(kernel.topo()), before);
+        assert_eq!(kernel.topo().journal().snapshot(), journal);
+        assert_eq!(kernel.resolve_solid(solid).unwrap(), id);
     }
 
     /// The certified collapse answers alike on every surface: native typed
