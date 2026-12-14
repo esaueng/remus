@@ -56,6 +56,7 @@ mod nested_hole_tests;
 mod nurbs_rows_oracle_tests;
 #[cfg(test)]
 mod parametric_split_oracle_tests;
+mod periodic_nurbs_trim;
 #[cfg(test)]
 pub(super) mod point_edge_tests;
 #[cfg(test)]
@@ -67,6 +68,7 @@ mod sphere_latitude;
 
 pub use fan_bound::PlanarFanBound;
 use loop_index::{IntervalIndex, winding_number_over};
+use periodic_nurbs_trim::{LiftedNurbsTrim, periodic_nurbs_trim_tolerance};
 use remus_math::fma::FusedMulAdd;
 
 /// Components a fixed-rule volume reader consumes from each quadrature point.
@@ -460,8 +462,11 @@ pub(crate) fn integrate_face_fixed_volume_flux_about(
         .map(|reading| (reading.contribution, reading.vector_area))
 }
 
-/// Whether the trimmed rule would misread a NURBS face closed in `u` on a
-/// parameter range other than `2π` across its carrier's parameter seam.
+/// Whether the legacy trim chart would misread a NURBS face closed in `u`
+/// on a parameter range other than `2π` across its carrier's parameter seam.
+///
+/// The volume qualifier keeps this conservative check for the closed-mesh
+/// fallback even where the integrator can lift a hole-free ruled face.
 ///
 /// The rule lifts a periodic trim's `u` with a `2π` unwrap and reads
 /// wrapping outlines over `2π` windows, which an angular carrier satisfies
@@ -1546,62 +1551,92 @@ fn integrate_face_impl<const AREA_ONLY: bool>(
                     },
                 );
             }
-            let ((u_range, v_range), uv) =
-                nurbs_trimmed_reading(topo, face_id, s, &NurbsTrimProjector::new(s))?;
-            integrate_with_trimming::<_, AREA_ONLY>(
-                s,
-                u_range,
-                v_range,
-                rule,
-                sign,
-                &uv,
-                PatchScale {
-                    u: knot_axis_patch_scale(s.knots_u(), s.domain_u()),
-                    v: knot_axis_patch_scale(s.knots_v(), s.domain_v()),
-                },
-            )
+            let stated = periodic_nurbs_trim_tolerance(topo, face, s)?;
+            let projector = match stated {
+                Some(stated) => NurbsTrimProjector::audited(s, stated),
+                None => NurbsTrimProjector::new(s),
+            };
+            let project = nurbs_trim_projection(&projector);
+            let ((u_range, v_range), outline) = nurbs_trimmed_bounds(topo, face_id, s, &project)?;
+            let scale = PatchScale {
+                u: knot_axis_patch_scale(s.knots_u(), full.0),
+                v: knot_axis_patch_scale(s.knots_v(), full.1),
+            };
+            if stated.is_some()
+                && !projector.audit_failed()
+                && let Some(trim) = outline
+                    .as_ref()
+                    .and_then(|o| LiftedNurbsTrim::new(o, full.0))
+            {
+                return trim.integrate::<AREA_ONLY>(s, rule, sign, scale);
+            }
+            let uv = build_face_uv(
+                topo,
+                face_id,
+                project,
+                outline,
+                s.is_periodic_u(),
+                false,
+                false,
+            )?;
+            integrate_with_trimming::<_, AREA_ONLY>(s, u_range, v_range, rule, sign, &uv, scale)
         }
     }
 }
 
-/// The trimmed rule's reading of a NURBS face: the `(u, v)` window it
-/// integrates and the trim it integrates there, from its own projection,
-/// outline and unwrapping. [`nurbs_trim_steps_across_period`] reads the same
-/// result the rule integrates.
+/// The legacy trim chart and window used by the seam certificate. The
+/// lifted ruled-face integration shares this chart's outline sampling and
+/// projection, then lifts the samples by the native knot period.
 fn nurbs_trimmed_reading(
     topo: &Topology,
     face_id: FaceId,
     s: &NurbsSurface,
     projector: &NurbsTrimProjector<'_>,
 ) -> Result<(UvBounds, FaceUv), CheckError> {
-    let face = topo.face(face_id)?;
-    let full = (s.domain_u(), s.domain_v());
-    let periodic_u = s.is_periodic_u();
-    let periodic_v = s.is_periodic_v();
-    let project = |p: Point3| {
-        let found = projector.project(p);
-        let (u, v) = found.map_or(
-            ((full.0.0 + full.0.1) * 0.5, (full.1.0 + full.1.1) * 0.5),
-            |proj| (proj.u, proj.v),
-        );
-        // A point on the seam of a surface closed in `u` projects to
-        // either image of it. The boundary unwraps from its first
-        // sample, so a loop that starts on the seam's far image
-        // (`u = hi`, a contact edge starting at its seam vertex)
-        // would put the whole face a period past the knot domain,
-        // where the surface clamps. Read the seam as its near image
-        // only in the angular chart that the trim unwrapping uses.
-        // A unit-knot spline's two end images bound its rectangle:
-        // collapsing the far one to zero would cut a wedge from it,
-        // since `unwrap_angle` cannot lift that unit-sized jump.
-        let angular_u = ((full.0.1 - full.0.0) - std::f64::consts::TAU).abs() <= 1e-12;
-        let seam_eps = 1e-9 * (full.0.1 - full.0.0);
-        if periodic_u && angular_u && u >= full.0.1 - seam_eps {
-            (full.0.0, v)
+    let project = nurbs_trim_projection(projector);
+    let (bounds, outline) = nurbs_trimmed_bounds(topo, face_id, s, &project)?;
+    let uv = build_face_uv(
+        topo,
+        face_id,
+        project,
+        outline,
+        s.is_periodic_u(),
+        false,
+        false,
+    )?;
+    Ok((bounds, uv))
+}
+
+fn nurbs_trim_projection<'a>(
+    projector: &'a NurbsTrimProjector<'_>,
+) -> impl Fn(Point3) -> (f64, f64) + 'a {
+    let s = projector.surface;
+    let ((u0, u1), (v0, v1)) = (s.domain_u(), s.domain_v());
+    let period = u1 - u0;
+    let angular_u = s.is_periodic_u() && (period - std::f64::consts::TAU).abs() <= 1e-12;
+    let seam_threshold = u1 - 1e-9 * period;
+    move |p| {
+        let (u, v) = projector
+            .project(p)
+            .map_or(((u0 + u1) * 0.5, (v0 + v1) * 0.5), |proj| (proj.u, proj.v));
+        // Preserve the legacy angular chart's canonical seam image. The
+        // lifted rule treats either endpoint as an image of the same parameter.
+        if angular_u && u >= seam_threshold {
+            (u0, v)
         } else {
             (u, v)
         }
-    };
+    }
+}
+
+fn nurbs_trimmed_bounds(
+    topo: &Topology,
+    face_id: FaceId,
+    s: &NurbsSurface,
+    project: &dyn Fn(Point3) -> (f64, f64),
+) -> Result<BoundsAndOutline, CheckError> {
+    let face = topo.face(face_id)?;
+    let full = (s.domain_u(), s.domain_v());
     // Edges along the carrier's own boundary iso curves (a throated
     // worm wheel's flank keeps three of its four sides and is cut
     // along the fourth) are straight in the carrier's rectangle. Laid
@@ -1639,24 +1674,21 @@ fn nurbs_trimmed_reading(
             &iso_edges,
         )?)
     };
-    let ((u_range, v_range), outline) = face_uv_bounds_with_outline(
+    face_uv_bounds_with_outline(
         topo,
         face_id,
-        &project,
-        periodic_u,
-        periodic_v,
+        project,
+        s.is_periodic_u(),
+        s.is_periodic_v(),
         full,
         prepared
             .as_ref()
             .map(|(points, junctions)| (points.as_slice(), junctions.as_slice())),
-    )?;
-    let uv = build_face_uv(topo, face_id, project, outline, periodic_u, false, false)?;
-    Ok(((u_range, v_range), uv))
+    )
 }
 
-/// The projection the trimmed NURBS rule reads its boundary samples with,
-/// shared with [`nurbs_trim_steps_across_period`] so the certificate reads
-/// exactly the `(u, v)` the rule integrates.
+/// Projection of a NURBS trim sample into the native knot domain, shared
+/// by the seam certificate and both integration paths.
 struct NurbsTrimProjector<'a> {
     surface: &'a NurbsSurface,
     /// One seed grid serves every trim projection on this face. The grid
@@ -1671,10 +1703,8 @@ struct NurbsTrimProjector<'a> {
     /// every knot span; the closer foot wins.
     span_grid: std::cell::OnceCell<remus_math::nurbs::projection::SurfaceSeedGrid>,
     retry: f64,
-    /// The seam certificate's audit: the tolerance the face's boundary
-    /// states, and whether any foot this projector returned lay outside the
-    /// tolerance contract's reach of its sample (or none converged). `None`
-    /// for the rule, which never pays for it.
+    /// The face's stated tolerance and whether a sample lacked a foot
+    /// inside its reach. The seam certificate and lifted rule use this audit.
     audit: Option<(f64, std::cell::Cell<bool>)>,
 }
 
