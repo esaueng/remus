@@ -2890,7 +2890,7 @@ fn corner_fan(topo: &Topology, faces: &[FaceId]) -> CornerFan {
             let Ok(wire) = topo.wire(id) else {
                 continue;
             };
-            let verts: Vec<_> = wire
+            let mut verts: Vec<_> = wire
                 .edges()
                 .iter()
                 .filter_map(|oe| {
@@ -2898,6 +2898,17 @@ fn corner_fan(topo: &Topology, faces: &[FaceId]) -> CornerFan {
                     Some(topo.vertex(oe.oriented_start(edge)).ok()?.point())
                 })
                 .collect();
+            // A corner the wire visits twice in a row (along a seam, or round
+            // a circle closing on its own vertex) spans no triangle, so a face
+            // with fewer than three distinct corners stays out of the fan.
+            // Fanned, it adds `cross(v, v)`, which the fused cross product
+            // leaves as a rounding residue of either sign instead of zero: a
+            // shell of full-turn walls and annuli then read 1e-17 instead of
+            // the exact zero `perform_areas` files as a lump (#2376).
+            verts.dedup();
+            if verts.len() > 1 && verts.first() == verts.last() {
+                verts.pop();
+            }
             let [anchor, rest @ ..] = verts.as_slice() else {
                 continue;
             };

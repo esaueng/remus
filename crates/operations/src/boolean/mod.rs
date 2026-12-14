@@ -550,6 +550,11 @@ fn finish_boolean_regions(
         });
     }
     for region in &regions {
+        // As at the single-solid result boundary: the builder can wind a
+        // plane face's hole like its outer wire (#2376: the annulus a
+        // cutter leaves round a countersink's mouth). The rewind keeps every
+        // face, edge and wire id, so the region's lineage stands.
+        normalize_hole_windings(topo, region.solid)?;
         validate_boolean_result(topo, region.solid)?;
         if region
             .evolution
