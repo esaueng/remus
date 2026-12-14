@@ -2625,16 +2625,14 @@ fn split_cylinder_piece(
 ///   ([`trace_merged_pieces`]); a blend without a record is refused.
 ///
 /// The private merged body and the intermediate solids of the retry are
-/// retired once the result stands.
+/// retired once the result stands; if one cannot be, the retry stands down
+/// and is rolled back like any other.
 fn fillet_on_merged_boss(
     topo: &mut Topology,
     solid: SolidId,
     edges: &[EdgeId],
     radius: f64,
 ) -> Result<Option<BlendResult>, OperationsError> {
-    use remus_topology::shell::Shell;
-    use remus_topology::solid::Solid;
-
     let source = topo.solid(solid)?;
     if !source.inner_shells().is_empty() {
         return Ok(None);
@@ -2652,9 +2650,40 @@ fn fillet_on_merged_boss(
     if pieces.is_empty() {
         return Ok(None);
     }
-    let live_before: DetHashSet<SolidId> = topo.solids().iter().map(|(id, _)| id).collect();
     // Nothing the retry makes outlives a retry that does not stand.
     let scaffold = remus_topology::transaction::RollbackSnapshot::capture(topo);
+    match merged_boss_attempt(topo, solid, faces, &pieces, &adjacency, edges, radius) {
+        Ok(Some(result)) => {
+            drop(scaffold);
+            Ok(Some(result))
+        }
+        Ok(None) => {
+            scaffold.restore(topo);
+            Ok(None)
+        }
+        Err(error) => {
+            scaffold.restore(topo);
+            Err(error)
+        }
+    }
+}
+
+/// The body of [`fillet_on_merged_boss`], run under its rollback snapshot:
+/// `Ok(None)` and every error leave the snapshot to restore, and only a
+/// result whose scratch solids are all retired stands.
+fn merged_boss_attempt(
+    topo: &mut Topology,
+    solid: SolidId,
+    faces: Vec<FaceId>,
+    pieces: &DetHashSet<FaceId>,
+    adjacency: &remus_topology::adjacency::AdjacencyIndex,
+    edges: &[EdgeId],
+    radius: f64,
+) -> Result<Option<BlendResult>, OperationsError> {
+    use remus_topology::shell::Shell;
+    use remus_topology::solid::Solid;
+
+    let live_before: DetHashSet<SolidId> = topo.solids().iter().map(|(id, _)| id).collect();
     let shell = topo.add_shell(Shell::new(faces)?);
     let work = topo.add_solid(Solid::new(shell, Vec::new()));
     let history = crate::heal::unify_faces_with_history_selecting(topo, work, |topo, group| {
@@ -2667,10 +2696,7 @@ fn fillet_on_merged_boss(
                 .collect()
         })
     })?;
-    if let Err(error) = splice_merged_boss_cycles(topo, &history.modified) {
-        scaffold.restore(topo);
-        return Err(error);
-    }
+    splice_merged_boss_cycles(topo, &history.modified)?;
     // A selected edge between two pieces is gone; that selection is not this.
     let merged = topo.build_adjacency(work)?;
     if history.faces_merged == 0
@@ -2679,16 +2705,9 @@ fn fillet_on_merged_boss(
             .any(|&edge| merged.faces_for_edge(edge).len() != 2)
         || stops_partway(topo, &merged, edges)?
     {
-        scaffold.restore(topo);
         return Ok(None);
     }
-    let mut result = match fillet_cascade_attempts_as_given(topo, work, edges, radius) {
-        Ok(result) => result,
-        Err(error) => {
-            scaffold.restore(topo);
-            return Err(error);
-        }
-    };
+    let mut result = fillet_cascade_attempts_as_given(topo, work, edges, radius)?;
     let merge = BlendFaceOrigins {
         survived: history.modified.clone(),
         ..BlendFaceOrigins::default()
@@ -2698,23 +2717,18 @@ fn fillet_on_merged_boss(
         .as_ref()
         .and_then(|origins| merge.then(origins))
     else {
-        scaffold.restore(topo);
         return Ok(None);
     };
-    trace_merged_pieces(&mut origins, &history.modified, &adjacency, edges);
+    trace_merged_pieces(&mut origins, &history.modified, adjacency, edges);
     result.face_origins = Some(origins);
-    if let Err(error) = validate_complete_blend(
+    validate_complete_blend(
         topo,
         "fillet",
         solid,
         &result,
         edges,
         BlendSize::Fillet { radius },
-    ) {
-        scaffold.restore(topo);
-        return Err(error);
-    }
-    drop(scaffold);
+    )?;
     // Retire the private merged body and the retry's intermediates; the
     // result keeps every entity it shares with them.
     let made: Vec<SolidId> = topo
@@ -2724,8 +2738,14 @@ fn fillet_on_merged_boss(
         .filter(|id| *id != result.solid && !live_before.contains(id))
         .collect();
     for scratch in made {
+        // A scratch solid that cannot be retired (an arena problem the
+        // deletion trips over) would stay live beside the result: the
+        // retry does not stand, and its caller rolls everything back.
         if let Err(error) = topo.delete_solid(scratch) {
-            log::debug!("fillet_on_merged_boss: scratch solid left in the arena: {error}");
+            log::debug!(
+                "fillet_on_merged_boss: scratch solid not retired, retry withdrawn: {error}"
+            );
+            return Ok(None);
         }
     }
     Ok(Some(result))
@@ -4760,3 +4780,6 @@ mod grouping_oracle_tests;
 
 #[cfg(test)]
 mod governed_fillet_tests;
+
+#[cfg(test)]
+mod merged_boss_tests;

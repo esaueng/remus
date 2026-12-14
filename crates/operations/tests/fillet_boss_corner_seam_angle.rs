@@ -386,6 +386,7 @@ fn build(seam_deg: f64, radius: f64) -> Built {
         .collect();
     let census = census(&topo, solid);
     let standalone_wires = standalone_wires(&topo);
+    assert_eq!(standalone_wires, 0, "{label}: standalone wires");
     let left_after_delete = left_after_deleting_every_solid(&mut topo);
     Built {
         census,
@@ -512,4 +513,50 @@ fn a_retry_without_a_face_record_stands_down() {
     }
     // The retry spliced the merged boss's cycles before it stood down.
     assert_no_strays(&mut topo, "seam 180°, R1, with the block edge");
+}
+
+/// The reviewer's case: an unrelated standalone wire over a retired edge,
+/// over which solid deletion refuses. The retry cannot retire its scratch
+/// solids (the private merged body, the holder of the cycles its splice
+/// displaced), so it stands down and rolls back: no holder stays live and
+/// the selection keeps its refusal.
+#[test]
+fn a_retry_whose_scratch_cannot_be_retired_stands_down() {
+    use remus_topology::edge::Edge;
+    use remus_topology::transaction::RollbackSnapshot;
+    use remus_topology::vertex::Vertex;
+    use remus_topology::wire::{OrientedEdge, Wire};
+
+    let mut topo = Topology::new();
+    let input = body(&mut topo, 180.0);
+    let input_faces = solid_faces(&topo, input).unwrap();
+    let edges = selection(&topo, input);
+    let a = topo.add_vertex(Vertex::new(Point3::new(100.0, 0.0, 0.0), 1e-7));
+    let b = topo.add_vertex(Vertex::new(Point3::new(101.0, 0.0, 0.0), 1e-7));
+    let snapshot = RollbackSnapshot::capture(&mut topo);
+    let retired = topo.add_edge(Edge::new(a, b, EdgeCurve::Line));
+    snapshot.restore(&mut topo);
+    assert!(topo.edge(retired).is_err(), "the edge is retired");
+    topo.add_wire(Wire::new(vec![OrientedEdge::new(retired, true)], false).unwrap());
+
+    let one_face_solids = |topo: &Topology| {
+        topo.solids()
+            .iter()
+            .filter(|(_, solid)| {
+                topo.shell(solid.outer_shell())
+                    .is_ok_and(|shell| shell.faces().len() == 1)
+            })
+            .count()
+    };
+    let outcome = fillet_cascade(&mut topo, input, &edges, 1.0);
+    assert_eq!(one_face_solids(&topo), 0, "a holder stayed live");
+    assert!(
+        outcome.is_err(),
+        "the retry stood over scratch it could not retire"
+    );
+    assert_eq!(
+        solid_faces(&topo, input).unwrap(),
+        input_faces,
+        "input faces"
+    );
 }
