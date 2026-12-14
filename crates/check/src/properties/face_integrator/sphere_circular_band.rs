@@ -15,6 +15,55 @@ use remus_topology::wire::WireId;
 use super::{Accumulator, FaceContribution, IntegrationRule};
 use crate::CheckError;
 
+mod rational_rim;
+
+/// Maximum radial projection in units of sphere radius, in addition to
+/// the edge's own tolerance and the section pair's disk defect budget.
+const MAX_RADIAL_PROJECTION: f64 = 1e-10;
+
+/// Maximum normalized disk area defect relative to the normalized band
+/// volume. In the divergence integral each disk defect is also weighted
+/// by one third of its signed distance from the reference, in sphere radii.
+const MAX_DISK_DEFECT_RATIO: f64 = 8e-6;
+
+/// Candidate section in units of the sphere radius. Axis direction follows
+/// the edge's authoritative parameter interval before wire orientation.
+struct Rim {
+    centre: Vec3,
+    axis: Vec3,
+    u_axis: Vec3,
+    radius: f64,
+    departure: f64,
+    angular_roundoff: f64,
+}
+
+impl Rim {
+    fn analytic(
+        geometry: (Point3, Vec3, Vec3, f64),
+        trim: (f64, f64),
+        sphere: &SphericalSurface,
+    ) -> Option<Self> {
+        let (centre, u, v, radius) = geometry;
+        let (start, end) = trim;
+        if ((end - start).abs() - TAU).abs() > 16.0 * f64::EPSILON * TAU {
+            return None;
+        }
+        let normal = u.cross(v).normalize().ok()?;
+        let scale = sphere.radius();
+        let axis = if end > start { normal } else { -normal };
+        let radial = radius / scale;
+        let frame_error = (u.dot(u) - 1.0).abs() + (v.dot(v) - 1.0).abs() + 2.0 * u.dot(v).abs();
+        Some(Self {
+            centre: (centre - sphere.center()) * scale.recip(),
+            axis,
+            u_axis: u.normalize().ok()?,
+            radius: radial,
+            departure: radial * frame_error,
+            angular_roundoff: 0.0,
+        })
+    }
+}
+
 struct Cap {
     axis: Vec3,
     u_axis: Vec3,
@@ -23,6 +72,8 @@ struct Cap {
     /// Section radius in units of the sphere radius.
     radial: f64,
     departure: f64,
+    angular_roundoff: f64,
+    radial_area_error: f64,
 }
 
 impl Cap {
@@ -37,54 +88,90 @@ impl Cap {
             return Ok(None);
         };
         let edge = topo.edge(oriented.edge())?;
-        let EdgeCurve::Circle(circle) = edge.curve() else {
-            return Ok(None);
-        };
         if !wire.is_closed() || !edge.is_closed() {
             return Ok(None);
         }
-        let (start, end) = edge
+        let radius = sphere.radius();
+        if !radius.is_finite() || radius <= 0.0 {
+            return Ok(None);
+        }
+        let trim = edge
             .strict_domain()
             .map_err(crate::error::edge_domain_validation)?;
-        if ((end - start).abs() - TAU).abs() > 16.0 * f64::EPSILON * TAU {
-            return Ok(None);
-        }
-
-        let radius = sphere.radius();
-        if !radius.is_finite() || radius <= 0.0 || circle.radius() <= 0.0 {
-            return Ok(None);
-        }
-        let offset = (circle.center() - sphere.center()) * radius.recip();
-        let u = circle.u_axis();
-        let v = circle.v_axis();
-        let Ok(normal) = u.cross(v).normalize() else {
+        let rim = match edge.curve() {
+            EdgeCurve::Circle(c) => Rim::analytic(
+                (c.center(), c.u_axis(), c.v_axis(), c.radius()),
+                trim,
+                sphere,
+            ),
+            EdgeCurve::Ellipse(e) if e.semi_major().to_bits() == e.semi_minor().to_bits() => {
+                Rim::analytic(
+                    (e.center(), e.u_axis(), e.v_axis(), e.semi_major()),
+                    trim,
+                    sphere,
+                )
+            }
+            EdgeCurve::NurbsCurve(nc) => rational_rim::read(nc, trim, sphere.center(), radius),
+            EdgeCurve::Ellipse(_)
+            | EdgeCurve::Line
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_) => None,
+        };
+        let Some(rim) = rim else {
             return Ok(None);
         };
-        let forward = (end > start) == oriented.is_forward();
-        let axis = if forward == inner { -normal } else { normal };
-        let height = offset.dot(axis);
-        let radial = circle.radius() / radius;
-        let frame_error = (u.dot(u) - 1.0).abs() + (v.dot(v) - 1.0).abs() + 2.0 * u.dot(v).abs();
-        let departure =
-            offset.cross(axis).length() + (height.hypot(radial) - 1.0).abs() + radial * frame_error;
-        let coordinate_scale = circle
+        let axis = if oriented.is_forward() == inner {
+            -rim.axis
+        } else {
+            rim.axis
+        };
+        let height = rim.centre.dot(axis);
+        if !height.is_finite()
+            || height.abs() >= 1.0
+            || !rim.radius.is_finite()
+            || rim.radius <= 0.0
+        {
+            return Ok(None);
+        }
+        let radial_squared = (1.0 - height) * (1.0 + height);
+        let radial = radial_squared.sqrt();
+        let radius_error = (rim.radius - radial).abs();
+        let centering_error = rim.centre.cross(axis).length();
+        let coordinate_scale = sphere
             .center()
             .0
             .iter()
-            .chain(&sphere.center().0)
             .fold(radius, |scale, value| scale.max(value.abs()));
-        // The circle centre can lose low bits when translated. Allow only
-        // roundoff-level departures, with a cap on the relative allowance.
-        let roundoff = (16.0 * f64::EPSILON * (coordinate_scale / radius)).min(1e-10);
-        if !departure.is_finite() || departure > roundoff || height.abs() >= 1.0 {
+        let roundoff = (32.0 * f64::EPSILON * (coordinate_scale / radius)).min(1e-10);
+        // The cut plane and the circle's axis agree to numerical precision.
+        // For a tolerant edge, project only its radius onto the sphere in
+        // that plane. Bound the radial correction by the edge's tolerance
+        // and keep the associated disk area defect for the band-wide gate.
+        if !centering_error.is_finite()
+            || !rim.departure.is_finite()
+            || centering_error > roundoff + rim.departure
+            || (rim.angular_roundoff <= 0.0 && rim.departure > roundoff)
+            || radius_error > MAX_RADIAL_PROJECTION
+        {
             return Ok(None);
         }
+        if radius_error > roundoff + rim.departure {
+            let tolerance = edge
+                .tolerance()
+                .unwrap_or(topo.vertex(edge.start())?.tolerance());
+            if !tolerance.is_finite() || radius_error * radius > tolerance {
+                return Ok(None);
+            }
+        }
+        let radial_area_error = radius_error * (rim.radius + radial);
         Ok(Some(Self {
             axis,
-            u_axis: u,
+            u_axis: rim.u_axis,
             height,
             radial,
-            departure,
+            departure: centering_error + rim.departure + radius_error,
+            angular_roundoff: rim.angular_roundoff,
+            radial_area_error,
         }))
     }
 
@@ -162,12 +249,27 @@ impl Band {
         let tilt = outer.axis.cross(inner.axis).length();
         // Coaxial sections keep the existing latitude rectangle and its
         // quadrature arithmetic. The two-frame rule serves oblique cuts.
-        if alignment > 0.0 && tilt <= 64.0 * f64::EPSILON {
+        if alignment > 0.0
+            && tilt <= 64.0 * f64::EPSILON + outer.angular_roundoff + inner.angular_roundoff
+        {
             return Ok(None);
         }
         let minimum = inner.height * alignment - inner.radial * tilt;
         let margin = 64.0 * (outer.departure + inner.departure + f64::EPSILON);
         if -alignment >= inner.height - margin || minimum <= outer.height + margin {
+            return Ok(None);
+        }
+        // Compare the disk area defect, in units of πR², to the material
+        // volume in units of πR³. A tolerated radius discrepancy on a rim
+        // can be material to a very thin band, even if both circles fit
+        // the carrier to their own edge tolerances.
+        let area_error = outer.radial_area_error + inner.radial_area_error;
+        let volume = (inner.height - outer.height)
+            * (outer.radial * outer.radial
+                + inner.radial * inner.radial
+                + (1.0 - outer.height * inner.height))
+            / 3.0;
+        if area_error > volume * MAX_DISK_DEFECT_RATIO {
             return Ok(None);
         }
         Ok(Some(Self { outer, inner }))

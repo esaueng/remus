@@ -3,25 +3,57 @@
 
 use std::f64::consts::{PI, TAU};
 
-use remus_geometry::convert::curve_to_nurbs::circle_to_nurbs;
+use remus_check::properties::face_integrator::is_circular_sphere_band;
+use remus_geometry::convert::curve_to_nurbs::{circle_to_nurbs, ellipse_to_nurbs};
 use remus_math::curves::{Circle3D, Ellipse3D};
 use remus_math::mat::Mat4;
+use remus_math::nurbs::curve::NurbsCurve;
 use remus_math::surfaces::SphericalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_operations::measure::{mass_properties, solid_volume};
 use remus_topology::Topology;
 use remus_topology::edge::{Edge, EdgeCurve};
+use remus_topology::explorer::solid_faces;
 use remus_topology::face::{Face, FaceSurface};
 use remus_topology::shell::Shell;
 use remus_topology::solid::{Solid, SolidId};
 use remus_topology::vertex::Vertex;
 use remus_topology::wire::{OrientedEdge, Wire};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Rim {
     Circle,
     CircularEllipse,
     RationalCircle,
+    PerturbedCircle(f64),
+    EccentricEllipse,
+    RationalEllipse,
+    AlteredControl,
+    DoubleTurn,
+    PartialTrim,
+}
+
+#[derive(Clone, Copy)]
+struct Cut {
+    height: f64,
+    tilt: f64,
+    azimuth: f64,
+    seam: f64,
+    seam_drop: f64,
+    rim: Rim,
+}
+
+impl Cut {
+    fn new(height: f64, tilt: f64, seam: f64, rim: Rim) -> Self {
+        Self {
+            height,
+            tilt,
+            azimuth: 0.0,
+            seam,
+            seam_drop: 0.0,
+            rim,
+        }
+    }
 }
 
 fn direction(mut place: Mat4, x: f64, y: f64, z: f64) -> Vec3 {
@@ -31,61 +63,35 @@ fn direction(mut place: Mat4, x: f64, y: f64, z: f64) -> Vec3 {
     place.mul_point(Point3::new(x, y, z)) - Point3::new(0.0, 0.0, 0.0)
 }
 
-fn circular_band(
-    radius: f64,
-    cuts: [(f64, f64); 2],
-    seam: f64,
-    seam_drop: f64,
-    upper_rim: Rim,
-    place: Mat4,
-) -> (Topology, SolidId) {
+fn circular_band(radius: f64, cuts: [Cut; 2], swap: bool, place: Mat4) -> (Topology, SolidId) {
     let mut topo = Topology::new();
     let centre = place.mul_point(Point3::new(0.0, 0.0, 0.0));
     let z = direction(place, 0.0, 0.0, 1.0);
-    let [lower, upper] = cuts.map(|(height, tilt)| {
-        let axis = direction(place, tilt.sin(), 0.0, tilt.cos());
-        let low_point = direction(place, tilt.cos(), 0.0, -tilt.sin());
-        let circle = Circle3D::new_with_ref(
-            centre + axis * height,
-            axis,
-            ((radius - height) * (radius + height)).sqrt(),
-            low_point,
-        )
-        .unwrap();
-        (height, axis, circle)
-    });
     let mut caps = Vec::new();
     let mut rims = Vec::new();
-    for (is_upper, (height, axis, circle)) in [(false, lower), (true, upper)] {
-        let (angle, drop) = if is_upper {
-            (seam, seam_drop)
-        } else {
-            (0.4, 0.0)
-        };
-        let point = circle.evaluate(angle) - z * drop;
-        let vertex = topo.add_vertex(Vertex::new(point, (2.0 * drop).max(1e-7)));
-        let rim = if is_upper { upper_rim } else { Rim::Circle };
-        let (curve, domain) = match rim {
-            Rim::Circle => (EdgeCurve::Circle(circle), (angle, angle + TAU)),
-            Rim::CircularEllipse => (
-                EdgeCurve::Ellipse(
-                    Ellipse3D::new_with_ref(
-                        circle.center(),
-                        circle.normal(),
-                        circle.radius(),
-                        circle.radius(),
-                        circle.u_axis(),
-                    )
-                    .unwrap(),
-                ),
-                (angle, angle + TAU),
-            ),
-            Rim::RationalCircle => {
-                let nurbs = circle_to_nurbs(&circle, angle, angle + TAU).unwrap();
-                let domain = nurbs.domain();
-                (EdgeCurve::NurbsCurve(nurbs), domain)
-            }
-        };
+    for (index, cut) in cuts.into_iter().enumerate() {
+        let is_upper = index == 1;
+        let (sin_tilt, cos_tilt) = cut.tilt.sin_cos();
+        let (sin_azimuth, cos_azimuth) = cut.azimuth.sin_cos();
+        let axis = direction(
+            place,
+            sin_tilt * cos_azimuth,
+            sin_tilt * sin_azimuth,
+            cos_tilt,
+        );
+        let low_point = direction(
+            place,
+            cos_tilt * cos_azimuth,
+            cos_tilt * sin_azimuth,
+            -sin_tilt,
+        );
+        let radial = ((radius - cut.height) * (radius + cut.height)).sqrt();
+        let circle =
+            Circle3D::new_with_ref(centre + axis * cut.height, axis, radial, low_point).unwrap();
+        let angle = cut.seam;
+        let point = circle.evaluate(angle) - z * cut.seam_drop;
+        let vertex = topo.add_vertex(Vertex::new(point, (2.0 * cut.seam_drop).max(1e-7)));
+        let (curve, domain) = rim_curve(cut.rim, circle, angle);
         let mut edge = Edge::new(vertex, vertex, curve);
         edge.set_trim(Some(domain));
         let edge = topo.add_edge(edge);
@@ -94,7 +100,7 @@ fn circular_band(
             topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, !is_upper)], true).unwrap()),
         );
         let normal = if is_upper { axis } else { -axis };
-        let offset = if is_upper { height } else { -height };
+        let offset = if is_upper { cut.height } else { -cut.height };
         caps.push(topo.add_face(Face::new(
             cap,
             vec![],
@@ -104,14 +110,71 @@ fn circular_band(
             },
         )));
     }
+    let (outer, hole) = if swap {
+        (rims[1], rims[0])
+    } else {
+        (rims[0], rims[1])
+    };
     caps.push(topo.add_face(Face::new(
-        rims[0],
-        vec![rims[1]],
+        outer,
+        vec![hole],
         FaceSurface::Sphere(SphericalSurface::with_axis(centre, radius, z).unwrap()),
     )));
     let shell = topo.add_shell(Shell::new(caps).unwrap());
     let body = topo.add_solid(Solid::new(shell, vec![]));
     (topo, body)
+}
+
+fn rim_curve(rim: Rim, circle: Circle3D, seam: f64) -> (EdgeCurve, (f64, f64)) {
+    let domain = (seam, seam + TAU);
+    let ellipse = |factor| {
+        Ellipse3D::new_with_ref(
+            circle.center(),
+            circle.normal(),
+            circle.radius(),
+            circle.radius() * factor,
+            circle.u_axis(),
+        )
+        .unwrap()
+    };
+    let nurbs = match rim {
+        Rim::Circle => return (EdgeCurve::Circle(circle), domain),
+        Rim::PerturbedCircle(relative) => {
+            let perturbed = Circle3D::new_with_ref(
+                circle.center(),
+                circle.normal(),
+                circle.radius() * (1.0 + relative),
+                circle.u_axis(),
+            )
+            .unwrap();
+            return (EdgeCurve::Circle(perturbed), domain);
+        }
+        Rim::CircularEllipse => return (EdgeCurve::Ellipse(ellipse(1.0)), domain),
+        Rim::EccentricEllipse => return (EdgeCurve::Ellipse(ellipse(0.999)), domain),
+        Rim::RationalEllipse => ellipse_to_nurbs(&ellipse(0.999), domain.0, domain.1).unwrap(),
+        Rim::DoubleTurn => circle_to_nurbs(&circle, seam, seam + 2.0 * TAU).unwrap(),
+        Rim::RationalCircle | Rim::AlteredControl | Rim::PartialTrim => {
+            circle_to_nurbs(&circle, domain.0, domain.1).unwrap()
+        }
+    };
+    let mut domain = nurbs.domain();
+    if matches!(rim, Rim::PartialTrim) {
+        domain.1 = f64::midpoint(domain.0, domain.1);
+    }
+    let nurbs = if matches!(rim, Rim::AlteredControl) {
+        let mut controls = nurbs.control_points().to_vec();
+        controls[1] = controls[1] + circle.u_axis() * (1e-4 * circle.radius());
+        NurbsCurve::new(
+            nurbs.degree(),
+            nurbs.knots().to_vec(),
+            controls,
+            nurbs.weights().to_vec(),
+        )
+        .unwrap()
+    } else {
+        nurbs
+    };
+    (EdgeCurve::NurbsCurve(nurbs), domain)
 }
 
 /// A difference of nested spherical caps, independent of tilt and seam.
@@ -180,14 +243,10 @@ fn spherical_trim_contributes_once_to_volume_and_mass() {
             let expected = band_volume(6.0, lower, upper) * scale.powi(3);
             for (placement, place) in places.into_iter().enumerate() {
                 for seam in [0.0, PI / 16.0, PI] {
-                    let (topo, body) = circular_band(
-                        6.0 * scale,
-                        [(lower * scale, lower_tilt), (upper * scale, upper_tilt)],
-                        seam,
-                        drop * scale,
-                        rim,
-                        place,
-                    );
+                    let lower = Cut::new(lower * scale, lower_tilt, 0.4, Rim::Circle);
+                    let mut upper = Cut::new(upper * scale, upper_tilt, seam, rim);
+                    upper.seam_drop = drop * scale;
+                    let (topo, body) = circular_band(6.0 * scale, [lower, upper], false, place);
                     let volume = solid_volume(&topo, body, 1e-4 * scale);
                     let mass = mass_properties(&topo, body).map(|props| props.mass);
                     let (Ok(volume), Ok(mass)) = (&volume, &mass) else {
@@ -213,6 +272,101 @@ fn spherical_trim_contributes_once_to_volume_and_mass() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+#[test]
+fn oblique_band_reads_equivalent_rims_in_either_wire_order() {
+    use Rim::{Circle, CircularEllipse, PerturbedCircle, RationalCircle};
+
+    let shallow = [(2.999_995, 0.0, 0.0), (3.0, 4e-7, 0.0)];
+    let tilted = [(2.0, 0.04, 0.0), (3.0, 0.08, 1.0)];
+    let perturbed = PerturbedCircle(1e-12);
+    for (planes, rims) in [
+        (shallow, [Circle, RationalCircle]),
+        (shallow, [Circle, CircularEllipse]),
+        (shallow, [RationalCircle, RationalCircle]),
+        (
+            [(2.999_995, 4e-7, 1.0), (3.0, 0.0, 0.0)],
+            [RationalCircle, RationalCircle],
+        ),
+        (
+            [(2.999_995, 4e-7, 1.0), (3.0, 4e-7, 2.0)],
+            [RationalCircle, CircularEllipse],
+        ),
+        (tilted, [RationalCircle, RationalCircle]),
+        (tilted, [Circle, CircularEllipse]),
+        (shallow, [perturbed, perturbed]),
+        (shallow, [Circle, perturbed]),
+        (tilted, [perturbed, perturbed]),
+    ] {
+        for scale in [1e-3_f64, 1.0, 1e3] {
+            let expected = band_volume(6.0, planes[0].0, planes[1].0) * scale.powi(3);
+            let places = [
+                Mat4::identity(),
+                Mat4::translation(-16.0 * scale, 39.0 * scale, 7.0 * scale),
+                Mat4::translation(-1e3 * scale, 250.0 * scale, 700.0 * scale)
+                    * Mat4::rotation_z(0.3)
+                    * Mat4::rotation_x(0.7),
+            ];
+            for (placement, place) in places.into_iter().enumerate() {
+                for seams in [
+                    [0.4, 0.0],
+                    [0.4, PI / 16.0],
+                    [0.4, PI],
+                    [2.5, 0.1],
+                    [0.0, 4.0],
+                ] {
+                    let cuts = std::array::from_fn(|i| {
+                        let (height, tilt, azimuth) = planes[i];
+                        let mut cut = Cut::new(height * scale, tilt, seams[i], rims[i]);
+                        cut.azimuth = azimuth;
+                        cut
+                    });
+                    for swap in [false, true] {
+                        let (topo, body) = circular_band(6.0 * scale, cuts, swap, place);
+                        let volume = solid_volume(&topo, body, 1e-4 * scale);
+                        let mass = mass_properties(&topo, body).map(|props| props.mass);
+                        assert!(
+                            [&volume, &mass].into_iter().all(|reading| reading
+                                .as_ref()
+                                .is_ok_and(|v| (v - expected).abs() <= 1e-6 * expected)),
+                            "{rims:?} {planes:?}, scale {scale:e}, placement {placement}, seams {seams:?}, swapped {swap}: volume {volume:?}, mass {mass:?}, expected {expected:e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn circular_band_route_requires_roundness_one_turn_and_small_disk_defect() {
+    for (lower, lower_tilt, upper_tilt, rim) in [
+        (2.0, 0.04, 0.08, Rim::EccentricEllipse),
+        (2.0, 0.04, 0.08, Rim::RationalEllipse),
+        (2.0, 0.04, 0.08, Rim::AlteredControl),
+        (2.0, 0.04, 0.08, Rim::DoubleTurn),
+        (2.0, 0.04, 0.08, Rim::PartialTrim),
+        (2.0, 0.04, 0.08, Rim::PerturbedCircle(1e-8)),
+        // The same tolerated radius error as the passing shallow case
+        // removes too much of this thinner band's disk-area budget.
+        (2.999_999_95, 0.0, 4e-9, Rim::PerturbedCircle(1e-12)),
+    ] {
+        let cuts = [
+            Cut::new(lower, lower_tilt, 0.4, Rim::Circle),
+            Cut::new(3.0, upper_tilt, PI, rim),
+        ];
+        let (topo, body) = circular_band(6.0, cuts, false, Mat4::identity());
+        let side = solid_faces(&topo, body)
+            .unwrap()
+            .into_iter()
+            .find(|&face| matches!(topo.face(face).unwrap().surface(), FaceSurface::Sphere(_)))
+            .unwrap();
+        assert!(
+            !is_circular_sphere_band(&topo, side).unwrap(),
+            "{rim:?} qualified"
+        );
+    }
 }
 
 /// Raw moments from integrating planar disks of radius sqrt(R² − z²)
@@ -254,8 +408,19 @@ fn shallow_tilt_preserves_centroid_and_inertia() {
     };
     let trace = centered(0, 0) + centered(1, 1) + centered(2, 2);
 
-    for seam in [0.0, PI / 16.0, PI] {
-        let (topo, body) = circular_band(radius, cuts, seam, 0.0, Rim::Circle, place);
+    for (rims, seam, swap) in [
+        ([Rim::Circle; 2], 0.0, false),
+        ([Rim::Circle; 2], PI / 16.0, false),
+        ([Rim::Circle; 2], PI, false),
+        ([Rim::RationalCircle, Rim::CircularEllipse], PI, false),
+        ([Rim::RationalCircle, Rim::CircularEllipse], PI, true),
+        ([Rim::PerturbedCircle(1e-12); 2], PI, false),
+    ] {
+        let rims = [
+            Cut::new(cuts[0].0, cuts[0].1, 0.4, rims[0]),
+            Cut::new(cuts[1].0, cuts[1].1, seam, rims[1]),
+        ];
+        let (topo, body) = circular_band(radius, rims, swap, place);
         let props = mass_properties(&topo, body).unwrap();
         let centroid_error = (props.center - (centre + centroid)).length();
         assert!(
