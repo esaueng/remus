@@ -17,7 +17,7 @@ use remus_topology::face::FaceSurface;
 use remus_topology::solid::SolidId;
 
 use super::tangent_contact::{
-    cylinder_cylinder_points, pinched_at, result_touches_itself_along_a_line, tangent_line,
+    Pinch, cylinder_cylinder_points, pinch_at, result_touches_itself_along_a_line, tangent_line,
 };
 use super::{BooleanOp, boolean};
 use crate::copy::copy_and_transform_solid;
@@ -216,6 +216,16 @@ fn a_hole_tangent_to_an_earlier_hole_is_refused() {
     );
 }
 
+/// Whether the material of `op` about `contact` is pinched, `None` when the
+/// model is degenerate.
+fn pinched(
+    op: BooleanOp,
+    contact: &super::tangent_contact::ContactPoint,
+    reversed: [bool; 2],
+) -> Option<bool> {
+    pinch_at(op, contact, reversed).map(Pinch::pinched)
+}
+
 /// A cylinder of `radius` along `axis` through `origin`.
 fn wall(origin: Point3, axis: Vec3, radius: f64) -> CylindricalSurface {
     CylindricalSurface::new(origin, axis, radius).unwrap()
@@ -250,28 +260,22 @@ fn an_internally_tangent_drill_pinches_only_the_cut() {
     assert!(contact.normal.dot(Vec3::new(0.0, 1.0, 0.0)).abs() > 1.0 - 1e-12);
 
     let plain = [false, false];
-    assert_eq!(pinched_at(BooleanOp::Cut, &contact, plain), Some(true));
-    assert_eq!(
-        pinched_at(BooleanOp::Intersect, &contact, plain),
-        Some(false)
-    );
-    assert_eq!(pinched_at(BooleanOp::Fuse, &contact, plain), Some(false));
+    assert_eq!(pinched(BooleanOp::Cut, &contact, plain), Some(true));
+    assert_eq!(pinched(BooleanOp::Intersect, &contact, plain), Some(false));
+    assert_eq!(pinched(BooleanOp::Fuse, &contact, plain), Some(false));
 
     // A ∖ B = A ∩ B̄ and A ∩ B = A ∖ B̄.
     let bore = [false, true];
-    assert_eq!(pinched_at(BooleanOp::Intersect, &contact, bore), Some(true));
-    assert_eq!(pinched_at(BooleanOp::Cut, &contact, bore), Some(false));
+    assert_eq!(pinched(BooleanOp::Intersect, &contact, bore), Some(true));
+    assert_eq!(pinched(BooleanOp::Cut, &contact, bore), Some(false));
     // A boundary pinches exactly where its complement's does: Ā ∪ B̄ and
     // Ā ∩ B̄ are the complements of A ∩ B and A ∪ B, and Ā ∖ B̄ = B ∖ A.
     let both = [true, true];
-    assert_eq!(pinched_at(BooleanOp::Fuse, &contact, both), Some(false));
+    assert_eq!(pinched(BooleanOp::Fuse, &contact, both), Some(false));
+    assert_eq!(pinched(BooleanOp::Intersect, &contact, both), Some(false));
     assert_eq!(
-        pinched_at(BooleanOp::Intersect, &contact, both),
-        Some(false)
-    );
-    assert_eq!(
-        pinched_at(BooleanOp::Cut, &contact, both),
-        pinched_at(
+        pinched(BooleanOp::Cut, &contact, both),
+        pinched(
             BooleanOp::Cut,
             &cylinder_cylinder_points(&drill, &bar)[0],
             plain
@@ -292,19 +296,24 @@ fn the_drill_less_the_bar_meets_itself_at_the_point() {
     let points = cylinder_cylinder_points(&drill, &bar);
     assert_eq!(points.len(), 1, "{points:?}");
     assert_eq!(
-        pinched_at(BooleanOp::Cut, &points[0], [false, false]),
+        pinched(BooleanOp::Cut, &points[0], [false, false]),
         Some(true)
     );
     assert_eq!(
-        pinched_at(BooleanOp::Intersect, &points[0], [false, false]),
+        pinched(BooleanOp::Intersect, &points[0], [false, false]),
         Some(false)
     );
 }
 
 /// A drill touching the bar from outside: the insides do not overlap at the
-/// point, so the point is left alone (the operands are separate pieces).
+/// point. Their union is two sectors of material meeting there (pinched,
+/// the operands only touching); the cut and the intersection are one sector
+/// or none. Whether the union is one piece touching itself is read on the
+/// result ([`result_touches_itself_at_a_point`]).
+///
+/// [`result_touches_itself_at_a_point`]: super::tangent_contact::result_touches_itself_at_a_point
 #[test]
-fn walls_touching_from_outside_are_undecided() {
+fn walls_touching_from_outside_pinch_only_their_union() {
     let (bar, drill) = bar_and_drill(2.0, 12.0);
     let points = cylinder_cylinder_points(&bar, &drill);
     assert_eq!(points.len(), 1, "{points:?}");
@@ -312,9 +321,21 @@ fn walls_touching_from_outside_are_undecided() {
         (points[0].point - Point3::new(0.0, 10.0, 0.0)).length() < 1e-12,
         "{points:?}"
     );
-    for op in [BooleanOp::Cut, BooleanOp::Intersect, BooleanOp::Fuse] {
-        assert_eq!(pinched_at(op, &points[0], [false, false]), None, "{op:?}");
-    }
+    let plain = [false, false];
+    let union = pinch_at(BooleanOp::Fuse, &points[0], plain).unwrap();
+    assert_eq!(
+        union,
+        Pinch {
+            inside: 2,
+            outside: 1,
+            overlap: false
+        }
+    );
+    assert_eq!(pinched(BooleanOp::Cut, &points[0], plain), Some(false));
+    assert_eq!(
+        pinched(BooleanOp::Intersect, &points[0], plain),
+        Some(false)
+    );
 }
 
 /// Off the tangency by more than the band, and with parallel axes, there is

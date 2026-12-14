@@ -1,10 +1,11 @@
 //! Direct (`cutDetailed` / `intersectDetailed`) and both batch WASM
-//! qualification of the #2375 K10 cross drill. Tier: core — the booleans
-//! write the live session.
+//! qualification of the #2375 K10 cross drill, and `booleanRegions` through
+//! both batches. Tier: core — the booleans write the live session.
 //!
 //! A radius-7 drill along Z at `y = 3` touches a radius-10 bar along X from
 //! inside at one point. The cut's boundary pinches there and is refused,
-//! with the session unchanged; the intersection is exact. The native oracle
+//! with the session unchanged, on the region route too; the intersection
+//! is exact. The native oracle
 //! is in `crates/operations/tests/regress_issue_2375_tangent_cross_drill.rs`.
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
@@ -110,6 +111,38 @@ fn both_batches_refuse_the_cut_and_intersect_exactly() {
         assert!(cells[4].get("error").is_some(), "v2={v2}: {response}");
         let solid = u32::try_from(cells[5]["ok"].as_u64().unwrap()).unwrap();
         let volume = kernel.volume(solid, 0.01).unwrap();
+        assert!(
+            (volume - SHARED).abs() <= 1e-9 * SHARED,
+            "v2={v2}: volume {volume} vs closed form {SHARED}"
+        );
+    }
+}
+
+#[test]
+fn both_batches_refuse_the_regions_cut_and_intersect_exactly() {
+    for v2 in [false, true] {
+        let request = json!([
+            {"op": "makeCylinder", "args": {"radius": 10.0, "height": 60.0}},
+            {"op": "transform", "args": {"solid": 0, "matrix": bar()}},
+            {"op": "makeCylinder", "args": {"radius": 7.0, "height": 60.0}},
+            {"op": "transform", "args": {"solid": 1, "matrix": drill()}},
+            {"op": "booleanRegions", "args": {"operation": "cut", "solidA": 0, "solidB": 1}},
+            {"op": "booleanRegions", "args": {"operation": "intersect", "solidA": 0, "solidB": 1}},
+        ])
+        .to_string();
+        let mut kernel = RemusKernel::new();
+        let response = if v2 {
+            kernel.execute_batch_v2(&request)
+        } else {
+            kernel.execute_batch(&request)
+        };
+        let cells: Vec<Value> = serde_json::from_str(&response).unwrap();
+        assert!(cells[4].get("error").is_some(), "v2={v2}: {response}");
+        let compound = u32::try_from(cells[5]["ok"].as_u64().unwrap()).unwrap();
+        let solids = kernel.get_compound_solids(compound).unwrap();
+        assert_eq!(solids.len(), 1, "v2={v2}: {solids:?}");
+        assert_eq!(kernel.validate_solid(solids[0]).unwrap(), 0);
+        let volume = kernel.volume(solids[0], 0.01).unwrap();
         assert!(
             (volume - SHARED).abs() <= 1e-9 * SHARED,
             "v2={v2}: volume {volume} vs closed form {SHARED}"

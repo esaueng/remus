@@ -241,8 +241,41 @@ fn free_of_tangent_line_contact(
     tol: remus_math::tolerance::Tolerance,
 ) -> bool {
     !tangent_contact::result_touches_itself_along_a_line(topo, a, b, result, tol).unwrap_or(false)
-        && !tangent_contact::result_touches_itself_at_a_point(topo, op, a, b, result, tol)
+        && !remus_topology::explorer::solid_faces(topo, result).is_ok_and(|faces| {
+            tangent_contact::result_touches_itself_at_a_point(topo, op, a, b, &faces, tol)
+                .unwrap_or(false)
+        })
+}
+
+/// Refuse the regions of one exact region boolean when one of them touches
+/// itself along a tangent line, or a piece among them touches itself at a
+/// tangent point (see [`tangent_contact`]). The regions are read together at
+/// a point, so two regions meeting there stay separate pieces.
+fn require_regions_free_of_tangent_contact(
+    topo: &Topology,
+    op: BooleanOp,
+    a: SolidId,
+    b: SolidId,
+    regions: &[remus_algo::gfa::BooleanRegion],
+) -> Result<(), crate::OperationsError> {
+    let tol = remus_math::tolerance::Tolerance::new();
+    let mut faces = Vec::new();
+    for region in regions {
+        if tangent_contact::result_touches_itself_along_a_line(topo, a, b, region.solid, tol)
             .unwrap_or(false)
+        {
+            log::warn!("exact boolean region refused: it touches itself along a tangent line");
+            return Err(crate::OperationsError::ExactOnlyUnattainable);
+        }
+        faces.extend(remus_topology::explorer::solid_faces(topo, region.solid)?);
+    }
+    if tangent_contact::result_touches_itself_at_a_point(topo, op, a, b, &faces, tol)
+        .unwrap_or(false)
+    {
+        log::warn!("exact boolean regions refused: a region touches itself at a tangent point");
+        return Err(crate::OperationsError::ExactOnlyUnattainable);
+    }
+    Ok(())
 }
 
 /// Refuse an otherwise accepted exact result that fails
@@ -467,6 +500,7 @@ pub fn boolean_regions(
                 topo, algo_op, solid_a, solid_b,
             )?;
             require_region_material(topo, op, solid_a, solid_b, &regions, &drops)?;
+            require_regions_free_of_tangent_contact(topo, op, solid_a, solid_b, &regions)?;
             finish_boolean_regions(topo, op, regions)
         })
     })
@@ -669,6 +703,7 @@ fn boolean_compound_regions_once(
                             solid_b,
                         )?;
                         require_region_material(topo, op, solid_a, solid_b, &pair, &drops)?;
+                        require_regions_free_of_tangent_contact(topo, op, solid_a, solid_b, &pair)?;
                         regions.extend(pair);
                     }
                 }
@@ -686,6 +721,13 @@ fn boolean_compound_regions_once(
                         members_b[0],
                     )?;
                     require_region_material(topo, op, solid_a, members_b[0], &pair, &drops)?;
+                    require_regions_free_of_tangent_contact(
+                        topo,
+                        op,
+                        solid_a,
+                        members_b[0],
+                        &pair,
+                    )?;
                     regions.extend(pair);
                 }
                 finish_boolean_regions(topo, op, regions)
@@ -2131,6 +2173,13 @@ fn run_mesh_fallback(
     tol: remus_math::tolerance::Tolerance,
     opts: &BooleanOptions,
 ) -> Result<SolidId, crate::OperationsError> {
+    // A result the operands alone prove to have zero thickness is no solid
+    // to approximate: refuse it as the exact pipeline refuses the result it
+    // builds there (#1739, #2375), whichever way the exact attempt went.
+    if tangent_contact::operands_touch_with_zero_thickness(topo, op, a, b, tol)? {
+        log::warn!("boolean {op:?}: the operands meet with zero thickness; no mesh fallback");
+        return Err(crate::OperationsError::NonManifoldResult);
+    }
     // `warn`, not `debug`: this is the disclosed mesh-fallback path. It is
     // reachable only through a permissive context (`boolean_with_context`,
     // `boolean_outcome_with_options`, or `ApproximateOnly`); every plain
