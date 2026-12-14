@@ -5449,10 +5449,13 @@ fn with_stored_origins<T>(f: impl FnOnce() -> T) -> T {
 
 /// The section of two cylinders with non-parallel axes, sampled around
 /// `c1`'s angle and fitted as the direct or stable form `fit` reads it.
-/// `bands` (a bounded call's, `c1`'s then `c2`'s) lets a pair whose stored
-/// origins cost the clamp its digits be read about the axes' closest points
-/// (see [`cylinder_section_anchor`]), that reading held to the section
-/// itself; `None` reads every pair about its stored origins.
+/// `bands` (a bounded call's, `c1`'s then `c2`'s, either possibly absent)
+/// lets a pair whose stored origins cost the clamp its digits be read about
+/// the axes' closest points (see [`cylinder_section_anchor`]), that reading
+/// kept only once both its directions are proved within the bands, each
+/// read within the section's extent along its axis
+/// ([`qualify_bounded_cylinder_section`]); `None` reads every pair about its
+/// stored origins.
 #[allow(
     clippy::too_many_lines,
     clippy::unnecessary_wraps,
@@ -5506,6 +5509,51 @@ fn sample_cylinder_cylinder(
     // `cylinder_section_anchor`). `v` is still read from `c1`'s stored
     // origin. An unbounded call reads every pair as it always has.
     let anchor = bands.and_then(|_| cylinder_section_anchor(c1, c2));
+    // A reading about the closest points is new: kept only once both of its
+    // directions are proved within the bands by the marcher's own
+    // qualification (every sample and evaluation on the section, every
+    // section point in the bands traced, by a bounded cell subdivision), an
+    // empty reading included; refused to the marcher otherwise.
+    let qualified_reading = |curves: Vec<IntersectionCurve>| {
+        let (Some((d, t1)), Some([band_1, band_2])) = (anchor, bands) else {
+            return Some(curves);
+        };
+        // The section lies within `(r₁ + r₂ + |d|) / sin θ` of the closest
+        // points along each axis (`q = (v − t₁)a₁ + r₁e + d` is `r₂` from
+        // `c2`'s axis, and `|q × a₂| ≥ |v − t₁| sin θ − r₁ − |d|`), so each
+        // band, or a missing one, is read within that extent, widened by a
+        // thousandth and the rounding of the closest points: no section
+        // point is lost, and the cells it is proved over stay finite.
+        let sine = a1.cross(a2).length();
+        let reach = 1.001 * (r1 + r2 + d.length()) / sine;
+        let t2 = (Vec3::new(o1.x() - o2.x(), o1.y() - o2.y(), o1.z() - o2.z()) + a1 * t1).dot(a2);
+        let within = |band: Option<(f64, f64)>, centre: f64| {
+            let slack = reach + 1e-9 * centre.abs();
+            let (lo, hi) = (centre - slack, centre + slack);
+            band.map_or((lo, hi), |(a, b)| (a.min(b).max(lo), a.max(b).min(hi)))
+        };
+        // The cells' lookup bucket: no less than the longest step between
+        // samples, so a sample's nearest neighbours lie in the buckets
+        // beside it.
+        let bucket = curves
+            .iter()
+            .flat_map(|c| {
+                c.points
+                    .windows(2)
+                    .map(|w| (w[1].point - w[0].point).length())
+            })
+            .fold(0.05 * r1.min(r2), f64::max);
+        qualify_bounded_cylinder_section(
+            c1,
+            c2,
+            &curves,
+            within(band_1, t1),
+            within(band_2, t2),
+            2.0 * bucket,
+        )
+        .ok()
+        .map(|()| curves)
+    };
     let along = |v_local: f64| anchor.map_or(v_local, |(_, t1)| t1 + v_local);
 
     // Sample u from 0 to 2π on cylinder 1. Offset by half a step to avoid
@@ -5699,12 +5747,13 @@ fn sample_cylinder_cylinder(
     // A reading about the closest points is new: it is the reading the pair
     // has placed at its section, which near tangency a fit can keep within
     // the target of both walls while missing the section itself by far more
-    // (a hole lowered `1e-10` under a round's crest, 1.2e-3). Kept only where
-    // its probes, inside both bands widened by the weld band, lie within the
-    // target of the section itself ([`cylinder_section_distance_bound`]):
-    // `Ok(())`, or `Err(at_points)`, whether a fit point (a root, which no
-    // denser grid reads better) is off. A reading about the stored origins
-    // is kept as it always was.
+    // (a hole lowered `1e-10` under a round's crest, 1.2e-3). Its fits are
+    // read denser while their probes inside both bands (widened by the weld
+    // band) miss the section itself ([`cylinder_section_distance_bound`]),
+    // and refused when a root does: `Ok(())`, or `Err(at_points)`, whether a
+    // fit point (a root, which no denser grid reads better) is off. Only a
+    // guide: what is kept is decided by `qualified_reading`. A reading about
+    // the stored origins is kept as it always was.
     let held = |curve: &crate::nurbs::curve::NurbsCurve, pts: &[Point3]| {
         use crate::traits::ParametricCurve;
         let (Some(_), Some(bands)) = (anchor, bands) else {
@@ -5858,7 +5907,7 @@ fn sample_cylinder_cylinder(
                         points: fit_points(&pts),
                     });
                 }
-                return Ok(Some(curves));
+                return Ok(qualified_reading(curves));
             }
             density *= 2;
         }
@@ -5875,7 +5924,7 @@ fn sample_cylinder_cylinder(
     // `v_plus == v_minus`), so the window's real breakout is the single closed
     // oval: plus-branch out, minus-branch back.
     if samples.iter().all(Option::is_none) {
-        return Ok(Some(curves));
+        return Ok(qualified_reading(curves));
     }
     // Rotate so index 0 starts a window, making each window contiguous despite
     // the period wrap. A window starts after a sample without roots or after
@@ -5986,7 +6035,7 @@ fn sample_cylinder_cylinder(
         }
     }
 
-    Ok(Some(curves))
+    Ok(qualified_reading(curves))
 }
 
 /// Algebraic cone-cylinder intersection for PARALLEL (or antiparallel) axes.

@@ -1060,6 +1060,20 @@ fn band_along(c: &CylindricalSurface, (lo, hi): (f64, f64)) -> (f64, f64) {
     (a.min(b), a.max(b))
 }
 
+/// Bands holding the whole section of a [`placed_perp_pair`] at scale `k`:
+/// the round over the hole's width along `x`, the hole over the round's
+/// height along `y`, each a margin wider; the round's band first.
+fn whole_section_bands(
+    round: &CylindricalSurface,
+    hole: &CylindricalSurface,
+    k: f64,
+) -> ((f64, f64), (f64, f64)) {
+    (
+        band_along(round, (-21.0 * k, -13.0 * k)),
+        band_along(hole, (5.0 * k, 38.0 * k)),
+    )
+}
+
 /// The deferred review witness of #2359: the hammer pair's arms beside its
 /// tangency, with the round's origin moved `30 000` along its axis and the
 /// hole's to `(−17, −29983, 59.5)`, its band moved with it. Read about the
@@ -1204,6 +1218,65 @@ fn transverse_readings_do_not_depend_on_where_the_origins_lie() {
     }
 }
 
+/// [`transverse_readings_do_not_depend_on_where_the_origins_lie`] the same, with the bands real faces would hold (the whole section, a margin wider).
+#[test]
+fn transverse_readings_in_face_bands_do_not_depend_on_where_the_origins_lie() {
+    for k in [1e-2, 1.0, 1e2] {
+        let at = |shift: (f64, f64)| {
+            placed_perp_pair(
+                k,
+                52.0 * k,
+                (41.0f64.mul_add(k, shift.0), 17.0f64.mul_add(k, -shift.1)),
+                false,
+            )
+        };
+        let (round, hole) = at((0.0, 0.0));
+        assert!(cylinder_section_anchor(&round, &hole).is_none() || k > 1.0);
+        for hole_first in [false, true] {
+            let ordered = |(r, h): (CylindricalSurface, CylindricalSurface)| {
+                if hole_first { (h, r) } else { (r, h) }
+            };
+            for fit in [CylCylFit::Direct, CylCylFit::Stable] {
+                let (a, b) = ordered((round.clone(), hole.clone()));
+                let bands = |round: &CylindricalSurface, hole: &CylindricalSurface| {
+                    let (r, h) = whole_section_bands(round, hole, k);
+                    Some(if hole_first {
+                        [Some(h), Some(r)]
+                    } else {
+                        [Some(r), Some(h)]
+                    })
+                };
+                let reference = sample_cylinder_cylinder(&a, &b, fit, bands(&round, &hole))
+                    .unwrap()
+                    .expect("a transverse section");
+                assert_on_perp_section(
+                    &round,
+                    &hole,
+                    &reference,
+                    (k, CYL_CYL_FIT_TARGET),
+                    "at its section",
+                );
+                for shift in [(30_000.0, 30_000.0), (-30_000.0, 0.0), (1e6, -1e6)] {
+                    let (moved_round, moved_hole) = at(shift);
+                    let moved = bands(&moved_round, &moved_hole);
+                    let (a, b) = ordered((moved_round, moved_hole));
+                    let reading = sample_cylinder_cylinder(&a, &b, fit, moved)
+                        .unwrap()
+                        .expect("a transverse section, moved");
+                    assert_eq!(reading.len(), reference.len(), "k {k}, {shift:?}, {fit:?}");
+                    assert_on_perp_section(
+                        &round,
+                        &hole,
+                        &reading,
+                        (k, CYL_CYL_FIT_TARGET),
+                        &format!("k {k}, {shift:?}, {fit:?}"),
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Whether any probe of `curves` (samples and eight evaluations per sample)
 /// lies farther than the fit target from the [`perp_witness`] pair's section.
 fn any_off_perp_section(
@@ -1294,6 +1367,67 @@ fn far_bounded_readings_add_no_reading_off_the_section() {
     assert!(read > 0 && main_off > 0, "read {read}, main off {main_off}");
 }
 
+/// [`far_bounded_readings_add_no_reading_off_the_section`] the same, with the bands real faces would hold (the whole section, a margin wider).
+#[test]
+fn far_readings_in_face_bands_add_no_reading_off_the_section() {
+    let lifts = [
+        1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 0.0, -1e-10, -1e-8, -1e-6, -1e-4, -1e-3,
+    ];
+    let (mut main_off, mut read) = (0, 0);
+    for k in [1e-2, 1.0, 1e2] {
+        for lift in lifts {
+            for shift in [30_000.0, -30_000.0] {
+                let (round, hole) = placed_perp_pair(
+                    k,
+                    59.5f64.mul_add(k, lift * k),
+                    (41.0f64.mul_add(k, shift), 17.0f64.mul_add(k, -shift)),
+                    false,
+                );
+                assert!(cylinder_section_anchor(&round, &hole).is_some());
+                let (band_round, band_hole) = whole_section_bands(&round, &hole, k);
+                for (a, b, band_a, band_b) in [
+                    (&round, &hole, band_round, band_hole),
+                    (&hole, &round, band_hole, band_round),
+                ] {
+                    let wide = Some([Some(band_a), Some(band_b)]);
+                    for fit in [CylCylFit::Direct, CylCylFit::Stable] {
+                        let what = format!("k {k}, lift {lift:e}, shift {shift}, {fit:?}");
+                        if let Some(curves) = sample_cylinder_cylinder(a, b, fit, wide).unwrap() {
+                            read += 1;
+                            assert!(
+                                !any_off_perp_section(&round, &hole, &curves, k),
+                                "{what}: a reading off the section"
+                            );
+                        }
+                        if with_stored_origins(|| sample_cylinder_cylinder(a, b, fit, wide))
+                            .unwrap()
+                            .is_some_and(|c| any_off_perp_section(&round, &hole, &c, k))
+                        {
+                            main_off += 1;
+                        }
+                    }
+                    if let Some(curves) = try_algebraic_intersection(
+                        &AnalyticSurface::Cylinder(a),
+                        &AnalyticSurface::Cylinder(b),
+                        Some(band_a),
+                        Some(band_b),
+                    )
+                    .unwrap()
+                    {
+                        assert!(
+                            !any_off_perp_section(&round, &hole, &curves, k),
+                            "k {k}, lift {lift:e}, shift {shift}: a bounded answer off the section"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // The family reaches both: readings kept on the section, and stored-origin
+    // readings off it.
+    assert!(read > 0 && main_off > 0, "read {read}, main off {main_off}");
+}
+
 /// Wherever the stored origins' rounding stays within a sixteenth of the
 /// clamp, and for every unbounded call wherever the origins lie, the
 /// sampler reads exactly as before the closest-point form: the hammer pair
@@ -1358,6 +1492,77 @@ fn readings_about_the_stored_origins_are_unchanged() {
                 let range = Some((-100.0, 100.0));
                 assert_eq!(algebraic(range), with_stored_origins(|| algebraic(range)));
             }
+        }
+    }
+}
+
+/// The review of #2370: readings about the closest points must be proved in
+/// both directions within the bands, never taken on their probes alone.
+/// Grid 32, a round of radius 15 along `x` and a hole of radius 3 along
+/// `y`, every combination of axis senses, both operand orders, bands read
+/// from the same world ranges:
+///
+/// 1. The round's origin `1 000 041` along `x`, the hole's `−999 983` along
+///    `y` and raised to `z = 65.49549228044306`, so it dips `0.0045` into the
+///    round's crest: the section is one small oval through
+///    `(−17 ± 0.164395857022125, 21.5, 62.5)`, narrower than a grid step on
+///    the round. Round first, every sample angle missed it and the reading
+///    came back empty.
+/// 2. The round's origin `30 041` along `x`, the hole's `−29 983` along `y`
+///    and lowered `1e-6`, trimmed to `y ∈ [21.50994, 21.51006]`: no probe of
+///    either reading lay in that sliver, which let both through, missing both
+///    arms at `y = 21.51` by more than `3e-6` (hole first `6.83e-4`).
+///
+/// Each is now refused, or exact through in-band witnesses on both arms.
+#[test]
+fn closest_point_readings_are_proved_both_ways_or_refused() {
+    type Case = (
+        [f64; 3],
+        [f64; 3],
+        (f64, f64),
+        (f64, f64),
+        &'static [(f64, f64)],
+    );
+    let cases: [Case; 2] = [
+        (
+            [1_000_041.0, 21.5, 47.5],
+            [-17.0, -999_983.0, 65.495_492_280_443_06],
+            (-17.4, -16.6),
+            (21.1, 21.9),
+            &[(21.5, -1.0), (21.5, 1.0), (21.7, -1.0), (21.7, 1.0)],
+        ),
+        (
+            [30_041.0, 21.5, 47.5],
+            [-17.0, -29_983.0, 59.499_999],
+            (-17.2, -16.8),
+            (21.509_94, 21.510_06),
+            &[(21.51, -1.0), (21.51, 1.0)],
+        ),
+    ];
+    for (round_origin, hole_origin, x_range, y_range, heights) in cases {
+        for (round_sense, hole_sense) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let round = cyl(round_origin, [round_sense, 0.0, 0.0], 15.0);
+            let hole = cyl(hole_origin, [0.0, hole_sense, 0.0], 3.0);
+            assert!(cylinder_section_anchor(&round, &hole).is_some());
+            let (band_round, band_hole) = (band_along(&round, x_range), band_along(&hole, y_range));
+            let witnesses: Vec<Point3> = heights
+                .iter()
+                .map(|&(y, side)| perp_witness(&round, &hole, y, side).unwrap())
+                .collect();
+            // The sampler never answers a crossing section with nothing.
+            for (a, b, bands) in [
+                (&round, &hole, [Some(band_round), Some(band_hole)]),
+                (&hole, &round, [Some(band_hole), Some(band_round)]),
+            ] {
+                for fit in [CylCylFit::Direct, CylCylFit::Stable] {
+                    let reading = sample_cylinder_cylinder(a, b, fit, Some(bands)).unwrap();
+                    assert!(
+                        reading.as_ref().is_none_or(|c| !c.is_empty()),
+                        "{round_origin:?} {round_sense} {hole_sense} {fit:?}: an empty reading"
+                    );
+                }
+            }
+            assert_perp_exact_or_refused(&round, &hole, band_round, band_hole, &witnesses, 1.0);
         }
     }
 }
