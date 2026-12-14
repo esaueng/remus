@@ -368,6 +368,29 @@ where
     })
 }
 
+/// The carrier through the closed-form `section` at exactly `stations`
+/// (increasing, from 0 to 1): the net [`fit`] assembles once it has accepted
+/// those stations, bit for bit, since each station's net and rate depend on
+/// its parameter alone. A recorded carrier is checked against it.
+///
+/// # Errors
+/// A section the closed form refuses, or a net the carrier cannot hold.
+pub(super) fn assemble_at<F>(section: F, stations: &[f64]) -> Result<NurbsSurface, BlendError>
+where
+    F: Fn(f64) -> Result<(CircSection, SectionRate), BlendError>,
+{
+    if stations.len() < 2 {
+        return Err(BlendError::InvalidInput {
+            reason: "a boss corner carrier needs two stations".into(),
+        });
+    }
+    let stations: Vec<Station> = stations
+        .iter()
+        .map(|&t| station(&section, t))
+        .collect::<Result<_, _>>()?;
+    assemble(&stations)
+}
+
 /// The C1 B-spline through the stations' Hermite pieces: knots doubled at
 /// interior stations, a piece's inner Bezier points as control points.
 fn assemble(stations: &[Station]) -> Result<NurbsSurface, BlendError> {

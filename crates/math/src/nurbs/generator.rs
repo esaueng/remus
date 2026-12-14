@@ -49,7 +49,8 @@ pub struct BossCornerBall {
     pub boss_radius: f64,
     /// The rolling ball's radius.
     pub radius: f64,
-    /// The deviation the carrier was fitted to.
+    /// The deviation the carrier was fitted to. Informational: a reader
+    /// never takes a tolerance from a record (it is untrusted input).
     pub target: f64,
     /// The carrier's stations (its distinct `v` knots), from 0 to 1.
     pub stations: Vec<f64>,
@@ -59,6 +60,21 @@ pub struct BossCornerBall {
 const BOSS_CORNER_BALL: f64 = 1.0;
 /// Numbers before a boss corner's stations in the flat form.
 const BOSS_CORNER_HEAD: usize = 16;
+/// How far a record's frame may stray from orthonormal: unit axes and
+/// pairwise right angles to this, which placements by similarities keep
+/// (each rounds the frame by a few units in the last place).
+const FRAME_ORTHONORMAL: f64 = 1e-10;
+
+/// Whether `x`, `y`, `z` are orthonormal to [`FRAME_ORTHONORMAL`] (either
+/// handedness: a mirrored record's frame is left-handed).
+fn orthonormal(x: Vec3, y: Vec3, z: Vec3) -> bool {
+    [x, y, z]
+        .iter()
+        .all(|axis| (axis.dot(*axis) - 1.0).abs() <= FRAME_ORTHONORMAL)
+        && [x.dot(y), y.dot(z), z.dot(x)]
+            .iter()
+            .all(|dot| dot.abs() <= FRAME_ORTHONORMAL)
+}
 
 impl SurfaceGenerator {
     /// The record of the surface a similarity places: `point` maps
@@ -114,10 +130,21 @@ impl SurfaceGenerator {
         }
     }
 
+    /// Whether two records are the same bit for bit (unlike `==`, which
+    /// takes `0.0` and `-0.0` as equal): what a codec interning surfaces by
+    /// their bits must compare.
+    #[must_use]
+    pub fn same_bits(&self, other: &Self) -> bool {
+        let (a, b) = (self.to_values(), other.to_values());
+        a.len() == b.len() && a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits())
+    }
+
     /// The record [`Self::to_values`] wrote, or `None` for a list that is
-    /// not one: an unknown tag, a short list, a non-finite number, a
-    /// non-positive radius or target, or stations that do not rise from 0
-    /// to 1.
+    /// not one: an unknown tag, a short list, a non-finite number, a frame
+    /// that is not orthonormal, a non-positive radius or target, or
+    /// stations that do not rise strictly from 0 to 1. A record that reads
+    /// is well formed, not trusted: a reader still checks it regenerates
+    /// its surface.
     #[must_use]
     pub fn from_values(values: &[f64]) -> Option<Self> {
         let (&tag, rest) = values.split_first()?;
@@ -132,7 +159,8 @@ impl SurfaceGenerator {
         let (boss_radius, radius, target) = (rest[12], rest[13], rest[14]);
         let stations = rest[15..].to_vec();
         let rising = stations.windows(2).all(|pair| pair[0] < pair[1]);
-        if boss_radius <= 0.0
+        if !orthonormal(vector(3), vector(6), vector(9))
+            || boss_radius <= 0.0
             || radius <= 0.0
             || target <= 0.0
             || !rising
@@ -183,6 +211,28 @@ mod tests {
         assert_eq!(bits(&back.to_values()), bits(&values));
     }
 
+    /// A mirrored (left-handed) orthonormal frame reads; records compare bit
+    /// for bit by `same_bits`, where `==` takes signed zeros as equal.
+    #[test]
+    fn mirrored_frames_read_and_bits_compare_exactly() {
+        let mut values = record().to_values();
+        for value in &mut values[10..13] {
+            *value = -*value;
+        }
+        assert!(SurfaceGenerator::from_values(&values).is_some());
+        let mut signed = record().to_values();
+        signed[5] = -0.0;
+        let signed = SurfaceGenerator::from_values(&signed).unwrap();
+        let unsigned = {
+            let mut values = record().to_values();
+            values[5] = 0.0;
+            SurfaceGenerator::from_values(&values).unwrap()
+        };
+        assert_eq!(signed, unsigned);
+        assert!(!signed.same_bits(&unsigned));
+        assert!(signed.same_bits(&signed.clone()));
+    }
+
     /// A list that is not a record is refused, not guessed at.
     #[test]
     fn malformed_flat_forms_are_refused() {
@@ -203,6 +253,10 @@ mod tests {
             with(16, 0.1),
             with(17, 0.5),
             with(19, 0.9),
+            // Frames that are not orthonormal: a long axis, a skewed axis.
+            with(4, 1.001),
+            with(8, 0.61),
+            with(10, 0.1),
         ] {
             assert_eq!(SurfaceGenerator::from_values(&bad), None, "{bad:?}");
         }

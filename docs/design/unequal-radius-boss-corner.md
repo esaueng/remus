@@ -134,12 +134,20 @@ radii, the fit's target and the stations), and the strict read
 (`cap_reblend/smooth.rs`) regenerates the ruled stations from that closed
 form: at least 512 of them, at the record's stations and evenly between
 them, each the exact section, within the ruled family's chord error (2e-5
-of the radius) of the carrier, as the stored corner was before. Before it
-does, the carrier is checked against its record: the same stations, bit for
-bit, and the record's sections at the first, middle and last stations and
-spans within the record's target of the carrier. So the read depends on no
-tolerance relative to the corner's size, and no fold test: a corner that
-folds is refused when it is built and never carries a record.
+of the radius) of the carrier, as the stored corner was before. A persisted
+record is untrusted input, so before it does, the record must regenerate
+the carrier: it passes the builder's fold guard, and the builder's whole
+net, rebuilt from it at its stations, is the stored net (degrees, knots and
+stations bit for bit; poles within 1e-11 of the stored net's largest
+coordinate, weights within what that rounding makes of each arc's sweep).
+The record's own target is informational: nothing it states sets a
+tolerance, and a decoded frame must be orthonormal. A review of the first
+record reader found that a spot check of a few sections within the
+record's target let a record name its own tolerance (an origin moved 1
+along the boss axis with a target of 2 read, its ball centres 1 off), let
+a local net edit between the sampled sections through, and let a restored
+record of a folding corner skip the fold guard; the full regeneration
+closes all three.
 
 An earlier reader inferred the closed form from the net (its sections, its
 normals and its fold margin, all checked against tolerances scaled by the

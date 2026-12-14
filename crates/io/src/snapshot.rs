@@ -40,6 +40,11 @@
 //! the record's flat numbers (a count, then raw `f64` bits). Everything else
 //! is version 1's encoding, so a session without records writes the same
 //! payload as before. This build reads versions 1 and 2 and writes 2.
+//! Reading still requires the writing build's identity, so format 1
+//! compatibility is the payload codec's: a consumer that stamps the format
+//! into its build identity (the WASM bindings do) refuses a format 1
+//! snapshot from an earlier build as [`SnapshotError::BuildMismatch`]
+//! before decoding it.
 //!
 //! # Reading
 //!

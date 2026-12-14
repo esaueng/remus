@@ -336,6 +336,28 @@ fn malformed_snapshots_are_refused_atomically() {
     assert_eq!(snapshot(&original), before);
 }
 
+/// A genuine format 1 snapshot from the previous build carries that build's
+/// identity (`/ snapshot format 1`): the public API refuses it as another
+/// build's, before decoding anything, and consumers rebuild. Format 1
+/// payloads still decode through the io crate for the build that wrote
+/// them; the build check is not loosened for them here.
+#[test]
+fn a_format_1_snapshot_from_the_previous_build_is_another_builds() {
+    let (original, _) = session();
+    let bytes = snapshot(&original);
+    let build = super::snapshot::build_identity();
+    assert!(build.ends_with("/ snapshot format 2"), "{build}");
+    let previous = build.replace("snapshot format 2", "snapshot format 1");
+    let mut old = bytes;
+    old[8..12].copy_from_slice(&1u32.to_le_bytes());
+    old.splice(13..13 + build.len(), previous.bytes());
+    let content = old.len() - 16;
+    reseal(&mut old, content);
+    assert_eq!(remus_io::snapshot::snapshot_build(&old).unwrap(), previous);
+    assert!(RemusKernel::snapshot_digest(&old).is_ok());
+    refused(&old, "build_mismatch");
+}
+
 /// Recomputes the trailer the way the writer does, through a fresh write of
 /// the same layout: the digest of every byte before it.
 fn reseal(bytes: &mut [u8], content: usize) {

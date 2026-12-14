@@ -798,6 +798,36 @@ fn recorded_patch(
     Ok(patch)
 }
 
+/// The carrier `record` generates: the builder's Hermite net through the
+/// closed form at the record's stations, bit for bit as the builder fitted
+/// it in the record's frame. A record whose rolling-ball surface folds is
+/// refused, as the builder refuses the corner: restored provenance passes
+/// the same guard.
+///
+/// # Errors
+/// [`BlendError::UnrecordedCorner`] for a folding record; a section the
+/// closed form refuses.
+pub fn regenerated_carrier(
+    record: &BossCornerBall,
+) -> Result<remus_math::nurbs::surface::NurbsSurface, BlendError> {
+    if equal_fold_measure(record.boss_radius, record.radius) >= 1.0 {
+        return Err(BlendError::UnrecordedCorner {
+            reason: "its record describes a folding corner",
+        });
+    }
+    let frame = CornerFrame {
+        origin: record.origin,
+        x: record.x,
+        y: record.y,
+        z: record.z,
+    };
+    let (boss_radius, radius) = (record.boss_radius, record.radius);
+    smooth_patch::assemble_at(
+        |t| Ok(rolling_section(frame, boss_radius, radius, t)),
+        &record.stations,
+    )
+}
+
 /// The corner's carrier. Equal radii take the smooth patch (cubic Hermite
 /// across exact stations, G1, deviation measured and disclosed); unequal
 /// radii keep the sampled degree-(2, 1) band through 513 exact sections,

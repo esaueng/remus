@@ -656,3 +656,41 @@ fn malformed_generating_records_are_refused() {
         );
     }
 }
+
+/// Records that differ only by a signed zero are not interned as one: each
+/// surface restores with its own record's bits.
+#[test]
+fn records_intern_bit_for_bit() {
+    let with_x = |x: f64| {
+        let SurfaceGenerator::BossCornerBall(mut ball) = record() else {
+            panic!("a boss corner record")
+        };
+        ball.x = Vec3::new(1.0, x, 0.0);
+        SurfaceGenerator::BossCornerBall(ball)
+    };
+    let (positive, negative) = (with_x(0.0), with_x(-0.0));
+    assert_eq!(positive, negative);
+    let mut list = surfaces();
+    let twins: Vec<_> = list
+        .iter()
+        .filter_map(|surface| match surface {
+            FaceSurface::Nurbs(nurbs) => Some([
+                FaceSurface::Nurbs(nurbs.clone().with_generator(positive.clone())),
+                FaceSurface::Nurbs(nurbs.clone().with_generator(negative.clone())),
+            ]),
+            FaceSurface::Plane { .. }
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => None,
+        })
+        .flatten()
+        .collect();
+    list.extend(twins);
+    let topo = session_with(list);
+    let restored = read(&write(&topo)).unwrap();
+    let kept = generators(&restored.topology);
+    assert_eq!(kept.len(), 3);
+    assert!(kept[1].as_ref().unwrap().same_bits(&positive));
+    assert!(kept[2].as_ref().unwrap().same_bits(&negative));
+}

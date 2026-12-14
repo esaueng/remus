@@ -186,7 +186,13 @@ fn same_surface(a: &NurbsSurface, b: &NurbsSurface) -> bool {
             .iter()
             .zip(b.weights())
             .all(|(p, q)| same_reals(p, q))
-        && a.generator() == b.generator()
+        && match (a.generator(), b.generator()) {
+            // Bit for bit, as the net is: `==` would take a signed zero for
+            // its opposite and intern two records as one.
+            (Some(a), Some(b)) => a.same_bits(b),
+            (None, None) => true,
+            _ => false,
+        }
 }
 
 #[inline(never)]

@@ -16,26 +16,29 @@
 //! The record travels with the surface: clones keep it, the arena and
 //! snapshot codecs store it, rigid and uniformly scaled placements carry
 //! it, and any rebuilt net (an edit, a refit, a STEP import) starts
-//! without it. A carrier is checked against its record (the same stations,
-//! and a few regenerated sections on the stored surface within the target
-//! it was fitted to); a smooth carrier without one is refused with
-//! [`BlendError::UnrecordedCorner`]. Degree-1 carriers keep their own read.
+//! without it. A persisted record is untrusted input: it is trusted only
+//! when the builder's whole net, regenerated from it, is the stored net
+//! (degrees and knots bit for bit, poles and weights to rounding relative to
+//! the stored net's own coordinates, never to anything the record states),
+//! and when its rolling-ball surface passes the builder's fold guard. A
+//! smooth carrier without a record, or with one that fails either check, is
+//! refused with [`BlendError::UnrecordedCorner`]. Degree-1 carriers keep
+//! their own read.
 
 use remus_math::nurbs::generator::{BossCornerBall, SurfaceGenerator};
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::vec::Point3;
 
 use crate::BlendError;
-use crate::equal_radius_boss_corner::recorded_section;
-use crate::section::CircSection;
+use crate::equal_radius_boss_corner::{recorded_section, regenerated_carrier};
 
 /// Ruled stations a smooth carrier is read through, at least.
 const STATIONS: usize = 512;
-/// Points checked across each spot-checked section, as the fit samples it.
-const SPOT_U: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
-/// Rounding allowed on top of the target, relative to the coordinates: a
-/// placed carrier and its placed record are each rounded once.
-const SPOT_ROUNDING: f64 = 1e-12;
+/// Rounding allowed between a stored net and the net its record regenerates,
+/// relative to the stored net's largest coordinate. A carrier placed by a
+/// similarity and its placed record are each rounded their own way; nothing
+/// else separates them (measured: under 2e-15).
+const NET_ROUNDING: f64 = 1e-11;
 
 /// Whether `surface` has the smooth corner carrier's shape: degree (2, 3),
 /// three rows over a clamped `[0, 1]` U domain, unit weights on both
@@ -86,22 +89,45 @@ fn stations(surface: &NurbsSurface) -> Vec<f64> {
     stations
 }
 
-/// Distance of `point` from `section`'s circle.
-fn off_circle(section: &CircSection, point: Point3) -> Result<f64, BlendError> {
-    let axis = (section.p1 - section.center)
-        .cross(section.p2 - section.center)
-        .normalize()?;
-    let offset = point - section.center;
-    let height = offset.dot(axis);
-    let planar = (offset - axis * height).length();
-    Ok((planar - section.radius).hypot(height))
+/// Whether the stored net, its rows in `order`, is the regenerated net:
+/// poles within `tolerance`, and each middle weight within what that pole
+/// rounding makes of its arc's sweep (`tolerance` over the stored arc's
+/// chord; a weight is an arc's half-angle cosine, so a small arc far from
+/// the origin rounds its weight more), never less than [`NET_ROUNDING`] of
+/// the weight.
+fn same_net(
+    surface: &NurbsSurface,
+    expected: &NurbsSurface,
+    order: [usize; 3],
+    tolerance: f64,
+) -> bool {
+    let (rows, weights) = (surface.control_points(), surface.weights());
+    let (own_rows, own_weights) = (expected.control_points(), expected.weights());
+    order.iter().enumerate().all(|(row, &source)| {
+        rows[row].len() == own_rows[source].len()
+            && rows[row].iter().zip(&own_rows[source]).all(|(a, b)| {
+                (a.x() - b.x()).abs() <= tolerance
+                    && (a.y() - b.y()).abs() <= tolerance
+                    && (a.z() - b.z()).abs() <= tolerance
+            })
+            && weights[row]
+                .iter()
+                .zip(&own_weights[source])
+                .zip(rows[0].iter().zip(&rows[2]))
+                .all(|((a, b), (p0, p2))| {
+                    let chord = (*p0 - *p2).length();
+                    let sweep = if chord > 0.0 { tolerance / chord } else { 0.0 };
+                    (a - b).abs() <= sweep.max(NET_ROUNDING) * a.abs().max(b.abs())
+                })
+    })
 }
 
-/// Refuses unless `surface` is the carrier `record` describes: the same
-/// stations, and the regenerated sections at the first, middle and last
-/// stations and in the middle of the first, middle and last spans on the
-/// surface within the record's target (the fit holds half of it there:
-/// these are points of its own sample grid).
+/// Refuses unless `surface` is the carrier `record` generates: the record
+/// passes the builder's fold guard, and the builder's net regenerated from
+/// it at its stations is the stored net (degrees and knots bit for bit,
+/// poles and weights to [`NET_ROUNDING`] of the stored net's own
+/// coordinates, either way round in `u`, as a mirrored placement stores it).
+/// Nothing the record states sets a tolerance.
 fn check(surface: &NurbsSurface, record: &BossCornerBall) -> Result<(), BlendError> {
     let mismatch = |reason| BlendError::UnrecordedCorner { reason };
     if !is_smooth_carrier(surface) {
@@ -116,23 +142,33 @@ fn check(surface: &NurbsSurface, record: &BossCornerBall) -> Result<(), BlendErr
     {
         return Err(mismatch("the carrier's stations are not its record's"));
     }
-    let spans = own.len() - 1;
-    let middle = spans / 2;
-    let mut spots = vec![own[0], own[middle], own[spans]];
-    for span in [0, middle, spans - 1] {
-        spots.push(f64::midpoint(own[span], own[span + 1]));
+    let expected = regenerated_carrier(record).map_err(|error| match error {
+        BlendError::UnrecordedCorner { .. } => error,
+        _ => mismatch("its record generates no carrier"),
+    })?;
+    let bits = |a: &[f64], b: &[f64]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+    };
+    if expected.degree_u() != surface.degree_u()
+        || expected.degree_v() != surface.degree_v()
+        || !bits(expected.knots_u(), surface.knots_u())
+        || !bits(expected.knots_v(), surface.knots_v())
+        || expected.control_points().len() != surface.control_points().len()
+    {
+        return Err(mismatch("the carrier's knots are not its record's"));
     }
-    for v in spots {
-        let section = recorded_section(record, v);
-        for u in SPOT_U {
-            let point = surface.evaluate(u, v);
-            let size = point.x().abs().max(point.y().abs()).max(point.z().abs());
-            let allowed = SPOT_ROUNDING.mul_add(size.max(record.radius), record.target);
-            let off = off_circle(&section, point)?;
-            if off.is_nan() || off > allowed {
-                return Err(mismatch("the carrier leaves its recorded sections"));
-            }
-        }
+    let size = surface
+        .control_points()
+        .iter()
+        .flatten()
+        .map(|p| p.x().abs().max(p.y().abs()).max(p.z().abs()))
+        .fold(0.0f64, f64::max);
+    let tolerance = NET_ROUNDING * size;
+    if !tolerance.is_finite()
+        || !(same_net(surface, &expected, [0, 1, 2], tolerance)
+            || same_net(surface, &expected, [2, 1, 0], tolerance))
+    {
+        return Err(mismatch("the carrier's net is not its record's"));
     }
     Ok(())
 }
@@ -207,7 +243,9 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
 
     use super::*;
-    use crate::equal_radius_boss_corner::{CornerFrame, recorded_carrier, smooth_carrier};
+    use crate::equal_radius_boss_corner::{
+        CornerFrame, recorded_carrier, regenerated_carrier, smooth_carrier,
+    };
     use remus_math::frame::Frame3;
     use remus_math::vec::Vec3;
 
@@ -255,7 +293,7 @@ mod tests {
             assert!(n > STATIONS, "{what}: {n} stations");
             let knots = ruled.knots_v();
             assert_eq!(knots.len(), n + 2);
-            let rounding = SPOT_ROUNDING * (origin[0].abs() + 4.0 * radius);
+            let rounding = 1e-12 * (origin[0].abs() + 4.0 * radius);
             for index in 0..n {
                 let v = knots[index + 1];
                 for u in [0.0, 1.0] {
@@ -360,7 +398,7 @@ mod tests {
             };
             let placed = placed.with_generator(moved.clone());
             let ruled = recorded_read(&placed).unwrap().unwrap();
-            let rounding = SPOT_ROUNDING * 1e4;
+            let rounding = NET_ROUNDING * 1e4;
             // At the stations the read holds the exact sections.
             for &v in &ball.stations {
                 for u in [0.0, 1.0] {
@@ -372,6 +410,209 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The net a placed record regenerates is the placed net to rounding
+    /// far inside [`NET_ROUNDING`] (measured worst 1.6e-15 of the net's
+    /// size), over rotations, uniform scales from 1e-3 to 3.7, mirrors and
+    /// far placements; and a carrier placed 64 times in a row, its record
+    /// with it, still reads.
+    #[test]
+    fn placed_nets_match_their_regenerated_nets_to_rounding() {
+        let mut worst = 0.0f64;
+        for (boss, radius, origin) in [
+            (12.0, 1.0, [3.0, -7.0, 2.0]),
+            (6.0, 4.0, [3.0, -7.0, 2.0]),
+            (0.006, 0.005, [2e5, 2e5, 2e5]),
+            (0.0036, 0.0003, [0.0, 0.0, 0.0]),
+            (6000.0, 5000.0, [1e3, 0.0, 0.0]),
+        ] {
+            let carrier = recorded_carrier(frame(origin), boss, radius).unwrap();
+            let record = carrier.generator().unwrap();
+            for angle in [0.3f64, 1.1, 2.9, -0.7] {
+                for scale in [1.0f64, 0.25, 3.7, 1e-3, -1.0, -2.5] {
+                    let (placed, _) = place(&carrier, record, angle, scale);
+                    let expected = regenerated_carrier(placed_ball(&placed)).unwrap();
+                    worst = worst.max(net_gap(&placed, &expected));
+                    assert!(recorded_read(&placed).unwrap().is_some());
+                }
+            }
+        }
+        assert!(worst < NET_ROUNDING * 1e-2, "{worst:e}");
+        let mut carrier = recorded_carrier(frame([3.0, -7.0, 2.0]), 6.0, 4.0).unwrap();
+        for step in 0..64 {
+            let record = carrier.generator().unwrap().clone();
+            let angle = 0.37 * f64::from(step);
+            let scale = if step % 3 == 0 { -1.3 } else { 0.9 };
+            carrier = place(&carrier, &record, angle, scale).0;
+        }
+        assert!(recorded_read(&carrier).unwrap().is_some());
+    }
+
+    /// `carrier` and its record placed by a rotation about two axes, a
+    /// uniform scale (a negative one mirrors) and a shift.
+    fn place(
+        carrier: &NurbsSurface,
+        record: &SurfaceGenerator,
+        angle: f64,
+        scale: f64,
+    ) -> (NurbsSurface, SurfaceGenerator) {
+        let (s, c) = angle.sin_cos();
+        let shift = [137.0 * scale, -41.0, 73.0 * scale];
+        let vector = |v: Vec3| {
+            let a = Vec3::new(c * v.x() - s * v.y(), s * v.x() + c * v.y(), v.z());
+            let b = Vec3::new(a.x(), c * a.y() - s * a.z(), s * a.y() + c * a.z());
+            Vec3::new(b.x() * scale, b.y() * scale.abs(), b.z() * scale.abs())
+        };
+        let point = |p: Point3| {
+            let image = vector(Vec3::new(p.x(), p.y(), p.z()));
+            Point3::new(
+                image.x() + shift[0],
+                image.y() + shift[1],
+                image.z() + shift[2],
+            )
+        };
+        let mut rows: Vec<Vec<Point3>> = carrier
+            .control_points()
+            .iter()
+            .map(|row| row.iter().map(|&p| point(p)).collect())
+            .collect();
+        let mut weights = carrier.weights().to_vec();
+        if scale < 0.0 {
+            // A mirror reverses the carrier's `u`, as a transform stores it.
+            rows.reverse();
+            weights.reverse();
+        }
+        let moved = record.placed(point, vector).unwrap();
+        let placed = NurbsSurface::new(
+            carrier.degree_u(),
+            carrier.degree_v(),
+            carrier.knots_u().to_vec(),
+            carrier.knots_v().to_vec(),
+            rows,
+            weights,
+        )
+        .unwrap()
+        .with_generator(moved.clone());
+        (placed, moved)
+    }
+
+    fn placed_ball(surface: &NurbsSurface) -> &BossCornerBall {
+        let Some(SurfaceGenerator::BossCornerBall(ball)) = surface.generator() else {
+            panic!("a boss corner record")
+        };
+        ball
+    }
+
+    /// The largest pole gap between `surface` and `expected`, either way
+    /// round in `u`, over the surface's largest coordinate.
+    fn net_gap(surface: &NurbsSurface, expected: &NurbsSurface) -> f64 {
+        let rows = surface.control_points();
+        let size = rows
+            .iter()
+            .flatten()
+            .map(|p| p.x().abs().max(p.y().abs()).max(p.z().abs()))
+            .fold(0.0f64, f64::max);
+        let gap = |order: [usize; 3]| {
+            let mut gap = 0.0f64;
+            for (row, &source) in order.iter().enumerate() {
+                for (a, b) in rows[row].iter().zip(&expected.control_points()[source]) {
+                    gap = gap.max((*a - *b).length());
+                }
+            }
+            gap / size
+        };
+        gap([0, 1, 2]).min(gap([2, 1, 0]))
+    }
+
+    /// A persisted record is untrusted: it cannot widen its own check. A
+    /// valid corner's record with its origin moved 1 along the boss axis
+    /// and a target of 2 (so the former reader, which took its tolerance
+    /// from the target, accepted it and returned ball centres 1 off the
+    /// carrier) is refused: the net it regenerates is not the carrier's.
+    #[test]
+    fn a_record_cannot_set_its_own_tolerance() {
+        let carrier = recorded_carrier(frame([3.0, -7.0, 2.0]), 12.0, 1.0).unwrap();
+        let mut ball = placed_ball(&carrier).clone();
+        ball.origin = ball.origin + ball.z * 1.0;
+        ball.target = 2.0;
+        let lying = SurfaceGenerator::BossCornerBall(ball);
+        assert!(SurfaceGenerator::from_values(&lying.to_values()).is_some());
+        let surface = carrier.with_generator(lying);
+        assert!(matches!(
+            recorded_read(&surface),
+            Err(BlendError::UnrecordedCorner {
+                reason: "the carrier's net is not its record's"
+            })
+        ));
+    }
+
+    /// A local edit between any sampled sections is seen: a middle-row
+    /// pole of the second span (whose support lies between the sections the
+    /// former reader spot-checked) moved by 1e-3 and handed its old record
+    /// back is refused, and so is a middle weight nudged on its own.
+    #[test]
+    fn a_local_net_edit_under_an_old_record_is_refused() {
+        let carrier = recorded_carrier(frame([0.0, 0.0, 0.0]), 12.0, 1.0).unwrap();
+        let record = carrier.generator().unwrap().clone();
+        assert!(stations(&carrier).len() > 8);
+        let mut net = carrier.control_points().to_vec();
+        net[1][3] = net[1][3] + Vec3::new(0.0, 0.0, 1e-3);
+        let edited = carrier.with_control_points(net).unwrap();
+        assert!(matches!(
+            recorded_read(&edited.with_generator(record.clone())),
+            Err(BlendError::UnrecordedCorner {
+                reason: "the carrier's net is not its record's"
+            })
+        ));
+        // A middle weight alone, nudged 1e-6, is seen too.
+        let mut weights = carrier.weights().to_vec();
+        weights[1][3] *= 1.0 + 1e-6;
+        let reweighted = NurbsSurface::new(
+            carrier.degree_u(),
+            carrier.degree_v(),
+            carrier.knots_u().to_vec(),
+            carrier.knots_v().to_vec(),
+            carrier.control_points().to_vec(),
+            weights,
+        )
+        .unwrap();
+        assert!(matches!(
+            recorded_read(&reweighted.with_generator(record)),
+            Err(BlendError::UnrecordedCorner {
+                reason: "the carrier's net is not its record's"
+            })
+        ));
+    }
+
+    /// Restored provenance passes the builder's fold guard: the R0.000495481
+    /// / R0.005 fit, which the builder refuses because its rolling-ball
+    /// surface folds, stored with a record that regenerates it exactly, is
+    /// refused rather than read as a folded family.
+    #[test]
+    fn a_restored_record_of_a_folding_corner_is_refused() {
+        let (boss, radius) = (0.000_495_481, 0.005);
+        let frame3 =
+            Frame3::from_normal(Point3::new(3.0, -7.0, 2.0), Vec3::new(1.0, 2.0, 3.0)).unwrap();
+        assert!(recorded_carrier(frame3.into(), boss, radius).is_err());
+        let folded = smooth_carrier(frame3.into(), boss, radius).unwrap();
+        let record = SurfaceGenerator::BossCornerBall(BossCornerBall {
+            origin: frame3.origin,
+            x: frame3.x,
+            y: frame3.y,
+            z: frame3.z,
+            boss_radius: boss,
+            radius,
+            target: 1e-7,
+            stations: stations(&folded),
+        });
+        let record = SurfaceGenerator::from_values(&record.to_values()).unwrap();
+        assert!(matches!(
+            recorded_read(&folded.with_generator(record)),
+            Err(BlendError::UnrecordedCorner {
+                reason: "its record describes a folding corner"
+            })
+        ));
     }
 
     /// A record is checked against the face it travels with: a carrier
@@ -387,7 +628,7 @@ mod tests {
         let moved = carrier.with_control_points(net).unwrap();
         assert!(moved.generator().is_none());
         assert!(unrecorded(&moved));
-        // ...and handed it back, the spot check sees the move.
+        // ...and handed it back, the regenerated net sees the move.
         assert!(unrecorded(&moved.with_generator(record)));
         // Another corner's record on this carrier.
         let other = recorded_carrier(frame([0.0, 0.0, 0.0]), 12.0, 1.1).unwrap();
