@@ -12,7 +12,8 @@ mod store_local;
 mod tangent_contact;
 mod types;
 pub(crate) use assembly::{
-    BoundaryCurveOverride, assemble_solid_mixed, assemble_solid_mixed_with_history,
+    BoundaryCurveOverride, RewiredOuters, WireSpan, assemble_solid_mixed,
+    assemble_solid_mixed_rewired, assemble_solid_mixed_with_history,
     assemble_solid_mixed_with_history_and_curves,
 };
 use assembly::{validate_boolean_result, validate_boolean_result_with_tolerance};
