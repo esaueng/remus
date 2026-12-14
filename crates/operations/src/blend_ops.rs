@@ -2944,7 +2944,7 @@ fn fillet_carrying_cavities(
 /// peaks on its wire, which their fallback box covers, and the patch never
 /// leaves its carrier: the box around the carrier's discs at those axial
 /// extremes contains it.
-fn face_containment_box(
+pub(super) fn face_containment_box(
     topo: &Topology,
     face: FaceId,
 ) -> Result<Option<remus_math::aabb::Aabb3>, OperationsError> {

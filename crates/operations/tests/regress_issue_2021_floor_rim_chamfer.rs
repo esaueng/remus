@@ -10,7 +10,9 @@ use remus_check::classify::{
 };
 use remus_math::{mat::Mat4, vec::Point3};
 use remus_operations::{
-    blend_ops::{evolution_from_blend_origins, planar_chamfer_with_origins},
+    blend_ops::{
+        BlendEngine, chamfer_v2, evolution_from_blend_origins, planar_chamfer_with_origins,
+    },
     boolean::{BooleanOp, boolean},
     measure::solid_volume,
     primitives::make_box,
@@ -33,7 +35,7 @@ fn notched_block(t: &mut Topology, scale: f64) -> SolidId {
     boolean(t, BooleanOp::Cut, block, notch).unwrap()
 }
 
-fn floor_rim(t: &Topology, body: SolidId, scale: f64, placement: Mat4) -> EdgeId {
+fn rim_between(t: &Topology, body: SolidId, scale: f64, placement: Mat4, ends: [f64; 2]) -> EdgeId {
     let p = |x, y, z| placement.mul_point(Point3::new(x * scale, y * scale, z * scale));
     let near = |a: Point3, b: Point3| (a - b).length() < 1e-7 * scale;
     solid_edges(t, body)
@@ -43,8 +45,7 @@ fn floor_rim(t: &Topology, body: SolidId, scale: f64, placement: Mat4) -> EdgeId
             let edge = t.edge(id).unwrap();
             let a = t.vertex(edge.start()).unwrap().point();
             let b = t.vertex(edge.end()).unwrap().point();
-            [5.0, 10.0]
-                .into_iter()
+            ends.into_iter()
                 .all(|y| near(a, p(15.0, y, 0.0)) || near(b, p(15.0, y, 0.0)))
         })
         .expect("floor rim of the cut")
@@ -54,7 +55,7 @@ fn check_rim(scale: f64, placement: Mat4, distance: f64) {
     let t = &mut Topology::new();
     let body = notched_block(t, scale);
     transform_solid(t, body, &placement).unwrap();
-    let rim = floor_rim(t, body, scale, placement);
+    let rim = rim_between(t, body, scale, placement, [5.0, 10.0]);
     let p = |x, y, z| placement.mul_point(Point3::new(x * scale, y * scale, z * scale));
     let near = |a: Point3, b: Point3| (a - b).length() < 1e-7 * scale;
     let supports = t
@@ -168,7 +169,7 @@ fn a_floor_slot_in_the_setback_is_not_crossed() {
     let slot = make_box(t, 15.5, 3.0, 30.0).unwrap();
     transform_solid(t, slot, &Mat4::translation(-1.0, 6.0, 0.0)).unwrap();
     let body = boolean(t, BooleanOp::Cut, body, slot).unwrap();
-    let rim = floor_rim(t, body, 1.0, Mat4::identity());
+    let rim = rim_between(t, body, 1.0, Mat4::identity(), [5.0, 10.0]);
     let before = remus_io::arena_io::serialize_solids(t, &[body]).unwrap();
     let result = planar_chamfer_with_origins(t, body, &[rim], 1.0);
     assert!(
@@ -191,10 +192,88 @@ fn a_holed_floor_cannot_return_a_twisted_bevel() {
     let hole = make_box(t, 4.0, 4.0, 30.0).unwrap();
     transform_solid(t, hole, &Mat4::translation(3.0, 3.0, -2.0)).unwrap();
     let body = boolean(t, BooleanOp::Cut, body, hole).unwrap();
-    let rim = floor_rim(t, body, 1.0, Mat4::identity());
+    let rim = rim_between(t, body, 1.0, Mat4::identity(), [5.0, 10.0]);
     let result = planar_chamfer_with_origins(t, body, &[rim], 1.0);
     assert!(
         matches!(result, Err(remus_operations::OperationsError::Unsupported { ref reason, .. }) if reason.contains("not coplanar")),
         "{result:?}"
     );
+}
+
+// A 4 mm rim with two reflex ends. The blind pocket opens on the
+// opposite side. Its walls touch neither the floor nor the notch.
+fn pocket_at_rim(t: &mut Topology, end: f64) -> (SolidId, EdgeId) {
+    let block = make_box(t, 20.0, 10.0, 10.0).unwrap();
+    let notch = make_box(t, 10.0, 4.0, 30.0).unwrap();
+    transform_solid(t, notch, &Mat4::translation(15.0, 3.0, 0.0)).unwrap();
+    let body = boolean(t, BooleanOp::Cut, block, notch).unwrap();
+    let pocket = make_box(t, end + 1.0, 2.0, 0.2).unwrap();
+    transform_solid(t, pocket, &Mat4::translation(-1.0, 4.0, 0.1)).unwrap();
+    let body = boolean(t, BooleanOp::Cut, body, pocket).unwrap();
+    let rim = rim_between(t, body, 1.0, Mat4::identity(), [3.0, 7.0]);
+    (body, rim)
+}
+
+#[test]
+fn a_pocket_through_the_bevel_interior_needs_the_analytic_cut() {
+    let t = &mut Topology::new();
+    let (body, rim) = pocket_at_rim(t, 14.8);
+    let before = remus_io::arena_io::serialize_solids(t, &[body]).unwrap();
+    let planar = planar_chamfer_with_origins(t, body, &[rim], 1.0);
+    assert!(
+        matches!(
+            planar,
+            Err(remus_operations::OperationsError::Unsupported { .. })
+        ),
+        "{planar:?}"
+    );
+    assert_eq!(
+        remus_io::arena_io::serialize_solids(t, &[body]).unwrap(),
+        before
+    );
+
+    let result = chamfer_v2(t, body, &[rim], 1.0, 1.0).unwrap();
+    assert_eq!(result.engine, BlendEngine::AnalyticCut);
+    assert!(validate_solid(t, result.solid).unwrap().is_valid());
+    // The 2 mm³ prism overlaps the pocket by 2 × 0.2 × (0.8 - 0.2)
+    // = 0.24 mm³. The shared void must only be subtracted once.
+    let after = solid_volume(t, result.solid, 0.01).unwrap();
+    assert!((after - 1792.32).abs() < 1e-7, "volume {after}");
+    let probe = |x, y| {
+        classify_point(
+            t,
+            result.solid,
+            Point3::new(x, y, 0.2),
+            &ClassifyOptions::default(),
+        )
+        .unwrap()
+    };
+    assert_eq!(probe(14.55, 5.0), Outside);
+    assert_eq!(probe(14.1, 5.0), Outside);
+    assert_eq!(probe(14.1, 3.5), Inside);
+}
+
+#[test]
+fn a_pocket_just_clear_of_the_bevel_keeps_the_planar_route() {
+    let t = &mut Topology::new();
+    // At z=0.1 the bevel starts at x=14.1. The pocket stops 0.05 mm
+    // short even though its box overlaps the bevel's box.
+    let (body, rim) = pocket_at_rim(t, 14.05);
+    let result = chamfer_v2(t, body, &[rim], 1.0, 1.0).unwrap();
+    assert_eq!(result.engine, BlendEngine::PlanarBevel);
+    assert!(validate_solid(t, result.solid).unwrap().is_valid());
+    let after = solid_volume(t, result.solid, 0.01).unwrap();
+    assert!((after - 1792.38).abs() < 1e-7, "volume {after}");
+    let probe = |x| {
+        classify_point(
+            t,
+            result.solid,
+            Point3::new(x, 5.0, 0.2),
+            &ClassifyOptions::default(),
+        )
+        .unwrap()
+    };
+    assert_eq!(probe(14.0), Outside);
+    assert_eq!(probe(14.1), Inside);
+    assert_eq!(probe(14.55), Outside);
 }

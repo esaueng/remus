@@ -989,6 +989,23 @@ fn chamfer_core(
         if filtered_edges.len() == 1 && normal.dot(c2_end - c1_start).abs() > eps {
             twisted_bevel = true;
         }
+        if !extensions.is_empty() {
+            require_clear_extension(
+                topo,
+                &result_specs,
+                &face_polygons,
+                [
+                    topo.vertex(v_start)?.point(),
+                    topo.vertex(v_end)?.point(),
+                    c1_start,
+                    c1_end,
+                    c2_start,
+                    c2_end,
+                ],
+                normal,
+                eps,
+            )?;
+        }
         let d = dot_normal_point(normal, quad[0]);
         push_face_spec(
             &mut result_specs,
@@ -1380,6 +1397,53 @@ fn require_clear_contacts(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// A blind pocket can enter the bevel between the contact wires. The convex
+/// hull of the old edge and the four contacts encloses the entire wedge.
+/// A face carried over verbatim must be provably separate from that hull,
+/// otherwise leave the intersection and re-trimming to the analytic cut.
+fn require_clear_extension(
+    topo: &Topology,
+    specs: &[FaceSpec],
+    polygons: &HashMap<usize, FacePolygon>,
+    wedge: [Point3; 6],
+    normal: Vec3,
+    eps: f64,
+) -> Result<(), OperationsError> {
+    let reach = remus_math::aabb::Aabb3::from_points(wedge).expanded(eps);
+    for spec in specs {
+        let FaceSpec::Existing { face, outer: None } = spec else {
+            continue;
+        };
+        if let Ok(Some(bounds)) = crate::blend_ops::face_containment_box(topo, *face)
+            && !reach.intersects(bounds)
+        {
+            continue;
+        }
+        // Overlapping boxes need not mean contact. Only a straight-edged
+        // planar face is enclosed by the hull of its outer vertices.
+        if let Some(poly) = polygons.get(&face.index())
+            && require_line_outer_wire(topo, *face).is_ok()
+        {
+            let separates = |axis: Vec3| {
+                poly.positions
+                    .iter()
+                    .all(|&v| wedge.iter().all(|&p| axis.dot(v - p) > eps))
+            };
+            if [normal, -normal, poly.normal, -poly.normal]
+                .into_iter()
+                .any(separates)
+            {
+                continue;
+            }
+        }
+        return Err(unsupported(format!(
+            "cannot establish clearance between the extended bevel and face {}",
+            face.index()
+        )));
     }
     Ok(())
 }
