@@ -1427,18 +1427,9 @@ fn require_clear_extension(
         // planar face is enclosed by the hull of its outer vertices.
         if let Some(poly) = polygons.get(&face.index())
             && require_line_outer_wire(topo, *face).is_ok()
+            && wedge_separated_from_polygon(&wedge, normal, poly, eps)
         {
-            let separates = |axis: Vec3| {
-                poly.positions
-                    .iter()
-                    .all(|&v| wedge.iter().all(|&p| axis.dot(v - p) > eps))
-            };
-            if [normal, -normal, poly.normal, -poly.normal]
-                .into_iter()
-                .any(separates)
-            {
-                continue;
-            }
+            continue;
         }
         return Err(unsupported(format!(
             "cannot establish clearance between the extended bevel and face {}",
@@ -1446,6 +1437,61 @@ fn require_clear_extension(
         )));
     }
     Ok(())
+}
+
+/// Test separating axes in the part's frame. Every candidate has to
+/// separate *all* vertices of the two hulls by more than the linear tolerance.
+/// Missing an axis (e.g. a hull chord across a bay) only declines the bevel.
+fn wedge_separated_from_polygon(
+    wedge: &[Point3; 6],
+    bevel: Vec3,
+    poly: &FacePolygon,
+    eps: f64,
+) -> bool {
+    let separates = |direction: Vec3| {
+        let Ok(axis) = direction.normalize() else {
+            return false;
+        };
+        [axis, -axis].into_iter().any(|axis| {
+            poly.positions
+                .iter()
+                .all(|&v| wedge.iter().all(|&p| axis.dot(v - p) > eps))
+        })
+    };
+    let [start, end, a, b, c, d] = *wedge;
+    let rim = end - start;
+    // The gap may run along the rim, even when the world boxes overlap.
+    // Also test the face, bevel, both supports and both (possibly skew) ends.
+    if [
+        rim,
+        poly.normal,
+        bevel,
+        rim.cross(a - start),
+        rim.cross(c - start),
+        (a - start).cross(c - start),
+        (b - end).cross(d - end),
+    ]
+    .into_iter()
+    .any(separates)
+    {
+        return true;
+    }
+    // For a skew edge pair, neither face normal need separate the hulls.
+    let edges = [
+        rim,
+        b - a,
+        d - c,
+        a - start,
+        c - start,
+        c - a,
+        b - end,
+        d - end,
+        d - b,
+    ];
+    poly.positions.iter().enumerate().any(|(i, &v)| {
+        let side = poly.positions[(i + 1) % poly.positions.len()] - v;
+        edges.iter().any(|edge| separates(edge.cross(side)))
+    })
 }
 
 /// Refuse a bevel that would cut into a hole in the face it trims.
