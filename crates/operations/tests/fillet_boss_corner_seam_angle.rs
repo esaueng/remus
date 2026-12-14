@@ -22,12 +22,17 @@
 //! on the block, at the far corner and out past the block — and at two
 //! radii, the fillet must build the same faces as with the seam at the
 //! corner, enclose the same material, validate and tessellate closed, keep
-//! a face record that reads from the input's faces, and leave the input as
-//! it was.
+//! a face record that reads from the input's faces (each built face naming
+//! only the boss pieces its run borders), leave no more solids behind than
+//! the seam-at-corner build does, and leave the input as it was.
+//!
+//! The merged-boss retry must not widen a selection: one that stops partway
+//! along the cut top arc stays refused, as does one whose blend keeps no
+//! face record.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
 use remus_math::mat::Mat4;
@@ -42,9 +47,11 @@ use remus_operations::tessellate::{
 use remus_operations::transform::transform_solid;
 use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
+use remus_topology::adjacency::AdjacencyIndex;
 use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::explorer::{solid_edges, solid_faces};
 use remus_topology::face::FaceId;
+use remus_topology::face::FaceSurface;
 use remus_topology::solid::SolidId;
 use remus_topology::validation::validate_shell_closed;
 
@@ -86,33 +93,92 @@ fn edge_between(topo: &Topology, solid: SolidId, a: Point3, b: Point3) -> EdgeId
         .unwrap_or_else(|| panic!("edge {a:?} -- {b:?}"))
 }
 
-/// The selection: the convex top edge along y = 0, the concave ruling below
-/// its end and every piece of the concave top arc.
-fn selection(topo: &Topology, solid: SolidId) -> Vec<EdgeId> {
-    let p = Point3::new;
-    let mut edges = vec![
-        edge_between(topo, solid, p(BOSS, 0.0, TOP), p(30.0, 0.0, TOP)),
-        edge_between(topo, solid, p(BOSS, 0.0, TOP), p(BOSS, 0.0, 0.0)),
-    ];
+/// The pieces of the concave top arc, each with the angles (degrees from
+/// +X) of its two ends, lower first.
+fn arc_pieces(topo: &Topology, solid: SolidId) -> Vec<(EdgeId, f64, f64)> {
     let on_arc = |q: Point3| {
         (q.z() - TOP).abs() < 1e-6
             && (q.x().hypot(q.y()) - BOSS).abs() < 1e-6
             && q.x() > -1e-6
             && q.y() > -1e-6
     };
-    let arc: Vec<EdgeId> = solid_edges(topo, solid)
+    let angle = |q: Point3| q.y().atan2(q.x()).to_degrees();
+    let pieces: Vec<(EdgeId, f64, f64)> = solid_edges(topo, solid)
         .unwrap()
         .into_iter()
-        .filter(|&edge| {
+        .filter_map(|edge| {
             let (a, b) = ends(topo, edge);
-            matches!(topo.edge(edge).unwrap().curve(), EdgeCurve::Circle(_))
+            (matches!(topo.edge(edge).unwrap().curve(), EdgeCurve::Circle(_))
                 && on_arc(a)
-                && on_arc(b)
+                && on_arc(b))
+            .then(|| (edge, angle(a).min(angle(b)), angle(a).max(angle(b))))
         })
         .collect();
-    assert!(!arc.is_empty(), "no top arc");
-    edges.extend(arc);
+    assert!(!pieces.is_empty(), "no top arc");
+    pieces
+}
+
+/// The convex top edge along y = 0, the concave ruling below its end and
+/// the pieces of the concave top arc `keep` takes (by their end angles).
+fn selection_keeping(
+    topo: &Topology,
+    solid: SolidId,
+    keep: impl Fn(f64, f64) -> bool,
+) -> Vec<EdgeId> {
+    let p = Point3::new;
+    let mut edges = vec![
+        edge_between(topo, solid, p(BOSS, 0.0, TOP), p(30.0, 0.0, TOP)),
+        edge_between(topo, solid, p(BOSS, 0.0, TOP), p(BOSS, 0.0, 0.0)),
+    ];
+    edges.extend(
+        arc_pieces(topo, solid)
+            .into_iter()
+            .filter(|&(_, lo, hi)| keep(lo, hi))
+            .map(|(edge, ..)| edge),
+    );
     edges
+}
+
+/// The whole selection: every piece of the arc.
+fn selection(topo: &Topology, solid: SolidId) -> Vec<EdgeId> {
+    selection_keeping(topo, solid, |_, _| true)
+}
+
+fn live_solids(topo: &Topology) -> usize {
+    topo.solids().iter().count()
+}
+
+/// The face sources each built face must name, by its surface: the faces
+/// bordering the selected edges its run lies along.
+fn expected_sources(
+    topo: &Topology,
+    adjacency: &AdjacencyIndex,
+    edges: &[EdgeId],
+    face: FaceId,
+) -> BTreeSet<usize> {
+    let faces_of = |edge: EdgeId, planar: bool| -> Vec<usize> {
+        adjacency
+            .faces_for_edge(edge)
+            .iter()
+            .filter(|f| topo.face(**f).unwrap().surface().is_planar() == planar)
+            .map(|f| f.index())
+            .collect()
+    };
+    let wall: BTreeSet<usize> = faces_of(edges[1], true).into_iter().collect();
+    let ruling_piece: BTreeSet<usize> = faces_of(edges[1], false).into_iter().collect();
+    let top: BTreeSet<usize> = faces_of(edges[2], true).into_iter().collect();
+    let arc_pieces: BTreeSet<usize> = edges[2..]
+        .iter()
+        .flat_map(|&edge| faces_of(edge, false))
+        .collect();
+    let union = |sets: &[&BTreeSet<usize>]| sets.iter().flat_map(|s| s.iter().copied()).collect();
+    match topo.face(face).unwrap().surface() {
+        FaceSurface::Torus(_) => union(&[&top, &arc_pieces]),
+        FaceSurface::Nurbs(_) => union(&[&top, &wall, &arc_pieces, &ruling_piece]),
+        FaceSurface::Cylinder(c) if c.axis().z().abs() > 0.9 => union(&[&wall, &ruling_piece]),
+        FaceSurface::Cylinder(_) => union(&[&top, &wall]),
+        other => panic!("unexpected built face {}", other.type_tag()),
+    }
 }
 
 fn census(topo: &Topology, solid: SolidId) -> BTreeMap<&'static str, usize> {
@@ -148,6 +214,8 @@ struct Built {
     census: BTreeMap<&'static str, usize>,
     volume: f64,
     inside: Vec<Option<bool>>,
+    /// Solids the fillet left live besides the inputs.
+    left_live: usize,
 }
 
 fn build(seam_deg: f64, radius: f64) -> Built {
@@ -157,10 +225,13 @@ fn build(seam_deg: f64, radius: f64) -> Built {
     let input_faces = solid_faces(&topo, input).unwrap();
     let input_volume = solid_volume(&topo, input, 0.01).unwrap();
     let edges = selection(&topo, input);
+    let adjacency = AdjacencyIndex::build(&topo, input).unwrap();
+    let live_before = live_solids(&topo);
 
     let result = fillet_cascade(&mut topo, input, &edges, radius)
         .unwrap_or_else(|error| panic!("{label}: {error:?}"));
     let solid = result.solid;
+    let left_live = live_solids(&topo) - live_before;
 
     // The input is untouched.
     assert_eq!(
@@ -224,6 +295,23 @@ fn build(seam_deg: f64, radius: f64) -> Built {
             !sources.is_empty() && sources.iter().all(|s| input_faces.contains(s)),
             "{label}: created {face:?} from {sources:?}"
         );
+        // A plane the seam blend rebuilt at the chain's end names planes.
+        if topo.face(*face).unwrap().surface().is_planar() {
+            assert!(
+                sources
+                    .iter()
+                    .all(|s| topo.face(*s).unwrap().surface().is_planar()),
+                "{label}: created plane {face:?} from {sources:?}"
+            );
+            continue;
+        }
+        let named: BTreeSet<usize> = sources.iter().map(|s| s.index()).collect();
+        assert_eq!(
+            named,
+            expected_sources(&topo, &adjacency, &edges, *face),
+            "{label}: created {} {face:?} sources",
+            topo.face(*face).unwrap().surface().type_tag()
+        );
     }
 
     let volume = solid_volume(&topo, solid, 0.01).unwrap();
@@ -245,6 +333,7 @@ fn build(seam_deg: f64, radius: f64) -> Built {
         census: census(&topo, solid),
         volume,
         inside,
+        left_live,
     }
 }
 
@@ -260,6 +349,10 @@ fn boss_corner_builds_the_same_wherever_the_seam_lies() {
             let label = format!("seam {seam_deg}°, R{radius}");
             let built = build(seam_deg, radius);
             assert_eq!(built.census, reference.census, "{label}: census");
+            assert_eq!(
+                built.left_live, reference.left_live,
+                "{label}: solids left live"
+            );
             assert!(
                 ((built.volume - reference.volume) / reference.volume).abs() < 1e-7,
                 "{label}: volume {} against {}",
@@ -280,5 +373,60 @@ fn boss_corner_builds_the_same_wherever_the_seam_lies() {
                 }
             }
         }
+    }
+}
+
+/// A selection that stops partway along the cut top arc (through 60° but
+/// not the piece beyond, or skipping the piece from 30° to 60°) stays
+/// refused: on the merged boss the band would run on over the pieces left
+/// out, rounding edges nobody selected.
+/// Which arc pieces a selection keeps, by their end angles.
+type KeepPiece = fn(f64, f64) -> bool;
+
+#[test]
+fn a_partial_arc_selection_stays_refused() {
+    let partial: [(&str, KeepPiece); 2] = [
+        ("through 60°", |_, hi| hi < 60.0 + 1e-6),
+        ("without 30°-60°", |lo, hi| {
+            hi < 30.0 + 1e-6 || lo > 60.0 - 1e-6
+        }),
+    ];
+    for (label, keep) in partial {
+        let mut topo = Topology::new();
+        let input = body(&mut topo, 30.0);
+        let input_faces = solid_faces(&topo, input).unwrap();
+        let all = arc_pieces(&topo, input).len();
+        let edges = selection_keeping(&topo, input, keep);
+        assert!(edges.len() - 2 < all, "{label}: selects the whole arc");
+        assert!(
+            fillet_cascade(&mut topo, input, &edges, 1.0).is_err(),
+            "{label}: built over arc pieces it was not given"
+        );
+        assert_eq!(
+            solid_faces(&topo, input).unwrap(),
+            input_faces,
+            "{label}: input faces"
+        );
+    }
+}
+
+/// A selection the retry builds only through a route that keeps no face
+/// record (the corner plus a distant block edge, a mixed-engine build) is
+/// not handed back without one: the retry stands down and the selection
+/// keeps its refusal.
+#[test]
+fn a_retry_without_a_face_record_stands_down() {
+    let mut topo = Topology::new();
+    let input = body(&mut topo, 180.0);
+    let mut edges = selection(&topo, input);
+    let p = Point3::new;
+    edges.push(edge_between(
+        &topo,
+        input,
+        p(30.0, 18.0, 0.0),
+        p(30.0, 18.0, TOP),
+    ));
+    if let Ok(result) = fillet_cascade(&mut topo, input, &edges, 1.0) {
+        assert!(result.face_origins.is_some(), "built without a face record");
     }
 }

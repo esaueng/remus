@@ -2612,9 +2612,20 @@ fn split_cylinder_piece(
 ///
 /// Only the groups of same-cylinder faces that hold a face the selection
 /// runs along are merged, on a new shell over the input's faces: the input
-/// keeps its own faces and shell. The record composes the merge (each piece
-/// carried into the merged face) with the blend's, so it still reads from
-/// the input's faces.
+/// keeps its own faces and shell. The retry stands only when it honours the
+/// selection as given and keeps a usable face record; otherwise everything
+/// it made is rolled back and the selection stays refused:
+///
+/// - a selection that stops partway along an edge the boolean cut in pieces
+///   (part of the top arc) is refused, since on the merged body the band
+///   would run on over the pieces left out;
+/// - the record composes the merge with the blend's, so it reads from the
+///   input's faces, and a face the blend built on the merged boss names only
+///   the pieces bordering the selected edges it was built along
+///   ([`trace_merged_pieces`]); a blend without a record is refused.
+///
+/// The private merged body and the intermediate solids of the retry are
+/// retired once the result stands.
 fn fillet_on_merged_boss(
     topo: &mut Topology,
     solid: SolidId,
@@ -2641,7 +2652,8 @@ fn fillet_on_merged_boss(
     if pieces.is_empty() {
         return Ok(None);
     }
-    // Nothing of the scaffolding outlives a merge that does not apply.
+    let live_before: DetHashSet<SolidId> = topo.solids().iter().map(|(id, _)| id).collect();
+    // Nothing the retry makes outlives a retry that does not stand.
     let scaffold = remus_topology::transaction::RollbackSnapshot::capture(topo);
     let shell = topo.add_shell(Shell::new(faces)?);
     let work = topo.add_solid(Solid::new(shell, Vec::new()));
@@ -2661,29 +2673,201 @@ fn fillet_on_merged_boss(
         || edges
             .iter()
             .any(|&edge| merged.faces_for_edge(edge).len() != 2)
+        || stops_partway(topo, &merged, edges)?
     {
         scaffold.restore(topo);
         return Ok(None);
     }
-    drop(scaffold);
-    let mut result = fillet_cascade_attempts_as_given(topo, work, edges, radius)?;
+    let mut result = match fillet_cascade_attempts_as_given(topo, work, edges, radius) {
+        Ok(result) => result,
+        Err(error) => {
+            scaffold.restore(topo);
+            return Err(error);
+        }
+    };
     let merge = BlendFaceOrigins {
-        survived: history.modified,
+        survived: history.modified.clone(),
         ..BlendFaceOrigins::default()
     };
-    result.face_origins = result
+    let Some(mut origins) = result
         .face_origins
         .as_ref()
-        .and_then(|origins| merge.then(origins));
-    validate_complete_blend(
+        .and_then(|origins| merge.then(origins))
+    else {
+        scaffold.restore(topo);
+        return Ok(None);
+    };
+    trace_merged_pieces(&mut origins, &history.modified, &adjacency, edges);
+    result.face_origins = Some(origins);
+    if let Err(error) = validate_complete_blend(
         topo,
         "fillet",
         solid,
         &result,
         edges,
         BlendSize::Fillet { radius },
-    )?;
+    ) {
+        scaffold.restore(topo);
+        return Err(error);
+    }
+    drop(scaffold);
+    // Retire the private merged body and the retry's intermediates; the
+    // result keeps every entity it shares with them.
+    let made: Vec<SolidId> = topo
+        .solids()
+        .iter()
+        .map(|(id, _)| id)
+        .filter(|id| *id != result.solid && !live_before.contains(id))
+        .collect();
+    for scratch in made {
+        if let Err(error) = topo.delete_solid(scratch) {
+            log::debug!("fillet_on_merged_boss: scratch solid left in the arena: {error}");
+        }
+    }
     Ok(Some(result))
+}
+
+/// Whether a selected edge runs on, past one of its ends, into an edge that
+/// is not selected but lies on the same line or circle between the same two
+/// faces of the merged body: the selection stops partway along an edge the
+/// boolean cut in pieces.
+fn stops_partway(
+    topo: &Topology,
+    merged: &remus_topology::adjacency::AdjacencyIndex,
+    edges: &[EdgeId],
+) -> Result<bool, OperationsError> {
+    let mut at_vertex: DetHashMap<usize, Vec<EdgeId>> = DetHashMap::default();
+    for (edge, _) in merged.edge_faces_iter() {
+        let data = topo.edge(edge)?;
+        for vertex in [data.start(), data.end()] {
+            at_vertex.entry(vertex.index()).or_default().push(edge);
+        }
+    }
+    let pair = |edge: EdgeId| {
+        let mut faces = merged.faces_for_edge(edge).to_vec();
+        faces.compact_sort_unstable_by_key(|face| face.index());
+        faces
+    };
+    for &edge in edges {
+        let data = topo.edge(edge)?;
+        let faces = pair(edge);
+        for vertex in [data.start(), data.end()] {
+            for &other in at_vertex
+                .get(&vertex.index())
+                .map_or(&[][..], Vec::as_slice)
+            {
+                if other != edge
+                    && !edges.contains(&other)
+                    && pair(other) == faces
+                    && same_carrier(topo, edge, other)?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether two edges lie on one line or one circle.
+fn same_carrier(topo: &Topology, a: EdgeId, b: EdgeId) -> Result<bool, OperationsError> {
+    let tolerance = remus_math::tolerance::Tolerance::new().linear * 100.0;
+    let (ea, eb) = (topo.edge(a)?, topo.edge(b)?);
+    Ok(match (ea.curve(), eb.curve()) {
+        (EdgeCurve::Line, EdgeCurve::Line) => {
+            let p = topo.vertex(ea.start())?.point();
+            let q = topo.vertex(ea.end())?.point();
+            let Ok(along) = (q - p).normalize() else {
+                return Ok(false);
+            };
+            let mut on = true;
+            for vertex in [eb.start(), eb.end()] {
+                let d = topo.vertex(vertex)?.point() - p;
+                on &= (d - along * d.dot(along)).length() <= tolerance;
+            }
+            on
+        }
+        (EdgeCurve::Circle(ca), EdgeCurve::Circle(cb)) => {
+            (ca.center() - cb.center()).length() <= tolerance
+                && (ca.radius() - cb.radius()).abs() <= tolerance
+                && ca.normal().cross(cb.normal()).length() <= 1e-9
+        }
+        _ => false,
+    })
+}
+
+/// Trace the faces a merged-boss retry built back to the boss pieces they
+/// really meet.
+///
+/// Composed through the merge, a face built on the merged boss names every
+/// piece the merge consumed, including pieces nowhere near it. Each built
+/// face keeps, of each merged group, the pieces that border a selected edge
+/// whose other face is among its own sources (a band's run lies between its
+/// support and those pieces); failing that, the group's pieces that border
+/// any selected edge; failing that, the group's pieces it names.
+fn trace_merged_pieces(
+    origins: &mut BlendFaceOrigins,
+    modified: &[(FaceId, FaceId)],
+    adjacency: &remus_topology::adjacency::AdjacencyIndex,
+    edges: &[EdgeId],
+) {
+    let mut consumed: DetHashMap<usize, usize> = DetHashMap::default();
+    for &(from, into) in modified {
+        if from != into {
+            *consumed.entry(into.index()).or_default() += 1;
+        }
+    }
+    let group_of: DetHashMap<usize, usize> = modified
+        .iter()
+        .filter(|(from, into)| from != into && consumed.get(&into.index()) > Some(&1))
+        .map(|(from, into)| (from.index(), into.index()))
+        .collect();
+    let borders = |piece: FaceId, others: &[FaceId]| {
+        edges.iter().any(|&edge| {
+            let faces = adjacency.faces_for_edge(edge);
+            faces.contains(&piece)
+                && (others.is_empty() || faces.iter().any(|face| others.contains(face)))
+        })
+    };
+    for (_, sources) in &mut origins.created {
+        let others: Vec<FaceId> = sources
+            .iter()
+            .copied()
+            .filter(|face| !group_of.contains_key(&face.index()))
+            .collect();
+        let mut keep: DetHashSet<usize> = DetHashSet::default();
+        let mut groups: Vec<usize> = sources
+            .iter()
+            .filter_map(|face| group_of.get(&face.index()).copied())
+            .collect();
+        groups.compact_sort_unstable();
+        groups.dedup();
+        for group in groups {
+            let members: Vec<FaceId> = sources
+                .iter()
+                .copied()
+                .filter(|face| group_of.get(&face.index()) == Some(&group))
+                .collect();
+            let mut chosen: Vec<FaceId> = members
+                .iter()
+                .copied()
+                .filter(|&piece| !others.is_empty() && borders(piece, &others))
+                .collect();
+            if chosen.is_empty() {
+                chosen = members
+                    .iter()
+                    .copied()
+                    .filter(|&piece| borders(piece, &[]))
+                    .collect();
+            }
+            if chosen.is_empty() {
+                chosen = members;
+            }
+            keep.extend(chosen.iter().map(|face| face.index()));
+        }
+        sources
+            .retain(|face| !group_of.contains_key(&face.index()) || keep.contains(&face.index()));
+    }
 }
 
 /// [`fillet_cascade_attempts`] on the body as it stands: every engine and
