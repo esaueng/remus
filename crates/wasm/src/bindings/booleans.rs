@@ -2425,5 +2425,9 @@ mod box_torus_cut_tests;
 mod steinmetz_measurement_tests;
 
 #[cfg(test)]
+#[path = "tangent_cross_drill_tests.rs"]
+mod tangent_cross_drill_tests;
+
+#[cfg(test)]
 #[path = "shelled_wall_notch_tests.rs"]
 mod shelled_wall_notch_tests;

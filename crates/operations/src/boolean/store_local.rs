@@ -165,6 +165,11 @@ pub(super) fn try_store_local_boolean(
                 reason: "store-local result touches itself along a tangent line".into(),
             });
         }
+        if super::tangent_contact::result_touches_itself_at_a_point(topo, op, a, b, result, tol)? {
+            return Err(crate::OperationsError::InvalidInput {
+                reason: "store-local result touches itself at a tangent point".into(),
+            });
+        }
         Ok::<_, crate::OperationsError>(result)
     });
     match attempt {

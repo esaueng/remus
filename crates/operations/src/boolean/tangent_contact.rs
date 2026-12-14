@@ -453,3 +453,298 @@ pub(super) fn result_touches_itself_along_a_line(
     }
     Ok(false)
 }
+
+/// Sine of the angle between two cylinder axes below which they are read as
+/// too near parallel for an isolated tangent point: their contacts are lines
+/// ([`cylinder_cylinder_line`]) or are not resolved in closed form.
+const CROSSING: f64 = 1.0e-6;
+
+/// Relative bound below which the second-order model at a tangent point is
+/// read as degenerate, and the point left undecided.
+const DEGENERATE_FORM: f64 = 1.0e-9;
+
+/// A point at which a cylinder of the first operand and one of the second,
+/// with crossing axes, share a tangent plane: the walls touch there to first
+/// order. A cut leaves the shared tangent plane's material on each side of
+/// `normal` as two quadric sheets that meet at the point and nowhere near it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ContactPoint {
+    pub(super) point: Point3,
+    /// Unit normal of the shared tangent plane.
+    pub(super) normal: Vec3,
+    /// Whether `normal` points out of the first cylinder at `point`, and out
+    /// of the second.
+    outward: [bool; 2],
+    /// Unit axes of the two cylinders.
+    axes: [Vec3; 2],
+    /// Radii of the two cylinders.
+    radii: [f64; 2],
+}
+
+/// The points at which two cylinders whose axes cross are tangent.
+///
+/// The normal of a cylinder is radial, so a shared normal is square to both
+/// axes: along `n = a₁ × a₂ / |a₁ × a₂|`. The point is then `r₁` from the
+/// first axis and `r₂` from the second along `n`, at the axes' closest
+/// points, which lie `d = (o₂ − o₁)·n` apart along `n`: `s₁r₁ = d + s₂r₂`
+/// for signs `s₁, s₂`, within phase FF's relative band. `|d| = r₁ + r₂` is
+/// an external touch, `|d| = |r₁ − r₂|` an internal one (one wall inside the
+/// other but for the point).
+pub(super) fn cylinder_cylinder_points(
+    one: &CylindricalSurface,
+    two: &CylindricalSurface,
+) -> Vec<ContactPoint> {
+    let (a1, a2) = (one.axis(), two.axis());
+    if !is_unit(a1) || !is_unit(a2) {
+        return Vec::new();
+    }
+    let cross = a1.cross(a2);
+    let sine = cross.length();
+    if sine <= CROSSING {
+        return Vec::new();
+    }
+    let normal = cross * (1.0 / sine);
+    let delta = two.origin() - one.origin();
+    let t1 = delta.cross(a2).dot(cross) / (sine * sine);
+    let d = delta.dot(normal);
+    let (r1, r2) = (one.radius(), two.radius());
+    let foot = one.origin() + a1 * t1;
+    let mut points = Vec::new();
+    for s1 in [1.0_f64, -1.0] {
+        for s2 in [1.0_f64, -1.0] {
+            let residual = s1.mul_add(r1, -s2 * r2) - d;
+            if residual.abs() <= TANGENT_BAND * (r1 + r2) && t1.is_finite() {
+                points.push(ContactPoint {
+                    point: foot + normal * (s1 * r1),
+                    normal,
+                    outward: [s1 > 0.0, s2 > 0.0],
+                    axes: [a1, a2],
+                    radii: [r1, r2],
+                });
+            }
+        }
+    }
+    points
+}
+
+/// What the material of a boolean is, from whether a point is inside the
+/// first operand and the second.
+fn material(op: super::BooleanOp, first: bool, second: bool) -> bool {
+    match op {
+        super::BooleanOp::Fuse => first || second,
+        super::BooleanOp::Intersect => first && second,
+        super::BooleanOp::Cut => first && !second,
+    }
+}
+
+/// Whether the exact result of `op` touches itself at `contact`, read from
+/// the two walls' second-order shapes there (the point inside both faces and
+/// clear of every other face of either operand; see
+/// [`contact_is_isolated`]). `reversed` says, for each operand, whether its
+/// face is reversed against the cylinder's outward normal, so that its
+/// material lies outside the radius (a bore) rather than inside it.
+///
+/// On a small sphere about the point, each operand's inside is the cap below
+/// its wall, which crosses the sphere's equator (the tangent plane) at a
+/// height `−s (τ·e)² / 2r` times the radius squared, for a tangent direction
+/// `τ`, `e` square to the axis in the tangent plane and `s` the sign of the
+/// normal out of it (the inside of the radius, or its outside for a reversed
+/// face). So the sphere splits into the cap beneath both walls,
+/// the cap above both, and a band in which only the wall that crossed lower
+/// has been passed: which one changes where the quadratic form
+/// `g(τ) = h₂ − h₁` changes sign, four arcs when it is indefinite and one
+/// all round when it is definite. The result's material on the sphere is
+/// the operation of the two insides on each of those regions. The boundary
+/// is a manifold at the point exactly when the material there is one disc:
+/// one connected region with a connected complement.
+///
+/// Returns `None` (undecided) for a form too near degenerate to read, and
+/// for a point where the two insides do not overlap: walls that only touch
+/// from outside bound separate pieces, a disjoint union left alone as
+/// [`result_touches_itself_along_a_line`] leaves one.
+pub(super) fn pinched_at(
+    op: super::BooleanOp,
+    contact: &ContactPoint,
+    reversed: [bool; 2],
+) -> Option<bool> {
+    let n = contact.normal;
+    let u = contact.axes[0];
+    let v = n.cross(u);
+    // `e₁ = n × a₁ = v`; the second's square direction in the same plane.
+    let e2 = n.cross(contact.axes[1]);
+    let (e2u, e2v) = (e2.dot(u), e2.dot(v));
+    let sign = |outward: bool| if outward { 1.0 } else { -1.0 };
+    let (s1, s2) = (sign(contact.outward[0]), sign(contact.outward[1]));
+    let (k1, k2) = (0.5 / contact.radii[0], 0.5 / contact.radii[1]);
+    // g(φ) = s₁k₁ sin²φ − s₂k₂ (cos φ e₂u + sin φ e₂v)², τ = cos φ u + sin φ v.
+    let a = -s2 * k2 * e2u * e2u;
+    let b = -s2 * k2 * e2u * e2v;
+    let c = s1.mul_add(k1, -s2 * k2 * e2v * e2v);
+    let det = a.mul_add(c, -b * b);
+    let scale = k1.max(k2);
+    if det.abs() <= DEGENERATE_FORM * scale * scale {
+        return None;
+    }
+    // Inside the radius below the wall: at the sphere's bottom pole (`−n`) a
+    // cylinder's inside lies there when its normal is `n`; a reversed face's
+    // material is the outside.
+    let bottom = [
+        contact.outward[0] != reversed[0],
+        contact.outward[1] != reversed[1],
+    ];
+    let top = [!bottom[0], !bottom[1]];
+    // Where `g > 0` the first wall is crossed lower, so only it has flipped.
+    let positive = [!bottom[0], bottom[1]];
+    let negative = [bottom[0], !bottom[1]];
+    let arcs: Vec<[bool; 2]> = if det < 0.0 {
+        vec![positive, negative, positive, negative]
+    } else if a + c > 0.0 {
+        vec![positive]
+    } else {
+        vec![negative]
+    };
+    let mut states = vec![bottom, top];
+    states.extend(arcs.iter().copied());
+    if !states.iter().any(|state| state[0] && state[1]) {
+        return None;
+    }
+    let solid: Vec<bool> = states
+        .iter()
+        .map(|state| material(op, state[0], state[1]))
+        .collect();
+    // Regions 0 and 1 are the caps; each arc borders both caps and the arcs
+    // either side of it.
+    let count = arcs.len();
+    let mut adjacent = Vec::new();
+    for k in 0..count {
+        adjacent.push((0, 2 + k));
+        adjacent.push((1, 2 + k));
+        if count > 1 {
+            adjacent.push((2 + k, 2 + (k + 1) % count));
+        }
+    }
+    let components = |want: bool| -> usize {
+        let mut label: Vec<usize> = (0..solid.len()).collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &(i, j) in &adjacent {
+                if solid[i] == want && solid[j] == want && label[i] != label[j] {
+                    let low = label[i].min(label[j]);
+                    label[i] = low;
+                    label[j] = low;
+                    changed = true;
+                }
+            }
+        }
+        let mut roots: Vec<usize> = (0..solid.len())
+            .filter(|&i| solid[i] == want)
+            .map(|i| label[i])
+            .collect();
+        roots.compact_sort_unstable();
+        roots.dedup();
+        roots.len()
+    };
+    let (inside, outside) = (components(true), components(false));
+    Some(inside > 0 && outside > 0 && (inside > 1 || outside > 1))
+}
+
+/// Whether `contact` lies inside `first` (a face of the first operand) and
+/// `second` (one of the second), farther than `margin` from every edge that
+/// bounds either, and farther than `margin` from every other face of both
+/// operands: near it, the operands are those two walls alone. `false` when
+/// any of it is undecided.
+fn contact_is_isolated(
+    topo: &Topology,
+    operands: [(SolidId, FaceId); 2],
+    contact: &ContactPoint,
+    margin: f64,
+    tol: f64,
+) -> Result<bool, crate::OperationsError> {
+    for (solid, face) in operands {
+        let edges = bounding_edges(topo, face)?;
+        if !strictly_inside(topo, face, &edges, contact.point, margin, tol) {
+            return Ok(false);
+        }
+        for other in remus_topology::explorer::solid_faces(topo, solid)? {
+            if other == face {
+                continue;
+            }
+            match remus_check::distance::point_to_face(topo, contact.point, other) {
+                Ok(Some((distance, _))) if distance > margin => {}
+                _ => return Ok(false),
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the exact result of `op` on `a` and `b` touches itself at a point
+/// where a cylinder wall of `a` and one of `b` are tangent, and `result` is
+/// one piece (#2375).
+///
+/// A drill internally tangent to a bar (`r₁ − r₂` from its axis, the axes
+/// crossing) cuts a body whose two sides meet at that point and nowhere near
+/// it: the boundary touches itself there. Each wall's section loop passes
+/// through the point, so the built result can keep a vertex-free neck there
+/// that every edge-based check passes and a display mesh welds into
+/// non-manifold edges. The verdict comes from the operands alone
+/// ([`pinched_at`]), so it does not depend on how the result's edges meet at
+/// the point. Pieces that touch at the point are left alone (a cross-drill
+/// of equal radii, whose ellipses meet where the walls are tangent, severs
+/// the shaft into two pieces).
+///
+/// # Errors
+///
+/// Returns an error for a failed topology lookup.
+pub(super) fn result_touches_itself_at_a_point(
+    topo: &Topology,
+    op: super::BooleanOp,
+    a: SolidId,
+    b: SolidId,
+    result: SolidId,
+    tolerance: Tolerance,
+) -> Result<bool, crate::OperationsError> {
+    let cylinders = |solid: SolidId| -> Result<Vec<FaceId>, crate::OperationsError> {
+        let mut faces = Vec::new();
+        for face in remus_topology::explorer::solid_faces(topo, solid)? {
+            if as_cylinder(topo.face(face)?.surface()).is_some() {
+                faces.push(face);
+            }
+        }
+        Ok(faces)
+    };
+    let (of_a, of_b) = (cylinders(a)?, cylinders(b)?);
+    if of_a.is_empty() || of_b.is_empty() {
+        return Ok(false);
+    }
+    let tol = tolerance.linear;
+    let margin = MARGIN_TOLERANCES * tol;
+    for &first in &of_a {
+        for &second in &of_b {
+            let (Some(one), Some(two)) = (
+                as_cylinder(topo.face(first)?.surface()),
+                as_cylinder(topo.face(second)?.surface()),
+            ) else {
+                continue;
+            };
+            let reversed = [
+                topo.face(first)?.is_reversed(),
+                topo.face(second)?.is_reversed(),
+            ];
+            for contact in cylinder_cylinder_points(one, two) {
+                if pinched_at(op, &contact, reversed) == Some(true)
+                    && contact_is_isolated(topo, [(a, first), (b, second)], &contact, margin, tol)?
+                    && super::assembly::face_components(topo, result).len() == 1
+                {
+                    log::debug!(
+                        "boolean result touches itself at the tangent point {:?}",
+                        contact.point
+                    );
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}

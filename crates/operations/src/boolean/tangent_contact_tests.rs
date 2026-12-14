@@ -16,7 +16,9 @@ use remus_topology::Topology;
 use remus_topology::face::FaceSurface;
 use remus_topology::solid::SolidId;
 
-use super::tangent_contact::{result_touches_itself_along_a_line, tangent_line};
+use super::tangent_contact::{
+    cylinder_cylinder_points, pinched_at, result_touches_itself_along_a_line, tangent_line,
+};
 use super::{BooleanOp, boolean};
 use crate::copy::copy_and_transform_solid;
 use crate::primitives::{make_box, make_cylinder};
@@ -212,4 +214,121 @@ fn a_hole_tangent_to_an_earlier_hole_is_refused() {
         (volume - expected).abs() < 0.01,
         "two clear holes: volume {volume:.4}, expected {expected:.4}"
     );
+}
+
+/// A cylinder of `radius` along `axis` through `origin`.
+fn wall(origin: Point3, axis: Vec3, radius: f64) -> CylindricalSurface {
+    CylindricalSurface::new(origin, axis, radius).unwrap()
+}
+
+/// The #2375 bar (radius 10 along x) and a radius-`r` drill along z at
+/// `y = offset`.
+fn bar_and_drill(r: f64, offset: f64) -> (CylindricalSurface, CylindricalSurface) {
+    (
+        wall(Point3::new(-30.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), 10.0),
+        wall(Point3::new(0.0, offset, -30.0), Vec3::new(0.0, 0.0, 1.0), r),
+    )
+}
+
+/// The radius-7 drill 3 off the bar's axis touches its wall from inside at
+/// `(0, 10, 0)` only. Near the point the drill lies under the bar's wall
+/// along x (a sliver of bar either side) and pokes out of it along z, so
+/// the cut leaves two wedges of material meeting at the point: pinched. The
+/// intersection (inside both) and the union (inside either) are one disc
+/// of material there. Taking the drill's complement (a reversed face) turns
+/// the cut into the intersection and back.
+#[test]
+fn an_internally_tangent_drill_pinches_only_the_cut() {
+    let (bar, drill) = bar_and_drill(7.0, 3.0);
+    let points = cylinder_cylinder_points(&bar, &drill);
+    assert_eq!(points.len(), 1, "{points:?}");
+    let contact = points[0];
+    assert!(
+        (contact.point - Point3::new(0.0, 10.0, 0.0)).length() < 1e-12,
+        "{contact:?}"
+    );
+    assert!(contact.normal.dot(Vec3::new(0.0, 1.0, 0.0)).abs() > 1.0 - 1e-12);
+
+    let plain = [false, false];
+    assert_eq!(pinched_at(BooleanOp::Cut, &contact, plain), Some(true));
+    assert_eq!(
+        pinched_at(BooleanOp::Intersect, &contact, plain),
+        Some(false)
+    );
+    assert_eq!(pinched_at(BooleanOp::Fuse, &contact, plain), Some(false));
+
+    // A ∖ B = A ∩ B̄ and A ∩ B = A ∖ B̄.
+    let bore = [false, true];
+    assert_eq!(pinched_at(BooleanOp::Intersect, &contact, bore), Some(true));
+    assert_eq!(pinched_at(BooleanOp::Cut, &contact, bore), Some(false));
+    // A boundary pinches exactly where its complement's does: Ā ∪ B̄ and
+    // Ā ∩ B̄ are the complements of A ∩ B and A ∪ B, and Ā ∖ B̄ = B ∖ A.
+    let both = [true, true];
+    assert_eq!(pinched_at(BooleanOp::Fuse, &contact, both), Some(false));
+    assert_eq!(
+        pinched_at(BooleanOp::Intersect, &contact, both),
+        Some(false)
+    );
+    assert_eq!(
+        pinched_at(BooleanOp::Cut, &contact, both),
+        pinched_at(
+            BooleanOp::Cut,
+            &cylinder_cylinder_points(&drill, &bar)[0],
+            plain
+        ),
+    );
+}
+
+/// The operands swapped: along z the drill rises out of the bar, along x
+/// it stays under the bar's wall, so the drill less the bar keeps two
+/// wedges of drill meeting at the point. They are the drill's two ends, two
+/// pieces, which the gate leaves alone ([`result_touches_itself_at_a_point`]
+/// counts the result's pieces).
+///
+/// [`result_touches_itself_at_a_point`]: super::tangent_contact::result_touches_itself_at_a_point
+#[test]
+fn the_drill_less_the_bar_meets_itself_at_the_point() {
+    let (bar, drill) = bar_and_drill(7.0, 3.0);
+    let points = cylinder_cylinder_points(&drill, &bar);
+    assert_eq!(points.len(), 1, "{points:?}");
+    assert_eq!(
+        pinched_at(BooleanOp::Cut, &points[0], [false, false]),
+        Some(true)
+    );
+    assert_eq!(
+        pinched_at(BooleanOp::Intersect, &points[0], [false, false]),
+        Some(false)
+    );
+}
+
+/// A drill touching the bar from outside: the insides do not overlap at the
+/// point, so the point is left alone (the operands are separate pieces).
+#[test]
+fn walls_touching_from_outside_are_undecided() {
+    let (bar, drill) = bar_and_drill(2.0, 12.0);
+    let points = cylinder_cylinder_points(&bar, &drill);
+    assert_eq!(points.len(), 1, "{points:?}");
+    assert!(
+        (points[0].point - Point3::new(0.0, 10.0, 0.0)).length() < 1e-12,
+        "{points:?}"
+    );
+    for op in [BooleanOp::Cut, BooleanOp::Intersect, BooleanOp::Fuse] {
+        assert_eq!(pinched_at(op, &points[0], [false, false]), None, "{op:?}");
+    }
+}
+
+/// Off the tangency by more than the band, and with parallel axes, there is
+/// no tangent point.
+#[test]
+fn no_tangent_point_off_the_contact_or_for_parallel_axes() {
+    for offset in [3.0 - 1e-6, 3.0 + 1e-6, 2.0] {
+        let (bar, drill) = bar_and_drill(7.0, offset);
+        assert!(
+            cylinder_cylinder_points(&bar, &drill).is_empty(),
+            "offset {offset}"
+        );
+    }
+    let along = wall(Point3::new(0.0, 3.0, 0.0), Vec3::new(1.0, 0.0, 0.0), 7.0);
+    let (bar, _) = bar_and_drill(7.0, 3.0);
+    assert!(cylinder_cylinder_points(&bar, &along).is_empty());
 }

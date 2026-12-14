@@ -223,21 +223,26 @@ fn exact_result_is_acceptable(
                 && (op != BooleanOp::Intersect
                     || intersect_multi_region_semantically_safe(topo, result, a, b, tol))))
         && material.agree(topo, op, a, b, &[result], tol)
-        && free_of_tangent_line_contact(topo, a, b, result, tol)
+        && free_of_tangent_line_contact(topo, op, a, b, result, tol)
 }
 
 /// Whether `result` keeps no line along which a face of `a` is tangent to a
-/// face of `b` inside two faces of one piece (see [`tangent_contact`]): such
-/// a boundary touches itself and is not a solid. A failed lookup accepts;
-/// the structural gates beside this one own malformed topology.
+/// face of `b` inside two faces of one piece, and is one piece touching
+/// itself at no point where a cylinder wall of `a` is tangent to one of `b`
+/// (see [`tangent_contact`]): such a boundary touches itself and is not a
+/// solid. A failed lookup accepts; the structural gates beside this one own
+/// malformed topology.
 fn free_of_tangent_line_contact(
     topo: &Topology,
+    op: BooleanOp,
     a: SolidId,
     b: SolidId,
     result: SolidId,
     tol: remus_math::tolerance::Tolerance,
 ) -> bool {
     !tangent_contact::result_touches_itself_along_a_line(topo, a, b, result, tol).unwrap_or(false)
+        && !tangent_contact::result_touches_itself_at_a_point(topo, op, a, b, result, tol)
+            .unwrap_or(false)
 }
 
 /// Refuse an otherwise accepted exact result that fails
@@ -253,15 +258,16 @@ fn free_of_tangent_line_contact(
 /// reports for a welded contact.
 fn refuse_tangent_line_contact(
     topo: &Topology,
+    op: BooleanOp,
     a: SolidId,
     b: SolidId,
     result: SolidId,
     context: &remus_math::context::OperationContext,
 ) -> Result<(), crate::OperationsError> {
-    if free_of_tangent_line_contact(topo, a, b, result, context.tolerance) {
+    if free_of_tangent_line_contact(topo, op, a, b, result, context.tolerance) {
         return Ok(());
     }
-    log::warn!("exact boolean result refused: its boundary touches itself along a tangent line");
+    log::warn!("exact boolean result refused: its boundary touches itself at a tangent contact");
     Err(match context.fallback {
         remus_math::context::FallbackPolicy::ExactOnly => {
             crate::OperationsError::ExactOnlyUnattainable
@@ -1849,7 +1855,7 @@ fn boolean_with_context_impl(
                     && validate_boolean_result_with_tolerance(topo, result, tol).is_ok()
                     && material_ok(topo)
                 {
-                    refuse_tangent_line_contact(topo, a, b, result, context)?;
+                    refuse_tangent_line_contact(topo, op, a, b, result, context)?;
                     log::info!(
                         "GFA boolean succeeded in {:.1}ms ({result_faces} faces)",
                         timer_elapsed_ms(gfa_start)
@@ -1954,7 +1960,7 @@ fn boolean_with_context_impl(
                     && validate_boolean_result_with_tolerance(topo, result, tol).is_ok()
                     && material_ok(topo)
                 {
-                    refuse_tangent_line_contact(topo, a, b, result, context)?;
+                    refuse_tangent_line_contact(topo, op, a, b, result, context)?;
                     log::info!(
                         "GFA multi-region succeeded in {:.1}ms ({result_faces} faces, {components} pieces)",
                         timer_elapsed_ms(gfa_start)
