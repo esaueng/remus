@@ -106,6 +106,13 @@ from a lower layer to a higher one.**
 - Geometry claims need ground truth: verify volumes, watertightness, and
   manifoldness, not just "it didn't error".
 
+## Website and demo
+
+The [Remus website and demo](https://remuskernel.com/#demo) are maintained
+separately from the kernel. For display or interaction problems, [open an
+issue here](https://github.com/esaueng/remus/issues/new) with your browser,
+the steps to reproduce the problem and any demo dimensions you changed.
+
 ## Security
 
 Report vulnerabilities privately — see [SECURITY.md](./SECURITY.md). Please
