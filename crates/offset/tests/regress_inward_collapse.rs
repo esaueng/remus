@@ -630,3 +630,96 @@ fn tilted_cap_spacing_uses_the_carriers_even_with_a_tolerant_rim() {
         }
     }
 }
+
+fn tilted_cavity(topo: &mut Topology, slope: f64, dz: f64) -> SolidId {
+    let outer = make_box(topo, 20.0, 20.0, 20.0).unwrap();
+    transform_solid(topo, outer, &Mat4::translation(-10.0, -10.0, -10.0)).unwrap();
+    let hole = tilted_cap(topo, slope, dz);
+    let shell = topo.solid(hole).unwrap().outer_shell();
+    for face in remus_topology::explorer::solid_faces(topo, hole).unwrap() {
+        let face = topo.face_mut(face).unwrap();
+        face.set_reversed(!face.is_reversed());
+    }
+    topo.solid_mut(outer).unwrap().add_inner_shell(shell);
+    outer
+}
+
+/// The same disk shrinks when a positive offset grows material around it.
+/// A cavity cannot keep both whole rims after the first local contact.
+#[test]
+fn tilted_cavity_predicts_and_refuses_cap_contact_before_reconstruction() {
+    use remus_offset::{ShellInterferenceKind, predict_shell_interference};
+
+    let slope = 0.0001_f64;
+    let factor = slope.hypot(1.0);
+    let first = (2.0 - 3.0 * slope) / (1.0 + factor - slope);
+    let last = (2.0 + 3.0 * slope) / (1.0 + factor + slope);
+    let linear = OffsetOptions::default().tolerance.linear;
+    for dz in [-0.0009, 0.0, 0.0009] {
+        let mut topo = Topology::new();
+        let solid = tilted_cavity(&mut topo, slope, dz);
+        assert!(validate_solid(&topo, solid).unwrap().is_valid());
+        let cavity = topo.solid(solid).unwrap().inner_shells()[0];
+        let before = format!("{:?}", topo.to_image());
+        // First contact, partial crossing, last contact and full collapse.
+        for d in [first, 0.99991, 1.0, last, 1.00011] {
+            let predicted = predict_shell_interference(&topo, solid, d, linear)
+                .unwrap()
+                .expect("the two cap rims cannot both survive");
+            assert_eq!(predicted.kind, ShellInterferenceKind::CavityCollapse);
+            assert_eq!(predicted.shell, cavity.index());
+            assert_eq!(predicted.other_shell, None);
+            let available = 2.0 - slope * (3.0 - d);
+            assert!((predicted.available.unwrap() - available).abs() < 1e-12);
+            assert!((predicted.required - (1.0 + factor) * d).abs() < 1e-12);
+            for mapped in [false, true] {
+                let err = run(&mut topo, solid, d, OffsetOptions::default(), mapped).unwrap_err();
+                assert_eq!(err.refusal_kind(), RefusalKind::Limit);
+                assert!(
+                    matches!(err, OffsetError::ShellInterference(found) if found == predicted),
+                    "{err:?}"
+                );
+                assert_eq!(format!("{:?}", topo.to_image()), before);
+            }
+        }
+
+        let d = 0.9998;
+        assert_eq!(
+            predict_shell_interference(&topo, solid, d, linear).unwrap(),
+            None
+        );
+        let height = 2.0 - (1.0 + factor) * d;
+        let void = PI * (3.0 - d).powi(2) * height;
+        for mapped in [false, true] {
+            let result = run(&mut topo, solid, d, OffsetOptions::default(), mapped).unwrap();
+            let shells = topo.solid(result).unwrap().inner_shells();
+            assert_eq!(shells.len(), 1);
+            // Measure the small void directly from its carriers. Taking
+            // the difference of two large integrated volumes would hide
+            // errors at the scale of the cavity.
+            let mut cap_heights = Vec::new();
+            let mut radius = None;
+            for &id in topo.shell(shells[0]).unwrap().faces() {
+                use remus_topology::face::FaceSurface;
+                let surface = topo.face(id).unwrap().surface();
+                if let FaceSurface::Plane { normal, d } = surface {
+                    cap_heights.push(d / normal.z());
+                } else if let FaceSurface::Cylinder(wall) = surface {
+                    radius = Some(wall.radius());
+                }
+            }
+            assert_eq!(cap_heights.len(), 2);
+            let removed = PI * radius.unwrap().powi(2) * (cap_heights[0] - cap_heights[1]).abs();
+            assert!((removed - void).abs() < 1e-8 * void, "{removed} vs {void}");
+            check_material(
+                &topo,
+                result,
+                1.0,
+                Mat4::identity(),
+                (20.0 + 2.0 * d).powi(3) - void,
+                [-1.5, 0.0, d + 0.0003],
+                &[[-1.5, 0.0, d + 0.0001], [1.5, 0.0, d + 0.0003]],
+            );
+        }
+    }
+}

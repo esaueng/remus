@@ -377,6 +377,7 @@ fn outward_plane(topo: &Topology, face_id: FaceId) -> Result<Option<(Vec3, f64)>
 /// are the centre value plus and minus the radius times that part's norm.
 fn cylinder_section_support(
     wall: &CylindricalSurface,
+    radius: f64,
     (m, d): (Vec3, f64),
     n: Vec3,
 ) -> Option<(f64, f64)> {
@@ -387,7 +388,7 @@ fn cylinder_section_support(
     let origin = vec(wall.origin());
     let ratio = n.dot(wall.axis()) / axial;
     let centre = n.dot(origin) + ratio * (d - m.dot(origin));
-    let reach = wall.radius() * (n - m * ratio).length();
+    let reach = radius * (n - m * ratio).length();
     Some((centre - reach, centre + reach))
 }
 
@@ -450,7 +451,7 @@ pub fn shell_slab_thickness(topo: &Topology, shell: ShellId) -> Result<Option<f6
     for n in directions {
         let mut interval = None;
         for &(wall, plane) in &sections {
-            if let Some((lo, hi)) = cylinder_section_support(wall, plane, n) {
+            if let Some((lo, hi)) = cylinder_section_support(wall, wall.radius(), plane, n) {
                 widen(&mut interval, lo, hi);
             }
         }
@@ -489,65 +490,95 @@ pub fn shell_slab_thickness(topo: &Topology, shell: ShellId) -> Result<Option<f6
     Ok(thickness)
 }
 
-/// A slab bounds the *source* width. On a capped cylinder the radius
-/// also shrinks, so tilted caps can cross even before that bound closes.
-/// Test the translated first rim against the other cap's inward half-space.
-/// The extrema over the whole offset disk are attained on the rim.
+/// Separation along the cylinder's rulings, over the reduced disk.
+/// Both caps move towards each other by a combined `required` distance.
+struct CapClearance {
+    face: FaceId,
+    rim: EdgeId,
+    minimum: f64,
+    maximum: f64,
+    required: f64,
+}
+
+/// A slab bounds the *source* width. As the radius shrinks, tilted caps
+/// can cross before that slab closes. Measure the two extreme separations
+/// on the new rim. Read the source carriers so prediction and construction
+/// can share this check before allocating any topology.
+fn shrinking_cylinder_caps(
+    topo: &Topology,
+    shell: ShellId,
+    distance: f64,
+) -> Result<Option<CapClearance>, OffsetError> {
+    let faces = topo.shell(shell)?.faces();
+    if faces.len() != 3 {
+        return Ok(None);
+    }
+    // An inward offset shrinks the outer shell. An outward offset shrinks
+    // a cavity, whose material normals point into the region being shrunk.
+    let cavity = distance > 0.0;
+    let inset = distance.abs();
+    let mut cylinder = None;
+    let mut caps = Vec::new();
+    for &face in faces {
+        let source = topo.face(face)?;
+        let reversed = source.is_reversed() != cavity;
+        if let FaceSurface::Cylinder(wall) = source.surface() {
+            if reversed || wall.radius() <= inset {
+                return Ok(None);
+            }
+            cylinder = Some(wall);
+        } else if let FaceSurface::Plane { normal, d } = source.surface() {
+            // A wedge may already have an edge shared by its two planes.
+            // The whole-disk test is only for two complete cap rims.
+            let &[rim] = face_edges(topo, face)?.as_slice() else {
+                return Ok(None);
+            };
+            let edge = topo.edge(rim)?;
+            if edge.start() != edge.end() {
+                return Ok(None);
+            }
+            let sign = if reversed { -1.0 } else { 1.0 };
+            caps.push((face, rim, *normal * sign, *d * sign));
+        }
+    }
+    let (Some(wall), &[(face, rim, m, d), (_, _, n, bound)]) = (cylinder, caps.as_slice()) else {
+        return Ok(None);
+    };
+    let along_m = m.dot(wall.axis());
+    let along_n = n.dot(wall.axis());
+    if along_m * along_n >= 0.0 {
+        return Ok(None);
+    }
+    let Some((lo, hi)) = cylinder_section_support(wall, wall.radius() - inset, (m, d), n) else {
+        return Ok(None);
+    };
+    // Project the first rim onto the second normal, then convert both
+    // clearances and cap travel to model units along a ruling.
+    Ok(Some(CapClearance {
+        face,
+        rim,
+        minimum: (bound - hi) / along_n.abs(),
+        maximum: (bound - lo) / along_n.abs(),
+        required: inset / along_m.abs() + inset / along_n.abs(),
+    }))
+}
+
 pub(crate) fn check_cylinder_caps(
     topo: &Topology,
     shell: ShellId,
     data: &crate::data::OffsetData,
 ) -> Result<(), OffsetError> {
-    let faces = topo.shell(shell)?.faces();
-    if faces.len() != 3 {
-        return Ok(());
-    }
-    let mut cylinder = None;
-    let mut caps = Vec::new();
-    for &face in faces {
-        let Some(offset) = data.offset_faces.get(&face) else {
-            return Ok(());
-        };
-        let reversed = topo.face(face)?.is_reversed();
-        if let FaceSurface::Cylinder(wall) = &offset.surface {
-            if reversed {
-                return Ok(());
-            }
-            cylinder = Some(wall);
-        } else if let FaceSurface::Plane { normal, d } = offset.surface {
-            // A wedge may already have an edge shared by its two planes.
-            // The whole-disk test is only for two complete cap rims.
-            let &[rim] = face_edges(topo, face)?.as_slice() else {
-                return Ok(());
-            };
-            let edge = topo.edge(rim)?;
-            if edge.start() != edge.end() {
-                return Ok(());
-            }
-            let sign = if reversed { -1.0 } else { 1.0 };
-            caps.push((face, rim, normal * sign, d * sign));
-        }
-    }
-    let (Some(wall), &[(face, rim, m, d), (_, _, n, bound)]) = (cylinder, caps.as_slice()) else {
+    let Some(caps) = shrinking_cylinder_caps(topo, shell, data.distance)? else {
         return Ok(());
     };
-    if m.dot(wall.axis()) * n.dot(wall.axis()) >= 0.0 {
-        return Ok(());
-    }
-    let Some((lo, hi)) = cylinder_section_support(wall, (m, d), n) else {
-        return Ok(());
-    };
-    // Compare the gap along a ruling in model units, independently of
-    // which cap was first in the shell.
-    let projected_tolerance = data.options.tolerance.linear * n.dot(wall.axis()).abs();
-    if bound - lo <= projected_tolerance {
+    if caps.maximum - caps.required <= data.options.tolerance.linear {
         return Err(OffsetError::CollapsedSolid);
     }
-    if bound - hi <= projected_tolerance {
+    if caps.minimum - caps.required <= data.options.tolerance.linear {
         return Err(OffsetError::TopologyChange {
             kind: crate::RefusalKind::Limit,
-            face: Some(face),
-            edge: Some(rim),
+            face: Some(caps.face),
+            edge: Some(caps.rim),
             reason: "inward offset makes the cylinder caps meet along the rim".into(),
         });
     }
@@ -661,7 +692,8 @@ fn signed_edge_length(
 ///
 /// - Outward (`distance > 0`): a cavity whose certified thickness
 ///   ([`shell_slab_thickness`], or its extent along a world axis) does not
-///   exceed `2 * distance` passes through itself.
+///   exceed `2 * distance` passes through itself. Tilted cylinder caps
+///   can also meet on the shrinking rim before those widths close.
 /// - Inward (`distance < 0`): each wall closes by `2 * |distance|`, so a
 ///   cavity nearer than that to the outer shell's extent, or to another
 ///   cavity's, is refused. Extents are boxes, so this side can refuse a pair
@@ -699,20 +731,12 @@ pub fn predict_shell_interference(
     }
 
     if distance > 0.0 {
-        let required = 2.0 * distance;
         for (&shell, extent) in cavities.iter().zip(&extents) {
             let spans = (extent.max.x() - extent.min.x())
                 .min(extent.max.y() - extent.min.y())
                 .min(extent.max.z() - extent.min.z());
-            let available = shell_slab_thickness(topo, shell)?.map_or(spans, |t| t.min(spans));
-            if available <= required + floor {
-                return Ok(Some(ShellInterference {
-                    kind: ShellInterferenceKind::CavityCollapse,
-                    shell: shell.index(),
-                    other_shell: None,
-                    available: Some(available),
-                    required,
-                }));
+            if let Some(found) = cavity_collapse(topo, shell, distance, floor, Some(spans))? {
+                return Ok(Some(found));
             }
         }
         return Ok(None);
@@ -760,9 +784,41 @@ pub fn predict_shell_interference(
     Ok(None)
 }
 
-/// A cavity's slab collapse under an outward offset, for the engine's own
-/// input check (the direction-independent part of
-/// [`predict_shell_interference`]).
+/// When even one ruling closes, the cavity can no longer retain both
+/// complete rims. Report the limiting source clearance and the combined
+/// travel along that ruling, in the same units.
+fn cavity_collapse(
+    topo: &Topology,
+    shell: ShellId,
+    distance: f64,
+    floor: f64,
+    axis_span: Option<f64>,
+) -> Result<Option<ShellInterference>, OffsetError> {
+    let collapse = |available, required| ShellInterference {
+        kind: ShellInterferenceKind::CavityCollapse,
+        shell: shell.index(),
+        other_shell: None,
+        available: Some(available),
+        required,
+    };
+    let width = shell_slab_thickness(topo, shell)?
+        .into_iter()
+        .chain(axis_span)
+        .reduce(f64::min);
+    if let Some(width) = width
+        && width <= 2.0 * distance + floor
+    {
+        return Ok(Some(collapse(width, 2.0 * distance)));
+    }
+    if let Some(caps) = shrinking_cylinder_caps(topo, shell, distance)?
+        && caps.minimum - caps.required <= floor
+    {
+        return Ok(Some(collapse(caps.minimum, caps.required)));
+    }
+    Ok(None)
+}
+
+/// The engine has already checked the world-axis spans for survival.
 pub(crate) fn certified_cavity_collapse(
     topo: &Topology,
     solid: SolidId,
@@ -772,19 +828,9 @@ pub(crate) fn certified_cavity_collapse(
     if distance <= 0.0 {
         return Ok(None);
     }
-    let required = 2.0 * distance;
     for &shell in topo.solid(solid)?.inner_shells() {
-        let Some(available) = shell_slab_thickness(topo, shell)? else {
-            continue;
-        };
-        if available <= required + floor {
-            return Ok(Some(ShellInterference {
-                kind: ShellInterferenceKind::CavityCollapse,
-                shell: shell.index(),
-                other_shell: None,
-                available: Some(available),
-                required,
-            }));
+        if let Some(found) = cavity_collapse(topo, shell, distance, floor, None)? {
+            return Ok(Some(found));
         }
     }
     Ok(None)
