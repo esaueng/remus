@@ -17,11 +17,13 @@
 //! was stored before it became smooth) of the carrier.
 //!
 //! The shape checks alone do not make a carrier a rolling-ball corner (a
-//! quarter cone, degree-elevated to cubic in V, passes them), so every
-//! station is verified before it is snapped: the carrier's own section
+//! quarter cone, degree-elevated to cubic in V, passes them), so the
+//! carrier is verified at every station and inside every span, as densely
+//! as the fit sampled it, before it is snapped: the carrier's own section
 //! there must lie on the circle of the first section's radius through its
 //! contacts, and the carrier's normal must pass through that circle's
-//! centre at both contacts and between them. A carrier of one radius whose
+//! centre at both contacts and between them, within tolerances scaled by
+//! the target the carrier was fitted to. A carrier of one radius whose
 //! normals all meet the section centres is the pipe about those centres,
 //! the rolling ball's surface; anything else is refused.
 
@@ -31,21 +33,31 @@ use remus_math::vec::Point3;
 
 use super::refusal;
 use crate::BlendError;
+use crate::equal_radius_boss_corner::carrier_target;
 use crate::section::CircSection;
 
 /// Ruled stations a smooth carrier is read through, at least.
 const STATIONS: usize = 512;
-/// How far a verified section may lie off its rolling circle: ten times the
-/// modeling tolerance the carrier is fitted to (or its coordinates'
-/// rounding, far from the origin).
-const SECTION_TOLERANCE: f64 = 1e-6;
+/// How far a verified section may lie off its rolling circle, in targets
+/// ([`carrier_target`], the deviation the carrier was fitted to): its
+/// sampled deviation is at most half of one.
+const SECTION_TOLERANCE: f64 = 10.0;
 /// How far (sine of the angle) the carrier's normal may lean off a verified
-/// section's radius. The carrier's normal follows the true surface's to
-/// about 1e-5 (under 2e-5 on a 0.005 ball); a cone of the same contacts
-/// leans by its half angle.
+/// section's radius: this, or [`NORMAL_PER_TARGET`] targets over the
+/// radius where larger. The carrier's normal follows the true surface's to
+/// about 1e-5 near the origin (under 2e-5 on a 0.005 ball); a cone of the
+/// same contacts leans by its half angle.
 const NORMAL_TOLERANCE: f64 = 1e-3;
+/// The normal's lean allowed per target over the radius. A carrier's
+/// normal error grows with its target against its radius; an R0.005 corner
+/// fitted at (1e5, 1e5, 1e5), where rounding sets the target near 1e-6,
+/// leans by up to 1.7e-3, about 8 targets over its radius.
+const NORMAL_PER_TARGET: f64 = 40.0;
 /// Points checked across each section.
 const SECTION_SAMPLES: u32 = 8;
+/// Interior sections verified in each carrier span, as the fit samples it:
+/// a carrier exact only at its stations is refused.
+const SPAN_SAMPLES: u32 = 32;
 
 /// Whether `surface` has the smooth corner carrier's shape: degree (2, 3),
 /// three rows over a clamped `[0, 1]` U domain, unit weights on both
@@ -170,7 +182,11 @@ fn snapped(
 
 /// Refuses unless `surface`'s own section at `section.t` lies on `section`
 /// within `tolerance` and its normal passes through `section`'s centre.
-fn verify(surface: &NurbsSurface, section: &CircSection, tolerance: f64) -> Result<(), BlendError> {
+fn verify(
+    surface: &NurbsSurface,
+    section: &CircSection,
+    (tolerance, lean): (f64, f64),
+) -> Result<(), BlendError> {
     let axis = (section.p1 - section.center)
         .cross(section.p2 - section.center)
         .normalize()?;
@@ -187,7 +203,7 @@ fn verify(surface: &NurbsSurface, section: &CircSection, tolerance: f64) -> Resu
         }
         if k % 4 == 0 {
             let normal = surface.normal(u, section.t)?.normalize()?;
-            if normal.cross(offset.normalize()?).length() > NORMAL_TOLERANCE {
+            if normal.cross(offset.normalize()?).length() > lean {
                 return Err(refusal(
                     "smooth cap corner normal leaves its rolling section",
                 ));
@@ -227,14 +243,30 @@ pub(super) fn ruled_read(surface: &NurbsSurface) -> Result<Option<NurbsSurface>,
     if !radius.is_finite() || radius <= 0.0 {
         return Err(refusal("smooth cap corner has a degenerate section"));
     }
-    let scale = surface
-        .control_points()
-        .iter()
-        .flatten()
-        .fold(0.0f64, |m, p| {
-            m.max(p.x().abs()).max(p.y().abs()).max(p.z().abs())
-        });
-    let tolerance = SECTION_TOLERANCE.max(scale * 1e-10);
+    // The target the carrier was fitted to, from its exact end contacts.
+    let points = surface.control_points();
+    let n_points = points[0].len();
+    let target = carrier_target(
+        &[
+            points[0][0],
+            points[2][0],
+            points[0][n_points - 1],
+            points[2][n_points - 1],
+        ],
+        radius,
+    );
+    let limits = (
+        SECTION_TOLERANCE * target,
+        NORMAL_TOLERANCE.max(NORMAL_PER_TARGET * target / radius),
+    );
+    // Every span verified at its stations and inside, as the fit sampled it.
+    for pair in stations.windows(2) {
+        for step in 0..SPAN_SAMPLES {
+            let v = (pair[1] - pair[0]).mul_add(f64::from(step) / f64::from(SPAN_SAMPLES), pair[0]);
+            let (start, apex, end, _) = rows.at(v);
+            verify(surface, &snapped(start, apex, end, radius, v)?, limits)?;
+        }
+    }
     let spans = stations.len() - 1;
     let per_span = STATIONS.div_ceil(spans).max(1);
     let mut sections = Vec::with_capacity(spans * per_span + 1);
@@ -243,14 +275,14 @@ pub(super) fn ruled_read(surface: &NurbsSurface) -> Result<Option<NurbsSurface>,
             let v = (pair[1] - pair[0]).mul_add(step as f64 / per_span as f64, pair[0]);
             let (start, apex, end, _) = rows.at(v);
             let section = snapped(start, apex, end, radius, v)?;
-            verify(surface, &section, tolerance)?;
+            verify(surface, &section, limits)?;
             sections.push(section);
         }
     }
     let last = stations[spans];
     let (start, apex, end, _) = rows.at(last);
     let section = snapped(start, apex, end, radius, last)?;
-    verify(surface, &section, tolerance)?;
+    verify(surface, &section, limits)?;
     sections.push(section);
     let mut knots_v = Vec::with_capacity(sections.len() + 2);
     knots_v.push(sections[0].t);
@@ -280,7 +312,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use crate::equal_radius_boss_corner::{CornerFrame, smooth_carrier};
+    use crate::equal_radius_boss_corner::{CornerFrame, carrier_target, smooth_carrier};
     use remus_math::frame::Frame3;
     use remus_math::vec::Vec3;
 
@@ -335,6 +367,138 @@ mod tests {
             assert!(worst < 2e-5 * radius, "R{boss}/r{radius}: {worst}");
             assert!(ruled_read(&ruled).unwrap().is_none());
         }
+    }
+
+    /// An R0.006 boss under R0.005 rounds fitted at (1e5, 1e5, 1e5), where
+    /// coordinate rounding sets the carrier's target near 1e-6 (its sampled
+    /// deviation 3.9e-7), reads strictly: the reader derives the same
+    /// target from the carrier's end contacts and scales its limits with
+    /// it. At a fixed 1e-3 normal limit it was refused. Its normals lean
+    /// off the section radii by at most a quarter of the scaled limit.
+    #[test]
+    fn a_tiny_corner_far_from_the_origin_reads() {
+        let frame: CornerFrame =
+            Frame3::from_normal(Point3::new(1e5, 1e5, 1e5), Vec3::new(1.0, 2.0, 3.0))
+                .unwrap()
+                .into();
+        let (boss, radius) = (0.006, 0.005);
+        let carrier = smooth_carrier(frame, boss, radius).unwrap();
+        let points = carrier.control_points();
+        let n = points[0].len();
+        let target = carrier_target(
+            &[
+                points[0][0],
+                points[2][0],
+                points[0][n - 1],
+                points[2][n - 1],
+            ],
+            radius,
+        );
+        assert!(target > 9e-7 && target < 2e-6, "{target}");
+        let ruled = ruled_read(&carrier).unwrap().unwrap();
+        assert!(ruled.control_points()[0].len() > STATIONS);
+        // The carrier's own lean, measured as the reader does.
+        let rows = Rows::new(&carrier).unwrap();
+        let mut lean = 0.0f64;
+        for i in 0..=2048 {
+            let v = f64::from(i) / 2048.0;
+            let (start, apex, end, _) = rows.at(v);
+            let section = snapped(start, apex, end, radius, v).unwrap();
+            for u in [0.0, 0.5, 1.0] {
+                let normal = carrier.normal(u, v).unwrap().normalize().unwrap();
+                let radial = (carrier.evaluate(u, v) - section.center)
+                    .normalize()
+                    .unwrap();
+                lean = lean.max(normal.cross(radial).length());
+            }
+        }
+        let limit = NORMAL_TOLERANCE.max(NORMAL_PER_TARGET * target / radius);
+        assert!(
+            lean > NORMAL_TOLERANCE && lean < 0.5 * limit,
+            "lean {lean} vs {limit}"
+        );
+    }
+
+    /// A sweep that is exact only at its knots, assembled as the fit
+    /// assembles a carrier (512 cubic Hermite spans, double interior knots):
+    /// every knot holds the exact unit quarter circle at height `v`, and its
+    /// net's rate lifts it while turning it about its axis, one way at even
+    /// knots and back at odd ones. A turn about the axis keeps each knot's
+    /// section and its radial normals exact, but the span's inner columns
+    /// turn by linear extrapolation, which also scales them, so inside
+    /// each span the sections are circles of radius about 1.1. A reader
+    /// that verified the knots alone read it as radius 1.
+    #[test]
+    fn a_sweep_exact_only_at_its_knots_is_refused() {
+        type Net = [[f64; 4]; 3];
+        let spans = 512_u32;
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let step = 1.0 / f64::from(spans);
+        // The turn of a span's inner column off its knot, in radians.
+        let turn: f64 = 0.6;
+        let at = |k: u32| -> Net {
+            let v = f64::from(k) * step;
+            [[1.0, 0.0, v, 1.0], [w, w, w * v, w], [0.0, 1.0, v, 1.0]]
+        };
+        // The inner column `by` (+1 after, -1 before) the knot of span `k`.
+        let inner = |knot: u32, span: u32, by: f64| -> Net {
+            let spin = if span.is_multiple_of(2) { turn } else { -turn };
+            let mut out = at(knot);
+            for h in &mut out {
+                let (x, y) = (h[0], h[1]);
+                h[0] = spin.mul_add(-y, x);
+                h[1] = spin.mul_add(x, y);
+                h[2] = (by * step / 3.0).mul_add(h[3], h[2]);
+            }
+            out
+        };
+        let mut columns = vec![at(0)];
+        let mut knots = vec![0.0; 4];
+        for k in 0..spans {
+            columns.push(inner(k, k, 1.0));
+            columns.push(inner(k + 1, k, -1.0));
+            if k + 1 < spans {
+                let b = f64::from(k + 1) * step;
+                knots.extend([b, b]);
+            }
+        }
+        columns.push(at(spans));
+        knots.extend([1.0; 4]);
+        // A double knot stores no column: its section is the midpoint of
+        // the inner columns either side, the exact circle (the turns cancel).
+        let mut points: Vec<Vec<Point3>> = vec![Vec::new(); 3];
+        let mut weights: Vec<Vec<f64>> = vec![Vec::new(); 3];
+        for column in &columns {
+            for (row, h) in column.iter().enumerate() {
+                points[row].push(Point3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]));
+                weights[row].push(h[3]);
+            }
+        }
+        let sweep = NurbsSurface::new(
+            2,
+            3,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            knots,
+            points,
+            weights,
+        )
+        .unwrap();
+        assert!(is_smooth_carrier(&sweep));
+        let rows = Rows::new(&sweep).unwrap();
+        let mut bulge = 0.0f64;
+        for k in 0..=spans {
+            let knot = f64::from(k) * step;
+            // Exact at the knot, in position and normal.
+            let (start, apex, end, _) = rows.at(knot);
+            let section = snapped(start, apex, end, 1.0, knot).unwrap();
+            verify(&sweep, &section, (1e-9, 1e-9)).unwrap();
+            if k < spans {
+                let p = sweep.evaluate(0.5, (0.5f64).mul_add(step, knot));
+                bulge = bulge.max(p.x().hypot(p.y()) - 1.0);
+            }
+        }
+        assert!(bulge > 0.05, "{bulge}");
+        assert!(ruled_read(&sweep).is_err());
     }
 
     /// A quarter cone whose section radius runs from 1 to 1.2, its linear

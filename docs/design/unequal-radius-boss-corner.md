@@ -87,7 +87,10 @@ two between it and the target covers the gaps between samples (a grid four
 times denser in both directions finds the true maximum within 5 % of the
 sampled one on every test corner). The target is the modeling tolerance
 (1e-7), or coordinate rounding (1e-11 of the patch's own reach from the
-origin, `R + 3r` past the frame origin) where that is larger. The reach is
+origin: its end contacts' largest coordinate plus four ball radii, which
+every point of the patch stays within) where that is larger. The end
+contacts are stored exactly, so a reader derives the same target from the
+carrier alone. The reach is
 the patch's, not its edges': a round run out to x = 1e7 once loosened the
 target to 1e-4 and left the boss edge 4.2e-6 off the boss.
 
@@ -99,7 +102,7 @@ target to 1e-4 and left the boss edge 4.2e-6 off the boss.
 | R3 boss, R0.4 rounds | 514 / 33 | - / 1.7e-8 |
 | R0.2 boss, R1 rounds | 514 / 91 | - / 4.9e-8 |
 | R0.006 boss, R0.005 rounds | 514 / 17 | - / 2.5e-8 |
-| R6000 boss, R5000 rounds | 514 / 491 | - / 1.0e-7 (target 2.1e-7, rounding-floored) |
+| R6000 boss, R5000 rounds | 514 / 431 | - / 1.6e-7 (target 3.2e-7, rounding-floored) |
 
 "Before" is the ruled carrier through 514 exact sections, measured the same
 way against the pipe of the ball radius about the spine. On the R12 / R1
@@ -107,13 +110,20 @@ corner the patch now meets the boss, the seam cylinder, the round and the
 torus within 3.2e-5 degrees (before: steps of about 0.09 degrees) and its
 edges lie within 9e-8 of both faces (before: about 5e-6).
 
-A boss small against the ball bends the spine tighter than the ball (below
-a boss of about 0.155 ball radii): the pipe about it turns inside out on its
-inner side, and once that reaches the arc between the contacts the corner
-folds into its neighbouring balls (R0.01 and R0.05 bosses under R1 rounds, by
-0.017 and 0.0045). The equal-radius corner is refused there by the same fold
-test as the unequal one; the former ruled corner built it anyway. R0.1 and
-larger bosses under R1 build.
+A boss small against the ball bends the spine tighter than the ball: the
+pipe of radius `r` about a spine of curvature `k` is regular at a section
+direction `d` while `1 - r k (d . N) > 0` (`N` the spine's principal
+normal), so it folds exactly where `r k (d . N)` reaches 1 on the arc
+between the contacts. The equal-radius corner evaluates that measure in
+closed form (the spine's first and second derivatives; the arc's largest
+`d . N` is 1 when `N` lies within it, else its larger end) on 2049 points
+with a golden-section refinement beside the largest, and refuses the corner
+when it reaches 1. The threshold is a boss of about 0.0991 ball radii: R0.099
+under R1 rounds measures 1.000084 (the carrier's normal turns over between
+u = 0.3125 and 0.323 at v = 0.839) and is refused; R0.1 measures 0.999384
+and builds, its carrier's normals all on one side. The former sampled fold
+test, shared with the unequal corner, missed the R0.099 fold between its
+samples; the former ruled corner built every one.
 
 Readers of the corner: the blend group reads the carrier as a lofted
 circular-section carrier (sections off the surface, one radius to 1e-3),
@@ -124,9 +134,13 @@ stations at the carrier's own `v`, each the circle of the carrier's radius
 through its contacts there, within the ruled family's chord error (2e-5 of
 the radius) of the carrier, as the stored corner was before. The shape alone
 does not qualify a carrier (a quarter cone degree-elevated to cubic passes
-it), so every station is verified first: the carrier's own section must lie
-on that circle within 1e-6 and its normal must pass through the circle's
-centre. Cap contours are solved on the stored carrier itself, with its own
+it), so the carrier is verified first, at its stations and at 32 sections
+inside every span as the fit sampled it (a sweep exact only at its knots,
+whose sections swell to radius 1.1 between them, is refused): the carrier's
+own section must lie on the circle within ten targets, and its normal must
+pass through the circle's centre within 1e-3, or 40 targets over the
+radius where larger. Both scale with the carrier's own target, so an R0.006
+/ R0.005 corner at (1e5, 1e5, 1e5) (target 1e-6, normal lean 1.6e-3) reads. Cap contours are solved on the stored carrier itself, with its own
 normal, so the contacts lie on the face the trim cuts (solved on the ruled
 read they stood 1.7e-6 and more off it, against a tolerance of 1e-7).
 

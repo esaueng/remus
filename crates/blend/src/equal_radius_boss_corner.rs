@@ -40,6 +40,8 @@ use crate::section::CircSection;
 
 mod smooth_patch;
 
+pub use smooth_patch::carrier_target;
+
 #[derive(Clone, Copy)]
 pub struct CornerFrame {
     origin: Point3,
@@ -638,19 +640,93 @@ struct Carrier {
     seam: Option<(f64, Point3)>,
 }
 
-/// Deviation an equal-radius carrier is held to: the modeling tolerance,
-/// or the rounding of the patch's own coordinates where that is larger.
-///
-/// The reach is the patch's, not its edges': every patch point lies within
-/// `R + 3r` of the frame origin (locally `|x| <= R + r`, `|y| <= r` and
-/// `0 <= z <= 2r`), so an edge running far from the corner does not loosen
-/// the target.
+/// Deviation an equal-radius carrier is held to ([`carrier_target`]),
+/// from its exact end sections' contacts.
 fn smooth_target(frame: CornerFrame, boss_radius: f64, radius: f64) -> f64 {
-    let o = frame.origin;
-    let reach = o.x().abs().max(o.y().abs()).max(o.z().abs()) + boss_radius + 3.0 * radius;
-    remus_math::tolerance::Tolerance::new()
-        .linear
-        .max(reach * 1e-11)
+    let (first, last) = (
+        section_at(frame, boss_radius, radius, 0.0),
+        section_at(frame, boss_radius, radius, 1.0),
+    );
+    carrier_target(&[first.p1, first.p2, last.p1, last.p2], radius)
+}
+
+/// Largest `r κ (d · N)` over an equal corner's sections: `κ` the spine's
+/// curvature, `N` its principal normal, `d` a unit radius from the ball's
+/// centre to a point of the section's arc.
+///
+/// The pipe of radius `r` about a spine is regular where `1 - r κ (d · N)`
+/// is positive and turns inside out where it is negative, so the corner
+/// folds exactly when this reaches one. Each section lies in the spine's
+/// normal plane, so `d · N` over its arc peaks at one where `N` points
+/// into the arc and at the nearer contact otherwise. The spine depends only
+/// on the two radii; its curvature is taken from the closed form's first and
+/// second derivatives, the largest value located on a fine grid in `t` and
+/// refined by golden section beside it.
+fn equal_fold_measure(boss_radius: f64, radius: f64) -> f64 {
+    const GRID: u32 = 2048;
+    let r = radius;
+    let measure = |t: f64| -> f64 {
+        let w = FRAC_PI_2;
+        let (sin, cos) = ((t - 1.0) * w).sin_cos();
+        let offset = boss_radius + r;
+        let y = r.mul_add(2.0 * sin, r);
+        let z = 2.0 * r * cos;
+        let x = offset.mul_add(offset, -y * y).sqrt();
+        let (dy, dz) = (2.0 * r * cos * w, -2.0 * r * sin * w);
+        let dx = -y * dy / x;
+        let (ddy, ddz) = (-2.0 * r * sin * w * w, -2.0 * r * cos * w * w);
+        // x² + y² = (R + r)², differentiated twice.
+        let ddx = -dx.mul_add(dx, dy.mul_add(dy, y * ddy)) / x;
+        let (d1, d2) = (Vec3::new(dx, dy, dz), Vec3::new(ddx, ddy, ddz));
+        let speed = d1.length();
+        let Ok(tangent) = d1.normalize() else {
+            return f64::INFINITY;
+        };
+        let curvature = d1.cross(d2).length() / (speed * speed * speed);
+        let Ok(normal) = (d2 - tangent * d2.dot(tangent)).normalize() else {
+            // A straight stretch of spine cannot fold.
+            return 0.0;
+        };
+        let centre = Vec3::new(x, y, z);
+        let boss = boss_radius / offset;
+        let (Ok(a), Ok(b)) = (
+            (Vec3::new(x * boss, y * boss, z) - centre).normalize(),
+            (Vec3::new(x, r.mul_add(sin, r), r * cos) - centre).normalize(),
+        ) else {
+            return f64::INFINITY;
+        };
+        let turn = a.cross(b);
+        let inside = a.cross(normal).dot(turn) >= 0.0 && normal.cross(b).dot(turn) >= 0.0;
+        let along = if inside {
+            1.0
+        } else {
+            a.dot(normal).max(b.dot(normal))
+        };
+        r * curvature * along
+    };
+    let step = 1.0 / f64::from(GRID);
+    let mut best = (f64::NEG_INFINITY, 0.0);
+    for i in 0..=GRID {
+        let t = f64::from(i) * step;
+        let value = measure(t);
+        if value.is_nan() {
+            return f64::INFINITY;
+        }
+        if value > best.0 {
+            best = (value, t);
+        }
+    }
+    let (mut lo, mut hi) = ((best.1 - step).max(0.0), (best.1 + step).min(1.0));
+    let phi = 0.5 * (5.0f64.sqrt() - 1.0);
+    for _ in 0..60 {
+        let (c, d) = (hi - phi * (hi - lo), lo + phi * (hi - lo));
+        if measure(c) > measure(d) {
+            hi = d;
+        } else {
+            lo = c;
+        }
+    }
+    best.0.max(measure(f64::midpoint(lo, hi)))
 }
 
 /// The corner's carrier. Equal radii take the smooth patch (cubic Hermite
@@ -663,7 +739,7 @@ fn carrier(source: &Sources, radius: f64, seam: Option<f64>) -> Result<Carrier, 
         // A boss small against the ball bends the spine tighter than the
         // ball: the rolling-ball surface itself folds, and no patch through
         // its sections rides it.
-        if folds(&sections(frame, boss_radius, radius, 513)?) {
+        if equal_fold_measure(boss_radius, radius) >= 1.0 {
             return Err(invalid(format!(
                 "boss corner envelope folds: an R{radius} ball cannot roll round an R{boss_radius} boss"
             )));
@@ -1396,24 +1472,65 @@ mod tests {
             let sections = sections(frame.into(), 6.0, radius, 513).unwrap();
             assert!(!folds(&sections), "equal R{radius}");
         }
-        // An equal ball folds too once the boss is small against it. Below
-        // a boss of about 0.155 ball radii the spine bends tighter than the
-        // ball (3.56 over the radius on an R0.01 boss under R1) and the pipe
-        // about it turns inside out on its inner side; the corner folds
-        // once that reaches the arc between the contacts. Sampled
-        // independently, the R0.01 and R0.05 corners' arcs run 0.017 and
-        // 0.0045 into neighbouring balls; R0.1 and larger stay out.
+    }
+
+    /// An equal ball folds once the boss is small against it: the spine
+    /// bends tighter than the ball and the pipe about it turns inside out
+    /// where `r κ (d · N)` passes one. On an R1 ball that happens between
+    /// an R0.099 boss (1.000084, at t = 0.839) and an R0.1 one (0.999384);
+    /// the measure depends only on the radii' ratio. The sampled section
+    /// test missed the R0.099 fold, whose normal turns over only between
+    /// u = 0.3125 and 0.323.
+    #[test]
+    fn equal_envelopes_fold_below_a_tenth_of_the_ball() {
         for (boss, radius, fold) in [
             (0.01, 1.0, true),
             (0.05, 1.0, true),
+            (0.099, 1.0, true),
+            (0.0099, 0.1, true),
             (0.1, 1.0, false),
+            (0.11, 1.0, false),
             (0.2, 1.0, false),
-            (0.5, 1.0, false),
             (12.0, 1.0, false),
+            (6.0, 4.0, false),
             (0.006, 0.005, false),
+            (6000.0, 5000.0, false),
         ] {
-            let sections = sections(frame.into(), boss, radius, 513).unwrap();
-            assert_eq!(folds(&sections), fold, "equal R{boss}/r{radius}");
+            let measure = equal_fold_measure(boss, radius);
+            assert_eq!(measure >= 1.0, fold, "R{boss}/r{radius}: {measure}");
+        }
+        assert!((equal_fold_measure(0.099, 1.0) - 1.000_084).abs() < 1e-6);
+        assert!((equal_fold_measure(0.1, 1.0) - 0.999_384).abs() < 1e-6);
+    }
+
+    /// Independently of the measure: on the fitted R0.099 / R1 carrier the
+    /// surface normal points both with and against the ball's radius near
+    /// the shoulder (it folds); on R0.1 / R1 it keeps one side everywhere.
+    #[test]
+    fn the_fold_threshold_matches_the_carriers_own_normals() {
+        let frame =
+            Frame3::from_normal(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        for (boss, fold) in [(0.099, true), (0.1, false)] {
+            let carrier = smooth_carrier(frame.into(), boss, 1.0).unwrap();
+            let (mut with, mut against) = (0_u32, 0_u32);
+            for i in 0..=400 {
+                let v = 0.1f64.mul_add(f64::from(i) / 400.0, 0.79);
+                let centre = section_at(frame.into(), boss, 1.0, v).center;
+                for k in 1..400 {
+                    let u = f64::from(k) / 400.0;
+                    let radial = carrier.evaluate(u, v) - centre;
+                    if carrier.normal(u, v).unwrap().dot(radial) > 0.0 {
+                        with += 1;
+                    } else {
+                        against += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                with > 0 && against > 0,
+                fold,
+                "R{boss}/r1: {with} with, {against} against"
+            );
         }
     }
 

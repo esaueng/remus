@@ -58,6 +58,26 @@ const U_SAMPLES: usize = 16;
 /// Required stations closer than this to a uniform one replace it.
 const MERGE: f64 = 1e-3;
 
+/// The deviation a corner carrier between these end contacts is held to:
+/// the modeling tolerance, or the rounding of the patch's own coordinates
+/// where that is larger.
+///
+/// Every point of an equal-radius corner lies within four ball radii of its
+/// end contacts in each coordinate, so the reach is the end contacts'
+/// largest coordinate plus that: the patch's own, not its edges' (a round
+/// run out far from the corner does not loosen it). The contacts are the
+/// carrier's first and last points on its two contact rows, which the
+/// carrier stores exactly, so its readers derive the same target from the
+/// carrier alone.
+pub fn carrier_target(contacts: &[Point3; 4], radius: f64) -> f64 {
+    let reach = contacts.iter().fold(0.0f64, |m, p| {
+        m.max(p.x().abs()).max(p.y().abs()).max(p.z().abs())
+    }) + 4.0 * radius;
+    remus_math::tolerance::Tolerance::new()
+        .linear
+        .max(reach * 1e-11)
+}
+
 /// Homogeneous point `(w x, w y, w z, w)`.
 type Homogeneous = [f64; 4];
 /// A section's homogeneous control net: boss contact, apex, round contact.
@@ -396,8 +416,8 @@ mod tests {
 
     /// (boss radius, ball radius, frame origin): the issue's R12 boss under
     /// R1 rounds, the Gentle-Gecko R6 / R4, a tiny and a huge corner, and
-    /// a boss five times smaller than the ball, near the smallest whose
-    /// rolling-ball surface does not fold.
+    /// a boss five times smaller than the ball, about twice the smallest
+    /// whose rolling-ball surface does not fold.
     const CASES: [(f64, f64, [f64; 3]); 6] = [
         (12.0, 1.0, [0.0, 0.0, 23.0]),
         (6.0, 4.0, [3.0, -7.0, 2.0]),
@@ -421,9 +441,18 @@ mod tests {
         .into()
     }
 
+    /// The corner's end contacts, which its target is taken from.
+    fn contacts(boss: f64, radius: f64, origin: [f64; 3]) -> [Point3; 4] {
+        let frame = frame(origin);
+        let (first, last) = (
+            section_at(frame, boss, radius, 0.0),
+            section_at(frame, boss, radius, 1.0),
+        );
+        [first.p1, first.p2, last.p1, last.p2]
+    }
+
     fn target(boss: f64, radius: f64, origin: [f64; 3]) -> f64 {
-        let reach = origin.iter().fold(0.0f64, |m, c| m.max(c.abs())) + 2.0 * boss + 4.0 * radius;
-        1e-7f64.max(reach * 1e-11)
+        carrier_target(&contacts(boss, radius, origin), radius)
     }
 
     fn fitted(boss: f64, radius: f64, origin: [f64; 3], required: &[f64]) -> SmoothPatch {
@@ -638,6 +667,30 @@ mod tests {
                 patch.deviation
             );
             assert!(dense <= goal, "R{boss}/r{radius}: dense {dense} vs {goal}");
+        }
+    }
+
+    /// The target's reach holds: no point of the patch lies further from
+    /// the origin, in any coordinate, than the end contacts plus four ball
+    /// radii, so the target taken from the end contacts covers the rounding
+    /// of every coordinate the patch holds.
+    #[test]
+    fn the_patch_stays_within_its_targets_reach() {
+        for (boss, radius, origin) in CASES.into_iter().chain([EXTREME]) {
+            let reach = contacts(boss, radius, origin).iter().fold(0.0f64, |m, p| {
+                m.max(p.x().abs()).max(p.y().abs()).max(p.z().abs())
+            }) + 4.0 * radius;
+            let patch = fitted(boss, radius, origin, &[]);
+            let mut far = 0.0f64;
+            for j in 0..=1024 {
+                for i in 0..=16 {
+                    let p = patch
+                        .surface
+                        .evaluate(f64::from(i) / 16.0, f64::from(j) / 1024.0);
+                    far = far.max(p.x().abs()).max(p.y().abs()).max(p.z().abs());
+                }
+            }
+            assert!(far <= reach, "R{boss}/r{radius}: {far} vs {reach}");
         }
     }
 
