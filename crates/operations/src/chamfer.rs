@@ -1427,7 +1427,13 @@ fn require_clear_extension(
         // planar face is enclosed by the hull of its outer vertices.
         if let Some(poly) = polygons.get(&face.index())
             && require_line_outer_wire(topo, *face).is_ok()
-            && wedge_separated_from_polygon(&wedge, normal, poly, eps)
+            && wedge_separated_from_polygon(
+                &wedge,
+                normal,
+                poly.normal,
+                poly.positions.iter().copied(),
+                eps,
+            )
         {
             continue;
         }
@@ -1441,22 +1447,22 @@ fn require_clear_extension(
 
 /// Test separating axes in the part's frame. Every candidate has to
 /// separate *all* vertices of the two hulls by more than the linear tolerance.
-/// Missing an axis (e.g. a hull chord across a bay) only declines the bevel.
+/// An inconclusive search only declines the bevel.
 fn wedge_separated_from_polygon(
     wedge: &[Point3; 6],
     bevel: Vec3,
-    poly: &FacePolygon,
+    face_normal: Vec3,
+    vertices: impl Iterator<Item = Point3> + Clone,
     eps: f64,
 ) -> bool {
+    let differences = vertices.flat_map(|v| wedge.iter().map(move |&p| v - p));
     let separates = |direction: Vec3| {
         let Ok(axis) = direction.normalize() else {
             return false;
         };
-        [axis, -axis].into_iter().any(|axis| {
-            poly.positions
-                .iter()
-                .all(|&v| wedge.iter().all(|&p| axis.dot(v - p) > eps))
-        })
+        [axis, -axis]
+            .into_iter()
+            .any(|axis| differences.clone().all(|d| axis.dot(d) > eps))
     };
     let [start, end, a, b, c, d] = *wedge;
     let rim = end - start;
@@ -1464,7 +1470,7 @@ fn wedge_separated_from_polygon(
     // Also test the face, bevel, both supports and both (possibly skew) ends.
     if [
         rim,
-        poly.normal,
+        face_normal,
         bevel,
         rim.cross(a - start),
         rim.cross(c - start),
@@ -1476,7 +1482,9 @@ fn wedge_separated_from_polygon(
     {
         return true;
     }
-    // For a skew edge pair, neither face normal need separate the hulls.
+    // A separating axis from a skew edge pair is perpendicular to one
+    // of these nine edges. Find one candidate per edge, regardless of
+    // how many distinct directions occur in the polygon.
     let edges = [
         rim,
         b - a,
@@ -1488,10 +1496,44 @@ fn wedge_separated_from_polygon(
         d - end,
         d - b,
     ];
-    poly.positions.iter().enumerate().any(|(i, &v)| {
-        let side = poly.positions[(i + 1) % poly.positions.len()] - v;
-        edges.iter().any(|edge| separates(edge.cross(side)))
-    })
+    edges
+        .into_iter()
+        .filter_map(|edge| perpendicular_candidate(edge, differences.clone(), eps))
+        .any(separates)
+}
+
+/// In the plane normal to `edge`, each vertex difference `d` allows
+/// directions within acos(eps / |projected d|) of its projection. Measure
+/// angles from the first projection. Its open half-circle excludes the
+/// angle wrap, so each constraint clips a single interval. Only the caller's
+/// original 3D dot-product check can certify the resulting direction.
+fn perpendicular_candidate(
+    edge: Vec3,
+    differences: impl Iterator<Item = Vec3> + Clone,
+    eps: f64,
+) -> Option<Vec3> {
+    use std::f64::consts::FRAC_PI_2;
+
+    let edge = edge.normalize().ok()?;
+    let y = edge.cross(differences.clone().next()?).normalize().ok()?;
+    let x = y.cross(edge);
+    let (mut low, mut high) = (-FRAC_PI_2, FRAC_PI_2);
+    for d in differences {
+        let (u, v) = (x.dot(d), y.dot(d));
+        let radius = u.hypot(v);
+        if !radius.is_finite() || radius <= eps {
+            return None;
+        }
+        let centre = v.atan2(u);
+        let half = (eps / radius).acos();
+        low = low.max(centre - half);
+        high = high.min(centre + half);
+        if low >= high {
+            return None;
+        }
+    }
+    let (sin, cos) = ((low + high) * 0.5).sin_cos();
+    Some(x * cos + y * sin)
 }
 
 /// Refuse a bevel that would cut into a hole in the face it trims.
@@ -1846,6 +1888,53 @@ mod tests {
     use remus_topology::validation::validate_shell_manifold;
 
     use super::*;
+
+    #[test]
+    fn scaling_chamfer_clearance_scans_a_bounded_number_of_times() {
+        // The crossing pocket floor in #2021, starting on its far edge.
+        // Every extra segment used to cause another scan of this long prefix.
+        let p = Point3::new;
+        let wedge = [
+            p(15.0, 3.0, 0.0),
+            p(15.0, 7.0, 0.0),
+            p(14.0, 3.0, 0.0),
+            p(14.0, 7.0, 0.0),
+            p(15.0, 3.0, 1.0),
+            p(15.0, 7.0, 1.0),
+        ];
+        let eps = Tolerance::new().linear;
+        for segments in [2_000, 8_000] {
+            // Both a straight subdivision and a bowed polyline with distinct sides.
+            for bow in [0.0, 0.25] {
+                let mut floor = Vec::new();
+                for i in 0..=segments {
+                    let t = f64::from(i) / f64::from(segments);
+                    floor.push(p(bow * t * (1.0 - t), 4.0 + 2.0 * t, 0.1));
+                }
+                floor.extend([p(14.8, 6.0, 0.1), p(14.8, 4.0, 0.1)]);
+                let visits = std::cell::Cell::new(0);
+                let vertices = floor
+                    .iter()
+                    .copied()
+                    .inspect(|_| visits.set(visits.get() + 1));
+                assert!(!wedge_separated_from_polygon(
+                    &wedge,
+                    Vec3::new(1.0, 0.0, -1.0),
+                    Vec3::new(0.0, 0.0, 1.0),
+                    vertices,
+                    eps,
+                ));
+                // Seven fixed axes in both senses. For each of nine wedge edges,
+                // one seed, one interval scan and at most two verification scans.
+                let bound = (2 * 7 + 3 * 9) * floor.len() + 9;
+                assert!(
+                    (floor.len()..=bound).contains(&visits.get()),
+                    "{} vertex visits for {segments} segments",
+                    visits.get()
+                );
+            }
+        }
+    }
 
     /// Helper: get all unique edge IDs from a solid's outer shell.
     fn solid_edge_ids(topo: &Topology, solid_id: SolidId) -> Vec<EdgeId> {
