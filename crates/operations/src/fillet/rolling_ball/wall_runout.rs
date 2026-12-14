@@ -9,9 +9,13 @@
 //!   shares with that support (a ruling, or a rim arc);
 //! - the band's end boundary is the curve where the two cylinders cross. It
 //!   has no conic form (the axes are skew), so it is carried as a cubic
-//!   fitted through exact points until it stays on both cylinders;
+//!   fitted through exact points until it stays within a tenth of the
+//!   linear tolerance of both cylinders;
 //! - the wall grows over the sliver the band uncovers: its loop trades the
 //!   path `contact → V → contact` along its two edges for that end boundary.
+//!
+//! A bore's wall is the same cell met from within (a tongue reaching into a
+//! round hole): the contact lines run on to the bore's farther crossing.
 //!
 //! The wall's own seam may end on the traded path — at `V` itself for a
 //! primitive boss standing on the block's corner, or on the rim arc beside
@@ -27,7 +31,7 @@
 //! a boundary between the two walls. A seam of that other wall ending on
 //! the piece stays where it is.
 //!
-//! Walls are restated edge by edge ([`FaceSpec::ExistingRewired`]) rather
+//! Walls are restated edge by edge (`boolean::RewiredOuters`) rather
 //! than as polygons: they keep every rim, ruling and seam they had, closed
 //! ones included. Several stripes may end on one wall; each edits the loop
 //! the last one left.
@@ -45,12 +49,19 @@ use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::vertex::VertexId;
 
 use super::HashMap;
-use crate::boolean::{BoundaryCurveOverride, FaceSpec, WireSpan};
+use crate::boolean::{BoundaryCurveOverride, WireSpan};
 
 /// The least `|cos|` between the stripe's direction and the wall's normal
 /// for the two to cross cleanly: below it the end boundary grazes the wall
 /// and its points are ill-conditioned.
 const MIN_CROSSING: f64 = 0.05;
+
+/// How far the fitted end boundary may stray from either cylinder, as a
+/// fraction of the linear tolerance.
+const END_FIT_TARGET: f64 = 0.1;
+
+/// Places between every two fitted points where the fit is read.
+const END_FIT_SAMPLES: u32 = 7;
 
 /// One stripe's end on a wall.
 #[derive(Clone, Copy, Debug)]
@@ -136,6 +147,9 @@ pub(super) struct WallWires {
     dropped: Vec<Point3>,
 }
 
+/// A wall's restated outer loop, with the curves of its trimmed edges.
+pub(super) type WallOuter = (Vec<WireSpan>, Vec<BoundaryCurveOverride>);
+
 /// What one support's contact cuts out of a wall's loop.
 struct Cut {
     /// Steps wholly between `V` and the contact, in order from `V`.
@@ -163,13 +177,13 @@ impl WallWires {
         std::mem::take(&mut self.curves)
     }
 
-    /// The restated wall `face`, with the curves of its trimmed edges, or
-    /// `None` when no stripe ends on it.
-    pub(super) fn wall_spec(
+    /// The restated outer loop of wall `face`, with the curves of its
+    /// trimmed edges, or `None` when no stripe ends on it.
+    pub(super) fn wall_outer(
         &self,
         topo: &Topology,
         face: FaceId,
-    ) -> Result<Option<(FaceSpec, Vec<BoundaryCurveOverride>)>, crate::OperationsError> {
+    ) -> Result<Option<WallOuter>, crate::OperationsError> {
         let Some(steps) = self.wires.get(&face.index()) else {
             return Ok(None);
         };
@@ -215,7 +229,7 @@ impl WallWires {
                 }
             }
         }
-        Ok(Some((FaceSpec::ExistingRewired { face, outer }, curves)))
+        Ok(Some((outer, curves)))
     }
 
     /// The loop of wall `face` as the last stripe left it.
@@ -902,8 +916,14 @@ fn fraction_on_edge(
 }
 
 /// A cubic through exact points of the end boundary between two of its
-/// nodes, refined until it stays on both cylinders midway between every two
-/// points (where a fit strays furthest). `None` when it does not settle.
+/// nodes, refined until it stays within [`END_FIT_TARGET`] of the linear
+/// tolerance of both cylinders. `None` when it does not settle.
+///
+/// The fit is exact at its points and strays between them, not always
+/// furthest at the middle (the last spans of a steep end peak off-centre).
+/// It is read at [`END_FIT_SAMPLES`] places between every two points and
+/// held there to half the target, which leaves the other half for what the
+/// samples straddle.
 fn fit_end_boundary(
     on_end: &dyn Fn(f64) -> Option<Point3>,
     (from, start): (f64, Point3),
@@ -911,7 +931,7 @@ fn fit_end_boundary(
     off_walls: &dyn Fn(Point3) -> f64,
     tol: Tolerance,
 ) -> Option<NurbsCurve> {
-    for spans in [8_u32, 16, 32, 64, 128, 256] {
+    for spans in [8_u32, 16, 32, 64, 128, 256, 512, 1024] {
         let mut points = Vec::with_capacity(spans as usize + 1);
         points.push(start);
         for k in 1..spans {
@@ -931,8 +951,12 @@ fn fit_end_boundary(
             return None;
         }
         let settled = chord.windows(2).all(|pair| {
-            let u = 0.5 * (pair[0] + pair[1]) / total;
-            off_walls(curve.evaluate((t1 - t0).mul_add(u, t0))) <= 0.1 * tol.linear
+            (1..=END_FIT_SAMPLES).all(|sample| {
+                let fraction = f64::from(sample) / f64::from(END_FIT_SAMPLES + 1);
+                let u = (pair[1] - pair[0]).mul_add(fraction, pair[0]) / total;
+                off_walls(curve.evaluate((t1 - t0).mul_add(u, t0)))
+                    <= 0.5 * END_FIT_TARGET * tol.linear
+            })
         });
         if settled {
             return Some(curve);

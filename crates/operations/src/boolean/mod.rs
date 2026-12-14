@@ -12,7 +12,8 @@ mod store_local;
 mod tangent_contact;
 mod types;
 pub(crate) use assembly::{
-    BoundaryCurveOverride, assemble_solid_mixed, assemble_solid_mixed_with_history,
+    BoundaryCurveOverride, RewiredOuters, WireSpan, assemble_solid_mixed,
+    assemble_solid_mixed_rewired, assemble_solid_mixed_with_history,
     assemble_solid_mixed_with_history_and_curves,
 };
 use assembly::{validate_boolean_result, validate_boolean_result_with_tolerance};
@@ -23,7 +24,7 @@ pub use remus_algo::error::NaryFuseRefusal;
 pub use remus_algo::gfa::{EdgeEvent, EntityEvolution, VertexEvent};
 use remus_math::compact_sort::CompactSort;
 pub use store_local::{set_thread_store_local_cuts, thread_store_local_cuts_enabled};
-pub use types::{BooleanOp, BooleanOptions, FaceSpec, WireSpan};
+pub use types::{BooleanOp, BooleanOptions, FaceSpec};
 
 /// Exact cellular boolean output: a Compound plus per-region construction
 /// history in the same stable order as the Compound's solid list.

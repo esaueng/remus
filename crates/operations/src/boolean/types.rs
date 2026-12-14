@@ -161,43 +161,6 @@ pub enum FaceSpec {
         /// from positions. Empty means all verbatim.
         inner: Vec<Option<Vec<Point3>>>,
     },
-    /// An [`Existing`](Self::Existing) face whose outer wire is restated
-    /// span by span, its inner wires copied verbatim.
-    ///
-    /// A replacement polygon cannot keep a closed rim (one position) or a
-    /// seam (one edge run both ways), and it re-derives every curve from
-    /// positions. Here each kept source edge is named and copied with its
-    /// exact curve, and only the spans a local rebuild changed are stated as
-    /// positions: a boss wall whose corner a blend stripe ran into keeps its
-    /// rims and rulings and trades the corner for the stripe's end boundary.
-    ExistingRewired {
-        /// The face whose surface, orientation and inner wires are copied.
-        face: FaceId,
-        /// The outer loop, in order; each span ends where the next starts.
-        outer: Vec<WireSpan>,
-    },
-}
-
-/// One step of a restated outer wire ([`FaceSpec::ExistingRewired`]).
-#[derive(Clone, Debug)]
-pub enum WireSpan {
-    /// An edge of the source solid, copied whole with its curve: one of the
-    /// source face's own, or a neighbour's the face has grown up to.
-    Source {
-        /// The source edge.
-        edge: remus_topology::edge::EdgeId,
-        /// Whether the loop runs it start to end.
-        forward: bool,
-    },
-    /// A new edge between two positions: the published boundary curve that
-    /// joins them, or a straight line when none does. Two spans naming the
-    /// same positions in opposite order share one edge (a seam).
-    Joined {
-        /// Where the loop enters the edge.
-        start: Point3,
-        /// Where it leaves.
-        end: Point3,
-    },
 }
 
 impl FaceSpec {
@@ -212,9 +175,7 @@ impl FaceSpec {
             | Self::Surface { inner_wires, .. }
             | Self::CylindricalFace { inner_wires, .. }
             | Self::SphereCapFace { inner_wires, .. } => inner_wires,
-            Self::Existing { .. }
-            | Self::ExistingTrimmedInners { .. }
-            | Self::ExistingRewired { .. } => &[],
+            Self::Existing { .. } | Self::ExistingTrimmedInners { .. } => &[],
         }
     }
 
@@ -225,9 +186,7 @@ impl FaceSpec {
             | Self::Surface { inner_wires, .. }
             | Self::CylindricalFace { inner_wires, .. }
             | Self::SphereCapFace { inner_wires, .. } => inner_wires,
-            Self::Existing { .. }
-            | Self::ExistingTrimmedInners { .. }
-            | Self::ExistingRewired { .. } => &mut [],
+            Self::Existing { .. } | Self::ExistingTrimmedInners { .. } => &mut [],
         }
     }
 
@@ -243,7 +202,6 @@ impl FaceSpec {
             Self::Existing { outer, .. } | Self::ExistingTrimmedInners { outer, .. } => {
                 outer.as_deref_mut().unwrap_or(&mut [])
             }
-            Self::ExistingRewired { .. } => &mut [],
         }
     }
 
@@ -258,7 +216,6 @@ impl FaceSpec {
             Self::Existing { outer, .. } | Self::ExistingTrimmedInners { outer, .. } => {
                 outer.as_deref().unwrap_or(&[])
             }
-            Self::ExistingRewired { .. } => &[],
         }
     }
 }

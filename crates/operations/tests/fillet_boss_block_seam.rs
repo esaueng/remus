@@ -631,10 +631,11 @@ fn convex_corner_into_the_boss_rounds_both_ends() {
 }
 
 /// A selection the steps cannot split keeps its typed refusal and leaves the
-/// input untouched: the same convex run at a radius close to the boss's own,
-/// where the top edge, alone, cannot yet end against the boss.
+/// input untouched: the same convex run at a radius so close to the boss's
+/// own that the band would only graze the wall, where the top edge, alone,
+/// cannot end against the boss.
 #[test]
-fn convex_corner_into_the_boss_refuses_atomically_near_the_boss_radius() {
+fn convex_corner_grazing_the_boss_refuses_atomically() {
     let p = Point3::new;
     let mut topo = Topology::new();
     let body = imported_body(&mut topo);
@@ -644,8 +645,8 @@ fn convex_corner_into_the_boss_refuses_atomically_near_the_boss_radius() {
     ];
     let counts = solid_entity_counts(&topo, body).unwrap();
     let volume = solid_volume(&topo, body, MEASURE_DEFLECTION).unwrap();
-    let Err(error) = fillet_cascade(&mut topo, body, &edges, 5.5) else {
-        panic!("the top edge cannot yet end against the boss at this radius");
+    let Err(error) = fillet_cascade(&mut topo, body, &edges, 5.995) else {
+        panic!("a band grazing the boss cannot end against it");
     };
     assert_eq!(
         blend_failure_code(&error),

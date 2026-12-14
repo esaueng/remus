@@ -4154,16 +4154,22 @@ pub fn fillet_rolling_ball_with_origins(
         // can publish too.
         let mut analytic_boundary_curves: Vec<crate::boolean::BoundaryCurveOverride> = Vec::new();
         analytic_boundary_curves.extend(wall_wires.take_curves());
+        // The restated loops of the walls stripes run end-on into.
+        let mut rewired_outers = crate::boolean::RewiredOuters::default();
 
         for &face_id in &shell_face_ids {
             // A wall some stripe runs end-on into: its loop was restated when
             // the runout qualified.
-            if let Some((spec, curves)) = wall_wires.wall_spec(topo, face_id)? {
+            if let Some((outer, curves)) = wall_wires.wall_outer(topo, face_id)? {
                 analytic_boundary_curves.extend(curves);
+                rewired_outers.insert(face_id.index(), outer);
                 push_face_spec(
                     &mut all_specs,
                     &mut all_spec_origins,
-                    spec,
+                    FaceSpec::Existing {
+                        face: face_id,
+                        outer: None,
+                    },
                     FaceSpecOrigin::Modified(face_id),
                 );
                 continue;
@@ -6132,11 +6138,9 @@ pub fn fillet_rolling_ball_with_origins(
                     outer: Some(vertices),
                     ..
                 } => vertices,
-                // A face copied verbatim has no positional wire to clean up,
-                // and a rewired one states its own spans.
+                // A face copied verbatim has no positional wire to clean up.
                 FaceSpec::Existing { outer: None, .. }
-                | FaceSpec::ExistingTrimmedInners { outer: None, .. }
-                | FaceSpec::ExistingRewired { .. } => continue,
+                | FaceSpec::ExistingTrimmedInners { outer: None, .. } => continue,
             };
             // Only dedup if there are actually zero-length edges (consecutive
             // vertices within tolerance). Count them first.
@@ -6214,11 +6218,9 @@ pub fn fillet_rolling_ball_with_origins(
                         outer: Some(vertices),
                         ..
                     } => vertices,
-                    // A face copied verbatim keeps its own vertices, and a
-                    // rewired one its stated spans.
+                    // A face copied verbatim keeps its own vertices.
                     FaceSpec::Existing { outer: None, .. }
-                    | FaceSpec::ExistingTrimmedInners { outer: None, .. }
-                    | FaceSpec::ExistingRewired { .. } => continue,
+                    | FaceSpec::ExistingTrimmedInners { outer: None, .. } => continue,
                 };
                 for v in verts.iter_mut() {
                     if let Some(closest) = original_verts.nearest_within(*v, snap_tol) {
@@ -6363,10 +6365,11 @@ pub fn fillet_rolling_ball_with_origins(
             tol,
         )?;
 
-        let assembly = crate::boolean::assemble_solid_mixed_with_history_and_curves(
+        let assembly = crate::boolean::assemble_solid_mixed_rewired(
             topo,
             &all_specs,
             &analytic_boundary_curves,
+            &rewired_outers,
             tol,
         )?;
         let solid_id = assembly.solid;
