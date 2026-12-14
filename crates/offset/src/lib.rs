@@ -117,7 +117,7 @@ struct ThickSolidResult {
 ///
 /// Positive distance offsets outward (enlarges), negative inward (shrinks).
 /// Inward intersection joints check for slab collapse and for straight
-/// edges lost between three-plane corners of a planar shell, even with
+/// edges lost between the corners of a planar shell, even with
 /// self-intersection removal off. These checks do not detect every fold.
 ///
 /// # Errors
@@ -256,33 +256,25 @@ fn thick_solid_impl(
         }
     }
     // Rewinding each loop to its own normal can hide a collapse even from
-    // fold detection. Check the source before construction, independently
-    // of that option. An excluded face stays put, so these uniform bounds
-    // do not apply to an opening. Keep the existing order of refusals for
-    // arc joints, which do not support inward offsets.
-    if distance < 0.0
-        && exclude.is_empty()
-        && (options.joint == JointType::Intersection || options.remove_self_intersections)
-    {
+    // fold detection. An excluded face stays put, so a uniform bound does
+    // not apply to an opening. Compare the remaining width to linear only:
+    // scaling the margin to the original slab can reject a legal thin result.
+    let inward = distance < 0.0 && exclude.is_empty();
+    let collapsed_slab = || -> Result<Option<f64>, OffsetError> {
         let outer = topo.solid(solid)?.outer_shell();
-        // Use only the linear tolerance on the remaining width. Scaling
-        // the margin to the original slab can reject a legal thin result.
-        if let Some(thickness) = interference::shell_slab_thickness(topo, outer)?
-            && thickness - 2.0 * distance.abs() <= linear
-        {
-            if !options.remove_self_intersections {
-                return Err(OffsetError::CollapsedSolid);
-            }
-            return Err(OffsetError::SelfIntersection {
-                reason: format!(
-                    "an inward offset of {distance} collapses the body: its certified \
-                     slab width {thickness} is at most twice the distance"
-                ),
-            });
-        }
-        if options.joint == JointType::Intersection {
-            interference::check_planar_edge_survival(topo, outer, distance, options.tolerance)?;
-        }
+        Ok(interference::shell_slab_thickness(topo, outer)?
+            .filter(|width| width - 2.0 * distance.abs() <= linear))
+    };
+    if inward
+        && options.remove_self_intersections
+        && let Some(thickness) = collapsed_slab()?
+    {
+        return Err(OffsetError::SelfIntersection {
+            reason: format!(
+                "an inward offset of {distance} collapses the body: its certified \
+                 slab width {thickness} is at most twice the distance"
+            ),
+        });
     }
 
     let linear_tol = options.tolerance.linear;
@@ -304,6 +296,14 @@ fn thick_solid_impl(
     }
 
     offset::build_offset_faces(topo, solid, &mut data)?;
+    if inward {
+        // With detection off, preserve the existing per-face refusals
+        // (e.g. a cylinder that loses both its radius and its height).
+        if !data.options.remove_self_intersections && collapsed_slab()?.is_some() {
+            return Err(OffsetError::CollapsedSolid);
+        }
+        interference::check_planar_edge_survival(topo, topo.solid(solid)?.outer_shell(), &data)?;
+    }
 
     // Phase 3 keeps every section of two distinct carriers whole; only
     // straight sections and closed rims can be trimmed into loops. Name a

@@ -85,8 +85,8 @@ pub enum OffsetError {
         reason: String,
     },
 
-    /// The move failed a check for preserving source adjacency.
-    #[error("move-face would change topology at face {face:?}, edge {edge:?}: {reason}")]
+    /// The operation cannot preserve the source adjacency.
+    #[error("operation would change topology at face {face:?}, edge {edge:?}: {reason}")]
     TopologyChange {
         /// Evidence available at the refusal site.
         kind: RefusalKind,

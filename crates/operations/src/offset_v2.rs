@@ -19,9 +19,12 @@ fn map_offset_error(e: OffsetError, operation: &'static str, distance: f64) -> O
             distance,
             interference,
         },
-        // Construction has already accepted the arguments. Preserve the
-        // producer's typed assembly failure instead of blaming caller input.
-        error @ OffsetError::AssemblyFailed { .. } => OperationsError::Offset(error),
+        // Preserve the producer's refusal and any source edge it names.
+        // An offset losing an edge can leave material (a chamfer), so
+        // it is not necessarily a collapse of the entire solid.
+        error @ (OffsetError::AssemblyFailed { .. }
+        | OffsetError::TopologyChange { .. }
+        | OffsetError::CollapsedSolid) => OperationsError::Offset(error),
         // A legal request outside the construction's cell (a trimmed curved
         // source edge): the generic typed refusal, not a caller error.
         error @ OffsetError::UnsupportedTrimmedCurvedEdge { .. } => OperationsError::Unsupported {

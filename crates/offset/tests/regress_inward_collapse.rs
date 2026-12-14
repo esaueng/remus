@@ -32,14 +32,27 @@ fn placements() -> impl Iterator<Item = (f64, Mat4)> {
 /// Both routes must refuse before allocating even a retired handle, without
 /// changing any source geometry, liveness, attributes or journal state.
 fn refuse(topo: &mut Topology, solid: SolidId, d: f64, slab: bool) {
+    refuse_with(topo, solid, d, slab, &OffsetOptions::default());
+}
+
+fn run(
+    topo: &mut Topology,
+    solid: SolidId,
+    d: f64,
+    options: OffsetOptions,
+    mapped: bool,
+) -> Result<SolidId, OffsetError> {
+    if mapped {
+        offset_solid_with_face_map(topo, solid, d, options).map(|r| r.solid)
+    } else {
+        offset_solid(topo, solid, d, options)
+    }
+}
+
+fn refuse_with(topo: &mut Topology, solid: SolidId, d: f64, slab: bool, options: &OffsetOptions) {
     let before = format!("{:?}", topo.to_image());
     for mapped in [false, true] {
-        let options = OffsetOptions::default();
-        let result = if mapped {
-            offset_solid_with_face_map(topo, solid, d, options).map(|r| r.solid)
-        } else {
-            offset_solid(topo, solid, d, options)
-        };
+        let result = run(topo, solid, d, options.clone(), mapped);
         let err = result.expect_err("inward collapse must refuse");
         let typed = if slab {
             matches!(err, OffsetError::CollapsedSolid)
@@ -235,5 +248,293 @@ fn a_vanishing_chamfer_changes_topology_without_emptying_the_body() {
         for d in [0.25 / (2.0 - 2f64.sqrt()), 0.45, 0.6] {
             refuse(&mut topo, solid, -d * s, false);
         }
+    }
+}
+
+fn bipyramid(topo: &mut Topology) -> SolidId {
+    use remus_topology::{
+        edge::{Edge, EdgeCurve},
+        shell::Shell,
+        solid::Solid,
+        vertex::Vertex,
+        wire::{OrientedEdge, Wire},
+    };
+    let h = 3f64.sqrt() / 2.0;
+    let vertices = [
+        [1.0, 0.0, 0.0],
+        [-0.5, h, 0.0],
+        [-0.5, -h, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, -1.0],
+    ]
+    .map(|[x, y, z]| topo.add_vertex(Vertex::new(Point3::new(x, y, z), 1e-7)));
+    let mut edges = std::collections::BTreeMap::new();
+    let mut faces = Vec::new();
+    for [i, j, k] in [
+        [0, 1, 3],
+        [1, 2, 3],
+        [2, 0, 3],
+        [1, 0, 4],
+        [2, 1, 4],
+        [0, 2, 4],
+    ] {
+        let wire = [(i, j), (j, k), (k, i)]
+            .into_iter()
+            .map(|(a, b): (usize, usize)| {
+                let pair = (a.min(b), a.max(b));
+                let id = edges.entry(pair).or_insert_with(|| {
+                    topo.add_edge(Edge::new(
+                        vertices[pair.0],
+                        vertices[pair.1],
+                        EdgeCurve::Line,
+                    ))
+                });
+                OrientedEdge::new(*id, a < b)
+            })
+            .collect();
+        let wire = topo.add_wire(Wire::new(wire, true).unwrap());
+        faces.push(remus_topology::builder::make_planar_face_from_wire(topo, wire).unwrap());
+    }
+    let shell = topo.add_shell(Shell::new(faces).unwrap());
+    topo.add_solid(Solid::new(shell, vec![]))
+}
+
+fn oblique(topo: &mut Topology) -> SolidId {
+    use remus_topology::{edge::EdgeCurve, face::FaceSurface};
+    let solid = make_cylinder(topo, 3.0, 2.0 * 2f64.sqrt()).unwrap();
+    let n = Vec3::new(0.0, 1.0, 1.0).normalize().unwrap();
+    for face in remus_topology::explorer::solid_faces(topo, solid).unwrap() {
+        let FaceSurface::Plane { normal, .. } = topo.face(face).unwrap().surface() else {
+            continue;
+        };
+        let sign = normal.z().signum();
+        let d = 101.0 + sign;
+        let center = Point3::new(0.0, 0.0, d * 2f64.sqrt());
+        topo.face_mut(face)
+            .unwrap()
+            .set_surface(FaceSurface::Plane {
+                normal: n * sign,
+                d: d * sign,
+            });
+        let edge = remus_topology::explorer::face_edges(topo, face).unwrap()[0];
+        let rim = remus_math::curves::Ellipse3D::new_with_ref(
+            center,
+            n,
+            3.0 * 2f64.sqrt(),
+            3.0,
+            Vec3::new(0.0, 1.0, -1.0),
+        )
+        .unwrap();
+        let start = topo.edge(edge).unwrap().start();
+        let p = center + Vec3::new(3.0, 0.0, 0.0);
+        topo.vertex_mut(start).unwrap().set_point(p);
+        let u = rim.project(p);
+        let e = topo.edge_mut(edge).unwrap();
+        e.set_curve(EdgeCurve::Ellipse(rim));
+        e.set_trim(Some((u, u + 2.0 * PI)));
+    }
+    solid
+}
+
+fn tolerant_triangle(topo: &mut Topology) -> SolidId {
+    let r = 3f64.sqrt() / 6.0;
+    let solid = prism(topo, 1.0, &[[0.0, 0.0], [1.0, 0.0], [0.5, 3.0 * r]]);
+    for v in remus_topology::explorer::solid_vertices(topo, solid).unwrap() {
+        let v = topo.vertex_mut(v).unwrap();
+        let p = v.point();
+        let center = Point3::new(0.5, r, p.z());
+        v.set_point(p + (center - p) * 0.001);
+        v.set_tolerance(0.001).unwrap();
+    }
+    solid
+}
+
+fn shallow(topo: &mut Topology) -> SolidId {
+    let points = [
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(1000.0, 0.0, 0.0),
+        Point3::new(500.0, 4.0, 0.0),
+    ];
+    let face = remus_topology::builder::make_planar_face(topo, &points, 1e-7).unwrap();
+    remus_operations::extrude::extrude(topo, face, Vec3::new(0.0, 0.0, 1.0), 10.0).unwrap()
+}
+
+/// The small end reaches the offset apex before either the other rim or
+/// the slab closes. The opposite nappe must never supply its replacement.
+#[test]
+fn a_frustum_loses_its_small_cap_first() {
+    let slope = 0.15_f64;
+    let shift = 1.0_f64.hypot(slope);
+    let first = 0.5 / (shift - slope);
+    let last = 2.0 / (shift + slope);
+    for (s, placement) in placements() {
+        let mut topo = Topology::new();
+        let solid = make_cone(&mut topo, 2.0 * s, 0.5 * s, 10.0 * s).unwrap();
+        transform_solid(&mut topo, solid, &placement).unwrap();
+        for d in [first, 0.6, last, 2.0] {
+            refuse(&mut topo, solid, -d * s, false);
+        }
+        let d = 0.5;
+        let a = 2.0 - d * (shift + slope);
+        let b = 0.5 - d * (shift - slope);
+        let volume = PI * (10.0 - 2.0 * d) * (a * a + a * b + b * b) / 3.0;
+        for mapped in [false, true] {
+            let result = run(&mut topo, solid, -d * s, OffsetOptions::default(), mapped).unwrap();
+            check_material(
+                &topo,
+                result,
+                s,
+                placement,
+                volume,
+                [0.0, 0.0, 9.4],
+                &[[0.0, 0.0, 9.6], [0.2, 0.0, 9.4]],
+            );
+        }
+    }
+}
+
+/// z = sqrt(2) * station - y. A ruling spans sqrt(2) times the
+/// perpendicular cap spacing, independently of its azimuth.
+#[test]
+fn oblique_elliptic_caps_cannot_cross() {
+    let mut topo = Topology::new();
+    let solid = oblique(&mut topo);
+    assert!(validate_solid(&topo, solid).unwrap().is_valid());
+    for d in [1.0, 1.2] {
+        refuse(&mut topo, solid, -d, true);
+    }
+    let mid = 101.0 * 2f64.sqrt();
+    for mapped in [false, true] {
+        let result = run(&mut topo, solid, -0.95, OffsetOptions::default(), mapped).unwrap();
+        check_material(
+            &topo,
+            result,
+            1.0,
+            Mat4::identity(),
+            PI * 2.05_f64.powi(2) * 0.1 * 2f64.sqrt(),
+            [0.0, 1.0, mid - 1.0],
+            &[
+                [0.0, 1.0, mid - 1.1],
+                [0.0, 1.0, mid - 0.9],
+                [2.1, 0.0, mid],
+            ],
+        );
+    }
+}
+
+#[test]
+fn tolerant_vertices_do_not_shorten_the_plane_intersections() {
+    let mut topo = Topology::new();
+    let solid = tolerant_triangle(&mut topo);
+    assert!(validate_solid(&topo, solid).unwrap().is_valid());
+    let r = 3f64.sqrt() / 6.0;
+    refuse(&mut topo, solid, -r, false);
+    let left = 0.0002;
+    let d = r - left;
+    for mapped in [false, true] {
+        let result = run(&mut topo, solid, -d, OffsetOptions::default(), mapped).unwrap();
+        check_material(
+            &topo,
+            result,
+            1.0,
+            Mat4::identity(),
+            3.0 * 3f64.sqrt() * left * left * (3.0 - 2.0 * d),
+            [0.5, r, 1.5],
+            &[[0.5, r - 2.0 * left, 1.5], [0.5, r + 3.0 * left, 1.5]],
+        );
+    }
+}
+
+#[test]
+fn caller_angular_tolerance_cannot_hide_a_shallow_corner() {
+    let mut topo = Topology::new();
+    let solid = shallow(&mut topo);
+    let mut options = OffsetOptions::default();
+    options.tolerance.angular = 0.01;
+    // Inradius = area / semiperimeter, just below 1.99998.
+    let r = 2000.0 / (500.0 + 500f64.hypot(4.0));
+    for d in [r, 1.99998] {
+        refuse_with(&mut topo, solid, -d, false, &options);
+    }
+    let d = 1.99;
+    for mapped in [false, true] {
+        let result = run(&mut topo, solid, -d, options.clone(), mapped).unwrap();
+        check_material(
+            &topo,
+            result,
+            1.0,
+            Mat4::identity(),
+            2000.0 * (1.0 - d / r).powi(2) * (10.0 - 2.0 * d),
+            [500.0, r, 5.0],
+            &[[500.0, r - 0.02, 5.0], [500.0, r + 0.02, 5.0]],
+        );
+    }
+}
+
+#[test]
+fn a_bipyramid_collapses_at_its_insphere_despite_four_face_corners() {
+    let mut topo = Topology::new();
+    let solid = bipyramid(&mut topo);
+    assert!(validate_solid(&topo, solid).unwrap().is_valid());
+    let r = 1.0 / 5f64.sqrt();
+    for d in [r, 0.55] {
+        refuse(&mut topo, solid, -d, false);
+    }
+    // All six planes are tangent to the insphere, so the offset is similar.
+    let factor = 1.0 - 0.4 / r;
+    for mapped in [false, true] {
+        let result = run(&mut topo, solid, -0.4, OffsetOptions::default(), mapped).unwrap();
+        check_material(
+            &topo,
+            result,
+            1.0,
+            Mat4::identity(),
+            3f64.sqrt() / 2.0 * factor.powi(3),
+            [0.0, 0.0, 0.0],
+            &[[0.0, 0.0, 0.12], [0.0, 0.0, -0.12], [-0.06, 0.0, 0.0]],
+        );
+    }
+}
+
+#[test]
+fn cylinder_radius_refusal_precedes_slab_collapse() {
+    let mut topo = Topology::new();
+    let solid = make_cylinder(&mut topo, 1.0, 2.0).unwrap();
+    let before = format!("{:?}", topo.to_image());
+    for mapped in [false, true] {
+        let error = run(&mut topo, solid, -1.5, OffsetOptions::default(), mapped).unwrap_err();
+        assert!(
+            matches!(
+                error, OffsetError::InvalidInput { ref reason } if reason.contains("cylinder offset collapses")
+            ),
+            "{error:?}"
+        );
+        assert_eq!(format!("{:?}", topo.to_image()), before);
+    }
+}
+
+#[test]
+fn tolerant_vertices_do_not_narrow_the_cap_spacing() {
+    let mut topo = Topology::new();
+    let solid = make_box(&mut topo, 1.0, 3.0, 3.0).unwrap();
+    for v in remus_topology::explorer::solid_vertices(&topo, solid).unwrap() {
+        let v = topo.vertex_mut(v).unwrap();
+        let p = v.point();
+        v.set_point(p + Vec3::new((0.5 - p.x()) * 0.001, 0.0, 0.0));
+        v.set_tolerance(0.001).unwrap();
+    }
+    assert!(validate_solid(&topo, solid).unwrap().is_valid());
+    refuse(&mut topo, solid, -0.5, true);
+    for mapped in [false, true] {
+        let result = run(&mut topo, solid, -0.4998, OffsetOptions::default(), mapped).unwrap();
+        check_material(
+            &topo,
+            result,
+            1.0,
+            Mat4::identity(),
+            0.0004 * 2.0004_f64.powi(2),
+            [0.5, 1.5, 1.5],
+            &[[0.4997, 1.5, 1.5], [0.5003, 1.5, 1.5]],
+        );
     }
 }
