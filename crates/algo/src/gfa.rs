@@ -1946,6 +1946,7 @@ fn boolean_regions_with_entity_evolution_impl(
     reject_unsupported_curves(topo, solid_b)?;
 
     let tolerance = Tolerance::default();
+    crate::pinched_cut::reject_pinching_cut(topo, op, solid_a, None, solid_b, tolerance)?;
     let mut store = crate::ds::GfaShapeStore::new(topo, solid_a, solid_b)?;
     let mut arena = GfaArena::new();
     pave_filler::run_pave_filler(
