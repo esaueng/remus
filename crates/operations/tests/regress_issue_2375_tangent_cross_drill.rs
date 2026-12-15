@@ -2813,7 +2813,7 @@ fn edge_clearance(
             topo.vertex(edge.start()).unwrap().point(),
             topo.vertex(edge.end()).unwrap().point(),
         );
-        let (t0, t1) = edge.domain_with_endpoints(p0, p1);
+        let (t0, t1) = edge.strict_domain().expect("edge parameter authority");
         for k in 0..=32 {
             let t = t0 + (t1 - t0) * f64::from(k) / 32.0;
             least = least.min(distance(edge.curve().evaluate_with_endpoints(t, p0, p1)));
