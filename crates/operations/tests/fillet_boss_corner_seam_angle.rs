@@ -501,29 +501,7 @@ fn a_partial_arc_selection_stays_refused() {
             "{label}: omit one arc piece"
         );
         assert_eq!(live_solids(&topo), 3, "{label}: both operands and the fuse");
-        let pending = topo.journal_begin("fuse");
-        topo.journal_record_barrier(pending, Vec::new());
-        let journal = topo.journal().entries().to_vec();
-        let ticks = topo.mutation_ticks();
-        let before = live_counts(&topo);
-        let inputs = live_bodies(&topo);
-        for _ in 0..2 {
-            let Err(error) = fillet_cascade(&mut topo, input, &edges, 1.0) else {
-                panic!("{label}: built over arc pieces it was not given");
-            };
-            assert!(
-                matches!(
-                    error,
-                    OperationsError::Blend(BlendError::UnsupportedVertexBlend { .. })
-                ),
-                "{label}: {error:?}"
-            );
-            assert_eq!(live_counts(&topo), before, "{label}: live entities");
-            assert_eq!(topo.journal().entries(), journal, "{label}: journal");
-            assert_eq!(topo.mutation_ticks(), ticks, "{label}: journal continuity");
-            assert_eq!(live_bodies(&topo), inputs, "{label}: input bodies");
-        }
-        assert_no_strays(&mut topo.clone(), label);
+        assert_atomic_refusal(&mut topo, input, &edges, label);
 
         // The original handles still support a complete fillet after both refusals.
         let result = fillet_cascade(&mut topo, input, &complete, 1.0).unwrap();
@@ -532,6 +510,52 @@ fn a_partial_arc_selection_stays_refused() {
         assert_eq!(result.succeeded, complete);
         assert!(validate_solid(&topo, result.solid).unwrap().is_valid());
     }
+}
+
+/// The boss blend can finish, but the added tab is too small for R1.
+/// Exhausting retries on its edge must also discard the completed steps.
+#[test]
+fn exhausted_step_retries_roll_back_earlier_blends() {
+    let mut topo = Topology::new();
+    let boss = body(&mut topo, 0.0);
+    let tab = make_box(&mut topo, 1.0, 0.5, 0.5).unwrap();
+    transform_solid(&mut topo, tab, &Mat4::translation(29.5, 8.0, 10.0)).unwrap();
+    let input = boolean(&mut topo, BooleanOp::Fuse, boss, tab).unwrap();
+    let mut edges = selection(&topo, input);
+    edges.push(edge_between(
+        &topo,
+        input,
+        Point3::new(30.5, 8.0, 10.0),
+        Point3::new(30.5, 8.0, 10.5),
+    ));
+    assert_eq!(live_solids(&topo), 5);
+    assert_atomic_refusal(&mut topo, input, &edges, "exhausted retries");
+}
+
+fn assert_atomic_refusal(topo: &mut Topology, input: SolidId, edges: &[EdgeId], label: &str) {
+    let pending = topo.journal_begin("fuse");
+    topo.journal_record_barrier(pending, Vec::new());
+    let journal = topo.journal().entries().to_vec();
+    let ticks = topo.mutation_ticks();
+    let before = live_counts(topo);
+    let inputs = live_bodies(topo);
+    for _ in 0..2 {
+        let Err(error) = fillet_cascade(topo, input, edges, 1.0) else {
+            panic!("{label}: unexpected fillet success");
+        };
+        assert!(
+            matches!(
+                error,
+                OperationsError::Blend(BlendError::UnsupportedVertexBlend { .. })
+            ),
+            "{label}: {error:?}"
+        );
+        assert_eq!(live_counts(topo), before, "{label}: live entities");
+        assert_eq!(topo.journal().entries(), journal, "{label}: journal");
+        assert_eq!(topo.mutation_ticks(), ticks, "{label}: journal continuity");
+        assert_eq!(live_bodies(topo), inputs, "{label}: input bodies");
+    }
+    assert_no_strays(&mut topo.clone(), label);
 }
 
 /// A refused selection leaves no wire without a face, and once every solid
