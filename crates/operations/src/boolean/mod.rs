@@ -223,21 +223,59 @@ fn exact_result_is_acceptable(
                 && (op != BooleanOp::Intersect
                     || intersect_multi_region_semantically_safe(topo, result, a, b, tol))))
         && material.agree(topo, op, a, b, &[result], tol)
-        && free_of_tangent_line_contact(topo, a, b, result, tol)
+        && free_of_tangent_line_contact(topo, op, a, b, result, tol)
 }
 
 /// Whether `result` keeps no line along which a face of `a` is tangent to a
-/// face of `b` inside two faces of one piece (see [`tangent_contact`]): such
-/// a boundary touches itself and is not a solid. A failed lookup accepts;
-/// the structural gates beside this one own malformed topology.
+/// face of `b` inside two faces of one piece, and is one piece touching
+/// itself at no point where a cylinder wall of `a` is tangent to one of `b`
+/// (see [`tangent_contact`]): such a boundary touches itself and is not a
+/// solid. A failed lookup accepts; the structural gates beside this one own
+/// malformed topology.
 fn free_of_tangent_line_contact(
     topo: &Topology,
+    op: BooleanOp,
     a: SolidId,
     b: SolidId,
     result: SolidId,
     tol: remus_math::tolerance::Tolerance,
 ) -> bool {
     !tangent_contact::result_touches_itself_along_a_line(topo, a, b, result, tol).unwrap_or(false)
+        && !remus_topology::explorer::solid_faces(topo, result).is_ok_and(|faces| {
+            tangent_contact::result_touches_itself_at_a_point(topo, op, a, b, &faces, tol)
+                .unwrap_or(false)
+        })
+}
+
+/// Refuse the regions of one exact region boolean when one of them touches
+/// itself along a tangent line, or a piece among them touches itself at a
+/// tangent point (see [`tangent_contact`]). The regions are read together at
+/// a point, so two regions meeting there stay separate pieces.
+fn require_regions_free_of_tangent_contact(
+    topo: &Topology,
+    op: BooleanOp,
+    a: SolidId,
+    b: SolidId,
+    regions: &[remus_algo::gfa::BooleanRegion],
+) -> Result<(), crate::OperationsError> {
+    let tol = remus_math::tolerance::Tolerance::new();
+    let mut faces = Vec::new();
+    for region in regions {
+        if tangent_contact::result_touches_itself_along_a_line(topo, a, b, region.solid, tol)
+            .unwrap_or(false)
+        {
+            log::warn!("exact boolean region refused: it touches itself along a tangent line");
+            return Err(crate::OperationsError::ExactOnlyUnattainable);
+        }
+        faces.extend(remus_topology::explorer::solid_faces(topo, region.solid)?);
+    }
+    if tangent_contact::result_touches_itself_at_a_point(topo, op, a, b, &faces, tol)
+        .unwrap_or(false)
+    {
+        log::warn!("exact boolean regions refused: a region touches itself at a tangent point");
+        return Err(crate::OperationsError::ExactOnlyUnattainable);
+    }
+    Ok(())
 }
 
 /// Refuse an otherwise accepted exact result that fails
@@ -253,15 +291,16 @@ fn free_of_tangent_line_contact(
 /// reports for a welded contact.
 fn refuse_tangent_line_contact(
     topo: &Topology,
+    op: BooleanOp,
     a: SolidId,
     b: SolidId,
     result: SolidId,
     context: &remus_math::context::OperationContext,
 ) -> Result<(), crate::OperationsError> {
-    if free_of_tangent_line_contact(topo, a, b, result, context.tolerance) {
+    if free_of_tangent_line_contact(topo, op, a, b, result, context.tolerance) {
         return Ok(());
     }
-    log::warn!("exact boolean result refused: its boundary touches itself along a tangent line");
+    log::warn!("exact boolean result refused: its boundary touches itself at a tangent contact");
     Err(match context.fallback {
         remus_math::context::FallbackPolicy::ExactOnly => {
             crate::OperationsError::ExactOnlyUnattainable
@@ -461,6 +500,7 @@ pub fn boolean_regions(
                 topo, algo_op, solid_a, solid_b,
             )?;
             require_region_material(topo, op, solid_a, solid_b, &regions, &drops)?;
+            require_regions_free_of_tangent_contact(topo, op, solid_a, solid_b, &regions)?;
             finish_boolean_regions(topo, op, regions)
         })
     })
@@ -663,6 +703,7 @@ fn boolean_compound_regions_once(
                             solid_b,
                         )?;
                         require_region_material(topo, op, solid_a, solid_b, &pair, &drops)?;
+                        require_regions_free_of_tangent_contact(topo, op, solid_a, solid_b, &pair)?;
                         regions.extend(pair);
                     }
                 }
@@ -680,6 +721,13 @@ fn boolean_compound_regions_once(
                         members_b[0],
                     )?;
                     require_region_material(topo, op, solid_a, members_b[0], &pair, &drops)?;
+                    require_regions_free_of_tangent_contact(
+                        topo,
+                        op,
+                        solid_a,
+                        members_b[0],
+                        &pair,
+                    )?;
                     regions.extend(pair);
                 }
                 finish_boolean_regions(topo, op, regions)
@@ -1849,7 +1897,7 @@ fn boolean_with_context_impl(
                     && validate_boolean_result_with_tolerance(topo, result, tol).is_ok()
                     && material_ok(topo)
                 {
-                    refuse_tangent_line_contact(topo, a, b, result, context)?;
+                    refuse_tangent_line_contact(topo, op, a, b, result, context)?;
                     log::info!(
                         "GFA boolean succeeded in {:.1}ms ({result_faces} faces)",
                         timer_elapsed_ms(gfa_start)
@@ -1954,7 +2002,7 @@ fn boolean_with_context_impl(
                     && validate_boolean_result_with_tolerance(topo, result, tol).is_ok()
                     && material_ok(topo)
                 {
-                    refuse_tangent_line_contact(topo, a, b, result, context)?;
+                    refuse_tangent_line_contact(topo, op, a, b, result, context)?;
                     log::info!(
                         "GFA multi-region succeeded in {:.1}ms ({result_faces} faces, {components} pieces)",
                         timer_elapsed_ms(gfa_start)
@@ -2125,6 +2173,11 @@ fn run_mesh_fallback(
     tol: remus_math::tolerance::Tolerance,
     opts: &BooleanOptions,
 ) -> Result<SolidId, crate::OperationsError> {
+    // Where the operands alone prove the result to have zero thickness
+    // (#1739, #2375), the mesh is held to what the exact pipeline holds its
+    // result to: two bodies touching there are kept, one body touching
+    // itself is refused, whichever way the exact attempt went.
+    let contacts = tangent_contact::zero_thickness_contacts(topo, op, a, b, tol)?;
     // `warn`, not `debug`: this is the disclosed mesh-fallback path. It is
     // reachable only through a permissive context (`boolean_with_context`,
     // `boolean_outcome_with_options`, or `ApproximateOnly`); every plain
@@ -2143,6 +2196,18 @@ fn run_mesh_fallback(
         Err(crate::OperationsError::EmptyResult { .. }) if op == BooleanOp::Intersect => {
             return Ok(topo.add_empty_solid());
         }
+        // No mesh: a contact whose material is one sector pinching air
+        // touches itself however the result is connected, so it is refused
+        // as non-manifold; where the material is several sectors, whether
+        // they are one body is not known, and the fallback's own error
+        // (a work limit) stands.
+        Err(e) if tangent_contact::touches_itself_however_connected(&contacts) => {
+            log::warn!(
+                "boolean {op:?}: the operands pinch air with zero thickness and the mesh \
+                 fallback failed ({e}); refused as non-manifold"
+            );
+            return Err(crate::OperationsError::NonManifoldResult);
+        }
         Err(e) => return Err(e),
     };
     let result = crate::copy::copy_solid(topo, raw)?;
@@ -2156,6 +2221,13 @@ fn run_mesh_fallback(
     }
     let result = enforce_manifold_shell(topo, result)?;
     if !is_closed_manifold(topo, result)? {
+        return Err(crate::OperationsError::NonManifoldResult);
+    }
+    if tangent_contact::mesh_result_touches_itself(topo, &contacts, result, deflection, tol)? {
+        log::warn!(
+            "boolean {op:?}: the mesh fallback's result touches itself where the operands meet \
+             with zero thickness"
+        );
         return Err(crate::OperationsError::NonManifoldResult);
     }
     Ok(result)

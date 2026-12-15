@@ -1,0 +1,1619 @@
+//! Cross drills tangent to the wall or cap they cross (#2375).
+//!
+//! **K10.** A radius-7 drill along `z` at `y = 3` through a radius-10 bar
+//! along `x` touches the bar's wall from inside at the one point
+//! `(0, 10, 0)` (`|d| = r₁ − r₂`). The cut's boundary pinches there: the two
+//! section loops each run through the point inside a fitted edge, with no
+//! vertex on it, so the result validated while its mesh carried
+//! non-manifold edges at every deflection. The cut is now refused, as the
+//! tangent line-contact gate (#1739) refuses a result touching itself
+//! along a line; the intersection and union at the same placement, and cuts
+//! either side of the tangency, stay exact.
+//!
+//! **Puck.** A radius-2 drill along `x` whose axis is 2 above the floor of
+//! a radius-10 puck grazes the floor along a whole line. Before #2341 the
+//! cut built (1320.7204, 0.0115 short of the closed form) only because the
+//! drill's seam lay on that line: its sections stopped 2.3e-5 above the
+//! floor, the puck wall was closed by a 2.3e-5 degenerate line edge, and
+//! the trim test read the contact line as off the drill's wall, so the
+//! #1739 gate did not see a zero-thickness result. With the drill turned
+//! about its own axis by any angle the same build refused under that gate.
+//! The earlier result cannot be restored under #1739; the zero-thickness
+//! cut is refused whatever the seam, and cuts on both sides of the contact
+//! are exact against an independent volume.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::f64::consts::{FRAC_PI_2, PI};
+
+use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
+use remus_math::context::{FallbackPolicy, OperationContext};
+use remus_math::mat::Mat4;
+use remus_math::vec::Point3;
+use remus_operations::OperationsError;
+use remus_operations::boolean::{
+    BooleanOp, BooleanOptions, BooleanQuality, BooleanRegionsResult, boolean,
+    boolean_compound_regions, boolean_outcome_with_options, boolean_regions, boolean_with_context,
+    boolean_with_entity_evolution, boolean_with_evolution,
+};
+use remus_operations::measure::{solid_surface_area, solid_volume};
+use remus_operations::primitives::{make_box, make_cylinder};
+use remus_operations::tessellate::{tessellate_solid, welded_mesh_quality};
+use remus_operations::transform::transform_solid;
+use remus_operations::validate::validate_solid;
+use remus_topology::Topology;
+use remus_topology::compound::Compound;
+use remus_topology::solid::SolidId;
+
+use PointClassification::{Inside, Outside};
+
+/// Composite Simpson rule on `n` (even) intervals.
+fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
+    let n = 200_000;
+    let h = (b - a) / f64::from(n);
+    let mut sum = f(a) + f(b);
+    for i in 1..n {
+        sum += f(a + f64::from(i) * h) * if i % 2 == 1 { 4.0 } else { 2.0 };
+    }
+    sum * h / 3.0
+}
+
+/// Volume shared by the radius-10 bar along `x` (|x| ≤ 30) and a drill of
+/// radius `r` along `z` (|z| ≤ 30) at `y = offset`: over the drill's disc
+/// (`x = r cos θ`, `y = offset + r sin θ`) the bar is `2√(100 − y²)` deep.
+fn shared_volume(r: f64, offset: f64) -> f64 {
+    let f = |t: f64| {
+        let y = r.mul_add(t.sin(), offset);
+        2.0 * (100.0 - y * y).max(0.0).sqrt() * 2.0 * r * t.cos() * r * t.cos()
+    };
+    let top = (10.0 - offset) / r;
+    if top < 1.0 {
+        let kink = top.asin();
+        simpson(f, -FRAC_PI_2, kink) + simpson(f, kink, FRAC_PI_2)
+    } else {
+        simpson(f, -FRAC_PI_2, FRAC_PI_2)
+    }
+}
+
+fn bar_volume() -> f64 {
+    PI * 100.0 * 60.0
+}
+
+fn place(topo: &mut Topology, solid: SolidId, steps: &[Mat4]) {
+    for step in steps {
+        transform_solid(topo, solid, step).unwrap();
+    }
+}
+
+/// The K10 bar and drill at `scale`, the drill's axis at `y = offset`, each
+/// turned about its own axis by `spin` (moving its seam).
+fn bar_and_drill(
+    topo: &mut Topology,
+    r: f64,
+    offset: f64,
+    scale: f64,
+    spin: [f64; 2],
+) -> (SolidId, SolidId) {
+    let bar = make_cylinder(topo, 10.0 * scale, 60.0 * scale).unwrap();
+    place(
+        topo,
+        bar,
+        &[
+            Mat4::rotation_z(spin[0]),
+            Mat4::rotation_y(FRAC_PI_2),
+            Mat4::translation(-30.0 * scale, 0.0, 0.0),
+        ],
+    );
+    let drill = make_cylinder(topo, r * scale, 60.0 * scale).unwrap();
+    place(
+        topo,
+        drill,
+        &[
+            Mat4::rotation_z(spin[1]),
+            Mat4::translation(0.0, offset * scale, -30.0 * scale),
+        ],
+    );
+    (bar, drill)
+}
+
+fn live_counts(topo: &Topology) -> [usize; 6] {
+    [
+        topo.num_vertices(),
+        topo.num_edges(),
+        topo.num_wires(),
+        topo.num_faces(),
+        topo.num_shells(),
+        topo.num_solids(),
+    ]
+}
+
+fn exact_only() -> OperationContext {
+    OperationContext::new().with_fallback(FallbackPolicy::ExactOnly)
+}
+
+/// A valid solid of volume `expected`, watertight and manifold at two
+/// deflections, with material where `probes` say.
+fn assert_exact_solid(
+    topo: &Topology,
+    solid: SolidId,
+    expected: f64,
+    deflection: f64,
+    probes: &[(Point3, PointClassification)],
+    label: &str,
+) {
+    let report = validate_solid(topo, solid).unwrap();
+    assert!(report.is_valid(), "{label}: validation {report:?}");
+    let volume = solid_volume(topo, solid, deflection * 0.02).unwrap();
+    assert!(
+        (volume - expected).abs() <= 1e-6 * expected,
+        "{label}: volume {volume:.9}, closed form {expected:.9}"
+    );
+    for d in [deflection, deflection * 0.2] {
+        let mesh = tessellate_solid(topo, solid, d).unwrap();
+        let quality = welded_mesh_quality(&mesh);
+        assert!(
+            quality.is_watertight(),
+            "{label}: mesh at deflection {d}: {quality:?}"
+        );
+    }
+    let options = ClassifyOptions::default();
+    for &(point, want) in probes {
+        let got = classify_point(topo, solid, point, &options).unwrap();
+        assert_eq!(got, want, "{label}: classify {point:?}");
+    }
+}
+
+#[test]
+fn bar_cut_by_an_internally_tangent_drill_is_refused() {
+    for scale in [1e-2, 1.0, 1e2] {
+        for spin in [[0.0, 0.0], [0.7, 0.0], [0.0, 2.3]] {
+            let label = format!("scale {scale} spin {spin:?}");
+            let mut topo = Topology::new();
+            let (bar, drill) = bar_and_drill(&mut topo, 7.0, 3.0, scale, spin);
+            let before = live_counts(&topo);
+            let operands = [
+                solid_volume(&topo, bar, 1e-3 * scale).unwrap(),
+                solid_volume(&topo, drill, 1e-3 * scale).unwrap(),
+            ];
+
+            assert!(
+                matches!(
+                    boolean(&mut topo, BooleanOp::Cut, bar, drill),
+                    Err(OperationsError::ExactOnlyUnattainable)
+                ),
+                "{label}: the default cut must refuse"
+            );
+            assert!(
+                matches!(
+                    boolean_with_context(&mut topo, BooleanOp::Cut, bar, drill, &exact_only()),
+                    Err(OperationsError::ExactOnlyUnattainable)
+                ),
+                "{label}: the exact-only cut must refuse"
+            );
+            // With the fallback allowed the refusal is final: the exact
+            // result's pinch is read at the point. At scale 100 the exact
+            // pipeline fails before any result exists, and the mesh fallback
+            // stops at its own work limit before any mesh exists, so nothing
+            // shows whether the two sectors are one body: its error stands,
+            // as on `main` (a mesh within budget refuses as non-manifold:
+            // see `reversed_cut_through_the_mesh_keeps_its_two_pieces`).
+            match boolean_with_context(
+                &mut topo,
+                BooleanOp::Cut,
+                bar,
+                drill,
+                &OperationContext::new(),
+            ) {
+                Err(OperationsError::NonManifoldResult) if scale <= 1.0 => {}
+                Err(OperationsError::InvalidInput { reason })
+                    if scale > 1.0 && reason.contains("mesh boolean work limit exceeded") => {}
+                other => panic!(
+                    "{label}: the permissive cut must refuse (non-manifold, or the mesh work \
+                     limit at scale 100), got {:?}",
+                    other.map(|o| o.quality)
+                ),
+            }
+            assert!(
+                boolean_with_entity_evolution(&mut topo, BooleanOp::Cut, bar, drill).is_err(),
+                "{label}: the entity-evolution cut must refuse"
+            );
+            assert!(
+                boolean_with_evolution(&mut topo, BooleanOp::Cut, bar, drill).is_err(),
+                "{label}: the evolution cut must refuse"
+            );
+
+            assert_eq!(live_counts(&topo), before, "{label}: the arena changed");
+            let after = [
+                solid_volume(&topo, bar, 1e-3 * scale).unwrap(),
+                solid_volume(&topo, drill, 1e-3 * scale).unwrap(),
+            ];
+            assert!(
+                after
+                    .iter()
+                    .zip(&operands)
+                    .all(|(x, y)| x.to_bits() == y.to_bits()),
+                "{label}: an operand changed: {after:?} vs {operands:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn intersection_and_union_with_the_tangent_drill_stay_exact() {
+    let shared = shared_volume(7.0, 3.0);
+    assert!((shared - 2_684.248_081).abs() < 1e-5, "oracle {shared}");
+    let drill = PI * 49.0 * 60.0;
+    for (op, expected, probes) in [
+        (
+            BooleanOp::Intersect,
+            shared,
+            vec![
+                (Point3::new(0.0, 3.0, 0.0), Inside),
+                (Point3::new(0.0, 9.0, 0.0), Inside),
+                (Point3::new(0.0, -8.0, 0.0), Outside),
+                (Point3::new(20.0, 3.0, 0.0), Outside),
+                (Point3::new(0.0, 3.0, 20.0), Outside),
+            ],
+        ),
+        (
+            BooleanOp::Fuse,
+            bar_volume() + drill - shared,
+            vec![
+                (Point3::new(20.0, 0.0, 0.0), Inside),
+                (Point3::new(0.0, 3.0, 25.0), Inside),
+                (Point3::new(0.0, 9.0, 0.0), Inside),
+                (Point3::new(0.0, 12.0, 12.0), Outside),
+                (Point3::new(35.0, 0.0, 0.0), Outside),
+            ],
+        ),
+    ] {
+        let mut topo = Topology::new();
+        let (bar, drill) = bar_and_drill(&mut topo, 7.0, 3.0, 1.0, [0.0, 0.0]);
+        let outcome = boolean_with_context(&mut topo, op, bar, drill, &exact_only())
+            .unwrap_or_else(|e| panic!("{op:?}: {e}"));
+        assert_eq!(outcome.quality, BooleanQuality::Exact, "{op:?}");
+        assert_exact_solid(
+            &topo,
+            outcome.solid,
+            expected,
+            0.05,
+            &probes,
+            &format!("{op:?}"),
+        );
+    }
+}
+
+#[test]
+fn neighbouring_cuts_stay_exact() {
+    // A drill clear of the wall, and the tangent one moved either side of
+    // the contact (through the wall, or short of it).
+    let mut cases = vec![(6.0, 3.0)];
+    for dy in [-1e-3, -1e-5, 1e-5, 1e-3] {
+        cases.push((7.0, 3.0 + dy));
+    }
+    for (r, offset) in cases {
+        let label = format!("r {r} offset {offset}");
+        let mut topo = Topology::new();
+        let (bar, drill) = bar_and_drill(&mut topo, r, offset, 1.0, [0.0, 0.0]);
+        let solid = boolean(&mut topo, BooleanOp::Cut, bar, drill)
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let probes = [
+            (Point3::new(0.0, offset, 0.0), Outside),
+            (Point3::new(0.0, -9.0, 0.0), Inside),
+            (Point3::new(20.0, 9.0, 0.0), Inside),
+        ];
+        let expected = bar_volume() - shared_volume(r, offset);
+        assert_exact_solid(&topo, solid, expected, 0.05, &probes, &label);
+    }
+
+    // The drill less the bar: two pieces, one either side of the bar.
+    let mut topo = Topology::new();
+    let (bar, drill) = bar_and_drill(&mut topo, 7.0, 3.0, 1.0, [0.0, 0.0]);
+    let solid = boolean(&mut topo, BooleanOp::Cut, drill, bar).unwrap();
+    let expected = PI * 49.0 * 60.0 - shared_volume(7.0, 3.0);
+    let probes = [
+        (Point3::new(0.0, 3.0, 20.0), Inside),
+        (Point3::new(0.0, 3.0, -20.0), Inside),
+        (Point3::new(0.0, 3.0, 0.0), Outside),
+    ];
+    assert_exact_solid(&topo, solid, expected, 0.05, &probes, "drill less bar");
+}
+
+/// A radius-10, 5 tall puck and a radius-2 drill along `x` with its axis at
+/// `z = 2 + dz`, turned about its own axis by `spin` (moving its seam).
+fn drilled_puck(topo: &mut Topology, dz: f64, spin: f64) -> (SolidId, SolidId) {
+    let puck = make_cylinder(topo, 10.0, 5.0).unwrap();
+    let drill = make_cylinder(topo, 2.0, 40.0).unwrap();
+    place(
+        topo,
+        drill,
+        &[
+            Mat4::rotation_z(spin),
+            Mat4::rotation_y(FRAC_PI_2),
+            Mat4::translation(-20.0, 0.0, 2.0 + dz),
+        ],
+    );
+    (puck, drill)
+}
+
+/// Volume of the puck less a drill whose axis is `c` above its floor: over
+/// the drill's section (`y = 2 sin θ`, `z ∈ c ± 2 cos θ`, clipped to the
+/// floor) the puck is `2√(100 − y²)` long.
+fn drilled_puck_volume(c: f64) -> f64 {
+    let f = |t: f64| {
+        let half = 2.0 * t.cos();
+        let span = (c + half) - (c - half).max(0.0);
+        let y = 2.0 * t.sin();
+        2.0 * (100.0 - y * y).sqrt() * span * half
+    };
+    let removed = if c >= 2.0 {
+        2.0 * simpson(f, 0.0, FRAC_PI_2)
+    } else {
+        let kink = (c / 2.0).acos();
+        2.0 * (simpson(f, 0.0, kink) + simpson(f, kink, FRAC_PI_2))
+    };
+    PI * 100.0 * 5.0 - removed
+}
+
+#[test]
+fn cross_drill_grazing_the_floor_is_refused_whatever_the_seam() {
+    for spin in [0.0, 1e-3, 0.3, FRAC_PI_2, 1.0] {
+        let mut topo = Topology::new();
+        let (puck, drill) = drilled_puck(&mut topo, 0.0, spin);
+        let before = live_counts(&topo);
+        assert!(
+            matches!(
+                boolean(&mut topo, BooleanOp::Cut, puck, drill),
+                Err(OperationsError::ExactOnlyUnattainable)
+            ),
+            "spin {spin}: the zero-thickness cut must refuse"
+        );
+        assert!(
+            boolean_with_entity_evolution(&mut topo, BooleanOp::Cut, puck, drill).is_err(),
+            "spin {spin}: the entity-evolution cut must refuse"
+        );
+        assert_eq!(live_counts(&topo), before, "spin {spin}: the arena changed");
+        let volume = solid_volume(&topo, puck, 1e-3).unwrap();
+        assert!(
+            (volume - PI * 500.0).abs() < 1e-6,
+            "spin {spin}: puck {volume}"
+        );
+    }
+
+    let mut topo = Topology::new();
+    let (puck, drill) = drilled_puck(&mut topo, 0.0, 0.0);
+    assert!(matches!(
+        boolean_with_context(
+            &mut topo,
+            BooleanOp::Cut,
+            puck,
+            drill,
+            &OperationContext::new()
+        ),
+        Err(OperationsError::NonManifoldResult)
+    ));
+}
+
+/// With the fallback allowed, or run alone, the grazing cut refuses as
+/// non-manifold whatever the seam: its zero thickness is proven from the
+/// operands (the floor and the drill's wall tangent along a line), and the
+/// mesh built for it is one body, so it touches itself there. With the seam
+/// off the contact line it came back as an approximate mesh (1320.28, spin
+/// 0.3) on `main`.
+#[test]
+fn permissive_grazing_cut_is_refused_whatever_the_seam() {
+    for spin in [0.0, 1e-3, 0.3, FRAC_PI_2, 1.0] {
+        for (route, context) in [
+            ("allowed", OperationContext::new()),
+            ("alone", approximate_only(0.1)),
+        ] {
+            let mut topo = Topology::new();
+            let (puck, drill) = drilled_puck(&mut topo, 0.0, spin);
+            let before = live_counts(&topo);
+            let outcome = boolean_with_context(&mut topo, BooleanOp::Cut, puck, drill, &context);
+            assert!(
+                matches!(outcome, Err(OperationsError::NonManifoldResult)),
+                "spin {spin}, fallback {route}: {:?}",
+                outcome.map(|o| o.quality)
+            );
+            assert_eq!(
+                live_counts(&topo),
+                before,
+                "spin {spin}, fallback {route}: the arena changed"
+            );
+        }
+    }
+}
+
+/// Breaking through the floor by 1e-3 the exact pipeline refuses (on every
+/// revision), and the permissive fallback's mesh body depends on the
+/// drill's seam: with the seam on the slot (spin 0) the slot is open, as in
+/// the true body (Euler characteristic 2, a point in the slot outside);
+/// turned by 0.3 the tunnel stays closed (characteristic 0, the slot
+/// material). The slot is 1e-3 deep and 0.063 half wide, well inside the
+/// fallback's disclosed 0.1 deflection, so the result keeps its contract,
+/// but its connectivity is not the true body's.
+#[test]
+#[ignore = "ready repro: permissive fallback's connectivity through a 1e-3 slot depends on the seam"]
+fn permissive_shallow_breakthrough_opens_the_slot_whatever_the_seam() {
+    let options = ClassifyOptions::default();
+    for spin in [0.0, 0.3] {
+        let mut topo = Topology::new();
+        let (puck, drill) = drilled_puck(&mut topo, -1e-3, spin);
+        let outcome = boolean_with_context(
+            &mut topo,
+            BooleanOp::Cut,
+            puck,
+            drill,
+            &OperationContext::new(),
+        )
+        .unwrap();
+        let mesh = tessellate_solid(&topo, outcome.solid, 0.1).unwrap();
+        let quality = welded_mesh_quality(&mesh);
+        assert_eq!(quality.euler_characteristic, 2, "spin {spin}: {quality:?}");
+        let slot = Point3::new(0.0, 0.0, 5e-4);
+        let got = classify_point(&topo, outcome.solid, slot, &options).unwrap();
+        assert_eq!(got, Outside, "spin {spin}: the slot");
+    }
+}
+
+#[test]
+fn cross_drill_either_side_of_the_floor_is_exact() {
+    let clear = drilled_puck_volume(2.0);
+    assert!((clear - 1_320.731_914_698).abs() < 1e-6, "oracle {clear}");
+    // Clear of the floor (any gap) and breaking through it.
+    for dz in [1e-5, 1e-3, 0.1, 0.5, -0.1, -0.5] {
+        for spin in [0.0, 0.3] {
+            let label = format!("dz {dz} spin {spin}");
+            let mut topo = Topology::new();
+            let (puck, drill) = drilled_puck(&mut topo, dz, spin);
+            let solid = boolean(&mut topo, BooleanOp::Cut, puck, drill)
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            let c = 2.0 + dz;
+            let probes = [
+                (Point3::new(0.0, 0.0, c), Outside),
+                (Point3::new(5.0, 0.0, c + 2.2), Inside),
+                (Point3::new(0.0, 3.0, c), Inside),
+                (Point3::new(-5.0, 6.0, 1.0), Inside),
+            ];
+            assert_exact_solid(&topo, solid, drilled_puck_volume(c), 0.05, &probes, &label);
+        }
+    }
+}
+
+/// Breaking through the floor by 1e-2 or less, the exact pipeline either
+/// builds the right body or refuses with the operands unchanged.
+#[test]
+fn shallow_breakthrough_is_exact_or_refused() {
+    for dz in [-1e-2, -1e-3, -1e-5] {
+        let label = format!("dz {dz}");
+        let mut topo = Topology::new();
+        let (puck, drill) = drilled_puck(&mut topo, dz, 0.0);
+        let before = live_counts(&topo);
+        match boolean(&mut topo, BooleanOp::Cut, puck, drill) {
+            Ok(solid) => {
+                let c = 2.0 + dz;
+                let probes = [(Point3::new(0.0, 0.0, c), Outside)];
+                assert_exact_solid(&topo, solid, drilled_puck_volume(c), 0.05, &probes, &label);
+            }
+            Err(OperationsError::ExactOnlyUnattainable) => {
+                assert_eq!(live_counts(&topo), before, "{label}: the arena changed");
+            }
+            Err(e) => panic!("{label}: {e}"),
+        }
+    }
+}
+
+/// A 40 × 30 × 30 block bored along `x` by the radius-10 bar, and the
+/// radius-`r` drill along `z` at `y = offset`.
+fn bored_block_and_drill(topo: &mut Topology, r: f64, offset: f64) -> (SolidId, SolidId) {
+    let block = make_box(topo, 40.0, 30.0, 30.0).unwrap();
+    place(topo, block, &[Mat4::translation(-20.0, -15.0, -15.0)]);
+    let (bar, drill) = bar_and_drill(topo, r, offset, 1.0, [0.0, 0.0]);
+    let bored = boolean(topo, BooleanOp::Cut, block, bar).unwrap();
+    (bored, drill)
+}
+
+/// The bore's wall is a reversed face (the block's material lies outside its
+/// radius). The drill touching it from inside, fused into the block, leaves
+/// the bore less the drill as air: two wedges of air meeting at the contact,
+/// the K10 cut's pinch seen from the other side. Refused; short of the wall
+/// by 1e-3, or through it by 0.1, it fuses exact. (Through it by 1e-3 to
+/// 1e-2 the established assembly fails before any result exists, as on
+/// `main`, and the exact-only fuse refuses.)
+#[test]
+fn drill_fused_into_a_bore_it_touches_from_inside_is_refused() {
+    let mut topo = Topology::new();
+    let (bored, drill) = bored_block_and_drill(&mut topo, 7.0, 3.0);
+    let before = live_counts(&topo);
+    assert!(matches!(
+        boolean(&mut topo, BooleanOp::Fuse, bored, drill),
+        Err(OperationsError::ExactOnlyUnattainable)
+    ));
+    assert_eq!(live_counts(&topo), before);
+
+    for offset in [3.0 - 1e-3, 3.1] {
+        let label = format!("offset {offset}");
+        let mut topo = Topology::new();
+        let (bored, drill) = bored_block_and_drill(&mut topo, 7.0, offset);
+        let solid = boolean(&mut topo, BooleanOp::Fuse, bored, drill)
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        // Block less the bore over its 40 length, plus the drill outside the
+        // block (60 − 30 of its length) and the drill inside the bore.
+        let expected =
+            40.0 * 30.0 * 30.0 - PI * 100.0 * 40.0 + PI * 49.0 * 30.0 + shared_volume(7.0, offset);
+        let probes = [
+            (Point3::new(0.0, offset, 0.0), Inside),
+            (Point3::new(0.0, -8.0, 0.0), Outside),
+            (Point3::new(15.0, 0.0, 0.0), Outside),
+            (Point3::new(0.0, 13.0, 5.0), Inside),
+        ];
+        assert_exact_solid(&topo, solid, expected, 0.05, &probes, &label);
+    }
+}
+
+/// A 4-cube at `x = 60`, clear of everything else.
+fn distant_cube(topo: &mut Topology) -> SolidId {
+    let cube = make_box(topo, 4.0, 4.0, 4.0).unwrap();
+    place(topo, cube, &[Mat4::translation(60.0, 0.0, 0.0)]);
+    cube
+}
+
+/// The refusals every route owes a pinched result: the default and
+/// exact-only booleans refuse as exact-only, the permissive one as
+/// non-manifold, and the arena and operands are left as they were.
+fn assert_refused(topo: &mut Topology, op: BooleanOp, a: SolidId, b: SolidId, label: &str) {
+    let before = live_counts(topo);
+    let operands = [
+        solid_volume(topo, a, 1e-3).unwrap(),
+        solid_volume(topo, b, 1e-3).unwrap(),
+    ];
+    assert!(
+        matches!(
+            boolean(topo, op, a, b),
+            Err(OperationsError::ExactOnlyUnattainable)
+        ),
+        "{label}: the default boolean must refuse"
+    );
+    assert!(
+        matches!(
+            boolean_with_context(topo, op, a, b, &exact_only()),
+            Err(OperationsError::ExactOnlyUnattainable)
+        ),
+        "{label}: the exact-only boolean must refuse"
+    );
+    let permissive = boolean_with_context(topo, op, a, b, &OperationContext::new());
+    assert!(
+        matches!(permissive, Err(OperationsError::NonManifoldResult)),
+        "{label}: the permissive boolean must refuse as non-manifold, got {:?}",
+        permissive.map(|o| o.quality)
+    );
+    assert_eq!(live_counts(topo), before, "{label}: the arena changed");
+    let after = [
+        solid_volume(topo, a, 1e-3).unwrap(),
+        solid_volume(topo, b, 1e-3).unwrap(),
+    ];
+    assert!(
+        after
+            .iter()
+            .zip(&operands)
+            .all(|(x, y)| x.to_bits() == y.to_bits()),
+        "{label}: an operand changed: {after:?} vs {operands:?}"
+    );
+}
+
+/// A lump elsewhere in an operand does not hide the pinch: the result is
+/// two bodies, one of them touching itself (review of #2383, finding 1).
+/// With the drill clear of the wall the same operands cut exact.
+#[test]
+fn a_distant_lump_does_not_hide_the_pinch() {
+    let mut topo = Topology::new();
+    let (bar, drill) = bar_and_drill(&mut topo, 7.0, 3.0, 1.0, [0.0, 0.0]);
+    let cube = distant_cube(&mut topo);
+    let both = boolean(&mut topo, BooleanOp::Fuse, bar, cube).unwrap();
+    assert_refused(
+        &mut topo,
+        BooleanOp::Cut,
+        both,
+        drill,
+        "bar and cube less the drill",
+    );
+
+    let mut topo = Topology::new();
+    let (bar, drill) = bar_and_drill(&mut topo, 6.0, 3.0, 1.0, [0.0, 0.0]);
+    let cube = distant_cube(&mut topo);
+    let both = boolean(&mut topo, BooleanOp::Fuse, bar, cube).unwrap();
+    let solid = boolean(&mut topo, BooleanOp::Cut, both, drill).unwrap();
+    let probes = [
+        (Point3::new(62.0, 2.0, 2.0), Inside),
+        (Point3::new(0.0, 3.0, 0.0), Outside),
+        (Point3::new(0.0, -9.0, 0.0), Inside),
+        (Point3::new(45.0, 0.0, 0.0), Outside),
+    ];
+    let expected = bar_volume() + 64.0 - shared_volume(6.0, 3.0);
+    assert_exact_solid(&topo, solid, expected, 0.05, &probes, "r6 control");
+
+    // The bore seen from the other side, with the cube fused to the block
+    // first: still refused; through the wall by 0.1, exact.
+    let mut topo = Topology::new();
+    let (bored, drill) = bored_block_and_drill(&mut topo, 7.0, 3.0);
+    let cube = distant_cube(&mut topo);
+    let both = boolean(&mut topo, BooleanOp::Fuse, bored, cube).unwrap();
+    assert_refused(
+        &mut topo,
+        BooleanOp::Fuse,
+        both,
+        drill,
+        "bored block and cube with the drill",
+    );
+
+    let mut topo = Topology::new();
+    let (bored, drill) = bored_block_and_drill(&mut topo, 7.0, 3.1);
+    let cube = distant_cube(&mut topo);
+    let both = boolean(&mut topo, BooleanOp::Fuse, bored, cube).unwrap();
+    let solid = boolean(&mut topo, BooleanOp::Fuse, both, drill).unwrap();
+    let expected =
+        40.0 * 30.0 * 30.0 - PI * 100.0 * 40.0 + PI * 49.0 * 30.0 + shared_volume(7.0, 3.1) + 64.0;
+    let probes = [
+        (Point3::new(62.0, 2.0, 2.0), Inside),
+        (Point3::new(0.0, 3.1, 0.0), Inside),
+        (Point3::new(0.0, -8.0, 0.0), Outside),
+    ];
+    assert_exact_solid(&topo, solid, expected, 0.05, &probes, "offset 3.1 control");
+}
+
+/// The bar, and the radius-7 drill at `y = 17` touching its wall from
+/// outside at `(0, 10, 0)`, with `bridge` fused to the bar first.
+fn bar_and_outer_drill(topo: &mut Topology, bridge: Option<SolidId>) -> (SolidId, SolidId) {
+    let (bar, drill) = bar_and_drill(topo, 7.0, 17.0, 1.0, [0.0, 0.0]);
+    let bar = match bridge {
+        Some(other) => boolean(topo, BooleanOp::Fuse, bar, other).unwrap(),
+        None => bar,
+    };
+    (bar, drill)
+}
+
+/// Walls touching from outside: their union is two sectors of material
+/// meeting at the point. Left alone when they are separate bodies there
+/// (the bar and drill alone, or with a lump elsewhere); refused once a
+/// block joins them elsewhere, so the union is one body touching itself
+/// (review of #2383, finding 4).
+#[test]
+fn union_of_walls_touching_from_outside_is_refused_once_joined_elsewhere() {
+    let mut topo = Topology::new();
+    let block = make_box(&mut topo, 24.0, 16.0, 12.0).unwrap();
+    place(&mut topo, block, &[Mat4::translation(-12.0, 4.0, 4.0)]);
+    let (bar, drill) = bar_and_outer_drill(&mut topo, Some(block));
+    assert_refused(
+        &mut topo,
+        BooleanOp::Fuse,
+        bar,
+        drill,
+        "bar and block with the drill",
+    );
+    // Through the mesh fallback alone too: it came back as one approximate
+    // body (Euler characteristic 2) on every earlier revision.
+    let before = live_counts(&topo);
+    let mesh = boolean_with_context(
+        &mut topo,
+        BooleanOp::Fuse,
+        bar,
+        drill,
+        &approximate_only(0.02),
+    );
+    assert!(
+        matches!(mesh, Err(OperationsError::NonManifoldResult)),
+        "bar and block with the drill: the mesh fallback must refuse, got {:?}",
+        mesh.map(|o| o.quality)
+    );
+    assert_eq!(live_counts(&topo), before, "the arena changed");
+
+    let separate = bar_volume() + PI * 49.0 * 60.0;
+    assert!(
+        (separate - 28_085.838_323).abs() < 1e-5,
+        "oracle {separate}"
+    );
+    let probes = [
+        (Point3::new(0.0, 5.0, 0.0), Inside),
+        (Point3::new(0.0, 17.0, 0.0), Inside),
+        (Point3::new(0.0, 9.9, 3.0), Outside),
+    ];
+    for (label, cube) in [("alone", false), ("with a distant cube", true)] {
+        let mut topo = Topology::new();
+        let cube = cube.then(|| distant_cube(&mut topo));
+        let (bar, drill) = bar_and_outer_drill(&mut topo, cube);
+        let outcome = boolean_with_context(&mut topo, BooleanOp::Fuse, bar, drill, &exact_only())
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(outcome.quality, BooleanQuality::Exact, "{label}");
+        let expected = separate + if cube.is_some() { 64.0 } else { 0.0 };
+        let report = validate_solid(&topo, outcome.solid).unwrap();
+        assert!(report.is_valid(), "{label}: validation {report:?}");
+        let volume = solid_volume(&topo, outcome.solid, 1e-3).unwrap();
+        assert!(
+            (volume - expected).abs() <= 1e-6 * expected,
+            "{label}: volume {volume:.9}, closed form {expected:.9}"
+        );
+        let options = ClassifyOptions::default();
+        for &(point, want) in &probes {
+            let got = classify_point(&topo, outcome.solid, point, &options).unwrap();
+            assert_eq!(got, want, "{label}: classify {point:?}");
+        }
+
+        // The mesh fallback alone keeps the bodies apart, as they are.
+        let mut topo = Topology::new();
+        let cube = cube.is_some().then(|| distant_cube(&mut topo));
+        let (bar, drill) = bar_and_outer_drill(&mut topo, cube);
+        let outcome = boolean_with_context(
+            &mut topo,
+            BooleanOp::Fuse,
+            bar,
+            drill,
+            &approximate_only(0.02),
+        )
+        .unwrap_or_else(|e| panic!("{label}, mesh: {e}"));
+        assert!(
+            matches!(outcome.quality, BooleanQuality::Approximate { .. }),
+            "{label}, mesh: {:?}",
+            outcome.quality
+        );
+        let mesh = tessellate_solid(&topo, outcome.solid, 0.02).unwrap();
+        let quality = welded_mesh_quality(&mesh);
+        let pieces = if cube.is_some() { 3 } else { 2 };
+        assert!(quality.is_watertight(), "{label}, mesh: {quality:?}");
+        assert_eq!(
+            quality.euler_characteristic,
+            2 * pieces,
+            "{label}, mesh: {pieces} closed pieces"
+        );
+        for &(point, want) in &probes {
+            let got = classify_point(&topo, outcome.solid, point, &options).unwrap();
+            assert_eq!(got, want, "{label}, mesh: classify {point:?}");
+        }
+    }
+}
+
+/// A body elsewhere on one of the walls, or hovering beside one, fused to
+/// the bar: the radius-10 cylinder coaxial with the bar past its end
+/// (`x` from 40 to 50), and boxes 0.01 off the bar's wall, off the drill's
+/// and off the bar's wall 1.1 from the point. With the block joining the
+/// bar and drill, the union touches itself whatever else is in it: refused
+/// on every route, the mesh fallback alone included (it came back as two
+/// closed pieces on `c07fe509`, the extra body counted as the second
+/// sector). Without the block, the three bodies stay apart, exact and
+/// through the fallback alone (review of #2383, round 3).
+#[test]
+fn a_body_elsewhere_on_a_wall_does_not_hide_the_pinch() {
+    type Extra = fn(&mut Topology) -> SolidId;
+    let remote: Extra = |topo| {
+        let cylinder = make_cylinder(topo, 10.0, 10.0).unwrap();
+        place(
+            topo,
+            cylinder,
+            &[
+                Mat4::rotation_y(FRAC_PI_2),
+                Mat4::translation(40.0, 0.0, 0.0),
+            ],
+        );
+        cylinder
+    };
+    let off_bar: Extra = |topo| {
+        let cube = make_box(topo, 0.5, 0.5, 0.5).unwrap();
+        place(topo, cube, &[Mat4::translation(4.75, 10.01, -0.25)]);
+        cube
+    };
+    let off_drill: Extra = |topo| {
+        let cube = make_box(topo, 0.5, 0.5, 0.5).unwrap();
+        place(topo, cube, &[Mat4::translation(7.01, 16.75, -0.25)]);
+        cube
+    };
+    let beside_the_point: Extra = |topo| {
+        let slab = make_box(topo, 0.2, 0.05, 0.2).unwrap();
+        place(topo, slab, &[Mat4::translation(-1.3, 10.01, -0.1)]);
+        slab
+    };
+    let separate = bar_volume() + PI * 49.0 * 60.0;
+    for (label, extra, volume, point) in [
+        (
+            "coaxial cylinder past the bar",
+            remote,
+            PI * 100.0 * 10.0,
+            Point3::new(45.0, 0.0, 0.0),
+        ),
+        (
+            "box off the bar",
+            off_bar,
+            0.125,
+            Point3::new(5.0, 10.25, 0.0),
+        ),
+        (
+            "box off the drill",
+            off_drill,
+            0.125,
+            Point3::new(7.25, 17.0, 0.0),
+        ),
+        (
+            "slab beside the point",
+            beside_the_point,
+            0.002,
+            Point3::new(-1.2, 10.035, 0.0),
+        ),
+    ] {
+        let mut topo = Topology::new();
+        let block = make_box(&mut topo, 24.0, 16.0, 12.0).unwrap();
+        place(&mut topo, block, &[Mat4::translation(-12.0, 4.0, 4.0)]);
+        let (bar, drill) = bar_and_outer_drill(&mut topo, Some(block));
+        let other = extra(&mut topo);
+        let bar = boolean(&mut topo, BooleanOp::Fuse, bar, other).unwrap();
+        assert_refused(&mut topo, BooleanOp::Fuse, bar, drill, label);
+        let before = live_counts(&topo);
+        let mesh = boolean_with_context(
+            &mut topo,
+            BooleanOp::Fuse,
+            bar,
+            drill,
+            &approximate_only(0.02),
+        );
+        assert!(
+            matches!(mesh, Err(OperationsError::NonManifoldResult)),
+            "{label}, bridged: the mesh fallback must refuse, got {:?}",
+            mesh.map(|o| o.quality)
+        );
+        assert_eq!(live_counts(&topo), before, "{label}: the arena changed");
+
+        // Without the block: three bodies, exact and through the fallback.
+        let expected = separate + volume;
+        let probes = [
+            (Point3::new(0.0, 5.0, 0.0), Inside),
+            (Point3::new(0.0, 17.0, 0.0), Inside),
+            (point, Inside),
+            (Point3::new(0.0, 9.9, 3.0), Outside),
+        ];
+        let options = ClassifyOptions::default();
+        for (context, exact) in [(exact_only(), true), (approximate_only(0.02), false)] {
+            let mut topo = Topology::new();
+            let (bar, drill) = bar_and_outer_drill(&mut topo, None);
+            let other = extra(&mut topo);
+            let bar = boolean(&mut topo, BooleanOp::Fuse, bar, other).unwrap();
+            let outcome = boolean_with_context(&mut topo, BooleanOp::Fuse, bar, drill, &context)
+                .unwrap_or_else(|e| panic!("{label}, exact {exact}: {e}"));
+            let got = solid_volume(&topo, outcome.solid, 1e-3).unwrap();
+            if exact {
+                assert_eq!(outcome.quality, BooleanQuality::Exact, "{label}");
+                let report = validate_solid(&topo, outcome.solid).unwrap();
+                assert!(report.is_valid(), "{label}: validation {report:?}");
+                assert!(
+                    (got - expected).abs() <= 1e-6 * expected,
+                    "{label}: volume {got:.9}, closed form {expected:.9}"
+                );
+            } else {
+                assert!(
+                    matches!(outcome.quality, BooleanQuality::Approximate { .. }),
+                    "{label}, mesh: {:?}",
+                    outcome.quality
+                );
+                let area = solid_surface_area(&topo, outcome.solid, 1e-3).unwrap();
+                assert!(
+                    (got - expected).abs() <= 0.02 * area,
+                    "{label}, mesh: volume {got:.6}, closed form {expected:.6}"
+                );
+            }
+            let mesh = tessellate_solid(&topo, outcome.solid, 0.02).unwrap();
+            let quality = welded_mesh_quality(&mesh);
+            assert!(
+                quality.is_watertight(),
+                "{label}, exact {exact}: {quality:?}"
+            );
+            assert_eq!(
+                quality.euler_characteristic, 6,
+                "{label}, exact {exact}: three closed pieces"
+            );
+            for &(at, want) in &probes {
+                let got = classify_point(&topo, outcome.solid, at, &options).unwrap();
+                assert_eq!(got, want, "{label}, exact {exact}: classify {at:?}");
+            }
+        }
+    }
+}
+
+/// The bar and the radius-7 drill at `y = 17` touching it from outside at
+/// `(0, 10, 0)`, each `length` long and centred on the point, the bar fused
+/// first with `extra` (a box `(size, corner)`) and, when `bridged`, with the
+/// block joining it to the drill elsewhere (`length` 60 only).
+fn walls_with_a_box(
+    topo: &mut Topology,
+    length: f64,
+    bridged: bool,
+    (size, corner): ([f64; 3], [f64; 3]),
+) -> (SolidId, SolidId) {
+    let bar = make_cylinder(topo, 10.0, length).unwrap();
+    place(
+        topo,
+        bar,
+        &[
+            Mat4::rotation_y(FRAC_PI_2),
+            Mat4::translation(-length / 2.0, 0.0, 0.0),
+        ],
+    );
+    let drill = make_cylinder(topo, 7.0, length).unwrap();
+    place(topo, drill, &[Mat4::translation(0.0, 17.0, -length / 2.0)]);
+    let mut bar = bar;
+    if bridged {
+        let block = make_box(topo, 24.0, 16.0, 12.0).unwrap();
+        place(topo, block, &[Mat4::translation(-12.0, 4.0, 4.0)]);
+        bar = boolean(topo, BooleanOp::Fuse, bar, block).unwrap();
+    }
+    let extra = make_box(topo, size[0], size[1], size[2]).unwrap();
+    place(
+        topo,
+        extra,
+        &[Mat4::translation(corner[0], corner[1], corner[2])],
+    );
+    (boolean(topo, BooleanOp::Fuse, bar, extra).unwrap(), drill)
+}
+
+/// A box in the gap between walls touching from outside, within the mesh
+/// fallback's deflection of one wall or both but no sample of either
+/// (review of #2383, round 4). The mesh reading took any face within the
+/// deflection of a wall for a face on it:
+///
+/// - **P1.** With the block joining the bar and drill, a slab
+///   `0.04 × 0.012 × 0.10` at `(0.78, 10.024592881, −0.05)`, 0.007 clear of
+///   the drill, was read as the drill's wall nearest the point, and the
+///   drill's own face there (a strip of merged facets 0.0025 from the point,
+///   read by its nearest vertex, 4 away) fell outside the reach: the union
+///   touching itself came back from the fallback (`283b2ecaf`).
+/// - **P2.** Without the block, a box `0.04 × 0.052 × 0.10` at
+///   `(0.98, 10.01, −0.05)`, within the deflection of both walls, was read
+///   as one piece on both and the three bodies were refused, at lengths 3
+///   and 60; so was the bar with that box as a tab fused to it.
+///
+/// A wall face must now hold a sample of the wall (a vertex on its carrier
+/// within the linear tolerance), and a face's distance is read to its
+/// polygon. Bridged, each case is refused on every route, the fallback
+/// alone included, the arena unchanged; unbridged, the bodies stay apart,
+/// exact and through the fallback alone, at clearances from 0.007 down to
+/// `2e-7`.
+#[test]
+fn a_box_between_walls_touching_from_outside_is_no_wall() {
+    // The P1 slab, `clear` from the drill at its near top corner.
+    let slab = |clear: f64| {
+        let top = 17.0 - ((7.0 + clear) * (7.0 + clear) - 0.78 * 0.78_f64).sqrt();
+        ([0.04, 0.012, 0.10], [0.78, top - 0.012, -0.05])
+    };
+    let p1 = ([0.04, 0.012, 0.10], [0.78, 10.024_592_881, -0.05]);
+    let gap_box = |gap: f64| ([0.04, 0.052, 0.10], [0.98, 10.0 + gap, -0.05]);
+    let tab = ([0.04, 0.072, 0.10], [0.98, 9.99, -0.05]);
+
+    for (label, extra) in [
+        ("P1 slab 0.007 off the drill", p1),
+        ("P1 slab 2e-7 off the drill", slab(2e-7)),
+        ("P2 box 0.01 off the bar", gap_box(0.01)),
+        ("bar tab", tab),
+    ] {
+        let mut topo = Topology::new();
+        let (bar, drill) = walls_with_a_box(&mut topo, 60.0, true, extra);
+        assert_refused(&mut topo, BooleanOp::Fuse, bar, drill, label);
+        let before = live_counts(&topo);
+        let mesh = boolean_with_context(
+            &mut topo,
+            BooleanOp::Fuse,
+            bar,
+            drill,
+            &approximate_only(0.02),
+        );
+        assert!(
+            matches!(mesh, Err(OperationsError::NonManifoldResult)),
+            "{label}, bridged: the mesh fallback must refuse, got {:?}",
+            mesh.map(|o| o.quality)
+        );
+        assert_eq!(live_counts(&topo), before, "{label}: the arena changed");
+    }
+
+    // The tab's material outside the bar: its box less the bar's part.
+    let inside_bar = 0.04 * simpson(|z| (100.0 - z * z).sqrt() - 9.99, -0.05, 0.05);
+    let options = ClassifyOptions::default();
+    for (label, extra, lengths, pieces) in [
+        ("P1 slab 0.007 off the drill", p1, &[3.0, 60.0][..], 3),
+        ("P1 slab 2e-7 off the drill", slab(2e-7), &[60.0][..], 3),
+        (
+            "P2 box 0.01 off the bar",
+            gap_box(0.01),
+            &[3.0, 60.0][..],
+            3,
+        ),
+        ("P2 box 1e-3 off the bar", gap_box(1e-3), &[3.0][..], 3),
+        ("P2 box 2e-7 off the bar", gap_box(2e-7), &[3.0][..], 3),
+        ("bar tab", tab, &[3.0, 60.0][..], 2),
+    ] {
+        let (size, corner) = extra;
+        let box_volume = size[0] * size[1] * size[2];
+        let added = if pieces == 2 {
+            box_volume - inside_bar
+        } else {
+            box_volume
+        };
+        let middle = Point3::new(
+            corner[0] + size[0] / 2.0,
+            corner[1] + size[1] / 2.0 + if pieces == 2 { 0.01 } else { 0.0 },
+            0.0,
+        );
+        let probes = [
+            (Point3::new(0.0, 5.0, 0.0), Inside),
+            (Point3::new(0.0, 17.0, 0.0), Inside),
+            (middle, Inside),
+            (Point3::new(0.0, 9.9, 3.0), Outside),
+        ];
+        for &length in lengths {
+            let expected = PI * (100.0 + 49.0) * length + added;
+            for (context, exact) in [(exact_only(), true), (approximate_only(0.02), false)] {
+                let label = format!("{label}, length {length}, exact {exact}");
+                let mut topo = Topology::new();
+                let (bar, drill) = walls_with_a_box(&mut topo, length, false, extra);
+                let outcome =
+                    boolean_with_context(&mut topo, BooleanOp::Fuse, bar, drill, &context)
+                        .unwrap_or_else(|e| panic!("{label}: {e}"));
+                let got = solid_volume(&topo, outcome.solid, 1e-3).unwrap();
+                if exact {
+                    assert_eq!(outcome.quality, BooleanQuality::Exact, "{label}");
+                    let report = validate_solid(&topo, outcome.solid).unwrap();
+                    assert!(report.is_valid(), "{label}: validation {report:?}");
+                    assert!(
+                        (got - expected).abs() <= 1e-6 * expected,
+                        "{label}: volume {got:.9}, closed form {expected:.9}"
+                    );
+                } else {
+                    assert!(
+                        matches!(outcome.quality, BooleanQuality::Approximate { .. }),
+                        "{label}: {:?}",
+                        outcome.quality
+                    );
+                    let area = solid_surface_area(&topo, outcome.solid, 1e-3).unwrap();
+                    assert!(
+                        (got - expected).abs() <= 0.02 * area,
+                        "{label}: volume {got:.6}, closed form {expected:.6}"
+                    );
+                }
+                let mesh = tessellate_solid(&topo, outcome.solid, 0.02).unwrap();
+                let quality = welded_mesh_quality(&mesh);
+                assert!(quality.is_watertight(), "{label}: {quality:?}");
+                assert_eq!(
+                    quality.euler_characteristic,
+                    2 * pieces,
+                    "{label}: {pieces} closed pieces"
+                );
+                for &(at, want) in &probes {
+                    let got = classify_point(&topo, outcome.solid, at, &options).unwrap();
+                    assert_eq!(got, want, "{label}: classify {at:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A slab past the ends of short walls touching from outside, its corners
+/// on both walls' carriers (review of #2383, round 5). The bar and drill
+/// are 1.2 long, centred on the point; the slab spans `x, z ∈ [c, c + 0.04]`
+/// past both ends and `y` from the bar's carrier to the drill's at `c`, so
+/// its bottom corners lie on the bar's carrier and its top corners on the
+/// drill's, at least 0.08 (for `c = 0.68`) from either finite wall. On
+/// `b1ae520c8` those corners counted as samples of the walls, the slab as
+/// one piece on both, and the three bodies were refused by the mesh
+/// fallback with either face-unification setting. A sample must now lie on
+/// one of the operand's faces on the carrier. Exact and through the
+/// fallback, with faces unified or not, the slab's faces moved 1e-5 inward
+/// and the slab nearer the ends: three closed bodies.
+#[test]
+fn a_slab_past_the_walls_ends_on_their_carriers_is_no_wall() {
+    let length = 1.2;
+    let options = ClassifyOptions::default();
+    for (label, corner, inset) in [
+        ("slab at 0.68 on both carriers", 0.68_f64, [0.0_f64, 0.0]),
+        ("slab at 0.68, faces 1e-5 in", 0.68, [1e-5, 1e-5]),
+        (
+            "slab at 0.68, bottom on the bar's carrier",
+            0.68,
+            [0.0, 1e-5],
+        ),
+        ("slab at 0.62 on both carriers", 0.62, [0.0, 0.0]),
+    ] {
+        let low = (100.0 - corner * corner).sqrt() + inset[0];
+        let high = 17.0 - (49.0 - corner * corner).sqrt() - inset[1];
+        let expected = PI * (100.0 + 49.0) * length + 0.04 * (high - low) * 0.04;
+        let probes = [
+            (Point3::new(0.0, 5.0, 0.0), Inside),
+            (Point3::new(0.0, 17.0, 0.0), Inside),
+            (
+                Point3::new(corner + 0.02, f64::midpoint(low, high), corner + 0.02),
+                Inside,
+            ),
+            (Point3::new(corner + 0.02, 9.0, corner + 0.02), Outside),
+            (Point3::new(0.0, 9.9, 3.0), Outside),
+        ];
+        for unify_faces in [true, false] {
+            for (context, exact) in [(exact_only(), true), (approximate_only(0.02), false)] {
+                let label = format!("{label}, unify {unify_faces}, exact {exact}");
+                let mut topo = Topology::new();
+                let bar = make_cylinder(&mut topo, 10.0, length).unwrap();
+                place(
+                    &mut topo,
+                    bar,
+                    &[
+                        Mat4::rotation_y(FRAC_PI_2),
+                        Mat4::translation(-length / 2.0, 0.0, 0.0),
+                    ],
+                );
+                let drill = make_cylinder(&mut topo, 7.0, length).unwrap();
+                place(
+                    &mut topo,
+                    drill,
+                    &[Mat4::translation(0.0, 17.0, -length / 2.0)],
+                );
+                let slab = make_box(&mut topo, 0.04, high - low, 0.04).unwrap();
+                place(&mut topo, slab, &[Mat4::translation(corner, low, corner)]);
+                let bar = boolean(&mut topo, BooleanOp::Fuse, bar, slab).unwrap();
+                let opts = BooleanOptions {
+                    unify_faces,
+                    ..BooleanOptions::default()
+                };
+                let outcome = boolean_outcome_with_options(
+                    &mut topo,
+                    BooleanOp::Fuse,
+                    bar,
+                    drill,
+                    &opts,
+                    &context,
+                )
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+                let got = solid_volume(&topo, outcome.solid, 1e-3).unwrap();
+                if exact {
+                    assert_eq!(outcome.quality, BooleanQuality::Exact, "{label}");
+                    let report = validate_solid(&topo, outcome.solid).unwrap();
+                    assert!(report.is_valid(), "{label}: validation {report:?}");
+                    assert!(
+                        (got - expected).abs() <= 1e-6 * expected,
+                        "{label}: volume {got:.9}, closed form {expected:.9}"
+                    );
+                } else {
+                    assert!(
+                        matches!(outcome.quality, BooleanQuality::Approximate { .. }),
+                        "{label}: {:?}",
+                        outcome.quality
+                    );
+                    let area = solid_surface_area(&topo, outcome.solid, 1e-3).unwrap();
+                    assert!(
+                        (got - expected).abs() <= 0.02 * area,
+                        "{label}: volume {got:.6}, closed form {expected:.6}"
+                    );
+                }
+                let mesh = tessellate_solid(&topo, outcome.solid, 0.02).unwrap();
+                let quality = welded_mesh_quality(&mesh);
+                assert!(quality.is_watertight(), "{label}: {quality:?}");
+                assert_eq!(
+                    quality.euler_characteristic, 6,
+                    "{label}: three closed bodies"
+                );
+                for &(at, want) in &probes {
+                    let got = classify_point(&topo, outcome.solid, at, &options).unwrap();
+                    assert_eq!(got, want, "{label}: classify {at:?}");
+                }
+            }
+        }
+    }
+}
+
+fn region_volumes(topo: &Topology, result: &BooleanRegionsResult) -> Vec<f64> {
+    result
+        .regions
+        .iter()
+        .map(|region| solid_volume(topo, region.solid, 1e-3).unwrap())
+        .collect()
+}
+
+/// The region routes refuse the pinched cut as the plain boolean does, the
+/// arena unchanged (review of #2383, finding 2); the intersection, the cut
+/// with the drill clear of the wall and the drill less the bar (two regions
+/// touching at the point, one sector each) stay exact.
+#[test]
+fn region_routes_refuse_the_pinched_cut() {
+    for compound in [false, true] {
+        let label = if compound {
+            "compound regions"
+        } else {
+            "regions"
+        };
+        let run = |topo: &mut Topology, op: BooleanOp, a: SolidId, b: SolidId| {
+            if compound {
+                let a = topo.add_compound(Compound::new(vec![a]));
+                let b = topo.add_compound(Compound::new(vec![b]));
+                boolean_compound_regions(topo, op, a, b)
+            } else {
+                boolean_regions(topo, op, a, b)
+            }
+        };
+
+        // Live counts leave compounds out, so the refused call's own
+        // one-member compounds do not count as a change.
+        let mut topo = Topology::new();
+        let (bar, drill) = bar_and_drill(&mut topo, 7.0, 3.0, 1.0, [0.0, 0.0]);
+        let before = live_counts(&topo);
+        assert!(
+            matches!(
+                run(&mut topo, BooleanOp::Cut, bar, drill),
+                Err(OperationsError::ExactOnlyUnattainable)
+            ),
+            "{label}: the pinched cut must refuse"
+        );
+        assert_eq!(live_counts(&topo), before, "{label}: the arena changed");
+
+        for (op, r, a_is_bar, expected) in [
+            (
+                BooleanOp::Cut,
+                6.0,
+                true,
+                vec![bar_volume() - shared_volume(6.0, 3.0)],
+            ),
+            (
+                BooleanOp::Intersect,
+                7.0,
+                true,
+                vec![shared_volume(7.0, 3.0)],
+            ),
+            (BooleanOp::Cut, 7.0, false, {
+                let half = (PI * 49.0 * 60.0 - shared_volume(7.0, 3.0)) / 2.0;
+                vec![half, half]
+            }),
+        ] {
+            let case = format!("{label}: {op:?} r {r}");
+            let mut topo = Topology::new();
+            let (bar, drill) = bar_and_drill(&mut topo, r, 3.0, 1.0, [0.0, 0.0]);
+            let (a, b) = if a_is_bar { (bar, drill) } else { (drill, bar) };
+            let result = run(&mut topo, op, a, b).unwrap_or_else(|e| panic!("{case}: {e}"));
+            let volumes = region_volumes(&topo, &result);
+            assert_eq!(volumes.len(), expected.len(), "{case}: regions {volumes:?}");
+            for (volume, want) in volumes.iter().zip(&expected) {
+                assert!(
+                    (volume - want).abs() <= 1e-6 * want,
+                    "{case}: region volume {volume:.9}, closed form {want:.9}"
+                );
+            }
+            for region in &result.regions {
+                let report = validate_solid(&topo, region.solid).unwrap();
+                assert!(report.is_valid(), "{case}: validation {report:?}");
+                let mesh = tessellate_solid(&topo, region.solid, 0.05).unwrap();
+                let quality = welded_mesh_quality(&mesh);
+                assert!(quality.is_watertight(), "{case}: mesh {quality:?}");
+            }
+        }
+    }
+}
+
+fn approximate_only(budget: f64) -> OperationContext {
+    OperationContext::new().with_fallback(FallbackPolicy::ApproximateOnly { budget })
+}
+
+/// [`assert_refused`], and the region routes (plain, and with each operand
+/// a one-member compound) and the mesh fallback run alone within `budget`
+/// refusing too, the arena unchanged.
+fn assert_refused_everywhere(
+    topo: &mut Topology,
+    op: BooleanOp,
+    a: SolidId,
+    b: SolidId,
+    budget: f64,
+    label: &str,
+) {
+    assert_refused(topo, op, a, b, label);
+    let before = live_counts(topo);
+    assert!(
+        matches!(
+            boolean_regions(topo, op, a, b),
+            Err(OperationsError::ExactOnlyUnattainable)
+        ),
+        "{label}: the regions route must refuse"
+    );
+    let (ca, cb) = (
+        topo.add_compound(Compound::new(vec![a])),
+        topo.add_compound(Compound::new(vec![b])),
+    );
+    assert!(
+        matches!(
+            boolean_compound_regions(topo, op, ca, cb),
+            Err(OperationsError::ExactOnlyUnattainable)
+        ),
+        "{label}: the compound regions route must refuse"
+    );
+    let mesh = boolean_with_context(topo, op, a, b, &approximate_only(budget));
+    assert!(
+        matches!(mesh, Err(OperationsError::NonManifoldResult)),
+        "{label}: the mesh fallback must refuse as non-manifold, got {:?}",
+        mesh.map(|o| o.quality)
+    );
+    assert_eq!(live_counts(topo), before, "{label}: the arena changed");
+}
+
+/// The K10 bar and a radius-`r` drill at a hundredth of the scale, the bar
+/// first fused with a 0.004 cube whose floor is `gap` above the contact
+/// point `(0, 0.1, 0)`: a lump of its own, clear of the drill.
+fn bar_and_cube_beside_the_contact(topo: &mut Topology, r: f64, gap: f64) -> (SolidId, SolidId) {
+    let (bar, drill) = bar_and_drill(topo, r, 3.0, 0.01, [0.0, 0.0]);
+    let cube = make_box(topo, 0.004, 0.004, 0.004).unwrap();
+    place(topo, cube, &[Mat4::translation(-0.002, 0.1 + gap, -0.002)]);
+    (boolean(topo, BooleanOp::Fuse, bar, cube).unwrap(), drill)
+}
+
+/// A lump beside the contact does not hide the pinch, however near it lies
+/// (review of #2383, round 2, finding 1). On `e7523e53b` the pieces were read
+/// from every result face near the point, so a cube 4e-4 above it (inside
+/// the reach set by the walls, which stop 3.47e-4 short) counted as a
+/// second piece and the pinched cut was kept exact by the plain, region and
+/// one-member compound routes. Only the faces on the two walls count now,
+/// and the walls' own faces are all that decide whether the contact is
+/// read, so the cube refuses from 2e-3 down to 1e-8 away (either side of
+/// the linear tolerance and of every margin the gate has used), on every
+/// route and through the mesh fallback alone. With the drill clear of the
+/// wall the same operands cut exact, and the drill less the bar and cube is
+/// the two bodies touching at the point.
+#[test]
+fn a_lump_beside_the_contact_does_not_hide_the_pinch() {
+    for gap in [2e-3, 4e-4, 1e-4, 1.1e-6, 9e-7, 5e-7, 1.1e-7, 9e-8, 1e-8] {
+        let mut topo = Topology::new();
+        let (both, drill) = bar_and_cube_beside_the_contact(&mut topo, 7.0, gap);
+        assert_refused_everywhere(
+            &mut topo,
+            BooleanOp::Cut,
+            both,
+            drill,
+            2e-4,
+            &format!("cube {gap:e} above the point"),
+        );
+    }
+
+    // The bar and the cube as separate members of a compound.
+    let mut topo = Topology::new();
+    let (bar, drill) = bar_and_drill(&mut topo, 7.0, 3.0, 0.01, [0.0, 0.0]);
+    let cube = make_box(&mut topo, 0.004, 0.004, 0.004).unwrap();
+    place(
+        &mut topo,
+        cube,
+        &[Mat4::translation(-0.002, 0.1004, -0.002)],
+    );
+    let before = live_counts(&topo);
+    let (ca, cb) = (
+        topo.add_compound(Compound::new(vec![bar, cube])),
+        topo.add_compound(Compound::new(vec![drill])),
+    );
+    assert!(
+        matches!(
+            boolean_compound_regions(&mut topo, BooleanOp::Cut, ca, cb),
+            Err(OperationsError::ExactOnlyUnattainable)
+        ),
+        "two-member compound: the pinched cut must refuse"
+    );
+    assert_eq!(
+        live_counts(&topo),
+        before,
+        "two-member compound: the arena changed"
+    );
+
+    let s3 = 1e-6;
+    for gap in [4e-4, 1e-6] {
+        let label = format!("r6 control, cube {gap:e} above the point");
+        let mut topo = Topology::new();
+        let (both, drill) = bar_and_cube_beside_the_contact(&mut topo, 6.0, gap);
+        let solid = boolean(&mut topo, BooleanOp::Cut, both, drill)
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let expected = (bar_volume() - shared_volume(6.0, 3.0)).mul_add(s3, 6.4e-8);
+        let probes = [
+            (Point3::new(0.0, 0.102 + gap, 0.0), Inside),
+            (Point3::new(0.0, 0.03, 0.0), Outside),
+            (Point3::new(0.0, -0.09, 0.0), Inside),
+            (Point3::new(0.0, 0.0995, 0.0), Inside),
+        ];
+        assert_exact_solid(&topo, solid, expected, 5e-4, &probes, &label);
+
+        let label = format!("drill less bar and cube {gap:e} above the point");
+        let mut topo = Topology::new();
+        let (both, drill) = bar_and_cube_beside_the_contact(&mut topo, 7.0, gap);
+        let result = boolean_regions(&mut topo, BooleanOp::Cut, drill, both)
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let half = (PI * 49.0 * 60.0 - shared_volume(7.0, 3.0)) * s3 / 2.0;
+        let volumes = region_volumes(&topo, &result);
+        assert_eq!(volumes.len(), 2, "{label}: regions {volumes:?}");
+        for volume in volumes {
+            assert!(
+                (volume - half).abs() <= 1e-6 * half,
+                "{label}: region volume {volume:e}, closed form {half:e}"
+            );
+        }
+    }
+}
+
+/// The drill less the bar is two bodies touching at the point, one sector
+/// of material each. With the exact pipeline skipped (`ApproximateOnly`)
+/// the mesh fallback builds them apart and they stand (review of #2383,
+/// round 2, finding 2): valid, two closed pieces (Euler characteristic 4),
+/// material in each and air between, the volume within the deflection
+/// times the area of the closed form, at three scales. On `e7523e53b` the
+/// zero thickness proven from the operands refused it before any mesh was
+/// built; the mesh is read now, and only one body touching itself is
+/// refused: the bar less the drill, the arena unchanged. A fallback that
+/// builds no mesh (its work limit at scale 100) keeps its own error.
+#[test]
+fn reversed_cut_through_the_mesh_keeps_its_two_pieces() {
+    let options = ClassifyOptions::default();
+    for scale in [0.01, 1.0, 100.0] {
+        let label = format!("scale {scale}");
+        let budget = 0.02 * scale;
+        let mut topo = Topology::new();
+        let (bar, drill) = bar_and_drill(&mut topo, 7.0, 3.0, scale, [0.0, 0.0]);
+        let outcome = boolean_with_context(
+            &mut topo,
+            BooleanOp::Cut,
+            drill,
+            bar,
+            &approximate_only(budget),
+        )
+        .unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert!(
+            matches!(outcome.quality, BooleanQuality::Approximate { .. }),
+            "{label}: {:?}",
+            outcome.quality
+        );
+        let solid = outcome.solid;
+        let report = validate_solid(&topo, solid).unwrap();
+        assert!(report.is_valid(), "{label}: validation {report:?}");
+        let mesh = tessellate_solid(&topo, solid, budget).unwrap();
+        let quality = welded_mesh_quality(&mesh);
+        assert!(quality.is_watertight(), "{label}: mesh {quality:?}");
+        assert_eq!(
+            quality.euler_characteristic, 4,
+            "{label}: two closed pieces"
+        );
+        let s3 = scale * scale * scale;
+        let expected = (PI * 49.0 * 60.0 - shared_volume(7.0, 3.0)) * s3;
+        let volume = solid_volume(&topo, solid, budget).unwrap();
+        let area = solid_surface_area(&topo, solid, budget).unwrap();
+        assert!(
+            (volume - expected).abs() <= budget * area,
+            "{label}: volume {volume:e}, closed form {expected:e}, slab {:e}",
+            budget * area
+        );
+        for (point, want) in [
+            (Point3::new(0.0, 3.0, 20.0), Inside),
+            (Point3::new(0.0, 3.0, -20.0), Inside),
+            (Point3::new(0.0, 3.0, 0.0), Outside),
+            (Point3::new(0.0, 3.0, 35.0), Outside),
+        ] {
+            let point = Point3::new(point.x() * scale, point.y() * scale, point.z() * scale);
+            let got = classify_point(&topo, solid, point, &options).unwrap();
+            assert_eq!(got, want, "{label}: classify {point:?}");
+        }
+
+        // With the fallback allowed the exact pipeline answers at scales
+        // 0.01 and 1 (the two bodies, exact). At scale 100 it fails, and the
+        // mesh fallback at its default deflection stops at its work limit:
+        // that error stands, never a non-manifold label on the valid split
+        // (`e7523e53b` refused it as non-manifold before building a mesh).
+        let mut topo = Topology::new();
+        let (bar, drill) = bar_and_drill(&mut topo, 7.0, 3.0, scale, [0.0, 0.0]);
+        let before = live_counts(&topo);
+        match boolean_with_context(
+            &mut topo,
+            BooleanOp::Cut,
+            drill,
+            bar,
+            &OperationContext::new(),
+        ) {
+            Ok(outcome) if scale <= 1.0 => {
+                assert_eq!(outcome.quality, BooleanQuality::Exact, "{label}, allowed");
+                let volume = solid_volume(&topo, outcome.solid, 1e-3 * scale).unwrap();
+                assert!(
+                    (volume - expected).abs() <= 1e-6 * expected,
+                    "{label}, allowed: volume {volume:e}, closed form {expected:e}"
+                );
+            }
+            Err(OperationsError::InvalidInput { reason })
+                if scale > 1.0 && reason.contains("mesh boolean work limit exceeded") =>
+            {
+                assert_eq!(
+                    live_counts(&topo),
+                    before,
+                    "{label}, allowed: the arena changed"
+                );
+            }
+            other => panic!(
+                "{label}, allowed: the two bodies, or the mesh work limit at scale 100, got {:?}",
+                other.map(|o| o.quality)
+            ),
+        }
+
+        let mut topo = Topology::new();
+        let (bar, drill) = bar_and_drill(&mut topo, 7.0, 3.0, scale, [0.0, 0.0]);
+        let before = live_counts(&topo);
+        let pinched = boolean_with_context(
+            &mut topo,
+            BooleanOp::Cut,
+            bar,
+            drill,
+            &approximate_only(budget),
+        );
+        assert!(
+            matches!(pinched, Err(OperationsError::NonManifoldResult)),
+            "{label}: the bar less the drill must refuse, got {:?}",
+            pinched.map(|o| o.quality)
+        );
+        assert_eq!(live_counts(&topo), before, "{label}: the arena changed");
+    }
+}
+
+/// The K10 drill moved off the contact by `dy`.
+fn offset_cut(topo: &mut Topology, dy: f64) -> Result<SolidId, OperationsError> {
+    let (bar, drill) = bar_and_drill(topo, 7.0, 3.0 + dy, 1.0, [0.0, 0.0]);
+    boolean(topo, BooleanOp::Cut, bar, drill)
+}
+
+/// The tangent point is found within phase FF's tangency band, `1e-9` of
+/// `r₁ + r₂` (1.7e-8 here), not the 1e-7 linear tolerance (review of #2383,
+/// finding 5). Within the band, 1e-8 either side, the cut is the contact
+/// and refused. Past it, at 3e-8 and 5e-8 (inside the linear tolerance) and
+/// at 2e-7 (outside), the B-rep is no pinch: valid, of its closed-form
+/// volume, with material where it should be. Its section edges pass
+/// 3.7e-4 to 1e-3 from the point and no two of them come within 8.9e-4 of
+/// each other there. At 2e-7 the display mesh is watertight too; at 3e-8
+/// the welded mesh carries non-manifold edges (see the ignored repro).
+#[test]
+fn offsets_about_the_tangency_band() {
+    for dy in [-1e-8, 1e-8] {
+        let mut topo = Topology::new();
+        let (bar, drill) = bar_and_drill(&mut topo, 7.0, 3.0 + dy, 1.0, [0.0, 0.0]);
+        assert_refused(&mut topo, BooleanOp::Cut, bar, drill, &format!("dy {dy}"));
+    }
+    let options = ClassifyOptions::default();
+    for dy in [-5e-8, -3e-8, 3e-8, 5e-8] {
+        let label = format!("dy {dy}");
+        let mut topo = Topology::new();
+        let solid = offset_cut(&mut topo, dy).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let report = validate_solid(&topo, solid).unwrap();
+        assert!(report.is_valid(), "{label}: validation {report:?}");
+        let expected = bar_volume() - shared_volume(7.0, 3.0 + dy);
+        let volume = solid_volume(&topo, solid, 1e-3).unwrap();
+        assert!(
+            (volume - expected).abs() <= 1e-6 * expected,
+            "{label}: volume {volume:.9}, closed form {expected:.9}"
+        );
+        for (point, want) in [
+            (Point3::new(0.0, 3.0, 0.0), Outside),
+            (Point3::new(0.0, -9.0, 0.0), Inside),
+            (Point3::new(20.0, 9.0, 0.0), Inside),
+            (Point3::new(0.0, 9.0, 0.0), Outside),
+        ] {
+            let got = classify_point(&topo, solid, point, &options).unwrap();
+            assert_eq!(got, want, "{label}: classify {point:?}");
+        }
+    }
+    for dy in [-2e-7, 2e-7] {
+        let label = format!("dy {dy}");
+        let mut topo = Topology::new();
+        let solid = offset_cut(&mut topo, dy).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let probes = [
+            (Point3::new(0.0, 3.0, 0.0), Outside),
+            (Point3::new(0.0, -9.0, 0.0), Inside),
+            (Point3::new(20.0, 9.0, 0.0), Inside),
+        ];
+        let expected = bar_volume() - shared_volume(7.0, 3.0 + dy);
+        assert_exact_solid(&topo, solid, expected, 0.05, &probes, &label);
+    }
+}
+
+/// The 3e-8 cut's B-rep is valid and of its closed-form volume, but its
+/// display mesh at 0.05 welds into four non-manifold edges: the section
+/// edges run 3.7e-4 to 1e-3 from the point, under the mesh's chords.
+#[test]
+#[ignore = "ready repro: display mesh of the cut 3e-8 past the tangency welds non-manifold edges"]
+fn display_mesh_just_past_the_tangency_band_is_watertight() {
+    let mut topo = Topology::new();
+    let solid = offset_cut(&mut topo, 3e-8).unwrap();
+    let mesh = tessellate_solid(&topo, solid, 0.05).unwrap();
+    let quality = welded_mesh_quality(&mesh);
+    assert!(quality.is_watertight(), "{quality:?}");
+}
