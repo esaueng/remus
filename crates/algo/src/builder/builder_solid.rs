@@ -1954,7 +1954,22 @@ fn shell_is_outward_oriented(topo: &Topology, faces: &[FaceId]) -> Option<bool> 
             .copied()
             .unwrap_or(origin)
     } else {
-        origin
+        // Keep the quadrature local on a torus band too. Its sampled
+        // vector area need not cancel its neighbours' areas exactly.
+        faces
+            .iter()
+            .find_map(|&fid| {
+                let FaceSurface::Torus(torus) = topo.face(fid).ok()?.surface() else {
+                    return None;
+                };
+                crate::classifier::rectangular_torus_domain(
+                    topo,
+                    fid,
+                    remus_math::tolerance::Tolerance::default(),
+                )?;
+                Some(torus.center())
+            })
+            .unwrap_or(origin)
     };
     let mut flux = 0.0_f64;
     let mut any = false;
@@ -2012,10 +2027,23 @@ fn shell_is_outward_oriented(topo: &Topology, faces: &[FaceId]) -> Option<bool> 
             if let Some(polygon) = &trim {
                 uvs = polygon.iter().map(|p| (p.x(), p.y())).collect();
             }
-            let (u_lo, u_hi, v_lo, v_hi) = uvs.iter().fold(
-                (f64::MAX, f64::MIN, f64::MAX, f64::MIN),
-                |(ul, uh, vl, vh), &(u, v)| (ul.min(u), uh.max(u), vl.min(v), vh.max(v)),
-            );
+            // A torus band can cross either angular seam. The extrema of
+            // independently projected samples then include the omitted
+            // part of the turn. Follow the same lifted rectangle as the
+            // ray classifier, retaining the sampled path for other trims.
+            let (u_lo, u_hi, v_lo, v_hi) = if let Some(((u, du), (v, dv))) =
+                crate::classifier::rectangular_torus_domain(
+                    topo,
+                    fid,
+                    remus_math::tolerance::Tolerance::default(),
+                ) {
+                (u, u + du, v, v + dv)
+            } else {
+                uvs.iter().fold(
+                    (f64::MAX, f64::MIN, f64::MAX, f64::MIN),
+                    |(ul, uh, vl, vh), &(u, v)| (ul.min(u), uh.max(u), vl.min(v), vh.max(v)),
+                )
+            };
             let reversed = face.is_reversed();
             let (n_u, n_v) = (24usize, 24usize);
             let du = (u_hi - u_lo) / n_u as f64;

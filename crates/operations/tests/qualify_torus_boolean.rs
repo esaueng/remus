@@ -176,6 +176,40 @@ fn concentric_sphere_inclusion_exclusion() {
     );
 }
 
+/// The retained outer band crosses v = 0. Its corner fan has essentially
+/// zero volume, so a roundoff sign must not turn it into an inward shell.
+#[test]
+fn wrapped_band_cut_keeps_the_outer_tube_across_seam_placements() {
+    use remus_check::classify::{
+        ClassifyOptions,
+        PointClassification::{Inside, Outside},
+        classify_point,
+    };
+    use remus_math::vec::Point3;
+
+    for (turn, shift) in [(0.0, 0.0), (0.7, 0.0), (0.0, 100.0), (1.3, -50.0)] {
+        let mut topo = Topology::new();
+        let t = make_torus(&mut topo, R, RT, 32).unwrap();
+        let s = make_sphere(&mut topo, R, 32).unwrap();
+        transform_solid(&mut topo, t, &Mat4::rotation_z(turn)).unwrap();
+        let translation = Mat4::translation(shift, -shift, shift);
+        for solid in [t, s] {
+            transform_solid(&mut topo, solid, &translation).unwrap();
+        }
+        let cut = boolean(&mut topo, BooleanOp::Cut, t, s)
+            .unwrap_or_else(|e| panic!("turn {turn}, shift {shift}: {e}"));
+        assert_valid(&topo, cut, "wrapped band");
+        for (x, expected) in [(R + 1.0, Inside), (R - 1.0, Outside), (R + 3.0, Outside)] {
+            let p = Point3::new(shift + x, -shift, shift);
+            assert_eq!(
+                classify_point(&topo, cut, p, &ClassifyOptions::default()).unwrap(),
+                expected,
+                "turn {turn}, shift {shift}, x={x}"
+            );
+        }
+    }
+}
+
 /// The declared configurations are deterministic: the same cut twice gives
 /// bit-identical volume.
 #[test]
