@@ -67,6 +67,52 @@ function assertBossCapTransitions(kernel) {
   }
 }
 
+function assertTiltedCapVisibility(kernel) {
+  function unit([x, y, z]) {
+    const length = Math.hypot(x, y, z);
+    return [x / length, y / length, z / length];
+  }
+  for (const slope of [0.5, 0.2]) {
+    const cylinder = kernel.makeCylinder(10, 40);
+    const [, solid] = kernel.split(cylinder, 0, 0, 20, 0, -slope, 1);
+    assert.ok(Math.abs(kernel.volume(solid, DEFLECTION) - 2000 * Math.PI) < 1e-5);
+    const rims = Array.from(kernel.getSolidEdges(solid))
+      .filter((edge) => kernel.getEdgeCurveType(edge) === 'ELLIPSE');
+    assert.equal(rims.length, 2);
+    const samples = rims.map((edge) => kernel.sampleEdge(edge, DEFLECTION));
+    for (const d of [[0.01, 0, -1], [0.02, 0.01, -1], [0.05, 0.02, -1], [0, 0.1, -1]]) {
+      const [nx, ny, nz] = unit(d);
+      const [xx, xy, xz] = unit([1 - nx * nx, -nx * ny, -nx * nz]);
+      const yx = xy * nz - xz * ny;
+      const yy = xz * nx - xx * nz;
+      const yz = xx * ny - xy * nx;
+      const out = JSON.parse(kernel.projectEdges(
+        solid, 0, 0, 0, ...d, 1, 0, 0, true, DEFLECTION,
+      ));
+      for (const rim of samples) {
+        const xyPoints = [];
+        for (let i = 0; i < rim.length; i += 3) {
+          const [x, y, z] = rim.slice(i, i + 3);
+          assert.ok(Math.abs(Math.hypot(x, y) - 10) < 1e-7);
+          assert.ok(Math.abs(z - 20 - slope * y) < 1e-7);
+          xyPoints.push(xx * x + xy * y + xz * z, yx * x + yy * y + yz * z);
+        }
+        for (let i = 0; i + 3 < xyPoints.length; i += 2) {
+          const segment = xyPoints.slice(i, i + 4);
+          const containsSegment = (line) => {
+            for (let j = 0; j + 3 < line.length; j += 2) {
+              if (segment.every((value, k) => Math.abs(value - line[j + k]) < 1e-8)) return true;
+            }
+            return false;
+          };
+          assert.ok(out.visible.some(containsSegment), `slope ${slope}, view ${d}, rim segment ${i / 2}`);
+          assert.ok(!out.hidden.some(containsSegment));
+        }
+      }
+    }
+  }
+}
+
 export function runCylindricalOcclusionPackaged({ RemusKernel }) {
   const kernel = new RemusKernel();
   const plate = kernel.makeBox(40, 40, 10);
@@ -166,4 +212,5 @@ export function runCylindricalOcclusionPackaged({ RemusKernel }) {
 
   assertPipeIntersections(kernel);
   assertBossCapTransitions(kernel);
+  assertTiltedCapVisibility(kernel);
 }

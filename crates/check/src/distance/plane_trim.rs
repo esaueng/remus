@@ -1,19 +1,20 @@
-//! Exact planar trim membership for line and circle boundaries.
+//! Exact planar trim membership for lines, circular arcs and complete ellipses.
 //!
 //! A [`PlanarTrim`] reads a planar face's wires once; [`PlanarTrim::contains`]
 //! then decides a point by casting an in-plane ray and counting its algebraic
 //! events on each line and circular arc, so a circular rim is tested as the
 //! circle itself rather than as its chords. The ray's frame depends only on
 //! the plane normal, so each circle's phase is computed once at build.
+//! A complete ellipse uses its normalized coordinates in the ray plane.
 //! Point-to-face distance builds one per query; the point classifier caches
 //! one per prepared face.
 
-use remus_math::curves::Circle3D;
+use remus_math::curves::{Circle3D, Ellipse3D};
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
 use remus_topology::face::FaceId;
-use remus_topology::wire::WireId;
+use remus_topology::wire::{OrientedEdge, WireId};
 
 use super::edge;
 use crate::CheckError;
@@ -74,6 +75,7 @@ enum TrimEdge {
 enum TrimLoop {
     /// One complete circular traversal (`complete_circle_wire`).
     Circle(TrimCircle),
+    Ellipse(Ellipse3D),
     Edges(Vec<TrimEdge>),
     Refused(Deferred),
 }
@@ -96,7 +98,7 @@ impl PlanarTrim {
         let mut bytes = self.holes.capacity().saturating_mul(size_of::<TrimLoop>());
         for boundary in std::iter::once(&self.outer).chain(&self.holes) {
             match boundary {
-                TrimLoop::Circle(_) => {}
+                TrimLoop::Circle(_) | TrimLoop::Ellipse(_) => {}
                 TrimLoop::Edges(edges)
                     if !edges
                         .iter()
@@ -144,9 +146,8 @@ impl PlanarTrim {
     ///
     /// # Errors
     ///
-    /// Refuses a degenerate normal, edge curves other than lines and
-    /// circles, invalid edge domains, and ray events it cannot resolve
-    /// exactly.
+    /// Refuses degenerate normals, unsupported trims, invalid edge
+    /// domains, and ray events it cannot resolve exactly.
     pub fn contains(&self, point: Point3) -> Result<bool, CheckError> {
         let Some((x, y)) = self.axes else {
             remus_math::frame::Frame3::from_normal(point, self.normal)?;
@@ -163,7 +164,7 @@ impl PlanarTrim {
     }
 }
 
-/// Exact planar trim membership for polygonal and circular boundaries.
+/// Exact planar trim membership for lines, circular arcs and complete ellipses.
 ///
 /// # Errors
 ///
@@ -178,16 +179,24 @@ pub fn plane_point_in_face(
 }
 
 fn build_loop(topo: &Topology, wire_id: WireId, y: Vec3) -> Result<TrimLoop, CheckError> {
-    match complete_circle_wire(topo, wire_id) {
-        Ok(Some(circle)) => return Ok(TrimLoop::Circle(TrimCircle::new(circle, y))),
-        Ok(None) => {}
-        Err(CheckError::ValidationFailed(message)) => {
-            return Ok(TrimLoop::Refused(Deferred::Validation(message)));
+    let wire = topo.wire(wire_id)?;
+    if wire.is_closed() {
+        match complete_conic_cycle(topo, wire.edges().iter().copied(), false) {
+            Ok(Some(CompleteConic::Circle(circle))) => {
+                return Ok(TrimLoop::Circle(TrimCircle::new(circle, y)));
+            }
+            Ok(Some(CompleteConic::Ellipse(ellipse))) => {
+                return Ok(TrimLoop::Ellipse(ellipse.clone()));
+            }
+            Ok(None) => {}
+            Err(CheckError::ValidationFailed(message)) => {
+                return Ok(TrimLoop::Refused(Deferred::Validation(message)));
+            }
+            Err(error) => return Err(error),
         }
-        Err(error) => return Err(error),
     }
     let mut edges = Vec::new();
-    for oriented in topo.wire(wire_id)?.edges() {
+    for oriented in wire.edges() {
         let edge = topo.edge(oriented.edge())?;
         let start = topo.vertex(edge.start())?.point();
         let end = topo.vertex(edge.end())?.point();
@@ -213,7 +222,7 @@ fn build_loop(topo: &Topology, wire_id: WireId, y: Vec3) -> Result<TrimLoop, Che
             | EdgeCurve::Parabola(_)
             | EdgeCurve::NurbsCurve(_) => {
                 edges.push(TrimEdge::Refused(Deferred::Distance(
-                    "certified planar trim membership requires line or circle boundaries",
+                    "certified planar trim membership requires lines, circles or a complete ellipse",
                 )));
                 break;
             }
@@ -222,24 +231,79 @@ fn build_loop(topo: &Topology, wire_id: WireId, y: Vec3) -> Result<TrimLoop, Che
     Ok(TrimLoop::Edges(edges))
 }
 
-/// Recognize one complete circular traversal without summing approximate
-/// interval lengths. Every carrier, parameter junction and topological
-/// junction must agree, and the existing closed-edge domain rule checks the
-/// final full turn and geometric closure using the original tolerance.
-#[allow(clippy::float_cmp)]
+/// The exact carrier shared by all arcs in a complete traversal.
+#[derive(Clone, Copy)]
+pub enum CompleteConic<'a> {
+    Circle(&'a Circle3D),
+    Ellipse(&'a Ellipse3D),
+}
+
+impl<'a> CompleteConic<'a> {
+    const fn of(curve: &'a EdgeCurve) -> Option<Self> {
+        match curve {
+            EdgeCurve::Circle(circle) => Some(Self::Circle(circle)),
+            EdgeCurve::Ellipse(ellipse) => Some(Self::Ellipse(ellipse)),
+            EdgeCurve::Line
+            | EdgeCurve::Hyperbola(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::NurbsCurve(_) => None,
+        }
+    }
+
+    #[allow(clippy::float_cmp)] // Identical stored carriers, not a tolerance weld.
+    fn same_carrier(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Circle(a), Self::Circle(b)) => {
+                a.center() == b.center()
+                    && a.radius() == b.radius()
+                    && a.u_axis() == b.u_axis()
+                    && a.v_axis() == b.v_axis()
+            }
+            (Self::Ellipse(a), Self::Ellipse(b)) => {
+                a.center() == b.center()
+                    && a.semi_major() == b.semi_major()
+                    && a.semi_minor() == b.semi_minor()
+                    && a.u_axis() == b.u_axis()
+                    && a.v_axis() == b.v_axis()
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) fn complete_circle_wire(
     topo: &Topology,
     wire_id: WireId,
 ) -> Result<Option<&Circle3D>, CheckError> {
     let wire = topo.wire(wire_id)?;
-    let Some(first) = wire.edges().first() else {
-        return Ok(None);
-    };
     if !wire.is_closed() {
         return Ok(None);
     }
+    match complete_conic_cycle(topo, wire.edges().iter().copied(), false)? {
+        Some(CompleteConic::Circle(circle)) => Ok(Some(circle)),
+        _ => Ok(None),
+    }
+}
+
+/// Recognize one complete conic traversal without summing interval
+/// lengths. The carrier and all topological junctions must agree. The
+/// only parameter discontinuity is one full turn, checked by the existing
+/// closed-edge domain rule. An ellipse or wall rim can cross that
+/// discontinuity between two arcs. Planar circles keep the existing
+/// closing-seam rule.
+#[allow(clippy::float_cmp)]
+pub fn complete_conic_cycle(
+    topo: &Topology,
+    edges: impl IntoIterator<Item = OrientedEdge>,
+    allow_internal_wrap: bool,
+) -> Result<Option<CompleteConic<'_>>, CheckError> {
+    let mut edges = edges.into_iter().peekable();
+    let Some(&first) = edges.peek() else {
+        return Ok(None);
+    };
     let first_edge = topo.edge(first.edge())?;
-    let EdgeCurve::Circle(carrier) = first_edge.curve() else {
+    let Some(carrier) = CompleteConic::of(first_edge.curve()) else {
         return Ok(None);
     };
     let (a, b) = first_edge
@@ -250,16 +314,10 @@ pub(super) fn complete_circle_wire(
     let first_vertex = first.oriented_start(first_edge);
     let mut parameter = start;
     let mut vertex = first_vertex;
-    for oriented in wire.edges() {
+    let mut wrap = None;
+    for oriented in edges {
         let edge = topo.edge(oriented.edge())?;
-        let EdgeCurve::Circle(circle) = edge.curve() else {
-            return Ok(None);
-        };
-        if circle.center() != carrier.center()
-            || circle.radius() != carrier.radius()
-            || circle.u_axis() != carrier.u_axis()
-            || circle.v_axis() != carrier.v_axis()
-        {
+        if !CompleteConic::of(edge.curve()).is_some_and(|conic| carrier.same_carrier(conic)) {
             return Ok(None);
         }
         let (a, b) = edge
@@ -270,8 +328,16 @@ pub(super) fn complete_circle_wire(
         } else {
             (b, a)
         };
-        if a != parameter || (b > a) != increasing || oriented.oriented_start(edge) != vertex {
+        if (b > a) != increasing || oriented.oriented_start(edge) != vertex {
             return Ok(None);
+        }
+        if a != parameter {
+            if (!allow_internal_wrap && !matches!(carrier, CompleteConic::Ellipse(_)))
+                || wrap.is_some()
+            {
+                return Ok(None);
+            }
+            wrap = Some((a, parameter));
         }
         parameter = b;
         vertex = oriented.oriented_end(edge);
@@ -279,9 +345,14 @@ pub(super) fn complete_circle_wire(
     if vertex != first_vertex {
         return Ok(None);
     }
+    let turn = match wrap {
+        Some(turn) if parameter == start => turn,
+        Some(_) => return Ok(None),
+        None => (start, parameter),
+    };
     let mut full_turn = first_edge.clone();
     full_turn.set_end(full_turn.start());
-    full_turn.set_trim(Some((start, parameter)));
+    full_turn.set_trim(Some(turn));
     Ok(full_turn.strict_domain().is_ok().then_some(carrier))
 }
 
@@ -326,6 +397,7 @@ fn loop_contains(trim: &TrimLoop, point: Point3, x: Vec3, y: Vec3) -> Result<boo
             }
             return Ok(crossings % 2 != 0);
         }
+        TrimLoop::Ellipse(ellipse) => return ellipse_contains(ellipse, point, x, y),
         TrimLoop::Edges(edges) => edges,
     };
     let mut crossings = 0;
@@ -411,4 +483,38 @@ fn loop_contains(trim: &TrimLoop, point: Point3, x: Vec3, y: Vec3) -> Result<boo
         }
     }
     Ok(crossings % 2 != 0)
+}
+
+/// Solve the ellipse's unit-circle coordinates in the face frame. Using
+/// the projected axes keeps the test in the same plane as the polygon and
+/// circular-arc paths even when a sewn carrier has a slightly different
+/// normal from the face.
+fn ellipse_contains(
+    ellipse: &Ellipse3D,
+    point: Point3,
+    x: Vec3,
+    y: Vec3,
+) -> Result<bool, CheckError> {
+    let u = ellipse.u_axis();
+    let v = ellipse.v_axis();
+    let (ux, uy, vx, vy) = (u.dot(x), u.dot(y), v.dot(x), v.dot(y));
+    let determinant = ux.mul_add(vy, -uy * vx);
+    let roundoff = 64.0 * f64::EPSILON * ((ux * vy).abs() + (uy * vx).abs());
+    if !determinant.is_finite() || determinant.abs() <= roundoff {
+        return Err(CheckError::DistanceFailed(
+            "complete ellipse trim has an unresolved plane projection".into(),
+        ));
+    }
+
+    let delta = point - ellipse.center();
+    let (px, py) = (delta.dot(x), delta.dot(y));
+    let along_u = px.mul_add(vy, -py * vx) / determinant / ellipse.semi_major();
+    let along_v = py.mul_add(ux, -px * uy) / determinant / ellipse.semi_minor();
+    let radius = along_u.hypot(along_v);
+    if !radius.is_finite() {
+        return Err(CheckError::DistanceFailed(
+            "complete ellipse trim membership is non-finite".into(),
+        ));
+    }
+    Ok(radius < 1.0)
 }

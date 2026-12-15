@@ -1056,6 +1056,96 @@ mod tests {
     }
 
     #[test]
+    fn complete_ellipse_accepts_both_trim_senses_and_refuses_a_gap() {
+        use remus_math::curves::Ellipse3D;
+        use remus_topology::edge::{Edge, EdgeCurve};
+        use remus_topology::face::Face;
+        use remus_topology::vertex::Vertex;
+        use remus_topology::wire::{OrientedEdge, Wire};
+        use std::f64::consts::{PI, TAU};
+
+        let mut topo = Topology::new();
+        let center = Point3::new(1000.0, 20.0, -5.0);
+        let normal = Vec3::new(0.0, -0.5, 1.0).normalize().unwrap();
+        let ellipse = Ellipse3D::new(center, normal, 10.0, 4.0).unwrap();
+        let a = topo.add_vertex(Vertex::new(ellipse.evaluate(0.0), 1e-7));
+        let b = topo.add_vertex(Vertex::new(ellipse.evaluate(PI), 1e-7));
+        let mut first = Edge::new(a, b, EdgeCurve::Ellipse(ellipse.clone()));
+        let mut second = Edge::new(a, b, EdgeCurve::Ellipse(ellipse.clone()));
+        first.set_trim(Some((0.0, PI)));
+        second.set_trim(Some((TAU, PI)));
+        let first = topo.add_edge(first);
+        let second = topo.add_edge(second);
+
+        for edges in [
+            vec![
+                OrientedEdge::new(first, true),
+                OrientedEdge::new(second, false),
+            ],
+            vec![
+                OrientedEdge::new(second, true),
+                OrientedEdge::new(first, false),
+            ],
+        ] {
+            let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+            let face = topo.add_face(Face::new(
+                wire,
+                vec![],
+                FaceSurface::Plane {
+                    normal,
+                    d: normal.dot(center - Point3::new(0.0, 0.0, 0.0)),
+                },
+            ));
+            let trim = plane_trim::PlanarTrim::build(&topo, face, normal).unwrap();
+            let theta = 0.4;
+            let radius = ellipse.evaluate(theta) - center;
+            assert!(trim.contains(center + radius * (1.0 - 1e-6)).unwrap());
+            assert!(!trim.contains(center + radius * (1.0 + 1e-6)).unwrap());
+            // A near-rim hit inside the ellipse is a plane crossing even
+            // though an inscribed polygon need not reach that point.
+            let inside = center + radius * (1.0 - 1e-6);
+            assert_eq!(
+                crate::classify::boundary::count_face_ray_crossings(
+                    &topo,
+                    face,
+                    inside + normal,
+                    -normal
+                )
+                .unwrap(),
+                1,
+            );
+        }
+        // Even a gap smaller than the vertex tolerance leaves the ellipse
+        // unproved; it must not be accepted as a complete traversal.
+        topo.edge_mut(second)
+            .unwrap()
+            .set_trim(Some((TAU - 1e-10, PI)));
+        let wire = topo.add_wire(
+            Wire::new(
+                vec![
+                    OrientedEdge::new(first, true),
+                    OrientedEdge::new(second, false),
+                ],
+                true,
+            )
+            .unwrap(),
+        );
+        let face = topo.add_face(Face::new(
+            wire,
+            vec![],
+            FaceSurface::Plane {
+                normal,
+                d: normal.dot(center - Point3::new(0.0, 0.0, 0.0)),
+            },
+        ));
+        let trim = plane_trim::PlanarTrim::build(&topo, face, normal).unwrap();
+        assert!(matches!(
+            trim.contains(center),
+            Err(CheckError::DistanceFailed(_))
+        ));
+    }
+
+    #[test]
     fn unresolved_partial_circle_ray_events_refuse_without_mutation() {
         use remus_math::curves::Circle3D;
         use remus_topology::edge::{Edge, EdgeCurve};

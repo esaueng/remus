@@ -351,3 +351,142 @@ fn curved_probe_points_follow_reversed_and_seam_shifted_nurbs() {
         }
     }
 }
+
+#[test]
+fn near_axial_views_keep_the_tilted_cylinder_rim_visible() {
+    let mut hidden_counts = Vec::new();
+    for slope in [0.5, 0.2] {
+        let mut topo = Topology::new();
+        let cylinder = make_cylinder(&mut topo, 10.0, 40.0).unwrap();
+        let solid = crate::split::split(
+            &mut topo,
+            cylinder,
+            Point3::new(0.0, 0.0, 20.0),
+            Vec3::new(0.0, -slope, 1.0),
+        )
+        .unwrap()
+        .negative;
+        let volume = crate::measure::solid_volume(&topo, solid, DEFL).unwrap();
+        assert!(
+            (volume - 2000.0 * std::f64::consts::PI).abs() < 1e-5,
+            "{volume}"
+        );
+        if slope > 0.3 {
+            use remus_check::classify::{ClassifyOptions, PointClassification, PreparedSolid};
+
+            let y: f64 = -3.357_05;
+            let x = (100.0 - y * y).sqrt();
+            let rim = Point3::new(x, y, 20.0 + slope * y);
+            let camera = -Vec3::new(0.05, 0.02, -1.0).normalize().unwrap();
+            let above = rim + camera * 0.003_77;
+            let cap_z = 20.0 + slope * above.y();
+            let below = Point3::new(above.x(), above.y(), 2.0 * cap_z - above.z());
+            assert!(above.x().hypot(above.y()) < 10.0 && above.z() - cap_z > 0.0037);
+            let classifier = PreparedSolid::prepare(&topo, solid).unwrap();
+            let options = ClassifyOptions {
+                tolerance: 1e-7,
+                ..ClassifyOptions::default()
+            };
+            assert_eq!(
+                classifier.classify_point(above, &options).unwrap(),
+                PointClassification::Outside
+            );
+            assert_eq!(
+                classifier.classify_point(below, &options).unwrap(),
+                PointClassification::Inside
+            );
+        }
+        let edges: Vec<_> = remus_topology::explorer::solid_edges(&topo, solid)
+            .unwrap()
+            .into_iter()
+            .map(|id| topo.edge(id).unwrap())
+            .collect();
+        let rims: Vec<_> = edges
+            .iter()
+            .copied()
+            .filter(|edge| matches!(edge.curve(), EdgeCurve::Ellipse(_)))
+            .collect();
+        assert_eq!(rims.len(), 2);
+        let bottom = edges
+            .into_iter()
+            .find(|edge| matches!(edge.curve(), EdgeCurve::Circle(_)))
+            .unwrap();
+        let bottom = sample_edge(
+            &topo,
+            bottom,
+            DEFL,
+            remus_math::chord::DEFAULT_ANGULAR_TOL,
+            false,
+        )
+        .unwrap();
+        for direction in [
+            Vec3::new(0.01, 0.0, -1.0),
+            Vec3::new(0.02, 0.01, -1.0),
+            Vec3::new(0.05, 0.02, -1.0),
+            Vec3::new(0.0, 0.1, -1.0),
+        ] {
+            // The camera ray leaves the cap half-space immediately, so
+            // the entire analytic ellipse is visible.
+            assert!(direction.z() - slope * direction.y() < 0.0);
+            let view = View::new(ORIGIN, direction, X_AXIS).unwrap();
+            let drawing =
+                project_edges(&topo, solid, ORIGIN, direction, X_AXIS, true, DEFL).unwrap();
+            let mut hidden = 0;
+            let mut segments = 0;
+            for rim in &rims {
+                let points = sample_edge(
+                    &topo,
+                    rim,
+                    DEFL,
+                    remus_math::chord::DEFAULT_ANGULAR_TOL,
+                    false,
+                )
+                .unwrap();
+                for pair in points.windows(2) {
+                    assert!(pair.iter().all(|p| {
+                        (p.x().hypot(p.y()) - 10.0).abs() < 1e-7
+                            && (p.z() - 20.0 - slope * p.y()).abs() < 1e-7
+                    }));
+                    let expected = [view.project(pair[0]), view.project(pair[1])];
+                    assert!(
+                        drawing
+                            .visible
+                            .iter()
+                            .chain(&drawing.hidden)
+                            .any(|line| line.windows(2).any(|p| p == expected))
+                    );
+                    hidden += usize::from(
+                        drawing
+                            .hidden
+                            .iter()
+                            .any(|line| line.windows(2).any(|p| p == expected)),
+                    );
+                    segments += 1;
+                }
+            }
+            let radial_reach = direction.x().hypot(direction.y()) * 3.5;
+            let mut blocked_bottom = 0;
+            for pair in bottom.windows(2).filter(|pair| {
+                pair.iter()
+                    .all(|p| p.x() * direction.x() + p.y() * direction.y() > radial_reach)
+            }) {
+                // These camera rays enter the cylinder above its bottom cap
+                // and strictly inside the radius.
+                let expected = [view.project(pair[0]), view.project(pair[1])];
+                assert!(
+                    drawing
+                        .hidden
+                        .iter()
+                        .any(|line| line.windows(2).any(|p| p == expected))
+                );
+                blocked_bottom += 1;
+            }
+            assert!(blocked_bottom > 0);
+            hidden_counts.push((slope, direction, hidden, segments));
+        }
+    }
+    assert!(
+        hidden_counts.iter().all(|record| record.2 == 0),
+        "{hidden_counts:?}"
+    );
+}

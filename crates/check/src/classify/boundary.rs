@@ -618,6 +618,7 @@ pub struct FaceCache {
     projection_grid: OnceLock<SurfaceSeedGrid>,
     uv_trim: OnceLock<NurbsUvTrim>,
     analytic_uv_trim: OnceLock<AnalyticUvTrim>,
+    cylinder_cap_band: OnceLock<Option<cylinder_cap_band::CylinderCapBand>>,
     spherical_trim: OnceLock<Option<GreatCircleTrim>>,
     /// The exact trim of a planar face with a curved edge.
     plane_trim: OnceLock<Option<PlanarTrim>>,
@@ -1178,6 +1179,7 @@ fn count_sphere_cap_crossings_with_trim(
     Ok(Some(crossings))
 }
 
+mod cylinder_cap_band;
 /// Outward arithmetic for the qualified great-circle trim predicate.
 /// Unknown/overflowed arithmetic never decides a containment sign.
 mod sphere_arcs;
@@ -2372,16 +2374,7 @@ pub fn count_face_ray_crossings_cached(
         FaceSurface::Cylinder(cyl) => {
             let hits = ray_surface::ray_cylinder(origin, direction, cyl);
             count_quadric_crossings(origin, direction, &hits, |points| {
-                count_analytic_crossings_with_trim(
-                    topo,
-                    face_id,
-                    trim,
-                    cache,
-                    points,
-                    |p| cyl.project_point(p),
-                    false,
-                    None,
-                )
+                count_cylinder_hits(topo, face_id, trim, cache, points, cyl)
             })
         }
         FaceSurface::Cone(cone) => {
@@ -2457,6 +2450,40 @@ pub fn count_face_ray_crossings_cached(
     }
 }
 
+fn count_cylinder_hits(
+    topo: &Topology,
+    face_id: FaceId,
+    trim: Option<&FaceTrimData>,
+    cache: Option<&FaceCache>,
+    hits: &[Point3],
+    cylinder: &remus_math::surfaces::CylindricalSurface,
+) -> Result<u32, CheckError> {
+    if hits.is_empty() {
+        return Ok(0);
+    }
+    let read = || cylinder_cap_band::CylinderCapBand::read(topo, face_id, cylinder);
+    let owned;
+    let band = if let Some(cache) = cache {
+        cache.cylinder_cap_band.get_or_init(read).as_ref()
+    } else {
+        owned = read();
+        owned.as_ref()
+    };
+    if let Some(band) = band {
+        return Ok(hits.iter().filter(|&&point| band.contains(point)).count() as u32);
+    }
+    count_analytic_crossings_with_trim(
+        topo,
+        face_id,
+        trim,
+        cache,
+        hits,
+        |p| cylinder.project_point(p),
+        false,
+        None,
+    )
+}
+
 /// UV trim membership of a point on a cylinder, cone or torus face, by the
 /// same containment the ray crossings use. `None` for other surfaces.
 ///
@@ -2472,16 +2499,9 @@ pub fn analytic_uv_trim_contains(
 ) -> Result<Option<bool>, CheckError> {
     let hits = [point];
     let count = match topo.face(face_id)?.surface() {
-        FaceSurface::Cylinder(cyl) => count_analytic_crossings_with_trim(
-            topo,
-            face_id,
-            Some(trim),
-            cache,
-            &hits,
-            |p| cyl.project_point(p),
-            false,
-            None,
-        )?,
+        FaceSurface::Cylinder(cyl) => {
+            count_cylinder_hits(topo, face_id, Some(trim), cache, &hits, cyl)?
+        }
         FaceSurface::Cone(cone) => count_analytic_crossings_with_trim(
             topo,
             face_id,
@@ -2559,10 +2579,10 @@ fn exact_plane_trim_for(
     }
 }
 
-/// Exact trim membership of a plane hit on a face bounded by lines and
-/// circles (RFC 0008 F1). The chorded polygon's inradius falls short of a
-/// circular rim by its sagitta, a band no graze margin covers, so a ray
-/// through that band would miss the cap while crossing the exact wall.
+/// Exact trim membership of plane hits for lines, circular arcs and
+/// complete ellipses. Chorded polygons stop short of a conic rim by
+/// their sagitta, so a ray in that band can miss the cap while
+/// crossing the exact wall.
 ///
 /// `None` when the face is straight-edged or the exact test declines (another
 /// curve kind, or an event it cannot resolve); the caller then keeps the
@@ -2595,8 +2615,8 @@ fn exact_plane_trim(
 ///
 /// Takes caller-supplied trim data. `None` rebuilds it on demand in the
 /// pre-refactor lazy order: the outer polygon first, hole polygons only when
-/// the hit survives outer containment. A face with circular edges is decided
-/// exactly first ([`exact_plane_trim`]).
+/// the hit survives outer containment. Supported curved boundaries are
+/// decided exactly first ([`exact_plane_trim`]).
 #[allow(clippy::too_many_arguments)]
 fn ray_plane_crossings_with_trim(
     topo: &Topology,
@@ -3048,16 +3068,9 @@ fn surface_point_in_face_with(
             return Ok(point_in_polygon_3d(&point, &trim.outer, normal)
                 && !hit_in_hole_3d(&trim.holes, point, *normal));
         }
-        FaceSurface::Cylinder(surface) => count_analytic_crossings_with_trim(
-            topo,
-            face_id,
-            trim,
-            cache,
-            &hits,
-            |p| surface.project_point(p),
-            false,
-            None,
-        )?,
+        FaceSurface::Cylinder(surface) => {
+            count_cylinder_hits(topo, face_id, trim, cache, &hits, surface)?
+        }
         FaceSurface::Cone(surface) => count_analytic_crossings_with_trim(
             topo,
             face_id,

@@ -556,7 +556,8 @@ Quick reference — find the right file for any task:
 | Point-to-surface distance (all analytic types) | `distance/analytic.rs` |
 | Edge-to-edge distance | `distance/edge.rs` |
 | Point-to-solid, solid-to-solid distance | `distance/mod.rs` |
-| Exact planar trim membership for line and circle boundaries (nested holes alternate), shared by face distance and the classifier's plane hits | `distance/plane_trim.rs` |
+| Exact planar trim membership for lines, circular arcs and complete elliptical loops (nested holes alternate), shared by face distance and the classifier's plane hits | `distance/plane_trim.rs` |
+| Exact cylinder-wall trim between two complete planar conic rims joined by a doubled ruling, including oblique end cuts | `classify/boundary/cylinder_cap_band.rs` |
 | Bounded global maximum-distance witnesses for planar polyhedra and complete spheres | `distance/maximum.rs` |
 | Conservative face bounds for distance pruning | `distance/face_bounds.rs` |
 | Operation-local prepared context for repeated point-to-solid distance (`PreparedDistanceSolid`, `DistanceScratch`, `DistanceOptions`) | `distance/prepared.rs` |
