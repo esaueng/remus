@@ -5,7 +5,21 @@ retained as historical records. See [Remus versioning](../../docs/VERSIONING.md)
 
 ## Unreleased
 
-## 2026.3.0 (release candidate)
+## 2026.3.1 (release candidate)
+
+* **STEP and arena documents (#2025).** The writer now refuses an edge
+  or vertex tolerance outside the reader's existing range. A STEP import
+  that needs more than the arena limit now reports the offending entity
+  and limit at import time. Previously it could return bytes that failed
+  on load or export. Correct the source geometry or work with the native
+  STEP reader if you need its wider file-specific uncertainty. The writer
+  never clamps a tolerance.
+* **Upgrading from 2026.2.x.** The migration notes below still apply.
+  Smooth boss corners can change the measured perimeter of a cylinder
+  by enough to change a saved face fingerprint. Check rebuilt edits
+  against the original model before exporting it.
+
+## 2026.3.0 (rehearsal)
 
 The kernel now handles exact concentric sphere cuts across a torus seam,
 separates display triangles on nearly tangent cylinder walls, and accounts
