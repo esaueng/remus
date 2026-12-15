@@ -150,18 +150,29 @@ corner's own size (its smallest arc chord, or its ball radius if smaller),
 the ruled read's own accuracy; a corner farther out is refused, since its
 coordinates cannot tell its record's surface from an edited one (an R0.005
 corner reads out to about 2e6 from the origin). Measured honest rounding
-is under 10 units in poles and 8 in weights.
+is under 10 units in poles and 8 in weights. A corner moved toward the
+origin keeps the rounding of the coordinates it came from, so the reader
+widens each allowance to 1e-6 of the corner's size for one placement's
+rounding (honest rounding there is under 10 units of the source, which the
+1e-5 floor keeps under 7.8e-7 of the size); the stored surface still lies
+within 1e-5 of the record's.
 
-A placement (`placed_carrier`) rounds at both ends, so it checks the
-record at the source first, with the reader's own check, and drops a stale
-record there rather than carrying it to coordinates coarse enough to hide
-it. It then checks the placed net against the placed record to the larger
-of the source's rounding, scaled as the map scales the net, and the
-destination's. If the net that record regenerates is within a tenth of the
-linear tolerance (1e-8) of the transformed net, it is stored, so the face
-still meets its independently transformed edges and chained placements
-accumulate no rounding (raw placed nets drifted 770 units over 2000
-placements). Otherwise the transformed net is kept without its record.
+A placement (`placed_carrier`) fails closed. It always keeps the
+transformed net, so the face moves exactly as its edges do and stays
+watertight by construction, and keeps the record only while it verifies:
+against the source net to the source's own rounding (without the history
+allowance, so a stale record is dropped there rather than carried to
+coordinates coarse enough to hide it, and a record carries one
+placement's rounding at most); then the placed net against the placed
+record to the larger of the source's rounding, scaled by the map's
+factor, and the destination's; and by the reader where it now stands. A
+dropped record makes the next cap edit through the corner refuse
+(`UnrecordedCorner`). Rounding accumulates over a chain of placements
+(raw placed nets drifted 770 units over 2000), so a long chain drops the
+record: an R6 / R4 corner kept it for 126 of 400 mixed rotations, scales
+and mirrors. Storing the regenerated net instead, as an earlier revision
+did, kept records but let the stored face drift from its edges (9.2e-7
+after a round trip to (2e5, 2e5, 2e5) and a scale of 65536).
 The record's own target is informational: nothing it states sets a
 tolerance, and a decoded frame must be orthonormal. A review of the first
 record reader found that a spot check of a few sections within the
@@ -174,7 +185,9 @@ the coordinate) let a pole of an R0.005 corner near (2e9, 2e9, 2e9) move
 by the whole ball radius and its weights move to 100, and that judging a
 placement only at its destination dropped honest records moved toward the
 origin, passed stale ones moved away from it, and compared coordinates one
-at a time; the bounds and placement above replace them.
+at a time, and that storing regenerated nets let faces drift from their
+edges over chains of placements; the owner chose to fail closed, and the
+bounds and placement above replace them.
 
 An earlier reader inferred the closed form from the net (its sections, its
 normals and its fold margin, all checked against tolerances scaled by the

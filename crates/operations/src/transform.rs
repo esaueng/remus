@@ -1814,11 +1814,10 @@ fn orient_nurbs_for_map(
 /// placed carrier exactly: the frame maps with the linear part (a
 /// reflection leaves it left-handed, which the sections follow, being
 /// linear in it), and the lengths and the fit's target scale by the map's
-/// factor. [`remus_blend::cap_reblend::placed_carrier`] then checks the
-/// record against the source net and the placed record against the placed
-/// net, and stores the net the placed record regenerates when that moves
-/// the face by no more than a tenth of the linear tolerance, so chained
-/// placements do not accumulate rounding; otherwise no record is kept. Any other map has no rolling ball, so it leaves `placed`
+/// factor. [`remus_blend::cap_reblend::placed_carrier`] keeps the placed
+/// record only while it verifies (against the source net, then the placed
+/// net); the placed net itself is always the transformed one, so the face
+/// moves exactly as its edges do. Any other map has no rolling ball, so it leaves `placed`
 /// without a record, as a rebuilt net is.
 fn placed_generator(source: &NurbsSurface, placed: NurbsSurface, matrix: &Mat4) -> NurbsSurface {
     let Some(generator) = source.generator() else {
@@ -1835,8 +1834,12 @@ fn placed_generator(source: &NurbsSurface, placed: NurbsSurface, matrix: &Mat4) 
             m[2][0].mul_add(v.x(), m[2][1].mul_add(v.y(), m[2][2] * v.z())),
         )
     };
+    // The map is a uniform scale: any axis gives its factor.
+    let scale = linear(Vec3::new(1.0, 0.0, 0.0)).length();
     match generator.placed(|p| matrix.mul_point(p), linear) {
-        Some(generator) => remus_blend::cap_reblend::placed_carrier(source, placed, generator),
+        Some(generator) => {
+            remus_blend::cap_reblend::placed_carrier(source, placed, generator, scale)
+        }
         None => placed,
     }
 }

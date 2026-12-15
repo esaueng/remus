@@ -533,9 +533,9 @@ fn contact_gap(topo: &Topology, faces: &[FaceId]) -> f64 {
 }
 
 /// Corners carried out to (2e5, 2e5, 2e5) and back keep their records and
-/// still meet their edges (the stored net is the one each placed record
-/// regenerates, within a tenth of the linear tolerance of the transformed
-/// one), and the cap edits after the round trip. A corner whose record
+/// still meet their edges (a placement keeps the transformed net, so the
+/// face moves exactly as its edges do), and the cap edits after the round
+/// trip. A corner whose record
 /// stands 1e-9 off its net is refused where it is, so moving it out, where
 /// 1e-9 is within the coordinates' rounding, drops the record and keeps
 /// the transformed net, again meeting its edges.
@@ -605,6 +605,50 @@ fn corner_records_travel_far_and_back_meeting_their_edges() {
     assert_eq!(recorded_faces(&topo, solid), vec![corners[1]]);
     let gap = contact_gap(&topo, &corners);
     assert!(gap <= 1e-9, "{gap:e}");
+    assert!(validate_solid(&topo, solid).unwrap().is_valid());
+}
+
+/// Long chains of placements leave the corners meeting their edges whether
+/// or not their records survive: a round trip to (2e5, 2e5, 2e5) followed
+/// by a scale of 65536 (where storing regenerated nets left a 9.19e-7 gap
+/// at a contact row's end), and 3,100 cycles of a 3e-12 rad turn about z
+/// with a trip to (2e6, 2e6, 2e6) and back (1.02e-7 there). The solid stays
+/// valid; a record that survives was checked at every step.
+#[test]
+fn corner_chains_keep_meeting_their_edges() {
+    use remus_math::mat::Mat4;
+    let (source_topo, source, _) = shoulder_at(19.1, 28.5);
+    let bytes = remus_io::arena_io::serialize_solid(&source_topo, source).unwrap();
+
+    let mut topo = Topology::new();
+    let solid = remus_io::arena_io::deserialize_solid(&bytes, &mut topo).unwrap();
+    let corners = recorded_faces(&topo, solid);
+    let scale = 65_536.0;
+    for matrix in [
+        Mat4::translation(2e5, 2e5, 2e5),
+        Mat4::translation(-2e5, -2e5, -2e5),
+        Mat4::scale(scale, scale, scale),
+    ] {
+        remus_operations::transform::transform_solid(&mut topo, solid, &matrix).unwrap();
+    }
+    let gap = contact_gap(&topo, &corners);
+    assert!(gap <= 1e-7, "scaled: {gap:e}");
+    assert!(validate_solid(&topo, solid).unwrap().is_valid());
+
+    let mut topo = Topology::new();
+    let solid = remus_io::arena_io::deserialize_solid(&bytes, &mut topo).unwrap();
+    let (turn, out, back) = (
+        Mat4::rotation_z(3e-12),
+        Mat4::translation(2e6, 2e6, 2e6),
+        Mat4::translation(-2e6, -2e6, -2e6),
+    );
+    for _ in 0..3_100 {
+        for matrix in [&turn, &out, &back] {
+            remus_operations::transform::transform_solid(&mut topo, solid, matrix).unwrap();
+        }
+    }
+    let gap = contact_gap(&topo, &corners);
+    assert!(gap <= 1e-7, "cycled: {gap:e}");
     assert!(validate_solid(&topo, solid).unwrap().is_valid());
 }
 
