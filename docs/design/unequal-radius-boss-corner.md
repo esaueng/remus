@@ -152,18 +152,24 @@ coordinates cannot tell its record's surface from an edited one (an R0.005
 corner reads out to about 2e6 from the origin). Measured honest rounding
 is under 10 units in poles and 8 in weights. A corner moved toward the
 origin keeps the rounding of the coordinates it came from, so the reader
-widens each allowance to 1e-6 of the corner's size for one placement's
-rounding (honest rounding there is under 10 units of the source, which the
-1e-5 floor keeps under 7.8e-7 of the size); the stored surface still lies
-within 1e-5 of the record's.
+widens each allowance for earlier placements' rounding to 1e-6 of the
+corner's size, capped at 1e-8, a tenth of the 1e-7 linear tolerance
+(measured: 9.3e-12 for a corner moved from (2e5, 2e5, 2e5) to the origin,
+1e-9 for one scaled in from 2e6). A record whose origin alone stands 5e-7
+off its net, with no move to account for it, is refused on load. Rounding
+can still add up over a chain of placements, each step within its own
+coordinates' allowance (60 translations of 3 * 2^-28 by a corner whose
+record's origin sits at x = 2^27 carry its poles 8.94e-7 from the
+record's); the guarantee is that a kept record bounds the stored surface
+within 1e-5 of the corner's size, and that the reader's widening for
+earlier placements never passes 1e-8.
 
 A placement (`placed_carrier`) fails closed. It always keeps the
 transformed net, so the face moves exactly as its edges do and stays
 watertight by construction, and keeps the record only while it verifies:
 against the source net to the source's own rounding (without the history
 allowance, so a stale record is dropped there rather than carried to
-coordinates coarse enough to hide it, and a record carries one
-placement's rounding at most); then the placed net against the placed
+coordinates coarse enough to hide it); then the placed net against the placed
 record to the larger of the source's rounding, scaled by the map's
 factor, and the destination's; and by the reader where it now stands. A
 dropped record makes the next cap edit through the corner refuse
@@ -187,7 +193,10 @@ placement only at its destination dropped honest records moved toward the
 origin, passed stale ones moved away from it, and compared coordinates one
 at a time, and that storing regenerated nets let faces drift from their
 edges over chains of placements; the owner chose to fail closed, and the
-bounds and placement above replace them.
+bounds and placement above replace them. The last re-check found that the
+reader's 1e-6-of-size widening let a restored record stand 5e-7 off its
+net with no move at all, and that a chain of placements adds up more than
+one move's rounding; the owner chose to cap the widening at 1e-8.
 
 An earlier reader inferred the closed form from the net (its sections, its
 normals and its fold margin, all checked against tolerances scaled by the

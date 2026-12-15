@@ -22,8 +22,9 @@
 //! builder's whole net, regenerated from it, is the stored net (degrees and
 //! knots bit for bit; every pole within 64 units in the last place of the
 //! stored net's largest coordinate, as a 3D distance; weights within what
-//! moves the surface by 64 more; each widened to 1e-6 of the corner's size
-//! for one earlier placement's rounding; the stored surface so bounded
+//! moves the surface by 64 more; each widened for earlier placements'
+//! rounding to 1e-6 of the corner's size, capped at 1e-8, a tenth of the
+//! linear tolerance; the stored surface so bounded
 //! within 1e-5 of the corner's own size, or the corner is refused; never to
 //! anything the record states), and when its rolling-ball surface passes
 //! the builder's fold guard. A placement checks the record at the source
@@ -58,16 +59,20 @@ const WEIGHT_ULPS: f64 = 64.0;
 /// ruled read's own accuracy (2e-5 of the radius); an R0.005 corner reads
 /// out to about 2e6 from the origin.
 const VERIFIABLE: f64 = 1e-5;
-/// The rounding a stored corner may carry from its last placement, as a
+/// The rounding a stored corner may carry from earlier placements, as a
 /// fraction of the corner's size, beyond its own coordinates' rounding
-/// (each of poles and weights). A corner moved toward the origin keeps the
-/// rounding of the coordinates it came from: honest rounding is under 10
-/// units there, which [`VERIFIABLE`] keeps under 7.8e-7 of the corner's
-/// size. A placement only keeps a record that reads with it, and checks
-/// the source without it, so a record carries one placement's rounding at
-/// most. With it, the stored surface still lies within [`VERIFIABLE`] of
-/// the record's.
+/// (each of poles and weights), and never more than [`HISTORY_CAP`]. A
+/// corner moved toward the origin keeps the rounding of the coordinates it
+/// came from: measured 9.3e-12 for a corner moved from (2e5, 2e5, 2e5) to
+/// the origin, 1e-9 for one scaled in from 2e6.
 const HISTORY: f64 = 1e-6;
+/// The most [`HISTORY`] widens the reader's allowance by, in model units: a
+/// tenth of the kernel's 1e-7 linear tolerance. A record whose origin is
+/// shifted by more than this, with no move at all, is refused. Placements
+/// can add their rounding over a chain without bound in moves, but every
+/// kept record still bounds the stored surface within [`VERIFIABLE`] of
+/// its own: the extra widening never exceeds this cap.
+const HISTORY_CAP: f64 = 1e-8;
 
 /// The spacing of `f64` values at `x`.
 fn ulp(x: f64) -> f64 {
@@ -173,7 +178,7 @@ fn same_surface(
 
 /// Refuses unless `surface` is the carrier `record` generates, to the
 /// rounding of coordinates whose spacing is `unit` (and, with `history`,
-/// the rounding of one earlier placement: [`HISTORY`]).
+/// earlier placements' rounding: [`HISTORY`], at most [`HISTORY_CAP`]).
 ///
 /// The record must pass the builder's fold guard, and the builder's net
 /// regenerated from it at its stations must be the stored net: degrees,
@@ -233,8 +238,9 @@ fn check(
         return Err(mismatch("it lies too far from the origin to verify"));
     }
     if history {
-        pole = pole.max(HISTORY * corner);
-        moved = moved.max(HISTORY * corner);
+        let extra = (HISTORY * corner).min(HISTORY_CAP);
+        pole = pole.max(extra);
+        moved = moved.max(extra);
     }
     let (low, high) = rows.iter().flatten().fold(
         ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
@@ -276,8 +282,7 @@ fn check(
 /// only when
 ///
 /// 1. it describes the source's net to the source's own rounding (no
-///    earlier placement's): a stale record is dropped, never carried on,
-///    and a record carries one placement's rounding at most;
+///    earlier placement's): a stale record is dropped, never carried on;
 /// 2. the placed record describes the placed net to the rounding of the
 ///    source's coordinates as the map scales it, or the placed net's own,
 ///    whichever is coarser (a map rounds at both ends);
@@ -285,7 +290,10 @@ fn check(
 ///
 /// A dropped record makes the next cap edit through the corner refuse
 /// (`UnrecordedCorner`), which is the safe outcome: after a long chain of
-/// placements, a record whose net has drifted is dropped.
+/// placements, a record whose net has drifted is dropped. Rounding can add
+/// up over such a chain; a kept record still bounds the stored surface
+/// within 1e-5 of the corner's size, and the reader's widening for earlier
+/// placements is capped at 1e-8.
 #[must_use]
 pub fn placed_carrier(
     source: &NurbsSurface,
@@ -955,8 +963,8 @@ mod tests {
     /// its coordinates cannot resolve 1e-5 of it. An R12 / R1 corner there
     /// reads; 90 units on every coordinate of every pole (156 units in 3D,
     /// 7.3e-8) is past its own coordinates' rounding, so a placement drops
-    /// its record, while the reader, allowing one placement's rounding
-    /// (1e-6 of its size), refuses only a move past that.
+    /// its record, and the reader, whose allowance for earlier placements
+    /// is 1e-8 here, refuses a move of 2e-6.
     #[test]
     fn ninety_units_on_every_coordinate_are_bounded_by_the_corners_size() {
         let tiny = recorded_carrier(frame([3e6, 3e6, 3e6]), 0.006, 0.005).unwrap();
@@ -1030,6 +1038,87 @@ mod tests {
         let stored = placed_carrier(&far, net, moved.clone(), 1.06);
         assert!(stored.generator().is_some());
         assert!(recorded_read(&stored).unwrap().is_some());
+    }
+
+    /// The reader's allowance for earlier placements is at most a tenth of
+    /// the 1e-7 linear tolerance: an R12 / R1 corner near the origin whose
+    /// record's origin alone is shifted 5e-7 along the boss axis, with no
+    /// move to account for it (as a hand-edited file would store it), is
+    /// refused. At 1e-6 of the corner's size the allowance accepted it. A
+    /// shift of 5e-9, within the cap, still reads.
+    #[test]
+    fn a_record_shifted_off_its_net_with_no_move_is_refused() {
+        let carrier = recorded_carrier(frame([0.0, 0.0, 0.0]), 12.0, 1.0).unwrap();
+        let shifted = |by: f64| {
+            let mut ball = placed_ball(&carrier).clone();
+            ball.origin = ball.origin + ball.z * by;
+            carrier
+                .clone()
+                .with_generator(SurfaceGenerator::BossCornerBall(ball))
+        };
+        assert!(matches!(
+            recorded_read(&shifted(5e-7)),
+            Err(BlendError::UnrecordedCorner {
+                reason: "the carrier's net is not its record's"
+            })
+        ));
+        assert!(recorded_read(&shifted(5e-9)).unwrap().is_some());
+    }
+
+    /// Placements can add their rounding up: an R3 / R0.25 corner whose
+    /// record's origin stands at x = 2^27, its poles just below it,
+    /// translated 60 times by 3 * 2^-28 along x. Each move rounds the
+    /// record's origin back to 2^27 (under half its spacing there) and
+    /// carries every pole one unit on (over half the spacing below 2^27),
+    /// so the net ends 60 units (8.94e-7, 3.58e-6 of the corner's size)
+    /// from the net its record regenerates. Each step stays within the
+    /// poles' own rounding allowance there (64 units, 9.54e-7), so the
+    /// record may be kept; either way the stored surface stays within
+    /// [`VERIFIABLE`] of the corner's size of its record's, or the record
+    /// is dropped.
+    #[test]
+    fn rounding_added_up_over_placements_stays_within_the_floor() {
+        let o = 2f64.powi(27);
+        let frame3 = Frame3::from_normal_and_ref(
+            Point3::new(o, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let mut carrier = recorded_carrier(frame3.into(), 3.0, 0.25).unwrap();
+        assert!(
+            carrier
+                .control_points()
+                .iter()
+                .flatten()
+                .all(|p| p.x() < o - 1.0 && p.x() > o / 2.0)
+        );
+        let step = Vec3::new(3.0 * 2f64.powi(-28), 0.0, 0.0);
+        for _ in 0..60 {
+            let (net, moved) = translated(&carrier, step);
+            carrier = placed_carrier(&carrier, net, moved, 1.0);
+            if carrier.generator().is_none() {
+                break;
+            }
+        }
+        if carrier.generator().is_none() {
+            assert!(unrecorded(&carrier));
+            return;
+        }
+        let ball = placed_ball(&carrier);
+        assert_eq!(ball.origin.x().to_bits(), o.to_bits());
+        let expected = regenerated_carrier(ball).unwrap();
+        let gap = carrier
+            .control_points()
+            .iter()
+            .flatten()
+            .zip(expected.control_points().iter().flatten())
+            .map(|(a, b)| (*a - *b).length())
+            .fold(0.0f64, f64::max);
+        // The witness drift, measured.
+        assert!(gap > 8e-7, "{gap:e}");
+        assert!(gap <= VERIFIABLE * 0.25, "{gap:e}");
+        assert!(recorded_read(&carrier).unwrap().is_some());
     }
 
     /// A placement does not launder a stale record: a net edited under its

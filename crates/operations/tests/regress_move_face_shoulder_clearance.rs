@@ -732,6 +732,81 @@ fn corner_records_follow_mirrors_and_drop_with_their_shape() {
     );
 }
 
+/// A loaded record is checked to a tenth of the linear tolerance beyond
+/// its coordinates' rounding, whichever way it was stored: a corner whose
+/// record's origin alone stands 5e-7 along the boss axis (five times the
+/// linear tolerance, with no move to account for it), saved and loaded
+/// through the arena codec and through a session snapshot, refuses the cap
+/// edit through it and leaves the solid as it was. Its reader allowance
+/// had been 1e-6 of the corner's size, which accepted the shift.
+#[test]
+fn a_loaded_corner_record_off_its_net_refuses_the_cap_edit() {
+    use remus_io::ImportLimits;
+    use remus_io::snapshot::{read_snapshot, write_snapshot};
+    use remus_math::nurbs::generator::SurfaceGenerator;
+    use remus_topology::face::FaceSurface;
+    const BUILD: &str = "remus-test";
+    let (source_topo, source, _) = shoulder_at(19.1, 28.5);
+    let bytes = remus_io::arena_io::serialize_solid(&source_topo, source).unwrap();
+    let mut topo = Topology::new();
+    let solid = remus_io::arena_io::deserialize_solid(&bytes, &mut topo).unwrap();
+    let corners = recorded_faces(&topo, solid);
+    assert_eq!(corners.len(), 2);
+    let FaceSurface::Nurbs(nurbs) = topo.face(corners[0]).unwrap().surface() else {
+        panic!("a recorded corner is a NURBS face")
+    };
+    let Some(SurfaceGenerator::BossCornerBall(ball)) = nurbs.generator() else {
+        panic!("a boss corner record")
+    };
+    let mut shifted = ball.clone();
+    shifted.origin = shifted.origin + shifted.z * 5e-7;
+    let shifted = SurfaceGenerator::BossCornerBall(shifted);
+    let surface = nurbs.clone().with_generator(shifted.clone());
+    topo.face_mut(corners[0])
+        .unwrap()
+        .set_surface(FaceSurface::Nurbs(surface));
+
+    let refuses = |topo: &mut Topology, solid: SolidId, path: &str| {
+        let restored = recorded_faces(topo, solid);
+        assert_eq!(restored.len(), 2, "{path}");
+        assert!(
+            restored.iter().any(|&face| matches!(
+                topo.face(face).unwrap().surface(),
+                FaceSurface::Nurbs(nurbs) if nurbs.generator() == Some(&shifted)
+            )),
+            "{path}: the shifted record is restored"
+        );
+        let selected = top_at(topo, solid, 19.1);
+        let before = remus_io::arena_io::serialize_solid(topo, solid).unwrap();
+        let error = move_faces_with_quality(
+            topo,
+            solid,
+            &[selected],
+            5.0,
+            Some(FaceMoveApproximation { stations: 256 }),
+        )
+        .expect_err(path);
+        assert!(
+            error.to_string().contains("generating record"),
+            "{path}: unexpected refusal: {error}"
+        );
+        assert_eq!(
+            remus_io::arena_io::serialize_solid(topo, solid).unwrap(),
+            before,
+            "{path}"
+        );
+    };
+
+    let arena = remus_io::arena_io::serialize_solid(&topo, solid).unwrap();
+    let mut loaded = Topology::new();
+    let restored = remus_io::arena_io::deserialize_solid(&arena, &mut loaded).unwrap();
+    refuses(&mut loaded, restored, "arena");
+
+    let image = write_snapshot(&topo, BUILD, &[1], ImportLimits::default()).unwrap();
+    let mut session = read_snapshot(&image, BUILD, ImportLimits::default()).unwrap();
+    refuses(&mut session.topology, solid, "snapshot");
+}
+
 /// Volume of `solid`'s mesh at `deflection`, refusing an open or
 /// non-manifold mesh.
 fn closed_mesh_volume(topo: &Topology, solid: SolidId, deflection: f64) -> f64 {
