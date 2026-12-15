@@ -906,12 +906,28 @@ impl Wall {
 
 /// A place where the operands alone prove a boolean result to have zero
 /// thickness (see [`zero_thickness_contacts`]): a tangent point, or a point
-/// of a tangent line, the material about it and the two walls meeting there.
-#[derive(Clone, Copy, Debug)]
+/// of a tangent line, the material about it, the two walls meeting there,
+/// and the faces of each operand on its wall's carrier (the wall's finite
+/// extent).
+#[derive(Clone, Debug)]
 pub(super) struct ZeroThickness {
     point: Point3,
     pinch: Pinch,
     walls: [Wall; 2],
+    wall_faces: [Vec<FaceId>; 2],
+}
+
+/// The faces of `operand` that lie on `wall`'s carrier.
+fn faces_on(topo: &Topology, operand: &OperandFaces, wall: Wall, tol: f64) -> Vec<FaceId> {
+    operand
+        .faces
+        .iter()
+        .filter_map(|&(face, _)| {
+            topo.face(face)
+                .is_ok_and(|data| wall.carries(data.surface(), tol))
+                .then_some(face)
+        })
+        .collect()
 }
 
 /// The places where the result of `op` on `a` and `b` is proven, from the
@@ -969,6 +985,10 @@ pub(super) fn zero_thickness_contacts(
                             point: contact.point,
                             pinch,
                             walls,
+                            wall_faces: [
+                                faces_on(topo, &of_a, wall_a, tol),
+                                faces_on(topo, &of_b, wall_b, tol),
+                            ],
                         });
                     }
                 }
@@ -986,6 +1006,10 @@ pub(super) fn zero_thickness_contacts(
                     point,
                     pinch,
                     walls,
+                    wall_faces: [
+                        faces_on(topo, &of_a, wall_a, tol),
+                        faces_on(topo, &of_b, wall_b, tol),
+                    ],
                 });
             }
         }
@@ -1285,6 +1309,23 @@ impl MeshFace {
     }
 }
 
+/// Whether `vertex` lies on one of `faces` (an operand's faces on a wall's
+/// carrier) within the linear tolerance: inside the wall's finite extent,
+/// not merely on its carrier.
+fn on_operand_face(
+    topo: &Topology,
+    faces: &[FaceId],
+    vertex: Point3,
+    tolerance: Tolerance,
+) -> bool {
+    faces.iter().any(|&face| {
+        matches!(
+            remus_check::distance::point_to_face(topo, vertex, face),
+            Ok(Some((distance, _))) if distance <= tolerance.linear
+        )
+    })
+}
+
 /// Whether one of `contacts` makes any result touch itself, however its
 /// pieces are connected: its material is one sector whose complement is
 /// not (air pinched), so the body holding that sector meets itself across
@@ -1321,13 +1362,14 @@ fn centroid(points: &[Point3]) -> Option<Point3> {
 /// sector is bounded by one, and a piece takes part when it holds a face on
 /// either wall clear of the other.
 /// A face lies on a wall when it holds one of the wall's own samples (a
-/// vertex on its carrier within the linear tolerance: the tessellator puts
-/// every sample of a wall there, and a body clear of the wall by more than
-/// the tolerance has none) and every vertex of it is within the deflection
-/// (and the linear tolerance) of it (the vertices where the two meshes were
-/// cut lie on their chords). It is clear of the other wall when the mean of
-/// its vertices is farther than that from it (a face cut out of one wall by
-/// the other has every vertex on both). The walls meet only about the
+/// vertex on one of the operand's faces on the wall's carrier within the
+/// linear tolerance: the tessellator puts every sample of a wall there, and
+/// a body clear of the wall's faces by more than the tolerance has none,
+/// even with corners on the carrier past the wall's end) and every vertex
+/// of it is within the deflection (and the linear tolerance) of it (the
+/// vertices where the two meshes were cut lie on their chords). It is clear
+/// of the other wall when the mean of its vertices is farther than that from
+/// it (a face cut out of one wall by the other has every vertex on both). The walls meet only about the
 /// contact and part away from it, so a piece of the contact runs along each
 /// clear of the other, while a lump beside the contact, or hovering within
 /// the deflection of a wall (a slab in the gap between the walls touching
@@ -1374,11 +1416,13 @@ pub(super) fn mesh_result_touches_itself(
         let mut read = Vec::with_capacity(faces.len());
         for (index, face) in read_faces.iter().enumerate() {
             let points = &face.vertices;
-            let on_wall = contact.walls.map(|wall| {
-                points
-                    .iter()
-                    .any(|&vertex| wall.distance(vertex) <= tolerance.linear)
-                    && points.iter().all(|&vertex| wall.distance(vertex) <= slack)
+            let on_wall = [0, 1].map(|side| {
+                let wall = contact.walls[side];
+                points.iter().all(|&vertex| wall.distance(vertex) <= slack)
+                    && points.iter().any(|&vertex| {
+                        wall.distance(vertex) <= tolerance.linear
+                            && on_operand_face(topo, &contact.wall_faces[side], vertex, tolerance)
+                    })
             });
             let clear = contact
                 .walls

@@ -32,8 +32,9 @@ use remus_math::mat::Mat4;
 use remus_math::vec::Point3;
 use remus_operations::OperationsError;
 use remus_operations::boolean::{
-    BooleanOp, BooleanQuality, BooleanRegionsResult, boolean, boolean_compound_regions,
-    boolean_regions, boolean_with_context, boolean_with_entity_evolution, boolean_with_evolution,
+    BooleanOp, BooleanOptions, BooleanQuality, BooleanRegionsResult, boolean,
+    boolean_compound_regions, boolean_outcome_with_options, boolean_regions, boolean_with_context,
+    boolean_with_entity_evolution, boolean_with_evolution,
 };
 use remus_operations::measure::{solid_surface_area, solid_volume};
 use remus_operations::primitives::{make_box, make_cylinder};
@@ -1079,6 +1080,117 @@ fn a_box_between_walls_touching_from_outside_is_no_wall() {
                     quality.euler_characteristic,
                     2 * pieces,
                     "{label}: {pieces} closed pieces"
+                );
+                for &(at, want) in &probes {
+                    let got = classify_point(&topo, outcome.solid, at, &options).unwrap();
+                    assert_eq!(got, want, "{label}: classify {at:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A slab past the ends of short walls touching from outside, its corners
+/// on both walls' carriers (review of #2383, round 5). The bar and drill
+/// are 1.2 long, centred on the point; the slab spans `x, z ∈ [c, c + 0.04]`
+/// past both ends and `y` from the bar's carrier to the drill's at `c`, so
+/// its bottom corners lie on the bar's carrier and its top corners on the
+/// drill's, at least 0.08 (for `c = 0.68`) from either finite wall. On
+/// `b1ae520c8` those corners counted as samples of the walls, the slab as
+/// one piece on both, and the three bodies were refused by the mesh
+/// fallback with either face-unification setting. A sample must now lie on
+/// one of the operand's faces on the carrier. Exact and through the
+/// fallback, with faces unified or not, the slab's faces moved 1e-5 inward
+/// and the slab nearer the ends: three closed bodies.
+#[test]
+fn a_slab_past_the_walls_ends_on_their_carriers_is_no_wall() {
+    let length = 1.2;
+    let options = ClassifyOptions::default();
+    for (label, corner, inset) in [
+        ("slab at 0.68 on both carriers", 0.68_f64, [0.0_f64, 0.0]),
+        ("slab at 0.68, faces 1e-5 in", 0.68, [1e-5, 1e-5]),
+        (
+            "slab at 0.68, bottom on the bar's carrier",
+            0.68,
+            [0.0, 1e-5],
+        ),
+        ("slab at 0.62 on both carriers", 0.62, [0.0, 0.0]),
+    ] {
+        let low = (100.0 - corner * corner).sqrt() + inset[0];
+        let high = 17.0 - (49.0 - corner * corner).sqrt() - inset[1];
+        let expected = PI * (100.0 + 49.0) * length + 0.04 * (high - low) * 0.04;
+        let probes = [
+            (Point3::new(0.0, 5.0, 0.0), Inside),
+            (Point3::new(0.0, 17.0, 0.0), Inside),
+            (
+                Point3::new(corner + 0.02, f64::midpoint(low, high), corner + 0.02),
+                Inside,
+            ),
+            (Point3::new(corner + 0.02, 9.0, corner + 0.02), Outside),
+            (Point3::new(0.0, 9.9, 3.0), Outside),
+        ];
+        for unify_faces in [true, false] {
+            for (context, exact) in [(exact_only(), true), (approximate_only(0.02), false)] {
+                let label = format!("{label}, unify {unify_faces}, exact {exact}");
+                let mut topo = Topology::new();
+                let bar = make_cylinder(&mut topo, 10.0, length).unwrap();
+                place(
+                    &mut topo,
+                    bar,
+                    &[
+                        Mat4::rotation_y(FRAC_PI_2),
+                        Mat4::translation(-length / 2.0, 0.0, 0.0),
+                    ],
+                );
+                let drill = make_cylinder(&mut topo, 7.0, length).unwrap();
+                place(
+                    &mut topo,
+                    drill,
+                    &[Mat4::translation(0.0, 17.0, -length / 2.0)],
+                );
+                let slab = make_box(&mut topo, 0.04, high - low, 0.04).unwrap();
+                place(&mut topo, slab, &[Mat4::translation(corner, low, corner)]);
+                let bar = boolean(&mut topo, BooleanOp::Fuse, bar, slab).unwrap();
+                let opts = BooleanOptions {
+                    unify_faces,
+                    ..BooleanOptions::default()
+                };
+                let outcome = boolean_outcome_with_options(
+                    &mut topo,
+                    BooleanOp::Fuse,
+                    bar,
+                    drill,
+                    &opts,
+                    &context,
+                )
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+                let got = solid_volume(&topo, outcome.solid, 1e-3).unwrap();
+                if exact {
+                    assert_eq!(outcome.quality, BooleanQuality::Exact, "{label}");
+                    let report = validate_solid(&topo, outcome.solid).unwrap();
+                    assert!(report.is_valid(), "{label}: validation {report:?}");
+                    assert!(
+                        (got - expected).abs() <= 1e-6 * expected,
+                        "{label}: volume {got:.9}, closed form {expected:.9}"
+                    );
+                } else {
+                    assert!(
+                        matches!(outcome.quality, BooleanQuality::Approximate { .. }),
+                        "{label}: {:?}",
+                        outcome.quality
+                    );
+                    let area = solid_surface_area(&topo, outcome.solid, 1e-3).unwrap();
+                    assert!(
+                        (got - expected).abs() <= 0.02 * area,
+                        "{label}: volume {got:.6}, closed form {expected:.6}"
+                    );
+                }
+                let mesh = tessellate_solid(&topo, outcome.solid, 0.02).unwrap();
+                let quality = welded_mesh_quality(&mesh);
+                assert!(quality.is_watertight(), "{label}: {quality:?}");
+                assert_eq!(
+                    quality.euler_characteristic, 6,
+                    "{label}: three closed bodies"
                 );
                 for &(at, want) in &probes {
                     let got = classify_point(&topo, outcome.solid, at, &options).unwrap();
