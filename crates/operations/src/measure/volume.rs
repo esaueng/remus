@@ -1154,6 +1154,40 @@ fn shell_reference(
     }))
 }
 
+/// Newton can converge to a distant stationary point on a shallow band.
+/// Retry on each rim and measure on the surface itself, so a candidate
+/// only tightens the gap bound and never changes the acceptance tolerance.
+fn ruled_band_rim_gap(
+    surface: &remus_math::nurbs::NurbsSurface,
+    cache: &mut Option<[Option<remus_math::nurbs::NurbsCurve>; 2]>,
+    p: Point3,
+) -> f64 {
+    if surface.degree_u() != 1 || surface.control_points().len() != 2 || !surface.is_periodic_v() {
+        return f64::INFINITY;
+    }
+    let rims = cache.get_or_insert_with(|| {
+        [0, 1].map(|row| {
+            remus_math::nurbs::NurbsCurve::new(
+                surface.degree_v(),
+                surface.knots_v().to_vec(),
+                surface.control_points()[row].clone(),
+                surface.weights()[row].clone(),
+            )
+            .ok()
+        })
+    });
+    let (u0, u1) = surface.domain_u();
+    let mut gap = f64::INFINITY;
+    for (u, rim) in [u0, u1].into_iter().zip(rims) {
+        if let Some(curve) = rim
+            && let Ok(foot) = remus_math::nurbs::projection::project_point_to_curve(curve, p, 1e-9)
+        {
+            gap = gap.min((surface.evaluate(u, foot.parameter) - p).length());
+        }
+    }
+    gap
+}
+
 /// Whether every edge of every face lies on that face's surface: every point
 /// of [`edge_samples`] intervals along the edge's own span within the larger
 /// of the edge's tolerance (its vertices' when it has none) and `floor` of the
@@ -1180,6 +1214,7 @@ fn boundary_lies_on_faces(
         };
         // The coarse grid seeds nine nodes per axis, too few for a carrier of
         // many spans; where it misses, the span-aligned grid reseeds.
+        let mut rim_curves = None;
         let mut span_grid = None;
         for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
             for oe in topo.wire(wid)?.edges() {
@@ -1212,6 +1247,9 @@ fn boundary_lies_on_faces(
                             remus_math::nurbs::projection::SurfaceSeedGrid::for_surface_spans(nurbs)
                         });
                         gap = gap.min(surface_gap(surface, Some(fine), p));
+                        if gap.is_nan() || gap > tolerance {
+                            gap = gap.min(ruled_band_rim_gap(nurbs, &mut rim_curves, p));
+                        }
                     }
                     if gap.is_nan() || gap > tolerance {
                         vol_trace(|| {

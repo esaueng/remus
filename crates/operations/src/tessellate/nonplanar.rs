@@ -2724,6 +2724,352 @@ fn converted_wall_rim(
     Some(ring)
 }
 
+/// Row order of a translated band whose stored rims begin on the seam.
+/// A different loft section, a shifted seam or a walked blend keeps the
+/// general projection and refinement path.
+fn translated_rim_rows(
+    surface: &remus_math::nurbs::NurbsSurface,
+    starts: [Point3; 2],
+) -> Option<[usize; 2]> {
+    let rows = surface.control_points();
+    if surface.degree_u() != 1
+        || rows.len() != 2
+        || rows[0].len() < 3
+        || surface.weights()[0] != surface.weights()[1]
+    {
+        return None;
+    }
+    let magnitude = rows
+        .iter()
+        .flatten()
+        .flat_map(|p| p.0)
+        .map(f64::abs)
+        .fold(1., f64::max);
+    let tolerance = (128. * f64::EPSILON * magnitude).min(1e-7);
+    let delta = rows[1][0] - rows[0][0];
+    if delta.length() <= 2. * tolerance
+        || rows[0]
+            .iter()
+            .zip(&rows[1])
+            .any(|(&a, &b)| ((b - a) - delta).length() > tolerance)
+    {
+        return None;
+    }
+    [[0, 1], [1, 0]].into_iter().find(|&[a, b]| {
+        (starts[0] - rows[a][0]).length() <= tolerance
+            && (starts[1] - rows[b][0]).length() <= tolerance
+    })
+}
+
+/// A far knot origin can round a projected v by more than the edge
+/// tolerance in model space. Work in the translated chart throughout,
+/// including evaluation of interior points and normals. By Sterbenz's
+/// lemma the subtraction is exact when each knot is within a factor of
+/// two of the origin and has the same sign.
+fn local_band_chart(
+    surface: &remus_math::nurbs::NurbsSurface,
+) -> Option<remus_math::nurbs::NurbsSurface> {
+    let origin = surface.domain_v().0;
+    let bounds = if origin > 0. {
+        origin * 0.5..=origin * 2.0
+    } else if origin < 0. {
+        origin * 2.0..=origin * 0.5
+    } else {
+        return None;
+    };
+    if !surface.knots_v().iter().all(|k| bounds.contains(k)) {
+        return None;
+    }
+    remus_math::nurbs::NurbsSurface::new(
+        surface.degree_u(),
+        surface.degree_v(),
+        surface.knots_u().to_vec(),
+        surface.knots_v().iter().map(|k| k - origin).collect(),
+        surface.control_points().to_vec(),
+        surface.weights().to_vec(),
+    )
+    .ok()
+}
+
+/// Recognize the actual four-quarter row emitted by the circular loft,
+/// including a common weight scale and a translation of the knot origin.
+/// Checking every pole and weight keeps a nearby trim or a perturbed row
+/// from acquiring an allowance meant only for floating-point evaluation.
+pub(super) fn is_loft_circle_row(
+    surface: &remus_math::nurbs::NurbsSurface,
+    row: usize,
+    circle: &remus_math::curves::Circle3D,
+) -> bool {
+    if surface.degree_v() != 2 || surface.control_points()[row].len() != 9 {
+        return false;
+    }
+    let Ok(expected) = remus_geometry::convert::circle_to_nurbs(circle, 0., TAU) else {
+        return false;
+    };
+    let origin = surface.domain_v().0;
+    let weights = &surface.weights()[row];
+    surface.control_points()[row] == expected.control_points()
+        && surface
+            .knots_v()
+            .iter()
+            .zip(expected.knots())
+            .all(|(&v, &k)| (v - origin).to_bits() == k.to_bits())
+        && weights
+            .iter()
+            .zip(expected.weights())
+            .all(|(&w, &k)| w.to_bits() == (weights[0] * k).to_bits())
+}
+
+/// Model-space roundoff for the projected parameter, quadratic basis
+/// products and rational divide on a circular loft row.
+pub(super) fn loft_circle_roundoff(circle: &remus_math::curves::Circle3D) -> f64 {
+    let scale = circle.radius()
+        + circle
+            .center()
+            .0
+            .into_iter()
+            .map(f64::abs)
+            .fold(0., f64::max);
+    32. * f64::EPSILON * scale
+}
+
+struct BandRim<'a> {
+    circle: Option<&'a remus_math::curves::Circle3D>,
+    u: f64,
+    ring: LatRing,
+    edge_tolerance: f64,
+    vertex_tolerance: f64,
+}
+
+/// Test exactly the same cross sections when planning a rim and when
+/// meshing the wall. A single strip has no interior stations to project.
+fn band_rows_fit(
+    surface: &remus_math::nurbs::NurbsSurface,
+    n_rows: usize,
+    n_cols: usize,
+    deflection: f64,
+    angular_tol: f64,
+) -> bool {
+    let (u0, u1) = surface.domain_u();
+    let (v0, v1) = surface.domain_v();
+    for row in 0..n_rows {
+        #[allow(clippy::cast_precision_loss)]
+        let ua = u0 + (u1 - u0) * row as f64 / n_rows as f64;
+        #[allow(clippy::cast_precision_loss)]
+        let ub = u0 + (u1 - u0) * (row + 1) as f64 / n_rows as f64;
+        let um = f64::midpoint(ua, ub);
+        for column in 0..n_cols.min(64) {
+            #[allow(clippy::cast_precision_loss)]
+            let v = v0 + (v1 - v0) * column as f64 / n_cols.min(64) as f64;
+            let pa = surface.evaluate(ua, v);
+            let pb = surface.evaluate(ub, v);
+            let pm = surface.evaluate(um, v);
+            let chord_mid = pa + (pb - pa) * 0.5;
+            if (pm - chord_mid).length() > deflection {
+                return false;
+            }
+            if angular_tol > 0.0 {
+                let na = surface.normal(ua, v).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+                let nb = surface.normal(ub, v).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+                if na.dot(nb).clamp(-1.0, 1.0).acos() > angular_tol {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// The denser rim supplies interior stations. Ties use the low-u rim.
+fn station_row(counts: [usize; 2]) -> usize {
+    usize::from(counts[1] > counts[0])
+}
+
+/// Check only stations the wall would actually use. A replacement can
+/// change both the column count and which rim supplies the interior grid.
+/// The shared pools include a duplicate seam, unlike the wall's rings.
+pub(super) fn loft_stations_fit(
+    topo: &Topology,
+    surface: &remus_math::nurbs::NurbsSurface,
+    row: usize,
+    candidate: (&remus_topology::edge::Edge, &[Point3]),
+    opposite: Option<(&remus_topology::edge::Edge, &[Point3])>,
+    deflection: f64,
+    angular_tol: f64,
+) -> bool {
+    if candidate.1.len() < 4 || opposite.is_some_and(|(_, chain)| chain.len() < 4) {
+        return false;
+    }
+    let local = local_band_chart(surface);
+    let surface = local.as_ref().unwrap_or(surface);
+    let mut source = row;
+    let mut rim = candidate;
+    if let Some(other) = opposite {
+        if translated_rim_rows(surface, [candidate.1[0], other.1[0]]).is_some() {
+            return true;
+        }
+        let mut counts = [other.1.len() - 1; 2];
+        counts[row] = candidate.1.len() - 1;
+        source = station_row(counts);
+        if band_rows_fit(surface, 1, counts[source].max(8), deflection, angular_tol) {
+            return true;
+        }
+        if source != row {
+            rim = other;
+        }
+    }
+    let (edge, chain) = rim;
+    let last = chain.len() - 1;
+    let Ok(vertex) = topo.vertex(edge.start()) else {
+        return false;
+    };
+    let Ok(probe) =
+        remus_math::nurbs::projection::project_point_to_surface(surface, chain[0], 1e-7)
+    else {
+        return false;
+    };
+    let tangent = surface.derivatives(probe.u, probe.v, 1)[0][1];
+    let reverse = (chain[1] - chain[last - 1]).dot(tangent) < 0.;
+    let mut ordered = (0..last).map(|i| chain[if reverse && i != 0 { last - i } else { i }]);
+    project_rim_stations(
+        surface,
+        source,
+        if let EdgeCurve::Circle(circle) = edge.curve() {
+            Some(circle)
+        } else {
+            None
+        },
+        edge.effective_tolerance(vertex.tolerance()),
+        vertex.tolerance(),
+        &mut ordered,
+        deflection,
+    )
+    .is_some()
+}
+
+/// Carry the denser rim's stations through every interior row of a ruled
+/// band. A shifted seam need not be v0, and equal angles around a rational
+/// circle are not equal steps in its knot parameter.
+fn ruled_band_stations(
+    surface: &remus_math::nurbs::NurbsSurface,
+    rims: &[BandRim<'_>],
+    positions: &[Point3],
+    columns: usize,
+    deflection: f64,
+) -> Option<Vec<f64>> {
+    // The rims are in increasing u order and each runs in increasing v.
+    let row = station_row([rims[0].ring.len(), rims[1].ring.len()]);
+    let boundary = &rims[row];
+    let stations = project_rim_stations(
+        surface,
+        row,
+        boundary.circle,
+        boundary.edge_tolerance,
+        boundary.vertex_tolerance,
+        &mut boundary
+            .ring
+            .iter()
+            .map(|&(_, gid)| positions[gid as usize]),
+        deflection,
+    )?;
+    let (v0, v1) = surface.domain_v();
+    if stations.len() == columns {
+        return Some(stations);
+    }
+    // Only a coarse pair with fewer than eight samples needs the grid
+    // minimum. Interpolate across the periodic cut in the forward sense.
+    let period = v1 - v0;
+    Some(
+        (0..columns)
+            .map(|column| {
+                let k = column * stations.len();
+                let a = stations[k / columns];
+                let b = stations[(k / columns + 1) % stations.len()];
+                #[allow(clippy::cast_precision_loss)]
+                let t = (k % columns) as f64 / columns as f64;
+                v0 + (a - v0 + t * (b - a).rem_euclid(period)).rem_euclid(period)
+            })
+            .collect(),
+    )
+}
+
+/// Shared by boundary planning and the wall. Points start at the seam
+/// and make one increasing turn, without duplicating the seam at the end.
+fn project_rim_stations(
+    surface: &remus_math::nurbs::NurbsSurface,
+    row: usize,
+    circle: Option<&remus_math::curves::Circle3D>,
+    edge_tolerance: f64,
+    vertex_tolerance: f64,
+    points: &mut dyn ExactSizeIterator<Item = Point3>,
+    deflection: f64,
+) -> Option<Vec<f64>> {
+    let rim = remus_math::nurbs::NurbsCurve::new(
+        surface.degree_v(),
+        surface.knots_v().to_vec(),
+        surface.control_points()[row].clone(),
+        surface.weights()[row].clone(),
+    )
+    .ok()?;
+    // A tight edge must not stop Newton at the usual 1e-10 point
+    // coincidence threshold. Even at convergence, rounding v and evaluating
+    // the rational basis leave a few ulps of residual on an identical row.
+    let precision = edge_tolerance.min(1e-10);
+    let mut identical = None;
+    let (v0, v1) = surface.domain_v();
+    let (u0, u1) = surface.domain_u();
+    let u = [u0, u1][row];
+    let mut stations = Vec::with_capacity(points.len());
+    for (index, point) in points.enumerate() {
+        let foot =
+            remus_math::nurbs::projection::project_point_to_curve(&rim, point, precision).ok()?;
+        // Check the station on the actual surface row. Only the shared seam
+        // sample may use the vertex's tolerance in addition to the edge's.
+        if !(v0..=v1).contains(&foot.parameter) {
+            return None;
+        }
+        let v = if foot.parameter >= v1 {
+            v0
+        } else {
+            foot.parameter
+        };
+        let tolerance = if index == 0 {
+            edge_tolerance.max(vertex_tolerance)
+        } else {
+            edge_tolerance
+        };
+        let gap = (surface.evaluate(u, v) - point).length();
+        if !gap.is_finite() || gap > deflection {
+            return None;
+        }
+        if gap > tolerance {
+            let circle = circle?;
+            if gap > loft_circle_roundoff(circle)
+                || !*identical.get_or_insert_with(|| is_loft_circle_row(surface, row, circle))
+            {
+                return None;
+            }
+        }
+        stations.push(v);
+    }
+    // One strictly increasing turn, starting anywhere on the period.
+    // Distinct samples must not collapse onto one station or backtrack.
+    let mut cuts = 0;
+    let mut previous = *stations.last()?;
+    for &v in &stations {
+        match v.partial_cmp(&previous)? {
+            std::cmp::Ordering::Less => cuts += 1,
+            std::cmp::Ordering::Equal => return None,
+            std::cmp::Ordering::Greater => {}
+        }
+        previous = v;
+    }
+    if cuts != 1 {
+        return None;
+    }
+    Some(stations)
+}
+
 /// Tessellate a periodic-v NURBS band from its two shared closed rims.
 ///
 /// Walking blends and extruded closed conics both have a rectangular UV
@@ -2769,7 +3115,24 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
     }
 
     let mut rims = Vec::with_capacity(2);
-    for contact in contacts {
+    let (u0, u1) = surface.domain_u();
+    let translated = translated_rim_rows(
+        surface,
+        [
+            topo.vertex(topo.edge(contacts[0])?.start())?.point(),
+            topo.vertex(topo.edge(contacts[1])?.start())?.point(),
+        ],
+    );
+    let ruled = surface.degree_u() == 1 && surface.control_points().len() == 2;
+    let local = if ruled && translated.is_none() {
+        local_band_chart(surface)
+    } else {
+        None
+    };
+    let surface = local.as_ref().unwrap_or(surface);
+    let (v0, v1) = surface.domain_v();
+    let rows = surface.control_points();
+    for (index, contact) in contacts.into_iter().enumerate() {
         let Some(pool) = edge_global_indices.get(&contact.index()) else {
             return Ok(false);
         };
@@ -2790,11 +3153,29 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
         }
 
         let probe = merged.positions[gids[0] as usize];
-        let Ok(projected) =
-            remus_math::nurbs::projection::project_point_to_surface(surface, probe, 1e-7)
-        else {
-            return Ok(false);
+        let (u, tangent) = if let Some(order) = translated {
+            // Both pools start at the seam. Read the row and increasing v
+            // there, without projecting through a nearly tangent sweep.
+            let row = order[index];
+            ([u0, u1][row], Some(rows[row][1] - rows[row][0]))
+        } else {
+            let Ok(projected) =
+                remus_math::nurbs::projection::project_point_to_surface(surface, probe, 1e-7)
+            else {
+                return Ok(false);
+            };
+            let tangent = ruled.then(|| surface.derivatives(projected.u, projected.v, 1)[0][1]);
+            (projected.u, tangent)
         };
+        // Each ruled rim must run in increasing v, like the interior rows.
+        // Aligning the pools only with each other can leave both backwards.
+        if let Some(tangent) = tangent {
+            let chord = merged.positions[gids[1] as usize]
+                - merged.positions[gids[gids.len() - 1] as usize];
+            if chord.dot(tangent) < 0. {
+                gids[1..].reverse();
+            }
+        }
         let count = gids.len();
         let ring = gids
             .into_iter()
@@ -2805,62 +3186,56 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
                 (angle, gid)
             })
             .collect::<LatRing>();
-        rims.push((projected.u, ring));
+        let edge = topo.edge(contact)?;
+        let vertex_tolerance = topo.vertex(edge.start())?.tolerance();
+        rims.push(BandRim {
+            circle: if let EdgeCurve::Circle(c) = edge.curve() {
+                Some(c)
+            } else {
+                None
+            },
+            u,
+            ring,
+            edge_tolerance: edge.effective_tolerance(vertex_tolerance),
+            vertex_tolerance,
+        });
     }
-    rims.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
+    rims.compact_sort_by(|a, b| a.u.total_cmp(&b.u));
 
-    let (u0, u1) = surface.domain_u();
-    let (v0, v1) = surface.domain_v();
-    if (rims[0].0 - u0).abs() > 1e-4 || (rims[1].0 - u1).abs() > 1e-4 {
+    if (rims[0].u - u0).abs() > 1e-4 || (rims[1].u - u1).abs() > 1e-4 {
         return Ok(false);
     }
-    let n_cols = rims[0].1.len().max(rims[1].1.len()).max(8);
+    if translated.is_some() {
+        // stitch_rings emits dv × du. Flip the whole strip once to the
+        // native du × dv. The caller applies the face reversal afterwards.
+        stitch_rings(merged, &rims[0].ring, &rims[1].ring, &|mesh, a, b, c| {
+            mesh.indices.extend_from_slice(&[a, c, b]);
+        });
+        return Ok(true);
+    }
+    let n_cols = rims[0].ring.len().max(rims[1].ring.len()).max(8);
 
     // Refine the rational cross-section until both chord sag and tangent turn
     // satisfy the caller's tessellation policy. Sampling all ring stations
     // avoids assuming a constant section radius on variable-radius blends.
     let mut n_rows = 1_usize;
-    loop {
-        let mut acceptable = true;
-        for row in 0..n_rows {
-            #[allow(clippy::cast_precision_loss)]
-            let ua = u0 + (u1 - u0) * row as f64 / n_rows as f64;
-            #[allow(clippy::cast_precision_loss)]
-            let ub = u0 + (u1 - u0) * (row + 1) as f64 / n_rows as f64;
-            let um = f64::midpoint(ua, ub);
-            for column in 0..n_cols.min(64) {
-                #[allow(clippy::cast_precision_loss)]
-                let v = v0 + (v1 - v0) * column as f64 / n_cols.min(64) as f64;
-                let pa = surface.evaluate(ua, v);
-                let pb = surface.evaluate(ub, v);
-                let pm = surface.evaluate(um, v);
-                let chord_mid = pa + (pb - pa) * 0.5;
-                if (pm - chord_mid).length() > deflection {
-                    acceptable = false;
-                    break;
-                }
-                if angular_tol > 0.0 {
-                    let na = surface.normal(ua, v).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
-                    let nb = surface.normal(ub, v).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
-                    if na.dot(nb).clamp(-1.0, 1.0).acos() > angular_tol {
-                        acceptable = false;
-                        break;
-                    }
-                }
-            }
-            if !acceptable {
-                break;
-            }
-        }
-        if acceptable {
-            break;
-        }
+    while !band_rows_fit(surface, n_rows, n_cols, deflection, angular_tol) {
         n_rows = n_rows.saturating_mul(2);
         if n_rows > 1024 || validate_interior_grid_size(n_rows, n_cols).is_err() {
             return Ok(false);
         }
     }
 
+    let stations = if ruled && n_rows > 1 {
+        let Some(stations) =
+            ruled_band_stations(surface, &rims, &merged.positions, n_cols, deflection)
+        else {
+            return Ok(false);
+        };
+        Some(stations)
+    } else {
+        None
+    };
     let (s1, s2) = (surface.clone(), surface.clone());
     let project = move |point: Point3| {
         remus_math::nurbs::projection::project_point_to_surface(&s1, point, 1e-7).map_or_else(
@@ -2870,7 +3245,7 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
     };
     let normal = move |u: f64, v: f64| s2.normal(u, v).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
     let emit = make_band_emit(&project, &normal);
-    let mut previous = rims[0].1.clone();
+    let mut previous = rims[0].ring.clone();
     for row in 1..n_rows {
         #[allow(clippy::cast_precision_loss)]
         let u = u0 + (u1 - u0) * row as f64 / n_rows as f64;
@@ -2878,7 +3253,9 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
         for column in 0..n_cols {
             #[allow(clippy::cast_precision_loss)]
             let fraction = column as f64 / n_cols as f64;
-            let v = v0 + (v1 - v0) * fraction;
+            let v = stations
+                .as_ref()
+                .map_or_else(|| v0 + (v1 - v0) * fraction, |values| values[column]);
             let point = surface.evaluate(u, v);
             let key = point_merge_key(point, MERGE_GRID);
             let gid = *point_to_global.entry(key).or_insert_with(|| {
@@ -2892,7 +3269,7 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
         stitch_rings(merged, &previous, &ring, &emit);
         previous = ring;
     }
-    stitch_rings(merged, &previous, &rims[1].1, &emit);
+    stitch_rings(merged, &previous, &rims[1].ring, &emit);
     Ok(true)
 }
 
@@ -8472,6 +8849,70 @@ mod interior_sample_tests;
 
 #[cfg(test)]
 mod polygon_scan_oracle_tests;
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn ruled_stations_require_one_forward_turn_on_the_carrier() {
+    let z = Vec3::new(0., 0., 1.);
+    let circle = remus_math::curves::Circle3D::new(Point3::new(0., 0., 0.), z, 1.).unwrap();
+    let rim = remus_geometry::convert::circle_to_nurbs(&circle, 0., TAU).unwrap();
+    let surface = remus_math::nurbs::NurbsSurface::new(
+        1,
+        rim.degree(),
+        vec![0., 0., 1., 1.],
+        rim.knots().to_vec(),
+        vec![
+            rim.control_points().to_vec(),
+            rim.control_points().iter().map(|&p| p + z).collect(),
+        ],
+        vec![rim.weights().to_vec(), rim.weights().to_vec()],
+    )
+    .unwrap();
+    let samples = (0..8)
+        .map(|i| circle.evaluate(TAU * f64::from(i) / 8.))
+        .collect::<Vec<_>>();
+    let mut rims = [0., 1.].map(|u| BandRim {
+        circle: Some(&circle),
+        u,
+        ring: (0..8).map(|i| (TAU * f64::from(i) / 8., i)).collect(),
+        edge_tolerance: 1e-7,
+        vertex_tolerance: 1e-6,
+    });
+    let accepts = |points: &[Point3], deflection| {
+        ruled_band_stations(&surface, &rims, points, 8, deflection).is_some()
+    };
+    let mut points = samples.clone();
+    points.rotate_left(3);
+    assert!(accepts(&points, 0.002));
+    points.swap(2, 3);
+    assert!(!accepts(&points, 0.002));
+    points[2] = points[3];
+    assert!(!accepts(&points, 0.002));
+
+    // The vertex budget applies only at the seam, and never overrides
+    // deflection. Even a perfect nearest foot can be too far from the sample.
+    let mut points = samples.clone();
+    points[0] = samples[0] + z * 5e-7;
+    assert!(accepts(&points, 0.002));
+    assert!(!accepts(&points, 1e-7));
+    points[1] = samples[1] + z * 5e-7;
+    assert!(!accepts(&points, 0.002));
+    points[1] = samples[1];
+    points[0] = samples[0] + z * 2e-6;
+    assert!(!accepts(&points, 0.002));
+
+    // A genuinely different radius can lie inside the evaluation error
+    // bound. It still needs to meet the model tolerance on its own.
+    let nearby = remus_math::curves::Circle3D::new(circle.center(), z, 1. + 3e-15).unwrap();
+    let displaced = (0..8)
+        .map(|i| nearby.evaluate(TAU * f64::from(i) / 8.))
+        .collect::<Vec<_>>();
+    rims[0].edge_tolerance = 5e-16;
+    rims[0].circle = Some(&nearby);
+    assert!(ruled_band_stations(&surface, &rims, &displaced, 8, 0.002).is_none());
+    rims[0].edge_tolerance = 1e-14;
+    assert!(ruled_band_stations(&surface, &rims, &displaced, 8, 0.002).is_some());
+}
 
 #[cfg(test)]
 mod rim_angle_tests {
