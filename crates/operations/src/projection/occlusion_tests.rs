@@ -6,6 +6,7 @@ use remus_math::mat::Mat4;
 use super::*;
 use crate::boolean::{BooleanOp, boolean};
 use crate::primitives::{make_box, make_cylinder};
+use crate::tessellate::edge_sampling::sample_edge;
 use crate::transform::transform_solid;
 
 const DEFL: f64 = 0.02;
@@ -158,6 +159,195 @@ fn off_center_boss_hides_only_its_span_of_the_rear_plate_edge() {
                     assert!((a - c).abs() < DEFL && (b - d).abs() < DEFL);
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn visible_pipe_intersections_stay_visible() {
+    use std::f64::consts::FRAC_PI_2;
+
+    for op in [BooleanOp::Fuse, BooleanOp::Cut] {
+        let mut topo = Topology::new();
+        let pipe = make_cylinder(&mut topo, 10.0, 40.0).unwrap();
+        transform_solid(
+            &mut topo,
+            pipe,
+            &(Mat4::translation(-20.0, 0.0, 0.0) * Mat4::rotation_y(FRAC_PI_2)),
+        )
+        .unwrap();
+        let start = if matches!(op, BooleanOp::Fuse) {
+            8.0
+        } else {
+            -15.0
+        };
+        let tool = cylinder(&mut topo, 3.0, 30.0, 0.0, 0.0, start);
+        let solid = boolean(&mut topo, op, pipe, tool).unwrap();
+
+        for direction in [
+            Vec3::new(0.0, 1.0, -1.0),
+            Vec3::new(1.0, 1.0, -1.0),
+            Vec3::new(0.3, 1.0, -0.2),
+        ] {
+            let view = View::new(ORIGIN, direction, X_AXIS).unwrap();
+            let out = project_edges(&topo, solid, ORIGIN, direction, X_AXIS, true, DEFL).unwrap();
+            let mut visible_count = 0;
+            let mut missing = 0;
+            for edge_id in remus_topology::explorer::solid_edges(&topo, solid).unwrap() {
+                let edge = topo.edge(edge_id).unwrap();
+                if !matches!(
+                    edge.curve(),
+                    EdgeCurve::NurbsCurve(_) | EdgeCurve::Ellipse(_)
+                ) {
+                    continue;
+                }
+                let samples = sample_edge(
+                    &topo,
+                    edge,
+                    DEFL,
+                    remus_math::chord::DEFAULT_ANGULAR_TOL,
+                    false,
+                )
+                .unwrap();
+                for pair in samples.windows(2) {
+                    // At the upper intersection, a ray pointing radially
+                    // outward from the shaft (and, for the fuse, from the
+                    // vertical boss) stays outside those finite cylinders.
+                    // Use margins to keep the oracle away from tangencies.
+                    if !pair.iter().all(|p| {
+                        p.z() > 9.0
+                            && (p.y().hypot(p.z()) - 10.0).abs() < 1e-4
+                            && (p.x().hypot(p.y()) - 3.0).abs() < 1e-4
+                            && p.y() * direction.y() + p.z() * direction.z() < -0.1
+                            && (!matches!(op, BooleanOp::Fuse)
+                                || p.x() * direction.x() + p.y() * direction.y() < -0.1)
+                    }) {
+                        continue;
+                    }
+                    visible_count += 1;
+                    let projected = [view.project(pair[0]), view.project(pair[1])];
+                    if !out
+                        .visible
+                        .iter()
+                        .any(|line| line.windows(2).any(|p| p == projected))
+                    {
+                        missing += 1;
+                    }
+                }
+            }
+            assert!(
+                visible_count > 20,
+                "{op:?}, {direction:?}: {visible_count} witnesses"
+            );
+            assert_eq!(
+                missing, 0,
+                "{op:?}, {direction:?}: {missing} / {visible_count} hidden"
+            );
+        }
+    }
+}
+
+#[test]
+fn straight_edge_transition_resolves_the_boss_cap_to_deflection() {
+    let mut topo = Topology::new();
+    let plate = make_box(&mut topo, 200.0, 200.0, 2.0).unwrap();
+    let boss = cylinder(&mut topo, 40.0, 25.0, 100.0, 100.0, 1.0);
+    let solid = boolean(&mut topo, BooleanOp::Fuse, plate, boss).unwrap();
+    for (dy, rear_y) in [(1.0, 200.0), (-1.0, 0.0)] {
+        let direction = Vec3::new(0.0, dy, -0.3);
+        let view = View::new(ORIGIN, direction, X_AXIS).unwrap();
+        let y = view.project(Point3::new(0.0, rear_y, 2.0)).y();
+        let out = project_edges(&topo, solid, ORIGIN, direction, X_AXIS, true, DEFL).unwrap();
+        let runs: Vec<_> = out
+            .hidden
+            .iter()
+            .filter(|line| line.iter().all(|p| (p.y() - y).abs() < 1e-8))
+            .collect();
+        assert_eq!(runs.len(), 1);
+        let (a, b) = (runs[0][0].x(), runs[0][1].x());
+        // At z = 26 the ray has moved (26 - 2) / 0.3 = 80 in y.
+        // At that cap the shadow ends at sqrt(40² - 20²) from the x centre.
+        let half = 1_200.0_f64.sqrt();
+        assert!(
+            (a.min(b) - (100.0 - half)).abs() <= DEFL,
+            "{direction:?}: {a}, {b}"
+        );
+        assert!(
+            (a.max(b) - (100.0 + half)).abs() <= DEFL,
+            "{direction:?}: {a}, {b}"
+        );
+    }
+}
+
+#[test]
+fn curved_probe_points_follow_decreasing_ellipse_trim() {
+    use remus_math::curves::Ellipse3D;
+    use remus_topology::{edge::Edge, vertex::Vertex};
+
+    let mut topo = Topology::new();
+    let ellipse = Ellipse3D::new(ORIGIN, Vec3::new(0.0, 0.0, 1.0), 5.0, 2.0).unwrap();
+    let (start, end) = (4.0, 1.0);
+    let head = topo.add_vertex(Vertex::new(ellipse.evaluate(start), 1e-7));
+    let tail = topo.add_vertex(Vertex::new(ellipse.evaluate(end), 1e-7));
+    let mut edge = Edge::new(head, tail, EdgeCurve::Ellipse(ellipse.clone()));
+    edge.set_trim(Some((start, end)));
+    let (points, probes) = sample_curved_edge_with_midpoints(&topo, &edge, DEFL, 0.1).unwrap();
+    assert_eq!(points, sample_edge(&topo, &edge, DEFL, 0.1, false).unwrap());
+    let step = (end - start) / probes.len() as f64;
+    for (i, point) in probes.into_iter().enumerate() {
+        let expected = ellipse.evaluate(start + (i as f64 + 0.5) * step);
+        assert!((point - expected).length() < 1e-10);
+    }
+}
+
+#[test]
+fn curved_probe_points_follow_reversed_and_seam_shifted_nurbs() {
+    use remus_geometry::convert::curve_to_nurbs::circle_to_nurbs;
+    use remus_math::curves::Circle3D;
+    use remus_math::nurbs::curve::NurbsCurve;
+    use remus_topology::{edge::Edge, vertex::Vertex};
+
+    let mut topo = Topology::new();
+    let open = NurbsCurve::new(
+        2,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        vec![
+            ORIGIN,
+            Point3::new(1.0, 2.0, 0.0),
+            Point3::new(4.0, 0.0, 0.0),
+        ],
+        vec![1.0; 3],
+    )
+    .unwrap();
+    let circle = Circle3D::new(ORIGIN, Vec3::new(0.0, 0.0, 1.0), 5.0).unwrap();
+    let ring = circle_to_nurbs(&circle, 0.0, std::f64::consts::TAU).unwrap();
+    let ring_domain = ring.domain();
+    let seam = ring_domain.0 + 0.875 * (ring_domain.1 - ring_domain.0);
+    let reversed = topo.add_vertex(Vertex::new(open.evaluate(1.0), 1e-7));
+    let end = topo.add_vertex(Vertex::new(open.evaluate(0.0), 1e-7));
+    let closed = topo.add_vertex(Vertex::new(ring.evaluate(seam), 1e-7));
+    let rings = [
+        (open, reversed, end, 1.0, -1.0),
+        (ring, closed, closed, seam, ring_domain.1 - ring_domain.0),
+    ];
+    for (curve, start, finish, initial, span) in rings {
+        let (lo, hi) = curve.domain();
+        let mut edge = Edge::new(start, finish, EdgeCurve::NurbsCurve(curve.clone()));
+        edge.set_trim(Some((lo, hi)));
+        let (points, probes) = sample_curved_edge_with_midpoints(&topo, &edge, DEFL, 0.1).unwrap();
+        assert_eq!(points, sample_edge(&topo, &edge, DEFL, 0.1, false).unwrap());
+        let step = span / probes.len() as f64;
+        for (i, point) in probes.into_iter().enumerate() {
+            let t = initial + (i as f64 + 0.5) * step;
+            let t = if start == finish {
+                lo + (t - lo).rem_euclid(hi - lo)
+            } else {
+                t
+            };
+            assert!(
+                (point - curve.evaluate(t)).length() < 1e-8,
+                "midpoint {i}, t={t}"
+            );
         }
     }
 }

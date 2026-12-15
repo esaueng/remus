@@ -10,8 +10,8 @@ use remus_topology::Topology;
 use remus_topology::edge::EdgeCurve;
 use remus_topology::solid::SolidId;
 
-use crate::tessellate::edge_sampling::{edge_param_span, edge_sample_count, sample_edge};
-use crate::tessellate::wireframe_edges;
+use crate::tessellate::edge_sampling::{edge_sample_count, sample_curved_edge_with_midpoints};
+use crate::tessellate::is_wireframe_edge;
 use occlusion::Occlusion;
 
 mod occlusion;
@@ -89,31 +89,33 @@ pub fn project_edges(
     let mut occlusion = Occlusion::new(topo, solid, view.dir)?;
     let mut result = ProjectedEdges::default();
     let line_budget = (MAX_PROJECT_EDGE_SAMPLE_POINTS - sample_points) / straight_edges.max(1);
-    for edge_id in wireframe_edges(topo, solid, edges)? {
-        let edge = topo.edge(edge_id)?;
-        let mut points = sample_edge(topo, edge, deflection, angular_tol, false)?;
-        let straight = matches!(edge.curve(), EdgeCurve::Line);
-        if straight {
-            points = occlusion.line_points(points[0], points[1], deflection, line_budget);
+    let edge_faces = remus_topology::explorer::edge_to_face_map(topo, solid)?;
+    for edge_id in edges {
+        let faces = edge_faces
+            .get(&edge_id.index())
+            .map_or(&[][..], |faces| faces.as_slice());
+        if !is_wireframe_edge(topo, faces)? {
+            continue;
         }
-        let hidden = if let EdgeCurve::Circle(circle) = edge.curve() {
-            // Linear chord midpoints sit inside the cylindrical carrier.
-            // Probe the actual arc, using the same span as the sampler.
-            let (start, end) = edge_param_span(topo, edge)?;
-            #[allow(clippy::cast_precision_loss)]
-            let step = (end - start) / (points.len() - 1) as f64;
-            (0..points.len() - 1)
-                .map(|i| {
-                    #[allow(clippy::cast_precision_loss)]
-                    let t = start + (i as f64 + 0.5) * step;
-                    occlusion.is_hidden(circle.evaluate(t))
-                })
-                .collect::<Result<Vec<_>, _>>()?
+        let edge = topo.edge(edge_id)?;
+        let straight = matches!(edge.curve(), EdgeCurve::Line);
+        let (points, hidden) = if straight {
+            let start = topo.vertex(edge.start())?.point();
+            let end = topo.vertex(edge.end())?.point();
+            occlusion.line_visibility(start, end, deflection, line_budget)?
         } else {
-            points
-                .windows(2)
-                .map(|pair| occlusion.is_hidden(pair[0] + (pair[1] - pair[0]) * 0.5))
-                .collect::<Result<Vec<_>, _>>()?
+            let (points, midpoints) =
+                sample_curved_edge_with_midpoints(topo, edge, deflection, angular_tol)?;
+            let fitted_faces = if matches!(edge.curve(), EdgeCurve::NurbsCurve(_)) {
+                faces
+            } else {
+                &[]
+            };
+            let hidden = midpoints
+                .into_iter()
+                .map(|point| occlusion.is_hidden_from_fitted_edge(point, fitted_faces))
+                .collect::<Result<Vec<_>, _>>()?;
+            (points, hidden)
         };
         push_classified_runs(
             &points,

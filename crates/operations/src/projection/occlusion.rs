@@ -11,16 +11,20 @@ use remus_math::ray::ray_cylinder;
 use remus_math::surfaces::CylindricalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
-use remus_topology::face::FaceSurface;
+use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
 use crate::OperationsError;
 
 const TOLERANCE: f64 = 1e-7;
+/// The cylinder–cylinder section fitter's carrier residual bound. Use it
+/// only to identify a fitted edge's hit on its own carrier.
+const CYLINDER_SECTION_FIT_TOLERANCE: f64 = 1e-6;
 /// Up to 16 times the initial step for tangential boundary probes.
 const PROBE_RETRIES: usize = 4;
 
 struct CylinderFace<'a> {
+    id: FaceId,
     surface: &'a CylindricalSurface,
     trim: PreparedFaceTrim<'a>,
     reversed: bool,
@@ -54,6 +58,7 @@ impl<'a> Occlusion<'a> {
                 let bounds_for_face = remus_check::util::face_aabb(topo, face_id)?;
                 bounds.push((cylinders.len(), bounds_for_face.expanded(TOLERANCE)));
                 cylinders.push(CylinderFace {
+                    id: face_id,
                     surface,
                     trim: PreparedFaceTrim::new(topo, face_id)?,
                     reversed: face.is_reversed(),
@@ -75,18 +80,41 @@ impl<'a> Occlusion<'a> {
         })
     }
 
-    /// Add samples only in the shadow windows of cylindrical faces. The
-    /// strip between a cylinder's two projected rulings provides breakpoints
-    /// even when a narrow boss overlaps a long straight edge off its middle.
-    pub(super) fn line_points(
-        &self,
+    pub(super) fn line_visibility(
+        &mut self,
         start: Point3,
         end: Point3,
         deflection: f64,
         extra: usize,
-    ) -> Vec<Point3> {
+    ) -> Result<(Vec<Point3>, Vec<bool>), OperationsError> {
         let span = end - start;
         let projected_length = span.cross(self.toward_camera).length();
+        let mut params = self.line_parameters(start, span, projected_length, deflection, extra);
+        // An inserted vertex creates one extra midpoint query. The remaining
+        // per-line allowance pays for bisection queries at transitions.
+        let remaining = extra - (params.len() - 2);
+        let hidden = classify_line(&mut params, deflection / projected_length, remaining, |t| {
+            self.is_hidden(start + span * t)
+        })?;
+        let mut points: Vec<_> = params.into_iter().map(|t| start + span * t).collect();
+        // Preserve the original endpoint coordinates exactly.
+        points[0] = start;
+        let last = points.len() - 1;
+        points[last] = end;
+        Ok((points, hidden))
+    }
+
+    /// Add samples only in the shadow windows of cylindrical faces. The
+    /// strip between a cylinder's two projected rulings provides breakpoints
+    /// even when a narrow boss overlaps a long straight edge off its middle.
+    fn line_parameters(
+        &self,
+        start: Point3,
+        span: Vec3,
+        projected_length: f64,
+        deflection: f64,
+        extra: usize,
+    ) -> Vec<f64> {
         let mut params = Vec::new();
         if projected_length > TOLERANCE {
             for window in self
@@ -120,16 +148,23 @@ impl<'a> Occlusion<'a> {
         }
         params.compact_sort_unstable_by(f64::total_cmp);
         params.dedup();
-        std::iter::once(start)
-            .chain(params.into_iter().map(|t| start + span * t))
-            .chain(std::iter::once(end))
-            .collect()
+        params.insert(0, 0.0);
+        params.push(1.0);
+        params
     }
 
     /// A short step detects material adjacent to the sample, including a
     /// tangent step into a concave wall. An outside sample can still be
     /// behind a cylindrical wall further along the same view ray.
     pub(super) fn is_hidden(&mut self, point: Point3) -> Result<bool, OperationsError> {
+        self.is_hidden_from_fitted_edge(point, &[])
+    }
+
+    pub(super) fn is_hidden_from_fitted_edge(
+        &mut self,
+        point: Point3,
+        source_faces: &[FaceId],
+    ) -> Result<bool, OperationsError> {
         if self.probe_inside(point, self.toward_camera, self.step)? {
             return Ok(true);
         }
@@ -138,6 +173,17 @@ impl<'a> Occlusion<'a> {
         for &index in &self.candidates {
             let face = &self.cylinders[index];
             let hits = ray_cylinder(point, self.toward_camera, face.surface);
+            let self_hit = if source_faces.contains(&face.id) {
+                let radial = (point - face.surface.origin()).cross(face.surface.axis());
+                if (radial.length() - face.surface.radius()).abs() <= CYLINDER_SECTION_FIT_TOLERANCE
+                {
+                    hits.iter().min_by(|a, b| a.t.abs().total_cmp(&b.t.abs()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             for hit in hits.iter() {
                 if hit.kind != ContactKind::Transversal || hit.t <= TOLERANCE {
                     continue;
@@ -149,6 +195,13 @@ impl<'a> Occlusion<'a> {
                 let (u, v) = face.surface.project_point(on_wall);
                 let incidence = face.surface.normal(u, v).dot(self.toward_camera);
                 let toward_outside = (incidence > 0.0) ^ face.reversed;
+                // A fitted edge can sit just inside its own wall. The short
+                // probe already checked for adjacent material. Ignore the
+                // exit from the fit residual at the source, but keep any
+                // distinct crossing of this or another face.
+                if toward_outside && self_hit.is_some_and(|source| std::ptr::eq(source, hit)) {
+                    continue;
+                }
                 let inward = if toward_outside {
                     -self.toward_camera
                 } else {
@@ -188,6 +241,56 @@ impl<'a> Occlusion<'a> {
         }
         Ok(false)
     }
+}
+
+/// Locate each observed visibility change between adjacent classified
+/// midpoints. When the query allowance runs out, keep the best available
+/// location. A transition receiving no refinement keeps its original vertex.
+fn classify_line(
+    params: &mut [f64],
+    tolerance: f64,
+    mut remaining: usize,
+    mut is_hidden: impl FnMut(f64) -> Result<bool, OperationsError>,
+) -> Result<Vec<bool>, OperationsError> {
+    let samples: Vec<_> = params
+        .windows(2)
+        .map(|pair| pair[0].midpoint(pair[1]))
+        .collect();
+    let hidden = samples
+        .iter()
+        .copied()
+        .map(&mut is_hidden)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut transitions = hidden.windows(2).filter(|pair| pair[0] != pair[1]).count();
+    for (i, pair) in hidden.windows(2).enumerate() {
+        if remaining == 0 {
+            break;
+        }
+        if pair[0] == pair[1] {
+            continue;
+        }
+        let allowance = remaining.div_ceil(transitions);
+        transitions -= 1;
+        let (mut lo, mut hi) = (samples[i], samples[i + 1]);
+        for _ in 0..allowance {
+            let mid = lo.midpoint(hi);
+            if hi - lo <= tolerance || mid <= lo || mid >= hi {
+                break;
+            }
+            if is_hidden(mid)? == pair[0] {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+            remaining -= 1;
+        }
+        // A cylinder's projected ruling can already be the exact split.
+        // Keep the original cut when the refined bracket still contains it.
+        if params[i + 1] < lo || params[i + 1] > hi {
+            params[i + 1] = lo.midpoint(hi);
+        }
+    }
+    Ok(hidden)
 }
 
 /// A conservative rectangle around a trimmed wall in view coordinates.
@@ -242,5 +345,49 @@ impl ProjectedCylinder {
             hi = hi.min(a.max(b));
         }
         (lo < hi).then_some((lo, hi))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn line_refinement_counts_queries_against_its_allowance() {
+        let original = [0.0, 0.25, 0.75, 1.0];
+        let tolerance = 1e-4;
+        for allowance in [0, 1, 5, 32] {
+            let mut params = original;
+            let mut queries = 0;
+            let hidden = classify_line(&mut params, tolerance, allowance, |t| {
+                queries += 1;
+                Ok((0.31..0.67).contains(&t))
+            })
+            .unwrap();
+            assert_eq!(hidden, [false, true, false]);
+            assert!(
+                queries <= 3 + allowance,
+                "{queries} queries with {allowance} extra"
+            );
+            assert!(params.windows(2).all(|pair| pair[0] < pair[1]));
+            if allowance == 0 {
+                assert_eq!(params.map(f64::to_bits), original.map(f64::to_bits));
+            }
+            if allowance == 32 {
+                assert!((params[1] - 0.31).abs() <= tolerance);
+                assert!((params[2] - 0.67).abs() <= tolerance);
+            }
+        }
+        let mut params = original;
+        classify_line(
+            &mut params,
+            tolerance,
+            32,
+            |t| Ok((0.25..0.75).contains(&t)),
+        )
+        .unwrap();
+        assert_eq!(params.map(f64::to_bits), original.map(f64::to_bits));
     }
 }

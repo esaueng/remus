@@ -559,7 +559,7 @@ pub(super) fn sample_edge_with_params(
         EdgeCurve::NurbsCurve(nurbs) => {
             let (t0, t1) = crate::authoritative_edge_domain(edge, "NURBS sampling")?;
             let (u0, u1) = nurbs.domain();
-            let is_subspan = (t0 - u0).abs() > 1e-12 || (t1 - u1).abs() > 1e-12;
+            let is_subspan = nurbs_is_subspan((t0, t1), (u0, u1));
             if !is_subspan && edge.is_closed() {
                 let sp = topo.vertex(edge.start())?.point();
                 let width = u1 - u0;
@@ -589,6 +589,59 @@ pub(super) fn sample_edge_with_params(
     }
 
     Ok((points, params))
+}
+
+fn nurbs_is_subspan((t0, t1): (f64, f64), (u0, u1): (f64, f64)) -> bool {
+    (t0 - u0).abs() > 1e-12 || (t1 - u1).abs() > 1e-12
+}
+
+/// Sample a curved edge and evaluate its curve midway between each pair of
+/// sample parameters. The polyline keeps the exact topology vertices at its
+/// ends, while the midpoints follow the curve even when its traversal runs
+/// backward or crosses the seam of a closed NURBS.
+pub fn sample_curved_edge_with_midpoints(
+    topo: &Topology,
+    edge: &remus_topology::edge::Edge,
+    deflection: f64,
+    angular_tol: f64,
+) -> Result<(Vec<Point3>, Vec<Point3>), crate::OperationsError> {
+    use remus_topology::edge::EdgeCurve;
+
+    let (points, params) = sample_edge_with_params(topo, edge, deflection, angular_tol, false)?;
+    let curve = edge.curve();
+    let (anchor, period) = if let EdgeCurve::NurbsCurve(nurbs) = curve {
+        let domain = nurbs.domain();
+        let wraps = edge.is_closed() && !nurbs_is_subspan(edge_param_span(topo, edge)?, domain);
+        (AnchoredNurbsCurve::new(nurbs), wraps.then_some(domain))
+    } else {
+        (None, None)
+    };
+    let start = points[0];
+    let end = points[points.len() - 1];
+    let midpoints = params
+        .windows(2)
+        .map(|pair| {
+            let [Some(a), Some(b)] = pair else {
+                return Err(crate::OperationsError::InvalidInput {
+                    reason: "projection sample lacks an edge parameter".into(),
+                });
+            };
+            let t = if let Some((lo, hi)) = period
+                && b < a
+            {
+                let width = (hi - lo).max(1e-300);
+                let half_step = (hi - a + (b - lo)) * 0.5;
+                lo + (a - lo + half_step).rem_euclid(width)
+            } else {
+                a.midpoint(*b)
+            };
+            Ok(anchor.as_ref().map_or_else(
+                || curve.evaluate_with_endpoints(t, start, end),
+                |anchored| anchored.evaluate(t),
+            ))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((points, midpoints))
 }
 
 /// Sample the authoritative span in edge traversal order, including both vertices.
@@ -641,7 +694,7 @@ pub(super) fn sample_edge_at_count(
             let sp = topo.vertex(edge.start())?.point();
             let (t0, t1) = crate::authoritative_edge_domain(edge, "NURBS sampling")?;
             let (u0, u1) = nurbs.domain();
-            let is_subspan = (t0 - u0).abs() > 1e-12 || (t1 - u1).abs() > 1e-12;
+            let is_subspan = nurbs_is_subspan((t0, t1), (u0, u1));
             let anchored = AnchoredNurbsCurve::new(nurbs);
             let eval = |t: f64| {
                 anchored

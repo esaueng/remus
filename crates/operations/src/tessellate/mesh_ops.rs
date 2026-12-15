@@ -4,8 +4,7 @@ use remus_math::det_hash::{DetHashMap, DetHashSet};
 use remus_math::filtered::filtered_orient2d;
 use remus_math::vec::{Point2, Point3, Vec3};
 use remus_topology::Topology;
-use remus_topology::edge::EdgeId;
-use remus_topology::face::FaceSurface;
+use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
 use super::TriangleMesh;
@@ -836,16 +835,23 @@ pub fn sample_solid_edges_filtered(
 ) -> Result<EdgeLines, crate::OperationsError> {
     let edges = remus_topology::explorer::solid_edges(topo, solid)?;
 
-    let edges = if filter_smooth {
-        wireframe_edges(topo, solid, edges)?
+    let edge_faces = if filter_smooth {
+        Some(remus_topology::explorer::edge_to_face_map(topo, solid)?)
     } else {
-        edges
+        None
     };
     let mut result = EdgeLines {
         positions: Vec::new(),
         offsets: Vec::with_capacity(edges.len()),
     };
     for edge_id in edges {
+        if let Some(faces) = edge_faces
+            .as_ref()
+            .and_then(|map| map.get(&edge_id.index()))
+            && !is_wireframe_edge(topo, faces)?
+        {
+            continue;
+        }
         result.offsets.push(result.positions.len());
         let edge = topo.edge(edge_id)?;
         let points = sample_edge(topo, edge, deflection, angular_tol, false)?;
@@ -854,27 +860,17 @@ pub fn sample_solid_edges_filtered(
     Ok(result)
 }
 
-/// Omit seams between two faces on the same surface, keeping traversal order.
-pub fn wireframe_edges(
+/// Whether an edge contributes to the wireframe. Seams between two faces
+/// on the same support surface are omitted.
+pub fn is_wireframe_edge(
     topo: &Topology,
-    solid: SolidId,
-    edges: Vec<EdgeId>,
-) -> Result<Vec<EdgeId>, crate::OperationsError> {
-    let edge_face_map = remus_topology::explorer::edge_to_face_map(topo, solid)?;
-    let mut filtered = Vec::with_capacity(edges.len());
-    for edge_id in edges {
-        if let Some(faces) = edge_face_map.get(&edge_id.index())
-            && faces.len() == 2
-            && surfaces_equivalent(
-                topo.face(faces[0])?.surface(),
-                topo.face(faces[1])?.surface(),
-            )
-        {
-            continue;
-        }
-        filtered.push(edge_id);
-    }
-    Ok(filtered)
+    faces: &[FaceId],
+) -> Result<bool, crate::OperationsError> {
+    let [a, b] = faces else { return Ok(true) };
+    Ok(!surfaces_equivalent(
+        topo.face(*a)?.surface(),
+        topo.face(*b)?.surface(),
+    ))
 }
 
 /// Weld remaining boundary vertices by merging coincident positions.

@@ -2,16 +2,69 @@ import assert from 'node:assert/strict';
 
 const DEFLECTION = 0.02;
 
-function cylinder(kernel, radius, height, x, y, z) {
-  const solid = kernel.makeCylinder(radius, height);
-  kernel.executeBatchV2(JSON.stringify([{ op: 'transform', args: {
-    solid, matrix: [1, 0, 0, x, 0, 1, 0, y, 0, 0, 1, z, 0, 0, 0, 1],
-  } }]));
+function transform(kernel, solid, matrix) {
+  const [result] = JSON.parse(kernel.executeBatchV2(JSON.stringify([
+    { op: 'transform', args: { solid, matrix } },
+  ])));
+  assert.ok(Object.hasOwn(result, 'ok'), JSON.stringify(result));
   return solid;
+}
+
+function cylinder(kernel, radius, height, x, y, z) {
+  return transform(kernel, kernel.makeCylinder(radius, height), [
+    1, 0, 0, x, 0, 1, 0, y, 0, 0, 1, z, 0, 0, 0, 1,
+  ]);
 }
 
 function project(kernel, method, solid, dy, dz, hidden = true) {
   return JSON.parse(kernel[method](solid, 0, 0, 0, 0, dy, dz, 1, 0, 0, hidden, DEFLECTION));
+}
+
+function assertPipeIntersections(kernel) {
+  const pipe = transform(kernel, kernel.makeCylinder(10, 40), [
+    0, 0, 1, -20, 0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 0, 1,
+  ]);
+  for (const [op, z] of [['fuse', 8], ['cut', -15]]) {
+    const solid = kernel[op](pipe, cylinder(kernel, 3, 30, 0, 0, z));
+    const out = project(kernel, 'projectEdges', solid, 1, -1);
+    function onVisibleIntersection(x, projectedY) {
+      if (Math.abs(x) > 3) return false;
+      const absY = Math.sqrt(9 - x * x);
+      const height = Math.sqrt(100 - absY * absY);
+      // Recover the two possible y values on the upper cylinder intersection.
+      // The view ray runs out of the pipe, and also out of the boss for a fuse.
+      return [-absY, absY].some((y) => (op === 'cut' || y < -0.1)
+        && Math.abs(projectedY - (y + height) / Math.SQRT2) < 1e-4);
+    }
+    let visible = 0;
+    for (const [lines, hidden] of [[out.visible, false], [out.hidden, true]]) {
+      for (const line of lines) {
+        for (let i = 0; i + 3 < line.length; i += 2) {
+          if (onVisibleIntersection(line[i], line[i + 1])
+              && onVisibleIntersection(line[i + 2], line[i + 3])) {
+            assert.equal(hidden, false, `${op}, hidden intersection at (${line[i]}, ${line[i + 1]})`);
+            visible++;
+          }
+        }
+      }
+    }
+    assert.ok(visible > 20, `${op}, checked ${visible} visible segments`);
+  }
+}
+
+function assertBossCapTransitions(kernel) {
+  const plate = kernel.makeBox(200, 200, 2);
+  const solid = kernel.fuse(plate, cylinder(kernel, 40, 25, 100, 100, 1));
+  const expectedHalfWidth = Math.sqrt(1200);
+  for (const sign of [1, -1]) {
+    const rearY = (0.3 * (sign === 1 ? 200 : 0) + sign * 2) / Math.hypot(1, 0.3);
+    const out = project(kernel, 'projectEdges', solid, sign, -0.3);
+    const runs = out.hidden.filter((line) =>
+      line.every((v, i) => i % 2 === 0 || Math.abs(v - rearY) < 1e-8));
+    assert.equal(runs.length, 1);
+    assert.ok(Math.abs(Math.min(runs[0][0], runs[0][2]) - (100 - expectedHalfWidth)) <= DEFLECTION);
+    assert.ok(Math.abs(Math.max(runs[0][0], runs[0][2]) - (100 + expectedHalfWidth)) <= DEFLECTION);
+  }
 }
 
 export function runCylindricalOcclusionPackaged({ RemusKernel }) {
@@ -110,4 +163,7 @@ export function runCylindricalOcclusionPackaged({ RemusKernel }) {
       assert.ok(actual.every((span, i) => span.every((x, j) => Math.abs(x - expected[i][j]) < DEFLECTION)));
     }
   }
+
+  assertPipeIntersections(kernel);
+  assertBossCapTransitions(kernel);
 }
