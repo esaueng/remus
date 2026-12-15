@@ -2796,7 +2796,7 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
         }
         let edge = topo.edge(edge_use.edge())?;
         match (counts[&edge_use.edge().index()], edge.is_closed()) {
-            (1, true) => contacts.push(edge_use.edge()),
+            (1, true) => contacts.push(*edge_use),
             (2, false) => doubled_open += 1,
             _ => return Ok(false),
         }
@@ -2812,12 +2812,17 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
     let translated = translated_rim_rows(
         surface,
         [
-            topo.vertex(topo.edge(contacts[0])?.start())?.point(),
-            topo.vertex(topo.edge(contacts[1])?.start())?.point(),
+            topo.vertex(topo.edge(contacts[0].edge())?.start())?.point(),
+            topo.vertex(topo.edge(contacts[1].edge())?.start())?.point(),
         ],
     );
+    // The two boundary uses travel opposite ways around a ruled band.
+    // Equal use senses therefore mean the stored pools run opposite ways.
+    let reverse_second = surface.degree_u() == 1
+        && rows.len() == 2
+        && contacts[0].is_forward() == contacts[1].is_forward();
     for (index, contact) in contacts.into_iter().enumerate() {
-        let Some(pool) = edge_global_indices.get(&contact.index()) else {
+        let Some(pool) = edge_global_indices.get(&contact.edge().index()) else {
             return Ok(false);
         };
         let mut gids = pool.clone();
@@ -2848,6 +2853,10 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
             }
             [u0, u1][row]
         } else {
+            if index == 1 && reverse_second {
+                // Keep the shared seam fixed when aligning the stations.
+                gids[1..].reverse();
+            }
             let Ok(projected) =
                 remus_math::nurbs::projection::project_point_to_surface(surface, probe, 1e-7)
             else {

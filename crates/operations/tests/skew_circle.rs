@@ -511,3 +511,102 @@ fn nested_split_annulus_keeps_the_island() {
         check_solid(&topo, solid, ORIGIN, 1., PI * (1. - 0.25 + 0.0625));
     }
 }
+
+/// Move the loft's shared seam and optionally reverse the storage of
+/// either full turn. Flip both incident uses so the boundary is unchanged.
+fn loft_with_rim_storage(seam: f64, reverse: [bool; 2]) -> (Topology, SolidId) {
+    let mut topo = Topology::new();
+    let profiles = [(ORIGIN, 1.), (Point3::new(0.2, 0., 1.), 0.8)].map(|(center, radius)| {
+        let wire = ring(&mut topo, center, Z, radius, true);
+        make_planar_face_from_wire(&mut topo, wire).unwrap()
+    });
+    let solid = remus_operations::loft::loft(&mut topo, &profiles).unwrap();
+    let mut rims = 0;
+    for id in remus_topology::explorer::solid_edges(&topo, solid).unwrap() {
+        let edge = topo.edge(id).unwrap();
+        let EdgeCurve::Circle(circle) = edge.curve() else {
+            continue;
+        };
+        rims += 1;
+        let reversed = reverse[usize::from(circle.center().z() > 0.)];
+        let vertex = edge.start();
+        let point = circle.evaluate(seam);
+        topo.vertex_mut(vertex).unwrap().set_point(point);
+        let range = if reversed {
+            (seam + TAU, seam)
+        } else {
+            (seam, seam + TAU)
+        };
+        topo.edge_mut(id).unwrap().set_trim(Some(range));
+        if reversed {
+            let mut uses = 0;
+            for fid in solid_faces(&topo, solid).unwrap() {
+                let wire_id = topo.face(fid).unwrap().outer_wire();
+                let mut wire = topo.wire(wire_id).unwrap().clone();
+                if let Some(oe) = wire.edges_mut().iter_mut().find(|oe| oe.edge() == id) {
+                    *oe = OrientedEdge::new(id, !oe.is_forward());
+                    topo.replace_boundary_wire(wire_id, wire).unwrap();
+                    uses += 1;
+                }
+            }
+            assert_eq!(uses, 2);
+        }
+    }
+    assert_eq!(rims, 2);
+    (topo, solid)
+}
+
+fn check_tapered_loft(seam: f64) {
+    let expected = PI * (1. + 0.8 + 0.64) / 3.;
+    let deflection = 0.002;
+    let mut control = None;
+    for reverse in [[false, false], [false, true], [true, false], [true, true]] {
+        let (topo, solid) = loft_with_rim_storage(seam, reverse);
+        let report = validate_solid(&topo, solid).unwrap();
+        assert!(report.is_valid(), "{report:?}");
+        let volume = solid_volume(&topo, solid, deflection).unwrap();
+        let mesh = tessellate_solid(&topo, solid, deflection).unwrap();
+        let census = remus_operations::tessellate::edge_census(&mesh);
+        let mut inward = 0;
+        let mut signed = 0.;
+        let mut gap = 0_f64;
+        for tri in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|i| mesh.positions[tri[i] as usize] - ORIGIN);
+            signed += a.dot(b.cross(c)) / 6.;
+            if a.z().to_bits() != b.z().to_bits() || a.z().to_bits() != c.z().to_bits() {
+                let p = (a + b + c) * (1. / 3.);
+                let radial = p - Vec3::new(0.2, 0., 1.) * p.z();
+                gap = gap.max((radial.length() - (1. - 0.2 * p.z())).abs());
+                if (b - a).cross(c - a).dot(radial) <= 0. {
+                    inward += 1;
+                }
+            }
+        }
+        let case =
+            format!("seam {seam}, reversed {reverse:?}, volume {volume}, mesh {signed}, gap {gap}");
+        assert_eq!(
+            (inward, census.boundary_edges, census.non_manifold_edges),
+            (0, 0, 0),
+            "{case}"
+        );
+        assert!(gap <= deflection, "{case}");
+        // Integrate the area change from expanding every section by the
+        // deflection. The mean radius is 0.9 and the height is one.
+        let bound = PI * deflection * (1.8 + deflection);
+        let reference = control.get_or_insert([volume, signed]);
+        for (v, ordinary) in [volume, signed].into_iter().zip(*reference) {
+            assert!((v - expected).abs() <= bound, "{case}");
+            assert!((v - ordinary).abs() < 1e-12, "{case} vs {ordinary}");
+        }
+    }
+}
+
+#[test]
+fn tapered_loft_aligns_reversed_rim_pools() {
+    check_tapered_loft(0.);
+}
+
+#[test]
+fn tapered_loft_aligns_reversed_rim_pools_at_a_shifted_seam() {
+    check_tapered_loft(0.37);
+}
