@@ -5564,9 +5564,61 @@ std::thread_local! {
 /// reports its errors as they arrive (a region boolean) can tell the two
 /// apart through this scope and report the refusal as its exact-only
 /// policy's own.
+///
+/// The count is the entering thread's, so a scope is bound to that thread: it
+/// is neither `Send` nor `Sync`, and neither it nor a reference to it can
+/// reach another thread, where it would read another count (and a count
+/// smaller than its start would underflow). Each of these is refused at
+/// compile time:
+///
+/// ```compile_fail
+/// use remus_math::analytic_intersection::UnresolvedSectionScope;
+/// fn send<T: Send>(_: T) {}
+/// send(UnresolvedSectionScope::enter());
+/// ```
+///
+/// ```compile_fail
+/// use remus_math::analytic_intersection::UnresolvedSectionScope;
+/// fn sync<T: Sync>() {}
+/// sync::<UnresolvedSectionScope>();
+/// ```
+///
+/// ```compile_fail
+/// use remus_math::analytic_intersection::UnresolvedSectionScope;
+/// let scope = UnresolvedSectionScope::enter();
+/// std::thread::spawn(move || scope.refused()).join().ok();
+/// ```
+///
+/// ```compile_fail
+/// use remus_math::analytic_intersection::UnresolvedSectionScope;
+/// let scope = UnresolvedSectionScope::enter();
+/// let shared = &scope;
+/// std::thread::scope(|threads| {
+///     threads.spawn(|| shared.refused());
+/// });
+/// ```
+///
+/// On its own thread a scope reads as it always has, and its count, a plain
+/// number, goes anywhere:
+///
+/// ```
+/// use remus_math::analytic_intersection::UnresolvedSectionScope;
+/// use remus_math::MathError;
+/// fn send<T: Send>(_: T) {}
+/// let scope = UnresolvedSectionScope::enter();
+/// let shared = &scope;
+/// assert_eq!(shared.refused(), 0);
+/// assert!(!scope.refused_with(&MathError::ConvergenceFailure { iterations: 0 }));
+/// send(scope.refused());
+/// std::thread::scope(|threads| {
+///     threads.spawn(|| UnresolvedSectionScope::enter().refused());
+/// });
+/// ```
 #[derive(Debug)]
 pub struct UnresolvedSectionScope {
     start: u64,
+    /// Neither `Send` nor `Sync`: the count read is this thread's.
+    _thread: std::marker::PhantomData<*const ()>,
 }
 
 impl UnresolvedSectionScope {
@@ -5575,6 +5627,7 @@ impl UnresolvedSectionScope {
     pub fn enter() -> Self {
         Self {
             start: UNRESOLVED_SECTIONS.with(std::cell::Cell::get),
+            _thread: std::marker::PhantomData,
         }
     }
 

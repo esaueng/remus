@@ -146,6 +146,52 @@ pub fn triangles_intersect(a: [Point3; 3], b: [Point3; 3], tolerance: f64) -> bo
     !intersect_triangles(a[0], a[1], a[2], b[0], b[1], b[2], tolerance).is_empty()
 }
 
+/// Whether two triangles cross through each other: each has a vertex farther
+/// than `tolerance` on either side of the other's plane, and their spans on
+/// the line the planes share overlap by more than `tolerance`.
+///
+/// Stricter than [`triangles_intersect`], which also reports triangles that
+/// only touch, along an edge in the other's plane or lying in one plane:
+/// those never cross. Degenerate triangles cross nothing.
+pub fn triangles_cross(a: [Point3; 3], b: [Point3; 3], tolerance: f64) -> bool {
+    let na = (a[1] - a[0]).cross(a[2] - a[0]);
+    let nb = (b[1] - b[0]).cross(b[2] - b[0]);
+    let (na_len, nb_len) = (na.length(), nb.length());
+    if !(na_len > 0.0 && nb_len > 0.0) {
+        return false;
+    }
+    let db = b.map(|p| orient3d(a[0], a[1], a[2], p) / na_len);
+    let da = a.map(|p| orient3d(b[0], b[1], b[2], p) / nb_len);
+    let straddles =
+        |d: [f64; 3]| d.iter().any(|&x| x > tolerance) && d.iter().any(|&x| x < -tolerance);
+    if !straddles(db) || !straddles(da) {
+        return false;
+    }
+    let line_dir = na.cross(nb);
+    let (ax, ay, az) = (line_dir.x().abs(), line_dir.y().abs(), line_dir.z().abs());
+    if ax.max(ay).max(az) == 0.0 {
+        return false;
+    }
+    let project = |p: Point3| -> f64 {
+        if ax >= ay && ax >= az {
+            p.x()
+        } else if ay >= az {
+            p.y()
+        } else {
+            p.z()
+        }
+    };
+    let Some((ta_min, ta_max)) = triangle_interval(a[0], a[1], a[2], da[0], da[1], da[2], &project)
+    else {
+        return false;
+    };
+    let Some((tb_min, tb_max)) = triangle_interval(b[0], b[1], b[2], db[0], db[1], db[2], &project)
+    else {
+        return false;
+    };
+    ta_max.min(tb_max) - ta_min.max(tb_min) > tolerance
+}
+
 /// Imprint a grazing contact: `touching`'s edge that lies in `host`'s plane
 /// (both endpoint orientations within tolerance) is clipped to `host`'s
 /// triangle and emitted as a MUTUAL constraint — the host splits its

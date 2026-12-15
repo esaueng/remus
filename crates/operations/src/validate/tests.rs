@@ -1596,14 +1596,26 @@ fn reports_disconnected(topo: &Topology, solid: remus_topology::solid::SolidId) 
 /// `3.5e-6` apart, also moved along the bar and placed off the origin. Before,
 /// at `1e-4` (and at `3e-4` with the drill `2e-7` higher) it was reported
 /// disconnected: the triangle test's coplanarity gate, not dimensionless, read
-/// perpendicular cap triangles with areas near `1e-8` as coplanar (the meshes'
-/// `1e-4` chord floor, coarser than the gap, plays no part: with the triangles
-/// read at unit size every row reads right on it). Genuine overlaps stay
-/// disconnected at every scale and placement: the untrimmed K10 pair, boxes
-/// overlapping by half or by a hundredth of their size, a box nested in
-/// another, and two slabs crossing in a plus sign (no vertex of either inside
-/// the other, so only the triangle test sees it); boxes a hundredth of their
-/// size apart validate.
+/// perpendicular cap triangles with areas near `1e-8` as coplanar.
+///
+/// Round 5: with the drill trimmed to `z ≥ 9.71`, `9.8`, `9.85` or `9.88` its
+/// cap meets the bar's in a sliver `0.053` to `0.008` deep by their corner
+/// (times the scale), which the first meshes' chords (`1 / 200` of each
+/// lump's diagonal, and at small scales the old `1e-4` floor) cut off: it
+/// validated at every scale and placement, `3e-4` among them, and no vertex of
+/// either lies in the other. The surfaces are now read again where they come
+/// near, at a quarter of the deflection three times over, and the sliver is
+/// found at every scale and placement, while the drill from `z ≥ 9.92`, about
+/// `0.01` clear, still validates. So is a post in an L block's notch whose
+/// wall runs `0.2` into the notch's arm (its box inside the block's, its
+/// vertices in the notch's air), told from one clear in the notch, and a ball
+/// pressed `0.05` into a cube's corner (its box had been read from its
+/// equator alone, flat), told from one touching it or `0.05` off. Genuine
+/// overlaps stay disconnected at every scale and placement: the untrimmed K10
+/// pair, boxes overlapping by half or by a hundredth of their size, a box
+/// nested in another, and two slabs crossing in a plus sign (no vertex of
+/// either inside the other, so only the triangle test sees it); boxes a
+/// hundredth of their size apart validate.
 #[test]
 fn overlap_veto_reads_alike_at_every_scale() {
     use remus_math::mat::Mat4;
@@ -1623,11 +1635,10 @@ fn overlap_veto_reads_alike_at_every_scale() {
         );
         solid
     };
-    let k10 = |topo: &mut Topology, s: f64, dy: f64, trimmed: bool, place: &Mat4| {
-        let (bar_x, bar_len, drill_z, drill_len) = if trimmed {
-            (6.8, 23.2, 9.95, 20.05)
-        } else {
-            (-30.0, 60.0, -30.0, 60.0)
+    let k10 = |topo: &mut Topology, s: f64, dy: f64, drill_z: Option<f64>, place: &Mat4| {
+        let (bar_x, bar_len, drill_z, drill_len) = match drill_z {
+            Some(z) => (6.8, 23.2, z, 30.0 - z),
+            None => (-30.0, 60.0, -30.0, 60.0),
         };
         let bar = crate::primitives::make_cylinder(topo, 10.0 * s, bar_len * s).unwrap();
         placed(
@@ -1659,13 +1670,31 @@ fn overlap_veto_reads_alike_at_every_scale() {
                 cases.push((
                     format!("K10 trimmed dy {dy}"),
                     false,
-                    Box::new(move |t| k10(t, s, dy, true, &place).to_vec()),
+                    Box::new(move |t| k10(t, s, dy, Some(9.95), &place).to_vec()),
+                ));
+            }
+            // The drill trimmed lower, so its cap meets the bar's in a sliver
+            // by the corner the caps make (contact at `z = 9.9099`): `9.71`,
+            // `9.8`, `9.85` and `9.88` overlap `0.053`, `0.031`, `0.0175` and
+            // `0.008` deep (times the scale), each thinner than the chords of
+            // the first meshes; `9.92` stands about `0.01` clear of the bar.
+            for (drill_z, overlapping) in [
+                (9.71, true),
+                (9.8, true),
+                (9.85, true),
+                (9.88, true),
+                (9.92, false),
+            ] {
+                cases.push((
+                    format!("K10 drill from z {drill_z}"),
+                    overlapping,
+                    Box::new(move |t| k10(t, s, 3e-8, Some(drill_z), &place).to_vec()),
                 ));
             }
             cases.push((
                 "K10 whole".into(),
                 true,
-                Box::new(move |t| k10(t, s, 3e-8, false, &place).to_vec()),
+                Box::new(move |t| k10(t, s, 3e-8, None, &place).to_vec()),
             ));
             let pair = |a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3])| {
                 move |t: &mut Topology| {
@@ -1696,6 +1725,52 @@ fn overlap_veto_reads_alike_at_every_scale() {
                     ([0.2, 10.0, 0.5], [4.9, 0.0, 0.25]),
                 )),
             ));
+            // A post standing in an L block's notch: its box lies in the
+            // block's, and its seam vertices stand in the notch's air, so only
+            // its wall reaching `0.2` into the block's arm (radius `2.2`)
+            // tells it from the post clear of the arm (radius `2`).
+            let notched = move |t: &mut Topology, radius: f64, centre_y: f64| {
+                let block = crate::primitives::make_box(t, 10.0 * s, 10.0 * s, 10.0 * s).unwrap();
+                let notch = crate::primitives::make_box(t, 6.0 * s, 6.0 * s, 12.0 * s).unwrap();
+                placed(t, notch, &[Mat4::translation(5.0 * s, 5.0 * s, -s)]);
+                let l_block =
+                    crate::boolean::boolean(t, crate::boolean::BooleanOp::Cut, block, notch)
+                        .unwrap();
+                placed(t, l_block, &[place]);
+                let post = crate::primitives::make_cylinder(t, radius * s, 4.0 * s).unwrap();
+                placed(
+                    t,
+                    post,
+                    &[Mat4::translation(7.5 * s, centre_y * s, 2.0 * s), place],
+                );
+                vec![l_block, post]
+            };
+            cases.push((
+                "post into the notch's arm".into(),
+                true,
+                Box::new(move |t| notched(t, 2.2, 7.0)),
+            ));
+            cases.push((
+                "post clear in the notch".into(),
+                false,
+                Box::new(move |t| notched(t, 2.0, 7.5)),
+            ));
+            // A ball of radius 3 by a cube's corner, its centre on the
+            // diagonal: pressed `0.05` in (only its wall reaches the cube, no
+            // vertex of either inside the other), touching it, or `0.05` off.
+            let cornered = move |t: &mut Topology, press: f64| {
+                let ball = crate::primitives::make_sphere(t, 3.0 * s, 16).unwrap();
+                let at = 10.0 + (3.0 - press) / 3.0_f64.sqrt();
+                placed(t, ball, &[Mat4::translation(at * s, at * s, at * s), place]);
+                vec![boxed(t, [10.0; 3], [0.0; 3], s, &place), ball]
+            };
+            for (press, overlapping) in [(0.05, true), (0.0, false), (-0.05, false)] {
+                cases.push((
+                    format!("ball {press} into a corner"),
+                    overlapping,
+                    Box::new(move |t| cornered(t, press)),
+                ));
+            }
             cases.push((
                 "boxes 0.01 apart".into(),
                 false,
@@ -1717,5 +1792,132 @@ fn overlap_veto_reads_alike_at_every_scale() {
         wrong.is_empty(),
         "{} rows read wrong: {wrong:#?}",
         wrong.len()
+    );
+}
+
+/// #2375 review (round 5): the work the overlap veto's refined surface reading
+/// spends is counted and held to its budget. The K10 bar and the drill from
+/// `z ≥ 9.85` (sharing a sliver) and from `z ≥ 9.95` (`0.0351` apart) reach
+/// the same level over the same refined triangles at full scale and at `3e-4`
+/// of it (the candidate pairs differ by a few with the meshes' rounding), far
+/// under the budget; the
+/// disjoint pair, refined to the last level, reads clear with exactly the
+/// pairs it tests and fails closed (as sharing material) with one fewer, or
+/// with no refined triangles. A ball touching a cube's corner reads as
+/// contact; two slabs crossing in a plus sign are found at the first reading,
+/// which no refined budget limits.
+#[test]
+fn surface_crossing_work_is_counted_and_bounded() {
+    use super::{
+        SURFACE_CROSSING_BUDGET, SurfaceCrossingBudget, SurfaceCrossingWork,
+        component_surfaces_cross_within,
+    };
+    use remus_math::mat::Mat4;
+    use remus_topology::solid::SolidId;
+    fn read(
+        topo: &Topology,
+        lumps: [SolidId; 2],
+        budget: SurfaceCrossingBudget,
+    ) -> (bool, SurfaceCrossingWork) {
+        let faces = lumps.map(|solid| {
+            let shell = topo.solid(solid).unwrap().outer_shell();
+            topo.shell(shell).unwrap().faces().to_vec()
+        });
+        let boxes = [0, 1].map(|i| crate::measure::face_set_bounding_box(topo, &faces[i]).unwrap());
+        let mut work = SurfaceCrossingWork::default();
+        let crossed = component_surfaces_cross_within(
+            topo,
+            [&faces[0], &faces[1]],
+            [&boxes[0], &boxes[1]],
+            budget,
+            &mut work,
+        )
+        .unwrap();
+        (crossed, work)
+    }
+    let k10 = |topo: &mut Topology, s: f64, drill_z: f64| {
+        let bar = crate::primitives::make_cylinder(topo, 10.0 * s, 23.2 * s).unwrap();
+        for step in [
+            Mat4::rotation_y(std::f64::consts::FRAC_PI_2),
+            Mat4::translation(6.8 * s, 0.0, 0.0),
+        ] {
+            crate::transform::transform_solid(topo, bar, &step).unwrap();
+        }
+        let drill = crate::primitives::make_cylinder(topo, 7.0 * s, (30.0 - drill_z) * s).unwrap();
+        let step = Mat4::translation(0.0, (3.0 + 3e-8) * s, drill_z * s);
+        crate::transform::transform_solid(topo, drill, &step).unwrap();
+        [bar, drill]
+    };
+    for (drill_z, shared) in [(9.85, true), (9.95, false)] {
+        let mut readings = Vec::new();
+        for s in [1.0, 3e-4] {
+            let mut topo = Topology::new();
+            let lumps = k10(&mut topo, s, drill_z);
+            let (crossed, work) = read(&topo, lumps, SURFACE_CROSSING_BUDGET);
+            assert_eq!(crossed, shared, "z {drill_z}, scale {s}: {work:?}");
+            assert!(work.level > 0, "z {drill_z}, scale {s}: {work:?}");
+            assert!(
+                work.refined_pairs <= SURFACE_CROSSING_BUDGET.pairs / 1000
+                    && work.refined_triangles <= SURFACE_CROSSING_BUDGET.triangles / 100,
+                "z {drill_z}, scale {s}: {work:?}"
+            );
+            if !shared {
+                assert_eq!(work.level, super::SURFACE_CROSSING_LEVELS);
+                let exact = SurfaceCrossingBudget {
+                    triangles: SURFACE_CROSSING_BUDGET.triangles,
+                    pairs: work.refined_pairs,
+                };
+                assert_eq!(read(&topo, lumps, exact), (false, work));
+                let short = SurfaceCrossingBudget {
+                    pairs: work.refined_pairs - 1,
+                    ..exact
+                };
+                assert!(read(&topo, lumps, short).0, "one pair short reads clear");
+                let meshless = SurfaceCrossingBudget {
+                    triangles: 0,
+                    ..exact
+                };
+                let (crossed, spent) = read(&topo, lumps, meshless);
+                assert!(crossed && spent.refined_triangles == 0, "{spent:?}");
+            }
+            readings.push(work);
+        }
+        assert_eq!(
+            (readings[0].level, readings[0].refined_triangles),
+            (readings[1].level, readings[1].refined_triangles),
+            "z {drill_z}: {readings:?}"
+        );
+    }
+
+    let mut topo = Topology::new();
+    let ball = crate::primitives::make_sphere(&mut topo, 3.0, 16).unwrap();
+    let at = 10.0 + 3.0 / 3.0_f64.sqrt();
+    crate::transform::transform_solid(&mut topo, ball, &Mat4::translation(at, at, at)).unwrap();
+    let cube = crate::primitives::make_box(&mut topo, 10.0, 10.0, 10.0).unwrap();
+    let (crossed, work) = read(&topo, [cube, ball], SURFACE_CROSSING_BUDGET);
+    assert!(
+        !crossed,
+        "a ball touching a corner shares no material: {work:?}"
+    );
+
+    let mut topo = Topology::new();
+    let slab = |topo: &mut Topology, size: [f64; 3], at: [f64; 3]| {
+        let solid = crate::primitives::make_box(topo, size[0], size[1], size[2]).unwrap();
+        crate::transform::transform_solid(topo, solid, &Mat4::translation(at[0], at[1], at[2]))
+            .unwrap();
+        solid
+    };
+    let lumps = [
+        slab(&mut topo, [10.0, 0.2, 1.0], [0.0, 4.9, 0.0]),
+        slab(&mut topo, [0.2, 10.0, 0.5], [4.9, 0.0, 0.25]),
+    ];
+    let none = SurfaceCrossingBudget {
+        triangles: 0,
+        pairs: 0,
+    };
+    let (crossed, work) = read(&topo, lumps, none);
+    assert!(
+        crossed && work.level == 0 && work.refined_pairs == 0,
+        "{work:?}"
     );
 }

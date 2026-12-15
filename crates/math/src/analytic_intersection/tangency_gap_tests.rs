@@ -523,3 +523,38 @@ fn a_neck_inside_or_near_the_bands_is_still_refused() {
     let scope = UnresolvedSectionScope::enter();
     assert!(!scope.refused_with(&MathError::ConvergenceFailure { iterations: 0 }));
 }
+
+/// #2375 review (round 5): a scope counts its own thread's refusals. The K10
+/// neck at `7e-4` of the scale refused on another thread is counted by a scope
+/// entered there, and not by this thread's, entered before it and read after;
+/// a scope cannot cross threads (see its compile-fail examples).
+#[test]
+fn a_scope_counts_only_its_own_threads_refusals() {
+    let scale = 7e-4;
+    let (bar, drill) = k10(scale, 3e-8, [0.0, 0.0]);
+    let [band_bar, band_drill] = k10_bands(scale, Some(-30.0), Some(-30.0));
+    let refuse = || {
+        try_algebraic_intersection(
+            &AnalyticSurface::Cylinder(&bar),
+            &AnalyticSurface::Cylinder(&drill),
+            band_bar,
+            band_drill,
+        )
+    };
+    let here = UnresolvedSectionScope::enter();
+    let there = std::thread::scope(|threads| {
+        threads
+            .spawn(|| {
+                let scope = UnresolvedSectionScope::enter();
+                let error = refuse().expect_err("the neck is refused");
+                (scope.refused(), scope.refused_with(&error))
+            })
+            .join()
+            .expect("the reading thread finishes")
+    });
+    assert!(there.0 > 0 && there.1, "{there:?}");
+    assert_eq!(here.refused(), 0);
+    // The same refusal on this thread is counted here.
+    let error = refuse().expect_err("the neck is refused");
+    assert!(here.refused() > 0 && here.refused_with(&error));
+}

@@ -674,3 +674,62 @@ fn refused_regions_below_the_resolved_scales_are_quality_refusals() {
         }
     }
 }
+
+/// #2375 review (round 5): `validateSolid` on the faces of the trimmed bar
+/// (`x ∈ [6.8, 30]`) and drill gathered into one outer shell, at `3e-4` of the
+/// scale, at the origin and moved off it. With the drill trimmed to
+/// `z ≥ 9.71` its cap meets the bar's in a sliver `0.053` deep (times the
+/// scale), which the overlap veto's first meshes cut off and which held no
+/// vertex of either lump: it validated. It is now reported, while the drill
+/// trimmed to `z ≥ 9.95`, `0.0351` clear, still validates.
+#[test]
+fn shell_merged_sliver_of_the_trimmed_pair_is_reported() {
+    let scale: f64 = 3e-4;
+    for offset in [
+        [0.0, 0.0, 0.0],
+        [2000.0 * scale, 0.0, 0.0],
+        [1.0, -2.0, 0.5],
+    ] {
+        for (drill_z, errors) in [(9.71, true), (9.95, false)] {
+            let mut kernel = RemusKernel::new();
+            let mut bar_at = scaled(bar(), scale);
+            bar_at[3] = 6.8 * scale + offset[0];
+            bar_at[7] += offset[1];
+            bar_at[11] += offset[2];
+            let mut drill_at = drill();
+            drill_at[7] = 3.0 + 3e-8;
+            drill_at[11] = drill_z;
+            let mut drill_at = scaled(drill_at, scale);
+            for (axis, shift) in [3, 7, 11].into_iter().zip(offset) {
+                drill_at[axis] += shift;
+            }
+            let a = kernel
+                .make_cylinder_solid(10.0 * scale, 23.2 * scale)
+                .unwrap();
+            kernel.transform_solid_binding(a, bar_at).unwrap();
+            let b = kernel
+                .make_cylinder_solid(7.0 * scale, (30.0 - drill_z) * scale)
+                .unwrap();
+            kernel.transform_solid_binding(b, drill_at).unwrap();
+            for lump in [a, b] {
+                assert_eq!(kernel.validate_solid(lump).unwrap(), 0);
+            }
+            let mut faces = Vec::new();
+            for lump in [a, b] {
+                let solid = kernel.resolve_solid(lump).unwrap();
+                let shell = kernel.topo().solid(solid).unwrap().outer_shell();
+                faces.extend_from_slice(kernel.topo().shell(shell).unwrap().faces());
+            }
+            let topo = kernel.topo_mut();
+            let shell = topo.add_shell(remus_topology::shell::Shell::new(faces).unwrap());
+            let union = topo.add_solid(remus_topology::solid::Solid::new(shell, vec![]));
+            let union = crate::handles::solid_id_to_u32(union);
+            let count = kernel.validate_solid(union).unwrap();
+            assert_eq!(
+                count > 0,
+                errors,
+                "drill from z {drill_z}, offset {offset:?}: {count} errors"
+            );
+        }
+    }
+}

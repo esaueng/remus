@@ -331,7 +331,15 @@ fn outer_components_materially_overlap(
             // "disconnected" report rather than blessing the unknown.
             return Ok(true);
         }
-        boxes.push((ci, remus_math::aabb::Aabb3::from_points(pts), genus_2));
+        // A face's sampled polygon follows its boundary only: a hemisphere's
+        // is its equator, so a ball's box was flat and a ball pressed into a
+        // block's corner passed as disjoint. Widen it to the box of each
+        // face's patch of its carrier.
+        let mut bbox = remus_math::aabb::Aabb3::from_points(pts);
+        if let Ok(patches) = crate::measure::face_set_bounding_box(topo, comp) {
+            bbox = bbox.union(patches);
+        }
+        boxes.push((ci, bbox, genus_2));
     }
 
     let eps = COMPONENT_OVERLAP_MARGIN_MM;
@@ -363,51 +371,16 @@ fn outer_components_materially_overlap(
             // every boundary vertex in both directions: accepting the pair
             // solely because neither box contains the other would let ordinary
             // interpenetrating components bypass validation.
-            let (outer_ci, outer_box, inner_ci) = if contains(a, b) {
-                (*ci_a, a, *ci_b)
+            let (outer_ci, outer_box, inner_ci, inner_box) = if contains(a, b) {
+                (*ci_a, a, *ci_b, b)
             } else if contains(b, a) {
-                (*ci_b, b, *ci_a)
+                (*ci_b, b, *ci_a, a)
             } else {
                 if !materially_intersects(a, b) {
                     continue;
                 }
-                let mut triangles = [Vec::new(), Vec::new()];
-                for (slot, (ci, bbox)) in triangles.iter_mut().zip([(*ci_a, a), (*ci_b, b)]) {
-                    let diag = (bbox.max - bbox.min).length();
-                    let deflection = (diag / 200.0).max(1e-4);
-                    for &fid in &components[ci] {
-                        let mesh = crate::tessellate::tessellate_with_uvs(topo, fid, deflection)?;
-                        for tri in mesh.mesh.indices.chunks_exact(3) {
-                            slot.push([
-                                mesh.mesh.positions[tri[0] as usize],
-                                mesh.mesh.positions[tri[1] as usize],
-                                mesh.mesh.positions[tri[2] as usize],
-                            ]);
-                        }
-                    }
-                }
-                // The triangle test's coplanarity gate compares a squared
-                // cross product with the margin times the larger normal, which
-                // is not dimensionless: triangles with areas near `1e-8`
-                // (meshed caps at `1e-4` of the #2375 K10 pair) read as
-                // coplanar however steeply they meet. Read a part smaller than
-                // a unit at unit size, scaled by an exact power of two, the
-                // margin with it; parts a unit or more across are read as
-                // before, bit for bit.
-                let unit = unit_scale(a, b);
-                let scaled = |t: [Point3; 3]| {
-                    t.map(|p| Point3::new(p.x() * unit, p.y() * unit, p.z() * unit))
-                };
-                if triangles[0].iter().any(|&ta| {
-                    let ta = scaled(ta);
-                    triangles[1].iter().any(|&tb| {
-                        crate::triangle_intersection::triangles_intersect(
-                            ta,
-                            scaled(tb),
-                            eps * unit,
-                        )
-                    })
-                }) {
+                if component_surfaces_cross(topo, [&components[*ci_a], &components[*ci_b]], [a, b])?
+                {
                     return Ok(true);
                 }
                 for (probe_ci, surface_ci, surface_box) in [(*ci_a, *ci_b, b), (*ci_b, *ci_a, a)] {
@@ -452,6 +425,189 @@ fn outer_components_materially_overlap(
                 Some(false) => {}
                 None => return Ok(true),
             }
+            // The probe stands outside, yet the inner piece may still reach
+            // into the outer one's material (a post in a notch whose wall
+            // runs into the notch's arm): their surfaces then cross.
+            if component_surfaces_cross(
+                topo,
+                [&components[outer_ci], &components[inner_ci]],
+                [outer_box, inner_box],
+            )? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Refinement levels past the first reading in [`component_surfaces_cross`],
+/// each with a quarter of the last one's deflection.
+const SURFACE_CROSSING_LEVELS: u32 = 3;
+
+/// The work [`component_surfaces_cross`] may spend past its first reading.
+#[derive(Clone, Copy, Debug)]
+struct SurfaceCrossingBudget {
+    /// Triangles one component may be meshed into at a refined level.
+    triangles: usize,
+    /// Candidate triangle pairs tested over all refined levels together.
+    pairs: usize,
+}
+
+/// The budget strict validation reads with: with `2¹⁸` triangles a side and
+/// `2²²` candidate pairs, a pair of components spends at most about four
+/// million triangle tests past the first reading, however their boxes nest.
+const SURFACE_CROSSING_BUDGET: SurfaceCrossingBudget = SurfaceCrossingBudget {
+    triangles: 1 << 18,
+    pairs: 1 << 22,
+};
+
+/// The work one [`component_surfaces_cross`] reading spent, for tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SurfaceCrossingWork {
+    /// The last level read (`0` for the first reading).
+    level: u32,
+    /// Candidate pairs tested at the first reading.
+    first_pairs: usize,
+    /// Triangles meshed over the refined levels, both sides.
+    refined_triangles: usize,
+    /// Candidate pairs tested over the refined levels.
+    refined_pairs: usize,
+}
+
+/// Do the surfaces of two outer components cross, so that they share material?
+///
+/// Read on their meshes, first at a two-hundredth of each component's box
+/// diagonal (as the overlap veto always has, now with no absolute floor, so the
+/// reading is the same at every scale), every pair of triangles meeting (contact
+/// included) counting as a crossing. A mesh's triangles lie within its deflection
+/// of the faces it stands for (the tessellator's chord bound), so wherever the
+/// faces meet, a triangle of each lies within the sum of the deflections of the
+/// other; and the next level's do too, within the sum of both levels'. So the
+/// faces holding triangles nearer than twice that sum to the other component's
+/// are meshed again at a quarter of the deflection, only they, and pairs of
+/// triangles crossing through each other (contact excluded, which finer meshes
+/// of touching pieces may show where the first did not) count; once no faces
+/// come near, the surfaces meet nowhere. Inscribed meshes stand inside convex
+/// material by up to their deflection, so material both pieces share is found
+/// once it is thicker than the sum of the two components' deflections at the
+/// last level (`1 / 12800` of their diagonals): the #2375 K10 drill's cap
+/// meeting the bar's in a sliver `0.0175` of its unit deep is, at every scale
+/// and placement, where the first reading's chords missed it. Thinner shared
+/// material, as contact, is not established either way and reads as contact,
+/// as before. Triangles are read at unit size ([`unit_scale`]), and candidate
+/// pairs come from a bounding volume tree over one side's triangle boxes, so
+/// the first reading tests no more pairs than the all-pairs test it replaces,
+/// and the refined levels' work follows the pairs that come near, held to
+/// [`SURFACE_CROSSING_BUDGET`]: a face whose mesh would take a side past its
+/// triangles, or a candidate past the pairs, ends the reading unestablished,
+/// which fails closed (`true`), checked before the work is done.
+fn component_surfaces_cross(
+    topo: &Topology,
+    faces: [&[FaceId]; 2],
+    boxes: [&remus_math::aabb::Aabb3; 2],
+) -> Result<bool, crate::OperationsError> {
+    component_surfaces_cross_within(
+        topo,
+        faces,
+        boxes,
+        SURFACE_CROSSING_BUDGET,
+        &mut SurfaceCrossingWork::default(),
+    )
+}
+
+/// [`component_surfaces_cross`] under `budget`, recording its work in `work`.
+fn component_surfaces_cross_within(
+    topo: &Topology,
+    faces: [&[FaceId]; 2],
+    boxes: [&remus_math::aabb::Aabb3; 2],
+    budget: SurfaceCrossingBudget,
+    work: &mut SurfaceCrossingWork,
+) -> Result<bool, crate::OperationsError> {
+    let eps = COMPONENT_OVERLAP_MARGIN_MM;
+    // See `unit_scale`: the triangle tests' coplanarity gates are not
+    // dimensionless, so a part smaller than a unit is read at unit size.
+    let unit = unit_scale(boxes[0], boxes[1]);
+    let scaled = |t: [Point3; 3]| t.map(|p| Point3::new(p.x() * unit, p.y() * unit, p.z() * unit));
+    let mut deflection = boxes.map(|b| (b.max - b.min).length() / 200.0);
+    let mut active = faces.map(<[FaceId]>::to_vec);
+    let mut hits = Vec::new();
+    for level in 0..=SURFACE_CROSSING_LEVELS {
+        work.level = level;
+        let refined = level > 0;
+        // (triangle, index of its face in `active`) per side.
+        let mut triangles: [Vec<([Point3; 3], usize)>; 2] = [Vec::new(), Vec::new()];
+        for side in 0..2 {
+            for (index, &fid) in active[side].iter().enumerate() {
+                let mesh = crate::tessellate::tessellate_with_uvs(topo, fid, deflection[side])?;
+                let count = mesh.mesh.indices.len() / 3;
+                if refined {
+                    if triangles[side].len() + count > budget.triangles {
+                        return Ok(true);
+                    }
+                    work.refined_triangles += count;
+                }
+                let pos = &mesh.mesh.positions;
+                for tri in mesh.mesh.indices.chunks_exact(3) {
+                    triangles[side].push((
+                        [
+                            pos[tri[0] as usize],
+                            pos[tri[1] as usize],
+                            pos[tri[2] as usize],
+                        ],
+                        index,
+                    ));
+                }
+            }
+        }
+        let reach = 2.0 * (deflection[0] + deflection[1]) + eps;
+        let boxed: Vec<(usize, remus_math::aabb::Aabb3)> = triangles[1]
+            .iter()
+            .enumerate()
+            .map(|(j, (t, _))| (j, remus_math::aabb::Aabb3::from_points(*t)))
+            .collect();
+        let tree = remus_math::bvh::Bvh::build(&boxed);
+        let mut near = [vec![false; active[0].len()], vec![false; active[1].len()]];
+        let mut any_near = false;
+        for &(ta, fa) in &triangles[0] {
+            tree.query_overlap_into(
+                &remus_math::aabb::Aabb3::from_points(ta).expanded(reach),
+                &mut hits,
+            );
+            if refined {
+                if work.refined_pairs + hits.len() > budget.pairs {
+                    return Ok(true);
+                }
+                work.refined_pairs += hits.len();
+            } else {
+                work.first_pairs += hits.len();
+            }
+            for &j in &hits {
+                let (tb, fb) = triangles[1][j];
+                let (sa, sb) = (scaled(ta), scaled(tb));
+                let meet = if refined {
+                    crate::triangle_intersection::triangles_cross(sa, sb, eps * unit)
+                } else {
+                    crate::triangle_intersection::triangles_intersect(sa, sb, eps * unit)
+                };
+                if meet {
+                    return Ok(true);
+                }
+                near[0][fa] = true;
+                near[1][fb] = true;
+                any_near = true;
+            }
+        }
+        if !any_near {
+            return Ok(false);
+        }
+        for side in 0..2 {
+            let kept: Vec<FaceId> = active[side]
+                .iter()
+                .zip(&near[side])
+                .filter_map(|(&fid, &is_near)| is_near.then_some(fid))
+                .collect();
+            active[side] = kept;
+            deflection[side] /= 4.0;
         }
     }
     Ok(false)
