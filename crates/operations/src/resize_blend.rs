@@ -3021,7 +3021,9 @@ fn translated_face_surface(
                 .generator()
                 .and_then(|record| record.placed(|point| point + delta, |vector| vector));
             FaceSurface::Nurbs(match record {
-                Some(record) => remus_blend::cap_reblend::placed_carrier(translated, record),
+                Some(record) => {
+                    remus_blend::cap_reblend::placed_carrier(surface, translated, record)
+                }
                 None => translated,
             })
         }

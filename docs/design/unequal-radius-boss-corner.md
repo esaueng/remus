@@ -138,17 +138,30 @@ of the radius) of the carrier, as the stored corner was before. A persisted
 record is untrusted input, so before it does, the record must regenerate
 the carrier: it passes the builder's fold guard, and the builder's whole
 net, rebuilt from it at its stations, is the stored net (degrees, knots and
-stations bit for bit; poles within 64 units of `f64` resolution at the
-stored net's largest coordinate, weights within that rounding over the
-corner's size). That rounding must resolve 1e-5 of the corner's own size
-(its smallest arc chord, or its ball radius if smaller), the ruled read's
-own accuracy; a corner farther out is refused, since its coordinates
-cannot tell its record's net from an edited one (an R0.005 corner reads
-out to about 3.5e6 from the origin). A placement checks the placed net
-against the placed record and stores the net the record regenerates, so
-chained placements accumulate no rounding (raw placed nets drifted 770
-units of resolution over 2000 placements), and a stale record is dropped
-rather than laundered.
+stations bit for bit; every pole within 64 units in the last place of the
+stored net's largest coordinate, as a 3D distance; every weight within
+what moves the surface by 64 more units). A surface point is a convex
+combination of its poles, its coefficients normalized basis values times
+weights, so weights within a relative `e` of the record's change those
+coefficients by at most `2e / (1 - e)` in sum: the surface moves by at most
+that times the poles' reach from their centre. The stored surface so lies
+within 128 units of the record's, and that must be within 1e-5 of the
+corner's own size (its smallest arc chord, or its ball radius if smaller),
+the ruled read's own accuracy; a corner farther out is refused, since its
+coordinates cannot tell its record's surface from an edited one (an R0.005
+corner reads out to about 2e6 from the origin). Measured honest rounding
+is under 10 units in poles and 8 in weights.
+
+A placement (`placed_carrier`) rounds at both ends, so it checks the
+record at the source first, with the reader's own check, and drops a stale
+record there rather than carrying it to coordinates coarse enough to hide
+it. It then checks the placed net against the placed record to the larger
+of the source's rounding, scaled as the map scales the net, and the
+destination's. If the net that record regenerates is within a tenth of the
+linear tolerance (1e-8) of the transformed net, it is stored, so the face
+still meets its independently transformed edges and chained placements
+accumulate no rounding (raw placed nets drifted 770 units over 2000
+placements). Otherwise the transformed net is kept without its record.
 The record's own target is informational: nothing it states sets a
 tolerance, and a decoded frame must be orthonormal. A review of the first
 record reader found that a spot check of a few sections within the
@@ -156,10 +169,12 @@ record's target let a record name its own tolerance (an origin moved 1
 along the boss axis with a target of 2 read, its ball centres 1 off), let
 a local net edit between the sampled sections through, and let a restored
 record of a folding corner skip the fold guard; the full regeneration
-closes all three. Its re-check found the first full-net bounds (1e-11 of
+closes all three. Its re-checks found the first full-net bounds (1e-11 of
 the coordinate) let a pole of an R0.005 corner near (2e9, 2e9, 2e9) move
-by the whole ball radius, and its weights move to 100; the bounds above
-replace them.
+by the whole ball radius and its weights move to 100, and that judging a
+placement only at its destination dropped honest records moved toward the
+origin, passed stale ones moved away from it, and compared coordinates one
+at a time; the bounds and placement above replace them.
 
 An earlier reader inferred the closed form from the net (its sections, its
 normals and its fold margin, all checked against tolerances scaled by the
