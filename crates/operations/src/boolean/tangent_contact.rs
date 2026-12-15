@@ -45,7 +45,7 @@ use remus_topology::solid::SolidId;
 /// Sine below which two unit directions are read as parallel, and cosine
 /// below which as perpendicular: phase FF's own bound for a plane parallel
 /// to a cylinder axis.
-const PARALLEL: f64 = 1.0e-9;
+pub(super) const PARALLEL: f64 = 1.0e-9;
 
 /// Relative band within which a plane or cylinder is read as tangent to a
 /// cylinder: phase FF's own. A plane whose distance from the axis is within
@@ -53,7 +53,7 @@ const PARALLEL: f64 = 1.0e-9;
 /// two lines. A surface clear of the cylinder by more than this, however
 /// little, leaves a wall, and that wall is geometry the engine resolves (a
 /// bore `1e-7` inside a plate's side is cut exactly).
-const TANGENT_BAND: f64 = 1.0e-9;
+pub(super) const TANGENT_BAND: f64 = 1.0e-9;
 
 /// Sine bound for a radial direction measured from a point, which carries
 /// the point's rounding.

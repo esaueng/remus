@@ -426,15 +426,17 @@ fn permissive_grazing_cut_is_refused_whatever_the_seam() {
 }
 
 /// Breaking through the floor by 1e-3 the exact pipeline refuses (on every
-/// revision), and the permissive fallback's mesh body depends on the
-/// drill's seam: with the seam on the slot (spin 0) the slot is open, as in
+/// revision), and the permissive fallback's mesh body depended on the
+/// drill's seam: with the seam on the slot (spin 0) the slot was open, as in
 /// the true body (Euler characteristic 2, a point in the slot outside);
-/// turned by 0.3 the tunnel stays closed (characteristic 0, the slot
-/// material). The slot is 1e-3 deep and 0.063 half wide, well inside the
-/// fallback's disclosed 0.1 deflection, so the result keeps its contract,
-/// but its connectivity is not the true body's.
+/// turned by 0.3 the tunnel stayed closed (characteristic 0, the slot
+/// material), because the drill's inscribed mesh stopped short of the floor
+/// between its rulings. The slot is 1e-3 deep and 0.063 half wide, well
+/// inside the fallback's disclosed 0.1 deflection. The fallback now samples
+/// a cylinder wall lying along a plane of the other operand within the
+/// deflection on its ruling nearest that plane, wherever its seam lies, so
+/// the slot opens at every spin.
 #[test]
-#[ignore = "ready repro: permissive fallback's connectivity through a 1e-3 slot depends on the seam"]
 fn permissive_shallow_breakthrough_opens_the_slot_whatever_the_seam() {
     let options = ClassifyOptions::default();
     for spin in [0.0, 0.3] {
@@ -454,6 +456,171 @@ fn permissive_shallow_breakthrough_opens_the_slot_whatever_the_seam() {
         let slot = Point3::new(0.0, 0.0, 5e-4);
         let got = classify_point(&topo, outcome.solid, slot, &options).unwrap();
         assert_eq!(got, Outside, "spin {spin}: the slot");
+    }
+}
+
+/// The puck and drill of [`drilled_puck`] at `scale`, then both moved by
+/// `frame`.
+fn framed_drilled_puck(
+    topo: &mut Topology,
+    dz: f64,
+    spin: f64,
+    scale: f64,
+    frame: &[Mat4],
+) -> (SolidId, SolidId) {
+    let puck = make_cylinder(topo, 10.0 * scale, 5.0 * scale).unwrap();
+    let drill = make_cylinder(topo, 2.0 * scale, 40.0 * scale).unwrap();
+    place(
+        topo,
+        drill,
+        &[
+            Mat4::rotation_z(spin),
+            Mat4::rotation_y(FRAC_PI_2),
+            Mat4::translation(-20.0 * scale, 0.0, (2.0 + dz) * scale),
+        ],
+    );
+    place(topo, puck, frame);
+    place(topo, drill, frame);
+    (puck, drill)
+}
+
+fn framed(point: Point3, frame: &[Mat4]) -> Point3 {
+    frame.iter().fold(point, |p, step| step.mul_point(p))
+}
+
+/// The cut of [`framed_drilled_puck`] under `context`, held to the true
+/// body's connectivity: a closed, manifold mesh at `budget` of Euler
+/// characteristic 2 when the drill breaks through the floor (`dz < 0`: a
+/// slot along the floor) and 0 when it stays above it (a tunnel), the slot
+/// (or the floor under the tunnel) where it lies, material about it, the
+/// volume within the deflection's slab of the closed form, and both operands
+/// as built.
+#[allow(clippy::too_many_arguments)]
+fn assert_true_connectivity(
+    dz: f64,
+    spin: f64,
+    scale: f64,
+    frame: &[Mat4],
+    context: &OperationContext,
+    budget: f64,
+    label: &str,
+) {
+    let mut topo = Topology::new();
+    let (puck, drill) = framed_drilled_puck(&mut topo, dz, spin, scale, frame);
+    let outcome = boolean_with_context(&mut topo, BooleanOp::Cut, puck, drill, context)
+        .unwrap_or_else(|e| panic!("{label}: {e}"));
+    let solid = outcome.solid;
+    // The operands are untouched: the seam is moved on a private copy.
+    for (operand, closed_form) in [(puck, PI * 500.0), (drill, PI * 160.0)] {
+        assert!(
+            validate_solid(&topo, operand).unwrap().is_valid(),
+            "{label}"
+        );
+        let volume = solid_volume(&topo, operand, budget * 0.01).unwrap();
+        let expected = closed_form * scale.powi(3);
+        assert!(
+            (volume - expected).abs() <= 1e-9 * expected,
+            "{label}: operand volume {volume}, closed form {expected}"
+        );
+    }
+    let report = validate_solid(&topo, solid).unwrap();
+    assert!(report.is_valid(), "{label}: validation {report:?}");
+    let mesh = tessellate_solid(&topo, solid, budget).unwrap();
+    let quality = welded_mesh_quality(&mesh);
+    assert!(quality.is_watertight(), "{label}: {quality:?}");
+    let euler = if dz < 0.0 { 2 } else { 0 };
+    assert_eq!(quality.euler_characteristic, euler, "{label}: {quality:?}");
+
+    let c = 2.0 + dz;
+    let floor = if dz < 0.0 { Outside } else { Inside };
+    let probes = [
+        (Point3::new(0.0, 0.0, dz.abs() / 2.0), floor),
+        (Point3::new(0.0, 0.0, c), Outside),
+        (Point3::new(0.0, 0.0, 4.5), Inside),
+        (Point3::new(0.0, 3.0, 1.0), Inside),
+        (Point3::new(5.0, 0.0, c + 2.2), Inside),
+        (Point3::new(0.0, 11.0, 1.0), Outside),
+    ];
+    let options = ClassifyOptions::default();
+    for (point, want) in probes {
+        let scaled = Point3::new(point.x() * scale, point.y() * scale, point.z() * scale);
+        let at = framed(scaled, frame);
+        let got = classify_point(&topo, solid, at, &options).unwrap();
+        assert_eq!(got, want, "{label}: classify {point:?}");
+    }
+
+    let volume = solid_volume(&topo, solid, budget * 0.02).unwrap();
+    let area = solid_surface_area(&topo, solid, budget * 0.02).unwrap();
+    let expected = drilled_puck_volume(c) * scale.powi(3);
+    assert!(
+        (volume - expected).abs() <= budget * area,
+        "{label}: volume {volume}, closed form {expected}, slab {}",
+        budget * area
+    );
+}
+
+/// Through the floor by 5e-2 down to 1e-5, with the mesh fallback allowed
+/// or run alone, the cut opens the slot along the floor at every seam
+/// angle, as the true body does.
+#[test]
+fn permissive_breakthroughs_open_the_slot_whatever_the_seam() {
+    for dz in [-5e-2, -1e-2, -1e-3, -1e-4, -1e-5] {
+        for spin in [0.0, 1e-3, 0.3, FRAC_PI_2, 1.0, 2.5, PI] {
+            for (route, context) in [
+                ("allowed", OperationContext::new()),
+                ("alone", approximate_only(0.1)),
+            ] {
+                let label = format!("dz {dz} spin {spin} fallback {route}");
+                assert_true_connectivity(dz, spin, 1.0, &[], &context, 0.1, &label);
+            }
+        }
+    }
+}
+
+/// Short of the floor by 1e-5 to 5e-2, within the fallback's
+/// deflection, the mesh fallback run alone keeps the tunnel closed at every
+/// seam angle: the ruling it samples nearest the floor stands off it, as the
+/// drill does.
+#[test]
+fn fallback_short_of_the_floor_keeps_the_tunnel_closed() {
+    for dz in [1e-5, 1e-4, 1e-3, 1e-2, 5e-2] {
+        for spin in [0.0, 0.3, FRAC_PI_2, PI] {
+            let label = format!("dz {dz} spin {spin}");
+            assert_true_connectivity(dz, spin, 1.0, &[], &approximate_only(0.1), 0.1, &label);
+        }
+    }
+}
+
+/// The shallow breakthrough read the same at scales 1e-2 to 1e2 (the
+/// fallback's budget scaled with the part), as built and turned and moved
+/// off the origin.
+#[test]
+fn fallback_breakthrough_opens_the_slot_scaled_and_moved() {
+    for scale in [1e-2, 1.0, 1e2] {
+        let budget = 0.1 * scale;
+        let frames: [Vec<Mat4>; 2] = [
+            Vec::new(),
+            vec![
+                Mat4::rotation_x(0.4),
+                Mat4::rotation_z(1.1),
+                Mat4::translation(7.0 * scale, -3.0 * scale, 2.0 * scale),
+            ],
+        ];
+        for (index, frame) in frames.iter().enumerate() {
+            for spin in [0.0, 0.3] {
+                for (route, context) in [
+                    (
+                        "allowed",
+                        OperationContext::new()
+                            .with_fallback(FallbackPolicy::AllowApproximate { budget }),
+                    ),
+                    ("alone", approximate_only(budget)),
+                ] {
+                    let label = format!("scale {scale} frame {index} spin {spin} fallback {route}");
+                    assert_true_connectivity(-1e-3, spin, scale, frame, &context, budget, &label);
+                }
+            }
+        }
     }
 }
 
