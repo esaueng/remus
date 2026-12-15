@@ -1084,6 +1084,14 @@ pub(crate) fn fillet_contact_setback(
 /// along a polyline whose chords are an eighth of the reach. A closed rim
 /// edge IS an inner loop, and the analytic rim assemblers have their own
 /// clearance guard.
+///
+/// A circular rim between a cap and a coaxial cylindrical wall is checked on
+/// the wall as well, closed or split into arcs: the blend rounds it all the
+/// way round, so no other boundary of the wall (a cross-hole, a step where
+/// the wall stops being exposed) may reach into the band its contact cuts
+/// off ([`remus_blend::query::rim_wall_band_obstruction`]). The rolling-ball
+/// rebuild rounded a rim of arcs in the wall's outer wire straight through a
+/// cross-hole and shipped a valid, open body (#2129).
 fn reject_blend_into_hole(
     topo: &Topology,
     solid: SolidId,
@@ -1093,11 +1101,29 @@ fn reject_blend_into_hole(
     let adjacency = topo.build_adjacency(solid)?;
     for &edge_id in edges {
         let e = topo.edge(edge_id)?;
+        let neighbours = adjacency.faces_for_edge(edge_id);
+        // A rim round a cylindrical wall is rounded all the way round, its
+        // wall contact `radius` along the axis from the rim (the cap is
+        // square to the wall). A wall boundary in that band, such as a
+        // cross-hole under a boss's top rim, has no wall for the band to lie
+        // on, and every engine that takes a rim of arcs in the wall's outer
+        // wire would leave it open (#2129).
+        if matches!(e.curve(), EdgeCurve::Circle(_))
+            && let Some((wall, reach)) =
+                remus_blend::query::rim_wall_band_obstruction(topo, edge_id, neighbours, radius)?
+        {
+            return Err(OperationsError::Blend(BlendError::CliffEncountered {
+                edge: edge_id,
+                face: wall,
+                requested_radius: radius,
+                available_radius: reach.clamp(0.0, radius),
+                margin_only: false,
+            }));
+        }
         let straight = matches!(e.curve(), EdgeCurve::Line);
         if !straight && e.is_closed() {
             continue;
         }
-        let neighbours = adjacency.faces_for_edge(edge_id);
         // The rolling-ball rebuild places contacts at the exact setback only
         // when it can classify the edge's material side; otherwise it trims
         // `radius` away. So the shorter setback of an obtuse edge is not a

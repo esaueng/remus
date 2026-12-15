@@ -125,6 +125,136 @@ fn map_query_error(error: crate::BlendError) -> crate::BlendError {
     }
 }
 
+/// The nearest wall boundary a blend of a circular rim would cross, when
+/// the rim runs once round a cylindrical wall.
+///
+/// `edge` must border `faces`: a plane square to the wall's axis (the cap)
+/// and a cylinder coaxial with the edge's circle (the wall). The blend
+/// chains along the rim's tangent arcs, so a rim the boolean split into
+/// arcs is rounded or bevelled all the way round, and its contact lies
+/// `setback` along the axis into the wall over the whole turn. Every edge
+/// of the wall on the rim's circle is taken as the rim; when they close into
+/// one full turn (a `RimRun`), the band is checked with
+/// `wall_band_obstruction`, as the closed-rim rebuild checks a rim it takes.
+/// A cross-hole under a boss's top rim is such a boundary: a band through it
+/// has no wall to lie on.
+///
+/// Returns the wall and how far from the rim, along the axis, the nearest
+/// other boundary of the wall reaches into the band (the largest setback
+/// that clears it). `None` when the edge is not such a rim, when the wall's
+/// extent does not say which way along the axis it runs from the rim, or
+/// when the band is clear.
+///
+/// Not a supported API: the setback guard of `remus-operations`' fillet
+/// entry points reads the closed-rim rebuild's band check through it.
+///
+/// # Errors
+///
+/// Topology lookups and edge domains.
+#[doc(hidden)]
+pub fn rim_wall_band_obstruction(
+    topo: &Topology,
+    edge: EdgeId,
+    faces: &[FaceId],
+    setback: f64,
+) -> Result<Option<(FaceId, f64)>, crate::BlendError> {
+    use crate::builder_utils::{RimRun, face_axial_range, wall_band_obstruction};
+
+    let &[first, second] = faces else {
+        return Ok(None);
+    };
+    if first == second || !setback.is_finite() || setback <= 0.0 {
+        return Ok(None);
+    }
+    let EdgeCurve::Circle(circle) = topo.edge(edge)?.curve() else {
+        return Ok(None);
+    };
+    let circle = circle.clone();
+    let cylinder_of = |face: FaceId| -> Result<Option<_>, crate::BlendError> {
+        Ok(
+            if let FaceSurface::Cylinder(cylinder) = topo.face(face)?.surface() {
+                Some(cylinder.clone())
+            } else {
+                None
+            },
+        )
+    };
+    let is_plane = |face: FaceId| -> Result<bool, crate::BlendError> {
+        Ok(topo.face(face)?.surface().is_planar())
+    };
+    let (cap, wall, cylinder) = if let Some(cylinder) = cylinder_of(second)?
+        && is_plane(first)?
+    {
+        (first, second, cylinder)
+    } else if let Some(cylinder) = cylinder_of(first)?
+        && is_plane(second)?
+    {
+        (second, first, cylinder)
+    } else {
+        return Ok(None);
+    };
+    let tol = Tolerance::new();
+    let linear = tol.linear * circle.radius().max(1.0);
+    let axis = cylinder.axis();
+    let Ok(normal) = circle.normal().normalize() else {
+        return Ok(None);
+    };
+    let Some(cap_normal) = topo
+        .face(cap)?
+        .effective_plane_normal()
+        .and_then(|n| n.normalize().ok())
+    else {
+        return Ok(None);
+    };
+    let offset = circle.center() - cylinder.origin();
+    let off_axis = offset - axis * axis.dot(offset);
+    if axis.cross(normal).length() > 1e-9
+        || cap_normal.cross(normal).length() > 1e-9
+        || off_axis.length() > linear
+        || (circle.radius() - cylinder.radius()).abs() > linear
+    {
+        return Ok(None);
+    }
+    // The rim: every edge of the wall on the edge's circle.
+    let on_circle = |id: EdgeId| -> Result<bool, crate::BlendError> {
+        let EdgeCurve::Circle(arc) = topo.edge(id)?.curve() else {
+            return Ok(false);
+        };
+        Ok((arc.center() - circle.center()).length() <= linear
+            && (arc.radius() - circle.radius()).abs() <= linear
+            && arc.normal().cross(normal).length() <= 1e-9)
+    };
+    let face = topo.face(wall)?;
+    let mut rim: Vec<EdgeId> = Vec::new();
+    for &wire in std::iter::once(&face.outer_wire()).chain(face.inner_wires()) {
+        for use_ in topo.wire(wire)?.edges() {
+            if !rim.contains(&use_.edge()) && on_circle(use_.edge())? {
+                rim.push(use_.edge());
+            }
+        }
+    }
+    if !rim.contains(&edge) {
+        return Ok(None);
+    }
+    let Some(run) = RimRun::of(topo, &rim)? else {
+        return Ok(None);
+    };
+    // The wall lies on one side of a rim it is bounded by all round; a wall
+    // reaching both ways from the rim's level does not say which.
+    let origin = circle.center();
+    let (low, high) = face_axial_range(topo, wall, origin, axis)?;
+    let noise = linear * (1.0 + setback);
+    let sign = match (low < -noise, high > noise) {
+        (true, false) => -1.0,
+        (false, true) => 1.0,
+        _ => return Ok(None),
+    };
+    Ok(
+        wall_band_obstruction(topo, wall, &run.edges, origin, axis, sign * setback)?
+            .map(|reach| (wall, reach)),
+    )
+}
+
 fn invalid_input(reason: impl Into<String>) -> crate::BlendError {
     crate::BlendError::InvalidInput {
         reason: reason.into(),
