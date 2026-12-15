@@ -828,9 +828,38 @@ fn check_refined_rim(
     seam: f64,
     reverse: [bool; 2],
 ) -> usize {
+    let (topo, solid) = placed_rim(delta, shift, seam, reverse, None);
+    let chords = check_rim_mesh(&topo, solid, deflection, shift);
+    let volume = solid_volume(&topo, solid, deflection).unwrap();
+    let exact = PI * (1. + 0.8 + 0.64) / 3.;
+    assert!((volume - exact).abs() < 0.001, "{volume} vs {exact}");
+    chords
+}
+
+fn placed_rim(
+    delta: f64,
+    shift: f64,
+    seam: f64,
+    reverse: [bool; 2],
+    inset_pin: Option<(f64, Option<f64>)>,
+) -> (Topology, SolidId) {
     let (mut topo, solid) = loft_with_rim_storage(seam, reverse);
     scale_loft_rows(&mut topo, solid, [1., 1.25], 0.);
     offset_lower_trim(&mut topo, solid, delta, 0.0019);
+    if let Some((inset, tol)) = inset_pin {
+        for id in remus_topology::explorer::solid_edges(&topo, solid).unwrap() {
+            let edge = topo.edge_mut(id).unwrap();
+            if let EdgeCurve::Circle(c) = edge.curve()
+                && c.center().z() == 0.
+            {
+                edge.set_tolerance(tol).unwrap();
+                let vertex = edge.start();
+                let v = topo.vertex_mut(vertex).unwrap();
+                v.set_point(ORIGIN + (v.point() - ORIGIN) * (1. - inset));
+                break;
+            }
+        }
+    }
     if shift != 0. {
         remus_operations::transform::transform_solid(
             &mut topo,
@@ -839,11 +868,15 @@ fn check_refined_rim(
         )
         .unwrap();
     }
-    let report = validate_solid(&topo, solid).unwrap();
+    (topo, solid)
+}
+
+fn check_rim_mesh(topo: &Topology, solid: SolidId, deflection: f64, shift: f64) -> usize {
+    let report = validate_solid(topo, solid).unwrap();
     assert!(report.is_valid(), "{report:?}");
     let center = Point3::new(shift, shift, 0.);
-    let mesh = tessellate_solid(&topo, solid, deflection).unwrap();
-    for vertex in remus_topology::explorer::solid_vertices(&topo, solid).unwrap() {
+    let mesh = tessellate_solid(topo, solid, deflection).unwrap();
+    for vertex in remus_topology::explorer::solid_vertices(topo, solid).unwrap() {
         let seam_point = topo.vertex(vertex).unwrap().point();
         assert!(
             mesh.indices
@@ -890,9 +923,8 @@ fn check_refined_rim(
         counts[face] += 1;
         inverted[face] += usize::from(normal.dot(out) <= 0.);
     }
-    let volume = solid_volume(&topo, solid, deflection).unwrap();
     let case = format!(
-        "{delta} at {shift}, d={deflection}, seam={seam}, reversed={reverse:?}, chords={chords}, gap={chord_gap}, mid={midpoint_gap}, mesh={signed}, volume={volume}, inverted={inverted:?}"
+        "at {shift}, d={deflection}, chords={chords}, gap={chord_gap}, mid={midpoint_gap}, mesh={signed}, inverted={inverted:?}"
     );
     assert_eq!(inverted, [0; 3], "{case}");
     assert!(counts.into_iter().all(|n| n > 0), "{case}");
@@ -905,7 +937,6 @@ fn check_refined_rim(
         (signed - exact).abs() <= PI * deflection * (1.8 + deflection),
         "{case}"
     );
-    assert!((volume - exact).abs() < 0.001, "{case}");
     chords
 }
 
@@ -968,5 +999,51 @@ fn refined_rim_at_the_outward_deflection_limit() {
                 assert_eq!(check_refined_rim(0.0018, request, shift, seam, reverse), 53);
             }
         }
+    }
+}
+
+#[test]
+fn refined_rim_with_displaced_pin() {
+    for shift in [1e8, -1e8] {
+        let tight = Some(1.01e-5);
+        for (delta, pin, tolerance) in [
+            (1e-5, 0.00014, tight),
+            (1e-5, 0.00014, Some(1.09e-5)),
+            (1e-5, 0.00014, None),
+            (1e-5, -0.00014, tight),
+            (-1e-5, 0.00014, tight),
+            (-1e-5, -0.00014, tight),
+        ] {
+            let (topo, solid) =
+                placed_rim(delta, shift, 0.37, [true, false], Some((pin, tolerance)));
+            assert_eq!(check_rim_mesh(&topo, solid, 0.0002, shift), 287);
+        }
+        // The 0.00014 pin is outside the volume clamp. Verify a pin that
+        // both the display mesh and the finer volume mesh can retain.
+        let (topo, solid) = placed_rim(1e-5, shift, 0.37, [true, false], Some((0.0001, tight)));
+        let fine = 1. / 8192.;
+        check_rim_mesh(&topo, solid, fine, shift);
+        let volume = solid_volume(&topo, solid, 0.0002).unwrap();
+        assert!(
+            (volume - PI * (1. + 0.8 + 0.64) / 3.).abs() < 0.001,
+            "{volume}"
+        );
+    }
+}
+
+#[test]
+fn refined_rim_after_coordinate_rounding() {
+    let delta = 0.000_160_157_877_512_334_68;
+    let d = 0.000_161_157_877_512_287_f64;
+    for shift in [1e9, -1e9] {
+        // The ideal 175-segment polygon fits. Its stored chords do not.
+        for request in [d, d.next_down(), d.next_up()] {
+            assert_eq!(
+                check_refined_rim(delta, request, shift, 0., [true, false]),
+                176
+            );
+        }
+        // An inset of the same magnitude leaves only 1e-6 for sag.
+        check_refined_rim(-delta, d, shift, 0., [true, false]);
     }
 }

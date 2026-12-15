@@ -862,9 +862,32 @@ fn tessellate_solid_core(
     )
 }
 
-/// A circular loft may store a concentric trim slightly inside its true
-/// section. The trim-to-section distance consumes part of the chord budget.
-/// Refine the shared chain before either incident face reads it.
+/// Check the emitted chords in the carrier's frame, including the pinned
+/// seam. Radius is largest at an endpoint and smallest at the foot of the
+/// axis on the segment. Bound the height separately by its endpoint maximum.
+fn loft_chords_fit(
+    points: &[Point3],
+    carrier: &remus_math::curves::Circle3D,
+    deflection: f64,
+) -> bool {
+    let project = |p: Point3| {
+        let v = p - carrier.center();
+        let h = v.dot(carrier.normal());
+        (v - carrier.normal() * h, h.abs())
+    };
+    points.windows(2).all(|pair| {
+        let (a, ha) = project(pair[0]);
+        let (b, hb) = project(pair[1]);
+        let ab = b - a;
+        let t = (-a.dot(ab) / ab.length_squared()).clamp(0., 1.);
+        let inner = carrier.radius() - (a + ab * t).length();
+        let outer = a.length().max(b.length()) - carrier.radius();
+        t.is_finite() && inner.max(outer).hypot(ha.max(hb)) <= deflection
+    })
+}
+
+/// A circular loft may store a concentric trim slightly off its true
+/// section. Refine the shared chain before either incident face reads it.
 #[allow(clippy::too_many_arguments)]
 fn sync_loft_circle(
     topo: &Topology,
@@ -927,39 +950,37 @@ fn sync_loft_circle(
         // An outward rim at the limit can round outside the slab even
         // when the radii alone fit. Reserve that roundoff before either
         // face reads the chain, without relaxing the wall's gap test.
-        let keep_trim = remaining > 0.
-            && (trim.radius() < radius
-                || deflection.min(tolerance) - offset
-                    > super::nonplanar::loft_circle_roundoff(trim));
-        let (circle, budget) = if keep_trim {
+        let trim_fits = remaining > 0. && offset <= deflection;
+        let prefer_carrier = !trim_fits
+            || (trim.radius() > radius
+                && deflection.min(tolerance) - offset
+                    <= super::nonplanar::loft_circle_roundoff(trim));
+        // The common circle is only available for an exact disk and
+        // seam. A displaced pin can still require a denser trim chain.
+        let use_carrier = prefer_carrier
+            && matches!(neighbor.surface(), FaceSurface::Plane { normal, d }
+                if normal.cross(trim.normal()).length() == 0.
+                    && (normal.dot(trim.center() - Point3::new(0., 0., 0.)) - d).abs() == 0.)
+            && neighbor.inner_wires().is_empty()
+            && topo.wire(neighbor.outer_wire())?.edges().len() == 1
+            && seam_gap <= 32. * f64::EPSILON * radius;
+        let (circle, budget) = if use_carrier {
+            (&carrier, deflection - seam_gap)
+        } else if trim_fits {
             (trim, remaining)
         } else {
-            // At the finer volume clamp the stored trim can itself lie
-            // outside the requested slab. Use the actual intersection
-            // only for a disk cap sharing this exact circle and seam.
-            // Both supports then agree, and the trim discrepancy was
-            // checked against both topology tolerances above.
-            let FaceSurface::Plane { normal, d } = neighbor.surface() else {
-                continue;
-            };
-            if !neighbor.inner_wires().is_empty()
-                || topo.wire(neighbor.outer_wire())?.edges().len() != 1
-                || normal.cross(trim.normal()).length() > 0.
-                || (normal.dot(trim.center() - Point3::new(0., 0., 0.)) - d).abs() > 0.
-                || seam_gap > 32. * f64::EPSILON * radius
-            {
-                continue;
-            }
-            (&carrier, deflection - seam_gap)
+            continue;
         };
-        let count = segments_for_chord_deviation_a(
-            radius.max(trim.radius()),
-            (end - start).abs(),
-            budget,
-            angular_tol,
-            circle_floor,
-        ) + 1;
-        let mut count = count.max(points.len());
+        let sample_count = |sag| {
+            segments_for_chord_deviation_a(
+                radius.max(trim.radius()),
+                (end - start).abs(),
+                sag,
+                angular_tol,
+                circle_floor,
+            ) + 1
+        };
+        let mut count = sample_count(budget).max(points.len());
         super::edge_sampling::enforce_edge_sample_limit(count)?;
         // At a segment threshold the inverse cosine can round the count
         // down. Check the forward sag and allow one bounded correction.
@@ -977,13 +998,39 @@ fn sync_loft_circle(
                 });
             }
         }
-        if count == points.len() && keep_trim {
-            return Ok(false);
+        let sample = |n| {
+            let mut chain = super::edge_sampling::sample_circle_uniform(circle, start, end, n);
+            chain[0] = vertex.point();
+            chain[n - 1] = vertex.point();
+            chain
+        };
+        let mut candidate = (use_carrier || count > points.len()).then(|| sample(count));
+        if !loft_chords_fit(candidate.as_deref().unwrap_or(points), &carrier, deflection) {
+            // Rounding a translated point can use up the last fraction of
+            // the sag budget. Retry once with room for rounding all three
+            // coordinates, then require the new chain itself to pass.
+            let scale = circle
+                .center()
+                .0
+                .into_iter()
+                .map(f64::abs)
+                .fold(0., f64::max);
+            let reserved = 2. * f64::EPSILON * (scale + circle.radius());
+            count = (count + 1).max(sample_count(budget - reserved));
+            super::edge_sampling::enforce_edge_sample_limit(count)?;
+            let chain = sample(count);
+            if !loft_chords_fit(&chain, &carrier, deflection) {
+                return Err(crate::OperationsError::InvalidInput {
+                    reason: "rounded loft rim chord exceeds deflection".into(),
+                });
+            }
+            candidate = Some(chain);
         }
+        let Some(chain) = candidate else {
+            return Ok(false);
+        };
         let increased = count > points.len();
-        *points = super::edge_sampling::sample_circle_uniform(circle, start, end, count);
-        points[0] = vertex.point();
-        points[count - 1] = vertex.point();
+        *points = chain;
         *params = super::edge_sampling::uniform_edge_params(start, end, count);
         return Ok(increased);
     }
