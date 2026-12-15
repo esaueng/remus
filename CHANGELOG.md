@@ -21,6 +21,14 @@ packages at the same version. Registry publication is pending.
 * **Modeling.** Inward offsets that collapse the solid are refused (#2348).
   Fillets can end at a boss wall (#2354, #2355). Refused stepped fillets
   roll back their edits (#2388).
+* **Behavior change for cross-drilled holes (#2375).** A cut that pinches
+  the solid at an internal cylinder tangency is now refused. For example,
+  a radius-7 drill through a perpendicular radius-10 bar with the axes
+  3 units apart returns `ExactOnlyUnattainable` in exact mode and
+  `NonManifoldResult` with fallback enabled. When replaying such a model,
+  adjust the offset to leave clearance or cut through the wall. A rim
+  vertex that meets the face outline without pinching the solid remains
+  supported.
 * **STEP.** The reader rejects closed shells that share an edge across too
   many faces (#2379). Check non-manifold input if a previously accepted
   file now fails this check.
@@ -446,9 +454,9 @@ packages at the same version. Registry publication is pending.
   a bore drilled exactly tangent to a blank's outer side (the tangent-boss
   Cut cell of `regress_boss_crossing_a_wall.rs`, d/r = 0), which used to
   return that body as exact; a bore any distance inside the side, down to
-  1e-7, and the tangent fuse are unchanged. A hole that touches a wall or a
-  fillet's spring line at one point is a solid and now builds exact in both
-  orientations: a rim whose own vertex is the touch point joins its face's
+  1e-7, and the tangent fuse are unchanged. A hole whose rim vertex meets
+  a wall or a fillet's spring line without pinching the solid builds
+  exactly in both orientations. The rim joins its face's
   outline instead of becoming a hole wire that shares a vertex with it.
   Holes crossing an R4 fillet band build exact at every position but the
   wall tangency (x = 33, 34, 35 and 39 were refused): a section piece
