@@ -1750,6 +1750,21 @@ fn display_meshes_about_the_tangency_band() {
 
 /// The same cuts at a hundredth of the scale mesh closed and consistently
 /// wound, enclosing the closed-form volume within the chord slab.
+///
+/// The offsets are applied before scaling, so the drill's axis lies
+/// `dy / 100` off tangency here (3e-10 to 2e-9). Two things keep the
+/// topology out of these checks, both as on `main` and neither the
+/// tessellator's doing:
+///
+/// - the exact cut builds every one of these as a slot through the wall,
+///   the bridges (`dy < 0`, where the drill stops short of the wall)
+///   included: the B-rep has the breakthrough's entities (4 faces, 5 loops,
+///   4 edges, 3 vertices, `V − E + 2F − L = 2`) where at full scale a
+///   bridge has 12 edges, 10 vertices and 0;
+/// - and any sliver this thin lies far inside the 1 µm grid
+///   `welded_mesh_quality` welds on, so the welded mesh could not show a
+///   bridge if the B-rep had one (every one reads Euler characteristic 2,
+///   with the chord split and without it).
 #[test]
 fn display_meshes_about_the_tangency_band_at_small_scale() {
     let scale = 0.01;

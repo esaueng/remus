@@ -25,8 +25,13 @@
 //! can bring to exactly two uses: every curved face using it draws it as an
 //! interior chord (once each way), and the other uses are none (one curved
 //! face keeps its chord) or two (by faces the pass does not split, such as a
-//! planar face). Its work is linear in the triangles plus the pool, and a
-//! mesh with no pool edge used more than twice is returned untouched.
+//! planar face). A face is split only if each of the four triangles it
+//! would get faces out of the face (along its outward normal, reversed
+//! faces included) by a margin clear of rounding: a split point past a
+//! triangle's side of the chord, which would turn it over, or onto its far
+//! edge, which would flatten it, leaves every use of the chord as it was. Its work is
+//! `n log n` in the triangles plus the pool, and a mesh with no pool edge
+//! used more than twice is returned untouched.
 
 use remus_math::compact_sort::CompactSort;
 use remus_math::vec::{Point3, Vec3};
@@ -35,12 +40,19 @@ use remus_topology::face::FaceId;
 
 use super::TriangleMesh;
 use super::cone_chart::chart_face;
-use super::surface_normal::face_chart_normal_with_grid;
+use super::surface_normal::{face_chart_normal_checked, face_chart_normal_with_grid};
 
 /// Rounds of detection and splitting. A round skips a chord whose triangles
 /// an earlier split of the same round changed, and splitting never draws a
 /// new chord between pool vertices, so each round can only shrink the set.
 const MAX_ROUNDS: usize = 8;
+
+/// How far a split's new triangle must face out of its face: its area
+/// vector's component along the outward normal at its centroid, against its
+/// longest edge squared. Twice the triangle's height over that edge, in
+/// units of the edge: far above rounding (about `1e-16` relative), far below
+/// what the split triangles of the K10 cuts show (`2e-3` and up).
+const MIN_OUTWARD: f64 = 1e-9;
 
 /// The triangles `[start, end)` one curved face appended to the mesh.
 #[derive(Debug, Clone, Copy)]
@@ -85,10 +97,13 @@ pub(super) fn split_shared_interior_chords(
         return Ok(0);
     }
     #[cfg(test)]
+    test_hooks::reset_steps();
+    #[cfg(test)]
     let mut record = test_hooks::Record {
         triangles_in: mesh.indices.len() / 3,
         vertices_in: mesh.positions.len(),
         overused_uses: 0,
+        owner_steps: 0,
         splits: 0,
         triangles_out: 0,
         vertices_out: 0,
@@ -159,6 +174,7 @@ pub(super) fn split_shared_interior_chords(
     }
     #[cfg(test)]
     {
+        record.owner_steps = test_hooks::steps();
         record.splits = split_count;
         record.triangles_out = mesh.indices.len() / 3;
         record.vertices_out = mesh.positions.len();
@@ -259,25 +275,29 @@ fn plan_group(
     if half.is_nan() || half <= 0.0 {
         return Ok(None);
     }
-    // Per owning face: its triangles on the edge, with their direction.
+    // Per owning face: its triangles on the edge, with their direction,
+    // grouped by sorting the owned uses (`n log n` however many faces).
     let mut fixed_uses = 0;
-    let mut faces: Vec<(usize, Vec<(usize, bool)>)> = Vec::new();
+    let mut owned: Vec<(usize, usize, bool)> = Vec::with_capacity(uses.len());
     for u in uses {
         let tri = u.tri as usize;
-        let Some(range) = owner(tri) else {
-            fixed_uses += 1;
-            continue;
-        };
-        let forward = directed(mesh, tri, lo, hi);
-        match faces.iter_mut().find(|(r, _)| *r == range) {
-            Some((_, list)) => list.push((tri, forward)),
-            None => faces.push((range, vec![(tri, forward)])),
+        match owner(tri) {
+            Some(range) => owned.push((range, tri, directed(mesh, tri, lo, hi))),
+            None => fixed_uses += 1,
         }
     }
+    // Keys `(range, tri)` repeat only for a triangle using the edge twice,
+    // whose two entries are identical: any order of them is one.
+    owned.compact_sort_unstable_by_key(|&(range, tri, _)| {
+        #[cfg(test)]
+        test_hooks::step();
+        (range, tri)
+    });
+    let faces: Vec<&[(usize, usize, bool)]> = owned.chunk_by(|x, y| x.0 == y.0).collect();
     // Every owned use must be one face's interior chord: once each way.
     if faces
         .iter()
-        .any(|(_, list)| list.len() != 2 || list[0].1 == list[1].1)
+        .any(|list| list.len() != 2 || list[0].2 == list[1].2)
     {
         return Ok(None);
     }
@@ -287,10 +307,12 @@ fn plan_group(
         _ => return Ok(None),
     };
     let mut candidates = Vec::with_capacity(faces.len());
-    for (range, list) in faces {
+    for list in faces {
+        let range = list[0].0;
         let face_id = ranges[range].face;
         let charted = chart_face(topo, face_id)?;
         let surface = charted.surface();
+        let reversed = charted.is_reversed();
         let Some(point) = surface
             .project_point(mid)
             .and_then(|(u, v)| surface.evaluate(u, v))
@@ -303,21 +325,32 @@ fn plan_group(
         if !sag.is_finite() || sag > half {
             return Ok(None);
         }
-        let Some(normal) = face_chart_normal_with_grid(surface, point, &mut None) else {
+        let mut grid = None;
+        let Some(normal) = face_chart_normal_with_grid(surface, point, &mut grid) else {
             return Ok(None);
         };
-        let normal = if charted.is_reversed() {
+        let normal = if reversed {
             Vec3::new(-normal.x(), -normal.y(), -normal.z())
         } else {
             normal
         };
+        let tris: Vec<usize> = list.iter().map(|&(_, tri, _)| tri).collect();
+        for &tri in &tris {
+            let [u, v, w] = rotated_to_edge(mesh, tri, lo, hi);
+            let [pu, pv, pw] = [u, v, w].map(|i| mesh.positions[i as usize]);
+            if !faces_out(surface, reversed, &mut grid, [pu, point, pw])
+                || !faces_out(surface, reversed, &mut grid, [point, pv, pw])
+            {
+                return Ok(None);
+            }
+        }
         candidates.push((
             sag,
             Split {
                 range,
                 a: lo,
                 b: hi,
-                tris: list.into_iter().map(|(t, _)| t).collect(),
+                tris,
                 point,
                 normal,
             },
@@ -342,6 +375,32 @@ fn plan_group(
         }
     }
     Ok(Some(candidates.into_iter().map(|(_, s)| s).collect()))
+}
+
+/// Whether triangle `[a, b, c]` faces out of its face on `surface`
+/// (`reversed` as the face takes it) by [`MIN_OUTWARD`]: wound round the
+/// outward normal at its centroid, and not collapsed onto an edge.
+fn faces_out(
+    surface: &remus_topology::face::FaceSurface,
+    reversed: bool,
+    grid: &mut Option<remus_math::nurbs::projection::SurfaceSeedGrid>,
+    [a, b, c]: [Point3; 3],
+) -> bool {
+    let centroid = Point3::new(
+        (a.x() + b.x() + c.x()) / 3.0,
+        (a.y() + b.y() + c.y()) / 3.0,
+        (a.z() + b.z() + c.z()) / 3.0,
+    );
+    let Some(normal) = face_chart_normal_checked(surface, centroid, grid) else {
+        return false;
+    };
+    let outward = (b - a).cross(c - a).dot(normal);
+    let outward = if reversed { -outward } else { outward };
+    let longest = [(b - a), (c - b), (a - c)]
+        .iter()
+        .map(|e| e.dot(*e))
+        .fold(0.0, f64::max);
+    outward.is_finite() && outward > MIN_OUTWARD * longest
 }
 
 /// Whether triangle `tri` runs its edge `lo`–`hi` from `lo` to `hi`.
@@ -380,6 +439,9 @@ pub(super) mod test_hooks {
         pub vertices_in: usize,
         /// Uses of pool edges used more than twice in that mesh.
         pub overused_uses: usize,
+        /// Steps grouping the over-used chords' uses by owning face (calls
+        /// of the sort's key, two per comparison).
+        pub owner_steps: u64,
         /// Chords split, one per face split along one.
         pub splits: usize,
         /// Triangles and vertices of the mesh the pass returned.
@@ -390,6 +452,19 @@ pub(super) mod test_hooks {
     thread_local! {
         static DISABLED: Cell<bool> = const { Cell::new(false) };
         static LOG: RefCell<Vec<Record>> = const { RefCell::new(Vec::new()) };
+        static STEPS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn reset_steps() {
+        STEPS.with(|s| s.set(0));
+    }
+
+    pub(super) fn step() {
+        STEPS.with(|s| s.set(s.get() + 1));
+    }
+
+    pub(super) fn steps() -> u64 {
+        STEPS.with(Cell::get)
     }
 
     pub(super) fn disabled() -> bool {
