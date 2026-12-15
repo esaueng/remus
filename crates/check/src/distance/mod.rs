@@ -1146,6 +1146,56 @@ mod tests {
     }
 
     #[test]
+    fn complete_elliptic_cap_loops_can_share_a_tangent_vertex() {
+        use remus_math::curves::Ellipse3D;
+        use remus_topology::edge::{Edge, EdgeCurve};
+        use remus_topology::face::Face;
+        use remus_topology::vertex::Vertex;
+        use remus_topology::wire::{OrientedEdge, Wire};
+        use std::f64::consts::TAU;
+
+        let mut topo = Topology::new();
+        let center = Point3::new(0.0, 0.0, 0.0);
+        let normal = Vec3::new(0.0, 0.0, 1.0);
+        let outer = Ellipse3D::new(center, normal, 10.0, 5.0).unwrap();
+        let u = outer.u_axis();
+        let inner_center = center + u * 8.0;
+        let inner = Ellipse3D::new(inner_center, normal, 2.0, 1.0).unwrap();
+        let vertex = topo.add_vertex(Vertex::new(outer.evaluate(0.0), 1e-7));
+        let mut wire = |ellipse, forward| {
+            let mut edge = Edge::new(vertex, vertex, EdgeCurve::Ellipse(ellipse));
+            edge.set_trim(Some((0.0, TAU)));
+            let edge = topo.add_edge(edge);
+            topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, forward)], true).unwrap())
+        };
+        let outer = wire(outer, true);
+        let inner = wire(inner, false);
+        let face = topo.add_face(Face::new(
+            outer,
+            vec![inner],
+            FaceSurface::Plane { normal, d: 0.0 },
+        ));
+        let trim = plane_trim::PlanarTrim::build(&topo, face, normal).unwrap();
+        assert!(trim.supports_cylinder_cap());
+        for (point, expected) in [
+            (center + u * 5.99, 1),
+            (center + u * 9.999, 0),
+            (center + u * 10.001, 0),
+        ] {
+            assert_eq!(
+                crate::classify::boundary::count_face_ray_crossings(
+                    &topo,
+                    face,
+                    point + normal,
+                    -normal,
+                )
+                .unwrap(),
+                expected,
+            );
+        }
+    }
+
+    #[test]
     fn unresolved_partial_circle_ray_events_refuse_without_mutation() {
         use remus_math::curves::Circle3D;
         use remus_topology::edge::{Edge, EdgeCurve};

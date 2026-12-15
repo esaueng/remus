@@ -490,3 +490,192 @@ fn near_axial_views_keep_the_tilted_cylinder_rim_visible() {
         "{hidden_counts:?}"
     );
 }
+
+fn tilted_cylinder(topo: &mut Topology, slope: f64, pose: Mat4) -> SolidId {
+    let cylinder = make_cylinder(topo, 10.0, 40.0).unwrap();
+    let solid = crate::split::split(
+        topo,
+        cylinder,
+        Point3::new(0.0, 0.0, 20.0),
+        Vec3::new(0.0, -slope, 1.0),
+    )
+    .unwrap()
+    .negative;
+    transform_solid(topo, solid, &pose).unwrap();
+    solid
+}
+
+#[test]
+fn moved_tilted_cylinder_rims_and_near_rim_points_follow_the_analytic_solid() {
+    use remus_check::classify::{ClassifyOptions, PointClassification, PreparedSolid};
+
+    let mut failures = Vec::new();
+    let mut bad_points = 0;
+    for (offset, rotation) in [
+        (
+            Mat4::translation(3000.0, -1000.0, 700.0),
+            Mat4::rotation_z(0.7) * Mat4::rotation_x(0.4),
+        ),
+        (Mat4::translation(-2e5, 1e5, 3e4), Mat4::rotation_y(1.1)),
+    ] {
+        let pose = offset * rotation;
+        let origin = pose.mul_point(ORIGIN);
+        let inverse = pose.inverse().unwrap();
+        let rotate = |d: Vec3| rotation.mul_point(Point3::new(d.x(), d.y(), d.z())) - ORIGIN;
+        for slope in [0.5, 0.2] {
+            let mut topo = Topology::new();
+            let solid = tilted_cylinder(&mut topo, slope, pose);
+            let classifier = PreparedSolid::prepare(&topo, solid).unwrap();
+            let options = ClassifyOptions {
+                tolerance: 1e-7,
+                ..ClassifyOptions::default()
+            };
+            for i in 0..128 {
+                let (s, c) = (f64::from(i) * std::f64::consts::TAU / 128.0).sin_cos();
+                for radius in [9.999, 9.9995, 10.0005] {
+                    let (x, y) = (radius * c, radius * s);
+                    for dz in [-0.004, 0.004] {
+                        let point = pose.mul_point(Point3::new(x, y, 20.0 + slope * y + dz));
+                        let expected = if radius < 10.0 && dz < 0.0 {
+                            PointClassification::Inside
+                        } else {
+                            PointClassification::Outside
+                        };
+                        bad_points += usize::from(
+                            classifier.classify_point(point, &options).unwrap() != expected,
+                        );
+                    }
+                }
+            }
+
+            let rims: Vec<_> = remus_topology::explorer::solid_edges(&topo, solid)
+                .unwrap()
+                .into_iter()
+                .filter_map(|id| {
+                    let edge = topo.edge(id).unwrap();
+                    match edge.curve() {
+                        EdgeCurve::Ellipse(_) => Some((true, edge)),
+                        EdgeCurve::Circle(_) => Some((false, edge)),
+                        EdgeCurve::Line
+                        | EdgeCurve::NurbsCurve(_)
+                        | EdgeCurve::Hyperbola(_)
+                        | EdgeCurve::Parabola(_) => None,
+                    }
+                })
+                .collect();
+            assert_eq!(rims.len(), 3);
+            for d in [
+                Vec3::new(0.01, 0.0, -1.0),
+                Vec3::new(0.02, 0.01, -1.0),
+                Vec3::new(0.05, 0.02, -1.0),
+                Vec3::new(0.0, 0.1, -1.0),
+                Vec3::new(0.02, -0.01, 1.0),
+            ] {
+                let x = rotate(X_AXIS);
+                let dir = rotate(d);
+                let view = View::new(origin, dir, x).unwrap();
+                let drawing = project_edges(&topo, solid, origin, dir, x, true, DEFL).unwrap();
+                let mut wrong = [0; 2];
+                let mut checked = [0; 2];
+                for &(upper, edge) in &rims {
+                    let (samples, probes) = sample_curved_edge_with_midpoints(
+                        &topo,
+                        edge,
+                        DEFL,
+                        remus_math::chord::DEFAULT_ANGULAR_TOL,
+                    )
+                    .unwrap();
+                    let into_cap = if upper { d.z() - slope * d.y() } else { -d.z() };
+                    for (pair, probe) in samples.windows(2).zip(probes) {
+                        let p = inverse.mul_point(probe);
+                        assert!((p.x().hypot(p.y()) - 10.0).abs() < 1e-7);
+                        assert!(
+                            (p.z() - if upper { 20.0 + slope * p.y() } else { 0.0 }).abs() < 1e-7
+                        );
+                        // In the convex solid the viewing ray enters material
+                        // iff it enters both support half-spaces at the rim.
+                        let into_wall = p.x() * d.x() + p.y() * d.y();
+                        if into_cap > 0.0 && into_wall.abs() < 1e-5 {
+                            continue;
+                        }
+                        let expected_hidden = into_cap > 0.0 && into_wall > 0.0;
+                        let target = [view.project(pair[0]), view.project(pair[1])];
+                        let contains = |lines: &[Vec<Point2>]| {
+                            lines
+                                .iter()
+                                .any(|line| line.windows(2).any(|p| p == target))
+                        };
+                        let hidden = contains(&drawing.hidden);
+                        assert!(
+                            hidden ^ contains(&drawing.visible),
+                            "{origin:?}, {d:?}, {p:?}"
+                        );
+                        let index = usize::from(upper);
+                        checked[index] += 1;
+                        wrong[index] += usize::from(hidden != expected_hidden);
+                    }
+                }
+                assert!(checked[0] >= 40 && checked[1] >= 120, "{checked:?}");
+                if wrong != [0; 2] {
+                    failures.push((origin, slope, d, wrong, checked));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty() && bad_points == 0,
+        "{failures:?}, misclassified points: {bad_points}"
+    );
+}
+
+#[test]
+fn tilted_cap_and_wall_share_the_fallback_when_band_qualification_declines() {
+    use remus_check::classify::PreparedSolid;
+
+    let slope = 0.5;
+    let (sin, cos) = 0.123_f64.sin_cos();
+    let x = 9.99999 * cos;
+    let y = 9.99999 * sin;
+    let crossing = Point3::new(x, y, 20.0 + slope * y);
+    let direction = Vec3::new(cos, sin, -1.0).normalize().unwrap();
+    for (translation, seam_error, expected) in [(3000.0, 0.0, 2), (1e8, 0.0, 0), (3000.0, 1e-6, 0)]
+    {
+        let pose = Mat4::translation(translation, 0.0, 0.0);
+        let mut topo = Topology::new();
+        let solid = tilted_cylinder(&mut topo, slope, pose);
+        if seam_error > 0.0 {
+            let seam = remus_topology::explorer::solid_edges(&topo, solid)
+                .unwrap()
+                .into_iter()
+                .find(|&id| matches!(topo.edge(id).unwrap().curve(), EdgeCurve::Line))
+                .unwrap();
+            let start = topo.edge(seam).unwrap().start();
+            let point = topo.vertex(start).unwrap().point();
+            let radial = point - Point3::new(translation, 0.0, point.z());
+            topo.vertex_mut(start)
+                .unwrap()
+                .set_point(point + radial.normalize().unwrap() * seam_error);
+        }
+        let classifier = PreparedSolid::prepare(&topo, solid).unwrap();
+        // The ray cuts the cap just inside the ellipse and then the wall
+        // just below the cap. Both hits lie in the sagitta of the sampled rim.
+        let origin = pose.mul_point(crossing - direction * 0.01);
+        assert_eq!(
+            classifier.count_ray_crossings(origin, direction).unwrap(),
+            expected
+        );
+        assert_eq!(
+            classifier
+                .count_ray_crossings_unfiltered(origin, direction)
+                .unwrap(),
+            expected
+        );
+        let center = pose.mul_point(Point3::new(0.0, 0.0, 10.0));
+        assert_eq!(
+            classifier
+                .count_ray_crossings(center, Vec3::new(0.0, 0.0, 1.0))
+                .unwrap(),
+            1
+        );
+    }
+}

@@ -92,6 +92,30 @@ pub struct PlanarTrim {
 }
 
 impl PlanarTrim {
+    pub(crate) fn has_complete_ellipse(&self) -> bool {
+        std::iter::once(&self.outer)
+            .chain(&self.holes)
+            .any(|boundary| matches!(boundary, TrimLoop::Ellipse(_)))
+    }
+
+    /// All loops have a containment predicate that needs no per-ray
+    /// qualification of circular-arc events.
+    pub(crate) fn supports_cylinder_cap(&self) -> bool {
+        self.axes.is_some()
+            && std::iter::once(&self.outer)
+                .chain(&self.holes)
+                .all(|boundary| match boundary {
+                    TrimLoop::Circle(_) | TrimLoop::Ellipse(_) => true,
+                    TrimLoop::Edges(edges) => {
+                        edges.len() >= 3
+                            && edges
+                                .iter()
+                                .all(|edge| matches!(edge, TrimEdge::Segment(..)))
+                    }
+                    TrimLoop::Refused(_) => false,
+                })
+    }
+
     /// Owned vector storage of a fully supported trim. A deferred error stays
     /// on the normal query path, including its original evaluation order.
     pub(crate) fn cache_heap_bytes(&self) -> Option<usize> {

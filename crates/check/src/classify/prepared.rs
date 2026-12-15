@@ -613,10 +613,12 @@ impl PreparedSolid<'_> {
                 skipped();
                 continue;
             }
-            if let Some(count) = self
-                .crossing_memo
-                .as_ref()
-                .and_then(|memo| memo.crossings(prepared.fid, origin, direction))
+            let exact_elliptic_trims = self.skeleton.exact_elliptic_trims(prepared.fid);
+            // The memo keys on face and ray. Another solid can qualify
+            // this same face against different incident walls and caps.
+            let memo = self.crossing_memo.as_ref().filter(|_| exact_elliptic_trims);
+            if let Some(count) =
+                memo.and_then(|memo| memo.crossings(prepared.fid, origin, direction))
             {
                 crossings += count;
                 continue;
@@ -635,8 +637,9 @@ impl PreparedSolid<'_> {
                 Some(&prepared.cache),
                 origin,
                 direction,
+                exact_elliptic_trims,
             )?;
-            if let Some(memo) = &self.crossing_memo {
+            if let Some(memo) = memo {
                 memo.record(prepared.fid, origin, direction, count);
             }
             crossings += count;
@@ -675,6 +678,7 @@ impl PreparedSolid<'_> {
                 Some(&prepared.cache),
                 origin,
                 direction,
+                self.skeleton.exact_elliptic_trims(prepared.fid),
             )?;
         }
         Ok(crossings)
@@ -893,8 +897,14 @@ mod tests {
 
         // The prepared on-demand fallback (None trim) reports exactly what the
         // one-shot path reports for the same broken reference.
-        let fallback_err = super::super::boundary::count_face_ray_crossings_with_trim(
-            &empty, fid, None, origin, direction,
+        let fallback_err = super::super::boundary::count_face_ray_crossings_cached(
+            &empty,
+            fid,
+            None,
+            Some(&super::super::boundary::FaceCache::default()),
+            origin,
+            direction,
+            true,
         )
         .unwrap_err();
         let oneshot_err =

@@ -2,14 +2,100 @@
 //! a doubled ruling seam. This includes oblique end cuts, whose rim
 //! heights are sinusoidal in the cylinder chart.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use remus_math::surfaces::CylindricalSurface;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
-use remus_topology::edge::EdgeCurve;
-use remus_topology::face::FaceId;
+use remus_topology::edge::{EdgeCurve, EdgeId};
+use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::wire::OrientedEdge;
 
-use crate::distance::plane_trim::{CompleteConic, complete_conic_cycle};
+use crate::distance::plane_trim::{CompleteConic, PlanarTrim, complete_conic_cycle};
+
+/// Faces that must use sampled elliptical trims together. An exact wall
+/// paired with a sampled cap (or vice versa) can lose one crossing where a
+/// ray slips between the rim and its chords.
+pub fn elliptic_fallback_faces(
+    topo: &Topology,
+    faces: &[FaceId],
+) -> Result<Vec<FaceId>, crate::CheckError> {
+    let mut faces_by_rim: BTreeMap<EdgeId, Vec<FaceId>> = BTreeMap::new();
+    let mut rims_by_face = BTreeMap::new();
+    let mut walls = Vec::new();
+    let mut caps = BTreeSet::new();
+    for &id in faces {
+        let face = topo.face(id)?;
+        let mut rims = Vec::new();
+        for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            for use_ in topo.wire(wire)?.edges() {
+                let edge = topo.edge(use_.edge())?;
+                if matches!(edge.curve(), EdgeCurve::Ellipse(_)) {
+                    rims.push(use_.edge());
+                    faces_by_rim.entry(use_.edge()).or_default().push(id);
+                }
+            }
+        }
+        if rims.is_empty() {
+            continue;
+        }
+        if let FaceSurface::Cylinder(cylinder) = face.surface() {
+            walls.push((id, CylinderCapBand::read(topo, id, cylinder).is_some()));
+        } else if let FaceSurface::Plane { normal, d } = face.surface()
+            && rims
+                .iter()
+                .all(|&edge| rim_on_plane(topo, edge, *normal, *d))
+            && PlanarTrim::build(topo, id, *normal).is_ok_and(|trim| trim.supports_cylinder_cap())
+        {
+            caps.insert(id);
+        }
+        rims_by_face.insert(id, rims);
+    }
+
+    let mut fallback = BTreeSet::new();
+    let mut pending = Vec::new();
+    for (wall, qualified) in walls {
+        let paired = |edge: &EdgeId| match faces_by_rim[edge].as_slice() {
+            [a, b] => caps.contains(a) || caps.contains(b),
+            _ => false,
+        };
+        if !qualified || !rims_by_face[&wall].iter().all(paired) {
+            fallback.insert(wall);
+            pending.push(wall);
+        }
+    }
+    // A face applies one policy to all its elliptical loops. Follow shared
+    // rims so a cap with several holes carries a decline to the incident walls.
+    while let Some(id) = pending.pop() {
+        for edge in &rims_by_face[&id] {
+            if let Some(neighbors) = faces_by_rim.remove(edge) {
+                for neighbor in neighbors {
+                    if fallback.insert(neighbor) {
+                        pending.push(neighbor);
+                    }
+                }
+            }
+        }
+    }
+    Ok(fallback.into_iter().collect())
+}
+
+fn rim_on_plane(topo: &Topology, edge: EdgeId, normal: Vec3, d: f64) -> bool {
+    let Ok(edge) = topo.edge(edge) else {
+        return false;
+    };
+    let EdgeCurve::Ellipse(ellipse) = edge.curve() else {
+        return false;
+    };
+    let center = ellipse.center();
+    let scale = ellipse.semi_major();
+    let center_vec = Vec3::new(center.x(), center.y(), center.z());
+    roundoff(scale, [center], ellipse.semi_minor()).is_some_and(|tol| {
+        (center_vec.dot(normal) - d).abs() <= tol
+            && ellipse.u_axis().dot(normal).abs() * scale <= tol
+            && ellipse.v_axis().dot(normal).abs() * scale <= tol
+    })
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct CylinderCapBand {
@@ -55,10 +141,13 @@ impl CylinderCapBand {
         let axis = cylinder.axis();
         let origin = cylinder.origin();
         let radius = cylinder.radius();
-        let seam_a = topo.vertex(seam.start()).ok()?.point() - origin;
-        let seam_b = topo.vertex(seam.end()).ok()?.point() - origin;
+        let seam_start = topo.vertex(seam.start()).ok()?.point();
+        let seam_end = topo.vertex(seam.end()).ok()?.point();
+        let seam_a = seam_start - origin;
+        let seam_b = seam_end - origin;
         let radial = |offset: Vec3| offset - axis * offset.dot(axis);
-        let seam_error = roundoff(radius.max(seam_a.length()).max(seam_b.length()), radius)?;
+        let local_scale = radius.max(seam_a.length()).max(seam_b.length());
+        let seam_error = roundoff(local_scale, [origin, seam_start, seam_end], radius)?;
         if !((radial(seam_a).length() - radius).abs() <= seam_error
             && (radial(seam_a) - radial(seam_b)).length() <= seam_error)
         {
@@ -103,15 +192,15 @@ impl CylinderCapBand {
                 .dot(cylinder.x_axis())
                 .hypot(slope.dot(cylinder.y_axis()));
         let gap = (b_height - a_height).abs() - variation;
-        let gap_error = roundoff(
-            a_height
-                .abs()
-                .max(b_height.abs())
-                .max(variation)
-                .max(radius),
-            radius,
-        )?;
-        (gap > gap_error).then_some(Self { lower, upper })
+        let gap_scale = a_height
+            .abs()
+            .max(b_height.abs())
+            .max(variation)
+            .max(radius);
+        let gap_error = roundoff(gap_scale, [origin, a.center, b.center], radius)?;
+        // The height normals amplify coordinate errors for steep rims.
+        let gap_error = gap_error * a.height_normal.length().max(b.height_normal.length());
+        (within_limit(gap_error, radius) && gap > gap_error).then_some(Self { lower, upper })
     }
 
     pub(super) fn contains(&self, point: Point3) -> bool {
@@ -147,7 +236,7 @@ impl RimPlane {
         let radius = cylinder.radius();
         let offset = center - cylinder.origin();
         let scale = offset.length().max(u.length()).max(v.length()).max(radius);
-        let tol = roundoff(scale, radius)?;
+        let tol = roundoff(scale, [cylinder.origin(), center, seam_end, start], radius)?;
         let radial = |offset: Vec3| offset - axis * offset.dot(axis);
         let (u_radial, v_radial) = (radial(u), radial(v));
         let axial = normal.dot(axis);
@@ -180,10 +269,20 @@ impl RimPlane {
 /// Roundoff of subtracting origins and projecting three-dimensional values.
 /// Refuse a band if the required allowance becomes appreciable against the
 /// radius or exceeds the kernel's default linear tolerance.
-fn roundoff(scale: f64, radius: f64) -> Option<f64> {
+fn roundoff<const N: usize>(local_scale: f64, points: [Point3; N], radius: f64) -> Option<f64> {
+    // The stored positions, and directions formed by subtracting such
+    // positions during a rigid transform, already carry world-space rounding.
+    let scale = points
+        .iter()
+        .flat_map(|point| [point.x(), point.y(), point.z()])
+        .map(f64::abs)
+        .fold(local_scale, f64::max);
     let bound = 64.0 * f64::EPSILON * scale;
-    (bound.is_finite()
+    within_limit(bound, radius).then_some(bound)
+}
+
+fn within_limit(bound: f64, radius: f64) -> bool {
+    bound.is_finite()
         && bound <= radius * 1e-8
-        && bound <= remus_math::tolerance::Tolerance::new().linear)
-        .then_some(bound)
+        && bound <= remus_math::tolerance::Tolerance::new().linear
 }

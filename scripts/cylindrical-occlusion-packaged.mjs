@@ -72,42 +72,72 @@ function assertTiltedCapVisibility(kernel) {
     const length = Math.hypot(x, y, z);
     return [x / length, y / length, z / length];
   }
+  const cz = Math.cos(0.7);
+  const sz = Math.sin(0.7);
+  const cx = Math.cos(0.4);
+  const sx = Math.sin(0.4);
+  const cy = Math.cos(1.1);
+  const sy = Math.sin(1.1);
+  const poses = [
+    { origin: [0, 0, 0], rows: [[1, 0, 0], [0, 1, 0], [0, 0, 1]] },
+    { origin: [3000, -1000, 700], rows: [[cz, -sz * cx, sz * sx], [sz, cz * cx, -cz * sx], [0, sx, cx]] },
+    { origin: [-2e5, 1e5, 3e4], rows: [[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]] },
+  ];
   for (const slope of [0.5, 0.2]) {
-    const cylinder = kernel.makeCylinder(10, 40);
-    const [, solid] = kernel.split(cylinder, 0, 0, 20, 0, -slope, 1);
-    assert.ok(Math.abs(kernel.volume(solid, DEFLECTION) - 2000 * Math.PI) < 1e-5);
-    const rims = Array.from(kernel.getSolidEdges(solid))
-      .filter((edge) => kernel.getEdgeCurveType(edge) === 'ELLIPSE');
-    assert.equal(rims.length, 2);
-    const samples = rims.map((edge) => kernel.sampleEdge(edge, DEFLECTION));
-    for (const d of [[0.01, 0, -1], [0.02, 0.01, -1], [0.05, 0.02, -1], [0, 0.1, -1]]) {
-      const [nx, ny, nz] = unit(d);
-      const [xx, xy, xz] = unit([1 - nx * nx, -nx * ny, -nx * nz]);
-      const yx = xy * nz - xz * ny;
-      const yy = xz * nx - xx * nz;
-      const yz = xx * ny - xy * nx;
-      const out = JSON.parse(kernel.projectEdges(
-        solid, 0, 0, 0, ...d, 1, 0, 0, true, DEFLECTION,
-      ));
-      for (const rim of samples) {
-        const xyPoints = [];
-        for (let i = 0; i < rim.length; i += 3) {
-          const [x, y, z] = rim.slice(i, i + 3);
-          assert.ok(Math.abs(Math.hypot(x, y) - 10) < 1e-7);
-          assert.ok(Math.abs(z - 20 - slope * y) < 1e-7);
-          xyPoints.push(xx * x + xy * y + xz * z, yx * x + yy * y + yz * z);
+    for (const { origin, rows } of poses) {
+      const cylinder = kernel.makeCylinder(10, 40);
+      const [, solid] = kernel.split(cylinder, 0, 0, 20, 0, -slope, 1);
+      assert.ok(Math.abs(kernel.volume(solid, DEFLECTION) - 2000 * Math.PI) < 1e-5);
+      const rims = Array.from(kernel.getSolidEdges(solid))
+        .filter((edge) => kernel.getEdgeCurveType(edge) === 'ELLIPSE');
+      assert.equal(rims.length, 2);
+      const samples = rims.map((edge) => kernel.sampleEdge(edge, DEFLECTION));
+      const rotate = ([x, y, z]) => rows.map(([a, b, c]) => a * x + b * y + c * z);
+      transform(kernel, solid, [...rows.flatMap((row, i) => [...row, origin[i]]), 0, 0, 0, 1]);
+      for (const d of [[0.01, 0, -1], [0.02, 0.01, -1], [0.05, 0.02, -1],
+        [0, 0.1, -1], [0.02, -0.01, 1]]) {
+        const [nx, ny, nz] = unit(d);
+        const [xx, xy, xz] = unit([1 - nx * nx, -nx * ny, -nx * nz]);
+        const yx = xy * nz - xz * ny;
+        const yy = xz * nx - xx * nz;
+        const yz = xx * ny - xy * nx;
+        const out = JSON.parse(kernel.projectEdges(
+          solid, ...origin, ...rotate(d), ...rotate([1, 0, 0]), true, DEFLECTION,
+        ));
+        let visible = 0;
+        let hidden = 0;
+        for (const rim of samples) {
+          const xyPoints = [];
+          for (let i = 0; i < rim.length; i += 3) {
+            const [x, y, z] = rim.slice(i, i + 3);
+            assert.ok(Math.abs(Math.hypot(x, y) - 10) < 1e-7);
+            assert.ok(Math.abs(z - 20 - slope * y) < 1e-7);
+            xyPoints.push(xx * x + xy * y + xz * z, yx * x + yy * y + yz * z);
+          }
+          for (let i = 0; i + 3 < xyPoints.length; i += 2) {
+            const j = i * 1.5;
+            // The midpoint of the circular chord has the same radial
+            // direction as the on-curve probe.
+            const intoWall = (rim[j] + rim[j + 3]) * d[0] + (rim[j + 1] + rim[j + 4]) * d[1];
+            const intoCap = d[2] - slope * d[1];
+            if (intoCap > 0 && Math.abs(intoWall) < 1e-5) continue;
+            const expectedHidden = intoCap > 0 && intoWall > 0;
+            const segment = xyPoints.slice(i, i + 4);
+            const containsSegment = (line) => {
+              for (let k = 0; k + 3 < line.length; k += 2) {
+                if (segment.every((value, q) => Math.abs(value - line[k + q]) < 1e-8)) return true;
+              }
+              return false;
+            };
+            const label = `slope ${slope}, origin ${origin}, view ${d}, rim segment ${i / 2}`;
+            assert.equal(out.hidden.some(containsSegment), expectedHidden, label);
+            assert.equal(out.visible.some(containsSegment), !expectedHidden, label);
+            if (expectedHidden) hidden++;
+            else visible++;
+          }
         }
-        for (let i = 0; i + 3 < xyPoints.length; i += 2) {
-          const segment = xyPoints.slice(i, i + 4);
-          const containsSegment = (line) => {
-            for (let j = 0; j + 3 < line.length; j += 2) {
-              if (segment.every((value, k) => Math.abs(value - line[j + k]) < 1e-8)) return true;
-            }
-            return false;
-          };
-          assert.ok(out.visible.some(containsSegment), `slope ${slope}, view ${d}, rim segment ${i / 2}`);
-          assert.ok(!out.hidden.some(containsSegment));
-        }
+        assert.ok(visible > 20);
+        assert.equal(hidden > 20, d[2] > 0);
       }
     }
   }

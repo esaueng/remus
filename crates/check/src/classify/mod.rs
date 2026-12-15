@@ -135,7 +135,7 @@ impl ClassifySource for OneShotSource<'_> {
     }
 
     fn count_crossings(&self, point: Point3, direction: Vec3) -> Result<u32, CheckError> {
-        count_ray_crossings(self.topo, &self.faces, point, direction)
+        count_ray_crossings(self.topo, &self.faces, point, direction, &self.skeleton)
     }
 
     fn ray_grazes_boundary(&self, point: Point3, direction: Vec3) -> Result<bool, CheckError> {
@@ -529,6 +529,7 @@ fn count_ray_crossings(
     faces: &[FaceId],
     origin: Point3,
     direction: Vec3,
+    skeleton: &graze::BoundarySkeleton,
 ) -> Result<u32, CheckError> {
     use remus_math::bvh::Bvh;
 
@@ -551,7 +552,16 @@ fn count_ray_crossings(
 
     let mut crossings = 0u32;
     for face_idx in candidates {
-        crossings += boundary::count_face_ray_crossings(topo, faces[face_idx], origin, direction)?;
+        let face = faces[face_idx];
+        crossings += boundary::count_face_ray_crossings_cached(
+            topo,
+            face,
+            None,
+            None,
+            origin,
+            direction,
+            skeleton.exact_elliptic_trims(face),
+        )?;
     }
     Ok(crossings)
 }

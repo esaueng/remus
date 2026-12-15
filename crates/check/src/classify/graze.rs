@@ -67,6 +67,7 @@ pub struct BoundarySkeleton {
     /// [`LINEAR_SCAN_MAX`] edges.
     bvh: Option<Bvh>,
     margin: f64,
+    elliptic_fallback_faces: Box<[FaceId]>,
 }
 
 #[derive(Debug, Clone)]
@@ -126,9 +127,11 @@ impl BoundarySkeleton {
 
         // Unpadded boxes first: the margin scales with their union.
         let mut boxed: Vec<(Aabb3, [Ball; 2], EdgeShape)> = Vec::with_capacity(ids.len());
+        let mut has_ellipse = false;
         for id in ids {
             let edge = topo.edge(id)?;
             let curve = edge.curve();
+            has_ellipse |= matches!(curve, EdgeCurve::Ellipse(_));
             let ends = [
                 end_ball(topo.vertex(edge.start())?),
                 end_ball(topo.vertex(edge.end())?),
@@ -228,7 +231,21 @@ impl BoundarySkeleton {
                 .collect();
             Bvh::build(&boxes)
         });
-        Ok(Self { edges, bvh, margin })
+        let elliptic_fallback_faces = if has_ellipse {
+            super::boundary::elliptic_fallback_faces(topo, faces)?
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            edges,
+            bvh,
+            margin,
+            elliptic_fallback_faces: elliptic_fallback_faces.into_boxed_slice(),
+        })
+    }
+
+    pub fn exact_elliptic_trims(&self, face: FaceId) -> bool {
+        self.elliptic_fallback_faces.binary_search(&face).is_err()
     }
 
     /// Whether the ray from `origin` along `direction` passes within the
@@ -346,6 +363,11 @@ impl BoundarySkeleton {
         edge_bytes
             .saturating_add(chord_bytes)
             .saturating_add(bvh_bytes)
+            .saturating_add(
+                self.elliptic_fallback_faces
+                    .len()
+                    .saturating_mul(size_of::<FaceId>()),
+            )
     }
 }
 
