@@ -6,11 +6,30 @@ historical predecessor-line records, retained for provenance. The
 
 ## Unreleased
 
-## 2026.2.15 (release candidate)
+## 2026.2.19 (release candidate)
 
-This candidate supersedes the 2026.2.2 rehearsal and the Git package
-refreshes through 2026.2.14. It targets all 15 Rust crates and both npm
-packages at the same version. Registry publication is pending.
+This candidate supersedes the 2026.2.15 rehearsal. It targets all 15 Rust
+crates and both npm packages at the same version. Registry publication is
+pending. The cross-drill and STEP migration notes under 2026.2.15 still apply.
+
+* **Exact cuts.** Subtracting a concentric sphere from a torus can leave
+  a band that crosses the angular seam. The kernel now follows the band
+  across that seam and keeps the outer material. It measures shell
+  orientation near the boundary so a small cavity far from the torus axis
+  stays a cavity (#2399).
+* **Display meshes.** A thin sliver between two nearly tangent cylindrical
+  walls no longer joins the walls along a shared interior chord (#2391).
+* **Mesh fallback.** A shallow drill breakthrough in a flat floor or
+  ceiling now opens a slot across seam placements. This result remains
+  approximate (#2392).
+* **Projections.** Hidden-line views now account for cylindrical walls
+  obscuring a bore rim or part of an edge behind a boss (#2389).
+
+## 2026.2.15 (rehearsal)
+
+This rehearsal covered all 15 Rust crates and both npm packages at
+2026.2.15. It superseded the 2026.2.2 rehearsal and the Git package
+refreshes through 2026.2.14.
 
 ### Changes since the 2026.2.2 rehearsal
 

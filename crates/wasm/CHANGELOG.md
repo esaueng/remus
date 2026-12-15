@@ -5,7 +5,18 @@ retained as historical records. See [Remus versioning](../../docs/VERSIONING.md)
 
 ## Unreleased
 
-## 2026.2.15 (release candidate)
+## 2026.2.19 (release candidate)
+
+The kernel now handles exact concentric sphere cuts across a torus seam,
+separates display triangles on nearly tangent cylinder walls, and accounts
+for cylindrical walls in hidden-line views. Shallow drill breakthroughs
+in the mesh fallback remain approximate. See the
+[kernel changelog](../../CHANGELOG.md) for details.
+
+Use the kernel and translator from the same build. Rebuild sessions from
+modeling history if a cached snapshot belongs to an earlier kernel build.
+
+## 2026.2.15 (rehearsal)
 
 Since the 2026.2.2 rehearsal, this pair improves small-scale boolean
 intersections, volume measurements and fillets at boss walls. Failed stepped
