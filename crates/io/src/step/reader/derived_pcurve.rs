@@ -12,7 +12,7 @@ use remus_math::curves2d::{Curve2D, NurbsCurve2D};
 use remus_math::nurbs::NurbsCurve;
 use remus_math::nurbs::basis::find_span;
 use remus_math::nurbs::knot_ops::curve_knot_insert;
-use remus_math::vec::{Point2, Point3};
+use remus_math::vec::{Point2, Point3, Vec3};
 use remus_topology::edge::{Edge, EdgeCurve};
 use remus_topology::face::FaceSurface;
 
@@ -24,9 +24,9 @@ use crate::IoError;
 use crate::limits::ensure_limit;
 
 type Range = (f64, f64);
-// A representation may declare a looser uncertainty. This gate verifies
-// that two representations of one boundary agree, without healing either.
-const MAX_RING_PCURVE_TOLERANCE_MM: f64 = 1e-6;
+// A loose file uncertainty can account for carrier disagreement. The trace
+// must still follow the right angular interval at the ring's height.
+const MAX_RING_TRACE_TOLERANCE_MM: f64 = 1e-6;
 const MAX_ENDPOINT_HITS: usize = 16;
 
 #[allow(clippy::too_many_arguments)]
@@ -62,13 +62,7 @@ pub(super) fn qualify(
     }
     let (start, end) = edge.strict_domain().map_err(|_| failure())?;
     let edge_range = if forward { (start, end) } else { (end, start) };
-    let ring = Ring::new(
-        cylinder,
-        circle,
-        edge_range,
-        tolerance.min(MAX_RING_PCURVE_TOLERANCE_MM),
-    )
-    .ok_or_else(failure)?;
+    let ring = Ring::new(cylinder, circle, edge_range, tolerance).ok_or_else(failure)?;
     if bindable((curve.evaluate(range.0), curve.evaluate(range.1)))
         && ring.certifies(curve, range, &reserve)?
     {
@@ -90,9 +84,9 @@ struct Ring {
     start: f64,
     sweep: f64,
     height: f64,
-    radius: f64,
+    angular_gain: f64,
+    height_gain: f64,
     budget: f64,
-    model_scale: f64,
 }
 
 impl Ring {
@@ -115,28 +109,40 @@ impl Ring {
         let relative_center = circle.center() - cylinder.origin();
         let height = relative_center.dot(cylinder.axis());
         let radius = cylinder.radius();
-        // Bound the difference between the two circles at every angle by
-        // comparing the constant, cosine, and sine coefficients.
+        let edge_radius = circle.radius();
+        // The two harmonic coefficients act on one unit vector. Bounding
+        // them jointly charges an exact coaxial radius difference once.
         let carrier_error = (relative_center - cylinder.axis() * height).length()
-            + (edge_radial * circle.radius() - radial * radius).length()
-            + (edge_tangent * circle.radius() - tangent * radius).length();
-        let budget = tolerance - carrier_error;
-        let model_scale = cylinder
+            + harmonic_gain(
+                edge_radial * edge_radius - radial * radius,
+                edge_tangent * edge_radius - tangent * radius,
+            );
+        // The subtraction of stored centers rounds at their separation.
+        // Carrier construction and trigonometry also use this local scale.
+        let local_scale = radius
+            .max(edge_radius * start.abs().max(end.abs()).max(1.0))
+            .max(relative_center.length())
+            .max(height.abs())
+            .max(1.0);
+        let carrier_roundoff = 128.0 * f64::EPSILON * local_scale;
+        // A model-space evaluation adds to the world coordinates twice on
+        // the circle and three times on the cylinder. Charge those additions
+        // once, separately from the arithmetic on the UV spline.
+        let world_scale = cylinder
             .origin()
             .0
             .into_iter()
             .chain(circle.center().0)
-            .fold(
-                radius.max(circle.radius()).max(height.abs()).max(1.0),
-                |scale, value| scale.max(value.abs()),
-            );
+            .fold(local_scale, |scale, value| scale.max(value.abs()));
+        let evaluation_roundoff = 16.0 * f64::EPSILON * world_scale;
+        let budget = tolerance - carrier_error - carrier_roundoff - evaluation_roundoff;
         (budget.is_finite() && budget > 0.0).then_some(Self {
             start: phase,
             sweep: sign * (end - start),
             height,
-            radius,
-            budget,
-            model_scale,
+            angular_gain: radius * harmonic_gain(cylinder.x_axis(), cylinder.y_axis()),
+            height_gain: cylinder.axis().length(),
+            budget: budget.min(MAX_RING_TRACE_TOLERANCE_MM),
         })
     }
 
@@ -155,7 +161,7 @@ impl Ring {
         let angle_gap = (start.x() - phase)
             .abs()
             .max((end.x() - (phase + self.sweep)).abs());
-        if angle_gap * self.radius > self.budget || angle_gap >= PI / 2.0 {
+        if angle_gap * self.angular_gain > self.budget || angle_gap >= PI / 2.0 {
             return Ok(false);
         }
         let low = from.min(to);
@@ -230,18 +236,20 @@ impl Ring {
     }
 
     fn bounds_fit(&self, bounds: &ChartBounds, angle_gap: f64, arithmetic_steps: usize) -> bool {
-        let arithmetic = 128.0
-            * f64::EPSILON
-            * arithmetic_steps as f64
-            * self
-                .model_scale
-                .max(bounds.scale_v)
-                .max(self.radius * bounds.scale_u);
+        let roundoff = 128.0 * f64::EPSILON * arithmetic_steps as f64;
+        let angle_roundoff = roundoff
+            * bounds
+                .scale_u
+                .max(self.start.abs())
+                .max(self.sweep.abs())
+                .max(1.0);
+        let height_roundoff = roundoff * bounds.scale_v.max(self.height.abs()).max(1.0);
         // At an angle in the edge's interval, only the height can miss the
         // corresponding point. Any overshoot is bounded by the ends plus
         // the maximum backtrack allowed by the rounded chart controls.
-        let gap = bounds.height_gap + self.radius * (angle_gap + bounds.backtrack) + arithmetic;
-        gap.is_finite() && gap <= self.budget && bounds.backtrack * self.radius <= arithmetic
+        let gap = self.height_gain * (bounds.height_gap + height_roundoff)
+            + self.angular_gain * (angle_gap + bounds.backtrack + angle_roundoff);
+        gap.is_finite() && gap <= self.budget && bounds.backtrack <= angle_roundoff
     }
 
     fn linear_alternative(
@@ -258,7 +266,7 @@ impl Ring {
             MAX_UNTRIMMED_NURBS_RECOVERY_CONTROL_POINTS,
         )?;
         reserve(point_count, 0)?;
-        let angle_tolerance = (self.budget / self.radius).min(PI / 4.0);
+        let angle_tolerance = (self.budget / self.angular_gain).min(PI / 4.0);
         for lift in vertex_lifts_in_bounds(
             nurbs,
             Point2::new(self.start, self.height),
@@ -282,6 +290,14 @@ impl Ring {
         }
         Ok(None)
     }
+}
+
+/// The operator norm of the cosine/sine coefficient pair, from the larger
+/// eigenvalue of its two-by-two Gram matrix.
+fn harmonic_gain(cos: Vec3, sin: Vec3) -> f64 {
+    let a = 0.5 * cos.length_squared();
+    let b = 0.5 * sin.length_squared();
+    (a + b + (a - b).hypot(cos.dot(sin))).sqrt()
 }
 
 fn lift_angle(angle: f64, reference: f64) -> f64 {
@@ -495,7 +511,7 @@ fn linear_endpoint_hits(
     let mut push = |parameter: f64| -> Result<(), IoError> {
         let [u, v] = nurbs.evaluate(parameter).0;
         if (u - angle).abs() <= angular_tolerance
-            && (v - ring.height).abs() <= ring.budget
+            && (v - ring.height).abs() * ring.height_gain <= ring.budget
             && hits.last().is_none_or(|&last| last < parameter)
         {
             ensure_limit(
@@ -529,4 +545,81 @@ fn linear_endpoint_hits(
     }
     push(nurbs.domain().1)?;
     Ok(hits)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use remus_math::curves::Circle3D;
+    use remus_math::curves2d::Line2D;
+    use remus_math::surfaces::CylindricalSurface;
+    use remus_math::vec::Vec2;
+
+    use super::*;
+
+    fn cylinder() -> CylindricalSurface {
+        CylindricalSurface::with_ref_dir(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            2.0,
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap()
+    }
+
+    fn certifies_ring(cylinder: &CylindricalSurface, circle: &Circle3D, tolerance: f64) -> bool {
+        let curve = Curve2D::Line(Line2D::new(Point2::new(0.0, 0.0), Vec2::new(1.0, 0.0)).unwrap());
+        Ring::new(cylinder, circle, (0.0, PI), tolerance)
+            .is_some_and(|ring| ring.certifies(&curve, (0.0, PI), &|_, _| Ok(())).unwrap())
+    }
+
+    #[test]
+    fn joint_carrier_bound_accounts_for_tilt_and_combined_offsets() {
+        let x_axis = Vec3::new(1.0, 0.0, 0.0);
+        let cylinder = cylinder();
+        let tolerance = 1e-7;
+        for (radius_delta, center_y, tilt, expected) in [
+            (5e-8, 3e-8, 1.5e-8_f64, true),
+            (7e-8, 3e-8, 1.5e-8, false),
+            (0.0, 0.0, 5.02e-8, false),
+            (0.0, 1.005e-7, 0.0, false),
+        ] {
+            let circle = Circle3D::new_with_ref(
+                Point3::new(0.0, center_y, 0.0),
+                Vec3::new(0.0, -tilt.sin(), tilt.cos()),
+                2.0 + radius_delta,
+                x_axis,
+            )
+            .unwrap();
+            // At pi/2 the radial offset, lateral shift and tilt attain
+            // their joint maximum in these fixtures.
+            let deviation = (circle.evaluate(PI / 2.0) - cylinder.evaluate(PI / 2.0, 0.0)).length();
+            assert_eq!(deviation <= tolerance, expected, "{deviation:.9e}");
+            assert_eq!(
+                certifies_ring(&cylinder, &circle, tolerance),
+                expected,
+                "{deviation:.9e}"
+            );
+        }
+    }
+
+    #[test]
+    fn diagonal_tilt_checks_the_joint_peak_between_axis_angles() {
+        let cylinder = cylinder();
+        let tolerance = 1e-7;
+        for (tilt, expected) in [(3.4e-8, true), (4e-8, false)] {
+            let circle = Circle3D::new_with_ref(
+                cylinder.origin(),
+                Vec3::new(tilt, tilt, 1.0),
+                cylinder.radius(),
+                cylinder.x_axis(),
+            )
+            .unwrap();
+            let gap = |angle| (circle.evaluate(angle) - cylinder.evaluate(angle, 0.0)).length();
+            assert!(gap(0.0) < tolerance && gap(PI / 2.0) < tolerance);
+            assert_eq!(gap(PI / 4.0) < tolerance, expected);
+            assert_eq!(certifies_ring(&cylinder, &circle, tolerance), expected);
+        }
+    }
 }

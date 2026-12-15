@@ -42,11 +42,30 @@ struct Spline<'a> {
     knots: &'a str,
 }
 
+struct RingFixture {
+    translation: [f64; 3],
+    rotation: f64,
+    edge_radius: f64,
+    uncertainty: f64,
+}
+
+impl Default for RingFixture {
+    fn default() -> Self {
+        Self {
+            translation: [0.0; 3],
+            rotation: 0.0,
+            edge_radius: RADIUS,
+            uncertainty: 1e-7,
+        }
+    }
+}
+
 /// A STEP data section under construction: entities numbered from `#1`.
 #[derive(Default)]
 struct Step {
     data: String,
     next: u64,
+    fixture: RingFixture,
 }
 
 impl Step {
@@ -56,12 +75,20 @@ impl Step {
         self.next
     }
 
-    fn point(&mut self, [x, y, z]: [f64; 3]) -> u64 {
+    fn point(&mut self, point: [f64; 3]) -> u64 {
+        let rotated = self.rotate(point);
+        let [x, y, z] = std::array::from_fn(|i| rotated[i] + self.fixture.translation[i]);
         self.add(&format!("CARTESIAN_POINT('',({x:?},{y:?},{z:?}))"))
     }
 
-    fn direction(&mut self, [x, y, z]: [f64; 3]) -> u64 {
+    fn direction(&mut self, vector: [f64; 3]) -> u64 {
+        let [x, y, z] = self.rotate(vector);
         self.add(&format!("DIRECTION('',({x:?},{y:?},{z:?}))"))
+    }
+
+    fn rotate(&self, [x, y, z]: [f64; 3]) -> [f64; 3] {
+        let (sin, cos) = self.fixture.rotation.sin_cos();
+        [x, y * cos - z * sin, y * sin + z * cos]
     }
 
     /// A placement at `origin` with axis `axis` and reference `+x`.
@@ -106,7 +133,8 @@ impl Step {
         spline: Option<Spline<'_>>,
     ) -> u64 {
         let placement = self.placement([0.0, 0.0, z], [0.0, 0.0, 1.0]);
-        let circle = self.add(&format!("CIRCLE('',#{placement},{RADIUS:?})"));
+        let radius = self.fixture.edge_radius;
+        let circle = self.add(&format!("CIRCLE('',#{placement},{radius:?})"));
         let mut standard = [0.0, PI / 3.0, 2.0 * PI / 3.0, PI].map(|u| [u, z]);
         if reversed {
             standard.reverse();
@@ -186,8 +214,9 @@ REPRESENTATION_CONTEXT('2D SPACE','') )",
         let length = self.add("( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )");
         let angle = self.add("( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) )");
         let solid_angle = self.add("( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() )");
+        let uncertainty_mm = self.fixture.uncertainty;
         let uncertainty = self.add(&format!(
-            "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-07),#{length},'distance_accuracy_value','')"
+            "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({uncertainty_mm:?}),#{length},'distance_accuracy_value','')"
         ));
         let context = self.add(&format!(
             "( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{uncertainty})) \
@@ -216,7 +245,18 @@ fn half_cylinder(reversed: bool) -> String {
 }
 
 fn half_cylinder_with_bottom(reversed: bool, spline: Option<Spline<'_>>) -> String {
-    let mut step = Step::default();
+    half_cylinder_fixture(reversed, spline, RingFixture::default())
+}
+
+fn half_cylinder_fixture(
+    reversed: bool,
+    spline: Option<Spline<'_>>,
+    fixture: RingFixture,
+) -> String {
+    let mut step = Step {
+        fixture,
+        ..Default::default()
+    };
     let corner = |x: f64, z: f64| [x, 0.0, z];
     let (a, b, c, d) = (
         corner(RADIUS, 0.0),
@@ -450,6 +490,152 @@ fn cubic_ring_can_be_monotone_with_unordered_poles() {
     assert_bottom_ring(&step);
 }
 
+#[test]
+fn translated_cubic_rings_import_at_the_default_uncertainty() {
+    for rotation in [0.0, 0.37] {
+        for reversed in [false, true] {
+            assert_ring_fixture(
+                reversed,
+                RingFixture {
+                    translation: [1e6, -1e6, 1e6],
+                    rotation,
+                    ..RingFixture::default()
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn far_cubic_rings_import_at_the_declared_uncertainty() {
+    assert_ring_fixture(
+        true,
+        RingFixture {
+            translation: [1e7, -1e7, 1e7],
+            uncertainty: 1e-3,
+            ..RingFixture::default()
+        },
+    );
+}
+
+#[test]
+fn radius_offset_fits_within_the_default_uncertainty() {
+    assert_ring_fixture(
+        false,
+        RingFixture {
+            edge_radius: 2.000_000_05,
+            ..RingFixture::default()
+        },
+    );
+}
+
+#[test]
+fn radius_offset_fits_within_the_declared_uncertainty() {
+    assert_ring_fixture(
+        true,
+        RingFixture {
+            edge_radius: 2.000_002,
+            uncertainty: 1e-3,
+            ..RingFixture::default()
+        },
+    );
+}
+
+#[test]
+fn translated_ring_still_refuses_an_excursion_just_past_uncertainty() {
+    let poles = [[0.0, 0.0], [PI / 2.0, 1.1e-7], [PI, 0.0]];
+    let step = half_cylinder_fixture(
+        false,
+        Some(Spline {
+            poles: &poles,
+            degree: 1,
+            multiplicities: "2,1,2",
+            knots: "0.,1.,2.",
+        }),
+        RingFixture {
+            translation: [1e6, -1e6, 1e6],
+            rotation: 0.37,
+            ..RingFixture::default()
+        },
+    );
+    assert_uncertified_bottom_ring(&step, &mut Topology::new());
+}
+
+#[test]
+fn loose_carrier_uncertainty_does_not_admit_a_bad_trace() {
+    let axial = [[0.0, 0.0], [PI / 2.0, 1.05e-6], [PI, 0.0]];
+    // The detour returns through u = 0, but the remaining trace still
+    // reverses before reaching u = pi. Neither start gives a valid branch.
+    let wrong_branch = [
+        [0.0, 0.0],
+        [-PI / 2.0, 0.0],
+        [1.7, 0.0],
+        [0.9, 0.0],
+        [PI, 0.0],
+    ];
+    let backtrack = [[0.0, 0.0], [1.0, 0.0], [1.0 - 1e-8, 0.0], [PI, 0.0]];
+    for (poles, multiplicities, knots) in [
+        (axial.as_slice(), "2,1,2", "0.,1.,2."),
+        (wrong_branch.as_slice(), "2,1,1,1,2", "0.,1.,2.,3.,4."),
+        (backtrack.as_slice(), "2,1,1,2", "0.,1.,2.,3."),
+    ] {
+        let step = half_cylinder_fixture(
+            false,
+            Some(Spline {
+                poles,
+                degree: 1,
+                multiplicities,
+                knots,
+            }),
+            RingFixture {
+                edge_radius: 2.000_002,
+                uncertainty: 1e-3,
+                ..RingFixture::default()
+            },
+        );
+        assert_uncertified_bottom_ring(&step, &mut Topology::new());
+    }
+}
+
+fn assert_ring_fixture(reversed: bool, fixture: RingFixture) {
+    let tolerance = fixture.uncertainty;
+    let step = half_cylinder_fixture(reversed, None, fixture);
+    let mut topo = Topology::new();
+    let report = read_step_with_report(&step, &mut topo).unwrap();
+    assert_eq!(report.solids().len(), 1);
+    assert!(
+        report.diagnostics().is_empty(),
+        "{:?}",
+        report.diagnostics()
+    );
+    let solid = report.solids()[0];
+    let validation = validate_solid(&topo, solid).unwrap();
+    assert!(validation.is_valid(), "{:?}", validation.issues);
+    let wall = cylinder_face(&topo, solid);
+    let surface = topo.face(wall).unwrap().surface();
+    let mut rings = 0;
+    let mut max_gap = 0.0_f64;
+    for (id, forward, pcurve) in topo.pcurves_for_face(wall) {
+        let edge = topo.edge(id).unwrap();
+        let remus_topology::edge::EdgeCurve::Circle(circle) = edge.curve() else {
+            continue;
+        };
+        let (a, b) = edge.strict_domain().unwrap();
+        let (a, b) = if forward { (a, b) } else { (b, a) };
+        let (p, q) = (pcurve.t_start(), pcurve.t_end());
+        for i in 0..=32 {
+            let fraction = f64::from(i) / 32.0;
+            let uv = pcurve.evaluate((q - p).mul_add(fraction, p));
+            let point = surface.evaluate(uv.x(), uv.y()).unwrap();
+            let expected = circle.evaluate((b - a).mul_add(fraction, a));
+            max_gap = max_gap.max((point - expected).length());
+        }
+        rings += 1;
+    }
+    assert_eq!(rings, 2);
+    assert!(max_gap <= tolerance, "max pcurve residual {max_gap:.3e} mm");
+}
+
 fn assert_bottom_ring(step: &str) -> (f64, f64) {
     let mut topo = Topology::new();
     let report = read_step_with_report(step, &mut topo).unwrap();
@@ -562,24 +748,28 @@ fn narrow_detours_and_backtracking_are_refused_atomically() {
                 knots,
             }),
         );
-        // The fixture emits the bottom ring's pcurve before the top one's.
-        let (entity, _) = step
-            .lines()
-            .find_map(|line| line.split_once(" = PCURVE("))
-            .expect("bottom ring pcurve entity");
         let slots_before = topo.allocated_slot_count();
-        let error = read_step_with_report(&step, &mut topo).unwrap_err();
-        let IoError::ParseError { reason } = error else {
-            panic!("expected a derived trim parse error for {entity}, got {error}");
-        };
-        assert_eq!(
-            reason,
-            format!("PCURVE {entity} has no derived trim certified on its 3D edge")
-        );
+        assert_uncertified_bottom_ring(&step, &mut topo);
         assert!(topo.allocated_slot_count() > slots_before);
         assert_rolled_back(&image, &topo.to_image());
         assert_eq!(write_step(&topo, &[solid]).unwrap(), before);
     }
+}
+
+fn assert_uncertified_bottom_ring(step: &str, topo: &mut Topology) {
+    // The fixture emits the bottom ring's pcurve before the top one's.
+    let (entity, _) = step
+        .lines()
+        .find_map(|line| line.split_once(" = PCURVE("))
+        .expect("bottom ring pcurve entity");
+    let error = read_step_with_report(step, topo).unwrap_err();
+    let IoError::ParseError { reason } = error else {
+        panic!("expected a derived trim parse error for {entity}, got {error}");
+    };
+    assert_eq!(
+        reason,
+        format!("PCURVE {entity} has no derived trim certified on its 3D edge")
+    );
 }
 
 fn assert_rolled_back(before: &TopologyImage, after: &TopologyImage) {
