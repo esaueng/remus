@@ -474,109 +474,12 @@ fn relocate_seam(
     let Some((_, _, angle, a, b)) = best else {
         return Ok(false);
     };
-    cut_seam_at(
-        topo,
-        solid,
-        face,
-        seam,
-        &read.cylinder,
-        angle,
-        [a, b],
-        splits,
-    )
-}
-
-/// Re-cut, in place, the seam of cylinder face `face` of `solid` at the
-/// ruling through the projection of `toward` on its cylinder, splitting the
-/// rim arc each boundary chain crosses there. Returns whether the seam moved:
-/// `false` when the face has no single seam ruling, its loop is not one
-/// [`relocate_torn_seams`] reads, the seam already lies on that ruling, or a
-/// chain crosses the ruling other than once (nothing changed), or a later
-/// step declines after a rim arc was split (the split stays).
-///
-/// The seam carries no geometry, so every face's point set is unchanged
-/// either way; only where the parameter wraps (and so where a mesher puts a
-/// ruling of samples) moves. The boolean mesh fallback runs this on a
-/// private copy of an operand.
-///
-/// # Errors
-///
-/// Topology read errors.
-pub fn relocate_seam_toward(
-    topo: &mut Topology,
-    solid: SolidId,
-    face: FaceId,
-    toward: Point3,
-) -> Result<bool, OperationsError> {
-    let mut seams = Vec::new();
-    let mut uses: BTreeMap<EdgeId, usize> = BTreeMap::new();
-    for oe in topo.face_oriented_edges(face)? {
-        *uses.entry(oe.edge()).or_default() += 1;
-    }
-    for (edge, count) in uses {
-        if count == 2 && matches!(topo.edge(edge)?.curve(), EdgeCurve::Line) {
-            seams.push(edge);
-        }
-    }
-    let [seam] = seams.as_slice() else {
-        return Ok(false);
-    };
-    let seam = *seam;
-    let Some(read) = seam_loop(topo, face, seam)? else {
-        return Ok(false);
-    };
-    let angle = read.cylinder.project_point(toward).0;
-    if angle_gap(angle, read.old_angle) <= read.angular {
-        return Ok(false);
-    }
-    let a_options = crossings(topo, &read.cylinder, &read.a, angle, read.angular)?;
-    let b_options = crossings(topo, &read.cylinder, &read.b, angle, read.angular)?;
-    // The facing ends: the pair nearest each other along the axis.
-    let mut pair: Option<(f64, Crossing, Crossing)> = None;
-    for a in &a_options {
-        for b in &b_options {
-            let span = (a.height() - b.height()).abs();
-            if span > Tolerance::new().linear && pair.is_none_or(|(other, _, _)| span < other) {
-                pair = Some((span, *a, *b));
-            }
-        }
-    }
-    let Some((_, a, b)) = pair else {
-        return Ok(false);
-    };
-    let mut splits = Vec::new();
-    cut_seam_at(
-        topo,
-        solid,
-        face,
-        seam,
-        &read.cylinder,
-        angle,
-        [a, b],
-        &mut splits,
-    )
-}
-
-/// Make the crossings `[a, b]` of the ruling at `angle` vertices (splitting
-/// a rim arc where one runs through it) and re-cut the seam of `face`
-/// between them. `false` when a split or the re-read declines.
-#[allow(clippy::too_many_arguments)]
-fn cut_seam_at(
-    topo: &mut Topology,
-    solid: SolidId,
-    face: FaceId,
-    seam: EdgeId,
-    cylinder: &CylindricalSurface,
-    angle: f64,
-    [a, b]: [Crossing; 2],
-    splits: &mut SplitArcs,
-) -> Result<bool, OperationsError> {
     let mut ends = Vec::with_capacity(2);
     for crossing in [a, b] {
         ends.push(match crossing {
             Crossing::Vertex(vertex, _) => vertex,
             Crossing::Arc(arc, height) => {
-                let point = cylinder.evaluate(angle, height);
+                let point = read.cylinder.evaluate(angle, height);
                 let Some((pieces, cut)) = split_arc(topo, solid, arc, point)? else {
                     return Ok(false);
                 };

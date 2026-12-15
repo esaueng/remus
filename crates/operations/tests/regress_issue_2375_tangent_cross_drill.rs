@@ -29,6 +29,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
 use remus_math::context::{FallbackPolicy, OperationContext};
 use remus_math::mat::Mat4;
+use remus_math::surfaces::CylindricalSurface;
 use remus_math::vec::Point3;
 use remus_operations::OperationsError;
 use remus_operations::boolean::{
@@ -43,6 +44,7 @@ use remus_operations::transform::transform_solid;
 use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
 use remus_topology::compound::Compound;
+use remus_topology::face::FaceSurface;
 use remus_topology::solid::SolidId;
 
 use PointClassification::{Inside, Outside};
@@ -619,6 +621,262 @@ fn fallback_breakthrough_opens_the_slot_scaled_and_moved() {
                     let label = format!("scale {scale} frame {index} spin {spin} fallback {route}");
                     assert_true_connectivity(-1e-3, spin, scale, frame, &context, budget, &label);
                 }
+            }
+        }
+    }
+}
+
+/// A seam turned a hair off the floor (±1e-6, ±1e-5) neither tears the
+/// fallback's mesh nor changes its reading: the tunnel 1e-3 above the floor
+/// stays closed and watertight (as on `main`), and the 1e-3 breakthrough
+/// opens the slot (review of #2392: a ruling re-cut 2e-6 from the seam left
+/// an empty wire, 2e-5 from it free edges).
+#[test]
+fn seam_a_hair_off_the_floor_keeps_the_fallback_whole() {
+    for dz in [1e-3, -1e-3] {
+        for spin in [1e-6, -1e-6, 1e-5, -1e-5] {
+            for (route, context) in [
+                (
+                    "allowed",
+                    OperationContext::new()
+                        .with_fallback(FallbackPolicy::AllowApproximate { budget: 0.1 }),
+                ),
+                ("alone", approximate_only(0.1)),
+            ] {
+                let label = format!("dz {dz} spin {spin} fallback {route}");
+                assert_true_connectivity(dz, spin, 1.0, &[], &context, 0.1, &label);
+            }
+        }
+    }
+}
+
+/// A box `x ∈ [−10, 10]`, `y ∈ [y0, 10]`, `z ∈ [z0, z1]`.
+fn slab(topo: &mut Topology, y0: f64, z0: f64, z1: f64) -> SolidId {
+    let solid = make_box(topo, 20.0, 10.0 - y0, z1 - z0).unwrap();
+    place(topo, solid, &[Mat4::translation(-10.0, y0, z0)]);
+    solid
+}
+
+/// A radius-2 drill along `x` from `x0` over `length`, its axis at
+/// `(y, z) = (0, axis_z)`, turned about its own axis by `spin`.
+fn x_drill(topo: &mut Topology, x0: f64, length: f64, axis_z: f64, spin: f64) -> SolidId {
+    let drill = make_cylinder(topo, 2.0, length).unwrap();
+    place(
+        topo,
+        drill,
+        &[
+            Mat4::rotation_z(spin),
+            Mat4::rotation_y(FRAC_PI_2),
+            Mat4::translation(x0, 0.0, axis_z),
+        ],
+    );
+    drill
+}
+
+/// `blank − tool` under `context`, held to the true body's connectivity: a
+/// valid result whose mesh at `budget` is closed and manifold with Euler
+/// characteristic `euler`, material where `probes` say, and both operands
+/// as they were.
+#[allow(clippy::too_many_arguments)]
+fn assert_fallback_cut(
+    topo: &mut Topology,
+    blank: SolidId,
+    tool: SolidId,
+    context: &OperationContext,
+    budget: f64,
+    euler: i64,
+    probes: &[(Point3, PointClassification)],
+    label: &str,
+) {
+    let before = [blank, tool].map(|operand| solid_volume(topo, operand, 1e-3).unwrap());
+    let outcome = boolean_with_context(topo, BooleanOp::Cut, blank, tool, context)
+        .unwrap_or_else(|e| panic!("{label}: {e}"));
+    for (operand, volume) in [blank, tool].into_iter().zip(before) {
+        assert!(validate_solid(topo, operand).unwrap().is_valid(), "{label}");
+        let after = solid_volume(topo, operand, 1e-3).unwrap();
+        assert!(
+            (after - volume).abs() <= 1e-9 * volume,
+            "{label}: operand volume {after}, was {volume}"
+        );
+    }
+    let solid = outcome.solid;
+    let report = validate_solid(topo, solid).unwrap();
+    assert!(report.is_valid(), "{label}: validation {report:?}");
+    let quality = welded_mesh_quality(&tessellate_solid(topo, solid, budget).unwrap());
+    assert!(quality.is_watertight(), "{label}: {quality:?}");
+    assert_eq!(quality.euler_characteristic, euler, "{label}: {quality:?}");
+    let options = ClassifyOptions::default();
+    for &(point, want) in probes {
+        let got = classify_point(topo, solid, point, &options).unwrap();
+        assert_eq!(got, want, "{label}: classify {point:?}");
+    }
+}
+
+fn fallback_routes(budget: f64) -> [(&'static str, OperationContext); 2] {
+    [
+        (
+            "allowed",
+            OperationContext::new().with_fallback(FallbackPolicy::AllowApproximate { budget }),
+        ),
+        ("alone", approximate_only(budget)),
+    ]
+}
+
+/// A drill breaking 1e-3 through a box's floor beside a side it stands
+/// 5e-4 inside of: the nearer stand-off does not hide the breakthrough, and
+/// the slot opens with the thin side wall kept (review of #2392: the side,
+/// nearer the drill, took the one re-cut seam and the tunnel stayed shut).
+#[test]
+fn a_side_the_drill_stands_off_does_not_hide_the_floor_breakthrough() {
+    for spin in [0.0, 0.3, 1.0] {
+        for (route, context) in fallback_routes(0.1) {
+            let label = format!("spin {spin} fallback {route}");
+            let mut topo = Topology::new();
+            let blank = slab(&mut topo, -2.0005, 0.0, 5.0);
+            let drill = x_drill(&mut topo, -20.0, 40.0, 1.999, spin);
+            let probes = [
+                (Point3::new(0.0, 0.0, 5e-4), Outside),
+                (Point3::new(0.0, 0.0, 1.999), Outside),
+                (Point3::new(0.0, -2.0003, 1.999), Inside),
+                (Point3::new(0.0, 5.0, 1.0), Inside),
+                (Point3::new(0.0, 0.0, 4.5), Inside),
+            ];
+            assert_fallback_cut(&mut topo, blank, drill, &context, 0.1, 2, &probes, &label);
+        }
+    }
+}
+
+/// A stepped block whose upper side's plane (`y = −1.95`) the drill
+/// crosses, though the drill never reaches that finite face (it stands at
+/// `z ≥ 3`, where the drill is under 1.73 wide): the floor breakthrough
+/// still opens its slot.
+#[test]
+fn a_side_plane_crossed_off_its_face_does_not_hide_the_floor_breakthrough() {
+    for spin in [0.0, 0.3, 1.0] {
+        for (route, context) in fallback_routes(0.1) {
+            let label = format!("spin {spin} fallback {route}");
+            let mut topo = Topology::new();
+            let lower = slab(&mut topo, -5.0, 0.0, 3.0);
+            let upper = slab(&mut topo, -1.95, 3.0, 5.0);
+            let blank = boolean(&mut topo, BooleanOp::Fuse, lower, upper).unwrap();
+            let drill = x_drill(&mut topo, -20.0, 40.0, 1.999, spin);
+            let probes = [
+                (Point3::new(0.0, 0.0, 5e-4), Outside),
+                (Point3::new(0.0, -3.0, 1.0), Inside),
+                (Point3::new(0.0, -1.9, 4.0), Inside),
+                (Point3::new(0.0, -3.0, 4.0), Outside),
+            ];
+            assert_fallback_cut(&mut topo, blank, drill, &context, 0.1, 2, &probes, &label);
+        }
+    }
+}
+
+/// A slab the drill breaks through both faces of, by 1e-3 at the floor and
+/// 2e-3 at the ceiling, with the drill's ends inside the slab: both slots
+/// open into one window through the slab (Euler characteristic 0), not a
+/// blind pocket (2) or a sealed void.
+#[test]
+fn a_drill_through_floor_and_ceiling_opens_both() {
+    for spin in [0.0, 0.3, FRAC_PI_2, 2.5] {
+        for (route, context) in fallback_routes(0.1) {
+            let label = format!("spin {spin} fallback {route}");
+            let mut topo = Topology::new();
+            let blank = slab(&mut topo, -10.0, 0.0, 3.997);
+            let drill = x_drill(&mut topo, -5.0, 10.0, 1.999, spin);
+            let probes = [
+                (Point3::new(0.0, 0.0, 5e-4), Outside),
+                (Point3::new(0.0, 0.0, 3.9965), Outside),
+                (Point3::new(0.0, 0.0, 1.999), Outside),
+                (Point3::new(0.0, 3.0, 1.0), Inside),
+                (Point3::new(8.0, 0.0, 2.0), Inside),
+            ];
+            assert_fallback_cut(&mut topo, blank, drill, &context, 0.1, 0, &probes, &label);
+        }
+    }
+}
+
+/// A drill ending inside a block, 1e-3 through its floor: a blind slot
+/// between the drill's ends (the ruling runs on through the drill's end
+/// caps).
+#[test]
+fn a_short_drill_opens_a_blind_slot() {
+    for spin in [0.0, 0.3, 2.5] {
+        for (route, context) in fallback_routes(0.1) {
+            let label = format!("spin {spin} fallback {route}");
+            let mut topo = Topology::new();
+            let blank = slab(&mut topo, -10.0, 0.0, 5.0);
+            let drill = x_drill(&mut topo, -5.0, 10.0, 1.999, spin);
+            let probes = [
+                (Point3::new(0.0, 0.0, 5e-4), Outside),
+                (Point3::new(0.0, 0.0, 1.999), Outside),
+                (Point3::new(8.0, 0.0, 5e-4), Inside),
+                (Point3::new(0.0, 3.0, 1.0), Inside),
+            ];
+            assert_fallback_cut(&mut topo, blank, drill, &context, 0.1, 2, &probes, &label);
+        }
+    }
+}
+
+/// Re-anchor every cylinder face of `solid` on its own axis `along` from
+/// where it was (the frame and the wall unchanged; parameters on it shift,
+/// so its stored pcurves are dropped).
+fn shift_parameter_origin(topo: &mut Topology, solid: SolidId, along: f64) {
+    for face in remus_topology::explorer::solid_faces(topo, solid).unwrap() {
+        let FaceSurface::Cylinder(cylinder) = topo.face(face).unwrap().surface().clone() else {
+            continue;
+        };
+        let moved = CylindricalSurface::with_ref_dir(
+            cylinder.origin() + cylinder.axis() * along,
+            cylinder.axis(),
+            cylinder.radius(),
+            cylinder.x_axis(),
+        )
+        .unwrap();
+        let stale: Vec<_> = topo
+            .pcurves_for_face(face)
+            .into_iter()
+            .map(|(edge, forward, _)| (edge, forward))
+            .collect();
+        for (edge, forward) in stale {
+            topo.remove_pcurve_oriented(edge, face, forward).unwrap();
+        }
+        topo.face_mut(face)
+            .unwrap()
+            .set_surface(FaceSurface::Cylinder(moved));
+    }
+}
+
+/// A drill tilted 5e-10 off the floor's plane breaking 1e-3 through it,
+/// its cylinder anchored where it stands and 2e6 back along its axis: the
+/// breakthrough is read where the wall is, so the slot opens either way
+/// (review of #2392: read at the far anchor, the tilt moved the wall 1e-3
+/// and the slot stayed shut).
+#[test]
+fn a_tilted_drill_reads_its_breakthrough_where_the_wall_is() {
+    for along in [0.0, -1_999_980.0, 1_999_980.0] {
+        for tilt in [5e-10, -5e-10] {
+            for (route, context) in fallback_routes(0.1) {
+                let label = format!("anchor {along} tilt {tilt} fallback {route}");
+                let mut topo = Topology::new();
+                let puck = make_cylinder(&mut topo, 10.0, 5.0).unwrap();
+                let drill = make_cylinder(&mut topo, 2.0, 40.0).unwrap();
+                place(
+                    &mut topo,
+                    drill,
+                    &[
+                        Mat4::rotation_z(0.3),
+                        Mat4::rotation_y(FRAC_PI_2 + tilt),
+                        Mat4::translation(-20.0, 0.0, 1.999),
+                    ],
+                );
+                shift_parameter_origin(&mut topo, drill, along);
+                let probes = [
+                    (Point3::new(0.0, 0.0, 5e-4), Outside),
+                    (Point3::new(0.0, 0.0, 1.999), Outside),
+                    (Point3::new(0.0, 3.0, 1.0), Inside),
+                    (Point3::new(5.0, 0.0, 4.2), Inside),
+                ];
+                assert_fallback_cut(&mut topo, puck, drill, &context, 0.1, 2, &probes, &label);
             }
         }
     }
