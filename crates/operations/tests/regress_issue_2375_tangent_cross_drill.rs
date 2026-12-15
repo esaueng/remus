@@ -771,6 +771,149 @@ fn union_of_walls_touching_from_outside_is_refused_once_joined_elsewhere() {
     }
 }
 
+/// A body elsewhere on one of the walls, or hovering beside one, fused to
+/// the bar: the radius-10 cylinder coaxial with the bar past its end
+/// (`x` from 40 to 50), and boxes 0.01 off the bar's wall, off the drill's
+/// and off the bar's wall 1.1 from the point. With the block joining the
+/// bar and drill, the union touches itself whatever else is in it: refused
+/// on every route, the mesh fallback alone included (it came back as two
+/// closed pieces on `c07fe509`, the extra body counted as the second
+/// sector). Without the block, the three bodies stay apart, exact and
+/// through the fallback alone (review of #2383, round 3).
+#[test]
+fn a_body_elsewhere_on_a_wall_does_not_hide_the_pinch() {
+    type Extra = fn(&mut Topology) -> SolidId;
+    let remote: Extra = |topo| {
+        let cylinder = make_cylinder(topo, 10.0, 10.0).unwrap();
+        place(
+            topo,
+            cylinder,
+            &[
+                Mat4::rotation_y(FRAC_PI_2),
+                Mat4::translation(40.0, 0.0, 0.0),
+            ],
+        );
+        cylinder
+    };
+    let off_bar: Extra = |topo| {
+        let cube = make_box(topo, 0.5, 0.5, 0.5).unwrap();
+        place(topo, cube, &[Mat4::translation(4.75, 10.01, -0.25)]);
+        cube
+    };
+    let off_drill: Extra = |topo| {
+        let cube = make_box(topo, 0.5, 0.5, 0.5).unwrap();
+        place(topo, cube, &[Mat4::translation(7.01, 16.75, -0.25)]);
+        cube
+    };
+    let beside_the_point: Extra = |topo| {
+        let slab = make_box(topo, 0.2, 0.05, 0.2).unwrap();
+        place(topo, slab, &[Mat4::translation(-1.3, 10.01, -0.1)]);
+        slab
+    };
+    let separate = bar_volume() + PI * 49.0 * 60.0;
+    for (label, extra, volume, point) in [
+        (
+            "coaxial cylinder past the bar",
+            remote,
+            PI * 100.0 * 10.0,
+            Point3::new(45.0, 0.0, 0.0),
+        ),
+        (
+            "box off the bar",
+            off_bar,
+            0.125,
+            Point3::new(5.0, 10.25, 0.0),
+        ),
+        (
+            "box off the drill",
+            off_drill,
+            0.125,
+            Point3::new(7.25, 17.0, 0.0),
+        ),
+        (
+            "slab beside the point",
+            beside_the_point,
+            0.002,
+            Point3::new(-1.2, 10.035, 0.0),
+        ),
+    ] {
+        let mut topo = Topology::new();
+        let block = make_box(&mut topo, 24.0, 16.0, 12.0).unwrap();
+        place(&mut topo, block, &[Mat4::translation(-12.0, 4.0, 4.0)]);
+        let (bar, drill) = bar_and_outer_drill(&mut topo, Some(block));
+        let other = extra(&mut topo);
+        let bar = boolean(&mut topo, BooleanOp::Fuse, bar, other).unwrap();
+        assert_refused(&mut topo, BooleanOp::Fuse, bar, drill, label);
+        let before = live_counts(&topo);
+        let mesh = boolean_with_context(
+            &mut topo,
+            BooleanOp::Fuse,
+            bar,
+            drill,
+            &approximate_only(0.02),
+        );
+        assert!(
+            matches!(mesh, Err(OperationsError::NonManifoldResult)),
+            "{label}, bridged: the mesh fallback must refuse, got {:?}",
+            mesh.map(|o| o.quality)
+        );
+        assert_eq!(live_counts(&topo), before, "{label}: the arena changed");
+
+        // Without the block: three bodies, exact and through the fallback.
+        let expected = separate + volume;
+        let probes = [
+            (Point3::new(0.0, 5.0, 0.0), Inside),
+            (Point3::new(0.0, 17.0, 0.0), Inside),
+            (point, Inside),
+            (Point3::new(0.0, 9.9, 3.0), Outside),
+        ];
+        let options = ClassifyOptions::default();
+        for (context, exact) in [(exact_only(), true), (approximate_only(0.02), false)] {
+            let mut topo = Topology::new();
+            let (bar, drill) = bar_and_outer_drill(&mut topo, None);
+            let other = extra(&mut topo);
+            let bar = boolean(&mut topo, BooleanOp::Fuse, bar, other).unwrap();
+            let outcome = boolean_with_context(&mut topo, BooleanOp::Fuse, bar, drill, &context)
+                .unwrap_or_else(|e| panic!("{label}, exact {exact}: {e}"));
+            let got = solid_volume(&topo, outcome.solid, 1e-3).unwrap();
+            if exact {
+                assert_eq!(outcome.quality, BooleanQuality::Exact, "{label}");
+                let report = validate_solid(&topo, outcome.solid).unwrap();
+                assert!(report.is_valid(), "{label}: validation {report:?}");
+                assert!(
+                    (got - expected).abs() <= 1e-6 * expected,
+                    "{label}: volume {got:.9}, closed form {expected:.9}"
+                );
+            } else {
+                assert!(
+                    matches!(outcome.quality, BooleanQuality::Approximate { .. }),
+                    "{label}, mesh: {:?}",
+                    outcome.quality
+                );
+                let area = solid_surface_area(&topo, outcome.solid, 1e-3).unwrap();
+                assert!(
+                    (got - expected).abs() <= 0.02 * area,
+                    "{label}, mesh: volume {got:.6}, closed form {expected:.6}"
+                );
+            }
+            let mesh = tessellate_solid(&topo, outcome.solid, 0.02).unwrap();
+            let quality = welded_mesh_quality(&mesh);
+            assert!(
+                quality.is_watertight(),
+                "{label}, exact {exact}: {quality:?}"
+            );
+            assert_eq!(
+                quality.euler_characteristic, 6,
+                "{label}, exact {exact}: three closed pieces"
+            );
+            for &(at, want) in &probes {
+                let got = classify_point(&topo, outcome.solid, at, &options).unwrap();
+                assert_eq!(got, want, "{label}, exact {exact}: classify {at:?}");
+            }
+        }
+    }
+}
+
 fn region_volumes(topo: &Topology, result: &BooleanRegionsResult) -> Vec<f64> {
     result
         .regions

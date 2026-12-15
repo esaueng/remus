@@ -1037,40 +1037,66 @@ fn face_pieces(topo: &Topology, faces: &[FaceId]) -> Vec<usize> {
 /// of the point (3.5e-4 short for the bar less the drill at a hundredth of
 /// the K10 scale, 5e-3 for the drill less the bar at full scale).
 ///
-/// Returns the number of distinct pieces, or `None` when no wall face was
-/// measured.
+/// Returns, for each distinct piece, which of the two walls it holds faces
+/// on, or `None` when no wall face was measured.
 fn pieces_at_contact(
     topo: &Topology,
     faces: &[FaceId],
     pieces: &[usize],
     point: Point3,
-    on_wall: impl Fn(usize, FaceId) -> bool,
+    on_wall: impl Fn(FaceId) -> [bool; 2],
     margin: f64,
-) -> Option<usize> {
-    let distances: Vec<(usize, f64)> = faces
+) -> Option<Vec<[bool; 2]>> {
+    let distances: Vec<(usize, [bool; 2], f64)> = faces
         .iter()
         .enumerate()
-        .filter(|&(index, &face)| on_wall(index, face))
         .filter_map(|(index, &face)| {
+            let on = on_wall(face);
+            if !(on[0] || on[1]) {
+                return None;
+            }
             match remus_check::distance::point_to_face(topo, point, face) {
-                Ok(Some((distance, _))) => Some((index, distance)),
+                Ok(Some((distance, _))) => Some((index, on, distance)),
                 _ => None,
             }
         })
         .collect();
     let nearest = distances
         .iter()
-        .map(|&(_, distance)| distance)
+        .map(|&(_, _, distance)| distance)
         .reduce(f64::min)?;
     let reach = nearest + nearest.max(margin);
-    let mut met: Vec<usize> = distances
-        .iter()
-        .filter(|&&(_, distance)| distance <= reach)
-        .map(|&(index, _)| pieces[index])
-        .collect();
-    met.compact_sort_unstable();
-    met.dedup();
-    Some(met.len())
+    Some(held_walls(
+        distances
+            .iter()
+            .filter(|&&(_, _, distance)| distance <= reach)
+            .map(|&(index, on, _)| (pieces[index], on)),
+    ))
+}
+
+/// For each distinct piece among `faces` (piece, walls the face lies on),
+/// the walls it holds faces on.
+fn held_walls(faces: impl Iterator<Item = (usize, [bool; 2])>) -> Vec<[bool; 2]> {
+    let mut held: Vec<(usize, [bool; 2])> = Vec::new();
+    for (piece, on) in faces {
+        match held.iter_mut().find(|(known, _)| *known == piece) {
+            Some((_, walls)) => {
+                walls[0] |= on[0];
+                walls[1] |= on[1];
+            }
+            None => held.push((piece, on)),
+        }
+    }
+    held.into_iter().map(|(_, walls)| walls).collect()
+}
+
+/// Whether, where two walls touch from outside (no sector of material
+/// lies in both operands), one piece holds faces on both: each sector is
+/// bounded by one wall, so such a piece holds both sectors, however many
+/// other pieces take part (a lump beside one wall, or another body on the
+/// same carrier).
+fn one_piece_on_both_walls(pinch: Pinch, held: &[[bool; 2]]) -> bool {
+    !pinch.overlap && held.iter().any(|walls| walls[0] && walls[1])
 }
 
 /// Whether a result whose material about a contact is `pinch`, with `met`
@@ -1150,17 +1176,21 @@ pub(super) fn result_touches_itself_at_a_point(
                     continue;
                 }
                 let pieces = pieces.get_or_insert_with(|| face_pieces(topo, result_faces));
-                let on_wall = |_: usize, face: FaceId| {
-                    topo.face(face).is_ok_and(|face| {
-                        wall_a.carries(face.surface(), tol) || wall_b.carries(face.surface(), tol)
+                let on_wall = |face: FaceId| {
+                    topo.face(face).map_or([false; 2], |face| {
+                        [
+                            wall_a.carries(face.surface(), tol),
+                            wall_b.carries(face.surface(), tol),
+                        ]
                     })
                 };
-                let Some(met) =
+                let Some(held) =
                     pieces_at_contact(topo, result_faces, pieces, contact.point, on_wall, margin)
                 else {
                     continue;
                 };
-                if touches_itself(pinch, met) {
+                let met = held.len();
+                if touches_itself(pinch, met) || one_piece_on_both_walls(pinch, &held) {
                     log::debug!(
                         "boolean result touches itself at the tangent point {:?} \
                          ({} sectors of material, {met} pieces reach it)",
@@ -1187,6 +1217,27 @@ fn face_vertices(topo: &Topology, face: FaceId) -> Result<Vec<Point3>, crate::Op
         }
     }
     Ok(points)
+}
+
+/// Distance from `point` to a mesh face with vertices `points`: the
+/// triangle's own distance where it is one (every face the mesh fallback
+/// builds is), else the nearest vertex's, which is never less.
+fn distance_to_face(points: &[Point3], point: Point3) -> f64 {
+    let mut corners: Vec<Point3> = Vec::with_capacity(3);
+    for &vertex in points {
+        if !corners.contains(&vertex) {
+            corners.push(vertex);
+        }
+    }
+    if let [a, b, c] = corners[..] {
+        let foot = crate::mesh_boolean::closest_point_on_triangle(point, a, b, c);
+        return (point - foot).length();
+    }
+    corners
+        .iter()
+        .map(|&vertex| (point - vertex).length())
+        .reduce(f64::min)
+        .unwrap_or(f64::INFINITY)
 }
 
 /// Whether one of `contacts` makes any result touch itself, however its
@@ -1237,8 +1288,18 @@ fn centroid(points: &[Point3]) -> Option<Point3> {
 /// the bar is two such pieces and is kept; the bar less the drill is one and
 /// is refused, as are a cut grazing a floor, the bar and drill fused where a
 /// block joins them elsewhere, and any result where the material is one
-/// sector. A lump running along both walls, each clear of the other (or,
-/// at an outside touch, along either), is read as a piece of the contact.
+/// sector.
+///
+/// Only wall faces about the point take part: within a chord of the larger
+/// cylinder at this deflection (`2 √(2 r δ)`, the length of a mesh facet
+/// there) of the farther wall's nearest face, so another body on a wall's
+/// carrier elsewhere (a coaxial cylinder past the bar's end) is no piece of
+/// the contact. Where the walls touch from outside, each sector is bounded
+/// by one wall, so a piece holding faces on both holds two sectors, and is
+/// refused however many other pieces take part (a lump hovering beside
+/// either wall). Where the operands overlap, a lump about the point running
+/// along both walls, each clear of the other, is read as a piece of the
+/// contact.
 ///
 /// # Errors
 ///
@@ -1261,8 +1322,9 @@ pub(super) fn mesh_result_touches_itself(
         vertices.push(face_vertices(topo, face)?);
     }
     for contact in contacts {
-        // Per piece, whether it holds a face on each wall clear of the other.
-        let mut holds: Vec<(usize, [bool; 2])> = Vec::new();
+        // Each face: its piece, the walls it lies on clear of the other, and
+        // its distance from the point.
+        let mut read = Vec::with_capacity(faces.len());
         for (index, points) in vertices.iter().enumerate() {
             let on_wall = contact
                 .walls
@@ -1271,19 +1333,44 @@ pub(super) fn mesh_result_touches_itself(
                 .walls
                 .map(|wall| centroid(points).is_some_and(|middle| wall.distance(middle) > slack));
             let on = [on_wall[0] && clear[1], on_wall[1] && clear[0]];
-            match holds.iter_mut().find(|(piece, _)| *piece == pieces[index]) {
-                Some((_, known)) => {
-                    known[0] |= on[0];
-                    known[1] |= on[1];
-                }
-                None => holds.push((pieces[index], on)),
+            if on[0] || on[1] {
+                read.push((pieces[index], on, distance_to_face(points, contact.point)));
             }
         }
-        // Where the operands overlap, every sector of material is bounded by
-        // both walls; where they touch from outside, each by one.
-        let met = holds
+        // Only the wall faces about the point: within a chord of the
+        // coarsest wall at this deflection of the farther wall's nearest
+        // face. A body elsewhere on a wall's carrier (a coaxial cylinder
+        // past the bar's end) is no piece of the contact.
+        let radius = contact
+            .walls
             .iter()
-            .filter(|(_, on)| {
+            .filter_map(|wall| match *wall {
+                Wall::Cylinder { radius, .. } => Some(radius),
+                Wall::Plane { .. } => None,
+            })
+            .reduce(f64::max);
+        let chord = radius.map_or(f64::INFINITY, |radius| 2.0 * (2.0 * radius * slack).sqrt());
+        let nearest = [0, 1].map(|wall| {
+            read.iter()
+                .filter(|(_, on, _)| on[wall])
+                .map(|&(_, _, distance)| distance)
+                .reduce(f64::min)
+        });
+        let Some(farther) = nearest.iter().flatten().copied().reduce(f64::max) else {
+            continue;
+        };
+        let reach = farther + chord;
+        let held = held_walls(
+            read.iter()
+                .filter(|&&(_, _, distance)| distance <= reach)
+                .map(|&(piece, on, _)| (piece, on)),
+        );
+        // Where the operands overlap at the contact, every sector of
+        // material is bounded by both walls; where they touch from outside,
+        // each by one, and a piece on both holds two.
+        let met = held
+            .iter()
+            .filter(|on| {
                 if contact.pinch.overlap {
                     on[0] && on[1]
                 } else {
@@ -1291,10 +1378,10 @@ pub(super) fn mesh_result_touches_itself(
                 }
             })
             .count();
-        if touches_itself(contact.pinch, met) {
+        if touches_itself(contact.pinch, met) || one_piece_on_both_walls(contact.pinch, &held) {
             log::debug!(
                 "mesh boolean result touches itself at {:?} ({} sectors of material, {met} \
-                 pieces hold faces on both walls)",
+                 pieces take part)",
                 contact.point,
                 contact.pinch.inside,
             );
