@@ -558,7 +558,7 @@ fn loft_with_rim_storage(seam: f64, reverse: [bool; 2]) -> (Topology, SolidId) {
 
 // Multiplying an entire row by a constant reparameterizes each straight
 // generator without changing the section circles or their outward normals.
-fn scale_loft_rows(topo: &mut Topology, solid: SolidId, factors: [f64; 2]) {
+fn scale_loft_rows(topo: &mut Topology, solid: SolidId, factors: [f64; 2], shift: f64) {
     for id in solid_faces(topo, solid).unwrap() {
         let FaceSurface::Nurbs(s) = topo.face(id).unwrap().surface() else {
             continue;
@@ -573,11 +573,14 @@ fn scale_loft_rows(topo: &mut Topology, solid: SolidId, factors: [f64; 2]) {
             s.degree_u(),
             s.degree_v(),
             s.knots_u().to_vec(),
-            s.knots_v().to_vec(),
+            s.knots_v().iter().map(|k| k + shift).collect(),
             s.control_points().to_vec(),
             weights,
         )
         .unwrap();
+        for (&k, &shifted) in s.knots_v().iter().zip(reparameterized.knots_v()) {
+            assert_eq!((shifted - shift).to_bits(), k.to_bits());
+        }
         topo.face_mut(id)
             .unwrap()
             .set_surface(FaceSurface::Nurbs(reparameterized));
@@ -586,14 +589,53 @@ fn scale_loft_rows(topo: &mut Topology, solid: SolidId, factors: [f64; 2]) {
     panic!("missing loft band")
 }
 
+// Only the stored trim changes. Keep the seam vertex and the carrier fixed.
+fn offset_lower_trim(topo: &mut Topology, solid: SolidId) {
+    for id in remus_topology::explorer::solid_edges(topo, solid).unwrap() {
+        let edge = topo.edge_mut(id).unwrap();
+        let EdgeCurve::Circle(circle) = edge.curve() else {
+            continue;
+        };
+        if circle.center().z() > 0. {
+            continue;
+        }
+        let offset = Circle3D::with_axes(
+            circle.center(),
+            circle.normal(),
+            circle.radius() + 5e-7,
+            circle.u_axis(),
+            circle.v_axis(),
+        )
+        .unwrap();
+        let trim = edge.trim();
+        edge.set_curve(EdgeCurve::Circle(offset));
+        edge.set_trim(trim);
+        edge.set_tolerance(Some(1e-6)).unwrap();
+        let vertex = edge.start();
+        topo.vertex_mut(vertex)
+            .unwrap()
+            .set_tolerance(1e-6)
+            .unwrap();
+        return;
+    }
+    panic!("missing lower trim")
+}
+
 fn check_tapered_loft(seam: f64, factors: Option<[f64; 2]>) {
+    check_loft_variant(seam, factors, 0., false);
+}
+
+fn check_loft_variant(seam: f64, factors: Option<[f64; 2]>, shift: f64, offset_trim: bool) {
     let expected = PI * (1. + 0.8 + 0.64) / 3.;
     let deflection = 0.002;
     let mut control = None;
     for reverse in [[false, false], [false, true], [true, false], [true, true]] {
         let (mut topo, solid) = loft_with_rim_storage(seam, reverse);
         if let Some(weights) = factors {
-            scale_loft_rows(&mut topo, solid, weights);
+            scale_loft_rows(&mut topo, solid, weights, shift);
+        }
+        if offset_trim {
+            offset_lower_trim(&mut topo, solid);
         }
         let report = validate_solid(&topo, solid).unwrap();
         assert!(report.is_valid(), "{report:?}");
@@ -629,7 +671,7 @@ fn check_tapered_loft(seam: f64, factors: Option<[f64; 2]>) {
             }
         }
         let case = format!(
-            "seam {seam}, reversed {reverse:?}, weights {factors:?}, volume {volume}, mesh {signed}, gap {gap}"
+            "seam {seam}, reversed {reverse:?}, weights {factors:?}, shift {shift}, offset {offset_trim}, volume {volume}, mesh {signed}, gap {gap}"
         );
         assert_eq!(
             (inward, census.boundary_edges, census.non_manifold_edges),
@@ -669,5 +711,23 @@ fn weighted_loft_aligns_rims_with_interior_rows() {
 fn weighted_loft_aligns_shifted_seam_with_interior_rows() {
     for factors in [[1., 2.], [3., 1.]] {
         check_tapered_loft(0.37, Some(factors));
+    }
+}
+
+#[test]
+fn weighted_loft_recovers_stations_at_far_knot_origins() {
+    for seam in [0., 0.37] {
+        for shift in [1e9, -1e9] {
+            check_loft_variant(seam, Some([1.25, 1.]), shift, false);
+        }
+    }
+}
+
+#[test]
+fn weighted_loft_recovers_stations_within_trim_tolerance() {
+    for seam in [0., 0.37] {
+        for shift in [0., 1e9] {
+            check_loft_variant(seam, Some([1.25, 1.]), shift, true);
+        }
     }
 }
