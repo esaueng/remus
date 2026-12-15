@@ -818,3 +818,133 @@ fn inset_loft_at_volume_resolution_uses_the_common_disk_boundary() {
             .any(|&p| p.z() == 0. && ((p - ORIGIN).length() - 0.9982).abs() < 1e-12)
     );
 }
+
+// Directed closure alone cannot detect an overlapping cap fan. Measure all
+// three face orientations and the signed volume about the translated origin.
+fn check_refined_rim(
+    delta: f64,
+    deflection: f64,
+    shift: f64,
+    seam: f64,
+    reverse: [bool; 2],
+) -> usize {
+    let (mut topo, solid) = loft_with_rim_storage(seam, reverse);
+    scale_loft_rows(&mut topo, solid, [1., 1.25], 0.);
+    offset_lower_trim(&mut topo, solid, delta, 0.0019);
+    if shift != 0. {
+        remus_operations::transform::transform_solid(
+            &mut topo,
+            solid,
+            &remus_math::mat::Mat4::translation(shift, shift, 0.),
+        )
+        .unwrap();
+    }
+    let report = validate_solid(&topo, solid).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+    let center = Point3::new(shift, shift, 0.);
+    let mesh = tessellate_solid(&topo, solid, deflection).unwrap();
+    let census = remus_operations::tessellate::edge_census(&mesh);
+    assert_eq!((census.boundary_edges, census.non_manifold_edges), (0, 0));
+    let mut signed = 0.;
+    let mut inverted = [0; 3];
+    let mut counts = [0; 3];
+    let mut chord_gap = 0_f64;
+    let mut midpoint_gap = 0_f64;
+    let mut chords = 0;
+    for tri in mesh.indices.chunks_exact(3) {
+        let [a, b, c] = [0, 1, 2].map(|i| mesh.positions[tri[i] as usize] - center);
+        let normal = (b - a).cross(c - a);
+        signed += a.dot(b.cross(c)) / 6.;
+        let (face, out) =
+            if a.z().to_bits() == b.z().to_bits() && a.z().to_bits() == c.z().to_bits() {
+                if a.z() == 0. { (0, -Z) } else { (1, Z) }
+            } else {
+                for (x, y) in [(a, b), (b, c), (c, a)] {
+                    if x.z().to_bits() == y.z().to_bits()
+                        && (x.z() == 0. || x.z().to_bits() == 1_f64.to_bits())
+                    {
+                        chords += usize::from(x.z() == 0.);
+                        let axis = Vec3::new(0.2, 0., 1.) * x.z();
+                        let radius = 1. - 0.2 * x.z();
+                        let start = x - axis;
+                        let step = y - x;
+                        // The pinned seam changes the minimum-radius station.
+                        // Check the whole chord, including both endpoints.
+                        let t = (-start.dot(step) / step.length_squared()).clamp(0., 1.);
+                        let gap = |f| ((start + step * f).length() - radius).abs();
+                        chord_gap = chord_gap.max(gap(0.)).max(gap(1.)).max(gap(t));
+                        midpoint_gap = midpoint_gap.max(gap(0.5));
+                    }
+                }
+                let p = (a + b + c) * (1. / 3.);
+                (2, p - Vec3::new(0.2, 0., 1.) * p.z())
+            };
+        counts[face] += 1;
+        inverted[face] += usize::from(normal.dot(out) <= 0.);
+    }
+    let volume = solid_volume(&topo, solid, deflection).unwrap();
+    let case = format!(
+        "{delta} at {shift}, d={deflection}, seam={seam}, reversed={reverse:?}, chords={chords}, gap={chord_gap}, mid={midpoint_gap}, mesh={signed}, volume={volume}, inverted={inverted:?}"
+    );
+    assert_eq!(inverted, [0; 3], "{case}");
+    assert!(counts.into_iter().all(|n| n > 0), "{case}");
+    assert!(
+        chords > 0 && chord_gap <= deflection && midpoint_gap <= deflection,
+        "{case}"
+    );
+    let exact = PI * (1. + 0.8 + 0.64) / 3.;
+    assert!(
+        (signed - exact).abs() <= PI * deflection * (1.8 + deflection),
+        "{case}"
+    );
+    assert!((volume - exact).abs() < 0.001, "{case}");
+    chords
+}
+
+#[test]
+fn refined_rim_outward_offset_and_sag_have_opposite_signs() {
+    let n = check_refined_rim(0.0018, 0.001_800_000_1, 0., 0., [false; 2]);
+    assert_eq!(n, 53);
+    for reverse in [[true, false], [false, true], [true, true]] {
+        assert_eq!(
+            check_refined_rim(0.00179, 0.001_800_000_1, 0., 0.37, reverse),
+            53
+        );
+    }
+}
+
+#[test]
+fn refined_rim_translated_inset_has_outward_caps() {
+    use remus_operations::tessellate::{
+        disable_face_mesh_cache, disable_mesh_reuse, enable_face_mesh_cache, enable_mesh_reuse,
+        face_mesh_cache_stats, mesh_reuse_stats,
+    };
+    enable_mesh_reuse();
+    enable_face_mesh_cache();
+    for (shift, seam, reverse) in [
+        (1_000_000.1, 0., [false; 2]),
+        (-1_000_000.1, 0.37, [true, false]),
+        (1_000_000.1, 0.37, [false, true]),
+        (0., 0.37, [true; 2]),
+    ] {
+        for _ in 0..2 {
+            assert_eq!(check_refined_rim(-0.0018, 0.002, shift, seam, reverse), 158);
+        }
+    }
+    assert!(mesh_reuse_stats().unwrap().boundary_hits >= 4);
+    assert!(face_mesh_cache_stats().unwrap().exact_hits >= 4);
+    disable_face_mesh_cache();
+    disable_mesh_reuse();
+}
+
+#[test]
+fn refined_rim_rounding_at_a_segment_threshold() {
+    let d = 0.003_170_465_245_426_149_f64;
+    for request in [d, d.next_down(), d.next_up(), d.next_up().next_up()] {
+        let n = check_refined_rim(-0.0018, request, 0., 0., [false; 2]);
+        assert!((60..=61).contains(&n));
+        let sag = |count: usize| 2. * (PI / (2. * count as f64)).sin().powi(2);
+        let budget = request - (1. - 0.9982);
+        assert!(sag(n) <= budget && sag(n - 1) > budget);
+    }
+}

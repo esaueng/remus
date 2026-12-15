@@ -918,11 +918,13 @@ fn sync_loft_circle(
         if !seam_gap.is_finite() || seam_gap > vertex.tolerance().min(deflection) {
             continue;
         }
-        // A chord differs from the corresponding carrier chord by at
-        // most the larger endpoint displacement. Charge it in addition
-        // to the sag on the larger of the two circles.
-        let remaining = deflection - offset.max(seam_gap);
-        let (circle, budget) = if remaining > 0. {
+        // The outer radial bound is attained at an endpoint. For the
+        // inner bound, project onto the angular bisector. Each endpoint
+        // reaches at least R cos(step/2) minus its inward displacement,
+        // including the pinned seam. An outward trim consumes no sag.
+        let remaining = deflection - (radius - trim.radius()).max(seam_gap);
+        let keep_trim = offset <= deflection && remaining > 0.;
+        let (circle, budget) = if keep_trim {
             (trim, remaining)
         } else {
             // At the finer volume clamp the stored trim can itself lie
@@ -950,21 +952,27 @@ fn sync_loft_circle(
             angular_tol,
             circle_floor,
         ) + 1;
-        let count = count.max(points.len());
-        // For a nearly exhausted budget 1 - budget/r can round to 1.
-        // The ordinary sampler then supplies its degenerate-input default.
-        // Check the actual sag before committing to that count.
-        #[allow(clippy::cast_precision_loss)]
-        let half = (end - start).abs() / (4. * (count - 1) as f64);
-        if 2. * radius.max(trim.radius()) * half.sin().powi(2) > budget {
-            return Err(crate::OperationsError::InvalidInput {
-                reason: "loft rim chord exceeds the remaining deflection budget".into(),
-            });
+        let mut count = count.max(points.len());
+        super::edge_sampling::enforce_edge_sample_limit(count)?;
+        // At a segment threshold the inverse cosine can round the count
+        // down. Check the forward sag and allow one bounded correction.
+        let sag = |n: usize| {
+            #[allow(clippy::cast_precision_loss)]
+            let half = (end - start).abs() / (4. * (n - 1) as f64);
+            2. * radius.max(trim.radius()) * half.sin().powi(2)
+        };
+        if sag(count) > budget {
+            count += 1;
+            super::edge_sampling::enforce_edge_sample_limit(count)?;
+            if sag(count) > budget {
+                return Err(crate::OperationsError::InvalidInput {
+                    reason: "loft rim chord exceeds the remaining deflection budget".into(),
+                });
+            }
         }
-        if count == points.len() && remaining > 0. {
+        if count == points.len() && keep_trim {
             return Ok(false);
         }
-        super::edge_sampling::enforce_edge_sample_limit(count)?;
         let increased = count > points.len();
         *points = super::edge_sampling::sample_circle_uniform(circle, start, end, count);
         points[0] = vertex.point();
@@ -3188,12 +3196,33 @@ pub(super) fn tessellate_face_with_shared_edges(
             return Ok(false);
         }
 
-        let local_positions: Vec<Point3> = boundary_global_ids
+        let mut local_positions: Vec<Point3> = boundary_global_ids
             .iter()
             .map(|&gid| merged.positions[gid as usize])
             .collect();
 
         if face_data.inner_wires().is_empty() {
+            // A disk with a pinned seam off its trim can be concave near
+            // the seam. Chart it about the circle center so cancellation
+            // in the polygon area cannot reject a valid triangulation and
+            // fall back to an overlapping fan. Keep the shared ids intact.
+            if let [rim] = wire.edges()
+                && let EdgeCurve::Circle(circle) = topo.edge(rim.edge())?.curve()
+            {
+                let center = circle.center();
+                let scale = center
+                    .0
+                    .into_iter()
+                    .map(f64::abs)
+                    .fold(circle.radius(), f64::max);
+                if ((local_positions[0] - center).length() - circle.radius()).abs()
+                    > 32. * f64::EPSILON * scale
+                {
+                    for p in &mut local_positions {
+                        *p = Point3::new(0., 0., 0.) + (*p - center);
+                    }
+                }
+            }
             let mut local_indices = cdt_triangulate_simple(&local_positions, normal);
 
             let triangles = local_indices.chunks_exact(3).map(|t| {
