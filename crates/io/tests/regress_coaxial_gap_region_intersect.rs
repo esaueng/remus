@@ -99,7 +99,8 @@ fn intersect_at(offset: [f64; 3]) {
         );
         volumes.push(solid_volume(&topo, region, 1e-6).unwrap());
     }
-    volumes.sort_by(f64::total_cmp);
+    // The regions come in the assembler's order, lower ring first, which
+    // must not move with the body.
     for (got, want) in volumes.into_iter().zip([lower_ring(), upper_ring()]) {
         assert!(
             (got - want).abs() <= 1e-6 * want,

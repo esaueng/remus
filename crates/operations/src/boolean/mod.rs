@@ -501,7 +501,7 @@ pub fn boolean_regions(
             )?;
             require_region_material(topo, op, solid_a, solid_b, &regions, &drops)?;
             require_regions_free_of_tangent_contact(topo, op, solid_a, solid_b, &regions)?;
-            finish_boolean_regions(topo, op, regions)
+            finish_boolean_regions(topo, op, regions, &[solid_a, solid_b])
         })
     })
 }
@@ -543,6 +543,7 @@ fn finish_boolean_regions(
     topo: &mut Topology,
     op: BooleanOp,
     regions: Vec<remus_algo::gfa::BooleanRegion>,
+    operands: &[SolidId],
 ) -> Result<BooleanRegionsResult, crate::OperationsError> {
     if regions.is_empty() {
         return Err(crate::OperationsError::EmptyResult {
@@ -554,7 +555,7 @@ fn finish_boolean_regions(
         // plane face's hole like its outer wire (#2376: the annulus a
         // cutter leaves round a countersink's mouth). The rewind keeps every
         // face, edge and wire id, so the region's lineage stands.
-        normalize_hole_windings(topo, region.solid)?;
+        normalize_hole_windings(topo, region.solid, operands)?;
         validate_boolean_result(topo, region.solid)?;
         if region
             .evolution
@@ -659,6 +660,7 @@ fn boolean_compound_regions_once(
     remus_topology::transaction::run_transacted(topo, |topo| {
         let members_a = compound_member_solids(topo, compound_a)?;
         let members_b = compound_member_solids(topo, compound_b)?;
+        let operands: Vec<SolidId> = members_a.iter().chain(&members_b).copied().collect();
         match op {
             BooleanOp::Fuse => {
                 let all_members: Vec<SolidId> =
@@ -678,7 +680,7 @@ fn boolean_compound_regions_once(
                     .into_iter()
                     .map(|solid| identity_boolean_region(topo, solid))
                     .collect::<Result<Vec<_>, _>>()?;
-                finish_boolean_regions(topo, op, regions)
+                finish_boolean_regions(topo, op, regions, &operands)
             }
             BooleanOp::Intersect => {
                 let tolerance = remus_math::tolerance::Tolerance::new().linear;
@@ -712,7 +714,7 @@ fn boolean_compound_regions_once(
                         regions.extend(pair);
                     }
                 }
-                finish_boolean_regions(topo, op, regions)
+                finish_boolean_regions(topo, op, regions, &operands)
             }
             BooleanOp::Cut if members_b.len() == 1 => {
                 let mut regions = Vec::new();
@@ -735,7 +737,7 @@ fn boolean_compound_regions_once(
                     )?;
                     regions.extend(pair);
                 }
-                finish_boolean_regions(topo, op, regions)
+                finish_boolean_regions(topo, op, regions, &operands)
             }
             BooleanOp::Cut => Err(crate::OperationsError::Unsupported {
                 operation: "boolean_compound_regions",
@@ -989,7 +991,7 @@ fn boolean_with_operation_context(
     context.check_cancelled()?;
     let result = boolean_with_context_impl(topo, op, a, b, context, opts, used_fallback)?;
     context.check_cancelled()?;
-    normalize_hole_windings(topo, result)?;
+    normalize_hole_windings(topo, result, &[a, b])?;
     context.check_cancelled()?;
     Ok(result)
 }
@@ -1034,126 +1036,114 @@ fn boolean_options_from_context(context: &remus_math::context::OperationContext)
     }
 }
 
-/// Rewind plane-face hole wires that wind the same way as their outer wire.
+/// Rewind plane-face hole wires that the shell itself shows are the wrong
+/// way round.
 ///
 /// The GFA builder attaches hole wires by geometric containment and can emit
-/// a hole wound like its outer — tessellation and classification were made
-/// winding-agnostic for exactly that reason, so the result's material is
-/// correct either way. The stored convention, though (and what
-/// `check_shell_orientation`'s shared-edge sense test verifies), is that a
-/// hole winds opposite its outer around the stored normal. Canonicalize at
-/// the result boundary so validation and downstream consumers can rely on
-/// it. Only plane faces are touched: rewinding is decided by arc-true 3D
-/// sampling against the stored normal, and periodic-surface holes are left
-/// exactly as built.
+/// a hole wound like its outer: tessellation and classification are
+/// winding-agnostic, so the result's material is correct either way. The
+/// stored convention, though (and what `check_shell_orientation`'s
+/// shared-edge sense test verifies), is that a hole winds opposite its outer
+/// around the stored normal, so the result boundary canonicalizes it.
+///
+/// The hole's winding used to be read from samples (arc-true, sixteen per
+/// curved edge), and a thin hole reads the wrong way: a crescent whose
+/// straight return hugs its arc loses more area to the arc's chords than it
+/// holds. That turned correctly wound crescents round and left wrongly
+/// wound ones (#2377 review). The shell decides instead: a hole is rewound
+/// when each of its edges is used exactly twice in the solid and its other
+/// use runs it in the same sense about its face's outward normal, the
+/// contradiction a hole wound like its outer leaves with the wall below it,
+/// and the rewind removes. Only plane faces are touched.
+///
+/// A solid that is one of `operands` (a disjoint member handed back as a
+/// region) and any wire an operand's face uses are left alone, so the
+/// operands stay exactly as they were.
 fn normalize_hole_windings(
     topo: &mut Topology,
     solid: SolidId,
+    operands: &[SolidId],
 ) -> Result<(), crate::OperationsError> {
-    let solid_data = topo.solid(solid)?;
-    let mut shells = vec![solid_data.outer_shell()];
-    shells.extend(solid_data.inner_shells().iter().copied());
-
+    if operands.contains(&solid) {
+        return Ok(());
+    }
+    let mut protected: HashSet<remus_topology::wire::WireId> = HashSet::default();
+    // An operand the operation consumed has no wires left to protect.
+    for &operand in operands {
+        let Ok(operand_faces) = remus_topology::explorer::solid_faces(topo, operand) else {
+            continue;
+        };
+        for fid in operand_faces {
+            let Ok(face) = topo.face(fid) else { continue };
+            protected.insert(face.outer_wire());
+            protected.extend(face.inner_wires().iter().copied());
+        }
+    }
+    let faces = remus_topology::explorer::solid_faces(topo, solid)?;
+    // Each edge's uses: the wire using it and its sense about that face's
+    // outward normal (wire direction, turned over on a reversed face).
+    let mut uses: HashMap<usize, Vec<(remus_topology::wire::WireId, bool)>> = HashMap::default();
+    for &fid in &faces {
+        let face = topo.face(fid)?;
+        for wid in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+            for oe in topo.wire(wid)?.edges() {
+                uses.entry(oe.edge().index())
+                    .or_default()
+                    .push((wid, oe.is_forward() != face.is_reversed()));
+            }
+        }
+    }
     let mut flips: Vec<remus_topology::wire::WireId> = Vec::new();
-    for shell_id in shells {
-        for fid in topo.shell(shell_id)?.faces().to_vec() {
-            let face = topo.face(fid)?;
-            if face.inner_wires().is_empty() {
+    for &fid in &faces {
+        let face = topo.face(fid)?;
+        if face.inner_wires().is_empty() {
+            continue;
+        }
+        if !matches!(face.surface(), FaceSurface::Plane { .. }) {
+            continue;
+        }
+        let reversed = face.is_reversed();
+        let inners = face.inner_wires().to_vec();
+        for wid in inners {
+            if protected.contains(&wid) {
                 continue;
             }
-            let FaceSurface::Plane { normal, .. } = *face.surface() else {
-                continue;
-            };
-            let outer = face.outer_wire();
-            let inners = face.inner_wires().to_vec();
-            let outer_sign = wire_winding_sign(topo, outer, normal)?;
-            if outer_sign.abs() <= f64::EPSILON {
-                continue;
-            }
-            for wid in inners {
-                if hole_winding_sign(topo, wid, normal)? * outer_sign > 0.0 {
-                    flips.push(wid);
-                }
+            let contradicted = topo.wire(wid)?.edges().iter().all(|oe| {
+                let sense = oe.is_forward() != reversed;
+                matches!(
+                    uses.get(&oe.edge().index()).map(Vec::as_slice),
+                    Some([first, second])
+                        if (first.0 == wid) != (second.0 == wid)
+                            && first.1 == sense
+                            && second.1 == sense
+                )
+            });
+            if contradicted {
+                flips.push(wid);
             }
         }
     }
     for wid in flips {
-        let wire = topo.wire(wid)?;
-        let mut edges = wire.edges().to_vec();
-        edges.reverse();
-        for oe in &mut edges {
-            *oe = remus_topology::wire::OrientedEdge::new(oe.edge(), !oe.is_forward());
-        }
-        let replacement = remus_topology::wire::Wire::new(edges, wire.is_closed())?;
-        topo.replace_boundary_wire(wid, replacement)?;
+        rewind_wire(topo, wid)?;
     }
     Ok(())
 }
 
-/// [`wire_winding_sign`] for a hole wire, with the sign of a lone closed
-/// circle read off its parameterization instead of sampled.
-///
-/// Every boolean re-checks every hole of every holed plane face, so a plate
-/// drilled hole by hole re-sampled all earlier holes on each cut. A closed
-/// circle's arc-true samples form a regular polygon wound like the curve
-/// parameter, so the sampled Newell normal is `u_axis × v_axis` times a
-/// positive area. Only the sign is used for holes; the outer wire, whose
-/// magnitude is also tested, always samples.
-fn hole_winding_sign(
-    topo: &Topology,
-    wire: remus_topology::wire::WireId,
-    normal: Vec3,
-) -> Result<f64, crate::OperationsError> {
-    if let [oe] = topo.wire(wire)?.edges() {
-        let edge = topo.edge(oe.edge())?;
-        if let EdgeCurve::Circle(circle) = edge.curve()
-            && edge.is_closed()
-        {
-            let (t0, t1) = crate::authoritative_edge_domain(edge, "boolean wire-winding sampling")?;
-            let axis = circle.u_axis().cross(circle.v_axis()).dot(normal);
-            let span = t1 - t0;
-            // A hole circle lies in its face's plane, so its axis is (anti)parallel
-            // to the face normal; anything else keeps the sampled answer.
-            if axis.abs() >= 0.5 && span.abs() > 0.0 {
-                let traversal = if oe.is_forward() { 1.0 } else { -1.0 };
-                return Ok(axis.signum() * span.signum() * traversal);
-            }
-        }
+/// Reverse a boundary wire in place: its edges in reverse order, each used
+/// the other way.
+fn rewind_wire(
+    topo: &mut Topology,
+    wid: remus_topology::wire::WireId,
+) -> Result<(), crate::OperationsError> {
+    let wire = topo.wire(wid)?;
+    let mut edges = wire.edges().to_vec();
+    edges.reverse();
+    for oe in &mut edges {
+        *oe = remus_topology::wire::OrientedEdge::new(oe.edge(), !oe.is_forward());
     }
-    wire_winding_sign(topo, wire, normal)
-}
-
-/// The signed winding of `wire` around `normal`: positive when the loop runs
-/// counter-clockwise around it. Curved edges are sampled arc-true from the
-/// 3D curve in traversal order; pcurves are never consulted.
-fn wire_winding_sign(
-    topo: &Topology,
-    wire: remus_topology::wire::WireId,
-    normal: Vec3,
-) -> Result<f64, crate::OperationsError> {
-    const CURVE_SAMPLES: usize = 16;
-    let mut pts: Vec<Point3> = Vec::new();
-    for oe in topo.wire(wire)?.edges() {
-        let edge = topo.edge(oe.edge())?;
-        let sv = topo.vertex(edge.start())?.point();
-        let ev = topo.vertex(edge.end())?.point();
-        if matches!(edge.curve(), EdgeCurve::Line) {
-            pts.push(if oe.is_forward() { sv } else { ev });
-            continue;
-        }
-        let (t0, t1) = crate::authoritative_edge_domain(edge, "boolean wire-winding sampling")?;
-        for i in 0..CURVE_SAMPLES {
-            #[allow(clippy::cast_precision_loss)]
-            let f = i as f64 / CURVE_SAMPLES as f64;
-            let t = if oe.is_forward() {
-                t0 + (t1 - t0) * f
-            } else {
-                t1 - (t1 - t0) * f
-            };
-            pts.push(edge.curve().evaluate_with_endpoints(t, sv, ev));
-        }
-    }
-    Ok(crate::winding::newell_normal(&pts).dot(normal))
+    let replacement = remus_topology::wire::Wire::new(edges, wire.is_closed())?;
+    topo.replace_boundary_wire(wid, replacement)?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2824,7 +2814,7 @@ fn boolean_with_evolution_impl(
             let tol = remus_math::tolerance::Tolerance::default();
             let healed_ok = crate::heal::remove_degenerate_edges(topo, result, tol.linear).is_ok()
                 && crate::heal::remove_wire_spurs(topo, result).is_ok()
-                && normalize_hole_windings(topo, result).is_ok();
+                && normalize_hole_windings(topo, result, &[a, b]).is_ok();
 
             // Trust the faithful path only if its result is valid; otherwise
             // fall through to boolean()'s full pipeline (fast paths + mesh
