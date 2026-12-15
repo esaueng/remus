@@ -16,7 +16,9 @@ use std::f64::consts::PI;
 use std::fmt::Write as _;
 
 use remus_io::step::read_step_with_report;
+use remus_io::step::reader::read_step_with_limits;
 use remus_io::step::writer::write_step;
+use remus_io::{ImportLimits, IoError};
 use remus_operations::measure::solid_volume;
 use remus_operations::tessellate::{
     boundary_edge_count, non_manifold_edge_count, tessellate_solid,
@@ -30,6 +32,13 @@ use remus_topology::solid::SolidId;
 const RADIUS: f64 = 2.0;
 const HEIGHT: f64 = 3.0;
 const VOLUME: f64 = PI * RADIUS * RADIUS * HEIGHT / 2.0;
+
+struct Spline<'a> {
+    poles: &'a [[f64; 2]],
+    degree: usize,
+    multiplicities: &'a str,
+    knots: &'a str,
+}
 
 /// A STEP data section under construction: entities numbered from `#1`.
 #[derive(Default)]
@@ -86,27 +95,43 @@ impl Step {
     /// carried by a `SURFACE_CURVE` whose one pcurve on `cylinder` is a
     /// straight cubic B-spline in `(u, v)`: from `u = 0` to `u = π`, or
     /// from `u = π` to `u = 0` when `reversed`.
-    fn semicircle(&mut self, z: f64, ends: (u64, u64), cylinder: u64, reversed: bool) -> u64 {
+    fn semicircle(
+        &mut self,
+        z: f64,
+        ends: (u64, u64),
+        cylinder: u64,
+        reversed: bool,
+        spline: Option<Spline<'_>>,
+    ) -> u64 {
         let placement = self.placement([0.0, 0.0, z], [0.0, 0.0, 1.0]);
         let circle = self.add(&format!("CIRCLE('',#{placement},{RADIUS:?})"));
-        let mut poles = (0..4)
-            .map(|i| {
-                self.add(&format!(
-                    "CARTESIAN_POINT('',({:?},{z:?}))",
-                    PI * f64::from(i) / 3.0
-                ))
-            })
-            .collect::<Vec<_>>();
+        let mut standard = [0.0, PI / 3.0, 2.0 * PI / 3.0, PI].map(|u| [u, z]);
         if reversed {
-            poles.reverse();
+            standard.reverse();
         }
+        let Spline {
+            poles,
+            degree,
+            multiplicities,
+            knots,
+        } = spline.unwrap_or(Spline {
+            poles: &standard,
+            degree: 3,
+            multiplicities: "4,4",
+            knots: "0.,1.",
+        });
         let poles = poles
             .iter()
-            .map(|id| format!("#{id}"))
+            .map(|[u, v]| {
+                format!(
+                    "#{}",
+                    self.add(&format!("CARTESIAN_POINT('',({u:?},{v:?}))"))
+                )
+            })
             .collect::<Vec<_>>()
             .join(",");
         let spline = self.add(&format!(
-            "B_SPLINE_CURVE_WITH_KNOTS('',3,({poles}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.)"
+            "B_SPLINE_CURVE_WITH_KNOTS('',{degree},({poles}),.UNSPECIFIED.,.F.,.F.,({multiplicities}),({knots}),.UNSPECIFIED.)"
         ));
         let context = self.add(
             "( GEOMETRIC_REPRESENTATION_CONTEXT(2) PARAMETRIC_REPRESENTATION_CONTEXT() \
@@ -185,6 +210,10 @@ FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n{}ENDSEC;\nEND-ISO-10303-21
 /// (or from `u = π`, `reversed`), so one of the two uses starts half a
 /// period from the first pole.
 fn half_cylinder(reversed: bool) -> String {
+    half_cylinder_with_bottom(reversed, None)
+}
+
+fn half_cylinder_with_bottom(reversed: bool, spline: Option<Spline<'_>>) -> String {
     let mut step = Step::default();
     let corner = |x: f64, z: f64| [x, 0.0, z];
     let (a, b, c, d) = (
@@ -201,8 +230,8 @@ fn half_cylinder(reversed: bool) -> String {
     );
     let axis = step.placement([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
     let cylinder = step.add(&format!("CYLINDRICAL_SURFACE('',#{axis},{RADIUS:?})"));
-    let bottom = step.semicircle(0.0, (va, vb), cylinder, reversed);
-    let top = step.semicircle(HEIGHT, (vc, vd), cylinder, reversed);
+    let bottom = step.semicircle(0.0, (va, vb), cylinder, reversed, spline);
+    let top = step.semicircle(HEIGHT, (vc, vd), cylinder, reversed, None);
     let right = step.line((va, a), (vc, c));
     let left = step.line((vb, b), (vd, d));
     let bottom_diameter = step.line((vb, b), (va, a));
@@ -313,8 +342,6 @@ fn a_pcurve_used_from_half_a_period_off_its_first_pole_imports() {
 /// solid roots sharing its shell spend twice the budget.
 #[test]
 fn a_spent_budget_in_the_lift_retry_is_reported_as_a_limit() {
-    use remus_io::step::reader::read_step_with_limits;
-    use remus_io::{ImportLimits, IoError};
     for reversed in [false, true] {
         let one = half_cylinder(reversed);
         // A second `MANIFOLD_SOLID_BREP` root on the same shell.
@@ -354,4 +381,205 @@ ENDSEC;\nEND-ISO"
             assert!(imported, "the half cylinder imports within 600 entities");
         }
     }
+}
+
+#[test]
+fn derived_trim_follows_the_bottom_semicircle() {
+    let detour_first = [[0.0, 0.0], [PI / 2.0, 1.0], [PI, 0.0], [0.0, 0.0]];
+    let straight_first = [[0.0, 0.0], [PI, 0.0], [PI / 2.0, 1.0], [0.0, 0.0]];
+    for (poles, wanted) in [(detour_first, (3.0, 2.0)), (straight_first, (0.0, 1.0))] {
+        let step = half_cylinder_with_bottom(
+            false,
+            Some(Spline {
+                poles: &poles,
+                degree: 1,
+                multiplicities: "2,1,1,2",
+                knots: "0.,1.,2.,3.",
+            }),
+        );
+        let range = assert_bottom_ring(&step);
+        assert!((range.0 - wanted.0).abs() < 1e-9 && (range.1 - wanted.1).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn shifted_nonuniform_ring_preserves_its_native_trim() {
+    let shift = 2.0 * std::f64::consts::TAU;
+    let mut poles =
+        [[-0.2, 0.0], [0.2, 0.0], [1.0, 0.0], [PI + 0.3, 0.0]].map(|[u, v]| [u + shift, v]);
+    for reversed in [false, true] {
+        if reversed {
+            poles.reverse();
+        }
+        let step = half_cylinder_with_bottom(
+            reversed,
+            Some(Spline {
+                poles: &poles,
+                degree: 1,
+                multiplicities: "2,1,1,2",
+                knots: "2.,2.01,4.,9.",
+            }),
+        );
+        let (from, to) = assert_bottom_ring(&step);
+        assert_eq!(from > to, reversed);
+        assert!(from > 2.0 && from < 9.0 && to > 2.0 && to < 9.0);
+    }
+}
+
+#[test]
+fn cubic_ring_can_be_monotone_with_unordered_poles() {
+    // The derivative's Bernstein coefficients are proportional to
+    // (3, -2, 3). The quadratic they describe is strictly positive.
+    let poles = [
+        [0.0, 0.0],
+        [3.0 * PI / 4.0, 0.0],
+        [PI / 4.0, 0.0],
+        [PI, 0.0],
+    ];
+    let step = half_cylinder_with_bottom(
+        false,
+        Some(Spline {
+            poles: &poles,
+            degree: 3,
+            multiplicities: "4,4",
+            knots: "0.,1.",
+        }),
+    );
+    assert_bottom_ring(&step);
+}
+
+fn assert_bottom_ring(step: &str) -> (f64, f64) {
+    let mut topo = Topology::new();
+    let report = read_step_with_report(step, &mut topo).unwrap();
+    assert_eq!(report.solids().len(), 1);
+    assert!(
+        report.diagnostics().is_empty(),
+        "{:?}",
+        report.diagnostics()
+    );
+    let solid = report.solids()[0];
+    assert!(validate_solid(&topo, solid).unwrap().is_valid());
+    let wall = cylinder_face(&topo, solid);
+    let surface = topo.face(wall).unwrap().surface();
+    let edge_id = face_edges(&topo, wall)
+        .unwrap()
+        .into_iter()
+        .find(|&id| {
+            let edge = topo.edge(id).unwrap();
+            matches!(edge.curve(), remus_topology::edge::EdgeCurve::Circle(_))
+                && topo.vertex(edge.start()).unwrap().point().z().abs() < 1e-12
+        })
+        .unwrap();
+    let pcurve = topo.pcurve(edge_id, wall).unwrap().unwrap();
+    let range = (pcurve.t_start(), pcurve.t_end());
+    let middle = pcurve.evaluate(f64::midpoint(range.0, range.1));
+    let z = surface.evaluate(middle.x(), middle.y()).unwrap().z();
+    assert!(
+        z.abs() < 1e-7,
+        "valid solid with zero diagnostics, pcurve trim {range:?} maps to z={z} mm at its midpoint"
+    );
+    let start = pcurve.evaluate(range.0);
+    for i in 0..=32 {
+        let t = (range.1 - range.0).mul_add(f64::from(i) / 32.0, range.0);
+        let uv = pcurve.evaluate(t);
+        let travel = uv.x() - start.x();
+        assert!((-1e-9..=PI + 1e-9).contains(&travel), "u={travel}");
+        assert!(uv.y().abs() < 1e-7, "v={}", uv.y());
+    }
+    assert!((pcurve.evaluate(range.1).x() - start.x() - PI).abs() < 1e-9);
+    range
+}
+
+#[test]
+fn narrow_detours_and_backtracking_are_refused_atomically() {
+    let spike = [
+        [0.0, 0.0],
+        [1.0, 0.0],
+        [1.0 + 1e-9, 1e-3],
+        [1.0 + 2e-9, 0.0],
+        [PI, 0.0],
+    ];
+    let backtrack = [[0.0, 0.0], [2.0, 0.0], [1.0, 0.0], [PI, 0.0]];
+    // The middle quadratic span departs from the ring while both of its
+    // knots lie on it. The span is too narrow for a uniform probe grid.
+    let quadratic = [
+        [0.0, 0.0],
+        [0.7, 0.0],
+        [1.0, 0.0],
+        [1.1, 1e-3],
+        [1.2, 0.0],
+        [2.0, 0.0],
+        [PI, 0.0],
+    ];
+    let mut topo = Topology::new();
+    let solid = read_step_with_report(&half_cylinder(false), &mut topo)
+        .unwrap()
+        .solids()[0];
+    let before = write_step(&topo, &[solid]).unwrap();
+    let counts = |topo: &Topology| {
+        (
+            topo.num_solids(),
+            topo.num_faces(),
+            topo.num_vertices(),
+            topo.num_coedges(),
+        )
+    };
+    let original_counts = counts(&topo);
+    for (poles, degree, mult, knots) in [
+        (
+            spike.as_slice(),
+            1,
+            "2,1,1,1,2",
+            "0.,0.341,0.3410000001,0.3410000002,1.",
+        ),
+        (backtrack.as_slice(), 1, "2,1,1,2", "0.,1.,2.,3."),
+        (
+            quadratic.as_slice(),
+            2,
+            "3,2,2,3",
+            "0.,0.341,0.3410000001,1.",
+        ),
+    ] {
+        let step = half_cylinder_with_bottom(
+            false,
+            Some(Spline {
+                poles,
+                degree,
+                multiplicities: mult,
+                knots,
+            }),
+        );
+        assert!(matches!(
+            read_step_with_report(&step, &mut topo).unwrap_err(),
+            IoError::UncertifiedStepPcurveTrim { .. }
+        ));
+        assert_eq!(counts(&topo), original_counts);
+        assert_eq!(write_step(&topo, &[solid]).unwrap(), before);
+    }
+}
+
+#[test]
+fn alternate_trim_search_spends_the_import_budget() {
+    let poles = [[0.0, 0.0], [PI / 2.0, 1.0], [PI, 0.0], [0.0, 0.0]];
+    let step = half_cylinder_with_bottom(
+        false,
+        Some(Spline {
+            poles: &poles,
+            degree: 1,
+            multiplicities: "2,1,1,2",
+            knots: "0.,1.,2.,3.",
+        }),
+    );
+    for budget in 1..=600 {
+        let limits = ImportLimits {
+            max_model_entities: budget,
+            ..ImportLimits::default()
+        };
+        match read_step_with_limits(&step, &mut Topology::new(), limits) {
+            Ok(_) => return,
+            Err(IoError::LimitExceeded { .. }) => {}
+            Err(error) => panic!("budget {budget}: {error}"),
+        }
+    }
+    panic!("the alternate trim imports within 600 entities");
 }

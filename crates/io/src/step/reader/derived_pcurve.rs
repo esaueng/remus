@@ -1,0 +1,530 @@
+//! Whole-span qualification of derived pcurve trims on cylindrical rings.
+//!
+//! On a cylinder the ring is a constant-height segment in the lifted chart.
+//! A pcurve can change speed along it: the proof uses its directed angular
+//! coverage and a bound on its height, without pairing equal fractions of
+//! the two native parameter ranges.
+
+use std::f64::consts::{PI, TAU};
+use std::ops::RangeInclusive;
+
+use remus_math::curves2d::{Curve2D, NurbsCurve2D};
+use remus_math::nurbs::NurbsCurve;
+use remus_math::nurbs::basis::find_span;
+use remus_math::nurbs::knot_ops::curve_knot_insert;
+use remus_math::vec::{Point2, Point3};
+use remus_topology::edge::{Edge, EdgeCurve};
+use remus_topology::face::FaceSurface;
+
+use super::{
+    MAX_UNTRIMMED_NURBS_RECOVERY_CONTROL_POINTS, MAX_UNTRIMMED_NURBS_RECOVERY_DEGREE,
+    RECTANGLE_KNOT_EPS, knots_exact, vertex_lifts_in_bounds,
+};
+use crate::IoError;
+use crate::limits::ensure_limit;
+
+type Range = (f64, f64);
+// A representation may declare a looser uncertainty. This gate verifies
+// that two representations of one boundary agree, without healing either.
+const MAX_RING_PCURVE_TOLERANCE_MM: f64 = 1e-6;
+const MAX_ENDPOINT_HITS: usize = 16;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn qualify(
+    surface: &FaceSurface,
+    edge: &Edge,
+    forward: bool,
+    curve: &Curve2D,
+    range: Range,
+    tolerance: f64,
+    entity: u64,
+    reserve: impl Fn(usize, usize) -> Result<(), IoError>,
+    bindable: impl Fn((Point2, Point2)) -> bool,
+) -> Result<Range, IoError> {
+    let (FaceSurface::Cylinder(cylinder), EdgeCurve::Circle(circle)) = (surface, edge.curve())
+    else {
+        return Ok(range);
+    };
+    let failure = || IoError::UncertifiedStepPcurveTrim { entity };
+    if let Curve2D::Nurbs(nurbs) = curve {
+        ensure_limit(
+            "degree of a derived ring pcurve",
+            nurbs.degree(),
+            MAX_UNTRIMMED_NURBS_RECOVERY_DEGREE,
+        )?;
+        // The generic constructor admits a few ulps of noise in knot
+        // order. Positivity and span lookup here require exact order.
+        if nurbs.knots().windows(2).any(|pair| pair[1] < pair[0]) {
+            return Err(failure());
+        }
+    }
+    let (start, end) = edge.strict_domain().map_err(|_| failure())?;
+    let edge_range = if forward { (start, end) } else { (end, start) };
+    let ring = Ring::new(
+        cylinder,
+        circle,
+        edge_range,
+        tolerance.min(MAX_RING_PCURVE_TOLERANCE_MM),
+    )
+    .ok_or_else(failure)?;
+    if bindable((curve.evaluate(range.0), curve.evaluate(range.1)))
+        && ring.certifies(curve, range, &reserve)?
+    {
+        return Ok(range);
+    }
+    // Only a piecewise linear basis has a bounded exhaustive inverse on
+    // its spans here. Higher-degree failures keep the typed refusal.
+    if edge.start() != edge.end()
+        && let Curve2D::Nurbs(nurbs) = curve
+        && nurbs.degree() == 1
+        && let Some(alternate) = ring.linear_alternative(curve, nurbs, &reserve, &bindable)?
+    {
+        return Ok(alternate);
+    }
+    Err(failure())
+}
+
+struct Ring {
+    start: f64,
+    sweep: f64,
+    height: f64,
+    radius: f64,
+    budget: f64,
+    model_scale: f64,
+}
+
+impl Ring {
+    fn new(
+        cylinder: &remus_math::surfaces::CylindricalSurface,
+        circle: &remus_math::curves::Circle3D,
+        (start, end): Range,
+        tolerance: f64,
+    ) -> Option<Self> {
+        let sign = cylinder.axis().dot(circle.normal()).signum();
+        let (sin, cos) = start.sin_cos();
+        let edge_radial = circle.u_axis() * cos + circle.v_axis() * sin;
+        let edge_tangent = circle.tangent(start) * sign;
+        let phase = edge_radial
+            .dot(cylinder.y_axis())
+            .atan2(edge_radial.dot(cylinder.x_axis()));
+        let (sin, cos) = phase.sin_cos();
+        let radial = cylinder.x_axis() * cos + cylinder.y_axis() * sin;
+        let tangent = cylinder.y_axis() * cos - cylinder.x_axis() * sin;
+        let relative_center = circle.center() - cylinder.origin();
+        let height = relative_center.dot(cylinder.axis());
+        let radius = cylinder.radius();
+        // Bound the difference between the two circles at every angle by
+        // comparing the constant, cosine, and sine coefficients.
+        let carrier_error = (relative_center - cylinder.axis() * height).length()
+            + (edge_radial * circle.radius() - radial * radius).length()
+            + (edge_tangent * circle.radius() - tangent * radius).length();
+        let budget = tolerance - carrier_error;
+        let model_scale = cylinder
+            .origin()
+            .0
+            .into_iter()
+            .chain(circle.center().0)
+            .fold(
+                radius.max(circle.radius()).max(height.abs()).max(1.0),
+                |scale, value| scale.max(value.abs()),
+            );
+        (budget.is_finite() && budget > 0.0).then_some(Self {
+            start: phase,
+            sweep: sign * (end - start),
+            height,
+            radius,
+            budget,
+            model_scale,
+        })
+    }
+
+    fn certifies(
+        &self,
+        curve: &Curve2D,
+        (from, to): Range,
+        reserve: &impl Fn(usize, usize) -> Result<(), IoError>,
+    ) -> Result<bool, IoError> {
+        let start = curve.evaluate(from);
+        let end = curve.evaluate(to);
+        if !start.0.into_iter().chain(end.0).all(f64::is_finite) {
+            return Ok(false);
+        }
+        let phase = lift_angle(self.start, start.x());
+        let angle_gap = (start.x() - phase)
+            .abs()
+            .max((end.x() - (phase + self.sweep)).abs());
+        if angle_gap * self.radius > self.budget || angle_gap >= PI / 2.0 {
+            return Ok(false);
+        }
+        let low = from.min(to);
+        let high = from.max(to);
+        let direction = self.sweep.signum() * (to - from).signum();
+        let mut bounds = ChartBounds::new(direction, self.height);
+        let degree = match curve {
+            Curve2D::Line(line) => {
+                bounds.include(curve.evaluate(low));
+                bounds.include(curve.evaluate(high));
+                bounds.include_scale(line.origin());
+                bounds.include_scale(Point2::new(
+                    line.direction().x() * low.abs().max(high.abs()),
+                    line.direction().y() * low.abs().max(high.abs()),
+                ));
+                1
+            }
+            Curve2D::Nurbs(nurbs) => {
+                let degree = nurbs.degree();
+                reserve(nurbs.control_points().len(), 0)?;
+                let Some(active) = active_controls(nurbs, low, high) else {
+                    return Ok(false);
+                };
+                if degree == 1 {
+                    // The trimmed part of a rational linear span is the
+                    // chord between its clipped ends, even with unequal
+                    // weights and very short or nonuniform knot intervals.
+                    bounds.include(nurbs.evaluate(low));
+                    for &pole in &nurbs.control_points()[*active.start() + 1..*active.end()] {
+                        bounds.include(pole);
+                    }
+                    bounds.include(nurbs.evaluate(high));
+                    // A clipped end can be small due to cancellation of
+                    // large poles. Charge evaluation roundoff at their
+                    // original magnitude.
+                    bounds.include_scale(nurbs.control_points()[*active.start()]);
+                    bounds.include_scale(nurbs.control_points()[*active.end()]);
+                } else {
+                    // Positive rational B-spline bases preserve ordered
+                    // scalar controls. Replacing each angular control by
+                    // the running maximum would make the trace monotone,
+                    // shifting any point by at most the control backtrack.
+                    for &pole in &nurbs.control_points()[active] {
+                        bounds.include(pole);
+                    }
+                }
+                degree
+            }
+            // Coordinate extrema partition a UV conic into intervals
+            // monotone in both axes. These events bound the height and all
+            // backtracking, including a conic arc close to a straight line.
+            Curve2D::Circle(_) | Curve2D::Ellipse(_) => {
+                let Some(events) = conic_extrema(curve, low, high, &mut bounds) else {
+                    return Ok(false);
+                };
+                for t in events {
+                    bounds.include(curve.evaluate(t));
+                }
+                1
+            }
+        };
+        if self.bounds_fit(&bounds, angle_gap, degree + 1) {
+            return Ok(true);
+        }
+        if let Curve2D::Nurbs(nurbs) = curve
+            && degree > 1
+            && let Some((refined, operations)) = refine_bounds(nurbs, low, high, bounds, reserve)?
+        {
+            return Ok(self.bounds_fit(&refined, angle_gap, degree + 1 + operations));
+        }
+        Ok(false)
+    }
+
+    fn bounds_fit(&self, bounds: &ChartBounds, angle_gap: f64, arithmetic_steps: usize) -> bool {
+        let arithmetic = 128.0
+            * f64::EPSILON
+            * arithmetic_steps as f64
+            * self
+                .model_scale
+                .max(bounds.scale_v)
+                .max(self.radius * bounds.scale_u);
+        // At an angle in the edge's interval, only the height can miss the
+        // corresponding point. Any overshoot is bounded by the ends plus
+        // the maximum backtrack allowed by the rounded chart controls.
+        let gap = bounds.height_gap + self.radius * (angle_gap + bounds.backtrack) + arithmetic;
+        gap.is_finite() && gap <= self.budget && bounds.backtrack * self.radius <= arithmetic
+    }
+
+    fn linear_alternative(
+        &self,
+        curve: &Curve2D,
+        nurbs: &NurbsCurve2D,
+        reserve: &impl Fn(usize, usize) -> Result<(), IoError>,
+        bindable: &impl Fn((Point2, Point2)) -> bool,
+    ) -> Result<Option<Range>, IoError> {
+        let point_count = nurbs.control_points().len();
+        ensure_limit(
+            "control points per derived ring pcurve branch search",
+            point_count,
+            MAX_UNTRIMMED_NURBS_RECOVERY_CONTROL_POINTS,
+        )?;
+        reserve(point_count, 0)?;
+        let angle_tolerance = (self.budget / self.radius).min(PI / 4.0);
+        for lift in vertex_lifts_in_bounds(
+            nurbs,
+            Point2::new(self.start, self.height),
+            (true, false),
+            angle_tolerance,
+        )? {
+            reserve(point_count, 0)?;
+            let starts = linear_endpoint_hits(nurbs, lift.x(), angle_tolerance, self)?;
+            let ends = linear_endpoint_hits(nurbs, lift.x() + self.sweep, angle_tolerance, self)?;
+            for &from in &starts {
+                for &to in &ends {
+                    let range = (from, to);
+                    if (from - to).abs() > 0.0
+                        && bindable((curve.evaluate(from), curve.evaluate(to)))
+                        && self.certifies(curve, range, reserve)?
+                    {
+                        return Ok(Some(range));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn lift_angle(angle: f64, reference: f64) -> f64 {
+    ((reference - angle) / TAU).round().mul_add(TAU, angle)
+}
+
+fn conic_extrema(
+    curve: &Curve2D,
+    low: f64,
+    high: f64,
+    bounds: &mut ChartBounds,
+) -> Option<Vec<f64>> {
+    if high - low > TAU || low.abs().max(high.abs()) > 2.0 * TAU {
+        return None;
+    }
+    let phases = match curve {
+        Curve2D::Circle(circle) => {
+            bounds.include_scale(circle.center());
+            bounds.include_scale(Point2::new(circle.radius(), circle.radius()));
+            [0.0, PI / 2.0]
+        }
+        Curve2D::Ellipse(ellipse) => {
+            let radius = ellipse.semi_major().max(ellipse.semi_minor());
+            bounds.include_scale(ellipse.center());
+            bounds.include_scale(Point2::new(radius, radius));
+            let (sin, cos) = ellipse.rotation().sin_cos();
+            [
+                (-sin * ellipse.semi_minor()).atan2(cos * ellipse.semi_major()),
+                (cos * ellipse.semi_minor()).atan2(sin * ellipse.semi_major()),
+            ]
+        }
+        Curve2D::Line(_) | Curve2D::Nurbs(_) => return None,
+    };
+    let mut events = vec![low, high];
+    for phase in phases {
+        let first = ((low - phase) / PI).floor().mul_add(PI, phase);
+        events.extend(
+            [first, first + PI, first + TAU, first + 3.0 * PI]
+                .into_iter()
+                .filter(|&t| low < t && t < high),
+        );
+    }
+    events.sort_unstable_by(f64::total_cmp);
+    Some(events)
+}
+
+/// The controls that influence the open trim interior. Reject a knot
+/// discontinuity anywhere in the trim, including its end as read from the
+/// following span. A support hull is valid only with positive weights and
+/// finite basis arithmetic.
+#[allow(clippy::float_cmp)]
+fn active_controls(nurbs: &NurbsCurve2D, low: f64, high: f64) -> Option<RangeInclusive<usize>> {
+    let (domain_low, domain_high) = nurbs.domain();
+    if !(domain_low <= low && low < high && high <= domain_high) {
+        return None;
+    }
+    let knots = nurbs.knots();
+    let count = nurbs.control_points().len();
+    let degree = nurbs.degree();
+    let first = find_span(count, degree, low, knots);
+    let last = knots.partition_point(|&knot| knot < high).checked_sub(1)?;
+    let active = (first - degree)..=last;
+    let discontinuous = knots.windows(degree + 1).any(|run| {
+        let knot = run[0];
+        domain_low < knot && knot < domain_high && low < knot && knot <= high && run[degree] == knot
+    });
+    let support = &knots[first - degree..=last + degree + 1];
+    let unsafe_knots = !(knots[last + degree + 1] - knots[first - degree]).is_finite()
+        || support.windows(2).any(|pair| {
+            let delta = pair[1] - pair[0];
+            delta > 0.0 && delta < f64::MIN_POSITIVE
+        });
+    let unsafe_controls = active.clone().any(|index| {
+        let weight = nurbs.weights()[index];
+        weight <= f64::EPSILON
+            || !weight.is_finite()
+            || weight > f64::MAX / 2.0
+            || nurbs.control_points()[index]
+                .0
+                .into_iter()
+                .any(|coordinate| {
+                    !coordinate.is_finite() || (coordinate * weight).abs() > f64::MAX / 2.0
+                })
+    });
+    (!discontinuous && !unsafe_knots && !unsafe_controls).then_some(active)
+}
+
+/// A non-monotone control polygon can still describe a monotone trace.
+/// Clip the two trim ends and bisect each selected span once. This only
+/// sharpens the proof: the imported basis and native parameters stay the
+/// same. The small net limit bounds the copying in repeated knot insertion.
+fn refine_bounds(
+    nurbs: &NurbsCurve2D,
+    low: f64,
+    high: f64,
+    original: ChartBounds,
+    reserve: &impl Fn(usize, usize) -> Result<(), IoError>,
+) -> Result<Option<(ChartBounds, usize)>, IoError> {
+    let degree = nurbs.degree();
+    let points = nurbs.control_points();
+    let knots = nurbs.knots();
+    if degree > 8 || points.len() > 64 || !knots_exact(knots, [low, high]) {
+        return Ok(None);
+    }
+    let (domain_low, domain_high) = nurbs.domain();
+    let mut cuts = Vec::new();
+    if low > domain_low {
+        cuts.push(low);
+    }
+    for pair in knots.windows(2) {
+        let left = low.max(pair[0]);
+        let right = high.min(pair[1]);
+        let mid = f64::midpoint(left, right);
+        if mid - left > RECTANGLE_KNOT_EPS && right - mid > RECTANGLE_KNOT_EPS {
+            cuts.push(mid);
+        }
+    }
+    if high < domain_high {
+        cuts.push(high);
+    }
+    let operations = cuts.len() * degree;
+    reserve(
+        (points.len() + operations) * (operations + 1),
+        (knots.len() + operations) * (operations + 1),
+    )?;
+    let Ok(mut refined) = NurbsCurve::new(
+        degree,
+        knots.to_vec(),
+        points
+            .iter()
+            .map(|p| Point3::new(p.x(), p.y(), 0.0))
+            .collect(),
+        nurbs.weights().to_vec(),
+    ) else {
+        return Ok(None);
+    };
+    for cut in cuts {
+        let Ok(inserted) = curve_knot_insert(&refined, cut, degree) else {
+            return Ok(None);
+        };
+        refined = inserted;
+    }
+    let first = find_span(refined.control_points().len(), degree, low, refined.knots()) - degree;
+    let last = refined.knots().partition_point(|&knot| knot < high) - 1;
+    let mut bounds = ChartBounds::new(original.direction, original.height);
+    bounds.scale_u = original.scale_u;
+    bounds.scale_v = original.scale_v;
+    for index in first..=last {
+        let weight = refined.weights()[index];
+        if !weight.is_finite() || weight <= f64::EPSILON {
+            return Ok(None);
+        }
+        let pole = refined.control_points()[index];
+        bounds.include(Point2::new(pole.x(), pole.y()));
+    }
+    Ok(Some((bounds, operations)))
+}
+
+struct ChartBounds {
+    direction: f64,
+    height: f64,
+    farthest_u: f64,
+    backtrack: f64,
+    height_gap: f64,
+    scale_u: f64,
+    scale_v: f64,
+}
+
+impl ChartBounds {
+    fn new(direction: f64, height: f64) -> Self {
+        Self {
+            direction,
+            height,
+            farthest_u: f64::NEG_INFINITY,
+            backtrack: 0.0,
+            height_gap: 0.0,
+            scale_u: 0.0,
+            scale_v: 0.0,
+        }
+    }
+
+    fn include(&mut self, uv: Point2) {
+        if !uv.x().is_finite() || !uv.y().is_finite() {
+            self.height_gap = f64::INFINITY;
+            return;
+        }
+        let directed_u = uv.x() * self.direction;
+        self.backtrack = self.backtrack.max(self.farthest_u - directed_u);
+        self.farthest_u = self.farthest_u.max(directed_u);
+        self.height_gap = self.height_gap.max((uv.y() - self.height).abs());
+        self.include_scale(uv);
+    }
+
+    fn include_scale(&mut self, uv: Point2) {
+        self.scale_u = self.scale_u.max(uv.x().abs());
+        self.scale_v = self.scale_v.max(uv.y().abs());
+    }
+}
+
+/// Every bounded candidate on a degree-one basis at the specified angular
+/// coordinate. Interior abscissae invert the rational linear span in its
+/// own knot coordinates. Ends near a knot are kept when within the ring's
+/// tolerance. Each complete candidate still needs a whole-trim proof.
+fn linear_endpoint_hits(
+    nurbs: &NurbsCurve2D,
+    angle: f64,
+    angular_tolerance: f64,
+    ring: &Ring,
+) -> Result<Vec<f64>, IoError> {
+    let mut hits = Vec::new();
+    let mut push = |parameter: f64| -> Result<(), IoError> {
+        let [u, v] = nurbs.evaluate(parameter).0;
+        if (u - angle).abs() <= angular_tolerance
+            && (v - ring.height).abs() <= ring.budget
+            && hits.last().is_none_or(|&last| last < parameter)
+        {
+            ensure_limit(
+                "endpoint hits per derived ring pcurve lift",
+                hits.len() + 1,
+                MAX_ENDPOINT_HITS,
+            )?;
+            hits.push(parameter);
+        }
+        Ok(())
+    };
+    let knots = nurbs.knots();
+    for (i, pair) in nurbs.control_points().windows(2).enumerate() {
+        let low = knots[i + 1];
+        let high = knots[i + 2];
+        if low >= high {
+            continue;
+        }
+        push(low)?;
+        let fraction = (angle - pair[0].x()) / (pair[1].x() - pair[0].x());
+        if fraction > 0.0 && fraction < 1.0 {
+            let weights = &nurbs.weights()[i..=i + 1];
+            let scale = weights[0].max(weights[1]);
+            let right = fraction * (weights[0] / scale);
+            let left = (1.0 - fraction) * (weights[1] / scale);
+            let parameter = (high - low).mul_add(right / (left + right), low);
+            if parameter > low && parameter < high {
+                push(parameter)?;
+            }
+        }
+    }
+    push(nurbs.domain().1)?;
+    Ok(hits)
+}
