@@ -7734,7 +7734,8 @@ class RemusKernel {
      * Viewed along `dir` (orthographic) through `origin`, with in-plane x-axis
      * `x_axis`. Returns a JSON string `{"visible": [[x,y,…]], "hidden": [[…]]}`
      * — flat 2D polylines in view coordinates. `hidden_lines = false` drops the
-     * hidden set. Occlusion is an exact point-in-solid test.
+     * hidden set. Visibility is sampled along the edges using solid and
+     * cylindrical-wall occlusion tests.
      *
      * # Errors
      *
