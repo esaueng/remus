@@ -834,11 +834,12 @@ coordinates, where a fixed 1e-7 step loses too much to cancellation.
 | Evolution tracking | `evolution.rs` |
 | Result-aware edge/vertex evolution induced from an exact face map (typed unresolved reasons, F/E/V completeness); ambiguous incidences settled only where exactly one candidate is the same entity bit for bit (a vertex at the same position; an edge with the same stored carrier, ends and trim, as stored or, both trims explicit, exactly reversed; no tolerance; non-finite values never match), and only such a proven source struck from the claims left unresolved | `boundary_evolution.rs` |
 | Compound operations | `compound_ops.rs` |
-| Blend v2 wrappers (fillet/chamfer) | `blend_ops.rs` |
+| Blend v2 wrappers (fillet/chamfer), including rollback of all steps when a touching feature refuses | `blend_ops.rs` |
 | Immutable deferred measuring obligations that certify adoption of a private prepared preview | `blend_ops/preview_checks.rs` |
 | Differential oracle for the fillet feature grouping: the pairwise polyline grouping before its connected-pair skip, box prefilter and early-exit scan, kept verbatim (tests) | `blend_ops/grouping_oracle_tests.rs` |
 | Sphere-boss seam fillet work counters (no whole-solid robust mesh, pinned walker steps) and the governed fillet cancellation/step-budget contract with rollback (tests) | `blend_ops/governed_fillet_tests.rs` |
-| Merged-boss fillet retry on its own, with the arena counted immediately before and after it: a retry that stands down leaves it as it found it, one that stands leaves its result and nothing else (no scratch solid, no holder of displaced cycles, no wire without a face) (tests) | `blend_ops/merged_boss_tests.rs` |
+| Complete stepped fillet with a face record and the merged-boss fillet retry on its own, with the arena counted immediately before and after it: a retry that stands down leaves it as it found it, one that stands leaves its result and nothing else (no scratch solid, no holder of displaced cycles, no wire without a face) (tests) | `blend_ops/merged_boss_tests.rs` |
+| Boss corner fillets across seam angles, partial-arc and exhausted-retry refusals preserving the arena and journal, and a complete fillet on the same input (tests) | `tests/fillet_boss_corner_seam_angle.rs` |
 | Convex blend material-side acceptance (its input and result classification passes share per-face crossing counts of the faces the blend left unchanged) | `blend_material.rs` |
 | Exact standalone face-face blend sheets | `face_face_blend.rs` |
 | Offset v2 (delegates to remus-offset) | `offset_v2.rs` |
