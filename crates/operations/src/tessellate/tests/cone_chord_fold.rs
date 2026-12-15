@@ -317,7 +317,10 @@ fn mesh_band(
     // normal on the upper nappe, its opposite below the apex (where `S_u`
     // turns over with `v`), flipped for a reversed face.
     let sign = if lower == reversed { 1.0 } else { -1.0 };
-    let unchanged = repaired.positions == plain.positions && repaired.indices == plain.indices;
+    let plain_fingerprint = fingerprint(&plain);
+    let unchanged = repaired.positions == plain.positions
+        && repaired.indices == plain.indices
+        && fingerprint(&repaired) == plain_fingerprint;
     let corners = |mesh: &TriangleMesh| -> Vec<[[u64; 3]; 3]> {
         mesh.indices
             .chunks_exact(3)
@@ -350,7 +353,7 @@ fn mesh_band(
         repaired: read_mesh(&repaired, &carrier, sign, area),
         plain: read_mesh(&plain, &carrier, sign, area),
         unchanged,
-        plain_fingerprint: fingerprint(&plain),
+        plain_fingerprint,
     }
 }
 
@@ -573,67 +576,54 @@ fn a_boundary_that_forces_a_turned_over_triangle_is_left_and_reported() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Cone faces no triangle of which turns over mesh bit for bit as on
-/// `main`: the plain mesh's fingerprint for each, captured from `main`
-/// (`bccdad52`, the plain path run there) before the repair existed, and the repaired mesh equal to
-/// it. Wide bands on either nappe, a reversed one, case 2 above, and the
-/// faces of a primitive cone solid.
+/// Clean faces must stay bit-identical to the plain tessellator. These
+/// pins include the last bit of every trigonometric sample. Replaying the
+/// same pre-repair source (bccdad52) on Apple Silicon produces a distinct
+/// but reproducible set. Select one whole baseline, never mix the two.
 #[test]
 fn clean_cone_faces_mesh_bit_for_bit_as_on_main() {
-    let cases = [
-        (
-            0.5,
-            1.0,
-            (1.0, 2.0),
-            0.01,
-            false,
-            false,
+    let expected = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        [
             0x9fb1_495d_daa9_222e,
-        ),
-        (
-            0.3,
-            2.0,
-            (0.5, 3.0),
-            0.005,
-            true,
-            true,
+            0x9466_34de_e623_a689,
+            0x258e_efce_80ac_ed6a,
+            0xd9b7_38aa_85be_7354,
+            0x3de0_c960_bfe0_926e,
+            0xd2b9_8dae_4bfa_e619,
+        ]
+    } else {
+        [
+            0x9fb1_495d_daa9_222e,
             0xa4c4_7812_04d9_3734,
-        ),
-        (
-            0.8,
-            4.0,
-            (2.0, 2.5),
-            0.002,
-            false,
-            true,
             0x5783_c773_69a0_8b63,
-        ),
-        (
-            1.1,
-            3.0,
-            (1.0, 1.001),
-            0.001,
-            false,
-            false,
             0xbb52_fbe8_6d4c_29cd,
-        ),
+            0x8b2b_c638_143c_fb7e,
+            0x73f3_af03_8652_fc05,
+        ]
+    };
+    let cases = [
+        (0.5, 1.0, (1.0, 2.0), 0.01, false, false),
+        (0.3, 2.0, (0.5, 3.0), 0.005, true, true),
+        (0.8, 4.0, (2.0, 2.5), 0.002, false, true),
+        (1.1, 3.0, (1.0, 1.001), 0.001, false, false),
     ];
     let mut found = Vec::new();
-    for (a, span, slant, deflection, lower, reversed, expected) in cases {
+    for (a, span, slant, deflection, lower, reversed) in cases {
         let outcome = mesh_band(ORIGIN, a, span, slant, 1, deflection, lower, reversed);
         assert_eq!(outcome.plain.inverted, 0, "{}", outcome.label);
         assert!(outcome.unchanged, "{}", outcome.label);
-        found.push((outcome.plain_fingerprint, expected));
+        found.push(outcome.plain_fingerprint);
     }
     let mut topo = Topology::new();
     let solid = crate::primitives::make_cone(&mut topo, 2.0, 0.5, 3.0).unwrap();
-    for (deflection, expected) in [
-        (0.01, 0x8b2b_c638_143c_fb7e_u64),
-        (0.001, 0x73f3_af03_8652_fc05),
-    ] {
+    for deflection in [0.01, 0.001] {
         let mesh = crate::tessellate::tessellate_solid(&topo, solid, deflection).unwrap();
-        found.push((fingerprint(&mesh), expected));
+        let plain =
+            without_repair(|| crate::tessellate::tessellate_solid(&topo, solid, deflection))
+                .unwrap();
+        let actual = fingerprint(&mesh);
+        assert_eq!(actual, fingerprint(&plain), "solid at {deflection}");
+        found.push(actual);
     }
-    eprintln!("fingerprints (found, expected): {found:#x?}");
-    assert!(found.iter().all(|(found, expected)| found == expected));
+    assert_eq!(found, expected, "cone fingerprints: {found:#x?}");
 }

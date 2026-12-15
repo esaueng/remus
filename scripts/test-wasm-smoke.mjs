@@ -298,6 +298,26 @@ console.log('ok - RemusIo created; kernel module carries the arena codec only');
   console.log('ok - a loft follows its guide curve exactly');
 }
 
+// A concentric sphere leaves the outside band across the torus's v seam.
+// This failed in the shipped WASM even on builds where native tests passed.
+{
+  const k = new RemusKernel();
+  try {
+    const torus = k.makeTorus(10, 2, 32);
+    const ball = k.makeSphere(10, 32);
+    const cut = k.cut(torus, ball);
+    const common = k.intersect(torus, ball);
+    assert.equal(k.validateSolid(cut), 0);
+    assert.equal(k.getSolidFaces(cut).length, 3);
+    assert.equal(k.classifyPoint(cut, 11, 0, 0, 1e-7), 'inside');
+    assert.equal(k.classifyPoint(cut, 9, 0, 0, 1e-7), 'outside');
+    const total = k.volume(cut, 0.02) + k.volume(common, 0.02);
+    assert.ok(Math.abs(total - 80 * Math.PI ** 2) < 1e-6, `torus partition volume ${total}`);
+  } finally {
+    k.free();
+  }
+}
+
 // A full radius-8 sphere fits inside this radius-10 finite cylinder even
 // though corners of the sphere's enclosing box do not. Protect the emitted
 // artifact's whole-carrier support certificate and the enclosed cavity.
