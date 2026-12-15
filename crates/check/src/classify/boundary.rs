@@ -618,6 +618,7 @@ pub struct FaceCache {
     projection_grid: OnceLock<SurfaceSeedGrid>,
     uv_trim: OnceLock<NurbsUvTrim>,
     analytic_uv_trim: OnceLock<AnalyticUvTrim>,
+    cylinder_cap_band: OnceLock<Option<cylinder_cap_band::CylinderCapBand>>,
     spherical_trim: OnceLock<Option<GreatCircleTrim>>,
     /// The exact trim of a planar face with a curved edge.
     plane_trim: OnceLock<Option<PlanarTrim>>,
@@ -1178,6 +1179,8 @@ fn count_sphere_cap_crossings_with_trim(
     Ok(Some(crossings))
 }
 
+mod cylinder_cap_band;
+pub(super) use cylinder_cap_band::{EllipticTrim, elliptic_trim_modes};
 /// Outward arithmetic for the qualified great-circle trim predicate.
 /// Unknown/overflowed arithmetic never decides a containment sign.
 mod sphere_arcs;
@@ -2323,35 +2326,25 @@ fn count_3d_polygon_crossings_with_trim(
 /// # Errors
 ///
 /// Returns an error if topology lookups or intersection computations fail.
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub fn count_face_ray_crossings(
     topo: &Topology,
     face_id: FaceId,
     origin: Point3,
     direction: Vec3,
 ) -> Result<u32, CheckError> {
-    count_face_ray_crossings_with_trim(topo, face_id, None, origin, direction)
+    count_face_ray_crossings_cached(
+        topo,
+        face_id,
+        None,
+        None,
+        origin,
+        direction,
+        EllipticTrim::Independent,
+    )
 }
 
-/// [`count_face_ray_crossings`] with caller-supplied trim data.
-///
-/// `trim` carries the prepared polygons; `None` builds them on demand exactly
-/// as the one-shot path always has (preserving its early-outs and errors).
-pub fn count_face_ray_crossings_with_trim(
-    topo: &Topology,
-    face_id: FaceId,
-    trim: Option<&FaceTrimData>,
-    origin: Point3,
-    direction: Vec3,
-) -> Result<u32, CheckError> {
-    count_face_ray_crossings_cached(topo, face_id, trim, None, origin, direction)
-}
-
-/// [`count_face_ray_crossings_with_trim`] with an optional per-face cache
-/// from a prepared context.
-///
-/// Every cached value equals what `None` recomputes, so the count is
-/// identical.
+/// Count a face's crossings with optional prepared trim data and cache.
 ///
 /// # Errors
 ///
@@ -2363,24 +2356,32 @@ pub fn count_face_ray_crossings_cached(
     cache: Option<&FaceCache>,
     origin: Point3,
     direction: Vec3,
+    elliptic_trim: EllipticTrim,
 ) -> Result<u32, CheckError> {
     let face = topo.face(face_id)?;
     match face.surface() {
         FaceSurface::Plane { normal, d } => ray_plane_crossings_with_trim(
-            topo, face_id, trim, cache, origin, direction, *normal, *d,
+            topo,
+            face_id,
+            trim,
+            cache,
+            origin,
+            direction,
+            *normal,
+            *d,
+            elliptic_trim,
         ),
         FaceSurface::Cylinder(cyl) => {
             let hits = ray_surface::ray_cylinder(origin, direction, cyl);
             count_quadric_crossings(origin, direction, &hits, |points| {
-                count_analytic_crossings_with_trim(
+                count_cylinder_hits(
                     topo,
                     face_id,
                     trim,
                     cache,
                     points,
-                    |p| cyl.project_point(p),
-                    false,
-                    None,
+                    cyl,
+                    elliptic_trim != EllipticTrim::Sampled,
                 )
             })
         }
@@ -2457,6 +2458,43 @@ pub fn count_face_ray_crossings_cached(
     }
 }
 
+fn count_cylinder_hits(
+    topo: &Topology,
+    face_id: FaceId,
+    trim: Option<&FaceTrimData>,
+    cache: Option<&FaceCache>,
+    hits: &[Point3],
+    cylinder: &remus_math::surfaces::CylindricalSurface,
+    exact_elliptic_trims: bool,
+) -> Result<u32, CheckError> {
+    if hits.is_empty() {
+        return Ok(0);
+    }
+    if exact_elliptic_trims {
+        let read = || cylinder_cap_band::CylinderCapBand::read(topo, face_id, cylinder);
+        let owned;
+        let band = if let Some(cache) = cache {
+            cache.cylinder_cap_band.get_or_init(read).as_ref()
+        } else {
+            owned = read();
+            owned.as_ref()
+        };
+        if let Some(band) = band {
+            return Ok(hits.iter().filter(|&&point| band.contains(point)).count() as u32);
+        }
+    }
+    count_analytic_crossings_with_trim(
+        topo,
+        face_id,
+        trim,
+        cache,
+        hits,
+        |p| cylinder.project_point(p),
+        false,
+        None,
+    )
+}
+
 /// UV trim membership of a point on a cylinder, cone or torus face, by the
 /// same containment the ray crossings use. `None` for other surfaces.
 ///
@@ -2472,16 +2510,9 @@ pub fn analytic_uv_trim_contains(
 ) -> Result<Option<bool>, CheckError> {
     let hits = [point];
     let count = match topo.face(face_id)?.surface() {
-        FaceSurface::Cylinder(cyl) => count_analytic_crossings_with_trim(
-            topo,
-            face_id,
-            Some(trim),
-            cache,
-            &hits,
-            |p| cyl.project_point(p),
-            false,
-            None,
-        )?,
+        FaceSurface::Cylinder(cyl) => {
+            count_cylinder_hits(topo, face_id, Some(trim), cache, &hits, cyl, true)?
+        }
         FaceSurface::Cone(cone) => count_analytic_crossings_with_trim(
             topo,
             face_id,
@@ -2559,44 +2590,61 @@ fn exact_plane_trim_for(
     }
 }
 
-/// Exact trim membership of a plane hit on a face bounded by lines and
-/// circles (RFC 0008 F1). The chorded polygon's inradius falls short of a
-/// circular rim by its sagitta, a band no graze margin covers, so a ray
-/// through that band would miss the cap while crossing the exact wall.
+/// Exact trim membership of plane hits for lines, circular arcs and
+/// complete ellipses. Chorded polygons stop short of a conic rim by
+/// their sagitta, so a ray in that band can miss the cap while
+/// crossing the exact wall.
 ///
-/// `None` when the face is straight-edged or the exact test declines (another
-/// curve kind, or an event it cannot resolve); the caller then keeps the
-/// polygon.
+/// Use the polygon for straight edges or an unsupported trim. When a cap
+/// is using its exact elliptical trim, an unresolved event abstains for
+/// the whole ray so the cylindrical wall cannot vote on a different rim.
 fn exact_plane_trim(
     topo: &Topology,
     face_id: FaceId,
     cache: Option<&FaceCache>,
     hit: Point3,
     normal: Vec3,
+    elliptic_trim: EllipticTrim,
 ) -> Result<Option<bool>, CheckError> {
-    let contains = |trim: &PlanarTrim| trim.contains(hit).ok();
-    Ok(match cache {
-        Some(cache) => {
-            let trim = if let Some(trim) = cache.plane_trim.get() {
-                trim
-            } else {
-                let trim = exact_plane_trim_for(topo, face_id, normal)?;
-                cache.plane_trim.get_or_init(|| trim)
-            };
-            trim.as_ref().and_then(contains)
-        }
-        None => exact_plane_trim_for(topo, face_id, normal)?
-            .as_ref()
-            .and_then(contains),
-    })
+    let owned;
+    let trim = if let Some(cache) = cache {
+        let cached = if let Some(trim) = cache.plane_trim.get() {
+            trim
+        } else {
+            let trim = exact_plane_trim_for(topo, face_id, normal)?;
+            cache.plane_trim.get_or_init(|| trim)
+        };
+        cached.as_ref()
+    } else {
+        owned = exact_plane_trim_for(topo, face_id, normal)?;
+        owned.as_ref()
+    };
+    let Some(trim) = trim else {
+        return Ok(None);
+    };
+    if elliptic_trim == EllipticTrim::Sampled && trim.has_complete_ellipse() {
+        return Ok(None);
+    }
+    if elliptic_trim == EllipticTrim::PairedCap {
+        return trim
+            .contains_cylinder_cap(hit)
+            .map(Some)
+            .map_err(|error| match error {
+                CheckError::DistanceFailed(_) => {
+                    CheckError::ClassificationFailed(super::ELLIPTIC_CAP_RAY_GRAZE.into())
+                }
+                other => other,
+            });
+    }
+    Ok(trim.contains(hit).ok())
 }
 
 /// Ray-plane intersection with point-in-polygon boundary test.
 ///
 /// Takes caller-supplied trim data. `None` rebuilds it on demand in the
 /// pre-refactor lazy order: the outer polygon first, hole polygons only when
-/// the hit survives outer containment. A face with circular edges is decided
-/// exactly first ([`exact_plane_trim`]).
+/// the hit survives outer containment. Supported curved boundaries are
+/// decided exactly first ([`exact_plane_trim`]).
 #[allow(clippy::too_many_arguments)]
 fn ray_plane_crossings_with_trim(
     topo: &Topology,
@@ -2607,6 +2655,7 @@ fn ray_plane_crossings_with_trim(
     direction: Vec3,
     normal: Vec3,
     d: f64,
+    elliptic_trim: EllipticTrim,
 ) -> Result<u32, CheckError> {
     let t = match ray_surface::ray_plane(origin, direction, normal, d) {
         Some(t) => t,
@@ -2614,7 +2663,7 @@ fn ray_plane_crossings_with_trim(
     };
 
     let hit = origin + direction * t;
-    if let Some(inside) = exact_plane_trim(topo, face_id, cache, hit, normal)? {
+    if let Some(inside) = exact_plane_trim(topo, face_id, cache, hit, normal, elliptic_trim)? {
         return Ok(u32::from(inside));
     }
     if let Some(cached) = trim {
@@ -3048,16 +3097,9 @@ fn surface_point_in_face_with(
             return Ok(point_in_polygon_3d(&point, &trim.outer, normal)
                 && !hit_in_hole_3d(&trim.holes, point, *normal));
         }
-        FaceSurface::Cylinder(surface) => count_analytic_crossings_with_trim(
-            topo,
-            face_id,
-            trim,
-            cache,
-            &hits,
-            |p| surface.project_point(p),
-            false,
-            None,
-        )?,
+        FaceSurface::Cylinder(surface) => {
+            count_cylinder_hits(topo, face_id, trim, cache, &hits, surface, true)?
+        }
         FaceSurface::Cone(surface) => count_analytic_crossings_with_trim(
             topo,
             face_id,
@@ -3331,7 +3373,8 @@ mod spherical_triangle_tests {
                             Some(&trim),
                             Some(&cache),
                             origin,
-                            -q
+                            -q,
+                            EllipticTrim::Independent,
                         )
                         .unwrap(),
                         expected

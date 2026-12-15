@@ -4,7 +4,7 @@ use remus_math::det_hash::{DetHashMap, DetHashSet};
 use remus_math::filtered::filtered_orient2d;
 use remus_math::vec::{Point2, Point3, Vec3};
 use remus_topology::Topology;
-use remus_topology::face::FaceSurface;
+use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
 use super::TriangleMesh;
@@ -835,36 +835,42 @@ pub fn sample_solid_edges_filtered(
 ) -> Result<EdgeLines, crate::OperationsError> {
     let edges = remus_topology::explorer::solid_edges(topo, solid)?;
 
-    let edge_face_map = if filter_smooth {
+    let edge_faces = if filter_smooth {
         Some(remus_topology::explorer::edge_to_face_map(topo, solid)?)
     } else {
         None
     };
-
     let mut result = EdgeLines {
         positions: Vec::new(),
         offsets: Vec::with_capacity(edges.len()),
     };
-
-    for edge_id in &edges {
-        if let Some(ref efm) = edge_face_map
-            && let Some(faces) = efm.get(&edge_id.index())
-            && faces.len() == 2
+    for edge_id in edges {
+        if let Some(faces) = edge_faces
+            .as_ref()
+            .and_then(|map| map.get(&edge_id.index()))
+            && !is_wireframe_edge(topo, faces)?
         {
-            let fa = topo.face(faces[0])?;
-            let fb = topo.face(faces[1])?;
-            if surfaces_equivalent(fa.surface(), fb.surface()) {
-                continue;
-            }
+            continue;
         }
-
         result.offsets.push(result.positions.len());
-        let edge = topo.edge(*edge_id)?;
+        let edge = topo.edge(edge_id)?;
         let points = sample_edge(topo, edge, deflection, angular_tol, false)?;
         result.positions.extend(points);
     }
-
     Ok(result)
+}
+
+/// Whether an edge contributes to the wireframe. Seams between two faces
+/// on the same support surface are omitted.
+pub fn is_wireframe_edge(
+    topo: &Topology,
+    faces: &[FaceId],
+) -> Result<bool, crate::OperationsError> {
+    let [a, b] = faces else { return Ok(true) };
+    Ok(!surfaces_equivalent(
+        topo.face(*a)?.surface(),
+        topo.face(*b)?.surface(),
+    ))
 }
 
 /// Weld remaining boundary vertices by merging coincident positions.
