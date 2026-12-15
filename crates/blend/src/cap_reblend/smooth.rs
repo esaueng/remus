@@ -304,10 +304,10 @@ fn check(
 ///    (its extent's ratio), and the placed net's own: the source net's
 ///    rounding travels with it, and the map rounds at the destination.
 /// 3. The net the placed record regenerates, rows the way `placed` stores
-///    them, replaces `placed` when the surface moves by at most [`SNAP`]
-///    (bounded as [`surface_gap`] does), so the face still meets its
-///    independently placed edges; storing it keeps a chain of placements
-///    from accumulating rounding.
+///    them, replaces `placed` when the surface moves by at most 1e-8
+///    (`SNAP`, a tenth of the linear tolerance; bounded as `surface_gap`
+///    does), so the face still meets its independently placed edges;
+///    storing it keeps a chain of placements from accumulating rounding.
 ///
 /// Otherwise the result is `placed` without a record, as any rebuilt net
 /// is.
