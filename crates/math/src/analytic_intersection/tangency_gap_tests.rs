@@ -358,3 +358,168 @@ fn far_nearly_parallel_readings_are_unchanged() {
     }
     assert!(kept > 0);
 }
+
+/// The K10 bands (`c1`'s then `c2`'s, from each stored origin) at `scale`:
+/// the bar over `x ∈ [x0, 30]`, the drill over `z ∈ [z0, 30]`, either left
+/// out where `None`.
+fn k10_bands(scale: f64, x0: Option<f64>, z0: Option<f64>) -> [Option<(f64, f64)>; 2] {
+    [
+        x0.map(|x| ((30.0 + x) * scale, 60.0 * scale)),
+        z0.map(|z| ((30.0 + z) * scale, 60.0 * scale)),
+    ]
+}
+
+/// #2375 review (round 4): the K10 neck lies at `(0, 10, 0)`; a bounded
+/// call whose bands keep the faces clear of it (the bar from `x = 6.8`, or
+/// the drill from `z = 9.95`, or both, the other band whole or left out)
+/// is never refused there, at any scale, seam or placement, in either
+/// order: the faces never come near the contact. Where the whole bands
+/// refuse the neck, the trimmed reading is the `-tol` clamp's own, bit for
+/// bit, and the refusal counter stays at zero. A trimmed bar alone still
+/// crosses the drill (at `x ∈ [6.8, 7]`): that section is read, on both
+/// walls. Before, the neck refused every bounded call, wherever its bands.
+#[test]
+fn a_neck_outside_a_band_is_read_as_the_clamp_reads_it() {
+    let shifts = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(2000.0, 0.0, 0.0)];
+    let trims = [
+        (Some(6.8), Some(9.95)),
+        (Some(6.8), Some(-30.0)),
+        (Some(6.8), None),
+        (Some(-30.0), Some(9.95)),
+        (None, Some(9.95)),
+    ];
+    let mut whole_refused = 0;
+    for scale in [1e-2, 1e-3, 7e-4, 5e-4, 1e-4] {
+        for &shift in &shifts {
+            for spin in SPINS {
+                for dy in [-2e-7, -3e-8, 3e-8, 2e-7] {
+                    let (bar, drill) = k10_at(scale, dy, spin, shift);
+                    for (x0, z0) in trims {
+                        let bands = k10_bands(scale, x0, z0);
+                        let whole = k10_bands(scale, x0.map(|_| -30.0), z0.map(|_| -30.0));
+                        for (c1, c2, bands, whole, first) in [
+                            (&bar, &drill, bands, whole, "bar"),
+                            (
+                                &drill,
+                                &bar,
+                                [bands[1], bands[0]],
+                                [whole[1], whole[0]],
+                                "drill",
+                            ),
+                        ] {
+                            let label = format!(
+                                "scale {scale}, shift {shift:?}, spin {spin:?}, dy {dy}, \
+                                 trims {x0:?}/{z0:?}, {first} first"
+                            );
+                            for fit in [CylCylFit::Direct, CylCylFit::Stable] {
+                                let scope = UnresolvedSectionScope::enter();
+                                let read = sample_cylinder_cylinder(c1, c2, fit, Some(bands));
+                                assert!(read.is_ok(), "{label}, {fit:?}: refused");
+                                assert_eq!(scope.refused(), 0, "{label}, {fit:?}: counted");
+                                let refused =
+                                    sample_cylinder_cylinder(c1, c2, fit, Some(whole)).is_err();
+                                if refused {
+                                    whole_refused += 1;
+                                    let clamp = with_clamp_only(|| {
+                                        sample_cylinder_cylinder(c1, c2, fit, Some(bands))
+                                    });
+                                    assert_eq!(
+                                        format!("{read:?}"),
+                                        format!("{clamp:?}"),
+                                        "{label}, {fit:?}: not the clamp's reading"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // The neck the trims clear is one the whole bands refuse.
+    assert!(whole_refused > 0, "no whole-band refusal to clear");
+    // The trimmed bar still crosses the drill, and that section is read.
+    let (bar, drill) = k10(7e-4, 3e-8, [0.0, 0.0]);
+    let curves = try_algebraic_intersection(
+        &AnalyticSurface::Cylinder(&bar),
+        &AnalyticSurface::Cylinder(&drill),
+        k10_bands(7e-4, Some(6.8), None)[0],
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!curves.is_empty(), "the crossing at x ∈ [6.8, 7] was lost");
+    assert_on_both_walls(&bar, &drill, &curves, "trimmed bar");
+}
+
+/// #2375 review (round 4): a neck inside the bands (both whole, or one
+/// starting half a unit before it, `x ≥ −0.5` or `z ≥ −0.5`), or with a band
+/// left out, is refused as before in both orders and counted by
+/// [`UnresolvedSectionScope`] as the sampler's quality refusal. A neck half a
+/// unit past a band's edge (`x ≥ 0.5` or `z ≥ 0.5`) is refused, or read only
+/// where every sampled point of its window lies past that edge (the other
+/// wall's rulings at the neck lie wholly at `x = 7 cos u` or `z = 10 sin u`),
+/// and then exactly as the clamp alone reads it, as before #2375.
+#[test]
+fn a_neck_inside_or_near_the_bands_is_still_refused() {
+    let scale = 7e-4;
+    let (bar, drill) = k10(scale, 3e-8, [0.0, 0.0]);
+    let mut read_past = 0;
+    for (x0, z0, inside) in [
+        (Some(-30.0), Some(-30.0), true),
+        (Some(-0.5), Some(-30.0), true),
+        (Some(-30.0), Some(-0.5), true),
+        (Some(-0.5), Some(-0.5), true),
+        (Some(-30.0), None, true),
+        (None, Some(-30.0), true),
+        (Some(0.5), Some(-30.0), false),
+        (Some(-30.0), Some(0.5), false),
+    ] {
+        let [band_bar, band_drill] = k10_bands(scale, x0, z0);
+        for (a, b, band_a, band_b, first) in [
+            (&bar, &drill, band_bar, band_drill, "bar"),
+            (&drill, &bar, band_drill, band_bar, "drill"),
+        ] {
+            let read = || {
+                try_algebraic_intersection(
+                    &AnalyticSurface::Cylinder(a),
+                    &AnalyticSurface::Cylinder(b),
+                    band_a,
+                    band_b,
+                )
+            };
+            let scope = UnresolvedSectionScope::enter();
+            let reading = read();
+            let label = format!("trims {x0:?}/{z0:?}, {first} first");
+            match reading {
+                Err(error) => {
+                    assert!(
+                        matches!(error, MathError::ConvergenceFailure { iterations: 0 }),
+                        "{label}: {error:?}"
+                    );
+                    assert!(scope.refused() > 0, "{label}: not counted");
+                    assert!(
+                        scope.refused_with(&error),
+                        "{label}: not the sampler's refusal"
+                    );
+                    // A solver's own failure is never read as the refusal.
+                    assert!(!scope.refused_with(&MathError::ConvergenceFailure { iterations: 12 }));
+                }
+                Ok(curves) => {
+                    assert!(!inside, "{label}: a neck inside the bands was read");
+                    assert_eq!(scope.refused(), 0, "{label}: read yet counted");
+                    assert_eq!(
+                        format!("{curves:?}"),
+                        format!("{:?}", with_clamp_only(read).unwrap()),
+                        "{label}: not the clamp's reading"
+                    );
+                    read_past += 1;
+                }
+            }
+        }
+    }
+    assert!(read_past > 0, "no neck past a band was read");
+    // Outside any scope's count, the same error is no refusal.
+    let scope = UnresolvedSectionScope::enter();
+    assert!(!scope.refused_with(&MathError::ConvergenceFailure { iterations: 0 }));
+}

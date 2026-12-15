@@ -237,6 +237,34 @@ impl OuterComponents {
     }
 }
 
+/// The exact power of two that brings a pair of component boxes smaller than
+/// a unit (their union's diagonal) to between one and two units across, or
+/// `1` for a pair a unit or more across. Scaling by it is exact (no
+/// coordinate is brought past a sixteenth of the largest float).
+fn unit_scale(a: &remus_math::aabb::Aabb3, b: &remus_math::aabb::Aabb3) -> f64 {
+    let span = Vec3::new(
+        a.max.x().max(b.max.x()) - a.min.x().min(b.min.x()),
+        a.max.y().max(b.max.y()) - a.min.y().min(b.min.y()),
+        a.max.z().max(b.max.z()) - a.min.z().min(b.min.z()),
+    )
+    .length();
+    if !(span.is_finite() && span > 0.0 && span < 1.0) {
+        return 1.0;
+    }
+    // Its coordinates stay finite: doubling stops while the farthest one,
+    // doubled again, would pass a sixteenth of the largest float.
+    let reach = [a.min, a.max, b.min, b.max]
+        .iter()
+        .flat_map(|p| [p.x().abs(), p.y().abs(), p.z().abs()])
+        .fold(span, f64::max);
+    // The doublings that bring `span` to `[1, 2)`.
+    let mut unit = 1.0_f64;
+    while span * unit < 1.0 && reach * unit < f64::MAX / 32.0 {
+        unit *= 2.0;
+    }
+    unit
+}
+
 /// Whether any two OUTER-shell face components materially overlap in space.
 ///
 /// The hazard is NESTING — a tool fragment left closed but floating inside the
@@ -358,10 +386,27 @@ fn outer_components_materially_overlap(
                         }
                     }
                 }
+                // The triangle test's coplanarity gate compares a squared
+                // cross product with the margin times the larger normal, which
+                // is not dimensionless: triangles with areas near `1e-8`
+                // (meshed caps at `1e-4` of the #2375 K10 pair) read as
+                // coplanar however steeply they meet. Read a part smaller than
+                // a unit at unit size, scaled by an exact power of two, the
+                // margin with it; parts a unit or more across are read as
+                // before, bit for bit.
+                let unit = unit_scale(a, b);
+                let scaled = |t: [Point3; 3]| {
+                    t.map(|p| Point3::new(p.x() * unit, p.y() * unit, p.z() * unit))
+                };
                 if triangles[0].iter().any(|&ta| {
-                    triangles[1]
-                        .iter()
-                        .any(|&tb| crate::triangle_intersection::triangles_intersect(ta, tb, eps))
+                    let ta = scaled(ta);
+                    triangles[1].iter().any(|&tb| {
+                        crate::triangle_intersection::triangles_intersect(
+                            ta,
+                            scaled(tb),
+                            eps * unit,
+                        )
+                    })
                 }) {
                     return Ok(true);
                 }

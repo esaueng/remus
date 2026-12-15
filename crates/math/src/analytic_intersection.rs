@@ -5546,6 +5546,55 @@ enum Dip {
     Unresolved,
 }
 
+std::thread_local! {
+    /// Cylinder sections [`sample_cylinder_cylinder`] has refused on this
+    /// thread as unresolved: a running count, read by
+    /// [`UnresolvedSectionScope`].
+    static UNRESOLVED_SECTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The cylinder sections refused as unresolved on this thread since the
+/// scope was entered.
+///
+/// The cylinder-cylinder sampler refuses a section it cannot read
+/// (a hidden dip no reading decides, or two loops no fit keeps apart) with
+/// [`MathError::ConvergenceFailure`] at zero iterations, so that neither the
+/// other operand order nor the marcher reads it in its place. That is a
+/// quality refusal, not a solver that failed to converge: an operation that
+/// reports its errors as they arrive (a region boolean) can tell the two
+/// apart through this scope and report the refusal as its exact-only
+/// policy's own.
+#[derive(Debug)]
+pub struct UnresolvedSectionScope {
+    start: u64,
+}
+
+impl UnresolvedSectionScope {
+    /// Start counting on this thread.
+    #[must_use]
+    pub fn enter() -> Self {
+        Self {
+            start: UNRESOLVED_SECTIONS.with(std::cell::Cell::get),
+        }
+    }
+
+    /// Sections refused as unresolved since [`Self::enter`].
+    #[must_use]
+    pub fn refused(&self) -> u64 {
+        UNRESOLVED_SECTIONS.with(std::cell::Cell::get) - self.start
+    }
+
+    /// Whether `error` is the sampler's refusal of an unresolved section,
+    /// one of which this scope has counted: a
+    /// [`MathError::ConvergenceFailure`] at zero iterations, with at least
+    /// one refusal since [`Self::enter`]. A solver that failed to converge
+    /// reports the iterations it ran.
+    #[must_use]
+    pub fn refused_with(&self, error: &MathError) -> bool {
+        self.refused() > 0 && matches!(error, MathError::ConvergenceFailure { iterations: 0 })
+    }
+}
+
 #[cfg(test)]
 std::thread_local! {
     /// Test-only: read every cylinder pair about its stored origins, as
@@ -5715,7 +5764,12 @@ fn sample_cylinder_cylinder(
     // the section: neither the other operand order nor the marcher reads it
     // better.
     let tolerance = Tolerance::new().linear;
-    let unresolved = Err(MathError::ConvergenceFailure { iterations: 0 });
+    // Counted for [`UnresolvedSectionScope`], so an operation can report it
+    // as the quality refusal it is.
+    let unresolved = || {
+        UNRESOLVED_SECTIONS.with(|count| count.set(count.get() + 1));
+        Err(MathError::ConvergenceFailure { iterations: 0 })
+    };
     let gap_passes_band = |minus_disc: f64| {
         let e = minus_disc / (4.0 * a_coeff);
         e / (r2.mul_add(r2, e).sqrt() + r2) > tangent_band
@@ -5965,6 +6019,72 @@ fn sample_cylinder_cylinder(
         let on = |signed: f64| c1.evaluate(u, along((signed - b_coeff) / (2.0 * a_coeff)));
         (on(root) - on(-root)).length() <= weld_band
     };
+    // Whether the section about the dip at sample `u_i` (both branches over
+    // the steps either side, a double root standing in where `disc` dips
+    // below zero) lies wholly to one side of one of a bounded call's bands,
+    // clear of it by a margin: twice the longest step between its points,
+    // the fit target, the weld band and the points' rounding. The section a
+    // face pair keeps lies in both bands, so such a dip is no part of it:
+    // a refusal there would refuse a pair whose faces never come near the
+    // contact (a bar and a drill trimmed short of where their carriers
+    // touch, #2375 review), and the dip is read by the `-tol` clamp, as it
+    // always was. Read on 65 angles per branch, about the axes' closest
+    // points where this reading has them: a sampled bound, not a proof,
+    // whose margin covers the section between its points. An unbounded
+    // call, or a band the dip's section enters or comes near, never clears
+    // it: the refusal stands.
+    let dip_off_bands = |u_i: f64, centre: Option<Vec3>| -> bool {
+        const PIECES: usize = 64;
+        let Some(bands) = bands else {
+            return false;
+        };
+        let centre = centre.or_else(|| closest.map(|(d, _)| d));
+        let mut branches = [
+            Vec::with_capacity(PIECES + 1),
+            Vec::with_capacity(PIECES + 1),
+        ];
+        for j in 0..=PIECES {
+            let u = (2.0 * step).mul_add(j as f64 / PIECES as f64, u_i - step);
+            let (b_coeff, disc) =
+                centre.map_or_else(|| quadratic_at(u), |d| quadratic_about(u, Some(d)));
+            let root = disc.max(0.0).sqrt();
+            for (branch, signed) in branches.iter_mut().zip([root, -root]) {
+                let v = (signed - b_coeff) / (2.0 * a_coeff);
+                branch.push(c1.evaluate(u, centre.map_or_else(|| along(v), |_| closest_t1 + v)));
+            }
+        }
+        let spread = branches
+            .iter()
+            .flat_map(|branch| branch.windows(2).map(|w| (w[1] - w[0]).length()))
+            .fold(0.0_f64, f64::max);
+        let margin = 2.0f64.mul_add(spread, CYL_CYL_FIT_TARGET + weld_band);
+        let position = |p: Point3| Vec3::new(p.x(), p.y(), p.z()).length();
+        [(c1, bands[0]), (c2, bands[1])]
+            .into_iter()
+            .any(|(c, band)| {
+                band.is_some_and(|(a, b)| {
+                    let (lo, hi) = (a.min(b), a.max(b));
+                    let side = |p: Point3| {
+                        let q = p - c.origin();
+                        let v = Vec3::new(q.x(), q.y(), q.z()).dot(c.axis());
+                        let slack = (64.0 * f64::EPSILON)
+                            .mul_add(position(p) + position(c.origin()), margin);
+                        if v < lo - slack {
+                            Some(false)
+                        } else if v > hi + slack {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    };
+                    let mut points = branches.iter().flatten().map(|&p| side(p));
+                    let Some(Some(first)) = points.next() else {
+                        return false;
+                    };
+                    points.all(|s| s == Some(first))
+                })
+            })
+    };
     for i in 0..n_samples {
         let (prev, next) = ((i + n_samples - 1) % n_samples, (i + 1) % n_samples);
         let has = |j: usize| samples[j].is_some();
@@ -5993,15 +6113,18 @@ fn sample_cylinder_cylinder(
             }
             f64::midpoint(lo, hi)
         };
-        let mut u_min = minimum(&disc_at);
+        let u_first = minimum(&disc_at);
+        let mut u_min = u_first;
         disc_minima.push(u_min);
         let neighbours = (has(prev) && has(next)).then(|| [discs[prev], discs[next]]);
         let mut centre = None;
+        // Whether the readings below refuse the section at this dip.
+        let mut refused = false;
         match read_dip(disc_at(u_min), neighbours) {
             Dip::Open => {}
-            Dip::Closed if pinched(u_min, None, disc_rounding) => return unresolved,
+            Dip::Closed if pinched(u_min, None, disc_rounding) => refused = true,
             Dip::Closed => continue,
-            Dip::Unresolved => return unresolved,
+            Dip::Unresolved => refused = true,
             Dip::Reread => {
                 let Some((d, round)) = closest else {
                     continue;
@@ -6011,17 +6134,15 @@ fn sample_cylinder_cylinder(
                 let neighbours = [about(u_i - step), about(u_i + step)];
                 match read_dip_about(about(u_min), neighbours, round) {
                     Dip::Open => centre = Some(d),
-                    Dip::Unresolved => return unresolved,
-                    Dip::Closed | Dip::Reread if pinched(u_min, Some(d), round) => {
-                        return unresolved;
-                    }
+                    Dip::Unresolved => refused = true,
+                    Dip::Closed | Dip::Reread if pinched(u_min, Some(d), round) => refused = true,
                     Dip::Closed | Dip::Reread => continue,
                 }
             }
         }
         // The two windows' ends across the gap: closer than the fit target,
         // no fit keeps the loops apart, and the section is refused.
-        if !clamp_only {
+        if !refused && !clamp_only {
             let tip = |u_in: f64| {
                 let u = tangency_u(u_in, u_min, centre);
                 let b_coeff =
@@ -6029,15 +6150,27 @@ fn sample_cylinder_cylinder(
                 let v = -b_coeff / (2.0 * a_coeff);
                 c1.evaluate(u, centre.map_or_else(|| along(v), |_| closest_t1 + v))
             };
-            if (tip(u_i - step) - tip(u_i + step)).length() <= CYL_CYL_FIT_TARGET {
-                return unresolved;
+            refused = (tip(u_i - step) - tip(u_i + step)).length() <= CYL_CYL_FIT_TARGET;
+        }
+        // A refused dip whose section lies outside a bounded call's band is
+        // read by the `-tol` clamp alone, as it always was: open below it,
+        // closed otherwise, its samples kept.
+        if refused {
+            if !dip_off_bands(u_i, centre) {
+                return unresolved();
             }
+            if disc_at(u_first) >= -tolerance {
+                continue;
+            }
+            // `read_dip` opened it on the clamp: about this reading's own
+            // origin, at its own minimum.
+            debug_assert!(centre.is_none() && u_min.to_bits() == u_first.to_bits());
         }
         // A sample inside the gap (`disc < 0`, kept by the clamp) bounds no
         // window: the windows either side end at the tangencies bisected
         // from their own samples towards it.
         let inside = centre.map_or(discs[i], |d| quadratic_about(u_i, Some(d)).1);
-        if inside < 0.0 && !clamp_only {
+        if inside < 0.0 && !clamp_only && !refused {
             in_gap.push(i);
         }
         if u_min < u_i {

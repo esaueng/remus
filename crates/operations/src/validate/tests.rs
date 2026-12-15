@@ -1564,3 +1564,158 @@ fn declared_cavity_faces_are_read_as_a_cavity_shell() {
     let report = validate_solid_with_cavity_faces(&topo, leaky, &inner_faces).unwrap();
     assert!(!report.is_valid(), "an open cavity skin must fail");
 }
+
+/// `solids`' outer-shell faces gathered into one shell, as a shell-merged
+/// union of separate lumps.
+fn shell_merged(
+    topo: &mut Topology,
+    solids: &[remus_topology::solid::SolidId],
+) -> remus_topology::solid::SolidId {
+    let mut faces = Vec::new();
+    for &solid in solids {
+        let shell = topo.solid(solid).unwrap().outer_shell();
+        faces.extend_from_slice(topo.shell(shell).unwrap().faces());
+    }
+    let shell = topo.add_shell(remus_topology::shell::Shell::new(faces).unwrap());
+    topo.add_solid(remus_topology::solid::Solid::new(shell, vec![]))
+}
+
+fn reports_disconnected(topo: &Topology, solid: remus_topology::solid::SolidId) -> bool {
+    validate_solid(topo, solid)
+        .unwrap()
+        .issues
+        .iter()
+        .any(|issue| issue.description.contains("disconnected"))
+}
+
+/// #2375 review (round 4): the overlap veto reads a shell-merged union of
+/// lumps alike at every scale and placement. The K10 bar trimmed to
+/// `x ∈ [6.8, 30]` and drill trimmed to `z ∈ [9.95, 30]` lie `0.0351` of a
+/// unit apart (times the scale; their cap rims are nearest): their disjoint
+/// union validates from full scale down to `1e-4`, where the lumps are
+/// `3.5e-6` apart, also moved along the bar and placed off the origin. Before,
+/// at `1e-4` (and at `3e-4` with the drill `2e-7` higher) it was reported
+/// disconnected: the triangle test's coplanarity gate, not dimensionless, read
+/// perpendicular cap triangles with areas near `1e-8` as coplanar (the meshes'
+/// `1e-4` chord floor, coarser than the gap, plays no part: with the triangles
+/// read at unit size every row reads right on it). Genuine overlaps stay
+/// disconnected at every scale and placement: the untrimmed K10 pair, boxes
+/// overlapping by half or by a hundredth of their size, a box nested in
+/// another, and two slabs crossing in a plus sign (no vertex of either inside
+/// the other, so only the triangle test sees it); boxes a hundredth of their
+/// size apart validate.
+#[test]
+fn overlap_veto_reads_alike_at_every_scale() {
+    use remus_math::mat::Mat4;
+    type Lumps = Box<dyn Fn(&mut Topology) -> Vec<remus_topology::solid::SolidId>>;
+    fn placed(topo: &mut Topology, solid: remus_topology::solid::SolidId, steps: &[Mat4]) {
+        for step in steps {
+            crate::transform::transform_solid(topo, solid, step).unwrap();
+        }
+    }
+    let boxed = |topo: &mut Topology, size: [f64; 3], at: [f64; 3], s: f64, place: &Mat4| {
+        let solid =
+            crate::primitives::make_box(topo, size[0] * s, size[1] * s, size[2] * s).unwrap();
+        placed(
+            topo,
+            solid,
+            &[Mat4::translation(at[0] * s, at[1] * s, at[2] * s), *place],
+        );
+        solid
+    };
+    let k10 = |topo: &mut Topology, s: f64, dy: f64, trimmed: bool, place: &Mat4| {
+        let (bar_x, bar_len, drill_z, drill_len) = if trimmed {
+            (6.8, 23.2, 9.95, 20.05)
+        } else {
+            (-30.0, 60.0, -30.0, 60.0)
+        };
+        let bar = crate::primitives::make_cylinder(topo, 10.0 * s, bar_len * s).unwrap();
+        placed(
+            topo,
+            bar,
+            &[
+                Mat4::rotation_y(std::f64::consts::FRAC_PI_2),
+                Mat4::translation(bar_x * s, 0.0, 0.0),
+                *place,
+            ],
+        );
+        let drill = crate::primitives::make_cylinder(topo, 7.0 * s, drill_len * s).unwrap();
+        placed(
+            topo,
+            drill,
+            &[Mat4::translation(0.0, (3.0 + dy) * s, drill_z * s), *place],
+        );
+        [bar, drill]
+    };
+    let mut wrong = Vec::new();
+    for s in [1.0, 7e-4, 3e-4, 1e-4] {
+        for (name, place) in [
+            ("origin", Mat4::identity()),
+            ("along", Mat4::translation(2000.0 * s, 0.0, 0.0)),
+            ("off", Mat4::translation(1.0, -2.0, 0.5)),
+        ] {
+            let mut cases: Vec<(String, bool, Lumps)> = Vec::new();
+            for dy in [3e-8, -3e-8, 2e-7] {
+                cases.push((
+                    format!("K10 trimmed dy {dy}"),
+                    false,
+                    Box::new(move |t| k10(t, s, dy, true, &place).to_vec()),
+                ));
+            }
+            cases.push((
+                "K10 whole".into(),
+                true,
+                Box::new(move |t| k10(t, s, 3e-8, false, &place).to_vec()),
+            ));
+            let pair = |a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3])| {
+                move |t: &mut Topology| {
+                    vec![boxed(t, a.0, a.1, s, &place), boxed(t, b.0, b.1, s, &place)]
+                }
+            };
+            let cube = ([10.0; 3], [0.0; 3]);
+            cases.push((
+                "boxes half over".into(),
+                true,
+                Box::new(pair(cube, ([10.0; 3], [5.0; 3]))),
+            ));
+            cases.push((
+                "boxes 0.01 over".into(),
+                true,
+                Box::new(pair(cube, ([10.0; 3], [9.99, 5.0, 5.0]))),
+            ));
+            cases.push((
+                "box nested".into(),
+                true,
+                Box::new(pair(cube, ([2.0; 3], [4.0; 3]))),
+            ));
+            cases.push((
+                "slabs crossing".into(),
+                true,
+                Box::new(pair(
+                    ([10.0, 0.2, 1.0], [0.0, 4.9, 0.0]),
+                    ([0.2, 10.0, 0.5], [4.9, 0.0, 0.25]),
+                )),
+            ));
+            cases.push((
+                "boxes 0.01 apart".into(),
+                false,
+                Box::new(pair(cube, ([10.0; 3], [10.01, 5.0, 5.0]))),
+            ));
+            for (case, overlapping, build) in &cases {
+                let mut topo = Topology::new();
+                let lumps = build(&mut topo);
+                let union = shell_merged(&mut topo, &lumps);
+                if reports_disconnected(&topo, union) != *overlapping {
+                    wrong.push(format!(
+                        "scale {s}, {name}, {case}: overlapping {overlapping}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} rows read wrong: {wrong:#?}",
+        wrong.len()
+    );
+}

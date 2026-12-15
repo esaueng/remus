@@ -569,3 +569,108 @@ fn bridge_at_seven_ten_thousandths_is_kept_and_its_neck_refused() {
         );
     }
 }
+
+/// The K10 bar over `x ∈ [6.8, 30]` and drill over `z ∈ [9.95, 30]` at
+/// `scale` (the drill's axis at `y = 3 + dy`), through a batch: their faces
+/// never come near the point where their carriers touch.
+fn trimmed_batch(scale: f64, dy: f64, v2: bool, ops: &[Value]) -> (RemusKernel, Vec<Value>) {
+    let mut bar_at = scaled(bar(), scale);
+    bar_at[3] = 6.8 * scale;
+    let mut drill_at = drill();
+    drill_at[7] = 3.0 + dy;
+    drill_at[11] = 9.95;
+    let drill_at = scaled(drill_at, scale);
+    let mut request = vec![
+        json!({"op": "makeCylinder", "args": {"radius": 10.0 * scale, "height": 23.2 * scale}}),
+        json!({"op": "transform", "args": {"solid": 0, "matrix": bar_at}}),
+        json!({"op": "makeCylinder", "args": {"radius": 7.0 * scale, "height": 20.05 * scale}}),
+        json!({"op": "transform", "args": {"solid": 1, "matrix": drill_at}}),
+    ];
+    request.extend_from_slice(ops);
+    let request = Value::Array(request).to_string();
+    let mut kernel = RemusKernel::new();
+    let response = if v2 {
+        kernel.execute_batch_v2(&request)
+    } else {
+        kernel.execute_batch(&request)
+    };
+    let cells = serde_json::from_str(&response).unwrap();
+    (kernel, cells)
+}
+
+/// #2375 review (round 4): at `7e-4` of the scale the bar trimmed to
+/// `x ∈ [6.8, 30]` and the drill to `z ∈ [9.95, 30]` (the drill `3e-8`
+/// past the wall) lie `2.4e-4` apart where their extents overlap. The cut
+/// returns the bar, valid and of its volume, through `cutDetailed` and
+/// `cut` in both batches. Before, the neck where the carriers touch, far
+/// from either face, refused every route with `exact_only_unattainable`.
+#[test]
+fn trimmed_pair_clear_of_the_contact_cuts_to_the_bar() {
+    let scale: f64 = 7e-4;
+    let dy = 3e-8;
+    let expected = std::f64::consts::PI * 100.0 * 23.2 * scale.powi(3);
+    let check = |kernel: &RemusKernel, solid: u32, label: &str| {
+        assert_eq!(kernel.validate_solid(solid).unwrap(), 0, "{label}");
+        let volume = kernel.volume(solid, 1e-3 * scale).unwrap();
+        assert!(
+            (volume - expected).abs() <= 1e-9 * expected,
+            "{label}: volume {volume:e} vs the bar's {expected:e}"
+        );
+    };
+    for v2 in [false, true] {
+        let (mut kernel, cells) = trimmed_batch(
+            scale,
+            dy,
+            v2,
+            &[json!({"op": "cut", "args": {"solidA": 0, "solidB": 1}})],
+        );
+        let solid = u32::try_from(cells[4]["ok"].as_u64().unwrap()).unwrap();
+        check(&kernel, solid, &format!("v2={v2}, cut"));
+        let result =
+            serde_json::to_value(kernel.binary_boolean_detailed_impl(BooleanOp::Cut, "cut", 0, 1))
+                .unwrap();
+        assert_eq!(result["status"], "ok", "{result}");
+        let solid = u32::try_from(result["value"].as_u64().unwrap()).unwrap();
+        check(&kernel, solid, &format!("v2={v2}, cutDetailed"));
+    }
+}
+
+/// #2375 review (round 4): at `1e-4` of the scale, where the section is
+/// refused, the region routes report the refusal as the plain cut does:
+/// `quality_refused`, native code `exact_only_unattainable`, through
+/// `booleanRegions` and `booleanCompoundRegions` in `executeBatchV2` (an
+/// error in the legacy batch), with the session unchanged. Before, they
+/// reported the sampler's refusal as an internal `newton_nonconvergence`.
+#[test]
+fn refused_regions_below_the_resolved_scales_are_quality_refusals() {
+    let ops = [
+        json!({"op": "cut", "args": {"solidA": 0, "solidB": 1}}),
+        json!({"op": "booleanRegions", "args": {"operation": "cut", "solidA": 0, "solidB": 1}}),
+        json!({"op": "makeCompound", "args": {"solids": [0]}}),
+        json!({"op": "makeCompound", "args": {"solids": [1]}}),
+        json!({"op": "booleanCompoundRegions",
+               "args": {"operation": "cut", "compoundA": 0, "compoundB": 1}}),
+    ];
+    for dy in [-2e-7, -3e-8, 3e-8, 2e-7] {
+        for v2 in [false, true] {
+            let label = format!("dy {dy}, v2={v2}");
+            let (kernel, cells) = batch_at(1e-4, 0.0, dy, v2, &ops);
+            for cell in [4, 5, 8] {
+                let error = &cells[cell]["error"];
+                assert!(error.is_object() || error.is_string(), "{label}: {cells:?}");
+                if v2 {
+                    assert_eq!(error["category"], "quality_refused", "{label}: {error}");
+                    assert_eq!(
+                        error["details"]["kernelCode"], "exact_only_unattainable",
+                        "{label}: {error}"
+                    );
+                }
+            }
+            assert_eq!(
+                kernel.topo().num_solids(),
+                2,
+                "{label}: the session changed"
+            );
+        }
+    }
+}
