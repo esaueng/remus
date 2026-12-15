@@ -631,6 +631,41 @@ fn tilted_offset_ring_within_declared_uncertainty_imports() {
     );
 }
 
+/// A STEP file can permit more deviation than a portable arena document.
+/// The native reader may keep that geometry, but the bridge must not
+/// return bytes that its own decoder will refuse (#2025).
+#[test]
+fn step_ring_over_arena_budget_is_refused_before_handoff() {
+    use remus_io::arena_io::{deserialize_solids, serialize_solids};
+
+    let step = half_cylinder_fixture(
+        false,
+        None,
+        RingFixture {
+            edge_radius: 2.0004,
+            circle_offset_y: 3e-4,
+            circle_tilt: 1e-4,
+            uncertainty: 1e-3,
+            ..RingFixture::default()
+        },
+    );
+    let mut topo = Topology::new();
+    let report = read_step_with_report(&step, &mut topo).unwrap();
+    assert_eq!(report.solids().len(), 1);
+    let error = serialize_solids(&topo, report.solids()).unwrap_err();
+    assert!(error.to_string().contains("arena edge"));
+    assert!(error.to_string().contains("maximum is"));
+
+    let control = read_step_with_report(&half_cylinder(false), &mut topo).unwrap();
+    let bytes = serialize_solids(&topo, control.solids()).unwrap();
+    assert_eq!(
+        deserialize_solids(&bytes, &mut Topology::new())
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 #[test]
 fn displaced_rings_past_uncertainty_are_refused() {
     for fixture in [
