@@ -330,6 +330,24 @@ pub fn placed_carrier(
     }
 }
 
+/// The boss-corner record `surface` carries, when the reader trusts it.
+///
+/// The record must regenerate the stored carrier under the same check
+/// `recorded_read` makes before it reads the corner (the fold guard, then
+/// the whole regenerated net against the stored one, with the same
+/// allowances). `None` for a surface without a boss-corner record, or one
+/// whose record does not describe it (a stale or edited record, which the
+/// codecs keep as stored).
+#[must_use]
+pub fn verified_corner_record(surface: &NurbsSurface) -> Option<&BossCornerBall> {
+    let Some(SurfaceGenerator::BossCornerBall(record)) = surface.generator() else {
+        return None;
+    };
+    check(surface, record, ulp(net_size(surface)), true)
+        .is_ok()
+        .then_some(record)
+}
+
 /// The ruled station read of a recorded smooth corner carrier; `None` for
 /// a degree-1 carrier, which keeps its own read.
 ///
