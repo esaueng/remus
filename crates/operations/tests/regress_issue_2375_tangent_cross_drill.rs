@@ -30,6 +30,7 @@ use remus_check::classify::{ClassifyOptions, PointClassification, classify_point
 use remus_math::context::{FallbackPolicy, OperationContext};
 use remus_math::mat::Mat4;
 use remus_math::surfaces::CylindricalSurface;
+use remus_math::tolerance::Tolerance;
 use remus_math::vec::Point3;
 use remus_operations::OperationsError;
 use remus_operations::boolean::{
@@ -2220,19 +2221,12 @@ fn display_meshes_about_the_tangency_band() {
 /// wound, enclosing the closed-form volume within the chord slab.
 ///
 /// The offsets are applied before scaling, so the drill's axis lies
-/// `dy / 100` off tangency here (3e-10 to 2e-9). Two things keep the
-/// topology out of these checks, both as on `main` and neither the
-/// tessellator's doing:
-///
-/// - the exact cut builds every one of these as a slot through the wall,
-///   the bridges (`dy < 0`, where the drill stops short of the wall)
-///   included: the B-rep has the breakthrough's entities (4 faces, 5 loops,
-///   4 edges, 3 vertices, `V − E + 2F − L = 2`) where at full scale a
-///   bridge has 12 edges, 10 vertices and 0;
-/// - and any sliver this thin lies far inside the 1 µm grid
-///   `welded_mesh_quality` welds on, so the welded mesh could not show a
-///   bridge if the B-rep had one (every one reads Euler characteristic 2,
-///   with the chord split and without it).
+/// `dy / 100` off tangency here (3e-10 to 2e-9), outside the tangency band
+/// (`1.7e-10`). The B-rep keeps the bridge (`dy < 0`) and opens the slot
+/// (`dy > 0`) as at full scale (see
+/// [`small_scale_cuts_keep_the_bridge_or_open_the_slot`]); the bridge is far
+/// thinner than the 1 µm grid `welded_mesh_quality` welds on, so the welded
+/// mesh's Euler characteristic is not read here.
 #[test]
 fn display_meshes_about_the_tangency_band_at_small_scale() {
     let scale = 0.01;
@@ -2257,6 +2251,300 @@ fn display_meshes_about_the_tangency_band_at_small_scale() {
                 (enclosed - expected).abs() <= d * area,
                 "{label}: mesh volume {enclosed:.9}, closed form {expected:.9}"
             );
+        }
+    }
+}
+
+/// The B-rep of a solid read without meshing: `V − E + 2F − L` (2 for a
+/// ball, 0 for a solid torus), the components of the section where a face
+/// on the bar's carrier (radius `10 · scale`) meets one on the drill's
+/// (`7 · scale`), and whether the bar's wall holds the contact point
+/// `(0, 10 · scale, 0)` in its trim.
+struct Census {
+    faces: usize,
+    loops: usize,
+    edges: usize,
+    vertices: usize,
+    euler: i64,
+    section_loops: usize,
+    wall_at_contact: bool,
+}
+
+fn census(topo: &Topology, solid: SolidId, scale: f64) -> Census {
+    use std::collections::{BTreeMap, BTreeSet};
+    let faces = remus_topology::explorer::solid_faces(topo, solid).unwrap();
+    let carrier = |face: remus_topology::face::FaceId| match topo.face(face).unwrap().surface() {
+        FaceSurface::Cylinder(c) if (c.radius() - 10.0 * scale).abs() <= 1e-9 * scale => Some(0),
+        FaceSurface::Cylinder(c) if (c.radius() - 7.0 * scale).abs() <= 1e-9 * scale => Some(1),
+        _ => None,
+    };
+    let (mut loops, mut edges, mut vertices) = (0, BTreeSet::new(), BTreeSet::new());
+    let mut sides: BTreeMap<usize, [bool; 2]> = BTreeMap::new();
+    let mut ends = BTreeMap::new();
+    let mut wall_at_contact = false;
+    let contact = Point3::new(0.0, 10.0 * scale, 0.0);
+    for &face in &faces {
+        let data = topo.face(face).unwrap();
+        let side = carrier(face);
+        if side == Some(0) {
+            wall_at_contact |=
+                remus_check::classify::surface_point_in_face(topo, face, contact).unwrap();
+        }
+        for wire in std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied()) {
+            loops += 1;
+            for used in topo.wire(wire).unwrap().edges() {
+                let edge = topo.edge(used.edge()).unwrap();
+                let key = used.edge().index();
+                edges.insert(key);
+                vertices.insert(edge.start().index());
+                vertices.insert(edge.end().index());
+                ends.insert(key, (edge.start().index(), edge.end().index()));
+                if let Some(k) = side {
+                    sides.entry(key).or_default()[k] = true;
+                }
+            }
+        }
+    }
+    // Union-find over the section's vertices: a component per root.
+    let mut parent: BTreeMap<usize, usize> = BTreeMap::new();
+    let root = |parent: &BTreeMap<usize, usize>, mut x: usize| {
+        while let Some(&up) = parent.get(&x).filter(|&&up| up != x) {
+            x = up;
+        }
+        x
+    };
+    for (key, on) in &sides {
+        if on[0] && on[1] {
+            let (a, b) = ends[key];
+            parent.entry(a).or_insert(a);
+            parent.entry(b).or_insert(b);
+            let (ra, rb) = (root(&parent, a), root(&parent, b));
+            parent.insert(ra, rb);
+        }
+    }
+    let section_loops = parent.iter().filter(|(k, up)| k == up).count();
+    let count = |n: usize| i64::try_from(n).unwrap();
+    Census {
+        faces: faces.len(),
+        loops,
+        edges: edges.len(),
+        vertices: vertices.len(),
+        euler: count(vertices.len()) - count(edges.len()) + 2 * count(faces.len()) - count(loops),
+        section_loops,
+        wall_at_contact,
+    }
+}
+
+/// A cut that keeps the bridge (`dy < 0`: one body with a tunnel, two
+/// section loops, the bar's wall over the contact point) or opens the slot
+/// (`dy > 0`: a ball, one loop, the contact point in the opening), valid, of
+/// its closed-form volume, with material where it should be.
+fn assert_bridge_or_slot(topo: &Topology, solid: SolidId, scale: f64, dy: f64, label: &str) {
+    let report = validate_solid(topo, solid).unwrap();
+    assert!(report.is_valid(), "{label}: validation {report:?}");
+    let c = census(topo, solid, scale);
+    let bridge = dy < 0.0;
+    assert_eq!(
+        c.euler,
+        if bridge { 0 } else { 2 },
+        "{label}: V − E + 2F − L"
+    );
+    assert_eq!(
+        c.section_loops,
+        if bridge { 2 } else { 1 },
+        "{label}: section loops"
+    );
+    assert_eq!(
+        c.wall_at_contact, bridge,
+        "{label}: bar wall at the contact point"
+    );
+    let expected = (bar_volume() - shared_volume(7.0, 3.0 + dy)) * scale.powi(3);
+    let volume = solid_volume(topo, solid, 1e-3 * scale).unwrap();
+    assert!(
+        (volume - expected).abs() <= 1e-6 * expected,
+        "{label}: volume {volume:e}, closed form {expected:e}"
+    );
+    let options = ClassifyOptions::default();
+    for (point, want) in [
+        (Point3::new(0.0, 3.0, 0.0), Outside),
+        (Point3::new(0.0, -9.0, 0.0), Inside),
+        (Point3::new(20.0, 9.0, 0.0), Inside),
+        (Point3::new(-20.0, 9.0, 0.0), Inside),
+        (Point3::new(0.0, 3.0, 9.0), Outside),
+        (Point3::new(0.0, 9.5, 0.0), Outside),
+    ] {
+        let point = Point3::new(point.x() * scale, point.y() * scale, point.z() * scale);
+        let got = classify_point(topo, solid, point, &options).unwrap();
+        assert_eq!(got, want, "{label}: classify {point:?}");
+    }
+}
+
+/// The K10 cut `|dy|` off tangency (before scaling) keeps the bridge below
+/// it and opens the slot above it at every scale the section's welds
+/// resolve, read on the B-rep alone, every seam: down to `1e-3` the loops
+/// either side of the bridge lie `1.5e-6` apart or more. Before, from a
+/// tenth of the scale down (where the drill stops `3e-9` short of the wall)
+/// the cylinder pair's sampler read the gap as contact and every bridge
+/// came out a slot through the wall. A context with a tighter linear
+/// tolerance builds the same bodies.
+#[test]
+fn small_scale_cuts_keep_the_bridge_or_open_the_slot() {
+    for scale in [0.1, 0.01, 1e-3] {
+        for spin in [[0.0, 0.0], [0.7, 0.0], [0.0, 1.3], [2.0, 2.5]] {
+            for dy in [-2e-7, -3e-8, 3e-8, 2e-7] {
+                let label = format!("scale {scale}, spin {spin:?}, dy {dy}");
+                let mut topo = Topology::new();
+                let (bar, drill) = bar_and_drill(&mut topo, 7.0, 3.0 + dy, scale, spin);
+                let solid = boolean(&mut topo, BooleanOp::Cut, bar, drill)
+                    .unwrap_or_else(|e| panic!("{label}: {e}"));
+                assert_bridge_or_slot(&topo, solid, scale, dy, &label);
+            }
+        }
+        for dy in [-3e-8, 3e-8] {
+            let label = format!("scale {scale}, dy {dy}, linear tolerance 1e-10");
+            let mut topo = Topology::new();
+            let (bar, drill) = bar_and_drill(&mut topo, 7.0, 3.0 + dy, scale, [0.0, 0.0]);
+            let tight = exact_only().with_tolerance(Tolerance {
+                linear: 1e-10,
+                ..Tolerance::new()
+            });
+            let outcome = boolean_with_context(&mut topo, BooleanOp::Cut, bar, drill, &tight)
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(outcome.quality, BooleanQuality::Exact, "{label}");
+            assert_bridge_or_slot(&topo, outcome.solid, scale, dy, &label);
+        }
+    }
+}
+
+/// Every operation, in both operand orders, through the plain boolean and
+/// the region routes (one-member compounds too), reads at a hundredth of the
+/// scale as at full scale: the same regions with the same B-rep census
+/// (faces, loops, edges, vertices, `V − E + 2F − L`, section loops), valid,
+/// of the full-scale volumes scaled; where full scale refuses (the slot's
+/// intersection, which keeps only a sliver of wall), the small scale
+/// refuses alike with the arena and operands unchanged. Before, at the small
+/// scale the bridge's cut was a slot, its union read one section loop or two
+/// by operand order, and its intersection was refused in one order only.
+#[test]
+fn small_scale_operations_read_as_full_scale() {
+    type Read = Result<Vec<([usize; 4], i64, usize, f64)>, String>;
+    let read = |scale: f64, dy: f64, op: BooleanOp, swap: bool, route: usize| -> Read {
+        let mut topo = Topology::new();
+        let (bar, drill) = bar_and_drill(&mut topo, 7.0, 3.0 + dy, scale, [0.0, 0.0]);
+        let (a, b) = if swap { (drill, bar) } else { (bar, drill) };
+        let before = live_counts(&topo);
+        let operands = [a, b].map(|s| solid_volume(&topo, s, 1e-3 * scale).unwrap().to_bits());
+        let solids = match route {
+            0 => boolean(&mut topo, op, a, b).map(|s| vec![s]),
+            1 => boolean_regions(&mut topo, op, a, b)
+                .map(|r| r.regions.iter().map(|g| g.solid).collect()),
+            _ => {
+                let (ca, cb) = (
+                    topo.add_compound(Compound::new(vec![a])),
+                    topo.add_compound(Compound::new(vec![b])),
+                );
+                boolean_compound_regions(&mut topo, op, ca, cb)
+                    .map(|r| r.regions.iter().map(|g| g.solid).collect())
+            }
+        };
+        let solids = match solids {
+            Ok(solids) => solids,
+            Err(e) => {
+                assert_eq!(live_counts(&topo), before, "the arena changed on {e}");
+                let after = [a, b].map(|s| solid_volume(&topo, s, 1e-3 * scale).unwrap().to_bits());
+                assert_eq!(after, operands, "an operand changed on {e}");
+                return Err(format!("{e:?}"));
+            }
+        };
+        Ok(solids
+            .into_iter()
+            .map(|solid| {
+                assert!(validate_solid(&topo, solid).unwrap().is_valid());
+                let c = census(&topo, solid, scale);
+                let volume = solid_volume(&topo, solid, 1e-3 * scale).unwrap() / scale.powi(3);
+                (
+                    [c.faces, c.loops, c.edges, c.vertices],
+                    c.euler,
+                    c.section_loops,
+                    volume,
+                )
+            })
+            .collect())
+    };
+    for dy in [-3e-8, 3e-8, -2e-7, 2e-7] {
+        for op in [BooleanOp::Cut, BooleanOp::Fuse, BooleanOp::Intersect] {
+            for swap in [false, true] {
+                for route in 0..3 {
+                    let label = format!("dy {dy}, {op:?}, swapped {swap}, route {route}");
+                    let full = read(1.0, dy, op, swap, route);
+                    let small = read(0.01, dy, op, swap, route);
+                    match (&full, &small) {
+                        (Ok(full), Ok(small)) => {
+                            assert_eq!(full.len(), small.len(), "{label}: regions");
+                            for (f, s) in full.iter().zip(small) {
+                                assert_eq!((f.0, f.1, f.2), (s.0, s.1, s.2), "{label}: census");
+                                assert!(
+                                    (f.3 - s.3).abs() <= 1e-6 * f.3,
+                                    "{label}: volume {} scaled, {} at full scale",
+                                    s.3,
+                                    f.3
+                                );
+                            }
+                        }
+                        (Err(f), Err(s)) => assert_eq!(f, s, "{label}: refusals"),
+                        _ => panic!("{label}: full scale {full:?}, small {small:?}"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Within the tangency band at a hundredth of the scale (`1e-8` before
+/// scaling, `1e-10` after, inside the band's `1.7e-10`) the cut is the
+/// contact and refused on every route, as at full scale. Ten times smaller
+/// still (`1e-4`), where the bridge's loops would pass `4e-7` apart and
+/// the exact pipeline does not resolve them, every cut is refused as
+/// exact-only, under a tighter linear tolerance too, with the arena and
+/// operands unchanged, as on `main`: never an exact body of the wrong shape.
+#[test]
+fn below_the_resolved_scales_the_cut_is_refused() {
+    for dy in [-1e-8, 1e-8] {
+        let mut topo = Topology::new();
+        let (bar, drill) = bar_and_drill(&mut topo, 7.0, 3.0 + dy, 0.01, [0.0, 0.0]);
+        assert_refused(
+            &mut topo,
+            BooleanOp::Cut,
+            bar,
+            drill,
+            &format!("scale 0.01, dy {dy}"),
+        );
+    }
+    for dy in [-2e-7, -3e-8, 3e-8, 2e-7] {
+        for linear in [1e-7, 1e-10] {
+            let label = format!("scale 1e-4, dy {dy}, linear tolerance {linear}");
+            let mut topo = Topology::new();
+            let (bar, drill) = bar_and_drill(&mut topo, 7.0, 3.0 + dy, 1e-4, [0.0, 0.0]);
+            let before = live_counts(&topo);
+            let operands = [bar, drill].map(|s| solid_volume(&topo, s, 1e-7).unwrap().to_bits());
+            let context = exact_only().with_tolerance(Tolerance {
+                linear,
+                ..Tolerance::new()
+            });
+            let refused = boolean_with_context(&mut topo, BooleanOp::Cut, bar, drill, &context);
+            assert!(
+                matches!(refused, Err(OperationsError::ExactOnlyUnattainable)),
+                "{label}: got {:?}",
+                refused.map(|o| o.quality)
+            );
+            let refused = boolean_regions(&mut topo, BooleanOp::Cut, bar, drill);
+            assert!(
+                matches!(refused, Err(OperationsError::ExactOnlyUnattainable)),
+                "{label}: regions"
+            );
+            assert_eq!(live_counts(&topo), before, "{label}: the arena changed");
+            let after = [bar, drill].map(|s| solid_volume(&topo, s, 1e-7).unwrap().to_bits());
+            assert_eq!(after, operands, "{label}: an operand changed");
         }
     }
 }

@@ -5376,6 +5376,13 @@ const CYL_CYL_FIT_TARGET: f64 = 1e-6;
 /// Sample-count ceiling of one cylinder-cylinder branch or oval.
 const CYL_CYL_MAX_SAMPLES: usize = 4096;
 
+/// Relative band, of `r₁ + r₂`, within which two cylinders are read as
+/// tangent: the boolean's tangent-contact gate's own (its `TANGENT_BAND`).
+/// A gap between the walls wider than this is geometry the engine resolves,
+/// so the sampler keeps the two windows either side of it apart, whatever
+/// the scale (see [`sample_cylinder_cylinder`]'s hidden dips).
+const CYL_CYL_TANGENT_BAND: f64 = 1e-9;
+
 /// Algebraic cylinder-cylinder intersection for non-coaxial cylinders.
 ///
 /// For two cylinders with axes that are NOT parallel, the intersection
@@ -5521,6 +5528,25 @@ std::thread_local! {
     static STORED_ORIGINS_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Test-only: split hidden dips by the `-tol` clamp alone, and keep the
+    /// samples inside them, as [`sample_cylinder_cylinder`] did before the
+    /// tangency-band reading, for differential oracles.
+    static CLAMP_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with [`sample_cylinder_cylinder`] reading hidden dips by the
+/// `-tol` clamp alone, exactly as before the tangency-band reading (test
+/// only).
+#[cfg(test)]
+fn with_clamp_only<T>(f: impl FnOnce() -> T) -> T {
+    CLAMP_ONLY.with(|on| on.set(true));
+    let out = f();
+    CLAMP_ONLY.with(|on| on.set(false));
+    out
+}
+
 /// Runs `f` with [`cylinder_section_anchor`] off: the sampler then reads
 /// every pair about its stored origins, exactly as before it (test only).
 #[cfg(test)]
@@ -5593,6 +5619,52 @@ fn sample_cylinder_cylinder(
     // `cylinder_section_anchor`). `v` is still read from `c1`'s stored
     // origin. An unbounded call reads every pair as it always has.
     let anchor = bands.and_then(|_| cylinder_section_anchor(c1, c2));
+    // A first-order bound on the rounding of `disc` where it is formed, as
+    // [`cylinder_section_anchor`] estimates it: `512 ε (S·P + S² + r₂²)`,
+    // `S` bounding `|q|` and `P` the magnitudes `q` is rounded at.
+    let disc_rounding = {
+        let position = |p: Point3| Vec3::new(p.x(), p.y(), p.z()).length();
+        let (s, p) = anchor.map_or_else(
+            || (delta.length() + r1, position(o1) + position(o2) + r1),
+            |(d, _)| (d.length() + r1, d.length() + r1),
+        );
+        512.0 * f64::EPSILON * s.mul_add(p, s.mul_add(s, r2 * r2))
+    };
+    // Whether a negative `disc` at a dip is a gap the section keeps open:
+    // below the `-tol` the samples are read by, or a gap of `c1`'s ruling
+    // from `c2` wider than the tangency band and clear of rounding.
+    //
+    // `disc = 4a(r₂² − δ²)`, `δ` the distance of `c1`'s ruling from `c2`'s
+    // axis, so the ruling misses `c2` by `δ − r₂ = e / (δ + r₂)`,
+    // `e = −disc / 4a`. The `-tol` clamp alone is in `disc` units, squared
+    // lengths: on a radius-`0.07` drill it reads a ruling `1.8e-7` clear of
+    // the wall (past the linear tolerance) as touching, where on a
+    // radius-`7` one it reads `1.8e-9`. The K10 drill at a hundredth of the
+    // scale, `3e-10` short of the bar's wall, outside the band (`1.7e-10`)
+    // the tangent-contact gate holds as contact, then read as touching it:
+    // the two ovals either side of the bridge were joined into one loop and
+    // the cut built a slot through the wall (#2375).
+    //
+    // The band reading only splits a dip between two windows the samples
+    // read firmly, `disc > tol` either side (`firm`): where the clamp
+    // decides the samples too (nearly parallel axes, where every `disc`
+    // scales with `1 − α²` and may lie inside it), the reading is the one it
+    // always was, and the marcher takes what the sampler refuses.
+    let tangent_band = CYL_CYL_TANGENT_BAND * (r1 + r2);
+    #[cfg(test)]
+    let clamp_only = CLAMP_ONLY.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let clamp_only = false;
+    let opens_gap = |disc: f64, firm: bool| {
+        if disc < -Tolerance::new().linear {
+            return true;
+        }
+        if clamp_only || !firm || disc >= -disc_rounding {
+            return false;
+        }
+        let e = -disc / (4.0 * a_coeff);
+        e / (r2.mul_add(r2, e).sqrt() + r2) > tangent_band
+    };
     // A reading about the closest points is new: kept only once both of its
     // directions are proved within the bands by the marcher's own
     // qualification (every sample and evaluation on the section, every
@@ -5730,7 +5802,7 @@ fn sample_cylinder_cylinder(
 
     #[allow(clippy::cast_precision_loss)]
     let u_at = |i: usize| u_offset + TAU * i as f64 / n_samples as f64;
-    let samples: Vec<Option<(f64, f64)>> = (0..n_samples).map(|i| roots_at(u_at(i))).collect();
+    let mut samples: Vec<Option<(f64, f64)>> = (0..n_samples).map(|i| roots_at(u_at(i))).collect();
     let step = TAU / n_samples as f64;
     // Inaccurate roots are a refusal (`None`: the marcher decides), never a
     // section: dropping the samples would read as a gap or as no crossing.
@@ -5750,11 +5822,16 @@ fn sample_cylinder_cylinder(
     // trigonometric polynomial in `u`, so a hidden dip shows as a discrete
     // local minimum among the samples; each such minimum is refined over its
     // neighbouring steps, and a dip below the same `-tol` the samples are read
-    // by splits the window there. `dip_after[i]` holds the dip's offset past
+    // by, or one opening a gap wider than the tangency band (`opens_gap`),
+    // splits the window there. `dip_after[i]` holds the dip's offset past
     // sample `i`, inside `(0, step)`.
     let disc_at = |u: f64| quadratic_at(u).1;
     let discs: Vec<f64> = (0..n_samples).map(|i| disc_at(u_at(i))).collect();
     let mut dip_after: Vec<Option<f64>> = vec![None; n_samples];
+    // Samples lying inside a gap that splits their window: their roots are
+    // the clamp's, not the section's, and are dropped once every dip is
+    // read.
+    let mut in_gap: Vec<usize> = Vec::new();
     // Every refined local minimum of `disc`: where the two root branches come
     // closest, and meet when it reaches zero.
     let mut disc_minima: Vec<f64> = Vec::new();
@@ -5793,14 +5870,27 @@ fn sample_cylinder_cylinder(
         }
         let u_min = f64::midpoint(lo, hi);
         disc_minima.push(u_min);
-        if disc_at(u_min) >= -Tolerance::new().linear {
+        let firm = has(prev)
+            && has(next)
+            && discs[prev] > Tolerance::new().linear
+            && discs[next] > Tolerance::new().linear;
+        if !opens_gap(disc_at(u_min), firm) {
             continue;
+        }
+        // A sample inside the gap (`disc < 0`, kept by the clamp) bounds no
+        // window: the windows either side end at the tangencies bisected
+        // from their own samples towards it.
+        if discs[i] < 0.0 && !clamp_only {
+            in_gap.push(i);
         }
         if u_min < u_i {
             dip_after[prev] = Some(u_min - (u_i - step));
         } else if u_min > u_i {
             dip_after[i] = Some(u_min - u_i);
         }
+    }
+    for i in in_gap {
+        samples[i] = None;
     }
 
     // Largest distance of a fitted curve from either cylinder: at its fit
@@ -7096,6 +7186,9 @@ mod marcher_closure_tests;
 
 #[cfg(test)]
 mod bounded_cylinder_tests;
+
+#[cfg(test)]
+mod tangency_gap_tests;
 
 #[cfg(test)]
 mod torus_norm_tests {
