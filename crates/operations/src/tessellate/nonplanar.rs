@@ -2820,6 +2820,19 @@ pub(super) fn is_loft_circle_row(
             .all(|(&w, &k)| w.to_bits() == (weights[0] * k).to_bits())
 }
 
+/// Model-space roundoff for the projected parameter, quadratic basis
+/// products and rational divide on a circular loft row.
+pub(super) fn loft_circle_roundoff(circle: &remus_math::curves::Circle3D) -> f64 {
+    let scale = circle.radius()
+        + circle
+            .center()
+            .0
+            .into_iter()
+            .map(f64::abs)
+            .fold(0., f64::max);
+    32. * f64::EPSILON * scale
+}
+
 struct BandRim<'a> {
     circle: Option<&'a remus_math::curves::Circle3D>,
     u: f64,
@@ -2882,16 +2895,7 @@ fn ruled_band_stations(
         }
         if gap > tolerance {
             let circle = boundary.circle?;
-            // Budget the rounded parameter, quadratic basis products and
-            // rational divide only after checking the defining geometry.
-            let scale = circle.radius()
-                + circle
-                    .center()
-                    .0
-                    .into_iter()
-                    .map(f64::abs)
-                    .fold(0., f64::max);
-            if gap > 32. * f64::EPSILON * scale
+            if gap > loft_circle_roundoff(circle)
                 || !*identical.get_or_insert_with(|| is_loft_circle_row(surface, row, circle))
             {
                 return None;

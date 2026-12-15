@@ -843,6 +843,14 @@ fn check_refined_rim(
     assert!(report.is_valid(), "{report:?}");
     let center = Point3::new(shift, shift, 0.);
     let mesh = tessellate_solid(&topo, solid, deflection).unwrap();
+    for vertex in remus_topology::explorer::solid_vertices(&topo, solid).unwrap() {
+        let seam_point = topo.vertex(vertex).unwrap().point();
+        assert!(
+            mesh.indices
+                .iter()
+                .any(|&i| mesh.positions[i as usize] == seam_point)
+        );
+    }
     let census = remus_operations::tessellate::edge_census(&mesh);
     assert_eq!((census.boundary_edges, census.non_manifold_edges), (0, 0));
     let mut signed = 0.;
@@ -946,5 +954,19 @@ fn refined_rim_rounding_at_a_segment_threshold() {
         let sag = |count: usize| 2. * (PI / (2. * count as f64)).sin().powi(2);
         let budget = request - (1. - 0.9982);
         assert!(sag(n) <= budget && sag(n - 1) > budget);
+    }
+}
+
+#[test]
+fn refined_rim_at_the_outward_deflection_limit() {
+    let d = 1.0018_f64 - 1.;
+    for (seam, reverse) in [(0., [false; 2]), (0.37, [true, false]), (0.37, [true; 2])] {
+        for shift in [0., 1e8] {
+            // At the far placement even the larger request has less
+            // headroom than one coordinate ulp. At the origin it fits.
+            for request in [d.next_down(), d, d.next_up(), 0.001_800_000_1] {
+                assert_eq!(check_refined_rim(0.0018, request, shift, seam, reverse), 53);
+            }
+        }
     }
 }

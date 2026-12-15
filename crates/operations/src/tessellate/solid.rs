@@ -923,7 +923,14 @@ fn sync_loft_circle(
         // reaches at least R cos(step/2) minus its inward displacement,
         // including the pinned seam. An outward trim consumes no sag.
         let remaining = deflection - (radius - trim.radius()).max(seam_gap);
-        let keep_trim = offset <= deflection && remaining > 0.;
+        // The wall re-evaluates each projected station in model space.
+        // An outward rim at the limit can round outside the slab even
+        // when the radii alone fit. Reserve that roundoff before either
+        // face reads the chain, without relaxing the wall's gap test.
+        let keep_trim = remaining > 0.
+            && (trim.radius() < radius
+                || deflection.min(tolerance) - offset
+                    > super::nonplanar::loft_circle_roundoff(trim));
         let (circle, budget) = if keep_trim {
             (trim, remaining)
         } else {
