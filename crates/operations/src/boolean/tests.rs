@@ -12076,8 +12076,10 @@ mod thin_cap_lens_retry {
     }
 }
 
-/// A hole made of nothing but an out-and-back slit has no edge that shows
+/// A hole made of nothing but out-and-back slits has no edge that shows
 /// which way it winds, so `normalize_hole_windings` leaves it as it is.
+/// It has two slits from one point: a rewind would visit them in the
+/// other order, where a single slit reads the same either way round.
 #[test]
 fn a_hole_of_balanced_seams_only_is_never_rewound() {
     let mut topo = Topology::new();
@@ -12107,11 +12109,15 @@ fn a_hole_of_balanced_seams_only_is_never_rewound() {
         )
     };
     let from = topo.add_vertex(Vertex::new(lerp(corners[0], corners[2], 0.4), 1e-7));
-    let to = topo.add_vertex(Vertex::new(lerp(corners[0], corners[2], 0.6), 1e-7));
-    let slit = topo.add_edge(Edge::new(from, to, EdgeCurve::Line));
+    let first_tip = topo.add_vertex(Vertex::new(lerp(corners[0], corners[2], 0.6), 1e-7));
+    let second_tip = topo.add_vertex(Vertex::new(lerp(corners[1], corners[3], 0.4), 1e-7));
+    let first = topo.add_edge(Edge::new(from, first_tip, EdgeCurve::Line));
+    let second = topo.add_edge(Edge::new(from, second_tip, EdgeCurve::Line));
     let edges = vec![
-        OrientedEdge::new(slit, true),
-        OrientedEdge::new(slit, false),
+        OrientedEdge::new(first, true),
+        OrientedEdge::new(first, false),
+        OrientedEdge::new(second, true),
+        OrientedEdge::new(second, false),
     ];
     let hole = topo.add_wire(Wire::new(edges, true).unwrap());
     let uses = |topo: &Topology| -> Vec<(EdgeId, bool)> {
@@ -12126,5 +12132,13 @@ fn a_hole_of_balanced_seams_only_is_never_rewound() {
         .unwrap();
 
     normalize_hole_windings(&mut topo, solid, &[]).unwrap();
-    assert_eq!(uses(&topo), [(slit, true), (slit, false)]);
+    assert_eq!(
+        uses(&topo),
+        [
+            (first, true),
+            (first, false),
+            (second, true),
+            (second, false)
+        ]
+    );
 }
