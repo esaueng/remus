@@ -1180,11 +1180,6 @@ fn io_diagnostic(error: &IoError) -> DiagnosticRecord {
             "step_parse_error",
             error.to_string(),
         ),
-        IoError::UncertifiedStepPcurveTrim { .. } => DiagnosticRecord::error(
-            FailureCategory::QualityRefused,
-            "uncertified_step_pcurve_trim",
-            error.to_string(),
-        ),
         IoError::InvalidValidationProperties { code, .. } => {
             DiagnosticRecord::error(FailureCategory::InvalidInput, *code, error.to_string())
         }
@@ -1531,14 +1526,6 @@ mod tests {
 
         assert_eq!(diagnostic.category, "invalid_input");
         assert_eq!(diagnostic.code, "step_validation_invalid_unit");
-    }
-
-    #[test]
-    fn uncertified_step_pcurve_trim_is_a_quality_refusal() {
-        let diagnostic = io_diagnostic(&IoError::UncertifiedStepPcurveTrim { entity: 26 });
-
-        assert_eq!(diagnostic.category, "quality_refused");
-        assert_eq!(diagnostic.code, "uncertified_step_pcurve_trim");
     }
 
     #[test]

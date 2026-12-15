@@ -164,13 +164,6 @@ pub enum IoError {
         reason: String,
     },
 
-    /// A derived STEP pcurve trim could not be matched to its 3D edge.
-    #[error("PCURVE #{entity} has no derived trim certified on its 3D edge")]
-    UncertifiedStepPcurveTrim {
-        /// The source STEP PCURVE entity number.
-        entity: u64,
-    },
-
     /// A requested STEP validation-property check found a malformed contract.
     #[error("invalid STEP validation properties ({code}): {reason}")]
     InvalidValidationProperties {

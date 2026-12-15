@@ -25,8 +25,10 @@ use remus_operations::tessellate::{
 };
 use remus_operations::validate::validate_solid;
 use remus_topology::Topology;
+use remus_topology::attributes::EntityAttributes;
 use remus_topology::explorer::{face_edges, solid_faces};
 use remus_topology::face::FaceSurface;
+use remus_topology::image::{ArenaImage, TopologyImage};
 use remus_topology::solid::SolidId;
 
 const RADIUS: f64 = 2.0;
@@ -515,16 +517,27 @@ fn narrow_detours_and_backtracking_are_refused_atomically() {
     let solid = read_step_with_report(&half_cylinder(false), &mut topo)
         .unwrap()
         .solids()[0];
+    topo.set_solid_attributes(
+        solid,
+        EntityAttributes {
+            name: Some("pre-existing half cylinder".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let wall = cylinder_face(&topo, solid);
+    topo.set_face_attributes(
+        wall,
+        EntityAttributes {
+            name: Some("pre-existing curved wall".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let pending = topo.journal_begin("seed");
+    topo.journal_record_barrier(pending, vec![]);
+    let image = topo.to_image();
     let before = write_step(&topo, &[solid]).unwrap();
-    let counts = |topo: &Topology| {
-        (
-            topo.num_solids(),
-            topo.num_faces(),
-            topo.num_vertices(),
-            topo.num_coedges(),
-        )
-    };
-    let original_counts = counts(&topo);
     for (poles, degree, mult, knots) in [
         (
             spike.as_slice(),
@@ -549,13 +562,57 @@ fn narrow_detours_and_backtracking_are_refused_atomically() {
                 knots,
             }),
         );
-        assert!(matches!(
-            read_step_with_report(&step, &mut topo).unwrap_err(),
-            IoError::UncertifiedStepPcurveTrim { .. }
-        ));
-        assert_eq!(counts(&topo), original_counts);
+        // The fixture emits the bottom ring's pcurve before the top one's.
+        let (entity, _) = step
+            .lines()
+            .find_map(|line| line.split_once(" = PCURVE("))
+            .expect("bottom ring pcurve entity");
+        let slots_before = topo.allocated_slot_count();
+        let error = read_step_with_report(&step, &mut topo).unwrap_err();
+        let IoError::ParseError { reason } = error else {
+            panic!("expected a derived trim parse error for {entity}, got {error}");
+        };
+        assert_eq!(
+            reason,
+            format!("PCURVE {entity} has no derived trim certified on its 3D edge")
+        );
+        assert!(topo.allocated_slot_count() > slots_before);
+        assert_rolled_back(&image, &topo.to_image());
         assert_eq!(write_step(&topo, &[solid]).unwrap(), before);
     }
+}
+
+fn assert_rolled_back(before: &TopologyImage, after: &TopologyImage) {
+    fn assert_arena_restored<T: std::fmt::Debug>(before: &ArenaImage<T>, after: &ArenaImage<T>) {
+        // Failed allocations retain their slot numbers as tombstones.
+        let count = before.items.len();
+        assert_eq!(&after.live[..count], before.live);
+        assert!(after.live[count..].iter().all(|&live| !live));
+        assert_eq!(
+            format!("{:?}", &after.items[..count]),
+            format!("{:?}", before.items)
+        );
+    }
+
+    assert_arena_restored(&before.vertices, &after.vertices);
+    assert_arena_restored(&before.edges, &after.edges);
+    assert_arena_restored(&before.wires, &after.wires);
+    assert_arena_restored(&before.faces, &after.faces);
+    assert_arena_restored(&before.shells, &after.shells);
+    assert_arena_restored(&before.solids, &after.solids);
+    assert_arena_restored(&before.compounds, &after.compounds);
+    assert_arena_restored(&before.compsolids, &after.compsolids);
+    assert_arena_restored(&before.loops, &after.loops);
+    assert_arena_restored(&before.coedges, &after.coedges);
+    assert_eq!(after.pcurve_uses, before.pcurve_uses);
+    assert_eq!(after.solid_attributes, before.solid_attributes);
+    assert_eq!(after.face_attributes, before.face_attributes);
+    assert_eq!(
+        format!("{:?}", after.journal),
+        format!("{:?}", before.journal)
+    );
+    assert_eq!(after.journal_ticks, before.journal_ticks);
+    assert_eq!(after.mutation_ticks, before.mutation_ticks);
 }
 
 #[test]

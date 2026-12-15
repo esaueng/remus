@@ -45,7 +45,9 @@ pub(super) fn qualify(
     else {
         return Ok(range);
     };
-    let failure = || IoError::UncertifiedStepPcurveTrim { entity };
+    let failure = || IoError::ParseError {
+        reason: format!("PCURVE #{entity} has no derived trim certified on its 3D edge"),
+    };
     if let Curve2D::Nurbs(nurbs) = curve {
         ensure_limit(
             "degree of a derived ring pcurve",
@@ -73,7 +75,7 @@ pub(super) fn qualify(
         return Ok(range);
     }
     // Only a piecewise linear basis has a bounded exhaustive inverse on
-    // its spans here. Higher-degree failures keep the typed refusal.
+    // its spans here. Higher-degree certification failures keep the parse error.
     if edge.start() != edge.end()
         && let Curve2D::Nurbs(nurbs) = curve
         && nurbs.degree() == 1
