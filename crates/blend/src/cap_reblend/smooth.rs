@@ -547,17 +547,21 @@ mod tests {
         ));
     }
 
-    /// A local edit between any sampled sections is seen: a middle-row
-    /// pole of the second span (whose support lies between the sections the
-    /// former reader spot-checked) moved by 1e-3 and handed its old record
-    /// back is refused, and so is a middle weight nudged on its own.
+    /// A local edit between any sampled sections is seen: the middle-row
+    /// pole whose support is the second and third spans only (well clear of
+    /// the first, middle and last stations and spans the former reader
+    /// spot-checked, there being more than eight) moved by 1e-3 and handed
+    /// its old record back is refused, and so is its weight nudged on its
+    /// own.
     #[test]
     fn a_local_net_edit_under_an_old_record_is_refused() {
         let carrier = recorded_carrier(frame([0.0, 0.0, 0.0]), 12.0, 1.0).unwrap();
         let record = carrier.generator().unwrap().clone();
-        assert!(stations(&carrier).len() > 8);
+        assert!(stations(&carrier).len() > 9);
+        let knots = carrier.knots_v();
+        assert!(knots[5] > knots[3] && knots[9] < knots[4 + 2 * 4]);
         let mut net = carrier.control_points().to_vec();
-        net[1][3] = net[1][3] + Vec3::new(0.0, 0.0, 1e-3);
+        net[1][5] = net[1][5] + Vec3::new(0.0, 0.0, 1e-3);
         let edited = carrier.with_control_points(net).unwrap();
         assert!(matches!(
             recorded_read(&edited.with_generator(record.clone())),
@@ -567,7 +571,7 @@ mod tests {
         ));
         // A middle weight alone, nudged 1e-6, is seen too.
         let mut weights = carrier.weights().to_vec();
-        weights[1][3] *= 1.0 + 1e-6;
+        weights[1][5] *= 1.0 + 1e-6;
         let reweighted = NurbsSurface::new(
             carrier.degree_u(),
             carrier.degree_v(),
