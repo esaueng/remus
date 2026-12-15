@@ -451,7 +451,17 @@ fn key_reads_every_geometry_field() {
         size_of::<NurbsSurface>(),
         // The trailing `F` is the one-byte exact-form record (#1824), padded to
         // the struct's alignment: provenance, which no cached value reads.
-        2 * F + 4 * size_of::<std::sync::Arc<Vec<f64>>>() + LOCK_F64 + LOCK_BOOL + LOCK_GRID + F
+        // So is the generating record before it (a fitted corner's closed
+        // form, read only by cap reconstruction): the integrators evaluate
+        // the net alone, so equal nets with different records give equal
+        // properties and the key leaves it out.
+        2 * F
+            + 4 * size_of::<std::sync::Arc<Vec<f64>>>()
+            + LOCK_F64
+            + LOCK_BOOL
+            + LOCK_GRID
+            + size_of::<Option<std::sync::Arc<remus_math::nurbs::generator::SurfaceGenerator>>>()
+            + F
     );
     assert_eq!(
         size_of::<NurbsCurve>(),

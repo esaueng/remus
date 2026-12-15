@@ -5,7 +5,22 @@ retained as historical records. See [Remus versioning](../../docs/VERSIONING.md)
 
 ## Unreleased
 
-## 2026.2.15 (release candidate)
+## 2026.3.0 (release candidate)
+
+The kernel now handles exact concentric sphere cuts across a torus seam,
+separates display triangles on nearly tangent cylinder walls, and accounts
+for cylindrical walls in hidden-line views. Shallow drill breakthroughs
+in the mesh fallback remain approximate. See the
+[kernel changelog](../../CHANGELOG.md) for details.
+
+**Migration from 2026.2.x (#2361).** Use the kernel and translator from
+the same build. Session snapshots now use format 2. Older kernels cannot
+read them. On `build_mismatch`, rebuild the session from modeling history.
+Equal-radius boss corners now use a smooth, approximate fit. Preserve the
+optional `generator` array on NURBS face surfaces in arena JSON for later
+cap edits. A STEP round trip drops that record.
+
+## 2026.2.15 (rehearsal)
 
 Since the 2026.2.2 rehearsal, this pair improves small-scale boolean
 intersections, volume measurements and fillets at boss walls. Failed stepped

@@ -331,6 +331,9 @@ struct Join {
     angle: f64,
     /// The walked face's own largest crease (degrees) across a station.
     crease: f64,
+    /// Whether the sampled face is a smooth carrier (cubic across its
+    /// stations, the equal-radius boss corner) rather than a ruled walk.
+    smooth: bool,
 }
 
 /// Every circle where a walked piece of an R2 band meets an exact one (a
@@ -377,18 +380,32 @@ fn exact_walked_joins(topo: &Topology, solid: SolidId) -> Vec<Join> {
             exact: exact_face,
             angle,
             crease: station_crease(topo, walked_face),
+            smooth: matches!(topo.face(walked_face).unwrap().surface(),
+                FaceSurface::Nurbs(n) if n.degree_v() == 3),
         });
     }
     joins
 }
 
 /// Each walked piece meets the exact runs beside it on their shared circle
-/// no more creased than it is itself across any of its stations.
+/// no more creased than it is itself across any of its stations; a smooth
+/// boss-corner carrier meets them within 1e-3 degrees.
 fn assert_joins_no_worse_than_the_walk(topo: &Topology, solid: SolidId, label: &str) -> f64 {
     let joins = exact_walked_joins(topo, solid);
     assert!(!joins.is_empty(), "{label}: no exact-walked join");
     let mut worst = 0.0f64;
     for join in &joins {
+        if join.smooth {
+            // A smooth carrier has no station creases to compare with: it
+            // meets the exact runs G1 to its deviation's order.
+            assert!(
+                join.angle < 1e-3,
+                "{label}: smooth corner join creased {} degrees",
+                join.angle
+            );
+            worst = worst.max(join.angle);
+            continue;
+        }
         assert!(
             join.angle <= join.crease,
             "{label}: join creased {} degrees, more than the walked face's own {}",
@@ -405,8 +422,8 @@ fn assert_joins_no_worse_than_the_walk(topo: &Topology, solid: SolidId, label: &
 /// run along the run's own tangent, so the join is not offered as a sharp
 /// edge to fillet or chamfer. That band lies within `SMALL` of the front
 /// face `y = 0`. The boss-corner patches beside the seam band
-/// (`equal_radius_boss_corner`, a separate builder) meet their exact
-/// neighbours at about 0.05 and 0.09 degrees, as they did before.
+/// (`equal_radius_boss_corner`, a separate builder) are smooth carriers and
+/// meet their exact neighbours within 1e-3 degrees.
 fn assert_band_joins_smooth(topo: &Topology, solid: SolidId, label: &str) {
     let joins: Vec<Join> = exact_walked_joins(topo, solid)
         .into_iter()

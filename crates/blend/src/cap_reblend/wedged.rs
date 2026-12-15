@@ -229,7 +229,8 @@ pub(super) fn wedged_ball(
     if field.sign > 0.0 {
         return Ok(None);
     }
-    let surface = field.surface;
+    // The face's own surface: trims must lie on what the face carries.
+    let surface = field.face_surface();
 
     // The torus band's centre circle, as `analytic_sections` rolls it.
     let offset = torus.minor_radius() + radius;
@@ -472,7 +473,7 @@ pub(super) fn untangle(
         }
         let ball = ball + (twin - ball) * 0.5;
         let top = ball + axis * contour.radius;
-        let surface = field.surface;
+        let surface = field.face_surface();
         let pieces = canal_samples(contour.count);
         let mut trim = Vec::with_capacity(pieces + 1);
         for i in 0..=pieces {

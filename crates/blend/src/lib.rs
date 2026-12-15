@@ -228,6 +228,16 @@ pub enum BlendError {
         surface_tag: String,
     },
 
+    /// A fitted blend corner reached cap reconstruction without the
+    /// generating record its builder attaches: imported (STEP keeps the
+    /// net, not the record) or rebuilt since. Its exact sections are not
+    /// inferred from the fitted surface, so the edit is refused.
+    #[error("fitted blend corner carries no generating record: {reason}")]
+    UnrecordedCorner {
+        /// Why the record is missing or does not match the face.
+        reason: &'static str,
+    },
+
     /// Topology error from underlying operations.
     #[error(transparent)]
     Topology(#[from] remus_topology::TopologyError),

@@ -95,11 +95,16 @@ const RADII: [f64; 4] = [7.3, 8.5, 10.55, 7.35];
 /// bit. They had read 128-sample trim polygons, 2.4e-4 to 2.4e-3 high of the
 /// independent quadrature their terms now meet to 1e-8 (checked in
 /// [`journaled_boss_resizes_match_the_pinned_results`]).
+///
+/// They moved again by +8.7e-5, +7.3e-5, +4.7e-5 and +8.7e-5 (2e-9 to
+/// 4.9e-9 relative) when the equal-radius boss corners the group rebuilds
+/// became smooth carriers within 1e-7 of the rolling-ball surface (the
+/// ruled corners were up to 5.5e-6 off it); counts and census stayed.
 const PINNED: [(&str, &str, f64); 4] = [
-    ("(15, 37, 24)", CENSUS, 18_001.189_017_538_36),
-    ("(15, 37, 24)", CENSUS, 19_808.974_648_606_447),
-    ("(15, 37, 24)", CENSUS, 23_523.125_403_921_076),
-    ("(15, 37, 24)", CENSUS, 18_071.116_410_758_805),
+    ("(15, 37, 24)", CENSUS, 18_001.189_104_901_743),
+    ("(15, 37, 24)", CENSUS, 19_808.974_721_988_507),
+    ("(15, 37, 24)", CENSUS, 23_523.125_451_400_5),
+    ("(15, 37, 24)", CENSUS, 18_071.116_497_556_824),
 ];
 
 /// The face census every step keeps.

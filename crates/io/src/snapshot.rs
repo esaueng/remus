@@ -10,7 +10,7 @@
 //! handle exactly as the source did, refuses every stale one, and gives the
 //! next allocation in every arena the same index.
 //!
-//! # Format (version 1)
+//! # Format (version 2)
 //!
 //! All integers are little-endian. Every byte before the trailer is
 //! covered by the digest.
@@ -34,6 +34,18 @@
 //! index, entries with their recorded ticks). The writer is canonical:
 //! equal sessions give equal bytes.
 //!
+//! Version 2 adds the generating record a fitted NURBS face surface may
+//! carry ([`SurfaceGenerator`](remus_math::nurbs::generator::SurfaceGenerator)):
+//! such a surface is tagged 7 instead of 1 and its fields are followed by
+//! the record's flat numbers (a count, then raw `f64` bits). Everything else
+//! is version 1's encoding, so a session without records writes the same
+//! payload as before. This build reads versions 1 and 2 and writes 2.
+//! Reading still requires the writing build's identity, so format 1
+//! compatibility is the payload codec's: a consumer that stamps the format
+//! into its build identity (the WASM bindings do) refuses a format 1
+//! snapshot from an earlier build as [`SnapshotError::BuildMismatch`]
+//! before decoding it.
+//!
 //! # Reading
 //!
 //! [`read_snapshot`] is all-or-nothing and checks, in order: the input size
@@ -55,8 +67,10 @@ mod payload;
 #[cfg(test)]
 mod tests;
 
-/// The snapshot format version this build reads and writes.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
+/// The snapshot format version this build writes (and the newest it reads).
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 2;
+/// The oldest snapshot format version this build reads.
+pub const OLDEST_SNAPSHOT_FORMAT_VERSION: u32 = 1;
 
 const MAGIC: &[u8; 8] = b"REMUSSNP";
 const DIGEST_BYTES: usize = 16;
@@ -72,11 +86,11 @@ pub enum SnapshotError {
     #[error("not a Remus session snapshot")]
     NotASnapshot,
     /// The snapshot uses a format version this build does not read.
-    #[error("snapshot format {found} is not supported; this build reads format {expected}")]
+    #[error("snapshot format {found} is not supported; this build reads formats up to {expected}")]
     UnsupportedFormat {
         /// The version in the snapshot.
         found: u32,
-        /// The version this build reads.
+        /// The newest version this build reads.
         expected: u32,
     },
     /// The snapshot was written by a different build.
@@ -246,7 +260,7 @@ pub fn read_snapshot(
             expected: build.to_owned(),
         });
     }
-    let (image, session) = payload::decode(frame.payload, limits)?;
+    let (image, session) = payload::decode(frame.payload, limits, frame.version)?;
     let topology = Topology::from_image(image).map_err(|error| SnapshotError::Invalid {
         reason: error.reason,
     })?;
@@ -280,6 +294,7 @@ pub fn snapshot_build(bytes: &[u8]) -> Result<String, SnapshotError> {
 
 /// The framed parts of a snapshot whose digest has been verified.
 struct Frame<'a> {
+    version: u32,
     build: &'a [u8],
     payload: &'a [u8],
     digest: SnapshotDigest,
@@ -302,7 +317,7 @@ fn frame(bytes: &[u8], limits: ImportLimits) -> Result<Frame<'_>, SnapshotError>
         .and_then(|word| <[u8; 4]>::try_from(word).ok())
         .map(u32::from_le_bytes)
         .ok_or_else(truncated)?;
-    if version != SNAPSHOT_FORMAT_VERSION {
+    if !(OLDEST_SNAPSHOT_FORMAT_VERSION..=SNAPSHOT_FORMAT_VERSION).contains(&version) {
         return Err(SnapshotError::UnsupportedFormat {
             found: version,
             expected: SNAPSHOT_FORMAT_VERSION,
@@ -348,6 +363,7 @@ fn frame(bytes: &[u8], limits: ImportLimits) -> Result<Frame<'_>, SnapshotError>
         return Err(SnapshotError::corrupt("digest mismatch"));
     }
     Ok(Frame {
+        version,
         build,
         payload: &content[payload_start..],
         digest,
