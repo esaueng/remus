@@ -15,6 +15,7 @@ pub use measured::{
 mod restore;
 mod smooth;
 pub use restore::{SupportExtension, restore_joined_support_limits_in_place};
+pub use smooth::placed_carrier;
 mod unjoin;
 pub use unjoin::restore_unjoined_cap_in_place;
 mod touch;

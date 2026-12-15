@@ -138,8 +138,17 @@ of the radius) of the carrier, as the stored corner was before. A persisted
 record is untrusted input, so before it does, the record must regenerate
 the carrier: it passes the builder's fold guard, and the builder's whole
 net, rebuilt from it at its stations, is the stored net (degrees, knots and
-stations bit for bit; poles within 1e-11 of the stored net's largest
-coordinate, weights within what that rounding makes of each arc's sweep).
+stations bit for bit; poles within 64 units of `f64` resolution at the
+stored net's largest coordinate, weights within that rounding over the
+corner's size). That rounding must resolve 1e-5 of the corner's own size
+(its smallest arc chord, or its ball radius if smaller), the ruled read's
+own accuracy; a corner farther out is refused, since its coordinates
+cannot tell its record's net from an edited one (an R0.005 corner reads
+out to about 3.5e6 from the origin). A placement checks the placed net
+against the placed record and stores the net the record regenerates, so
+chained placements accumulate no rounding (raw placed nets drifted 770
+units of resolution over 2000 placements), and a stale record is dropped
+rather than laundered.
 The record's own target is informational: nothing it states sets a
 tolerance, and a decoded frame must be orthonormal. A review of the first
 record reader found that a spot check of a few sections within the
@@ -147,7 +156,10 @@ record's target let a record name its own tolerance (an origin moved 1
 along the boss axis with a target of 2 read, its ball centres 1 off), let
 a local net edit between the sampled sections through, and let a restored
 record of a folding corner skip the fold guard; the full regeneration
-closes all three.
+closes all three. Its re-check found the first full-net bounds (1e-11 of
+the coordinate) let a pole of an R0.005 corner near (2e9, 2e9, 2e9) move
+by the whole ball radius, and its weights move to 100; the bounds above
+replace them.
 
 An earlier reader inferred the closed form from the net (its sections, its
 normals and its fold margin, all checked against tolerances scaled by the

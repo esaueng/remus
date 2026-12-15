@@ -3014,12 +3014,14 @@ fn translated_face_surface(
                 control_points,
                 surface.weights().to_vec(),
             )?;
-            // A translation carries a fitted corner's generating record.
+            // A translation carries a fitted corner's generating record,
+            // checked against the translated net and stored with the net it
+            // regenerates.
             let record = surface
                 .generator()
                 .and_then(|record| record.placed(|point| point + delta, |vector| vector));
             FaceSurface::Nurbs(match record {
-                Some(record) => translated.with_generator(record),
+                Some(record) => remus_blend::cap_reblend::placed_carrier(translated, record),
                 None => translated,
             })
         }
