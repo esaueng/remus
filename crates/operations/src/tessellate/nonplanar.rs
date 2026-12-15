@@ -2766,7 +2766,7 @@ fn translated_rim_rows(
 /// including evaluation of interior points and normals. By Sterbenz's
 /// lemma the subtraction is exact when each knot is within a factor of
 /// two of the origin and has the same sign.
-pub(super) fn local_band_chart(
+fn local_band_chart(
     surface: &remus_math::nurbs::NurbsSurface,
 ) -> Option<remus_math::nurbs::NurbsSurface> {
     let origin = surface.domain_v().0;
@@ -2841,6 +2841,112 @@ struct BandRim<'a> {
     vertex_tolerance: f64,
 }
 
+/// Test exactly the same cross sections when planning a rim and when
+/// meshing the wall. A single strip has no interior stations to project.
+fn band_rows_fit(
+    surface: &remus_math::nurbs::NurbsSurface,
+    n_rows: usize,
+    n_cols: usize,
+    deflection: f64,
+    angular_tol: f64,
+) -> bool {
+    let (u0, u1) = surface.domain_u();
+    let (v0, v1) = surface.domain_v();
+    for row in 0..n_rows {
+        #[allow(clippy::cast_precision_loss)]
+        let ua = u0 + (u1 - u0) * row as f64 / n_rows as f64;
+        #[allow(clippy::cast_precision_loss)]
+        let ub = u0 + (u1 - u0) * (row + 1) as f64 / n_rows as f64;
+        let um = f64::midpoint(ua, ub);
+        for column in 0..n_cols.min(64) {
+            #[allow(clippy::cast_precision_loss)]
+            let v = v0 + (v1 - v0) * column as f64 / n_cols.min(64) as f64;
+            let pa = surface.evaluate(ua, v);
+            let pb = surface.evaluate(ub, v);
+            let pm = surface.evaluate(um, v);
+            let chord_mid = pa + (pb - pa) * 0.5;
+            if (pm - chord_mid).length() > deflection {
+                return false;
+            }
+            if angular_tol > 0.0 {
+                let na = surface.normal(ua, v).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+                let nb = surface.normal(ub, v).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+                if na.dot(nb).clamp(-1.0, 1.0).acos() > angular_tol {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// The denser rim supplies interior stations. Ties use the low-u rim.
+fn station_row(counts: [usize; 2]) -> usize {
+    usize::from(counts[1] > counts[0])
+}
+
+/// Check only stations the wall would actually use. A replacement can
+/// change both the column count and which rim supplies the interior grid.
+/// The shared pools include a duplicate seam, unlike the wall's rings.
+pub(super) fn loft_stations_fit(
+    topo: &Topology,
+    surface: &remus_math::nurbs::NurbsSurface,
+    row: usize,
+    candidate: (&remus_topology::edge::Edge, &[Point3]),
+    opposite: Option<(&remus_topology::edge::Edge, &[Point3])>,
+    deflection: f64,
+    angular_tol: f64,
+) -> bool {
+    if candidate.1.len() < 4 || opposite.is_some_and(|(_, chain)| chain.len() < 4) {
+        return false;
+    }
+    let local = local_band_chart(surface);
+    let surface = local.as_ref().unwrap_or(surface);
+    let mut source = row;
+    let mut rim = candidate;
+    if let Some(other) = opposite {
+        if translated_rim_rows(surface, [candidate.1[0], other.1[0]]).is_some() {
+            return true;
+        }
+        let mut counts = [other.1.len() - 1; 2];
+        counts[row] = candidate.1.len() - 1;
+        source = station_row(counts);
+        if band_rows_fit(surface, 1, counts[source].max(8), deflection, angular_tol) {
+            return true;
+        }
+        if source != row {
+            rim = other;
+        }
+    }
+    let (edge, chain) = rim;
+    let last = chain.len() - 1;
+    let Ok(vertex) = topo.vertex(edge.start()) else {
+        return false;
+    };
+    let Ok(probe) =
+        remus_math::nurbs::projection::project_point_to_surface(surface, chain[0], 1e-7)
+    else {
+        return false;
+    };
+    let tangent = surface.derivatives(probe.u, probe.v, 1)[0][1];
+    let reverse = (chain[1] - chain[last - 1]).dot(tangent) < 0.;
+    let mut ordered = (0..last).map(|i| chain[if reverse && i != 0 { last - i } else { i }]);
+    project_rim_stations(
+        surface,
+        source,
+        if let EdgeCurve::Circle(circle) = edge.curve() {
+            Some(circle)
+        } else {
+            None
+        },
+        edge.effective_tolerance(vertex.tolerance()),
+        vertex.tolerance(),
+        &mut ordered,
+        deflection,
+    )
+    .is_some()
+}
+
 /// Carry the denser rim's stations through every interior row of a ruled
 /// band. A shifted seam need not be v0, and equal angles around a rational
 /// circle are not equal steps in its knot parameter.
@@ -2852,7 +2958,7 @@ fn ruled_band_stations(
     deflection: f64,
 ) -> Option<Vec<f64>> {
     // The rims are in increasing u order and each runs in increasing v.
-    let row = usize::from(rims[1].ring.len() > rims[0].ring.len());
+    let row = station_row([rims[0].ring.len(), rims[1].ring.len()]);
     let boundary = &rims[row];
     let stations = project_rim_stations(
         surface,
@@ -2889,7 +2995,7 @@ fn ruled_band_stations(
 
 /// Shared by boundary planning and the wall. Points start at the seam
 /// and make one increasing turn, without duplicating the seam at the end.
-pub(super) fn project_rim_stations(
+fn project_rim_stations(
     surface: &remus_math::nurbs::NurbsSurface,
     row: usize,
     circle: Option<&remus_math::curves::Circle3D>,
@@ -3113,41 +3219,7 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
     // satisfy the caller's tessellation policy. Sampling all ring stations
     // avoids assuming a constant section radius on variable-radius blends.
     let mut n_rows = 1_usize;
-    loop {
-        let mut acceptable = true;
-        for row in 0..n_rows {
-            #[allow(clippy::cast_precision_loss)]
-            let ua = u0 + (u1 - u0) * row as f64 / n_rows as f64;
-            #[allow(clippy::cast_precision_loss)]
-            let ub = u0 + (u1 - u0) * (row + 1) as f64 / n_rows as f64;
-            let um = f64::midpoint(ua, ub);
-            for column in 0..n_cols.min(64) {
-                #[allow(clippy::cast_precision_loss)]
-                let v = v0 + (v1 - v0) * column as f64 / n_cols.min(64) as f64;
-                let pa = surface.evaluate(ua, v);
-                let pb = surface.evaluate(ub, v);
-                let pm = surface.evaluate(um, v);
-                let chord_mid = pa + (pb - pa) * 0.5;
-                if (pm - chord_mid).length() > deflection {
-                    acceptable = false;
-                    break;
-                }
-                if angular_tol > 0.0 {
-                    let na = surface.normal(ua, v).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
-                    let nb = surface.normal(ub, v).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
-                    if na.dot(nb).clamp(-1.0, 1.0).acos() > angular_tol {
-                        acceptable = false;
-                        break;
-                    }
-                }
-            }
-            if !acceptable {
-                break;
-            }
-        }
-        if acceptable {
-            break;
-        }
+    while !band_rows_fit(surface, n_rows, n_cols, deflection, angular_tol) {
         n_rows = n_rows.saturating_mul(2);
         if n_rows > 1024 || validate_interior_grid_size(n_rows, n_cols).is_err() {
             return Ok(false);

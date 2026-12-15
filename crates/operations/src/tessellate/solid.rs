@@ -889,22 +889,22 @@ fn loft_chords_fit(
 /// A circular loft may store a concentric trim slightly off its true
 /// section. Refine the shared chain before either incident face reads it.
 #[allow(clippy::too_many_arguments)]
-fn sync_loft_circle(
+fn plan_loft_circle(
     topo: &Topology,
     surface: &remus_math::nurbs::NurbsSurface,
     edge: &remus_topology::edge::Edge,
     neighbor: &Face,
-    points: &mut Vec<Point3>,
-    params: &mut Vec<Option<f64>>,
+    other_rim: Option<(&remus_topology::edge::Edge, &[Point3])>,
+    points: &[Point3],
     deflection: f64,
     angular_tol: f64,
     circle_floor: bool,
-) -> Result<bool, crate::OperationsError> {
+) -> Result<Option<Vec<Point3>>, crate::OperationsError> {
     let EdgeCurve::Circle(trim) = edge.curve() else {
-        return Ok(false);
+        return Ok(None);
     };
     if !edge.is_closed() {
-        return Ok(false);
+        return Ok(None);
     }
     let vertex = topo.vertex(edge.start())?;
     let tolerance = edge.effective_tolerance(vertex.tolerance());
@@ -912,7 +912,7 @@ fn sync_loft_circle(
     if ((end - start).abs() - std::f64::consts::TAU).abs()
         > remus_math::tolerance::Tolerance::new().angular
     {
-        return Ok(false);
+        return Ok(None);
     }
     for row in 0..2 {
         let radius = (surface.control_points()[row][0] - trim.center()).length();
@@ -971,29 +971,23 @@ fn sync_loft_circle(
         } else {
             continue;
         };
-        // The certified circle's increasing angle follows increasing v.
-        // Check the same projected stations the wall will use, including
-        // its local knot chart and the extra tolerance only at the seam.
-        let projects = |chain: &[Point3]| {
-            let local = super::nonplanar::local_band_chart(surface);
-            let last = chain.len() - 1;
-            let mut ordered = (0..last).map(|i| chain[if start < end { i } else { last - i }]);
-            super::nonplanar::project_rim_stations(
-                local.as_ref().unwrap_or(surface),
+        let stations_fit = |chain: &[Point3]| {
+            super::nonplanar::loft_stations_fit(
+                topo,
+                surface,
                 row,
-                Some(trim),
-                tolerance,
-                vertex.tolerance(),
-                &mut ordered,
+                (edge, chain),
+                other_rim,
                 deflection,
+                angular_tol,
             )
-            .is_some()
         };
-        let original_fits = || loft_chords_fit(points, &carrier, deflection) && projects(points);
+        let original_fits =
+            || loft_chords_fit(points, &carrier, deflection) && stations_fit(points);
         // When the remainder is smaller than the placement roundoff,
         // the estimated density can explode even for a sound chain.
         if budget <= super::nonplanar::loft_circle_roundoff(trim) && original_fits() {
-            return Ok(false);
+            return Ok(None);
         }
         let refine = || -> Result<_, crate::OperationsError> {
             let sample_count = |sag| {
@@ -1052,7 +1046,7 @@ fn sync_loft_circle(
                 candidate = Some(chain);
             }
             if let Some(chain) = &candidate
-                && !projects(chain)
+                && !stations_fit(chain)
             {
                 return Err(crate::OperationsError::InvalidInput {
                     reason: "refined loft rim does not project onto its wall".into(),
@@ -1063,19 +1057,12 @@ fn sync_loft_circle(
         // A conservative count can exhaust the work limit, and even
         // denser samples can round farther from the carrier. The original
         // chain remains available until a replacement is qualified.
-        let chain = match refine() {
-            Ok(Some(chain)) => chain,
-            Ok(None) => return Ok(false),
-            Err(_) if original_fits() => return Ok(false),
-            Err(error) => return Err(error),
+        return match refine() {
+            Err(_) if original_fits() => Ok(None),
+            result => result,
         };
-        let count = chain.len();
-        let increased = count > points.len();
-        *points = chain;
-        *params = super::edge_sampling::uniform_edge_params(start, end, count);
-        return Ok(increased);
     }
-    Ok(false)
+    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1180,7 +1167,7 @@ fn build_boundary_plan(
                 if wire.edges().len() != 4 {
                     continue;
                 }
-                for oe in wire.edges() {
+                for (slot, oe) in wire.edges().iter().enumerate() {
                     let index = oe.edge().index();
                     let Some([a, b]) = edge_faces.get(&index).map(|v| &**v) else {
                         continue;
@@ -1189,21 +1176,40 @@ fn build_boundary_plan(
                         continue;
                     }
                     let neighbor = if *a == face_id { *b } else { *a };
-                    if let (Some(points), Some(params)) =
-                        (edge_points.get_mut(&index), edge_params.get_mut(&index))
-                        && sync_loft_circle(
+                    let edge = topo.edge(oe.edge())?;
+                    // A two-rim band alternates closed contacts with
+                    // both uses of the same open seam.
+                    let opposite = wire.edges()[(slot + 2) % 4].edge();
+                    let seam = wire.edges()[(slot + 1) % 4].edge();
+                    let other_rim = if seam == wire.edges()[(slot + 3) % 4].edge()
+                        && opposite != oe.edge()
+                        && !topo.edge(seam)?.is_closed()
+                        && topo.edge(opposite)?.is_closed()
+                    {
+                        let other = topo.edge(opposite)?;
+                        edge_points
+                            .get(&opposite.index())
+                            .map(|pool| (other, pool.as_slice()))
+                    } else {
+                        None
+                    };
+                    if let Some(points) = edge_points.get(&index)
+                        && let Some(chain) = plan_loft_circle(
                             topo,
                             surface,
-                            topo.edge(oe.edge())?,
+                            edge,
                             topo.face(neighbor)?,
+                            other_rim,
                             points,
-                            params,
                             deflection,
                             angular_tol,
                             circle_floor,
                         )?
                     {
-                        circle_sync_upsampled += 1;
+                        let (start, end) = circle_param_range(edge)?;
+                        circle_sync_upsampled += usize::from(chain.len() > points.len());
+                        edge_params.insert(index, uniform_edge_params(start, end, chain.len()));
+                        edge_points.insert(index, chain);
                     }
                 }
                 continue;

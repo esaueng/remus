@@ -13,7 +13,7 @@ use remus_operations::{
     extrude::extrude,
     journal_ops::extrude_journaled,
     measure::{mass_properties, solid_volume},
-    tessellate::{is_watertight, tessellate_solid},
+    tessellate::{TriangleMesh, is_watertight, tessellate_solid, tessellate_solid_with_tolerance},
     validate::validate_solid,
 };
 use remus_topology::{
@@ -843,8 +843,19 @@ fn placed_rim(
     reverse: [bool; 2],
     inset_pin: Option<(f64, Option<f64>)>,
 ) -> (Topology, SolidId) {
+    weighted_placed_rim(delta, shift, seam, reverse, inset_pin, 1.25)
+}
+
+fn weighted_placed_rim(
+    delta: f64,
+    shift: f64,
+    seam: f64,
+    reverse: [bool; 2],
+    inset_pin: Option<(f64, Option<f64>)>,
+    factor: f64,
+) -> (Topology, SolidId) {
     let (mut topo, solid) = loft_with_rim_storage(seam, reverse);
-    scale_loft_rows(&mut topo, solid, [1., 1.25], 0.);
+    scale_loft_rows(&mut topo, solid, [1., factor], 0.);
     offset_lower_trim(&mut topo, solid, delta, 0.0019);
     if let Some((inset, tol)) = inset_pin {
         for id in remus_topology::explorer::solid_edges(&topo, solid).unwrap() {
@@ -874,8 +885,18 @@ fn placed_rim(
 fn check_rim_mesh(topo: &Topology, solid: SolidId, deflection: f64, shift: f64) -> usize {
     let report = validate_solid(topo, solid).unwrap();
     assert!(report.is_valid(), "{report:?}");
-    let center = Point3::new(shift, shift, 0.);
     let mesh = tessellate_solid(topo, solid, deflection).unwrap();
+    assert_rim_mesh(topo, solid, deflection, shift, &mesh)
+}
+
+fn assert_rim_mesh(
+    topo: &Topology,
+    solid: SolidId,
+    deflection: f64,
+    shift: f64,
+    mesh: &TriangleMesh,
+) -> usize {
+    let center = Point3::new(shift, shift, 0.);
     for vertex in remus_topology::explorer::solid_vertices(topo, solid).unwrap() {
         let seam_point = topo.vertex(vertex).unwrap().point();
         assert!(
@@ -884,7 +905,7 @@ fn check_rim_mesh(topo: &Topology, solid: SolidId, deflection: f64, shift: f64) 
                 .any(|&i| mesh.positions[i as usize] == seam_point)
         );
     }
-    let census = remus_operations::tessellate::edge_census(&mesh);
+    let census = remus_operations::tessellate::edge_census(mesh);
     assert_eq!((census.boundary_edges, census.non_manifold_edges), (0, 0));
     let mut signed = 0.;
     let mut inverted = [0; 3];
@@ -1129,5 +1150,121 @@ fn refined_rim_keeps_valid_chords_when_resampling_rounds_outside() {
                 112
             );
         }
+    }
+}
+
+// On each wall triangle radius and centre vary linearly with z. Bound
+// outward error at the vertices by convexity and inward error everywhere
+// by projecting the three radial vectors onto one common unit direction.
+fn wall_radial_bound(mesh: &TriangleMesh, shift: f64) -> f64 {
+    let mut bound = 0_f64;
+    for tri in mesh.indices.chunks_exact(3) {
+        let points =
+            [0, 1, 2].map(|i| mesh.positions[tri[i] as usize] - Point3::new(shift, shift, 0.));
+        if points
+            .iter()
+            .all(|p| p.z().to_bits() == points[0].z().to_bits())
+        {
+            continue;
+        }
+        let radial = points.map(|p| p - Vec3::new(0.2, 0., 1.) * p.z());
+        // Each direction gives a bound for the entire triangle. Try
+        // several because the pin can move the worst point off centre.
+        let mut inner = f64::INFINITY;
+        for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+            for j in 0..=32 {
+                let dir = (radial[a] + (radial[b] - radial[a]) * (f64::from(j) / 32.))
+                    .normalize()
+                    .unwrap();
+                let mut deficit = 0_f64;
+                for (r, p) in radial.into_iter().zip(points) {
+                    let radius = 1. - 0.2 * p.z();
+                    bound = bound.max(r.length() - radius);
+                    deficit = deficit.max(radius - r.dot(dir));
+                }
+                inner = inner.min(deficit);
+            }
+        }
+        bound = bound.max(inner);
+    }
+    bound
+}
+
+fn transition_loft(factor: f64, tolerance: f64, reverse: [bool; 2]) -> (Topology, SolidId) {
+    let (topo, solid) = weighted_placed_rim(
+        1e-5,
+        1e8,
+        0.,
+        reverse,
+        Some((0.00014, Some(tolerance))),
+        factor,
+    );
+    let report = validate_solid(&topo, solid).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+    (topo, solid)
+}
+
+fn check_transition_mesh(
+    topo: &Topology,
+    solid: SolidId,
+    angle: f64,
+    lower: usize,
+    interior: usize,
+) {
+    let d = 0.0002;
+    let mesh = tessellate_solid_with_tolerance(topo, solid, d, angle).unwrap();
+    assert_eq!(assert_rim_mesh(topo, solid, d, 1e8, &mesh), lower);
+    assert_eq!(
+        mesh.positions
+            .iter()
+            .filter(|p| p.z() != 0. && p.z().to_bits() != 1_f64.to_bits())
+            .count(),
+        interior
+    );
+    let bound = wall_radial_bound(&mesh, 1e8);
+    assert!(bound <= d, "{bound}");
+}
+
+#[test]
+fn refined_rim_without_interior_stations() {
+    use remus_operations::tessellate::{
+        disable_face_mesh_cache, disable_mesh_reuse, enable_face_mesh_cache, enable_mesh_reuse,
+        face_mesh_cache_stats, mesh_reuse_stats,
+    };
+    enable_mesh_reuse();
+    enable_face_mesh_cache();
+    for reverse in [[true, false], [false, true], [true, true], [false, false]] {
+        let (topo, solid) = transition_loft(1.0005, 1.00001e-5, reverse);
+        // The trim is within deflection. Its projection would miss the
+        // edge tolerance at several samples, but this strip uses no feet.
+        for angle in [0.03, 0.03, 0.0299, 0.0301] {
+            check_transition_mesh(&topo, solid, angle, 287, 0);
+        }
+    }
+    assert!(mesh_reuse_stats().unwrap().boundary_hits >= 4);
+    assert!(face_mesh_cache_stats().unwrap().exact_hits >= 4);
+    disable_face_mesh_cache();
+    disable_mesh_reuse();
+}
+
+#[test]
+fn refined_rim_checks_the_station_source_across_the_row_transition() {
+    for reverse in [[true, false], [false, true], [true, true], [false, false]] {
+        let (topo, solid) = transition_loft(1.000_743, 1.00001e-5, reverse);
+        check_transition_mesh(&topo, solid, 0.03, 287, 0);
+
+        // One interior row. The 287-chord lower pool fails projection.
+        // With equal original counts the upper rim supplies the stations.
+        let (topo, solid) = transition_loft(1.00075, 1.00001e-5, reverse);
+        check_transition_mesh(&topo, solid, 0.03, 210, 210);
+        // At this coarser angle the original chords no longer fit either.
+        assert!(matches!(
+            tessellate_solid_with_tolerance(&topo, solid, 0.0002, 0.032),
+            Err(OperationsError::InvalidInput { .. })
+        ));
+
+        // With enough edge tolerance the same refinement supplies the grid.
+        let (topo, solid) = transition_loft(1.00075, 1.01e-5, reverse);
+        check_transition_mesh(&topo, solid, 0.03, 287, 287);
     }
 }
