@@ -29,6 +29,8 @@
 //! length-valued in it (some are `PRODUCT`/`COLOUR_RGB` only) still imports,
 //! as zero solids.
 
+#[path = "reader/derived_pcurve.rs"]
+mod derived_pcurve;
 mod outer_bound;
 #[path = "reader/structure.rs"]
 pub mod structure;
@@ -8100,8 +8102,8 @@ impl<'a> StepBuilder<'a> {
                 },
             )
         };
-        let range = match declared_range {
-            Some(range) => match select_full_turn_cylinder_pcurve_range(
+        let range = if let Some(range) = declared_range {
+            match select_full_turn_cylinder_pcurve_range(
                 surface,
                 &curve,
                 edge,
@@ -8122,8 +8124,12 @@ impl<'a> StepBuilder<'a> {
                     on_vertex,
                 )
                 .map_err(|error| hold_budget.take().unwrap_or(error))?,
-            },
-            None => derive_pcurve_range(
+            }
+        } else {
+            let reserve = |points, knots| {
+                self.reserve_geometry(points, std::mem::size_of::<Point3>(), knots, 0)
+            };
+            let range = derive_pcurve_range(
                 &mut curve,
                 edge,
                 coedge.is_forward(),
@@ -8134,11 +8140,24 @@ impl<'a> StepBuilder<'a> {
                 loop_winding,
                 pcurve_ref,
                 on_vertex,
-                |points, knots| {
-                    self.reserve_geometry(points, std::mem::size_of::<Point3>(), knots, 0)
-                },
+                reserve,
             )
-            .map_err(|error| hold_budget.take().unwrap_or(error))?,
+            .map_err(|error| hold_budget.take().unwrap_or(error))?;
+            derived_pcurve::qualify(
+                surface,
+                edge,
+                coedge.is_forward(),
+                &curve,
+                range,
+                (expected_start, expected_end),
+                self.model_tolerance_cap,
+                pcurve_ref,
+                reserve,
+                |ends| {
+                    pcurve_winding(surface, ends, (principal_start, principal_end), pcurve_ref)
+                        .is_ok()
+                },
+            )?
         };
         if let Some(error) = hold_budget.take() {
             return Err(error);
@@ -8159,7 +8178,15 @@ impl<'a> StepBuilder<'a> {
                 });
             }
         }
-        let winding = pcurve_winding(surface, &pcurve, principal_start, principal_end, pcurve_ref)?;
+        let winding = pcurve_winding(
+            surface,
+            (
+                pcurve.evaluate(pcurve.t_start()),
+                pcurve.evaluate(pcurve.t_end()),
+            ),
+            (principal_start, principal_end),
+            pcurve_ref,
+        )?;
         Ok((pcurve, winding))
     }
 
@@ -13296,13 +13323,10 @@ fn lift_onto_line(
 
 fn pcurve_winding(
     surface: &FaceSurface,
-    pcurve: &PCurve,
-    principal_start: Point2,
-    principal_end: Point2,
+    (start, end): (Point2, Point2),
+    (principal_start, principal_end): (Point2, Point2),
     pcurve_ref: u64,
 ) -> Result<PeriodicWinding, IoError> {
-    let start = pcurve.evaluate(pcurve.t_start());
-    let end = pcurve.evaluate(pcurve.t_end());
     let winding = |a: f64, b: f64, pa: f64, pb: f64, period: f64| -> Result<i32, IoError> {
         let classify = |value: f64, principal: f64| -> Result<i32, IoError> {
             const BRANCH_TOLERANCE: f64 = 1e-10;
@@ -20639,12 +20663,10 @@ mod tests {
         )
         .unwrap();
         let line = Line2D::new(Point2::new(1e15, 0.0), Vec2::new(0.0, 1.0)).unwrap();
-        let pcurve = PCurve::new(Curve2D::Line(line), 0.0, 1.0);
         let error = pcurve_winding(
             &FaceSurface::Cylinder(cylinder),
-            &pcurve,
-            Point2::new(0.0, 0.0),
-            Point2::new(0.0, 1.0),
+            (line.evaluate(0.0), line.evaluate(1.0)),
+            (Point2::new(0.0, 0.0), Point2::new(0.0, 1.0)),
             77,
         )
         .unwrap_err();

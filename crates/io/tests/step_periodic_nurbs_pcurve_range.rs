@@ -167,6 +167,43 @@ fn periodic_nurbs_cap_pcurve_takes_the_full_period() {
 }
 
 #[test]
+fn cylindrical_ring_pcurve_retains_a_closed_reseated_use() {
+    // Replace the cylindrical wall's top ring line with a nonuniform
+    // spline that starts half a turn away from the edge's seam vertex.
+    // The closed ring uses it in reverse. The two seam-side uses of the
+    // vertical edge and the independent planar cap curves stay in the file.
+    let step = FIXTURE.replace(
+        "#37 = LINE('',#38,#39);",
+        &format!(
+            "#37 = B_SPLINE_CURVE_WITH_KNOTS('',1,(#201,#202,#203),.UNSPECIFIED.,.F.,.F.,(2,1,2),(0.,2.,9.),.UNSPECIFIED.);
+#201 = CARTESIAN_POINT('',({PI:?},16.));
+#202 = CARTESIAN_POINT('',({TAU:?},16.));
+#203 = CARTESIAN_POINT('',({:?},16.));",
+            3.0 * PI
+        ),
+    );
+    let (topo, solid) = import(&step);
+    assert_cylinder(&topo, solid, "closed ring");
+    let wall = solid_faces(&topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&id| matches!(topo.face(id).unwrap().surface(), FaceSurface::Cylinder(_)))
+        .unwrap();
+    let pcurve = topo
+        .pcurves_for_face(wall)
+        .into_iter()
+        .find_map(|(_, forward, pcurve)| {
+            (matches!(pcurve.curve(), Curve2D::Nurbs(_)) && !forward).then_some(pcurve)
+        })
+        .expect("reversed cylindrical ring pcurve");
+    let start = pcurve.evaluate(pcurve.t_start());
+    let end = pcurve.evaluate(pcurve.t_end());
+    assert!((end.x() - start.x() + TAU).abs() < 1e-9);
+    assert!((start.y() - 16.0).abs() < 1e-9 && (end.y() - 16.0).abs() < 1e-9);
+    assert!(pcurve.t_end() < pcurve.t_start());
+}
+
+#[test]
 fn imported_periodic_nurbs_caps_round_trip_through_step() {
     let (topo, solid) = import(FIXTURE);
     let written = write_step(&topo, &[solid]).unwrap();
