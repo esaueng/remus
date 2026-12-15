@@ -24,6 +24,7 @@ use std::hash::Hasher;
 use remus_math::curves2d::{Curve2D, NurbsCurve2D};
 use remus_math::det_hash::{DetHashMap, DetHasher};
 use remus_math::nurbs::curve::NurbsCurve;
+use remus_math::nurbs::generator::SurfaceGenerator;
 use remus_math::nurbs::surface::NurbsSurface;
 use remus_math::surfaces::{ConicalSurface, CylindricalSurface, SphericalSurface, ToroidalSurface};
 use remus_math::vec::{Point3, Position, Vec3, Vector};
@@ -185,6 +186,13 @@ fn same_surface(a: &NurbsSurface, b: &NurbsSurface) -> bool {
             .iter()
             .zip(b.weights())
             .all(|(p, q)| same_reals(p, q))
+        && match (a.generator(), b.generator()) {
+            // Bit for bit, as the net is: `==` would take a signed zero for
+            // its opposite and intern two records as one.
+            (Some(a), Some(b)) => a.same_bits(b),
+            (None, None) => true,
+            _ => false,
+        }
 }
 
 #[inline(never)]
@@ -614,7 +622,8 @@ fn write_surface<'a>(out: &mut Out<'a>, surface: &'a FaceSurface) {
                 out.index(index);
                 return;
             }
-            out.byte(1);
+            // A surface with a generating record (version 2) is tagged 7.
+            out.byte(if surface.generator().is_some() { 7 } else { 1 });
             out.index(surface.degree_u());
             out.index(surface.degree_v());
             out.reals(surface.knots_u());
@@ -626,6 +635,10 @@ fn write_surface<'a>(out: &mut Out<'a>, surface: &'a FaceSurface) {
             out.index(surface.weights().len());
             for row in surface.weights() {
                 out.reals(row);
+            }
+            if let Some(generator) = surface.generator() {
+                // Version 2: the record follows its surface's fields.
+                out.reals(&generator.to_values());
             }
         }
         FaceSurface::Cylinder(cylinder) => {
@@ -725,6 +738,8 @@ struct In<'a> {
     /// Bytes pcurve back-references have copied so far, and their budget.
     pcurve_copies: usize,
     pcurve_copy_limit: usize,
+    /// The snapshot's format version: 1 has no generating records.
+    version: u32,
 }
 
 impl In<'_> {
@@ -968,8 +983,13 @@ impl In<'_> {
 }
 
 /// Decodes a payload into an image and the session words.
-pub(super) fn decode(bytes: &[u8], limits: ImportLimits) -> Res<(TopologyImage, Vec<u64>)> {
+pub(super) fn decode(
+    bytes: &[u8],
+    limits: ImportLimits,
+    version: u32,
+) -> Res<(TopologyImage, Vec<u64>)> {
     let mut input = In {
+        version,
         bytes,
         at: 0,
         budget: limits.max_model_entities,
@@ -1256,8 +1276,18 @@ fn read_surface(input: &mut In<'_>) -> Res<FaceSurface> {
             normal: input.vec3()?,
             d: input.real()?,
         },
-        1 => {
-            let surface = input.carrier::<NurbsSurface>(NURBS_SURFACE)?;
+        tag @ (1 | 7) => {
+            let mut surface = input.carrier::<NurbsSurface>(NURBS_SURFACE)?;
+            if tag == 7 {
+                if input.version < 2 {
+                    return input.fail("invalid face surface");
+                }
+                let values = input.reals()?;
+                let Some(generator) = SurfaceGenerator::from_values(&values) else {
+                    return input.fail("invalid surface generator");
+                };
+                surface = surface.with_generator(generator);
+            }
             input.surfaces.push(surface.clone());
             FaceSurface::Nurbs(surface)
         }

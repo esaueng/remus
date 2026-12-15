@@ -38,6 +38,12 @@ use remus_math::vec::Vec3;
 use crate::BlendError;
 use crate::section::CircSection;
 
+mod smooth_patch;
+
+use remus_math::nurbs::generator::{BossCornerBall, SurfaceGenerator};
+
+use smooth_patch::carrier_target;
+
 #[derive(Clone, Copy)]
 pub struct CornerFrame {
     origin: Point3,
@@ -200,6 +206,35 @@ pub fn ball_at(frame: CornerFrame, boss_radius: f64, radii: CornerRadii, t: f64)
     (frame.origin + frame.x * x + frame.y * y + frame.z * z, r)
 }
 
+/// The smooth carrier of an equal-radius corner as the builder makes it:
+/// refused where the corner folds, its generating record attached.
+#[cfg(test)]
+pub fn recorded_carrier(
+    frame: CornerFrame,
+    boss_radius: f64,
+    radius: f64,
+) -> Result<remus_math::nurbs::surface::NurbsSurface, BlendError> {
+    Ok(recorded_patch(frame, boss_radius, radius, None)?.surface)
+}
+
+/// The fit alone, with no fold guard and no record: a carrier no builder
+/// would have qualified, for the reader's refusals.
+#[cfg(test)]
+pub fn smooth_carrier(
+    frame: CornerFrame,
+    boss_radius: f64,
+    radius: f64,
+) -> Result<remus_math::nurbs::surface::NurbsSurface, BlendError> {
+    let section = |t: f64| Ok(rolling_section(frame, boss_radius, radius, t));
+    Ok(smooth_patch::fit(
+        section,
+        &[],
+        smooth_target(frame, boss_radius, radius),
+        SMOOTH_MAX_SPANS,
+    )?
+    .surface)
+}
+
 /// Local (x, y, z) of the ball centre at `t` and its derivative.
 fn spine_with_radii(
     boss_radius: f64,
@@ -266,7 +301,19 @@ fn section_with_radii(
 }
 
 fn section_at(frame: CornerFrame, boss_radius: f64, radius: f64, t: f64) -> CircSection {
+    rolling_section(frame, boss_radius, radius, t).0
+}
+
+/// The equal-radius section at `t` and the exact rates of its contacts
+/// and centre.
+fn rolling_section(
+    frame: CornerFrame,
+    boss_radius: f64,
+    radius: f64,
+    t: f64,
+) -> (CircSection, smooth_patch::SectionRate) {
     let point = |x, y, z| frame.origin + frame.x * x + frame.y * y + frame.z * z;
+    let vector = |x: f64, y: f64, z: f64| frame.x * x + frame.y * y + frame.z * z;
     let offset = boss_radius + radius;
     let angle = (t - 1.0) * FRAC_PI_2;
     let (sin, cos) = angle.sin_cos();
@@ -274,7 +321,11 @@ fn section_at(frame: CornerFrame, boss_radius: f64, radius: f64, t: f64) -> Circ
     let z = 2.0 * radius * cos;
     let x = offset.mul_add(offset, -y * y).sqrt();
     let boss = boss_radius / offset;
-    CircSection {
+    // The angle turns a quarter turn over the corner.
+    let dy = 2.0 * radius * cos * FRAC_PI_2;
+    let dz = -2.0 * radius * sin * FRAC_PI_2;
+    let dx = -y * dy / x;
+    let section = CircSection {
         p1: point(x * boss, y * boss, z),
         p2: point(x, radius.mul_add(sin, radius), radius * cos),
         center: point(x, y, z),
@@ -282,7 +333,13 @@ fn section_at(frame: CornerFrame, boss_radius: f64, radius: f64, t: f64) -> Circ
         uv1: (0.0, 0.0),
         uv2: (0.0, 0.0),
         t,
-    }
+    };
+    let rate = smooth_patch::SectionRate {
+        p1: vector(dx * boss, dy * boss, dz),
+        p2: vector(dx, radius * cos * FRAC_PI_2, -radius * sin * FRAC_PI_2),
+        center: vector(dx, dy, dz),
+    };
+    (section, rate)
 }
 
 use remus_math::curves::Circle3D;
@@ -575,6 +632,267 @@ fn contact_curve(points: Vec<Point3>) -> Result<NurbsCurve, BlendError> {
     knots.extend([1.0, 1.0]);
     Ok(NurbsCurve::new(1, knots, points, vec![1.0; n])?)
 }
+/// Most spans the smooth equal-radius carrier may take.
+const SMOOTH_MAX_SPANS: usize = 1024;
+
+/// The corner patch's carrier, its contact curves and the sections the
+/// rest of the corner is cut along.
+struct Carrier {
+    surface: remus_math::nurbs::surface::NurbsSurface,
+    /// Contact along the boss (the carrier's `u = 0` row).
+    boss: NurbsCurve,
+    /// Contact along the round (the carrier's `u = 1` row).
+    strip: NurbsCurve,
+    /// The seam cylinder's latitude section.
+    first: CircSection,
+    /// The shoulder torus's meridian section.
+    last: CircSection,
+    /// A section in the middle of the corner (orients the face).
+    middle: CircSection,
+    /// The boss seam's crossing: its parameter on the boss contact and its
+    /// point there.
+    seam: Option<(f64, Point3)>,
+}
+
+/// Deviation an equal-radius carrier is held to ([`carrier_target`]),
+/// from its exact end sections' contacts.
+fn smooth_target(frame: CornerFrame, boss_radius: f64, radius: f64) -> f64 {
+    let (first, last) = (
+        section_at(frame, boss_radius, radius, 0.0),
+        section_at(frame, boss_radius, radius, 1.0),
+    );
+    carrier_target(&[first.p1, first.p2, last.p1, last.p2], radius)
+}
+
+/// Largest `r κ (d · N)` over an equal corner's sections: `κ` the spine's
+/// curvature, `N` its principal normal, `d` a unit radius from the ball's
+/// centre to a point of the section's arc.
+///
+/// The pipe of radius `r` about a spine is regular where `1 - r κ (d · N)`
+/// is positive and turns inside out where it is negative, so the corner
+/// folds exactly when this reaches one. Each section lies in the spine's
+/// normal plane, so `d · N` over its arc peaks at one where `N` points
+/// into the arc and at the nearer contact otherwise. The spine depends only
+/// on the two radii; its curvature is taken from the closed form's first and
+/// second derivatives, the largest value located on a fine grid in `t` and
+/// refined by golden section beside it.
+fn equal_fold_measure(boss_radius: f64, radius: f64) -> f64 {
+    const GRID: u32 = 2048;
+    let measure = |t: f64| fold_measure_at(boss_radius, radius, t);
+    let step = 1.0 / f64::from(GRID);
+    let mut best = (f64::NEG_INFINITY, 0.0);
+    for i in 0..=GRID {
+        let t = f64::from(i) * step;
+        let value = measure(t);
+        if value.is_nan() {
+            return f64::INFINITY;
+        }
+        if value > best.0 {
+            best = (value, t);
+        }
+    }
+    let (mut lo, mut hi) = ((best.1 - step).max(0.0), (best.1 + step).min(1.0));
+    let phi = 0.5 * (5.0f64.sqrt() - 1.0);
+    for _ in 0..60 {
+        let (c, d) = (hi - phi * (hi - lo), lo + phi * (hi - lo));
+        if measure(c) > measure(d) {
+            hi = d;
+        } else {
+            lo = c;
+        }
+    }
+    best.0.max(measure(f64::midpoint(lo, hi)))
+}
+
+/// `r κ (d · N)`'s largest over the equal corner's section at `t`
+/// ([`equal_fold_measure`]).
+fn fold_measure_at(boss_radius: f64, r: f64, t: f64) -> f64 {
+    let w = FRAC_PI_2;
+    let (sin, cos) = ((t - 1.0) * w).sin_cos();
+    let offset = boss_radius + r;
+    let y = r.mul_add(2.0 * sin, r);
+    let z = 2.0 * r * cos;
+    let x = offset.mul_add(offset, -y * y).sqrt();
+    let (dy, dz) = (2.0 * r * cos * w, -2.0 * r * sin * w);
+    let dx = -y * dy / x;
+    let (ddy, ddz) = (-2.0 * r * sin * w * w, -2.0 * r * cos * w * w);
+    // x² + y² = (R + r)², differentiated twice.
+    let ddx = -dx.mul_add(dx, dy.mul_add(dy, y * ddy)) / x;
+    let (d1, d2) = (Vec3::new(dx, dy, dz), Vec3::new(ddx, ddy, ddz));
+    let speed = d1.length();
+    let Ok(tangent) = d1.normalize() else {
+        return f64::INFINITY;
+    };
+    let curvature = d1.cross(d2).length() / (speed * speed * speed);
+    let Ok(normal) = (d2 - tangent * d2.dot(tangent)).normalize() else {
+        // A straight stretch of spine cannot fold.
+        return 0.0;
+    };
+    let centre = Vec3::new(x, y, z);
+    let boss = boss_radius / offset;
+    let (Ok(a), Ok(b)) = (
+        (Vec3::new(x * boss, y * boss, z) - centre).normalize(),
+        (Vec3::new(x, r.mul_add(sin, r), r * cos) - centre).normalize(),
+    ) else {
+        return f64::INFINITY;
+    };
+    let turn = a.cross(b);
+    let inside = a.cross(normal).dot(turn) >= 0.0 && normal.cross(b).dot(turn) >= 0.0;
+    let along = if inside {
+        1.0
+    } else {
+        a.dot(normal).max(b.dot(normal))
+    };
+    r * curvature * along
+}
+
+/// The exact rolling section of a recorded corner at `t` (see
+/// [`BossCornerBall`]).
+pub fn recorded_section(record: &BossCornerBall, t: f64) -> CircSection {
+    let frame = CornerFrame {
+        origin: record.origin,
+        x: record.x,
+        y: record.y,
+        z: record.z,
+    };
+    section_at(frame, record.boss_radius, record.radius, t)
+}
+
+/// The equal-radius corner's smooth carrier, with the record cap
+/// reconstruction regenerates its sections from: refused where the corner
+/// folds.
+fn recorded_patch(
+    frame: CornerFrame,
+    boss_radius: f64,
+    radius: f64,
+    seam: Option<f64>,
+) -> Result<smooth_patch::SmoothPatch, BlendError> {
+    // A boss small against the ball bends the spine tighter than the
+    // ball: the rolling-ball surface itself folds, and no patch through
+    // its sections rides it.
+    if equal_fold_measure(boss_radius, radius) >= 1.0 {
+        return Err(invalid(format!(
+            "boss corner envelope folds: an R{radius} ball cannot roll round an R{boss_radius} boss"
+        )));
+    }
+    let section = |t: f64| Ok(rolling_section(frame, boss_radius, radius, t));
+    let mut patch = smooth_patch::fit(
+        section,
+        seam.as_slice(),
+        smooth_target(frame, boss_radius, radius),
+        SMOOTH_MAX_SPANS,
+    )?;
+    let record = BossCornerBall {
+        origin: frame.origin,
+        x: frame.x,
+        y: frame.y,
+        z: frame.z,
+        boss_radius,
+        radius,
+        target: patch.target,
+        stations: patch.stations.clone(),
+    };
+    patch.surface = patch
+        .surface
+        .with_generator(SurfaceGenerator::BossCornerBall(record));
+    Ok(patch)
+}
+
+/// The carrier `record` generates: the builder's Hermite net through the
+/// closed form at the record's stations, bit for bit as the builder fitted
+/// it in the record's frame. A record whose rolling-ball surface folds is
+/// refused, as the builder refuses the corner: restored provenance passes
+/// the same guard.
+///
+/// # Errors
+/// [`BlendError::UnrecordedCorner`] for a folding record; a section the
+/// closed form refuses.
+pub fn regenerated_carrier(
+    record: &BossCornerBall,
+) -> Result<remus_math::nurbs::surface::NurbsSurface, BlendError> {
+    if equal_fold_measure(record.boss_radius, record.radius) >= 1.0 {
+        return Err(BlendError::UnrecordedCorner {
+            reason: "its record describes a folding corner",
+        });
+    }
+    let frame = CornerFrame {
+        origin: record.origin,
+        x: record.x,
+        y: record.y,
+        z: record.z,
+    };
+    let (boss_radius, radius) = (record.boss_radius, record.radius);
+    smooth_patch::assemble_at(
+        |t| Ok(rolling_section(frame, boss_radius, radius, t)),
+        &record.stations,
+    )
+}
+
+/// The corner's carrier. Equal radii take the smooth patch (cubic Hermite
+/// across exact stations, G1, deviation measured and disclosed); unequal
+/// radii keep the sampled degree-(2, 1) band through 513 exact sections,
+/// whose stations the blend group reads back as a variable-radius carrier.
+fn carrier(source: &Sources, radius: f64, seam: Option<f64>) -> Result<Carrier, BlendError> {
+    let (frame, boss_radius) = (source.frame, source.boss_radius);
+    if source.radii.is_equal() {
+        let patch = recorded_patch(frame, boss_radius, radius, seam)?;
+        log::debug!(
+            target: "remus_approx",
+            "fillet: equal-radius boss corner is a G1 cubic carrier through {} closed-form rolling sections, sampled max deviation {:.3e} (contacts {:.3e}), target {:.3e}",
+            patch.stations.len(),
+            patch.deviation,
+            patch.contact_deviation,
+            patch.target
+        );
+        return Ok(Carrier {
+            boss: patch.contact(true)?,
+            strip: patch.contact(false)?,
+            surface: patch.surface,
+            first: section_at(frame, boss_radius, radius, 0.0),
+            last: section_at(frame, boss_radius, radius, 1.0),
+            middle: section_at(frame, boss_radius, radius, 0.5),
+            seam: seam.map(|t| (t, section_at(frame, boss_radius, radius, t).p1)),
+        });
+    }
+    let mut samples = sections_with_radii(frame, boss_radius, source.radii, 513)?;
+    if folds(&samples) {
+        return Err(invalid(format!(
+            "boss corner envelope folds: a ball growing from R{} to R{} cannot ride an R{} round",
+            source.radii.seam, source.radii.shoulder, source.radii.convex
+        )));
+    }
+    let seam_station = if let Some(parameter) = seam {
+        samples.push(section_with_radii(
+            frame,
+            boss_radius,
+            source.radii,
+            parameter,
+        )?);
+        samples.compact_sort_by(|a, b| a.t.total_cmp(&b.t));
+        samples.dedup_by(|a, b| (a.t - b.t).abs() < 1e-12);
+        Some(
+            samples
+                .iter()
+                .position(|section| (section.t - parameter).abs() < 1e-12)
+                .ok_or_else(|| invalid("boss seam station missing"))?,
+        )
+    } else {
+        None
+    };
+    log::debug!(target:"remus_approx","fillet: unequal-radius boss corner uses {} closed-form rolling sections and a sampled NURBS band",samples.len());
+    #[allow(clippy::cast_precision_loss)]
+    let seam =
+        seam_station.map(|index| (index as f64 / (samples.len() - 1) as f64, samples[index].p1));
+    Ok(Carrier {
+        surface: crate::walker::approximate_blend_surface_linear_v(&samples)?,
+        boss: contact_curve(samples.iter().map(|section| section.p1).collect())?,
+        strip: contact_curve(samples.iter().map(|section| section.p2).collect())?,
+        first: samples[0].clone(),
+        last: samples[samples.len() - 1].clone(),
+        middle: samples[samples.len() / 2].clone(),
+        seam,
+    })
+}
 fn minor_arc(
     topo: &mut Topology,
     a: VertexId,
@@ -726,31 +1044,8 @@ pub fn blend(
     );
     let original = solid_faces(topo, solid)?;
     let seam = crossed_seam(topo, adjacency, &source, radius)?;
-    let mut samples = sections_with_radii(source.frame, source.boss_radius, source.radii, 513)?;
-    if !source.radii.is_equal() && folds(&samples) {
-        return Err(invalid(format!(
-            "boss corner envelope folds: a ball growing from R{} to R{} cannot ride an R{} round",
-            source.radii.seam, source.radii.shoulder, source.radii.convex
-        )));
-    }
-    let seam_station = if let Some((_, _, parameter)) = seam {
-        samples.push(if source.radii.is_equal() {
-            section_at(source.frame, source.boss_radius, radius, parameter)
-        } else {
-            section_with_radii(source.frame, source.boss_radius, source.radii, parameter)?
-        });
-        samples.compact_sort_by(|a, b| a.t.total_cmp(&b.t));
-        samples.dedup_by(|a, b| (a.t - b.t).abs() < 1e-12);
-        Some(
-            samples
-                .iter()
-                .position(|section| (section.t - parameter).abs() < 1e-12)
-                .ok_or_else(|| invalid("boss seam station missing"))?,
-        )
-    } else {
-        None
-    };
-    let (first, last) = (&samples[0], &samples[samples.len() - 1]);
+    let carrier = carrier(&source, radius, seam.map(|(_, _, parameter)| parameter))?;
+    let (first, last) = (&carrier.first, &carrier.last);
     let frame = source.frame;
     let ew = frame.origin + frame.x * source.far_x;
     let et = ew + frame.y * radius + frame.z * radius;
@@ -788,11 +1083,9 @@ pub fn blend(
     let end = minor_arc(topo, ew, et, far_center, radius)?;
     let wall = topo.add_edge(Edge::new(a, ew, EdgeCurve::Line));
     let flat = topo.add_edge(Edge::new(b, et, EdgeCurve::Line));
-    let boss_curve = contact_curve(samples.iter().map(|section| section.p1).collect())?;
-    let (boss_edges, seam_vertex) = if let Some(index) = seam_station {
-        let point = samples[index].p1;
+    let boss_curve = carrier.boss;
+    let (boss_edges, seam_vertex) = if let Some((parameter, point)) = carrier.seam {
         let vertex = topo.add_vertex(remus_topology::vertex::Vertex::new(point, 1e-7));
-        let parameter = index as f64 / (samples.len() - 1) as f64;
         let before = add_certified_curve_edge(
             topo,
             c,
@@ -820,13 +1113,8 @@ pub fn blend(
             None,
         )
     };
-    let strip = add_certified_curve_edge(
-        topo,
-        a,
-        b,
-        EdgeCurve::NurbsCurve(contact_curve(samples.iter().map(|s| s.p2).collect())?),
-        (0.0, 1.0),
-    )?;
+    let strip =
+        add_certified_curve_edge(topo, a, b, EdgeCurve::NurbsCurve(carrier.strip), (0.0, 1.0))?;
     cut(topo, &mut map, source.wall, a, ew, wall, &[source.line])?;
     cut(topo, &mut map, source.top, b, et, flat, &[source.line])?;
     let avoid = incident_edges(topo, current(&map, source.end), source.far)?;
@@ -871,8 +1159,8 @@ pub fn blend(
         wall,
         current(&map, source.wall),
     )?;
-    let surface = FaceSurface::Nurbs(crate::walker::approximate_blend_surface_linear_v(&samples)?);
-    let mid = &samples[samples.len() / 2];
+    let surface = FaceSurface::Nurbs(carrier.surface);
+    let mid = &carrier.middle;
     let probe = surface
         .evaluate(0.5, 0.5)
         .ok_or_else(|| invalid("boss corner midpoint missing"))?;
@@ -907,7 +1195,6 @@ pub fn blend(
         .collect();
     let shell = topo.add_shell(Shell::new(faces)?);
     let result = topo.add_solid(Solid::new(shell, vec![]));
-    log::debug!(target:"remus_approx","fillet: equal-radius boss corner uses {} closed-form rolling sections and a sampled NURBS band",samples.len());
     Ok(Some(BlendResult {
         solid: result,
         succeeded: spine.edges().to_vec(),
@@ -1269,6 +1556,66 @@ mod tests {
         for radius in [1.0, 4.0] {
             let sections = sections(frame.into(), 6.0, radius, 513).unwrap();
             assert!(!folds(&sections), "equal R{radius}");
+        }
+    }
+
+    /// An equal ball folds once the boss is small against it: the spine
+    /// bends tighter than the ball and the pipe about it turns inside out
+    /// where `r κ (d · N)` passes one. On an R1 ball that happens between
+    /// an R0.099 boss (1.000084, at t = 0.839) and an R0.1 one (0.999384);
+    /// the measure depends only on the radii' ratio. The sampled section
+    /// test missed the R0.099 fold, whose normal turns over only between
+    /// u = 0.3125 and 0.323.
+    #[test]
+    fn equal_envelopes_fold_below_a_tenth_of_the_ball() {
+        for (boss, radius, fold) in [
+            (0.01, 1.0, true),
+            (0.05, 1.0, true),
+            (0.099, 1.0, true),
+            (0.0099, 0.1, true),
+            (0.1, 1.0, false),
+            (0.11, 1.0, false),
+            (0.2, 1.0, false),
+            (12.0, 1.0, false),
+            (6.0, 4.0, false),
+            (0.006, 0.005, false),
+            (6000.0, 5000.0, false),
+        ] {
+            let measure = equal_fold_measure(boss, radius);
+            assert_eq!(measure >= 1.0, fold, "R{boss}/r{radius}: {measure}");
+        }
+        assert!((equal_fold_measure(0.099, 1.0) - 1.000_084).abs() < 1e-6);
+        assert!((equal_fold_measure(0.1, 1.0) - 0.999_384).abs() < 1e-6);
+    }
+
+    /// Independently of the measure: on the fitted R0.099 / R1 carrier the
+    /// surface normal points both with and against the ball's radius near
+    /// the shoulder (it folds); on R0.1 / R1 it keeps one side everywhere.
+    #[test]
+    fn the_fold_threshold_matches_the_carriers_own_normals() {
+        let frame =
+            Frame3::from_normal(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        for (boss, fold) in [(0.099, true), (0.1, false)] {
+            let carrier = smooth_carrier(frame.into(), boss, 1.0).unwrap();
+            let (mut with, mut against) = (0_u32, 0_u32);
+            for i in 0..=400 {
+                let v = 0.1f64.mul_add(f64::from(i) / 400.0, 0.79);
+                let centre = section_at(frame.into(), boss, 1.0, v).center;
+                for k in 1..400 {
+                    let u = f64::from(k) / 400.0;
+                    let radial = carrier.evaluate(u, v) - centre;
+                    if carrier.normal(u, v).unwrap().dot(radial) > 0.0 {
+                        with += 1;
+                    } else {
+                        against += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                with > 0 && against > 0,
+                fold,
+                "R{boss}/r1: {with} with, {against} against"
+            );
         }
     }
 

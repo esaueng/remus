@@ -135,7 +135,17 @@ fn axial_replay_preserves_exact_geometry_and_history() {
     // faces with fitted trims read 128-sample trim polygons (3.0e-5 to
     // 3.9e-4 high each); every other face's term is unchanged, and these
     // three now meet an independent quadrature of their boundary.
-    assert!((volume - 15_537.695_233_411_308).abs() < 1e-7);
+    //
+    // Then 2.298e-4 above that 15 537.695 233 411 308 once the body's two
+    // equal-radius boss corners (R6 boss, R5 rounds) became smooth carriers
+    // within 1e-7 of the rolling-ball surface. The ruled corner it replaced
+    // converges on the true corner as the square of its station spacing:
+    // with the ruled carrier forced back in, 513, 1025 and 2048 stations
+    // read 15 537.695 233 411, .695 406 116 and .695 449 297, which
+    // extrapolate (both pairs) to 15 537.695 463 7 +/- 3e-8. The smooth
+    // corner reads 4.6e-7 below that limit; the 513-station one read
+    // 2.3e-4 below it.
+    assert!((volume - 15_537.695_463_245_736).abs() < 1e-7);
     assert_eq!(
         fitted_face_oracle::assert_fitted_faces_match(&topo, solid, 1e-8),
         3

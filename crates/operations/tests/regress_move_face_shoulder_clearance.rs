@@ -486,6 +486,327 @@ fn cap_join_respects_rigid_placement_and_uniform_scale() {
     }
 }
 
+/// The faces of `solid` whose carrier keeps its generating record.
+fn recorded_faces(topo: &Topology, solid: SolidId) -> Vec<FaceId> {
+    use remus_topology::face::FaceSurface;
+    solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .filter(|&face| match topo.face(face).unwrap().surface() {
+            FaceSurface::Nurbs(nurbs) => nurbs.generator().is_some(),
+            FaceSurface::Plane { .. }
+            | FaceSurface::Cylinder(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => false,
+        })
+        .collect()
+}
+
+/// The largest distance from a corner pole of `faces`' carriers (the ends
+/// of both contact rows) to the nearest of the face's vertices: where the
+/// carrier meets its shared edges.
+fn contact_gap(topo: &Topology, faces: &[FaceId]) -> f64 {
+    use remus_topology::face::FaceSurface;
+    let mut worst = 0.0f64;
+    for &face in faces {
+        let FaceSurface::Nurbs(nurbs) = topo.face(face).unwrap().surface() else {
+            panic!("a corner is a NURBS face")
+        };
+        let rows = nurbs.control_points();
+        let vertices: Vec<_> = face_vertices(topo, face)
+            .unwrap()
+            .into_iter()
+            .map(|vertex| topo.vertex(vertex).unwrap().point())
+            .collect();
+        for row in [&rows[0], &rows[2]] {
+            for end in [row[0], row[row.len() - 1]] {
+                let nearest = vertices
+                    .iter()
+                    .map(|&vertex| (vertex - end).length())
+                    .fold(f64::INFINITY, f64::min);
+                worst = worst.max(nearest);
+            }
+        }
+    }
+    worst
+}
+
+/// Corners carried out to (2e5, 2e5, 2e5) and back keep their records and
+/// still meet their edges (a placement keeps the transformed net, so the
+/// face moves exactly as its edges do), and the cap edits after the round
+/// trip. A corner whose record
+/// stands 1e-9 off its net is refused where it is, so moving it out, where
+/// 1e-9 is within the coordinates' rounding, drops the record and keeps
+/// the transformed net, again meeting its edges.
+#[test]
+fn corner_records_travel_far_and_back_meeting_their_edges() {
+    use remus_math::mat::Mat4;
+    use remus_math::nurbs::generator::SurfaceGenerator;
+    use remus_topology::face::FaceSurface;
+    let (source_topo, source, _) = shoulder_at(19.1, 28.5);
+    let bytes = remus_io::arena_io::serialize_solid(&source_topo, source).unwrap();
+    let mut topo = Topology::new();
+    let solid = remus_io::arena_io::deserialize_solid(&bytes, &mut topo).unwrap();
+    let corners = recorded_faces(&topo, solid);
+    assert_eq!(corners.len(), 2);
+    let at_rest = contact_gap(&topo, &corners);
+    assert!(at_rest <= 1e-12, "{at_rest:e}");
+    let selected = top_at(&topo, solid, 19.1);
+    for shift in [2e5, -2e5] {
+        remus_operations::transform::transform_solid(
+            &mut topo,
+            solid,
+            &Mat4::translation(shift, shift, shift),
+        )
+        .unwrap();
+        assert_eq!(recorded_faces(&topo, solid), corners, "shift {shift}");
+        let gap = contact_gap(&topo, &corners);
+        assert!(gap <= 1e-9, "shift {shift}: {gap:e}");
+        assert!(validate_solid(&topo, solid).unwrap().is_valid());
+    }
+    let moved = move_faces_with_quality(
+        &mut topo,
+        solid,
+        &[selected],
+        2.6,
+        Some(FaceMoveApproximation { stations: 256 }),
+    )
+    .unwrap();
+    assert!(
+        validate_solid(&topo, moved.result.solid)
+            .unwrap()
+            .is_valid()
+    );
+
+    let mut topo = Topology::new();
+    let solid = remus_io::arena_io::deserialize_solid(&bytes, &mut topo).unwrap();
+    let corners = recorded_faces(&topo, solid);
+    let FaceSurface::Nurbs(nurbs) = topo.face(corners[0]).unwrap().surface() else {
+        panic!("a recorded corner is a NURBS face")
+    };
+    let Some(SurfaceGenerator::BossCornerBall(ball)) = nurbs.generator() else {
+        panic!("a boss corner record")
+    };
+    let mut stale = ball.clone();
+    stale.origin = stale.origin + Vec3::new(0.0, 0.0, 1e-9);
+    let stale = nurbs
+        .clone()
+        .with_generator(SurfaceGenerator::BossCornerBall(stale));
+    topo.face_mut(corners[0])
+        .unwrap()
+        .set_surface(FaceSurface::Nurbs(stale));
+    remus_operations::transform::transform_solid(
+        &mut topo,
+        solid,
+        &Mat4::translation(2e5, 2e5, 2e5),
+    )
+    .unwrap();
+    assert_eq!(recorded_faces(&topo, solid), vec![corners[1]]);
+    let gap = contact_gap(&topo, &corners);
+    assert!(gap <= 1e-9, "{gap:e}");
+    assert!(validate_solid(&topo, solid).unwrap().is_valid());
+}
+
+/// Long chains of placements leave the corners meeting their edges whether
+/// or not their records survive: a round trip to (2e5, 2e5, 2e5) followed
+/// by a scale of 65536 (where storing regenerated nets left a 9.19e-7 gap
+/// at a contact row's end), and 3,100 cycles of a 3e-12 rad turn about z
+/// with a trip to (2e6, 2e6, 2e6) and back (1.02e-7 there). The solid stays
+/// valid; a record that survives was checked at every step.
+#[test]
+fn corner_chains_keep_meeting_their_edges() {
+    use remus_math::mat::Mat4;
+    let (source_topo, source, _) = shoulder_at(19.1, 28.5);
+    let bytes = remus_io::arena_io::serialize_solid(&source_topo, source).unwrap();
+
+    let mut topo = Topology::new();
+    let solid = remus_io::arena_io::deserialize_solid(&bytes, &mut topo).unwrap();
+    let corners = recorded_faces(&topo, solid);
+    let scale = 65_536.0;
+    for matrix in [
+        Mat4::translation(2e5, 2e5, 2e5),
+        Mat4::translation(-2e5, -2e5, -2e5),
+        Mat4::scale(scale, scale, scale),
+    ] {
+        remus_operations::transform::transform_solid(&mut topo, solid, &matrix).unwrap();
+    }
+    let gap = contact_gap(&topo, &corners);
+    assert!(gap <= 1e-7, "scaled: {gap:e}");
+    assert!(validate_solid(&topo, solid).unwrap().is_valid());
+
+    let mut topo = Topology::new();
+    let solid = remus_io::arena_io::deserialize_solid(&bytes, &mut topo).unwrap();
+    let (turn, out, back) = (
+        Mat4::rotation_z(3e-12),
+        Mat4::translation(2e6, 2e6, 2e6),
+        Mat4::translation(-2e6, -2e6, -2e6),
+    );
+    for _ in 0..3_100 {
+        for matrix in [&turn, &out, &back] {
+            remus_operations::transform::transform_solid(&mut topo, solid, matrix).unwrap();
+        }
+    }
+    let gap = contact_gap(&topo, &corners);
+    assert!(gap <= 1e-7, "cycled: {gap:e}");
+    assert!(validate_solid(&topo, solid).unwrap().is_valid());
+}
+
+#[test]
+fn corner_records_follow_mirrors_and_drop_with_their_shape() {
+    use remus_math::mat::Mat4;
+    use remus_topology::face::FaceSurface;
+    let (source_topo, source, _) = shoulder_at(19.1, 28.5);
+    // Both corners where the shoulder meets the block's edges are recorded.
+    assert_eq!(recorded_faces(&source_topo, source).len(), 2);
+    let bytes = remus_io::arena_io::serialize_solid(&source_topo, source).unwrap();
+    let permission = Some(FaceMoveApproximation { stations: 256 });
+
+    // A reflection, alone and scaled, keeps the record; the cap edits as
+    // the unmirrored one does.
+    for (matrix, scale) in [
+        (Mat4::scale(-1.0, 1.0, 1.0), 1.0),
+        (
+            Mat4::translation(5.0, -3.0, 2.0) * Mat4::scale(2.0, 2.0, -2.0),
+            2.0,
+        ),
+    ] {
+        let mut topo = Topology::new();
+        let source = remus_io::arena_io::deserialize_solid(&bytes, &mut topo).unwrap();
+        let selected = top_at(&topo, source, 19.1);
+        remus_operations::transform::transform_solid(&mut topo, source, &matrix).unwrap();
+        assert_eq!(recorded_faces(&topo, source).len(), 2);
+        for (distance, count) in [(2.6, 16), (5.0, 19)] {
+            let moved = move_faces_with_quality(
+                &mut topo,
+                source,
+                &[selected],
+                distance * scale,
+                permission,
+            )
+            .unwrap_or_else(|error| panic!("scale {scale}, offset {distance}: {error}"));
+            assert!(
+                validate_solid(&topo, moved.result.solid)
+                    .unwrap()
+                    .is_valid()
+            );
+            assert_eq!(solid_faces(&topo, moved.result.solid).unwrap().len(), count);
+        }
+    }
+
+    // A stretch leaves no rolling ball, so no record.
+    let mut topo = Topology::new();
+    let stretched = remus_io::arena_io::deserialize_solid(&bytes, &mut topo).unwrap();
+    remus_operations::transform::transform_solid(&mut topo, stretched, &Mat4::scale(1.0, 1.0, 1.5))
+        .unwrap();
+    assert!(recorded_faces(&topo, stretched).is_empty());
+
+    // A corner rebuilt in place, even onto the same net, loses its record,
+    // and the cap edit that needs it refuses rather than guessing.
+    let mut topo = Topology::new();
+    let source = remus_io::arena_io::deserialize_solid(&bytes, &mut topo).unwrap();
+    let selected = top_at(&topo, source, 19.1);
+    for corner in recorded_faces(&topo, source) {
+        let FaceSurface::Nurbs(nurbs) = topo.face(corner).unwrap().surface() else {
+            panic!("a recorded corner is a NURBS face")
+        };
+        let rebuilt = nurbs
+            .with_control_points(nurbs.control_points().to_vec())
+            .unwrap();
+        topo.face_mut(corner)
+            .unwrap()
+            .set_surface(FaceSurface::Nurbs(rebuilt));
+    }
+    assert!(recorded_faces(&topo, source).is_empty());
+    let before = remus_io::arena_io::serialize_solid(&topo, source).unwrap();
+    // The 5.0 move is the one whose cap joins the corners.
+    let error = move_faces_with_quality(&mut topo, source, &[selected], 5.0, permission)
+        .expect_err("an unrecorded corner refuses the cap edit");
+    assert!(
+        error.to_string().contains("generating record"),
+        "unexpected refusal: {error}"
+    );
+    assert_eq!(
+        remus_io::arena_io::serialize_solid(&topo, source).unwrap(),
+        before
+    );
+}
+
+/// A loaded record is checked to a tenth of the linear tolerance beyond
+/// its coordinates' rounding, whichever way it was stored: a corner whose
+/// record's origin alone stands 5e-7 along the boss axis (five times the
+/// linear tolerance, with no move to account for it), saved and loaded
+/// through the arena codec and through a session snapshot, refuses the cap
+/// edit through it and leaves the solid as it was. Its reader allowance
+/// had been 1e-6 of the corner's size, which accepted the shift.
+#[test]
+fn a_loaded_corner_record_off_its_net_refuses_the_cap_edit() {
+    use remus_io::ImportLimits;
+    use remus_io::snapshot::{read_snapshot, write_snapshot};
+    use remus_math::nurbs::generator::SurfaceGenerator;
+    use remus_topology::face::FaceSurface;
+    const BUILD: &str = "remus-test";
+    let (source_topo, source, _) = shoulder_at(19.1, 28.5);
+    let bytes = remus_io::arena_io::serialize_solid(&source_topo, source).unwrap();
+    let mut topo = Topology::new();
+    let solid = remus_io::arena_io::deserialize_solid(&bytes, &mut topo).unwrap();
+    let corners = recorded_faces(&topo, solid);
+    assert_eq!(corners.len(), 2);
+    let FaceSurface::Nurbs(nurbs) = topo.face(corners[0]).unwrap().surface() else {
+        panic!("a recorded corner is a NURBS face")
+    };
+    let Some(SurfaceGenerator::BossCornerBall(ball)) = nurbs.generator() else {
+        panic!("a boss corner record")
+    };
+    let mut shifted = ball.clone();
+    shifted.origin = shifted.origin + shifted.z * 5e-7;
+    let shifted = SurfaceGenerator::BossCornerBall(shifted);
+    let surface = nurbs.clone().with_generator(shifted.clone());
+    topo.face_mut(corners[0])
+        .unwrap()
+        .set_surface(FaceSurface::Nurbs(surface));
+
+    let refuses = |topo: &mut Topology, solid: SolidId, path: &str| {
+        let restored = recorded_faces(topo, solid);
+        assert_eq!(restored.len(), 2, "{path}");
+        assert!(
+            restored.iter().any(|&face| matches!(
+                topo.face(face).unwrap().surface(),
+                FaceSurface::Nurbs(nurbs) if nurbs.generator() == Some(&shifted)
+            )),
+            "{path}: the shifted record is restored"
+        );
+        let selected = top_at(topo, solid, 19.1);
+        let before = remus_io::arena_io::serialize_solid(topo, solid).unwrap();
+        let error = move_faces_with_quality(
+            topo,
+            solid,
+            &[selected],
+            5.0,
+            Some(FaceMoveApproximation { stations: 256 }),
+        )
+        .expect_err(path);
+        assert!(
+            error.to_string().contains("generating record"),
+            "{path}: unexpected refusal: {error}"
+        );
+        assert_eq!(
+            remus_io::arena_io::serialize_solid(topo, solid).unwrap(),
+            before,
+            "{path}"
+        );
+    };
+
+    let arena = remus_io::arena_io::serialize_solid(&topo, solid).unwrap();
+    let mut loaded = Topology::new();
+    let restored = remus_io::arena_io::deserialize_solid(&arena, &mut loaded).unwrap();
+    refuses(&mut loaded, restored, "arena");
+
+    let image = write_snapshot(&topo, BUILD, &[1], ImportLimits::default()).unwrap();
+    let mut session = read_snapshot(&image, BUILD, ImportLimits::default()).unwrap();
+    refuses(&mut session.topology, solid, "snapshot");
+}
+
 /// Volume of `solid`'s mesh at `deflection`, refusing an open or
 /// non-manifold mesh.
 fn closed_mesh_volume(topo: &Topology, solid: SolidId, deflection: f64) -> f64 {

@@ -125,7 +125,9 @@
 //!
 //! Every field of every geometry type is read through its accessor; the
 //! `key_reads_every_geometry_field` test pins each type's size so that a new
-//! field fails a test until it joins the key.
+//! field fails a test until it joins the key. The exceptions are provenance
+//! no integrator reads: a NURBS surface's exact-form and generating
+//! records.
 //!
 //! # Bounds and determinism
 //!
