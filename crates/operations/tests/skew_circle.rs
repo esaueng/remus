@@ -1,0 +1,266 @@
+//! Circular profiles swept obliquely (#2089).
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::f64::consts::{PI, TAU};
+
+use remus_math::{
+    curves::Circle3D,
+    nurbs::curve_degree_elevate,
+    vec::{Point3, Vec3},
+};
+use remus_operations::{
+    OperationsError,
+    extrude::extrude,
+    journal_ops::extrude_journaled,
+    measure::{mass_properties, solid_volume},
+    tessellate::{is_watertight, tessellate_solid},
+    validate::validate_solid,
+};
+use remus_topology::{
+    SolidId, Topology, WireId,
+    builder::{make_circle_edge, make_planar_face_from_wire},
+    edge::{Edge, EdgeCurve},
+    explorer::solid_faces,
+    face::{Face, FaceSurface},
+    vertex::Vertex,
+    wire::{OrientedEdge, Wire},
+};
+
+const Z: Vec3 = Vec3::new(0., 0., 1.);
+const ORIGIN: Point3 = Point3::new(0., 0., 0.);
+const SKEW: Vec3 = Vec3::new(1., 0., 1.);
+
+fn ring(topo: &mut Topology, center: Point3, normal: Vec3, radius: f64, forward: bool) -> WireId {
+    let edge = make_circle_edge(topo, center, normal, radius, 1e-7).unwrap();
+    topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, forward)], true).unwrap())
+}
+
+fn check_solid(topo: &Topology, solid: SolidId, center: Point3, radius: f64, expected: f64) {
+    let report = validate_solid(topo, solid).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+    let volume = solid_volume(topo, solid, radius * 0.1).unwrap();
+    let mass = mass_properties(topo, solid).unwrap().mass;
+    for measured in [volume, mass] {
+        assert!(
+            (measured / expected - 1.).abs() < 1e-8,
+            "{measured} vs {expected}"
+        );
+    }
+
+    // The two shared rim pools must agree at the seam and run the same way.
+    // A crossed strip can still have an outward B-Rep normal.
+    let mesh = tessellate_solid(topo, solid, radius * 0.002).unwrap();
+    assert!(is_watertight(&mesh));
+    let signed: f64 = mesh
+        .indices
+        .chunks_exact(3)
+        .map(|tri| {
+            let [a, b, c] = [0, 1, 2].map(|i| mesh.positions[tri[i] as usize] - center);
+            a.dot(b.cross(c)) / 6.
+        })
+        .sum();
+    assert!(
+        (signed / expected - 1.).abs() < 0.01,
+        "mesh {signed} vs {expected}"
+    );
+}
+
+fn check_wall(face: &Face, center: Point3, axis: Vec3, offset: Vec3, radius: f64, hole: bool) {
+    let FaceSurface::Nurbs(wall) = face.surface() else {
+        panic!("expected a ruled circular sweep, got {:?}", face.surface());
+    };
+    assert_eq!(wall.degree_u(), 1);
+    let eps = radius * 1e-9;
+    let (lo, hi) = wall.domain_v();
+    for i in 0..=32 {
+        let v = lo + (hi - lo) * f64::from(i) / 32.;
+        let radial = wall.evaluate(0., v) - center;
+        assert!(radial.dot(axis).abs() < eps);
+        assert!((radial.length() - radius).abs() < eps);
+        for u in [0., 0.375, 1.] {
+            let residual = wall.evaluate(u, v) - (center + offset * u) - radial;
+            assert!(residual.length() < eps, "{residual:?}");
+            let n = wall.normal(u, v).unwrap() * if face.is_reversed() { -1. } else { 1. };
+            assert!(n.dot(offset).abs() < 1e-8 * offset.length());
+            assert!(n.dot(axis.cross(radial)).abs() < 1e-8 * radius);
+            assert!(if hole {
+                n.dot(radial) < 0.
+            } else {
+                n.dot(radial) > 0.
+            });
+        }
+    }
+}
+
+#[test]
+fn skew_circle_preserves_each_translated_section() {
+    for (center, normal, radius, direction, distance, forward) in [
+        (ORIGIN, Z, 1., SKEW, 1., true),
+        (ORIGIN, Z, 1., SKEW, -2., false),
+        (ORIGIN, Z, 1., Vec3::new(1e-9, 0., 1.), 1., true),
+        (ORIGIN, Z, 0.001, SKEW, 0.001, true),
+        (Point3::new(1e6, -1e6, 1e6), Z, 1., SKEW, 1., true),
+        (
+            Point3::new(1e5, -2e5, 3e5),
+            Vec3::new(1., 2., 3.).normalize().unwrap(),
+            1000.,
+            Vec3::new(0.5, 0., -1.),
+            1000.,
+            true,
+        ),
+    ] {
+        let mut topo = Topology::new();
+        let wire = ring(&mut topo, center, normal, radius, forward);
+        let profile = make_planar_face_from_wire(&mut topo, wire).unwrap();
+        let solid = extrude(&mut topo, profile, direction, distance).unwrap();
+        let offset = direction * distance;
+        let faces = solid_faces(&topo, solid).unwrap();
+        assert_eq!(faces.len(), 3);
+        let mut walls = 0;
+        for id in faces {
+            let face = topo.face(id).unwrap();
+            if !matches!(face.surface(), FaceSurface::Plane { .. }) {
+                check_wall(face, center, normal, offset, radius, false);
+                walls += 1;
+            }
+        }
+        assert_eq!(walls, 1);
+        check_solid(
+            &topo,
+            solid,
+            center,
+            radius,
+            PI * radius * radius * normal.dot(offset).abs(),
+        );
+    }
+}
+
+#[test]
+fn skew_hole_faces_the_void_for_either_winding() {
+    for forward in [false, true] {
+        let mut topo = Topology::new();
+        let outer = ring(&mut topo, ORIGIN, Z, 1., true);
+        let inner = ring(&mut topo, ORIGIN, Z, 0.5, forward);
+        let profile = topo.add_face(Face::new(
+            outer,
+            vec![inner],
+            FaceSurface::Plane { normal: Z, d: 0. },
+        ));
+        let solid = extrude(&mut topo, profile, SKEW, 1.).unwrap();
+        let mut radii = Vec::new();
+        for id in solid_faces(&topo, solid).unwrap() {
+            let face = topo.face(id).unwrap();
+            if let FaceSurface::Nurbs(wall) = face.surface() {
+                let hole = (wall.evaluate(0., 0.) - ORIGIN).length() < 0.75;
+                let radius = if hole { 0.5 } else { 1. };
+                check_wall(face, ORIGIN, Z, SKEW, radius, hole);
+                radii.push(radius);
+            }
+        }
+        assert_eq!(radii, [1., 0.5]);
+        check_solid(&topo, solid, ORIGIN, 1., 0.75 * PI);
+    }
+}
+
+#[test]
+fn skew_arc_keeps_the_directed_trim_and_its_complement_out() {
+    for (span, forward) in [(PI, false), (-PI, true), (1.5 * PI, false)] {
+        let mut topo = Topology::new();
+        let circle = Circle3D::new(ORIGIN, Z, 1.).unwrap();
+        let start = 0.35;
+        let end = start + span;
+        let a = topo.add_vertex(Vertex::new(circle.evaluate(start), 1e-7));
+        let b = topo.add_vertex(Vertex::new(circle.evaluate(end), 1e-7));
+        let mut arc = Edge::new(a, b, EdgeCurve::Circle(circle.clone()));
+        arc.set_trim(Some((start, end)));
+        let edges = vec![
+            OrientedEdge::new(topo.add_edge(arc), forward),
+            OrientedEdge::new(topo.add_edge(Edge::new(b, a, EdgeCurve::Line)), forward),
+        ];
+        let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+        let profile = make_planar_face_from_wire(&mut topo, wire).unwrap();
+        let solid = extrude(&mut topo, profile, SKEW, 1.).unwrap();
+        let faces = solid_faces(&topo, solid).unwrap();
+        let face = faces
+            .iter()
+            .map(|&id| topo.face(id).unwrap())
+            .find(|f| matches!(f.surface(), FaceSurface::Nurbs(_)))
+            .unwrap();
+        check_wall(face, ORIGIN, Z, SKEW, 1., false);
+        for v in [0., 0.5, 1.] {
+            let top = face.surface().evaluate(1., v).unwrap();
+            assert!((top - circle.evaluate(start + span * v) - SKEW).length() < 1e-12);
+        }
+        check_solid(&topo, solid, ORIGIN, 1., 0.5 * (span - span.sin()).abs());
+    }
+}
+
+#[test]
+fn recognized_spline_circle_retains_its_own_skew_carrier() {
+    let mut topo = Topology::new();
+    let circle = Circle3D::new(ORIGIN, Z, 1.).unwrap();
+    let rim = remus_geometry::convert::circle_to_nurbs(&circle, 0., TAU).unwrap();
+    // Elevation keeps this on the recognition path after the quadratic
+    // profile normalization pass.
+    let cubic = curve_degree_elevate(&rim, 1).unwrap();
+    let v = topo.add_vertex(Vertex::new(circle.evaluate(0.), 1e-7));
+    let mut edge = Edge::new(v, v, EdgeCurve::NurbsCurve(cubic.clone()));
+    edge.set_trim(Some(cubic.domain()));
+    let edge = topo.add_edge(edge);
+    let wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], true).unwrap());
+    let profile = make_planar_face_from_wire(&mut topo, wire).unwrap();
+    let solid = extrude(&mut topo, profile, SKEW, 1.).unwrap();
+    let faces = solid_faces(&topo, solid).unwrap();
+    let face = faces
+        .iter()
+        .map(|&id| topo.face(id).unwrap())
+        .find(|f| matches!(f.surface(), FaceSurface::Nurbs(_)))
+        .unwrap();
+    check_wall(face, ORIGIN, Z, SKEW, 1., false);
+    let FaceSurface::Nurbs(wall) = face.surface() else {
+        unreachable!()
+    };
+    assert_eq!(wall.degree_v(), 3);
+    assert_eq!(wall.control_points()[0], cubic.control_points());
+    check_solid(&topo, solid, ORIGIN, 1., PI);
+}
+
+#[test]
+fn axial_circles_stay_cylinders_and_flat_sweeps_roll_back() {
+    let mut topo = Topology::new();
+    let wire = ring(&mut topo, ORIGIN, Z, 1., true);
+    let profile = make_planar_face_from_wire(&mut topo, wire).unwrap();
+    for distance in [1., -1.] {
+        let solid = extrude(&mut topo, profile, Z, distance).unwrap();
+        assert!(
+            solid_faces(&topo, solid)
+                .unwrap()
+                .iter()
+                .any(|&id| matches!(topo.face(id).unwrap().surface(), FaceSurface::Cylinder(_)))
+        );
+        check_solid(&topo, solid, ORIGIN, 1., PI);
+    }
+    let counts = |t: &Topology| {
+        (
+            t.num_vertices(),
+            t.num_edges(),
+            t.num_wires(),
+            t.num_faces(),
+            t.num_shells(),
+            t.num_solids(),
+            t.journal().len(),
+        )
+    };
+    let before = counts(&topo);
+    for height in [0., 1e-9] {
+        let result = extrude_journaled(&mut topo, profile, Vec3::new(1., 0., height), 1.);
+        assert!(matches!(
+            result,
+            Err(OperationsError::Unsupported {
+                operation: "extrude",
+                ..
+            })
+        ));
+        assert_eq!(counts(&topo), before);
+    }
+}

@@ -2759,7 +2759,7 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
         }
         let edge = topo.edge(edge_use.edge())?;
         match (counts[&edge_use.edge().index()], edge.is_closed()) {
-            (1, true) => contacts.push(edge_use.edge()),
+            (1, true) => contacts.push(*edge_use),
             (2, false) => doubled_open += 1,
             _ => return Ok(false),
         }
@@ -2769,8 +2769,14 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
     }
 
     let mut rims = Vec::with_capacity(2);
+    // Pools follow stored edges. A ruled band's boundary goes around its
+    // rims in opposite directions, so two equal wire senses mean one pool
+    // runs backwards. Align the stations without moving the common seam.
+    let reverse_second = surface.degree_u() == 1
+        && surface.control_points().len() == 2
+        && contacts[0].is_forward() == contacts[1].is_forward();
     for contact in contacts {
-        let Some(pool) = edge_global_indices.get(&contact.index()) else {
+        let Some(pool) = edge_global_indices.get(&contact.edge().index()) else {
             return Ok(false);
         };
         let mut gids = pool.clone();
@@ -2789,6 +2795,9 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
             return Ok(false);
         }
 
+        if reverse_second && !rims.is_empty() {
+            gids[1..].reverse();
+        }
         let probe = merged.positions[gids[0] as usize];
         let Ok(projected) =
             remus_math::nurbs::projection::project_point_to_surface(surface, probe, 1e-7)
