@@ -2280,6 +2280,11 @@ fn io_diagnostic(error: &IoError) -> DiagnosticRecord {
             "step_parse_error",
             error.to_string(),
         ),
+        IoError::UncertifiedStepPcurveTrim { .. } => error_diagnostic(
+            FailureCategory::QualityRefused,
+            "uncertified_step_pcurve_trim",
+            error.to_string(),
+        ),
         IoError::InvalidValidationProperties { code, .. } => {
             error_diagnostic(FailureCategory::InvalidInput, *code, error.to_string())
         }
