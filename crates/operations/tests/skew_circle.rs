@@ -1047,3 +1047,87 @@ fn refined_rim_after_coordinate_rounding() {
         check_refined_rim(-delta, d, shift, 0., [true, false]);
     }
 }
+
+fn check_rim_choice(
+    shift: f64,
+    seam: f64,
+    delta: f64,
+    inset: f64,
+    tolerance: f64,
+    deflection: f64,
+) -> usize {
+    let (mut topo, solid) = placed_rim(
+        delta,
+        shift,
+        seam,
+        [true, false],
+        Some((inset, Some(tolerance))),
+    );
+    for id in remus_topology::explorer::solid_vertices(&topo, solid).unwrap() {
+        topo.vertex_mut(id).unwrap().set_tolerance(0.0019).unwrap();
+    }
+    check_rim_mesh(&topo, solid, deflection, shift)
+}
+
+#[test]
+fn refined_rim_keeps_a_projectable_chain() {
+    let delta = 0.000_144_281_897_955_123_03;
+    let pin = 0.000_029_886_189_713_466_787;
+    let d = 0.000_144_283_073_817_831_47_f64;
+    let shift = 1e7_f64;
+    // The 209-chord refinement meets the radial bound but a rounded
+    // surface evaluation exceeds d. All 185 original stations fit.
+    for request in [d, d.next_down(), d.next_up()] {
+        assert_eq!(
+            check_rim_choice(shift, 0.37, delta, pin, 0.0019, request),
+            185
+        );
+    }
+    for inset in [0., -pin] {
+        check_rim_choice(shift, 0.37, delta, inset, 0.0019, d);
+    }
+    // Refinement is still usable at the opposite placement or with
+    // four more coordinate spacings of headroom.
+    check_rim_choice(-shift, 0.37, delta, pin, 0.0019, d);
+    check_rim_choice(
+        shift,
+        0.37,
+        delta,
+        pin,
+        0.0019,
+        d + 4. * (shift.next_up() - shift),
+    );
+}
+
+#[test]
+fn refined_rim_checks_outward_pin_before_the_sample_limit() {
+    let d = 0.000_139_996_409_416_198_73_f64;
+    for shift in [1e8_f64, -1e8] {
+        // Charging the outward pin as an inset would spend almost all
+        // the budget, even though all 188 original chords fit.
+        for request in [
+            d,
+            d.next_up(),
+            d + 1e-10,
+            d + 4. * (shift.next_up() - shift),
+        ] {
+            assert_eq!(
+                check_rim_choice(shift, 0., 1e-5, -0.00014, 1.01e-5, request),
+                188
+            );
+        }
+    }
+}
+
+#[test]
+fn refined_rim_keeps_valid_chords_when_resampling_rounds_outside() {
+    let d = 0.000_400_007_450_580_552_87_f64;
+    for pin in [0.00015, -0.00015] {
+        for request in [d, d.next_down(), d.next_up()] {
+            assert_eq!(
+                check_rim_choice(1e8, 0.37, 0.0004, pin, 0.0019, request),
+                112
+            );
+        }
+    }
+}

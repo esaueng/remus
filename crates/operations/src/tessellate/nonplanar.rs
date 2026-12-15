@@ -2766,7 +2766,7 @@ fn translated_rim_rows(
 /// including evaluation of interior points and normals. By Sterbenz's
 /// lemma the subtraction is exact when each knot is within a factor of
 /// two of the origin and has the same sign.
-fn local_band_chart(
+pub(super) fn local_band_chart(
     surface: &remus_math::nurbs::NurbsSurface,
 ) -> Option<remus_math::nurbs::NurbsSurface> {
     let origin = surface.domain_v().0;
@@ -2853,6 +2853,51 @@ fn ruled_band_stations(
 ) -> Option<Vec<f64>> {
     // The rims are in increasing u order and each runs in increasing v.
     let row = usize::from(rims[1].ring.len() > rims[0].ring.len());
+    let boundary = &rims[row];
+    let stations = project_rim_stations(
+        surface,
+        row,
+        boundary.circle,
+        boundary.edge_tolerance,
+        boundary.vertex_tolerance,
+        &mut boundary
+            .ring
+            .iter()
+            .map(|&(_, gid)| positions[gid as usize]),
+        deflection,
+    )?;
+    let (v0, v1) = surface.domain_v();
+    if stations.len() == columns {
+        return Some(stations);
+    }
+    // Only a coarse pair with fewer than eight samples needs the grid
+    // minimum. Interpolate across the periodic cut in the forward sense.
+    let period = v1 - v0;
+    Some(
+        (0..columns)
+            .map(|column| {
+                let k = column * stations.len();
+                let a = stations[k / columns];
+                let b = stations[(k / columns + 1) % stations.len()];
+                #[allow(clippy::cast_precision_loss)]
+                let t = (k % columns) as f64 / columns as f64;
+                v0 + (a - v0 + t * (b - a).rem_euclid(period)).rem_euclid(period)
+            })
+            .collect(),
+    )
+}
+
+/// Shared by boundary planning and the wall. Points start at the seam
+/// and make one increasing turn, without duplicating the seam at the end.
+pub(super) fn project_rim_stations(
+    surface: &remus_math::nurbs::NurbsSurface,
+    row: usize,
+    circle: Option<&remus_math::curves::Circle3D>,
+    edge_tolerance: f64,
+    vertex_tolerance: f64,
+    points: &mut dyn ExactSizeIterator<Item = Point3>,
+    deflection: f64,
+) -> Option<Vec<f64>> {
     let rim = remus_math::nurbs::NurbsCurve::new(
         surface.degree_v(),
         surface.knots_v().to_vec(),
@@ -2860,18 +2905,16 @@ fn ruled_band_stations(
         surface.weights()[row].clone(),
     )
     .ok()?;
-    let boundary = &rims[row];
     // A tight edge must not stop Newton at the usual 1e-10 point
     // coincidence threshold. Even at convergence, rounding v and evaluating
     // the rational basis leave a few ulps of residual on an identical row.
-    let precision = boundary.edge_tolerance.min(1e-10);
+    let precision = edge_tolerance.min(1e-10);
     let mut identical = None;
     let (v0, v1) = surface.domain_v();
     let (u0, u1) = surface.domain_u();
     let u = [u0, u1][row];
-    let mut stations = Vec::with_capacity(boundary.ring.len());
-    for (index, &(_, gid)) in boundary.ring.iter().enumerate() {
-        let point = positions[gid as usize];
+    let mut stations = Vec::with_capacity(points.len());
+    for (index, point) in points.enumerate() {
         let foot =
             remus_math::nurbs::projection::project_point_to_curve(&rim, point, precision).ok()?;
         // Check the station on the actual surface row. Only the shared seam
@@ -2885,16 +2928,16 @@ fn ruled_band_stations(
             foot.parameter
         };
         let tolerance = if index == 0 {
-            boundary.edge_tolerance.max(boundary.vertex_tolerance)
+            edge_tolerance.max(vertex_tolerance)
         } else {
-            boundary.edge_tolerance
+            edge_tolerance
         };
         let gap = (surface.evaluate(u, v) - point).length();
         if !gap.is_finite() || gap > deflection {
             return None;
         }
         if gap > tolerance {
-            let circle = boundary.circle?;
+            let circle = circle?;
             if gap > loft_circle_roundoff(circle)
                 || !*identical.get_or_insert_with(|| is_loft_circle_row(surface, row, circle))
             {
@@ -2918,24 +2961,7 @@ fn ruled_band_stations(
     if cuts != 1 {
         return None;
     }
-    if stations.len() == columns {
-        return Some(stations);
-    }
-    // Only a coarse pair with fewer than eight samples needs the grid
-    // minimum. Interpolate across the periodic cut in the forward sense.
-    let period = v1 - v0;
-    Some(
-        (0..columns)
-            .map(|column| {
-                let k = column * stations.len();
-                let a = stations[k / columns];
-                let b = stations[(k / columns + 1) % stations.len()];
-                #[allow(clippy::cast_precision_loss)]
-                let t = (k % columns) as f64 / columns as f64;
-                v0 + (a - v0 + t * (b - a).rem_euclid(period)).rem_euclid(period)
-            })
-            .collect(),
-    )
+    Some(stations)
 }
 
 /// Tessellate a periodic-v NURBS band from its two shared closed rims.

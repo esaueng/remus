@@ -971,64 +971,105 @@ fn sync_loft_circle(
         } else {
             continue;
         };
-        let sample_count = |sag| {
-            segments_for_chord_deviation_a(
-                radius.max(trim.radius()),
-                (end - start).abs(),
-                sag,
-                angular_tol,
-                circle_floor,
-            ) + 1
+        // The certified circle's increasing angle follows increasing v.
+        // Check the same projected stations the wall will use, including
+        // its local knot chart and the extra tolerance only at the seam.
+        let projects = |chain: &[Point3]| {
+            let local = super::nonplanar::local_band_chart(surface);
+            let last = chain.len() - 1;
+            let mut ordered = (0..last).map(|i| chain[if start < end { i } else { last - i }]);
+            super::nonplanar::project_rim_stations(
+                local.as_ref().unwrap_or(surface),
+                row,
+                Some(trim),
+                tolerance,
+                vertex.tolerance(),
+                &mut ordered,
+                deflection,
+            )
+            .is_some()
         };
-        let mut count = sample_count(budget).max(points.len());
-        super::edge_sampling::enforce_edge_sample_limit(count)?;
-        // At a segment threshold the inverse cosine can round the count
-        // down. Check the forward sag and allow one bounded correction.
-        let sag = |n: usize| {
-            #[allow(clippy::cast_precision_loss)]
-            let half = (end - start).abs() / (4. * (n - 1) as f64);
-            2. * radius.max(trim.radius()) * half.sin().powi(2)
-        };
-        if sag(count) > budget {
-            count += 1;
-            super::edge_sampling::enforce_edge_sample_limit(count)?;
-            if sag(count) > budget {
-                return Err(crate::OperationsError::InvalidInput {
-                    reason: "loft rim chord exceeds the remaining deflection budget".into(),
-                });
-            }
-        }
-        let sample = |n| {
-            let mut chain = super::edge_sampling::sample_circle_uniform(circle, start, end, n);
-            chain[0] = vertex.point();
-            chain[n - 1] = vertex.point();
-            chain
-        };
-        let mut candidate = (use_carrier || count > points.len()).then(|| sample(count));
-        if !loft_chords_fit(candidate.as_deref().unwrap_or(points), &carrier, deflection) {
-            // Rounding a translated point can use up the last fraction of
-            // the sag budget. Retry once with room for rounding all three
-            // coordinates, then require the new chain itself to pass.
-            let scale = circle
-                .center()
-                .0
-                .into_iter()
-                .map(f64::abs)
-                .fold(0., f64::max);
-            let reserved = 2. * f64::EPSILON * (scale + circle.radius());
-            count = (count + 1).max(sample_count(budget - reserved));
-            super::edge_sampling::enforce_edge_sample_limit(count)?;
-            let chain = sample(count);
-            if !loft_chords_fit(&chain, &carrier, deflection) {
-                return Err(crate::OperationsError::InvalidInput {
-                    reason: "rounded loft rim chord exceeds deflection".into(),
-                });
-            }
-            candidate = Some(chain);
-        }
-        let Some(chain) = candidate else {
+        let original_fits = || loft_chords_fit(points, &carrier, deflection) && projects(points);
+        // When the remainder is smaller than the placement roundoff,
+        // the estimated density can explode even for a sound chain.
+        if budget <= super::nonplanar::loft_circle_roundoff(trim) && original_fits() {
             return Ok(false);
+        }
+        let refine = || -> Result<_, crate::OperationsError> {
+            let sample_count = |sag| {
+                segments_for_chord_deviation_a(
+                    radius.max(trim.radius()),
+                    (end - start).abs(),
+                    sag,
+                    angular_tol,
+                    circle_floor,
+                ) + 1
+            };
+            let mut count = sample_count(budget).max(points.len());
+            super::edge_sampling::enforce_edge_sample_limit(count)?;
+            // At a segment threshold the inverse cosine can round the count
+            // down. Check the forward sag and allow one bounded correction.
+            let sag = |n: usize| {
+                #[allow(clippy::cast_precision_loss)]
+                let half = (end - start).abs() / (4. * (n - 1) as f64);
+                2. * radius.max(trim.radius()) * half.sin().powi(2)
+            };
+            if sag(count) > budget {
+                count += 1;
+                super::edge_sampling::enforce_edge_sample_limit(count)?;
+                if sag(count) > budget {
+                    return Err(crate::OperationsError::InvalidInput {
+                        reason: "loft rim chord exceeds the remaining deflection budget".into(),
+                    });
+                }
+            }
+            let sample = |n| {
+                let mut chain = super::edge_sampling::sample_circle_uniform(circle, start, end, n);
+                chain[0] = vertex.point();
+                chain[n - 1] = vertex.point();
+                chain
+            };
+            let mut candidate = (use_carrier || count > points.len()).then(|| sample(count));
+            if !loft_chords_fit(candidate.as_deref().unwrap_or(points), &carrier, deflection) {
+                // Rounding a translated point can use up the last fraction of
+                // the sag budget. Retry once with room for rounding all three
+                // coordinates, then require the new chain itself to pass.
+                let scale = circle
+                    .center()
+                    .0
+                    .into_iter()
+                    .map(f64::abs)
+                    .fold(0., f64::max);
+                let reserved = 2. * f64::EPSILON * (scale + circle.radius());
+                count = (count + 1).max(sample_count(budget - reserved));
+                super::edge_sampling::enforce_edge_sample_limit(count)?;
+                let chain = sample(count);
+                if !loft_chords_fit(&chain, &carrier, deflection) {
+                    return Err(crate::OperationsError::InvalidInput {
+                        reason: "rounded loft rim chord exceeds deflection".into(),
+                    });
+                }
+                candidate = Some(chain);
+            }
+            if let Some(chain) = &candidate
+                && !projects(chain)
+            {
+                return Err(crate::OperationsError::InvalidInput {
+                    reason: "refined loft rim does not project onto its wall".into(),
+                });
+            }
+            Ok(candidate)
         };
+        // A conservative count can exhaust the work limit, and even
+        // denser samples can round farther from the carrier. The original
+        // chain remains available until a replacement is qualified.
+        let chain = match refine() {
+            Ok(Some(chain)) => chain,
+            Ok(None) => return Ok(false),
+            Err(_) if original_fits() => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let count = chain.len();
         let increased = count > points.len();
         *points = chain;
         *params = super::edge_sampling::uniform_edge_params(start, end, count);
