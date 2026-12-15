@@ -2724,6 +2724,43 @@ fn converted_wall_rim(
     Some(ring)
 }
 
+/// Row order of a translated band whose stored rims begin on the seam.
+/// A different loft section, a shifted seam or a walked blend keeps the
+/// general projection and refinement path.
+fn translated_rim_rows(
+    surface: &remus_math::nurbs::NurbsSurface,
+    starts: [Point3; 2],
+) -> Option<[usize; 2]> {
+    let rows = surface.control_points();
+    if surface.degree_u() != 1
+        || rows.len() != 2
+        || rows[0].len() < 3
+        || surface.weights()[0] != surface.weights()[1]
+    {
+        return None;
+    }
+    let magnitude = rows
+        .iter()
+        .flatten()
+        .flat_map(|p| p.0)
+        .map(f64::abs)
+        .fold(1., f64::max);
+    let tolerance = (128. * f64::EPSILON * magnitude).min(1e-7);
+    let delta = rows[1][0] - rows[0][0];
+    if delta.length() <= 2. * tolerance
+        || rows[0]
+            .iter()
+            .zip(&rows[1])
+            .any(|(&a, &b)| ((b - a) - delta).length() > tolerance)
+    {
+        return None;
+    }
+    [[0, 1], [1, 0]].into_iter().find(|&[a, b]| {
+        (starts[0] - rows[a][0]).length() <= tolerance
+            && (starts[1] - rows[b][0]).length() <= tolerance
+    })
+}
+
 /// Tessellate a periodic-v NURBS band from its two shared closed rims.
 ///
 /// Walking blends and extruded closed conics both have a rectangular UV
@@ -2759,7 +2796,7 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
         }
         let edge = topo.edge(edge_use.edge())?;
         match (counts[&edge_use.edge().index()], edge.is_closed()) {
-            (1, true) => contacts.push(*edge_use),
+            (1, true) => contacts.push(edge_use.edge()),
             (2, false) => doubled_open += 1,
             _ => return Ok(false),
         }
@@ -2769,14 +2806,18 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
     }
 
     let mut rims = Vec::with_capacity(2);
-    // Pools follow stored edges. A ruled band's boundary goes around its
-    // rims in opposite directions, so two equal wire senses mean one pool
-    // runs backwards. Align the stations without moving the common seam.
-    let reverse_second = surface.degree_u() == 1
-        && surface.control_points().len() == 2
-        && contacts[0].is_forward() == contacts[1].is_forward();
-    for contact in contacts {
-        let Some(pool) = edge_global_indices.get(&contact.edge().index()) else {
+    let (u0, u1) = surface.domain_u();
+    let (v0, v1) = surface.domain_v();
+    let rows = surface.control_points();
+    let translated = translated_rim_rows(
+        surface,
+        [
+            topo.vertex(topo.edge(contacts[0])?.start())?.point(),
+            topo.vertex(topo.edge(contacts[1])?.start())?.point(),
+        ],
+    );
+    for (index, contact) in contacts.into_iter().enumerate() {
+        let Some(pool) = edge_global_indices.get(&contact.index()) else {
             return Ok(false);
         };
         let mut gids = pool.clone();
@@ -2795,14 +2836,24 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
             return Ok(false);
         }
 
-        if reverse_second && !rims.is_empty() {
-            gids[1..].reverse();
-        }
         let probe = merged.positions[gids[0] as usize];
-        let Ok(projected) =
-            remus_math::nurbs::projection::project_point_to_surface(surface, probe, 1e-7)
-        else {
-            return Ok(false);
+        let u = if let Some(order) = translated {
+            // Both pools start at the seam. Read the row and increasing v
+            // there, without projecting through a nearly tangent sweep.
+            let row = order[index];
+            let chord = merged.positions[gids[1] as usize]
+                - merged.positions[gids[gids.len() - 1] as usize];
+            if chord.dot(rows[row][1] - rows[row][0]) < 0. {
+                gids[1..].reverse();
+            }
+            [u0, u1][row]
+        } else {
+            let Ok(projected) =
+                remus_math::nurbs::projection::project_point_to_surface(surface, probe, 1e-7)
+            else {
+                return Ok(false);
+            };
+            projected.u
         };
         let count = gids.len();
         let ring = gids
@@ -2814,14 +2865,20 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
                 (angle, gid)
             })
             .collect::<LatRing>();
-        rims.push((projected.u, ring));
+        rims.push((u, ring));
     }
     rims.compact_sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    let (u0, u1) = surface.domain_u();
-    let (v0, v1) = surface.domain_v();
     if (rims[0].0 - u0).abs() > 1e-4 || (rims[1].0 - u1).abs() > 1e-4 {
         return Ok(false);
+    }
+    if translated.is_some() {
+        // stitch_rings emits dv × du. Flip the whole strip once to the
+        // native du × dv. The caller applies the face reversal afterwards.
+        stitch_rings(merged, &rims[0].1, &rims[1].1, &|mesh, a, b, c| {
+            mesh.indices.extend_from_slice(&[a, c, b]);
+        });
+        return Ok(true);
     }
     let n_cols = rims[0].1.len().max(rims[1].1.len()).max(8);
 

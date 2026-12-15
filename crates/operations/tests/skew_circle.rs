@@ -264,3 +264,250 @@ fn axial_circles_stay_cylinders_and_flat_sweeps_roll_back() {
         assert_eq!(counts(&topo), before);
     }
 }
+
+fn cubic_circle(center: Point3, normal: Vec3) -> remus_math::nurbs::NurbsCurve {
+    let circle = Circle3D::new(center, normal, 1.).unwrap();
+    let quadratic = remus_geometry::convert::circle_to_nurbs(&circle, 0., TAU).unwrap();
+    curve_degree_elevate(&quadratic, 1).unwrap()
+}
+
+fn placed_profile(topo: &mut Topology, normal: Vec3) -> remus_topology::FaceId {
+    let center = Point3::new(1e5, -2e5, 3e5);
+    let cubic = cubic_circle(center, normal);
+    let v = topo.add_vertex(Vertex::new(cubic.evaluate(0.), 1e-7));
+    let domain = cubic.domain();
+    let mut edge = Edge::new(v, v, EdgeCurve::NurbsCurve(cubic));
+    edge.set_trim(Some(domain));
+    let edge = topo.add_edge(edge);
+    let wire = topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, true)], true).unwrap());
+    topo.add_face(Face::new(
+        wire,
+        vec![],
+        FaceSurface::Plane {
+            normal,
+            d: normal.dot(center - ORIGIN),
+        },
+    ))
+}
+
+#[test]
+fn placed_cubic_circle_refuses_coplanar_sweeps() {
+    let mut topo = Topology::new();
+    let normal = Vec3::new(1., 2., 3.).normalize().unwrap();
+    let profile = placed_profile(&mut topo, normal);
+    let before = format!("{:?}", topo.image_view());
+    for sign in [1., -1.] {
+        let flat = Vec3::new(20000., -10000., 0.);
+        for journaled in [false, true] {
+            let result = if journaled {
+                extrude_journaled(&mut topo, profile, flat, sign).map(|op| op.solid)
+            } else {
+                extrude(&mut topo, profile, flat, sign)
+            };
+            assert!(
+                matches!(
+                    result,
+                    Err(OperationsError::Unsupported {
+                        operation: "extrude",
+                        ..
+                    })
+                ),
+                "{result:?}"
+            );
+            assert_eq!(format!("{:?}", topo.image_view()), before);
+        }
+    }
+}
+
+#[test]
+fn placed_cubic_circle_preserves_axial_cylinders() {
+    let mut topo = Topology::new();
+    let normal = Vec3::new(1., 2., 3.).normalize().unwrap();
+    let profile = placed_profile(&mut topo, normal);
+    for sign in [1., -1.] {
+        let solid = extrude(&mut topo, profile, normal, sign).unwrap();
+        assert!(
+            solid_faces(&topo, solid)
+                .unwrap()
+                .iter()
+                .any(|&id| matches!(topo.face(id).unwrap().surface(), FaceSurface::Cylinder(_)))
+        );
+    }
+}
+
+#[test]
+fn shifted_cubic_arc_keeps_both_trim_endpoints() {
+    let cubic = cubic_circle(ORIGIN, Z);
+    for shift in [1e12, 0., -1e12] {
+        let rim = remus_math::nurbs::NurbsCurve::new(
+            3,
+            cubic.knots().iter().map(|k| k + shift).collect(),
+            cubic.control_points().to_vec(),
+            cubic.weights().to_vec(),
+        )
+        .unwrap();
+        let (lo, hi) = (shift + 1. / 128., shift + 5. / 8.);
+        for (start, end, forward) in [
+            (lo, hi, true),
+            (hi, lo, true),
+            (lo, hi, false),
+            (lo, shift + 1. - 1. / 128., true),
+        ] {
+            let mut topo = Topology::new();
+            let a = topo.add_vertex(Vertex::new(rim.evaluate(start), 1e-7));
+            let b = topo.add_vertex(Vertex::new(rim.evaluate(end), 1e-7));
+            let mut arc = Edge::new(a, b, EdgeCurve::NurbsCurve(rim.clone()));
+            arc.set_trim(Some((start, end)));
+            let edges = vec![
+                OrientedEdge::new(topo.add_edge(arc), forward),
+                OrientedEdge::new(topo.add_edge(Edge::new(b, a, EdgeCurve::Line)), forward),
+            ];
+            let wire = topo.add_wire(Wire::new(edges, true).unwrap());
+            let profile = make_planar_face_from_wire(&mut topo, wire).unwrap();
+            let solid = extrude(&mut topo, profile, SKEW, 1.).unwrap();
+            let wall = solid_faces(&topo, solid)
+                .unwrap()
+                .into_iter()
+                .find_map(|id| match topo.face(id).unwrap().surface() {
+                    FaceSurface::Nurbs(wall) => Some(wall),
+                    _ => None,
+                })
+                .unwrap();
+            let (v0, v1) = wall.domain_v();
+            for (v, t) in [(v0, start), (v1, end)] {
+                for u in [0., 1.] {
+                    let gap = (wall.evaluate(u, v) - rim.evaluate(t) - SKEW * u).length();
+                    assert!(gap < 1e-12, "{gap} at {v} vs {t}");
+                }
+            }
+            assert_eq!((v0, v1), (start.min(end), start.max(end)));
+        }
+    }
+}
+
+#[test]
+fn shallow_circle_mesh_has_outward_triangles_and_directed_closure() {
+    for forward in [false, true] {
+        for (seam, span) in [(0.37, TAU), (0., TAU), (2.1, TAU), (0.37, -TAU)] {
+            for height in [0.01, -0.01, 0.005, 0.02] {
+                let mut topo = Topology::new();
+                let circle = Circle3D::new(ORIGIN, Z, 1.).unwrap();
+                let v = topo.add_vertex(Vertex::new(circle.evaluate(seam), 1e-7));
+                let mut edge = Edge::new(v, v, EdgeCurve::Circle(circle));
+                edge.set_trim(Some((seam, seam + span)));
+                let edge = topo.add_edge(edge);
+                let wire =
+                    topo.add_wire(Wire::new(vec![OrientedEdge::new(edge, forward)], true).unwrap());
+                let profile = make_planar_face_from_wire(&mut topo, wire).unwrap();
+                let offset = Vec3::new(1., 0., height);
+                let solid = extrude(&mut topo, profile, offset, 1.).unwrap();
+                let mesh = tessellate_solid(&topo, solid, 0.002).unwrap();
+                let mut balance = std::collections::BTreeMap::new();
+                let mut inward = 0;
+                for tri in mesh.indices.chunks_exact(3) {
+                    let [a, b, c] = [0, 1, 2].map(|i| mesh.positions[tri[i] as usize] - ORIGIN);
+                    if a.z().to_bits() != b.z().to_bits() || a.z().to_bits() != c.z().to_bits() {
+                        let p = (a + b + c) * (1. / 3.);
+                        let radial = p - offset * (p.z() / height);
+                        if (b - a).cross(c - a).dot(radial) <= 0. {
+                            inward += 1;
+                        }
+                    }
+                    for (x, y) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                        *balance.entry((x.min(y), x.max(y))).or_insert(0) +=
+                            if x < y { 1 } else { -1 };
+                    }
+                }
+                let open = balance.values().filter(|&&n| n != 0).count();
+                assert_eq!((inward, open), (0, 0), "{forward} {seam} {height}");
+                check_solid(&topo, solid, ORIGIN, 1., PI * height.abs());
+            }
+        }
+    }
+}
+
+fn split_ring(topo: &mut Topology, radius: f64, forward: bool) -> WireId {
+    let circle = Circle3D::new(ORIGIN, Z, radius).unwrap();
+    let [a, b] = [0., PI].map(|t| topo.add_vertex(Vertex::new(circle.evaluate(t), 1e-7)));
+    let edges = [(a, b, 0., PI), (b, a, PI, TAU)].map(|(v, w, start, end)| {
+        let mut arc = Edge::new(v, w, EdgeCurve::Circle(circle.clone()));
+        arc.set_trim(Some((start, end)));
+        OrientedEdge::new(topo.add_edge(arc), forward)
+    });
+    topo.add_wire(Wire::new(edges.to_vec(), true).unwrap())
+}
+
+fn check_annulus(radius: f64, offset: Vec3, split: bool) {
+    for forward in [true, false] {
+        for sign in [1., -1.] {
+            let mut topo = Topology::new();
+            let outer = ring(&mut topo, ORIGIN, Z, radius, true);
+            let inner = if split {
+                split_ring(&mut topo, radius * 0.5, forward)
+            } else {
+                ring(&mut topo, ORIGIN, Z, radius * 0.5, forward)
+            };
+            let profile = topo.add_face(Face::new(
+                outer,
+                vec![inner],
+                FaceSurface::Plane { normal: Z, d: 0. },
+            ));
+            let solid = extrude(&mut topo, profile, offset, sign).unwrap();
+            let report = validate_solid(&topo, solid).unwrap();
+            assert!(report.is_valid(), "{forward} {sign} {report:?}");
+            let walls = solid_faces(&topo, solid)
+                .unwrap()
+                .into_iter()
+                .filter(|&id| matches!(topo.face(id).unwrap().surface(), FaceSurface::Nurbs(_)))
+                .count();
+            assert_eq!(
+                walls,
+                if offset == Z {
+                    0
+                } else if split {
+                    3
+                } else {
+                    2
+                }
+            );
+            check_solid(
+                &topo,
+                solid,
+                ORIGIN,
+                radius,
+                0.75 * PI * radius * radius * offset.z().abs(),
+            );
+        }
+    }
+}
+
+#[test]
+fn split_annulus_orients_both_cap_holes() {
+    check_annulus(1., SKEW, true);
+    check_annulus(1., Z, true);
+    check_annulus(1., Z, false);
+}
+
+#[test]
+fn large_annulus_resolves_sub_angular_tilt() {
+    for split in [false, true] {
+        check_annulus(1e6, Vec3::new(5e-7, 0., 1e6), split);
+    }
+}
+
+#[test]
+fn nested_split_annulus_keeps_the_island() {
+    for sign in [1., -1.] {
+        let mut topo = Topology::new();
+        let outer = ring(&mut topo, ORIGIN, Z, 1., true);
+        let hole = split_ring(&mut topo, 0.5, true);
+        let island = ring(&mut topo, ORIGIN, Z, 0.25, false);
+        let profile = topo.add_face(Face::new(
+            outer,
+            vec![hole, island],
+            FaceSurface::Plane { normal: Z, d: 0. },
+        ));
+        let solid = extrude(&mut topo, profile, SKEW, sign).unwrap();
+        check_solid(&topo, solid, ORIGIN, 1., PI * (1. - 0.25 + 0.0625));
+    }
+}

@@ -176,37 +176,28 @@ fn curve_is_analytic_circle(curve: &EdgeCurve) -> bool {
     }
 }
 
-/// Whether an inner (hole) wire is a single closed *circle* — a true circle or
-/// a rational NURBS recognized as one. These holes keep one exact wall,
-/// cylindrical for axial sweeps and ruled for oblique ones.
-///
-/// Ellipses and generic closed curves are deliberately excluded: their
-/// single-face pass-through wall is a ruled NURBS whose orientation can't be
-/// derived from the degenerate `start==end` endpoints, so they keep the
-/// chord-split path, which stays correct (if faceted).
-fn inner_wire_is_single_circle(topo: &Topology, wire_id: WireId) -> bool {
-    let Ok(wire) = topo.wire(wire_id) else {
-        return false;
-    };
-    let edges = wire.edges();
-    if edges.len() != 1 {
-        return false;
-    }
-    let Ok(edge) = topo.edge(edges[0].edge()) else {
-        return false;
-    };
-    if edge.start() != edge.end() {
-        return false; // not a closed loop
-    }
+/// Both full-turn and composite circular holes need the same cap winding.
+/// Only a single closed circle also needs the unsplit wall path.
+fn wire_has_circular_edge(topo: &Topology, wire: WireId) -> Result<bool, crate::OperationsError> {
     let tol = Tolerance::new().linear;
-    match edge.curve() {
-        EdgeCurve::Circle(_) => true,
-        EdgeCurve::NurbsCurve(nc) => matches!(
-            remus_geometry::convert::recognize_curve(nc, tol * 100.0),
-            remus_geometry::convert::RecognizedCurve::Circle { .. }
-        ),
-        _ => false,
+    for oe in topo.wire(wire)?.edges() {
+        let edge = topo.edge(oe.edge())?;
+        let circular = match edge.curve() {
+            EdgeCurve::Circle(_) => true,
+            EdgeCurve::NurbsCurve(nc) => matches!(
+                remus_geometry::convert::recognize_curve(nc, tol * 100.0),
+                remus_geometry::convert::RecognizedCurve::Circle { .. }
+            ),
+            EdgeCurve::Line
+            | EdgeCurve::Ellipse(_)
+            | EdgeCurve::Parabola(_)
+            | EdgeCurve::Hyperbola(_) => false,
+        };
+        if circular {
+            return Ok(true);
+        }
     }
+    Ok(false)
 }
 
 /// Compute the number of segments for splitting a closed edge based on
@@ -478,7 +469,7 @@ fn extrude_wire_vertices_with(
     // Closed circles/ellipses (incl. NURBS-recognized ones) optionally pass
     // through unsplit when the caller can build analytic side faces: the outer
     // wire always does, and a single-circle inner (hole) wire does too (one
-    // exact wall — see `inner_wire_is_single_circle`).
+    // exact wall — see `wire_has_circular_edge`).
     let split = maybe_split_closed_wire_with_sources(
         topo,
         &original_oriented,
@@ -630,6 +621,7 @@ fn side_face_surface(
     p1: Point3,
     offset: Vec3,
     outer_is_cw: bool,
+    plane_normal: Option<Vec3>,
 ) -> Result<(FaceSurface, bool), crate::OperationsError> {
     let edge = topo.edge(edge_use.edge())?;
     let curve = edge.curve();
@@ -667,7 +659,10 @@ fn side_face_surface(
                 return circular_side(
                     topo,
                     edge_use,
-                    (center, normal, radius),
+                    // The fitted axis can tilt by more than the angular
+                    // tolerance after placement. The cap plane owns both
+                    // sweep clearance and axial classification.
+                    (center, plane_normal.unwrap_or(normal), radius),
                     offset,
                     outer_is_cw,
                     |start, end| {
@@ -1196,14 +1191,23 @@ pub(crate) fn extrude_impl(
     let mut inner_wire_ids: Vec<WireId> = face_data.inner_wires().to_vec();
     let regions = profile_regions(topo, face)?;
     let nested = regions.depths.iter().any(|&depth| depth > 0);
-    if nested
-        && let FaceSurface::Plane { normal, .. } = input_surface
+    if let FaceSurface::Plane { normal, .. } = input_surface
         && normal.dot(direction * distance).abs() <= tol.linear
     {
-        return Err(crate::OperationsError::Unsupported {
-            operation: "extrude",
-            reason: "nested profile sweep must clear its plane".into(),
-        });
+        // Refuse before normalizing any source curves or allocating a cap.
+        for wire in std::iter::once(input_wire_id).chain(inner_wire_ids.iter().copied()) {
+            if nested || wire_has_circular_edge(topo, wire)? {
+                return Err(crate::OperationsError::Unsupported {
+                    operation: "extrude",
+                    reason: if nested {
+                        "nested profile sweep must clear its plane"
+                    } else {
+                        "circular profile sweep must clear its plane"
+                    }
+                    .into(),
+                });
+            }
+        }
     }
 
     normalize_profile_wire_domains(topo, input_wire_id)?;
@@ -1219,13 +1223,27 @@ pub(crate) fn extrude_impl(
         direction.z() * distance,
     );
 
+    let plane_normal = if let FaceSurface::Plane { normal, .. } = input_surface {
+        Some(normal)
+    } else {
+        None
+    };
+    // Read winding against the cap normal pointing along the sweep. A
+    // fitted wire normal dotted directly with a long shallow displacement
+    // can have the wrong sign.
+    let winding_axis = plane_normal.map_or(offset, |n| if n.dot(offset) < 0. { -n } else { n });
+
     // For nested regions put material on the left when viewed along the
     // sweep, making cap and wall traversal agree both ways.
     if nested {
-        input_wire_id = orient_profile_wire(topo, input_wire_id, offset, false)?;
+        input_wire_id = orient_profile_wire(topo, input_wire_id, winding_axis, false)?;
         for (index, wire) in inner_wire_ids.iter_mut().enumerate() {
-            *wire =
-                orient_profile_wire(topo, *wire, offset, regions.depths[index].is_multiple_of(2))?;
+            *wire = orient_profile_wire(
+                topo,
+                *wire,
+                winding_axis,
+                regions.depths[index].is_multiple_of(2),
+            )?;
         }
     }
 
@@ -1249,7 +1267,7 @@ pub(crate) fn extrude_impl(
     // sparse parameter samples can invert a nonuniform rational arc. General
     // nonplanar profiles keep their existing winding adapter.
     let outer_is_cw = match remus_topology::builder::wire_plane(topo, input_wire_id) {
-        Ok((normal, _)) => normal.dot(offset) < 0.0,
+        Ok((normal, _)) => normal.dot(winding_axis) < 0.0,
         Err(remus_topology::TopologyError::NotPlanar) => {
             let points = winding_sample_points(topo, input_oriented)?;
             crate::winding::is_cw_winding(&points, &offset)
@@ -1298,18 +1316,15 @@ pub(crate) fn extrude_impl(
     let mut inner_wire_data: Vec<ExtrudedWire> = Vec::new();
 
     for iw_id in &mut inner_wire_ids {
-        let circular = inner_wire_is_single_circle(topo, *iw_id);
-        // Both windings are accepted at the API. On the oblique band the
-        // two cap holes must run opposite their outlines, and the wall
-        // must share those very same edge uses. Orient before translating.
-        if circular
-            && !nested
-            && let FaceSurface::Plane { normal, .. } = input_surface
-            && normal.cross(offset.normalize()?).length() > tol.angular
-        {
-            *iw_id = orient_profile_wire(topo, *iw_id, offset, !outer_is_cw)?;
+        let edges = topo.wire(*iw_id)?.edges();
+        let circular = wire_has_circular_edge(topo, *iw_id)?;
+        let single_circle = circular && edges.len() == 1 && topo.edge(edges[0].edge())?.is_closed();
+        // Orient before translating so both caps and all wall segments share
+        // the same traversal, independently of the carrier selected below.
+        if circular && !nested && plane_normal.is_some() {
+            *iw_id = orient_profile_wire(topo, *iw_id, winding_axis, !outer_is_cw)?;
         }
-        let inner = extrude_wire_vertices_with(topo, *iw_id, offset, circular)?;
+        let inner = extrude_wire_vertices_with(topo, *iw_id, offset, single_circle)?;
 
         // Bottom inner wire: reversed winding (same as outer wire reversal).
         let reversed_inner_edges: Vec<OrientedEdge> = inner
@@ -1365,8 +1380,15 @@ pub(crate) fn extrude_impl(
 
         let p0 = input_positions[i];
         let p1 = input_positions[next];
-        let (surface, reversed) =
-            side_face_surface(topo, input_oriented[i], p0, p1, offset, outer_is_cw)?;
+        let (surface, reversed) = side_face_surface(
+            topo,
+            input_oriented[i],
+            p0,
+            p1,
+            offset,
+            outer_is_cw,
+            plane_normal,
+        )?;
 
         // A reversed face flips every edge's effective traversal, so the wire
         // must be built with reversed winding too, or the face traverses its
@@ -1419,7 +1441,7 @@ pub(crate) fn extrude_impl(
         // CCW (positive signed area) occurs when callers use math-convention
         // circle generation.  We support both.
         let is_cw = match remus_topology::builder::wire_plane(topo, inner_wire_id) {
-            Ok((normal, _)) => normal.dot(offset) < 0.0,
+            Ok((normal, _)) => normal.dot(winding_axis) < 0.0,
             Err(remus_topology::TopologyError::NotPlanar) => {
                 crate::winding::inner_wire_is_cw(&iwd.positions, &offset)
             }
@@ -1434,8 +1456,15 @@ pub(crate) fn extrude_impl(
             // Holes face inward; odd-depth islands face out of their material.
             let island = regions.depths[index] % 2 == 1;
             let inner_is_cw = if island { is_cw } else { !is_cw };
-            let (surface, reversed) =
-                side_face_surface(topo, iwd.oriented[i], p0, p1, offset, inner_is_cw)?;
+            let (surface, reversed) = side_face_surface(
+                topo,
+                iwd.oriented[i],
+                p0,
+                p1,
+                offset,
+                inner_is_cw,
+                plane_normal,
+            )?;
 
             // For an axial sweep of a full circle, retain the explicit
             // cylinder hole-wall convention: it faces into the hole, opposite
