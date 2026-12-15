@@ -2173,13 +2173,11 @@ fn run_mesh_fallback(
     tol: remus_math::tolerance::Tolerance,
     opts: &BooleanOptions,
 ) -> Result<SolidId, crate::OperationsError> {
-    // A result the operands alone prove to have zero thickness is no solid
-    // to approximate: refuse it as the exact pipeline refuses the result it
-    // builds there (#1739, #2375), whichever way the exact attempt went.
-    if tangent_contact::operands_touch_with_zero_thickness(topo, op, a, b, tol)? {
-        log::warn!("boolean {op:?}: the operands meet with zero thickness; no mesh fallback");
-        return Err(crate::OperationsError::NonManifoldResult);
-    }
+    // Where the operands alone prove the result to have zero thickness
+    // (#1739, #2375), the mesh is held to what the exact pipeline holds its
+    // result to: two bodies touching there are kept, one body touching
+    // itself is refused, whichever way the exact attempt went.
+    let contacts = tangent_contact::zero_thickness_contacts(topo, op, a, b, tol)?;
     // `warn`, not `debug`: this is the disclosed mesh-fallback path. It is
     // reachable only through a permissive context (`boolean_with_context`,
     // `boolean_outcome_with_options`, or `ApproximateOnly`); every plain
@@ -2198,6 +2196,18 @@ fn run_mesh_fallback(
         Err(crate::OperationsError::EmptyResult { .. }) if op == BooleanOp::Intersect => {
             return Ok(topo.add_empty_solid());
         }
+        // No mesh: a contact whose material is one sector pinching air
+        // touches itself however the result is connected, so it is refused
+        // as non-manifold; where the material is several sectors, whether
+        // they are one body is not known, and the fallback's own error
+        // (a work limit) stands.
+        Err(e) if tangent_contact::touches_itself_however_connected(&contacts) => {
+            log::warn!(
+                "boolean {op:?}: the operands pinch air with zero thickness and the mesh \
+                 fallback failed ({e}); refused as non-manifold"
+            );
+            return Err(crate::OperationsError::NonManifoldResult);
+        }
         Err(e) => return Err(e),
     };
     let result = crate::copy::copy_solid(topo, raw)?;
@@ -2211,6 +2221,13 @@ fn run_mesh_fallback(
     }
     let result = enforce_manifold_shell(topo, result)?;
     if !is_closed_manifold(topo, result)? {
+        return Err(crate::OperationsError::NonManifoldResult);
+    }
+    if tangent_contact::mesh_result_touches_itself(topo, &contacts, result, deflection, tol)? {
+        log::warn!(
+            "boolean {op:?}: the mesh fallback's result touches itself where the operands meet \
+             with zero thickness"
+        );
         return Err(crate::OperationsError::NonManifoldResult);
     }
     Ok(result)

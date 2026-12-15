@@ -4,8 +4,9 @@
 //!
 //! A radius-7 drill along Z at `y = 3` touches a radius-10 bar along X from
 //! inside at one point. The cut's boundary pinches there and is refused,
-//! with the session unchanged, on the region route too; the intersection
-//! is exact. The native oracle
+//! with the session unchanged, on the region route too, and with a cube
+//! fused to the bar beside the point; the intersection is exact. The
+//! native oracle
 //! is in `crates/operations/tests/regress_issue_2375_tangent_cross_drill.rs`.
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
@@ -149,3 +150,102 @@ fn both_batches_refuse_the_regions_cut_and_intersect_exactly() {
         );
     }
 }
+
+/// `matrix` with its translation scaled by `scale`.
+fn scaled(matrix: Vec<f64>, scale: f64) -> Vec<f64> {
+    let mut matrix = matrix;
+    for row in 0..3 {
+        matrix[4 * row + 3] *= scale;
+    }
+    matrix
+}
+
+/// The review of #2383 (round 2, finding 1): at a hundredth of the scale, a
+/// 0.004 cube fused to the bar 4e-4 above the contact point, clear of the
+/// drill, counted as a second piece and the pinched cut was kept. It is
+/// refused directly and through `cut` and `booleanRegions` in both batches;
+/// the drill less the bar and cube is still the two bodies touching there.
+#[test]
+fn a_lump_beside_the_contact_does_not_hide_the_pinch() {
+    let cube = vec![
+        1.0, 0.0, 0.0, -0.002, //
+        0.0, 1.0, 0.0, 0.1004, //
+        0.0, 0.0, 1.0, -0.002, //
+        0.0, 0.0, 0.0, 1.0,
+    ];
+    let mut kernel = RemusKernel::new();
+    let a = kernel.make_cylinder_solid(0.1, 0.6).unwrap();
+    kernel
+        .transform_solid_binding(a, scaled(bar(), 0.01))
+        .unwrap();
+    let b = kernel.make_cylinder_solid(0.07, 0.6).unwrap();
+    kernel
+        .transform_solid_binding(b, scaled(drill(), 0.01))
+        .unwrap();
+    let c = kernel.make_box_solid(0.004, 0.004, 0.004).unwrap();
+    kernel.transform_solid_binding(c, cube.clone()).unwrap();
+    let both =
+        serde_json::to_value(kernel.binary_boolean_detailed_impl(BooleanOp::Fuse, "fuse", a, c))
+            .unwrap();
+    assert_eq!(both["status"], "ok", "{both}");
+    let both = u32::try_from(both["value"].as_u64().unwrap()).unwrap();
+    let counts = |kernel: &RemusKernel| {
+        (
+            kernel.topo().num_vertices(),
+            kernel.topo().num_edges(),
+            kernel.topo().num_faces(),
+            kernel.topo().num_solids(),
+        )
+    };
+    let before = counts(&kernel);
+    let result =
+        serde_json::to_value(kernel.binary_boolean_detailed_impl(BooleanOp::Cut, "cut", both, b))
+            .unwrap();
+    assert_eq!(result["status"], "error", "{result}");
+    assert_eq!(
+        counts(&kernel),
+        before,
+        "a typed refusal must not mutate topology"
+    );
+
+    for v2 in [false, true] {
+        let request = json!([
+            {"op": "makeCylinder", "args": {"radius": 0.1, "height": 0.6}},
+            {"op": "transform", "args": {"solid": 0, "matrix": scaled(bar(), 0.01)}},
+            {"op": "makeCylinder", "args": {"radius": 0.07, "height": 0.6}},
+            {"op": "transform", "args": {"solid": 1, "matrix": scaled(drill(), 0.01)}},
+            {"op": "makeBox", "args": {"width": 0.004, "height": 0.004, "depth": 0.004}},
+            {"op": "transform", "args": {"solid": 2, "matrix": cube}},
+            {"op": "fuse", "args": {"solidA": 0, "solidB": 2}},
+            {"op": "cut", "args": {"solidA": 3, "solidB": 1}},
+            {"op": "booleanRegions", "args": {"operation": "cut", "solidA": 3, "solidB": 1}},
+            {"op": "booleanRegions", "args": {"operation": "cut", "solidA": 1, "solidB": 3}},
+        ])
+        .to_string();
+        let mut kernel = RemusKernel::new();
+        let response = if v2 {
+            kernel.execute_batch_v2(&request)
+        } else {
+            kernel.execute_batch(&request)
+        };
+        let cells: Vec<Value> = serde_json::from_str(&response).unwrap();
+        assert!(cells[6].get("ok").is_some(), "v2={v2}: {response}");
+        assert!(cells[7].get("error").is_some(), "v2={v2}: {response}");
+        assert!(cells[8].get("error").is_some(), "v2={v2}: {response}");
+        let compound = u32::try_from(cells[9]["ok"].as_u64().unwrap()).unwrap();
+        let solids = kernel.get_compound_solids(compound).unwrap();
+        assert_eq!(solids.len(), 2, "v2={v2}: {solids:?}");
+        for solid in solids {
+            assert_eq!(kernel.validate_solid(solid).unwrap(), 0);
+            let volume = kernel.volume(solid, 1e-4).unwrap();
+            assert!(
+                (volume - HALF_REVERSED).abs() <= 1e-6 * HALF_REVERSED,
+                "v2={v2}: region volume {volume:e} vs closed form {HALF_REVERSED:e}"
+            );
+        }
+    }
+}
+
+/// Each of the two bodies of the drill less the bar at a hundredth of the
+/// scale: `(π·49·60 − SHARED) / 2 · 1e-6`.
+const HALF_REVERSED: f64 = (std::f64::consts::PI * 49.0 * 60.0 - SHARED) / 2.0 * 1e-6;

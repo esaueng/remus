@@ -463,7 +463,7 @@ const CROSSING: f64 = 1.0e-6;
 /// read as degenerate, and the contact left undecided.
 const DEGENERATE_FORM: f64 = 1.0e-9;
 
-/// Points along a tangent line at which [`operands_touch_with_zero_thickness`]
+/// Points along a tangent line at which [`zero_thickness_contacts`]
 /// looks for one where the two walls alone meet.
 const LINE_SAMPLES: usize = 64;
 
@@ -755,7 +755,7 @@ impl OperandFaces {
     }
 
     /// Whether `point` lies inside `face` farther than `margin` from its
-    /// edges, and farther than `margin` from every other face of the operand.
+    /// edges.
     fn alone_at(
         &self,
         topo: &Topology,
@@ -765,20 +765,23 @@ impl OperandFaces {
         tol: f64,
     ) -> bool {
         strictly_inside(topo, face, self.edges(face), point, margin, tol)
-            && self.faces.iter().all(|&(other, _)| {
-                other == face
-                    || matches!(
-                        remus_check::distance::point_to_face(topo, point, other),
-                        Ok(Some((distance, _))) if distance > margin
-                    )
-            })
     }
 }
 
 /// Whether `point` lies inside `first` (a face of the first operand) and
 /// `second` (one of the second), farther than `margin` from every edge that
-/// bounds either and from every other face of both operands: near it, the
-/// operands are those two walls alone. `false` when any of it is undecided.
+/// bounds either: about it, those two walls are whole. `false` when any of
+/// it is undecided.
+///
+/// Other faces of the operands are not read. The material about the point
+/// is read on a sphere about it as small as need be ([`pinch_at`]), so a
+/// face of a lump beside the contact, however near (a cube `1e-8` off the
+/// bar's wall at the K10 point), changes nothing there, and the pieces of
+/// the result meeting there are told from such a lump by the walls they lie
+/// on ([`pieces_at_contact`]), not by its distance. A face running through
+/// the point itself (another contact there, within the tolerance) is a
+/// further contact the two walls do not describe; a result one piece of
+/// whose wall faces reaches the point is refused with it.
 fn isolated_at(
     topo: &Topology,
     operands: [(&OperandFaces, FaceId); 2],
@@ -791,15 +794,15 @@ fn isolated_at(
         .all(|(faces, face)| faces.alone_at(topo, *face, point, margin, tol))
 }
 
-/// Whether some point of `line` within the reach of both faces' edges is
-/// isolated (see [`isolated_at`]).
+/// A point of `line` within the reach of both faces' edges that is isolated
+/// (see [`isolated_at`]), when there is one.
 fn line_isolated(
     topo: &Topology,
     operands: [(&OperandFaces, FaceId); 2],
     line: &ContactLine,
     margin: f64,
     tol: f64,
-) -> Result<bool, crate::OperationsError> {
+) -> Result<Option<Point3>, crate::OperationsError> {
     let mut low = f64::NEG_INFINITY;
     let mut high = f64::INFINITY;
     for (faces, face) in operands {
@@ -814,80 +817,180 @@ fn line_isolated(
         high = high.min(range.1);
     }
     if !(low.is_finite() && high.is_finite() && high - low > 2.0 * margin) {
-        return Ok(false);
+        return Ok(None);
     }
     #[allow(clippy::cast_precision_loss)]
     let step = (high - low) / LINE_SAMPLES as f64;
-    Ok((0..LINE_SAMPLES).any(|k| {
-        #[allow(clippy::cast_precision_loss)]
-        let t = step.mul_add(k as f64 + 0.5, low);
-        isolated_at(topo, operands, line.at(t), margin, tol)
-    }))
+    Ok((0..LINE_SAMPLES)
+        .map(|k| {
+            #[allow(clippy::cast_precision_loss)]
+            let t = step.mul_add(k as f64 + 0.5, low);
+            line.at(t)
+        })
+        .find(|&point| isolated_at(topo, operands, point, margin, tol)))
 }
 
-/// Whether the result of `op` on `a` and `b` is proven, from the operands
-/// alone, to have zero thickness somewhere: at a point where a cylinder wall
-/// of each is tangent ([`pinch_at`]), or along a line where a plane or
-/// cylinder of each is ([`line_pinch`]), the material is not one disc, the
-/// operands overlap there (they do more than touch from outside), and near
-/// it the operands are those two walls alone.
+/// The carrier of one operand's wall at a tangent contact: a plane or a
+/// cylinder, read without its orientation.
+#[derive(Clone, Copy, Debug)]
+enum Wall {
+    Plane {
+        /// Unit normal.
+        normal: Vec3,
+        d: f64,
+    },
+    Cylinder {
+        origin: Point3,
+        /// Unit axis.
+        axis: Vec3,
+        radius: f64,
+    },
+}
+
+impl Wall {
+    fn of(surface: &FaceSurface) -> Option<Self> {
+        if let Some((normal, d)) = as_plane(surface) {
+            return is_unit(normal).then_some(Self::Plane { normal, d });
+        }
+        let cylinder = as_cylinder(surface)?;
+        is_unit(cylinder.axis()).then(|| Self::Cylinder {
+            origin: cylinder.origin(),
+            axis: cylinder.axis(),
+            radius: cylinder.radius(),
+        })
+    }
+
+    /// Distance from `point` to the carrier.
+    fn distance(self, point: Point3) -> f64 {
+        match self {
+            Self::Plane { normal, d } => (normal.dot(point - Point3::new(0.0, 0.0, 0.0)) - d).abs(),
+            Self::Cylinder {
+                origin,
+                axis,
+                radius,
+            } => {
+                let offset = point - origin;
+                ((offset - axis * offset.dot(axis)).length() - radius).abs()
+            }
+        }
+    }
+
+    /// Whether `surface` is this carrier, within `tol`, either way round.
+    fn carries(self, surface: &FaceSurface, tol: f64) -> bool {
+        match (self, Self::of(surface)) {
+            (Self::Plane { normal, d }, Some(Self::Plane { normal: n, d: e })) => {
+                let side = normal.dot(n).signum();
+                normal.cross(n).length() <= PARALLEL && side.mul_add(e, -d).abs() <= tol
+            }
+            (
+                Self::Cylinder {
+                    origin,
+                    axis,
+                    radius,
+                },
+                Some(Self::Cylinder {
+                    origin: o,
+                    axis: a,
+                    radius: r,
+                }),
+            ) => {
+                let offset = o - origin;
+                axis.cross(a).length() <= PARALLEL
+                    && (radius - r).abs() <= tol
+                    && (offset - axis * offset.dot(axis)).length() <= tol
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A place where the operands alone prove a boolean result to have zero
+/// thickness (see [`zero_thickness_contacts`]): a tangent point, or a point
+/// of a tangent line, the material about it and the two walls meeting there.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ZeroThickness {
+    point: Point3,
+    pinch: Pinch,
+    walls: [Wall; 2],
+}
+
+/// The places where the result of `op` on `a` and `b` is proven, from the
+/// operands alone, to have zero thickness: a point where a cylinder wall of
+/// each is tangent ([`pinch_at`]), or a line where a plane or cylinder of
+/// each is and the operands overlap (do more than touch from outside;
+/// [`line_pinch`]), about which the material is not one disc, and where the
+/// two walls are whole ([`isolated_at`]). A line along which the operands
+/// only touch from outside (a cylinder lying on a box) is left out: the
+/// mesh fallback's handling of it is unchanged.
 ///
-/// The exact pipeline refuses such a result when it builds one (see
-/// [`result_touches_itself_along_a_line`]); this reading lets an operation
-/// that falls back to the mesh refuse it too, whatever the exact pipeline
-/// did, rather than approximate a body that is not a solid with one that is
-/// (a mesh within its deflection can join or part the two sides). Whether
-/// the two sides are one piece is not read: a cut that parts its blank into
-/// pieces touching along the contact is refused as well.
+/// Whether the material either side of such a place is one piece of the
+/// result or two is not read from the operands: the bar less an internally
+/// tangent drill is one body pinched at the point, and the drill less the
+/// bar two bodies touching there. An operation that falls back to the mesh
+/// reads it from the mesh it builds ([`mesh_result_touches_itself`]).
 ///
 /// # Errors
 ///
 /// Returns an error for a failed topology lookup.
-pub(super) fn operands_touch_with_zero_thickness(
+pub(super) fn zero_thickness_contacts(
     topo: &Topology,
     op: super::BooleanOp,
     a: SolidId,
     b: SolidId,
     tolerance: Tolerance,
-) -> Result<bool, crate::OperationsError> {
+) -> Result<Vec<ZeroThickness>, crate::OperationsError> {
     let tol = tolerance.linear;
     let margin = MARGIN_TOLERANCES * tol;
     let of_a = OperandFaces::of(topo, a)?;
     let of_b = OperandFaces::of(topo, b)?;
+    let mut contacts = Vec::new();
     for &(first, _) in &of_a.faces {
         for &(second, _) in &of_b.faces {
             let (face_a, face_b) = (topo.face(first)?, topo.face(second)?);
             let reversed = [face_a.is_reversed(), face_b.is_reversed()];
             let surfaces = [face_a.surface(), face_b.surface()];
+            let (Some(wall_a), Some(wall_b)) = (Wall::of(surfaces[0]), Wall::of(surfaces[1]))
+            else {
+                continue;
+            };
+            let walls = [wall_a, wall_b];
             let operands = [(&of_a, first), (&of_b, second)];
             if let (Some(one), Some(two)) = (as_cylinder(surfaces[0]), as_cylinder(surfaces[1])) {
                 for contact in cylinder_cylinder_points(one, two) {
-                    if pinch_at(op, &contact, reversed)
-                        .is_some_and(|pinch| pinch.pinched() && pinch.overlap)
+                    if let Some(pinch) = pinch_at(op, &contact, reversed)
+                        && pinch.pinched()
                         && isolated_at(topo, operands, contact.point, margin, tol)
                     {
                         log::debug!(
                             "the operands meet with zero thickness at the tangent point {:?}",
                             contact.point
                         );
-                        return Ok(true);
+                        contacts.push(ZeroThickness {
+                            point: contact.point,
+                            pinch,
+                            walls,
+                        });
                     }
                 }
             }
             if let Some(line) = tangent_line(surfaces[0], surfaces[1], tol)
-                && line_pinch(op, &line, surfaces, reversed)
-                    .is_some_and(|pinch| pinch.pinched() && pinch.overlap)
-                && line_isolated(topo, operands, &line, margin, tol)?
+                && let Some(pinch) = line_pinch(op, &line, surfaces, reversed)
+                && pinch.pinched()
+                && pinch.overlap
+                && let Some(point) = line_isolated(topo, operands, &line, margin, tol)?
             {
                 log::debug!(
-                    "the operands meet with zero thickness along the tangent line through {:?}",
-                    line.point
+                    "the operands meet with zero thickness along the tangent line at {point:?}"
                 );
-                return Ok(true);
+                contacts.push(ZeroThickness {
+                    point,
+                    pinch,
+                    walls,
+                });
             }
         }
     }
-    Ok(false)
+    Ok(contacts)
 }
 
 /// A label per face of `faces`, equal for faces joined through shared edges:
@@ -923,6 +1026,61 @@ fn face_pieces(topo: &Topology, faces: &[FaceId]) -> Vec<usize> {
     (0..faces.len()).map(|at| find(&mut parent, at)).collect()
 }
 
+/// The pieces of a result that take part in a tangent contact at `point`:
+/// those holding a face on one of the contact's two walls (`on_wall`) among
+/// the wall faces nearest the point. Faces on neither wall (a lump of
+/// another operand face beside the contact) take no part, however near.
+///
+/// The wall faces read are those within the margin of the nearest one, or
+/// within twice its distance: the section marcher does not resolve the
+/// crossing of the section loops at a tangency, so the walls may stop short
+/// of the point (3.5e-4 short for the bar less the drill at a hundredth of
+/// the K10 scale, 5e-3 for the drill less the bar at full scale).
+///
+/// Returns the number of distinct pieces, or `None` when no wall face was
+/// measured.
+fn pieces_at_contact(
+    topo: &Topology,
+    faces: &[FaceId],
+    pieces: &[usize],
+    point: Point3,
+    on_wall: impl Fn(usize, FaceId) -> bool,
+    margin: f64,
+) -> Option<usize> {
+    let distances: Vec<(usize, f64)> = faces
+        .iter()
+        .enumerate()
+        .filter(|&(index, &face)| on_wall(index, face))
+        .filter_map(|(index, &face)| {
+            match remus_check::distance::point_to_face(topo, point, face) {
+                Ok(Some((distance, _))) => Some((index, distance)),
+                _ => None,
+            }
+        })
+        .collect();
+    let nearest = distances
+        .iter()
+        .map(|&(_, distance)| distance)
+        .reduce(f64::min)?;
+    let reach = nearest + nearest.max(margin);
+    let mut met: Vec<usize> = distances
+        .iter()
+        .filter(|&&(_, distance)| distance <= reach)
+        .map(|&(index, _)| pieces[index])
+        .collect();
+    met.compact_sort_unstable();
+    met.dedup();
+    Some(met.len())
+}
+
+/// Whether a result whose material about a contact is `pinch`, with `met`
+/// pieces taking part there, touches itself: the material is one sector
+/// whose complement is not (air pinched), or fewer pieces reach the point
+/// than there are sectors of material, so one piece holds two of them.
+const fn touches_itself(pinch: Pinch, met: usize) -> bool {
+    pinch.inside == 1 || met < pinch.inside
+}
+
 /// Whether the exact result of `op` on `a` and `b`, bounded by
 /// `result_faces`, touches itself at a point where a cylinder wall of `a` is
 /// tangent to one of `b` (#2375).
@@ -934,18 +1092,15 @@ fn face_pieces(topo: &Topology, faces: &[FaceId]) -> Vec<usize> {
 /// passes and a display mesh welds into non-manifold edges. The material
 /// about the point comes from the operands alone ([`pinch_at`]), so it does
 /// not depend on how the result's edges meet there. The pieces are read at
-/// the point: the result faces nearest it (within the margin of the nearest
-/// one, or within twice its distance), grouped by shared edges. The section
-/// marcher does not resolve the crossing of the section loops at the
-/// tangency, so the walls may stop short of the point (3.5e-4 short for the
-/// bar less the drill at a hundredth of the K10 scale, 5e-3 for the drill
-/// less the bar at full scale): the pieces nearest it are the ones that meet
-/// there. When the material is one sector whose complement is not (air
-/// pinched), or fewer pieces reach the point than there are sectors of
-/// material, a piece touches itself there and the result is refused.
-/// Separate pieces touching at the point, one sector each (a cross-drill of
-/// equal radii severs a shaft into two), are left alone, however the rest
-/// of the result is connected.
+/// the point ([`pieces_at_contact`]): the result faces on either cylinder
+/// nearest it, grouped by shared edges, so a lump bounded by other faces,
+/// however near, is no piece of the contact. When the material is one
+/// sector whose complement is not (air pinched), or fewer pieces reach the
+/// point than there are sectors of material, a piece touches itself there
+/// and the result is refused. Separate pieces touching at the point, one
+/// sector each (a cross-drill of equal radii severs a shaft into two; the
+/// drill less the bar), are left alone, however the rest of the result is
+/// connected.
 ///
 /// # Errors
 ///
@@ -973,6 +1128,11 @@ pub(super) fn result_touches_itself_at_a_point(
             let Some(two) = as_cylinder(face_b.surface()) else {
                 continue;
             };
+            let (Some(wall_a), Some(wall_b)) =
+                (Wall::of(face_a.surface()), Wall::of(face_b.surface()))
+            else {
+                continue;
+            };
             let reversed = [face_a.is_reversed(), face_b.is_reversed()];
             for contact in cylinder_cylinder_points(one, two) {
                 let Some(pinch) = pinch_at(op, &contact, reversed) else {
@@ -989,44 +1149,156 @@ pub(super) fn result_touches_itself_at_a_point(
                 {
                     continue;
                 }
-                // The result faces nearest the point. Its sections may stop
-                // short of the tangency (the marcher cannot resolve the
-                // crossing there), so the faces read are those within the
-                // margin of the nearest one, or within twice its distance.
-                let distances: Vec<Option<f64>> = result_faces
-                    .iter()
-                    .map(|&face| {
-                        match remus_check::distance::point_to_face(topo, contact.point, face) {
-                            Ok(Some((distance, _))) => Some(distance),
-                            _ => None,
-                        }
+                let pieces = pieces.get_or_insert_with(|| face_pieces(topo, result_faces));
+                let on_wall = |_: usize, face: FaceId| {
+                    topo.face(face).is_ok_and(|face| {
+                        wall_a.carries(face.surface(), tol) || wall_b.carries(face.surface(), tol)
                     })
-                    .collect();
-                let Some(nearest) = distances.iter().flatten().copied().reduce(f64::min) else {
+                };
+                let Some(met) =
+                    pieces_at_contact(topo, result_faces, pieces, contact.point, on_wall, margin)
+                else {
                     continue;
                 };
-                let reach = nearest + nearest.max(margin);
-                let near: Vec<usize> = distances
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, distance)| distance.is_some_and(|d| d <= reach))
-                    .map(|(index, _)| index)
-                    .collect();
-                let pieces = pieces.get_or_insert_with(|| face_pieces(topo, result_faces));
-                let mut met: Vec<usize> = near.iter().map(|&index| pieces[index]).collect();
-                met.compact_sort_unstable();
-                met.dedup();
-                if pinch.inside == 1 || met.len() < pinch.inside {
+                if touches_itself(pinch, met) {
                     log::debug!(
                         "boolean result touches itself at the tangent point {:?} \
-                         ({} sectors of material, {} pieces reach it)",
+                         ({} sectors of material, {met} pieces reach it)",
                         contact.point,
                         pinch.inside,
-                        met.len()
                     );
                     return Ok(true);
                 }
             }
+        }
+    }
+    Ok(false)
+}
+
+/// The vertices of `face`'s wires.
+fn face_vertices(topo: &Topology, face: FaceId) -> Result<Vec<Point3>, crate::OperationsError> {
+    let face = topo.face(face)?;
+    let mut points = Vec::new();
+    for wire in std::iter::once(face.outer_wire()).chain(face.inner_wires().iter().copied()) {
+        for oriented in topo.wire(wire)?.edges() {
+            let edge = topo.edge(oriented.edge())?;
+            points.push(topo.vertex(edge.start())?.point());
+            points.push(topo.vertex(edge.end())?.point());
+        }
+    }
+    Ok(points)
+}
+
+/// Whether one of `contacts` makes any result touch itself, however its
+/// pieces are connected: its material is one sector whose complement is
+/// not (air pinched), so the body holding that sector meets itself across
+/// the pinch. Where the material is several sectors, the result may be as
+/// many bodies touching there (the drill less the bar), which only a built
+/// result shows.
+pub(super) fn touches_itself_however_connected(contacts: &[ZeroThickness]) -> bool {
+    contacts.iter().any(|contact| contact.pinch.inside == 1)
+}
+
+/// The mean of `points`.
+fn centroid(points: &[Point3]) -> Option<Point3> {
+    let first = *points.first()?;
+    #[allow(clippy::cast_precision_loss)]
+    let count = points.len() as f64;
+    let sum = points.iter().fold(Vec3::new(0.0, 0.0, 0.0), |sum, &point| {
+        sum + (point - first)
+    });
+    Some(first + sum * (1.0 / count))
+}
+
+/// Whether the mesh-fallback `result`, built within `deflection` for
+/// operands that meet with zero thickness at `contacts`
+/// ([`zero_thickness_contacts`]), touches itself at one of them.
+///
+/// The mesh carries no carriers, and near a tangency its two sides are cut
+/// apart by more than the deflection (the drill less the bar at the K10
+/// placement leaves its two pieces 0.056 and 0.167 from the point at a
+/// deflection of 0.02), so it cannot be read at the point. It is read by
+/// the walls instead. Where the operands overlap at the contact, every
+/// sector of material about it is bounded by both walls, and a piece of the
+/// result takes part when it holds a face on each wall clear of the other;
+/// where they touch from outside (walls tangent from outside, fused), each
+/// sector is bounded by one, and a piece takes part when it holds a face on
+/// either wall clear of the other.
+/// A face lies on a wall when every vertex of it is within the deflection
+/// (and the linear tolerance) of it (the mesh samples the walls, and the
+/// vertices where the two meshes were cut lie on their chords), and is clear
+/// of the other when the mean of its vertices is farther than that from it
+/// (a face cut out of one wall by the other has every vertex on both). The
+/// walls
+/// meet only about the contact and part away from it, so a piece of the
+/// contact runs along each clear of the other, while a lump beside the
+/// contact, within the deflection of both walls there (a cube a deflection
+/// off the K10 point), or bounded by other faces, does not. The drill less
+/// the bar is two such pieces and is kept; the bar less the drill is one and
+/// is refused, as are a cut grazing a floor, the bar and drill fused where a
+/// block joins them elsewhere, and any result where the material is one
+/// sector. A lump running along both walls, each clear of the other (or,
+/// at an outside touch, along either), is read as a piece of the contact.
+///
+/// # Errors
+///
+/// Returns an error for a failed topology lookup.
+pub(super) fn mesh_result_touches_itself(
+    topo: &Topology,
+    contacts: &[ZeroThickness],
+    result: SolidId,
+    deflection: f64,
+    tolerance: Tolerance,
+) -> Result<bool, crate::OperationsError> {
+    if contacts.is_empty() {
+        return Ok(false);
+    }
+    let slack = deflection.max(0.0) + tolerance.linear;
+    let faces = remus_topology::explorer::solid_faces(topo, result)?;
+    let pieces = face_pieces(topo, &faces);
+    let mut vertices = Vec::with_capacity(faces.len());
+    for &face in &faces {
+        vertices.push(face_vertices(topo, face)?);
+    }
+    for contact in contacts {
+        // Per piece, whether it holds a face on each wall clear of the other.
+        let mut holds: Vec<(usize, [bool; 2])> = Vec::new();
+        for (index, points) in vertices.iter().enumerate() {
+            let on_wall = contact
+                .walls
+                .map(|wall| points.iter().all(|&vertex| wall.distance(vertex) <= slack));
+            let clear = contact
+                .walls
+                .map(|wall| centroid(points).is_some_and(|middle| wall.distance(middle) > slack));
+            let on = [on_wall[0] && clear[1], on_wall[1] && clear[0]];
+            match holds.iter_mut().find(|(piece, _)| *piece == pieces[index]) {
+                Some((_, known)) => {
+                    known[0] |= on[0];
+                    known[1] |= on[1];
+                }
+                None => holds.push((pieces[index], on)),
+            }
+        }
+        // Where the operands overlap, every sector of material is bounded by
+        // both walls; where they touch from outside, each by one.
+        let met = holds
+            .iter()
+            .filter(|(_, on)| {
+                if contact.pinch.overlap {
+                    on[0] && on[1]
+                } else {
+                    on[0] || on[1]
+                }
+            })
+            .count();
+        if touches_itself(contact.pinch, met) {
+            log::debug!(
+                "mesh boolean result touches itself at {:?} ({} sectors of material, {met} \
+                 pieces hold faces on both walls)",
+                contact.point,
+                contact.pinch.inside,
+            );
+            return Ok(true);
         }
     }
     Ok(false)
