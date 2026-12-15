@@ -123,7 +123,11 @@ pub(super) fn face_chart_normal_checked(
             let proj = project_point_to_surface_with_grid(srf, point, proj_tol, grid).ok()?;
             srf.normal(proj.u, proj.v).ok()
         }
-        _ => face_chart_normal_at(surface, point),
+        FaceSurface::Plane { .. }
+        | FaceSurface::Cylinder(_)
+        | FaceSurface::Cone(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Torus(_) => face_chart_normal_at(surface, point),
     }
 }
 
