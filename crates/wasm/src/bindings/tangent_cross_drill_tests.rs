@@ -292,7 +292,11 @@ fn bridge_census(kernel: &RemusKernel, solid: u32) -> (i64, usize) {
         let data = topo.face(face).unwrap();
         let radius = match data.surface() {
             FaceSurface::Cylinder(c) => c.radius(),
-            _ => 0.0,
+            FaceSurface::Plane { .. }
+            | FaceSurface::Nurbs(_)
+            | FaceSurface::Cone(_)
+            | FaceSurface::Sphere(_)
+            | FaceSurface::Torus(_) => 0.0,
         };
         for wire in std::iter::once(data.outer_wire()).chain(data.inner_wires().iter().copied()) {
             loops += 1;
