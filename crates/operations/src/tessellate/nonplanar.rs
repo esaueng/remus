@@ -2761,6 +2761,58 @@ fn translated_rim_rows(
     })
 }
 
+/// Carry the denser rim's stations through every interior row of a ruled
+/// band. A shifted seam need not be v0, and equal angles around a rational
+/// circle are not equal steps in its knot parameter.
+fn ruled_band_stations(
+    surface: &remus_math::nurbs::NurbsSurface,
+    rims: &[(f64, LatRing)],
+    positions: &[Point3],
+    columns: usize,
+) -> Option<Vec<f64>> {
+    // The rims are in increasing u order and each runs in increasing v.
+    let row = usize::from(rims[1].1.len() > rims[0].1.len());
+    let rim = remus_math::nurbs::NurbsCurve::new(
+        surface.degree_v(),
+        surface.knots_v().to_vec(),
+        surface.control_points()[row].clone(),
+        surface.weights()[row].clone(),
+    )
+    .ok()?;
+    let mut stations = Vec::with_capacity(rims[row].1.len());
+    for &(_, gid) in &rims[row].1 {
+        let foot = remus_math::nurbs::projection::project_point_to_curve(
+            &rim,
+            positions[gid as usize],
+            1e-10,
+        )
+        .ok()?;
+        if !foot.distance.is_finite() || foot.distance > 1e-7 {
+            return None;
+        }
+        stations.push(foot.parameter);
+    }
+    if stations.len() == columns {
+        return Some(stations);
+    }
+    // Only a coarse pair with fewer than eight samples needs the grid
+    // minimum. Interpolate across the periodic cut in the forward sense.
+    let (v0, v1) = surface.domain_v();
+    let period = v1 - v0;
+    Some(
+        (0..columns)
+            .map(|column| {
+                let k = column * stations.len();
+                let a = stations[k / columns];
+                let b = stations[(k / columns + 1) % stations.len()];
+                #[allow(clippy::cast_precision_loss)]
+                let t = (k % columns) as f64 / columns as f64;
+                v0 + (a - v0 + t * (b - a).rem_euclid(period)).rem_euclid(period)
+            })
+            .collect(),
+    )
+}
+
 /// Tessellate a periodic-v NURBS band from its two shared closed rims.
 ///
 /// Walking blends and extruded closed conics both have a rectangular UV
@@ -2796,7 +2848,7 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
         }
         let edge = topo.edge(edge_use.edge())?;
         match (counts[&edge_use.edge().index()], edge.is_closed()) {
-            (1, true) => contacts.push(*edge_use),
+            (1, true) => contacts.push(edge_use.edge()),
             (2, false) => doubled_open += 1,
             _ => return Ok(false),
         }
@@ -2812,17 +2864,13 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
     let translated = translated_rim_rows(
         surface,
         [
-            topo.vertex(topo.edge(contacts[0].edge())?.start())?.point(),
-            topo.vertex(topo.edge(contacts[1].edge())?.start())?.point(),
+            topo.vertex(topo.edge(contacts[0])?.start())?.point(),
+            topo.vertex(topo.edge(contacts[1])?.start())?.point(),
         ],
     );
-    // The two boundary uses travel opposite ways around a ruled band.
-    // Equal use senses therefore mean the stored pools run opposite ways.
-    let reverse_second = surface.degree_u() == 1
-        && rows.len() == 2
-        && contacts[0].is_forward() == contacts[1].is_forward();
+    let ruled = surface.degree_u() == 1 && rows.len() == 2;
     for (index, contact) in contacts.into_iter().enumerate() {
-        let Some(pool) = edge_global_indices.get(&contact.edge().index()) else {
+        let Some(pool) = edge_global_indices.get(&contact.index()) else {
             return Ok(false);
         };
         let mut gids = pool.clone();
@@ -2842,28 +2890,29 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
         }
 
         let probe = merged.positions[gids[0] as usize];
-        let u = if let Some(order) = translated {
+        let (u, tangent) = if let Some(order) = translated {
             // Both pools start at the seam. Read the row and increasing v
             // there, without projecting through a nearly tangent sweep.
             let row = order[index];
-            let chord = merged.positions[gids[1] as usize]
-                - merged.positions[gids[gids.len() - 1] as usize];
-            if chord.dot(rows[row][1] - rows[row][0]) < 0. {
-                gids[1..].reverse();
-            }
-            [u0, u1][row]
+            ([u0, u1][row], Some(rows[row][1] - rows[row][0]))
         } else {
-            if index == 1 && reverse_second {
-                // Keep the shared seam fixed when aligning the stations.
-                gids[1..].reverse();
-            }
             let Ok(projected) =
                 remus_math::nurbs::projection::project_point_to_surface(surface, probe, 1e-7)
             else {
                 return Ok(false);
             };
-            projected.u
+            let tangent = ruled.then(|| surface.derivatives(projected.u, projected.v, 1)[0][1]);
+            (projected.u, tangent)
         };
+        // Each ruled rim must run in increasing v, like the interior rows.
+        // Aligning the pools only with each other can leave both backwards.
+        if let Some(tangent) = tangent {
+            let chord = merged.positions[gids[1] as usize]
+                - merged.positions[gids[gids.len() - 1] as usize];
+            if chord.dot(tangent) < 0. {
+                gids[1..].reverse();
+            }
+        }
         let count = gids.len();
         let ring = gids
             .into_iter()
@@ -2936,6 +2985,14 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
         }
     }
 
+    let stations = if ruled && n_rows > 1 {
+        let Some(stations) = ruled_band_stations(surface, &rims, &merged.positions, n_cols) else {
+            return Ok(false);
+        };
+        Some(stations)
+    } else {
+        None
+    };
     let (s1, s2) = (surface.clone(), surface.clone());
     let project = move |point: Point3| {
         remus_math::nurbs::projection::project_point_to_surface(&s1, point, 1e-7).map_or_else(
@@ -2953,7 +3010,9 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
         for column in 0..n_cols {
             #[allow(clippy::cast_precision_loss)]
             let fraction = column as f64 / n_cols as f64;
-            let v = v0 + (v1 - v0) * fraction;
+            let v = stations
+                .as_ref()
+                .map_or_else(|| v0 + (v1 - v0) * fraction, |values| values[column]);
             let point = surface.evaluate(u, v);
             let key = point_merge_key(point, MERGE_GRID);
             let gid = *point_to_global.entry(key).or_insert_with(|| {

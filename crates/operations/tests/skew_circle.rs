@@ -556,18 +556,64 @@ fn loft_with_rim_storage(seam: f64, reverse: [bool; 2]) -> (Topology, SolidId) {
     (topo, solid)
 }
 
-fn check_tapered_loft(seam: f64) {
+// Multiplying an entire row by a constant reparameterizes each straight
+// generator without changing the section circles or their outward normals.
+fn scale_loft_rows(topo: &mut Topology, solid: SolidId, factors: [f64; 2]) {
+    for id in solid_faces(topo, solid).unwrap() {
+        let FaceSurface::Nurbs(s) = topo.face(id).unwrap().surface() else {
+            continue;
+        };
+        let mut weights = s.weights().to_vec();
+        for (row, factor) in weights.iter_mut().zip(factors) {
+            for weight in row {
+                *weight *= factor;
+            }
+        }
+        let reparameterized = remus_math::nurbs::NurbsSurface::new(
+            s.degree_u(),
+            s.degree_v(),
+            s.knots_u().to_vec(),
+            s.knots_v().to_vec(),
+            s.control_points().to_vec(),
+            weights,
+        )
+        .unwrap();
+        topo.face_mut(id)
+            .unwrap()
+            .set_surface(FaceSurface::Nurbs(reparameterized));
+        return;
+    }
+    panic!("missing loft band")
+}
+
+fn check_tapered_loft(seam: f64, factors: Option<[f64; 2]>) {
     let expected = PI * (1. + 0.8 + 0.64) / 3.;
     let deflection = 0.002;
     let mut control = None;
     for reverse in [[false, false], [false, true], [true, false], [true, true]] {
-        let (topo, solid) = loft_with_rim_storage(seam, reverse);
+        let (mut topo, solid) = loft_with_rim_storage(seam, reverse);
+        if let Some(weights) = factors {
+            scale_loft_rows(&mut topo, solid, weights);
+        }
         let report = validate_solid(&topo, solid).unwrap();
         assert!(report.is_valid(), "{report:?}");
         let volume = solid_volume(&topo, solid, deflection).unwrap();
         let mesh = tessellate_solid(&topo, solid, deflection).unwrap();
         let census = remus_operations::tessellate::edge_census(&mesh);
         let mut inward = 0;
+        if factors.is_some() {
+            // Ensure the test connects different rim counts through interior
+            // rows, rather than only stitching the two boundary pools.
+            let count_at = |z: f64| {
+                mesh.positions
+                    .iter()
+                    .filter(|p| p.z().to_bits() == z.to_bits())
+                    .count()
+            };
+            let (lower, upper) = (count_at(0.), count_at(1.));
+            assert_ne!(lower, upper);
+            assert!(mesh.positions.len() > lower + upper);
+        }
         let mut signed = 0.;
         let mut gap = 0_f64;
         for tri in mesh.indices.chunks_exact(3) {
@@ -582,8 +628,9 @@ fn check_tapered_loft(seam: f64) {
                 }
             }
         }
-        let case =
-            format!("seam {seam}, reversed {reverse:?}, volume {volume}, mesh {signed}, gap {gap}");
+        let case = format!(
+            "seam {seam}, reversed {reverse:?}, weights {factors:?}, volume {volume}, mesh {signed}, gap {gap}"
+        );
         assert_eq!(
             (inward, census.boundary_edges, census.non_manifold_edges),
             (0, 0, 0),
@@ -603,10 +650,24 @@ fn check_tapered_loft(seam: f64) {
 
 #[test]
 fn tapered_loft_aligns_reversed_rim_pools() {
-    check_tapered_loft(0.);
+    check_tapered_loft(0., None);
 }
 
 #[test]
 fn tapered_loft_aligns_reversed_rim_pools_at_a_shifted_seam() {
-    check_tapered_loft(0.37);
+    check_tapered_loft(0.37, None);
+}
+
+#[test]
+fn weighted_loft_aligns_rims_with_interior_rows() {
+    for factors in [[1., 2.], [3., 1.]] {
+        check_tapered_loft(0., Some(factors));
+    }
+}
+
+#[test]
+fn weighted_loft_aligns_shifted_seam_with_interior_rows() {
+    for factors in [[1., 2.], [3., 1.]] {
+        check_tapered_loft(0.37, Some(factors));
+    }
 }
