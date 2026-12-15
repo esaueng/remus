@@ -5,6 +5,7 @@
 //! invalid results.
 
 pub mod assembly;
+mod fallback_rulings;
 mod local_cut;
 mod material_witness;
 mod nary;
@@ -6028,8 +6029,12 @@ fn mesh_boolean_fallback(
     // the face count is unaffected by the display deflection cap, AND keep the
     // circle curvature floor so co-refinement gets the denser circular sampling
     // it needs (display tessellation drops that floor for triangle count).
-    let mesh_a = crate::tessellate::tessellate_solid_for_boolean(topo, a, deflection, 0.0)?;
-    let mesh_b = crate::tessellate::tessellate_solid_for_boolean(topo, b, deflection, 0.0)?;
+    // A cylinder wall breaking through a plane of the other operand along its
+    // axis by less than the deflection gets a ruling of samples where it
+    // reaches furthest past that plane's face, so a shallow breakthrough
+    // reads the same wherever the wall's seam lies (#2375).
+    let mesh_a = fallback_rulings::tessellate_operand(topo, a, b, deflection, tol)?;
+    let mesh_b = fallback_rulings::tessellate_operand(topo, b, a, deflection, tol)?;
     log::debug!(
         "mesh fallback {op:?}: tessellated operands to {} + {} triangles at deflection {deflection}",
         mesh_a.indices.len() / 3,

@@ -467,6 +467,32 @@ pub fn tessellate_solid_for_boolean(
     .map(|(mesh, _, _)| mesh)
 }
 
+/// [`tessellate_solid_for_boolean`] with each triangle's face: the index,
+/// into [`remus_topology::explorer::solid_faces`] of `solid`, of the face
+/// that made it. The mesh is the untracked one bit for bit (attribution is
+/// a side list the pipeline carries along, never read to build the mesh).
+///
+/// # Errors
+///
+/// Exactly the errors of [`tessellate_solid_for_boolean`].
+pub fn tessellate_solid_for_boolean_with_faces(
+    topo: &Topology,
+    solid: SolidId,
+    deflection: f64,
+    angular_tol: f64,
+) -> Result<(TriangleMesh, Vec<u32>), crate::OperationsError> {
+    tessellate_solid_core(
+        topo,
+        solid,
+        deflection,
+        angular_tol,
+        true,
+        true,
+        RetentionClass::Quantity,
+    )
+    .map(|(mesh, faces, _)| (mesh, faces.unwrap_or_default()))
+}
+
 /// Tessellate a solid with explicit linear and angular tolerances.
 ///
 /// `angular_tol` (radians) caps the per-segment tangent turn; pass `0.0` to

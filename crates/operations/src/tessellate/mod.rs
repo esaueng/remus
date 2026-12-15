@@ -101,7 +101,8 @@ pub use solid::{
     tessellate_solid_with_tolerance,
 };
 pub(crate) use solid::{
-    tessellate_closed_face_set, tessellate_face_for_measurement, tessellate_solid_for_measurement,
+    tessellate_closed_face_set, tessellate_face_for_measurement,
+    tessellate_solid_for_boolean_with_faces, tessellate_solid_for_measurement,
 };
 
 /// The tessellation merge map from a [`point_merge_key`] cell to its global
