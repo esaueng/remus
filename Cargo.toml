@@ -59,18 +59,18 @@ zip = {version = "9.0.3", default-features = false, features = ["deflate"]}
 # A caret requirement lets that resolve to a newer crates.io release of the same
 # crate name, which drops this workspace's own API and fails the verify build.
 # Keep the `=`; scripts/pin-sibling-versions.sh restores it after version bumps.
-remus = {path = "crates/remus", version = "=2026.2.2", package = "remus-kernel"}
-remus-algo = {path = "crates/algo", version = "=2026.2.2"}
-remus-blend = {path = "crates/blend", version = "=2026.2.2"}
-remus-check = {path = "crates/check", version = "=2026.2.2"}
-remus-geometry = {path = "crates/geometry", version = "=2026.2.2"}
-remus-heal = {path = "crates/heal", version = "=2026.2.2"}
-remus-io = {path = "crates/io", version = "=2026.2.2"}
-remus-math = {path = "crates/math", version = "=2026.2.2"}
-remus-offset = {path = "crates/offset", version = "=2026.2.2"}
-remus-operations = {path = "crates/operations", version = "=2026.2.2"}
-remus-sketch = {path = "crates/sketch", version = "=2026.2.2"}
-remus-topology = {path = "crates/topology", version = "=2026.2.2"}
+remus = {path = "crates/remus", version = "=2026.2.15", package = "remus-kernel"}
+remus-algo = {path = "crates/algo", version = "=2026.2.15"}
+remus-blend = {path = "crates/blend", version = "=2026.2.15"}
+remus-check = {path = "crates/check", version = "=2026.2.15"}
+remus-geometry = {path = "crates/geometry", version = "=2026.2.15"}
+remus-heal = {path = "crates/heal", version = "=2026.2.15"}
+remus-io = {path = "crates/io", version = "=2026.2.15"}
+remus-math = {path = "crates/math", version = "=2026.2.15"}
+remus-offset = {path = "crates/offset", version = "=2026.2.15"}
+remus-operations = {path = "crates/operations", version = "=2026.2.15"}
+remus-sketch = {path = "crates/sketch", version = "=2026.2.15"}
+remus-topology = {path = "crates/topology", version = "=2026.2.15"}
 
 [workspace.lints.rust]
 missing_docs = "warn"
