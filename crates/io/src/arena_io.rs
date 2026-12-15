@@ -9,7 +9,8 @@
 //!
 //! Unlike the geometry-exchange formats (STEP, IGES), this preserves the
 //! kernel's in-memory representation verbatim: no curve/surface re-derivation,
-//! no tolerance normalization, no vertex welding. It exists so an in-memory
+//! no tolerance normalization, no vertex welding. Encoding refuses entity
+//! tolerances outside the decoder's budget. It exists so an in-memory
 //! operand captured from a live session (e.g. a WASM kernel) can be replayed
 //! in a native Rust harness with the *exact* floating-point state that drives
 //! sub-ULP-sensitive boolean behavior.
@@ -830,6 +831,7 @@ impl<'a> Builder<'a> {
         let topo = self.topo;
         let v = topo.vertex(id)?;
         let local = self.vertices.len();
+        validate_arena_tolerance(v.tolerance(), "vertex", local)?;
         self.vertices.push(SerVertex {
             point: v.point(),
             tolerance: v.tolerance(),
@@ -863,6 +865,9 @@ impl<'a> Builder<'a> {
         let end = self.intern_vertex(end_id)?;
         let curve = SerEdgeCurveView::from_curve(curve);
         let local = self.edges.len();
+        if let Some(value) = tolerance {
+            validate_arena_tolerance(value, "edge", local)?;
+        }
         self.edges.push(SerEdgeView {
             start,
             end,
@@ -2212,7 +2217,7 @@ fn replay_document_into(
 
     for (index, vertex) in vertices.iter().enumerate() {
         validate_arena_point(vertex.point, &format!("vertex {index}"))?;
-        validate_arena_tolerance(vertex.tolerance, &format!("vertex {index}"))?;
+        validate_arena_tolerance(vertex.tolerance, "vertex", index)?;
     }
 
     let mut vertex_ids = Vec::with_capacity(vertices.len());
@@ -2235,7 +2240,7 @@ fn replay_document_into(
             .get(e.end)
             .ok_or_else(|| index_err("vertex", e.end))?;
         if let Some(tolerance) = e.tolerance {
-            validate_arena_tolerance(tolerance, &format!("edge {index}"))?;
+            validate_arena_tolerance(tolerance, "edge", index)?;
         }
         if let SerEdgeCurve::NurbsCurve(curve) = &e.curve {
             curve.validate().map_err(|err| IoError::ParseError {
@@ -2952,14 +2957,14 @@ fn certify_arena_edge_authority(
     Ok(())
 }
 
-fn validate_arena_tolerance(tolerance: f64, subject: &str) -> Result<(), IoError> {
+fn validate_arena_tolerance(tolerance: f64, kind: &str, index: usize) -> Result<(), IoError> {
     if !tolerance.is_finite()
         || tolerance.is_sign_negative()
         || tolerance > DEFAULT_MAX_ENTITY_TOLERANCE
     {
         return Err(IoError::ParseError {
             reason: format!(
-                "arena {subject} has invalid tolerance {tolerance}; maximum is \
+                "arena {kind} {index} has invalid tolerance {tolerance}; maximum is \
                  {DEFAULT_MAX_ENTITY_TOLERANCE}"
             ),
         });
@@ -4890,6 +4895,37 @@ mod tests {
         assert_eq!(destination.num_edges(), 0);
         assert_eq!(destination.num_solids(), 1);
         assert!(destination.is_empty_solid(sentinel));
+    }
+
+    #[test]
+    fn arena_writer_checks_vertex_tolerance_at_the_inclusive_limit() {
+        for tolerance in [
+            DEFAULT_MAX_ENTITY_TOLERANCE,
+            DEFAULT_MAX_ENTITY_TOLERANCE.next_up(),
+        ] {
+            let mut source = Topology::new();
+            let wire = remus_topology::builder::make_polygon_wire(
+                &mut source,
+                &[
+                    Point3::new(0., 0., 0.),
+                    Point3::new(1., 0., 0.),
+                    Point3::new(0., 1., 0.),
+                ],
+                tolerance,
+            )
+            .unwrap();
+            let result = serialize_wire(&source, wire);
+            if tolerance == DEFAULT_MAX_ENTITY_TOLERANCE {
+                deserialize_wire(&result.unwrap(), &mut Topology::new()).unwrap();
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("arena vertex 0 has invalid tolerance")
+                );
+            }
+        }
     }
 
     #[test]

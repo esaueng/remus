@@ -5,7 +5,7 @@ use remus_math::det_hash::{DetHashMap, DetHashSet};
 use remus_math::nurbs::projection::SurfaceSeedGrid as SeedGrid;
 use remus_math::vec::{Point3, Vec3};
 use remus_topology::Topology;
-use remus_topology::edge::EdgeCurve;
+use remus_topology::edge::{Edge, EdgeCurve, EdgeId};
 use remus_topology::face::{Face, FaceId, FaceSurface};
 use remus_topology::shell::ShellId;
 use remus_topology::solid::SolidId;
@@ -862,9 +862,328 @@ fn tessellate_solid_core(
     )
 }
 
+/// Check the emitted chords in the carrier's frame, including the pinned
+/// seam. Radius is largest at an endpoint and smallest at the foot of the
+/// axis on the segment. Bound the height separately by its endpoint maximum.
+fn loft_chords_fit(
+    points: &[Point3],
+    carrier: &remus_math::curves::Circle3D,
+    deflection: f64,
+) -> bool {
+    let project = |p: Point3| {
+        let v = p - carrier.center();
+        let h = v.dot(carrier.normal());
+        (v - carrier.normal() * h, h.abs())
+    };
+    points.windows(2).all(|pair| {
+        let (a, ha) = project(pair[0]);
+        let (b, hb) = project(pair[1]);
+        let ab = b - a;
+        let t = (-a.dot(ab) / ab.length_squared()).clamp(0., 1.);
+        let inner = carrier.radius() - (a + ab * t).length();
+        let outer = a.length().max(b.length()) - carrier.radius();
+        t.is_finite() && inner.max(outer).hypot(ha.max(hb)) <= deflection
+    })
+}
+
+/// Chord-qualified options in preference order. Defer an expensive
+/// refinement when the original already meets a nearly spent budget.
+enum LoftChain {
+    Original,
+    Refined(Vec<Point3>),
+    Deferred,
+    Unavailable,
+}
+
+struct LoftCirclePlan {
+    row: usize,
+    choices: [LoftChain; 2],
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_loft_circle(
+    topo: &Topology,
+    surface: &remus_math::nurbs::NurbsSurface,
+    edge: &Edge,
+    neighbor: &Face,
+    points: &[Point3],
+    deflection: f64,
+    angular_tol: f64,
+    circle_floor: bool,
+    defer_dense: bool,
+) -> Result<Option<LoftCirclePlan>, crate::OperationsError> {
+    let EdgeCurve::Circle(trim) = edge.curve() else {
+        return Ok(None);
+    };
+    if !edge.is_closed() {
+        return Ok(None);
+    }
+    let vertex = topo.vertex(edge.start())?;
+    let tolerance = edge.effective_tolerance(vertex.tolerance());
+    let (start, end) = circle_param_range(edge)?;
+    if ((end - start).abs() - std::f64::consts::TAU).abs()
+        > remus_math::tolerance::Tolerance::new().angular
+    {
+        return Ok(None);
+    }
+    for row in 0..2 {
+        let radius = (surface.control_points()[row][0] - trim.center()).length();
+        let offset = (radius - trim.radius()).abs();
+        if !radius.is_finite()
+            || radius <= 0.
+            || offset <= 0.
+            || offset > tolerance
+            || offset > vertex.tolerance()
+        {
+            continue;
+        }
+        let carrier = remus_math::curves::Circle3D::with_axes(
+            trim.center(),
+            trim.normal(),
+            radius,
+            trim.u_axis(),
+            trim.v_axis(),
+        )?;
+        if !super::nonplanar::is_loft_circle_row(surface, row, &carrier) {
+            continue;
+        }
+        let seam_gap = (carrier.evaluate(start) - vertex.point())
+            .length()
+            .max((carrier.evaluate(end) - vertex.point()).length());
+        if !seam_gap.is_finite() || seam_gap > vertex.tolerance().min(deflection) {
+            continue;
+        }
+        // The outer radial bound is attained at an endpoint. For the
+        // inner bound, project onto the angular bisector. Each endpoint
+        // reaches at least R cos(step/2) minus its inward displacement,
+        // including the pinned seam. An outward trim consumes no sag.
+        let remaining = deflection - (radius - trim.radius()).max(seam_gap);
+        // The wall re-evaluates each projected station in model space.
+        // An outward rim at the limit can round outside the slab even
+        // when the radii alone fit. Reserve that roundoff before either
+        // face reads the chain, without relaxing the wall's gap test.
+        let trim_fits = remaining > 0. && offset <= deflection;
+        let prefer_carrier = !trim_fits
+            || (trim.radius() > radius
+                && deflection.min(tolerance) - offset
+                    <= super::nonplanar::loft_circle_roundoff(trim));
+        // The common circle is only available for an exact disk and
+        // seam. A displaced pin can still require a denser trim chain.
+        let use_carrier = prefer_carrier
+            && matches!(neighbor.surface(), FaceSurface::Plane { normal, d }
+                if normal.cross(trim.normal()).length() == 0.
+                    && (normal.dot(trim.center() - Point3::new(0., 0., 0.)) - d).abs() == 0.)
+            && neighbor.inner_wires().is_empty()
+            && topo.wire(neighbor.outer_wire())?.edges().len() == 1
+            && seam_gap <= 32. * f64::EPSILON * radius;
+        let (circle, budget) = if use_carrier {
+            (&carrier, deflection - seam_gap)
+        } else if trim_fits {
+            (trim, remaining)
+        } else {
+            continue;
+        };
+        let original_fits = loft_chords_fit(points, &carrier, deflection);
+        // A nearly spent budget can predict thousands of points even
+        // when the existing chain fits. Try it before allocating a retry.
+        if defer_dense && budget <= super::nonplanar::loft_circle_roundoff(trim) && original_fits {
+            return Ok(Some(LoftCirclePlan {
+                row,
+                choices: [LoftChain::Original, LoftChain::Deferred],
+            }));
+        }
+        let refine = || -> Result<_, crate::OperationsError> {
+            let sample_count = |sag| {
+                segments_for_chord_deviation_a(
+                    radius.max(trim.radius()),
+                    (end - start).abs(),
+                    sag,
+                    angular_tol,
+                    circle_floor,
+                ) + 1
+            };
+            let mut count = sample_count(budget).max(points.len());
+            super::edge_sampling::enforce_edge_sample_limit(count)?;
+            // At a segment threshold the inverse cosine can round the count
+            // down. Check the forward sag and allow one bounded correction.
+            let sag = |n: usize| {
+                #[allow(clippy::cast_precision_loss)]
+                let half = (end - start).abs() / (4. * (n - 1) as f64);
+                2. * radius.max(trim.radius()) * half.sin().powi(2)
+            };
+            if sag(count) > budget {
+                count += 1;
+                super::edge_sampling::enforce_edge_sample_limit(count)?;
+                if sag(count) > budget {
+                    return Err(crate::OperationsError::InvalidInput {
+                        reason: "loft rim chord exceeds the remaining deflection budget".into(),
+                    });
+                }
+            }
+            let sample = |n| {
+                let mut chain = super::edge_sampling::sample_circle_uniform(circle, start, end, n);
+                chain[0] = vertex.point();
+                chain[n - 1] = vertex.point();
+                chain
+            };
+            let mut candidate = (use_carrier || count > points.len()).then(|| sample(count));
+            if !loft_chords_fit(candidate.as_deref().unwrap_or(points), &carrier, deflection) {
+                // Rounding a translated point can use up the last fraction of
+                // the sag budget. Retry once with room for rounding all three
+                // coordinates, then require the new chain itself to pass.
+                let scale = circle
+                    .center()
+                    .0
+                    .into_iter()
+                    .map(f64::abs)
+                    .fold(0., f64::max);
+                let reserved = 2. * f64::EPSILON * (scale + circle.radius());
+                count = (count + 1).max(sample_count(budget - reserved));
+                super::edge_sampling::enforce_edge_sample_limit(count)?;
+                let chain = sample(count);
+                if !loft_chords_fit(&chain, &carrier, deflection) {
+                    return Err(crate::OperationsError::InvalidInput {
+                        reason: "rounded loft rim chord exceeds deflection".into(),
+                    });
+                }
+                candidate = Some(chain);
+            }
+            Ok(candidate)
+        };
+        let choices = match refine() {
+            Ok(None) => return Ok(None),
+            Ok(Some(chain)) => [
+                LoftChain::Refined(chain),
+                if original_fits {
+                    LoftChain::Original
+                } else {
+                    LoftChain::Unavailable
+                },
+            ],
+            Err(_) if original_fits => [LoftChain::Original, LoftChain::Unavailable],
+            Err(error) => return Err(error),
+        };
+        return Ok(Some(LoftCirclePlan { row, choices }));
+    }
+    Ok(None)
+}
+
+struct LoftRim<'a> {
+    id: EdgeId,
+    edge: &'a Edge,
+    neighbor: Option<FaceId>,
+    original: &'a [Point3],
+    row: Option<usize>,
+    choices: [LoftChain; 2],
+}
+
+/// Qualify a band as a unit. Neither cap can see a replacement until
+/// both rim choices and the resulting station source are known.
+fn plan_loft_band(
+    topo: &Topology,
+    surface: &remus_math::nurbs::NurbsSurface,
+    contacts: &[(EdgeId, Option<FaceId>)],
+    pools: &SampleChains,
+    deflection: f64,
+    angular_tol: f64,
+    circle_floor: bool,
+) -> Result<Vec<(EdgeId, Vec<Point3>)>, crate::OperationsError> {
+    let prepare = |id: EdgeId, neighbor: Option<FaceId>, defer| {
+        let Some(neighbor) = neighbor else {
+            return Ok(None);
+        };
+        plan_loft_circle(
+            topo,
+            surface,
+            topo.edge(id)?,
+            topo.face(neighbor)?,
+            &pools[&id.index()],
+            deflection,
+            angular_tol,
+            circle_floor,
+            defer,
+        )
+    };
+    let mut rims = Vec::with_capacity(contacts.len());
+    for &(id, neighbor) in contacts {
+        let (row, choices) = match prepare(id, neighbor, true)? {
+            Some(plan) => (Some(plan.row), plan.choices),
+            None => (None, [LoftChain::Original, LoftChain::Unavailable]),
+        };
+        rims.push(LoftRim {
+            id,
+            edge: topo.edge(id)?,
+            neighbor,
+            original: &pools[&id.index()],
+            row,
+            choices,
+        });
+    }
+    // A recognized carrier row anchors both pools. Resolve equal
+    // preferences by surface order, independent of wire start.
+    rims.compact_sort_by_key(|rim| rim.row.unwrap_or(2));
+    let Some(row) = rims[0].row else {
+        return Ok(Vec::new());
+    };
+    // Try both preferred chains, then each single fallback, then both.
+    // At most four pairs and one refinement per rim, without resampling
+    // a chain when only the opposite choice changes.
+    'pair: for choices in [[0, 0], [0, 1], [1, 0], [1, 1]] {
+        if rims.len() == 1 && choices[1] == 1 {
+            continue;
+        }
+        if rims
+            .iter()
+            .zip(choices)
+            .any(|(rim, i)| matches!(rim.choices[i], LoftChain::Unavailable))
+        {
+            continue;
+        }
+        let mut selected = Vec::with_capacity(rims.len());
+        for (rim, i) in rims.iter_mut().zip(choices) {
+            if matches!(rim.choices[i], LoftChain::Deferred) {
+                rim.choices[i] = match prepare(rim.id, rim.neighbor, false)? {
+                    Some(LoftCirclePlan {
+                        choices: [LoftChain::Refined(chain), _],
+                        ..
+                    }) => LoftChain::Refined(chain),
+                    _ => LoftChain::Unavailable,
+                };
+            }
+            let points = match &rim.choices[i] {
+                LoftChain::Original => rim.original,
+                LoftChain::Refined(chain) => chain.as_slice(),
+                LoftChain::Unavailable | LoftChain::Deferred => continue 'pair,
+            };
+            selected.push((rim.edge, points));
+        }
+        if super::nonplanar::loft_stations_fit(
+            topo,
+            surface,
+            row,
+            selected[0],
+            selected.get(1).copied(),
+            deflection,
+            angular_tol,
+        ) {
+            let mut replacements = Vec::new();
+            for (rim, i) in rims.into_iter().zip(choices) {
+                if let Some(LoftChain::Refined(chain)) = rim.choices.into_iter().nth(i) {
+                    replacements.push((rim.id, chain));
+                }
+            }
+            return Ok(replacements);
+        }
+    }
+    Err(crate::OperationsError::InvalidInput {
+        reason: "refined loft rim does not project onto its wall".into(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_boundary_plan(
     topo: &Topology,
+    edge_faces: &std::collections::BTreeMap<usize, impl std::ops::Deref<Target = [FaceId]>>,
     all_faces: &[FaceId],
     edge_indices: &[usize],
     edge_keys: Option<&[Vec<u64>]>,
@@ -949,6 +1268,63 @@ fn build_boundary_plan(
                 FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
             ) && !face_data.inner_wires().is_empty()
             {
+                continue;
+            }
+            if let FaceSurface::Nurbs(surface) = face_data.surface()
+                && surface.degree_u() == 1
+                && surface.degree_v() == 2
+                && surface.control_points().len() == 2
+                && surface.control_points()[0].len() == 9
+                && face_data.inner_wires().is_empty()
+                && surface.is_periodic_v()
+            {
+                let wire = topo.wire(face_data.outer_wire())?;
+                if wire.edges().len() != 4 {
+                    continue;
+                }
+                let neighbor = |id: EdgeId| {
+                    let [a, b] = &**edge_faces.get(&id.index())? else {
+                        return None;
+                    };
+                    (a != b).then_some(if *a == face_id { *b } else { *a })
+                };
+                for (slot, oe) in wire.edges().iter().enumerate() {
+                    let id = oe.edge();
+                    if !topo.edge(id)?.is_closed() || !edge_points.contains_key(&id.index()) {
+                        continue;
+                    }
+                    let mut rims = vec![(id, neighbor(id))];
+                    let opposite = wire.edges()[(slot + 2) % 4].edge();
+                    let seam = wire.edges()[(slot + 1) % 4].edge();
+                    if seam == wire.edges()[(slot + 3) % 4].edge()
+                        && opposite != id
+                        && !topo.edge(seam)?.is_closed()
+                        && topo.edge(opposite)?.is_closed()
+                        && edge_points.contains_key(&opposite.index())
+                    {
+                        if slot >= 2 {
+                            continue;
+                        }
+                        rims.push((opposite, neighbor(opposite)));
+                    }
+                    let replacements = plan_loft_band(
+                        topo,
+                        surface,
+                        &rims,
+                        &edge_points,
+                        deflection,
+                        angular_tol,
+                        circle_floor,
+                    )?;
+                    for (edge, chain) in replacements {
+                        let index = edge.index();
+                        let (start, end) = circle_param_range(topo.edge(edge)?)?;
+                        circle_sync_upsampled +=
+                            usize::from(chain.len() > edge_points[&index].len());
+                        edge_params.insert(index, uniform_edge_params(start, end, chain.len()));
+                        edge_points.insert(index, chain);
+                    }
+                }
                 continue;
             }
             let (face_nu, face_span) = match face_data.surface() {
@@ -1719,6 +2095,7 @@ fn tessellate_faces_core(
     } else {
         let plan = build_boundary_plan(
             topo,
+            &edge_face_map,
             all_faces,
             &edge_indices,
             edge_keys.as_deref(),
@@ -3033,12 +3410,33 @@ pub(super) fn tessellate_face_with_shared_edges(
             return Ok(false);
         }
 
-        let local_positions: Vec<Point3> = boundary_global_ids
+        let mut local_positions: Vec<Point3> = boundary_global_ids
             .iter()
             .map(|&gid| merged.positions[gid as usize])
             .collect();
 
         if face_data.inner_wires().is_empty() {
+            // A disk with a pinned seam off its trim can be concave near
+            // the seam. Chart it about the circle center so cancellation
+            // in the polygon area cannot reject a valid triangulation and
+            // fall back to an overlapping fan. Keep the shared ids intact.
+            if let [rim] = wire.edges()
+                && let EdgeCurve::Circle(circle) = topo.edge(rim.edge())?.curve()
+            {
+                let center = circle.center();
+                let scale = center
+                    .0
+                    .into_iter()
+                    .map(f64::abs)
+                    .fold(circle.radius(), f64::max);
+                if ((local_positions[0] - center).length() - circle.radius()).abs()
+                    > 32. * f64::EPSILON * scale
+                {
+                    for p in &mut local_positions {
+                        *p = Point3::new(0., 0., 0.) + (*p - center);
+                    }
+                }
+            }
             let mut local_indices = cdt_triangulate_simple(&local_positions, normal);
 
             let triangles = local_indices.chunks_exact(3).map(|t| {
@@ -3574,7 +3972,7 @@ mod inner_tangent_runout_tests {
             }
             for (deflection, angular) in [(0.002, 0.01), (0.0005, 0.005)] {
                 let mut plan = build_boundary_plan(
-                    &topo, &faces, &edges, None, deflection, angular, false, None,
+                    &topo, &map, &faces, &edges, None, deflection, angular, false, None,
                 )
                 .unwrap();
                 let mut front_areas = Vec::new();

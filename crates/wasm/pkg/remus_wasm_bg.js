@@ -10549,7 +10549,7 @@ export function __wbg_done_89b2b13e91a60321(arg0) {
     const ret = arg0.done;
     return ret;
 }
-export function __wbg_error_20172da46247ff54(arg0, arg1) {
+export function __wbg_error_0d80dc0511f742d7(arg0, arg1) {
     console.error(getStringFromWasm0(arg0, arg1));
 }
 export function __wbg_exports_085d8a69333b42bc(arg0) {
@@ -10626,7 +10626,7 @@ export function __wbg_length_370319915dc99107(arg0) {
     const ret = arg0.length;
     return ret;
 }
-export function __wbg_log_727f75dd7f0949e0(arg0, arg1) {
+export function __wbg_log_e6e417b94e4361bb(arg0, arg1) {
     console.log(getStringFromWasm0(arg0, arg1));
 }
 export function __wbg_new_32b398fb48b6d94a() {
@@ -10665,7 +10665,7 @@ export function __wbg_next_71f2aa1cb3d1e37e() { return handleError(function (arg
     const ret = arg0.next();
     return ret;
 }, arguments); }
-export function __wbg_now_26c36203399f3af7() {
+export function __wbg_now_2e0a67ce9c6c5b17() {
     const ret = performance.now();
     return ret;
 }
@@ -10693,7 +10693,7 @@ export function __wbg_value_a5d5488a9589444a(arg0) {
     const ret = arg0.value;
     return ret;
 }
-export function __wbg_warn_f1fe0db5a96a21d3(arg0, arg1) {
+export function __wbg_warn_28309762d8859a97(arg0, arg1) {
     console.warn(getStringFromWasm0(arg0, arg1));
 }
 export function __wbindgen_cast_0000000000000001(arg0) {

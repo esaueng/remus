@@ -15,12 +15,12 @@ For the **2026.2.2** Git snapshot, add this to `Cargo.toml`.
 remus = { package = "remus-kernel", git = "https://github.com/esaueng/remus", rev = "8f5a27161fd0a95d845eceae8b9aefde046bb383" }
 ```
 
-Once **2026.2.15** is available on crates.io, you can use the registry
+Once **2026.3.1** is available on crates.io, you can use the registry
 dependency instead.
 
 ```toml
 [dependencies]
-remus = { package = "remus-kernel", version = "=2026.2.15" }
+remus = { package = "remus-kernel", version = "=2026.3.1" }
 ```
 
 ## Cut a solid and export STEP

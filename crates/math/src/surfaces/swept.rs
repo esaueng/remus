@@ -859,7 +859,9 @@ fn bounded_minimize(
 fn trim_nurbs(curve: &NurbsCurve, lo: f64, hi: f64) -> Result<NurbsCurve, MathError> {
     curve.validate()?;
     let (domain_lo, domain_hi) = curve.domain();
-    let scale = domain_lo.abs().max(domain_hi.abs()).max(1.0);
+    // Translating the knot vector must not turn an interior cut into an
+    // endpoint. Scale the parameter tolerance by the span alone.
+    let scale = (domain_hi - domain_lo).max(1.0);
     let tolerance = PARAM_EPS * scale;
     if lo < domain_lo - tolerance || hi > domain_hi + tolerance {
         return Err(parameter_error(

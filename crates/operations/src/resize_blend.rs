@@ -949,6 +949,7 @@ fn blend_region_supports(
     let band: HashSet<FaceId> = faces.iter().copied().collect();
     let mut supports = HashSet::new();
     for &band_face in faces {
+        let band_radius = blend_surface(topo.face(band_face)?.surface()).map(|(_, radius)| radius);
         for edge in face_edges(topo, band_face)? {
             let adjacent = distinct_faces(adjacency.faces_for_edge(edge));
             let others: Vec<FaceId> = adjacent
@@ -958,6 +959,13 @@ fn blend_region_supports(
             for other in others {
                 let surface = topo.face(other)?.surface();
                 let tangent = tangent_across(topo, edge, band_face, other)?;
+                if tangent
+                    && band_radius.is_some_and(|radius| is_recorded_ball_corner(surface, radius))
+                {
+                    // The band rolls on into its own fitted corner: neither
+                    // a support nor foreign freeform (see the helper).
+                    continue;
+                }
                 if tangent && matches!(surface, FaceSurface::Nurbs(_)) {
                     return Err(ResizeBlendError::BandTouchesFreeform.into());
                 }
@@ -971,6 +979,45 @@ fn blend_region_supports(
     let mut supports: Vec<FaceId> = supports.into_iter().collect();
     supports.compact_sort_unstable_by_key(|support| support.index());
     Ok(supports)
+}
+
+/// Whether `surface` is a fitted rolling-ball corner of a ball of `radius`:
+/// a NURBS carrier holding the generating record its fillet attached (the
+/// equal-radius boss corner, `SurfaceGenerator::BossCornerBall`) for that
+/// ball, verified against the carrier as the cap reader verifies it
+/// ([`remus_blend::cap_reblend::verified_corner_record`]).
+///
+/// A band of that radius tangent to such a corner meets the envelope of its
+/// own ball where the fillet closed the corner, so the corner is neither a
+/// support the ball rolls on nor freeform geometry the band closes into. It
+/// stays out of the region and out of its supports, as a sharp neighbour
+/// does, and the edit that needs it rebuilt (the blend-group route) reads it
+/// from its record. Before the corner became a smooth G1 carrier its ruled
+/// band was not G1 to the band within [`tangent_across`]'s gate, so it was
+/// already left out this way; a G1 corner without its record (imported from
+/// STEP, or carried by a map that is not a similarity), or with one that no
+/// longer regenerates its net, has no closed form left to rebuild it from
+/// and still refuses as freeform.
+fn is_recorded_ball_corner(surface: &FaceSurface, radius: f64) -> bool {
+    use remus_math::nurbs::generator::SurfaceGenerator;
+    match surface {
+        // Only a record that regenerates the stored net, under the cap
+        // reader's own check: a stale record of the same radius describes
+        // another surface, so the face is a G1 NURBS neighbour like any.
+        // The radius first: verifying regenerates the whole net.
+        FaceSurface::Nurbs(nurbs) => {
+            matches!(
+                nurbs.generator(),
+                Some(SurfaceGenerator::BossCornerBall(ball))
+                    if Tolerance::new().approx_eq(ball.radius, radius)
+            ) && remus_blend::cap_reblend::verified_corner_record(nurbs).is_some()
+        }
+        FaceSurface::Plane { .. }
+        | FaceSurface::Cylinder(_)
+        | FaceSurface::Sphere(_)
+        | FaceSurface::Cone(_)
+        | FaceSurface::Torus(_) => false,
+    }
 }
 
 /// A selection that is exactly one closed conical chamfer band between a
