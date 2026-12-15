@@ -1953,23 +1953,21 @@ fn shell_is_outward_oriented(topo: &Topology, faces: &[FaceId]) -> Option<bool> 
             .first()
             .copied()
             .unwrap_or(origin)
+    } else if faces.iter().any(|&fid| {
+        crate::classifier::rectangular_torus_domain(
+            topo,
+            fid,
+            remus_math::tolerance::Tolerance::default(),
+        )
+        .is_some()
+    }) {
+        // The torus centre can be many shell widths away from a small
+        // patch. Even slight quadrature error in the vector area would
+        // then dominate the volume. Stay inside the shell's sample box.
+        let [x, y, z] = SampleBox::of(&shell_boundary_samples(topo, faces))?.mean;
+        Point3::new(x, y, z)
     } else {
-        // Keep the quadrature local on a torus band too. Its sampled
-        // vector area need not cancel its neighbours' areas exactly.
-        faces
-            .iter()
-            .find_map(|&fid| {
-                let FaceSurface::Torus(torus) = topo.face(fid).ok()?.surface() else {
-                    return None;
-                };
-                crate::classifier::rectangular_torus_domain(
-                    topo,
-                    fid,
-                    remus_math::tolerance::Tolerance::default(),
-                )?;
-                Some(torus.center())
-            })
-            .unwrap_or(origin)
+        origin
     };
     let mut flux = 0.0_f64;
     let mut any = false;
@@ -8088,6 +8086,120 @@ mod tests {
             topo.add_face(face)
         })
         .collect()
+    }
+
+    /// A small cavity on the inside of a large ring. Its two curved
+    /// walls are only 0.0001 apart at the caps. Measuring the sampled
+    /// flux about the axis, almost 10000 units away, flips its sign.
+    #[test]
+    fn a_small_torus_patch_keeps_a_cavity_inside_a_large_ring() {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::{CylindricalSurface, ToroidalSurface};
+        use remus_topology::{edge::Edge, vertex::Vertex, wire::Wire};
+
+        let major = 10_000.0;
+        let (h, c) = 0.5_f64.sin_cos();
+        let inner = major - c;
+        let outer = inner + 0.0001;
+        let (u0, u1) = (0.25 / 9999.0, 1.25 / 9999.0);
+        let radial = |u: f64| Vec3::new(u.cos(), u.sin(), 0.0);
+        let (x, y, z) = (
+            radial(0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        for base in [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(25_000.0, -500.0, 200.0),
+        ] {
+            let mut topo = Topology::new();
+            let centre = base - x * (major - 1.0);
+            let torus = ToroidalSurface::new(centre, major, 1.0).unwrap();
+            let cylinder = CylindricalSurface::new(centre, z, outer).unwrap();
+            // At each cap connect the torus rim radially to the cylinder.
+            let add_edge = |a, b, curve, trim| {
+                let mut e = Edge::new(a, b, curve);
+                e.set_trim(Some(trim));
+                e
+            };
+            let mut rim = |height: f64, radius: f64| {
+                let circle = Circle3D::with_axes(centre + z * height, z, radius, x, y).unwrap();
+                let [a, b] =
+                    [u0, u1].map(|u| topo.add_vertex(Vertex::new(circle.evaluate(u), MERGE_TOL)));
+                let arc = topo.add_edge(add_edge(a, b, EdgeCurve::Circle(circle), (u0, u1)));
+                ([a, b], arc)
+            };
+            let (it, inner_top) = rim(h, inner);
+            let (ib, inner_bottom) = rim(-h, inner);
+            let (ot, outer_top) = rim(h, outer);
+            let (ob, outer_bottom) = rim(-h, outer);
+            let [
+                (arc_l, wall_l, top_l, bottom_l),
+                (arc_r, wall_r, top_r, bottom_r),
+            ] = [0, 1].map(|i| {
+                let r = radial([u0, u1][i]);
+                let circle =
+                    Circle3D::with_axes(centre + r * major, r.cross(z), 1.0, r, z).unwrap();
+                let arc = topo.add_edge(add_edge(
+                    it[i],
+                    ib[i],
+                    EdgeCurve::Circle(circle),
+                    (PI - 0.5, PI + 0.5),
+                ));
+                let mut line = |a, b| topo.add_edge(add_edge(a, b, EdgeCurve::Line, (0.0, 1.0)));
+                (
+                    arc,
+                    line(ob[i], ot[i]),
+                    line(it[i], ot[i]),
+                    line(ib[i], ob[i]),
+                )
+            });
+            let plane = |normal: Vec3, point: Point3| FaceSurface::Plane {
+                normal,
+                d: normal.dot(Vec3::new(point.x(), point.y(), point.z())),
+            };
+            let f = |id| OrientedEdge::new(id, true);
+            let b = |id| OrientedEdge::new(id, false);
+            let mut face = |surface, edges: [OrientedEdge; 4]| {
+                let wire = topo.add_wire(Wire::new(edges.to_vec(), true).unwrap());
+                let mut face = Face::new(wire, vec![], surface);
+                face.set_reversed(true);
+                topo.add_face(face)
+            };
+            let cavity = vec![
+                face(
+                    FaceSurface::Torus(torus),
+                    [f(inner_top), f(arc_r), b(inner_bottom), b(arc_l)],
+                ),
+                face(
+                    FaceSurface::Cylinder(cylinder),
+                    [f(outer_bottom), f(wall_r), b(outer_top), b(wall_l)],
+                ),
+                face(
+                    plane(z, centre + z * h),
+                    [b(inner_top), f(top_l), f(outer_top), b(top_r)],
+                ),
+                face(
+                    plane(-z, centre - z * h),
+                    [f(inner_bottom), f(bottom_r), b(outer_bottom), b(bottom_l)],
+                ),
+                face(
+                    plane(radial(u0).cross(z), centre),
+                    [f(arc_l), f(bottom_l), f(wall_l), b(top_l)],
+                ),
+                face(
+                    plane(z.cross(radial(u1)), centre),
+                    [b(arc_r), f(top_r), b(wall_r), b(bottom_r)],
+                ),
+            ];
+            assert!(shell_is_closed(&topo, &cavity));
+            assert!(shell_orientation_is_consistent(&topo, &cavity));
+            assert!(corner_fan(&topo, &cavity).volume < 0.0);
+            let blank = cylinder_shell(&mut topo, base - z, 2.0, 2.0, false);
+            let (growth, holes) = perform_areas(&topo, &[blank.clone(), cavity.clone()]);
+            assert_eq!(holes, [cavity], "at {base:?}");
+            assert_eq!(growth, [blank]);
+        }
     }
 
     /// #2031: a wall between two rims and a disc inside one circle have
