@@ -3135,8 +3135,10 @@ impl SeedCarrier {
 /// unless every named edge built, and the finished body is checked against
 /// the input as one blend.
 ///
-/// Returns `Ok(None)` when the selection is not several touching features,
-/// or when some feature does not build in any order.
+/// `Ok(None)` is reserved for declining before any step runs. Once the
+/// first step can have built a solid, return an error on every refusal so
+/// the caller's transaction rolls back all earlier steps. The cascade
+/// still reports the original walking engine's refusal.
 fn fillet_touching_features_in_steps(
     topo: &mut Topology,
     solid: SolidId,
@@ -3247,7 +3249,10 @@ fn fillet_touching_features_in_steps(
                 .filter(|&edge| live(edge) && carriers[i].carries(topo, edge, tolerance))
                 .collect();
             let [edge] = found.as_slice() else {
-                return Ok(None);
+                return Err(OperationsError::Unsupported {
+                    operation: "fillet",
+                    reason: "cannot identify a unique edge after an earlier fillet step".into(),
+                });
             };
             step_edges.push(*edge);
         }
@@ -3274,11 +3279,11 @@ fn fillet_touching_features_in_steps(
                     queue.push_front(vec![i]);
                 }
             }
-            Err(_) => {
+            Err(error) => {
                 queue.push_back(group);
                 waiting += 1;
                 if waiting > queue.len() {
-                    return Ok(None);
+                    return Err(error);
                 }
             }
         }

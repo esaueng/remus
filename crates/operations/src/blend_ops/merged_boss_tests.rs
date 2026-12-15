@@ -142,6 +142,30 @@ fn add_wire_over_a_retired_edge(topo: &mut Topology) {
     topo.add_wire(Wire::new(vec![OrientedEdge::new(retired, true)], false).unwrap());
 }
 
+/// With the seam on the corner the stepped route itself can finish. Its
+/// transaction must keep the complete blend, including its face record.
+#[test]
+fn a_complete_stepped_fillet_commits() {
+    let mut topo = Topology::new();
+    let input = body(&mut topo, 0.0);
+    let edges = selection(&topo, input, |_, _| true);
+    let result = super::transactional(&mut topo, |t| {
+        super::fillet_touching_features_in_steps(t, input, &edges, 1.0)
+    })
+    .unwrap()
+    .expect("the complete selection builds in steps");
+    assert_ne!(result.solid, input);
+    assert_eq!(result.succeeded, edges);
+    assert!(result.face_origins.is_some());
+    for solid in [input, result.solid] {
+        assert!(
+            crate::validate::validate_solid(&topo, solid)
+                .unwrap()
+                .is_valid()
+        );
+    }
+}
+
 /// A retry that stands down, whatever stops it, leaves every arena as it
 /// found it: stopping partway along the cut arc (before the merge's cycles
 /// are spliced), a blend that keeps no face record (after they are), and a

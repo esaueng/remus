@@ -2907,6 +2907,20 @@ fn corner_fan(topo: &Topology, faces: &[FaceId]) -> CornerFan {
 
             let mut polygon = Vec3::new(0.0, 0.0, 0.0);
             for pair in rest.windows(2) {
+                // A corner the wire visits twice in a row (along a seam, or
+                // round a circle closing on its own vertex) spans no
+                // triangle. Fanned, it adds `cross(v, v)`, which the fused
+                // cross product leaves as a rounding residue of either sign
+                // instead of zero: a shell of full-turn walls and annuli,
+                // every face with fewer than three distinct corners, then
+                // read 1e-17 instead of the exact zero `perform_areas` files
+                // as a lump (#2376). Only those triangles are left out; the
+                // corner list, and so the normal probe below, stay as they
+                // are, so a face without repeated corners reads bit for bit
+                // as before.
+                if pair[0] == pair[1] {
+                    continue;
+                }
                 let triangle = (pair[0] - *anchor).cross(pair[1] - *anchor) * 0.5;
                 polygon += triangle;
                 fan.area += triangle.length();
@@ -8106,6 +8120,113 @@ mod tests {
             }
         }
     }
+
+    /// #2376: a frustum's wall runs from one rim up its seam to the other
+    /// and back down, corners `L, L, T, T`. Its seam leans, so the fused
+    /// `cross(T − L, T − L)` of the repeated top corner is a rounding residue
+    /// rather than zero, and a shell of such faces read a few 1e-17 of
+    /// either sign. A face with fewer than three distinct corners adds
+    /// nothing to the fan, wherever the shell lies and wherever its wire
+    /// starts.
+    #[test]
+    fn a_frustum_reads_exactly_zero_in_the_corner_fan() {
+        for apex in [
+            Point3::new(0.0, 0.0, -4.52),
+            Point3::new(1e3, -250.0, 75.0),
+            Point3::new(-3.7, 1e4, 0.3),
+            Point3::new(2.5e5, 2.5e5, 2.5e5),
+        ] {
+            for turn in 0..4 {
+                for inward in [false, true] {
+                    let mut topo = Topology::new();
+                    let shell = cone_shell(&mut topo, apex, 0.785, (6.4, 9.9), inward, turn);
+                    let fan = corner_fan(&topo, &shell);
+                    assert_eq!(
+                        fan.volume.to_bits(),
+                        0.0_f64.to_bits(),
+                        "apex {apex:?}, turn {turn}, inward {inward}: {}",
+                        fan.volume
+                    );
+                    assert_eq!(fan.vector_area, Vec3::new(0.0, 0.0, 0.0));
+                }
+            }
+        }
+    }
+
+    /// #2377 review: only the triangles a repeated corner spans leave the
+    /// fan. The corner list, and with it the point the face's normal is
+    /// probed at, stay as they were, so a face whose wire repeats a corner
+    /// but still spans an area reads as on `beec9c992`, bit for bit.
+    ///
+    /// The wall of a unit cylinder from `z = 0` to `z = 1`, carried up to
+    /// `z = 2` where the rim angle is within `acos(−0.9)` of its seam:
+    /// corners `P0, P0, T0, B2, B1, A1, A2, T0`. Collapsing the repeated
+    /// `P0` moved the normal probe across the axis and turned the fan over.
+    #[test]
+    fn a_notched_wall_keeps_its_corner_fan_reading() {
+        use remus_math::curves::Circle3D;
+        use remus_math::surfaces::CylindricalSurface;
+        use remus_topology::{edge::Edge, vertex::Vertex, wire::Wire};
+
+        let mut topo = Topology::new();
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let circle = |z: f64| Circle3D::new(Point3::new(0.0, 0.0, z), axis, 1.0).unwrap();
+        let notch = (-0.9_f64).acos();
+        let mut vertex = |p: Point3| topo.add_vertex(Vertex::new(p, MERGE_TOL));
+        let p0 = vertex(circle(0.0).evaluate(0.0));
+        let t0 = vertex(circle(2.0).evaluate(0.0));
+        let a2 = vertex(circle(2.0).evaluate(notch));
+        let a1 = vertex(circle(1.0).evaluate(notch));
+        let b1 = vertex(circle(1.0).evaluate(TAU - notch));
+        let b2 = vertex(circle(2.0).evaluate(TAU - notch));
+        let mut edge = |start, end, curve, trim: (f64, f64)| {
+            let mut edge = Edge::new(start, end, curve);
+            edge.set_trim(Some(trim));
+            topo.add_edge(edge)
+        };
+        let rim = edge(p0, p0, EdgeCurve::Circle(circle(0.0)), (0.0, TAU));
+        let seam = edge(p0, t0, EdgeCurve::Line, (0.0, 1.0));
+        let right = edge(b2, t0, EdgeCurve::Circle(circle(2.0)), (TAU - notch, TAU));
+        let down = edge(b2, b1, EdgeCurve::Line, (0.0, 1.0));
+        let floor = edge(a1, b1, EdgeCurve::Circle(circle(1.0)), (notch, TAU - notch));
+        let up = edge(a1, a2, EdgeCurve::Line, (0.0, 1.0));
+        let left = edge(t0, a2, EdgeCurve::Circle(circle(2.0)), (0.0, notch));
+        let wire = topo.add_wire(
+            Wire::new(
+                vec![
+                    OrientedEdge::new(rim, true),
+                    OrientedEdge::new(seam, true),
+                    OrientedEdge::new(right, false),
+                    OrientedEdge::new(down, true),
+                    OrientedEdge::new(floor, false),
+                    OrientedEdge::new(up, true),
+                    OrientedEdge::new(left, false),
+                    OrientedEdge::new(seam, false),
+                ],
+                true,
+            )
+            .unwrap(),
+        );
+        let wall = topo.add_face(Face::new(
+            wire,
+            vec![],
+            FaceSurface::Cylinder(
+                CylindricalSurface::new(Point3::new(0.0, 0.0, 0.0), axis, 1.0).unwrap(),
+            ),
+        ));
+
+        let fan = corner_fan(&topo, &[wall]);
+        assert_eq!(
+            fan.volume.to_bits(),
+            NOTCHED_WALL_FAN_BITS,
+            "{} ({:#x})",
+            fan.volume,
+            fan.volume.to_bits()
+        );
+    }
+
+    /// The notched wall's corner-fan volume on `beec9c992`.
+    const NOTCHED_WALL_FAN_BITS: u64 = 0x3fd2_9914_7c26_b990;
 
     /// Only a closed shell has an orientation to read. A lone inward wall
     /// (what a thin-lens selection can leave beside the body) reads inward

@@ -23,8 +23,8 @@
 //! radii, the fillet must build the same faces as with the seam at the
 //! corner, enclose the same material, validate and tessellate closed, keep
 //! a face record that reads from the input's faces (each built face naming
-//! only the boss pieces its run borders), leave no more solids behind than
-//! the seam-at-corner build does, and leave the input as it was.
+//! only the boss pieces its run borders), leave no solids from a refused
+//! attempt and leave the input as it was.
 //!
 //! The merged-boss retry must not widen a selection: one that stops partway
 //! along the cut top arc stays refused, as does one whose blend keeps no
@@ -37,7 +37,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
 use remus_math::mat::Mat4;
 use remus_math::vec::Point3;
-use remus_operations::blend_ops::fillet_cascade;
+use remus_operations::OperationsError;
+use remus_operations::blend_ops::{BlendError, fillet_cascade};
 use remus_operations::boolean::{BooleanOp, boolean};
 use remus_operations::measure::solid_volume;
 use remus_operations::primitives::{make_box, make_cylinder};
@@ -264,8 +265,6 @@ struct Built {
     census: BTreeMap<&'static str, usize>,
     volume: f64,
     inside: Vec<Option<bool>>,
-    /// Solids the fillet left live besides the inputs.
-    left_live: usize,
     /// Wires the fillet left live with no face holding them.
     standalone_wires: usize,
     /// Once every solid is deleted: faces and wires left, and edges and
@@ -282,11 +281,20 @@ fn build(seam_deg: f64, radius: f64) -> Built {
     let edges = selection(&topo, input);
     let adjacency = AdjacencyIndex::build(&topo, input).unwrap();
     let live_before = live_solids(&topo);
+    let whole_boss = census(&topo, input)["cylinder"] == 1;
 
     let result = fillet_cascade(&mut topo, input, &edges, radius)
         .unwrap_or_else(|error| panic!("{label}: {error:?}"));
     let solid = result.solid;
-    let left_live = live_solids(&topo) - live_before;
+    // On a whole boss both steps commit (seam and corner). On a split
+    // boss the first attempt refuses and must leave nothing behind. The
+    // merged-boss retry retires its own intermediates and keeps one result.
+    let added = if whole_boss { 2 } else { 1 };
+    assert_eq!(
+        live_solids(&topo),
+        live_before + added,
+        "{label}: live solids"
+    );
 
     // The input is untouched.
     assert_eq!(
@@ -392,7 +400,6 @@ fn build(seam_deg: f64, radius: f64) -> Built {
         census,
         volume,
         inside,
-        left_live,
         standalone_wires,
         left_after_delete,
     }
@@ -410,10 +417,6 @@ fn boss_corner_builds_the_same_wherever_the_seam_lies() {
             let label = format!("seam {seam_deg}°, R{radius}");
             let built = build(seam_deg, radius);
             assert_eq!(built.census, reference.census, "{label}: census");
-            assert_eq!(
-                built.left_live, reference.left_live,
-                "{label}: solids left live"
-            );
             assert_eq!(
                 built.standalone_wires, reference.standalone_wires,
                 "{label}: standalone wires left live"
@@ -445,13 +448,40 @@ fn boss_corner_builds_the_same_wherever_the_seam_lies() {
     }
 }
 
+/// Which arc pieces a selection keeps, by their end angles.
+type KeepPiece = fn(f64, f64) -> bool;
+
+fn live_counts(topo: &Topology) -> [usize; 9] {
+    [
+        live_solids(topo),
+        topo.num_shells(),
+        topo.num_faces(),
+        topo.num_wires(),
+        topo.num_edges(),
+        topo.num_vertices(),
+        topo.num_loops(),
+        topo.num_coedges(),
+        topo.num_pcurves(),
+    ]
+}
+
+fn live_bodies(topo: &Topology) -> Vec<(SolidId, Vec<FaceId>, u64)> {
+    topo.solids()
+        .iter()
+        .map(|(id, _)| {
+            let faces = solid_faces(topo, id).unwrap();
+            let volume = solid_volume(topo, id, 0.01).unwrap();
+            (id, faces, volume.to_bits())
+        })
+        .collect()
+}
+
 /// A selection that stops partway along the cut top arc (through 60° but
 /// not the piece beyond, or skipping the piece from 30° to 60°) stays
 /// refused: on the merged boss the band would run on over the pieces left
 /// out, rounding edges nobody selected.
-/// Which arc pieces a selection keeps, by their end angles.
-type KeepPiece = fn(f64, f64) -> bool;
-
+/// A first step can succeed before a later one refuses (#2356). Repeating
+/// the request must preserve both operands, the fuse and journal continuity.
 #[test]
 fn a_partial_arc_selection_stays_refused() {
     let partial: [(&str, KeepPiece); 2] = [
@@ -463,21 +493,69 @@ fn a_partial_arc_selection_stays_refused() {
     for (label, keep) in partial {
         let mut topo = Topology::new();
         let input = body(&mut topo, 30.0);
-        let input_faces = solid_faces(&topo, input).unwrap();
-        let all = arc_pieces(&topo, input).len();
+        let complete = selection(&topo, input);
         let edges = selection_keeping(&topo, input, keep);
-        assert!(edges.len() - 2 < all, "{label}: selects the whole arc");
-        assert!(
-            fillet_cascade(&mut topo, input, &edges, 1.0).is_err(),
-            "{label}: built over arc pieces it was not given"
-        );
         assert_eq!(
-            solid_faces(&topo, input).unwrap(),
-            input_faces,
-            "{label}: input faces"
+            edges.len() + 1,
+            complete.len(),
+            "{label}: omit one arc piece"
         );
-        assert_no_strays(&mut topo, label);
+        assert_eq!(live_solids(&topo), 3, "{label}: both operands and the fuse");
+        assert_atomic_refusal(&mut topo, input, &edges, label);
+
+        // The original handles still support a complete fillet after both refusals.
+        let result = fillet_cascade(&mut topo, input, &complete, 1.0).unwrap();
+        assert_eq!(live_solids(&topo), 4, "{label}: inputs and result");
+        assert_ne!(result.solid, input);
+        assert_eq!(result.succeeded, complete);
+        assert!(validate_solid(&topo, result.solid).unwrap().is_valid());
     }
+}
+
+/// The boss blend can finish, but the added tab is too small for R1.
+/// Exhausting retries on its edge must also discard the completed steps.
+#[test]
+fn exhausted_step_retries_roll_back_earlier_blends() {
+    let mut topo = Topology::new();
+    let boss = body(&mut topo, 0.0);
+    let tab = make_box(&mut topo, 1.0, 0.5, 0.5).unwrap();
+    transform_solid(&mut topo, tab, &Mat4::translation(29.5, 8.0, 10.0)).unwrap();
+    let input = boolean(&mut topo, BooleanOp::Fuse, boss, tab).unwrap();
+    let mut edges = selection(&topo, input);
+    edges.push(edge_between(
+        &topo,
+        input,
+        Point3::new(30.5, 8.0, 10.0),
+        Point3::new(30.5, 8.0, 10.5),
+    ));
+    assert_eq!(live_solids(&topo), 5);
+    assert_atomic_refusal(&mut topo, input, &edges, "exhausted retries");
+}
+
+fn assert_atomic_refusal(topo: &mut Topology, input: SolidId, edges: &[EdgeId], label: &str) {
+    let pending = topo.journal_begin("fuse");
+    topo.journal_record_barrier(pending, Vec::new());
+    let journal = topo.journal().entries().to_vec();
+    let ticks = topo.mutation_ticks();
+    let before = live_counts(topo);
+    let inputs = live_bodies(topo);
+    for _ in 0..2 {
+        let Err(error) = fillet_cascade(topo, input, edges, 1.0) else {
+            panic!("{label}: unexpected fillet success");
+        };
+        assert!(
+            matches!(
+                error,
+                OperationsError::Blend(BlendError::UnsupportedVertexBlend { .. })
+            ),
+            "{label}: {error:?}"
+        );
+        assert_eq!(live_counts(topo), before, "{label}: live entities");
+        assert_eq!(topo.journal().entries(), journal, "{label}: journal");
+        assert_eq!(topo.mutation_ticks(), ticks, "{label}: journal continuity");
+        assert_eq!(live_bodies(topo), inputs, "{label}: input bodies");
+    }
+    assert_no_strays(&mut topo.clone(), label);
 }
 
 /// A refused selection leaves no wire without a face, and once every solid
