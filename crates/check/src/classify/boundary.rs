@@ -1180,7 +1180,7 @@ fn count_sphere_cap_crossings_with_trim(
 }
 
 mod cylinder_cap_band;
-pub(super) use cylinder_cap_band::elliptic_fallback_faces;
+pub(super) use cylinder_cap_band::{EllipticTrim, elliptic_trim_modes};
 /// Outward arithmetic for the qualified great-circle trim predicate.
 /// Unknown/overflowed arithmetic never decides a containment sign.
 mod sphere_arcs;
@@ -2333,7 +2333,15 @@ pub fn count_face_ray_crossings(
     origin: Point3,
     direction: Vec3,
 ) -> Result<u32, CheckError> {
-    count_face_ray_crossings_cached(topo, face_id, None, None, origin, direction, true)
+    count_face_ray_crossings_cached(
+        topo,
+        face_id,
+        None,
+        None,
+        origin,
+        direction,
+        EllipticTrim::Independent,
+    )
 }
 
 /// Count a face's crossings with optional prepared trim data and cache.
@@ -2348,7 +2356,7 @@ pub fn count_face_ray_crossings_cached(
     cache: Option<&FaceCache>,
     origin: Point3,
     direction: Vec3,
-    exact_elliptic_trims: bool,
+    elliptic_trim: EllipticTrim,
 ) -> Result<u32, CheckError> {
     let face = topo.face(face_id)?;
     match face.surface() {
@@ -2361,7 +2369,7 @@ pub fn count_face_ray_crossings_cached(
             direction,
             *normal,
             *d,
-            exact_elliptic_trims,
+            elliptic_trim,
         ),
         FaceSurface::Cylinder(cyl) => {
             let hits = ray_surface::ray_cylinder(origin, direction, cyl);
@@ -2373,7 +2381,7 @@ pub fn count_face_ray_crossings_cached(
                     cache,
                     points,
                     cyl,
-                    exact_elliptic_trims,
+                    elliptic_trim != EllipticTrim::Sampled,
                 )
             })
         }
@@ -2587,37 +2595,48 @@ fn exact_plane_trim_for(
 /// their sagitta, so a ray in that band can miss the cap while
 /// crossing the exact wall.
 ///
-/// `None` when the face is straight-edged or the exact test declines (another
-/// curve kind, or an event it cannot resolve); the caller then keeps the
-/// polygon.
+/// Use the polygon for straight edges or an unsupported trim. When a cap
+/// is using its exact elliptical trim, an unresolved event abstains for
+/// the whole ray so the cylindrical wall cannot vote on a different rim.
 fn exact_plane_trim(
     topo: &Topology,
     face_id: FaceId,
     cache: Option<&FaceCache>,
     hit: Point3,
     normal: Vec3,
-    exact_elliptic_trims: bool,
+    elliptic_trim: EllipticTrim,
 ) -> Result<Option<bool>, CheckError> {
-    let contains = |trim: &PlanarTrim| {
-        if !exact_elliptic_trims && trim.has_complete_ellipse() {
-            return None;
-        }
-        trim.contains(hit).ok()
+    let owned;
+    let trim = if let Some(cache) = cache {
+        let cached = if let Some(trim) = cache.plane_trim.get() {
+            trim
+        } else {
+            let trim = exact_plane_trim_for(topo, face_id, normal)?;
+            cache.plane_trim.get_or_init(|| trim)
+        };
+        cached.as_ref()
+    } else {
+        owned = exact_plane_trim_for(topo, face_id, normal)?;
+        owned.as_ref()
     };
-    Ok(match cache {
-        Some(cache) => {
-            let trim = if let Some(trim) = cache.plane_trim.get() {
-                trim
-            } else {
-                let trim = exact_plane_trim_for(topo, face_id, normal)?;
-                cache.plane_trim.get_or_init(|| trim)
-            };
-            trim.as_ref().and_then(contains)
-        }
-        None => exact_plane_trim_for(topo, face_id, normal)?
-            .as_ref()
-            .and_then(contains),
-    })
+    let Some(trim) = trim else {
+        return Ok(None);
+    };
+    if elliptic_trim == EllipticTrim::Sampled && trim.has_complete_ellipse() {
+        return Ok(None);
+    }
+    if elliptic_trim == EllipticTrim::PairedCap {
+        return trim
+            .contains_cylinder_cap(hit)
+            .map(Some)
+            .map_err(|error| match error {
+                CheckError::DistanceFailed(_) => {
+                    CheckError::ClassificationFailed(super::ELLIPTIC_CAP_RAY_GRAZE.into())
+                }
+                other => other,
+            });
+    }
+    Ok(trim.contains(hit).ok())
 }
 
 /// Ray-plane intersection with point-in-polygon boundary test.
@@ -2636,7 +2655,7 @@ fn ray_plane_crossings_with_trim(
     direction: Vec3,
     normal: Vec3,
     d: f64,
-    exact_elliptic_trims: bool,
+    elliptic_trim: EllipticTrim,
 ) -> Result<u32, CheckError> {
     let t = match ray_surface::ray_plane(origin, direction, normal, d) {
         Some(t) => t,
@@ -2644,8 +2663,7 @@ fn ray_plane_crossings_with_trim(
     };
 
     let hit = origin + direction * t;
-    if let Some(inside) = exact_plane_trim(topo, face_id, cache, hit, normal, exact_elliptic_trims)?
-    {
+    if let Some(inside) = exact_plane_trim(topo, face_id, cache, hit, normal, elliptic_trim)? {
         return Ok(u32::from(inside));
     }
     if let Some(cached) = trim {
@@ -3356,7 +3374,7 @@ mod spherical_triangle_tests {
                             Some(&cache),
                             origin,
                             -q,
-                            true,
+                            EllipticTrim::Independent,
                         )
                         .unwrap(),
                         expected

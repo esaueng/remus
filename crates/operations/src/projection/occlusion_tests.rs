@@ -638,8 +638,7 @@ fn tilted_cap_and_wall_share_the_fallback_when_band_qualification_declines() {
     let y = 9.99999 * sin;
     let crossing = Point3::new(x, y, 20.0 + slope * y);
     let direction = Vec3::new(cos, sin, -1.0).normalize().unwrap();
-    for (translation, seam_error, expected) in [(3000.0, 0.0, 2), (1e8, 0.0, 0), (3000.0, 1e-6, 0)]
-    {
+    for (translation, seam_error, expected) in [(3000.0, 0.0, 2), (1e8, 0.0, 2), (1e8, 1e-6, 0)] {
         let pose = Mat4::translation(translation, 0.0, 0.0);
         let mut topo = Topology::new();
         let solid = tilted_cylinder(&mut topo, slope, pose);
@@ -678,4 +677,213 @@ fn tilted_cap_and_wall_share_the_fallback_when_band_qualification_declines() {
             1
         );
     }
+}
+
+#[test]
+fn rounded_plate_with_tilted_bores_classifies_both_sides_of_the_rims() {
+    use remus_check::classify::{
+        ClassificationCache, ClassifyOptions, PointClassification, PreparedSolid, classify_point,
+    };
+    use remus_topology::face::FaceSurface;
+
+    let (sin, cos) = 0.4_f64.sin_cos();
+    let options = ClassifyOptions {
+        tolerance: 1e-7,
+        ..ClassifyOptions::default()
+    };
+    let mut counts = Vec::new();
+    for (pose, holes) in [
+        (Mat4::translation(0.0, 0.0, 0.0), &[(20.0, 20.0)][..]),
+        (
+            Mat4::translation(3000.0, -1000.0, 700.0)
+                * Mat4::rotation_z(0.7)
+                * Mat4::rotation_x(0.4),
+            &[(20.0, 20.0), (8.0, 26.0)],
+        ),
+    ] {
+        let mut topo = Topology::new();
+        let block = make_box(&mut topo, 40.0, 40.0, 10.0).unwrap();
+        let end = cylinder(&mut topo, 20.0, 10.0, 40.0, 20.0, 0.0);
+        let mut plate = boolean(&mut topo, BooleanOp::Fuse, block, end).unwrap();
+        for &(cx, cy) in holes {
+            let bore = make_cylinder(&mut topo, 3.0, 40.0).unwrap();
+            let drill = Mat4::translation(cx, cy, -10.0) * Mat4::rotation_x(0.4);
+            transform_solid(&mut topo, bore, &drill).unwrap();
+            plate = boolean(&mut topo, BooleanOp::Cut, plate, bore).unwrap();
+        }
+        crate::heal::unify_faces(&mut topo, plate).unwrap();
+        let faces = remus_topology::explorer::solid_faces(&topo, plate).unwrap();
+        let mut caps = 0;
+        for face in faces {
+            let face = topo.face(face).unwrap();
+            if !matches!(face.surface(), FaceSurface::Plane { .. })
+                || face.inner_wires().len() != holes.len()
+            {
+                continue;
+            }
+            let outline = topo.wire(face.outer_wire()).unwrap();
+            assert!(
+                outline
+                    .edges()
+                    .iter()
+                    .any(|e| matches!(topo.edge(e.edge()).unwrap().curve(), EdgeCurve::Circle(_)))
+            );
+            assert!(
+                outline
+                    .edges()
+                    .iter()
+                    .any(|e| matches!(topo.edge(e.edge()).unwrap().curve(), EdgeCurve::Line))
+            );
+            for &hole in face.inner_wires() {
+                assert!(topo.wire(hole).unwrap().edges().iter().all(|e| matches!(
+                    topo.edge(e.edge()).unwrap().curve(),
+                    EdgeCurve::Ellipse(_)
+                )));
+            }
+            caps += 1;
+        }
+        assert_eq!(
+            caps, 2,
+            "expected two planar annuli with elliptical holes, pose {pose:?}"
+        );
+        transform_solid(&mut topo, plate, &pose).unwrap();
+        let prepared = PreparedSolid::prepare(&topo, plate).unwrap();
+        let mut cache = ClassificationCache::new();
+        if holes.len() == 1 {
+            // This cap's in-plane ray meets a circular arc endpoint.
+            // The raw crossing must abstain as a whole.
+            let origin = Point3::new(40.0, 20.0, 11.0);
+            let direction = Vec3::new(0.0, 0.0, -1.0);
+            for result in [
+                prepared.count_ray_crossings(origin, direction),
+                prepared.count_ray_crossings_unfiltered(origin, direction),
+            ] {
+                assert!(
+                    matches!(
+                        result,
+                        Err(remus_check::CheckError::ClassificationFailed(_))
+                    ),
+                    "{result:?}"
+                );
+            }
+        }
+        let mut wrong = 0;
+        for &(cx, cy) in holes {
+            for azimuth in 0..256 {
+                let (s, c) = (f64::from(azimuth) * std::f64::consts::TAU / 256.0).sin_cos();
+                for radius in [2.999, 2.9995, 3.0005, 3.001] {
+                    for z in [-0.004, 0.004, 9.996, 10.004] {
+                        let x = cx + radius * c;
+                        let y = cy + (radius * s - (z + 10.0) * sin) / cos;
+                        let point = pose.mul_point(Point3::new(x, y, z));
+                        let expected = if radius > 3.0 && (0.0..10.0).contains(&z) {
+                            PointClassification::Inside
+                        } else {
+                            PointClassification::Outside
+                        };
+                        let actual = prepared.classify_point(point, &options).unwrap();
+                        wrong += usize::from(actual != expected);
+                        if azimuth % 32 == 0 {
+                            assert_eq!(
+                                classify_point(&topo, plate, point, &options).unwrap(),
+                                actual
+                            );
+                            assert_eq!(
+                                cache.classify_point(&topo, plate, point, &options).unwrap(),
+                                actual
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // The rounded end contributes material past the box. Its tangent
+        // line extends outside the plate beyond the circular outline.
+        for (x, y, expected) in [
+            (59.0, 20.0, PointClassification::Inside),
+            (59.0, 29.0, PointClassification::Outside),
+            (60.01, 20.0, PointClassification::Outside),
+        ] {
+            let point = pose.mul_point(Point3::new(x, y, 5.0));
+            assert_eq!(prepared.classify_point(point, &options).unwrap(), expected);
+            assert_eq!(
+                classify_point(&topo, plate, point, &options).unwrap(),
+                expected
+            );
+            assert_eq!(
+                cache.classify_point(&topo, plate, point, &options).unwrap(),
+                expected
+            );
+        }
+        counts.push(wrong);
+    }
+    assert_eq!(counts, [0, 0]);
+}
+
+#[test]
+fn far_translated_tilted_cylinder_preserves_rim_classification_and_real_crossings() {
+    use remus_check::classify::{
+        ClassificationCache, ClassifyOptions, PointClassification, PreparedSolid, classify_point,
+    };
+
+    let pose = Mat4::translation(1e8, 0.0, 0.0);
+    let options = ClassifyOptions {
+        tolerance: 1e-7,
+        ..ClassifyOptions::default()
+    };
+    let mut counts = Vec::new();
+    for slope in [0.5, 0.2] {
+        let mut topo = Topology::new();
+        let solid = tilted_cylinder(&mut topo, slope, pose);
+        let prepared = PreparedSolid::prepare(&topo, solid).unwrap();
+        let mut cache = ClassificationCache::new();
+        let mut wrong = 0;
+        for azimuth in 0..256 {
+            let (s, c) = (f64::from(azimuth) * std::f64::consts::TAU / 256.0).sin_cos();
+            for radius in [9.999, 9.9995, 10.0005] {
+                let (x, y) = (radius * c, radius * s);
+                for dz in [-0.004, 0.004] {
+                    let point = pose.mul_point(Point3::new(x, y, 20.0 + slope * y + dz));
+                    let expected = if radius < 10.0 && dz < 0.0 {
+                        PointClassification::Inside
+                    } else {
+                        PointClassification::Outside
+                    };
+                    let actual = prepared.classify_point(point, &options).unwrap();
+                    wrong += usize::from(actual != expected);
+                    if azimuth % 32 == 0 {
+                        assert_eq!(
+                            classify_point(&topo, solid, point, &options).unwrap(),
+                            actual
+                        );
+                        assert_eq!(
+                            cache.classify_point(&topo, solid, point, &options).unwrap(),
+                            actual
+                        );
+                    }
+                }
+            }
+        }
+        let mut crossings = Vec::new();
+        // The ray enters the cap and leaves through the cylindrical wall
+        // just inside the sagitta of the sampled rim.
+        for (s, c) in [0.123_f64.sin_cos(), 1.437_f64.sin_cos()] {
+            let (x, y) = (9.99999 * c, 9.99999 * s);
+            let hit = Point3::new(x, y, 20.0 + slope * y);
+            let direction = Vec3::new(c, s, -1.0).normalize().unwrap();
+            for direction in [direction, -direction] {
+                let origin = pose.mul_point(hit - direction * 0.01);
+                let count = prepared.count_ray_crossings(origin, direction).unwrap();
+                assert_eq!(
+                    prepared
+                        .count_ray_crossings_unfiltered(origin, direction)
+                        .unwrap(),
+                    count
+                );
+                crossings.push(count);
+            }
+        }
+        counts.push((wrong, crossings));
+    }
+    assert_eq!(counts, [(0, vec![2; 4]), (0, vec![2; 4])]);
 }

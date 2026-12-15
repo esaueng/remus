@@ -613,10 +613,13 @@ impl PreparedSolid<'_> {
                 skipped();
                 continue;
             }
-            let exact_elliptic_trims = self.skeleton.exact_elliptic_trims(prepared.fid);
+            let elliptic_trim = self.skeleton.elliptic_trim(prepared.fid);
             // The memo keys on face and ray. Another solid can qualify
             // this same face against different incident walls and caps.
-            let memo = self.crossing_memo.as_ref().filter(|_| exact_elliptic_trims);
+            let memo = self
+                .crossing_memo
+                .as_ref()
+                .filter(|_| elliptic_trim == super::boundary::EllipticTrim::Independent);
             if let Some(count) =
                 memo.and_then(|memo| memo.crossings(prepared.fid, origin, direction))
             {
@@ -637,7 +640,7 @@ impl PreparedSolid<'_> {
                 Some(&prepared.cache),
                 origin,
                 direction,
-                exact_elliptic_trims,
+                elliptic_trim,
             )?;
             if let Some(memo) = memo {
                 memo.record(prepared.fid, origin, direction, count);
@@ -678,7 +681,7 @@ impl PreparedSolid<'_> {
                 Some(&prepared.cache),
                 origin,
                 direction,
-                self.skeleton.exact_elliptic_trims(prepared.fid),
+                self.skeleton.elliptic_trim(prepared.fid),
             )?;
         }
         Ok(crossings)
@@ -904,7 +907,7 @@ mod tests {
             Some(&super::super::boundary::FaceCache::default()),
             origin,
             direction,
-            true,
+            super::super::boundary::EllipticTrim::Independent,
         )
         .unwrap_err();
         let oneshot_err =

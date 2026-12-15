@@ -67,20 +67,27 @@ function assertBossCapTransitions(kernel) {
   }
 }
 
+function translatedTiltPose() {
+  const cz = Math.cos(0.7);
+  const sz = Math.sin(0.7);
+  const cx = Math.cos(0.4);
+  const sx = Math.sin(0.4);
+  return {
+    origin: [3000, -1000, 700],
+    rows: [[cz, -sz * cx, sz * sx], [sz, cz * cx, -cz * sx], [0, sx, cx]],
+  };
+}
+
 function assertTiltedCapVisibility(kernel) {
   function unit([x, y, z]) {
     const length = Math.hypot(x, y, z);
     return [x / length, y / length, z / length];
   }
-  const cz = Math.cos(0.7);
-  const sz = Math.sin(0.7);
-  const cx = Math.cos(0.4);
-  const sx = Math.sin(0.4);
   const cy = Math.cos(1.1);
   const sy = Math.sin(1.1);
   const poses = [
     { origin: [0, 0, 0], rows: [[1, 0, 0], [0, 1, 0], [0, 0, 1]] },
-    { origin: [3000, -1000, 700], rows: [[cz, -sz * cx, sz * sx], [sz, cz * cx, -cz * sx], [0, sx, cx]] },
+    translatedTiltPose(),
     { origin: [-2e5, 1e5, 3e4], rows: [[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]] },
   ];
   for (const slope of [0.5, 0.2]) {
@@ -138,6 +145,50 @@ function assertTiltedCapVisibility(kernel) {
         }
         assert.ok(visible > 20);
         assert.equal(hidden > 20, d[2] > 0);
+      }
+    }
+  }
+}
+
+function assertCapClassification(kernel) {
+  const s = Math.sin(0.4);
+  const c = Math.cos(0.4);
+  const blank = kernel.fuse(kernel.makeBox(40, 40, 10), cylinder(kernel, 20, 10, 40, 20, 0));
+  const drill = transform(kernel, kernel.makeCylinder(3, 40), [
+    1, 0, 0, 20, 0, c, -s, 20, 0, s, c, -10, 0, 0, 0, 1,
+  ]);
+  const plate = kernel.cut(blank, drill);
+  kernel.unifyFaces(plate);
+  assert.ok(Array.from(kernel.getSolidEdges(plate))
+    .filter((edge) => kernel.getEdgeCurveType(edge) === 'ELLIPSE').length >= 2);
+  const { origin, rows } = translatedTiltPose();
+  const placed = ([x, y, z]) => rows.map(([a, b, c], i) => origin[i] + a * x + b * y + c * z);
+  for (const move of [false, true]) {
+    if (move) transform(kernel, plate, [...rows.flatMap((row, i) => [...row, origin[i]]), 0, 0, 0, 1]);
+    for (let i = 0; i < 64; i++) {
+      const angle = 2 * Math.PI * i / 64;
+      for (const r of [2.9995, 3.0005]) {
+        for (const z of [-0.004, 0.004, 9.996, 10.004]) {
+          const p = [20 + r * Math.cos(angle), 20 + (r * Math.sin(angle) - (z + 10) * s) / c, z];
+          const expected = r > 3 && z > 0 && z < 10 ? 'inside' : 'outside';
+          assert.equal(kernel.classifyPoint(plate, ...(move ? placed(p) : p), 1e-7), expected);
+        }
+      }
+    }
+  }
+
+  for (const slope of [0.5, 0.2]) {
+    const [, solid] = kernel.split(kernel.makeCylinder(10, 40), 0, 0, 20, 0, -slope, 1);
+    transform(kernel, solid, [1, 0, 0, 1e8, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    for (let i = 0; i < 64; i++) {
+      const angle = 2 * Math.PI * i / 64;
+      for (const r of [9.9995, 10.0005]) {
+        const x = 1e8 + r * Math.cos(angle);
+        const y = r * Math.sin(angle);
+        for (const dz of [-0.004, 0.004]) {
+          const expected = r < 10 && dz < 0 ? 'inside' : 'outside';
+          assert.equal(kernel.classifyPoint(solid, x, y, 20 + slope * y + dz, 1e-7), expected);
+        }
       }
     }
   }
@@ -243,4 +294,5 @@ export function runCylindricalOcclusionPackaged({ RemusKernel }) {
   assertPipeIntersections(kernel);
   assertBossCapTransitions(kernel);
   assertTiltedCapVisibility(kernel);
+  assertCapClassification(kernel);
 }

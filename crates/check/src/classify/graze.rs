@@ -36,6 +36,7 @@ use remus_topology::Topology;
 use remus_topology::edge::{EdgeCurve, EdgeId};
 use remus_topology::face::FaceId;
 
+use super::boundary::EllipticTrim;
 use crate::CheckError;
 
 /// Chords per curved edge.
@@ -67,7 +68,7 @@ pub struct BoundarySkeleton {
     /// [`LINEAR_SCAN_MAX`] edges.
     bvh: Option<Bvh>,
     margin: f64,
-    elliptic_fallback_faces: Box<[FaceId]>,
+    elliptic_trim_modes: Box<[(FaceId, EllipticTrim)]>,
 }
 
 #[derive(Debug, Clone)]
@@ -231,8 +232,8 @@ impl BoundarySkeleton {
                 .collect();
             Bvh::build(&boxes)
         });
-        let elliptic_fallback_faces = if has_ellipse {
-            super::boundary::elliptic_fallback_faces(topo, faces)?
+        let elliptic_trim_modes = if has_ellipse {
+            super::boundary::elliptic_trim_modes(topo, faces)?
         } else {
             Vec::new()
         };
@@ -240,12 +241,16 @@ impl BoundarySkeleton {
             edges,
             bvh,
             margin,
-            elliptic_fallback_faces: elliptic_fallback_faces.into_boxed_slice(),
+            elliptic_trim_modes: elliptic_trim_modes.into_boxed_slice(),
         })
     }
 
-    pub fn exact_elliptic_trims(&self, face: FaceId) -> bool {
-        self.elliptic_fallback_faces.binary_search(&face).is_err()
+    pub fn elliptic_trim(&self, face: FaceId) -> EllipticTrim {
+        self.elliptic_trim_modes
+            .binary_search_by_key(&face, |(id, _)| *id)
+            .map_or(EllipticTrim::Independent, |index| {
+                self.elliptic_trim_modes[index].1
+            })
     }
 
     /// Whether the ray from `origin` along `direction` passes within the
@@ -364,9 +369,9 @@ impl BoundarySkeleton {
             .saturating_add(chord_bytes)
             .saturating_add(bvh_bytes)
             .saturating_add(
-                self.elliptic_fallback_faces
+                self.elliptic_trim_modes
                     .len()
-                    .saturating_mul(size_of::<FaceId>()),
+                    .saturating_mul(size_of::<(FaceId, EllipticTrim)>()),
             )
     }
 }

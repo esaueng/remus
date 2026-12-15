@@ -561,7 +561,7 @@ impl ClassifySource for CachedSource<'_> {
                 cache,
                 point,
                 direction,
-                self.entry.skeleton.exact_elliptic_trims(fid),
+                self.entry.skeleton.elliptic_trim(fid),
             )?;
         }
         Ok(crossings)

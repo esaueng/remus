@@ -98,8 +98,8 @@ impl PlanarTrim {
             .any(|boundary| matches!(boundary, TrimLoop::Ellipse(_)))
     }
 
-    /// All loops have a containment predicate that needs no per-ray
-    /// qualification of circular-arc events.
+    /// All loops have an algebraic containment predicate. A ray through an
+    /// unresolved circular-arc event must still abstain.
     pub(crate) fn supports_cylinder_cap(&self) -> bool {
         self.axes.is_some()
             && std::iter::once(&self.outer)
@@ -107,10 +107,16 @@ impl PlanarTrim {
                 .all(|boundary| match boundary {
                     TrimLoop::Circle(_) | TrimLoop::Ellipse(_) => true,
                     TrimLoop::Edges(edges) => {
-                        edges.len() >= 3
-                            && edges
-                                .iter()
-                                .all(|edge| matches!(edge, TrimEdge::Segment(..)))
+                        (edges.len() >= 3
+                            || (edges.len() == 2
+                                && edges.iter().any(|edge| matches!(edge, TrimEdge::Arc(..)))))
+                            && edges.iter().all(|edge| match edge {
+                                TrimEdge::Segment(..) => true,
+                                TrimEdge::Arc(circle, ..) => {
+                                    circle.amplitude.is_finite() && circle.amplitude > 0.0
+                                }
+                                TrimEdge::Refused(_) => false,
+                            })
                     }
                     TrimLoop::Refused(_) => false,
                 })
@@ -173,16 +179,28 @@ impl PlanarTrim {
     /// Refuses degenerate normals, unsupported trims, invalid edge
     /// domains, and ray events it cannot resolve exactly.
     pub fn contains(&self, point: Point3) -> Result<bool, CheckError> {
+        self.contains_with_arc_qualification(point, false)
+    }
+
+    pub(crate) fn contains_cylinder_cap(&self, point: Point3) -> Result<bool, CheckError> {
+        self.contains_with_arc_qualification(point, true)
+    }
+
+    fn contains_with_arc_qualification(
+        &self,
+        point: Point3,
+        qualify_arcs: bool,
+    ) -> Result<bool, CheckError> {
         let Some((x, y)) = self.axes else {
             remus_math::frame::Frame3::from_normal(point, self.normal)?;
             return Err(CheckError::DistanceFailed("degenerate plane normal".into()));
         };
-        if !loop_contains(&self.outer, point, x, y)? {
+        if !loop_contains(&self.outer, point, x, y, qualify_arcs)? {
             return Ok(false);
         }
         let mut in_holes = 0usize;
         for hole in &self.holes {
-            in_holes += usize::from(loop_contains(hole, point, x, y)?);
+            in_holes += usize::from(loop_contains(hole, point, x, y, qualify_arcs)?);
         }
         Ok(in_holes.is_multiple_of(2))
     }
@@ -383,7 +401,13 @@ pub fn complete_conic_cycle(
 /// Ray-parity membership in one loop, casting along `x` from `point` with
 /// `y` the in-plane normal of the ray.
 #[allow(clippy::too_many_lines, clippy::float_cmp)] // Exact half-open interval endpoints.
-fn loop_contains(trim: &TrimLoop, point: Point3, x: Vec3, y: Vec3) -> Result<bool, CheckError> {
+fn loop_contains(
+    trim: &TrimLoop,
+    point: Point3,
+    x: Vec3,
+    y: Vec3,
+    qualify_arcs: bool,
+) -> Result<bool, CheckError> {
     let edges = match trim {
         TrimLoop::Refused(deferred) => return Err(deferred.error()),
         TrimLoop::Circle(TrimCircle {
@@ -454,6 +478,24 @@ fn loop_contains(trim: &TrimLoop, point: Point3, x: Vec3, y: Vec3) -> Result<boo
                 let (cos_y, sin_y, amplitude, phase) = (*cos_y, *sin_y, *amplitude, *phase);
                 let center = circle.center() - point;
                 let ordinate = -center.dot(y) / amplitude;
+                let ordinate_scale = || {
+                    center.x().abs() * y.x().abs()
+                        + center.y().abs() * y.y().abs()
+                        + center.z().abs() * y.z().abs()
+                        + cos_y.abs()
+                        + sin_y.abs()
+                };
+                if qualify_arcs {
+                    let error = 64.0 * f64::EPSILON * (ordinate_scale() / amplitude);
+                    if !error.is_finite()
+                        || !ordinate.is_finite()
+                        || (ordinate.abs() - 1.0).abs() <= error
+                    {
+                        return Err(CheckError::DistanceFailed(
+                            "circular trim ray tangency is unresolved".into(),
+                        ));
+                    }
+                }
                 // A tangent contributes no parity change.
                 if ordinate.abs() >= 1.0 {
                     continue;
@@ -464,15 +506,10 @@ fn loop_contains(trim: &TrimLoop, point: Point3, x: Vec3, y: Vec3) -> Result<boo
                 // Refuse arithmetic-ambiguous partial-arc admission. This is
                 // an error enclosure, not a geometric endpoint snap: no
                 // uncertain ray event is promoted into a crossing.
-                let ordinate_scale = center.x().abs() * y.x().abs()
-                    + center.y().abs() * y.y().abs()
-                    + center.z().abs() * y.z().abs()
-                    + cos_y.abs()
-                    + sin_y.abs();
                 let angle_roundoff = 64.0
                     * f64::EPSILON
                     * (lo.abs().max(hi.abs()).max(period)
-                        + (ordinate_scale / amplitude) / (1.0 - ordinate * ordinate).sqrt());
+                        + (ordinate_scale() / amplitude) / (1.0 - ordinate * ordinate).sqrt());
                 if !angle_roundoff.is_finite() || angle_roundoff >= period / 4.0 {
                     return Err(CheckError::DistanceFailed(
                         "circular trim ray-event admission is unresolved".into(),

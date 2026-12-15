@@ -98,9 +98,15 @@ pub fn classify_point(
 /// vote loop treats this one qualified error as an abstention and tries
 /// another ray.
 pub(crate) const NURBS_RAY_GRAZE: &str = "NURBS ray contact has unresolved crossing parity";
+pub(crate) const ELLIPTIC_CAP_RAY_GRAZE: &str = "elliptic cap trim has unresolved crossing parity";
 
 fn is_nurbs_ray_graze(error: &CheckError) -> bool {
     matches!(error, CheckError::ClassificationFailed(message) if message == NURBS_RAY_GRAZE)
+}
+
+fn is_unresolved_ray(error: &CheckError) -> bool {
+    is_nurbs_ray_graze(error)
+        || matches!(error, CheckError::ClassificationFailed(message) if message == ELLIPTIC_CAP_RAY_GRAZE)
 }
 
 /// Source of boundary and crossing answers for the shared vote loop.
@@ -192,7 +198,7 @@ pub(crate) fn classify_point_with_source(
         }
         let crossings = match source.count_crossings(point, dir) {
             Ok(crossings) => crossings,
-            Err(error) if is_nurbs_ray_graze(&error) => continue,
+            Err(error) if is_unresolved_ray(&error) => continue,
             Err(error) => return Err(error),
         };
         if crossings % 2 == 1 {
@@ -221,18 +227,21 @@ pub(crate) fn classify_point_with_source(
     }
     let mut base_inside = 0u32;
     let mut base_count = 0u32;
+    let mut unresolved = None;
     for dir in base_dirs {
         match source.count_crossings(point, dir) {
             Ok(crossings) => {
                 base_inside += crossings % 2;
                 base_count += 1;
             }
-            Err(error) if is_nurbs_ray_graze(&error) => {}
+            Err(error) if is_unresolved_ray(&error) => unresolved = Some(error),
             Err(error) => return Err(error),
         }
     }
     if base_count == 0 || 2 * base_inside == base_count {
-        return Err(CheckError::ClassificationFailed(NURBS_RAY_GRAZE.into()));
+        return Err(
+            unresolved.unwrap_or_else(|| CheckError::ClassificationFailed(NURBS_RAY_GRAZE.into()))
+        );
     }
     Ok(if 2 * base_inside > base_count {
         PointClassification::Inside
@@ -560,7 +569,7 @@ fn count_ray_crossings(
             None,
             origin,
             direction,
-            skeleton.exact_elliptic_trims(face),
+            skeleton.elliptic_trim(face),
         )?;
     }
     Ok(crossings)
