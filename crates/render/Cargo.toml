@@ -19,7 +19,7 @@ name = "remus-render"
 readme.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-version = "2026.2.19"
+version = "2026.3.0"
 
 [features]
 default = []

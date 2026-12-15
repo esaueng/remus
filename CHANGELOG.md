@@ -6,11 +6,32 @@ historical predecessor-line records, retained for provenance. The
 
 ## Unreleased
 
-## 2026.2.19 (release candidate)
+## 2026.3.0 (release candidate)
 
 This candidate supersedes the 2026.2.15 rehearsal. It targets all 15 Rust
 crates and both npm packages at the same version. Registry publication is
 pending. The cross-drill and STEP migration notes under 2026.2.15 still apply.
+
+### Migration from 2026.2.x
+
+* **Boss fillets (#2361).** Equal-radius boss corners now use a smooth,
+  tangent-continuous surface. The fit remains approximate. Add a case for
+  `BlendError::UnrecordedCorner` to exhaustive Rust matches. Rebuilding a
+  cap can return this error if the fitted corner's generating record is
+  missing or no longer matches. Preserve the optional `generator` array
+  on NURBS face surfaces in arena JSON if you need to edit the cap later.
+  STEP preserves the fitted surface but drops this record.
+* **Session snapshots (#2361).** Writers now emit format 2. Upgrade readers
+  before sharing new snapshots. The Rust decoder accepts formats 1 and 2
+  with a matching build identity. The WASM kernel rejects snapshots from
+  earlier builds with `build_mismatch`. Rebuild those sessions from
+  modeling history.
+* **Rust distance queries (#2389).** A point directly above the center of
+  a planar face bounded by a complete ellipse can now return its distance
+  to the face. Callers that used `DistanceFailed` to select a fallback
+  should use the returned distance on success.
+
+### Other fixes
 
 * **Exact cuts.** Subtracting a concentric sphere from a torus can leave
   a band that crosses the angular seam. The kernel now follows the band
