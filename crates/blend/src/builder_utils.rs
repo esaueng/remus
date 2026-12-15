@@ -1231,8 +1231,10 @@ pub fn rebuild_rim_wall(
 /// edges the wall uses twice (a periodic seam or a seam slit, which run
 /// across the band inside the material). Edge reaches are exact for lines,
 /// circles and ellipses; a positive-weight NURBS is read over its trim alone
-/// (its carrier may run on past the edge) and bounded by the control hulls
-/// of its Bézier pieces, refined by halving until the bound is within a
+/// (its carrier may run on past the edge, over spans of any width, which
+/// are never read) and bounded by the control hulls of its Bézier pieces,
+/// each cut from its knot span at the trim's own ends, however close they
+/// lie to a knot, and refined by halving until the bound is within a
 /// sixteenth of the band's rounding allowance of the curve's own reach
 /// ([`nurbs_axial_bounds`]), so they never understate; an edge whose reach
 /// cannot be bounded counts as reaching the rim. Edges are counted by
@@ -1297,8 +1299,8 @@ pub fn wall_band_obstruction(
 /// understated: exact for lines, circles and ellipses (endpoints and the
 /// arc's interior extremes); for a NURBS with positive weights, its trim's
 /// reach within `precision` ([`nurbs_axial_bounds`]), or its whole control
-/// hull when it stores no trim or the trim cannot be cut out; `None` for
-/// anything else.
+/// hull when it stores no trim or its knots, weights or trim cannot be
+/// read; `None` for anything else.
 fn edge_axial_bounds(
     topo: &Topology,
     edge: EdgeId,
@@ -1381,18 +1383,116 @@ fn edge_axial_bounds(
 /// Halvings [`nurbs_axial_bounds`] may make on one curve.
 const NURBS_REACH_SPLITS: usize = 256;
 
+/// Point blends and comparisons [`nurbs_axial_bounds`] may spend on one
+/// curve. A curve whose trimmed pieces cannot be cut out within it (a
+/// degree-1024 curve of more than three spans) is bounded by its whole
+/// control hull instead; halvings stop when what is left cannot pay for
+/// one.
+const NURBS_REACH_WORK: usize = 1 << 22;
+
+#[cfg(test)]
+thread_local! {
+    /// Work [`nurbs_axial_bounds`] spent on its last curve on this thread.
+    static NURBS_REACH_SPENT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A Bézier piece of a rational curve: homogeneous control points
+/// `(w·P, w)` over the piece's own chart `[0, 1]`.
+type HomogeneousPiece = Vec<[f64; 4]>;
+
+/// `(1 − α)·p + α·q`, coordinate by coordinate.
+fn mix(p: [f64; 4], q: [f64; 4], alpha: f64) -> [f64; 4] {
+    std::array::from_fn(|k| (1.0 - alpha) * p[k] + alpha * q[k])
+}
+
+/// The Bézier control points of `curve` over `[lo, hi]`, a part of its knot
+/// span `[knots[j], knots[j + 1]]` with `lo < hi`, in homogeneous form: the
+/// `m`-th is the blossom `f(lo, …, lo, hi, …, hi)` with `m` copies of `hi`.
+///
+/// Two of de Boor's triangles, `p (p + 1)` blends in all: the first, at
+/// `lo` on the span's own `p + 1` control points, leaves along its last
+/// diagonal `f(lo^(p − l), t_{j+1}, …, t_{j+l})` (`l = 0..=p`), the span's
+/// polygon with `lo` inserted `p` times; the second, at `hi` on that
+/// polygon, leaves `f(lo^(p − m), hi^m)` along its first diagonal.
+///
+/// No knot is inserted or compared: the blending factors are quotients of
+/// knot differences, each at least the span's width (the second's at least
+/// `hi − lo`), so the piece is cut at `lo` and `hi` themselves however close
+/// they lie to a knot or to each other, and the only error is rounding in
+/// the factors and sums.
+fn span_piece(curve: &NurbsCurve, j: usize, lo: f64, hi: f64) -> HomogeneousPiece {
+    let p = curve.degree();
+    let knots = curve.knots();
+    let mut d: Vec<[f64; 4]> = (j - p..=j)
+        .map(|i| {
+            let (q, w) = (curve.control_points()[i], curve.weights()[i]);
+            [w * q.x(), w * q.y(), w * q.z(), w]
+        })
+        .collect();
+    // De Boor at `lo`: level `r` keeps `d[l] = f(lo^r, t_{j-p+l+1}, …,
+    // t_{j+l-r})` for `l >= r`, so `d[p]` after level `r` is the polygon's
+    // point `p − r` (counted from `lo`'s end).
+    let mut polygon = vec![d[p]; p + 1];
+    for r in 1..=p {
+        for l in (r..=p).rev() {
+            let (t0, t1) = (knots[j - p + l], knots[j + 1 + l - r]);
+            let alpha = ((lo - t0) / (t1 - t0)).clamp(0.0, 1.0);
+            d[l] = mix(d[l - 1], d[l], alpha);
+        }
+        polygon[p - r] = d[p];
+    }
+    // De Boor at `hi` on `c_l = f(lo^(p − l), t_{j+1}, …, t_{j+l})`: level
+    // `r` makes `c_l = f(lo^(p − l), hi^r, t_{j+1}, …, t_{j+l-r})` for
+    // `l >= r`, its point `r` the piece's point `r`.
+    let mut piece = vec![polygon[0]; p + 1];
+    for r in 1..=p {
+        for l in (r..=p).rev() {
+            let t1 = knots[j + l - r + 1];
+            let alpha = ((hi - lo) / (t1 - lo)).clamp(0.0, 1.0);
+            polygon[l] = mix(polygon[l - 1], polygon[l], alpha);
+        }
+        piece[r] = polygon[r];
+    }
+    piece
+}
+
+/// The two halves of a Bézier piece, each over its own chart `[0, 1]`, by
+/// de Casteljau's triangle at the middle.
+fn halve(piece: &[[f64; 4]]) -> (HomogeneousPiece, HomogeneousPiece) {
+    let mut row = piece.to_vec();
+    let mut left = Vec::with_capacity(row.len());
+    let mut right = Vec::with_capacity(row.len());
+    left.push(row[0]);
+    right.push(row[row.len() - 1]);
+    while row.len() > 1 {
+        row = row
+            .windows(2)
+            .map(|pair| mix(pair[0], pair[1], 0.5))
+            .collect();
+        left.push(row[0]);
+        right.push(row[row.len() - 1]);
+    }
+    right.reverse();
+    (left, right)
+}
+
 /// The `(min, max)` of `axis · (C(t) − origin)` over `trim`, for a NURBS
 /// `C` with positive weights, never understated.
 ///
-/// The curve is cut to its trim and into Bézier pieces, each bounded by its
-/// control hull (positive weights keep every point of a piece in its hull).
-/// A piece whose hull reaches past the curve's best known value by more
-/// than `precision` is halved (its two end points, on the curve, update the
-/// best values) until none does or [`NURBS_REACH_SPLITS`] halvings are
-/// spent: the bound stays a hull bound, only looser. Rounding in the cut
-/// control points is covered by a pad relative to their magnitude. `None`
-/// when the trim leaves the curve's domain or a cut fails; the caller then
-/// bounds the whole carrier.
+/// Every knot span of nonzero width that meets the trim is read as one
+/// Bézier piece over exactly its part of the trim ([`span_piece`]), each
+/// bounded by its control hull (positive weights keep every point of a
+/// piece in its hull). Spans the trim does not reach are never read, however
+/// narrow, and a trim ending a hair short of a knot keeps that hair. A piece
+/// whose hull reaches past the curve's best known value by more than
+/// `precision` is halved on its own chart (its two end points, on the curve,
+/// update the best values) until none does or [`NURBS_REACH_SPLITS`]
+/// halvings are spent: the bound stays a hull bound, only looser. Rounding
+/// in the blending factors and cut control points moves them by a few units
+/// in the last place of the pieces' magnitude, covered by a pad relative to
+/// it. `None` when the curve's knots, weights or trim cannot be read, or
+/// its pieces cannot be cut out within [`NURBS_REACH_WORK`]; the caller
+/// then bounds the whole carrier.
 fn nurbs_axial_bounds(
     curve: &NurbsCurve,
     trim: (f64, f64),
@@ -1400,83 +1500,106 @@ fn nurbs_axial_bounds(
     axis: Vec3,
     precision: f64,
 ) -> Option<(f64, f64)> {
-    use remus_math::nurbs::{curve_split, curve_to_bezier_segments};
-
+    let p = curve.degree();
+    let knots = curve.knots();
+    let points = curve.control_points();
+    let n = points.len();
+    if p == 0
+        || curve.weights().len() != n
+        || knots.len() != n + p + 1
+        || knots.iter().any(|k| !k.is_finite())
+        || knots.windows(2).any(|pair| pair[0] > pair[1])
+    {
+        return None;
+    }
     let (d0, d1) = curve.domain();
     let (a, b) = trim;
     if !(a.is_finite() && b.is_finite() && d0 <= a && a < b && b <= d1) {
         return None;
     }
-    let cut = 1e-12 * (1.0 + d0.abs().max(d1.abs()));
-    let mut piece = curve.clone();
-    if a - d0 > cut {
-        piece = curve_split(&piece, a).ok()?.1;
+    // The spans the trim meets, by exact comparison with its ends.
+    let spans: Vec<usize> = (p..n)
+        .filter(|&j| knots[j] < knots[j + 1] && knots[j + 1] > a && knots[j] < b)
+        .collect();
+    // Work, counted in point blends and reads: the pieces' magnitude,
+    // cutting each out and reading its hull first, refused whole when it
+    // does not fit.
+    let cut = p.checked_mul(p + 1)?.checked_add(2 * (p + 1))?;
+    let mut spent = spans.len().checked_mul(cut)?;
+    #[cfg(test)]
+    NURBS_REACH_SPENT.with(|work| work.set(spent.min(NURBS_REACH_WORK + 1)));
+    if spent > NURBS_REACH_WORK {
+        return None;
     }
-    if d1 - b > cut {
-        piece = curve_split(&piece, b).ok()?.0;
-    }
-    let s = |p: Point3| axis.dot(p - origin);
-    let magnitude = curve
-        .control_points()
+    let magnitude = spans
         .iter()
-        .map(|&p| {
-            p.x()
+        .flat_map(|&j| &points[j - p..=j])
+        .map(|&q| {
+            q.x()
                 .abs()
-                .max(p.y().abs())
-                .max(p.z().abs())
-                .max((p - origin).length())
+                .max(q.y().abs())
+                .max(q.z().abs())
+                .max((q - origin).length())
         })
         .fold(0.0, f64::max);
     let pad = 1e-12 * (1.0 + magnitude);
     if !pad.is_finite() {
         return None;
     }
+    // A halving: one de Casteljau triangle and two hulls, after a scan of
+    // the pieces for the worst.
+    let halving = p * (p + 1) / 2 + 2 * (p + 1);
+    let s = |q: [f64; 4]| axis.dot(Point3::new(q[0] / q[3], q[1] / q[3], q[2] / q[3]) - origin);
     // A piece with its hull's reach along the axis.
-    let read = |c: NurbsCurve| -> Option<(NurbsCurve, f64, f64)> {
-        let points = c.control_points();
-        let (first, last) = (points.first()?, points.last()?);
-        let mut low = s(*first).min(s(*last));
-        let mut high = s(*first).max(s(*last));
-        for &p in points {
-            low = low.min(s(p));
-            high = high.max(s(p));
+    let read = |piece: HomogeneousPiece| -> Option<(HomogeneousPiece, f64, f64)> {
+        let mut low = f64::INFINITY;
+        let mut high = f64::NEG_INFINITY;
+        for &q in &piece {
+            if !(q[3].is_finite() && q[3] > 0.0) {
+                return None;
+            }
+            low = low.min(s(q));
+            high = high.max(s(q));
         }
-        (low.is_finite() && high.is_finite()).then_some((c, low, high))
+        (low.is_finite() && high.is_finite()).then_some((piece, low, high))
     };
     // The curve's least and greatest known values: piece ends lie on it.
     let mut best_low = f64::INFINITY;
     let mut best_high = f64::NEG_INFINITY;
-    let mut leaves: Vec<(NurbsCurve, f64, f64)> = Vec::new();
-    for segment in curve_to_bezier_segments(&piece).ok()? {
-        let leaf = read(segment)?;
-        let points = leaf.0.control_points();
-        for end in [points[0], points[points.len() - 1]] {
+    let mut leaves: Vec<(HomogeneousPiece, f64, f64)> = Vec::with_capacity(spans.len());
+    for &j in &spans {
+        let leaf = read(span_piece(curve, j, a.max(knots[j]), b.min(knots[j + 1])))?;
+        for end in [leaf.0[0], leaf.0[p]] {
             best_low = best_low.min(s(end));
             best_high = best_high.max(s(end));
         }
         leaves.push(leaf);
     }
     for _ in 0..NURBS_REACH_SPLITS {
+        let cost = halving + leaves.len();
+        if spent + cost > NURBS_REACH_WORK {
+            break;
+        }
+        spent += cost;
         // The piece whose hull overshoots the known values the most.
         let excess =
-            |&(_, low, high): &(NurbsCurve, f64, f64)| (best_low - low).max(high - best_high);
+            |leaf: &(HomogeneousPiece, f64, f64)| (best_low - leaf.1).max(leaf.2 - best_high);
         let Some(worst) = (0..leaves.len())
             .filter(|&k| excess(&leaves[k]) > precision)
             .max_by(|&i, &j| excess(&leaves[i]).total_cmp(&excess(&leaves[j])))
         else {
             break;
         };
-        let (t0, t1) = leaves[worst].0.domain();
-        let Ok((left, right)) = curve_split(&leaves[worst].0, 0.5 * (t0 + t1)) else {
-            break;
-        };
+        let (left, right) = halve(&leaves[worst].0);
         let (left, right) = (read(left)?, read(right)?);
-        let middle = left.0.control_points()[left.0.control_points().len() - 1];
-        best_low = best_low.min(s(middle));
-        best_high = best_high.max(s(middle));
+        let middle = s(left.0[p]);
+        best_low = best_low.min(middle);
+        best_high = best_high.max(middle);
         leaves[worst] = left;
         leaves.push(right);
     }
+    #[cfg(test)]
+    NURBS_REACH_SPENT.with(|work| work.set(spent));
     let low = leaves
         .iter()
         .map(|leaf| leaf.1)
@@ -1662,6 +1785,9 @@ pub fn wire_radial_extremum(
     }
     Ok(best)
 }
+
+#[cfg(test)]
+mod trim_reach_tests;
 
 #[cfg(test)]
 mod tests {

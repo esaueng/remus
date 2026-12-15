@@ -670,7 +670,7 @@ fn a_bottom_rim_reads_the_hole_above_it() {
 fn a_hole_rim_on_a_longer_carrier_is_read_on_its_trim() {
     let mut topo = Topology::new();
     let sharp = ISSUE.build(&mut topo);
-    let extended = extend_wall_carriers(&mut topo, sharp, 3.0);
+    let extended = extend_wall_carriers(&mut topo, sharp, 1.0, 3.0);
     assert!(extended >= 2, "the hole's rims on the wall: {extended}");
     let rim = rim_at(&topo, sharp, H);
     let before = image(&topo);
@@ -701,10 +701,56 @@ fn a_hole_rim_on_a_longer_carrier_is_read_on_its_trim() {
     assert_round_probes(&topo, result.solid, ISSUE, "longer carrier 0.5");
 }
 
+#[test]
+fn a_hole_rim_on_a_carrier_running_on_a_hair_is_read_on_its_trim() {
+    // The carrier climbs 3 past the trim over a span 5e-13 wide: far
+    // narrower than the trim's reading once cut at, and never read now.
+    // The round that fits is checked first, so a refusal above cannot
+    // hide one here.
+    let mut topo = Topology::new();
+    let sharp = ISSUE.build(&mut topo);
+    let extended = extend_wall_carriers(&mut topo, sharp, 5e-13, 3.0);
+    assert!(extended >= 2, "the hole's rims on the wall: {extended}");
+    let rim = rim_at(&topo, sharp, H);
+    let holed = solid_volume(&topo, sharp, 0.01).unwrap();
+    for radius in [0.5, 0.99999] {
+        let mut scratch = topo.clone();
+        let result = fillet_cascade(&mut scratch, sharp, &rim, radius)
+            .unwrap_or_else(|error| panic!("hair carrier {radius} refused: {error}"));
+        assert!(!result.is_partial);
+        let context = format!("hair carrier {radius}");
+        assert_sound(
+            &scratch,
+            result.solid,
+            holed - round_removes(radius),
+            &context,
+        );
+        assert_hole_kept(&scratch, result.solid, ISSUE, &context);
+        assert_round_probes(&scratch, result.solid, ISSUE, &context);
+    }
+
+    for radius in [1.0, 1.5] {
+        let before = image(&topo);
+        let error = fillet_cascade(&mut topo, sharp, &rim, radius)
+            .err()
+            .expect("refused");
+        assert_cliff(
+            &topo,
+            &before,
+            &rim,
+            radius,
+            (HOLE_R - 1e-6, HOLE_R + 1e-6),
+            &error,
+            &format!("hair carrier {radius}"),
+        );
+    }
+}
+
 /// Moves every NURBS edge of the boss wall onto a carrier with one more
-/// Bézier span past its end, climbing `rise` above the end: the curve over
-/// the edge's trim, and the trim, are unchanged. Returns how many edges.
-fn extend_wall_carriers(topo: &mut Topology, solid: SolidId, rise: f64) -> usize {
+/// Bézier span, `span` wide in parameter, past its end, climbing `rise`
+/// above the end: the curve over the edge's trim, and the trim, are
+/// unchanged. Returns how many edges.
+fn extend_wall_carriers(topo: &mut Topology, solid: SolidId, span: f64, rise: f64) -> usize {
     use remus_math::nurbs::curve::NurbsCurve;
     use remus_math::vec::Vec3;
 
@@ -746,7 +792,8 @@ fn extend_wall_carriers(topo: &mut Topology, solid: SolidId, rise: f64) -> usize
             "a clamped carrier"
         );
         let mut new_knots = knots[..knots.len() - 1].to_vec();
-        new_knots.extend(std::iter::repeat_n(end + 1.0, p + 1));
+        new_knots.extend(std::iter::repeat_n(end + span, p + 1));
+        assert!(end + span > end, "the span is wider than the end's spacing");
         let mut points = curve.control_points().to_vec();
         let last = points[points.len() - 1];
         points.extend((1..=p).map(|j| last + Vec3::new(0.0, 0.0, rise * j as f64 / p as f64)));
