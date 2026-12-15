@@ -26,7 +26,9 @@
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
+use remus_algo::error::AlgoError;
 use remus_check::classify::{ClassifyOptions, PointClassification, classify_point};
+use remus_math::MathError;
 use remus_math::context::{FallbackPolicy, OperationContext};
 use remus_math::mat::Mat4;
 use remus_math::surfaces::CylindricalSurface;
@@ -2259,7 +2261,7 @@ fn display_meshes_about_the_tangency_band_at_small_scale() {
 /// ball, 0 for a solid torus), the components of the section where a face
 /// on the bar's carrier (radius `10 · scale`) meets one on the drill's
 /// (`7 · scale`), and whether the bar's wall holds the contact point
-/// `(0, 10 · scale, 0)` in its trim.
+/// `(x, 10 · scale, 0)` in its trim, the pair moved by `x` along the bar.
 struct Census {
     faces: usize,
     loops: usize,
@@ -2270,7 +2272,7 @@ struct Census {
     wall_at_contact: bool,
 }
 
-fn census(topo: &Topology, solid: SolidId, scale: f64) -> Census {
+fn census(topo: &Topology, solid: SolidId, scale: f64, x: f64) -> Census {
     use std::collections::{BTreeMap, BTreeSet};
     let faces = remus_topology::explorer::solid_faces(topo, solid).unwrap();
     let carrier = |face: remus_topology::face::FaceId| match topo.face(face).unwrap().surface() {
@@ -2282,7 +2284,7 @@ fn census(topo: &Topology, solid: SolidId, scale: f64) -> Census {
     let mut sides: BTreeMap<usize, [bool; 2]> = BTreeMap::new();
     let mut ends = BTreeMap::new();
     let mut wall_at_contact = false;
-    let contact = Point3::new(0.0, 10.0 * scale, 0.0);
+    let contact = Point3::new(x, 10.0 * scale, 0.0);
     for &face in &faces {
         let data = topo.face(face).unwrap();
         let side = carrier(face);
@@ -2338,11 +2340,19 @@ fn census(topo: &Topology, solid: SolidId, scale: f64) -> Census {
 /// A cut that keeps the bridge (`dy < 0`: one body with a tunnel, two
 /// section loops, the bar's wall over the contact point) or opens the slot
 /// (`dy > 0`: a ball, one loop, the contact point in the opening), valid, of
-/// its closed-form volume, with material where it should be.
-fn assert_bridge_or_slot(topo: &Topology, solid: SolidId, scale: f64, dy: f64, label: &str) {
+/// its closed-form volume, with material where it should be, the pair moved
+/// by `x` along the bar after scaling.
+fn assert_bridge_or_slot(
+    topo: &Topology,
+    solid: SolidId,
+    scale: f64,
+    x: f64,
+    dy: f64,
+    label: &str,
+) {
     let report = validate_solid(topo, solid).unwrap();
     assert!(report.is_valid(), "{label}: validation {report:?}");
-    let c = census(topo, solid, scale);
+    let c = census(topo, solid, scale, x);
     let bridge = dy < 0.0;
     assert_eq!(
         c.euler,
@@ -2373,7 +2383,11 @@ fn assert_bridge_or_slot(topo: &Topology, solid: SolidId, scale: f64, dy: f64, l
         (Point3::new(0.0, 3.0, 9.0), Outside),
         (Point3::new(0.0, 9.5, 0.0), Outside),
     ] {
-        let point = Point3::new(point.x() * scale, point.y() * scale, point.z() * scale);
+        let point = Point3::new(
+            point.x().mul_add(scale, x),
+            point.y() * scale,
+            point.z() * scale,
+        );
         let got = classify_point(topo, solid, point, &options).unwrap();
         assert_eq!(got, want, "{label}: classify {point:?}");
     }
@@ -2397,7 +2411,7 @@ fn small_scale_cuts_keep_the_bridge_or_open_the_slot() {
                 let (bar, drill) = bar_and_drill(&mut topo, 7.0, 3.0 + dy, scale, spin);
                 let solid = boolean(&mut topo, BooleanOp::Cut, bar, drill)
                     .unwrap_or_else(|e| panic!("{label}: {e}"));
-                assert_bridge_or_slot(&topo, solid, scale, dy, &label);
+                assert_bridge_or_slot(&topo, solid, scale, 0.0, dy, &label);
             }
         }
         for dy in [-3e-8, 3e-8] {
@@ -2411,9 +2425,66 @@ fn small_scale_cuts_keep_the_bridge_or_open_the_slot() {
             let outcome = boolean_with_context(&mut topo, BooleanOp::Cut, bar, drill, &tight)
                 .unwrap_or_else(|e| panic!("{label}: {e}"));
             assert_eq!(outcome.quality, BooleanQuality::Exact, "{label}");
-            assert_bridge_or_slot(&topo, outcome.solid, scale, dy, &label);
+            assert_bridge_or_slot(&topo, outcome.solid, scale, 0.0, dy, &label);
         }
     }
+}
+
+/// Every region of a K10 operation at `scale`, moved by `x` along the bar
+/// after scaling (the drill's axis at `y = 3 + dy`, operands swapped or not)
+/// through the plain boolean (`route` 0), the region route (1) or one-member
+/// compounds (2): its census (faces, loops, edges, vertices), `V − E + 2F −
+/// L`, section loops and volume over `scale³`, each region valid; or the
+/// refusal, with the arena and operands unchanged.
+type Read = Result<Vec<([usize; 4], i64, usize, f64)>, String>;
+
+fn read_op(scale: f64, x: f64, dy: f64, op: BooleanOp, swap: bool, route: usize) -> Read {
+    let mut topo = Topology::new();
+    let (bar, drill) = bar_and_drill(&mut topo, 7.0, 3.0 + dy, scale, [0.0, 0.0]);
+    if x != 0.0 {
+        for s in [bar, drill] {
+            place(&mut topo, s, &[Mat4::translation(x, 0.0, 0.0)]);
+        }
+    }
+    let (a, b) = if swap { (drill, bar) } else { (bar, drill) };
+    let before = live_counts(&topo);
+    let operands = [a, b].map(|s| solid_volume(&topo, s, 1e-3 * scale).unwrap().to_bits());
+    let solids = match route {
+        0 => boolean(&mut topo, op, a, b).map(|s| vec![s]),
+        1 => boolean_regions(&mut topo, op, a, b)
+            .map(|r| r.regions.iter().map(|g| g.solid).collect()),
+        _ => {
+            let (ca, cb) = (
+                topo.add_compound(Compound::new(vec![a])),
+                topo.add_compound(Compound::new(vec![b])),
+            );
+            boolean_compound_regions(&mut topo, op, ca, cb)
+                .map(|r| r.regions.iter().map(|g| g.solid).collect())
+        }
+    };
+    let solids = match solids {
+        Ok(solids) => solids,
+        Err(e) => {
+            assert_eq!(live_counts(&topo), before, "the arena changed on {e}");
+            let after = [a, b].map(|s| solid_volume(&topo, s, 1e-3 * scale).unwrap().to_bits());
+            assert_eq!(after, operands, "an operand changed on {e}");
+            return Err(format!("{e:?}"));
+        }
+    };
+    Ok(solids
+        .into_iter()
+        .map(|solid| {
+            assert!(validate_solid(&topo, solid).unwrap().is_valid());
+            let c = census(&topo, solid, scale, x);
+            let volume = solid_volume(&topo, solid, 1e-3 * scale).unwrap() / scale.powi(3);
+            (
+                [c.faces, c.loops, c.edges, c.vertices],
+                c.euler,
+                c.section_loops,
+                volume,
+            )
+        })
+        .collect())
 }
 
 /// Every operation, in both operand orders, through the plain boolean and
@@ -2427,57 +2498,13 @@ fn small_scale_cuts_keep_the_bridge_or_open_the_slot() {
 /// by operand order, and its intersection was refused in one order only.
 #[test]
 fn small_scale_operations_read_as_full_scale() {
-    type Read = Result<Vec<([usize; 4], i64, usize, f64)>, String>;
-    let read = |scale: f64, dy: f64, op: BooleanOp, swap: bool, route: usize| -> Read {
-        let mut topo = Topology::new();
-        let (bar, drill) = bar_and_drill(&mut topo, 7.0, 3.0 + dy, scale, [0.0, 0.0]);
-        let (a, b) = if swap { (drill, bar) } else { (bar, drill) };
-        let before = live_counts(&topo);
-        let operands = [a, b].map(|s| solid_volume(&topo, s, 1e-3 * scale).unwrap().to_bits());
-        let solids = match route {
-            0 => boolean(&mut topo, op, a, b).map(|s| vec![s]),
-            1 => boolean_regions(&mut topo, op, a, b)
-                .map(|r| r.regions.iter().map(|g| g.solid).collect()),
-            _ => {
-                let (ca, cb) = (
-                    topo.add_compound(Compound::new(vec![a])),
-                    topo.add_compound(Compound::new(vec![b])),
-                );
-                boolean_compound_regions(&mut topo, op, ca, cb)
-                    .map(|r| r.regions.iter().map(|g| g.solid).collect())
-            }
-        };
-        let solids = match solids {
-            Ok(solids) => solids,
-            Err(e) => {
-                assert_eq!(live_counts(&topo), before, "the arena changed on {e}");
-                let after = [a, b].map(|s| solid_volume(&topo, s, 1e-3 * scale).unwrap().to_bits());
-                assert_eq!(after, operands, "an operand changed on {e}");
-                return Err(format!("{e:?}"));
-            }
-        };
-        Ok(solids
-            .into_iter()
-            .map(|solid| {
-                assert!(validate_solid(&topo, solid).unwrap().is_valid());
-                let c = census(&topo, solid, scale);
-                let volume = solid_volume(&topo, solid, 1e-3 * scale).unwrap() / scale.powi(3);
-                (
-                    [c.faces, c.loops, c.edges, c.vertices],
-                    c.euler,
-                    c.section_loops,
-                    volume,
-                )
-            })
-            .collect())
-    };
     for dy in [-3e-8, 3e-8, -2e-7, 2e-7] {
         for op in [BooleanOp::Cut, BooleanOp::Fuse, BooleanOp::Intersect] {
             for swap in [false, true] {
                 for route in 0..3 {
                     let label = format!("dy {dy}, {op:?}, swapped {swap}, route {route}");
-                    let full = read(1.0, dy, op, swap, route);
-                    let small = read(0.01, dy, op, swap, route);
+                    let full = read_op(1.0, 0.0, dy, op, swap, route);
+                    let small = read_op(0.01, 0.0, dy, op, swap, route);
                     match (&full, &small) {
                         (Ok(full), Ok(small)) => {
                             assert_eq!(full.len(), small.len(), "{label}: regions");
@@ -2507,6 +2534,9 @@ fn small_scale_operations_read_as_full_scale() {
 /// the exact pipeline does not resolve them, every cut is refused as
 /// exact-only, under a tighter linear tolerance too, with the arena and
 /// operands unchanged, as on `main`: never an exact body of the wrong shape.
+/// The region route, refused as exact-only on `main`, now meets the
+/// cylinder sampler's refusal (`ConvergenceFailure`: the gap's reading is
+/// under the rounding) first.
 #[test]
 fn below_the_resolved_scales_the_cut_is_refused() {
     for dy in [-1e-8, 1e-8] {
@@ -2537,14 +2567,160 @@ fn below_the_resolved_scales_the_cut_is_refused() {
                 "{label}: got {:?}",
                 refused.map(|o| o.quality)
             );
+            // The region route meets the sampler's own refusal first.
             let refused = boolean_regions(&mut topo, BooleanOp::Cut, bar, drill);
             assert!(
-                matches!(refused, Err(OperationsError::ExactOnlyUnattainable)),
-                "{label}: regions"
+                matches!(
+                    refused,
+                    Err(OperationsError::Algo(AlgoError::Math(
+                        MathError::ConvergenceFailure { .. }
+                    )))
+                ),
+                "{label}: regions {:?}",
+                refused.map(|r| r.regions.len())
             );
             assert_eq!(live_counts(&topo), before, "{label}: the arena changed");
             let after = [bar, drill].map(|s| solid_volume(&topo, s, 1e-7).unwrap().to_bits());
             assert_eq!(after, operands, "{label}: an operand changed");
+        }
+    }
+}
+
+/// #2375 review: the K10 pair at a hundredth of the scale moved 2000 and
+/// 5000 along the bar after scaling reads every operation, in both operand
+/// orders, through the plain boolean and the region routes, as where it
+/// lies: the same regions with the same B-rep census and volume, and the
+/// same refusals with the arena and operands unchanged. The cut keeps its
+/// bridge (or opens its slot) at every seam, with material where it should
+/// be. Before, about the stored origins 2000 out, their rounding (`2.4e-10`
+/// in squared lengths) hid the bridge's dip (`-1.7e-10`): every route cut a
+/// slot through the wall, the union read one section loop, and 5000 out the
+/// slot's intersection built two loops in one order.
+#[test]
+fn far_placed_operations_read_as_where_they_lie() {
+    for dy in [-3e-8, 3e-8, -2e-7, 2e-7] {
+        for op in [BooleanOp::Cut, BooleanOp::Fuse, BooleanOp::Intersect] {
+            for swap in [false, true] {
+                for route in 0..3 {
+                    let here = read_op(0.01, 0.0, dy, op, swap, route);
+                    for x in [2000.0, 5000.0] {
+                        let label =
+                            format!("x {x}, dy {dy}, {op:?}, swapped {swap}, route {route}");
+                        let far = read_op(0.01, x, dy, op, swap, route);
+                        match (&here, &far) {
+                            (Ok(here), Ok(far)) => {
+                                assert_eq!(here.len(), far.len(), "{label}: regions");
+                                for (h, f) in here.iter().zip(far) {
+                                    assert_eq!((h.0, h.1, h.2), (f.0, f.1, f.2), "{label}: census");
+                                    assert!(
+                                        (h.3 - f.3).abs() <= 1e-6 * h.3,
+                                        "{label}: volume {} out, {} where it lies",
+                                        f.3,
+                                        h.3
+                                    );
+                                }
+                            }
+                            (Err(h), Err(f)) => assert_eq!(h, f, "{label}: refusals"),
+                            _ => panic!("{label}: where it lies {here:?}, out {far:?}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for x in [2000.0, 5000.0] {
+        for spin in [[0.0, 0.0], [0.7, 0.0], [0.0, 1.3], [2.0, 2.5]] {
+            for dy in [-3e-8, 3e-8] {
+                let label = format!("x {x}, spin {spin:?}, dy {dy}");
+                let mut topo = Topology::new();
+                let (bar, drill) = bar_and_drill(&mut topo, 7.0, 3.0 + dy, 0.01, spin);
+                for s in [bar, drill] {
+                    place(&mut topo, s, &[Mat4::translation(x, 0.0, 0.0)]);
+                }
+                let solid = boolean(&mut topo, BooleanOp::Cut, bar, drill)
+                    .unwrap_or_else(|e| panic!("{label}: {e}"));
+                assert_bridge_or_slot(&topo, solid, 0.01, x, dy, &label);
+            }
+        }
+    }
+}
+
+/// A K10 cut at `scale`, moved by `x`: the bridge or the slot, or refused
+/// with the arena and operands unchanged. Returns whether it was built.
+fn cut_reads_or_refuses(scale: f64, x: f64, dy: f64, spin: [f64; 2], route: usize) -> bool {
+    let label = format!("scale {scale}, x {x}, spin {spin:?}, dy {dy}, route {route}");
+    let mut topo = Topology::new();
+    let (bar, drill) = bar_and_drill(&mut topo, 7.0, 3.0 + dy, scale, spin);
+    if x != 0.0 {
+        for s in [bar, drill] {
+            place(&mut topo, s, &[Mat4::translation(x, 0.0, 0.0)]);
+        }
+    }
+    let before = live_counts(&topo);
+    let operands = [bar, drill].map(|s| solid_volume(&topo, s, 1e-3 * scale).unwrap().to_bits());
+    let built = if route == 0 {
+        boolean(&mut topo, BooleanOp::Cut, bar, drill).map(|s| vec![s])
+    } else {
+        boolean_regions(&mut topo, BooleanOp::Cut, bar, drill)
+            .map(|r| r.regions.iter().map(|g| g.solid).collect::<Vec<_>>())
+    };
+    match built {
+        Ok(solids) => {
+            assert_eq!(solids.len(), 1, "{label}: regions");
+            assert_bridge_or_slot(&topo, solids[0], scale, x, dy, &label);
+            true
+        }
+        Err(e) => {
+            assert_eq!(
+                live_counts(&topo),
+                before,
+                "{label}: the arena changed on {e}"
+            );
+            let after =
+                [bar, drill].map(|s| solid_volume(&topo, s, 1e-3 * scale).unwrap().to_bits());
+            assert_eq!(after, operands, "{label}: an operand changed on {e}");
+            false
+        }
+    }
+}
+
+/// #2375 review: below a thousandth of the scale the cut keeps its bridge
+/// wherever the section's loops resolve. At `8e-4` and `7e-4` (loops `1.1e-6`
+/// apart) the bridge is built at every seam on both routes; before, at
+/// `7e-4` the flanks' discriminants (`8.3e-8`) fell under the absolute
+/// `1e-7` the sampler held them to, and it cut a slot through the wall. The
+/// slot just past the wall (`3e-8` before scaling) opens a neck within the
+/// fit target at `7e-4` and is refused, as is either side at `5e-4`; the
+/// cuts `2e-7` off tangency are built. Moved 2000 along the bar, the `7e-4`
+/// bridge is built or refused, never a slot. Every refusal leaves the arena
+/// and operands unchanged.
+#[test]
+fn below_a_thousandth_the_cut_is_exact_or_refused() {
+    for spin in [[0.0, 0.0], [0.7, 0.0], [0.0, 1.3], [2.0, 2.5]] {
+        for route in 0..2 {
+            for scale in [8e-4, 7e-4] {
+                for dy in [-2e-7, -3e-8] {
+                    assert!(
+                        cut_reads_or_refuses(scale, 0.0, dy, spin, route),
+                        "scale {scale}, spin {spin:?}, dy {dy}, route {route}: refused"
+                    );
+                }
+            }
+            for (scale, dy) in [(7e-4, 3e-8), (5e-4, -3e-8), (5e-4, 3e-8)] {
+                assert!(
+                    !cut_reads_or_refuses(scale, 0.0, dy, spin, route),
+                    "scale {scale}, spin {spin:?}, dy {dy}, route {route}: built"
+                );
+            }
+            for (scale, dy) in [(7e-4, 2e-7), (5e-4, -2e-7), (5e-4, 2e-7)] {
+                assert!(
+                    cut_reads_or_refuses(scale, 0.0, dy, spin, route),
+                    "scale {scale}, spin {spin:?}, dy {dy}, route {route}: refused"
+                );
+            }
+            for dy in [-2e-7, -3e-8] {
+                cut_reads_or_refuses(7e-4, 2000.0, dy, spin, route);
+            }
         }
     }
 }

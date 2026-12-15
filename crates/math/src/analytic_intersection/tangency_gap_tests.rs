@@ -19,15 +19,25 @@ use super::*;
 /// The K10 bar and drill at `scale`, the drill's axis at `y = 3 + dy`, the
 /// bar's and the drill's seams turned by `spin`.
 fn k10(scale: f64, dy: f64, spin: [f64; 2]) -> (CylindricalSurface, CylindricalSurface) {
+    k10_at(scale, dy, spin, Vec3::new(0.0, 0.0, 0.0))
+}
+
+/// The K10 pair at `scale`, both operands then moved by `shift`.
+fn k10_at(
+    scale: f64,
+    dy: f64,
+    spin: [f64; 2],
+    shift: Vec3,
+) -> (CylindricalSurface, CylindricalSurface) {
     let bar = CylindricalSurface::with_ref_dir(
-        Point3::new(-30.0 * scale, 0.0, 0.0),
+        Point3::new(-30.0 * scale, 0.0, 0.0) + shift,
         Vec3::new(1.0, 0.0, 0.0),
         10.0 * scale,
         Vec3::new(0.0, spin[0].cos(), spin[0].sin()),
     )
     .unwrap();
     let drill = CylindricalSurface::with_ref_dir(
-        Point3::new(0.0, (3.0 + dy) * scale, -30.0 * scale),
+        Point3::new(0.0, (3.0 + dy) * scale, -30.0 * scale) + shift,
         Vec3::new(0.0, 0.0, 1.0),
         7.0 * scale,
         Vec3::new(spin[1].cos(), spin[1].sin(), 0.0),
@@ -203,5 +213,148 @@ fn nearly_parallel_readings_are_unchanged() {
     }
     // Not a family the sampler refuses wholesale: the comparison covers
     // readings it keeps.
+    assert!(kept > 0);
+}
+
+/// The algebraic reading of a K10 pair at `scale`, bounded by the faces'
+/// bands (`[0, 60 · scale]` along each axis from its stored origin) or not.
+fn algebraic(
+    c1: &CylindricalSurface,
+    c2: &CylindricalSurface,
+    scale: f64,
+    bounded: bool,
+) -> Result<Option<Vec<IntersectionCurve>>, MathError> {
+    let band = bounded.then_some((0.0, 60.0 * scale));
+    try_algebraic_intersection(
+        &AnalyticSurface::Cylinder(c1),
+        &AnalyticSurface::Cylinder(c2),
+        band,
+        band,
+    )
+}
+
+const SHIFTS: [[f64; 3]; 6] = [
+    [0.0, 0.0, 0.0],
+    [2000.0, 0.0, 0.0],
+    [5000.0, 0.0, 0.0],
+    [-3000.0, 0.0, 0.0],
+    [0.0, 0.0, 2000.0],
+    [700.0, -900.0, 1300.0],
+];
+
+/// #2375 review: the K10 pair read where it lies and moved after scaling,
+/// from a hundredth of the scale down to `1e-5`, every seam, both orders,
+/// bounded and not. Every reading is the true loop count with every sample
+/// on both walls, or a refusal (`ConvergenceFailure`, which stops the
+/// marcher too), never the other count: 2000 out the stored origins' rounding
+/// (`2.4e-10`) hid the bridge's dip (`-1.7e-10`) and joined its loops, and at
+/// `7e-4` the flanks' discriminants (`8.3e-8`) fell under the absolute
+/// `1e-7` firmness and did the same. The review's own cells (a hundredth of
+/// the scale 2000 and 5000 out, the bridge at `7e-4` and `8e-4` where it
+/// lies) read.
+#[test]
+fn k10_reads_or_refuses_wherever_it_lies() {
+    let mut refused = 0;
+    // The review's cells: a hundredth of the scale (index 0) moved 2000 and
+    // 5000 (shifts 1 and 2), and the bridge at `8e-4` and `7e-4` (indices 3
+    // and 4) where it lies (shift 0).
+    let scales = [1e-2, 3e-3, 1e-3, 8e-4, 7e-4, 5e-4, 3e-4, 1e-4, 1e-5];
+    for (s_at, scale) in scales.into_iter().enumerate() {
+        for (k_at, shift) in SHIFTS.into_iter().enumerate() {
+            let at = Vec3::new(shift[0], shift[1], shift[2]);
+            for spin in SPINS {
+                for dy in [-2e-7, -3e-8, 3e-8, 2e-7] {
+                    let (bar, drill) = k10_at(scale, dy, spin, at);
+                    for (c1, c2, first) in [(&bar, &drill, "bar"), (&drill, &bar, "drill")] {
+                        for bounded in [false, true] {
+                            let label = format!(
+                                "scale {scale}, shift {shift:?}, spin {spin:?}, dy {dy}, \
+                                 {first} first, bounded {bounded}"
+                            );
+                            let must_read = (s_at == 0 && (k_at == 1 || k_at == 2))
+                                || ((s_at == 3 || s_at == 4) && k_at == 0 && dy < 0.0);
+                            match algebraic(c1, c2, scale, bounded) {
+                                Ok(Some(curves)) => {
+                                    let want = if dy < 0.0 { 2 } else { 1 };
+                                    assert_eq!(curves.len(), want, "{label}: loops");
+                                    assert_on_both_walls(c1, c2, &curves, &label);
+                                }
+                                Err(MathError::ConvergenceFailure { .. }) if !must_read => {
+                                    refused += 1;
+                                }
+                                other => panic!("{label}: {other:?}"),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Not refused wholesale: the comparison covers readings it keeps.
+    assert!(refused > 0);
+    // The defects themselves: about the stored origins 2000 out, and with
+    // the absolute firmness at `7e-4`, the bridge's loops join.
+    let (bar, drill) = k10_at(1e-2, -3e-8, [0.0, 0.0], Vec3::new(2000.0, 0.0, 0.0));
+    assert_eq!(
+        with_stored_origins(|| sampled(&bar, &drill)).unwrap().len(),
+        1
+    );
+    let (bar, drill) = k10(7e-4, -3e-8, [0.0, 0.0]);
+    assert_eq!(with_clamp_only(|| sampled(&bar, &drill)).unwrap().len(), 1);
+}
+
+/// The nearly parallel pairs of `nearly_parallel_readings_are_unchanged`
+/// moved far from the origin (and along their axes, which grows the stored
+/// origins' rounding): still the clamp's reading bit for bit, in either
+/// order, bounded and not.
+#[test]
+fn far_nearly_parallel_readings_are_unchanged() {
+    let band = Some((-1.0, 1.0));
+    let mut kept = 0;
+    for shift in [
+        [2000.0, 0.0, 0.0],
+        [0.0, 0.0, 5000.0],
+        [700.0, -900.0, 1300.0],
+    ] {
+        let at = Vec3::new(shift[0], shift[1], shift[2]);
+        for s in [1e-4, 1e-3, 1e-2] {
+            for offset in [0.0, 1e-3, 0.1] {
+                for r2 in [5.0, 5.0f64.next_up(), 5.01] {
+                    let c1 = CylindricalSurface::new(
+                        Point3::new(0.0, 0.0, 0.0) + at,
+                        Vec3::new(0.0, 0.0, 1.0),
+                        5.0,
+                    )
+                    .unwrap();
+                    let c2 = CylindricalSurface::new(
+                        Point3::new(0.0, offset, 0.0) + at,
+                        Vec3::new(s, 0.0, s.mul_add(-s, 1.0).sqrt()),
+                        r2,
+                    )
+                    .unwrap();
+                    for (a, b) in [(&c1, &c2), (&c2, &c1)] {
+                        for bands in [(None, None), (band, band)] {
+                            let read = || {
+                                try_algebraic_intersection(
+                                    &AnalyticSurface::Cylinder(a),
+                                    &AnalyticSurface::Cylinder(b),
+                                    bands.0,
+                                    bands.1,
+                                )
+                            };
+                            let now = read();
+                            kept += usize::from(matches!(now, Ok(Some(_))));
+                            assert_eq!(
+                                format!("{now:?}"),
+                                format!("{:?}", with_clamp_only(read)),
+                                "shift {shift:?}, s {s}, offset {offset}, r2 {r2}, \
+                                 bands {bands:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     assert!(kept > 0);
 }

@@ -5501,7 +5501,6 @@ fn cylinder_section_anchor(
         return None;
     }
     let (o1, o2) = (c1.origin(), c2.origin());
-    let (a1, a2) = (c1.axis(), c2.axis());
     let (r1, r2) = (c1.radius(), c2.radius());
     let position = |p: Point3| Vec3::new(p.x(), p.y(), p.z()).length();
     let delta = Vec3::new(o1.x() - o2.x(), o1.y() - o2.y(), o1.z() - o2.z());
@@ -5511,14 +5510,40 @@ fn cylinder_section_anchor(
     if stored_error <= Tolerance::new().linear / 16.0 {
         return None;
     }
+    let (d, t1) = cylinder_closest_points(c1, c2);
+    let anchored = d.length() + r1;
+    (t1.is_finite() && estimate(anchored, anchored) < stored_error).then_some((d, t1))
+}
+
+/// The axes' closest points: `d`, from `c2`'s axis to `c1`'s and square to
+/// both, and `t₁`, the closest point's parameter along `c1`'s axis from its
+/// stored origin. Both are formed from the stored origins' difference,
+/// rounded at its own size, not at the origins'.
+fn cylinder_closest_points(c1: &CylindricalSurface, c2: &CylindricalSurface) -> (Vec3, f64) {
+    let (o1, o2) = (c1.origin(), c2.origin());
+    let (a1, a2) = (c1.axis(), c2.axis());
+    let delta = Vec3::new(o1.x() - o2.x(), o1.y() - o2.y(), o1.z() - o2.z());
     let cross = a1.cross(a2);
     let cross_sq = cross.length_squared();
     // `t₁ = ((o₂ − o₁) × a₂)·(a₁ × a₂) / |a₁ × a₂|²`, as for the crossing
     // ellipses: no `1 − (a₁·a₂)²` cancellation.
     let t1 = -delta.cross(a2).dot(cross) / cross_sq;
     let d = cross * (delta.dot(cross) / cross_sq);
-    let anchored = d.length() + r1;
-    (t1.is_finite() && estimate(anchored, anchored) < stored_error).then_some((d, t1))
+    (d, t1)
+}
+
+/// How [`sample_cylinder_cylinder`] reads a hidden dip of `disc` between two
+/// windows, about the reading's own origin.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dip {
+    /// A gap the section keeps: the windows end either side of it.
+    Open,
+    /// No gap: one window runs through it.
+    Closed,
+    /// Read the dip again about the axes' closest points.
+    Reread,
+    /// Neither reading decides it: the section is refused.
+    Unresolved,
 }
 
 #[cfg(test)]
@@ -5619,51 +5644,117 @@ fn sample_cylinder_cylinder(
     // `cylinder_section_anchor`). `v` is still read from `c1`'s stored
     // origin. An unbounded call reads every pair as it always has.
     let anchor = bands.and_then(|_| cylinder_section_anchor(c1, c2));
-    // A first-order bound on the rounding of `disc` where it is formed, as
+    // A first-order bound on the rounding of `disc` read about `(s, p)`, as
     // [`cylinder_section_anchor`] estimates it: `512 ε (S·P + S² + r₂²)`,
     // `S` bounding `|q|` and `P` the magnitudes `q` is rounded at.
+    let rounding = |s: f64, p: f64| 512.0 * f64::EPSILON * s.mul_add(p, s.mul_add(s, r2 * r2));
     let disc_rounding = {
         let position = |p: Point3| Vec3::new(p.x(), p.y(), p.z()).length();
         let (s, p) = anchor.map_or_else(
             || (delta.length() + r1, position(o1) + position(o2) + r1),
             |(d, _)| (d.length() + r1, d.length() + r1),
         );
-        512.0 * f64::EPSILON * s.mul_add(p, s.mul_add(s, r2 * r2))
+        rounding(s, p)
     };
-    // Whether a negative `disc` at a dip is a gap the section keeps open:
-    // below the `-tol` the samples are read by, or a gap of `c1`'s ruling
-    // from `c2` wider than the tangency band and clear of rounding.
-    //
-    // `disc = 4a(r₂² − δ²)`, `δ` the distance of `c1`'s ruling from `c2`'s
-    // axis, so the ruling misses `c2` by `δ − r₂ = e / (δ + r₂)`,
-    // `e = −disc / 4a`. The `-tol` clamp alone is in `disc` units, squared
-    // lengths: on a radius-`0.07` drill it reads a ruling `1.8e-7` clear of
-    // the wall (past the linear tolerance) as touching, where on a
-    // radius-`7` one it reads `1.8e-9`. The K10 drill at a hundredth of the
-    // scale, `3e-10` short of the bar's wall, outside the band (`1.7e-10`)
-    // the tangent-contact gate holds as contact, then read as touching it:
-    // the two ovals either side of the bridge were joined into one loop and
-    // the cut built a slot through the wall (#2375).
-    //
-    // The band reading only splits a dip between two windows the samples
-    // read firmly, `disc > tol` either side (`firm`): where the clamp
-    // decides the samples too (nearly parallel axes, where every `disc`
-    // scales with `1 − α²` and may lie inside it), the reading is the one it
-    // always was, and the marcher takes what the sampler refuses.
+    // Where this reading is about the stored origins, the axes' closest
+    // points and the bound about them (not in the test-only stored-origin
+    // oracle): there `disc` is rounded at the section's size, not the
+    // placement's, and a dip the stored origins cannot read is read again.
+    #[cfg(test)]
+    let stored_only = STORED_ORIGINS_ONLY.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let stored_only = false;
+    let (closest, closest_t1) = if anchor.is_none() && !stored_only {
+        let (d, t1) = cylinder_closest_points(c1, c2);
+        let s = d.length() + r1;
+        let round = rounding(s, s);
+        (
+            (t1.is_finite() && round < disc_rounding).then_some((d, round)),
+            t1,
+        )
+    } else {
+        (None, 0.0)
+    };
     let tangent_band = CYL_CYL_TANGENT_BAND * (r1 + r2);
     #[cfg(test)]
     let clamp_only = CLAMP_ONLY.with(std::cell::Cell::get);
     #[cfg(not(test))]
     let clamp_only = false;
-    let opens_gap = |disc: f64, firm: bool| {
-        if disc < -Tolerance::new().linear {
-            return true;
-        }
-        if clamp_only || !firm || disc >= -disc_rounding {
-            return false;
-        }
-        let e = -disc / (4.0 * a_coeff);
+    // How a hidden dip of `disc` reads (`Dip`), given `disc` at the samples
+    // either side where both keep roots.
+    //
+    // Below the `-tol` the samples are read by it is open, as it always was.
+    // Otherwise it is read as a gap of `c1`'s ruling from `c2`:
+    // `disc = 4a(r₂² − δ²)`, `δ` the distance of `c1`'s ruling from `c2`'s
+    // axis, so the ruling misses `c2` by `δ − r₂ = e / (δ + r₂)`,
+    // `e = −disc / 4a`, and the dip is open where that gap is wider than the
+    // tangency band (the tangent-contact gate's) and clear of rounding. The
+    // `-tol` clamp alone is in `disc` units, squared lengths: on a
+    // radius-`0.07` drill it reads a ruling `1.8e-7` clear of the wall (past
+    // the linear tolerance) as touching, where on a radius-`7` one it reads
+    // `1.8e-9`. The K10 drill at a hundredth of the scale, `3e-10` short of
+    // the bar's wall, outside the band (`1.7e-10`) the gate holds as
+    // contact, was read as touching it: the two ovals either side of the
+    // bridge were joined into one loop and the cut built a slot through the
+    // wall (#2375).
+    //
+    // The gap reading splits only a dip between two windows the samples read
+    // firmly (`firm_at`): `disc` past its rounding at both neighbours, and
+    // the roots it gives there resolved to a sixteenth of the tolerance
+    // (`rounding / (4a √disc)`, a length, so the test reads alike at every
+    // scale; a bound on `disc` itself let the K10 bridge at `7e-4` of the
+    // scale through as one loop). Nearly parallel axes, whose roots the
+    // rounding amplifies by `1 / a`, fail it and keep the clamp's reading.
+    // A dip whose neighbours fail it only for the stored origins' rounding,
+    // or whose sign that rounding hides while the gap it could hide passes
+    // the band (the K10 bridge `2000` out: `−1.7e-10` under a rounding of
+    // `2.4e-10`), is read again about the closest points (`Dip::Reread`),
+    // and only the dip: the samples and fits stay this reading's. A dip no
+    // reading decides, or one opening a gap whose two window ends lie within
+    // the fit target of each other (no fit keeps those loops apart), refuses
+    // the section: neither the other operand order nor the marcher reads it
+    // better.
+    let tolerance = Tolerance::new().linear;
+    let unresolved = Err(MathError::ConvergenceFailure { iterations: 0 });
+    let gap_passes_band = |minus_disc: f64| {
+        let e = minus_disc / (4.0 * a_coeff);
         e / (r2.mul_add(r2, e).sqrt() + r2) > tangent_band
+    };
+    let firm_at = |round: f64, disc: f64| {
+        disc > round && round / (4.0 * a_coeff * disc.sqrt()) <= tolerance / 16.0
+    };
+    // A dip read about a centre whose rounding is `round`; `Reread` never.
+    let read_dip_about = |disc: f64, neighbours: [f64; 2], round: f64| {
+        if !neighbours.iter().all(|&n| firm_at(round, n)) || disc > round {
+            Dip::Closed
+        } else if disc < -round {
+            if gap_passes_band(-disc) {
+                Dip::Open
+            } else {
+                Dip::Closed
+            }
+        } else if gap_passes_band(round) {
+            Dip::Unresolved
+        } else {
+            Dip::Closed
+        }
+    };
+    let read_dip = |disc: f64, neighbours: Option<[f64; 2]>| {
+        if disc < -tolerance {
+            return Dip::Open;
+        }
+        let Some(neighbours) = neighbours.filter(|_| !clamp_only) else {
+            return Dip::Closed;
+        };
+        let here = read_dip_about(disc, neighbours, disc_rounding);
+        let firm_here = neighbours.iter().all(|&n| firm_at(disc_rounding, n));
+        let reread =
+            closest.is_some_and(|(_, round)| neighbours.iter().all(|&n| firm_at(round, n)));
+        match here {
+            Dip::Unresolved if reread => Dip::Reread,
+            Dip::Closed if reread && !firm_here && disc <= disc_rounding => Dip::Reread,
+            other => other,
+        }
     };
     // A reading about the closest points is new: kept only once both of its
     // directions are proved within the bands by the marcher's own
@@ -5714,11 +5805,11 @@ fn sample_cylinder_cylinder(
 
     // The quadratic's coefficients at angle `u` on cylinder 1. `disc >= 0`
     // marks the angular window where cylinder 2 actually reaches cylinder 1.
-    let quadratic_at = |u: f64| -> (f64, f64) {
+    let quadratic_about = |u: f64, centre: Option<Vec3>| -> (f64, f64) {
         let (sin_u, cos_u) = u.sin_cos();
         // Radial point on c1 at angle u, height v=0:
         // q = c1.origin + r1*(cos(u)*x1 + sin(u)*y1) - c2.origin
-        let (qx, qy, qz) = if let Some((d, _)) = anchor {
+        let (qx, qy, qz) = if let Some(d) = centre {
             // About the anchor: `d` runs from `c2`'s axis to `c1`'s, square
             // to both, so `q` stays the size of the section, not of the
             // placement.
@@ -5751,6 +5842,7 @@ fn sample_cylinder_cylinder(
         };
         (b_coeff, b_coeff.fma(b_coeff, -(4.0 * a_coeff * c_coeff)))
     };
+    let quadratic_at = |u: f64| quadratic_about(u, anchor.map(|(d, _)| d));
     // Distance of `p` from a cylinder, in closed form.
     let off_cylinder = |c: &CylindricalSurface, p: Point3| {
         let q = p - c.origin();
@@ -5787,11 +5879,15 @@ fn sample_cylinder_cylinder(
     // Bisect for the tangency angle where `disc` changes sign. `u_in` has real
     // roots, `u_out` does not; the returned angle is the branch turning point,
     // where `v_plus == v_minus == -b/2a`.
-    let tangency_u = |u_in: f64, u_out: f64| -> f64 {
+    // About `centre` where given (a dip read about the axes' closest
+    // points), about this reading's origin otherwise.
+    let tangency_u = |u_in: f64, u_out: f64, centre: Option<Vec3>| -> f64 {
         let (mut lo, mut hi) = (u_in, u_out);
         for _ in 0..60 {
             let mid = f64::midpoint(lo, hi);
-            if quadratic_at(mid).1 >= 0.0 {
+            let disc =
+                centre.map_or_else(|| quadratic_at(mid).1, |d| quadratic_about(mid, Some(d)).1);
+            if disc >= 0.0 {
                 lo = mid;
             } else {
                 hi = mid;
@@ -5822,12 +5918,13 @@ fn sample_cylinder_cylinder(
     // trigonometric polynomial in `u`, so a hidden dip shows as a discrete
     // local minimum among the samples; each such minimum is refined over its
     // neighbouring steps, and a dip below the same `-tol` the samples are read
-    // by, or one opening a gap wider than the tangency band (`opens_gap`),
+    // by, or one opening a gap wider than the tangency band (`read_dip`),
     // splits the window there. `dip_after[i]` holds the dip's offset past
-    // sample `i`, inside `(0, step)`.
+    // sample `i`, inside `(0, step)`, and the centre it was read about where
+    // that is the axes' closest points.
     let disc_at = |u: f64| quadratic_at(u).1;
     let discs: Vec<f64> = (0..n_samples).map(|i| disc_at(u_at(i))).collect();
-    let mut dip_after: Vec<Option<f64>> = vec![None; n_samples];
+    let mut dip_after: Vec<Option<(f64, Option<Vec3>)>> = vec![None; n_samples];
     // Samples lying inside a gap that splits their window: their roots are
     // the clamp's, not the section's, and are dropped once every dip is
     // read.
@@ -5838,6 +5935,30 @@ fn sample_cylinder_cylinder(
     // The branches meet at `u` when their root points lie within the weld
     // band (see the all-angle fit below).
     let weld_band = 100.0 * Tolerance::new().linear;
+    // Whether the two branches at a dip that keeps its roots (`disc` past
+    // `round`, read about `centre` where given) cross `c2` deeper than the
+    // tangency band (no contact: the tangent-contact gate reads those) and
+    // still lie within the fit target of each other: a neck or a pair of
+    // loops no fit keeps apart, which the other operand order reads as a
+    // gap (`tip` below). Never at scales where `a r₂ (r₁ + r₂)` passes
+    // `1e-4`: the branches part by `√(8 r₂ p / a)` past a penetration `p`.
+    let pinched = |u: f64, centre: Option<Vec3>, round: f64| {
+        if clamp_only {
+            return false;
+        }
+        let (b_coeff, disc) =
+            centre.map_or_else(|| quadratic_at(u), |d| quadratic_about(u, Some(d)));
+        let e = disc / (4.0 * a_coeff);
+        if disc <= round || e >= r2 * r2 || e / (r2 + (r2 * r2 - e).sqrt()) <= tangent_band {
+            return false;
+        }
+        let root = disc.sqrt();
+        let on = |signed: f64| {
+            let v = (signed - b_coeff) / (2.0 * a_coeff);
+            c1.evaluate(u, centre.map_or_else(|| along(v), |_| closest_t1 + v))
+        };
+        (on(root) - on(-root)).length() <= CYL_CYL_FIT_TARGET
+    };
     let branches_meet = |u: f64| {
         let (b_coeff, disc) = quadratic_at(u);
         let root = disc.max(0.0).sqrt();
@@ -5854,39 +5975,75 @@ fn sample_cylinder_cylinder(
         // Golden-section search for the minimum over the steps either side
         // that keep roots.
         let u_i = u_at(i);
-        let (mut lo, mut hi) = (
+        let bracket = (
             if has(prev) { u_i - step } else { u_i },
             if has(next) { u_i + step } else { u_i },
         );
-        let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
-        for _ in 0..80 {
-            let left = (hi - lo).mul_add(-ratio, hi);
-            let right = (hi - lo).mul_add(ratio, lo);
-            if disc_at(left) < disc_at(right) {
-                hi = right;
-            } else {
-                lo = left;
+        let minimum = |disc: &dyn Fn(f64) -> f64| {
+            let (mut lo, mut hi) = bracket;
+            let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
+            for _ in 0..80 {
+                let left = (hi - lo).mul_add(-ratio, hi);
+                let right = (hi - lo).mul_add(ratio, lo);
+                if disc(left) < disc(right) {
+                    hi = right;
+                } else {
+                    lo = left;
+                }
+            }
+            f64::midpoint(lo, hi)
+        };
+        let mut u_min = minimum(&disc_at);
+        disc_minima.push(u_min);
+        let neighbours = (has(prev) && has(next)).then(|| [discs[prev], discs[next]]);
+        let mut centre = None;
+        match read_dip(disc_at(u_min), neighbours) {
+            Dip::Open => {}
+            Dip::Closed if pinched(u_min, None, disc_rounding) => return unresolved,
+            Dip::Closed => continue,
+            Dip::Unresolved => return unresolved,
+            Dip::Reread => {
+                let Some((d, round)) = closest else {
+                    continue;
+                };
+                let about = |u: f64| quadratic_about(u, Some(d)).1;
+                u_min = minimum(&about);
+                let neighbours = [about(u_i - step), about(u_i + step)];
+                match read_dip_about(about(u_min), neighbours, round) {
+                    Dip::Open => centre = Some(d),
+                    Dip::Unresolved => return unresolved,
+                    Dip::Closed | Dip::Reread if pinched(u_min, Some(d), round) => {
+                        return unresolved;
+                    }
+                    Dip::Closed | Dip::Reread => continue,
+                }
             }
         }
-        let u_min = f64::midpoint(lo, hi);
-        disc_minima.push(u_min);
-        let firm = has(prev)
-            && has(next)
-            && discs[prev] > Tolerance::new().linear
-            && discs[next] > Tolerance::new().linear;
-        if !opens_gap(disc_at(u_min), firm) {
-            continue;
+        // The two windows' ends across the gap: closer than the fit target,
+        // no fit keeps the loops apart, and the section is refused.
+        if !clamp_only {
+            let tip = |u_in: f64| {
+                let u = tangency_u(u_in, u_min, centre);
+                let b_coeff =
+                    centre.map_or_else(|| quadratic_at(u).0, |d| quadratic_about(u, Some(d)).0);
+                let v = -b_coeff / (2.0 * a_coeff);
+                c1.evaluate(u, centre.map_or_else(|| along(v), |_| closest_t1 + v))
+            };
+            if (tip(u_i - step) - tip(u_i + step)).length() <= CYL_CYL_FIT_TARGET {
+                return unresolved;
+            }
         }
         // A sample inside the gap (`disc < 0`, kept by the clamp) bounds no
         // window: the windows either side end at the tangencies bisected
         // from their own samples towards it.
-        if discs[i] < 0.0 && !clamp_only {
+        let inside = centre.map_or(discs[i], |d| quadratic_about(u_i, Some(d)).1);
+        if inside < 0.0 && !clamp_only {
             in_gap.push(i);
         }
         if u_min < u_i {
-            dip_after[prev] = Some(u_min - (u_i - step));
+            dip_after[prev] = Some((u_min - (u_i - step), centre));
         } else if u_min > u_i {
-            dip_after[i] = Some(u_min - u_i);
+            dip_after[i] = Some((u_min - u_i, centre));
         }
     }
     for i in in_gap {
@@ -6126,8 +6283,16 @@ fn sample_cylinder_cylinder(
         let last_u = first_u + step * (count - 1) as f64;
         // The bisection's outer end is the dip itself when one bounds the
         // window (`disc < 0` there), else the neighbouring sample.
-        let u_open = tangency_u(first_u, first_u - step + opening_dip.unwrap_or(0.0));
-        let u_close = tangency_u(last_u, last_u + closing_dip.unwrap_or(step));
+        let u_open = tangency_u(
+            first_u,
+            first_u - step + opening_dip.map_or(0.0, |(at, _)| at),
+            opening_dip.and_then(|(_, centre)| centre),
+        );
+        let u_close = tangency_u(
+            last_u,
+            last_u + closing_dip.map_or(step, |(at, _)| at),
+            closing_dip.and_then(|(_, centre)| centre),
+        );
         // Sample the oval by `θ` with `u = mid − half·cos θ`: `θ = 0` and `π`
         // are the two tangencies, where `v` has a square-root turn in `u`.
         // There `disc ∝ sin²θ`, so `sign(sin θ)·√disc` is smooth in `θ`

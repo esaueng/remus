@@ -279,8 +279,9 @@ fn shared(offset: f64) -> f64 {
 
 /// `V − E + 2F − L` of `solid`'s B-rep (0 with a tunnel, 2 without) and the
 /// components of its section, where a face on the bar's carrier (radius
-/// 0.1) meets one on the drill's (0.07), read without meshing.
-fn bridge_census(kernel: &RemusKernel, solid: u32) -> (i64, usize) {
+/// `10 · scale`) meets one on the drill's (`7 · scale`), read without
+/// meshing.
+fn bridge_census(kernel: &RemusKernel, solid: u32, scale: f64) -> (i64, usize) {
     use remus_topology::face::FaceSurface;
     use std::collections::{BTreeMap, BTreeSet};
     let topo = kernel.topo();
@@ -309,8 +310,8 @@ fn bridge_census(kernel: &RemusKernel, solid: u32) -> (i64, usize) {
                 let entry = sides
                     .entry(used.edge().index())
                     .or_insert((false, false, a, b));
-                entry.0 |= (radius - 0.1).abs() < 1e-12;
-                entry.1 |= (radius - 0.07).abs() < 1e-12;
+                entry.0 |= (radius - 10.0 * scale).abs() < 1e-9 * scale;
+                entry.1 |= (radius - 7.0 * scale).abs() < 1e-9 * scale;
             }
         }
     }
@@ -351,7 +352,11 @@ fn small_scale_cut_keeps_the_bridge_or_opens_the_slot() {
         drill_at[7] = 3.0 + dy;
         let check = |kernel: &RemusKernel, solid: u32, label: &str| {
             assert_eq!(kernel.validate_solid(solid).unwrap(), 0, "{label}");
-            assert_eq!(bridge_census(kernel, solid), (euler, loops), "{label}");
+            assert_eq!(
+                bridge_census(kernel, solid, 0.01),
+                (euler, loops),
+                "{label}"
+            );
             let volume = kernel.volume(solid, 1e-5).unwrap();
             assert!(
                 (volume - expected).abs() <= 1e-6 * expected,
@@ -403,5 +408,164 @@ fn small_scale_cut_keeps_the_bridge_or_opens_the_slot() {
                 &format!("dy {dy}, v2={v2}, booleanRegions"),
             );
         }
+    }
+}
+
+/// The K10 pair at `scale` (the drill's axis at `y = 3 + dy`), moved `x`
+/// along the bar after scaling, then `ops` on it through a batch.
+fn batch_at(scale: f64, x: f64, dy: f64, v2: bool, ops: &[Value]) -> (RemusKernel, Vec<Value>) {
+    let mut bar_at = scaled(bar(), scale);
+    bar_at[3] += x;
+    let mut drill_at = drill();
+    drill_at[7] = 3.0 + dy;
+    let mut drill_at = scaled(drill_at, scale);
+    drill_at[3] += x;
+    let mut request = vec![
+        json!({"op": "makeCylinder", "args": {"radius": 10.0 * scale, "height": 60.0 * scale}}),
+        json!({"op": "transform", "args": {"solid": 0, "matrix": bar_at}}),
+        json!({"op": "makeCylinder", "args": {"radius": 7.0 * scale, "height": 60.0 * scale}}),
+        json!({"op": "transform", "args": {"solid": 1, "matrix": drill_at}}),
+    ];
+    request.extend_from_slice(ops);
+    let request = Value::Array(request).to_string();
+    let mut kernel = RemusKernel::new();
+    let response = if v2 {
+        kernel.execute_batch_v2(&request)
+    } else {
+        kernel.execute_batch(&request)
+    };
+    let cells = serde_json::from_str(&response).unwrap();
+    (kernel, cells)
+}
+
+/// #2375 review: at a hundredth of the scale, moved 2000 and 5000 along the
+/// bar after scaling, the cut keeps the bridge (or opens the slot), through
+/// `cut` and `booleanRegions` in both batches, valid and of the closed-form
+/// volume; the bridge's intersection is exact in both orders, of the shared
+/// volume, and the slot's is refused in both orders, as where the pair lies.
+/// Before, 2000 out every bridge was cut as a slot, and 5000 out the slot's
+/// intersection with the drill first was accepted with two section loops.
+#[test]
+fn far_placed_cuts_and_intersections_read_as_where_they_lie() {
+    let scale = 0.01;
+    for x in [2000.0, 5000.0] {
+        for dy in [-3e-8, 3e-8] {
+            let bridge = dy < 0.0;
+            let census = if bridge { (0, 2) } else { (2, 1) };
+            let cut = (std::f64::consts::PI * 6000.0 - shared(3.0 + dy)) * 1e-6;
+            let common = shared(3.0 + dy) * 1e-6;
+            for v2 in [false, true] {
+                let label = format!("x {x}, dy {dy}, v2={v2}");
+                let (kernel, cells) = batch_at(
+                    scale,
+                    x,
+                    dy,
+                    v2,
+                    &[
+                        json!({"op": "cut", "args": {"solidA": 0, "solidB": 1}}),
+                        json!({"op": "booleanRegions",
+                               "args": {"operation": "cut", "solidA": 0, "solidB": 1}}),
+                        json!({"op": "intersect", "args": {"solidA": 0, "solidB": 1}}),
+                        json!({"op": "intersect", "args": {"solidA": 1, "solidB": 0}}),
+                    ],
+                );
+                let check = |solid: u32, census: (i64, usize), volume: f64, what: &str| {
+                    assert_eq!(kernel.validate_solid(solid).unwrap(), 0, "{label}, {what}");
+                    assert_eq!(
+                        bridge_census(&kernel, solid, scale),
+                        census,
+                        "{label}, {what}"
+                    );
+                    let got = kernel.volume(solid, 1e-3 * scale).unwrap();
+                    assert!(
+                        (got - volume).abs() <= 1e-6 * volume,
+                        "{label}, {what}: volume {got:e} vs closed form {volume:e}"
+                    );
+                };
+                let solid = u32::try_from(cells[4]["ok"].as_u64().unwrap()).unwrap();
+                check(solid, census, cut, "cut");
+                let compound = u32::try_from(cells[5]["ok"].as_u64().unwrap()).unwrap();
+                let solids = kernel.get_compound_solids(compound).unwrap();
+                assert_eq!(solids.len(), 1, "{label}: {solids:?}");
+                check(solids[0], census, cut, "booleanRegions");
+                for (cell, what) in [(6, "intersect"), (7, "intersect, drill first")] {
+                    if bridge {
+                        let solid = u32::try_from(cells[cell]["ok"].as_u64().unwrap()).unwrap();
+                        check(solid, (2, 2), common, what);
+                    } else {
+                        assert!(
+                            cells[cell].get("error").is_some(),
+                            "{label}, {what}: {cells:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// #2375 review: at `7e-4` of the scale, where the pair lies, the drill
+/// `2.1e-11` short of the bar's wall keeps the bridge through `cutDetailed`,
+/// `cut` and `booleanRegions` in both batches (before, a slot through the
+/// wall); the same distance past it opens a neck narrower than the
+/// section's fit target and is refused on every route with the session
+/// unchanged, never a body of the wrong shape.
+#[test]
+fn bridge_at_seven_ten_thousandths_is_kept_and_its_neck_refused() {
+    let scale: f64 = 7e-4;
+    let dy = -3e-8;
+    let expected = (std::f64::consts::PI * 6000.0 - shared(3.0 + dy)) * scale.powi(3);
+    let check = |kernel: &RemusKernel, solid: u32, label: &str| {
+        assert_eq!(kernel.validate_solid(solid).unwrap(), 0, "{label}");
+        assert_eq!(bridge_census(kernel, solid, scale), (0, 2), "{label}");
+        let volume = kernel.volume(solid, 1e-3 * scale).unwrap();
+        assert!(
+            (volume - expected).abs() <= 1e-6 * expected,
+            "{label}: volume {volume:e} vs closed form {expected:e}"
+        );
+    };
+    let mut kernel = RemusKernel::new();
+    let a = kernel
+        .make_cylinder_solid(10.0 * scale, 60.0 * scale)
+        .unwrap();
+    kernel
+        .transform_solid_binding(a, scaled(bar(), scale))
+        .unwrap();
+    let b = kernel
+        .make_cylinder_solid(7.0 * scale, 60.0 * scale)
+        .unwrap();
+    let mut drill_at = drill();
+    drill_at[7] = 3.0 + dy;
+    kernel
+        .transform_solid_binding(b, scaled(drill_at, scale))
+        .unwrap();
+    let result =
+        serde_json::to_value(kernel.binary_boolean_detailed_impl(BooleanOp::Cut, "cut", a, b))
+            .unwrap();
+    assert_eq!(result["status"], "ok", "{result}");
+    let solid = u32::try_from(result["value"].as_u64().unwrap()).unwrap();
+    check(&kernel, solid, "cutDetailed");
+    let ops = [
+        json!({"op": "cut", "args": {"solidA": 0, "solidB": 1}}),
+        json!({"op": "booleanRegions", "args": {"operation": "cut", "solidA": 0, "solidB": 1}}),
+    ];
+    for v2 in [false, true] {
+        let (kernel, cells) = batch_at(scale, 0.0, dy, v2, &ops);
+        let solid = u32::try_from(cells[4]["ok"].as_u64().unwrap()).unwrap();
+        check(&kernel, solid, &format!("v2={v2}, cut"));
+        let compound = u32::try_from(cells[5]["ok"].as_u64().unwrap()).unwrap();
+        let solids = kernel.get_compound_solids(compound).unwrap();
+        assert_eq!(solids.len(), 1, "v2={v2}: {solids:?}");
+        check(&kernel, solids[0], &format!("v2={v2}, booleanRegions"));
+
+        let (kernel, cells) = batch_at(scale, 0.0, -dy, v2, &ops);
+        for cell in [4, 5] {
+            assert!(cells[cell].get("error").is_some(), "v2={v2}: {cells:?}");
+        }
+        assert_eq!(
+            kernel.topo().num_solids(),
+            2,
+            "v2={v2}: the session changed"
+        );
     }
 }
