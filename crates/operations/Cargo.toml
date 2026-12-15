@@ -18,7 +18,7 @@ name = "remus-operations"
 readme.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-version = "2026.2.15"
+version = "2026.3.0"
 
 [features]
 # Pass-through to the deterministic work counters, enabled by the
