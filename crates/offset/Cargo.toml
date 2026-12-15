@@ -18,7 +18,7 @@ name = "remus-offset"
 readme.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-version = "2026.2.15"
+version = "2026.3.1"
 
 [dependencies]
 remus-geometry.workspace = true

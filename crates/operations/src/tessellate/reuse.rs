@@ -657,6 +657,10 @@ pub(super) fn edge_key(
     } else {
         key.flag(false);
     }
+    // A closed loft rim's seam tolerance participates in shared refinement.
+    if edge.is_closed() && matches!(edge.curve(), remus_topology::edge::EdgeCurve::Circle(_)) {
+        key.scalar(topo.vertex(edge.start())?.tolerance());
+    }
     key.point(topo.vertex(edge.start())?.point());
     key.point(topo.vertex(edge.end())?.point());
     key.curve(edge.curve());
