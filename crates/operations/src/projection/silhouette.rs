@@ -19,7 +19,7 @@ use remus_topology::Topology;
 use remus_topology::face::{FaceId, FaceSurface};
 use remus_topology::solid::SolidId;
 
-use super::{View, occlusion_step, push_classified_runs};
+use super::{Occlusion, View, push_classified_runs};
 
 /// Bound on trim-test samples over all silhouette curves of one solid, each
 /// counted once per face it is tested against: every one is a
@@ -407,31 +407,22 @@ pub(super) fn silhouettes_within(
         return Ok(result);
     }
 
-    // Each segment is probed at the curve point halfway along it, not at its
-    // chord's midpoint as for edges: a circle's sagitta would put that
-    // inside a sphere, and the step toward the camera, tangent to the
-    // surface here, would not leave it.
-    let eps = occlusion_step(topo, solid)?;
+    // Probe the curve itself: a silhouette's chord midpoint can be inside
+    // the solid even when the silhouette is visible.
+    let mut occlusion = Occlusion::new(topo, solid, view.dir)?;
     for (faces, curve, ts) in &curves {
         for run in trimmed_runs(topo, faces, curve, ts, &mut refinement_queries)? {
             let points: Vec<Point3> = run.iter().map(|&t| curve.at(t)).collect();
             let seg_hidden = run
                 .windows(2)
-                .map(|pair| {
-                    view.is_hidden(
-                        topo,
-                        solid,
-                        eps,
-                        deflection,
-                        curve.at(0.5 * (pair[0] + pair[1])),
-                    )
-                })
+                .map(|pair| occlusion.is_hidden(curve.at(0.5 * (pair[0] + pair[1]))))
                 .collect::<Result<Vec<bool>, _>>()?;
             push_classified_runs(
                 &points,
                 &seg_hidden,
                 &view,
                 hidden_lines,
+                false,
                 &mut result.visible,
                 &mut result.hidden,
             );

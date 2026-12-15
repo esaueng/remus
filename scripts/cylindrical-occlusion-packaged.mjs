@@ -1,0 +1,113 @@
+import assert from 'node:assert/strict';
+
+const DEFLECTION = 0.02;
+
+function cylinder(kernel, radius, height, x, y, z) {
+  const solid = kernel.makeCylinder(radius, height);
+  kernel.executeBatchV2(JSON.stringify([{ op: 'transform', args: {
+    solid, matrix: [1, 0, 0, x, 0, 1, 0, y, 0, 0, 1, z, 0, 0, 0, 1],
+  } }]));
+  return solid;
+}
+
+function project(kernel, method, solid, dy, dz, hidden = true) {
+  return JSON.parse(kernel[method](solid, 0, 0, 0, 0, dy, dz, 1, 0, 0, hidden, DEFLECTION));
+}
+
+export function runCylindricalOcclusionPackaged({ RemusKernel }) {
+  const kernel = new RemusKernel();
+  const plate = kernel.makeBox(40, 40, 10);
+  const hole = kernel.cut(plate, cylinder(kernel, 2, 30, 20, 20, -10));
+  const isRim = (line) => line.length > 4
+    && line[0] === line.at(-2) && line[1] === line.at(-1);
+  for (const sign of [1, -1]) {
+    const axial = project(kernel, 'projectEdges', hole, 0, sign);
+    assert.equal(axial.visible.filter(isRim).length, 2);
+    assert.equal(axial.hidden.filter(isRim).length, 0);
+
+    const viewY = (y, z, dy) => sign * (y + dy * z) / Math.hypot(1, dy);
+    const nearZ = sign === 1 ? 10 : 0;
+    const farZ = 10 - nearZ;
+    const edges = project(kernel, 'projectEdges', hole, sign, -sign);
+    for (const [lines, z] of [[edges.visible, nearZ], [edges.hidden, farZ]]) {
+      const rims = lines.filter(isRim);
+      assert.equal(rims.length, 1, `view sign ${sign}, rim at z=${z}`);
+      for (let i = 0; i < rims[0].length; i += 2) {
+        assert.ok(Math.hypot(rims[0][i] - 20, rims[0][i + 1] - viewY(20, z, 1)) <= 2 + 1e-8);
+      }
+    }
+    const visibleOnly = project(kernel, 'projectEdges', hole, sign, -sign, false);
+    assert.deepEqual(visibleOnly.visible, edges.visible);
+    assert.deepEqual(visibleOnly.hidden, []);
+
+    const shallow = project(kernel, 'projectEdges', hole, sign * 0.2, -sign);
+    const farY = viewY(20, farZ, 0.2);
+    const unprojectY = (y) => (y - farY) * sign * Math.hypot(1, 0.2);
+    const isFarRim = (x, y) => Math.abs(Math.hypot(x - 20, unprojectY(y)) - 2) < 1e-8;
+    for (const [lines, hidden] of [[shallow.visible, false], [shallow.hidden, true]]) {
+      let count = 0;
+      for (const line of lines.filter((line) => line.length > 4)) {
+        for (let i = 0; i + 3 < line.length; i += 2) {
+          const [ax, ay, bx, by] = line.slice(i, i + 4);
+          if (!isFarRim(ax, ay) || !isFarRim(bx, by)) continue;
+          const x = ax + bx - 40;
+          const y = unprojectY(ay) + unprojectY(by);
+          const scale = 2 / Math.hypot(x, y);
+          assert.equal(hidden, Math.hypot(x * scale, y * scale - sign * 2) > 2);
+          count++;
+        }
+      }
+      assert.ok(count > 0, `view sign ${sign}, hidden=${hidden}`);
+    }
+
+    const boreRulings = project(kernel, 'projectSilhouettes', hole, sign, -sign);
+    assert.deepEqual(boreRulings.visible, []);
+    assert.equal(boreRulings.hidden.length, 2);
+    const args = {
+      solid: hole, originX: 0, originY: 0, originZ: 0,
+      dirX: 0, dirY: sign, dirZ: -sign, xAxisX: 1, xAxisY: 0, xAxisZ: 0,
+      hiddenLines: true, deflection: DEFLECTION,
+    };
+    const [batchEdges, batchRulings] = JSON.parse(kernel.executeBatchV2(JSON.stringify([
+      { op: 'projectEdges', args }, { op: 'projectSilhouettes', args },
+    ])));
+    assert.deepEqual(batchEdges.ok, edges);
+    assert.deepEqual(batchRulings.ok, boreRulings);
+
+    const planar = project(kernel, 'projectSilhouettes', plate, sign, -sign);
+    assert.deepEqual(planar.visible, []);
+    assert.deepEqual(planar.hidden, []);
+  }
+
+  const base = kernel.makeBox(40, 40, 2);
+  const front = cylinder(kernel, 3, 9, 20, 10, 1);
+  const rear = cylinder(kernel, 3, 9, 21, 30, 1);
+  const bosses = kernel.fuse(kernel.fuse(base, front), rear);
+  for (const [sign, hiddenX] of [[1, 18], [-1, 23]]) {
+    const out = project(kernel, 'projectSilhouettes', bosses, sign, 0);
+    assert.equal(out.visible.length, 3);
+    assert.equal(out.hidden.length, 1);
+    const line = out.hidden[0];
+    for (let i = 0; i < line.length; i += 2) assert.ok(Math.abs(line[i] - hiddenX) < 1e-8);
+    assert.ok(Math.abs(Math.abs(line[1] - line.at(-1)) - 8) < 1e-6);
+  }
+
+  const boss = kernel.fuse(base, cylinder(kernel, 3, 29, 10, 20, 1));
+  for (const sign of [1, -1]) {
+    const rearY = (sign === 1 ? 42 : -2) / Math.SQRT2;
+    const spans = (lines) => lines
+      .filter((line) => line.every((v, i) => i % 2 === 0 || Math.abs(v - rearY) < 1e-8))
+      .map((line) => [line[0], line.at(-2)].sort((a, b) => a - b))
+      .sort((a, b) => a[0] - b[0]);
+    const planar = project(kernel, 'projectEdges', base, sign, -1);
+    assert.deepEqual(spans(planar.visible), [[0, 40]]);
+    const occluded = project(kernel, 'projectEdges', boss, sign, -1);
+    for (const [lines, expected] of [
+      [occluded.visible, [[0, 7], [13, 40]]], [occluded.hidden, [[7, 13]]],
+    ]) {
+      const actual = spans(lines);
+      assert.equal(actual.length, expected.length);
+      assert.ok(actual.every((span, i) => span.every((x, j) => Math.abs(x - expected[i][j]) < DEFLECTION)));
+    }
+  }
+}

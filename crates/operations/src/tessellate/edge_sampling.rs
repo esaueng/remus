@@ -473,7 +473,7 @@ fn closed_start_param(
 ///
 /// Returns an error if endpoint lookup fails, stored curved authority is
 /// missing or invalid, or the sampling budget is exceeded.
-pub(super) fn sample_edge(
+pub fn sample_edge(
     topo: &Topology,
     edge: &remus_topology::edge::Edge,
     deflection: f64,

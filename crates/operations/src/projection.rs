@@ -1,17 +1,20 @@
 //! Edge projection with hidden-line removal (HLR).
 //!
 //! Projects a solid's edges onto a view plane and splits each edge into visible
-//! and hidden polylines. Occlusion is an **exact** point-in-solid test — no
-//! tessellation of faces: a boundary point is hidden when stepping it toward the
-//! camera enters the solid (a face is in front of it). Edges themselves are
-//! sampled to polylines because a projected drawing is inherently polygonal.
+//! and hidden polylines. Visibility is sampled along the drawing curves. The
+//! occlusion probe tests for adjacent solid material and casts toward the
+//! camera against trimmed cylindrical walls.
 
 use remus_math::vec::{Point2, Point3, Vec3};
 use remus_topology::Topology;
+use remus_topology::edge::EdgeCurve;
 use remus_topology::solid::SolidId;
 
-use crate::classify::{PointClassification, classify_point};
+use crate::tessellate::edge_sampling::{edge_param_span, edge_sample_count, sample_edge};
+use crate::tessellate::wireframe_edges;
+use occlusion::Occlusion;
 
+mod occlusion;
 mod silhouette;
 
 pub use silhouette::{ProjectedSilhouettes, UnsupportedSilhouette, project_silhouettes};
@@ -38,6 +41,7 @@ pub struct ProjectedEdges {
 /// view direction (re-orthonormalized against `direction`). `deflection` controls
 /// edge-sampling density (the point-classification tolerance is fixed). When
 /// `hidden_lines` is false, hidden segments are dropped and `hidden` is left empty.
+/// Visibility transitions are limited by the curve sampling and work budget.
 ///
 /// # Errors
 ///
@@ -65,14 +69,12 @@ pub fn project_edges(
     // caller, including batch dispatch, receives the same resource bound.
     let edges = remus_topology::explorer::solid_edges(topo, solid)?;
     let mut sample_points = 0usize;
-    for edge_id in edges {
+    let mut straight_edges = 0usize;
+    let angular_tol = remus_math::chord::DEFAULT_ANGULAR_TOL;
+    for &edge_id in &edges {
         let edge = topo.edge(edge_id)?;
-        let count = crate::tessellate::edge_sampling::edge_sample_count(
-            edge,
-            deflection,
-            remus_math::chord::DEFAULT_ANGULAR_TOL,
-            false,
-        )?;
+        straight_edges += usize::from(matches!(edge.curve(), EdgeCurve::Line));
+        let count = edge_sample_count(edge, deflection, angular_tol, false)?;
         sample_points = sample_points.saturating_add(count);
         if sample_points > MAX_PROJECT_EDGE_SAMPLE_POINTS {
             return Err(crate::OperationsError::InvalidInput {
@@ -84,33 +86,44 @@ pub fn project_edges(
     }
 
     let view = View::new(origin, direction, x_axis)?;
-    let eps = occlusion_step(topo, solid)?;
-    let is_hidden = |p: Point3| view.is_hidden(topo, solid, eps, deflection, p);
-
-    let lines = crate::tessellate::sample_solid_edges(topo, solid, deflection)?;
-    let n_edges = lines.offsets.len();
+    let mut occlusion = Occlusion::new(topo, solid, view.dir)?;
     let mut result = ProjectedEdges::default();
-
-    for i in 0..n_edges {
-        let start = lines.offsets[i];
-        let end = if i + 1 < n_edges {
-            lines.offsets[i + 1]
-        } else {
-            lines.positions.len()
-        };
-        let pts = &lines.positions[start..end];
-        if pts.len() < 2 {
-            continue;
+    let line_budget = (MAX_PROJECT_EDGE_SAMPLE_POINTS - sample_points) / straight_edges.max(1);
+    for edge_id in wireframe_edges(topo, solid, edges)? {
+        let edge = topo.edge(edge_id)?;
+        let mut points = sample_edge(topo, edge, deflection, angular_tol, false)?;
+        let straight = matches!(edge.curve(), EdgeCurve::Line);
+        if straight {
+            points = occlusion.line_points(points[0], points[1], deflection, line_budget);
         }
-
-        push_runs(
-            pts,
+        let hidden = if let EdgeCurve::Circle(circle) = edge.curve() {
+            // Linear chord midpoints sit inside the cylindrical carrier.
+            // Probe the actual arc, using the same span as the sampler.
+            let (start, end) = edge_param_span(topo, edge)?;
+            #[allow(clippy::cast_precision_loss)]
+            let step = (end - start) / (points.len() - 1) as f64;
+            (0..points.len() - 1)
+                .map(|i| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let t = start + (i as f64 + 0.5) * step;
+                    occlusion.is_hidden(circle.evaluate(t))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            points
+                .windows(2)
+                .map(|pair| occlusion.is_hidden(pair[0] + (pair[1] - pair[0]) * 0.5))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        push_classified_runs(
+            &points,
+            &hidden,
             &view,
             hidden_lines,
-            is_hidden,
+            straight,
             &mut result.visible,
             &mut result.hidden,
-        )?;
+        );
     }
 
     Ok(result)
@@ -146,78 +159,6 @@ impl View {
         let v = p - self.origin;
         Point2::new(self.x.dot(v), self.y.dot(v))
     }
-
-    /// A boundary point is hidden when stepping toward the camera (−dir)
-    /// lands inside the solid, i.e. a face is between it and the camera. A
-    /// classification error is propagated rather than silently read as
-    /// "visible", so a degenerate solid surfaces instead of yielding wrong HLR.
-    ///
-    /// At a silhouette the step runs tangent to the face, so a short step
-    /// can stay within the classifier's tolerance of it and read
-    /// `OnBoundary`. The gap off a curved face grows with the square of the
-    /// step, so the probe doubles its step up to [`OCCLUSION_RETRIES`] times;
-    /// a probe that stays on the boundary (a face edge-on to the view) is
-    /// visible, as before.
-    fn is_hidden(
-        &self,
-        topo: &Topology,
-        solid: SolidId,
-        eps: f64,
-        deflection: f64,
-        p: Point3,
-    ) -> Result<bool, crate::OperationsError> {
-        let mut step = eps;
-        for _ in 0..=OCCLUSION_RETRIES {
-            match classify_point(topo, solid, p - self.dir * step, deflection, 1e-7)? {
-                PointClassification::Inside => return Ok(true),
-                PointClassification::Outside => return Ok(false),
-                PointClassification::OnBoundary => step *= 2.0,
-            }
-        }
-        Ok(false)
-    }
-}
-
-/// Doublings of the occlusion step tried when a probe lands on the boundary
-/// (at most 16 times the step).
-const OCCLUSION_RETRIES: usize = 4;
-
-/// Step length for the occlusion probe — far enough to clear the boundary
-/// tolerance, small relative to the model. Keyed to the model extent and
-/// capped so a large-coordinate model can't push the probe through thin
-/// features.
-fn occlusion_step(topo: &Topology, solid: SolidId) -> Result<f64, crate::OperationsError> {
-    let bbox = crate::measure::solid_bounding_box(topo, solid)?;
-    let diag = (bbox.max - bbox.min).length();
-    Ok((diag * 1e-4).clamp(1e-6, 1e-2))
-}
-
-/// Classify each segment of `pts` by its midpoint, then merge consecutive
-/// same-visibility segments into projected polylines (adjacent runs share
-/// the boundary vertex, so the drawing stays connected).
-fn push_runs(
-    pts: &[Point3],
-    view: &View,
-    hidden_lines: bool,
-    mut is_hidden: impl FnMut(Point3) -> Result<bool, crate::OperationsError>,
-    visible: &mut Vec<Vec<Point2>>,
-    hidden: &mut Vec<Vec<Point2>>,
-) -> Result<(), crate::OperationsError> {
-    if pts.len() < 2 {
-        return Ok(());
-    }
-    let seg_hidden: Vec<bool> = (0..pts.len() - 1)
-        .map(|j| {
-            let mid = Point3::new(
-                0.5 * (pts[j].x() + pts[j + 1].x()),
-                0.5 * (pts[j].y() + pts[j + 1].y()),
-                0.5 * (pts[j].z() + pts[j + 1].z()),
-            );
-            is_hidden(mid)
-        })
-        .collect::<Result<Vec<bool>, _>>()?;
-    push_classified_runs(pts, &seg_hidden, view, hidden_lines, visible, hidden);
-    Ok(())
 }
 
 /// Merge consecutive same-visibility segments of `pts`, segment `j` hidden
@@ -227,6 +168,7 @@ fn push_classified_runs(
     seg_hidden: &[bool],
     view: &View,
     hidden_lines: bool,
+    straight: bool,
     visible: &mut Vec<Vec<Point2>>,
     hidden: &mut Vec<Vec<Point2>>,
 ) {
@@ -241,7 +183,11 @@ fn push_classified_runs(
         if is_run_hidden && !hidden_lines {
             continue;
         }
-        let poly: Vec<Point2> = (run_start..=j).map(|k| view.project(pts[k])).collect();
+        let poly = if straight {
+            vec![view.project(pts[run_start]), view.project(pts[j])]
+        } else {
+            (run_start..=j).map(|k| view.project(pts[k])).collect()
+        };
         if is_run_hidden {
             hidden.push(poly);
         } else {
@@ -250,6 +196,8 @@ fn push_classified_runs(
     }
 }
 
+#[cfg(test)]
+mod occlusion_tests;
 #[cfg(test)]
 mod silhouette_tests;
 
