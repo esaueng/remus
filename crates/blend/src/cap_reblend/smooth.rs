@@ -333,7 +333,7 @@ pub fn placed_carrier(
 /// The boss-corner record `surface` carries, when the reader trusts it.
 ///
 /// The record must regenerate the stored carrier under the same check
-/// [`recorded_read`] makes before it reads the corner (the fold guard, then
+/// `recorded_read` makes before it reads the corner (the fold guard, then
 /// the whole regenerated net against the stored one, with the same
 /// allowances). `None` for a surface without a boss-corner record, or one
 /// whose record does not describe it (a stale or edited record, which the
