@@ -12075,3 +12075,56 @@ mod thin_cap_lens_retry {
         );
     }
 }
+
+/// A hole made of nothing but an out-and-back slit has no edge that shows
+/// which way it winds, so `normalize_hole_windings` leaves it as it is.
+#[test]
+fn a_hole_of_balanced_seams_only_is_never_rewound() {
+    let mut topo = Topology::new();
+    let solid = crate::primitives::make_box(&mut topo, 2.0, 2.0, 2.0).unwrap();
+    let face = remus_topology::explorer::solid_faces(&topo, solid).unwrap()[0];
+    let outer = topo.face(face).unwrap().outer_wire();
+    let corners: Vec<Point3> = topo
+        .wire(outer)
+        .unwrap()
+        .edges()
+        .iter()
+        .map(|oe| {
+            let edge = topo.edge(oe.edge()).unwrap();
+            let vid = if oe.is_forward() {
+                edge.start()
+            } else {
+                edge.end()
+            };
+            topo.vertex(vid).unwrap().point()
+        })
+        .collect();
+    let lerp = |a: Point3, b: Point3, t: f64| {
+        Point3::new(
+            a.x() + (b.x() - a.x()) * t,
+            a.y() + (b.y() - a.y()) * t,
+            a.z() + (b.z() - a.z()) * t,
+        )
+    };
+    let from = topo.add_vertex(Vertex::new(lerp(corners[0], corners[2], 0.4), 1e-7));
+    let to = topo.add_vertex(Vertex::new(lerp(corners[0], corners[2], 0.6), 1e-7));
+    let slit = topo.add_edge(Edge::new(from, to, EdgeCurve::Line));
+    let edges = vec![
+        OrientedEdge::new(slit, true),
+        OrientedEdge::new(slit, false),
+    ];
+    let hole = topo.add_wire(Wire::new(edges, true).unwrap());
+    let uses = |topo: &Topology| -> Vec<(EdgeId, bool)> {
+        topo.wire(hole)
+            .unwrap()
+            .edges()
+            .iter()
+            .map(|oe| (oe.edge(), oe.is_forward()))
+            .collect()
+    };
+    topo.set_face_boundary_wires(face, outer, vec![hole])
+        .unwrap();
+
+    normalize_hole_windings(&mut topo, solid, &[]).unwrap();
+    assert_eq!(uses(&topo), [(slit, true), (slit, false)]);
+}

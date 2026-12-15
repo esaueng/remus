@@ -17,6 +17,11 @@
 //! `boolean`, and cut at a corner.
 //! The block must come out exactly as it went in, and every result must
 //! validate.
+//!
+//! An edge the hole runs out and back along, a slit from its rim, says
+//! nothing about its winding and must not stop a rewind its other edges
+//! call for. A block whose bore wall is turned inside out gives no
+//! trustworthy evidence at all; the transacted boolean must refuse it.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::f64::consts::PI;
@@ -24,7 +29,9 @@ use std::f64::consts::PI;
 use remus_math::curves::Circle3D;
 use remus_math::mat::Mat4;
 use remus_math::vec::{Point3, Vec3};
-use remus_operations::boolean::{BooleanOp, boolean, boolean_compound_regions, boolean_regions};
+use remus_operations::boolean::{
+    BooleanOp, boolean, boolean_compound_regions, boolean_regions, boolean_transacted,
+};
 use remus_operations::extrude::extrude;
 use remus_operations::primitives::make_box;
 use remus_operations::transform::transform_solid;
@@ -176,4 +183,159 @@ fn a_single_solid_boolean_leaves_a_crescent_hole_as_wound() {
     transform_solid(&mut topo, corner, &Mat4::translation(1.5, 1.5, 0.5)).unwrap();
     let cut = boolean(&mut topo, BooleanOp::Cut, block, corner).unwrap();
     assert_valid(&topo, cut, "the cut");
+}
+
+/// A 4 × 4 × 1 block extruded from a plane face whose hole is `hole`,
+/// wound clockwise about +z.
+fn holed_block(
+    topo: &mut Topology,
+    hole: impl FnOnce(&mut Topology) -> Vec<OrientedEdge>,
+) -> SolidId {
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let corners: Vec<_> = [(-2.0, -2.0), (2.0, -2.0), (2.0, 2.0), (-2.0, 2.0)]
+        .into_iter()
+        .map(|(x, y)| topo.add_vertex(Vertex::new(Point3::new(x, y, 0.0), TOL)))
+        .collect();
+    let outer: Vec<_> = (0..4)
+        .map(|i| {
+            let edge = Edge::new(corners[i], corners[(i + 1) % 4], EdgeCurve::Line);
+            OrientedEdge::new(topo.add_edge(edge), true)
+        })
+        .collect();
+    let hole = hole(topo);
+    let outer = topo.add_wire(Wire::new(outer, true).unwrap());
+    let hole = topo.add_wire(Wire::new(hole, true).unwrap());
+    let face = topo.add_face(Face::new(
+        outer,
+        vec![hole],
+        FaceSurface::Plane { normal: up, d: 0.0 },
+    ));
+    extrude(topo, face, up, 1.0).unwrap()
+}
+
+/// The face of `solid` that carries a hole, at the given height.
+fn holed_face_at(topo: &Topology, solid: SolidId, z: f64) -> remus_topology::face::FaceId {
+    solid_faces(topo, solid)
+        .unwrap()
+        .into_iter()
+        .find(|&fid| {
+            let face = topo.face(fid).unwrap();
+            let first = topo.wire(face.outer_wire()).unwrap().edges()[0].edge();
+            let start = topo.edge(first).unwrap().start();
+            !face.inner_wires().is_empty()
+                && (topo.vertex(start).unwrap().point().z() - z).abs() < 1e-9
+        })
+        .unwrap()
+}
+
+/// A square through-hole whose top hole winds like the top's outer wire
+/// and runs out and back along a slit from one rim corner into the
+/// material. The slit's edge is used twice by the hole itself, in opposite
+/// senses: it neither shows the hole wrong nor right, and must not stop the
+/// rewind the hole's other edges call for.
+#[test]
+fn a_slit_in_a_wrong_hole_does_not_stop_its_rewind() {
+    let mut topo = Topology::new();
+    let block = holed_block(&mut topo, |topo| {
+        let corners: Vec<_> = [(-1.0, -1.0), (-1.0, 1.0), (1.0, 1.0), (1.0, -1.0)]
+            .into_iter()
+            .map(|(x, y)| topo.add_vertex(Vertex::new(Point3::new(x, y, 0.0), TOL)))
+            .collect();
+        (0..4)
+            .map(|i| {
+                let edge = Edge::new(corners[i], corners[(i + 1) % 4], EdgeCurve::Line);
+                OrientedEdge::new(topo.add_edge(edge), true)
+            })
+            .collect()
+    });
+    assert_valid(&topo, block, "the block as extruded");
+
+    let top = holed_face_at(&topo, block, 1.0);
+    let hole = topo.face(top).unwrap().inner_wires()[0];
+    let mut edges: Vec<_> = topo
+        .wire(hole)
+        .unwrap()
+        .edges()
+        .iter()
+        .rev()
+        .map(|oe| OrientedEdge::new(oe.edge(), !oe.is_forward()))
+        .collect();
+    let first = topo.edge(edges[0].edge()).unwrap();
+    let corner = if edges[0].is_forward() {
+        first.start()
+    } else {
+        first.end()
+    };
+    let at = topo.vertex(corner).unwrap().point();
+    let tip = topo.add_vertex(Vertex::new(
+        Point3::new(at.x() * 1.25, at.y() * 1.25, at.z()),
+        TOL,
+    ));
+    let slit = topo.add_edge(Edge::new(corner, tip, EdgeCurve::Line));
+    edges.splice(
+        0..0,
+        [
+            OrientedEdge::new(slit, true),
+            OrientedEdge::new(slit, false),
+        ],
+    );
+    topo.replace_boundary_wire(hole, Wire::new(edges, true).unwrap())
+        .unwrap();
+    assert!(
+        !validate_solid(&topo, block).unwrap().is_valid(),
+        "the top hole should wind the wrong way"
+    );
+
+    let other = far_box(&mut topo);
+    let cut = boolean_transacted(&mut topo, BooleanOp::Cut, block, other)
+        .expect("a cut clear of the block rewinds its hole and validates");
+    assert_valid(&topo, cut, "the transacted cut");
+    let cut = boolean(&mut topo, BooleanOp::Cut, block, other).unwrap();
+    assert_valid(&topo, cut, "the cut");
+}
+
+/// A bored block whose caps are wound right but whose bore wall is turned
+/// inside out, so wall and caps disagree on every rim edge. The rewind
+/// cannot tell which side is wrong and, taking the wall's word, turns the
+/// right caps round in the copy a cut makes. The input is invalid and so is
+/// any result: the transacted boolean must refuse it rather than hand it
+/// back. The plain `boolean` doesn't validate its result and, as on
+/// `beec9c992`, hands back an invalid solid; it may refuse instead, but
+/// must never return one that reads as valid.
+#[test]
+fn a_bored_block_with_its_wall_turned_inside_out_is_refused() {
+    let mut topo = Topology::new();
+    let block = holed_block(&mut topo, |topo| {
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let circle = Circle3D::new(Point3::new(0.0, 0.0, 0.0), up, 1.0).unwrap();
+        let seam = topo.add_vertex(Vertex::new(circle.evaluate(0.0), TOL));
+        let mut rim = Edge::new(seam, seam, EdgeCurve::Circle(circle));
+        rim.set_trim(Some((0.0, 2.0 * PI)));
+        vec![OrientedEdge::new(topo.add_edge(rim), false)]
+    });
+    assert_valid(&topo, block, "the block as extruded");
+    let wall = solid_faces(&topo, block)
+        .unwrap()
+        .into_iter()
+        .find(|&fid| !matches!(topo.face(fid).unwrap().surface(), FaceSurface::Plane { .. }))
+        .unwrap();
+    let face = topo.face_mut(wall).unwrap();
+    face.set_reversed(!face.is_reversed());
+    assert!(
+        !validate_solid(&topo, block).unwrap().is_valid(),
+        "the turned wall should leave the block invalid"
+    );
+
+    let other = far_box(&mut topo);
+    let transacted = boolean_transacted(&mut topo, BooleanOp::Cut, block, other);
+    assert!(
+        transacted.is_err(),
+        "the transacted cut returned {transacted:?}"
+    );
+    if let Ok(cut) = boolean(&mut topo, BooleanOp::Cut, block, other) {
+        assert!(
+            !validate_solid(&topo, cut).unwrap().is_valid(),
+            "the plain cut of an invalid block read as valid"
+        );
+    }
 }

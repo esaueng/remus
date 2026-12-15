@@ -1056,6 +1056,11 @@ fn boolean_options_from_context(context: &remus_math::context::OperationContext)
 /// contradiction a hole wound like its outer leaves with the wall below it,
 /// and the rewind removes. Only plane faces are touched.
 ///
+/// An edge the hole itself runs out and back along (a seam, or a slit from
+/// its rim), used exactly twice and both times by this wire in opposite
+/// senses, says nothing either way: it is passed over, and the hole is
+/// judged by its other edges. A hole with no other edge is left alone.
+///
 /// A solid that is one of `operands` (a disjoint member handed back as a
 /// region) and any wire an operand's face uses are left alone, so the
 /// operands stay exactly as they were.
@@ -1108,17 +1113,29 @@ fn normalize_hole_windings(
             if protected.contains(&wid) {
                 continue;
             }
-            let contradicted = topo.wire(wid)?.edges().iter().all(|oe| {
+            // Some(true) once an edge contradicts the winding, None at an
+            // edge that doesn't, Some(false) while only balanced seams have
+            // been seen.
+            let mut contradicted = Some(false);
+            for oe in topo.wire(wid)?.edges() {
                 let sense = oe.is_forward() != reversed;
-                matches!(
-                    uses.get(&oe.edge().index()).map(Vec::as_slice),
+                match uses.get(&oe.edge().index()).map(Vec::as_slice) {
+                    Some([first, second])
+                        if first.0 == wid && second.0 == wid && first.1 != second.1 => {}
                     Some([first, second])
                         if (first.0 == wid) != (second.0 == wid)
                             && first.1 == sense
-                            && second.1 == sense
-                )
-            });
-            if contradicted {
+                            && second.1 == sense =>
+                    {
+                        contradicted = Some(true);
+                    }
+                    _ => {
+                        contradicted = None;
+                        break;
+                    }
+                }
+            }
+            if contradicted == Some(true) {
                 flips.push(wid);
             }
         }
