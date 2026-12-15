@@ -706,6 +706,12 @@ pub(super) fn face_key(
                 continue;
             }
             let edge = topo.edge(edge_id)?;
+            if edge.is_closed() && matches!(face.surface(), FaceSurface::Nurbs(_)) {
+                // Ruled station acceptance reads both of these budgets.
+                let seam = topo.vertex(edge.start())?.tolerance();
+                b.scalar(seam);
+                b.scalar(edge.effective_tolerance(seam));
+            }
             outer_circle |=
                 wire_id == face.outer_wire() && matches!(edge.curve(), EdgeCurve::Circle(_));
             for vertex_id in [edge.start(), edge.end()] {

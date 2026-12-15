@@ -590,7 +590,7 @@ fn scale_loft_rows(topo: &mut Topology, solid: SolidId, factors: [f64; 2], shift
 }
 
 // Only the stored trim changes. Keep the seam vertex and the carrier fixed.
-fn offset_lower_trim(topo: &mut Topology, solid: SolidId) {
+fn offset_lower_trim(topo: &mut Topology, solid: SolidId, delta: f64, tolerance: f64) {
     for id in remus_topology::explorer::solid_edges(topo, solid).unwrap() {
         let edge = topo.edge_mut(id).unwrap();
         let EdgeCurve::Circle(circle) = edge.curve() else {
@@ -602,7 +602,7 @@ fn offset_lower_trim(topo: &mut Topology, solid: SolidId) {
         let offset = Circle3D::with_axes(
             circle.center(),
             circle.normal(),
-            circle.radius() + 5e-7,
+            circle.radius() + delta,
             circle.u_axis(),
             circle.v_axis(),
         )
@@ -610,22 +610,29 @@ fn offset_lower_trim(topo: &mut Topology, solid: SolidId) {
         let trim = edge.trim();
         edge.set_curve(EdgeCurve::Circle(offset));
         edge.set_trim(trim);
-        edge.set_tolerance(Some(1e-6)).unwrap();
+        edge.set_tolerance(Some(tolerance)).unwrap();
         let vertex = edge.start();
-        topo.vertex_mut(vertex)
-            .unwrap()
-            .set_tolerance(1e-6)
-            .unwrap();
+        if delta != 0. {
+            topo.vertex_mut(vertex)
+                .unwrap()
+                .set_tolerance(tolerance)
+                .unwrap();
+        }
         return;
     }
     panic!("missing lower trim")
 }
 
 fn check_tapered_loft(seam: f64, factors: Option<[f64; 2]>) {
-    check_loft_variant(seam, factors, 0., false);
+    check_loft_variant(seam, factors, 0., None);
 }
 
-fn check_loft_variant(seam: f64, factors: Option<[f64; 2]>, shift: f64, offset_trim: bool) {
+fn check_loft_variant(
+    seam: f64,
+    factors: Option<[f64; 2]>,
+    shift: f64,
+    offset_trim: Option<(f64, f64)>,
+) {
     let expected = PI * (1. + 0.8 + 0.64) / 3.;
     let deflection = 0.002;
     let mut control = None;
@@ -634,8 +641,8 @@ fn check_loft_variant(seam: f64, factors: Option<[f64; 2]>, shift: f64, offset_t
         if let Some(weights) = factors {
             scale_loft_rows(&mut topo, solid, weights, shift);
         }
-        if offset_trim {
-            offset_lower_trim(&mut topo, solid);
+        if let Some((delta, tol)) = offset_trim {
+            offset_lower_trim(&mut topo, solid, delta, tol);
         }
         let report = validate_solid(&topo, solid).unwrap();
         assert!(report.is_valid(), "{report:?}");
@@ -643,6 +650,34 @@ fn check_loft_variant(seam: f64, factors: Option<[f64; 2]>, shift: f64, offset_t
         let mesh = tessellate_solid(&topo, solid, deflection).unwrap();
         let census = remus_operations::tessellate::edge_census(&mesh);
         let mut inward = 0;
+        let mut lower_gap = 0_f64;
+        let mut signed = 0.;
+        let mut gap = 0_f64;
+        for tri in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|i| mesh.positions[tri[i] as usize] - ORIGIN);
+            signed += a.dot(b.cross(c)) / 6.;
+            if a.z().to_bits() != b.z().to_bits() || a.z().to_bits() != c.z().to_bits() {
+                for (x, y) in [(a, b), (b, c), (c, a)] {
+                    if x.z() == 0. && y.z() == 0. {
+                        lower_gap = lower_gap.max((1. - ((x + y) * 0.5).length()).abs());
+                    }
+                }
+                let p = (a + b + c) * (1. / 3.);
+                let radial = p - Vec3::new(0.2, 0., 1.) * p.z();
+                gap = gap.max((radial.length() - (1. - 0.2 * p.z())).abs());
+                if (b - a).cross(c - a).dot(radial) <= 0. {
+                    inward += 1;
+                }
+            }
+        }
+        let case = format!(
+            "seam {seam}, reversed {reverse:?}, weights {factors:?}, shift {shift}, offset {offset_trim:?}, lower gap {lower_gap}, volume {volume}, mesh {signed}, gap {gap}"
+        );
+        assert_eq!(
+            (inward, census.boundary_edges, census.non_manifold_edges),
+            (0, 0, 0),
+            "{case}"
+        );
         if factors.is_some() {
             // Ensure the test connects different rim counts through interior
             // rows, rather than only stitching the two boundary pools.
@@ -653,31 +688,24 @@ fn check_loft_variant(seam: f64, factors: Option<[f64; 2]>, shift: f64, offset_t
                     .count()
             };
             let (lower, upper) = (count_at(0.), count_at(1.));
+            if let Some((delta, _)) = offset_trim
+                && delta < 0.
+            {
+                // Every lower sample except the authoritative seam stays
+                // on the stored trim, shared between the wall and the cap.
+                let on_trim = mesh
+                    .positions
+                    .iter()
+                    .filter(|p| {
+                        p.z() == 0. && (((**p - ORIGIN).length() - (1. + delta)).abs() < 1e-12)
+                    })
+                    .count();
+                assert_eq!(on_trim, lower - 1, "{case}");
+            }
             assert_ne!(lower, upper);
             assert!(mesh.positions.len() > lower + upper);
         }
-        let mut signed = 0.;
-        let mut gap = 0_f64;
-        for tri in mesh.indices.chunks_exact(3) {
-            let [a, b, c] = [0, 1, 2].map(|i| mesh.positions[tri[i] as usize] - ORIGIN);
-            signed += a.dot(b.cross(c)) / 6.;
-            if a.z().to_bits() != b.z().to_bits() || a.z().to_bits() != c.z().to_bits() {
-                let p = (a + b + c) * (1. / 3.);
-                let radial = p - Vec3::new(0.2, 0., 1.) * p.z();
-                gap = gap.max((radial.length() - (1. - 0.2 * p.z())).abs());
-                if (b - a).cross(c - a).dot(radial) <= 0. {
-                    inward += 1;
-                }
-            }
-        }
-        let case = format!(
-            "seam {seam}, reversed {reverse:?}, weights {factors:?}, shift {shift}, offset {offset_trim}, volume {volume}, mesh {signed}, gap {gap}"
-        );
-        assert_eq!(
-            (inward, census.boundary_edges, census.non_manifold_edges),
-            (0, 0, 0),
-            "{case}"
-        );
+        assert!(lower_gap <= deflection, "{case}");
         assert!(gap <= deflection, "{case}");
         // Integrate the area change from expanding every section by the
         // deflection. The mean radius is 0.9 and the height is one.
@@ -718,7 +746,7 @@ fn weighted_loft_aligns_shifted_seam_with_interior_rows() {
 fn weighted_loft_recovers_stations_at_far_knot_origins() {
     for seam in [0., 0.37] {
         for shift in [1e9, -1e9] {
-            check_loft_variant(seam, Some([1.25, 1.]), shift, false);
+            check_loft_variant(seam, Some([1.25, 1.]), shift, None);
         }
     }
 }
@@ -727,7 +755,66 @@ fn weighted_loft_recovers_stations_at_far_knot_origins() {
 fn weighted_loft_recovers_stations_within_trim_tolerance() {
     for seam in [0., 0.37] {
         for shift in [0., 1e9] {
-            check_loft_variant(seam, Some([1.25, 1.]), shift, true);
+            check_loft_variant(seam, Some([1.25, 1.]), shift, Some((5e-7, 1e-6)));
         }
     }
+}
+
+#[test]
+fn weighted_loft_exact_rim_with_roundoff_scale_tolerance() {
+    for seam in [0.37, 0.] {
+        for shift in [0., 1e9] {
+            check_loft_variant(seam, Some([1., 1.25]), shift, Some((0., 5e-16)));
+        }
+    }
+}
+
+#[test]
+fn weighted_loft_inset_rim_budget_includes_chord_sag() {
+    for seam in [0., 0.37] {
+        for shift in [0., 1e9] {
+            check_loft_variant(seam, Some([1., 1.25]), shift, Some((-0.0018, 0.0019)));
+        }
+    }
+}
+
+#[test]
+fn inset_loft_rim_respects_the_shared_sampling_limit() {
+    let (mut topo, solid) = loft_with_rim_storage(0., [false; 2]);
+    scale_loft_rows(&mut topo, solid, [1., 1.25], 0.);
+    offset_lower_trim(&mut topo, solid, -0.0018, 0.0019);
+    // The remaining 1e-10 would require over 200,000 segments.
+    assert!(matches!(
+        tessellate_solid(&topo, solid, 0.0018 + 1e-10),
+        Err(OperationsError::InvalidInput { .. })
+    ));
+    let mesh = tessellate_solid(&topo, solid, 0.002).unwrap();
+    assert!(is_watertight(&mesh));
+}
+
+#[test]
+fn inset_loft_at_volume_resolution_uses_the_common_disk_boundary() {
+    let (mut topo, solid) = loft_with_rim_storage(0.37, [true, false]);
+    scale_loft_rows(&mut topo, solid, [1., 1.25], 1e9);
+    offset_lower_trim(&mut topo, solid, -0.0018, 0.0019);
+    // The volume clamp for this fixture is smaller than the model gap.
+    // The two carriers intersect at radius 1, through the fixed seam.
+    let fine = tessellate_solid(&topo, solid, 1. / 8192.).unwrap();
+    assert!(is_watertight(&fine));
+    let mut count = 0;
+    for &p in &fine.positions {
+        if p.z() == 0. {
+            count += 1;
+            assert!(((p - ORIGIN).length() - 1.).abs() < 1e-12);
+        }
+    }
+    assert!(count > 150);
+    // Neither sampling choice edits the trim or relaxes its tolerance.
+    let coarse = tessellate_solid(&topo, solid, 0.002).unwrap();
+    assert!(
+        coarse
+            .positions
+            .iter()
+            .any(|&p| p.z() == 0. && ((p - ORIGIN).length() - 0.9982).abs() < 1e-12)
+    );
 }

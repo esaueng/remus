@@ -2791,7 +2791,37 @@ fn local_band_chart(
     .ok()
 }
 
-struct BandRim {
+/// Recognize the actual four-quarter row emitted by the circular loft,
+/// including a common weight scale and a translation of the knot origin.
+/// Checking every pole and weight keeps a nearby trim or a perturbed row
+/// from acquiring an allowance meant only for floating-point evaluation.
+pub(super) fn is_loft_circle_row(
+    surface: &remus_math::nurbs::NurbsSurface,
+    row: usize,
+    circle: &remus_math::curves::Circle3D,
+) -> bool {
+    if surface.degree_v() != 2 || surface.control_points()[row].len() != 9 {
+        return false;
+    }
+    let Ok(expected) = remus_geometry::convert::circle_to_nurbs(circle, 0., TAU) else {
+        return false;
+    };
+    let origin = surface.domain_v().0;
+    let weights = &surface.weights()[row];
+    surface.control_points()[row] == expected.control_points()
+        && surface
+            .knots_v()
+            .iter()
+            .zip(expected.knots())
+            .all(|(&v, &k)| (v - origin).to_bits() == k.to_bits())
+        && weights
+            .iter()
+            .zip(expected.weights())
+            .all(|(&w, &k)| w.to_bits() == (weights[0] * k).to_bits())
+}
+
+struct BandRim<'a> {
+    circle: Option<&'a remus_math::curves::Circle3D>,
     u: f64,
     ring: LatRing,
     edge_tolerance: f64,
@@ -2803,7 +2833,7 @@ struct BandRim {
 /// circle are not equal steps in its knot parameter.
 fn ruled_band_stations(
     surface: &remus_math::nurbs::NurbsSurface,
-    rims: &[BandRim],
+    rims: &[BandRim<'_>],
     positions: &[Point3],
     columns: usize,
     deflection: f64,
@@ -2818,6 +2848,11 @@ fn ruled_band_stations(
     )
     .ok()?;
     let boundary = &rims[row];
+    // A tight edge must not stop Newton at the usual 1e-10 point
+    // coincidence threshold. Even at convergence, rounding v and evaluating
+    // the rational basis leave a few ulps of residual on an identical row.
+    let precision = boundary.edge_tolerance.min(1e-10);
+    let mut identical = None;
     let (v0, v1) = surface.domain_v();
     let (u0, u1) = surface.domain_u();
     let u = [u0, u1][row];
@@ -2825,7 +2860,7 @@ fn ruled_band_stations(
     for (index, &(_, gid)) in boundary.ring.iter().enumerate() {
         let point = positions[gid as usize];
         let foot =
-            remus_math::nurbs::projection::project_point_to_curve(&rim, point, 1e-10).ok()?;
+            remus_math::nurbs::projection::project_point_to_curve(&rim, point, precision).ok()?;
         // Check the station on the actual surface row. Only the shared seam
         // sample may use the vertex's tolerance in addition to the edge's.
         if !(v0..=v1).contains(&foot.parameter) {
@@ -2842,8 +2877,25 @@ fn ruled_band_stations(
             boundary.edge_tolerance
         };
         let gap = (surface.evaluate(u, v) - point).length();
-        if !gap.is_finite() || gap > tolerance.min(deflection) {
+        if !gap.is_finite() || gap > deflection {
             return None;
+        }
+        if gap > tolerance {
+            let circle = boundary.circle?;
+            // Budget the rounded parameter, quadratic basis products and
+            // rational divide only after checking the defining geometry.
+            let scale = circle.radius()
+                + circle
+                    .center()
+                    .0
+                    .into_iter()
+                    .map(f64::abs)
+                    .fold(0., f64::max);
+            if gap > 32. * f64::EPSILON * scale
+                || !*identical.get_or_insert_with(|| is_loft_circle_row(surface, row, circle))
+            {
+                return None;
+            }
         }
         stations.push(v);
     }
@@ -3001,6 +3053,11 @@ pub(super) fn tessellate_nurbs_blend_band_shared(
         let edge = topo.edge(contact)?;
         let vertex_tolerance = topo.vertex(edge.start())?.tolerance();
         rims.push(BandRim {
+            circle: if let EdgeCurve::Circle(c) = edge.curve() {
+                Some(c)
+            } else {
+                None
+            },
             u,
             ring,
             edge_tolerance: edge.effective_tolerance(vertex_tolerance),
@@ -8712,7 +8769,8 @@ fn ruled_stations_require_one_forward_turn_on_the_carrier() {
     let samples = (0..8)
         .map(|i| circle.evaluate(TAU * f64::from(i) / 8.))
         .collect::<Vec<_>>();
-    let rims = [0., 1.].map(|u| BandRim {
+    let mut rims = [0., 1.].map(|u| BandRim {
+        circle: Some(&circle),
         u,
         ring: (0..8).map(|i| (TAU * f64::from(i) / 8., i)).collect(),
         edge_tolerance: 1e-7,
@@ -8740,6 +8798,18 @@ fn ruled_stations_require_one_forward_turn_on_the_carrier() {
     points[1] = samples[1];
     points[0] = samples[0] + z * 2e-6;
     assert!(!accepts(&points, 0.002));
+
+    // A genuinely different radius can lie inside the evaluation error
+    // bound. It still needs to meet the model tolerance on its own.
+    let nearby = remus_math::curves::Circle3D::new(circle.center(), z, 1. + 3e-15).unwrap();
+    let displaced = (0..8)
+        .map(|i| nearby.evaluate(TAU * f64::from(i) / 8.))
+        .collect::<Vec<_>>();
+    rims[0].edge_tolerance = 5e-16;
+    rims[0].circle = Some(&nearby);
+    assert!(ruled_band_stations(&surface, &rims, &displaced, 8, 0.002).is_none());
+    rims[0].edge_tolerance = 1e-14;
+    assert!(ruled_band_stations(&surface, &rims, &displaced, 8, 0.002).is_some());
 }
 
 #[cfg(test)]

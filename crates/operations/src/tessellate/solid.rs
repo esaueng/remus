@@ -862,9 +862,123 @@ fn tessellate_solid_core(
     )
 }
 
+/// A circular loft may store a concentric trim slightly inside its true
+/// section. The trim-to-section distance consumes part of the chord budget.
+/// Refine the shared chain before either incident face reads it.
+#[allow(clippy::too_many_arguments)]
+fn sync_loft_circle(
+    topo: &Topology,
+    surface: &remus_math::nurbs::NurbsSurface,
+    edge: &remus_topology::edge::Edge,
+    neighbor: &Face,
+    points: &mut Vec<Point3>,
+    params: &mut Vec<Option<f64>>,
+    deflection: f64,
+    angular_tol: f64,
+    circle_floor: bool,
+) -> Result<bool, crate::OperationsError> {
+    let EdgeCurve::Circle(trim) = edge.curve() else {
+        return Ok(false);
+    };
+    if !edge.is_closed() {
+        return Ok(false);
+    }
+    let vertex = topo.vertex(edge.start())?;
+    let tolerance = edge.effective_tolerance(vertex.tolerance());
+    let (start, end) = circle_param_range(edge)?;
+    if ((end - start).abs() - std::f64::consts::TAU).abs()
+        > remus_math::tolerance::Tolerance::new().angular
+    {
+        return Ok(false);
+    }
+    for row in 0..2 {
+        let radius = (surface.control_points()[row][0] - trim.center()).length();
+        let offset = (radius - trim.radius()).abs();
+        if !radius.is_finite()
+            || radius <= 0.
+            || offset <= 0.
+            || offset > tolerance
+            || offset > vertex.tolerance()
+        {
+            continue;
+        }
+        let carrier = remus_math::curves::Circle3D::with_axes(
+            trim.center(),
+            trim.normal(),
+            radius,
+            trim.u_axis(),
+            trim.v_axis(),
+        )?;
+        if !super::nonplanar::is_loft_circle_row(surface, row, &carrier) {
+            continue;
+        }
+        let seam_gap = (carrier.evaluate(start) - vertex.point())
+            .length()
+            .max((carrier.evaluate(end) - vertex.point()).length());
+        if !seam_gap.is_finite() || seam_gap > vertex.tolerance().min(deflection) {
+            continue;
+        }
+        // A chord differs from the corresponding carrier chord by at
+        // most the larger endpoint displacement. Charge it in addition
+        // to the sag on the larger of the two circles.
+        let remaining = deflection - offset.max(seam_gap);
+        let (circle, budget) = if remaining > 0. {
+            (trim, remaining)
+        } else {
+            // At the finer volume clamp the stored trim can itself lie
+            // outside the requested slab. Use the actual intersection
+            // only for a disk cap sharing this exact circle and seam.
+            // Both supports then agree, and the trim discrepancy was
+            // checked against both topology tolerances above.
+            let FaceSurface::Plane { normal, d } = neighbor.surface() else {
+                continue;
+            };
+            if !neighbor.inner_wires().is_empty()
+                || topo.wire(neighbor.outer_wire())?.edges().len() != 1
+                || normal.cross(trim.normal()).length() > 0.
+                || (normal.dot(trim.center() - Point3::new(0., 0., 0.)) - d).abs() > 0.
+                || seam_gap > 32. * f64::EPSILON * radius
+            {
+                continue;
+            }
+            (&carrier, deflection - seam_gap)
+        };
+        let count = segments_for_chord_deviation_a(
+            radius.max(trim.radius()),
+            (end - start).abs(),
+            budget,
+            angular_tol,
+            circle_floor,
+        ) + 1;
+        let count = count.max(points.len());
+        // For a nearly exhausted budget 1 - budget/r can round to 1.
+        // The ordinary sampler then supplies its degenerate-input default.
+        // Check the actual sag before committing to that count.
+        #[allow(clippy::cast_precision_loss)]
+        let half = (end - start).abs() / (4. * (count - 1) as f64);
+        if 2. * radius.max(trim.radius()) * half.sin().powi(2) > budget {
+            return Err(crate::OperationsError::InvalidInput {
+                reason: "loft rim chord exceeds the remaining deflection budget".into(),
+            });
+        }
+        if count == points.len() && remaining > 0. {
+            return Ok(false);
+        }
+        super::edge_sampling::enforce_edge_sample_limit(count)?;
+        let increased = count > points.len();
+        *points = super::edge_sampling::sample_circle_uniform(circle, start, end, count);
+        points[0] = vertex.point();
+        points[count - 1] = vertex.point();
+        *params = super::edge_sampling::uniform_edge_params(start, end, count);
+        return Ok(increased);
+    }
+    Ok(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_boundary_plan(
     topo: &Topology,
+    edge_faces: &std::collections::BTreeMap<usize, impl std::ops::Deref<Target = [FaceId]>>,
     all_faces: &[FaceId],
     edge_indices: &[usize],
     edge_keys: Option<&[Vec<u64>]>,
@@ -949,6 +1063,46 @@ fn build_boundary_plan(
                 FaceSurface::Cylinder(_) | FaceSurface::Cone(_)
             ) && !face_data.inner_wires().is_empty()
             {
+                continue;
+            }
+            if let FaceSurface::Nurbs(surface) = face_data.surface()
+                && surface.degree_u() == 1
+                && surface.degree_v() == 2
+                && surface.control_points().len() == 2
+                && surface.control_points()[0].len() == 9
+                && face_data.inner_wires().is_empty()
+                && surface.is_periodic_v()
+            {
+                let wire = topo.wire(face_data.outer_wire())?;
+                if wire.edges().len() != 4 {
+                    continue;
+                }
+                for oe in wire.edges() {
+                    let index = oe.edge().index();
+                    let Some([a, b]) = edge_faces.get(&index).map(|v| &**v) else {
+                        continue;
+                    };
+                    if a == b {
+                        continue;
+                    }
+                    let neighbor = if *a == face_id { *b } else { *a };
+                    if let (Some(points), Some(params)) =
+                        (edge_points.get_mut(&index), edge_params.get_mut(&index))
+                        && sync_loft_circle(
+                            topo,
+                            surface,
+                            topo.edge(oe.edge())?,
+                            topo.face(neighbor)?,
+                            points,
+                            params,
+                            deflection,
+                            angular_tol,
+                            circle_floor,
+                        )?
+                    {
+                        circle_sync_upsampled += 1;
+                    }
+                }
                 continue;
             }
             let (face_nu, face_span) = match face_data.surface() {
@@ -1719,6 +1873,7 @@ fn tessellate_faces_core(
     } else {
         let plan = build_boundary_plan(
             topo,
+            &edge_face_map,
             all_faces,
             &edge_indices,
             edge_keys.as_deref(),
@@ -3574,7 +3729,7 @@ mod inner_tangent_runout_tests {
             }
             for (deflection, angular) in [(0.002, 0.01), (0.0005, 0.005)] {
                 let mut plan = build_boundary_plan(
-                    &topo, &faces, &edges, None, deflection, angular, false, None,
+                    &topo, &map, &faces, &edges, None, deflection, angular, false, None,
                 )
                 .unwrap();
                 let mut front_areas = Vec::new();
