@@ -5,7 +5,12 @@ retained as historical records. See [Remus versioning](../../docs/VERSIONING.md)
 
 ## Unreleased
 
-## 2026.2.2 (release candidate)
+## 2026.2.15 (release candidate)
+
+Since the 2026.2.2 rehearsal, this pair improves small-scale boolean
+intersections, volume measurements and fillets at boss walls. Failed stepped
+fillets roll back their edits. STEP import now rejects closed shells with
+overshared edges. See the [kernel changelog](../../CHANGELOG.md) for details.
 
 The kernel and translator packages share the Rust release version. The Git
 packages keep their existing names. The registry packages are

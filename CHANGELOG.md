@@ -6,6 +6,25 @@ historical predecessor-line records, retained for provenance. The
 
 ## Unreleased
 
+## 2026.2.15 (release candidate)
+
+This candidate supersedes the 2026.2.2 rehearsal and the Git package
+refreshes through 2026.2.14. It targets all 15 Rust crates and both npm
+packages at the same version. Registry publication is pending.
+
+### Changes since the 2026.2.2 rehearsal
+
+* **Solids and measurement.** Cuts retain cylinder sections on both walls
+  through a third cut (#2341). Hollow solids and blind pockets have more
+  reliable volume and orientation results (#2349). Periodic trims and split
+  wall rulings are counted once (#2378).
+* **Modeling.** Inward offsets that collapse the solid are refused (#2348).
+  Fillets can end at a boss wall (#2354, #2355). Refused stepped fillets
+  roll back their edits (#2388).
+* **STEP.** The reader rejects closed shells that share an edge across too
+  many faces (#2379). Check non-manifold input if a previously accepted
+  file now fails this check.
+
 * **math:** Sphere–torus booleans at small scale find every section loop
   (B38). The general analytic marcher sized its step, seed-merge radius and
   fit residual for unit geometry. At 1e-3 the merge radius outgrew a radius
@@ -46,11 +65,8 @@ historical predecessor-line records, retained for provenance. The
   step of the seed is now dropped, so the loop closes on a span of one to
   one and a half steps.
 
-## 2026.2.2 (release candidate)
+### Included from the 2026.2.2 candidate
 
-* The first registry candidate now targets `2026.2.2` across all 15 Rust
-  crates and both scoped npm packages. This supersedes the `2026.2.0`
-  rehearsal and the intervening `2026.2.1` Git package proposal.
 * Cross-drilled rims round on the material side (#2332). Volume calculations
   retain small features on long planar prisms (#2331).
 * Git packages omit the workspace README so consumers can verify the
