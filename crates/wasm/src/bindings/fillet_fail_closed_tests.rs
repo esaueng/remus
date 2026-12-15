@@ -775,3 +775,93 @@ fn batch_journaled_fillet_refusal_leaves_no_trace() {
         "a refused journaled fillet must not append to the journal"
     );
 }
+
+/// The #2129 part: a 60 × 40 × 20 block fused with an r8 boss 45 tall on its
+/// back face, faces unified (the boss's top rim four arcs in the wall's outer
+/// wire), an r1 hole drilled along x 1 below the rim.
+fn boss_with_cross_hole(kernel: &mut RemusKernel) -> (u32, Vec<u32>) {
+    use remus_math::mat::Mat4;
+    use remus_operations::boolean::{BooleanOp, boolean};
+    use remus_operations::compound_ops::fuse_solids;
+    use remus_operations::heal::unify_faces_checked;
+    use remus_operations::primitives::{make_box, make_cylinder};
+    use remus_operations::transform::transform_solid;
+    use remus_topology::edge::EdgeCurve;
+    use remus_topology::explorer::solid_edges;
+
+    let topo = kernel.topo_mut();
+    let block = make_box(topo, 60.0, 40.0, 20.0).unwrap();
+    let boss = make_cylinder(topo, 8.0, 45.0).unwrap();
+    transform_solid(topo, boss, &Mat4::translation(30.0, 40.0, 0.0)).unwrap();
+    let fused = fuse_solids(topo, &[block, boss]).unwrap();
+    unify_faces_checked(topo, fused).unwrap();
+    let hole = make_cylinder(topo, 1.0, 32.0).unwrap();
+    transform_solid(topo, hole, &Mat4::rotation_y(std::f64::consts::FRAC_PI_2)).unwrap();
+    transform_solid(topo, hole, &Mat4::translation(14.0, 40.0, 43.0)).unwrap();
+    let part = boolean(topo, BooleanOp::Cut, fused, hole).unwrap();
+    let rim: Vec<u32> = solid_edges(topo, part)
+        .unwrap()
+        .into_iter()
+        .filter(|&edge| {
+            let EdgeCurve::Circle(circle) = topo.edge(edge).unwrap().curve() else {
+                return false;
+            };
+            (circle.radius() - 8.0).abs() < 1e-9 && (circle.center().z() - 45.0).abs() < 1e-9
+        })
+        .map(crate::handles::edge_id_to_u32)
+        .collect();
+    assert!(rim.len() > 1, "the rim is split into arcs");
+    (crate::handles::solid_id_to_u32(part), rim)
+}
+
+/// A round of the #2129 rim that reaches the cross-hole is refused through the
+/// batch with the cause named and the session unchanged; one that clears the
+/// hole still builds through the cascade.
+#[test]
+fn batch_fillet_rim_round_into_a_cross_hole_is_refused() {
+    for operation in ["fillet", "filletV2"] {
+        let mut k = RemusKernel::new();
+        let (solid, rim) = boss_with_cross_hole(&mut k);
+        let before = volume(&mut k, solid);
+        let counts = live_counts(&k);
+        let out = run_v2(
+            &mut k,
+            &[op(
+                operation,
+                serde_json::json!({"solid": solid, "edges": rim.clone(), "radius": 1.5}),
+            )],
+        );
+        let error = &out[0]["error"];
+        assert_eq!(
+            error["details"]["kernelCode"], "cliff-encountered",
+            "{operation}: {error}"
+        );
+        assert_eq!(live_counts(&k), counts, "{operation}");
+        assert!((volume(&mut k, solid) - before).abs() < 1e-9, "{operation}");
+
+        // `filletV2` is the walking engine alone, which refuses this rim at
+        // any radius (as it did before #2129); the cascade builds the safe one.
+        if operation != "fillet" {
+            continue;
+        }
+        let out = run(
+            &mut k,
+            &[op(
+                operation,
+                serde_json::json!({"solid": solid, "edges": rim, "radius": 0.5}),
+            )],
+        );
+        let rounded = u32::try_from(
+            out[0]["ok"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{operation} r0.5: {}", out[0])),
+        )
+        .unwrap();
+        let removed = before - volume(&mut k, rounded);
+        let expected = convex_fillet_removed(0.5, std::f64::consts::TAU * 8.0);
+        assert!(
+            removed > 0.0 && (removed - expected).abs() < 0.05 * expected,
+            "{operation}: {removed} vs {expected}"
+        );
+    }
+}
