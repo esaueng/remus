@@ -34,6 +34,7 @@ use super::planar::{
     unproject_point,
 };
 use super::reuse;
+use super::shared_chord::{FaceTriangles, split_shared_interior_chords};
 use super::{MERGE_GRID, point_merge_key};
 
 const MAX_PLANAR_CONTACT_CANDIDATE_PAIRS: usize = 4_000_000;
@@ -2054,8 +2055,22 @@ fn tessellate_faces_core(
     let allow_analytic_hemisphere =
         !circle_floor && is_analytic_sphere(topo, all_faces, deflection, angular_tol)?;
     let mut cache_session = face_cache::Session::begin(retention);
+    // Vertices below `pool_len` are the shared boundary pool (and planar
+    // Steiner points); each curved face's own vertices follow.
+    let pool_len = plan.merged.positions.len();
+    let mut curved_ranges: Vec<FaceTriangles> = Vec::with_capacity(other_face_indices.len());
     for &fi in &other_face_indices {
         let face_id = all_faces[fi];
+        let face_start = plan.merged.indices.len() / 3;
+        #[allow(clippy::cast_possible_truncation)]
+        let mut record = |merged: &TriangleMesh| {
+            curved_ranges.push(FaceTriangles {
+                face: face_id,
+                face_index: fi as u32,
+                start: face_start,
+                end: merged.indices.len() / 3,
+            });
+        };
         let cylinder_strip = if matches!(boundary_mode, MeshBoundaryMode::ClosedDisplayPositions)
             && !plan.policy.circle_floor
             && angular_tol > 0.0
@@ -2096,6 +2111,7 @@ fn tessellate_faces_core(
                         #[allow(clippy::cast_possible_truncation)]
                         tf.resize(plan.merged.indices.len() / 3, fi as u32);
                     }
+                    record(&plan.merged);
                     continue;
                 }
                 Err(boundary) => {
@@ -2138,7 +2154,19 @@ fn tessellate_faces_core(
             #[allow(clippy::cast_possible_truncation)]
             tf.resize(plan.merged.indices.len() / 3, fi as u32);
         }
+        record(&plan.merged);
     }
+    // Faces bounding a sliver thinner than the deflection may both draw the
+    // same chord between two shared boundary vertices (#2375): split it in
+    // all but one of them, on their own carriers. A no-op on every mesh
+    // whose pool edges are each used at most twice.
+    split_shared_interior_chords(
+        topo,
+        &mut plan.merged,
+        pool_len,
+        &curved_ranges,
+        tri_faces.as_mut(),
+    )?;
 
     drop(curved);
     if !matches!(

@@ -39,6 +39,7 @@ mod planar_crossings;
 mod pool_index;
 mod reuse;
 pub(crate) mod rim_chain;
+mod shared_chord;
 mod solid;
 mod sphere_pole_patch;
 pub(crate) mod surface_normal;
