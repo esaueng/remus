@@ -1268,3 +1268,129 @@ fn refined_rim_checks_the_station_source_across_the_row_transition() {
         check_transition_mesh(&topo, solid, 0.03, 287, 287);
     }
 }
+
+// A cyclic change of the initial coedge leaves the directed wire intact.
+fn rotate_wall(topo: &mut Topology, solid: SolidId, rotation: usize) {
+    for fid in solid_faces(topo, solid).unwrap() {
+        let face = topo.face(fid).unwrap();
+        if matches!(face.surface(), FaceSurface::Nurbs(_)) {
+            let wid = face.outer_wire();
+            let mut wire = topo.wire(wid).unwrap().clone();
+            assert_eq!(wire.edges().len(), 4);
+            wire.edges_mut().rotate_left(rotation);
+            topo.replace_boundary_wire(wid, wire).unwrap();
+            let report = validate_solid(topo, solid).unwrap();
+            assert!(report.is_valid(), "{report:?}");
+            return;
+        }
+    }
+    panic!("missing wall")
+}
+
+fn rotated_band(rotation: usize, reversed: [bool; 2], both: bool) -> (Topology, SolidId) {
+    let (mut topo, solid) = placed_rim(1e-5, 1e8, 0., reversed, Some((0., Some(1.00001e-5))));
+    if both {
+        for id in remus_topology::explorer::solid_edges(&topo, solid).unwrap() {
+            let edge = topo.edge_mut(id).unwrap();
+            if let EdgeCurve::Circle(c) = edge.curve()
+                && c.center().z() > 0.
+            {
+                let offset = Circle3D::with_axes(
+                    c.center(),
+                    c.normal(),
+                    c.radius() + 1e-5,
+                    c.u_axis(),
+                    c.v_axis(),
+                )
+                .unwrap();
+                let trim = edge.trim();
+                edge.set_curve(EdgeCurve::Circle(offset));
+                edge.set_trim(trim);
+                edge.set_tolerance(Some(1.0004e-5)).unwrap();
+            }
+        }
+    }
+    for id in remus_topology::explorer::solid_vertices(&topo, solid).unwrap() {
+        topo.vertex_mut(id).unwrap().set_tolerance(0.0019).unwrap();
+    }
+    rotate_wall(&mut topo, solid, rotation);
+    (topo, solid)
+}
+
+fn check_rotated_rims(both: bool) {
+    use remus_math::compact_sort::CompactSort;
+    let (angle, lower, upper) = if both {
+        (0.03, 210, 210)
+    } else {
+        (0.1, 158, 141)
+    };
+    let d = 0.0002;
+    for reversed in [[true, false], [false, true], [false, false], [true, true]] {
+        let mut baseline = None;
+        for rotation in 0..4 {
+            let (topo, solid) = rotated_band(rotation, reversed, both);
+            let mesh = tessellate_solid_with_tolerance(&topo, solid, d, angle).unwrap();
+            assert_eq!(assert_rim_mesh(&topo, solid, d, 1e8, &mesh), lower);
+            assert_eq!(
+                mesh.positions
+                    .iter()
+                    .filter(|p| p.z().to_bits() == 1_f64.to_bits())
+                    .count(),
+                upper
+            );
+            let bound = wall_radial_bound(&mesh, 1e8);
+            assert!(bound <= d, "{reversed:?} rotation {rotation} bound {bound}");
+            // Include interior samples as well as the two complete rims.
+            let mut points = mesh
+                .positions
+                .iter()
+                .map(|p| p.0.map(f64::to_bits))
+                .collect::<Vec<_>>();
+            points.compact_sort_unstable();
+            if let Some(expected) = &baseline {
+                assert!(expected == &points, "{reversed:?} rotation {rotation}");
+            } else {
+                baseline = Some(points);
+            }
+        }
+    }
+}
+
+#[test]
+fn rotated_wall_qualifies_the_denser_rim_after_both_plans() {
+    check_rotated_rims(false);
+}
+
+#[test]
+fn rotated_wall_qualifies_tied_offset_rims_after_both_plans() {
+    check_rotated_rims(true);
+}
+
+#[test]
+fn rotated_wall_preserves_the_station_transition_and_refusal() {
+    use remus_operations::tessellate::{
+        disable_face_mesh_cache, disable_mesh_reuse, enable_face_mesh_cache, enable_mesh_reuse,
+        face_mesh_cache_stats, mesh_reuse_stats,
+    };
+    enable_mesh_reuse();
+    enable_face_mesh_cache();
+    for rotation in 0..4 {
+        for (factor, lower, interior) in [(1.0005, 287, 0), (1.00075, 210, 210)] {
+            let (mut topo, solid) = transition_loft(factor, 1.00001e-5, [true, false]);
+            rotate_wall(&mut topo, solid, rotation);
+            for _ in 0..2 {
+                check_transition_mesh(&topo, solid, 0.03, lower, interior);
+            }
+            if interior > 0 {
+                assert!(matches!(
+                    tessellate_solid_with_tolerance(&topo, solid, 0.0002, 0.032),
+                    Err(OperationsError::InvalidInput { .. })
+                ));
+            }
+        }
+    }
+    assert!(mesh_reuse_stats().unwrap().boundary_hits >= 8);
+    assert!(face_mesh_cache_stats().unwrap().exact_hits >= 8);
+    disable_face_mesh_cache();
+    disable_mesh_reuse();
+}
